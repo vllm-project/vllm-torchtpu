@@ -84,8 +84,9 @@ def _copy_step_budget_bytes() -> int:
     """Returns the per-step VMEM byte budget for `copy_blocks`.
 
     Half of the core's VMEM is left to the compiler and the rest holds the
-    single VMEM scratch block used by `copy_blocks`. Evaluated at trace time:
-    `get_tpu_info()` initializes the PJRT runtime.
+    VMEM scratch used by `copy_blocks` (one block for blocks > 4 MiB, or up
+    to 8 MiB of batched scratch slots for smaller blocks). Evaluated at trace
+    time: `get_tpu_info()` initializes the PJRT runtime.
     """
     return pltpu.get_tpu_info().vmem_capacity_bytes // 2
 

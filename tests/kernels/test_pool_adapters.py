@@ -186,12 +186,53 @@ def test_copy_blocks_skips_noop_pairs_and_preserves_chain_order(mode, debug_chec
             np.testing.assert_array_equal(np.asarray(out_empty), before)
 
 
+def _collect_unconditional_prims(jaxpr):
+    """Collect primitive names executed unconditionally (including loop bodies,
+    excluding conditional `cond` branches)."""
+    prims = []
+    for eqn in jaxpr.eqns:
+        name = eqn.primitive.name
+        prims.append(name)
+        if name == "scan":
+            prims.extend(_collect_unconditional_prims(eqn.params["jaxpr"].jaxpr))
+        elif name == "while":
+            prims.extend(_collect_unconditional_prims(eqn.params["body_jaxpr"].jaxpr))
+    return prims
+
+
+def _collect_all_prims(jaxpr):
+    """Collect all primitive names recursively across sub-jaxprs."""
+    prims = []
+    for eqn in jaxpr.eqns:
+        name = eqn.primitive.name
+        prims.append(name)
+        if name == "cond":
+            for br in eqn.params["branches"]:
+                prims.extend(_collect_all_prims(br.jaxpr))
+        elif name == "scan":
+            prims.extend(_collect_all_prims(eqn.params["jaxpr"].jaxpr))
+        elif name == "while":
+            for k in ("cond_jaxpr", "body_jaxpr"):
+                prims.extend(_collect_all_prims(eqn.params[k].jaxpr))
+    return prims
+
+
 @pytest.mark.parametrize("with_in_pool", [False, True])
-def test_copy_blocks_gates_dmas_on_src_ne_dst_and_skips_empty_launch(with_in_pool):
-    """Verify _copy_blocks_unchecked gates both HBM DMAs behind @pl.when(s != d),
-    keeps pl.debug_check outside the conditional when in_pool is passed, and
-    omits pallas_call when na == 0."""
-    pool = jax.ShapeDtypeStruct((NB, BS, KH, PACK, LANES), jnp.bfloat16)
+@pytest.mark.parametrize(
+    "pool_shape",
+    [
+        (NB, BS, KH, PACK, LANES),  # 64 KiB -> batched multi-slot path
+        (NB, 128, 64, 2, 2, LANES),  # 8 MiB > 4 MiB -> single-slot path
+    ],
+    ids=["small-block", "large-block"],
+)
+def test_copy_blocks_gates_dmas_on_src_ne_dst_and_skips_empty_launch(
+    with_in_pool, pool_shape
+):
+    """Verify _copy_blocks_unchecked gates all HBM DMAs behind conditionals,
+    keeps pl.debug_check unconditional when in_pool is passed, and omits
+    pallas_call when na == 0."""
+    pool = jax.ShapeDtypeStruct(pool_shape, jnp.bfloat16)
     src = jnp.zeros((4,), dtype=jnp.int32)
     dst = jnp.zeros((4,), dtype=jnp.int32)
     in_pool = jnp.ones((4,), dtype=jnp.bool_) if with_in_pool else None
@@ -202,25 +243,18 @@ def test_copy_blocks_gates_dmas_on_src_ne_dst_and_skips_empty_launch(with_in_poo
     pallas_eqns = [e for e in jaxpr.jaxpr.eqns if e.primitive.name == "pallas_call"]
     assert len(pallas_eqns) == 1
 
-    kernel_eqns = pallas_eqns[0].params["jaxpr"].eqns
-    top_prims = [e.primitive.name for e in kernel_eqns]
-    assert "dma_start" not in top_prims
-    assert "dma_wait" not in top_prims
-
-    cond_eqns = [e for e in kernel_eqns if e.primitive.name == "cond"]
-    assert len(cond_eqns) == 1
-    branches = cond_eqns[0].params["branches"]
-    false_prims = [e.primitive.name for e in branches[0].jaxpr.eqns]
-    true_prims = [e.primitive.name for e in branches[1].jaxpr.eqns]
-    assert "dma_start" not in false_prims
-    assert "dma_wait" not in false_prims
-    assert true_prims == ["dma_start", "dma_wait", "dma_start", "dma_wait"]
+    kernel_jaxpr = pallas_eqns[0].params["jaxpr"]
+    uncond_prims = _collect_unconditional_prims(kernel_jaxpr)
+    all_prims = _collect_all_prims(kernel_jaxpr)
+    assert "dma_start" not in uncond_prims
+    assert "dma_wait" not in uncond_prims
+    assert "dma_start" in all_prims
+    assert "dma_wait" in all_prims
 
     if with_in_pool:
-        assert "check" in top_prims
-        assert "check" not in false_prims and "check" not in true_prims
+        assert "check" in uncond_prims
     else:
-        assert "check" not in top_prims
+        assert "check" not in all_prims
 
     empty = jnp.zeros((0,), dtype=jnp.int32)
     empty_in_pool = jnp.zeros((0,), dtype=jnp.bool_) if with_in_pool else None
@@ -230,29 +264,104 @@ def test_copy_blocks_gates_dmas_on_src_ne_dst_and_skips_empty_launch(with_in_poo
     assert not any(e.primitive.name == "pallas_call" for e in empty_jaxpr.jaxpr.eqns)
 
 
-def test_copy_blocks_unchecked_interpret_skips_oob_noop_and_catches_oob_copy():
+@pytest.mark.parametrize("na", [1, 4], ids=["single-slot", "multi-slot"])
+def test_copy_blocks_unchecked_interpret_skips_oob_noop_and_catches_oob_copy(na):
     """Prove dynamically in CPU interpret mode that src == dst skips the HBM
     DMAs (out-of-range [NB] -> [NB] is untouched and does not raise) while
     src != dst executes the HBM DMA (out-of-range [NB] -> [0] raises)."""
     with (
         jax.default_device(jax.devices("cpu")[0]),
-        pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()),
+        pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)),
     ):
         pool = _pool()
         before = np.asarray(pool)
-        out = pool_adapters._copy_blocks_unchecked(
-            pool,
-            jnp.asarray([NB], dtype=jnp.int32),
-            jnp.asarray([NB], dtype=jnp.int32),
-        )
+        oob_noop = jnp.full((na,), NB, dtype=jnp.int32)
+        out = pool_adapters._copy_blocks_unchecked(pool, oob_noop, oob_noop)
         np.testing.assert_array_equal(np.asarray(out), before)
 
+        oob_src = jnp.asarray([NB] + [0] * (na - 1), dtype=jnp.int32)
+        oob_dst = jnp.asarray([0] * na, dtype=jnp.int32)
         with pytest.raises((IndexError, jax.errors.JaxRuntimeError)):
-            pool_adapters._copy_blocks_unchecked(
-                pool,
-                jnp.asarray([NB], dtype=jnp.int32),
-                jnp.asarray([0], dtype=jnp.int32),
-            )
+            pool_adapters._copy_blocks_unchecked(pool, oob_src, oob_dst)
+
+
+@pytest.mark.parametrize(
+    "mode", [pytest.param("tpu", marks=pytest.mark.tpu_test), "interpret"]
+)
+@pytest.mark.parametrize(
+    "debug_checks", [False, True], ids=["debug-checks-off", "debug-checks-on"]
+)
+def test_copy_blocks_hazards_and_multibatch(mode, debug_checks):
+    """Verify exact sequential semantics across multi-batch overflow (>8 pairs),
+    RAW chains, WAW overwrites, WAR shifts/swaps, RAR broadcasts, and mixed
+    random fuzz sequences on both TPU and CPU interpret mode (detect_races)."""
+    interpret = mode == "interpret"
+    nb_big = 16
+    with (
+        jax.default_device(jax.devices("cpu")[0])
+        if interpret
+        else contextlib.nullcontext()
+    ):
+        rng = np.random.default_rng(2026)
+        pool = jnp.asarray(
+            rng.standard_normal((nb_big, BS, KH, PACK, LANES)), dtype=jnp.bfloat16
+        )
+        before = np.asarray(pool)
+
+        cases = [
+            # Multi-batch disjoint + partial tail + interspersed no-ops (> 8 pairs)
+            (
+                [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 2, 3, 4, 5, 6, 7, 8, 9],
+                [15, 14, 13, 12, 11, 10, 9, 8, 8, 9, 7, 6, 2, 5, 4, 3, 2, 1, 0, 9],
+            ),
+            # Long RAW chain (forces flush on every step)
+            (list(range(0, 12)), list(range(1, 13))),
+            # WAW overwrites with and without intervening no-ops
+            ([0, 1, 2, 3, 4, 5, 6, 7, 8], [2, 2, 2, 2, 5, 2, 5, 2, 5]),
+            # WAR reverse shift (every block must receive the OLD neighbor)
+            (list(range(1, 14)), list(range(0, 13))),
+            # RAR broadcast (same source copied to 10 distinct destinations)
+            ([3] * 10, [0, 1, 2, 4, 5, 6, 7, 8, 9, 10]),
+            # 3-way swap via temp slot (WAR + RAW within same batch)
+            ([0, 1, 3], [3, 0, 1]),
+            # Random fuzz with dense hazards and ~25% no-ops
+            (
+                rng.integers(0, nb_big, size=36).tolist(),
+                rng.integers(0, nb_big, size=36).tolist(),
+            ),
+        ]
+
+        with (
+            pl.enable_debug_checks(debug_checks),
+            pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True))
+            if interpret
+            else contextlib.nullcontext(),
+        ):
+            for src_list, dst_list in cases:
+                src = jnp.asarray(src_list, dtype=jnp.int32)
+                dst = jnp.asarray(dst_list, dtype=jnp.int32)
+                out = pool_adapters.copy_blocks(pool, src, dst)
+                expected = before.copy()
+                for s, d in zip(src_list, dst_list):
+                    expected[d] = expected[s]
+                np.testing.assert_array_equal(np.asarray(out), expected)
+
+
+def test_copy_batch_slots_respects_8mib_cap_and_na():
+    """Verify static batch slot selection stays within <= 8 MiB scratch."""
+    cases = [
+        ((NB, 64, 2, 2, 128), 128, 8),  # 64 KiB -> 8
+        ((NB, 128, 4, 2, 128), 128, 8),  # 256 KiB -> 8
+        ((NB, 128, 16, 2, 128), 128, 8),  # 1 MiB -> 8
+        ((NB, 64, 64, 2, 2, 128), 128, 2),  # 4 MiB -> 2
+        ((NB, 128, 64, 2, 2, 128), 128, 1),  # 8 MiB -> 1
+        ((NB, 64, 128, 4, 2, 128), 128, 1),  # 16 MiB -> 1
+        ((NB, 64, 2, 2, 128), 3, 3),  # capped by na
+        ((NB, 64, 2, 2, 128), 1, 1),  # single pair -> single-slot
+    ]
+    for shape, na, expected in cases:
+        pool = jax.ShapeDtypeStruct(shape, jnp.bfloat16)
+        assert pool_adapters._copy_batch_slots(pool, na) == expected
 
 
 def test_copy_blocks_debug_check_raises_on_the_host():

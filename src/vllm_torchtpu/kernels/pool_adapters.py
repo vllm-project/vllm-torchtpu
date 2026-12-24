@@ -511,6 +511,28 @@ def copy_blocks(pool, src_indices, dst_indices):
     )
 
 
+_COPY_BATCH_MAX_SLOTS = 8
+_COPY_BATCH_SCRATCH_BUDGET_BYTES = 8 << 20
+
+
+def _copy_batch_slots(pool, na: int) -> int:
+    """Returns the number of VMEM scratch slots for batched HBM DMAs.
+
+    Bounded to <= 8 MiB of VMEM scratch (half of the smallest TPU's 16 MiB
+    VMEM) purely from static block byte size so CPU-only TPU lowering does not
+    call `pltpu.get_tpu_info()`. Blocks larger than 4 MiB use 1 slot (already
+    bandwidth-bound and kept within `vmem_capacity_bytes // 2`).
+    """
+    block_bytes = math.prod(pool.shape[1:]) * jnp.dtype(pool.dtype).itemsize
+    if block_bytes <= 0:
+        return 1
+    return min(
+        na,
+        _COPY_BATCH_MAX_SLOTS,
+        max(1, _COPY_BATCH_SCRATCH_BUDGET_BYTES // block_bytes),
+    )
+
+
 def _copy_if_different(pool_in_ref, pool_out_ref, vmem_ref, dma_sem, s, d, trailing):
     @pl.when(s != d)
     def _():
@@ -528,24 +550,121 @@ def _copy_if_different(pool_in_ref, pool_out_ref, vmem_ref, dma_sem, s, d, trail
         out_copy.wait()
 
 
+def _run_batched_copy_loop(
+    src_ref,
+    dst_ref,
+    ok_ref,
+    pool_in_ref,
+    pool_out_ref,
+    vmem_refs,
+    dma_sems,
+    na: int,
+    num_slots: int,
+    trailing,
+    message: str | None,
+):
+    """Hazard-aware multi-slot batched HBM->VMEM->HBM copy inside grid=(1,)."""
+
+    def _flush_batch(count, b_src, b_dst):
+        for slot in range(num_slots):
+
+            @pl.when(jnp.int32(slot) < count)
+            def _(slot=slot):
+                src_slice = pool_in_ref.at[(pl.ds(b_src[slot], 1),) + trailing]
+                pltpu.make_async_copy(
+                    src_slice, vmem_refs[slot], dma_sems[slot]
+                ).start()
+
+        for slot in range(num_slots):
+
+            @pl.when(jnp.int32(slot) < count)
+            def _(slot=slot):
+                src_slice = pool_in_ref.at[(pl.ds(b_src[slot], 1),) + trailing]
+                pltpu.make_async_copy(src_slice, vmem_refs[slot], dma_sems[slot]).wait()
+
+        for slot in range(num_slots):
+
+            @pl.when(jnp.int32(slot) < count)
+            def _(slot=slot):
+                dst_slice = pool_out_ref.at[(pl.ds(b_dst[slot], 1),) + trailing]
+                pltpu.make_async_copy(
+                    vmem_refs[slot], dst_slice, dma_sems[slot]
+                ).start()
+
+        for slot in range(num_slots):
+
+            @pl.when(jnp.int32(slot) < count)
+            def _(slot=slot):
+                dst_slice = pool_out_ref.at[(pl.ds(b_dst[slot], 1),) + trailing]
+                pltpu.make_async_copy(vmem_refs[slot], dst_slice, dma_sems[slot]).wait()
+
+    def _body(i, carry):
+        count, b_src, b_dst = carry
+        if ok_ref is not None:
+            pl.debug_check(ok_ref[i] != 0, message)
+        s = src_ref[i]
+        d = dst_ref[i]
+        is_real = s != d
+
+        # Flush pending copies before adding (s, d) if s or d matches any
+        # pending dst (exact RAW + WAW ordering; WAR within a batch is safe
+        # because all in_copys finish before any out_copy starts).
+        hazard = jnp.bool_(False)
+        for slot in range(num_slots):
+            hazard = hazard | (
+                (jnp.int32(slot) < count) & ((s == b_dst[slot]) | (d == b_dst[slot]))
+            )
+        need_flush = is_real & ((count == jnp.int32(num_slots)) | hazard)
+
+        @pl.when(need_flush)
+        def _():
+            _flush_batch(count, b_src, b_dst)
+
+        count_after = jnp.where(need_flush, jnp.int32(0), count)
+        new_b_src = tuple(
+            jnp.where(is_real & (count_after == jnp.int32(slot)), s, b_src[slot])
+            for slot in range(num_slots)
+        )
+        new_b_dst = tuple(
+            jnp.where(is_real & (count_after == jnp.int32(slot)), d, b_dst[slot])
+            for slot in range(num_slots)
+        )
+        new_count = jnp.where(is_real, count_after + jnp.int32(1), count_after)
+        return new_count, new_b_src, new_b_dst
+
+    zero = jnp.int32(0)
+    init_carry = (zero, (zero,) * num_slots, (zero,) * num_slots)
+    count, b_src, b_dst = lax.fori_loop(0, na, _body, init_carry)
+
+    @pl.when(count > zero)
+    def _():
+        _flush_batch(count, b_src, b_dst)
+
+
 def _copy_blocks_unchecked(pool, src_indices, dst_indices, in_pool=None):
     """The copy kernel of `copy_blocks`. It does no bounds checks: every index
-    must be inside the pool. With `in_pool`, each grid step also runs
-    `pl.debug_check` on its pair's entry. Pairs with src == dst skip both HBM
-    DMAs inside the kernel."""
+    must be inside the pool. With `in_pool`, every pair also runs
+    `pl.debug_check` on its entry. Pairs with src == dst skip both HBM DMAs
+    inside the kernel; small blocks batch up to 8 hazard-free pairs concurrently
+    within an 8 MiB VMEM scratch cap."""
     na = src_indices.shape[0]
     if na == 0:
         return pool
     block_shape = (1,) + pool.shape[1:]
     trailing = (slice(None),) * (pool.ndim - 1)
-    scratch = [pltpu.VMEM(block_shape, pool.dtype), pltpu.SemaphoreType.DMA(())]
+    num_slots = _copy_batch_slots(pool, na)
+    message = None if in_pool is None else _replaced_pair_message(pool.shape[0])
 
-    if in_pool is None:
+    if num_slots == 1:
+        scratch = [pltpu.VMEM(block_shape, pool.dtype), pltpu.SemaphoreType.DMA(())]
+        grid = (na,)
 
-        def _copy_kernel(
-            src_ref, dst_ref, pool_in_ref, pool_out_ref, vmem_ref, dma_sem
+        def _body_impl(
+            src_ref, dst_ref, ok_ref, pool_in_ref, pool_out_ref, vmem_ref, dma_sem
         ):
             i = pl.program_id(0)
+            if ok_ref is not None:
+                pl.debug_check(ok_ref[i] != 0, message)
             _copy_if_different(
                 pool_in_ref,
                 pool_out_ref,
@@ -556,45 +675,55 @@ def _copy_blocks_unchecked(pool, src_indices, dst_indices, in_pool=None):
                 trailing,
             )
 
-        return pl.pallas_call(
-            _copy_kernel,
-            grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=2,
-                grid=(na,),
-                in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
-                out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
-                scratch_shapes=scratch,
-            ),
-            out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
-            input_output_aliases={2: 0},
-        )(src_indices, dst_indices, pool)
+    else:
+        scratch = [
+            (pltpu.VMEM(block_shape, pool.dtype),) * num_slots,
+            (pltpu.SemaphoreType.DMA(()),) * num_slots,
+        ]
+        grid = (1,)
 
-    message = _replaced_pair_message(pool.shape[0])
+        def _body_impl(
+            src_ref, dst_ref, ok_ref, pool_in_ref, pool_out_ref, vmem_refs, dma_sems
+        ):
+            _run_batched_copy_loop(
+                src_ref,
+                dst_ref,
+                ok_ref,
+                pool_in_ref,
+                pool_out_ref,
+                vmem_refs,
+                dma_sems,
+                na,
+                num_slots,
+                trailing,
+                message,
+            )
 
-    def _copy_kernel(
-        src_ref, dst_ref, ok_ref, pool_in_ref, pool_out_ref, vmem_ref, dma_sem
-    ):
-        i = pl.program_id(0)
-        pl.debug_check(ok_ref[i] != 0, message)
-        _copy_if_different(
-            pool_in_ref,
-            pool_out_ref,
-            vmem_ref,
-            dma_sem,
-            src_ref[i],
-            dst_ref[i],
-            trailing,
-        )
+    if in_pool is None:
 
+        def _copy_kernel(src_ref, dst_ref, pool_in_ref, pool_out_ref, vmem, dma):
+            _body_impl(src_ref, dst_ref, None, pool_in_ref, pool_out_ref, vmem, dma)
+
+        prefetch_args = (src_indices, dst_indices)
+    else:
+
+        def _copy_kernel(
+            src_ref, dst_ref, ok_ref, pool_in_ref, pool_out_ref, vmem, dma
+        ):
+            _body_impl(src_ref, dst_ref, ok_ref, pool_in_ref, pool_out_ref, vmem, dma)
+
+        prefetch_args = (src_indices, dst_indices, in_pool.astype(jnp.int32))
+
+    num_prefetch = len(prefetch_args)
     return pl.pallas_call(
         _copy_kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=3,
-            grid=(na,),
+            num_scalar_prefetch=num_prefetch,
+            grid=grid,
             in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
             scratch_shapes=scratch,
         ),
         out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
-        input_output_aliases={3: 0},
-    )(src_indices, dst_indices, in_pool.astype(jnp.int32), pool)
+        input_output_aliases={num_prefetch: 0},
+    )(*prefetch_args, pool)
