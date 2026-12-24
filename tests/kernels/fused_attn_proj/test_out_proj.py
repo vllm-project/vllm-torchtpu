@@ -240,7 +240,8 @@ class FusedOutProjTest(parameterized.TestCase):
         assert hlo is not None
 
         lines, users = util.hlo_graph(hlo)
-        rpa_mixed = [n for n in lines if n.startswith("RPAm")]
+        # One kernel runs the decode and the mixed phase (RPAd-..._m-...).
+        rpa_mixed = [n for n in lines if n.startswith("RPAd")]
         self.assertLen(rpa_mixed, 1, hlo)
         out_proj_consumers, bad = set(), []
         frontier = [

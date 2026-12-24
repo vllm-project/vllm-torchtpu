@@ -914,12 +914,16 @@ def ragged_paged_attention(
         kv_new_lens = q_lens
         q_offsets = global_kv_cache_lens
 
-    def run_rpa_kernel(
-        mode: configs.RpaCase,
-        o_hbm_alias_q_hbm: jax.Array,
-        kv_cache: jax.Array,
-        lse_hbm_in: jax.Array | None,
-    ):
+    # Select metadata computer class.
+    if cp_group_size is not None:
+        computer_cls = schedule_cp.CPMetadataComputer
+        extra_scalars = (cp_rank,) if cp_rank is not None else ()
+    else:
+        computer_cls = schedule.BaseMetadataComputer
+        extra_scalars = ()
+
+    def phase(mode: configs.RpaCase):
+        """The kernel configs and the schedule of the decode or mixed phase."""
         if mode == configs.RpaCase.DECODE:
             effective_blocks = decode_block_sizes or default_decode
         else:
@@ -942,14 +946,6 @@ def ragged_paged_attention(
             cu_q_lens=cu_q_lens,
             distribution=distribution,
         )
-        # Select metadata computer class.
-        if cp_group_size is not None:
-            computer_cls = schedule_cp.CPMetadataComputer
-            extra_scalars = (cp_rank,) if cp_rank is not None else ()
-        else:
-            computer_cls = schedule.BaseMetadataComputer
-            extra_scalars = ()
-
         schedule_hbm = schedule.generate_rpa_metadata(
             cu_q_lens,
             q_offsets,
@@ -961,36 +957,31 @@ def ragged_paged_attention(
             computer_cls=computer_cls,
             extra_scalars=extra_scalars,
         )
-        # One kernel writes the new tokens: the decode one, which runs first.
-        writes = kv_page_writes if mode == configs.RpaCase.DECODE else None
-        result = kernel.rpa_kernel(
-            cu_q_lens,
-            q_offsets,
-            kv_cache_lens,
-            kv_new_lens,
-            schedule_hbm,
-            o_hbm_alias_q_hbm,
-            new_kv_hbm,
-            kv_cache,
-            lse_hbm_in,
-            cfgs=cfgs,
-            computer_cls=computer_cls,
-            page_writes=writes,
-            distribution=None if writes is None else distribution.astype(jnp.int32),
-        )
-        if return_lse:
-            o_out, kv_out, lse_out = result
-        else:
-            o_out, kv_out, _ = result
-            lse_out = None
-        return o_out, kv_out, lse_out
+        return cfgs, schedule_hbm
 
-    o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
-        configs.RpaCase.DECODE, q_hbm, kv_cache, lse_hbm_init
+    # The decode and the mixed kernels run as one pallas_call, decode first:
+    # a step with no sequence for one of them does not pay its launch.
+    phases, schedules = zip(
+        phase(configs.RpaCase.DECODE), phase(configs.RpaCase.MIXED), strict=True
     )
-    o_hbm_alias_q_hbm, kv_cache, lse_hbm = run_rpa_kernel(
-        configs.RpaCase.MIXED, o_hbm_alias_q_hbm, kv_cache, lse_hbm
+    result = kernel.rpa_kernel(
+        cu_q_lens,
+        q_offsets,
+        kv_cache_lens,
+        kv_new_lens,
+        schedules,
+        q_hbm,
+        new_kv_hbm,
+        kv_cache,
+        lse_hbm_init,
+        phases=phases,
+        computer_cls=computer_cls,
+        page_writes=kv_page_writes,
+        distribution=(
+            None if kv_page_writes is None else distribution.astype(jnp.int32)
+        ),
     )
+    o_hbm_alias_q_hbm, kv_cache, lse_hbm = result
 
     num_q_heads_per_kv_head = num_q_heads // num_kv_heads
     if return_raw_output:

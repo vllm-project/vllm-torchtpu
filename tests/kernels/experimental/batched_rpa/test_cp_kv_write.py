@@ -196,21 +196,21 @@ def _cache_pass_jaxpr(t, scope, writes_shape=(4, MAX_SEQS)):
     )(_pool(SEQ, 0), writes)
 
 
-def test_cache_pass_writes_in_its_decode_kernel_only():
-    """With kv_page_writes, the decode kernel takes the writes and the
-    distribution as two more scalar operands; the mixed kernel does not."""
+def test_cache_pass_writes_in_its_decode_phase():
+    """With kv_page_writes, the pass's one kernel takes the writes and the
+    distribution as two more scalar operands."""
 
     def operands(writes_shape):
         closed = _cache_pass_jaxpr(64, configs.AttentionScope.CACHE_ONLY, writes_shape)
-        return {
-            eqn.params["name"].split("-")[0]: len(eqn.invars)
+        (rpa,) = [
+            eqn
             for eqn in closed.jaxpr.eqns
             if eqn.primitive.name == "pallas_call"
-            and eqn.params["name"].startswith(("RPAd-", "RPAm-"))
-        }
+            and eqn.params["name"].startswith("RPAd-")
+        ]
+        return len(rpa.invars)
 
-    plain, writing = operands(None), operands((4, MAX_SEQS))
-    assert writing == {"RPAd": plain["RPAd"] + 2, "RPAm": plain["RPAm"]}
+    assert operands((4, MAX_SEQS)) == operands(None) + 2
 
 
 @pytest.mark.parametrize(

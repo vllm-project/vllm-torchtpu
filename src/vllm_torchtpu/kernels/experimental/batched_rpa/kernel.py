@@ -14,7 +14,7 @@
 
 import dataclasses
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import cast
 
 import jax
@@ -903,13 +903,13 @@ def rpa_kernel(
     q_offsets: jax.Array,
     kv_cache_lens: jax.Array,
     kv_new_lens: jax.Array,
-    schedule_hbm: schedule.RpaSchedule,
+    schedules: Sequence[schedule.RpaSchedule],
     q_hbm: jax.Array,
     new_kv_hbm: jax.Array,
     kv_cache_hbm: jax.Array,
     lse_hbm: jax.Array | None,
     *,
-    cfgs: configs.RpaConfigs,
+    phases: Sequence[configs.RpaConfigs],
     computer_cls: type[schedule.BaseMetadataComputer] = schedule.BaseMetadataComputer,
     page_writes: jax.Array | None = None,
     distribution: jax.Array | None = None,
@@ -923,8 +923,8 @@ def rpa_kernel(
         q_offsets: [max_num_seqs]. Token offset for queries in each sequence.
         kv_cache_lens: [max_num_seqs]. Existing kv cache length of each sequence.
         kv_new_lens: [max_num_seqs]. New kv length of each sequence.
-        schedule_hbm: Output of scheduler kernel. It informs which: 1. seqs 2. q
-            block 3. kv block that should be processed at a given step.
+        schedules: Output of the scheduler kernel per phase. It informs which:
+            1. seqs 2. q block 3. kv block that should be processed at a step.
         q_hbm: [max_num_tokens, num_q_heads_per_kv_heads, cdiv(num_kv_heads,
             q_packing), q_packing, head_dim]. Output of q projection that has been
             pre-processed to align with existing kv cache data layout.
@@ -937,11 +937,15 @@ def rpa_kernel(
         lse_hbm: pre-allocated buffer for LSE output, or a jax.ShapeDtypeStruct
             for a fresh output whose rows this call does not reach stay
             unwritten. None when return_lse=False.
-        cfgs: Configuration of the kernel.
+        phases: Configuration of each phase (e.g. the decode and the mixed
+            kernel of a call), run in turn as one pallas_call, each over its
+            schedule: a phase with no step costs a few scalar reads, not a
+            launch.
         page_writes: `cp_kv_write.page_writes` of the step, or None. If set
-            (SEQ_ALONG_LANE pages), the kernel also writes the new tokens of
-            sequences [0, distribution[2]) into those pages of kv_cache_hbm,
-            as `cp_kv_write.write_new_kv_cp` would, while its own DMAs fly.
+            (SEQ_ALONG_LANE pages), the first (decode) phase also writes the
+            new tokens of sequences [0, distribution[2]) into those pages of
+            kv_cache_hbm, as `cp_kv_write.write_new_kv_cp` would, while its
+            own DMAs fly.
         distribution: as for `wrapper.ragged_paged_attention`; with
             page_writes only.
 
@@ -951,10 +955,14 @@ def rpa_kernel(
             head_dim]. Result of new kv cache.
         lse_out: [max_num_tokens, num_q_heads] LSE values, or None.
     """
+    cfgs = phases[0]
+    assert len(schedules) == len(phases)
+    assert all(c.serve == cfgs.serve for c in phases)
     return_lse = cfgs.serve.return_lse
     fresh_lse = isinstance(lse_hbm, jax.ShapeDtypeStruct)
     writes_new_kv = page_writes is not None
     if writes_new_kv:
+        assert cfgs.mode == configs.RpaCase.DECODE
         assert cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
         assert distribution is not None
         max_pages = min(q_hbm.shape[1], page_writes.shape[1])
@@ -987,7 +995,7 @@ def rpa_kernel(
         kv_cache_lens_ref: jax.Ref,
         kv_new_lens_ref: jax.Ref,
         # Inputs.
-        schedule_hbm_ref: schedule.RpaSchedule,
+        schedule_hbm_refs: tuple[schedule.RpaSchedule, ...],
         q_hbm_ref: jax.Ref,
         new_kv_hbm_ref: jax.Ref,
         kv_cache_hbm_ref: jax.Ref,
@@ -1004,262 +1012,269 @@ def rpa_kernel(
         if lse_hbm_ref is None:
             lse_hbm_ref = o_lse_hbm_ref
 
-        q_alloc, kv_cache_alloc, o_alloc, lse_alloc = create_allocs(
-            kv_cache_hbm_ref, q_hbm_ref, lse_hbm_ref, cfgs
-        )
-
-        actual_steps = schedule_hbm_ref.actual_steps[0]
-        num_safe_step_iterations = pl.cdiv(actual_steps, cfgs.max_steps_ub)
-
-        @pl.with_scoped(
-            final_allocs=(q_alloc, kv_cache_alloc, o_alloc, lse_alloc),
-            schedule_ref=computer_cls.get_rpa_schedule(cfgs).scratch_shapes(),
-            # [0]: the schedule fetch; [1]: the resident query's.
-            dma_sem=pltpu.SemaphoreType.DMA((2,)),
-            q_resident_ref=(
-                pltpu.VMEM(cfgs.q_resident_shape, cfgs.serve.dtype_q)
-                if cfgs.q_resident
-                else None
-            ),
-            writer_scratch=writer_scratch if writes_new_kv else None,
-            scratches=(
-                pltpu.VMEM(
-                    cfgs.lm_scratch_shape,
-                    dtype=cfgs.serve.dtype_out,
-                ),  # m
-                pltpu.VMEM(
-                    cfgs.lm_scratch_shape,
-                    dtype=cfgs.serve.dtype_out,
-                ),  # l
-                pltpu.VMEM(
-                    cfgs.acc_scratch_shape,
-                    dtype=cfgs.serve.dtype_out,
-                ),  # acc
-            ),
-        )
-        def _run(
-            final_allocs,
-            schedule_ref,
-            dma_sem,
-            q_resident_ref,
-            writer_scratch,
-            scratches,
-        ):
-            q_alloc, kv_cache_alloc, o_alloc, lse_alloc = final_allocs
-            writer = None
-            if writes_new_kv:
-                page_writes_ref, distribution_ref = writes_refs
-                writer = stitch_utils.PageWriter(
-                    page_writes_ref,
-                    distribution_ref[2],
-                    new_kv_hbm_ref,
-                    kv_cache_hbm_ref,
-                    *writer_scratch,
-                )
-                # The page reads land while the schedule and the first KV
-                # blocks are fetched; the stitch runs in step 0's fetch wait.
-                writer.start()
-            num_tokens = cfgs.serve.total_q_tokens
-            q_resident_copy = (
-                pltpu.make_async_copy(
-                    q_hbm_ref,
-                    q_resident_ref.at[:, pl.ds(0, num_tokens)],
-                    dma_sem.at[1],
-                )
-                if cfgs.q_resident
-                else None
+        def run_phase(cfgs, schedule_hbm_ref, writes_refs):
+            q_alloc, kv_cache_alloc, o_alloc, lse_alloc = create_allocs(
+                kv_cache_hbm_ref, q_hbm_ref, lse_hbm_ref, cfgs
             )
 
-            # Skip dead VMEM initialization when the kernel has no scheduled steps
-            # (e.g. RPAm on pure-decode steps).
-            @pl.when(actual_steps > 0)
-            def _init_vmem():
-                # Initialize Q to zeros to prevent NaN pollution.
-                #
-                # When a query block is partially filled, tail slots in
-                # uninitialized VMEM may contain residual NaNs. In our
-                # implementation, invalid Q rows bypass invalid row masking and
-                # produce NaNs in p_rowsum and later pollute l_scratch and
-                # acc_scratch. Once l_scratch / acc_scratch becomes NaN,
-                # subsequent iterations cannot recover (0 * NaN = NaN).
+            actual_steps = schedule_hbm_ref.actual_steps[0]
+            num_safe_step_iterations = pl.cdiv(actual_steps, cfgs.max_steps_ub)
 
-                # Initialize KV cache to zeros.
-                # When performing p * v, we perform causal masking on lhs (p) by
-                # zeroing out columns that should not be processed for a given
-                # row. Even if we don't perform masking on rows of rhs (v), the
-                # output is still correct since the result of multiplication will
-                # be zero thanks to zero on lhs. However, this assumption does
-                # not hold if a row of rhs has NaNs. To avoid this, we initialize
-                # scratch memory with finite values. Even if the scratch memory
-                # is storing kv cache from previous step, as long as the data is
-                # not NaNs, there will be no numeric concerns. Calls that
-                # select out every unfetched entry skip it
-                # (`RpaConfigs.zeroes_kv_window`).
-                if q_resident_copy is not None:
-                    q_resident_copy.start()
-                scratches[0][...] = jnp.full_like(scratches[0], -jnp.inf)
-
-                num_lanes = pltpu.get_tpu_info().num_lanes
-                if q_resident_copy is None:
-                    q_zeroed = q_alloc.window_ref
-                else:
-                    q_zeroed = q_resident_ref.at[:, pl.ds(num_tokens, cfgs.bq_sz)]
-                zeroed = [
-                    scratches[1],
-                    scratches[2],
-                    q_zeroed.bitcast(jnp.uint32).reshape(-1, num_lanes),
-                ]
-                if cfgs.zeroes_kv_window:
-                    zeroed.append(
-                        kv_cache_alloc.window_ref.bitcast(jnp.uint32).reshape(
-                            -1, num_lanes
-                        )
+            @pl.with_scoped(
+                final_allocs=(q_alloc, kv_cache_alloc, o_alloc, lse_alloc),
+                schedule_ref=computer_cls.get_rpa_schedule(cfgs).scratch_shapes(),
+                # [0]: the schedule fetch; [1]: the resident query's.
+                dma_sem=pltpu.SemaphoreType.DMA((2,)),
+                q_resident_ref=(
+                    pltpu.VMEM(cfgs.q_resident_shape, cfgs.serve.dtype_q)
+                    if cfgs.q_resident
+                    else None
+                ),
+                writer_scratch=writer_scratch if writes_refs else None,
+                scratches=(
+                    pltpu.VMEM(
+                        cfgs.lm_scratch_shape,
+                        dtype=cfgs.serve.dtype_out,
+                    ),  # m
+                    pltpu.VMEM(
+                        cfgs.lm_scratch_shape,
+                        dtype=cfgs.serve.dtype_out,
+                    ),  # l
+                    pltpu.VMEM(
+                        cfgs.acc_scratch_shape,
+                        dtype=cfgs.serve.dtype_out,
+                    ),  # acc
+                ),
+            )
+            def _run(
+                final_allocs,
+                schedule_ref,
+                dma_sem,
+                q_resident_ref,
+                writer_scratch,
+                scratches,
+            ):
+                q_alloc, kv_cache_alloc, o_alloc, lse_alloc = final_allocs
+                writer = None
+                if writes_refs:
+                    page_writes_ref, distribution_ref = writes_refs
+                    writer = stitch_utils.PageWriter(
+                        page_writes_ref,
+                        distribution_ref[2],
+                        new_kv_hbm_ref,
+                        kv_cache_hbm_ref,
+                        *writer_scratch,
                     )
-
-                # Explicitly zero out scratches and Q/KV buffers.
-                for ref in zeroed:
-                    ref[...] = jnp.zeros_like(ref)
-
-            def execute_schedule_chunk(start_step, num_steps):
-                # All reads are aligned to 128 and some extra steps are copied in the
-                # process.
-                aligned_start_step = (start_step // 128) * 128
-                prefix_steps = start_step - aligned_start_step
-
-                flat_hbm = jax.tree_util.tree_leaves(schedule_hbm_ref)
-                flat_smem = jax.tree_util.tree_leaves(schedule_ref)
-                dma_list = []
-                for h, s in zip(flat_hbm, flat_smem):
-                    if jax.typeof(h).memory_space == pltpu.HBM:
-                        element_size = s.shape[0] // cfgs.max_steps_ub
-                        read_size = element_size * (num_steps + prefix_steps)
-                        read_size = utils.align_to(read_size, 1024)
-                        read_size = jnp.minimum(read_size, s.shape[0])
-
-                        src_off = element_size * aligned_start_step
-                        src_off = pl.multiple_of(src_off, 128)
-
-                        copy = pltpu.make_async_copy(
-                            h.at[pl.ds(src_off, read_size)],
-                            s.at[pl.ds(0, read_size)],
-                            dma_sem.at[0],
-                        )
-                        copy.start()
-                        dma_list.append(copy)
-                jax.tree.map(lambda x: x.wait(), dma_list)
-
-                total_steps = num_steps + prefix_steps
-                kv_bound = kv_cache_alloc.bind(
-                    src_ref=(kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref),
-                    dst_ref=(kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref),
-                )
-                q_bound = (
-                    None
-                    if q_alloc is None
-                    else q_alloc.bind(src_ref=(q_hbm_ref, schedule_ref))
-                )
-                o_bound = o_alloc.bind(dst_ref=(o_hbm_ref, schedule_ref))
-                lse_bound = (
-                    lse_alloc.bind(dst_ref=(lse_hbm_ref, schedule_ref))
-                    if return_lse
+                    # The page reads land while the schedule and the first KV
+                    # blocks are fetched; the stitch runs in step 0's fetch wait.
+                    writer.start()
+                num_tokens = cfgs.serve.total_q_tokens
+                q_resident_copy = (
+                    pltpu.make_async_copy(
+                        q_hbm_ref,
+                        q_resident_ref.at[:, pl.ds(0, num_tokens)],
+                        dma_sem.at[1],
+                    )
+                    if cfgs.q_resident
                     else None
                 )
 
-                def compute_fn(
-                    step,
-                    slot,
-                    total_steps,
-                    out_slot,
-                    start_next_fetch,
-                    start_kv_writeback,
-                ):
-                    del total_steps
+                # Skip dead VMEM initialization when the kernel has no scheduled steps
+                # (e.g. RPAm on pure-decode steps).
+                @pl.when(actual_steps > 0)
+                def _init_vmem():
+                    # Initialize Q to zeros to prevent NaN pollution.
+                    #
+                    # When a query block is partially filled, tail slots in
+                    # uninitialized VMEM may contain residual NaNs. In our
+                    # implementation, invalid Q rows bypass invalid row masking and
+                    # produce NaNs in p_rowsum and later pollute l_scratch and
+                    # acc_scratch. Once l_scratch / acc_scratch becomes NaN,
+                    # subsequent iterations cannot recover (0 * NaN = NaN).
 
-                    def body(body_cfgs):
-                        rpa_body(
-                            step,
-                            slot,
-                            q_resident_ref
-                            if q_alloc is None
-                            else q_alloc.window_ref.at[slot],
-                            kv_cache_alloc.window_ref.at[slot],
-                            o_alloc.window_ref.at[out_slot],
-                            lse_alloc.window_ref.at[out_slot] if return_lse else None,
-                            schedule_ref,
-                            scratches[0],
-                            scratches[1],
-                            scratches[2],
-                            cu_q_lens_ref=cu_q_lens_ref,
-                            q_offsets_ref=q_offsets_ref,
-                            kv_cache_lens_ref=kv_cache_lens_ref,
-                            kv_new_lens_ref=kv_new_lens_ref,
-                            cfgs=body_cfgs,
-                            start_next_fetch=start_next_fetch,
-                            start_kv_writeback=start_kv_writeback,
-                            q_resident=cfgs.q_resident,
+                    # Initialize KV cache to zeros.
+                    # When performing p * v, we perform causal masking on lhs (p) by
+                    # zeroing out columns that should not be processed for a given
+                    # row. Even if we don't perform masking on rows of rhs (v), the
+                    # output is still correct since the result of multiplication will
+                    # be zero thanks to zero on lhs. However, this assumption does
+                    # not hold if a row of rhs has NaNs. To avoid this, we initialize
+                    # scratch memory with finite values. Even if the scratch memory
+                    # is storing kv cache from previous step, as long as the data is
+                    # not NaNs, there will be no numeric concerns. Calls that
+                    # select out every unfetched entry skip it
+                    # (`RpaConfigs.zeroes_kv_window`).
+                    if q_resident_copy is not None:
+                        q_resident_copy.start()
+                    scratches[0][...] = jnp.full_like(scratches[0], -jnp.inf)
+
+                    num_lanes = pltpu.get_tpu_info().num_lanes
+                    if q_resident_copy is None:
+                        q_zeroed = q_alloc.window_ref
+                    else:
+                        q_zeroed = q_resident_ref.at[:, pl.ds(num_tokens, cfgs.bq_sz)]
+                    zeroed = [
+                        scratches[1],
+                        scratches[2],
+                        q_zeroed.bitcast(jnp.uint32).reshape(-1, num_lanes),
+                    ]
+                    if cfgs.zeroes_kv_window:
+                        zeroed.append(
+                            kv_cache_alloc.window_ref.bitcast(jnp.uint32).reshape(
+                                -1, num_lanes
+                            )
                         )
 
-                    if cfgs.mode != configs.RpaCase.DECODE or cfgs.batch_size < 2:
-                        body(cfgs)
-                        return
-                    # The schedule fills lanes in order (the computers'
-                    # k_loop and flush_carry), so a decode call's last step
-                    # may leave lanes empty: when its second half is, the
-                    # step computes the first half only, and leaves a carry
-                    # that no later step reads.
-                    half = dataclasses.replace(
-                        cfgs,
-                        block=dataclasses.replace(
-                            cfgs.block, batch_size=cfgs.batch_size // 2
-                        ),
+                    # Explicitly zero out scratches and Q/KV buffers.
+                    for ref in zeroed:
+                        ref[...] = jnp.zeros_like(ref)
+
+                def execute_schedule_chunk(start_step, num_steps):
+                    # All reads are aligned to 128 and some extra steps are
+                    # copied in the process.
+                    aligned_start_step = (start_step // 128) * 128
+                    prefix_steps = start_step - aligned_start_step
+
+                    flat_hbm = jax.tree_util.tree_leaves(schedule_hbm_ref)
+                    flat_smem = jax.tree_util.tree_leaves(schedule_ref)
+                    dma_list = []
+                    for h, s in zip(flat_hbm, flat_smem):
+                        if jax.typeof(h).memory_space == pltpu.HBM:
+                            element_size = s.shape[0] // cfgs.max_steps_ub
+                            read_size = element_size * (num_steps + prefix_steps)
+                            read_size = utils.align_to(read_size, 1024)
+                            read_size = jnp.minimum(read_size, s.shape[0])
+
+                            src_off = element_size * aligned_start_step
+                            src_off = pl.multiple_of(src_off, 128)
+
+                            copy = pltpu.make_async_copy(
+                                h.at[pl.ds(src_off, read_size)],
+                                s.at[pl.ds(0, read_size)],
+                                dma_sem.at[0],
+                            )
+                            copy.start()
+                            dma_list.append(copy)
+                    jax.tree.map(lambda x: x.wait(), dma_list)
+
+                    total_steps = num_steps + prefix_steps
+                    kv_bound = kv_cache_alloc.bind(
+                        src_ref=(kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref),
+                        dst_ref=(kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref),
                     )
-                    half_empty = functools.reduce(
-                        jnp.logical_and,
-                        [
-                            schedule_ref.s_idx[step, b] == -1
-                            for b in range(half.batch_size, cfgs.batch_size)
-                        ],
+                    q_bound = (
+                        None
+                        if q_alloc is None
+                        else q_alloc.bind(src_ref=(q_hbm_ref, schedule_ref))
                     )
-                    pl.when(half_empty)(lambda: body(half))
-                    pl.when(jnp.logical_not(half_empty))(lambda: body(cfgs))
+                    o_bound = o_alloc.bind(dst_ref=(o_hbm_ref, schedule_ref))
+                    lse_bound = (
+                        lse_alloc.bind(dst_ref=(lse_hbm_ref, schedule_ref))
+                        if return_lse
+                        else None
+                    )
 
-                after_prologue = None
-                if q_resident_copy is not None or writer is not None:
-                    # Waits for what is fetched once per call, and the
-                    # new-token stitch: in the first chunk only.
-                    def after_prologue():
-                        @pl.when(start_step == 0)
-                        def _():
-                            if q_resident_copy is not None:
-                                q_resident_copy.wait()
-                            if writer is not None:
-                                writer.stitch()
+                    def compute_fn(
+                        step,
+                        slot,
+                        total_steps,
+                        out_slot,
+                        start_next_fetch,
+                        start_kv_writeback,
+                    ):
+                        del total_steps
 
-                pipeline.run_manual_triple_buffer(
-                    total_steps,
-                    compute_fn,
-                    q_bound,
-                    o_bound,
-                    kv_bound,
-                    lse_bref=lse_bound,
-                    after_prologue=after_prologue,
-                )
+                        def body(body_cfgs):
+                            rpa_body(
+                                step,
+                                slot,
+                                q_resident_ref
+                                if q_alloc is None
+                                else q_alloc.window_ref.at[slot],
+                                kv_cache_alloc.window_ref.at[slot],
+                                o_alloc.window_ref.at[out_slot],
+                                lse_alloc.window_ref.at[out_slot]
+                                if return_lse
+                                else None,
+                                schedule_ref,
+                                scratches[0],
+                                scratches[1],
+                                scratches[2],
+                                cu_q_lens_ref=cu_q_lens_ref,
+                                q_offsets_ref=q_offsets_ref,
+                                kv_cache_lens_ref=kv_cache_lens_ref,
+                                kv_new_lens_ref=kv_new_lens_ref,
+                                cfgs=body_cfgs,
+                                start_next_fetch=start_next_fetch,
+                                start_kv_writeback=start_kv_writeback,
+                                q_resident=cfgs.q_resident,
+                            )
 
-            @pl.loop(0, num_safe_step_iterations)
-            def loop_body(step_idx):
-                start = step_idx * cfgs.max_steps_ub
-                rem = actual_steps % cfgs.max_steps_ub
-                last_step_size = jnp.where(rem == 0, cfgs.max_steps_ub, rem)
-                is_last_step = step_idx == num_safe_step_iterations - 1
-                size = jnp.where(is_last_step, last_step_size, cfgs.max_steps_ub)
+                        if cfgs.mode != configs.RpaCase.DECODE or cfgs.batch_size < 2:
+                            body(cfgs)
+                            return
+                        # The schedule fills lanes in order (the computers'
+                        # k_loop and flush_carry), so a decode call's last step
+                        # may leave lanes empty: when its second half is, the
+                        # step computes the first half only, and leaves a carry
+                        # that no later step reads.
+                        half = dataclasses.replace(
+                            cfgs,
+                            block=dataclasses.replace(
+                                cfgs.block, batch_size=cfgs.batch_size // 2
+                            ),
+                        )
+                        half_empty = functools.reduce(
+                            jnp.logical_and,
+                            [
+                                schedule_ref.s_idx[step, b] == -1
+                                for b in range(half.batch_size, cfgs.batch_size)
+                            ],
+                        )
+                        pl.when(half_empty)(lambda: body(half))
+                        pl.when(jnp.logical_not(half_empty))(lambda: body(cfgs))
 
-                execute_schedule_chunk(start, size)
+                    after_prologue = None
+                    if q_resident_copy is not None or writer is not None:
+                        # Waits for what is fetched once per call, and the
+                        # new-token stitch: in the first chunk only.
+                        def after_prologue():
+                            @pl.when(start_step == 0)
+                            def _():
+                                if q_resident_copy is not None:
+                                    q_resident_copy.wait()
+                                if writer is not None:
+                                    writer.stitch()
 
-            if writer is not None:
-                pl.when(actual_steps == 0)(writer.stitch)
-                writer.wait()
+                    pipeline.run_manual_triple_buffer(
+                        total_steps,
+                        compute_fn,
+                        q_bound,
+                        o_bound,
+                        kv_bound,
+                        lse_bref=lse_bound,
+                        after_prologue=after_prologue,
+                    )
 
-        _run()
+                @pl.loop(0, num_safe_step_iterations)
+                def loop_body(step_idx):
+                    start = step_idx * cfgs.max_steps_ub
+                    rem = actual_steps % cfgs.max_steps_ub
+                    last_step_size = jnp.where(rem == 0, cfgs.max_steps_ub, rem)
+                    is_last_step = step_idx == num_safe_step_iterations - 1
+                    size = jnp.where(is_last_step, last_step_size, cfgs.max_steps_ub)
+
+                    execute_schedule_chunk(start, size)
+
+                if writer is not None:
+                    pl.when(actual_steps == 0)(writer.stitch)
+                    writer.wait()
+
+            _run()
+
+        # The phases run in turn; a phase with no step pays a few scalar reads.
+        for i, (cfgs_i, schedule_hbm_ref) in enumerate(zip(phases, schedule_hbm_refs)):
+            run_phase(cfgs_i, schedule_hbm_ref, writes_refs if i == 0 else ())
 
     scalar_prefetches = (
         cu_q_lens,
@@ -1274,7 +1289,8 @@ def rpa_kernel(
 
     out_shape = [q_hbm, kv_cache_hbm, lse_hbm if return_lse else None]
 
-    schedule_leaves = len(jax.tree_util.tree_leaves(schedule_hbm))
+    schedules = tuple(schedules)
+    schedule_leaves = len(jax.tree_util.tree_leaves(schedules))
     input_output_aliases = {
         num_active_scalers + schedule_leaves: 0,
         num_active_scalers + schedule_leaves + 2: 1,
@@ -1290,7 +1306,7 @@ def rpa_kernel(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=num_scalar_prefetch,
             in_specs=[
-                schedule_hbm.in_specs(),
+                tuple(sched.in_specs() for sched in schedules),
                 pl.BlockSpec(memory_space=pltpu.HBM),  # q_hbm_ref
                 pl.BlockSpec(memory_space=pltpu.HBM),  # new_kv_hbm_ref
                 pl.BlockSpec(memory_space=pltpu.HBM),  # kv_cache_hbm_ref
@@ -1312,11 +1328,19 @@ def rpa_kernel(
             },
         ),
         input_output_aliases=input_output_aliases,
-        name=get_kernel_name(cfgs),
-        metadata=get_kernel_metadata(cfgs),
+        name=get_kernel_name(cfgs)
+        + "".join(
+            f"_{c.mode.symbol}-b{c.batch_size}-q{c.bq_sz}-k{c.bkv_sz}"
+            for c in phases[1:]
+        ),
+        metadata={
+            f"{c.mode.symbol}.{k}": v
+            for c in phases
+            for k, v in get_kernel_metadata(c).items()
+        },
     )(
         *scalar_prefetches,
-        schedule_hbm,
+        schedules,
         q_hbm,
         new_kv_hbm,
         kv_cache_hbm,

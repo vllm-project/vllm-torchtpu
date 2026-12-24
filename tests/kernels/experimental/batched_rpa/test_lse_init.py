@@ -45,7 +45,7 @@ def _stub_kernels(monkeypatch):
     monkeypatch.setattr(schedule, "generate_rpa_metadata", lambda *a, **k: None)
     calls = []
 
-    def rpa_kernel(*args, cfgs, computer_cls, page_writes=None, distribution=None):
+    def rpa_kernel(*args, phases, computer_cls, page_writes=None, distribution=None):
         q_hbm, kv_cache_hbm, lse_hbm = args[5], args[7], args[8]
         calls.append(type(lse_hbm))
         if isinstance(lse_hbm, jax.ShapeDtypeStruct):
@@ -106,8 +106,8 @@ def test_unreached_rows_are_neg_inf(case, _stub_kernels):
     q_lens, kv_lens = CASES[case]
     rank = 3
     lse, cu, lens = _run(q_lens, kv_lens, rank, init_lse=False)
-    # DECODE gets the fresh output, MIXED the buffer DECODE returned.
-    assert [c is jax.ShapeDtypeStruct for c in _stub_kernels] == [True, False]
+    # The one kernel (the decode and the mixed phase) gets the fresh output.
+    assert [c is jax.ShapeDtypeStruct for c in _stub_kernels] == [True]
     want = np.full((T, H), -np.inf, np.float32)
     for s, q_len in enumerate(q_lens):
         cached = lens[s] - q_len

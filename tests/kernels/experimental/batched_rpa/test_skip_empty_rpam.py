@@ -89,13 +89,14 @@ def test_rpa_kernel_guards_vmem_init_on_actual_steps(kv_layout: configs.KVLayout
         for eqn in _find_pallas_eqns(closed.jaxpr)
         if eqn.params.get("name", "").startswith(("RPAd-", "RPAm-"))
     ]
-    assert len(rpa_eqns) == 2
+    # One kernel runs the decode and the mixed phase, each in its own scope.
+    (eqn,) = rpa_eqns
+    inner = eqn.params["jaxpr"]
+    scoped_phases = [e for e in inner.eqns if e.primitive.name == "run_scoped"]
+    assert len(scoped_phases) == 2
 
-    for eqn in rpa_eqns:
-        inner = eqn.params["jaxpr"]
-        scoped = [e for e in inner.eqns if e.primitive.name == "run_scoped"]
-        assert len(scoped) == 1
-        scoped_jaxpr = scoped[0].params["jaxpr"]
+    for scoped in scoped_phases:
+        scoped_jaxpr = scoped.params["jaxpr"]
         scoped_eqns = scoped_jaxpr.eqns
 
         # No unconditional VMEM stores may execute outside the init cond or loop.
@@ -120,7 +121,7 @@ def test_rpa_kernel_guards_vmem_init_on_actual_steps(kv_layout: configs.KVLayout
         )
         lhs, rhs = pred_eqn.invars
         assert isinstance(rhs, jax_core.Literal) and rhs.val == 0
-        constvar_to_outer = dict(zip(scoped_jaxpr.constvars, scoped[0].invars))
+        constvar_to_outer = dict(zip(scoped_jaxpr.constvars, scoped.invars))
         inner_producer = {e.outvars[0]: e for e in inner.eqns if len(e.outvars) == 1}
         load_eqn = inner_producer[constvar_to_outer[lhs]]
         assert load_eqn.primitive.name == "get"
