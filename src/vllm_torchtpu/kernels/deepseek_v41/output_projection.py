@@ -61,6 +61,21 @@ TWO_TILE_MIN = 416
 # Row granule of the 2D output DMA: Mosaic rejects bf16 row slices that are
 # not whole (16, 128) tiles (v7: T = 1, 100, 300 failed to compile).
 STORE_ROWS = 16
+# Prefill tiling: halving the wo_b window (1024 -> 512) cuts weight staging
+# VMEM from 24 to 12 MiB so 512-row tiles fit with full depth-3 rings.
+PREFILL_MAX_TILE = 512
+PREFILL_WINDOW = 2 * MXU_TILE
+_PREFILL_MOSAIC_FLAGS = {
+    "XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True,
+    "XLA_ENABLE_LRU_FREE_REG_ASSIGNMENT": False,
+}
+
+
+def _prefill_tile_and_window(total: int) -> tuple[int, int]:
+    """Return ``(max_tile, window)``; decode keeps ``(352, 1024)``."""
+    if total >= TWO_TILE_MIN:
+        return PREFILL_MAX_TILE, PREFILL_WINDOW
+    return MAX_TILE, WINDOW
 
 
 def is_supported(
@@ -96,6 +111,7 @@ def _kernel(
     *refs,
     tokens: int,
     start: int | None,
+    in_start: int = 0,
 ):
     # start None: grid step i covers rows i * tokens, found at run time, so
     # the full tiles share one body for any token count. A static start > 0
@@ -105,7 +121,7 @@ def _kernel(
         start = pl.multiple_of(pl.program_id(0) * tokens, QUANT_ROWS)
     elif start:
         refs = refs[1:]
-    _tile(x, wa, sa, wb, sb, *refs, start=start, tokens=tokens)
+    _tile(x, wa, sa, wb, sb, *refs, start=start, tokens=tokens, in_start=in_start)
 
 
 def _tile(
@@ -137,11 +153,13 @@ def _tile(
     *,
     start: int | jax.Array,
     tokens: int,
+    in_start: int = 0,
 ):
     rows_p = y.shape[0]
     groups = x.shape[1] // HEADS_PER_GROUP
     width = wa.shape[1] // groups
-    windows = wb.shape[1] // WINDOW
+    win = wbb.shape[2]
+    windows = wb.shape[1] // win
     chunks = rows_p // QUANT_ROWS
     group_depth, window_depth = xb.shape[0], wbb.shape[0]
 
@@ -153,8 +171,9 @@ def _tile(
         return jnp.where(slot == depth - 1, 0, slot + 1)
 
     def x_copy(g, slot):
+        row_start = pl.multiple_of(in_start + start, QUANT_ROWS) if in_start else start
         return pltpu.make_async_copy(
-            x.at[pl.ds(start, tokens), pl.ds(g * HEADS_PER_GROUP, HEADS_PER_GROUP)],
+            x.at[pl.ds(row_start, tokens), pl.ds(g * HEADS_PER_GROUP, HEADS_PER_GROUP)],
             xb.at[slot, pl.ds(0, tokens)],
             xsem.at[slot],
         )
@@ -168,7 +187,7 @@ def _tile(
 
     def wb_copy(i, slot):
         return pltpu.make_async_copy(
-            wb.at[:, pl.ds(i * WINDOW, WINDOW)],
+            wb.at[:, pl.ds(i * win, win)],
             wbb.at[slot],
             bsem.at[slot],
         )
@@ -177,11 +196,12 @@ def _tile(
     # padding rows past the last token, which the caller slices off.
     stored = -(-tokens // STORE_ROWS) * STORE_ROWS
 
-    def out_copy(i):
+    def out_copy(i, oslot=None):
+        slot = i % 2 if oslot is None else oslot
         return pltpu.make_async_copy(
-            ob.at[i % 2, pl.ds(0, stored)],
-            out.at[pl.ds(start, stored), pl.ds(i * WINDOW, WINDOW)],
-            osem.at[i % 2],
+            ob.at[slot, pl.ds(0, stored)],
+            out.at[pl.ds(start, stored), pl.ds(i * win, win)],
+            osem.at[slot],
         )
 
     sa_copy = pltpu.make_async_copy(sa, sav, ssem.at[0])
@@ -406,11 +426,115 @@ def _tile(
         wa_copy(last, last % group_depth).wait()
         project_a(last, last % group_depth, last % 2)
 
+    if win == PREFILL_WINDOW:
+        # Single-pair wo_b (WINDOW=512): each window owns 256 cols on each of
+        # the 2 MXUs. Even windows accumulate into accs[mx][0], odd into
+        # accs[mx][1]; window i - 1 pops right after window i's first K-tile
+        # pair so its epilogue overlaps window i's remaining K-tiles.
+        def pop_single(idx, p, oslot):
+            for mx in range(2):
+                block = mx * MXU_TILE
+                scale = sbv[aligned(idx * win + block, MXU_TILE)][None, :]
+                for m in range(chunks):
+                    r = pl.ds(m * QUANT_ROWS, QUANT_ROWS)
+                    z = pltpu.matmul_pop(accs[mx][p][m])
+                    ob[oslot, r, pl.ds(block, MXU_TILE)] = ((z * xs[r]) * scale).astype(
+                        out.dtype
+                    )
+            out_copy(idx, oslot).start()
+
+        def acc_b_single(slot, p, pop_prev=None):
+            k_pairs = qb.shape[1] // (2 * MXU_TILE)
+
+            def push_s(kb, stage):
+                for mx in range(2):
+                    block = pl.ds(mx * MXU_TILE, MXU_TILE)
+                    pltpu.matmul_push_rhs(
+                        wbb[slot, aligned(kb * MXU_TILE, MXU_TILE), block], stage, mx
+                    )
+
+            def acc_s(kb, stage):
+                for m in range(chunks):
+                    part = qb[
+                        pl.ds(m * QUANT_ROWS, QUANT_ROWS),
+                        aligned(kb * MXU_TILE, MXU_TILE),
+                    ]
+                    for mx in range(2):
+                        pltpu.matmul_acc_lhs(
+                            accs[mx][p][m],
+                            part,
+                            load_staged_rhs=stage if m == 0 else None,
+                        )
+
+            push_s(0, 0)
+            for j in range(k_pairs):
+                kb = 2 * j
+                push_s(kb + 1, 1)
+                acc_s(kb, 0)
+                if j + 1 < k_pairs:
+                    push_s(kb + 2, 0)
+                acc_s(kb + 1, 1)
+                if j == 0 and pop_prev is not None:
+                    pop_prev()
+
+        def refill_b(i, slot):
+            @pl.when(i + window_depth < windows)
+            def _():
+                wb_copy(i + window_depth, slot).start(priority=WEIGHT_PRIORITY)
+
+        with jax.named_scope("op_b_quant"):
+            s = ya[...] * jnp.float32(1.0 / 448.0)
+            xs[...] = jnp.where(s == 0, 1.0, s)
+            wb_copy(0, 0).wait()
+            sb_copy.wait()
+            for r in range(0, rows_p, QUANT_ROWS):
+                rows = pl.ds(r, QUANT_ROWS)
+                scale = xs[rows]
+                for c in range(0, y.shape[1], width):
+                    cols = pl.ds(c, width)
+                    a = y[rows, cols].astype(jnp.float32)
+                    qb[rows, cols] = jnp.clip(a / scale, -448.0, 448.0).astype(qb.dtype)
+            acc_b_single(0, 0)
+        refill_b(0, 0)
+
+        def step_single(i, slot, p):
+            prev_p = 1 - p
+            with jax.named_scope("op_b_window"):
+                wb_copy(i, slot).wait()
+
+                @pl.when(i >= 3)
+                def _():
+                    out_copy(i - 3, prev_p).wait()
+
+                acc_b_single(slot, p, lambda: pop_single(i - 1, prev_p, prev_p))
+            refill_b(i, slot)
+            return succ(slot, window_depth)
+
+        w_pairs = (windows - 1) // 2
+
+        def win_pair(k, slot):
+            i = 2 * k + 1
+            slot = step_single(i, slot, 1)
+            return step_single(i + 1, slot, 0)
+
+        slot_end = jax.lax.fori_loop(0, w_pairs, win_pair, jnp.int32(1))
+        for i in range(1 + 2 * w_pairs, windows):
+            slot_end = step_single(i, slot_end, i % 2)
+
+        with jax.named_scope("op_drain"):
+            last_p = (windows - 1) % 2
+            if windows >= 3:
+                out_copy(windows - 3, last_p).wait()
+            pop_single(windows - 1, last_p, last_p)
+            out_copy(windows - 2, 1 - last_p).wait()
+            out_copy(windows - 1, last_p).wait()
+        return
+
     def project_b(i, slot):
         def epilogue(p, mx, m, z):
             r = pl.ds(m * QUANT_ROWS, QUANT_ROWS)
             block = (2 * mx + p) * MXU_TILE
-            scale = sbv[aligned(i * WINDOW + block, MXU_TILE)][None, :]
+            scale = sbv[aligned(i * win + block, MXU_TILE)][None, :]
             ob[i % 2, r, pl.ds(block, MXU_TILE)] = ((z * xs[r]) * scale).astype(
                 out.dtype
             )
@@ -470,10 +594,25 @@ def _tile(
         out_copy(windows - 1).wait()
 
 
-def _call(x, wa, sa, wb, sb, out, *, tokens: int, count: int, start: int | None):
+def _call(
+    x,
+    wa,
+    sa,
+    wb,
+    sb,
+    out,
+    *,
+    tokens: int,
+    count: int,
+    start: int | None,
+    in_start: int = 0,
+    out_total: int | None = None,
+    window: int = WINDOW,
+):
     """``count`` tiles of ``tokens`` rows as grid steps (start None), or one
     tile at a static ``start``, written into ``out`` (fresh when None)."""
-    total, heads, head_dim = x.shape
+    x_total, heads, head_dim = x.shape
+    total = x_total if out_total is None else out_total
     reduction, features = wa.shape
     width = features // (heads // HEADS_PER_GROUP)
     k, n = wb.shape
@@ -486,8 +625,11 @@ def _call(x, wa, sa, wb, sb, out, *, tokens: int, count: int, start: int | None)
     inputs = (x, wa, sa, wb, sb) + (() if out is None else (out,))
     inputs = tuple(pltpu.with_memory_space_constraint(a, hbm) for a in inputs)
     f32, fp8 = jnp.float32, wa.dtype
+    compiler_kwargs = (
+        {"flags": _PREFILL_MOSAIC_FLAGS} if window == PREFILL_WINDOW else {}
+    )
     return pl.pallas_call(
-        functools.partial(_kernel, tokens=tokens, start=start),
+        functools.partial(_kernel, tokens=tokens, start=start, in_start=in_start),
         out_shape=jax.ShapeDtypeStruct((padded, n), x.dtype),
         grid=(count,),
         in_specs=(pl.BlockSpec(memory_space=hbm),) * len(inputs),
@@ -501,10 +643,10 @@ def _call(x, wa, sa, wb, sb, out, *, tokens: int, count: int, start: int | None)
             pltpu.VMEM((rows, 1), f32),
             pltpu.VMEM((rows, k), fp8),
             pltpu.VMEM((rows, 1), f32),
-            pltpu.VMEM((window_depth, k, WINDOW), fp8),
+            pltpu.VMEM((window_depth, k, window), fp8),
             pltpu.VMEM((1, features), f32),
             pltpu.VMEM((n,), f32),
-            pltpu.VMEM((2, rows, WINDOW), x.dtype),
+            pltpu.VMEM((2, rows, window), x.dtype),
             pltpu.SemaphoreType.DMA((group_depth,)),
             pltpu.SemaphoreType.DMA((group_depth,)),
             pltpu.SemaphoreType.DMA((window_depth,)),
@@ -515,18 +657,30 @@ def _call(x, wa, sa, wb, sb, out, *, tokens: int, count: int, start: int | None)
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=VMEM_LIMIT_BYTES,
+            **compiler_kwargs,
+        ),
+        cost_estimate=pl.CostEstimate(
+            flops=int(2 * count * tokens * (reduction * features + k * n)),
+            transcendentals=0,
+            bytes_accessed=int(
+                count * tokens * heads * head_dim * 2
+                + count * (reduction * features + k * n)
+                + count * tokens * n * 2
+            ),
         ),
         name="fused_output_projection",
     )(*inputs)
 
 
-@jax.jit
+@functools.partial(jax.jit, static_argnames=("row_start", "row_count"))
 def fused_output_projection(
     x: jax.Array,  # [T, 64, 512] bf16
     wa: jax.Array,  # [4096, 8192] fp8
     sa: jax.Array,  # [8192] f32
     wb: jax.Array,  # [8192, 5120] fp8
     sb: jax.Array,  # [5120] f32
+    row_start: int = 0,
+    row_count: int | None = None,
 ) -> jax.Array:
     """``wo_b(wo_a(x))`` for any token count, see ``is_supported``.
 
@@ -536,22 +690,54 @@ def fused_output_projection(
     """
     if not is_supported(x, wa, sa, wb, sb):
         raise ValueError("Fused output projection requires qualified v7 inputs")
-    total = x.shape[0]
+    total = x.shape[0] if row_count is None else row_count
+    assert (
+        row_start % QUANT_ROWS == 0
+        and row_start >= 0
+        and row_start + total <= x.shape[0]
+    )
     groups = x.shape[1] // HEADS_PER_GROUP
     assert len(B_ISSUE) == WINDOW_DEPTH and all(0 <= at < groups for at in B_ISSUE)
     assert groups > GROUP_DEPTH
+    max_tile, window = _prefill_tile_and_window(total)
     # Ordinary JAX primitives cannot consume Pallas memory-space annotations.
     # Reshape before constraining the array at the custom-call boundary.
     sa = sa.reshape(1, wa.shape[1])
-    count, tokens, rest = token_tiles(total)
+    count, tokens, rest = token_tiles(total, max_tile)
     # At most two kernels for any token count: the full tiles as grid steps
     # of one, a shorter remainder tile as a second, static call.
     out = None
     if count:
-        out = _call(x, wa, sa, wb, sb, None, tokens=tokens, count=count, start=None)
+        out = _call(
+            x,
+            wa,
+            sa,
+            wb,
+            sb,
+            None,
+            tokens=tokens,
+            count=count,
+            start=None,
+            in_start=row_start,
+            out_total=total,
+            window=window,
+        )
     if rest:
         start = count * tokens
-        out = _call(x, wa, sa, wb, sb, out, tokens=rest, count=1, start=start)
+        out = _call(
+            x,
+            wa,
+            sa,
+            wb,
+            sb,
+            out,
+            tokens=rest,
+            count=1,
+            start=start,
+            in_start=row_start,
+            out_total=total,
+            window=window,
+        )
     assert out is not None
     return out
 
@@ -561,13 +747,13 @@ def padded_rows(total: int) -> int:
     return -(-total // STORE_ROWS) * STORE_ROWS
 
 
-def token_tiles(total: int) -> tuple[int, int, int]:
+def token_tiles(total: int, max_tile: int = MAX_TILE) -> tuple[int, int, int]:
     """(count, tokens, rest): ``count`` full tiles of ``tokens`` rows, a
-    QUANT_ROWS multiple of at most MAX_TILE, then a shorter last tile of
-    ``rest`` rows (0 if none). One tile up to MAX_TILE is the whole input."""
-    if total <= MAX_TILE:
+    QUANT_ROWS multiple of at most max_tile, then a shorter last tile of
+    ``rest`` rows (0 if none). One tile up to max_tile is the whole input."""
+    if total <= max_tile:
         return 0, 0, total
-    tiles = -(-total // MAX_TILE)
+    tiles = -(-total // max_tile)
     tokens = -(-total // tiles // QUANT_ROWS) * QUANT_ROWS
     count = total // tokens
     return count, tokens, total - count * tokens

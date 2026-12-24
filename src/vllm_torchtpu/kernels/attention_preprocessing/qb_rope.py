@@ -403,6 +403,15 @@ def _segment_call(
             dimension_semantics=("arbitrary", "arbitrary"),
             vmem_limit_bytes=config.vmem_limit_bytes,
         ),
+        cost_estimate=pl.CostEstimate(
+            flops=int(2 * segment * rank * heads * head_dim),
+            transcendentals=0,
+            bytes_accessed=int(
+                2 * segment * rank
+                + rank * heads * head_dim
+                + 2 * segment * heads * head_dim
+            ),
+        ),
         name=f"qb_rope_t{tb}_h{hb}_s{config.output_slots}",
     )(*operands)
 

@@ -97,9 +97,33 @@ a one-copy-per-rank constraint) and vetted with `check_layout.py`:
 `dsv41_flash_dp32_c768` (32 ranks x 13 slots, DSpark draft 5) for DP32 at
 24 requests per rank, `dsv41_flash_dp8_c384_r1` (49 slots) and
 `dsv41_flash_dp8_c384_perm` (48, a permutation) for the single-host
-qualification. `TPU_EXPERT_PLACEMENT=<name|path>` is the harness alias for a
-launcher whose `--additional-config` is fixed; it fills the field in when the
-policy left it out and conflicts with a policy that set a different one.
+qualification, and `dsv41_flash_dp8_prefill_r4` (52 slots, +4 replicas per
+rank) for DP8 cached-extend prefill. `TPU_EXPERT_PLACEMENT=<name|path>` is the
+harness alias for a launcher whose `--additional-config` is fixed; it fills the
+field in when the policy left it out and conflicts with a policy that set a
+different one.
+
+### Cached-extend prefill tuning flags (opt-in)
+
+To overlap split MoE activation `all_gather` collectives with compute during
+DP8 cached-extend prefill using `scripts/dsv41_bench/serve_cached_prefill.sh`,
+pass the shipped layout and opt-in `LIBTPU_INIT_ARGS` flags via the existing
+environment variables:
+
+```bash
+export TPU_MOE_EPLB_DYNAMIC=0
+export TPU_DEEPSEEK_V41_MHC_EARLY_PREP=0
+export TPU_EXPERT_PLACEMENT=dsv41_flash_dp8_prefill_r4
+export DSV41_EXTRA_LIBTPU_ARGS="\
+--xla_all_gather_combiner_threshold_count=0,\
+--xla_max_concurrent_async_all_gathers=4,\
+--xla_tpu_sparse_core_all_gather_latency_multiplier=4.0,\
+--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=1048576,\
+--xla_tpu_sparse_core_ici_overlap_limit=4"
+```
+
+Alternatively, select the layout directly in `--additional-config`:
+`'{"deepseek_v41":{"execution":"ced","moe":"fused_ep_w4a8","expert_layout":"dsv41_flash_dp8_prefill_r4"}}'`.
 
 `ced` deliberately approximates decoder SWA state and is not numerically
 equivalent to a full decoder pass for long prompts. It processes all encoder

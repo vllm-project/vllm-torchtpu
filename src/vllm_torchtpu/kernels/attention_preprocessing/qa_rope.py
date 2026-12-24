@@ -264,6 +264,13 @@ def fused_qa_kv_norm_rope(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=config.vmem_limit_bytes,
         ),
+        cost_estimate=pl.CostEstimate(
+            flops=int(2 * padded * hidden * width),
+            transcendentals=0,
+            bytes_accessed=int(
+                2 * padded * hidden + hidden * width + 2 * padded * width
+            ),
+        ),
         name=f"qa_rope_t{tb}" + ("" if emit_qr else "_kv"),
     )(*operands)
     qr, kv = outputs if emit_qr else (None, outputs[0])

@@ -330,3 +330,16 @@ def test_output_projection_export_preserves_dynamic_tokens(projection_ops):
         Projection(), inputs, dynamic_shapes=({0: tokens}, None, None, None, None)
     )
     assert exported.range_constraints
+
+
+@pytest.mark.cpu_test
+def test_prefill_tile_and_window_keeps_decode_unchanged():
+    """Decode keeps (352, 1024); prefill uses 512-row tiles with 512-col window."""
+    from vllm_torchtpu.kernels.deepseek_v41 import output_projection as fo
+
+    for decode_t in (1, 128, 288, 352):
+        assert fo._prefill_tile_and_window(decode_t) == (fo.MAX_TILE, fo.WINDOW)
+    for prefill_t in (416, 1024, 2048):
+        assert fo._prefill_tile_and_window(prefill_t) == (512, 512)
+    assert fo.token_tiles(1024, 512) == (2, 512, 0)
+    assert fo.token_tiles(2048, 512) == (4, 512, 0)
