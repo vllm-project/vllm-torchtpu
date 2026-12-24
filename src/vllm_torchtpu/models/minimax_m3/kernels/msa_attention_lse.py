@@ -5042,9 +5042,7 @@ WORK_LIST_KERNEL_ENV = "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_KERNEL"
 ONE_CALL_ENV = "TPU_MINIMAX_M3_MSA_DECODE_ONE_CALL"
 # Decode batches: at most this many tokens per KV head (64 requests x 8).
 _DECODE_MAX_TOKENS = 512
-# Decode calls of at least this many rows read q from HBM (`_attention_call`
-# `q_in_hbm`).
-_Q_IN_HBM_MIN_TOKENS = 128
+DECODE_Q_IN_HBM_ENV = "TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM"
 # `pair` decode calls run their one-group tiles up to this many at a time
 # (`_pair_loop`): the tiles' dependency chains interleave in one body, whose
 # serial chain a set pays once (kernel bench at DCP 8, against four a body:
@@ -5079,7 +5077,7 @@ _SMALL_SET_TILES = 4
 # each grid step's one-group tiles by page count (`_sorted_step_groups`), so a
 # set of tiles runs at the width of similar tiles.
 _DECODE_SORT_SETS = True
-# `pair` decode calls with q in HBM (`_Q_IN_HBM_MIN_TOKENS`) copy their query
+# `pair` decode calls with q in HBM (`decode_q_in_hbm`) copy their query
 # blocks themselves (`_attention_call` `q_manual`).
 _DECODE_Q_MANUAL = True
 # Paired one-call decode calls write their lse head-major (`_attention_call`
@@ -5138,6 +5136,22 @@ def decode_qk8_min_tokens() -> int:
     from vllm_torchtpu import envs
 
     return envs.TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS
+
+
+def decode_q_in_hbm(num_tokens: int) -> bool:
+    """Whether a decode call of `num_tokens` tokens reads q from HBM
+    (`_attention_call` `q_in_hbm`; TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM token
+    intervals, read when the program is traced). A decode call's q has just
+    crossed the DCP query all-gather: an XLA copy of it into VMEM waits on
+    the gather and holds up the call (measured faster at 128..512 rows; at
+    16 / 32 rows the copy is cheap and the VMEM q faster)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_send_merge
+
+    spans = msa_dcp_send_merge._intervals(
+        DECODE_Q_IN_HBM_ENV, envs.TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM
+    )
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
 
 
 def decode_small_sets(num_tokens: int) -> bool:
@@ -5378,11 +5392,7 @@ def _chunked_call(
     most = DECODE_TILES_PER_STEP if decode and decode_pair() else TILES_PER_STEP
     tiles_per_step = _tiles_per_step(num_tiles, block_q, align, most)
     if decode:
-        # A decode call's q has just crossed the DCP query all-gather: an XLA
-        # copy of it into VMEM would wait on the gather and hold up the call
-        # (measured faster at 128..512 rows; at 16 / 32 rows the copy is cheap
-        # and the VMEM q faster).
-        q_in_hbm = num_tokens >= _Q_IN_HBM_MIN_TOKENS
+        q_in_hbm = decode_q_in_hbm(num_tokens)
         qk8 = frozenset({"qk8"} if decode_qk8(num_tokens) else ())
         if qk8:
             _proof(

@@ -501,6 +501,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS: str = ""
     TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN: str = ""
     TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH: str = ""
+    TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM: str = "128-512"
     TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_FP8_OPT: str = ""
     TPU_MINIMAX_M3_MSA_MAX_FREE: bool = False
@@ -3768,6 +3769,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # width only: same bits, ~2-2.6k fewer bundles. "" = off.
     "TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH": env_str(
         "TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH", ""
+    ),
+    # MiniMax M3 MSA decode attention: calls whose token count falls in one of
+    # these `<lo>-<hi>` intervals (`,` or `;`) read their query heads from
+    # HBM (`msa_attention_lse.decode_q_in_hbm`), copying them in the call,
+    # instead of an XLA copy into VMEM ahead of the call. Same values.
+    "TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM": env_str(
+        "TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM", "128-512"
     ),
     # MiniMax M3 MSA sparse attention softmax with no running max: at load the
     # model bounds |q . k| * head_dim**-0.5 from its q / k RMS-norm weights
