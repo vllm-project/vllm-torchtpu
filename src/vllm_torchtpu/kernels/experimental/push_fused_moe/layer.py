@@ -633,6 +633,16 @@ def fused_ep_moe_push(
     )
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
+    # The wide pair kernels also return each pair's row-scale bits on a step
+    # they pad: there slab_row is laid out per source in whole tiles, unlike
+    # the row scales' repeat.
+    pair_scale_at = (
+        layout[0]
+        if wide_pairs
+        and form.quantized_activations
+        and (t_local * topk) % (8 * HIDDEN_LANE_BLOCK)
+        else None
+    )
 
     def exchange_all_gather(packed, rank_l):
         """The routing exchange all-gather of the flat i32 payload."""
@@ -785,12 +795,14 @@ def fused_ep_moe_push(
         x_l=None,
         shared_fn=None,
         exchange_slab=None,
+        pre_pairs=None,
     ):
         """Dispatch tables, SparseCore pre-push, plan, kernel and combine.
 
-        `pre_tables`, where the exchange kernel already built them, are
-        build_push_tables' outputs; `shared_fn(x_l)`, the shared expert (or
-        what is left of it), computed between the pre-push and the kernel."""
+        `pre_tables` and `pre_pairs`, where the exchange kernel already built
+        them, are build_push_tables' and build_pair_rows' outputs;
+        `shared_fn(x_l)`, the shared expert (or what is left of it), computed
+        between the pre-push and the kernel."""
         me = rank_l[0, 0]
         pairs_g, scale_bits_g, rows_by_dest = _unpack_routing_exchange(
             exchange, layout, t_local, topk, e_total
@@ -941,9 +953,9 @@ def fused_ep_moe_push(
         scale_rows = act_scale_slab_rows(ragged_stride)
         if wide_pairs:
             # The per-pair lookups and row scales, from the payload's ranked
-            # pairs.
+            # pairs: by the exchange kernel itself where it built them.
             assert shard_tables is not None
-            pos_k, mirror_k, slab_row, *bits = build_pair_rows(
+            pos_k, mirror_k, slab_row, *bits = pre_pairs or build_pair_rows(
                 exchange_slab,
                 *shard_tables[4],
                 me,
@@ -952,12 +964,7 @@ def fused_ep_moe_push(
                 topk=topk,
                 e_total=e_total,
                 shard_stride=ragged_stride,
-                # Only a padded step needs the bits laid out like its slab
-                # rows; a whole-tile step keeps the row scales' repeat.
-                scale_at=layout[0]
-                if form.quantized_activations
-                and (t_local * topk) % (8 * HIDDEN_LANE_BLOCK)
-                else None,
+                scale_at=pair_scale_at,
             )
             pair_tables = (pos_k, mirror_k)
             pair_bits = bits[0] if bits else None
@@ -1181,6 +1188,7 @@ def fused_ep_moe_push(
             )
         )
         pre_tables = None
+        pre_pairs = None
         exchange_slab = None
         shared_in, shared_fn = x_l, None
         # On its unfused path the shared expert splits around the exchange.
@@ -1250,11 +1258,25 @@ def fused_ep_moe_push(
                     handle, q_l, seg_start
                 )
             elif exchange_tables:
+                pair_kw = {}
+                if wide_pairs:
+                    pair_kw["pair_rows"] = dict(
+                        t_local=t_local,
+                        topk=topk,
+                        scale_at=pair_scale_at,
+                        shard_stride=ragged_stride,
+                    )
                 exchange, q_sorted, *pre_tables, exchange_slab = (
-                    build_exchange_rows_tables(**table_kw)(
+                    build_exchange_rows_tables(**table_kw, **pair_kw)(
                         packed, rank_l[0, 0], q_l, tok, seg_start
                     )
                 )
+                if wide_pairs:
+                    pre_tables, exchange_slab, pre_pairs = (
+                        pre_tables[:-1],
+                        pre_tables[-1],
+                        exchange_slab,
+                    )
             else:
                 exchange, q_sorted = build_tc_exchange_all_gather_rows(
                     ep=ep,
@@ -1303,6 +1325,7 @@ def fused_ep_moe_push(
             shared_in,
             shared_fn,
             exchange_slab,
+            pre_pairs,
         )
 
     bias_args = tuple(b for b in (w1_bias, w2_bias) if b is not None)
