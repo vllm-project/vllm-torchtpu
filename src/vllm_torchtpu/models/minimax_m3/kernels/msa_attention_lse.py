@@ -175,11 +175,14 @@ _PAIR_FIXED_PAGES = 8
 def _pair_defers(ring: int) -> bool:
     """Whether `_pair_loop` on a ring of `ring` group slots defers the next
     groups' copies to a pair's end, issues each group's first copies as one
-    block and copies table rows in one window size: a whole pair still runs
-    before deferred copies are waited only with >= 4 groups in flight
+    block and copies table rows in one window size. With A = ring - 2 groups
+    in flight, a copy started at the end of pair p is first waited by pair
+    p + A / 2: with A >= 4 at least one whole pair body hides it
     (`_attention_call`'s ring). Smaller rings (the fused DCP calls' and the
     megakernel prologue's 4) keep starting the next groups first."""
     return ring - 2 >= 4
+
+
 # Tests: `_pair_loop` calls `on_write` for a pair before its store (a fault
 # the fused DCP call's interpret-mode check must catch).
 _MUTATE_PAIR_WRITE = False
@@ -2274,7 +2277,7 @@ def _pair_loop(
     def start(group_id):
         if rows is not None and defer:
             start_rows(group_id)
-        elif rows is not None:  # the group's own rows; group g + lead's after its copies
+        elif rows is not None:  # its own rows; group g + lead's after its copies
             row_slot = group_id % row_slots
             wait_rows(group_id, row_slot, window_ref[2 * row_slot] != 0)
         ids = page_ids(group_id)
