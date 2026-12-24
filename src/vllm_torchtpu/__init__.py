@@ -432,9 +432,12 @@ def _patch_vllm_compile_all_ranges() -> None:
         get_fake_args_from_graph,
     )
 
-    def host_slot() -> tuple[int, int] | None:
+    def host_slot(
+        vllm_config: object = None,
+    ) -> tuple[int, int, set[str] | None] | None:
         """(ranks splitting the ranges on this host, this rank's slot among
-        them), or None to opt out: compile every range here, waiting on no one.
+        them, optional peer rank-dir filter), or None to opt out: compile every
+        range here, waiting on no one.
 
         With DP > 1 (or several nodes) vLLM's world group spans every DP rank
         (world_size_across_dp), so world_size // nodes counts all the ranks of
@@ -444,6 +447,11 @@ def _patch_vllm_compile_all_ranges() -> None:
         binding adds to it. Owners are dealt to slots 0..count-1 and a rank
         waits for every owner, so a slot outside that range opts out rather
         than leave a range owned by a slot no process holds.
+
+        Under pipeline parallelism (pp_size > 1), different stages trace
+        different graphs, so dealing across all ranks of the host would assign
+        a stage's buckets to slots held by other stages and stall peer replay.
+        Scope the split and peer-dir lookup to ranks of this stage on this host.
         """
         try:
             from vllm.distributed.parallel_state import (
@@ -461,7 +469,84 @@ def _patch_vllm_compile_all_ranges() -> None:
         count = world_size // nodes
         if count <= 1 or not 0 <= slot < count:
             return None
-        return count, slot
+
+        try:
+            from vllm.distributed.parallel_state import get_pp_group
+
+            pp_group = get_pp_group()
+            pp_size = int(pp_group.world_size)
+            pp_rank = int(pp_group.rank_in_group)
+        except Exception:
+            pp_size = 1
+            pp_rank = 0
+
+        if pp_size <= 1:
+            return count, slot, None
+
+        try:
+            from vllm.distributed.parallel_state import get_tp_group
+
+            tp_group = get_tp_group()
+            tp_size = int(tp_group.world_size)
+            tp_rank = int(tp_group.rank_in_group)
+        except Exception:
+            return None
+
+        try:
+            from vllm.distributed.parallel_state import get_pcp_group
+
+            pcp_group = get_pcp_group()
+            pcp_size = int(pcp_group.world_size)
+            pcp_rank = int(pcp_group.rank_in_group)
+        except Exception:
+            pcp_size = 1
+            pcp_rank = 0
+
+        pc = getattr(vllm_config, "parallel_config", None)
+        if pc is not None and int(getattr(pc, "data_parallel_size", 1) or 1) > 1:
+            dp_size = int(pc.data_parallel_size)
+            dp_local = int(getattr(pc, "data_parallel_size_local", None) or dp_size)
+            dp_local_rank = int(getattr(pc, "data_parallel_rank_local", 0) or 0)
+        else:
+            try:
+                from vllm.distributed.parallel_state import get_dp_group
+
+                dp_group = get_dp_group()
+                dp_size = int(dp_group.world_size)
+                dp_rank = int(dp_group.rank_in_group)
+            except Exception:
+                dp_size = 1
+                dp_rank = 0
+            if dp_size <= 1:
+                dp_local = 1
+                dp_local_rank = 0
+            elif dp_size * pp_size * tp_size * pcp_size == count:
+                dp_local = dp_size
+                dp_local_rank = dp_rank
+            else:
+                return None
+
+        stage_inner = tp_size * pcp_size
+        stage_peers_on_host = dp_local * stage_inner
+        if stage_peers_on_host > count:
+            if dp_local == 1 and stage_inner % count == 0:
+                stage_count = count
+                stage_slot = slot
+            else:
+                return None
+        else:
+            stage_count = stage_peers_on_host
+            stage_slot = (dp_local_rank * pcp_size + pcp_rank) * tp_size + tp_rank
+
+        if stage_count <= 1 or not 0 <= stage_slot < stage_count:
+            return None
+
+        allowed_dirs = {
+            f"rank_{r}_{d}"
+            for r in range(pp_rank * stage_inner, (pp_rank + 1) * stage_inner)
+            for d in range(dp_size)
+        }
+        return stage_count, stage_slot, allowed_dirs
 
     def compile_entry(self, range_entry) -> None:
         self._log_compile_start(range_entry.compile_range)
@@ -600,13 +685,13 @@ def _patch_vllm_compile_all_ranges() -> None:
                 compile_rotated(pairs, local_rank)
             return
 
-        host = host_slot()
+        host = host_slot(pairs[0][0].vllm_config if pairs else None)
         if host is None:
             # Layout not recognized: never wait on an owner that may not
             # exist; every range is compiled here, ranks still staggered.
             compile_rotated(pairs, local_rank)
             return
-        ranks, slot = host
+        ranks, slot, allowed_dirs = host
 
         # Biggest first, dealt out in a snake: local rank 0 starts on the
         # biggest range, which takes far longer than the others and so bounds
@@ -629,7 +714,9 @@ def _patch_vllm_compile_all_ranges() -> None:
 
         for backend, range_entry in mine:
             compile_entry(backend, range_entry)
-        with wait_for_peer_artifact(envs.TPU_PRECOMPILE_PEER_WAIT_S):
+        with wait_for_peer_artifact(
+            envs.TPU_PRECOMPILE_PEER_WAIT_S, allowed_dirs=allowed_dirs
+        ):
             for _, _, backend, range_entry in sorted(others, key=lambda o: o[:2]):
                 compile_entry(backend, range_entry)
 

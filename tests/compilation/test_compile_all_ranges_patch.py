@@ -1144,3 +1144,147 @@ def test_agree_all_ranks_returns_the_min_over_the_ranks(monkeypatch, peer_vote):
     assert tpu_compiler.agree_all_ranks(True) is bool(peer_vote)
     assert tpu_compiler.agree_all_ranks(False) is False
     assert ops == [dist.ReduceOp.MIN, dist.ReduceOp.MIN]
+
+
+def test_pp_static_peer_replay_scopes_owners_per_stage(compile_all_ranges, monkeypatch):
+    """Under PP4 x DP2 on one 8-rank host, each PP stage has only 2 peers on
+    the host and must assign bucket 0 within that stage (not to LOCAL_RANK=0
+    on PP0) and filter peer replay to that stage's rank directories."""
+    monkeypatch.setattr(
+        parallel_state, "get_world_group", lambda: SimpleNamespace(world_size=8)
+    )
+    monkeypatch.setattr(parallel_state, "get_node_count", lambda: 1)
+    monkeypatch.setattr(
+        parallel_state,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=1, rank_in_group=0),
+    )
+
+    for pp_rank in range(4):
+        stage_owned: list[list[int]] = []
+        stage_allowed: list[set[str] | None] = []
+        for dp_rank in range(2):
+            local_rank = pp_rank * 2 + dp_rank
+            monkeypatch.setenv("LOCAL_RANK", str(local_rank))
+            monkeypatch.setattr(
+                parallel_state,
+                "get_pp_group",
+                lambda r=pp_rank: SimpleNamespace(world_size=4, rank_in_group=r),
+            )
+            monkeypatch.setattr(
+                parallel_state,
+                "get_dp_group",
+                lambda d=dp_rank: SimpleNamespace(world_size=2, rank_in_group=d),
+            )
+            calls: list[tuple[int, float, set[str] | None]] = []
+
+            def compile_fn(graph, args, *rest, compile_range, _calls=calls, **kwargs):
+                _calls.append(
+                    (
+                        compile_range.end,
+                        getattr(tpu_compiler._peer_wait, "timeout_s", 0.0),
+                        getattr(tpu_compiler._peer_wait, "allowed_dirs", None),
+                    )
+                )
+                return lambda *a: a
+
+            vllm_cfg = SimpleNamespace(
+                additional_config={},
+                parallel_config=SimpleNamespace(
+                    data_parallel_size=2,
+                    data_parallel_size_local=2,
+                    data_parallel_rank_local=dp_rank,
+                ),
+            )
+            backend = SimpleNamespace(
+                graph=_GRAPH,
+                vllm_config=vllm_cfg,
+                range_entries={
+                    Range(1024, 1024): piecewise_backend.RangeEntry(
+                        compile_range=Range(1024, 1024)
+                    )
+                },
+                vllm_backend=SimpleNamespace(
+                    compiler_manager=SimpleNamespace(
+                        compile=compile_fn, disable_cache=False
+                    ),
+                    inductor_config={},
+                    is_encoder=False,
+                ),
+                compilation_config=None,
+                piecewise_compile_index=0,
+                total_piecewise_compiles=1,
+                _log_compile_start=lambda compile_range: None,
+            )
+            compile_all_ranges(backend)
+            stage_owned.append([end for end, wait, _ in calls if wait == 0.0])
+            waited_allowed = [allowed for _, wait, allowed in calls if wait > 0.0]
+            stage_allowed.append(waited_allowed[0] if waited_allowed else None)
+
+        assert stage_owned == [[1024], []], f"pp_rank={pp_rank}: {stage_owned}"
+        assert stage_allowed[1] == {f"rank_{pp_rank}_0", f"rank_{pp_rank}_1"}
+
+
+def test_pp_single_peer_per_stage_opts_out_without_waiting(
+    compile_all_ranges, monkeypatch
+):
+    """Under PP4 x DP1 x TP1 on a 4-rank host, each stage has only 1 rank and
+    must compile every bucket immediately without waiting on peers."""
+    monkeypatch.setattr(
+        parallel_state, "get_world_group", lambda: SimpleNamespace(world_size=4)
+    )
+    monkeypatch.setattr(parallel_state, "get_node_count", lambda: 1)
+    monkeypatch.setattr(
+        parallel_state,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=1, rank_in_group=0),
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "get_dp_group",
+        lambda: SimpleNamespace(world_size=1, rank_in_group=0),
+    )
+    for pp_rank in range(4):
+        monkeypatch.setenv("LOCAL_RANK", str(pp_rank))
+        monkeypatch.setattr(
+            parallel_state,
+            "get_pp_group",
+            lambda r=pp_rank: SimpleNamespace(world_size=4, rank_in_group=r),
+        )
+        calls: list[tuple[int, float]] = []
+
+        def compile_fn(graph, args, *rest, compile_range, _calls=calls, **kwargs):
+            _calls.append(
+                (compile_range.end, getattr(tpu_compiler._peer_wait, "timeout_s", 0.0))
+            )
+            return lambda *a: a
+
+        backend = SimpleNamespace(
+            graph=_GRAPH,
+            vllm_config=SimpleNamespace(
+                additional_config={},
+                parallel_config=SimpleNamespace(
+                    data_parallel_size=1,
+                    data_parallel_size_local=1,
+                    data_parallel_rank_local=0,
+                ),
+            ),
+            range_entries={
+                Range(1024, 1024): piecewise_backend.RangeEntry(
+                    compile_range=Range(1024, 1024)
+                )
+            },
+            vllm_backend=SimpleNamespace(
+                compiler_manager=SimpleNamespace(
+                    compile=compile_fn, disable_cache=False
+                ),
+                inductor_config={},
+                is_encoder=False,
+            ),
+            compilation_config=None,
+            piecewise_compile_index=0,
+            total_piecewise_compiles=1,
+            _log_compile_start=lambda compile_range: None,
+        )
+        compile_all_ranges(backend)
+        assert calls == [(1024, 0.0)]
