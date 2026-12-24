@@ -75,6 +75,7 @@ from vllm.v1.outputs import (
     LogprobsTensors,
     ModelRunnerOutput,
 )
+from vllm.v1.sample.logits_processor import LogitsProcessors
 from vllm.v1.spec_decode.ngram_proposer import NgramProposer
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorOutput
@@ -473,6 +474,16 @@ SAMPLING_EPS = 1e-5
 # (greedy, top_p) of the synthetic spec-decode warmup requests: one per
 # verify+sample program family (greedy, random, random with top-k/top-p).
 _SPEC_WARMUP_SAMPLING = ((True, 1.0), (False, 1.0), (False, 0.9))
+# InputBatch device sampling tensors that _keep_sampling_metadata_on_host
+# points at their `<name>_cpu_tensor` twins.
+_HOST_SAMPLING_TENSORS = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "frequency_penalties",
+    "presence_penalties",
+    "repetition_penalties",
+)
 
 
 def _get_sequence_layout_planner_for_runner(runner: Any):
@@ -1066,6 +1077,7 @@ class TPUModelRunner(GPUModelRunner):
                 tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None],
             ],
         ] = {}
+        self._keep_sampling_metadata_on_host()
 
         self._init_phased_profiling()
         # The timings reach a metrics sink only through the KV connector's
@@ -7843,6 +7855,7 @@ class TPUModelRunner(GPUModelRunner):
         allocations perfectly match the new underlying `BlockTable` capacity.
         """
         super().may_reinitialize_input_batch(kv_cache_config, kernel_block_sizes)
+        self._keep_sampling_metadata_on_host()
         if (
             hasattr(self, "input_batch")
             and self.input_batch is not None
@@ -8052,6 +8065,24 @@ class TPUModelRunner(GPUModelRunner):
             kv_connector_stats=kv_connector_stats,
         )
         return output
+
+    def _keep_sampling_metadata_on_host(self) -> None:
+        """Stop the input batch from refreshing device sampling state.
+
+        This runner samples from the batch's host tensors
+        (`_build_padded_sampling_params`) and masks min_tokens itself
+        (`min_tokens_mask`): it never reads `input_batch.sampling_metadata`
+        nor runs vLLM's logits processors. vLLM's `refresh_metadata` still
+        uploads the first `num_reqs` sampling parameters and updates the
+        processors' device tensors on every batch change, and each new
+        `num_reqs` compiles another eager copy program after startup. As
+        vLLM's CPU runner does, point the device sampling tensors at their host
+        twins, and drop the logits processors nothing applies.
+        """
+        batch = self.input_batch
+        for name in _HOST_SAMPLING_TENSORS:
+            setattr(batch, name, getattr(batch, f"{name}_cpu_tensor"))
+        batch.logitsprocs = LogitsProcessors()
 
     def _build_padded_sampling_params(
         self,
