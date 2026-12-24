@@ -17,7 +17,6 @@ vLLM's pipeline group and inner data-parallel world on its workers."""
 import contextlib
 import inspect
 import threading
-import time
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -724,13 +723,35 @@ def test_engine_barrier_times_out_when_a_rank_is_missing():
         engine.barrier()
 
 
-def test_engine_barrier_times_out_once_with_two_missing_ranks():
-    timeout = timedelta(seconds=1.0)
+def test_engine_barrier_times_out_once_with_two_missing_ranks(monkeypatch):
+    timeout = timedelta(seconds=0.1)
+    real_prefix_store = pp_slices.PrefixStore
+    wait_calls: list[tuple[list[str], timedelta | None]] = []
+    get_calls: list[str] = []
+
+    class _RecordingPrefixStore:
+        def __init__(self, prefix, base):
+            self._inner = real_prefix_store(prefix, base)
+
+        def set(self, key, value):
+            return self._inner.set(key, value)
+
+        def get(self, key):
+            get_calls.append(key)
+            return self._inner.get(key)
+
+        def wait(self, keys, wait_timeout=None):
+            wait_calls.append((list(keys), wait_timeout))
+            if wait_timeout is None:
+                return self._inner.wait(keys)
+            return self._inner.wait(keys, wait_timeout)
+
+    monkeypatch.setattr(pp_slices, "PrefixStore", _RecordingPrefixStore)
     engine = _engine(_store(), 0, 3, 1, timeout=timeout)
-    started = time.perf_counter()
     with pytest.raises((RuntimeError, TimeoutError)):
         engine.barrier()
-    assert time.perf_counter() - started < timeout.total_seconds() * 1.8
+    assert wait_calls == [(["0", "1", "2"], timeout)]
+    assert get_calls == []
 
 
 def _parameters(function):
