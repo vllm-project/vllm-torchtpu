@@ -313,3 +313,83 @@ def test_shared_expert_overlap_c1_and_c1b_parity(scale: float) -> None:
     cos = _cosine_similarity(combined_c1b, combined_ref)
     assert cos >= 0.99999, f"cosine={cos}"
     torch.testing.assert_close(combined_c1b, combined_ref, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize(
+    ("ep_size", "tokens", "hidden", "inter", "topk", "packed_disp"),
+    [
+        (2, 1024, 512, 256, 8, False),  # Prefill EP2 T=1024 split
+        (4, 256, 512, 256, 8, True),  # Prefill EP4 packed
+        (8, 48, 512, 256, 8, False),  # Decode EP8 T=48 split (winning path)
+        (32, 48, 512, 256, 8, False),  # Decode EP32 T=48 split
+    ],
+)
+def test_fp8_weight_moe_dispatch_overlap_end_to_end_parity(
+    ep_size: int,
+    tokens: int,
+    hidden: int,
+    inter: int,
+    topk: int,
+    packed_disp: bool,
+) -> None:
+    """End-to-end FP8-weight MoE + shared-expert parity (cos >= 0.9995 & greedy)."""
+    torch.manual_seed(ep_size * 31 + tokens)
+    # Use small-rank realistic activations & FP8-quantized weights.
+    x_bf16 = (torch.randn(tokens, hidden) * 0.5).to(torch.bfloat16)
+    residual = (torch.randn(tokens, hidden) * 0.5).to(torch.bfloat16)
+    topk_weights = torch.softmax(torch.randn(tokens, topk), dim=-1).to(torch.bfloat16)
+    topk_ids = torch.randint(0, 64, (tokens, topk), dtype=torch.int32)
+
+    # Quantize gate_up/down weights to FP8 E4M3 with per-channel scales.
+    w1_fp32 = torch.randn(hidden, 2 * inter) * (1.0 / hidden**0.5)
+    w1_scale = w1_fp32.abs().amax(dim=0, keepdim=True).clamp_min(1e-6) / 448.0
+    w1_fp8 = (w1_fp32 / w1_scale).to(torch.float8_e4m3fn)
+    w1_deq = (w1_fp8.float() * w1_scale).to(torch.bfloat16)
+
+    w2_fp32 = torch.randn(inter, hidden) * (1.0 / inter**0.5)
+    w2_scale = w2_fp32.abs().amax(dim=0, keepdim=True).clamp_min(1e-6) / 448.0
+    w2_fp8 = (w2_fp32 / w2_scale).to(torch.float8_e4m3fn)
+    w2_deq = (w2_fp8.float() * w2_scale).to(torch.bfloat16)
+
+    w_sh = (torch.randn(hidden, hidden) * (1.0 / hidden**0.5)).to(torch.bfloat16)
+    lm_head = (torch.randn(hidden, 64) * 1.5).to(torch.bfloat16)
+
+    def _swiglu_mlp(inp: torch.Tensor) -> torch.Tensor:
+        gu = inp.float() @ w1_deq.float()
+        gate, up = gu.chunk(2, dim=-1)
+        act = torch.nn.functional.silu(gate) * up
+        return (act @ w2_deq.float()).to(torch.bfloat16)
+
+    # Reference BF16 dispatch + serial shared expert + residual add.
+    group_ref = _SimpleRepeatGroup(world_size=ep_size)
+    ag_x_ref = group_ref.all_gather(x_bf16, dim=0)
+    routed_ref = _swiglu_mlp(ag_x_ref[:tokens]) * 2.5
+    shared_ref = (x_bf16.float() @ w_sh.float()).to(torch.bfloat16)
+    out_ref = (routed_ref + shared_ref) + residual
+
+    # Candidate FP8 dispatch + C1b reassociated residual add.
+    group_cand = _SimpleRepeatGroup(world_size=ep_size)
+    ag_x_fp8, ag_w, ag_ids = packed_fp8_all_gather_dispatch(
+        x_bf16, topk_weights, topk_ids, group_cand, packed=packed_disp
+    )
+    assert ag_w is not None and torch.equal(ag_w[:tokens], topk_weights)
+    assert ag_ids is not None and torch.equal(ag_ids[:tokens], topk_ids)
+    routed_cand = _swiglu_mlp(ag_x_fp8[:tokens]) * 2.5
+    out_cand = routed_cand + (shared_ref + residual)
+
+    cos = _cosine_similarity(out_cand, out_ref)
+    rel_l2 = float(
+        (out_cand.double() - out_ref.double()).norm() / out_ref.double().norm()
+    )
+    max_abs = float((out_cand.float() - out_ref.float()).abs().max())
+    assert cos >= 0.9995, f"cosine={cos}"
+    assert rel_l2 < 0.03, f"rel_l2={rel_l2}"
+    assert max_abs < 0.25, f"max_abs={max_abs}"
+
+    # Greedy argmax parity on synthetic LM head.
+    logits_ref = out_ref.float() @ lm_head.float()
+    logits_cand = out_cand.float() @ lm_head.float()
+    match_rate = float(
+        (logits_ref.argmax(dim=-1) == logits_cand.argmax(dim=-1)).float().mean()
+    )
+    assert match_rate >= 0.95, f"greedy argmax match_rate={match_rate}"
