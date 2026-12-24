@@ -65,3 +65,28 @@ def test_r3_arg_same_bits_both_forms():
 
 def test_r3_args_are_ws_args():
     assert set(mkb_ws.R3_ARGS) <= set(mkb_ws.ws_args("ep")) and set(mkb_ws.R3_ARGS) <= set(mkb_ws.ws_args("tp"))
+
+
+def test_r3_touch_reads_every_copy_and_keeps_h(monkeypatch):
+    """Every trace reads the copies (one element each) and h is unchanged; flag off: h itself."""
+    h = torch.randn(8, 64, dtype=torch.bfloat16)
+    monkeypatch.delenv("TPU_MINIMAX_M3_MK_WS_R3_STACKS", raising=False)
+    assert mkb_ws.r3_touch(h) is h
+    monkeypatch.setenv("TPU_MINIMAX_M3_MK_WS_R3_STACKS", "1")
+    a = torch.randn(5, 64, dtype=torch.float32)
+    b = -torch.rand(5, 32, dtype=torch.bfloat16) - 1
+    mkb_ws.r3_build([a, b])
+    out = mkb_ws.r3_touch(h)
+    assert out.dtype == h.dtype and torch.equal(out, h)
+    f = torch.compile(mkb_ws.r3_touch, backend="eager", fullgraph=True)
+    assert torch.equal(f(h), h)
+    reads = []
+    real = torch.Tensor.reshape
+
+    def spy(self, *s):
+        reads.append(self.data_ptr())
+        return real(self, *s)
+
+    monkeypatch.setattr(torch.Tensor, "reshape", spy)
+    mkb_ws.r3_touch(h)
+    assert sorted(reads) == sorted(y.data_ptr() for y in mkb_ws.r3_stacks())

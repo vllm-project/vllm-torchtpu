@@ -676,6 +676,10 @@ class MiniMaxM3Model(nn.Module):
         if mkb is not None:
             # TPU_MINIMAX_M3_MK_BACKBONE: every trace first reads the MKB layers' tensors here, in one order.
             positions = mkb_backbone.anchor(self, positions)
+            # MODE=ws R3_STACKS: every trace reads the [R, 1, N] copies (no unread graph input)
+            from vllm_torchtpu.models.minimax_m3 import mkb_ws
+
+            inputs_embeds = mkb_ws.r3_touch(inputs_embeds)
         # Sequence parallelism (TPU_MINIMAX_M3_SP_MODE) only on large steps,
         # MSA index reuse only on decode steps: a step takes at most one.
         sp_mode = getattr(self, "sp_mode", "off")

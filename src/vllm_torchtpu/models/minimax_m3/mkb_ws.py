@@ -113,6 +113,21 @@ def r3_stacks() -> list:
     return list(_R3.values()) if r3_on() else []
 
 
+def r3_touch(h: torch.Tensor) -> torch.Tensor:
+    """h + 0 * (one element of each [R, 1, N] copy), in every trace (model.forward, after the anchor). A trace that
+    never runs the WS op (the ROUTE_LARGE T128 served trace) otherwise takes the copies as graph inputs nothing
+    reads, and that program hung on device at its first call (c16r3b, all ranks; the same copies built but neither
+    anchored nor read ran: hang_diag round 3). The weights are finite, so 0 * x is +-0 and h is unchanged bitwise
+    (bar -0 + +0); a float 0 * x is not folded, so the read stays."""
+    ys = r3_stacks()
+    if not ys:
+        return h
+    t = ys[0].reshape(-1)[0]
+    for y in ys[1:]:
+        t = t + y.reshape(-1)[0]
+    return h + (t * 0).to(h.dtype)
+
+
 def r3_sub(x):
     """The op operand for a served small stack: its prebuilt [R, 1, N] f32 copy under R3_STACKS, else the stack."""
     if not r3_on():
