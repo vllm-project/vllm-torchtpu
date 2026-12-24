@@ -3787,10 +3787,10 @@ class TestRaidenStoreWorkerStub(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             proc_file = os.path.join(tmpdir, "ip_local_reserved_ports")
             with open(proc_file, "w", encoding="utf-8") as fh:
-                fh.write("27800,30000-30010, 48800-48800\n")
+                fh.write("0-40000,27800,30000-30010, 48800-48800\n")
             self.assertEqual(
                 _get_reserved_port_ranges(proc_file),
-                ((27800, 27800), (30000, 30010), (48800, 48800)),
+                ((0, 40000), (27800, 27800), (30000, 30010), (48800, 48800)),
             )
 
             with open(proc_file, "w", encoding="utf-8") as fh:
@@ -3829,11 +3829,11 @@ class TestRaidenStoreWorkerStub(unittest.TestCase):
         with (
             patch.object(rs, "_get_ephemeral_port_range", return_value=(1024, 65535)),
             patch.object(rs, "_get_reserved_port_ranges", return_value=()),
-        ):
-            with self.assertRaisesRegex(
+            self.assertRaisesRegex(
                 ValueError, "27800.*1024-65535.*ip_local_reserved_ports"
-            ):
-                _build_spec({})
+            ),
+        ):
+            _build_spec({})
 
         with (
             patch.object(rs, "_get_ephemeral_port_range", return_value=(1024, 65535)),

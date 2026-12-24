@@ -221,7 +221,7 @@ def _get_reserved_port_ranges(
                 lo = hi = int(token)
         except ValueError:
             continue
-        if 0 < lo <= hi <= 65535:
+        if 0 <= lo <= hi <= 65535:
             ranges.append((lo, hi))
     return tuple(ranges)
 
@@ -235,8 +235,7 @@ def refuse_ephemeral_ports(ports: Sequence[int]) -> None:
     inside = [
         port
         for port in ports
-        if lo <= port <= hi
-        and not any(r_lo <= port <= r_hi for r_lo, r_hi in reserved)
+        if lo <= port <= hi and not any(r_lo <= port <= r_hi for r_lo, r_hi in reserved)
     ]
     if inside:
         raise ValueError(
