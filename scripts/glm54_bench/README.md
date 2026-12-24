@@ -106,6 +106,88 @@ requests on each of the 16 ranks before claiming sustained full occupancy.
 Real-weight correctness, actual capacity and multi-host throughput require
 separate device validation.
 
+### Reuse one warmed service for benchmark, XProf and 1M checks
+
+Use an isolated network and synchronized host clocks. On **every host**, run
+the multihost launch above with `--result-dir "$RESULT_DIR"`. Choose an
+absolute local scratch directory with enough space for the captures.
+The command creates a new `host-$HOST_RANK` under it, enables development RPCs
+and binds HTTP to host 0's loopback interface. DP continues to use
+`LEADER_ADDR`. The optional prefill-only `--retain-full-kv` retains all Loop 1
+KV while preserving the causal SWA-128 mask. Record that choice separately.
+
+On host 0, after health and short probes succeed, set `MODE` to the same
+mode as the server. Use the [GLM-5.2 reference token matrices](../glm52_bench/README.md).
+The client checks their SHA-256 and assigns each request to the same DP for
+priming and measurement.
+
+```bash
+case "$MODE" in
+  prefill) DATA=/data/longbench-code-c64-p49152-e12288.npy ;;
+  decode)  DATA=/data/longbench-code-c128-p89984-e16.npy ;;
+esac
+cd scripts/glm54_bench
+python bench.py "$MODE" "$DATA" "$RESULT_DIR/benchmark.json" --phase benchmark
+python bench.py "$MODE" "$DATA" "$RESULT_DIR/profile.json" --phase profile
+python million.py "$MODE" "$MODEL_DIR" "$RESULT_DIR/million.json"
+python bench.py "$MODE" "$DATA" "$RESULT_DIR/replay.json" --phase replay
+```
+
+- Benchmark uses three trials per case. Both C16 and C32 generate 16 tokens.
+  Their rates count 12,288 new prompt tokens per request over client wall
+  time, divided by eight chips. C128 generates 1,024 tokens per request and
+  verifies 88,064 cached tokens. All requests check usage and returned IDs.
+  The JSON medians are client rates. Replay uses one fresh trial per case.
+- Profile primes fresh prefixes and checks that every engine has zero running
+  and waiting requests for five seconds before each RPC. It uses the same
+  capture worker and [rank audit](../glm52_bench/audit_profile.py) as GLM-5.2.
+  Prefill skips eight full chunks and records four. Decode requests 512 output
+  tokens and records six full steps. Keep profile timings separate from
+  benchmark results. Use a fresh service directory for a new capture campaign.
+- The optional no-argument `glm_memory_snapshot` collective RPC on a drained
+  server gathers all DP groups by profile rank. It reports per-device current
+  HBM usage, limit, peak if exposed, and the worker KV block count and size.
+  A null peak means the underlying allocator query has no peak counter.
+- The 1M probe loads `tokenizer.json` locally. Cold and extended prompts both
+  contain 1,048,544 tokens including a retrieval code at offset 786,432.
+  They diverge after 1,036,288 shared tokens. MTP lookahead may invalidate
+  the last 2,048-token page on decode. Check the actual hit in the result.
+  Decode also tests 1,047,552 input plus 1,024 generated tokens.
+  For a dummy smoke test only, replace the dataset and tokenizer arguments
+  with `synthetic`. This skips semantic retrieval.
+
+Gather all host directories and leader JSON files into one `RESULT_DIR`.
+From the repository root in the serving environment run
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+python scripts/glm52_bench/audit_profile.py "$MODE" "$RESULT_DIR" > "$RESULT_DIR/audit.json"
+if [ "$MODE" = decode ]; then
+  python scripts/glm54_bench/steady.py "$RESULT_DIR" > "$RESULT_DIR/steady.json"
+fi
+```
+
+The decode reducer uses scheduler completion timestamps outside profile.
+It finds the longest continuous window with eight independent requests,
+six scheduled tokens and five drafts per request on **all 16 DPs**. Missing
+and final steps break the window. It counts outputs after the left endpoint
+of each interval. The emitted rate sums the 16 per-DP output rates and divides
+by 16 physical chips. The fixed rate uses 128 × 3.3 / 16 divided by the mean
+of per-DP step durations in seconds. Clock skew, preemption counters and each
+rank's interval count should be checked before comparing results.
+
+For these non-final verification rows each request emits one ordinary
+sample plus its accepted drafts. `verified_requests` counts request-step
+pairs. The reducer reports emitted tokens, accepted drafts and proposed
+drafts separately. The 3.3 figure is a fixed comparison rate. Decode
+profile metadata also records `runner_steps` after input preparation. Check
+the trial and eight routed request indices per DP, eight query lengths of
+six, eight host draft lengths of five and 48 unique asynchronous token
+substitutions on each worker. A padded 48-token trace can also contain
+eight four-draft requests. The host observations do not copy TPU tensors.
+`sampling-*-rank*.json` records worker sampling settings at device init
+and the resolved model owners when arming each profile capture.
+
 ## Single-host diagnostic on 4 chips
 
 This recipe exercises a synthetic text model on one TPU7x host with eight

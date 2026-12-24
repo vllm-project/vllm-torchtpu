@@ -58,6 +58,7 @@ def test_multihost_plan(model: Path, mode: str) -> None:
         assert argv[3:5] == ["serve", str(model.resolve())]
         flags = [a.partition("=")[0] for a in argv if a.startswith("--")]
         assert len(flags) == len(set(flags))
+        assert "--additional-config" not in flags
         assert {
             "--served-model-name=glm54",
             "--language-model-only",
@@ -159,3 +160,48 @@ def test_invalid_checkpoint(model, section, key, value, error) -> None:
     path.write_text(json.dumps(config))
     with pytest.raises(ValueError, match=error):
         multihost._check_model(model, "decode")
+
+
+def test_prefill_retain_full_kv(model, monkeypatch, capsys):
+    flags = ["--retain-full-kv", "--dry-run"]
+    before = (model / "config.json").read_bytes()
+    for rank in range(2):
+        monkeypatch.setenv("HOST_RANK", str(rank))
+        monkeypatch.setattr(sys, "argv", _argv(model, "prefill") + flags)
+        multihost.main()
+        command = json.loads(capsys.readouterr().out)["argv"]
+        assert json.loads(command[command.index("--additional-config") + 1]) == {
+            "loop_kv_cache_swa": False
+        }
+        assert (model / "config.json").read_bytes() == before
+    monkeypatch.setattr(sys, "argv", _argv(model, "decode") + flags)
+    with pytest.raises(SystemExit):
+        multihost.main()
+    assert "--retain-full-kv" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode"])
+def test_instrumented_launch(model, mode, monkeypatch):
+    results = model / "results"
+    args = _argv(model, mode) + ["--result-dir", str(results)]
+    monkeypatch.setattr(sys, "argv", args)
+    with patch.object(os, "execve") as invoke:
+        multihost.main()
+    _, argv, env = invoke.call_args.args
+    assert "--host=127.0.0.1" in argv
+    assert "--data-parallel-address=leader.example" in argv
+    assert env["VLLM_SERVER_DEV_MODE"] == "1"
+    assert (
+        "--worker-extension-cls=scripts.glm54_bench.profile_worker.ProfileWorker"
+        in argv
+    )
+    config = json.loads(argv[argv.index("--profiler-config") + 1])
+    assert Path(config["torch_profiler_dir"]) == results / "host-0/profile"
+    schedulers = [flag for flag in argv if flag.startswith("--scheduler-cls")]
+    assert schedulers == (
+        ["--scheduler-cls=scripts.glm54_bench.verify_scheduler.RecordingScheduler"]
+        if mode == "decode"
+        else []
+    )
+    with pytest.raises(FileExistsError):
+        multihost.main()

@@ -55,10 +55,22 @@ def main() -> None:
         "--load-format", choices=("auto", "safetensors", "dummy"), default="auto"
     )
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.90)
+    parser.add_argument(
+        "--retain-full-kv",
+        action="store_true",
+        help="PP4 only. Retain full Loop 1 KV with the SWA-128 attention mask.",
+    )
+    parser.add_argument(
+        "--result-dir",
+        type=Path,
+        help="Enable benchmark instrumentation and dev RPC on an isolated network",
+    )
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
     prefill = args.mode == "prefill"
+    if args.retain_full_kv and not prefill:
+        parser.error("--retain-full-kv requires --mode prefill")
     hosts, local_dp = (2, 2) if prefill else (4, 4)
     leader = os.environ.get("LEADER_ADDR", "").strip()
     if not leader:
@@ -91,7 +103,11 @@ def main() -> None:
         "--data-parallel-size",
         "--data-parallel-size-local",
     }
+    if not prefill and args.result_dir is not None:
+        replaced.add("--scheduler-cls")
     command = [arg for arg in base if arg.partition("=")[0] not in replaced]
+    if args.retain_full_kv:
+        command.extend(["--additional-config", '{"loop_kv_cache_swa":false}'])
     command.extend(
         [
             "--language-model-only",
@@ -104,7 +120,9 @@ def main() -> None:
         ]
     )
     if rank == 0:
-        command.extend(["--host=0.0.0.0", "--port=8000", "--api-server-count=1"])
+        # The profiling RPC must only be reachable from the local client.
+        bind = "127.0.0.1" if args.result_dir is not None else "0.0.0.0"
+        command.extend([f"--host={bind}", "--port=8000", "--api-server-count=1"])
     else:
         command.extend(["--headless", f"--data-parallel-start-rank={rank * local_dp}"])
 
@@ -123,6 +141,38 @@ def main() -> None:
             TPU_PRECOMPILE_PEER_REPLAY="0",
             TPU_PRECOMPILE_TRACE_FIRST="0",
         )
+    if args.result_dir is not None:
+        if not args.result_dir.is_absolute():
+            parser.error("--result-dir must be absolute")
+        host = args.result_dir / f"host-{rank}"
+        overrides.update(
+            RESULT_DIR=str(args.result_dir),
+            VLLM_SERVER_DEV_MODE="1",
+            USE_PHASED_PROFILER="0",
+            HOST_TRACER_LEVEL="1",
+            PYTHON_TRACER_LEVEL="0",
+            DEVICE_TRACER_LEVEL="1",
+            TPU_TRACE_MODE="TRACE_COMPUTE",
+            TPU_NUM_SPARSE_CORES_TO_TRACE="1",
+        )
+        profiler = dict(profiler="torch", torch_profiler_dir=str(host / "profile"))
+        if not prefill:
+            command.append(
+                "--scheduler-cls=scripts.glm54_bench.verify_scheduler.RecordingScheduler"
+            )
+        command.extend(
+            [
+                "--worker-extension-cls=scripts.glm54_bench.profile_worker.ProfileWorker",
+                "--profiler-config",
+                json.dumps(profiler),
+            ]
+        )
+        if not args.dry_run:
+            host.mkdir(parents=True, exist_ok=False)
+            (host / "profile").mkdir()
+            (host / "launch.json").write_text(
+                json.dumps(dict(argv=command, env=overrides), indent=2) + "\n"
+            )
     if args.dry_run:
         sys.stdout.write(json.dumps({"argv": command, "env": overrides}) + "\n")
         return
