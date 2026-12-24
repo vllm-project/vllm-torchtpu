@@ -58,6 +58,11 @@ AXIS = "d"
 QCHUNK = 512
 # Output columns the four-bit FFN contracts at a time.
 FP4_OUTPUT_CHUNK = 256
+# Column pieces the next expert's gate/up slab is refilled in on a visit's
+# last tile (`_start_next_gate_up`). Each piece's start orders the slot's reads
+# around it, so a start per output chunk cost the tile body ~3% (deviceless
+# LLO at 8192 tokens); four cost nothing measurable.
+W1_REFILL_PIECES = 4
 # How many tile heights the FFN body is emitted at, where it is emitted at
 # more than one. A tile runs the smallest rung that covers its live rows, so
 # an expert's short tail tile stops computing a full tile_m of rows nothing
@@ -1157,9 +1162,10 @@ def _build_fused_ep_moe_kernel(
         def weight_waits(expert, slot):
             """Wait for what the expert's first block needs.
 
-            A streamed slab is not waited for here: its wait sits in the block
-            that first reads it, where the wire has had longest to deliver, so
-            this head waits for the scale tables alone. Every other format
+            A streamed slab is not waited for here: the gate/up slab's wait
+            sits at its first tile's head and the down slab's in the block
+            that first reads it, where the wire has had longest to deliver,
+            so this head waits for the scale tables alone. Every other format
             takes the slab in one matmul and keeps the whole-slab head wait.
             """
             if not streams_weights:
@@ -1189,21 +1195,49 @@ def _build_fused_ep_moe_kernel(
         _all_pairs_barrier(ep)
 
         def _start_next_gate_up(visit_i, slot, last_tile):
-            """`() -> ()`: start the NEXT expert's gate/up slab, called from
-            the reader of the block that retires this expert's.
+            """`(n_start, n_end) -> ()`: start the NEXT expert's gate/up
+            columns [n_start, n_end), called from the reader of the block
+            that retires this expert's copy of them.
 
-            The reader is where the start belongs for the same reason the
-            wait is: it is the only place that knows which block is being
-            read. A later tile of this expert would still be reading the
-            slab, so only the last tile starts the next one.
+            The reader is where the start belongs: it is the only place that
+            knows which columns have just been read for the last time. A
+            later tile of this expert would still be reading the slab, so
+            only the last tile starts the next one. The slab goes out in
+            W1_REFILL_PIECES column pieces, each as soon as its last output
+            chunk is contracted, so most of it streams in under the rest of
+            this tile instead of starting behind its last chunk; that is what
+            lets the next visit wait for it at its first tile's head. The
+            pieces signal the slab's semaphore, which counts bytes: that one
+            whole-slab wait is exact.
             """
 
-            def start():
+            n_cols, lane = 2 * inter, HIDDEN_LANE_BLOCK
+            cuts = {
+                n_cols * p // W1_REFILL_PIECES // lane * lane
+                for p in range(W1_REFILL_PIECES)
+            }
+            edges = sorted(cuts | {n_cols})
+            pending = list(zip(edges[:-1], edges[1:]))
+            retired = set()
+
+            def start(n_start, n_end):
+                # Trace-time bookkeeping: the chunk loop is unrolled, so a
+                # piece goes out right behind the read of its last chunk,
+                # whatever order the chunks are contracted in.
+                retired.update(range(n_start, n_end))
+                for lo, hi in [p for p in pending if retired.issuperset(range(*p))]:
+                    pending.remove((lo, hi))
+                    issue(lo, hi)
+
+            def issue(lo, hi):
                 @pl.when(jnp.logical_and(last_tile, visit_i + 1 < n_visit))
                 def _():
-                    w1_copy(visit_sm[visit_i + 1], slot).start(
-                        priority=WEIGHT_DMA_PRIORITY
-                    )
+                    cols = pl.ds(lo, hi - lo)
+                    pltpu.make_async_copy(
+                        w1_hbm.at[visit_sm[visit_i + 1], :, cols],
+                        w1_vm.at[slot, :, cols],
+                        w1_sems.at[slot],
+                    ).start(priority=WEIGHT_DMA_PRIORITY)
 
             return start
 
@@ -1211,13 +1245,14 @@ def _build_fused_ep_moe_kernel(
             """`(copy, block) -> ()`: land the slab that block `block` opens,
             on the expert's first tile.
 
-            A streamed visit owes each slab exactly one wait, and block 0 --
-            the first block of its matmul group -- is both where the wire has
-            had the longest to deliver it and the only place in the group
-            where no accumulation is in flight. Only the first tile owes
+            A streamed visit owes each slab exactly one wait: the down slab's
+            at block 0 of its matmul group, where the wire has had the longest
+            to deliver it and no accumulation is in flight; the gate/up slab's
+            at the tile head (`compute_tile`). Only the first tile owes
             anything: a later tile of the same expert reads a slab that is
             already whole, which is why the wait is predicated rather than
-            issued per tile.
+            issued per tile. A predicated wait is still a scheduling barrier
+            on every tile, which is why where it sits matters.
             """
 
             def wait(copy, block):
@@ -1238,19 +1273,17 @@ def _build_fused_ep_moe_kernel(
             words are read as fp4 (e2m1) rather than as some other four-bit
             element type.
 
-            `wait_slab` is where a streamed slab is landed and
-            `slab_retired` fires at the last read of the gate/up one: the
-            reader is the one place that knows which block is about to be
-            contracted, so it is the one place either can sit without
-            costing a block of runway.
+            `wait_slab` is where the streamed down slab is landed (the
+            gate/up slab is waited at the tile head, `compute_tile`) and
+            `slab_retired(n_start, n_end)` fires at the last read of each
+            gate/up output chunk's columns: the reader is the one place that
+            knows which block is about to be contracted.
             """
             # Each widens one k-block: u32 [qb/8, N] -> fp4 [qb, N] -> fp8.
             packed_rows = rhs_qb // PACK4
 
             def w1_block(b, n_start, n_end):
                 # N.B. b is the contraction-block index.
-                if wait_slab is not None and n_start == 0:
-                    wait_slab(w1_copy, b)
                 block = pltpu.bitcast(
                     w1_vm[
                         slot,
@@ -1259,15 +1292,11 @@ def _build_fused_ep_moe_kernel(
                     ],
                     FP4,
                 ).astype(widen_to)
-                # slab_retired starts the next expert's gate/up DMA into the
-                # same VMEM slot. That is only safe after the last read of
-                # the current slab.
-                if (
-                    slab_retired is not None
-                    and b == hidden // rhs_qb - 1
-                    and n_end == 2 * inter
-                ):
-                    slab_retired()
+                # slab_retired starts the next expert's copy of these columns
+                # into the same VMEM slot. That is only safe after their last
+                # read, which the last contraction block is.
+                if slab_retired is not None and b == hidden // rhs_qb - 1:
+                    slab_retired(n_start, n_end)
                 return block
 
             def w2_block(b, n_start, n_end):
@@ -1925,6 +1954,14 @@ def _build_fused_ep_moe_kernel(
                     rung that still covers them.
                     """
                     full = height == tile_m
+                    first_tile, last_tile = t == 0, t == n_tiles - 1
+                    if rhs_packed4 and streams_weights:
+                        # The gate/up slab's one wait, ahead of the row
+                        # relayout: a wait is a scheduling barrier, and
+                        # behind it the relayout fills the vector unit beside
+                        # the first chunks' requantization instead of running
+                        # alone in front of them.
+                        _slab_waiter(e, slot, first_tile)(w1_copy, 0)
                     if word_rows is None:
                         act_rows = (
                             lhs_vm[parity] if full else lhs_vm[parity, pl.ds(0, height)]
@@ -1946,7 +1983,6 @@ def _build_fused_ep_moe_kernel(
                         # expert_ffn_blockscale, so the epilogues below must
                         # not apply w2s again.
                         assert w1s_vm is not None and w2s_vm is not None
-                        first_tile, last_tile = t == 0, t == n_tiles - 1
                         w1_block, w2_block = _fp4_block_readers(
                             slot,
                             wait_slab=(
