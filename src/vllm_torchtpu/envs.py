@@ -500,6 +500,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS: str = ""
     TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN: str = ""
+    TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_TWO: str = ""
     TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH: str = ""
     TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM: str = "128-512"
     TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE: str = ""
@@ -3763,6 +3764,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # +0.9k bundles of the ~12k, about half the small sets' extra time.
     "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN": env_str(
         "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN", ""
+    ),
+    # Token intervals (as TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS) whose small-set
+    # calls run 2-tile sets: same bits, one set body instead of a 4-tile body
+    # plus a closing 2-tile one where a grid step holds 4n + 2 tiles. "" = none.
+    "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_TWO": env_str(
+        "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_TWO", ""
     ),
     # Token intervals (as TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS) whose lean
     # paired decode calls run the groups they take one by one at the full step

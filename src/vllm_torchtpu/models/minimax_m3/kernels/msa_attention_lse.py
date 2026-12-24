@@ -5071,6 +5071,7 @@ _LEAN_MIN_TOKENS = 48
 # intervals run sets of this many tiles (`decode_small_sets`).
 DECODE_SMALL_SETS_ENV = "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS"
 DECODE_SMALL_SETS_LEAN_ENV = "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN"
+DECODE_SMALL_SETS_TWO_ENV = "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_TWO"
 DECODE_LEAN_FULL_WIDTH_ENV = "TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH"
 _SMALL_SET_TILES = 4
 # `pair` decode calls whose work list comes from `_packed_work_kernel` order
@@ -5196,6 +5197,28 @@ def decode_small_sets_lean(num_tokens: int) -> bool:
     return hit
 
 
+def decode_small_set_tiles(num_tokens: int) -> int:
+    """Tiles a set of a small-set decode call of `num_tokens` tokens holds:
+    2 at the TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_TWO token intervals (read
+    when the program is traced), else `_SMALL_SET_TILES`. Same bits. A
+    48-token sending call (6 tiles a grid step) compiles 9.9K final bundles
+    with 2-tile sets against 19.9K with a 4-tile set and its closing 2-tile
+    set (deviceless compile)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_send_merge
+
+    spans = msa_dcp_send_merge._intervals(
+        DECODE_SMALL_SETS_TWO_ENV, envs.TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_TWO
+    )
+    if any(lo <= num_tokens <= hi for lo, hi in spans):
+        _proof(
+            DECODE_SMALL_SETS_TWO_ENV,
+            f"MSA decode small sets run 2-tile sets at {num_tokens} tokens",
+        )
+        return 2
+    return _SMALL_SET_TILES
+
+
 def decode_lean(num_tokens: int) -> bool:
     """Whether a paired decode call of `num_tokens` tokens runs `lean` sets
     (`_LEAN_MIN_TOKENS`, `decode_small_sets`, `decode_small_sets_lean`)."""
@@ -5238,12 +5261,12 @@ def decode_tiles_per_body(num_tokens: int) -> int:
     """Tiles a set of a paired decode call of `num_tokens` tokens runs at most
     (`_pair_loop`)."""
     if decode_small_sets(num_tokens):
+        tiles = decode_small_set_tiles(num_tokens)
         _proof(
             DECODE_SMALL_SETS_ENV,
-            f"MSA decode tiles run up to {_SMALL_SET_TILES} at a time at "
-            f"{num_tokens} tokens",
+            f"MSA decode tiles run up to {tiles} at a time at {num_tokens} tokens",
         )
-        return _SMALL_SET_TILES
+        return tiles
     return _DECODE_TILES_PER_BODY
 
 

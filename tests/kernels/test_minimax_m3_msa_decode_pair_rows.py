@@ -461,14 +461,17 @@ def test_heads_per_step_needs_sorted_work_list(served):
     _same(ref, got)
 
 
-@pytest.mark.parametrize("lean", [False, True])
+@pytest.mark.parametrize(
+    "lean,two", [(False, False), (True, False), (False, True), (True, True)]
+)
 @pytest.mark.parametrize("reqs", [6, 8, 12, 16])
-def test_small_sets_same_bits(served, reqs, lean):
+def test_small_sets_same_bits(served, reqs, lean, two):
     """TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS: paired one-call calls of 48 / 64 /
     96 / 128 tokens run 4-tile sets without lean sets on the narrow widths (2
     KV heads a grid step at 48; at 128 the whole table and several-set heads),
-    or with lean sets (TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN): the bits of
-    the default 8-tile lean call on the wide widths."""
+    or with lean sets (TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN), or 2-tile
+    sets (TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_TWO): the bits of the default
+    8-tile lean call on the wide widths."""
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
 
     rows = 512
@@ -488,6 +491,9 @@ def test_small_sets_same_bits(served, reqs, lean):
         served.setenv(
             msa_attention_lse.DECODE_SMALL_SETS_LEAN_ENV, small if lean else ""
         )
+        served.setenv(
+            msa_attention_lse.DECODE_SMALL_SETS_TWO_ENV, small if two else ""
+        )
         served.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair+rows")
         jax.clear_caches()
         q, kv, sel, local, limit, table, sc = args
@@ -505,7 +511,7 @@ def test_small_sets_same_bits(served, reqs, lean):
     assert msa_attention_lse.decode_small_sets(tokens)
     assert msa_attention_lse.decode_lean(tokens) is lean
     assert not msa_attention_lse.decode_wide_widths(tokens)
-    assert sets == [8, 4], sets
+    assert sets == [8, 2 if two else 4], sets
     _same(ref, got)
 
 
