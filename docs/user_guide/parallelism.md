@@ -84,6 +84,12 @@ On multi-chip and multi-host slices, `vllm-torchtpu` provides specialized MoE ex
 | `TPU_MOE_SEQUENCE_PARALLEL` | `0` | Keeps activations sequence-parallel entering MoE layers to replace all-reduce with reduce-scatter + all-gather. |
 | `TPU_LATENT_PROJ_INTRA_CHIP_TP` | `0` | Shards MLA latent projections across the 2 cores of each physical TPU v7x chip even when `TP=1`. |
 
+To build a `TPU_EXPERT_PLACEMENT` table from your own traffic, serve representative requests for a while with `--additional-config '{"tpu_moe_routing_counts_dir": "<dir>"}'`, a local directory: each DP engine and pipeline stage writes its routes per expert to `<dir>/routing-counts-*.npz`. Copy every host's files into one directory per model version and serving role (prefill, decode: each routes its own traffic and may serve its own EP size), then balance them for the EP size that will serve the table:
+
+```bash
+python -m vllm_torchtpu.tools.build_expert_placement <dir> -o placement.json --ep-size 32
+```
+
 For dense tensor-parallel models, pass `--additional-config '{"tpu_dense_sequence_parallel": true}'` (default `false`) to enable sequence parallelism around dense decoder layers (currently wired for dense Gemma 4 with per-channel/per-tensor FP8 linears). On padded buckets with at least `128` tokens per TP rank (`>= 1024` at `TP=8`), row-parallel outputs are reduce-scattered along tokens, RMSNorms and dynamic FP8 quantization run on each rank's token shard, and 1-byte FP8 rows plus `float32` row scales are all-gathered into the next projection. Requires `TP > 1` and dense Gemma 4 without KV sharing, per-layer embeddings, pipeline parallelism, context parallelism (`PCP` / `DCP`), LoRA, or a draft speculative model (`ngram` is supported).
 
 ---

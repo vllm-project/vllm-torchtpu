@@ -48,6 +48,7 @@ class Module:
     reduction: Literal["allreduce", "none", "custom"] = "allreduce"
     input_norm: str | None = None
     owns_part: bool = False
+    emits_xlayer_prefetch: bool = False
     Tunables: ClassVar[type | None] = None
     Debug: ClassVar[type | None] = None
     GEOMETRY_FIELDS: ClassVar[dict[str, tuple[str, Any]]] = {}
@@ -177,6 +178,10 @@ class Module:
 
     def prefetch_next(self, ctx: Any, l: Any) -> None:  # noqa: E741
         """Optionally prefetch layer `l` inputs during layer `l - 1`'s AR tail."""
+
+    def prefetch_next_for(self, ctx: Any, l: Any) -> None:  # noqa: E741
+        """Dispatch `prefetch_next`, allowing wrappers to adapt `ctx`."""
+        self.prefetch_next(ctx, l)
 
     @classmethod
     def _validate_options(cls, options: Mapping[str, Any]) -> None:

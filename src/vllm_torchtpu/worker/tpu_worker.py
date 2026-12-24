@@ -60,6 +60,7 @@ from vllm_torchtpu.compilation import compile_options, helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.distributed.pp_slices import init_slice, pipeline_slices
 from vllm_torchtpu.distributed.tpu_mp_multihost import rendezvous_store
+from vllm_torchtpu.layers.adapter import moe_routing_counts
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
@@ -266,11 +267,12 @@ class TPUWorker(WorkerBase):
         # off by default) before any compiled function can run.
         compile_options.apply(vllm_config)
 
-        from vllm_torchtpu import model_features, patch_registry
+        from vllm_torchtpu import model_features, patch_registry, tpu_info
 
         # Before the worker patches: some install only for the features the
         # served model directory turns on.
         model_features.configure(vllm_config)
+        tpu_info.configure_num_chips(vllm_config)
         patch_registry.apply("worker_init")
         # This process creates the worker's reply ring to the engine.
         from vllm_torchtpu.distributed.pp_engine import widen_message_rings
@@ -974,7 +976,22 @@ class TPUWorker(WorkerBase):
         return self.model_runner.sample_tokens(grammar_output)
 
     def profile_pipeline_chunks(self) -> dict:
-        return self.model_runner.profile_pipeline_chunks()
+        # The engine core profiles after warm-up; its forwards route random
+        # tokens, which the routing counts file leaves out, also those of a
+        # profile that raises part way.
+        try:
+            report = self.model_runner.profile_pipeline_chunks()
+        except BaseException:
+            try:
+                moe_routing_counts.leave_out_counted()
+            except Exception:
+                # The profile's error propagates, not this one.
+                logger.exception(
+                    "MoE routing counts not read after a failed pipeline chunk profile"
+                )
+            raise
+        moe_routing_counts.leave_out_counted()
+        return report
 
     def pipeline_chunk_limits(self) -> dict:
         return self.model_runner.pipeline_chunk_limits()
@@ -1201,6 +1218,8 @@ class TPUWorker(WorkerBase):
                 logger.info("CPU pin skipped: --numa-bind is set")
             else:
                 cpu_pinning.apply(self.rank, self.local_rank)
+        # After warm-up, whose routes the counts file leaves out.
+        moe_routing_counts.start_writing()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
@@ -1457,4 +1476,8 @@ class TPUWorker(WorkerBase):
                 if self.model_runner is not None:
                     self.model_runner.close_routed_experts()
             finally:
-                super().shutdown()
+                try:
+                    # The routing counts since their last rewrite.
+                    moe_routing_counts.write(final=True)
+                finally:
+                    super().shutdown()

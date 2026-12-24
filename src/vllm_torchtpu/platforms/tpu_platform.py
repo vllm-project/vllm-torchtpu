@@ -677,17 +677,7 @@ def _validate_routed_experts_config(vllm_config: "VllmConfig") -> None:
         return
     parallel_config = vllm_config.parallel_config
     unsupported = {
-        # Comes with fused EP v2, where SP pays off. With chunk pipelining or
-        # FP8 all-gather, `route()` would also see only this rank's tokens.
-        "MoE sequence parallelism (TPU_MOE_SEQUENCE_PARALLEL)": (
-            parallel_config.use_sequence_parallel_moe
-        ),
-        # Experts are picked on this rank's share of the tokens.
-        "TPU_K3_SP_PREFILL": envs.TPU_K3_SP_PREFILL,
-        # The kernel picks experts itself, without `route()`.
-        "MOE_FUSED_EP_KERNEL_IMPL=adaptive": (
-            envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
-        ),
+        **_route_misses_engine_tokens(parallel_config),
         # Placed layers pick expert slots, not checkpoint expert ids.
         "TPU_EXPERT_PLACEMENT": bool(envs.TPU_EXPERT_PLACEMENT),
         # Under async scheduling the next step starts after every scheduled
@@ -710,6 +700,49 @@ def _validate_routed_experts_config(vllm_config: "VllmConfig") -> None:
         raise NotImplementedError(
             "--enable-return-routed-experts on TPU does not support "
             f"{'; '.join(rejected)} yet. Change these settings or disable it."
+        )
+
+
+def _route_misses_engine_tokens(parallel_config) -> dict[str, bool]:
+    """Each setting under which `route()` misses some of this engine's tokens (it
+    routes only this rank's share, or a kernel picks the experts), and whether it
+    is on: routed-experts capture and routing counts read what `route()` picks."""
+    return {
+        # Comes with fused EP v2, where SP pays off. With chunk pipelining or
+        # FP8 all-gather, `route()` would also see only this rank's tokens.
+        "MoE sequence parallelism (TPU_MOE_SEQUENCE_PARALLEL)": (
+            parallel_config.use_sequence_parallel_moe
+        ),
+        # Experts are picked on this rank's share of the tokens.
+        "TPU_K3_SP_PREFILL": envs.TPU_K3_SP_PREFILL,
+        # The kernel picks experts itself, without `route()`.
+        "MOE_FUSED_EP_KERNEL_IMPL=adaptive": (
+            envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
+        ),
+    }
+
+
+def _validate_routing_counts_config(vllm_config: "VllmConfig") -> None:
+    """Rejects a routing counts directory that is not a local path, and the
+    settings and models under which the first TP rank's `route()` does not see
+    exactly its engine's tokens; `moe_routing_counts.setup` checks the layers."""
+    if not additional_config_flags.moe_routing_counts_dir(vllm_config):
+        return
+    parallel_config = vllm_config.parallel_config
+    model_config = vllm_config.model_config
+    unsupported = {
+        # vLLM gathers the PCP ranks' rows too.
+        "PCP": parallel_config.prefill_context_parallel_size > 1,
+        **_route_misses_engine_tokens(parallel_config),
+        # Its MoE block picks the experts itself, without `route()`.
+        "Qwen4Exp": model_config is not None
+        and model_config.hf_text_config.model_type in _QWEN4_EXP_TEXT_MODEL_TYPES,
+    }
+    rejected = [setting for setting, hit in unsupported.items() if hit]
+    if rejected:
+        raise NotImplementedError(
+            f"additional_config[{additional_config_flags.MOE_ROUTING_COUNTS_DIR_KEY!r}]"
+            f" does not support {'; '.join(rejected)}."
         )
 
 
@@ -1241,11 +1274,14 @@ class TpuPlatform(Platform):
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
             additional_config_flags.EMIT_PLACEMENT_KEY,
+            additional_config_flags.STAGE3_PARK_SEND_REGISTRATION_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning or deferred KV connector value.
         cpu_pinning.enabled(vllm_config)
         additional_config_flags.defer_kv_connector_init_enabled(vllm_config)
+        # And a routing counts directory that is not a local path.
+        additional_config_flags.moe_routing_counts_dir(vllm_config)
         # Validate RL Raiden additional_config keys before any worker starts
         # (deferred import keeps weight_sync out of early platform load).
         from vllm_torchtpu.weight_sync.raiden_worker_sync import (
@@ -1255,7 +1291,10 @@ class TpuPlatform(Platform):
         get_raiden_sync_config(vllm_config)
         # Before the activation patches: some install only for the features
         # the served model directory turns on.
+        from vllm_torchtpu import tpu_info
+
         model_features.configure(vllm_config)
+        tpu_info.configure_num_chips(vllm_config)
         patch_registry.apply(
             "platform_activation",
             model_config=vllm_config.model_config,
@@ -1500,6 +1539,7 @@ class TpuPlatform(Platform):
         # dtype the model runs in.
         _validate_lora_config(vllm_config)
         _validate_routed_experts_config(vllm_config)
+        _validate_routing_counts_config(vllm_config)
 
         scheduler_config = vllm_config.scheduler_config
         cache_config = vllm_config.cache_config

@@ -75,10 +75,8 @@ from vllm.v1.attention.backend import AttentionLayer
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheSpec,
     MambaSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
@@ -89,10 +87,23 @@ from vllm.v1.outputs import (
 )
 
 from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
+from vllm_torchtpu.additional_config_flags import moe_routing_counts_dir
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
+from vllm_torchtpu.core.kv_cache_compat import (
+    KVCacheGroupEntry,
+    KVCacheLayerEntry,
+    get_mamba_num_prefill_checkpoint_blocks,
+    get_mamba_prefill_checkpoint_alignment,
+    group_block_size,
+    group_layer_page_size_bytes,
+    group_max_num_blocks_per_req,
+    group_representative_entry,
+    group_representative_spec,
+    is_mamba_entry,
+)
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
@@ -120,6 +131,7 @@ from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.layers.adapter import (
     dp_vocab_parallel,
     expert_placement,
+    moe_routing_counts,
     moe_skip_policy,
     token_padding,
 )
@@ -794,7 +806,7 @@ def _find_topk_indices_buffer(model: torch.nn.Module) -> torch.Tensor | None:
 
 
 def _group_uses_rpa_smem_page_table(
-    vllm_config: VllmConfig, group: KVCacheGroupSpec
+    vllm_config: VllmConfig, group: KVCacheGroupEntry
 ) -> bool:
     """Whether any attention layer in `group` stages full page tables in SMEM.
 
@@ -2224,7 +2236,7 @@ class TPUModelRunner(GPUModelRunner):
 
     # KV-cache spec derivation, sizing and allocation live on
     # `self.kv_cache_manager` now; these forward the runner's existing callers.
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+    def get_kv_cache_spec(self) -> dict[str, KVCacheLayerEntry]:
         if self.pcp_manager is not None:
             # After the model is built, before any compile.
             validate_pcp_manager_layers(
@@ -2279,16 +2291,22 @@ class TPUModelRunner(GPUModelRunner):
         self._prefill_ckpt_zero_offsets = {}
         if not prefill_checkpoint_enabled(self.vllm_config):
             return
-        specs = [
-            group.kv_cache_spec
+        ckpt_groups = [
+            group
             for group in kv_cache_config.kv_cache_groups
-            if isinstance(group.kv_cache_spec, MambaSpec)
-            and group.kv_cache_spec.num_prefill_checkpoint_blocks > 0
+            if is_mamba_entry(group_representative_entry(group))
+            and get_mamba_num_prefill_checkpoint_blocks(
+                group_representative_entry(group)
+            )
+            > 0
         ]
-        if not specs:
+        if not ckpt_groups:
             return
-        alignments = {spec.prefill_checkpoint_alignment for spec in specs}
-        block_sizes = {spec.block_size for spec in specs}
+        alignments = {
+            get_mamba_prefill_checkpoint_alignment(group_representative_entry(group))
+            for group in ckpt_groups
+        }
+        block_sizes = {group_block_size(group) for group in ckpt_groups}
         if len(alignments) != 1 or len(block_sizes) != 1:
             raise ValueError(
                 "Mamba groups with prefill checkpoint blocks must share one "
@@ -2313,7 +2331,8 @@ class TPUModelRunner(GPUModelRunner):
         units = PrefillCheckpointUnits(
             hash_block_size=hash_block_size,
             cache_hit_alignment_tokens=cache_hit_alignment_tokens,
-            mamba_block_size=specs[0].block_size * get_pcp_group().world_size,
+            mamba_block_size=group_block_size(ckpt_groups[0])
+            * get_pcp_group().world_size,
             alignment=alignment,
             drop_eagle_block=(
                 speculative_config is not None
@@ -2453,7 +2472,7 @@ class TPUModelRunner(GPUModelRunner):
         state_block_size: int | None = None
         manager_page_bytes: int | None = None
         for gid, group in enumerate(kv_cache_config.kv_cache_groups):
-            if not isinstance(group.kv_cache_spec, MambaSpec):
+            if not is_mamba_entry(group_representative_entry(group)):
                 continue
             raws: list[torch.Tensor] = []
             seen: set[int] = set()
@@ -2464,8 +2483,8 @@ class TPUModelRunner(GPUModelRunner):
                     raws.append(raw)
             if raws:
                 plan.append((gid, raws))
-                state_block_size = group.kv_cache_spec.block_size
-                manager_page_bytes = group.kv_cache_spec.page_size_bytes
+                state_block_size = group_block_size(group)
+                manager_page_bytes = group_layer_page_size_bytes(group)
         self._mamba_state_block_size = state_block_size
         self._mamba_copy_plan = plan
         if bm_pool_layout is not None:
@@ -4863,6 +4882,8 @@ class TPUModelRunner(GPUModelRunner):
             # safe to do for a zero-token step since no collectives are
             # triggered.
             return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
+        # Routing counts: at most one device read a minute.
+        moe_routing_counts.write()
         if self._mtp_prefill_only:
             # Validate the actual scheduled span before any forward/collective.
             # Ending exactly at the prompt boundary produces the first output;
@@ -7204,7 +7225,9 @@ class TPUModelRunner(GPUModelRunner):
             )
             for module in self.model.modules()
         )
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe:
+        # Routing counts leave padded rows out by the same mask.
+        counts_dir = moe_routing_counts_dir(self.vllm_config)
+        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe or counts_dir:
             max_padded_tokens = self.max_num_tokens
             if isinstance(self.drafter, DFlashProposer):
                 # A DFlash draft forward can outgrow the largest target
@@ -7236,6 +7259,11 @@ class TPUModelRunner(GPUModelRunner):
 
             draft = self._async_drafter.draft_model if self._is_async_drafter else None
             arm(self.model, draft)
+        # After arming: a layer counts its routes only where route() picks its
+        # experts. Before the first trace, which keeps the counting it saw.
+        # Under the vLLM config, which expert_placement.layer_index reads.
+        with set_current_vllm_config(self.vllm_config):
+            moe_routing_counts.setup(self.model, self.device, counts_dir)
         self._install_model_all_reduce()
         self._arm_hier_reduce_scatter()
         # Loading builds programs of its own, and which ones differs from run
@@ -7985,7 +8013,7 @@ class TPUModelRunner(GPUModelRunner):
             if group_id is not None and getattr(self, "kv_cache_config", None):
                 pages_per_seq = attention_block_table_width(
                     self.input_batch.block_table[group_id],
-                    self.kv_cache_config.kv_cache_groups[group_id].kv_cache_spec,
+                    self.kv_cache_config.kv_cache_groups[group_id],
                     self.vllm_config,
                     self.most_model_len,
                 )
@@ -8314,7 +8342,10 @@ class TPUModelRunner(GPUModelRunner):
         pure_temp_width = distributed_sampling_ops.rng_width(
             mode.PURE_TEMP, tp_size, shard_vocab
         )
-        # Iterate unrotated: distributed sampling graphs contain TP all-gathers,
+        search_width = distributed_sampling_ops.rng_width(
+            mode.SEARCH_TOPK_TOPP, tp_size, shard_vocab
+        )
+        # Iterate unrotated: distributed sampling graphs contain TP collectives,
         # so every TP rank must warm buckets in identical order.
         with self._precompile_timed("distributed_sampling"):
             for num_reqs in self.num_reqs_paddings:
@@ -8359,10 +8390,21 @@ class TPUModelRunner(GPUModelRunner):
                     dummy_hidden, dummy_temperatures, pure_temp_u
                 )
                 synchronize_tensors(out_pure)
-                out_mix = self.select_mixed_distributed_tokens(
-                    dummy_top_k, out_topk, out_pure
+                search_u = torch.rand(
+                    (num_reqs, search_width),
+                    dtype=torch.float32,
+                    device=self.device,
                 )
-                synchronize_tensors(out_mix)
+                # top_k=None and top_k=tensor compile to separate graphs.
+                for search_top_k in (None, dummy_top_k):
+                    out_search = self.sample_distributed_cutoff_search(
+                        dummy_hidden,
+                        dummy_temperatures,
+                        search_top_k,
+                        dummy_top_p,
+                        search_u,
+                    )
+                    synchronize_tensors(out_search)
                 logger.info("  -- num_seqs: %d", num_reqs)
 
     def _precompile_structured_decoding(self) -> None:
@@ -9374,7 +9416,7 @@ class TPUModelRunner(GPUModelRunner):
         # Each group's block-table row length for max_pos, as vLLM sizes it
         # (DCP sharding, Mamba blocks); see _warmup_one_spec_request.
         group_nblks = [
-            group.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, max_pos)
+            group_max_num_blocks_per_req(group, self.vllm_config, max_pos)
             for group in self.kv_cache_config.kv_cache_groups
         ]
         max_nblk = sum(group_nblks)
@@ -10092,7 +10134,7 @@ class TPUModelRunner(GPUModelRunner):
         # ranges (_spec_warmup_block_ids), so ids stay disjoint across groups
         # and requests.
         group_nblks = [
-            group.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, max_pos)
+            group_max_num_blocks_per_req(group, self.vllm_config, max_pos)
             for group in self.kv_cache_config.kv_cache_groups
         ]
         nblk = sum(group_nblks)
@@ -10176,7 +10218,7 @@ class TPUModelRunner(GPUModelRunner):
                 P_mix = max(P, min(P_mix, self.max_model_len - (1 + K) - 1))
                 mix_pos = min(P_mix + 1 + K, self.max_model_len)
                 mix_nblks = [
-                    g.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, mix_pos)
+                    group_max_num_blocks_per_req(g, self.vllm_config, mix_pos)
                     for g in self.kv_cache_config.kv_cache_groups
                 ]
                 mix_nblk = sum(mix_nblks)
@@ -10278,7 +10320,7 @@ class TPUModelRunner(GPUModelRunner):
         max_pos = min(self.max_model_len, max([P] + decode_ncts) + (1 + K))
         top = int(self.kv_cache_config.num_blocks)
         group_nblks = [
-            group.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, max_pos)
+            group_max_num_blocks_per_req(group, self.vllm_config, max_pos)
             for group in self.kv_cache_config.kv_cache_groups
         ]
         if top <= sum(group_nblks) + 1:
@@ -10549,23 +10591,18 @@ class TPUModelRunner(GPUModelRunner):
         )
         all_attention_groups = (
             [
-                (gid, group, group.kv_cache_spec)
+                (gid, group)
                 for gid, group in enumerate(groups.kv_cache_groups)
-                if isinstance(
-                    group.kv_cache_spec.first_spec
-                    if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-                    else group.kv_cache_spec,
-                    AttentionSpec,
-                )
+                if isinstance(group_representative_spec(group), AttentionSpec)
             ]
             if groups is not None
             else []
         )
-        attention_groups: list[tuple[int, KVCacheSpec]] = []
+        attention_groups: list[tuple[int, KVCacheGroupEntry]] = []
         skipped_gids: list[int] = []
-        for gid, group, spec in all_attention_groups:
+        for gid, group in all_attention_groups:
             if _group_uses_rpa_smem_page_table(self.vllm_config, group):
-                attention_groups.append((gid, spec))
+                attention_groups.append((gid, group))
             else:
                 skipped_gids.append(gid)
         all_opted_out = bool(all_attention_groups) and not attention_groups
@@ -10578,18 +10615,18 @@ class TPUModelRunner(GPUModelRunner):
 
         def widest_table(
             model_len: int | None,
-            target_groups: list[tuple[int, KVCacheSpec]] | None = None,
+            target_groups: list[tuple[int, KVCacheGroupEntry]] | None = None,
         ) -> int:
             active_groups = attention_groups if target_groups is None else target_groups
             if active_groups:
                 return max(
                     attention_block_table_width(
                         self.input_batch.block_table[gid],
-                        spec,
+                        group,
                         self.vllm_config,
                         model_len,
                     )
-                    for gid, spec in active_groups
+                    for gid, group in active_groups
                 )
             # Before final specs are available, retain the conservative budget.
             if model_len is None:
@@ -10610,7 +10647,7 @@ class TPUModelRunner(GPUModelRunner):
             if all_opted_out:
                 pages = widest_table(
                     self.most_model_len,
-                    [(gid, spec) for gid, _group, spec in all_attention_groups],
+                    list(all_attention_groups),
                 )
                 self.num_reqs_most_model_len = min(
                     max_num_local_reqs, self.max_num_tokens
@@ -11054,13 +11091,26 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     @tpu_compile
-    def select_mixed_distributed_tokens(
+    def sample_distributed_cutoff_search(
         self,
-        top_k: torch.Tensor,
-        topk_tokens: torch.Tensor,
-        pure_temp_tokens: torch.Tensor,
+        hidden_states: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_k: torch.Tensor | None,
+        top_p: torch.Tensor,
+        u: torch.Tensor,
     ) -> torch.Tensor:
-        return torch.where(top_k > 0, topk_tokens, pure_temp_tokens)
+        if self._distributed_sampling_owner is None:
+            raise RuntimeError(
+                "distributed sampling path requires a resolved head owner"
+            )
+        return distributed_sampling_ops.sample_by_cutoff_search(
+            self._distributed_sampling_owner,
+            hidden_states,
+            temperatures,
+            top_k,
+            top_p,
+            u,
+        )
 
     def _sample_distributed(
         self,
@@ -11106,17 +11156,13 @@ class TPUModelRunner(GPUModelRunner):
             return self.sample_distributed_pure_temp(
                 sample_hidden_states, temperatures, _draw_u(modes.PURE_TEMP)
             )
-        topk_tokens = self.sample_distributed_topk_topp(
+        return self.sample_distributed_cutoff_search(
             sample_hidden_states,
             temperatures,
-            top_k,
+            top_k if mode is modes.SEARCH_TOPK_TOPP else None,
             top_p,
-            _draw_u(modes.TOPK_TOPP),
+            _draw_u(mode),
         )
-        pure_tokens = self.sample_distributed_pure_temp(
-            sample_hidden_states, temperatures, _draw_u(modes.PURE_TEMP)
-        )
-        return self.select_mixed_distributed_tokens(top_k, topk_tokens, pure_tokens)
 
     def _greedy_top_tokens_this_step(self) -> bool:
         # A request below min_tokens or with repetition_penalty needs the full

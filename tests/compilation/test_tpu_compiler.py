@@ -469,6 +469,23 @@ class TestTpuCompilerCache:
         ):
             assert placed("") == placed("/tmp/placement.json")
 
+    def test_tpu_hash_covers_routing_counts_but_not_their_dir(self):
+        """Counting routes adds buffers and ops to the forward; where the
+        counts are written changes no program."""
+        from vllm_torchtpu.additional_config_flags import MOE_ROUTING_COUNTS_DIR_KEY
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        def counted(value):
+            config = self._config()
+            config.additional_config = {MOE_ROUTING_COUNTS_DIR_KEY: value}
+            return compute_tpu_compilation_hash(config)
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            assert counted("/tmp/counts") == counted("/data/counts") != counted("")
+
     def test_runtime_hash_covers_custom_op_boundaries(self):
         from vllm_torchtpu.compilation import tpu_compiler
 

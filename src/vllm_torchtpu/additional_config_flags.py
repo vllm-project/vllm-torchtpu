@@ -65,6 +65,11 @@ DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 
+# Opt-in event-gated Stage-3 send registration on pipeline KV producers
+# (distributed/kv_transfer/tpu_connector.py). Off by default. Host-side only,
+# so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
+
 
 def additional_config_bool(
     vllm_config: "VllmConfig | None",
@@ -117,3 +122,24 @@ def defer_kv_connector_init_enabled(vllm_config: "VllmConfig | None") -> bool:
     return additional_config_bool(
         vllm_config, DEFER_KV_CONNECTOR_INIT_KEY, default=True
     )
+
+
+# The local directory MoE routing counts are written to (moe_routing_counts.py);
+# unset, nothing is counted. compute_tpu_compilation_hash hashes whether routes
+# are counted, so the key is in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+MOE_ROUTING_COUNTS_DIR_KEY = "tpu_moe_routing_counts_dir"
+
+
+def moe_routing_counts_dir(vllm_config: "VllmConfig | None") -> str:
+    """Returns `additional_config[MOE_ROUTING_COUNTS_DIR_KEY]` ("" when unset); a
+    value that is not a local path (a URI such as gs://...) raises."""
+    extra = getattr(vllm_config, "additional_config", None)
+    value = extra.get(MOE_ROUTING_COUNTS_DIR_KEY) if isinstance(extra, dict) else None
+    if value is None:
+        return ""
+    if not isinstance(value, str) or "://" in value:
+        raise ValueError(
+            f"additional_config[{MOE_ROUTING_COUNTS_DIR_KEY!r}] must be a local "
+            f"directory path, not a URI, got {value!r}"
+        )
+    return value

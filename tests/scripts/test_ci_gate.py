@@ -35,6 +35,7 @@ SHA = "0" * 40
 # step (see TestStepNamesFromPipelines for where they come from).
 UNIT = "v7x-unit-tests-general-nightly"
 HEAVY = "v7x-perf-slash-eval-nightly-general-suite"
+LIGHT = "v7x-perf-slash-eval-general-suite"
 
 
 def _builds(context):
@@ -262,20 +263,131 @@ class TestCiGateNightlyWorkflows(unittest.TestCase):
                 self.assertIn("no buildkite/vllm-torchtpu-ci build", reason)
 
     def test_performance_needs_a_heavy_perf_step(self) -> None:
-        # A light-only or unit-test-only performance build can't vouch.
-        for name in ("v7x-perf-slash-eval-general-suite", UNIT):
-            with self.subTest(name=name):
+        # A unit-test-only performance build can't vouch.
+        statuses = [
+            build(5, "success", PERFORMANCE),
+            step(5, UNIT, "success", PERFORMANCE),
+            build(3, "success", FUNCTIONAL),
+            step(3, UNIT, "success", FUNCTIONAL),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn(
+            f"{PERFORMANCE} passed on {SHA}, but {ci_gate.HEAVY_PERF}", reason
+        )
+
+    def test_light_perf_runs_alone_rejected(self) -> None:
+        statuses = [
+            build(5, "success", PERFORMANCE),
+            step(5, LIGHT, "success", PERFORMANCE),
+            build(3, "success", FUNCTIONAL),
+            step(3, UNIT, "success", FUNCTIONAL),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn(f"only light perf runs of {PERFORMANCE} on {SHA}", reason)
+
+    def test_newer_light_perf_run_skipped(self) -> None:
+        # The every-4h light runs don't hide the heavy build before them,
+        # whether they passed or failed. Each build also has its older pending
+        # statuses, as Buildkite posts them; only the newest one counts.
+        for state in ("success", "failure", "pending"):
+            with self.subTest(state=state):
                 statuses = [
+                    build(9, state, PERFORMANCE),
+                    step(9, LIGHT, state, PERFORMANCE),
+                    build(7, "success", PERFORMANCE),
+                    step(7, LIGHT, "success", PERFORMANCE),
+                    build(7, "pending", PERFORMANCE),
+                    step(7, LIGHT, "pending", PERFORMANCE),
                     build(5, "success", PERFORMANCE),
-                    step(5, name, "success", PERFORMANCE),
+                    step(5, LIGHT, "success", PERFORMANCE),
+                    step(5, HEAVY, "success", PERFORMANCE),
+                    build(5, "pending", PERFORMANCE),
+                    step(5, LIGHT, "pending", PERFORMANCE),
+                    step(5, HEAVY, "pending", PERFORMANCE),
                     build(3, "success", FUNCTIONAL),
                     step(3, UNIT, "success", FUNCTIONAL),
                 ]
-                url, reason = ci_gate.check(SHA, statuses)
-                self.assertIsNone(url)
-                self.assertIn(
-                    f"{PERFORMANCE} passed on {SHA}, but {ci_gate.HEAVY_PERF}", reason
+                self.assertEqual(
+                    ci_gate.check(SHA, statuses),
+                    (f"{_builds(FUNCTIONAL)}3 and {_builds(PERFORMANCE)}5", None),
                 )
+
+    def test_newer_failed_heavy_build_not_skipped(self) -> None:
+        statuses = [
+            build(9, "failure", PERFORMANCE),
+            step(9, LIGHT, "success", PERFORMANCE),
+            step(9, HEAVY, "failure", PERFORMANCE),
+            build(5, "success", PERFORMANCE),
+            step(5, HEAVY, "success", PERFORMANCE),
+            build(3, "success", FUNCTIONAL),
+            step(3, UNIT, "success", FUNCTIONAL),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn(f"newest {PERFORMANCE} build of {SHA} is failure", reason)
+
+    def test_newer_failed_heavy_build_that_finished_first_not_skipped(self) -> None:
+        # Heavy #10 failed before heavy #9 passed, and light #11 posted last:
+        # #10 is still the newest heavy build, by build number.
+        statuses = [
+            build(11, "success", PERFORMANCE),
+            step(11, LIGHT, "success", PERFORMANCE),
+            build(9, "success", PERFORMANCE),
+            step(9, HEAVY, "success", PERFORMANCE),
+            build(10, "failure", PERFORMANCE),
+            step(10, HEAVY, "failure", PERFORMANCE),
+            build(3, "success", FUNCTIONAL),
+            step(3, UNIT, "success", FUNCTIONAL),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn(f"newest {PERFORMANCE} build of {SHA} is failure", reason)
+
+    def test_build_without_a_number_rejected(self) -> None:
+        # The order of the builds rests on their numbers, so a build URL
+        # without one fails the gate instead of sorting behind the others.
+        statuses = [
+            {
+                "context": PERFORMANCE,
+                "state": "failure",
+                "target_url": f"{_builds(PERFORMANCE)}12?tab=jobs",
+            },
+            build(9, "success", PERFORMANCE),
+            step(9, HEAVY, "success", PERFORMANCE),
+            build(3, "success", FUNCTIONAL),
+            step(3, UNIT, "success", FUNCTIONAL),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn(f"can't tell the build number of {PERFORMANCE} build", reason)
+
+    def test_newer_build_without_steps_not_skipped(self) -> None:
+        # A build that hasn't posted step statuses yet may be a heavy one.
+        statuses = [
+            build(9, "pending", PERFORMANCE),
+            build(5, "success", PERFORMANCE),
+            step(5, HEAVY, "success", PERFORMANCE),
+            build(3, "success", FUNCTIONAL),
+            step(3, UNIT, "success", FUNCTIONAL),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn(f"newest {PERFORMANCE} build of {SHA} is pending", reason)
+
+    def test_ci_light_perf_run_not_skipped(self) -> None:
+        # Only vllm-torchtpu-performance skips light perf runs.
+        statuses = [
+            build(11, "success"),
+            step(11, LIGHT, "success"),
+            build(10, "success"),
+            step(10, UNIT, "success"),
+            step(10, HEAVY, "success"),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn("didn't pass on v7x", reason)
 
     def test_failed_performance_rejected(self) -> None:
         statuses = [
@@ -390,13 +502,20 @@ class TestStepNamesFromPipelines(unittest.TestCase):
         self.assertGreater(nightly, 0)
 
     def test_heavy_perf_steps_count_and_light_ones_dont(self) -> None:
-        heavy = 0
+        heavy = light = 0
         for item, kind in self._kinds(".buildkite/pipeline_perf.yml"):
             gated = "HEAVY_PERF" in item.get("if", "")
+            name = _status_name(item["label"])
             with self.subTest(label=item["label"]):
                 self.assertEqual(kind, ci_gate.HEAVY_PERF if gated else None)
+                if gated:
+                    self.assertFalse(ci_gate.is_light_perf(name))
             heavy += gated
+            light += ci_gate.is_light_perf(name)
         self.assertGreater(heavy, 0)
+        # The light perf run (CI_SUITE=perf) posts steps the gate can skip by.
+        self.assertGreater(light, 0)
+        self.assertTrue(ci_gate.is_light_perf(LIGHT))
 
 
 if __name__ == "__main__":

@@ -120,6 +120,7 @@ def _routing_layer(
         routed_scaling_factor=routed_scaling_factor,
         moe_config=SimpleNamespace(experts_per_token=topk),
         capture_fn=None,
+        _tpu_routing_counts=None,
     )
 
 
@@ -220,6 +221,7 @@ def test_routing_path_compiles_fullgraph(monkeypatch, impl):
         "e_score_correction_bias",
         "routed_scaling_factor",
         "capture_fn",
+        "_tpu_routing_counts",
     ],
 )
 def test_route_requires_declared_routing_fields(monkeypatch, field):

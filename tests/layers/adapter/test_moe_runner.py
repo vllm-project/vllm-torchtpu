@@ -28,7 +28,7 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
-from vllm_torchtpu.layers.adapter import moe_tp_decode
+from vllm_torchtpu.layers.adapter import moe_routing_counts, moe_tp_decode
 from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
 from vllm_torchtpu.layers.adapter.fused_moe_ep import FUSED_MOE_EP_OP_ATTR
 from vllm_torchtpu.layers.adapter.routing_moe import ROUTING_MOE_OP_ATTR
@@ -245,3 +245,13 @@ def test_binder_hooks_the_layer_route_reads(capture_runner):
 
     assert len(calls) == 1
     assert calls[0][0] == 7 and calls[0][1] is ids
+
+
+def test_routing_counts_are_declared_unset(capture_runner):
+    """`route()` reads every layer's counts; a layer the runner builds counts
+    nothing until `moe_routing_counts.setup` fills them."""
+    layer = capture_runner.routed_experts
+    assert moe_routing_counts.routing_counts(layer) is None
+    assert getattr(layer, moe_routing_counts.DP_RANK_ATTR) is None
+    # Returns before any tensor op.
+    moe_routing_counts.count(layer, object())
