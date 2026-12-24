@@ -58,6 +58,15 @@ def _preshape(t: torch.Tensor) -> torch.Tensor:
     return t.reshape(t.shape[0], 1, -1).to(torch.float32)
 
 
+def _preshape_f32(t: torch.Tensor) -> torch.Tensor:
+    """`r3` of ws_body for an f32 [R, N] stack (TPU_MINIMAX_M3_MK_WS_PRESHAPE_F32): f32 [R, 1, N], same bits, built
+    on the host and uploaded, so it is a new device buffer in [R, 1, N]'s default layout and no device program runs
+    at arm time (on the device an f32 reshape or copy stays a view of the stack, see `_preshape`)."""
+    if t.dtype != torch.float32:
+        raise ValueError(f"_preshape_f32 takes an f32 stack, got {t.dtype}")
+    return t.detach().cpu().reshape(t.shape[0], 1, -1).clone().to(t.device)
+
+
 @dataclasses.dataclass(frozen=True)
 class WsCfg:
     t: int
@@ -199,11 +208,15 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
     plan.ws_cfg = {"first": first, "layers": nl, "aux": aux, "moe": moe_kind}
     if envs.TPU_MINIMAX_M3_MK_WS_PRESHAPE:
         S = mkb_layout._STACKS
-        # the narrower (bf16) scale stacks; f32 stacks, the routing bias and the norms keep the in-program reshape
-        # (`_preshape`)
+        # the narrower (bf16) scale stacks; the f32 ones (routing bias, norms) only with PRESHAPE_F32, else they keep
+        # the in-program reshape
         for nm, src in (("o_s", S["oproj_s"]), ("s1", S["sh_gu_s"]), ("s2", S["sh_dn_s"]), ("sq", S["qkv_s"])):
             if src.dtype != torch.float32:
                 mkb_layout.add_derived(PRESHAPE_GROUP.format(nm), _preshape(src))
+        if envs.TPU_MINIMAX_M3_MK_WS_PRESHAPE_F32:
+            (n_key,) = nkeys
+            for nm, src in (("norms", norm_hoist._STACKS[n_key]), ("bias", S["ep_bias"])):
+                mkb_layout.add_derived(PRESHAPE_GROUP.format(nm), _preshape_f32(src))
         prefix = PRESHAPE_GROUP.format("")
         pre_bytes = sum(g["bytes"] for k, g in mkb_layout.stats()["groups"].items() if k.startswith(prefix))
         logger.warning("[mkb] MODE=ws: f32 [R, 1, N] scale stacks built once (TPU_MINIMAX_M3_MK_WS_PRESHAPE): %s, "
@@ -394,7 +407,8 @@ def operands(inner: Any, plan: Any, step: dict, qkv0: torch.Tensor, res0: torch.
 
     return [*[p[nm] for nm in mb.C32_PLAN_OUT], qkv0, res0, md.seq_lens, md.block_tables, md.query_start_loc,
             attn.kv_cache.kv_cache, attn.index_cache.kv_cache, attn.scale_cache.kv_cache, norm_hoist._STACKS[qk_key],
-            S["oproj_w"], pre("o_s", S["oproj_s"]), norm_hoist._STACKS[n_key], S["ep_bias"], pre("s1", S["sh_gu_s"]),
+            S["oproj_w"], pre("o_s", S["oproj_s"]), pre("norms", norm_hoist._STACKS[n_key]), pre("bias", S["ep_bias"]),
+            pre("s1", S["sh_gu_s"]),
             pre("s2", S["sh_dn_s"]), S["ep_gate"], S["sh_gu_w"], S["sh_dn_w"], *experts, S["qkv_w"],
             pre("sq", S["qkv_s"])]
 

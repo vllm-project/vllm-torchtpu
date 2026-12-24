@@ -517,6 +517,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_WS_PAD: str = ""
     TPU_MINIMAX_M3_MK_WS_AUX_COPY: bool = False
     TPU_MINIMAX_M3_MK_WS_PRESHAPE: bool = False
+    TPU_MINIMAX_M3_MK_WS_PRESHAPE_F32: bool = False
     TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS: int = 32
     TPU_MINIMAX_M3_MK_BACKBONE_TRACE_ENV: str = ""
     TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS: int = 0
@@ -4429,6 +4430,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # every step's program.
     "TPU_MINIMAX_M3_MK_WS_PRESHAPE": env_bool(
         "TPU_MINIMAX_M3_MK_WS_PRESHAPE", default=False
+    ),
+    # With TPU_MINIMAX_M3_MK_WS_PRESHAPE: the program's f32 stacks too (the
+    # norm-weight stack and the routing bias, groups ws_f32_norms /
+    # ws_f32_bias), built on the host and uploaded at load (no device
+    # program), instead of their per-step in-program relayout. Same bits.
+    "TPU_MINIMAX_M3_MK_WS_PRESHAPE_F32": env_bool(
+        "TPU_MINIMAX_M3_MK_WS_PRESHAPE_F32", default=False
     ),
 }
 
