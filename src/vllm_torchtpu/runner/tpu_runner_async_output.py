@@ -188,15 +188,22 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
         self.discard_sampled_tokens_req_indices = discard_sampled_tokens_req_indices
 
     def get_output(self) -> ModelRunnerOutput:
+        self._model_runner_output.sampled_token_ids = self.valid_sampled_token_ids()
+        return self._model_runner_output
+
+    def valid_sampled_token_ids(self) -> list[list[int]]:
+        """Each request's sampled tokens, waiting for them to reach the host.
+
+        Reads only the copy state (and, for spec logprobs, sets the output's
+        logprobs), so the runner may call it for its own bookkeeping while a
+        worker's output thread calls `get_output`."""
         if self.copy_state is None:
-            self._model_runner_output.sampled_token_ids = []
-            return self._model_runner_output
+            return []
 
         self.copy_state.wait()
         selected_token_ids = self.copy_state.sampled_token_ids_cpu
         if selected_token_ids.numel() == 0:
-            self._model_runner_output.sampled_token_ids = []
-            return self._model_runner_output
+            return []
         if selected_token_ids.dim() == 1:
             selected_token_ids = selected_token_ids.unsqueeze(-1)
 
@@ -233,9 +240,7 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
                 )
             for i in self.discard_sampled_tokens_req_indices:
                 valid_sampled_token_ids[i].clear()
-
-        self._model_runner_output.sampled_token_ids = valid_sampled_token_ids
-        return self._model_runner_output
+        return valid_sampled_token_ids
 
 
 def assemble_spec_next_tokens(

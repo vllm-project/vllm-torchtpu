@@ -301,6 +301,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # reads their results, and an engine-side log interval; the forwards
     # are the same.
     "TPU_PP_EARLY_LOAD_COMPLETION",
+    # When the last stage's workers send a step's result: host side only.
+    "TPU_PP_LAST_STAGE_ASYNC_OUTPUT",
     "TPU_STAGE_TIMING_LOG_INTERVAL",
     # Which draft program the last stage runs under TPU_PP_MTP_PREFILL_KV: a
     # host-side choice. The KV-only pass it selects compiles under its own

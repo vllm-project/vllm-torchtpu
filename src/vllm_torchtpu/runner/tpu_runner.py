@@ -5,6 +5,7 @@
 import vllm_torchtpu.env_override  # noqa: F401  # isort: skip
 
 import bisect
+import collections
 import contextlib
 import copy
 import dataclasses
@@ -137,7 +138,9 @@ from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.pp_validation import pp_mtp_prefill_kv_only
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
 from vllm_torchtpu.runner import (
+    gc_at_waits,
     greedy_top_tokens,
+    pp_output_thread,
     spec_precompile_shapes,
     vocab_parallel_target,
 )
@@ -1163,6 +1166,23 @@ class TPUModelRunner(GPUModelRunner):
         # Stages before the last hand their hidden states to the next stage
         # instead of sampling; stages after the first take them as input.
         self._pp_is_first, self._pp_is_last = pp_rank_flags(self.parallel_config)
+        # TPU_PP_LAST_STAGE_ASYNC_OUTPUT: the last stage returns each step's
+        # result before its sampled tokens reach the host and records them in
+        # the persistent batch later (_commit_sampled). Oldest step first:
+        # (result, the step's (row, req_state, seq_len, req_id) per request
+        # that sampled a token).
+        # ngram drafts from the host tokens right after sampling: not deferred.
+        self._defer_sampled = (
+            self._pp_is_last
+            and pp_output_thread.enabled(self.parallel_config, self.scheduler_config)
+            and not (
+                self.speculative_config is not None
+                and self.speculative_config.method == "ngram"
+            )
+        )
+        self._pending_sampled: collections.deque[
+            tuple[AsyncTPUModelRunnerOutput, list[tuple[int, Any, int, str]]]
+        ] = collections.deque()
         # Hand-off between stages, built in capture_model, where every stage
         # reaches the same point: the lockstep wave over ICI (pp_wave), or
         # with TPU_PP_HANDOFF=buffered point-to-point sends (pp_buffered).
@@ -4463,6 +4483,8 @@ class TPUModelRunner(GPUModelRunner):
             self._host_levers_first_step()
         if getattr(self, "_pp_mtp_kv_only", False):
             _refuse_pp_spec_tokens(scheduler_output)
+        if getattr(self, "_pending_sampled", None):
+            self._commit_sampled(scheduler_output)
         # Update cached state
         self._update_states(scheduler_output)
         if self.scheduler_config.async_scheduling:
@@ -6201,6 +6223,12 @@ class TPUModelRunner(GPUModelRunner):
                 discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
             )
 
+        if getattr(self, "_defer_sampled", False) and not self.is_pooling_model:
+            # The worker's output thread waits for the tokens (see
+            # runner/pp_output_thread.py); the batch takes them later.
+            self._pending_sampled.append((async_output, request_seq_lens))
+            return async_output
+
         if not self.scheduler_config.async_scheduling:
             # Host time blocked until the sampled tokens reach the host: the
             # copy back can queue behind other host<->device traffic.
@@ -6239,6 +6267,52 @@ class TPUModelRunner(GPUModelRunner):
             return final_output
 
         return async_output
+
+    def _commit_sampled(self, scheduler_output: "SchedulerOutput") -> None:
+        """Record deferred steps' sampled tokens in the persistent batch, as
+        the synchronous path of sample_tokens does right away.
+
+        Called before a step updates the batch. Steps whose tokens are on the
+        host are recorded, oldest first; a step whose tokens are still on
+        their way is waited for only when this step schedules one of its
+        requests again (with every step before it), else it stays pending,
+        so the next forward is not held behind the previous one. A request
+        that left the batch meanwhile gets its tokens in output_token_ids only,
+        from which vLLM rebuilds its row when it is scheduled again."""
+        scheduled = scheduler_output.num_scheduled_tokens
+        last_needed = -1
+        for i, (_, request_seq_lens) in enumerate(self._pending_sampled):
+            if any(req_id in scheduled for *_, req_id in request_seq_lens):
+                last_needed = i
+        n = 0
+        for output, _ in self._pending_sampled:
+            copy_state = output.copy_state
+            if n > last_needed and (
+                copy_state is not None
+                and not copy_state.completed
+                and gc_at_waits.event_pending(copy_state.copy_ready_event)
+            ):
+                break
+            n += 1
+        for _ in range(n):
+            output, request_seq_lens = self._pending_sampled.popleft()
+            sampled = output.valid_sampled_token_ids()
+            for i, req_state, _, req_id in request_seq_lens:
+                valid_tokens = sampled[i] if i < len(sampled) else []
+                if not valid_tokens:
+                    continue
+                # A request the pipeline left unscheduled meanwhile has left
+                # the batch; vLLM rebuilds its row from output_token_ids.
+                req_state.output_token_ids.extend(valid_tokens)
+                req_idx = self.input_batch.req_id_to_index.get(req_id)
+                if req_idx is None:
+                    continue
+                start_tok_idx = self.input_batch.num_tokens_no_spec[req_idx]
+                end_tok_idx = start_tok_idx + len(valid_tokens)
+                self.input_batch.token_ids_cpu[req_idx, start_tok_idx:end_tok_idx] = (
+                    valid_tokens
+                )
+                self.input_batch.num_tokens_no_spec[req_idx] = end_tok_idx
 
     def load_model(self) -> None:
         self.device_config.device = torch.device("tpu")

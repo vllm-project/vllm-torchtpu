@@ -113,6 +113,13 @@ PATCHES = (
         ("engine_core",),
     ),
     Patch("vllm_torchtpu.runner.gc_at_waits:patch_gc_at_waits", _ENGINE),
+    # TPU_PP_LAST_STAGE_ASYNC_OUTPUT: results leave a worker from vLLM's own
+    # async-scheduling output thread. vLLM starts that thread only under async
+    # scheduling and offers no hook for a synchronous engine's workers.
+    Patch(
+        "vllm_torchtpu.runner.pp_output_thread:patch_worker_output_thread",
+        _ACTIVE,
+    ),
     # Process setup and runner selection.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_force_v1_runner_tpu", _ACTIVE),

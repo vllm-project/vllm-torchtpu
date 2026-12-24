@@ -223,6 +223,7 @@ if TYPE_CHECKING:
     TPU_PP_HANDOFF_DEPTH: int = 2
     TPU_PP_BUFFERED_EXTRA_STEPS: int | None = None
     TPU_PP_EARLY_LOAD_COMPLETION: bool = False
+    TPU_PP_LAST_STAGE_ASYNC_OUTPUT: bool = False
     TPU_STAGE_TIMING_LOG_INTERVAL: float = 0.0
     TPU_ENGINE_STEP_TIMING_LOG_INTERVAL: float = 0.0
     TPU_OFFLOAD_TIER_COUNTERS_INTERVAL_S: float = 0.0
@@ -2220,6 +2221,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (core/pp_early_load_completion.py).
     "TPU_PP_EARLY_LOAD_COMPLETION": env_bool(
         "TPU_PP_EARLY_LOAD_COMPLETION", default=False
+    ),
+    # Without async scheduling: every worker process sends its results from an
+    # output thread, and a pipeline's last stage returns each step's result
+    # before its sampled tokens reach the host, so its main thread takes the
+    # next step instead of waiting for them (runner/pp_output_thread.py).
+    # Replies then leave in call order behind the previous step's tokens, so
+    # TPU_PP_LAZY_PUSH's hand-off timing, read from reply arrival, runs late.
+    "TPU_PP_LAST_STAGE_ASYNC_OUTPUT": env_bool(
+        "TPU_PP_LAST_STAGE_ASYNC_OUTPUT", default=False
     ),
     # Seconds; 0 (default) disables. A pipeline engine with a KV connector
     # logs, once per interval, the finished requests whose KV blocks wait on
