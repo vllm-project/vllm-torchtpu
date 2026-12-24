@@ -1149,7 +1149,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             presum_rows=sharded_plan
             and x.shape[0] >= _SP_PRESUM_MIN_TOKENS
             and presum_supported(x.shape[0], topk, slots, _SP_TILE_M, hidden),
-            agq_min_local_tokens=_SP_AGQ_MIN_LOCAL_TOKENS,
+            agq_min_local_tokens=_sp_agq_min_local_tokens(),
         )
 
     key = (
@@ -1231,6 +1231,27 @@ _SP_PRESUM_MIN_TOKENS = 8192
 # 67 / 85 us per layer ahead of a 109 / 160 us collective. Fenced from 512,
 # those steps measure -0.9 / -3.0% step time.
 _SP_AGQ_MIN_LOCAL_TOKENS = 512
+
+
+def _sp_agq_min_local_tokens() -> int | None:
+    """`_SP_AGQ_MIN_LOCAL_TOKENS`, or None (no fence) where libtpu's
+    scheduler does not model the SparseCore offload queues
+    (--xla_tpu_enable_sparse_core_offload_queuing_in_lhs=false). It then
+    enqueues the unfenced scatters behind the all-gather rather than in front
+    of it, and they run on the other SparseCore while it lands instead of
+    after it: on MiniMax-M3.1 8192-token prefill steps, 28 -> 21 us per layer
+    between the all-gather's end and the kernel. With the queues modeled,
+    unfenced scatters put the all-gather behind the routing plan again. The
+    flag comes from the deployment's libtpu arguments (MiniMax-M3.1's prefill
+    leg sets it with --xla_tpu_sparse_core_all_gather_latency_multiplier=2);
+    nothing in this tree sets it."""
+    from vllm_torchtpu.env_override import libtpu_flag_value
+
+    queuing = libtpu_flag_value("--xla_tpu_enable_sparse_core_offload_queuing_in_lhs")
+    if queuing is not None and queuing.lower() in ("false", "0"):
+        return None
+    return _SP_AGQ_MIN_LOCAL_TOKENS
+
 
 # `prebuild_fused_moe_ep_sp`'s ops, keyed by what they close over.
 _SP_OPS: dict[tuple, Any] = {}

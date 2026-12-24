@@ -1115,9 +1115,9 @@ def test_sp_build_without_tail_barrier_keeps_bits():
 
 def test_sp_build_scatter_fence_keeps_bits():
     """Fencing the slab scatters behind the activation all-gather
-    (``agq_min_local_tokens``, which the MiniMax-M3 SP op lowers to 512 local
-    tokens in `fused_moe_ep.prebuild_fused_moe_ep_sp`) only orders ops: the
-    fenced and unfenced builds give the same bits."""
+    (``agq_min_local_tokens``: 512 local tokens or None in the MiniMax-M3 SP
+    op, `fused_moe_ep.prebuild_fused_moe_ep_sp`) only orders ops: the fenced
+    and unfenced builds give the same bits."""
     from vllm_torchtpu.kernels.megablox import scale_pairs
 
     hidden, inter, e_total, topk, qb = 1024, 512, 32, 4, 128
@@ -1159,8 +1159,9 @@ def test_sp_build_scatter_fence_keeps_bits():
             )
         )
 
-    unfenced = call(tokens)
+    unfenced = call(None)
     assert np.isfinite(unfenced.astype(np.float32)).all()
+    np.testing.assert_array_equal(call(tokens), unfenced)
     np.testing.assert_array_equal(call(1), unfenced)
 
 

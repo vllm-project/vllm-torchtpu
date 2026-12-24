@@ -291,7 +291,9 @@ def _relabel_expert_ids_to_mesh_order(topk_idx, *, g_local, mesh_ep_ranks):
 # of the slab scatters. Measured, not chosen: +2.80% at t_local 2048 and
 # -0.01 / -7.81 / -1.92 / -1.94% at 1024 / 256 / 64 / 32, because the scatters
 # lose ~90 us of cover to buy a ~129 us hoist and only the largest shape's
-# plan is long enough to pay for it.
+# plan is long enough to pay for it. The default of `fused_ep_moe_v2`'s
+# ``agq_min_local_tokens`` (None never fences); the MiniMax-M3 SP op passes
+# its own (`fused_moe_ep.prebuild_fused_moe_ep_sp`).
 AGQ_MIN_LOCAL_TOKENS = 1024
 
 # Per-config cache of the shard_map'd MoE callable; a fresh shard_map
@@ -423,7 +425,8 @@ def fused_ep_moe_v2(
     by their router weights' ratio, into the row of the pick that shard
     computes last (`host.presum_absorbed`), and only that row is pushed.
     agq_min_local_tokens: the local tokens from which the slab scatters
-    wait for the activation all-gather (`AGQ_MIN_LOCAL_TOKENS`).
+    wait for the activation all-gather (`AGQ_MIN_LOCAL_TOKENS`); None never
+    makes them wait.
 
     hash_topk_ids [tokens, topk] i32 replaces the router's selection with
     expert ids the caller already chose -- DeepSeek-V4's bottom layers look
@@ -531,6 +534,9 @@ def fused_ep_moe_v2(
         row_alignment=U32_SUBLANE_TILE,
     )
     t_local = token_layout.local_rows
+    fence_scatters = (
+        agq_min_local_tokens is not None and t_local >= agq_min_local_tokens
+    )
     # route pads its outputs to these rows, which the torch op's fake can size
     # without a guard on the token count; compute drops the padding again.
     t_wire = replica_wire_rows(T // ep, len(token_layout.groups[0]), U32_SUBLANE_TILE)
@@ -864,7 +870,7 @@ def fused_ep_moe_v2(
                 topk=topk,
                 shard_stride=ragged_stride,
             )
-        if t_local >= agq_min_local_tokens:
+        if fence_scatters:
             slab_row, scale_bits, q_g, absorb = lax.optimization_barrier(
                 (slab_row, scale_bits, q_g, absorb)
             )
@@ -1153,7 +1159,7 @@ def fused_ep_moe_v2(
         has_x_scale,
         bool(tail_barrier),
         bool(presum_rows),
-        t_local >= agq_min_local_tokens,
+        fence_scatters,
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),
