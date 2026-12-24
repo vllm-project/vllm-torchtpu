@@ -193,6 +193,12 @@ if TYPE_CHECKING:
     EXPERIMENTAL_RAIDEN_STORAGE_SKIP_PARALLELISM_CHECK: bool = False
     VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S: float = 30.0
     VLLM_TPU_OFFLOAD_SAVE_RETRIES: int = 1
+    VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY: str = ""
+    VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC: float = 0.25
+    VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED: bool = False
+    VLLM_TPU_OFFLOAD_DIVERGENT_HITS: bool = False
+    VLLM_TPU_OFFLOAD_TIER_POLICY: str = "write_through"
+    VLLM_TPU_OFFLOAD_VICTIM_ASYNC: int = 0
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
@@ -1286,6 +1292,62 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # How many times an offload save whose transfer failed is retried.
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES": env_int("VLLM_TPU_OFFLOAD_SAVE_RETRIES", 1),
+    # Host-tier eviction policy layered over Raiden's stock KVCacheStore LRU
+    # (offload/slru.py). Empty or "lru" (default): untouched C++ LRU. "slru":
+    # scan-resistant Segmented LRU on attention (token-block) classes / flat
+    # store. "slru_all": SLRU on all classes (with per-class host tiers, state
+    # checkpoints require 2 reuse hits to promote; on a flat store, both enable
+    # the single SLRU tracker). 100% lossless; requires no custom tpu_sync wheel.
+    # Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY": env_with_choices(
+        "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY",
+        "",
+        ["", "lru", "slru", "slru_all"],
+        case_sensitive=False,
+    ),
+    # Fraction of each SLRU-managed host-tier class reserved for probation
+    # (strictly in (0, 1); default 0.25 -> 25% probation, 75% protected).
+    # Only read when VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY enables SLRU. Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC": env_float(
+        "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC", 0.25
+    ),
+    # With VLLM_TPU_OFFLOAD_TIER_POLICY=victim: skip saving superseded turn-t
+    # Mamba/GDN/PLE checkpoints to the host tier when a single-line request
+    # resumed from checkpoint t and completed a strictly deeper prompt
+    # checkpoint t+1. Shared fork/branch checkpoints (resumed by >= 2 distinct
+    # requests) are kept. When SLRU is also active on state classes (slru_all),
+    # superseded checkpoints are demoted from protected to probation.
+    # 100% lossless; default off. Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED": env_bool(
+        "VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED", default=False
+    ),
+    # Prefill with the host tier (TPURaidenOffloadingConnector) on a hybrid model:
+    # report "divergent local hybrid hits", so the local prefix hit is the
+    # attention groups' cached run even when HBM keeps no recurrent-state
+    # checkpoint at its end, and the host tier's load supplies the state at the
+    # boundary it restores. A pure PD producer child of the multi connector
+    # never loads and does not veto. 100% lossless; host-only.
+    "VLLM_TPU_OFFLOAD_DIVERGENT_HITS": env_bool(
+        "VLLM_TPU_OFFLOAD_DIVERGENT_HITS", default=False
+    ),
+    # Host-tier store policy for the Raiden offloading connector ("write_through"
+    # or "victim"). Host-only.
+    "VLLM_TPU_OFFLOAD_TIER_POLICY": env_with_choices(
+        "VLLM_TPU_OFFLOAD_TIER_POLICY",
+        "write_through",
+        ["write_through", "victim"],
+        case_sensitive=False,
+    ),
+    # With VLLM_TPU_OFFLOAD_TIER_POLICY=victim: N > 0 evicts ahead up to N
+    # blocks per pool from the head of the free queue, stores them without
+    # waiting, and holds them out of the free queue and prefix cache until each
+    # store job is terminal, so allocations take clean blocks instead of
+    # evicting and draining a store in the schedule pass. An allocation the free
+    # queue cannot hold drains the parked jobs first (synchronous fallback).
+    # 0 (default) off. Scheduler-only; device programs unchanged.
+    "VLLM_TPU_OFFLOAD_VICTIM_ASYNC": env_nonnegative_int(
+        "VLLM_TPU_OFFLOAD_VICTIM_ASYNC", 0
+    ),
     # Keep the trailing prefix-cache block that EAGLE/MTP normally drops
     # (sets SpeculativeConfig.disable_eagle_block_drop). Host-only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
