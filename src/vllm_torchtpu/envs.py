@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     TPU_ATTN_MOE_OVERLAP: bool = False
     TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER: bool = False
+    TPU_FUSED_QK_NORM_ROPE: bool = True
     TPU_K3_SP_PREFILL: bool = False
     TPU_DCP_MLA_TOPK_CAP: int = 0
     TPU_DCP_MLA_TOPK_CAP_CHUNK: int = 256
@@ -475,6 +476,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER": env_bool(
         "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER", default=False
     ),
+    # Qwen3-Next / Qwen3.5 gated attention: run the per-head q/k RMSNorm, the
+    # partial NeoX RoPE and the gate split as one Pallas kernel
+    # (kernels/fused_attn_proj/gqa/qk_norm_rope.py) instead of XLA ops. An escape
+    # hatch: remove once the fused path is validated across Qwen3-Next/Qwen3.5
+    # deployments.
+    "TPU_FUSED_QK_NORM_ROPE": env_bool("TPU_FUSED_QK_NORM_ROPE", default=True),
     # Opt in to K3 TP32/EP32 sequence-parallel prefill.
     "TPU_K3_SP_PREFILL": env_bool("TPU_K3_SP_PREFILL", default=False),
     # DCP sparse MLA (SparseCore cache layout): gather and attend this many

@@ -179,6 +179,31 @@ def _apply_compact_neox_rope_fp32(
     return torch.cat((o1_rot, x1_pass, o2_rot, x2_pass), dim=-1)
 
 
+def table_cos_sin(
+    self: RotaryEmbedding, positions: torch.Tensor, query: torch.Tensor
+) -> torch.Tensor:
+    """The `[cos | sin]` rows `_rotary_forward_fp32` rotates `query` with: the
+    cos/sin table in the query's dtype, at the flattened `positions`."""
+    cos_sin_cache = self._match_cos_sin_cache_dtype(query)
+    return cos_sin_cache.index_select(0, positions.flatten())
+
+
+def rotates_with_full_table(module: torch.nn.Module) -> bool:
+    """Whether `module` rotates as `_rotary_forward_fp32` does, NeoX style, over
+    a table that holds all of its `rotary_dim // 2` angle pairs (not compacted
+    by `_maybe_compact_neox_rope_cache`, and not converted to in-graph RoPE)."""
+    rope: Any = module
+    cache = getattr(rope, "cos_sin_cache", None)
+    return (
+        getattr(type(module), "forward_oot", None)
+        in (_rotary_forward_fp32, _static_tier1_forward)
+        and getattr(rope, "_in_graph_spec", None) is None
+        and rope.is_neox_style
+        and isinstance(cache, torch.Tensor)
+        and cache.shape[-1] == rope.rotary_dim
+    )
+
+
 def _rotary_forward_fp32(
     self: RotaryEmbedding,
     positions: torch.Tensor,
@@ -191,10 +216,8 @@ def _rotary_forward_fp32(
     kernel reads the activation-dtype cache and upcasts the loaded entries,
     so the rounded cache values are part of the reference numerics.
     """
-    cos_sin_cache = self._match_cos_sin_cache_dtype(query)
-    positions = positions.flatten()
-    num_tokens = positions.shape[0]
-    cos_sin = cos_sin_cache.index_select(0, positions)
+    cos_sin = table_cos_sin(self, positions, query)
+    num_tokens = cos_sin.shape[0]
     cos, sin = cos_sin.chunk(2, dim=-1)
 
     # `_maybe_compact_neox_rope_cache` narrows `cos_sin_cache` below `rotary_dim`
