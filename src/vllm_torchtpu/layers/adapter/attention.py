@@ -1816,7 +1816,12 @@ class PallasAttentionBackendImpl(AttentionImpl):
             query = torch.nn.functional.pad(query, (0, pad_size))
             key = torch.nn.functional.pad(key, (0, pad_size))
             value = torch.nn.functional.pad(value, (0, pad_size))
-        if self.kv_cache_quantized_dtype:
+        if self.kv_cache_quantized_dtype and key.dtype == self.kv_cache_quantized_dtype:
+            # The model quantized k and v itself, with this layer's scales
+            # (qwen3_next_attention_patch: the fused q/k norm + RoPE kernel).
+            if value.dtype != key.dtype:
+                raise ValueError(f"key in {key.dtype} but value in {value.dtype}")
+        elif self.kv_cache_quantized_dtype:
             k_scale_value = layer._k_scale_float
             v_scale_value = layer._v_scale_float
             if k_scale_value == 0.0 or v_scale_value == 0.0:

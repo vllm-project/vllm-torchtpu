@@ -167,3 +167,49 @@ def test_rejects_columns_of_another_layout():
             gate=True,
             interpret=True,
         )
+
+
+@pytest.mark.parametrize("num_tokens", [64, 300])
+@pytest.mark.parametrize("scales", [(1.0, 1.0), (0.37, 2.5)])
+def test_quantized_kv_matches_the_backend_quantize(num_tokens, scales):
+    """With kv_dtype, k and v come out as the attention backend quantizes the
+    unfused k and v (layers/core/quantization.static_per_tensor_quantize_tensor)."""
+    hq, hkv, d = 2, 1, 256
+    qkv, (q_w, k_w), cos_sin = _inputs(num_tokens, hq, hkv, d, 64)
+    # Spread k and v past the fp8 range so the clamp is exercised.
+    qkv = qkv * jnp.asarray(64.0, jnp.bfloat16)
+    mult = [(w.astype(jnp.float32) + 1.0).reshape(1, d) for w in (q_w, k_w)]
+    q, k8, v8, gate = qk_norm_rope.qk_norm_rope(
+        qkv,
+        *mult,
+        cos_sin,
+        jnp.asarray(scales, jnp.float32),
+        num_q_heads=hq,
+        num_kv_heads=hkv,
+        head_dim=d,
+        gate=True,
+        eps=EPS,
+        kv_dtype="float8_e4m3fn",
+        interpret=True,
+    )
+    q_ref, k_ref, gate_ref = jax.jit(_reference, static_argnums=(4, 5, 6))(
+        qkv, q_w, k_w, cos_sin, hq, hkv, d
+    )
+    v = qkv[:, (2 * hq + hkv) * d :]
+
+    def quantize(x, scale):
+        x = jnp.clip(x.astype(jnp.float32) / jnp.float32(scale), -448.0, 448.0)
+        return x.astype(jnp.float8_e4m3fn)
+
+    for name, got, want in (
+        ("q", q, q_ref),
+        ("k", k8, quantize(k_ref, scales[0])),
+        ("v", v8, quantize(v, scales[1])),
+        ("gate", gate, gate_ref),
+    ):
+        assert got.shape == want.shape and got.dtype == want.dtype, name
+        np.testing.assert_array_equal(
+            np.asarray(got.astype(jnp.float32)),
+            np.asarray(want.astype(jnp.float32)),
+            err_msg=name,
+        )

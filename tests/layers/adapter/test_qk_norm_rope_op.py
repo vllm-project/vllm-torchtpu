@@ -44,3 +44,20 @@ def test_fake_binds_the_token_count_to_the_rope_rows():
 
     assert shape_env.replace(tokens.node.expr) == 64
     assert (q.shape, k.shape, gate.shape) == ((64, 2, 256), (64, 256), (64, 512))
+
+
+def test_quantized_op_returns_fp8_k_and_v():
+    op = build_qk_norm_rope_op(2, 1, 256, 1e-6, torch.float8_e4m3fn)
+    assert op is not build_qk_norm_rope_op(2, 1, 256, 1e-6)
+    with FakeTensorMode():
+        qkv = torch.empty(64, 6 * 256, dtype=torch.bfloat16)
+        norm_w = torch.empty(1, 256)
+        cos_sin = torch.empty(64, 64, dtype=torch.bfloat16)
+        q, k, v, gate = op(qkv, norm_w, norm_w, cos_sin, torch.ones(2))
+    assert (k.dtype, v.dtype) == (torch.float8_e4m3fn, torch.float8_e4m3fn)
+    assert (q.shape, k.shape, v.shape, gate.shape) == (
+        (64, 2, 256),
+        (64, 256),
+        (64, 256),
+        (64, 512),
+    )

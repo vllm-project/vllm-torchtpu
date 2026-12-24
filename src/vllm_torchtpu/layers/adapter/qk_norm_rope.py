@@ -23,45 +23,60 @@ from torch.tpu import pallas
 
 from vllm_torchtpu.kernels.fused_attn_proj.gqa import qk_norm_rope as kernel
 
-QkNormRopeOp = Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+QkNormRopeOp = Callable[..., tuple[torch.Tensor, ...]]
 
-_OPS: dict[tuple[int, int, int, float], QkNormRopeOp] = {}
+_OPS: dict[tuple, QkNormRopeOp] = {}
 
 
 def build_qk_norm_rope_op(
-    num_q_heads: int, num_kv_heads: int, head_dim: int, eps: float
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    eps: float,
+    kv_dtype: torch.dtype | None = None,
 ) -> QkNormRopeOp:
     """`op(qkv, q_norm_w, k_norm_w, cos_sin) -> (q, k, gate)` for a gated
     attention layer's per-rank shapes, as `kernel.qk_norm_rope(..., gate=True)`
-    documents. Call it at model construction: a jax_op cannot be built while
-    torch.compile traces. The op name derives from the shapes, so every rank
-    registers the same one."""
-    key = (num_q_heads, num_kv_heads, head_dim, eps)
+    documents; with `kv_dtype` (the KV cache's quantized dtype),
+    `op(qkv, q_norm_w, k_norm_w, cos_sin, kv_scales) -> (q, k, v, gate)` with k
+    and v quantized. Call it at model construction: a jax_op cannot be built
+    while torch.compile traces. The op name derives from the shapes, so every
+    rank registers the same one."""
+    key = (num_q_heads, num_kv_heads, head_dim, eps, kv_dtype)
     if key in _OPS:
         return _OPS[key]
+    jax_kv_dtype = None if kv_dtype is None else str(kv_dtype).removeprefix("torch.")
 
     def fn(
-        qkv: jax.Array, q_norm_w: jax.Array, k_norm_w: jax.Array, cos_sin: jax.Array
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        qkv: jax.Array,
+        q_norm_w: jax.Array,
+        k_norm_w: jax.Array,
+        cos_sin: jax.Array,
+        kv_scales: jax.Array | None = None,
+    ) -> tuple[jax.Array, ...]:
         return kernel.qk_norm_rope(
             qkv,
             q_norm_w,
             k_norm_w,
             cos_sin,
+            kv_scales,
             num_q_heads=num_q_heads,
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
             gate=True,
             eps=eps,
+            kv_dtype=jax_kv_dtype,
         )
 
     eps_tag = hashlib.sha256(repr(eps).encode()).hexdigest()[:8]
     name = (
         f"pallas::qk_norm_rope_h{num_q_heads}_kv{num_kv_heads}_d{head_dim}_eps{eps_tag}"
     )
+    if jax_kv_dtype is not None:
+        name += f"_{jax_kv_dtype}"
     op = pallas.jax_op(name, fn, mesh=None, input_partition_specs=None)
 
-    def fake(qkv, q_norm_w, k_norm_w, cos_sin):
+    def fake(qkv, q_norm_w, k_norm_w, cos_sin, kv_scales=None):
         # One cos/sin row per token. When a bucket compiles, the backend traces
         # again with the activations' token count a fresh symbol and the
         # rows' (gathered at concrete positions) a number: this check binds the
@@ -69,11 +84,15 @@ def build_qk_norm_rope_op(
         # against q. Left free, the symbol reaches a collective's buffer shape.
         torch._check(cos_sin.shape[0] == qkv.shape[0])
         num_tokens = qkv.shape[0]
-        return (
-            qkv.new_empty(num_tokens, num_q_heads, head_dim),
-            qkv.new_empty(num_tokens, num_kv_heads * head_dim),
-            qkv.new_empty(num_tokens, num_q_heads * head_dim),
-        )
+        q = qkv.new_empty(num_tokens, num_q_heads, head_dim)
+        gate = qkv.new_empty(num_tokens, num_q_heads * head_dim)
+        if kv_dtype is None:
+            return q, qkv.new_empty(num_tokens, num_kv_heads * head_dim), gate
+        kv = [
+            qkv.new_empty(num_tokens, num_kv_heads * head_dim, dtype=kv_dtype)
+            for _ in range(2)
+        ]
+        return q, *kv, gate
 
     op.register_fake(fake)
     _OPS[key] = op

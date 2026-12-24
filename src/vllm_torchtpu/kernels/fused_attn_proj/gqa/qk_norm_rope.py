@@ -14,12 +14,13 @@
 
 """qk_norm_rope: per-head q/k RMSNorm and NeoX RoPE on a QKV projection output.
 
-fused_qkv's Steps 2-3 (without the KV cast) for a projection that ran as its
-own matmul. One Pallas call reads the q, gate and k head blocks of the
-projection output and writes q in the (T, Hq, D) layout attention takes, k as
-(T, Hkv * D) and the gate as (T, Hq * D); v stays in the projection output for
-XLA to slice into its consumer. In XLA the same math is ~20 small fusions and
-relayout copies per layer.
+fused_qkv's Steps 2-3 for a projection that ran as its own matmul. One Pallas
+call reads the q, gate and k head blocks of the projection output and writes q
+in the (T, Hq, D) layout attention takes, k as (T, Hkv * D) and the gate as
+(T, Hq * D). With `kv_dtype` it also reads the v heads and writes k and v cast
+to the KV cache's dtype (the KV cast); without it v stays in the projection
+output for XLA to slice into its consumer. In XLA the same math is ~20 small
+fusions and relayout copies per layer.
 """
 
 import functools
@@ -42,8 +43,8 @@ _MAX_TILE = 256
 # The double-buffered blocks of a grid step stay within half of Mosaic's
 # default scoped VMEM (32 MiB), leaving the rest to the kernel's temporaries.
 _BLOCK_VMEM_BUDGET = 16 << 20
-# A tile shorter than T is a multiple of the bf16 sublane tile.
-_ROW_ALIGN = 16
+# A tile shorter than T is a multiple of the fp8 sublane tile (fp8 k/v).
+_ROW_ALIGN = 32
 
 
 # q is written as (T, Hq, D) bf16 head pairs (layout_util.store_head_pair).
@@ -72,16 +73,30 @@ def tile_rows(num_tokens: int, row_bytes: int) -> int:
     return max(1, min(num_tokens, _MAX_TILE, max(fit, _ROW_ALIGN)))
 
 
-def _kernel(*refs: jax.Ref, m: model_config.AttentionConfig) -> None:
-    """refs: Hq q, Hq gate (with m.gate) and Hkv k head blocks (tile, D),
-    q_norm_w and k_norm_w (1, D) f32, cos_sin (tile, 2 * n_pairs); then the
-    outputs q (tile, Hq, D), k (tile, Hkv * D) and gate (tile, Hq * D)."""
+def _kernel(*refs: jax.Ref, m: model_config.AttentionConfig, kv_dtype) -> None:
+    """refs: Hq q, Hq gate (with m.gate), Hkv k and, with kv_dtype, Hkv v head
+    blocks (tile, D); q_norm_w and k_norm_w (1, D) f32, cos_sin (tile,
+    2 * n_pairs) and, with kv_dtype, the k and v scales (2,) f32; then the
+    outputs q (tile, Hq, D), k (tile, Hkv * D), with kv_dtype v (tile, Hkv * D),
+    and gate (tile, Hq * D)."""
     hq, hkv, d = m.num_q_heads, m.num_kv_heads, m.head_dim
     num_gates = hq if m.gate else 0
+    num_v = hkv if kv_dtype is not None else 0
     q_heads, refs = refs[:hq], refs[hq:]
     gate_heads, refs = refs[:num_gates], refs[num_gates:]
     k_heads, refs = refs[:hkv], refs[hkv:]
-    q_norm_w_ref, k_norm_w_ref, cos_sin_ref, q_ref, k_ref, *gate_ref = refs
+    v_heads, refs = refs[:num_v], refs[num_v:]
+    q_norm_w_ref, k_norm_w_ref, cos_sin_ref, refs = *refs[:3], refs[3:]
+    scales_ref, refs = (refs[0], refs[1:]) if kv_dtype is not None else (None, refs)
+    q_ref, k_ref, refs = *refs[:2], refs[2:]
+    v_ref, refs = (refs[0], refs[1:]) if kv_dtype is not None else (None, refs)
+    gate_ref = refs[0] if m.gate else None
+
+    def quantize(x, scale):
+        # static_per_tensor_quantize_tensor: f32 x / scale, clamped, cast.
+        limit = float(jnp.finfo(kv_dtype).max)
+        return jnp.clip(x.astype(jnp.float32) / scale, -limit, limit).astype(kv_dtype)
+
     assert m.rope is not None
     n_pairs = m.rope.n_pairs
     cos_sin = cos_sin_ref[...]
@@ -103,9 +118,12 @@ def _kernel(*refs: jax.Ref, m: model_config.AttentionConfig) -> None:
         layout_util.store_head_pair(q_ref, tile, pair, jnp.concatenate(q, -1))
     for h in range(hkv):
         k = rope(norm.norm(m.k_norm, k_heads[h][...], k_norm_w, m.eps))
+        if kv_dtype is not None:
+            k = quantize(k, scales_ref[0])
+            v_ref[:, pl.ds(h * d, d)] = quantize(v_heads[h][...], scales_ref[1])
         k_ref[:, pl.ds(h * d, d)] = k
     for h, gate in enumerate(gate_heads):
-        gate_ref[0][:, pl.ds(h * d, d)] = gate[...]
+        gate_ref[:, pl.ds(h * d, d)] = gate[...]
 
 
 @functools.partial(
@@ -116,6 +134,7 @@ def _kernel(*refs: jax.Ref, m: model_config.AttentionConfig) -> None:
         "head_dim",
         "gate",
         "eps",
+        "kv_dtype",
         "interpret",
     ),
 )
@@ -124,12 +143,14 @@ def qk_norm_rope(
     q_norm_w: jax.Array,  # (1, D) f32
     k_norm_w: jax.Array,  # (1, D) f32
     cos_sin: jax.Array,  # (T, 2 * n_pairs), [cos | sin]
+    kv_scales: jax.Array | None = None,  # (2,) f32 [k_scale, v_scale]
     *,
     num_q_heads: int,
     num_kv_heads: int,
     head_dim: int,
     gate: bool,
     eps: float = 1e-6,
+    kv_dtype: str | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, ...]:
     """rope(rms_norm(q)), rope(rms_norm(k)) (and the gate) of a QKV projection.
@@ -150,12 +171,16 @@ def qk_norm_rope(
       num_kv_heads: KV heads on this chip (after TP).
       head_dim: D, a multiple of 128.
       gate: whether qkv holds an output gate after each q head.
+      kv_scales: with kv_dtype, [k_scale, v_scale] f32.
       eps: norm epsilon.
+      kv_dtype: a KV cache dtype name (e.g. "float8_e4m3fn"): k and v are
+        returned quantized to it as the attention backend would (f32 x / scale,
+        clamped to the dtype's range); None returns k in qkv's dtype and no v.
       interpret: run the kernel in Pallas interpret mode (CPU tests).
 
     Returns:
-      q (T, Hq, D), k (T, Hkv * D) and, with `gate`, the gate (T, Hq * D), in
-      qkv's dtype.
+      q (T, Hq, D) and k (T, Hkv * D); with kv_dtype, v (T, Hkv * D); with
+      `gate`, the gate (T, Hq * D). q and the gate in qkv's dtype.
     """
     num_tokens = qkv.shape[0]
     n_pairs = cos_sin.shape[-1] // 2
@@ -177,9 +202,16 @@ def qk_norm_rope(
             f"qkv {qkv.shape} for {num_q_heads} q / {num_kv_heads} kv heads of "
             f"{head_dim} (gate={gate}), {2 * n_pairs} rotary dims: see supports"
         )
+    if (kv_dtype is None) != (kv_scales is None):
+        raise ValueError("kv_dtype and kv_scales go together")
     itemsize = jnp.dtype(qkv.dtype).itemsize
-    # q and k heads in and out, the gate's in and out, and cos_sin in.
-    heads_per_row = 2 * (num_q_heads + num_kv_heads) + (2 * num_q_heads if gate else 0)
+    # q and k heads in and out, the gate's in and out, v in and out with
+    # kv_dtype (counted at qkv's width), and cos_sin in.
+    heads_per_row = (
+        2 * (num_q_heads + num_kv_heads)
+        + (2 * num_q_heads if gate else 0)
+        + (2 * num_kv_heads if kv_dtype is not None else 0)
+    )
     row_bytes = heads_per_row * head_dim * itemsize + cos_sin.shape[-1] * (
         jnp.dtype(cos_sin.dtype).itemsize
     )
@@ -197,30 +229,42 @@ def qk_norm_rope(
         cols += [m.gate_col(h) for h in range(num_q_heads)]
     cols += [m.k_col(h) for h in range(num_kv_heads)]
     kv_width = num_kv_heads * head_dim
+    k_dtype = qkv.dtype if kv_dtype is None else jnp.dtype(kv_dtype)
     out_specs = [
         pl.BlockSpec((tile, num_q_heads, head_dim), lambda i: (i, 0, 0)),
         pl.BlockSpec((tile, kv_width), lambda i: (i, 0)),
     ]
     out_shape = [
         jax.ShapeDtypeStruct((num_tokens, num_q_heads, head_dim), qkv.dtype),
-        jax.ShapeDtypeStruct((num_tokens, kv_width), qkv.dtype),
+        jax.ShapeDtypeStruct((num_tokens, kv_width), k_dtype),
     ]
+    in_specs = [head_block(c) for c in cols]
+    scalar_args = ()
+    if kv_dtype is not None:
+        cols += [m.v_col(h) for h in range(num_kv_heads)]
+        in_specs += [head_block(m.v_col(h)) for h in range(num_kv_heads)]
+        out_specs.append(pl.BlockSpec((tile, kv_width), lambda i: (i, 0)))
+        out_shape.append(jax.ShapeDtypeStruct((num_tokens, kv_width), k_dtype))
+        scalar_args = (kv_scales.astype(jnp.float32),)
     if gate:
         out_specs.append(pl.BlockSpec((tile, m.q_dim), lambda i: (i, 0)))
         out_shape.append(jax.ShapeDtypeStruct((num_tokens, m.q_dim), qkv.dtype))
     name = f"qk_norm_rope-t{tile}-h{num_q_heads}-kv{num_kv_heads}-d{head_dim}"
+    if kv_dtype is not None:
+        name += "-q8"
     return pl.pallas_call(
-        functools.partial(_kernel, m=m),
+        functools.partial(_kernel, m=m, kv_dtype=kv_dtype),
         name=name,
         grid=(pl.cdiv(num_tokens, tile),),
         in_specs=(
-            *(head_block(c) for c in cols),
+            *in_specs,
             whole(head_dim),
             whole(head_dim),
             pl.BlockSpec((tile, 2 * n_pairs), lambda i: (i, 0)),
+            *(pl.BlockSpec(memory_space=pltpu.SMEM) for _ in scalar_args),
         ),
         out_specs=tuple(out_specs),
         out_shape=tuple(out_shape),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         interpret=interpret,
-    )(*([qkv] * len(cols)), q_norm_w, k_norm_w, cos_sin)
+    )(*([qkv] * len(cols)), q_norm_w, k_norm_w, cos_sin, *scalar_args)

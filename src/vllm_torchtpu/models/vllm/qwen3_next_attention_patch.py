@@ -22,7 +22,9 @@ layer's numerics are the kernel's: the `tpu` RMSNorm provider and a NeoX RoPE
 that rotates in f32 with per-token [cos | sin] rows, from the in-graph spec
 (`rope_in_graph.in_graph_cos_sin`) or the precomputed table
 (`rotary_embedding.table_cos_sin`); the kernel takes the same rows. Any other
-layer keeps the upstream method.
+layer keeps the upstream method. With an fp8 KV cache on the Pallas backend
+the kernel also casts k and v to it, as the backend's quantize_kv would, and
+the backend takes k and v already in its cache dtype as they are.
 
 A patch because the dispatch lives in the model's own method: no vLLM hook
 reaches the norm and RoPE of this layer before its attention backend.
@@ -37,7 +39,7 @@ from vllm.model_executor.models import qwen3_next
 
 from vllm_torchtpu import envs, rope_in_graph, tpu_info
 from vllm_torchtpu.kernels.fused_attn_proj.gqa import qk_norm_rope as kernel
-from vllm_torchtpu.layers.adapter import ir_ops, rotary_embedding
+from vllm_torchtpu.layers.adapter import attention, ir_ops, rotary_embedding
 from vllm_torchtpu.layers.adapter.qk_norm_rope import build_qk_norm_rope_op
 from vllm_torchtpu.logger import init_logger
 
@@ -88,17 +90,27 @@ def _init(self: qwen3_next.Qwen3NextAttention, *args: Any, **kwargs: Any) -> Non
     before torch.compile traces the forward)."""
     UPSTREAM_INIT(self, *args, **kwargs)
     self.tpu_qk_norm_rope = None
+    self.tpu_qk_kv_dtype = None
     blocker = fused_qk_norm_rope_blocker(self)
     if blocker is not None:
         logger.info_once(
             "Qwen3-Next attention keeps the unfused q/k norm + RoPE: %s.", blocker
         )
         return
+    # With a quantized KV cache the kernel quantizes k and v as the Pallas
+    # backend would, and the backend takes them as they are.
+    impl = self.attn.impl
+    self.tpu_qk_kv_dtype = (
+        impl.kv_cache_quantized_dtype
+        if isinstance(impl, attention.PallasAttentionBackendImpl)
+        else None
+    )
     self.tpu_qk_norm_rope = build_qk_norm_rope_op(
         self.num_heads,
         self.num_kv_heads,
         self.head_dim,
         self.q_norm.variance_epsilon,
+        self.tpu_qk_kv_dtype,
     )
     logger.info_once(
         "Qwen3-Next attention runs q/k norm + RoPE + gate split as one Pallas "
@@ -129,8 +141,16 @@ def _project_qkv_gate(
     # GemmaRMSNorm.forward_native's f32 weight, (1 + w).
     q_norm_w = (self.q_norm.weight.float() + 1.0).view(1, -1)
     k_norm_w = (self.k_norm.weight.float() + 1.0).view(1, -1)
-    q, k, gate = op(qkv, q_norm_w, k_norm_w, cos_sin)
-    v = qkv[:, -self.kv_size :]
+    if self.tpu_qk_kv_dtype is None:
+        q, k, gate = op(qkv, q_norm_w, k_norm_w, cos_sin)
+        v = qkv[:, -self.kv_size :]
+    else:
+        # The scales the backend's quantize_kv reads, constants at trace time.
+        scales = (self.attn._k_scale_float, self.attn._v_scale_float)
+        if 0.0 in scales:
+            raise ValueError("k_scale_float and v_scale_float must be non-zero")
+        kv_scales = qkv.new_tensor(scales, dtype=torch.float32)
+        q, k, v, gate = op(qkv, q_norm_w, k_norm_w, cos_sin, kv_scales)
     return q.view(-1, self.q_size), k, v, gate
 
 
