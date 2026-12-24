@@ -320,6 +320,9 @@ def pack_unified_tokens(
     )
 
 
+_SEARCHSORTED_MASK_MAX_ELEMS = 1 << 20
+
+
 def _row_positions(
     num_tokens: int,
     seq_lens: jax.Array,
@@ -338,7 +341,15 @@ def _row_positions(
     """
     num_seqs = seq_lens.shape[0]
     tok = jnp.arange(num_tokens, dtype=jnp.int32)
-    seq_id = jnp.searchsorted(query_start_loc[1:], tok, side="right").astype(jnp.int32)
+    boundaries = query_start_loc[1:]
+    # On TPU, `jnp.searchsorted` lowers to a serial scalar-gather `while` loop.
+    # For sorted integer `boundaries`, `searchsorted(boundaries, tok, side="right")`
+    # is exact-equivalent to counting `boundaries <= tok` in a branchless vector
+    # compare-and-sum, eliminating the while-loop across prefill, decode, and MTP.
+    if num_tokens * num_seqs <= _SEARCHSORTED_MASK_MAX_ELEMS:
+        seq_id = jnp.sum(boundaries[None, :] <= tok[:, None], axis=1, dtype=jnp.int32)
+    else:
+        seq_id = jnp.searchsorted(boundaries, tok, side="right").astype(jnp.int32)
     valid = tok < query_start_loc[-1]
 
     seq_id = jnp.minimum(seq_id, num_seqs - 1)

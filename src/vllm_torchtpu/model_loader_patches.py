@@ -1586,6 +1586,9 @@ def patch_attn_out_relayout_tags() -> None:
             "the attention-output relayout in bf16.",
             tagged,
         )
+        from vllm_torchtpu.models.vllm.glm_loop.model import arm_glm_loop_fusions
+
+        arm_glm_loop_fusions(model)
         return result
 
     typing.cast(
