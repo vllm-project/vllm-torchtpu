@@ -852,7 +852,7 @@ def _run_union_tile_tpu(
         kv_block=kv_block,
         rope_pack=rope_pack,
     )
-    o_out, lse_out = jax.named_scope(scope_name)(
+    kernel = jax.named_scope(scope_name)(
         pl.pallas_call(
             body,
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -872,14 +872,15 @@ def _run_union_tile_tpu(
                 jax.ShapeDtypeStruct((mega_q, num_heads), jnp.float32),
             ],
             name=scope_name,
-        )(
-            *scalar_prefetches,
-            q_nope,
-            q_pe,
-            gathered_nope,
-            gathered_rope,
-            mask_padded,
         )
+    )
+    o_out, lse_out = kernel(
+        *scalar_prefetches,
+        q_nope,
+        q_pe,
+        gathered_nope,
+        gathered_rope,
+        mask_padded,
     )
     return o_out, lse_out
 
