@@ -338,6 +338,7 @@ def fused_ep_moe_v2(
     x_scale=None,
     tail_barrier=True,
     presum_rows=False,
+    agq_min_local_tokens=AGQ_MIN_LOCAL_TOKENS,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -421,6 +422,8 @@ def fused_ep_moe_v2(
     token's picks on one remote shard are summed there, in f32 and scaled
     by their router weights' ratio, into the row of the pick that shard
     computes last (`host.presum_absorbed`), and only that row is pushed.
+    agq_min_local_tokens: the local tokens from which the slab scatters
+    wait for the activation all-gather (`AGQ_MIN_LOCAL_TOKENS`).
 
     hash_topk_ids [tokens, topk] i32 replaces the router's selection with
     expert ids the caller already chose -- DeepSeek-V4's bottom layers look
@@ -861,7 +864,7 @@ def fused_ep_moe_v2(
                 topk=topk,
                 shard_stride=ragged_stride,
             )
-        if t_local >= AGQ_MIN_LOCAL_TOKENS:
+        if t_local >= agq_min_local_tokens:
             slab_row, scale_bits, q_g, absorb = lax.optimization_barrier(
                 (slab_row, scale_bits, q_g, absorb)
             )
@@ -1150,6 +1153,7 @@ def fused_ep_moe_v2(
         has_x_scale,
         bool(tail_barrier),
         bool(presum_rows),
+        t_local >= agq_min_local_tokens,
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),

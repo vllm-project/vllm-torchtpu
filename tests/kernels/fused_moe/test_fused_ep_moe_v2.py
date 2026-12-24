@@ -1113,6 +1113,57 @@ def test_sp_build_without_tail_barrier_keeps_bits():
         np.testing.assert_array_equal(np.asarray(out), ref)
 
 
+def test_sp_build_scatter_fence_keeps_bits():
+    """Fencing the slab scatters behind the activation all-gather
+    (``agq_min_local_tokens``, which the MiniMax-M3 SP op lowers to 512 local
+    tokens in `fused_moe_ep.prebuild_fused_moe_ep_sp`) only orders ops: the
+    fenced and unfenced builds give the same bits."""
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+
+    hidden, inter, e_total, topk, qb = 1024, 512, 32, 4, 128
+    tokens = EP * kernel.COMBINE_MIN_TOKENS
+    mesh = _mesh()
+    weights, scales, _ = _make_fp4_weights(
+        mesh, 50, hidden=hidden, inter=inter, e_total=e_total, rhs_qb=qb
+    )
+    pairs = [
+        scale_pairs.pack(s.astype(jnp.bfloat16).astype(jnp.float32)[:, :, None, :])
+        for s in scales
+    ]
+    x, gating = _make_inputs(mesh, 51, tokens=tokens, hidden=hidden, e_total=e_total)
+    _, ids = lax.top_k(gating, topk)
+    q, q_scale = kernel.rowquant_fp8(x)
+
+    def call(agq_min_local_tokens):
+        return np.asarray(
+            fused_ep_moe_v2(
+                q,
+                *weights,
+                *pairs,
+                gating,
+                topk=topk,
+                renormalize=True,
+                mesh=mesh,
+                capacity=256,
+                height_rungs=1,
+                commit_slab=True,
+                weight_format=WeightFormat.FP4,
+                rhs_qb=qb,
+                hash_topk_ids=ids.astype(jnp.int32),
+                wire_dtype=jnp.bfloat16,
+                fp4_colscale=True,
+                packed_scales=True,
+                x_scale=q_scale,
+                sharded_plan=True,
+                agq_min_local_tokens=agq_min_local_tokens,
+            )
+        )
+
+    unfenced = call(tokens)
+    assert np.isfinite(unfenced.astype(np.float32)).all()
+    np.testing.assert_array_equal(call(1), unfenced)
+
+
 def test_sp_build_options_match_the_plain_build():
     """The MiniMax-M3 SP op's build (bf16 wire, per-column e4m3 weights,
     256-row slab tiles, caller's picks) with its two input forms: the

@@ -1149,6 +1149,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             presum_rows=sharded_plan
             and x.shape[0] >= _SP_PRESUM_MIN_TOKENS
             and presum_supported(x.shape[0], topk, slots, _SP_TILE_M, hidden),
+            agq_min_local_tokens=_SP_AGQ_MIN_LOCAL_TOKENS,
         )
 
     key = (
@@ -1222,6 +1223,14 @@ _SP_HEIGHT_RUNGS = 1
 # compute at 4096 and 6144 (the same cut: -1..-2 us), where the pre-sum's own
 # work would be a net cost.
 _SP_PRESUM_MIN_TOKENS = 8192
+# Local tokens from which the SP op's slab scatters wait for its activation
+# all-gather (`fused_ep_moe_v2`'s ``agq_min_local_tokens``). Unfenced, XLA
+# enqueues the all-gather behind the scatters, so the replica split, the
+# routing exchange and the routing plan all run in front of it: on
+# MiniMax-M3.1 prefill steps of 4096 and 6144 tokens (512 / 768 rows per rank)
+# 67 / 85 us per layer ahead of a 109 / 160 us collective. Fenced from 512,
+# those steps measure -0.9 / -3.0% step time.
+_SP_AGQ_MIN_LOCAL_TOKENS = 512
 
 # `prebuild_fused_moe_ep_sp`'s ops, keyed by what they close over.
 _SP_OPS: dict[tuple, Any] = {}
