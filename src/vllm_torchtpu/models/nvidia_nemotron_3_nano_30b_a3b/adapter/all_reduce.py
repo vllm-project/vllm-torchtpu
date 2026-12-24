@@ -21,7 +21,9 @@ reduce-scatter and an all-gather, each one round of direct copies between the
 ranks, with an f32 sum of the ranks' chunks in mesh order. Every rank ends with
 the same values; the f32 sum rounds differently from psum (not bit-identical).
 Hidden is zero-padded to whole lane tiles per rank (2688 -> 3072 at TP8) around
-the call. Larger steps keep vLLM's all-reduce.
+the call. Larger steps keep vLLM's all-reduce. The MoE layers that hold the
+decode copy of the routed experts run the same all-reduce inside their expert
+kernel (`decode_experts.arm_layer_all_reduce`, armed at the end of `setup`).
 
 `setup` builds the call for each row count and runs it once on inputs whose
 sums are exact, on every rank: a wrong mesh or rank hangs the kernel's barrier
@@ -29,6 +31,7 @@ sums are exact, on every rank: a wrong mesh or rank hangs the kernel's barrier
 """
 
 import faulthandler
+import functools
 from collections.abc import Sequence
 from typing import Any
 
@@ -44,6 +47,7 @@ from torch.tpu import pallas
 from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, ep_mesh_index, get_ep_group
 from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce as two_shot
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import decode_experts
 
 logger = init_logger(__name__)
 
@@ -73,20 +77,30 @@ def _get_op(mesh, n: int, hidden: int, max_rows: int, tile: int):
     return op
 
 
+def takes_kernel(rows: int, max_rows: int, tile: int) -> bool:
+    """Whether a step of `rows` rows all-reduces with the two-shot kernel."""
+    return rows <= max_rows and rows % tile == 0
+
+
+def reduce_rows(x, rank, *, axis: str, n: int, hidden: int, max_rows: int, tile: int):
+    """x [rows, hidden] summed over mesh `axis`, inside shard_map: the
+    two-shot kernel for the row counts it takes, else psum."""
+    m = x.shape[0]
+    if not takes_kernel(m, max_rows, tile):
+        return lax.psum(x, axis)
+    width = padded_width(hidden, n)
+    spec = two_shot.make_spec(n, m, width)
+    meta = jnp.stack([jnp.int32(m), rank.reshape(())]).astype(jnp.int32)
+    padded = jnp.pad(x, ((0, 0), (0, width - hidden)))
+    return two_shot.standalone(spec)(meta, padded)[:, :hidden]
+
+
 def _build_op(mesh, n: int, hidden: int, max_rows: int, tile: int):
     axis = mesh.axis_names[0]
     specs = (P(axis), P(axis))
-    width = padded_width(hidden, n)
-
-    def body(x, rank):
-        m = x.shape[0]
-        if m > max_rows or m % tile:
-            return lax.psum(x, axis)
-        spec = two_shot.make_spec(n, m, width)
-        meta = jnp.stack([jnp.int32(m), rank.reshape(())]).astype(jnp.int32)
-        padded = jnp.pad(x, ((0, 0), (0, width - hidden)))
-        return two_shot.standalone(spec)(meta, padded)[:, :hidden]
-
+    body = functools.partial(
+        reduce_rows, axis=axis, n=n, hidden=hidden, max_rows=max_rows, tile=tile
+    )
     sharded = jax.shard_map(
         body, mesh=mesh, in_specs=specs, out_specs=P(axis), check_vma=False
     )
@@ -117,12 +131,14 @@ def _gather(group, obj) -> list:
 
 class DecodeAllReduce:
     def __init__(self) -> None:
+        self.mesh: Any = None
+        self.n = 0
         self.max_rows = 0
         self.hidden = 0
         self.width = 0
         self.tile = 0
         self._op: Any = None
-        self._rank: torch.Tensor | None = None
+        self.rank: torch.Tensor | None = None
         self._failed: list[tuple[int, int, int]] = []
 
     def setup(self, model, vllm_config, device) -> Sequence[int] | None:
@@ -138,8 +154,8 @@ class DecodeAllReduce:
             or tp.world_size != torch.distributed.get_world_size()
         ):
             return None
-        n = tp.world_size
-        mesh = build_ep_mesh()
+        n = self.n = tp.world_size
+        mesh = self.mesh = build_ep_mesh()
         mesh_index = ep_mesh_index()
         indices = sorted(_gather(tp, mesh_index))
         if indices != list(range(n)):
@@ -147,7 +163,7 @@ class DecodeAllReduce:
 
         self.hidden = vllm_config.model_config.hf_config.hidden_size
         self.width = padded_width(self.hidden, n)
-        self._rank = torch.tensor([[mesh_index]], dtype=torch.int32, device=device)
+        self.rank = torch.tensor([[mesh_index]], dtype=torch.int32, device=device)
         self.tile = two_shot.make_spec(n, 16, self.width).tile_rows
         self.max_rows = min(vllm_config.scheduler_config.max_num_seqs, MAX_ROWS)
         self.max_rows -= self.max_rows % self.tile
@@ -169,6 +185,9 @@ class DecodeAllReduce:
             self.width,
             mesh_index,
         )
+        # Every rank gets here or raised above, so all of them arm the same
+        # layers: the MoE layers' kernels then run this all-reduce themselves.
+        decode_experts.arm_layer_all_reduce(model, self)
         return tuple(tp.ranks)
 
     def _selftest(self, spec, mesh_index: int, device) -> None:
@@ -178,7 +197,7 @@ class DecodeAllReduce:
         mine = torch.from_numpy(x[mesh_index]).to(torch.bfloat16).to(device)
         faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
         try:
-            out = self._op(mine, self._rank)
+            out = self._op(mine, self.rank)
             out = out.to(torch.float32).cpu().numpy()
         finally:
             faulthandler.cancel_dump_traceback_later()
@@ -192,4 +211,4 @@ class DecodeAllReduce:
             x.dtype == torch.bfloat16 and x.dim() == 2 and x.shape[1] == self.hidden
         ):
             return None
-        return self._op(x, self._rank)
+        return self._op(x, self.rank)

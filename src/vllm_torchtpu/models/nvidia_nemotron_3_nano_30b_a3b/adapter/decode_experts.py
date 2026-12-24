@@ -51,6 +51,7 @@ from torch.tpu import pallas
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, ep_rank_order, get_ep_group
+from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     resolve_onehot_permute_threshold,
@@ -58,7 +59,9 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels.tp_decode_moe import (
     can_use_tp_decode_moe,
+    can_use_tp_decode_moe_all_reduce,
     tp_decode_moe,
+    tp_decode_moe_all_reduce,
 )
 
 logger = init_logger(__name__)
@@ -69,6 +72,8 @@ W13_ATTR = "_tpu_decode_w13"
 W2_ATTR = "_tpu_decode_w2"
 # The op `fused_moe` calls, built with the copy (outside any trace).
 OP_ATTR = "_tpu_decode_moe_op"
+# The keyword arguments `_get_op` built OP_ATTR with.
+_STATICS_ATTR = "_tpu_decode_moe_statics"
 # The slice width is rounded up to whole lane tiles, the widths
 # `can_use_tp_decode_moe` admits.
 SLICE_ALIGN = 128
@@ -225,15 +230,13 @@ def attach(
     w2 = exchange(split_down(layer.w2_weight.data, intermediate, n))
     layer.register_buffer(W13_ATTR, w13, persistent=False)
     layer.register_buffer(W2_ATTR, w2, persistent=False)
-    setattr(
-        layer,
-        OP_ATTR,
-        _get_op(
-            topk=layer.moe_config.experts_per_token,
-            activation=activation,
-            topk_weights_float32=topk_weights_float32,
-        ),
-    )
+    statics = {
+        "topk": layer.moe_config.experts_per_token,
+        "activation": activation,
+        "topk_weights_float32": topk_weights_float32,
+    }
+    setattr(layer, OP_ATTR, _get_op(**statics))
+    setattr(layer, _STATICS_ATTR, statics)
     logger.info_once(
         "NemotronH decode TP experts: decode steps read 1/%d of all %d experts "
         "per rank (up %s, down %s)",
@@ -259,9 +262,13 @@ def _moe(
     use_sparse_core: bool,
     onehot_moe_permute_threshold: int,
     topk_weights_float32: bool,
+    decode_in_layer_op: bool,
 ) -> jax.Array:
     decode = (hidden_states, w1_decode, w2_decode, topk_weights, topk_ids)
     if can_use_tp_decode_moe(*decode):
+        if decode_in_layer_op:
+            # `_layer_body` computes these rows; this result is not read.
+            return jnp.zeros_like(hidden_states)
         return tp_decode_moe(*decode)
     return fused_moe_func(
         hidden_states,
@@ -283,13 +290,20 @@ def _moe(
     )
 
 
-def _get_op(*, topk: int, activation: str, topk_weights_float32: bool):
+def _get_op(
+    *,
+    topk: int,
+    activation: str,
+    topk_weights_float32: bool,
+    decode_in_layer_op: bool = False,
+):
     static = {
         "topk": topk,
         "activation": activation,
         "use_sparse_core": envs.USE_MOE_SPARSE_CORE,
         "onehot_moe_permute_threshold": resolve_onehot_permute_threshold(),
         "topk_weights_float32": topk_weights_float32,
+        "decode_in_layer_op": decode_in_layer_op,
     }
     key = ("moe", *sorted(static.items()))
     op = _OPS.get(key)
@@ -323,3 +337,237 @@ def fused_moe(
         topk_ids,
         layer._experts_start,
     )
+
+
+# ---------------------------------------------------------------------------
+# The whole MoE layer, its TP all-reduce included (`arm_layer_all_reduce`).
+# ---------------------------------------------------------------------------
+def combine(shared, routed, scale: float):
+    """bf16(shared + bf16(scale * routed)), as the served program computes
+    vLLM's `routed *= scale; shared + routed` in bf16: the product rounded to
+    bf16 explicitly, so no excess precision carries into the sum."""
+    f32 = jnp.float32
+    scaled = lax.reduce_precision(
+        routed.astype(f32) * scale, exponent_bits=8, mantissa_bits=7
+    )
+    return (shared.astype(f32) + scaled).astype(shared.dtype)
+
+
+def _layer_body(
+    hidden_states,
+    w1_decode,
+    w2_decode,
+    topk_weights,
+    topk_ids,
+    shared,
+    routed,
+    rank,
+    *,
+    axis: str,
+    n: int,
+    max_rows: int,
+    tile: int,
+    scale: float,
+):
+    """One rank's MoE layer output summed over mesh `axis`, inside shard_map.
+
+    `routed` is the EP path's routed partial, read only for row counts the
+    copy does not take. As vLLM's MoE runner: bf16(shared + bf16(scale *
+    routed)) (`combine`), then the TP all-reduce of `all_reduce.reduce_rows`; a decode
+    step whose all-reduce is the two-shot kernel runs all of it in
+    `tp_decode_moe_all_reduce`.
+    """
+    from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import (
+        all_reduce,
+    )
+
+    rows, hidden = hidden_states.shape
+    decode = (hidden_states, w1_decode, w2_decode, topk_weights, topk_ids)
+    width = all_reduce.padded_width(hidden, n)
+    fused = all_reduce.takes_kernel(rows, max_rows, tile)
+    fused = fused and can_use_tp_decode_moe_all_reduce(
+        *decode, shared, n_ranks=n, width=width, scale=scale
+    )
+    if fused:
+        out = tp_decode_moe_all_reduce(
+            *decode, shared, rank, n_ranks=n, width=width, scale=scale
+        )
+        return out[:, :hidden]
+    if can_use_tp_decode_moe(*decode):
+        routed = tp_decode_moe(*decode)
+    return all_reduce.reduce_rows(
+        combine(shared, routed, scale),
+        rank,
+        axis=axis,
+        n=n,
+        hidden=hidden,
+        max_rows=max_rows,
+        tile=tile,
+    )
+
+
+def _layer_op(mesh, n: int, max_rows: int, tile: int, scale: float):
+    key = ("layer", mesh, n, max_rows, tile, scale)
+    op = _OPS.get(key)
+    if op is not None:
+        return op
+    axis = mesh.axis_names[0]
+    specs = (P(axis),) * 8
+    sharded = jax.shard_map(
+        functools.partial(
+            _layer_body, axis=axis, n=n, max_rows=max_rows, tile=tile, scale=scale
+        ),
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=P(axis),
+        check_vma=False,
+    )
+
+    # torch_tpu reads a jax_op's operand types from these annotations.
+    def fn(
+        hidden_states: jax.Array,
+        w1_decode: jax.Array,
+        w2_decode: jax.Array,
+        topk_weights: jax.Array,
+        topk_ids: jax.Array,
+        shared: jax.Array,
+        routed: jax.Array,
+        rank: jax.Array,
+    ) -> jax.Array:
+        args = (
+            hidden_states,
+            w1_decode,
+            w2_decode,
+            topk_weights,
+            topk_ids,
+            shared,
+            routed,
+            rank,
+        )
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
+
+    op = _OPS[key] = pallas.jax_op(
+        f"pallas::nemotron_h_decode_moe_layer_{len(_OPS)}",
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=P(axis),
+    )
+    op.register_fake(
+        lambda hidden_states, *args, **kwargs: torch.empty_like(hidden_states)
+    )
+    return op
+
+
+class LayerForward:
+    """A MoE runner's forward for a layer with the decode copy, the TP
+    all-reduce included (`moe_runner.RUNNER_FORWARD_ATTR`).
+
+    As vLLM's `MoERunner.forward` with this model's layers (no gate, input or
+    output transform in the runner, a shared expert, the routed scale applied
+    to the routed output): the shared expert's TP partial, routing, the EP
+    path's routed partial for steps the copy does not take, then
+    `_layer_body`. Every bucket calls the same two ops with the same operands.
+    """
+
+    def __init__(self, layer_op, ep_op, rank: torch.Tensor) -> None:
+        self.layer_op = layer_op
+        self.ep_op = ep_op
+        self.rank = rank
+
+    def __call__(self, runner, hidden_states, router_logits):
+        layer = runner.routed_experts
+        shared = runner._shared_experts._layer(hidden_states)
+        router_logits = runner.router.prepare_monolithic_logits(router_logits)
+        topk_weights, topk_ids = moe_routing.route(
+            layer,
+            hidden_states,
+            router_logits,
+            topk_weights_float32=runner._quant_method._tpu_topk_weights_float32,
+        )
+        w1_decode, w2_decode = getattr(layer, W13_ATTR), getattr(layer, W2_ATTR)
+        routed = self.ep_op(
+            hidden_states,
+            layer.w13_weight,
+            layer.w2_weight,
+            w1_decode,
+            w2_decode,
+            topk_weights,
+            topk_ids,
+            layer._experts_start,
+        )
+        out = self.layer_op(
+            hidden_states,
+            w1_decode,
+            w2_decode,
+            topk_weights,
+            topk_ids,
+            shared,
+            routed,
+            self.rank,
+        )
+        return runner._maybe_add_zero_expert_output(out)
+
+
+def _layer_forward_refusal(runner, hidden: int) -> str | None:
+    """None when `LayerForward` computes what `runner`'s stock forward does."""
+    cfg = runner.moe_config
+    if runner.gate is not None:
+        return "the runner holds the gate"
+    if runner.shared_experts is None or runner.shared_expert_gate is not None:
+        return "no shared expert, or a gated one"
+    if (
+        runner.routed_input_transform is not None
+        or runner.routed_output_transform is not None
+    ):
+        return "a routed input or output transform"
+    if cfg.hidden_dim != hidden:
+        return f"the MoE hidden dim {cfg.hidden_dim} is not {hidden}"
+    if cfg.is_sequence_parallel or cfg.skip_final_all_reduce:
+        return "the runner does not end in the TP all-reduce"
+    return None
+
+
+def arm_layer_all_reduce(model, decode_all_reduce) -> int:
+    """Serve every MoE layer with the decode copy through `LayerForward`,
+    whose decode steps run the TP all-reduce in the expert kernel; returns
+    how many layers. Called by `DecodeAllReduce.setup` once its op passed
+    the self-test, with its mesh, rank and row counts.
+
+    Every rank must arm the same layers: the kernel's collectives start at
+    entry.
+    """
+    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
+        RUNNER_FORWARD_ATTR,
+        VllmMoERunner,
+    )
+
+    ar = decode_all_reduce
+    armed = 0
+    for runner in model.modules():
+        if not isinstance(runner, VllmMoERunner):
+            continue
+        layer = runner.routed_experts
+        if getattr(layer, OP_ATTR, None) is None:
+            continue
+        reason = _layer_forward_refusal(runner, ar.hidden)
+        if reason is not None:
+            logger.info_once("NemotronH MoE layer all-reduce stays apart: %s", reason)
+            continue
+        ep_op = _get_op(**getattr(layer, _STATICS_ATTR), decode_in_layer_op=True)
+        layer_op = _layer_op(
+            ar.mesh, ar.n, ar.max_rows, ar.tile, float(runner.routed_scaling_factor)
+        )
+        setattr(runner, RUNNER_FORWARD_ATTR, LayerForward(layer_op, ep_op, ar.rank))
+        armed += 1
+    if armed:
+        logger.info(
+            "NemotronH decode MoE: %d layers all-reduce in the expert kernel "
+            "at %d..%d rows",
+            armed,
+            ar.tile,
+            ar.max_rows,
+        )
+    return armed

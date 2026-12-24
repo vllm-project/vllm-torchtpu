@@ -59,7 +59,13 @@ a partial sum the layer's TP all-reduce adds. Under EP alone a decode
 step's MoE time on a rank is the number of its experts the step hits, which
 differs per rank and per step, and the all-reduce waits for the busiest rank.
 The copy is one more set of routed weights per rank;
-`NEMOTRON_H_DECODE_TP_EXPERTS=0` turns it off.
+`NEMOTRON_H_DECODE_TP_EXPERTS=0` turns it off. Once the decode all-reduce
+has passed its start-up self-test, those layers' MoE runners take
+`decode_experts.LayerForward`: on steps whose all-reduce is the two-shot
+kernel, the expert kernel itself adds the shared expert's partial to the
+scaled routed partial and all-reduces the sum (`tp_decode_moe_all_reduce`),
+its barrier round issued at entry beside the weight stream; the roundings and
+the f32 sum order are those of the separate ops, so outputs are bit-identical.
 
 `adapter/` and `kernels/` are hashed into the TPU compile-cache key, so an edit
 to the traced code there recompiles.

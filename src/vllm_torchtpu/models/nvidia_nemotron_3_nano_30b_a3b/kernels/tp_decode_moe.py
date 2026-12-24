@@ -21,6 +21,11 @@ the hit experts from topk_ids (scalar prefetch) and streams their slices
 through a ring of VMEM slots, copies issued ahead of compute, multiplying all
 T rows of x per expert and keeping each row's own routing weight.
 
+`tp_decode_moe_all_reduce` is the same kernel ending the MoE layer: it adds
+the shared expert's partial to the scaled routed partial and all-reduces the
+sum over the ranks itself (kernels/experimental/moe_tp_decode/all_reduce.py),
+its barrier round issued at entry so the expert weight stream hides it.
+
 Numerics: as the unquantized gmm_v2 path with relu2_no_mul, the up product
 rounds to bf16 before relu^2 and the activation rounds to bf16; unlike it, the
 routing weight scales the activation (rounded to bf16) instead of the down
@@ -34,9 +39,12 @@ import functools
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+
+from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce
 
 ROW_BUCKETS = (16, 32, 64)
 # Weight ring depth: two slots are being read (one expert's up product, the
@@ -49,14 +57,13 @@ _N_CHUNK = 384
 _UNROLL = 8
 
 
-def _kernel(
+def _routed_experts(
     ids_smem,
     x_ref,
     ids_ref,
     w_ref,
     up_hbm,
     down_hbm,
-    out_ref,
     up_buf,
     down_buf,
     acc_ref,
@@ -66,6 +73,7 @@ def _kernel(
     *,
     num_buffers,
 ):
+    """acc_ref = this rank's f32 partial of the routed experts."""
     m, h = x_ref.shape
     experts = up_hbm.shape[0]
     picks = ids_smem.shape[0]
@@ -157,7 +165,74 @@ def _kernel(
     _, last_down = copies(count - 1)
     last_down.wait()
     down(count - 1, act)
+
+
+def _kernel(
+    ids_smem, x_ref, ids_ref, w_ref, up_hbm, down_hbm, out_ref, *scratch, num_buffers
+):
+    _routed_experts(
+        ids_smem,
+        x_ref,
+        ids_ref,
+        w_ref,
+        up_hbm,
+        down_hbm,
+        *scratch,
+        num_buffers=num_buffers,
+    )
+    acc_ref = scratch[2]
     out_ref[...] = acc_ref[...].astype(out_ref.dtype)
+
+
+def _kernel_all_reduce(
+    ids_smem,
+    rank_smem,
+    x_ref,
+    ids_ref,
+    w_ref,
+    shared_ref,
+    up_hbm,
+    down_hbm,
+    out_ref,
+    up_buf,
+    down_buf,
+    acc_ref,
+    hit_ref,
+    active_ref,
+    sem,
+    *ar_scratch,
+    num_buffers,
+    spec,
+    scale,
+):
+    # The barrier round of the all-reduce runs beside the expert stream.
+    all_reduce.prologue(spec)
+    _routed_experts(
+        ids_smem,
+        x_ref,
+        ids_ref,
+        w_ref,
+        up_hbm,
+        down_hbm,
+        up_buf,
+        down_buf,
+        acc_ref,
+        hit_ref,
+        active_ref,
+        sem,
+        num_buffers=num_buffers,
+    )
+    m, h = x_ref.shape
+    f32 = jnp.float32
+    # bf16(shared + bf16(scale * bf16(routed))): the roundings of the MoE
+    # runner's combine of the routed and shared outputs.
+    routed = acc_ref[...].astype(jnp.bfloat16).astype(f32)
+    scaled = (routed * scale).astype(jnp.bfloat16).astype(f32)
+    partial = (shared_ref[...].astype(f32) + scaled).astype(jnp.bfloat16)
+    if spec.h > h:
+        pad = jnp.zeros((m, spec.h - h), jnp.bfloat16)
+        partial = jnp.concatenate([partial, pad], axis=1)
+    all_reduce.epilogue(spec, rank_smem[0], jnp.int32(m), partial, out_ref, ar_scratch)
 
 
 def _tiled_bytes(rows, cols, itemsize, info):
@@ -187,6 +262,54 @@ def can_use_tp_decode_moe(x, up, down, topk_weights, topk_ids) -> bool:
     )
 
 
+def can_use_tp_decode_moe_all_reduce(
+    x, up, down, topk_weights, topk_ids, shared, *, n_ranks, width, scale
+) -> bool:
+    """Trace-time admission of `tp_decode_moe_all_reduce`."""
+    info = pltpu.get_tpu_info()
+    return (
+        can_use_tp_decode_moe(x, up, down, topk_weights, topk_ids)
+        and shared.shape == x.shape
+        and shared.dtype == x.dtype
+        and width >= x.shape[1]
+        and all_reduce.supported(n_ranks, x.shape[0], width, info)
+        and _exact_in_bf16(scale)
+    )
+
+
+def _exact_in_bf16(value: float) -> bool:
+    # numpy, not jnp: this runs at trace time, where jnp would give a tracer.
+    return float(np.asarray(value, dtype=jnp.bfloat16)) == float(value)
+
+
+def _experts_call(m, h, w, experts, k, num_buffers, info):
+    """(scratch shapes, VMEM bytes) of the routed-expert part of a call."""
+    if num_buffers < 2:
+        raise ValueError(
+            f"num_buffers must be >= 2 (two slots are read at once), got {num_buffers}"
+        )
+    slot = _tiled_bytes(h, w, 2, info) + _tiled_bytes(w, h, 2, info)
+    need = (
+        num_buffers * slot
+        + _tiled_bytes(m, h, 2, info)  # x
+        + _tiled_bytes(m, h, 4, info)  # acc
+        + 2 * _tiled_bytes(m, k, 4, info)
+    )
+    scratch = [
+        pltpu.VMEM((num_buffers, h, w), jnp.bfloat16),
+        pltpu.VMEM((num_buffers, w, h), jnp.bfloat16),
+        pltpu.VMEM((m, h), jnp.float32),
+        pltpu.SMEM((experts,), jnp.int32),
+        pltpu.SMEM((experts,), jnp.int32),
+        pltpu.SemaphoreType.DMA((num_buffers, 2)),
+    ]
+    return scratch, need
+
+
+def _vmem_limit(need, info):
+    return min(int(need * 1.25) + (4 << 20), info.vmem_capacity_bytes)
+
+
 @functools.partial(jax.jit, static_argnames=("num_buffers",))
 def tp_decode_moe(x, up, down, topk_weights, topk_ids, *, num_buffers=NUM_BUFFERS):
     """This rank's partial of the routed experts, bf16 [T, H].
@@ -202,20 +325,13 @@ def tp_decode_moe(x, up, down, topk_weights, topk_ids, *, num_buffers=NUM_BUFFER
     Returns:
       sum over (t, k) of w[t, k] * relu(x[t] @ up[e])^2 @ down[e], e = ids[t, k].
     """
-    if num_buffers < 2:
-        raise ValueError(
-            f"num_buffers must be >= 2 (two slots are read at once), got {num_buffers}"
-        )
     m, h = x.shape
     experts, _, w = up.shape
     info = pltpu.get_tpu_info()
-    slot = _tiled_bytes(h, w, 2, info) + _tiled_bytes(w, h, 2, info)
-    need = (
-        num_buffers * slot
-        + 2 * _tiled_bytes(m, h, 2, info)  # x, out
-        + _tiled_bytes(m, h, 4, info)  # acc
-        + 2 * _tiled_bytes(m, topk_ids.shape[1], 4, info)
+    scratch, need = _experts_call(
+        m, h, w, experts, topk_ids.shape[1], num_buffers, info
     )
+    need += _tiled_bytes(m, h, 2, info)  # out
     topk_weights = topk_weights.astype(jnp.bfloat16)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
@@ -226,17 +342,81 @@ def tp_decode_moe(x, up, down, topk_weights, topk_ids, *, num_buffers=NUM_BUFFER
             num_scalar_prefetch=1,
             in_specs=[vmem, vmem, vmem, hbm, hbm],
             out_specs=vmem,
-            scratch_shapes=[
-                pltpu.VMEM((num_buffers, h, w), up.dtype),
-                pltpu.VMEM((num_buffers, w, h), down.dtype),
-                pltpu.VMEM((m, h), jnp.float32),
-                pltpu.SMEM((experts,), jnp.int32),
-                pltpu.SMEM((experts,), jnp.int32),
-                pltpu.SemaphoreType.DMA((num_buffers, 2)),
-            ],
+            scratch_shapes=scratch,
         ),
-        compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=min(int(need * 1.25) + (4 << 20), info.vmem_capacity_bytes)
-        ),
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=_vmem_limit(need, info)),
         name=f"tp_decode_moe-e_{experts}-m_{m}-h_{h}-w_{w}-nb_{num_buffers}",
     )(topk_ids.reshape(-1), x, topk_ids, topk_weights, up, down)
+
+
+@functools.partial(
+    jax.jit, static_argnames=("n_ranks", "width", "scale", "num_buffers")
+)
+def tp_decode_moe_all_reduce(
+    x,
+    up,
+    down,
+    topk_weights,
+    topk_ids,
+    shared,
+    rank,
+    *,
+    n_ranks,
+    width,
+    scale,
+    num_buffers=NUM_BUFFERS,
+):
+    """The MoE layer's output at decode, all-reduced in the kernel, bf16 [T, width].
+
+    Per rank, bf16(shared + bf16(scale * bf16(routed))), routed this rank's
+    `tp_decode_moe` partial, is zero-padded to `width` and summed over the
+    ranks by `all_reduce.epilogue`; the barrier round (`all_reduce.prologue`)
+    runs at entry, beside the expert weight stream. Call under shard_map over
+    the 1-D mesh of `n_ranks` ranks; `rank` ([1, 1] int32) is this device's
+    mesh index, `shared` this rank's [T, H] partial of the shared expert, and
+    columns >= H of the result are zero.
+    """
+    m, h = x.shape
+    experts, _, w = up.shape
+    info = pltpu.get_tpu_info()
+    spec = all_reduce.make_spec(n_ranks, m, width)
+    scratch, need = _experts_call(
+        m, h, w, experts, topk_ids.shape[1], num_buffers, info
+    )
+    need += (
+        _tiled_bytes(m, h, 2, info)  # shared
+        + _tiled_bytes(m, width, 2, info)  # out
+        + all_reduce.vmem_bytes(spec, info)
+    )
+    topk_weights = topk_weights.astype(jnp.bfloat16)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    return pl.pallas_call(
+        functools.partial(
+            _kernel_all_reduce, num_buffers=num_buffers, spec=spec, scale=float(scale)
+        ),
+        out_shape=jax.ShapeDtypeStruct((m, width), x.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            in_specs=[vmem, vmem, vmem, vmem, hbm, hbm],
+            out_specs=vmem,
+            scratch_shapes=[*scratch, *all_reduce.scratch_shapes(spec)],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=_vmem_limit(need, info),
+            collective_id=all_reduce.COLLECTIVE_ID,
+        ),
+        name=(
+            f"tp_decode_moe_all_reduce-e_{experts}-m_{m}-h_{h}-w_{w}"
+            f"-nb_{num_buffers}-n_{n_ranks}"
+        ),
+    )(
+        topk_ids.reshape(-1),
+        rank.reshape(-1).astype(jnp.int32),
+        x,
+        topk_ids,
+        topk_weights,
+        shared,
+        up,
+        down,
+    )

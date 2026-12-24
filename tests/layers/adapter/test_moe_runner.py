@@ -29,7 +29,10 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
 from vllm_torchtpu.layers.adapter import moe_tp_decode
-from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
+from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
+    RUNNER_FORWARD_ATTR,
+    VllmMoERunner,
+)
 from vllm_torchtpu.layers.adapter.fused_moe_ep import FUSED_MOE_EP_OP_ATTR
 from vllm_torchtpu.layers.adapter.routing_moe import ROUTING_MOE_OP_ATTR
 
@@ -125,6 +128,23 @@ def test_direct_forward_entry():
 
     runner._shared_experts = SimpleNamespace()
     assert runner._select_forward() is moe_runner_mod._moe_forward_shared
+
+
+def test_a_model_forward_serves_the_runner():
+    """A forward set on the runner replaces the stock one, all arguments
+    passed through."""
+    runner = VllmMoERunner.__new__(VllmMoERunner)
+    torch.nn.Module.__init__(runner)
+    calls = []
+
+    def model_forward(runner_arg, *args, **kwargs):
+        calls.append((runner_arg, args, kwargs))
+        return "out"
+
+    setattr(runner, RUNNER_FORWARD_ATTR, model_forward)
+
+    assert runner(1, router_logits=2) == "out"
+    assert calls == [(runner, (1,), {"router_logits": 2})]
 
 
 @pytest.mark.parametrize(

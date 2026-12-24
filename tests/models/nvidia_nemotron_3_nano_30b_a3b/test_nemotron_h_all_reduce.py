@@ -79,7 +79,7 @@ def _setup(monkeypatch, peers, *, max_num_seqs=MAX_SEQS, mesh_index=3):
         model_config=SimpleNamespace(hf_config=SimpleNamespace(hidden_size=HIDDEN)),
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
     )
-    ranks = impl.setup(None, config, torch.device("cpu"))
+    ranks = impl.setup(torch.nn.Module(), config, torch.device("cpu"))
     return impl, ranks
 
 
@@ -114,6 +114,19 @@ def test_fewer_seqs_than_a_row_tile_declines(monkeypatch):
     impl, ranks = _setup(monkeypatch, _selftest_peers, max_num_seqs=8)
 
     assert ranks is None
+
+
+def test_setup_arms_the_moe_layers(monkeypatch):
+    armed = []
+    monkeypatch.setattr(
+        all_reduce.decode_experts,
+        "arm_layer_all_reduce",
+        lambda model, impl: armed.append((model, impl)),
+    )
+    impl, _ = _setup(monkeypatch, _selftest_peers)
+
+    assert len(armed) == 1 and armed[0][1] is impl
+    assert (impl.mesh, impl.n) == ("mesh", WORLD)
 
 
 @pytest.mark.parametrize("rows", [32, 8192])

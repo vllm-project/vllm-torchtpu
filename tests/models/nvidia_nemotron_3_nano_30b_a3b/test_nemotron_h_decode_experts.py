@@ -19,6 +19,7 @@ and splits run on it. The TPU test runs the copy's routed path on one device
 for every slice and checks the partials add up to the EP layer's output.
 """
 
+import functools
 from types import SimpleNamespace
 
 import jax
@@ -26,10 +27,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.fused_moe_gmm import fused_moe_func
 from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import (
+    all_reduce,
     decode_experts,
     moe,
 )
@@ -44,6 +48,7 @@ STATIC = {
     "use_sparse_core": True,
     "onehot_moe_permute_threshold": 511,
     "topk_weights_float32": False,
+    "decode_in_layer_op": False,
 }
 # EP rank at each mesh index on a tpu7x host (ep_mesh.ep_rank_order).
 TPU7X_ORDER = (0, 1, 4, 5, 6, 7, 2, 3)
@@ -226,8 +231,180 @@ def test_the_row_count_picks_the_weights(monkeypatch, rows, takes_copy):
         assert calls == [("tp", tp_w1, tp_w2)]
     else:
         kind, w1, w2, experts_start, kwargs = calls[0]
-        assert kind == "ep" and kwargs == {"use_ep": True, **STATIC}
+        ep_static = {k: v for k, v in STATIC.items() if k != "decode_in_layer_op"}
+        assert kind == "ep" and kwargs == {"use_ep": True, **ep_static}
         assert w1 is ep_w1 and w2 is ep_w2 and experts_start is start
+
+
+def test_rows_the_layer_op_computes_are_left_out_of_the_ep_op(monkeypatch):
+    calls = []
+    monkeypatch.setattr(decode_experts, "tp_decode_moe", lambda *a: calls.append(a))
+    monkeypatch.setattr(
+        decode_experts, "can_use_tp_decode_moe", lambda x, *args: x.shape[0] == 32
+    )
+
+    out = decode_experts._moe(
+        jnp.ones((32, 4)),
+        *(None,) * 7,
+        **{**STATIC, "decode_in_layer_op": True},
+    )
+
+    assert calls == [] and not np.asarray(out).any()
+
+
+def _stub_layer_kernels(monkeypatch, calls, buckets=(16, 32, 64)):
+    def can_use(x, *args, **kwargs):
+        return x.shape[0] in buckets
+
+    def fused(x, up, down, w, ids, shared, rank, *, n_ranks, width, scale):
+        calls.append(("fused", n_ranks, width, scale))
+        return jnp.zeros((x.shape[0], width), x.dtype)
+
+    def tp(x, *args):
+        calls.append(("tp",))
+        return jnp.ones_like(x)
+
+    def reduce_rows(x, rank, **kwargs):
+        calls.append(("reduce", kwargs))
+        return x
+
+    monkeypatch.setattr(decode_experts, "can_use_tp_decode_moe", can_use)
+    monkeypatch.setattr(decode_experts, "can_use_tp_decode_moe_all_reduce", can_use)
+    monkeypatch.setattr(decode_experts, "tp_decode_moe_all_reduce", fused)
+    monkeypatch.setattr(decode_experts, "tp_decode_moe", tp)
+    monkeypatch.setattr(all_reduce, "reduce_rows", reduce_rows)
+
+
+@pytest.mark.parametrize(
+    ("rows", "path"), [(16, "fused"), (32, "fused"), (64, "tp"), (128, "ep")]
+)
+def test_the_layer_body_runs_the_all_reduce_in_the_kernel_at_decode_rows(
+    monkeypatch, rows, path
+):
+    """Steps whose all-reduce is the two-shot kernel (16 and 32 rows at
+    max_num_seqs 32) run the fused kernel; other steps combine the routed
+    partial (the copy's at 64 rows, the EP op's above) with the shared one
+    as the runner does, then all-reduce."""
+    calls = []
+    _stub_layer_kernels(monkeypatch, calls)
+    hidden = 2688
+    x = jnp.zeros((rows, hidden), jnp.bfloat16)
+    shared = jnp.full((rows, hidden), 0.5, jnp.bfloat16)
+    routed = jnp.full((rows, hidden), 2.0, jnp.bfloat16)
+
+    out = decode_experts._layer_body(
+        x, None, None, None, None, shared, routed, None,
+        axis="ep", n=WORLD, max_rows=32, tile=16, scale=2.5,
+    )  # fmt: skip
+
+    assert out.shape == (rows, hidden)
+    kernels = [c[0] for c in calls if c[0] != "reduce"]
+    if path == "fused":
+        assert calls == [("fused", WORLD, 3072, 2.5)]
+        return
+    assert kernels == (["tp"] if path == "tp" else [])
+    routed_value = 1.0 if path == "tp" else 2.0
+    np.testing.assert_array_equal(np.asarray(out, np.float32), 0.5 + 2.5 * routed_value)
+    assert calls[-1] == (
+        "reduce",
+        {"axis": "ep", "n": WORLD, "hidden": hidden, "max_rows": 32, "tile": 16},
+    )
+
+
+class _Runner:
+    """What `arm_layer_all_reduce` reads of a VllmMoERunner."""
+
+    def __init__(self, **overrides):
+        layer = SimpleNamespace(**{decode_experts.OP_ATTR: "op"})
+        setattr(layer, decode_experts._STATICS_ATTR, dict(STATIC_ARGS))
+        self.routed_experts = layer
+        self.gate = None
+        self.shared_experts = object()
+        self.shared_expert_gate = None
+        self.routed_input_transform = None
+        self.routed_output_transform = None
+        self.routed_scaling_factor = 2.5
+        self.moe_config = SimpleNamespace(
+            hidden_dim=2688, is_sequence_parallel=False, skip_final_all_reduce=False
+        )
+        for name, value in overrides.items():
+            setattr(self, name, value)
+
+
+STATIC_ARGS = {"topk": 6, "activation": "relu2_no_mul", "topk_weights_float32": False}
+
+
+def _arm(monkeypatch, runners):
+    from vllm_torchtpu.layers.adapter.custom_ops import moe_runner
+
+    built = []
+    monkeypatch.setattr(moe_runner, "VllmMoERunner", _Runner)
+    monkeypatch.setattr(
+        decode_experts, "_get_op", lambda **kw: built.append(("ep", kw)) or "ep_op"
+    )
+    monkeypatch.setattr(
+        decode_experts,
+        "_layer_op",
+        lambda *args: built.append(("layer", args)) or "layer_op",
+    )
+    ar = SimpleNamespace(mesh="mesh", n=WORLD, max_rows=32, tile=16, hidden=2688)
+    ar.rank = "rank"
+    model = torch.nn.Module()
+    model.modules = lambda: iter([model, *runners])
+    return decode_experts.arm_layer_all_reduce(model, ar), built
+
+
+def test_arming_serves_layers_with_the_copy_through_the_layer_forward(monkeypatch):
+    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
+        RUNNER_FORWARD_ATTR,
+    )
+
+    runner, plain = _Runner(), _Runner()
+    delattr(plain.routed_experts, decode_experts.OP_ATTR)
+
+    armed, built = _arm(monkeypatch, [runner, plain])
+
+    assert armed == 1
+    forward = getattr(runner, RUNNER_FORWARD_ATTR)
+    assert isinstance(forward, decode_experts.LayerForward)
+    assert (forward.layer_op, forward.ep_op, forward.rank) == (
+        "layer_op",
+        "ep_op",
+        "rank",
+    )
+    assert built == [
+        ("ep", {**STATIC_ARGS, "decode_in_layer_op": True}),
+        ("layer", ("mesh", WORLD, 32, 16, 2.5)),
+    ]
+    assert not hasattr(plain, RUNNER_FORWARD_ATTR)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"gate": object()}, "holds the gate"),
+        ({"shared_experts": None}, "shared expert"),
+        ({"shared_expert_gate": object()}, "shared expert"),
+        ({"routed_output_transform": object()}, "transform"),
+        (
+            {
+                "moe_config": SimpleNamespace(
+                    hidden_dim=2816,
+                    is_sequence_parallel=False,
+                    skip_final_all_reduce=False,
+                )
+            },
+            "hidden dim",
+        ),
+    ],
+)
+def test_runners_the_layer_forward_does_not_match_stay_stock(
+    monkeypatch, overrides, reason
+):
+    runner = _Runner(**overrides)
+
+    assert reason in decode_experts._layer_forward_refusal(runner, 2688)
+    assert _arm(monkeypatch, [runner])[0] == 0
 
 
 def test_a_layer_without_the_copy_keeps_the_stock_forward(monkeypatch):
@@ -367,3 +544,72 @@ def test_the_copy_matches_the_ep_layer_at_decode_rows(monkeypatch, tokens):
     assert cos > 0.9999, cos
     max_err = np.max(np.abs(ep - tp))
     assert max_err < 1e-2 * np.max(np.abs(ep)), max_err
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens", [16, 32])
+def test_the_layer_kernel_equals_the_unfused_layer_bit_for_bit(tokens):
+    """On the 8-device mesh at Nemotron-3-Nano's shapes: the fused kernel's
+    output is bit-identical to the incumbent's ops, tp_decode_moe, the
+    runner's combine (the product rounded to bf16 as the served program
+    rounds it) and the two-shot all-reduce."""
+    if len(jax.devices()) < WORLD:
+        pytest.skip(f"needs {WORLD} devices, has {len(jax.devices())}")
+    hidden, experts, w, topk, scale = 2688, 128, 256, 6, 2.5
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:WORLD]), ("ep",))
+    sharded = NamedSharding(mesh, P("ep"))
+    keys = jax.random.split(jax.random.key(7), 6)
+
+    @functools.partial(jax.jit, out_shardings=(sharded,) * 7)
+    def make():
+        def normal(k, shape, std):
+            return (jax.random.normal(k, shape, jnp.float32) * std).astype(jnp.bfloat16)
+
+        x = jnp.tile(normal(keys[0], (tokens, hidden), 1.0), (WORLD, 1))
+        up = normal(keys[1], (WORLD * experts, hidden, w), 1 / 50)
+        down = normal(keys[2], (WORLD * experts, w, hidden), 1 / 30)
+        shared = normal(keys[3], (WORLD * tokens, hidden), 0.1)
+        ids = jax.vmap(lambda k: jax.random.permutation(k, experts)[:topk])(
+            jax.random.split(keys[4], tokens)
+        ).astype(jnp.int32)
+        weights = jax.random.uniform(keys[5], (tokens, topk)).astype(jnp.bfloat16)
+        rank = jnp.arange(WORLD, dtype=jnp.int32)[:, None]
+        return (
+            x,
+            up,
+            down,
+            jnp.tile(weights, (WORLD, 1)),
+            jnp.tile(ids, (WORLD, 1)),
+            shared,
+            rank,
+        )
+
+    args = make()
+    statics = {"axis": "ep", "n": WORLD, "max_rows": 32, "tile": 16}
+
+    def fused(x, up, down, weights, ids, shared, rank):
+        return decode_experts._layer_body(
+            x, up, down, weights, ids, shared, jnp.zeros_like(x), rank,
+            scale=scale, **statics,
+        )  # fmt: skip
+
+    def unfused(x, up, down, weights, ids, shared, rank):
+        routed = tp_decode_moe_kernel.tp_decode_moe(x, up, down, weights, ids)
+        y = decode_experts.combine(shared, routed, scale)
+        return all_reduce.reduce_rows(y, rank, hidden=hidden, **statics)
+
+    def run(body):
+        f = jax.shard_map(
+            body, mesh=mesh, in_specs=(P("ep"),) * 7, out_specs=P("ep"),
+            check_vma=False,
+        )  # fmt: skip
+        return np.asarray(jax.jit(f)(*args).astype(jnp.float32))
+
+    got, want = run(fused), run(unfused)
+
+    assert got.shape == (WORLD * tokens, hidden)
+    assert np.abs(want).max() > 0
+    np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
+    # Every rank holds the same sum.
+    per_rank = got.reshape(WORLD, tokens, hidden)
+    assert all(np.array_equal(per_rank[0], r) for r in per_rank)

@@ -47,6 +47,11 @@ from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
 _upstream_fused_output_is_reduced = MoERunner._fused_output_is_reduced.fget
 assert _upstream_fused_output_is_reduced is not None
 
+# A model may serve a runner's forward itself: a callable
+# (runner, *forward args) set on the runner after load, outside any trace. It
+# returns what the stock forward returns, its all-reduce included.
+RUNNER_FORWARD_ATTR = "_tpu_runner_forward"
+
 # Canary for VllmMoERunner.forward's positional/keyword indexing: args[3] is
 # shared_experts_input and the static fast path drops input_ids (stock FP8
 # ignores it and _admit declines hash-routed layers).
@@ -195,6 +200,9 @@ class VllmMoERunner(MoERunner):
         )
 
     def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+        model_forward = getattr(self, RUNNER_FORWARD_ATTR, None)
+        if model_forward is not None:
+            return model_forward(self, *args, **kwargs)
         if not getattr(self, RUNNER_ARMED_ATTR, False):
             return super().forward(*args, **kwargs)
         hidden_states = args[0] if args else kwargs["hidden_states"]
