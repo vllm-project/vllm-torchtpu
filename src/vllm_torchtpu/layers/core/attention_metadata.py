@@ -405,6 +405,17 @@ def _noop_release() -> None:
     pass
 
 
+def _recycle_h2d_source(runner: Any, host: torch.Tensor) -> None:
+    """Return an unused registered buffer directly to the runner's free list."""
+    if id(host) in runner._registered_h2d_sources:
+        key = (host.numel(), host.dtype)
+        free = runner._free_h2d_sources.pop(key, None)
+        if free is None:
+            free = []
+        free.append(host)
+        runner._free_h2d_sources[key] = free
+
+
 def stage_h2d_upload(runner: Any, host: torch.Tensor) -> torch.Tensor:
     """`host.to(runner.device, non_blocking=True)`, keeping `host` alive until
     the runner's next input-staging fence has been synchronized.
@@ -818,8 +829,6 @@ def stage_block_table_uploads(
             offset += num_reqs_padded * target_num_blocks
     # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
 
-    staged_dev = stage_h2d_upload(runner, flat)
-
     # One compiled program splits the staged tensor into per-group tables
     # and derives every unified-pool mamba group's state/checkpoint indices
     # (replaces one micro-program per group per step).
@@ -848,6 +857,27 @@ def stage_block_table_uploads(
                 )
                 mamba_entry_indices.append(i)
 
+    # Pure-attention real steps: block tables are read-only on device and
+    # rarely change between steady decode steps (once per block_size tokens),
+    # so reuse the cached per-group device tables to skip both the H2D copy
+    # and the `_staged_walk_products_compiled` dispatch. Dummy/warmup runs
+    # (`position_ids_override is not None`) bypass the cache so precompile
+    # always exercises the device program.
+    can_cache_tables = not mamba_geom and ctx.position_ids_override is None
+    gids_key = tuple(gid for gid, _, _ in entries)
+    table_cache_key: tuple[tuple[tuple[int, int, int], ...], bytes] | None = None
+    if can_cache_tables:
+        table_cache_key = (tuple(table_geom), flat.numpy().tobytes())
+        cache = getattr(runner, "_staged_block_table_cache", None)
+        if isinstance(cache, dict):
+            cached = cache.get(gids_key)
+            if cached is not None and cached[0] == table_cache_key:
+                _recycle_h2d_source(runner, flat)
+                ctx.staged_block_tables = cached[1]
+                return
+
+    staged_dev = stage_h2d_upload(runner, flat)
+
     if len(entries) == 1 and not mamba_geom:
         # Exactly one group with no mamba derivation: the flat upload is
         # already the complete table view; avoid launching an unnecessary
@@ -855,6 +885,14 @@ def stage_block_table_uploads(
         gid, _, target_num_blocks = entries[0]
         length = num_reqs_padded * target_num_blocks
         ctx.staged_block_tables = {gid: staged_dev[:length]}
+        if can_cache_tables and table_cache_key is not None:
+            cache = getattr(runner, "_staged_block_table_cache", None)
+            if not isinstance(cache, dict):
+                cache = {}
+                runner._staged_block_table_cache = cache
+            if len(cache) >= 16:
+                cache.clear()
+            cache[gids_key] = (table_cache_key, ctx.staged_block_tables)
         return
 
     walk = (
@@ -876,6 +914,14 @@ def stage_block_table_uploads(
     ctx.staged_block_tables = {
         gid: products[i] for i, (gid, _, _) in enumerate(entries)
     }
+    if can_cache_tables and table_cache_key is not None:
+        cache = getattr(runner, "_staged_block_table_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            runner._staged_block_table_cache = cache
+        if len(cache) >= 16:
+            cache.clear()
+        cache[gids_key] = (table_cache_key, ctx.staged_block_tables)
     if n_mamba:
         states = products[n_tables : n_tables + n_mamba]
         rest = products[n_tables + n_mamba :]

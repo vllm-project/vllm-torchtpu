@@ -1119,18 +1119,35 @@ class TpuPlatform(Platform):
     def get_compile_backend(cls) -> str:
         return "vllm_torchtpu.compilation.tpu_compiler.TpuCompilerAdaptor"
 
+    _dp_num_tokens_tpu_cache: dict[
+        tuple[torch.dtype, tuple[int, ...], bytes], torch.Tensor
+    ] = {}
+    _DP_NUM_TOKENS_CACHE_MAX_SIZE = 64
+
     @classmethod
     def set_additional_forward_context(cls, *args, **kwargs) -> dict:
         """Move DP metadata onto the TPU for DP+EP.
 
         vLLM builds ``num_tokens_across_dp_cpu`` on CPU, but TPU compiled
-        forwards require tensor arguments to be on device.
+        forwards require tensor arguments to be on device. Small constant
+        vectors repeat across steady-state target and draft forwards, so cache
+        their TPU copies to avoid repeated synchronous H2D transfers.
         """
         dp_metadata = kwargs.get("dp_metadata")
         if dp_metadata is not None:
             t = dp_metadata.num_tokens_across_dp_cpu
             if t.device.type == "cpu":
-                tpu_t = t.to("tpu")
+                src = t if t.is_contiguous() else t.contiguous()
+                key = (src.dtype, tuple(src.shape), src.numpy().tobytes())
+                tpu_t = cls._dp_num_tokens_tpu_cache.get(key)
+                if tpu_t is None:
+                    if (
+                        len(cls._dp_num_tokens_tpu_cache)
+                        >= cls._DP_NUM_TOKENS_CACHE_MAX_SIZE
+                    ):
+                        cls._dp_num_tokens_tpu_cache.clear()
+                    tpu_t = t.to("tpu")
+                    cls._dp_num_tokens_tpu_cache[key] = tpu_t
                 try:
                     dp_metadata.num_tokens_across_dp_cpu = tpu_t
                 except Exception:
