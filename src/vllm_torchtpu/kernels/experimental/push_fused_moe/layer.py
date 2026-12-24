@@ -65,6 +65,7 @@ from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
     build_pair_rows,
     build_pair_tables,
     build_push_tables,
+    pair_rows_real,
     pair_tables_apply,
     wide_pair_tables_apply,
 )
@@ -1054,10 +1055,9 @@ def fused_ep_moe_push(
                 scale_bits = jnp.repeat(cast(jax.Array, scale_in), topk)
             if onehot_scale_slab and T * topk <= ONEHOT_SCALE_SLAB_MAX_PAIRS:
                 if slab_row.size != T * topk:
-                    # The pair rows kernel pads each source's pairs to whole
-                    # tiles; the padding points off the slab.
+                    # The pair rows kernel's padding points past the slab.
                     slab_row, scale_bits = (
-                        a.reshape(ep, -1)[:, : t_local * topk].reshape(-1)
+                        pair_rows_real(a, ep=ep, n=t_local * topk)
                         for a in (slab_row, scale_bits)
                     )
                 scale_slab = _scale_slab_onehot(slab_row, scale_bits, scale_rows)

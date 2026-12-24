@@ -1237,37 +1237,46 @@ def _pair_rows(me, pay, rb, mb, run, outs, *, ep, g, n, topk, slab_end, scale_at
             [run, jnp.zeros((run.shape[0], LANES - run.shape[1]), i32)], 1
         )
     run = _sel(lax.broadcasted_iota(i32, (ep, LANES), 1) < g, run[:ep, :LANES])
+    # Source s's entries fill rows [s * ncr, (s + 1) * ncr) of slab_row and
+    # bits: no padding rows between sources, so neither the scatter nor a
+    # relayout moves any.
+    ncr = -(-n // LANES)
     for s in range(ep):
         srow = None
         if s_rows:
             srow = jnp.concatenate(
                 [pay[s, s_lo + r : s_lo + r + 1, :] for r in range(s_rows)], 1
             )
-
-        def slab(i, carry, s=s, srow=srow):
-            w = pay[s, pl.ds(pl.multiple_of(8 * i, 8), 8), :]
+        for i in range(tiles):
+            w = pay[s, 8 * i : 8 * i + 8, :]
             p, real = pair(i)
             loc = (w & 0xFFFF) - first
             mine = (loc >= 0) & (loc < g) & real
             got = _lookup(run[s : s + 1], jnp.where(mine, loc, 0)) + (w >> 16)
-            at = pl.ds(pl.multiple_of(s * nc + 8 * i, 8), 8)
-            own = slab_end + (s * nc + 8 * i + sub) * LANES + lane
-            slab_o[at, :] = jnp.where(mine, got, own)
+            row = s * ncr + 8 * i
+            k = min(8, ncr - 8 * i)  # the tile's rows that hold this source's pairs
+            own = slab_end + (row + sub) * LANES + lane
+            slab_o[pl.ds(row, k), :] = jnp.where(mine, got, own)[:k]
             if s_rows:
                 tok = _div_small(p, topk)
-                bits_o[0][at, :] = jnp.where(real, _lookup(srow, tok), 0)
-            return carry
-
-        lax.fori_loop(0, tiles, slab, 0, unroll=True)
+                bits = jnp.where(real, _lookup(srow, tok), 0)
+                bits_o[0][pl.ds(row, k), :] = bits[:k]
 
 
 def _pair_rows_out_shapes(ep, n, scale_at):
     nc = _pair_rows_tiles(n)
     i32 = jnp.int32
+    slab = jax.ShapeDtypeStruct((ep * -(-n // LANES), LANES), i32)
     return (
         jax.ShapeDtypeStruct((nc, LANES), i32),
         jax.ShapeDtypeStruct((nc, LANES), i32),
-    ) + (jax.ShapeDtypeStruct((ep * nc, LANES), i32),) * (1 + (scale_at is not None))
+    ) + (slab,) * (1 + (scale_at is not None))
+
+
+def pair_rows_real(x, *, ep, n):
+    """The ep * n entries of build_pair_rows' slab_row (or bits) that carry
+    a pair, source by source."""
+    return x.reshape(ep, -1)[:, :n].reshape(-1)
 
 
 def _unpack_pair_rows(outs, t_local, topk):
@@ -1319,9 +1328,10 @@ def build_pair_rows(
     [ep, g]). Same integers, except where a pair computes on another shard:
     there slab_row points past the scale slab at an element of its own
     (act_scale_slab_rows(shard_stride) * 128 + its index), not at the plan's
-    off-shard row. slab_row is one row of LANES * k entries per source (k =
-    its pair rows, in whole tiles); the entries past a source's t_local *
-    topk pairs point past the slab the same way. With
+    off-shard row. slab_row holds LANES * ceil(t_local * topk / LANES)
+    entries per source, source after source (pair_rows_real takes the real
+    ones out); the entries past a source's t_local * topk pairs point past
+    the slab the same way. With
     `scale_at` (the payload's row-scale offset) it also returns each of those
     entries' row-scale bits (0 past the pairs): the operand pair of the scale
     slab's scatter, in place of the row scales repeated per pair."""
