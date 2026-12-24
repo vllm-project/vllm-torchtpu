@@ -93,6 +93,9 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     quantize_native_fp4_kmajor,
 )
 from vllm_torchtpu.layers.adapter.linear_common import (
+    BUCKET_PREQUANT_ATTR as _BUCKET_PREQUANT_ATTR,
+)
+from vllm_torchtpu.layers.adapter.linear_common import (
     DCP_ROWS_ATTR,
     FP8_PALLAS_HBM_PIN_ATTR,
     FP8_PALLAS_N_ATTR,
@@ -2165,7 +2168,9 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
             # Stored [n_out, n_in] for a raw consumer; `quantized_matmul`
             # takes the canonical (k, n), so flip the view for the contraction.
             weight = weight.transpose(0, 1)
-        slot = getattr(layer, _PREQUANT_ATTR, None)
+        slot = getattr(layer, _PREQUANT_ATTR, None) or getattr(
+            layer, _BUCKET_PREQUANT_ATTR, None
+        )
         prequant = None if slot is None else slot.value
         if prequant is not None:
             # TPU_FUSED_ADD_RMSNORM_QUANT: the norm that produced `x` also

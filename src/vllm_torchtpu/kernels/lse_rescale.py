@@ -257,6 +257,12 @@ def quantize_head_major_pieces(
         _pieces_quantize_kernel, pieces=pieces, rows=rows, block=block, q_max=q_max
     )
     tokens = pieces * rows
+    # The double-buffered piece and output blocks, and as much again for the
+    # kernel's f32 temporaries; never below the default scoped VMEM.
+    blocks = 2 * block * heads * dim * (parts[0].dtype.itemsize + dtype.itemsize)
+    vmem_limit = max(2 * blocks, 32 * 1024 * 1024)
+    if not interpret:
+        vmem_limit = min(vmem_limit, pltpu.get_tpu_info().vmem_capacity_bytes * 3 // 4)
     return pl.pallas_call(
         kernel,
         grid=(tokens // block,),
@@ -276,6 +282,7 @@ def quantize_head_major_pieces(
         compiler_params=pltpu.CompilerParams(
             # The manual double buffer carries state across steps.
             dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=vmem_limit,
         ),
         interpret=interpret,
         name=f"quantize_head_major_p{pieces}_r{rows}_h{heads}_d{dim}",

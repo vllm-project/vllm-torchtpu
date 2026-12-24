@@ -6447,7 +6447,7 @@ class TPUModelRunner(GPUModelRunner):
             prefill_token_split.arm(self.model, self.num_tokens_paddings)
 
         # After the prefill split: a split model keeps o_proj's own quant.
-        if envs.TPU_DCP_MERGE_VSPACE_PREQUANT:
+        if envs.TPU_DCP_MERGE_VSPACE_PREQUANT and envs.TPU_DCP_MERGE_VSPACE_FUSED:
             from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
                 arm_oproj_prequant,
             )

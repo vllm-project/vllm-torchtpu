@@ -488,8 +488,14 @@ def arm_prequant_moe(model: torch.nn.Module) -> int:
             # No MoE op takes the norm's fp8 rows (the generic fused MoE): the
             # norm still emits its shared expert's, as it does for a dense
             # layer's gate_up_proj, and y still feeds the router and experts.
+            # Not under FUSED_MOE_DECODE_KERNEL: its arming, after this one,
+            # takes the shared expert of exactly these layers into its op.
             shared_linear = _shared_expert_linear(runners[0])
-            if shared_linear is not None and _pair(ln_post, shared_linear, True):
+            if (
+                not envs.FUSED_MOE_DECODE_KERNEL
+                and shared_linear is not None
+                and _pair(ln_post, shared_linear, True)
+            ):
                 shared_only += 1
             continue
         elif (

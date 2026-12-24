@@ -66,6 +66,10 @@ FP8_PALLAS_HBM_PIN_ATTR = "_tpu_fp8_pallas_hbm_pin"
 # the norm holds the same slot. The norm's forward puts
 # `(x_q [m, k], x_scale f32 [m, 1])` in it and `apply` takes and clears it.
 PREQUANT_ATTR = "_tpu_prequant_slot"
+# The same kind of slot, filled by a producer that runs on only some buckets
+# (TPU_DCP_MERGE_VSPACE_PREQUANT: o_proj's V-space merge). Kept apart from
+# PREQUANT_ATTR, which other paths read as "every Pallas bucket is paired".
+BUCKET_PREQUANT_ATTR = "_tpu_bucket_prequant_slot"
 
 
 def is_xla_fp8_projection(layer: torch.nn.Module) -> bool:

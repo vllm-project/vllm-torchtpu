@@ -104,6 +104,7 @@ from vllm_torchtpu.layers.adapter.attention import (
 )
 from vllm_torchtpu.layers.adapter.cp_mla_attention import QuantizedMerge
 from vllm_torchtpu.layers.adapter.linear_common import (
+    BUCKET_PREQUANT_ATTR,
     DCP_ROWS_ATTR,
     FP8_PALLAS_HBM_PIN_ATTR,
     FP8_PALLAS_N_ATTR,
@@ -628,8 +629,9 @@ def arm_oproj_prequant(model: torch.nn.Module) -> int:
     (`cp_mla_attention.merge_lse_partials_scatter_heads_vspace` with
     `quant_dtype`), where o_proj is a per-channel fp8 linear the layer runs
     on the merge alone (no output gate, no token split, no group o_proj).
-    o_proj gets a PrequantSlot and the attention layer o_proj's dtype; the
-    merge decides per bucket (`vspace_prequant_applies`). Call on the target
+    o_proj gets a PrequantSlot (BUCKET_PREQUANT_ATTR: its other buckets keep
+    every path they had) and the attention layer o_proj's dtype; the merge
+    decides per bucket (`vspace_prequant_applies`). Call on the target
     model only, after every other arming. Returns the layer count."""
     from vllm_torchtpu.layers.adapter.cp_mla_attention import (
         OPROJ_PREQUANT_DTYPE_ATTR,
@@ -652,6 +654,8 @@ def arm_oproj_prequant(model: torch.nn.Module) -> int:
         scale = getattr(o_proj, "weight_scale", None)
         if (
             getattr(w, "g_proj", None) is not None
+            or getattr(w, "gate_is_fused", False)
+            or getattr(w, "kimi_preprocess", None) is not None
             or getattr(w, "token_split", False)
             or getattr(layer, "W_UV_dcp_qrep", None) is None
             or getattr(layer, "W_O_dcp_qrep", None) is not None
@@ -664,10 +668,11 @@ def arm_oproj_prequant(model: torch.nn.Module) -> int:
             or scale.dim() != 1
             or getattr(o_proj, "bias", None) is not None
             or getattr(o_proj, PREQUANT_ATTR, None) is not None
+            or getattr(o_proj, BUCKET_PREQUANT_ATTR, None) is not None
         ):
             continue
         get_prequantized_matmul_op()
-        setattr(o_proj, PREQUANT_ATTR, PrequantSlot())
+        setattr(o_proj, BUCKET_PREQUANT_ATTR, PrequantSlot())
         setattr(layer, OPROJ_PREQUANT_DTYPE_ATTR, weight.dtype)
         n += 1
     return n
@@ -5059,7 +5064,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             # TPU_DCP_MERGE_VSPACE_PREQUANT: o_proj takes the merge's
             # per-token quant (arm_oproj_prequant armed its slot). It also
             # lifts the padded kernel copy its other buckets read.
-            slot = cast(PrequantSlot, getattr(self.o_proj, PREQUANT_ATTR))
+            slot = cast(PrequantSlot, getattr(self.o_proj, BUCKET_PREQUANT_ATTR))
             slot.value = (attn_out.q, attn_out.scale)
             return _retain_buffers(
                 self.o_proj(attn_out.q)[0],
