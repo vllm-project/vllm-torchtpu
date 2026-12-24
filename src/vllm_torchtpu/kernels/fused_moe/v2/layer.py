@@ -23,6 +23,8 @@ from typing import cast
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     HIDDEN_LANE_BLOCK,
@@ -274,6 +276,13 @@ def _unpack_routing_exchange(exchange, layout, t_local, topk, e_total):
     return pairs, scale_bits, counts
 
 
+# Pair-count crossover for replacing vectorized XLA gathers in _to_slots with
+# the Pallas lookup kernel (avoids XLA gather overhead on large prefill batches).
+_TO_SLOTS_PALLAS_MIN_PAIRS = ROUTING_WINDOW_MIN_PAIRS
+# Rows of 128 lanes (2048 pairs) processed per Pallas grid step in _to_slots.
+_TO_SLOTS_TILE_ROWS = 16
+
+
 def _to_slots(topk_idx, expert_slot, row_base):
     """Selected global ids [rows, K] -> slots under an [experts, R] table.
 
@@ -285,7 +294,7 @@ def _to_slots(topk_idx, expert_slot, row_base):
     experts, replicas = expert_slot.shape
     e = jnp.clip(topk_idx, 0, experts - 1)
     token = row_base + lax.broadcasted_iota(jnp.int32, topk_idx.shape, 0)
-    if topk_idx.size < ROUTING_WINDOW_MIN_PAIRS:
+    if topk_idx.size < _TO_SLOTS_PALLAS_MIN_PAIRS:
         # TODO(Wenqin): Modulo replica selection suits flat all-to-all fabrics
         # (e.g., NVLink), but on TPU it ignores ICI topology and local-rank
         # locality; explore topology-aware replica routing later.
@@ -293,10 +302,7 @@ def _to_slots(topk_idx, expert_slot, row_base):
         flat = e * replicas + replica
         return jnp.take(expert_slot.reshape(-1), flat, axis=0)
 
-    from jax.experimental import pallas as pl
-    from jax.experimental.pallas import tpu as pltpu
-
-    bt = 16
+    bt = _TO_SLOTS_TILE_ROWS
     n_elem = e.size
     tile = bt * HIDDEN_LANE_BLOCK
     n_pad = align_up(n_elem, tile)

@@ -296,15 +296,24 @@ def _read_index_k(
     return read_fp8_records(banks, records, PackedFP8Layout(*layout))
 
 
-def _hbm_coloring_sync_copy_kernel(x_ref: Any, y_ref: Any) -> None:
+def _coloring_sync_copy_kernel(x_ref: Any, y_ref: Any) -> None:
     pltpu.sync_copy(x_ref, y_ref)
 
 
+# NOTE: _color_input_hbm / _color_input_vmem emit XLA V0 `xla_coloring_hint`
+# markers meant only as immediate operands to a downstream consumer (e.g. a
+# matmul) with XLA MSA enabled (the TPU default). They are NOT standalone
+# identity kernels:
+# - Returning a hint directly as a module or tuple root bypasses XLA's
+#   entry-parameter root copy pass (which runs before MSA strips the marker),
+#   leaving an uncopied root buffer.
+# - With MSA disabled, the unstripped sync_copy body is not valid for every
+#   memory-space pair (e.g. VMEM->VMEM local DMA is unsupported on TPU v7x).
 def _color_input_hbm(x: jax.Array) -> jax.Array:
     """Emit an XLA memory coloring hint placing ``x`` in HBM for its consumer."""
     with xla_metadata.set_xla_metadata(xla_coloring_hint=True):
         return pl.pallas_call(
-            _hbm_coloring_sync_copy_kernel,
+            _coloring_sync_copy_kernel,
             out_shape=pltpu.HBM(x.shape, x.dtype),
             in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
@@ -315,7 +324,7 @@ def _color_input_vmem(x: jax.Array) -> jax.Array:
     """Emit an XLA memory coloring hint placing ``x`` in VMEM for its consumer."""
     with xla_metadata.set_xla_metadata(xla_coloring_hint=True):
         return pl.pallas_call(
-            _hbm_coloring_sync_copy_kernel,
+            _coloring_sync_copy_kernel,
             out_shape=pltpu.VMEM(x.shape, x.dtype),
             in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
             out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),

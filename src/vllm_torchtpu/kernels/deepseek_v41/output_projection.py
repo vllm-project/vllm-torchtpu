@@ -11,10 +11,12 @@ Arithmetic and rounding match the two buffered kernels: wo_a quantizes each
 group row of 4096 to FP8 with a BF16 scale; wo_b quantizes each full row of
 8192 with an FP32 scale, whose amax the wo_a epilogues collect.
 
-One kernel step holds at most MAX_TILE tokens in VMEM. Longer inputs
-(prefill) run equal token tiles as grid steps of one kernel, then a shorter
-last tile as a second, static call, each writing its rows of one shared
-output. Every quantization is per row, so tiling does not change any bits.
+One kernel step holds at most MAX_TILE tokens in VMEM on decode (352) and
+PREFILL_MAX_TILE tokens on prefill (512, using a halved 512-column wo_b
+window). Longer inputs run equal token tiles as grid steps of one kernel,
+then a shorter last tile as a second, static call, each writing its rows of
+one shared output. Every quantization is per row, so tiling does not change
+any bits.
 """
 
 import functools
@@ -49,9 +51,10 @@ B_ISSUE = (5, 6, 7)
 WEIGHT_PRIORITY = 1
 # All of v7's VMEM. A 352-token tile fits; 384 exceeds it by 224 KiB.
 VMEM_LIMIT_BYTES = 64 * 1024**2
-# The largest QUANT_ROWS multiple that fits. Every tile re-reads all 75.5 MB
-# of weights, so a 2,048-row prefill chunk takes 6 passes instead of 7 at 320
-# (v7, 40 calls each: 236 -> 222 us).
+# The largest QUANT_ROWS multiple that fits with the 1024-column decode wo_b
+# window (352 rows). Prefill buckets (total >= TWO_TILE_MIN) instead halve the
+# wo_b window to PREFILL_WINDOW=512 so PREFILL_MAX_TILE=512 fits (4 passes for
+# 2,048 rows; 416..512 fit in a single tile).
 MAX_TILE = 352
 # Just past MAX_TILE, two tiles each read the full weights, so the two-kernel
 # chain is faster until the chain's own cost catches up. v7, 50 calls each,
@@ -62,9 +65,11 @@ TWO_TILE_MIN = 416
 # not whole (16, 128) tiles (v7: T = 1, 100, 300 failed to compile).
 STORE_ROWS = 16
 # Prefill tiling: halving the wo_b window (1024 -> 512) cuts weight staging
-# VMEM from 24 to 12 MiB so 512-row tiles fit with full depth-3 rings.
+# VMEM from 24 to 12 MiB so 512-row tiles fit with full depth-3 weight rings.
 PREFILL_MAX_TILE = 512
 PREFILL_WINDOW = 2 * MXU_TILE
+# Mosaic scheduler hints for prefill 512-column windows: spread critical-path
+# nodes and disable LRU free-register assignment to avoid VREG spills.
 _PREFILL_MOSAIC_FLAGS = {
     "XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True,
     "XLA_ENABLE_LRU_FREE_REG_ASSIGNMENT": False,
@@ -171,7 +176,9 @@ def _tile(
         return jnp.where(slot == depth - 1, 0, slot + 1)
 
     def x_copy(g, slot):
-        row_start = pl.multiple_of(in_start + start, QUANT_ROWS) if in_start else start
+        row_start = in_start + start if in_start else start
+        if in_start and not isinstance(row_start, int):
+            row_start = pl.multiple_of(row_start, QUANT_ROWS)
         return pltpu.make_async_copy(
             x.at[pl.ds(row_start, tokens), pl.ds(g * HEADS_PER_GROUP, HEADS_PER_GROUP)],
             xb.at[slot, pl.ds(0, tokens)],
@@ -427,8 +434,8 @@ def _tile(
         project_a(last, last % group_depth, last % 2)
 
     if win == PREFILL_WINDOW:
-        # Single-pair wo_b (WINDOW=512): each window owns 256 cols on each of
-        # the 2 MXUs. Even windows accumulate into accs[mx][0], odd into
+        # Single-pair wo_b (PREFILL_WINDOW=512): each window owns 256 cols on
+        # each of the 2 MXUs. Even windows accumulate into accs[mx][0], odd into
         # accs[mx][1]; window i - 1 pops right after window i's first K-tile
         # pair so its epilogue overlaps window i's remaining K-tiles.
         def pop_single(idx, p, oslot):
@@ -502,6 +509,7 @@ def _tile(
             with jax.named_scope("op_b_window"):
                 wb_copy(i, slot).wait()
 
+                # 1-window pop lag (pop_single runs for i - 1) + 2 output slots.
                 @pl.when(i >= 3)
                 def _():
                     out_copy(i - 3, prev_p).wait()
@@ -691,11 +699,17 @@ def fused_output_projection(
     if not is_supported(x, wa, sa, wb, sb):
         raise ValueError("Fused output projection requires qualified v7 inputs")
     total = x.shape[0] if row_count is None else row_count
-    assert (
-        row_start % QUANT_ROWS == 0
-        and row_start >= 0
-        and row_start + total <= x.shape[0]
-    )
+    if (
+        row_start < 0
+        or row_start % QUANT_ROWS != 0
+        or total <= 0
+        or (MAX_TILE < total < TWO_TILE_MIN)
+        or row_start + total > x.shape[0]
+    ):
+        raise ValueError(
+            f"Unsupported fused output projection slice: row_start={row_start}, "
+            f"row_count={total} for x.shape[0]={x.shape[0]}"
+        )
     groups = x.shape[1] // HEADS_PER_GROUP
     assert len(B_ISSUE) == WINDOW_DEPTH and all(0 <= at < groups for at in B_ISSUE)
     assert groups > GROUP_DEPTH
