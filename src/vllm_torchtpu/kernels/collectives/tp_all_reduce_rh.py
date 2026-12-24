@@ -191,6 +191,20 @@ def _add_norm_epilogue(res_ref, w_ref, y_ref, n_out, r_out, m: int, rb: int,
     lax.fori_loop(0, m // rb, norm_block, 0)
 
 
+# Entry-barrier signal weights of `_call` / `_call_q`: each exceeds the sum of
+# the lighter ones, so a wait for one passes only once that partner signalled.
+_SIB_SIGNAL, _P2_SIGNAL, _P3_SIGNAL = 4, 2, 1
+
+
+def _signal_partners(barrier, sib, p2, p3):
+    """Signal the 3 partners, then wait for the sibling only: the caller waits
+    for p2 (p3) right before its first send to it, so stage 1 runs over d2d
+    while the ICI partners' signals are still in flight."""
+    for d, inc in ((sib, _SIB_SIGNAL), (p2, _P2_SIGNAL), (p3, _P3_SIGNAL)):
+        pl.semaphore_signal(barrier, inc=inc, device_id=(d,), device_id_type=_MESH)
+    pl.semaphore_wait(barrier, _SIB_SIGNAL)
+
+
 @functools.cache
 def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
     w = h // _N
@@ -219,9 +233,7 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
         sc = _Sc()
         sc.enter("rh_barrier")
         barrier = pltpu.get_barrier_semaphore()
-        for d in (sib, p2, p3):
-            pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
-        pl.semaphore_wait(barrier, 3)
+        _signal_partners(barrier, sib, p2, p3)
         sc.enter("rh_s1")
 
         def col(ref, k, p):  # chunk k, column part p of an [m, h] ref
@@ -257,6 +269,8 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
                      + s1_in[j, :, pl.ds(p * wp, wp)].astype(F32)).astype(acc_t)
                 if i < 2:
                     part(s2_src.at[i], p)[...] = v
+                    if i == 0 and p == 0:
+                        pl.semaphore_wait(barrier, _P2_SIGNAL)
                     sends.append(remote(part(s2_src.at[i], p),
                                         part(s2_in.at[lax.rem(k, 2)], p),
                                         s2_send.at[i, p], s2_recv.at[lax.rem(k, 2), p], p2))
@@ -272,6 +286,8 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float):
                      + s2_in[s, :, pl.ds(p * wp, wp)].astype(F32)).astype(acc_t)
                 if idx == 0:
                     part(s3_src, p)[...] = v
+                    if p == 0:
+                        pl.semaphore_wait(barrier, _P3_SIGNAL)
                     sends.append(remote(part(s3_src, p), part(s3_in, p), s3_send.at[p],
                                         s3_recv.at[p], p3))
                 else:
@@ -446,9 +462,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
         sc = _Sc()
         sc.enter("rh_barrier")
         barrier = pltpu.get_barrier_semaphore()
-        for d in (sib, p2, p3):
-            pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
-        pl.semaphore_wait(barrier, 3)
+        _signal_partners(barrier, sib, p2, p3)
         sc.enter("rh_s1")
 
         def col(ref, k, p):
@@ -490,6 +504,8 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
                 if i < 2:
                     put_q(v, s2_src_q.at[i], s2_src_s.at[i], p)
                     s = lax.rem(k, 2)
+                    if i == 0 and p == 0:
+                        pl.semaphore_wait(barrier, _P2_SIGNAL)
                     sends.append(remote(part(s2_src_q.at[i], p), part(s2_in_q.at[s], p),
                                         s2_send.at[i, 0, p], s2_recv.at[s, 0, p], p2))
                     sends.append(remote(part(s2_src_s.at[i], p), part(s2_in_s.at[s], p),
@@ -506,6 +522,8 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool):
                      + get_q(s2_in_q.at[s], s2_in_s.at[s], p))
                 if idx == 0:
                     put_q(v, s3_src_q, s3_src_s, p)
+                    if p == 0:
+                        pl.semaphore_wait(barrier, _P3_SIGNAL)
                     sends.append(remote(part(s3_src_q, p), part(s3_in_q, p),
                                         s3_send.at[0, p], s3_recv.at[0, p], p3))
                     sends.append(remote(part(s3_src_s, p), part(s3_in_s, p),
