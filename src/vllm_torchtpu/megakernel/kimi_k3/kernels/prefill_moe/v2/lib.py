@@ -37,13 +37,15 @@ def mid_rows(n):
     per expert (a remainder visit pads at most 127 rows) + 256 rows where the padding visits (and the not-yet-existing visit before the first) park their junk."""
     return -(-(n + NE * 127 + 256) // 64) * 64
 BOUND_CLASSES = (128,)      # row classes whose route combine runs only for the visit's real routes (one pl.when per slot's route group): most visits of the small windows have far fewer real rows than the 128-row class, and the combine's cost is per row; the larger classes are mostly full, and the extra branch regions cost them more than the skipped rows
-GUF = {128: (7, "--gather --gd 3 --giss 2 --gwend2"), 192: (7, "--gather --gd 2 --giss 2 --gwend"), 256: (5, "--gather --gd 2 --giss 2 --gwend --gspread 3")}
-MIDSLOT = {128: 20, 192: 40, 256: 40}     # the 192/256-row classes need >= 22 / 24 (a smaller slot DMAs a mid whose last pops have not landed)
+GUF = {128: (9, "--gather --gd 3 --giss 4 --gwend2 --rawpark"), 192: (7, "--gather --gd 2 --giss 2 --gwend --rawpark --pin 3 --pinstep 3"), 256: (7, "--gather --gd 2 --giss 2 --gwend --rawpark")}
 DNGAP = {128: 7, 192: 5, 256: 3}
-BASE = "--fine --tie --defer --stream --depth 2 --no-bounds --late 4 --stride 1 --dncols 0 --midout"
+REPACK_FROM = 4                           # slot from which a GU visit repacks the next visit's gathered rows, spread evenly over the rest of the visit (loops.REPACK_FROM)
+REPACK_BLOCKS = 2                         # 128-word blocks of one 16-row group per repack unit
+GU_DEPTH = 2                              # visits whose weights the GU loop prefetches ahead; its prologue issues the first GU_DEPTH unconditionally, so it runs at least that many visits
+BASE = f"--fine --tie --defer --stream --prepush --depth {GU_DEPTH} --no-bounds --late 4 --stride 1 --dncols 0 --midout"
 BLOCKS = [(0, 4), (1024, 4), (2048, 4), (3072, 2)]      # (first column, panels of 256) of the four down column blocks
 UB = {4: 2, 2: 4}
-JUNK = 256                                # zero-probability junk token rows past the window
+JUNK = 256                                # junk token rows past the window (padding rows land there; never read back)
 
 
 def set_cl(argstr, rows):
@@ -52,7 +54,11 @@ def set_cl(argstr, rows):
     if "--rows" in extra: cl.R = int(extra[extra.index("--rows") + 1])
     if "--visits" in extra: visits = int(extra[extra.index("--visits") + 1])
     cl.FINE = "--fine" in flags; cl.TIE = "--tie" in flags; cl.DEFER = "--defer" in flags; cl.LATE = int(extra[extra.index("--late") + 1]) if "--late" in extra else 0; cl.NOACT = "--no-act" in flags; cl.STRIDE = int(extra[extra.index("--stride") + 1]) if "--stride" in extra else 1
-    cl.STREAM = "--stream" in flags; cl.DMAONLY = "--dma-only" in flags; cl.GATHER = "--gather" in flags; cl.GSPREAD = int(extra[extra.index("--gspread") + 1]) if "--gspread" in extra else 4; cl.RP0 = int(extra[extra.index("--rp0") + 1]) if "--rp0" in extra else 30; cl.GCH = int(extra[extra.index("--gchunks") + 1]) if "--gchunks" in extra else cl.R // 16; cl.GISS = int(extra[extra.index("--giss") + 1]) if "--giss" in extra else 0; cl.GCONST = "--gconst" in flags; cl.GCONTIG = "--gcontig" in flags; cl.GREGION = int(extra[extra.index("--gregion") + 1]) if "--gregion" in extra else 0; cl.NOBOUNDS = "--no-bounds" in flags; cl.GSUB = int(extra[extra.index("--gsub") + 1]) if "--gsub" in extra else 16; cl.DUMMY = int(extra[extra.index("--dummy") + 1]) if "--dummy" in extra else 0; cl.DUMMYMODE = extra[extra.index("--dummymode") + 1] if "--dummymode" in extra else "alu"; cl.DUMMYSLOT = int(extra[extra.index("--dummyslot") + 1]) if "--dummyslot" in extra else -1; cl.GLIVE = "--glive" in flags; cl.GWHEAD = "--gwhead" in flags; cl.GWEND = "--gwend" in flags; cl.GWEND2 = "--gwend2" in flags; cl.CMB = extra[extra.index("--cmb") + 1] if "--cmb" in extra else ""; cl.ZPAD = int(extra[extra.index("--zpad") + 1]) if "--zpad" in extra else 0; cl.ZONE = "--zone" in flags; cl.ROWSPLIT = "--rowsplit" in flags; cl.CMBPIN = "--cmbpin" in flags; cl.DNCOLS = int(extra[extra.index("--dncols") + 1]) if "--dncols" in extra else 14; cl.MIDOUT = "--midout" in flags; cl.MIDSLOT = int(extra[extra.index("--midslot") + 1]) if "--midslot" in extra else 40; cl.CMBSTART = int(extra[extra.index("--cmbstart") + 1]) if "--cmbstart" in extra else 20; cl.CMBGRP = int(extra[extra.index("--cmbgrp") + 1]) if "--cmbgrp" in extra else 3; cl.NTC = int(extra[extra.index("--ntc") + 1]) if "--ntc" in extra else 1024; cl.GLIVEWAIT = "--glivewait" in flags; cl.GLIVEROWS = int(extra[extra.index("--gliverows") + 1]) if "--gliverows" in extra else 0; cl.GW = int(extra[extra.index("--gw") + 1]) if "--gw" in extra else -1; cl.GD = int(extra[extra.index("--gd") + 1]) if "--gd" in extra else 1; cl.GROW0 = "--grow0" in flags; cl.GBANK0 = "--gbank0" in flags; cl.GNOWAIT = "--gnowait" in flags; cl.GLANES = int(extra[extra.index("--glanes") + 1]) if "--glanes" in extra else 0; cl.GNODMA = "--gnodma" in flags; cl.GHBMDST = "--ghbmdst" in flags; cl.GVMEMSRC = "--gvmemsrc" in flags; cl.NTOK = 1024 if "--gvmemsrc" in flags else cl.NTOK; cl.GOUT = "--gout" in flags; cl.GHBMDST = cl.GHBMDST or cl.GOUT; cl.GFLAT = int(extra[extra.index("--gflat") + 1]) if "--gflat" in extra else 0; cl.GPERM = extra[extra.index("--gperm") + 1] if "--gperm" in extra else "seq"; cl.GZERO = "--gzero" in flags; cl.GRAND = "--grand" in flags; cl.GSTATIC = "--gstatic" in flags; cl.OUTPATH = "--outpath" in flags; cl.OUT0 = int(extra[extra.index("--out0") + 1]) if "--out0" in extra else 24; cl.OUTSTRIDE = int(extra[extra.index("--outstride") + 1]) if "--outstride" in extra else 2; cl.NOOUTDMA = "--nooutdma" in flags; cl.OUTTRUNC = "--outtrunc" in flags; cl.OUTDENSE = "--outdense" in flags; cl.OUTLATE = "--outlate" in flags; cl.NOREPACK = "--no-repack" in flags; cl.GFIRST = "--gather-last" not in flags; cl.DEPTH = int(extra[extra.index("--depth") + 1]) if "--depth" in extra else 1; cl.CH = int(extra[extra.index("--chunks") + 1]) if "--chunks" in extra else 1
+    cl.STREAM = "--stream" in flags; cl.DMAONLY = "--dma-only" in flags; cl.GATHER = "--gather" in flags; cl.GSPREAD = int(extra[extra.index("--gspread") + 1]) if "--gspread" in extra else 4; cl.RP0 = int(extra[extra.index("--rp0") + 1]) if "--rp0" in extra else 30; cl.GCH = int(extra[extra.index("--gchunks") + 1]) if "--gchunks" in extra else cl.R // 16; cl.GISS = int(extra[extra.index("--giss") + 1]) if "--giss" in extra else 0; cl.GCONST = "--gconst" in flags; cl.GCONTIG = "--gcontig" in flags; cl.GREGION = int(extra[extra.index("--gregion") + 1]) if "--gregion" in extra else 0; cl.NOBOUNDS = "--no-bounds" in flags; cl.GSUB = int(extra[extra.index("--gsub") + 1]) if "--gsub" in extra else 16; cl.DUMMY = int(extra[extra.index("--dummy") + 1]) if "--dummy" in extra else 0; cl.DUMMYMODE = extra[extra.index("--dummymode") + 1] if "--dummymode" in extra else "alu"; cl.DUMMYSLOT = int(extra[extra.index("--dummyslot") + 1]) if "--dummyslot" in extra else -1; cl.GLIVE = "--glive" in flags; cl.GWHEAD = "--gwhead" in flags; cl.GWEND = "--gwend" in flags; cl.GWEND2 = "--gwend2" in flags; cl.CMB = extra[extra.index("--cmb") + 1] if "--cmb" in extra else ""; cl.ZPAD = int(extra[extra.index("--zpad") + 1]) if "--zpad" in extra else 0; cl.ZONE = "--zone" in flags; cl.ROWSPLIT = "--rowsplit" in flags; cl.CMBPIN = "--cmbpin" in flags; cl.DNCOLS = int(extra[extra.index("--dncols") + 1]) if "--dncols" in extra else 14; cl.MIDOUT = "--midout" in flags; cl.CMBSTART = int(extra[extra.index("--cmbstart") + 1]) if "--cmbstart" in extra else 20; cl.CMBGRP = int(extra[extra.index("--cmbgrp") + 1]) if "--cmbgrp" in extra else 3; cl.NTC = int(extra[extra.index("--ntc") + 1]) if "--ntc" in extra else 1024; cl.GLIVEWAIT = "--glivewait" in flags; cl.GLIVEROWS = int(extra[extra.index("--gliverows") + 1]) if "--gliverows" in extra else 0; cl.GW = int(extra[extra.index("--gw") + 1]) if "--gw" in extra else -1; cl.GD = int(extra[extra.index("--gd") + 1]) if "--gd" in extra else 1; cl.GROW0 = "--grow0" in flags; cl.GBANK0 = "--gbank0" in flags; cl.GNOWAIT = "--gnowait" in flags; cl.GLANES = int(extra[extra.index("--glanes") + 1]) if "--glanes" in extra else 0; cl.GNODMA = "--gnodma" in flags; cl.GHBMDST = "--ghbmdst" in flags; cl.GVMEMSRC = "--gvmemsrc" in flags; cl.NTOK = 1024 if "--gvmemsrc" in flags else cl.NTOK; cl.GOUT = "--gout" in flags; cl.GHBMDST = cl.GHBMDST or cl.GOUT; cl.GFLAT = int(extra[extra.index("--gflat") + 1]) if "--gflat" in extra else 0; cl.GPERM = extra[extra.index("--gperm") + 1] if "--gperm" in extra else "seq"; cl.GZERO = "--gzero" in flags; cl.GRAND = "--grand" in flags; cl.GSTATIC = "--gstatic" in flags; cl.OUTPATH = "--outpath" in flags; cl.OUT0 = int(extra[extra.index("--out0") + 1]) if "--out0" in extra else 24; cl.OUTSTRIDE = int(extra[extra.index("--outstride") + 1]) if "--outstride" in extra else 2; cl.NOOUTDMA = "--nooutdma" in flags; cl.OUTTRUNC = "--outtrunc" in flags; cl.OUTDENSE = "--outdense" in flags; cl.OUTLATE = "--outlate" in flags; cl.NOREPACK = "--no-repack" in flags; cl.GFIRST = "--gather-last" not in flags; cl.DEPTH = int(extra[extra.index("--depth") + 1]) if "--depth" in extra else 1; cl.CH = int(extra[extra.index("--chunks") + 1]) if "--chunks" in extra else 1
+    cl.RAWPARK = "--rawpark" in flags
+    cl.PREPUSH = "--prepush" in flags
+    cl.PIN = int(extra[extra.index("--pin") + 1]) if "--pin" in extra else 0
+    cl.PINSTEP = int(extra[extra.index("--pinstep") + 1]) if "--pinstep" in extra else 1
     cl.R = rows
 
 
@@ -63,7 +69,8 @@ def _setter(R_c, cap):
     gap, gf = GUF[R_c]
 
     def f():
-        set_cl(f"{BASE} {gf} --rows {R_c} --gap {gap} --midslot {MIDSLOT[R_c]}", R_c)
+        set_cl(f"{BASE} {gf} --rows {R_c} --gap {gap}", R_c)
+        cl.REPACK_FROM = REPACK_FROM; cl.REPACK_BLOCKS = REPACK_BLOCKS
         cl.NE = NE; cl.NIDX = cap; cl.NMID = cap; cl.DYNV = True; cl.DYNEXP = True; cl.VEXP = np.zeros(1, np.int32); cl.FLAT = True; cl.MIDPACK = True
     return f
 
@@ -82,30 +89,31 @@ def gu_fused(n):
         try: parts[R_c] = cl.make(caps[R_c], GUF[R_c][0])
         finally: cl.PARTS = False
     Rm = max(p["R"] for p in parts.values()); GDm = max(p["GD"] for p in parts.values())
-    hbm = pl.BlockSpec(memory_space=pl.ANY); smem = pl.BlockSpec(memory_space=pltpu.SMEM); vm = pl.BlockSpec(memory_space=pltpu.VMEM)
+    hbm = pl.BlockSpec(memory_space=pl.ANY); smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     ncls = len(RCS)
 
     def kernel(lat, gw, gs, dw, ds, ids, *rest):
         tabs = [rest[5 * i:5 * i + 5] for i in range(ncls)]; rest = rest[5 * ncls:]
-        o_all, mid_hbm, rest = rest[0], rest[1], rest[2:]
+        mid_hbm, o_all, rest = rest[0], rest[1], rest[2:]      # o_all: the loops' down-result buffer, which no GU chain writes
         gwr, gsr, dwr, dsr, sem, mid_all, raw_all, xr_all, xc_all = rest[:9]; gsems, msems = rest[9:9 + ncls], rest[9 + ncls:9 + 2 * ncls]
+        gse = list(rest[9 + 2 * ncls:])      # the expanded GU scales (cl.expands_gu_scales)
         for ci, R_c in enumerate(RCS):
             _SETTERS[R_c]()      # the class's loop settings are read while its body is traced
             p = parts[R_c]; vst, vln, vex, vmid, nv = tabs[ci]
             p["kern"](lat, gw, gs, dw, ds, ids, vst, vln, vex, vmid, nv, o_all.at[pl.ds(0, R_c)], mid_hbm, mid_all.at[:, pl.ds(0, R_c)], raw_all.at[:, pl.ds(0, R_c)],
-                      gwr, gsr, dwr, dsr, sem, xr_all.at[pl.ds(0, p["GD"] + 1), pl.ds(0, R_c)], gsems[ci], xc_all.at[:, pl.ds(0, R_c)], msems[ci])
+                      gwr, gsr, dwr, dsr, sem, *gse, xr_all.at[pl.ds(0, p["GD"] + 1), pl.ds(0, R_c)], gsems[ci], xc_all.at[:, pl.ds(0, R_c)], msems[ci])
 
     def call(lat, gw, gs, dw, ds, ids, *tables):
         _SETTERS[RCS[-1]]()
         k_ = cl
-        scratch = [pltpu.VMEM((k_.DEPTH + 1, k_.KGU // 8, k_.NGU), cl.U32), pltpu.VMEM((k_.DEPTH + 1, k_.KGU // 32, k_.NGU), cl.sdt()), pltpu.VMEM((k_.DEPTH + 1, k_.KDN // 8, k_.NDN), cl.U32),
+        scratch = [pltpu.VMEM((Rm, k_.NDN), F32), pltpu.VMEM((k_.DEPTH + 1, k_.KGU // 8, k_.NGU), cl.U32), pltpu.VMEM((k_.DEPTH + 1, cl.gu_scale_rows(), k_.NGU), cl.sdt()), pltpu.VMEM((k_.DEPTH + 1, k_.KDN // 8, k_.NDN), cl.U32),
                    pltpu.VMEM((k_.DEPTH + 1, k_.KDN // 32, k_.NDN), cl.sdt()), pltpu.SemaphoreType.DMA((k_.DEPTH + 1, 4)),
-                   pltpu.VMEM((2, Rm, k_.KDN), BF16), pltpu.VMEM((4, Rm, T), F32), pltpu.VMEM((GDm + 1, Rm, 2, k_.KGU // 2), BF16), pltpu.VMEM((2, Rm, k_.KGU), BF16)]
-        scratch += [pltpu.SemaphoreType.DMA((parts[R_c]["GD"] + 1,)) for R_c in RCS] + [pltpu.SemaphoreType.DMA((2,)) for _ in RCS]
-        out_shape = (jax.ShapeDtypeStruct((Rm, k_.NDN), F32), jax.ShapeDtypeStruct((mid_rows(n), k_.KDN), BF16))
+                   pltpu.VMEM((cl.mid_banks(), Rm, k_.KDN), BF16), pltpu.VMEM((4, Rm, T), F32), pltpu.VMEM((GDm + 1, Rm, k_.KGU // 2), cl.U32), pltpu.VMEM((2, Rm, k_.KGU), BF16)]
+        scratch += [pltpu.SemaphoreType.DMA((parts[R_c]["GD"] + 1,)) for R_c in RCS] + [pltpu.SemaphoreType.DMA((cl.mid_banks(),)) for _ in RCS]
+        scratch += [pltpu.VMEM(cl.gu_scale_shape(), cl.U32)] if cl.expands_gu_scales() else []
+        out_shape = jax.ShapeDtypeStruct((mid_rows(n), k_.KDN), BF16)
         in_specs = [hbm] * 5 + [smem] + [smem] * (5 * ncls)
-        out = pl.pallas_call(kernel, out_shape=out_shape, in_specs=in_specs, out_specs=(vm, hbm), scratch_shapes=scratch,
-                             compiler_params=pltpu.CompilerParams(vmem_limit_bytes=int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.98), disable_bounds_checks=True),
-                             name="v2_gu")(lat, gw, gs, dw, ds, ids, *tables)
-        return out[1]
+        return pl.pallas_call(kernel, out_shape=out_shape, in_specs=in_specs, out_specs=hbm, scratch_shapes=scratch,
+                              compiler_params=pltpu.CompilerParams(vmem_limit_bytes=int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.98), disable_bounds_checks=True),
+                              name="v2_gu")(lat, gw, gs, dw, ds, ids, *tables)
     return call

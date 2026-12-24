@@ -17,12 +17,17 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from . import loops as cl
-from .loops import wtile_from, T, R, KGU, NGU, KDN, KT_GU, KT_DN, BF16, F32, U32, sdt
+from .loops import wtile_from, expand_scales, T, R, KGU, NGU, KDN, KT_GU, KT_DN, BF16, F32, U32, sdt
 k = cl.k
 NE, NIDX = 4, 64
 VM = [None]      # packed mid: per-visit row offsets (entry v + 1 is visit v's; entry 0 is the junk region), SMEM; None: slot-indexed mid_hbm [visits, R, KDN]
 DYNEXP = False; CHAIN = False; VX = [None]      # DYNEXP: expert of visit v = vexp[v] (extra SMEM input after probs); CHAIN: sums input aliased to the output (accumulate across kernels; no zeroing)
 HOOK = [None]      # called once at the start of every down-loop iteration (the in-kernel ring's poll)
+FIRST_ISSUED = False      # the caller starts the first visits' copies (parts["first"]) before the kernel; the kernel's prologue does not
+AFTER_LOOP = [None]      # called once right after the visit loop, before the last pops and combine (the in-kernel ring starts the next class's first copies there)
+TAIL = [None]      # (iterations, head, tail) for a plain loop (not DEFER / SHIFT): its first `iterations` iterations j call head(j) after HOOK and tail(j) after their slots, ahead of the next iteration's first-tile push (PREPUSH): the tail's MXU work, in the slots' basic block with both push buffers latched, overlaps their trailing VALU work
+PSCALE = False      # with PCOL: conv stores each route row in f32, already multiplied by its probability (stg [U, R * 2*npb, 128] f32), and the combine only adds it
+PCOL = [None]      # PROD + FlatRoutes: VMEM [2, U, R, 128] f32; each iteration stores its visits' probabilities there as lane-replicated rows (FlatRoutes.prob_columns, by iteration parity) and the combine multiplies by those vectors, without a scalar load per route
 DN_NOWDMA = False; DN_NOMIDDMA = False; TOKMODE = 'rand'
 GAP, STRIDE, LATE = 7, 1, 0
 NOBOUNDS = True
@@ -34,8 +39,25 @@ NBANK = 2
 WINSHIFT = 0
 GRP = 1000
 ROWBOUND = False      # the combine skips route groups past the visit's real length (tokens table length)
+TAIL_GROUP = 8      # routes per load group in the last iteration's combine (after the loop)
+DEFER = False      # (PROD + FlatRoutes, every window past its visit's iteration, visit counts multiples of 2U) iteration j combines visit j-2, spread over all its slots, from stg rows [U (j & 1), U (j & 1) + U) and PCOL[j & 1] (stg [2U, R, 2*npb, 128]), while its window start converts visit j-1 into the other U rows: the serial load-add-store chain through sums then starts with the iteration instead of after the window's conversion
+SHIFT = False      # (PSCALE + FlatRoutes) each window's conversion stays where it is, into the half of a doubled stg (stg [2U, R * 2*npb, 128]) given by its visit's iteration parity, and every combine runs one iteration after the slot the window schedule gives it, so the same adds reach sums in the same order but no combine waits for the conversion in front of it; two iterations a loop step, so each knows its parity
 RC = 128
+PREPUSH = True      # an iteration's last slot, which pushes no tile of its own, pushes the next iteration's first tiles (after waiting for their weights): the next iteration's matmuls then start without a tile dequant and push of their own (the last iteration pushes a stale tile, dropped)
 vm = pl.BlockSpec(memory_space=pltpu.VMEM); hbm = pl.BlockSpec(memory_space=pl.ANY); smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+
+def expands_dn_scales():
+    """the down loops expand each visit's u8 block scales once per column panel, as dense [4, rows/4, cols] words, instead of in every tile: the tile code's
+    expansion runs on scale words replicated over 8 sublanes, so it repeats each word's shift/mask/multiply 8 times, and the 128-row class loop is VALU-bound"""
+    return sdt() == jnp.uint8
+
+def dn_scale_rows():
+    """rows of a down scale ring slot: K/32, or with expanded scales padded to whole (32, 128) u8 tiles (as loops.gu_scale_rows)"""
+    return -(-KDN // 32 // 32) * 32 if expands_dn_scales() else KDN // 32
+
+def dn_scale_shape(U, cols):
+    """the expanded down scale scratch: expand_scales' [4, rows/4, cols] words of each of an iteration's U visits"""
+    return (U, 4, dn_scale_rows() // 4, cols)
 
 def params(): return pltpu.CompilerParams(vmem_limit_bytes=int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.98), **({"disable_bounds_checks": True} if NOBOUNDS else {}))
 
@@ -171,8 +193,23 @@ def make_dn(visits, npb=4, U=2, depth=2, nocomb=False, trunc=False, ntok=8192, c
         start = max(dues) + 1; end = min(n + min(firsts) - 1, 2 * n - 1)      # inclusive abs slots; the next iteration's first pop of this bank writes at n + min(firsts); the window must stay within two iterations (visit index logic handles one wrap)
         wins.append((start, end))
     L = [e - s + 1 for s, e in wins]; CRS = [-(-RC // l) for l in L]
+    per = -(-U * RC // n)      # DEFER: the routes each slot combines, the U visits' in visit order
+    plan = [[(u, [g - u * RC for g in range(s * per, min((s + 1) * per, U * RC)) if g // RC == u]) for u in range(U)] for s in range(n)]
 
-    def kern(tokr, probr, mid_hbm, dw_hbm, ds_hbm, sums, midr, dwr, dsr, stg, sem, rbuf, *accs, vis=None, init=True):
+    rows = R      # captured: visit_copies also runs while another class is traced (from its AFTER_LOOP), under that class's globals
+    def visit_copies(v, slot, mid_hbm, dw_hbm, ds_hbm, midr, dwr, dsr, sem, vexp, vmid):      # visit v's mid rows and down weights/scales into ring slot `slot`
+        e = vexp[v] if vexp is not None else lax.rem(v, NE)
+        cps = [pltpu.make_async_copy(mid_hbm.at[v] if vmid is None else mid_hbm.at[pl.ds(pl.multiple_of(vmid[v + 1], 64), rows)], midr.at[slot], sem.at[slot, 0]),
+               pltpu.make_async_copy(dw_hbm.at[e, :, pl.ds(col0, cols)], dwr.at[slot], sem.at[slot, 1]),
+               pltpu.make_async_copy(ds_hbm.at[e, :, pl.ds(col0, cols)], dsr.at[slot, pl.ds(0, ds_hbm.shape[1])], sem.at[slot, 2])]
+        return ([] if DN_NOMIDDMA else cps[:1]) + ([] if DN_NOWDMA else cps[1:])
+    def first(vis, *refs):      # the copies a FIRST_ISSUED kernel's prologue leaves to its caller: visits 0 .. U*depth-1 (those below vis); refs as visit_copies' after the slot
+        for v in range(U * depth):
+            def go(v=v):
+                for c in visit_copies(v, v, *refs): c.start()
+            pl.when(v < vis)(go)
+
+    def kern(tokr, probr, mid_hbm, dw_hbm, ds_hbm, sums, midr, dwr, dsr, stg, sem, rbuf, *accs, vis=None, init=True, dse=None):      # dse: dn_scale_shape scratch (expands_dn_scales)
         vis = visits if vis is None else vis      # (traced) number of visits of this class; a multiple of U
         A = [[[accs[(m * NA + j) * (R // 16) + g] for g in range(R // 16)] for j in range(NA)] for m in range(2)]
         for m in range(2):
@@ -180,23 +217,39 @@ def make_dn(visits, npb=4, U=2, depth=2, nocomb=False, trunc=False, ntok=8192, c
                 for g in range(R // 16): pltpu.matmul_pop(A[m][j][g])
         if not CHAIN and init: sums[...] = jnp.zeros(sums.shape, F32)
         stg[...] = jnp.zeros(stg.shape, stg.dtype)
-        def vc(v, slot):
-            e = VX[0][v] if DYNEXP else lax.rem(v, NE)
-            cps = [pltpu.make_async_copy(mid_hbm.at[v] if VM[0] is None else mid_hbm.at[pl.ds(pl.multiple_of(VM[0][v + 1], 64), R)], midr.at[slot], sem.at[slot, 0]),
-                   pltpu.make_async_copy(dw_hbm.at[e, :, pl.ds(col0, cols)], dwr.at[slot], sem.at[slot, 1]),
-                   pltpu.make_async_copy(ds_hbm.at[e, :, pl.ds(col0, cols)], dsr.at[slot], sem.at[slot, 2])]
-            return ([] if DN_NOMIDDMA else cps[:1]) + ([] if DN_NOWDMA else cps[1:])
-        for v in range(U * depth):
+        def vc(v, slot): return visit_copies(v, slot, mid_hbm, dw_hbm, ds_hbm, midr, dwr, dsr, sem, VX[0] if DYNEXP else None, VM[0])
+        for v in range(0 if FIRST_ISSUED else U * depth):
             if isinstance(vis, int):
                 for c in vc(v, v): c.start()
             else:
                 def go0(v=v):
                     for c in vc(v, v): c.start()
                 pl.when(v < vis)(go0)
-        def conv(u):      # production-style whole-value conversion of a visit's [128, npb*256] f32 result: astype(bf16).reshape(rows, 2*npb, 128)
+        def weight_wait(v):      # visit v's weight and scale copies (PREPUSH)
+            for c in vc(v, lax.rem(v, NS))[1:]: c.wait()
+        def first_push(slot, m):      # (PREPUSH) MXU m's first tile of the visit in ring slot `slot`, into the push buffer of the slot after an iteration's last (n is even)
+            kk, idx = sch[m][0][:2]
+            pltpu.matmul_push_rhs(wtile_from(dwr.at[slot], dsr.at[slot], kk, idx), 0, m)
+        def prepush(j, m):      # (PREPUSH) MXU m's first tile of iteration j + 1, at the end of iteration j
+            if m == 0: pl.when(j + 1 < lax.div(vis, U))(lambda: weight_wait(U * (j + 1)))
+            first_push(lax.rem(U * (j + 1), NS), m)
+        def conv(u, par, off=0):      # production-style whole-value conversion of a visit's [128, npb*256] f32 result: astype(bf16).reshape(rows, 2*npb, 128)
+            if PSCALE:      # the same bf16 rounding and f32 product as the combine's, done here on whole 8-row vectors
+                for c in range(R // 8):
+                    p = PCOL[0][par, u, c * 8:(c + 1) * 8, :]
+                    for h in range(2 * npb):
+                        v = rbuf[u, c * 8:(c + 1) * 8, h * 128:(h + 1) * 128]
+                        stg[off + u, pl.ds(c * 8 * 2 * npb + h, 8, stride=2 * npb), :] = v.astype(BF16).astype(F32) * p
+                return
             for c in range(R // 16):
                 v = rbuf[u, c * 16:(c + 1) * 16, :]
-                stg[u, c * 16:(c + 1) * 16] = v.astype(BF16).reshape(16, 2 * npb, 128)
+                stg[off + u, c * 16:(c + 1) * 16] = v.astype(BF16).reshape(16, 2 * npb, 128)
+        def put_probs(par, u, visit):
+            for kk, chunk in enumerate(tokr.prob_columns(visit, R)):
+                rows = min(128, R - 128 * kk)
+                PCOL[0][par, u, 128 * kk:128 * kk + rows, :] = chunk[:rows]
+        def prob_vector(par, u, r):      # route r's probability in every element of its [1, 2*npb, 128] row
+            return jnp.broadcast_to(PCOL[0][par, u, pl.ds(r, 1), :].reshape(1, 1, 128), (1, 2 * npb, 128))
         def store(res, r0, idx, u):
             if PROD:
                 rbuf[u, r0:r0 + 16, idx * T:(idx + 1) * T] = res
@@ -210,34 +263,69 @@ def make_dn(visits, npb=4, U=2, depth=2, nocomb=False, trunc=False, ntok=8192, c
                 else:
                     ra = a + jnp.uint32(0x7FFF) + ((a >> jnp.uint32(16)) & jnp.uint32(1)); rb = b + jnp.uint32(0x7FFF) + ((b >> jnp.uint32(16)) & jnp.uint32(1))
                 stg[u, r0 + h * 8:r0 + h * 8 + 8, idx, :] = (ra >> jnp.uint32(16)) | (rb & jnp.uint32(0xFFFF0000))
-        def route(u, r, row):
-            if isinstance(tokr, cl.FlatRoutes): (tok,), (pr,) = tokr.get(row, [r])
+        def route(u, r, row, par):
+            if isinstance(tokr, cl.FlatRoutes): (tok,), (pr,) = tokr.get(row, [r], probs=PCOL[0] is None)
             else: tok = tokr[row, r]; pr = probr[row, r]
-            if STGBF or PROD: val = stg[u, pl.ds(r, 1)].astype(F32) * pr
+            if PCOL[0] is not None and not PSCALE: pr = prob_vector(par, u, r)
+            if PSCALE: val = stg[u, pl.ds(pl.multiple_of(r * 2 * npb, 2 * npb), 2 * npb)].reshape(1, 2 * npb, 128)
+            elif STGBF or PROD: val = stg[u, pl.ds(r, 1)].astype(F32) * pr
             else:
                 w = stg[u, pl.ds(r, 1)]
                 lo = lax.bitcast_convert_type(w << jnp.uint32(16), jnp.float32); hi = lax.bitcast_convert_type(w & jnp.uint32(0xFFFF0000), jnp.float32)
                 val = jnp.concatenate((lo, hi), axis=1) * pr
             tg = sums.at[pl.ds(tok, 1)]
             tg[...] = tg[...] + val
-        def route_group(u, rs, row):      # tokens of one visit are distinct: all loads of the group precede its stores (no serial load-add-store chain through memory)
-            if isinstance(tokr, cl.FlatRoutes): toks, prs = tokr.get(row, rs)
+        def route_group(u, rs, row, par, off=0):      # tokens of one visit are distinct: all loads of the group precede its stores (no serial load-add-store chain through memory)
+            if isinstance(tokr, cl.FlatRoutes): toks, prs = tokr.get(row, rs, probs=PCOL[0] is None)
             else: toks = [(tokr[row, r] if CMODE != 'fixed' else r * 8) for r in rs]; prs = [(probr[row, r] if CMODE != 'fixed' else 1.5) for r in rs]
+            if PCOL[0] is not None and not PSCALE: prs = [prob_vector(par, u, r) for r in rs]
             tgs = [sums.at[pl.ds(t, 1)] for t in toks]
             olds = [(tg[...] if CMODE != 'noload' else None) for tg in tgs]
             for tg, old, r, pr in zip(tgs, olds, rs, prs):
                 if CMODE == 'nostg': val = jnp.full((1, 2 * npb, 128), 1.0, F32) * pr
-                elif STGBF or PROD: val = stg[u, pl.ds(r, 1)].astype(F32) * pr
+                elif PSCALE: val = stg[off + u, pl.ds(r * 2 * npb, 2 * npb)].reshape(1, 2 * npb, 128)
+                elif STGBF or PROD: val = stg[off + u, pl.ds(r, 1)].astype(F32) * pr
                 else:
                     w = stg[u, pl.ds(r, 1)]
                     lo = lax.bitcast_convert_type(w << jnp.uint32(16), jnp.float32); hi = lax.bitcast_convert_type(w & jnp.uint32(0xFFFF0000), jnp.float32)
                     val = jnp.concatenate((lo, hi), axis=1) * pr
                 tg[...] = val if old is None else old + val
-        def visit_iter(j, carry):
+        def combine(u, rs, row, par, off=0):      # routes rs of the visit in table row `row`, GRP at a time (with ROWBOUND none past the visit's real length)
+            ln_ = tokr.length[row] if (ROWBOUND and isinstance(tokr, cl.FlatRoutes)) else None
+            for q in range(0, len(rs), GRP):
+                if ln_ is None: route_group(u, rs[q:q + GRP], row, par, off)
+                else: pl.when(rs[q] < ln_)(lambda g_=rs[q:q + GRP]: route_group(u, g_, row, par, off))
+        def tail_visit(u, vl, first_back, par, off=0):      # visit vl's routes from first_back: its tokens are distinct, so grouped loads before stores, and no group past its real length (padding rows and visits only feed junk token rows)
+            row = vl % NIDX; ln_ = tokr.length[row]; grp = TAIL_GROUP
+            full = (RC - first_back) // grp; rest = first_back + full * grp
+            def tail(i, c):
+                r0 = first_back + i * grp
+                route_group(u, [r0 + q for q in range(grp)], row, par, off); return c
+            lax.fori_loop(0, jnp.clip((ln_ - first_back + grp - 1) // grp, 0, full), tail, 0)
+            if rest < RC: pl.when(rest < ln_)(lambda: route_group(u, list(range(rest, RC)), row, par, off))
+        def scheduled(jc, s, half=None):      # the combines the window schedule places at slot s of iteration jc; half(back): the stg half of their visit (SHIFT), else the conversions too, into one stg
+            for u in range(U):
+                a0, a1 = wins[u]
+                for a in range(a0, a1 + 1):
+                    if a % n != s: continue
+                    back = a >= n; t = a - a0
+                    vl = U * (jc - (1 if back else 0)) + u; par = (jc - (1 if back else 0)) & 1
+                    row = jnp.where(vl >= 0, lax.rem(vl, NIDX), NIDX)
+                    if PROD and t == 0 and half is None: conv(u, par)
+                    rs = list(range(t * CRS[u], min(RC, (t + 1) * CRS[u])))
+                    off = 0 if half is None else half(back) * U
+                    if GROUP: combine(u, rs, row, par, off)
+                    else:
+                        for r in rs: route(u, r, row, par)
+        def visit_iter(j, carry, p=None, extra=None):      # p: j's parity (DEFER, SHIFT: static); extra: TAIL's (head, tail)
             if HOOK[0] is not None: HOOK[0]()
+            if extra is not None: extra[0](j)
             slots = [lax.rem(U * j + u, NS) for u in range(U)]
             for u in range(U):
-                for c in vc(U * j + u, slots[u]): c.wait()
+                for c in vc(U * j + u, slots[u])[:1 if PREPUSH and u == 0 else None]: c.wait()      # visit 0's weights: awaited before the prepush
+            starts = {u * NPM * KT_DN: u for u in range(U)}      # slot of each visit's first tiles
+            def expand(u):      # visit u's scales, in its first slot (beside its first tiles' matmuls, which take the tile code's expansion), before the push of its second tiles
+                for col in range(npb): expand_scales(dsr.at[slots[u]], dse.at[u], col)
             def issue():
                 for u in range(U):
                     v = U * (j + depth) + u
@@ -245,6 +333,10 @@ def make_dn(visits, npb=4, U=2, depth=2, nocomb=False, trunc=False, ntok=8192, c
                         for c in vc(v, lax.rem(v, NS)): c.start()
                     pl.when(v < vis)(go)
             issue()
+            if DEFER:
+                for u in range(U): put_probs(1 - p, u, jnp.maximum(U * (j - 1) + u, 0))      # read by the visit's combine in the next iteration
+            elif PCOL[0] is not None:
+                for u in range(U): put_probs(j & 1, u, U * j + u)      # read by the visit's combine, which ends in the next iteration
             pending = [[], []]
             for (m_, cu_, g_, rel_, idx_, u_) in carried: pending[m_].append((rel_, ((A[m_][cu_ % NA][g_], g_), idx_, u_)))
             def pop(m, entry):
@@ -254,11 +346,14 @@ def make_dn(visits, npb=4, U=2, depth=2, nocomb=False, trunc=False, ntok=8192, c
                 else: store(res, g * 16, idx, u)
             def wt(m, s):
                 kk, idx, cu, u, last = sch[m][s]
-                return wtile_from(dwr.at[slots[u]], dsr.at[slots[u]], kk, idx)
-            for m in range(2): pltpu.matmul_push_rhs(wt(m, 0), 0, m)
+                return wtile_from(dwr.at[slots[u]], dsr.at[slots[u]] if dse is None or s in starts else dse.at[u], kk, idx)
+            if not PREPUSH:
+                for m in range(2): pltpu.matmul_push_rhs(wt(m, 0), 0, m)
             for s in range(n):
+                if dse is not None and s in starts: expand(starts[s])
                 for m in range(2):
                     if s + 1 < n: pltpu.matmul_push_rhs(wt(m, s + 1), (s + 1) % 2, m)
+                    elif PREPUSH and extra is None: prepush(j, m)
                     kk, idx, cu, u, last = sch[m][s]
                     for g in range(R // 16):
                         pltpu.matmul_acc_lhs(A[m][cu % NA][g], midr[slots[u], g * 16:(g + 1) * 16, kk * T:(kk + 1) * T], (s % 2) if g == 0 else None)
@@ -269,44 +364,81 @@ def make_dn(visits, npb=4, U=2, depth=2, nocomb=False, trunc=False, ntok=8192, c
                 for m in range(2):
                     for d_, entry in [p for p in pending[m] if p[0] <= s]:
                         pending[m].remove((d_, entry)); pop(m, entry)
-                if not nocomb:
+                if not nocomb and DEFER:
                     for u in range(U):
-                        a0, a1 = wins[u]
-                        for a in range(a0, a1 + 1):
-                            if a % n != s: continue
-                            back = a >= n; t = a - a0
-                            vl = U * (j - (1 if back else 0)) + u
-                            row = jnp.where(vl >= 0, lax.rem(vl, NIDX), NIDX)
-                            if PROD and t == 0: conv(u)
-                            rs = list(range(t * CRS[u], min(RC, (t + 1) * CRS[u])))
-                            if GROUP:
-                                ln_ = tokr.length[row] if (ROWBOUND and isinstance(tokr, cl.FlatRoutes)) else None
-                                for q in range(0, len(rs), GRP):
-                                    if ln_ is None: route_group(u, rs[q:q + GRP], row)
-                                    else: pl.when(rs[q] < ln_)(lambda u=u, g_=rs[q:q + GRP], row=row: route_group(u, g_, row))
-                            else:
-                                for r in rs: route(u, r, row)
+                        if wins[u][0] == n + s: conv(u, 1 - p, (1 - p) * U)
+                    for u, rs in plan[s]:
+                        if rs:
+                            vl = U * (j - 2) + u
+                            combine(u, rs, jnp.where(vl >= 0, lax.rem(vl, NIDX), NIDX), p, p * U)
+                elif not nocomb and SHIFT:
+                    for u in range(U):
+                        a0 = wins[u][0]
+                        if a0 % n == s: conv(u, (p - (a0 >= n)) & 1, ((p - (a0 >= n)) & 1) * U)
+                    scheduled(j - 1, s, lambda back: (p - 1 - back) & 1)
+                elif not nocomb: scheduled(j, s)
             for m in range(2):
                 for _, entry in pending[m]: pop(m, entry)
+            if extra is not None:
+                extra[1](j)
+                if PREPUSH:
+                    for m in range(2): prepush(j, m)
             return carry
-        lax.fori_loop(0, n_it if isinstance(vis, int) else lax.div(vis, U), visit_iter, 0)
+        if PREPUSH:      # the first iteration's first tiles
+            assert not DN_NOWDMA and n % 2 == 0
+            weight_wait(0)
+            for m in range(2): first_push(0, m)
+        assert TAIL[0] is None or not (DEFER or SHIFT), "TAIL: plain loops only"
+        if DEFER:      # two iterations a step, so each knows its parity
+            assert PROD and not PSCALE and GROUP and isinstance(tokr, cl.FlatRoutes) and not isinstance(vis, int) and all(n <= a0 < 2 * n for a0, _ in wins)
+            assert 4 % (2 * U) == 0, U      # the visit counts are multiples of 4
+            lax.fori_loop(0, lax.div(vis, 2 * U), lambda k, c: visit_iter(2 * k + 1, visit_iter(2 * k, c, 0), 1), 0)
+        elif SHIFT:
+            assert PROD and PSCALE and GROUP and isinstance(tokr, cl.FlatRoutes) and not isinstance(vis, int) and all(a1 < n + a0 for a0, a1 in wins)      # a half is converted again only after its visit's last combine
+            its = lax.div(vis, U)
+            lax.fori_loop(0, its // 2, lambda k, c: visit_iter(2 * k + 1, visit_iter(2 * k, c, 0), 1), 0)
+            @pl.when(its % 2 == 1)
+            def odd_last(): visit_iter(its - 1, 0, 0)
+        elif TAIL[0] is not None:
+            its = lax.div(vis, U); tailed = jnp.minimum(TAIL[0][0], its)
+            lax.fori_loop(0, tailed, lambda j, c: visit_iter(j, c, extra=TAIL[0][1:]), 0)
+            lax.fori_loop(tailed, its, visit_iter, 0)
+        else:
+            lax.fori_loop(0, n_it if isinstance(vis, int) else lax.div(vis, U), visit_iter, 0)
+        if PREPUSH:      # the last iteration pushed a stale first tile: latch it into an accumulator no carried pop uses and drop it
+            for m in range(2):
+                cu, g = next((cu, g) for cu in range(NA) for g in range(R // 16) if not any(c[0] == m and c[1] % NA == cu and c[2] == g for c in carried))
+                pltpu.matmul_acc_lhs(A[m][cu][g], jnp.zeros((16, T), BF16), 0)
+                pltpu.matmul_pop(A[m][cu][g])
+        if AFTER_LOOP[0] is not None: AFTER_LOOP[0]()
         # epilogue: carried pops of the last iteration, then the combine parts that lie past the iteration end
         for (m_, cu_, g_, rel_, idx_, u_) in sorted(carried, key=lambda c: c[3]):
             res = pltpu.matmul_pop(A[m_][cu_ % NA][g_])
             if nostore: stg[u_, g_ * 16:g_ * 16 + 8, idx_, :] = lax.bitcast_convert_type(res[:8, :128], jnp.uint32)
             else: store(res, g_ * 16, idx_, u_)
-        if not nocomb:
+        if not nocomb and DEFER:      # the last two iterations' visits: the next to last's are in stg[:U] / PCOL[0], the last's go to stg[U:] / PCOL[1]
+            last = lax.div(vis, U) - 1
+            for u in range(U): tail_visit(u, U * (last - 1) + u, 0, 0, 0)
+            for u in range(U):
+                conv(u, 1, U); put_probs(1, u, U * last + u)
+            for u in range(U): tail_visit(u, U * last + u, 0, 1, U)
+        elif not nocomb:
+            last = lax.div(vis, U) - 1
+            if SHIFT:      # the last iteration's scheduled combines, one iteration late as in the loop
+                for s in range(n): scheduled(last, s, lambda back: (last - back) & 1)
             for u in range(U):
                 a0, a1 = wins[u]
-                first_back = max(0, (n - a0)) * CRS[u] if a1 >= n else RC      # routes processed at abs slots < n in the last iteration
+                first_back = min(RC, max(0, (n - a0)) * CRS[u]) if a1 >= n else RC      # routes processed at abs slots < n in the last iteration
                 if a0 >= n: first_back = 0
-                vl = vis - U + u
-                if PROD and a0 >= n: conv(u)
-                def late(r, c, u=u, vl=vl): route(u, r, vl % NIDX); return c
-                ub_ = jnp.maximum(first_back, jnp.minimum(RC, tokr.length[vl % NIDX])) if (ROWBOUND and isinstance(tokr, cl.FlatRoutes)) else RC
-                lax.fori_loop(first_back, ub_, late, 0)
+                vl = vis - U + u; par = last & 1; off = par * U if SHIFT else 0
+                if PROD and a0 >= n: conv(u, par, off)
+                if isinstance(tokr, cl.FlatRoutes):
+                    tail_visit(u, vl, first_back, par, off)
+                    continue
+                def late(r, c, u=u, vl=vl, par=par): route(u, r, vl % NIDX, par); return c
+                lax.fori_loop(first_back, RC, late, 0)
 
-    if parts: return dict(kern=kern, NA=NA, NS=NS, U=U, cols=cols, npb=npb, R=R, RC=RC, nocomb=nocomb)
+    if parts: return dict(kern=kern, first=first, NA=NA, NS=NS, U=U, cols=cols, npb=npb, R=R, RC=RC, nocomb=nocomb)
     def kern_wrap(*refs):
         refs = list(refs); tokr, probr = refs[:2]; refs = refs[2:]
         if DYNEXP: VX[0], *refs = refs

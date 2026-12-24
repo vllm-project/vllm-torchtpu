@@ -23,7 +23,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from . import lib
-from .lib import NE, RCS, caps_for, mid_rows
+from .lib import NE, RCS, GU_DEPTH, caps_for, mid_rows
 from . import ring as ring_kernel
 
 F32 = jnp.float32
@@ -40,7 +40,8 @@ def build_visits(n, counts, layer_off):
     """Visit tables for a route list of ``n`` routes, built in ONE small Pallas kernel of SMEM scalar loops. Per class (128/192/256 rows): the visits' first route (in the flat
     expert-major list), row count, expert, and the row offset of the visit's mid in the packed mid buffer (visits take their class's whole row count in expert order; entry 0 and
     the entries of unused slots point at the junk rows at the end of the buffer; entry j + 1 is slot j's).
-    -> ({R: (vstart, vlen, vexp, vmid)}, nvs [3] (multiples of 4), [nv_0, nv_1, nv_2] each [1])."""
+    -> ({R: (vstart, vlen, vexp, vmid)}, nvs [3] (multiples of 4: the down loops run 2 or 4 visits an iteration), [nv_0, nv_1, nv_2] each [1] (the GU loops' counts: the real
+    visits, at least GU_DEPTH; the padding visits only fill junk rows))."""
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     caps = caps_for(n); capl = [caps[R_c] for R_c in RCS]; junk = mid_rows(n) - 256
     sizes = [R_c for R_c in RCS]
@@ -84,7 +85,7 @@ def build_visits(n, counts, layer_off):
         for k, cap in enumerate(capl):
             nr = jnp.minimum(seen[k], cap)
             padded = jnp.where(nr > 0, nr + ((4 - (nr & 3)) & 3), 0)
-            nvs_ref[k] = padded; nv_refs[k][0] = padded
+            nvs_ref[k] = padded; nv_refs[k][0] = jnp.where(nr > 0, jnp.maximum(nr, GU_DEPTH), 0)
 
     out_shape = []
     for cap in capl: out_shape += [jax.ShapeDtypeStruct((cap + 9,), jnp.int32)] * 2 + [jax.ShapeDtypeStruct((cap + 8,), jnp.int32), jax.ShapeDtypeStruct((cap + 10,), jnp.int32)]
@@ -115,7 +116,7 @@ def _pass(latent, ids, probs, counts, layer, gu, gus, down, ds, tables, *, token
     ids_flat = ids.reshape(-1).astype(jnp.int32); probs_flat = probs.reshape(-1).astype(F32)
     vis, nvs, nv1 = build_visits(n, counts, layer[0] * NE)
     mid = lib.gu_fused(n)(lat, gw, gs, dw, dsf, ids_flat, *[a for ci, R_c in enumerate(RCS) for a in (*vis[R_c], nv1[ci])])
-    args = [a for R_c in RCS for a in vis[R_c]] + [nvs, ids_flat, probs_flat, dw, dsf, mid]
+    args = [a for R_c in RCS for a in vis[R_c]] + [nvs, ids_flat.reshape(-1, 128), dw, dsf, mid, probs_flat.reshape(-1, 128)]
     if shared is None:
         out, _ = _ring(tokens, n, collective_id)(tables, layer, *args)
         return out
@@ -129,7 +130,7 @@ def routed_experts_v2(latent, ids, probs, counts, layer, gu, gus, down, ds, shar
     """latent ``[tokens, 3584]`` (or ``[tokens, 2, 1792]``) bf16; gu ``[L,224,448,3072]`` u32 (gate/up interleaved), gus ``[L,224,112,3072]`` u8 (u32 pre-expanded with ``prefill_moe_v2_preexpand_scales``), down ``[L,224,192,3584]`` u32,
     ds ``[L,224,48,3584]`` u8 (u32 pre-expanded); ``shared_mid`` ``[2 tokens/ranks, inner]`` and ``shared_down`` ``[L, inner, hidden]`` as ``fused.routed_experts_ring``.
     Returns this core's reduced rows ``[tokens/ranks, 3584]`` f32, its FP32 shared partial ``[2 tokens/ranks, hidden]`` and the chip partner's partial of its rows (as ``fused.routed_experts_ring``:
-    the shared down projection runs in the last ring drain, one gmm tile per poll).
+    the shared down projection runs in the last ring drain, one gmm tile per poll). Only this core's half of the partial, rows ``[rank % 2 * tokens/ranks, +tokens/ranks)``, is written.
     ids/probs hold ALL of the core's routes (``counts`` sums to at most their size: no route is dropped). A list longer than CHUNK runs in passes of CHUNK routes: the first always,
     the later ones only when some rank's routes reach them (a pmax decides, so the ring collectives match); a pass's output is linear in its routes, so the passes add."""
     assert supports_window(tokens), f"the v2 prefill MoE runs windows of {MIN_TOKENS}..{MAX_TOKENS} tokens in steps of {TOKEN_QUANTUM}, not {tokens}"
