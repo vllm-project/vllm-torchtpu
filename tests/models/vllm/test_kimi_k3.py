@@ -76,7 +76,7 @@ from vllm_torchtpu.models.vllm.kimi_k3.collective_ops import (
     FusedPrefillCollectives,
     TokenShardCollectives,
 )
-from vllm_torchtpu.models.vllm.kimi_k3.layers import AttentionResidual, SituAndMul
+from vllm_torchtpu.models.vllm.kimi_k3.layers import AttentionResidual
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -3171,6 +3171,13 @@ def _k31_vllm_config(
             {"speculative_config": SimpleNamespace(method="dspark"), "dcp": 8},
             "decode-context-parallel-size",
         ),
+        (
+            {
+                "speculative_config": SimpleNamespace(method="dspark"),
+                "cache_dtype": "turboquant_4bit_nc",
+            },
+            "TurboQuant",
+        ),
         ({"cache_dtype": "auto"}, "fp8_e4m3"),
         ({"cache_dtype": "fp8_e5m2"}, "fp8_e4m3"),
         ({"cache_dtype": "fp8_ds_mla"}, "fp8_e4m3"),
@@ -3188,6 +3195,40 @@ def test_kimi_k31_config_accepts_dspark() -> None:
     _TPUKimiK31Config.verify_and_update_config(
         _k31_vllm_config(speculative_config=SimpleNamespace(method="dspark"))
     )
+
+
+def test_kimi_k31_config_accepts_turboquant_and_dsa_index_topk() -> None:
+    from vllm_torchtpu.layers.adapter.turboquant_config import (
+        check_turboquant_sparse_mla_config,
+    )
+
+    cfg = _k31_vllm_config(cache_dtype="turboquant_4bit_nc")
+    _TPUKimiK31Config.verify_and_update_config(cfg)
+
+    tq_cfg = SimpleNamespace(
+        cache_config=SimpleNamespace(
+            cache_dtype="turboquant_4bit_nc",
+            user_specified_block_size=False,
+            block_size=1152,
+            kv_cache_dtype_skip_layers=None,
+            kv_offloading_size=None,
+        ),
+        model_config=SimpleNamespace(
+            use_mla=True,
+            hf_text_config=SimpleNamespace(
+                kv_lora_rank=512,
+                dsa_config={"index_topk": 2048},
+            ),
+        ),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        kv_transfer_config=None,
+    )
+    check_turboquant_sparse_mla_config(tq_cfg)
+
+    # Missing index_topk in both top-level and dsa_config is rejected.
+    tq_cfg.model_config.hf_text_config.dsa_config = {}
+    with pytest.raises(NotImplementedError, match="dsa_config"):
+        check_turboquant_sparse_mla_config(tq_cfg)
 
 
 def test_kimi_k31_config_rejects_sp_prefill(monkeypatch) -> None:

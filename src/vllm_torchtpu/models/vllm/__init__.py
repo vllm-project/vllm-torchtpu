@@ -16,6 +16,7 @@ from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.dtype_utils import is_turboquant_kv_cache_dtype
 from vllm_torchtpu.gqa_head_padding import update_gqa_head_padding_config
 
 _KIMI_MODEL = "vllm_torchtpu.models.vllm.kimi_k3:KimiLinearForCausalLM"
@@ -84,12 +85,20 @@ class _TPUKimiK31Config(_TPUKimiK3Config):
                 "The TPU sparse MLA gather requires "
                 f"kv_lora_rank={latent_dim} and qk_rope_head_dim={rope_dim}."
             )
+        cache_dtype = vllm_config.cache_config.cache_dtype
+        is_tq = is_turboquant_kv_cache_dtype(cache_dtype)
+        if speculative_config is not None and is_tq:
+            raise NotImplementedError(
+                "The Kimi K3.1 DSpark draft runs dense MLA, which does not "
+                "support TurboQuant KV cache. Disable speculative decoding or "
+                "use --kv-cache-dtype fp8_e4m3."
+            )
         if model_config.dtype != torch.bfloat16:
             raise NotImplementedError("Kimi K3.1 sparse MLA requires --dtype bfloat16.")
-        if vllm_config.cache_config.cache_dtype not in ("fp8", "fp8_e4m3"):
+        if cache_dtype not in ("fp8", "fp8_e4m3") and not is_tq:
             raise NotImplementedError(
-                "Kimi K3.1 sparse MLA requires an FP8 latent KV cache. "
-                "Pass --kv-cache-dtype fp8_e4m3."
+                "Kimi K3.1 sparse MLA requires an FP8 or TurboQuant latent KV "
+                "cache. Pass --kv-cache-dtype fp8_e4m3 or turboquant_4bit_nc."
             )
 
 

@@ -66,6 +66,17 @@ def _clear_boundary_skip_layers(cache_config: Any, model_config: Any) -> None:
         ]
 
 
+def _get_sparse_mla_index_topk(hf_text: Any) -> int | None:
+    """Return DSA `index_topk` from `hf_text_config` or nested `dsa_config`."""
+    index_topk = getattr(hf_text, "index_topk", None)
+    if index_topk is not None:
+        return index_topk
+    dsa_config = getattr(hf_text, "dsa_config", None)
+    if isinstance(dsa_config, dict):
+        return dsa_config.get("index_topk")
+    return getattr(dsa_config, "index_topk", None)
+
+
 def check_turboquant_sparse_mla_config(vllm_config: VllmConfig) -> None:
     """Validate `--kv-cache-dtype turboquant_4bit_nc` for sparse (DSA) MLA models."""
     cache_config = vllm_config.cache_config
@@ -82,11 +93,11 @@ def check_turboquant_sparse_mla_config(vllm_config: VllmConfig) -> None:
             f"(the latent is shared between K and V), got {preset!r}."
         )
     hf_text = getattr(model_config, "hf_text_config", None)
-    if getattr(hf_text, "index_topk", None) is None:
+    if _get_sparse_mla_index_topk(hf_text) is None:
         raise NotImplementedError(
             "TurboQuant KV cache on MLA models requires sparse (DSA) MLA "
-            "(hf_text_config.index_topk set, e.g. GLM-5.2); dense MLA is not "
-            "supported."
+            "(hf_text_config.index_topk or hf_text_config.dsa_config['index_topk'] "
+            "set, e.g. GLM-5.2 or Kimi K3.1); dense MLA is not supported."
         )
     kv_lora_rank = getattr(hf_text, "kv_lora_rank", None)
     if kv_lora_rank != tq.MLA_TQ_LATENT_DIM:

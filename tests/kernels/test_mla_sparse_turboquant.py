@@ -55,8 +55,17 @@ def _rel_l2(a, b):
     return float(np.linalg.norm(af - bf) / (np.linalg.norm(bf) + 1e-12))
 
 
-def _build(rng, *, query_tokens, topk, cache_tokens=8192, k_scale=1.0):
-    pages = cache_tokens // PAGE_SIZE
+def _build(
+    rng,
+    *,
+    query_tokens,
+    topk,
+    cache_tokens=8192,
+    k_scale=1.0,
+    num_heads=8,
+    page_size=PAGE_SIZE,
+):
+    pages = cache_tokens // page_size
     tables = tq.make_mla_latent_tables()
     outliers = 1 + 3 * (rng.random(NOPE_DIM) < 0.02)
     latent = jnp.asarray(
@@ -69,11 +78,11 @@ def _build(rng, *, query_tokens, topk, cache_tokens=8192, k_scale=1.0):
         KVCacheType.NOPE,
         KVCacheLayout.SPARSECORE,
         pages,
-        PAGE_SIZE,
+        page_size,
         tq.MLA_TQ_NOPE_BYTES,
     )
     rope_spec = SparseMLAKVCacheSpec.create(
-        KVCacheType.ROPE, KVCacheLayout.SPARSECORE, pages, PAGE_SIZE, ROPE_DIM + 2
+        KVCacheType.ROPE, KVCacheLayout.SPARSECORE, pages, page_size, ROPE_DIM + 2
     )
     page_table = jnp.asarray(rng.permutation(pages).astype(np.int32))
     codes_swapped, rope_row = attention_interface._tq_pack_sparse_mla_latent(
@@ -98,7 +107,7 @@ def _build(rng, *, query_tokens, topk, cache_tokens=8192, k_scale=1.0):
         ]
     ).astype(np.int32)
     q = jnp.asarray(
-        rng.normal(size=(query_tokens, 8, NOPE_DIM + ROPE_DIM)), jnp.bfloat16
+        rng.normal(size=(query_tokens, num_heads, NOPE_DIM + ROPE_DIM)), jnp.bfloat16
     )
     return dict(
         tables=tables,
@@ -225,6 +234,71 @@ def test_matches_dequantized_reference(query_tokens, topk, k_scale, valid_k, kw)
     assert _cos(out, ref_dq).min() > 0.995
     assert _rel_l2(out, ref_dq) < 0.05
     assert _cos(out, _reference(p, p["latent"], k_scale, kv_len=valid_k)).mean() > 0.98
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    ("num_heads", "page_size"),
+    [
+        pytest.param(12, 1152, id="kimi_k31_tp8_unified_1152"),
+        pytest.param(24, 256, id="kimi_k31_tp4_256"),
+    ],
+)
+def test_kimi_k31_shapes_parity(num_heads, page_size):
+    """Kimi K3.1 sparse MLA shapes (kv_lora_rank=512, qk_rope_head_dim=64,
+    num_heads=96/TP, unified pool block_size=1152) match FP32 dequant ref."""
+    _skip_if_not_tpu()
+    cache_tokens = page_size * 8
+    p = _build(
+        np.random.default_rng(31),
+        query_tokens=16,
+        topk=512,
+        cache_tokens=cache_tokens,
+        k_scale=1.0,
+        num_heads=num_heads,
+        page_size=page_size,
+    )
+    hadamard = jnp.asarray(p["tables"].hadamard)
+    q_nope = tq.rotate(p["q"][..., :NOPE_DIM], hadamard).astype(jnp.bfloat16)
+    q_pe = p["q"][..., NOPE_DIM:]
+    out = jax.block_until_ready(
+        sparse_mla.sparse_ragged_paged_attention(
+            q_nope,
+            p["nope"],
+            p["rope"],
+            p["topk"],
+            p["page_table"],
+            p["cu_q_lens"],
+            p["distribution"],
+            q_pe=q_pe,
+            sm_scale=SM_SCALE,
+            k_scale=1.0,
+            cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+            turboquant=True,
+            gather_and_attention_chunk_size=16,
+            attention_kernel_batch_size=16,
+        )
+    )
+    assert not bool(jnp.isnan(out).any())
+    assert out.shape == (16, num_heads, NOPE_DIM)
+    out = tq.rotate(out, hadamard)
+
+    codes, _ = tq.quantize_mla_latent(p["latent"], p["tables"])
+    dequant = tq.dequant_mla_latent_ref(
+        codes, p["rope_row"][:, tq.MLA_TQ_NORM_BYTE_OFFSET :], p["tables"]
+    )
+    ref_dq = _reference(p, dequant, 1.0)
+    cos_dq = _cos(out, ref_dq)
+    rel_l2_dq = _rel_l2(out, ref_dq)
+    cos_fp32 = _cos(out, _reference(p, p["latent"], 1.0))
+    print(
+        f"[KimiK3.1 H={num_heads} P={page_size}] "
+        f"cos_dq_min={cos_dq.min():.6f} rel_l2_dq={rel_l2_dq:.6f} "
+        f"cos_fp32_mean={cos_fp32.mean():.6f}"
+    )
+    assert cos_dq.min() > 0.995
+    assert rel_l2_dq < 0.05
+    assert cos_fp32.mean() > 0.98
 
 
 @pytest.mark.tpu_test

@@ -42,7 +42,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
@@ -781,8 +781,14 @@ class PallasAttentionBackend(AttentionBackend):
         # TPU kernels consume packed records, including head/lane padding.
         # Publish their byte geometry so vLLM computes native L/B strides
         # from the same page size as the TPU allocation.
+        cache_dtype: str | torch.dtype = (
+            spec.cache_dtype_str
+            if isinstance(spec, MLAAttentionSpec)
+            and is_turboquant_kv_cache_dtype(spec.cache_dtype_str)
+            else spec.dtype
+        )
         page_bytes = cls.get_kv_cache_page_size_bytes(
-            spec.block_size, spec.num_kv_heads, spec.head_size, spec.dtype
+            spec.block_size, spec.num_kv_heads, spec.head_size, cache_dtype
         )
         return dataclasses.replace(
             spec, num_head_slots=1, state_content_bytes=page_bytes // spec.block_size
@@ -2290,8 +2296,14 @@ class PallasMLAttentionBackend(AttentionBackend):
         # TPU kernels consume packed records, including head/lane padding.
         # Publish their byte geometry so vLLM computes native L/B strides
         # from the same page size as the TPU allocation.
+        cache_dtype: str | torch.dtype = (
+            spec.cache_dtype_str
+            if isinstance(spec, MLAAttentionSpec)
+            and is_turboquant_kv_cache_dtype(spec.cache_dtype_str)
+            else spec.dtype
+        )
         page_bytes = cls.get_kv_cache_page_size_bytes(
-            spec.block_size, spec.num_kv_heads, spec.head_size, spec.dtype
+            spec.block_size, spec.num_kv_heads, spec.head_size, cache_dtype
         )
         return dataclasses.replace(
             spec, num_head_slots=1, state_content_bytes=page_bytes // spec.block_size

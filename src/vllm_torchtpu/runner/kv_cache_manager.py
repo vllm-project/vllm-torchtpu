@@ -87,6 +87,7 @@ from vllm_torchtpu.core.runner_slot_mamba import (
     check_runner_slot_groups,
     maybe_runner_slot_mamba_spec,
 )
+from vllm_torchtpu.dtype_utils import is_turboquant_kv_cache_dtype
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.kv_cache_materializer import (
     LayerKVCache,
@@ -271,7 +272,7 @@ def folded_dsa_side_page_size_bytes(
     k_cache: DeepseekV32IndexerCache,
     block_size: int,
     head_size: int,
-    kv_cache_dtype: torch.dtype,
+    kv_cache_dtype: str | torch.dtype,
 ) -> int:
     """Bytes per page a folded sparse MLA layer keeps outside the unified pool.
 
@@ -289,7 +290,7 @@ def folded_mla_page_size_bytes(
     mla_layers: dict[str, MLAAttention],
     folded_indexer_caches: dict[str, VllmTPUIndexerCache],
     block_size: int,
-    kv_cache_dtype: torch.dtype,
+    kv_cache_dtype: str | torch.dtype,
 ) -> int:
     """Scheduler page of every MLA layer when the pool is born sparse.
 
@@ -565,7 +566,7 @@ class KVCacheManager:
                 },
                 folded_indexer_caches,
                 block_size,
-                self.runner.kv_cache_dtype,
+                self._effective_kv_cache_dtype(),
             )
             if folded_indexer_caches
             else None
@@ -788,13 +789,15 @@ class KVCacheManager:
                     # One scheduler page holds the layer's latents and its
                     # indexer K rows; dense draft layers share the page shape
                     # so that all MLA layers are one KV cache group.
-                    kv_cache_spec[layer_name] = MLAAttentionSpec(
+                    kv_cache_spec[layer_name] = make_mla_entry(
                         block_size=block_size,
                         num_kv_heads=1,
                         head_size=attn_module.head_size,
                         dtype=self.runner.kv_cache_dtype,
                         cache_dtype_str=cache_dtype_str,
                         page_size_padded=folded_mla_page,
+                        num_head_slots=1,
+                        state_content_bytes=folded_mla_page // block_size,
                     )
                     continue
                 sparse_page_size = (
@@ -2000,7 +2003,7 @@ class KVCacheManager:
             attn_groups=self.runner.attn_groups,
             kernel_block_sizes=kernel_block_sizes,
             device=self.runner.device,
-            cache_dtype=self.runner.kv_cache_dtype,
+            cache_dtype=self._effective_kv_cache_dtype(),
             block_major=block_major,
             pool_page=pool_page,
         )
@@ -2087,6 +2090,15 @@ class KVCacheManager:
         if not self.runner.enforce_eager:
             self.runner._precompile_substitute_placeholder_token()
 
+    def _effective_kv_cache_dtype(
+        self, fallback: torch.dtype | None = None
+    ) -> str | torch.dtype:
+        """Return TurboQuant cache_dtype string when active, else the torch dtype."""
+        raw = getattr(self.runner.cache_config, "cache_dtype", None)
+        if is_turboquant_kv_cache_dtype(raw):
+            return raw
+        return self.runner.kv_cache_dtype if fallback is None else fallback
+
     def _folded_dsa_pool_page(
         self,
         kv_cache_config: KVCacheConfig,
@@ -2114,14 +2126,15 @@ class KVCacheManager:
                 kernel_block_size_by_gid[gid],
                 spec.block_size,
             )
+            cache_dtype = self._effective_kv_cache_dtype(spec.dtype)
             nope_spec, _ = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
-                1, spec.block_size, spec.head_size, spec.dtype
+                1, spec.block_size, spec.head_size, cache_dtype
             )
             return PoolPageLayout(
                 dtype=nope_spec.torch_dtype,
                 side_page_bytes=spec.page_size_bytes
                 - PallasSparseMLAPoolBackend.get_kv_cache_page_size_bytes(
-                    spec.block_size, 1, spec.head_size, spec.dtype
+                    spec.block_size, 1, spec.head_size, cache_dtype
                 ),
             )
         raise AssertionError(
@@ -2142,6 +2155,7 @@ class KVCacheManager:
         forward_context = (
             self.runner.vllm_config.compilation_config.static_forward_context
         )
+        cache_dtype = self._effective_kv_cache_dtype()
         side_caches: list[torch.Tensor] = []
         for layer_name, k_cache in folded_indexer_caches.items():
             attn_module = forward_context[layer_name]
@@ -2151,7 +2165,7 @@ class KVCacheManager:
                 num_pages,
                 block_size,
                 attn_module.head_size,
-                self.runner.kv_cache_dtype,
+                cache_dtype,
             )
             nope_spec, rope_spec = specs
             assert (

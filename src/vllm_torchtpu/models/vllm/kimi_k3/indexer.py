@@ -41,16 +41,25 @@ class KimiDSAConfig:
     index_head_dim: int
 
 
+def _dsa_field(dsa: object, key: str, default: object = None) -> object:
+    if isinstance(dsa, dict):
+        return dsa.get(key, default)
+    return getattr(dsa, key, default)
+
+
 def kimi_dsa_config(config: KimiLinearConfig) -> KimiDSAConfig | None:
     """Parse `text_config.dsa_config`; None for models without DSA (K3)."""
     dsa = getattr(config, "dsa_config", None)
     if dsa is None:
         return None
     required = {
-        "index_rope_dim": (dsa.get("index_rope_dim", 0), 0),
-        "index_k_norm_type": (dsa.get("index_k_norm_type", "rmsnorm"), "layernorm"),
-        "index_topk_freq": (dsa.get("index_topk_freq", 1), 1),
-        "index_head_dim": (dsa.get("index_head_dim", 64), 128),
+        "index_rope_dim": (_dsa_field(dsa, "index_rope_dim", 0), 0),
+        "index_k_norm_type": (
+            _dsa_field(dsa, "index_k_norm_type", "rmsnorm"),
+            "layernorm",
+        ),
+        "index_topk_freq": (_dsa_field(dsa, "index_topk_freq", 1), 1),
+        "index_head_dim": (_dsa_field(dsa, "index_head_dim", 64), 128),
     }
     for key, (value, expected) in required.items():
         if value != expected:
@@ -60,15 +69,16 @@ def kimi_dsa_config(config: KimiLinearConfig) -> KimiDSAConfig | None:
     # The KV layouts size every MLA layer alike, and both lists are 1-based.
     kda_layers = (config.linear_attn_config or {}).get("kda_layers", ())
     mla_layers = set(range(1, config.num_hidden_layers + 1)) - set(kda_layers)
-    if {int(layer) for layer in dsa["dsa_layers"]} != mla_layers:
+    dsa_layers = _dsa_field(dsa, "dsa_layers", ())
+    if {int(layer) for layer in dsa_layers} != mla_layers:
         raise NotImplementedError(
             "Kimi DSA on TPU requires dsa_layers to list every MLA layer, "
-            f"got {dsa['dsa_layers']} for MLA layers {sorted(mla_layers)}"
+            f"got {dsa_layers} for MLA layers {sorted(mla_layers)}"
         )
     return KimiDSAConfig(
-        index_topk=int(dsa["index_topk"]),
-        index_n_heads=int(dsa["index_num_heads"]),
-        index_head_dim=int(dsa["index_head_dim"]),
+        index_topk=int(_dsa_field(dsa, "index_topk")),
+        index_n_heads=int(_dsa_field(dsa, "index_num_heads")),
+        index_head_dim=int(_dsa_field(dsa, "index_head_dim")),
     )
 
 

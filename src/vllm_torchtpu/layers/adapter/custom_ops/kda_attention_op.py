@@ -735,13 +735,21 @@ def _pooled_kda_core(
     # pool blocks — so measure the regions against the manager block and let
     # gather_region/scatter_region remap the ids (`state_indices * split +
     # kb`) through their split branch.
-    if pool.ndim == 4:
+    if pool.ndim == 3:
+        if pool_block_tokens % pool.shape[1] != 0:
+            raise ValueError(
+                "3-D sparse MLA pool block rows must divide manager block "
+                f"tokens: {pool_block_tokens} vs {pool.shape[1]}"
+            )
+        tokens_per_row = pool_block_tokens // pool.shape[1]
+    elif pool.ndim == 4:
         tokens_per_row = pool.shape[2]
     elif pool.ndim == 5:
         tokens_per_row = 1
     else:
         raise ValueError(
-            f"Pooled KDA needs a 4-D MLA or 5-D RPA pool; got shape {tuple(pool.shape)}"
+            "Pooled KDA needs a 3-D sparse MLA, 4-D MLA, or 5-D RPA pool; "
+            f"got shape {tuple(pool.shape)}"
         )
     if pool_block_tokens % tokens_per_row != 0:
         raise ValueError(

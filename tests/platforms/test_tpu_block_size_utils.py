@@ -685,6 +685,30 @@ def test_folded_dsa_pool_fits_state_in_nope_rows(vllm_config):
     assert vllm_config.cache_config.mamba_page_size_padded == 640 * 512
 
 
+def test_folded_dsa_pool_fits_state_in_nope_rows_turboquant(vllm_config):
+    """Kimi-K3.1 TP8 on the unified pool under TurboQuant 4-bit: NoPE halves
+    from 512 to 256 B/token (1024 B per 4-token chunk), so KDA state sizing
+    bumps block_size cleanly to 1152 (multiple of 128) at 256 B/token."""
+    vllm_config.model_config.is_hybrid = True
+    vllm_config.model_config.architecture = "KimiK31ForConditionalGeneration"
+    vllm_config.model_config.get_head_size.return_value = 576
+    vllm_config.cache_config.block_size = 16
+    vllm_config.cache_config.mamba_block_size = 16
+    vllm_config.cache_config.mamba_cache_mode = "align"
+    vllm_config.cache_config.cache_dtype = "turboquant_4bit_nc"
+    vllm_config.parallel_config.tensor_parallel_size = 8
+
+    _update(
+        vllm_config, backend_cls=_SparseMLAPoolBackend, model_cls=FakeKimiLinearModel
+    )
+
+    # SSM 2^18 B = 256 chunks (1024 B) + fp32 conv pow2(ceil(18432 / 1024)) = 32
+    # chunks -> (256 + 32) * 4 = 1152 tokens (already a multiple of 128).
+    assert vllm_config.cache_config.block_size == 1152
+    assert vllm_config.cache_config.mamba_block_size == 1152
+    assert vllm_config.cache_config.mamba_page_size_padded == 1152 * 256
+
+
 @pytest.mark.parametrize(
     ("is_hybrid", "unified", "use_sparse", "expected"),
     [

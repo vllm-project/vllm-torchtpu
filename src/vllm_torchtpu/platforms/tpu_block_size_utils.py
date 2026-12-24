@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypedDict, cast
 
 import torch
 
-from vllm_torchtpu.dtype_utils import to_torch_dtype
+from vllm_torchtpu.dtype_utils import is_turboquant_kv_cache_dtype, to_torch_dtype
 from vllm_torchtpu.gdn_pool_layout import (
     QWEN_GDN_ARCHITECTURES,
     PooledGDNStateLayout,
@@ -164,7 +164,12 @@ def _tpu_attention_slot_size_bytes(
     block_size: int,
     kv_geometry: tuple[int, int],
 ) -> int:
-    cache_dtype = _resolve_tpu_cache_dtype(vllm_config)
+    raw_cache_dtype = vllm_config.cache_config.cache_dtype
+    cache_dtype: str | torch.dtype = (
+        raw_cache_dtype
+        if is_turboquant_kv_cache_dtype(raw_cache_dtype)
+        else _resolve_tpu_cache_dtype(vllm_config)
+    )
     num_kv_heads, head_size = kv_geometry
     page_size = backend_cls.get_kv_cache_page_size_bytes(
         block_size,

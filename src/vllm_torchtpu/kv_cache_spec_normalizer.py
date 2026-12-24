@@ -440,11 +440,17 @@ def _normalize_one_spec(
     else:
         assert attention_backend is not None
         backend = attention_backend
+    page_cache_dtype: str | torch.dtype = (
+        spec.cache_dtype_str
+        if isinstance(spec, MLAAttentionSpec)
+        and is_turboquant_kv_cache_dtype(spec.cache_dtype_str)
+        else kv_cache_dtype
+    )
     page_size = backend.get_kv_cache_page_size_bytes(
         stored_rows(spec),
         spec.num_kv_heads,
         spec.head_size,
-        kv_cache_dtype,
+        page_cache_dtype,
     )
     target_spec = backend.customize_spec(replace(spec, dtype=kv_cache_dtype))
     if not pin_page_size and spec.page_size_padded is None:

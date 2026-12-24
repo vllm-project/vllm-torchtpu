@@ -57,8 +57,8 @@ from tests.runner.runner_input_test_utils import (
     attention_layer_mock as _attention_layer_mock,
 )
 from vllm_torchtpu import utils
-from vllm_torchtpu.kv_cache_materializer import PoolPageLayout
 from vllm_torchtpu.core.runner_slot_mamba import RunnerSlotMambaSpec
+from vllm_torchtpu.kv_cache_materializer import PoolPageLayout
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
     PallasAttentionBackendImpl,
@@ -659,6 +659,11 @@ def _spec_runner(unified: bool):
     runner.shared_kv_cache_layers = {}
     runner.runner_only_attn_layers = set()
     runner.speculative_config = None
+    runner.pcp_manager = None
+    runner.model_config = SimpleNamespace(is_attention_free=False)
+    runner.parallel_config = SimpleNamespace(
+        decode_context_parallel_size=1, prefill_context_parallel_size=1
+    )
     runner.kv_cache_manager = KVCacheManager(runner)
     runner.get_kv_cache_spec = TPUModelRunner.get_kv_cache_spec.__get__(runner)
     return runner
@@ -756,6 +761,96 @@ def test_bind_folded_dsa_caches_gives_rope_and_indexer_arrays():
     assert bound_pool is pool
     assert tuple(rope.shape) == tuple(rope_spec.shape)
     assert rope.dtype == rope_spec.torch_dtype
+    indexer = kv_caches[k_cache.prefix]
+    assert indexer.dtype == torch.uint8
+    assert indexer.shape[0] == num_blocks
+    assert indexer[0].numel() == 132 * block_size
+    assert mla.mla_kv_spec == (nope_spec, rope_spec)
+    assert k_cache.metadata_layer_name == "model.layers.3.self_attn.attn"
+    assert runner.kv_cache_side_tensors == [rope, indexer]
+
+
+def test_folded_dsa_turboquant_spec_pool_page_and_bind():
+    """On the unified pool under turboquant_4bit_nc, NoPE halves to 256 B/tok
+    (uint32[num_blocks, block_size//2, 128]), RoPE+norm is 128 B/tok, and the
+    folded MLA page is (256 + 128 + 132) = 516 B/tok."""
+    runner = _spec_runner(unified=True)
+    block_size, num_blocks = 256, 3
+    runner.block_size = block_size
+    runner.kv_cache_dtype = torch.uint8
+    runner.cache_config = runner.vllm_config.cache_config = CacheConfig(
+        block_size=block_size,
+        gpu_memory_utilization=0.9,
+        cache_dtype="turboquant_4bit_nc",
+    )
+    k_cache = MagicMock(spec=DeepseekV32IndexerCache)
+    k_cache.prefix = "model.layers.3.self_attn.indexer.k_cache"
+    k_cache.head_dim = 129
+    k_cache.metadata_layer_name = None
+    mla = MagicMock(spec=MLAAttention)
+    mla.num_kv_heads = 1
+    mla.head_size = 576
+    mla.use_sparse = True
+    layers = {
+        k_cache.prefix: k_cache,
+        "model.layers.3.self_attn.attn": mla,
+        "model.layers.4.self_attn": DummyMamba(),
+    }
+    with (
+        patch.object(
+            TpuPlatform, "_find_non_ssm_backend", return_value=PallasMLAttentionBackend
+        ),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config",
+            return_value=layers,
+        ),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.folded_dsa_indexer_caches",
+            return_value={"model.layers.3.self_attn.attn": k_cache},
+        ),
+    ):
+        specs = runner.get_kv_cache_spec()
+
+    assert set(specs) == {"model.layers.3.self_attn.attn", "model.layers.4.self_attn"}
+    spec = specs["model.layers.3.self_attn.attn"]
+    assert isinstance(spec, MLAAttentionSpec)
+    assert spec.page_size_bytes == (256 + 128 + 132) * block_size
+    assert specs["model.layers.4.self_attn"].page_size_bytes == spec.page_size_bytes
+
+    group = SimpleNamespace(
+        layer_names=["model.layers.3.self_attn.attn"], kv_cache_spec=spec
+    )
+    pool_page = runner.kv_cache_manager._folded_dsa_pool_page(
+        SimpleNamespace(kv_cache_groups=[group]),
+        {"model.layers.3.self_attn.attn": k_cache},
+        {0: block_size},
+    )
+    assert pool_page == PoolPageLayout(torch.uint32, (128 + 132) * block_size)
+
+    nope_spec, rope_spec = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+        num_blocks, block_size, 576, "turboquant_4bit_nc"
+    )
+    assert tuple(nope_spec.shape) == (num_blocks, block_size // 2, 128)
+    assert tuple(rope_spec.shape) == (num_blocks, block_size // 4, 128)
+    pool = torch.zeros(nope_spec.shape, dtype=nope_spec.torch_dtype)
+    runner.vllm_config.compilation_config.static_forward_context = {
+        "model.layers.3.self_attn.attn": mla
+    }
+    kv_caches = {"model.layers.3.self_attn.attn": pool}
+    with (
+        patch("vllm_torchtpu.runner.kv_cache_manager.synchronize_tensors"),
+        patch("vllm_torchtpu.runner.kv_cache_manager.mla_dispatch.admit_layer"),
+    ):
+        runner.kv_cache_manager._bind_folded_dsa_caches(
+            kv_caches,
+            SimpleNamespace(num_blocks=num_blocks, kv_cache_groups=[group]),
+            {"model.layers.3.self_attn.attn": k_cache},
+        )
+
+    bound_pool, rope = kv_caches["model.layers.3.self_attn.attn"]
+    assert bound_pool is pool
+    assert tuple(rope.shape) == (num_blocks, block_size // 4, 128)
+    assert rope.dtype == torch.uint32
     indexer = kv_caches[k_cache.prefix]
     assert indexer.dtype == torch.uint8
     assert indexer.shape[0] == num_blocks
