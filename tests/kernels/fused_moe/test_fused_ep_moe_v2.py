@@ -754,6 +754,58 @@ def test_split_stages_with_a_reordered_gather_are_bit_exact(sharded_plan):
     assert not np.array_equal(np.asarray(wrong), np.asarray(fused))
 
 
+@pytest.mark.parametrize("split_div", [2, 4], ids=["half", "quarter"])
+def test_split_stages_with_two_slabs_are_bit_exact(split_div):
+    """4-tuple split-slab compute (g0, g1, rs0, rs1) matches fused bit for bit."""
+    mesh = _mesh()
+    ep = mesh.shape[AXIS]
+    hidden, inter, e_total = SMALL["hidden"], SMALL["inter"], SMALL["e_total"]
+    tokens, topk = SMALL["tokens"], SMALL["topk"]
+    t_local = tokens // ep
+    s0 = t_local // split_div
+    assert 0 < s0 < t_local
+
+    weights = _make_weights(
+        mesh,
+        26,
+        hidden=hidden,
+        inter=inter,
+        e_total=e_total,
+        weight_format=WeightFormat.FP8,
+    )
+    x, gating = _make_inputs(mesh, 27, tokens=tokens, hidden=hidden, e_total=e_total)
+    common = dict(
+        topk=topk,
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP8,
+        sharded_plan=True,
+    )
+    fused = fused_ep_moe_v2(x, *weights, gating, **common)
+
+    q_all, rs_all = jax.jit(kernel.rowquant_fp8)(x)
+    q_shards = np.asarray(q_all).reshape(ep, t_local, hidden // 128, 128)
+    rs_shards = np.asarray(rs_all).reshape(ep, t_local, 1)
+    g0_local = q_shards[:, :s0].reshape(ep * s0, hidden // 128, 128)
+    g1_local = q_shards[:, s0:].reshape(ep * (t_local - s0), hidden // 128, 128)
+    shard = NamedSharding(mesh, P(AXIS))
+    g0 = jax.device_put(np.concatenate([g0_local] * ep, axis=0), shard)
+    g1 = jax.device_put(np.concatenate([g1_local] * ep, axis=0), shard)
+    rs0 = jax.device_put(rs_shards[:, :s0].reshape(ep * s0, 1), shard)
+    rs1 = jax.device_put(rs_shards[:, s0:].reshape(ep * (t_local - s0), 1), shard)
+
+    split = fused_ep_moe_v2(
+        x,
+        *weights,
+        gating,
+        stage="compute",
+        routed=(g0, g1, rs0, rs1),
+        **common,
+    )
+    np.testing.assert_array_equal(np.asarray(split), np.asarray(fused))
+
+
 @pytest.fixture(scope="module")
 def production_weights():
     """The Qwen3.5-397B MoE weights, fp8 e4m3 with per-channel scales.

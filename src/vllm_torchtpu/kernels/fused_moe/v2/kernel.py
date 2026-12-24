@@ -902,6 +902,10 @@ def _build_fused_ep_moe_kernel(
     viewed per expert. Each slot then stages an expert's whole padded table
     and the FFN reads only its first K / rhs_qb rows, so the result is the
     unpadded build's bit for bit.
+
+    `lhs_split_rows`: row count of the first activation slab when gathered
+    activations arrive as a two-slab tuple `(lhs_hbm, lhs_hbm1)`; `0` means a
+    single activation slab.
     """
     if pad_scale_rows and weight_format != host.WeightFormat.FP4:
         raise ValueError(
@@ -2119,9 +2123,10 @@ def _build_fused_ep_moe_kernel(
                     wait_gather_window(copy_base, copy_slot)
 
                 def issue_input_chunk(column):
-                    # Static slices, no runtime branch/fori_loop in the DMA path.
-                    # Source groups occupy the first tile_m // 16 columns. Final LLO
-                    # must confirm their issue positions and available runway.
+                    # Static slices, no fori_loop in the DMA path (split-LHS
+                    # builds use a scalar pl.when branch per row to pick slab 0
+                    # vs slab 1). Source groups occupy the first tile_m // 16
+                    # columns. Final LLO must confirm their issue positions.
                     if column < tile_m // 16:
                         for r in range(16):
                             dst_row = column * 16 + r
@@ -2898,6 +2903,21 @@ def _build_fused_ep_moe_kernel(
                     f"{what}, and it is "
                     f"{'present' if operand is not None else 'absent'}"
                 )
+        is_split_operand = isinstance(act_q_gathered, tuple)
+        if is_split_operand != (lhs_split_rows > 0):
+            raise ValueError(
+                f"act_q_gathered split mismatch: got "
+                f"{'tuple' if is_split_operand else 'array'} for "
+                f"lhs_split_rows={lhs_split_rows}"
+            )
+        if is_split_operand and (
+            len(act_q_gathered) != 2 or act_q_gathered[0].shape[0] != lhs_split_rows
+        ):
+            raise ValueError(
+                f"Split act_q_gathered must be a 2-tuple with "
+                f"act_q_gathered[0].shape[0] == {lhs_split_rows}; got "
+                f"{tuple(a.shape for a in act_q_gathered)}"
+            )
         act_scale_arg = (
             (
                 act_scales.reshape(

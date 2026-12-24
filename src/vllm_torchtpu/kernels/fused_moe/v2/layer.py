@@ -668,6 +668,11 @@ def fused_ep_moe_v2(
         raise ValueError(f"stage must be fused, route or compute; got {stage!r}")
     if (routed is not None) != (stage == "compute"):
         raise ValueError('routed is passed exactly when stage == "compute"')
+    if routed is not None and len(routed) == 4 and not form.quantized_activations:
+        raise ValueError(
+            "4-tuple split routed compute requires a quantized-activation "
+            f"weight format; got {weight_format!r}"
+        )
     if gather_positions is not None:
         gather_positions = tuple(int(i) for i in gather_positions)
         if stage != "compute" or tuple(sorted(gather_positions)) != tuple(range(ep)):
@@ -688,6 +693,11 @@ def fused_ep_moe_v2(
         groups=token_replica_groups,
         row_alignment=U32_SUBLANE_TILE,
     )
+    if routed is not None and len(routed) == 4 and len(token_layout.groups[0]) > 1:
+        raise NotImplementedError(
+            "4-tuple split routed compute does not support multi-rank "
+            "token_replica_groups"
+        )
     t_local = token_layout.local_rows
     # route pads its outputs to these rows, which the torch op's fake can size
     # without a guard on the token count; compute drops the padding again.
@@ -1053,7 +1063,11 @@ def fused_ep_moe_v2(
         # trade measures +2.80% at 2048 local tokens and negative at every
         # smaller shape, so it is taken only where the routing plan in front
         # of the collective is longer than the scatters behind it. Same bits
-        # either way; only the queue moves.
+        # either way; only the queue moves. For split 2-tuple activations
+        # (g0, g1), g0 starts before the second half of output projection + mHC
+        # and is anchored upstream; barriering only (slab_row, q_g[1]) lets g0
+        # finish overlapping independently while still ordering the second
+        # all-gather against routing's slab scatter.
         if not use_split_sc and t_local >= AGQ_MIN_LOCAL_TOKENS:
             if isinstance(q_g, tuple):
                 slab_row, q_g1 = lax.optimization_barrier((slab_row, q_g[1]))
@@ -1313,7 +1327,9 @@ def fused_ep_moe_v2(
         return q_l, topk_weights, packed[None, :]
 
     def compute_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases_routed):
-        """stage="compute": the layer from route's outputs, rows gathered."""
+        """stage="compute": consumes 3-tuple (q_g, weights, payload) or 4-tuple
+        split-slab (g0, g1, rs0, rs1) where g0/g1 hold gathered FP8 rows for
+        halves [0, s0) and [s0, t_local) and rs0/rs1 hold local row scales."""
         if routed is not None and len(routed) == 4:
             *scales_gating_biases, g0, g1, rs0, rs1 = scales_gating_biases_routed
             (
@@ -1323,7 +1339,7 @@ def fused_ep_moe_v2(
                 hash_l,
                 score_bias_l,
                 expert_slot_l,
-                expert_load_l,
+                _expert_load_l,
                 bias_it,
             ) = unpack_operands(scales_gating_biases)
             row_scale_l = jnp.concatenate([rs0, rs1], axis=0)
@@ -1353,7 +1369,7 @@ def fused_ep_moe_v2(
                 w2s_l,
                 bias_it,
                 x_l.dtype,
-                expert_load_l,
+                None,
             )
         *scales_gating_biases, q_g, topk_weights, packed = scales_gating_biases_routed
         w1s_l, w2s_l, _, _, _, _, _, bias_it = unpack_operands(scales_gating_biases)
@@ -1475,10 +1491,11 @@ def fused_ep_moe_v2(
         stage,
         gather_positions,
         logical_intermediate_size,
+        len(routed) if routed is not None else 0,
         (
             routed[0].shape[0] // ep
             if (stage == "compute" and routed is not None and len(routed) == 4)
-            else (len(routed) if routed is not None else 0)
+            else 0
         ),
     )
     body, out_specs = {
