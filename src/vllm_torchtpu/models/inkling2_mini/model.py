@@ -672,7 +672,7 @@ class Inkling2Attention(nn.Module):
         )
         # Built here, not in the traced forward: Dynamo cannot trace building
         # a jax_op.
-        self.gate_fence = optimization_barrier_op() if sequence_parallel else None
+        self.fence = optimization_barrier_op() if sequence_parallel else None
 
     def stack_q_rel_sink(self) -> None:
         """Builds the decode kernel's (``ops/q_rel_sink.py``) stacked copies of
@@ -958,11 +958,16 @@ class Inkling2Attention(nn.Module):
         runs there over all rows, and a second all-to-all returns each row's
         head outputs for the gate and the output projection."""
         rows_proj = self.rows
-        assert rows_proj is not None and self.gate_fence is not None
+        assert rows_proj is not None and self.fence is not None
         rows, dtype, size = xq.shape[0], xq.dtype, shard.size
+        if rows_proj.send is not None:
+            # A local layer's one input, materialized once: fused into the
+            # projections' operands, its mix and norm run again per output
+            # tile of each.
+            xq = self.fence(xq)
         # Unfused from the gating after the exchange, so the gate's matmul can
         # run while the head outputs are in flight.
-        gate = self.gate_fence(rows_proj("gate_attn", xq))
+        gate = self.fence(rows_proj("gate_attn", xq))
         q = rows_proj("wq_du", xq).view(rows, -1, self.head_dim)
         q = l2_clip(q, self.qk_clip, rows_proj.q_scale).to(dtype)
         # Block d of [size, rows, width]: rank d's heads' rel (clipped by the
