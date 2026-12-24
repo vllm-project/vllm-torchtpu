@@ -55,6 +55,8 @@ from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_mla_kernel
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 _NOPE_DIM = kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES  # 512
 _ROPE_DIM = kv_cache_utils.TILE_LANE_BYTES // 2  # 64
+_LOG2E = 1.4426950408889634
+_LN2 = 0.6931471805599453
 
 
 def cdiv(a: int, b: int) -> int:
@@ -69,12 +71,13 @@ def align_to(x: int, a: int) -> int:
 def select_swa_bq(num_tokens: int, prefix_pad: int) -> int:
     """Choose a query tile size ``bq`` dividing ``prefix_pad`` (multiple of 128).
 
-    - Prefill (``T >= 128``): ``bq = 64`` (4096 query rows at H=64 -> amortizes
-      KV unpack/DMA over 64 queries while keeping ~28 MB VMEM well within v7x).
-    - Decode / MTP (``T < 128``): ``bq = 1`` (zero padded query rows for
-      q_len=1 decode and q_len=6 MTP5; 8x less decode FLOPs/VMEM than bq=8).
+    - Prefill (``T >= 128``): ``bq = 64`` (sub-chunked at ``q_chunk = 16`` inside
+      the kernel so KV unpack is amortized across 64 queries with minimal VMEM
+      register pressure).
+    - Decode / MTP (``T < 128``): ``bq = 8`` (covers q_len=6 MTP5 in one tile
+      per sequence and keeps 8-sublane LSE alignment).
     """
-    target = 64 if num_tokens >= 128 else 1
+    target = 64 if num_tokens >= 128 else 8
     bq = min(target, prefix_pad)
     while bq > 1 and prefix_pad % bq != 0:
         bq //= 2
@@ -447,29 +450,29 @@ def _swa_window_lse_merge_kernel(
         k_rope = jnp.where(valid_r, k_rope, 0)
         return k_nope, k_rope, k_base, k_valid_end
 
-    def _load_prefix_lse(slot):
-        if num_q_heads % 128 == 0 and bq >= 8:
-            return bpref_lse_x2_ref.at[slot, pl.ds(0, bq)][...].reshape(
-                bq * num_q_heads
+    def _load_prefix_lse_chunk(slot, c_start: int, chunk_q: int):
+        if num_q_heads % 128 == 0 and chunk_q >= 8:
+            return bpref_lse_x2_ref.at[slot, pl.ds(c_start, chunk_q)][...].reshape(
+                chunk_q * num_q_heads
             )
-        for i in range(bq):
+        for i in range(chunk_q):
             start = i * num_q_heads
-            lse_a_1d_ref[pl.ds(start, num_q_heads)] = bpref_lse_x2_ref.at[slot, i][
-                :num_q_heads
-            ]
+            lse_a_1d_ref[pl.ds(start, num_q_heads)] = bpref_lse_x2_ref.at[
+                slot, c_start + i
+            ][:num_q_heads]
         return lse_a_1d_ref[...]
 
-    def _store_merged_lse(slot, merged_lse):
+    def _store_merged_lse_chunk(slot, c_start: int, chunk_q: int, merged_lse):
         assert blse_out_x2_ref is not None and lse_out_1d_ref is not None
-        if num_q_heads % 128 == 0 and bq >= 8:
-            blse_out_x2_ref.at[slot, pl.ds(0, bq)][...] = merged_lse.reshape(
-                bq, num_q_heads
+        if num_q_heads % 128 == 0 and chunk_q >= 8:
+            blse_out_x2_ref.at[slot, pl.ds(c_start, chunk_q)][...] = merged_lse.reshape(
+                chunk_q, num_q_heads
             )
             return
         lse_out_1d_ref[...] = merged_lse
-        for i in range(bq):
+        for i in range(chunk_q):
             start = i * num_q_heads
-            blse_out_x2_ref.at[slot, i][:num_q_heads] = lse_out_1d_ref[
+            blse_out_x2_ref.at[slot, c_start + i][:num_q_heads] = lse_out_1d_ref[
                 pl.ds(start, num_q_heads)
             ]
 
@@ -513,65 +516,79 @@ def _swa_window_lse_merge_kernel(
         bi_slot, use_prefix, prefix_len, local_q_off, curr_len
     )
 
-    q_nope_2d = bq_nope_x2_ref.at[bi_slot][...].reshape(bq * num_q_heads, nope_dim)
-    q_pe_64 = bq_pe_x2_ref.at[bi_slot][...].reshape(bq * num_q_heads, _ROPE_DIM)
-    q_pe_128 = jnp.pad(q_pe_64, ((0, 0), (0, 128 - _ROPE_DIM)))
-
-    # Split-Q attention scores: Q_nope @ K_nope^T + Q_pe @ K_pe^T (no [T, H, 640]!).
-    s = jnp.einsum(
-        "nd,md->nm", q_nope_2d, k_nope, preferred_element_type=jnp.float32
-    ) + jnp.einsum("nd,md->nm", q_pe_128, k_rope, preferred_element_type=jnp.float32)
-    s *= sm_scale * k_scale
-
-    # Causal + sliding-window mask: 0 <= q_pos - k_pos < window_size & valid key.
-    q_pos = (
-        prefix_len
-        + local_q_off
-        + lax.broadcasted_iota(jnp.int32, (bq * num_q_heads, 1), 0) // num_q_heads
-    )
+    q_chunk = 16 if bq >= 16 and bq % 16 == 0 else bq
+    num_q_chunks = bq // q_chunk
     k_col = lax.broadcasted_iota(jnp.int32, (1, bkv), 1)
     k_pos = k_base + k_col
-    keep = (
-        (k_pos >= 0)
-        & (k_col < k_valid_end)
-        & ((q_pos - k_pos).astype(jnp.uint32) < jnp.uint32(window_size))
+    k_valid_2d = (k_pos >= 0) & (k_col < k_valid_end)
+    score_scale_log2 = sm_scale * k_scale * _LOG2E
+    q_iota_base = (
+        lax.broadcasted_iota(jnp.int32, (q_chunk * num_q_heads, 1), 0) // num_q_heads
     )
-    s = jnp.where(keep, s, jnp.finfo(jnp.float32).min)
 
-    # Bank B softmax & value accumulation (native 1-pass bf16 MXU, 512-wide only).
-    m_b = jnp.max(s, axis=1)  # [bq * H] f32
-    p = jnp.exp(s - m_b[:, None])
-    l_b = jnp.sum(p, axis=1)  # [bq * H] f32
-    pv_b = jnp.einsum(
-        "nm,md->nd", p.astype(q_dtype), k_nope, preferred_element_type=jnp.float32
-    )
-    lse_b = m_b + jnp.log(l_b)  # [bq * H] f32
+    # Sub-chunk queries into q_chunk=16 blocks so live VMEM stays compact (~6 MB)
+    # and LLO can interleave MXU (QK^T / PV) with VPU (exp2 softmax / LSE merge).
+    for c_idx in range(num_q_chunks):
+        c_start = c_idx * q_chunk
+        q_nope_2d = bq_nope_x2_ref.at[bi_slot, pl.ds(c_start, q_chunk)][...].reshape(
+            q_chunk * num_q_heads, nope_dim
+        )
+        q_pe_64 = bq_pe_x2_ref.at[bi_slot, pl.ds(c_start, q_chunk)][...].reshape(
+            q_chunk * num_q_heads, _ROPE_DIM
+        )
+        q_pe_128 = jnp.pad(q_pe_64, ((0, 0), (0, 128 - _ROPE_DIM)))
 
-    # Exact float32 online LSE merge with Bank A using 1 scalar reciprocal per
-    # (token, head) instead of dividing across all 512 latent dimensions.
-    # k_scale is folded into wb so pv_b needs no separate elementwise scaling.
-    lse_a = _load_prefix_lse(bi_slot)  # [bq * H] f32
-    finite_a = (lse_a > -jnp.inf) & (lse_a < jnp.inf)
-    safe_la = jnp.where(finite_a, lse_a, -jnp.inf)
-    m_ab = jnp.maximum(safe_la, lse_b)
-    alpha_a = jnp.where(finite_a, jnp.exp(safe_la - m_ab), 0.0)
-    alpha_b = jnp.exp(m_b - m_ab)
-    denom = alpha_a + alpha_b * l_b
-    inv_denom = lax.div(jnp.ones_like(denom), denom)
-    wa = alpha_a * inv_denom
-    wb = alpha_b * inv_denom * k_scale
+        # Split-Q attention scores in log2 frame (no [T, H, 640] concat!).
+        s_log2 = (
+            jnp.einsum(
+                "nd,md->nm", q_nope_2d, k_nope, preferred_element_type=jnp.float32
+            )
+            + jnp.einsum(
+                "nd,md->nm", q_pe_128, k_rope, preferred_element_type=jnp.float32
+            )
+        ) * score_scale_log2
 
-    out_a = (
-        bpref_out_x2_ref.at[bi_slot][...]
-        .reshape(bq * num_q_heads, nope_dim)
-        .astype(jnp.float32)
-    )
-    merged = wa[:, None] * out_a + wb[:, None] * pv_b
-    bo_x2_ref.at[bo_slot][...] = merged.astype(q_dtype).reshape(
-        bq, num_q_heads, nope_dim
-    )
-    if return_lse:
-        _store_merged_lse(bo_slot, m_ab + jnp.log(denom))
+        # Causal + sliding-window mask: 0 <= q_pos - k_pos < window_size.
+        q_pos = prefix_len + local_q_off + c_start + q_iota_base
+        keep = k_valid_2d & (
+            (q_pos - k_pos).astype(jnp.uint32) < jnp.uint32(window_size)
+        )
+        s_log2 = jnp.where(keep, s_log2, jnp.finfo(jnp.float32).min)
+
+        # Single-cycle hardware exp2 softmax + 1-pass bf16 PV (512-wide only).
+        m_b_log2 = jnp.max(s_log2, axis=1)  # [q_chunk * H] f32
+        p = jnp.exp2(s_log2 - m_b_log2[:, None])
+        l_b = jnp.sum(p, axis=1)  # [q_chunk * H] f32
+        pv_b = jnp.einsum(
+            "nm,md->nd", p.astype(q_dtype), k_nope, preferred_element_type=jnp.float32
+        )
+        m_b = m_b_log2 * _LN2
+        lse_b = m_b + jnp.log(l_b)  # [q_chunk * H] f32
+
+        # Exact float32 online LSE merge with Bank A using 1 scalar reciprocal per
+        # (token, head) and folding k_scale into wb.
+        lse_a = _load_prefix_lse_chunk(bi_slot, c_start, q_chunk)
+        finite_a = (lse_a > -jnp.inf) & (lse_a < jnp.inf)
+        safe_la = jnp.where(finite_a, lse_a, -jnp.inf)
+        m_ab = jnp.maximum(safe_la, lse_b)
+        alpha_a = jnp.where(finite_a, jnp.exp(safe_la - m_ab), 0.0)
+        alpha_b = jnp.exp(m_b - m_ab)
+        denom = alpha_a + alpha_b * l_b
+        inv_denom = lax.div(jnp.ones_like(denom), denom)
+        wa = alpha_a * inv_denom
+        wb = alpha_b * inv_denom * k_scale
+
+        out_a = (
+            bpref_out_x2_ref.at[bi_slot, pl.ds(c_start, q_chunk)][...]
+            .reshape(q_chunk * num_q_heads, nope_dim)
+            .astype(jnp.float32)
+        )
+        merged = wa[:, None] * out_a + wb[:, None] * pv_b
+        bo_x2_ref.at[bo_slot, pl.ds(c_start, q_chunk)][...] = merged.astype(
+            q_dtype
+        ).reshape(q_chunk, num_q_heads, nope_dim)
+        if return_lse:
+            _store_merged_lse_chunk(bo_slot, c_start, q_chunk, m_ab + jnp.log(denom))
 
     _send_out(q_start, t_len, bo_slot, wait=False)
 
@@ -1056,17 +1073,18 @@ def sparse_mla_swa_window_lse_merge(
         scratch_shapes.append(
             pltpu.VMEM((2, lse_vmem_rows, num_l_heads), jnp.float32)  # blse_out_x2
         )
+    q_chunk = 16 if bq >= 16 and bq % 16 == 0 else bq
     scratch_shapes.extend(
         [
             pltpu.VMEM((2, bkv, 128), jnp.uint32),  # bkv_nope_x2 (unified prefix+curr!)
             pltpu.VMEM((2, bkv, 128), jnp.float32),  # bcurr_rope_x2
             pltpu.VMEM((2, *prefix_rope_buf.shape[1:]), prefix_rope_buf.dtype),
-            pltpu.VMEM((bq * num_q_heads,), jnp.float32),  # lse_a_1d_ref
+            pltpu.VMEM((q_chunk * num_q_heads,), jnp.float32),  # lse_a_1d_ref
         ]
     )
     if return_lse:
         scratch_shapes.append(
-            pltpu.VMEM((bq * num_q_heads,), jnp.float32)  # lse_out_1d_ref
+            pltpu.VMEM((q_chunk * num_q_heads,), jnp.float32)  # lse_out_1d_ref
         )
     scratch_shapes.append(pltpu.SemaphoreType.DMA((10 if return_lse else 9, 2)))
 
