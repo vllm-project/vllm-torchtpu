@@ -1591,8 +1591,15 @@ def _merge_kernel_t(c_ref, o_ref, *, topk: int, f32_blocks: bool = False):
     across lanes on the XLU. ``c_ref [dcp, Bt, G * 2 * topk]``, ``o_ref
     [Bt, G * topk]``. `f32_blocks`: the blocks stay f32 (exact integers
     below 2**24), so the lowest-block reduction is a chain of f32 mins."""
-    dcp, block_t, width = c_ref.shape
-    ranks = [c_ref[r].T for r in range(dcp)]  # [width, Bt] each
+    ranks = [c_ref[r].T for r in range(c_ref.shape[0])]  # [width, Bt] each
+    out = _merge_ranks_t(ranks, topk=topk, f32_blocks=f32_blocks)
+    o_ref[...] = (out.astype(jnp.int32) if f32_blocks else out).T
+
+
+def _merge_ranks_t(ranks, *, topk: int, f32_blocks: bool = False):
+    """`_merge_kernel_t`'s picks from each rank's transposed block ``[G * 2 *
+    topk, Bt]``: ``[G * topk, Bt]`` (f32 when `f32_blocks`)."""
+    width = ranks[0].shape[0]
     out = []
     for g in range(width // (2 * topk)):
         base = g * 2 * topk
@@ -1601,8 +1608,7 @@ def _merge_kernel_t(c_ref, o_ref, *, topk: int, f32_blocks: bool = False):
         if not f32_blocks:
             b = b.astype(jnp.int32)
         out.append(_merge_lists_t(s, b, topk))
-    out = jnp.concatenate(out, axis=0)
-    o_ref[...] = (out.astype(jnp.int32) if f32_blocks else out).T
+    return jnp.concatenate(out, axis=0)
 
 
 def _merge_lists_t(s: jax.Array, b: jax.Array, topk: int) -> jax.Array:

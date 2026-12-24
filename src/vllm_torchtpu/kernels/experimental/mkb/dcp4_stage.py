@@ -11,9 +11,10 @@ head, `TPU_MINIMAX_M3_MSA_DECODE_ONE_CALL`), then the bf16 reduce-scatter of
 the partials. This call runs the steps between the indexer and the
 reduce-scatter:
 
-1. barrier with the peers; remote DMAs of this rank's query heads and packed
-   candidates into every peer's slot ``[rank]`` start at once (the query heads
-   first: they do not depend on the indexer);
+1. barrier with the peers; remote DMAs of this rank's packed candidates and
+   query heads into every peer's slot ``[rank]`` start at once (the
+   candidates first: the selection waits for them, the query heads only the
+   attention);
 2. the merge kernel's body over the gathered candidates, each KV head's page
    keys of the selection this rank holds (`msa_dcp._attend_selected`'s
    integer arithmetic) and the work list kernel's body (`_work_list_kernel`);
@@ -106,17 +107,28 @@ def eligible(
 
 
 def _merge_body(num_tokens: int):
-    """The candidate merge body for `num_tokens` rows, its row block and the
-    rows padded to whole blocks (zeros; their picks are never read). Always
-    the transposed body on whole 128-row tiles: the lane-reduction body
-    (`msa_dcp._merge_kernel`, which `merge_head_candidates` takes below 128
-    rows and at 192) compiles to ~7.4k-9.2k bundles at 16-192 rows against
+    """The candidate merge's row block and the rows padded to whole blocks
+    (zeros; their picks are never read) for `num_tokens` rows. Always the
+    transposed body (`msa_dcp._merge_ranks_t`) on whole 128-row tiles: the
+    lane-reduction body (`msa_dcp._merge_kernel`, which
+    `merge_head_candidates` takes below 128 rows and at 192) compiles to ~7.4k-9.2k bundles at 16-192 rows against
     1.3k / 1.9k for the transposed one at 128 / 256 rows (tpu7x), and both
     pick the same blocks."""
     rows = -(-num_tokens // msa_dcp._TRANSPOSED_ROWS) * msa_dcp._TRANSPOSED_ROWS
     block_t = min(msa_dcp._MERGE_BLOCK_TOKENS, rows)
     padded = -(-rows // block_t) * block_t
-    return msa_dcp._merge_kernel_t, block_t, padded
+    return block_t, padded
+
+
+def _cand_pack(num_tokens: int, width: int) -> tuple[int, int]:
+    """How the stage packs its ``[T, width]`` f32 candidates for the
+    exchange: ``(pieces, rows)``, the rows ``[j * rows, (j + 1) * rows)`` side
+    by side as lane block ``j`` of a ``[rows, pieces * width]`` buffer.
+    ``width`` 64 (2 KV heads, topk 16) fills half of each 128-lane tile row,
+    so sent as is half of the copied bytes are tile padding."""
+    pieces = 128 // width if width < 128 and 128 % width == 0 else 1
+    rows = -(-num_tokens // pieces)
+    return pieces, -(-rows // 8) * 8
 
 
 def _block(ref, block_shape, index):
@@ -162,7 +174,7 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
         out_ref,  # [G * Hg, T, D]
         lse_ref,  # [G, tiles, 1, Hg * Bq]
         q_all,  # [dcp Hl, T, D]
-        cand_all,  # [dcp, T, G * 2 * topk]
+        cand_all,  # [dcp, rows, pieces * G * 2 * topk] packed (`_cand_pack`)
         sel_ref,  # [T, G * topk] i32
         selected_ref,  # [G, T, topk] i32 this rank's page keys
         rows_ref,  # [G * tiles, Bq * topk] i32
@@ -194,7 +206,7 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
             interpret,
         )
 
-    # 1. Every rank is in the call; its query heads go out first.
+    # 1. Every rank is in the call; its candidates go out first.
     if not interpret and not local:
         barrier = pltpu.get_barrier_semaphore()
         for k in peers:
@@ -203,32 +215,49 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
                 device_id_type=pl.DeviceIdType.MESH,
             )
         pl.semaphore_wait(barrier, dcp - 1)
+    # This rank's candidates packed (`_cand_pack`) into its own slot, which
+    # goes out to every peer's slot ``[me]``; they go out before the query
+    # heads, which the attention needs only after the selection.
+    width = cand_ref.shape[1]
+    pieces, pk_rows = _cand_pack(num_tokens, width)
+    if pieces * pk_rows > num_tokens:
+        cand_all[me] = jnp.zeros(cand_all.shape[1:], cand_all.dtype)
+    for j in range(pieces):
+        n = min(pk_rows, num_tokens - j * pk_rows)
+        if n > 0:
+            cand_all[me, :n, j * width : (j + 1) * width] = cand_ref[
+                j * pk_rows : j * pk_rows + n
+            ]
+    for k in peers:
+        remote(cand_all.at[me], cand_all.at[me], _CAND, k).start()
     mine = pl.ds(pl.multiple_of(me * num_heads, num_heads), num_heads)
     if not q_gathered:
         for k in peers:
             remote(q_ref, q_all.at[mine], _Q, k).start()
-    own_rows = pl.ds(0, num_tokens)
-    for k in peers:
-        remote(cand_ref, cand_all.at[me, own_rows], _CAND, k).start()
-    # Under the gathers: this rank's own slots and the call's scalars.
+    # Under the gathers: this rank's own slot and the call's scalars.
     if not q_gathered:
         q_all[mine] = q_ref[...]
-    cand_all[me, own_rows] = cand_ref[...]
-    merge_kernel, merge_rows, merge_padded = _merge_body(num_tokens)
-    if merge_padded > num_tokens:
-        cand_all[:, num_tokens:] = jnp.zeros(
-            (dcp, merge_padded - num_tokens, cand_all.shape[2]), cand_all.dtype
-        )
+    merge_rows, merge_padded = _merge_body(num_tokens)
     heads_s[0] = jnp.int32(0)
     heads_s[1] = jnp.int32(0)
     offset_s[0] = jnp.int32(0)
     for k in peers:
-        msa_dcp_fused._wait(cand_all.at[0, own_rows], recv_sem.at[_CAND, k])
+        msa_dcp_fused._wait(cand_all.at[0], recv_sem.at[_CAND, k])
 
     # 2. The selection, this rank's page keys of it, the work list.
+    ranks = []
+    for r in range(dcp):
+        packed = cand_all[r].T  # [pieces * width, pk_rows]
+        cols = [packed[j * width : (j + 1) * width] for j in range(pieces)]
+        if pieces * pk_rows < merge_padded:
+            cols.append(
+                jnp.zeros((width, merge_padded - pieces * pk_rows), jnp.float32)
+            )
+        ranks.append(jnp.concatenate(cols, axis=1) if len(cols) > 1 else cols[0])
     for i in range(merge_padded // merge_rows):
-        blk = pl.ds(i * merge_rows, merge_rows)
-        merge_kernel(cand_all.at[:, blk], sel_ref.at[blk], topk=topk)
+        blk = slice(i * merge_rows, (i + 1) * merge_rows)
+        picks = msa_dcp._merge_ranks_t([c[:, blk] for c in ranks], topk=topk)
+        sel_ref[blk] = picks.T
     base = base_ref[...]
     for h in range(g_):
         sel = sel_ref[:num_tokens, h * topk : (h + 1) * topk]
@@ -279,7 +308,7 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
     for k in peers:
         if not q_gathered:
             msa_dcp_fused._wait(q_ref, send_sem.at[_Q, k])
-        msa_dcp_fused._wait(cand_ref, send_sem.at[_CAND, k])
+        msa_dcp_fused._wait(cand_all.at[0], send_sem.at[_CAND, k])
     if merge:
         _merge(me, xchg, had_ref, merged_ref, dcp=dcp, num_kv=g_,
                num_heads=num_heads, parts=parts, num_tokens=num_tokens)
@@ -505,7 +534,8 @@ def _call(
     hbm = pl.BlockSpec(memory_space=pl.ANY)
     # The attention's own scale cache operand (split scales) is attn.operands[-1].
     scale_in = attn.operands[-1]
-    merge_padded = _merge_body(num_tokens)[2]
+    merge_padded = _merge_body(num_tokens)[1]
+    cand_pieces, cand_rows = _cand_pack(num_tokens, width)
     group = group_heads // num_kv  # Hg
     if merge and group % num_heads:
         raise ValueError(f"{group} heads per KV head, {num_heads} per rank")
@@ -523,7 +553,7 @@ def _call(
         # q_all (`q_gathered`: the input holds it; one row stands in).
         pltpu.VMEM(_MIN_TILE if q_gathered else (group_heads, num_tokens, head_dim),
                    q.dtype),
-        pltpu.VMEM((dcp, merge_padded, width), jnp.float32),
+        pltpu.VMEM((dcp, cand_rows, cand_pieces * width), jnp.float32),
         pltpu.VMEM((merge_padded, num_kv * topk), jnp.int32),
         pltpu.VMEM((num_kv, num_tokens, topk), jnp.int32),
         pltpu.VMEM((num_kv * tiles, parts.block_q * topk), jnp.int32),
