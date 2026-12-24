@@ -379,6 +379,9 @@ def _set_env(name: str, value) -> None:
 
 
 def _environment(monkeypatch, topo: Topology, per_layer_tags: bool) -> None:
+    # The workers get the resolved layout passed in; an exported variable
+    # must not hide a regression to reading it.
+    monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     _set_env("TPU_RAIDEN_TRANSFER_PARALLELISM", topo.units)
     _set_env("TPU_RAIDEN_DST_SHARDS", topo.dtp)
     _set_env("TPU_RAIDEN_CONTROLLER_ADDRESS", CONTROLLER)
