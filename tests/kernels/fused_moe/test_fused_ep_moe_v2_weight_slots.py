@@ -537,7 +537,7 @@ def test_staging_slots_get_the_unplaced_density_choices(logical, slots, tokens):
 def test_the_unplaced_slab_decides_at_the_one_tile_bound():
     """At 8 x 48 x 128 = 49,152 rows the unplaced slab sits on the bound and
     the placed one (49,280) just past it: occupied slots alone would flip
-    both choices; the unplaced slab keeps the unplaced build's."""
+    `push_from_vmem`; the unplaced slab keeps the unplaced build's choice."""
     plain = kernel.density_choices(DENSITY_TILE_M, 49152, 48, DENSITY_EP)
     assert plain == ((32, 64, 96, 128), True)
     occupied_only = kernel.density_choices(
@@ -717,8 +717,8 @@ def test_kernels_make_their_density_choices_from_the_density_inputs(
 ):
     """The 1024-token bucket at EP8, 48 logical experts in 56 slots: counting
     the staging slots puts the placed slab (49,792 rows) under the one-tile
-    bound, which takes the full height ladder and ships from VMEM; the density
-    inputs keep the unplaced build's choices, full tiles and the HBM slab."""
+    bound, which flips `push_from_vmem` to VMEM; the density inputs keep the
+    unplaced build's HBM-slab choice (height rungs stay enabled either way)."""
     info = module.pltpu.get_tpu_info_for_chip(module.pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(module.pltpu, "get_tpu_info", lambda: info)
     placed, unplaced = _slab(8192, 56), _slab(8192, 48)
@@ -747,10 +747,21 @@ def test_kernels_make_their_density_choices_from_the_density_inputs(
 
 
 @pytest.mark.cpu_test
-def test_expert_ffn_blockscale_fused_matches_reference_bit_for_bit():
-    """Fused FP4 FFN epilogue with down_pair_k and on-demand scales is bit-exact."""
+@pytest.mark.parametrize(
+    "hidden,inter,logical_inter,qb",
+    [
+        (1024, 1024, 768, 512),
+        (5120, 2560, 2304, 512),
+        (1024, 1024, None, 512),
+    ],
+    ids=["paired_small", "paired_dsv41_reload", "unpaired_full"],
+)
+def test_expert_ffn_blockscale_fused_matches_reference_bit_for_bit(
+    hidden, inter, logical_inter, qb
+):
+    """Fused FP4 epilogue matches reference across scale reloads and tail pairing."""
     rng = np.random.default_rng(7)
-    rows, hidden, inter, logical_inter, qb = 16, 1024, 1024, 768, 512
+    rows = 16
     act_q = jnp.asarray(rng.normal(scale=0.5, size=(rows, hidden)), jnp.float8_e4m3fn)
     act_scale = jnp.asarray(rng.uniform(0.1, 1.0, (rows, 1)), jnp.float32)
     w1 = jnp.asarray(rng.normal(scale=0.5, size=(hidden, 2 * inter)), jnp.float8_e4m3fn)
@@ -813,7 +824,7 @@ def test_fused_epilogue_vmem_estimate_fits_nbuf3_on_tpu7x():
         weight_format=host.WeightFormat.FP4,
         rhs_qb=512,
         input_slots=3,
-        cache_layout_rows=64,
+        cache_layout_rows=32,
         effective_inter=2304,
         w1_cols=4864,
         fused_epilogue=True,
@@ -825,22 +836,21 @@ def test_fused_epilogue_vmem_estimate_fits_nbuf3_on_tpu7x():
 
 @pytest.mark.cpu_test
 def test_to_slots_pallas_threshold_and_routing_window():
-    """Large prefill uses moe_v2_to_slots Pallas kernel; decode stays vectorized."""
+    """Pairs >= threshold use moe_v2_to_slots; smaller batches stay vectorized."""
     import jax
     from jax import export as jexport
 
     from vllm_torchtpu.kernels.fused_moe.v2 import layer as moe_layer
 
-    assert host.ROUTING_WINDOW == 64
-
-    def _ir(rows):
-        idx = jax.ShapeDtypeStruct((rows, 6), jnp.int32)
-        slots = jax.ShapeDtypeStruct((384, 3), jnp.int32)
+    def _ir(rows, topk=4):
+        idx = jax.ShapeDtypeStruct((rows, topk), jnp.int32)
+        slots = jax.ShapeDtypeStruct((384, 4), jnp.int32)
         rb = jax.ShapeDtypeStruct((), jnp.int32)
         return jexport.export(jax.jit(moe_layer._to_slots), platforms=("tpu",))(
             idx, slots, rb
         ).mlir_module()
 
-    assert "moe_v2_to_slots" not in _ir(128)
-    assert "moe_v2_to_slots" not in _ir(288)
-    assert "moe_v2_to_slots" in _ir(2048)
+    assert "moe_v2_to_slots" not in _ir(128, topk=6)
+    assert "moe_v2_to_slots" not in _ir(1023, topk=4)  # 4092 < 4096
+    assert "moe_v2_to_slots" in _ir(1024, topk=4)  # 4096 >= 4096
+    assert "moe_v2_to_slots" in _ir(2048, topk=6)
