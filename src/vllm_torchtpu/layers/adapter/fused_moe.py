@@ -1135,12 +1135,6 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
     _fused_moe_shared_rs_cache[cache_key] = op
 
 
-def fused_moe_shared_rs_ready(**statics) -> bool:
-    """Whether the fused combine reduce-scatter op for these statics was
-    prebuilt: a traced forward must not build a jax_op on first use."""
-    return _fused_moe_shared_rs_key(**statics) in _fused_moe_shared_rs_cache
-
-
 def fused_moe_gmm_shared(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,

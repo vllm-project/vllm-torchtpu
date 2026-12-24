@@ -297,3 +297,30 @@ def test_fused_op_reads_rank_last(armed):
     names = fm._shared_rs_operand_names(tp_dense=True, stacked=True, e4m3_rows=True)
     assert names[:2] == ["hidden_states", "hidden_row_scale"]
     assert names[-3:] == ["tp_dense_s", "layer", "rank"]
+
+
+def test_per_rank_scalar_under_replicated_spec():
+    """The fused op passes experts_start (a 0-d value that differs per rank)
+    with spec P(), as its op body takes it: each device's shard_map body must
+    read its own buffer, not device 0's."""
+    if len(jax.devices()) < N:
+        pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    devs = jax.devices()[:N]
+    mesh = Mesh(np.array(devs), ("x",))
+    rep = NamedSharding(mesh, P())
+    start = jax.make_array_from_single_device_arrays(
+        (), rep, [jax.device_put(np.int32(18 * i), d) for i, d in enumerate(devs)]
+    )
+    x = jax.device_put(np.zeros(N, np.int32), NamedSharding(mesh, P("x")))
+    f = jax.shard_map(
+        lambda s, x: s.reshape(1) + x,
+        mesh=mesh,
+        in_specs=(P(), P("x")),
+        out_specs=P("x"),
+        check_vma=False,
+    )
+    got = jax.jit(lambda s, x: f(jax.device_put(s, rep), x))(start, x)
+    np.testing.assert_array_equal(np.asarray(got), 18 * np.arange(N))
