@@ -11,33 +11,24 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shared declared-VMEM accounting helpers for GDN and KDA kernel tests.
-
-Each helper takes the kernel package under test as `kernel` (a
-`kernel_package.GdnKernel`), so a test class running against a copy of the
-kernel measures the copy.
-"""
+"""Shared declared-VMEM accounting helpers for GDN and KDA kernel tests."""
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from kernels.gdn.v3.kernel_package import GdnKernel
 
-from vllm_torchtpu.kernels.gdn.v3 import config as v3_config
+from vllm_torchtpu.kernels.gdn.v3 import config, memory_ref, tiling
 
 _RANK_2D = 2
 
 
 def get_vmem_declared_bytes(
-    cfg: v3_config.GDNConfig,
+    cfg: config.GDNConfig,
     conv_state_dim_size: int,
     num_lanes: int,
     num_sublanes: int,
-    *,
-    kernel: GdnKernel,
 ) -> int:
     """Return declared on-chip VMEM bytes from tiling.get_declared_vmem_bytes."""
-    tiling = kernel.tiling
     spec = tiling.VmemTileSpec.from_config(
         cfg=cfg,
         conv_state_dim_size=conv_state_dim_size,
@@ -48,14 +39,11 @@ def get_vmem_declared_bytes(
 
 
 def weight_refs_vmem_bytes(
-    cfg: v3_config.GDNConfig,
+    cfg: config.GDNConfig,
     num_lanes: int,
     num_sublanes: int,
-    *,
-    kernel: GdnKernel,
 ) -> int:
     """Compute VMEM weight footprint from WeightRefs shapes with 2D tiling."""
-    memory_ref, tiling = kernel.memory_ref, kernel.tiling
     f32 = jnp.dtype(jnp.float32)
     num_v_heads = cfg.num_v_heads
     kq_head_dim = cfg.kq_head_dim

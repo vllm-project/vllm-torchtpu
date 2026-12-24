@@ -11,17 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Main's fused Conv1D-GDN v3 kernel tests, run against the Qwen3.5 copy.
+"""Checks of the copies of main's fused Conv1D-GDN v3 kernel tests in
+kernels/gdn here, which run against the Qwen3.5 kernel copy.
 
-Main's GDN v3 test classes read the kernel package from their class attribute
-`kernel` (tests/kernels/gdn/v3/kernel_package.py). Every such class of the
-modules below is subclassed here with the copy's package, so the copy is held
-to the same checks: the kernel tests, and the unified-pool tests (the pool
+The copied suites are the kernel tests and the unified-pool tests (the pool
 state seam, the pooled prefill parity at production shape and the prefill
 checkpoint metadata), since both Qwen3.5 MoE architectures run the copy on the
-unified pool. The TPU-only classes run in TPU CI, the rest on CPU. The copy has
-no KDA (`has_kda=False`), so main's one KDA check (in
-`test_invert_triangular_matrix_rejects_non_dividing_block`) is left out for it.
+unified pool. Each of their test classes reads the kernel package from its class
+attribute `kernel`, the copy's (`COPY`); the checks below hold every class to
+it and keep the suites from reaching a kernel any other way.
 """
 
 import ast
@@ -29,82 +27,62 @@ import inspect
 import pathlib
 
 import pytest
-from kernels import (
-    test_gdn_attention_v3,
-    test_gdn_pooled_prefill_parity,
-    test_v3_pool_state_seam,
+
+from tests.models.qwen3_5.kernels.gdn import (
+    qwen3_5_gdn_kernel_package as kernel_package,
 )
-from kernels.gdn.v3 import kernel_package, test_prefill_ckpt_metadata
+from tests.models.qwen3_5.kernels.gdn import (
+    test_qwen3_5_gdn_attention_v3,
+    test_qwen3_5_gdn_pooled_prefill_parity,
+    test_qwen3_5_gdn_prefill_ckpt_metadata,
+    test_qwen3_5_gdn_v3_pool_state_seam,
+)
 
 COPY_PACKAGE = "vllm_torchtpu.models.qwen3_5.kernels.gdn"
-COPY = kernel_package.GdnKernel(COPY_PACKAGE, has_kda=False)
+COPY = kernel_package.COPY
+# Main's kernel, which the copied suites must not reach.
+_V3 = "vllm_torchtpu.kernels.gdn.v3"
 
-MAIN_SUITES = (
-    test_gdn_attention_v3,
-    test_v3_pool_state_seam,
-    test_gdn_pooled_prefill_parity,
-    test_prefill_ckpt_metadata,
+COPIED_SUITES = (
+    test_qwen3_5_gdn_attention_v3,
+    test_qwen3_5_gdn_v3_pool_state_seam,
+    test_qwen3_5_gdn_pooled_prefill_parity,
+    test_qwen3_5_gdn_prefill_ckpt_metadata,
 )
 
+# tests/, which is on sys.path: `kernels.gdn.v3.x` is tests/kernels/gdn/v3/x.py.
+_TESTS = pathlib.Path(__file__).resolve().parents[2]
+# The repository root, also on sys.path: `tests.models.x` is tests/models/x.py.
+_ROOT = _TESTS.parent
+_COPIES = pathlib.Path(kernel_package.__file__).resolve().parent
+_KERNEL_PACKAGE = pathlib.Path(kernel_package.__file__).resolve()
+# What a scanned module may take from qwen3_5_gdn_kernel_package.py.
+_KERNEL_PACKAGE_NAMES = {"COPY", "GdnKernel"}
 
-def _main_classes(module):
-    """The classes of `module` that take the kernel from `kernel`."""
-    return [
+
+def test_every_test_module_of_the_copies_is_checked():
+    files = {path.name for path in _COPIES.glob("test_*.py")}
+    assert files == {pathlib.Path(m.__file__).name for m in COPIED_SUITES}
+    # pytest imports these modules by file name (no __init__.py), so each keeps
+    # a name apart from main's suite it copies.
+    assert all(name.startswith("test_qwen3_5_") for name in files)
+
+
+def test_every_class_of_the_copied_suites_runs_the_copy():
+    classes = [
         cls
+        for module in COPIED_SUITES
         for cls in vars(module).values()
-        if inspect.isclass(cls)
-        and cls.__module__ == module.__name__
-        and cls.__dict__.get("kernel") is kernel_package.V3
+        if inspect.isclass(cls) and cls.__module__ == module.__name__
     ]
-
-
-def _against_copy(module, base):
-    """`base` with the copy's package, and the marks its module gives it."""
-    name = (
-        f"TestCopy{base.__name__[4:]}"
-        if base.__name__.startswith("Test")
-        else f"Copy{base.__name__}"
-    )
-    cls = type(name, (base,), {"kernel": COPY, "__module__": __name__})
-    marks = getattr(module, "pytestmark", [])
-    for mark in marks if isinstance(marks, list) else [marks]:
-        cls = mark(cls)
-    return cls
-
-
-# A module-level fixture of a main suite that its classes use, made visible to
-# the subclasses here.
-static_tpu_info = test_prefill_ckpt_metadata.static_tpu_info
-
-COPY_CLASSES = {}
-for _module in MAIN_SUITES:
-    for _base in _main_classes(_module):
-        _cls = _against_copy(_module, _base)
-        COPY_CLASSES[_cls.__name__] = _cls
-        globals()[_cls.__name__] = _cls
-del _module, _base, _cls
-
-
-def test_every_main_class_runs_against_the_copy():
-    expected = {
-        (module.__name__, cls.__name__)
-        for module in MAIN_SUITES
-        for cls in _main_classes(module)
-    }
-    covered = {
-        (cls.__bases__[0].__module__, cls.__bases__[0].__name__)
-        for cls in COPY_CLASSES.values()
-    }
-    assert covered == expected
-    # 6 GDN v3 kernel classes; 7 in the pool-seam module (the kernel package
+    # 6 GDN v3 kernel classes; 7 in the pool-seam suite (the kernel package
     # check and 6 TPU classes); 2 pooled-parity; 1 checkpoint metadata.
-    assert len(expected) == 16
-    for cls in COPY_CLASSES.values():
-        assert cls.kernel is COPY
-        assert cls.kernel.wrapper.__name__ == f"{COPY_PACKAGE}.wrapper"
-
-
-_V3 = kernel_package.GDN_V3
+    assert len(classes) == 16
+    for cls in classes:
+        assert cls.__dict__.get("kernel") is COPY, cls.__name__
+    assert COPY.package == COPY_PACKAGE
+    assert COPY.wrapper.__name__ == f"{COPY_PACKAGE}.wrapper"
+    assert COPY.has_kda is False
 
 
 def _annotation_nodes(tree):
@@ -122,24 +100,20 @@ def _annotation_nodes(tree):
     return nodes
 
 
-def test_main_package_keeps_its_kda_check():
-    """Main's classes run main's package with its KDA check; only the copy's
-    package says it has no KDA."""
-    assert kernel_package.V3.package == kernel_package.GDN_V3
-    assert kernel_package.V3.has_kda is True
-    assert COPY.has_kda is False
-
-
-# Names through which a main suite could reach main's kernel without its
-# class's package: `gdn_attention.gdn_v3_wrapper`, the dispatch itself, and the
-# `v3` package object.
-_MAIN_KERNEL_NAMES = {"gdn_v3_wrapper", "gdn_kernel_wrapper"}
+# Names through which a suite could reach a kernel without its class's package:
+# `gdn_attention.gdn_v3_wrapper` and the dispatch itself.
+_LAYER_KERNEL_NAMES = {"gdn_v3_wrapper", "gdn_kernel_wrapper"}
 # The GDN callers in layers/core; each call must name the class's kernel module.
 _POOLED_CALLERS = (
     "run_jax_gdn_attention",
     "run_jax_gdn_attention_pooled",
     "run_jax_gdn_attention_pooled_local",
 )
+# A kernel package's parent and name, which `from parent import name` loads.
+_PACKAGE_PARENTS = {
+    "vllm_torchtpu.kernels.gdn": "v3",
+    "vllm_torchtpu.models.qwen3_5.kernels": "gdn",
+}
 
 
 def _caller_name(node):
@@ -148,13 +122,6 @@ def _caller_name(node):
     if isinstance(node, ast.Name):
         return node.id
     return None
-
-
-# tests/, which is on sys.path: `kernels.gdn.v3.x` is tests/kernels/gdn/v3/x.py.
-_TESTS = pathlib.Path(kernel_package.__file__).resolve().parents[3]
-_KERNEL_PACKAGE = pathlib.Path(kernel_package.__file__).resolve()
-# What a scanned module may take from kernel_package.py.
-_KERNEL_PACKAGE_NAMES = {"V3", "GdnKernel"}
 
 
 def _import_targets(node):
@@ -170,7 +137,10 @@ def _import_targets(node):
 def _local_module(name, level, importer):
     """The file under tests/ that importing `name` from `importer` loads, or
     None."""
-    base = _TESTS if level == 0 else importer.parents[level - 1]
+    if level:
+        base = importer.parents[level - 1]
+    else:
+        base = _ROOT if name.split(".")[0] == "tests" else _TESTS
     path = base.joinpath(*name.split(".")) if name else base
     for candidate in (path.with_suffix(".py"), path / "__init__.py"):
         if candidate.is_file():
@@ -179,10 +149,11 @@ def _local_module(name, level, importer):
 
 
 def _scanned_modules():
-    """The main suites and every module under tests/ that they import, directly
-    or through another such module. kernel_package.py is left out: it names the
-    packages, and the guard limits what the others take from it."""
-    todo = [pathlib.Path(m.__file__).resolve() for m in MAIN_SUITES]
+    """The copied suites and every module under tests/ that they import,
+    directly or through another such module. qwen3_5_gdn_kernel_package.py is
+    left out: it names the package, and the guard limits what the others take
+    from it."""
+    todo = [pathlib.Path(m.__file__).resolve() for m in COPIED_SUITES]
     seen = set()
     while todo:
         path = todo.pop()
@@ -204,8 +175,8 @@ _SCANNED = _scanned_modules()
 
 def test_the_guard_scans_the_helper_modules_of_the_suites():
     names = {path.name for path in _SCANNED}
-    helpers = {"vmem_test_utils.py", "gdn_pool_state_utils.py"}
-    assert {pathlib.Path(m.__file__).name for m in MAIN_SUITES} | helpers <= names
+    helpers = {"qwen3_5_gdn_vmem_test_utils.py", "gdn_pool_state_utils.py"}
+    assert {pathlib.Path(m.__file__).name for m in COPIED_SUITES} | helpers <= names
     assert _KERNEL_PACKAGE not in _SCANNED
 
 
@@ -277,9 +248,9 @@ def _is_kernel_module_of_the_class(value, parents):
 
 
 @pytest.mark.parametrize("path", _SCANNED, ids=lambda p: p.name)
-def test_main_suites_reach_the_kernel_only_through_the_class(path):
-    """No main suite reaches main's kernel except through its class's package,
-    so a subclass with another package cannot run main's kernel by mistake."""
+def test_copied_suites_reach_the_kernel_only_through_the_class(path):
+    """No copied suite reaches main's kernel, and none reaches the copy except
+    through its class's package, so `kernel` decides what each class runs."""
     tree = ast.parse(path.read_text())
     annotations = _annotation_nodes(tree)
     parents = {
@@ -312,36 +283,47 @@ def test_main_suites_reach_the_kernel_only_through_the_class(path):
                 assert names <= _KERNEL_PACKAGE_NAMES, (path.name, node.lineno)
                 targets = targets[1:]
             for name, level in targets:
-                # The kernel_package module object itself.
+                # The kernel package module object itself.
                 module = _local_module(name, level, path)
                 assert module != _KERNEL_PACKAGE, (path.name, node.lineno)
         if isinstance(node, ast.Name) and node.id == "GdnKernel":
             assert id(node) in annotations, (path.name, node.lineno)
         if isinstance(node, ast.ImportFrom):
             names = {alias.name for alias in node.names}
-            assert names.isdisjoint(_MAIN_KERNEL_NAMES), (path.name, node.lineno)
-            if node.module == "vllm_torchtpu.kernels.gdn":
-                assert "v3" not in names, (path.name, node.lineno)
-        if isinstance(node, ast.Attribute) and node.attr in _MAIN_KERNEL_NAMES:
+            assert names.isdisjoint(_LAYER_KERNEL_NAMES), (path.name, node.lineno)
+            if node.module in _PACKAGE_PARENTS:
+                assert _PACKAGE_PARENTS[node.module] not in names, (
+                    path.name,
+                    node.lineno,
+                )
+        if isinstance(node, ast.Attribute) and node.attr in _LAYER_KERNEL_NAMES:
             raise AssertionError((path.name, node.lineno))
         if _caller_name(node) in _POOLED_CALLERS and isinstance(
             node, (ast.Attribute, ast.Name)
         ):
             assert id(node) in covered, (path.name, node.lineno)
-        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(_V3):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
+            (_V3, COPY_PACKAGE)
+        ):
             names = {(alias.name, alias.asname) for alias in node.names}
-            assert names <= {("config", "v3_config")}, (path.name, node.lineno)
+            assert node.module == COPY_PACKAGE, (path.name, node.lineno)
+            assert names <= {("config", "gdn_config")}, (path.name, node.lineno)
         if isinstance(node, ast.Import):
-            assert not any(a.name.startswith(_V3) for a in node.names), node.lineno
-        if isinstance(node, ast.Name) and node.id == "v3_config":
+            assert not any(
+                a.name.startswith((_V3, COPY_PACKAGE)) for a in node.names
+            ), (path.name, node.lineno)
+        if isinstance(node, ast.Name) and node.id == "gdn_config":
             assert id(node) in annotations, (path.name, node.lineno)
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            assert not node.value.startswith(_V3), (path.name, node.lineno)
-    # Main's package object itself is only a class attribute's value
-    # (`kernel = V3`) or a module-level parametrization input, never used inside
-    # a function, where it would bypass the class's `kernel`.
+            assert not node.value.startswith((_V3, COPY_PACKAGE)), (
+                path.name,
+                node.lineno,
+            )
+    # The copy's package object itself is only a class attribute's value
+    # (`kernel = COPY`) or a module-level parametrization input, never used
+    # inside a function, where it would bypass the class's `kernel`.
     for function in ast.walk(tree):
         if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for node in ast.walk(function):
-                if isinstance(node, ast.Name) and node.id == "V3":
+                if isinstance(node, ast.Name) and node.id == "COPY":
                     raise AssertionError((path.name, node.lineno))

@@ -11,26 +11,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The fused Conv1D-GDN v3 kernel package that a GDN test class checks.
+"""The fused Conv1D-GDN kernel package that a test class here checks.
 
-Main's GDN v3 test classes read the kernel's modules through their class
-attribute `kernel` (a `GdnKernel`), and their module-level helpers take it as a
-`kernel` argument; none imports a kernel module at module level. A model
-directory that keeps a copy of the kernel subclasses the test classes with its
-copy's package, so the copy is held to the same checks
-(tests/models/qwen3_5/test_qwen3_5_gdn_main_suite.py).
+The test classes in this directory, copies of main's GDN v3 tests, read the
+kernel's modules through their class attribute `kernel` (a `GdnKernel`), `COPY`
+by default, and their module-level helpers take it as a `kernel` argument; none
+imports a kernel module at module level
+(tests/models/qwen3_5/test_qwen3_5_gdn_main_suite.py checks that).
 """
 
 import importlib
 from types import ModuleType
 from typing import Any
 
-GDN_V3 = "vllm_torchtpu.kernels.gdn.v3"
+QWEN3_5_GDN = "vllm_torchtpu.models.qwen3_5.kernels.gdn"
 
 
 class GdnKernel:
-    """The modules of one GDN v3 kernel package, imported on first use:
-    `GdnKernel(GDN_V3).wrapper` is `vllm_torchtpu.kernels.gdn.v3.wrapper`."""
+    """The modules of one GDN kernel package, imported on first use:
+    `COPY.wrapper` is `vllm_torchtpu.models.qwen3_5.kernels.gdn.wrapper`."""
 
     def __init__(self, package: str, *, has_kda: bool = True) -> None:
         self.package = package
@@ -53,4 +52,5 @@ class GdnKernel:
         return f"GdnKernel({self.package!r})"
 
 
-V3 = GdnKernel(GDN_V3)
+# The Qwen3.5 copy of kernels/gdn/v3; it has no compute_kda.
+COPY = GdnKernel(QWEN3_5_GDN, has_kda=False)

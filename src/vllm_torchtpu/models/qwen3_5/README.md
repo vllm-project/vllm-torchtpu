@@ -70,12 +70,15 @@ Qwen3.8-2.4T, and so do every other model and the PCP prefills.
   the production configs below (C1 or C3) and either keeps every value (bit for
   bit in Pallas interpret mode) or is gated by shape in the shared kernel.
 - **Delete.** When the copy equals `kernels/gdn/v3` again apart from its
-  headers, it is deleted, together with the `gdn_kernel_module` shared feature
-  and `GDN_KERNEL_COPY_CONFIGS`.
+  headers, it is deleted, together with its test copies, the
+  `gdn_kernel_module` shared feature and `GDN_KERNEL_COPY_CONFIGS`.
 - **Add a configuration.** A checkpoint or tensor-parallel size is added to
   `GDN_KERNEL_COPY_CONFIGS` in the change that validates it on the copy. A
   checkpoint is keyed by its hidden size and GDN geometry, because the GDN
   geometry alone is shared (Qwen3.5-122B-A10B has Qwen3.5-397B-A17B's).
+- **Tests.** `tests/models/qwen3_5/kernels/gdn` holds copies of main's GDN v3
+  kernel tests that run against the copy, with headers like the copy's; they
+  are copied again together with the copy.
 
 ## Production Configs
 
