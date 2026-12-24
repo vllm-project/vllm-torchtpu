@@ -3799,11 +3799,15 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         # probe (before binding, `layer.kv_cache` is the layer's default empty tensor;
         # after binding, sparse layers hold a (nope, rope) pair).
         if isinstance(kv_cache, torch.Tensor) and kv_cache.numel() == 0:
+            fused_o_proj = kwargs.get("fused_o_proj")
             if output is None:
                 # Preserve symbolic token dimensions during the memory probe.
-                template = q_nope.flatten(1)[:, :1].expand(
-                    -1, layer.num_heads * layer.v_head_dim
+                out_dim = (
+                    fused_o_proj.weight.shape[-1]
+                    if fused_o_proj is not None
+                    else layer.num_heads * layer.v_head_dim
                 )
+                template = q_nope.flatten(1)[:, :1].expand(-1, out_dim)
                 return torch.ones_like(template)
             output.fill_(1)
             return output
