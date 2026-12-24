@@ -46,11 +46,13 @@ from vllm_torchtpu.models.qwen4_exp.layers.attention.layout import (
 from vllm_torchtpu.models.qwen4_exp.layers.attention.plan import (
     CoreAttn,
     folded_fp8_kv_geometry,
+    tokamax_qsa_page_geometry_ok,
 )
 from vllm_torchtpu.models.qwen4_exp.model import Qwen4ExpForCausalLM
 from vllm_torchtpu.platforms.tpu_block_size_utils import (
     update_tpu_block_size_and_slot_config,
 )
+from vllm_torchtpu.runner.kv_cache_qsa import QsaSideCacheOwner, index_pool_shape
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -148,6 +150,7 @@ def _vllm_config(
     *,
     registry: VllmConfig,
     ssm_dtype: str = "float32",  # The checkpoint's mamba_ssm_dtype.
+    num_speculative_tokens: int = 0,
 ) -> SimpleNamespace:
     """Config view TPU block sizing reads, with the layers ``registry`` holds."""
     text_config = _text_config()
@@ -178,7 +181,11 @@ def _vllm_config(
         ),
         compilation_config=registry.compilation_config,
         kv_transfer_config=None,
-        speculative_config=None,
+        speculative_config=(
+            SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
+            if num_speculative_tokens > 0
+            else None
+        ),
     )
 
 
@@ -190,12 +197,19 @@ def _build_layer(
     max_model_len: int,
     batched_rpa: bool,
     backend: AttentionBackendEnum | None,
+    tokamax_qsa: bool = False,
+    tokamax_qsa_op: bool = False,
 ) -> tuple[Qwen4ExpAttention, VllmConfig]:
     """A real layer and the config whose forward context it registers into.
 
     ``backend`` is ``--attention-backend`` (None: the default FLASH_ATTN).
     """
     monkeypatch.setattr(attn_mod, "load_batched_rpa_op", lambda: None)
+    monkeypatch.setattr(
+        attn_mod,
+        "load_tokamax_qsa_op",
+        lambda: (lambda *_a, **_kw: None) if tokamax_qsa_op else None,
+    )
     for mod in (parallel_state, vllm_linear, vllm_parameter, attn_mod):
         monkeypatch.setattr(
             mod, "get_tensor_model_parallel_rank", lambda: 0, raising=False
@@ -226,6 +240,7 @@ def _build_layer(
                 quant_config=None,
                 prefix="model.layers.0.self_attn",
                 attn_batched_rpa=batched_rpa,
+                attn_tokamax_qsa=tokamax_qsa,
             )
         finally:
             vllm_rope._ROPE_DICT.clear()
@@ -241,12 +256,19 @@ def _derive_block(
     tp: int,
     cache_dtype: str,
     ssm_dtype: str = "float32",
+    num_speculative_tokens: int = 0,
 ) -> tuple[SimpleNamespace, int]:
     """TPU block sizing on the layer's backend: its cache config and the
     kernel page vLLM picks for that block (the page Batched RPA reads)."""
     backend_cls = cast("type[PallasAttentionBackend]", layer.attn.get_attn_backend())
     monkeypatch.setattr(backend_cls, "get_min_page_size", staticmethod(lambda _: 16))
-    vllm_config = _vllm_config(tp, cache_dtype, registry=registry, ssm_dtype=ssm_dtype)
+    vllm_config = _vllm_config(
+        tp,
+        cache_dtype,
+        registry=registry,
+        ssm_dtype=ssm_dtype,
+        num_speculative_tokens=num_speculative_tokens,
+    )
     with (
         set_current_vllm_config(registry),
         patch(
@@ -284,7 +306,16 @@ _EXPECTED_PAGES = {
 
 @pytest.mark.parametrize("tp", [1, 8])
 @pytest.mark.parametrize(
-    ("cache_dtype", "max_model_len", "batched_rpa", "backend", "core", "page"),
+    (
+        "cache_dtype",
+        "max_model_len",
+        "batched_rpa",
+        "tokamax_qsa",
+        "tokamax_qsa_op",
+        "backend",
+        "core",
+        "page",
+    ),
     [
         # Batched RPA on a hybrid checkpoint runs on --attention-backend CUSTOM;
         # only dense e4m3 there reads (and registers) the folded page.
@@ -292,6 +323,8 @@ _EXPECTED_PAGES = {
             "fp8",
             _DENSE_MAX_MODEL_LEN,
             True,
+            False,
+            False,
             AttentionBackendEnum.CUSTOM,
             CoreAttn.BATCHED_RPA,
             "folded",
@@ -300,14 +333,70 @@ _EXPECTED_PAGES = {
             "auto",
             _DENSE_MAX_MODEL_LEN,
             True,
+            False,
+            False,
             AttentionBackendEnum.CUSTOM,
             CoreAttn.BATCHED_RPA,
             "bf16",
         ),
         # Layers that never run Batched RPA keep the default backend.
-        ("fp8", _DENSE_MAX_MODEL_LEN, False, None, CoreAttn.RPA_V3, "fp8"),
-        ("fp8_e5m2", _DENSE_MAX_MODEL_LEN, True, None, CoreAttn.RPA_V3, "fp8"),
-        ("fp8", _SPARSE_MAX_MODEL_LEN, True, None, CoreAttn.QSA, "fp8"),
+        (
+            "fp8",
+            _DENSE_MAX_MODEL_LEN,
+            False,
+            False,
+            False,
+            None,
+            CoreAttn.RPA_V3,
+            "fp8",
+        ),
+        (
+            "fp8_e5m2",
+            _DENSE_MAX_MODEL_LEN,
+            True,
+            False,
+            False,
+            None,
+            CoreAttn.RPA_V3,
+            "fp8",
+        ),
+        # Sparse QSA folds e4m3 only when opted into tpu_attn_tokamax_qsa and
+        # the tokamax qsa_attention op is available, on both FLASH_ATTN and
+        # CUSTOM; it stays unfolded by default, when the op is absent, or for
+        # bf16 / e5m2.
+        (
+            "fp8",
+            _SPARSE_MAX_MODEL_LEN,
+            False,
+            True,
+            True,
+            None,
+            CoreAttn.QSA,
+            "folded",
+        ),
+        (
+            "fp8",
+            _SPARSE_MAX_MODEL_LEN,
+            True,
+            True,
+            True,
+            AttentionBackendEnum.CUSTOM,
+            CoreAttn.QSA,
+            "folded",
+        ),
+        ("fp8", _SPARSE_MAX_MODEL_LEN, False, False, True, None, CoreAttn.QSA, "fp8"),
+        ("fp8", _SPARSE_MAX_MODEL_LEN, True, True, False, None, CoreAttn.QSA, "fp8"),
+        ("auto", _SPARSE_MAX_MODEL_LEN, False, True, True, None, CoreAttn.QSA, "bf16"),
+        (
+            "fp8_e5m2",
+            _SPARSE_MAX_MODEL_LEN,
+            False,
+            True,
+            True,
+            None,
+            CoreAttn.QSA,
+            "fp8",
+        ),
     ],
 )
 def test_registered_layer_drives_the_block_size_page(
@@ -316,6 +405,8 @@ def test_registered_layer_drives_the_block_size_page(
     cache_dtype: str,
     max_model_len: int,
     batched_rpa: bool,
+    tokamax_qsa: bool,
+    tokamax_qsa_op: bool,
     backend: AttentionBackendEnum | None,
     core: CoreAttn,
     page: str,
@@ -329,6 +420,8 @@ def test_registered_layer_drives_the_block_size_page(
         max_model_len=max_model_len,
         batched_rpa=batched_rpa,
         backend=backend,
+        tokamax_qsa=tokamax_qsa,
+        tokamax_qsa_op=tokamax_qsa_op,
     )
     assert layer.plan.core_attn is core
     expected_backend = (
@@ -345,10 +438,10 @@ def test_registered_layer_drives_the_block_size_page(
     assert registered == geometry
     assert layer.attn.num_heads == (2 if folded else 1) * layer.num_heads
     if core is CoreAttn.QSA:
-        # Sparse layers stay unfolded, and the index cache keeps main's spec.
+        # Sparse layers attach compact side-cache owners targeting main's pool.
         assert layer.indexer is not None
-        index_cache = layer.indexer.index_cache
-        assert (index_cache.num_kv_heads, index_cache.head_size) == logical
+        assert isinstance(layer.indexer, QsaSideCacheOwner)
+        assert layer.indexer.main_attn_layer_name == layer.attn.layer_name
     else:
         assert layer.indexer is None
 
@@ -362,6 +455,22 @@ def test_registered_layer_drives_the_block_size_page(
         3, cache_config.block_size, *registered, layer.desc.kv_cache_dtype
     )
     assert pool[2:] == page_per_token
+    if core is CoreAttn.QSA:
+        assert layer.indexer is not None
+        meta_pool = torch.empty(
+            (3, kernel_page, *page_per_token),
+            dtype=layer.desc.kv_cache_dtype,
+            device="meta",
+        )
+        idx_shape = index_pool_shape(layer.indexer, meta_pool)
+        assert tokamax_qsa_page_geometry_ok(
+            compress_ratio=layer.indexer.compress_ratio,
+            main_pages=meta_pool.shape[0],
+            page_size=meta_pool.shape[1],
+            index_pages=idx_shape[0],
+            index_blocks_per_page=2 * idx_shape[1],
+            shared_index_tables=True,
+        )
     assert (
         cache_config.mamba_page_size_padded // cache_config.block_size
         == bytes_per_token
@@ -385,24 +494,111 @@ def _ple_state_bytes_nibbles() -> int:
 
 
 @pytest.mark.parametrize(
-    ("tp", "ssm_dtype", "batched_rpa", "block_size", "kernel_page", "row_bytes"),
+    (
+        "tp",
+        "ssm_dtype",
+        "num_speculative_tokens",
+        "max_model_len",
+        "batched_rpa",
+        "tokamax_qsa_op",
+        "backend",
+        "block_size",
+        "kernel_page",
+        "row_bytes",
+    ),
     [
         # Folded Batched RPA on CUSTOM: blocks align to its 128/256-token pages.
-        (2, "float32", True, 3200, 128, 512),
-        (4, "float32", True, 1664, 128, 512),
-        (8, "float32", True, 896, 128, 512),
-        (2, "bfloat16", True, 1664, 128, 512),
-        (4, "bfloat16", True, 896, 128, 512),
+        (
+            2,
+            "float32",
+            0,
+            _DENSE_MAX_MODEL_LEN,
+            True,
+            False,
+            AttentionBackendEnum.CUSTOM,
+            3200,
+            128,
+            512,
+        ),
+        (
+            4,
+            "float32",
+            0,
+            _DENSE_MAX_MODEL_LEN,
+            True,
+            False,
+            AttentionBackendEnum.CUSTOM,
+            1664,
+            128,
+            512,
+        ),
+        (
+            8,
+            "float32",
+            0,
+            _DENSE_MAX_MODEL_LEN,
+            True,
+            False,
+            AttentionBackendEnum.CUSTOM,
+            896,
+            128,
+            512,
+        ),
+        (
+            2,
+            "bfloat16",
+            0,
+            _DENSE_MAX_MODEL_LEN,
+            True,
+            False,
+            AttentionBackendEnum.CUSTOM,
+            1664,
+            128,
+            512,
+        ),
+        (
+            4,
+            "bfloat16",
+            0,
+            _DENSE_MAX_MODEL_LEN,
+            True,
+            False,
+            AttentionBackendEnum.CUSTOM,
+            896,
+            128,
+            512,
+        ),
+        # Folded sparse tokamax QSA on default FLASH_ATTN and on CUSTOM,
+        # including MTP K=3 (widened GDN conv state).
+        (8, "float32", 0, _SPARSE_MAX_MODEL_LEN, False, True, None, 800, 800, 512),
+        (8, "float32", 3, _SPARSE_MAX_MODEL_LEN, False, True, None, 832, 832, 512),
+        (4, "bfloat16", 0, _SPARSE_MAX_MODEL_LEN, False, True, None, 832, 832, 512),
+        (
+            8,
+            "float32",
+            3,
+            _SPARSE_MAX_MODEL_LEN,
+            False,
+            True,
+            AttentionBackendEnum.CUSTOM,
+            896,
+            128,
+            512,
+        ),
         # Unfolded RPA v3 on the default backend: the page is the block.
-        (8, "float32", False, 400, 400, 1024),
-        (4, "bfloat16", False, 416, 416, 1024),
+        (8, "float32", 0, _DENSE_MAX_MODEL_LEN, False, False, None, 400, 400, 1024),
+        (4, "bfloat16", 0, _DENSE_MAX_MODEL_LEN, False, False, None, 416, 416, 1024),
     ],
 )
 def test_block_holds_the_checkpoint_ple_state(
     monkeypatch: pytest.MonkeyPatch,
     tp: int,
     ssm_dtype: str,
+    num_speculative_tokens: int,
+    max_model_len: int,
     batched_rpa: bool,
+    tokamax_qsa_op: bool,
+    backend: AttentionBackendEnum | None,
     block_size: int,
     kernel_page: int,
     row_bytes: int,
@@ -411,13 +607,21 @@ def test_block_holds_the_checkpoint_ple_state(
         monkeypatch,
         tp=tp,
         cache_dtype="fp8",
-        max_model_len=_DENSE_MAX_MODEL_LEN,
+        max_model_len=max_model_len,
         batched_rpa=batched_rpa,
-        backend=AttentionBackendEnum.CUSTOM if batched_rpa else None,
+        backend=backend,
+        tokamax_qsa=tokamax_qsa_op,
+        tokamax_qsa_op=tokamax_qsa_op,
     )
-    assert layer.kv_fold_active is batched_rpa
+    assert layer.kv_fold_active is (row_bytes == 512)
     cache_config, page = _derive_block(
-        monkeypatch, layer, registry, tp=tp, cache_dtype="fp8", ssm_dtype=ssm_dtype
+        monkeypatch,
+        layer,
+        registry,
+        tp=tp,
+        cache_dtype="fp8",
+        ssm_dtype=ssm_dtype,
+        num_speculative_tokens=num_speculative_tokens,
     )
     assert page == kernel_page
     # The pooled SSM + conv rows at row_bytes per token set the block.

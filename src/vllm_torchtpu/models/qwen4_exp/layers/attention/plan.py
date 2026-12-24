@@ -43,6 +43,7 @@ from vllm_torchtpu.models.qwen4_exp.layers.attention.layout import (
     unfused_qkv,
 )
 from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import (
+    DEFAULT_PREFILL_GROUP_SIZE,
     qsa_input_layouts,
     qsa_output_layouts,
 )
@@ -52,10 +53,21 @@ if TYPE_CHECKING:
 
 _BATCHED_RPA_KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
 # 8-bit KV dtype whose wide heads fold into 128-lane rows; tokamax Batched RPA
-# reads it lane-folded, and it is the only 8-bit dtype that core accepts.
+# and tokamax QSA read it lane-folded, and it is the only 8-bit dtype both
+# cores accept.
 _FOLDED_KV_DTYPE = torch.float8_e4m3fn
 # KV dtypes whose pools tokamax QSA reads: bf16 unfolded, fp8 lane-folded.
 _TOKAMAX_QSA_KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
+# Static envelope of tokamax's default QsaConfig and group_union_pallas_tc.
+_TOKAMAX_QSA_CHUNK_SIZE = 512
+_TOKAMAX_QSA_DECODE_BKV_SZ = 512
+_TOKAMAX_QSA_DECODE_BATCH_SIZE = 2
+_TOKAMAX_QSA_PREFILL_BATCH_SIZE = 2
+_TOKAMAX_QSA_MAX_SCHEDULE_STEPS = 16 * 128
+_TOKAMAX_QSA_MAX_PREFILL_GROUP_SIZE = 32
+_TOKAMAX_QSA_GROUP_UNION_WIDTH_ALIGN = 128
+# group_union_pallas_tc packs up to 16 (8, 128) int32 VREGs per group.
+_TOKAMAX_QSA_GROUP_UNION_MAX_ELEMS = 16 * 8 * _TPU_LANE_SIZE
 
 
 def folded_fp8_kv_geometry(
@@ -71,11 +83,11 @@ def folded_fp8_kv_geometry(
     K and V rows, so an NHD page of one 256-wide head pads to ``(1, 4, 256)``.
     Folding each head into ``head_dim // 128`` lane rows fills all four slots,
     ``(1, 4, 128)``, at half the bytes per token (``kv_nhd(fold_lanes=True)``,
-    the page tokamax Batched RPA reads for 8-bit KV). Returns ``None`` (keep
-    the unfolded page) unless the KV cache is ``float8_e4m3fn``, ``head_dim``
-    is a multiple of 128 above 128, and the layout is the LBNHC (NHD) pool
-    Batched RPA reads. Whether a layer registers it is
-    ``AttentionPlan.kv_cache_geometry``.
+    the page tokamax Batched RPA and tokamax QSA read for 8-bit KV). Returns
+    ``None`` (keep the unfolded page) unless the KV cache is
+    ``float8_e4m3fn``, ``head_dim`` is a multiple of 128 above 128, and the
+    layout is the LBNHC (NHD) pool both tokamax cores read. Whether a layer
+    registers it is ``AttentionPlan.kv_cache_geometry``.
     """
     if (
         kv_cache_dtype != _FOLDED_KV_DTYPE
@@ -108,8 +120,12 @@ def _batched_rpa_supported(desc: AttentionDesc) -> bool:
     )
 
 
+def _cdiv(numerator: int, denominator: int) -> int:
+    return -(-numerator // denominator)
+
+
 def _align_to(x: int, alignment: int) -> int:
-    return -(-x // alignment) * alignment
+    return _cdiv(x, alignment) * alignment
 
 
 def _is_power_of_two(x: int) -> bool:
@@ -195,24 +211,172 @@ def _tokamax_qsa_pool_layout_ok(
             return False
 
 
-def _tokamax_qsa_static_supported(desc: AttentionDesc) -> bool:
-    """Config-only part of ``_tokamax_qsa_supported`` (checked at init).
-
-    Mirrors tokamax ``QsaConfig``: a power-of-two ``compress_ratio`` (the
-    virtual page size) and an even ``rope_dim`` within ``index_head_dim``.
-    """
-    return (
-        desc.sparse
-        and desc.kv_layout is KVCacheLayout.LBNHC
-        and desc.kv_cache_dtype in _TOKAMAX_QSA_KV_DTYPES
-        and desc.head_dim > 0
-        and desc.head_dim % _TPU_LANE_SIZE == 0
-        and desc.rope_1d_unscaled
-        and desc.rope_dim >= 0
-        and desc.rope_dim % 2 == 0
-        and desc.rope_dim <= desc.index_head_dim
-        and _is_power_of_two(desc.compress_ratio)
+def _tokamax_qsa_config_rejection_reason(desc: AttentionDesc) -> str | None:
+    """Opt-in, layout, dtype, head-dim, and RoPE checks for tokamax QSA."""
+    checks = (
+        (not desc.tokamax_qsa, "additional_config['tpu_attn_tokamax_qsa'] is off"),
+        (not desc.sparse, "layer is dense (max_model_len <= dense_max_model_len)"),
+        (desc.kv_layout is not KVCacheLayout.LBNHC, f"kv_layout={desc.kv_layout}"),
+        (
+            desc.kv_cache_dtype not in _TOKAMAX_QSA_KV_DTYPES,
+            f"kv_cache_dtype={desc.kv_cache_dtype} is unsupported",
+        ),
+        (
+            desc.head_dim <= 0 or desc.head_dim % _TPU_LANE_SIZE != 0,
+            f"head_dim={desc.head_dim} must be a positive multiple of {_TPU_LANE_SIZE}",
+        ),
+        (
+            desc.num_heads <= 0
+            or desc.num_kv_heads <= 0
+            or desc.num_heads % desc.num_kv_heads != 0,
+            f"num_heads={desc.num_heads} must be a positive multiple of "
+            f"num_kv_heads={desc.num_kv_heads}",
+        ),
+        (not desc.rope_1d_unscaled, "RoPE is not unscaled 1D default RoPE"),
+        (
+            desc.rope_dim < 0
+            or desc.rope_dim % 2 != 0
+            or desc.rope_dim > desc.index_head_dim,
+            f"rope_dim={desc.rope_dim} must be even and in "
+            f"[0, index_head_dim={desc.index_head_dim}]",
+        ),
     )
+    for failed, reason in checks:
+        if failed:
+            return reason
+    return None
+
+
+def _tokamax_qsa_decode_rejection_reason(desc: AttentionDesc) -> str | None:
+    """Virtual-page and decode-schedule bounds of tokamax ``QsaConfig``."""
+    ratio = desc.compress_ratio
+    if not _is_power_of_two(ratio) or _TOKAMAX_QSA_DECODE_BKV_SZ % ratio != 0:
+        return (
+            f"compress_ratio={ratio} must be a power of two dividing "
+            f"{_TOKAMAX_QSA_DECODE_BKV_SZ}"
+        )
+    if desc.topk_blocks <= 0:
+        return f"topk_blocks={desc.topk_blocks} must be positive"
+    dense_kv_limit = desc.topk_blocks * ratio + ratio - 1
+    decode_tiles = _cdiv(dense_kv_limit, _TOKAMAX_QSA_DECODE_BKV_SZ)
+    decode_steps = _cdiv(
+        _TOKAMAX_QSA_CHUNK_SIZE * decode_tiles, _TOKAMAX_QSA_DECODE_BATCH_SIZE
+    )
+    if decode_steps >= _TOKAMAX_QSA_MAX_SCHEDULE_STEPS:
+        return (
+            f"decode schedule needs {decode_steps} steps "
+            f"(>= {_TOKAMAX_QSA_MAX_SCHEDULE_STEPS}) for "
+            f"topk_blocks={desc.topk_blocks}, compress_ratio={ratio}"
+        )
+    return None
+
+
+def _tokamax_qsa_grouped_prefill_rejection_reason(desc: AttentionDesc) -> str | None:
+    """Group-union VREG and schedule bounds of tokamax QSA."""
+    group_size = desc.prefill_group_size
+    if group_size < 1 or group_size > _TOKAMAX_QSA_MAX_PREFILL_GROUP_SIZE:
+        return (
+            f"prefill_group_size={group_size} must be in "
+            f"[1, {_TOKAMAX_QSA_MAX_PREFILL_GROUP_SIZE}]"
+        )
+    if group_size == 1:
+        return None
+    if group_size * desc.topk_blocks > _TOKAMAX_QSA_GROUP_UNION_MAX_ELEMS:
+        return (
+            f"prefill_group_size * topk_blocks={group_size * desc.topk_blocks} "
+            f"exceeds {_TOKAMAX_QSA_GROUP_UNION_MAX_ELEMS}"
+        )
+    ratio = desc.compress_ratio
+    max_span = (group_size + ratio - 2) // ratio + 1
+    max_union = _align_to(
+        group_size * desc.topk_blocks + max_span,
+        _TOKAMAX_QSA_GROUP_UNION_WIDTH_ALIGN,
+    )
+    prefill_bkv_sz = max(ratio, min(_TOKAMAX_QSA_DECODE_BKV_SZ, _TPU_LANE_SIZE * ratio))
+    prefill_tiles = _cdiv(max_union * ratio, prefill_bkv_sz)
+    prefill_steps = _cdiv(prefill_tiles, _TOKAMAX_QSA_PREFILL_BATCH_SIZE)
+    if prefill_steps >= _TOKAMAX_QSA_MAX_SCHEDULE_STEPS:
+        return (
+            f"grouped prefill schedule needs {prefill_steps} steps "
+            f"(>= {_TOKAMAX_QSA_MAX_SCHEDULE_STEPS})"
+        )
+    return None
+
+
+def _tokamax_qsa_static_rejection_reason(desc: AttentionDesc) -> str | None:
+    """Why tokamax QSA cannot be enabled for ``desc`` at init, or None."""
+    return (
+        _tokamax_qsa_config_rejection_reason(desc)
+        or _tokamax_qsa_decode_rejection_reason(desc)
+        or _tokamax_qsa_grouped_prefill_rejection_reason(desc)
+    )
+
+
+def _tokamax_qsa_static_supported(desc: AttentionDesc) -> bool:
+    """Config-only part of ``_tokamax_qsa_supported`` (checked at init)."""
+    return _tokamax_qsa_static_rejection_reason(desc) is None
+
+
+def _tokamax_qsa_folds_fp8(desc: AttentionDesc) -> bool:
+    """Whether a sparse QSA layer registers the lane-folded fp8 KV page.
+
+    Requires opt-in ``tpu_attn_tokamax_qsa``, all static/envelope checks, and a
+    loaded tokamax op. When any prerequisite is absent the layer stays unfolded
+    so plain-XLA ``kernels/qsa.py`` can serve it.
+    """
+    return _tokamax_qsa_static_supported(desc) and desc.tokamax_qsa_op_available
+
+
+def _tokamax_qsa_page_rejection_reason(
+    desc: AttentionDesc, runtime: TokamaxQsaRuntime
+) -> str | None:
+    """Page, index-pool, ring, or pool-layout mismatch reason, or None."""
+    ratio = desc.compress_ratio
+    if not tokamax_qsa_page_geometry_ok(
+        compress_ratio=ratio,
+        main_pages=runtime.main_pages,
+        page_size=runtime.page_size,
+        index_pages=runtime.index_pages,
+        index_blocks_per_page=runtime.index_blocks_per_page,
+        shared_index_tables=runtime.shared_index_tables,
+    ):
+        return (
+            f"page geometry mismatch (compress_ratio={ratio}, "
+            f"main_pages={runtime.main_pages}, page_size={runtime.page_size}, "
+            f"index_pages={runtime.index_pages}, "
+            f"index_blocks_per_page={runtime.index_blocks_per_page}, "
+            f"shared_index_tables={runtime.shared_index_tables})"
+        )
+    min_ring = max(_align_to(ratio - 1 + desc.num_speculative_tokens, ratio), ratio)
+    if runtime.ring_size < min_ring or runtime.ring_size % ratio != 0:
+        return (
+            f"raw_ring length {runtime.ring_size} must be a multiple of "
+            f"compress_ratio={ratio} and >= {min_ring}"
+        )
+    if not _tokamax_qsa_pool_layout_ok(desc, runtime):
+        expected_lanes = (
+            _TPU_LANE_SIZE if desc.kv_cache_dtype == _FOLDED_KV_DTYPE else desc.head_dim
+        )
+        return (
+            f"main KV pool layout mismatch (got dtype={runtime.main_pool_dtype}, "
+            f"lanes={runtime.pool_lane_dim}; expected dtype={desc.kv_cache_dtype}, "
+            f"lanes={expected_lanes})"
+        )
+    return None
+
+
+def tokamax_qsa_rejection_reason(
+    desc: AttentionDesc, runtime: TokamaxQsaRuntime
+) -> str | None:
+    """Why tokamax ``qsa_attention`` cannot run this step, or None if valid."""
+    static_reason = _tokamax_qsa_static_rejection_reason(desc)
+    if static_reason is not None:
+        return static_reason
+    if not runtime.op_available:
+        return "tokamax qsa_attention op is unavailable"
+    if not runtime.has_compact_cache:
+        return "compact QSA side caches are not bound"
+    return _tokamax_qsa_page_rejection_reason(desc, runtime)
 
 
 def _tokamax_qsa_supported(desc: AttentionDesc, runtime: TokamaxQsaRuntime) -> bool:
@@ -224,27 +388,7 @@ def _tokamax_qsa_supported(desc: AttentionDesc, runtime: TokamaxQsaRuntime) -> b
     unscaled 1D RoPE (tokamax computes theta RoPE from token positions), and
     a raw-key ring covering the open block plus the step's speculative tokens.
     """
-    if not (
-        _tokamax_qsa_static_supported(desc)
-        and runtime.op_available
-        and runtime.has_compact_cache
-    ):
-        return False
-    ratio = desc.compress_ratio
-    min_ring = _align_to(ratio - 1 + desc.num_speculative_tokens, ratio)
-    return (
-        tokamax_qsa_page_geometry_ok(
-            compress_ratio=ratio,
-            main_pages=runtime.main_pages,
-            page_size=runtime.page_size,
-            index_pages=runtime.index_pages,
-            index_blocks_per_page=runtime.index_blocks_per_page,
-            shared_index_tables=runtime.shared_index_tables,
-        )
-        and runtime.ring_size >= max(min_ring, ratio)
-        and runtime.ring_size % ratio == 0
-        and _tokamax_qsa_pool_layout_ok(desc, runtime)
-    )
+    return tokamax_qsa_rejection_reason(desc, runtime) is None
 
 
 @dataclass(frozen=True)
@@ -259,12 +403,16 @@ class AttentionDesc:
     kv_layout: KVCacheLayout
     sparse: bool
     batched_rpa: bool = False
-    # QSA-only facts for the tokamax path (0 / False when not applicable).
+    # QSA-only facts for the tokamax path (0 / False / None when unused).
+    tokamax_qsa: bool = False
     compress_ratio: int = 0
+    topk_blocks: int = 0
     rope_1d_unscaled: bool = False
     rope_dim: int = 0
     index_head_dim: int = 0
     num_speculative_tokens: int = 0
+    prefill_group_size: int = DEFAULT_PREFILL_GROUP_SIZE
+    tokamax_qsa_op_available: bool = False
 
     @classmethod
     def from_configs(
@@ -277,11 +425,14 @@ class AttentionDesc:
         model_config: ModelConfig,
         cache_config: CacheConfig | None,
         batched_rpa: bool = False,
+        tokamax_qsa: bool = False,
         compress_ratio: int = 0,
+        topk_blocks: int = 0,
         rope_1d_unscaled: bool = False,
         rope_dim: int = 0,
         index_head_dim: int = 0,
         num_speculative_tokens: int = 0,
+        prefill_group_size: int = DEFAULT_PREFILL_GROUP_SIZE,
     ) -> AttentionDesc:
         dtype = model_config.dtype
         assert isinstance(dtype, torch.dtype)
@@ -305,11 +456,14 @@ class AttentionDesc:
             kv_layout=kv_layout,
             sparse=sparse,
             batched_rpa=batched_rpa,
+            tokamax_qsa=tokamax_qsa,
             compress_ratio=compress_ratio,
+            topk_blocks=topk_blocks,
             rope_1d_unscaled=rope_1d_unscaled,
             rope_dim=rope_dim,
             index_head_dim=index_head_dim,
             num_speculative_tokens=num_speculative_tokens,
+            prefill_group_size=prefill_group_size,
         )
 
 
@@ -387,8 +541,8 @@ class AttentionPlan:
     qkv_layout: QKVLayout
     o_layout: TensorLayout
     # (num_kv_heads, head_size) the KV cache registers instead of the logical
-    # geometry, or None. Only dense Batched RPA reads the lane-folded fp8 page;
-    # RPA v3 and the QSA cores read the unfolded one.
+    # geometry, or None. Dense Batched RPA and tokamax-backed sparse QSA read
+    # the lane-folded fp8 page; RPA v3 and plain-XLA QSA read the unfolded one.
     kv_cache_geometry: tuple[int, int] | None = None
 
     @classmethod
@@ -427,7 +581,9 @@ class AttentionPlan:
                 if lay in out.input_layouts(desc)
             ]
             if shared_qkv and shared_o:
-                folds = core is CoreAttn.BATCHED_RPA and not desc.sparse
+                folds = (core is CoreAttn.BATCHED_RPA and not desc.sparse) or (
+                    core is CoreAttn.QSA and _tokamax_qsa_folds_fp8(desc)
+                )
                 return cls(
                     qkv_proj=qkv,
                     core_attn=core,

@@ -52,13 +52,25 @@ if TYPE_CHECKING:
     from transformers import Qwen4ExpTextConfig
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+    from vllm_torchtpu.models.qwen4_exp.adapter.qsa import TokamaxQsaOp
     from vllm_torchtpu.models.qwen4_exp.layers.attention.metadata import (
         QsaCompactCache,
         StepAttnMetadata,
     )
 
+
 # tokamax QSA's default `prefill_group_size`; decode-only callers pass 1.
 DEFAULT_PREFILL_GROUP_SIZE = 16
+
+__all__ = [
+    "DEFAULT_PREFILL_GROUP_SIZE",
+    "Qwen4ExpQSA",
+    "dense_max_model_len",
+    "load_tokamax_qsa_op",
+    "qsa_input_layouts",
+    "qsa_output_layouts",
+    "qsa_rope_params",
+]
 
 
 def qsa_rope_params(
@@ -144,7 +156,7 @@ class Qwen4ExpQSA(nn.Module):
         main_attn_layer_name: str,
         quant_config: QuantizationConfig | None,
         prefix: str,
-        use_tokamax: bool = False,
+        tokamax_op: TokamaxQsaOp | None = None,
         default_prefill_group_size: int = DEFAULT_PREFILL_GROUP_SIZE,
     ) -> None:
         super().__init__()
@@ -177,15 +189,15 @@ class Qwen4ExpQSA(nn.Module):
         self.norm_eps: float = config.rms_norm_eps
         # Self-attention prefix; keys this layer's compact caches.
         self.prefix = prefix
-        rope = qsa_rope_params(config, head_dim) if use_tokamax else None
+        rope = qsa_rope_params(config, head_dim) if tokamax_op is not None else None
         self.rope_dim: int = 0 if rope is None else rope[0]
         self.rope_theta: float = 0.0 if rope is None else rope[1]
         # Layer default for tokamax `prefill_group_size`; a step may override
         # it through `QsaCompactCache.prefill_group_size`.
         self.default_prefill_group_size = default_prefill_group_size
-        # Resolved once here so torch.compile never traces a cold import. The
-        # caller's plan already admitted this layer's ratio and RoPE geometry.
-        self.tokamax_op = load_tokamax_qsa_op() if rope is not None else None
+        # Resolved once by the caller so torch.compile never traces a cold
+        # import; dropped when the layer's RoPE is not unscaled 1D RoPE.
+        self.tokamax_op: TokamaxQsaOp | None = tokamax_op if rope is not None else None
 
         self.index_qk_proj = ReplicatedLinear(
             config.hidden_size,

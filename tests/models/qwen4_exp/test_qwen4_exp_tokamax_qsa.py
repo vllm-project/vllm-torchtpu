@@ -65,7 +65,7 @@ from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import qsa_rope_params
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from vllm.config import ModelConfig
+    from vllm.config import ModelConfig, SpeculativeConfig
 
     from vllm_torchtpu.models.qwen4_exp.adapter.qsa import TokamaxQsaOp
 
@@ -346,7 +346,10 @@ def _desc(
     rope_1d_unscaled: bool = True,
     num_speculative_tokens: int = 0,
     sparse: bool = True,
+    tokamax_qsa: bool = True,
     compress_ratio: int = RATIO,
+    topk_blocks: int = 4,
+    prefill_group_size: int = 16,
 ) -> AttentionDesc:
     return AttentionDesc(
         num_heads=2,
@@ -356,11 +359,14 @@ def _desc(
         kv_cache_dtype=kv_cache_dtype,
         kv_layout=kv_layout,
         sparse=sparse,
+        tokamax_qsa=tokamax_qsa,
         compress_ratio=compress_ratio,
+        topk_blocks=topk_blocks,
         rope_1d_unscaled=rope_1d_unscaled,
         rope_dim=64,
         index_head_dim=128,
         num_speculative_tokens=num_speculative_tokens,
+        prefill_group_size=prefill_group_size,
     )
 
 
@@ -416,9 +422,19 @@ _DECOUPLED = {
         ({"num_speculative_tokens": 3}, {}, False),  # ring 4 < align(3 + 3, 4)
         ({"num_speculative_tokens": 3}, {"ring_size": 8}, True),
         ({"num_speculative_tokens": 1}, {}, True),  # ring 4 covers 3 + 1
-        # tokamax QsaConfig: power-of-two compress_ratio, even rope_dim <= D.
+        # tokamax QsaConfig: opt-in flag, power-of-two compress_ratio <= 512,
+        # positive topk_blocks, decode schedule < 2048 steps, group_union limits
+        # and (8, 128) int32 tiling, even rope_dim <= D.
+        ({"tokamax_qsa": False}, {}, False),
         ({"compress_ratio": 6}, {"page_size": 24, "ring_size": 6}, False),
         ({"compress_ratio": 0}, {}, False),
+        ({"compress_ratio": 1024}, {"page_size": 2048, "ring_size": 1024}, False),
+        ({"topk_blocks": 0}, {}, False),
+        ({"topk_blocks": 895}, {}, True),  # budget 3580: 1792 decode steps < 2048
+        ({"topk_blocks": 896}, {}, False),  # budget 3584: 2048 decode steps >= 2048
+        ({"prefill_group_size": 32, "topk_blocks": 512}, {}, True),  # 16384 elems
+        ({"prefill_group_size": 33}, {}, False),  # > MAX_GROUP_SIZE=32
+        ({"prefill_group_size": 32, "topk_blocks": 513}, {}, False),  # > 16384
         ({"rope_dim": 63}, {}, False),
         ({"rope_dim": 130}, {}, False),  # > index_head_dim
         ({"rope_dim": -2}, {}, False),
@@ -569,7 +585,12 @@ def bf16_default() -> Iterator[None]:
         torch.set_default_dtype(torch.float32)
 
 
-def _text_config(rope_parameters: dict[str, object]) -> Qwen4ExpTextConfig:
+def _text_config(
+    rope_parameters: dict[str, object],
+    *,
+    head_dim: int = _D,
+    indexer_budget: int = 16,
+) -> Qwen4ExpTextConfig:
     return Qwen4ExpTextConfig(
         vocab_size=512,
         hidden_size=_HIDDEN,
@@ -577,14 +598,15 @@ def _text_config(rope_parameters: dict[str, object]) -> Qwen4ExpTextConfig:
         layer_types=["indexed_attention"],
         num_attention_heads=_H,
         num_key_value_heads=_KVH,
-        head_dim=_D,
+        head_dim=head_dim,
         indexer_n_heads=4,
         indexer_kv_heads=1,
         indexer_head_dim=128,
-        indexer_budget=16,
+        indexer_budget=indexer_budget,
         indexer_compress_ratio=RATIO,
+        partial_rotary_factor=min(0.5, 128 / head_dim),
         rope_parameters=rope_parameters,
-        max_position_embeddings=512,
+        max_position_embeddings=max(512, indexer_budget + 64),
     )
 
 
@@ -592,6 +614,11 @@ _DEFAULT_ROPE: dict[str, object] = {
     "rope_type": "default",
     "rope_theta": 1e7,
     "partial_rotary_factor": 0.5,
+}
+_DEFAULT_ROPE_256: dict[str, object] = {
+    "rope_type": "default",
+    "rope_theta": 1e7,
+    "partial_rotary_factor": 0.25,
 }
 
 
@@ -602,35 +629,63 @@ def _build_layer(
     cache_dtype: str = "auto",
     rope_parameters: dict[str, object] | None = None,
     qsa_prefill_group_size: int = 16,
+    head_dim: int = _D,
+    attn_tokamax_qsa: bool = True,
+    num_speculative_tokens: int = 0,
+    indexer_budget: int = 16,
+    max_model_len: int | None = None,
 ) -> Qwen4ExpAttention:
-    monkeypatch.setattr(qsa_mod, "load_tokamax_qsa_op", lambda: op)
-    cfg = _text_config(_DEFAULT_ROPE if rope_parameters is None else rope_parameters)
+    monkeypatch.setattr(attn_mod, "load_tokamax_qsa_op", lambda: op)
+    default_rope = _DEFAULT_ROPE if head_dim == _D else _DEFAULT_ROPE_256
+    cfg = _text_config(
+        default_rope if rope_parameters is None else rope_parameters,
+        head_dim=head_dim,
+        indexer_budget=indexer_budget,
+    )
     cache_cfg = CacheConfig(cache_dtype=cache_dtype, block_size=16)
     monkeypatch.setattr(
         cache_cfg, "get_resolved_kv_cache_layout", lambda: KVCacheLayout.LBNHC
     )
+    resolved_max_len = (
+        max(64, indexer_budget + 32) if max_model_len is None else max_model_len
+    )
     model_cfg = cast(
         "ModelConfig",
         SimpleNamespace(
-            dtype=torch.bfloat16, max_model_len=64, hf_text_config=cfg, hf_config=cfg
+            dtype=torch.bfloat16,
+            max_model_len=resolved_max_len,
+            hf_text_config=cfg,
+            hf_config=cfg,
         ),
     )
-    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
+    vllm_cfg = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    if num_speculative_tokens > 0:
+        vllm_cfg.speculative_config = cast(
+            "SpeculativeConfig",
+            SimpleNamespace(
+                num_speculative_tokens=num_speculative_tokens,
+                enable_adaptive_verification=False,
+            ),
+        )
+    with set_current_vllm_config(vllm_cfg):
         layer = Qwen4ExpAttention(
             cfg,
             model_config=model_cfg,
             cache_config=cache_cfg,
             quant_config=None,
             prefix=_PREFIX,
+            attn_tokamax_qsa=attn_tokamax_qsa,
             qsa_prefill_group_size=qsa_prefill_group_size,
         )
-    assert layer.plan.core_attn is CoreAttn.QSA
-    assert layer.indexer is not None
+    if max_model_len is None:
+        assert layer.plan.core_attn is CoreAttn.QSA
+        assert layer.indexer is not None
     generator = torch.Generator().manual_seed(2)
     with torch.no_grad():
         for param in layer.parameters():
             param.copy_(0.05 * torch.randn(param.shape, generator=generator))
-        layer.indexer.k_layernorm.weight.copy_(torch.linspace(-0.5, 0.5, 128))
+        if layer.indexer is not None:
+            layer.indexer.k_layernorm.weight.copy_(torch.linspace(-0.5, 0.5, 128))
     return layer
 
 
@@ -650,9 +705,11 @@ def _step_metadata(
     )
 
 
-def _main_pool(dtype: torch.dtype, lanes: int, page: int = 16) -> torch.Tensor:
+def _main_pool(
+    dtype: torch.dtype, lanes: int, page: int = 16, *, head_dim: int = _D
+) -> torch.Tensor:
     pack = 4 // torch.empty((), dtype=dtype).element_size()
-    rows = 2 * _KVH * (_D // lanes)
+    rows = 2 * _KVH * (head_dim // lanes)
     return torch.zeros((3, page, rows // pack, pack, lanes), dtype=torch.float32).to(
         dtype
     )
@@ -909,6 +966,61 @@ def test_tokamax_path_falls_back_to_plain_xla(
     assert tuple(out.shape) == (_T, _HIDDEN)
 
 
+@pytest.mark.parametrize("case", ["unbound_side_cache", "odd_page"])
+def test_tokamax_path_unfolded_bf16_warns_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+    single_rank: None,  # noqa: ARG001
+    bf16_default: None,  # noqa: ARG001
+    case: str,
+) -> None:
+    """Unfolded BF16 QSA warns once and falls back to plain-XLA on mismatch."""
+    op = _FakeTokamaxOp()
+    layer = _build_layer(monkeypatch, op, cache_dtype="auto")
+    assert not layer.kv_fold_active
+    assert layer.indexer is not None
+    plain_calls: list[dict[str, object]] = []
+    warnings: list[tuple[str, tuple[object, ...]]] = []
+
+    def _plain_qsa(**kwargs: object) -> torch.Tensor:
+        plain_calls.append(kwargs)
+        return cast("torch.Tensor", kwargs["dense_out"]).clone()
+
+    fake_logger = SimpleNamespace(
+        warning_once=lambda msg, *args: warnings.append((msg, args))
+    )
+    monkeypatch.setattr(attn_mod, "init_logger", lambda _name: fake_logger)
+    monkeypatch.setattr(qsa_mod, "qsa_attention", _plain_qsa)
+    if case == "unbound_side_cache":
+        fake_attn = _FakeAttn(_main_pool(torch.bfloat16, _D))
+        monkeypatch.setattr(layer, "attn", fake_attn)
+        _patch_forward_context(
+            monkeypatch,
+            {fake_attn.layer_name: _step_metadata(raw_ring_indices=torch.tensor([0]))},
+        )
+        with pytest.raises(AssertionError, match="bind_side_caches"):
+            layer(
+                torch.arange(_T, dtype=torch.int64),
+                torch.zeros((_T, _HIDDEN), dtype=torch.bfloat16),
+            )
+        assert op.calls == []
+        assert fake_attn.calls == 1
+        assert len(warnings) == 1
+        assert "compact QSA side caches are not bound" in str(warnings[0][1])
+        return
+
+    cache = _cache()
+    layer.indexer.bind_side_caches(index_pool=cache.index_pool, raw_ring=cache.raw_ring)
+    fake_attn, out, _, _ = _run(
+        monkeypatch, layer, _main_pool(torch.bfloat16, _D, page=12), cache=None
+    )
+    assert op.calls == []
+    assert fake_attn.calls == 1
+    assert len(plain_calls) == 1
+    assert len(warnings) == 1
+    assert "page geometry mismatch" in str(warnings[0][1])
+    assert tuple(out.shape) == (_T, _HIDDEN)
+
+
 def test_tokamax_path_uses_runner_bound_side_caches_with_mtp_ring(
     monkeypatch: pytest.MonkeyPatch,
     single_rank: None,  # noqa: ARG001
@@ -916,13 +1028,9 @@ def test_tokamax_path_uses_runner_bound_side_caches_with_mtp_ring(
 ) -> None:
     """Runner-bound index_pool/raw_ring + metadata ring slots run tokamax QSA."""
     op = _FakeTokamaxOp()
-    layer = _build_layer(monkeypatch, op)
+    layer = _build_layer(monkeypatch, op, num_speculative_tokens=3)
+    assert layer.desc.num_speculative_tokens == 3
     assert layer.indexer is not None
-    monkeypatch.setattr(
-        layer,
-        "desc",
-        dataclasses.replace(layer.desc, num_speculative_tokens=3),
-    )
     index_pool = torch.zeros((3, 2, 2, 128), dtype=torch.bfloat16)
     raw_ring = torch.zeros((5, 8, 128), dtype=torch.bfloat16)
     ring_indices = torch.tensor([3, -1], dtype=torch.int32)
@@ -941,6 +1049,317 @@ def test_tokamax_path_uses_runner_bound_side_caches_with_mtp_ring(
     assert args[7] is raw_ring
     assert torch.equal(cast("torch.Tensor", args[15]), ring_indices)
     assert tuple(out.shape) == (_T, _HIDDEN)
+
+
+def test_tokamax_qsa_registers_folded_fp8_geometry_and_dispatches_mtp(
+    monkeypatch: pytest.MonkeyPatch,
+    single_rank: None,  # noqa: ARG001
+    bf16_default: None,  # noqa: ARG001
+) -> None:
+    """head_dim=256 FP8 sparse QSA registers folded (4, 128) and runs tokamax."""
+    op = _FakeTokamaxOp()
+    load_calls = 0
+
+    def _load_once() -> _FakeTokamaxOp:
+        nonlocal load_calls
+        load_calls += 1
+        return op
+
+    monkeypatch.setattr(attn_mod, "load_tokamax_qsa_op", _load_once)
+    cfg = _text_config(_DEFAULT_ROPE_256, head_dim=256)
+    cache_cfg = CacheConfig(cache_dtype="fp8", block_size=16)
+    monkeypatch.setattr(
+        cache_cfg, "get_resolved_kv_cache_layout", lambda: KVCacheLayout.LBNHC
+    )
+    model_cfg = cast(
+        "ModelConfig",
+        SimpleNamespace(
+            dtype=torch.bfloat16, max_model_len=64, hf_text_config=cfg, hf_config=cfg
+        ),
+    )
+    vllm_cfg = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    vllm_cfg.speculative_config = cast(
+        "SpeculativeConfig",
+        SimpleNamespace(num_speculative_tokens=3, enable_adaptive_verification=False),
+    )
+    with set_current_vllm_config(vllm_cfg):
+        layer = Qwen4ExpAttention(
+            cfg,
+            model_config=model_cfg,
+            cache_config=cache_cfg,
+            quant_config=None,
+            prefix=_PREFIX,
+            attn_tokamax_qsa=True,
+        )
+    assert load_calls == 1
+    assert layer.desc.num_speculative_tokens == 3
+    assert layer.plan.core_attn is CoreAttn.QSA
+    assert layer.plan.kv_cache_geometry == (4, 128)
+    assert layer.kv_fold_active
+    assert (layer.attn.num_heads, layer.attn.num_kv_heads, layer.attn.head_size) == (
+        8,
+        4,
+        128,
+    )
+    assert layer.indexer is not None
+    assert layer.indexer.tokamax_op is op
+
+    # Real step with MTP K=3 ring and folded 128-lane pool runs tokamax directly.
+    main_pool = _main_pool(torch.float8_e4m3fn, 128, head_dim=256)
+    assert main_pool.shape == (3, 16, 2, 4, 128)
+    index_pool = torch.zeros((3, 2, 2, 128), dtype=torch.bfloat16)
+    raw_ring = torch.zeros((5, 8, 128), dtype=torch.bfloat16)
+    ring_indices = torch.tensor([2, -1], dtype=torch.int32)
+    layer.indexer.bind_side_caches(index_pool=index_pool, raw_ring=raw_ring)
+    fake_attn, out, _, _ = _run(
+        monkeypatch,
+        layer,
+        main_pool,
+        cache=None,
+        raw_ring_indices=ring_indices,
+    )
+    assert fake_attn.calls == 0
+    assert len(op.calls) == 1
+    args, kwargs = op.calls[0]
+    assert tuple(cast("torch.Tensor", args[0]).shape) == (_T, _H, 256)
+    assert tuple(cast("torch.Tensor", args[1]).shape) == (_T, _KVH, 256)
+    assert tuple(cast("torch.Tensor", args[2]).shape) == (_T, _KVH, 256)
+    assert args[5] is main_pool
+    assert args[6] is index_pool
+    assert args[7] is raw_ring
+    assert kwargs["k_scale"] == 0.25
+    assert kwargs["v_scale"] == 0.5
+    assert tuple(out.shape) == (_T, _HIDDEN)
+
+
+def test_tokamax_qsa_folded_fp8_empty_pool_warmup_returns_zeros(
+    monkeypatch: pytest.MonkeyPatch,
+    single_rank: None,  # noqa: ARG001
+    bf16_default: None,  # noqa: ARG001
+) -> None:
+    """Profiling/warmup before KV and side caches are bound returns zeros."""
+    op = _FakeTokamaxOp()
+    layer = _build_layer(monkeypatch, op, cache_dtype="fp8", head_dim=256)
+    assert layer.kv_fold_active
+    assert layer.indexer is not None
+    assert layer.indexer.raw_ring.numel() == 0
+    fake_attn, warmup_out, _, _ = _run(
+        monkeypatch,
+        layer,
+        torch.empty((0,), dtype=torch.float8_e4m3fn),
+        cache=None,
+    )
+    assert op.calls == []
+    assert fake_attn.calls == 0
+    assert tuple(warmup_out.shape) == (_T, _HIDDEN)
+
+
+@pytest.mark.parametrize(
+    (
+        "attn_tokamax_qsa",
+        "op_present",
+        "cache_dtype",
+        "rope",
+        "indexer_budget",
+    ),
+    [
+        (False, True, "fp8", None, 16),
+        (True, False, "fp8", None, 16),
+        (True, True, "auto", None, 16),
+        (True, True, "fp8_e5m2", None, 16),
+        (
+            True,
+            True,
+            "fp8",
+            {"rope_type": "linear", "rope_theta": 1e7, "factor": 2.0},
+            16,
+        ),
+        # Budget 3584 -> topk_blocks=896 -> 2048 decode schedule steps (>= 2048).
+        (True, True, "fp8", None, 3584),
+    ],
+)
+def test_tokamax_qsa_stays_unfolded_when_folding_prerequisite_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    single_rank: None,  # noqa: ARG001
+    bf16_default: None,  # noqa: ARG001
+    *,
+    attn_tokamax_qsa: bool,
+    op_present: bool,
+    cache_dtype: str,
+    rope: dict[str, object] | None,
+    indexer_budget: int,
+) -> None:
+    layer = _build_layer(
+        monkeypatch,
+        _FakeTokamaxOp() if op_present else None,
+        cache_dtype=cache_dtype,
+        rope_parameters=rope,
+        head_dim=256,
+        attn_tokamax_qsa=attn_tokamax_qsa,
+        indexer_budget=indexer_budget,
+    )
+    assert layer.plan.kv_cache_geometry is None
+    assert not layer.kv_fold_active
+    assert (layer.attn.num_kv_heads, layer.attn.head_size) == (_KVH, 256)
+    if cache_dtype == "fp8" and (
+        not attn_tokamax_qsa
+        or not op_present
+        or rope is not None
+        or indexer_budget >= 3584
+    ):
+        assert layer.indexer is not None
+        assert layer.indexer.tokamax_op is None
+
+
+def test_tokamax_qsa_opt_in_default_skips_op_load(
+    monkeypatch: pytest.MonkeyPatch,
+    single_rank: None,  # noqa: ARG001
+    bf16_default: None,  # noqa: ARG001
+) -> None:
+    """Default attn_tokamax_qsa=False never imports tokamax or emits warnings."""
+    op_calls = 0
+    warnings: list[tuple[object, ...]] = []
+
+    def _fail_op() -> None:
+        nonlocal op_calls
+        op_calls += 1
+
+    monkeypatch.setattr(attn_mod, "load_tokamax_qsa_op", _fail_op)
+    monkeypatch.setattr(
+        attn_mod,
+        "init_logger",
+        lambda _name: SimpleNamespace(warning_once=lambda *args: warnings.append(args)),
+    )
+    cfg = _text_config(_DEFAULT_ROPE_256, head_dim=256)
+    cache_cfg = CacheConfig(cache_dtype="fp8", block_size=16)
+    monkeypatch.setattr(
+        cache_cfg, "get_resolved_kv_cache_layout", lambda: KVCacheLayout.LBNHC
+    )
+    model_cfg = cast(
+        "ModelConfig",
+        SimpleNamespace(
+            dtype=torch.bfloat16, max_model_len=64, hf_text_config=cfg, hf_config=cfg
+        ),
+    )
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))):
+        layer = Qwen4ExpAttention(
+            cfg,
+            model_config=model_cfg,
+            cache_config=cache_cfg,
+            quant_config=None,
+            prefix=_PREFIX,
+        )
+    assert op_calls == 0
+    assert warnings == []
+    assert not layer.kv_fold_active
+    assert layer.indexer is not None
+    assert layer.indexer.tokamax_op is None
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_match"),
+    [
+        ("no_op", "op is unavailable"),
+        ("schedule_overflow", "decode schedule needs"),
+        ("group_size_overflow", "prefill_group_size=33"),
+        ("dense_layer", "core_attn=rpa_v3"),
+    ],
+)
+def test_tokamax_qsa_opt_in_warns_on_init_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    single_rank: None,  # noqa: ARG001
+    bf16_default: None,  # noqa: ARG001
+    case: str,
+    expected_match: str,
+) -> None:
+    """Opt-in tpu_attn_tokamax_qsa=True logs warning_once when it falls back."""
+    warnings: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        attn_mod,
+        "init_logger",
+        lambda _name: SimpleNamespace(warning_once=lambda *args: warnings.append(args)),
+    )
+    op = None if case == "no_op" else _FakeTokamaxOp()
+    layer = _build_layer(
+        monkeypatch,
+        op,
+        cache_dtype="fp8",
+        head_dim=256,
+        attn_tokamax_qsa=True,
+        indexer_budget=3584 if case == "schedule_overflow" else 16,
+        qsa_prefill_group_size=33 if case == "group_size_overflow" else 16,
+        max_model_len=16 if case == "dense_layer" else None,
+    )
+    assert not layer.kv_fold_active
+    assert len(warnings) == 1
+    fmt, *fmt_args = warnings[0]
+    msg = str(fmt) % tuple(fmt_args)
+    assert "tpu_attn_tokamax_qsa" in msg
+    assert expected_match in msg
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_match"),
+    [
+        ("unbound_side_cache", "compact QSA side caches"),
+        ("odd_page", "page geometry mismatch"),
+        ("short_ring_mtp", "raw_ring length"),
+        ("unfolded_pool_256", "main KV pool layout mismatch"),
+        ("too_few_index_pages", "page geometry mismatch"),
+        ("missing_metadata", "missing attention metadata"),
+    ],
+)
+def test_folded_fp8_qsa_fails_fast_without_plain_xla_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    single_rank: None,  # noqa: ARG001
+    bf16_default: None,  # noqa: ARG001
+    case: str,
+    expected_match: str,
+) -> None:
+    """Folded FP8 QSA raises RuntimeError instead of calling plain-XLA/RPA v3."""
+    op = _FakeTokamaxOp()
+    layer = _build_layer(monkeypatch, op, cache_dtype="fp8", head_dim=256)
+    assert layer.kv_fold_active
+    assert layer.indexer is not None
+
+    page = 12 if case == "odd_page" else 16
+    lanes = 256 if case == "unfolded_pool_256" else 128
+    main_pool = _main_pool(torch.float8_e4m3fn, lanes, page=page, head_dim=256)
+
+    if case != "unbound_side_cache":
+        idx_pages = 2 if case == "too_few_index_pages" else 3
+        layer.indexer.bind_side_caches(
+            index_pool=torch.zeros((idx_pages, 2, 2, 128), dtype=torch.bfloat16),
+            raw_ring=torch.zeros((2, RATIO, 128), dtype=torch.bfloat16),
+        )
+    if case == "short_ring_mtp":
+        monkeypatch.setattr(
+            layer,
+            "desc",
+            dataclasses.replace(layer.desc, num_speculative_tokens=3),
+        )
+
+    plain_calls: list[object] = []
+    monkeypatch.setattr(
+        qsa_mod,
+        "qsa_attention",
+        lambda **kw: plain_calls.append(kw) or cast("torch.Tensor", kw["dense_out"]),
+    )
+    fake_attn = _FakeAttn(main_pool)
+    monkeypatch.setattr(layer, "attn", fake_attn)
+    attn_md: dict[str, object] = (
+        {} if case == "missing_metadata" else {fake_attn.layer_name: _step_metadata()}
+    )
+    _patch_forward_context(monkeypatch, attn_md)
+
+    with pytest.raises(RuntimeError, match=f"lane-folded.*{expected_match}"):
+        layer(
+            torch.arange(_T, dtype=torch.int64),
+            torch.zeros((_T, _HIDDEN), dtype=torch.bfloat16),
+        )
+    assert op.calls == []
+    assert fake_attn.calls == 0
+    assert plain_calls == []
 
 
 # ── Math contract: HF/qwen4_exp semantics vs tokamax's QSA math ────────────
