@@ -1083,6 +1083,11 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
     scoring_fn, _, routed_scale = _routing_config(layer)
     renormalize = layer.renormalize
     sharded_plan = envs.MOE_FUSED_EP_V2_SHARDED_PLAN
+    # The routing payload (a few tens of KiB a rank) goes through the armed
+    # Pallas gather where TPU_TP_PALLAS_SMALL_ALL_GATHER armed one: XLA's
+    # all-gather of it is a synchronous all-reduce, 22 us a layer on
+    # MiniMax-M3.1 8192-token prefill steps.
+    small_exchange = armed.gather_op is not None
     spec, whole = PartitionSpec(EP_AXIS_NAME), PartitionSpec()
 
     # Operands in the order the shared-in-combine SP path first reads the
@@ -1154,6 +1159,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             # them one after another behind the shared expert, the second and
             # third with the TensorCore waiting in front of the kernel.
             one_scatter=True,
+            small_exchange=small_exchange,
         )
 
     key = (

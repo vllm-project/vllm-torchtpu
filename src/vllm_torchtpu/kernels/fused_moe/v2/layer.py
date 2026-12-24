@@ -24,6 +24,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from vllm_torchtpu.kernels.collectives import tp_all_reduce
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     HIDDEN_LANE_BLOCK,
     MAX_ROUTING_BLOCK,
@@ -297,6 +298,11 @@ def _relabel_expert_ids_to_mesh_order(topk_idx, *, g_local, mesh_ep_ranks):
 # its own (`fused_moe_ep.prebuild_fused_moe_ep_sp`).
 AGQ_MIN_LOCAL_TOKENS = 1024
 
+# Payload bytes a shard sends up to which ``small_exchange`` takes the Pallas
+# gather, which holds every shard's payload in VMEM: the cap the TP all-reduce
+# module's own small all-gather keeps (pallas_all_reduce._SMALL_GATHER_MAX_BYTES).
+SMALL_EXCHANGE_MAX_BYTES = 256 << 10
+
 # Per-config cache of the shard_map'd MoE callable; a fresh shard_map
 # body would re-trace the whole kernel for every hidden layer.
 _LAYER_SM_CACHE = {}
@@ -343,6 +349,7 @@ def fused_ep_moe_v2(
     presum_rows=False,
     agq_min_local_tokens=AGQ_MIN_LOCAL_TOKENS,
     one_scatter=False,
+    small_exchange=False,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -432,6 +439,12 @@ def fused_ep_moe_v2(
     one_scatter builds the token gather, the activation scale slab and the
     pre-sum list in one scatter (`host.shard_slab_scatter`) rather than one
     each: the same tables in one SparseCore call.
+    small_exchange gathers the routing payload with the Pallas small
+    all-gather (`tp_all_reduce.all_gather_small`: one barrier and a direct
+    copy to every peer) rather than XLA's all-gather, which TPUs run as a
+    synchronous all-reduce of the zero-padded payload, while a shard's
+    payload fits `SMALL_EXCHANGE_MAX_BYTES`. Same bytes, in mesh order
+    (shard i's payload from `rank` i).
 
     hash_topk_ids [tokens, topk] i32 replaces the router's selection with
     expert ids the caller already chose -- DeepSeek-V4's bottom layers look
@@ -1022,6 +1035,14 @@ def fused_ep_moe_v2(
         )
         return token_layout.restore(combined, ax)
 
+    def gather_payload(packed, rank_l):
+        """Every shard's routing payload, [ep, width], in mesh order."""
+        if small_exchange and layout[-1] * 4 <= SMALL_EXCHANGE_MAX_BYTES:
+            gathered = tp_all_reduce.all_gather_small(packed.reshape(-1), rank_l, ep)
+        else:
+            gathered = lax.all_gather(packed, ax, axis=0, tiled=True)
+        return gathered.reshape(ep, layout[-1])
+
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """One shard's half of the layer: route, dispatch, kernel, combine."""
         w1s_l, w2s_l, gate_l, hash_l, score_bias_l, x_scale_l, bias_it = (
@@ -1034,9 +1055,7 @@ def fused_ep_moe_v2(
         topk_weights, packed, local_blocks, block_hist, _ = select_local(
             gate_l, hash_l, score_bias_l, row_scale_l
         )
-        exchange = lax.all_gather(packed, ax, axis=0, tiled=True).reshape(
-            ep, layout[-1]
-        )
+        exchange = gather_payload(packed, rank_l)
         return compute_local(
             q_g,
             exchange,
@@ -1077,9 +1096,7 @@ def fused_ep_moe_v2(
         )
         topk_weights = topk_weights[:t_local]
         packed = packed[:, : layout[-1]]
-        exchange = lax.all_gather(packed, ax, axis=0, tiled=True).reshape(
-            ep, layout[-1]
-        )
+        exchange = gather_payload(packed, rank_l)
         local_blocks = packed[0, : t_local * topk].reshape(
             t_local * topk // block, block
         )
@@ -1182,6 +1199,7 @@ def fused_ep_moe_v2(
         bool(presum_rows),
         fence_scatters,
         bool(one_scatter),
+        bool(small_exchange),
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),
