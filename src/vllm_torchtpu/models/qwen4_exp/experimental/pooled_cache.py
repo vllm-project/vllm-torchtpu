@@ -157,8 +157,9 @@ class Qwen4ExpPooledCache:
         """Pool bytes this worker can hold, from HBM measured after profiling.
 
         Profiling ran on the scratch pool, whose bytes are added back since
-        ``initialize`` frees them first. ``pooled_pool_blocks`` reserves the
-        graph-time pool copies and the headroom.
+        ``initialize`` frees them first. The pipeline hand-off reserve is
+        subtracted before ``pooled_pool_blocks`` reserves the graph-time pool
+        copies and the headroom.
         """
         runner = self.runner
         budget = compute_hbm_budget(
@@ -169,6 +170,11 @@ class Qwen4ExpPooledCache:
             if self.materialized is not None and not self.final
             else 0
         )
+        pp_handoff = runner.pp_handoff_hbm_reserve_bytes()
+        cap_available = budget.available + scratch - pp_handoff
+        physical_available = (
+            budget.total_limit - budget.total_used + scratch - pp_handoff
+        )
         min_blocks = 1 + sum(
             group.kv_cache_spec.max_num_blocks_per_req(
                 runner.vllm_config, runner.max_model_len
@@ -177,18 +183,19 @@ class Qwen4ExpPooledCache:
         )
         blocks = pooled_pool_blocks(
             self.block_bytes,
-            cap_available=budget.available + scratch,
-            physical_available=budget.total_limit - budget.total_used + scratch,
+            cap_available=cap_available,
+            physical_available=physical_available,
             min_blocks=min_blocks,
         )
         logger.info(
             "Qwen4Exp unified pool sizing: hbm_limit=%.2fGiB used=%.2fGiB "
-            "(scratch pool %.2fGiB) cap_available=%.2fGiB -> %d blocks "
-            "(%.2fGiB, %d tokens per QSA group) with %.2fGiB headroom",
+            "(scratch pool %.2fGiB, pp handoff %.2fGiB) cap_available=%.2fGiB "
+            "-> %d blocks (%.2fGiB, %d tokens per QSA group) with %.2fGiB headroom",
             budget.total_limit / 1024**3,
             budget.total_used / 1024**3,
             scratch / 1024**3,
-            (budget.available + scratch) / 1024**3,
+            pp_handoff / 1024**3,
+            cap_available / 1024**3,
             blocks,
             blocks * self.block_bytes / 1024**3,
             blocks * self.layout.block_size,
