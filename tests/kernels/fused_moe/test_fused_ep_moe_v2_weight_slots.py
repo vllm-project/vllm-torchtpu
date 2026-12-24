@@ -543,7 +543,7 @@ def test_the_unplaced_slab_decides_at_the_one_tile_bound():
     occupied_only = kernel.density_choices(
         DENSITY_TILE_M, 49280, 56, DENSITY_EP, occupied_slots=48
     )
-    assert occupied_only == ((128,), False)
+    assert occupied_only == ((32, 64, 96, 128), False)
     both = kernel.density_choices(
         DENSITY_TILE_M,
         49280,
@@ -741,6 +741,106 @@ def test_kernels_make_their_density_choices_from_the_density_inputs(
         density_rows_alloc=unplaced,
         **extra,
     )
-    assert calls == [((128, placed, 56, 8, 48, unplaced), ((128,), False))]
-    assert kernel.density_choices(128, unplaced, 48, 8) == ((128,), False)
+    assert calls == [((128, placed, 56, 8, 48, unplaced), ((32, 64, 96, 128), False))]
+    assert kernel.density_choices(128, unplaced, 48, 8) == ((32, 64, 96, 128), False)
     assert kernel.density_choices(128, placed, 56, 8) == ((32, 64, 96, 128), True)
+
+
+@pytest.mark.cpu_test
+def test_expert_ffn_blockscale_fused_matches_reference_bit_for_bit():
+    """Fused FP4 FFN epilogue with down_pair_k and on-demand scales is bit-exact."""
+    rng = np.random.default_rng(7)
+    rows, hidden, inter, logical_inter, qb = 16, 1024, 1024, 768, 512
+    act_q = jnp.asarray(rng.normal(scale=0.5, size=(rows, hidden)), jnp.float8_e4m3fn)
+    act_scale = jnp.asarray(rng.uniform(0.1, 1.0, (rows, 1)), jnp.float32)
+    w1 = jnp.asarray(rng.normal(scale=0.5, size=(hidden, 2 * inter)), jnp.float8_e4m3fn)
+    w2 = jnp.asarray(rng.normal(scale=0.5, size=(inter, hidden)), jnp.float8_e4m3fn)
+    w1s = jnp.asarray(rng.uniform(0.1, 1.0, (hidden // qb, 2 * inter)), jnp.float32)
+    w2s = jnp.asarray(rng.uniform(0.1, 1.0, (inter // qb, hidden)), jnp.float32)
+
+    def w1_block(b, n0, n1):
+        return w1[b * qb : (b + 1) * qb, n0:n1]
+
+    def w2_block(b, n0, n1, block_rows=qb):
+        return w2[b * qb : b * qb + block_rows, n0:n1]
+
+    acc2_ref, mid_ref = kernel.expert_ffn_blockscale(
+        act_q,
+        act_scale,
+        w1_block,
+        w2_block,
+        w1s,
+        w2s,
+        qb=qb,
+        logical_intermediate_size=logical_inter,
+    )
+    rows_ref, scale_ref = kernel.wire_row_and_scale(
+        acc2_ref, mid_ref, w2s=None, w2b=None, wire_dtype=host.FP8, tile_m=rows
+    )
+    rows_got, scale_got = kernel.expert_ffn_blockscale_fused(
+        act_q,
+        act_scale,
+        w1_block,
+        w2_block,
+        None,
+        None,
+        qb=qb,
+        wire_dtype=host.FP8,
+        logical_intermediate_size=logical_inter,
+        down_pair_k=True,
+        w1s_tile=lambda b0, sz, n0, n1: w1s[b0 : b0 + sz, n0:n1],
+        w2s_tile=lambda b0, sz, n0, n1: w2s[b0 : b0 + sz, n0:n1],
+        n_blocks1_override=hidden // qb,
+        n_blocks2_override=inter // qb,
+        inter_override=inter,
+        hidden_override=hidden,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(rows_got).view(np.uint8), np.asarray(rows_ref).view(np.uint8)
+    )
+    np.testing.assert_array_equal(np.asarray(scale_got), np.asarray(scale_ref))
+
+
+@pytest.mark.cpu_test
+def test_fused_epilogue_vmem_estimate_fits_nbuf3_on_tpu7x():
+    """Fused epilogue + trimmed w1/w2 VMEM enables nbuf=3 on DeepSeek-V4.1 shape."""
+    info = kernel.pltpu.get_tpu_info_for_chip(kernel.pltpu.ChipVersion.TPU_7X, 1)
+    slots = host.fit_weight_slots(
+        g_local=52,
+        capacity=128,
+        hidden=5120,
+        inter=2560,
+        weight_format=host.WeightFormat.FP4,
+        rhs_qb=512,
+        input_slots=3,
+        cache_layout_rows=64,
+        effective_inter=2304,
+        w1_cols=4864,
+        fused_epilogue=True,
+        fp4_output_chunk=kernel.FP4_OUTPUT_CHUNK,
+        info=info,
+    )
+    assert slots.fits and slots.nbuf == 3
+
+
+@pytest.mark.cpu_test
+def test_to_slots_pallas_threshold_and_routing_window():
+    """Large prefill uses moe_v2_to_slots Pallas kernel; decode stays vectorized."""
+    import jax
+    from jax import export as jexport
+
+    from vllm_torchtpu.kernels.fused_moe.v2 import layer as moe_layer
+
+    assert host.ROUTING_WINDOW == 64
+
+    def _ir(rows):
+        idx = jax.ShapeDtypeStruct((rows, 6), jnp.int32)
+        slots = jax.ShapeDtypeStruct((384, 3), jnp.int32)
+        rb = jax.ShapeDtypeStruct((), jnp.int32)
+        return jexport.export(jax.jit(moe_layer._to_slots), platforms=("tpu",))(
+            idx, slots, rb
+        ).mlir_module()
+
+    assert "moe_v2_to_slots" not in _ir(128)
+    assert "moe_v2_to_slots" not in _ir(288)
+    assert "moe_v2_to_slots" in _ir(2048)

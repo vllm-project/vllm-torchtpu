@@ -71,3 +71,66 @@ def test_padded_tokens_equal_the_kernel_rows(tokens):
             np.ascontiguousarray(r[:tokens]).view(np.uint8),
             np.ascontiguousarray(g).view(np.uint8),
         )
+
+
+@pytest.mark.cpu_test
+def test_sliced_return_fp8_exports_on_tpu7x():
+    """Two-half sliced shifted_post_pre_rms with return_fp8 exports on TPU7x."""
+    from jax import export as jexport
+
+    mesh = jax.sharding.AbstractMesh(
+        (1,),
+        ("x",),
+        abstract_device=jax.sharding.AbstractDevice("TPU7x", 2, "tpu"),
+    )
+
+    def _split_call(x0, x1, flat, post, comb, weight, scale, base, pre, norm):
+        carry, q0, rs0 = mhc.shifted_post_pre_rms(
+            x0,
+            flat,
+            post,
+            comb,
+            weight,
+            scale,
+            base,
+            pre,
+            norm_weight=norm,
+            row_start=0,
+            row_count=1024,
+            return_fp8=True,
+            return_raw_carry=True,
+        )
+        res = mhc.shifted_post_pre_rms(
+            x1,
+            flat,
+            post,
+            comb,
+            weight,
+            scale,
+            base,
+            pre,
+            norm_weight=norm,
+            row_start=1024,
+            row_count=1024,
+            out_buffers_in=carry,
+            return_fp8=True,
+        )
+        return (*res, q0, rs0)
+
+    specs = (
+        jax.ShapeDtypeStruct((1024, D), jnp.bfloat16),
+        jax.ShapeDtypeStruct((1024, D), jnp.bfloat16),
+        jax.ShapeDtypeStruct((2048, M * D), jnp.bfloat16),
+        jax.ShapeDtypeStruct((2048, M, 1), jnp.float32),
+        jax.ShapeDtypeStruct((2048, M, M), jnp.float32),
+        jax.ShapeDtypeStruct((M * D, 128), jnp.bfloat16),
+        jax.ShapeDtypeStruct((3,), jnp.float32),
+        jax.ShapeDtypeStruct((M * (M + 2),), jnp.float32),
+        jax.ShapeDtypeStruct((2048, M), jnp.float32),
+        jax.ShapeDtypeStruct((D,), jnp.bfloat16),
+    )
+    with jax.sharding.use_abstract_mesh(mesh):
+        exported = jexport.export(jax.jit(_split_call), platforms=("tpu",))(*specs)
+    assert exported.out_avals[5].shape == (1024, D)
+    assert exported.out_avals[5].dtype == jnp.float8_e4m3fn
+    assert exported.out_avals[6].shape == (1024, 1)

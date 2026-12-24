@@ -7,6 +7,9 @@ from typing import TYPE_CHECKING, Any
 import jax
 import jax.numpy as jnp
 import torch
+from jax.experimental import pallas as pl
+from jax.experimental import xla_metadata
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.cache import (
     PAGE_RECORDS,
@@ -211,6 +214,12 @@ def register_indexer_ops() -> None:
     ):
         return q.new_empty((q.shape[0], min(topk, context_width)), dtype=torch.int32)
 
+    def fake_color_input_hbm(x):
+        return torch.empty_like(x)
+
+    def fake_pin_router_inputs(x, w, h_space, w_space, min_rows):
+        return torch.empty_like(x), torch.empty_like(w)
+
     from torch_tpu._internal import pallas
 
     from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import get_pallas_op_mesh
@@ -222,6 +231,8 @@ def register_indexer_ops() -> None:
         ("select", select_indices_and_blocks, fake_select, ()),
         ("prepare_candidates", _prepare_candidates, fake_prepare, ()),
         ("select_prepared", select_from_prepared_candidates, fake_prepared, ()),
+        ("color_input_hbm", _color_input_hbm, fake_color_input_hbm, ()),
+        ("pin_router_inputs", _pin_router_inputs, fake_pin_router_inputs, ()),
     )
     mesh = get_pallas_op_mesh()
     registered = {}
@@ -283,3 +294,57 @@ def _read_index_k(
     layout: tuple[int, ...],
 ) -> jax.Array:
     return read_fp8_records(banks, records, PackedFP8Layout(*layout))
+
+
+def _hbm_coloring_sync_copy_kernel(x_ref: Any, y_ref: Any) -> None:
+    pltpu.sync_copy(x_ref, y_ref)
+
+
+def _color_input_hbm(x: jax.Array) -> jax.Array:
+    """Emit an XLA memory coloring hint placing ``x`` in HBM for its consumer."""
+    with xla_metadata.set_xla_metadata(xla_coloring_hint=True):
+        return pl.pallas_call(
+            _hbm_coloring_sync_copy_kernel,
+            out_shape=pltpu.HBM(x.shape, x.dtype),
+            in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        )(x)
+
+
+def _color_input_vmem(x: jax.Array) -> jax.Array:
+    """Emit an XLA memory coloring hint placing ``x`` in VMEM for its consumer."""
+    with xla_metadata.set_xla_metadata(xla_coloring_hint=True):
+        return pl.pallas_call(
+            _hbm_coloring_sync_copy_kernel,
+            out_shape=pltpu.VMEM(x.shape, x.dtype),
+            in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+            out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        )(x)
+
+
+def _pin_router_inputs(
+    x: jax.Array,
+    w: jax.Array,
+    h_space: int,
+    w_space: int,
+    min_rows: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Emit numbering-independent XLA coloring hints for encoder router GEMMs.
+
+    ``h_space`` / ``w_space``: ``-1`` leaves uncolored, ``0`` hints HBM, ``1``
+    hints VMEM. ``min_rows`` is checked on the concrete JAX bucket shape so
+    decode buckets stay an identity no-op.
+    """
+    if x.ndim != 2 or w.ndim != 2 or x.shape[0] < min_rows:
+        return x, w
+    if x.shape[0] % 8 == 0 and x.shape[1] % 128 == 0:
+        if h_space == 0:
+            x = _color_input_hbm(x)
+        elif h_space == 1:
+            x = _color_input_vmem(x)
+    if w.shape[0] % 8 == 0 and w.shape[1] % 128 == 0:
+        if w_space == 0:
+            w = _color_input_hbm(w)
+        elif w_space == 1:
+            w = _color_input_vmem(w)
+    return x, w

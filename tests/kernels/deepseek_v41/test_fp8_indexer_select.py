@@ -547,3 +547,66 @@ def test_wide_dense_non_publishing_block_topk(tokens, actual_len):
     ).reshape(-1)
     for row in (0, tokens // 2, tokens - 1):
         np.testing.assert_array_equal(np.sort(selected[row]), expected)
+
+
+@pytest.mark.cpu_test
+def test_color_input_hbm_emits_tpu_coloring_hint():
+    """HBM coloring hint lowers cleanly to a TPU7x xla_coloring_hint custom call."""
+    from jax import export
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.sparse_mqa_indexer import (
+        _color_input_hbm,
+    )
+
+    mesh = AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=AbstractDevice("TPU7x", 2, "tpu"),
+    )
+    with use_abstract_mesh(mesh):
+        exported = export.export(
+            jax.jit(
+                lambda x, w: jnp.matmul(
+                    x, _color_input_hbm(w).T, preferred_element_type=jnp.float32
+                )
+            ),
+            platforms=("tpu",),
+        )(
+            jax.ShapeDtypeStruct((2048, 5120), jnp.bfloat16),
+            jax.ShapeDtypeStruct((32, 5120), jnp.bfloat16),
+        )
+    mlir = exported.mlir_module()
+    assert 'xla_coloring_hint = "true"' in mlir
+    assert "tpu_custom_call" in mlir
+    assert "stablehlo.dot_general" in mlir
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("rows,expect_hint", [(2048, True), (128, False), (288, False)])
+def test_pin_router_inputs_emits_hints_only_for_prefill(rows, expect_hint):
+    """Router memory coloring hints fire on prefill and stay a no-op on decode."""
+    from jax import export
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.sparse_mqa_indexer import (
+        _pin_router_inputs,
+    )
+
+    mesh = AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=AbstractDevice("TPU7x", 2, "tpu"),
+    )
+    with use_abstract_mesh(mesh):
+        exported = export.export(
+            jax.jit(lambda x, w: _pin_router_inputs(x, w, 0, 1, 2048)),
+            platforms=("tpu",),
+        )(
+            jax.ShapeDtypeStruct((rows, 5120), jnp.bfloat16),
+            jax.ShapeDtypeStruct((384, 5120), jnp.bfloat16),
+        )
+    mlir = exported.mlir_module()
+    assert ('xla_coloring_hint = "true"' in mlir) is expect_hint

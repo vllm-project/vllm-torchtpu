@@ -124,6 +124,307 @@ _RANK_BUFFER: Any = None
 # (`Fp8Config.get_quant_method`), so this is per-layer state without a registry
 # that has to be torn down between models in one process.
 FUSED_MOE_EP_OP_ATTR = "_fused_moe_ep_op"
+_SPLIT_ROUTED_OPS: dict[int, Any] = {}
+_SPLIT_PROJ_MHC_OP: Any = None
+_SPLIT_NUM = 8
+_SPLIT_STATE: dict[str, Any] = {"defer": False, "proj": None, "routed": None}
+
+
+def split_proj_mhc_armed_for(owner: Any) -> bool:
+    op = getattr(owner, FUSED_MOE_EP_OP_ATTR, None)
+    return (
+        op is not None
+        and id(op) in _SPLIT_ROUTED_OPS
+        and _SPLIT_PROJ_MHC_OP is not None
+    )
+
+
+def split_proj_mhc_begin_layer() -> None:
+    if _SPLIT_STATE["proj"] is not None or _SPLIT_STATE["routed"] is not None:
+        raise RuntimeError("split_proj_mhc_begin_layer: stale state from prior layer")
+    _SPLIT_STATE["defer"] = True
+    _SPLIT_STATE["proj"] = None
+    _SPLIT_STATE["routed"] = None
+
+
+def split_proj_mhc_end_layer(check_empty: bool = False) -> None:
+    proj = _SPLIT_STATE["proj"]
+    routed = _SPLIT_STATE["routed"]
+    _SPLIT_STATE["defer"] = False
+    _SPLIT_STATE["proj"] = None
+    _SPLIT_STATE["routed"] = None
+    if check_empty and (proj is not None or routed is not None):
+        raise RuntimeError(
+            "split_proj_mhc_end_layer: unconsumed state "
+            f"proj={proj is not None} routed={routed is not None}"
+        )
+
+
+def split_proj_mhc_maybe_defer_project_out(output, wa, sa, wb, sb):
+    if not _SPLIT_STATE["defer"]:
+        return None
+    _SPLIT_STATE["defer"] = False
+    placeholder = output.reshape(output.shape[0], -1)
+    _SPLIT_STATE["proj"] = (placeholder, (output, wa, sa, wb, sb))
+    return placeholder
+
+
+def split_proj_mhc_pop_deferred_project_out(x):
+    proj = _SPLIT_STATE["proj"]
+    if proj is not None and x is proj[0]:
+        _SPLIT_STATE["proj"] = None
+        return proj[1]
+    return None
+
+
+def split_proj_mhc_set_routed(routed) -> None:
+    if _SPLIT_STATE["routed"] is not None:
+        raise RuntimeError(
+            "split_proj_mhc_set_routed: previous routed tuple unconsumed"
+        )
+    _SPLIT_STATE["routed"] = routed
+
+
+def split_proj_mhc_op():
+    return _SPLIT_PROJ_MHC_OP
+
+
+def _split_halves(t_loc: int) -> tuple[int, int]:
+    s0 = (t_loc * _SPLIT_NUM + 15) // 16
+    s1 = (t_loc * (16 - _SPLIT_NUM) + 15) // 16
+    return s0, s1
+
+
+def _is_split_eligible(t_loc: int, s0: int, s1: int) -> bool:
+    return (
+        t_loc >= 1536
+        and t_loc % 256 == 0
+        and s0 + s1 == t_loc
+        and s0 % 128 == 0
+        and s1 % 128 == 0
+    )
+
+
+def _get_or_build_split_proj_mhc_op(mesh):
+    global _SPLIT_PROJ_MHC_OP
+    if _SPLIT_PROJ_MHC_OP is not None:
+        return _SPLIT_PROJ_MHC_OP
+    from vllm_torchtpu.kernels.deepseek_v41 import output_projection as op_mod
+    from vllm_torchtpu.kernels.deepseek_v41.mhc import shifted_post_pre_rms as mhc_mod
+    from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41 import (
+        deepseek_v41_mhc_op,
+    )
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.csa2_adapter import _project_out
+
+    ep = int(mesh.size)
+    p = PartitionSpec(EP_AXIS_NAME)
+    r = PartitionSpec()
+    in_sp = (p, r, r, r, r, p, p, p, r, r, r, p, r)
+
+    def _split_fn(
+        output: jax.Array,
+        wa: jax.Array,
+        sa: jax.Array,
+        wb: jax.Array,
+        sb: jax.Array,
+        flat: jax.Array,
+        post: jax.Array,
+        comb: jax.Array,
+        weight: jax.Array,
+        scale: jax.Array,
+        base: jax.Array,
+        pre: jax.Array,
+        norm_weight: jax.Array,
+        rms_eps: float,
+        pre_eps: float,
+        sinkhorn_eps: float,
+        post_multiplier: float,
+        repeats: int,
+        norm_eps: float,
+    ) -> tuple[
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+    ]:
+        def _local(
+            out_l,
+            wa_r,
+            sa_r,
+            wb_r,
+            sb_r,
+            flat_l,
+            post_l,
+            comb_l,
+            w_r,
+            sc_r,
+            b_r,
+            pre_l,
+            nw_r,
+        ):
+            t_loc, mult = pre_l.shape
+            dim = flat_l.shape[1] // mult
+            s0, s1 = _split_halves(t_loc)
+            if _is_split_eligible(t_loc, s0, s1):
+                sa_1d = sa_r.reshape(-1)
+                if not (
+                    op_mod.is_supported(out_l, wa_r, sa_1d, wb_r, sb_r)
+                    and mhc_mod.is_supported_shape(t_loc, mult, dim)
+                    and out_l.shape[0] >= t_loc
+                ):
+                    raise RuntimeError(
+                        f"split_proj_mhc unsupported shape: t={t_loc} "
+                        f"out={out_l.shape} mult={mult} dim={dim}"
+                    )
+                ep_flag = envs.TPU_DEEPSEEK_V41_MHC_EARLY_PREP
+                mhc_kw = dict(
+                    rms_eps=rms_eps,
+                    hc_pre_eps=pre_eps,
+                    hc_sinkhorn_eps=sinkhorn_eps,
+                    hc_post_mult_value=post_multiplier,
+                    sinkhorn_repeat=repeats,
+                    norm_weight=nw_r,
+                    norm_eps=norm_eps,
+                    early_prep=ep_flag,
+                    return_fp8=True,
+                )
+                po0 = op_mod.fused_output_projection(
+                    out_l, wa_r, sa_1d, wb_r, sb_r, row_start=0, row_count=s0
+                ).astype(flat_l.dtype)
+                carry, q0, rs0 = mhc_mod.shifted_post_pre_rms(
+                    po0,
+                    flat_l,
+                    post_l,
+                    comb_l,
+                    w_r,
+                    sc_r,
+                    b_r,
+                    pre_l,
+                    row_start=0,
+                    row_count=s0,
+                    return_raw_carry=True,
+                    **mhc_kw,
+                )
+                g0 = jax.lax.all_gather(
+                    q0.reshape(s0, dim // 128, 128), EP_AXIS_NAME, axis=0, tiled=True
+                )
+                po1 = op_mod.fused_output_projection(
+                    out_l, wa_r, sa_1d, wb_r, sb_r, row_start=s0, row_count=s1
+                ).astype(flat_l.dtype)
+                fn_l, np_l, nc_l, val_l, npr_l, q1, rs1 = mhc_mod.shifted_post_pre_rms(
+                    po1,
+                    flat_l,
+                    post_l,
+                    comb_l,
+                    w_r,
+                    sc_r,
+                    b_r,
+                    pre_l,
+                    row_start=s0,
+                    row_count=s1,
+                    out_buffers_in=carry,
+                    **mhc_kw,
+                )
+                g0, q1 = jax.lax.optimization_barrier((g0, q1))
+                g1 = jax.lax.all_gather(
+                    q1.reshape(s1, dim // 128, 128), EP_AXIS_NAME, axis=0, tiled=True
+                )
+                return (
+                    fn_l,
+                    np_l,
+                    nc_l,
+                    val_l,
+                    npr_l,
+                    jax.lax.bitcast_convert_type(g0, jnp.uint8),
+                    jax.lax.bitcast_convert_type(g1, jnp.uint8),
+                    rs0,
+                    rs1,
+                )
+            po = _project_out(out_l, wa_r, sa_r, wb_r, sb_r)
+            fn_l, np_l, nc_l, val_l, npr_l = deepseek_v41_mhc_op._post_pre_rms_jax(
+                po,
+                flat_l,
+                post_l,
+                comb_l,
+                w_r,
+                sc_r,
+                b_r,
+                pre_l,
+                nw_r,
+                rms_eps,
+                pre_eps,
+                sinkhorn_eps,
+                post_multiplier,
+                repeats,
+                norm_eps,
+            )
+            return (
+                fn_l,
+                np_l,
+                nc_l,
+                val_l,
+                npr_l,
+                jnp.zeros((ep * s0, dim // 128, 128), jnp.uint8),
+                jnp.zeros((ep * s1, dim // 128, 128), jnp.uint8),
+                jnp.zeros((s0, 1), jnp.float32),
+                jnp.zeros((s1, 1), jnp.float32),
+            )
+
+        return jax.shard_map(
+            _local, mesh=mesh, in_specs=in_sp, out_specs=(p,) * 9, check_vma=False
+        )(
+            output,
+            wa,
+            sa,
+            wb,
+            sb,
+            flat,
+            post,
+            comb,
+            weight,
+            scale,
+            base,
+            pre,
+            norm_weight,
+        )
+
+    op = jax_op(
+        "pallas::dsv41_split_proj_mhc_ag",
+        _split_fn,
+        mesh=mesh,
+        input_partition_specs=in_sp + (None,) * 6,
+        output_partition_specs=(p,) * 9,
+    )
+
+    def _fake(
+        output, wa, sa, wb, sb, flat, post, comb, weight, scale, base, pre, *args
+    ):
+        tokens, mult = pre.shape
+        dim = flat.shape[1] // mult
+        s0, s1 = _split_halves(tokens)
+        return (
+            torch.empty_like(flat),
+            scale.new_empty((tokens, mult, 1)),
+            scale.new_empty((tokens, mult, mult)),
+            flat.new_empty((tokens, dim)),
+            scale.new_empty((tokens, mult)),
+            flat.new_empty((ep * s0, dim // 128, 128), dtype=torch.uint8),
+            flat.new_empty((ep * s1, dim // 128, 128), dtype=torch.uint8),
+            flat.new_empty((s0, 1), dtype=torch.float32),
+            flat.new_empty((s1, 1), dtype=torch.float32),
+        )
+
+    op.register_fake(_fake)
+    _SPLIT_PROJ_MHC_OP = op
+    logger.info("Built split_proj_mhc_ag op | ep=%d split_num=%d/16", ep, _SPLIT_NUM)
+    return op
+
+
 # Set beside the op when it was built with the layer's shared expert inside
 # (MOE_FUSED_EP_PUSH_SHARED_EXPERT): the swiglu limit it closed over.
 FUSED_MOE_EP_SHARED_LIMIT_ATTR = "_fused_moe_ep_shared_limit"
@@ -206,6 +507,7 @@ def _build_op(
     row_score_bias=False,
     dspark_draft=False,
     shared_limit: float | None = None,
+    has_split_routed: bool = False,
 ):
     """The op for this closure, built once per distinct closure and reused.
 
@@ -283,6 +585,7 @@ def _build_op(
         tuple(sorted(impl_kw.items())),
         has_expert_slot,
         shared_limit,
+        has_split_routed,
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -304,6 +607,29 @@ def _build_op(
         if shared_limit is not None:
             bias_kw["shared_expert"] = tuple(bias_kw.pop(n) for n in _SHARED_OPERANDS)
             bias_kw["shared_limit"] = shared_limit
+        if has_split_routed:
+            g0, g1, rs0, rs1 = (bias_kw.pop(n) for n in _SPLIT_RO_OPERANDS)
+            ep = int(mesh.size)
+            t_loc = x.shape[0] // ep
+            s0, s1 = _split_halves(t_loc)
+            if _is_split_eligible(t_loc, s0, s1):
+                if (
+                    g0.shape[0] != ep * ep * s0
+                    or g1.shape[0] != ep * ep * s1
+                    or rs0.shape[0] != ep * s0
+                    or rs1.shape[0] != ep * s1
+                ):
+                    raise ValueError(
+                        f"split routed shape mismatch: g0={g0.shape} g1={g1.shape} "
+                        f"rs0={rs0.shape} rs1={rs1.shape} ep={ep} s0={s0} s1={s1}"
+                    )
+                bias_kw["stage"] = "compute"
+                bias_kw["routed"] = (
+                    jax.lax.bitcast_convert_type(g0, jnp.float8_e4m3fn),
+                    jax.lax.bitcast_convert_type(g1, jnp.float8_e4m3fn),
+                    rs0,
+                    rs1,
+                )
         # The router's top-k selector writes into an f32 accumulator ref, so a
         # bf16 gate output -- which is what the model's gate matmul produces --
         # fails inside the kernel on a dtype mismatch. Widen at the boundary;
@@ -551,6 +877,7 @@ def _build_op(
         # Every rank holds the whole shared expert.
         + (PartitionSpec(),)
         * (len(_SHARED_OPERANDS) if shared_limit is not None else 0)
+        + ((spec,) * 4 if has_split_routed else ())
     )
     load_argnum = 7 + has_score_bias + has_hash_ids + has_expert_slot
     # Stock jax_op. It used to size its outputs from the export's avals, where
@@ -559,14 +886,15 @@ def _build_op(
     # JaxCallable with that one line replaced, was the way around it. Torchtpu
     # takes output_partition_specs itself now, which is the same information
     # without a copy of anyone's source.
-    if has_expert_slot or shared_limit is not None:
+    if has_expert_slot or shared_limit is not None or has_split_routed:
         fn = _operand_fn(
             call,
             ("score_bias",) * has_score_bias
             + ("hash_ids",) * has_hash_ids
             + ("expert_slot",) * has_expert_slot
             + ("expert_load",) * has_expert_load
-            + (_SHARED_OPERANDS if shared_limit is not None else ()),
+            + (_SHARED_OPERANDS if shared_limit is not None else ())
+            + (_SPLIT_RO_OPERANDS if has_split_routed else ()),
             outputs=1 + has_expert_load + (shared_limit is not None),
         )
     elif has_score_bias:
@@ -618,10 +946,12 @@ _OPERAND_DTYPES = {
     "expert_slot": None,
     "expert_load": jnp.int32,
     **dict.fromkeys(("shared_w13", "shared_s13", "shared_w2", "shared_s2")),
+    **dict.fromkeys(("split_g0", "split_g1", "split_rs0", "split_rs1")),
 }
 # Operands whose keyword in the kernel call differs from their operand name.
 _KERNEL_KWARGS = {"hash_ids": "hash_topk_ids"}
 _SHARED_OPERANDS = ("shared_w13", "shared_s13", "shared_w2", "shared_s2")
+_SPLIT_RO_OPERANDS = ("split_g0", "split_g1", "split_rs0", "split_rs1")
 
 
 def _operand_fn(call, names, outputs=1):
@@ -726,7 +1056,16 @@ def fused_moe_ep(
         t for t in (score_bias, hash_ids, expert_slot, expert_load) if t is not None
     )
     extra += tuple(shared_expert or ())
-    result = op(hidden_states, w1, w2, *scales, router_logits, _RANK_BUFFER, *extra)
+    routed = _SPLIT_STATE["routed"]
+    if routed is not None and id(op) in _SPLIT_ROUTED_OPS:
+        _SPLIT_STATE["routed"] = None
+        result = _SPLIT_ROUTED_OPS[id(op)](
+            hidden_states, w1, w2, *scales, router_logits, _RANK_BUFFER, *extra, *routed
+        )
+    else:
+        if routed is not None:
+            raise RuntimeError("split routed tuple left unconsumed on unarmed MoE op")
+        result = op(hidden_states, w1, w2, *scales, router_logits, _RANK_BUFFER, *extra)
     if expert_load is None:
         return result
     out, updated, *shared = result
@@ -1053,6 +1392,39 @@ def prebuild_fused_moe_ep(
         dspark_draft=bool(getattr(layer, DSPARK_DRAFT_MOE_ATTR, False)),
         shared_limit=shared_limit,
     )
+    if (
+        envs.MOE_FUSED_EP_KERNEL_IMPL != "push"
+        and shared_limit is None
+        and weight_format == "fp4"
+        and not bool(getattr(layer, DSPARK_DRAFT_MOE_ATTR, False))
+        and token_replica_groups is not None
+        and len(token_replica_groups) == ep
+        and all(len(g) == 1 for g in token_replica_groups)
+        and id(op) not in _SPLIT_ROUTED_OPS
+    ):
+        _get_or_build_split_proj_mhc_op(mesh)
+        _SPLIT_ROUTED_OPS[id(op)] = _build_op(
+            mesh,
+            topk,
+            renormalize,
+            activation,
+            mesh_expert_order,
+            sharded_plan,
+            weight_format,
+            rhs_qb,
+            scoring_fn,
+            has_score_bias,
+            routed_scale,
+            has_hash_ids,
+            token_replica_groups=token_replica_groups,
+            logical_intermediate_size=logical_intermediate_size,
+            has_expert_slot=placed is not None,
+            has_expert_load=placed is not None and expert_load_tap.enabled(),
+            row_score_bias=row_score_bias,
+            dspark_draft=False,
+            shared_limit=None,
+            has_split_routed=True,
+        )
     logger.info_once(
         "Fused EP MoE armed | hidden=%d inter=%d local_experts=%d ep=%d "
         "pcp=%d topk=%d capacity=%d sharded_plan=%s format=%s rhs_qb=%s "

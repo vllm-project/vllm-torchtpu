@@ -259,3 +259,28 @@ def test_aux_mean_preserves_tpu_reduction_order(tokens):
         optimized(flat).cpu(), original(flat).cpu(), rtol=0, atol=0
     )
     torch._dynamo.reset()
+
+
+@pytest.mark.cpu_test
+def test_split_proj_mhc_eligibility_and_state_lifecycle():
+    """Split proj+mHC+all_gather activates for large prefill, never decode."""
+    from vllm_torchtpu.layers.adapter import fused_moe_ep
+
+    assert not fused_moe_ep._is_split_eligible(128, *fused_moe_ep._split_halves(128))
+    assert not fused_moe_ep._is_split_eligible(288, *fused_moe_ep._split_halves(288))
+    s0, s1 = fused_moe_ep._split_halves(2048)
+    assert (s0, s1) == (1024, 1024)
+    assert fused_moe_ep._is_split_eligible(2048, s0, s1)
+
+    fused_moe_ep.split_proj_mhc_begin_layer()
+    dummy = torch.empty((4, 8))
+    ph = fused_moe_ep.split_proj_mhc_maybe_defer_project_out(dummy, 1, 2, 3, 4)
+    assert ph is not None
+    assert fused_moe_ep.split_proj_mhc_pop_deferred_project_out(ph) == (
+        dummy,
+        1,
+        2,
+        3,
+        4,
+    )
+    fused_moe_ep.split_proj_mhc_end_layer(check_empty=True)
