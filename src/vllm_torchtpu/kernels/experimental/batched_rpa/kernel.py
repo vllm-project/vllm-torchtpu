@@ -495,7 +495,10 @@ def rpa_body(
     # `pipeline.py`
     start_next_fetch: Callable[[], None],
     start_kv_writeback: Callable[[], None],
+    q_resident: bool = False,
 ):
+    """One pipeline step over cfgs.batch_size lanes. q_resident: q_vref is
+    the whole query (`RpaConfigs.q_resident`), not this step's window slot."""
     del slot
 
     # pyrefly: ignore[bad-assignment]
@@ -564,7 +567,7 @@ def rpa_body(
 
     # Step 2b: Fetch inputs.
     q_p = cfgs.aligned_num_q_heads_per_kv_head // cfgs.serve.packing_q
-    if cfgs.q_resident:
+    if q_resident:
         # Each lane's query block, from the whole query at its first token.
         # Rows past a block's own may hold any bits (padding tokens included):
         # each stays in its own row, and decode's select resets at is_last_k
@@ -1170,27 +1173,46 @@ def rpa_kernel(
                     start_kv_writeback,
                 ):
                     del total_steps
-                    rpa_body(
-                        step,
-                        slot,
-                        q_resident_ref
-                        if q_alloc is None
-                        else q_alloc.window_ref.at[slot],
-                        kv_cache_alloc.window_ref.at[slot],
-                        o_alloc.window_ref.at[out_slot],
-                        lse_alloc.window_ref.at[out_slot] if return_lse else None,
-                        schedule_ref,
-                        scratches[0],
-                        scratches[1],
-                        scratches[2],
-                        cu_q_lens_ref=cu_q_lens_ref,
-                        q_offsets_ref=q_offsets_ref,
-                        kv_cache_lens_ref=kv_cache_lens_ref,
-                        kv_new_lens_ref=kv_new_lens_ref,
-                        cfgs=cfgs,
-                        start_next_fetch=start_next_fetch,
-                        start_kv_writeback=start_kv_writeback,
+
+                    def body(body_cfgs):
+                        rpa_body(
+                            step,
+                            slot,
+                            q_resident_ref
+                            if q_alloc is None
+                            else q_alloc.window_ref.at[slot],
+                            kv_cache_alloc.window_ref.at[slot],
+                            o_alloc.window_ref.at[out_slot],
+                            lse_alloc.window_ref.at[out_slot] if return_lse else None,
+                            schedule_ref,
+                            scratches[0],
+                            scratches[1],
+                            scratches[2],
+                            cu_q_lens_ref=cu_q_lens_ref,
+                            q_offsets_ref=q_offsets_ref,
+                            kv_cache_lens_ref=kv_cache_lens_ref,
+                            kv_new_lens_ref=kv_new_lens_ref,
+                            cfgs=body_cfgs,
+                            start_next_fetch=start_next_fetch,
+                            start_kv_writeback=start_kv_writeback,
+                            q_resident=cfgs.q_resident,
+                        )
+
+                    if cfgs.mode != configs.RpaCase.DECODE or cfgs.batch_size < 2:
+                        body(cfgs)
+                        return
+                    # The schedule fills lanes in order, so a decode call's
+                    # last step may leave lanes empty: when its second half
+                    # is, the step computes the first half only.
+                    half = dataclasses.replace(
+                        cfgs,
+                        block=dataclasses.replace(
+                            cfgs.block, batch_size=cfgs.batch_size // 2
+                        ),
                     )
+                    half_empty = schedule_ref.s_idx[step, half.batch_size] == -1
+                    pl.when(half_empty)(lambda: body(half))
+                    pl.when(jnp.logical_not(half_empty))(lambda: body(cfgs))
 
                 after_prologue = None
                 if q_resident_copy is not None or writer is not None:
