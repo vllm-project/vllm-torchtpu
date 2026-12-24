@@ -1152,6 +1152,10 @@ class VllmTPUMLAAttention(MLAAttention):
         self.kv_sharing_target_layer_name = None
         self.attn_type = AttentionType.DECODER
         self.sliding_window = None
+        self.dcp_sharded = True
+        self.loop_source_layer_name: str | None = None
+        self.loop_swa_window: int | None = None
+        self._tpu_mla_weights_processed = False
 
         self.kv_cache_quantized_dtype = None
         if self.kv_cache_dtype != "auto":
@@ -1202,6 +1206,61 @@ class VllmTPUMLAAttention(MLAAttention):
         self._tq_weights_rotated = True
 
     def process_weights_after_loading(self) -> None:
+        if getattr(self, "_tpu_mla_weights_processed", False):
+            return
+        source_mla = self.__dict__.get("loop_source_mla_attn")
+        if source_mla is not None:
+            # Later-cycle MLA shares kv_b_proj with its Cycle 0 pair, which
+            # extracts W_UK_T/W_UV and frees kv_b_proj's parameter buffers.
+            # Ensure Cycle 0 runs first, then alias its processed weights.
+            if not getattr(source_mla, "_tpu_mla_weights_processed", False):
+                source_mla.process_weights_after_loading()
+            self.W_UK_T = source_mla.W_UK_T
+            self.W_UV = source_mla.W_UV
+            self._tq_weights_rotated = getattr(
+                source_mla, "_tq_weights_rotated", False
+            )
+            for attr in (
+                "W_UK_T_scale",
+                "W_UV_scale",
+                "W_UK_T_dcp_qrep",
+                "W_UK_T_dcp_qrep_scale",
+                "_q_scale",
+                "_q_scale_float",
+                "_k_scale",
+                "_k_scale_float",
+                "_v_scale",
+                "_v_scale_float",
+            ):
+                if hasattr(source_mla, attr):
+                    setattr(self, attr, getattr(source_mla, attr))
+            impl = cast(PallasMLAttentionBackendImpl, self.impl)
+            self.sparse_mla_prefix_read_lse_op = (
+                impl._build_sparse_mla_prefix_read_lse_op(self)
+            )
+            self.sparse_mla_window_lse_op = impl._build_sparse_mla_window_lse_op(
+                self, int(self.loop_swa_window or 128)
+            )
+            dcp_size = getattr(impl, "dcp_size", 1)
+            self.sparse_mla_dcp_prefix_read_lse_op = None
+            if dcp_size > 1:
+                self.sparse_mla_dcp_prefix_read_lse_op = (
+                    impl._build_sparse_mla_dcp_prefix_read_lse_op(
+                        self, dcp_size, impl.dcp_interleave_size
+                    )
+                )
+                dcp_group = get_dcp_group()
+                is_rank0 = (
+                    int(dcp_group.rank_in_group) == 0 if dcp_group is not None else True
+                )
+                self.register_buffer(
+                    "_dcp_is_rank0",
+                    torch.tensor(is_rank0, dtype=torch.bool, device=self.W_UK_T.device),
+                    persistent=False,
+                )
+            self._tpu_mla_weights_processed = True
+            return
+
         # Upstream `MLAAttention.process_weights_after_loading` reads this
         # weight raw -- `get_and_maybe_dequant_weights(kv_b_proj).T` -- and
         # asserts the [n_out, n_in] shape. The TPU linear method has already
@@ -1307,6 +1366,7 @@ class VllmTPUMLAAttention(MLAAttention):
         if getattr(impl, "pcp_kv_gather", False):
             self.pcp_write_split_op = impl._build_pcp_write_split_op(self)
             self.pcp_prefill_op = impl._build_pcp_prefill_op(self)
+        self._tpu_mla_weights_processed = True
 
     def forward(
         self,

@@ -97,7 +97,9 @@ from vllm_torchtpu.layers.adapter.cp_attention import (
 from vllm_torchtpu.layers.adapter.cp_mla_attention import (
     all_gather_heads,
     all_gather_q_nope_pe_heads,
+    merge_attn_lse_pair,
     merge_lse_partials_scatter_heads,
+    merge_rank0_window_lse,
 )
 from vllm_torchtpu.layers.adapter.draft_dcp_attention import DraftDcpAttention
 from vllm_torchtpu.layers.adapter.pcp_kv_gather import is_pcp_kv_gather_metadata
@@ -2840,6 +2842,314 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         return sparse_mla_dcp_impl
 
+    def _build_sparse_mla_prefix_read_lse_op(self, layer: Any):
+        """Read-only Bank A op returning ``(prefix_out, prefix_lse)`` without
+        mutating the paired Cycle 0 KV cache."""
+        from vllm_torchtpu.layers.core.attention_interface import sparse_mla_attention
+
+        vllm_context = get_vllm_model_wrapper_context()
+        config = cast("VllmConfig | None", vllm_context.vllm_config)
+        gather_ring = sparse_mla_sc_gather_ring(config)
+        source_layer = layer.__dict__.get("loop_source_mla_attn") or layer
+        k_scale, tq_tables = self._sparse_mla_tq_params(layer)
+
+        def core_split(
+            kv_cache_nope: jax.Array,
+            kv_cache_rope: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            topk_indices: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            nope_spec, rope_spec = source_layer.mla_kv_spec
+            tq_prerotated = getattr(layer, "_tq_weights_rotated", False) is True
+            out, lse = sparse_mla_attention(
+                ql_nope,
+                q_pe,
+                None,
+                None,
+                kv_cache_nope,
+                kv_cache_rope,
+                topk_indices,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                vllm_context.mesh,
+                nope_spec,
+                rope_spec,
+                sm_scale=layer.scale,
+                k_scale=k_scale,
+                sparsecore_gather_ring=gather_ring,
+                tq_tables=tq_tables,
+                tq_prerotated=tq_prerotated,
+                skip_kv_update=True,
+                return_lse=True,
+            )
+            return out, lse
+
+        split_op = pallas.jax_op(
+            f"pallas::sparse_mla_prefix_read_lse_{layer.layer_name.replace('.', '_')}",
+            core_split,
+            donate_argnums=None,
+        )
+
+        def _fake_split(kv_cache_nope, kv_cache_rope, ql_nope, *rest, **kwargs):
+            del kv_cache_nope, kv_cache_rope, rest, kwargs
+            return (
+                torch.empty_like(ql_nope),
+                ql_nope.new_empty(ql_nope.shape[:2], dtype=torch.float32),
+            )
+
+        split_op.register_fake(_fake_split)
+
+        def impl_fn(
+            kv_cache: tuple[torch.Tensor, ...] | list[torch.Tensor],
+            ql_nope: torch.Tensor,
+            q_pe: torch.Tensor,
+            topk_indices: torch.Tensor,
+            seq_lens: torch.Tensor,
+            block_tables: torch.Tensor,
+            query_start_loc: torch.Tensor,
+            request_distribution: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            if len(kv_cache) != 2:
+                raise NotImplementedError(
+                    "Dual-Bank sparse MLA requires split (nope, rope) KV cache "
+                    f"tensors; got {len(kv_cache)} tensor(s)."
+                )
+            nope_cache, rope_cache = kv_cache
+            return split_op(
+                nope_cache,
+                rope_cache,
+                ql_nope,
+                q_pe,
+                topk_indices,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+            )
+
+        return impl_fn
+
+    def _build_sparse_mla_dcp_prefix_read_lse_op(
+        self, layer: Any, dcp_size: int, interleave_size: int
+    ):
+        """DCP read-only Bank A op returning ``(partial_out, partial_lse)``."""
+        from vllm_torchtpu.layers.core.attention_interface import (
+            sparse_mla_attention_dcp,
+        )
+
+        mesh = self._dcp_mesh
+        assert mesh is not None
+        config = cast("VllmConfig | None", get_vllm_model_wrapper_context().vllm_config)
+        gather_ring = sparse_mla_sc_gather_ring(config)
+        source_layer = layer.__dict__.get("loop_source_mla_attn") or layer
+        k_scale, tq_tables = self._sparse_mla_tq_params(layer)
+
+        sharded = P(DCP_AXIS_NAME)
+        replicated = P()
+
+        def core_split(
+            kv_cache_nope: jax.Array,
+            kv_cache_rope: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            local_topk_indices: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            nope_spec, rope_spec = source_layer.mla_kv_spec
+            tq_prerotated = getattr(layer, "_tq_weights_rotated", False) is True
+            out, lse = sparse_mla_attention_dcp(
+                ql_nope,
+                q_pe,
+                None,
+                None,
+                kv_cache_nope,
+                kv_cache_rope,
+                local_topk_indices,
+                None,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                mesh,
+                nope_spec,
+                rope_spec,
+                sm_scale=layer.scale,
+                k_scale=k_scale,
+                dcp_size=dcp_size,
+                interleave_size=interleave_size,
+                sparsecore_gather_ring=gather_ring,
+                tq_tables=tq_tables,
+                tq_prerotated=tq_prerotated,
+                skip_kv_update=True,
+            )
+            return out, lse
+
+        split_op = pcp_streaming_jax_op(
+            "pallas::sparse_mla_dcp_prefix_read_lse_"
+            f"{layer.layer_name.replace('.', '_')}",
+            core_split,
+            donate_argnums=None,
+            mesh=mesh,
+            input_partition_specs=(
+                sharded,
+                sharded,
+                replicated,
+                replicated,
+                sharded,
+                replicated,
+                replicated,
+                replicated,
+            ),
+            output_partition_specs=(sharded, sharded),
+        )
+
+        def _fake_split(kv_cache_nope, kv_cache_rope, ql_nope, *rest, **kwargs):
+            del kv_cache_nope, kv_cache_rope, rest, kwargs
+            return (
+                torch.empty_like(ql_nope),
+                ql_nope.new_empty(ql_nope.shape[:2], dtype=torch.float32),
+            )
+
+        split_op.register_fake(_fake_split)
+
+        def impl_fn(
+            kv_cache: tuple[torch.Tensor, ...] | list[torch.Tensor],
+            ql_nope: torch.Tensor,
+            q_pe: torch.Tensor,
+            local_topk_indices: torch.Tensor,
+            block_tables: torch.Tensor,
+            query_start_loc: torch.Tensor,
+            request_distribution: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            if len(kv_cache) != 2:
+                raise NotImplementedError(
+                    "Dual-Bank DCP sparse MLA requires split (nope, rope) KV "
+                    f"cache tensors; got {len(kv_cache)} tensor(s)."
+                )
+            nope_cache, rope_cache = kv_cache
+            return split_op(
+                nope_cache,
+                rope_cache,
+                ql_nope,
+                q_pe,
+                local_topk_indices,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+            )
+
+        return impl_fn
+
+    def _build_sparse_mla_window_lse_op(self, layer: Any, window_size: int):
+        """Bank B op: writes Cycle 1's replicated KV cache and attends its
+        causal sliding window ``[pos, ..., pos-(W-1)]``, returning ``(out, lse)``."""
+        from vllm_torchtpu.layers.core.attention_interface import sparse_mla_attention
+
+        vllm_context = get_vllm_model_wrapper_context()
+        config = cast("VllmConfig | None", vllm_context.vllm_config)
+        gather_ring = sparse_mla_sc_gather_ring(config)
+        k_scale, tq_tables = self._sparse_mla_tq_params(layer)
+
+        def core_split(
+            kv_cache_nope: jax.Array,
+            kv_cache_rope: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            kv_c_normed: jax.Array,
+            k_pe: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            nope_spec, rope_spec = layer.mla_kv_spec
+            tq_prerotated = getattr(layer, "_tq_weights_rotated", False) is True
+            new_nope, new_rope, out, lse = sparse_mla_attention(
+                ql_nope,
+                q_pe,
+                kv_c_normed,
+                k_pe,
+                kv_cache_nope,
+                kv_cache_rope,
+                None,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                vllm_context.mesh,
+                nope_spec,
+                rope_spec,
+                sm_scale=layer.scale,
+                k_scale=k_scale,
+                sparsecore_gather_ring=gather_ring,
+                tq_tables=tq_tables,
+                tq_prerotated=tq_prerotated,
+                skip_kv_update=False,
+                return_lse=True,
+                window_size=window_size,
+            )
+            return new_nope, new_rope, out, lse
+
+        split_op = pallas.jax_op(
+            f"pallas::sparse_mla_window_lse_{layer.layer_name.replace('.', '_')}",
+            core_split,
+            donate_argnums=(0, 1),
+        )
+
+        def _fake_split(kv_cache_nope, kv_cache_rope, ql_nope, *rest, **kwargs):
+            del rest, kwargs
+            return (
+                torch.empty_like(kv_cache_nope),
+                torch.empty_like(kv_cache_rope),
+                torch.empty_like(ql_nope),
+                ql_nope.new_empty(ql_nope.shape[:2], dtype=torch.float32),
+            )
+
+        split_op.register_fake(_fake_split)
+
+        def impl_fn(
+            kv_cache: tuple[torch.Tensor, ...] | list[torch.Tensor],
+            ql_nope: torch.Tensor,
+            q_pe: torch.Tensor,
+            kv_c_normed: torch.Tensor,
+            k_pe: torch.Tensor,
+            seq_lens: torch.Tensor,
+            block_tables: torch.Tensor,
+            query_start_loc: torch.Tensor,
+            request_distribution: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            if len(kv_cache) != 2:
+                raise NotImplementedError(
+                    "Dual-Bank window sparse MLA requires split (nope, rope) "
+                    f"KV cache tensors; got {len(kv_cache)} tensor(s)."
+                )
+            nope_cache, rope_cache = kv_cache
+            new_nope, new_rope, out, lse = split_op(
+                nope_cache,
+                rope_cache,
+                ql_nope,
+                q_pe,
+                kv_c_normed,
+                k_pe,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+            )
+            nope_cache.copy_(new_nope)
+            rope_cache.copy_(new_rope)
+            return out, lse
+
+        return impl_fn
+
     def _build_pcp_write_split_op(self, layer: Any):
         """Write the split prefill rows; see `sparse_mla_pcp_write_split`."""
         from vllm_torchtpu.layers.core.attention_interface import (
@@ -3200,7 +3510,124 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 "sparse MLA layers use a native (nope, rope) split "
                 f"cache; got {type(kv_cache)}"
             )
-            if self.pcp_kv_gather and is_pcp_kv_gather_metadata(attn_metadata):
+            loop_source_layer_name = getattr(layer, "loop_source_layer_name", None)
+            if loop_source_layer_name is not None:
+                from vllm.model_executor.layers.attention.attention import (
+                    get_attention_context,
+                )
+
+                source_metadata, _, source_kv_cache, _ = get_attention_context(
+                    loop_source_layer_name
+                )
+                if self.dcp_size > 1:
+                    assert (
+                        getattr(layer, "sparse_mla_dcp_prefix_read_lse_op", None)
+                        is not None
+                    ), (
+                        "DCP dual-bank prefix op was never built; "
+                        "`process_weights_after_loading` must run first."
+                    )
+                    assert (
+                        getattr(layer, "sparse_mla_window_lse_op", None) is not None
+                    ), (
+                        "Dual-bank window op was never built; "
+                        "`process_weights_after_loading` must run first."
+                    )
+                    if use_qrep:
+                        ql_nope_dcp, q_pe_dcp = ql_nope_flat, q_pe_flat
+                    elif (
+                        envs.TPU_SPARSE_MLA_DCP_FUSED_Q_GATHER
+                        and ql_nope_flat.dtype == q_pe_flat.dtype
+                        and all_gather_heads is _cp_mla_attention.all_gather_heads
+                    ):
+                        ql_nope_dcp, q_pe_dcp = all_gather_q_nope_pe_heads(
+                            ql_nope_flat,
+                            q_pe_flat,
+                            layer.kv_lora_rank,
+                            spans_pcp=self.pcp_kv_gather,
+                        )
+                    else:
+                        ql_nope_dcp = all_gather_heads(
+                            ql_nope_flat, spans_pcp=self.pcp_kv_gather
+                        )
+                        q_pe_dcp = all_gather_heads(
+                            q_pe_flat, spans_pcp=self.pcp_kv_gather
+                        )
+                    prefix_out, prefix_lse = layer.sparse_mla_dcp_prefix_read_lse_op(
+                        source_kv_cache,
+                        ql_nope_dcp,
+                        q_pe_dcp,
+                        topk_indices,
+                        source_metadata.block_tables,
+                        source_metadata.query_start_loc,
+                        source_metadata.request_distribution,
+                    )
+                    window_out, window_lse = layer.sparse_mla_window_lse_op(
+                        kv_cache,
+                        ql_nope_dcp,
+                        q_pe_dcp,
+                        kv_c_normed_flat,
+                        k_pe_flat,
+                        attn_metadata.seq_lens,
+                        attn_metadata.block_tables,
+                        attn_metadata.query_start_loc,
+                        attn_metadata.request_distribution,
+                    )
+                    dcp_is_rank0 = getattr(layer, "_dcp_is_rank0", None)
+                    if dcp_is_rank0 is None:
+                        dcp_group = _get_dcp_group()
+                        dcp_is_rank0 = (
+                            int(dcp_group.rank_in_group) if dcp_group is not None else 0
+                        )
+                    merged_partial, merged_lse = merge_rank0_window_lse(
+                        dcp_is_rank0,
+                        prefix_out,
+                        prefix_lse,
+                        window_out,
+                        window_lse,
+                    )
+                    outputs = merge_lse_partials_scatter_heads(
+                        merged_partial,
+                        merged_lse,
+                        is_backbone=vllm_compilation_backends.model_tag == "backbone",
+                        spans_pcp=self.pcp_kv_gather,
+                    )
+                else:
+                    if getattr(layer, "sparse_mla_prefix_read_lse_op", None) is None:
+                        layer.sparse_mla_prefix_read_lse_op = (
+                            self._build_sparse_mla_prefix_read_lse_op(layer)
+                        )
+                    if getattr(layer, "sparse_mla_window_lse_op", None) is None:
+                        layer.sparse_mla_window_lse_op = (
+                            self._build_sparse_mla_window_lse_op(
+                                layer, int(layer.loop_swa_window)
+                            )
+                        )
+                    prefix_out, prefix_lse = layer.sparse_mla_prefix_read_lse_op(
+                        source_kv_cache,
+                        ql_nope_flat,
+                        q_pe_flat,
+                        topk_indices,
+                        source_metadata.seq_lens,
+                        source_metadata.block_tables,
+                        source_metadata.query_start_loc,
+                        source_metadata.request_distribution,
+                    )
+                    window_out, window_lse = layer.sparse_mla_window_lse_op(
+                        kv_cache,
+                        ql_nope_flat,
+                        q_pe_flat,
+                        kv_c_normed_flat,
+                        k_pe_flat,
+                        attn_metadata.seq_lens,
+                        attn_metadata.block_tables,
+                        attn_metadata.query_start_loc,
+                        attn_metadata.request_distribution,
+                    )
+                    outputs, _ = merge_attn_lse_pair(
+                        prefix_out, prefix_lse, window_out, window_lse
+                    )
+            elif self.pcp_kv_gather and is_pcp_kv_gather_metadata(attn_metadata):
                 local_topk_indices = topk_indices[: ql_nope_flat.shape[0]]
                 outputs = self._forward_pcp_kv_gather(
                     layer,

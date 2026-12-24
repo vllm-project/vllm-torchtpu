@@ -26,6 +26,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowMLASpec,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
@@ -402,6 +403,7 @@ def _is_deepseek_v32_indexer_spec(spec: KVCacheSpec) -> bool:
     """True for packed uint8 DSA indexer K-cache (`DeepseekV32IndexerCache`)."""
     return (
         isinstance(spec, MLAAttentionSpec)
+        and not isinstance(spec, SlidingWindowMLASpec)
         and not spec.dtype.is_floating_point
         and spec.tokens_per_state == 1
         and spec.cache_dtype_str != "fp8_ds_mla"
@@ -420,11 +422,15 @@ def _normalize_one_spec(
     if not isinstance(spec, AttentionSpec):
         return spec
 
-    if isinstance(spec, MLAAttentionSpec) and not spec.dtype.is_floating_point:
+    if (
+        isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+        and not spec.dtype.is_floating_point
+    ):
         # An integer-typed MLA cache is a packed layout: quantized float KV
         # values and their scale factors share one byte row (DSA indexer K
-        # rows). That layout is fixed by the kernel reading it, so the fp8/bf16
-        # KV normalization must not retype it -- keep the declared dtype.
+        # rows or TurboQuant packed MLA caches). That layout is fixed by the
+        # kernel reading it, so the fp8/bf16 KV normalization must not retype
+        # it -- keep the declared dtype.
         # Regular attention specs marked uint8 (vLLM's fp8-KV convention) still
         # normalize to the TPU fp8 dtype below.
         kv_cache_dtype = spec.dtype
@@ -435,7 +441,7 @@ def _normalize_one_spec(
             | PallasMLAttentionBackend
             | VllmTPUDeepseekV32IndexerBackend
         ] = VllmTPUDeepseekV32IndexerBackend
-    elif isinstance(spec, MLAAttentionSpec):
+    elif isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)):
         backend = PallasMLAttentionBackend
     else:
         assert attention_backend is not None

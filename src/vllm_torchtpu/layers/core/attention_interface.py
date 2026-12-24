@@ -1071,11 +1071,11 @@ def _tq_pack_sparse_mla_latent(
 def sparse_mla_attention(
     ql_nope: jax.Array,
     q_pe: jax.Array,
-    kv_c_normed: jax.Array,
-    k_pe: jax.Array,
+    kv_c_normed: jax.Array | None,
+    k_pe: jax.Array | None,
     kv_cache_nope: jax.Array,
     kv_cache_rope: jax.Array,
-    topk_indices: jax.Array,
+    topk_indices: jax.Array | None,
     seq_lens: jax.Array,
     block_tables: jax.Array,
     query_start_loc: jax.Array,
@@ -1090,7 +1090,10 @@ def sparse_mla_attention(
     sparsecore_gather_ring: bool = True,
     tq_tables: tq.TQTables | None = None,
     tq_prerotated: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+    skip_kv_update: bool = False,
+    return_lse: bool = False,
+    window_size: int | None = None,
+) -> tuple[jax.Array, ...]:
     """Sharded wrapper for the GLM-5.2 sparse (DSA) MLA Pallas kernel.
 
     Args:
@@ -1150,7 +1153,7 @@ def sparse_mla_attention(
     # Both gather implementations move 512 NoPE bytes and one padded
     # 128-byte RoPE row per token; other head dims do not fit their address
     # arithmetic.
-    lkv_dim, rope_dim = kv_c_normed.shape[-1], k_pe.shape[-1]
+    lkv_dim, rope_dim = ql_nope.shape[-1], q_pe.shape[-1]
     word_bytes = kv_cache_utils.WORD_BYTES
     lane_bytes = kv_cache_utils.TILE_LANE_BYTES
     assert lkv_dim == word_bytes * lane_bytes and rope_dim * 2 == lane_bytes, (
@@ -1162,8 +1165,21 @@ def sparse_mla_attention(
     use_tq = tq_tables is not None
     if use_tq:
         allow_masked_dense = False
+    if not skip_kv_update:
+        assert kv_c_normed is not None and k_pe is not None
+    if window_size is None:
+        assert topk_indices is not None
 
     cache_spec = sparse_mla_cache_partition_spec()
+    kv_c_arg = (
+        kv_c_normed
+        if kv_c_normed is not None
+        else jnp.zeros((1, lkv_dim), dtype=ql_nope.dtype)
+    )
+    k_pe_arg = k_pe if k_pe is not None else jnp.zeros((1, rope_dim), dtype=q_pe.dtype)
+    topk_arg = (
+        topk_indices if topk_indices is not None else jnp.zeros((1, 1), dtype=jnp.int32)
+    )
     in_specs = (
         P(None, None, None),  # ql_nope
         P(None, None, None),  # q_pe
@@ -1177,11 +1193,18 @@ def sparse_mla_attention(
         P(None),  # query_start_loc
         P(None),  # request_distribution
     )
-    out_specs = (
-        P(None, None, None),  # attn output (T, N, D)
-        cache_spec,  # updated nope cache
-        cache_spec,  # updated rope cache
-    )
+    if skip_kv_update and return_lse:
+        out_specs: tuple[Any, ...] = (P(None, None, None), P(None, None))
+    elif return_lse:
+        out_specs = (P(None, None, None), P(None, None), cache_spec, cache_spec)
+    elif skip_kv_update:
+        out_specs = (P(None, None, None),)
+    else:
+        out_specs = (
+            P(None, None, None),  # attn output (T, N, D)
+            cache_spec,  # updated nope cache
+            cache_spec,  # updated rope cache
+        )
 
     dequant_scale = float(k_scale) if k_scale is not None else 1.0
     if nope_spec.layout is not rope_spec.layout:
@@ -1209,26 +1232,39 @@ def sparse_mla_attention(
         query_start_loc_,
         request_distribution_,
     ):
-        if tq_tables is not None:
-            kv_c_normed, k_pe = _tq_pack_sparse_mla_latent(kv_c_normed, k_pe, tq_tables)
-            if not tq_prerotated:
-                ql_nope = _tq_rotate(ql_nope, tq_tables)
-        kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
-            kv_cache_nope,
-            kv_cache_rope,
-            kv_c_normed,
-            k_pe,
-            seq_lens_,
-            block_tables_,
-            query_start_loc_,
-            nope_spec=nope_spec,
-            rope_spec=rope_spec,
-            num_seqs=request_distribution_[2],
-        )
+        if tq_tables is not None and not tq_prerotated:
+            ql_nope = _tq_rotate(ql_nope, tq_tables)
+        if not skip_kv_update:
+            if tq_tables is not None:
+                kv_c_normed, k_pe = _tq_pack_sparse_mla_latent(
+                    kv_c_normed, k_pe, tq_tables
+                )
+            kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
+                kv_cache_nope,
+                kv_cache_rope,
+                kv_c_normed,
+                k_pe,
+                seq_lens_,
+                block_tables_,
+                query_start_loc_,
+                nope_spec=nope_spec,
+                rope_spec=rope_spec,
+                num_seqs=request_distribution_[2],
+            )
+        if window_size is not None:
+            topk_idx = kv_cache_utils.build_causal_window_indices(
+                ql_nope.shape[0], seq_lens_, query_start_loc_, window_size
+            )
 
         # Opt-in masked-dense routing builds Q inside each device branch.
-        if allow_masked_dense and mla_dispatch.applies(
-            ql_nope, q_pe, kv_cache_nope, kv_cache_rope, topk_idx, cache_layout
+        if (
+            not return_lse
+            and not skip_kv_update
+            and window_size is None
+            and allow_masked_dense
+            and mla_dispatch.applies(
+                ql_nope, q_pe, kv_cache_nope, kv_cache_rope, topk_idx, cache_layout
+            )
         ):
             output = mla_dispatch.attention_from_parts(
                 ql_nope,
@@ -1245,14 +1281,24 @@ def sparse_mla_attention(
             )
             return output, kv_cache_nope, kv_cache_rope
 
+        owns = None
+        if return_lse:
+            owns = jnp.any(topk_idx >= 0, axis=-1)
+            topk_idx = topk_idx.at[:, 0].set(
+                jnp.where(owns, topk_idx[:, 0], jnp.int32(0))
+            )
+
         use_split_q = split_q or (
             use_tq and sparse_mla_kernel.supports_split_q(ql_nope, q_pe)
         )
         if use_split_q:
-            q, split_kwargs = ql_nope, {"q_pe": q_pe}
+            q, split_kwargs = (
+                ql_nope,
+                {"q_pe": q_pe, **({"lse_lane_dense": True} if return_lse else {})},
+            )
         else:
             q, split_kwargs = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
-        output = sparse_mla_ragged_paged_attention(
+        res = sparse_mla_ragged_paged_attention(
             q,
             kv_cache_nope,
             kv_cache_rope,
@@ -1262,6 +1308,7 @@ def sparse_mla_attention(
             request_distribution_,
             sm_scale=sm_scale or 1.0,
             k_scale=dequant_scale,
+            return_lse=return_lse,
             cache_layout=cache_layout,
             turboquant=use_tq,
             **chunk_kwargs,
@@ -1269,17 +1316,33 @@ def sparse_mla_attention(
         )
 
         lkv_dim = ql_nope.shape[-1]
-        if not use_split_q:
-            # On the concat path, the kernel's output is lkv_dim + rope_dim wide
-            # (on the split-q path it is already lkv_dim wide); drop any rope tail
-            # before the W_UV projection.
-            output = output[..., :lkv_dim]
+        if return_lse:
+            output, lse = res
+            assert owns is not None
+            lse = jnp.where(owns[:, None], lse, -jnp.inf)
+            out_slice = output if use_split_q else output[..., :lkv_dim]
+            if tq_tables is not None and not tq_prerotated:
+                # Values were aggregated in the rotated basis: (P c H) H = P c.
+                out_slice = _tq_rotate(out_slice, tq_tables)
+            return (
+                (out_slice, lse)
+                if skip_kv_update
+                else (out_slice, lse, kv_cache_nope, kv_cache_rope)
+            )
+        # On the concat path, the kernel's output is lkv_dim + rope_dim wide
+        # (on the split-q path it is already lkv_dim wide); drop any rope tail
+        # before the W_UV projection.
+        out_slice = res if use_split_q else res[..., :lkv_dim]
         if tq_tables is not None and not tq_prerotated:
             # Values were aggregated in the rotated basis: (P c H) H = P c.
-            output = _tq_rotate(output, tq_tables)
-        return output, kv_cache_nope, kv_cache_rope
+            out_slice = _tq_rotate(out_slice, tq_tables)
+        return (
+            (out_slice,)
+            if skip_kv_update
+            else (out_slice, kv_cache_nope, kv_cache_rope)
+        )
 
-    output, new_kv_cache_nope, new_kv_cache_rope = jax.jit(
+    results = jax.jit(
         shard_map.shard_map(
             _sparse_mla_ragged_paged_attention,
             mesh=mesh,
@@ -1290,28 +1353,38 @@ def sparse_mla_attention(
     )(
         ql_nope,
         q_pe,
-        kv_c_normed,
-        k_pe,
+        kv_c_arg,
+        k_pe_arg,
         kv_cache_nope,
         kv_cache_rope,
-        topk_indices,
+        topk_arg,
         seq_lens,
         block_tables,
         query_start_loc,
         request_distribution,
     )
+    if skip_kv_update and return_lse:
+        output, lse = results
+        return output, lse
+    if return_lse:
+        output, lse, new_kv_cache_nope, new_kv_cache_rope = results
+        return new_kv_cache_nope, new_kv_cache_rope, output, lse
+    if skip_kv_update:
+        (output,) = results
+        return (output,)
+    output, new_kv_cache_nope, new_kv_cache_rope = results
     return new_kv_cache_nope, new_kv_cache_rope, output
 
 
 def sparse_mla_attention_dcp(
     ql_nope: jax.Array,
     q_pe: jax.Array,
-    kv_c_normed: jax.Array,
-    k_pe: jax.Array,
+    kv_c_normed: jax.Array | None,
+    k_pe: jax.Array | None,
     kv_cache_nope: jax.Array,
     kv_cache_rope: jax.Array,
     local_topk_indices: jax.Array,
-    seq_lens: jax.Array,
+    seq_lens: jax.Array | None,
     block_tables: jax.Array,
     query_start_loc: jax.Array,
     request_distribution: jax.Array,
@@ -1327,7 +1400,8 @@ def sparse_mla_attention_dcp(
     sparsecore_gather_ring: bool = True,
     tq_tables: tq.TQTables | None = None,
     tq_prerotated: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    skip_kv_update: bool = False,
+) -> tuple[jax.Array, ...]:
     """Sparse MLA attention over a DCP position-sharded latent cache.
 
     Args:
@@ -1377,7 +1451,7 @@ def sparse_mla_attention_dcp(
             f"at dcp_size={dcp_size}, got {local_topk_indices.shape[0]}."
         )
 
-    lkv_dim, rope_dim = kv_c_normed.shape[-1], k_pe.shape[-1]
+    lkv_dim, rope_dim = ql_nope.shape[-1], q_pe.shape[-1]
     word_bytes = kv_cache_utils.WORD_BYTES
     lane_bytes = kv_cache_utils.TILE_LANE_BYTES
     assert lkv_dim == word_bytes * lane_bytes and rope_dim * 2 == lane_bytes, (
@@ -1385,6 +1459,17 @@ def sparse_mla_attention_dcp(
         f"head dimension to be {word_bytes * lane_bytes} and the fp8 "
         f"rope head dimension to be {lane_bytes // 2}, got {lkv_dim}+"
         f"{rope_dim}"
+    )
+    if not skip_kv_update:
+        assert kv_c_normed is not None and k_pe is not None and seq_lens is not None
+    kv_c_arg = (
+        kv_c_normed
+        if kv_c_normed is not None
+        else jnp.zeros((1, lkv_dim), dtype=ql_nope.dtype)
+    )
+    k_pe_arg = k_pe if k_pe is not None else jnp.zeros((1, rope_dim), dtype=q_pe.dtype)
+    seq_lens_arg = (
+        seq_lens if seq_lens is not None else jnp.zeros((1,), dtype=jnp.int32)
     )
 
     replicated_3d = P(None, None, None)
@@ -1402,11 +1487,18 @@ def sparse_mla_attention_dcp(
         P(None),  # query_start_loc
         P(None),  # request_distribution
     )
-    out_specs = (
-        cache_spec,  # nope cache shard
-        cache_spec,  # rope cache shard
-        P(dcp_axis_name, None, None),  # partial output
-        P(dcp_axis_name, None),  # partial lse
+    out_specs: tuple[Any, ...] = (
+        (
+            P(dcp_axis_name, None, None),  # partial output
+            P(dcp_axis_name, None),  # partial lse
+        )
+        if skip_kv_update
+        else (
+            cache_spec,  # nope cache shard
+            cache_spec,  # rope cache shard
+            P(dcp_axis_name, None, None),  # partial output
+            P(dcp_axis_name, None),  # partial lse
+        )
     )
     dequant_scale = float(k_scale) if k_scale is not None else 1.0
     use_tq = tq_tables is not None
@@ -1438,25 +1530,28 @@ def sparse_mla_attention_dcp(
         query_start_loc_,
         request_distribution_,
     ):
-        if tq_tables is not None:
-            kv_c_normed, k_pe = _tq_pack_sparse_mla_latent(kv_c_normed, k_pe, tq_tables)
-            if not tq_prerotated:
-                ql_nope = _tq_rotate(ql_nope, tq_tables)
-        kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
-            kv_cache_nope,
-            kv_cache_rope,
-            kv_c_normed,
-            k_pe,
-            seq_lens_,
-            block_tables_,
-            query_start_loc_,
-            nope_spec=nope_spec,
-            rope_spec=rope_spec,
-            dcp_size=dcp_size,
-            interleave_size=interleave_size,
-            dcp_axis_name=dcp_axis_name,
-            num_seqs=request_distribution_[2],
-        )
+        if tq_tables is not None and not tq_prerotated:
+            ql_nope = _tq_rotate(ql_nope, tq_tables)
+        if not skip_kv_update:
+            if tq_tables is not None:
+                kv_c_normed, k_pe = _tq_pack_sparse_mla_latent(
+                    kv_c_normed, k_pe, tq_tables
+                )
+            kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
+                kv_cache_nope,
+                kv_cache_rope,
+                kv_c_normed,
+                k_pe,
+                seq_lens_,
+                block_tables_,
+                query_start_loc_,
+                nope_spec=nope_spec,
+                rope_spec=rope_spec,
+                dcp_size=dcp_size,
+                interleave_size=interleave_size,
+                dcp_axis_name=dcp_axis_name,
+                num_seqs=request_distribution_[2],
+            )
 
         # A rank owning none of a token's top-k still has to be handed one
         # valid entry: the kernel derives `kv_len` from the `-1` tail and
@@ -1469,7 +1564,10 @@ def sparse_mla_attention_dcp(
         # Split q: the kernel joins q_nope and q_pe in VMEM (no padded
         # [T, H, 640] concat). The merge below needs the lse, so it also comes
         # out lane-dense as f32[T, H] rather than f32[T, H, 1].
-        if split_q:
+        use_split_q = split_q or (
+            use_tq and sparse_mla_kernel.supports_split_q(ql_nope, q_pe)
+        )
+        if use_split_q:
             q, split_kwargs = ql_nope, {"q_pe": q_pe, "lse_lane_dense": True}
         else:
             q, split_kwargs = jnp.concatenate([ql_nope, q_pe], axis=-1), {}
@@ -1513,10 +1611,12 @@ def sparse_mla_attention_dcp(
         )
         lse = jnp.where(owns[:, None], lse, -jnp.inf)
         # Drop the rope tail: only the nope part is the MLA value (P @ latent).
-        output = output[..., : ql_nope.shape[-1]]
+        out_slice = output[..., : ql_nope.shape[-1]]
         if tq_tables is not None and not tq_prerotated:
-            output = _tq_rotate(output, tq_tables)
-        return (kv_cache_nope, kv_cache_rope, output, lse)
+            out_slice = _tq_rotate(out_slice, tq_tables)
+        if skip_kv_update:
+            return (out_slice, lse)
+        return (kv_cache_nope, kv_cache_rope, out_slice, lse)
 
     return jax.jit(
         shard_map.shard_map(
@@ -1525,12 +1625,12 @@ def sparse_mla_attention_dcp(
     )(
         ql_nope,
         q_pe,
-        kv_c_normed,
-        k_pe,
+        kv_c_arg,
+        k_pe_arg,
         kv_cache_nope,
         kv_cache_rope,
         local_topk_indices,
-        seq_lens,
+        seq_lens_arg,
         block_tables,
         query_start_loc,
         request_distribution,
