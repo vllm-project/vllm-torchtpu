@@ -380,15 +380,15 @@ def _prepare_union_plan_sort(
 
 
 def _sc_bitset_dedup_body(
-    topk_hbm_ref,  # i32[num_chunks, chunk_q, topk]
-    page_table_hbm_ref,  # i32[max_num_seqs, padded_pps]
-    seq_ids_hbm_ref,  # i32[num_chunks, chunk_q]
-    row_max_hbm_ref,  # i32[num_chunks, chunk_q]
-    meta_hbm_ref,  # i32[16] = [token_end, ...]
-    out_phys_hbm_ref,  # i32[num_chunks, u_cap]
-    out_lo_hbm_ref,  # u32[num_chunks, u_cap]
-    out_hi_hbm_ref,  # u32[num_chunks, u_cap] (unused dummy when chunk_q <= 32)
-    out_lens_hbm_ref,  # i32[num_chunks, 16] (lane 0 holds u_len)
+    topk_hbm_ref,  # i32[num_chunks * chunk_q * topk] (1D flat, 128-aligned)
+    page_table_hbm_ref,  # i32[max_num_seqs * padded_pps] (1D flat, 128-aligned)
+    seq_ids_hbm_ref,  # i32[num_chunks * 128] (1D flat, 128-aligned)
+    row_max_hbm_ref,  # i32[num_chunks * 128] (1D flat, 128-aligned)
+    meta_hbm_ref,  # i32[128] = [token_end, ...]
+    out_phys_hbm_ref,  # i32[num_chunks * u_cap] (1D flat, 128-aligned)
+    out_lo_hbm_ref,  # i32[num_chunks * u_cap] (1D flat, 128-aligned)
+    out_hi_hbm_ref,  # i32[num_chunks * u_cap] or i32[128] when chunk_q <= 32
+    out_lens_hbm_ref,  # i32[num_chunks * 128] (lane 0 per chunk holds u_len)
     *,
     core_axis_name: str,
     subcore_axis_name: str,
@@ -419,6 +419,7 @@ def _sc_bitset_dedup_body(
          sequence's VMEM-resident page table, flushing to HBM in `flush_size`
          chunks.
     """
+    hbm_align = 128
     lanes = native_sc_gather.NUM_LANES  # 16
     lanes_shift = lanes.bit_length() - 1
     win_shift = window_size.bit_length() - 1
@@ -435,13 +436,13 @@ def _sc_bitset_dedup_body(
     mask_hi = scratch.get("mask_hi")  # i32[window_size] or None
     topk_buf = scratch["topk_buf"]  # i32[topk]
     pt_buf = scratch["pt_buf"]  # i32[padded_pps]
-    seq_buf = scratch["seq_buf"]  # i32[chunk_q]
-    rmax_buf = scratch["rmax_buf"]  # i32[chunk_q]
-    meta_buf = scratch["meta_buf"]  # i32[16]
+    seq_buf = scratch["seq_buf"]  # i32[128]
+    rmax_buf = scratch["rmax_buf"]  # i32[128]
+    meta_buf = scratch["meta_buf"]  # i32[128]
     f_phys = scratch["f_phys"]  # i32[flush_size + 16]
     f_lo = scratch["f_lo"]  # i32[flush_size + 16]
     f_hi = scratch.get("f_hi")  # i32[flush_size + 16] or None
-    len_buf = scratch["len_buf"]  # i32[16]
+    len_buf = scratch["len_buf"]  # i32[128]
     dma_sem = scratch["dma_sem"]  # DMA((1,))
 
     cp_meta = pltpu.make_async_copy(meta_hbm_ref, meta_buf, dma_sem.at[0])
@@ -462,9 +463,11 @@ def _sc_bitset_dedup_body(
     def _process_chunk(c):
         chunk_base = c * chunk_q
         live_q = jnp.clip(token_end - chunk_base, 0, chunk_q)
+        c_meta_off = pl.multiple_of(c * hbm_align, hbm_align)
+        c_out_base = c * u_cap
 
-        _copy_in(seq_ids_hbm_ref.at[c], seq_buf)
-        _copy_in(row_max_hbm_ref.at[c], rmax_buf)
+        _copy_in(seq_ids_hbm_ref.at[pl.ds(c_meta_off, hbm_align)], seq_buf)
+        _copy_in(row_max_hbm_ref.at[pl.ds(c_meta_off, hbm_align)], rmax_buf)
 
         def _flush_block(hbm_off, buf_cnt):
             # Flush `flush_size` entries if room in u_cap, then shift tail down.
@@ -472,19 +475,20 @@ def _sc_bitset_dedup_body(
 
             @pl.when(can_write)
             def _do_write():
+                dst_off = pl.multiple_of(c_out_base + hbm_off, hbm_align)
                 _push_out(
                     f_phys.at[pl.ds(0, flush_size)],
-                    out_phys_hbm_ref.at[c, pl.ds(hbm_off, flush_size)],
+                    out_phys_hbm_ref.at[pl.ds(dst_off, flush_size)],
                 )
                 _push_out(
                     f_lo.at[pl.ds(0, flush_size)],
-                    out_lo_hbm_ref.at[c, pl.ds(hbm_off, flush_size)],
+                    out_lo_hbm_ref.at[pl.ds(dst_off, flush_size)],
                 )
                 if use_hi:
                     assert f_hi is not None
                     _push_out(
                         f_hi.at[pl.ds(0, flush_size)],
-                        out_hi_hbm_ref.at[c, pl.ds(hbm_off, flush_size)],
+                        out_hi_hbm_ref.at[pl.ds(dst_off, flush_size)],
                     )
 
             # Shift leftover (< 16) elements from [flush_size:] down to [0:16].
@@ -517,7 +521,8 @@ def _sc_bitset_dedup_body(
             q_end = lax.while_loop(_find_end_cond, lambda q_i: q_i + 1, q_start + 1)
 
             if has_page_table:
-                _copy_in(page_table_hbm_ref.at[cur_seq], pt_buf)
+                pt_off = pl.multiple_of(cur_seq * padded_pps, hbm_align)
+                _copy_in(page_table_hbm_ref.at[pl.ds(pt_off, padded_pps)], pt_buf)
 
             # Compute max valid logical position across [q_start, q_end) from
             # precomputed per-row maxima (avoids an extra pass over topk_hbm_ref).
@@ -552,7 +557,8 @@ def _sc_bitset_dedup_body(
 
                 # 2. Scatter each query's bit into mask_lo / mask_hi.
                 def _scatter_q(q_i, _):
-                    _copy_in(topk_hbm_ref.at[c, q_i], topk_buf)
+                    tk_off = pl.multiple_of((chunk_base + q_i) * topk, hbm_align)
+                    _copy_in(topk_hbm_ref.at[pl.ds(tk_off, topk)], topk_buf)
                     if use_hi:
                         is_hi_q = q_i >= 32
                         shift = jnp.where(is_hi_q, q_i - jnp.int32(32), q_i)
@@ -705,23 +711,24 @@ def _sc_bitset_dedup_body(
 
             @pl.when(can_write)
             def _write_tail():
+                dst_off = pl.multiple_of(c_out_base + final_hbm_off, hbm_align)
                 _push_out(
                     f_phys.at[pl.ds(0, flush_size)],
-                    out_phys_hbm_ref.at[c, pl.ds(final_hbm_off, flush_size)],
+                    out_phys_hbm_ref.at[pl.ds(dst_off, flush_size)],
                 )
                 _push_out(
                     f_lo.at[pl.ds(0, flush_size)],
-                    out_lo_hbm_ref.at[c, pl.ds(final_hbm_off, flush_size)],
+                    out_lo_hbm_ref.at[pl.ds(dst_off, flush_size)],
                 )
                 if use_hi:
                     assert f_hi is not None
                     _push_out(
                         f_hi.at[pl.ds(0, flush_size)],
-                        out_hi_hbm_ref.at[c, pl.ds(final_hbm_off, flush_size)],
+                        out_hi_hbm_ref.at[pl.ds(dst_off, flush_size)],
                     )
 
         len_buf[pl.ds(0, lanes)] = jnp.full((lanes,), total_emitted, jnp.int32)
-        _push_out(len_buf, out_lens_hbm_ref.at[c])
+        _push_out(len_buf, out_lens_hbm_ref.at[pl.ds(c_meta_off, hbm_align)])
 
     # Walk all chunks owned by this subcore: owner, owner + num_owners, ...
     rem_chunks = jnp.int32(num_chunks - 1) - owner
@@ -761,27 +768,34 @@ def _prepare_union_plan_sc(
     u_cap = min(UNION_SC_CAP, int(cdiv(chunk_slots, flush_size)) * flush_size)
     use_hi = chunk_q > 32
     lanes = native_sc_gather.NUM_LANES
+    hbm_align = 128
 
     max_num_seqs = cu_q_lens.shape[0] - 1
     tokens_per_seq = cu_q_lens[1:] - cu_q_lens[:-1]
-    seq_ids = jnp.repeat(
+    seq_ids_2d = jnp.repeat(
         jnp.arange(max_num_seqs, dtype=jnp.int32),
         tokens_per_seq,
         total_repeat_length=num_tokens,
     ).reshape(num_chunks, chunk_q)
+    seq_ids_flat = jnp.pad(
+        seq_ids_2d, ((0, 0), (0, hbm_align - chunk_q)), constant_values=0
+    ).reshape(-1)
 
     has_page_table = page_indices is not None
     if page_indices is not None:
         pages_per_seq = page_indices.shape[0] // max_num_seqs
-        padded_pps = max(lanes, int(cdiv(pages_per_seq, lanes)) * lanes)
+        padded_pps = max(hbm_align, int(cdiv(pages_per_seq, hbm_align)) * hbm_align)
         page_table = page_indices.reshape(max_num_seqs, pages_per_seq)
         if padded_pps > pages_per_seq:
             page_table = jnp.pad(
                 page_table, ((0, 0), (0, padded_pps - pages_per_seq)), constant_values=0
             )
+        page_table_flat = page_table.reshape(-1)
     else:
-        padded_pps = lanes
-        page_table = jnp.zeros((max(1, max_num_seqs), padded_pps), dtype=jnp.int32)
+        padded_pps = hbm_align
+        page_table_flat = jnp.zeros(
+            (max(1, max_num_seqs) * padded_pps,), dtype=jnp.int32
+        )
 
     tpu_info = pltpu.get_tpu_info()
     sc_info = tpu_info.sparse_core if tpu_info is not None else None
@@ -804,21 +818,27 @@ def _prepare_union_plan_sc(
         "mask_lo": pltpu.VMEM((window_size,), jnp.int32),
         "topk_buf": pltpu.VMEM((topk,), jnp.int32),
         "pt_buf": pltpu.VMEM((padded_pps,), jnp.int32),
-        "seq_buf": pltpu.VMEM((chunk_q,), jnp.int32),
-        "rmax_buf": pltpu.VMEM((chunk_q,), jnp.int32),
-        "meta_buf": pltpu.VMEM((lanes,), jnp.int32),
+        "seq_buf": pltpu.VMEM((hbm_align,), jnp.int32),
+        "rmax_buf": pltpu.VMEM((hbm_align,), jnp.int32),
+        "meta_buf": pltpu.VMEM((hbm_align,), jnp.int32),
         "f_phys": pltpu.VMEM((flush_size + lanes,), jnp.int32),
         "f_lo": pltpu.VMEM((flush_size + lanes,), jnp.int32),
-        "len_buf": pltpu.VMEM((lanes,), jnp.int32),
+        "len_buf": pltpu.VMEM((hbm_align,), jnp.int32),
         "dma_sem": pltpu.SemaphoreType.DMA((1,)),
     }
     if use_hi:
         scratch_types["mask_hi"] = pltpu.VMEM((window_size,), jnp.int32)
         scratch_types["f_hi"] = pltpu.VMEM((flush_size + lanes,), jnp.int32)
 
-    meta_vec = jnp.full((lanes,), jnp.asarray(token_end, jnp.int32), dtype=jnp.int32)
+    meta_vec = jnp.full(
+        (hbm_align,), jnp.asarray(token_end, jnp.int32), dtype=jnp.int32
+    )
     topk_3d = topk_indices.reshape(num_chunks, chunk_q, topk)
     row_max_2d = jnp.max(topk_3d, axis=-1).astype(jnp.int32)
+    row_max_flat = jnp.pad(
+        row_max_2d, ((0, 0), (0, hbm_align - chunk_q)), constant_values=-1
+    ).reshape(-1)
+    topk_flat = topk_indices.reshape(-1)
 
     body = functools.partial(
         _sc_bitset_dedup_body,
@@ -836,13 +856,15 @@ def _prepare_union_plan_sc(
         padded_pps=padded_pps,
         use_hi=use_hi,
     )
-    out_phys, out_lo_i32, out_hi_i32, out_lens_vec = core_map_helper.kernel(
+    out_phys_flat, out_lo_flat, out_hi_flat, out_lens_flat = core_map_helper.kernel(
         body,
         out_type=(
-            jax.ShapeDtypeStruct((num_chunks, u_cap), jnp.int32),
-            jax.ShapeDtypeStruct((num_chunks, u_cap), jnp.int32),
-            jax.ShapeDtypeStruct((num_chunks, u_cap if use_hi else lanes), jnp.int32),
-            jax.ShapeDtypeStruct((num_chunks, lanes), jnp.int32),
+            jax.ShapeDtypeStruct((num_chunks * u_cap,), jnp.int32),
+            jax.ShapeDtypeStruct((num_chunks * u_cap,), jnp.int32),
+            jax.ShapeDtypeStruct(
+                (num_chunks * u_cap if use_hi else hbm_align,), jnp.int32
+            ),
+            jax.ShapeDtypeStruct((num_chunks * hbm_align,), jnp.int32),
         ),
         compiler_params=pltpu.CompilerParams(
             disable_bounds_checks=True,
@@ -851,11 +873,16 @@ def _prepare_union_plan_sc(
         scratch_types=scratch_types,
         mesh=mesh,
         name=f"sc_mla_union_bitset_cq{chunk_q}_w{window_size}_cap{u_cap}",
-    )(topk_3d, page_table, seq_ids, row_max_2d, meta_vec)
+    )(topk_flat, page_table_flat, seq_ids_flat, row_max_flat, meta_vec)
 
-    out_lo = lax.bitcast_convert_type(out_lo_i32, jnp.uint32)
-    out_hi = lax.bitcast_convert_type(out_hi_i32, jnp.uint32)
-    u_lens = out_lens_vec[:, 0]
+    out_phys = out_phys_flat.reshape(num_chunks, u_cap)
+    out_lo = lax.bitcast_convert_type(out_lo_flat, jnp.uint32).reshape(
+        num_chunks, u_cap
+    )
+    out_hi = lax.bitcast_convert_type(out_hi_flat, jnp.uint32).reshape(
+        (num_chunks, u_cap) if use_hi else (1, hbm_align)
+    )
+    u_lens = out_lens_flat.reshape(num_chunks, hbm_align)[:, 0]
 
     # Hash tail slots past u_lens[c] across physical cache rows & zero masks.
     total_kv_rows = total_num_pages * page_size
@@ -935,7 +962,7 @@ def prepare_union_plan(
             f"num_tokens ({num_tokens}) must be divisible by chunk_q ({chunk_q})"
         )
 
-    if _has_sparsecore_v7() and topk % native_sc_gather.NUM_LANES == 0:
+    if _has_sparsecore_v7() and topk % 128 == 0:
         return _prepare_union_plan_sc(
             topk_indices,
             page_indices,
