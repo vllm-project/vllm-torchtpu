@@ -254,6 +254,37 @@ def test_kv_twin_groups_wraps_every_distinct_pool_and_enforces_allowlist():
     pool_b.cached_block_hash_to_block.insert("k", "v")
     assert tc.mutations == before_reset + 2
 
+    # Exercise singleton classes (`if not c.twins:` in TwinCoordinator._run)
+    # alongside the twin class across all four coordinator loops.
+    assert coord.get_num_blocks_to_allocate("r1", 10, ([], [], [], [])) == 4
+    assert "get_num_blocks_to_allocate" in call_log[2]
+    assert "get_num_blocks_to_allocate" in call_log[3]
+    allocated = coord.allocate_new_blocks("r1", 10)
+    assert len(allocated) == 4
+    assert all(len(g) == 1 for g in allocated)
+    assert allocated[2] == managers[2].req_to_blocks["r1"]
+    assert allocated[3] == managers[3].req_to_blocks["r1"]
+    coord.remove_skipped_blocks("r1", 10)
+    assert "remove_skipped_blocks" in call_log[2]
+    assert "remove_skipped_blocks" in call_log[3]
+    coord.cache_blocks(SimpleNamespace(request_id="r1"), 10)
+    assert "cache_blocks" in call_log[2]
+    assert "cache_blocks" in call_log[3]
+
+    # Two identical non-allowlisted subclass managers sharing spec/pool/attrs
+    # must NOT be twinned: install() returns None and leaves coord/pool intact.
+    sub_pool = _FakePool()
+    orig_sub_get = sub_pool.get_new_blocks
+    sub_log: dict[int, list[str]] = {0: [], 1: []}
+    sub_coord = _FakeCoordinator(
+        [_OtherManager(0, sub_pool, sub_log), _OtherManager(1, sub_pool, sub_log)]
+    )
+    orig_sub_alloc = sub_coord.allocate_new_blocks
+    assert kv_twin_groups.install(sub_coord, allowed_types=(_FakeManager,)) is None
+    assert sub_coord.allocate_new_blocks == orig_sub_alloc
+    assert sub_pool.get_new_blocks == orig_sub_get
+    assert not hasattr(sub_coord, "_tpu_twins")
+
 
 def test_kv_twin_groups_rejects_non_contiguous_classes_without_wrapping():
     pool = _FakePool()
