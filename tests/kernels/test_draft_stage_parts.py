@@ -236,3 +236,64 @@ def test_attend_in_parent_bitwise(provide_scratch, q_in_vmem, early, ctx, window
         np.testing.assert_array_equal(_bits(got_l), _bits(want_l))
         np.testing.assert_array_equal(_bits(got_o[:live]), _bits(want_o[:live]))
         assert not np.isnan(np.asarray(want_o[:live].astype(jnp.float32))).any()
+
+
+def _parent_attend_layers(q, caches, scalars, num_cols, *, kw, opt):
+    """The draft stage's hand-off: one scratch, each layer's first pages started by start_first_pages (layer 0
+    before its attention, layer i + 1 right after layer i's attend_in_parent returns)."""
+    num_reqs = scalars[2].shape[0]
+    layers = len(caches)
+    g = cda.attend_geom(
+        q.shape, q.dtype, caches[0].shape, caches[0].dtype, num_cols,
+        max_query_len=kw["max_query_len"], dcp=kw["dcp"], head_ranks=kw["head_ranks"],
+        sliding_window=kw["sliding_window"], sm_scale=kw["sm_scale"], opt=opt,
+    )
+
+    def parent(p_ref, b_ref, c_ref, ql_ref, qs_ref, q_ref, *refs):
+        kvs, outs, lses, scr = refs[:layers], refs[layers:2 * layers], refs[2 * layers:3 * layers], refs[3 * layers:]
+        scalars_ = (p_ref, b_ref, c_ref, ql_ref, qs_ref)
+        cda.start_first_pages(g, num_reqs, scalars_, kvs[0], scr)
+        for i in range(layers):
+            outs[i][...] = jnp.zeros(outs[i].shape, outs[i].dtype)
+            cda.attend_in_parent(g, num_reqs, scalars_, q_ref, kvs[i], outs[i], lses[i], scratch=scr,
+                                 pages_started=True)
+            if i + 1 < layers:
+                cda.start_first_pages(g, num_reqs, scalars_, kvs[i + 1], scr)
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    out = pl.pallas_call(
+        parent,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=5,
+            in_specs=[vmem] + [pl.BlockSpec(memory_space=pl.ANY)] * layers,
+            out_specs=[vmem] * (2 * layers),
+            scratch_shapes=cda.attend_scratch(g),
+        ),
+        out_shape=[jax.ShapeDtypeStruct(q.shape, q.dtype)] * layers
+        + [jax.ShapeDtypeStruct((num_reqs, 1, g.rows), jnp.float32)] * layers,
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=48 << 20, disable_bounds_checks=True,
+                                             disable_semaphore_checks=True),
+        interpret=True,
+    )(*scalars, q, *caches)
+    return out[:layers], out[layers:]
+
+
+@pytest.mark.parametrize("opt", [SERVED_OPT, frozenset({"pagemask", "pf4"})])
+@pytest.mark.parametrize("ctx", [[1500, 0], [5, 4100, 700, 1500]])
+def test_attend_layers_early_pages_bitwise(opt, ctx):
+    dcp = 2
+    t = 8 * len(ctx)
+    q, cache0, seq_lens, tables, cu_q, head_ranks = _attend_case(dcp, ctx, t, seed=len(ctx))
+    cache1 = _attend_case(dcp, ctx, t, seed=len(ctx) + 7)[1]
+    kw = dict(head_ranks=head_ranks, max_query_len=Q_BLOCK, sliding_window=4096, sm_scale=D**-0.5, dcp=dcp)
+    live = len(ctx) * Q_BLOCK
+    rank = 1
+    scalars, num_cols = cda.window_scalars(
+        seq_lens, tables, cu_q, max_query_len=Q_BLOCK, sliding_window=4096,
+        page_size=cache0.shape[1], dcp=dcp, head_ranks=head_ranks, rank=jnp.int32(rank))
+    got_o, got_l = _parent_attend_layers(q, [cache0, cache1], scalars, num_cols, kw=kw, opt=opt)
+    for cache, o, lse in zip((cache0, cache1), got_o, got_l):
+        want_o, want_l = cda.attend_cached(q, cache, seq_lens, tables, cu_q, rank=jnp.int32(rank),
+                                           uniform_blocks=True, raw=True, opt=opt, interpret=True, **kw)
+        np.testing.assert_array_equal(_bits(lse), _bits(want_l))
+        np.testing.assert_array_equal(_bits(o[:live]), _bits(want_o[:live]))

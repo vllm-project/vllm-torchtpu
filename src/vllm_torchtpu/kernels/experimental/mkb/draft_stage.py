@@ -729,8 +729,7 @@ def full_call(*, t, rows, h, hq, d, ff, vs, n, layers, ar_mode, eps, swiglu, rd,
                    k_scale=k_scale, v_scale=v_scale)
     if early_pages is None:
         early_pages = ctx is None
-    # early pages would be fetched before the layer's context K/V write lands
-    assert ctx is None or not early_pages
+    assert ctx is None or not early_pages, "early_pages needs ctx=None: the context K/V write must land first"
     total = sum(len(x) for _, x in plan)
     assert wt.shape == (total, SLOT_K, SLOT_N), (wt.shape, total)
     nreq = scalars[2].shape[0]          # cache_lens [R]: the padded request count of the bucket
