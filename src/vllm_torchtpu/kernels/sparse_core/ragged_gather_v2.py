@@ -62,6 +62,7 @@ def main_kernel_v2(
     core_axis_name: str,
     subcore_axis_name: str,
     num_row_subchunks: int,
+    copy_mode: str = "vector",
 ):
     tpu_info = pltpu.get_tpu_info()
     sc_info = tpu_info.sparse_core
@@ -169,6 +170,41 @@ def main_kernel_v2(
         )
         plsc.parallel_loop(0, num_phys_cols, step=unpack_col_chunk)(col_loop_fn)
 
+    # Ported copy_mode="dma" from
+    # models/qwen4_exp/experimental/kernels/nonep_moe/ragged_gather_v2.py:
+    # writes gathered 32-bit rows from VMEM to HBM directly with no vector
+    # copy/unpack (used for 32-bit packed FP8 rows).
+    def inner_dma(gather_ref, b_global):
+        r = pl.program_id(0)
+        col_id = pl.program_id(1)
+        row0 = (
+            (b_global * num_cores + core_index) * num_row_subchunks + r
+        ) * row_subchunk_size
+        copy = pltpu.make_async_copy(
+            gather_ref,
+            out_hbm_i32.at[
+                pl.ds(pl.multiple_of(row0, row_subchunk_size), row_subchunk_size),
+                pl.ds(pl.multiple_of(col_id * num_phys_cols, 128), num_phys_cols),
+            ],
+            recv_sem,
+        )
+        copy.start()
+        copy.wait()
+
+    def outer_pipeline_dma(idx_ref):
+        b_global = pl.program_id(0) + block_start
+        pltpu.emit_pipeline(
+            functools.partial(inner_dma, b_global=b_global),
+            grid=(num_row_subchunks, num_cols),
+            in_specs=pl.BlockSpec(
+                (pl.Indirect(row_subchunk_size), num_phys_cols),
+                lambda r, col_id: (
+                    idx_ref[pl.ds(r * row_subchunk_size, row_subchunk_size)],
+                    col_id,
+                ),
+            ),
+        )(in_hbm_i32)
+
     def outer_pipeline(idx_ref):
         b = pl.program_id(0)
         b_global = b + block_start
@@ -201,7 +237,7 @@ def main_kernel_v2(
         )(in_hbm_i32, out_hbm_i32)
 
     pltpu.emit_pipeline(
-        outer_pipeline,
+        outer_pipeline_dma if copy_mode == "dma" else outer_pipeline,
         grid=(num_blocks,),
         in_specs=pl.BlockSpec(
             (row_chunk_size,),
@@ -210,14 +246,25 @@ def main_kernel_v2(
     )(indices_hbm_ref)
 
 
-@jax.jit
+@functools.partial(jax.jit, static_argnames=("copy_mode",))
 def ragged_gather_v2(
-    x: jax.Array, indices: jax.Array, start: jax.Array, end: jax.Array
+    x: jax.Array,
+    indices: jax.Array,
+    start: jax.Array,
+    end: jax.Array,
+    *,
+    copy_mode: str = "vector",
 ) -> jax.Array:
-    """Perform gather on indices within dynamic array start and end using BlockSpec."""
+    """Perform gather on indices within dynamic array start and end using BlockSpec.
+
+    ``copy_mode="dma"`` writes gathered 32-bit blocks directly to HBM by DMA
+    with no vector copy/unpack (used for 32-bit packed FP8 rows).
+    """
 
     assert x.ndim == 2, "Ragged gather only supports 2d inputs."
     assert indices.ndim == 1, "Ragged gather only supports 1d indices."
+    if copy_mode not in ("vector", "dma"):
+        raise ValueError(f"copy_mode={copy_mode!r}: expected 'vector' or 'dma'")
 
     if jnp.isscalar(start):
         start = start[None]
@@ -225,8 +272,12 @@ def ragged_gather_v2(
         end = end[None]
 
     dtype = x.dtype
-    if dtype not in (jnp.bfloat16, jnp.float32, jnp.int8, jnp.int4):
-        raise ValueError(f"dtype must be f32, bf16, int8, or int4, but got {dtype}")
+    if dtype not in (jnp.bfloat16, jnp.float32, jnp.int32, jnp.int8, jnp.int4):
+        raise ValueError(
+            f"dtype must be f32, i32, bf16, int8, or int4, but got {dtype}"
+        )
+    if copy_mode == "dma" and jax.dtypes.itemsize_bits(dtype) != 32:
+        raise ValueError(f"copy_mode='dma' requires a 32-bit dtype, got {dtype}")
 
     sc_info = get_sparse_core_info()
     if sc_info is None:
@@ -269,6 +320,7 @@ def ragged_gather_v2(
             core_axis_name=vector_mesh.core_axis_name,
             subcore_axis_name=vector_mesh.subcore_axis_name,
             num_row_subchunks=num_row_subchunks,
+            copy_mode=copy_mode,
         ),
         out_type=jax.ShapeDtypeStruct(
             (out_size + out_pad_size, aligned_hidden_size), dtype
