@@ -255,13 +255,39 @@ class DeepseekV41DecoderLayer(upstream.DeepseekV4DecoderLayer):
                 getattr(self, "use_sequence_parallel", False)
             )
 
-    forward = bind_device_ops(
+    _base_forward = bind_device_ops(
         upstream.DeepseekV4DecoderLayer.forward,
         mhc_pre_delayed_tilelang=pre,
         mhc_post_tilelang=post,
         mhc_shifted_post_pre=partial(shifted_post_pre, fuse_rms=True),
         sp_all_gather=lambda x: x,
     )
+
+    def forward(self, *args, **kwargs):
+        from vllm_torchtpu.layers.adapter import fused_moe_ep
+
+        routed_experts = getattr(
+            getattr(getattr(self, "ffn", None), "experts", None),
+            "routed_experts",
+            None,
+        )
+        quant_method = getattr(routed_experts, "quant_method", None)
+        if (
+            not getattr(self, "use_sequence_parallel", False)
+            and not getattr(self, "fuse_mhc_all_reduce", False)
+            and getattr(self.attn, "_csa2", False)
+            and getattr(self.attn, "_fused_wo_b", False)
+            and fused_moe_ep.split_proj_mhc_armed_for(quant_method)
+        ):
+            fused_moe_ep.split_proj_mhc_begin_layer()
+            try:
+                out = self._base_forward(*args, **kwargs)
+            except BaseException:
+                fused_moe_ep.split_proj_mhc_end_layer(check_empty=False)
+                raise
+            fused_moe_ep.split_proj_mhc_end_layer(check_empty=True)
+            return out
+        return self._base_forward(*args, **kwargs)
 
 
 _upstream_use_sequence_parallel = upstream._use_sequence_parallel

@@ -103,6 +103,21 @@ harness alias for a launcher whose `--additional-config` is fixed; it fills the
 field in when the policy left it out and conflicts with a policy that set a
 different one.
 
+### Cached-extend prefill settings (opt-in)
+
+To run DP8 cached-extend prefill with the shipped prefill expert layout and
+split output-projection/mHC/MoE overlap using
+`scripts/dsv41_bench/serve_cached_prefill.sh`, set:
+
+```bash
+export TPU_MOE_EPLB_DYNAMIC=0
+export TPU_DEEPSEEK_V41_MHC_EARLY_PREP=0
+export TPU_EXPERT_PLACEMENT=dsv41_flash_dp8_prefill_r4
+```
+
+Alternatively, select the layout directly in `--additional-config`:
+`'{"deepseek_v41":{"execution":"ced","moe":"fused_ep_w4a8","expert_layout":"dsv41_flash_dp8_prefill_r4"}}'`.
+
 `ced` deliberately approximates decoder SWA state and is not numerically
 equivalent to a full decoder pass for long prompts. It processes all encoder
 rows, publishes global KV, and evaluates the decoder prompt tail. Prefix caching
