@@ -464,12 +464,117 @@ def outer_kernel(
     _run()
 
 
+# The out_proj weight moves in this many column chunks, so the epilogue starts
+# on the first chunk while the later ones land, and the output leaves in as
+# many, each while the next one is computed.
+_OUT_PROJ_CHUNKS = 4
+# gmm_v2's lhs quantization block (make_gmm_configs).
+_GMM_LHS_QUANT_BLOCK = 512
+# VMEM the epilogue may add (FP8 weight + staged output) beside the segments,
+# whose tiles are sized to half the VMEM limit (fused_conv1d_gdn's
+# spec_tile_budget). A [512, 8192] weight at 64 rows needs 5 MiB.
+_OUT_PROJ_MAX_VMEM_BYTES = 16 * 1024 * 1024
+
+
+def out_proj_epilogue_supported(num_rows: int, k: int, out_size: int) -> bool:
+    """Whether the single launch can apply a `[k, out_size]` FP8 out_proj
+    (`fused_conv1d_gdn`'s `out_proj_weight`) to `num_rows` rows as gmm_v2
+    would: one lhs quant block over the contraction (gmm_v2 then keeps all
+    of k in one tile, so its blocks are the epilogue's), whole chunks of MXU
+    column blocks, an fp8 MXU (without one gmm_v2 does not quantize the
+    rows), and room in VMEM."""
+    tpu_info = pltpu.get_tpu_info()
+    vmem_bytes = k * out_size + num_rows * out_size * jnp.dtype(jnp.bfloat16).itemsize
+    return (
+        k <= _GMM_LHS_QUANT_BLOCK
+        and out_size % (_OUT_PROJ_CHUNKS * tpu_info.mxu_column_size) == 0
+        and tpu_info.fp8_ops_per_second > 0
+        and vmem_bytes <= _OUT_PROJ_MAX_VMEM_BYTES
+    )
+
+
+def _out_proj_copies(
+    proj_ref: memory_ref.OutProjRefs,
+    weight_vmem: jax.Ref,
+    scale_vmem: jax.Ref,
+    sems: jax.Ref,
+) -> tuple[list[Any], Any]:
+    """The weight's column-chunk copies (semaphores 0..chunks-1) and the
+    scale's (semaphore `chunks`) into VMEM. Started at the low DMA priority
+    (`start(priority=1)`), so they do not delay the segments' state copies."""
+    width = weight_vmem.shape[1] // _OUT_PROJ_CHUNKS
+    weight_copies = [
+        pltpu.make_async_copy(
+            proj_ref.weight.at[:, pl.ds(c * width, width)],
+            weight_vmem.at[:, pl.ds(c * width, width)],
+            sems.at[c],
+        )
+        for c in range(_OUT_PROJ_CHUNKS)
+    ]
+    scale_copy = pltpu.make_async_copy(
+        proj_ref.scale, scale_vmem, sems.at[_OUT_PROJ_CHUNKS]
+    )
+    return weight_copies, scale_copy
+
+
+def _out_proj_epilogue(
+    rows: jax.Array,  # [num_rows, k] act_out (bf16)
+    weight_vmem: jax.Ref,  # [k, n] float8_e4m3fn
+    scale_vmem: jax.Ref,  # [1, n] float32
+    weight_copies: list[Any],
+    stage_ref: jax.Ref,  # [num_rows, n] act_out
+    out_ref: jax.Ref,  # [num_rows, n] in HBM
+    sems: jax.Ref,
+) -> None:
+    """`out_ref = rows @ weight` with the arithmetic of gmm_v2's W8A8 path for
+    one quant block over the whole contraction (`out_proj_epilogue_supported`):
+    rows quantized per row to e4m3, the fp8 product taken in f32 and
+    rounded to a bf16 accumulator, then scaled by the row and column scales,
+    one MXU column block at a time. So the output equals gmm_v2's bit for bit.
+    """
+    num_rows, k = rows.shape
+    n = out_ref.shape[1]
+    assert weight_vmem.shape == (k, n), (rows.shape, weight_vmem.shape)
+    mxu = pltpu.get_tpu_info().mxu_column_size
+    acc_dtype = jnp.bfloat16
+    q_dtype = jnp.float8_e4m3fn
+    abs_max = jnp.max(jnp.abs(rows), axis=1, keepdims=True)
+    row_scale = abs_max / float(jnp.finfo(q_dtype).max)
+    row_scale_inv = jnp.where(row_scale == 0, 0, 1 / row_scale)
+    rows_q = (rows * row_scale_inv).astype(q_dtype)
+    width = n // _OUT_PROJ_CHUNKS
+    out_copies = []
+    for c, weight_copy in enumerate(weight_copies):
+        weight_copy.wait()
+        for start in range(c * width, (c + 1) * width, mxu):
+            cols = pl.ds(start, mxu)
+            block = jnp.matmul(
+                rows_q, weight_vmem[:, cols], preferred_element_type=jnp.float32
+            ).astype(acc_dtype)
+            block *= row_scale.astype(acc_dtype)
+            block *= scale_vmem[:, cols].astype(acc_dtype)
+            # gmm_v2 adds each block to a zero accumulator (-0 becomes +0).
+            stage_ref[:, cols] = (jnp.zeros((num_rows, mxu), acc_dtype) + block).astype(
+                stage_ref.dtype
+            )
+        out_copy = pltpu.make_async_copy(
+            stage_ref.at[:, pl.ds(c * width, width)],
+            out_ref.at[:, pl.ds(c * width, width)],
+            sems.at[_OUT_PROJ_CHUNKS + 1 + c],
+        )
+        out_copy.start()
+        out_copies.append(out_copy)
+    for out_copy in out_copies:
+        out_copy.wait()
+
+
 def _both_segments_kernel(
     packed_metadata_ref: jax.Ref,
     act_refs: tuple[jax.Array, jax.Array, jax.Array],
     states_ref: jax.Array | tuple[jax.Array, jax.Array],
     weights_ref: memory_ref.WeightRefs,
-    out_ref: jax.Array,  # [batch, num_v_heads * v_head_dim]
+    proj_ref: memory_ref.OutProjRefs | None,
+    out_ref: jax.Array,  # [batch, num_v_heads * v_head_dim] or [batch, out_size]
     states_out_ref: jax.Array | tuple[jax.Array, jax.Array],
     *,
     cfgs: tuple[config.GDNConfig, config.GDNConfig],
@@ -478,10 +583,19 @@ def _both_segments_kernel(
     """outer_kernel of the BATCHED segment, then of the PER_SEQ one, on the
     same activations and states, each with its own config, metadata and
     scratch. Both write their rows (row output) into one VMEM accumulator,
-    which is written to `out_ref` last."""
+    which is written to `out_ref` last, through the output projection when
+    `proj_ref` is given (its weight copied in while the segments run)."""
     metadata_refs, num_rows_ref = unpack_metadata(packed_metadata_ref)
+    rows_shape = (out_ref.shape[0], cfgs[0].num_v_heads * cfgs[0].v_head_dim)
 
-    def with_acc(out_acc_ref, out_stage_ref):
+    def with_acc(out_acc_ref, out_stage_ref, *proj_scratch):
+        if proj_ref is not None:
+            weight_vmem, scale_vmem, sems = proj_scratch
+            weight_copies, scale_copy = _out_proj_copies(
+                proj_ref, weight_vmem, scale_vmem, sems
+            )
+            for copy in (*weight_copies, scale_copy):
+                copy.start(priority=1)
         for metadata_ref, cfg in zip(metadata_refs, cfgs, strict=True):
 
             def segment(metadata_ref=metadata_ref, cfg=cfg, **scratch_refs):
@@ -499,20 +613,40 @@ def _both_segments_kernel(
                 )
 
             pl.run_scoped(segment, **cfg.get_scratch_shape_dict())
-        rows = out_acc_ref[: out_ref.shape[0]].reshape(out_ref.shape)
+        rows = out_acc_ref[: rows_shape[0]].reshape(rows_shape)
         # The segments write rows [0, num_rows); the rest was never written.
-        row = jax.lax.broadcasted_iota(jnp.int32, out_ref.shape, 0)
+        row = jax.lax.broadcasted_iota(jnp.int32, rows_shape, 0)
         rows = jnp.where(row < num_rows_ref[...], rows, 0)
-        out_stage_ref[...] = rows.astype(out_ref.dtype)
-        pltpu.sync_copy(out_stage_ref, out_ref)
+        if proj_ref is None:
+            out_stage_ref[...] = rows.astype(out_ref.dtype)
+            pltpu.sync_copy(out_stage_ref, out_ref)
+        else:
+            scale_copy.wait()
+            _out_proj_epilogue(
+                rows.astype(out_ref.dtype),
+                weight_vmem,
+                scale_vmem,
+                weight_copies,
+                out_stage_ref,
+                out_ref,
+                sems,
+            )
 
+    proj_scratch = ()
+    if proj_ref is not None:
+        proj_scratch = (
+            pltpu.VMEM(proj_ref.weight.shape, proj_ref.weight.dtype),
+            pltpu.VMEM(proj_ref.scale.shape, proj_ref.scale.dtype),
+            pltpu.SemaphoreType.DMA((2 * _OUT_PROJ_CHUNKS + 1,)),
+        )
     # Rows past the batch keep every chunk-sized window write in bounds.
     acc_rows = out_ref.shape[0] + max(cfg.chunk_size for cfg in cfgs)
     pl.run_scoped(
         with_acc,
         # One row per sublane tile: chunks start at any row.
-        pltpu.VMEM((acc_rows, 1, out_ref.shape[1]), jnp.float32),
+        pltpu.VMEM((acc_rows, 1, rows_shape[1]), jnp.float32),
         pltpu.VMEM(out_ref.shape, out_ref.dtype),
+        *proj_scratch,
     )
 
 
@@ -565,6 +699,8 @@ def fused_conv1d_gdn(
     prefill_ckpt_offsets: jax.Array | None = None,  # [num_seqs]
     prefill_ckpt_indices: jax.Array | None = None,  # [num_seqs]
     norm_weight: jax.Array | None = None,  # [d_v]
+    out_proj_weight: jax.Array | None = None,  # [n_v * d_v, out_size]
+    out_proj_scale: jax.Array | None = None,  # [1, 1, 1, out_size]
     *,
     n_kq: int,
     n_v: int,
@@ -681,6 +817,14 @@ def fused_conv1d_gdn(
             kernel writes the whole output once, rows past the last
             sequence zeroed (`zero_initialize_out` does not apply).
         norm_weight: [d_v] weight of the gated RMSNorm; with `norm_eps`.
+        out_proj_weight: Single launch with `norm_eps` only. The FP8
+            output projection `[n_v * d_v, out_size]` (gmm_v2's per-block
+            layout with one block over the contraction, `out_proj_scale`
+            `[1, 1, 1, out_size]`) applied to the normed rows in the
+            kernel's epilogue, its weight copied in while the segments run.
+            The output is then `[batch_size, out_size]`, equal bit for bit
+            to gmm_v2 on the normed rows.
+        out_proj_scale: See `out_proj_weight`.
         norm_eps: Raw inputs only. When set, the output is vLLM's
             RMSNormGated (norm before a silu gate, over each value head) of
             the GDN output, with z read from columns
@@ -727,6 +871,19 @@ def fused_conv1d_gdn(
         )
 
     raw = raw_ba_column is not None
+    out_proj = None
+    if out_proj_weight is not None:
+        assert single_launch and norm_eps is not None
+        assert out_proj_scale is not None
+        out_size = out_proj_weight.shape[1]
+        assert out_proj_weight.shape == (n_v * d_v, out_size), out_proj_weight.shape
+        assert out_proj_weight.dtype == jnp.float8_e4m3fn, out_proj_weight.dtype
+        assert out_proj_scale.shape == (1, 1, 1, out_size), out_proj_scale.shape
+        assert out_proj_epilogue_supported(qkv.shape[0], n_v * d_v, out_size)
+        out_proj = memory_ref.OutProjRefs(
+            weight=out_proj_weight,
+            scale=out_proj_scale.reshape(1, out_size).astype(jnp.float32),
+        )
     if norm_eps is not None:
         assert raw and attention_mode == config.AttentionMode.GDN
         assert norm_weight is not None and norm_weight.shape == (d_v,)
@@ -1047,7 +1204,8 @@ def fused_conv1d_gdn(
         state_pos = 1 + len(acts)
         num_states = len(jax.tree.leaves(in_states))
         aliases = {state_pos + i: 1 + i for i in range(num_states)}
-        out_shape = jax.ShapeDtypeStruct((padded_batch_size, n_v * d_v), act_out_dtype)
+        out_width = n_v * d_v if out_proj is None else out_proj.weight.shape[1]
+        out_shape = jax.ShapeDtypeStruct((padded_batch_size, out_width), act_out_dtype)
         return pl.pallas_call(
             functools.partial(_both_segments_kernel, cfgs=cfgs, unpack_metadata=unpack),
             out_shape=(out_shape, in_states),
@@ -1056,6 +1214,7 @@ def fused_conv1d_gdn(
                 jax.tree.map(lambda _: hbm_spec, acts),
                 state_spec,
                 weights_spec,
+                jax.tree.map(lambda _: hbm_spec, out_proj),
             ),
             out_specs=(hbm_spec, state_spec),
             input_output_aliases=aliases,
@@ -1068,7 +1227,7 @@ def fused_conv1d_gdn(
             ),
             name=f"{cfgs[0].get_kernel_name()}_and_per_seq",
             metadata=cfgs[0].get_metadata(),
-        )(packed_meta, acts, in_states, weights)
+        )(packed_meta, acts, in_states, weights, out_proj)
 
     def call_kernel(
         in_states: jax.Array | tuple[jax.Array, jax.Array],
@@ -1137,6 +1296,7 @@ def fused_conv1d_gdn(
         raise ValueError("batched_only and prefill_only are mutually exclusive")
 
     out_act, out_states = None, states
+    assert out_proj is None or not (prefill_only or batched_only)
     if single_launch and not (prefill_only or batched_only):
         # The row output writes each value head at a lane-tile offset.
         assert d_v % num_lanes == 0, d_v

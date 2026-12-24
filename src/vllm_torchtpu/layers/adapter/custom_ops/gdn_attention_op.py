@@ -24,8 +24,12 @@ from einops import rearrange
 from jax.sharding import PartitionSpec
 from torch.tpu import pallas
 from vllm.config import VllmConfig
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    RowParallelLinear,
+)
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
 )
@@ -387,6 +391,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
     # `_forward_fused_block` serve this layer.
     _conv_weight_t: torch.Tensor | None = None
     gdn_block_pooled_op: Callable[..., torch.Tensor] | None = None
+    # gdn_block_pooled_op ending in out_proj's matmul (`_out_proj_operands`).
+    gdn_block_out_proj_op: Callable[..., torch.Tensor] | None = None
 
     # Narrowed to the layer that _create_conv1d installs.
     # pyrefly: ignore[bad-override-mutable-attribute]
@@ -585,6 +591,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             self.gdn_block_pooled_op = self._build_pooled_gdn_block_op(
                 block_major=self._bm_kernel
             )
+            if self._out_proj_fusable():
+                self.gdn_block_out_proj_op = self._build_pooled_gdn_block_op(
+                    block_major=self._bm_kernel,
+                    out_size=self.out_proj.output_size_per_partition,
+                )
 
     def _norm_is_silu_gated(self) -> bool:
         """Whether self.norm is the per-head silu-gated RMSNorm that
@@ -928,9 +939,13 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             donate_argnums=(3,),
         )
 
-    def _build_pooled_gdn_block_op(self, *, block_major: bool = False):
+    def _build_pooled_gdn_block_op(
+        self, *, block_major: bool = False, out_size: int | None = None
+    ):
         """The pooled GDN op from the fused projection output to out_proj's
-        operand (`run_jax_gdn_block_pooled`): split, kernel and gated norm."""
+        operand (`run_jax_gdn_block_pooled`): split, kernel and gated norm.
+        With `out_size`, the op also takes out_proj's FP8 weight and scale
+        and returns its unreduced `[num_tokens, out_size]` product."""
         vllm_context = get_vllm_model_wrapper_context()
         local_num_v_heads = self.num_v_heads // self.tp_size
         vllm_config = cast(VllmConfig, vllm_context.vllm_config)
@@ -960,6 +975,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             ckpt_indices: jax.Array | None = None,
             prefill_ckpt_offsets: jax.Array | None = None,
             prefill_ckpt_indices: jax.Array | None = None,
+            out_proj_weight: jax.Array | None = None,
+            out_proj_scale: jax.Array | None = None,
         ) -> tuple[jax.Array, jax.Array]:
             pool = kernel_view(recurrent_state) if block_major else recurrent_state
             new_pool, output = run_jax_gdn_block_pooled(
@@ -989,13 +1006,16 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 num_spec_tokens=num_spec_tokens,
                 prefill_ckpt_offsets=prefill_ckpt_offsets,
                 prefill_ckpt_indices=prefill_ckpt_indices,
+                out_proj_weight=out_proj_weight,
+                out_proj_scale=out_proj_scale,
             )
             if block_major:
                 new_pool = new_pool.reshape(recurrent_state.shape)
             return new_pool, output
 
+        op_prefix = "gdn_block_pooled_bm" if block_major else "gdn_block_pooled"
         return get_shared_mamba_jax_op(
-            "gdn_block_pooled_bm" if block_major else "gdn_block_pooled",
+            op_prefix if out_size is None else f"{op_prefix}_out_proj",
             (
                 id(mesh),
                 id(vllm_config),
@@ -1009,7 +1029,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 norm_eps,
             ),
             wrapped_fn,
-            local_num_v_heads * d_v,
+            local_num_v_heads * d_v if out_size is None else out_size,
             donate_argnums=(1,),
         )
 
@@ -1348,8 +1368,16 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             attn_metadata
         )
         mixed_qkvzba, _ = self.in_proj_qkvz(hidden_states)
-        assert self.gdn_block_pooled_op is not None
-        normed = self.gdn_block_pooled_op(
+        out_proj_operands = (
+            self._out_proj_operands() if self.gdn_block_out_proj_op else None
+        )
+        if out_proj_operands is not None:
+            assert self.gdn_block_out_proj_op is not None
+            block_op = self.gdn_block_out_proj_op
+        else:
+            assert self.gdn_block_pooled_op is not None
+            block_op = self.gdn_block_pooled_op
+        output = block_op(
             mixed_qkvzba,
             state_pool,
             self._conv_weight_t,
@@ -1365,11 +1393,60 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             ckpt_indices,
             prefill_ckpt_offsets,
             prefill_ckpt_indices,
+            *(out_proj_operands or ()),
         )
-        if normed.shape[0] != hidden_states.size(0):
+        if output.shape[0] != hidden_states.size(0):
             raise RuntimeError("GDN block op returned an incompatible output shape.")
-        output, _ = self.out_proj(normed)
+        if out_proj_operands is None:
+            output, _ = self.out_proj(output)
+        elif self.out_proj.reduce_results and self.out_proj.tp_size > 1:
+            # The rest of RowParallelLinear.forward (no bias: _out_proj_operands).
+            output = tensor_model_parallel_all_reduce(output)
         return output
+
+    def _out_proj_fusable(self) -> bool:
+        """Whether out_proj is an FP8 linear with no bias or LoRA, i.e. may
+        end the block op; its weights qualify after loading
+        (`_out_proj_operands`)."""
+        # fp8 imports this package (custom_ops), so it is imported here.
+        from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+            ATTN_OUT_FENCE_OP_ATTR,
+            VllmFp8LinearMethodTPU,
+        )
+
+        out_proj = self.out_proj
+        return (
+            isinstance(out_proj, RowParallelLinear)
+            and isinstance(out_proj.quant_method, VllmFp8LinearMethodTPU)
+            and out_proj.bias is None
+            and out_proj.input_is_parallel
+            and getattr(out_proj, ATTN_OUT_FENCE_OP_ATTR, None) is None
+        )
+
+    def _out_proj_operands(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """out_proj's weight and scale when the block op can end in its
+        matmul: quantized_matmul runs it on gmm_v2 (canonical (k, n) FP8
+        weight, blockwise scale) with one quant block over the rank's
+        contraction. Checked per call: the loader may quantize out_proj after
+        this layer's process_weights_after_loading."""
+        out_proj = self.out_proj
+        if not getattr(out_proj, WEIGHT_FLIPPED_ATTR, False) or getattr(
+            out_proj, KEEP_VLLM_LAYOUT_ATTR, False
+        ):
+            return None
+        weight, scale = out_proj.weight, getattr(out_proj, "weight_scale", None)
+        k = self.num_v_heads // self.tp_size * self.head_v_dim
+        if (
+            weight.dtype != torch.float8_e4m3fn
+            or weight.ndim != 2
+            or weight.shape[0] != k
+            or scale is None
+            or scale.dtype != torch.float32
+            or tuple(scale.shape) != (1, 1, 1, weight.shape[1])
+            or weight.shape[1] != out_proj.output_size_per_partition
+        ):
+            return None
+        return weight, scale
 
     def _project_inputs(
         self, hidden_states: torch.Tensor

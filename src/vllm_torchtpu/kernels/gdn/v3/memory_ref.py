@@ -66,6 +66,15 @@ class WeightRefs:
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
+class OutProjRefs:
+    """The FP8 output projection the single launch applies to its rows."""
+
+    weight: Any  # [num_v_heads * v_head_dim, out_size] float8_e4m3fn
+    scale: Any  # [1, out_size] float32: one quant block spans the contraction
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True)
 class SmemWrapper:
     """Maps physical 1-D data into logical N-D representation."""
 

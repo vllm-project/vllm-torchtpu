@@ -35,6 +35,7 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
 )
 from vllm_torchtpu.kernels.gdn.v3 import compute_gdn as gdn_v3_compute
 from vllm_torchtpu.kernels.gdn.v3 import wrapper as gdn_v3_wrapper
+from vllm_torchtpu.kernels.megablox.gmm_v2 import gmm_v2
 from vllm_torchtpu.utils import get_mesh_shape_product
 
 _GDN_TP_AXIS_NAME = "tp"
@@ -872,6 +873,8 @@ def run_jax_gdn_attention_pooled_local(
     single_launch: bool = False,
     norm_weight: jnp.ndarray | None = None,
     norm_eps: float | None = None,
+    out_proj_weight: jnp.ndarray | None = None,
+    out_proj_scale: jnp.ndarray | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
@@ -915,6 +918,8 @@ def run_jax_gdn_attention_pooled_local(
         single_launch=single_launch,
         norm_weight=norm_weight,
         norm_eps=norm_eps,
+        out_proj_weight=out_proj_weight,
+        out_proj_scale=out_proj_scale,
     )
     return pool.reshape(pool_shape), output
 
@@ -1128,6 +1133,11 @@ class GdnBlockLaunch:
     # The kernel applies the gated norm (z read raw).
     fused_norm: bool
 
+    @property
+    def fuses_out_proj(self) -> bool:
+        """Whether the kernel can also apply out_proj to its normed rows."""
+        return self.single_launch and self.fused_norm
+
 
 def gdn_block_launch(
     num_tokens: int,
@@ -1183,6 +1193,8 @@ def run_jax_gdn_block_pooled_local(
     ckpt_indices: jnp.ndarray | None = None,
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
+    out_proj_weight: jnp.ndarray | None = None,
+    out_proj_scale: jnp.ndarray | None = None,
     *,
     n_kq: int,
     n_v: int,
@@ -1204,6 +1216,15 @@ def run_jax_gdn_block_pooled_local(
     and writes the normed ``[num_tokens, n_v * d_v]`` operand out_proj takes.
     With raw inputs (and lane-aligned value heads) the kernel also reads z
     and applies the gated norm.
+
+    With ``out_proj_weight`` / ``out_proj_scale`` (the rank's FP8 out_proj
+    in gmm_v2's per-block layout, one block over the contraction) this
+    returns the rank's unreduced ``[num_tokens, out_size]`` out_proj product
+    instead: the kernel applies out_proj where
+    ``gdn_block_launch(...).fuses_out_proj`` and the kernel supports the
+    weight (``out_proj_epilogue_supported``), and gmm_v2 does after the block
+    elsewhere. Both are gmm_v2's arithmetic, so the result does not depend on
+    which one ran.
     """
     num_tokens = mixed_qkvzba.shape[0]
     qkv_size = 2 * n_kq * d_k + n_v * d_v
@@ -1216,6 +1237,13 @@ def run_jax_gdn_block_pooled_local(
         n_v=n_v,
         d_k=d_k,
         d_v=d_v,
+    )
+    fused_out_proj = (
+        out_proj_weight is not None
+        and launch.fuses_out_proj
+        and gdn_v3_wrapper.out_proj_epilogue_supported(
+            num_tokens, *out_proj_weight.shape
+        )
     )
     if launch.raw:
         qkv = b = a = mixed_qkvzba
@@ -1253,17 +1281,34 @@ def run_jax_gdn_block_pooled_local(
         single_launch=launch.single_launch,
         norm_weight=norm_weight if launch.fused_norm else None,
         norm_eps=norm_eps if launch.fused_norm else None,
+        out_proj_weight=out_proj_weight if fused_out_proj else None,
+        out_proj_scale=out_proj_scale if fused_out_proj else None,
     )
+    if fused_out_proj:
+        return pool, core
     if launch.fused_norm:
-        return pool, core.reshape(num_tokens, n_v * d_v)
-    z = mixed_qkvzba[:, qkv_size:z_end]
-    normed = gated_rms_norm_silu(
-        core.reshape(num_tokens, n_v, d_v),
-        z.reshape(num_tokens, n_v, d_v),
-        norm_weight,
-        norm_eps,
+        normed = core.reshape(num_tokens, n_v * d_v)
+    else:
+        z = mixed_qkvzba[:, qkv_size:z_end]
+        normed = gated_rms_norm_silu(
+            core.reshape(num_tokens, n_v, d_v),
+            z.reshape(num_tokens, n_v, d_v),
+            norm_weight,
+            norm_eps,
+        ).reshape(num_tokens, n_v * d_v)
+    if out_proj_weight is None:
+        return pool, normed
+    # quantized_matmul's blockwise path (linear_common._quantized_matmul_jax).
+    return pool, gmm_v2(
+        lhs=normed,
+        rhs=out_proj_weight[None],
+        group_sizes=jnp.array([num_tokens], dtype=jnp.int32),
+        rhs_scale=out_proj_scale,
+        group_offset=jnp.array([0], dtype=jnp.int32),
+        preferred_element_type=normed.dtype,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
     )
-    return pool, normed.reshape(num_tokens, n_v * d_v)
 
 
 def run_jax_gdn_block_pooled(
@@ -1293,6 +1338,8 @@ def run_jax_gdn_block_pooled(
     num_spec_tokens: int = 0,
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
+    out_proj_weight: jnp.ndarray | None = None,
+    out_proj_scale: jnp.ndarray | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """run_jax_gdn_block_pooled_local sharded on the mesh's "model" axis.
 
@@ -1300,7 +1347,10 @@ def run_jax_gdn_block_pooled(
     projection output arrives unsplit (`(num_tokens, tp * per-rank fused
     width)`), the conv weight as `(kernel_size, 1, dim)` and the gated norm's
     `(d_v,)` weight is replicated. Returns the updated pool and the normed
-    `(num_tokens, n_v * d_v)` out_proj operand.
+    `(num_tokens, n_v * d_v)` out_proj operand, or with `out_proj_weight` /
+    `out_proj_scale` (run_jax_gdn_block_pooled_local's) the out_proj product,
+    which is unreduced: it needs a single-device "model" axis, the caller
+    reducing it across ranks.
     """
     pool_spec = P(*([None] * recurrent_state.ndim))  # attention-shaped pool
     in_specs = (
@@ -1324,6 +1374,18 @@ def run_jax_gdn_block_pooled(
         prefill_ckpt_indices,
     )
     tp_size = get_mesh_shape_product(mesh, "model")
+    out_spec = P(None, "model")
+    if out_proj_weight is not None:
+        if tp_size != 1:
+            raise ValueError(
+                f"A fused out_proj returns an unreduced product; tp_size={tp_size}"
+            )
+        # Positional after the four optional per-sequence operands.
+        extra_args = extra_args + (None,) * (4 - len(extra_args))
+        extra_specs = extra_specs + (None,) * (4 - len(extra_specs))
+        extra_args = extra_args + (out_proj_weight, out_proj_scale)
+        extra_specs = extra_specs + (P("model", None), P(None, None, None, None))
+        out_spec = P(None, None)
     mapped_fn = jax.shard_map(
         functools.partial(
             run_jax_gdn_block_pooled_local,
@@ -1339,7 +1401,7 @@ def run_jax_gdn_block_pooled(
         ),
         mesh=mesh,
         in_specs=in_specs + extra_specs,
-        out_specs=(pool_spec, P(None, "model")),
+        out_specs=(pool_spec, out_spec),
         check_vma=False,
     )
     return mapped_fn(
