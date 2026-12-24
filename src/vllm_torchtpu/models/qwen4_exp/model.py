@@ -78,6 +78,7 @@ from vllm.v1.kv_cache_interface import (
 
 from vllm_torchtpu.additional_config_flags import (
     ATTN_BATCHED_RPA_KEY,
+    ATTN_TOKAMAX_QSA_KEY,
     additional_config_bool,
 )
 from vllm_torchtpu.logger import init_logger
@@ -178,6 +179,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 reduce_results=not self.sequence_parallel,
                 attn_batched_rpa=additional_config_bool(
                     vllm_config, ATTN_BATCHED_RPA_KEY
+                ),
+                attn_tokamax_qsa=additional_config_bool(
+                    vllm_config, ATTN_TOKAMAX_QSA_KEY
                 ),
             )
         else:

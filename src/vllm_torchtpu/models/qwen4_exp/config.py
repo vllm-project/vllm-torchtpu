@@ -30,6 +30,7 @@ from vllm.transformers_utils.config import _CONFIG_REGISTRY
 from vllm_torchtpu import tpu_info
 from vllm_torchtpu.additional_config_flags import (
     ATTN_BATCHED_RPA_KEY,
+    ATTN_TOKAMAX_QSA_KEY,
     additional_config_bool,
 )
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
@@ -388,6 +389,24 @@ def _verify_mtp_head_shape(text_config: Qwen4ExpTextConfig) -> None:
         )
 
 
+# tokamax QSA's grouped-prefill kernel (group_union_pallas_tc) requires this
+# (sublanes, lanes) int32 VREG tiling.
+_TOKAMAX_QSA_INT32_TILING = (8, 128)
+
+
+def _verify_tokamax_qsa_hardware(vllm_config: VllmConfig) -> None:
+    """Rejects opt-in tokamax QSA on TPUs whose int32 tiling it does not support."""
+    if not additional_config_bool(vllm_config, ATTN_TOKAMAX_QSA_KEY):
+        return
+    tiling = tpu_info.int32_sublane_tiling(tpu_info.get_tpu_type())
+    if tiling is not None and tiling != _TOKAMAX_QSA_INT32_TILING:
+        raise NotImplementedError(
+            f"additional_config[{ATTN_TOKAMAX_QSA_KEY!r}]=True requires a TPU "
+            f"with int32 tiling {_TOKAMAX_QSA_INT32_TILING}, got {tiling}; "
+            f"unset {ATTN_TOKAMAX_QSA_KEY} to use plain-XLA QSA."
+        )
+
+
 class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
     """Upstream Qwen4Exp checks, plus the features the TPU model lacks yet."""
 
@@ -449,5 +468,6 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
             _verify_mtp_head_shape(text_config)
         # Also checked at TpuPlatform startup; kept for direct model-config callers.
         additional_config_bool(vllm_config, ATTN_BATCHED_RPA_KEY)
+        _verify_tokamax_qsa_hardware(vllm_config)
         _verify_parallel_config(parallel_config)
         default_qsa_online_fp8(vllm_config)

@@ -93,6 +93,7 @@ def test_startup_rejects_topk_weights_float32_env(monkeypatch, vllm_config, valu
         "tpu_defer_kv_connector_init",
         "tpu_moe_remote_scatter",
         "tpu_attn_batched_rpa",
+        "tpu_attn_tokamax_qsa",
         "tpu_emit_placement",
     ],
 )

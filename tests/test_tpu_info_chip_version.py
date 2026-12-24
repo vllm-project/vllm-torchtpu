@@ -151,3 +151,33 @@ def test_is_matmul_supported_never_opens_the_tpu(monkeypatch):
         pltpu.ChipVersion.TPU_8I,
         pltpu.ChipVersion.TPU_8T,
     }
+
+
+@pytest.mark.parametrize(
+    ("tpu_type", "expected"),
+    [
+        ("v6e-8", (8, 128)),
+        ("tpu7x-8", (8, 128)),
+        ("tpu8i-2", (8, 128)),
+        ("tpu8t-2", (16, 128)),
+        ("tpu99-4", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_int32_sublane_tiling(tpu_type, expected):
+    assert tpu_info.int32_sublane_tiling(tpu_type) == expected
+
+
+def test_int32_sublane_tiling_never_opens_the_tpu(monkeypatch):
+    def fail(*_args: object, **_kwargs: object) -> None:
+        msg = "the TPU must not be opened"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(pltpu, "get_tpu_info", fail)
+    monkeypatch.setattr(xla_bridge, "backends", fail)
+    monkeypatch.setattr(xla_bridge, "get_backend", fail)
+    for chip in pltpu.ChipVersion:
+        info = pltpu.get_tpu_info_for_chip(chip, 1)
+        expected = (int(info.get_sublane_tiling(jnp.dtype(jnp.int32))), info.num_lanes)
+        assert tpu_info.int32_sublane_tiling(chip.value) == expected
