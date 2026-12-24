@@ -219,7 +219,7 @@ def arm(draft_model, block_size: int):
     from vllm_torchtpu.kernels.experimental.mkb import draft_stage as DS
     from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mkbb
     from vllm_torchtpu.models.minimax_m3 import norm_hoist
-    from vllm_torchtpu.models.minimax_m3.dspark import _flipped_weight
+    from vllm_torchtpu.models.minimax_m3.dspark import matrix_weight
 
     buckets = parse_buckets(envs.TPU_DSPARK_DRAFT_STAGE)
     tp = parallel_state.get_tp_group()
@@ -247,12 +247,12 @@ def arm(draft_model, block_size: int):
     ws = []
     if refusal is None:
         for layer in layers:
-            row = [_flipped_weight(layer.self_attn.qkv_proj, torch.bfloat16),
-                   _flipped_weight(layer.self_attn.o_proj, torch.bfloat16),
-                   _flipped_weight(layer.mlp.gate_up_proj, torch.bfloat16),
-                   _flipped_weight(layer.mlp.down_proj, torch.bfloat16)]
+            row = [matrix_weight(layer.self_attn.qkv_proj, torch.bfloat16),
+                   matrix_weight(layer.self_attn.o_proj, torch.bfloat16),
+                   matrix_weight(layer.mlp.gate_up_proj, torch.bfloat16),
+                   matrix_weight(layer.mlp.down_proj, torch.bfloat16)]
             if any(w is None for w in row):
-                refusal = "a draft weight is not a plain flipped bf16 matrix"
+                refusal = "a draft weight is not a bf16 matrix (plain or column blocks)"
                 break
             ws.append(row)
         if refusal is None and draft_model.lm_head.weight.dtype != torch.bfloat16:

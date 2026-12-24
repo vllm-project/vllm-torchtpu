@@ -225,6 +225,21 @@ def _flipped_weight(linear: nn.Module, dtype: torch.dtype) -> torch.Tensor | Non
     return weight
 
 
+def matrix_weight(linear: nn.Module, dtype: torch.dtype) -> torch.Tensor | None:
+    """The ``[n_in, n_out]`` matrix a bias-free linear applies as ``x @ w``:
+    `_flipped_weight`, or the column blocks of TPU_DSPARK_DRAFT_MLP_COL_CHUNKS
+    joined into a new tensor. None when the linear is neither."""
+    if not isinstance(getattr(linear, "quant_method", None), _ColumnBlockMethod):
+        weight = _flipped_weight(linear, dtype)
+        return weight if weight is not None and weight.dim() == 2 else None
+    blocks = getattr(linear, "weight_blocks", None)
+    if blocks is None:
+        blocks = list(linear.weight)
+    if any(b.dtype != dtype or b.dim() != 2 for b in blocks):
+        return None
+    return torch.cat(list(blocks), dim=1)
+
+
 def _column_parallel(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """``linear(x)`` for a TP-replicated linear: each rank computes 1/tp of the
     output columns, reading 1/tp of the weight, then the ranks all-gather."""

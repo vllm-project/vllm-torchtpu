@@ -89,6 +89,19 @@ def test_separate_column_blocks_match_plain_matmul(chunks):
     assert dspark._flipped_weight(lin, torch.bfloat16) is None
 
 
+@pytest.mark.parametrize("separate", [False, True])
+def test_matrix_weight_joins_the_column_blocks(separate):
+    """The draft stage's arm reads each MLP linear's whole [n_in, n_out]
+    matrix back from either column-block storage."""
+    lin = _linear(256, 1024)
+    plain = lin.weight.detach().clone()
+    assert torch.equal(dspark.matrix_weight(lin, torch.bfloat16), plain)
+    assert dspark._split_columns(lin, 2, separate=separate)
+    joined = dspark.matrix_weight(lin, torch.bfloat16)
+    assert joined.shape == plain.shape and torch.equal(joined, plain)
+    assert dspark.matrix_weight(lin, torch.float32) is None
+
+
 def test_refuses_unsplittable_weights():
     odd = _linear(256, 640)  # 640 / 2 = 320, not a 128-lane block
     assert not dspark._split_columns(odd, 2)
