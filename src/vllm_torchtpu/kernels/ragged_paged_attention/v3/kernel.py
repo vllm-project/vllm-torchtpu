@@ -1276,14 +1276,24 @@ def _ragged_paged_attention_kernel_loop(
         and bkv_sz >= sliding_window + page_size - 1
     )
 
+    def decode_kv_left(s):
+        return kv_lens_ref[s] - decode_first_page(s) * page_size
+
     def decode_num_blocks(s):
-        return cdiv(kv_lens_ref[s] - decode_first_page(s) * page_size, bkv_sz)
+        return cdiv(decode_kv_left(s), bkv_sz)
+
+    # The block tests below compare instead of computing decode_num_blocks: bkv_sz
+    # need not be a power of two, and a scalar divide costs more than a compare.
+    def decode_fits_one_block(s):
+        kv_left = decode_kv_left(s)
+        return jnp.logical_and(kv_left > 0, kv_left <= bkv_sz)
 
     def decode_next_block(s, b):
         if decode_one_block:
             return s + 1, 0
         # Rows past the last are never fetched; clamp so the reads stay in bounds.
-        is_last = b + 1 >= decode_num_blocks(jnp.minimum(s, end_seq_idx - 1))
+        # b + 1 >= cdiv(kv_left, bkv_sz)
+        is_last = (b + 1) * bkv_sz >= decode_kv_left(jnp.minimum(s, end_seq_idx - 1))
         return jnp.where(is_last, s + 1, s), jnp.where(is_last, 0, b + 1)
 
     def start_fetch_decode_bkv(s, b, bkv_sem_idx):
@@ -1507,8 +1517,8 @@ def _ragged_paged_attention_kernel_loop(
         pair = jnp.logical_and(
             has_nxt,
             jnp.logical_and(
-                decode_num_blocks(seq_idx) == 1,
-                decode_num_blocks(jnp.minimum(nxt, end_seq_idx - 1)) == 1,
+                decode_fits_one_block(seq_idx),
+                decode_fits_one_block(jnp.minimum(nxt, end_seq_idx - 1)),
             ),
         )
 
