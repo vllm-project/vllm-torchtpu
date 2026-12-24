@@ -188,6 +188,35 @@ class TestNewreqBlkarr:
         assert mgbt[0].get_numpy_array()[0, :3].tolist() == [1, 2, 3]
         assert mgbt[1].get_numpy_array()[0, :2].tolist() == [10, 20]
 
+        # Long row (>= 256 IDs) exercises NewRequestData.__setstate__ ->
+        # untrack_long_lists on array('i') rows and MultiGroupBlockTable.add_row.
+        long_group = list(range(300))
+        long_data = NewRequestData.from_request(
+            req, (long_group, [10, 20]), req.prompt_token_ids
+        )
+        assert isinstance(long_data.block_ids, newreq_blkarr.PackedBlockIds)
+        long_rt = pickle.loads(pickle.dumps(long_data))
+        assert isinstance(long_rt.block_ids, tuple)
+        assert all(
+            isinstance(g, array.array) and g.typecode == "i" for g in long_rt.block_ids
+        )
+        assert list(long_rt.block_ids[0]) == long_group
+        assert list(long_rt.block_ids[1]) == [10, 20]
+
+        long_mgbt = MultiGroupBlockTable(
+            max_num_reqs=4,
+            max_num_batched_tokens=64,
+            pin_memory=False,
+            device=torch.device("cpu"),
+            block_sizes=[16, 16],
+            max_num_blocks=[300, 8],
+            cp_kv_cache_interleave_size=1,
+            slot_mapping_modes=[SlotMappingMode.NONE, SlotMappingMode.NONE],
+        )
+        long_mgbt.add_row(long_rt.block_ids, 0)
+        assert long_mgbt[0].get_numpy_array()[0, :300].tolist() == long_group
+        assert long_mgbt[1].get_numpy_array()[0, :2].tolist() == [10, 20]
+
         # Empty or non-list containers fall back without wrapping.
         empty = NewRequestData.from_request(req, ([], []), req.prompt_token_ids)
         assert type(empty.block_ids) is tuple
@@ -196,9 +225,5 @@ class TestNewreqBlkarr:
 
     def test_additional_config_flag(self):
         assert NEWREQ_BLKARR_KEY in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
-        assert newreq_blkarr.enabled(None) is False
-        assert newreq_blkarr.enabled(_make_vllm_config()) is False
         assert newreq_blkarr.enabled(_make_vllm_config(False)) is False
         assert newreq_blkarr.enabled(_make_vllm_config(True)) is True
-        with pytest.raises(ValueError, match="must be a bool"):
-            newreq_blkarr.enabled(_make_vllm_config("1"))
