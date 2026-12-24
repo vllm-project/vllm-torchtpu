@@ -846,33 +846,3 @@ def make_sliding_window_mla_entry(
         sliding_window=sliding_window,
         **kwargs,
     )
-
-
-def make_circular_buffer_entry(
-    *,
-    block_size: int,
-    num_kv_heads: int,
-    head_size: int,
-    dtype: torch.dtype,
-    **kwargs: Any,
-) -> KVCacheLayerEntry:
-    """Build a circular-buffer `KVCacheLayerConfig` or `CircularBufferSpec`."""
-    if HAS_KV_CACHE_LAYER_CONFIG:
-        is_draft = kwargs.pop("is_draft", False)
-        spec = AttentionSpec(
-            block_size=block_size,
-            num_kv_heads=num_kv_heads,
-            head_size=head_size,
-            dtype=dtype,
-            **kwargs,
-        )
-        cfg = _managers_v2.CircularBufferManager.layer_config(spec)
-        return replace(cfg, is_draft=is_draft) if is_draft else cfg
-    assert CircularBufferSpec is not None
-    return CircularBufferSpec(
-        block_size=block_size,
-        num_kv_heads=num_kv_heads,
-        head_size=head_size,
-        dtype=dtype,
-        **kwargs,
-    )

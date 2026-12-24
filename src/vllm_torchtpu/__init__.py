@@ -989,7 +989,10 @@ def _patch_vllm_offload_all_ranks_kv_bytes() -> None:
     parallelism differ between stages, so both places record the sum first.
     They also record the per-layer KV cache specs, which the scheduler's
     config folds to one spec per group, so both decide alike whether the KV
-    cache has arrays of several shapes (`has_multi_shapes_kv_caches`).
+    cache has arrays of several shapes (`has_multi_shapes_kv_caches`), and
+    wrap `get_kv_cache_configs` to capture promoted sliding-window drafter
+    layer names before `KVCacheGroup` strips per-layer `is_draft` and
+    pre-promotion `SlidingWindowManager` policy.
     """
     from vllm.v1.core import kv_cache_planning
     from vllm.v1.engine import core as engine_core_module

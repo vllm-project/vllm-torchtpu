@@ -218,8 +218,8 @@ def test_native_groups_last_blocks_and_real_capacity(
     manager.free(requests[-1])
     assert manager.block_pool.get_num_free_blocks() == expected - 1
 
-    # Exercise the real native-wrapper -> metadata-builder boundary. A
-    # UniformTypeKVCacheSpecs wrapper must not erase the GDN slot tensor.
+    # Exercise the real native-group -> metadata-builder boundary. Reading
+    # `KVCacheGroup.kv_cache_specs` must not erase the GDN slot tensor.
     from vllm_torchtpu.layers.core.attention_metadata import (
         AttentionMetadataBuilderContext,
     )

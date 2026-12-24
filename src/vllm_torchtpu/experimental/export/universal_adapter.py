@@ -30,6 +30,7 @@ import torch.nn as nn
 from vllm_torchtpu import rope_in_graph, rope_patch
 from vllm_torchtpu.core.kv_cache_compat import (
     get_layer_kv_cache_entry,
+    get_manager_cls,
     get_sliding_window,
     is_full_attention_entry,
     is_sliding_window_entry,
@@ -1476,8 +1477,14 @@ class UniversalVllmExportableLLM(api.ExportableTextOnlyLLM):
         result = []
         for i, group in enumerate(groups):
             if not (is_full_attention_entry(group) or is_sliding_window_entry(group)):
+                manager_cls = get_manager_cls(group)
+                kind = (
+                    manager_cls.__name__
+                    if manager_cls is not None
+                    else type(group).__name__
+                )
                 raise NotImplementedError(
-                    f"KV cache group {i} has a {type(group).__name__}; export supports "
+                    f"KV cache group {i} has a {kind}; export supports "
                     "full-attention and sliding-window groups"
                 )
             window = (

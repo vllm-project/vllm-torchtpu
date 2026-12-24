@@ -375,7 +375,7 @@ def is_draft_kv_layer_config(entry: Any) -> bool:
     return (
         isinstance(spec, AttentionSpec)
         and not isinstance(spec, MLAAttentionSpec)
-        and bool(getattr(entry, "is_draft", False))
+        and entry.is_draft
         and is_sliding_window_entry(entry)
     )
 

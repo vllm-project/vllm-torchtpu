@@ -503,6 +503,7 @@ def _layer_spec_in_group(group: KVCacheGroupEntry, layer_name: str) -> Any:
 
 
 def _group_spec_for_layer(kv_cache_groups: Sequence[Any], layer_name: str) -> Any:
+    """Return the per-layer leaf spec for `layer_name` from its cache group."""
     for group in kv_cache_groups:
         if layer_name in group.layer_names:
             return _layer_spec_in_group(group, layer_name)

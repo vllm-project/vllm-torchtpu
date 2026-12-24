@@ -121,16 +121,26 @@ def test_engine_core_attaches_draft_kv_layer_names_from_layer_configs():
         kv_cache_tensors=[],
         kv_cache_groups=[promoted_group, sw_group],
     )
+    def fake_get_kv_cache_configs(vllm_config, layer_configs, *args, **kwargs):
+        # Simulate upstream in-place promotion overwriting the pre-promotion
+        # SlidingWindowManager entry with FullAttentionManager.
+        layer_configs[0]["draft.sw.promoted"] = FullAttentionManager.layer_config(spec)
+        return [returned_cfg]
+
     with (
         patch.object(
             engine_core_module,
             "get_kv_cache_configs",
-            return_value=[returned_cfg],
+            side_effect=fake_get_kv_cache_configs,
         ) as orig,
         patch.object(kv_cache_planning, "get_kv_cache_configs", orig),
     ):
         _patch_vllm_offload_all_ranks_kv_bytes()
-        result = engine_core_module.get_kv_cache_configs(
+        assert (
+            kv_cache_planning.get_kv_cache_configs
+            is engine_core_module.get_kv_cache_configs
+        )
+        result = kv_cache_planning.get_kv_cache_configs(
             SimpleNamespace(), [raw_layers], [1024], [promoted_group, sw_group]
         )
         assert result == [returned_cfg]

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from collections.abc import Mapping
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -128,12 +129,14 @@ def test_layer_entry_construction_and_predicates():
         sliding_window=128,
         rebuilt_by_replay=True,
     )
-    ring = kcc.make_circular_buffer_entry(
-        block_size=8,
-        num_kv_heads=1,
-        head_size=512,
-        head_size_v=0,
-        dtype=torch.float32,
+    ring = _managers.CircularBufferManager.layer_config(
+        AttentionSpec(
+            block_size=8,
+            num_kv_heads=1,
+            head_size=512,
+            head_size_v=0,
+            dtype=torch.float32,
+        )
     )
 
     assert kcc.is_full_attention_entry(fa)
@@ -161,12 +164,14 @@ def test_layer_entry_construction_and_predicates():
 
 
 def test_group_max_num_blocks_per_req_dispatches_layer_config():
-    ring = kcc.make_circular_buffer_entry(
-        block_size=16,
-        num_kv_heads=1,
-        head_size=128,
-        head_size_v=0,
-        dtype=torch.float32,
+    ring = _managers.CircularBufferManager.layer_config(
+        AttentionSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=128,
+            head_size_v=0,
+            dtype=torch.float32,
+        )
     )
     dummy_vcfg = SimpleNamespace(
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
@@ -180,7 +185,6 @@ def test_group_max_num_blocks_per_req_dispatches_layer_config():
 def test_sliding_window_params_rejects_unsupported_non_default(monkeypatch):
     if not kcc.HAS_KV_CACHE_LAYER_CONFIG:
         return
-    from dataclasses import dataclass
 
     @dataclass(frozen=True)
     class _MinimalParams:

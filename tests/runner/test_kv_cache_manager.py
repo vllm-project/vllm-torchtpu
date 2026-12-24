@@ -3522,6 +3522,24 @@ def test_get_kv_cache_spec_takes_owned_cache_spec(mock_get_layers, owned_runner)
     assert out.dtype == torch.bfloat16
 
 
+def test_tpu_owned_kv_cache_get_kv_cache_config_passthrough_and_default():
+    class _UnimplementedOwnedCache(TpuOwnedKVCache):
+        def get_attn_backend(self):
+            return PallasMLAttentionBackend
+
+    dummy_vcfg = MagicMock()
+    with pytest.raises(NotImplementedError, match="TpuOwnedKVCache"):
+        _UnimplementedOwnedCache().get_kv_cache_config(dummy_vcfg)
+
+    assert _owned_cache(None).get_kv_cache_config(dummy_vcfg) is None
+
+    spec = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    layer_cfg = FullAttentionManager.layer_config(spec)
+    assert _owned_cache(layer_cfg).get_kv_cache_config(dummy_vcfg) is layer_cfg
+
+
 @patch(_GET_LAYERS)
 def test_owned_cache_shape_keeps_its_exact_spec(mock_get_layers, owned_runner):
     # float32 on a bf16 runner: normalization would retype it.
