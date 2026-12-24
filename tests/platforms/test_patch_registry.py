@@ -249,6 +249,8 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_same_step_prefix_hits",
         "patch_scheduler",
         "patch_block_pool_victims",
+        "patch_arrival_touch",
+        "patch_pin_waiting_prefix",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_mm_host_copies",
     ]
