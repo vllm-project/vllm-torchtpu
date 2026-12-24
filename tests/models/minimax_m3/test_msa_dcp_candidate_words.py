@@ -47,7 +47,7 @@ def _lists(rng, dcp, rows, topk, ties, missing, max_blocks):
 
 
 @pytest.mark.parametrize("dcp", [4, 8])
-@pytest.mark.parametrize("rows", [128, 300, 1024])
+@pytest.mark.parametrize("rows", [128, 300, 1024, 1300])
 @pytest.mark.parametrize("ties,missing", [(False, 0.0), (True, 0.3), (False, 1.0)])
 def test_merge_words_matches_lists(dcp, rows, ties, missing):
     rng = np.random.default_rng(dcp + rows + int(ties) + int(10 * missing))

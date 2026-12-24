@@ -1701,6 +1701,11 @@ def _merge_words_kernel(c_ref, o_ref, *, topk: int):
     o_ref[...] = _merge_lists_t(s, b, topk).T
 
 
+# Tokens per grid step of `merge_candidate_words` (8-TC anvil, c48 DCP4 share
+# of 4096 tokens: 8.13 us at 256, 6.57 at 512, 5.76 at 1024).
+_MERGE_WORDS_BLOCK_TOKENS = 1024
+
+
 def merge_candidate_words(
     words: jax.Array, topk: int, interpret: bool = False
 ) -> jax.Array:
@@ -1708,7 +1713,8 @@ def merge_candidate_words(
     rank, slot-major ``[dcp, 3 * topk // 2, T]`` -> selection ``[T, topk]``."""
     dcp, width, num_tokens = words.shape
     block_t = min(
-        _MERGE_BLOCK_TOKENS, -(-num_tokens // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS
+        _MERGE_WORDS_BLOCK_TOKENS,
+        -(-num_tokens // _TRANSPOSED_ROWS) * _TRANSPOSED_ROWS,
     )
     pad = -num_tokens % block_t
     w = jnp.pad(words, ((0, 0), (0, 0), (0, pad)))
