@@ -103,9 +103,10 @@ def _build_real_scheduler(
         ),
         parallel_config=ParallelConfig(),
         device_config=DeviceConfig(device="cpu"),
-        kv_transfer_config=kv_transfer_config,
         additional_config=additional_config or {},
     )
+    if kv_transfer_config is not None:
+        vllm_config.kv_transfer_config = kv_transfer_config
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],

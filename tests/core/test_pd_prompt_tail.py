@@ -438,10 +438,14 @@ class TestWorkerPreparationAndStaging:
 
         nrd = _make_nrd(prompt_len=200, num_computed=180)
         pd_prompt_tail.tail_new_request_data(nrd, window=64)
+        nrd_plain = _make_nrd(prompt_len=20, num_computed=10)
+        nrd_plain.req_id = "req-2"
+        pd_prompt_tail.tail_new_request_data(nrd_plain, window=64)
+        assert isinstance(nrd_plain.prompt_token_ids, list)
         output = SchedulerOutput.make_empty()
-        output.scheduled_new_reqs = [nrd]
-        output.num_scheduled_tokens = {"req-1": 20}
-        output.total_num_scheduled_tokens = 20
+        output.scheduled_new_reqs = [nrd, nrd_plain]
+        output.num_scheduled_tokens = {"req-1": 20, "req-2": 10}
+        output.total_num_scheduled_tokens = 30
 
         # Option off -> worker refuses incoming PromptTail.
         runner.vllm_config = _make_cfg(window=0)
@@ -450,7 +454,7 @@ class TestWorkerPreparationAndStaging:
         ):
             runner._update_states(output)
 
-        # Option on -> stages through real InputBatch.add_request.
+        # Option on -> stages both PromptTail and untrimmed list requests.
         runner.vllm_config = _make_cfg(window=64)
         runner._update_states(output)
 
@@ -460,7 +464,13 @@ class TestWorkerPreparationAndStaging:
         assert runner.input_batch.token_ids_cpu[idx, 116:200].tolist() == list(
             range(1116, 1200)
         )
-        assert recorder.added and recorder.added[-1][2] is nrd.prompt_token_ids
+        idx_plain = runner.input_batch.req_id_to_index["req-2"]
+        assert isinstance(runner.requests["req-2"].prompt_token_ids, list)
+        assert runner.input_batch.token_ids_cpu[idx_plain, :20].tolist() == list(
+            range(1000, 1020)
+        )
+        added_by_row = {row: prompt for row, _params, prompt, _out in recorder.added}
+        assert added_by_row[idx] is nrd.prompt_token_ids
         assert runner._pd_prompt_tail_accepted == 1
 
     @pytest.mark.parametrize("in_batch", [True, False])
