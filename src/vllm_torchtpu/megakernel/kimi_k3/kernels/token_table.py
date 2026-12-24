@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Kimi-K3.1's token table: FP8 latent rows ``[S, 640]`` (latent 512 | rope
-64 | zero 64) as the int32 byte planes the sparse MLA prefill's SparseCore
-key gather reads (``mla_sparse_prefill.token_keys``). Every byte is copied
-as it is."""
+64 | zero 64) as the int32 words the sparse MLA prefill's SparseCore key
+gather reads (``mla_sparse_prefill.token_keys``): each token's latent in one
+128-word row (word ``j`` its FP8 lanes ``[4 j, 4 j + 4)``, little-endian),
+then every token's 16 rope words (lanes ``[512, 576)``) in rows of eight
+tokens after the latent rows. Every byte of lanes ``[0, 576)`` is copied as
+it is."""
 
 from __future__ import annotations
 
@@ -26,71 +29,69 @@ from jax.experimental.pallas import tpu as pltpu
 LANES = 640  # latent 512 | rope 64 | zero 64
 LATENT = 512
 USED = 576
-ROPE_PLANE = (USED - LATENT) // 4  # rope lanes per byte plane
+ROW_WORDS = USED // 4  # a token's words: latent 128 | rope 16
+ROPE_UNIT = ROW_WORDS - 128  # a token's rope words
+GRANULE = 64  # tokens whose rows (and rope rows) fill whole 8-row tiles: copies start and end at multiples of it
 
 
-def _delta_swap(x, y, shift: int, mask: int):
-    t = (jax.lax.shift_right_logical(x, shift) ^ y) & mask
-    return x ^ (t << shift), y ^ t
+def rows_of(tokens: int) -> int:
+    """The 128-lane int32 rows of a token table of ``tokens`` tokens."""
+    return tokens * ROW_WORDS // 128
 
 
-def byte_planes(words):
-    """The 4 x 4 byte transpose of four int32 arrays: byte ``k`` of output
-    ``b`` is byte ``b`` of input ``k``."""
-    d0, d1, d2, d3 = words
-    d0, d2 = _delta_swap(d0, d2, 16, 0xFFFF)
-    d1, d3 = _delta_swap(d1, d3, 16, 0xFFFF)
-    d0, d1 = _delta_swap(d0, d1, 8, 0x00FF00FF)
-    d2, d3 = _delta_swap(d2, d3, 8, 0x00FF00FF)
-    return d0, d1, d2, d3
+def regions(table_hbm, token, count: int):
+    """Tokens ``[token, token + count)`` of the token table ``table_hbm``
+    (``token`` and ``count`` multiples of :data:`GRANULE`): their latent rows
+    and their rope rows."""
+    tokens = table_hbm.shape[0] * 128 // ROW_WORDS
+    rope = pl.multiple_of(tokens + token // (128 // ROPE_UNIT), 8)
+    return (table_hbm.at[pl.ds(pl.multiple_of(token, 8), count)],
+            table_hbm.at[pl.ds(rope, count // (128 // ROPE_UNIT))])
 
 
 def scratch_shapes(block: int, dtype):
     """VMEM of :func:`copy_rows` for copies of ``block`` FP8 (``dtype``)
-    rows: two input and two output slots, and their DMA semaphores."""
-    return (pltpu.VMEM((2, block, LANES), dtype), pltpu.VMEM((2, block, 128), jnp.int32),
-            pltpu.VMEM((2, block // 4, 128), jnp.int32), pltpu.SemaphoreType.DMA((3, 2)))
+    rows: two input slots, a slot's natural words (rope lanes first), two
+    output slots (latent rows, then rope rows), and their DMA semaphores."""
+    return (pltpu.VMEM((2, block, LANES), dtype), pltpu.VMEM((block, 128), jnp.int32),
+            pltpu.VMEM((2, rows_of(block), 128), jnp.int32), pltpu.SemaphoreType.DMA((3, 2)))
 
 
-def _relayout(inp, latent, rope, slot, rows):
-    """Slot ``slot``'s ``rows`` FP8 rows: each word row's four tokens
-    byte-transposed into their latent rows and rope units."""
-    quarter = rows // 4
-
-    def words(lane):
-        return pltpu.bitcast(inp[slot, pl.ds(0, rows), pl.ds(lane, 128)], jnp.int32)
-
-    planes = byte_planes([words(128 * b) for b in range(4)])
-    for k in range(4):
-        latent[slot, pl.ds(k, quarter, stride=4), :] = planes[k]
-    tail = words(LATENT)
-    ropes = byte_planes([tail if b == 0 else pltpu.roll(tail, 128 - ROPE_PLANE * b, 1) for b in range(4)])
-    lane = jax.lax.broadcasted_iota(jnp.int32, tail.shape, 1) // ROPE_PLANE
-    units = ropes[0]
-    for k in range(1, 4):
-        units = jnp.where(lane == k, pltpu.roll(ropes[k], ROPE_PLANE * k, 1), units)
-    rope[slot, pl.ds(0, quarter)] = units
+def _relayout(inp, words, out, slot, rows):
+    """Slot ``slot``'s ``rows`` FP8 rows as token table words: each token's
+    latent row (from the rows' FP8 then 32-bit transposes), then its rope
+    words, token ``8 i + m``'s at lanes ``[16 m, 16 m + 16)`` of rope row
+    ``i``. ``words``: VMEM for the rows' rope words, whose rows of every
+    eighth token load apart (strided loads)."""
+    lanes = pltpu.bitcast(inp[slot, pl.ds(0, rows)].T, jnp.int32)  # [160, rows]: word j of token t at (j, t)
+    out[slot, pl.ds(0, rows)] = lanes[:128].T
+    words[pl.ds(0, rows)] = jnp.concatenate((lanes[128:], jnp.zeros((256 - lanes.shape[0], rows), jnp.int32))).T
+    eighth = rows // 8
+    lane = jax.lax.broadcasted_iota(jnp.int32, (eighth, 128), 1)
+    rope = jnp.zeros((eighth, 128), jnp.int32)
+    for m in range(128 // ROPE_UNIT):
+        unit = words[pl.ds(m, eighth, stride=128 // ROPE_UNIT)]
+        rope = jnp.where(lane // ROPE_UNIT == m, pltpu.roll(unit, ROPE_UNIT * m, 1) if m else unit, rope)
+    out[slot, pl.ds(rows, eighth)] = rope
 
 
-def copy_rows(source, count, dest, rows, latent_hbm, rope_hbm, scratch, landed=None):
+def copy_rows(source, count, dest, rows, table_hbm, scratch, landed=None):
     """``count`` copies of ``rows`` FP8 rows (``source(q)``, an HBM ref) into
-    the token table ``(latent_hbm, rope_hbm)`` from row ``dest(q)``, each
-    byte-transposed in VMEM (``scratch``, :func:`scratch_shapes`) and written
-    back while the next copy is in flight; ``landed(q)`` (given) runs once
-    copy ``q``'s rows are in the table."""
-    inp, latent, rope, sems = scratch
-    quarter = rows // 4
+    the token table ``table_hbm`` from token ``dest(q)`` (a multiple of
+    :data:`GRANULE`; ``rows`` one too),
+    each laid out in VMEM (``scratch``, :func:`scratch_shapes`) and
+    written back while the next copy is in flight; ``landed(q)`` (given) runs
+    once copy ``q``'s rows are in the table."""
+    inp, words, out, sems = scratch
+    written = rows_of(rows)
 
     def read(q, slot):
         return pltpu.make_async_copy(source(q), inp.at[slot, pl.ds(0, rows)], sems.at[0, slot])
 
     def write(q, slot):
-        at = dest(q)
-        return (pltpu.make_async_copy(latent.at[slot, pl.ds(0, rows)], latent_hbm.at[pl.ds(at, rows)],
-                                      sems.at[1, slot]),
-                pltpu.make_async_copy(rope.at[slot, pl.ds(0, quarter)],
-                                      rope_hbm.at[pl.ds(pl.multiple_of(at // 4, 8), quarter)],
-                                      sems.at[2, slot]))
+        latent, rope = regions(table_hbm, dest(q), rows)
+        return (pltpu.make_async_copy(out.at[slot, pl.ds(0, rows)], latent, sems.at[1, slot]),
+                pltpu.make_async_copy(out.at[slot, pl.ds(rows, written - rows)], rope, sems.at[2, slot]))
 
     def finish(q, slot):
         for copy in write(q, slot):
@@ -115,7 +116,7 @@ def copy_rows(source, count, dest, rows, latent_hbm, rope_hbm, scratch, landed=N
         def _():
             finish(q - 2, slot)
 
-        _relayout(inp, latent, rope, slot, rows)
+        _relayout(inp, words, out, slot, rows)
         for copy in write(q, slot):
             copy.start()
 

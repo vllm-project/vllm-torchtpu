@@ -55,6 +55,8 @@ from vllm_torchtpu.megakernel.bridge import (
 )
 from vllm_torchtpu.megakernel.kimi_k3 import config as kernel_config
 from vllm_torchtpu.megakernel.kimi_k3.decode_ops import (
+    FollowingCall,
+    ShardedProgram,
     call_with_effort,
     decode_effort_options,
 )
@@ -336,6 +338,25 @@ def _global_bank(bank: Any, scores: Any, slots: Any, requests: int, rows: int) -
     return jax.vmap(lambda b, s: _bank_scores(b[None], s, slots, rows)[0])(bank, scores)
 
 
+# The DP2 draft op's operands after its weights that the verify returns: its aux
+# rows, logits and decisions (DsparkDraft._dp2_op).
+_DP2_DRAFT_FROM_VERIFY = (3, 4, 7)
+
+
+def _dp2_draft_operands(count, aux, logits, decisions, operands) -> tuple:
+    """The DP2 draft op's operands: ``operands`` (``DsparkDraft._dp2_call``'s,
+    after ``count`` weights) with the verify's ``aux``, ``logits`` and
+    ``decisions`` at :data:`_DP2_DRAFT_FROM_VERIFY`."""
+    return (
+        *operands[: count + 3],
+        aux,
+        logits,
+        *operands[count + 3 : count + 5],
+        decisions,
+        *operands[count + 5 :],
+    )
+
+
 def draft_attention_dp(
     requested: int | None, decoder_dp: int, block_verification: bool = False
 ) -> int:
@@ -434,6 +455,13 @@ class DsparkDraft:
     @property
     def aux_layers(self) -> tuple[int, ...]:
         return self._aux_layers
+
+    @property
+    def aux_reads(self) -> tuple[tuple[tuple[int, int, int], ...], ...] | None:
+        """What each rank of a batched draft reads of the verify's aux rows
+        (``decode_ops.DecodeOps.verify_batched``'s ``aux_reads``): the DP2
+        kernel's (``dspark_dp2.aux_reads``), else None (every row)."""
+        return None if self.dp2 is None else self.dp2.aux_reads(self.config.hidden)
 
     def load_weights(self) -> float:
         """This rank's kernel-layout shard (``kernels.dspark.save_kernel_shards``)
@@ -569,6 +597,16 @@ class DsparkDraft:
             and shape in settings.draft_control_kernel_shapes
             and shape in settings.draft_stacked_ring_shapes
             and self.dp2 is not None
+        )
+
+    def follows_verify(self, requests: int, rows_per: int) -> bool:
+        """Whether the greedy DP2 draft after a chained ``requests`` x
+        ``rows_per`` verify (``DecodeOps.chains_states``) runs in the verify's
+        op (:meth:`following_dp2`, ``KernelConfig.verify_draft_one_program_shapes``)."""
+        shape = (requests, rows_per)
+        return (
+            self.dp2 is not None
+            and shape in kernel_config.active().verify_draft_one_program_shapes
         )
 
     def takes_rows(self, requests: int, rows_per: int) -> bool:
@@ -958,12 +996,14 @@ class DsparkDraft:
         state_bank: torch.Tensor | None = None,
         post_states: torch.Tensor | None = None,
         runner_rows: int = 0,
+        followed: tuple[tuple[int, int], ...] = (),
     ) -> list:
         """Configured draft graphs with canonical state shapes. ``state_bank``
         and ``post_states``: the decoder's recurrent KDA bank and its verifies'
         post-state buffer, for the draft calls that commit a verify's accepted
         states (:meth:`takes_states`). ``runner_rows``: the length of the row
-        index the DP2 calls take at :meth:`takes_rows` shapes.
+        index the DP2 calls take at :meth:`takes_rows` shapes. ``followed``: the
+        shapes whose draft runs in the verify's op (:meth:`compilation_following`).
 
         Fresh vectors and returned vectors have the same backing shape, so
         these graphs also cover new/continuing state mixtures. The ordinary
@@ -982,7 +1022,6 @@ class DsparkDraft:
             return self._dp2_compilation_calls(
                 control,
                 spec_shapes,
-                weights,
                 cache,
                 positions,
                 vector,
@@ -990,6 +1029,7 @@ class DsparkDraft:
                 state_bank,
                 post_states,
                 runner_rows,
+                followed,
             )
         drafted = {
             count for r, k in spec_shapes for _, count in self.parts(r, k) if count > 8
@@ -1077,7 +1117,6 @@ class DsparkDraft:
         self,
         control,
         spec_shapes,
-        weights,
         cache,
         positions,
         vector,
@@ -1085,6 +1124,7 @@ class DsparkDraft:
         state_bank,
         post_states,
         runner_rows=0,
+        followed=(),
     ) -> list:
         """:meth:`compilation_calls` under attention DP2: each spec shape's stack,
         draft and unstack ops, and the ring conversion."""
@@ -1094,11 +1134,7 @@ class DsparkDraft:
         calls = [CompileCall(self._dp2_op("ring", 1), (cache,), {}, priority=0)]
         for verified, spec_rows in spec_shapes:
             R, rows = verified, verified * spec_rows
-            stacked = {
-                "cache": torch.empty(self.ring_shape(1, R), dtype=self.ring_dtype),
-                "positions": torch.empty((1, R, c.window), dtype=torch.int32),
-                "vector": torch.empty((1, R, 128), dtype=torch.int32),
-            }
+            stacked = self._stacked_operands(R)
             single = {"cache": cache, "positions": positions, "vector": vector}
             for part in ("cache", "positions", "vector"):
                 calls.append(
@@ -1126,47 +1162,86 @@ class DsparkDraft:
                     post_states,
                     torch.empty((1, 2 * R), dtype=torch.int32),
                 )
+            elif (R, spec_rows) in followed:
+                continue  # in the verify's op (compilation_following)
+            key, operands = self._dp2_compile_operands(
+                control, R, spec_rows, stacked, state, commit, null_period, runner_rows
+            )
             calls.append(
                 CompileCall(
-                    self._dp2_op(
-                        "draft",
-                        R,
-                        control,
-                        spec_rows,
-                        null_period,
-                        runner_rows if self.takes_rows(R, spec_rows) else 0,
-                    ),
-                    (
-                        *weights,
-                        stacked["cache"],
-                        stacked["positions"],
-                        stacked["vector"],
+                    self._dp2_op("draft", *key),
+                    _dp2_draft_operands(
+                        len(self.names),
                         torch.empty(
                             (len(self.aux_layers), rows, c.hidden), dtype=torch.bfloat16
                         ),
                         torch.empty((1, rows, c.vocab // TP_SIZE), dtype=torch.float32),
-                        torch.empty(
-                            4 * rows + verified * control.pages, dtype=torch.int32
-                        ),
-                        state,
                         torch.empty((verified, 2), dtype=torch.int32),
-                        *commit,
-                        *(
-                            (torch.empty(verified, dtype=torch.int32),)
-                            if self.chains_enter(R, spec_rows)
-                            else ()
-                        ),
-                        *(
-                            (torch.empty(runner_rows, dtype=torch.int32),)
-                            if self.takes_rows(R, spec_rows)
-                            else ()
-                        ),
+                        operands,
                     ),
                     {},
                     priority=2 * rows,
                 )
             )
         return calls
+
+    def _stacked_operands(self, requests: int) -> dict[str, torch.Tensor]:
+        """Canonical stacked ring, positions and vectors of a DP2 draft call."""
+        c, R = self.config, requests
+        return {
+            "cache": torch.empty(self.ring_shape(1, R), dtype=self.ring_dtype),
+            "positions": torch.empty((1, R, c.window), dtype=torch.int32),
+            "vector": torch.empty((1, R, 128), dtype=torch.int32),
+        }
+
+    def _dp2_compile_operands(
+        self, control, R, spec_rows, stacked, state, commit, null_period, runner_rows
+    ) -> tuple[tuple, tuple]:
+        """A DP2 draft call's :meth:`_dp2_op` arguments after the kind and its
+        canonical operands without the verify's (as :meth:`_dp2_call`'s)."""
+        take = self.takes_rows(R, spec_rows)
+        key = (R, control, spec_rows, null_period, runner_rows if take else 0)
+        operands = (
+            *(self.weights[n] for n in self.names),
+            stacked["cache"],
+            stacked["positions"],
+            stacked["vector"],
+            torch.empty(4 * R * spec_rows + R * control.pages, dtype=torch.int32),
+            state,
+            *commit,
+            *(
+                (torch.empty(R, dtype=torch.int32),)
+                if self.chains_enter(R, spec_rows)
+                else ()
+            ),
+            *((torch.empty(runner_rows, dtype=torch.int32),) if take else ()),
+        )
+        return key, operands
+
+    def compilation_following(
+        self, control: Any, spec_shapes, runner_rows: int = 0
+    ) -> dict:
+        """The DP2 draft calls the verify ops of ``spec_shapes`` run
+        (:meth:`follows_verify`), with canonical operands, by shape: for
+        ``DecodeOps.compilation_calls``; :meth:`compilation_calls` leaves them
+        out (its ``followed``)."""
+        state = torch.empty(control.size, dtype=torch.int32)
+        return {
+            (R, spec_rows): self._following(
+                *self._dp2_compile_operands(
+                    control,
+                    R,
+                    spec_rows,
+                    self._stacked_operands(R),
+                    state,
+                    (),
+                    None,
+                    runner_rows,
+                ),
+                None,
+            )
+            for R, spec_rows in spec_shapes
+        }
 
     def step_batched(
         self,
@@ -1257,6 +1332,7 @@ class DsparkDraft:
         rows_per: int = 0,
         null_period: int | None = None,
         runner_rows: int = 0,
+        program: bool = False,
     ) -> Any:
         """The DP2 step's ops: ``stack_*`` / ``unstack_*`` (the per-request
         caches, positions and vectors to and from one operand: Torch ops take at
@@ -1265,12 +1341,16 @@ class DsparkDraft:
         control updates: ``_batched_fn``; with ``null_period`` it also commits
         a verify's accepted states, a bank of ``2 null_period`` slots; with
         ``runner_rows`` it returns the tokens in the runner's rows,
-        :meth:`takes_rows`)."""
+        :meth:`takes_rows`). ``program``: the draft op's
+        :class:`~decode_ops.ShardedProgram` (its global-view function)."""
         key = ("dp2", kind, requests, rows_per) + (
             (control.key(),) if control is not None else ()
         )
         key += (null_period,) if null_period is not None else ()
         key += (("rows", runner_rows),) if runner_rows else ()
+        if program:
+            self._dp2_op(kind, requests, control, rows_per, null_period, runner_rows)
+            return self._ops[key + ("program",)]
         if key in self._ops:
             return self._ops[key]
         import jax.numpy as jnp
@@ -1349,12 +1429,11 @@ class DsparkDraft:
                 row_take=take,
             )
             count = len(self.names)
-            op = register_global_op(
+            parts = ShardedProgram(
                 f"pallas::k3_dspark_dp2_draft_r{R}x{rows_per}"
                 + ("_states" if commit else "")
                 + ("_enter" if chain else "")
                 + ("_rows" if take else ""),
-                self.mesh,
                 batched_fn,
                 (P(AXIS),) * count
                 + (P(AXIS), P(), P())
@@ -1365,8 +1444,8 @@ class DsparkDraft:
                 (P(), P(AXIS), P(), P(), P())
                 + (P(AXIS),) * commit
                 + (P(),) * (2 * chain),
-                donate_argnums=(count, count + 8) if commit else (count,),
-                export_key=repr(
+                (count, count + 8) if commit else (count,),
+                repr(
                     (
                         "dspark_dp2_draft",
                         control.key(),
@@ -1380,6 +1459,16 @@ class DsparkDraft:
                     + (("enter",) if chain else ())
                     + ((("rows", runner_rows),) if take else ())
                 ),
+            )
+            self._ops[key + ("program",)] = parts
+            op = register_global_op(
+                parts.name,
+                self.mesh,
+                batched_fn,
+                parts.in_specs,
+                parts.out_specs,
+                donate_argnums=parts.donated,
+                export_key=parts.export_key,
             )
         self._ops[key] = op
         return op
@@ -1402,6 +1491,90 @@ class DsparkDraft:
         """:meth:`step_batched` under attention DP2: group ``g``'s requests are
         rows ``g R / 2 ..`` (the decoder's placement); one DP2 kernel call drafts
         both groups."""
+        key, operands, finish = self._dp2_call(
+            states,
+            ids,
+            control_state,
+            control,
+            rows_per,
+            sampled,
+            accepted,
+            modes,
+            row_index,
+        )
+        count = len(self.names)
+        return finish(
+            self._dp2_op("draft", *key)(
+                *_dp2_draft_operands(count, aux, logits, decisions, operands)
+            )
+        )
+
+    def following_dp2(
+        self,
+        states,
+        ids,
+        control_state,
+        control,
+        rows_per,
+        modes=None,
+        row_index=None,
+    ) -> FollowingCall:
+        """:meth:`_step_dp2` (greedy, no accepted states: after a chained verify)
+        as the call the verify's op runs after it (``DecodeOps.verify_batched``'s
+        ``then``); its ``finish`` returns what :meth:`step_batched` does."""
+        return self._following(
+            *self._dp2_call(
+                states,
+                ids,
+                control_state,
+                control,
+                rows_per,
+                False,
+                None,
+                modes,
+                row_index,
+            )
+        )
+
+    def _following(self, key, operands, finish) -> FollowingCall:
+        """The DP2 draft call of :meth:`_dp2_op` arguments ``key`` on
+        ``operands`` (:meth:`_dp2_call`'s) as a ``FollowingCall``."""
+        program = self._dp2_op("draft", *key, program=True)
+        count = len(self.names)
+        placed = {count + i for i in _DP2_DRAFT_FROM_VERIFY}
+
+        def fn(aux, logits, decisions, *operands):
+            return program.body(
+                *_dp2_draft_operands(count, aux, logits, decisions, operands)
+            )
+
+        return FollowingCall(
+            program.export_key,
+            program.name.split("::")[1],
+            fn,
+            operands,
+            tuple(s for i, s in enumerate(program.in_specs) if i not in placed),
+            program.out_specs,
+            tuple(d - sum(p < d for p in placed) for d in program.donated),
+            finish,
+        )
+
+    def _dp2_call(
+        self,
+        states,
+        ids,
+        control_state,
+        control,
+        rows_per,
+        sampled,
+        accepted,
+        modes,
+        row_index,
+    ):
+        """:meth:`_step_dp2`'s draft op: its :meth:`_dp2_op` arguments after
+        the kind, its operands other than the verify's aux rows, logits and
+        decisions (:func:`_dp2_draft_operands` places them), and the function
+        of its outputs that returns the states, tokens and control state."""
         self._next_operand = None
         if sampled:
             raise NotImplementedError(
@@ -1448,27 +1621,28 @@ class DsparkDraft:
         take = self.takes_rows(R, rows_per)
         if take and row_index is None:
             raise ValueError("the draft op takes the runner rows' index")
-        vectors, caches, positions, emitted, control_state, *bank = self._dp2_op(
-            "draft",
-            R,
-            control,
-            rows_per,
-            null_period,
-            row_index.shape[0] if take else 0,
-        )(
+        key = (R, control, rows_per, null_period, row_index.shape[0] if take else 0)
+        operands = (
             *(self.weights[n] for n in self.names),
             caches,
             positions,
             vectors,
-            aux,
-            logits,
             ids,
             control_state,
-            decisions,
             *commit,
             *((modes,) if chain else ()),
             *((row_index,) if take else ()),
         )
+
+        def finish(outputs):
+            return self._dp2_outputs(outputs, R, accepted, chain, keep_stacked, modes)
+
+        return key, operands, finish
+
+    def _dp2_outputs(self, outputs, R, accepted, chain, keep_stacked, modes):
+        """:meth:`_dp2_call`'s ``finish``."""
+        share = R // 2
+        vectors, caches, positions, emitted, control_state, *bank = outputs
         if chain:
             *bank, next_ids, next_packet = bank
         if accepted is not None:

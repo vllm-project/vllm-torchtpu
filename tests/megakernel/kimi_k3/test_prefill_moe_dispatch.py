@@ -309,14 +309,17 @@ def test_stage_route_merge_plan_covers_every_window(tokens):
     n, gate_up_columns, tile_rows = 8, 5, 128
     run = max(4096, tokens // n * 16)
     stages = (n * run).bit_length() - run.bit_length() + 1
-    units = gate_up_columns * (2 * tokens // n // tile_rows)
+    row_tiles = 2 * tokens // n // tile_rows
+    tiles_per_unit = fused.GATE_UP_TILES if row_tiles % fused.GATE_UP_TILES == 0 else 1
+    units = gate_up_columns * row_tiles // tiles_per_unit
     windows = n * run // 4096
-    per, slots, in_units = fused._merge_plan(stages, n - 1, units, windows)
-    assert 1 + stages * per <= n - 1 and slots <= fused.MERGE_SLOTS
+    most = tiles_per_unit * fused.MERGE_SLOTS
+    per, slots, in_units = fused._merge_plan(stages, n - 2, units, windows, most)
+    assert 1 + stages * per <= n - 2 and slots <= most
     for stage, fits in enumerate(in_units):
-        first, end = fused._stage_units(stage, per, units, n - 1)
+        first, end = fused._stage_units(stage, per, units, n - 2)
         assert not fits or (end - first) * slots >= windows
-    assert all(in_units) == (tokens >= 2048)
+    assert all(in_units) == (tokens >= 1024)
 
 
 @pytest.mark.parametrize(

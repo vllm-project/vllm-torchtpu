@@ -166,7 +166,7 @@ def test_dp2_control_update_kernel_matches_the_xla_updates(requests, rows_per):
         np.testing.assert_array_equal(np.asarray(have), np.asarray(want))
 
 
-@pytest.mark.parametrize("requests,rows_per", [(2, 8), (4, 4), (32, 4)])
+@pytest.mark.parametrize("requests,rows_per", [(2, 8), (4, 4), (32, 4), (64, 4)])
 def test_dp2_control_update_chains_the_enter_operand(requests, rows_per):
     """make_control_update's chain_enter (Pallas TPU interpret mode): the same
     emitted tokens and control, and the next ids and packet equal
@@ -212,7 +212,7 @@ def test_dp2_control_update_chains_the_enter_operand(requests, rows_per):
         np.testing.assert_array_equal(np.asarray(have), np.asarray(expected))
 
 
-@pytest.mark.parametrize("requests,rows_per", [(2, 8), (32, 4)])
+@pytest.mark.parametrize("requests,rows_per", [(2, 8), (32, 4), (64, 4)])
 def test_dp2_draft_op_takes_the_runner_rows(requests, rows_per):
     """_batched_fn's row_take (the control kernel's runner_rows, Pallas TPU
     interpret mode): the tokens in the runner's rows, as KimiDecoder._row_take
@@ -584,7 +584,7 @@ def test_enter_one_pass_ids_match_the_request_loop(monkeypatch, requests, rows_p
         np.testing.assert_array_equal(other, ids[0])
 
 
-@pytest.mark.parametrize("requests, rows_per", [(2, 8), (4, 4), (32, 4)])
+@pytest.mark.parametrize("requests, rows_per", [(2, 8), (4, 4), (32, 4), (64, 4)])
 def test_enter_packet_matches_the_verify_metadata_op(monkeypatch, requests, rows_per):
     """KernelConfig.dspark_enter_packet_shapes: the enter op's packet is the one
     DecodeOps._build_verify_metadata builds from its ids, and its ids are the
@@ -614,6 +614,7 @@ def test_enter_packet_matches_the_verify_metadata_op(monkeypatch, requests, rows
         layout=layout,
         ops=types.SimpleNamespace(mesh=None, cached_op=lambda key, build: build()),
     )
+    owner._pack_vectors = lambda count: KimiDecoder._pack_vectors(owner, count)
     outputs = []
     for shapes in (((requests, rows_per),), ()):
         settings = kernel_config.active().replace(
@@ -634,7 +635,9 @@ def test_enter_packet_matches_the_verify_metadata_op(monkeypatch, requests, rows
     np.testing.assert_array_equal(np.asarray(packet), np.asarray(expected))
 
 
-@pytest.mark.parametrize("requests, rows_per", [(2, 8), (4, 4), (32, 4)])
+@pytest.mark.parametrize(
+    "requests, rows_per", [(2, 8), (4, 4), (32, 4), (48, 4), (64, 4)]
+)
 def test_enter_kernel_matches_the_one_pass_ops(monkeypatch, requests, rows_per):
     """KernelConfig.dspark_enter_kernel_shapes: dspark_dp2.make_enter_operand
     (Pallas TPU interpret mode) returns the one-pass XLA ops' ids and packet, with
@@ -1007,3 +1010,139 @@ def test_chained_verifies_read_the_last_post_states_or_commit_them(monkeypatch):
     verify(moved)
     with pytest.raises(RuntimeError, match="pending chain"):
         ops.slots = ["conv", "other"]
+
+
+def test_following_draft_takes_the_draft_ops_operands(monkeypatch):
+    """DsparkDraft.following_dp2: given the verify's aux rows, logits and
+    decisions, its function calls the draft op's program on exactly the operands
+    _step_dp2 passes the draft op, and its specs and donations are the op's
+    without those three."""
+    import torch
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.megakernel.kimi_k3.decode_ops import ShardedProgram
+    from vllm_torchtpu.megakernel.kimi_k3.draft import DraftState
+
+    shape = (2, 8)
+    received = []
+    draft = _stub_dp2_draft(monkeypatch, (shape,), [], chained=(shape,))
+    stub = draft._dp2_op
+    draft.names = ("w0", "w1")
+    draft.weights = {"w0": "W0", "w1": "W1"}
+    specs = tuple(P(str(i)) for i in range(12))
+
+    def op(kind, *args, program=False):
+        run = stub(kind, *args)
+        if kind != "draft":
+            return run
+
+        def recorded(*operands):
+            received.append(operands)
+            return run(*operands[2:])
+
+        if program:
+            return ShardedProgram("pallas::k3_draft", recorded, specs, (), (2,), "key")
+        return recorded
+
+    draft._dp2_op = op
+    modes = torch.ones(2)
+
+    def states():
+        return [
+            DraftState(torch.zeros(1, 2), torch.zeros(1, 2), torch.zeros(1, 128))
+            for _ in range(2)
+        ]
+
+    draft._step_dp2(
+        states(),
+        1,
+        "logits",
+        "ids",
+        "control",
+        "decisions",
+        None,
+        8,
+        False,
+        modes=modes,
+    )
+    call = draft.following_dp2(states(), "ids", "control", None, 8, modes=modes)
+    call.finish(call.fn(1, "logits", "decisions", *call.operands))
+    expected, got = received
+    assert len(expected) == len(got) == 11
+    for a, b in zip(expected, got, strict=True):
+        assert a is b or torch.equal(a, b)
+    # Without the aux rows, logits and decisions (operands 5, 6 and 9).
+    assert call.in_specs == specs[:5] + specs[7:9] + specs[10:]
+    assert call.donated == (2,) and call.name == "k3_draft"
+    assert len(call.operands) == 8
+
+
+def test_chained_verify_runs_the_following_call_in_its_op(monkeypatch):
+    """DecodeOps.verify_batched's ``then``: one op takes the verify's operands
+    and the call's, runs the call on the verify's logits, aux rows and
+    decisions, keeps the verify's chain and returns the call's finish of its
+    own outputs; a verify that is not chained refuses it."""
+    from jax.sharding import PartitionSpec as P
+
+    from vllm_torchtpu.megakernel.kimi_k3 import decode_ops
+
+    monkeypatch.setattr(decode_ops.jax, "shard_map", lambda body, **_: body)
+    monkeypatch.setattr(
+        decode_ops,
+        "register_grouped_global_op",
+        lambda name, mesh, fn, *a, **k: fn,
+    )
+    ops = decode_ops.DecodeOps.__new__(decode_ops.DecodeOps)
+    ops.attention_dp, ops._ops, ops._shared = 2, {}, {}
+    ops.names, ops.weights, ops.mesh = (), {}, None
+    ops.unified_pools, ops.index_cache = [], None
+    ops.slots = ["conv", "bank"]
+    ops.post_states, ops._stacked = "post", ("norms",)
+    ops.conv_post_states = "conv_post"
+    ops._unchained_rows = lambda requests: "unchained"
+
+    def verify_body(*operands):
+        assert operands[-1] == "packet"
+        return ("logits", "aux", "decisions", "conv", "bank", "post", "conv1", "rows")
+
+    verify_program = decode_ops.ShardedProgram(
+        "pallas::k3_verify", verify_body, (P(),) * 7, (P(),) * 8, (1,), "verify"
+    )
+    ops._build_verify_batched = lambda *args, program=False: (
+        verify_program if program else "op"
+    )
+    ops._run = lambda op, rows, *operands: op(*operands)
+    then = decode_ops.FollowingCall(
+        "draft",
+        "k3_draft",
+        lambda aux, logits, decisions, *operands: (
+            (aux, logits, decisions) + operands,
+        ),
+        ("x", "y"),
+        (P(), P()),
+        (P(),),
+        (1,),
+        lambda outputs: ("finished", outputs),
+    )
+
+    def verify(requests):
+        return ops.verify_batched(
+            None,
+            (),
+            requests,
+            4,
+            None,
+            None,
+            None,
+            defer_states=True,
+            packet="packet",
+            row_slots=(1, 2),
+            then=then,
+        )
+
+    assert verify(24) == ("finished", (("aux", "logits", "decisions", "x", "y"),))
+    assert ops._chain == ((24, 4), (1, 2), "rows")
+    assert ops.post_states == "post" and ops.conv_post_states == "conv1"
+    monkeypatch.setattr(ops, "chains_states", lambda *shape: False)
+    with pytest.raises(ValueError, match="only chained"):
+        verify(24)

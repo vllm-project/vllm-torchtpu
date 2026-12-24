@@ -209,3 +209,111 @@ def test_local_routes_from_lanes_match_the_pick_loop(rows, first_local_expert):
     for got_value, want_value in zip(got, want, strict=True):
         got_value = np.asarray(got_value).reshape(want_value.shape)
         assert np.array_equal(got_value.view(np.uint32), want_value.view(np.uint32))
+
+
+@pytest.mark.parametrize("rows", [192, 256])
+@pytest.mark.parametrize("first_local_expert", [0, 28, 868])
+def test_transposed_held_routes_match_the_gathered_placement(rows, first_local_expert):
+    """_local_routes_of_transposed (_HeldRowRoutes.local_routes_from_lanes) against
+    _local_routes_of_gathered: same shapes, slots, counts and probability bits, null
+    rows included."""
+    rng = np.random.default_rng(rows + first_local_expert)
+    ids = np.stack([rng.choice(896, TOP_K, replace=False) for _ in range(rows)])
+    ids[::5, : TOP_K // 2] = first_local_expert + np.arange(TOP_K // 2)  # many local
+    probabilities = rng.random((rows, TOP_K), np.float32)
+    totals = np.zeros(rows, np.float32)
+    for pick in range(TOP_K):
+        totals = (totals + probabilities[:, pick]).astype(np.float32)
+    gathered = np.zeros((rows, 128), np.float32)
+    gathered[:, :TOP_K] = ids
+    gathered[:, TOP_K : 2 * TOP_K] = probabilities
+    gathered[:, 2 * TOP_K] = totals
+    live_rows = (rng.random(rows) > 0.2).astype(np.int32)[:, None]
+
+    def kernel(gathered_ref, live_ref, *out_refs):
+        gathered, live = gathered_ref[...], live_ref[:, 0] != 0
+        transposed = decode_megakernel._local_routes_of_transposed(
+            gathered, TOP_K, first_local_expert, 28, live
+        )
+        placed = decode_megakernel._local_routes_of_gathered(
+            gathered, TOP_K, first_local_expert, 28, lambda *unused: None, live
+        )
+        for value, want in zip(transposed, placed, strict=True):
+            assert value.shape == want.shape and value.dtype == want.dtype
+        for out_ref, value in zip(out_refs, (*transposed, *placed), strict=True):
+            out_ref[...] = value.reshape(out_ref.shape)
+
+    routes = (
+        jax.ShapeDtypeStruct((rows, TOP_K), jnp.int32),
+        jax.ShapeDtypeStruct((rows, TOP_K), jnp.float32),
+        jax.ShapeDtypeStruct((rows, 1), jnp.int32),
+        jax.ShapeDtypeStruct((rows, 1), jnp.float32),
+    )
+    got = pl.pallas_call(kernel, out_shape=(*routes, *routes), interpret=True)(
+        gathered, live_rows
+    )
+    for transposed, placed in zip(got[:4], got[4:], strict=True):
+        assert np.array_equal(
+            np.asarray(transposed).view(np.uint32), np.asarray(placed).view(np.uint32)
+        )
+
+
+@pytest.mark.parametrize("first_local_expert", [0, 868])
+def test_held_lane_vector_routes_match_the_replicated_router(first_local_expert):
+    """B64x4's held routes (each 32-row block picked by _pick_routes_as_lanes and
+    stored by _held_route_rows_of_lanes, then _local_routes_of_transposed over the
+    blocks) against the replicated router's lane vectors over all 256 rows
+    (_local_routes_from_lanes): same slots, counts and probability bits."""
+    rows, block = 256, 32
+    scores, probabilities = _scores("ties", rows)
+    live_rows = (np.random.default_rng(first_local_expert).random(rows) > 0.2).astype(
+        np.int32
+    )[:, None]
+
+    def kernel(scores_ref, probabilities_ref, live_ref, *refs):
+        *out_refs, workspace = refs
+        workspace[:, :896] = scores_ref[...]
+        live = live_ref[:, 0] != 0
+        experts, picked = decode_megakernel._pick_routes_as_lanes(
+            workspace, probabilities_ref[...], TOP_K, lambda selection: None
+        )
+        replicated = decode_megakernel._local_routes_from_lanes(
+            experts, picked, TOP_K, first_local_expert, 28, live
+        )
+        route_rows = []
+        for first in range(0, rows, block):
+            block_experts, block_picked = decode_megakernel._pick_routes_as_lanes(
+                workspace.at[pl.ds(first, block)],
+                probabilities_ref[first : first + block],
+                TOP_K,
+                lambda selection: None,
+            )
+            route_rows.append(
+                decode_megakernel._held_route_rows_of_lanes(
+                    block_experts, block_picked, TOP_K
+                )
+            )
+        held = decode_megakernel._local_routes_of_transposed(
+            jnp.concatenate(route_rows), TOP_K, first_local_expert, 28, live
+        )
+        for value, want in zip(held, replicated, strict=True):
+            assert value.shape == want.shape and value.dtype == want.dtype
+        for out_ref, value in zip(out_refs, (*held, *replicated), strict=True):
+            out_ref[...] = value.reshape(out_ref.shape)
+
+    routes = (
+        jax.ShapeDtypeStruct((rows, TOP_K), jnp.int32),
+        jax.ShapeDtypeStruct((rows, TOP_K), jnp.float32),
+        jax.ShapeDtypeStruct((rows, 1), jnp.int32),
+        jax.ShapeDtypeStruct((rows, 1), jnp.float32),
+    )
+    got = pl.pallas_call(
+        kernel,
+        out_shape=(*routes, *routes),
+        scratch_shapes=[pltpu.VMEM((rows, 1024), jnp.float32)],
+        interpret=True,
+    )(scores, probabilities, live_rows)
+    for held, replicated in zip(got[:4], got[4:], strict=True):
+        assert np.array_equal(
+            np.asarray(held).view(np.uint32), np.asarray(replicated).view(np.uint32)
+        )

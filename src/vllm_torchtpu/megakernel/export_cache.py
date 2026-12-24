@@ -96,6 +96,8 @@ class _ExportCache:
                 signature.append(("static", repr(arg)))
             elif arg is None:
                 signature.append(None)
+            elif isinstance(arg, (list, tuple)):  # a Tensor[] argument
+                signature.append(tuple((tuple(a.shape), str(a.dtype)) for a in arg))
             else:
                 signature.append((tuple(arg.shape), str(arg.dtype)))
         env = sorted(

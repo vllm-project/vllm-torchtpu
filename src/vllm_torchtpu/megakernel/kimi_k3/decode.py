@@ -181,7 +181,9 @@ class KimiDecoder:
                         2 * fuller[0] <= compiled
                         and below // 2 < fuller[1]
                         and compiled <= max(ops.batch_sizes)
-                        and supports_spec_tokens(compiled, k, self.groups, ops.dsa is not None)
+                        and supports_spec_tokens(
+                            compiled, k, self.groups, ops.dsa is not None
+                        )
                     ):
                         shapes.add((compiled, k + 1))
             elif k and (b >= 2 or k == 3):
@@ -1252,33 +1254,15 @@ class KimiDecoder:
             row_index = self._row_index_of(
                 [plan_row.get(r, compiled) for r in range(runner_rows)], compiled
             )
-        sharded, aux, decisions, accepted = self.ops.verify_batched(
-            ids,
-            self.draft.aux_layers,
-            compiled,
-            k,
-            self.layout,
-            self.control,
-            modes_t,
-            self.draft._synthetic_rates(k - 1),
-            bank=self.draft.draft_bank(self.layout) if block else None,
-            defer_states=not block and self._defers_states(compiled, k),
-            packet=packet,
-            row_slots=tuple(entry[0] for entry in entries),
-        )
-        states, emitted, self.control = self.draft.step_batched(
+        states, emitted = self._verify_and_draft(
             states,
-            aux,
-            sharded,
             ids,
-            self.control,
-            decisions,
-            self.layout,
+            packet,
             k,
-            sampled=block,
-            accepted=accepted,
-            modes=modes_t,
-            row_index=row_index,
+            modes_t,
+            block,
+            tuple(entry[0] for entry in entries),
+            row_index,
         )
         for row, (_, request) in zip(rows, decoding, strict=True):
             self._drafts[request.req_id] = states[row]
@@ -1295,6 +1279,69 @@ class KimiDecoder:
             self.device_plan = self.layout.consumed(self.device_plan, compiled)
         self.stats["batched"] += 1
         return emitted, rows if self.groups > 1 else None, row_index is not None
+
+    def _verify_and_draft(
+        self, states, ids, packet, rows_per, modes, block, row_slots, row_index
+    ) -> tuple[list, torch.Tensor]:
+        """A batched DSpark step's verify of ``states``' requests (``ids``,
+        ``packet``: its operand) and their draft, in one op where the draft
+        follows the verify (``DsparkDraft.follows_verify``): the draft states
+        and tokens; ``self.control`` takes the updated control state."""
+        assert self.draft is not None and self.layout is not None
+        requests = len(states)
+        then = None
+        if not block and self._draft_follows(requests, rows_per):
+            then = self.draft.following_dp2(
+                states,
+                ids,
+                self.control,
+                self.layout,
+                rows_per,
+                modes=modes,
+                row_index=row_index,
+            )
+        verified = self.ops.verify_batched(
+            ids,
+            self.draft.aux_layers,
+            requests,
+            rows_per,
+            self.layout,
+            self.control,
+            modes,
+            self.draft._synthetic_rates(rows_per - 1),
+            bank=self.draft.draft_bank(self.layout) if block else None,
+            defer_states=not block and self._defers_states(requests, rows_per),
+            packet=packet,
+            row_slots=row_slots,
+            then=then,
+            aux_reads=self.draft.aux_reads,
+        )
+        if then is not None:
+            states, emitted, self.control = verified
+            return states, emitted
+        sharded, aux, decisions, accepted = verified
+        states, emitted, self.control = self.draft.step_batched(
+            states,
+            aux,
+            sharded,
+            ids,
+            self.control,
+            decisions,
+            self.layout,
+            rows_per,
+            sampled=block,
+            accepted=accepted,
+            modes=modes,
+            row_index=row_index,
+        )
+        return states, emitted
+
+    def _draft_follows(self, requests: int, rows_per: int) -> bool:
+        """Whether the greedy verify of this shape runs the draft in its op: a
+        chained verify's draft that follows it (``DsparkDraft.follows_verify``)."""
+        assert self.draft is not None
+        follows = self.draft.follows_verify(requests, rows_per)
+        return follows and self.ops.chains_states(requests, rows_per)
 
     def _defers_states(self, requests: int, rows_per: int) -> bool:
         """Whether the greedy verify of this shape defers its accepted recurrent
@@ -1350,6 +1397,11 @@ class KimiDecoder:
                 for shape in self.spec_shapes
                 if self.draft is not None and self._defers_states(*shape)
             )
+            followed = tuple(
+                shape
+                for shape in self.spec_shapes
+                if self.draft is not None and self._draft_follows(*shape)
+            )
             calls = self.ops.compilation_calls(
                 self.layout,
                 self.sub_base,
@@ -1360,6 +1412,12 @@ class KimiDecoder:
                 masked_ops=True,
                 block=self.block,
                 deferred_states=deferred,
+                aux_reads=self.draft.aux_reads if self.draft is not None else None,
+                following=self.draft.compilation_following(
+                    self.layout, followed, self.config.max_num_seqs
+                )
+                if self.draft is not None
+                else None,
             )
             if self.draft is not None:
                 calls.extend(
@@ -1370,6 +1428,7 @@ class KimiDecoder:
                         state_bank=self.ops.slots[1],
                         post_states=self.ops.post_state_buffer() if deferred else None,
                         runner_rows=self.config.max_num_seqs,
+                        followed=followed,
                     )
                 )
             calls.sort(key=lambda call: call.priority, reverse=True)
@@ -1468,33 +1527,15 @@ class KimiDecoder:
                 ids, packet = self._enter_states(
                     requests, rows_per, states, modes, block
                 )
-                sharded, aux, decisions, accepted = self.ops.verify_batched(
-                    ids,
-                    self.draft.aux_layers,
-                    requests,
-                    rows_per,
-                    self.layout,
-                    self.control,
-                    modes,
-                    self.draft._synthetic_rates(rows_per - 1),
-                    bank=self.draft.draft_bank(self.layout) if block else None,
-                    defer_states=not block and self._defers_states(requests, rows_per),
-                    packet=packet,
-                    row_slots=(0,) * requests,
-                )
-                states, emitted, self.control = self.draft.step_batched(
+                states, emitted = self._verify_and_draft(
                     states,
-                    aux,
-                    sharded,
                     ids,
-                    self.control,
-                    decisions,
-                    self.layout,
+                    packet,
                     rows_per,
-                    sampled=block,
-                    accepted=accepted,
-                    modes=modes,
-                    row_index=self._row_index_of([], requests)
+                    modes,
+                    block,
+                    (0,) * requests,
+                    self._row_index_of([], requests)
                     if self.draft.takes_rows(requests, rows_per)
                     else None,
                 )

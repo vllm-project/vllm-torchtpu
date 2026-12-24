@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """``mixture_norm_resident_body``'s ``chained`` mode, one tile a grid step as
-the stage KDA layer calls it, against the whole-loop mode (CPU, Pallas TPU
-interpret mode)."""
+the stage KDA layer calls it, and its ``block_inverses`` modes, against the
+whole-loop mode (CPU, Pallas TPU interpret mode)."""
 
 import jax
 import jax.numpy as jnp
@@ -67,3 +67,41 @@ def test_chained_matches_whole_loop(tokens, active):
     np.testing.assert_array_equal(
         np.asarray(chained.astype(jnp.float32)), np.asarray(whole.astype(jnp.float32))
     )
+
+
+@pytest.mark.parametrize(
+    ("tokens", "written", "read"), [(128, 4, 4), (256, 8, 3), (192, 1, 1), (128, 5, 0)]
+)
+def test_read_inverses_match_computed(tokens, written, read):
+    """A call that reads the inverse RMS another call wrote over the same
+    blocks (at least as many active) gives the same bits as computing it."""
+    rng = np.random.default_rng(tokens + written + read)
+    blocks = jnp.asarray(rng.standard_normal((8, tokens, HIDDEN)) * 3, jnp.bfloat16)
+
+    def operands(seed, active):
+        rows = np.random.default_rng(seed)
+        prefix = jnp.asarray(rows.standard_normal((tokens, HIDDEN)), jnp.bfloat16)
+        folded = jnp.asarray(rows.standard_normal((1, HIDDEN)) * 0.1, jnp.float32)
+        norm = jnp.asarray(rows.standard_normal((1, HIDDEN)), jnp.bfloat16)
+        return prefix, blocks, folded, norm, jnp.asarray([active], jnp.int32)
+
+    def build(inverses=None):
+        return k.make_mixture_norm_tiled(
+            seq_len=tokens, tile=TILE, interpret=True, inverses=inverses
+        )
+
+    first = operands(1, written)
+    out, inverses = build("write")(*first)
+    into, again = build("write")(*first, jnp.zeros_like(first[0]))
+    np.testing.assert_array_equal(
+        np.asarray(into).view(np.uint16), np.asarray(out).view(np.uint16)
+    )
+    np.testing.assert_array_equal(np.asarray(again), np.asarray(inverses))
+    later = operands(2, read)
+    for got, want in (
+        (out, build()(*first)),
+        (build("read")(*later, inverses), build()(*later)),
+    ):
+        np.testing.assert_array_equal(
+            np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16)
+        )
