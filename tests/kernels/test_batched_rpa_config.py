@@ -307,6 +307,50 @@ def test_dcp_pass_tiles(scope):
         assert full_prefill.bkv_sz == 256
 
 
+@pytest.mark.parametrize("tokens,bq_sz", [(64, 64), (100, 104), (128, 128), (512, 512)])
+def test_dcp_cache_prefill_tile_capped_at_call_tokens(tokens, bq_sz):
+    """The cache pass's prefill tile holds at most the call's tokens (rounded to
+    sublanes); its KV tile and batch stay those of a large call."""
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=16, num_kv_heads=1, head_dim=256, mask_value=-1e9
+    )
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=16,
+        page_size=128,
+        total_q_tokens=tokens,
+        num_page_indices=16 * 260,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.float8_e4m3fn,
+        dtype_out=jnp.bfloat16,
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        decode_query_size=4,
+        cp_group_size=8,
+        attention_scope=configs.AttentionScope.CACHE_ONLY,
+        return_lse=True,
+    )
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x", mxu_column_size=256),
+    ):
+        decode, prefill = wrapper.calculate_block_sizes(
+            model_cfg, serve_cfg, 64 * 1024 * 1024, decode_query_size=4
+        )
+    assert decode == configs.BlockSizes(bq_sz=4, bq_c_sz=4, bkv_sz=3072, batch_size=8)
+    assert (prefill.bq_sz, prefill.bkv_sz, prefill.batch_size) == (bq_sz, 512, 1)
+    assert prefill.bq_c_sz <= prefill.bq_sz
+
+    # Without the V mask a CACHE_ONLY call stitches, whose path depends on bq_sz.
+    unmasked = dataclasses.replace(serve_cfg, mask_invalid_v=False)
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x", mxu_column_size=256),
+    ):
+        _, unmasked_prefill = wrapper.calculate_block_sizes(
+            model_cfg, unmasked, 64 * 1024 * 1024, decode_query_size=4
+        )
+    assert unmasked_prefill.bq_sz == 512
+
+
 @pytest.mark.parametrize("scope", list(configs.AttentionScope))
 def test_only_cache_only_scope_skips_new_kv(scope):
     """CACHE_ONLY calls get no new tokens (the wrapper passes zero per

@@ -530,6 +530,23 @@ def calculate_block_sizes(
         single = find_best_block_sizes(1, max_bkv_sz=prefill_max_bkv_sz)
         if single.bkv_sz > prefill_block_sizes.bkv_sz:
             prefill_block_sizes = single
+    # A CACHE_ONLY prefill tile holds a whole sequence's query when it is at
+    # least the call's token count; rows past it are padding the unrolled
+    # chunks still compile code for. Capping it keeps one q block per sequence
+    # and the same KV tiles, so the arithmetic is unchanged. bq_c_sz need not
+    # divide the cap: rpa_body clamps the last chunk. Without the V mask the
+    # stitch would switch path at bq_sz <= num_lanes, so that case keeps its tile.
+    if (
+        serve_cfgs.attention_scope == configs.AttentionScope.CACHE_ONLY
+        and serve_cfgs.mask_invalid_v
+    ):
+        max_bq_sz = utils.align_to(serve_cfgs.total_q_tokens, num_sublanes)
+        if prefill_block_sizes.bq_sz > max_bq_sz:
+            prefill_block_sizes = dataclasses.replace(
+                prefill_block_sizes,
+                bq_sz=max_bq_sz,
+                bq_c_sz=min(prefill_block_sizes.bq_c_sz, max_bq_sz),
+            )
 
     return decode_block_sizes, prefill_block_sizes
 
