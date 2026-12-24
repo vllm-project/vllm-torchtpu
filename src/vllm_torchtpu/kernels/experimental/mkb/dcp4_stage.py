@@ -111,9 +111,9 @@ def _merge_body(num_tokens: int):
     (zeros; their picks are never read) for `num_tokens` rows. Always the
     transposed body (`msa_dcp._merge_ranks_t`) on whole 128-row tiles: the
     lane-reduction body (`msa_dcp._merge_kernel`, which
-    `merge_head_candidates` takes below 128 rows and at 192) compiles to ~7.4k-9.2k bundles at 16-192 rows against
-    1.3k / 1.9k for the transposed one at 128 / 256 rows (tpu7x), and both
-    pick the same blocks."""
+    `merge_head_candidates` takes below 128 rows and at 192) compiles to
+    ~7.4k-9.2k bundles at 16-192 rows against 1.3k / 1.9k for the transposed
+    one at 128 / 256 rows (tpu7x), and both pick the same blocks."""
     rows = -(-num_tokens // msa_dcp._TRANSPOSED_ROWS) * msa_dcp._TRANSPOSED_ROWS
     block_t = min(msa_dcp._MERGE_BLOCK_TOKENS, rows)
     padded = -(-rows // block_t) * block_t
@@ -157,7 +157,7 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
         ins_, (had_ref, merged_ref), refs = refs[:8], refs[8:10], refs[10:]
         (out_ref, lse_ref), refs = refs[:2], refs[2:]
         common, refs = refs[:12], refs[12:]
-        xchg, scratch = refs[:6], refs[6:]
+        xchg, scratch = refs[:4], refs[4:]
         refs = (*ins_, out_ref, lse_ref, *common, *scratch)
     else:
         xchg = had_ref = merged_ref = None
@@ -320,7 +320,7 @@ def _exchange_steps(step, me, out_ref, lse_ref, xchg, *, axis, dcp, num_kv,
     partial of every rank's heads (``[Hl, tps * Bq, D]``) and its LSE block go
     to that rank's slot ``[me]`` (remote DMAs under the next steps), so only
     the last step's copies are exposed."""
-    parts_recv, lse_recv, _, _, xsend, xrecv = xchg
+    parts_recv, lse_recv, xsend, xrecv = xchg
     attn = parts.attn
     group = out_ref.shape[0] // num_kv  # Hg
     per_group = group // num_heads  # ranks per head group
@@ -381,29 +381,41 @@ def _exchange_steps(step, me, out_ref, lse_ref, xchg, *, axis, dcp, num_kv,
 
 def _merge(me, xchg, had_ref, merged_ref, *, dcp, num_kv, num_heads, parts,
            num_tokens):
-    """`msa_dcp_heads._merge_partials_a2a` after its all-to-all: every rank's
-    LSE of this rank's heads token-major, then `msa_dcp.merge_partials`'
-    body (f32 weights and sum, unrotate) into ``[T, Hl * D]``."""
-    parts_recv, lse_recv, lse_h, lse_t, _, _ = xchg
+    """`msa_dcp_heads._merge_partials_a2a` after its all-to-all: the f32
+    weights and sum and the unrotate of `msa_dcp._merge_partials_kernel`
+    (its `_lse_weights` and `_store_merged`) into ``[T, Hl * D]``. The LSEs
+    stay in the layout the attention wrote them: each rank's block of this
+    rank's heads, ``[tiles, Hl * Bq]``, transposed once to ``[Hl * Bq,
+    tiles]``, so the weights of head ``h`` in tile ``t`` are rows ``h * Bq``
+    onward of lane ``t``: no per-tile, per-head relayout to token-major."""
+    parts_recv, lse_recv, _, _ = xchg
     block_q = parts.block_q
     tiles = num_tokens // block_q
     group = lse_recv.shape[-1] // block_q  # Hg
     per_group = group // num_heads
     slot = jax.lax.rem(me, per_group)  # this rank's head block in its group
-    lse_h[...] = jnp.zeros(lse_h.shape, jnp.float32)
-    for t in range(tiles):
-        blk = lse_recv[:dcp, t, 0, :]  # [dcp, Hg * Bq]
-        for h in range(num_heads):
-            val = None
-            for jj in range(per_group):
-                c = (jj * num_heads + h) * block_q
-                v = blk[:, c : c + block_q]
-                val = v if val is None else jnp.where(slot == jj, v, val)
-            lse_h[:, h, t * block_q : (t + 1) * block_q] = val
+    width = num_heads * block_q
+    lse = []
     for r in range(dcp):
-        lse_t[r] = lse_h[r].T[:num_tokens]
-    msa_dcp._merge_partials_kernel(
-        lse_t, parts_recv.at[pl.ds(0, dcp)], had_ref, merged_ref, rotated=True
+        blk = lse_recv[r, :, 0, :]  # [tiles, Hg * Bq]
+        mine = None
+        for jj in range(per_group):
+            v = blk[:, jj * width : (jj + 1) * width]
+            mine = v if mine is None else jnp.where(slot == jj, v, mine)
+        lse.append(mine.T)  # [Hl * Bq, tiles]
+    weight = msa_dcp._lse_weights(jnp.stack(lse))
+    head_dim = parts_recv.shape[-1]
+
+    def weight_of(r, h):
+        rows = weight[r, h * block_q : (h + 1) * block_q]  # [Bq, tiles]
+        return jnp.concatenate(
+            [jnp.broadcast_to(rows[:, t : t + 1], (block_q, head_dim))
+             for t in range(tiles)],
+            axis=0,
+        )
+
+    msa_dcp._store_merged(
+        weight_of, parts_recv.at[pl.ds(0, dcp)], had_ref, merged_ref
     )
 
 
@@ -539,13 +551,10 @@ def _call(
     group = group_heads // num_kv  # Hg
     if merge and group % num_heads:
         raise ValueError(f"{group} heads per KV head, {num_heads} per rank")
-    padded = -(-num_tokens // 128) * 128
     xchg = [
         # Slot ``dcp``: the interpreter's junk slot (`_exchange_steps`).
         pltpu.VMEM((dcp + interpret, num_heads, num_tokens, head_dim), q.dtype),
         pltpu.VMEM((dcp + interpret, tiles, 1, group * parts.block_q), jnp.float32),
-        pltpu.VMEM((dcp, num_heads, padded), jnp.float32),
-        pltpu.VMEM((dcp, num_tokens, num_heads), jnp.float32),
         pltpu.SemaphoreType.DMA((2,)),
         pltpu.SemaphoreType.DMA((2,)),
     ] if merge else []

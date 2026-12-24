@@ -3232,29 +3232,43 @@ def _merge_partials_kernel(lse_ref, parts_ref, *rest, rotated):
     """One token block of `merge_partials`: ``lse_ref [dcp, Bt, Hl]``,
     ``parts_ref [dcp, Hl, Bt, D]``, (``hadamard [D, D]``), ``o_ref [Bt,
     Hl * D]``."""
-    o_ref = rest[-1]
-    dcp, num_heads, _, head_dim = parts_ref.shape
-    lse = lse_ref[...]
-    # torch.logsumexp over the ranks; a token no rank attended (every lse
-    # -inf) gets NaN weights, which the where below turns into zeros.
+    weight = _lse_weights(lse_ref[...])
+    _store_merged(
+        lambda r, h: jnp.broadcast_to(weight[r, :, h : h + 1], parts_ref.shape[2:]),
+        parts_ref, rest[0] if rotated else None, rest[-1],
+    )
+
+
+def _lse_weights(lse):
+    """Every rank's merge weight from its LSEs ``[dcp, ...]`` (f32, any
+    layout): torch.logsumexp over the ranks; a token no rank attended (every
+    lse -inf) gets NaN weights, which the last select turns into zeros."""
     peak = jnp.max(lse, axis=0)
     peak = jnp.where(jnp.isinf(peak), 0.0, peak)
     total = peak + jnp.log(jnp.sum(jnp.exp(lse - peak[None]), axis=0))
     weight = jnp.exp(lse - total[None])
-    weight = jnp.where(weight > 0, weight, 0.0)  # NaN (no rank attended) -> 0
+    return jnp.where(weight > 0, weight, 0.0)  # NaN (no rank attended) -> 0
+
+
+def _store_merged(weight_of, parts_ref, hadamard_ref, o_ref):
+    """``o_ref [Bt, Hl * D]`` = the weighted sum over the ranks of ``parts_ref
+    [dcp, Hl, Bt, D]``, head by head, with ``weight_of(r, h)`` (f32 ``[Bt,
+    D]``), unrotated by ``hadamard_ref`` (``x @ H / D``) unless None."""
+    dcp, num_heads, _, head_dim = parts_ref.shape
     for h in range(num_heads):
         merged = None
         for r in range(dcp):
-            w = jnp.broadcast_to(weight[r, :, h : h + 1], parts_ref.shape[2:])
             # A plain product: a rank that attended nothing for a token has
             # a zero partial (`msa_sparse_attention_lse`), never NaN, so no
             # select guards it (a compare and a select per element, ~20% of
             # the kernel's bundles).
-            term = parts_ref[r, h].astype(jnp.float32) * w
+            term = parts_ref[r, h].astype(jnp.float32) * weight_of(r, h)
             merged = term if merged is None else merged + term
         merged = merged.astype(o_ref.dtype)
-        if rotated:
-            merged = jnp.dot(merged, rest[0][...], preferred_element_type=jnp.float32)
+        if hadamard_ref is not None:
+            merged = jnp.dot(
+                merged, hadamard_ref[...], preferred_element_type=jnp.float32
+            )
             merged = (merged * (1.0 / head_dim)).astype(o_ref.dtype)
         o_ref[:, h * head_dim : (h + 1) * head_dim] = merged
 
