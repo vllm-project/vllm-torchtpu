@@ -946,6 +946,76 @@ class TestPooledPrefillCheckpoint:
         )
         np.testing.assert_array_equal(np.asarray(out_resumed), np.asarray(out_split))
 
+    @pytest.mark.parametrize(
+        "prefix, length, offset",
+        [
+            # On the 64-row tile grid of the chunk.
+            (64, 256, 128),
+            # Chunked prefill at a 208-token block: the second chunk of a
+            # 2507-token prompt, and the last chunk of a 6007-token one.
+            # Both checkpoint rows are off the tile grid.
+            (1872, 635, 624),
+            (5616, 391, 208),
+        ],
+    )
+    def test_resumed_chunk_checkpoint_matches_two_call_split(
+        self, prefix, length, offset
+    ):
+        """A chunk that resumes from a previous chunk's state exports the
+        state after its first `offset` rows, byte for byte, as a resume over
+        only those rows would. A later prefix-cache hit resumes from it."""
+        state_block, ckpt_block = 2, 5
+        keys = iter(jax.random.split(jax.random.key(61), 2))
+        ssm0 = jax.random.normal(next(keys), (1, N_V, D_K, D_V))
+        conv0 = jax.random.normal(next(keys), (1, KERNEL_SIZE - 1, DIM))
+        garbage = _garbage_pool(62, self.NUM_MGR)
+        pool = _write_states(garbage, ssm0, conv0, jnp.array([state_block]))
+        inputs = _rand_inputs(63, length)
+        resumed = dict(
+            qsl=[0, length],
+            seq_lens=[prefix + length],
+            state_indices=[state_block],
+            distribution=[0, 1, 1],
+        )
+
+        pool_ckpt, out_ckpt = self._run(
+            pool, inputs, **resumed, ckpt=([offset], [ckpt_block])
+        )
+        pool_plain, out_plain = self._run(pool, inputs, **resumed)
+        # Reference: the same initial state, resumed in the checkpoint block
+        # over only the first `offset` rows.
+        pool_split, _ = self._run(
+            _write_states(pool, ssm0, conv0, jnp.array([ckpt_block])),
+            _rows(inputs, 0, offset),
+            qsl=[0, offset],
+            seq_lens=[prefix + offset],
+            state_indices=[ckpt_block],
+            distribution=[0, 1, 1],
+        )
+
+        ckpt_idx = jnp.array([ckpt_block])
+        ckpt_ssm, ckpt_conv = _read_states(pool_ckpt, ckpt_idx)
+        split_ssm, split_conv = _read_states(pool_split, ckpt_idx)
+        np.testing.assert_array_equal(np.asarray(ckpt_conv), np.asarray(split_conv))
+        np.testing.assert_array_equal(np.asarray(ckpt_ssm), np.asarray(split_ssm))
+        # The checkpoint is neither the initial nor the final state, so the
+        # comparison above cannot pass by reading the wrong block.
+        final_ssm, _ = _read_states(pool_ckpt, jnp.array([state_block]))
+        for other in (ssm0, final_ssm):
+            assert not np.allclose(np.asarray(ckpt_ssm), np.asarray(other), atol=1e-2)
+
+        tol = dict(rtol=1e-2, atol=1e-2)
+        np.testing.assert_allclose(np.asarray(out_ckpt), np.asarray(out_plain), **tol)
+        plain_ssm, _ = _read_states(pool_plain, jnp.array([state_block]))
+        np.testing.assert_allclose(np.asarray(final_ssm), np.asarray(plain_ssm), **tol)
+        for mgr in range(self.NUM_MGR):
+            if mgr not in (state_block, ckpt_block):
+                np.testing.assert_array_equal(
+                    _mgr_bytes(pool_ckpt, mgr),
+                    _mgr_bytes(pool_plain, mgr),
+                    f"block {mgr}",
+                )
+
     def test_mixed_batch_writes_only_requested_blocks(self):
         """Verifies checkpoint export in a mixed batch where a continuation's
         pipelined state copy-in overlaps the previous row's final-state copy-out."""
