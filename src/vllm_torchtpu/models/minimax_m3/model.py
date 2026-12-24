@@ -99,6 +99,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.tp_size = get_tensor_model_parallel_world_size()
         if self.tp_size > 1 and envs.TPU_MINIMAX_M3_SP_FUSED_NORM:
             self._add_norm_quant = get_add_norm_quant_op(config.rms_norm_eps)
+            if self.is_moe_layer and envs.TPU_MINIMAX_M3_SP_FFN_WORDS:
+                self._add_norm_quant_words = get_add_norm_quant_op(
+                    config.rms_norm_eps, words=True
+                )
         self._decode_add_norm = None
         if envs.TPU_MINIMAX_M3_DECODE_ADD_NORM:
             decode_add_norm.validate_spec()
@@ -358,8 +362,19 @@ class MiniMaxM3DecoderLayer(nn.Module):
         q, scale = _quantize_rows(norm(shard))
         return shard, q, scale
 
+    def _ffn_words(self, shard: torch.Tensor, update: torch.Tensor | None) -> bool:
+        """Whether this SP MoE step gathers the FFN input's e4m3 rows as int32
+        words (`MiniMaxM3MoE.gathers_words`): the fused norm writes them, so
+        it needs that kernel and an update pending."""
+        return bool(
+            update is not None
+            and envs.TPU_MINIMAX_M3_SP_FUSED_NORM
+            and _fits_sp_norm(shard)
+            and self.block_sparse_moe.gathers_words(shard.shape[0] * self.tp_size)
+        )
+
     def _norm_gather_route(
-        self, shard: torch.Tensor, update: torch.Tensor | None
+        self, shard: torch.Tensor, update: torch.Tensor | None, words: bool = False
     ) -> tuple[
         torch.Tensor,
         tuple[torch.Tensor, torch.Tensor],
@@ -370,10 +385,22 @@ class MiniMaxM3DecoderLayer(nn.Module):
         its own rows before they leave and the routing is all-gathered beside
         them, so the router runs while the rows' gather is in flight. The
         routing comes as the call that finishes it (`MiniMaxM3MoE.route_rows`):
-        only the order the trace reads parameters in depends on when it runs."""
+        only the order the trace reads parameters in depends on when it runs.
+        ``words`` (`MiniMaxM3MoE.gathers_words`; the fused norm with an update
+        pending): the rows are gathered as the norm kernel's int32 words
+        [T / 4, H], the same bytes; the routing still reads this rank's e4m3
+        rows."""
         moe = self.block_sparse_moe
-        shard, q, scale = self._norm_quant(self.post_attention_layernorm, shard, update)
-        gathered = _gather_rows_e4m3(q, scale)
+        if words:
+            weight = norm_hoist.gemma_weight(self.post_attention_layernorm)
+            shard, q, scale, q_words = self._add_norm_quant_words(shard, update, weight)
+            scales = _gather_row_scales(scale)
+            gathered = (tensor_model_parallel_all_gather(q_words, 0), scales)
+        else:
+            shard, q, scale = self._norm_quant(
+                self.post_attention_layernorm, shard, update
+            )
+            gathered = _gather_rows_e4m3(q, scale)
         tokens = shard.shape[0] * self.tp_size
         decide = moe.route_rows((q, scale))
 
@@ -456,9 +483,13 @@ class MiniMaxM3DecoderLayer(nn.Module):
             and envs.TPU_MINIMAX_M3_SP_E4M3_QKV
             and ffn.local_route_applies(shard.shape[0] * tp)
         ):
-            shard, gathered, routing = self._norm_gather_route(shard, update)
-            rows = gathered[0]
-            armed = ffn.combine_rs_armed(*rows.shape, get_tp_group().ranks)
+            shard, gathered, routing = self._norm_gather_route(
+                shard, update, self._ffn_words(shard, update)
+            )
+            rows, scales = gathered
+            armed = ffn.combine_rs_armed(
+                scales.shape[0], rows.shape[1], get_tp_group().ranks
+            )
             if armed is not None:  # combine and reduce-scatter as one kernel
                 return shard, ffn(gathered, routing=routing, reduce_scatter=armed)
             return shard, _reduce_scatter_rows(ffn(gathered, routing=routing))

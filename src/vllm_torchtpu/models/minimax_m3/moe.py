@@ -32,6 +32,7 @@ from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.kernels.megablox import tc_combine
 from vllm_torchtpu.layers.adapter import moe_permute
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.minimax_m3.kernels import e4m3_words_matmul
 
 logger = init_logger(__name__)
 
@@ -44,7 +45,8 @@ ROUTER_BF16 = "_router_w_bf16"
 # The checkpoint config may omit swiglu_beta; SwiGLU-OAI's up-bias is 1.
 _DEFAULT_SWIGLU_BETA = 1.0
 
-# An SP step's gathered rows: bf16, or e4m3 with per-row f32 scales.
+# An SP step's gathered rows: bf16, or e4m3 with per-row f32 scales [T, 1]. The
+# e4m3 rows may come as int32 words [T / 4, H] (`MiniMaxM3MoE.gathers_words`).
 Rows = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 # (weights, logical expert ids, padded rows' weights already zero)
 Routing = tuple[torch.Tensor, torch.Tensor, bool]
@@ -115,7 +117,12 @@ class MiniMaxM3MLP(nn.Module):
     def activation(self, x: Rows | list[Rows]) -> torch.Tensor:
         """``act_fn(gate_up_proj(x))``: the down projection's input."""
         x = cat_rows(x)
-        if isinstance(x, tuple):
+        if isinstance(x, tuple) and x[0].dtype == torch.int32:
+            # e4m3 row words (`MiniMaxM3MoE.gathers_words`).
+            gate_up = self.gate_up_proj.quant_method.apply_e4m3_words(
+                self.gate_up_proj, *x
+            )
+        elif isinstance(x, tuple):
             e4m3_apply = getattr(self.gate_up_proj.quant_method, "apply_e4m3_rows", None)
             if e4m3_apply is None:
                 gate_up, _ = self.gate_up_proj((x[0].float() * x[1]).to(torch.bfloat16))
@@ -215,7 +222,9 @@ class MiniMaxM3MoE(nn.Module):
         if routing is not None:
             q8, row_scale = hidden_states
             return self._forward_shared_in_combine(
-                _dequant(hidden_states),
+                # Row words (`gathers_words`) have no bf16 form; with the
+                # routing made, the experts read only the rows.
+                q8 if q8.dtype == torch.int32 else _dequant(hidden_states),
                 None,
                 (q8, row_scale) if envs.TPU_MINIMAX_M3_SP_E4M3_SHARED else None,
                 (q8, row_scale) if envs.TPU_MOE_SP_E4M3_LHS else None,
@@ -271,6 +280,27 @@ class MiniMaxM3MoE(nn.Module):
             envs.TPU_MINIMAX_M3_SP_LOCAL_ROUTE
             and self._shared_in_combine(num_tokens)
             and hasattr(qm, "route_select")
+        )
+
+    def gathers_words(self, num_tokens: int) -> bool:
+        """Whether a step of ``num_tokens`` that takes `route_rows` gathers its
+        e4m3 rows as int32 words [T / 4, H] (TPU_MINIMAX_M3_SP_FFN_WORDS): the
+        routed experts' SparseCore permute reads them without the relayout an
+        8-bit array takes there, and the shared expert's gate_up reads them
+        by `apply_e4m3_words`. Both must take the rows as e4m3 (the step has
+        no bf16 form of them). Reads no tensor: a trace's graph inputs follow
+        first use."""
+        gate_up = self.shared_experts.gate_up_proj
+        return bool(
+            envs.TPU_MINIMAX_M3_SP_FFN_WORDS
+            and envs.TPU_MINIMAX_M3_SP_E4M3_SHARED
+            and envs.TPU_MOE_SP_E4M3_LHS
+            and self.local_route_applies(num_tokens)
+            and hasattr(gate_up.quant_method, "apply_e4m3_words")
+            and gate_up.weight.dtype == torch.float8_e4m3fn
+            and e4m3_words_matmul.supported(
+                num_tokens, gate_up.input_size, gate_up.output_size_per_partition
+            )
         )
 
     def route_rows(self, rows: Rows) -> Callable[[], Routing]:

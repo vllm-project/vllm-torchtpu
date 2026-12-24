@@ -835,7 +835,9 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
 
         ``rows``: ``x``'s e4m3 rows and per-row f32 scales (an SP step's e4m3
         all-gather, TPU_MOE_SP_E4M3_LHS); the routed experts then take them
-        instead of ``x`` (routing still reads ``x``).
+        instead of ``x`` (routing still reads ``x``). The rows may come as
+        int32 words (TPU_MINIMAX_M3_SP_FFN_WORDS, with ``routing``: ``x``
+        is then unread).
 
         ``routing``: `route_select`'s decision for x's rows, made elsewhere
         (TPU_MINIMAX_M3_SP_LOCAL_ROUTE); ``router_logits`` is then None.
@@ -860,6 +862,11 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             native_experts=native,
             stacked=mkb_row is not None,
         ):
+            if rows[0].dtype == torch.int32:
+                # Row words (TPU_MINIMAX_M3_SP_FFN_WORDS) have no bf16 x.
+                raise RuntimeError(
+                    "TPU_MINIMAX_M3_SP_FFN_WORDS: the e4m3-rows MoE op was not prebuilt"
+                )
             logger.warning_once(
                 "TPU_MOE_SP_E4M3_LHS: the e4m3-rows MoE op was not prebuilt; "
                 "the routed experts take the bf16 rows"

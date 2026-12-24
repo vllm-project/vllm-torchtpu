@@ -207,3 +207,62 @@ def test_e4m3_lhs_applies_gate():
     assert not ok(
         sds((8192, HID), F8), w1.astype(jnp.bfloat16), w2, None, None, **common
     )
+
+
+def _words(x8):
+    """The int32 words [T / 4, H] of e4m3 rows (row 4i + j in byte j of word
+    row i: `sp_norm.add_norm_quant`'s ``words``)."""
+    u8 = jax.lax.bitcast_convert_type(x8, jnp.uint8)
+    return jax.lax.bitcast_convert_type(
+        u8.reshape(x8.shape[0] // 4, 4, x8.shape[1]).swapaxes(1, 2), jnp.int32
+    )
+
+
+def test_fused_moe_func_row_words_match_e4m3(monkeypatch):
+    """TPU_MINIMAX_M3_SP_FFN_WORDS: int32 row words take the same path and give
+    the e4m3 rows' result bit for bit (the permute reads them with
+    ``rows_dtype``); a step off the SparseCore e4m3 permute raises."""
+    from vllm_torchtpu.kernels.sparse_core import ragged_gather_v2 as rg
+
+    seen = []
+    _install_fakes(monkeypatch, seen)
+    dtypes = []
+
+    def gather(hs, idx, off, cnt, rows_dtype=None):
+        dtypes.append((hs.dtype, rows_dtype))
+        return rg.ragged_gather_v2(hs, idx, off, cnt, rows_dtype=rows_dtype)
+
+    monkeypatch.setattr(fused_moe_gmm, "ragged_gather_v2", gather)
+    x8, rs = _rows(jax.random.key(6))
+    ids, w = _routing(jax.random.key(7))
+    w1, w2, s1, s2 = _weights(jax.random.key(8))
+    kw = dict(
+        topk=TOPK,
+        activation="silu",
+        use_ep=True,
+        use_sparse_core=True,
+        onehot_moe_permute_threshold=0,
+    )
+    es = jnp.zeros((), jnp.int32)
+    f = fused_moe_func.__wrapped__
+    want = f(x8, w1, w2, s1, s2, None, None, w, ids, es, hidden_row_scale=rs, **kw)
+    got = f(
+        _words(x8), w1, w2, s1, s2, None, None, w, ids, es, hidden_row_scale=rs, **kw
+    )
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    assert (jnp.int32, jnp.float8_e4m3fn) in dtypes
+    with pytest.raises(ValueError, match="TPU_MINIMAX_M3_SP_FFN_WORDS"):
+        f(
+            _words(x8),
+            w1,
+            w2,
+            s1,
+            s2,
+            None,
+            None,
+            w,
+            ids,
+            es,
+            hidden_row_scale=rs,
+            **{**kw, "onehot_moe_permute_threshold": T * TOPK},
+        )

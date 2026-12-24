@@ -365,6 +365,12 @@ def fused_moe_gmm(
 _fused_moe_shared_kernel_cache: dict[tuple, Callable] = {}
 
 
+def _num_rows(hidden_states: torch.Tensor) -> int:
+    """Token rows of e4m3 hidden rows, which may come as int32 words
+    [T / 4, H] (TPU_MINIMAX_M3_SP_FFN_WORDS, fused_moe_func)."""
+    return hidden_states.shape[0] * (4 if hidden_states.dtype == torch.int32 else 1)
+
+
 def _get_fused_moe_shared_custom_op(
     *,
     topk: int,
@@ -425,7 +431,9 @@ def _get_fused_moe_shared_custom_op(
         return torch.empty_like(hidden_states)
 
     def _fake_e4m3(hidden_q8, *args, **kwargs):
-        return hidden_q8.new_empty(hidden_q8.shape, dtype=torch.bfloat16)
+        return hidden_q8.new_empty(
+            (_num_rows(hidden_q8), hidden_q8.shape[1]), dtype=torch.bfloat16
+        )
 
     op.register_fake(_fake_e4m3 if e4m3_rows else _fake)
     _fused_moe_shared_kernel_cache[cache_key] = op
@@ -1087,7 +1095,8 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
             rs_rank=a["rank"],
             **kw,
         )
-        rows = a["hidden_states"].shape[0]
+        scale = a.get("hidden_row_scale")
+        rows = a["hidden_states"].shape[0] if scale is None else scale.shape[0]
         if out.shape != (rows // n, a["hidden_states"].shape[1]):
             raise ValueError(
                 f"fused combine reduce-scatter gave {out.shape} for {rows} rows"
@@ -1129,7 +1138,7 @@ def prebuild_fused_moe_shared_rs_kernel(armed, *, parts: int, **statics) -> None
     )
     op.register_fake(
         lambda x, *args: x.new_empty(
-            (x.shape[0] // n, x.shape[1]), dtype=torch.bfloat16
+            (_num_rows(x) // n, x.shape[1]), dtype=torch.bfloat16
         )
     )
     _fused_moe_shared_rs_cache[cache_key] = op
@@ -1163,8 +1172,9 @@ def fused_moe_gmm_shared(
     weights, so the routed output enters the sum unscaled). ``tp_dense``: the
     layer's TP-dense decode copy (packed weights, scales), passed through
     unread (`_fused_moe_shared_tp_dense_func`). ``hidden_row_scale`` (f32
-    [T, 1], TPU_MOE_SP_E4M3_LHS): ``hidden_states`` is e4m3 rows with these
-    per-row scales (the op prebuilt with ``e4m3_rows=True``); bf16 out.
+    [T, 1], TPU_MOE_SP_E4M3_LHS): ``hidden_states`` is e4m3 rows (or their
+    int32 words [T / 4, H], TPU_MINIMAX_M3_SP_FFN_WORDS) with these per-row
+    scales (the op prebuilt with ``e4m3_rows=True``); bf16 out.
     ``reduce_scatter``: the armed qar_reduce_scatter record
     (`pallas_all_reduce.qrs_armed_for`) of an EP step; the result is then
     this rank's reduce-scattered rows of the sum over ranks, from one fused

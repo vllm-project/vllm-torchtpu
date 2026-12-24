@@ -64,7 +64,7 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
 from vllm_torchtpu.layers.core.quant_methods import get_tpu_quant_method
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3 import local_index_q, norm_hoist, sp_o_proj
-from vllm_torchtpu.models.minimax_m3.kernels import e4m3_dot
+from vllm_torchtpu.models.minimax_m3.kernels import e4m3_dot, e4m3_words_matmul
 from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
@@ -380,6 +380,24 @@ _e4m3_matmul = pallas.jax_op("pallas::minimax_m3_e4m3_rows_matmul", _e4m3_rows_m
 _e4m3_matmul.register_fake(
     lambda q, row_scale, w, w_scale: q.new_empty(
         (q.shape[0], w.shape[1]), dtype=torch.bfloat16
+    )
+)
+
+
+def _e4m3_words_rows_matmul(
+    words: jax.Array, row_scale: jax.Array, w: jax.Array, w_scale: jax.Array
+) -> jax.Array:
+    """`_e4m3_rows_matmul` of the e4m3 rows that int32 ``words [T / 4, K]``
+    hold (TPU_MINIMAX_M3_SP_FFN_WORDS): the same product, read from the words."""
+    return e4m3_words_matmul.words_rows_matmul(words, row_scale, w, w_scale)
+
+
+_e4m3_words_matmul = pallas.jax_op(
+    "pallas::minimax_m3_e4m3_words_matmul", _e4m3_words_rows_matmul
+)
+_e4m3_words_matmul.register_fake(
+    lambda words, row_scale, w, w_scale: row_scale.new_empty(
+        (row_scale.shape[0], w.shape[1]), dtype=torch.bfloat16
     )
 )
 
@@ -716,6 +734,19 @@ class MiniMaxM3Mxfp8LinearMethod(LinearMethodBase):
             return self.apply(layer, (q.float() * row_scale).to(torch.bfloat16))
         w8 = sp_o_proj.local_weight(layer)
         return _e4m3_matmul(q, row_scale, w8, layer.weight_scale)
+
+    def apply_e4m3_words(
+        self, layer: torch.nn.Module, words: torch.Tensor, row_scale: torch.Tensor
+    ) -> torch.Tensor:
+        """`apply_e4m3_rows` of the e4m3 rows that int32 ``words [T / 4, K]``
+        hold (TPU_MINIMAX_M3_SP_FFN_WORDS): the same bits, operands read in
+        the same order."""
+        if layer.weight.dtype != torch.float8_e4m3fn:
+            raise ValueError(
+                f"e4m3 row words need an e4m3 weight, got {layer.weight.dtype}"
+            )
+        w8 = sp_o_proj.local_weight(layer)
+        return _e4m3_words_matmul(words, row_scale, w8, layer.weight_scale)
 
 
 class MiniMaxM3Nvfp4MoEMethod(VllmNvfp4MoEMethod):

@@ -534,8 +534,13 @@ def prepare_routed_gmm_inputs(
     with_valid_count: bool = False,
     defer_bounded_permute: bool = False,
     hidden_row_scale: jax.Array | None = None,
+    rows_dtype: jnp.dtype | None = None,
 ) -> tuple[jax.Array, ...]:
     """Prepare the local-only routing layout using already-local expert ids.
+
+    ``rows_dtype`` (with `hidden_row_scale`): `hidden_states_local` are int32
+    words holding the e4m3 rows (`ragged_gather_v2`'s); only the SparseCore
+    ragged permute takes them.
 
     With `hidden_row_scale` (f32 ``[T, 1]``, TPU_MOE_SP_E4M3_LHS) the hidden
     states are e4m3 rows: they are gathered as they are and a last value holds
@@ -557,7 +562,7 @@ def prepare_routed_gmm_inputs(
     the mask filters out. Always running the masked branch keeps a single
     code path.
     """
-    num_tokens_local = hidden_states_local.shape[0]
+    num_tokens_local = topk_indices_local.shape[0]
     row_scale_sorted = None
     topk_indices_flat = topk_indices_local.flatten()
     topk_weights_flat = topk_weights_local.flatten()
@@ -703,6 +708,7 @@ def prepare_routed_gmm_inputs(
                 token_indices_sorted,
                 jnp.array([0], dtype=jnp.int32),
                 valid_count,
+                **({} if rows_dtype is None else {"rows_dtype": rows_dtype}),
             )
             if hidden_row_scale is not None:
                 # The row scales ride the same SparseCore gather, lane-broadcast
@@ -717,6 +723,8 @@ def prepare_routed_gmm_inputs(
                     valid_count,
                 )
     else:
+        if rows_dtype is not None:
+            raise ValueError("int32 row words need the SparseCore ragged permute")
         x = hidden_states_local[token_indices_sorted]
     out = (
         x,
@@ -1367,6 +1375,9 @@ def fused_moe_func(
     is e4m3 rows with these per-row scales. The SparseCore-gathered fp4
     expert path (`_e4m3_lhs_applies`) moves and contracts them as they are;
     every other path takes them dequantized to bf16. The result is bf16.
+    The e4m3 rows may come as int32 words [T / 4, H]
+    (TPU_MINIMAX_M3_SP_FFN_WORDS, `ragged_gather_v2`'s ``rows_dtype``),
+    which only that path takes: any other raises.
 
     ``tp_experts`` is the dual layout of EP weights (TPU_MOE_DUAL_LAYOUT_MAX_TOKENS,
     layers/adapter/dense_fp4_dual.py): this rank's TP slice of every routed
@@ -1432,12 +1443,26 @@ def fused_moe_func(
         w2_scale = jnp.expand_dims(w2_scale, 2)
 
     num_tokens, hidden_size = hidden_states.shape
+    rows_dtype = None
+    if hidden_states.dtype == jnp.int32:
+        if hidden_row_scale is None:
+            raise ValueError("int32 hidden states are e4m3 row words with scales")
+        rows_dtype = jnp.dtype(jnp.float8_e4m3fn)
+        num_tokens = hidden_row_scale.shape[0]
     if hidden_row_scale is not None and not _e4m3_lhs_applies(
-        hidden_states, w1v, w2v, w1_bias, w2_bias,
+        jax.ShapeDtypeStruct((num_tokens, hidden_size), rows_dtype)
+        if rows_dtype is not None
+        else hidden_states,
+        w1v, w2v, w1_bias, w2_bias,
         topk=topk, use_ep=use_ep, use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype, dual=tp_experts is not None,
     ):
+        if rows_dtype is not None:
+            raise ValueError(
+                "TPU_MINIMAX_M3_SP_FFN_WORDS: this step does not take the "
+                "SparseCore e4m3 permute, the only reader of row words"
+            )
         hidden_states = dequantize_rows_fp8(hidden_states, hidden_row_scale)
         hidden_row_scale = None
     # The hidden rows' logical dtype (bf16 for e4m3 rows).
@@ -1670,6 +1695,7 @@ def fused_moe_func(
         with_valid_count=_VALID_COUNT_FROM_SORT,
         defer_bounded_permute=fold is not None,
         **({} if hidden_row_scale is None else {"hidden_row_scale": hidden_row_scale}),
+        **({} if rows_dtype is None else {"rows_dtype": rows_dtype}),
     )
     x_row_scale = None
     if hidden_row_scale is not None:

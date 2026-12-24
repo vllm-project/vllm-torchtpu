@@ -132,6 +132,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS: int = 8192
     TPU_MINIMAX_M3_SP_LOCAL_ROUTE: bool = False
     TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS: int = 0
+    TPU_MINIMAX_M3_SP_FFN_WORDS: bool = False
     TPU_MOE_DENSE_FP4_MAX_TOKENS: int = 16
     TPU_MOE_DENSE_FP4_SPARSE_MAX_TOKENS: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
@@ -1416,6 +1417,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_MINIMAX_M3_SP_QRS: its ring and mesh on a tpu7x 2x2x1). 0 = off.
     "TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS", 0
+    ),
+    # SP MoE steps routed on the shards (TPU_MINIMAX_M3_SP_LOCAL_ROUTE) gather
+    # the FFN input's e4m3 rows as int32 words, four rows per word (the bytes
+    # of the e4m3 array's TensorCore tiles, written by the fused norm kernel):
+    # the routed experts' SparseCore permute reads 32-bit words without the
+    # relayout XLA puts in front of it for an 8-bit array, and the shared
+    # expert's gate_up reads the words in a Pallas kernel (same products and
+    # roundings as quant._e4m3_rows_matmul; same bits). Needs
+    # TPU_MINIMAX_M3_SP_FUSED_NORM, TPU_MINIMAX_M3_SP_E4M3_SHARED and
+    # TPU_MOE_SP_E4M3_LHS; other steps keep the e4m3 array.
+    "TPU_MINIMAX_M3_SP_FFN_WORDS": env_bool(
+        "TPU_MINIMAX_M3_SP_FFN_WORDS", default=False
     ),
     # "full" SP: instead of reduce-scattering o_proj's per-rank partial sums
     # (bf16 [T, hidden]), all-to-all the attention output (bf16 [T, heads/TP x
