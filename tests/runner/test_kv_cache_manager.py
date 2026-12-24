@@ -38,6 +38,7 @@ from vllm.config import (
 from vllm.model_executor.layers.attention import Attention, MLAAttention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
@@ -73,6 +74,7 @@ from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
 from vllm_torchtpu.runner.kv_cache_manager import (
     KVCacheManager,
+    _plan_loop_disjoint_regions,
     check_kv_caches_cover_block_ids,
     copy_kv_blocks,
     sparse_mla_page_size_bytes,
@@ -4222,3 +4224,287 @@ def test_initialize_kv_cache_defers_connector_registration(unified):
     runner._update_num_xla_graphs.assert_called_once_with(
         "register_kv_connector_caches"
     )
+
+
+def _make_sparse_mla_mock(
+    *,
+    sliding_window: int | None = None,
+    dcp_sharded: bool = True,
+    loop_source_layer_name: str | None = None,
+) -> MagicMock:
+    layer = MagicMock(spec=MLAAttention)
+    layer.num_kv_heads = 1
+    layer.head_size = 576
+    layer.use_sparse = True
+    layer.sliding_window = sliding_window
+    layer.dcp_sharded = dcp_sharded
+    layer.loop_source_layer_name = loop_source_layer_name
+    layer.kv_sharing_target_layer_name = None
+    return layer
+
+
+def _make_indexer_cache_mock(*, block_size: int) -> MagicMock:
+    idx = MagicMock(spec=DeepseekV32IndexerCache)
+    idx.loop_source_layer_name = None
+    idx.kv_sharing_target_layer_name = None
+    idx.get_kv_cache_spec.return_value = MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.uint8,
+        cache_dtype_str="fp8",
+    )
+    return idx
+
+
+def _build_glm54_loop_layers(
+    *,
+    prelude: int,
+    loop_layers: int,
+    coda: int,
+    indexer_slots: set[int],
+    has_mtp: bool,
+    dcp_size: int,
+    block_size: int,
+) -> tuple[dict[str, object], list[str], list[str]]:
+    """Build static_forward_context layers mirroring GLM-5.4 Route A."""
+    layers: dict[str, object] = {}
+    cycle0_names: list[str] = []
+    cycle1_swa_names: list[str] = []
+
+    total_slots = prelude + 2 * loop_layers + coda
+    cycle0_start = prelude
+    cycle1_start = prelude + loop_layers
+    coda_start = prelude + 2 * loop_layers
+
+    for slot in range(total_slots):
+        if slot in indexer_slots:
+            idx_name = f"model.layers.{slot}.self_attn.indexer.k_cache"
+            layers[idx_name] = _make_indexer_cache_mock(block_size=block_size)
+
+        mla_name = f"model.layers.{slot}.self_attn.mla_attn"
+        if cycle1_start <= slot < coda_start:
+            src_slot = cycle0_start + (slot - cycle1_start)
+            src_name = f"model.layers.{src_slot}.self_attn.mla_attn"
+            layers[mla_name] = _make_sparse_mla_mock(
+                sliding_window=128,
+                dcp_sharded=dcp_size <= 1,
+                loop_source_layer_name=src_name,
+            )
+            cycle1_swa_names.append(mla_name)
+        else:
+            layers[mla_name] = _make_sparse_mla_mock(
+                sliding_window=None,
+                dcp_sharded=True,
+                loop_source_layer_name=None,
+            )
+            if cycle0_start <= slot < cycle1_start:
+                cycle0_names.append(mla_name)
+
+    if has_mtp:
+        layers["mtp.layers.0.self_attn.indexer.k_cache"] = _make_indexer_cache_mock(
+            block_size=block_size
+        )
+        layers["mtp.layers.0.self_attn.mla_attn"] = _make_sparse_mla_mock(
+            sliding_window=None,
+            dcp_sharded=True,
+            loop_source_layer_name=None,
+        )
+
+    return layers, cycle0_names, cycle1_swa_names
+
+
+def _glm54_106l_indexer_slots() -> set[int]:
+    slots: set[int] = set()
+    # Physical 0..53 (prelude 0..25, cycle0 26..53) + coda 54..77 -> slots 82..105
+    for phys in range(78):
+        is_full = phys < 3 or (phys - 2) % 4 == 0
+        if not is_full:
+            continue
+        slot = phys if phys < 54 else phys + 28
+        slots.add(slot)
+    return slots
+
+
+@pytest.mark.parametrize(
+    ("name", "prelude", "loop_layers", "coda", "indexer_slots", "has_mtp", "dcp_size"),
+    [
+        ("12l_mtp_decode", 4, 6, 2, {0, 1, 2, 4, 8, 16}, True, 2),
+        ("106l_mtp_decode", 26, 28, 24, _glm54_106l_indexer_slots(), True, 2),
+        ("106l_prefill_no_mtp", 26, 28, 24, _glm54_106l_indexer_slots(), False, 2),
+        ("pp4_loop_stage", 0, 14, 0, {0, 4, 8, 12}, False, 1),
+    ],
+)
+def test_glm54_loop_swa_disjoint_cycle0_and_cycle1_kv_buffers(
+    name: str,
+    prelude: int,
+    loop_layers: int,
+    coda: int,
+    indexer_slots: set[int],
+    has_mtp: bool,
+    dcp_size: int,
+) -> None:
+    """OPT-D1 regression: Cycle-0 Full-MLA and Cycle-1 SWA-128 never share
+    physical backing tensors while keeping true hybrid HMA SWA-128 groups."""
+    from vllm.v1.core.kv_cache_planning import (
+        get_kv_cache_config_from_groups,
+        get_kv_cache_groups,
+    )
+    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+
+    block_size = 1024
+    num_blocks = 2
+    runner = _build_mock_cpu_runner(
+        block_size=block_size,
+        kv_cache_dtype=torch.float8_e4m3fn,
+    )
+    runner.cache_config.cache_dtype = "fp8"
+    runner.scheduler_config.disable_hybrid_kv_cache_manager = False
+    runner.vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+    runner.vllm_config.additional_config = {"loop_kv_cache_swa": True}
+
+    layers, cycle0_names, cycle1_swa_names = _build_glm54_loop_layers(
+        prelude=prelude,
+        loop_layers=loop_layers,
+        coda=coda,
+        indexer_slots=indexer_slots,
+        has_mtp=has_mtp,
+        dcp_size=dcp_size,
+        block_size=block_size,
+    )
+    runner.vllm_config.compilation_config.static_forward_context = layers
+
+    with (
+        set_current_vllm_config(runner.vllm_config),
+        patch.object(
+            TpuPlatform, "_find_non_ssm_backend", return_value=PallasMLAttentionBackend
+        ),
+        patch.object(
+            TpuPlatform,
+            "_find_dense_attention_backend",
+            return_value=PallasAttentionBackend,
+        ),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config",
+            return_value=layers,
+        ),
+    ):
+        specs = runner.get_kv_cache_spec()
+        groups = get_kv_cache_groups(runner.vllm_config, specs.copy())
+
+        # True hybrid HMA must remain active: both Full-MLA and SWA-128 groups.
+        assert any(isinstance(g.kv_cache_spec, MLAAttentionSpec) for g in groups)
+        assert any(isinstance(g.kv_cache_spec, SlidingWindowMLASpec) for g in groups)
+        for swa_name in cycle1_swa_names:
+            assert isinstance(specs[swa_name], SlidingWindowMLASpec)
+            assert specs[swa_name].sliding_window == 128
+
+        num_regions = max(len(g.layer_names) for g in groups)
+        page_bytes = next(iter(specs.values())).page_size_bytes
+        if name == "106l_mtp_decode":
+            # 106L+1MTP has 14 non-Cycle-0 regions for 14 SWA pairs -> 0 overflow,
+            # exact sparse MLA (589,824 B) + indexer SAL (135,168 B) = 724,992 B.
+            assert page_bytes == 589_824 + 135_168
+            # Verify 16-chip 106L HBM (~102.26 GB) easily exceeds 1M context.
+            avail_16chip = 5880 * 22 * 790_528
+            blocks_16chip = avail_16chip // (num_regions * page_bytes)
+            assert blocks_16chip >= 6400
+            full_groups = sum(
+                1
+                for g in groups
+                if not isinstance(g.kv_cache_spec, SlidingWindowMLASpec)
+            )
+            assert (blocks_16chip // full_groups) * block_size >= 1_048_576
+
+        avail_bytes = num_blocks * num_regions * page_bytes
+        kv_cache_config = get_kv_cache_config_from_groups(
+            runner.vllm_config, groups, avail_bytes
+        )
+        assert kv_cache_config.num_blocks == num_blocks
+
+        runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
+        runner.input_batch = SimpleNamespace(
+            block_table=[
+                SimpleNamespace(
+                    max_num_blocks_per_req=num_blocks,
+                    get_cpu_tensor=lambda: runner.block_table_cpu,
+                )
+                for _ in kv_cache_config.kv_cache_groups
+            ]
+        )
+        with (
+            patch("vllm_torchtpu.utils.tpu_bind_kv_cache") as mock_bind,
+            patch("vllm_torchtpu.runner.kv_cache_manager.synchronize_tensors"),
+            patch("vllm_torchtpu.runner.kv_cache_manager.mla_dispatch.admit_layer"),
+            patch(
+                "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
+                return_value=False,
+            ),
+        ):
+            runner.initialize_kv_cache(kv_cache_config)
+
+    bound = mock_bind.call_args.args[0]
+
+    def _tensor_ids(layer_name: str) -> set[int]:
+        entry = bound[layer_name]
+        if isinstance(entry, tuple):
+            return {id(t) for t in entry}
+        return {id(entry)}
+
+    cycle0_tensors = {tid for n in cycle0_names for tid in _tensor_ids(n)}
+    cycle1_swa_tensors = {tid for n in cycle1_swa_names for tid in _tensor_ids(n)}
+    assert cycle0_tensors and cycle1_swa_tensors
+    # Core OPT-D1 invariant: Cycle-0 Full-MLA and Cycle-1 SWA-128 are disjoint.
+    assert cycle0_tensors.isdisjoint(cycle1_swa_tensors), (
+        f"{name}: Cycle-0 and Cycle-1 SWA share backing tensor(s)"
+    )
+
+    # Core HMA invariant: no two layers in the same group share a tensor.
+    for group in kv_cache_config.kv_cache_groups:
+        seen_ids: set[int] = set()
+        for layer_name in group.layer_names:
+            tids = _tensor_ids(layer_name)
+            assert seen_ids.isdisjoint(tids), (
+                f"{name}: intra-group tensor collision on {layer_name}"
+            )
+            seen_ids.update(tids)
+
+    # Total unique physical bytes allocated must fit within HMA budget.
+    unique_tensors: dict[int, torch.Tensor] = {}
+    for entry in bound.values():
+        tensors = entry if isinstance(entry, tuple) else (entry,)
+        for t in tensors:
+            assert t.shape[0] == num_blocks
+            unique_tensors[id(t)] = t
+    assert sum(t.nbytes for t in unique_tensors.values()) <= avail_bytes
+
+
+def test_plan_loop_disjoint_regions_handles_loop_kv_cache_swa_false() -> None:
+    """When loop_kv_cache_swa=False puts Cycle-0 and Cycle-1 in Full-MLA groups,
+    consumers sharing a region with Cycle-0 still isolate without intra-group
+    collision."""
+    groups = [
+        ["l0", "l2", "l4"],  # l2=Cycle-0, l4=Cycle-1 in same group
+        ["l1", "l3", "l5"],  # l3=Cycle-0, l5=Cycle-1 in same group
+    ]
+    all_regions = [(0, 1024), (1, 1024), (2, 1024)]
+    layer_to_region = {
+        "l0": (0, 1024),
+        "l1": (0, 1024),
+        "l2": (1, 1024),
+        "l3": (1, 1024),
+        "l4": (1, 1024),  # collides with Cycle-0 region 1
+        "l5": (2, 1024),
+    }
+    loop_sources = {"l4": "l2", "l5": "l3"}
+
+    resolved, overflow = _plan_loop_disjoint_regions(
+        groups, layer_to_region, all_regions, loop_sources
+    )
+    assert resolved["l4"] not in {resolved["l2"], resolved["l3"]}
+    assert resolved["l5"] not in {resolved["l2"], resolved["l3"]}
+    # l4 must not collide with l0 (region 0) or l2 (region 1) in its own group.
+    assert len({resolved[n] for n in groups[0]}) == 3
+    assert len({resolved[n] for n in groups[1]}) == 3
+    assert resolved["l4"] == (2, 1024)
+    assert overflow == []
