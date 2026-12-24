@@ -696,7 +696,8 @@ def test_pin_exact_and_pin_engine_core(monkeypatch):
     assert "engine_core" in cpu_pinning._ENGINE_DONE
 
 
-def test_tpu_executors_pin_engine_core_after_warmup(monkeypatch):
+@pytest.mark.parametrize("executor_kind", ["multiproc", "ray"])
+def test_tpu_executors_pin_engine_core_after_warmup(monkeypatch, executor_kind):
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
     from vllm.v1.executor.ray_executor_v2 import RayExecutorV2
 
@@ -705,25 +706,26 @@ def test_tpu_executors_pin_engine_core_after_warmup(monkeypatch):
     )
     from vllm_torchtpu.executors.tpu_multiproc_executor import TpuMultiprocExecutor
 
-    for base_cls, exec_cls in (
-        (MultiprocExecutor, TpuMultiprocExecutor),
-        (RayExecutorV2, RayDistributedExecutorV2),
-    ):
-        events: list[object] = []
-        monkeypatch.setattr(
-            base_cls,
-            "compile_or_warm_up_model",
-            lambda _self: (events.append("super_warmup"), "times")[1],
-        )
-        monkeypatch.setattr(
-            cpu_pinning,
-            "pin_engine_core",
-            lambda cfg: events.append(("pin", cfg.additional_config)),
-        )
-        executor = exec_cls.__new__(exec_cls)
-        executor.vllm_config = _config(**{cpu_pinning.KEY: {"mode": "core"}})
-        assert executor.compile_or_warm_up_model() == "times"
-        assert events == ["super_warmup", ("pin", {cpu_pinning.KEY: {"mode": "core"}})]
+    base_cls, exec_cls = (
+        (MultiprocExecutor, TpuMultiprocExecutor)
+        if executor_kind == "multiproc"
+        else (RayExecutorV2, RayDistributedExecutorV2)
+    )
+    events: list[object] = []
+    monkeypatch.setattr(
+        base_cls,
+        "compile_or_warm_up_model",
+        lambda _self: (events.append("super_warmup"), "times")[1],
+    )
+    monkeypatch.setattr(
+        cpu_pinning,
+        "pin_engine_core",
+        lambda cfg: events.append(("pin", cfg.additional_config)),
+    )
+    executor = exec_cls.__new__(exec_cls)
+    executor.vllm_config = _config(**{cpu_pinning.KEY: {"mode": "core"}})
+    assert executor.compile_or_warm_up_model() == "times"
+    assert events == ["super_warmup", ("pin", {cpu_pinning.KEY: {"mode": "core"}})]
 
 
 def test_validate_config_rejects_uni_executor_and_bad_options(monkeypatch):

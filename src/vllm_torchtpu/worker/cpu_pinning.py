@@ -875,16 +875,17 @@ def patch_api_server_cpu_pin(
     target = engine_target(opts)
     if target is None:
         return None
-    if not target <= os.sched_getaffinity(0):
+    cpus: set[int] = target
+    if not cpus <= os.sched_getaffinity(0):
         raise SlicePinError(
-            f"api_server target {sorted(target)} is not inside the allowed CPUs"
+            f"api_server target {sorted(cpus)} is not inside the allowed CPUs"
         )
 
     def _with_pin(build_app: Any) -> Any:
         def wrapped(*args: Any, **kwargs: Any) -> Any:
             app = build_app(*args, **kwargs)
             prepend_lifespan_startup(
-                app, lambda _app: pin_engine_process("api_server", target)
+                app, lambda _app: pin_engine_process("api_server", cpus)
             )
             return app
 
@@ -894,6 +895,6 @@ def patch_api_server_cpu_pin(
         return False
     logger.info(
         "Applied TPU patch: API-server CPU pinning (target %s).",
-        sorted(target),
+        sorted(cpus),
     )
     return None
