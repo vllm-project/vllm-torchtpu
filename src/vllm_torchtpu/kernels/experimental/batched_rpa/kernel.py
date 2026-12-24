@@ -564,14 +564,26 @@ def rpa_body(
 
     # Step 2b: Fetch inputs.
     q_p = cfgs.aligned_num_q_heads_per_kv_head // cfgs.serve.packing_q
-    q_ref = q_vref.bitcast(jnp.uint32).reshape(-1, cfgs.aligned_q_head_dim)
-    q_loaded = utils.strided_load(
-        q_ref,
-        0,
-        cfgs.batch_size * cfgs.model.num_kv_heads * cfgs.bq_sz * q_p,
-        1,
-        dtype=cfgs.serve.dtype_q,
-    )
+    if cfgs.q_resident:
+        # Each lane's query block, from the whole query at its first token.
+        q_u32 = q_vref.bitcast(jnp.uint32)
+        blocks = []
+        for b_idx in range(cfgs.batch_size):
+            q_start = schedule_ref.dma_q[step, b_idx, 0]
+            for kv_head in range(cfgs.model.num_kv_heads):
+                block_ref = q_u32.at[kv_head, pl.ds(q_start, cfgs.bq_sz)]
+                block_ref = block_ref.reshape(-1, cfgs.aligned_q_head_dim)
+                blocks.append(utils.strided_load(block_ref, 0, cfgs.bq_sz * q_p, 1))
+        q_loaded = pltpu.bitcast(jnp.concatenate(blocks, axis=0), cfgs.serve.dtype_q)
+    else:
+        q_ref = q_vref.bitcast(jnp.uint32).reshape(-1, cfgs.aligned_q_head_dim)
+        q_loaded = utils.strided_load(
+            q_ref,
+            0,
+            cfgs.batch_size * cfgs.model.num_kv_heads * cfgs.bq_sz * q_p,
+            1,
+            dtype=cfgs.serve.dtype_q,
+        )
     q = q_loaded.reshape(
         cfgs.batch_size,
         cfgs.model.num_kv_heads,
@@ -778,7 +790,7 @@ def create_allocs(
     lse_hbm_ref: jax.Ref | None,
     cfgs: configs.RpaConfigs,
 ) -> tuple[
-    bref_override.BatchingQRef,
+    bref_override.BatchingQRef | None,
     bref_override.KVBufferedRefSeqAlongLane
     | bref_override.KVBufferedRefHeadAlongSublane,
     bref_override.BatchingORef,
@@ -819,13 +831,15 @@ def create_allocs(
         use_lookahead=False,
         cfgs=cfgs,
     )
-    q_alloc = bref_override.BatchingQRef.input(
-        spec=q_spec,
-        dtype_or_type=o_hbm_ref,
-        buffer_count=in_slots,
-        use_lookahead=False,
-        cfgs=cfgs,
-    )
+    q_alloc = None
+    if not cfgs.q_resident:
+        q_alloc = bref_override.BatchingQRef.input(
+            spec=q_spec,
+            dtype_or_type=o_hbm_ref,
+            buffer_count=in_slots,
+            use_lookahead=False,
+            cfgs=cfgs,
+        )
     o_alloc = bref_override.BatchingORef.output(
         spec=o_spec,
         dtype_or_type=o_hbm_ref,
@@ -957,7 +971,13 @@ def rpa_kernel(
         @pl.with_scoped(
             final_allocs=(q_alloc, kv_cache_alloc, o_alloc, lse_alloc),
             schedule_ref=computer_cls.get_rpa_schedule(cfgs).scratch_shapes(),
-            dma_sem=pltpu.SemaphoreType.DMA((1,)),
+            # [0]: the schedule fetch; [1]: the resident query's.
+            dma_sem=pltpu.SemaphoreType.DMA((2,)),
+            q_resident_ref=(
+                pltpu.VMEM(cfgs.q_resident_shape, cfgs.serve.dtype_q)
+                if cfgs.q_resident
+                else None
+            ),
             scratches=(
                 pltpu.VMEM(
                     cfgs.lm_scratch_shape,
@@ -973,8 +993,18 @@ def rpa_kernel(
                 ),  # acc
             ),
         )
-        def _run(final_allocs, schedule_ref, dma_sem, scratches):
+        def _run(final_allocs, schedule_ref, dma_sem, q_resident_ref, scratches):
             q_alloc, kv_cache_alloc, o_alloc, lse_alloc = final_allocs
+            num_tokens = cfgs.serve.total_q_tokens
+            q_resident_copy = (
+                pltpu.make_async_copy(
+                    q_hbm_ref,
+                    q_resident_ref.at[:, pl.ds(0, num_tokens)],
+                    dma_sem.at[1],
+                )
+                if cfgs.q_resident
+                else None
+            )
 
             # Skip dead VMEM initialization when the kernel has no scheduled steps
             # (e.g. RPAm on pure-decode steps).
@@ -1001,13 +1031,19 @@ def rpa_kernel(
                 # not NaNs, there will be no numeric concerns. Calls that
                 # select out every unfetched entry skip it
                 # (`RpaConfigs.zeroes_kv_window`).
+                if q_resident_copy is not None:
+                    q_resident_copy.start()
                 scratches[0][...] = jnp.full_like(scratches[0], -jnp.inf)
 
                 num_lanes = pltpu.get_tpu_info().num_lanes
+                if q_resident_copy is None:
+                    q_zeroed = q_alloc.window_ref
+                else:
+                    q_zeroed = q_resident_ref.at[:, pl.ds(num_tokens, cfgs.bq_sz)]
                 zeroed = [
                     scratches[1],
                     scratches[2],
-                    q_alloc.window_ref.bitcast(jnp.uint32).reshape(-1, num_lanes),
+                    q_zeroed.bitcast(jnp.uint32).reshape(-1, num_lanes),
                 ]
                 if cfgs.zeroes_kv_window:
                     zeroed.append(
@@ -1053,7 +1089,11 @@ def rpa_kernel(
                     src_ref=(kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref),
                     dst_ref=(kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref),
                 )
-                q_bound = q_alloc.bind(src_ref=(q_hbm_ref, schedule_ref))
+                q_bound = (
+                    None
+                    if q_alloc is None
+                    else q_alloc.bind(src_ref=(q_hbm_ref, schedule_ref))
+                )
                 o_bound = o_alloc.bind(dst_ref=(o_hbm_ref, schedule_ref))
                 lse_bound = (
                     lse_alloc.bind(dst_ref=(lse_hbm_ref, schedule_ref))
@@ -1073,7 +1113,9 @@ def rpa_kernel(
                     rpa_body(
                         step,
                         slot,
-                        q_alloc.window_ref.at[slot],
+                        q_resident_ref
+                        if q_alloc is None
+                        else q_alloc.window_ref.at[slot],
                         kv_cache_alloc.window_ref.at[slot],
                         o_alloc.window_ref.at[out_slot],
                         lse_alloc.window_ref.at[out_slot] if return_lse else None,
@@ -1090,6 +1132,12 @@ def rpa_kernel(
                         start_kv_writeback=start_kv_writeback,
                     )
 
+                after_prologue = None
+                if q_resident_copy is not None:
+                    # In the first chunk only: the query is fetched once.
+                    def after_prologue():
+                        pl.when(start_step == 0)(q_resident_copy.wait)
+
                 pipeline.run_manual_triple_buffer(
                     total_steps,
                     compute_fn,
@@ -1097,6 +1145,7 @@ def rpa_kernel(
                     o_bound,
                     kv_bound,
                     lse_bref=lse_bound,
+                    after_prologue=after_prologue,
                 )
 
             @pl.loop(0, num_safe_step_iterations)

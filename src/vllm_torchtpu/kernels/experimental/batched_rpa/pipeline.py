@@ -34,10 +34,11 @@ def _rem(val: int | jax.Array, n: int) -> int | jax.Array:
 def run_manual_triple_buffer(
     total_steps: int | jax.Array,
     compute_fn: Callable[..., Any],
-    q_bref: Any,
+    q_bref: Any | None,
     o_bref: Any,
     kv_bref: Any,
     lse_bref: Any | None = None,
+    after_prologue: Callable[[], None] | None = None,
 ) -> None:
     """Executes an explicit triple-buffered pipeline over `total_steps`.
 
@@ -53,16 +54,21 @@ def run_manual_triple_buffer(
     Args:
       total_steps: Total number of pipeline steps to execute.
       compute_fn: Callable of the main kernel function.
-      q_bref: Fetch-only ref for the Q blocks.
+      q_bref: Fetch-only ref for the Q blocks, or None when the kernel holds
+        the whole query (`RpaConfigs.q_resident`).
       o_bref: Writeback-only ref for the attention output.
       kv_bref: Input/output ref for the KV cache.
       lse_bref: Optional writeback-only ref for the log-sum-exp values.
+      after_prologue: Optional work issued once steps 0 and 1 are fetching,
+        before step 0's wait.
     """
     with jax.named_scope("ep_initialize"):
-        q_bref.copy_in(0, 0, total_steps)
-        kv_bref.copy_in(0, 0, total_steps)
-        q_bref.copy_in(1, 1, total_steps)
-        kv_bref.copy_in(1, 1, total_steps)
+        for step in (0, 1):
+            if q_bref is not None:
+                q_bref.copy_in(step, step, total_steps)
+            kv_bref.copy_in(step, step, total_steps)
+        if after_prologue is not None:
+            after_prologue()
 
     @pl.loop(0, total_steps)
     def steady_state(step):
@@ -74,7 +80,8 @@ def run_manual_triple_buffer(
         wait_out_slot = _rem(step - 2, out_slots)
 
         with jax.named_scope("wait_in_q_kv"):
-            q_bref.wait_in(step, comp_slot, total_steps)
+            if q_bref is not None:
+                q_bref.wait_in(step, comp_slot, total_steps)
             kv_bref.wait_in(step, comp_slot, total_steps)
 
         with jax.named_scope("wait_out_o"):
@@ -85,7 +92,8 @@ def run_manual_triple_buffer(
         with jax.named_scope("ep_run_kernel"):
 
             def start_next_fetch():
-                q_bref.copy_in(step + 2, comm_slot, total_steps)
+                if q_bref is not None:
+                    q_bref.copy_in(step + 2, comm_slot, total_steps)
                 kv_bref.copy_in(step + 2, comm_slot, total_steps)
 
             def start_kv_writeback():

@@ -499,6 +499,25 @@ class RpaConfigs:
         )
 
     @property
+    def q_resident(self) -> bool:
+        """Whether a decode call fetches the whole query into VMEM once, at
+        entry, instead of each step's query blocks per step: the same few
+        query rows are fetched again for every KV block of a sequence. Taken
+        when the query takes at most twice the triple-buffered window it
+        replaces."""
+        q_shape = self.q_resident_shape
+        window = NUM_INPUT_SLOTS * math.prod(self.q_vmem_shape)
+        return self.mode == RpaCase.DECODE and 2 * window >= math.prod(q_shape)
+
+    @property
+    def q_resident_shape(self):
+        """The whole query as `q_resident` keeps it: the prepared query's
+        tokens plus a query block of zeroed rows, which a block starting near
+        the end reads past the last token."""
+        _, kv_heads, bq_sz, *minor = self.q_vmem_shape
+        return (kv_heads, self.serve.total_q_tokens + bq_sz, *minor)
+
+    @property
     def q_vmem_shape(self):
         q_per_kv_packing = self.aligned_num_q_heads_per_kv_head // self.serve.packing_q
         return (
