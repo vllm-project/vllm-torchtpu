@@ -712,11 +712,15 @@ def _build_push_moe_kernel(
                 sync(w1b_hbm, w1b_vm)
             if has_w2_bias:
                 sync(w2b_hbm, w2b_vm)
-            # Guarded on b < n_visit, matching the head waits. The range is
-            # clamped to the visit-list length: at one local expert,
-            # visit_sm[1] would be a statically out-of-bounds read before
-            # the predicate could save it.
-            for b in range(min(prefetch_distance, g_local)):
+            # With a runway, visits [0, distance] go to slots of their own
+            # (distance < nbuf), so they all start here and the weight queue
+            # streams across the head barrier and the dispatch issue; the
+            # visit loop's refills begin at visit 1. Without one, each visit
+            # starts its own. Guarded on b < n_visit, matching the head
+            # waits. The range is clamped to the visit-list length: at one
+            # local expert, visit_sm[1] would be a statically out-of-bounds
+            # read before the predicate could save it.
+            for b in range(min(prefetch_distance + 1, g_local) if prefetches else 0):
 
                 @pl.when(jnp.int32(b) < n_visit)
                 def _(b=b):
@@ -1035,10 +1039,13 @@ def _build_push_moe_kernel(
 
             # Refill the slot for the expert DISTANCE ahead: the previous
             # expert last read it, and DISTANCE < nbuf keeps it off both live
-            # readers, so no wait is needed.
+            # readers, so no wait is needed. Visit 0's refill target was
+            # started by the prologue.
             if prefetches:
 
-                @pl.when(visit_i + prefetch_distance < n_visit)
+                @pl.when(
+                    jnp.logical_and(visit_i > 0, visit_i + prefetch_distance < n_visit)
+                )
                 def _():
                     refill_slot = lax.rem(visit_i + prefetch_distance, jnp.int32(nbuf))
                     ahead = visit_sm[visit_i + prefetch_distance]
