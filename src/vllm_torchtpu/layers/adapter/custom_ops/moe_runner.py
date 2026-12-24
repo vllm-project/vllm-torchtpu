@@ -30,6 +30,9 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.vllm_adapter import (
     adaptive_fused_moe_supported,
 )
 from vllm_torchtpu.layers.adapter import expert_placement
+from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
+    optimization_barrier_op,
+)
 from vllm_torchtpu.layers.adapter.fused_moe_decode import (
     RUNNER_ARMED_ATTR,
     RUNNER_MAX_TOKENS_ATTR,
@@ -95,6 +98,15 @@ class VllmMoERunner(MoERunner):
         # a placed layer loads its experts in slot order.
         expert_placement.apply(self)
         self.capture_fn = None
+        # [parts, requested] slot for C1b (TPU_MOE_SHARED_EXPERT_OVERLAP=2):
+        # decoder layers request the split (shared, routed) pair through list
+        # mutation so the handoff traces cleanly under torch.compile.
+        self._tpu_shared_overlap_slot: list[Any] = [None, False]
+        self._tpu_shared_barrier_op: Any | None = None
+        if envs.TPU_MOE_SHARED_EXPERT_OVERLAP >= 1 and self.shared_experts is not None:
+            # Build eagerly outside Dynamo tracing so the first compiled forward
+            # only calls the cached custom op.
+            self._tpu_shared_barrier_op = optimization_barrier_op()
 
     @property
     def capture_fn(self) -> Callable[[torch.Tensor], None] | None:
@@ -240,12 +252,113 @@ class VllmMoERunner(MoERunner):
             return hidden_states, router_logits, None
         return super()._maybe_dispatch(hidden_states, router_logits)
 
+    def _apply_quant_method(self, *args: Any, **kwargs: Any):
+        shared_out, fused_out = super()._apply_quant_method(*args, **kwargs)
+        mode = envs.TPU_MOE_SHARED_EXPERT_OVERLAP
+        if mode < 1 or shared_out is None or self.moe_config.ep_size <= 1:
+            return shared_out, fused_out
+        barrier_op = getattr(self, "_tpu_shared_barrier_op", None)
+        if barrier_op is None:
+            return shared_out, fused_out
+        slot = getattr(self, "_tpu_shared_overlap_slot", None)
+        if mode == 2 and slot is not None and slot[1]:
+            # C1b decoder layer will fence (shared + residual) after combine.
+            return shared_out, fused_out
+        return barrier_op(shared_out), fused_out
+
     def _maybe_combine(self, shared_output, hidden_states):
         if self._fused_ep_owns_pcp_collectives():
             # The fused program has already pushed and summed routed rows
             # back onto their token-owning PCP rank. Preserve upstream's
             # return shape for a separately-computed shared expert.
-            if self.shared_experts is not None:
-                return shared_output, hidden_states
-            return hidden_states
-        return super()._maybe_combine(shared_output, hidden_states)
+            res = (
+                (shared_output, hidden_states)
+                if self.shared_experts is not None
+                else hidden_states
+            )
+        else:
+            res = super()._maybe_combine(shared_output, hidden_states)
+        slot = getattr(self, "_tpu_shared_overlap_slot", None)
+        if (
+            envs.TPU_MOE_SHARED_EXPERT_OVERLAP == 2
+            and slot is not None
+            and slot[1]
+            and isinstance(res, tuple)
+            and len(res) == 2
+        ):
+            shared_post, routed_post = res
+            if (
+                shared_post is not None
+                and isinstance(routed_post, torch.Tensor)
+                and routed_post.shape[0] == shared_post.shape[0]
+            ):
+                slot[0] = (shared_post, routed_post)
+        return res
+
+
+def _c1b_overlap_runner(layer: Any, hidden_states: torch.Tensor) -> Any | None:
+    """Return the layer's VllmMoERunner if C1b residual overlap applies."""
+    if envs.TPU_MOE_SHARED_EXPERT_OVERLAP != 2:
+        return None
+    mlp = getattr(layer, "mlp", None)
+    runner = getattr(mlp, "experts", None)
+    if runner is None or getattr(runner, "_tpu_shared_overlap_slot", None) is None:
+        return None
+    if getattr(runner, "_tpu_shared_barrier_op", None) is None:
+        return None
+    if getattr(runner, "shared_experts", None) is None:
+        return None
+    if runner.moe_config.ep_size <= 1:
+        return None
+    if hidden_states.dtype != torch.bfloat16:
+        return None
+    if getattr(layer, "use_sequence_parallel_moe", False):
+        return None
+    if getattr(runner, "routed_output_transform", None) is not None:
+        return None
+    if type(getattr(runner, "router", None)).__name__ == "ZeroExpertRouter":
+        return None
+    from vllm.distributed import get_tensor_model_parallel_world_size
+
+    if get_tensor_model_parallel_world_size() != 1:
+        return None
+    return runner
+
+
+def run_shared_expert_overlap_decoder_layer(
+    layer: Any,
+    original_forward: Callable[..., tuple[torch.Tensor, torch.Tensor]],
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor | None,
+    llama_4_scaling: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run a decoder layer with C1b shared-expert + residual overlap when active.
+
+    Returns ``(routed, barrier(shared + residual))`` so XLA schedules
+    ``shared_experts.down_proj + residual`` inside the EP collective window
+    and the next layer's fused add + RMSNorm consumes ``routed`` directly.
+    """
+    runner = _c1b_overlap_runner(layer, hidden_states)
+    if runner is None:
+        return original_forward(positions, hidden_states, residual, llama_4_scaling)
+    slot = runner._tpu_shared_overlap_slot
+    slot[1] = True
+    _unused_sum, residual_out = original_forward(
+        positions, hidden_states, residual, llama_4_scaling
+    )
+    parts = slot[0]
+    slot[0] = None
+    slot[1] = False
+    if parts is None:
+        return _unused_sum, residual_out
+    shared, routed = parts
+    routed = routed[..., : shared.shape[-1]]
+    scale_fn = getattr(runner, "_maybe_apply_routed_scale_to_output", None)
+    if callable(scale_fn):
+        routed = scale_fn(routed)
+    else:
+        scale = float(getattr(runner, "routed_scaling_factor", 1.0))
+        if scale != 1.0:
+            routed = routed * scale
+    return routed, runner._tpu_shared_barrier_op(shared + residual_out)

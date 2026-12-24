@@ -161,6 +161,9 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_CHUNK_TOKENS: int | None = None
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
     TPU_MOE_FP8_ALL_GATHER: bool = False
+    TPU_MOE_EP_FP8_DISPATCH: str = "off"
+    TPU_MOE_EP_FP8_COMBINE: str = "off"
+    TPU_MOE_SHARED_EXPERT_OVERLAP: int = 0
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
     USE_RPA_PIPELINED_DMA_STAGING: bool = False
     USE_PIPELINED_DMA_STAGING: bool = False
@@ -1170,6 +1173,48 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # only takes effect on the grouped-matmul MoE path (the fused EP kernel
     # already carries fp8 on its own wire).
     "TPU_MOE_FP8_ALL_GATHER": env_bool("TPU_MOE_FP8_ALL_GATHER"),
+    # Packed/split FP8 EP dispatch all-gather for FP8 MoE:
+    # - "off": disabled (default).
+    # - "packed": single 128-lane-aligned int8 all-gather carrying per-row FP8
+    #   activations, f32 row scales, topk_ids, and topk_weights (1 collective).
+    # - "split": two all-gathers (int8 activations + packed int32 metadata).
+    "TPU_MOE_EP_FP8_DISPATCH": lambda: (
+        env_with_choices(
+            "TPU_MOE_EP_FP8_DISPATCH",
+            "off",
+            ["off", "packed", "split"],
+            case_sensitive=False,
+        )()
+        or "off"
+    ).lower(),
+    # FP8 EP combine via all-to-all + local FP32 dequant-sum instead of BF16
+    # reduce-scatter, halving combine wire bytes:
+    # - "off": disabled (default, keeps BF16 reduce-scatter).
+    # - "packed": single 128-lane-aligned int8 all-to-all (activations + scales).
+    # - "split": two all-to-alls (int8 activations + f32 scales).
+    "TPU_MOE_EP_FP8_COMBINE": lambda: (
+        env_with_choices(
+            "TPU_MOE_EP_FP8_COMBINE",
+            "off",
+            ["off", "packed", "split"],
+            case_sensitive=False,
+        )()
+        or "off"
+    ).lower(),
+    # Overlap shared_expert compute with EP collectives via XLA optimization_barrier:
+    # - 0: disabled (default).
+    # - 1 (C1): fence shared_expert output so XLA stops output-fusing its
+    #   down_proj into the post-combine add + next RMSNorm (bit-exact, all TP).
+    # - 2 (C1b): additionally fold residual add into the fenced shared_expert
+    #   window on TP=1 DeepseekV2/GlmLoop decoder layers (C1 fallback on TP>1).
+    "TPU_MOE_SHARED_EXPERT_OVERLAP": lambda: int(
+        env_with_choices(
+            "TPU_MOE_SHARED_EXPERT_OVERLAP",
+            "0",
+            ["0", "1", "2"],
+        )()
+        or "0"
+    ),
     # 0 = the arithmetic device-order layout (the one every disaggregated
     # Raiden pair was verified with before #587; also the only option on a
     # torch_tpu older than 2026-08-13, which lacks the API).

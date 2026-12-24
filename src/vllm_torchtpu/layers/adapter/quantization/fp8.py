@@ -896,6 +896,8 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             or adaptive_moe.adaptive_fused_moe_supported(self)
             or routing_moe_supported(self)
             or envs.TPU_MOE_FP8_ALL_GATHER
+            or envs.TPU_MOE_EP_FP8_DISPATCH != "off"
+            or envs.TPU_MOE_EP_FP8_COMBINE != "off"
         )
 
     def maybe_roundup_sizes(
@@ -1346,10 +1348,15 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
 
 def moe_owns_collectives() -> bool:
     """Whether the FP8 MoE takes its collectives from vLLM (the pipelined
-    collective-and-compute path, or the FP8 all-gather). Layers taking vLLM's
-    collectives stay on pipelined_fused_moe_gmm, so fused_moe_decode stands
-    down on them."""
-    return enable_pipelined_collective_and_compute() or envs.TPU_MOE_FP8_ALL_GATHER
+    collective-and-compute path, FP8 all-gather, or FP8 EP dispatch/combine).
+    Layers taking vLLM's collectives stay on pipelined_fused_moe_gmm, so
+    fused_moe_decode stands down on them."""
+    return (
+        enable_pipelined_collective_and_compute()
+        or envs.TPU_MOE_FP8_ALL_GATHER
+        or envs.TPU_MOE_EP_FP8_DISPATCH != "off"
+        or envs.TPU_MOE_EP_FP8_COMBINE != "off"
+    )
 
 
 class ChannelQuantScaleParameterTPU(ChannelQuantScaleParameter):

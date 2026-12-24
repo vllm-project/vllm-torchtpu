@@ -61,6 +61,9 @@ from vllm.model_executor.models.utils import (
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
+    run_shared_expert_overlap_decoder_layer,
+)
 from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
 from vllm_torchtpu.models.vllm.glm_loop.layout import (
     GlmLoopLayout,
@@ -228,7 +231,7 @@ class GlmLoopLaterCycleDecoderLayer(nn.Module):
         self.post_attention_layernorm = source.post_attention_layernorm
         self.mlp = source.mlp
 
-    def forward(
+    def _forward_impl(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
@@ -245,6 +248,22 @@ class GlmLoopLaterCycleDecoderLayer(nn.Module):
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         hidden_states = self.mlp(hidden_states)
         return hidden_states, residual
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        llama_4_scaling: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return run_shared_expert_overlap_decoder_layer(
+            self,
+            self._forward_impl,
+            positions,
+            hidden_states,
+            residual,
+            llama_4_scaling,
+        )
 
 
 @dataclass
