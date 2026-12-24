@@ -630,17 +630,38 @@ def test_compressed_mla_spec_is_not_token_split():
     assert spec is mla and kernel == 256
 
 
-def test_block_major_pool_rejects_a_row_compressing_spec():
-    """The block-major layout comes from the unhalved spec, so it would not
-    match a pool allocated from the stored rows: reject the combination."""
+@pytest.mark.parametrize("sliding_window", [None, 128])
+def test_block_major_pool_rejects_a_row_compressing_spec(sliding_window):
+    """Only row-compressing full-attention groups are rejected by the
+    block-major layout; sliding-window layers keep full `block_size` rows."""
     split = _fa(512, tokens_per_state=2)
+    layer_cfg = (
+        FullAttentionManager.layer_config(split)
+        if sliding_window is None
+        else SlidingWindowManager.layer_config(split, sliding_window=sliding_window)
+    )
+    page_bytes = split.page_size_bytes
     cfg = KVCacheConfig(
         num_blocks=1,
-        kv_cache_tensors=[],
-        kv_cache_groups=[_kv_group(["a"], split)],
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=page_bytes,
+                layers=["a"],
+                layer_stride=page_bytes,
+                block_stride=page_bytes,
+            )
+        ],
+        kv_cache_groups=[KVCacheGroup.from_layers({"a": layer_cfg})],
     )
-    with pytest.raises(NotImplementedError, match="block-major"):
-        resolve_block_major_pool_layout(cfg, 256)
+    if sliding_window is None:
+        with pytest.raises(NotImplementedError, match="block-major"):
+            resolve_block_major_pool_layout(cfg, 256)
+    else:
+        layout = resolve_block_major_pool_layout(cfg, 256)
+        assert layout.num_blocks == 1
+        assert layout.num_pools == 1
+        assert layout.split == 2
+        assert layout.pool_index_by_layer == {"a": 0}
 
 
 def test_stored_rows_needs_a_whole_number_of_rows():
@@ -747,17 +768,29 @@ def test_split_spec_needs_the_unified_attention_mamba_pool(unified, with_mamba):
     )
 
 
-def test_raiden_geometry_rejects_a_row_compressing_spec():
-    """KV offload derives its page geometry from the full block size."""
+@pytest.mark.parametrize("sliding_window", [None, 128])
+def test_raiden_geometry_rejects_a_row_compressing_spec(sliding_window):
+    """KV offload derives its page geometry from the full block size, so only
+    row-compressing full-attention groups hit the `tokens_per_state` guard."""
     from vllm_torchtpu.offload.raiden_store import resolve_attention_geometry
 
+    split = _fa(512, tokens_per_state=2)
+    layer_cfg = (
+        FullAttentionManager.layer_config(split)
+        if sliding_window is None
+        else SlidingWindowManager.layer_config(split, sliding_window=sliding_window)
+    )
     cfg = KVCacheConfig(
         num_blocks=1,
         kv_cache_tensors=[],
-        kv_cache_groups=[_kv_group(["a"], _fa(512, tokens_per_state=2))],
+        kv_cache_groups=[KVCacheGroup.from_layers({"a": layer_cfg})],
     )
-    with pytest.raises(NotImplementedError, match="tokens_per_state"):
-        resolve_attention_geometry(SimpleNamespace(), cfg)
+    if sliding_window is None:
+        with pytest.raises(NotImplementedError, match="tokens_per_state"):
+            resolve_attention_geometry(SimpleNamespace(), cfg)
+    else:
+        with pytest.raises(AssertionError, match="full-attention"):
+            resolve_attention_geometry(SimpleNamespace(), cfg)
 
 
 def test_direct_attention_allocation_rejects_mixed_attention_group():

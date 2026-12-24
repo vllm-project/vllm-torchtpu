@@ -2892,12 +2892,10 @@ class TestHybridGeometry(unittest.TestCase):
         from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec
 
         mgr = MambaManager if isinstance(spec, MambaSpec) else FullAttentionManager
-        raw_block_size = getattr(spec, "block_size", 1280)
-        block_size = raw_block_size if isinstance(raw_block_size, int) else 1280
         return KVCacheGroup(
             kv_cache_specs={"layer": spec},
             manager_config=mgr.config(),
-            block_size=block_size,
+            block_size=spec.block_size,
         )
 
     def _resolve(self, groups, unified=True):
