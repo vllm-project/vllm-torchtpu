@@ -219,8 +219,9 @@ def argmax_lowest_id(x: jax.Array, ids: jax.Array) -> jax.Array:
 
 
 def _bonus_scale(x, temps):
-    safe = jnp.where(temps == 0.0, jnp.ones_like(temps), temps)
-    return _rounded(x / safe, x.dtype)
+    temps_f32 = temps.astype(jnp.float32)
+    safe = jnp.where(temps_f32 <= SAMPLING_EPS, 1.0, temps_f32)
+    return x.astype(jnp.float32) / safe
 
 
 def _target_scale(x, temps):
@@ -231,7 +232,7 @@ def sample_bonus(vals, ids, greedy, temps, top_k, top_p, u, pairwise=False):
     """``TPUModelRunner.sample_from_logits(all_greedy=False)`` over (vals, ids).
 
     vals: [B, W] logits, ids: [B, W] their token ids, greedy: [B] first argmax
-    of the full rows, temps (logits dtype) / top_k / top_p: [B, 1], u: [B, W]
+    of the full rows, temps (float32) / top_k / top_p: [B, 1], u: [B, W]
     uniforms. Returns the token ids [B], the top-k cutoffs [B] and whether
     each row's top-p threshold is one of its values [B].
     """
@@ -241,8 +242,8 @@ def sample_bonus(vals, ids, greedy, temps, top_k, top_p, u, pairwise=False):
     )
     log_u = _rounded(jnp.log(_clamp_uniform(u)), u.dtype)
     gumbel = -_rounded(jnp.log(-log_u), u.dtype)
-    noisy = _rounded(masked + gumbel, masked.dtype)
-    sampled = argmax_lowest_id(jnp.where(is_greedy, vals, noisy), ids)
+    noisy = masked + gumbel.astype(jnp.float32)
+    sampled = argmax_lowest_id(jnp.where(is_greedy, vals.astype(noisy.dtype), noisy), ids)
     return jnp.where(is_greedy[:, 0], greedy, sampled), cutoff, topp_ok
 
 
