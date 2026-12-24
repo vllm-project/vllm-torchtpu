@@ -1419,7 +1419,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # reads. Changes the cache layout: a disagg pair must agree on it.
     "TPU_SPARSE_MLA_PACKED_ROPE": env_bool("TPU_SPARSE_MLA_PACKED_ROPE", default=False),
     # Sparse MLA chunks of live-group (mixed / prefill) DCP calls and of every
-    # non-DCP SparseCore-layout call: the SparseCore gather
+    # uncapped SparseCore-layout call: the SparseCore gather
     # writes each key's 64 rope bytes without the 64-byte zero tail (eight keys
     # per 128-word row) and the attention kernel restores the tail in VMEM, so
     # the tail never crosses HBM. Same scores bit for bit. Either cache layout;

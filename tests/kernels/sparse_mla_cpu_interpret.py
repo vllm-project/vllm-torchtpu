@@ -46,12 +46,14 @@ def dsa_gather_cpu_interpret(
     kv_write=None,
     packed_rope=False,
     packed_out=False,
+    skip_dead=False,
     **_unused,
 ):
     """CPU stand-in for `native_sc_gather.dsa_gather_native_sc`.
 
     Gathers NoPE rows and banded RoPE quads for `indices`, and poisons rows
-    past the gathered live bound with `0x7F7F7F7F`. Supports `kv_write`,
+    past the gathered live bound with `0x7F7F7F7F`, and under `skip_dead` the
+    rows of every stream marked `DEAD_STREAM` too. Supports `kv_write`,
     `packed_rope` and `packed_out`. It re-derives the live bound and occupancy
     math of the SparseCore gather. It only needs to be self-consistent: tests
     compare two kernel paths that both read through this stand-in, so drift in
@@ -119,11 +121,12 @@ def dsa_gather_cpu_interpret(
     poison = np.uint32(0x7F7F7F7F)
     flat_idx = indices.reshape(-1)[:out_size]
     safe = jnp.clip(flat_idx, 0, nope_flat.shape[0] - 1)
-    nope_out = jnp.where(
-        jnp.arange(out_size, dtype=jnp.int32)[:, None] < gathered,
-        nope_flat[safe],
-        poison,
-    )
+    row_live = jnp.arange(out_size, dtype=jnp.int32) < gathered
+    if skip_dead:
+        lanes = native_sc_gather.NUM_LANES
+        stream_dead = flat_idx.reshape(-1, lanes)[:, 0] == native_sc_gather.DEAD_STREAM
+        row_live &= ~jnp.repeat(stream_dead, lanes)
+    nope_out = jnp.where(row_live[:, None], nope_flat[safe], poison)
     quads = rope_flat[safe].reshape(
         out_size // native_sc_gather.ROPE_PACKING,
         native_sc_gather.ROPE_PACKING,
@@ -145,21 +148,21 @@ def dsa_gather_cpu_interpret(
             ],
             axis=-1,
         ).reshape(-1, 128)
-        rope_out = jnp.where(
-            jnp.arange(rope_out.shape[0], dtype=jnp.int32)[:, None]
-            < (gathered // (2 * native_sc_gather.ROPE_PACKING)),
-            rope_out,
-            poison,
+        # Row p of an atom holds quads p and p + 8: poison each half on its own.
+        quad_live = row_live[:: native_sc_gather.ROPE_PACKING].reshape(
+            -1, 2, native_sc_gather.PACKED_OUT_ROWS
         )
+        half_live = jnp.repeat(
+            quad_live.transpose(0, 2, 1).reshape(-1, 2),
+            native_sc_gather.QUAD_ROPE_WORDS,
+            axis=1,
+        )
+        rope_out = jnp.where(half_live, rope_out, poison)
     else:
         if rope_quads.shape[-1] < 128:
             rope_quads = jnp.pad(rope_quads, ((0, 0), (0, 128 - rope_quads.shape[-1])))
-        rope_out = jnp.where(
-            jnp.arange(rope_quads.shape[0], dtype=jnp.int32)[:, None]
-            < (gathered // native_sc_gather.ROPE_PACKING),
-            rope_quads,
-            poison,
-        )
+        quad_live = row_live[:: native_sc_gather.ROPE_PACKING]
+        rope_out = jnp.where(quad_live[:, None], rope_quads, poison)
     if kv_write is not None:
         return (
             nope_out,

@@ -457,3 +457,77 @@ def test_uncapped_call_packed_gather_bit_identical_end_to_end():
     np.testing.assert_array_equal(run(True), out0)
     np.testing.assert_array_equal(run(True, sparse_mla.PLAIN_BODY_LEVERS), out0)
     np.testing.assert_array_equal(run(False, sparse_mla.PLAIN_BODY_LEVERS), out0)
+
+
+def test_uncapped_dcp_call_skip_dead_and_packed_gather_bit_identical():
+    """`sparse_ragged_paged_attention` on the uncapped DCP SparseCore path (two
+    256-token chunks, prefix-packed per-rank rows with every kv_len from 0 to
+    the full top-k, its gather run by the CPU stand-in on CPU, which poisons
+    every row a dead-stream gather skips): `dcp_gather_skip_dead` and
+    `packed_gather` return the window skip's output and lse bit for bit."""
+    rng = np.random.default_rng(1224)
+    heads, page_size, pages, topk, tokens, chunk = 16, 64, 48, 512, 512, 256
+    cache_tokens = pages * page_size
+    nope_fp8 = jnp.asarray(
+        rng.standard_normal((cache_tokens, NOPE)) * 0.5, jnp.float32
+    ).astype(jnp.float8_e4m3fn)
+    rope_fp8 = jnp.asarray(
+        rng.standard_normal((cache_tokens, 64)) * 0.5, jnp.float32
+    ).astype(jnp.float8_e4m3fn)
+    cache_nope = kv_cache_utils.pack_tokens(nope_fp8, NOPE).reshape(
+        pages, page_size, 128
+    )
+    cache_rope = kv_cache_utils.pack_tokens(rope_fp8, 64).reshape(
+        pages, page_size // 8, 128
+    )
+    q = jnp.asarray(rng.standard_normal((tokens, heads, NOPE)) * 0.25, jnp.bfloat16)
+    q_pe = jnp.asarray(rng.standard_normal((tokens, heads, 64)) * 0.25, jnp.bfloat16)
+    # Stream (16), atom (64) and window (256) edges, empty and full rows.
+    kv_lens = np.resize(
+        [0, 1, 15, 16, 17, 64, 200, 255, 256, 257, 300, 511, 512], tokens
+    )
+    rng.shuffle(kv_lens)
+    topk_np = np.full((tokens, topk), -1, np.int32)
+    for t, kv in enumerate(kv_lens):
+        topk_np[t, :kv] = rng.permutation(cache_tokens)[:kv]
+    page_indices = jnp.asarray(rng.permutation(pages).astype(np.int32))
+
+    def run(**kw):
+        sparse_mla.sparse_ragged_paged_attention.clear_cache()
+        with cpu_interpret.cpu_interpret_context():
+            out, lse = sparse_mla.sparse_ragged_paged_attention(
+                q,
+                cache_nope,
+                cache_rope,
+                jnp.asarray(topk_np),
+                page_indices,
+                jnp.asarray([0, tokens], jnp.int32),
+                jnp.asarray([0, 1, 1], jnp.int32),
+                sm_scale=(NOPE + 64) ** -0.5,
+                k_scale=0.75,
+                return_lse=True,
+                is_dcp_mode=True,
+                lse_mask_empty=True,
+                lse_lane_dense=True,
+                cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+                gather_and_attention_chunk_size=chunk,
+                sparsecore_atoms_per_batch=4,
+                q_pe=q_pe,
+                packed_rope=True,
+                dcp_body_levers=sparse_mla.DCP_UNCAPPED_BODY_DEFAULT,
+                **kw,
+            )
+            out, lse = jax.block_until_ready((out, lse))
+            return np.asarray(out.astype(jnp.float32)), np.asarray(lse)
+
+    out0, lse0 = run()
+    live = kv_lens > 0
+    assert np.isfinite(out0[live]).all() and np.isfinite(lse0[live]).all()
+    for kw in (
+        dict(dcp_gather_skip_dead=4),
+        dict(dcp_gather_skip_dead=4, packed_gather=True),
+        dict(packed_gather=True),
+    ):
+        out1, lse1 = run(**kw)
+        np.testing.assert_array_equal(out1, out0)
+        np.testing.assert_array_equal(lse1, lse0)

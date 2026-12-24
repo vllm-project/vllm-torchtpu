@@ -2466,7 +2466,7 @@ def _attention_kernel(
     )
     # Gathered keys per rope row: four padded quads, or eight in the packed
     # gather output (TPU_SPARSE_MLA_GATHER_PACKED_ROPE; live groups, or the
-    # uncapped non-DCP path, whose whole-tile fetch is layout-agnostic).
+    # uncapped paths, whose tile and kv-rung fetches slice whole 64-key atoms).
     rope_keys_per_row = (
         bkv_sz // cache_kv_rope_hbm_ref.shape[1]
         if sparsecore_layout
@@ -2475,10 +2475,7 @@ def _attention_kernel(
     packed_rope_rows = rope_keys_per_row == 2 * native_sc_gather.ROPE_PACKING
     assert rope_keys_per_row == native_sc_gather.ROPE_PACKING or (
         packed_rope_rows
-        and (
-            group_tab_ref is not None
-            or (capped_windows is None and not is_dcp_mode and not row_widths)
-        )
+        and (group_tab_ref is not None or (capped_windows is None and not row_widths))
     ), (rope_keys_per_row, group_tab_ref, capped_windows, is_dcp_mode)
 
     q_dtype = q_hbm_ref.dtype
@@ -4733,8 +4730,8 @@ def sparse_ragged_paged_attention(
         padded rows the attention body reads, so the scores are unchanged.
         `kv_write` then writes 16-word rope tokens.
       packed_gather: TPU_SPARSE_MLA_GATHER_PACKED_ROPE. On live-group chunks
-        (`mixed_live_gather`), and on every chunk of an uncapped non-DCP
-        SparseCore call, the gather writes each key's 64 rope bytes
+        (`mixed_live_gather`), and on every chunk of an uncapped (DCP or
+        not) SparseCore call, the gather writes each key's 64 rope bytes
         without the 64-byte zero tail, eight keys per row, and the attention
         kernel restores the tail in VMEM (`native_sc_gather.expand_packed_rope`).
         Half the gathered rope bytes cross HBM; every score is unchanged.
@@ -5403,10 +5400,7 @@ def sparse_ragged_paged_attention(
             send_recv_in=send_recv_in,
             packed_rope=packed_rope,
             packed_gather=packed_gather
-            and (
-                group_tab is not None
-                or (sparsecore_layout and topk_cap is None and not is_dcp_mode)
-            ),
+            and (group_tab is not None or (sparsecore_layout and topk_cap is None)),
             out_vmem=out_vmem,
             q_vmem=bool(out_vmem and q_vmem),
             gather_window_cache=window_cache,
@@ -5715,7 +5709,7 @@ def sparse_attention_chunk(
     `packed_rope` (SparseCore layout only): the rope cache holds 16 words per
     token (and `kv_write` writes 16-word rope tokens); the gather returns the
     same padded rows either way.
-    `packed_gather` (with `group_tab`, or uncapped non-DCP SparseCore): the
+    `packed_gather` (with `group_tab`, or uncapped SparseCore): the
     gathered rope buffer holds eight keys per row without the zero tail
     (`dsa_gather_native_sc(packed_out=)`), and so does `pre_gathered`'s.
     `gather_window_cache` (with `group_tab`): `window_indices` is the window
@@ -5747,16 +5741,11 @@ def sparse_attention_chunk(
         raise ValueError("packed_rope requires the sparsecore cache layout")
     if packed_gather and not (
         (group_tab is not None and topk_cap is not None)
-        or (
-            sparsecore_layout
-            and topk_cap is None
-            and not is_dcp_mode
-            and not row_widths
-        )
+        or (sparsecore_layout and topk_cap is None and not row_widths)
     ):
         raise ValueError(
             "packed_gather needs the live-group capped path or the uncapped "
-            "non-DCP SparseCore path"
+            "SparseCore path"
         )
     if gather_window_cache and (group_tab is None or kv_write is not None):
         raise ValueError(
