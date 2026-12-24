@@ -35,6 +35,8 @@
 #   API_TIMING      1: P and D API servers log per-request timing       0
 #   D_STREAM_INTERVAL tokens per D stream chunk (first and last are sent  16
 #                   at once); every chunk costs the proxy a relay
+#   D_TAP           1: D records its expert routing (probes/d_tap); not a   ""
+#                   timing run
 #   D_TRACE_AT      seconds into an AgentX level at which D traces 20   ""
 #                   live steps on every rank (dp16; in D's profile/;
 #                   serving stalls ~1 min, so not for a scored run)
@@ -112,7 +114,7 @@ done_glob=$(outbox "$P_JOB" "$name-p")/done
 # A reused workbench keeps an earlier run's outbox under the same task names: its rc, done and
 # d_addr would end this run before it starts.
 for j in "$P_JOB" "${ds[@]}" "${peers[@]}"; do gcloud storage rm -r -q "$(outbox "$j" "$name-*")" 2>/dev/null || true; done
-d_cmd="D_TRACE_AT=${D_TRACE_AT:-} API_SERVERS=${D_API_SERVERS:-16} API_TIMING=${API_TIMING:-0} STREAM_INTERVAL=${D_STREAM_INTERVAL:-16} P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/$D_TASK"
+d_cmd="D_TAP=${D_TAP:-} D_TRACE_AT=${D_TRACE_AT:-} API_SERVERS=${D_API_SERVERS:-16} API_TIMING=${API_TIMING:-0} STREAM_INTERVAL=${D_STREAM_INTERVAL:-16} P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/$D_TASK"
 d_inbox=() d_globs=
 for i in "${!ds[@]}"; do
   d_inbox[i]=$(inbox "${ds[$i]}"); submit "${d_inbox[i]}" "$name-d" "$d_cmd"

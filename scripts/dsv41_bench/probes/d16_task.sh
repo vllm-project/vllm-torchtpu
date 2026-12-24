@@ -32,6 +32,10 @@ if [[ -n ${D_TRACE_AT:-} ]]; then  # p_task.sh arms 20 coordinated live steps (s
   export PYTHONPATH="$W/scripts/dsv41_bench/server_steps"
   extra+=" --worker-extension-cls server_step_worker.ServerStepWorker --profiler-config {\"profiler\":\"torch\",\"torch_profiler_dir\":\"$OUT/profile\"}"
 fi
+if [[ -n ${D_TAP:-} ]]; then  # routing-count tap (d_tap/decode_tap.py); not a timing arm
+  export PYTHONPATH="$H/d_tap:$W/scripts/dsv41_bench/server_steps" DSV41_ROUTING_TAP_OUT="$OUT/tap"
+  extra+=" --worker-extension-cls decode_tap.TapWorker"
+fi
 # Prompts reach the engine core as one array: decoding, packing and hashing a 300K-token list holds the
 # GIL for ~19 ms on the input thread, and the step loop waits for it (s214a: 0.43 ms off the mean step).
 export VLLM_TPU_PACKED_PROMPT_IDS=1 VLLM_TPU_ENGINE_ARRAY_PROMPT=1
@@ -50,6 +54,15 @@ if (( DSV41_HOST_RANK == 0 )); then
   done
   curl -sf localhost:8200/health > /dev/null || { echo "D failed to start"; exit 4; }
   echo "$POD_IP 8200 16" > "$OUT/pd/d_addr"
+  if [[ -n ${D_TAP:-} ]]; then
+    mkdir -p "$OUT/tap"
+    ( i=0; while kill -0 "$SERVER" 2>/dev/null; do
+        sleep 150; i=$((i + 1))
+        curl -sf --max-time 120 -X POST localhost:8200/collective_rpc -H 'Content-Type: application/json' \
+          -d "{\"method\": \"rt_dump\", \"kwargs\": {\"label\": \"t$i\"}, \"timeout\": 110}" > "$OUT/tap/dump_t$i.json" \
+          || echo "dump t$i rc=$?" >> "$OUT/tap/errors"
+      done ) &
+  fi
 fi
 for _ in $(seq 1440); do  # <= 4 h
   gcloud storage ls "$P_DONE_GLOB" > /dev/null 2>&1 && exit 0
