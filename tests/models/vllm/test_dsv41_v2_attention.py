@@ -509,3 +509,23 @@ def test_indexer_forward_q_projects_then_runs_the_query_op(monkeypatch):
     torch.testing.assert_close(q, qr.repeat(1, 2).reshape(3, 2, 4) + 1)
     assert scale is None
     torch.testing.assert_close(out, weights * 2)
+
+
+@pytest.mark.cpu_test
+def test_router_pin_spaces_derives_from_stage_boundaries():
+    """Encoder router memory spaces follow stage boundaries, not hard-coded layers."""
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.model import _router_pin_spaces
+
+    # Standard split (1, 14, 20):
+    # L0=(1,1), L1..12=(0,1), L13=(1,0), L14..18=(0,1), L19=(1,0), L20=(-1,-1).
+    assert _router_pin_spaces(0, first_split=1, split=14, ced_boundary=20) == (1, 1)
+    assert _router_pin_spaces(5, first_split=1, split=14, ced_boundary=20) == (0, 1)
+    assert _router_pin_spaces(13, first_split=1, split=14, ced_boundary=20) == (1, 0)
+    assert _router_pin_spaces(14, first_split=1, split=14, ced_boundary=20) == (0, 1)
+    assert _router_pin_spaces(19, first_split=1, split=14, ced_boundary=20) == (1, 0)
+    assert _router_pin_spaces(20, first_split=1, split=14, ced_boundary=20) == (-1, -1)
+    # Shifted split (2, 10, 16) moves the pins automatically.
+    assert _router_pin_spaces(1, first_split=2, split=10, ced_boundary=16) == (1, 1)
+    assert _router_pin_spaces(9, first_split=2, split=10, ced_boundary=16) == (1, 0)
+    assert _router_pin_spaces(15, first_split=2, split=10, ced_boundary=16) == (1, 0)
+    assert _router_pin_spaces(16, first_split=2, split=10, ced_boundary=16) == (-1, -1)
