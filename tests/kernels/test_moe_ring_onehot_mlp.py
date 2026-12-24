@@ -127,14 +127,14 @@ def _bits(combine, computed, rows):
     """The outputs a consumer reads: rows past the computed prefix are left
     unwritten by both paths."""
     computed = np.asarray(computed)
-    rows = np.asarray(rows.astype(jnp.float32))
+    rows = np.array(rows.astype(jnp.float32))
     rows[computed == 0] = 0
     return np.asarray(combine.astype(jnp.float32)), computed, rows
 
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
-    ("tokens", "valid"), [(2, 1), (8, 5), (16, 16), (16, None), (32, 25)]
+    ("tokens", "valid"), [(4, 3), (8, 5), (16, 16), (16, None), (32, 25)]
 )
 def test_one_call_is_the_routing_and_gmm_chain_bit_for_bit(tokens, valid):
     _require_tpu()
@@ -170,6 +170,7 @@ def test_applies_only_to_whole_row_tiles_and_lane_chunks():
     args = (jnp.bfloat16, x["w1"], x["w1_scale"], x["w2"], x["w2_scale"], ACT)
     assert onehot_mlp_applies(16, 8, *args)
     assert not onehot_mlp_applies(1, 8, *args)  # 8 routes: half a row tile
+    assert not onehot_mlp_applies(2, 8, *args)  # a 16-row tile: 2 + 15 rows
     assert not onehot_mlp_applies(3, 8, *args)  # 24 routes: 1.5 row tiles
     x = _inputs(16, inter=256)
     args = (jnp.bfloat16, x["w1"], x["w1_scale"], x["w2"], x["w2_scale"], ACT)
