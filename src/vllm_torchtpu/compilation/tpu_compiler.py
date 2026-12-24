@@ -244,6 +244,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     # The depth of the hand-off between pipeline stages: it runs outside the
     # compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
+    "VLLM_TPU_SERIALIZE_COPY_WAIT",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank
@@ -293,6 +294,13 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    # Host-only GC scheduling knobs: never affect compiled model graphs.
+    "VLLM_TPU_GC_AT_WAITS",
+    "VLLM_TPU_GC_FREEZE",
+    "VLLM_TPU_GC_UNTRACK_TOKEN_LISTS",
+    "VLLM_TPU_GC_GEN2_THRESHOLD",
+    "VLLM_TPU_GC_GEN2_PERIOD_S",
+    "VLLM_TPU_GC_CENSUS",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

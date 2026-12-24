@@ -298,3 +298,19 @@ Enable the Raiden backend via `weight_transfer_config=WeightTransferConfig(backe
 | `tpu_raiden_rl_parallelism` | `int >= 1` (`4`) | Default parallel stream count per `RaidenWorkerSync` when `init_info` omits `parallelism`. |
 | `tpu_raiden_rl_bind_ip` | `str` (`""`) | Explicit bind/advertise IP override when `init_info` omits `bind_ip` (falls back to `get_ip()`). |
 | `tpu_raiden_rl_verify_weights` | `bool` (`False`) | Logs bound variable layouts on `init_weight_transfer_engine` and computes per-worker L1 checksums on `update_weights`. |
+
+---
+
+## 9. Prefill/Decode Serving Options (Qwen3.8 configuration)
+
+Host or kernel options of the prefill/decode configuration validated for Qwen3.8. Each defaults to unset or off, which keeps the stock behaviour; a key that changes a compiled program is keyed into the compile cache only when set.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `VLLM_TPU_GC_AT_WAITS` | `False` | Engine core and workers: run due garbage collections while the main thread waits on a message queue or a token copy (runner/gc_at_waits.py). Host-only. |
+| `VLLM_TPU_GC_CENSUS` | `""` | Engine core: held-request counts separated by colons or commas ("0:60:90:120"); the first wait at or above each logs a census of the tracked heap and the length of one generation-2 pass. "" is off. Host-only. |
+| `VLLM_TPU_GC_FREEZE` | `False` | Engine core: gc.freeze() once the engine core is built, before the busy loop (runner/gc_at_waits.py). Host-only. |
+| `VLLM_TPU_GC_GEN2_PERIOD_S` | `0.0` | Engine core: seconds between generation-2 collections run at a message-queue wait; 0 leaves generation 2 to CPython. Host-only. |
+| `VLLM_TPU_GC_GEN2_THRESHOLD` | `0` | Engine core: generation-2 threshold set with the freeze; 0 keeps CPython's. Host-only. |
+| `VLLM_TPU_GC_UNTRACK_TOKEN_LISTS` | `False` | Engine core: untrack a request's prompt and all-token lists when the Request is built. Host-only. |
+| `VLLM_TPU_SERIALIZE_COPY_WAIT` | `False` | Let only one thread synchronize a sampled-token copy at a time (the async-output thread and the deferred previous-results wait share one). |
