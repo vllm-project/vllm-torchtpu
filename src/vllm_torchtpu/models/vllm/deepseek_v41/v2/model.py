@@ -246,6 +246,8 @@ def _get_pinned_router_gate_cls(base_cls: type) -> type:
 
 
 class DeepseekV41DecoderLayer(upstream.DeepseekV4DecoderLayer):
+    _split_proj_mhc: bool = False
+
     def __init__(self, vllm_config, prefix: str = "", **kwargs) -> None:
         layer_idx = upstream.extract_layer_index(prefix)
         ced_enabled, ced_boundary = _ced_config(vllm_config)
@@ -268,28 +270,23 @@ class DeepseekV41DecoderLayer(upstream.DeepseekV4DecoderLayer):
     )
 
     def forward(self, *args, **kwargs):
-        from vllm_torchtpu.layers.adapter import fused_moe_ep
+        from . import split_proj_mhc
 
-        routed_experts = getattr(
-            getattr(getattr(self, "ffn", None), "experts", None),
-            "routed_experts",
-            None,
-        )
-        quant_method = getattr(routed_experts, "quant_method", None)
+        x = args[0] if args else kwargs.get("x")
         if (
-            not getattr(self, "use_sequence_parallel", False)
-            and not getattr(self, "fuse_mhc_all_reduce", False)
-            and getattr(self.attn, "_csa2", False)
-            and getattr(self.attn, "_fused_wo_b", False)
-            and fused_moe_ep.split_proj_mhc_armed_for(quant_method)
+            self._split_proj_mhc
+            and x is not None
+            and isinstance(x, torch.Tensor)
+            and x.ndim >= 1
+            and split_proj_mhc.is_eligible_tokens(x.shape[0])
         ):
-            fused_moe_ep.split_proj_mhc_begin_layer()
+            split_proj_mhc.begin_layer()
             try:
                 out = self._base_forward(*args, **kwargs)
             except BaseException:
-                fused_moe_ep.split_proj_mhc_end_layer(check_empty=False)
+                split_proj_mhc.end_layer(check_empty=False)
                 raise
-            fused_moe_ep.split_proj_mhc_end_layer(check_empty=True)
+            split_proj_mhc.end_layer(check_empty=True)
             return out
         return self._base_forward(*args, **kwargs)
 
@@ -543,6 +540,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
     _current_host_inputs: HostEngramInputs | None = None
     _prefetched_uploads: dict[int, "PreparedEngramUpload"] | None = None
     _hbm_engram_cached: bool | None = None
+    _split_proj_mhc_armed_checked: bool = False
     # Device hashes handed to the stage that runs the HBM Engram layer.
     _stage_engram_hashes: torch.Tensor | None = None
 
@@ -855,6 +853,25 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                             gathered_hashes[:, engram.layer_hash_index]
                         )
 
+    def _arm_split_proj_mhc(self) -> None:
+        """Arm split projection+mHC+MoE overlap once after weights load."""
+        from . import split_proj_mhc
+
+        self._split_proj_mhc_armed_checked = True
+        layers = getattr(self, "layers", None)
+        start_layer = getattr(self, "start_layer", None)
+        end_layer = getattr(self, "end_layer", None)
+        if layers is None or start_layer is None or end_layer is None:
+            return
+        armed = 0
+        for layer_idx in range(start_layer, end_layer):
+            layer = layers[layer_idx]
+            if isinstance(layer, DeepseekV41DecoderLayer):
+                layer._split_proj_mhc = split_proj_mhc.try_arm_layer(layer)
+                armed += int(layer._split_proj_mhc)
+        if armed:
+            logger.info("Armed split_proj_mhc_ag overlap on %d decoder layers", armed)
+
     def forward(
         self,
         input_ids,
@@ -863,6 +880,8 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         inputs_embeds=None,
         lookback_token_ids=None,
     ):
+        if not getattr(self, "_split_proj_mhc_armed_checked", True):
+            self._arm_split_proj_mhc()
         if not self._raw_dma_enabled:
             return self._forward_impl(
                 input_ids,

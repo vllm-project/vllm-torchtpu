@@ -696,11 +696,9 @@ def project_out(
     """``wo_b(wo_a(output))``; ``wb`` is the canonical ``[k, n]`` FP8 weight
     with a per-channel ``[n]`` scale. Rows past ``output``'s are zero
     padding (`output_projection.padded_rows`)."""
-    from vllm_torchtpu.layers.adapter import fused_moe_ep
+    from . import split_proj_mhc
 
-    placeholder = fused_moe_ep.split_proj_mhc_maybe_defer_project_out(
-        output, wa, sa, wb, sb
-    )
+    placeholder = split_proj_mhc.maybe_defer_project_out(output, wa, sa, wb, sb)
     if placeholder is not None:
         return placeholder
     return _ops["project_out"](output, wa, sa, wb, sb)
