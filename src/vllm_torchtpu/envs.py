@@ -555,6 +555,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_EXCHANGE_ASYNC: bool = False
     TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER: bool = False
     TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS: int = 0
+    TPU_MINIMAX_M3_HP_CANDIDATE_WORDS: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_SC: str = ""
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT: str = ""
@@ -4018,6 +4019,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per token; the same cache bytes). 0 = off.
     "TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS", 0
+    ),
+    # Head-parallel steps exchange each KV head's candidate lists as int32
+    # candidate words (msa_dcp.candidate_words: the scores' f32 bits, block
+    # ids two per word; 3/4 of the bytes), written slot-major by one Pallas
+    # pass and merged where they land. Same selection bits.
+    "TPU_MINIMAX_M3_HP_CANDIDATE_WORDS": env_bool(
+        "TPU_MINIMAX_M3_HP_CANDIDATE_WORDS", default=False
     ),
     # SCALES=1: the (synchronous) page exchange also copies each live page's
     # K/V scale rows of the destination's KV head by remote DMA, in place of
