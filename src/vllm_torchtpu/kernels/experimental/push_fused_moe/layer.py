@@ -936,11 +936,14 @@ def fused_ep_moe_push(
         routing_inputs = None
         routing = None
         pair_slab = None
+        # One row scale per slab_row entry, where the pair kernel built them.
+        pair_bits = None
         scale_rows = act_scale_slab_rows(ragged_stride)
         if wide_pairs:
-            # The per-pair lookups, from the payload's ranked pairs.
+            # The per-pair lookups and row scales, from the payload's ranked
+            # pairs.
             assert shard_tables is not None
-            pos_k, mirror_k, slab_row = build_pair_rows(
+            pos_k, mirror_k, slab_row, *bits = build_pair_rows(
                 exchange_slab,
                 *shard_tables[4],
                 me,
@@ -949,8 +952,15 @@ def fused_ep_moe_push(
                 topk=topk,
                 e_total=e_total,
                 shard_stride=ragged_stride,
+                # Only a padded step needs the bits laid out like its slab
+                # rows; a whole-tile step keeps the row scales' repeat.
+                scale_at=layout[0]
+                if form.quantized_activations
+                and (t_local * topk) % (8 * HIDDEN_LANE_BLOCK)
+                else None,
             )
             pair_tables = (pos_k, mirror_k)
+            pair_bits = bits[0] if bits else None
         elif (
             kernel_plan_tables
             and pair_kernel
@@ -1008,19 +1018,20 @@ def fused_ep_moe_push(
         # the expert kernel, which reads the slab, cannot start before it.
         # The pair kernel's finished slab takes the slab rows' place.
         slab_in = slab_row if pair_slab is None else pair_slab
+        scale_in = scale_bits_g if pair_bits is None else pair_bits
         if early_scale_scatter == 2:
             # Nor behind the pre-push: the scatter may take the SparseCore
             # first; the light pre-push still lands under the shared expert.
-            slab_in, scale_bits_g = lax.optimization_barrier((slab_in, scale_bits_g))
+            slab_in, scale_in = lax.optimization_barrier((slab_in, scale_in))
         elif early_scale_scatter:
             # The shared expert joins after the scatter instead (below), so
             # the scatter's SparseCore work can run under it.
-            slab_in, scale_bits_g, slab = lax.optimization_barrier(
-                (slab_in, scale_bits_g, slab)
+            slab_in, scale_in, slab = lax.optimization_barrier(
+                (slab_in, scale_in, slab)
             )
         else:
-            slab_in, scale_bits_g, slab, *shared_out = lax.optimization_barrier(
-                (slab_in, scale_bits_g, slab) + shared_out
+            slab_in, scale_in, slab, *shared_out = lax.optimization_barrier(
+                (slab_in, scale_in, slab) + shared_out
             )
         # The activation row scale, scattered onto the slab row each routed
         # pair computes on (v2's scale slab; see there).
@@ -1028,12 +1039,20 @@ def fused_ep_moe_push(
             scale_slab = slab_in
         elif form.quantized_activations:
             slab_row = slab_in
-            scale_bits = (
-                _repeat_bits(cast(jax.Array, scale_bits_g), topk)
-                if matmul_scale_repeat
-                else jnp.repeat(cast(jax.Array, scale_bits_g), topk)
-            )
-            if onehot_scale_slab and slab_row.size <= ONEHOT_SCALE_SLAB_MAX_PAIRS:
+            if pair_bits is not None:
+                scale_bits = scale_in
+            elif matmul_scale_repeat:
+                scale_bits = _repeat_bits(cast(jax.Array, scale_in), topk)
+            else:
+                scale_bits = jnp.repeat(cast(jax.Array, scale_in), topk)
+            if onehot_scale_slab and T * topk <= ONEHOT_SCALE_SLAB_MAX_PAIRS:
+                if slab_row.size != T * topk:
+                    # The pair rows kernel pads each source's pairs to whole
+                    # tiles; the padding points off the slab.
+                    slab_row, scale_bits = (
+                        a.reshape(ep, -1)[:, : t_local * topk].reshape(-1)
+                        for a in (slab_row, scale_bits)
+                    )
                 scale_slab = _scale_slab_onehot(slab_row, scale_bits, scale_rows)
             else:
                 scale_slab = lax.bitcast_convert_type(

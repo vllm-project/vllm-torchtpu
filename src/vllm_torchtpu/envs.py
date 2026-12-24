@@ -1337,8 +1337,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "MOE_FUSED_EP_PUSH_PAIR_KERNEL", default=True
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push with EXCHANGE_TABLES and KERNEL_PLAN_TABLES:
-    # a prefill-sized step's per-pair plan tables and local expert sort come
-    # from two kernels instead of ~60 XLA ops and an argsort.
+    # a step of more than 128 routed pairs a shard (the decode buckets from 48
+    # tokens a shard up) takes its per-pair plan tables, activation row scales
+    # and local expert sort from two kernels instead of ~40 XLA ops.
     "MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL": env_bool(
         "MOE_FUSED_EP_PUSH_WIDE_PAIR_KERNEL", default=True
     ),
