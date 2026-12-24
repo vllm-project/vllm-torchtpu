@@ -13,7 +13,7 @@ call `apply(stage, model_config=..., vllm_config=...)` to apply them.
 | `plugin_load` | `vllm_torchtpu.layers.register_layers` (vLLM general plugin), in every process before it builds a `VllmConfig` | vLLM config-validation patches that must be in place before the API server validates the parallel config, e.g. `_patch_vllm_gqa_dcp_limit`, and patches of vLLM's engine-argument resolution in `EngineArgs.create_engine_config`, e.g. `install_device_ids_patch`. |
 | `pre_register` | `TpuPlatform.pre_register_and_update`, before `EngineArgs` builds the first `VllmConfig` | `VllmConfig` patches whose effect must precede `TpuPlatform.check_and_update_config` in `VllmConfig.__post_init__`. |
 | `platform_activation` | `TpuPlatform.check_and_update_config`, `distributed.ray_dp_actor._setup_actor` | Shared TPU patches and model-specific patches with `vllm_config.model_config` and `vllm_config`. |
-| `engine_core` | `_run_engine_core_with_tpu_patches`, `distributed.ray_dp_actor._setup_actor` | Scheduler, KV-cache, offloading, and multimodal patches before the original engine-core entry point. |
+| `engine_core` | `_run_engine_core_with_tpu_patches`, `distributed.ray_dp_actor._setup_actor` | Scheduler, KV-cache, offloading, and multimodal patches before the original engine-core entry point, with `vllm_config`. |
 | `worker_init` | `TPUWorker.__init__`, before `WorkerBase.__init__` | Shared patches in each worker, including spawned workers. |
 | `model_load` | `TPUWorker.load_model`, before the model runner loads the model | Model-specific patches with `self.model_config` and `self.vllm_config`. |
 

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import dataclasses
 import math
 import os
 import pickle
@@ -32,6 +33,7 @@ from vllm.config import (
     LoRAConfig,
     ModelConfig,
     ParallelConfig,
+    PassConfig,
     VllmConfig,
 )
 from vllm.config.aux_output import AuxOutputConfig
@@ -492,7 +494,7 @@ class TestTpuPlatform:
                 ("platform_activation",),
                 {"model_config": config.model_config, "vllm_config": config},
             ),
-            ("apply", ("engine_core",), {}),
+            ("apply", ("engine_core",), {"vllm_config": config}),
             ("executor", (config,), {}),
             ("chunks", (config,), {}),
             ("kv", (), {}),
@@ -714,6 +716,27 @@ class TestTpuPlatform:
             # deployments alike.
             vllm_config.kv_transfer_config = MagicMock()
             assert unified_kv_layout_enabled(vllm_config)
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_disables_cuda_pass_config_attrs(
+        self, mock_prepare_env, mock_apply_patches, vllm_config
+    ):
+        all_pass_attrs = tuple(
+            f.name for f in dataclasses.fields(PassConfig) if f.type is bool
+        )
+        assert all_pass_attrs
+
+        pass_config = PassConfig()
+        for attr in all_pass_attrs:
+            setattr(pass_config, attr, True)
+            assert getattr(pass_config, attr) is True
+        vllm_config.compilation_config.pass_config = pass_config
+        TpuPlatform.check_and_update_config(vllm_config)
+        for attr in all_pass_attrs:
+            assert getattr(vllm_config.compilation_config.pass_config, attr) is False
 
     @pytest.mark.parametrize("method", ["block", "fly"])
     @patch("vllm_torchtpu.patch_registry.apply")
@@ -2518,6 +2541,7 @@ def test_check_and_update_config_keeps_declared_splitting_ops(
         )
 
     assert vllm_config.compilation_config.splitting_ops == expected
+    assert vllm_config.compilation_config.pass_config.fuse_rope_kvcache_cat_mla is False
     # Running the hook again neither drops nor duplicates a boundary.
     TpuPlatform.check_and_update_config(vllm_config)
     assert vllm_config.compilation_config.splitting_ops == expected
@@ -2638,7 +2662,9 @@ def test_engine_core_stage_precedes_original_entrypoint(monkeypatch, config):
     monkeypatch.setattr(
         pp_chunk_scheduler, "patch_engine_core_for_pp_chunks", record("chunks")
     )
-    monkeypatch.setattr(patch_registry, "apply", lambda stage: events.append(stage))
+    monkeypatch.setattr(
+        patch_registry, "apply", lambda stage, **kwargs: events.append((stage, kwargs))
+    )
     run = Mock(side_effect=lambda *args, **kwargs: events.append((args, kwargs)))
     monkeypatch.setattr(
         EngineCoreProc, "_tpu_original_run_engine_core", run, raising=False
@@ -2648,7 +2674,7 @@ def test_engine_core_stage_precedes_original_entrypoint(monkeypatch, config):
     assert events == [
         "features",
         "chips",
-        "engine_core",
+        ("engine_core", {"vllm_config": config}),
         "executor",
         "chunks",
         (("engine",), {"rank": 2, **kwargs}),

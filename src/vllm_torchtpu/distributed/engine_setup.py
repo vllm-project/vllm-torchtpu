@@ -35,7 +35,7 @@ def setup_engine_core(
             model_config=vllm_config.model_config,
             vllm_config=vllm_config,
         )
-    patch_registry.apply("engine_core")
+    patch_registry.apply("engine_core", vllm_config=vllm_config)
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
     from vllm_torchtpu.distributed.pp_engine import patch_executor_for_pp_buffered
 
