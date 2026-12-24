@@ -1,0 +1,867 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Host tier in size classes: one Raiden store for each set of pool regions.
+
+Turned on by VLLM_TPU_OFFLOAD_TIER_CLASSES=1. Without the flag one store holds every
+offloaded group, and an entry moves one row of every pool region on every stage,
+whatever its group uses. With it, the offloaded groups are split into classes by what
+they hold (main KV, compressed keys, GDN state, PLE state; via the model's
+registered ``tier_group_kind`` hook) and by the pool regions their layers occupy on
+each worker, as the model's own group-to-layer plan places them
+(``kv_cache_materializer.layer_to_pool_index`` over each worker's KV cache config). Each
+class is its own ``KVCacheStore`` with its own controller port (27800 up by default,
+below the ephemeral port range), LRU, directory and host rows, and a worker registers
+with a class only the regions that class's groups use on its stage. On the served
+prefill (PP8 TP1) the classes are ``main``, ``keys``, ``gdn-ab`` (GDN groups A and B),
+``gdn-c`` and ``ple``, with 12, 12, 12, 12 and 1 regions over 8, 8, 8, 8 and 1 workers;
+the startup check holds the derived plan to that table.
+
+With ``VLLM_TPU_OFFLOAD_TIER_KEY_ROWS=1`` the ``keys`` class keeps only the keys'
+leading bytes of each page: its regions are registered as views of ``page / live`` times
+as many rows, and block ``b``'s keys are device row ``b * page / live``. That
+translation lives in the class manager's call into Raiden
+(``RaidenOffloadingManager._expand_device_blocks``); keys, host slots and the IDs this
+module reports are the scheduler's.
+
+Scheduler side, ``TieredOffloadingManager`` routes each key to its class by group. A
+store or load job is split into one child job a class, under the parent's job ID in each
+class manager. The rules of a split job:
+
+- Each class manager keeps its own admissions and pins and finalizes its child exactly
+  once. The parent releases nothing.
+- A prepare that fails part way gives back only the pins it took itself: those of the
+  classes prepared before the one that failed, which released its own.
+- The parent is terminal only when every child it launched is, and succeeds only if all
+  did. A child whose launch is refused finalizes at once; the parent still waits for the
+  others.
+- A failed parent load reports every scheduler block ID of the job, the destinations of
+  children that succeeded included.
+- Host entries a successful child wrote stay; "not loaded" is the scheduler's completion
+  state for the job.
+
+Capacities are fixed at startup from the one byte budget (``cpu_bytes_to_use``) and one
+ratio of token-blocks to checkpoints (``VLLM_TPU_OFFLOAD_TIER_CLASS_RATIO``). With M
+token-blocks and C checkpoints, an attention class holds M entries a group and a state
+class C entries a group, and M x (bytes of a token-block's entries) + C x (bytes of a
+checkpoint's entries) fits the budget.
+
+Scope: the local host DRAM tier. The flag is refused with a global registry, a peer
+store group, a storage tier or a shared-memory host pool: the classes register different
+region counts by stage, and Raiden's transfer spec for those paths wants equal worker
+geometry.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, replace
+from typing import Any
+
+from vllm.v1.kv_offload.base import (
+    CanonicalKVCacheRef,
+    CanonicalKVCaches,
+    LoadStoreSpec,
+    LookupResult,
+    OffloadingEvent,
+    OffloadingManager,
+    OffloadingWorker,
+    OffloadKey,
+    PrepareStoreOutput,
+    ReqContext,
+    RequestOffloadingContext,
+    ScheduleEndContext,
+    TransferResult,
+    get_offload_group_idx,
+)
+
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.offload import raiden_store
+from vllm_torchtpu.offload.raiden_store import (
+    AdmissionOp,
+    FinishedJob,
+    RaidenLoadStoreSpec,
+    RaidenOffloadingManager,
+)
+
+logger = init_logger(__name__)
+
+# Order of the classes (and of their controller ports): by kind, then by first group.
+KIND_ORDER = ("main", "keys", "gdn", "ple")
+STATE_KINDS = ("gdn", "ple")
+
+# The served prefill's classes (Qwen3.8-Flash, PP8 TP1): regions summed over the
+# workers, and workers registered.
+SERVED_CLASSES = {
+    "main": (12, 8),
+    "keys": (12, 8),
+    "gdn-ab": (12, 8),
+    "gdn-c": (12, 8),
+    "ple": (1, 1),
+}
+
+
+@dataclass(frozen=True)
+class TierClass:
+    """One host-tier class: its groups and the pool regions they occupy by worker."""
+
+    name: str
+    index: int
+    kind: str
+    groups: tuple[int, ...]
+    # Per worker, in the order of the recorded per-worker configs: the pool region
+    # indices this class's groups use.
+    worker_regions: tuple[tuple[int, ...], ...]
+    # Host bytes one region contributes to an entry.
+    row_bytes: int
+    # Device rows a scheduler page spans in this class's registered views (1: whole-page
+    # rows).
+    rows_per_page: int = 1
+    # A mirror class (merged compressed keys) holds a second copy-set of another
+    # class's groups: every key of those groups is stored, loaded, and looked up
+    # in both. Its views start ``row_offset`` rows into each region.
+    mirror: bool = False
+    row_offset: int = 0
+
+    @property
+    def per_checkpoint(self) -> bool:
+        return self.kind in STATE_KINDS
+
+    @property
+    def num_workers(self) -> int:
+        return sum(1 for regions in self.worker_regions if regions)
+
+    @property
+    def num_regions(self) -> int:
+        return sum(len(regions) for regions in self.worker_regions)
+
+    @property
+    def bytes_per_entry(self) -> int:
+        return self.num_regions * self.row_bytes
+
+
+@dataclass(frozen=True)
+class TierPlan:
+    """The classes and their fixed capacities (entries) for one byte budget."""
+
+    classes: tuple[TierClass, ...]
+    budget: int
+    ratio: float
+    token_blocks: int
+    checkpoints: int
+
+    def capacity(self, tier_class: TierClass) -> int:
+        unit = self.checkpoints if tier_class.per_checkpoint else self.token_blocks
+        return len(tier_class.groups) * unit
+
+    def describe(self) -> str:
+        return "; ".join(
+            f"{c.name}: groups {list(c.groups)}, regions by worker "
+            f"{[len(r) for r in c.worker_regions]} "
+            f"({c.num_regions} over {c.num_workers} workers), "
+            f"{c.bytes_per_entry} B an entry, {self.capacity(c)} entries"
+            for c in self.classes
+        )
+
+
+def worker_group_regions(kv_cache_config: Any, group_id: int) -> tuple[int, ...]:
+    """Pool regions a group's layers occupy on one worker, by that worker's plan."""
+    from vllm_torchtpu.kv_cache_materializer import layer_to_pool_index
+
+    index = layer_to_pool_index(kv_cache_config)
+    return tuple(
+        sorted(
+            {
+                index[name]
+                for name in kv_cache_config.kv_cache_groups[group_id].layer_names
+            }
+        )
+    )
+
+
+def build_tier_plan(
+    worker_configs: Sequence[Any],
+    group_ids: Iterable[int],
+    group_kind: Callable[[Any, list[str]], str],
+    budget: int,
+    ratio: float,
+    key_row_bytes: int | None = None,
+    merged_key_row_bytes: int | None = None,
+) -> TierPlan:
+    """Splits the offloaded groups into classes and sizes them.
+
+    Classes are grouped by kind and by per-worker region set.
+
+    ``group_kind(spec, layer_names)`` names what a group holds.
+    ``key_row_bytes``, when set, is the live bytes of a compressed-key page: the
+    ``keys`` class then keeps that many bytes per region instead of the full page.
+    ``merged_key_row_bytes``, when set (no compressed-key group; each attention
+    layer's keys for block ``b`` sit at row ``cols * num_blocks + b`` of its
+    main-KV region, with ``cols = page / merged_key_row_bytes``), adds a
+    ``keys`` mirror class over the ``main`` class's groups and regions.
+    """
+    if not worker_configs:
+        raise ValueError("host tier classes: no per-worker KV cache configs recorded")
+    if ratio <= 0:
+        raise ValueError(
+            "host tier classes: the token-block to checkpoint ratio must be "
+            f"positive, got {ratio}"
+        )
+    pages = {
+        group.kv_cache_spec.page_size_bytes
+        for cfg in worker_configs
+        for group in cfg.kv_cache_groups
+    }
+    if len(pages) != 1:
+        raise ValueError(
+            f"host tier classes need one uniform pool page, got {sorted(pages)}"
+        )
+    (page,) = pages
+    buckets: dict[tuple[str, tuple[tuple[int, ...], ...]], list[int]] = {}
+    kinds: dict[int, str] = {}
+    for gid in sorted(set(group_ids)):
+        names = [
+            name
+            for cfg in worker_configs
+            for name in cfg.kv_cache_groups[gid].layer_names
+        ]
+        kind = group_kind(worker_configs[0].kv_cache_groups[gid].kv_cache_spec, names)
+        if kind not in KIND_ORDER:
+            raise ValueError(
+                f"host tier classes: group {gid} has unknown kind {kind!r}"
+            )
+        kinds[gid] = kind
+        signature = tuple(worker_group_regions(cfg, gid) for cfg in worker_configs)
+        buckets.setdefault((kind, signature), []).append(gid)
+    ordered = sorted(
+        buckets.items(), key=lambda item: (KIND_ORDER.index(item[0][0]), min(item[1]))
+    )
+    classes: list[TierClass] = []
+    for index, ((kind, signature), groups) in enumerate(ordered):
+        name = kind
+        if sum(1 for (other, _) in buckets if other == kind) > 1:
+            of_kind = sorted(g for g, k in kinds.items() if k == kind)
+            name = f"{kind}-" + "".join(
+                chr(ord("a") + of_kind.index(g)) for g in groups
+            )
+        row_bytes, rows_per_page = page, 1
+        if kind == "keys" and key_row_bytes is not None:
+            if key_row_bytes <= 0 or page % key_row_bytes:
+                raise ValueError(
+                    f"host tier classes: compressed-key rows of {key_row_bytes} B "
+                    f"do not tile a {page} B page"
+                )
+            row_bytes, rows_per_page = key_row_bytes, page // key_row_bytes
+        classes.append(
+            TierClass(
+                name=name,
+                index=index,
+                kind=kind,
+                groups=tuple(groups),
+                worker_regions=signature,
+                row_bytes=row_bytes,
+                rows_per_page=rows_per_page,
+            )
+        )
+    if merged_key_row_bytes is not None:
+        classes = _with_merged_key_mirror(
+            classes, page, merged_key_row_bytes, worker_configs
+        )
+    token = sum(
+        len(c.groups) * c.bytes_per_entry for c in classes if not c.per_checkpoint
+    )
+    ckpt = sum(len(c.groups) * c.bytes_per_entry for c in classes if c.per_checkpoint)
+    if ckpt == 0:
+        checkpoints, token_blocks = 0, int(budget // token)
+    elif token == 0:
+        checkpoints, token_blocks = int(budget // ckpt), 0
+    else:
+        checkpoints = int(budget // (ratio * token + ckpt))
+        token_blocks = int(ratio * checkpoints)
+    plan = TierPlan(
+        classes=tuple(classes),
+        budget=budget,
+        ratio=ratio,
+        token_blocks=token_blocks,
+        checkpoints=checkpoints,
+    )
+    empty = [c.name for c in classes if plan.capacity(c) <= 0 or c.num_workers == 0]
+    if empty:
+        raise ValueError(
+            f"host tier classes: budget {budget} B leaves no entry (or no worker) "
+            f"for {empty}: {plan.describe()}"
+        )
+    return plan
+
+
+def _with_merged_key_mirror(
+    classes: list[TierClass], page: int, row_bytes: int, worker_configs: Sequence[Any]
+) -> list[TierClass]:
+    """``classes`` with a ``keys`` mirror of the ``main`` class right after it."""
+    if row_bytes <= 0 or page % row_bytes:
+        raise ValueError(
+            f"host tier classes: merged compressed-key rows of {row_bytes} B do not "
+            f"tile a {page} B page"
+        )
+    if any(c.kind == "keys" for c in classes):
+        raise ValueError(
+            "host tier classes: merged compressed keys, yet a compressed-key group "
+            "is planned"
+        )
+    mains = [c for c in classes if c.kind == "main"]
+    if len(mains) != 1:
+        raise ValueError(
+            "host tier classes: merged compressed keys need exactly one main-KV class, "
+            f"got {[c.name for c in mains]}"
+        )
+    blocks = {cfg.num_blocks for cfg in worker_configs}
+    if len(blocks) != 1:
+        raise ValueError(
+            "host tier classes: merged compressed keys need one block count, "
+            f"got {blocks}"
+        )
+    (num_blocks,) = blocks
+    (main,) = mains
+    mirror = TierClass(
+        name="keys",
+        index=0,
+        kind="keys",
+        groups=main.groups,
+        worker_regions=main.worker_regions,
+        row_bytes=row_bytes,
+        rows_per_page=1,
+        mirror=True,
+        row_offset=(page // row_bytes) * num_blocks,
+    )
+    at = classes.index(main) + 1
+    out = classes[:at] + [mirror] + classes[at:]
+    return [replace(c, index=i) for i, c in enumerate(out)]
+
+
+def check_served_plan(plan: TierPlan) -> None:
+    """Holds the derived classes to the reviewed served table."""
+    got = {c.name: (c.num_regions, c.num_workers) for c in plan.classes}
+    if got != SERVED_CLASSES:
+        raise ValueError(
+            "VLLM_TPU_OFFLOAD_TIER_CLASSES: the model's plan gives classes "
+            f"(regions, workers) {got}, not the served prefill's {SERVED_CLASSES}. "
+            "The classes are sized and validated for that "
+            "geometry only."
+        )
+
+
+@dataclass
+class _Parent:
+    """A split job: the scheduler's view and the classes still running a child."""
+
+    op: AdmissionOp
+    req_id: str | None
+    keys: list[OffloadKey]
+    device_block_ids: list[int]
+    waiting: set[int]
+    failed: bool = False
+
+
+class TieredOffloadingManager(OffloadingManager):
+    """Scheduler-side manager over one ``RaidenOffloadingManager`` per host-tier class.
+
+    Presents the single manager's surface to the connector: every key goes to its class
+    by group, and every job is split into one child a class under the same job ID (rules
+    in the module docstring).
+    """
+
+    def __init__(
+        self,
+        plan: TierPlan,
+        managers: Sequence[RaidenOffloadingManager],
+    ):
+        assert len(managers) == len(plan.classes)
+        self._plan = plan
+        self._classes = plan.classes
+        self._managers = list(managers)
+        self._class_of_group = {
+            g: c.index for c in plan.classes if not c.mirror for g in c.groups
+        }
+        # Mirror classes (merged compressed keys) by the groups they copy.
+        self._mirrors_of_group: dict[int, tuple[int, ...]] = {}
+        for c in plan.classes:
+            if c.mirror:
+                for g in c.groups:
+                    self._mirrors_of_group[g] = self._mirrors_of_group.get(g, ()) + (
+                        c.index,
+                    )
+        self._parents: dict[int, _Parent] = {}
+        self._finished: list[FinishedJob] = []
+        self._load_keys = [0] * len(managers)
+        # Read by lookup_log and tests the way they read the single manager.
+        self._block_status = managers[0]._block_status
+        self._key_namespace = managers[0]._key_namespace
+        self._telemetry_last: tuple[float, list[tuple[int, int]]] | None = None
+
+    @property
+    def classes(self) -> tuple[TierClass, ...]:
+        return self._classes
+
+    @property
+    def managers(self) -> list[RaidenOffloadingManager]:
+        return self._managers
+
+    # -- routing ------------------------------------------------------------
+
+    def class_of(self, key: OffloadKey) -> int:
+        group = get_offload_group_idx(key)
+        try:
+            return self._class_of_group[group]
+        except KeyError:
+            raise KeyError(
+                f"host tier classes: group {group} belongs to no class"
+            ) from None
+
+    def classes_of(self, key: OffloadKey) -> tuple[int, ...]:
+        """The key's class, then the mirror classes that also hold it."""
+        c = self.class_of(key)
+        if not self._mirrors_of_group:
+            return (c,)
+        return (c,) + self._mirrors_of_group.get(get_offload_group_idx(key), ())
+
+    def _split(
+        self, keys: Iterable[OffloadKey], device_block_ids: Sequence[int] | None = None
+    ) -> dict[int, tuple[list[OffloadKey], list[int]]]:
+        """Keys (and their block IDs) by class, each class keeping the job's order. A
+        key of a mirrored group goes to its class and to each mirror."""
+        parts: dict[int, tuple[list[OffloadKey], list[int]]] = {}
+        for i, key in enumerate(keys):
+            for c in self.classes_of(key):
+                ks, ids = parts.setdefault(c, ([], []))
+                ks.append(key)
+                if device_block_ids is not None:
+                    ids.append(device_block_ids[i])
+        return dict(sorted(parts.items()))
+
+    def _runs(self, keys: Sequence[OffloadKey]) -> list[tuple[int, list[OffloadKey]]]:
+        """Maximal runs of consecutive keys of one class, in order."""
+        runs: list[tuple[int, list[OffloadKey]]] = []
+        for key in keys:
+            c = self.class_of(key)
+            if runs and runs[-1][0] == c:
+                runs[-1][1].append(key)
+            else:
+                runs.append((c, [key]))
+        return runs
+
+    # -- OffloadingManager contract -------------------------------------------
+
+    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+        for manager in self._managers:
+            manager.on_new_request(req_context)
+        return RequestOffloadingContext()
+
+    def on_request_finished(self, req_context: ReqContext) -> None:
+        for manager in self._managers:
+            manager.on_request_finished(req_context)
+
+    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+        classes = self.classes_of(key)
+        result = self._managers[classes[0]].lookup(key, req_context)
+        if len(classes) == 1 or result == LookupResult.MISS:
+            return result
+        # A mirrored key hits only where every copy does.
+        results = [result] + [
+            self._managers[c].lookup(key, req_context) for c in classes[1:]
+        ]
+        for worst in (LookupResult.MISS, LookupResult.RETRY, LookupResult.HIT_PENDING):
+            if worst in results:
+                return worst
+        return LookupResult.HIT
+
+    def host_resident_prefix(self, keys: list[OffloadKey]) -> int:
+        resident = 0
+        for c, run in self._runs(list(keys)):
+            found = self._managers[c].host_resident_prefix(run)
+            for m in self._mirrors_of_group.get(get_offload_group_idx(run[0]), ()):
+                if found:
+                    found = min(
+                        found, self._managers[m].host_resident_prefix(run[:found])
+                    )
+            resident += found
+            if found < len(run):
+                break
+        return resident
+
+    def touch(self, keys, req_context: ReqContext) -> None:
+        for c, (ks, _) in self._split(keys).items():
+            self._managers[c].touch(ks, req_context)
+
+    def demote_keys(self, keys: Iterable[OffloadKey]) -> int:
+        """Demote any SLRU-protected keys back to probation (0 when SLRU off)."""
+        total = 0
+        for c, (ks, _) in self._split(keys).items():
+            fn = getattr(self._managers[c], "demote_keys", None)
+            if callable(fn):
+                total += int(fn(ks))
+        return total
+
+    def prepare_load(self, keys, req_context: ReqContext) -> LoadStoreSpec:
+        keys = list(keys)
+        taken: list[tuple[int, RaidenLoadStoreSpec]] = []
+        for c, (ks, _) in self._split(keys).items():
+            spec = self._managers[c].prepare_load(ks, req_context)
+            assert isinstance(spec, RaidenLoadStoreSpec)
+            if not spec.pinned:
+                # This class gave back its own partial pins; give back the
+                # classes prepared before it, nothing else.
+                for done, done_spec in taken:
+                    self._managers[done].unwind_prepared_load(done_spec)
+                return RaidenLoadStoreSpec(keys, pinned=False)
+            taken.append((c, spec))
+        key_sources = {}
+        for _, spec in taken:
+            key_sources.update(spec.key_sources)
+        return RaidenLoadStoreSpec(keys, key_sources=key_sources)
+
+    def prepare_store(self, keys, req_context: ReqContext) -> PrepareStoreOutput | None:
+        keys = list(keys)
+        outputs: list[tuple[int, PrepareStoreOutput]] = []
+        for c, (ks, _) in self._split(keys).items():
+            output = self._managers[c].prepare_store(ks, req_context)
+            if output is None:
+                for done, done_output in outputs:
+                    self._managers[done].on_store_job_cancelled(
+                        list(done_output.keys_to_store)
+                    )
+                return None
+            outputs.append((c, output))
+        # Keep a mirrored key when any of its copies needs storing: an already
+        # resident sibling pins in place and finishes with no DMA save, while
+        # the missing copy is repaired.
+        picked = {k for _, output in outputs for k in output.keys_to_store}
+        keys_to_store = [k for k in keys if k in picked]
+        return PrepareStoreOutput(
+            keys_to_store=keys_to_store,
+            store_spec=RaidenLoadStoreSpec(keys_to_store),
+            evicted_keys=[],
+        )
+
+    def set_victim_mode(self, on: bool) -> None:
+        for manager in self._managers:
+            manager.set_victim_mode(on)
+
+    def set_exclusive_restore(self, on: bool) -> None:
+        """Each class evicts its part of a load only once the whole parent
+        succeeded: a failed parent recomputes every block, so no class may
+        have dropped its host copy (``RaidenOffloadingManager.excl_resolve``)."""
+        for manager in self._managers:
+            manager.set_exclusive_restore(on, defer=True)
+        self.__dict__["_excl"] = bool(on)
+
+    def excl_stats(self) -> list[dict[str, int]]:
+        return [manager.excl_stats() for manager in self._managers]
+
+    def prepare_victim_store(self, keys) -> list[OffloadKey]:
+        keys = list(keys)
+        picked: set[OffloadKey] = set()
+        for c, (ks, _) in self._split(keys).items():
+            picked.update(self._managers[c].prepare_victim_store(ks))
+        return [k for k in keys if k in picked]
+
+    def take_events(self) -> list[OffloadingEvent]:
+        return [event for manager in self._managers for event in manager.take_events()]
+
+    def on_schedule_end(self, context: ScheduleEndContext) -> None:
+        for manager in self._managers:
+            manager.on_schedule_end(context)
+
+    def reset_cache(self) -> None:
+        raise NotImplementedError(
+            "TPURaidenOffloadingConnector: external cache reset is not supported "
+            "by the Raiden offload store."
+        )
+
+    def has_pending_work(self) -> bool:
+        return bool(self._parents) or any(m.has_pending_work() for m in self._managers)
+
+    def shutdown(self) -> None:
+        for manager in self._managers:
+            manager.shutdown()
+
+    # -- the lookup log's probe surface ----------------------------------------
+
+    def _sub_hashes(self, key: OffloadKey) -> list[bytes]:
+        return self._managers[self.class_of(key)]._sub_hashes(key)
+
+    def _class_of_sub_hash(self, sub_hash: bytes) -> int:
+        group = int.from_bytes(sub_hash[-8:-4], "big", signed=False)
+        return self._class_of_group[group]
+
+    def _probe(
+        self, sub_hashes: list[bytes], *, enable_global: bool = False
+    ) -> list[tuple[bytes, Any]]:
+        """Probes like the single store: class runs in order, up to the first miss."""
+        out: list[tuple[bytes, Any]] = []
+        run: list[bytes] = []
+        for i, sub_hash in enumerate(sub_hashes):
+            run.append(sub_hash)
+            last = i + 1 == len(sub_hashes)
+            if last or self._class_of_sub_hash(
+                sub_hashes[i + 1]
+            ) != self._class_of_sub_hash(sub_hash):
+                found = self._managers[self._class_of_sub_hash(sub_hash)]._probe(run)
+                out.extend(found)
+                if len(found) < len(run):
+                    break
+                run = []
+        return out
+
+    # -- job submission bridge --------------------------------------------------
+
+    def _open_parent(self, job_id: int, parent: _Parent) -> None:
+        assert job_id not in self._parents, f"job {job_id} is already open"
+        self._parents[job_id] = parent
+
+    def submit_store_job(
+        self, job_id: int, keys: list[OffloadKey], device_block_ids: list[int]
+    ) -> None:
+        assert len(keys) == len(device_block_ids), (len(keys), len(device_block_ids))
+        parts = self._split(keys, device_block_ids)
+        if not parts:
+            self._finished.append(
+                FinishedJob(job_id=job_id, op=AdmissionOp.STORE, success=True)
+            )
+            return
+        self._open_parent(
+            job_id,
+            _Parent(
+                AdmissionOp.STORE, None, list(keys), list(device_block_ids), set(parts)
+            ),
+        )
+        for c, (ks, ids) in parts.items():
+            self._managers[c].submit_store_job(job_id, ks, ids)
+
+    def submit_load_job(
+        self,
+        job_id: int,
+        keys: list[OffloadKey],
+        device_block_ids: list[int],
+        req_id: str,
+        pinned: bool = True,
+        host_block_ids: list[int] | None = None,
+    ) -> None:
+        assert len(keys) == len(device_block_ids), (len(keys), len(device_block_ids))
+        if not pinned:
+            # prepare_load gave back every pin it took: nothing to launch.
+            self._finished.append(
+                FinishedJob(
+                    job_id=job_id,
+                    op=AdmissionOp.LOAD,
+                    success=False,
+                    req_id=req_id,
+                    failed_device_block_ids=list(device_block_ids),
+                )
+            )
+            return
+        parts = self._split(keys, device_block_ids)
+        if not parts:
+            self._finished.append(
+                FinishedJob(
+                    job_id=job_id, op=AdmissionOp.LOAD, success=True, req_id=req_id
+                )
+            )
+            return
+        self._open_parent(
+            job_id,
+            _Parent(
+                AdmissionOp.LOAD, req_id, list(keys), list(device_block_ids), set(parts)
+            ),
+        )
+        # Every child is launched even after a sibling's launch is refused:
+        # each owns the pins its prepare took and finalizes them itself.
+        for c, (ks, ids) in parts.items():
+            self._load_keys[c] += len(ks)
+            self._managers[c].submit_load_job(job_id, ks, ids, req_id, pinned=True)
+
+    def on_store_job_cancelled(self, keys: list[OffloadKey]) -> None:
+        for c, (ks, _) in self._split(keys).items():
+            self._managers[c].on_store_job_cancelled(ks)
+
+    def is_job_launched(self, job_id: int) -> bool:
+        return job_id in self._parents
+
+    # -- completion ---------------------------------------------------------------
+
+    def _child_finished(self, c: int, finished: FinishedJob) -> None:
+        parent = self._parents.get(finished.job_id)
+        if parent is None or c not in parent.waiting:
+            raise AssertionError(
+                f"host tier class {self._classes[c].name}: job {finished.job_id} "
+                "finished with no parent "
+                "waiting for it"
+            )
+        parent.waiting.discard(c)
+        if not finished.success:
+            parent.failed = True
+        if parent.waiting:
+            return
+        del self._parents[finished.job_id]
+        if parent.op == AdmissionOp.LOAD and self.__dict__.get("_excl", False):
+            for manager in self._managers:
+                manager.excl_resolve(finished.job_id, not parent.failed)
+        self._finished.append(
+            FinishedJob(
+                job_id=finished.job_id,
+                op=parent.op,
+                success=not parent.failed,
+                req_id=parent.req_id,
+                # The scheduler's own IDs, every destination of the job.
+                failed_device_block_ids=(
+                    list(parent.device_block_ids)
+                    if parent.failed and parent.op == AdmissionOp.LOAD
+                    else []
+                ),
+            )
+        )
+
+    def poll_finished_jobs(self) -> list[FinishedJob]:
+        for c, manager in enumerate(self._managers):
+            for finished in manager.poll_finished_jobs():
+                self._child_finished(c, finished)
+        finished, self._finished = self._finished, []
+        return finished
+
+    def drain_jobs(
+        self, job_ids: set[int], deadline: float | None = None
+    ) -> list[FinishedJob]:
+        """Drains the children of ``job_ids`` against one deadline.
+
+        Returns the parents that ended.
+
+        A parent missing from the result has a child still in flight at the deadline
+        (that child is poisoned as the single manager does).
+        """
+        if deadline is None:
+            deadline = time.perf_counter() + raiden_store._DRAIN_TIMEOUT_S
+        for c, manager in enumerate(self._managers):
+            ids = {
+                j
+                for j in job_ids
+                if (p := self._parents.get(j)) is not None and c in p.waiting
+            }
+            if ids:
+                for finished in manager.drain_jobs(ids, deadline=deadline):
+                    self._child_finished(c, finished)
+        drained = [f for f in self._finished if f.job_id in job_ids]
+        self._finished = [f for f in self._finished if f.job_id not in job_ids]
+        return drained
+
+    # -- telemetry --------------------------------------------------------------
+
+    def bytes_of_keys(self, keys: Sequence[OffloadKey]) -> int:
+        """Host bytes behind ``keys``, each at its class's entry size."""
+        return sum(
+            self._classes[c].bytes_per_entry for k in keys for c in self.classes_of(k)
+        )
+
+    def telemetry_line(self, now: float | None = None) -> str:
+        """One line of per-class tier state.
+
+        Per class: held of capacity, stores and evictions (total and a minute since the
+        last line), store time (``time.time()``) and age of the oldest held entry, load
+        keys.
+        """
+        now = time.time() if now is None else now
+        stats = [m.held_stats() for m in self._managers]
+        last = self._telemetry_last
+        parts = []
+        for c, (held, stored, evicted, oldest) in zip(self._classes, stats):
+            rate = ""
+            if last is not None and now > last[0]:
+                prev_stored, prev_evicted = last[1][c.index]
+                per_min = 60.0 / (now - last[0])
+                rate = (
+                    f" stores_per_min={(stored - prev_stored) * per_min:.0f}"
+                    f" evictions_per_min={(evicted - prev_evicted) * per_min:.0f}"
+                )
+            age = "n/a" if oldest is None else f"{now - oldest:.0f}"
+            stamp = "n/a" if oldest is None else f"{oldest:.1f}"
+            slru_s = ""
+            slru_fn = getattr(self._managers[c.index], "slru_stats", None)
+            if callable(slru_fn):
+                st = slru_fn()
+                if st is not None:
+                    slru_s = (
+                        f" slru={st.protected}/{st.probation}"
+                        f"(r={st.rescues},p={st.promotes},d={st.demotes})"
+                    )
+            parts.append(
+                f"tier[{c.name}] held={held}/{self._plan.capacity(c)} "
+                f"stored={stored} evicted={evicted}{rate} "
+                f"oldest_stored_at={stamp} oldest_age_s={age} "
+                f"load_keys={self._load_keys[c.index]}{slru_s}"
+                + (
+                    f" discarded={self._managers[c.index].excl_stats()['discarded']}"
+                    if self.__dict__.get("_excl", False)
+                    else ""
+                )
+            )
+        self._telemetry_last = (now, [(s[1], s[2]) for s in stats])
+        return " ".join(parts)
+
+
+class TieredStoreOffloadingWorker(OffloadingWorker):
+    """Worker-side endpoint: one ``RaidenStoreOffloadingWorker`` a class."""
+
+    def __init__(self, workers: dict[str, Any]):
+        self.workers = workers
+
+    def submit_store(self, job_id, src_spec, dst_spec) -> bool:
+        raise AssertionError(
+            "TPURaidenOffloadingConnector: submit_store reached a worker; "
+            "transfers are controller-driven"
+        )
+
+    def submit_load(self, job_id, src_spec, dst_spec) -> bool:
+        raise AssertionError(
+            "TPURaidenOffloadingConnector: submit_load reached a worker; "
+            "transfers are controller-driven"
+        )
+
+    def get_finished(self) -> list[TransferResult]:
+        return []
+
+    def wait(self, job_ids: set[int]) -> None:
+        return
+
+    def shutdown(self) -> None:
+        for worker in self.workers.values():
+            worker.shutdown()
+
+
+def class_kv_caches(
+    kv_caches: CanonicalKVCaches, tensor_indices: Sequence[int]
+) -> CanonicalKVCaches:
+    """The canonical tensors at ``tensor_indices``, group refs renumbered."""
+    position = {idx: pos for pos, idx in enumerate(tensor_indices)}
+    return CanonicalKVCaches(
+        tensors=[kv_caches.tensors[i] for i in tensor_indices],
+        group_data_refs=[
+            [
+                CanonicalKVCacheRef(
+                    tensor_idx=position[ref.tensor_idx],
+                    page_size_bytes=ref.page_size_bytes,
+                )
+                for ref in refs
+                if ref.tensor_idx in position
+            ]
+            for refs in kv_caches.group_data_refs
+        ],
+    )
