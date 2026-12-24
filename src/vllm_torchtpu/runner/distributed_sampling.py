@@ -228,6 +228,12 @@ def select_chunk_mode(
     """
     if end <= start:
         return None
+    # Every request sampled and none with top-k or top-p: every row is
+    # PURE_TEMP, decided from the batch's request sets without the per-row
+    # CPU tensor ops below. The sets cover the whole batch, so the answer
+    # holds for any chunk of it.
+    if input_batch.all_random and input_batch.no_top_k and input_batch.no_top_p:
+        return DistributedSamplingMode.PURE_TEMP
     non_greedy = input_batch.temperature_cpu_tensor[start:end] > SAMPLING_EPS
     if not bool(non_greedy.any()):
         return DistributedSamplingMode.TOPK_TOPP

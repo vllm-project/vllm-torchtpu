@@ -200,6 +200,7 @@ def _make_batch(
     input_batch = SimpleNamespace(
         num_reqs=len(params),
         all_greedy=all(p.temperature == 0 for p in params),
+        all_random=all(p.temperature > 0 for p in params),
         max_num_logprobs=max_num_logprobs,
         logprob_token_ids={} if logprob_token_ids is None else logprob_token_ids,
         req_ids=[*requests, None],
@@ -839,6 +840,15 @@ def test_step_eligible_and_mixed_chunk_routing():
 
     ib_wide, _ = _make_batch(SamplingParams(temperature=1.0, top_k=200, top_p=0.95))
     assert distributed_sampling.select_chunk_mode(ib_wide, 0, 1, 100000) is None
+
+
+def test_select_chunk_mode_all_sampled_without_filters_reads_no_row_tensors():
+    ib, _ = _make_batch(
+        SamplingParams(temperature=1.0), SamplingParams(temperature=0.7, top_p=1.0)
+    )
+    ib.temperature_cpu_tensor = ib.top_k_cpu_tensor = ib.top_p_cpu_tensor = None
+
+    assert distributed_sampling.select_chunk_mode(ib, 0, 2, 100000) is Mode.PURE_TEMP
 
 
 def test_runner_distributed_sampling_step_gating():
