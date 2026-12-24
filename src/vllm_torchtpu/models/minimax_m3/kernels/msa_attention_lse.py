@@ -732,6 +732,7 @@ def _kernel(
     packed_ids: bool = False,
     lean: bool = False,
     lean_full_width: bool = False,
+    qk_ahead: int = 1,
     q_ready=None,
     lse_heads: bool = False,
     heads_per_step: int = 1,
@@ -2099,6 +2100,7 @@ def _kernel(
         steps_per_head=tiles_per_head // tiles_per_step if tiles_per_head else 0,
         lean=lean,
         full_width=lean_full_width,
+        qk_ahead=qk_ahead,
         q_ready=q_ready,
         rows=(
             None
@@ -2115,6 +2117,7 @@ def _pair_loop(
     group_head, o_ref, n_par=2, rows=None, sorted_sets=False, packed_ids=False,
     steps_per_head=0, lean=False, q_ready=None, cache_head=lambda h: h,
     full_width=False,
+    qk_ahead=1,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them `n_par` at a time (the
@@ -2391,13 +2394,13 @@ def _pair_loop(
                 if lean:
                     for j in range(n):
                         wait(w + j, width)
-                # Each tile's QK dot is issued `_DECODE_QK_AHEAD` tiles ahead
+                # Each tile's QK dot is issued `qk_ahead` tiles ahead
                 # of its softmax and p @ v, so the MXUs have the next tiles'
                 # scores to compute while the VPU runs a tile's softmax (lean
                 # sets only: the 32-token calls' plain 4-tile sets measured
                 # +1.6..3.7% a step with it in the decode microbenchmark).
                 steps = [g.attend_steps(width, True) for g in gs]
-                ahead = min(_DECODE_QK_AHEAD, n) if lean else 0
+                ahead = min(qk_ahead, n) if lean else 0
                 for j in range(n + ahead):
                     if j < n:
                         next(steps[j], None)
@@ -3010,6 +3013,7 @@ def _attention_call(
             packed_ids=pair_ids,
             lean=bool(pair) and decode_lean(num_tokens),
             lean_full_width=bool(pair) and decode_lean_full_width(num_tokens),
+            qk_ahead=decode_qk_ahead(num_tokens),
             lse_heads=lse_heads,
             heads_per_step=heads_per_step,
             head_order=dcp_send is not None,
@@ -5258,6 +5262,30 @@ def decode_lean_full_width(num_tokens: int) -> bool:
             f"MSA lean decode one-by-one groups at full width at {num_tokens} tokens",
         )
     return hit
+
+
+def decode_qk_ahead(num_tokens: int) -> int:
+    """Tiles of a lean paired set whose QK dots run ahead in a decode call of
+    `num_tokens` tokens (TPU_MINIMAX_M3_MSA_DECODE_QK_AHEAD ``<lo>-<hi>:<n>``
+    items, read when traced; else `_DECODE_QK_AHEAD`). Same values: only the
+    order of the set's dots and softmaxes changes."""
+    from vllm_torchtpu import envs
+
+    spec = envs.TPU_MINIMAX_M3_MSA_DECODE_QK_AHEAD.replace(";", ",")
+    for item in filter(None, (x.strip() for x in spec.split(","))):
+        span, sep, n = item.partition(":")
+        lo, _, hi = span.partition("-")
+        if not (sep and n.isdigit() and lo.isdigit() and hi.isdigit()):
+            raise ValueError(
+                f"TPU_MINIMAX_M3_MSA_DECODE_QK_AHEAD={item!r}: want <lo>-<hi>:<n>"
+            )
+        if int(lo) <= num_tokens <= int(hi):
+            _proof(
+                "TPU_MINIMAX_M3_MSA_DECODE_QK_AHEAD",
+                f"MSA lean decode sets: QK dots {n} tiles ahead at {num_tokens} tokens",
+            )
+            return int(n)
+    return _DECODE_QK_AHEAD
 
 
 def decode_wide_widths(num_tokens: int) -> bool:

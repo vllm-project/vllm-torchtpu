@@ -504,6 +504,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_TWO: str = ""
     TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH: str = ""
     TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM: str = "128-512"
+    TPU_MINIMAX_M3_MSA_DECODE_QK_AHEAD: str = ""
     TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_FP8_OPT: str = ""
     TPU_MINIMAX_M3_MSA_MAX_FREE: bool = False
@@ -3791,6 +3792,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # call, instead of an XLA copy into VMEM ahead of the call. Same values.
     "TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM": env_str(
         "TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM", "128-512"
+    ),
+    # `<lo>-<hi>:<n>` items (separated by "," or ";"): lean paired decode calls
+    # of those token counts issue the QK dots of n tiles of a set ahead of the
+    # earlier tiles' softmax (same values). "" = the kernel's default (1).
+    "TPU_MINIMAX_M3_MSA_DECODE_QK_AHEAD": env_str(
+        "TPU_MINIMAX_M3_MSA_DECODE_QK_AHEAD", ""
     ),
     # MiniMax M3 MSA sparse attention softmax with no running max: at load the
     # model bounds |q . k| * head_dim**-0.5 from its q / k RMS-norm weights
