@@ -43,6 +43,12 @@ import collections
 
 import pytest
 
+from tests.distributed.tpu_test_utils import isolated_tpu_launch_env
+from tests.entrypoints.llm.spec_decode_test_utils import (
+    read_spec_counters,
+    shutdown_llm,
+)
+
 pytestmark = [pytest.mark.tpu_test, pytest.mark.multichip]
 
 TARGET_MODEL = "Qwen/Qwen3-Coder-30B-A3B-Instruct"
@@ -58,9 +64,6 @@ MAX_MODEL_LEN = 256
 # Equal drafts give equal counts up to near-tie flips from the DCP merge; a
 # draft that reads the wrong KV accepts close to none.
 MIN_ACCEPTED_RATIO = 0.75
-
-SPEC_DRAFT_METRIC = "vllm:spec_decode_num_draft_tokens"
-SPEC_ACCEPTED_METRIC = "vllm:spec_decode_num_accepted_tokens"
 
 
 # Random words the model cannot guess: repeating them needs the KV of the
@@ -83,8 +86,6 @@ def _prompts() -> list[str]:
 def _run(dcp_size: int) -> tuple[list[str], float, float]:
     """Greedy DFlash generation; returns (texts, draft tokens, accepted)."""
     from vllm import LLM, SamplingParams
-    from vllm.distributed import cleanup_dist_env_and_memory
-    from vllm.v1.metrics.reader import Counter
 
     llm = LLM(
         model=TARGET_MODEL,
@@ -113,18 +114,9 @@ def _run(dcp_size: int) -> tuple[list[str], float, float]:
             SamplingParams(temperature=0.0, max_tokens=MAX_TOKENS, ignore_eos=True),
         )
         texts = [output.outputs[0].text for output in outputs]
-        num_draft = num_accepted = 0.0
-        for metric in llm.get_metrics():
-            if metric.name == SPEC_DRAFT_METRIC:
-                assert isinstance(metric, Counter)
-                num_draft += metric.value
-            elif metric.name == SPEC_ACCEPTED_METRIC:
-                assert isinstance(metric, Counter)
-                num_accepted += metric.value
+        num_draft, num_accepted = read_spec_counters(llm)
     finally:
-        llm.llm_engine.engine_core.shutdown()
-        del llm
-        cleanup_dist_env_and_memory()
+        shutdown_llm(llm)
     return texts, num_draft, num_accepted
 
 
@@ -140,14 +132,12 @@ def test_dflash_draft_at_dcp2_matches_dcp1(
 ):
     if local_tpu_chip_count < TP_SIZE:
         pytest.skip(f"needs {TP_SIZE} chips for TP {TP_SIZE} x DCP {DCP_SIZE}")
-    from tpu_release import wait_for_tpu_release
 
     monkeypatch.setenv("MODEL_IMPL_TYPE", "vllm")
 
-    ref_texts, ref_draft, ref_accepted = _run(dcp_size=1)
-    wait_for_tpu_release()
-    dcp_texts, dcp_draft, dcp_accepted = _run(dcp_size=DCP_SIZE)
-    wait_for_tpu_release()
+    with isolated_tpu_launch_env():
+        ref_texts, ref_draft, ref_accepted = _run(dcp_size=1)
+        dcp_texts, dcp_draft, dcp_accepted = _run(dcp_size=DCP_SIZE)
 
     print(f"DCP 1: {ref_accepted:.0f}/{ref_draft:.0f} draft tokens accepted")
     print(f"DCP {DCP_SIZE}: {dcp_accepted:.0f}/{dcp_draft:.0f} accepted")

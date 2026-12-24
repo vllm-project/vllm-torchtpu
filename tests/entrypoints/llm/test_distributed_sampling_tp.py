@@ -16,12 +16,11 @@
 Run with: pytest tests/entrypoints/llm/test_distributed_sampling_tp.py -v
 """
 
-import os
-
 import pytest
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
 
+from tests.distributed.tpu_test_utils import isolated_tpu_launch_env
 from vllm_torchtpu.layers.adapter.sample.distributed_sampling import (
     DistributedSamplingMode,
 )
@@ -30,15 +29,6 @@ from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
 pytestmark = pytest.mark.multichip
 
 MODEL_NAME = "Qwen/Qwen3-0.6B"
-
-_TPU_LAUNCH_ENV_KEYS = (
-    "TORCH_TPU_TOPOLOGY",
-    "TORCH_TPU_SLICEBUILDER_ADDRESSES",
-    "TORCH_TPU_XPROF_SESSION_ID",
-    "MASTER_ADDR",
-    "MASTER_PORT",
-    "WORLD_SIZE",
-)
 
 
 def _get_local_tpu_chip_count() -> int:
@@ -86,59 +76,52 @@ def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatc
     # Save/restore TPU distributed bootstrap env vars mutated by TpuPlatform so
     # this TP=2 test does not leak a 2-chip TORCH_TPU_TOPOLOGY into subsequent
     # TP=8 tests running in the same pytest process.
-    saved_env = {k: os.environ.get(k) for k in _TPU_LAUNCH_ENV_KEYS}
     llm = None
-    try:
-        for k in ("TORCH_TPU_TOPOLOGY", "TORCH_TPU_SLICEBUILDER_ADDRESSES"):
-            os.environ.pop(k, None)
-        llm = LLM(
-            model=MODEL_NAME,
-            max_num_batched_tokens=32,
-            max_num_seqs=8,
-            max_model_len=64,
-            tensor_parallel_size=2,
-            async_scheduling=True,
-            gpu_memory_utilization=0.6,
-            enforce_eager=False,
-            additional_config={VOCAB_PARALLEL_SAMPLING_KEY: "all"},
-        )
-        llm.collective_rpc(_install_distributed_sampling_counters)
-        out_topk = llm.generate(
-            ["Explain tensor parallelism in one sentence."],
-            sampling_params=SamplingParams(
-                temperature=0.8, top_k=64, top_p=0.95, max_tokens=6
-            ),
-        )
-        out_pure = llm.generate(
-            ["Name three prime numbers."],
-            sampling_params=SamplingParams(temperature=1.0, max_tokens=6),
-        )
-        out_mixed = llm.generate(
-            ["Count from one to five.", "What color is the sky?"],
-            sampling_params=[
-                SamplingParams(temperature=0.8, top_k=32, top_p=0.95, max_tokens=6),
-                SamplingParams(temperature=1.0, max_tokens=6),
-            ],
-        )
-        out_greedy = llm.generate(
-            ["2 + 2 ="],
-            sampling_params=SamplingParams(temperature=0.0, max_tokens=4),
-        )
-        mode_counts = llm.collective_rpc(
-            lambda worker: worker.model_runner.dist_mode_counts
-        )
-        greedy_steps = llm.collective_rpc(
-            lambda worker: worker.model_runner.greedy_fast_steps
-        )
-    finally:
-        if llm is not None:
-            del llm
-        cleanup_dist_env_and_memory()
-        for k, val in saved_env.items():
-            if val is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = val
+    with isolated_tpu_launch_env():
+        try:
+            llm = LLM(
+                model=MODEL_NAME,
+                max_num_batched_tokens=32,
+                max_num_seqs=8,
+                max_model_len=64,
+                tensor_parallel_size=2,
+                async_scheduling=True,
+                gpu_memory_utilization=0.6,
+                enforce_eager=False,
+                additional_config={VOCAB_PARALLEL_SAMPLING_KEY: "all"},
+            )
+            llm.collective_rpc(_install_distributed_sampling_counters)
+            out_topk = llm.generate(
+                ["Explain tensor parallelism in one sentence."],
+                sampling_params=SamplingParams(
+                    temperature=0.8, top_k=64, top_p=0.95, max_tokens=6
+                ),
+            )
+            out_pure = llm.generate(
+                ["Name three prime numbers."],
+                sampling_params=SamplingParams(temperature=1.0, max_tokens=6),
+            )
+            out_mixed = llm.generate(
+                ["Count from one to five.", "What color is the sky?"],
+                sampling_params=[
+                    SamplingParams(temperature=0.8, top_k=32, top_p=0.95, max_tokens=6),
+                    SamplingParams(temperature=1.0, max_tokens=6),
+                ],
+            )
+            out_greedy = llm.generate(
+                ["2 + 2 ="],
+                sampling_params=SamplingParams(temperature=0.0, max_tokens=4),
+            )
+            mode_counts = llm.collective_rpc(
+                lambda worker: worker.model_runner.dist_mode_counts
+            )
+            greedy_steps = llm.collective_rpc(
+                lambda worker: worker.model_runner.greedy_fast_steps
+            )
+        finally:
+            if llm is not None:
+                del llm
+            cleanup_dist_env_and_memory()
 
     for outs in (out_topk, out_pure, out_mixed, out_greedy):
         assert all(len(o.outputs[0].token_ids) > 0 for o in outs)

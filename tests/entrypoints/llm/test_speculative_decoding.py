@@ -35,10 +35,16 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from tpu_release import wait_for_tpu_release
 from vllm import LLM, SamplingParams
-from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.sampling_params import StructuredOutputsParams
-from vllm.v1.metrics.reader import Counter
 
+from tests.entrypoints.llm.spec_decode_test_utils import (
+    SPEC_ACCEPTED_METRIC,
+    SPEC_DRAFT_METRIC,
+    SPEC_NUM_DRAFTS_METRIC,
+    read_spec_counters,
+    shutdown_llm,
+    sum_metric_counter,
+)
 from vllm_torchtpu import tpu_info
 
 pytestmark = pytest.mark.tpu_test
@@ -282,15 +288,6 @@ def model_name():
     return "Qwen/Qwen3-0.6B"
 
 
-# Spec-decode counter names. `llm.get_metrics()` reports the bare names;
-# the HTTP /metrics endpoint reports the Prometheus form with a `_total`
-# suffix. Same counters, so both transports derive their names from here.
-SPEC_DRAFT_METRIC = "vllm:spec_decode_num_draft_tokens"
-SPEC_ACCEPTED_METRIC = "vllm:spec_decode_num_accepted_tokens"
-# Request-steps that verified at least one draft.
-SPEC_NUM_DRAFTS_METRIC = "vllm:spec_decode_num_drafts"
-
-
 def _assert_no_spec_divergence(
     prompts: list[str],
     ref_texts: list[str],
@@ -420,32 +417,20 @@ class _InProcessEngine:
         return self._llm.generate(prompts, sampling_config)
 
     def spec_counters(self) -> tuple[float, float, dict[str, float]]:
-        num_draft_tokens = num_accepted_tokens = 0.0
-        for metric in self._llm.get_metrics():
-            if metric.name == SPEC_DRAFT_METRIC:
-                assert isinstance(metric, Counter)
-                num_draft_tokens += metric.value
-            elif metric.name == SPEC_ACCEPTED_METRIC:
-                assert isinstance(metric, Counter)
-                num_accepted_tokens += metric.value
+        num_draft_tokens, num_accepted_tokens = read_spec_counters(self._llm)
         # One engine, reported under the same shape the served backend uses so
         # callers can check per-engine counts without knowing the transport.
         return num_draft_tokens, num_accepted_tokens, {"0": num_draft_tokens}
 
     def num_drafts(self) -> float:
-        num_drafts = 0.0
-        for metric in self._llm.get_metrics():
-            if metric.name == SPEC_NUM_DRAFTS_METRIC:
-                assert isinstance(metric, Counter)
-                num_drafts += metric.value
-        return num_drafts
+        return sum_metric_counter(self._llm, SPEC_NUM_DRAFTS_METRIC)
 
     def collective_rpc(self, method, args: tuple = ()) -> list:
         """``method(worker, *args)`` in every worker, one result per worker."""
         return self._llm.llm_engine.collective_rpc(method, args=args)
 
     def shutdown(self) -> None:
-        self._llm.llm_engine.engine_core.shutdown()
+        shutdown_llm(self._llm)
 
 
 @contextlib.contextmanager
@@ -471,9 +456,6 @@ def _engine(model_name: str, speculative_config: dict | None, kwargs: dict):
         yield engine
     finally:
         engine.shutdown()
-        del llm, engine
-        cleanup_dist_env_and_memory()
-        wait_for_tpu_release()
 
 
 def _test_correctness_helper(
@@ -1410,9 +1392,7 @@ def test_sd_supports_non_greedy(
                     "non-greedy spec decode produced empty output"
                 )
         finally:
-            spec_llm.llm_engine.engine_core.shutdown()
-            del spec_llm
-            cleanup_dist_env_and_memory()
+            shutdown_llm(spec_llm)
 
 
 def _force_multi_chunk_cap(self, cap: int = 2):
@@ -1446,10 +1426,7 @@ def test_sd_correctness_greedy_multi_chunk(
         try:
             ref_outputs = ref_llm.generate(test_prompts, sampling_config)
         finally:
-            ref_llm.llm_engine.engine_core.shutdown()
-            del ref_llm
-            cleanup_dist_env_and_memory()
-            wait_for_tpu_release()
+            shutdown_llm(ref_llm)
 
         spec_llm = LLM(
             model=model_name,
@@ -1476,10 +1453,7 @@ def test_sd_correctness_greedy_multi_chunk(
                     print(f"spec: {spec.outputs[0].text}")
             assert misses == 0
         finally:
-            spec_llm.llm_engine.engine_core.shutdown()
-            del spec_llm
-            cleanup_dist_env_and_memory()
-            wait_for_tpu_release()
+            shutdown_llm(spec_llm)
 
 
 # ---------------------------------------------------------------------------
@@ -1584,10 +1558,7 @@ def test_structured_output_spec_decode_correctness_greedy(
         try:
             ref_outputs = ref_llm.generate(test_prompts, params)
         finally:
-            ref_llm.llm_engine.engine_core.shutdown()
-            del ref_llm
-            cleanup_dist_env_and_memory()
-            wait_for_tpu_release()
+            shutdown_llm(ref_llm)
 
         # 2. Speculative run with the same structured params.
         spec_llm = LLM(
@@ -1626,14 +1597,7 @@ def test_structured_output_spec_decode_correctness_greedy(
             )
 
             # (c) The masked verify path actually saw draft traffic.
-            num_draft_tokens = num_accepted_tokens = 0
-            for metric in spec_llm.get_metrics():
-                if metric.name == SPEC_DRAFT_METRIC:
-                    assert isinstance(metric, Counter)
-                    num_draft_tokens += metric.value
-                elif metric.name == SPEC_ACCEPTED_METRIC:
-                    assert isinstance(metric, Counter)
-                    num_accepted_tokens += metric.value
+            num_draft_tokens, num_accepted_tokens = read_spec_counters(spec_llm)
             print(
                 f"structured+spec: accepted={num_accepted_tokens} "
                 f"drafted={num_draft_tokens}"
@@ -1645,10 +1609,7 @@ def test_structured_output_spec_decode_correctness_greedy(
                 "no draft tokens accepted under structured outputs"
             )
         finally:
-            spec_llm.llm_engine.engine_core.shutdown()
-            del spec_llm
-            cleanup_dist_env_and_memory()
-            wait_for_tpu_release()
+            shutdown_llm(spec_llm)
 
 
 @pytest.mark.timeout(1800)
@@ -1694,10 +1655,7 @@ def test_structured_output_spec_decode_non_greedy(
                     f"constraint violated: {output.outputs[0].text!r}"
                 )
         finally:
-            spec_llm.llm_engine.engine_core.shutdown()
-            del spec_llm
-            cleanup_dist_env_and_memory()
-            wait_for_tpu_release()
+            shutdown_llm(spec_llm)
 
 
 @pytest.mark.timeout(2400)
@@ -1753,10 +1711,7 @@ def test_structured_output_eagle3_greedy(
         try:
             ref_outputs = ref_llm.generate(test_prompts, params)
         finally:
-            ref_llm.llm_engine.engine_core.shutdown()
-            del ref_llm
-            cleanup_dist_env_and_memory()
-            wait_for_tpu_release()
+            shutdown_llm(ref_llm)
 
         # 2. eagle3 speculative run with the same structured params.
         spec_llm = LLM(
@@ -1796,14 +1751,7 @@ def test_structured_output_eagle3_greedy(
             )
 
             # (c) The masked verify path actually saw draft traffic.
-            num_draft_tokens = num_accepted_tokens = 0
-            for metric in spec_llm.get_metrics():
-                if metric.name == SPEC_DRAFT_METRIC:
-                    assert isinstance(metric, Counter)
-                    num_draft_tokens += metric.value
-                elif metric.name == SPEC_ACCEPTED_METRIC:
-                    assert isinstance(metric, Counter)
-                    num_accepted_tokens += metric.value
+            num_draft_tokens, num_accepted_tokens = read_spec_counters(spec_llm)
             print(
                 f"structured+eagle3({'async' if async_scheduling else 'sync'}): "
                 f"accepted={num_accepted_tokens} drafted={num_draft_tokens}"
@@ -1815,10 +1763,7 @@ def test_structured_output_eagle3_greedy(
                 "no draft tokens accepted under structured outputs"
             )
         finally:
-            spec_llm.llm_engine.engine_core.shutdown()
-            del spec_llm
-            cleanup_dist_env_and_memory()
-            wait_for_tpu_release()
+            shutdown_llm(spec_llm)
 
 
 @pytest.mark.timeout(2400)
@@ -1911,14 +1856,7 @@ def test_structured_output_eagle3_async_adversarial_choice(
             # would never call validate_tokens and would report K per step
             # instead: a >0 drafted floor fails on the working path and
             # passes on the broken one.
-            num_draft_tokens = num_accepted_tokens = 0
-            for metric in spec_llm.get_metrics():
-                if metric.name == SPEC_DRAFT_METRIC:
-                    assert isinstance(metric, Counter)
-                    num_draft_tokens += metric.value
-                elif metric.name == SPEC_ACCEPTED_METRIC:
-                    assert isinstance(metric, Counter)
-                    num_accepted_tokens += metric.value
+            num_draft_tokens, num_accepted_tokens = read_spec_counters(spec_llm)
             print(
                 "adversarial choice + eagle3(async): "
                 f"accepted={num_accepted_tokens} "
@@ -1928,10 +1866,7 @@ def test_structured_output_eagle3_async_adversarial_choice(
                 "no draft tokens accepted on the unconstrained control rows"
             )
         finally:
-            spec_llm.llm_engine.engine_core.shutdown()
-            del spec_llm
-            cleanup_dist_env_and_memory()
-            wait_for_tpu_release()
+            shutdown_llm(spec_llm)
 
 
 @pytest.mark.timeout(1200)
@@ -1980,10 +1915,7 @@ def test_eagle3_correctness_greedy_multi_chunk(
         try:
             ref_outputs = ref_llm.generate(test_prompts, sampling_config)
         finally:
-            ref_llm.llm_engine.engine_core.shutdown()
-            del ref_llm
-            cleanup_dist_env_and_memory()
-            wait_for_tpu_release()
+            shutdown_llm(ref_llm)
 
         # 2. Speculative run, forced multi-chunk.
         spec_llm = LLM(
@@ -2005,14 +1937,7 @@ def test_eagle3_correctness_greedy_multi_chunk(
             assert misses == 0
 
             # (b) The chunked draft actually proposed and got tokens accepted.
-            num_draft_tokens = num_accepted_tokens = 0
-            for metric in spec_llm.get_metrics():
-                if metric.name == "vllm:spec_decode_num_draft_tokens":
-                    assert isinstance(metric, Counter)
-                    num_draft_tokens += metric.value
-                elif metric.name == "vllm:spec_decode_num_accepted_tokens":
-                    assert isinstance(metric, Counter)
-                    num_accepted_tokens += metric.value
+            num_draft_tokens, num_accepted_tokens = read_spec_counters(spec_llm)
             print(
                 f"multi-chunk eagle3: accepted={num_accepted_tokens} "
                 f"drafted={num_draft_tokens}"
@@ -2020,10 +1945,7 @@ def test_eagle3_correctness_greedy_multi_chunk(
             assert num_draft_tokens > 0, "no draft tokens produced under chunking"
             assert num_accepted_tokens > 0, "no draft tokens accepted under chunking"
         finally:
-            spec_llm.llm_engine.engine_core.shutdown()
-            del spec_llm
-            cleanup_dist_env_and_memory()
-            wait_for_tpu_release()
+            shutdown_llm(spec_llm)
 
 
 @pytest.mark.skipif(
@@ -2061,10 +1983,7 @@ def test_eagle3_sharded_draft(
         try:
             ref_outputs = ref_llm.generate(test_prompts, sampling_config)
         finally:
-            ref_llm.llm_engine.engine_core.shutdown()
-            del ref_llm
-            cleanup_dist_env_and_memory()
-            wait_for_tpu_release()
+            shutdown_llm(ref_llm)
 
         # 2. Sharded eagle3 draft (draft_tp == target tp).
         spec_llm = LLM(
@@ -2090,14 +2009,7 @@ def test_eagle3_sharded_draft(
             assert misses == 0
 
             # (b) The sharded draft actually proposed + got tokens accepted.
-            num_draft_tokens = num_accepted_tokens = 0
-            for metric in spec_llm.get_metrics():
-                if metric.name == "vllm:spec_decode_num_draft_tokens":
-                    assert isinstance(metric, Counter)
-                    num_draft_tokens += metric.value
-                elif metric.name == "vllm:spec_decode_num_accepted_tokens":
-                    assert isinstance(metric, Counter)
-                    num_accepted_tokens += metric.value
+            num_draft_tokens, num_accepted_tokens = read_spec_counters(spec_llm)
             print(
                 f"sharded eagle3 (tp={tp}, draft_tp={tp}): "
                 f"accepted={num_accepted_tokens} drafted={num_draft_tokens}"
@@ -2105,10 +2017,7 @@ def test_eagle3_sharded_draft(
             assert num_draft_tokens > 0, "no draft tokens produced (sharded draft)"
             assert num_accepted_tokens > 0, "no draft tokens accepted (sharded draft)"
         finally:
-            spec_llm.llm_engine.engine_core.shutdown()
-            del spec_llm
-            cleanup_dist_env_and_memory()
-            wait_for_tpu_release()
+            shutdown_llm(spec_llm)
 
 
 # ---------------------------------------------------------------------------
