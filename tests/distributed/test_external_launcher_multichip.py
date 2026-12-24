@@ -114,6 +114,9 @@ def _run_worker(result_dir: Path) -> None:
     finally:
         (result_dir / f"rank_{rank}.json").write_text(json.dumps(result))
 
+    if "error" in result:
+        raise SystemExit(1)
+
 
 def test_external_launcher_dp2_generates_distinct_prompts(tmp_path: Path) -> None:
     from tests.distributed.tpu_test_utils import (
