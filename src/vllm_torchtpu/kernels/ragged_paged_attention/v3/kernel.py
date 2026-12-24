@@ -1622,8 +1622,9 @@ def _decode_compute_block(
 ) -> tuple[int, int]:
     """(bkv_csz, bkv_sz) for v6 decode: a page-aligned chunk of at most
     _DECODE_BKV_CSZ tokens for 16-bit KV, twice that for 8-bit KV (512 fp8
-    tokens per chunk made long-context decode slower), at least one page."""
-    tokens = _DECODE_BKV_CSZ * max(1, kv_packing // 2)
+    tokens per chunk made long-context decode slower), at least one page.
+    Sub-8-bit KV is untimed and stays at the 8-bit chunk."""
+    tokens = _DECODE_BKV_CSZ * min(max(1, kv_packing // 2), 2)
     bkv_csz = max(page_size, tokens // page_size * page_size)
     return _whole_chunks(align_to(bkv_sz, page_size), bkv_csz)
 

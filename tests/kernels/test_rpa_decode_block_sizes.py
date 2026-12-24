@@ -72,7 +72,7 @@ def test_v6_decode_compute_block_is_small_and_valid(
     bkv_sz, bkv_csz = bs["bkv_sz"], bs["bkv_csz"]
     assert bkv_sz % bkv_csz == 0
     assert bkv_csz % page_size == 0
-    max_csz = K._DECODE_BKV_CSZ * max(1, K.get_dtype_packing(kv_dtype) // 2)
+    max_csz = K._DECODE_BKV_CSZ * min(max(1, K.get_dtype_packing(kv_dtype) // 2), 2)
     assert bkv_csz <= max(page_size, max_csz)
     # The fetch block still covers up to the whole sequence (and at least one
     # compute chunk).
@@ -99,6 +99,16 @@ def test_v6_decode_fetch_block_stays_large(monkeypatch):
     assert bs["bkv_csz"] == 2 * K._DECODE_BKV_CSZ  # 8-bit KV: twice the chunk
     bs = _decode_sizes(monkeypatch, 6, 16, 512, jnp.bfloat16)
     assert bs["bkv_csz"] == K._DECODE_BKV_CSZ
+
+
+@pytest.mark.parametrize(
+    "kv_packing, expected_csz",
+    # 16-bit and wider: 512; 8-bit: 1024; 4-bit (untimed) stays at 1024.
+    [(1, 512), (2, 512), (4, 1024), (8, 1024)],
+)
+def test_v6_decode_chunk_scales_with_kv_packing_up_to_8_bit(kv_packing, expected_csz):
+    bkv_csz, bkv_sz = K._decode_compute_block(8192, 16, kv_packing)
+    assert (bkv_csz, bkv_sz) == (expected_csz, 8192)
 
 
 @pytest.mark.parametrize("kv_dtype", KV_DTYPES)
