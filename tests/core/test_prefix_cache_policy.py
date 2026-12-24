@@ -47,7 +47,7 @@ from vllm_torchtpu.additional_config_flags import PREFIX_DEMOTE_STALE_CHECKPOINT
 from vllm_torchtpu.core import prefix_cache_policy as policy
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager as RunnerKVCacheManager
-from vllm_torchtpu.runner.tpu_model_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
 
 PINNED_SOURCE_HASHES = {
@@ -261,7 +261,8 @@ class TestPrefixCachePolicyHelpers:
         runner.vllm_config.speculative_config = None
         runner.vllm_config.kv_transfer_config = None
         runner.vllm_config.attention_config = None
-        runner.vllm_config.model_config.is_attention_free = True
+        runner.model_config = runner.vllm_config.model_config
+        runner.model_config.is_attention_free = True
         runner.cache_config = runner.vllm_config.cache_config = CacheConfig(
             block_size=16,
             gpu_memory_utilization=0.9,
