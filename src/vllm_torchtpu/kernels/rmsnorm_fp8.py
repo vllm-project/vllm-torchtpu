@@ -41,11 +41,14 @@ import jax.numpy as jnp
 
 from vllm_torchtpu.kernels.quantized_matmul.util import (
     quantize_block,
+    xla_prequantized_matmul,
     xla_quantized_matmul,
 )
 
-# Minimum padded token count admitted to the Pallas path.
+# Minimum padded token count admitted to the standalone matmul Pallas path.
 FP8_RMSNORM_MIN_TOKENS = 512
+# Minimum padded token count admitted to fused add-norm / norm-quant Pallas paths.
+FP8_FUSED_QUANT_MIN_TOKENS = 128
 _LANE_ALIGN = 128
 _FP8_M_ALIGN = 32  # 8 sublanes * 4-way 1-byte FP8 sublane packing
 _SCALE_LANES = 128
@@ -332,3 +335,555 @@ def fused_rmsnorm_fp8_matmul(
     )
     out = out * x_s * jnp.expand_dims(w_s, 0)
     return out.astype(x.dtype)
+
+
+def _resolve_vmem_capacity_bytes(vmem_capacity_bytes: int) -> int:
+    """Resolve TPU VMEM budget, returning 0 on non-TPU backends so CPU tests use XLA."""
+    if vmem_capacity_bytes < 0:
+        raise ValueError(f"vmem_capacity_bytes must be >= 0, got {vmem_capacity_bytes}")
+    if vmem_capacity_bytes > 0:
+        return vmem_capacity_bytes
+    if jax.default_backend() != "tpu":
+        return 0
+    return int(pltpu.get_tpu_info().vmem_capacity_bytes)
+
+
+def _select_fused_block_m(
+    m: int,
+    k: int,
+    vmem_capacity_bytes: int,
+    *,
+    extra_bytes_per_elem: int = 0,
+    min_tokens: int = FP8_FUSED_QUANT_MIN_TOKENS,
+) -> int | None:
+    """Pick the largest valid ``block_m`` for fused VMEM quant kernels."""
+    if (
+        m < min_tokens
+        or k < _LANE_ALIGN
+        or k % _LANE_ALIGN != 0
+        or vmem_capacity_bytes <= 0
+    ):
+        return None
+    limit = _vmem_limit_bytes(vmem_capacity_bytes)
+    for candidate in (512, 256, 128, 64, 32):
+        if m >= candidate and m % candidate == 0:
+            vmem = _tile_vmem_bytes(m, candidate, k) + (
+                candidate * k * extra_bytes_per_elem
+            )
+            if vmem <= limit:
+                return candidate
+    return None
+
+
+def _add_rmsnorm(
+    x: jax.Array,
+    residual: jax.Array,
+    gamma: jax.Array,
+    eps: float,
+    gamma_offset: float = 0.0,
+) -> tuple[jax.Array, jax.Array]:
+    """Residual add + RMSNorm matching ``ir_ops.fused_add_rms_norm`` bit-for-bit."""
+    new_residual = (x.astype(jnp.float32) + residual.astype(jnp.float32)).astype(
+        x.dtype
+    )
+    normed = _rmsnorm(new_residual, gamma, eps, gamma_offset)
+    return normed, new_residual
+
+
+def _silu_and_mul_bf16(gate: jax.Array, up: jax.Array) -> jax.Array:
+    """SiLU-and-mul with the exact bfloat16 rounding of upstream vLLM ``SiluAndMul``."""
+    gate_bf16 = gate.astype(jnp.bfloat16)
+    up_bf16 = up.astype(jnp.bfloat16)
+    silu = jax.nn.silu(gate_bf16.astype(jnp.float32)).astype(jnp.bfloat16)
+    return silu * up_bf16
+
+
+def _add_rmsnorm_fp8_kernel(
+    x_ref,
+    res_ref,
+    gamma_ref,
+    q_ref,
+    s_ref,
+    new_res_ref,
+    *,
+    eps: float,
+    gamma_offset: float,
+    quant_dtype: jnp.dtype,
+) -> None:
+    normed_bf16, new_res = _add_rmsnorm(
+        x_ref[...], res_ref[...], gamma_ref[...], eps, gamma_offset
+    )
+    new_res_ref[...] = new_res
+    q, scale = quantize_block(
+        normed_bf16.astype(jnp.float32), axis=1, target_dtype=quant_dtype
+    )
+    q_ref[...] = q
+    s_ref[...] = jnp.broadcast_to(scale, (normed_bf16.shape[0], _SCALE_LANES))
+
+
+def _add_rmsnorm_bf16_fp8_kernel(
+    x_ref,
+    res_ref,
+    gamma_ref,
+    normed_ref,
+    q_ref,
+    s_ref,
+    new_res_ref,
+    *,
+    eps: float,
+    gamma_offset: float,
+    quant_dtype: jnp.dtype,
+) -> None:
+    normed_bf16, new_res = _add_rmsnorm(
+        x_ref[...], res_ref[...], gamma_ref[...], eps, gamma_offset
+    )
+    new_res_ref[...] = new_res
+    normed_ref[...] = normed_bf16
+    q, scale = quantize_block(
+        normed_bf16.astype(jnp.float32), axis=1, target_dtype=quant_dtype
+    )
+    q_ref[...] = q
+    s_ref[...] = jnp.broadcast_to(scale, (normed_bf16.shape[0], _SCALE_LANES))
+
+
+def _silu_mul_fp8_kernel(
+    gate_up_ref,
+    q_ref,
+    s_ref,
+    *,
+    quant_dtype: jnp.dtype,
+) -> None:
+    gate_up = gate_up_ref[...]
+    half = gate_up.shape[1] // 2
+    mid_bf16 = _silu_and_mul_bf16(gate_up[:, :half], gate_up[:, half:])
+    q, scale = quantize_block(
+        mid_bf16.astype(jnp.float32), axis=1, target_dtype=quant_dtype
+    )
+    q_ref[...] = q
+    s_ref[...] = jnp.broadcast_to(scale, (mid_bf16.shape[0], _SCALE_LANES))
+
+
+def _fused_add_rmsnorm_fp8_quant(
+    x: jax.Array,
+    residual: jax.Array,
+    gamma: jax.Array,
+    quant_dtype: jnp.dtype,
+    eps: float,
+    gamma_offset: float = 0.0,
+    *,
+    bm: int,
+    vmem_capacity_bytes: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Run fused Add + RMSNorm + per-row FP8 quant -> ``(x_q, x_s, new_res)``."""
+    m, k = x.shape
+    assert m % bm == 0 and bm % _FP8_M_ALIGN == 0, f"invalid tile: m={m}, bm={bm}"
+    x_q, s_wide, new_res = pl.pallas_call(
+        functools.partial(
+            _add_rmsnorm_fp8_kernel,
+            eps=eps,
+            gamma_offset=gamma_offset,
+            quant_dtype=quant_dtype,
+        ),
+        out_shape=[
+            jax.ShapeDtypeStruct((m, k), quant_dtype),
+            jax.ShapeDtypeStruct((m, _SCALE_LANES), jnp.float32),
+            jax.ShapeDtypeStruct((m, k), x.dtype),
+        ],
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(m // bm,),
+            in_specs=[
+                pl.BlockSpec((bm, k), lambda i: (i, 0)),
+                pl.BlockSpec((bm, k), lambda i: (i, 0)),
+                pl.BlockSpec((k,), lambda i: (0,)),
+            ],
+            out_specs=[
+                pl.BlockSpec((bm, k), lambda i: (i, 0)),
+                pl.BlockSpec((bm, _SCALE_LANES), lambda i: (i, 0)),
+                pl.BlockSpec((bm, k), lambda i: (i, 0)),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            disable_bounds_checks=True,
+            vmem_limit_bytes=_vmem_limit_bytes(vmem_capacity_bytes),
+        ),
+        name="fused_add_rmsnorm_fp8",
+    )(x, residual, gamma)
+    return x_q, s_wide[:, :1], new_res
+
+
+def _fused_add_rmsnorm_bf16_and_fp8_quant_pallas(
+    x: jax.Array,
+    residual: jax.Array,
+    gamma: jax.Array,
+    quant_dtype: jnp.dtype,
+    eps: float,
+    gamma_offset: float = 0.0,
+    *,
+    bm: int,
+    vmem_capacity_bytes: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Run fused Add + RMSNorm -> ``(normed_bf16, x_q, x_s, new_res)`` in VMEM."""
+    m, k = x.shape
+    assert m % bm == 0 and bm % _FP8_M_ALIGN == 0, f"invalid tile: m={m}, bm={bm}"
+    normed, x_q, s_wide, new_res = pl.pallas_call(
+        functools.partial(
+            _add_rmsnorm_bf16_fp8_kernel,
+            eps=eps,
+            gamma_offset=gamma_offset,
+            quant_dtype=quant_dtype,
+        ),
+        out_shape=[
+            jax.ShapeDtypeStruct((m, k), x.dtype),
+            jax.ShapeDtypeStruct((m, k), quant_dtype),
+            jax.ShapeDtypeStruct((m, _SCALE_LANES), jnp.float32),
+            jax.ShapeDtypeStruct((m, k), x.dtype),
+        ],
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(m // bm,),
+            in_specs=[
+                pl.BlockSpec((bm, k), lambda i: (i, 0)),
+                pl.BlockSpec((bm, k), lambda i: (i, 0)),
+                pl.BlockSpec((k,), lambda i: (0,)),
+            ],
+            out_specs=[
+                pl.BlockSpec((bm, k), lambda i: (i, 0)),
+                pl.BlockSpec((bm, k), lambda i: (i, 0)),
+                pl.BlockSpec((bm, _SCALE_LANES), lambda i: (i, 0)),
+                pl.BlockSpec((bm, k), lambda i: (i, 0)),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            disable_bounds_checks=True,
+            vmem_limit_bytes=_vmem_limit_bytes(vmem_capacity_bytes),
+        ),
+        name="fused_add_rmsnorm_bf16_fp8",
+    )(x, residual, gamma)
+    return normed, x_q, s_wide[:, :1], new_res
+
+
+def _fused_silu_mul_fp8_quant(
+    gate_up: jax.Array,
+    quant_dtype: jnp.dtype,
+    *,
+    vmem_capacity_bytes: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Fuse ``SiluAndMul`` + FP8 quant on ``[M, 2*I]`` -> ``([M, I], [M, 1])``."""
+    m, two_inter = gate_up.shape
+    inter = two_inter // 2
+    bm = _select_fused_block_m(
+        m,
+        inter,
+        vmem_capacity_bytes,
+        extra_bytes_per_elem=6,  # gate_up is 2x width in bf16
+    )
+    if bm is None:
+        gate, up = jnp.split(gate_up, 2, axis=-1)
+        mid = _silu_and_mul_bf16(gate, up)
+        mid_q, mid_s = quantize_block(mid, axis=-1, target_dtype=quant_dtype)
+        return mid_q, mid_s.astype(jnp.float32)
+
+    mid_q, s_wide = pl.pallas_call(
+        functools.partial(_silu_mul_fp8_kernel, quant_dtype=quant_dtype),
+        out_shape=[
+            jax.ShapeDtypeStruct((m, inter), quant_dtype),
+            jax.ShapeDtypeStruct((m, _SCALE_LANES), jnp.float32),
+        ],
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(m // bm,),
+            in_specs=[pl.BlockSpec((bm, two_inter), lambda i: (i, 0))],
+            out_specs=[
+                pl.BlockSpec((bm, inter), lambda i: (i, 0)),
+                pl.BlockSpec((bm, _SCALE_LANES), lambda i: (i, 0)),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            disable_bounds_checks=True,
+            vmem_limit_bytes=_vmem_limit_bytes(vmem_capacity_bytes),
+        ),
+        name="fused_silu_mul_fp8",
+    )(gate_up)
+    return mid_q, s_wide[:, :1]
+
+
+def fused_rmsnorm_fp8_linear(
+    x: jax.Array,
+    gamma: jax.Array,
+    w_q: jax.Array,
+    w_s: jax.Array,
+    eps: float = 1e-6,
+    w8a16_max_rows: int = 0,
+    vmem_capacity_bytes: int = 0,
+) -> jax.Array:
+    """Fuse RMSNorm + FP8 quant (or W8A16 for small M) + per-channel linear."""
+    m, k = _validate_x_and_gamma(x, gamma)
+    vmem = _resolve_vmem_capacity_bytes(vmem_capacity_bytes)
+    if 0 < m <= w8a16_max_rows:
+        normed = _rmsnorm(x, gamma, eps, 0.0)
+        return xla_quantized_matmul(normed, w_q, w_s, quantize_activation=False)
+    bm = _select_fused_block_m(m, k, vmem)
+    if bm is not None:
+        x_q, x_s = _fused_rmsnorm_fp8_quant(
+            x, gamma, w_q.dtype, eps, 0.0, bm=bm, vmem_capacity_bytes=vmem
+        )
+        return xla_prequantized_matmul(x_q, x_s, w_q, w_s, out_dtype=x.dtype)
+    normed = _rmsnorm(x, gamma, eps, 0.0)
+    return xla_quantized_matmul(normed, w_q, w_s, quantize_activation=True)
+
+
+def fused_rmsnorm_fp8_dual_linear(
+    x: jax.Array,
+    gamma: jax.Array,
+    w1_q: jax.Array,
+    w1_s: jax.Array,
+    w2_q: jax.Array,
+    w2_s: jax.Array,
+    eps: float = 1e-6,
+    w8a16_max_rows: int = 0,
+    vmem_capacity_bytes: int = 0,
+) -> tuple[jax.Array, jax.Array]:
+    """Fuse RMSNorm + single FP8 quant shared across two per-channel FP8 linears."""
+    m, k = _validate_x_and_gamma(x, gamma)
+    vmem = _resolve_vmem_capacity_bytes(vmem_capacity_bytes)
+    if 0 < m <= w8a16_max_rows:
+        normed = _rmsnorm(x, gamma, eps, 0.0)
+        return (
+            xla_quantized_matmul(normed, w1_q, w1_s, quantize_activation=False),
+            xla_quantized_matmul(normed, w2_q, w2_s, quantize_activation=False),
+        )
+    bm = _select_fused_block_m(m, k, vmem)
+    if bm is not None:
+        x_q, x_s = _fused_rmsnorm_fp8_quant(
+            x, gamma, w1_q.dtype, eps, 0.0, bm=bm, vmem_capacity_bytes=vmem
+        )
+    else:
+        normed = _rmsnorm(x, gamma, eps, 0.0)
+        x_q, x_s = quantize_block(normed, axis=-1, target_dtype=w1_q.dtype)
+        x_s = x_s.astype(jnp.float32)
+    return (
+        xla_prequantized_matmul(x_q, x_s, w1_q, w1_s, out_dtype=x.dtype),
+        xla_prequantized_matmul(x_q, x_s, w2_q, w2_s, out_dtype=x.dtype),
+    )
+
+
+def fused_add_rmsnorm_fp8_linear(
+    x: jax.Array,
+    residual: jax.Array,
+    gamma: jax.Array,
+    w_q: jax.Array,
+    w_s: jax.Array,
+    eps: float = 1e-6,
+    w8a16_max_rows: int = 0,
+    vmem_capacity_bytes: int = 0,
+) -> tuple[jax.Array, jax.Array]:
+    """Fuse Add + RMSNorm + FP8 quant + per-channel linear -> ``(out, new_res)``."""
+    m, k = _validate_x_and_gamma(x, gamma)
+    vmem = _resolve_vmem_capacity_bytes(vmem_capacity_bytes)
+    if 0 < m <= w8a16_max_rows:
+        normed, new_res = _add_rmsnorm(x, residual, gamma, eps, 0.0)
+        out = xla_quantized_matmul(normed, w_q, w_s, quantize_activation=False)
+        return out, new_res
+    bm = _select_fused_block_m(m, k, vmem, extra_bytes_per_elem=8)
+    if bm is not None:
+        x_q, x_s, new_res = _fused_add_rmsnorm_fp8_quant(
+            x, residual, gamma, w_q.dtype, eps, 0.0, bm=bm, vmem_capacity_bytes=vmem
+        )
+        out = xla_prequantized_matmul(x_q, x_s, w_q, w_s, out_dtype=x.dtype)
+        return out, new_res
+    normed, new_res = _add_rmsnorm(x, residual, gamma, eps, 0.0)
+    out = xla_quantized_matmul(normed, w_q, w_s, quantize_activation=True)
+    return out, new_res
+
+
+def fused_add_rmsnorm_fp8_dual_linear(
+    x: jax.Array,
+    residual: jax.Array,
+    gamma: jax.Array,
+    w1_q: jax.Array,
+    w1_s: jax.Array,
+    w2_q: jax.Array,
+    w2_s: jax.Array,
+    eps: float = 1e-6,
+    w8a16_max_rows: int = 0,
+    vmem_capacity_bytes: int = 0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Fuse Add + RMSNorm + shared FP8 quant across two linears."""
+    m, k = _validate_x_and_gamma(x, gamma)
+    vmem = _resolve_vmem_capacity_bytes(vmem_capacity_bytes)
+    if 0 < m <= w8a16_max_rows:
+        normed, new_res = _add_rmsnorm(x, residual, gamma, eps, 0.0)
+        return (
+            xla_quantized_matmul(normed, w1_q, w1_s, quantize_activation=False),
+            xla_quantized_matmul(normed, w2_q, w2_s, quantize_activation=False),
+            new_res,
+        )
+    bm = _select_fused_block_m(m, k, vmem, extra_bytes_per_elem=8)
+    if bm is not None:
+        x_q, x_s, new_res = _fused_add_rmsnorm_fp8_quant(
+            x, residual, gamma, w1_q.dtype, eps, 0.0, bm=bm, vmem_capacity_bytes=vmem
+        )
+    else:
+        normed, new_res = _add_rmsnorm(x, residual, gamma, eps, 0.0)
+        x_q, x_s = quantize_block(normed, axis=-1, target_dtype=w1_q.dtype)
+        x_s = x_s.astype(jnp.float32)
+    return (
+        xla_prequantized_matmul(x_q, x_s, w1_q, w1_s, out_dtype=x.dtype),
+        xla_prequantized_matmul(x_q, x_s, w2_q, w2_s, out_dtype=x.dtype),
+        new_res,
+    )
+
+
+def fused_add_rmsnorm_bf16_and_fp8_quant(
+    x: jax.Array,
+    residual: jax.Array,
+    gamma: jax.Array,
+    eps: float = 1e-6,
+    w8a16_max_rows: int = 0,
+    vmem_capacity_bytes: int = 0,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Fuse Add + RMSNorm -> ``(normed_bf16, x_q_u8, x_s, new_res)`` in one pass.
+
+    Used before MoE blocks where router/routed experts read ``normed_bf16`` and
+    shared experts consume ``(x_q_u8, x_s)`` without re-reading ``normed_bf16``.
+    When ``m <= w8a16_max_rows``, returns zero-cost placeholder ``(x_q_u8, x_s)``
+    that XLA dead-code-eliminates because downstream shared MLP uses ``normed_bf16``.
+    """
+    m, k = _validate_x_and_gamma(x, gamma)
+    vmem = _resolve_vmem_capacity_bytes(vmem_capacity_bytes)
+    if 0 < m <= w8a16_max_rows:
+        normed, new_res = _add_rmsnorm(x, residual, gamma, eps, 0.0)
+        dummy_q = jnp.zeros((m, k), dtype=jnp.uint8)
+        dummy_s = jnp.ones((m, 1), dtype=jnp.float32)
+        return normed, dummy_q, dummy_s, new_res
+    bm = _select_fused_block_m(m, k, vmem, extra_bytes_per_elem=12)
+    if bm is not None:
+        normed, x_q, x_s, new_res = _fused_add_rmsnorm_bf16_and_fp8_quant_pallas(
+            x,
+            residual,
+            gamma,
+            jnp.float8_e4m3fn,
+            eps,
+            0.0,
+            bm=bm,
+            vmem_capacity_bytes=vmem,
+        )
+    else:
+        normed, new_res = _add_rmsnorm(x, residual, gamma, eps, 0.0)
+        x_q, x_s = quantize_block(normed, axis=-1, target_dtype=jnp.float8_e4m3fn)
+        x_s = x_s.astype(jnp.float32)
+    return normed, jax.lax.bitcast_convert_type(x_q, jnp.uint8), x_s, new_res
+
+
+def _fused_gated_mlp_from_gate_up(
+    gate_up: jax.Array,
+    w2_q: jax.Array,
+    w2_s: jax.Array,
+    *,
+    use_w8a16: bool,
+    vmem_capacity_bytes: int,
+) -> jax.Array:
+    if use_w8a16:
+        gate, up = jnp.split(gate_up, 2, axis=-1)
+        mid = _silu_and_mul_bf16(gate, up)
+        return xla_quantized_matmul(mid, w2_q, w2_s, quantize_activation=False)
+    mid_q, mid_s = _fused_silu_mul_fp8_quant(
+        gate_up, w2_q.dtype, vmem_capacity_bytes=vmem_capacity_bytes
+    )
+    return xla_prequantized_matmul(mid_q, mid_s, w2_q, w2_s, out_dtype=gate_up.dtype)
+
+
+def fused_fp8_gated_mlp(
+    x: jax.Array,
+    w13_q: jax.Array,
+    w13_s: jax.Array,
+    w2_q: jax.Array,
+    w2_s: jax.Array,
+    w8a16_max_rows: int = 0,
+    vmem_capacity_bytes: int = 0,
+) -> jax.Array:
+    """Fuse FP8 ``gate_up_proj`` + ``SiluAndMul`` + FP8 quant + ``down_proj``."""
+    vmem = _resolve_vmem_capacity_bytes(vmem_capacity_bytes)
+    use_w8a16 = 0 < x.shape[0] <= w8a16_max_rows
+    gate_up = xla_quantized_matmul(x, w13_q, w13_s, quantize_activation=not use_w8a16)
+    return _fused_gated_mlp_from_gate_up(
+        gate_up, w2_q, w2_s, use_w8a16=use_w8a16, vmem_capacity_bytes=vmem
+    )
+
+
+def fused_prequantized_fp8_gated_mlp(
+    x_bf16: jax.Array,
+    x_q_u8: jax.Array,
+    x_s: jax.Array,
+    w13_q: jax.Array,
+    w13_s: jax.Array,
+    w2_q: jax.Array,
+    w2_s: jax.Array,
+    w8a16_max_rows: int = 0,
+    vmem_capacity_bytes: int = 0,
+) -> jax.Array:
+    """Fuse ``gate_up_proj`` + ``SiluAndMul`` + ``down_proj`` with pre-quantized x.
+
+    When ``m <= w8a16_max_rows``, reads ``x_bf16`` in W8A16 so XLA eliminates
+    ``(x_q_u8, x_s)``; otherwise consumes ``(x_q_u8, x_s)`` directly.
+    """
+    vmem = _resolve_vmem_capacity_bytes(vmem_capacity_bytes)
+    use_w8a16 = 0 < x_bf16.shape[0] <= w8a16_max_rows
+    if use_w8a16:
+        gate_up = xla_quantized_matmul(x_bf16, w13_q, w13_s, quantize_activation=False)
+    else:
+        x_q_fp8 = jax.lax.bitcast_convert_type(x_q_u8, jnp.float8_e4m3fn)
+        gate_up = xla_prequantized_matmul(
+            x_q_fp8, x_s, w13_q, w13_s, out_dtype=x_bf16.dtype
+        )
+    return _fused_gated_mlp_from_gate_up(
+        gate_up, w2_q, w2_s, use_w8a16=use_w8a16, vmem_capacity_bytes=vmem
+    )
+
+
+def fused_add_rmsnorm_fp8_gated_mlp(
+    x: jax.Array,
+    residual: jax.Array,
+    gamma: jax.Array,
+    w13_q: jax.Array,
+    w13_s: jax.Array,
+    w2_q: jax.Array,
+    w2_s: jax.Array,
+    eps: float = 1e-6,
+    w8a16_max_rows: int = 0,
+    vmem_capacity_bytes: int = 0,
+) -> tuple[jax.Array, jax.Array]:
+    """Fuse Add + RMSNorm + FP8 ``gate_up_proj`` + ``SiluAndMul`` + ``down_proj``."""
+    m, k = _validate_x_and_gamma(x, gamma)
+    vmem = _resolve_vmem_capacity_bytes(vmem_capacity_bytes)
+    use_w8a16 = 0 < m <= w8a16_max_rows
+    if use_w8a16:
+        normed, new_res = _add_rmsnorm(x, residual, gamma, eps, 0.0)
+        gate_up = xla_quantized_matmul(normed, w13_q, w13_s, quantize_activation=False)
+    else:
+        bm = _select_fused_block_m(m, k, vmem, extra_bytes_per_elem=8)
+        if bm is not None:
+            x_q, x_s, new_res = _fused_add_rmsnorm_fp8_quant(
+                x,
+                residual,
+                gamma,
+                w13_q.dtype,
+                eps,
+                0.0,
+                bm=bm,
+                vmem_capacity_bytes=vmem,
+            )
+            gate_up = xla_prequantized_matmul(x_q, x_s, w13_q, w13_s, out_dtype=x.dtype)
+        else:
+            normed, new_res = _add_rmsnorm(x, residual, gamma, eps, 0.0)
+            gate_up = xla_quantized_matmul(
+                normed, w13_q, w13_s, quantize_activation=True
+            )
+    out = _fused_gated_mlp_from_gate_up(
+        gate_up, w2_q, w2_s, use_w8a16=use_w8a16, vmem_capacity_bytes=vmem
+    )
+    return out, new_res

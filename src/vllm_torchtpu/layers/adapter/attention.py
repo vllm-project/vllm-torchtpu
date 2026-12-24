@@ -4009,17 +4009,24 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         # Evaluate projection matrices directly across input precision
         # (`bfloat16`/`float16`/`fp8`) without dynamic `.to(torch.float32)` casting.
-        # `einsum("thd,hdk->thk")` keeps `[T, H, D]` token-major and eliminates the
-        # explicit `{2,1,0} <-> {0,2,1}` layout copies around `torch.bmm`.
-        w_uk_t = (
-            w_uk_t_src.to(q_nope.dtype)
-            if w_uk_t_src.dtype != q_nope.dtype
-            else w_uk_t_src
-        )
-        ql_nope = torch.einsum("thd,hdk->thk", q_nope, w_uk_t)
-        if w_uk_t_scale is not None:
-            ql_nope = ql_nope * w_uk_t_scale.transpose(0, 1)
-        ql_nope = ql_nope.to(input_dtype)
+        # On TPU with registered `fp8_linear_op`, use direct JAX `dot_general`
+        # to bypass PyTorch ATen `einsum` permute/copy_/as_strided decomposition.
+        from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
+
+        if q_nope.device.type == "tpu" and fp8_linear_op.is_registered():
+            ql_nope = fp8_linear_op.mla_token_major_bmm(
+                q_nope, w_uk_t_src, w_uk_t_scale
+            ).to(input_dtype)
+        else:
+            w_uk_t = (
+                w_uk_t_src.to(q_nope.dtype)
+                if w_uk_t_src.dtype != q_nope.dtype
+                else w_uk_t_src
+            )
+            ql_nope = torch.einsum("thd,hdk->thk", q_nope, w_uk_t)
+            if w_uk_t_scale is not None:
+                ql_nope = ql_nope * w_uk_t_scale.transpose(0, 1)
+            ql_nope = ql_nope.to(input_dtype)
 
         ql_nope_flat = ql_nope.view(-1, attn_heads, layer.kv_lora_rank)
         q_pe_flat = q_pe.view(-1, attn_heads, layer.qk_rope_head_dim)
@@ -4261,14 +4268,47 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             )
 
         outputs_3d = outputs.reshape(-1, layer.num_heads, layer.kv_lora_rank)
-        w_uv = (
-            layer.W_UV.to(outputs_3d.dtype)
-            if layer.W_UV.dtype != outputs_3d.dtype
-            else layer.W_UV
-        )
-        out_proj = torch.einsum("thk,hkd->thd", outputs_3d, w_uv)
-        if hasattr(layer, "W_UV_scale"):
-            out_proj = out_proj * layer.W_UV_scale.transpose(0, 1)
+        fused_o_proj = kwargs.get("fused_o_proj")
+        w_uv_scale = getattr(layer, "W_UV_scale", None)
+        if (
+            fused_o_proj is not None
+            and output is None
+            and outputs_3d.device.type == "tpu"
+            and fp8_linear_op.is_registered()
+        ):
+            w8a16_max_rows = int(
+                getattr(fused_o_proj.quant_method, "w8a16_max_rows", 0)
+            )
+            out = fp8_linear_op.mla_w_uv_and_o_proj(
+                outputs_3d,
+                layer.W_UV,
+                w_uv_scale,
+                fused_o_proj.weight,
+                fused_o_proj.weight_scale,
+                w8a16_max_rows,
+            )
+            if (
+                getattr(fused_o_proj, "reduce_results", False)
+                and int(getattr(fused_o_proj, "tp_size", 1)) > 1
+            ):
+                from vllm.distributed import tensor_model_parallel_all_reduce
+
+                out = tensor_model_parallel_all_reduce(out)
+            return out
+
+        if outputs_3d.device.type == "tpu" and fp8_linear_op.is_registered():
+            out_proj = fp8_linear_op.mla_token_major_bmm(
+                outputs_3d, layer.W_UV, w_uv_scale
+            )
+        else:
+            w_uv = (
+                layer.W_UV.to(outputs_3d.dtype)
+                if layer.W_UV.dtype != outputs_3d.dtype
+                else layer.W_UV
+            )
+            out_proj = torch.einsum("thk,hkd->thd", outputs_3d, w_uv)
+            if w_uv_scale is not None:
+                out_proj = out_proj * w_uv_scale.transpose(0, 1)
         outputs = out_proj.to(input_dtype).reshape(
             -1, layer.num_heads * layer.v_head_dim
         )

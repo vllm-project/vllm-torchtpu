@@ -78,6 +78,7 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasMLAttentionBackendImpl,
     VllmTPUDeepseekV32IndexerBackend,
 )
+from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.adapter.quantization.configs import should_quantize_on_load
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
@@ -1115,11 +1116,17 @@ class VllmTPUIndexer(Indexer):
         return cast("VllmTPUIndexer", indexer)
 
     def _project_k(
-        self, hidden_states: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        kw_override: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """`(k_pe, k_nope, weights)`: K normed and split, before the rope."""
-        # Fused wk + weights_proj: one GEMM, then split
-        kw, _ = self.wk_weights_proj(hidden_states)
+        # Fused wk + weights_proj: one GEMM, then split (or reuse pre-computed kw).
+        kw = (
+            kw_override
+            if kw_override is not None
+            else self.wk_weights_proj(hidden_states)[0]
+        )
         k = kw[:, : self.head_dim]
         weights = kw[:, self.head_dim :]
 
@@ -1130,11 +1137,22 @@ class VllmTPUIndexer(Indexer):
         return k_pe, k_nope, weights
 
     def forward(
-        self, hidden_states: torch.Tensor, qr: torch.Tensor, positions, rotary_emb
+        self,
+        hidden_states: torch.Tensor,
+        qr: torch.Tensor | None,
+        positions,
+        rotary_emb,
+        *,
+        q_override: torch.Tensor | None = None,
+        kw_override: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        q, _ = self.wq_b(qr)
+        if q_override is not None:
+            q = q_override
+        else:
+            assert qr is not None
+            q, _ = self.wq_b(qr)
         q = q.view(-1, self.n_head, self.head_dim)
-        k_pe, k_nope, weights = self._project_k(hidden_states)
+        k_pe, k_nope, weights = self._project_k(hidden_states, kw_override=kw_override)
 
         extracted = (
             rope_in_graph.extract_rotary_cos_sin(rotary_emb, positions, q)
@@ -1512,6 +1530,7 @@ class VllmTPUMLAAttention(MLAAttention):
             output=output,
             topk_indices=kwargs.get("topk_indices"),
             q_dcp_replicated=kwargs.get("q_dcp_replicated"),
+            fused_o_proj=kwargs.get("fused_o_proj"),
         )
 
 
@@ -1615,6 +1634,25 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
 
         self.prefix = prefix
 
+    def _split_qkv_a_output(
+        self, qkv_lora: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
+        if self.gate_is_fused:
+            q_c, kv_lora, output_gate = qkv_lora.split(
+                [
+                    self.q_lora_rank,
+                    self.kv_lora_rank + self.qk_rope_head_dim,
+                    self.num_heads * self.v_head_dim,
+                ],
+                dim=-1,
+            )
+            return q_c, kv_lora, output_gate
+        q_c, kv_lora = qkv_lora.split(
+            [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+            dim=-1,
+        )
+        return q_c, kv_lora, None
+
     def _project_qkv_a(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
@@ -1625,21 +1663,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 "fused_qkv_a_proj is required when q_lora_rank is not None"
             )
             qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
-            if self.gate_is_fused:
-                q_c, kv_lora, output_gate = qkv_lora.split(
-                    [
-                        self.q_lora_rank,
-                        self.kv_lora_rank + self.qk_rope_head_dim,
-                        self.num_heads * self.v_head_dim,
-                    ],
-                    dim=-1,
-                )
-                return q_c, kv_lora, output_gate
-            q_c, kv_lora = qkv_lora.split(
-                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                dim=-1,
-            )
-            return q_c, kv_lora, None
+            return self._split_qkv_a_output(qkv_lora)
         assert self.kv_a_proj_with_mqa is not None, (
             "kv_a_proj_with_mqa is required when q_lora_rank is None"
         )
@@ -1679,7 +1703,11 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None = None,
         prefill_group=None,
+        *,
+        qkv_lora_override: torch.Tensor | None = None,
+        indexer_kw_override: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        idx_q_override: torch.Tensor | None = None
         if self.kimi_preprocess is not None:
             assert self.fused_qkv_a_proj is not None
             assert self.q_a_layernorm is not None
@@ -1694,7 +1722,10 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             )
             q = self.q_b_proj(q_c)[0]
         else:
-            q_c, kv_lora, output_gate = self._project_qkv_a(hidden_states)
+            if qkv_lora_override is not None:
+                q_c, kv_lora, output_gate = self._split_qkv_a_output(qkv_lora_override)
+            else:
+                q_c, kv_lora, output_gate = self._project_qkv_a(hidden_states)
             if q_c is not None:
                 assert self.q_a_layernorm is not None, (
                     "q_a_layernorm is required when q_lora_rank is not None"
@@ -1702,8 +1733,33 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 assert self.q_b_proj is not None, (
                     "q_b_proj is required when q_lora_rank is not None"
                 )
-                q_c = self.q_a_layernorm(q_c)
-                q = self.q_b_proj(q_c)[0]
+                fused_qa = getattr(self, "_tpu_fused_qa_qb", None)
+                if fused_qa is not None:
+                    eps = float(self.q_a_layernorm.variance_epsilon)
+                    w8a16_max_rows = int(fused_qa["w8a16_max_rows"])
+                    if fused_qa["dual_indexer"] and self.indexer is not None:
+                        q, idx_q_override = fp8_linear_op.fused_rmsnorm_fp8_dual_linear(
+                            q_c,
+                            self.q_a_layernorm.weight,
+                            self.q_b_proj.weight,
+                            self.q_b_proj.weight_scale,
+                            self.indexer.wq_b.weight,
+                            self.indexer.wq_b.weight_scale,
+                            eps,
+                            w8a16_max_rows,
+                        )
+                    else:
+                        q = fp8_linear_op.fused_rmsnorm_fp8_linear(
+                            q_c,
+                            self.q_a_layernorm.weight,
+                            self.q_b_proj.weight,
+                            self.q_b_proj.weight_scale,
+                            eps,
+                            w8a16_max_rows,
+                        )
+                else:
+                    q_c = self.q_a_layernorm(q_c)
+                    q = self.q_b_proj(q_c)[0]
             else:
                 assert self.q_proj is not None, (
                     "q_proj is required when q_lora_rank is None"
@@ -1713,8 +1769,18 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
 
         # `dcp_group_size` is 1 unless query replication is on, in which case
         # the projection already returned the whole DCP group's heads.
-        q = q.view(-1, self.num_heads * self.dcp_group_size, self.qk_head_dim)
-        q_nope, q_pe = q.split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        n_q_heads = self.num_heads * self.dcp_group_size
+        if self.q_b_proj is not None and getattr(
+            self.q_b_proj, "_tpu_qb_split_repacked", False
+        ):
+            nope_cols = n_q_heads * self.qk_nope_head_dim
+            q_nope = q[:, :nope_cols].view(-1, n_q_heads, self.qk_nope_head_dim)
+            q_pe = q[:, nope_cols:].view(-1, n_q_heads, self.qk_rope_head_dim)
+        else:
+            q = q.view(-1, n_q_heads, self.qk_head_dim)
+            q_nope, q_pe = q.split(
+                [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+            )
 
         # Add head dim of 1 to k_pe
         k_pe = k_pe.unsqueeze(1)
@@ -1733,7 +1799,12 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         if self.is_sparse:
             if self.indexer is not None and not self.skip_topk:
                 topk_index = self.indexer(
-                    hidden_states, q_c, positions, self.indexer_rope_emb
+                    hidden_states,
+                    q_c,
+                    positions,
+                    self.indexer_rope_emb,
+                    q_override=idx_q_override,
+                    kw_override=indexer_kw_override,
                 )
             else:
                 # reuse the indices an earlier layer wrote into the shared buffer.
@@ -1765,6 +1836,12 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 local_view = q_proj_layer._local_view
                 q_nope, q_pe = local_view(q_nope), local_view(q_pe)
 
+        use_fused_o_proj = (
+            getattr(self, "_tpu_fused_w_uv_o_proj", False)
+            and output_gate is None
+            and self.g_proj is None
+            and prefill_group is None
+        )
         attn_out = self.mla_attn(
             (q_nope, q_pe),
             kv_c_normed,
@@ -1772,7 +1849,10 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             output_shape=(q.shape[0], self.num_heads * self.v_head_dim),
             topk_indices=topk_indices,
             q_dcp_replicated=q_dcp_replicated,
+            fused_o_proj=self.o_proj if use_fused_o_proj else None,
         )
+        if use_fused_o_proj:
+            return attn_out
 
         if output_gate is not None:
             attn_out *= output_gate.sigmoid()
@@ -1812,6 +1892,34 @@ class VllmDeepseekScalingRotaryEmbedding(
         else:
             cos_sin = self.cos_sin_cache.index_select(0, pos)
         cos, sin = cos_sin.chunk(2, dim=-1)
+        if (
+            not self.is_neox_style
+            and query.device.type == "tpu"
+            and self.rotary_dim % 2 == 0
+            and self.head_size <= 256
+            and pos.ndim == 1
+        ):
+            num_tokens = pos.shape[0]
+            query = rope_in_graph.rotate_fp32(
+                query,
+                cos,
+                sin,
+                num_tokens=num_tokens,
+                head_size=self.head_size,
+                rotary_dim=self.rotary_dim,
+                is_neox_style=False,
+            )
+            key = rope_in_graph.rotate_fp32(
+                key,
+                cos,
+                sin,
+                num_tokens=num_tokens,
+                head_size=self.head_size,
+                rotary_dim=self.rotary_dim,
+                is_neox_style=False,
+            )
+            return query, key
+
         if self.is_neox_style:
             cos = torch.cat((cos, cos), dim=-1).unsqueeze(-2)
             sin = torch.cat((sin, sin), dim=-1).unsqueeze(-2)
@@ -1820,8 +1928,8 @@ class VllmDeepseekScalingRotaryEmbedding(
             sin = sin.repeat_interleave(2, dim=-1).unsqueeze(-2)
 
         rotate_fn = rotate_neox if self.is_neox_style else rotate_gptj
-        query_rot = query_rot * cos + rotate_fn(query_rot) * sin
-        key_rot = key_rot * cos + rotate_fn(key_rot) * sin
+        query_rot = (query_rot * cos + rotate_fn(query_rot) * sin).to(query.dtype)
+        key_rot = (key_rot * cos + rotate_fn(key_rot) * sin).to(key.dtype)
 
         if self.rotary_dim < self.head_size:
             query = torch.cat((query_rot, query[..., self.rotary_dim :]), dim=-1)

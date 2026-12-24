@@ -36,7 +36,7 @@ import torch
 import torch.nn as nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
-from vllm.distributed import get_pp_group
+from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mla import MLAModules, MultiHeadLatentAttentionWrapper
@@ -48,6 +48,7 @@ from vllm.model_executor.models.deepseek_v2 import (
     DeepseekV2DecoderLayer,
     DeepseekV2ForCausalLM,
     DeepseekV2MLAAttention,
+    DeepseekV2MLP,
     DeepseekV2Model,
     DeepseekV2MoE,
 )
@@ -61,9 +62,17 @@ from vllm.model_executor.models.utils import (
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu import envs
+from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
     run_shared_expert_overlap_decoder_layer,
 )
+from vllm_torchtpu.layers.adapter.linear_common import (
+    KEEP_VLLM_LAYOUT_ATTR,
+    WEIGHT_FLIPPED_ATTR,
+)
+from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
 from vllm_torchtpu.models.vllm.glm_loop.layout import (
     GlmLoopLayout,
@@ -74,6 +83,9 @@ from vllm_torchtpu.models.vllm.glm_loop.layout import (
     remap_glm_loop_weight_name,
     resolve_glm_loop_pp_plan,
 )
+from vllm_torchtpu.utils import synchronize_tensors
+
+logger = init_logger(__name__)
 
 # IntermediateTensors key carrying the cycle-entry residual stream across loop
 # stages (e.g. PP1 -> PP2 on the final loop cycle so PP2 applies the final damp
@@ -84,6 +96,293 @@ CYCLE_INPUT_KEY = "glm_loop_cycle_input"
 def _normalize_positions(positions: torch.Tensor) -> torch.Tensor:
     """Text-only MRoPE collapses identical [3, T] axes to [T]."""
     return positions[0] if positions.ndim == 2 else positions
+
+
+def _is_per_channel_fp8_linear(linear: Any) -> bool:
+    """True when `linear` is a TPU per-channel `(k, n)` FP8 linear without bias."""
+    if linear is None:
+        return False
+    qm = getattr(linear, "quant_method", None)
+    if not isinstance(qm, VllmFp8LinearMethodTPU):
+        return False
+    if not getattr(linear, WEIGHT_FLIPPED_ATTR, False):
+        return False
+    if getattr(linear, KEEP_VLLM_LAYOUT_ATTR, False):
+        return False
+    if getattr(linear, "bias", None) is not None:
+        return False
+    weight = getattr(linear, "weight", None)
+    scale = getattr(linear, "weight_scale", None)
+    if (
+        weight is None
+        or scale is None
+        or not isinstance(weight, torch.Tensor)
+        or not isinstance(scale, torch.Tensor)
+    ):
+        return False
+    return (
+        weight.ndim == 2
+        and weight.dtype == torch.float8_e4m3fn
+        and weight.device.type == "tpu"
+        and scale.ndim == 1
+        and scale.shape[0] == weight.shape[1]
+    )
+
+
+def _find_shared_experts_mlp(moe: DeepseekV2MoE) -> nn.Module | None:
+    """Locate the underlying `DeepseekV2MLP` for MoE `shared_experts`."""
+    shared = getattr(moe, "shared_experts", None)
+    if shared is not None and hasattr(shared, "gate_up_proj"):
+        return cast(nn.Module, shared)
+    experts = getattr(moe, "experts", None)
+    wrapped = getattr(experts, "_shared_experts", None) if experts is not None else None
+    inner = getattr(wrapped, "_layer", None) if wrapped is not None else None
+    if inner is not None and hasattr(inner, "gate_up_proj"):
+        return cast(nn.Module, inner)
+    return None
+
+
+def _is_eligible_fused_gated_mlp(mlp: Any) -> bool:
+    if mlp is None:
+        return False
+    gate_up = getattr(mlp, "gate_up_proj", None)
+    down = getattr(mlp, "down_proj", None)
+    act_fn = getattr(mlp, "act_fn", None)
+    if not (_is_per_channel_fp8_linear(gate_up) and _is_per_channel_fp8_linear(down)):
+        return False
+    assert gate_up is not None and down is not None
+    if type(act_fn).__name__ != "SiluAndMul":
+        return False
+    return gate_up.weight.shape[1] == 2 * down.weight.shape[0]
+
+
+# Traced-safe transient handoff from `post_attention_layernorm` to MoE
+# `shared_experts` inside `@support_torch_compile` (avoids mutating nn.Module
+# attributes during TorchDynamo tracing).
+_shared_prequant: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+
+class _FusedGlmLoopSharedMLP(DeepseekV2MLP):
+    """In-place retyped `DeepseekV2MLP` running fused `gate_up + SiluAndMul + down`."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate_up = self.gate_up_proj
+        down = self.down_proj
+        w8a16_max_rows = int(getattr(gate_up.quant_method, "w8a16_max_rows", 0))
+        ctx = _shared_prequant
+        if ctx is not None and x is ctx[0]:
+            out = fp8_linear_op.fused_prequantized_fp8_gated_mlp(
+                x,
+                ctx[1],
+                ctx[2],
+                gate_up.weight,
+                gate_up.weight_scale,
+                down.weight,
+                down.weight_scale,
+                w8a16_max_rows,
+            )
+        else:
+            out = fp8_linear_op.fused_fp8_gated_mlp(
+                x,
+                gate_up.weight,
+                gate_up.weight_scale,
+                down.weight,
+                down.weight_scale,
+                w8a16_max_rows,
+            )
+        if (
+            getattr(down, "reduce_results", False)
+            and int(getattr(down, "tp_size", 1)) > 1
+        ):
+            out = tensor_model_parallel_all_reduce(out)
+        return out
+
+
+def _repack_qb_proj_for_contiguous_split(mla_wrapper: Any) -> bool:
+    """Repack `q_b_proj` columns from `[H, nope+rope]` to `[H*nope | H*rope]`."""
+    qb = getattr(mla_wrapper, "q_b_proj", None)
+    if qb is None or getattr(qb, "_tpu_qb_split_repacked", False):
+        return bool(getattr(qb, "_tpu_qb_split_repacked", False))
+    if not _is_per_channel_fp8_linear(qb):
+        return False
+    n_heads = int(mla_wrapper.num_heads) * int(
+        getattr(mla_wrapper, "dcp_group_size", 1)
+    )
+    nope = int(mla_wrapper.qk_nope_head_dim)
+    rope = int(mla_wrapper.qk_rope_head_dim)
+    total_cols = n_heads * (nope + rope)
+    if qb.weight.shape[1] != total_cols:
+        return False
+
+    w = qb.weight.data
+    s = qb.weight_scale.data
+    k_dim = w.shape[0]
+    w_3d = w.view(k_dim, n_heads, nope + rope)
+    w_repacked = torch.cat(
+        [w_3d[:, :, :nope].reshape(k_dim, -1), w_3d[:, :, nope:].reshape(k_dim, -1)],
+        dim=1,
+    ).contiguous()
+    s_2d = s.view(n_heads, nope + rope)
+    s_repacked = torch.cat(
+        [s_2d[:, :nope].reshape(-1), s_2d[:, nope:].reshape(-1)], dim=0
+    ).contiguous()
+    qb.weight.data = w_repacked
+    qb.weight_scale.data = s_repacked
+    synchronize_tensors([qb.weight, qb.weight_scale])
+    qb._tpu_qb_split_repacked = True
+    return True
+
+
+def _forward_glm_loop_decoder_layer(
+    layer: Any,
+    positions: torch.Tensor,
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor | None,
+    llama_4_scaling: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Shared decoder-layer forward for Cycle 0 and Cycle 1 with fused norm+quant."""
+    fused_attn_in = getattr(layer, "_tpu_fused_attn_in", None)
+    if fused_attn_in is not None:
+        mla_wrapper = layer.self_attn.mla_attn
+        qkv_proj = mla_wrapper.fused_qkv_a_proj
+        ln = layer.input_layernorm
+        eps = float(ln.variance_epsilon)
+        w8a16 = int(fused_attn_in["w8a16_max_rows"])
+        indexer_kw: torch.Tensor | None = None
+        if residual is None:
+            residual = hidden_states
+            if fused_attn_in["dual_indexer"]:
+                idx_wk = mla_wrapper.indexer.wk_weights_proj
+                qkv_lora, indexer_kw = fp8_linear_op.fused_rmsnorm_fp8_dual_linear(
+                    hidden_states,
+                    ln.weight,
+                    qkv_proj.weight,
+                    qkv_proj.weight_scale,
+                    idx_wk.weight,
+                    idx_wk.weight_scale,
+                    eps,
+                    w8a16,
+                )
+            else:
+                qkv_lora = fp8_linear_op.fused_rmsnorm_fp8_linear(
+                    hidden_states,
+                    ln.weight,
+                    qkv_proj.weight,
+                    qkv_proj.weight_scale,
+                    eps,
+                    w8a16,
+                )
+        else:
+            if fused_attn_in["dual_indexer"]:
+                idx_wk = mla_wrapper.indexer.wk_weights_proj
+                (
+                    qkv_lora,
+                    indexer_kw,
+                    residual,
+                ) = fp8_linear_op.fused_add_rmsnorm_fp8_dual_linear(
+                    hidden_states,
+                    residual,
+                    ln.weight,
+                    qkv_proj.weight,
+                    qkv_proj.weight_scale,
+                    idx_wk.weight,
+                    idx_wk.weight_scale,
+                    eps,
+                    w8a16,
+                )
+            else:
+                qkv_lora, residual = fp8_linear_op.fused_add_rmsnorm_fp8_linear(
+                    hidden_states,
+                    residual,
+                    ln.weight,
+                    qkv_proj.weight,
+                    qkv_proj.weight_scale,
+                    eps,
+                    w8a16,
+                )
+        hidden_states = mla_wrapper(
+            positions,
+            residual,
+            llama_4_scaling,
+            qkv_lora_override=qkv_lora,
+            indexer_kw_override=indexer_kw,
+        )
+    else:
+        if residual is None:
+            residual = hidden_states
+            hidden_states = layer.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = layer.input_layernorm(hidden_states, residual)
+        hidden_states = layer.self_attn(positions, hidden_states, llama_4_scaling)
+
+    fused_mlp_mode = getattr(layer, "_tpu_fused_mlp_mode", None)
+    if fused_mlp_mode == "dense":
+        mlp = layer.mlp
+        ln = layer.post_attention_layernorm
+        w8a16 = int(getattr(mlp.gate_up_proj.quant_method, "w8a16_max_rows", 0))
+        hidden_states, residual = fp8_linear_op.fused_add_rmsnorm_fp8_gated_mlp(
+            hidden_states,
+            residual,
+            ln.weight,
+            mlp.gate_up_proj.weight,
+            mlp.gate_up_proj.weight_scale,
+            mlp.down_proj.weight,
+            mlp.down_proj.weight_scale,
+            float(ln.variance_epsilon),
+            w8a16,
+        )
+        if (
+            getattr(mlp.down_proj, "reduce_results", False)
+            and int(getattr(mlp.down_proj, "tp_size", 1)) > 1
+        ):
+            hidden_states = tensor_model_parallel_all_reduce(hidden_states)
+        return hidden_states, residual
+
+    if fused_mlp_mode == "moe_shared":
+        global _shared_prequant
+        shared_mlp = layer._tpu_shared_experts_mlp
+        ln = layer.post_attention_layernorm
+        w8a16 = int(getattr(shared_mlp.gate_up_proj.quant_method, "w8a16_max_rows", 0))
+        normed_bf16, x_q, x_s, residual = (
+            fp8_linear_op.fused_add_rmsnorm_bf16_and_fp8_quant(
+                hidden_states,
+                residual,
+                ln.weight,
+                float(ln.variance_epsilon),
+                w8a16,
+            )
+        )
+        prev_prequant = _shared_prequant
+        _shared_prequant = (normed_bf16, x_q, x_s)
+        try:
+            hidden_states = layer.mlp(normed_bf16)
+        finally:
+            _shared_prequant = prev_prequant
+        return hidden_states, residual
+
+    hidden_states, residual = layer.post_attention_layernorm(hidden_states, residual)
+    hidden_states = layer.mlp(hidden_states)
+    return hidden_states, residual
+
+
+class GlmLoopCycle0DecoderLayer(DeepseekV2DecoderLayer):
+    """Cycle 0 / prelude / coda decoder layer sharing fused norm+quant execution."""
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None,
+        llama_4_scaling: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            getattr(self, "_tpu_fused_attn_in", None) is not None
+            or getattr(self, "_tpu_fused_mlp_mode", None) is not None
+        ):
+            return _forward_glm_loop_decoder_layer(
+                self, positions, hidden_states, residual, llama_4_scaling
+            )
+        return super().forward(positions, hidden_states, residual, llama_4_scaling)
 
 
 class GlmLoopLaterCycleMLAAttention(nn.Module):
@@ -238,16 +537,9 @@ class GlmLoopLaterCycleDecoderLayer(nn.Module):
         residual: torch.Tensor | None,
         llama_4_scaling: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
-        else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
-
-        hidden_states = self.self_attn(positions, hidden_states, llama_4_scaling)
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        hidden_states = self.mlp(hidden_states)
-        return hidden_states, residual
+        return _forward_glm_loop_decoder_layer(
+            self, positions, hidden_states, residual, llama_4_scaling
+        )
 
     def forward(
         self,
@@ -346,7 +638,7 @@ class _GlmLoopSlotBuilder:
             )
             self.current_buffer = buffer
 
-        layer = DeepseekV2DecoderLayer(
+        layer = GlmLoopCycle0DecoderLayer(
             vllm_config=self.vllm_config,
             prefix=prefix,
             config=self.text_config,
@@ -868,3 +1160,161 @@ class GlmLoopForConditionalGeneration(GlmLoopForCausalLM):
     Ignores ``model.visual.*`` weights and serves the full language backbone
     with ``--language-model-only`` or plain text prompts.
     """
+
+
+def arm_glm_loop_fusions(model: nn.Module) -> int:
+    """Arm fused norm/FP8-quant/MLA/shared-expert ops on a loaded GLM-5.4 model.
+
+    Runs once after `process_weights_after_loading` has materialized TPU
+    per-channel FP8 `(k, n)` weights and `W_UK_T`/`W_UV`, before `torch.compile`.
+    Returns the number of decoder layers armed.
+    """
+    if not envs.TPU_GLM_LOOP_FUSED_NORM_QUANT:
+        return 0
+    if not isinstance(model, GlmLoopForCausalLM):
+        return 0
+    backbone = cast(GlmLoopModel, model.model)
+    layers = getattr(backbone, "layers", None)
+    if layers is None:
+        return 0
+
+    # Ensure all custom-op bridges are built outside torch.compile tracing.
+    fp8_linear_op.register_fp8_linear_ops()
+
+    counts = {
+        "layers": 0,
+        "attn_in": 0,
+        "qa_qb": 0,
+        "qb_repack": 0,
+        "w_uv_o": 0,
+        "dense_mlp": 0,
+        "moe_shared": 0,
+    }
+    armed_shared_mlps: set[int] = set()
+
+    for layer in layers:
+        if not isinstance(
+            layer, (GlmLoopCycle0DecoderLayer, GlmLoopLaterCycleDecoderLayer)
+        ):
+            continue
+        if getattr(layer, "use_sequence_parallel_moe", False):
+            continue
+
+        layer_armed = False
+        self_attn = getattr(layer, "self_attn", None)
+        mla = getattr(self_attn, "mla_attn", None)
+        if mla is not None:
+            has_active_indexer = (
+                bool(getattr(mla, "is_sparse", False))
+                and getattr(mla, "indexer", None) is not None
+                and not bool(getattr(mla, "skip_topk", False))
+            )
+            in_ln = getattr(layer, "input_layernorm", None)
+            qkv_a = getattr(mla, "fused_qkv_a_proj", None)
+            if (
+                in_ln is not None
+                and getattr(in_ln, "variance_size_override", None) is None
+                and getattr(mla, "kimi_preprocess", None) is None
+                and getattr(mla, "g_proj", None) is None
+                and getattr(mla, "q_lora_rank", None) is not None
+                and _is_per_channel_fp8_linear(qkv_a)
+            ):
+                assert qkv_a is not None
+                qkv_w8a16 = int(getattr(qkv_a.quant_method, "w8a16_max_rows", 0))
+                if has_active_indexer:
+                    idx_wk = getattr(mla.indexer, "wk_weights_proj", None)
+                    if _is_per_channel_fp8_linear(idx_wk):
+                        layer._tpu_fused_attn_in = {
+                            "dual_indexer": True,
+                            "w8a16_max_rows": qkv_w8a16,
+                        }
+                        counts["attn_in"] += 1
+                        layer_armed = True
+                else:
+                    layer._tpu_fused_attn_in = {
+                        "dual_indexer": False,
+                        "w8a16_max_rows": qkv_w8a16,
+                    }
+                    counts["attn_in"] += 1
+                    layer_armed = True
+
+            qa_ln = getattr(mla, "q_a_layernorm", None)
+            q_b = getattr(mla, "q_b_proj", None)
+            if (
+                qa_ln is not None
+                and getattr(qa_ln, "variance_size_override", None) is None
+                and _is_per_channel_fp8_linear(q_b)
+            ):
+                assert q_b is not None
+                qb_w8a16 = int(getattr(q_b.quant_method, "w8a16_max_rows", 0))
+                if has_active_indexer:
+                    idx_wq = getattr(mla.indexer, "wq_b", None)
+                    if _is_per_channel_fp8_linear(idx_wq):
+                        mla._tpu_fused_qa_qb = {
+                            "dual_indexer": True,
+                            "w8a16_max_rows": qb_w8a16,
+                        }
+                        counts["qa_qb"] += 1
+                        layer_armed = True
+                else:
+                    mla._tpu_fused_qa_qb = {
+                        "dual_indexer": False,
+                        "w8a16_max_rows": qb_w8a16,
+                    }
+                    counts["qa_qb"] += 1
+                    layer_armed = True
+
+            if _repack_qb_proj_for_contiguous_split(mla):
+                counts["qb_repack"] += 1
+                layer_armed = True
+
+            o_proj = getattr(mla, "o_proj", None)
+            if (
+                not bool(getattr(mla, "gate_is_fused", False))
+                and getattr(mla, "g_proj", None) is None
+                and _is_per_channel_fp8_linear(o_proj)
+            ):
+                mla._tpu_fused_w_uv_o_proj = True
+                counts["w_uv_o"] += 1
+                layer_armed = True
+
+        post_ln = getattr(layer, "post_attention_layernorm", None)
+        mlp = getattr(layer, "mlp", None)
+        if (
+            post_ln is not None
+            and getattr(post_ln, "variance_size_override", None) is None
+        ):
+            if isinstance(mlp, DeepseekV2MLP) and _is_eligible_fused_gated_mlp(mlp):
+                layer._tpu_fused_mlp_mode = "dense"
+                counts["dense_mlp"] += 1
+                layer_armed = True
+            elif isinstance(mlp, DeepseekV2MoE):
+                shared_mlp = _find_shared_experts_mlp(mlp)
+                if isinstance(
+                    shared_mlp, DeepseekV2MLP
+                ) and _is_eligible_fused_gated_mlp(shared_mlp):
+                    if id(shared_mlp) not in armed_shared_mlps:
+                        shared_mlp.__class__ = _FusedGlmLoopSharedMLP
+                        armed_shared_mlps.add(id(shared_mlp))
+                    layer.__dict__["_tpu_shared_experts_mlp"] = shared_mlp
+                    layer.__dict__["_tpu_fused_mlp_mode"] = "moe_shared"
+                    counts["moe_shared"] += 1
+                    layer_armed = True
+
+        if layer_armed:
+            counts["layers"] += 1
+
+    if counts["layers"]:
+        logger.info(
+            "Armed GLM-5.4 P1-5/OPT-D5 fusions on %d layers "
+            "(attn_in=%d, qa_qb=%d, qb_repack=%d, w_uv_o=%d, "
+            "dense_mlp=%d, moe_shared=%d).",
+            counts["layers"],
+            counts["attn_in"],
+            counts["qa_qb"],
+            counts["qb_repack"],
+            counts["w_uv_o"],
+            counts["dense_mlp"],
+            counts["moe_shared"],
+        )
+    return counts["layers"]
