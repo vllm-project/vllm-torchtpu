@@ -104,6 +104,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         EMIT_PLACEMENT_KEY,
         PAW_CONNECTOR_WARMTH_KEY,
         STAGE3_PARK_SEND_REGISTRATION_KEY,
+        # EP device control only selects the environment variable for chip binding.
         TPU_EP_DEVICE_CONTROL_KEY,
         cpu_pinning.KEY,
         tpu_info.TPU_NUM_CHIPS_KEY,

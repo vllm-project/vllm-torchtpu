@@ -2608,7 +2608,16 @@ def test_qwen_wrappers_are_installed_once_across_model_loads(
     assert [getattr(target, name) for target, name in targets] == wrappers
 
 
-@pytest.mark.parametrize("config", [None, object()], ids=["missing", "supplied"])
+@pytest.mark.parametrize(
+    "config",
+    [
+        None,
+        SimpleNamespace(
+            parallel_config=SimpleNamespace(data_parallel_external_lb=False)
+        ),
+    ],
+    ids=["missing", "supplied"],
+)
 def test_engine_core_stage_precedes_original_entrypoint(monkeypatch, config):
     from vllm_torchtpu import model_features, tpu_info
     from vllm_torchtpu.core import pp_chunk_scheduler
@@ -2677,11 +2686,18 @@ def ray_dp_config(tmp_path_factory, monkeypatch):
     return config
 
 
-def test_ray_dp_decision_survives_hf_reconstruction(ray_actor_registry, ray_dp_config):
+def test_ray_dp_decision_survives_hf_reconstruction(
+    ray_actor_registry, ray_dp_config, monkeypatch
+):
+    ray_dp_config.parallel_config.data_parallel_size = 2
+    ray_dp_config.parallel_config.enable_expert_parallel = True
+    monkeypatch.setenv("TPU_MULTIHOST_BACKEND", "mp")
     ray_actor_registry.apply("platform_activation", vllm_config=ray_dp_config)
+    assert ray_dp_config.additional_config[TPU_EP_DEVICE_CONTROL_KEY] is True
+    monkeypatch.setenv("TPU_MULTIHOST_BACKEND", "ray")
     rebuilt = ray_dp_config.with_hf_config(ray_dp_config.model_config.hf_config)
     assert TPU_EP_DEVICE_CONTROL_KEY not in vars(ray_dp_config)
-    assert rebuilt.additional_config[TPU_EP_DEVICE_CONTROL_KEY] is False
+    assert rebuilt.additional_config[TPU_EP_DEVICE_CONTROL_KEY] is True
 
 
 @pytest.mark.parametrize("decision", [False, True])
