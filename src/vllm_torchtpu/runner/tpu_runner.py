@@ -314,6 +314,19 @@ class ExecuteModelState:
 
 
 @dataclass(frozen=True)
+class _PureTempTemperatures:
+    """A PURE_TEMP chunk's uploaded ``[padded_rows, 1]`` float32 temperatures.
+
+    ``active`` is a copy of the rows' host temperatures the upload was built
+    from; ``host`` stays alive while the non-blocking upload may read it.
+    """
+
+    active: torch.Tensor
+    host: torch.Tensor
+    device: torch.Tensor
+
+
+@dataclass(frozen=True)
 class _ChunkSamplingParams:
     """A sampled chunk's padded ``[rows, 1]`` sampling params. The rejection
     sampler reuses them to verify the chunk's drafts."""
@@ -1312,6 +1325,8 @@ class TPUModelRunner(GPUModelRunner):
         # Device int32 counter of the in-graph PURE_TEMP uniform stream
         # (`_pure_temp_rng_counter`), advanced by each PURE_TEMP draw.
         self._pure_temp_counter: torch.Tensor | None = None
+        # The last PURE_TEMP temperature upload (`_padded_pure_temp_temperatures`).
+        self._pure_temp_temperatures: _PureTempTemperatures | None = None
         # JAX Mesh for shard_map ops in TPU kernels. Real DP is vLLM
         # multi-engine DP, so this per-worker mesh only has a model axis.
         self.mesh = self._create_mesh_for_parallelism()
@@ -10738,6 +10753,37 @@ class TPUModelRunner(GPUModelRunner):
     ) -> torch.Tensor:
         return torch.where(top_k > 0, topk_tokens, pure_temp_tokens)
 
+    def _padded_pure_temp_temperatures(
+        self,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        padded_num_reqs: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Device float32 ``[padded_num_reqs, 1]`` temperatures of a PURE_TEMP chunk.
+
+        PURE_TEMP reads no top-k or top-p, so only the temperatures are staged
+        (padding 1.0). Running requests keep their temperatures step after
+        step: when the chunk's host rows equal the last upload's, that upload is
+        reused without building any host tensor.
+        """
+        active = self.input_batch.temperature_cpu_tensor[cur_start_idx:cur_end_idx]
+        last = self._pure_temp_temperatures
+        if (
+            last is not None
+            and last.host.shape[0] == padded_num_reqs
+            and last.active.shape == active.shape
+            and torch.equal(last.active, active)
+        ):
+            return last.device
+        host = torch.ones(padded_num_reqs, dtype=torch.float32)
+        host[: active.shape[0]].copy_(active)
+        uploaded = host.unsqueeze(1).to(device, non_blocking=True)
+        self._pure_temp_temperatures = _PureTempTemperatures(
+            active.clone(), host, uploaded
+        )
+        return uploaded
+
     def _sample_distributed(
         self,
         sample_hidden_states: torch.Tensor,
@@ -10748,6 +10794,21 @@ class TPUModelRunner(GPUModelRunner):
     ) -> torch.Tensor:
         assert self._distributed_sampling_owner is not None
         distributed_sampling.log_step_path(mode, self.input_batch.req_ids)
+        rows = sample_hidden_states.shape[0]
+        modes = distributed_sampling_ops.DistributedSamplingMode
+
+        def _pure_temp(temperatures: torch.Tensor) -> torch.Tensor:
+            tokens, self._pure_temp_counter = self.sample_distributed_pure_temp(
+                sample_hidden_states, temperatures, self._pure_temp_rng_counter()
+            )
+            return tokens
+
+        if mode is modes.PURE_TEMP:
+            return _pure_temp(
+                self._padded_pure_temp_temperatures(
+                    cur_start_idx, cur_end_idx, rows, sample_hidden_states.device
+                )
+            )
         temperatures, top_k, top_p = self._build_padded_sampling_params(
             cur_start_idx,
             cur_end_idx,
@@ -10757,9 +10818,7 @@ class TPUModelRunner(GPUModelRunner):
         tp_size, shard_vocab = distributed_sampling.head_tp_and_shard_vocab(
             self._distributed_sampling_owner
         )
-        rows = sample_hidden_states.shape[0]
         device = sample_hidden_states.device
-        modes = distributed_sampling_ops.DistributedSamplingMode
 
         def _topk_topp() -> torch.Tensor:
             width = distributed_sampling_ops.rng_width(
@@ -10775,18 +10834,12 @@ class TPUModelRunner(GPUModelRunner):
                 sample_hidden_states, temperatures, top_k, top_p, u
             )
 
-        def _pure_temp() -> torch.Tensor:
-            tokens, self._pure_temp_counter = self.sample_distributed_pure_temp(
-                sample_hidden_states, temperatures, self._pure_temp_rng_counter()
-            )
-            return tokens
-
         if mode is modes.TOPK_TOPP:
             return _topk_topp()
-        if mode is modes.PURE_TEMP:
-            return _pure_temp()
         topk_tokens = _topk_topp()
-        return self.select_mixed_distributed_tokens(top_k, topk_tokens, _pure_temp())
+        return self.select_mixed_distributed_tokens(
+            top_k, topk_tokens, _pure_temp(temperatures)
+        )
 
     def _greedy_top_tokens_this_step(self) -> bool:
         # A request below min_tokens or with repetition_penalty needs the full

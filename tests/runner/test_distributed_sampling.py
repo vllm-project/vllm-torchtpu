@@ -909,6 +909,7 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
     runner.input_batch = ib
     runner.vocab_size = 512
     runner._sampling_params_upload = None
+    runner._pure_temp_temperatures = None
     runner._pure_temp_counter = torch.tensor(5, dtype=torch.int32)
 
     seen: dict[Mode, tuple[torch.Tensor, tuple[int, ...]]] = {}
@@ -951,6 +952,30 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
             temps[:2, 0], torch.tensor([0.7, 0.3], dtype=torch.float32), rtol=0, atol=0
         )
         assert drawn == (topk_u_shape if mode is Mode.TOPK_TOPP else (5,))
+
+
+def test_pure_temp_temperatures_upload_once_while_the_rows_repeat():
+    ib, _ = _make_batch(
+        SamplingParams(temperature=0.7), SamplingParams(temperature=0.3)
+    )
+    runner = object.__new__(TPUModelRunner)
+    runner.input_batch = ib
+    runner._pure_temp_temperatures = None
+    cpu = torch.device("cpu")
+
+    first = runner._padded_pure_temp_temperatures(0, 2, 4, cpu)
+    torch.testing.assert_close(
+        first[:, 0], torch.tensor([0.7, 0.3, 1.0, 1.0]), rtol=0, atol=0
+    )
+    assert first.dtype == torch.float32 and first.shape == (4, 1)
+    assert runner._padded_pure_temp_temperatures(0, 2, 4, cpu) is first
+    # Another padded row count, or a changed temperature, uploads again.
+    assert runner._padded_pure_temp_temperatures(0, 2, 8, cpu).shape == (8, 1)
+    ib.temperature_cpu_tensor[1] = 0.9
+    again = runner._padded_pure_temp_temperatures(0, 2, 8, cpu)
+    torch.testing.assert_close(
+        again[:2, 0], torch.tensor([0.7, 0.9]), rtol=0, atol=1e-7
+    )
 
 
 @pytest.mark.parametrize("preselected_hidden", [False, True])
