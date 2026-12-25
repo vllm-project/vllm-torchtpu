@@ -17,10 +17,9 @@ from typing import ClassVar, Literal
 
 from vllm.model_executor.models import qwen3_5_mtp as upstream
 
-# Upstream's forward, kept for the drift pin in test_qwen3_next_patch.py.
-# As of vLLM v0.35.0, upstream's `Qwen3_5MultiTokenPredictor.forward` embeds
-# unconditionally without PP rank checks and keeps its SP chunk + all-gather,
-# so no monkeypatch is needed.
+# Upstream's forward, pinned in test_qwen3_next_patch.py to guard that
+# `Qwen3_5MultiTokenPredictor.forward` embeds unconditionally without PP rank
+# checks and keeps its SP chunk and all-gather.
 UPSTREAM_PREDICTOR_FORWARD = upstream.Qwen3_5MultiTokenPredictor.forward
 
 

@@ -1208,8 +1208,7 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
             # the same physical axis (rather than forming a 2D grid), the effective
             # sharding factor is max(pcp, dcp) when DCP shards the spec (and pcp
             # when the spec is replicated under DCP, i.e. dcp_sharded=False).
-            dcp_sharded = getattr(spec, "dcp_sharded", True)
-            cp_world_size = max(pcp, dcp) if dcp_sharded else pcp
+            cp_world_size = max(pcp, dcp) if spec.dcp_sharded else pcp
             return replace(spec, block_size=spec.block_size * cp_world_size)
         if isinstance(spec, MambaSpec):
             # Mamba/GDN recurrent state has a fixed per-sequence footprint that

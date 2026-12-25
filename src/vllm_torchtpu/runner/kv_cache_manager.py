@@ -1408,8 +1408,8 @@ class KVCacheManager:
                     mamba_specs[layer_name] = spec
         if not mamba_specs:
             return
-        # `get_kv_cache_groups` copies the entries: vLLM's planner mutates its
-        # input dict in-place when `disable_hybrid_kv_cache_manager=True`.
+        # Pass a copy: vLLM's planner mutates its input dict in-place when
+        # `disable_hybrid_kv_cache_manager=True`.
         num_mamba_groups = len(
             get_kv_cache_groups(self.runner.vllm_config, cast(Any, dict(mamba_entries)))
         )

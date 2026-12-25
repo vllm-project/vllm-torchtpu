@@ -59,8 +59,9 @@ default to `0`). A zero block size disables alignment. For speculative decoding
 decoders that hash lookahead tokens (for example MTP/EAGLE), set
 `destination_num_hash_lookahead_tokens` to match the decoder's
 `num_hash_lookahead_tokens`. vLLM derives that value from
-`--speculative-config`, such as `1` for EAGLE/MTP and `0` without speculative
-decoding. The legacy `destination_drop_eagle_block` option is no longer
+`--speculative-config` (`1` for EAGLE / single-module MTP,
+`num_speculative_tokens` for multi-module MTP, and `0` without speculative
+decoding). The legacy `destination_drop_eagle_block` option is no longer
 supported on vLLM v0.35+ and must be omitted or `false`.
 
 Also set `TPU_RAIDEN_PREFIX_AWARE_LOAD=1` on the **decoder**. Because aligned

@@ -342,8 +342,10 @@ def record_all_ranks_leaf_kv_cache_specs(
     _all_ranks_draft_kv_bytes_per_block = sum(
         leaf.page_size_bytes
         for cfg in kv_cache_configs
+        for draft_names in (draft_kv_layer_names(cfg),)
+        if draft_names
         for name, leaf in _iter_named_kv_leaves(cfg)
-        if name in draft_kv_layer_names(cfg)
+        if name in draft_names
     )
     return _all_ranks_leaf_kv_cache_specs
 

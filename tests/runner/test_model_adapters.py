@@ -493,6 +493,7 @@ def test_adapter_supports_one_stage_no_lora_and_the_async_drafter():
         {"pp": 2},
         {"pp": 2, "spec": _spec("mtp")},
         {"pp": 2, "spec": _spec("dflash")},
+        {"pp": 2, "spec": _spec("dspark")},
     ],
 )
 def test_pp_adapter_supports_pipeline_and_eagle_spec(kwargs):
@@ -501,13 +502,24 @@ def test_pp_adapter_supports_pipeline_and_eagle_spec(kwargs):
     )
 
 
+def test_use_eagle_covers_all_eagle_style_methods():
+    from vllm_torchtpu.spec_decode.methods import EAGLE_STYLE_METHODS, use_eagle
+
+    assert EAGLE_STYLE_METHODS == {"eagle", "eagle3", "mtp", "dflash", "dspark"}
+    assert use_eagle(None) is False
+    for method in EAGLE_STYLE_METHODS:
+        assert use_eagle(_spec(method)) is True
+    for method in ("ngram", "draft_model"):
+        assert use_eagle(_spec(method)) is False
+
+
 @pytest.mark.parametrize(
     "kwargs, what",
     [
         ({"pp": 2, "spec": _spec("ngram")}, "'ngram'"),
         (
             {"pp": 2, "spec": _spec("dspark", adaptive=True)},
-            "adaptive verification",
+            r"not support adaptive verification$",
         ),
         ({"pp": 2, "lora": object()}, "LoRA"),
         ({"pp": 2, "mm": True}, "multimodal inputs"),
@@ -536,7 +548,7 @@ def test_pp_adapter_still_rejects_unsupported_configurations(kwargs, what):
                 "spec": _spec("dspark", adaptive=True),
                 "async_drafter": True,
             },
-            "adaptive verification",
+            r"not support adaptive verification$",
         ),
     ],
 )

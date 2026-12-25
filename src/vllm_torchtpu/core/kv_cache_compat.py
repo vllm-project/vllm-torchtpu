@@ -46,7 +46,7 @@ HAS_KV_CACHE_SPEC_REGISTRY: bool = (
 )
 
 # Dynamic module handles for version-exclusive attributes so full-env
-# type checking passes against both v0.34.0 and `#61452`.
+# type checking passes against both v0.34.0 and `vllm#61452`.
 _kci_v1: Any = _kci
 _managers_v2: Any = _managers
 _kv_planning_v2: Any = _kv_planning
@@ -295,7 +295,7 @@ def iter_leaf_entries(
     *,
     include_unprojected: bool = True,
 ) -> tuple[KVCacheLayerEntry, ...]:
-    """Return per-layer entries preserving `ManagerConfig` policy on `#61452`.
+    """Return per-layer entries preserving `ManagerConfig` policy on `vllm#61452`.
 
     When `include_unprojected` is False, empty projected `KVCacheGroup`s return
     `()` instead of falling back to `distinct_specs` / `unprojected_specs`.

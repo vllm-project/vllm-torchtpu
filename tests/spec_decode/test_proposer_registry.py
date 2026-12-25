@@ -32,7 +32,6 @@ def _config(arch, architectures=None):
     """`architecture` is the one vLLM resolved from `architectures`."""
     spec = SimpleNamespace(
         method="mtp",
-        use_eagle=lambda: True,
         draft_model_config=SimpleNamespace(
             architecture=arch, architectures=architectures or [arch]
         ),
