@@ -1005,13 +1005,22 @@ class TpuPlatform(Platform):
         return cls.dist_backend
 
     @classmethod
-    def _prepare_singlehost_tpu_env(cls, world_size: int) -> None:
+    def _prepare_singlehost_tpu_env(
+        cls, world_size: int, *, external_launcher: bool = False
+    ) -> None:
         """Set TORCH_TPU_* env vars needed by PjRt initialization.
 
         For world_size > 1, topology is looked up via PCI scan using
         world_size (not auto-detected chip count) so slicebuilder and topology
         match the actual number of workers. A single TPU does not need the
         distributed PjRt bootstrap.
+
+        Under external_launcher every launched rank runs this in its own
+        process, where a port picked here would differ from rank to rank.
+        The launcher must then export MASTER_PORT, and
+        TORCH_TPU_SLICEBUILDER_ADDRESSES with one entry per rank; otherwise
+        this raises ValueError. TORCH_TPU_XPROF_SESSION_ID, when the
+        launcher has not exported it, is still picked per rank.
         """
         os.environ.setdefault("TORCH_TPU_XPROF_SESSION_ID", str(time.time_ns()))
 
@@ -1024,11 +1033,27 @@ class TpuPlatform(Platform):
         # alongside the shared slice topology, so every rank inherits it.
         os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
         if "MASTER_PORT" not in os.environ:
+            if external_launcher:
+                raise ValueError(
+                    "distributed_executor_backend='external_launcher' on TPU "
+                    "needs MASTER_PORT from the launcher: export the same port "
+                    "to every rank, as torchrun does."
+                )
             os.environ["MASTER_PORT"] = str(portpicker.pick_unused_port())
 
         sb_addresses = os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES")
         sb_count = len(sb_addresses.split(",")) if sb_addresses else 0
         if sb_count != world_size:
+            if external_launcher:
+                raise ValueError(
+                    "distributed_executor_backend='external_launcher' on TPU "
+                    "needs TORCH_TPU_SLICEBUILDER_ADDRESSES from the launcher: "
+                    f"one host:port per rank ({world_size} entries, such as "
+                    "localhost:<port>), the same list in every rank; found "
+                    f"{sb_count}. Export it before the launcher starts the "
+                    "ranks (torch.tpu.distributed.set_tpu_launch_env() sets it "
+                    "in the parent process)."
+                )
             sb_ports = [portpicker.pick_unused_port() for _ in range(world_size)]
             os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = ",".join(
                 f"localhost:{p}" for p in sb_ports
@@ -1735,7 +1760,9 @@ class TpuPlatform(Platform):
                         "multiprocess world_size=%d.",
                         torch_tpu_world_size,
                     )
-                cls._prepare_singlehost_tpu_env(torch_tpu_world_size)
+                cls._prepare_singlehost_tpu_env(
+                    torch_tpu_world_size, external_launcher=external_launcher
+                )
             if (
                 pcp_size <= 1
                 and parallel_config.data_parallel_size == 1

@@ -1085,6 +1085,70 @@ class TestTpuPlatform:
         assert "TORCH_TPU_DP_SIZE" not in os.environ
 
     @pytest.mark.parametrize(
+        "master_port,num_sb_addresses,error",
+        [
+            # torchrun exports MASTER_PORT; the slicebuilder list is exported
+            # for all eight ranks.
+            ("29500", 8, None),
+            (None, 8, "MASTER_PORT"),
+            ("29500", 0, "TORCH_TPU_SLICEBUILDER_ADDRESSES.*found 0"),
+            ("29500", 4, "TORCH_TPU_SLICEBUILDER_ADDRESSES.*found 4"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._get_tpu_topology",
+        return_value="2,4,1",
+    )
+    def test_external_launcher_takes_the_bootstrap_ports_from_the_launcher(
+        self,
+        mock_get_topology,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+        master_port,
+        num_sb_addresses,
+        error,
+    ):
+        """Every launched rank runs check_and_update_config in its own process,
+        so a port it picked would differ from rank to rank: it raises instead
+        of picking MASTER_PORT or the slicebuilder ports."""
+        monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        # Unset what the bootstrap reads and writes; monkeypatch restores each.
+        for key in (
+            "MASTER_ADDR",
+            "MASTER_PORT",
+            "TORCH_TPU_DP_SIZE",
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+            "TORCH_TPU_TOPOLOGY",
+            "TORCH_TPU_XPROF_SESSION_ID",
+            "WORLD_SIZE",
+        ):
+            monkeypatch.setenv(key, os.environ.get(key, ""))
+            monkeypatch.delenv(key)
+        if master_port is not None:
+            monkeypatch.setenv("MASTER_PORT", master_port)
+        sb_addresses = ",".join(
+            f"localhost:{8470 + i}" for i in range(num_sb_addresses)
+        )
+        if sb_addresses:
+            monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", sb_addresses)
+        parallel_config = vllm_config.parallel_config
+        parallel_config.distributed_executor_backend = "external_launcher"
+        parallel_config.tensor_parallel_size = 8
+        parallel_config.world_size = 8
+
+        if error is None:
+            TpuPlatform.check_and_update_config(vllm_config)
+            assert parallel_config.distributed_executor_backend == "external_launcher"
+        else:
+            with pytest.raises(ValueError, match=error):
+                TpuPlatform.check_and_update_config(vllm_config)
+        # The launcher's values, unchanged; nothing picked in this process.
+        assert os.environ.get("MASTER_PORT") == master_port
+        assert os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES", "") == sb_addresses
+
+    @pytest.mark.parametrize(
         "connector_name",
         [
             "DecodeBenchConnector",
