@@ -624,6 +624,9 @@ class TestTpuCompilerCache:
             "LWS_WORKER_INDEX",
             "LWS_LEADER_ADDRESS",
             "TPU_WORKER_HOSTNAMES",
+            "VLLM_TPU_AGENTIC_TELEMETRY",
+            "VLLM_TPU_REPLICA_ID",
+            "VLLM_TPU_AGENTIC_HASH_KEY_FILE",
         }
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED

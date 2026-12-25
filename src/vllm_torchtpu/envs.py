@@ -216,6 +216,9 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_AGENTIC_TELEMETRY: bool = False
+    VLLM_TPU_REPLICA_ID: str = ""
+    VLLM_TPU_AGENTIC_HASH_KEY_FILE: str = ""
 
 
 def env_with_choices(
@@ -1401,6 +1404,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
+    ),
+    # Enable opt-in host-side agentic serving telemetry (per-request KV cache
+    # facts on OTel spans).
+    "VLLM_TPU_AGENTIC_TELEMETRY": env_bool("VLLM_TPU_AGENTIC_TELEMETRY", default=False),
+    # Optional logical replica ID attached to the OTel Resource as
+    # vllm.server.replica_id (defaults to hostname when unset).
+    "VLLM_TPU_REPLICA_ID": env_str("VLLM_TPU_REPLICA_ID", default=""),
+    # File holding the cluster-shared key that pseudonymizes session IDs on spans
+    # (line 1 current key, optional line 2 previous key; hex or base64, 32-64
+    # bytes). Unset or invalid: no session IDs.
+    "VLLM_TPU_AGENTIC_HASH_KEY_FILE": env_str(
+        "VLLM_TPU_AGENTIC_HASH_KEY_FILE", default=""
     ),
 }
 

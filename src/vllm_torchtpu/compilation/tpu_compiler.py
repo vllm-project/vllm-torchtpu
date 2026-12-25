@@ -293,6 +293,10 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    # Host-only agentic telemetry; never alters compiled XLA graphs.
+    "VLLM_TPU_AGENTIC_TELEMETRY",
+    "VLLM_TPU_REPLICA_ID",
+    "VLLM_TPU_AGENTIC_HASH_KEY_FILE",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

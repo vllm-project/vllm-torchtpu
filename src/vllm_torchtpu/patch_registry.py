@@ -232,6 +232,11 @@ PATCHES = (
         _ACTIVE,
         vllm_config=True,
     ),
+    # API-server span hooks only; nothing in EngineCore is patched.
+    Patch(
+        "vllm_torchtpu.telemetry.vllm_hooks:install_agentic_telemetry_patches",
+        _ACTIVE,
+    ),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.
