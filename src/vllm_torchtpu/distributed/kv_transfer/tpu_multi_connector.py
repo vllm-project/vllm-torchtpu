@@ -1,5 +1,7 @@
 """TPU Multi Connector wrapper for combining disagg and offloading."""
 
+from typing import Any
+
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 
 
@@ -49,3 +51,22 @@ class TPUMultiConnector(MultiConnector):
                 )
             index = child_index
         return index
+
+    @property
+    def publishes_sends_only(self) -> bool:
+        """Deferrable past the forward's dispatch (TPUModelRunner
+        `_kv_sends_deferrable`) only when every child is."""
+        return bool(self._connectors) and all(
+            getattr(c, "publishes_sends_only", False) for c in self._connectors
+        )
+
+    def fence_kv_writes(self) -> Any:
+        """The one fencing child's fence; start_load_kv hands it to every
+        child, and the others ignore it."""
+        fencing = [c for c in self._connectors if hasattr(c, "fence_kv_writes")]
+        if len(fencing) > 1:
+            raise RuntimeError(
+                "more than one child connector fences KV writes; one kv_fence "
+                "cannot serve them all"
+            )
+        return fencing[0].fence_kv_writes() if fencing else None

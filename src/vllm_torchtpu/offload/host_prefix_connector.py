@@ -866,6 +866,15 @@ class TPUHostPrefixConnector(SimpleCPUOffloadConnector):
         if self.worker_handler is not None:
             self.worker_handler.register_runner(runner)
 
+    @property
+    def publishes_sends_only(self) -> bool:
+        """start_load_kv may run after the step's forward is dispatched: a
+        load fills blocks of a request the scheduler holds until the load is
+        reported, a store reads blocks the scheduler holds until it completes,
+        and both wait on a fence recorded when they are issued. Lets the Raiden
+        producer next to it in TPUMultiConnector keep its deferred sends."""
+        return True
+
 
 def with_host_prefix_tier(kv_transfer_config: Any, bytes_per_rank: int) -> Any:
     """`kv_transfer_config` wrapped in TPUMultiConnector with this tier second.
