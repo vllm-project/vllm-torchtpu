@@ -48,6 +48,14 @@ def _launch_env(mode: str | None = None) -> dict[str, str]:
             TPU_PRECOMPILE_PEER_REPLAY="0",
             TPU_PRECOMPILE_TRACE_FIRST="0",
         )
+    elif mode in ("pp1", "dcp1", "dcp2", "mtp5"):
+        overrides.update(
+            USE_MOE_FUSED_EP_KERNEL=os.environ.get("USE_MOE_FUSED_EP_KERNEL", "1"),
+            MOE_FUSED_EP_KERNEL_MIN_TOKENS=os.environ.get(
+                "MOE_FUSED_EP_KERNEL_MIN_TOKENS", "0"
+            ),
+            TPU_GLM52_SGL_MOE_DECODE=os.environ.get("TPU_GLM52_SGL_MOE_DECODE", "1"),
+        )
     return overrides
 
 
