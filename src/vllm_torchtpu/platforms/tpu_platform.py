@@ -1061,7 +1061,8 @@ class TpuPlatform(Platform):
         process already initialized PjRt from its own values.
         """
         if envs.TPU_VLLM_EMBEDDED_ENGINE:
-            logger.info(
+            # check_and_update_config can run more than once per process.
+            logger.info_once(
                 "Keeping the host process's TorchTPU bootstrap env "
                 "(TPU_VLLM_EMBEDDED_ENGINE)."
             )
