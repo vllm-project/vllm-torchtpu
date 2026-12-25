@@ -16,17 +16,18 @@ bf16 down) on decode-sized rows, as one stream of both weights.
 
 At a few dozen rows the expert is two weight streams: gate_up in gmm_v2 (its
 N grid has two steps, so one tile's DMA and one tile's compute are exposed)
-and down in an XLA convolution fusion. Here the intermediate dim is cut into
-chunks; each chunk's gate and up columns and its down rows are DMA'd into a
-ring of VMEM slots several chunks ahead of the compute, so the weights stream
-back to back. gate_up runs gmm_v2's quantized arithmetic exactly (activations
-quantized to FP8 per 512-column block, bf16 accumulation over the K blocks,
-the same op order), so its values are gmm_v2's bit for bit; down accumulates
-the chunks in f32 and rounds once.
+and down in an XLA convolution fusion. Here both weights stream through VMEM
+slots back to back: first gate_up in chunks of the intermediate dim (each
+chunk's gate and up columns), then down in strips of output columns. gate_up
+runs gmm_v2's quantized arithmetic exactly (activations quantized to FP8 per
+512-column block, bf16 accumulation over the K blocks, the same op order), so
+its values are gmm_v2's bit for bit. A down strip is one dot over the whole
+intermediate dim, accumulated in f32 and rounded once: its output columns are
+final as soon as its weights land, and no f32 accumulator round-trips VMEM.
 
-The expert is written as a program (`Program`) of DMA starts and per-chunk
-steps, so a kernel can run the chunks between its own work: `shared_expert`
-runs them back to back.
+The expert is written as a program (`Program`) of DMA starts and per-unit
+steps, so a kernel can run them between its own work: `shared_expert` runs
+them back to back.
 """
 
 import dataclasses
@@ -42,8 +43,6 @@ QUANT_BLOCK = 512
 _MXU = 256
 _FP8 = jnp.float8_e4m3fn
 _FP8_MAX = float(jnp.finfo(_FP8).max)
-# Column strip of the down projection's f32 accumulator per dot.
-_DOWN_STRIP = 2048
 # DMA priority of the weight stream: its own queue, so the DMAs of a kernel it
 # runs beside (a gather's exchanges) do not wait behind megabytes of weights
 # (as kernels/fused_moe/v2's weight refills).
@@ -57,61 +56,100 @@ def _aligned(x, k: int):
 
 @dataclasses.dataclass(frozen=True)
 class Spec:
-    """Static shapes: `rows` tokens of width `hidden`, an intermediate of
-    `intermediate` cut in chunks of `chunk` columns, `slots` chunks in VMEM."""
+    """Static shapes: `rows` tokens of width `hidden`; gate_up streams in
+    chunks of `chunk` intermediate columns through `gate_up_slots` VMEM slots,
+    then down in strips of `strip` output columns through `down_slots`, with
+    at most `window` units (chunks or strips) in flight: outstanding DMAs share
+    the engine's bandwidth, so each unit issued beside the next one needed
+    delays it."""
 
     rows: int
     hidden: int
     intermediate: int
     chunk: int = 256
-    slots: int = 3
+    strip: int = 2048
+    gate_up_slots: int = 4
+    down_slots: int = 2
+    window: int = 4
 
     def __post_init__(self):
-        if self.hidden % QUANT_BLOCK or self.hidden % _DOWN_STRIP:
-            raise ValueError(f"hidden {self.hidden} is not whole blocks")
+        if self.hidden % QUANT_BLOCK or self.hidden % self.strip:
+            raise ValueError(f"hidden {self.hidden} is not whole blocks and strips")
         if self.chunk % _MXU or self.intermediate % self.chunk:
             raise ValueError(
                 f"chunk {self.chunk} must be whole MXU widths dividing "
                 f"{self.intermediate}"
             )
-        if self.slots < 1:
-            raise ValueError(f"slots {self.slots}")
+        if self.strip % _MXU:
+            raise ValueError(f"strip {self.strip} is not whole MXU widths")
+        if min(self.gate_up_slots, self.down_slots, self.window) < 1:
+            raise ValueError(
+                f"slots {self.gate_up_slots}, {self.down_slots}, window {self.window}"
+            )
 
     @property
     def chunks(self) -> int:
         return self.intermediate // self.chunk
 
     @property
+    def strips(self) -> int:
+        return self.hidden // self.strip
+
+    @property
     def k_blocks(self) -> int:
         return self.hidden // QUANT_BLOCK
+
+    def issue_after(self, unit: int) -> int:
+        """The unit (in stream order: gate_up chunks, then down strips) whose
+        step starts `unit`'s DMAs, -1 for none (at start): the window's and the
+        slot's previous occupant's, whichever is later."""
+        ring = self.gate_up_slots if unit < self.chunks else self.down_slots
+        first = 0 if unit < self.chunks else self.chunks
+        slot_free = unit - ring if unit - ring >= first else -1
+        return max(unit - self.window, slot_free)
 
 
 def scratch_shapes(spec: Spec) -> list:
     """The program's VMEM and semaphore scratch, in `Program`'s order."""
-    s, c, h, m = spec.slots, spec.chunk, spec.hidden, spec.rows
+    gs, ds, c, h, m = (
+        spec.gate_up_slots,
+        spec.down_slots,
+        spec.chunk,
+        spec.hidden,
+        spec.rows,
+    )
     return [
-        pltpu.VMEM((s, 2, h, c), _FP8),  # gate | up columns of a chunk
-        pltpu.VMEM((s, c, h), jnp.bfloat16),  # down rows of a chunk
+        pltpu.VMEM((gs, 2, h, c), _FP8),  # gate | up columns of a chunk
+        pltpu.VMEM((gs, 2, spec.k_blocks, 1, c), jnp.float32),  # their scales
+        pltpu.VMEM((ds, spec.intermediate, spec.strip), jnp.bfloat16),  # down
         pltpu.VMEM((m, h), _FP8),  # quantized activations
         pltpu.VMEM((spec.k_blocks, m, _MXU), jnp.bfloat16),  # their block scales
-        pltpu.VMEM((m, h), jnp.float32),  # down accumulator
-        pltpu.VMEM((s, 2, spec.k_blocks, 1, c), jnp.float32),  # their scales
-        pltpu.SemaphoreType.DMA((s, 5)),
+        pltpu.VMEM((m, spec.intermediate), jnp.bfloat16),  # SiLU(gate) * up
+        pltpu.VMEM((m, h), jnp.bfloat16),  # the expert's output
+        pltpu.SemaphoreType.DMA((gs, 4)),
+        pltpu.SemaphoreType.DMA((ds,)),
     ]
 
 
 def vmem_bytes(spec: Spec) -> int:
     """VMEM bytes of `scratch_shapes`."""
-    s, c, h, m = spec.slots, spec.chunk, spec.hidden, spec.rows
+    gs, ds, c, h, m = (
+        spec.gate_up_slots,
+        spec.down_slots,
+        spec.chunk,
+        spec.hidden,
+        spec.rows,
+    )
     # The scales' [1, chunk] rows take whole 8-sublane tiles.
-    scales = s * 2 * spec.k_blocks * 8 * c * 4
+    scales = gs * 2 * spec.k_blocks * 8 * c * 4
     return (
-        s * 2 * h * c
-        + s * c * h * 2
+        gs * 2 * h * c
+        + scales
+        + ds * spec.intermediate * spec.strip * 2
         + m * h
         + spec.k_blocks * m * _MXU * 2
-        + m * h * 4
-        + scales
+        + m * spec.intermediate * 2
+        + m * h * 2
     )
 
 
@@ -122,8 +160,11 @@ class Program:
     gmm_v2 block scales [1, k_blocks, 1, 2 * intermediate] f32 and the down
     weight [intermediate, hidden] bf16 in HBM; then `scratch_shapes`.
 
-    Order: `start` (first DMAs), `prepare`, `steps(lo, hi)` over every chunk,
-    `output`. Every DMA is waited by `prepare` or a chunk's step."""
+    Order: `start` (first DMAs), `prepare`, `gate_up_steps(lo, hi)` over every
+    chunk, then `down_step(k)` for every strip; `output` reads a strip once
+    its step ran. Every DMA is waited by a step. The weights land in stream
+    order (gate_up chunks, then down strips): a slot is refilled by the step
+    that empties it, and no unit is started before the one ahead of it."""
 
     spec: Spec
     x: object
@@ -131,48 +172,63 @@ class Program:
     w13_scale: object
     w2: object
     w13_buf: object
+    scale_buf: object
     w2_buf: object
     xq: object
     xs: object
-    acc: object
-    scale_buf: object
-    sems: object
+    act: object
+    out: object
+    gate_up_sems: object
+    down_sems: object
 
-    def _copies(self, j, slot):
+    def _gate_up_copies(self, j, slot):
         c, f = self.spec.chunk, self.spec.intermediate
-        lo = _aligned(j * c, c)
-        cols = [pl.ds(lo, c), pl.ds(_aligned(f + j * c, c), c)]
-        sems = self.sems.at[slot]
-        return (
-            [
-                pltpu.make_async_copy(
-                    self.w13.at[:, cols[i]], self.w13_buf.at[slot, i], sems.at[i]
-                )
-                for i in range(2)
-            ]
-            + [
-                pltpu.make_async_copy(
-                    self.w13_scale.at[0, :, :, cols[i]],
-                    self.scale_buf.at[slot, i],
-                    sems.at[3 + i],
-                )
-                for i in range(2)
-            ]
-            + [
-                pltpu.make_async_copy(
-                    self.w2.at[pl.ds(lo, c)], self.w2_buf.at[slot], sems.at[2]
-                )
-            ]
+        cols = [pl.ds(_aligned(j * c, c), c), pl.ds(_aligned(f + j * c, c), c)]
+        sems = self.gate_up_sems.at[slot]
+        return [
+            pltpu.make_async_copy(
+                self.w13.at[:, cols[i]], self.w13_buf.at[slot, i], sems.at[i]
+            )
+            for i in range(2)
+        ] + [
+            pltpu.make_async_copy(
+                self.w13_scale.at[0, :, :, cols[i]],
+                self.scale_buf.at[slot, i],
+                sems.at[2 + i],
+            )
+            for i in range(2)
+        ]
+
+    def _down_copy(self, k: int):
+        s = self.spec.strip
+        slot = k % self.spec.down_slots
+        return pltpu.make_async_copy(
+            self.w2.at[:, pl.ds(k * s, s)],
+            self.w2_buf.at[slot],
+            self.down_sems.at[slot],
         )
 
+    def _start_gate_up(self, j, slot):
+        for copy in self._gate_up_copies(j, slot):
+            copy.start(priority=WEIGHT_DMA_PRIORITY)
+
+    def _start_units_after(self, step: int):
+        """Starts the down strips' DMAs that `step` (a static unit) releases."""
+        spec = self.spec
+        for k in range(spec.strips):
+            if spec.issue_after(spec.chunks + k) == step:
+                self._down_copy(k).start(priority=WEIGHT_DMA_PRIORITY)
+
     def start(self):
-        """Starts the DMAs of the first `slots` chunks."""
-        for j in range(min(self.spec.slots, self.spec.chunks)):
-            for copy in self._copies(j, j):
-                copy.start(priority=WEIGHT_DMA_PRIORITY)
+        """Starts the DMAs of the units no step releases."""
+        spec = self.spec
+        for j in range(spec.chunks):
+            if spec.issue_after(j) < 0:
+                self._start_gate_up(j, j % spec.gate_up_slots)
+        self._start_units_after(-1)
 
     def prepare(self):
-        """Quantizes x per block as gmm_v2 does and zeroes the accumulator."""
+        """Quantizes x per block as gmm_v2 does."""
         for b in range(self.spec.k_blocks):
             cols = pl.ds(b * QUANT_BLOCK, QUANT_BLOCK)
             block = self.x[:, cols]
@@ -180,7 +236,6 @@ class Program:
             inv = jnp.where(scale == 0, 0, 1 / scale)
             self.xq[:, cols] = (block * inv).astype(_FP8)
             self.xs[b] = jnp.broadcast_to(scale, (self.spec.rows, _MXU))
-        self.acc[...] = jnp.zeros(self.acc.shape, self.acc.dtype)
 
     def _gate_up(self, slot, i):
         """gmm_v2's quantized product of x with the chunk's gate (i = 0) or up
@@ -208,46 +263,60 @@ class Program:
             out.append(acc)
         return out[0] if len(out) == 1 else jnp.concatenate(out, axis=1)
 
-    def _step(self, j):
+    def _gate_up_step(self, j):
         spec = self.spec
-        slot = j % spec.slots
-        copies = self._copies(j, slot)
-        for copy in copies[:4]:
+        slot = j % spec.gate_up_slots
+        for copy in self._gate_up_copies(j, slot):
             copy.wait()
         gate = self._gate_up(slot, 0).astype(jnp.float32)
         up = self._gate_up(slot, 1)
         # upstream's SiluAndMul as XLA lowers it: SiLU in f32, rounded to bf16.
         h = (gate / (1.0 + jnp.exp(-gate))).astype(jnp.bfloat16) * up
-        copies[4].wait()
-        for n in range(0, spec.hidden, _DOWN_STRIP):
-            cols = pl.ds(n, _DOWN_STRIP)
-            self.acc[:, cols] += jnp.dot(
-                h, self.w2_buf[slot, :, cols], preferred_element_type=jnp.float32
-            )
+        self.act[:, pl.ds(_aligned(j * spec.chunk, spec.chunk), spec.chunk)] = h
 
-        def prefetch():
-            for copy in self._copies(j + spec.slots, slot):
-                copy.start(priority=WEIGHT_DMA_PRIORITY)
+        # The chunk this step releases is a fixed distance ahead (`issue_after`).
+        ahead = min(spec.window, spec.gate_up_slots)
+
+        def refill():
+            self._start_gate_up(j + ahead, (j + ahead) % spec.gate_up_slots)
 
         if isinstance(j, int):
-            if j + spec.slots < spec.chunks:
-                prefetch()
+            if j + ahead < spec.chunks:
+                refill()
+            self._start_units_after(j)
         else:
-            pl.when(j + spec.slots < spec.chunks)(prefetch)
+            pl.when(j + ahead < spec.chunks)(refill)
+            for step in sorted(
+                {spec.issue_after(spec.chunks + k) for k in range(spec.strips)}
+            ):
+                if 0 <= step < spec.chunks:
+                    pl.when(j == step)(functools.partial(self._start_units_after, step))
 
-    def steps(self, lo: int, hi: int):
-        """Runs chunks [lo, hi)."""
+    def gate_up_steps(self, lo: int, hi: int):
+        """Runs gate_up chunks [lo, hi)."""
         if hi - lo == 1:
-            self._step(lo)
+            self._gate_up_step(lo)
         elif hi > lo:
-            jax.lax.fori_loop(lo, hi, lambda j, c: (self._step(j), c)[1], 0)
+            jax.lax.fori_loop(lo, hi, lambda j, c: (self._gate_up_step(j), c)[1], 0)
+
+    def down_step(self, k: int):
+        """Waits strip k's down weights and computes its output columns (after
+        every gate_up chunk)."""
+        spec, s = self.spec, self.spec.strip
+        self._down_copy(k).wait()
+        cols = pl.ds(k * s, s)
+        self.out[:, cols] = jnp.dot(
+            self.act[...],
+            self.w2_buf[k % spec.down_slots],
+            preferred_element_type=jnp.float32,
+        ).astype(jnp.bfloat16)
+        self._start_units_after(spec.chunks + k)
 
     def output(self, gate, rows=None, cols=None):
         """bf16(gate [rows, 1] * the expert) at those rows and columns (slices;
         None: all), as upstream's gated shared expert rounds it."""
         rows, cols = rows or slice(None), cols or slice(None)
-        shared = self.acc[rows, cols].astype(jnp.bfloat16)
-        return (gate * shared).astype(jnp.bfloat16)
+        return (gate * self.out[rows, cols]).astype(jnp.bfloat16)
 
 
 def operands(x, gate, w13, w13_scale, w2):
@@ -267,8 +336,11 @@ def _kernel(x_ref, w13_hbm, scale_hbm, w2_hbm, gate_ref, o_ref, *scratch, spec):
     prog = Program(spec, x_ref, w13_hbm, scale_hbm, w2_hbm, *scratch)
     prog.start()
     prog.prepare()
-    prog.steps(0, spec.chunks)
-    o_ref[...] = prog.output(gate_ref[...])
+    prog.gate_up_steps(0, spec.chunks)
+    for k in range(spec.strips):
+        prog.down_step(k)
+        cols = slice(k * spec.strip, (k + 1) * spec.strip)
+        o_ref[:, cols] = prog.output(gate_ref[...], cols=cols)
 
 
 def shared_expert(
@@ -277,17 +349,16 @@ def shared_expert(
     w13: jax.Array,
     w13_scale: jax.Array,
     w2: jax.Array,
-    *,
-    chunk: int = 256,
-    slots: int = 3,
+    **spec_kw,
 ) -> jax.Array:
     """gate * down(SiLU(x @ gate) * (x @ up)) on [rows, hidden] bf16, rounded
     as upstream's gated shared expert.
 
     w13 [hidden, 2I] FP8 (gate | up columns) with gmm_v2's block scales
     w13_scale [1, hidden / 512, 1, 2I]; w2 [I, hidden] bf16; gate [rows, 1]
-    bf16 (the sigmoid already applied)."""
-    spec = spec_for(x, w2, chunk=chunk, slots=slots)
+    bf16 (the sigmoid already applied). spec_kw: `Spec`'s chunk, strip and
+    slots."""
+    spec = spec_for(x, w2, **spec_kw)
     args, in_specs = zip(*operands(x, gate, w13, w13_scale, w2))
     return pl.pallas_call(
         functools.partial(_kernel, spec=spec),

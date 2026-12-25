@@ -92,19 +92,61 @@ def _max_ulps(a, b):
     return float(np.max(np.abs(a - b) / ulp))
 
 
-@pytest.mark.parametrize("chunk,slots", [(256, 2), (256, 3), (512, 2)])
-def test_interpret_matches_jnp(chunk, slots):
+@pytest.mark.parametrize(
+    "chunk,strip,slots,window",
+    [
+        (256, 512, (2, 2), 4),
+        (256, 1024, (3, 1), 4),
+        (512, 512, (1, 2), 1),
+        (256, 2048, (4, 2), 4),
+        (256, 512, (2, 3), 2),
+        (256, 512, (4, 4), 8),
+    ],
+)
+def test_interpret_matches_jnp(chunk, strip, slots, window):
     x, gate, w13, w13_scale, w2 = _inputs(16, 2048, 1024)
     want = _tail(_gate_up_jnp(x, w13, w13_scale), gate, w2)
+    kw = dict(
+        chunk=chunk,
+        strip=strip,
+        gate_up_slots=slots[0],
+        down_slots=slots[1],
+        window=window,
+    )
     with pltpu.force_tpu_interpret_mode():
-        got = se.shared_expert(x, gate, w13, w13_scale, w2, chunk=chunk, slots=slots)
+        got = se.shared_expert(x, gate, w13, w13_scale, w2, **kw)
     assert _rel_err(got, want) < 5e-3
-    # Fault: the last chunk's down rows dropped must be caught.
-    with pltpu.force_tpu_interpret_mode():
-        bad = se.shared_expert(
-            x, gate, w13, w13_scale, w2.at[-chunk:].set(0), chunk=chunk, slots=slots
-        )
-    assert _rel_err(bad, want) > 5e-2
+    # Faults: the last chunk's down rows, or the last strip's columns, dropped.
+    for bad_w2 in (w2.at[-chunk:].set(0), w2.at[:, -strip:].set(0)):
+        with pltpu.force_tpu_interpret_mode():
+            bad = se.shared_expert(x, gate, w13, w13_scale, bad_w2, **kw)
+        assert _rel_err(bad, want) > 5e-2
+
+
+@pytest.mark.parametrize("slots", [(1, 1), (2, 1), (4, 4), (3, 5), (8, 8)])
+@pytest.mark.parametrize("window", [1, 2, 4, 6, 16])
+def test_issue_plan(slots, window):
+    """Every unit starts before its own step, into a slot its previous occupant's
+    step emptied, with at most `window` units started and not yet consumed."""
+    spec = se.Spec(
+        64,
+        8192,
+        2048,
+        strip=1024,
+        gate_up_slots=slots[0],
+        down_slots=slots[1],
+        window=window,
+    )
+    units = spec.chunks + spec.strips
+    after = [spec.issue_after(u) for u in range(units)]
+    for u, a in enumerate(after):
+        assert -1 <= a < u
+        ring, first = (slots[0], 0) if u < spec.chunks else (slots[1], spec.chunks)
+        if u - ring >= first:
+            assert a >= u - ring
+    for step in range(-1, units):
+        in_flight = sum(1 for u in range(step + 1, units) if after[u] <= step)
+        assert in_flight <= window
 
 
 def test_spec_refuses_partial_blocks():
@@ -112,6 +154,8 @@ def test_spec_refuses_partial_blocks():
         se.Spec(64, 8192, 2048, chunk=128)
     with pytest.raises(ValueError):
         se.Spec(64, 7168, 2048)
+    with pytest.raises(ValueError):
+        se.Spec(64, 8192, 2048, strip=3072)
 
 
 @pytest.mark.tpu_test
@@ -181,7 +225,7 @@ def _check_side_in_process(next_norm: bool = False) -> None:
     from vllm_torchtpu.kernels import routing_moe_replicated as rmr
     from vllm_torchtpu.kernels.collectives import staged_tp32
 
-    rows, hidden, inter = 64, 2048, 512
+    rows, hidden, inter = 64, 4096, 512
     x, gate, w13, w13_scale, w2 = _inputs(rows, hidden, inter, seed=5)
     shared = _tail(_gate_up_jnp(x, w13, w13_scale), gate, w2)
     routed = jnp.asarray(
@@ -216,11 +260,11 @@ def _check_side_in_process(next_norm: bool = False) -> None:
                     residual,
                     norm_w,
                 ),
-                slots=2,
+                slots=(2, 1),
                 norm_eps=eps,
             )
         else:
-            side = rmr._shared_expert_side(x, (gate, w13, w13_scale, w2), slots=2)
+            side = rmr._shared_expert_side(x, (gate, w13, w13_scale, w2), slots=(2, 1))
         return staged_tp32.produce_and_all_gather(
             copy_in,
             (r,),

@@ -257,11 +257,12 @@ def _all_gather_kernel(
     else:
         stg, scratch = (rest[0], rest[1:]) if perm is not None else (o_ref, rest)
     _, npeer = _stage_layout(stages)
-    barrier = _signal_peers(row, npeer)
     side_prog = None
     if side is not None:
+        # The side's DMAs first: a stream it waits on later starts sooner.
         side_prog = side.program(*side_in, *side_scratch, *o_refs)
-        next(side_prog)  # starts the side's DMAs
+        next(side_prog)
+    barrier = _signal_peers(row, npeer)
     produce(*operands, *scratch, stg.at[row[0]])
     if side_prog is not None:
         next(side_prog)  # the side's work before its first step
