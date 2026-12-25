@@ -377,7 +377,15 @@ def _sparse_mla_kv_page_size_bytes_cpu(
     tile_lane_bytes = 128
     sc_rope_align_bytes = 16 * word_bytes
     rope_dim = 64
-    kv_packing = 32 // jax.dtypes.itemsize_bits(jax_dtype)
+    itemsize_bits = jax.dtypes.itemsize_bits(jax_dtype)
+    expected_bits = 8
+    if itemsize_bits != expected_bits:
+        msg = (
+            "Sparse MLA KV cache page sizing supports 8-bit dtypes only, "
+            f"got {jax_dtype!r} ({itemsize_bits} bits)"
+        )
+        raise ValueError(msg)
+    kv_packing = 32 // itemsize_bits
     packed_page_size = _align_to(block_size, kv_packing) // kv_packing
     page_size = packed_page_size * kv_packing
 

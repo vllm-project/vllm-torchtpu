@@ -21,6 +21,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING
 
 from .collectives import (
+    Collective,
     CollectiveConfig,
     CutPlacementOptions,
     LinkCutLoad,
@@ -42,6 +43,7 @@ from .collectives import (
 from .constants import (
     DRAFT_PROJECTION_HIDDEN_VECTORS,
     STEP_FLOOR_CACHE_MAXSIZE,
+    STRUCT_COLL_CACHE_MAXSIZE,
     UNIT_COLL_CACHE_MAXSIZE,
     VECTOR_MAX_ELEMENTS_PER_WORD,
     VECTOR_TO_BF16_RATIO_BRACKET,
@@ -62,10 +64,17 @@ from .occupancy import ExpertActivationModel
 
 if TYPE_CHECKING:
     from .chips import ChipSpec, SliceTopology
-    from .collectives import Collective
+    from .collectives import Kind
     from .geometry import ModelGeometry
 
 type _CollKey = tuple[str, str, float, int, float, float, int]
+type _SigItem = tuple[str, Kind, int, int, float, int]
+type _UniformGroupPlan = tuple[
+    tuple[tuple[int, float], ...], tuple[tuple[int, LinkCutLoad], ...]
+]
+type _MixedGroupPlan = tuple[
+    int, tuple[tuple[int, float, tuple[tuple[int, LinkCutLoad], ...]], ...]
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,11 +145,12 @@ class StepFloor:
 def _unit_coll_times(
     collective: Collective,
     topology: SliceTopology | None,
-    ranks_per_chip: int,
+    ranks_and_conc: tuple[int, int],
     c_axes: tuple[int, int, int, int] | None,
     chip: ChipSpec,
 ) -> tuple[float, float, int]:
     """Compute assumed hop latency, analytic torus duration, and ICI hop count."""
+    ranks_per_chip, concurrent_groups_per_chip = ranks_and_conc
     has_finite_ici = chip.ici_bw > 0.0 and math.isfinite(chip.ici_bw)
     unit_hop_lat_s = (
         chip.ici_hop_latency_s
@@ -155,9 +165,38 @@ def _unit_coll_times(
     hop_s = c_hops * unit_hop_lat_s
     submesh = submesh_for_group(collective.group, topology, ranks_per_chip, c_axes)
     anal_s = torus_collective_s(
-        collective.kind, collective.payload, submesh, chip, topology
+        collective.kind,
+        collective.payload,
+        submesh,
+        chip,
+        topology,
+        concurrent_groups_per_chip=concurrent_groups_per_chip,
     )
     return (hop_s, anal_s, c_hops)
+
+
+def _collective_partition_key_for_group(
+    coll_name: str,
+    coll_group: int,
+    parallel: Parallel | None,
+) -> str:
+    """Return canonical parallel-partition identity from collective name and group."""
+    if parallel is None:
+        return ""
+    key = ""
+    if coll_name == "pp_p2p":
+        key = "pp"
+    elif coll_name.startswith("pcp_"):
+        key = "pcp"
+    elif coll_name.startswith(("dcp_", "kv_")):
+        key = "dcp"
+    elif coll_name.startswith(("dispatch_", "combine_")) or coll_name == "ep_a2a":
+        key = "ep"
+    elif coll_group == parallel.tp and parallel.tp > 1:
+        key = "tp"
+    else:
+        key = f"g{coll_group}"
+    return key
 
 
 def _collective_partition_key(
@@ -165,20 +204,9 @@ def _collective_partition_key(
     parallel: Parallel | None,
 ) -> str:
     """Return canonical parallel-partition identity for bisection accounting."""
-    if parallel is None:
-        return ""
-    name = collective.name
-    if name == "pp_p2p":
-        return "pp"
-    if name.startswith("pcp_"):
-        return "pcp"
-    if name.startswith(("dcp_", "kv_")):
-        return "dcp"
-    if name.startswith(("dispatch_", "combine_")) or name == "ep_a2a":
-        return "ep"
-    if collective.group == parallel.tp and parallel.tp > 1:
-        return "tp"
-    return f"g{collective.group}"
+    return _collective_partition_key_for_group(
+        collective.name, collective.group, parallel
+    )
 
 
 def _vertex_only_push_load(
@@ -278,6 +306,35 @@ def _pp_submesh_permutations(
     return tuple(valid) if valid else (pp_axes,)
 
 
+def _pp_axes(
+    parallel: Parallel,
+    topology: SliceTopology | None,
+    ranks_per_chip: int,
+) -> tuple[int, int, int, int]:
+    """Return outer PP submesh axes after packing inner ranks."""
+    inner = _pp_inner_ranks(parallel, topology)
+    return outer_submesh_for_group(parallel.pp, inner, topology, ranks_per_chip)
+
+
+def _estimate_axes_for_group(
+    coll_name: str,
+    coll_group: int,
+    topology: SliceTopology | None,
+    parallel: Parallel | None,
+    ranks_per_chip: int,
+) -> tuple[int, int, int, int] | None:
+    """Return submesh axes used for analytical torus/hop estimates."""
+    if coll_name == "pp_p2p" and parallel is not None and parallel.pp > 1:
+        return _pp_axes(parallel, topology, ranks_per_chip)
+    if (
+        parallel is not None
+        and parallel.mesh_axes is not None
+        and coll_group == parallel.tp
+    ):
+        return parallel.mesh_axes
+    return None
+
+
 def _estimate_axes_for_collective(
     collective: Collective,
     topology: SliceTopology | None,
@@ -285,16 +342,9 @@ def _estimate_axes_for_collective(
     ranks_per_chip: int,
 ) -> tuple[int, int, int, int] | None:
     """Return submesh axes used for analytical torus/hop estimates."""
-    if collective.name == "pp_p2p" and parallel is not None and parallel.pp > 1:
-        inner = _pp_inner_ranks(parallel, topology)
-        return outer_submesh_for_group(parallel.pp, inner, topology, ranks_per_chip)
-    if (
-        parallel is not None
-        and parallel.mesh_axes is not None
-        and collective.group == parallel.tp
-    ):
-        return parallel.mesh_axes
-    return None
+    return _estimate_axes_for_group(
+        collective.name, collective.group, topology, parallel, ranks_per_chip
+    )
 
 
 def _unit_coll_bound_load(
@@ -313,10 +363,7 @@ def _unit_coll_bound_load(
         return c_axes, _vertex_only_push_load(collective, chip, topology)
 
     if collective.name == "pp_p2p" and parallel is not None and parallel.pp > 1:
-        inner = _pp_inner_ranks(parallel, topology)
-        pp_axes = c_axes or outer_submesh_for_group(
-            parallel.pp, inner, topology, ranks_per_chip
-        )
+        pp_axes = _pp_axes(parallel, topology, ranks_per_chip)
         off_chip = pp_axes[1] * pp_axes[2] * pp_axes[3] > 1
         conc = _pp_concurrent_groups_per_chip(
             parallel, pp_axes[0], ranks_per_chip, off_chip=off_chip
@@ -348,6 +395,7 @@ def _unit_coll_bound_load(
         )
 
     num_groups = max(1, pool_cores // max(1, collective.group))
+    max_intra = min(topology.cores_per_chip, max(1, ranks_per_chip))
     axes_prod = (
         c_axes[0] * c_axes[1] * c_axes[2] * c_axes[3] if c_axes is not None else 0
     )
@@ -355,10 +403,11 @@ def _unit_coll_bound_load(
         c_axes
         if (
             c_axes is not None
+            and c_axes[0] <= max_intra
             and collective.group <= axes_prod
             and axes_prod % collective.group == 0
         )
-        else (topology.cores_per_chip, *topology.chip_axes)
+        else (max_intra, *topology.chip_axes)
     )
     best_s = math.inf
     best_submesh = submesh_for_group(collective.group, topology, ranks_per_chip, c_axes)
@@ -388,34 +437,39 @@ def _unit_coll_bound_load(
     )
 
 
-def _partition_mask_options(
-    items: tuple[tuple[Collective, int], ...],
-    partition_key: str,
+@lru_cache(maxsize=STRUCT_COLL_CACHE_MAXSIZE)
+def _placement_candidates_with_unit_loads(
+    coll_identity: tuple[str, Kind, int, str],
     chip: ChipSpec,
     topology: SliceTopology,
     parallel: Parallel | None,
     ranks_per_chip: int,
-) -> tuple[LinkCutLoad, ...]:
-    """Return best aggregated LinkCutLoad per active-axis bitmask for one partition."""
-    first_coll = items[0][0]
-    group = first_coll.group
-    if first_coll.name == "pp_p2p" and parallel is not None and parallel.pp > 1:
+) -> tuple[tuple[int, LinkCutLoad], ...]:
+    """Return cached (axis_mask, unit_link_load) placement candidates."""
+    name, kind, group, partition_key = coll_identity
+    if name == "pp_p2p" and parallel is not None and parallel.pp > 1:
         inner = _pp_inner_ranks(parallel, topology)
         pp_axes = outer_submesh_for_group(parallel.pp, inner, topology, ranks_per_chip)
         candidates = _pp_submesh_permutations(pp_axes, topology)
         use_pp_conc = True
         num_groups = inner
     else:
-        c_axes = _estimate_axes_for_collective(
-            first_coll, topology, parallel, ranks_per_chip
+        c_axes = _estimate_axes_for_group(
+            name, group, topology, parallel, ranks_per_chip
         )
+        max_intra = min(topology.cores_per_chip, max(1, ranks_per_chip))
         axes_prod = (
             c_axes[0] * c_axes[1] * c_axes[2] * c_axes[3] if c_axes is not None else 0
         )
         bounds = (
             c_axes
-            if (c_axes is not None and group <= axes_prod and axes_prod % group == 0)
-            else (topology.cores_per_chip, *topology.chip_axes)
+            if (
+                c_axes is not None
+                and c_axes[0] <= max_intra
+                and group <= axes_prod
+                and axes_prod % group == 0
+            )
+            else (max_intra, *topology.chip_axes)
         )
         candidates = _valid_submesh_factorizations(group, bounds)
         if not candidates:
@@ -427,8 +481,7 @@ def _partition_mask_options(
             if pool_cores >= topology.num_cores
             else 1
         )
-
-    best_by_mask: dict[int, tuple[float, LinkCutLoad]] = {}
+    out: list[tuple[int, LinkCutLoad]] = []
     for cand in candidates:
         intra, axis_x, axis_y, axis_z = cand
         off_chip = axis_x * axis_y * axis_z > 1
@@ -455,57 +508,166 @@ def _partition_mask_options(
             concurrent_groups_per_chip=conc,
             partition_key=partition_key,
         )
-        agg = LinkCutLoad()
-        for coll, call_count in items:
-            unit = collective_axis_cut_bytes(coll.kind, coll.payload, cand, chip, opts)
-            agg = agg.add(unit.scaled(float(call_count)))
-        cand_s = eval_link_subset_bound_s(agg, chip, topology)
-        prev = best_by_mask.get(mask)
-        if prev is None or cand_s < prev[0]:
-            best_by_mask[mask] = (cand_s, agg)
-    ordered = sorted(best_by_mask.values(), key=lambda pair: pair[0])
-    return tuple(load for _, load in ordered)
+        unit_load = collective_axis_cut_bytes(kind, 1.0, cand, chip, opts)
+        out.append((mask, unit_load))
+    return tuple(out)
 
 
-def _collect_partition_option_groups(
-    strict_items: tuple[tuple[Collective, int], ...],
+@lru_cache(maxsize=STRUCT_COLL_CACHE_MAXSIZE)
+def _topo_none_units(
+    sig_key: tuple[_SigItem, ...],
+    chip: ChipSpec,
+    parallel: Parallel | None,
+    ranks_per_chip: int,
+) -> tuple[LinkCutLoad, ...]:
+    """Return unit-payload LinkCutLoads for topology=None strict collectives."""
+    units: list[LinkCutLoad] = []
+    for name, kind, group, hops, offchip, call_count in sig_key:
+        dummy_c = Collective(name, group, 1.0, hops, offchip, kind, 1.0)
+        _, unit_load = _unit_coll_bound_load(
+            dummy_c, chip, None, parallel, ranks_per_chip
+        )
+        units.append(unit_load.scaled(float(call_count)))
+    return tuple(units)
+
+
+def _append_group_plan(
+    group_key: tuple[str, int],
+    items: list[tuple[int, str, Kind, int]],
+    topo_ctx: tuple[ChipSpec, SliceTopology, Parallel | None, int],
+    uniform_plans: list[_UniformGroupPlan],
+    mixed_plans: list[_MixedGroupPlan],
+) -> None:
+    """Build and append uniform or mixed placement plan for one partition group."""
+    pkey, group = group_key
+    chip, topology, parallel, ranks_per_chip = topo_ctx
+    _, first_name, first_kind, _ = items[0]
+    base_cands = _placement_candidates_with_unit_loads(
+        (first_name, first_kind, group, pkey),
+        chip,
+        topology,
+        parallel,
+        ranks_per_chip,
+    )
+    if len({kind for _, _, kind, _ in items}) == 1:
+        indices = tuple((idx, float(cc)) for idx, _, _, cc in items)
+        uniform_plans.append((indices, base_cands))
+        return
+    per_item_cands = tuple(
+        (
+            idx,
+            float(cc),
+            _placement_candidates_with_unit_loads(
+                (first_name, kind, group, pkey),
+                chip,
+                topology,
+                parallel,
+                ranks_per_chip,
+            ),
+        )
+        for idx, _, kind, cc in items
+    )
+    mixed_plans.append((len(base_cands), per_item_cands))
+
+
+@lru_cache(maxsize=STRUCT_COLL_CACHE_MAXSIZE)
+def _topo_plan_units(
+    sig_key: tuple[_SigItem, ...],
     chip: ChipSpec,
     topology: SliceTopology,
     parallel: Parallel | None,
     ranks_per_chip: int,
-) -> tuple[LinkCutLoad, list[tuple[LinkCutLoad, ...]]]:
-    """Collect fixed link-cut load and per-partition placement option groups."""
-    fixed_load = LinkCutLoad()
-    grouped: dict[tuple[str, int], list[tuple[Collective, int]]] = {}
-    for coll, call_count in strict_items:
-        if coll.name in ("dispatch_vertex_push", "combine_vertex_push"):
-            unit_load = _vertex_only_push_load(coll, chip, topology)
-            fixed_load = fixed_load.add(unit_load.scaled(float(call_count)))
+) -> tuple[
+    tuple[tuple[int, LinkCutLoad], ...],
+    tuple[_UniformGroupPlan, ...],
+    tuple[_MixedGroupPlan, ...],
+]:
+    """Precompute unit-payload fixed specs and grouped placement plans."""
+    fixed_specs: list[tuple[int, LinkCutLoad]] = []
+    grouped: dict[tuple[str, int], list[tuple[int, str, Kind, int]]] = {}
+    for idx, (name, kind, group, hops, offchip, call_count) in enumerate(sig_key):
+        if name in ("dispatch_vertex_push", "combine_vertex_push"):
+            dummy_c = Collective(name, group, 1.0, hops, offchip, kind, 1.0)
+            u_load = _vertex_only_push_load(dummy_c, chip, topology)
+            fixed_specs.append((idx, u_load.scaled(float(call_count))))
             continue
-        partition_key = _collective_partition_key(coll, parallel)
-        if not partition_key:
-            _, unit_load = _unit_coll_bound_load(
-                coll, chip, topology, parallel, ranks_per_chip
+        pkey = _collective_partition_key_for_group(name, group, parallel)
+        if not pkey:
+            dummy_c = Collective(name, group, 1.0, hops, offchip, kind, 1.0)
+            _, u_load = _unit_coll_bound_load(
+                dummy_c, chip, topology, parallel, ranks_per_chip
             )
-            fixed_load = fixed_load.add(unit_load.scaled(float(call_count)))
+            fixed_specs.append((idx, u_load.scaled(float(call_count))))
             continue
-        grouped.setdefault((partition_key, coll.group), []).append((coll, call_count))
+        grouped.setdefault((pkey, group), []).append((idx, name, kind, call_count))
 
-    option_groups: list[tuple[LinkCutLoad, ...]] = []
-    for (partition_key, _), group_items in grouped.items():
-        opts = _partition_mask_options(
-            tuple(group_items),
-            partition_key,
-            chip,
-            topology,
-            parallel,
-            ranks_per_chip,
+    topo_ctx = (chip, topology, parallel, ranks_per_chip)
+    uniform_plans: list[_UniformGroupPlan] = []
+    mixed_plans: list[_MixedGroupPlan] = []
+    for group_key, items in grouped.items():
+        _append_group_plan(group_key, items, topo_ctx, uniform_plans, mixed_plans)
+    return tuple(fixed_specs), tuple(uniform_plans), tuple(mixed_plans)
+
+
+def _best_loads_by_mask(
+    candidate_loads: list[tuple[int, LinkCutLoad]],
+    chip: ChipSpec,
+    topology: SliceTopology,
+) -> tuple[LinkCutLoad, ...]:
+    """Return candidate loads deduplicated by axis mask and sorted by bound."""
+    best_by_mask: dict[int, tuple[float, LinkCutLoad]] = {}
+    for mask, agg in candidate_loads:
+        cand_s = eval_link_subset_bound_s(agg, chip, topology)
+        prev = best_by_mask.get(mask)
+        if prev is None or cand_s < prev[0]:
+            best_by_mask[mask] = (cand_s, agg)
+    return tuple(
+        load for _, load in sorted(best_by_mask.values(), key=lambda pair: pair[0])
+    )
+
+
+def _best_uniform_option_loads(
+    uplan: _UniformGroupPlan,
+    payloads: tuple[float, ...],
+    chip: ChipSpec,
+    topology: SliceTopology,
+) -> tuple[LinkCutLoad, ...]:
+    """Scale uniform-kind group bytes by sum(p*cc) and isolated_cut_s by max(p*cc)."""
+    indices, base_cands = uplan
+    max_single_load = max(payloads[idx] * cc for idx, cc in indices)
+    total_weighted_payload = sum(payloads[idx] * cc for idx, cc in indices)
+    cands: list[tuple[int, LinkCutLoad]] = []
+    for mask, unit_l in base_cands:
+        scaled = unit_l.scaled(total_weighted_payload)
+        cands.append(
+            (
+                mask,
+                replace(
+                    scaled,
+                    isolated_cut_s=unit_l.isolated_cut_s * max_single_load,
+                ),
+            )
         )
-        if len(opts) == 1:
-            fixed_load = fixed_load.add(opts[0])
-        elif opts:
-            option_groups.append(opts)
-    return fixed_load, option_groups
+    return _best_loads_by_mask(cands, chip, topology)
+
+
+def _best_mixed_option_loads(
+    mplan: _MixedGroupPlan,
+    payloads: tuple[float, ...],
+    chip: ChipSpec,
+    topology: SliceTopology,
+) -> tuple[LinkCutLoad, ...]:
+    """Scale and sum mixed-kind group placement candidates by payloads."""
+    n_cands, per_item_cands = mplan
+    cands: list[tuple[int, LinkCutLoad]] = []
+    for ci in range(n_cands):
+        agg = LinkCutLoad()
+        mask = per_item_cands[0][2][ci][0]
+        for idx, cc, cands_i in per_item_cands:
+            _, ul = cands_i[ci]
+            agg = agg.add(ul.scaled(payloads[idx] * cc))
+        cands.append((mask, agg))
+    return _best_loads_by_mask(cands, chip, topology)
 
 
 @dataclass(frozen=True, slots=True)
@@ -588,17 +750,35 @@ def _resolve_strict_link_load_cached(
     """Resolve joint minimum-bound LinkCutLoad across all strict collectives."""
     if not strict_items:
         return LinkCutLoad(), 0.0
-    if topology is None:
-        total = LinkCutLoad()
-        for coll, call_count in strict_items:
-            _, unit_load = _unit_coll_bound_load(
-                coll, chip, None, parallel, ranks_per_chip
-            )
-            total = total.add(unit_load.scaled(float(call_count)))
-        return total, eval_link_subset_bound_s(total, chip, None)
-    fixed_load, option_groups = _collect_partition_option_groups(
-        strict_items, chip, topology, parallel, ranks_per_chip
+    sig_key = tuple(
+        (c.name, c.kind, c.group, c.hops, c.offchip, cnt) for c, cnt in strict_items
     )
+    payloads = tuple(c.payload for c, _ in strict_items)
+    if topology is None:
+        units = _topo_none_units(sig_key, chip, parallel, ranks_per_chip)
+        total = LinkCutLoad()
+        for unit_load, payload in zip(units, payloads):
+            total = total.add(unit_load.scaled(payload))
+        return total, eval_link_subset_bound_s(total, chip, None)
+    fixed_specs, uniform_plans, mixed_plans = _topo_plan_units(
+        sig_key, chip, topology, parallel, ranks_per_chip
+    )
+    fixed_load = LinkCutLoad()
+    for idx, unit_load in fixed_specs:
+        fixed_load = fixed_load.add(unit_load.scaled(payloads[idx]))
+    option_groups: list[tuple[LinkCutLoad, ...]] = []
+    for uplan in uniform_plans:
+        opts = _best_uniform_option_loads(uplan, payloads, chip, topology)
+        if len(opts) == 1:
+            fixed_load = fixed_load.add(opts[0])
+        elif opts:
+            option_groups.append(opts)
+    for mplan in mixed_plans:
+        opts = _best_mixed_option_loads(mplan, payloads, chip, topology)
+        if len(opts) == 1:
+            fixed_load = fixed_load.add(opts[0])
+        elif opts:
+            option_groups.append(opts)
     return _minimize_option_group_load(fixed_load, option_groups, chip, topology)
 
 
@@ -859,11 +1039,24 @@ def combine_modules(
     user_chain_lat_s = 0.0
     for collective_key, collective in coll_samples:
         call_count = call_counts[collective_key]
-        c_axes = _estimate_axes_for_collective(
-            collective, topology, eff_parallel, ranks_per_chip
-        )
+        if (
+            collective.name == "pp_p2p"
+            and eff_parallel is not None
+            and eff_parallel.pp > 1
+        ):
+            pp_submesh = _pp_axes(eff_parallel, topology, ranks_per_chip)
+            c_axes: tuple[int, int, int, int] | None = pp_submesh
+            off_chip = pp_submesh[1] * pp_submesh[2] * pp_submesh[3] > 1
+            conc = _pp_concurrent_groups_per_chip(
+                eff_parallel, pp_submesh[0], ranks_per_chip, off_chip=off_chip
+            )
+        else:
+            c_axes = _estimate_axes_for_collective(
+                collective, topology, eff_parallel, ranks_per_chip
+            )
+            conc = 1
         hop_s, anal_s, c_hops = _unit_coll_times(
-            collective, topology, ranks_per_chip, c_axes, chip
+            collective, topology, (ranks_per_chip, conc), c_axes, chip
         )
         hop_lat_s += call_count * hop_s
         analytic_chain_s += call_count * anal_s

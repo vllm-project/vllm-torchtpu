@@ -28,6 +28,7 @@ _GLM52_C64_CONC: int = 64
 _GLM52_C64_TP: int = 2
 _GLM52_C64_DP: int = 8
 _GLM52_C64_EP: int = 16
+_GLM52_C64_KV_SPLIT: int = 2
 _Q35_RESV24_MAX_CHIPS: int = 4
 _Q35_RESV24_HBM_RESERVE_GB: float = 24.0
 _Q35_RESV24_HF_CONC: int = 64
@@ -137,7 +138,8 @@ def test_glm52_fp8_tpu_serving_bound_contract() -> None:
     assert top_c64.decode_pool.tp == _GLM52_C64_TP
     assert top_c64.decode_pool.dp == _GLM52_C64_DP
     assert top_c64.decode_pool.ep == _GLM52_C64_EP
-    assert top_c64.decode_pool.kv_split == 1
+    # Intra-chip D2D DCP=2 halves 64K DSA indexer scoring FLOPs with minimal overhead.
+    assert top_c64.decode_pool.kv_split == _GLM52_C64_KV_SPLIT
 
 
 def test_qwen35_fp8_resv24_c128_tpu_serving_bound_contract() -> None:

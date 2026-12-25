@@ -71,11 +71,14 @@ from vllm_torchtpu.roofline.solver import (
     _build_bound_decode_input,
     _candidate_decode_parallels,
     _candidate_prefill_parallels,
+    _candidate_residual_parallels,
     _decode_steps_per_req,
     _eval_pp_bound_decode_cycle,
     _eval_pp_step_serial,
     _eval_unpadded_decode_buckets,
     _find_prefill_options,
+    _prefill_chunk_timing,
+    _solve_pp_chunk_optima,
     _SolveContext,
     is_valid_gdn_degree,
     pp_microbatch_plan,
@@ -4453,3 +4456,196 @@ def test_residual_dominates_prunes_replicated_when_sp_strictly_wins_bounds() -> 
         sp = dc_replace(sp, bound_tpot_ms=0.8)
     assert _residual_dominates(sp, rep)
     assert not _residual_dominates(rep, sp)
+
+
+def _pp_solve_context(
+    bundle: LockedBundle,
+    scenario: rf.TrafficScenario,
+    chip: rf.ChipSpec,
+    *,
+    hit_rate: float,
+    lat_us: float = 0.0,
+) -> _SolveContext:
+    """Build a minimal disagg _SolveContext for PP chunk timing tests."""
+    hbm_limit_b = float(chip.hbm_bytes)
+    return _SolveContext(
+        geometry=bundle.geometry,
+        dtypes=bundle.dtypes,
+        chip=chip,
+        scenario=scenario,
+        mode="disagg",
+        max_chips=4,
+        max_instances=None,
+        hbm_reserve_gb=0.0,
+        hbm_limit_b=hbm_limit_b,
+        hbm_limit_gb=hbm_limit_b / UNIT_GIGA,
+        effective_accept_len=1.0,
+        spec_k=0,
+        ctx_full=scenario.isl + scenario.osl,
+        ctx_mid=scenario.isl + scenario.osl // 2,
+        eff_isl=math.ceil(scenario.isl * (1.0 - hit_rate)),
+        n_chunks=1,
+        c_max=32,
+        shared_prefix_tokens=round(scenario.isl * hit_rate),
+        collective_latency_s=lat_us * 1e-6,
+        sort_by="throughput",
+    )
+
+
+def test_pp_prefill_rate_monotone_in_collective_latency() -> None:
+    """Verify PP > 1 prefill TTFT never improves with latency and stays Pareto-sound."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    scenario = make_scenario(
+        "pp-rate-monotone", isl=4096, osl=16, prefix_hit_rate=0.5, concurrencies=(32,)
+    )
+    parallel = Parallel(
+        tp=4,
+        dp=1,
+        ep=1,
+        pp=2,
+        moe="tp_slice",
+        ranks_per_chip=2,
+        mesh_axes=(2, 2, 1, 1),
+    )
+    ttfts: list[float] = []
+    rates: list[float] = []
+    for lat_us in (0.0, 5.0, 50.0):
+        ctx = _pp_solve_context(bundle, scenario, chip, hit_rate=0.5, lat_us=lat_us)
+        timing = _prefill_chunk_timing(ctx, topo, parallel, 0.5, chunk_cap=None)
+        ttfts.append(timing.ttft_s)
+        rates.append(timing.rate_per_s)
+    monotone_rel_eps = 1.0 + 1e-9
+    lower_rel_eps = 1.0 - 1e-9
+    # TTFT never decreases as collective latency rises, and higher latency
+    # never Pareto-dominates lower latency (rate can only rise when TTFT worsens).
+    assert ttfts[1] >= ttfts[0] * lower_rel_eps
+    assert ttfts[2] >= ttfts[1] * lower_rel_eps
+    assert rates[1] <= rates[0] * monotone_rel_eps
+    for idx in range(len(rates) - 1):
+        assert not (
+            ttfts[idx + 1] <= ttfts[idx] * monotone_rel_eps
+            and rates[idx + 1] > rates[idx] * monotone_rel_eps
+        )
+
+
+def test_pp_p2p_cap_single_operating_point() -> None:
+    """Verify PP > 1 prefill emits one reachable (TTFT, rate) operating point."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    cases = (
+        (4096, 0.5, Parallel(tp=4, dp=1, pp=2, moe="tp_slice", ranks_per_chip=2)),
+        (32768, 0.0, Parallel(tp=2, dp=1, pp=4, moe="tp_slice", ranks_per_chip=2)),
+    )
+    for isl, hit_rate, parallel in cases:
+        scenario = make_scenario(
+            "pp-single-op",
+            isl=isl,
+            osl=16,
+            prefix_hit_rate=hit_rate,
+            concurrencies=(32,),
+        )
+        ctx = _pp_solve_context(bundle, scenario, chip, hit_rate=hit_rate)
+        for chunk_cap in (None, 2048):
+            min_chunks = (
+                1 if chunk_cap is None else max(1, math.ceil(ctx.eff_isl / chunk_cap))
+            )
+            best_n, best_floor, ttft_s, _ = _solve_pp_chunk_optima(
+                ctx, topo, parallel, hit_rate, (min_chunks, ctx.eff_isl)
+            )
+            timing = _prefill_chunk_timing(
+                ctx, topo, parallel, hit_rate, chunk_cap=chunk_cap
+            )
+            expected_rate = float(max(1, parallel.dp)) / max(
+                1e-9, float(best_n) * best_floor.serial_estimate_s
+            )
+            assert timing.ttft_s == pytest.approx(ttft_s, rel=1e-12)
+            assert timing.rate_per_s == pytest.approx(expected_rate, rel=1e-12)
+            assert timing.binding == best_floor.binding
+
+
+def test_decode_pool_rate_respects_think_time() -> None:
+    """Verify standalone decode pool request_rate_per_instance honors think_time_s."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    think_time_s = 10.0
+    concurrency = 4
+    osl = 256
+    scenario = make_scenario(
+        "decode-think-time",
+        isl=2048,
+        osl=osl,
+        prefix_hit_rate=0.0,
+        concurrencies=(concurrency,),
+        think_time_s=think_time_s,
+    )
+    plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=False,
+            topologies=(rf.TOPOLOGIES["2x2x1"],),
+        ),
+    )
+    assert plan.decode_pools
+    dec_steps = _decode_steps_per_req(osl, 1.0)
+    tol_factor = 1.0 + 1e-6
+    for rec in plan.decode_pools:
+        assert rec.tpot_ms is not None
+        t_dec_s = dec_steps * (rec.tpot_ms / UNIT_MILLIS_PER_SECOND)
+        client_cap = float(concurrency) / (t_dec_s + think_time_s)
+        assert rec.request_rate_per_instance <= client_cap * tol_factor
+
+
+def test_disagg_pools_only_enumerated_ge_hbm_fit() -> None:
+    """Verify pools-only disagg SearchStats.enumerated includes residual modes."""
+    cfg = {
+        "model_type": "qwen3_5_moe",
+        "architectures": ["Qwen3_5MoeForCausalLM"],
+        "hidden_size": 2048,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 4,
+        "head_dim": 128,
+        "num_experts": 16,
+        "num_experts_per_tok": 2,
+        "moe_intermediate_size": 1024,
+        "shared_expert_intermediate_size": 1024,
+        "vocab_size": 32000,
+    }
+    geom = rf.from_hf_config(cfg)
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    scenario = make_scenario(
+        "pools-enumerated", isl=2048, osl=256, prefix_hit_rate=0.0, concurrencies=(8,)
+    )
+    plan = rf.solve_serving_plan(
+        geom,
+        rf.Dtypes(),
+        chip,
+        scenario,
+        SolveOptions(
+            mode="disagg",
+            include_pairs=False,
+            topologies=(topo,),
+        ),
+    )
+    prefill_base = _candidate_prefill_parallels(geom, topo)
+    decode_base = _candidate_decode_parallels(geom, topo)
+    expected_enumerated = (
+        sum(len(_candidate_residual_parallels(geom, par)) for par in prefill_base)
+        + sum(len(_candidate_residual_parallels(geom, par)) for par in decode_base)
+    ) * len(scenario.concurrencies)
+    without_residual = (len(prefill_base) + len(decode_base)) * len(
+        scenario.concurrencies
+    )
+    assert plan.search.pairs_evaluated is False
+    assert plan.search.hbm_fit > 0
+    assert plan.search.hbm_fit <= plan.search.enumerated
+    assert plan.search.enumerated == expected_enumerated
+    assert plan.search.enumerated > without_residual

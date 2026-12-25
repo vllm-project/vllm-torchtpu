@@ -25,6 +25,12 @@ from vllm_torchtpu.roofline import collectives as rf_collectives
 from vllm_torchtpu.roofline.collectives import (
     CollectiveConfig,
     CutPlacementOptions,
+    Kind,
+    LinkCutLoad,
+    _compute_partition_axis_bisect,
+    _expand_mask_bytes,
+    _intra_chip_bw,
+    _scaled_cut_bound_s,
     collective_axis_cut_bytes,
     collective_cut_bound_s,
     eval_link_subset_bound_s,
@@ -34,10 +40,13 @@ from vllm_torchtpu.roofline.collectives import (
     submesh_for_group,
 )
 from vllm_torchtpu.roofline.constants import (
+    AR_PHASES,
     DEFAULT_ICI_HOP_LATENCY_S,
     DEFAULT_ICI_LINK_BW,
     WRAPPED_LANES_PER_AXIS,
 )
+from vllm_torchtpu.roofline.modules import Collective, Parallel
+from vllm_torchtpu.roofline.step import _unit_coll_bound_load
 
 
 def test_torus_wraparound_and_mesh_packing() -> None:
@@ -459,3 +468,192 @@ def test_multi_collective_link_cut_load_sound_across_submeshes_and_partitions() 
     assert eval_link_subset_bound_s(
         ar_2x2.add(ag_2x2), chip, topo_2x2x1
     ) == pytest.approx(2.25e-9, rel=eps)
+
+
+def test_torus_collective_cut_bound_scales_with_concurrent_groups() -> None:
+    """Verify cut-bound a2a/push collectives scale cut bound by concurrent groups."""
+    chip = CHIPS["tpu7x"]
+    topology = TOPOLOGIES["2x2x2"]
+    submesh = (2, 2, 2, 2)
+    payload_bytes = 1.0e9
+    hops_2x2x2 = 3
+    conc_two = 2
+    rel_tol = 1e-12
+    lat_1p = hops_2x2x2 * chip.ici_hop_latency_s
+    for kind in ("a2a", "push"):
+        t_conc1 = torus_collective_s(
+            kind, payload_bytes, submesh, chip, topology, concurrent_groups_per_chip=1
+        )
+        t_conc2 = torus_collective_s(
+            kind,
+            payload_bytes,
+            submesh,
+            chip,
+            topology,
+            concurrent_groups_per_chip=conc_two,
+        )
+        expected_conc2 = lat_1p + float(conc_two) * collective_cut_bound_s(
+            kind, payload_bytes, submesh, chip, topology
+        )
+        assert t_conc2 == pytest.approx(expected_conc2, rel=rel_tol)
+        assert t_conc2 > t_conc1
+
+
+def test_unit_coll_bound_load_ignores_mesh_axes_exceeding_ranks_per_chip() -> None:
+    """Verify _unit_coll_bound_load ignores c_axes exceeding ranks_per_chip."""
+    _, load = _unit_coll_bound_load(
+        Collective(
+            name="tp_ar",
+            kind="ar",
+            payload=1.0,
+            group=2,
+            wire_bytes=1.0,
+            hops=1,
+            offchip=True,
+        ),
+        CHIPS["tpu7x"],
+        TOPOLOGIES["2x2x1"],
+        Parallel(tp=2, dp=4, ranks_per_chip=1, mesh_axes=(2, 2, 2, 1)),
+        1,
+    )
+    assert load.d2d_bytes == 0.0
+    assert any(v > 0.0 for v in load.vertex_mask_bytes)
+
+
+def _direct_collective_axis_cut_bytes(
+    kind: Kind,
+    payload_bytes: float,
+    submesh_axes: tuple[int, int, int, int],
+    options: CutPlacementOptions,
+) -> LinkCutLoad:
+    """Direct uncached LinkCutLoad computed at payload_bytes without unit scaling."""
+    chip = CHIPS["tpu7x"]
+    intra_chip, axis_x, axis_y, axis_z = submesh_axes
+    group_size = intra_chip * axis_x * axis_y * axis_z
+    num_chips = axis_x * axis_y * axis_z
+    if num_chips == 1:
+        cut_s = collective_cut_bound_s(
+            kind, payload_bytes, submesh_axes, chip, options.topology
+        )
+        return LinkCutLoad(d2d_bytes=cut_s * _intra_chip_bw(chip))
+
+    cut_s = _scaled_cut_bound_s(kind, payload_bytes, submesh_axes, chip, options)
+    local_ranks = max(1, min(group_size, intra_chip))
+    conc_scale = float(max(1, options.concurrent_groups_per_chip))
+    mask = (
+        (1 if axis_x > 1 else 0) | (2 if axis_y > 1 else 0) | (4 if axis_z > 1 else 0)
+    )
+    if kind in ("a2a", "push"):
+        equiv_payload = (
+            payload_bytes
+            if kind == "a2a"
+            else payload_bytes * float(group_size) / float(max(1, group_size - 1))
+        )
+        vertex_bytes = (
+            conc_scale
+            * float(local_ranks * (group_size - local_ranks))
+            / float(group_size)
+            * equiv_payload
+        )
+        edge_bytes = vertex_bytes
+    elif kind == "ar":
+        vertex_bytes = conc_scale * payload_bytes
+        edge_bytes = (
+            conc_scale
+            * float(AR_PHASES * (num_chips - 1))
+            / float(num_chips)
+            * payload_bytes
+        )
+    elif kind in ("ag", "rs"):
+        vertex_bytes = (
+            conc_scale
+            * float(max(group_size - local_ranks, local_ranks))
+            / float(group_size)
+            * payload_bytes
+        )
+        edge_bytes = vertex_bytes
+    else:
+        vertex_bytes = conc_scale * payload_bytes
+        edge_bytes = vertex_bytes
+
+    bisect = _compute_partition_axis_bisect(
+        kind,
+        payload_bytes,
+        submesh_axes,
+        conc_scale,
+        cut_s,
+        chip.ici_link_bw,
+        options.topology,
+        options.partition_key,
+    )
+    return LinkCutLoad(
+        d2d_bytes=0.0,
+        vertex_mask_bytes=_expand_mask_bytes(mask, vertex_bytes),
+        edge_mask_bytes=_expand_mask_bytes(mask, edge_bytes),
+        partition_axis_bisect=bisect,
+        isolated_cut_s=cut_s,
+    )
+
+
+def test_unit_axis_cut_scaling_matches_direct() -> None:
+    """Verify unit-scaled collective_axis_cut_bytes matches direct compute to 1e-12."""
+    chip = CHIPS["tpu7x"]
+    payload_bytes = 12_345_678.5
+    kinds: tuple[Kind, ...] = ("ar", "ag", "rs", "a2a", "push", "p2p")
+    rel_tol = 1e-12
+    abs_tol = 1e-18
+    topo_cases: list[tuple[SliceTopology | None, list[tuple[int, int, int, int]]]] = [
+        (
+            None,
+            [(2, 1, 1, 1), (1, 2, 1, 1), (2, 2, 2, 1), (2, 2, 2, 4)],
+        ),
+    ]
+    for topology in TOPOLOGIES.values():
+        submeshes = list(_iter_interchip_submeshes(topology))
+        if topology.cores_per_chip > 1:
+            submeshes.insert(0, (topology.cores_per_chip, 1, 1, 1))
+        topo_cases.append((topology, submeshes))
+
+    for topology, submeshes in topo_cases:
+        for submesh in submeshes:
+            for kind in kinds:
+                for conc, pkey in ((1, ""), (2, "tp"), (1, "ep")):
+                    opts = CutPlacementOptions(
+                        topology=topology,
+                        concurrent_groups_per_chip=conc,
+                        partition_key=pkey,
+                    )
+                    actual = collective_axis_cut_bytes(
+                        kind, payload_bytes, submesh, chip, opts
+                    )
+                    expected = _direct_collective_axis_cut_bytes(
+                        kind, payload_bytes, submesh, opts
+                    )
+                    assert actual.d2d_bytes == pytest.approx(
+                        expected.d2d_bytes, rel=rel_tol, abs=abs_tol
+                    )
+                    assert actual.vertex_mask_bytes == pytest.approx(
+                        expected.vertex_mask_bytes, rel=rel_tol, abs=abs_tol
+                    )
+                    assert actual.edge_mask_bytes == pytest.approx(
+                        expected.edge_mask_bytes, rel=rel_tol, abs=abs_tol
+                    )
+                    assert len(actual.partition_axis_bisect) == len(
+                        expected.partition_axis_bisect
+                    )
+                    for (ak, ab), (ek, eb) in zip(
+                        actual.partition_axis_bisect,
+                        expected.partition_axis_bisect,
+                    ):
+                        assert ak == ek
+                        assert ab == pytest.approx(eb, rel=rel_tol, abs=abs_tol)
+                    assert actual.isolated_cut_s == pytest.approx(
+                        expected.isolated_cut_s, rel=rel_tol, abs=abs_tol
+                    )
+                    assert eval_link_subset_bound_s(
+                        actual, chip, topology
+                    ) == pytest.approx(
+                        eval_link_subset_bound_s(expected, chip, topology),
+                        rel=rel_tol,
+                        abs=abs_tol,
+                    )

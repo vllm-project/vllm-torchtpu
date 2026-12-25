@@ -4436,6 +4436,13 @@ def _eval_single_decode_pool_record(
         with_hard=True,
     )
     rate_d = decode_agg.rate_d_cap
+    think_s = eval_context.scenario.think_time_s
+    if think_s is not None:
+        client_rate = float(concurrency) / max(
+            _RATE_FLOOR_EPS,
+            dec_steps * decode_agg.decode_serial_s + think_s,
+        )
+        rate_d = min(rate_d, client_rate)
     decode_binding = decode_agg.binding
     tpot_ms = (
         decode_agg.decode_serial_s
@@ -5635,7 +5642,12 @@ def _count_disagg_enumerated(
             or topology.name == eval_context.prefill_topology
         ):
             pool_total += (
-                len(_candidate_prefill_parallels(eval_context.geometry, topology))
+                sum(
+                    len(_candidate_residual_parallels(eval_context.geometry, par))
+                    for par in _candidate_prefill_parallels(
+                        eval_context.geometry, topology
+                    )
+                )
                 * conc_count
             )
         if (
@@ -5643,7 +5655,12 @@ def _count_disagg_enumerated(
             or topology.name == eval_context.decode_topology
         ):
             pool_total += (
-                len(_candidate_decode_parallels(eval_context.geometry, topology))
+                sum(
+                    len(_candidate_residual_parallels(eval_context.geometry, par))
+                    for par in _candidate_decode_parallels(
+                        eval_context.geometry, topology
+                    )
+                )
                 * conc_count
             )
     return pool_total

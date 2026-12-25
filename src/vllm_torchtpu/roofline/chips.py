@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import KeysView, Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -234,11 +234,11 @@ def _cached_matmul_peak_kind(
 ) -> tuple[str, float, bool]:
     """Select matrix-unit precision bucket, peak rate, and unpack flag.
 
-    Both ``a4`` and ``a8`` activations can execute on FP4/FP8 matrix paths
+    Both ``a4`` and ``a8`` activations can execute on FP4/FP8/INT4 matrix paths
     (FP4 values embed cleanly into FP8 operands when native FP4 throughput is
-    absent). Integer matrix peaks (``int4`` and ``int8``) remain gated on
-    ``act == "a8"``: emulated ``int8`` falls back directly to BF16, while
-    emulated ``int4`` uses the sub-byte fallback path.
+    absent). INT8 matrix peaks remain gated on ``act == "a8"``: emulated
+    ``int8`` falls back directly to BF16, while emulated ``int4`` uses the
+    sub-byte fallback path.
     """
     dtype_norm = weight_dtype.strip().lower()
     is_fp4 = (
@@ -247,7 +247,7 @@ def _cached_matmul_peak_kind(
         or (not dtype_norm and weight_bytes < 1.0)
     )
     if "int4" in dtype_norm:
-        if int4_flops > 0.0 and act == "a8":
+        if int4_flops > 0.0 and act in ("a4", "a8"):
             return ("int4", int4_flops, False)
     elif is_fp4:
         if fp4_flops > 0.0 and act in ("a4", "a8"):
@@ -301,6 +301,59 @@ class ChipSpec:
     supports_fp8_matmul: bool | None = None
     supports_int8_matmul: bool | None = None
     supports_int4_matmul: bool | None = None
+    _hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Normalize disabled FP8 peak and precompute frozen instance hash."""
+        if self.supports_fp8_matmul is False and self.fp8_flops != 0.0:
+            object.__setattr__(self, "fp8_flops", 0.0)
+        object.__setattr__(
+            self,
+            "_hash",
+            hash(
+                (
+                    self.name,
+                    self.hbm_bytes,
+                    self.hbm_bw,
+                    self.bf16_flops,
+                    self.fp8_flops,
+                    self.vmem_bytes,
+                    self.ici_bw,
+                    self.cores_per_chip,
+                    self.ici_link_bw,
+                    self.d2d_bw,
+                    self.ici_hop_latency_s,
+                    self.mxu_m_tile,
+                    self.dcn_host_gbit_per_s,
+                    self.chips_per_host,
+                    self.dcn_bw,
+                    self.pcie_bw,
+                    self.vector_flops,
+                    self.mxu_lhs_rows_bf16,
+                    self.mxu_lhs_rows_fp8,
+                    self.int8_flops,
+                    self.fp4_flops,
+                    self.int4_flops,
+                    self.ici_links_per_chip,
+                    self.min_torus_dim,
+                    self.num_lanes,
+                    self.num_sublanes,
+                    self.physical_alignment_elems,
+                    self.dma_granule_bytes,
+                    self.subchannel_block_k_floor,
+                    self.has_sparse_core,
+                    self.provenance,
+                    self.vector_flops_overridden,
+                    self.supports_fp8_matmul,
+                    self.supports_int8_matmul,
+                    self.supports_int4_matmul,
+                )
+            ),
+        )
+
+    def __hash__(self) -> int:
+        """Return precomputed frozen ChipSpec hash."""
+        return self._hash
 
     def matmul_peak_kind(
         self,
@@ -913,9 +966,10 @@ class SliceTopology:
     cores_per_chip: int = _DEFAULT_TPU_CAPS.cores_per_chip
     wrapped_axes: tuple[bool, bool, bool] | None = None
     min_torus_dim: int = MIN_TORUS_DIM
+    _hash: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Validate 3D axis and wraparound tuple lengths."""
+        """Validate 3D axis and wraparound tuple lengths and precompute hash."""
         if len(self.chip_axes) != _TORUS_AXES_LEN:
             msg = (
                 f"chip_axes must have length {_TORUS_AXES_LEN}, "
@@ -928,6 +982,23 @@ class SliceTopology:
                 f"got {len(self.wrapped_axes)}"
             )
             raise ValueError(msg)
+        object.__setattr__(
+            self,
+            "_hash",
+            hash(
+                (
+                    self.name,
+                    self.chip_axes,
+                    self.cores_per_chip,
+                    self.wrapped_axes,
+                    self.min_torus_dim,
+                )
+            ),
+        )
+
+    def __hash__(self) -> int:
+        """Return precomputed frozen SliceTopology hash."""
+        return self._hash
 
     @property
     def num_chips(self) -> int:
@@ -1002,21 +1073,30 @@ def topologies_for_chip(
     fallback: Mapping[str, SliceTopology] | None = None,
 ) -> dict[str, SliceTopology]:
     """Return the topology map for a chip name or ChipSpec."""
-    chip_name = chip.name if isinstance(chip, ChipSpec) else chip
-    if chip_name in CHIP_TOPOLOGIES:
-        return dict(CHIP_TOPOLOGIES[chip_name])
-    if fallback is not None:
-        return dict(fallback)
     if isinstance(chip, ChipSpec):
+        base_topos = CHIP_TOPOLOGIES.get(chip.name)
+        if base_topos is None:
+            if fallback is not None:
+                return dict(fallback)
+            base_topos = TOPOLOGIES
         return {
-            topo_name: replace(
-                topology,
-                cores_per_chip=chip.cores_per_chip,
-                min_torus_dim=chip.min_torus_dim,
+            topo_name: (
+                topology
+                if (
+                    topology.cores_per_chip == chip.cores_per_chip
+                    and topology.min_torus_dim == chip.min_torus_dim
+                )
+                else replace(
+                    topology,
+                    cores_per_chip=chip.cores_per_chip,
+                    min_torus_dim=chip.min_torus_dim,
+                )
             )
-            for topo_name, topology in TOPOLOGIES.items()
+            for topo_name, topology in base_topos.items()
         }
-    return dict(TOPOLOGIES)
+    if chip in CHIP_TOPOLOGIES:
+        return dict(CHIP_TOPOLOGIES[chip])
+    return dict(fallback) if fallback is not None else dict(TOPOLOGIES)
 
 
 def register_chip(
@@ -1248,10 +1328,14 @@ def _parse_spec_topologies(
     if not isinstance(topos_raw, (list, tuple)) or not topos_raw:
         msg = "Chip spec 'topologies' must be a non-empty list when provided"
         raise ValueError(msg)
-    parsed = [
-        _parse_one_topology(entry, cores_per_chip, min_torus_dim) for entry in topos_raw
-    ]
-    return {topology.name: topology for topology in parsed}
+    out: dict[str, SliceTopology] = {}
+    for entry in topos_raw:
+        topology = _parse_one_topology(entry, cores_per_chip, min_torus_dim)
+        if topology.name in out:
+            msg = f"Duplicate topology name {topology.name!r} in chip spec 'topologies'"
+            raise ValueError(msg)
+        out[topology.name] = topology
+    return out
 
 
 def _resolve_base_chip(raw: Mapping[str, object]) -> tuple[str | None, ChipSpec | None]:
@@ -1324,6 +1408,12 @@ def _parse_spec_matmul_peak(
         supported = base_support
     else:
         supported = parsed_flops > 0.0
+    if supported and parsed_flops <= 0.0:
+        msg = (
+            f"Chip spec sets {support_key}=True but {flops_key}={parsed_flops!r} "
+            "is not > 0"
+        )
+        raise ValueError(msg)
     return (parsed_flops if supported else 0.0), supported
 
 
@@ -1567,8 +1657,8 @@ def _build_spec_chip(
         has_sparse_core=has_sparse_core,
         provenance=provenance,
         vector_flops_overridden=(
-            "vector_flops" in raw
-            or "vector_to_bf16_ratio" in raw
+            raw.get("vector_flops") is not None
+            or raw.get("vector_to_bf16_ratio") is not None
             or (base_chip.vector_flops_overridden if base_chip is not None else False)
         ),
         supports_fp8_matmul=supports_fp8_matmul,

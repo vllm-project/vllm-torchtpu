@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 
 from .constants import (
@@ -278,6 +278,71 @@ class ModelGeometry:
     hc_lowrank: int = 0
     ple_layer_ids: tuple[int, ...] = ()
     max_position_embeddings: int = 0
+    _hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Precompute frozen ModelGeometry hash for repeated cache lookups."""
+        object.__setattr__(
+            self,
+            "_hash",
+            hash(
+                (
+                    self.hidden,
+                    self.num_layers,
+                    self.layer_types,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    self.attn_output_gate,
+                    self.linear_k_heads,
+                    self.linear_v_heads,
+                    self.linear_k_dim,
+                    self.linear_v_dim,
+                    self.conv_kernel,
+                    self.num_experts,
+                    self.top_k,
+                    self.moe_inter,
+                    self.shared_inter,
+                    self.vocab,
+                    self.mtp_layers,
+                    self.dense_inter,
+                    self.hc_mult,
+                    self.q_lora_rank,
+                    self.kv_lora_rank,
+                    self.qk_nope_head_dim,
+                    self.qk_rope_head_dim,
+                    self.v_head_dim,
+                    self.index_n_heads,
+                    self.index_head_dim,
+                    self.index_topk,
+                    self.sliding_window,
+                    self.first_k_dense_replace,
+                    self.ple_dim,
+                    self.compress_ratios,
+                    self.block_parallel,
+                    self.mtp_inter,
+                    self.n_moe_layers,
+                    self.n_dense_layers,
+                    self.weight_block_size,
+                    self.global_head_dim,
+                    self.ffn_kinds,
+                    self.routed_expert_hidden,
+                    self.ffn_num_matrices,
+                    self.tie_word_embeddings,
+                    self.model_id,
+                    self.indexer_types,
+                    self.index_share_for_mtp_iteration,
+                    self.qsa_budget,
+                    self.hc_lowrank,
+                    self.ple_layer_ids,
+                    self.max_position_embeddings,
+                )
+            ),
+        )
+
+    def __hash__(self) -> int:
+        """Return precomputed frozen ModelGeometry hash."""
+        return self._hash
 
     def ffn_layer_counts(self) -> tuple[int, int]:
         """Return (n_moe_ffn, n_dense_ffn) counted from layer_ffn_kinds."""
@@ -530,6 +595,11 @@ def resolve_model_identity(
     scopes = (text_cfg, config) if text_cfg is not config else (text_cfg,)
     is_causal = _first_non_none(scopes, "is_causal")
     model_type = str(_first_non_none(scopes, "model_type") or "").strip().lower()
+    top_model_type = (
+        str(config.get("model_type") or "").strip().lower()
+        if text_cfg is not config
+        else ""
+    )
     architectures = _resolve_architectures(config, text_cfg)
     hf_repo = _normalize_hf_repo_ref(model_ref)
     repo_canonical = (
@@ -551,6 +621,13 @@ def resolve_model_identity(
         msg = (
             f"Unrecognized or unsupported model_type {model_type!r}; fails closed. "
             f"Supported models: {_supported_repos_summary()}"
+        )
+        raise UnsupportedArchitectureError(msg)
+    if top_model_type and top_model_type not in spec.model_types:
+        msg = (
+            f"Unrecognized or mismatched top-level model_type {top_model_type!r} "
+            f"for canonical model {spec.canonical_id!r}; expected one of "
+            f"{list(spec.model_types)!r}"
         )
         raise UnsupportedArchitectureError(msg)
 

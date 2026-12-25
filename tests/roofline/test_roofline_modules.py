@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import replace as dc_replace
-from typing import TYPE_CHECKING
+from typing import Any
 
 import pytest
 
@@ -28,10 +28,6 @@ from tests.roofline.conftest import (
     load_locked_config,
     modules_by_name,
 )
-
-if TYPE_CHECKING:
-    from vllm_torchtpu.roofline.modules import ModuleCost
-
 from vllm_torchtpu.roofline import (
     CHIPS,
     TOPOLOGIES,
@@ -64,11 +60,27 @@ from vllm_torchtpu.roofline.constants import (
 )
 from vllm_torchtpu.roofline.geometry import _from_hf_config_dry_run
 from vllm_torchtpu.roofline.modules import (
+    ModuleCost,
+    _compute_gdn_cost,
+    _compute_hc_lowrank_cost,
+    _compute_kda_cost,
+    _compute_lm_head_cost,
+    _compute_moe_mlp_costs,
+    _compute_ple_cost,
+    _embed_collectives,
+    _embed_mod_cached,
+    _gdn_cached,
+    _kda_cached,
+    _moe_mlp_cached,
+    _repeat_colls,
+    _StepContext,
+    _tail_non_attn_cached,
     activation_wire_bytes,
     ep_busiest_experts,
     experts_touched,
     kv_bytes_per_token_per_layer,
 )
+from vllm_torchtpu.roofline.occupancy import ExpertActivationModel
 from vllm_torchtpu.roofline.step import combine_modules
 
 DOC_DTYPES = Dtypes(kv=2.0, w_aux=1.0)
@@ -1973,3 +1985,387 @@ def test_mtp_kv_allocated_when_spec_active() -> None:
     )
     expected_ratio = q35_base_tp8 / (q35_base_tp8 + q35_mtp_tp8)
     assert ratio == pytest.approx(expected_ratio, rel=1e-2)
+
+
+def test_sparse_cached_prefill_strict_kv_bounded_by_topk() -> None:
+    """Verify sparse cached prefill strict KV HBM uses min(cached_prefix, topk)."""
+    bundle = load_locked_bundle("glm_5_2_fp8.json")
+    geom = bundle.geometry
+    dtypes = bundle.dtypes
+    chip = CHIPS["tpu7x"]
+    parallel = Parallel(tp=8, ep=8, moe="ep")
+    ctx_tokens = 131072
+    sh_decode = StepShape(batch=1, rows_per_seq=1, context=ctx_tokens)
+    sh_zero = StepShape(batch=0, rows_per_seq=0, context=0, prefill_tokens=0)
+
+    mod_dec = modules_by_name(geom, parallel, sh_decode, dtypes, chip=chip)["dsa"]
+    mod_zero = modules_by_name(geom, parallel, sh_zero, dtypes, chip=chip)["dsa"]
+    dec_kv_strict = mod_dec.strict_hbm_bytes - mod_zero.strict_hbm_bytes
+
+    n_idx = geom.indexer_types.count("full")
+    b_latent_min = float(geom.kv_lora_rank + geom.qk_rope_head_dim) * dtypes.kv
+    b_idx_min = float(geom.index_head_dim) * dtypes.kv
+    max_prefill_to_decode_ratio = 1.01
+    topk = geom.index_topk
+    cases = (
+        (topk // 2, 1),
+        (topk // 2, 64),
+        (topk, 1),
+        (topk + 1, 1),
+        (2 * topk, 128),
+        (ctx_tokens, 1),
+        (ctx_tokens, 128),
+    )
+
+    for case_ctx, chunk in cases:
+        sh_cached_pre = StepShape(
+            batch=0,
+            rows_per_seq=0,
+            context=0,
+            prefill_tokens=case_ctx,
+            prefix_hit_rate=1.0 - float(chunk) / float(case_ctx),
+        )
+        mod_pre = modules_by_name(geom, parallel, sh_cached_pre, dtypes, chip=chip)[
+            "dsa"
+        ]
+        pre_kv_strict = mod_pre.strict_hbm_bytes - mod_zero.strict_hbm_bytes
+        cached_prefix = case_ctx - chunk
+        # First query of the chunk sees at most min(cached_prefix, index_topk) prior
+        # latent tokens (before adding its own chunk tokens).
+        expected_latent = (
+            float(geom.num_layers)
+            * float(min(cached_prefix, topk) + chunk)
+            * b_latent_min
+        )
+        expected_idx = (
+            float(n_idx) * float(cached_prefix + chunk) * b_idx_min
+            if case_ctx > topk
+            else 0.0
+        )
+        assert pre_kv_strict == pytest.approx(expected_latent + expected_idx, rel=1e-12)
+        if case_ctx == ctx_tokens and chunk == 1:
+            assert pre_kv_strict <= dec_kv_strict * max_prefill_to_decode_ratio
+
+
+def test_dcp_cached_prefill_merge_emits_q_ag() -> None:
+    """Verify DCP cached-prefill output merge emits dcp_q_ag alongside lse and out."""
+    chip = CHIPS["tpu7x"]
+    parallel = Parallel(tp=8, ep=8, kv_split=4, kv_merge="ag_rs", moe="ep")
+    ctx_tokens = 131072
+    uncached_tokens = 128
+    shape = StepShape(
+        batch=0,
+        rows_per_seq=0,
+        context=0,
+        prefill_tokens=ctx_tokens,
+        prefix_hit_rate=1.0 - float(uncached_tokens) / float(ctx_tokens),
+    )
+    for fname in ("qwen3_5_397b_fp8.json", "glm_5_2_fp8.json"):
+        bundle = load_locked_bundle(fname)
+        counts: dict[str, int] = {}
+        for mod in pass_costs(
+            bundle.geometry, parallel, shape, bundle.dtypes, chip=chip
+        ):
+            for coll, cnt in mod.unique_collectives or ():
+                counts[coll.name] = counts.get(coll.name, 0) + cnt
+        assert counts.get("dcp_out_rs", 0) > 0
+        assert counts.get("dcp_q_ag", 0) == counts["dcp_out_rs"]
+        assert counts.get("dcp_lse_ag", 0) == counts["dcp_out_rs"]
+
+
+def test_dsa_indexshare_prefix_collectives_split_indexer_layers() -> None:
+    """Verify GLM-5.2 IndexShare prices indexer prefix collectives on 21 layers only."""
+    bundle = load_locked_bundle("glm_5_2_fp8.json")
+    chip = CHIPS["tpu7x"]
+    parallel = Parallel(tp=8, ep=8, pcp=2, moe="ep")
+    shape = StepShape(
+        batch=0,
+        rows_per_seq=0,
+        context=0,
+        prefill_tokens=4096,
+        prefix_hit_rate=0.5,
+    )
+    dsa = modules_by_name(bundle.geometry, parallel, shape, bundle.dtypes, chip=chip)[
+        "dsa"
+    ]
+    pcp_payload = sum(
+        coll.payload * cnt
+        for coll, cnt in (dsa.unique_collectives or ())
+        if coll.name == "pcp_kv_ag"
+    )
+    pcp_calls = sum(
+        cnt for coll, cnt in (dsa.unique_collectives or ()) if coll.name == "pcp_kv_ag"
+    )
+    n_dsa = bundle.geometry.num_layers
+    n_idx = bundle.geometry.indexer_types.count("full")
+    b_latent = (
+        float(bundle.geometry.kv_lora_rank + bundle.geometry.qk_rope_head_dim)
+        * bundle.dtypes.kv
+    )
+    b_idx = float(bundle.geometry.index_head_dim) * bundle.dtypes.kv
+    expected_payload = float(4096) * (n_dsa * b_latent + n_idx * b_idx)
+    assert pcp_calls == n_dsa
+    assert pcp_payload == pytest.approx(expected_payload, rel=1e-9)
+
+
+def test_pass_costs_default_mxu_tile_preserves_strict_le_nominal() -> None:
+    """Verify pass_costs default mxu_m_tile=1 keeps strict FLOPs <= nominal FLOPs."""
+    b, chip = load_locked_bundle("qwen3_5_397b_fp8.json"), CHIPS["tpu7x"]
+    g, par = b.geometry, Parallel(tp=8, ep=8, moe="ep")
+    sh = StepShape(batch=1, rows_per_seq=1, context=8192)
+    mods = pass_costs(g, par, sh, b.dtypes, chip=chip)
+    bf16_dt = dc_replace(b.dtypes, w_expert=BF16_BYTES, w_expert_dtype="bf16")
+    bf16_mods = pass_costs(g, par, sh, bf16_dt, chip=chip)
+    for dt, ms in ((b.dtypes, mods), (bf16_dt, bf16_mods)):
+        assert ms == pass_costs(
+            g, par, sh, dt, chip=chip, mxu_lhs_rows_bf16=1, mxu_lhs_rows_fp8=1
+        )
+    lhs = chip.mxu_lhs_rows_bf16
+    chip_mods = pass_costs(g, par, sh, bf16_dt, chip=chip, mxu_lhs_rows_bf16=lhs)
+    fp8_moe = next(m for m in mods if m.name == "moe")
+    bf16_moe = next(m for m in bf16_mods if m.name == "moe")
+    bf16_chip_moe = next(m for m in chip_mods if m.name == "moe")
+    assert fp8_moe.strict_fp8_flops <= fp8_moe.fp8_flops
+    assert bf16_moe.strict_bf16_flops < bf16_chip_moe.strict_bf16_flops
+    assert bf16_moe.strict_bf16_flops <= bf16_moe.bf16_flops
+    floor = combine_modules(mods, chip, parallel=par)
+    assert floor.matmul_bound_s <= floor.matmul_s
+
+
+def test_indexer_score_flops_dcp_and_continuous_strict_heads() -> None:
+    """Verify DSA indexer score FLOPs scale by 1/kv_split and continuous h/tp."""
+    b, chip = load_locked_bundle("glm_5_2_fp8.json"), CHIPS["tpu7x"]
+    dt = dc_replace(b.dtypes, kv=BF16_BYTES, kv_dtype="bf16")
+    sh_dec = StepShape(batch=4, rows_per_seq=1, context=32768)
+    sh_zero = StepShape(batch=4, rows_per_seq=1, context=1)
+
+    def _dsa_delta(geom: ModelGeometry, par: Parallel) -> tuple[float, float]:
+        """Return context-delta nominal and strict DSA FP8 FLOPs."""
+        hi = modules_by_name(geom, par, sh_dec, dt, chip=chip)["dsa"]
+        lo = modules_by_name(geom, par, sh_zero, dt, chip=chip)["dsa"]
+        return hi.fp8_flops - lo.fp8_flops, hi.strict_fp8_flops - lo.strict_fp8_flops
+
+    e1, s1 = _dsa_delta(b.geometry, Parallel(tp=8, ep=8, moe="ep"))
+    e8, s8 = _dsa_delta(b.geometry, Parallel(tp=8, ep=8, kv_split=8, moe="ep"))
+    dcp, small_geom = 8.0, dc_replace(b.geometry, index_n_heads=4)
+    t1, _ = _dsa_delta(small_geom, Parallel(tp=1, ep=1, moe="tp_slice"))
+    _, st8 = _dsa_delta(small_geom, Parallel(tp=8, ep=1, moe="tp_slice"))
+    for got, ref in ((e8, e1), (s8, s1), (st8, t1)):
+        assert got == pytest.approx(ref / dcp, rel=1e-6)
+
+
+def test_parallel_rejects_invalid_enum_strings() -> None:
+    """Verify Parallel.__post_init__ fails closed on invalid string enum values."""
+    bad_moe: Any = "ep_all2all"
+    with pytest.raises(ValueError, match="moe"):
+        Parallel(tp=8, ep=8, moe=bad_moe)
+    bad_residual: Any = "seq_parallel"
+    with pytest.raises(ValueError, match="residual"):
+        Parallel(tp=8, residual=bad_residual)
+    bad_dispatch: Any = "push_only"
+    with pytest.raises(ValueError, match="moe_dispatch"):
+        Parallel(tp=8, moe_dispatch=bad_dispatch)
+    bad_merge: Any = "allgather"
+    with pytest.raises(ValueError, match="kv_merge"):
+        Parallel(tp=8, kv_merge=bad_merge)
+
+
+def test_kda_pass_costs_cached_prefix_matches_direct() -> None:
+    """Verify pass_costs exercises _kda_cached at cached_prefix == 1 vs 0."""
+    chip = CHIPS["tpu7x"]
+    qwen = load_locked_bundle("qwen3_5_397b_fp8.json")
+    kda_geom = dc_replace(
+        qwen.geometry,
+        num_layers=4,
+        layer_types=("kda", "kda", "full_attention", "kda"),
+    )
+    par = Parallel(tp=4, dp=2, ep=4, pp=2, moe="ep", ranks_per_chip=chip.cores_per_chip)
+    n_kda = count_layer_types(kda_geom).kda
+    results: list[ModuleCost] = []
+    for prefill, hit_rate, cached, eff, batch, rps in (
+        (2, 0.5, 1, 1, 0, 0),
+        (1, 0.0, 0, 1, 0, 0),
+        (2, 0.0, 0, 2, 0, 0),
+        (4, 0.5, 2, 2, 0, 0),
+        (2, 0.5, 1, 1, 1, 1),
+    ):
+        shape = StepShape(
+            batch=batch,
+            rows_per_seq=rps,
+            context=prefill,
+            prefill_tokens=prefill,
+            prefix_hit_rate=hit_rate,
+        )
+        got = {
+            mod.name: mod
+            for mod in pass_costs(kda_geom, par, shape, qwen.dtypes, chip=chip)
+        }["kda"]
+        ctx = _StepContext(
+            rows=float(batch * rps + eff),
+            decode_rows=batch * rps,
+            eff_prefill=eff,
+            cached_prefix=cached,
+            pp_scale=0.5,
+            context=prefill,
+            batch=batch,
+            rows_per_seq=rps,
+            state_writes=1,
+            chip=chip,
+        )
+        assert got == _compute_kda_cost(kda_geom, par, qwen.dtypes, ctx, n_kda=n_kda)
+        results.append(got)
+    assert results[0].hbm_bytes > results[1].hbm_bytes
+    assert results[0].hbm_bytes > results[2].hbm_bytes
+    assert results[3].hbm_bytes == results[0].hbm_bytes
+
+
+def test_component_caches_match_direct_compute() -> None:
+    """Verify all 5 component caches equal direct uncached compute with full ctx."""
+    chip = CHIPS["tpu7x"]
+    fp8_ratio = chip.fp8_flops / chip.bf16_flops
+    activation_model = ExpertActivationModel()
+    qwen = load_locked_bundle("qwen3_5_397b_fp8.json")
+    glm = load_locked_bundle("glm_5_2_fp8.json")
+    kda_geom = dc_replace(
+        qwen.geometry,
+        num_layers=4,
+        layer_types=("kda", "kda", "full_attention", "kda"),
+        ple_dim=256,
+        ple_layer_ids=(0, 2),
+        hc_mult=4,
+        hc_lowrank=128,
+    )
+    eff_parallel = Parallel(
+        tp=4,
+        dp=2,
+        ep=4,
+        pp=2,
+        moe="ep",
+        ranks_per_chip=chip.cores_per_chip,
+    )
+    sp_parallel = dc_replace(eff_parallel, residual="sp")
+    pp_scale = 0.5
+    batch = 4
+    rows_per_seq = 2
+    decode_rows = batch * rows_per_seq
+    eff_prefill = 128
+    rows = float(decode_rows + eff_prefill)
+    state_writes = 1
+    full_ctx = _StepContext(
+        rows=rows,
+        decode_rows=decode_rows,
+        eff_prefill=eff_prefill,
+        cached_prefix=512,
+        pp_scale=pp_scale,
+        context=4096,
+        batch=batch,
+        rows_per_seq=rows_per_seq,
+        state_writes=state_writes,
+        shared_prefix_tokens=256,
+        mxu_m_tile=chip.mxu_m_tile,
+        mxu_lhs_rows_bf16=chip.mxu_lhs_rows_bf16,
+        mxu_lhs_rows_fp8=chip.mxu_lhs_rows_fp8,
+        fp8_to_bf16_ratio=fp8_ratio,
+        activation_model=activation_model,
+        unpadded_linear=False,
+        chip=chip,
+    )
+    zero_prefix_ctx = dc_replace(full_ctx, cached_prefix=0)
+
+    # 1. _embed_mod_cached (both replicated and SP residuals)
+    for par in (eff_parallel, sp_parallel):
+        emb_colls, emb_ucolls = _repeat_colls(
+            _embed_collectives(rows, qwen.geometry.hidden, par), 1
+        )
+        direct_embed = ModuleCost(
+            name="embed",
+            hbm_bytes=0.0,
+            fp8_flops=0.0,
+            bf16_flops=0.0,
+            collectives=emb_colls,
+            unique_collectives=emb_ucolls,
+            vector_flops=0.0,
+            strict_vector_flops=0.0,
+        )
+        assert _embed_mod_cached(rows, qwen.geometry.hidden, par) == direct_embed
+
+    # 2. _moe_mlp_cached (exercises both dense MLP and routed MoE)
+    moe_key = (
+        pp_scale,
+        rows,
+        decode_rows,
+        eff_prefill,
+        rows_per_seq,
+        chip.mxu_m_tile,
+        chip.mxu_lhs_rows_bf16,
+        chip.mxu_lhs_rows_fp8,
+        fp8_ratio,
+        activation_model,
+        False,
+        chip,
+    )
+    cached_moe = _moe_mlp_cached(glm.geometry, eff_parallel, glm.dtypes, moe_key)
+    direct_moe = tuple(
+        _compute_moe_mlp_costs(glm.geometry, eff_parallel, glm.dtypes, full_ctx)
+    )
+    assert [mod.name for mod in cached_moe] == ["mlp", "moe"]
+    assert cached_moe == direct_moe
+
+    # 3. _gdn_cached (cached_prefix > 1 vs cached_prefix == 0)
+    n_gdn = count_layer_types(qwen.geometry).gdn
+    for ctx in (full_ctx, zero_prefix_ctx):
+        gdn_key = (
+            pp_scale,
+            rows,
+            eff_prefill,
+            ctx.cached_prefix > 0,
+            batch,
+            rows_per_seq,
+            state_writes,
+            chip,
+        )
+        assert _gdn_cached(
+            qwen.geometry, eff_parallel, qwen.dtypes, gdn_key, n_gdn
+        ) == _compute_gdn_cost(
+            qwen.geometry, eff_parallel, qwen.dtypes, ctx, n_gdn=n_gdn
+        )
+    assert (
+        _compute_gdn_cost(
+            qwen.geometry, eff_parallel, qwen.dtypes, full_ctx, n_gdn=n_gdn
+        ).hbm_bytes
+        > _compute_gdn_cost(
+            qwen.geometry, eff_parallel, qwen.dtypes, zero_prefix_ctx, n_gdn=n_gdn
+        ).hbm_bytes
+    )
+
+    # 4. _kda_cached (cached_prefix > 1 vs cached_prefix == 0)
+    n_kda = count_layer_types(kda_geom).kda
+    for ctx in (full_ctx, zero_prefix_ctx):
+        kda_key = (
+            pp_scale,
+            rows,
+            eff_prefill,
+            ctx.cached_prefix > 0,
+            batch,
+            rows_per_seq,
+            state_writes,
+            chip,
+        )
+        assert _kda_cached(
+            kda_geom, eff_parallel, qwen.dtypes, kda_key, n_kda
+        ) == _compute_kda_cost(kda_geom, eff_parallel, qwen.dtypes, ctx, n_kda=n_kda)
+
+    # 5. _tail_non_attn_cached (exercises PLE, HC low-rank, and LM head + PP)
+    direct_tail = tuple(
+        mod
+        for mod in (
+            _compute_ple_cost(kda_geom, eff_parallel, qwen.dtypes, full_ctx),
+            _compute_hc_lowrank_cost(kda_geom, eff_parallel, qwen.dtypes, full_ctx),
+            _compute_lm_head_cost(kda_geom, eff_parallel, qwen.dtypes, full_ctx),
+        )
+        if mod is not None
+    )
+    tail_key = (pp_scale, rows, decode_rows, batch, chip)
+    cached_tail = _tail_non_attn_cached(kda_geom, eff_parallel, qwen.dtypes, tail_key)
+    assert [mod.name for mod in cached_tail] == ["ple", "hc_proj", "lm_head"]
+    assert cached_tail == direct_tail
