@@ -20,9 +20,10 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from sampling_test_utils import _sampling_step
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
-from vllm_torchtpu.runner import model_adapters, tpu_runner
+from vllm_torchtpu.runner import chunk_sampling, model_adapters, tpu_runner
 from vllm_torchtpu.runner.model_adapters import (
     NO_HOOKS,
     ModelHooks,
@@ -243,8 +244,13 @@ def test_try_forward_runs_first_and_can_take_the_forward():
 def test_sample_verify_chunk_can_own_the_chunk():
     owned = torch.zeros(2, 3)
     runner = NS(model_hooks=_Recorder(owned=owned))
-    out = TPUModelRunner._sample_spec_verify_chunk(
-        runner, torch.zeros(4, 8), NS(), None, NS(), 0, 2, False, None
+    out = chunk_sampling.sample_spec_verify_chunk(
+        runner,
+        _sampling_step(all_greedy=False, scheduler_output=NS()),
+        torch.zeros(4, 8),
+        NS(),
+        0,
+        2,
     )
     assert out is owned
     assert runner.model_hooks.calls == [("sample_verify_chunk", 0)]
@@ -756,18 +762,18 @@ def _sv_q(seed=0):
 
 def _sv_verify(runner, logits, *, grammar_output=None, all_greedy=False, seed=0):
     with torch.compiler.set_stance("force_eager"):
-        return TPUModelRunner._sample_spec_verify_chunk(
+        return chunk_sampling.sample_spec_verify_chunk(
             runner,
+            _sampling_step(
+                all_greedy=all_greedy,
+                sampling_generator=torch.Generator().manual_seed(seed),
+                grammar_output=grammar_output,
+                min_toks=_SV_MIN_TOKS,
+            ),
             logits,
             _sv_md(),
-            grammar_output,
-            NS(scheduled_spec_decode_tokens={}),
             0,
             2,
-            all_greedy,
-            torch.Generator().manual_seed(seed),
-            False,
-            _SV_MIN_TOKS,
         )
 
 

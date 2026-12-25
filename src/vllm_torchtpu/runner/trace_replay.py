@@ -20,8 +20,9 @@ by masking every other entry of the request's logits row (a
 ``chunk_processors.PlainChunkProcessor``). The trace token is forced whatever
 an earlier mask left in its logit, as vLLM's Model Runner V2 overwrites the
 sampled token (``vllm/v1/worker/gpu/sample/trace_replay.py``). Logprobs still
-come from the unmasked logits, which ``_sample_plain_chunk`` takes before its
-processors, so each step returns the raw logprob of the forced token.
+come from the unmasked logits, which ``chunk_sampling.sample_plain_chunk``
+takes before its processors, so each step returns the raw logprob of the
+forced token.
 
 The replay position is host state: a request samples output token
 ``num_computed_tokens + num_scheduled_tokens - num_prompt_tokens`` in a step.

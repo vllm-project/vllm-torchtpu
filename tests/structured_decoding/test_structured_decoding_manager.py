@@ -293,6 +293,29 @@ class TestPrepareStructuredDecodingInput:
         assert bitmask[1].tolist() == [0, 0]
         assert bitmask[2].tolist() == row(20)
 
+    def test_draft_free_chunk_walks_row_strides(self):
+        # md is None for this chunk (its requests carry no drafts), but a
+        # structured request in another chunk owns 1 + 2 rows; the cursor
+        # must stride over them to find this chunk's bonus row.
+        manager = make_manager(
+            num_spec_tokens=2, req_id_to_index={"req0": 0, "req1": 1}
+        )
+        grammar_output = make_grammar_output(
+            ["req0", "req1"],
+            # req0 (other chunk): drafts 10, 11, bonus 12;
+            # req1: bonus 20 + 2 unused tail rows.
+            [row(10), row(11), row(12), row(20), row(99), row(99)],
+        )
+        logits = torch.zeros(2, VOCAB_SIZE)
+
+        require_bonus, bonus_bitmask, _ = manager.prepare_structured_decoding_input(
+            logits, grammar_output, 1, 2
+        )
+
+        # req1 is local row 0 of this chunk.
+        assert require_bonus[:, 0].tolist() == [True, False]
+        assert bonus_bitmask[0].tolist() == row(20)
+
 
 class TestStructuredDecode:
     @pytest.mark.parametrize("vocab_size", [64, 50])
@@ -572,34 +595,6 @@ class TestPrepareSpecStructuredDecodingInput:
         assert require_bonus[:, 0].tolist() == [False, True]
         assert bonus_bitmask[1].tolist() == row(32)
 
-    def test_draft_free_chunk_walks_row_strides(self):
-        # md is None for this chunk (its requests carry no drafts), but a
-        # structured request in another chunk owns 1 + 2 rows; the cursor
-        # must stride over them to find this chunk's bonus row.
-        manager = make_manager(
-            num_spec_tokens=2, req_id_to_index={"req0": 0, "req1": 1}
-        )
-        grammar_output = make_grammar_output(
-            ["req0", "req1"],
-            # req0 (other chunk): drafts 10, 11, bonus 12;
-            # req1: bonus 20 + 2 unused tail rows.
-            [row(10), row(11), row(12), row(20), row(99), row(99)],
-        )
-        scheduled = {"req0": [5, 6]}
-        logits = torch.zeros(2, VOCAB_SIZE)
-
-        (require_target, target_bitmask, require_bonus, bonus_bitmask, _) = (
-            manager.prepare_spec_structured_decoding_input(
-                None, logits, grammar_output, scheduled, None, 1, 2
-            )
-        )
-
-        assert require_target is None
-        assert target_bitmask is None
-        # req1 is local row 0 of this chunk.
-        assert require_bonus[:, 0].tolist() == [True, False]
-        assert bonus_bitmask[0].tolist() == row(20)
-
     def test_finished_request_keeps_row_alignment(self):
         # A request already removed from the batch still owns its
         # 1 + num_spec_tokens rows; later requests must not shift up.
@@ -747,19 +742,3 @@ class TestMaskLogitsWithTrace:
             in name
             for name in events
         ), f"SD:MaskSpecLogits not found in {events}"
-
-        # 3. TraceAnnotation verification when target_logits is None (non-draft chunk).
-        # The scheduler still sends the request's full 1 + K row block.
-        grammar_output_none = make_grammar_output(
-            ["req0"], [[ALLOW_ALL, BLOCK_ALL], [ALLOW_ALL, ALLOW_ALL]]
-        )
-        with capture_trace() as prof_none:
-            manager.mask_spec_logits(
-                None, bonus_logits, grammar_output_none, {}, None, 0, 1
-            )
-        events_none = [evt.name for evt in prof_none.events()]
-        assert any(
-            "SD:PrepareSpecInput#num_reqs=1,num_target_rows=0,num_bonus_rows=1,cur_start_idx=0,cur_end_idx=1#"
-            in name
-            for name in events_none
-        ), f"SD:PrepareSpecInput (target=None) not found in {events_none}"

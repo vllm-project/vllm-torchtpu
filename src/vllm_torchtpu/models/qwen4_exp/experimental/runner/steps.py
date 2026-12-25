@@ -721,11 +721,11 @@ class RunnerSteps(ModelHooks):
         cur_end_idx: int,
         sampling_generator: torch.Generator | None,
     ) -> torch.Tensor:
-        """`_sample_spec_verify_chunk`'s non-greedy branch as one program
-        (`verify._verify_fused_impl`). The three uniform draws stay eager, with
-        the shapes, dtype and order of the separate path, so the random stream
-        and the selected tokens are the same (one flat draw split in the
-        program with VLLM_TPU_VERIFY_ONE_DRAW). With
+        """`chunk_sampling.sample_spec_verify_chunk`'s non-greedy branch as
+        one program (`verify._verify_fused_impl`). The three uniform draws
+        stay eager, with the shapes, dtype and order of the separate path, so
+        the random stream and the selected tokens are the same (one flat draw
+        split in the program with VLLM_TPU_VERIFY_ONE_DRAW). With
         VLLM_TPU_VERIFY_FUSED_READ_OFFSETS the program also returns the
         per-row read offsets, scattered here instead of by
         `_update_mamba_slot_read_offsets`."""
@@ -1014,10 +1014,10 @@ class RunnerSteps(ModelHooks):
         hidden_rows: tuple[torch.Tensor, torch.Tensor] | None = None,
         seed_args: tuple | None = None,
     ) -> torch.Tensor | tuple:
-        """`_sample_spec_verify_chunk` for a non-greedy step from this rank's
-        logits shard: the same distributions, drawn over per-shard top-64
-        candidates (kernels/candidate_sampling.py); the draws differ from the
-        gathered-logits path. With `read_offsets` (see
+        """`chunk_sampling.sample_spec_verify_chunk` for a non-greedy step
+        from this rank's logits shard: the same distributions, drawn over
+        per-shard top-64 candidates (kernels/candidate_sampling.py); the draws
+        differ from the gathered-logits path. With `read_offsets` (see
         `_candidate_read_offsets`) the program also scatters the chunk's
         mamba read offsets and returns them after the tokens; with
         `hidden_rows` = (hidden states, logits indices) in place of
@@ -1237,8 +1237,8 @@ class RunnerSteps(ModelHooks):
         cur_end_idx: int,
         sampling_generator: torch.Generator | None,
     ) -> torch.Tensor:
-        """`_sample_spec_verify_chunk` for a chunk whose logits stayed
-        vocab-shard local (`_logits_at_dp_vocab_rows`)."""
+        """`chunk_sampling.sample_spec_verify_chunk` for a chunk whose logits
+        stayed vocab-shard local (`_logits_at_dp_vocab_rows`)."""
         read_offsets = self._candidate_read_offsets()
         hidden_rows = (
             None if logits.local is not None else (logits.hidden, logits.indices)

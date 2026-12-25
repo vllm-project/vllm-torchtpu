@@ -116,8 +116,6 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
     )
     runner._stage_timing.take_samples.return_value = ([], [])
     for name in (
-        "_sample_chunk_logits",
-        "_sample_plain_chunk",
         "_plain_chunk_processors",
         "gather_logprobs_for_token_ids",
         "gather_logprobs_with_token_ids",
@@ -167,7 +165,6 @@ def plain_step_runner(logits: torch.Tensor) -> SimpleNamespace:
     batch.repetition_penalties_cpu = np.ones(1, dtype=np.float32)
     batch.req_output_token_ids = [request.output_token_ids]
     for name in (
-        "_mask_min_tokens",
         "_min_tokens_batch_state",
         "_settle_draft_placeholders_for_min_tokens",
         "_settle_prev_async_results",
@@ -376,8 +373,6 @@ def step_runner(
     for name in (
         "_any_decode",
         "_readmit_trimmed_drafts",
-        "_sample_chunk_logits",
-        "_sample_plain_chunk",
         "_plain_chunk_processors",
         "gather_logprobs_for_token_ids",
         "gather_logprobs_with_token_ids",

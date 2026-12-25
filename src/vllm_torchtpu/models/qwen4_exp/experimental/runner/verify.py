@@ -71,9 +71,10 @@ def _verify_fused_impl(
     """Non-greedy spec verify of one chunk as one program
     (VLLM_TPU_VERIFY_FUSED): the bonus/target logit gathers, the bonus-token
     sample, the per-position sampling-parameter gathers and the rejection
-    sampler, op for op the same as `_sample_spec_verify_chunk`'s separate
-    programs. The uniforms come from the caller's eager draws, in the same
-    order and shapes, so the random stream is unchanged."""
+    sampler, op for op the same as
+    `chunk_sampling.sample_spec_verify_chunk`'s separate programs. The
+    uniforms come from the caller's eager draws, in the same order and shapes,
+    so the random stream is unchanged."""
     bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
     target_logits = torch.index_select(logits, 0, target_logits_indices)
     bonus_token_ids = sample_from_logits(
