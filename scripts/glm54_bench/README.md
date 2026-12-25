@@ -55,11 +55,18 @@ all hosts if needed and repeat the capacity check. Leave block counts on auto.
   Physical layers 26/14/14/24 occupy 26/28/28/24 slots. Stage 1 sends
   the last first-visit Top-K table (anchor 38 in the synthetic model).
   Stage 2 reuses it in slots 40, 41, 68 and 69. The second visit shares
-  weights and has its own window KV. There is no draft model.
+  weights and has its own window KV. There is no draft model. On single-request
+  1,024-token prefill chunks with DCP=1 and SWA-128, the guarded compact
+  window path (`kernels/mla/sparse/window_compact.py`) activates automatically
+  and falls back to the general gather path for mixed or decode steps.
 - Decode uses interleave 4, asynchronous scheduling and five MTP drafts.
   The checkpoint needs an MTP layer. A full step has up to 48 verification
   rows per engine. Check the sampled scheduler log and per-engine counters
-  for occupancy, draft acceptance, preemption and actual output.
+  for occupancy, draft acceptance, preemption and actual output. Non-dummy
+  multihost runs automatically pass `--safetensors-load-strategy=prefetch`.
+  Optional decode flags verified with MTP5 are `TPU_DP_VOCAB_PARALLEL=1`,
+  `TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY=1`, `TPU_GREEDY_TOP_TOKENS=1`, and
+  `VLLM_TPU_FUSED_DRAFT_LOOP=1` (all default off).
 
 ### Run clients on host 0
 
@@ -110,7 +117,13 @@ separate device validation.
 
 Use an isolated network and synchronized host clocks. On **every host**, run
 the multihost launch above with `--result-dir "$RESULT_DIR"`. Choose an
-absolute local scratch directory with enough space for the captures.
+absolute fast local scratch directory (local disk or tmpfs, not a remote FUSE
+mount) with enough space for the captures: on decode, `RecordingScheduler`
+appends per-step JSONL to `$RESULT_DIR/host-$HOST_RANK/steps-$DP.jsonl` on the
+scheduling thread, and writing directly to a high-latency FUSE mount can
+introduce multi-second tail stalls. Also keep `TMPDIR` off small tmpfs volumes
+during profiler gzip export, and place `VLLM_CACHE_ROOT` on fast local storage
+(for example `/dev/shm` or local SSD) when using parallel precompile on decode.
 The command creates a new `host-$HOST_RANK` under it, enables development RPCs
 and binds HTTP to host 0's loopback interface. DP continues to use
 `LEADER_ADDR`. The optional prefill-only `--retain-full-kv` retains all Loop 1
@@ -187,6 +200,35 @@ substitutions on each worker. A padded 48-token trace can also contain
 eight four-draft requests. The host observations do not copy TPU tensors.
 `sampling-*-rank*.json` records worker sampling settings at device init
 and the resolved model owners when arming each profile capture.
+
+### Reference readback
+
+Multi-host measurements with an FP8 78-layer GLM-5.4 checkpoint on TPU v7x
+(PP4 prefill with `torch-tpu==0.3.0`, `--retain-full-kv`, MTP off; decode with
+`torch-tpu==0.2.0`, `TPU_DP_VOCAB_PARALLEL=1`,
+`TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY=1`, `TPU_GREEDY_TOP_TOKENS=1`,
+`VLLM_TPU_FUSED_DRAFT_LOOP=1`) provide a unit and sanity check. These are
+single-run baselines without an all-optimizations-off E2E A/B; they do not
+define pass/fail thresholds.
+
+| Case | Topology | Metric (3-trial median) | Observed | Notes |
+| --- | --- | --- | ---: | --- |
+| Prefill C16 | 8 chips, PP4×DP4 | New prompt tok/s/chip (client wall) | 1,789.90 | TTFT p50 7.905 s; 1M cold+extend retrieval pass; replay +0.22%; PP2 local period ~230 ms |
+| Prefill C32 | 8 chips, PP4×DP4 | New prompt tok/s/chip (client wall) | 1,936.64 | TTFT p50 13.739 s; replay +0.15%; PP0–3 drained HBM 85.29 / 61.34 / 61.12 / 84.35 GiB |
+| Decode 90K C128 | 16 chips, TP2/DCP2×DP16 EP32 MTP5 | Steady emitted / fixed 3.3 / client (tok/s/chip) | 62.55 / 45.38 / 37.41 | 70.98% est. draft acceptance (4.549 tok/verify); 0 preemptions; device period ~134.8 ms; 79.17 GiB/rank drained HBM |
+
+Known follow-up bottlenecks observed in these captures:
+
+- **Decode device step (~134.8 ms)**: four full unified KV cache copies per
+  step (~60 ms total, overlapping in part with async ops) traced to
+  `scatter_unified_sparsecore_cache` outputs on colliding prefix/window HMA
+  slots; see follow-up work on physical cache slot isolation.
+- **Decode host step variance**: step times drifted upward across trials with
+  multi-second gaps when `$RESULT_DIR` pointed at remote FUSE storage; keep
+  `--result-dir` on local scratch.
+- **Prefill PP4 stage gap**: PP2 spends ~148–149 ms across its two visits with
+  a ~77–78 ms inter-visit gap inside the ~230 ms cycle, and PP0 sits near the
+  90% HBM budget.
 
 ## Single-host diagnostic on 4 chips
 
