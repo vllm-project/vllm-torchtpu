@@ -66,6 +66,9 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
     resolve_onehot_permute_threshold,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import (
+    sequence_parallel,
+)
 from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels.tp_decode_moe import (
     can_use_tp_decode_moe,
     can_use_tp_decode_moe_all_reduce,
@@ -475,8 +478,10 @@ def _layer_body(
     tile: int,
     scale: float,
     hot_experts: int = 0,
+    reduce: bool = True,
 ):
-    """One rank's MoE layer output summed over mesh `axis`, inside shard_map.
+    """One rank's MoE layer output summed over mesh `axis`, inside shard_map;
+    with `reduce` False, this rank's partial (`sequence_parallel` sums it).
 
     `routed` is the EP path's routed partial, read only for row counts the
     copy does not take; with `hot_experts`, it leaves out the pairs of the
@@ -496,7 +501,7 @@ def _layer_body(
     decode = (hidden_states, w1_decode, w2_decode, topk_weights, topk_ids)
     width = all_reduce.padded_width(hidden, n)
     shared_up_t = shared_up.T
-    fused = all_reduce.takes_kernel(rows, max_rows, tile)
+    fused = reduce and all_reduce.takes_kernel(rows, max_rows, tile)
     fused = fused and can_use_tp_decode_moe_all_reduce(
         *decode, shared_up_t, shared_down, n_ranks=n, width=width, scale=scale
     )
@@ -528,6 +533,8 @@ def _layer_body(
         )
     else:
         shared = shared_expert(hidden_states, shared_up_t, shared_down)
+    if not reduce:
+        return combine(shared, routed, scale)
     return all_reduce.reduce_rows(
         combine(shared, routed, scale),
         rank,
@@ -540,9 +547,15 @@ def _layer_body(
 
 
 def _layer_op(
-    mesh, n: int, max_rows: int, tile: int, scale: float, hot_experts: int = 0
+    mesh,
+    n: int,
+    max_rows: int,
+    tile: int,
+    scale: float,
+    hot_experts: int = 0,
+    reduce: bool = True,
 ):
-    key = ("layer", mesh, n, max_rows, tile, scale, hot_experts)
+    key = ("layer", mesh, n, max_rows, tile, scale, hot_experts, reduce)
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -557,6 +570,7 @@ def _layer_op(
             tile=tile,
             scale=scale,
             hot_experts=hot_experts,
+            reduce=reduce,
         ),
         mesh=mesh,
         in_specs=specs,
@@ -613,11 +627,14 @@ class LayerForward:
     applied to the routed output): routing, the EP path's routed partial for
     steps the copy does not take, then `_layer_body`, which computes the
     shared expert's TP partial from its weights. Every bucket calls the same
-    two ops with the same operands.
+    two ops with the same operands; a bucket whose residual stream is split
+    (`sequence_parallel.shards_rows`) takes `partial_op`, the layer op that
+    leaves the TP sum to the next layer's reduce-scatter.
     """
 
     def __init__(self, layer_op, ep_op, rank: torch.Tensor) -> None:
         self.layer_op = layer_op
+        self.partial_op = None
         self.ep_op = ep_op
         self.rank = rank
 
@@ -642,7 +659,10 @@ class LayerForward:
             topk_ids,
             layer._experts_start,
         )
-        out = self.layer_op(
+        layer_op = self.layer_op
+        if sequence_parallel.shards_rows(hidden_states.shape[0]):
+            layer_op = self.partial_op
+        out = layer_op(
             hidden_states,
             w1_decode,
             w2_decode,
@@ -733,6 +753,13 @@ def hot_experts_for(layer) -> int:
     return hot
 
 
+def count_moe_layers(model) -> int:
+    """The MoE runners in `model`."""
+    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
+
+    return sum(isinstance(m, VllmMoERunner) for m in model.modules())
+
+
 def arm_layer_all_reduce(model, decode_all_reduce) -> int:
     """Serve every MoE layer with the decode copy through `LayerForward`,
     whose decode steps run the TP all-reduce in the expert kernel; returns
@@ -748,7 +775,7 @@ def arm_layer_all_reduce(model, decode_all_reduce) -> int:
     )
 
     ar = decode_all_reduce
-    armed = 0
+    armed: list[tuple[LayerForward, float, int]] = []
     for runner in model.modules():
         if not isinstance(runner, VllmMoERunner):
             continue
@@ -763,22 +790,22 @@ def arm_layer_all_reduce(model, decode_all_reduce) -> int:
         ep_op = _get_op(
             **getattr(layer, _STATICS_ATTR), decode_in_layer_op=True, hot_experts=hot
         )
-        layer_op = _layer_op(
-            ar.mesh,
-            ar.n,
-            ar.max_rows,
-            ar.tile,
-            float(runner.routed_scaling_factor),
-            hot,
+        scale = float(runner.routed_scaling_factor)
+        layer_op = _layer_op(ar.mesh, ar.n, ar.max_rows, ar.tile, scale, hot)
+        forward = LayerForward(layer_op, ep_op, ar.rank)
+        setattr(runner, RUNNER_FORWARD_ATTR, forward)
+        armed.append((forward, scale, hot))
+    # After every reducing op, so those keep the names they are built with.
+    for forward, scale, hot in armed:
+        forward.partial_op = _layer_op(
+            ar.mesh, ar.n, ar.max_rows, ar.tile, scale, hot, reduce=False
         )
-        setattr(runner, RUNNER_FORWARD_ATTR, LayerForward(layer_op, ep_op, ar.rank))
-        armed += 1
     if armed:
         logger.info(
             "NemotronH decode MoE: %d layers all-reduce in the expert kernel "
             "at %d..%d rows",
-            armed,
+            len(armed),
             ar.tile,
             ar.max_rows,
         )
-    return armed
+    return len(armed)

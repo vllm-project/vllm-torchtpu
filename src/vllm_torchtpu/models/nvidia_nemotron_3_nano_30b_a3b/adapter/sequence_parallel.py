@@ -1,0 +1,337 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""NemotronH's residual stream split by token across the TP ranks on large steps.
+
+Every NemotronH layer is `norm -> mixer`, and the embedding and every mixer
+end in a TP all-reduce of a bf16 [tokens, hidden] partial. On a bucket that
+`dense_sequence_parallel.use_sequence_parallel` admits (>= 128 tokens per
+rank), `forward` instead keeps the residual as this rank's contiguous rows:
+each layer's norm reduce-scatters the previous partial, adds the residual and
+normalizes its own rows, and all-gathers the normed rows for the mixer
+(`_norm_body`, one op per norm). The final norm does the same.
+
+On those buckets the all-reduces that end the embedding and the mixers return
+their partial unreduced (`shards_rows`, asked at trace time with the bucket's
+token count by `DecodeAllReduce.all_reduce` and the MoE layer forward), so the
+reduce-scatter is the only sum. Decode buckets keep the stock forward.
+
+The collectives run on the model all-reduce's mesh (TP = EP): rank i of the
+mesh owns rows [i * T / n, (i + 1) * T / n). Its rows travel between the ops
+as a [T, hidden / n] array, so every shape the traced graph sees is in the
+step's token count.
+
+Armed by `DecodeAllReduce.setup` (`arm`): the deferral lives in the model's
+all-reduce, so the stream is split only where that all-reduce is installed.
+It pays only with both collectives on both SparseCores and the reduce-scatter
+hierarchical (`SPARSE_CORE_FLAGS`), as the base's all-reduce runs: with the
+libtpu defaults (one SparseCore, flat reduce-scatter) the pair costs ~50 us
+more per layer than the all-reduce it replaces, more than the norms save. So
+it arms only under those LIBTPU_INIT_ARGS, and splits only buckets whose
+all-gather clears the SparseCore offload threshold.
+"""
+
+import functools
+from typing import Any, NamedTuple
+
+import jax
+import jax.numpy as jnp
+import torch
+from jax import lax
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
+from torch.tpu import pallas
+from vllm.distributed import get_pp_group
+from vllm.model_executor.layers.layernorm import RMSNorm
+
+from vllm_torchtpu import env_override
+from vllm_torchtpu.distributed import tpu_communicator
+from vllm_torchtpu.layers.adapter import dense_sequence_parallel, ir_ops
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
+
+
+class _Armed(NamedTuple):
+    model_all_reduce: object  # the `DecodeAllReduce` that defers the partials
+    n: int
+    min_tokens: int  # fewest tokens whose all-gather the SparseCores run
+    ops: dict[tuple[float, bool], Any]  # (eps, adds a residual) -> norm op
+
+
+# LIBTPU_INIT_ARGS the split stream needs (module docstring).
+SPARSE_CORE_FLAGS = {
+    "--xla_tpu_use_single_sparse_core_for_reduce_scatter_offload": "false",
+    "--xla_tpu_use_single_sparse_core_for_all_gather_offload": "false",
+    "--xla_tpu_enable_sparse_core_hierarchical_reduce_scatter": "true",
+}
+ALL_GATHER_OFFLOAD_FLAG = "--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes"
+
+_ARMED: _Armed | None = None
+_ORIGINAL_FORWARD = None
+# Ops per (mesh, eps, residual) for the process, so a second load reuses them.
+_OPS: dict[tuple, Any] = {}
+
+
+def _norm_body(x, *rest, axis: str, eps: float):
+    """`RMSNorm(x)` or `RMSNorm(x, residual)` of the TP sum of the partials
+    `x` [T, H], on this rank's rows, inside shard_map: the normed rows of
+    every rank [T, H] and this rank's new residual rows as [T, H / n]. The
+    arithmetic is the `tpu` providers' (`ir_ops`): the residual add rounded to
+    the activation dtype, then the norm in float32."""
+    *residual, weight = rest
+    rows = lax.psum_scatter(x, axis, scatter_dimension=0, tiled=True)
+    if residual:
+        added = rows.astype(jnp.float32) + residual[0].reshape(rows.shape)
+        rows = added.astype(x.dtype)
+    r32 = rows.astype(jnp.float32)
+    variance = jnp.mean(r32 * r32, axis=-1, keepdims=True)
+    normed = r32 * lax.rsqrt(variance + eps) * weight.astype(jnp.float32)
+    gathered = lax.all_gather(normed.astype(x.dtype), axis, axis=0, tiled=True)
+    return gathered, rows.reshape(x.shape[0], -1)
+
+
+def _get_op(mesh, n: int, eps: float, with_residual: bool):
+    key = (mesh, n, eps, with_residual)
+    op = _OPS.get(key)
+    if op is None:
+        op = _OPS[key] = _build_op(mesh, n, eps, with_residual)
+    return op
+
+
+def _build_op(mesh, n: int, eps: float, with_residual: bool):
+    """torch op (partial [T, H], [residual [T, H / n],] weight [H]) ->
+    (normed [T, H], residual [T, H / n])."""
+    axis = mesh.axis_names[0]
+    spec = P(axis)
+    in_specs = (spec, spec, P()) if with_residual else (spec, P())
+    sharded = jax.shard_map(
+        functools.partial(_norm_body, axis=axis, eps=eps),
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=(spec, spec),
+        check_vma=False,
+    )
+
+    # torch_tpu reads the operand types from these annotations.
+    if with_residual:
+
+        def fn(
+            x: jax.Array, residual: jax.Array, weight: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            args = (x, residual, weight)
+            return sharded(
+                *(
+                    jax.device_put(a, NamedSharding(mesh, s))
+                    for a, s in zip(args, in_specs)
+                )
+            )
+
+    else:
+
+        def fn(x: jax.Array, weight: jax.Array) -> tuple[jax.Array, jax.Array]:
+            args = (x, weight)
+            return sharded(
+                *(
+                    jax.device_put(a, NamedSharding(mesh, s))
+                    for a, s in zip(args, in_specs)
+                )
+            )
+
+    op = pallas.jax_op(
+        f"pallas::nemotron_h_split_residual_norm_{len(_OPS)}",
+        fn,
+        mesh=mesh,
+        input_partition_specs=in_specs,
+        output_partition_specs=(spec, spec),
+    )
+    # vLLM traces with a dynamic token dimension.
+    op.register_fake(
+        lambda x, *args: (
+            torch.empty_like(x),
+            x.new_empty((x.shape[0], x.shape[1] // n)),
+        )
+    )
+    return op
+
+
+def _norms(model) -> list[RMSNorm]:
+    layers = model.layers[model.start_layer : model.end_layer]
+    return [layer.norm for layer in layers] + [model.norm_f]
+
+
+def _refusal(vllm_config, moe_layers_partial: bool) -> str | None:
+    """Why the split stream cannot serve this deployment, or None."""
+    if not moe_layers_partial:
+        return "an MoE layer's forward cannot leave its TP sum unreduced"
+    if not ir_ops.tpu_rms_norm_selected():
+        # `_norm_body` computes the `tpu` providers' arithmetic.
+        return "RMSNorm does not dispatch to the tpu IR providers"
+    if vllm_config.model_config.dtype != torch.bfloat16:
+        # The model all-reduce defers only bf16 partials (`all_reduce`).
+        return f"activations in {vllm_config.model_config.dtype}, not bfloat16"
+    if vllm_config.parallel_config.pipeline_parallel_size != 1:
+        return "pipeline parallelism"
+    if vllm_config.model_config.enable_prompt_embeds:
+        return "prompt embeddings"
+    if vllm_config.speculative_config is not None:
+        return "speculative decoding (auxiliary hidden states)"
+    return None
+
+
+def arm(
+    model_all_reduce, model, vllm_config, mesh, n: int, moe_layers_partial: bool
+) -> None:
+    """Split `model`'s residual stream on large buckets, over `mesh` (the
+    model all-reduce's, `n` devices), when LIBTPU_INIT_ARGS put its
+    collectives on both SparseCores and every MoE layer can leave its TP sum
+    to the next norm (`moe_layers_partial`). Called on every rank by
+    `DecodeAllReduce.setup`, at load, before any trace."""
+    global _ARMED
+    reason = _refusal(vllm_config, moe_layers_partial)
+    if reason is not None:
+        logger.info("NemotronH sequence-parallel residual stays off: %s.", reason)
+        return
+    flags = env_override.libtpu_init_flags()
+    missing = [
+        f"{name}={value}"
+        for name, value in SPARSE_CORE_FLAGS.items()
+        if flags.get(name, "").lower() != value
+    ]
+    if ALL_GATHER_OFFLOAD_FLAG not in flags:
+        missing.append(f"{ALL_GATHER_OFFLOAD_FLAG}=<bytes>")
+    if missing:
+        logger.info(
+            "NemotronH sequence-parallel residual stays off: LIBTPU_INIT_ARGS "
+            "lacks %s.",
+            " ".join(missing),
+        )
+        return
+    backbone = model.model
+    hidden = backbone.config.hidden_size
+    # The all-gather output is bf16 [tokens, hidden].
+    min_tokens = -(-int(flags[ALL_GATHER_OFFLOAD_FLAG]) // (2 * hidden))
+    for norm in _norms(backbone):
+        if not (
+            isinstance(norm, RMSNorm)
+            and norm.has_weight
+            and norm.variance_size_override is None
+        ):
+            raise ValueError(f"not a plain weighted RMSNorm: {norm}")
+    if hidden % n:
+        raise ValueError(f"hidden {hidden} does not split over {n} ranks")
+    ops = {}
+    for norm in _norms(backbone):
+        for with_residual in (False, True):
+            key = (norm.variance_epsilon, with_residual)
+            ops[key] = _get_op(mesh, n, *key)
+    _ARMED = _Armed(model_all_reduce, n, min_tokens, ops)
+    logger.info(
+        "NemotronH sequence-parallel residual: buckets of >= %d tokens (and >= "
+        "%d per rank) reduce-scatter each layer's partial, normalize its own "
+        "rows and all-gather them.",
+        min_tokens,
+        dense_sequence_parallel.MIN_TOKENS_PER_RANK,
+    )
+
+
+def disarm() -> None:
+    global _ARMED
+    _ARMED = None
+
+
+def shards_rows(num_tokens) -> bool:
+    """Whether a step of `num_tokens` tokens runs the split residual stream,
+    and so defers its TP all-reduces of [num_tokens, hidden] partials.
+    Branches on the token count (a shape guard: `shape_variants`)."""
+    if _ARMED is None:
+        return False
+    return (
+        dense_sequence_parallel.use_sequence_parallel(num_tokens, _ARMED.n)
+        and num_tokens >= _ARMED.min_tokens
+    )
+
+
+def _check_installed() -> None:
+    installed = tpu_communicator.installed_model_all_reduce()
+    if _ARMED is None or installed is not _ARMED.model_all_reduce:
+        raise RuntimeError(
+            "NemotronH sequence-parallel residual is armed, but the model's "
+            "all-reduce that defers the partials it sums is not installed."
+        )
+
+
+def norm(
+    module: RMSNorm, partial: torch.Tensor, residual: torch.Tensor | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`module(sum of partials[, residual])` on this rank's rows: the normed
+    rows of every rank [T, H] and this rank's new residual [T, H / n]."""
+    assert _ARMED is not None
+    op = _ARMED.ops[(module.variance_epsilon, residual is not None)]
+    if residual is None:
+        return op(partial, module.weight)
+    return op(partial, residual, module.weight)
+
+
+def forward(
+    model, input_ids: torch.Tensor, inputs_embeds: torch.Tensor | None = None
+) -> torch.Tensor:
+    """`NemotronHModel.forward` (vLLM v0.34.0) with the residual stream split
+    by token: the same embedding, layers and norms on one PP rank, without
+    auxiliary hidden states."""
+    _check_installed()
+    pp = get_pp_group()
+    if not (pp.is_first_rank and pp.is_last_rank):
+        raise NotImplementedError(
+            "NemotronH sequence-parallel residual runs without PP."
+        )
+    if inputs_embeds is not None:
+        raise NotImplementedError(
+            "NemotronH sequence-parallel residual takes input ids, not embeddings."
+        )
+    if model.aux_hidden_state_layers:
+        raise NotImplementedError(
+            "NemotronH sequence-parallel residual keeps no auxiliary hidden states."
+        )
+    partial = model.embed_input_ids(input_ids)
+    residual = None
+    for layer in model.layers[model.start_layer : model.end_layer]:
+        normed, residual = norm(layer.norm, partial, residual)
+        partial = layer.mixer(normed)
+    normed, _ = norm(model.norm_f, partial, residual)
+    return normed
+
+
+def patch_model_forward() -> None:
+    """Route `NemotronHModel.forward` to `forward` on the buckets
+    `shards_rows` admits. vLLM compiles that method as one unit and the
+    residual stream spans all of it, so no layer-level hook reaches it."""
+    global _ORIGINAL_FORWARD
+    from vllm.model_executor.models.nemotron_h import NemotronHModel
+
+    if _ORIGINAL_FORWARD is not None:
+        return
+    original = _ORIGINAL_FORWARD = NemotronHModel.forward
+
+    @functools.wraps(original)
+    def _forward(
+        self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None
+    ):
+        tokens = input_ids if input_ids is not None else inputs_embeds
+        if not shards_rows(tokens.shape[0]):
+            return original(
+                self, input_ids, positions, intermediate_tensors, inputs_embeds
+            )
+        return forward(self, input_ids, inputs_embeds)
+
+    NemotronHModel.forward = _forward

@@ -74,13 +74,33 @@ def _setup(monkeypatch, peers, *, max_num_seqs=MAX_SEQS, mesh_index=3):
     )
     monkeypatch.setattr(all_reduce, "_OPS", {})
     monkeypatch.setattr(all_reduce, "_build_op", lambda *args: _StubOp(peers))
+    monkeypatch.setattr(all_reduce.sequence_parallel, "_norms", lambda backbone: [])
+    sp = all_reduce.sequence_parallel
+    flags = [f"{k}={v}" for k, v in sp.SPARSE_CORE_FLAGS.items()]
+    flags.append(f"{sp.ALL_GATHER_OFFLOAD_FLAG}=33554432")
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", " ".join(flags))
+    monkeypatch.setattr(all_reduce, "_get_partial_op", lambda mesh, hidden: _identity)
     impl = all_reduce.DecodeAllReduce()
+    monkeypatch.setattr(sp.ir_ops, "tpu_rms_norm_selected", lambda: True)
+    monkeypatch.setattr(all_reduce.decode_experts, "count_moe_layers", lambda m: 0)
     config = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(hidden_size=HIDDEN)),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(hidden_size=HIDDEN),
+            enable_prompt_embeds=False,
+            dtype=torch.bfloat16,
+        ),
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        speculative_config=None,
     )
-    ranks = impl.setup(torch.nn.Module(), config, torch.device("cpu"))
+    model = torch.nn.Module()
+    model.model = SimpleNamespace(config=SimpleNamespace(hidden_size=HIDDEN))
+    ranks = impl.setup(model, config, torch.device("cpu"))
     return impl, ranks
+
+
+def _identity(x, rank):
+    return x
 
 
 def _selftest_peers(spec, r):
@@ -129,11 +149,18 @@ def test_setup_arms_the_moe_layers(monkeypatch):
     assert (impl.mesh, impl.n) == ("mesh", WORLD)
 
 
-@pytest.mark.parametrize("rows", [32, 8192])
+@pytest.fixture(autouse=True)
+def _disarm_sequence_parallel():
+    yield
+    all_reduce.sequence_parallel.disarm()
+
+
+@pytest.mark.parametrize("rows", [32, 1016, 8192])
 def test_every_bucket_takes_the_op(monkeypatch, rows):
     torch.manual_seed(0)
     partials = [torch.randn(rows, HIDDEN).to(torch.bfloat16) for _ in range(WORLD)]
     impl, _ = _setup(monkeypatch, _selftest_peers)
+    all_reduce.sequence_parallel.disarm()
     op = impl._op
     op.peers = lambda spec, r: partials[r]
 
@@ -144,6 +171,34 @@ def test_every_bucket_takes_the_op(monkeypatch, rows):
         expected += p.float()
     assert torch.equal(out, expected.to(torch.bfloat16))
     assert op.calls[-1] is partials[3]
+
+
+@pytest.mark.parametrize(
+    ("rows", "deferred"), [(32, False), (1016, False), (8192, True)]
+)
+def test_split_residual_buckets_return_the_partial(monkeypatch, rows, deferred):
+    """Setup arms `sequence_parallel`; a bucket it admits (>= 128 rows per rank,
+    a multiple of the TP size) returns this rank's partial for the next
+    layer's reduce-scatter, the others are summed."""
+    impl, _ = _setup(monkeypatch, _selftest_peers)
+    op = impl._op
+    op.peers = lambda spec, r: torch.zeros(rows, HIDDEN, dtype=torch.bfloat16)
+    x = torch.ones(rows, HIDDEN, dtype=torch.bfloat16)
+    calls = len(op.calls)
+
+    out = impl.all_reduce(tuple(range(WORLD)), x)
+
+    assert (out is x) == deferred
+    assert len(op.calls) == calls + (not deferred)
+
+
+def test_a_declined_setup_disarms_the_split_residual(monkeypatch):
+    _setup(monkeypatch, _selftest_peers)
+    assert all_reduce.sequence_parallel.shards_rows(8192)
+
+    _setup(monkeypatch, _selftest_peers, max_num_seqs=8)
+
+    assert not all_reduce.sequence_parallel.shards_rows(8192)
 
 
 @pytest.mark.parametrize(
@@ -185,3 +240,15 @@ def test_model_supplies_it():
     assert isinstance(
         NemotronHForCausalLM.get_model_all_reduce(None), all_reduce.DecodeAllReduce
     )
+
+
+def test_the_partial_op_builds_on_the_mesh():
+    """torch_tpu accepts the unreduced op's JAX signature (`pallas.jax_op`)."""
+    import jax
+    import numpy as np
+
+    if len(jax.devices()) < WORLD:
+        pytest.skip(f"needs {WORLD} devices, has {len(jax.devices())}")
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:WORLD]), ("ep",))
+
+    assert all_reduce._build_partial_op(mesh, HIDDEN) is not None

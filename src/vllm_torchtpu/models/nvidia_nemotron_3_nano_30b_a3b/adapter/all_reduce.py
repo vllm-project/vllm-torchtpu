@@ -21,9 +21,13 @@ reduce-scatter and an all-gather, each one round of direct copies between the
 ranks, with an f32 sum of the ranks' chunks in mesh order. Every rank ends with
 the same values; the f32 sum rounds differently from psum (not bit-identical).
 Hidden is zero-padded to whole lane tiles per rank (2688 -> 3072 at TP8) around
-the call. Larger steps keep vLLM's all-reduce. The MoE layers that hold the
-decode copy of the routed experts run the same all-reduce inside their expert
-kernel (`decode_experts.arm_layer_all_reduce`, armed at the end of `setup`).
+the call. Larger steps keep vLLM's all-reduce, except on the buckets whose
+residual stream is split by token (`sequence_parallel`): there the partial
+passes through unreduced (`_build_partial_op`) and the next layer's norm
+reduce-scatters it. The MoE layers that
+hold the decode copy of the routed experts run the same all-reduce inside their
+expert kernel (`decode_experts.arm_layer_all_reduce`, armed at the end of
+`setup`, as is `sequence_parallel`).
 
 `setup` builds the call for each row count and runs it once on inputs whose
 sums are exact, on every rank: a wrong mesh or rank hangs the kernel's barrier
@@ -47,7 +51,10 @@ from torch.tpu import pallas
 from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, ep_mesh_index, get_ep_group
 from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce as two_shot
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import decode_experts
+from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import (
+    decode_experts,
+    sequence_parallel,
+)
 
 logger = init_logger(__name__)
 
@@ -123,6 +130,46 @@ def _build_op(mesh, n: int, hidden: int, max_rows: int, tile: int):
     return op
 
 
+def _build_partial_op(mesh, hidden: int):
+    """torch op (x, rank) -> x, unreduced. Taking the all-reduce's operands
+    keeps every bucket's trace lifting the same graph inputs in the same
+    order, which `shape_variants` needs to hand buckets between traces."""
+    axis = mesh.axis_names[0]
+    specs = (P(axis), P(axis))
+    sharded = jax.shard_map(
+        lambda x, rank: x,
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=P(axis),
+        check_vma=False,
+    )
+
+    # torch_tpu reads the operand types from these annotations.
+    def fn(x: jax.Array, rank: jax.Array) -> jax.Array:
+        args = (x, rank)
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
+
+    op = pallas.jax_op(
+        f"pallas::nemotron_h_all_reduce_partial_h{hidden}",
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=P(axis),
+    )
+    op.register_fake(lambda x, *args, **kwargs: torch.empty_like(x))
+    return op
+
+
+def _get_partial_op(mesh, hidden: int):
+    key = ("partial", mesh, hidden)
+    op = _OPS.get(key)
+    if op is None:
+        op = _OPS[key] = _build_partial_op(mesh, hidden)
+    return op
+
+
 def _gather(group, obj) -> list:
     seen = [None] * group.world_size
     torch.distributed.all_gather_object(seen, obj, group=group.cpu_group)
@@ -138,12 +185,14 @@ class DecodeAllReduce:
         self.width = 0
         self.tile = 0
         self._op: Any = None
+        self._partial_op: Any = None
         self.rank: torch.Tensor | None = None
         self._failed: list[tuple[int, int, int]] = []
 
     def setup(self, model, vllm_config, device) -> Sequence[int] | None:
         from vllm.distributed.parallel_state import get_tp_group
 
+        sequence_parallel.disarm()
         tp = get_tp_group()
         ep = get_ep_group()
         # The kernel addresses peers on the EP mesh, which must be the TP group.
@@ -187,7 +236,16 @@ class DecodeAllReduce:
         )
         # Every rank gets here or raised above, so all of them arm the same
         # layers: the MoE layers' kernels then run this all-reduce themselves.
-        decode_experts.arm_layer_all_reduce(model, self)
+        armed = decode_experts.arm_layer_all_reduce(model, self)
+        self._partial_op = _get_partial_op(mesh, self.hidden)
+        sequence_parallel.arm(
+            self,
+            model,
+            vllm_config,
+            mesh,
+            n,
+            moe_layers_partial=armed == decode_experts.count_moe_layers(model),
+        )
         return tuple(tp.ranks)
 
     def _selftest(self, spec, mesh_index: int, device) -> None:
@@ -205,10 +263,12 @@ class DecodeAllReduce:
             self._failed.append((mesh_index, spec.m, self.hidden))
 
     def all_reduce(self, ranks: Sequence[int], x: torch.Tensor) -> torch.Tensor | None:
-        # Every bucket takes the op (`_get_op`), so no test here reads the
-        # dynamic token count.
+        # Every bucket takes an op with the same operands: `_op`, or on a split
+        # residual stream's bucket (a token-count guard) `_partial_op`.
         if not (
             x.dtype == torch.bfloat16 and x.dim() == 2 and x.shape[1] == self.hidden
         ):
             return None
+        if sequence_parallel.shards_rows(x.shape[0]):
+            return self._partial_op(x, self.rank)
         return self._op(x, self.rank)

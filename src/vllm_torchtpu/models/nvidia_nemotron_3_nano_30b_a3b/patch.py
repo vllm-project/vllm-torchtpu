@@ -11,8 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Install NemotronH's non-gated MoE path (`adapter/moe.py`) and its RPA decode
-block sizes (`adapter/attention.py`) for its architecture."""
+"""Install NemotronH's non-gated MoE path (`adapter/moe.py`), its RPA decode
+block sizes (`adapter/attention.py`) and its split residual stream on large
+buckets (`adapter/sequence_parallel.py`) for its architecture."""
 
 from typing import TYPE_CHECKING
 
@@ -30,6 +31,7 @@ def maybe_patch_nemotron_h(model_config: "ModelConfig | None" = None) -> bool | 
     from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import (
         attention,
         moe,
+        sequence_parallel,
     )
 
     # Every consumer runs at layer construction or later, after model_load
@@ -42,4 +44,6 @@ def maybe_patch_nemotron_h(model_config: "ModelConfig | None" = None) -> bool | 
     moe.patch_decode_tp_experts_forward()
     # Read when the attention layers' RPA v3 kernel is traced.
     attention.patch_rpa_block_sizes()
+    # Inert until `DecodeAllReduce.setup` arms it at load.
+    sequence_parallel.patch_model_forward()
     return None

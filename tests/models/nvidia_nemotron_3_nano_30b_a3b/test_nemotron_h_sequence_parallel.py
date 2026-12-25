@@ -1,0 +1,332 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""NemotronH's split residual stream (adapter/sequence_parallel.py).
+
+`forward` on CPU with TP simulated: every rank holds an equal share of each
+partial (the toy embedding and mixers divide by the TP size), so a norm's
+reduce-scatter is this rank's rows of TP x the partial and its all-gather
+rebuilds the rows from the one rank's values, which every rank computes alike
+here. It must then match vLLM's NemotronHModel.forward exactly. `_norm_body`
+runs for real on an 8-device mesh.
+"""
+
+import itertools
+from types import SimpleNamespace
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+import torch
+from vllm.model_executor.models import nemotron_h
+from vllm.model_executor.models.interfaces import EagleModelMixin
+
+from vllm_torchtpu.distributed import tpu_communicator
+from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import (
+    sequence_parallel,
+)
+
+TP, HIDDEN, VOCAB = 8, 64, 97
+_RANK = 5
+
+
+class _Norm(torch.nn.Module):
+    """vLLM's RMSNorm contract: norm(x) or (norm(x + residual), x + residual)."""
+
+    def __init__(self, seed: int) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(
+            torch.rand(HIDDEN, generator=torch.Generator().manual_seed(seed)) + 0.5
+        )
+
+    def forward(self, x, residual=None):
+        h = x if residual is None else x + residual
+        out = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + 1e-5) * self.weight
+        return out if residual is None else (out, h)
+
+
+class _Mixer(torch.nn.Module):
+    """A row-wise mixer whose TP partial is 1/TP of its output (no all-reduce:
+    the split forward sums partials itself)."""
+
+    def __init__(self, seed: int) -> None:
+        super().__init__()
+        g = torch.Generator().manual_seed(seed)
+        self.w = torch.nn.Parameter(torch.randn(HIDDEN, HIDDEN, generator=g) / 8)
+
+    def forward(self, hidden_states, **kwargs):
+        return torch.tanh(hidden_states @ self.w) / TP
+
+
+class _Layer(torch.nn.Module):
+    forward = nemotron_h.NemotronHMambaDecoderLayer.forward
+
+    def __init__(self, seed: int) -> None:
+        super().__init__()
+        self.norm, self.mixer = _Norm(seed), _Mixer(seed + 100)
+
+
+class _Model(torch.nn.Module, EagleModelMixin):
+    def __init__(self, layers: int = 4) -> None:
+        super().__init__()
+        g = torch.Generator().manual_seed(7)
+        self.embed = torch.nn.Parameter(torch.randn(VOCAB, HIDDEN, generator=g))
+        self.layers = torch.nn.ModuleList(_Layer(i) for i in range(layers))
+        self.start_layer, self.end_layer = 0, layers
+        self.norm_f = _Norm(99)
+
+    def embed_input_ids(self, input_ids):
+        return self.embed[input_ids] / TP
+
+
+def _flags(all_gather_offload_bytes: int = 2 * HIDDEN * 1024, **drop) -> str:
+    flags = {
+        **sequence_parallel.SPARSE_CORE_FLAGS,
+        sequence_parallel.ALL_GATHER_OFFLOAD_FLAG: str(all_gather_offload_bytes),
+    }
+    return " ".join(f"{k}={v}" for k, v in flags.items() if k not in drop.values())
+
+
+def _vllm_config(
+    pp: int = 1, prompt_embeds: bool = False, spec=None, dtype=torch.bfloat16
+):
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(pipeline_parallel_size=pp),
+        model_config=SimpleNamespace(enable_prompt_embeds=prompt_embeds, dtype=dtype),
+        speculative_config=spec,
+    )
+
+
+def _arm(monkeypatch, libtpu_args: str):
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", libtpu_args)
+    monkeypatch.setattr(sequence_parallel.ir_ops, "tpu_rms_norm_selected", lambda: True)
+    monkeypatch.setattr(sequence_parallel, "_norms", lambda backbone: [])
+    model = SimpleNamespace(
+        model=SimpleNamespace(config=SimpleNamespace(hidden_size=HIDDEN))
+    )
+    sequence_parallel.arm(object(), model, _vllm_config(), "mesh", TP, True)
+
+
+@pytest.fixture
+def armed(monkeypatch):
+    impl = object()
+    monkeypatch.setattr(tpu_communicator, "installed_model_all_reduce", lambda: impl)
+    pp = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    monkeypatch.setattr(sequence_parallel, "get_pp_group", lambda: pp)
+    monkeypatch.setattr(nemotron_h, "get_pp_group", lambda: pp)
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", _flags())
+    monkeypatch.setattr(sequence_parallel.ir_ops, "tpu_rms_norm_selected", lambda: True)
+    monkeypatch.setattr(sequence_parallel, "_norms", lambda backbone: [])
+    model = SimpleNamespace(
+        model=SimpleNamespace(config=SimpleNamespace(hidden_size=HIDDEN))
+    )
+    sequence_parallel.arm(impl, model, _vllm_config(), "mesh", TP, True)
+    yield impl
+    sequence_parallel.disarm()
+
+
+def _simulate_tp(monkeypatch, gathered: list):
+    def norm(module, partial, residual):
+        rows = (partial * TP).chunk(TP)[_RANK]
+        if residual is None:
+            out, new = module(rows), rows
+        else:
+            out, new = module(rows, residual.reshape(rows.shape))
+        gathered.append(out)
+        return torch.cat([out] * TP), new.reshape(partial.shape[0], -1)
+
+    monkeypatch.setattr(sequence_parallel, "norm", norm)
+
+
+def test_buckets_split_from_128_rows_per_rank(armed):
+    assert [sequence_parallel.shards_rows(t) for t in (16, 32, 1016, 1024, 8192)] == [
+        False,
+        False,
+        False,
+        True,
+        True,
+    ]
+
+
+def test_unarmed_nothing_splits():
+    assert not sequence_parallel.shards_rows(8192)
+
+
+@pytest.mark.parametrize(
+    "dropped",
+    [*sequence_parallel.SPARSE_CORE_FLAGS, sequence_parallel.ALL_GATHER_OFFLOAD_FLAG],
+)
+def test_without_both_sparse_cores_it_stays_off(monkeypatch, dropped):
+    """With the libtpu defaults for any of these flags the reduce-scatter and
+    all-gather cost more than the all-reduce they replace."""
+    _arm(monkeypatch, _flags(flag=dropped))
+
+    assert not sequence_parallel.shards_rows(8192)
+    sequence_parallel.disarm()
+
+
+@pytest.mark.parametrize(
+    ("config", "moe_layers_partial", "tpu_norm"),
+    [
+        (_vllm_config(pp=2), True, True),
+        (_vllm_config(dtype=torch.float32), True, True),
+        (_vllm_config(prompt_embeds=True), True, True),
+        (_vllm_config(spec=object()), True, True),
+        (_vllm_config(), False, True),
+        (_vllm_config(), True, False),
+    ],
+)
+def test_what_the_split_forward_does_not_carry_keeps_it_off(
+    monkeypatch, config, moe_layers_partial, tpu_norm
+):
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", _flags())
+    monkeypatch.setattr(
+        sequence_parallel.ir_ops, "tpu_rms_norm_selected", lambda: tpu_norm
+    )
+    monkeypatch.setattr(sequence_parallel, "_norms", lambda backbone: [])
+    model = SimpleNamespace(
+        model=SimpleNamespace(config=SimpleNamespace(hidden_size=HIDDEN))
+    )
+
+    sequence_parallel.arm(object(), model, config, "mesh", TP, moe_layers_partial)
+
+    assert not sequence_parallel.shards_rows(8192)
+
+
+def test_only_buckets_whose_all_gather_the_sparse_cores_run_split(monkeypatch):
+    _arm(monkeypatch, _flags(all_gather_offload_bytes=2 * HIDDEN * 2048))
+
+    assert [sequence_parallel.shards_rows(t) for t in (1024, 2048, 8192)] == [
+        False,
+        True,
+        True,
+    ]
+    sequence_parallel.disarm()
+
+
+def test_split_forward_matches_vllm_forward(monkeypatch, armed):
+    """Each rank holds its rows of the stock stream: layer norms on 1/TP of
+    the rows, the mixers on all of them, the final norm gathered."""
+    gathered = []
+    _simulate_tp(monkeypatch, gathered)
+    model = _Model()
+    rows = 1024 // TP
+    # Every rank's rows hold the same tokens, as the simulated gather assumes.
+    ids = torch.randint(0, VOCAB, (rows,), generator=torch.Generator().manual_seed(3))
+    ids = ids.repeat(TP)
+
+    split = sequence_parallel.forward(model, ids)
+
+    # vLLM's forward on the summed stream: a TP partial times TP.
+    stock = model.__class__
+    model.embed_input_ids = lambda i: stock.embed_input_ids(model, i) * TP
+    for layer in model.layers:
+        layer.mixer.forward = lambda x, m=layer.mixer, **kw: _Mixer.forward(m, x) * TP
+    vllm_forward = (
+        sequence_parallel._ORIGINAL_FORWARD or nemotron_h.NemotronHModel.forward
+    )
+    want = vllm_forward(model, ids, torch.arange(ids.shape[0]))
+
+    torch.testing.assert_close(split, want, rtol=1e-6, atol=1e-6)
+    # One gather of `rows` rows per layer and one of the final norm.
+    assert [g.shape[0] for g in gathered] == [rows] * (len(model.layers) + 1)
+
+
+def test_split_forward_refuses_without_the_installed_all_reduce(monkeypatch, armed):
+    monkeypatch.setattr(tpu_communicator, "installed_model_all_reduce", lambda: None)
+
+    with pytest.raises(RuntimeError, match="not installed"):
+        sequence_parallel.forward(_Model(), torch.zeros(1024, dtype=torch.long))
+
+
+@pytest.mark.parametrize(
+    ("first", "last", "embeds", "aux"),
+    [
+        (c[0], c[1], c[2], c[3])
+        for c in itertools.product([True, False], repeat=4)
+        if not (c[0] and c[1] and not c[2] and not c[3])
+    ],
+)
+def test_split_forward_refuses_what_it_does_not_carry(
+    monkeypatch, armed, first, last, embeds, aux
+):
+    pp = SimpleNamespace(is_first_rank=first, is_last_rank=last)
+    monkeypatch.setattr(sequence_parallel, "get_pp_group", lambda: pp)
+    model = _Model()
+    if aux:
+        model.aux_hidden_state_layers = (1,)
+    ids = torch.zeros(1024, dtype=torch.long)
+    embeds_arg = torch.zeros(1024, HIDDEN) if embeds else None
+
+    with pytest.raises(NotImplementedError):
+        sequence_parallel.forward(model, ids, embeds_arg)
+
+
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_norm_body_normalizes_each_ranks_rows_of_the_sum(with_residual):
+    """The real collectives on an 8-device mesh: mesh index i ends with the
+    normed rows of every rank and its own rows [i * T / n, (i + 1) * T / n)
+    of the sum (plus the residual), against a float64 reference of the
+    `tpu` providers' arithmetic."""
+    if len(jax.devices()) < TP:
+        pytest.skip(f"needs {TP} devices, has {len(jax.devices())}")
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:TP]), ("ep",))
+    rows, eps = 16, 1e-5
+    tokens = rows * TP
+    rng = np.random.default_rng(0)
+    partials = rng.standard_normal((TP, tokens, HIDDEN)).astype(jnp.bfloat16)
+    residual = rng.standard_normal((tokens, HIDDEN)).astype(jnp.bfloat16)
+    weight = (rng.random(HIDDEN) + 0.5).astype(np.float32)
+    spec = jax.sharding.PartitionSpec("ep")
+    in_specs = (spec, spec, jax.sharding.PartitionSpec())
+    args = (
+        jnp.asarray(partials.reshape(TP * tokens, HIDDEN)),
+        jnp.asarray(residual.reshape(tokens, HIDDEN).reshape(TP * tokens, -1)),
+        jnp.asarray(weight),
+    )
+    if not with_residual:
+        in_specs, args = (in_specs[0], in_specs[2]), (args[0], args[2])
+    body = jax.shard_map(
+        lambda *a: sequence_parallel._norm_body(*a, axis="ep", eps=eps),
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=(spec, spec),
+        check_vma=False,
+    )
+    gathered, new_residual = jax.jit(body)(*args)
+
+    summed = partials.astype(np.float32).sum(0).astype(jnp.bfloat16)
+    want_rows = summed.astype(np.float64)
+    if with_residual:
+        want_rows = (want_rows + residual.astype(np.float64)).astype(jnp.bfloat16)
+    want_rows = np.asarray(want_rows, np.float64)
+    var = (want_rows**2).mean(-1, keepdims=True)
+    want = want_rows / np.sqrt(var + eps) * weight
+    got = np.asarray(gathered.astype(jnp.float32)).reshape(TP, tokens, HIDDEN)
+    for i in range(TP):  # every rank holds every rank's normed rows
+        np.testing.assert_allclose(got[i], want, rtol=2e-2, atol=2e-2)
+    got_rows = np.asarray(new_residual.astype(jnp.float32)).reshape(tokens, HIDDEN)
+    np.testing.assert_allclose(got_rows, want_rows, rtol=3e-2, atol=0.1)
+
+
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_the_norm_op_builds_on_the_mesh(with_residual):
+    """torch_tpu accepts the op's JAX signature (`pallas.jax_op`)."""
+    if len(jax.devices()) < TP:
+        pytest.skip(f"needs {TP} devices, has {len(jax.devices())}")
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:TP]), ("ep",))
+
+    op = sequence_parallel._get_op(mesh, TP, 1e-5, with_residual)
+
+    assert op is sequence_parallel._get_op(mesh, TP, 1e-5, with_residual)

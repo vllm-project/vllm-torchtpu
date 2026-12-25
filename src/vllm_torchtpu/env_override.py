@@ -192,6 +192,16 @@ def experimental_libtpu_init_args() -> list[str]:
     return os.environ.get("LIBTPU_INIT_ARGS", "").split()
 
 
+def libtpu_init_flags() -> dict[str, str]:
+    """The flags in ``LIBTPU_INIT_ARGS``, name -> value (a bare flag reads
+    ``"true"``): the user's and the defaults this module adds."""
+    flags = {}
+    for token in os.environ.get("LIBTPU_INIT_ARGS", "").split():
+        name, _, value = token.partition("=")
+        flags[name] = value or "true"
+    return flags
+
+
 _libtpu_extra_args: list[str] = []
 
 # --xla_tpu_use_dynamic_smem_negotiation: let libtpu size SMEM to fit the

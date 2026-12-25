@@ -469,6 +469,28 @@ def test_the_layer_body_adds_the_hot_experts_to_the_shared_expert(monkeypatch):
     assert calls[-1][0] == "reduce"
 
 
+@pytest.mark.parametrize("rows", [16, 8192])
+def test_the_partial_layer_body_leaves_the_sum_to_the_caller(monkeypatch, rows):
+    """`reduce=False` (a bucket whose residual stream is split): this rank's
+    bf16(shared + bf16(scale * routed)), with no kernel all-reduce and no
+    reduce, at any row count."""
+    calls = []
+    _stub_layer_kernels(monkeypatch, calls)
+    hidden = 2688
+    x = jnp.zeros((rows, hidden), jnp.bfloat16)
+    shared_up = jnp.zeros((hidden, 464), jnp.bfloat16)
+    routed = jnp.full((rows, hidden), 2.0, jnp.bfloat16)
+
+    out = decode_experts._layer_body(
+        x, None, None, None, None, shared_up, shared_up.T, routed, None,
+        axis="ep", n=WORLD, max_rows=32, tile=16, scale=2.5, reduce=False,
+    )  # fmt: skip
+
+    assert not [c for c in calls if c[0] in ("fused", "reduce")]
+    routed_value = 1.0 if rows <= 32 else 2.0
+    np.testing.assert_array_equal(np.asarray(out, np.float32), 0.5 + 2.5 * routed_value)
+
+
 def _relu2():
     from vllm.model_executor.layers.activation import ReLUSquaredActivation
 
@@ -541,7 +563,10 @@ def _arm(monkeypatch, runners):
     monkeypatch.setattr(
         decode_experts,
         "_layer_op",
-        lambda *args: built.append(("layer", args)) or "layer_op",
+        lambda *args, reduce=True: (
+            built.append(("layer", args, reduce))
+            or ("layer_op" if reduce else "partial_op")
+        ),
     )
     ar = SimpleNamespace(mesh="mesh", n=WORLD, max_rows=32, tile=16, hidden=2688)
     ar.rank = "rank"
@@ -563,15 +588,18 @@ def test_arming_serves_layers_with_the_copy_through_the_layer_forward(monkeypatc
     assert armed == 1
     forward = getattr(runner, RUNNER_FORWARD_ATTR)
     assert isinstance(forward, decode_experts.LayerForward)
-    assert (forward.layer_op, forward.ep_op, forward.rank) == (
+    assert (forward.layer_op, forward.partial_op, forward.ep_op, forward.rank) == (
         "layer_op",
+        "partial_op",
         "ep_op",
         "rank",
     )
     hot = decode_experts.HOT_EXPERTS[15]
+    # The partial op is built after every reducing one.
     assert built == [
         ("ep", {**STATIC_ARGS, "decode_in_layer_op": True, "hot_experts": hot}),
-        ("layer", ("mesh", WORLD, 32, 16, 2.5, hot)),
+        ("layer", ("mesh", WORLD, 32, 16, 2.5, hot), True),
+        ("layer", ("mesh", WORLD, 32, 16, 2.5, hot), False),
     ]
     assert not hasattr(plain, RUNNER_FORWARD_ATTR)
 
