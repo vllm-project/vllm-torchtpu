@@ -189,6 +189,37 @@ def test_ragged_ssd_matches_sequential_reference(
         )
 
 
+def test_ragged_ssd_y_transposed_is_the_transpose():
+    lens, num_tokens = [1, 1, 1, 700, 1500, 300], 2560
+    c = _case(len(lens) + num_tokens, lens, num_tokens, n_heads=8, n_groups=1)
+    H, P, G, N = c["shape"]
+    args = (
+        jnp.asarray(c["xbc"]),
+        jnp.asarray(c["dt"]),
+        jnp.asarray(c["A"]),
+        jnp.asarray(c["D"]),
+        jnp.asarray(_transposed(c["cache"])),
+        jnp.asarray(c["qsl"]),
+        jnp.asarray(c["num_valid"], jnp.int32),
+        jnp.asarray(c["slots"]),
+        jnp.asarray(c["read_init"]),
+    )
+    kw = dict(
+        n_heads=H,
+        head_dim=P,
+        n_groups=G,
+        d_state=N,
+        num_out_states=c["qsl"].shape[0] - 1,
+        chunk_size=RAGGED_SSD_CHUNK_SIZE,
+        interpret=True,
+    )
+    y, finals = ragged_ssd_pallas(*args, **kw)
+    y_t, finals_t = ragged_ssd_pallas(*args, y_transposed=True, **kw)
+    end = int(c["qsl"][c["num_valid"]])
+    np.testing.assert_array_equal(np.asarray(y_t)[:end], np.asarray(y)[:end])
+    np.testing.assert_array_equal(np.asarray(finals_t), np.asarray(finals))
+
+
 def test_ragged_ssd_supported():
     bf16, f32 = jnp.bfloat16, jnp.float32
     assert ragged_ssd_supported(8, 64, 1, 128, 64, bf16, f32)

@@ -48,10 +48,7 @@ def _run(args, token_buckets):
     return jax.jit(fn)(*args)
 
 
-# Without buckets the step runs the decode lax.cond; with them its 256 tokens
-# are past the decode bucket (16 for 8 requests) and it runs the prefill alone.
-@pytest.mark.parametrize("token_buckets", [(), (16, 256)])
-def test_ragged_prefill_matches_chunked_path(monkeypatch, token_buckets):
+def _mixed_batch():
     rng = np.random.default_rng(0)
     num_tokens, num_slots = 256, 9
     # Three decode rows, a chunked prefill continuing from its cached state,
@@ -80,6 +77,14 @@ def test_ragged_prefill_matches_chunked_path(monkeypatch, token_buckets):
         jnp.asarray([3, 3, len(lens)], jnp.int32),
         jnp.asarray(np.array(lens + [0, 0]) + prior, jnp.int32),
     )
+    return args, qsl, lens
+
+
+# Without buckets the step runs the decode lax.cond; with them its 256 tokens
+# are past the decode bucket (16 for 8 requests) and it runs the prefill alone.
+@pytest.mark.parametrize("token_buckets", [(), (16, 256)])
+def test_ragged_prefill_matches_chunked_path(monkeypatch, token_buckets):
+    args, qsl, lens = _mixed_batch()
     assert mamba_mixer2._use_ragged_ssd(
         num_heads=H,
         head_dim=P,
@@ -109,3 +114,14 @@ def test_ragged_prefill_matches_chunked_path(monkeypatch, token_buckets):
     original = np.asarray(args[2])
     for slot in (0, 6, 8):
         np.testing.assert_array_equal(state_r[slot], original[slot])
+
+
+def test_prefill_conv_kernel_matches_xla_conv(monkeypatch):
+    # Past the decode bucket the conv runs ragged_conv1d_pallas, reading the
+    # transposed projection; it must match the XLA conv bit for bit.
+    args, _, _ = _mixed_batch()
+    got = _run(args, (16, 256))
+    monkeypatch.setattr(mamba_mixer2, "_conv_block_tokens", lambda **_: None)
+    want = _run(args, (16, 256))
+    for g, w in zip(got, want):
+        np.testing.assert_array_equal(np.asarray(g), np.asarray(w))

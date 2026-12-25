@@ -479,6 +479,9 @@ def run_jax_mamba_mixer_local(
             num_out_states=k_cap,
             chunk_size=RAGGED_SSD_CHUNK_SIZE,
             block_rows=_ragged_ssd_block_rows(**ragged_ssd_shapes),
+            # y meets the in_proj output's gate in the fused gated norm;
+            # written token-minor like it, it needs no relayout copy.
+            y_transposed=prefill_only and apply_rms_norm,
             interpret=interpret,
         )
         return final_states, y_final.astype(j_projected_states.dtype)

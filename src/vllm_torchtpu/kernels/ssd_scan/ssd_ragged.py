@@ -146,7 +146,7 @@ def _ragged_ssd_kernel(
     expand_ref,  # VMEM bf16[3H, H * P]: 1 where lane // P == row % H
     cache_ref,  # HBM f32[num_slots, N, H * P]
     # Outputs.
-    y_ref,  # VMEM [block_rows, H * P]
+    y_ref,  # VMEM [block_rows, H * P], or [H * P, block_rows] when y_transposed
     final_ref,  # HBM f32[k_cap, N, H * P]
     # Scratch, per chunk of the step where indexed by chunk.
     carry_ref,  # VMEM f32[G, N, H * P / G]: the state, transposed per group
@@ -168,6 +168,7 @@ def _ragged_ssd_kernel(
     d_state: int,
     num_seqs: int,
     chunk: int,
+    y_transposed: bool,
 ):
     blk = pl.program_id(0)
     block_rows = xbc_ref.shape[0]
@@ -456,9 +457,11 @@ def _ragged_ssd_kernel(
 
         y_scan = acc_ref[j].astype(jnp.bfloat16).astype(jnp.float32)
         x_f32 = xbc[:, :hp].astype(jnp.float32)
-        y_ref[j * chunk : (j + 1) * chunk, :] = (y_scan + x_f32 * d_ref[...]).astype(
-            y_ref.dtype
-        )
+        y = y_scan + x_f32 * d_ref[...]
+        if y_transposed:
+            y_ref[:, j * chunk : (j + 1) * chunk] = y.T.astype(y_ref.dtype)
+        else:
+            y_ref[j * chunk : (j + 1) * chunk, :] = y.astype(y_ref.dtype)
 
     # The carry-free work of every chunk first, as one block of straight-line
     # code, so the chunks' dependency chains overlap.
@@ -582,6 +585,7 @@ def ragged_ssd_pallas(
     num_out_states: int,
     chunk_size: int = 64,
     block_rows: int = _BLOCK_ROWS,
+    y_transposed: bool = False,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Chunked Mamba-2 SSD over a ragged batch, ``D`` skip included.
@@ -610,6 +614,9 @@ def ragged_ssd_pallas(
       chunk_size: rows per SSD chunk (``ragged_ssd_supported``).
       block_rows: rows per grid step at most, whole chunks
         (``ragged_ssd_block_rows``); short batches take fewer.
+      y_transposed: write ``y`` as ``(H * P, T)`` and return its transpose:
+        a bitcast when XLA lays ``y`` out token-minor, as it does when ``y``
+        meets a token-minor projection (the gate of the gated norm).
 
     Returns:
       ``(y, final_states)``: ``y`` ``(T, H * P)`` in ``xbc.dtype`` and
@@ -689,12 +696,15 @@ def ragged_ssd_pallas(
         d_state=d_state,
         num_seqs=num_seqs,
         chunk=chunk_size,
+        y_transposed=y_transposed,
     )
     state_shape = (d_state, hp)
     y, final = pl.pallas_call(
         kernel,
         out_shape=(
-            jax.ShapeDtypeStruct((padded, hp), xbc.dtype),
+            jax.ShapeDtypeStruct(
+                (hp, padded) if y_transposed else (padded, hp), xbc.dtype
+            ),
             jax.ShapeDtypeStruct((num_out_states, *state_shape), jnp.float32),
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -710,7 +720,9 @@ def ragged_ssd_pallas(
                 pl.BlockSpec(memory_space=pl.ANY),
             ],
             out_specs=(
-                pl.BlockSpec((block_rows, hp), lambda i, *_: (i, 0)),
+                pl.BlockSpec((hp, block_rows), lambda i, *_: (0, i))
+                if y_transposed
+                else pl.BlockSpec((block_rows, hp), lambda i, *_: (i, 0)),
                 pl.BlockSpec(memory_space=pl.ANY),
             ),
             scratch_shapes=[
@@ -752,4 +764,4 @@ def ragged_ssd_pallas(
         expand,
         state_cache,
     )
-    return y[:num_tokens], final
+    return (y[:, :num_tokens].T if y_transposed else y[:num_tokens]), final
