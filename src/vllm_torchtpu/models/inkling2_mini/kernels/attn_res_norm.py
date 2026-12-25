@@ -478,9 +478,13 @@ def attn_res_prefix(
             query_rows=query_rows,
             eps=eps,
         ),
-        out_shape=[jax.ShapeDtypeStruct((rows, hidden), jnp.float32)] * num_queries
-        + [jax.ShapeDtypeStruct((rows, INV_RMS_LANES), jnp.float32)]
-        * (num_queries + num_returned),
+        # In HBM, where the finishing call reads them: left to XLA, the
+        # prefixes came out in VMEM and were evicted on the critical path.
+        out_shape=[
+            pltpu.HBM(shape, jnp.float32)
+            for shape in [(rows, hidden)] * num_queries
+            + [(rows, INV_RMS_LANES)] * (num_queries + num_returned)
+        ],
         grid=(rows // tile,),
         in_specs=[row_tile] * num_blocks
         + [pl.BlockSpec(q.shape, lambda i: (0, 0)) for q in queries]
@@ -612,6 +616,10 @@ def attn_res_norm_prefixed(
     vmem += 8 << 20
     if vmem > _MAX_GRID_VMEM:
         raise ValueError(f"{num_queries} prefixes of {hidden} need {vmem} B of VMEM.")
+    # ``last`` stays where its producers (the output conv, the residual add)
+    # leave it, often VMEM: constrained to HBM it took an eviction copy on the
+    # critical path (2.1-2.4 us a call).
+    operands = [*_row_operands([*mixes, *lses]), *last, queries, *norm_weights]
     elements = rows * hidden
     outs = pl.pallas_call(
         functools.partial(
@@ -645,5 +653,5 @@ def attn_res_norm_prefixed(
             + 2 * elements * (len(last) + num_outputs),
         ),
         interpret=interpret,
-    )(*_row_operands([*mixes, *lses, *last]), queries, *norm_weights)
+    )(*operands)
     return list(outs[:num_outputs]), list(outs[num_outputs:])

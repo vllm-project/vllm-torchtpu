@@ -1355,10 +1355,13 @@ def test_attn_res_split_matches_one_call(
     for out, exp in zip(outs, want, strict=True):
         assert out.dtype == jnp.bfloat16 and out.shape == (rows, 4608)
         _assert_bf16_close(out, exp)
-    _, want_rms = kernel(
+    one_call, want_rms = kernel(
         blocks, last, queries, weights, block_inv_rms=inv_rms, last_inv_rms=True
     )
     for x, y in zip([*prefix_rms, *last_rms], want_rms, strict=True):
+        np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
+    # Interpreted, the merge's rounding lands on the one call's bf16 outputs.
+    for x, y in zip(outs, one_call, strict=True):
         np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
 
 
