@@ -746,6 +746,59 @@ def _validate_routing_counts_config(vllm_config: "VllmConfig") -> None:
         )
 
 
+def _validate_external_launcher_config(vllm_config: "VllmConfig") -> None:
+    """Rejects what distributed_executor_backend="external_launcher" does not
+    run yet on a single TPU host.
+
+    The launcher (torchrun, an RL framework) starts one process per rank, and
+    each process runs its own engine, executor and scheduler. They stay in
+    step only while every rank derives the same schedule from the same config.
+    """
+    parallel_config = vllm_config.parallel_config
+    if parallel_config.data_parallel_size > 1:
+        # TODO: support data parallelism under external_launcher. The DP
+        # bootstrap would pick rendezvous ports in each launched process
+        # independently.
+        raise NotImplementedError(
+            "distributed_executor_backend='external_launcher' with "
+            "data_parallel_size > 1 is not supported on TPU. Launch "
+            "each data-parallel replica as its own engine with "
+            "data_parallel_size=1."
+        )
+    if parallel_config.pipeline_parallel_size > 1:
+        # Only the last stage samples, and the TPU runner does not broadcast
+        # the sampled tokens to the other stages, whose schedulers need them.
+        # The pipeline's engine side (pp_engine.py) is also installed on
+        # MultiprocExecutor only, and vLLM's ExecutorWithExternalLauncher is a
+        # UniProcExecutor.
+        raise NotImplementedError(
+            "distributed_executor_backend='external_launcher' with "
+            "pipeline_parallel_size > 1 is not supported on TPU. Use "
+            "pipeline_parallel_size=1, or let vLLM start the workers "
+            "(distributed_executor_backend='mp')."
+        )
+    model_config = vllm_config.model_config
+    if (
+        model_config is not None
+        and model_config.is_hybrid
+        and parallel_config.world_size > 1
+        and vllm_config.cache_config.num_gpu_blocks_override is None
+    ):
+        # Each worker sizes a hybrid model's KV cache from its own free HBM
+        # and sets num_gpu_blocks_override on its config, which here is its
+        # own rank's engine config, so each rank's scheduler would plan its
+        # own block count. TpuMultiprocExecutor reconciles the workers'
+        # counts and pins the smallest (kv_block_override.py).
+        # TODO: agree the count across the launched ranks instead.
+        raise NotImplementedError(
+            "distributed_executor_backend='external_launcher' with a hybrid "
+            "model needs num_gpu_blocks_override on TPU "
+            "(--num-gpu-blocks-override): without it, each launched rank sizes "
+            "its KV cache from its own free HBM and schedules with its own "
+            "block count."
+        )
+
+
 def _register_tpu_kv_connectors() -> None:
     """Register TPU-specific KV connectors in vLLM's factory name registry.
 
@@ -1694,16 +1747,9 @@ class TpuPlatform(Platform):
             external_launcher = (
                 parallel_config.distributed_executor_backend == "external_launcher"
             )
-            if external_launcher and dp_size > 1:
-                # TODO: support data parallelism under external_launcher. The
-                # DP bootstrap below would pick rendezvous ports in each
-                # launched process independently.
-                raise NotImplementedError(
-                    "distributed_executor_backend='external_launcher' with "
-                    "data_parallel_size > 1 is not supported on TPU. Launch "
-                    "each data-parallel replica as its own engine with "
-                    "data_parallel_size=1."
-                )
+            if external_launcher:
+                # Before the DP bootstrap below.
+                _validate_external_launcher_config(vllm_config)
             if dp_size > 1:
                 # vLLM may pass per-engine ParallelConfig objects to workers
                 # with data_parallel_size collapsed to 1. Preserve the original
@@ -1776,8 +1822,8 @@ class TpuPlatform(Platform):
                 parallel_config.distributed_executor_backend = "uni"
             elif external_launcher:
                 logger.info(
-                    "Keeping the requested external_launcher executor for TPU "
-                    "on single host with tensor/pipeline/PCP parallelism."
+                    "Keeping the requested external_launcher executor for a "
+                    "multi-rank TPU engine on a single host."
                 )
             else:
                 logger.info(

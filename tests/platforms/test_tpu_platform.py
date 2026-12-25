@@ -1148,6 +1148,79 @@ class TestTpuPlatform:
         assert os.environ.get("MASTER_PORT") == master_port
         assert os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES", "") == sb_addresses
 
+    @patch("vllm_torchtpu.patch_registry.apply")
+    # The engine patches a pipeline installs for the whole process.
+    @patch("vllm_torchtpu.core.pp_chunk_scheduler.patch_engine_core_for_pp_chunks")
+    @patch("vllm_torchtpu.distributed.pp_engine.patch_executor_for_pp_buffered")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_external_launcher_rejects_pipeline_parallelism(
+        self,
+        mock_prepare_env,
+        mock_patch_executor,
+        mock_patch_engine_core,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+    ):
+        monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        parallel_config = vllm_config.parallel_config
+        parallel_config.distributed_executor_backend = "external_launcher"
+        parallel_config.pipeline_parallel_size = 2
+        parallel_config.world_size = 2
+        parallel_config.world_size_across_dp = 2
+        # What the pipeline checks read; set in ModelConfig.__post_init__.
+        vllm_config.model_config.hf_text_config = SimpleNamespace(
+            layer_types=None, index_topk=None
+        )
+
+        with pytest.raises(NotImplementedError, match="pipeline_parallel_size > 1"):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_prepare_env.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "tp_size,num_gpu_blocks_override,expected",
+        [
+            # Each rank would size the KV cache from its own free HBM.
+            (8, None, NotImplementedError),
+            (8, 4096, "external_launcher"),
+            # One rank: nothing to agree on.
+            (1, None, "uni"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_external_launcher_needs_a_pinned_block_count_for_hybrid_models(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+        tp_size,
+        num_gpu_blocks_override,
+        expected,
+    ):
+        monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        vllm_config.model_config.is_hybrid = True
+        vllm_config.cache_config.num_gpu_blocks_override = num_gpu_blocks_override
+        parallel_config = vllm_config.parallel_config
+        parallel_config.distributed_executor_backend = "external_launcher"
+        parallel_config.tensor_parallel_size = tp_size
+        parallel_config.world_size = tp_size
+
+        if expected is NotImplementedError:
+            with pytest.raises(
+                NotImplementedError, match="hybrid model needs num_gpu_blocks_override"
+            ):
+                TpuPlatform.check_and_update_config(vllm_config)
+            mock_prepare_env.assert_not_called()
+        else:
+            TpuPlatform.check_and_update_config(vllm_config)
+            assert parallel_config.distributed_executor_backend == expected
+
     @pytest.mark.parametrize(
         "connector_name",
         [
