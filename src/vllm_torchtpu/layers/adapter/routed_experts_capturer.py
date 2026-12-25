@@ -14,7 +14,7 @@
 """Routed-experts capture that returns each TPU forward's expert ids as an
 output of the compiled forward."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -48,6 +48,7 @@ class HostSnapshot:
         num_tokens: int,
         shape_per_token: tuple[int, int],
         dtype: torch.dtype,
+        slot_to_logical: Mapping[int, torch.Tensor] | None = None,
     ) -> None:
         num_copied = sum(copy.num_tokens for copy in forward_copies)
         # vLLM's connector slices each request's rows by its scheduled tokens
@@ -57,6 +58,7 @@ class HostSnapshot:
             f"{num_tokens} tokens"
         )
         self._forward_copies = forward_copies
+        self._slot_to_logical = slot_to_logical
         # Recorded now, after every copy of this step has started, so it
         # covers them all and none of the next step's work.
         self._copies_done_event = TpuEvent()
@@ -68,13 +70,19 @@ class HostSnapshot:
 
     def wait(self) -> None:
         """Waits until the copies are done, then fills `rows` with the
-        real rows of each forward, in the order the forwards ran."""
+        real rows of each forward, in the order the forwards ran, remapping
+        any placed MoE layers from physical slot indices back to logical
+        checkpoint expert ids."""
         self._copies_done_event.synchronize()
         if len(self._forward_copies) > 1:
             parts = [
                 copy.host_table[: copy.num_tokens] for copy in self._forward_copies
             ]
             torch.cat(parts, out=self.rows)
+        if self._slot_to_logical and self.rows.shape[0] > 0:
+            for layer_id, table in self._slot_to_logical.items():
+                col = self.rows[:, layer_id, :]
+                col.copy_(table[col.to(torch.int64)])
         # Releases the forwards' tables on the device.
         self._forward_copies = []
 
@@ -103,6 +111,7 @@ class TPURoutedExpertsCapturer(RoutedExpertsCapturer):
         copies_to_host: bool,
         num_gathered_dp_ranks: int,
         gathered_rows_index: int,
+        placed_expert_orders: Mapping[int, Sequence[int]] | None = None,
     ) -> None:
         """
         Args:
@@ -117,6 +126,11 @@ class TPURoutedExpertsCapturer(RoutedExpertsCapturer):
             gathered_rows_index: which of those ranks' rows are this rank's:
                 its position in the DP group, or 0 when it receives only its
                 own.
+            placed_expert_orders: optional mapping from capture `layer_id` to
+                its physical-slot-to-logical-expert order (entry s is the
+                checkpoint expert id in slot s), for layers placed by
+                `TPU_EXPERT_PLACEMENT`. Remapping runs on the host in
+                `HostSnapshot.wait()` so the compiled forward is unchanged.
         """
         # vLLM accepts --enable-return-routed-experts for a model without MoE
         # layers, so the empty case is reachable from the command line.
@@ -136,6 +150,17 @@ class TPURoutedExpertsCapturer(RoutedExpertsCapturer):
         self._copies_to_host = copies_to_host
         self._num_gathered_dp_ranks = num_gathered_dp_ranks
         self._gathered_rows_index = gathered_rows_index
+        num_layers = self.shape_per_token[0]
+        self._slot_to_logical: dict[int, torch.Tensor] = {}
+        for layer_id, order in (placed_expert_orders or {}).items():
+            if not (0 <= layer_id < num_layers):
+                raise IndexError(
+                    f"placed_expert_orders layer_id {layer_id} out of range "
+                    f"[0, {num_layers})"
+                )
+            self._slot_to_logical[layer_id] = torch.tensor(
+                order, dtype=self.output_dtype, device="cpu"
+            )
         # The MoE layers that wrote expert ids in the latest forward;
         # `check_forward` reads and clears it. A compiled forward sets it after
         # every call, to the ids collected while torch.compile traced the
@@ -250,7 +275,11 @@ class TPURoutedExpertsCapturer(RoutedExpertsCapturer):
         that wait.
         """
         self._latest_snapshot = HostSnapshot(
-            self._step_copies, num_tokens, self.shape_per_token, self.output_dtype
+            self._step_copies,
+            num_tokens,
+            self.shape_per_token,
+            self.output_dtype,
+            slot_to_logical=self._slot_to_logical,
         )
         self._step_copies = []
         return self._latest_snapshot.rows

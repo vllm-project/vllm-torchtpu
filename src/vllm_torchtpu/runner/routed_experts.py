@@ -37,6 +37,7 @@ from vllm_torchtpu.distributed.aux_output_connector import (
     num_rejected_rows,
     use_capturer,
 )
+from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
     FUSED_ROUTING_KERNEL_SWITCHES,
     VllmMoERunner,
@@ -189,6 +190,20 @@ def _gathered_dp_rows(model: torch.nn.Module) -> tuple[int, int]:
     return moe_config.dp_size, moe_config.dp_rank
 
 
+def _placed_expert_orders(model: torch.nn.Module) -> dict[int, tuple[int, ...]]:
+    """Maps each placed MoE layer's capture `layer_id` to its slot order
+    (entry s: logical checkpoint expert id in physical slot s)."""
+    orders: dict[int, tuple[int, ...]] = {}
+    for module in model.modules():
+        if not isinstance(module, MoERunner):
+            continue
+        layer = getattr(module, "routed_experts", None)
+        order = None if layer is None else expert_placement.expert_order(layer)
+        if order is not None:
+            orders[module.layer_id] = order
+    return orders
+
+
 @dataclass
 class _StepInputBatch:
     """Stands in for vLLM's `InputBatch` in `prepare_output`: the fields it
@@ -247,6 +262,7 @@ class RoutedExpertsCapture:
             copies_to_host=get_tp_group().is_first_rank,
             num_gathered_dp_ranks=num_gathered_dp_ranks,
             gathered_rows_index=gathered_rows_index,
+            placed_expert_orders=_placed_expert_orders(model),
         )
         # `hbm_reserve_bytes` sizes the tables from the config before the
         # capturer exists, so a row format vLLM changes must fail here.

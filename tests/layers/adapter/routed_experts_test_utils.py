@@ -73,6 +73,7 @@ def make_capturer(
     moe_layer_ids=None,
     num_gathered_dp_ranks=1,
     gathered_rows_index=0,
+    placed_expert_orders=None,
 ):
     """A capturer for MoE layers of the given ids, one per table column by
     default."""
@@ -84,6 +85,7 @@ def make_capturer(
         copies_to_host=copies_to_host,
         num_gathered_dp_ranks=num_gathered_dp_ranks,
         gathered_rows_index=gathered_rows_index,
+        placed_expert_orders=placed_expert_orders,
     )
 
 

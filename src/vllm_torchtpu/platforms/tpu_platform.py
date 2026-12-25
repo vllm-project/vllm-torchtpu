@@ -678,8 +678,6 @@ def _validate_routed_experts_config(vllm_config: "VllmConfig") -> None:
     parallel_config = vllm_config.parallel_config
     unsupported = {
         **_route_misses_engine_tokens(parallel_config),
-        # Placed layers pick expert slots, not checkpoint expert ids.
-        "TPU_EXPERT_PLACEMENT": bool(envs.TPU_EXPERT_PLACEMENT),
         # Under async scheduling the next step starts after every scheduled
         # draft, trimmed ones included, but the step returns no row for a
         # trimmed draft, so vLLM's connector fails the step.

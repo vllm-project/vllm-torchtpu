@@ -18,7 +18,7 @@ parameter by its exact owning vLLM/TorchTPU module class (plus 1D head-sharded
 ``A_log``/``dt_bias`` leaf names), resolving HF source keys via
 ``hf_to_vllm_mapper`` and ``packed_modules_mapping``. Fails closed with
 ``NotImplementedError`` on unsupported layers, quantization, PP/PCP > 1,
-EPLB, LoRA, speculative decoding, DP vocab parallel, custom expert placement,
+EPLB, LoRA, speculative decoding, DP vocab parallel, hierarchical EP,
 active vision/MTP, or unclaimed parameters. No top-level JAX imports (``utils``
 is imported lazily in ``_resolve_parallel`` only when ``parallel_config`` is
 supplied).
@@ -304,10 +304,6 @@ def _check_supported(
         if int(getattr(eplb_cfg, "num_redundant_experts", 0) or 0) > 0:
             raise NotImplementedError("EPLB redundant experts are not supported.")
 
-    if envs.TPU_EXPERT_PLACEMENT:
-        raise NotImplementedError(
-            f"TPU_EXPERT_PLACEMENT={envs.TPU_EXPERT_PLACEMENT!r} is not supported."
-        )
     if envs.TPU_MOE_HIERARCHICAL_EP:
         raise NotImplementedError("TPU_MOE_HIERARCHICAL_EP is not supported.")
 

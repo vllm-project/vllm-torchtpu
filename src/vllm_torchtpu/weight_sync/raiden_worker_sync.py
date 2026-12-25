@@ -50,7 +50,9 @@ from vllm_torchtpu.weight_sync.weight_conversion import (
     validate_manifest,
 )
 from vllm_torchtpu.weight_sync.weight_installer import (
+    PlacedParamSpec,
     ShardingCoords,
+    collect_placed_param_specs,
     extract_sharding_map,
     validate_stripes,
 )
@@ -631,6 +633,247 @@ def weight_mesh_shapes(
     return {v.name: _variable_mesh_shape(v) for v in variables}
 
 
+_FP4_PACKED_DTYPE = getattr(torch, "float4_e2m1fn_x2", None)
+
+
+@dataclass(frozen=True)
+class _EpPermutePlan:
+    """Precomputed uneven ``all_to_all_single`` schedule for one EP rank."""
+
+    ep_size: int
+    ep_rank: int
+    send_indices: tuple[int, ...]
+    send_splits: tuple[int, ...]
+    recv_splits: tuple[int, ...]
+    recv_reorder: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class _PlacementAction:
+    """One post-H2D in-place permutation for a placed MoE parameter."""
+
+    name: str
+    tensor: torch.Tensor
+    dim: int
+    order: tuple[int, ...]
+    ep_plan: _EpPermutePlan | None = None
+
+
+def _build_ep_permute_plan(
+    order: tuple[int, ...], ep_size: int, ep_rank: int
+) -> _EpPermutePlan:
+    """Compute send/recv splits and local index permutations for one EP rank.
+
+    After Raiden H2D finishes, EP rank ``r`` holds logical experts
+    ``[r * local_e .. (r + 1) * local_e - 1]``. After this plan executes, rank
+    ``r`` holds ``order[r * local_e : (r + 1) * local_e]`` in slot order.
+    """
+    num_experts = len(order)
+    if ep_size < 1 or not (0 <= ep_rank < ep_size):
+        raise ValueError(
+            f"Invalid EP coordinates for expert placement: ep_rank={ep_rank}, "
+            f"ep_size={ep_size}."
+        )
+    if num_experts % ep_size != 0:
+        raise ValueError(
+            f"Expert placement order length {num_experts} is not divisible "
+            f"by ep_size={ep_size}."
+        )
+    local_e = num_experts // ep_size
+    slot_of = [0] * num_experts
+    for slot, expert in enumerate(order):
+        slot_of[expert] = slot
+
+    send_entries: list[tuple[int, int, int]] = []
+    send_splits = [0] * ep_size
+    base = ep_rank * local_e
+    for j in range(local_e):
+        slot = slot_of[base + j]
+        dst_rank = slot // local_e
+        send_splits[dst_rank] += 1
+        send_entries.append((dst_rank, slot, j))
+    send_entries.sort()
+    send_indices = tuple(j for _, _, j in send_entries)
+
+    held = order[base : base + local_e]
+    recv_splits = [0] * ep_size
+    by_src: list[list[int]] = [[] for _ in range(ep_size)]
+    for dst_local, expert in enumerate(held):
+        src_rank = expert // local_e
+        recv_splits[src_rank] += 1
+        by_src[src_rank].append(dst_local)
+    arrival_dst_locals = [d for bucket in by_src for d in bucket]
+    recv_reorder = [0] * local_e
+    for arrival_pos, dst_local in enumerate(arrival_dst_locals):
+        recv_reorder[dst_local] = arrival_pos
+
+    return _EpPermutePlan(
+        ep_size=ep_size,
+        ep_rank=ep_rank,
+        send_indices=send_indices,
+        send_splits=tuple(send_splits),
+        recv_splits=tuple(recv_splits),
+        recv_reorder=tuple(recv_reorder),
+    )
+
+
+def _as_permute_view(t: torch.Tensor) -> tuple[torch.Tensor, bool]:
+    """Return a tensor view safe for ``index_select`` / ``all_to_all_single``.
+
+    Packed 4-bit ``float4_e2m1fn_x2`` tensors are converted/viewed as ``uint8``
+    bytes with the same leading expert axis and restored before copying back.
+    """
+    if _FP4_PACKED_DTYPE is not None and t.dtype == _FP4_PACKED_DTYPE:
+        if t.device.type == "tpu":
+            try:
+                from vllm_torchtpu.layers.adapter.fused_moe import (
+                    fp4_to_packed_bytes,
+                )
+
+                return fp4_to_packed_bytes(t), True
+            except ImportError:
+                pass
+        return t.view(torch.uint8), True
+    return t, False
+
+
+def _restore_from_permute_view(
+    t: torch.Tensor, target: torch.Tensor, used_byte_view: bool
+) -> torch.Tensor:
+    if not used_byte_view:
+        return t
+    if target.device.type == "tpu":
+        try:
+            from vllm_torchtpu.layers.adapter.fused_moe import (
+                packed_bytes_to_fp4,
+            )
+
+            return packed_bytes_to_fp4(t)
+        except ImportError:
+            pass
+    return t.view(target.dtype)
+
+
+def _permute_tensor_local_inplace(
+    tensor: torch.Tensor, dim: int, order: tuple[int, ...]
+) -> None:
+    """Permute ``tensor`` along ``dim`` in place, preserving ``data_ptr()``."""
+    work, used_byte_view = _as_permute_view(tensor)
+    idx = torch.tensor(order, dtype=torch.long, device=work.device)
+    permuted = work.index_select(dim, idx)
+    tensor.copy_(_restore_from_permute_view(permuted, tensor, used_byte_view))
+
+
+def _permute_tensor_ep_inplace(
+    tensor: torch.Tensor, plan: _EpPermutePlan, ep_group: Any
+) -> None:
+    """Redistribute dim-0 experts across EP ranks in place (keeps ``data_ptr()``)."""
+    work, used_byte_view = _as_permute_view(tensor)
+    send_idx = torch.tensor(plan.send_indices, dtype=torch.long, device=work.device)
+    send_buf = work.index_select(0, send_idx).contiguous()
+    recv_buf = torch.empty_like(send_buf)
+    if callable(ep_group):
+        ep_group(
+            recv_buf,
+            send_buf,
+            list(plan.recv_splits),
+            list(plan.send_splits),
+        )
+    else:
+        pg = getattr(ep_group, "device_group", ep_group)
+        torch.distributed.all_to_all_single(
+            recv_buf,
+            send_buf,
+            output_split_sizes=list(plan.recv_splits),
+            input_split_sizes=list(plan.send_splits),
+            group=pg,
+        )
+    recv_idx = torch.tensor(plan.recv_reorder, dtype=torch.long, device=work.device)
+    final_work = recv_buf.index_select(0, recv_idx)
+    tensor.copy_(_restore_from_permute_view(final_work, tensor, used_byte_view))
+
+
+def _build_placement_actions(
+    model: torch.nn.Module,
+    variables: Sequence[BoundVariable],
+    shard_index_fn: Callable[[BoundVariable], int],
+    *,
+    ep_rank: int,
+) -> list[_PlacementAction]:
+    """Build post-H2D permutation actions for every bound placed MoE parameter."""
+    placed_specs: dict[str, PlacedParamSpec] = collect_placed_param_specs(model)
+    if not placed_specs:
+        return []
+
+    actions: list[_PlacementAction] = []
+    for var in variables:
+        spec = placed_specs.get(var.name)
+        if spec is None:
+            continue
+        num_experts = len(spec.order)
+        if spec.order == tuple(range(num_experts)):
+            continue
+        if spec.kind == "router":
+            if var.shard_dim is not None:
+                raise NotImplementedError(
+                    f"{var.name}: sharded router tensor (shard_dim={var.shard_dim}) "
+                    "is not supported with TPU_EXPERT_PLACEMENT."
+                )
+            actions.append(
+                _PlacementAction(
+                    name=var.name,
+                    tensor=var.tensor,
+                    dim=spec.expert_dim,
+                    order=spec.order,
+                )
+            )
+        else:
+            if var.global_shape[0] != num_experts:
+                raise ValueError(
+                    f"{var.name}: global expert count {var.global_shape[0]} != "
+                    f"placement length {num_experts}."
+                )
+            if var.shard_domain == DOMAIN_EP and var.num_shards > 1:
+                if var.shard_dim != 0:
+                    raise NotImplementedError(
+                        f"{var.name}: EP-sharded placed expert must shard dim 0, "
+                        f"got shard_dim={var.shard_dim}."
+                    )
+                raiden_rank = shard_index_fn(var)
+                if raiden_rank != ep_rank:
+                    raise RuntimeError(
+                        f"{var.name}: Raiden EP shard index {raiden_rank} != "
+                        f"worker ep_rank {ep_rank}; cannot apply TPU_EXPERT_PLACEMENT."
+                    )
+                actions.append(
+                    _PlacementAction(
+                        name=var.name,
+                        tensor=var.tensor,
+                        dim=0,
+                        order=spec.order,
+                        ep_plan=_build_ep_permute_plan(
+                            spec.order, var.num_shards, ep_rank
+                        ),
+                    )
+                )
+            elif var.tensor.shape[0] == num_experts:
+                actions.append(
+                    _PlacementAction(
+                        name=var.name,
+                        tensor=var.tensor,
+                        dim=0,
+                        order=spec.order,
+                    )
+                )
+            else:
+                raise NotImplementedError(
+                    f"{var.name}: placed expert with local dim 0={var.tensor.shape[0]} "
+                    f"!= {num_experts} and shard_domain={var.shard_domain!r} "
+                    "is not supported."
+                )
+    return actions
+
+
 class RaidenWorkerSync:
     """Per-worker live parameter binding and metadata publisher for Raiden."""
 
@@ -648,6 +891,7 @@ class RaidenWorkerSync:
         bind_ip: str | None = None,
         auto_h2d: bool = True,
         delta_layers: Mapping[str, Any] | None = None,
+        ep_group: Any = None,
     ) -> None:
         """Initialize a per-worker Raiden sync handle.
 
@@ -693,6 +937,8 @@ class RaidenWorkerSync:
         self._bound_model: torch.nn.Module | None = None
         self._bound_ptrs: list[int] = []
         self._bound_specs: list[tuple[tuple[int, ...], torch.dtype]] = []
+        self._placement_actions: list[_PlacementAction] = []
+        self._ep_group: Any = ep_group
         self._sync: Any = None
 
     @property
@@ -856,11 +1102,25 @@ class RaidenWorkerSync:
         nbytes = sum(t.numel() * t.element_size() for t in tensors)
         ptrs = [t.data_ptr() for t in tensors]
         specs = [(tuple(t.shape), t.dtype) for t in tensors]
+        placement_actions = _build_placement_actions(
+            model,
+            variables,
+            self._shard_index,
+            ep_rank=self.coords.ep_rank,
+        )
         # Resolve delta_layers before tearing down any existing synchronizer so
         # a bad spec fails cleanly. Only pass the kwarg when enabled to stay
         # compatible with older tpu_sync wheels.
         delta_kwargs: dict[str, Any] = {}
         if self._delta_layers:
+            placed_names = {a.name for a in placement_actions}
+            delta_placed = sorted(placed_names & set(self._delta_layers))
+            if delta_placed:
+                raise NotImplementedError(
+                    f"{self.job_name}: delta_layers is not supported for "
+                    f"TPU_EXPERT_PLACEMENT parameters {delta_placed} (post-H2D "
+                    "placement permutes bound buffers into physical slot order)."
+                )
             delta_kwargs["delta_layers"] = self._resolve(self._delta_layers, variables)
         if self._sync is not None and specs != self._bound_specs:
             self.shutdown()
@@ -930,6 +1190,7 @@ class RaidenWorkerSync:
         self._bound_model = model
         self._bound_ptrs = ptrs
         self._bound_specs = specs
+        self._placement_actions = placement_actions
 
     def shutdown(self) -> None:
         sync = self._sync
@@ -938,6 +1199,7 @@ class RaidenWorkerSync:
         self._bound_model = None
         self._bound_ptrs = []
         self._bound_specs = []
+        self._placement_actions = []
         if sync is not None:
             sync.shutdown()
 
@@ -978,6 +1240,29 @@ class RaidenWorkerSync:
                     "re-run init_weight_transfer_engine() / bind() before updating."
                 )
 
+    def _resolve_ep_group(self) -> Any:
+        if self._ep_group is not None:
+            return self._ep_group
+        from vllm.distributed.parallel_state import get_ep_group
+
+        return get_ep_group().device_group
+
+    def _apply_expert_placement(self) -> None:
+        """Permute placed MoE routers and experts in place after Raiden H2D."""
+        if not self._placement_actions:
+            return
+        ep_group: Any = None
+        with torch.no_grad():
+            for action in self._placement_actions:
+                if action.ep_plan is not None:
+                    if ep_group is None:
+                        ep_group = self._resolve_ep_group()
+                    _permute_tensor_ep_inplace(action.tensor, action.ep_plan, ep_group)
+                else:
+                    _permute_tensor_local_inplace(
+                        action.tensor, action.dim, action.order
+                    )
+
     def h2d(self, uuid: int) -> None:
         sync = self._require("h2d()")
         if (
@@ -999,6 +1284,9 @@ class RaidenWorkerSync:
         from vllm_torchtpu.utils import synchronize_device
 
         synchronize_device()
+        if self._placement_actions:
+            self._apply_expert_placement()
+            synchronize_device()
         logger.info(
             "[raiden_sync] %s: h2d complete in %.2fs (uuid=%s).",
             self.job_name,

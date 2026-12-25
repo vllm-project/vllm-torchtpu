@@ -2058,7 +2058,6 @@ class TestRoutedExpertsConfigValidation:
                 {"MOE_FUSED_EP_KERNEL_IMPL": "adaptive"},
                 "MOE_FUSED_EP_KERNEL_IMPL=adaptive",
             ),
-            ({}, {"TPU_EXPERT_PLACEMENT": "/tmp/p.json"}, "TPU_EXPERT_PLACEMENT"),
             (
                 {
                     "speculative_config": SimpleNamespace(
@@ -2088,6 +2087,11 @@ class TestRoutedExpertsConfigValidation:
                 )
             )
         )
+
+    def test_expert_placement_passes(self, monkeypatch):
+        """Placed layers remap physical slot ids back to logical expert ids on host."""
+        monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "/tmp/p.json")
+        _validate_routed_experts_config(self._config())
 
     def test_data_parallel_passes(self):
         """Each DP rank returns its own rows."""
