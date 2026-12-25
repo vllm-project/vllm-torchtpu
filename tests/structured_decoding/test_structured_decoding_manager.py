@@ -50,6 +50,9 @@ def make_manager(
         _pcp_enabled=pcp_enabled,
         _mtp_enabled=mtp_enabled,
         _mtp_prefill_only=pcp_enabled and mtp_enabled,
+        _unfenced_h2d_sources=[],
+        _free_h2d_sources={},
+        _registered_h2d_sources=set(),
     )
     return StructuredDecodingManager(runner)
 
@@ -292,6 +295,66 @@ class TestPrepareStructuredDecodingInput:
         assert bitmask[0].tolist() == row(10)
         assert bitmask[1].tolist() == [0, 0]
         assert bitmask[2].tolist() == row(20)
+
+    def test_uploads_without_blocking_and_isolates_chunks(self, h2d_copies):
+        manager = make_manager(req_id_to_index={"req0": 0, "req1": 1})
+        logits = torch.zeros(4, VOCAB_SIZE)
+        copies = h2d_copies(
+            "vllm_torchtpu/structured_decoding/structured_decoding_manager.py"
+        )
+
+        first = make_grammar_output(["req0"], [row(10)])
+        second = make_grammar_output(["req0", "req1"], [row(20), row(21)])
+        req1, bm1, _ = manager.prepare_structured_decoding_input(logits, first, 0, 2)
+        req2, bm2, _ = manager.prepare_structured_decoding_input(logits, second, 0, 2)
+
+        assert copies.blocking == []
+        assert copies.non_blocking == []
+        assert copies.staged == [(4, 1), (4, 2), (4, 1), (4, 2)]
+
+        # Chunk 2 must not overwrite chunk 1's still-unfenced host buffers.
+        assert req1.data_ptr() != req2.data_ptr()
+        assert bm1.data_ptr() != bm2.data_ptr()
+        assert req1.data_ptr() != manager.require_structured_out_cpu.data_ptr()
+        assert bm1.data_ptr() != manager.grammar_bitmask_cpu.data_ptr()
+        assert req1[:, 0].tolist() == [True, False, False, False]
+        assert bm1[0].tolist() == row(10)
+        assert bm1[1].tolist() == [0, 0]
+        assert bm2[0].tolist() == row(20)
+        assert bm2[1].tolist() == row(21)
+
+        staged = manager.runner._unfenced_h2d_sources
+        assert [host.data_ptr() for host, _ in staged] == [
+            req1.data_ptr(),
+            bm1.data_ptr(),
+            req2.data_ptr(),
+            bm2.data_ptr(),
+        ]
+        assert all(
+            host.ndim == 1 and id(host) in manager.runner._registered_h2d_sources
+            for host, _ in staged
+        )
+
+        # Once the fence releases them, the 1D buffers are recycled and zeroed.
+        for _, release_cb in staged:
+            release_cb()
+        staged.clear()
+        assert len(manager.runner._free_h2d_sources[(4, torch.bool)]) == 2
+        assert len(manager.runner._free_h2d_sources[(8, torch.int32)]) == 2
+
+        third = make_grammar_output(["req1"], [row(30)])
+        req3, bm3, _ = manager.prepare_structured_decoding_input(logits, third, 0, 2)
+        assert req3.data_ptr() in {req1.data_ptr(), req2.data_ptr()}
+        assert bm3.data_ptr() in {bm1.data_ptr(), bm2.data_ptr()}
+        assert req3[:, 0].tolist() == [False, True, False, False]
+        assert bm3[0].tolist() == [0, 0]
+        assert bm3[1].tolist() == row(30)
+
+        # The unstructured-chunk fast path still skips H2D uploads.
+        empty = make_grammar_output(["other"], [row(99)])
+        manager.prepare_structured_decoding_input(logits, empty, 0, 2)
+        assert copies.blocking == []
+        assert len(copies.staged) == 6
 
 
 class TestStructuredDecode:
@@ -664,6 +727,103 @@ class TestPrepareSpecStructuredDecodingInput:
         assert require_bonus[:, 0].tolist() == [False, True]
         assert bonus_bitmask[0].tolist() == [0, 0]
         assert bonus_bitmask[1].tolist() == row(31)
+
+    def test_uploads_without_blocking_and_isolates_chunks(self, h2d_copies):
+        manager = make_manager(
+            num_spec_tokens=1, req_id_to_index={"req0": 0, "req1": 1}
+        )
+        target_logits = torch.zeros(4, VOCAB_SIZE)
+        bonus_logits = torch.zeros(2, VOCAB_SIZE)
+        copies = h2d_copies(
+            "vllm_torchtpu/structured_decoding/structured_decoding_manager.py"
+        )
+
+        first = make_grammar_output(["req0"], [row(10), row(11)])
+        req_t1, bm_t1, req_b1, bm_b1, _ = (
+            manager.prepare_spec_structured_decoding_input(
+                target_logits,
+                bonus_logits,
+                first,
+                {"req0": [1]},
+                np.array([1, 0], dtype=np.int32),
+                0,
+                2,
+            )
+        )
+        second = make_grammar_output(
+            ["req0", "req1"], [row(20), row(21), row(30), row(31)]
+        )
+        req_t2, bm_t2, req_b2, bm_b2, _ = (
+            manager.prepare_spec_structured_decoding_input(
+                target_logits,
+                bonus_logits,
+                second,
+                {"req0": [2], "req1": [3]},
+                np.array([1, 1], dtype=np.int32),
+                0,
+                2,
+            )
+        )
+        third = make_grammar_output(["req0"], [row(40), row(99)])
+        req_t3, bm_t3, req_b3, bm_b3, _ = (
+            manager.prepare_spec_structured_decoding_input(
+                None, bonus_logits, third, {}, None, 0, 2
+            )
+        )
+
+        assert copies.blocking == []
+        assert copies.non_blocking == []
+        assert copies.staged == [
+            (4, 1),
+            (4, 2),
+            (2, 1),
+            (2, 2),
+            (4, 1),
+            (4, 2),
+            (2, 1),
+            (2, 2),
+            (2, 1),
+            (2, 2),
+        ]
+        assert req_t1 is not None and bm_t1 is not None
+        assert req_t2 is not None and bm_t2 is not None
+        assert req_t3 is None and bm_t3 is None
+
+        # Earlier unfenced chunks remain intact and never alias shared `*_cpu`.
+        assert len({bm_t1.data_ptr(), bm_t2.data_ptr()}) == 2
+        assert len({req_t1.data_ptr(), req_t2.data_ptr()}) == 2
+        assert len({bm_b1.data_ptr(), bm_b2.data_ptr(), bm_b3.data_ptr()}) == 3
+        assert len({req_b1.data_ptr(), req_b2.data_ptr(), req_b3.data_ptr()}) == 3
+        assert bm_t1.data_ptr() != manager.target_grammar_bitmask_cpu.data_ptr()
+        assert bm_b1.data_ptr() != manager.grammar_bitmask_cpu.data_ptr()
+
+        assert req_t1[:, 0].tolist() == [True, False, False, False]
+        assert bm_t1[0].tolist() == row(10)
+        assert bm_t1[1].tolist() == [0, 0]
+        assert req_b1[:, 0].tolist() == [True, False]
+        assert bm_b1[0].tolist() == row(11)
+        assert bm_b1[1].tolist() == [0, 0]
+        assert bm_t2[0].tolist() == row(20)
+        assert bm_t2[1].tolist() == row(30)
+        assert bm_b2[0].tolist() == row(21)
+        assert bm_b2[1].tolist() == row(31)
+        assert req_b3[:, 0].tolist() == [True, False]
+        assert bm_b3[0].tolist() == row(40)
+        assert bm_b3[1].tolist() == [0, 0]
+
+        staged = manager.runner._unfenced_h2d_sources
+        assert len(staged) == 10
+        assert all(
+            host.ndim == 1 and id(host) in manager.runner._registered_h2d_sources
+            for host, _ in staged
+        )
+        for _, release_cb in staged:
+            release_cb()
+        staged.clear()
+        assert len(manager.runner._free_h2d_sources[(4, torch.bool)]) == 2
+        assert len(manager.runner._free_h2d_sources[(8, torch.int32)]) == 2
+        assert len(manager.runner._free_h2d_sources[(2, torch.bool)]) == 3
+        assert len(manager.runner._free_h2d_sources[(4, torch.int32)]) == 3
 
 
 @contextlib.contextmanager
