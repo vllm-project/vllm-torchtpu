@@ -83,13 +83,16 @@ def test_tier_run_starts_at_the_hbm_hit_and_fields_stop_at_cap():
     assert lookup_log.summarize(None, None, [T], [T], 0, 1)["hbm_attn"] is None
 
 
-def test_hbm_presence_reads_the_block_pool_per_group():
+def test_hbm_presence_reads_the_block_pool_per_group(monkeypatch):
     from vllm import SamplingParams
     from vllm.utils.hashing import sha256
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
     from vllm.v1.request import Request
 
+    from tests.mamba_manager_test_utils import pin_upstream_block_pool
+
+    pin_upstream_block_pool(monkeypatch)
     init_none_hash(sha256)
     req = Request(
         "r",
@@ -726,6 +729,9 @@ def test_wrapped_mamba_spec_classified_as_state_in_record_hbm_and_log_lookup(
     )
     from vllm.v1.request import Request
 
+    from tests.mamba_manager_test_utils import pin_upstream_block_pool
+
+    pin_upstream_block_pool(monkeypatch)
     init_none_hash(sha256)
     attn_spec = FullAttentionSpec(
         block_size=BS, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
