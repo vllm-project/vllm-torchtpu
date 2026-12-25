@@ -196,6 +196,50 @@ class FusedQkvTest(parameterized.TestCase):
             strict_reference(model.config, *args, kv_layout=kv_layout),
         )
 
+    @parameterized.named_parameters(
+        *(
+            (f"_{name}_{layout.symbol}", name, layout)
+            for name, layout in itertools.product(
+                ("qwen3_5_tp8", "gpt_oss_tp4"), KV_LAYOUTS
+            )
+        )
+    )
+    def test_kernel_matches_reference_kv_scales(
+        self, name: str, kv_layout: rpa_configs.KVLayout
+    ) -> None:
+        """Distinct non-unit k_scale and v_scale match reference in both layouts."""
+        model = models.BY_NAME[name]
+        model = dataclasses.replace(
+            model,
+            config=dataclasses.replace(model.config, k_scale=0.5, v_scale=2.0),
+        )
+        args = models.make_exact_inputs(model, 128)
+        self.assert_exact(
+            f"{model.name} k_scale=0.5 v_scale=2.0 {kv_layout}",
+            run_kernel(model, *args, kv_layout=kv_layout),
+            strict_reference(model.config, *args, kv_layout=kv_layout),
+        )
+
+    def test_kernel_matches_reference_bf16_rms_noscale(self) -> None:
+        """bf16 fused_qkv supports input_norm=rms_noscale with input_norm_w=None."""
+        model = dataclasses.replace(
+            models.GPT_OSS_TP4,
+            config=dataclasses.replace(
+                models.GPT_OSS_TP4.config,
+                input_norm=model_config.Norm.RMS_NOSCALE,
+            ),
+        )
+        x, residual, weights, cos, sin = models.make_exact_inputs(model, 128)
+        assert residual is not None
+        # Scale x + residual from +-1 to +-2 so 1/rms is ~0.5 (not ~1) while
+        # keeping the sum of squares exact; skipping the norm then fails.
+        args = (x * 2, residual * 2, weights._replace(input_norm_w=None), cos, sin)
+        self.assert_exact(
+            f"{model.name} rms_noscale",
+            run_kernel(model, *args),
+            strict_reference(model.config, *args),
+        )
+
     @parameterized.named_parameters(*((f"_{m.name}", m.name) for m in models.MODELS))
     def test_kernel_matches_reference_bf16_rope(self, name: str) -> None:
         """With rope_precision=bf16, the kernel still computes Numerics.KERNEL."""

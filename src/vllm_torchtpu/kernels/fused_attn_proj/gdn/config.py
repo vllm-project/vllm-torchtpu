@@ -102,6 +102,9 @@ class FusedGdnConfig:
         m = self.model
         num_lanes = pltpu.get_tpu_info().num_lanes
         assert m.fp8, "fused_gdn is fp8-only"
+        assert m.input_norm != model_config.Norm.RMS_NOSCALE, (
+            "rms_noscale input_norm is not supported with fp8 weights"
+        )
         assert (residual is not None) == m.residual
         assert self.num_tokens % num_lanes == 0, "pad T to a multiple of 128"
         assert m.head_dim == num_lanes

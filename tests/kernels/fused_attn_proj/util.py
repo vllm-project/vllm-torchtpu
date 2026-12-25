@@ -66,7 +66,7 @@ def opcode(line: str) -> str:
 def is_same_layout_copy(line: str) -> bool:
     """Whether an HLO copy is a prefetch: only its memory space changes."""
     shapes = re.findall(r"\w+\[[\d,]*\]\{[^}]*\}", _rhs(line))[:2]
-    return len({re.sub(r"S\(\d\)", "", s) for s in shapes}) == 1
+    return len(shapes) == 2 and len({re.sub(r"S\(\d\)", "", s) for s in shapes}) == 1
 
 
 def _rhs(line: str) -> str:

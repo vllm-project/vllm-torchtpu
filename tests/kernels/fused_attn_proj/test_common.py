@@ -141,20 +141,19 @@ class NormTest(_ReferenceTest):
         np.testing.assert_array_equal(got, bits | (bits << 16))
 
 
-class QuantTest(_ReferenceTest):
-    def test_quantize_fp8_per_token(self):
-        # vllm_torchtpu quantized_matmul/util.py quantize_block(x, axis=-1).
-        x = self.x.at[0].set(0)
-        abs_max = jnp.max(jnp.abs(x), axis=-1, keepdims=True)
-        scale = abs_max / jnp.finfo(quantized_matmul.F8).max.astype(jnp.float32)
-        scale = jnp.where(scale == 0, 1.0, scale)
-        want = (
-            (x / scale)
-            .clip(-quantized_matmul.F8_MAX, quantized_matmul.F8_MAX)
-            .astype(quantized_matmul.F8)
-        )
-        got, got_scale = quantized_matmul.quantize_fp8_per_token(x)
-        util.assert_equal(got_scale, scale)
+class QuantTest(_ReferenceTest, parameterized.TestCase):
+    @parameterized.parameters(0.5, 2.0, 0.3)
+    def test_quantize_fp8_per_tensor(self, scale: float) -> None:
+        # layers/core/quantization.py: static_per_tensor_quantize_tensor.
+        # Include values beyond the fp8 range after dividing to exercise clamping.
+        extremes = jnp.array([-1000.0, -300.0, 0.0, 300.0, 1000.0], self.x.dtype)
+        x = self.x.at[0, 0, :5].set(extremes)
+        info = jnp.finfo(jnp.float8_e4m3fn)
+        want = jnp.clip(
+            x.astype(jnp.float32) / scale, float(info.min), float(info.max)
+        ).astype(jnp.float8_e4m3fn)
+        got = quantized_matmul.quantize_fp8_per_tensor(x, scale)
+        self.assertEqual(got.dtype, jnp.float8_e4m3fn)
         util.assert_equal(got, want)
 
 
