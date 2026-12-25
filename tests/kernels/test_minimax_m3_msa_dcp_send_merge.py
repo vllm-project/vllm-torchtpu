@@ -302,6 +302,33 @@ def test_order_ends_with_own_head():
     assert order[0][0] == 3 and order[2][0] == 2
 
 
+@pytest.mark.parametrize("pairs,tokens", [(False, 16), (True, 32), (True, 96)])
+def test_finish_in_place_same_bits(monkeypatch, pairs, tokens):
+    """`finish` reading the partials in place gives the copying form's bits
+    (interpret mode; every rank, NaN in the unused own slot of a raw recv)."""
+    from vllm_torchtpu import envs
+
+    rng = np.random.default_rng(tokens)
+    local = G * HG // N
+    out = jnp.asarray(rng.standard_normal((G * HG, tokens, D)), jnp.bfloat16)
+    lse = jnp.asarray(3 * rng.standard_normal((G * HG, tokens)), jnp.float32)
+    recv = jnp.asarray(rng.standard_normal((N, local, tokens, D)), jnp.bfloat16)
+    recv_lse = jnp.asarray(3 * rng.standard_normal((N, local, tokens)), jnp.float32)
+    for rank in range(N):
+        r_o, r_l = recv, recv_lse
+        if not pairs:  # no peer writes a rank's own slot
+            r_o, r_l = r_o.at[rank].set(jnp.nan), r_l.at[rank].set(jnp.nan)
+        got = []
+        for spec in ("", f"{tokens}-{tokens}"):
+            monkeypatch.setattr(envs, msa_dcp_send_merge.IN_PLACE_ENV, spec)
+            y = msa_dcp_send_merge.finish(
+                out, lse, r_o, r_l, rank, num_kv_heads=G, pairs=pairs, interpret=True
+            )
+            got.append(np.asarray(y).view(np.uint16))
+        assert np.isfinite(got[0].view(jnp.bfloat16)).all()
+        np.testing.assert_array_equal(got[0], got[1])
+
+
 def test_order_heads_select_same_values(monkeypatch):
     """The one-hot select puts the selections in each rank's call order as
     `jnp.take` does (ids incl. -1 padding, a fault: the identity order)."""
@@ -310,8 +337,7 @@ def test_order_heads_select_same_values(monkeypatch):
     table = msa_dcp_send_merge.order_table(None, G * HG, G, N)
     sel = np.random.default_rng(0).integers(-1, 5000, (16, G, TOPK)).astype(np.int32)
     for spec in ("", "16-16"):
-        monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT", spec,
-                            raising=False)
+        monkeypatch.setattr(envs, msa_dcp_send_merge.ORDER_SELECT_ENV, spec)
         for rank in range(N):
             order = jnp.asarray(table[rank])
             got = jax.jit(msa_dcp_send_merge.order_heads)(jnp.asarray(sel), order)

@@ -61,6 +61,7 @@ EARLY_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY"
 STAGE_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE"
 CHUNKS_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS"
 ORDER_SELECT_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT"
+IN_PLACE_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_FINISH_IN_PLACE"
 DCP = 8
 _LANES = 128
 
@@ -230,6 +231,18 @@ def head_order(
     return order[jnp.asarray(rank, jnp.int32)]
 
 
+def finish_in_place_applies(num_tokens: int) -> bool:
+    """Whether `finish` reads the partials in place, from VMEM operands,
+    instead of copying them into its scratch (same bits;
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_FINISH_IN_PLACE token intervals, read at
+    trace time). The attention leaves its outputs in VMEM at small token
+    counts; above them XLA would copy them back into VMEM itself."""
+    from vllm_torchtpu import envs
+
+    spans = _intervals(IN_PLACE_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_FINISH_IN_PLACE)
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
+
+
 def order_heads(selected: jax.Array, order: jax.Array) -> jax.Array:
     """``selected [T, G, K]`` in a call's head order (`head_order`):
     ``selected[:, order]``. At token counts in
@@ -284,6 +297,7 @@ def _call(
     dcp: int,
     pairs: bool,
     interpret: bool,
+    in_place: bool = False,
 ):
     local = num_q_heads // dcp
     q_per_head = num_q_heads // num_kv_heads
@@ -298,18 +312,12 @@ def _call(
     rows = num_parts * local  # weight rows: partial p's head h at p * local + h
 
     def kernel(
-        rank_ref,
-        o_hbm,
-        lse_hbm,
-        recv_hbm,
-        recv_lse_hbm,
-        had_ref,
-        y_ref,
-        part_o,
-        part_l,
-        fac_ref,
-        sems,
+        rank_ref, o_hbm, lse_hbm, recv_hbm, recv_lse_hbm, had_ref, y_ref, *scratch
     ):
+        if in_place:
+            (fac_ref,) = scratch
+        else:
+            parts_o, parts_l, fac_ref, sems = scratch
         me = rank_ref[0]
         if pairs:
             sib = me + 1 - 2 * jax.lax.rem(me, 2)
@@ -323,24 +331,55 @@ def _call(
         mine = pl.ds(
             pl.multiple_of(own_base + jax.lax.rem(me, blocks) * local, local), local
         )
-        copies = [
-            pltpu.make_async_copy(o_hbm.at[mine], part_o.at[own], sems.at[0, 0]),
-            pltpu.make_async_copy(lse_hbm.at[mine], part_l.at[own], sems.at[0, 1]),
-        ]
-        for c in copies:
-            c.start()
-        for p, d in zip(slots, srcs):
-            for n, (src, dst) in enumerate(
-                ((recv_hbm.at[d], part_o.at[p]), (recv_lse_hbm.at[d], part_l.at[p]))
-            ):
-                c = pltpu.make_async_copy(src, dst, sems.at[1, n])
+        if in_place:
+            # The partials stay where the attention left them (VMEM; the refs
+            # keep the copying form's names): partial p is this rank's own
+            # block or a peer's received one.
+            if pairs:
+                peer = dict(zip(slots, srcs))
+
+                def part_o(p, h):
+                    return o_hbm[mine.start + h] if p == own else recv_hbm[peer[p], h]
+
+                lse = jnp.stack([lse_hbm[mine]] + [recv_lse_hbm[d] for d in srcs])
+            else:
+
+                def part_o(p, h):
+                    return jnp.where(me == p, o_hbm[mine.start + h], recv_hbm[p, h])
+
+                lse = jnp.stack(
+                    [
+                        jnp.where(me == p, lse_hbm[mine], recv_lse_hbm[p])
+                        for p in range(dcp)
+                    ]
+                )
+        else:
+            copies = [
+                pltpu.make_async_copy(o_hbm.at[mine], parts_o.at[own], sems.at[0, 0]),
+                pltpu.make_async_copy(lse_hbm.at[mine], parts_l.at[own], sems.at[0, 1]),
+            ]
+            for c in copies:
                 c.start()
-                copies.append(c)
-        for c in copies:
-            c.wait()
+            for p, d in zip(slots, srcs):
+                for n, (src, dst) in enumerate(
+                    (
+                        (recv_hbm.at[d], parts_o.at[p]),
+                        (recv_lse_hbm.at[d], parts_l.at[p]),
+                    )
+                ):
+                    c = pltpu.make_async_copy(src, dst, sems.at[1, n])
+                    c.start()
+                    copies.append(c)
+            for c in copies:
+                c.wait()
+
+            def part_o(p, h):
+                return parts_o[p, h]
+
+            lse = parts_l[...]
 
         # `msa_dcp_merge_rh._call_direct`'s arithmetic (keep the two in step).
-        lse = part_l[...][:, :, :T]  # [parts, local, T]
+        lse = lse[:, :, :T]  # [parts, local, T]
         peak = jnp.max(lse, axis=0)
         peak = jnp.where(jnp.isinf(peak), 0.0, peak)
         total = peak + jnp.log(jnp.sum(jnp.exp(lse - peak[None]), axis=0))
@@ -353,7 +392,7 @@ def _call(
             merged = None
             for r in range(num_parts):
                 col = r * local + h
-                term = part_o[r, h].astype(F32) * fac[:T, col : col + 1]
+                term = part_o(r, h).astype(F32) * fac[:T, col : col + 1]
                 merged = term if merged is None else merged + term
             o = jnp.dot(merged.astype(BF16), hadamard, preferred_element_type=F32)
             y_ref[:, h * D : (h + 1) * D] = (o * (1.0 / D)).astype(BF16)
@@ -361,8 +400,21 @@ def _call(
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    in_specs = [vmem] * 5 if in_place else [any_spec, any_spec, hbm, hbm, vmem]
+    fac = pltpu.VMEM((rows, tp), F32)  # fac_ref: weight rows
+    if in_place:
+        scratch_shapes = [fac]
+    else:
+        scratch_shapes = [
+            pltpu.VMEM((num_parts, local, T, D), BF16),  # the partials of my heads
+            pltpu.VMEM((num_parts, local, lse_cols), F32),  # and their LSEs
+            fac,
+            pltpu.SemaphoreType.DMA((2, 2)),  # own / peers' loads, o / lse
+        ]
+    # Partials: the copies in scratch, or (in place) the whole operands.
+    held = (num_q_heads + dcp * local) if in_place else num_parts * local
     vmem_bytes = (
-        num_parts * local * (T * D * 2 + lse_cols * 4)
+        held * (T * D * 2 + lse_cols * 4)
         + rows * tp * 4
         + tp * rows * 4
         + T * local * D * 2
@@ -373,14 +425,9 @@ def _call(
         out_shape=jax.ShapeDtypeStruct((T, local * D), BF16),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[any_spec, any_spec, hbm, hbm, vmem],
+            in_specs=in_specs,
             out_specs=vmem,
-            scratch_shapes=[
-                pltpu.VMEM((num_parts, local, T, D), BF16),  # the partials of my heads
-                pltpu.VMEM((num_parts, local, lse_cols), F32),  # and their LSEs
-                pltpu.VMEM((rows, tp), F32),  # fac_ref: weight rows
-                pltpu.SemaphoreType.DMA((2, 2)),  # own / peers' loads, o / lse
-            ],
+            scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=2 * vmem_bytes + (4 << 20)
@@ -406,7 +453,9 @@ def finish(
     partial ``out [H, T, D]``, ``lse [H, >= T]`` (in the call's head order,
     `order_table`) and the peers' head blocks in ``recv [dcp, H / dcp, T,
     D]``, ``recv_lse [dcp, H / dcp, >= T]``; `pairs` as the call's
-    (`msa_attention_lse.DcpSend`)."""
+    (`msa_attention_lse.DcpSend`). At `finish_in_place_applies` token counts
+    the partials are read where they are (VMEM) instead of copied into the
+    call's scratch first (same bits)."""
     num_q_heads, num_tokens, head_dim = out.shape
     dcp = recv.shape[0]
     lse_cols = recv_lse.shape[2]
@@ -415,6 +464,14 @@ def finish(
     hadamard = jnp.asarray(msa_fp4.hadamard(head_dim).T, BF16)
     rank = jnp.asarray(rank, jnp.int32).reshape(1)
     y = _call(
-        num_q_heads, num_kv_heads, num_tokens, lse_cols, head_dim, dcp, pairs, interpret
+        num_q_heads,
+        num_kv_heads,
+        num_tokens,
+        lse_cols,
+        head_dim,
+        dcp,
+        pairs,
+        interpret,
+        finish_in_place_applies(num_tokens),
     )(rank, out, lse, recv, recv_lse, hadamard)
     return y.reshape(num_tokens, num_q_heads // dcp, head_dim)

@@ -478,6 +478,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT: str = ""
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_FINISH_IN_PLACE: str = ""
     TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE: str = "64-512"
     TPU_MINIMAX_M3_DCP_Q_AFTER_KV: bool = True
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
@@ -3586,6 +3587,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # heads instead of a gather (same values). "" = off.
     "TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT": env_str(
         "TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT", ""
+    ),
+    # `<lo>-<hi>` token intervals (`,` or `;`): the send-merge finish of
+    # these token counts reads the partials where the attention left them
+    # (VMEM operands) instead of copying them into its scratch (same bits).
+    # "" = off.
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE_FINISH_IN_PLACE": env_str(
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_FINISH_IN_PLACE", ""
     ),
     # MiniMax M3 DCP over several KV heads: decode steps (4-bit caches, fp8
     # decode QK, TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS) whose token count
