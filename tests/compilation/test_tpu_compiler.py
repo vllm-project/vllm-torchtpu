@@ -371,6 +371,262 @@ class TestTpuCompilerCache:
 
         assert first != second
 
+    def test_tpu_hash_normalizes_xla_hlo_pass_flags(self, monkeypatch):
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        def hash_for(value: str | None) -> str:
+            if value is None:
+                monkeypatch.delenv("XLA_FLAGS", raising=False)
+            else:
+                monkeypatch.setenv("XLA_FLAGS", value)
+            return compute_tpu_compilation_hash(self._config())
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            unset_hash = hash_for(None)
+            assert hash_for("") == unset_hash
+            assert hash_for("   \n\t  ") == unset_hash
+
+            canonical = hash_for(
+                "--xla_disable_hlo_passes=pass_a --xla_disable_hlo_passes=pass_b"
+            )
+            repeated = hash_for(
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_b "
+                "--xla_disable_hlo_passes=pass_a"
+            )
+            first = hash_for(
+                "--xla_gpu_pipeline_all_gather=off "
+                "--xla_gpu_enable_pipelined_all_gather=true"
+            )
+            reversed_order = hash_for(
+                "--xla_gpu_enable_pipelined_all_gather=true "
+                "--xla_gpu_pipeline_all_gather=off"
+            )
+
+        assert repeated == canonical
+        assert first != reversed_order
+
+    def test_tpu_hash_keeps_libtpu_init_args_raw(self, monkeypatch):
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        def hash_for(value: str | None) -> str:
+            if value is None:
+                monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
+            else:
+                monkeypatch.setenv("LIBTPU_INIT_ARGS", value)
+            return compute_tpu_compilation_hash(self._config())
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            unset_hash = hash_for(None)
+            empty_hash = hash_for("")
+            whitespace_hash = hash_for("   \n\t  ")
+            shadowed = hash_for(
+                "--xla_tpu_scoped_vmem_limit_kib=65536 "
+                "--xla_tpu_scoped_vmem_limit_kib=98304"
+            )
+            final_only = hash_for("--xla_tpu_scoped_vmem_limit_kib=98304")
+            reordered = hash_for(
+                "--xla_tpu_use_dynamic_smem_negotiation=true "
+                "--xla_tpu_scoped_vmem_limit_kib=98304"
+            )
+            reversed_order = hash_for(
+                "--xla_tpu_scoped_vmem_limit_kib=98304 "
+                "--xla_tpu_use_dynamic_smem_negotiation=true"
+            )
+
+        assert empty_hash != unset_hash
+        assert whitespace_hash != empty_hash
+        assert shadowed != final_only
+        assert reordered != reversed_order
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            (
+                "--xla_gpu_pipeline_all_gather=off "
+                "--xla_gpu_enable_pipelined_all_gather=true",
+                "--xla_gpu_pipeline_all_gather=off "
+                "--xla_gpu_enable_pipelined_all_gather=true",
+            ),
+            (
+                "--xla_gpu_enable_pipelined_all_gather=true "
+                "--xla_gpu_pipeline_all_gather=off",
+                "--xla_gpu_enable_pipelined_all_gather=true "
+                "--xla_gpu_pipeline_all_gather=off",
+            ),
+            # XLA's source-backed HLO pass-filter flags deduplicate repeats.
+            (
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_b "
+                "--xla_disable_hlo_passes=pass_a",
+                "--xla_disable_hlo_passes=pass_a --xla_disable_hlo_passes=pass_b",
+            ),
+            (
+                "--xla_gpu_pipeline_all_gather=off "
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_gpu_enable_pipelined_all_gather=true "
+                "--xla_disable_hlo_passes=pass_a",
+                "--xla_gpu_pipeline_all_gather=off "
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_gpu_enable_pipelined_all_gather=true",
+            ),
+            (
+                "--xla_dump_hlo_as_text "
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_a",
+                "--xla_dump_hlo_as_text --xla_disable_hlo_passes=pass_a",
+            ),
+            (
+                "--xla_enable_hlo_passes_only=pass_a "
+                "--xla_enable_hlo_passes_only=pass_b "
+                "--xla_enable_hlo_passes_only=pass_a",
+                "--xla_enable_hlo_passes_only=pass_a "
+                "--xla_enable_hlo_passes_only=pass_b",
+            ),
+            (
+                "--xla_disable_hlo_passes=pass_a\u00a0--xla_disable_hlo_passes=pass_b",
+                "--xla_disable_hlo_passes=pass_a\u00a0--xla_disable_hlo_passes=pass_b",
+            ),
+            (
+                "--xla_disable_hlo_passes=pass_a\u00a0"
+                "--xla_disable_hlo_passes=pass_b "
+                "--xla_disable_hlo_passes=pass_a",
+                "--xla_disable_hlo_passes=pass_a\u00a0"
+                "--xla_disable_hlo_passes=pass_b "
+                "--xla_disable_hlo_passes=pass_a",
+            ),
+            (
+                "--xla_disable_hlo_passes=pass_a\u00a0x "
+                "--xla_disable_hlo_passes=pass_a\u00a0x",
+                "--xla_disable_hlo_passes=pass_a\u00a0x "
+                "--xla_disable_hlo_passes=pass_a\u00a0x",
+            ),
+            (
+                "--xla_disable_hlo_passes=pass_a\u00a0",
+                "--xla_disable_hlo_passes=pass_a\u00a0",
+            ),
+            (
+                "--xla_disable_hlo_passes= --xla_disable_hlo_passes=",
+                "--xla_disable_hlo_passes= --xla_disable_hlo_passes=",
+            ),
+            # Unlisted cumulative, map, and modifier flags stay in order.
+            (
+                "--xla_gpu_enable_command_buffer=+FUSION "
+                "--xla_gpu_enable_command_buffer=-FUSION "
+                "--xla_gpu_enable_command_buffer=+FUSION",
+                "--xla_gpu_enable_command_buffer=+FUSION "
+                "--xla_gpu_enable_command_buffer=-FUSION "
+                "--xla_gpu_enable_command_buffer=+FUSION",
+            ),
+            (
+                "--xla_backend_extra_options=k=1 "
+                "--xla_backend_extra_options=k=2 "
+                "--xla_backend_extra_options=k=1",
+                "--xla_backend_extra_options=k=1 "
+                "--xla_backend_extra_options=k=2 "
+                "--xla_backend_extra_options=k=1",
+            ),
+            # Unsafe and indirect forms keep the complete token sequence.
+            (
+                "  --xla_foo='a   b' "
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_a  ",
+                "--xla_foo='a   b' "
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_a",
+            ),
+            (
+                '  --xla_foo="a   b" '
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_a  ",
+                '--xla_foo="a   b" '
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_a",
+            ),
+            (
+                '  --xla_foo="unterminated   '
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_a  ",
+                '--xla_foo="unterminated   '
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_a",
+            ),
+            (
+                r"  --xla_dump_to=/tmp/a\b "
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_a  ",
+                r"--xla_dump_to=/tmp/a\b "
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_a",
+            ),
+            (
+                "--xla_bool_flag false "
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_a",
+                "--xla_bool_flag false "
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_a",
+            ),
+            (
+                "--flagfile=/tmp/a "
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_a",
+                "--flagfile=/tmp/a "
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_a",
+            ),
+            (
+                "--fromenv=XLA_EXTRA "
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_a",
+                "--fromenv=XLA_EXTRA "
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_a",
+            ),
+            (
+                "--tryfromenv=XLA_EXTRA "
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_a",
+                "--tryfromenv=XLA_EXTRA "
+                "--xla_disable_hlo_passes=pass_a "
+                "--xla_disable_hlo_passes=pass_a",
+            ),
+        ],
+    )
+    def test_normalize_xla_flag_env_edge_cases(self, raw: str, expected: str):
+        from vllm_torchtpu.compilation.tpu_compiler import _normalize_xla_flag_env
+
+        assert _normalize_xla_flag_env(raw) == expected
+
+    @pytest.mark.parametrize(
+        "env_var",
+        (
+            "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS",
+            "TORCH_TPU_INTERNAL_XLA_OPTIONS",
+        ),
+    )
+    def test_tpu_hash_keeps_raw_native_compile_env_distinct(self, monkeypatch, env_var):
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            hashes = set()
+            for raw in (None, "", "false", "FALSE", "0", "true"):
+                if raw is None:
+                    monkeypatch.delenv(env_var, raising=False)
+                else:
+                    monkeypatch.setenv(env_var, raw)
+                hashes.add(compute_tpu_compilation_hash(self._config()))
+            assert len(hashes) == 6
+
     def test_tpu_hash_covers_compiler_versions(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
 

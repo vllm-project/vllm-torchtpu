@@ -33,9 +33,10 @@ import shutil
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from importlib import metadata as importlib_metadata
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import torch
@@ -295,13 +296,20 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_LIBRARY_PATH",
 }
 
-_NATIVE_TPU_COMPILE_ENV_VARS = (
-    "LIBTPU_INIT_ARGS",
-    "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS",
-    "TORCH_TPU_INTERNAL_XLA_OPTIONS",
-    "XLA_FLAGS",
-)
+_CANONICAL_XLA_FLAG_RE = re.compile(r"^--([A-Za-z_][A-Za-z0-9_]*)(?:=(.*))?$")
+_UNSAFE_RAW_FLAG_CHARS = frozenset({"'", '"', "\\"})
+_INDIRECT_EXPANSION_FLAGS = frozenset({"flagfile", "fromenv", "tryfromenv"})
+_XLA_FLAG_WHITESPACE = " \t\r\n"
+_XLA_FLAG_SPLIT_RE = re.compile(r"[ \t\r\n]+")
 
+_SET_LIKE_XLA_FLAGS = frozenset(
+    {
+        # keep-sorted start
+        "--xla_disable_hlo_passes",
+        "--xla_enable_hlo_passes_only",
+        # keep-sorted end
+    }
+)
 _VLLM_TPU_COMPILE_ENV_VARS = ("VLLM_KV_CACHE_LAYOUT",)
 
 _RUNTIME_CACHE_KEY_PATHS = (
@@ -542,6 +550,69 @@ def _reloadable_kernel_relpaths(repo_root: Path) -> list[str]:
     return relpaths
 
 
+def _normalize_xla_flag_env(raw: str | None) -> str | None:
+    """Dedupe HLO pass-filter flags while keeping other flags in order."""
+    if raw is None:
+        return None
+    raw = raw.strip(_XLA_FLAG_WHITESPACE)
+    if not raw:
+        return None
+    if any(ch.isspace() and ch not in _XLA_FLAG_WHITESPACE for ch in raw):
+        return raw
+    if any(ch in raw for ch in _UNSAFE_RAW_FLAG_CHARS):
+        return raw
+    tokens = _XLA_FLAG_SPLIT_RE.split(raw)
+
+    parsed_tokens: list[tuple[str, str | None]] = []
+    for token in tokens:
+        match = _CANONICAL_XLA_FLAG_RE.match(token)
+        if match is None:
+            return " ".join(tokens)
+        name, value = match.group(1), match.group(2)
+        if name in _INDIRECT_EXPANSION_FLAGS:
+            return " ".join(tokens)
+        parsed_tokens.append((name, value))
+
+    seen_values: dict[str, set[str]] = {}
+    normalized: list[str] = []
+    for name, value in parsed_tokens:
+        flag_key = f"--{name}"
+        if flag_key in _SET_LIKE_XLA_FLAGS:
+            existing = seen_values.setdefault(flag_key, set())
+            if value and value in existing:
+                continue
+            if value:
+                existing.add(value)
+        normalized.append(flag_key if value is None else f"{flag_key}={value}")
+    return " ".join(normalized)
+
+
+def _normalize_raw_env(raw: str | None) -> str | None:
+    return raw
+
+
+# Each native compile env var binds its parser-aware normalizer. LIBTPU_INIT_ARGS
+# stays raw because libtpu's parser is not available here. Keys are serialized
+# with json.dumps(..., sort_keys=True).
+_NATIVE_TPU_COMPILE_ENV_NORMALIZERS: Mapping[
+    str, Callable[[str | None], str | None]
+] = MappingProxyType(
+    {
+        "LIBTPU_INIT_ARGS": _normalize_raw_env,
+        "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS": _normalize_raw_env,
+        "TORCH_TPU_INTERNAL_XLA_OPTIONS": _normalize_raw_env,
+        "XLA_FLAGS": _normalize_xla_flag_env,
+    }
+)
+
+
+def _native_tpu_compile_env_factors() -> dict[str, str | None]:
+    return {
+        name: normalize(os.getenv(name))
+        for name, normalize in _NATIVE_TPU_COMPILE_ENV_NORMALIZERS.items()
+    }
+
+
 def _tpu_compile_env_factors() -> dict[str, Any]:
     """Return TorchTPU plugin env values that can affect compilation."""
     factors = {}
@@ -587,7 +658,7 @@ def compute_tpu_compilation_hash(
         # routing_moe.py exports tokamax's routing MoE kernel into the program.
         "tokamax": importlib_metadata.version("tokamax"),
         "env": {**_tpu_compile_env_factors(), **_model_env_factors(vllm_config)},
-        "native_env": {name: os.getenv(name) for name in _NATIVE_TPU_COMPILE_ENV_VARS},
+        "native_env": _native_tpu_compile_env_factors(),
         # vLLM env vars that pick a different TPU program without changing
         # vLLM's config hash. The pooled GDN op compares the raw
         # VLLM_KV_CACHE_LAYOUT with "HND" (`_is_seq_along_lane_pool`), while
