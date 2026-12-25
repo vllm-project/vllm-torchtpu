@@ -35,8 +35,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-import torch
-
 
 @dataclass(frozen=True)
 class CpGroupLayout:
@@ -64,6 +62,9 @@ _LAYOUT_CACHE: dict[tuple[int, tuple[int, ...], int, int], CpGroupLayout] = {}
 
 
 def _get_current_global_rank() -> int:
+    # Deferred so distributed/pcp.py stays import-free for model register().
+    import torch
+
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         return int(torch.distributed.get_rank())
     return 0
@@ -92,6 +93,9 @@ def _get_tpu_global_device_id() -> int:
 def _collect_rank_to_device_id(
     group: Any, global_rank: int, device_id: int
 ) -> dict[int, int]:
+    # Deferred so distributed/pcp.py stays import-free for model register().
+    import torch
+
     gathered: list[tuple[int, int] | None] = [None] * int(group.world_size)
     torch.distributed.all_gather_object(
         gathered, (global_rank, device_id), group=group.cpu_group
