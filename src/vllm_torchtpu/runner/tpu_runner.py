@@ -4566,7 +4566,9 @@ class TPUModelRunner(GPUModelRunner):
             # NOTE(woosuk): To unify token ids and soft tokens (vision
             # embeddings), we always use embeddings (rather than token ids)
             # as input to the multimodal model, even when the input is text.
-            with padded_embeddings(valid_rows):
+            with padded_embeddings(
+                valid_rows, upload=lambda host: stage_h2d_upload(self, host)
+            ):
                 inputs_embeds = self.model.embed_input_ids(
                     input_ids,
                     multimodal_embeddings=mm_embeds,
