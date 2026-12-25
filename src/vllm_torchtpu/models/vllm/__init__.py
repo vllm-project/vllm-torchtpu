@@ -34,6 +34,11 @@ _QWEN35_MTP_MODEL = "vllm_torchtpu.models.vllm.qwen3_5_mtp:Qwen3_5MTP"
 _QWEN35_MOE_MTP_MODEL = "vllm_torchtpu.models.vllm.qwen3_5_mtp:Qwen3_5MoeMTP"
 _QWEN4_EXP_MODEL = "vllm_torchtpu.models.qwen4_exp.model:Qwen4ExpForCausalLM"
 _OLMO35_MODEL = "vllm_torchtpu.models.olmo35.model:Olmo35ForCausalLM"
+_GLM_LOOP_CAUSAL_MODEL = "vllm_torchtpu.models.vllm.glm_loop.model:GlmLoopForCausalLM"
+_GLM_LOOP_CG_MODEL = (
+    "vllm_torchtpu.models.vllm.glm_loop.model:GlmLoopForConditionalGeneration"
+)
+_GLM_LOOP_MTP_MODEL = "vllm_torchtpu.models.vllm.glm_loop.mtp:GlmLoopMTP"
 
 
 class _TPUKimiK3Config(VerifyAndUpdateConfig):
@@ -122,6 +127,10 @@ def register_models() -> None:
         TPUQwen4ExpConfig,
         register_qwen4_moe_hf_config,
     )
+    from vllm_torchtpu.models.vllm.glm_loop.config import (
+        TPUGlmLoopConfig,
+        register_glm_loop_control_plane,
+    )
 
     ModelRegistry.register_model("KimiLinearForCausalLM", _KIMI_MODEL)
     ModelRegistry.register_model("KimiK3ForConditionalGeneration", _KIMI_K3_MODEL)
@@ -163,3 +172,10 @@ def register_models() -> None:
             architecture,
             f"vllm_torchtpu.models.vllm.muse_spark.{module}:{architecture}",
         )
+
+    register_glm_loop_control_plane()
+    ModelRegistry.register_model("GlmLoopForCausalLM", _GLM_LOOP_CAUSAL_MODEL)
+    ModelRegistry.register_model("GlmLoopForConditionalGeneration", _GLM_LOOP_CG_MODEL)
+    ModelRegistry.register_model("GlmLoopMTPModel", _GLM_LOOP_MTP_MODEL)
+    MODELS_CONFIG_MAP["GlmLoopForCausalLM"] = TPUGlmLoopConfig
+    MODELS_CONFIG_MAP["GlmLoopForConditionalGeneration"] = TPUGlmLoopConfig

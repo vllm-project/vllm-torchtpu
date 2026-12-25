@@ -40,6 +40,7 @@ def _runner(**attrs):
     runner.model_config.dtype = torch.bfloat16
     runner._pp_intermediate_template = None
     runner._pp_topk_buffer = None
+    runner._glm_loop_pp = False
     runner._pp_pending_kv_save_nan_check = None
     runner._megakernel = None
     for name in (
@@ -277,6 +278,7 @@ class TestHandOffConstruction:
             _megakernel=None,
             parallel_config=SimpleNamespace(pipeline_parallel_size=4),
             _pp_handoff=None,
+            _glm_loop_pp=False,
             _pp_intermediate_template=None,
             _pp_topk_buffer=None,
             max_num_tokens=64,
@@ -349,6 +351,8 @@ class TestBufferedForwardRows:
             input_batch=SimpleNamespace(num_reqs=len(scheduled), req_ids=req_ids),
             most_model_len=most_model_len,
             num_reqs_max_model_len=max_reqs,
+            max_num_reqs=8,
+            speculative_config=None,
             num_reqs_most_model_len=most_reqs,
             num_tokens_paddings=[16, 32, 64, 128],
             _dp_target_bucket=None,
@@ -403,7 +407,8 @@ class TestBufferedStepPosting:
             scheduler_config=SimpleNamespace(async_scheduling=False),
             _mtp_prefill_only=False,
             _reorder_batch_for_rpa=lambda _so: (0, 0),
-            _count_input_chunks=lambda _so: (2, 1),
+            _count_input_chunks=lambda _so: (2, 1, 1),
+            _local_greedy_top_tokens_eligible=lambda: False,
             _any_decode=lambda _so: False,
             _dp_local_prompt_logprob_rows=lambda _so: 0,
             _dp_coordinated_step=lambda *_a, **_kw: (None, 2),

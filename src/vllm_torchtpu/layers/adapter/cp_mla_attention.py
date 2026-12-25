@@ -213,3 +213,83 @@ def _merge_received(o_recv: torch.Tensor, l_recv: torch.Tensor) -> torch.Tensor:
     return (o_f32 * w_hi.unsqueeze(-1)).sum(dim=0) + (o_f32 * w_lo.unsqueeze(-1)).sum(
         dim=0
     )
+
+
+def merge_attn_lse_pair(
+    out_a: torch.Tensor,
+    lse_a: torch.Tensor,
+    out_b: torch.Tensor,
+    lse_b: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Online-softmax merge of two banks ``(out_a, lse_a)`` and ``(out_b, lse_b)``.
+
+    Computes the exact combined output and log-sum-exp in float32, treating
+    non-finite (``-inf``) LSE entries as zero weight (empty bank). Uses the
+    same bf16 hi/lo weight split as ``_merge_received`` to preserve precision
+    when XLA lowers products. Two empty banks yield a zero output and ``-inf`` LSE.
+
+    Args:
+      out_a, out_b: ``[T, H, V]`` normalized attention outputs.
+      lse_a, lse_b: ``[T, H]`` float32 log-sum-exp tensors.
+
+    Returns:
+      ``(merged_out, merged_lse)`` with ``merged_out`` in ``out_a.dtype`` and
+      ``merged_lse`` in ``torch.float32``.
+    """
+    la = lse_a.to(torch.float32)
+    lb = lse_b.to(torch.float32)
+    finite_a = torch.isfinite(la)
+    finite_b = torch.isfinite(lb)
+    neg_inf = torch.full_like(la, float("-inf"))
+    safe_la = torch.where(finite_a, la, neg_inf)
+    safe_lb = torch.where(finite_b, lb, neg_inf)
+    shift = torch.maximum(safe_la, safe_lb)
+    valid = torch.isfinite(shift)
+    safe_shift = torch.where(valid, shift, torch.zeros_like(shift))
+
+    ea = torch.where(finite_a, torch.exp(safe_la - safe_shift), torch.zeros_like(la))
+    eb = torch.where(finite_b, torch.exp(safe_lb - safe_shift), torch.zeros_like(lb))
+    denom = ea + eb
+    safe_denom = torch.where(denom > 0, denom, torch.ones_like(denom))
+    wa = ea / safe_denom
+    wb = eb / safe_denom
+
+    # An empty bank may contain NaNs even when its weight is zero.
+    oa_f32 = torch.where(finite_a.unsqueeze(-1), out_a, 0.0).to(torch.float32)
+    ob_f32 = torch.where(finite_b.unsqueeze(-1), out_b, 0.0).to(torch.float32)
+    wa_hi = wa.to(torch.bfloat16).to(torch.float32)
+    wa_lo = wa - wa_hi
+    wb_hi = wb.to(torch.bfloat16).to(torch.float32)
+    wb_lo = wb - wb_hi
+    merged = (
+        oa_f32 * wa_hi.unsqueeze(-1)
+        + ob_f32 * wb_hi.unsqueeze(-1)
+        + oa_f32 * wa_lo.unsqueeze(-1)
+        + ob_f32 * wb_lo.unsqueeze(-1)
+    )
+    merged_lse = torch.where(denom > 0, safe_shift + torch.log(safe_denom), neg_inf)
+    return merged.to(out_a.dtype), merged_lse
+
+
+def merge_rank0_window_lse(
+    dcp_rank: int | torch.Tensor,
+    prefix_out: torch.Tensor,
+    prefix_lse: torch.Tensor,
+    window_out: torch.Tensor,
+    window_lse: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Merge the replicated window bank on DCP rank 0 before cross-rank combine.
+
+    When ``dcp_rank`` is a Python ``int``, ranks != 0 skip the merge directly.
+    When ``dcp_rank`` is a 0-d boolean device tensor (``is_rank0``), both ranks
+    trace an identical graph by masking ``window_lse`` to ``-inf`` on non-zero
+    ranks, keeping compiled graphs identical across DCP peers for precompile
+    peer replay.
+    """
+    if isinstance(dcp_rank, torch.Tensor):
+        neg_inf = torch.full_like(window_lse, float("-inf"))
+        eff_window_lse = torch.where(dcp_rank, window_lse, neg_inf)
+        return merge_attn_lse_pair(prefix_out, prefix_lse, window_out, eff_window_lse)
+    if dcp_rank != 0:
+        return prefix_out, prefix_lse
+    return merge_attn_lse_pair(prefix_out, prefix_lse, window_out, window_lse)

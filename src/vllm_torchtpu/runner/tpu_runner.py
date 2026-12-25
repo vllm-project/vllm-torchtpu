@@ -93,6 +93,7 @@ from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.distributed import utils as dist_utils
+from vllm_torchtpu.distributed.glm_loop_pp import GlmLoopHandoff
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
 )
@@ -788,7 +789,8 @@ class TPUModelRunner(GPUModelRunner):
     input_ids: torch.Tensor
     empty_slot_mappings: dict[int, torch.Tensor]
     # Default for a runner built without __init__.
-    _pp_handoff: PPBuffered | None = None
+    _pp_handoff: PPBuffered | GlmLoopHandoff | None = None
+    _glm_loop_pp: bool = False
     _dp_step_other_decode: bool = False
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
@@ -2163,6 +2165,10 @@ class TPUModelRunner(GPUModelRunner):
         does."""
         if self._routed_experts is not None:
             self._routed_experts.close()
+
+    def close_glm_loop_handoff(self) -> None:
+        if isinstance(self._pp_handoff, GlmLoopHandoff):
+            self._pp_handoff.close()
 
     def _init_prefill_checkpoint_units(self, kv_cache_config: KVCacheConfig) -> None:
         """Initializes the units the worker places prefill checkpoints with.
@@ -4659,6 +4665,10 @@ class TPUModelRunner(GPUModelRunner):
                 )
 
     def _run_dp_dummy_chunk(self, bucket: int) -> None:
+        # Idle DP columns execute both local graphs without a transfer.
+        # Finish any tail before those graphs can reuse the index tables.
+        if isinstance(self._pp_handoff, GlmLoopHandoff):
+            self._pp_handoff.drain()
         self._dummy_run(
             bucket,
             self.num_reqs_max_model_len,
@@ -5139,11 +5149,15 @@ class TPUModelRunner(GPUModelRunner):
                 start_index = end_index
                 chunk_index += 1
                 continue
-            if self._pp_handoff is not None:
-                self._pp_handoff.end_forward(None, num_tokens_padded)
             # The last stage returns the final hidden states, not
             # IntermediateTensors.
             hidden_states = cast(torch.Tensor, hidden_states)
+            if isinstance(self._pp_handoff, GlmLoopHandoff):
+                self._pp_handoff.end_forward(
+                    None, num_tokens_padded, output=hidden_states
+                )
+            elif self._pp_handoff is not None:
+                self._pp_handoff.end_forward(None, num_tokens_padded)
 
             layout_plan = self._last_sequence_layout_plan
             chunk_dist_mode: distributed_sampling_ops.DistributedSamplingMode | None = (
@@ -6886,7 +6900,19 @@ class TPUModelRunner(GPUModelRunner):
             # pipeline the layer that writes it and the layers that reuse it
             # can sit on different chips. Hand the table between stages
             # instead.
-            self._pp_topk_buffer = _find_topk_indices_buffer(self.model)
+            self._glm_loop_pp = (
+                getattr(self.model_config.hf_text_config, "model_type", None)
+                == "glm_loop_text"
+            )
+            if self._glm_loop_pp:
+                from vllm.distributed.parallel_state import get_pp_group
+
+                # Only stage 2 consumes another stage's table. Other anchors
+                # remain local across both visits, including stage 2's own.
+                if get_pp_group().rank_in_group == 2:
+                    self._pp_topk_buffer = self.model.model.topk_indices_buffer
+            else:
+                self._pp_topk_buffer = _find_topk_indices_buffer(self.model)
             if self._pp_topk_buffer is not None:
                 # -1 is "no token": a row of it attends to nothing.
                 self._pp_topk_buffer.fill_(-1)
@@ -7598,7 +7624,10 @@ class TPUModelRunner(GPUModelRunner):
                 return (time.perf_counter() - started) * 1000.0 if profiling else None
             if through_handoff:
                 assert self._pp_handoff is not None
-                self._pp_handoff.end_forward(None, num_tokens)
+                if isinstance(self._pp_handoff, GlmLoopHandoff):
+                    self._pp_handoff.end_forward(None, num_tokens, output=out)
+                else:
+                    self._pp_handoff.end_forward(None, num_tokens)
             if dp_lockstep:
                 # Idle DP engines must issue the same TP logits collective as
                 # busy engines before the next DP synchronization. Reuse the
@@ -8882,13 +8911,24 @@ class TPUModelRunner(GPUModelRunner):
                     f"{self._pp_topk_buffer.shape[0]} rows, fewer than the "
                     f"{self.max_num_tokens} tokens a hand-off carries"
                 )
-            self._pp_handoff = PPBuffered(
-                self.device,
-                self.max_num_tokens,
-                self._pp_intermediate_template,
-                depth=envs.TPU_PP_HANDOFF_DEPTH,
-            )
-            self._pp_handoff.warmup()
+            if self._glm_loop_pp:
+                config = self.model_config.hf_text_config
+                self._pp_handoff = GlmLoopHandoff(
+                    self.device,
+                    self.max_num_tokens,
+                    config.hidden_size,
+                    config.index_topk,
+                    cast(torch.dtype, self.model_config.dtype),
+                    depth=envs.TPU_PP_HANDOFF_DEPTH,
+                )
+            else:
+                self._pp_handoff = PPBuffered(
+                    self.device,
+                    self.max_num_tokens,
+                    self._pp_intermediate_template,
+                    depth=envs.TPU_PP_HANDOFF_DEPTH,
+                )
+                self._pp_handoff.warmup()
         if self._megakernel is not None:
             self._megakernel.bind_and_warmup(self)
         if self.enforce_eager:
@@ -9306,6 +9346,8 @@ class TPUModelRunner(GPUModelRunner):
                     use_max_model_len=False,
                     through_handoff=True,
                 )
+        if isinstance(self._pp_handoff, GlmLoopHandoff):
+            self._pp_handoff.drain()
         synchronize_device()
         logger.info(
             "Pipeline hand-off warmup: %d buckets in %.1f s",
@@ -10485,6 +10527,9 @@ class TPUModelRunner(GPUModelRunner):
             # @support_torch_compile annotations will be put on the vLLM model
             # if it supports torch.compile
             kwargs = {} if model_kwargs is None else dict(model_kwargs)
+            handoff = getattr(self, "_pp_handoff", None)
+            if isinstance(handoff, GlmLoopHandoff) and handoff.rows:
+                kwargs["loop_exchange"] = handoff.exchange
             if intermediate_tensors is not None:
                 kwargs["intermediate_tensors"] = intermediate_tensors
             out = self.model(
@@ -10570,7 +10615,7 @@ class TPUModelRunner(GPUModelRunner):
         """What this stage hands the next one: the model's activations, plus
         the top-k table whether this stage chose it or passed it through.
         """
-        if self._pp_topk_buffer is None:
+        if self._pp_topk_buffer is None or getattr(self, "_glm_loop_pp", False):
             return tensors
         # A buffer of its own: torch_tpu may satisfy a clone of a view by
         # aliasing the table's buffer (fresh_buffer documents this for copy_),
