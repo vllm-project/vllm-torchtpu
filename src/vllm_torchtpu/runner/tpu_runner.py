@@ -114,8 +114,11 @@ from vllm_torchtpu.layers.adapter.sample.fused_greedy_head import (
     FusedGreedyHead,
     GreedyTokenIds,
 )
+from vllm_torchtpu.layers.adapter.sample.gumbel_sample import (
+    apply_temperature,
+    gumbel_sample,
+)
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
-from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
@@ -487,7 +490,6 @@ def _build_kv_connector_output(
 
 # Smallest output size
 MIN_NUM_SEQS = 8
-SAMPLING_EPS = 1e-5
 # (greedy, top_p) of the synthetic spec-decode warmup requests: one per
 # verify+sample program family (greedy, random, random with top-k/top-p).
 _SPEC_WARMUP_SAMPLING = ((True, 1.0), (False, 1.0), (False, 0.9))
@@ -5086,6 +5088,16 @@ class TPUModelRunner(GPUModelRunner):
             )
         else:
             assert isinstance(logits, torch.Tensor)
+            assert self.rejection_sampler is not None
+            if (
+                not all_greedy
+                and grammar_output is None
+                and self.rejection_sampler.synthetic_mode
+                and not getattr(self.drafter, "sampled_draft", False)
+            ):
+                return self._sample_synthetic_random_verify(
+                    logits, md, cur_start_idx, cur_end_idx, sampling_generator
+                )
             bonus_logits, target_logits = self.spec_gather_bonus_and_target_logits(
                 logits, md.bonus_logits_indices, md.target_logits_indices
             )
@@ -5180,6 +5192,62 @@ class TPUModelRunner(GPUModelRunner):
             do_sampling=True,
             draft_logits=draft_logits,
             draft_valid=draft_valid,
+        )
+
+    def _sample_synthetic_random_verify(
+        self,
+        logits: torch.Tensor,
+        md: SpecDecodeMetadata,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        sampling_generator: torch.Generator | None,
+    ) -> torch.Tensor:
+        """Non-greedy verify under synthetic acceptance in one program
+        (``RejectionSampler.random_from_logits``): the acceptance does not
+        read the target distribution, so only the bonus and recovery rows of
+        each request leave the verify logits. Draws the generator exactly as
+        the gather-then-sample path does (shapes and order), so the tokens
+        and the generator's stream are the same."""
+        assert self.rejection_sampler is not None
+        assert self.speculative_config is not None
+        padded_num_reqs = md.bonus_logits_indices.shape[0]
+        temperatures, top_k, top_p = self._padded_sampling_params_for(
+            cur_start_idx, cur_end_idx, padded_num_reqs, logits.dtype, logits.device
+        )
+        vocab_size = logits.shape[-1]
+        bonus_u = torch.rand(
+            (padded_num_reqs, vocab_size),
+            dtype=torch.float32,
+            device=logits.device,
+            generator=sampling_generator,
+        )
+        accept_u = torch.rand(
+            md.draft_token_ids.shape,
+            dtype=torch.float32,
+            device=logits.device,
+            generator=sampling_generator,
+        )
+        recover_u = torch.rand(
+            (md.target_logits_indices.shape[0], vocab_size),
+            dtype=torch.float32,
+            device=logits.device,
+            generator=sampling_generator,
+        )
+        return self.rejection_sampler.random_from_logits(
+            logits=logits,
+            bonus_logits_indices=md.bonus_logits_indices,
+            target_logits_indices=md.target_logits_indices,
+            draft_token_ids=md.draft_token_ids,
+            num_draft_tokens=md.draft_lengths,
+            segment_ids=md.segment_ids,
+            group_indices=md.group_indices,
+            max_draft_tokens=self.speculative_config.num_speculative_tokens,
+            temperatures=temperatures,
+            top_k=top_k,
+            top_p=top_p,
+            bonus_u=bonus_u,
+            accept_u=accept_u,
+            recover_u=recover_u,
         )
 
     def sample_tokens(
@@ -7041,6 +7109,20 @@ class TPUModelRunner(GPUModelRunner):
                             do_sampling=True,
                         )
                         synchronize_tensors(out)
+                    if self.rejection_sampler.synthetic_mode and not getattr(
+                        self.drafter, "sampled_draft", False
+                    ):
+                        self._precompile_synthetic_random_verify(
+                            dummy_logits,
+                            bonus_logits_indices,
+                            target_logits_indices,
+                            draft_token_ids,
+                            draft_lengths,
+                            segment_ids,
+                            group_indices,
+                            warm_accept_u,
+                            warm_recover_u,
+                        )
                     if getattr(self.drafter, "sampled_draft", False):
                         logger.info(
                             "Rejection warmup: stage=random_sampled_draft rows=%d reqs=%d",
@@ -7076,6 +7158,56 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     if num_reqs >= min(num_tokens, self.max_num_reqs):
                         break
+
+    def _precompile_synthetic_random_verify(
+        self,
+        logits: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        accept_u: torch.Tensor,
+        recover_u: torch.Tensor,
+    ) -> None:
+        """``_sample_synthetic_random_verify``'s program at one verify bucket,
+        with and without top-k/top-p filtering; per-request sampling params
+        and ``bonus_u`` as ``_padded_sampling_params_for`` and the runtime
+        draw shape them."""
+        assert self.rejection_sampler is not None
+        assert self.speculative_config is not None
+        num_tokens, num_reqs = logits.shape[0], bonus_logits_indices.shape[0]
+        logger.info(
+            "Rejection warmup: stage=random_from_logits rows=%d reqs=%d",
+            num_tokens,
+            num_reqs,
+        )
+        temperatures = torch.ones((num_reqs, 1), dtype=logits.dtype).to(self.device)
+        top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(self.device)
+        top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(self.device)
+        bonus_u = torch.zeros((num_reqs, logits.shape[-1]), dtype=torch.float32).to(
+            self.device
+        )
+        for req_top_k, req_top_p in [(top_k, top_p), (None, None)]:
+            synchronize_tensors(
+                self.rejection_sampler.random_from_logits(
+                    logits=logits,
+                    bonus_logits_indices=bonus_logits_indices,
+                    target_logits_indices=target_logits_indices,
+                    draft_token_ids=draft_token_ids,
+                    num_draft_tokens=draft_lengths,
+                    segment_ids=segment_ids,
+                    group_indices=group_indices,
+                    max_draft_tokens=self.speculative_config.num_speculative_tokens,
+                    temperatures=temperatures,
+                    top_k=req_top_k,
+                    top_p=req_top_p,
+                    bonus_u=bonus_u,
+                    accept_u=accept_u,
+                    recover_u=recover_u,
+                )
+            )
 
     def _precompile_sampling_subgraphs(self) -> None:
         """Compile sampling-path subgraphs so their bottom-HBM reservations
@@ -8341,11 +8473,22 @@ class TPUModelRunner(GPUModelRunner):
         cur_end_idx: int,
         logits: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        return self._padded_sampling_params_for(
+            cur_start_idx, cur_end_idx, logits.shape[0], logits.dtype, logits.device
+        )
+
+    def _padded_sampling_params_for(
+        self,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        padded_num_reqs: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         # Stage [padded_num_reqs] on CPU with neutral padding, then use one
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
-        padded_num_reqs = logits.shape[0]
         num_active_reqs = cur_end_idx - cur_start_idx
-        temps_cpu = torch.ones(padded_num_reqs, dtype=logits.dtype)
+        temps_cpu = torch.ones(padded_num_reqs, dtype=dtype)
         top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
         top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
 
@@ -8367,17 +8510,17 @@ class TPUModelRunner(GPUModelRunner):
         # A batch keeps its sampling params from step to step: reuse the last
         # upload when the padded rows are unchanged (the consumers only read).
         host = (temps_cpu, top_k_cpu, top_p_cpu)
-        key = (padded_num_reqs, logits.dtype)
+        key = (padded_num_reqs, dtype)
         cached = self._padded_sampling_params.get(key)
         if cached is not None and all(map(torch.equal, cached[0], host)):
             return cached[1]
-        temps = temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True)
+        temps = temps_cpu.unsqueeze(1).to(device, non_blocking=True)
         # No row filters: None lets the samplers skip both full-vocab searches.
         # One decision for both keeps two compiled variants per bucket.
         top_k = top_p = None
         if (top_k_cpu > 0).any() or (top_p_cpu < 1.0).any():
             top_k, top_p = (
-                t.unsqueeze(1).to(logits.device, non_blocking=True)
+                t.unsqueeze(1).to(device, non_blocking=True)
                 for t in (top_k_cpu, top_p_cpu)
             )
         self._padded_sampling_params[key] = (host, (temps, top_k, top_p))
@@ -8514,8 +8657,7 @@ class TPUModelRunner(GPUModelRunner):
     def _apply_temperature(
         self, logits: torch.Tensor, temperatures: torch.Tensor
     ) -> torch.Tensor:
-        safe_temperatures = torch.where(temperatures == 0.0, 1.0, temperatures)
-        return logits / safe_temperatures
+        return apply_temperature(logits, temperatures)
 
     # TODO: Under SPMD mode, sample_from_logits has correctness issue.
     #       Re-enable the torch.compile once the issue is fixed in torchxla.
@@ -8535,16 +8677,7 @@ class TPUModelRunner(GPUModelRunner):
         """
         if all_greedy:
             return torch.argmax(logits, dim=-1, keepdim=True)
-        is_greedy = temperatures <= SAMPLING_EPS
-        scaled_logits = self._apply_temperature(logits, temperatures)
-        masked_logits = apply_top_k_top_p(scaled_logits, top_k, top_p)
-        u_clamped = torch.clamp(
-            u, min=torch.finfo(u.dtype).tiny, max=1.0 - torch.finfo(u.dtype).eps
-        )
-        gumbel_noise = -torch.log(-torch.log(u_clamped))
-        noisy_logits = masked_logits + gumbel_noise
-        final_logits = torch.where(is_greedy, logits, noisy_logits)
-        return torch.argmax(final_logits, dim=-1, keepdim=True)
+        return gumbel_sample(logits, temperatures, u, top_k, top_p)
 
     @tpu_compile
     def spec_logprob_row_tokens(

@@ -19,6 +19,7 @@ import torch
 from vllm.v1.spec_decode.utils import unconditional_to_conditional_rates
 
 from vllm_torchtpu.compilation.direct_call import tpu_compile
+from vllm_torchtpu.layers.adapter.sample.gumbel_sample import gumbel_sample
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
 from vllm_torchtpu.layers.core import table_lookup
 
@@ -178,6 +179,51 @@ class RejectionSampler:
             group_indices,
             max_draft_tokens,
             accept_u,
+            self.synthetic_conditional_rates,
+            self.synthetic_mode,
+        )
+
+    def random_from_logits(
+        self,
+        logits: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        num_draft_tokens: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        max_draft_tokens: int,
+        temperatures: torch.Tensor,
+        top_k: torch.Tensor | None,
+        top_p: torch.Tensor | None,
+        bonus_u: torch.Tensor,
+        accept_u: torch.Tensor,
+        recover_u: torch.Tensor,
+    ) -> torch.Tensor:
+        """Non-greedy verify of a chunk straight from its verify logits.
+
+        One compiled program samples the bonus tokens (Gumbel argmax with
+        `bonus_u`) and runs ``forward(do_sampling=True)``; the bonus and
+        target rows are selected inside it, so a synthetic acceptance reads
+        the target logits only at each request's recovery row. Sampling
+        params are per request ([num_reqs, 1]). Same tokens as gathering
+        the rows, sampling the bonus tokens and calling ``forward`` apart.
+        """
+        return _random_verify_from_logits(
+            logits,
+            bonus_logits_indices,
+            target_logits_indices,
+            draft_token_ids,
+            num_draft_tokens,
+            segment_ids,
+            group_indices,
+            max_draft_tokens,
+            temperatures,
+            top_k,
+            top_p,
+            bonus_u,
+            accept_u,
+            recover_u,
             self.synthetic_conditional_rates,
             self.synthetic_mode,
         )
@@ -466,6 +512,51 @@ def _greedy_rejection_sample_from_token_ids(
 
 
 @tpu_compile
+def _random_verify_from_logits(
+    logits: torch.Tensor,
+    bonus_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor | None,
+    top_p: torch.Tensor | None,
+    bonus_u: torch.Tensor,
+    accept_u: torch.Tensor,
+    recover_u: torch.Tensor,
+    synthetic_conditional_rates: torch.Tensor | None,
+    synthetic_mode: bool,
+) -> torch.Tensor:
+    bonus_token_ids = gumbel_sample(
+        torch.index_select(logits, 0, bonus_logits_indices),
+        temperatures,
+        bonus_u,
+        top_k,
+        top_p,
+    ).view(-1)
+    return _random_rejection_sample_with_segment(
+        draft_token_ids,
+        logits,
+        num_draft_tokens,
+        bonus_token_ids,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+        temperatures[segment_ids],
+        None if top_k is None else top_k[segment_ids],
+        None if top_p is None else top_p[segment_ids],
+        accept_u,
+        recover_u,
+        synthetic_conditional_rates,
+        synthetic_mode,
+        target_logits_indices=target_logits_indices,
+    )
+
+
+@tpu_compile
 def _random_rejection_sample_with_segment(
     draft_token_ids: torch.Tensor,
     target_logits: torch.Tensor,
@@ -483,6 +574,7 @@ def _random_rejection_sample_with_segment(
     synthetic_mode: bool,
     draft_logits: torch.Tensor | None = None,
     draft_valid: torch.Tensor | None = None,
+    target_logits_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Vectorized non-greedy speculative decoding validation in Torch.
 
@@ -490,6 +582,9 @@ def _random_rejection_sample_with_segment(
     rejected draft, so the recovery (residual distribution, Gumbel argmax)
     runs on that row of each request only. Its inputs are gathered rows of
     the per-row inputs, so the tokens equal those of a recovery on every row.
+
+    With `target_logits_indices`, `target_logits` holds the chunk's verify
+    logits and a draft slot's target row is `target_logits_indices` of it.
     """
     total_tokens = draft_token_ids.shape[0]
     batch_size = num_draft_tokens.shape[0]
@@ -498,6 +593,11 @@ def _random_rejection_sample_with_segment(
     draft_token_ids = draft_token_ids.to(torch.int64)
     valid_draft_token_ids = draft_token_ids >= 0
     safe_draft_token_ids = draft_token_ids.clamp(min=0)
+
+    if target_logits_indices is not None and not synthetic_mode:
+        # The accept test reads every slot's target row.
+        target_logits = torch.index_select(target_logits, 0, target_logits_indices)
+        target_logits_indices = None
 
     target_probs = draft_probs = None
     if synthetic_mode:
@@ -583,8 +683,11 @@ def _random_rejection_sample_with_segment(
             (match_mask & at_rejection.unsqueeze(0)).to(torch.int32), dim=1
         )
         if target_probs is None:
+            rows_logits_index = (
+                rows if target_logits_indices is None else target_logits_indices[rows]
+            )
             rows_probs = _target_probs(
-                target_logits[rows],
+                target_logits[rows_logits_index],
                 temperatures[rows],
                 None if top_k is None else top_k[rows],
                 None if top_p is None else top_p[rows],
