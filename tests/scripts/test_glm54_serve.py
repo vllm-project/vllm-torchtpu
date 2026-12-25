@@ -36,8 +36,16 @@ def test_single_host_metadata_hints(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TPU_NAME", "test-host")
     assert serve._launch_env()["TPU_SKIP_MDS_QUERY"] == "1"
     assert serve._launch_env()["TPU_NAME"] == "test-host"
+    assert "USE_MOE_FUSED_EP_KERNEL" not in serve._launch_env()
     monkeypatch.setenv("TPU_SKIP_MDS_QUERY", "0")
     assert serve._launch_env()["TPU_SKIP_MDS_QUERY"] == "0"
+    monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "0")
+    monkeypatch.setenv("MOE_FUSED_EP_KERNEL_MIN_TOKENS", "1024")
+    monkeypatch.setenv("TPU_GLM52_SGL_MOE_DECODE", "0")
+    mtp_env = serve._launch_env("mtp5")
+    assert mtp_env["USE_MOE_FUSED_EP_KERNEL"] == "0"
+    assert mtp_env["MOE_FUSED_EP_KERNEL_MIN_TOKENS"] == "1024"
+    assert mtp_env["TPU_GLM52_SGL_MOE_DECODE"] == "0"
 
 
 @pytest.mark.parametrize(
@@ -50,7 +58,20 @@ def test_single_host_metadata_hints(monkeypatch: pytest.MonkeyPatch) -> None:
         ("mtp5", 2, 4, 2),
     ],
 )
-def test_dry_run(model: Path, mode: str, tp: int, dp: int, dcp: int) -> None:
+def test_dry_run(
+    model: Path,
+    mode: str,
+    tp: int,
+    dp: int,
+    dcp: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for var in (
+        "USE_MOE_FUSED_EP_KERNEL",
+        "MOE_FUSED_EP_KERNEL_MIN_TOKENS",
+        "TPU_GLM52_SGL_MOE_DECODE",
+    ):
+        monkeypatch.delenv(var, raising=False)
     result = subprocess.check_output(
         [
             sys.executable,
@@ -99,8 +120,15 @@ def test_dry_run(model: Path, mode: str, tp: int, dp: int, dcp: int) -> None:
         assert (
             env["TPU_PRECOMPILE_PEER_REPLAY"] == env["TPU_PARALLEL_PRECOMPILE"] == "0"
         )
+        assert "USE_MOE_FUSED_EP_KERNEL" not in env
+        assert "MOE_FUSED_EP_KERNEL_MIN_TOKENS" not in env
+        assert "TPU_GLM52_SGL_MOE_DECODE" not in env
     else:
-        assert "VLLM_PP_LAYER_PARTITION" not in command["env"]
+        env = command["env"]
+        assert "VLLM_PP_LAYER_PARTITION" not in env
+        assert env["USE_MOE_FUSED_EP_KERNEL"] == "1"
+        assert env["MOE_FUSED_EP_KERNEL_MIN_TOKENS"] == "0"
+        assert env["TPU_GLM52_SGL_MOE_DECODE"] == "1"
     assert ("--cp-kv-cache-interleave-size=4" in argv) == (dcp == 2)
     buckets = json.loads(argv[argv.index("--compilation-config") + 1])["compile_sizes"]
     assert buckets[-1] == 1024

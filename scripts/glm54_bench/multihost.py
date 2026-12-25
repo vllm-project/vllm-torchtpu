@@ -147,6 +147,11 @@ def main() -> None:
         )
     else:
         overrides.update(
+            USE_MOE_FUSED_EP_KERNEL=os.environ.get("USE_MOE_FUSED_EP_KERNEL", "1"),
+            MOE_FUSED_EP_KERNEL_MIN_TOKENS=os.environ.get(
+                "MOE_FUSED_EP_KERNEL_MIN_TOKENS", "0"
+            ),
+            TPU_GLM52_SGL_MOE_DECODE=os.environ.get("TPU_GLM52_SGL_MOE_DECODE", "1"),
             TPU_PRECOMPILE_BIGGEST_FIRST=os.environ.get(
                 "TPU_PRECOMPILE_BIGGEST_FIRST", "1"
             ),
