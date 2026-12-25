@@ -14,7 +14,7 @@
 """Global SWA grouping and page sizing across GLM Loop PP4 stages."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -23,6 +23,7 @@ from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_groups,
 )
 from vllm.v1.kv_cache_interface import (
+    KVCacheTensor,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
@@ -35,7 +36,10 @@ from vllm_torchtpu.layers.adapter.attention import (
 )
 from vllm_torchtpu.models.vllm.glm_loop.layout import glm_loop_pp4_phases
 from vllm_torchtpu.models.vllm.glm_loop.model import GlmLoopForCausalLM
-from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
+from vllm_torchtpu.runner.kv_cache_manager import (
+    KVCacheManager,
+    _resolve_attention_regions,
+)
 
 
 def _stage_specs(rank: int, count: int = 18, *, swa: bool = True):
@@ -269,3 +273,217 @@ def test_glm_loop_platform_layout_selection(swa: bool, expected_layout: str) -> 
     assert (
         KVCacheLayout.BLNHC if opts.swa else KVCacheLayout.LBNHC
     ).name == expected_layout
+
+
+def _build_loop_kv_config(
+    prelude: int,
+    loop: int,
+    coda: int,
+    *,
+    mtp: int,
+    block_size: int = 1024,
+    num_blocks: int = 4,
+    vllm_config=None,
+):
+    """Build specs, forward context, groups, and KVCacheConfig for a Loop model."""
+    first, end = prelude + loop, prelude + 2 * loop
+    eff = end + coda
+    page_bytes = PallasMLAttentionBackend.get_sparse_kv_cache_page_size_bytes(
+        block_size, 576, torch.float8_e4m3fn
+    ) + VllmTPUDeepseekV32IndexerBackend.get_kv_cache_page_size_bytes(
+        block_size, 1, 129, torch.uint8
+    )
+    mla_kw = dict(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.float8_e4m3fn,
+        cache_dtype_str="fp8",
+        page_size_padded=page_bytes,
+    )
+    idx_base = VllmTPUDeepseekV32IndexerBackend.customize_spec(
+        MLAAttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=129, dtype=torch.uint8
+        )
+    )
+    idx_spec = MLAAttentionSpec(
+        block_size=idx_base.block_size,
+        num_kv_heads=idx_base.num_kv_heads,
+        head_size=idx_base.head_size,
+        dtype=idx_base.dtype,
+        page_size_padded=page_bytes,
+    )
+    specs: dict[str, MLAAttentionSpec] = {}
+    ctx: dict[str, SimpleNamespace] = {}
+    anchors = (
+        {0, 1, 2, 4, 8, 16}
+        if (prelude, loop, coda) == (4, 6, 2)
+        else {0, 1, *range(2, first, 4), *range(end, eff, 4)}
+    )
+    for slot in range(eff):
+        if slot in anchors:
+            k_name = f"model.layers.{slot}.self_attn.indexer.k_cache"
+            specs[k_name], ctx[k_name] = idx_spec, SimpleNamespace(use_sparse=False)
+        name = f"model.layers.{slot}.self_attn.mla_attn"
+        if first <= slot < end:
+            specs[name] = SlidingWindowMLASpec(
+                **mla_kw, sliding_window=128, dcp_sharded=False
+            )
+            ctx[name] = SimpleNamespace(
+                use_sparse=True,
+                loop_source_layer_name=f"model.layers.{slot - loop}.self_attn.mla_attn",
+            )
+        else:
+            specs[name] = MLAAttentionSpec(**mla_kw)
+            ctx[name] = SimpleNamespace(use_sparse=True, loop_source_layer_name=None)
+    for d in range(mtp):
+        k_name = f"draft_model.layers.{d}.self_attn.indexer.k_cache"
+        specs[k_name], ctx[k_name] = idx_spec, SimpleNamespace(use_sparse=False)
+        d_name = f"draft_model.layers.{d}.self_attn.mla_attn"
+        specs[d_name] = MLAAttentionSpec(**mla_kw)
+        ctx[d_name] = SimpleNamespace(use_sparse=True, loop_source_layer_name=None)
+
+    cfg = vllm_config or SimpleNamespace(
+        additional_config={"loop_kv_cache_swa": True},
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+            num_gpu_blocks_override=num_blocks,
+            prefix_cache_retention_interval=None,
+        ),
+    )
+    with patch(
+        "vllm.v1.core.kv_cache_planning.get_hisparse_kv_cache_groups", return_value=None
+    ):
+        groups = get_kv_cache_groups(cfg, specs)
+    max_group = max(len(g.layer_names) for g in groups)
+    kv_config = get_kv_cache_config_from_groups(
+        cfg, groups, max_group * num_blocks * specs[next(iter(specs))].page_size_bytes
+    )
+    return specs, ctx, groups, kv_config
+
+
+@pytest.mark.parametrize(
+    ("prelude", "loop", "coda", "mtp", "expected_default_collisions"),
+    [
+        (26, 28, 24, 1, 4),
+        (26, 28, 24, 0, 4),
+        (4, 6, 2, 0, 2),
+        (4, 6, 2, 1, 2),
+        (6, 8, 8, 0, 4),
+    ],
+)
+def test_dual_bank_region_resolution_avoids_aliasing_without_extra_hbm(
+    prelude: int, loop: int, coda: int, mtp: int, expected_default_collisions: int
+) -> None:
+    """Dual-bank SWA layers never alias their Cycle 0 prefix source region."""
+    specs, ctx, _, kv_config = _build_loop_kv_config(prelude, loop, coda, mtp=mtp)
+    defaults = {
+        name: (t.offset + i * t.layer_stride, t.block_stride)
+        for t in kv_config.kv_cache_tensors
+        for i, name in enumerate(t.layers)
+    }
+    default_collisions = [
+        name
+        for name, mod in ctx.items()
+        if (src := getattr(mod, "loop_source_layer_name", None)) is not None
+        and defaults[name] == defaults[src]
+    ]
+    assert len(default_collisions) == expected_default_collisions
+
+    resolved = _resolve_attention_regions(
+        kv_config.kv_cache_tensors, ctx, specs.__getitem__, {}
+    )
+    for name, mod in ctx.items():
+        if (src := getattr(mod, "loop_source_layer_name", None)) is not None:
+            assert resolved[name] != resolved[src]
+    for tensor in kv_config.kv_cache_tensors:
+        assert len({resolved[n] for n in tensor.layers}) == len(tensor.layers)
+    assert {resolved[n] for n, m in ctx.items() if m.use_sparse} == {
+        defaults[n] for n, m in ctx.items() if m.use_sparse
+    }
+    if (prelude, loop, coda, mtp) == (26, 28, 24, 1):
+        stride = kv_config.kv_cache_tensors[0].layer_stride
+        for slot, pos in ((78, 14), (79, 14), (80, 15), (81, 15)):
+            assert (
+                resolved[f"model.layers.{slot}.self_attn.mla_attn"][0] // stride == pos
+            )
+
+
+def test_initialize_kv_cache_binds_non_aliasing_sparse_mla_tensors() -> None:
+    """Real KVCacheManager.initialize_kv_cache binds distinct tensors on collision."""
+    from tests.runner.test_kv_cache_manager import _build_mock_cpu_runner
+
+    runner = _build_mock_cpu_runner(
+        block_size=16, kv_cache_dtype=torch.float8_e4m3fn, kv_cache_layout="LBNHC"
+    )
+    runner.scheduler_config.disable_hybrid_kv_cache_manager = False
+    runner.vllm_config.cache_config.num_gpu_blocks_override = 2
+    _, ctx, groups, kv_config = _build_loop_kv_config(
+        4, 6, 2, mtp=0, block_size=16, num_blocks=2, vllm_config=runner.vllm_config
+    )
+    runner.vllm_config.compilation_config.static_forward_context = ctx
+    runner.block_table_cpu = torch.zeros((1, 2), dtype=torch.int32)
+    tables = [
+        MagicMock(**{"get_cpu_tensor.return_value": runner.block_table_cpu})
+        for _ in groups
+    ]
+    runner.input_batch = SimpleNamespace(block_table=tables)
+
+    with (
+        patch("vllm_torchtpu.utils.tpu_bind_kv_cache") as mock_bind,
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
+            return_value=False,
+        ),
+        patch("vllm_torchtpu.runner.kv_cache_manager.mla_dispatch.admit_layer"),
+        patch("vllm_torchtpu.runner.kv_cache_manager.synchronize_tensors"),
+    ):
+        runner.initialize_kv_cache(kv_config)
+
+    bound = mock_bind.call_args.args[0]
+    for name, mod in ctx.items():
+        if (src := getattr(mod, "loop_source_layer_name", None)) is not None:
+            assert bound[name][0] is not bound[src][0]
+    assert len({id(bound[n][0]) for n, m in ctx.items() if m.use_sparse}) == 6
+
+
+def test_resolve_attention_regions_tight_cycle_and_impossible_single_region() -> None:
+    """Augmenting path resolves tight cycles; 1-region pool degrades safely."""
+    base_kw = dict(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.float8_e4m3fn,
+        cache_dtype_str="fp8",
+        page_size_padded=16 * 576,
+    )
+    spec, swa = (
+        MLAAttentionSpec(**base_kw),
+        SlidingWindowMLASpec(**base_kw, sliding_window=8),
+    )
+    stride = 2 * 16 * 576
+    tensors = [
+        KVCacheTensor(3 * stride, ["full.0", "full.1", "full.2"], stride, 16 * 576, 0),
+        KVCacheTensor(3 * stride, ["swa.0", "swa.1", "swa.2"], stride, 16 * 576, 0),
+    ]
+    specs = {f"full.{i}": spec for i in range(3)} | {f"swa.{i}": swa for i in range(3)}
+    ctx = {f"full.{i}": SimpleNamespace(use_sparse=True) for i in range(3)} | {
+        f"swa.{i}": SimpleNamespace(use_sparse=True, loop_source_layer_name=f"full.{i}")
+        for i in range(3)
+    }
+    resolved = _resolve_attention_regions(tensors, ctx, specs.__getitem__, {})
+    assert len({resolved[f"swa.{i}"] for i in range(3)}) == 3
+    assert all(resolved[f"swa.{i}"] != resolved[f"full.{i}"] for i in range(3))
+
+    single = [
+        KVCacheTensor(stride, ["full.0"], stride, 16 * 576, 0),
+        KVCacheTensor(stride, ["swa.0"], stride, 16 * 576, 0),
+    ]
+    assert (
+        _resolve_attention_regions(single, ctx, specs.__getitem__, {})["swa.0"]
+        == _resolve_attention_regions(single, ctx, specs.__getitem__, {})["full.0"]
+    )
+    noop = _resolve_attention_regions([tensors[0]], ctx, specs.__getitem__, {})
+    assert [noop[f"full.{i}"][0] // stride for i in range(3)] == [0, 1, 2]
