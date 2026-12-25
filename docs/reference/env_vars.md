@@ -57,6 +57,12 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 
 `--additional-config '{"tpu_num_chips": <N>}'` (a positive `int`, unset by default; an explicit `null` also counts as unset; normal deployments use `/dev/accel*` and `/dev/vfio*` auto-detection) overrides the host-local TPU chip count used when device node visibility does not match the allocated slice. It sets `TpuPlatform.device_count()` (used by vLLM's same-host rank check and `device_id_to_physical_device_id()` device-index wrapping) and the local usable-device count checked by `RayDistributedExecutorV2` at driver startup. Non-integer, boolean, or non-positive values fail at startup in `TpuPlatform.check_and_update_config()`; the key does not change any compiled graph and is excluded from the compile cache key.
 
+### Engine-core wait-overlap (`additional_config`)
+
+Host-only engine-core scheduling switches (all `bool`, off by default, excluded from the compile cache key via `HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`):
+
+- `tpu_defer_fin`: Defers finished-request KV block frees out of `Scheduler.update_from_output` into engine-core message-queue waits, flushing before idle, before `reset_prefix_cache`, on `allocate_slots` pressure, or within 2 schedules. Refused (falls back to stock vLLM with a warning) when `VLLM_USE_SPINLOOP_EXT` is enabled, `model_executor` is not a `MultiprocExecutor` (e.g. `uni` or Ray), or the scheduler is `SrptPrefillScheduler` / `PrefillWaveScheduler` (which read free block counts before `super().schedule()`). Becomes default once high-concurrency decode benchmarks confirm lower inter-step latency with zero extra preemptions.
+
 ---
 
 ## 2. Parallelism, Mesh & Scheduling
