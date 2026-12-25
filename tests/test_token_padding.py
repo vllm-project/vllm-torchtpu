@@ -523,3 +523,23 @@ def test_padding_of_rows_under_torch_compile_fullgraph():
     finally:
         torch._dynamo.reset()
         token_padding.set_padding_state(None)
+
+
+@pytest.mark.parametrize("track_valid_tokens", [False, True])
+def test_update_on_device_matches_update(track_valid_tokens):
+    """The device copy writes what the host update writes, mask and count,
+    and reuses one upload per (valid, padded) pair."""
+    host = TokenPaddingState.create(16, "cpu", track_valid_tokens=track_valid_tokens)
+    dev = TokenPaddingState.create(16, "cpu", track_valid_tokens=track_valid_tokens)
+    for valid, padded in [(3, 8), (11, 16), (3, 8), (0, 4)]:
+        host.update(valid, padded)
+        dev.update_on_device(valid, padded)
+        assert torch.equal(dev.local_padding_mask, host.local_padding_mask)
+        if track_valid_tokens:
+            assert torch.equal(dev.local_valid_tokens, host.local_valid_tokens)
+    assert len(dev._device_masks) == 3
+
+
+def test_mark_padding_on_device_without_state_is_a_noop():
+    token_padding.set_padding_state(None)
+    token_padding.mark_padding_on_device(1, 4)

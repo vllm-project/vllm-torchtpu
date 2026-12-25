@@ -32,6 +32,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
 )
@@ -39,6 +40,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
 )
+from vllm_torchtpu.layers.core.sequence_layout import DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -1531,10 +1533,31 @@ class Eagle3Proposer:
                 li.request_distribution for li in loop_inputs_per_chunk
             ]
 
+            marked_padding: list[tuple[int, int] | None] = [None]
+
+            def mark_loop_padding(ci: int) -> None:
+                """The MoE padding of chunk `ci`'s loop steps. The mask is the
+                target step's, whose real rows cover the loop's [0, p) rows,
+                so the loop's padding rows (copies of one request's carries)
+                were routed as tokens. A non-default layout has every row
+                real, as the target's mask has it there. The next target
+                forward writes its own mask."""
+                p = padded_nr_per_chunk[ci]
+                rows = (
+                    (chunks[ci].num_reqs, p)
+                    if chunks[ci].sequence_layout_plan.descriptor
+                    == DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
+                    else (p, p)
+                )
+                if rows != marked_padding[0]:
+                    token_padding.mark_padding_on_device(*rows)
+                    marked_padding[0] = rows
+
             def run_draft_step(ci: int, step: int) -> None:
                 """One separate draft step for chunk `ci`: a draft forward
                 and an lm-head + argmax, each its own dispatch."""
                 chunk = chunks[ci]
+                mark_loop_padding(ci)
                 if self.advance_draft_positions:
                     loop_positions[ci] = loop_positions[ci] + 1
                 # Prev step's [p] tokens feed directly — already bucketed.
@@ -1564,6 +1587,7 @@ class Eagle3Proposer:
                 # IndexShare's shared top-k buffer, which the fused program
                 # never runs with.
                 for ci, chunk in enumerate(chunks):
+                    mark_loop_padding(ci)
                     fused = self._run_mtp_fused_loop(
                         chunk=chunk,
                         input_ids=draft_tokens_per_chunk[ci][-1],

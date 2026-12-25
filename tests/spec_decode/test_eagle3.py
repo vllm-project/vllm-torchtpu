@@ -24,6 +24,7 @@ from vllm.model_executor.models.deepseek_mtp import DeepSeekMultiTokenPredictor
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.core.sequence_layout import (
     PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
     SequenceLayoutDescriptor,
@@ -3214,3 +3215,76 @@ def test_max_loop_bucket_is_the_padded_max_num_reqs():
     """The loop bucket p for max_num_reqs requests: the token padding that
     holds them, not max_num_reqs itself."""
     assert _loop_inputs_proposer()._max_loop_bucket() == 32
+
+
+def test_propose_marks_loop_padding_once_per_chunk_shape(monkeypatch):
+    """Loop steps run with the loop's own MoE padding (rows past the chunk's
+    requests), marked on the device before the first loop forward of each
+    chunk shape and not again for later steps; step 0 keeps the target's."""
+    device = torch.device("cpu")
+    K = 3
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = K
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=3, req_ids=["r0", "r1", "r2"]),
+        device=device,
+        requests={},
+        num_tokens_paddings=[2, 4, 8],
+        max_num_reqs=4,
+        uses_mrope=False,
+        num_reqs_max_model_len=4,
+        num_reqs_most_model_len=None,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(use_aux_hidden_state=False)
+    )
+    chunk = _make_chunk(
+        input_ids=torch.zeros(3, dtype=torch.int32, device=device),
+        position_ids=torch.zeros(3, dtype=torch.int32, device=device),
+        query_start_loc_np=np.array([0, 1, 2, 3], dtype=np.int32),
+        start_index=0,
+        num_reqs=3,
+        hidden=1,
+        device=device,
+        hidden_states=torch.zeros((3, 1), device=device),
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+    )
+    proposer.draft_chunks = [chunk]
+    proposer._prepare_draft_inputs = lambda *_a, **_k: (
+        torch.zeros(3, dtype=torch.int32, device=device),
+        torch.zeros(3, dtype=torch.int32, device=device),
+        torch.tensor([0, 1, 2, 2], dtype=torch.int64, device=device),
+        np.zeros(3, dtype=np.int32),
+    )
+    proposer._loop_bucket = lambda n: 4
+    events = []
+    monkeypatch.setattr(
+        token_padding,
+        "mark_padding_on_device",
+        lambda valid, padded: events.append(("mark", valid, padded)),
+    )
+
+    def fake_forward(*, step_idx, **_k):
+        events.append(("forward", step_idx))
+        return (torch.zeros((4, 1), device=device), torch.zeros((4, 1), device=device))
+
+    proposer._forward_draft = fake_forward
+    proposer._draft_gather_rows = lambda h, p, lh, gi: (h[:4], p[:4], lh[:4])
+    proposer._draft_propose_token = lambda lh: torch.zeros(
+        4, dtype=torch.int32, device=device
+    )
+
+    proposer.propose(
+        sampled_token_ids=[[1], [2], [3]],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+    )
+
+    assert events == [
+        ("forward", 0),
+        ("mark", 3, 4),
+        ("forward", 1),
+        ("forward", 2),
+    ]
