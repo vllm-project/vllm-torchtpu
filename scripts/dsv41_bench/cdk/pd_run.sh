@@ -40,6 +40,7 @@
 #   D_TRACE_AT      seconds into an AgentX level at which D traces 20   ""
 #                   live steps on every rank (dp16; in D's profile/;
 #                   serving stalls ~1 min, so not for a scored run)
+#   P_TRACE_AT      the same for the first P host (in its profile/)     ""
 #   CDK, TAGS       cdk command and job tags                          cdk, workbench
 # Only committed code runs (git archive HEAD): commit a change before measuring it.
 set -euo pipefail
@@ -127,7 +128,7 @@ for i in "${!peers[@]}"; do
   peer_globs+="$(outbox "${peers[$i]}" "$name-p$i")/p_addr "
 done
 PP=$(ready "$P_JOB")
-submit "$PP/inbox" "$name-p" "D_TRACE_AT=${D_TRACE_AT:-} API_SERVERS=${P_API_SERVERS:-8} API_TIMING=${API_TIMING:-0} AGENTX_SECONDS=$AGENTX_SECONDS P_USERS=$P_USERS PHASES='$PHASES' \
+submit "$PP/inbox" "$name-p" "P_TRACE_AT=${P_TRACE_AT:-} D_TRACE_AT=${D_TRACE_AT:-} API_SERVERS=${P_API_SERVERS:-8} API_TIMING=${API_TIMING:-0} AGENTX_SECONDS=$AGENTX_SECONDS P_USERS=$P_USERS PHASES='$PHASES' \
 P_SERVE=$(( 1 - CLIENT_POD )) D_LATE=${D_LATE:-1} D_AFFINITY=${D_AFFINITY:-1} BACKEND_KEEPALIVE=${BACKEND_KEEPALIVE:-0} SYS_USERS=$SYS_USERS SYS_SLOTS=$SYS_SLOTS SYS_CHIPS=${SYS_CHIPS:-$(( (4 * K_P + D_CHIPS * K_D) / K_D ))} P_RANKS='${P_RANKS:-}' P_PEER_GLOBS='$peer_globs' \
 D_ADDR_GLOB='$d_globs' bash scripts/dsv41_bench/probes/p_task.sh"
 log "queued; P startup ~6 min, D ~35 min (v7x-16 cold: ~50), then $PHASES"

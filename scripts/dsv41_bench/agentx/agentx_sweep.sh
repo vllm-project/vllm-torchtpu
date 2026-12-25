@@ -124,6 +124,8 @@ for conc in $levels; do
   scraper=$!
   observer=; [[ -n ${AGENTX_OBSERVE_AT:-} ]] && { observe "$dir" & observer=$!; }
   tracer=; [[ -n ${AGENTX_TRACE_AT:-} ]] && { trace "$dir" & tracer=$!; }
+  # A second server of a P/D pair, traced in the same run.
+  [[ -n ${AGENTX_TRACE2_AT:-} ]] && { AGENTX_RPC_URL=$AGENTX_RPC2_URL AGENTX_TRACE_AT=$AGENTX_TRACE2_AT trace "$dir/p" & tracer+=" $!"; }
   log "c$conc start"
   # Bound: duration + the scenario's 1800 s warmup grace + 1800 s slack.
   timeout --kill-after=60 $((seconds + 3600)) "$AGENTX" profile \
@@ -140,7 +142,7 @@ for conc in $levels; do
   rc=$?
   kill "$scraper" 2>/dev/null
   [[ -n $observer ]] && kill "$observer" 2>/dev/null
-  [[ -n $tracer ]] && kill "$tracer" 2>/dev/null
+  [[ -n $tracer ]] && kill $tracer 2>/dev/null
   curl -s --max-time 10 "$metrics_url/metrics" > "$dir/metrics/end.prom"
   log "c$conc rc=$rc"
   [[ $rc == 0 ]] && done_levels=$((done_levels + 1))
