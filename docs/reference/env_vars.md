@@ -244,7 +244,7 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 
 ### Parallel configuration at startup
 
-`--additional-config '{"tpu_emit_placement": true}'` (default `false`) writes the engine's parallel configuration to the server log as one `rank_placement` JSON line at API-server startup. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. See [Parallelism](../user_guide/parallelism.md#7-telemetry-parallel-configuration-at-startup).
+`--additional-config '{"tpu_emit_placement": true}'` (default `false`) publishes the engine's parallel configuration once at API-server startup: the `vllm:parallel_config_info` gauge on `/metrics` and one `rank_placement` JSON line in the server log. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. See [Parallelism](../user_guide/parallelism.md#7-telemetry-parallel-configuration-at-startup).
 
 ---
 

@@ -201,12 +201,23 @@ With vLLM's `--numa-bind`, the worker logs `CPU pin skipped: --numa-bind is set`
 
 ## 7. Telemetry: Parallel Configuration at Startup
 
-Pass `--additional-config '{"tpu_emit_placement": true}'` to record how an engine was parallelized. It is off by default. When set, the Python API server that `vllm serve` starts writes one line to its log at startup, before it accepts requests:
+Pass `--additional-config '{"tpu_emit_placement": true}'` to record how an engine was parallelized. It is off by default. When set, the Python API server that `vllm serve` starts publishes the record once at startup, before it accepts requests, in two forms.
+
+An info gauge on `/metrics` (value `1` with the facts in the labels, like vLLM's `vllm:cache_config_info`), one series per engine that the API server manages (behind an external load balancer, only the server's own engine). `engine` is the engine's data-parallel rank, the label that vLLM's own per-engine metrics carry:
+
+```text
+vllm:parallel_config_info{data_parallel_size="2",decode_context_parallel_size="1",enable_expert_parallel="False",engine="0",nnodes="1",pipeline_parallel_size="1",prefill_context_parallel_size="1",tensor_parallel_size="4",world_size="4"} 1.0
+vllm:parallel_config_info{data_parallel_size="2",decode_context_parallel_size="1",enable_expert_parallel="False",engine="1",nnodes="1",pipeline_parallel_size="1",prefill_context_parallel_size="1",tensor_parallel_size="4",world_size="4"} 1.0
+```
+
+One line in the server log:
 
 ```text
 rank_placement {"parallel": {"data_parallel_size": 2, "decode_context_parallel_size": 1, "enable_expert_parallel": false, "nnodes": 1, "pipeline_parallel_size": 1, "prefill_context_parallel_size": 1, "tensor_parallel_size": 4, "world_size": 4}}
 ```
 
-The values are vLLM's `ParallelConfig` fields. `world_size` is the number of workers in one engine (`PP` x `TP` x `PCP`); data-parallel replicas are separate engines counted by `data_parallel_size` (vLLM multiplies them into `world_size` only under its external launcher), `decode_context_parallel_size` does not change `world_size`, and `nnodes` is the total node count configured for the deployment. With several API server processes, each one writes the line.
+The values are vLLM's `ParallelConfig` fields. `world_size` is the number of workers in one engine (`PP` x `TP` x `PCP`); data-parallel replicas are separate engines counted by `data_parallel_size` (vLLM multiplies them into `world_size` only under its external launcher), `decode_context_parallel_size` does not change `world_size`, and `nnodes` is the total node count configured for the deployment. With several API server processes, each one writes the line, and `/metrics` shows each series once, whichever process answers the scrape.
 
-The line comes from a hook on vLLM's `build_app`, so an entrypoint that does not build that app around an engine writes nothing: `vllm run-batch`, `vllm launch render`, `vllm serve --grpc`, the Rust frontend (`VLLM_USE_RUST_FRONTEND=1`), and `--headless` hosts.
+The record describes the server as it started. vLLM's elastic EP scaling does not update it, and a scale-up removes the gauge, because vLLM then registers its metrics again.
+
+The record comes from a hook on vLLM's `build_app`, so an entrypoint that does not build that app around an engine publishes nothing: `vllm run-batch`, `vllm launch render`, `vllm serve --grpc`, the Rust frontend (`VLLM_USE_RUST_FRONTEND=1`), and `--headless` hosts.

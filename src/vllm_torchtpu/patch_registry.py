@@ -222,8 +222,8 @@ PATCHES = (
         "vllm_torchtpu.distributed.tpu_multiport_dp:install_device_ids_patch",
         ("plugin_load",),
     ),
-    # With `tpu_emit_placement` set, logs the engine's parallel config from the
-    # API server's lifespan startup.
+    # With `tpu_emit_placement` set, publishes the engine's parallel config (a
+    # gauge and a log line) from the API server's lifespan startup.
     # TODO(https://github.com/vllm-project/vllm/issues/74698): Replace
     # with vLLM's startup hook once the pinned vLLM gives a platform one that
     # needs no `VLLM_PLUGINS` entry.

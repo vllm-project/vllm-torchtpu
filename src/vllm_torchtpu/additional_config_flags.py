@@ -64,9 +64,9 @@ PAW_CONNECTOR_WARMTH_KEY = "paw_connector_warmth"
 # sequencing only, so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 
-# Opt-in startup log line with the engine's parallel configuration. Off by
-# default. It changes no compiled graph, so it is listed in
-# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+# Opt-in startup record of the engine's parallel configuration: the
+# `vllm:parallel_config_info` gauge and a log line. Off by default. It changes
+# no compiled graph, so it is listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 
 # Opt-in event-gated Stage-3 send registration on pipeline KV producers
