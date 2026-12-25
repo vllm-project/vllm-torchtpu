@@ -229,6 +229,21 @@ def test_compaction_is_bit_exact(dcp_size, spread_pick, keys_in, kind):
     np.testing.assert_array_equal(got, want)
 
 
+@pytest.mark.multichip
+@pytest.mark.parametrize("kind", ["normal", "flat"])
+def test_compaction_with_one_row_per_subcore(kind):
+    """With at most 32 rows a pass holds one row per subcore, which is then
+    also the last row: compacting it must not race the next level's
+    prefetch of it."""
+    _need_devices(2)
+    k = 2048
+    scores, lengths = _streamed_case(2, 16, 23, kind)
+    want = _run(scores, lengths, k, compact=False, spread_pick=True, keys_in=True)
+    got = _run(scores, lengths, k, compact=True, spread_pick=True, keys_in=True)
+    _check(got, scores, lengths, k)
+    np.testing.assert_array_equal(got, want)
+
+
 def test_streamed_case_kinds_cover_both_sides_of_the_cap():
     """The "normal" parts' level-1 survivors fit COMPACT_CAP and the "flat"
     ones do not, so the test above compacts at level 1 and at later levels."""
