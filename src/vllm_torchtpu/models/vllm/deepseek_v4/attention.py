@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, cast
 import jax
 import torch
 from jax.sharding import PartitionSpec as P
-from torch_tpu._internal import pallas
+from torch.tpu import pallas
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
@@ -78,28 +78,25 @@ class DeepseekV4TPUAttentionBackend(PallasAttentionBackend):
 # Module-level so `pallas.jax_op` can trace and register them as torch ops.
 def _qnorm_rope_jax(
     x: jax.Array,
-    positions: jax.Array,
-    cos_sin_cache: jax.Array,
+    cos_sin: jax.Array,
     *,
     eps: float,
 ) -> jax.Array:
     """Per-head RMSNorm (no weight) fused with RoPE on the query heads."""
-    return rope_kernel.qnorm_rope(x, positions, cos_sin_cache, eps=eps)
+    return rope_kernel.qnorm_rope(x, cos_sin, eps=eps)
 
 
 def _rope_jax(
     x: jax.Array,
-    positions: jax.Array,
-    cos_sin_cache: jax.Array,
+    cos_sin: jax.Array,
 ) -> jax.Array:
     """RoPE over the trailing `rotary_dim` channels of `x`."""
-    return rope_kernel.rope(x, positions, cos_sin_cache)
+    return rope_kernel.rope(x, cos_sin)
 
 
 def _o_proj_jax(
     x: jax.Array,
-    positions: jax.Array,
-    cos_sin_cache: jax.Array,
+    cos_sin: jax.Array,
     wo_a: jax.Array,
     wo_a_scale: jax.Array,
     *,
@@ -108,8 +105,7 @@ def _o_proj_jax(
     """Inverse RoPE fused into the per-group `wo_a` projection."""
     return fused_reverse_rope_wo_a_projection(
         x,
-        positions,
-        cos_sin_cache,
+        cos_sin,
         wo_a,
         wo_a_scale.reshape(-1),
         head_dim=head_dim,
@@ -118,12 +114,12 @@ def _o_proj_jax(
     )
 
 
-def _fake_rope(x, positions, cos_sin_cache, *args, **kwargs):
+def _fake_rope(x, cos_sin, *args, **kwargs):
     """Abstract implementation for PyTorch Dynamo graph tracing."""
     return torch.empty_like(x)
 
 
-def _fake_o_proj(x, positions, cos_sin_cache, wo_a, wo_a_scale, *args, **kwargs):
+def _fake_o_proj(x, cos_sin, wo_a, wo_a_scale, *args, **kwargs):
     """Abstract implementation for PyTorch Dynamo graph tracing."""
     return torch.empty((x.shape[0], wo_a.shape[-1]), dtype=x.dtype, device=x.device)
 
@@ -490,8 +486,7 @@ class VllmDeepseekV4MLAAttention(
                 mesh=get_pallas_op_mesh(),
                 input_partition_specs=(
                     P(None, "model", None),  # q
-                    P(),  # positions
-                    P(),  # cos_sin_cache
+                    P(),  # cos_sin
                 ),
             )
             op.register_fake(_fake_rope)
@@ -515,8 +510,7 @@ class VllmDeepseekV4MLAAttention(
                 mesh=get_pallas_op_mesh(),
                 input_partition_specs=(
                     P(),  # kv
-                    P(),  # positions
-                    P(),  # cos_sin_cache
+                    P(),  # cos_sin
                 ),
             )
             op.register_fake(_fake_rope)
@@ -530,7 +524,8 @@ class VllmDeepseekV4MLAAttention(
         positions: torch.Tensor,
     ) -> torch.Tensor:
         """Apply RMSNorm and scaling RoPE to query head states."""
-        return self.qnorm_rope_op(q, positions, self.mla_attn.rotary_emb.cos_sin_cache)
+        cos_sin = self.mla_attn.rotary_emb.cos_sin_cache.index_select(0, positions)
+        return self.qnorm_rope_op(q, cos_sin)
 
     def kv_rope(
         self,
@@ -538,13 +533,17 @@ class VllmDeepseekV4MLAAttention(
         positions: torch.Tensor,
     ) -> torch.Tensor:
         """Apply scaling RoPE to decoupled key states."""
-        return self.kv_rope_op(kv, positions, self.mla_attn.rotary_emb.cos_sin_cache)
+        cos_sin = self.mla_attn.rotary_emb.cos_sin_cache.index_select(0, positions)
+        return self.kv_rope_op(kv, cos_sin)
 
-    def _project_q(self, qr: torch.Tensor) -> torch.Tensor:
-        """Project the q latent to query heads: [num_tokens, heads, head_dim]."""
-        return self.wq_b(qr).view(
+    def _project_q_rope(
+        self, qr: torch.Tensor, positions: torch.Tensor
+    ) -> torch.Tensor:
+        """Query heads with q-RMSNorm and RoPE: [num_tokens, heads, head_dim]."""
+        q = self.wq_b(qr).view(
             qr.shape[0], self.mla_attn.n_local_heads, self.mla_attn.head_dim
         )
+        return self.qnorm_rope(q, positions)
 
     def attention_impl(
         self,
@@ -556,8 +555,7 @@ class VllmDeepseekV4MLAAttention(
         out: torch.Tensor | None,
     ) -> torch.Tensor:
         """Execute indexing, state compression, and kernel attention dispatch."""
-        q = self._project_q(qr)
-        q = self.qnorm_rope(q, positions)
+        q = self._project_q_rope(qr, positions)
         kv = self.kv_rope(kv, positions)
 
         topk_indices = None
@@ -767,8 +765,7 @@ class VllmDeepseekV4MLAAttention(
                 mesh=get_pallas_op_mesh(),
                 input_partition_specs=(
                     P(None, "model", None),  # o
-                    P(),  # positions
-                    P(),  # cos_sin_cache
+                    P(),  # cos_sin
                     P(),  # wo_a
                     P(),  # wo_a_scale
                 ),
@@ -778,12 +775,11 @@ class VllmDeepseekV4MLAAttention(
         object.__setattr__(self, "_o_proj_op_instance", op)
         return op
 
-    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+    def process_weights_after_loading(self) -> None:
         """Store `wo_a` in the layout the fused o-projection kernel wants,
         which is (self.n_local_heads * self.head_dim // self.n_local_groups,
                   self.n_local_groups * self.o_lora_rank).
         """
-        del act_dtype
         weight = cast(torch.Tensor, self.wo_a.weight)
         transposed = (
             self.n_local_heads * self.head_dim // self.n_local_groups,
@@ -841,12 +837,12 @@ class VllmDeepseekV4MLAAttention(
             f"heads per group, got {heads_per_group}."
         )
 
-        # Lane/rotation constraints of the kernel and its cos/sin gather.
+        # Lane/rotation constraints of the kernel and its cos/sin expansion.
         assert self.head_dim % 128 == 0, (
             f"{self.prefix}.wo_a: head_dim {self.head_dim} is not a multiple "
             "of the 128-lane width."
         )
-        rotary_dim = self.rotary_emb.cos_sin_cache.shape[-1]
+        rotary_dim = self.rotary_emb.rotary_dim
         assert rotary_dim % 2 == 0 and rotary_dim <= 128, (
             f"{self.prefix}.wo_a: rotary_dim {rotary_dim} must be even and at most 128."
         )
@@ -864,10 +860,10 @@ class VllmDeepseekV4MLAAttention(
             f"in place and needs [t, {self.n_local_heads}, {self.head_dim}], "
             f"got {list(o.shape)}."
         )
+        cos_sin = self.rotary_emb.cos_sin_cache.index_select(0, positions)
         z = self.o_proj_op(
             o,
-            positions,
-            self.rotary_emb.cos_sin_cache,
+            cos_sin,
             self.wo_a.weight,
             self.wo_a.weight_scale,
         )

@@ -18,7 +18,7 @@
 | **Tensor Parallelism (TP)** | `--tensor-parallel-size N` | Shard attention heads and dense MLP projections within a high-bandwidth ICI domain. | All-reduce / Reduce-scatter across `TP` ranks per layer. |
 | **Data Parallelism (DP)** | `--data-parallel-size N` | Replicate attention layers across independent engines while sharing a global Expert Parallel MoE mesh (`TP * DP` experts). | Zero attention collective overhead when `TP=1`; All-to-All across `TP * DP` for MoE layers when `--enable-expert-parallel` is enabled. |
 | **Expert Parallelism (EP)** | `--enable-expert-parallel` | Shard Mixture-of-Experts (MoE) routed experts across the `TP * DP` device mesh instead of slicing each expert's weights. | Uses Pallas SparseCore / GMM ragged dispatch and combine collectives across the EP mesh (`src/vllm_torchtpu/distributed/ep_mesh.py`). |
-| **Pipeline Parallelism (PP)** | `--pipeline-parallel-size N` | Partition transformer layers sequentially across stages (`PP` stages). | Point-to-point activation transfers with dynamic microbatch chunking (`TPU_PP_DYNAMIC_CHUNKS=1`). |
+| **Pipeline Parallelism (PP)** | `--pipeline-parallel-size N` | Partition transformer layers sequentially across stages (`PP` stages). | Point-to-point activation transfers with dynamic microbatch chunking (`TPU_PP_LONE_PROMPT_CHUNKS`, `TPU_PP_EQUAL_COST_CHUNKS`). |
 | **Prefill Context Parallelism (PCP)** | `--prefill-context-parallel-size N` | Split long prefill sequences across `PCP` ranks to parallelize prefill compute and reduce time-to-first-token (TTFT). | Topology-aware ring/mesh assignment (`TPU_PCP_TOPOLOGY_AWARE_MESH=1`) minimizing ICI hop count between consecutive PCP ranks. |
 | **Decode Context Parallelism (DCP)** | `--decode-context-parallel-size N` | Shard the KV cache along the sequence dimension across `DCP` ranks for long-context decode. | Online LSE (log-sum-exp) attention merge across `DCP` ranks (`TPU_DCP_LSE_MERGE_A2A`). |
 
@@ -79,8 +79,23 @@ On multi-chip and multi-host slices, `vllm-torchtpu` provides specialized MoE ex
 | `USE_MOE_SPARSE_CORE` | `1` | Offloads MoE token routing/gather-reduce collectives to TPU SparseCores. |
 | `USE_MOE_FUSED_EP_KERNEL` | `0` | Enables the fused Expert-Parallel Pallas kernel (`v1` or `v2` via `MOE_FUSED_EP_KERNEL_IMPL`). |
 | `TPU_MOE_HIERARCHICAL_EP` | `0` | Enables two-level (intra-chip / inter-chip) hierarchical EP token dispatch on dual-core TPU v7x topologies. |
+| `TPU_MOE_EP_HIER_RS` | `off` | `bf16` or `fp8` runs the EP MoE combine's reduce-scatter on the hierrs_tc TensorCore kernels with that wire dtype between chips (`fp8` needs `TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE`). Off by default until it has an end-to-end evaluation. Needs one tpu7x 2x2x1 host with `DP=8, TP=1 + EP`, no `MOE_FUSED_EP_SORTED_GATHER` and no MTP; anywhere else it warns and keeps the group's reduce-scatter. No effect on layers the fused EP kernel serves. See [Environment Variables](../reference/env_vars.md). |
+| `TPU_EXPERT_PLACEMENT` | `""` | Static expert placement: a JSON table (local path or `gs://` URI) giving, per MoE layer, which experts each EP rank holds, as a permutation that evens out their load. Applied at weight load; works with every MoE kernel. |
 | `TPU_MOE_SEQUENCE_PARALLEL` | `0` | Keeps activations sequence-parallel entering MoE layers to replace all-reduce with reduce-scatter + all-gather. |
 | `TPU_LATENT_PROJ_INTRA_CHIP_TP` | `0` | Shards MLA latent projections across the 2 cores of each physical TPU v7x chip even when `TP=1`. |
+
+To build a `TPU_EXPERT_PLACEMENT` table from your own traffic, serve representative requests for a while with `--additional-config '{"tpu_moe_routing_counts_dir": "<dir>"}'`, a local directory: each DP engine and pipeline stage writes its routes per expert to `<dir>/routing-counts-*.npz`. Copy every host's files into one directory per model version and serving role (prefill, decode: each routes its own traffic and may serve its own EP size), then balance them for the EP size that will serve the table:
+
+```bash
+python -m vllm_torchtpu.tools.build_expert_placement <dir> -o placement.json --ep-size 32
+```
+
+For dense tensor-parallel models, pass `--additional-config '{"tpu_dense_sequence_parallel": true}'` (default `false`) to enable sequence parallelism around dense decoder layers (currently wired for dense Gemma 4 with per-channel/per-tensor FP8 linears). On padded buckets with at least `128` tokens per TP rank (`>= 1024` at `TP=8`), row-parallel outputs are reduce-scattered along tokens, RMSNorms and dynamic FP8 quantization run on each rank's token shard, and 1-byte FP8 rows plus `float32` row scales are all-gathered into the next projection. Requires `TP > 1` and dense Gemma 4 without KV sharing, per-layer embeddings, pipeline parallelism, context parallelism (`PCP` / `DCP`), LoRA, or a draft speculative model (`ngram` is supported).
+
+To also fuse each dense sequence-parallel reduce-scatter with its post-norm, residual add, optional `layer_scalar`, and next-linear RMSNorm + FP8 quantization in VMEM, add `"tpu_dense_sp_hier_rs": "bf16"` or `"fp8"` (default `"off"`) alongside `"tpu_dense_sequence_parallel": true`:
+
+- **How it works**: reduces intra-chip across the two TensorCores of each dual-core TPU v7x chip first and then across chips in 128-row pipelined blocks, running the residual epilogue on each block while it is still in VMEM and carrying each non-final layer's un-reduced `down_proj` tail into the next layer's input RMSNorm. `"fp8"` additionally quantizes inter-chip hops to FP8 with dynamic per-column `bfloat16` scales packed behind each 64-row half-block.
+- **Limits**: supported on TPU v7x at `TP=4` (two dual-core chips) and `TP=8` (four dual-core chips), and only for hidden dimensions that fit the VMEM budget and lane alignment; unsupported configurations warn once and keep XLA reduce-scatter. Only padded token buckets whose per-rank row count is a multiple of `128` (`num_tokens % (128 * tp_size) == 0`) take the fused kernel, while smaller or unaligned buckets fall back to XLA reduce-scatter (or all-reduce below `128` rows/rank). Because `"fp8"` uses lossy inter-chip packets, a request's output under `"fp8"` can differ depending on which padded bucket its batch falls into.
 
 ---
 
@@ -95,9 +110,13 @@ vllm serve meta-llama/Llama-3.1-70B-Instruct \
   --max-model-len 8192
 ```
 
-By default, `TPU_PP_DYNAMIC_CHUNKS=1` dynamically sizes microbatch chunks to keep pipeline bubbles minimal without recompiling static token buckets.
+Two chunking policies, both on by default, keep pipeline bubbles small; each has its own switch. `TPU_PP_LONE_PROMPT_CHUNKS` spreads prefill work that cannot fill every stage (for example, a lone prompt) over the stages in smaller steps. `TPU_PP_EQUAL_COST_CHUNKS` sizes prefill chunks so every step takes about the same time, from step costs each stage times at startup. Shortened steps pad to extra token buckets compiled at startup.
 
-A pipeline stage may also span a prefill context-parallel group (`--prefill-context-parallel-size`), splitting each chunk's attention across the stage's cores (MoE models then require `--enable-expert-parallel`). On dual-core TPU v7x hosts, a two-core stage must not bind the two cores of a single physical chip: set `VLLM_TPU_DEVICE_ORDER` to the device each local rank binds (for example, `0,2,1,3,4,6,5,7` for four two-core stages on one host).
+The stages hand activations on point to point: each forward's output goes to the next stage as soon as it is done, which keeps the stages busy when prompts of different lengths are in flight. The engine keeps half as many steps again in flight as the pipeline has stages (twelve for eight stages), so stage 0 has a forward queued while the engine core schedules the next step. The hand-off needs libtpu 0.0.50 or later with torch_tpu 0.2.0 or later; the start-up self-test fails fast otherwise. `TPU_PP_HANDOFF_DEPTH` (default `2`) caps the forwards a stage queues for sending: each device holds up to that many outgoing buffers and up to 7 landing buffers for receives posted ahead of their forwards, each `--max-num-batched-tokens` x hidden size in the model dtype, and that memory is reserved before the KV cache is sized.
+
+A pipeline may also span several TPU slices, which share no ICI. `--additional-config '{"pp_slices": ...}'` splits its stages into runs of consecutive stages, one per slice: a number of equal slices, or the stages of each slice in pipeline order, such as `[4, 2]`. The hand-off from the last stage of one slice to the first of the next goes over TCP; it needs the same libtpu and torch_tpu as the hand-off inside a slice, and stages of several devices need what they need on one slice. Each slice starts as a deployment of its own hosts; see [Multi-Host Serving](multihost.md#pipeline-over-several-slices).
+
+A pipeline stage may also span a prefill context-parallel group (`--prefill-context-parallel-size`), splitting each chunk's attention across the stage's cores (MoE models then require `--enable-expert-parallel`; startup validation currently rejects `PP > 1` with `PCP > 1` until a TPU integration test covers multi-device stages). On dual-core TPU v7x hosts, a two-core stage must not bind the two cores of a single physical chip: set `VLLM_TPU_DEVICE_ORDER` to the device each local rank binds (for example, `0,2,1,3,4,6,5,7` for four two-core stages on one host).
 
 ---
 
@@ -105,14 +124,89 @@ A pipeline stage may also span a prefill context-parallel group (`--prefill-cont
 
 For long-context workloads (32K–256K+ tokens) or Prefill/Decode disaggregated serving:
 
-- **Prefill Context Parallelism (`--prefill-context-parallel-size`)**: Distributes prefill sequence chunks across `PCP` ranks. `TPU_PCP_TOPOLOGY_AWARE_MESH=1` (enabled by default) binds consecutive PCP ranks to adjacent physical chips on the ICI torus to minimize ring-attention hop latency.
+- **Prefill Context Parallelism (`--prefill-context-parallel-size`)**: Distributes prefill sequence chunks across `PCP` ranks through `PcpManager`, which automatically selects `InterleavedPcpShardingPlan` for non-MLA models and `HeadTailPcpShardingPlan` for sparse MLA models. `TPU_PCP_TOPOLOGY_AWARE_MESH=1` (enabled by default) binds consecutive PCP ranks to adjacent physical chips on the ICI torus to minimize ring-attention hop latency.
 - **Decode Context Parallelism (`--decode-context-parallel-size`)**: Distributes KV cache pages across `DCP` ranks during decode.
+
+### Interleaved PCP (Non-MLA Models)
+
+On non-MLA models (GQA/MHA and hybrid GDN models), `--prefill-context-parallel-size > 1` selects `InterleavedPcpShardingPlan`, which deals each step's request-major tokens round-robin across PCP ranks in chunks of `--cp-kv-cache-interleave-size` tokens for streamed PCP attention and GDN.
 
 ```bash
 vllm serve Qwen/Qwen3.5-397B-A17B-FP8 \
   --tensor-parallel-size 2 \
   --prefill-context-parallel-size 4 \
+  --cp-kv-cache-interleave-size 128 \
   --enable-expert-parallel \
+  --language-model-only \
   --kv-cache-dtype fp8 \
   --max-model-len 65536
 ```
+
+Requirements and limitations:
+
+- `--decode-context-parallel-size` must be `1` (interleaved PCP shards KV across PCP ranks without DCP).
+- `--cp-kv-cache-interleave-size` must be positive, divide `512` (the streamed attention rank-local compile token multiple), and divide the KV page size (`--block-size`). Pooled Qwen GDN hybrid models require a multiple of `16` (for example, `128` or `256`; vLLM defaults to `1`). `VLLM_KV_CACHE_LAYOUT=HND` requires a multiple of `128`, `--attention-backend CUSTOM`, and FP8 KV cache (`--kv-cache-dtype fp8`).
+- Custom `--compilation-config compile_sizes` must include at least one multiple of `512` covering the maximum rank-0 local token count for the step budget (default compile sizes automatically include `512`).
+- MoE models require `--enable-expert-parallel`.
+- Supports data parallelism (`--data-parallel-size > 1`; multihost Ray `DP > 1` with `PCP > 1` and expert-parallel DP with `PCP > 1` fail at startup), KV connectors (`--kv-transfer-config`, including `TPURaidenConnector`), and prefill-only MTP speculative decoding (`method="mtp"`, `num_speculative_tokens=1`).
+- Multimodal models require `--language-model-only` (multimodal encoder inputs are not supported).
+- Does not support pipeline parallelism (`--pipeline-parallel-size > 1` is currently rejected at startup with `PCP > 1` until a TPU integration test covers multi-device pipeline stages), LoRA, pooling models, `prompt_logprobs`, the `VLLM_TPU_BLOCK_MAJOR_KV=1` bundled KV path (hybrid unified block-major pools are supported), prompt/decode boundary-crossing schedules, non-MTP or multi-token (`num_speculative_tokens > 1`) speculative decoding, or attention layers using `head_size == 64`, `sliding_window`, attention sinks, logit soft-capping, non-causal attention, or shared KV cache layers.
+
+Memory sizing:
+
+- KV cache sizing subtracts a per-layer peak estimate for streamed attention and GDN kernel scratch buffers (which startup memory profiling skips on an empty KV cache) via `post_profile_hbm_reserves()`. Keep standard headroom in `--gpu-memory-utilization` for compiled executables and remaining runtime transients.
+
+### Sparse MLA (`PCP` and `DCP`)
+
+On sparse MLA models, `--prefill-context-parallel-size > 1` selects `HeadTailPcpShardingPlan` to combine `PCP` and `DCP`. Each prefill in a step is split over the `PCP` ranks: rank `r` holds chunks `r` and `2P-1-r` of the prompt to balance causal attention. For attention, every rank gathers those prefills' KV from the `DCP`-sharded cache into a workspace. Decode requests are replicated on every `PCP` rank and run the regular `DCP` decode path.
+
+```bash
+vllm serve zai-org/GLM-5.2-FP8 \
+  --tensor-parallel-size 2 \
+  --prefill-context-parallel-size 4 \
+  --decode-context-parallel-size 8 \
+  --cp-kv-cache-interleave-size 4 \
+  --enable-expert-parallel
+```
+
+Requirements:
+
+- A sparse MLA model.
+- `--decode-context-parallel-size` equal to `--prefill-context-parallel-size` x `--tensor-parallel-size`.
+- `--cp-kv-cache-interleave-size` a multiple of `4` (vLLM defaults to `1`).
+- Experimental features on the sparse MLA plan. Do not support speculative decoding, LoRA, pipeline parallelism, data parallelism, multimodal inputs, pooling models, and KV connectors (`--kv-transfer-config`, including disaggregated serving and KV offloading) right now.
+- MoE models also need `--enable-expert-parallel`.
+
+Sizing:
+
+- `TPU_PCP_KV_WORKSPACE_TOKENS` (default `1048576`): if the prefills in a step need more context tokens than this, the runner runs the step as several forwards. Must be at least `--max-model-len`. A prefill forward allocates a temporary workspace of this many tokens, reused across layers: about 0.6 GB for the MLA latents and 0.27 GB for the indexer K at the default. KV cache sizing does not reserve it yet, so leave room for it in `--gpu-memory-utilization`.
+- `TPU_PCP_KV_CHUNK_TOKENS` (default `65536`): context tokens moved by each all-gather.
+- Indexer K-cache layout: when `--prefill-context-parallel-size > 1`, the default `VLLM_TPU_INDEXER_KV_CACHE_MODE=sal` (`SEQ_ALONG_LANE`, 132 bytes/token at `head_dim=128`) falls back to `HEAD_ALONG_SUBLANE` (256 bytes/token), roughly doubling indexer K-cache memory per token; explicitly setting `VLLM_TPU_INDEXER_KV_CACHE_MODE=sal` raises `ValueError`.
+
+## 6. Worker CPU Pinning After Warmup
+
+A tpu7x host has two NUMA nodes, each with half of the chips. `--additional-config '{"tpu_cpu_pinning": true}'` turns on CPU pinning (default `false`). Some model directories turn it on by default for their architectures; for those, `{"tpu_cpu_pinning": false}` turns it off. A non-bool value fails at startup.
+
+With pinning on, each worker changes the CPU affinity of its threads after warmup, so warmup compiles still use every CPU of the host. Each thread is limited to the CPUs of its chip's NUMA node that it may already use, so a `taskset`, `numactl` or cgroup CPU set is never widened. Memory placement does not change. Each worker logs one line:
+
+```text
+CPU pin: rank 0 local_rank 0 node 0 cpus [0, 1, ...] (N threads)
+```
+
+When the node cannot be found or does not overlap the allowed CPUs, the worker logs `CPU pin skipped: ...` and stays unpinned.
+
+With vLLM's `--numa-bind`, the worker logs `CPU pin skipped: --numa-bind is set` and keeps the binding that `numactl` gave it at launch. On TPU, `--numa-bind` also needs `--numa-bind-nodes`, because vLLM cannot detect the node of each TPU device.
+
+---
+
+## 7. Telemetry: Parallel Configuration at Startup
+
+Pass `--additional-config '{"tpu_emit_placement": true}'` to record how an engine was parallelized. It is off by default. When set, the Python API server that `vllm serve` starts writes one line to its log at startup, before it accepts requests:
+
+```text
+rank_placement {"parallel": {"data_parallel_size": 2, "decode_context_parallel_size": 1, "enable_expert_parallel": false, "nnodes": 1, "pipeline_parallel_size": 1, "prefill_context_parallel_size": 1, "tensor_parallel_size": 4, "world_size": 4}}
+```
+
+The values are vLLM's `ParallelConfig` fields. `world_size` is the number of workers in one engine (`PP` x `TP` x `PCP`); data-parallel replicas are separate engines counted by `data_parallel_size` (vLLM multiplies them into `world_size` only under its external launcher), `decode_context_parallel_size` does not change `world_size`, and `nnodes` is the total node count configured for the deployment. With several API server processes, each one writes the line.
+
+The line comes from a hook on vLLM's `build_app`, so an entrypoint that does not build that app around an engine writes nothing: `vllm run-batch`, `vllm launch render`, `vllm serve --grpc`, the Rust frontend (`VLLM_USE_RUST_FRONTEND=1`), and `--headless` hosts.

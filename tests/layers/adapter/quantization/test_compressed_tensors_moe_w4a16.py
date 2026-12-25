@@ -159,6 +159,9 @@ class FakeRoutedExperts(RoutedExperts):
         self.scoring_func = "softmax"
         self.e_score_correction_bias = None
         self.routed_scaling_factor = 1.0
+        # Set by VllmMoERunner; moe_routing.route reads them.
+        self.capture_fn = None
+        self._tpu_routing_counts = None
 
 
 class TestW4MoEUpstreamHooks:
@@ -318,6 +321,8 @@ class TestW4MoECorrectness:
         layer.moe_config.moe_parallel_config.use_ep = False
         layer.renormalize = True
         layer.experts_start = None
+        # Not counted (moe_routing_counts).
+        layer._tpu_routing_counts = None
 
         mock_routing = MagicMock(
             return_value=(torch.ones(4, 2), torch.zeros(4, 2, dtype=torch.int32))

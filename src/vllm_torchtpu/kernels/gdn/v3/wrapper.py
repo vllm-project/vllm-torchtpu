@@ -42,10 +42,12 @@ def inner_kernel(
     a_slot_ref: jax.Ref,  # [seq, chunk, 1, num_v_heads]
     conv_state_in_slot_ref: jax.Ref,  # [seq, 1, prev_kernel_size, 1, dim_size]
     recurrent_in_slot_ref: jax.Ref,  # [seq, 1, num_v_heads, kq_head, v_head]
+    # (unified pool, compact: [..., kq_head // packing, v_head // lanes, 1, lanes])
     # Outputs.
     out_slot_ref: jax.Ref,  # [seq, chunk, num_v_heads, v_head]
     conv_state_out_slot_ref: jax.Ref,  # [seq, window, prev_kernel_size, 1, dim]
     recurrent_out_slot_ref: jax.Ref,  # [seq, window, num_v_heads, kq, v]
+    # (unified pool, compact: [..., kq // packing, v // lanes, 1, lanes])
     # Scratches.
     metadata_ref: memory_ref.MetadataRef,
     weights_ref: memory_ref.WeightRefs,
@@ -120,7 +122,7 @@ def inner_kernel(
         cfg=cfg,
     )
 
-    conv_state_out_slot_ref[...] = new_conv_state
+    conv_state_out_slot_ref[...] = new_conv_state.astype(conv_state_out_slot_ref.dtype)
     if carry_conv_scratch_ref is not None:
         # The next tile resumes from the state after this tile's last token,
         # which is the final checkpoint.
@@ -200,9 +202,18 @@ def inner_kernel(
     # Store output and recurrent to vmem.
     out_slot_ref[...] = out.astype(out_slot_ref.dtype)
     # Round to the state dtype, then pack into the uint32 window.
-    recurrent_out_slot_ref[...] = pltpu.bitcast(
+    new_recurrent_words = pltpu.bitcast(
         new_recurrent_state.astype(cfg.dtypes.recurrent_state), jnp.uint32
     )
+    if cfg.is_shared:
+        # One row per (seq, window, head, packed k row); free since
+        # (d_k // packing) % num_sublanes == 0.
+        vmem_ldst.store_compact_rows(
+            recurrent_out_slot_ref,
+            new_recurrent_words.reshape(-1, cfg.v_head_dim),
+        )
+    else:
+        recurrent_out_slot_ref[...] = new_recurrent_words
 
     if carry_recurrent_scratch_ref is not None:
         carry_recurrent_scratch_ref[...] = new_recurrent_state[:, -1]
@@ -261,6 +272,12 @@ def outer_kernel(
     )
     num_tiles = metadata_ref.num_tiles[...]
     body = functools.partial(inner_kernel, cfg=cfg)
+    scratches = (
+        metadata_ref,
+        weights_ref,
+        carry_conv_scratch_ref,
+        carry_recurrent_scratch_ref,
+    )
     state_allocs = (conv_in_alloc, recurrent_in_alloc)
     out_allocs = (out_alloc, conv_out_alloc, recurrent_out_alloc)
     state_out_args = (conv_state_out_ref, recurrent_state_out_ref)
@@ -295,38 +312,39 @@ def outer_kernel(
             recurrent_state_ref,
             out_ref,
             *state_out_args,
-            scratches=(
-                metadata_ref,
-                weights_ref,
-                carry_conv_scratch_ref,
-                carry_recurrent_scratch_ref,
-            ),
+            scratches=scratches,
             allocations=allocations,
         )
 
     _run()
 
 
+FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
+    "n_kq",
+    "n_v",
+    "d_k",
+    "d_v",
+    "kernel_size",
+    "num_spec_tokens",
+    "decode_tile_size",
+    "mixed_tile_size",
+    "batched_only",
+    "prefill_only",
+    "zero_initialize_out",
+    "compute_precision",
+    "recurrent_dtype",
+    "conv_dtype",
+    "attention_mode",
+    "gate_lower_bound",
+    "beta_scale",
+    "kernel_act_dtype",
+    "kernel_conv_weight_dtype",
+)
+
+
 @jax.jit(
     donate_argnames=("states",),
-    static_argnames=(
-        "n_kq",
-        "n_v",
-        "d_k",
-        "d_v",
-        "kernel_size",
-        "num_spec_tokens",
-        "decode_tile_size",
-        "mixed_tile_size",
-        "batched_only",
-        "prefill_only",
-        "zero_initialize_out",
-        "compute_precision",
-        "recurrent_dtype",
-        "conv_dtype",
-        "attention_mode",
-        "gate_lower_bound",
-    ),
+    static_argnames=FUSED_CONV1D_GDN_STATIC_ARGNAMES,
 )
 def fused_conv1d_gdn(
     qkv: jax.Array,  # [batch_size, n_kq * d_k * 2 + n_v * d_v = dim_size]
@@ -343,6 +361,8 @@ def fused_conv1d_gdn(
     seq_lens: jax.Array,  # [num_seqs]
     read_offsets: jax.Array | None = None,  # [num_seqs]
     ckpt_indices: jax.Array | None = None,  # [num_seqs, num_spec_tokens + 1]
+    prefill_ckpt_offsets: jax.Array | None = None,  # [num_seqs]
+    prefill_ckpt_indices: jax.Array | None = None,  # [num_seqs]
     *,
     n_kq: int,
     n_v: int,
@@ -351,6 +371,7 @@ def fused_conv1d_gdn(
     kernel_size: int,
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
     gate_lower_bound: float | None = None,
+    beta_scale: float = 1.0,
     recurrent_dtype: jnp.dtype | None = None,
     conv_dtype: jnp.dtype | None = None,
     num_spec_tokens: int = 0,
@@ -358,7 +379,9 @@ def fused_conv1d_gdn(
     prefill_only: bool = False,
     zero_initialize_out: bool = True,
     compute_precision: jnp.dtype = jnp.float32.dtype,
-    # TODO(kyuyeunk): Calculate tile size based on input dimensions.
+    kernel_act_dtype: jnp.dtype = jnp.float32.dtype,
+    kernel_conv_weight_dtype: jnp.dtype = jnp.float32.dtype,
+    # TODO: Calculate tile size based on input dimensions.
     decode_tile_size: int = 4,
     mixed_tile_size: int = 64,
 ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
@@ -401,6 +424,14 @@ def fused_conv1d_gdn(
             `state_indices[s] + read_offsets[s]` and write one checkpoint
             per window position to `state_indices[s] + t`. Required when
             `num_spec_tokens > 0`.
+        prefill_ckpt_offsets: Optional [num_seqs] int32. Query token offset
+            of each sequence's internal prefill checkpoint (0 for none). When
+            0 < offset < query_len and prefill_ckpt_indices is non-negative,
+            the state after the first offset query tokens is also written,
+            encoded like the final state, to block prefill_ckpt_indices[s].
+            Must be passed together with prefill_ckpt_indices.
+        prefill_ckpt_indices: Optional [num_seqs] int32. Destination state
+            block of each sequence's prefill checkpoint (-1 for none).
         n_kq: Number of key/query heads.
         n_v: Number of value heads.
         d_k: Key/query dimension.
@@ -414,6 +445,9 @@ def fused_conv1d_gdn(
             `gate_lower_bound * sigmoid(exp(A_log) * (g + dt_bias))` (every K3
             variant, at -5.0). Different functions of the same weights, so a
             mismatch with the model's KDA config silently changes the decay.
+        beta_scale: KDA only. Scales the delta-rule step size,
+            `beta = beta_scale * sigmoid(b)`. 1.0 (Kimi) keeps beta in
+            [0, 1]; OLMo 3.5 uses 2.0 (allow_neg_eigval).
         num_spec_tokens: Number of speculative draft tokens (0 gives the
             plain 1-token-per-sequence decode path).
         batched_only: Run only the leading decode/verify segment.
@@ -422,6 +456,9 @@ def fused_conv1d_gdn(
         zero_initialize_out: Whether to zero-initialize the output buffer before
             executing non-batched sequences.
         compute_precision: Computation precision dtype.
+        kernel_act_dtype: Dtype qkv, b and a are cast to before the kernel.
+        kernel_conv_weight_dtype: Dtype conv_weight and conv_bias are cast to
+            before the kernel.
         decode_tile_size: Tile size along sequence dimension for decode sequences.
             Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
         mixed_tile_size: Tile size along token/chunk dimension for prefill/mixed
@@ -432,7 +469,12 @@ def fused_conv1d_gdn(
             structure as `states`.
         out: Fused output tensor.
     """
-    # TODO(kyuyeunk): Support bf16
+    # TODO: Support bf16
+    if jnp.dtype(kernel_act_dtype) != jnp.float32:
+        raise ValueError(
+            f"kernel_act_dtype must be float32; got {jnp.dtype(kernel_act_dtype).name}."
+        )
+
     act_out_dtype = qkv.dtype
 
     is_shared = isinstance(states, jax.Array)
@@ -457,9 +499,9 @@ def fused_conv1d_gdn(
             f"state; got conv={conv_dtype} recurrent={recurrent_dtype}."
         )
 
-    qkv = qkv.astype(jnp.float32)
-    b = b.astype(jnp.float32)
-    a = a.astype(jnp.float32)
+    qkv = qkv.astype(kernel_act_dtype)
+    b = b.astype(kernel_act_dtype)
+    a = a.astype(kernel_act_dtype)
 
     # Step 1: Validate inputs.
     is_kda = attention_mode == config.AttentionMode.KDA
@@ -479,6 +521,15 @@ def fused_conv1d_gdn(
                 "increase along the chunk, which this kernel does not "
                 "support."
             )
+
+    if beta_scale != 1.0 and not is_kda:
+        # GDN's delta rule has the same beta; only the KDA path scales it.
+        raise NotImplementedError(
+            "beta_scale is only implemented for KDA; got "
+            f"attention_mode={attention_mode}."
+        )
+    if beta_scale <= 0:
+        raise ValueError(f"beta_scale must be positive; got {beta_scale}.")
 
     num_seqs = state_indices.size
     batch_size, dim = qkv.shape
@@ -504,21 +555,60 @@ def fused_conv1d_gdn(
         # Iniitalize the ckpt_indices to default value.
         spec_offset = jnp.arange(num_spec_tokens + 1).reshape(1, -1)
         ckpt_indices = state_indices.reshape(-1, 1) + spec_offset
+    assert (prefill_ckpt_offsets is None) == (prefill_ckpt_indices is None), (
+        "prefill_ckpt_offsets and prefill_ckpt_indices go together"
+    )
+    if prefill_ckpt_offsets is not None:
+        assert prefill_ckpt_indices is not None
+        assert prefill_ckpt_offsets.shape == (num_seqs,), prefill_ckpt_offsets.shape
+        assert prefill_ckpt_indices.shape == (num_seqs,), prefill_ckpt_indices.shape
+        prefill_ckpt_offsets = prefill_ckpt_offsets.astype(jnp.int32)
+        prefill_ckpt_indices = prefill_ckpt_indices.astype(jnp.int32)
 
     act_in_dtype = qkv.dtype
     assert a.dtype == b.dtype == qkv.dtype == act_in_dtype
 
-    num_lanes = pltpu.get_tpu_info().num_lanes
+    tpu_info = pltpu.get_tpu_info()
+    num_lanes = tpu_info.num_lanes
+    num_sublanes = tpu_info.num_sublanes
+    mxu_column_size = int(tpu_info.mxu_column_size)
+    # The unified pool addresses its state regions in lane-row granules and
+    # always uses a compact recurrent VMEM window
+    # (see `memory_ref.create_allocs`) of uint32 words, whose rows are
+    # only reshaped for free when d_k // packing is a sublane multiple.
+    if is_shared and (d_v < num_lanes or d_v % num_lanes != 0):
+        raise NotImplementedError(
+            "The unified KV pool requires d_v to be a positive multiple of "
+            f"{num_lanes}; got d_v={d_v}."
+        )
+    recurrent_packing = 4 // jnp.dtype(recurrent_dtype).itemsize
+    if is_shared and d_k % (recurrent_packing * num_sublanes) != 0:
+        raise NotImplementedError(
+            "Unified-pool recurrent states require d_k divisible by "
+            f"{recurrent_packing * num_sublanes} for a {jnp.dtype(recurrent_dtype)} "
+            f"state; got d_k={d_k}."
+        )
+    if is_shared and d_v > num_lanes and num_spec_tokens > 0:
+        raise NotImplementedError(
+            "Speculative decoding with value heads wider than "
+            f"{num_lanes} on the unified pool has no TPU test yet; got "
+            f"d_v={d_v}, num_spec_tokens={num_spec_tokens}."
+        )
+    # A bf16 recurrent state is packed (d_k // 2, 2, d_v) before the uint32
+    # bitcast. The pool's compact window is dtype-agnostic, but the dense
+    # full-row granule for d_v > num_lanes is only supported for fp32 states.
+    if not is_shared and jnp.dtype(recurrent_dtype) == jnp.bfloat16 and d_v > num_lanes:
+        raise NotImplementedError(
+            f"A dense bf16 recurrent state requires d_v <= {num_lanes}; got d_v={d_v}."
+        )
     packing = 4 // act_in_dtype.itemsize
     padded_batch_size = pl.cdiv(batch_size, packing) * packing
     decode_tile_size = min(decode_tile_size, batch_size)
-    mixed_tile_size = min(mixed_tile_size, batch_size)
     aligned_num_v_heads = pl.cdiv(n_v, num_lanes) * num_lanes
     window_size = num_spec_tokens + 1
     decode_vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(window_size)
 
-    # KDA stays on static tiles until the VMEM estimate models its gate.
-    if envs.TPU_ENABLE_GDN_DYNAMIC_TILING and not is_kda:
+    if envs.TPU_ENABLE_GDN_DYNAMIC_TILING:
         decode_tile_size, mixed_tile_size = tiling.get_tile_sizes(
             batch_size=batch_size,
             num_seqs=num_seqs,
@@ -532,12 +622,17 @@ def fused_conv1d_gdn(
             act_out_dtype=act_out_dtype,
             recurrent_state_dtype=recurrent_dtype,
             num_lanes=num_lanes,
-            decode_vmem_limit_bytes=decode_vmem_limit_bytes,
-            mixed_vmem_limit_bytes=config.GDNConfig.get_vmem_limit_bytes(),
+            decode_vmem_limit_bytes=config.GDNConfig.get_tiling_vmem_limit_bytes(
+                window_size
+            ),
+            mixed_vmem_limit_bytes=config.GDNConfig.get_tiling_vmem_limit_bytes(),
             window_size=window_size,
+            attention_mode=attention_mode,
+            num_sublanes=num_sublanes,
         )
         logger.info_once(
-            "GDN dynamic tiling: num_seqs=%d batch=%d window=%d -> T=%d C=%d",
+            "%s dynamic tiling: num_seqs=%d batch=%d window=%d -> T=%d C=%d",
+            attention_mode.value.upper(),
             num_seqs,
             batch_size,
             window_size,
@@ -545,6 +640,10 @@ def fused_conv1d_gdn(
             mixed_tile_size,
         )
     else:
+        # Round the static clip down to a power of two so a small
+        # non-power-of-two token bucket (e.g. TPU_TOKEN_BUCKET_EXTRA or tiny
+        # max_num_batched_tokens) stays divisible by triangular_block_size.
+        mixed_tile_size = tiling.clip_mixed_tile_size(mixed_tile_size, batch_size)
         # Each sequence holds 1 input state slot plus `window` output
         # checkpoint slots per buffer in VMEM, at every window size. Shrink
         # the tile so the double-buffered windows fit in roughly half the
@@ -567,11 +666,10 @@ def fused_conv1d_gdn(
         decode_tile_size = max(
             1, min(decode_tile_size, spec_tile_budget // bytes_per_seq)
         )
-
-    if num_spec_tokens > 0 and is_kda:
-        # KDA verify keeps one sequence per tile until multi-sequence KDA
-        # verify tiles are sized by a KDA-aware VMEM estimate.
-        decode_tile_size = 1
+        if num_spec_tokens > 0 and is_kda:
+            # Static fallback keeps one sequence per KDA verify tile when
+            # TPU_ENABLE_GDN_DYNAMIC_TILING is off.
+            decode_tile_size = 1
 
     batch_padding_size = padded_batch_size - batch_size
     num_v_padding_size = aligned_num_v_heads - n_v
@@ -587,7 +685,7 @@ def fused_conv1d_gdn(
     b = b.reshape(padded_batch_size, 1, -1)
     a = a.reshape(padded_batch_size, 1, -1)
 
-    # TODO(kyuyeunk): Ensure no reshape is needed and convert to assertion.
+    # TODO: Ensure no reshape is needed and convert to assertion.
     conv_state_shape = None
     recurrent_state_shape = None
     if not is_shared:
@@ -599,10 +697,11 @@ def fused_conv1d_gdn(
         states = (states[0].reshape(-1, kernel_size - 1, 1, dim), rec_state)
 
     # Step 3: Weights pre-processing.
-    # TODO(kyuyeunk): To eliminate runtime cost, move this logic into model
+    # TODO: To eliminate runtime cost, move this logic into model
     # loading stage.
-    conv_weight = conv_weight.swapaxes(0, 2).astype(jnp.float32)
-    conv_bias = conv_bias.astype(jnp.float32) if conv_bias is not None else None
+    conv_weight = conv_weight.swapaxes(0, 2).astype(kernel_conv_weight_dtype)
+    if conv_bias is not None:
+        conv_bias = conv_bias.astype(kernel_conv_weight_dtype)
 
     # Step 4: Wrap inputs for the kernel.
     conv_weights = memory_ref.ConvWeightsRef(weight=conv_weight, bias=conv_bias)
@@ -641,6 +740,7 @@ def fused_conv1d_gdn(
             v_head_dim=d_v,
             attention_mode=attention_mode,
             gate_lower_bound=gate_lower_bound,
+            beta_scale=beta_scale,
             dtypes=config.Dtypes(
                 act_in=act_in_dtype,
                 act_out=act_out_dtype,
@@ -649,6 +749,8 @@ def fused_conv1d_gdn(
                 conv_state=conv_dtype,
             ),
             is_shared=is_shared,
+            num_lanes=num_lanes,
+            mxu_column_size=mxu_column_size,
         )
 
         # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
@@ -673,10 +775,13 @@ def fused_conv1d_gdn(
                 start_seq=distribution[0],
                 end_seq=distribution[-1],
                 ckpt_indices=ckpt_indices,
+                prefill_ckpt_offsets=prefill_ckpt_offsets,
+                prefill_ckpt_indices=prefill_ckpt_indices,
             )
 
         metadata_spec = jax.tree.map(lambda _: smem_spec, metadata_obj)
         state_spec = jax.tree.map(lambda _: hbm_spec, in_states)
+        scratch_shapes = cfg.get_scratch_shape_dict()
 
         # Step 7: Handle case where write needs to be done in existing out.
         input_output_aliases = {}
@@ -711,7 +816,7 @@ def fused_conv1d_gdn(
                 weights_spec,
             ),
             out_specs=(hbm_spec, state_spec),
-            scratch_shapes=cfg.get_scratch_shape_dict(),
+            scratch_shapes=scratch_shapes,
             input_output_aliases=input_output_aliases,
             compiler_params=pltpu.CompilerParams(
                 disable_bounds_checks=True,
@@ -741,7 +846,7 @@ def fused_conv1d_gdn(
         out_act, out_states = call_kernel(out_states, out_act, config.GDNMode.PER_SEQ)
 
     out_act = out_act.reshape(padded_batch_size, -1)[:batch_size]
-    # TODO(kyuyeunk): Ensure no reshape is needed and convert to assertion.
+    # TODO: Ensure no reshape is needed and convert to assertion.
     if conv_state_shape is not None:
         out_states = (out_states[0].reshape(conv_state_shape), out_states[1])
     if recurrent_state_shape is not None:

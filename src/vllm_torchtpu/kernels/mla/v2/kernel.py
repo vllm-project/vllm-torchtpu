@@ -359,7 +359,7 @@ def _mla_ragged_paged_attention_kernel(
     static_q_len: int | None,
     sm_scale: float,
     mask_value: float,
-    s_dtype: jnp.dtype,
+    s_dtype: jax.typing.DTypeLike,
     transpose_kv_cache: bool,
     two_step_flash_attention: bool,
     p_same_dtype_as_v: bool,
@@ -512,11 +512,9 @@ def _mla_ragged_paged_attention_kernel(
                     lax.broadcasted_iota(jnp.int32, s.shape[1:], 0), num_q_heads
                 )
             )
-            mask = (
-                (q_span < k_span)
-                if use_causal_mask
-                else jnp.zeros_like(q_span < k_span)
-            )
+            # Non-causal: every query sees all of its sequence's KV, and no
+            # slot at or past kv_len.
+            mask = (q_span < k_span) if use_causal_mask else (k_span >= kv_len)
             if sliding_window is not None:
                 mask = jnp.logical_or(mask, q_span - sliding_window >= k_span)
             mask_list.append(mask)
@@ -686,11 +684,9 @@ def _mla_ragged_paged_attention_kernel(
                 )
             )
             k_span = bkv_idx * bkv_sz + lax.broadcasted_iota(jnp.int32, s.shape, 1)
-            mask = (
-                (q_span < k_span)
-                if use_causal_mask
-                else jnp.zeros_like(q_span < k_span)
-            )
+            # Non-causal: every query sees all of its sequence's KV, and no
+            # slot at or past kv_len.
+            mask = (q_span < k_span) if use_causal_mask else (k_span >= kv_len)
 
             if sliding_window is not None:
                 mask = jnp.logical_or(mask, q_span - sliding_window >= k_span)
@@ -1235,7 +1231,7 @@ def _mla_ragged_paged_attention_kernel(
 
                 loop_sz = unsigned_floor_div(aligned_new_kv_len_size, 128)
 
-                # TODO(kimjaehong) : Do we have to consider copy_sz?
+                # TODO: Do we have to consider copy_sz?
                 def copy_partial(new_kv_idx, new_kv_start, bkv_idx, bkv_start):
                     new_kvc_idx = new_kv_start_idx + new_kv_idx * 128
                     debug_print(
@@ -2343,7 +2339,7 @@ def mla_ragged_paged_attention(
     vmem_limit_bytes: int | None = None,
     decode_batch_size: int = 1,
     mixed_q_split: int = 1,
-    s_dtype: jnp.dtype = jnp.bfloat16,
+    s_dtype: jax.typing.DTypeLike = jnp.bfloat16,
     transpose_kv_cache: bool = False,
     two_step_flash_attention: bool = True,
     p_same_dtype_as_v: bool = True,
@@ -2514,7 +2510,7 @@ def mla_ragged_paged_attention(
         lse: jax.Array | None,  # f32[max_num_tokens, num_q_heads, 128] or None
         num_kv_pages_per_block: int,
         num_queries_per_block: int,
-        s_dtype: jnp.dtype,
+        s_dtype: jax.typing.DTypeLike,
         p_same_dtype_as_v: bool,
         batch_size: int = 1,
         q_split: int = 1,

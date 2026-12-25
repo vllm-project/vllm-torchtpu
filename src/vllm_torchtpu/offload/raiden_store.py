@@ -78,17 +78,26 @@ from __future__ import annotations
 
 import enum
 import hashlib
+import itertools
 import math
 import os
 import socket
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections import Counter, defaultdict
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.config import VllmConfig
-from vllm.v1.kv_cache_interface import AttentionSpec, FullAttentionSpec, KVCacheConfig
+from vllm.utils.network_utils import is_valid_ipv6_address, join_host_port
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    FullAttentionSpec,
+    KVCacheConfig,
+    MLAAttentionSpec,
+    SlidingWindowMLASpec,
+)
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     LoadStoreSpec,
@@ -108,14 +117,31 @@ from vllm.v1.kv_offload.base import (
     get_offload_group_idx,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import envs, rope_in_graph_flag
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
+from vllm_torchtpu.core.kv_cache_compat import (
+    KVCacheLayerEntry,
+    get_sliding_window,
+    group_block_size,
+    group_leaf_entries,
+    group_leaf_specs,
+    group_named_specs,
+    group_representative_entry,
+    group_representative_spec,
+    is_full_attention_entry,
+    is_mamba_entry,
+    is_sliding_window_entry,
+    iter_leaf_specs,
+    unwrap_layer_spec,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.block_major_layout import (
     BlockMajorContract,
     resolve_block_major_contract,
 )
+from vllm_torchtpu.offload.metrics import SubBlockSourceCounts
 
 if TYPE_CHECKING:
     import torch
@@ -137,6 +163,32 @@ _SAVE_RETRIES = envs.VLLM_TPU_OFFLOAD_SAVE_RETRIES
 # sockets cannot claim the port or trigger TCP loopback self-connects while
 # workers poll before KVCacheStore binds.
 _DEFAULT_CONTROLLER_PORT = 27800
+
+
+def _store_server_ip(store_server_ip: str) -> str:
+    """store_server_ip as KVCacheStore needs it.
+
+    The C++ RaidenController binds its gRPC server on
+    `store_server_ip + ":" + port` without bracketing, so a bare IPv6 literal
+    becomes `::1:27800`, which gRPC resolves as a DNS name. The bind fails
+    with only a log line, and construction then times out waiting for
+    workers. Bracketing (`[::1]`) makes it bind `[::1]:27800`. Local-only runs
+    default to 127.0.0.1 to satisfy the C++ non-empty check.
+
+    TODO: `ComposeControllerAddress` in google/tpu-sync
+    `kv_cache_store.cc` joins `store_server_ip`, ":" and the port with
+    `StrCat`. Once it brackets IPv6 hosts itself, drop the brackets here;
+    the same fix covers the bare host that `ReshardStore`
+    (`distributed/kv_transfer/tpu_connector.py`) passes today.
+    Tracked in https://github.com/google/tpu-sync/issues/1704.
+    """
+    if not store_server_ip:
+        return "127.0.0.1"
+    if is_valid_ipv6_address(store_server_ip):
+        return f"[{store_server_ip}]"
+    return store_server_ip
+
+
 _IP_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
 _DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
 
@@ -202,25 +254,133 @@ def all_ranks_kv_bytes_per_block() -> int | None:
     return _all_ranks_kv_bytes_per_block
 
 
-def iter_leaf_kv_cache_specs(kv_cache_spec):
-    """Yield the per-layer specs behind a KV cache group spec."""
-    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
-
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-        for leaf in kv_cache_spec.kv_cache_specs.values():
-            yield from iter_leaf_kv_cache_specs(leaf)
-    else:
-        yield kv_cache_spec
+# Per-layer KV cache specs of every worker, recorded from the per-worker KV
+# cache configs with the bytes per block (see
+# ``_patch_vllm_offload_all_ranks_kv_bytes``). The scheduler's own config keeps
+# one spec per `UniformTypeKVCacheSpecs` group, so this is where it sees every
+# layer. None until recorded.
+_all_ranks_leaf_kv_cache_specs: tuple[Any, ...] | None = None
 
 
-def has_multi_shapes_kv_caches(vllm_config: VllmConfig) -> bool:
-    """Whether this model's KV cache consists of multiple tensors
-    of different shapes.
+def record_all_ranks_leaf_kv_cache_specs(
+    kv_cache_configs: Sequence[Any],
+) -> tuple[Any, ...]:
+    """Remember the per-layer specs behind every worker's KV cache groups.
+
+    Called where `record_all_ranks_kv_bytes_per_block` is, from the same list,
+    so the engine core and each worker record the same specs.
     """
-    return vllm_config.model_config.architecture in (
-        "DeepseekV4ForCausalLM",
-        "GlmMoeDsaForCausalLM",
+    global _all_ranks_leaf_kv_cache_specs
+    _all_ranks_leaf_kv_cache_specs = tuple(
+        leaf
+        for cfg in kv_cache_configs
+        for group in cfg.kv_cache_groups
+        for leaf in group_leaf_entries(group)
     )
+    return _all_ranks_leaf_kv_cache_specs
+
+
+def _require_all_ranks_leaf_kv_cache_specs() -> tuple[Any, ...]:
+    """The recorded per-layer specs of all workers; RuntimeError if nothing
+    was recorded. The engine core and every worker record before the
+    offloading spec is built, and the scheduler's own config, which keeps
+    one spec per group, cannot stand in for them."""
+    leaves = _all_ranks_leaf_kv_cache_specs
+    if leaves is None:
+        raise RuntimeError(
+            "TPURaidenOffloadingConnector: the per-layer KV cache specs of the "
+            "workers were not recorded before the KV geometry was resolved, so "
+            "the scheduler, whose KV cache config keeps one spec per group, "
+            "cannot see every layer"
+        )
+    return leaves
+
+
+def is_draft_kv_leaf(leaf: Any) -> bool:
+    """A speculative drafter's sliding-window K/V leaf, which `skip_draft_kv`
+    keeps off host: a non-MLA `FullAttentionSpec` with `is_draft` (the runner
+    sets it on each drafter layer in `KVCacheManager.get_kv_cache_spec`) and
+    a `sliding_window`, as the KV cache config holds a drafter's
+    sliding-window layer with the hybrid manager off (which `skip_draft_kv`
+    requires). A `SlidingWindowSpec` leaf is not one: the workers register
+    only `FullAttentionSpec` K/V leaves (`_iter_named_kv_leaves`), so the
+    spec's bytes and the workers' skipped layers come from the same leaves."""
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    return (
+        isinstance(leaf, FullAttentionSpec)
+        and not isinstance(leaf, MLAAttentionSpec)
+        and leaf.is_draft
+        and leaf.sliding_window is not None
+    )
+
+
+def all_ranks_draft_kv_bytes_per_block() -> int:
+    """The drafter's share of `all_ranks_kv_bytes_per_block`: the page bytes
+    of every `is_draft_kv_leaf` leaf in the specs recorded by
+    `record_all_ranks_leaf_kv_cache_specs` (RuntimeError if none were)."""
+    return sum(
+        leaf.page_size_bytes
+        for leaf in _require_all_ranks_leaf_kv_cache_specs()
+        if is_draft_kv_leaf(leaf)
+    )
+
+
+def iter_leaf_kv_cache_specs(kv_cache_spec):
+    """Yield the leaf `KVCacheSpec`s behind a KV cache spec."""
+    yield from iter_leaf_specs(kv_cache_spec)
+
+
+def _is_mla_family_leaf(leaf: KVCacheLayerEntry) -> bool:
+    """Return True if `leaf` is an MLA or sliding-window MLA cache entry."""
+    spec = unwrap_layer_spec(leaf)
+    return isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+
+
+def _attention_geometry_key(spec: Any) -> tuple[Any, ...]:
+    """The fields two attention specs must share to tile one common row:
+    `(block_size, num_kv_heads, head_size, dtype, page_size_bytes)`.
+
+    `resolve_attention_geometry` requires every attention group to agree on
+    them; `has_multi_shapes_kv_caches` takes the per-array path when the
+    MLA-family layers do not.
+    """
+    spec = unwrap_layer_spec(spec)
+    assert isinstance(spec, AttentionSpec)
+    return (
+        spec.block_size,
+        spec.num_kv_heads,
+        spec.head_size,
+        spec.dtype,
+        spec.page_size_bytes,
+    )
+
+
+def has_multi_shapes_kv_caches() -> bool:
+    """Whether the KV cache holds MLA-family arrays of different shapes.
+
+    Such a cache (MLA latents next to indexer keys, compressed or
+    sliding-window MLA states) is registered array by array instead of tiling
+    one common row; see `resolve_kernel_geometry`. Decided from the per-layer
+    specs of all workers as recorded by `record_all_ranks_leaf_kv_cache_specs`,
+    so the scheduler, whose KV cache config keeps one spec per group, and the
+    workers decide alike. Two MLA-family layers differ when their
+    `_attention_geometry_key` differs.
+
+    Only MLA-family layers count. A layout with one MLA geometry and a
+    drafter's full-attention K/V layers (DeepSeek-V3 with an EAGLE drafter)
+    is not multi-shape: it goes down the single-shape path of
+    `resolve_kernel_geometry`, which rejects it, as on main. The per-array
+    path takes full-attention leaves only next to MLA-family layers of two
+    or more geometries (MiniMax M3 with its DSpark drafter).
+
+    Raises RuntimeError when nothing was recorded.
+    """
+    leaves = _require_all_ranks_leaf_kv_cache_specs()
+    geometries = {
+        _attention_geometry_key(leaf) for leaf in leaves if _is_mla_family_leaf(leaf)
+    }
+    return len(geometries) > 1
 
 
 class RaidenLoadStoreSpec(LoadStoreSpec):
@@ -232,11 +392,20 @@ class RaidenLoadStoreSpec(LoadStoreSpec):
     `pinned` is set to False if `prepare_load` lost the race against eviction
     before acquiring pins. The load job then fails cleanly at submit time,
     allowing vLLM to recompute the blocks.
+
+    `key_sources` has, for each key of a pinned load, the tier that the load
+    reads each of its sub-blocks from.
     """
 
-    def __init__(self, keys: list[OffloadKey], pinned: bool = True):
+    def __init__(
+        self,
+        keys: list[OffloadKey],
+        pinned: bool = True,
+        key_sources: Mapping[OffloadKey, SubBlockSourceCounts] | None = None,
+    ):
         self.keys = keys
         self.pinned = pinned
+        self.key_sources = key_sources or {}
 
     def __repr__(self) -> str:
         return (
@@ -305,6 +474,26 @@ class FinishedJob:
     failed_device_block_ids: list[int] = field(default_factory=list)
 
 
+@dataclass
+class _ReadBatch:
+    """The arguments of one read_remote call, index-aligned: the sub-hashes,
+    the slices naming where each lives, and each one's destination block."""
+
+    hashes: list[bytes] = field(default_factory=list)
+    slices: list[object] = field(default_factory=list)
+    device_ids: list[int] = field(default_factory=list)
+
+    def add(self, sub_hash: bytes, block: object, device_id: int) -> None:
+        self.hashes.append(sub_hash)
+        self.slices.append(block)
+        self.device_ids.append(device_id)
+
+    def extend(self, other: _ReadBatch) -> None:
+        self.hashes.extend(other.hashes)
+        self.slices.extend(other.slices)
+        self.device_ids.extend(other.device_ids)
+
+
 class RaidenOffloadingManager(OffloadingManager):
     """Scheduler-side OffloadingManager backed by raiden's KVCacheStore.
 
@@ -329,6 +518,7 @@ class RaidenOffloadingManager(OffloadingManager):
         # Storage tier behind the host DRAM pool: raiden BackendConfigs from
         # `build_store_storage_backend_config`. Empty keeps the store DRAM-only.
         secondary_backend_configs: Sequence[object] = (),
+        dp_rank: int = 0,
         # Test overrides: allow injecting mock store instance and type bindings.
         store: Any = None,
         store_types: Any = None,
@@ -336,6 +526,11 @@ class RaidenOffloadingManager(OffloadingManager):
         assert kernel_physical_blocks_capacity == (
             offload_logical_blocks_capacity * device_block_size_factor
         )
+        if dp_rank < 0:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: dp_rank must be non-negative "
+                f"(from parallel_config.data_parallel_index), got {dp_rank}."
+            )
         self._capacity_keys = offload_logical_blocks_capacity
         self._device_block_size_factor = device_block_size_factor
         self._key_namespace = key_namespace
@@ -376,14 +571,15 @@ class RaidenOffloadingManager(OffloadingManager):
             )
             store = store_types.KVCacheStore(
                 capacity=kernel_physical_blocks_capacity,
-                raiden_id=store_types.RaidenId(raiden_job_name, "0", "kv_cache", 0),
+                raiden_id=store_types.RaidenId(
+                    raiden_job_name, "0", "kv_cache", dp_rank
+                ),
                 # Transfer fanout is dynamically driven by registered workers.
                 num_shards=1,
                 shard_size_bytes=1,
                 raiden_controller_port=raiden_controller_port,
                 global_registry_address=global_registry_address,
-                # Local-only runs default to 127.0.0.1 to satisfy C++ non-empty check.
-                store_server_ip=store_server_ip or "127.0.0.1",
+                store_server_ip=_store_server_ip(store_server_ip),
                 # Pool group this store's KV cache flows within (spec
                 # publication and eviction placement).
                 kv_pool_group=kv_pool_group,
@@ -621,15 +817,16 @@ class RaidenOffloadingManager(OffloadingManager):
         remote_slices: dict[bytes, object] = {}
         for sub_hash, block in matches:
             status = block.status
-            if status in (self._block_status.HOST, self._block_status.HOST_AND_HBM):
+            local = self._local_block_status(sub_hash, block)
+            if local is LookupResult.HIT:
                 continue
-            if status == self._block_status.HBM:
-                if sub_hash in self._hash_to_admission:
-                    # A save for this sub-hash is genuinely in flight; the
-                    # scheduler should come back for it. (The common case is
-                    # already caught by the per-key in-flight set above; this
-                    # is the sub-hash-level net.)
-                    return LookupResult.HIT_PENDING
+            if local is LookupResult.HIT_PENDING:
+                # A save for this sub-hash is genuinely in flight; the
+                # scheduler should come back for it. (The common case is
+                # already caught by the per-key in-flight set above; this
+                # is the sub-hash-level net.)
+                return LookupResult.HIT_PENDING
+            if local is LookupResult.MISS:
                 # HBM with no live job behind it is not a pending save. It is
                 # the residue of a save that failed and exhausted its retries
                 # -- `prepare_store` documents the same state from the store
@@ -660,6 +857,56 @@ class RaidenOffloadingManager(OffloadingManager):
         if not all_local:
             self._remote_slices.update(remote_slices)
         return LookupResult.HIT
+
+    def _local_block_status(self, sub_hash: bytes, block: Any) -> LookupResult | None:
+        """How a local (host or HBM) block answers a lookup; None for a peer's
+        or a storage tier's block, which the caller handles.
+
+        HIT: the bytes are on host. HIT_PENDING: on HBM, with a save in flight.
+        MISS: on HBM with no job behind it, the residue of a failed save.
+        """
+        status = block.status
+        if status in (self._block_status.HOST, self._block_status.HOST_AND_HBM):
+            return LookupResult.HIT
+        if status == self._block_status.HBM:
+            if sub_hash in self._hash_to_admission:
+                return LookupResult.HIT_PENDING
+            return LookupResult.MISS
+        return None
+
+    def count_resident_prefix(self, keys: Sequence[OffloadKey]) -> int:
+        """Number of leading `keys` whose bytes are (or are being saved) on host.
+
+        For admission ranking only (`ExternalPrefixProbe`): unpinned probes,
+        so it leaves no pins, no LRU reorder and no per-request state. A block
+        counts as `lookup` answers it (`_local_block_status`): on host, or on
+        HBM with its save in flight. A key whose save still waits on the fence
+        is not in the store yet, so it ends the count here, where `lookup`
+        would answer HIT_PENDING. Peer and storage-tier entries are not
+        counted. The keys are probed in doubling batches (1, 2, 4, ...), and
+        the count stops at the first batch that is not fully resident, so a
+        cold prompt costs one small probe.
+        """
+        resident_keys = 0
+        start = 0
+        batch = 1
+        while start < len(keys):
+            batch_keys = list(keys[start : start + batch])
+            sub_hashes = self._expand_keys(batch_keys)
+            resident = 0
+            for sub_hash, block in self._probe(sub_hashes):
+                if self._local_block_status(sub_hash, block) not in (
+                    LookupResult.HIT,
+                    LookupResult.HIT_PENDING,
+                ):
+                    break
+                resident += 1
+            if resident < len(sub_hashes):
+                return resident_keys + resident // self._device_block_size_factor
+            resident_keys += len(batch_keys)
+            start += len(batch_keys)
+            batch *= 2
+        return resident_keys
 
     def touch(self, keys, req_context: ReqContext) -> None:
         # A lookup pins what it finds and releasing drops the entry back at
@@ -770,7 +1017,41 @@ class RaidenOffloadingManager(OffloadingManager):
                 return RaidenLoadStoreSpec(keys, pinned=False)
             idx = resolved_to
         self._pending_remote_slices.update(remote_slices)
-        return RaidenLoadStoreSpec(keys)
+        return RaidenLoadStoreSpec(
+            keys, key_sources=self._key_sources(keys, sub_hashes, remote_slices)
+        )
+
+    def _key_sources(
+        self,
+        keys: list[OffloadKey],
+        sub_hashes: list[bytes],
+        remote_slices: Mapping[bytes, Any],
+    ) -> dict[OffloadKey, SubBlockSourceCounts]:
+        """The tier that `submit_load_job` reads each sub-block of each key from.
+
+        `remote_slices` has Raiden's location record of each sub-block that is not
+        read from the host pool: a peer's block (`REMOTE`) or a storage block.
+        """
+        factor = self._device_block_size_factor
+        if not remote_slices:
+            # The common load, all in the host pool: one tuple for every key.
+            all_host: SubBlockSourceCounts = ((CacheHitSource.HOST, factor),)
+            return dict.fromkeys(keys, all_host)
+        key_sources: dict[OffloadKey, SubBlockSourceCounts] = {}
+        for key_idx, key in enumerate(keys):
+            sources = []
+            for sub_hash in sub_hashes[key_idx * factor : (key_idx + 1) * factor]:
+                block = remote_slices.get(sub_hash)
+                if block is None:
+                    sources.append(CacheHitSource.HOST)
+                elif block.status == self._block_status.REMOTE:
+                    sources.append(CacheHitSource.P2P)
+                else:  # SHARED_STORAGE
+                    sources.append(CacheHitSource.DISK)
+            key_sources[key] = tuple(
+                (source, len(list(run))) for source, run in itertools.groupby(sources)
+            )
+        return key_sources
 
     def prepare_store(self, keys, req_context: ReqContext) -> PrepareStoreOutput | None:
         # The Raiden directory is the sole authority on what is stored: probe
@@ -914,6 +1195,30 @@ class RaidenOffloadingManager(OffloadingManager):
         account for fails the job closed (rollback + recompute).
         """
         assert len(keys) == len(device_block_ids), (len(keys), len(device_block_ids))
+        # A live load (a peer or storage-tier read) owns these sub-hashes in
+        # `_hash_to_admission`; admitting them would steal its completions.
+        held_keys = {
+            key
+            for key in keys
+            if any(
+                sub_hash in self._hash_to_admission
+                for sub_hash in self._sub_hashes(key)
+            )
+        }
+        if held_keys:
+            self._inflight_store_keys.difference_update(held_keys)
+            kept = [
+                (key, block_id)
+                for key, block_id in zip(keys, device_block_ids)
+                if key not in held_keys
+            ]
+            keys = [key for key, _ in kept]
+            device_block_ids = [block_id for _, block_id in kept]
+            if not keys:
+                self._finished.append(
+                    FinishedJob(job_id=job_id, op=AdmissionOp.STORE, success=True)
+                )
+                return
         with self._eviction_lock:
             for key in keys:
                 self._evicted_sub_hashes.pop(key, None)
@@ -1024,30 +1329,38 @@ class RaidenOffloadingManager(OffloadingManager):
         # pinned in the local host pool. The slice is the only record of a peer
         # block — read_remote writes nothing to the local directory, so no live
         # probe could rediscover it. Only the BYTES are non-local: every
-        # destination is one of this instance's HBM blocks. The two destination
+        # destination is one of this instance's HBM blocks. The destination
         # lists are disjoint subsequences of `device_ids`, each preserving its
         # batch's hash-to-block pairing, because load() and read_remote() both
-        # require block_hashes[i] to line up with device_block_ids[i]. One
-        # read_remote call takes a peer's slices and storage slices together.
-        remote_hashes: list[bytes] = []
-        remote_slices: list[object] = []
-        dst_device_ids_for_remote: list[int] = []
+        # require block_hashes[i] to line up with device_block_ids[i].
+        peer_batches: defaultdict[object, _ReadBatch] = defaultdict(_ReadBatch)
+        storage_batch = _ReadBatch()
         local_hashes: list[bytes] = []
         dst_device_ids_for_local: list[int] = []
         for sub_hash, dev_id in zip(sub_hashes, device_ids):
-            block = self._pending_remote_slices.pop(sub_hash, None)
-            if block is not None:
-                remote_hashes.append(sub_hash)
-                remote_slices.append(block)
-                dst_device_ids_for_remote.append(dev_id)
-            else:
+            block: Any = self._pending_remote_slices.pop(sub_hash, None)
+            if block is None:
                 local_hashes.append(sub_hash)
                 dst_device_ids_for_local.append(dev_id)
+            elif block.status == self._block_status.REMOTE:
+                peer_batches[block.raiden_id].add(sub_hash, block, dev_id)
+            else:  # SHARED_STORAGE
+                storage_batch.add(sub_hash, block, dev_id)
+        # One read_remote call takes a single peer's slices; storage slices
+        # may join any call, so they go with the first peer's, or alone when
+        # no peer is involved.
+        remote_batches = list(peer_batches.values())
+        if storage_batch.hashes:
+            if remote_batches:
+                remote_batches[0].extend(storage_batch)
+            else:
+                remote_batches.append(storage_batch)
+        remote_hashes = [h for batch in remote_batches for h in batch.hashes]
 
         def _fail_launch(
             what: str, failed_hashes: list[bytes], in_flight: list[bytes]
         ) -> None:
-            # failed_hashes is the batch whose launch failed.
+            # failed_hashes: the refused batch and every batch not yet launched.
             logger.error(
                 "TPURaidenOffloadingConnector: load job %d (req %s): %s launch failed "
                 "(%d local, %d remote sub-blocks)",
@@ -1070,11 +1383,13 @@ class RaidenOffloadingManager(OffloadingManager):
                 failed_sub_hashes=list(failed_hashes),
             )
             if in_flight:
-                # The other launch already succeeded: the job must stay
-                # non-terminal until its transfer resolves, then the
-                # finalizer runs the failure cleanup exactly once.
+                # Earlier launches succeeded: the job must stay non-terminal
+                # until their transfers resolve, then the finalizer runs the
+                # failure cleanup exactly once. Like a launched job, it holds
+                # every sub-hash the finalizer will release, launched or not,
+                # so no other job admits one in the meantime.
                 self._admissions[job_id] = admission
-                for sub_hash in in_flight:
+                for sub_hash in sub_hashes:
                     self._hash_to_admission[sub_hash] = admission
                 return
             # Nothing in flight: immediately terminal. The finalizer keeps
@@ -1089,11 +1404,19 @@ class RaidenOffloadingManager(OffloadingManager):
         ):
             _fail_launch("load()", local_hashes, [])
             return
-        if remote_hashes and not self._store.read_remote(
-            remote_hashes, remote_slices, dst_device_ids_for_remote
-        ):
-            _fail_launch("read_remote()", remote_hashes, local_hashes)
-            return
+        in_flight = list(local_hashes)
+        for batch in remote_batches:
+            if not self._store.read_remote(
+                batch.hashes, batch.slices, batch.device_ids
+            ):
+                launched = set(in_flight)
+                _fail_launch(
+                    "read_remote()",
+                    [h for h in remote_hashes if h not in launched],
+                    in_flight,
+                )
+                return
+            in_flight.extend(batch.hashes)
         admission = Admission(
             job_id=job_id,
             op=AdmissionOp.LOAD,
@@ -1394,9 +1717,13 @@ def derive_offload_namespace(
     world_size: int,
     num_kv_cache_groups: int,
     num_kv_cache_tensors: int,
+    rope_in_graph: bool,
     cp_geometry: tuple[int, ...] = (),
     block_major_contract: BlockMajorContract | None = None,
     offloaded_group_ids: tuple[int, ...] | None = None,
+    kv_leaf_counts: tuple[tuple[tuple[int, ...], int], ...] = (),
+    drafter_model: tuple[str | None, str | None] | None = None,
+    skip_draft_kv: bool = False,
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.
@@ -1411,6 +1738,12 @@ def derive_offload_namespace(
       (pcp_size, dcp_size, interleave_size) which alters rank-local token placement.
     - Hash scheme: prefix caching algorithm and namespace version salt.
     - Layout contract: block-major layout version, row bytes, and logical fingerprint.
+    - Multi-shape layouts: the number of full-attention (K/V) layers of each
+      geometry (`multi_shapes_kv_leaf_counts`), when there are any.
+    - Speculative decoding: the drafter model and revision, whose K/V layers
+      are stored with the target's.
+    - Rotary mode: whether `tpu_rope_in_graph` is on, which changes the
+      cos/sin values that rotate K before it is stored.
 
     Returns:
         A 16-byte SHA-256 digest unique to this engine and layout configuration.
@@ -1462,6 +1795,20 @@ def derive_offload_namespace(
         # a group never stores its keys, so a peer expecting them would miss
         # on every block.
         material_fields += ("tpu-raiden-offload-ns3-groups", offloaded_group_ids)
+    if kv_leaf_counts:
+        # The shape set keeps one entry per distinct array; drafters of other
+        # depths hold other bytes per block.
+        material_fields += ("tpu-raiden-offload-ns4-kv-leaves", kv_leaf_counts)
+    if drafter_model is not None:
+        # Two drafters of one geometry store different K/V.
+        material_fields += ("tpu-raiden-offload-ns5-drafter", drafter_model)
+    if rope_in_graph:
+        # In-graph cos/sin are not bit-identical to the table, so K rotated in
+        # one mode must not be loaded by an engine running the other.
+        material_fields += ("tpu-raiden-offload-ns6-rope-in-graph",)
+    if skip_draft_kv:
+        # Host blocks without the drafter's arrays are a different layout.
+        material_fields += ("tpu-raiden-offload-ns4-skip-draft-kv",)
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
@@ -1475,39 +1822,204 @@ def is_multi_shapes_geometry(per_block_shape: object) -> bool:
     return isinstance(per_block_shape, (set, frozenset))
 
 
-def _resolve_multi_shapes_kv_geometry(
-    kv_cache_config: KVCacheConfig,
-) -> tuple[int, set[tuple[int, ...]], set[object], int]:
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
+def _attention_backend_page(
+    vllm_config: VllmConfig,
+    spec: AttentionSpec,
+    *,
+    selector_head_size: int,
+    use_mla: bool,
+    has_sliding_window: bool,
+    kernel_block_size: int | None = None,
+) -> tuple[int, tuple[int, ...]]:
+    """`(kernel_block_size, page_shape)` of an attention cache of `spec`, as
+    the runner lays it out.
 
-    groups = kv_cache_config.kv_cache_groups
-    for group in groups:
-        for leaf in iter_leaf_kv_cache_specs(group.kv_cache_spec):
-            assert isinstance(leaf, (MLAAttentionSpec, SlidingWindowMLASpec)), (
-                "TPURaidenOffloadingConnector: an aliased KV "
-                "layout has only MLA-family layers; got "
-                f"{type(leaf).__name__}"
+    The backend is the one that lays out the plain `Attention` caches in the
+    runner (`TpuPlatform._find_dense_attention_backend`). The engine core
+    instantiates no model, so there it is selected as such a layer selects
+    it, from `selector_head_size`, `use_mla` and `has_sliding_window`.
+    `kernel_block_size` defaults to the block size the backend shares with
+    `spec.block_size`; `page_shape` is one kernel block of the backend's
+    `get_kv_cache_shape`, padding and KV cache layout included.
+    """
+    from vllm.config import set_current_vllm_config
+    from vllm.v1.worker.utils import select_common_block_size
+
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    attn_backend = TpuPlatform._find_dense_attention_backend(vllm_config)
+    # Every call below resolves the KV cache layout, which falls through to
+    # the KV connector and so needs a current config.
+    with set_current_vllm_config(vllm_config):
+        if attn_backend is None:
+            from vllm.v1.attention.selector import get_attn_backend
+
+            attn_backend = get_attn_backend(
+                head_size=selector_head_size,
+                dtype=cast("torch.dtype", vllm_config.model_config.dtype),
+                kv_cache_dtype=vllm_config.cache_config.cache_dtype,
+                use_mla=use_mla,
+                has_sliding_window=has_sliding_window,
             )
+        assert attn_backend is not None, (
+            "TPURaidenOffloadingConnector: requires a non-SSM attention backend"
+        )
+        assert not attn_backend.is_ssm(), (
+            "TPURaidenOffloadingConnector: resolved attention backend is SSM: "
+            f"{attn_backend.get_name()}"
+        )
+        block_size = (
+            select_common_block_size(spec.block_size, [attn_backend])
+            if kernel_block_size is None
+            else kernel_block_size
+        )
+        full_5d_shape = attn_backend.get_kv_cache_shape(
+            num_blocks=1,
+            block_size=block_size,
+            num_kv_heads=spec.num_kv_heads,
+            head_size=spec.head_size,
+            cache_dtype_str=spec.dtype,
+        )
+    return block_size, tuple(full_5d_shape[1:])
 
-    mla_leaves = [
+
+def multi_shapes_leaf_block_shape(
+    vllm_config: VllmConfig, leaf: KVCacheLayerEntry
+) -> tuple[int, ...] | None:
+    """Per-block geometry one leaf spec adds to a multi-shape KV layout.
+
+    - MLA cache: ``(num_states, num_kv_heads, head_size)``, one row per token.
+    - Any other full-attention cache (a speculative drafter's K/V layers):
+      the attention backend's page shape (`_attention_backend_page`)
+      followed by `leaf.page_size_bytes`. The TPU attention backends allocate
+      K and V fused in one array whose leading dimension is the block, so the
+      leaf is one array registered as whole pages. The backend shape carries
+      the head and lane padding and the KV cache layout; `page_size_bytes`
+      carries any `page_size_padded`, which can exceed the backend page (the
+      runner pads every attention spec to the largest page).
+    - Sliding-window MLA (DSv4) and circular-buffer compressor state (DSv4.1)
+      caches add no shape: they ride on the MLA anchor block.
+
+    Raises NotImplementedError for a leaf the per-array path cannot register.
+    """
+    from vllm.v1.kv_cache_interface import CircularBufferSpec
+
+    spec = unwrap_layer_spec(leaf)
+    if (is_sliding_window_entry(leaf) and _is_mla_family_leaf(leaf)) or isinstance(
+        spec, CircularBufferSpec
+    ):
+        return None
+    if isinstance(spec, MLAAttentionSpec):
+        return (spec.num_states, spec.num_kv_heads, spec.head_size)
+    if not is_full_attention_entry(leaf) or not isinstance(spec, AttentionSpec):
+        raise NotImplementedError(
+            "TPURaidenOffloadingConnector: a multi-shape KV layout supports "
+            "MLA-family and full-attention layers only; got "
+            f"{type(leaf).__name__} (a sliding-window layer needs "
+            "--disable-hybrid-kv-cache-manager to share the full-attention group)"
+        )
+    if spec.head_size_v != spec.head_size:
+        raise NotImplementedError(
+            "TPURaidenOffloadingConnector: a full-attention leaf in a multi-shape "
+            f"KV layout needs equal K/V widths; got head_size={spec.head_size}, "
+            f"head_size_v={spec.head_size_v}"
+        )
+    _, page_shape = _attention_backend_page(
+        vllm_config,
+        spec,
+        selector_head_size=spec.head_size,
+        use_mla=False,
+        has_sliding_window=get_sliding_window(leaf) is not None,
+        kernel_block_size=spec.block_size,
+    )
+    return (*page_shape, spec.page_size_bytes)
+
+
+def _resolve_multi_shapes_kv_geometry(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+) -> tuple[int, set[tuple[int, ...]], set[object], int]:
+    """Geometry of a multi-shape KV layout:
+    `(block_size, per_block_shapes, kv_dtypes, block_size)`, one
+    `multi_shapes_leaf_block_shape` entry per distinct array.
+
+    MLA-family leaves are read from `kv_cache_config`. Every other leaf is
+    read from the per-layer specs of all workers
+    (`record_all_ranks_leaf_kv_cache_specs`): the scheduler's config keeps
+    one spec per `UniformTypeKVCacheSpecs` group, where a drafter's K/V
+    layers hide behind the target's MLA leaf, and only the scheduler's
+    geometry keys the offload namespace. The scheduler still sees one MLA
+    leaf per group (#3688).
+
+    `resolve_kernel_geometry` calls it only when `has_multi_shapes_kv_caches`
+    holds, so full-attention leaves come here only next to MLA-family
+    layers of two or more geometries.
+    """
+    leaves = [
         leaf
-        for group in groups
-        for leaf in iter_leaf_kv_cache_specs(group.kv_cache_spec)
-        if isinstance(leaf, MLAAttentionSpec)
+        for group in kv_cache_config.kv_cache_groups
+        for leaf in group_leaf_entries(group)
+        if _is_mla_family_leaf(leaf)
     ]
-    assert mla_leaves
-    anchor_block_sizes = sorted({leaf.block_size for leaf in mla_leaves})
-    assert len(anchor_block_sizes) == 1
-    block_size = anchor_block_sizes[0]
-
-    # One entry per full-attention MLA cache.
+    leaves.extend(
+        dict.fromkeys(
+            leaf
+            for leaf in _require_all_ranks_leaf_kv_cache_specs()
+            if not _is_mla_family_leaf(leaf)
+        )
+    )
+    # One entry per full-attention cache (MLA or K/V); validates every leaf.
     per_block_shapes: set[tuple[int, ...]] = set()
     kv_dtypes: set[object] = set()
-    for leaf in mla_leaves:
-        shape = (leaf.num_states, leaf.num_kv_heads, leaf.head_size)
-        per_block_shapes.add(shape)
-        kv_dtypes.add(leaf.dtype)
+    for leaf in leaves:
+        shape = multi_shapes_leaf_block_shape(vllm_config, leaf)
+        if shape is not None:
+            per_block_shapes.add(shape)
+            leaf_spec = unwrap_layer_spec(leaf)
+            assert isinstance(leaf_spec, AttentionSpec)
+            kv_dtypes.add(leaf_spec.dtype)
+
+    # Full-attention leaves (MLA ones included) anchor the block size.
+    anchors = [leaf for leaf in leaves if is_full_attention_entry(leaf)]
+    if not anchors:
+        raise ValueError(
+            "TPURaidenOffloadingConnector: a multi-shape KV layout has no "
+            "full-attention layer"
+        )
+    anchor_block_sizes = sorted(
+        {unwrap_layer_spec(leaf).block_size for leaf in anchors}
+    )
+    if len(anchor_block_sizes) != 1:
+        raise ValueError(
+            "TPURaidenOffloadingConnector: full-attention layers of a multi-shape "
+            f"KV layout disagree on block size: {anchor_block_sizes}"
+        )
+    block_size = anchor_block_sizes[0]
     return block_size, per_block_shapes, kv_dtypes, block_size
+
+
+def multi_shapes_kv_leaf_counts(
+    vllm_config: VllmConfig,
+) -> tuple[tuple[tuple[int, ...], int], ...]:
+    """How many full-attention (K/V) layers of all workers have each
+    `multi_shapes_leaf_block_shape` geometry, sorted by geometry.
+
+    The shape set of a multi-shape layout keeps one entry per distinct
+    array, so two drafters of the same K/V geometry and different depths
+    give the same set, while a block holds different bytes. The counts key
+    the offload namespace too. Read from the recorded per-layer specs, so
+    the scheduler and the workers count alike.
+    """
+    leaves = Counter(
+        leaf
+        for leaf in _require_all_ranks_leaf_kv_cache_specs()
+        if not _is_mla_family_leaf(leaf)
+    )
+    counts: Counter[tuple[int, ...]] = Counter()
+    for leaf, count in leaves.items():
+        shape = multi_shapes_leaf_block_shape(vllm_config, leaf)
+        if shape is not None:
+            counts[shape] += count
+    return tuple(sorted(counts.items()))
 
 
 def resolve_attention_geometry(
@@ -1524,19 +2036,32 @@ def resolve_attention_geometry(
       common row unit, allowing the dense sub-hash expansion to apply uniformly.
     Multi-kv-shape models are handled by `resolve_kernel_geometry`.
     """
-    from vllm.v1.kv_cache_interface import AttentionSpec
-    from vllm.v1.worker.utils import select_common_block_size
-
-    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+    from vllm_torchtpu.kv_cache_materializer import compresses_rows
 
     groups = kv_cache_config.kv_cache_groups
     assert groups, "TPURaidenOffloadingConnector: no KV cache groups"
+    # The geometry below is derived from the full `block_size`, while a
+    # row-compressing spec's page stores block_size // tokens_per_state rows.
+    if any(compresses_rows(leaf) for g in groups for leaf in group_leaf_specs(g)):
+        raise NotImplementedError(
+            "TPURaidenOffloadingConnector does not support attention specs whose "
+            "page stores block_size // tokens_per_state rows"
+        )
 
     if len(groups) == 1:
-        spec0 = groups[0].kv_cache_spec
-        assert isinstance(spec0, FullAttentionSpec), (
-            "TPURaidenOffloadingConnector: single-group models must be full-attention; "
-            f"got {type(spec0).__name__}"
+        leaves = group_leaf_specs(groups[0])
+        assert leaves, "TPURaidenOffloadingConnector: KV cache group has no leaves"
+        for leaf in leaves:
+            assert is_full_attention_entry(leaf) and isinstance(leaf, AttentionSpec), (
+                "TPURaidenOffloadingConnector: single-group models must be "
+                f"full-attention; got {type(leaf).__name__}"
+            )
+        spec0 = leaves[0]
+        assert isinstance(spec0, AttentionSpec)
+        geometries = {_attention_geometry_key(leaf) for leaf in leaves}
+        assert len(geometries) == 1, (
+            "TPURaidenOffloadingConnector: single-group models must have uniform "
+            f"full-attention geometry; got {len(geometries)} distinct leaf geometries"
         )
     else:
         # In hybrid models, group 0 may be a Mamba layer; filter for attention groups.
@@ -1548,70 +2073,44 @@ def resolve_attention_geometry(
             "TPURaidenOffloadingConnector: hybrid models require the unified "
             "block pool (TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=1)"
         )
-        attn_specs = [
-            g.kv_cache_spec
-            for g in groups
-            if isinstance(g.kv_cache_spec, AttentionSpec)
-        ]
-        assert attn_specs, (
+        attn_leaves: list[AttentionSpec] = []
+        for g in groups:
+            leaves = group_leaf_specs(g)
+            if any(isinstance(leaf, AttentionSpec) for leaf in leaves):
+                for leaf in leaves:
+                    assert isinstance(leaf, AttentionSpec), (
+                        "TPURaidenOffloadingConnector: attention group contains "
+                        f"non-attention leaf {type(leaf).__name__}"
+                    )
+                    attn_leaves.append(leaf)
+        assert attn_leaves, (
             "TPURaidenOffloadingConnector: hybrid model has no attention KV group"
         )
-        spec0 = attn_specs[0]
+        spec0 = attn_leaves[0]
         assert all(
-            (s.block_size, s.num_kv_heads, s.head_size, s.dtype, s.page_size_bytes)
-            == (
-                spec0.block_size,
-                spec0.num_kv_heads,
-                spec0.head_size,
-                spec0.dtype,
-                spec0.page_size_bytes,
-            )
-            for s in attn_specs
+            _attention_geometry_key(s) == _attention_geometry_key(spec0)
+            for s in attn_leaves
         ), "TPURaidenOffloadingConnector: attention groups disagree on geometry"
-        # Ensure all groups share the unified pool's padded page size.
+        # Ensure all leaves across all groups share the unified pool's padded page size.
         assert all(
-            g.kv_cache_spec.page_size_bytes == spec0.page_size_bytes for g in groups
+            int(leaf.page_size_bytes) == spec0.page_size_bytes
+            for g in groups
+            for leaf in group_leaf_specs(g)
         ), (
             "TPURaidenOffloadingConnector: unified pool groups must share one "
             "padded page size"
         )
 
-    from vllm.config import set_current_vllm_config
-
-    attn_backend = TpuPlatform._find_non_ssm_backend(vllm_config)
-    if attn_backend is None:
-        # In the EngineCore process, the model is not instantiated, so
-        # _find_non_ssm_backend returns None. Resolve the attention backend
-        # directly via get_attn_backend using the model configuration.
-        from vllm.v1.attention.selector import get_attn_backend
-
-        model_config = vllm_config.model_config
-        with set_current_vllm_config(vllm_config):
-            attn_backend = get_attn_backend(
-                head_size=model_config.get_head_size(),
-                dtype=cast("torch.dtype", model_config.dtype),
-                kv_cache_dtype=vllm_config.cache_config.cache_dtype,
-                use_mla=model_config.use_mla,
-            )
-    assert attn_backend is not None, (
-        "TPURaidenOffloadingConnector: requires a non-SSM attention backend"
+    # Shape spec0 with the backend that lays out the plain `Attention` caches,
+    # as the runner does (the first backend when there are none).
+    model_config = vllm_config.model_config
+    kernel_block_size, per_block_shape = _attention_backend_page(
+        vllm_config,
+        spec0,
+        selector_head_size=model_config.get_head_size(),
+        use_mla=model_config.use_mla,
+        has_sliding_window=False,
     )
-    assert not attn_backend.is_ssm(), (
-        "TPURaidenOffloadingConnector: resolved attention backend is SSM: "
-        f"{attn_backend.get_name()}"
-    )
-    # Both calls resolve the KV cache layout, which falls through to the KV
-    # connector and so needs a current config.
-    with set_current_vllm_config(vllm_config):
-        kernel_block_size = select_common_block_size(spec0.block_size, [attn_backend])
-        full_5d_shape = attn_backend.get_kv_cache_shape(
-            num_blocks=1,
-            block_size=kernel_block_size,
-            num_kv_heads=spec0.num_kv_heads,
-            head_size=spec0.head_size,
-            cache_dtype_str=spec0.dtype,
-        )
-    per_block_shape = tuple(full_5d_shape[1:])
     return spec0, kernel_block_size, per_block_shape
 
 
@@ -1624,8 +2123,8 @@ def resolve_kernel_geometry(
     Shared between the scheduler (capacity sizing, sub-hash factor) and worker ranks
     (device view reconstruction) to guarantee exact geometry parity.
     """
-    if has_multi_shapes_kv_caches(vllm_config):
-        return _resolve_multi_shapes_kv_geometry(kv_cache_config)
+    if has_multi_shapes_kv_caches():
+        return _resolve_multi_shapes_kv_geometry(vllm_config, kv_cache_config)
     spec0, kernel_block_size, per_block_shape = resolve_attention_geometry(
         vllm_config, kv_cache_config
     )
@@ -1643,6 +2142,65 @@ def resolve_kernel_geometry(
             spec0.block_size,
         )
     return kernel_block_size, per_block_shape, spec0.dtype, spec0.block_size
+
+
+def _iter_named_kv_leaves(
+    kv_cache_config: KVCacheConfig,
+) -> Iterator[tuple[str, AttentionSpec]]:
+    """Yield `(layer_name, spec)` for each full-attention, non-MLA (K/V)
+    layer of `kv_cache_config`."""
+    for group in kv_cache_config.kv_cache_groups:
+        for name, leaf in group_named_specs(group).items():
+            if isinstance(leaf, FullAttentionSpec) and not isinstance(
+                leaf, MLAAttentionSpec
+            ):
+                yield name, leaf
+
+
+def draft_kv_layer_names(kv_cache_config: KVCacheConfig) -> set[str]:
+    """The K/V layers of `kv_cache_config` that `skip_draft_kv` leaves out
+    of the host store: the drafter's sliding-window layers
+    (`is_draft_kv_leaf`)."""
+    return {
+        name
+        for name, leaf in _iter_named_kv_leaves(kv_cache_config)
+        if is_draft_kv_leaf(leaf)
+    }
+
+
+def check_kv_leaves_registered(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+    layer_page_bytes: Mapping[str, int],
+) -> None:
+    """Assert, for a multi-shape KV cache, that each full-attention (K/V)
+    layer of this worker is hashed and that its own array's page holds its
+    hashed backend page.
+
+    `layer_page_bytes` maps each layer name to the page bytes of the array
+    the runner allocated for it. The runner allocates a K/V layer with the
+    backend page of `TpuPlatform._find_dense_attention_backend`, so a hashed
+    page from any other backend does not match the layer's array, even when
+    another layer's array has its bytes. Single-shape layouts and layouts
+    without K/V layers are not checked.
+    """
+    kv_leaves = list(_iter_named_kv_leaves(kv_cache_config))
+    if not kv_leaves or not has_multi_shapes_kv_caches():
+        return
+    per_block_shapes = resolve_kernel_geometry(vllm_config, kv_cache_config)[1]
+    assert isinstance(per_block_shapes, set)
+    for name, leaf in kv_leaves:
+        shape = multi_shapes_leaf_block_shape(vllm_config, leaf)
+        assert shape is not None and shape in per_block_shapes, (
+            f"TPURaidenOffloadingConnector: K/V layer {name!r} geometry {shape} "
+            f"is not in the hashed shapes {sorted(per_block_shapes)}"
+        )
+        page_bytes = math.prod(shape[:-1]) * leaf.dtype.itemsize
+        assert layer_page_bytes.get(name) == page_bytes, (
+            f"TPURaidenOffloadingConnector: K/V layer {name!r} has a "
+            f"{layer_page_bytes.get(name)}-byte array page, not the "
+            f"{page_bytes}-byte page hashed for it ({shape})"
+        )
 
 
 class RaidenStoreOffloadingWorker(OffloadingWorker):
@@ -1901,13 +2459,13 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
             self._stop_registration.wait(delay)
             delay = min(delay * 2, 5.0)
 
-    def submit_store(self, job_id, src_spec, dst_spec) -> bool:
+    def submit_store(self, job_id, device_ptrs, dst_spec) -> bool:
         raise AssertionError(
             "TPURaidenOffloadingConnector: submit_store reached a worker; "
             "transfers are controller-driven and jobs must be stripped scheduler-side"
         )
 
-    def submit_load(self, job_id, src_spec, dst_spec) -> bool:
+    def submit_load(self, job_id, src_spec, device_ptrs, expedited=False) -> bool:
         raise AssertionError(
             "TPURaidenOffloadingConnector: submit_load reached a worker; transfers are "
             "controller-driven and jobs must be stripped scheduler-side"
@@ -2357,13 +2915,9 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # for registration barriers, save fanout, and total host capacity sizing.
         self.world_size = parallel.world_size
 
-        # Ensure model-level hybrid flag and KV cache group specs agree before
-        # resolving attention kernel geometry.
-        from vllm.v1.kv_cache_interface import MambaSpec
-
         self.is_hybrid_model = vllm_config.model_config.is_hybrid
         has_mamba_group = any(
-            isinstance(g.kv_cache_spec, MambaSpec)
+            is_mamba_entry(group_representative_entry(g))
             for g in kv_cache_config.kv_cache_groups
         )
         assert self.is_hybrid_model == has_mamba_group, (
@@ -2399,14 +2953,15 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # that are not prefix-cacheable), so pair them by group id.
         for group_config in config.groups:
             group = kv_cache_config.kv_cache_groups[group_config.group_id]
-            if isinstance(group.kv_cache_spec, AttentionSpec):
+            if isinstance(group_representative_spec(group), AttentionSpec):
                 expected_cp_scale = parallel.pcp_size * parallel.dcp_size
+                local_block_size = group_block_size(group)
                 assert group_config.tokens_per_block == (
-                    group.kv_cache_spec.block_size * expected_cp_scale
+                    local_block_size * expected_cp_scale
                 ), (
                     "TPURaidenOffloadingConnector: offloading group tokens_per_block="
                     f"{group_config.tokens_per_block} != rank-local "
-                    f"block_size={group.kv_cache_spec.block_size} x "
+                    f"block_size={local_block_size} x "
                     f"cp={expected_cp_scale}; the CP-aware "
                     "OffloadingConfig build patch did not run"
                 )
@@ -2438,6 +2993,46 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             bytes_per_block_all_ranks = (
                 config.worker_kv_bytes_per_block * self.world_size
             )
+        # skip_draft_kv: keep the speculative drafter's K/V out of the host
+        # store. Its layers are sliding-window, so after a host hit only its
+        # last window is missing and the cost is draft acceptance on that
+        # request; the target output is unaffected. Workers skip registering
+        # those arrays (TPURaidenOffloadingConnector.register_kv_caches), so
+        # the host bytes per block shrink by the same amount on every rank.
+        self.skip_draft_kv = _parse_storage_flag(
+            self.extra_config.get("skip_draft_kv"),
+            default=False,
+            what="kv_connector_extra_config.skip_draft_kv",
+        )
+        if self.skip_draft_kv:
+            if vllm_config.speculative_config is None:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: skip_draft_kv needs a "
+                    "speculative drafter (--speculative-config)"
+                )
+            # The planned bytes per block cover one group's allocation, while
+            # the drafter's pages are summed over every group; the two agree
+            # only with a single group.
+            if len(kv_cache_config.kv_cache_groups) != 1:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: skip_draft_kv needs a single "
+                    "KV cache group (--disable-hybrid-kv-cache-manager), got "
+                    f"{len(kv_cache_config.kv_cache_groups)}"
+                )
+            if all_ranks_kv_bytes_per_block() is None:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: skip_draft_kv needs the "
+                    "per-worker KV bytes per block recorded before the spec "
+                    "is built"
+                )
+            draft_bytes = all_ranks_draft_kv_bytes_per_block()
+            if not draft_bytes:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: skip_draft_kv found no "
+                    "sliding-window drafter K/V layers (KVCacheSpec.is_draft) "
+                    "in the recorded KV cache specs"
+                )
+            bytes_per_block_all_ranks -= draft_bytes
         assert bytes_per_block_all_ranks > 0
         self.offload_logical_blocks_capacity = int(
             int(cpu_bytes_to_use) // bytes_per_block_all_ranks
@@ -2466,6 +3061,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
 
         # Generate the compatibility namespace hash to isolate global registry
         # entries across incompatible engine configurations.
+        speculative_config = vllm_config.speculative_config
         self.key_namespace = derive_offload_namespace(
             vllm_config,
             kernel_block_size=kernel_block_size,
@@ -2478,6 +3074,18 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             cp_geometry=cp_geometry,
             block_major_contract=self.block_major_contract,
             offloaded_group_ids=tuple(group.group_id for group in config.groups),
+            kv_leaf_counts=(
+                multi_shapes_kv_leaf_counts(vllm_config)
+                if is_multi_shapes_geometry(per_block_shape)
+                else ()
+            ),
+            drafter_model=(
+                None
+                if speculative_config is None
+                else (speculative_config.model, speculative_config.revision)
+            ),
+            rope_in_graph=rope_in_graph_flag.in_graph_enabled(vllm_config),
+            skip_draft_kv=self.skip_draft_kv,
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.
@@ -2506,6 +3114,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         dp_rank_local = vllm_config.parallel_config.data_parallel_rank_local
         if dp_rank_local is None:
             dp_rank_local = dp_rank
+        self.dp_rank = vllm_config.parallel_config.data_parallel_index
         base_controller_port = int(
             self.extra_config.get("raiden_controller_port", _DEFAULT_CONTROLLER_PORT)
         )
@@ -2534,8 +3143,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         )
         # Suffix by global DP rank to ensure distinct RaidenId and registry
         # entries across multi-node data parallel replicas.
-        if dp_rank:
-            self.raiden_job_name = f"{self.raiden_job_name}-dp{dp_rank}"
+        if self.dp_rank:
+            self.raiden_job_name = f"{self.raiden_job_name}-dp{self.dp_rank}"
 
         self._manager: RaidenOffloadingManager | None = None
         self._worker: RaidenStoreOffloadingWorker | None = None
@@ -2589,6 +3198,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 kv_pool_group=self.kv_pool_group,
                 key_namespace=self.key_namespace,
                 secondary_backend_configs=secondary_backend_configs,
+                dp_rank=self.dp_rank,
             )
         return self._manager
 
@@ -2614,8 +3224,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             rank = coords.engine_rank
             # Direct workers to dial the controller on store_server_ip when configured
             # (bind-and-advertise), falling back to loopback (127.0.0.1) for local runs.
-            controller_address = (
-                f"{self.store_server_ip or '127.0.0.1'}:{self.raiden_controller_port}"
+            controller_address = join_host_port(
+                self.store_server_ip or "127.0.0.1", self.raiden_controller_port
             )
             backend_configs: list[object] = []
             if self.storage_config is not None:

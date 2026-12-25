@@ -82,20 +82,47 @@ ix_server_url() { echo "${IX_SERVER_URL:-http://127.0.0.1:$PORT}"; }
 # shape points this at the engine whose queue it wants to watch, the decode one.
 ix_engine_url() { echo "${IX_ENGINE_URL:-$(ix_server_url)}"; }
 
+# _ix_curl_api <curl args...>: run curl with an optional bearer header from
+# IX_API_KEY. Empty or InferenceX's EMPTY placeholder sends no Authorization
+# header. Callers that keep a gateway token private from child processes set
+# IX_API_KEY without exporting it; passing the header on stdin (-H @-) keeps
+# the token out of curl's command line (ps / /proc/<pid>/cmdline). Callers must
+# not also read request data from stdin.
+_ix_curl_api() {
+    local token="${IX_API_KEY:-}"
+    if [ -n "$token" ] && [ "$token" != "EMPTY" ]; then
+        curl -H @- "$@" <<< "Authorization: Bearer ${token}"
+    else
+        curl "$@"
+    fi
+}
+
 # --max-time on every poll: an engine that is wedged but still listening would
 # otherwise block the caller forever, and wait_server_idle only checks its
 # deadline between polls, so its timeout would never fire.
-server_alive() { curl -sf --max-time 10 "$(ix_server_url)/v1/models" >/dev/null; }
+server_alive() {
+    _ix_curl_api -sf --max-time 10 "$(ix_server_url)/v1/models" >/dev/null
+}
 
 # Number of requests the engine holds (running + waiting), from /metrics.
 # The anchor stops vllm:num_requests_waiting_by_reason{...} from matching too.
-# Returns non-zero when /metrics could not be read, so a caller can tell
-# "unreachable" from "drained" instead of reading both as 0.
+# A 404 (e.g. a P/D proxy or gateway that does not expose /metrics) reads as
+# depth 0 even with an empty body; other non-2xx codes and curl errors return
+# non-zero so a caller can tell "unreachable/auth failed" from "drained".
 ix_engine_queue_depth() {
-    local body
-    body=$(curl -s --max-time 30 "$(ix_engine_url)/metrics") || return 1
-    [ -n "$body" ] || return 1
-    printf '%s' "$body" \
+    local raw code body
+    raw=$(_ix_curl_api -s --max-time 30 -w $'\n%{http_code}' "$(ix_engine_url)/metrics") || return 1
+    code="${raw##*$'\n'}"
+    body="${raw%$'\n'*}"
+    if [ "$code" = "404" ]; then
+        echo 0
+        return 0
+    fi
+    case "$code" in
+        2??) ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$body" \
         | awk '/^vllm:num_requests_(running|waiting)( |\{)/{s+=$NF} END{print s+0}'
 }
 

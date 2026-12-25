@@ -20,6 +20,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn, interleave_lane
@@ -198,7 +199,10 @@ def test_moe_gmm_uses_selected_ragged_gather_reduce(
         if sc_lanes == "no-tpu-info":
             raise ValueError("unsupported device kind")
         return types.SimpleNamespace(
-            sparse_core=sc_info, num_lanes=128, vmem_capacity_bytes=64 << 20
+            chip_version=pltpu.ChipVersion.TPU_7X,
+            sparse_core=sc_info,
+            num_lanes=128,
+            vmem_capacity_bytes=64 << 20,
         )
 
     monkeypatch.setattr(fused_moe_gmm.pltpu, "get_tpu_info", get_tpu_info)
@@ -797,6 +801,142 @@ def test_fused_moe_global_id_remap_masks_out_of_range():
     )
 
 
+def _row_mask_inputs(num_tokens, num_valid, seed=0):
+    """Local MoE inputs (16 experts, hidden 2048, top-8) with padded rows.
+
+    Rows ``[num_valid, num_tokens)`` are padding: their hidden states are
+    perturbed and their routing weights stay non-zero, so only the boolean
+    padding mask can exclude them. Real row 0 carries a zero gate, which stock
+    dispatch keeps.
+    """
+    num_experts, hidden_size, intermediate_size, topk = 16, 2048, 768, 8
+    hk, pk, w1k, w2k, gk = jax.random.split(jax.random.key(seed), 5)
+    real = jax.random.normal(hk, (num_tokens, hidden_size), dtype=jnp.float32) / 10
+    perturbed = jax.random.normal(pk, (num_tokens, hidden_size), dtype=jnp.float32) * 5
+    is_padding = jnp.arange(num_tokens)[:, None] >= num_valid
+    hidden_states = jnp.where(is_padding, perturbed, real).astype(jnp.bfloat16)
+    w1 = (
+        jax.random.normal(
+            w1k, (num_experts, hidden_size, intermediate_size * 2), dtype=jnp.float32
+        )
+        / 10
+    ).astype(jnp.bfloat16)
+    w2 = (
+        jax.random.normal(
+            w2k, (num_experts, intermediate_size, hidden_size), dtype=jnp.float32
+        )
+        / 10
+    ).astype(jnp.bfloat16)
+    # Distinct experts per row: (row + 2 * slot) % 16 over the 8 slots.
+    rows = jnp.arange(num_tokens, dtype=jnp.int32)[:, None]
+    topk_ids = (rows + 2 * jnp.arange(topk, dtype=jnp.int32)[None, :]) % num_experts
+    topk_weights = jax.random.uniform(gk, (num_tokens, topk), minval=0.05, maxval=0.3)
+    if num_valid > 0:
+        topk_weights = topk_weights.at[0, 0].set(0.0)
+    return hidden_states, w1, w2, topk_weights, topk_ids, topk
+
+
+def _run_row_mask(hidden_states, w1, w2, topk_weights, topk_ids, topk, num_valid):
+    # row_info goes in positionally after experts_start, as the custom op
+    # passes it.
+    is_padding = jnp.arange(hidden_states.shape[0], dtype=jnp.int32) >= num_valid
+    return fused_moe_func(
+        hidden_states,
+        w1,
+        w2,
+        None,
+        None,
+        None,
+        None,
+        topk_weights,
+        topk_ids,
+        None,
+        is_padding,
+        topk=topk,
+        activation="silu",
+        skip_padded_tokens=True,
+    )
+
+
+def _check_row_mask_output(row_mask, stock, num_valid):
+    row_mask, stock = np.asarray(row_mask), np.asarray(stock)
+    np.testing.assert_array_equal(row_mask[:num_valid], stock[:num_valid])
+    np.testing.assert_array_equal(
+        row_mask[num_valid:], np.zeros_like(row_mask[num_valid:])
+    )
+    if num_valid < stock.shape[0]:
+        # The padded rows produce output on the stock path, so a filter that
+        # kept them would fail the check above.
+        assert np.abs(stock[num_valid:].astype(np.float32)).max() > 0
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "num_tokens,num_valid", [(16, 0), (16, 1), (16, 9), (16, 16), (32, 17)]
+)
+def test_fused_moe_row_mask_matches_stock_on_real_rows(num_tokens, num_valid):
+    """The row-mask filter leaves real rows bit-identical to stock and drops
+    the padded rows, whose gates are non-zero."""
+    _require_tpu()
+    hidden_states, w1, w2, topk_weights, topk_ids, topk = _row_mask_inputs(
+        num_tokens, num_valid
+    )
+    stock = fused_moe_func(
+        hidden_states,
+        w1,
+        w2,
+        None,
+        None,
+        None,
+        None,
+        topk_weights,
+        topk_ids,
+        topk=topk,
+        activation="silu",
+    )
+    row_mask = _run_row_mask(
+        hidden_states, w1, w2, topk_weights, topk_ids, topk, num_valid
+    )
+    _check_row_mask_output(row_mask, stock, num_valid)
+
+
+@pytest.mark.tpu_test
+def test_fused_moe_row_mask_skips_dense_expert_path(monkeypatch):
+    """With the dense-expert decode path admitted, the row-mask filter still
+    takes the routed path, the only one that applies it."""
+    _require_tpu()
+    num_tokens, num_valid = 8, 5
+    hidden_states, w1, w2, topk_weights, topk_ids, topk = _row_mask_inputs(
+        num_tokens, num_valid
+    )
+    stock = fused_moe_func(
+        hidden_states,
+        w1,
+        w2,
+        None,
+        None,
+        None,
+        None,
+        topk_weights,
+        topk_ids,
+        topk=topk,
+        activation="silu",
+    )
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("the row-mask filter took the dense-expert path")
+
+    monkeypatch.setattr(fused_moe_gmm, "_DENSE_EXPERT_THRESHOLD", 1024)
+    monkeypatch.setattr(fused_moe_gmm, "can_use_dense_expert", lambda *a, **k: True)
+    monkeypatch.setattr(fused_moe_gmm, "dense_expert_moe", forbidden)
+    # The path is chosen at trace time; drop traces cached without the patch.
+    jax.clear_caches()
+    row_mask = _run_row_mask(
+        hidden_states, w1, w2, topk_weights, topk_ids, topk, num_valid
+    )
+    _check_row_mask_output(row_mask, stock, num_valid)
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("owner_output_mode", ["off", "on"])
 def test_fused_moe_onehot_path_keeps_nan_token_local(owner_output_mode):
@@ -947,8 +1087,133 @@ def test_fused_moe_func_int4_packed_matches_reference():
     )
 
 
+def _unfused_silu_and_mul_moe(hidden_states, w1, w2, topk_weights, topk_ids):
+    """Unfused bfloat16 MoE: w13 GEMM -> bfloat16 -> SiluAndMul -> w2 GEMM ->
+    bfloat16, then the float32 top-k combine."""
+    num_tokens, topk = topk_ids.shape
+    ids = topk_ids.reshape(-1)
+    x = jnp.repeat(hidden_states, topk, axis=0).astype(jnp.float32)
+    gate_up = jnp.einsum(
+        "rk,rkn->rn",
+        x,
+        w1[ids].astype(jnp.float32),
+        precision=jax.lax.Precision.HIGHEST,
+    ).astype(jnp.bfloat16)
+    gate, up = jnp.split(gate_up, 2, axis=-1)
+    act = jax.nn.silu(gate.astype(jnp.float32)).astype(jnp.bfloat16) * up
+    down = jnp.einsum(
+        "rk,rkn->rn",
+        act.astype(jnp.float32),
+        w2[ids].astype(jnp.float32),
+        precision=jax.lax.Precision.HIGHEST,
+    ).astype(jnp.bfloat16)
+    weighted = down.astype(jnp.float32) * topk_weights.reshape(-1, 1)
+    return weighted.reshape(num_tokens, topk, -1).sum(axis=1).astype(jnp.bfloat16)
+
+
+@pytest.mark.tpu_test
+def test_fused_moe_func_silu_bf16_matches_unfused_silu_and_mul():
+    """With float32 top-k weights, activation="silu_bf16" reproduces the
+    unfused bfloat16 SiluAndMul MoE, and "silu_bf16" reaches gmm_v2."""
+    _require_tpu()
+
+    num_tokens, hidden, inter, num_experts, topk = 64, 512, 256, 8, 2
+    k_h, k_r, k_w1, k_w2 = jax.random.split(jax.random.key(1100), 4)
+    hidden_states = jax.random.normal(k_h, (num_tokens, hidden), jnp.bfloat16)
+    w1 = (
+        jax.random.normal(k_w1, (num_experts, hidden, 2 * inter)) * hidden**-0.5
+    ).astype(jnp.bfloat16)
+    w2 = (jax.random.normal(k_w2, (num_experts, inter, hidden)) * inter**-0.5).astype(
+        jnp.bfloat16
+    )
+    scores = jax.nn.softmax(jax.random.normal(k_r, (num_tokens, num_experts)))
+    topk_weights, topk_ids = jax.lax.top_k(scores, topk)
+    topk_weights = topk_weights / topk_weights.sum(axis=-1, keepdims=True)
+    topk_ids = topk_ids.astype(jnp.int32)
+    expected = np.asarray(
+        _unfused_silu_and_mul_moe(hidden_states, w1, w2, topk_weights, topk_ids)
+    )
+
+    args = (hidden_states, w1, w2, None, None, None, None, topk_weights, topk_ids)
+    kwargs = dict(
+        topk=topk, use_ep=False, use_sparse_core=False, topk_weights_float32=True
+    )
+    fused_moe_func.clear_cache()
+    try:
+        hlo = fused_moe_func.lower(*args, activation="silu_bf16", **kwargs).as_text()
+        assert "act_silu_bf16" in hlo
+        silu_bf16 = np.asarray(fused_moe_func(*args, activation="silu_bf16", **kwargs))
+        silu = np.asarray(fused_moe_func(*args, activation="silu", **kwargs))
+    finally:
+        fused_moe_func.clear_cache()
+
+    # Every element within 2 bfloat16 ULPs; most are bit-equal.
+    assert np.isfinite(silu_bf16.astype(np.float32)).all()
+    np.testing.assert_allclose(
+        silu_bf16.astype(np.float32),
+        expected.astype(np.float32),
+        rtol=2**-6,
+        atol=2**-10,
+    )
+    bf16_equal = np.mean(silu_bf16 == expected)
+    fp32_equal = np.mean(silu == expected)
+    assert bf16_equal > 0.99, (bf16_equal, fp32_equal)
+    # Reverting to float32 intermediates must fail the check above.
+    assert fp32_equal < 0.9, (bf16_equal, fp32_equal)
+
+
+@pytest.mark.tpu_test
+def test_fused_moe_func_topk_weights_dtype_follows_the_setting():
+    """The setting, not the incoming dtype, picks the combine dtype: float32
+    weights from a custom routing function are rounded to the activation dtype
+    when it is off, and bfloat16 weights are combined in float32 when on."""
+    _require_tpu()
+
+    num_tokens, hidden, inter, num_experts, topk = 64, 512, 256, 8, 2
+    k_h, k_r, k_w1, k_w2 = jax.random.split(jax.random.key(7), 4)
+    hidden_states = jax.random.normal(k_h, (num_tokens, hidden), jnp.bfloat16)
+    w1 = (jax.random.normal(k_w1, (num_experts, hidden, 2 * inter)) * 0.05).astype(
+        jnp.bfloat16
+    )
+    w2 = (jax.random.normal(k_w2, (num_experts, inter, hidden)) * 0.05).astype(
+        jnp.bfloat16
+    )
+    scores = jax.nn.softmax(jax.random.normal(k_r, (num_tokens, num_experts)))
+    weights_f32, topk_ids = jax.lax.top_k(scores, topk)
+    topk_ids = topk_ids.astype(jnp.int32)
+    weights_bf16 = weights_f32.astype(jnp.bfloat16)
+
+    def run(weights, topk_weights_float32):
+        return np.asarray(
+            fused_moe_func(
+                hidden_states,
+                w1,
+                w2,
+                None,
+                None,
+                None,
+                None,
+                weights,
+                topk_ids,
+                topk=topk,
+                use_ep=False,
+                use_sparse_core=False,
+                topk_weights_float32=topk_weights_float32,
+            )
+        )
+
+    np.testing.assert_array_equal(run(weights_f32, False), run(weights_bf16, False))
+    np.testing.assert_array_equal(
+        run(weights_bf16, True), run(weights_bf16.astype(jnp.float32), True)
+    )
+
+
 def _fake_tpu_info(sparse_core):
-    return types.SimpleNamespace(sparse_core=sparse_core)
+    # A chip the SparseCore kernels are validated on; only the SparseCore
+    # geometry varies across these tests.
+    return types.SimpleNamespace(
+        chip_version=pltpu.ChipVersion.TPU_7X, sparse_core=sparse_core
+    )
 
 
 def _fake_sc_info(num_lanes, num_cores, num_subcores):
@@ -1014,6 +1279,16 @@ def test_onehot_threshold_auto_zero_without_sparse_core(monkeypatch):
     assert fused_moe_gmm.resolve_onehot_permute_threshold() == 0
 
 
+def test_onehot_threshold_auto_zero_for_unvalidated_sparse_core_chip(monkeypatch):
+    monkeypatch.setattr(envs, "ONEHOT_MOE_PERMUTE_THRESHOLD", None, raising=False)
+    # TPU8i reports a SparseCore, but the SparseCore gather/reduce kernels are
+    # not validated on it, so the one-hot path is off.
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_8I, 1)
+    assert info.sparse_core is not None
+    monkeypatch.setattr(fused_moe_gmm.pltpu, "get_tpu_info", lambda: info)
+    assert fused_moe_gmm.resolve_onehot_permute_threshold() == 0
+
+
 def test_onehot_threshold_auto_zero_on_non_tpu_host(monkeypatch):
     monkeypatch.setattr(envs, "ONEHOT_MOE_PERMUTE_THRESHOLD", None, raising=False)
 
@@ -1057,6 +1332,88 @@ def test_prepare_routed_onehot_permute_matches_plain_gather():
     # match the plain gather bit-for-bit and the routing metadata is shared.
     for got, want in zip(onehot_out, plain_out):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@pytest.fixture
+def plain_ragged_gather(monkeypatch):
+    """Swap the SparseCore `ragged_gather_v2` for the plain gather it falls
+    back to on a host without SparseCore, so the EP ragged permute gives the
+    same rows on any host."""
+    monkeypatch.setattr(
+        fused_moe_gmm,
+        "ragged_gather_v2",
+        lambda x, indices, _starts, _counts: x[indices],
+    )
+
+
+@pytest.mark.usefixtures("plain_ragged_gather")
+def test_prepare_routed_ragged_permute_falls_back_past_the_counting_sort_block(
+    monkeypatch,
+):
+    """Every expert local to one rank (EP under a tp=1 pipeline stage) gives
+    513 sort buckets. Past 512 routed rows the counting sort's block is the
+    full `_COUNTING_SORT_BLOCK` (512) rows, fewer than the buckets, so it
+    declines; the ragged permute must then take the comparison sort rather
+    than read bucket counts the counting sort did not produce."""
+    # 514 rows: at or above the bucket count, so the block limit is what
+    # declines, not a block cut to fewer rows than buckets.
+    num_tokens, topk, hidden, experts = 257, 2, 8, 512
+    rows = num_tokens * topk
+    hidden_states = jax.random.normal(
+        jax.random.key(0), (num_tokens, hidden), dtype=jnp.bfloat16
+    )
+    # Unsorted expert ids that wrap and repeat (64 distinct, 8 or 9 rows
+    # each): the stable order is neither the identity nor its own inverse,
+    # so a fallback that skips the sort or its inverse changes the outputs.
+    topk_indices = (jnp.arange(rows, dtype=jnp.int32) * 40 % experts).reshape(
+        num_tokens, topk
+    )
+    topk_weights = jnp.full((num_tokens, topk), 0.5, dtype=jnp.float32)
+    keys = np.asarray(topk_indices).reshape(-1)
+    order = np.argsort(keys, kind="stable")
+    assert not np.array_equal(order, np.arange(rows))
+    assert not np.array_equal(np.argsort(order), order)
+
+    real_counting_sort = fused_moe_gmm._counting_sort_positions
+    calls = []
+
+    def counting_sort_spy(sort_keys, num_buckets):
+        positions, counts = real_counting_sort(sort_keys, num_buckets)
+        declined = positions is None and counts is None
+        calls.append((sort_keys.shape[0], num_buckets, declined))
+        return positions, counts
+
+    monkeypatch.setattr(fused_moe_gmm, "_counting_sort_positions", counting_sort_spy)
+    common = dict(
+        local_num_experts=experts,
+        topk=topk,
+        use_ep=True,
+        onehot_moe_permute_threshold=0,
+    )
+
+    def ragged(h, idx, w):
+        return prepare_routed_gmm_inputs(h, idx, w, use_sparse_core=True, **common)
+
+    ragged_out = ragged(hidden_states, topk_indices, topk_weights)
+    # The fallback ran: the ragged permute asked the counting sort, which
+    # declined, for the block limit.
+    assert calls == [(rows, experts + 1, True)]
+    assert fused_moe_gmm._COUNTING_SORT_BLOCK < experts + 1 <= rows
+    # Its comparison sorts (the order and its inverse) run beside the packed
+    # (expert, token) sort the ragged permute always has.
+    jaxpr = jax.make_jaxpr(ragged)(hidden_states, topk_indices, topk_weights)
+    assert _count_primitive(jaxpr.jaxpr, "sort") == 3
+
+    plain_out = prepare_routed_gmm_inputs(
+        hidden_states, topk_indices, topk_weights, use_sparse_core=False, **common
+    )
+    for got, want in zip(ragged_out, plain_out):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    np.testing.assert_array_equal(np.asarray(ragged_out[2]), np.argsort(order))
+    np.testing.assert_array_equal(np.asarray(ragged_out[5]), order // topk)
+    np.testing.assert_array_equal(
+        np.asarray(ragged_out[1]), np.bincount(keys, minlength=experts)
+    )
 
 
 def test_moe_gmm_onehot_combine_matches_plain_reduce(monkeypatch):
@@ -1197,3 +1554,333 @@ def test_moe_gmm_onehot_combine_zeroes_uncomputed_rows(monkeypatch):
     )
 
     assert bool(jnp.all(jnp.isfinite(out.astype(jnp.float32))))
+
+
+def _count_primitive(jaxpr, name: str) -> int:
+    """Occurrences of primitive `name` in `jaxpr`, including nested jaxprs
+    (jnp.argsort is jit-wrapped, so its sort sits one level down)."""
+    count = 0
+    for eqn in jaxpr.eqns:
+        count += eqn.primitive.name == name
+        for param in eqn.params.values():
+            inner = getattr(param, "jaxpr", param)
+            if hasattr(inner, "eqns"):
+                count += _count_primitive(inner, name)
+    return count
+
+
+@pytest.mark.parametrize("routing", ["uniform", "skewed"])
+@pytest.mark.parametrize("skip_padded_tokens", [False, True])
+@pytest.mark.parametrize(
+    ("num_tokens", "use_ep", "use_sparse_core", "threshold", "expected_sorts"),
+    [
+        # Ragged permute keeps its single packed sort so SparseCore gather
+        # async overlap is preserved.
+        (32, True, True, 511, 1),
+        (32, True, True, 512, 0),
+        (32, False, False, 0, 0),
+        # 2,048 rows: last shape inside the single-sort envelope, so the
+        # counting sort still replaces it; only the packed value sort remains.
+        (128, False, False, 0, 1),
+        # 2,560 rows: outside it, the three-sort form is untouched.
+        (160, False, False, 0, 3),
+    ],
+)
+@pytest.mark.usefixtures("plain_ragged_gather")
+def test_prepare_routed_counting_sort_eliminates_redundant_sorts(
+    monkeypatch,
+    num_tokens,
+    use_ep,
+    use_sparse_core,
+    threshold,
+    expected_sorts,
+    skip_padded_tokens,
+    routing,
+):
+    topk, hidden, local_num_experts = 16, 16, 56
+    k_h, k_idx, k_mask = jax.random.split(jax.random.key(42), 3)
+    hidden_states = jax.random.normal(k_h, (num_tokens, hidden), dtype=jnp.bfloat16)
+    if routing == "skewed":
+        # Every route lands on one expert, so a single bucket holds all M
+        # rows (512 at 32 tokens, 2,048 at 128): the f32 rank prefixes exceed
+        # 256, where a precision downgrade of the counting sort's einsums
+        # would round them and the positions would stop being a permutation.
+        raw_idx = jnp.full((num_tokens, topk), 3, dtype=jnp.int32)
+    else:
+        raw_idx = jax.random.randint(
+            k_idx,
+            (num_tokens, topk),
+            minval=0,
+            maxval=local_num_experts,
+            dtype=jnp.int32,
+        )
+        # Include duplicate (token, expert) routes (MTP-style) and masked EP routes.
+        raw_idx = raw_idx.at[:, 1].set(raw_idx[:, 0])
+    is_local = jax.random.bernoulli(k_mask, p=0.25, shape=(num_tokens, topk))
+    topk_indices = jnp.where(is_local, raw_idx, -1) if use_ep else raw_idx
+    topk_weights = jnp.linspace(
+        0.01, 0.2, num_tokens * topk, dtype=jnp.bfloat16
+    ).reshape(num_tokens, topk)
+    if skip_padded_tokens:
+        # The last two tokens are padding: zero routing weight drops them.
+        topk_weights = topk_weights.at[-2:].set(0.0)
+
+    common = dict(
+        local_num_experts=local_num_experts,
+        topk=topk,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=threshold,
+        skip_padded_tokens=skip_padded_tokens,
+    )
+    cs_out = prepare_routed_gmm_inputs(
+        hidden_states, topk_indices, topk_weights, **common
+    )
+
+    with monkeypatch.context() as m:
+        m.setattr(fused_moe_gmm, "_COUNTING_SORT_SCATTER_MAX_ROWS", 0)
+        m.setattr(
+            fused_moe_gmm, "_counting_sort_positions", lambda *a, **kw: (None, None)
+        )
+        ref_out = prepare_routed_gmm_inputs(
+            hidden_states, topk_indices, topk_weights, **common
+        )
+
+    for got, want in zip(cs_out, ref_out):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+    if routing == "skewed":
+        # Pin the permutation property directly on the rank contraction, not
+        # just through the end-to-end comparison above.
+        flat = topk_indices.reshape(-1)
+        sort_keys = jnp.where(flat >= 0, flat, local_num_experts)
+        positions, counts = fused_moe_gmm._counting_sort_positions(
+            sort_keys, local_num_experts + 1
+        )
+        assert positions is not None and counts is not None
+        np.testing.assert_array_equal(
+            np.sort(np.asarray(positions)), np.arange(sort_keys.shape[0])
+        )
+        assert int(np.asarray(counts).sum()) == sort_keys.shape[0]
+        assert int(np.asarray(counts).max()) > fused_moe_gmm._COUNTING_SORT_BLOCK // 2
+
+    jaxpr = jax.make_jaxpr(
+        lambda h, idx, w: prepare_routed_gmm_inputs(h, idx, w, **common)
+    )(hidden_states, topk_indices, topk_weights)
+    num_sorts = _count_primitive(jaxpr.jaxpr, "sort")
+    assert num_sorts == expected_sorts, (
+        f"Expected {expected_sorts} comparison sort ops, got {num_sorts}"
+    )
+    assert _count_primitive(jaxpr.jaxpr, "cumsum") == 0
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "use_ep", "use_sparse_core", "threshold", "expected_sorts"),
+    [
+        # Non-EP TP and EP one-hot inside the single-sort envelope: with the
+        # counting sort stood down they return to the packed single sort.
+        (32, False, False, 0, 1),
+        (32, True, True, 512, 1),
+        # Ragged permute keeps the counting sort regardless of the knob.
+        (32, True, True, 511, 1),
+    ],
+)
+@pytest.mark.usefixtures("plain_ragged_gather")
+def test_prepare_routed_counting_sort_env_gate_restores_sorts(
+    monkeypatch, num_tokens, use_ep, use_sparse_core, threshold, expected_sorts
+):
+    topk, hidden, local_num_experts = 16, 16, 56
+    k_h, k_idx, k_mask = jax.random.split(jax.random.key(7), 3)
+    hidden_states = jax.random.normal(k_h, (num_tokens, hidden), dtype=jnp.bfloat16)
+    raw_idx = jax.random.randint(
+        k_idx, (num_tokens, topk), minval=0, maxval=local_num_experts, dtype=jnp.int32
+    )
+    is_local = jax.random.bernoulli(k_mask, p=0.25, shape=(num_tokens, topk))
+    topk_indices = jnp.where(is_local, raw_idx, -1) if use_ep else raw_idx
+    topk_weights = jnp.linspace(
+        0.01, 0.2, num_tokens * topk, dtype=jnp.bfloat16
+    ).reshape(num_tokens, topk)
+    common = dict(
+        local_num_experts=local_num_experts,
+        topk=topk,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=threshold,
+        skip_padded_tokens=False,
+    )
+    on_out = prepare_routed_gmm_inputs(
+        hidden_states, topk_indices, topk_weights, **common
+    )
+
+    with monkeypatch.context() as m:
+        m.setattr(fused_moe_gmm, "_COUNTING_SORT", False)
+        m.setattr(fused_moe_gmm, "_SINGLE_SORT", True)
+        off_out = prepare_routed_gmm_inputs(
+            hidden_states, topk_indices, topk_weights, **common
+        )
+        jaxpr = jax.make_jaxpr(
+            lambda h, idx, w: prepare_routed_gmm_inputs(h, idx, w, **common)
+        )(hidden_states, topk_indices, topk_weights)
+
+    for got, want in zip(off_out, on_out):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    num_sorts = _count_primitive(jaxpr.jaxpr, "sort")
+    assert num_sorts == expected_sorts, (
+        f"Expected {expected_sorts} comparison sort ops, got {num_sorts}"
+    )
+
+
+def _padding_mask_inputs(num_tokens: int, num_experts: int, topk: int, seed: int):
+    rng = np.random.default_rng(seed)
+    ids = np.stack(
+        [rng.choice(num_experts, topk, replace=False) for _ in range(num_tokens)]
+    ).astype(np.int32)
+    weights = rng.random((num_tokens, topk)).astype(np.float32) + 0.1
+    hidden = rng.standard_normal((num_tokens, 32)).astype(np.float32)
+    return jnp.asarray(hidden), jnp.asarray(ids), jnp.asarray(weights)
+
+
+def _prep_with_padding_mask(
+    x,
+    ids,
+    weights,
+    *,
+    local_num_experts: int,
+    topk: int = 8,
+    use_ep: bool = False,
+    use_sparse_core: bool = False,
+    **kwargs,
+):
+    out = prepare_routed_gmm_inputs(
+        x,
+        ids,
+        weights,
+        local_num_experts=local_num_experts,
+        topk=topk,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        **kwargs,
+    )
+    return tuple(np.asarray(arr) for arr in out)
+
+
+@pytest.mark.parametrize(
+    "t, pad_mask",
+    [
+        (16, [True] * 16),
+        (16, [False] * 9 + [True] * 7),
+        (16, [False] * 16),
+        # Interleaved DP-gathered layout across 4 segments: [6, 0, 8, 3] valid of 8
+        (
+            32,
+            ([False] * 6 + [True] * 2)
+            + ([True] * 8)
+            + ([False] * 8)
+            + ([False] * 3 + [True] * 5),
+        ),
+    ],
+    ids=["all_padded", "prefix_padded", "full", "dp_interleaved"],
+)
+@pytest.mark.parametrize(
+    "use_ep, local_experts, use_sparse_core, threshold",
+    [
+        (False, 64, False, 0),
+        (True, 32, True, 1024),
+        (True, 32, True, 0),
+    ],
+    ids=["tp_plain", "ep_onehot", "ep_ragged"],
+)
+def test_prepare_routed_row_info_mask_matches_zeroed_weights(
+    monkeypatch,
+    t,
+    pad_mask,
+    use_ep,
+    local_experts,
+    use_sparse_core,
+    threshold,
+):
+    """Boolean row_info padding mask matches zeroing padded routing weights
+    across TP, EP one-hot, and EP SparseCore ragged paths, including
+    interleaved DP-gathered masks, without modifying padded weights."""
+    global_experts, topk = 64, 8
+    x, ids, weights = _padding_mask_inputs(t, global_experts, topk, seed=0)
+    if use_ep:
+        ids = jnp.where(
+            (ids >= local_experts) & (ids < 2 * local_experts),
+            ids - local_experts,
+            -1,
+        )
+    is_padding = jnp.asarray(pad_mask, dtype=jnp.bool_)
+    if use_ep and use_sparse_core and threshold == 0:
+        monkeypatch.setattr(
+            fused_moe_gmm, "ragged_gather_v2", lambda hs, idx, _off, _cnt: hs[idx]
+        )
+
+    common = dict(
+        local_num_experts=local_experts,
+        topk=topk,
+        use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=threshold,
+    )
+    zeroed = jnp.where(is_padding[:, None], jnp.zeros_like(weights), weights)
+    by_zero = _prep_with_padding_mask(x, ids, zeroed, skip_padded_tokens=True, **common)
+    by_mask = _prep_with_padding_mask(
+        x, ids, weights, skip_padded_tokens=True, row_info=is_padding, **common
+    )
+
+    x_m, gs_m, rev_m, w_m, vm_m, tok_m = by_mask
+    x_z, gs_z, rev_z, _, vm_z, tok_z = by_zero
+    np.testing.assert_array_equal(x_m, x_z)
+    np.testing.assert_array_equal(gs_m, gs_z)
+    np.testing.assert_array_equal(rev_m, rev_z)
+    np.testing.assert_array_equal(vm_m, vm_z)
+    np.testing.assert_array_equal(tok_m, tok_z)
+    # Padded rows keep their untouched input weights under row_info.
+    np.testing.assert_array_equal(w_m, np.asarray(weights).reshape(-1))
+
+
+@pytest.mark.parametrize("use_ep", [False, True], ids=["tp", "ep"])
+def test_prepare_routed_row_info_mask_preserves_real_zero_gate(use_ep):
+    """A real row with a 0.0 routing weight stays dispatched under row_info."""
+    local_experts, topk = (32, 8) if use_ep else (64, 8)
+    x, ids, weights = _padding_mask_inputs(16, 64, topk, seed=3)
+    if use_ep:
+        ids = jnp.where(ids < local_experts, ids, -1)
+        ids = ids.at[0, 0].set(0)
+    weights = weights.at[0, 0].set(0.0)
+    is_padding = jnp.asarray([False] * 8 + [True] * 8, dtype=jnp.bool_)
+
+    common = dict(local_num_experts=local_experts, topk=topk, use_ep=use_ep)
+    _, gs_mask, _, _, vm_mask, _ = _prep_with_padding_mask(
+        x, ids, weights, skip_padded_tokens=True, row_info=is_padding, **common
+    )
+    # Count only valid local routes on real rows (0..7), including (0, 0).
+    ids_np = np.asarray(ids[:8])
+    expected_active = int((ids_np >= 0).sum())
+    assert int(gs_mask.sum()) == expected_active
+    assert bool(vm_mask[0]) is True
+
+    # Without skip_padded_tokens, row_info is ignored and matches stock.
+    stock = _prep_with_padding_mask(x, ids, weights, skip_padded_tokens=False, **common)
+    ignored = _prep_with_padding_mask(
+        x, ids, weights, skip_padded_tokens=False, row_info=is_padding, **common
+    )
+    for got, want in zip(ignored, stock):
+        np.testing.assert_array_equal(got, want)
+
+
+def test_prepare_routed_row_info_rejects_mismatched_length():
+    x, ids, weights = _padding_mask_inputs(16, 64, 8, seed=0)
+    with pytest.raises(AssertionError, match="row_info length"):
+        prepare_routed_gmm_inputs(
+            x,
+            ids,
+            weights,
+            local_num_experts=64,
+            topk=8,
+            use_ep=False,
+            use_sparse_core=False,
+            skip_padded_tokens=True,
+            row_info=jnp.zeros((8,), dtype=jnp.bool_),
+        )

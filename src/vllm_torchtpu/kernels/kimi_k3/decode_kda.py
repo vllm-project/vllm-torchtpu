@@ -218,7 +218,7 @@ def decode_kda(
     has_initial_state: jax.Array,  # [num_seqs] int32/bool
     *,
     lower_bound: float | None = None,
-    compute_dtype: jnp.dtype = jnp.float32,
+    compute_dtype: jax.typing.DTypeLike = jnp.float32,
     scale: float | None = None,
     conv_state_dim_first: bool = False,
     state_transposed: bool = False,

@@ -12,11 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """
-Unit tests for TPUConnector, TPUConnectorScheduler, and TPUConnectorWorker.
+Unit tests for TPUConnector, TPURaidenConnector, TPURaidenConnectorScheduler,
+and TPURaidenConnectorWorker.
 
-Structure mirrors tests/distributed/test_tpu_connector.py in the upstream
-tpu-inference repo, adapted for the torch-based coordinator-mode connector
-used here.  Heavy dependencies (ZMQ sockets, shared-memory pool, TPU device
+Heavy dependencies (Raiden transfer engine, controller facades, TPU device
 queries) are mocked at construction time so that all tests run without a real
 TPU.
 """
@@ -47,33 +46,43 @@ from vllm.v1.request import RequestStatus
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
-from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
+from vllm_torchtpu.distributed.kv_transfer.raiden.telemetry_utils import (
     DEFAULT_LABEL_VALUE,
     METRIC_TYPE_COUNTER,
     METRIC_TYPE_GAUGE,
     METRIC_TYPE_HISTOGRAM,
+    RaidenDynamicPromMetrics,
+)
+from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+    raiden_dsv4_admission_topology,
+)
+from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorPromMetrics,
     TpuKVConnectorStats,
 )
 
-from .raiden_test_utils import dsv4_kv_cache_groups, dsv4_materialization
+from .raiden_test_utils import (
+    dsv4_kv_cache_groups,
+    dsv4_materialization,
+    glm_named_kv_caches,
+    uniform_type_group,
+)
 
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
     LoadMeta,
     SendMeta,
     TPUConnector,
     TPUConnectorMetadata,
-    TPUConnectorScheduler,
-    TPUConnectorWorker,
     TPURaidenConnector,
     TPURaidenConnectorScheduler,
     TPURaidenConnectorWorker,
     _KV_PARAMS_ADMITTED,
     _KV_PARAMS_REJECTED,
-    _CoordRecvEntry,
-    _CoordSendEntry,
-    _Stage3LoadMeta,
+    _STAGE3_REGISTRY_STATUS_CANCELLED,
+    _STAGE3_REGISTRY_STATUS_UNKNOWN,
+    _Stage3ReceiveWait,
     _Stage3RegisteredSend,
+    _Stage3SubmitOutcome,
     _Stage3TransferGroup,
     _reshard_advertise_host,
     _select_committed_mamba_blocks,
@@ -86,7 +95,6 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
 # ---------------------------------------------------------------------------
 
 _MOD = "vllm_torchtpu.distributed.kv_transfer.tpu_connector"
-_BASE = "vllm_torchtpu.distributed.kv_transfer.zmq_shm_base"
 # Drops a key from a kv_transfer_params fixture.
 _MISSING = object()
 
@@ -187,6 +195,16 @@ def test_stage3_transfer_groups_keeps_each_groups_page_size(
     assert [(group.cache_group_index, group.page_tokens) for group in plan] == expected
 
 
+def test_stage3_transfer_groups_match_between_worker_and_scheduler_configs():
+    groups = _make_stage3_dsv4_kv_cache_config().kv_cache_groups
+    worker_groups = [
+        uniform_type_group(group.layer_names, group.kv_cache_spec) for group in groups
+    ]
+    plan = _stage3_transfer_groups(worker_groups, multi_group=True)
+    assert plan == _stage3_transfer_groups(groups, multi_group=True)
+    assert [group.window_tokens for group in plan] == [None, None, 512]
+
+
 @pytest.mark.parametrize(
     "groups,multi_group,match",
     [
@@ -240,9 +258,13 @@ def _make_vllm_config(
 ):
     cfg = MagicMock()
     cfg.speculative_config = None
+    cfg.additional_config = {}
+    cfg.kv_transfer_config.kv_role = "kv_producer" if is_producer else "kv_consumer"
+    cfg.kv_transfer_config.kv_load_failure_policy = "recompute"
     cfg.kv_transfer_config.is_kv_producer = is_producer
     cfg.kv_transfer_config.kv_connector_extra_config = {}
     cfg.cache_config.block_size = block_size
+    cfg.num_hash_lookahead_tokens = 0
     cfg.cache_config.enable_prefix_caching = enable_prefix_caching
     cfg.model_config.max_model_len = 64
     cfg.model_config.architecture = architecture
@@ -266,22 +288,22 @@ def _make_vllm_config(
     return cfg
 
 
-def _make_scheduler(
-    *,
-    is_producer: bool = False,
-    dp_rank: int = 0,
-    tp_size: int = 1,
-    kv_ips: Any = "127.0.0.1",
-    kv_ports: Any = 9100,
-):
-    """Construct a TPUConnectorScheduler with network calls patched out."""
-    cfg = _make_vllm_config(is_producer=is_producer, dp_rank=dp_rank, tp_size=tp_size)
-    with (
-        patch(f"{_MOD}.dist_utils.get_kv_ips", return_value=kv_ips),
-        patch(f"{_MOD}.dist_utils.get_kv_ports", return_value=kv_ports),
-        patch(f"{_MOD}.dist_utils.get_side_channel_port", return_value="9600"),
-    ):
-        return TPUConnectorScheduler(cfg)
+@pytest.fixture(autouse=True)
+def _restore_lazy_tpu_env_attributes():
+    # monkeypatch.setattr resolves lazy __getattr__ values and restores them
+    # as concrete attributes. Remove those additions so later setenv-based
+    # connector tests still exercise the environment they configure.
+    original = {
+        key: vars(tpu_envs)[key]
+        for key in tpu_envs.environment_variables
+        if key in vars(tpu_envs)
+    }
+    yield
+    for key in tpu_envs.environment_variables:
+        if key in original:
+            setattr(tpu_envs, key, original[key])
+        else:
+            vars(tpu_envs).pop(key, None)
 
 
 def _make_raiden_scheduler(
@@ -295,10 +317,9 @@ def _make_raiden_scheduler(
     pcp_size: int = 1,
     pp_size: int = 1,
     architecture: str | None = None,
-    kv_ips: Any = "127.0.0.1",
-    kv_ports: Any = 9100,
+    send_completion: bool = False,
 ):
-    """Construct a TPURaidenConnectorScheduler with network calls patched."""
+    """Construct a TPURaidenConnectorScheduler."""
     cfg = _make_vllm_config(
         is_producer=is_producer,
         block_size=block_size,
@@ -310,42 +331,9 @@ def _make_raiden_scheduler(
         pcp_size=pcp_size,
         pp_size=pp_size,
     )
-    with (
-        patch(f"{_MOD}.dist_utils.get_kv_ips", return_value=kv_ips),
-        patch(f"{_MOD}.dist_utils.get_kv_ports", return_value=kv_ports),
-    ):
-        return TPURaidenConnectorScheduler(cfg)
-
-
-def _make_worker(
-    *,
-    tp_rank: int = 0,
-    tp_size: int = 1,
-    is_producer: bool = True,
-    dp_rank: int = 0,
-    kv_ips: Any = "127.0.0.1",
-    kv_ports: Any = 9100,
-) -> TPUConnectorWorker:
-    """Construct a TPUConnectorWorker with all I/O and device calls mocked.
-
-    Patches are applied only during __init__; the returned object has real
-    Python state (locks, queues, dicts) but no live ZMQ or TPU handles.
-    register_runner() is intentionally NOT called — tests that need it
-    should mock _coord_setup and call it separately.
-    """
-    cfg = _make_vllm_config(is_producer=is_producer, dp_rank=dp_rank)
-    with (
-        patch(f"{_BASE}.get_tensor_model_parallel_rank", return_value=tp_rank),
-        patch(f"{_BASE}.get_tensor_model_parallel_world_size", return_value=tp_size),
-        patch(f"{_BASE}.dist_utils.get_node_id", return_value=0),
-        patch(f"{_BASE}.dist_utils.get_host_ip", return_value=kv_ips),
-        patch(f"{_BASE}.dist_utils.get_kv_transfer_port", return_value=kv_ports),
-        patch(f"{_BASE}.dist_utils.get_side_channel_port", return_value="9600"),
-        patch(f"{_BASE}.dist_utils.get_transfer_channel_number", return_value=0),
-        patch(f"{_BASE}.dist_utils.get_kv_latency_log_interval", return_value=0.0),
-        patch(f"{_BASE}.zmq.Context"),
-    ):
-        return TPUConnectorWorker(cfg)
+    cfg.additional_config = {"raiden_pd_send_completion": send_completion}
+    cfg.kv_transfer_config.kv_connector = "TPURaidenConnector"
+    return TPURaidenConnectorScheduler(cfg, hash_block_size=block_size)
 
 
 def _make_raiden_worker(
@@ -360,8 +348,8 @@ def _make_raiden_worker(
     block_size: int = 16,
     architecture: str | None = None,
     pp_size: int = 1,
-    kv_ips: Any = "127.0.0.1",
-    kv_ports: Any = 9100,
+    send_completion: bool = False,
+    load_failure_policy: str = "recompute",
 ) -> TPURaidenConnectorWorker:
     cfg = _make_vllm_config(
         is_producer=is_producer,
@@ -374,14 +362,153 @@ def _make_raiden_worker(
         interleave_size=interleave_size,
         pp_size=pp_size,
     )
+    cfg.additional_config = {"raiden_pd_send_completion": send_completion}
+    cfg.kv_transfer_config.kv_connector = "TPURaidenConnector"
+    cfg.kv_transfer_config.kv_load_failure_policy = load_failure_policy
     with (
         patch(f"{_MOD}.get_tensor_model_parallel_rank", return_value=tp_rank),
         patch(f"{_MOD}.get_tensor_model_parallel_world_size", return_value=tp_size),
-        patch(f"{_MOD}.dist_utils.get_node_id", return_value=0),
-        patch(f"{_MOD}.dist_utils.get_host_ip", return_value=kv_ips),
-        patch(f"{_MOD}.dist_utils.get_kv_transfer_port", return_value=kv_ports),
+        patch(f"{_MOD}.dist_utils.get_kv_transfer_port", return_value=9100),
     ):
         return TPURaidenConnectorWorker(cfg)
+
+
+@pytest.mark.parametrize("block_ids", [[41, 43], []])
+@pytest.mark.parametrize("inline_load", [False, True])
+def test_pd_decode_failure_uses_transfer_results_failed_recving(
+    block_ids, inline_load, monkeypatch
+):
+    monkeypatch.setattr(
+        f"{_MOD}.dist_utils.get_raiden_inline_load", lambda: inline_load
+    )
+    worker = _make_raiden_worker(is_producer=False, load_failure_policy="fail")
+    engine = _FakeRaidenEngine()
+    engine.poll_results = [([], [], [])]
+    worker._raiden_transfer_engine = engine
+    worker._failed_block_ids.add(99)
+    worker._record_stage3_load_failure("failed-load", block_ids)
+    connector = TPURaidenConnector.__new__(TPURaidenConnector)
+    connector.connector_worker = worker
+    connector._stage3_fa_group_index = 3
+
+    results = connector.get_transfer_results(set())
+    assert results.finished_sending == set()
+    assert results.finished_recving == {"failed-load"}
+    if inline_load:
+        assert results.failed_recving == set()
+        assert connector.get_block_ids_with_load_errors() == set(block_ids) | {99}
+    else:
+        assert results.failed_recving == {"failed-load"}
+        assert connector.get_block_ids_with_load_errors() == {99}
+
+
+@pytest.mark.parametrize("send_completion", [False, True])
+def test_pd_send_results_preserve_outcomes_without_changing_cleanup(
+    send_completion, monkeypatch
+):
+    from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
+        RaidenSendOutcome,
+    )
+
+    worker = _make_raiden_worker(tp_rank=0, tp_size=1, send_completion=send_completion)
+    worker._stage3_send_outcomes = {
+        "ok": "done",
+        "bad": "failed",
+        "unused": "cancelled",
+    }
+    assert worker._stage3_ready_producer_send_terminals(
+        worker._raiden_transfer_engine
+    ) == (
+        {"ok"},
+        {"bad"},
+        {"unused"},
+    )
+    connector = TPURaidenConnector.__new__(TPURaidenConnector)
+    connector.connector_worker = worker
+    results = connector.build_connector_worker_meta()
+    if send_completion:
+        assert results is not None
+        assert results.outcomes == {
+            "ok": RaidenSendOutcome.SUCCESS,
+            "bad": RaidenSendOutcome.SEND_FAILURE,
+            "unused": RaidenSendOutcome.UNCLAIMED_TIMEOUT,
+        }
+    else:
+        assert results is None
+    assert connector.build_connector_worker_meta() is None
+
+
+@pytest.mark.parametrize("invalid", [None, 1, "true"])
+def test_pd_send_completion_requires_boolean_config(invalid):
+    from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
+        send_completion_enabled,
+    )
+
+    cfg = _make_vllm_config()
+    cfg.kv_transfer_config.kv_connector = "TPURaidenConnector"
+    cfg.additional_config = {"raiden_pd_send_completion": invalid}
+    with pytest.raises(ValueError, match="must be a bool"):
+        send_completion_enabled(cfg)
+
+
+def test_pd_completion_preserves_hash_only_additional_config():
+    from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
+        send_completion_enabled,
+    )
+
+    cfg = _make_vllm_config()
+    cfg.additional_config = SimpleNamespace(compile_factors=lambda: {"name": "test"})
+    assert send_completion_enabled(cfg) is False
+
+
+@pytest.mark.parametrize("connector_name", ["TPURaidenConnector", "TPUConnector"])
+@pytest.mark.parametrize("unsupported", ["role", "tp", "dp", "pp", "connector"])
+def test_pd_send_completion_checks_its_deployment_boundary(unsupported, connector_name):
+    from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
+        send_completion_enabled,
+    )
+
+    cfg = _make_vllm_config(tp_size=1, pcp_size=4)
+    cfg.kv_transfer_config.kv_connector = connector_name
+    cfg.additional_config = {"raiden_pd_send_completion": True}
+    assert send_completion_enabled(cfg) is True
+    if unsupported == "role":
+        cfg.kv_transfer_config.kv_role = "kv_consumer"
+    elif unsupported == "connector":
+        cfg.kv_transfer_config.kv_connector = "TPUMultiConnector"
+        cfg.kv_transfer_config.kv_connector_extra_config = {
+            "connectors": [{"kv_connector": connector_name}] * 2
+        }
+    else:
+        name = {"tp": "tensor", "dp": "data", "pp": "pipeline"}[unsupported]
+        setattr(cfg.parallel_config, f"{name}_parallel_size", 2)
+    with pytest.raises(ValueError, match="raiden_pd_send_completion requires"):
+        send_completion_enabled(cfg)
+
+
+@pytest.mark.parametrize("send_completion", [False, True])
+def test_stage3_publish_send_sets_kv_transfer_pending_only_when_opted_in(
+    send_completion, monkeypatch
+):
+    monkeypatch.setenv("TPU_RAIDEN_CONTROLLER_ADDRESS", "prefill-controller.test:27000")
+    monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "8")
+    producer = _make_raiden_scheduler(
+        is_producer=True,
+        block_size=4096,
+        pcp_size=8,
+        send_completion=send_completion,
+    )
+    req = MagicMock()
+    req.request_id = "req-opt-in"
+    req.prompt_token_ids = [0] * 65_024
+    req.num_prompt_tokens = 65_024
+    req.num_computed_tokens = 65_024
+    req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    delay, params = producer.request_finished(req, [100, 101])
+    assert delay is True
+    assert ("kv_transfer_pending" in params) is send_completion
+    if send_completion:
+        assert params["kv_transfer_pending"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -394,35 +521,33 @@ class TestTPUConnector:
     @pytest.mark.parametrize(
         (
             "kv_role",
-            "transport",
             "prefix_aware",
             "suffix_supported",
             "composition",
             "divergent",
         ),
         [
-            ("kv_producer", "raiden", True, True, "direct", False),
-            ("kv_both", "raiden", True, True, "direct", False),
-            ("kv_consumer", "raiden", True, True, "direct", True),
-            ("kv_consumer", "raiden", False, True, "direct", False),
-            ("kv_consumer", "raiden", True, False, "direct", False),
-            ("kv_consumer", "zmq", True, True, "direct", False),
-            ("kv_consumer", "raiden", True, True, "multi", True),
-            ("kv_consumer", "raiden", True, True, "offloading", True),
-            ("kv_consumer", "raiden", False, True, "offloading", False),
-            ("kv_consumer", "raiden", True, False, "offloading", False),
-            ("kv_producer", "raiden", True, True, "offloading", False),
+            ("kv_producer", True, True, "direct", False),
+            ("kv_both", True, True, "direct", False),
+            ("kv_consumer", True, True, "direct", True),
+            ("kv_consumer", False, True, "direct", False),
+            ("kv_consumer", True, False, "direct", False),
+            ("kv_consumer", True, True, "multi", True),
+            ("kv_consumer", True, True, "offloading", True),
+            ("kv_consumer", False, True, "offloading", False),
+            ("kv_consumer", True, False, "offloading", False),
+            ("kv_producer", True, True, "offloading", False),
         ],
     )
     def test_upstream_prefix_lookup_uses_connector_capability(
         self,
         connector_cls,
         kv_role,
-        transport,
         prefix_aware,
         suffix_supported,
         composition,
         divergent,
+        raiden_pd_env,
         monkeypatch,
     ):
         from vllm_torchtpu.distributed.kv_transfer import tpu_connector
@@ -431,15 +556,9 @@ class TestTPUConnector:
         )
         from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
 
-        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", transport)
         monkeypatch.setenv("TPU_RAIDEN_PREFIX_AWARE_LOAD", "1" if prefix_aware else "0")
         monkeypatch.setattr(
             tpu_connector, "_prefix_aware_load_supported", lambda: suffix_supported
-        )
-        monkeypatch.setattr(tpu_connector.dist_utils, "get_kv_ips", lambda: "127.0.0.1")
-        monkeypatch.setattr(tpu_connector.dist_utils, "get_kv_ports", lambda: 9100)
-        monkeypatch.setattr(
-            tpu_connector.dist_utils, "get_side_channel_port", lambda: "9600"
         )
         cfg = _make_vllm_config(is_producer=kv_role != "kv_consumer")
         cfg.kv_transfer_config.kv_role = kv_role
@@ -455,8 +574,13 @@ class TestTPUConnector:
             connector._connectors = children
 
         manager = SimpleNamespace(
-            get_computed_blocks=lambda request: (("common",), 3072, 6144),
-            get_computed_blocks_for_connector=lambda request: (
+            get_computed_blocks=lambda request, max_cache_hit_length=None: (
+                ("common",),
+                3072,
+                6144,
+            ),
+            get_computed_blocks_for_connector=lambda request,
+            max_cache_hit_length=None: (
                 ("divergent",),
                 9216,
                 0,
@@ -493,39 +617,64 @@ class TestTPUConnector:
 
         assert connector.supports_divergent_local_hybrid_hits is expected
 
-    @patch(f"{_MOD}.TPUConnectorWorker")
-    @patch(f"{_MOD}.TPUConnectorScheduler")
-    def test_init_scheduler_role(self, mock_sched_cls, mock_worker_cls):
-        cfg = _make_vllm_config()
-        connector = TPUConnector(
-            cfg, KVConnectorRole.SCHEDULER, _make_test_kv_cache_config()
-        )
-        mock_sched_cls.assert_called_once_with(cfg)
-        mock_worker_cls.assert_not_called()
-        assert connector.connector_scheduler is not None
-        assert connector.connector_worker is None
+    def test_tpu_connector_is_an_alias_of_tpu_raiden_connector(self):
+        assert TPUConnector is TPURaidenConnector
 
-    @patch(f"{_MOD}.TPUConnectorWorker")
-    @patch(f"{_MOD}.TPUConnectorScheduler")
-    def test_init_worker_role(self, mock_sched_cls, mock_worker_cls):
-        cfg = _make_vllm_config()
-        connector = TPUConnector(
-            cfg, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+    @pytest.mark.parametrize("connector_cls", [TPUConnector, TPURaidenConnector])
+    @pytest.mark.parametrize(
+        "role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER]
+    )
+    @pytest.mark.parametrize("transport", [None, "raiden", "RAIDEN"])
+    @patch(f"{_MOD}.TPURaidenConnectorWorker")
+    @patch(f"{_MOD}.TPURaidenConnectorScheduler")
+    def test_init_builds_raiden_half_for_role(
+        self,
+        mock_sched_cls,
+        mock_worker_cls,
+        transport,
+        role,
+        connector_cls,
+        raiden_pd_env,
+        monkeypatch,
+    ):
+        """Both names build the Raiden Stage-3 scheduler or worker half for
+        the role, whether TPU_KV_RESHARD_TRANSPORT is unset or 'raiden'."""
+        raiden_pd_env(
+            TPU_RAIDEN_QWEN35_ADMISSION="1",
+            TPU_KV_RESHARD_TRANSPORT=transport,
         )
-        mock_worker_cls.assert_called_once_with(cfg)
-        mock_sched_cls.assert_not_called()
-        assert connector.connector_scheduler is None
-        assert connector.connector_worker is not None
+        cfg = _make_vllm_config(pcp_size=4)
 
-    @patch(f"{_MOD}.TPUConnectorWorker")
-    @patch(f"{_MOD}.TPUConnectorScheduler")
-    def test_scheduler_method_delegation(self, mock_sched_cls, mock_worker_cls):
-        cfg = _make_vllm_config()
-        connector = TPUConnector(
+        cache = _make_test_kv_cache_config()
+        cache.hash_block_size = 8
+        connector = connector_cls(cfg, role, cache)
+
+        if role == KVConnectorRole.SCHEDULER:
+            mock_sched_cls.assert_called_once_with(cfg, hash_block_size=8)
+            mock_worker_cls.assert_not_called()
+            assert connector.connector_scheduler is mock_sched_cls.return_value
+            assert connector.connector_worker is None
+        else:
+            mock_worker_cls.assert_called_once_with(cfg)
+            mock_sched_cls.assert_not_called()
+            assert connector.connector_scheduler is None
+            assert connector.connector_worker is mock_worker_cls.return_value
+
+    @pytest.mark.parametrize("connector_cls", [TPUConnector, TPURaidenConnector])
+    @patch(f"{_MOD}.TPURaidenConnectorWorker")
+    @patch(f"{_MOD}.TPURaidenConnectorScheduler")
+    def test_scheduler_method_delegation(
+        self, mock_sched_cls, mock_worker_cls, connector_cls, raiden_pd_env
+    ):
+        cfg = _make_vllm_config(pcp_size=4)
+        connector = connector_cls(
             cfg, KVConnectorRole.SCHEDULER, _make_test_kv_cache_config()
         )
         sched = mock_sched_cls.return_value
         req, blocks, sched_out = MagicMock(), MagicMock(), MagicMock()
+
+        connector.on_new_request(req)
+        sched.on_new_request.assert_called_once_with(req)
 
         connector.get_num_new_matched_tokens(req, 16)
         sched.get_num_new_matched_tokens.assert_called_once_with(req, 16)
@@ -543,11 +692,22 @@ class TestTPUConnector:
         connector.get_finished_count()
         sched.get_finished_count.assert_called_once_with()
 
-    @patch(f"{_MOD}.TPUConnectorWorker")
-    @patch(f"{_MOD}.TPUConnectorScheduler")
-    def test_worker_method_delegation(self, mock_sched_cls, mock_worker_cls):
-        cfg = _make_vllm_config()
-        connector = TPUConnector(
+        connector_out = MagicMock()
+        connector.update_connector_output(connector_out)
+        sched.update_connector_output.assert_called_once_with(connector_out)
+
+        assert connector.get_block_ids_with_load_errors() == set()
+        with pytest.raises(ValueError, match="absent from request block tables"):
+            connector.request_finished_all_groups(req, ())
+
+    @pytest.mark.parametrize("connector_cls", [TPUConnector, TPURaidenConnector])
+    @patch(f"{_MOD}.TPURaidenConnectorWorker")
+    @patch(f"{_MOD}.TPURaidenConnectorScheduler")
+    def test_worker_method_delegation(
+        self, mock_sched_cls, mock_worker_cls, connector_cls, raiden_pd_env
+    ):
+        cfg = _make_vllm_config(pcp_size=4)
+        connector = connector_cls(
             cfg, KVConnectorRole.WORKER, _make_test_kv_cache_config()
         )
         worker = mock_worker_cls.return_value
@@ -562,97 +722,109 @@ class TestTPUConnector:
             meta, wait_for_completion=False, report_completion=True
         )
 
+        connector.start_load_kv(None, wait_for_completion=True, report_completion=False)
+        worker.process_send_load.assert_called_with(
+            meta, wait_for_completion=True, report_completion=False
+        )
+
         connector.get_finished(set())
         worker.get_finished.assert_called_once_with(set())
+
+        finished = {"req-a"}
+        assert (
+            connector.get_transfer_results(finished)
+            is worker.get_transfer_results.return_value
+        )
+        worker.get_transfer_results.assert_called_once_with(finished)
+
+        assert (
+            connector.build_connector_worker_meta()
+            is worker.take_pd_send_results.return_value
+        )
+        worker.take_pd_send_results.assert_called_once_with()
 
         connector.get_kv_connector_stats()
         worker.get_kv_connector_stats.assert_called_once_with()
 
+    @pytest.mark.parametrize("connector_cls", [TPUConnector, TPURaidenConnector])
+    @pytest.mark.parametrize(
+        "role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER]
+    )
+    @pytest.mark.parametrize("transport", ["zmq", "custom", ""])
     @patch(f"{_MOD}.TPURaidenConnectorWorker")
     @patch(f"{_MOD}.TPURaidenConnectorScheduler")
-    @patch(f"{_MOD}.TPUConnectorWorker")
-    @patch(f"{_MOD}.TPUConnectorScheduler")
-    def test_init_defaults_to_zmq_backend(
+    def test_init_with_unsupported_transport_is_rejected(
         self,
-        mock_sched_cls,
-        mock_worker_cls,
         mock_raiden_sched_cls,
         mock_raiden_worker_cls,
+        transport,
+        role,
+        connector_cls,
+        monkeypatch,
+    ):
+        """TPU_KV_RESHARD_TRANSPORT only accepts 'raiden': the removed 'zmq',
+        custom names and an explicit empty value fail before either half is
+        built."""
+        monkeypatch.delitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", raising=False)
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", transport)
+        cfg = _make_vllm_config()
+
+        with pytest.raises(ValueError, match=r"Valid options: \['raiden'\]"):
+            connector_cls(cfg, role, _make_test_kv_cache_config())
+
+        mock_raiden_sched_cls.assert_not_called()
+        mock_raiden_worker_cls.assert_not_called()
+
+    @pytest.mark.parametrize("connector_cls", [TPUConnector, TPURaidenConnector])
+    @pytest.mark.parametrize(
+        "role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER]
+    )
+    @pytest.mark.parametrize("flag_value", [False, True])
+    @patch(f"{_MOD}.TPURaidenConnectorWorker")
+    @patch(f"{_MOD}.TPURaidenConnectorScheduler")
+    def test_init_rejects_removed_use_raiden_connector_extra_config(
+        self,
+        mock_raiden_sched_cls,
+        mock_raiden_worker_cls,
+        flag_value,
+        role,
+        connector_cls,
     ):
         cfg = _make_vllm_config()
-        TPUConnector(cfg, KVConnectorRole.SCHEDULER, _make_test_kv_cache_config())
-        TPUConnector(cfg, KVConnectorRole.WORKER, _make_test_kv_cache_config())
+        cfg.kv_transfer_config.kv_connector_extra_config = {
+            "use_raiden_connector": flag_value
+        }
 
-        mock_sched_cls.assert_called_once_with(cfg)
-        mock_worker_cls.assert_called_once_with(cfg)
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"kv_connector_extra_config\['use_raiden_connector'\] "
+                r"has been removed"
+            ),
+        ):
+            connector_cls(cfg, role, _make_test_kv_cache_config())
+
         mock_raiden_sched_cls.assert_not_called()
         mock_raiden_worker_cls.assert_not_called()
 
     @patch(f"{_MOD}.TPURaidenConnectorWorker")
     @patch(f"{_MOD}.TPURaidenConnectorScheduler")
-    @patch(f"{_MOD}.TPUConnectorWorker")
-    @patch(f"{_MOD}.TPUConnectorScheduler")
-    def test_init_uses_raiden_backend_when_flag_enabled(
-        self,
-        mock_sched_cls,
-        mock_worker_cls,
-        mock_raiden_sched_cls,
-        mock_raiden_worker_cls,
-    ):
-        cfg = _make_vllm_config()
-        cfg.kv_transfer_config.kv_connector_extra_config = {
-            "use_raiden_connector": True,
-        }
-
-        TPUConnector(cfg, KVConnectorRole.SCHEDULER, _make_test_kv_cache_config())
-        TPUConnector(cfg, KVConnectorRole.WORKER, _make_test_kv_cache_config())
-
-        mock_raiden_sched_cls.assert_called_once_with(cfg)
-        mock_raiden_worker_cls.assert_called_once_with(cfg)
-        mock_sched_cls.assert_not_called()
-        mock_worker_cls.assert_not_called()
-
-    @patch(f"{_MOD}.TPURaidenConnectorWorker")
-    @patch(f"{_MOD}.TPURaidenConnectorScheduler")
-    @patch(f"{_MOD}.TPUConnectorWorker")
-    @patch(f"{_MOD}.TPUConnectorScheduler")
-    def test_stage3_transport_env_selects_raiden_backend(
-        self,
-        mock_sched_cls,
-        mock_worker_cls,
-        mock_raiden_sched_cls,
-        mock_raiden_worker_cls,
-    ):
-        cfg = _make_vllm_config()
-
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            TPUConnector(cfg, KVConnectorRole.SCHEDULER, _make_test_kv_cache_config())
-            TPUConnector(cfg, KVConnectorRole.WORKER, _make_test_kv_cache_config())
-
-        mock_raiden_sched_cls.assert_called_once_with(cfg)
-        mock_raiden_worker_cls.assert_called_once_with(cfg)
-        mock_sched_cls.assert_not_called()
-        mock_worker_cls.assert_not_called()
-
-    @patch(f"{_MOD}.TPURaidenConnectorWorker")
-    @patch(f"{_MOD}.TPURaidenConnectorScheduler")
     def test_stage3_hybrid_wrapper_routes_request_finish_to_fa_group(
-        self, mock_raiden_sched_cls, mock_raiden_worker_cls
+        self, mock_raiden_sched_cls, mock_raiden_worker_cls, raiden_pd_env
     ):
         cfg = _make_vllm_config(is_producer=True, pcp_size=8)
         cache_config = _make_stage3_hybrid_kv_cache_config(
             fa_group_index=2, num_speculative_blocks=3
         )
 
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            connector = TPUConnector(cfg, KVConnectorRole.SCHEDULER, cache_config)
-            request = MagicMock()
-            block_ids = ([10], [20], [30, 31], [40])
-            expected = (True, {"uuid": 7})
-            mock_raiden_sched_cls.return_value.request_finished.return_value = expected
+        connector = TPUConnector(cfg, KVConnectorRole.SCHEDULER, cache_config)
+        request = MagicMock()
+        block_ids = ([10], [20], [30, 31], [40])
+        expected = (True, {"uuid": 7})
+        mock_raiden_sched_cls.return_value.request_finished.return_value = expected
 
-            assert connector.request_finished_all_groups(request, block_ids) == expected
-            assert connector.get_block_ids_with_load_errors_group_index() == 2
+        assert connector.request_finished_all_groups(request, block_ids) == expected
+        assert connector.get_block_ids_with_load_errors_group_index() == 2
 
         mock_raiden_sched_cls.return_value.request_finished.assert_called_once_with(
             request, [30, 31], mamba_block_ids=[[10], [20], [40]], group_block_ids=None
@@ -664,39 +836,59 @@ class TestTPUConnector:
 
     @patch(f"{_MOD}.TPURaidenConnectorWorker")
     @patch(f"{_MOD}.TPURaidenConnectorScheduler")
+    def test_stage3_worker_connector_finds_mamba_groups_under_the_wrapper(
+        self, mock_raiden_sched_cls, mock_raiden_worker_cls, raiden_pd_env
+    ):
+        """A worker's config can hold each group's specs under
+        `UniformTypeKVCacheSpecs`; the scheduler's never does."""
+        cfg = _make_vllm_config(is_producer=True, pcp_size=8)
+        bare = _make_stage3_hybrid_kv_cache_config(fa_group_index=2)
+        cache_config = KVCacheConfig(
+            num_blocks=0,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                uniform_type_group(group.layer_names, group.kv_cache_spec)
+                for group in bare.kv_cache_groups
+            ],
+        )
+
+        connector = TPUConnector(cfg, KVConnectorRole.WORKER, cache_config)
+
+        assert connector._stage3_mamba_group_indices == [0, 1, 3]
+        assert connector.get_block_ids_with_load_errors_group_index() == 2
+        mock_raiden_sched_cls.assert_not_called()
+
+    @patch(f"{_MOD}.TPURaidenConnectorWorker")
+    @patch(f"{_MOD}.TPURaidenConnectorScheduler")
     def test_stage3_dsv4_admission_plans_every_attention_group(
-        self, mock_raiden_sched_cls, mock_raiden_worker_cls
+        self, mock_raiden_sched_cls, mock_raiden_worker_cls, raiden_pd_env
     ):
         cfg = _make_vllm_config(is_producer=True)
         cache_config = _make_stage3_dsv4_kv_cache_config()
+        raiden_pd_env(
+            TPU_RAIDEN_DSV4_ADMISSION="1", TPU_RAIDEN_TRANSFER_PARALLELISM="1"
+        )
 
-        with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
-            patch(
-                f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True, create=True
-            ),
-            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_DSV4_ADMISSION", True, create=True),
-        ):
-            connector = TPUConnector(cfg, KVConnectorRole.SCHEDULER, cache_config)
+        connector = TPUConnector(cfg, KVConnectorRole.SCHEDULER, cache_config)
 
-            assert [
-                group.cache_group_index for group in connector._stage3_transfer_groups
-            ] == [0, 1, 2]
-            assert connector.get_block_ids_with_load_errors_group_index() == 0
-            assert (
-                mock_raiden_sched_cls.return_value._stage3_transfer_groups
-                is connector._stage3_transfer_groups
-            )
+        assert [
+            group.cache_group_index for group in connector._stage3_transfer_groups
+        ] == [0, 1, 2]
+        assert connector.get_block_ids_with_load_errors_group_index() == 0
+        assert (
+            mock_raiden_sched_cls.return_value._stage3_transfer_groups
+            is connector._stage3_transfer_groups
+        )
 
-            # Every attention group's pages reach the scheduler, in the
-            # transfer plan's order.
-            expected = (True, {"uuid": 11})
-            mock_raiden_sched_cls.return_value.request_finished.return_value = expected
-            request = MagicMock()
-            assert (
-                connector.request_finished_all_groups(request, ([1], [2], [3, 4]))
-                == expected
-            )
+        # Every attention group's pages reach the scheduler, in the
+        # transfer plan's order.
+        expected = (True, {"uuid": 11})
+        mock_raiden_sched_cls.return_value.request_finished.return_value = expected
+        request = MagicMock()
+        assert (
+            connector.request_finished_all_groups(request, ([1], [2], [3, 4]))
+            == expected
+        )
 
         mock_raiden_sched_cls.return_value.request_finished.assert_called_once_with(
             request, [1], mamba_block_ids=None, group_block_ids=[[1], [2], [3, 4]]
@@ -706,27 +898,20 @@ class TestTPUConnector:
     @patch(f"{_MOD}.TPURaidenConnectorWorker")
     @patch(f"{_MOD}.TPURaidenConnectorScheduler")
     def test_stage3_multi_group_without_dsv4_admission_is_rejected(
-        self, mock_raiden_sched_cls, mock_raiden_worker_cls
+        self, mock_raiden_sched_cls, mock_raiden_worker_cls, raiden_pd_env
     ):
         """Only DSv4 admission lowers per-group spans. Any other multi-group
         model must fail rather than ship group 0's pages alone."""
         cfg = _make_vllm_config(is_producer=True)
         cache_config = _make_stage3_dsv4_kv_cache_config()
+        raiden_pd_env(
+            TPU_RAIDEN_DSV4_ADMISSION="1", TPU_RAIDEN_TRANSFER_PARALLELISM="1"
+        )
 
-        with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
-            patch(
-                f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True, create=True
-            ),
-            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_DSV4_ADMISSION", True, create=True),
-        ):
-            connector = TPUConnector(cfg, KVConnectorRole.SCHEDULER, cache_config)
+        connector = TPUConnector(cfg, KVConnectorRole.SCHEDULER, cache_config)
 
-        with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
-            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_DSV4_ADMISSION", False, create=True),
-            pytest.raises(NotImplementedError, match="TPU_RAIDEN_DSV4_ADMISSION"),
-        ):
+        raiden_pd_env(TPU_RAIDEN_DSV4_ADMISSION="0")
+        with pytest.raises(NotImplementedError, match="TPU_RAIDEN_DSV4_ADMISSION"):
             connector.request_finished_all_groups(MagicMock(), ([1], [2], [3, 4]))
 
         mock_raiden_sched_cls.return_value.request_finished.assert_not_called()
@@ -734,31 +919,10 @@ class TestTPUConnector:
 
     @patch(f"{_MOD}.TPURaidenConnectorWorker")
     @patch(f"{_MOD}.TPURaidenConnectorScheduler")
-    @patch(f"{_MOD}.TPUConnectorWorker")
-    @patch(f"{_MOD}.TPUConnectorScheduler")
-    def test_explicit_raiden_connector_forces_raiden_backend(
-        self,
-        mock_sched_cls,
-        mock_worker_cls,
-        mock_raiden_sched_cls,
-        mock_raiden_worker_cls,
-    ):
-        cfg = _make_vllm_config()
-
-        TPURaidenConnector(cfg, KVConnectorRole.SCHEDULER, _make_test_kv_cache_config())
-        TPURaidenConnector(cfg, KVConnectorRole.WORKER, _make_test_kv_cache_config())
-
-        mock_raiden_sched_cls.assert_called_once_with(cfg)
-        mock_raiden_worker_cls.assert_called_once_with(cfg)
-        mock_sched_cls.assert_not_called()
-        mock_worker_cls.assert_not_called()
-
-    @patch(f"{_MOD}.TPURaidenConnectorWorker")
-    @patch(f"{_MOD}.TPURaidenConnectorScheduler")
     def test_raiden_connector_registers_named_kv_caches(
-        self, mock_sched_cls, mock_worker_cls
+        self, mock_sched_cls, mock_worker_cls, raiden_pd_env
     ):
-        cfg = _make_vllm_config()
+        cfg = _make_vllm_config(pcp_size=4)
         connector = TPURaidenConnector(
             cfg, KVConnectorRole.WORKER, _make_test_kv_cache_config()
         )
@@ -766,180 +930,41 @@ class TestTPUConnector:
 
         connector.register_kv_caches(named)
 
-        assert connector.use_raiden
         assert mock_worker_cls.return_value.named_kv_caches is named
         mock_sched_cls.assert_not_called()
 
-    @patch(f"{_MOD}.TPUConnectorWorker")
-    @patch(f"{_MOD}.TPUConnectorScheduler")
-    def test_request_finished_all_groups_routes_to_flat_in_non_hma(
-        self, mock_sched_cls, mock_worker_cls
+    @pytest.mark.parametrize("connector_cls", [TPUConnector, TPURaidenConnector])
+    @patch(f"{_MOD}.TPURaidenConnectorWorker")
+    @patch(f"{_MOD}.TPURaidenConnectorScheduler")
+    def test_request_finished_all_groups_routes_single_fa_group(
+        self, mock_sched_cls, mock_worker_cls, connector_cls, raiden_pd_env
     ):
         """vLLM routes every SupportsHMA connector through
-        request_finished_all_groups. The default (non-HMA) connector must
-        translate the single-group tuple back to the flat request_finished."""
-        cfg = _make_vllm_config()
-        connector = TPUConnector(
+        request_finished_all_groups, forwarding the single FA group's block
+        table to TPURaidenConnectorScheduler.request_finished."""
+        cfg = _make_vllm_config(pcp_size=4)
+        connector = connector_cls(
             cfg, KVConnectorRole.SCHEDULER, _make_test_kv_cache_config()
         )
         sched = mock_sched_cls.return_value
         req = MagicMock()
 
         connector.request_finished_all_groups(req, ([1, 2, 3],))
-        sched.request_finished.assert_called_once_with(req, [1, 2, 3])
+        sched.request_finished.assert_called_once_with(
+            req, [1, 2, 3], mamba_block_ids=None, group_block_ids=None
+        )
         sched.request_finished_all_groups.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
-# TestTPUConnectorScheduler — arithmetic and state-transition logic
+# TestTPURaidenConnectorScheduler — Raiden Stage-3 scheduler behavior
 # ---------------------------------------------------------------------------
 
 
-class TestTPUConnectorScheduler:
+class TestTPURaidenConnectorScheduler:
     def setup_method(self):
-        self.consumer = _make_scheduler(is_producer=False)
-        self.producer = _make_scheduler(is_producer=True)
-
-    # ---- get_num_new_matched_tokens ----------------------------------------
-
-    def test_producer_always_returns_zero(self):
-        req = MagicMock()
-        req.kv_transfer_params = {"uuid": 1}
-        n, is_async = self.producer.get_num_new_matched_tokens(req, 0)
-        assert n == 0
-        assert not is_async
-
-    def test_no_kv_transfer_params_returns_zero(self):
-        req = MagicMock()
-        req.kv_transfer_params = None
-        n, is_async = self.consumer.get_num_new_matched_tokens(req, 0)
-        assert n == 0
-        assert not is_async
-
-    def test_consumer_partial_cache_hit(self):
-        # prompt=35 tokens, block_size=16 → round_down=32
-        # num_computed=16  → 32-16=16 tokens to load
-        req = MagicMock()
-        req.prompt_token_ids = [0] * 35
-        req.kv_transfer_params = {
-            "uuid": 1,
-            "remote_block_ids": [10, 11],
-            "remote_host": "2.2.2.2",
-            "remote_port": 9200,
-        }
-        n, is_async = self.consumer.get_num_new_matched_tokens(req, 16)
-        assert n == 16
-        assert is_async
-
-    def test_consumer_full_cache_hit_returns_zero(self):
-        # prompt=31 → round_down=16; computed=32 → max(16-32, 0)=0
-        req = MagicMock()
-        req.prompt_token_ids = [0] * 31
-        req.kv_transfer_params = {"uuid": 1}
-        n, is_async = self.consumer.get_num_new_matched_tokens(req, 32)
-        assert n == 0
-        assert not is_async
-
-    # ---- update_state_after_alloc ------------------------------------------
-
-    def test_update_producer_is_noop(self):
-        self.producer.update_state_after_alloc(MagicMock(), MagicMock(), 32)
-        assert len(self.producer.reqs_to_load) == 0
-
-    def test_update_no_kv_params_is_noop(self):
-        req = MagicMock()
-        req.kv_transfer_params = None
-        self.consumer.update_state_after_alloc(req, MagicMock(), 32)
-        assert len(self.consumer.reqs_to_load) == 0
-
-    def test_update_consumer_external_tokens_populates_full_meta(self):
-        req = MagicMock()
-        req.request_id = "req-1"
-        req.kv_transfer_params = {
-            "uuid": 42,
-            "remote_block_ids": [10, 11],
-            "remote_host": "2.2.2.2",
-            "remote_port": 9200,
-        }
-        blocks = MagicMock()
-        blocks.get_block_ids.return_value = [[1, 2]]
-
-        self.consumer.update_state_after_alloc(req, blocks, 32)
-
-        assert "req-1" in self.consumer.reqs_to_load
-        meta = self.consumer.reqs_to_load["req-1"]
-        assert meta.uuid == 42
-        assert meta.local_block_ids == [1, 2]
-        assert meta.remote_block_ids == [10, 11]
-        assert meta.remote_host == "2.2.2.2"
-        assert meta.remote_port == 9200
-
-    def test_update_consumer_zero_external_tokens_sets_nones(self):
-        """Cache hit / async drain: both local and remote block ids are None."""
-        req = MagicMock()
-        req.request_id = "req-2"
-        req.kv_transfer_params = {
-            "uuid": 99,
-            "remote_block_ids": [5, 6],
-            "remote_host": "3.3.3.3",
-            "remote_port": 9300,
-        }
-
-        self.consumer.update_state_after_alloc(req, MagicMock(), 0)
-
-        assert "req-2" in self.consumer.reqs_to_load
-        meta = self.consumer.reqs_to_load["req-2"]
-        assert meta.uuid == 99
-        assert meta.local_block_ids is None
-        assert meta.remote_block_ids is None
-
-    _VALID_LOAD_PARAMS = {
-        "uuid": 42,
-        "remote_block_ids": [10, 11],
-        "remote_host": "2.2.2.2",
-        "remote_port": 9200,
-    }
-
-    @pytest.mark.parametrize(
-        "overrides",
-        [
-            {"uuid": _MISSING},
-            {"uuid": "not-a-number"},
-            {"remote_block_ids": _MISSING},
-            {"remote_block_ids": [10, "x"]},
-            {"remote_host": _MISSING},
-            {"remote_port": "port"},
-            {"remote_host": ["1.1.1.1", "2.2.2.2"], "remote_port": [9200]},
-            {"remote_side_channel_port": "side"},
-        ],
-    )
-    def test_consumer_rejects_malformed_params_at_admission(self, overrides):
-        req = MagicMock()
-        req.request_id = "bad-wire"
-        req.prompt_token_ids = [0] * 35
-        req.kv_transfer_params = _with_overrides(self._VALID_LOAD_PARAMS, overrides)
-        blocks = MagicMock()
-        blocks.get_block_ids.return_value = [[1, 2]]
-
-        self.consumer.on_new_request(req)
-
-        assert req.kv_transfer_params[_KV_PARAMS_REJECTED]
-        assert self.consumer.get_num_new_matched_tokens(req, 0) == (0, False)
-        self.consumer.update_state_after_alloc(req, blocks, 0)
-        self.consumer.update_state_after_alloc(req, blocks, 32)
-        assert self.consumer.reqs_to_load == {}
-
-    def test_consumer_hooks_validate_without_admission(self):
-        """A caller that skips on_new_request still never sees a raise."""
-        req = MagicMock()
-        req.request_id = "no-admission"
-        req.prompt_token_ids = [0] * 35
-        req.kv_transfer_params = {"uuid": 42}
-
-        self.consumer.update_state_after_alloc(req, MagicMock(), 0)
-
-        assert self.consumer.reqs_to_load == {}
-        assert req.kv_transfer_params[_KV_PARAMS_REJECTED]
+        self.consumer = _make_raiden_scheduler(is_producer=False)
+        self.producer = _make_raiden_scheduler(is_producer=True)
 
     def test_consumer_ignores_non_dict_params(self):
         req = MagicMock()
@@ -950,190 +975,16 @@ class TestTPUConnectorScheduler:
 
         assert req.kv_transfer_params is None
 
-    def test_consumer_normalizes_numeric_strings(self):
-        req = MagicMock()
-        req.request_id = "string-ints"
-        req.prompt_token_ids = [0] * 35
-        req.kv_transfer_params = _with_overrides(
-            self._VALID_LOAD_PARAMS,
-            {"uuid": "42", "remote_block_ids": ["10", "11"], "remote_port": "9200"},
-        )
-        blocks = MagicMock()
-        blocks.get_block_ids.return_value = [[1, 2]]
-
-        self.consumer.on_new_request(req)
-        self.consumer.update_state_after_alloc(req, blocks, 32)
-
-        meta = self.consumer.reqs_to_load["string-ints"]
-        assert meta.uuid == 42
-        assert meta.remote_block_ids == [10, 11]
-        assert meta.remote_port == 9200
-
-    # ---- build_connector_meta ----------------------------------------------
-
-    def test_build_meta_drains_reqs_to_send(self):
-        self.producer.reqs_to_send = {"r1": "m1"}
-        meta = self.producer.build_connector_meta()
-        assert meta.reqs_to_send == {"r1": "m1"}
+    def test_build_meta_drains_reqs_to_send_and_load(self):
+        self.producer.reqs_to_send = {"r1": "m1"}  # type: ignore[dict-item]
+        send_meta = self.producer.build_connector_meta()
+        assert send_meta.reqs_to_send == {"r1": "m1"}
         assert len(self.producer.reqs_to_send) == 0
 
-    def test_build_meta_drains_reqs_to_load(self):
-        self.consumer.reqs_to_load = {"r2": "m2"}
-        meta = self.consumer.build_connector_meta()
-        assert meta.reqs_to_load == {"r2": "m2"}
+        self.consumer.reqs_to_load = {"r2": "m2"}  # type: ignore[dict-item]
+        load_meta = self.consumer.build_connector_meta()
+        assert load_meta.reqs_to_load == {"r2": "m2"}
         assert len(self.consumer.reqs_to_load) == 0
-
-    # ---- request_finished --------------------------------------------------
-
-    def test_consumer_request_finished_is_noop(self):
-        delay, params = self.consumer.request_finished(MagicMock(), [])
-        assert not delay
-        assert params is None
-
-    @pytest.mark.parametrize(
-        "status",
-        [
-            RequestStatus.RUNNING,
-            RequestStatus.FINISHED_ABORTED,
-            RequestStatus.FINISHED_IGNORED,
-            RequestStatus.FINISHED_ERROR,
-        ],
-    )
-    def test_producer_unsuccessful_finish_returns_no_metadata(self, status):
-        req = MagicMock()
-        req.status = status
-        delay, params = self.producer.request_finished(req, [1, 2])
-        assert not delay
-        assert params is None
-        assert self.producer.build_connector_meta().reqs_to_send == {}
-
-    @pytest.mark.parametrize(
-        "status",
-        [
-            RequestStatus.FINISHED_LENGTH_CAPPED,
-            RequestStatus.FINISHED_STOPPED,
-        ],
-    )
-    @patch(f"{_MOD}.get_uuid", return_value=777)
-    @patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=30)
-    def test_producer_finished_all_full_blocks(self, _timeout, _uuid, status):
-        req = MagicMock()
-        req.request_id = "p-full"
-        req.status = status
-        req.num_computed_tokens = 32  # 32 % 16 == 0 → all_full=True
-
-        delay, params = self.producer.request_finished(req, [3, 4])
-
-        assert delay
-        send = self.producer.reqs_to_send["p-full"]
-        assert send.uuid == 777
-        assert send.local_block_ids == [3, 4]
-        assert params["uuid"] == 777
-        assert params["remote_block_ids"] == [3, 4]
-        assert params["remote_host"] == "127.0.0.1"
-        assert params["remote_port"] == 9100
-        assert req.status == status
-
-    @pytest.mark.parametrize(
-        "status",
-        [
-            RequestStatus.FINISHED_LENGTH_CAPPED,
-            RequestStatus.FINISHED_STOPPED,
-        ],
-    )
-    @patch(f"{_MOD}.get_uuid", return_value=888)
-    @patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=30)
-    def test_producer_finished_trailing_partial_block_is_dropped(
-        self, _timeout, _uuid, status
-    ):
-        """Trailing partial block must not be transferred: last id excluded."""
-        req = MagicMock()
-        req.request_id = "p-partial"
-        req.status = status
-        req.num_computed_tokens = 33  # 33 % 16 != 0 → last block is partial
-
-        delay, params = self.producer.request_finished(req, [5, 6, 7])
-
-        assert delay
-        send = self.producer.reqs_to_send["p-partial"]
-        assert send.local_block_ids == [5, 6]  # [7] dropped
-        assert params["remote_block_ids"] == [5, 6]
-
-    @pytest.mark.parametrize(
-        "status",
-        [
-            RequestStatus.FINISHED_LENGTH_CAPPED,
-            RequestStatus.FINISHED_STOPPED,
-        ],
-    )
-    def test_producer_finished_only_partial_block_returns_no_delay(self, status):
-        """When the sole block is partial, no transfer is triggered."""
-        req = MagicMock()
-        req.request_id = "p-tiny"
-        req.status = status
-        req.num_computed_tokens = 5  # 5 % 16 != 0
-
-        delay, params = self.producer.request_finished(req, [8])
-
-        assert not delay
-        assert params == {}
-        assert "p-tiny" not in self.producer.reqs_to_send
-
-    # ---- get_finished_count ------------------------------------------------
-
-    def test_get_finished_count_single_host(self):
-        self.consumer.kv_ip = "1.1.1.1"
-        assert self.consumer.get_finished_count() == 1
-
-    def test_get_finished_count_multi_host(self):
-        self.consumer.kv_ip = ["1.1.1.1", "2.2.2.2", "3.3.3.3"]
-        assert self.consumer.get_finished_count() == 3
-
-    # ---- test DP configurations --------------------------------------------
-    def test_dp_port_configurations_singlehost(self):
-        scheduler = _make_scheduler(dp_rank=0, tp_size=1)
-        assert scheduler.kv_port == 9100
-        assert scheduler.side_channel_port == 9600
-
-        scheduler = _make_scheduler(dp_rank=1, tp_size=1)
-        assert scheduler.kv_port == 9101
-        assert scheduler.side_channel_port == 9601
-
-        scheduler = _make_scheduler(dp_rank=0, tp_size=4)
-        assert scheduler.kv_port == 9100
-        assert scheduler.side_channel_port == 9600
-
-        scheduler = _make_scheduler(dp_rank=1, tp_size=4)
-        assert scheduler.kv_port == 9104
-        assert scheduler.side_channel_port == 9601
-
-    def test_dp_port_configurations_multihost(self):
-        scheduler = _make_scheduler(dp_rank=0, tp_size=1, kv_ports=[9100, 9200])
-        assert scheduler.kv_port == [9100, 9200]
-        assert scheduler.side_channel_port == 9600
-
-        scheduler = _make_scheduler(dp_rank=1, tp_size=1, kv_ports=[9100, 9200])
-        assert scheduler.kv_port == [9101, 9201]
-        assert scheduler.side_channel_port == 9601
-
-        scheduler = _make_scheduler(dp_rank=0, tp_size=4, kv_ports=[9100, 9200])
-        assert scheduler.kv_port == [9100, 9200]
-        assert scheduler.side_channel_port == 9600
-
-        scheduler = _make_scheduler(dp_rank=1, tp_size=4, kv_ports=[9100, 9200])
-        assert scheduler.kv_port == [9104, 9204]
-        assert scheduler.side_channel_port == 9601
-
-
-# ---------------------------------------------------------------------------
-# TestTPURaidenConnectorScheduler — Raiden-specific scheduler behavior
-# ---------------------------------------------------------------------------
-
-
-class TestTPURaidenConnectorScheduler:
-    def setup_method(self):
-        self.consumer = _make_raiden_scheduler(is_producer=False)
-        self.producer = _make_raiden_scheduler(is_producer=True)
 
     @pytest.mark.parametrize("local_hit", [0, 16, 32])
     @pytest.mark.parametrize("inline", [False, True])
@@ -1167,7 +1018,6 @@ class TestTPURaidenConnectorScheduler:
         consumer._stage3_prefix_aware_load_enabled = prefix_aware
         consumer._stage3_mamba_group_indices = [1]
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden"),
             patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=inline),
         ):
             # A cache query is not an admission: failed allocation may retry it.
@@ -1215,22 +1065,21 @@ class TestTPURaidenConnectorScheduler:
         req.num_prompt_tokens = 33
         req.kv_transfer_params = {"do_remote_decode": True}
 
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            producer.on_new_request(req)
-            assert len(req.prompt_token_ids) == 32
-            assert req.num_prompt_tokens == 32
-            assert req.kv_transfer_params["_p_side_truncated"] is True
-            # The dropped token seeds a prefill-only draft's boundary row.
-            assert req.kv_transfer_params["_p_side_next_prompt_token_id"] == 32
+        producer.on_new_request(req)
+        assert len(req.prompt_token_ids) == 32
+        assert req.num_prompt_tokens == 32
+        assert req.kv_transfer_params["_p_side_truncated"] is True
+        # The dropped token seeds a prefill-only draft's boundary row.
+        assert req.kv_transfer_params["_p_side_next_prompt_token_id"] == 32
 
-            # Re-admission after preemption must not truncate again.
-            producer.on_new_request(req)
-            assert len(req.prompt_token_ids) == 32
+        # Re-admission after preemption must not truncate again.
+        producer.on_new_request(req)
+        assert len(req.prompt_token_ids) == 32
 
-            # The lookup path runs once the prefix-cache hit is fixed, so
-            # it must leave the length alone.
-            assert producer.get_num_new_matched_tokens(req, 0) == (0, False)
-            assert len(req.prompt_token_ids) == 32
+        # The lookup path runs once the prefix-cache hit is fixed, so
+        # it must leave the length alone.
+        assert producer.get_num_new_matched_tokens(req, 0) == (0, False)
+        assert len(req.prompt_token_ids) == 32
 
     def test_stage3_truncation_skipped_without_mamba_groups(self):
         producer = _make_raiden_scheduler(is_producer=True)
@@ -1241,132 +1090,10 @@ class TestTPURaidenConnectorScheduler:
         req.num_prompt_tokens = 33
         req.kv_transfer_params = {"do_remote_decode": True}
 
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            producer.on_new_request(req)
+        producer.on_new_request(req)
 
         assert len(req.prompt_token_ids) == 33
         assert "_p_side_truncated" not in req.kv_transfer_params
-
-    @patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=True)
-    def test_inline_full_hit_recomputes_last_token(self, _inline):
-        req = MagicMock()
-        req.request_id = "req-inline"
-        req.prompt_token_ids = [0] * 32
-        req.kv_transfer_params = {
-            "uuid": 1,
-            "remote_block_ids": [10, 11],
-            "remote_host": "2.2.2.2",
-            "remote_port": 9200,
-        }
-
-        n, is_async = self.consumer.get_num_new_matched_tokens(req, 0)
-
-        assert n == 31
-        assert not is_async
-
-    @patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=True)
-    def test_inline_partial_hit_stays_block_aligned(self, _inline):
-        req = MagicMock()
-        req.request_id = "req-inline-partial"
-        req.prompt_token_ids = [0] * 35
-        req.kv_transfer_params = {
-            "uuid": 1,
-            "remote_block_ids": [10, 11],
-            "remote_host": "2.2.2.2",
-            "remote_port": 9200,
-        }
-
-        n, is_async = self.consumer.get_num_new_matched_tokens(req, 0)
-
-        assert n == 32
-        assert not is_async
-
-    def test_update_consumer_uses_unhashed_blocks(self):
-        req = MagicMock()
-        req.request_id = "req-1"
-        req.kv_transfer_params = {
-            "uuid": 42,
-            "remote_block_ids": [10, 11],
-            "remote_host": "2.2.2.2",
-            "remote_port": 9200,
-        }
-        blocks = MagicMock()
-        blocks.get_block_ids.return_value = ([1, 2],)
-
-        self.consumer.update_state_after_alloc(req, blocks, 32)
-
-        meta = self.consumer.reqs_to_load["req-1"]
-        assert meta.uuid == 42
-        assert meta.local_block_ids == [1, 2]
-        assert meta.remote_block_ids == [10, 11]
-        assert meta.remote_host == "2.2.2.2"
-        assert meta.remote_port == 9200
-        blocks.get_unhashed_block_ids.assert_not_called()
-
-    def test_update_consumer_partial_prefix_hit_loads_only_suffix(self):
-        req = MagicMock()
-        req.request_id = "req-prefix"
-        req.kv_transfer_params = {
-            "uuid": 43,
-            "remote_block_ids": [10, 11, 12, 13],
-            "remote_host": "2.2.2.2",
-            "remote_port": 9200,
-        }
-        blocks = MagicMock()
-        blocks.get_block_ids.return_value = ([4],)
-
-        self.consumer.update_state_after_alloc(req, blocks, 16)
-
-        meta = self.consumer.reqs_to_load["req-prefix"]
-        assert meta.local_block_ids == [4]
-        assert meta.remote_block_ids == [13]
-
-    def test_update_consumer_empty_unhashed_blocks_releases_remote_send(self):
-        req = MagicMock()
-        req.request_id = "req-hit"
-        req.kv_transfer_params = {
-            "uuid": 44,
-            "remote_block_ids": [10, 11],
-            "remote_host": "2.2.2.2",
-            "remote_port": 9200,
-        }
-        blocks = MagicMock()
-        blocks.get_block_ids.return_value = ([],)
-
-        self.consumer.update_state_after_alloc(req, blocks, 16)
-
-        meta = self.consumer.reqs_to_load["req-hit"]
-        assert meta.local_block_ids is None
-        assert meta.remote_block_ids is None
-        # The request IS waiting on this connector (num_external_tokens > 0),
-        # so the empty release read must still report finished_recving.
-        assert meta.report_completion is True
-
-    def test_update_consumer_zero_external_tokens_suppresses_report(self):
-        # num_external_tokens == 0: nothing is pulled through this connector
-        # (full local cache hit, or another MultiConnector child owns the
-        # load). The release read must still be enrolled, but its completion
-        # must not surface as finished_recving.
-        req = MagicMock()
-        req.request_id = "req-release"
-        req.kv_transfer_params = {
-            "uuid": 45,
-            "remote_block_ids": [10, 11],
-            "remote_host": "2.2.2.2",
-            "remote_port": 9200,
-        }
-        blocks = MagicMock()
-        blocks.get_block_ids.return_value = ([4],)
-
-        self.consumer.update_state_after_alloc(req, blocks, 0)
-
-        meta = self.consumer.reqs_to_load["req-release"]
-        assert meta.local_block_ids is None
-        assert meta.remote_block_ids is None
-        assert meta.report_completion is False
-
-    def test_get_finished_count_uses_vllm_world_size(self):
-        assert self.consumer.get_finished_count() == 0
 
     @pytest.mark.parametrize(
         "status",
@@ -1380,11 +1107,10 @@ class TestTPURaidenConnectorScheduler:
     def test_stage3_unsuccessful_finish_returns_no_metadata(self, status):
         req = MagicMock()
         req.status = status
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden"):
-            delay, params = self.producer.request_finished(req, [1, 2])
-            assert not delay
-            assert params is None
-            assert self.producer.build_connector_meta().reqs_to_send == {}
+        delay, params = self.producer.request_finished(req, [1, 2])
+        assert not delay
+        assert params is None
+        assert self.producer.build_connector_meta().reqs_to_send == {}
 
     @pytest.mark.parametrize(
         "status",
@@ -1405,7 +1131,6 @@ class TestTPURaidenConnectorScheduler:
         req.kv_transfer_params = None
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(
                 f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
                 "prefill-controller.test:27000",
@@ -1452,6 +1177,7 @@ class TestTPURaidenConnectorScheduler:
             consumer._stage3_mamba_group_indices = [1]
         req = SimpleNamespace(
             request_id="short",
+            truncate_block_hashes=MagicMock(),
             prompt_token_ids=[0] * prompt_tokens,
             _all_token_ids=[0] * prompt_tokens,
             num_prompt_tokens=prompt_tokens,
@@ -1459,7 +1185,6 @@ class TestTPURaidenConnectorScheduler:
             status=RequestStatus.FINISHED_LENGTH_CAPPED,
         )
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden"),
             patch(
                 f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
                 "prefill-controller.test:27000",
@@ -1519,7 +1244,6 @@ class TestTPURaidenConnectorScheduler:
         block_ids = [100, 101]
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(
                 f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
                 "prefill-controller.test:27000",
@@ -1590,7 +1314,6 @@ class TestTPURaidenConnectorScheduler:
         block_ids = [100, 101]
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(
                 f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
                 "prefill-controller.test:27000",
@@ -1621,7 +1344,6 @@ class TestTPURaidenConnectorScheduler:
         block_ids = [100]
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(
                 f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
                 "prefill-controller.test:27000",
@@ -1648,7 +1370,6 @@ class TestTPURaidenConnectorScheduler:
         req.status = RequestStatus.FINISHED_LENGTH_CAPPED
         # 65535 transferred tokens need 2 scheduler blocks; only one given.
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(
                 f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
                 "prefill-controller.test:27000",
@@ -1668,11 +1389,7 @@ class TestTPURaidenConnectorScheduler:
         cfg = _make_vllm_config(
             is_producer=True, block_size=16, pcp_size=8, interleave_size=interleave_size
         )
-        with (
-            patch(f"{_MOD}.dist_utils.get_kv_ips", return_value="127.0.0.1"),
-            patch(f"{_MOD}.dist_utils.get_kv_ports", return_value=9100),
-        ):
-            producer = TPURaidenConnectorScheduler(cfg)
+        producer = TPURaidenConnectorScheduler(cfg)
         req = MagicMock()
         req.request_id = f"interleave-{interleave_size}"
         req.kv_transfer_params = None
@@ -1683,7 +1400,6 @@ class TestTPURaidenConnectorScheduler:
         # 1024 transferred tokens fill 8 scheduler blocks of 16 * 8 tokens.
         block_ids = list(range(100, 108))
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(
                 f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
                 "prefill-controller.test:27000",
@@ -1732,7 +1448,6 @@ class TestTPURaidenConnectorScheduler:
         num_tokens = prompt_tokens - 1
         block_ids = list(range(100, 100 + (num_tokens + 6143) // 6144))
         with (
-            patch(f"{_MOD}._use_raiden_stage3_transport", return_value=True),
             patch(f"{_MOD}._use_raiden_glm_admission", return_value=False),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS", "p:27000"),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_ENGINE_ID", "producer"),
@@ -1767,7 +1482,6 @@ class TestTPURaidenConnectorScheduler:
             requests.append(req)
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(
                 f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
                 "prefill-controller.test:27000",
@@ -1803,7 +1517,6 @@ class TestTPURaidenConnectorScheduler:
         req.status = RequestStatus.FINISHED_LENGTH_CAPPED
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(
                 f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
                 "prefill-controller.test:27000",
@@ -1825,9 +1538,8 @@ class TestTPURaidenConnectorScheduler:
         producer = _make_raiden_scheduler(is_producer=True, pcp_size=8)
         consumer = _make_raiden_scheduler(is_producer=False, pcp_size=1)
 
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            assert producer.get_finished_count() == 8
-            assert consumer.get_finished_count() == 1
+        assert producer.get_finished_count() == 8
+        assert consumer.get_finished_count() == 1
 
     @pytest.mark.parametrize("pcp,tp", [(4, 2), (16, 2), (8, 1), (1, 1)])
     def test_pcp_tp_completion_requires_every_producer_worker(self, pcp, tp):
@@ -1835,9 +1547,8 @@ class TestTPURaidenConnectorScheduler:
         consumer = _make_raiden_scheduler(
             is_producer=False, pcp_size=1, tp_size=pcp * tp
         )
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden"):
-            assert producer.get_finished_count() == pcp * tp
-            assert consumer.get_finished_count() == pcp * tp
+        assert producer.get_finished_count() == pcp * tp
+        assert consumer.get_finished_count() == pcp * tp
 
     def test_v4_stage3_consumer_uses_declared_transfer_extent(self):
         consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
@@ -1861,7 +1572,6 @@ class TestTPURaidenConnectorScheduler:
         blocks.get_block_ids.return_value = (list(range(200, 264)),)
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False),
         ):
             matched, is_async = consumer.get_num_new_matched_tokens(req, 0)
@@ -1899,8 +1609,7 @@ class TestTPURaidenConnectorScheduler:
         blocks = MagicMock()
         blocks.get_block_ids.return_value = ([200], [10, 11, 12, 13, 14])
 
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            consumer.update_state_after_alloc(req, blocks, 16)
+        consumer.update_state_after_alloc(req, blocks, 16)
 
         load = consumer.reqs_to_load[req.request_id]
         assert load.mamba_state_block_ids == [11]
@@ -1930,7 +1639,6 @@ class TestTPURaidenConnectorScheduler:
             blocks.get_block_ids.return_value = ([50, 51, 52, 53], [10, 11, 12, 13, 14])
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_PREFIX_AWARE_LOAD", True, create=True),
             patch(f"{_MOD}._prefix_aware_load_supported", return_value=True),
             patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False),
@@ -1979,7 +1687,6 @@ class TestTPURaidenConnectorScheduler:
         blocks.get_block_ids.return_value = ([50, 51, 52, 53],)
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(
                 f"{_MOD}.tpu_envs.TPU_RAIDEN_PREFIX_AWARE_LOAD", requested, create=True
             ),
@@ -2027,7 +1734,6 @@ class TestTPURaidenConnectorScheduler:
         blocks = MagicMock()
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_PREFIX_AWARE_LOAD", True, create=True),
             patch(f"{_MOD}._prefix_aware_load_supported", return_value=True),
         ):
@@ -2054,7 +1760,6 @@ class TestTPURaidenConnectorScheduler:
         blocks = MagicMock()
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(
                 f"{_MOD}.tpu_envs.TPU_RAIDEN_PREFIX_AWARE_LOAD", requested, create=True
             ),
@@ -2094,7 +1799,6 @@ class TestTPURaidenConnectorScheduler:
         blocks = MagicMock()
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_PREFIX_AWARE_LOAD", True, create=True),
             patch(f"{_MOD}._prefix_aware_load_supported", return_value=True),
         ):
@@ -2125,8 +1829,7 @@ class TestTPURaidenConnectorScheduler:
         blocks = MagicMock()
         blocks.get_block_ids.return_value = ([200, 201],)
 
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            consumer.update_state_after_alloc(req, blocks, 1536)
+        consumer.update_state_after_alloc(req, blocks, 1536)
 
         load = consumer.reqs_to_load["proxy-id-decode5678"]
         assert load.source_req_id == "proxy-id-prefill1234"
@@ -2189,7 +1892,6 @@ class TestTPURaidenConnectorScheduler:
         blocks.get_block_ids.return_value = ([50, 51],)
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False),
         ):
             consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
@@ -2209,6 +1911,22 @@ class TestTPURaidenConnectorScheduler:
         assert consumer.reqs_to_load == {}
         assert consumer._stage3_active_source_req_ids == {}
 
+    @pytest.mark.parametrize(("src_parallelism", "rejected"), [(1, False), (8, True)])
+    def test_stage3_dsv4_consumer_requires_one_source_unit(
+        self, raiden_pd_env, src_parallelism, rejected
+    ):
+        raiden_pd_env(TPU_RAIDEN_DSV4_ADMISSION="1")
+        req = self._stage3_request(src_parallelism=src_parallelism)
+        consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
+
+        reason = consumer._validate_load_params(req, req.kv_transfer_params)
+
+        if rejected:
+            assert reason is not None
+            assert "requires src_parallelism=1, got 8" in reason
+        else:
+            assert reason is None
+
     def test_stage3_consumer_normalizes_numeric_strings(self):
         req = self._stage3_request(
             uuid="997", num_tokens="2047", src_data_replica_idx="0"
@@ -2217,7 +1935,6 @@ class TestTPURaidenConnectorScheduler:
         blocks.get_block_ids.return_value = ([50, 51],)
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False),
         ):
             consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
@@ -2235,18 +1952,17 @@ class TestTPURaidenConnectorScheduler:
         second = self._stage3_request("dst-b")
         third = self._stage3_request("dst-c")
 
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
-            consumer.on_new_request(first)
-            consumer.on_new_request(second)
-            assert second.kv_transfer_params[_KV_PARAMS_REJECTED]
-            # Releasing would cancel the registration dst-a is about to pull.
-            assert consumer.reqs_to_load == {}
+        consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
+        consumer.on_new_request(first)
+        consumer.on_new_request(second)
+        assert second.kv_transfer_params[_KV_PARAMS_REJECTED]
+        # Releasing would cancel the registration dst-a is about to pull.
+        assert consumer.reqs_to_load == {}
 
-            first.status = RequestStatus.FINISHED_STOPPED
-            first.kv_transfer_params["_remote_kv_processed"] = True
-            consumer.request_finished(first, [])
-            consumer.on_new_request(third)
+        first.status = RequestStatus.FINISHED_STOPPED
+        first.kv_transfer_params["_remote_kv_processed"] = True
+        consumer.request_finished(first, [])
+        consumer.on_new_request(third)
 
         assert third.kv_transfer_params[_KV_PARAMS_ADMITTED]
         assert consumer._stage3_active_source_req_ids == {"wire-src": "dst-c"}
@@ -2257,10 +1973,9 @@ class TestTPURaidenConnectorScheduler:
         # 2047 tokens need two 1024-token pages; only one was allocated.
         blocks.get_block_ids.return_value = ([50],)
 
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
-            consumer.on_new_request(req)
-            consumer.update_state_after_alloc(req, blocks, 2047)
+        consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
+        consumer.on_new_request(req)
+        consumer.update_state_after_alloc(req, blocks, 2047)
 
         load = consumer.reqs_to_load["wire-dst"]
         assert load.fail_only
@@ -2274,59 +1989,10 @@ class TestTPURaidenConnectorScheduler:
         req.status = RequestStatus.FINISHED_ABORTED
         req.kv_transfer_params = {"req_id": "src", "uuid": "abc"}
 
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
-            assert consumer.request_finished(req, []) == (False, None)
+        consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
+        assert consumer.request_finished(req, []) == (False, None)
 
         assert consumer.reqs_to_load == {}
-
-    def test_legacy_consumer_short_remote_payload_fails_only_that_load(self):
-        req = MagicMock()
-        req.request_id = "short-remote"
-        req.prompt_token_ids = [0] * 48
-        req.kv_transfer_params = {
-            "uuid": 46,
-            "remote_block_ids": [10],
-            "remote_host": "2.2.2.2",
-            "remote_port": 9200,
-        }
-        blocks = MagicMock()
-        blocks.get_block_ids.return_value = ([1, 2],)
-
-        self.consumer.on_new_request(req)
-        self.consumer.update_state_after_alloc(req, blocks, 32)
-
-        meta = self.consumer.reqs_to_load["short-remote"]
-        assert meta.fail_only
-        assert meta.local_block_ids == [1, 2]
-
-    # ---- test DP configurations --------------------------------------------
-
-    def test_dp_port_configurations_singlehost(self):
-        scheduler = _make_raiden_scheduler(dp_rank=0, tp_size=1)
-        assert scheduler.kv_port == 9100
-
-        scheduler = _make_raiden_scheduler(dp_rank=1, tp_size=1)
-        assert scheduler.kv_port == 9102
-
-        scheduler = _make_raiden_scheduler(dp_rank=0, tp_size=4)
-        assert scheduler.kv_port == 9100
-
-        scheduler = _make_raiden_scheduler(dp_rank=1, tp_size=4)
-        assert scheduler.kv_port == 9108
-
-    def test_dp_port_configurations_multihost(self):
-        scheduler = _make_raiden_scheduler(dp_rank=0, tp_size=1, kv_ports=[9100, 9200])
-        assert scheduler.kv_port == [9100, 9200]
-
-        scheduler = _make_raiden_scheduler(dp_rank=1, tp_size=1, kv_ports=[9100, 9200])
-        assert scheduler.kv_port == [9102, 9202]
-
-        scheduler = _make_raiden_scheduler(dp_rank=0, tp_size=4, kv_ports=[9100, 9200])
-        assert scheduler.kv_port == [9100, 9200]
-
-        scheduler = _make_raiden_scheduler(dp_rank=1, tp_size=4, kv_ports=[9100, 9200])
-        assert scheduler.kv_port == [9108, 9208]
 
 
 class _FakeRaidenEngine:
@@ -2334,21 +2000,15 @@ class _FakeRaidenEngine:
         self.calls = []
         self.poll_results = [(["sent"], ["recv"], [])]
 
-    def register_read(self, req_id, uuid, block_ids):
-        self.calls.append(("register_read", req_id, uuid, block_ids))
-        return 1
-
-    def start_read(self, req_id, uuid, endpoint, remote_blocks, local_blocks):
-        self.calls.append(
-            ("start_read", req_id, uuid, endpoint, remote_blocks, local_blocks)
-        )
-        return 2
-
     def poll_stats(self):
         self.calls.append(("poll_stats",))
         if self.poll_results:
             return self.poll_results.pop(0)
         return [], [], []
+
+    def cancel(self, uuid):
+        self.calls.append(("cancel", int(uuid)))
+        return True
 
 
 class _FakeAdmissionRaidenEngine:
@@ -2589,7 +2249,7 @@ class TestTPURaidenConnectorWorker:
         directly. Measured, not assumed: with the mesh built from the process
         group, a rank's compiled partition index equals its rank in that group
         even for a non-contiguous group (ring_probe.py, split [0,2,4,6],
-        8/8 match, job j-881f1c8f).
+        8/8 match).
         """
         worker = _make_raiden_worker(tp_size=1, pcp_size=8)
         with patch("vllm_torchtpu.distributed.pcp.get_pcp_rank", return_value=1):
@@ -2687,6 +2347,9 @@ class TestTPURaidenConnectorWorker:
             worker.named_kv_caches = named
             engine = _FakeAdmissionRaidenEngine()
             worker._construct_raiden_transfer_engine = MagicMock(return_value=engine)
+            worker._register_raiden_stage3_work_unit = MagicMock(
+                return_value={"registered": True}
+            )
 
             with (
                 patch(
@@ -2697,13 +2360,18 @@ class TestTPURaidenConnectorWorker:
                 patch(
                     f"{_MOD}.tpu_envs.TPU_RAIDEN_QWEN35_ADMISSION", True, create=True
                 ),
+                patch(
+                    f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
+                    "controller.test:27000",
+                    create=True,
+                ),
                 patch(f"{_MOD}.logger.info") as log,
             ):
                 worker.register_runner(runner)
 
             construct_call = worker._construct_raiden_transfer_engine.call_args
             wrapped_storages = construct_call.args[0]
-            assert construct_call.kwargs == {"num_slots": 1}
+            assert construct_call.kwargs == {}
             # Bounded host staging: the connector passes the lease count and
             # one hint per pool: the distinct blocks one transfer touches on
             # the pool's storage. Every typed cache is its own storage here,
@@ -2780,18 +2448,26 @@ class TestTPURaidenConnectorWorker:
         worker.named_kv_caches = named
         engine = _FakeAdmissionRaidenEngine()
         worker._construct_raiden_transfer_engine = MagicMock(return_value=engine)
+        worker._register_raiden_stage3_work_unit = MagicMock(
+            return_value={"registered": True}
+        )
 
         with (
             patch(
                 f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True, create=True
             ),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_QWEN35_ADMISSION", True, create=True),
+            patch(
+                f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
+                "controller.test:27000",
+                create=True,
+            ),
         ):
             worker.register_runner(runner)
 
         construct_call = worker._construct_raiden_transfer_engine.call_args
         assert construct_call.args[0] == raw_tensors
-        assert construct_call.kwargs == {"num_slots": 1}
+        assert construct_call.kwargs == {}
         assert len(engine.registered_pools) == 105
         assert len({pool["storage_index"] for pool in engine.registered_pools}) == 15
         # Every raw storage hosts one FA layer plus one layer of each of the
@@ -2809,8 +2485,12 @@ class TestTPURaidenConnectorWorker:
         assert summary["storages"] == 15
         assert summary["tag_counts"] == {
             "fa": 15,
-            "gdn.conv": 45,
-            "gdn.ssm": 45,
+            "gdn.conv.g0": 15,
+            "gdn.conv.g1": 15,
+            "gdn.conv.g2": 15,
+            "gdn.ssm.g0": 15,
+            "gdn.ssm.g1": 15,
+            "gdn.ssm.g2": 15,
         }
         assert summary["geometry"]["fa"] == {
             "num_blocks": 4,
@@ -2818,7 +2498,7 @@ class TestTPURaidenConnectorWorker:
             "live_bytes_per_block": 4096,
         }
         conv_pool = next(
-            pool for pool in engine.registered_pools if pool["tag"] == "gdn.conv"
+            pool for pool in engine.registered_pools if pool["tag"] == "gdn.conv.g0"
         )
         assert [region["units_per_stride"] for region in conv_pool["regions"]] == [
             2,
@@ -2838,7 +2518,6 @@ class TestTPURaidenConnectorWorker:
             "TPU_RAIDEN_KIMIK3_ADMISSION": False,
             "TPU_RAIDEN_GLM_ADMISSION": False,
             "TPU_RAIDEN_POOL_TAGS_PER_LAYER": False,
-            "TPU_KV_RESHARD_TRANSPORT": "raiden",
         }.items():
             monkeypatch.setattr(tpu_envs, name, value)
 
@@ -2867,7 +2546,7 @@ class TestTPURaidenConnectorWorker:
             worker._raiden_hybrid_admission_topology()
 
     def test_kimi_stage3_topologies_and_work_units(self):
-        req_meta = _Stage3LoadMeta(
+        req_meta = LoadMeta(
             uuid=1,
             source_req_id="prefill-request",
             local_block_ids=[7],
@@ -2881,7 +2560,6 @@ class TestTPURaidenConnectorWorker:
         with (
             patch(f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_KIMIK3_ADMISSION", True),
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden"),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 32),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_DST_SHARDS", 32),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_JOB_NAME", "decode-job"),
@@ -2924,7 +2602,6 @@ class TestTPURaidenConnectorWorker:
         with (
             patch(f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_KIMIK3_ADMISSION", True),
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden"),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_RESHARD_IMPL", "store"),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_DST_SHARDS", 8),
@@ -2988,7 +2665,7 @@ class TestTPURaidenConnectorWorker:
         worker._raiden_controller_address = "prefill.test:27000"
         worker._raiden_work_unit = SimpleNamespace(rank=31)
         metadata = TPUConnectorMetadata()
-        metadata.reqs_to_send["short"] = SimpleNamespace(
+        metadata.reqs_to_send["short"] = SendMeta(
             uuid=123,
             local_block_ids=[1],
             mamba_state_block_ids=[2],
@@ -2999,7 +2676,6 @@ class TestTPURaidenConnectorWorker:
         with (
             patch(f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_KIMIK3_ADMISSION", True),
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden"),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 32),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_DST_SHARDS", dst_shards),
         ):
@@ -3017,7 +2693,10 @@ class TestTPURaidenConnectorWorker:
         assert len(facade.complete_request_blocks_calls) == 1
 
     @pytest.mark.parametrize("architecture", [None, "KimiK3ForConditionalGeneration"])
-    def test_tp_follower_waits_for_leader_at_step_boundary(self, architecture):
+    @pytest.mark.parametrize("outcome", ["accepted", "uncertain"])
+    def test_tp_follower_waits_for_leader_at_step_boundary(
+        self, monkeypatch, architecture, outcome
+    ):
         worker = _make_raiden_worker(
             tp_rank=1,
             tp_size=2,
@@ -3028,9 +2707,10 @@ class TestTPURaidenConnectorWorker:
         engine.poll_results = []
         pending = SimpleNamespace(destination_req_id="dst", task=object())
         group = MagicMock()
+        monkeypatch.setattr(f"{_MOD}.time.perf_counter", lambda: 125.0)
         with (
             patch(f"{_MOD}.get_tp_group", return_value=group),
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden"),
+            patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=10.0),
         ):
             worker._dispatch_stage3_load_submit(pending)
             assert worker._stage3_submit_queue.empty()
@@ -3042,11 +2722,35 @@ class TestTPURaidenConnectorWorker:
             group.broadcast_object.return_value = {}
             worker._drain_stage3_submit_outcomes()
             assert worker._stage3_tp_submits == {"dst"}
-            group.broadcast_object.return_value = {"dst": "accepted"}
+            group.broadcast_object.return_value = {"dst": outcome}
             worker._drain_stage3_submit_outcomes()
             assert worker._stage3_tp_submits == set()
             assert worker._stage3_inflight_submits == set()
             assert worker._stage3_controller_accepted == {"dst"}
+            assert worker._stage3_receive_waits == {
+                "dst": _Stage3ReceiveWait(135.0, uncertain=outcome == "uncertain")
+            }
+
+    def test_tp_leader_sync_stage3_tp_submit_states_broadcasts_outcome_kind(self):
+        worker = _make_raiden_worker(tp_rank=0, tp_size=2, is_producer=False)
+        worker._stage3_tp_submits.update({"dst-accepted", "dst-uncertain"})
+        worker._stage3_controller_accepted.update({"dst-accepted", "dst-uncertain"})
+        worker._stage3_receive_waits["dst-accepted"] = _Stage3ReceiveWait(
+            135.0, uncertain=False
+        )
+        worker._stage3_receive_waits["dst-uncertain"] = _Stage3ReceiveWait(
+            135.0, uncertain=True
+        )
+        group = MagicMock()
+        group.broadcast_object.side_effect = lambda states, src=0: states
+        with patch(f"{_MOD}.get_tp_group", return_value=group):
+            worker._sync_stage3_tp_submit_states()
+
+        group.broadcast_object.assert_called_once_with(
+            {"dst-accepted": "accepted", "dst-uncertain": "uncertain"},
+            src=0,
+        )
+        assert worker._stage3_tp_submits == set()
 
     @pytest.mark.parametrize(
         "pcp,dcp,block_size,max_model_len,expected",
@@ -3105,6 +2809,317 @@ class TestTPURaidenConnectorWorker:
         hints = worker._raiden_staging_blocks_per_pool(manifest, groups)
 
         assert hints == [fa_pages + 3] * 7 + [fa_pages] + [0, 0]
+
+    @staticmethod
+    def _window_manifest(stride: int = 1 << 20):
+        """Two bounded storages: storage 0 stages FA pages plus one GDN
+        group's state block, storage 1 only FA pages."""
+        groups = (
+            SimpleNamespace(layer_names=("fa.0", "fa.1")),
+            SimpleNamespace(layer_names=("gdn.0",)),
+        )
+
+        def pool(tag, layer_name, storage_index):
+            return SimpleNamespace(
+                tag=tag,
+                layer_name=layer_name,
+                storage_index=storage_index,
+                block_stride_bytes=stride,
+            )
+
+        manifest = SimpleNamespace(
+            pools=[
+                pool("fa", "fa.0", 0),
+                pool("gdn.conv.g0", "gdn.0", 0),
+                pool("gdn.ssm.g0", "gdn.0", 0),
+                pool("fa", "fa.1", 1),
+            ]
+        )
+        return manifest, groups
+
+    def test_raiden_staging_budget_windows_fa_pages_on_the_consumer(self):
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, block_size=16
+        )
+        # max_model_len 64 / block 16: four FA pages per max-length request.
+        assert worker._max_request_blocks() == 4
+        manifest, groups = self._window_manifest(stride=1 << 20)
+        # 12 MiB over two bounded storages = 6 one-MiB slots each; two
+        # leases make 3 slots per sub-transfer; storage 0 keeps one for its
+        # state block, so the window is 2 FA pages (the smallest storage
+        # window wins).
+        with (
+            patch(f"{_MOD}.dist_utils.get_raiden_pool_staging_leases", return_value=2),
+            patch(
+                f"{_MOD}.dist_utils.get_raiden_pool_staging_budget_mb",
+                return_value=12,
+            ),
+        ):
+            hints = worker._raiden_staging_blocks_per_pool(manifest, groups)
+        assert worker._stage3_fa_window_blocks == 2
+        assert hints == [3, 3, 3, 2]
+
+    def test_raiden_staging_window_override(self):
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, block_size=16
+        )
+        manifest, groups = self._window_manifest()
+        # An explicit window overrides the budget-derived one.
+        with (
+            patch(
+                f"{_MOD}.dist_utils.get_raiden_pool_staging_window_blocks",
+                return_value=3,
+            ),
+            patch(
+                f"{_MOD}.dist_utils.get_raiden_pool_staging_budget_mb",
+                return_value=12,
+            ),
+        ):
+            hints = worker._raiden_staging_blocks_per_pool(manifest, groups)
+        assert worker._stage3_fa_window_blocks == 3
+        assert hints == [4, 4, 4, 3]
+        # A window at least as large as the request is no window at all.
+        with (
+            patch(
+                f"{_MOD}.dist_utils.get_raiden_pool_staging_window_blocks",
+                return_value=4,
+            ),
+        ):
+            hints = worker._raiden_staging_blocks_per_pool(manifest, groups)
+        assert worker._stage3_fa_window_blocks == 0
+        assert hints == [5, 5, 5, 4]
+
+    def test_raiden_staging_budget_ignored_by_producers_and_fails_when_tiny(self):
+        producer = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=True, block_size=16
+        )
+        manifest, groups = self._window_manifest()
+        with (
+            patch(
+                f"{_MOD}.dist_utils.get_raiden_pool_staging_budget_mb",
+                return_value=12,
+            ),
+        ):
+            hints = producer._raiden_staging_blocks_per_pool(manifest, groups)
+        assert producer._stage3_fa_window_blocks == 0
+        assert hints == [5, 5, 5, 4]
+
+        consumer = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, block_size=16
+        )
+        # 2 MiB over two storages holds one slot each: not even one FA page
+        # next to storage 0's state block.
+        with (
+            patch(f"{_MOD}.dist_utils.get_raiden_pool_staging_leases", return_value=1),
+            patch(
+                f"{_MOD}.dist_utils.get_raiden_pool_staging_budget_mb",
+                return_value=2,
+            ),
+            pytest.raises(ValueError, match="TPU_RAIDEN_POOL_STAGING_BUDGET_MB"),
+        ):
+            consumer._raiden_staging_blocks_per_pool(manifest, groups)
+
+    def test_raiden_staging_budget_ignored_under_per_layer_tags(self):
+        """Per-layer FA tags replay one destination list, which the source
+        controller does not window: the arena keeps whole-request leases
+        instead of being sized for a window no request would get."""
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, block_size=16
+        )
+        manifest, groups = self._window_manifest()
+        with (
+            patch(f"{_MOD}._use_per_layer_pool_tags", return_value=True),
+            patch(
+                f"{_MOD}.dist_utils.get_raiden_pool_staging_budget_mb",
+                return_value=12,
+            ),
+            patch(f"{_MOD}.logger.warning") as warning,
+        ):
+            hints = worker._raiden_staging_blocks_per_pool(manifest, groups)
+        assert worker._stage3_fa_window_blocks == 0
+        assert hints == [5, 5, 5, 4]
+        warning.assert_called_once()
+
+    @pytest.mark.parametrize("hybrid", [False, True])
+    def test_inline_sharded_leader_path_sends_the_window(self, hybrid):
+        """The synchronous leader submit (TPU_RAIDEN_INLINE_LOAD on a
+        head-sharded consumer) carries the same clip kwargs as the
+        asynchronous task: a request over the window gets it on its FA tags
+        and state tags ride whole."""
+        worker = _make_raiden_worker(
+            is_producer=False, block_size=1024, tp_rank=0, tp_size=2
+        )
+        worker._stage3_state_group_count = 1 if hybrid else 0
+        worker._stage3_fa_window_blocks = 2
+        facade = MagicMock()
+        worker._stage3_source_facades["prefill-controller.test:27000"] = facade
+        req_meta = LoadMeta(
+            uuid=1999,
+            source_req_id="src-long",
+            local_block_ids=[50, 51, 52, 53],
+            num_tokens=4095,
+            src_controller_address="prefill-controller.test:27000",
+            src_job_name="prefill",
+            src_engine_id="producer-engine",
+            src_data_replica_idx=0,
+            src_parallelism=8,
+            mamba_state_block_ids=[11] if hybrid else None,
+        )
+        with (
+            patch.object(
+                worker, "_stage3_source_work_units", return_value=[MagicMock()]
+            ),
+            patch.object(worker, "_raiden_hbm_memory_type", MagicMock(return_value=3)),
+            patch.object(
+                worker, "_start_stage3_transfer_with_d5_retry", return_value=True
+            ) as start,
+        ):
+            outcome = worker._submit_stage3_load_as_leader(
+                req_meta=req_meta,
+                source_req_id="src-long",
+                destination_req_id="dst-long",
+                uuid=1999,
+                num_tokens=4095,
+                local_blocks=[50, 51, 52, 53],
+                dst_controller_address="10.0.0.2:28000",
+                dst_units=[MagicMock(), MagicMock()],
+            )
+        assert outcome[0] == "accepted"
+        assert start.call_args.args[0] is facade
+        kwargs = start.call_args.kwargs
+        assert kwargs["dst_window_blocks"] == ([2, 0, 0] if hybrid else [2])
+        assert kwargs["dst_device_block_ids"] == (
+            [50, 51, 52, 53, 11, 11] if hybrid else [50, 51, 52, 53]
+        )
+        assert kwargs["dst_block_counts"] == ([4, 1, 1] if hybrid else [4])
+        assert kwargs["transfer_pool_tags"][0] == "fa"
+        assert "dst_skip_bytes" not in kwargs
+
+    def test_inline_sharded_leader_path_reports_a_released_transfer(self):
+        """A released failure is "released"; the same text as a plain
+        RuntimeError stays "uncertain"."""
+
+        class TransferReleasedError(RuntimeError):
+            pass
+
+        fake_client = MagicMock()
+        fake_client.TransferReleasedError = TransferReleasedError
+        torch_pkg = MagicMock()
+        torch_pkg.reshard_client = fake_client
+        modules = {
+            "tpu_sync": MagicMock(),
+            "tpu_sync.api": MagicMock(),
+            "tpu_sync.api.torch": torch_pkg,
+            "tpu_sync.api.torch.reshard_client": fake_client,
+        }
+        worker = _make_raiden_worker(
+            is_producer=False, block_size=1024, tp_rank=0, tp_size=2
+        )
+        worker._stage3_source_facades["prefill-controller.test:27000"] = MagicMock()
+        req_meta = LoadMeta(
+            uuid=1999,
+            source_req_id="src-long",
+            local_block_ids=[50, 51],
+            num_tokens=2047,
+            src_controller_address="prefill-controller.test:27000",
+            src_job_name="prefill",
+            src_engine_id="producer-engine",
+            src_data_replica_idx=0,
+            src_parallelism=8,
+        )
+        text = "Remote Controller Server execution failed: injected arm refusal"
+        statuses = []
+        for error in (TransferReleasedError(text), RuntimeError(text)):
+            with (
+                patch.dict(sys.modules, modules),
+                patch.object(
+                    worker, "_stage3_source_work_units", return_value=[MagicMock()]
+                ),
+                patch.object(
+                    worker, "_raiden_hbm_memory_type", MagicMock(return_value=3)
+                ),
+                patch.object(
+                    worker, "_start_stage3_transfer_with_d5_retry", side_effect=error
+                ),
+            ):
+                outcome = worker._submit_stage3_load_as_leader(
+                    req_meta=req_meta,
+                    source_req_id="src-long",
+                    destination_req_id="dst-long",
+                    uuid=1999,
+                    num_tokens=2047,
+                    local_blocks=[50, 51],
+                    dst_controller_address="10.0.0.2:28000",
+                    dst_units=[MagicMock(), MagicMock()],
+                )
+            statuses.append(outcome[0])
+        assert statuses == ["released", "uncertain"]
+
+    @pytest.mark.parametrize("hybrid", [False, True])
+    def test_stage3_consumer_window_kwarg_only_for_requests_over_the_window(
+        self, hybrid
+    ):
+        worker = _make_raiden_worker(
+            is_producer=False, block_size=1024, tp_rank=0, tp_size=1
+        )
+        worker._stage3_state_group_count = 1 if hybrid else 0
+        worker._stage3_fa_window_blocks = 2
+        worker._raiden_work_unit = MagicMock()
+        facade = MagicMock()
+        facade.start_transfer.return_value = True
+        worker._stage3_source_facades["prefill-controller.test:27000"] = facade
+        common = dict(
+            num_tokens=4095,
+            src_controller_address="prefill-controller.test:27000",
+            src_job_name="prefill",
+            src_engine_id="producer-engine",
+            src_data_replica_idx=0,
+            src_parallelism=8,
+            mamba_state_block_ids=[11] if hybrid else None,
+        )
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_load["dst-long"] = LoadMeta(
+            uuid=1997,
+            source_req_id="src-long",
+            local_block_ids=[50, 51, 52, 53],
+            **common,
+        )
+        meta.reqs_to_load["dst-short"] = LoadMeta(
+            uuid=1998,
+            source_req_id="src-short",
+            local_block_ids=[60, 61],
+            **common,
+        )
+
+        with (
+            patch.object(
+                worker,
+                "_require_stage3_controller",
+                return_value=(MagicMock(), "10.0.0.2:28000"),
+            ),
+            patch.object(
+                worker, "_stage3_source_work_units", return_value=[MagicMock()]
+            ),
+            patch.object(worker, "_raiden_hbm_memory_type", MagicMock(return_value=3)),
+            patch.object(worker, "_stage3_fa_token_bytes", return_value=64),
+        ):
+            worker._submit_stage3_loads(meta, MagicMock())
+            _flush_stage3_submits(worker)
+
+        assert facade.start_transfer.call_count == 2
+        by_uuid = {
+            call.kwargs["uuid"]: call.kwargs
+            for call in facade.start_transfer.call_args_list
+        }
+        # Four FA pages over a two-page window: every FA tag gets the window,
+        # state tags none (they ride whole in the last sub-transfer).
+        long = by_uuid[1997]
+        assert long["dst_window_blocks"] == ([2, 0, 0] if hybrid else [2])
+        assert long["dst_device_block_ids"] == (
+            [50, 51, 52, 53, 11, 11] if hybrid else [50, 51, 52, 53]
+        )
+        # A request that fits one window stays byte-identical on the wire.
+        assert "dst_window_blocks" not in by_uuid[1998]
 
     def test_v2_stage3_startup_registration_payload_golden(self):
         cases = (
@@ -3167,9 +3182,6 @@ class TestTPURaidenConnectorWorker:
                     f"{_MOD}.tpu_envs.TPU_RAIDEN_QWEN35_ADMISSION", True, create=True
                 ),
                 patch(
-                    f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True
-                ),
-                patch(
                     f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
                     "controller.test:27000",
                     create=True,
@@ -3183,8 +3195,21 @@ class TestTPURaidenConnectorWorker:
                 patch(
                     f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True
                 ),
+                patch(f"{_MOD}.logger.info") as info_log,
             ):
                 worker.register_runner(runner)
+
+            (registered,) = [
+                call.args[0] % call.args[1:]
+                for call in info_log.call_args_list
+                if "Raiden work unit registered" in call.args[0]
+            ]
+            assert registered.endswith(
+                'layout_fingerprint_payload={"element_size_in_bits": 8, '
+                '"libtpu": "test-libtpu", "minor_to_major": [4, 3, 2, 1, 0], '
+                '"schema": "qwen35-fa-raw-layout-fingerprint-v1", '
+                '"tiles": [[4, 128], [4, 1]], "torch_tpu": "test-torch-tpu"}'
+            )
 
             assert len(facade.register_work_unit_calls) == 1
             call = facade.register_work_unit_calls[0]
@@ -3213,6 +3238,102 @@ class TestTPURaidenConnectorWorker:
             assert registration["interleave_tokens"] == (4 if is_producer else 8)
             assert worker._raiden_controller_facade is facade
             assert worker._raiden_work_unit is unit
+
+    def test_on_new_request_without_prompt_token_ids_keeps_prompt_length(self):
+        """A request with no prompt token ids is not truncated to a Mamba
+        boundary by the producer."""
+        producer = _make_raiden_scheduler(is_producer=True)
+        producer._stage3_mamba_group_indices = [0]
+        tokenless_req = SimpleNamespace(
+            num_prompt_tokens=8, kv_transfer_params={}, prompt_token_ids=None
+        )
+
+        producer.on_new_request(tokenless_req)
+
+        assert tokenless_req.num_prompt_tokens == 8
+
+    def test_transfer_engine_requires_register_runner(self):
+        uninitialized = _make_raiden_worker()
+        with pytest.raises(
+            RuntimeError, match="register_runner must be called before transfer"
+        ):
+            uninitialized._ensure_raiden_transfer_engine()
+
+    @pytest.mark.parametrize("admission", ["glm", "dsv4"])
+    def test_register_runner_admits_glm_and_dsv4(self, admission):
+        """GLM and DSv4 reach Stage-3 pool admission through register_runner
+        with only the cache manager and their own admission flag set."""
+        if admission == "glm":
+            named = glm_named_kv_caches()
+            worker = _make_raiden_worker(
+                tp_rank=0, tp_size=8, is_producer=True, block_size=1024
+            )
+            kv_cache_config = None
+            measure_layout = "_measure_raiden_glm_layout"
+            host, engine_id, parallelism = "10.0.0.1", "glm0", 8
+            topology = "tp8_prefill"
+        else:
+            named, groups = dsv4_materialization()
+            worker = _make_raiden_worker(
+                tp_rank=0,
+                tp_size=1,
+                pcp_size=1,
+                dp_size=8,
+                is_producer=True,
+                block_size=1024,
+            )
+            kv_cache_config = SimpleNamespace(kv_cache_groups=groups)
+            measure_layout = "_measure_raiden_dsv4_layout"
+            host, engine_id, parallelism = "10.0.0.2", "dsv4-0", 1
+            topology = "dp8_prefill"
+        worker.named_kv_caches = named
+        runner = SimpleNamespace(
+            kv_caches=list(named.values()),
+            kv_cache_raw_tensors=[],
+            kv_cache_config=kv_cache_config,
+            bm_pool_layout=None,
+        )
+        engine = _FakeAdmissionRaidenEngine(
+            transfer_address=f"{host}:31001", listener_address=f"{host}:31002"
+        )
+        worker._construct_raiden_transfer_engine = MagicMock(return_value=engine)
+        setattr(
+            worker,
+            measure_layout,
+            MagicMock(return_value=(f"{admission}-layout-fp", {"schema": admission})),
+        )
+        worker._local_raiden_transfer_rank = MagicMock(return_value=0)
+        worker._new_raiden_controller_facade = MagicMock(
+            return_value=_FakeRaidenControllerFacade()
+        )
+        worker._new_raiden_id = MagicMock(
+            side_effect=lambda fields: SimpleNamespace(**fields)
+        )
+        admission_flag = f"TPU_RAIDEN_{admission.upper()}_ADMISSION"
+        with (
+            patch(
+                f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True, create=True
+            ),
+            patch(f"{_MOD}.tpu_envs.{admission_flag}", True, create=True),
+            patch(
+                f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
+                "controller.test:27000",
+                create=True,
+            ),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_JOB_NAME", "prefill-job", create=True),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_ENGINE_ID", engine_id, create=True),
+            patch(
+                f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM",
+                parallelism,
+                create=True,
+            ),
+        ):
+            worker.register_runner(runner)
+
+        worker._construct_raiden_transfer_engine.assert_called_once()
+        assert worker.raiden_admission_summary()["topology"] == topology
+        if admission == "dsv4":
+            assert len(worker._stage3_dsv4_plan) > 0
 
     def test_stage3_producer_unit_ids_are_unique_and_enumerable(self):
         fields = [
@@ -3255,7 +3376,6 @@ class TestTPURaidenConnectorWorker:
                 f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True, create=True
             ),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_QWEN35_ADMISSION", True, create=True),
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS", "", create=True),
             pytest.raises(ValueError, match="TPU_RAIDEN_CONTROLLER_ADDRESS"),
         ):
@@ -3271,23 +3391,43 @@ class TestTPURaidenConnectorWorker:
         storage = object()
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
             patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=12.0),
         ):
-            result = worker._construct_raiden_transfer_engine([storage], num_slots=1)
+            result = worker._construct_raiden_transfer_engine([storage])
 
         assert result is engine
         worker._new_raiden_manager.assert_called_once_with(
             kv_caches=[storage],
             node_id=3,
             local_control_port=9106,
+            # ceil(max_model_len=64 / (block_size=16 * PCP8)).
             max_blocks=1,
             num_slots=1,
             timeout_s=12.0,
             listener_port=0,
             parallelism=8,
         )
+
+    @pytest.mark.parametrize(("streams", "expected"), ((0, 8), (1, 1), (4, 4), (16, 8)))
+    def test_stage3_manager_streams_follow_transfer_streams_env(
+        self, streams, expected
+    ):
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=True, dp_size=1, pcp_size=8
+        )
+        worker._local_raiden_transfer_rank = MagicMock(return_value=3)
+        engine = _FakeAdmissionRaidenEngine()
+        worker._new_raiden_manager = MagicMock(return_value=engine)
+
+        with (
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_STREAMS", streams, create=True),
+            patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=12.0),
+        ):
+            worker._construct_raiden_transfer_engine([object()])
+
+        assert worker._new_raiden_manager.call_args.kwargs["parallelism"] == expected
 
     @pytest.mark.parametrize("transfer_rank", (0, 3, 7))
     def test_stage3_gdn_registration_declares_every_pcp_head_shard(self, transfer_rank):
@@ -3463,7 +3603,6 @@ class TestTPURaidenConnectorWorker:
         )
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
         ):
             worker.process_send_load(meta)
@@ -3544,7 +3683,6 @@ class TestTPURaidenConnectorWorker:
         )
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
             patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=30.0),
         ):
@@ -3607,7 +3745,6 @@ class TestTPURaidenConnectorWorker:
         )
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
             pytest.raises(type(registration_error), match=str(registration_error)),
         ):
@@ -3651,7 +3788,6 @@ class TestTPURaidenConnectorWorker:
         )
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
         ):
             worker.process_send_load(meta)
@@ -3718,7 +3854,6 @@ class TestTPURaidenConnectorWorker:
         )
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
             patch(f"{_MOD}.time.time", return_value=wall_time_s) as wall_clock,
             patch(f"{_MOD}.time.perf_counter", return_value=perf_counter_s),
@@ -3767,7 +3902,6 @@ class TestTPURaidenConnectorWorker:
         worker._local_raiden_transfer_rank = MagicMock(return_value=0)
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(
                 f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
                 "prefill-controller.test:27000",
@@ -3825,7 +3959,6 @@ class TestTPURaidenConnectorWorker:
         )
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
         ):
             worker.process_send_load(meta)
@@ -3890,14 +4023,14 @@ class TestTPURaidenConnectorWorker:
             mamba_state_block_ids=[11] if hybrid else None,
         )
         meta = TPUConnectorMetadata()
-        meta.reqs_to_load["dst-suffix"] = _Stage3LoadMeta(
+        meta.reqs_to_load["dst-suffix"] = LoadMeta(
             uuid=997,
             source_req_id="src-suffix",
             local_block_ids=[52, 53],
             skip_tokens=2048,
             **common,
         )
-        meta.reqs_to_load["dst-full"] = _Stage3LoadMeta(
+        meta.reqs_to_load["dst-full"] = LoadMeta(
             uuid=998,
             source_req_id="src-full",
             local_block_ids=[50, 51, 52, 53],
@@ -3963,7 +4096,7 @@ class TestTPURaidenConnectorWorker:
         facade.cancel_request_blocks_if_unclaimed.return_value = True
         worker._stage3_source_facades["prefill-controller.test:27000"] = facade
         meta = TPUConnectorMetadata()
-        meta.reqs_to_load["dst-hit"] = _Stage3LoadMeta(
+        meta.reqs_to_load["dst-hit"] = LoadMeta(
             uuid=999,
             source_req_id="src-hit",
             local_block_ids=[],
@@ -4008,7 +4141,7 @@ class TestTPURaidenConnectorWorker:
         facade.cancel_request_blocks_if_unclaimed.return_value = True
         worker._stage3_source_facades["prefill-controller.test:27000"] = facade
         meta = TPUConnectorMetadata()
-        meta.reqs_to_load["dst-fail"] = _Stage3LoadMeta(
+        meta.reqs_to_load["dst-fail"] = LoadMeta(
             uuid=999,
             source_req_id="src-fail",
             local_block_ids=[7, 8],
@@ -4027,7 +4160,6 @@ class TestTPURaidenConnectorWorker:
                 "_require_stage3_controller",
                 return_value=(MagicMock(), "10.0.0.2:28000"),
             ),
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
         ):
             worker._submit_stage3_loads(meta, MagicMock())
             _flush_stage3_submits(worker)
@@ -4061,7 +4193,7 @@ class TestTPURaidenConnectorWorker:
         worker._new_raiden_controller_facade = MagicMock(
             side_effect=ValueError("bad address")
         )
-        req_meta = _Stage3LoadMeta(
+        req_meta = LoadMeta(
             uuid=999,
             source_req_id="src",
             local_block_ids=[],
@@ -4079,12 +4211,75 @@ class TestTPURaidenConnectorWorker:
 
         assert worker._done_recving == {"dst"}
 
+    @pytest.mark.parametrize("meta_report_completion", [False, True])
+    def test_stage3_inline_load_does_not_wait_on_release_only_entries(
+        self, monkeypatch, meta_report_completion
+    ):
+        # A release-only entry arms no receiver and never reaches the native
+        # manager, so (as on the legacy path) the inline wait must not block
+        # the model step on it, nor leave a suppression record behind.
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=False)
+        worker._raiden_work_unit = MagicMock()
+        worker._raiden_transfer_engine = _FakeRaidenEngine()
+        worker._raiden_transfer_engine.poll_results = []
+        facade = MagicMock()
+        facade.cancel_request_blocks_if_unclaimed.return_value = True
+        worker._stage3_source_facades["prefill-controller.test:27000"] = facade
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_load["dst-release"] = LoadMeta(
+            uuid=999,
+            source_req_id="src-release",
+            local_block_ids=[],
+            num_tokens=2047,
+            src_controller_address="prefill-controller.test:27000",
+            src_job_name="prefill",
+            src_engine_id="producer-engine",
+            src_data_replica_idx=0,
+            src_parallelism=8,
+            release_only=True,
+            report_completion=meta_report_completion,
+        )
+        now_s = [100.0]
+
+        def _fake_time():
+            now_s[0] += 1.0
+            return now_s[0]
+
+        monkeypatch.setattr(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", lambda: 2.0)
+        monkeypatch.setattr(f"{_MOD}.time.time", _fake_time)
+        monkeypatch.setattr(f"{_MOD}.time.sleep", lambda _s: None)
+
+        with (
+            patch.object(
+                worker,
+                "_require_stage3_controller",
+                return_value=(MagicMock(), "10.0.0.2:28000"),
+            ),
+            patch(f"{_MOD}.logger.warning") as warn_log,
+        ):
+            worker.process_send_load(
+                meta, wait_for_completion=True, report_completion=False
+            )
+
+        assert warn_log.call_count == 0
+        facade.cancel_request_blocks_if_unclaimed.assert_called_once_with(
+            req_id="src-release", uuid=999
+        )
+        # Only the entry's own report_completion governs its terminal.
+        assert worker._suppress_done_recving == set()
+        assert worker.get_finished() == (
+            set(),
+            {"dst-release"} if meta_report_completion else set(),
+        )
+        assert worker._suppress_done_recving == set()
+
     @staticmethod
     def _make_stage3_load_meta(
         destination_req_id, source_req_id, uuid, local_block_ids
     ):
         meta = TPUConnectorMetadata()
-        meta.reqs_to_load[destination_req_id] = _Stage3LoadMeta(
+        meta.reqs_to_load[destination_req_id] = LoadMeta(
             uuid=uuid,
             source_req_id=source_req_id,
             local_block_ids=local_block_ids,
@@ -4141,7 +4336,6 @@ class TestTPURaidenConnectorWorker:
                 returned.set()
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden"),
             patch(f"{_MOD}.get_tp_group", return_value=group),
             patch.object(worker, "_stage3_tp_group", return_value=group),
             patch(
@@ -4214,7 +4408,6 @@ class TestTPURaidenConnectorWorker:
         meta = self._make_stage3_load_meta("dst-slow", "src-slow", 1001, [7, 8])
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch.object(
                 worker,
                 "_require_stage3_controller",
@@ -4265,7 +4458,6 @@ class TestTPURaidenConnectorWorker:
                 "_ensure_stage3_submit_workers",
                 side_effect=None if queued else start_workers,
             ),
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=0.0),
             patch.object(
                 worker,
@@ -4309,7 +4501,6 @@ class TestTPURaidenConnectorWorker:
         worker._stage3_source_facades["prefill-controller.test:27000"] = facade
         meta = self._make_stage3_load_meta("dst-late", "src-late", 1003, [11, 12])
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(
                 f"{_MOD}.dist_utils.get_stage3_deferred_submit_enabled",
                 return_value=True,
@@ -4355,7 +4546,6 @@ class TestTPURaidenConnectorWorker:
             "dst-3"
         ].src_controller_address = "healthy-prefill.test:27000"
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch.object(
                 worker,
                 "_require_stage3_controller",
@@ -4395,7 +4585,6 @@ class TestTPURaidenConnectorWorker:
         )
         dead_meta = self._make_stage3_load_meta("dst-2", "src-2", 1005, [21, 22])
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch.object(
                 worker,
                 "_require_stage3_controller",
@@ -4407,7 +4596,7 @@ class TestTPURaidenConnectorWorker:
             patch.object(worker, "_raiden_hbm_memory_type", MagicMock(return_value=3)),
         ):
             assert worker.get_finished() == (set(), set())
-            assert "dst-late" in worker._stage3_pending_controller_failures
+            assert worker._stage3_receive_waits["dst-late"].uncertain
             assert worker._load_block_ids["dst-late"] == [11, 12]
             worker._submit_stage3_loads(dead_meta, engine)
             _flush_stage3_submits(worker)
@@ -4427,23 +4616,22 @@ class TestTPURaidenConnectorWorker:
             ],
             registration_wait_s=30.0,
         )
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            # The missing-registration outcome parks the request instead of
-            # failing it; nothing is reported and no block is invalidated.
+        # The missing-registration outcome parks the request instead of
+        # failing it; nothing is reported and no block is invalidated.
+        assert worker.get_finished() == (set(), set())
+        assert "dst-late" in worker._stage3_pending_submits
+        assert "dst-late" not in worker._stage3_inflight_submits
+        assert worker.get_block_ids_with_load_errors() == set()
+        # Re-attempts are paced by the interval; once it has elapsed the
+        # next step re-dispatches the prepared call to a submit worker.
+        with patch(f"{_MOD}._STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S", 0.0):
             assert worker.get_finished() == (set(), set())
-            assert "dst-late" in worker._stage3_pending_submits
-            assert "dst-late" not in worker._stage3_inflight_submits
-            assert worker.get_block_ids_with_load_errors() == set()
-            # Re-attempts are paced by the interval; once it has elapsed the
-            # next step re-dispatches the prepared call to a submit worker.
-            with patch(f"{_MOD}._STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S", 0.0):
-                assert worker.get_finished() == (set(), set())
-            assert "dst-late" not in worker._stage3_pending_submits
-            assert "dst-late" in worker._stage3_inflight_submits
-            _flush_stage3_submits(worker)
-            engine.poll_results = [([], ["src-late"], [])]
-            assert worker.get_finished() == (set(), {"dst-late"})
-            assert worker._stage3_inflight_submits == set()
+        assert "dst-late" not in worker._stage3_pending_submits
+        assert "dst-late" in worker._stage3_inflight_submits
+        _flush_stage3_submits(worker)
+        engine.poll_results = [([], ["src-late"], [])]
+        assert worker.get_finished() == (set(), {"dst-late"})
+        assert worker._stage3_inflight_submits == set()
         assert facade.start_transfer.call_count == 2
         assert worker.get_block_ids_with_load_errors() == set()
 
@@ -4486,6 +4674,17 @@ class TestTPURaidenConnectorWorker:
                 "Control RPC connection failed before sending request to another:27000",
                 False,
             ),
+            (
+                "Remote Controller Server execution failed: Layout fingerprint "
+                "mismatch between source and destination",
+                True,
+            ),
+            (
+                "Remote Controller Server execution failed: Raiden remote native "
+                "execution failed: Layout fingerprint mismatch between source and "
+                "destination",
+                False,
+            ),
         ],
     )
     def test_stage3_only_exact_prearm_failure_releases_blocks(
@@ -4497,24 +4696,23 @@ class TestTPURaidenConnectorWorker:
         _, facade = self._park_missing_registration_load(
             worker, [RuntimeError(error_text)], registration_wait_s=30.0
         )
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            if terminal:
-                assert worker.get_finished() == (set(), {"dst-late"})
-                assert worker.get_block_ids_with_load_errors() == {11, 12}
-                assert worker._stage3_pending_submits == {}
-                assert worker._stage3_pending_controller_failures == {}
-                assert worker._stage3_inflight_submits == set()
-                # No second terminal or retry; acknowledgement clears tables.
-                assert worker.get_finished({"dst-late"}) == (set(), set())
-                assert worker.get_block_ids_with_load_errors() == set()
-                assert worker._stage3_submitted_loads == {}
-                assert worker._load_block_ids == {}
-            else:
-                assert worker.get_finished() == (set(), set())
-                assert worker.get_block_ids_with_load_errors() == set()
-                assert "dst-late" in worker._stage3_pending_controller_failures
-                assert "dst-late" in worker._stage3_submitted_loads
-                assert worker._load_block_ids["dst-late"] == [11, 12]
+        if terminal:
+            assert worker.get_finished() == (set(), {"dst-late"})
+            assert worker.get_block_ids_with_load_errors() == {11, 12}
+            assert worker._stage3_pending_submits == {}
+            assert worker._stage3_receive_waits == {}
+            assert worker._stage3_inflight_submits == set()
+            # No second terminal or retry; acknowledgement clears tables.
+            assert worker.get_finished({"dst-late"}) == (set(), set())
+            assert worker.get_block_ids_with_load_errors() == set()
+            assert worker._stage3_submitted_loads == {}
+            assert worker._load_block_ids == {}
+        else:
+            assert worker.get_finished() == (set(), set())
+            assert worker.get_block_ids_with_load_errors() == set()
+            assert worker._stage3_receive_waits["dst-late"].uncertain
+            assert "dst-late" in worker._stage3_submitted_loads
+            assert worker._load_block_ids["dst-late"] == [11, 12]
         assert facade.start_transfer.call_count == 1
 
     @pytest.mark.parametrize("prior_state", ["accepted", "uncertain"])
@@ -4525,6 +4723,8 @@ class TestTPURaidenConnectorWorker:
             "registration was cancelled for req_id=src-late, uuid=1003",
             "Control RPC connection failed before sending request to "
             "prefill-controller.test:27000",
+            "Remote Controller Server execution failed: Layout fingerprint "
+            "mismatch between source and destination",
         ],
     )
     def test_stage3_prearm_reply_does_not_release_previously_armed_load(
@@ -4536,18 +4736,95 @@ class TestTPURaidenConnectorWorker:
         if prior_state == "accepted":
             worker._stage3_controller_accepted.add("dst-late")
         if prior_state == "uncertain":
-            worker._stage3_pending_controller_failures["dst-late"] = time.time() + 120
+            worker._stage3_receive_waits["dst-late"] = _Stage3ReceiveWait(
+                time.perf_counter() + 120, uncertain=True
+            )
         _, facade = self._park_missing_registration_load(
             worker,
             [RuntimeError(error_text)],
             registration_wait_s=30.0,
         )
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            assert worker.get_finished() == (set(), set())
-            assert worker.get_block_ids_with_load_errors() == set()
-            assert "dst-late" in worker._stage3_pending_controller_failures
-            assert worker._load_block_ids["dst-late"] == [11, 12]
+        assert worker.get_finished() == (set(), set())
+        assert worker.get_block_ids_with_load_errors() == set()
+        assert worker._stage3_receive_waits["dst-late"].uncertain
+        assert worker._load_block_ids["dst-late"] == [11, 12]
         assert facade.start_transfer.call_count == 1
+
+    @pytest.mark.parametrize("prior_state", [None, "accepted", "uncertain"])
+    def test_stage3_released_transfer_frees_blocks(self, prior_state):
+        """A released failure frees the blocks at once, unless an earlier
+        attempt was accepted or is still uncertain."""
+
+        class TransferReleasedError(RuntimeError):
+            pass
+
+        # The import reads reshard_client off the package, so set it there too.
+        fake_client = MagicMock()
+        fake_client.TransferReleasedError = TransferReleasedError
+        torch_pkg = MagicMock()
+        torch_pkg.reshard_client = fake_client
+        modules = {
+            "tpu_sync": MagicMock(),
+            "tpu_sync.api": MagicMock(),
+            "tpu_sync.api.torch": torch_pkg,
+            "tpu_sync.api.torch.reshard_client": fake_client,
+        }
+        worker = _make_raiden_worker(
+            is_producer=False, tp_rank=0, tp_size=1, block_size=1024
+        )
+        if prior_state == "accepted":
+            worker._stage3_controller_accepted.add("dst-late")
+        if prior_state == "uncertain":
+            worker._stage3_receive_waits["dst-late"] = _Stage3ReceiveWait(
+                time.perf_counter() + 120, uncertain=True
+            )
+        error = TransferReleasedError(
+            "Remote Controller Server execution failed: Raiden remote native "
+            "execution failed: pool staging: uuid 1003 waited 10s for 2 slots "
+            "on storage 0 (free=0 of 16, active leases=8)"
+        )
+        with patch.dict(sys.modules, modules):
+            _, facade = self._park_missing_registration_load(
+                worker, [error], registration_wait_s=30.0
+            )
+            with patch(f"{_MOD}.logger.error") as log:
+                if prior_state is None:
+                    assert worker.get_finished() == (set(), {"dst-late"})
+                    assert worker.get_block_ids_with_load_errors() == {11, 12}
+                    assert worker._stage3_receive_waits == {}
+                    assert worker._stage3_inflight_submits == set()
+                    message = log.call_args.args[0] % log.call_args.args[1:]
+                    assert "with no receiver left" in message
+                else:
+                    assert worker.get_finished() == (set(), set())
+                    assert worker.get_block_ids_with_load_errors() == set()
+                    assert worker._stage3_receive_waits["dst-late"].uncertain
+                    assert worker._load_block_ids["dst-late"] == [11, 12]
+        assert facade.start_transfer.call_count == 1
+
+    def test_stage3_layout_mismatch_log_names_the_fingerprints_to_compare(self):
+        worker = _make_raiden_worker(
+            is_producer=False, tp_rank=0, tp_size=1, block_size=1024
+        )
+        self._park_missing_registration_load(
+            worker,
+            [
+                RuntimeError(
+                    "Remote Controller Server execution failed: Layout "
+                    "fingerprint mismatch between source and destination"
+                )
+            ],
+            registration_wait_s=30.0,
+        )
+        with (
+            patch(f"{_MOD}.logger.error") as log,
+        ):
+            assert worker.get_finished() == (set(), {"dst-late"})
+        log.assert_called_once()
+        message = log.call_args.args[0] % log.call_args.args[1:]
+        assert "before receiver arming" in message
+        assert "tpu_rope_in_graph" in message
+        assert "compare layout_fingerprint and layout_fingerprint_payload" in message
 
     def test_stage3_missing_registration_then_cancelled_does_not_retry(self):
         worker = _make_raiden_worker(
@@ -4565,16 +4842,15 @@ class TestTPURaidenConnectorWorker:
             ],
             registration_wait_s=30.0,
         )
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            worker._drain_stage3_submit_outcomes()
-            assert "dst-late" in worker._stage3_pending_submits
-            with patch(f"{_MOD}._STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S", 0.0):
-                worker._drain_stage3_pending_submits(None)
-            _flush_stage3_submits(worker)
-            assert worker.get_finished() == (set(), {"dst-late"})
-            assert worker.get_block_ids_with_load_errors() == {11, 12}
-            assert worker._stage3_pending_submits == {}
-            assert worker.get_finished({"dst-late"}) == (set(), set())
+        worker._drain_stage3_submit_outcomes()
+        assert "dst-late" in worker._stage3_pending_submits
+        with patch(f"{_MOD}._STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S", 0.0):
+            worker._drain_stage3_pending_submits(None)
+        _flush_stage3_submits(worker)
+        assert worker.get_finished() == (set(), {"dst-late"})
+        assert worker.get_block_ids_with_load_errors() == {11, 12}
+        assert worker._stage3_pending_submits == {}
+        assert worker.get_finished({"dst-late"}) == (set(), set())
         assert facade.start_transfer.call_count == 2
 
     def test_stage3_async_submit_parked_load_aborted_by_scheduler(self):
@@ -4586,15 +4862,14 @@ class TestTPURaidenConnectorWorker:
             [RuntimeError("Missing producer block registration for rank 3")],
             registration_wait_s=30.0,
         )
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            assert worker.get_finished() == (set(), set())
-            assert "dst-late" in worker._stage3_pending_submits
-            # The scheduler finishes (aborts) the request while it is parked:
-            # the load resolves as a pre-arm failure with its destination
-            # blocks staged, so vLLM's delayed block free completes.
-            assert worker.get_finished({"dst-late"}) == (set(), {"dst-late"})
-            assert worker.get_block_ids_with_load_errors() == {11, 12}
-            assert worker._stage3_pending_submits == {}
+        assert worker.get_finished() == (set(), set())
+        assert "dst-late" in worker._stage3_pending_submits
+        # The scheduler finishes (aborts) the request while it is parked:
+        # the load resolves as a pre-arm failure with its destination
+        # blocks staged, so vLLM's delayed block free completes.
+        assert worker.get_finished({"dst-late"}) == (set(), {"dst-late"})
+        assert worker.get_block_ids_with_load_errors() == {11, 12}
+        assert worker._stage3_pending_submits == {}
         assert facade.start_transfer.call_count == 1
 
     def test_stage3_async_submit_registration_wait_deadline_fails(self):
@@ -4606,13 +4881,12 @@ class TestTPURaidenConnectorWorker:
             [RuntimeError("Missing producer block registration for rank 3")],
             registration_wait_s=0.0,
         )
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            # The wait budget is already exhausted when the outcome lands, so
-            # the same missing-registration error is the pre-arm failure
-            # terminal.
-            assert worker.get_finished() == (set(), {"dst-late"})
-            assert worker.get_block_ids_with_load_errors() == {11, 12}
-            assert worker._stage3_pending_submits == {}
+        # The wait budget is already exhausted when the outcome lands, so
+        # the same missing-registration error is the pre-arm failure
+        # terminal.
+        assert worker.get_finished() == (set(), {"dst-late"})
+        assert worker.get_block_ids_with_load_errors() == {11, 12}
+        assert worker._stage3_pending_submits == {}
         assert facade.start_transfer.call_count == 1
 
     def test_v3_stage3_sender_failure_is_terminal_and_releases_d5(self):
@@ -4645,7 +4919,6 @@ class TestTPURaidenConnectorWorker:
         )
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
         ):
             worker.process_send_load(meta)
@@ -4692,7 +4965,6 @@ class TestTPURaidenConnectorWorker:
             uuid=uuid, local_block_ids=[0, 1], num_tokens=65_023, expiration_time=1e20
         )
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
         ):
             worker.process_send_load(meta)
@@ -4705,7 +4977,6 @@ class TestTPURaidenConnectorWorker:
         interval instead of p2p_wait_pull_timeout."""
         worker, facade = self._registered_stage3_producer()
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.dist_utils.get_stage3_status_probe_s", return_value=1e-9),
         ):
             # First poll only arms the probe (grace period); the row is
@@ -4727,13 +4998,11 @@ class TestTPURaidenConnectorWorker:
         assert worker._stage3_registered_sends == {}
         assert "cancelled-by-consumer" in worker._stage3_terminal_sends
         # Reported exactly once.
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            assert worker.get_finished() == (set(), set())
+        assert worker.get_finished() == (set(), set())
 
     def test_v3_stage3_status_probe_is_rate_limited_and_optional(self):
         worker, facade = self._registered_stage3_producer()
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.dist_utils.get_stage3_status_probe_s", return_value=3600.0),
         ):
             for _ in range(3):
@@ -4744,7 +5013,6 @@ class TestTPURaidenConnectorWorker:
         # Older clients without the probe degrade to the TTL backstop.
         facade.get_request_block_status = None
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.dist_utils.get_stage3_status_probe_s", return_value=1e-9),
         ):
             assert worker.get_finished() == (set(), set())
@@ -4782,7 +5050,6 @@ class TestTPURaidenConnectorWorker:
         )
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
         ):
             worker.process_send_load(meta)
@@ -4818,9 +5085,8 @@ class TestTPURaidenConnectorWorker:
         }
         blocks = MagicMock()
         blocks.get_block_ids.return_value = (list(range(300, 364)),)
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            scheduler.update_state_after_alloc(req, blocks, 65_023)
-            meta = scheduler.build_connector_meta()
+        scheduler.update_state_after_alloc(req, blocks, 65_023)
+        meta = scheduler.build_connector_meta()
 
         worker = _make_raiden_worker(
             tp_rank=0, tp_size=1, is_producer=False, dp_rank=5, dp_size=8, pcp_size=1
@@ -4860,7 +5126,6 @@ class TestTPURaidenConnectorWorker:
         worker._raiden_hbm_memory_type = MagicMock(return_value="HBM")
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
             patch(
                 f"{_MOD}.tpu_envs.TPU_RAIDEN_ENGINE_ID",
@@ -4948,9 +5213,8 @@ class TestTPURaidenConnectorWorker:
         }
         blocks = MagicMock()
         blocks.get_block_ids.return_value = ([41, 43],)
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            scheduler.update_state_after_alloc(req, blocks, 1536)
-            meta = scheduler.build_connector_meta()
+        scheduler.update_state_after_alloc(req, blocks, 1536)
+        meta = scheduler.build_connector_meta()
 
         worker = _make_raiden_worker(
             tp_rank=0, tp_size=1, is_producer=False, dp_size=8, pcp_size=1
@@ -4982,7 +5246,6 @@ class TestTPURaidenConnectorWorker:
         worker._raiden_hbm_memory_type = MagicMock(return_value="HBM")
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
         ):
             worker.process_send_load(meta)
@@ -5018,9 +5281,8 @@ class TestTPURaidenConnectorWorker:
         }
         blocks = MagicMock()
         blocks.get_block_ids.return_value = ([41, 43],)
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            scheduler.update_state_after_alloc(req, blocks, 1536)
-            meta = scheduler.build_connector_meta()
+        scheduler.update_state_after_alloc(req, blocks, 1536)
+        meta = scheduler.build_connector_meta()
 
         worker = _make_raiden_worker(
             tp_rank=0, tp_size=1, is_producer=False, dp_size=8, pcp_size=1
@@ -5055,7 +5317,6 @@ class TestTPURaidenConnectorWorker:
         worker._raiden_hbm_memory_type = MagicMock(return_value="HBM")
 
         with (
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
             patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=30.0),
         ):
@@ -5079,63 +5340,197 @@ class TestTPURaidenConnectorWorker:
         worker._raiden_transfer_engine = engine
         worker._bind_stage3_request_ids("timed-out-load", "timed-out-source")
         worker._stage3_controller_accepted.add("timed-out-load")
-        worker._stage3_pending_controller_failures["timed-out-load"] = 0.0
+        worker._stage3_receive_waits["timed-out-load"] = _Stage3ReceiveWait(0.0, True)
         worker._load_block_ids["timed-out-load"] = [51, 53]
 
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            assert worker.get_finished() == (set(), {"timed-out-load"})
+        assert worker.get_finished() == (set(), {"timed-out-load"})
 
         assert worker.get_block_ids_with_load_errors() == {51, 53}
 
     @pytest.mark.parametrize(
-        ("terminal_poll", "expected_errors"),
+        ("expiry_poll", "expected_errors"),
         [
-            (([], ["aborted-load-prefill"], []), set()),
-            (([], [], ["aborted-load-prefill"]), {61, 63}),
+            (([], [], []), {71, 73}),
+            (([], ["stalled-load"], []), set()),
         ],
-        ids=("success", "failure"),
+        ids=("timeout", "native_done_same_poll"),
     )
-    def test_v4_stage3_aborted_load_retains_state_until_native_terminal(
-        self, terminal_poll, expected_errors
+    def test_v4_stage3_accepted_load_times_out_on_pull_timeout(
+        self, monkeypatch, expiry_poll, expected_errors
+    ):
+        scheduler = _make_raiden_scheduler(is_producer=False, block_size=1024)
+        req = MagicMock()
+        req.request_id = "stalled-load"
+        req.num_prompt_tokens = 1537
+        req.kv_transfer_params = {
+            "req_id": "stalled-load",
+            "uuid": 777,
+            "num_tokens": 1536,
+            "src_controller_address": "source-controller.test:27000",
+            "src_job_name": "prefill",
+            "src_engine_id": "source-engine",
+            "src_data_replica_idx": 0,
+            "src_parallelism": 8,
+            "dst_tp_size": 1,
+            "dst_dcp_size": 1,
+        }
+        blocks = MagicMock()
+        blocks.get_block_ids.return_value = ([71, 73],)
+        scheduler.update_state_after_alloc(req, blocks, 1536)
+        meta = scheduler.build_connector_meta()
+
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, dp_size=8, pcp_size=1
+        )
+        engine = _FakeRaidenEngine()
+        engine.poll_results = [([], [], []), ([], [], []), expiry_poll]
+        facade = _FakeRaidenControllerFacade()
+        worker._raiden_transfer_engine = engine
+        worker._raiden_controller_facade = facade
+        worker._raiden_controller_address = "dest-controller.test:28000"
+        worker._new_raiden_controller_facade = MagicMock(return_value=facade)
+        worker._raiden_work_unit = SimpleNamespace(job_name="decode")
+        worker._raiden_manifest = SimpleNamespace(
+            tag_counts=lambda: {"fa": 15, "gdn.conv": 45, "gdn.ssm": 45}
+        )
+        worker._new_raiden_id = MagicMock(
+            side_effect=lambda fields: SimpleNamespace(**fields)
+        )
+        worker._raiden_hbm_memory_type = MagicMock(return_value="HBM")
+
+        now = [100.0]
+        monkeypatch.setattr(f"{_MOD}.time.perf_counter", lambda: now[0])
+        with (
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
+            patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=10.0),
+        ):
+            worker.process_send_load(meta)
+            # Deadline must start at controller acceptance, not staging.
+            assert "stalled-load" not in worker._stage3_receive_waits
+            _flush_stage3_submits(worker)
+            now[0] = 125.0
+            assert worker.get_finished() == (set(), set())
+            assert worker._stage3_receive_waits["stalled-load"] == _Stage3ReceiveWait(
+                135.0, False
+            )
+
+            # Still armed past staging + timeout (110s), before accept + timeout (135s).
+            now[0] = 134.0
+            assert worker.get_finished() == (set(), set())
+            assert worker.get_block_ids_with_load_errors() == set()
+
+            # Add an inflight and an unaccepted entry with expired deadlines to
+            # confirm the filter ignores both.
+            worker._stage3_receive_waits["inflight-req"] = _Stage3ReceiveWait(
+                1.0, False
+            )
+            worker._stage3_controller_accepted.add("inflight-req")
+            worker._stage3_inflight_submits.add("inflight-req")
+            worker._stage3_receive_waits["unaccepted-req"] = _Stage3ReceiveWait(
+                1.0, False
+            )
+
+            now[0] = 135.5
+            assert worker.get_finished() == (set(), {"stalled-load"})
+            assert worker.get_block_ids_with_load_errors() == expected_errors
+            assert "stalled-load" in worker._stage3_terminal_loads
+            assert "stalled-load" not in worker._stage3_receive_waits
+            assert "inflight-req" in worker._stage3_receive_waits
+            assert "unaccepted-req" in worker._stage3_receive_waits
+
+    @pytest.mark.parametrize("timeout", [0, -1])
+    @pytest.mark.parametrize("uncertain", [False, True])
+    def test_v4_stage3_nonpositive_pull_timeout_gates_accepted_only(
+        self, monkeypatch, timeout, uncertain
+    ):
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, dp_size=8, pcp_size=1
+        )
+        engine = _FakeRaidenEngine()
+        engine.poll_results = [([], [], [])]
+        worker._raiden_transfer_engine = engine
+        worker._bind_stage3_request_ids("timed-out-load", "timed-out-source")
+        worker._load_block_ids["timed-out-load"] = [51, 53]
+
+        monkeypatch.setattr(f"{_MOD}.time.perf_counter", lambda: 100.0)
+        with patch(
+            f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=timeout
+        ):
+            worker._track_stage3_receive("timed-out-load", uncertain=uncertain)
+
+        if not uncertain:
+            assert worker._stage3_receive_waits == {}
+            assert worker.get_finished() == (set(), set())
+            assert worker.get_block_ids_with_load_errors() == set()
+        else:
+            assert worker._stage3_receive_waits == {
+                "timed-out-load": _Stage3ReceiveWait(100.0 + timeout, True)
+            }
+            assert worker.get_finished() == (set(), {"timed-out-load"})
+            assert worker.get_block_ids_with_load_errors() == {51, 53}
+
+    @pytest.mark.parametrize(
+        "terminal_poll",
+        [
+            ([], ["aborted-load-prefill"], []),
+            ([], [], ["aborted-load-prefill"]),
+            ([], [], []),
+        ],
+        ids=("late_done", "late_failure", "no_native_terminal"),
+    )
+    def test_v4_stage3_aborted_load_retains_state_until_cancel_settles(
+        self, monkeypatch, terminal_poll
     ):
         worker = _make_raiden_worker(
             tp_rank=0, tp_size=1, is_producer=False, dp_size=8, pcp_size=1
         )
         engine = _FakeRaidenEngine()
         engine.poll_results = [([], [], []), terminal_poll]
+        cancel_results = [False, True]
+
+        def _draining_cancel(uuid):
+            engine.calls.append(("cancel", int(uuid)))
+            return cancel_results.pop(0)
+
+        engine.cancel = _draining_cancel
         worker._raiden_transfer_engine = engine
         worker._stage3_submitted_loads["aborted-load-decode"] = 911
         worker._stage3_submitted_load_tokens["aborted-load-decode"] = 1536
         worker._stage3_load_start_times["aborted-load-decode"] = 100.0
         worker._bind_stage3_request_ids("aborted-load-decode", "aborted-load-prefill")
-        worker._stage3_controller_accepted.add("aborted-load-decode")
+        monkeypatch.setattr(f"{_MOD}.time.perf_counter", lambda: 100.0)
+        with patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=10):
+            worker._track_stage3_receive("aborted-load-decode", uncertain=False)
         worker._load_block_ids["aborted-load-decode"] = [61, 63]
 
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            # vLLM has marked the request finished, but its delayed block free
-            # still needs a connector terminal. The first manager poll has no
-            # result, so every field required to recognize a late terminal is
-            # retained.
-            assert worker.get_finished({"aborted-load-decode"}) == (set(), set())
-            assert worker._stage3_submitted_loads == {"aborted-load-decode": 911}
-            assert worker._stage3_load_start_times == {"aborted-load-decode": 100.0}
-            assert worker._stage3_controller_accepted == {"aborted-load-decode"}
-            assert worker._load_block_ids == {"aborted-load-decode": [61, 63]}
-            assert worker._stage3_source_req_ids == {
-                "aborted-load-decode": "aborted-load-prefill"
-            }
-            assert worker._stage3_destination_req_ids == {
-                "aborted-load-prefill": "aborted-load-decode"
-            }
-            assert worker._stage3_finished_loads_pending_cleanup == {
-                "aborted-load-decode"
-            }
-            assert worker.get_block_ids_with_load_errors() == set()
+        # vLLM has marked the request finished, but its delayed block free
+        # still needs a connector terminal. While native cancel(911) reports
+        # DMA still in flight (False), every field required to drain and
+        # free blocks safely is retained, while the receive wait is cleared
+        # immediately when cancellation starts.
+        assert worker.get_finished({"aborted-load-decode"}) == (set(), set())
+        assert ("cancel", 911) in engine.calls
+        assert worker._stage3_receive_waits == {}
+        assert worker._stage3_submitted_loads == {"aborted-load-decode": 911}
+        assert worker._stage3_load_start_times == {"aborted-load-decode": 100.0}
+        assert worker._stage3_controller_accepted == {"aborted-load-decode"}
+        assert worker._load_block_ids == {"aborted-load-decode": [61, 63]}
+        assert worker._stage3_source_req_ids == {
+            "aborted-load-decode": "aborted-load-prefill"
+        }
+        assert worker._stage3_destination_req_ids == {
+            "aborted-load-prefill": "aborted-load-decode"
+        }
+        assert worker._stage3_finished_loads_pending_cleanup == {"aborted-load-decode"}
+        assert worker._stage3_draining_cancelled_loads == {"aborted-load-decode": 911}
+        assert worker.get_block_ids_with_load_errors() == set()
 
-            # Native completion is accepted despite the earlier abort, is
-            # reported exactly once so the scheduler frees delayed blocks,
-            # and only then retires the retained state.
-            assert worker.get_finished() == (set(), {"aborted-load-decode"})
+        # Once native cancel(911) reports settled (True), even if a late
+        # done_recving or failed_recving races in, the cancelled load reports
+        # once with its failed blocks so the scheduler frees delayed blocks,
+        # and only then retires the retained state.
+        assert worker.get_finished() == (set(), {"aborted-load-decode"})
+        assert worker._stage3_receive_waits == {}
 
         assert worker._stage3_submitted_loads == {}
         assert worker._stage3_submitted_load_tokens == {}
@@ -5143,31 +5538,83 @@ class TestTPURaidenConnectorWorker:
         assert worker._stage3_controller_accepted == set()
         assert worker._load_block_ids == {}
         assert worker._stage3_finished_loads_pending_cleanup == set()
+        assert worker._stage3_draining_cancelled_loads == {}
         assert worker._stage3_terminal_loads == set()
         assert worker._stage3_source_req_ids == {}
         assert worker._stage3_destination_req_ids == {}
-        assert worker.get_block_ids_with_load_errors() == expected_errors
+        assert worker.get_block_ids_with_load_errors() == {61, 63}
         assert worker.get_finished() == (set(), set())
 
-    def test_register_runner_keeps_legacy_path_when_admission_disabled(self):
-        worker = _make_raiden_worker(tp_rank=0, tp_size=1)
-        runner = SimpleNamespace(kv_caches=[torch.empty((4, 8), dtype=torch.bfloat16)])
-        engine = _FakeRaidenEngine()
-        worker._construct_raiden_transfer_engine = MagicMock(return_value=engine)
-
-        with (
-            patch(
-                f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", False, create=True
+    @pytest.mark.parametrize(
+        ("env", "match"),
+        [
+            pytest.param(
+                {
+                    "TPU_USE_RAIDEN_KV_CACHE_MANAGER": "0",
+                    "TPU_RAIDEN_QWEN35_ADMISSION": "0",
+                },
+                r"TPURaidenConnector requires TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 "
+                r"and one of TPU_RAIDEN_QWEN35_ADMISSION=1.*legacy ZMQ "
+                r"transport has been removed",
+                id="manager_off_and_qwen35_off",
             ),
-            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_QWEN35_ADMISSION", False, create=True),
-        ):
+            pytest.param(
+                {"TPU_USE_RAIDEN_KV_CACHE_MANAGER": "1"},
+                r"TPURaidenConnector requires TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 "
+                r"and one of TPU_RAIDEN_QWEN35_ADMISSION=1",
+                id="manager_on_no_admission_flag",
+            ),
+            pytest.param(
+                {
+                    "TPU_USE_RAIDEN_KV_CACHE_MANAGER": "0",
+                    "TPU_RAIDEN_QWEN35_ADMISSION": "1",
+                },
+                r"TPURaidenConnector requires TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 "
+                r"and one of TPU_RAIDEN_QWEN35_ADMISSION=1",
+                id="manager_off_with_qwen35_on",
+            ),
+            pytest.param(
+                {
+                    "TPU_USE_RAIDEN_KV_CACHE_MANAGER": "1",
+                    "TPU_RAIDEN_QWEN35_ADMISSION": "1",
+                    "TPU_RAIDEN_KIMIK3_ADMISSION": "1",
+                },
+                r"TPU_RAIDEN_QWEN35_ADMISSION and TPU_RAIDEN_KIMIK3_ADMISSION "
+                r"are mutually exclusive",
+                id="conflicting_qwen35_and_kimik3",
+            ),
+            pytest.param(
+                {
+                    "TPU_USE_RAIDEN_KV_CACHE_MANAGER": "0",
+                    "TPU_RAIDEN_QWEN35_ADMISSION": "1",
+                    "TPU_RAIDEN_KIMIK3_ADMISSION": "1",
+                },
+                r"TPURaidenConnector requires TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 "
+                r"and one of TPU_RAIDEN_QWEN35_ADMISSION=1",
+                id="manager_off_precedes_conflicting_flags",
+            ),
+            pytest.param(
+                {
+                    "TPU_USE_RAIDEN_CONNECTOR": "0",
+                    "TPU_RAIDEN_QWEN35_ADMISSION": "1",
+                },
+                r"TPU_USE_RAIDEN_CONNECTOR has been removed",
+                id="removed_use_raiden_connector_env",
+            ),
+        ],
+    )
+    def test_register_runner_requires_explicit_pool_admission(
+        self, raiden_pd_env, env, match
+    ):
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, pcp_size=4)
+        runner = SimpleNamespace(kv_caches=[torch.empty((4, 8), dtype=torch.bfloat16)])
+        worker._construct_raiden_transfer_engine = MagicMock()
+        raiden_pd_env(**env)
+
+        with pytest.raises(ValueError, match=match):
             worker.register_runner(runner)
 
-        call = worker._construct_raiden_transfer_engine.call_args
-        assert len(call.args[0]) == 1
-        assert call.args[0][0] is runner.kv_caches[0]
-        assert call.kwargs == {}
-        assert worker._raiden_transfer_engine is engine
+        worker._construct_raiden_transfer_engine.assert_not_called()
         assert worker.raiden_admission_summary() == {"admitted": False}
 
     def test_v1_admission_accepts_tp2_decode_topology(self):
@@ -5180,6 +5627,27 @@ class TestTPURaidenConnectorWorker:
             )
             assert worker._raiden_qwen35_admission_topology() == ("dp4tp2_decode")
             assert worker._local_raiden_transfer_rank() == tp_rank
+
+    def test_dp8tp4_units_are_isolated_between_replicas(self):
+        units = set()
+        for dp_rank in range(8):
+            for tp_rank in range(4):
+                worker = _make_raiden_worker(
+                    tp_rank=tp_rank,
+                    tp_size=4,
+                    is_producer=False,
+                    dp_rank=dp_rank,
+                    dp_size=8,
+                    pcp_size=1,
+                )
+                assert worker._raiden_qwen35_admission_topology() == "dp8tp4_decode"
+                fields = worker._raiden_work_unit_fields(tp_rank)
+                units.add(tuple(sorted(fields.items())))
+                siblings = worker._raiden_destination_work_units()
+                assert len(siblings) == 4
+                assert all(unit.data_replica_idx == dp_rank for unit in siblings)
+                assert len({unit.job_replica_id for unit in siblings}) == 4
+        assert len(units) == 32
 
     def test_tp2_decode_sibling_units_are_distinct_and_enumerable(self):
         # Live pair r1 (2026-08-22) failed with "dst_units must not contain
@@ -5246,14 +5714,53 @@ class TestTPURaidenConnectorWorker:
             outcome if tp_rank == 0 else None, src=0
         )
         assert "dst-tp2" in worker._stage3_controller_accepted
+        assert not worker._stage3_receive_waits["dst-tp2"].uncertain
 
-    def test_v1_admission_rejects_tp4_decode_topology(self):
+    @pytest.mark.parametrize("tp_rank", [0, 1])
+    @pytest.mark.parametrize(
+        ("status", "phrase"),
+        [
+            ("failed", "before receiver arming"),
+            ("released", "with no receiver left"),
+        ],
+    )
+    def test_inline_tp_load_failure_is_recorded_on_every_rank(
+        self, tp_rank, status, phrase
+    ):
+        """A failed or released leader outcome fails the load on the leader
+        and on a follower, and the log says which of the two it was."""
         worker = _make_raiden_worker(
-            tp_rank=0, tp_size=4, is_producer=False, dp_size=2, pcp_size=1
+            tp_rank=tp_rank, tp_size=2, is_producer=False, dp_size=4
+        )
+        worker._raiden_work_unit = MagicMock()
+        meta = self._make_stage3_load_meta("dst-tp2", "src-tp2", 901, [7, 8])
+        group = MagicMock()
+        outcome = (status, None, "injected failure", 0, 0)
+        group.broadcast_object.return_value = outcome
+        with (
+            patch.object(
+                worker,
+                "_require_stage3_controller",
+                return_value=(MagicMock(), "decode:28000"),
+            ),
+            patch.object(worker, "_stage3_tp_group", return_value=group),
+            patch.object(worker, "_submit_stage3_load_as_leader", return_value=outcome),
+            patch(f"{_MOD}.logger.error") as log,
+        ):
+            worker._submit_stage3_loads(meta, MagicMock(), synchronous=True)
+        assert worker._failed_recving == {"dst-tp2"}
+        assert worker.get_block_ids_with_load_errors() == {7, 8}
+        assert "dst-tp2" not in worker._stage3_controller_accepted
+        message = log.call_args.args[0] % log.call_args.args[1:]
+        assert phrase in message
+
+    def test_v1_admission_rejects_tp3_decode_topology(self):
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=3, is_producer=False, dp_size=2, pcp_size=1
         )
 
         with unittest.TestCase().assertRaisesRegex(
-            ValueError, "dp{N}tp2_decode requires"
+            ValueError, r"dp\{N\}tp\{2,4\}_decode requires"
         ):
             worker._raiden_qwen35_admission_topology()
 
@@ -5265,21 +5772,11 @@ class TestTPURaidenConnectorWorker:
 
         assert worker._raiden_qwen35_admission_topology() == (f"dp{dp_size}_prefill")
 
-    def test_producer_registers_sends_with_raiden(self):
-        meta = TPUConnectorMetadata()
-        meta.reqs_to_send["req"] = MagicMock(uuid=123, local_block_ids=[7, 8])
-
-        self.worker.process_send_load(meta)
-
-        assert self.engine.calls == [("register_read", "req", 123, [7, 8])]
-
-    @pytest.mark.parametrize("stage3", [False, True])
     @pytest.mark.parametrize("write_fails", [False, True])
     @pytest.mark.parametrize("method", ["mtp", "eagle3", "dflash", "ngram"])
     def test_spec_source_publication_waits_for_kv_writes(
-        self, monkeypatch, stage3, write_fails, method
+        self, monkeypatch, write_fails, method
     ):
-        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden" if stage3 else "zmq")
         worker = _make_raiden_worker(tp_rank=0, tp_size=1)
         worker.vllm_config.speculative_config = SimpleNamespace(method=method)
         # Real typed cache views, including a hybrid state tuple.
@@ -5297,7 +5794,6 @@ class TestTPURaidenConnectorWorker:
             published.append([t.item() for t in caches])
 
         monkeypatch.setattr(facade, "register_request_blocks", read_source)
-        monkeypatch.setattr(self.engine, "register_read", read_source)
         fences = []
 
         def complete_writes(tensors, *, wait):
@@ -5323,7 +5819,6 @@ class TestTPURaidenConnectorWorker:
                 worker.process_send_load(meta)
             assert published == []
             assert worker._stage3_registered_sends == {}
-            assert worker._legacy_registered_sends == set()
         else:
             worker.process_send_load(meta)
             assert published == [[1, 2, 3, 4], [1, 2, 3, 4]]
@@ -5341,9 +5836,14 @@ class TestTPURaidenConnectorWorker:
     def test_spec_source_fence_does_not_change_other_paths(
         self, monkeypatch, producer, method, send
     ):
-        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "zmq")
-        worker = _make_raiden_worker(is_producer=producer)
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=producer)
         worker._raiden_transfer_engine = self.engine
+        worker._raiden_work_unit = SimpleNamespace()
+        facade = _FakeRaidenControllerFacade()
+        worker._raiden_controller_facade = facade
+        worker._raiden_controller_address = (
+            "producer:27000" if producer else "consumer:27000"
+        )
         worker.vllm_config.speculative_config = (
             SimpleNamespace(method=method) if method else None
         )
@@ -5355,117 +5855,113 @@ class TestTPURaidenConnectorWorker:
         meta = TPUConnectorMetadata()
         if send:
             meta.reqs_to_send["req"] = SendMeta(
-                uuid=1, local_block_ids=[7], expiration_time=1e20
+                uuid=1, local_block_ids=[7], num_tokens=1, expiration_time=1e20
             )
         worker.process_send_load(meta)
-        assert self.engine.calls == ([("register_read", "req", 1, [7])] if send else [])
+        assert len(facade.register_request_blocks_calls) == (1 if send else 0)
 
-    def test_consumer_submits_loads_to_rank_endpoint(self):
-        worker = _make_raiden_worker(is_producer=False)
-        worker._raiden_transfer_engine = self.engine
-        meta = TPUConnectorMetadata()
-        meta.reqs_to_load["req"] = LoadMeta(
-            uuid=5,
-            local_block_ids=[1],
-            remote_block_ids=[9],
-            remote_host="10.1.2.3",
-            remote_port=9200,
-        )
+    @staticmethod
+    def _accepting_stage3_submit(worker, submitted):
+        """Stands in for the source-controller RPC of `_submit_stage3_loads`:
+        records each load as accepted under its native (source) request ID,
+        as a successful inline submit does."""
 
-        worker.process_send_load(meta)
+        def submit(metadata, engine, synchronous=False):
+            submitted.append((sorted(metadata.reqs_to_load), synchronous))
+            for destination_req_id, load in metadata.reqs_to_load.items():
+                worker._bind_stage3_request_ids(destination_req_id, load.source_req_id)
+                worker._stage3_controller_accepted.add(destination_req_id)
 
-        assert self.engine.calls == [
-            ("start_read", "req", 5, "10.1.2.3:9202", [9], [1])
-        ]
+        return submit
 
-    def test_consumer_fail_only_meta_reports_a_load_error(self):
-        worker = _make_raiden_worker(is_producer=False)
+    def test_consumer_load_without_wait_does_not_poll(self):
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=False)
+        engine = _FakeRaidenEngine()
+        worker._raiden_transfer_engine = engine
+        meta = self._make_stage3_load_meta("dst-async", "src-async", 4, [1])
+        submitted = []
+
+        with patch.object(
+            worker,
+            "_submit_stage3_loads",
+            side_effect=self._accepting_stage3_submit(worker, submitted),
+        ):
+            worker.process_send_load(meta)
+
+        assert submitted == [(["dst-async"], False)]
+        assert engine.calls == []
+        assert worker._suppress_done_recving == set()
+
+    def test_consumer_waits_for_submitted_load_completion(self):
+        """Inline Stage-3 loads (wait_for_completion=True) submit
+        synchronously, then poll until the native completion lands, and the
+        load is reported as finished_recving."""
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=False)
+        engine = _FakeRaidenEngine()
+        engine.poll_results = [([], [], []), ([], ["src-wait"], [])]
+        worker._raiden_transfer_engine = engine
+        meta = self._make_stage3_load_meta("dst-wait", "src-wait", 5, [1])
+        submitted = []
+
+        with patch.object(
+            worker,
+            "_submit_stage3_loads",
+            side_effect=self._accepting_stage3_submit(worker, submitted),
+        ):
+            worker.process_send_load(meta, wait_for_completion=True)
+
+        assert submitted == [(["dst-wait"], True)]
+        assert engine.calls == [("poll_stats",), ("poll_stats",)]
+        assert worker._done_recving == {"dst-wait"}
+        assert worker._suppress_done_recving == set()
+        assert worker.get_finished(set()) == (set(), {"dst-wait"})
+
+    def test_consumer_wait_can_suppress_completion_report(self):
+        """report_completion=False (another MultiConnector child owns the
+        load) still waits for the load but never surfaces it as
+        finished_recving; the suppression entry is consumed on completion."""
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=False)
+        engine = _FakeRaidenEngine()
+        engine.poll_results = [([], [], []), ([], ["src-quiet"], [])]
+        worker._raiden_transfer_engine = engine
+        meta = self._make_stage3_load_meta("dst-quiet", "src-quiet", 6, [1])
+        submitted = []
+
+        with patch.object(
+            worker,
+            "_submit_stage3_loads",
+            side_effect=self._accepting_stage3_submit(worker, submitted),
+        ):
+            worker.process_send_load(
+                meta, wait_for_completion=True, report_completion=False
+            )
+
+        assert submitted == [(["dst-quiet"], True)]
+        assert worker._done_recving == {"dst-quiet"}
+        assert worker._suppress_done_recving == {"dst-quiet"}
+        assert worker.get_finished(set()) == (set(), set())
+        assert worker._suppress_done_recving == set()
+
+    def test_consumer_wait_gives_up_at_the_pull_timeout(self):
+        """_wait_for_recving returns at the pull deadline rather than blocking
+        the model step forever on a load that never completes."""
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=False)
         engine = _FakeRaidenEngine()
         engine.poll_results = []
         worker._raiden_transfer_engine = engine
-        meta = TPUConnectorMetadata()
-        meta.reqs_to_load["req-fail"] = LoadMeta(
-            uuid=46,
-            local_block_ids=[1, 2],
-            remote_block_ids=None,
-            remote_host="2.2.2.2",
-            remote_port=9200,
-            fail_only=True,
-        )
+        worker._bind_stage3_request_ids("dst-stuck", "src-stuck")
+        worker._stage3_controller_accepted.add("dst-stuck")
 
-        worker.process_send_load(meta)
+        with patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=0):
+            worker._wait_for_recving({"dst-stuck"})
 
-        assert not [call for call in engine.calls if call[0] == "start_read"]
-        assert worker.get_finished() == (set(), {"req-fail"})
-        assert worker.get_block_ids_with_load_errors() == {1, 2}
-
-    def test_consumer_releases_cleared_remote_metadata(self):
-        worker = _make_raiden_worker(is_producer=False)
-        worker._raiden_transfer_engine = self.engine
-        meta = TPUConnectorMetadata()
-        meta.reqs_to_load["req"] = LoadMeta(
-            uuid=5,
-            local_block_ids=None,
-            remote_block_ids=None,
-            remote_host="10.1.2.3",
-            remote_port=9200,
-        )
-
-        worker.process_send_load(meta)
-
-        assert self.engine.calls == [("start_read", "req", 5, "10.1.2.3:9202", [], [])]
-
-    def test_consumer_release_read_reports_completion_by_default(self):
-        # A release-only read whose request IS waiting on this connector
-        # (prefix hit with num_external_tokens > 0) keeps reporting.
-        worker = _make_raiden_worker(is_producer=False)
-        engine = _FakeRaidenEngine()
-        engine.poll_results = [([], ["req"], [])]
-        worker._raiden_transfer_engine = engine
-        meta = TPUConnectorMetadata()
-        meta.reqs_to_load["req"] = LoadMeta(
-            uuid=5,
-            local_block_ids=None,
-            remote_block_ids=None,
-            remote_host="10.1.2.3",
-            remote_port=9200,
-        )
-
-        worker.process_send_load(meta)
-
-        assert worker.get_finished() == (set(), {"req"})
-
-    def test_consumer_suppressed_release_read_not_reported(self):
-        # report_completion=False (another MultiConnector child owns the
-        # load): the empty read is still issued to release P's payload, but
-        # its completion must never surface as finished_recving — vLLM's
-        # scheduler asserts on a finished_recving req that isn't
-        # WAITING_FOR_REMOTE_KVS.
-        worker = _make_raiden_worker(is_producer=False)
-        engine = _FakeRaidenEngine()
-        engine.poll_results = [([], ["req"], [])]
-        worker._raiden_transfer_engine = engine
-        meta = TPUConnectorMetadata()
-        meta.reqs_to_load["req"] = LoadMeta(
-            uuid=5,
-            local_block_ids=None,
-            remote_block_ids=None,
-            remote_host="10.1.2.3",
-            remote_port=9200,
-            report_completion=False,
-        )
-
-        worker.process_send_load(meta)
-
-        assert engine.calls == [("start_read", "req", 5, "10.1.2.3:9202", [], [])]
-        assert worker.get_finished() == (set(), set())
-        # The suppression entry is consumed once the recv completion lands.
-        assert worker._suppress_done_recving == set()
+        assert engine.calls == [("poll_stats",)]
+        assert worker._done_recving == set()
 
     def test_finished_req_ids_prune_suppression_state(self):
         # A suppressed request whose recv never surfaces (or that finished
         # generating first) must not leak bookkeeping forever.
-        worker = _make_raiden_worker(is_producer=False)
+        worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=False)
         engine = _FakeRaidenEngine()
         engine.poll_results = [([], [], [])]
         worker._raiden_transfer_engine = engine
@@ -5474,78 +5970,6 @@ class TestTPURaidenConnectorWorker:
         worker.get_finished(finished_req_ids={"req"})
 
         assert worker._suppress_done_recving == set()
-
-    def test_get_finished_returns_engine_sets(self):
-        assert self.worker.get_finished() == ({"sent"}, {"recv"})
-        assert self.engine.calls == [("poll_stats",)]
-
-    def test_consumer_waits_for_submitted_load_completion(self):
-        worker = _make_raiden_worker(is_producer=False)
-        engine = _FakeRaidenEngine()
-        engine.poll_results = [([], [], []), ([], ["req"], [])]
-        worker._raiden_transfer_engine = engine
-        meta = TPUConnectorMetadata()
-        meta.reqs_to_load["req"] = LoadMeta(
-            uuid=5,
-            local_block_ids=[1],
-            remote_block_ids=[9],
-            remote_host="10.1.2.3",
-            remote_port=9200,
-        )
-
-        worker.process_send_load(meta, wait_for_completion=True)
-
-        assert engine.calls == [
-            ("start_read", "req", 5, "10.1.2.3:9202", [9], [1]),
-            ("poll_stats",),
-            ("poll_stats",),
-        ]
-        assert worker.get_finished() == (set(), {"req"})
-
-    def test_consumer_wait_can_suppress_completion_report(self):
-        worker = _make_raiden_worker(is_producer=False)
-        engine = _FakeRaidenEngine()
-        engine.poll_results = [([], [], []), ([], ["req"], [])]
-        worker._raiden_transfer_engine = engine
-        meta = TPUConnectorMetadata()
-        meta.reqs_to_load["req"] = LoadMeta(
-            uuid=5,
-            local_block_ids=[1],
-            remote_block_ids=[9],
-            remote_host="10.1.2.3",
-            remote_port=9200,
-        )
-
-        worker.process_send_load(
-            meta, wait_for_completion=True, report_completion=False
-        )
-
-        assert worker.get_finished() == (set(), set())
-
-    def test_num_slots_can_be_overridden(self):
-        runner = MagicMock()
-        runner.kv_caches = [torch.empty((128, 2), dtype=torch.bfloat16)]
-        self.worker.runner = runner
-        with patch(f"{_MOD}.dist_utils.get_raiden_transfer_num_slots", return_value=3):
-            assert self.worker._num_raiden_slots(max_blocks=4) == 3
-
-    def test_num_slots_autosizes_sparse_mla_tuples(self):
-        runner = MagicMock()
-        nope = torch.empty((4, 8, 4, 128), dtype=torch.uint8)
-        rope = torch.empty((4, 2, 4, 128), dtype=torch.uint8)
-        idx = torch.empty((4, 2, 4, 256), dtype=torch.uint8)
-        runner.kv_caches = [(nope, rope), idx]
-        self.worker.runner = runner
-        with (
-            patch(f"{_MOD}.dist_utils.get_raiden_transfer_num_slots", return_value=0),
-            patch(f"{_MOD}.dist_utils.get_kv_shm_pool_gb", return_value=1.0),
-        ):
-            # Per-block bytes: nope 8*4*128=4096, rope 2*4*128=1024,
-            # idx 2*4*256=2048 -> 7168; x 4 blocks = 28672 per slot;
-            # budget 1 GiB / tp_size 4.
-            assert self.worker._num_raiden_slots(max_blocks=4) == (
-                (1024**3 // 4) // 28672
-            )
 
     def test_dp_port_configurations(self):
         worker = _make_raiden_worker(dp_rank=0, tp_size=1)
@@ -5567,18 +5991,9 @@ class TestTPURaidenConnectorWorker:
             "req2": MagicMock(),
             "req3": MagicMock(),
         }
-        with patch.object(worker, "_raiden_stage3_enabled", return_value=True):
-            stats = worker.get_kv_connector_stats()
-            assert stats is not None
-            assert stats.data["prefill_queue_length"] == [3]
-
-    def test_raiden_worker_queue_length_stats_producer_legacy(self):
-        worker = _make_raiden_worker(tp_rank=0, is_producer=True)
-        worker._legacy_registered_sends = {"req1", "req2"}
-        with patch.object(worker, "_raiden_stage3_enabled", return_value=False):
-            stats = worker.get_kv_connector_stats()
-            assert stats is not None
-            assert stats.data["prefill_queue_length"] == [2]
+        stats = worker.get_kv_connector_stats()
+        assert stats is not None
+        assert stats.data["prefill_queue_length"] == [3]
 
     def test_raiden_worker_queue_length_stats_consumer_stage3(self):
         worker = _make_raiden_worker(tp_rank=0, is_producer=False)
@@ -5590,390 +6005,15 @@ class TestTPURaidenConnectorWorker:
             "req5": 1,
         }
         worker._stage3_terminal_loads = {"req1", "req2"}
-        with patch.object(worker, "_raiden_stage3_enabled", return_value=True):
-            stats = worker.get_kv_connector_stats()
-            assert stats is not None
-            assert stats.data["decode_queue_length"] == [3]
-
-    def test_raiden_worker_queue_length_stats_consumer_legacy(self):
-        worker = _make_raiden_worker(tp_rank=0, is_producer=False)
-        worker._legacy_submitted_loads = {"req1", "req2", "req3", "req4"}
-        with patch.object(worker, "_raiden_stage3_enabled", return_value=False):
-            stats = worker.get_kv_connector_stats()
-            assert stats is not None
-            assert stats.data["decode_queue_length"] == [4]
+        stats = worker.get_kv_connector_stats()
+        assert stats is not None
+        assert stats.data["decode_queue_length"] == [3]
 
     def test_raiden_worker_queue_length_stats_non_zero_tp_rank(self):
         worker = _make_raiden_worker(tp_rank=1, is_producer=True)
         worker._stage3_registered_sends = {"req1": MagicMock()}
-        with patch.object(worker, "_raiden_stage3_enabled", return_value=True):
-            stats = worker.get_kv_connector_stats()
-            assert stats is None
-
-    def test_poll_finished_cleans_legacy_registered_sends_producer(self):
-        worker = _make_raiden_worker(is_producer=True)
-        worker._legacy_registered_sends = {"req1", "req2", "req3", "req4"}
-        engine = MagicMock()
-        engine.poll_stats.return_value = (["req1"], [], ["req2"])
-        with patch.object(worker, "_raiden_stage3_enabled", return_value=False):
-            worker._poll_finished(engine)
-            assert worker._legacy_registered_sends == {"req3", "req4"}
-
-    def test_poll_finished_cleans_legacy_submitted_loads_consumer(self):
-        worker = _make_raiden_worker(is_producer=False)
-        worker._legacy_submitted_loads = {"req1", "req2", "req3", "req4"}
-        engine = MagicMock()
-        engine.poll_stats.return_value = ([], ["req1"], ["req2"])
-        with patch.object(worker, "_raiden_stage3_enabled", return_value=False):
-            worker._poll_finished(engine)
-            assert worker._legacy_submitted_loads == {"req3", "req4"}
-
-
-# ---------------------------------------------------------------------------
-# TestTPUConnectorWorkerInit — construction-time state
-# ---------------------------------------------------------------------------
-
-
-class TestTPUConnectorWorkerInit:
-    """Verify the coordinator state set up by __init__ / _init_coord_state.
-
-    register_runner() is not called; all shm/ZMQ/thread bringup is skipped.
-    """
-
-    def test_tp1_coord_workers_ready_is_set_eagerly(self):
-        # With a single rank there are no peers to wait for.
-        worker = _make_worker(tp_rank=0, tp_size=1)
-        assert worker._coord_workers_ready.is_set()
-
-    def test_tp2_coord_workers_ready_not_yet_set(self):
-        worker = _make_worker(tp_rank=0, tp_size=2)
-        assert not worker._coord_workers_ready.is_set()
-
-    def test_n_channels_auto_equals_tp_size(self):
-        # get_transfer_channel_number returns 0 → auto → n_channels == tp_size
-        worker = _make_worker(tp_rank=0, tp_size=4)
-        assert worker._n_channels == 4
-
-    def test_n_channels_override_clamped_to_tp_size(self):
-        # Requesting 16 channels on a TP=4 worker is clamped to 4.
-        with (
-            patch(f"{_BASE}.get_tensor_model_parallel_rank", return_value=0),
-            patch(f"{_BASE}.get_tensor_model_parallel_world_size", return_value=4),
-            patch(f"{_BASE}.dist_utils.get_node_id", return_value=0),
-            patch(f"{_BASE}.dist_utils.get_host_ip", return_value="127.0.0.1"),
-            patch(f"{_BASE}.dist_utils.get_kv_transfer_port", return_value="9100"),
-            patch(f"{_BASE}.dist_utils.get_side_channel_port", return_value="9600"),
-            patch(f"{_BASE}.dist_utils.get_transfer_channel_number", return_value=16),
-            patch(f"{_BASE}.dist_utils.get_kv_latency_log_interval", return_value=0.0),
-            patch(f"{_BASE}.zmq.Context"),
-        ):
-            worker = TPUConnectorWorker(_make_vllm_config())
-        assert worker._n_channels == 4
-
-    def test_kv_scatter_disabled_until_smoke_test(self):
-        # Scatter is only enabled after register_runner runs the smoke test.
-        worker = _make_worker()
-        assert not worker._kv_scatter_enabled
-
-    def test_kv_transfer_ports_span_n_channels(self):
-        worker = _make_worker(tp_rank=0, tp_size=3)
-        base = int(worker.kv_transfer_port)
-        assert worker._kv_transfer_ports == [base, base + 1, base + 2]
-
-    def test_dp_port_configurations(self):
-        worker = _make_worker(dp_rank=0, tp_size=1)
-        assert worker.kv_transfer_port == 9100
-        assert worker.side_channel_port == 9600
-
-        worker = _make_worker(dp_rank=1, tp_size=1)
-        assert worker.kv_transfer_port == 9101
-        assert worker.side_channel_port == 9601
-
-        worker = _make_worker(dp_rank=0, tp_size=4)
-        assert worker.kv_transfer_port == 9100
-        assert worker.side_channel_port == 9600
-
-        worker = _make_worker(dp_rank=1, tp_size=4)
-        assert worker.kv_transfer_port == 9104
-        assert worker.side_channel_port == 9601
-
-
-# ---------------------------------------------------------------------------
-# TestKVCacheReplacement — runner / forward-context consistency
-# ---------------------------------------------------------------------------
-
-
-class TestKVCacheReplacement:
-    def test_replace_runner_kv_cache_updates_bound_attention_layers(self):
-        worker = _make_worker(tp_rank=0, tp_size=1, is_producer=False)
-
-        old_cache0 = torch.empty(1)
-        old_cache1 = torch.empty(1)
-        new_cache0 = torch.ones(1)
-
-        runner = MagicMock()
-        runner.kv_caches = [old_cache0, old_cache0, old_cache1]
-        worker.runner = runner
-
-        layer0 = MagicMock()
-        layer0.kv_cache = old_cache0
-        shared_layer0 = MagicMock()
-        shared_layer0.kv_cache = old_cache0
-        layer1 = MagicMock()
-        layer1.kv_cache = old_cache1
-        worker.vllm_config.compilation_config.static_forward_context = {
-            "layer.0": layer0,
-            "layer.0.shared": shared_layer0,
-            "layer.1": layer1,
-            "non_attention": object(),
-        }
-
-        worker._replace_runner_kv_cache(0, new_cache0)
-
-        assert runner.kv_caches[0] is new_cache0
-        assert runner.kv_caches[1] is new_cache0
-        assert layer0.kv_cache is new_cache0
-        assert shared_layer0.kv_cache is new_cache0
-        assert runner.kv_caches[2] is old_cache1
-        assert layer1.kv_cache is old_cache1
-
-
-# ---------------------------------------------------------------------------
-# TestResolveRemoteHostPort — multi-host routing helper
-# ---------------------------------------------------------------------------
-
-
-class TestResolveRemoteHostPort:
-    """_resolve_remote_host_port picks the right host/port for this node_id."""
-
-    def setup_method(self):
-        self.worker = _make_worker(tp_rank=0, tp_size=1)
-
-    def test_single_host_passthrough(self):
-        meta = LoadMeta(
-            uuid=1,
-            local_block_ids=[0],
-            remote_block_ids=[0],
-            remote_host="1.2.3.4",
-            remote_port=9100,
-        )
-        host, port, side_channel_port = self.worker._resolve_remote_host_port(meta)
-        assert host == "1.2.3.4"
-        assert port == 9100
-        assert side_channel_port is None
-
-    def test_multi_host_selects_node_id_entry(self):
-        # node_id=0 (set in _make_worker) → picks index 0
-        meta = LoadMeta(
-            uuid=2,
-            local_block_ids=[0],
-            remote_block_ids=[0],
-            remote_host=["10.0.0.1", "10.0.0.2"],
-            remote_port=[9100, 9101],
-        )
-        host, port, side_channel_port = self.worker._resolve_remote_host_port(meta)
-        assert host == "10.0.0.1"
-        assert port == 9100
-        assert side_channel_port is None
-
-    def test_multi_host_side_channel_port(self):
-        meta = LoadMeta(
-            uuid=3,
-            local_block_ids=[0],
-            remote_block_ids=[0],
-            remote_host=["10.0.0.1", "10.0.0.2"],
-            remote_port=[9100, 9101],
-            remote_side_channel_port=9200,
-        )
-        host, port, side_channel_port = self.worker._resolve_remote_host_port(meta)
-        assert host == "10.0.0.1"
-        assert port == 9100
-        assert side_channel_port == 9200
-
-
-# ---------------------------------------------------------------------------
-# TestCoordGetFinished — _coord_get_finished state-machine tests
-# ---------------------------------------------------------------------------
-
-
-class TestCoordGetFinished:
-    """Directly inject coordinator state and verify the returned finished sets.
-
-    These tests cover the six state transitions in _coord_get_finished without
-    needing a running ZMQ socket, shm pool, or real TPU.
-    """
-
-    def setup_method(self):
-        self.worker = _make_worker(tp_rank=0, tp_size=1, is_producer=True)
-        # _coord_pool is None until register_runner; mock it so release_slot
-        # calls don't crash.
-        self.worker._coord_pool = MagicMock()
-
-    # ---- non-zero rank short-circuit ---------------------------------------
-
-    def test_non_zero_rank_returns_empty_sets(self):
-        worker = _make_worker(tp_rank=1, tp_size=2)
-        done_sending, done_recving = worker._coord_get_finished()
-        assert done_sending == set()
-        assert done_recving == set()
-
-    # ---- producer / done_sending -------------------------------------------
-
-    def test_pull_acked_entry_moves_to_done_sending(self):
-        entry = _CoordSendEntry(
-            req_id="req-acked",
-            slot_idx=0,
-            num_blocks=4,
-            expiration_time=1e9,
-            pull_acked=True,
-        )
-        self.worker._coord_send[10] = entry
-
-        done_sending, done_recving = self.worker._coord_get_finished()
-
-        assert done_sending == {"req-acked"}
-        assert done_recving == set()
-        assert 10 not in self.worker._coord_send
-        self.worker._coord_pool.release_slot.assert_called_once_with(0)
-
-    def test_unacked_entry_stays_in_coord_send(self):
-        entry = _CoordSendEntry(
-            req_id="req-pending",
-            slot_idx=1,
-            num_blocks=4,
-            expiration_time=1e9,
-            pull_acked=False,
-        )
-        self.worker._coord_send[20] = entry
-
-        done_sending, _ = self.worker._coord_get_finished()
-
-        assert done_sending == set()
-        assert 20 in self.worker._coord_send
-        self.worker._coord_pool.release_slot.assert_not_called()
-
-    def test_expiry_sweep_results_drained_once(self):
-        """Entries written by the expiration-sweeper thread are merged in and
-        cleared so they aren't double-reported on the next tick."""
-        self.worker._coord_done_sending = {"swept-req"}
-
-        done_sending, _ = self.worker._coord_get_finished()
-
-        assert done_sending == {"swept-req"}
-        assert len(self.worker._coord_done_sending) == 0
-
-    # ---- consumer / done_recving -------------------------------------------
-
-    def test_load_complete_pull_ok_moves_to_done_recving(self):
-        ev = threading.Event()
-        ev.set()
-        entry = _CoordRecvEntry(
-            req_id="req-pulled",
-            uuid=55,
-            slot_idx=2,
-            num_blocks=4,
-            local_blocks=[0, 1, 2, 3],
-            remote_blocks=[10, 11, 12, 13],
-            remote_host="1.2.3.4",
-            remote_port=9100,
-            load_complete=ev,
-            pull_ok=True,
-            reported_done=False,
-        )
-        self.worker._coord_recv[55] = entry
-
-        _, done_recving = self.worker._coord_get_finished()
-
-        assert done_recving == {"req-pulled"}
-        assert entry.reported_done is True
-
-    def test_incomplete_pull_not_reported(self):
-        ev = threading.Event()  # not set
-        entry = _CoordRecvEntry(
-            req_id="req-in-flight",
-            uuid=56,
-            slot_idx=3,
-            num_blocks=4,
-            local_blocks=[],
-            remote_blocks=[],
-            remote_host="1.2.3.4",
-            remote_port=9100,
-            load_complete=ev,
-            pull_ok=False,
-            reported_done=False,
-        )
-        self.worker._coord_recv[56] = entry
-
-        _, done_recving = self.worker._coord_get_finished()
-
-        assert done_recving == set()
-        assert not entry.reported_done
-
-    def test_reported_done_prevents_duplicate_reporting(self):
-        ev = threading.Event()
-        ev.set()
-        entry = _CoordRecvEntry(
-            req_id="req-already-reported",
-            uuid=57,
-            slot_idx=4,
-            num_blocks=4,
-            local_blocks=[],
-            remote_blocks=[],
-            remote_host="1.2.3.4",
-            remote_port=9100,
-            load_complete=ev,
-            pull_ok=True,
-            reported_done=True,
-        )  # already reported on a prior tick
-        self.worker._coord_recv[57] = entry
-
-        _, done_recving = self.worker._coord_get_finished()
-
-        assert done_recving == set()
-
-    def test_failure_recving_surfaced_and_cleared(self):
-        """Requests in _coord_done_recving (pool exhausted / pull failed) are
-        surfaced exactly once so the scheduler doesn't hang waiting for them."""
-        self.worker._coord_done_recving = {"failed-req"}
-
-        _, done_recving = self.worker._coord_get_finished()
-
-        assert done_recving == {"failed-req"}
-        assert len(self.worker._coord_done_recving) == 0
-
-    # ---- combined tick -----------------------------------------------------
-
-    def test_send_and_recv_reported_in_same_tick(self):
-        entry_send = _CoordSendEntry(
-            req_id="sending-req",
-            slot_idx=5,
-            num_blocks=2,
-            expiration_time=1e9,
-            pull_acked=True,
-        )
-        self.worker._coord_send[100] = entry_send
-
-        ev = threading.Event()
-        ev.set()
-        entry_recv = _CoordRecvEntry(
-            req_id="recving-req",
-            uuid=101,
-            slot_idx=6,
-            num_blocks=2,
-            local_blocks=[0, 1],
-            remote_blocks=[10, 11],
-            remote_host="1.2.3.4",
-            remote_port=9100,
-            load_complete=ev,
-            pull_ok=True,
-            reported_done=False,
-        )
-        self.worker._coord_recv[101] = entry_recv
-
-        done_sending, done_recving = self.worker._coord_get_finished()
-
-        assert done_sending == {"sending-req"}
-        assert done_recving == {"recving-req"}
+        stats = worker.get_kv_connector_stats()
+        assert stats is None
 
 
 class TestTPUConnectorStats(unittest.TestCase):
@@ -5993,158 +6033,6 @@ class TestTPUConnectorStats(unittest.TestCase):
             per_engine_labelvalues=per_engine_labelvalues,
         )
 
-        mock_data = {
-            "d2h_transfer_time": [100.0, 200.0, 300.0],
-            "h2d_transfer_time": [202.0, 303.0, 404.0],
-            "kv_pull_time": [1200.0, 5400.0, 12000.0],
-            "mb_transferred": [128.0, 256.0, 2048.0],
-            "num_failed_transfers": [0, 1, 2],
-        }
-
-        self.metrics.observe(mock_data, engine_idx=0)
-
-    def validate_prometheus_histogram_buckets(
-        self, hist, num_buckets, non_zero_buckets
-    ):
-        assert len(hist._buckets) == num_buckets, (
-            f"Incorrect number of buckets returned: expected {num_buckets} "
-            f"actual {len(hist._buckets)}"
-        )
-        for i in range(num_buckets):
-            if i in non_zero_buckets:
-                assert hist._buckets[i].get() == non_zero_buckets[i], (
-                    f"Incorrect value for bucket {i}: expected {non_zero_buckets[i]} "
-                    f"actual: {hist._buckets[i].get()}"
-                )
-            else:
-                assert hist._buckets[i].get() == 0, (
-                    f"Incorrect value for bucket {i}: expected 0 "
-                    f"actual: {hist._buckets[i].get()}"
-                )
-
-    def test_tpu_stats_aggregation_d2h_transfer(self):
-        stats = TpuKVConnectorStats()
-
-        reduced = stats.reduce()
-        assert reduced["Avg D2H transfer time (ms)"] == 0.0
-        assert reduced["P90 D2H transfer time (ms)"] == 0.0
-        assert stats.is_empty() is True
-
-        for i in range(10):
-            stats.record_d2h_transfer(d2h_transfer_time=200.0 + i)
-        reduced = stats.reduce()
-
-        assert reduced["Avg D2H transfer time (ms)"] == 204.5
-        assert reduced["P90 D2H transfer time (ms)"] == 208.1
-        assert stats.is_empty() is False
-
-    def test_tpu_stats_aggregation_h2d_transfer(self):
-        stats = TpuKVConnectorStats()
-
-        reduced = stats.reduce()
-        assert reduced["Avg H2D transfer time (ms)"] == 0.0
-        assert reduced["P90 H2D transfer time (ms)"] == 0.0
-        assert stats.is_empty() is True
-
-        for i in range(10):
-            stats.record_h2d_transfer(h2d_transfer_time=300.0 + i)
-        reduced = stats.reduce()
-
-        assert reduced["Avg H2D transfer time (ms)"] == 304.5
-        assert reduced["P90 H2D transfer time (ms)"] == 308.1
-        assert stats.is_empty() is False
-
-    def test_tpu_stats_aggregation_kv_pull(self):
-        stats = TpuKVConnectorStats()
-
-        reduced = stats.reduce()
-        assert reduced["Avg KV pull time (ms)"] == 0.0
-        assert reduced["P90 KV pull time (ms)"] == 0.0
-        assert stats.is_empty() is True
-
-        for i in range(10):
-            stats.record_kv_pull(kv_pull_time=300.0 + i)
-        reduced = stats.reduce()
-
-        assert reduced["Avg KV pull time (ms)"] == 304.5
-        assert reduced["P90 KV pull time (ms)"] == 308.1
-        assert stats.is_empty() is False
-
-    def test_tpu_stats_aggregation_mb_transferred(self):
-        stats = TpuKVConnectorStats()
-
-        reduced = stats.reduce()
-        assert reduced["Avg MB per transfer"] == 0.0
-        assert stats.is_empty() is True
-
-        for i in range(10):
-            stats.record_mb_transferred(mb_transferred=20 + i)
-        reduced = stats.reduce()
-
-        assert reduced["Avg MB per transfer"] == 24.5
-        assert stats.is_empty() is False
-
-    def test_tpu_stats_aggregation_failed_transfer(self):
-        stats = TpuKVConnectorStats()
-
-        reduced = stats.reduce()
-        assert sum(reduced["Num failed transfers"]) == 0
-        assert stats.is_empty() is True
-
-        for i in range(10):
-            stats.record_failed_transfer()
-        reduced = stats.reduce()
-
-        assert sum(reduced["Num failed transfers"]) == 10
-        assert stats.is_empty() is False
-
-    def test_prometheus_histogram_d2h_transfer_time(self):
-        hist = self.metrics.tpu_histogram_d2h_transfer_time[0]
-        assert hist._sum.get() == 600.0
-        num_buckets = 14
-        non_zero_buckets = {
-            2: 1.0,
-            3: 1.0,
-            4: 1.0,
-        }
-        self.validate_prometheus_histogram_buckets(hist, num_buckets, non_zero_buckets)
-
-    def test_prometheus_histogram_h2d_transfer_time(self):
-        hist = self.metrics.tpu_histogram_h2d_transfer_time[0]
-        assert hist._sum.get() == 909.0
-        num_buckets = 14
-        non_zero_buckets = {
-            3: 1.0,
-            4: 2.0,
-        }
-        self.validate_prometheus_histogram_buckets(hist, num_buckets, non_zero_buckets)
-
-    def test_prometheus_histogram_kv_pull_time(self):
-        hist = self.metrics.tpu_histogram_kv_pull_time[0]
-        assert hist._sum.get() == 18600.0
-        num_buckets = 14
-        non_zero_buckets = {
-            7: 1.0,
-            9: 1.0,
-            11: 1.0,
-        }
-        self.validate_prometheus_histogram_buckets(hist, num_buckets, non_zero_buckets)
-
-    def test_prometheus_histogram_kv_megabytes_transferred(self):
-        hist = self.metrics.tpu_histogram_kv_megabytes_transferred[0]
-        assert hist._sum.get() == 2432.0
-        num_buckets = 9
-        non_zero_buckets = {
-            2: 1.0,
-            3: 1.0,
-            6: 1.0,
-        }
-        self.validate_prometheus_histogram_buckets(hist, num_buckets, non_zero_buckets)
-
-    def test_prometheus_counter_num_failed_transfers(self):
-        counter = self.metrics.counter_tpu_num_failed_transfers[0]
-        assert counter._value.get() == 3.0
-
     def test_tpu_stats_aggregation_queue_lengths(self):
         stats = TpuKVConnectorStats()
         reduced = stats.reduce()
@@ -6161,11 +6049,6 @@ class TestTPUConnectorStats(unittest.TestCase):
 
     def test_prometheus_gauge_queue_lengths(self):
         mock_data = {
-            "d2h_transfer_time": [],
-            "h2d_transfer_time": [],
-            "kv_pull_time": [],
-            "mb_transferred": [],
-            "num_failed_transfers": [],
             "prefill_queue_length": [4],
             "decode_queue_length": [2],
         }
@@ -6174,26 +6057,6 @@ class TestTPUConnectorStats(unittest.TestCase):
         decode_gauge = self.metrics.gauge_tpu_decode_queue_length[0]
         assert prefill_gauge._value.get() == 4.0
         assert decode_gauge._value.get() == 2.0
-
-    def test_worker_in_flight_queue_length_stats(self):
-        worker = MagicMock()
-        worker._is_host_coordinator = True
-        worker.is_producer = False
-        worker._coord_recv = {"uuid1": MagicMock(), "uuid2": MagicMock()}
-        worker._coord_lock = MagicMock()
-        worker.transfer_stats = TpuKVConnectorStats()
-
-        stats = TPUConnectorWorker.get_kv_connector_stats(worker)
-        assert stats is not None
-        assert stats.data["decode_queue_length"] == [2]
-
-        worker.is_producer = True
-        worker._coord_send = {"uuid1": MagicMock()}
-        worker.transfer_stats = TpuKVConnectorStats()
-
-        stats = TPUConnectorWorker.get_kv_connector_stats(worker)
-        assert stats is not None
-        assert stats.data["prefill_queue_length"] == [1]
 
     def test_tpu_connector_stats_constants(self):
         assert METRIC_TYPE_HISTOGRAM == "histogram"
@@ -6323,7 +6186,10 @@ class TestTPUConnectorStats(unittest.TestCase):
 
             gauge_obj = metrics.dynamic_metrics["tpu_raiden_buffer_allocated_bytes"][1]
             host_gauge = gauge_obj.labels(
-                model_name="my_model", engine="0", buffer_type="host_dram"
+                model_name="my_model",
+                engine="0",
+                buffer_type="host_dram",
+                local_rank="",
             )
             assert host_gauge._value.get() == 4096.0
 
@@ -6336,7 +6202,7 @@ class TestTPUConnectorStats(unittest.TestCase):
             metrics.observe(mock_data_extra, engine_idx=0)
             assert push_counter._value.get() == 1124.0
 
-    def test_get_raiden_metric_definitions_with_none_labelnames(self):
+    def test_raiden_metric_definitions_with_none_labelnames(self):
         mock_telemetry = MagicMock()
         mock_desc1 = MagicMock()
         mock_desc1.name = "unlabeled_metric"
@@ -6370,17 +6236,23 @@ class TestTPUConnectorStats(unittest.TestCase):
             ),
             patch("vllm_torchtpu.distributed.utils.configure_raiden_telemetry"),
         ):
-            self.metrics.labelnames = None
-            self.metrics._labelnames = None
-
-            defs = self.metrics._get_raiden_metric_definitions(labelnames=None)
+            registry = CollectorRegistry()
+            defs = RaidenDynamicPromMetrics(
+                metric_types={
+                    Gauge: partial(Gauge, registry=registry),
+                    Counter: partial(Counter, registry=registry),
+                    Histogram: partial(Histogram, registry=registry),
+                },
+                labelnames=None,
+                per_engine_labelvalues={0: ["my_model", "0"]},
+            ).dynamic_metrics
             assert "tpu_raiden_unlabeled_metric" in defs
             assert "tpu_raiden_labeled_metric" in defs
             assert "tpu_raiden_hist_metric" in defs
             assert isinstance(defs["tpu_raiden_unlabeled_metric"][1], dict)
             assert 0 in defs["tpu_raiden_unlabeled_metric"][1]
             assert defs["tpu_raiden_unlabeled_metric"][2] == []
-            assert defs["tpu_raiden_labeled_metric"][2] == ["dim"]
+            assert defs["tpu_raiden_labeled_metric"][2] == ["dim", "local_rank"]
             assert defs["tpu_raiden_hist_metric"][2] == []
 
 
@@ -6522,7 +6394,6 @@ def test_glm_dcp_producer_publishes_whole_scheduler_blocks():
         kv_transfer_params=None,
     )
     with (
-        patch(f"{_MOD}._use_raiden_stage3_transport", return_value=True),
         patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS", "p:27000"),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_ENGINE_ID", "producer"),
@@ -6557,7 +6428,7 @@ def test_glm_dcp_producer_registers_its_pages_whole_to_its_dcp_rank(dst_dcp):
     worker._raiden_controller_address = "localhost:27000"
     worker._raiden_work_unit = SimpleNamespace(job_name="prefill", rank=3)
     meta = TPUConnectorMetadata()
-    meta.reqs_to_send["request"] = SimpleNamespace(
+    meta.reqs_to_send["request"] = SendMeta(
         uuid=123, local_block_ids=[40, 7, 19], num_tokens=9999, expiration_time=1e20
     )
 
@@ -6588,6 +6459,42 @@ def test_glm_dcp_producer_registers_its_pages_whole_to_its_dcp_rank(dst_dcp):
 # ---------------------------------------------------------------------------
 # DeepSeek-V4 worker plan and per-group span registration
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "pcp_size", "pp_size"), [(2, 1, 1), (1, 4, 1), (1, 1, 2)]
+)
+def test_dsv4_admission_rejects_striped_topology(
+    raiden_pd_env, tp_size, pcp_size, pp_size
+):
+    raiden_pd_env(TPU_RAIDEN_DSV4_ADMISSION="1", TPU_RAIDEN_TRANSFER_PARALLELISM="1")
+    cfg = _make_vllm_config(
+        tp_size=tp_size, dp_size=4, pcp_size=pcp_size, pp_size=pp_size
+    )
+
+    with pytest.raises(ValueError, match=r"DP attention only \(tp1/pcp1/pp1\)"):
+        raiden_dsv4_admission_topology(cfg, is_producer=True)
+
+
+@pytest.mark.parametrize("is_producer", [True, False])
+def test_dsv4_admission_rejects_non_unit_transfer_parallelism(
+    raiden_pd_env, is_producer
+):
+    raiden_pd_env(TPU_RAIDEN_DSV4_ADMISSION="1", TPU_RAIDEN_TRANSFER_PARALLELISM="8")
+    cfg = _make_vllm_config(is_producer=is_producer, tp_size=1, dp_size=4)
+
+    with pytest.raises(ValueError, match=r"TPU_RAIDEN_TRANSFER_PARALLELISM=1"):
+        raiden_dsv4_admission_topology(cfg, is_producer=is_producer)
+
+
+@pytest.mark.parametrize(
+    ("is_producer", "name"), [(True, "dp4_prefill"), (False, "dp4_decode")]
+)
+def test_dsv4_admission_accepts_dp_topology(raiden_pd_env, is_producer, name):
+    raiden_pd_env(TPU_RAIDEN_DSV4_ADMISSION="1", TPU_RAIDEN_TRANSFER_PARALLELISM="1")
+    cfg = _make_vllm_config(is_producer=is_producer, tp_size=1, dp_size=4)
+
+    assert raiden_dsv4_admission_topology(cfg, is_producer=is_producer) == name
 
 
 def _dsv4_worker_plan(worker):
@@ -6624,7 +6531,7 @@ def test_dsv4_pool_plan_binds_each_tag_to_its_groups_page_geometry():
         ("dsv4.state.hca.g6", 6, 256, 131072, 512),
     ]
     # Trim geometry lives on the groups instead, one entry per block table the
-    # scheduler sends. Only the SWA group has a window.
+    # scheduler sends. SWA and each compressor state role carry a window.
     assert [
         (group.cache_group_index, group.page_tokens, group.window_tokens)
         for group in worker._stage3_dsv4_transfer_groups
@@ -6633,9 +6540,9 @@ def test_dsv4_pool_plan_binds_each_tag_to_its_groups_page_geometry():
         (1, 1024, None),
         (2, 256, None),
         (3, 128, 128),
-        (4, 1024, None),
-        (5, 1024, None),
-        (6, 256, None),
+        (4, 1024, 1024),
+        (5, 1024, 1024),
+        (6, 256, 256),
     ]
 
 
@@ -6724,8 +6631,8 @@ def test_dsv4_producer_registers_one_span_set_per_cache_group():
     # 1024 tokens: one page for the 1024-token groups, four for HCA's
     # 256-token pages, eight for SWA's 128-token pages. The tables are
     # disjoint, which is the only thing keeping the aliased arrays apart.
-    # SWA's window is one page wide, so vLLM has already replaced its first
-    # seven entries with the null block.
+    # SWA and HCA state each have a one-page window, so vLLM has already
+    # replaced their leading entries with the null block.
     group_block_ids = [
         [10],
         [20],
@@ -6733,9 +6640,9 @@ def test_dsv4_producer_registers_one_span_set_per_cache_group():
         [0, 0, 0, 0, 0, 0, 0, 47],
         [50],
         [60],
-        [70, 71, 72, 73],
+        [0, 0, 0, 73],
     ]
-    swa_live_pages = [47]
+    live_override = {"dsv4.swa.g3": [47], "dsv4.state.hca.g6": [73]}
     meta = TPUConnectorMetadata()
     meta.reqs_to_send["dsv4-req"] = MagicMock(
         uuid=99,
@@ -6746,7 +6653,6 @@ def test_dsv4_producer_registers_one_span_set_per_cache_group():
     )
 
     with (
-        patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
         patch(f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True, create=True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_DSV4_ADMISSION", True, create=True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1, create=True),
@@ -6763,20 +6669,19 @@ def test_dsv4_producer_registers_one_span_set_per_cache_group():
     assert [(reg.tag, list(reg.block_ids)) for reg in call["pool_spans"]] == [
         (
             pool.tag,
-            swa_live_pages
-            if pool.tag == "dsv4.swa.g3"
-            else group_block_ids[pool.plan_position],
+            live_override.get(pool.tag, group_block_ids[pool.plan_position]),
         )
         for pool in plan
     ]
     assert all(reg.dst_space_version == 1 for reg in call["pool_spans"])
     # Each pool declares its whole request: full pages everywhere, because
-    # 1024 tokens divides every group's page size. SWA declares only the one
-    # page still inside its window.
+    # 1024 tokens divides every group's page size. SWA and HCA state declare
+    # only the one page still inside their windows.
     declared = {reg.tag: reg.declared_bytes for reg in call["pool_spans"]}
     assert declared["dsv4.csa.nope.g0"] == 131072
     assert declared["dsv4.hca.g2"] == 4 * 262144
     assert declared["dsv4.swa.g3"] == 131072
+    assert declared["dsv4.state.hca.g6"] == 131072
 
 
 def test_dsv4_producer_trims_the_block_list_it_registers():
@@ -6812,17 +6717,18 @@ def test_dsv4_producer_trims_the_block_list_it_registers():
     worker._raiden_controller_address = "prefill-controller.test:27000"
     worker._raiden_work_unit = unit
 
-    # 2048 tokens. Both windowed groups have already had their out-of-window
-    # entries replaced with the null block: one of group 0's two pages, and
-    # fifteen of group 3's sixteen.
+    # 2048 tokens. Every windowed group has already had its out-of-window
+    # entries replaced with the null block: one of each 1024-token windowed
+    # group's two pages, seven of HCA state's eight, and fifteen of SWA's
+    # sixteen.
     group_block_ids = [
         [0, 11],
         [20, 21],
         list(range(30, 38)),
         [0] * 15 + [47],
-        [50, 51],
-        [60, 61],
-        list(range(70, 78)),
+        [0, 51],
+        [0, 61],
+        [0] * 7 + [77],
     ]
     meta = TPUConnectorMetadata()
     meta.reqs_to_send["dsv4-req"] = MagicMock(
@@ -6834,7 +6740,6 @@ def test_dsv4_producer_trims_the_block_list_it_registers():
     )
 
     with (
-        patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
         patch(f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True, create=True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_DSV4_ADMISSION", True, create=True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1, create=True),
@@ -6950,9 +6855,8 @@ class TestPipelineParallelProducer:
 
     def test_scheduler_expects_one_report_per_stage(self):
         cfg = _make_vllm_config(is_producer=True, pp_size=8)
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            scheduler = TPURaidenConnectorScheduler(cfg)
-            assert scheduler.get_finished_count() == 8
+        scheduler = TPURaidenConnectorScheduler(cfg)
+        assert scheduler.get_finished_count() == 8
 
 
 class TestPipelineParallelConsumer:
@@ -6986,10 +6890,7 @@ class TestPipelineParallelConsumer:
     def test_each_stage_is_its_own_endpoint_and_unit(self):
         worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=False, pp_size=8)
         group = SimpleNamespace(rank_in_group=5)
-        with (
-            patch.object(worker, "_raiden_stage3_enabled", return_value=True),
-            patch("vllm.distributed.parallel_state.get_pp_group", return_value=group),
-        ):
+        with patch("vllm.distributed.parallel_state.get_pp_group", return_value=group):
             assert worker._raiden_endpoint_identity() == (5, 5)
             fields = worker._raiden_work_unit_fields(5)
         assert fields["job_replica_id"].endswith("-rank5")
@@ -6997,9 +6898,8 @@ class TestPipelineParallelConsumer:
 
     def test_non_pipelined_consumer_is_one_endpoint_per_engine(self):
         worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=False, pp_size=1)
-        with patch.object(worker, "_raiden_stage3_enabled", return_value=True):
-            assert worker._raiden_endpoint_identity() == (0, worker.dp_rank)
-            fields = worker._raiden_work_unit_fields(0)
+        assert worker._raiden_endpoint_identity() == (0, worker.dp_rank)
+        fields = worker._raiden_work_unit_fields(0)
         assert "-rank" not in fields["job_replica_id"]
 
     def test_stage_count_mismatch_is_rejected(self):
@@ -7018,9 +6918,8 @@ class TestPipelineParallelConsumer:
 
     def test_scheduler_expects_one_report_per_decode_stage(self):
         cfg = _make_vllm_config(is_producer=False, pp_size=8)
-        with patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True):
-            scheduler = TPURaidenConnectorScheduler(cfg)
-            assert scheduler.get_finished_count() == 8
+        scheduler = TPURaidenConnectorScheduler(cfg)
+        assert scheduler.get_finished_count() == 8
 
 
 class _FakeReshardStoreModule:
@@ -7127,7 +7026,6 @@ def test_store_mode_peer_rank_waits_past_30s_for_dispatch_controller_ready():
         return MagicMock()
 
     with (
-        patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_RESHARD_IMPL", "store", create=True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_ADVERTISE_HOST", "10.0.0.1", create=True),
@@ -7142,7 +7040,7 @@ def test_store_mode_peer_rank_waits_past_30s_for_dispatch_controller_ready():
         ),
         patch("socket.create_connection", side_effect=fake_create_connection),
     ):
-        result = worker._construct_raiden_transfer_engine([storage], num_slots=1)
+        result = worker._construct_raiden_transfer_engine([storage])
 
     assert result is engine
     assert len(dialed_addresses) == 4
@@ -7165,7 +7063,6 @@ def test_store_mode_peer_rank_waits_past_30s_for_dispatch_controller_ready():
     now[0] = 1_700_000_000.0
     ready_at = now[0] + 305.0
     with (
-        patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_RESHARD_IMPL", "store", create=True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_ADVERTISE_HOST", "10.0.0.1", create=True),
@@ -7184,7 +7081,7 @@ def test_store_mode_peer_rank_waits_past_30s_for_dispatch_controller_ready():
             match="Timed out waiting for address 10.0.0.1:27100 to be ready",
         ),
     ):
-        worker._construct_raiden_transfer_engine([storage], num_slots=1)
+        worker._construct_raiden_transfer_engine([storage])
 
 
 # ---------------------------------------------------------------------------
@@ -7214,13 +7111,15 @@ def _block_major_admission_worker():
         bm_pool_layout=_BM_LAYOUT,
     )
     worker.named_kv_caches = named
-    worker._raiden_stage3_enabled = lambda: False
     return worker, runner
 
 
 def test_block_major_layout_reaches_the_qwen35_manifest(monkeypatch):
     from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 
+    monkeypatch.setattr(
+        tpu_envs, "TPU_RAIDEN_CONTROLLER_ADDRESS", "controller.test:27000"
+    )
     worker, runner = _block_major_admission_worker()
     seen = {}
 
@@ -7237,7 +7136,38 @@ def test_block_major_layout_reaches_the_qwen35_manifest(monkeypatch):
     assert seen["raw_tensors"] == tuple(runner.kv_cache_raw_tensors)
 
 
-def test_kimi_manifest_rejects_the_block_major_pool():
+def test_hybrid_admission_numbers_mamba_groups_under_the_wrapper(monkeypatch):
+    monkeypatch.setattr(
+        tpu_envs, "TPU_RAIDEN_CONTROLLER_ADDRESS", "controller.test:27000"
+    )
+    worker, runner = _block_major_admission_worker()
+    bare = runner.kv_cache_config.kv_cache_groups
+    runner.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=tuple(
+            uniform_type_group(group.layer_names, group.kv_cache_spec) for group in bare
+        )
+    )
+    seen = {}
+
+    def fake_build(**kwargs):
+        seen.update(kwargs)
+        raise _ManifestBuilt
+
+    monkeypatch.setattr(rpm, "build_qwen35_pool_manifest", fake_build)
+    with pytest.raises(_ManifestBuilt):
+        worker._admit_raiden_hybrid_kv_cache(runner)
+
+    assert seen["mamba_group_ordinal_by_layer"] == {
+        name: ordinal
+        for ordinal, group in enumerate(bare[1:])
+        for name in group.layer_names
+    }
+
+
+def test_kimi_manifest_rejects_the_block_major_pool(monkeypatch):
+    monkeypatch.setattr(
+        tpu_envs, "TPU_RAIDEN_CONTROLLER_ADDRESS", "controller.test:27000"
+    )
     worker, runner = _block_major_admission_worker()
     worker._stage3_kimi = True
     worker._raiden_hybrid_admission_topology = lambda: "tp1_prefill"
@@ -7245,7 +7175,10 @@ def test_kimi_manifest_rejects_the_block_major_pool():
         worker._admit_raiden_hybrid_kv_cache(runner)
 
 
-def test_seq_on_lane_manifest_rejects_the_block_major_pool():
+def test_seq_on_lane_manifest_rejects_the_block_major_pool(monkeypatch):
+    monkeypatch.setattr(
+        tpu_envs, "TPU_RAIDEN_CONTROLLER_ADDRESS", "controller.test:27000"
+    )
     worker, runner = _block_major_admission_worker()
     with (
         patch(f"{_MOD}._raiden_seq_on_lane_layout", return_value=True),
@@ -7268,8 +7201,96 @@ def test_stage3_layout_measures_the_block_major_pool():
     ):
         result = worker._measure_stage3_layout(manifest)
 
-    measure.assert_called_once_with(manifest, block_major=True)
+    measure.assert_called_once_with(manifest, block_major=True, rope_in_graph=False)
     assert result == ("fingerprint", payload, 256)
+
+
+@pytest.mark.parametrize("in_graph", [True, False])
+@pytest.mark.parametrize("family", ["fa", "dsv4", "glm", "kimi", "sol"])
+def test_stage3_layout_forwards_rope_in_graph(family, in_graph):
+    worker, runner = _block_major_admission_worker()
+    worker.runner = runner
+    worker.vllm_config.additional_config = {"tpu_rope_in_graph": in_graph}
+    manifest = object()
+    sol_mod = "vllm_torchtpu.distributed.kv_transfer.raiden.seq_on_lane"
+    payload = {"rope_in_graph": in_graph}
+
+    if family == "dsv4":
+        with (
+            patch(f"{_MOD}._use_raiden_dsv4_admission", return_value=True),
+            patch(
+                f"{_FINGERPRINT}.measured_dsv4_layout_fingerprint",
+                return_value=("fp", payload),
+            ) as measure,
+        ):
+            result = worker._measure_stage3_layout(manifest)
+        measure.assert_called_once_with(manifest, rope_in_graph=in_graph)
+        expected_tokens = int(worker.vllm_config.cache_config.block_size)
+    elif family == "kimi":
+        worker._stage3_kimi = True
+        worker.vllm_config.model_config.hf_text_config.linear_attn_config = {
+            "num_heads": 8
+        }
+        with (
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 4),
+            patch(
+                f"{_FINGERPRINT}.measured_kimi_k3_layout_fingerprint",
+                return_value=("fp", payload),
+            ) as measure,
+        ):
+            result = worker._measure_stage3_layout(manifest)
+        expected_tokens = int(worker.vllm_config.cache_config.block_size)
+        measure.assert_called_once_with(
+            manifest,
+            page_tokens=expected_tokens,
+            state_fragment_heads=2,
+            state_fragments=4,
+            rope_in_graph=in_graph,
+        )
+    elif family == "glm":
+        with (
+            patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+            patch(f"{_MOD}._use_per_layer_pool_tags", return_value=False),
+            patch(
+                f"{_FINGERPRINT}.measured_glm_layout_fingerprint",
+                return_value=("fp", payload),
+            ) as measure,
+        ):
+            result = worker._measure_stage3_layout(manifest)
+        expected_tokens = int(worker.vllm_config.cache_config.block_size)
+        measure.assert_called_once_with(
+            manifest,
+            page_tokens=expected_tokens,
+            rope_in_graph=in_graph,
+            hash_indexer=True,
+        )
+    elif family == "sol":
+        with (
+            patch(f"{_MOD}._raiden_seq_on_lane_layout", return_value=True),
+            patch(
+                f"{sol_mod}.measured_sol_layout_fingerprint",
+                return_value=("fp", payload),
+            ) as measure,
+            patch(f"{sol_mod}.sol_fa_page_tokens", return_value=128),
+        ):
+            result = worker._measure_stage3_layout(manifest)
+        measure.assert_called_once_with(manifest, rope_in_graph=in_graph)
+        expected_tokens = 128
+    else:
+        with (
+            patch(
+                f"{_FINGERPRINT}.measured_fa_layout_fingerprint",
+                return_value=("fp", payload),
+            ) as measure,
+            patch(f"{_FINGERPRINT}.fa_page_tokens", return_value=256),
+        ):
+            result = worker._measure_stage3_layout(manifest)
+        measure.assert_called_once_with(
+            manifest, block_major=True, rope_in_graph=in_graph
+        )
+        expected_tokens = 256
+
+    assert result == ("fp", payload, expected_tokens)
 
 
 class TestGlmPipelineParallelProducer:
@@ -7300,7 +7321,6 @@ class TestGlmPipelineParallelProducer:
         return (
             patch(f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_GLM_ADMISSION", True),
-            patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden"),
             patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8),
             patch(
                 f"{_MOD}.tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER",
@@ -7310,7 +7330,7 @@ class TestGlmPipelineParallelProducer:
         )
 
     def test_stage_without_indexer_measures_its_own_tags(self):
-        with self._glm_env()[4]:
+        with self._glm_env()[3]:
             geometry = TPURaidenConnectorWorker._measure_glm_tag_geometry(
                 self._stage_manifest({1})
             )
@@ -7326,7 +7346,7 @@ class TestGlmPipelineParallelProducer:
                 "dsa.idx.l0",
             ]
         with (
-            self._glm_env(per_layer_tags=False)[4],
+            self._glm_env(per_layer_tags=False)[3],
             pytest.raises(RuntimeError, match="missing tag 'dsa.idx'"),
         ):
             TPURaidenConnectorWorker._measure_glm_tag_geometry(
@@ -7337,7 +7357,7 @@ class TestGlmPipelineParallelProducer:
         cfg = _make_vllm_config(is_producer=True, pp_size=8, tp_size=1)
         worker = _make_raiden_worker(tp_rank=0, tp_size=1, pp_size=8)
         env = self._glm_env()
-        with env[0], env[1], env[2], env[3], env[4]:
+        with env[0], env[1], env[2], env[3]:
             scheduler = TPURaidenConnectorScheduler(cfg)
             assert scheduler.get_finished_count() == 8
             worker._validate_stage3_transfer_parallelism(8)
@@ -7347,7 +7367,7 @@ class TestGlmPipelineParallelProducer:
     def test_stage_registers_every_page_of_its_layers(self):
         worker = _make_raiden_worker(tp_rank=0, tp_size=1, pp_size=8, block_size=1024)
         env = self._glm_env()
-        with env[4]:
+        with env[3]:
             worker._stage3_row_geometry = worker._measure_glm_tag_geometry(
                 self._stage_manifest({1})
             )
@@ -7356,7 +7376,7 @@ class TestGlmPipelineParallelProducer:
         worker._raiden_controller_address = "prefill.test:27000"
         worker._raiden_work_unit = SimpleNamespace(rank=5)
         metadata = TPUConnectorMetadata()
-        metadata.reqs_to_send["req"] = SimpleNamespace(
+        metadata.reqs_to_send["req"] = SendMeta(
             uuid=7,
             local_block_ids=[10, 11, 12],
             num_tokens=2500,
@@ -7368,7 +7388,6 @@ class TestGlmPipelineParallelProducer:
             env[1],
             env[2],
             env[3],
-            env[4],
             patch("vllm.distributed.parallel_state.get_pp_group", return_value=group),
         ):
             worker.process_send_load(metadata)
@@ -7392,7 +7411,6 @@ def _stage3_producer_env(*uuids: int):
     """Raiden Stage-3 transport with transfer parallelism 8, minting the
     given uuids in order (a further get_uuid call raises StopIteration)."""
     with (
-        patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
         patch(
             f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
             _STAGE3_CONTROLLER,
@@ -7408,7 +7426,6 @@ def _stage3_producer_env(*uuids: int):
 @contextlib.contextmanager
 def _stage3_worker_env():
     with (
-        patch(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden", create=True),
         patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True),
     ):
         yield
@@ -7437,7 +7454,7 @@ def _scheduler_output(
 
     new_reqs: (req_id, per-group block ids, num_computed_tokens) triples.
     cached_reqs: (req_id, per-group new block ids or None,
-    num_computed_tokens, resumed) tuples.
+    num_computed_tokens) triples.
     """
     return SimpleNamespace(
         scheduled_new_reqs=[
@@ -7448,7 +7465,6 @@ def _scheduler_output(
         ],
         scheduled_cached_reqs=SimpleNamespace(
             req_ids=[entry[0] for entry in cached_reqs],
-            resumed_req_ids={entry[0] for entry in cached_reqs if entry[3]},
             new_block_ids=[entry[1] for entry in cached_reqs],
             num_computed_tokens=[entry[2] for entry in cached_reqs],
         ),
@@ -7525,7 +7541,7 @@ class TestPipelineParallelRegisterAhead:
             )
             second = producer.build_connector_meta(
                 _scheduler_output(
-                    cached_reqs=[("chunked", ([101],), 16, False)],
+                    cached_reqs=[("chunked", ([101],), 16)],
                     num_scheduled_tokens={"chunked": 16},
                 )
             )
@@ -7566,8 +7582,9 @@ class TestPipelineParallelRegisterAhead:
             )
             assert producer._stage3_finished_sends == {}
             resumed = producer.build_connector_meta(
+                # vLLM >= 0.34 re-sends a resumed request as a new one.
                 _scheduler_output(
-                    cached_reqs=[("preempted", ([200, 201],), 0, True)],
+                    new_reqs=[("preempted", ([200, 201],), 0)],
                     num_scheduled_tokens={"preempted": self.PROMPT},
                 )
             )
@@ -7816,8 +7833,10 @@ class TestPipelineParallelRegisterAheadWorker:
         meta.reqs_to_send["early"] = _stage3_send(
             1234, expiration_time=time.time() - 1.0
         )
-        # The store has no row yet (a lagging stage would see UNKNOWN too).
-        facade.request_block_statuses[("early", 1234)] = 1
+        # Consumer cancelled while this stage is still finish_pending.
+        facade.request_block_statuses[("early", 1234)] = (
+            _STAGE3_REGISTRY_STATUS_CANCELLED
+        )
         with (
             _stage3_worker_env(),
             patch(f"{_MOD}.dist_utils.get_stage3_status_probe_s", return_value=1e-9),
@@ -7827,7 +7846,7 @@ class TestPipelineParallelRegisterAheadWorker:
             pending = worker._stage3_registered_sends["early"]
             assert pending.finish_pending
             assert pending.expiration_time == float("inf")
-            # Pending: the UNKNOWN row is not probed and nothing expires.
+            # Pending: the CANCELLED row is not probed and nothing expires.
             assert worker.get_finished() == (set(), set())
             assert worker.get_finished() == (set(), set())
             assert facade.cancel_request_blocks_calls == []
@@ -7949,7 +7968,7 @@ class TestContextParallelRegisterAhead:
             )
             second = producer.build_connector_meta(
                 _scheduler_output(
-                    cached_reqs=[("chunked", ([101],), 32_768, False)],
+                    cached_reqs=[("chunked", ([101],), 32_768)],
                     num_scheduled_tokens={"chunked": self.PROMPT - 32_768},
                 )
             )
@@ -8115,8 +8134,10 @@ class TestContextParallelRegisterAheadWorker:
         meta.reqs_to_send["early"] = self._send(
             1234, registered_ahead=True, expiration_time=time.time() - 1.0
         )
-        # The store has no row yet (a lagging rank would see UNKNOWN too).
-        facade.request_block_statuses[("early", 1234)] = 1
+        # Consumer cancelled while this rank is still finish_pending.
+        facade.request_block_statuses[("early", 1234)] = (
+            _STAGE3_REGISTRY_STATUS_CANCELLED
+        )
         with (
             _stage3_worker_env(),
             patch(f"{_MOD}.dist_utils.get_stage3_status_probe_s", return_value=1e-9),
@@ -8182,7 +8203,6 @@ class TestSpecSourceFenceRegisterAhead:
     batch) is skipped for it; a finish-time send still fences."""
 
     def _worker(self, monkeypatch):
-        monkeypatch.setattr(f"{_MOD}.tpu_envs.TPU_KV_RESHARD_TRANSPORT", "raiden")
         monkeypatch.setattr(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1)
         worker = _make_raiden_worker(tp_rank=0, tp_size=1)
         worker.vllm_config.speculative_config = SimpleNamespace(method="mtp")
@@ -8229,3 +8249,1694 @@ class TestSpecSourceFenceRegisterAhead:
         assert fences == [(2, True)]
         worker.process_send_load(self._meta(c=False))
         assert fences == [(2, True), (2, True)]
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_pd_native_load_failure_retains_identity_across_cleanup(policy, monkeypatch):
+    monkeypatch.setattr(f"{_MOD}.dist_utils.get_raiden_inline_load", lambda: False)
+    worker = _make_raiden_worker(is_producer=False, load_failure_policy=policy)
+    engine = _FakeRaidenEngine()
+    engine.poll_results = [([], [], ["source"])]
+    worker._raiden_transfer_engine = engine
+    worker._stage3_source_req_ids = {"destination": "source"}
+    worker._stage3_destination_req_ids = {"source": "destination"}
+    worker._stage3_submitted_loads = {"destination": 123}
+    worker._stage3_controller_accepted = {"destination"}
+    worker._load_block_ids = {"destination": [41]}
+    results = worker.get_transfer_results(set())
+    assert results.finished_sending == set()
+    assert results.finished_recving == {"destination"}
+    assert results.failed_recving == {"destination"}
+    assert worker.get_block_ids_with_load_errors() == set()
+    assert worker.get_transfer_results({"destination"}).failed_recving == set()
+    assert "destination" not in worker._failed_recving
+
+
+class _DmaDrainEngine(_FakeRaidenEngine):
+    def __init__(self):
+        super().__init__()
+        self.poll_results = []
+        self.cancel_calls = []
+        self.settled = False
+
+    def cancel(self, uuid):
+        self.cancel_calls.append(int(uuid))
+        self.calls.append(("cancel", int(uuid)))
+        return self.settled
+
+
+class TestStage3DmaDrainSafety:
+    """Regression suite for Stage-3 Decode H2D and Prefill D2H DMA-drain gates."""
+
+    @staticmethod
+    def _seeded_decode_worker(
+        *,
+        dst_req_id="dst-req",
+        src_req_id="src-req",
+        uuid=601,
+        blocks=None,
+        tp_rank=0,
+        tp_size=1,
+    ):
+        worker = _make_raiden_worker(
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            is_producer=False,
+            dp_size=4,
+            pcp_size=1,
+        )
+        engine = _DmaDrainEngine()
+        worker._raiden_transfer_engine = engine
+        worker._bind_stage3_request_ids(dst_req_id, src_req_id)
+        worker._stage3_submitted_loads[dst_req_id] = uuid
+        worker._stage3_submitted_load_tokens[dst_req_id] = 1024
+        worker._stage3_load_start_times[dst_req_id] = 10.0
+        worker._load_block_ids[dst_req_id] = list([0, 2] if blocks is None else blocks)
+        return worker, engine
+
+    @staticmethod
+    def _seeded_prefill_worker(
+        *,
+        req_id="send-req",
+        uuid=701,
+        expiration_time=1e20,
+        send_completion=True,
+    ):
+        worker = _make_raiden_worker(
+            tp_rank=0,
+            tp_size=1,
+            is_producer=True,
+            dp_size=1,
+            pcp_size=1,
+            block_size=1024,
+            send_completion=send_completion,
+        )
+        engine = _DmaDrainEngine()
+        facade = _FakeRaidenControllerFacade()
+        worker._raiden_transfer_engine = engine
+        worker._raiden_controller_facade = facade
+        worker._raiden_controller_address = "prefill-controller.test:27000"
+        worker._raiden_work_unit = SimpleNamespace(
+            job_name="prefill",
+            job_replica_id="rank0",
+            data_name="kv.fa",
+            data_replica_idx=0,
+        )
+        worker._local_raiden_transfer_rank = MagicMock(return_value=0)
+        worker._stage3_registered_sends[req_id] = _Stage3RegisteredSend(
+            uuid=uuid,
+            local_block_ids=(0,),
+            num_tokens=1024,
+            expiration_time=expiration_time,
+            finish_pending=False,
+        )
+        return worker, engine, facade
+
+    @pytest.mark.parametrize("uncertain", [False, True])
+    def test_decode_late_done_recving_after_timeout_waits_for_dma(
+        self, monkeypatch, uncertain
+    ):
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+        worker, engine = self._seeded_decode_worker(
+            dst_req_id="dst-timeout-late-done",
+            src_req_id="src-timeout-late-done",
+            uuid=601,
+            blocks=[0, 2],
+        )
+        now = [100.0]
+        monkeypatch.setattr(f"{_MOD}.time.perf_counter", lambda: now[0])
+        monkeypatch.setattr(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", lambda: 10)
+        worker._track_stage3_receive("dst-timeout-late-done", uncertain=uncertain)
+        now[0] += 10
+
+        # Poll 1: Python wait timeout expires while H2D is still in flight.
+        assert worker.get_finished() == (set(), set())
+        assert engine.cancel_calls == [601]
+        assert worker._stage3_draining_cancelled_loads == {"dst-timeout-late-done": 601}
+        assert worker._load_block_ids["dst-timeout-late-done"] == [0, 2]
+        assert worker.get_block_ids_with_load_errors() == set()
+
+        # Poll 2: Even if C++ emits done_recving while DMA is not yet settled,
+        # the connector withholds completion and preserves the failure outcome.
+        engine.poll_results.append(([], ["src-timeout-late-done"], []))
+        assert worker.get_finished() == (set(), set())
+        assert engine.cancel_calls == [601, 601]
+        assert worker.get_block_ids_with_load_errors() == set()
+
+        # Poll 3: Once H2D settles, the expired load surfaces as failed->done
+        # once and records failed blocks for recompute.
+        engine.settled = True
+        assert worker.get_finished() == (set(), {"dst-timeout-late-done"})
+        assert engine.cancel_calls == [601, 601, 601]
+        assert worker.get_block_ids_with_load_errors() == {0, 2}
+        assert worker._stage3_draining_cancelled_loads == {}
+
+        # Poll 4: Replayed native records do not duplicate completion/errors.
+        engine.poll_results.append(([], [], ["src-timeout-late-done"]))
+        assert worker.get_finished() == (set(), set())
+        assert worker.get_block_ids_with_load_errors() == set()
+        assert worker.get_finished({"dst-timeout-late-done"}) == (set(), set())
+        assert worker._load_block_ids == {}
+
+    def test_decode_deferred_failure_not_overwritten_and_native_fail_drains(
+        self, monkeypatch
+    ):
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+
+        # Case 1: Late done_recving while inflight must not overwrite a
+        # deferred native failure.
+        worker1, engine1 = self._seeded_decode_worker(
+            dst_req_id="dst-def-fail",
+            src_req_id="src-def-fail",
+            uuid=640,
+            blocks=[1, 2],
+        )
+        worker1._stage3_inflight_submits.add("dst-def-fail")
+        engine1.poll_results.append(([], [], ["src-def-fail"]))
+        assert worker1.get_finished() == (set(), set())
+        assert worker1._stage3_deferred_native_failures == {"dst-def-fail": True}
+
+        engine1.poll_results.append(([], ["src-def-fail"], []))
+        assert worker1.get_finished() == (set(), set())
+        assert worker1._stage3_deferred_native_failures == {"dst-def-fail": True}
+
+        worker1._stage3_inflight_submits.discard("dst-def-fail")
+        worker1._stage3_controller_accepted.add("dst-def-fail")
+        engine1.settled = True
+        assert worker1.get_finished() == (set(), {"dst-def-fail"})
+        assert worker1.get_block_ids_with_load_errors() == {1, 2}
+        assert engine1.cancel_calls == [640]
+
+        # Case 2: Native failed_recving calls cancel(root_uuid) and holds
+        # destination blocks in _stage3_draining_cancelled_loads until
+        # cancel(root_uuid) returns True.
+        worker2, engine2 = self._seeded_decode_worker(
+            dst_req_id="dst-native-fail-drain",
+            src_req_id="src-native-fail-drain",
+            uuid=641,
+            blocks=[3, 4],
+        )
+        worker2._stage3_controller_accepted.add("dst-native-fail-drain")
+        engine2.poll_results.append(([], [], ["src-native-fail-drain"]))
+        assert worker2.get_finished() == (set(), set())
+        assert engine2.cancel_calls == [641]
+        assert worker2._stage3_draining_cancelled_loads == {
+            "dst-native-fail-drain": 641
+        }
+        assert worker2.get_block_ids_with_load_errors() == set()
+
+        engine2.settled = True
+        assert worker2.get_finished() == (set(), {"dst-native-fail-drain"})
+        assert engine2.cancel_calls == [641, 641]
+        assert worker2.get_block_ids_with_load_errors() == {3, 4}
+        assert worker2._stage3_draining_cancelled_loads == {}
+
+        # Case 3: Same-poll done_recving + failed_recving suppresses
+        # done_recving and avoids logging raiden_stage3_receiver_complete.
+        worker3, engine3 = self._seeded_decode_worker(
+            dst_req_id="dst-same-poll-both",
+            src_req_id="src-same-poll-both",
+            uuid=642,
+            blocks=[5],
+        )
+        worker3._stage3_controller_accepted.add("dst-same-poll-both")
+        engine3.settled = True
+        engine3.poll_results.append(
+            ([], ["src-same-poll-both"], ["src-same-poll-both"])
+        )
+        with patch(f"{_MOD}.logger.info") as info_log:
+            assert worker3.get_finished() == (set(), {"dst-same-poll-both"})
+        assert not any(
+            "raiden_stage3_receiver_complete" in str(call.args)
+            for call in info_log.call_args_list
+        )
+        assert worker3.get_block_ids_with_load_errors() == {5}
+        assert engine3.cancel_calls == [642]
+
+    def test_decode_draining_receive_and_immediate_settle(self, monkeypatch):
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+        worker, engine = self._seeded_decode_worker(
+            dst_req_id="dst-drain-settle",
+            src_req_id="src-drain-settle",
+            uuid=602,
+            blocks=[4, 5],
+        )
+        worker._stage3_controller_accepted.add("dst-drain-settle")
+        worker._stage3_receive_waits["dst-drain-settle"] = _Stage3ReceiveWait(
+            0.0, uncertain=True
+        )
+
+        assert worker.get_finished() == (set(), set())
+        assert worker.get_finished() == (set(), set())
+        assert engine.cancel_calls == [602, 602]
+        assert worker._load_block_ids["dst-drain-settle"] == [4, 5]
+
+        engine.settled = True
+        engine.poll_results.append(([], [], ["src-drain-settle"]))
+        assert worker.get_finished() == (set(), {"dst-drain-settle"})
+        assert engine.cancel_calls == [602, 602, 602]
+        assert worker.get_block_ids_with_load_errors() == {4, 5}
+        assert worker.get_finished() == (set(), set())
+
+        # Also exercise immediate settlement when cancel returns True.
+        worker2, engine2 = self._seeded_decode_worker(
+            dst_req_id="dst-settled", src_req_id="src-settled", uuid=603, blocks=[7]
+        )
+        engine2.settled = True
+        worker2._stage3_controller_accepted.add("dst-settled")
+        worker2._stage3_receive_waits["dst-settled"] = _Stage3ReceiveWait(
+            0.0, uncertain=True
+        )
+        with patch(f"{_MOD}.logger.error") as err_log:
+            assert worker2.get_finished() == (set(), {"dst-settled"})
+        messages = [call.args[0] % call.args[1:] for call in err_log.call_args_list]
+        assert any(
+            "Stage-3 receiver native transfer failed "
+            "req_id=src-settled destination_req_id=dst-settled uuid=603" in msg
+            for msg in messages
+        )
+        assert not any("Stage-3 consumer load timed out" in msg for msg in messages)
+        assert engine2.cancel_calls == [603]
+        assert worker2.get_block_ids_with_load_errors() == {7}
+
+    def test_decode_scheduler_abort_holds_blocks_until_h2d_settled(self, monkeypatch):
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+        worker, engine = self._seeded_decode_worker(
+            dst_req_id="dst-abort", src_req_id="src-abort", uuid=604, blocks=[9, 10]
+        )
+        worker._stage3_controller_accepted.add("dst-abort")
+
+        # Abort while H2D is unsettled: blocks remain pinned and unreported.
+        assert worker.get_finished({"dst-abort"}) == (set(), set())
+        assert engine.cancel_calls == [604]
+        assert worker._load_block_ids == {"dst-abort": [9, 10]}
+        assert worker._stage3_draining_cancelled_loads == {"dst-abort": 604}
+
+        # Repeat finished_req_ids while still draining keeps blocks pinned.
+        assert worker.get_finished({"dst-abort"}) == (set(), set())
+        assert engine.cancel_calls == [604, 604]
+        assert worker._load_block_ids == {"dst-abort": [9, 10]}
+
+        # Once DMA settles, delayed block free completes and cleans up state.
+        engine.settled = True
+        assert worker.get_finished() == (set(), {"dst-abort"})
+        assert engine.cancel_calls == [604, 604, 604]
+        assert worker.get_block_ids_with_load_errors() == {9, 10}
+        assert worker._load_block_ids == {}
+        assert worker._stage3_draining_cancelled_loads == {}
+        assert worker.get_finished() == (set(), set())
+
+        # Immediate-settled abort completes in one step.
+        worker_now, engine_now = self._seeded_decode_worker(
+            dst_req_id="dst-abort-now",
+            src_req_id="src-abort-now",
+            uuid=605,
+            blocks=[11],
+        )
+        engine_now.settled = True
+        worker_now._stage3_controller_accepted.add("dst-abort-now")
+        assert worker_now.get_finished({"dst-abort-now"}) == (
+            set(),
+            {"dst-abort-now"},
+        )
+        assert engine_now.cancel_calls == [605]
+        assert worker_now.get_block_ids_with_load_errors() == {11}
+        assert worker_now._load_block_ids == {}
+
+    def test_decode_inflight_abort_recancels_after_submit_resolves(self, monkeypatch):
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+
+        class _PostSubmitArmEngine(_DmaDrainEngine):
+            def __init__(self):
+                super().__init__()
+                self.armed = False
+                self.draining_polls_left = 0
+
+            def arm_post_prearm_cancel(self, draining_polls=1):
+                self.armed = True
+                self.draining_polls_left = draining_polls
+
+            def cancel(self, uuid):
+                self.cancel_calls.append(int(uuid))
+                self.calls.append(("cancel", int(uuid)))
+                if self.armed:
+                    self.armed = False
+                if self.draining_polls_left > 0:
+                    self.draining_polls_left -= 1
+                    return False
+                return True
+
+        # Case 1 (TP=1): abort while start_transfer is in flight, then RPC arms
+        # the receiver and succeeds; post-RPC poll must re-issue cancel and
+        # hold blocks until the cancelled session finishes draining.
+        worker1, _ = self._seeded_decode_worker(
+            dst_req_id="dst-recancel-tp1",
+            src_req_id="src-recancel-tp1",
+            uuid=608,
+            blocks=[16, 17],
+        )
+        eng1 = _PostSubmitArmEngine()
+        worker1._raiden_transfer_engine = eng1
+        worker1._stage3_inflight_submits.add("dst-recancel-tp1")
+
+        assert worker1.get_finished({"dst-recancel-tp1"}) == (set(), set())
+        assert eng1.cancel_calls == [608]
+
+        eng1.arm_post_prearm_cancel(draining_polls=1)
+        pending1 = SimpleNamespace(
+            destination_req_id="dst-recancel-tp1",
+            source_req_id="src-recancel-tp1",
+            uuid=608,
+            num_tokens=1024,
+            local_blocks=[16, 17],
+            defer_deadline=None,
+            req_meta=SimpleNamespace(src_controller_address="src:27000"),
+            wait_logged=False,
+            first_attempt_s=1.0,
+        )
+        task1 = SimpleNamespace(
+            pending=pending1, skip_tokens=0, fa_skip_bytes=0, source_units=1
+        )
+        worker1._stage3_submit_outcomes.append(
+            _Stage3SubmitOutcome(
+                task=task1, error=None, submit_ms=1.0, attempted_at=1.0
+            )
+        )
+
+        # Post-RPC poll re-cancels (clearing armed), sees 1 draining poll left.
+        assert worker1.get_finished() == (set(), set())
+        assert eng1.cancel_calls == [608, 608]
+        assert not eng1.armed
+        assert worker1._load_block_ids == {"dst-recancel-tp1": [16, 17]}
+
+        # Next poll observes settled DMA and releases the aborted load cleanly.
+        assert worker1.get_finished() == (set(), {"dst-recancel-tp1"})
+        assert eng1.cancel_calls == [608, 608, 608]
+        assert worker1.get_block_ids_with_load_errors() == {16, 17}
+        assert worker1._load_block_ids == {}
+
+        # Case 2 (TP=2 sharded consumer): both leader and follower must re-cancel
+        # once TP submit sync releases them after the leader RPC arms both ranks.
+        leader, _ = self._seeded_decode_worker(
+            dst_req_id="dst-recancel-tp2",
+            src_req_id="src-recancel-tp2",
+            uuid=609,
+            blocks=[18],
+            tp_rank=0,
+            tp_size=2,
+        )
+        follower, _ = self._seeded_decode_worker(
+            dst_req_id="dst-recancel-tp2",
+            src_req_id="src-recancel-tp2",
+            uuid=609,
+            blocks=[19],
+            tp_rank=1,
+            tp_size=2,
+        )
+        leader_eng = _PostSubmitArmEngine()
+        follower_eng = _PostSubmitArmEngine()
+        leader._raiden_transfer_engine = leader_eng
+        follower._raiden_transfer_engine = follower_eng
+        for rank_worker in (leader, follower):
+            rank_worker._stage3_inflight_submits.add("dst-recancel-tp2")
+            rank_worker._stage3_tp_submits.add("dst-recancel-tp2")
+
+        bcast_box: dict[str, Any] = {"states": {}}
+
+        def _leader_bcast(obj, src=0):
+            assert src == 0
+            bcast_box["states"] = dict(obj)
+            return bcast_box["states"]
+
+        def _follower_bcast(_obj, src=0):
+            assert src == 0
+            return dict(bcast_box["states"])
+
+        leader_group = SimpleNamespace(broadcast_object=_leader_bcast)
+        follower_group = SimpleNamespace(broadcast_object=_follower_bcast)
+
+        with patch(f"{_MOD}.get_tp_group", return_value=leader_group):
+            assert leader.get_finished({"dst-recancel-tp2"}) == (set(), set())
+        with patch(f"{_MOD}.get_tp_group", return_value=follower_group):
+            assert follower.get_finished({"dst-recancel-tp2"}) == (set(), set())
+        assert leader_eng.cancel_calls == [609]
+        assert follower_eng.cancel_calls == [609]
+
+        leader_eng.arm_post_prearm_cancel(draining_polls=0)
+        follower_eng.arm_post_prearm_cancel(draining_polls=1)
+        pending2 = SimpleNamespace(
+            destination_req_id="dst-recancel-tp2",
+            source_req_id="src-recancel-tp2",
+            uuid=609,
+            num_tokens=1024,
+            local_blocks=[18],
+            defer_deadline=None,
+            req_meta=SimpleNamespace(src_controller_address="src:27000"),
+            wait_logged=False,
+            first_attempt_s=1.0,
+        )
+        task2 = SimpleNamespace(
+            pending=pending2, skip_tokens=0, fa_skip_bytes=0, source_units=1
+        )
+        leader._stage3_submit_outcomes.append(
+            _Stage3SubmitOutcome(
+                task=task2, error=None, submit_ms=1.0, attempted_at=1.0
+            )
+        )
+
+        with patch(f"{_MOD}.get_tp_group", return_value=leader_group):
+            assert leader.get_finished() == (set(), {"dst-recancel-tp2"})
+        with patch(f"{_MOD}.get_tp_group", return_value=follower_group):
+            assert follower.get_finished() == (set(), set())
+        assert leader_eng.cancel_calls == [609, 609]
+        assert follower_eng.cancel_calls == [609, 609]
+        assert not follower_eng.armed
+        assert follower._load_block_ids == {"dst-recancel-tp2": [19]}
+
+        with patch(f"{_MOD}.get_tp_group", return_value=follower_group):
+            assert follower.get_finished() == (set(), {"dst-recancel-tp2"})
+        assert follower_eng.cancel_calls == [609, 609, 609]
+        assert follower.get_block_ids_with_load_errors() == {19}
+        assert follower._load_block_ids == {}
+
+        # Case 3: native cancel raising RuntimeError logs error once and
+        # keeps the load parked until a native cancel succeeds rather than
+        # crashing or releasing without poisoning late sub-plans.
+        worker_err, eng_err = self._seeded_decode_worker(
+            dst_req_id="dst-cancel-err",
+            src_req_id="src-cancel-err",
+            uuid=611,
+            blocks=[22],
+        )
+        worker_err._stage3_controller_accepted.add("dst-cancel-err")
+        fail_cancel = [True]
+
+        def _raising_cancel(uuid):
+            eng_err.cancel_calls.append(int(uuid))
+            if fail_cancel[0]:
+                raise RuntimeError("injected native cancel failure")
+            return True
+
+        eng_err.cancel = _raising_cancel
+        with patch(f"{_MOD}.logger.error") as err_log:
+            assert worker_err.get_finished({"dst-cancel-err"}) == (set(), set())
+            assert eng_err.cancel_calls == [611]
+            assert err_log.call_count == 1
+            assert worker_err._load_block_ids == {"dst-cancel-err": [22]}
+            assert worker_err.get_finished() == (set(), set())
+            assert eng_err.cancel_calls == [611, 611]
+            assert err_log.call_count == 1
+            assert worker_err._load_block_ids == {"dst-cancel-err": [22]}
+            fail_cancel[0] = False
+            assert worker_err.get_finished() == (set(), {"dst-cancel-err"})
+        assert eng_err.cancel_calls == [611, 611, 611]
+        assert worker_err.get_block_ids_with_load_errors() == {22}
+        assert worker_err._load_block_ids == {}
+
+    def test_decode_tp2_inflight_abort_syncs_and_drains_per_rank(self, monkeypatch):
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+        leader, leader_engine = self._seeded_decode_worker(
+            dst_req_id="dst-tp",
+            src_req_id="src-tp",
+            uuid=606,
+            blocks=[12],
+            tp_rank=0,
+            tp_size=2,
+        )
+        follower, follower_engine = self._seeded_decode_worker(
+            dst_req_id="dst-tp",
+            src_req_id="src-tp",
+            uuid=606,
+            blocks=[13],
+            tp_rank=1,
+            tp_size=2,
+        )
+        for rank_worker in (leader, follower):
+            rank_worker._stage3_inflight_submits.add("dst-tp")
+            rank_worker._stage3_tp_submits.add("dst-tp")
+
+        broadcast_box: dict[str, Any] = {"states": {}}
+
+        def _leader_bcast(obj, src=0):
+            assert src == 0
+            broadcast_box["states"] = dict(obj)
+            return broadcast_box["states"]
+
+        def _follower_bcast(_obj, src=0):
+            assert src == 0
+            return dict(broadcast_box["states"])
+
+        leader_group = SimpleNamespace(broadcast_object=_leader_bcast)
+        follower_group = SimpleNamespace(broadcast_object=_follower_bcast)
+
+        # Step 1: Both ranks abort while leader submit is still in flight;
+        # both cancel locally and wait for submit sync + local DMA drain.
+        with patch(f"{_MOD}.get_tp_group", return_value=leader_group):
+            assert leader.get_finished({"dst-tp"}) == (set(), set())
+        with patch(f"{_MOD}.get_tp_group", return_value=follower_group):
+            assert follower.get_finished({"dst-tp"}) == (set(), set())
+        assert leader_engine.cancel_calls == [606]
+        assert follower_engine.cancel_calls == [606]
+
+        # Step 2: Leader RPC posts outcome; TP sync drains _stage3_tp_submits
+        # while follower DMA remains unsettled until Step 3.
+        pending = SimpleNamespace(
+            destination_req_id="dst-tp",
+            source_req_id="src-tp",
+            uuid=606,
+            num_tokens=1024,
+            local_blocks=[12],
+            defer_deadline=None,
+            req_meta=SimpleNamespace(src_controller_address="src:27000"),
+            wait_logged=False,
+        )
+        task = SimpleNamespace(
+            pending=pending, skip_tokens=0, fa_skip_bytes=0, source_units=1
+        )
+        leader._stage3_submit_outcomes.append(
+            _Stage3SubmitOutcome(
+                task=task,
+                error=RuntimeError("post-arm timeout"),
+                submit_ms=1.0,
+                attempted_at=1.0,
+            )
+        )
+        leader_engine.settled = True
+        with patch(f"{_MOD}.get_tp_group", return_value=leader_group):
+            assert leader.get_finished() == (set(), {"dst-tp"})
+        with patch(f"{_MOD}.get_tp_group", return_value=follower_group):
+            assert follower.get_finished() == (set(), set())
+        assert follower._stage3_tp_submits == set()
+        assert follower._load_block_ids == {"dst-tp": [13]}
+
+        follower_engine.settled = True
+        with patch(f"{_MOD}.get_tp_group", return_value=follower_group):
+            assert follower.get_finished() == (set(), {"dst-tp"})
+        assert follower.get_block_ids_with_load_errors() == {13}
+        assert follower._load_block_ids == {}
+
+    def test_decode_tp2_inflight_abort_keeps_followers_parked_until_rpc_outcome(
+        self, monkeypatch
+    ):
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+        leader, leader_engine = self._seeded_decode_worker(
+            dst_req_id="dst-tp-early",
+            src_req_id="src-tp-early",
+            uuid=607,
+            blocks=[14],
+            tp_rank=0,
+            tp_size=2,
+        )
+        follower, follower_engine = self._seeded_decode_worker(
+            dst_req_id="dst-tp-early",
+            src_req_id="src-tp-early",
+            uuid=607,
+            blocks=[15],
+            tp_rank=1,
+            tp_size=2,
+        )
+        # Follower reports locally settled (e.g., receiver not yet armed while
+        # leader's start_transfer RPC is still in flight).
+        follower_engine.settled = True
+        for rank_worker in (leader, follower):
+            rank_worker._stage3_inflight_submits.add("dst-tp-early")
+            rank_worker._stage3_tp_submits.add("dst-tp-early")
+
+        broadcast_box: dict[str, Any] = {"states": {}}
+
+        def _leader_bcast(obj, src=0):
+            assert src == 0
+            broadcast_box["states"] = dict(obj)
+            return broadcast_box["states"]
+
+        def _follower_bcast(_obj, src=0):
+            assert src == 0
+            return dict(broadcast_box["states"])
+
+        leader_group = SimpleNamespace(broadcast_object=_leader_bcast)
+        follower_group = SimpleNamespace(broadcast_object=_follower_bcast)
+
+        # Step 1: Abort on both ranks while RPC is still in flight.
+        with patch(f"{_MOD}.get_tp_group", return_value=leader_group):
+            assert leader.get_finished({"dst-tp-early"}) == (set(), set())
+        with patch(f"{_MOD}.get_tp_group", return_value=follower_group):
+            assert follower.get_finished({"dst-tp-early"}) == (set(), set())
+        assert "dst-tp-early" in leader._stage3_draining_cancelled_loads
+        assert "dst-tp-early" in follower._stage3_draining_cancelled_loads
+
+        # Step 2: Sync BEFORE the leader's RPC posts an outcome. Rank 0 must
+        # not broadcast "uncertain" yet, and follower must stay parked in
+        # _stage3_inflight_submits / _stage3_tp_submits with blocks pinned.
+        with patch(f"{_MOD}.get_tp_group", return_value=leader_group):
+            assert leader.get_finished() == (set(), set())
+        assert broadcast_box["states"] == {}
+        with patch(f"{_MOD}.get_tp_group", return_value=follower_group):
+            assert follower.get_finished() == (set(), set())
+        assert "dst-tp-early" in follower._stage3_inflight_submits
+        assert "dst-tp-early" in follower._stage3_tp_submits
+        assert follower._load_block_ids == {"dst-tp-early": [15]}
+        assert follower.get_block_ids_with_load_errors() == set()
+
+        # Step 3: Once leader RPC posts its outcome, TP sync broadcasts
+        # "uncertain" and releases followers to run their settle check.
+        pending = SimpleNamespace(
+            destination_req_id="dst-tp-early",
+            source_req_id="src-tp-early",
+            uuid=607,
+            num_tokens=1024,
+            local_blocks=[14],
+            defer_deadline=None,
+            req_meta=SimpleNamespace(src_controller_address="src:27000"),
+            wait_logged=False,
+        )
+        task = SimpleNamespace(
+            pending=pending, skip_tokens=0, fa_skip_bytes=0, source_units=1
+        )
+        leader._stage3_submit_outcomes.append(
+            _Stage3SubmitOutcome(
+                task=task,
+                error=RuntimeError("post-arm timeout"),
+                submit_ms=1.0,
+                attempted_at=1.0,
+            )
+        )
+        leader_engine.settled = True
+        with patch(f"{_MOD}.get_tp_group", return_value=leader_group):
+            assert leader.get_finished() == (set(), {"dst-tp-early"})
+        assert broadcast_box["states"] == {"dst-tp-early": "uncertain"}
+        with patch(f"{_MOD}.get_tp_group", return_value=follower_group):
+            assert follower.get_finished() == (set(), {"dst-tp-early"})
+        assert follower._stage3_inflight_submits == set()
+        assert follower._stage3_tp_submits == set()
+        assert follower.get_block_ids_with_load_errors() == {15}
+        assert follower._load_block_ids == {}
+
+    def test_decode_inline_wait_for_recving_waits_for_draining_cancelled_load(
+        self, monkeypatch
+    ):
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+        worker, engine = self._seeded_decode_worker(
+            dst_req_id="dst-inline-drain",
+            src_req_id="src-inline-drain",
+            uuid=610,
+            blocks=[20, 21],
+        )
+        worker._stage3_controller_accepted.add("dst-inline-drain")
+        worker._stage3_receive_waits["dst-inline-drain"] = _Stage3ReceiveWait(
+            0.0, uncertain=True
+        )
+
+        now_s = [100.0]
+        settle_checks = [0]
+
+        def _fake_time():
+            now_s[0] += 1.0
+            return now_s[0]
+
+        def _fake_cancel(uuid):
+            engine.cancel_calls.append(int(uuid))
+            engine.calls.append(("cancel", int(uuid)))
+            settle_checks[0] += 1
+            # Remain unsettled past _wait_for_recving's deadline, then settle.
+            return settle_checks[0] >= 4
+
+        engine.cancel = _fake_cancel
+        monkeypatch.setattr(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", lambda: 2.0)
+        monkeypatch.setattr(f"{_MOD}.time.time", _fake_time)
+        monkeypatch.setattr(f"{_MOD}.time.sleep", lambda _s: None)
+
+        with patch(f"{_MOD}.logger.warning") as warn_log:
+            worker._wait_for_recving({"dst-inline-drain"})
+
+        assert engine.cancel_calls == [610, 610, 610, 610]
+        assert settle_checks[0] == 4
+        assert "dst-inline-drain" in worker._failed_recving
+        assert worker._stage3_draining_cancelled_loads == {}
+        assert worker.get_block_ids_with_load_errors() == {20, 21}
+        assert warn_log.call_count == 1
+        assert "waiting past inline-load deadline" in warn_log.call_args.args[0]
+
+    @pytest.mark.parametrize("pending_failure_deadline", [None, 1e9])
+    @pytest.mark.parametrize("settle_on_cancel", [True, False])
+    def test_decode_inline_wait_deadline_cancels_unterminated_accepted_load(
+        self, monkeypatch, settle_on_cancel, pending_failure_deadline
+    ):
+        """An inline wait never returns while an accepted receive is armed.
+
+        The model forward runs right after _wait_for_recving returns, and a
+        decode-side request frees its blocks without any delay, so at the
+        inline deadline the receive must be cancelled and drained and its
+        blocks reported for recompute, whether the load was accepted or its
+        uncertain-RPC deadline has not elapsed yet.
+        """
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+        worker, engine = self._seeded_decode_worker(
+            dst_req_id="dst-inline-armed",
+            src_req_id="src-inline-armed",
+            uuid=611,
+            blocks=[30, 31],
+        )
+        worker._stage3_controller_accepted.add("dst-inline-armed")
+        if pending_failure_deadline is not None:
+            worker._stage3_receive_waits["dst-inline-armed"] = _Stage3ReceiveWait(
+                time.perf_counter() + pending_failure_deadline, uncertain=True
+            )
+        engine.settled = settle_on_cancel
+
+        now_s = [100.0]
+
+        def _fake_time():
+            now_s[0] += 1.0
+            return now_s[0]
+
+        def _fake_sleep(_s):
+            # The in-flight H2D lands while the wait loop drains it.
+            engine.settled = True
+
+        monkeypatch.setattr(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", lambda: 2.0)
+        monkeypatch.setattr(f"{_MOD}.time.time", _fake_time)
+        monkeypatch.setattr(f"{_MOD}.time.sleep", _fake_sleep)
+
+        worker._wait_for_recving({"dst-inline-armed"})
+
+        expected_calls = [611] if settle_on_cancel else [611, 611]
+        assert engine.cancel_calls == expected_calls
+        assert "dst-inline-armed" in worker._failed_recving
+        assert "dst-inline-armed" in worker._stage3_terminal_loads
+        assert worker._stage3_draining_cancelled_loads == {}
+        assert worker._stage3_receive_waits == {}
+        assert worker.get_block_ids_with_load_errors() == {30, 31}
+        # A native terminal replayed after the drain is not re-reported.
+        engine.poll_results.append((["src-inline-armed"], [], []))
+        worker._poll_finished(engine)
+        assert "dst-inline-armed" not in worker._done_recving
+        assert worker.get_block_ids_with_load_errors() == set()
+
+    def test_decode_inline_timeout_report_completion_false_stays_suppressed(
+        self, monkeypatch
+    ):
+        """A timed-out inline load with report_completion=False stays suppressed
+        across subsequent get_finished() steps instead of re-emitting
+        finished_recving from _failed_recving."""
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+        worker = _make_raiden_worker(
+            is_producer=False, block_size=1024, tp_rank=0, tp_size=1
+        )
+        worker._raiden_work_unit = MagicMock()
+        engine = _DmaDrainEngine()
+        engine.settled = True
+        worker._raiden_transfer_engine = engine
+        facade = MagicMock()
+        facade.start_transfer.return_value = True
+        worker._stage3_source_facades["prefill-controller.test:27000"] = facade
+
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_load["dst-inline-nocomp"] = LoadMeta(
+            uuid=612,
+            source_req_id="src-inline-nocomp",
+            local_block_ids=[32, 33],
+            num_tokens=2048,
+            src_controller_address="prefill-controller.test:27000",
+            src_job_name="prefill",
+            src_engine_id="producer-engine",
+            src_data_replica_idx=0,
+            src_parallelism=8,
+        )
+
+        now_s = [100.0]
+
+        def _fake_time():
+            now_s[0] += 1.0
+            return now_s[0]
+
+        monkeypatch.setattr(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", lambda: 2.0)
+        monkeypatch.setattr(f"{_MOD}.time.time", _fake_time)
+        monkeypatch.setattr(f"{_MOD}.time.sleep", lambda _s: None)
+
+        with (
+            patch.object(
+                worker,
+                "_require_stage3_controller",
+                return_value=(MagicMock(), "10.0.0.2:28000"),
+            ),
+            patch.object(
+                worker, "_stage3_source_work_units", return_value=[MagicMock()]
+            ),
+            patch.object(worker, "_raiden_hbm_memory_type", MagicMock(return_value=3)),
+        ):
+            worker.process_send_load(
+                meta, wait_for_completion=True, report_completion=False
+            )
+
+        assert engine.cancel_calls == [612]
+        assert worker.get_block_ids_with_load_errors() == {32, 33}
+
+        # Step 1: suppressed once and recorded in _reported_recving.
+        assert worker.get_finished() == (set(), set())
+        assert worker._suppress_done_recving == set()
+        assert "dst-inline-nocomp" in worker._reported_recving
+
+        # Step 2 (request still RUNNING): must NOT emit finished_recving from
+        # _failed_recving.
+        assert worker.get_finished() == (set(), set())
+        assert worker.get_block_ids_with_load_errors() == set()
+
+        # Step 3 (request finishes): cleanup clears all per-request state and
+        # still never emits finished_recving.
+        assert worker.get_finished(finished_req_ids={"dst-inline-nocomp"}) == (
+            set(),
+            set(),
+        )
+        assert "dst-inline-nocomp" not in worker._reported_recving
+        assert "dst-inline-nocomp" not in worker._failed_recving
+        assert worker._load_block_ids == {}
+        assert worker._stage3_submitted_load_metas == {}
+        assert worker.get_finished() == (set(), set())
+
+    def test_decode_windowed_load_drains_using_root_uuid(self, monkeypatch):
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+        worker = _make_raiden_worker(
+            is_producer=False, block_size=1024, tp_rank=0, tp_size=1
+        )
+        worker._stage3_fa_window_blocks = 2
+        worker._raiden_work_unit = MagicMock()
+        engine = _DmaDrainEngine()
+        worker._raiden_transfer_engine = engine
+        facade = MagicMock()
+        facade.start_transfer.return_value = True
+        worker._stage3_source_facades["prefill-controller.test:27000"] = facade
+
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_load["dst-window"] = LoadMeta(
+            uuid=1997,
+            source_req_id="src-window",
+            local_block_ids=[50, 51, 52, 53],
+            num_tokens=4095,
+            src_controller_address="prefill-controller.test:27000",
+            src_job_name="prefill",
+            src_engine_id="producer-engine",
+            src_data_replica_idx=0,
+            src_parallelism=8,
+        )
+        with (
+            patch.object(
+                worker,
+                "_require_stage3_controller",
+                return_value=(MagicMock(), "10.0.0.2:28000"),
+            ),
+            patch.object(
+                worker, "_stage3_source_work_units", return_value=[MagicMock()]
+            ),
+            patch.object(worker, "_raiden_hbm_memory_type", MagicMock(return_value=3)),
+            patch.object(worker, "_stage3_fa_token_bytes", return_value=64),
+        ):
+            worker._submit_stage3_loads(meta, engine)
+            _flush_stage3_submits(worker)
+
+        assert facade.start_transfer.call_count == 1
+        kwargs = facade.start_transfer.call_args.kwargs
+        assert kwargs["uuid"] == 1997
+        assert kwargs["dst_window_blocks"] == [2]
+
+        # Abort while sub-plans are still draining: root uuid 1997 is passed to
+        # cancel(uuid), pinning destination blocks until the full sub-plan
+        # chain settles.
+        assert worker.get_finished({"dst-window"}) == (set(), set())
+        assert engine.cancel_calls == [1997]
+        assert worker._load_block_ids == {"dst-window": [50, 51, 52, 53]}
+        assert worker._stage3_draining_cancelled_loads == {"dst-window": 1997}
+
+        # Next poll queries cancel(1997) and keeps blocks pinned
+        # while any sub-plan remains unsettled.
+        assert worker.get_finished() == (set(), set())
+        assert engine.cancel_calls == [1997, 1997]
+        assert worker._load_block_ids == {"dst-window": [50, 51, 52, 53]}
+
+        engine.settled = True
+        assert worker.get_finished() == (set(), {"dst-window"})
+        assert engine.cancel_calls == [1997, 1997, 1997]
+        assert worker.get_block_ids_with_load_errors() == {50, 51, 52, 53}
+        assert worker._load_block_ids == {}
+        assert worker._stage3_draining_cancelled_loads == {}
+
+    def test_stuck_drain_logs_error_once_past_timeout_on_decode_and_prefill(
+        self, monkeypatch
+    ):
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setattr(
+            f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", lambda: 10.0
+        )
+
+        # Decode stuck-drain logging.
+        now_s = [100.0]
+        monkeypatch.setattr(f"{_MOD}.time.time", lambda: now_s[0])
+        decode_worker, decode_engine = self._seeded_decode_worker(
+            dst_req_id="dst-stuck",
+            src_req_id="src-stuck",
+            uuid=620,
+            blocks=[30, 31, 32],
+        )
+        decode_worker._stage3_controller_accepted.add("dst-stuck")
+        decode_worker._stage3_receive_waits["dst-stuck"] = _Stage3ReceiveWait(
+            0.0, uncertain=True
+        )
+
+        with patch(f"{_MOD}.logger.error") as decode_err:
+            assert decode_worker.get_finished() == (set(), set())
+            assert decode_worker._stage3_draining_cancelled_load_since == {
+                "dst-stuck": 100.0
+            }
+            now_s[0] = 105.0
+            assert decode_worker.get_finished() == (set(), set())
+            assert decode_err.call_count == 0
+
+            now_s[0] = 111.0
+            assert decode_worker.get_finished() == (set(), set())
+            assert decode_err.call_count == 1
+            msg = decode_err.call_args.args[0] % decode_err.call_args.args[1:]
+            assert "src-stuck" in msg
+            assert "dst-stuck" in msg
+            assert "uuid=620" in msg
+            assert "blocks=3" in msg
+
+            # Subsequent polls do not spam error logs.
+            now_s[0] = 125.0
+            assert decode_worker.get_finished() == (set(), set())
+            assert decode_err.call_count == 1
+
+        decode_engine.settled = True
+        assert decode_worker.get_finished() == (set(), {"dst-stuck"})
+        assert decode_worker._stage3_draining_cancelled_load_since == {}
+        assert decode_worker._stage3_draining_cancelled_load_logged == set()
+
+        # Prefill stuck-drain logging.
+        now_s[0] = 200.0
+        prefill_worker, prefill_engine, _ = self._seeded_prefill_worker(
+            req_id="send-stuck", uuid=720, expiration_time=199.0
+        )
+        prefill_worker._stage3_registered_sends["send-stuck"] = _Stage3RegisteredSend(
+            uuid=720,
+            local_block_ids=(1, 2, 3, 4),
+            num_tokens=4096,
+            expiration_time=199.0,
+            finish_pending=False,
+        )
+
+        with patch(f"{_MOD}.logger.error") as prefill_err:
+            assert prefill_worker.get_finished() == (set(), set())
+            assert prefill_worker._stage3_draining_send_since == {"send-stuck": 200.0}
+            now_s[0] = 205.0
+            assert prefill_worker.get_finished() == (set(), set())
+            assert prefill_err.call_count == 0
+
+            now_s[0] = 211.0
+            assert prefill_worker.get_finished() == (set(), set())
+            assert prefill_err.call_count == 1
+            msg = prefill_err.call_args.args[0] % prefill_err.call_args.args[1:]
+            assert "send-stuck" in msg
+            assert "uuid=720" in msg
+            assert "blocks=4" in msg
+
+            # Subsequent polls do not spam error logs.
+            now_s[0] = 225.0
+            assert prefill_worker.get_finished() == (set(), set())
+            assert prefill_err.call_count == 1
+
+        prefill_engine.settled = True
+        assert prefill_worker.get_finished() == ({"send-stuck"}, set())
+        assert prefill_worker._stage3_draining_send_since == {}
+        assert prefill_worker._stage3_draining_send_logged == set()
+
+    def test_prefill_status_probe_ignores_status_unknown(self, monkeypatch):
+        from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
+            RaidenSendOutcome,
+        )
+
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setattr(
+            f"{_MOD}.dist_utils.get_stage3_status_probe_s", lambda: 1e-9
+        )
+        worker, engine, facade = self._seeded_prefill_worker(
+            req_id="prefill-probe-status", uuid=701
+        )
+        engine.settled = True
+        facade.request_block_statuses[("prefill-probe-status", 701)] = (
+            _STAGE3_REGISTRY_STATUS_UNKNOWN
+        )
+
+        # Arm probe, then probe STATUS_UNKNOWN(1) twice: never retired.
+        assert worker.get_finished() == (set(), set())
+        assert worker.get_finished() == (set(), set())
+        assert worker.get_finished() == (set(), set())
+        assert len(facade.get_request_block_status_calls) == 2
+        assert "prefill-probe-status" in worker._stage3_registered_sends
+        assert engine.cancel_calls == []
+        assert worker.take_pd_send_results() is None
+
+        # Explicit STATUS_CANCELLED(4) retires once DMA is settled.
+        facade.request_block_statuses[("prefill-probe-status", 701)] = (
+            _STAGE3_REGISTRY_STATUS_CANCELLED
+        )
+        assert worker.get_finished() == ({"prefill-probe-status"}, set())
+        assert engine.cancel_calls == [701]
+        results = worker.take_pd_send_results()
+        assert results is not None
+        assert results.outcomes == {
+            "prefill-probe-status": RaidenSendOutcome.UNCLAIMED_TIMEOUT
+        }
+
+    def test_prefill_draining_failed_send_not_overwritten_by_late_done(
+        self, monkeypatch
+    ):
+        from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
+            RaidenSendOutcome,
+        )
+
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+        worker, engine, _ = self._seeded_prefill_worker(
+            req_id="send-fail-drain", uuid=705
+        )
+
+        # Poll 1: failed_sending arrives while D2H is still unsettled.
+        engine.poll_results.append(([], [], ["send-fail-drain"]))
+        assert worker.get_finished() == (set(), set())
+        assert engine.cancel_calls == [705]
+        assert worker._stage3_draining_sends == {"send-fail-drain": "failed"}
+        assert worker.take_pd_send_results() is None
+
+        # Poll 2: Late done_sending arrives while still draining; must not
+        # overwrite the draining "failed" outcome.
+        engine.poll_results.append((["send-fail-drain"], [], []))
+        assert worker.get_finished() == (set(), set())
+        assert engine.cancel_calls == [705, 705]
+        assert worker._stage3_draining_sends == {"send-fail-drain": "failed"}
+        assert worker.take_pd_send_results() is None
+
+        # Poll 3: Once D2H settles (even with another late done_sending),
+        # report SEND_FAILURE rather than SUCCESS.
+        engine.poll_results.append((["send-fail-drain"], [], []))
+        engine.settled = True
+        assert worker.get_finished() == ({"send-fail-drain"}, set())
+        assert engine.cancel_calls == [705, 705, 705]
+        results = worker.take_pd_send_results()
+        assert results is not None
+        assert results.outcomes == {"send-fail-drain": RaidenSendOutcome.SEND_FAILURE}
+        assert worker._stage3_draining_sends == {}
+
+    def test_prefill_release_and_terminal_cleanup_ignore_stale_send_outcomes(
+        self, monkeypatch
+    ):
+        from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
+            RaidenSendOutcome,
+        )
+
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+
+        # Case 1: reqs_to_release purges stale _stage3_send_outcomes and
+        # _stage3_terminal_cleanup so no spurious finished_sending is reported.
+        worker1, engine1, facade1 = self._seeded_prefill_worker(
+            req_id="send-rel-outcome", uuid=790
+        )
+        engine1.settled = True
+        worker1._stage3_send_outcomes["send-rel-outcome"] = "done"
+        worker1._stage3_terminal_cleanup["send-rel-outcome"] = True
+        worker1.process_send_load(
+            TPUConnectorMetadata(reqs_to_release={"send-rel-outcome": 790})
+        )
+        assert "send-rel-outcome" not in worker1._stage3_send_outcomes
+        assert "send-rel-outcome" not in worker1._stage3_terminal_cleanup
+        assert worker1.get_finished() == (set(), set())
+        assert engine1.cancel_calls == []
+        assert worker1.take_pd_send_results() is None
+        assert facade1.release_request_blocks_calls == [
+            {"req_id": "send-rel-outcome", "uuid": 790}
+        ]
+
+        # Case 2: Replayed native terminal while complete_request_blocks retry
+        # is pending in _stage3_terminal_cleanup must not re-enter draining
+        # sends or emit a follow-up failure on a retired registration.
+        worker2, engine2, facade2 = self._seeded_prefill_worker(
+            req_id="send-cleanup-retry", uuid=791
+        )
+        engine2.settled = True
+        fail_once = [True]
+        orig_complete = facade2.complete_request_blocks
+
+        def _flaky_complete(**kwargs):
+            if fail_once[0]:
+                fail_once[0] = False
+                raise RuntimeError("transient controller RPC error")
+            return orig_complete(**kwargs)
+
+        facade2.complete_request_blocks = _flaky_complete
+        engine2.poll_results.append((["send-cleanup-retry"], [], []))
+        with pytest.raises(RuntimeError, match="transient controller RPC error"):
+            worker2.get_finished()
+        assert engine2.cancel_calls == []
+        assert worker2._stage3_terminal_cleanup == {"send-cleanup-retry": True}
+
+        engine2.settled = False
+        engine2.poll_results.append(([], [], ["send-cleanup-retry"]))
+        assert worker2.get_finished() == ({"send-cleanup-retry"}, set())
+        assert engine2.cancel_calls == []
+        assert worker2._stage3_draining_sends == {}
+        assert worker2._stage3_send_outcomes == {}
+        assert worker2._stage3_terminal_cleanup == {}
+        results2 = worker2.take_pd_send_results()
+        assert results2 is not None
+        assert results2.outcomes == {"send-cleanup-retry": RaidenSendOutcome.SUCCESS}
+        assert worker2.get_finished() == (set(), set())
+        assert worker2.take_pd_send_results() is None
+
+    def test_prefill_send_drain_gate_holds_cancelled_and_expired_sends(
+        self, monkeypatch
+    ):
+        from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
+            RaidenSendOutcome,
+        )
+
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setattr(
+            f"{_MOD}.dist_utils.get_stage3_status_probe_s", lambda: 1e-9
+        )
+
+        # Case A: STATUS_CANCELLED(4) held while cancel(uuid) returns False.
+        worker, engine, facade = self._seeded_prefill_worker(
+            req_id="send-cancel-drain", uuid=702
+        )
+        facade.request_block_statuses[("send-cancel-drain", 702)] = (
+            _STAGE3_REGISTRY_STATUS_CANCELLED
+        )
+        assert worker.get_finished() == (set(), set())
+        assert worker.get_finished() == (set(), set())
+        assert engine.cancel_calls == [702]
+        assert worker._stage3_draining_sends == {"send-cancel-drain": "cancelled"}
+        assert "send-cancel-drain" in worker._stage3_registered_sends
+        assert worker.take_pd_send_results() is None
+        # While draining, status probe is not re-issued.
+        assert len(facade.get_request_block_status_calls) == 1
+
+        engine.settled = True
+        assert worker.get_finished() == ({"send-cancel-drain"}, set())
+        assert engine.cancel_calls == [702, 702]
+        results = worker.take_pd_send_results()
+        assert results is not None
+        assert results.outcomes == {
+            "send-cancel-drain": RaidenSendOutcome.UNCLAIMED_TIMEOUT
+        }
+        assert worker._stage3_draining_sends == {}
+        assert worker.get_finished() == (set(), set())
+
+        # Case B: Store-restart race where lease expiry cancels unclaimed=True
+        # while D2H is still in flight, then a late native done_sending arrives.
+        # Monotonic priority (failed > cancelled > done) preserves
+        # UNCLAIMED_TIMEOUT and avoids force-releasing via complete_request_blocks.
+        worker2, engine2, facade2 = self._seeded_prefill_worker(
+            req_id="send-restart-drain", uuid=703, expiration_time=0.0
+        )
+        assert worker2.get_finished() == (set(), set())
+        assert len(facade2.cancel_request_blocks_calls) == 1
+        assert engine2.cancel_calls == [703]
+        assert worker2._stage3_draining_sends == {"send-restart-drain": "cancelled"}
+        assert "send-restart-drain" in worker2._stage3_registered_sends
+        # Subsequent poll while draining does not spam cancel_request_blocks RPCs.
+        assert worker2.get_finished() == (set(), set())
+        assert len(facade2.cancel_request_blocks_calls) == 1
+        assert engine2.cancel_calls == [703, 703]
+
+        # Late native done_sending while still draining must not downgrade
+        # "cancelled" to "done".
+        engine2.poll_results.append((["send-restart-drain"], [], []))
+        assert worker2.get_finished() == (set(), set())
+        assert worker2._stage3_draining_sends == {"send-restart-drain": "cancelled"}
+
+        engine2.settled = True
+        assert worker2.get_finished() == ({"send-restart-drain"}, set())
+        results2 = worker2.take_pd_send_results()
+        assert results2 is not None
+        assert results2.outcomes == {
+            "send-restart-drain": RaidenSendOutcome.UNCLAIMED_TIMEOUT
+        }
+        assert facade2.complete_request_blocks_calls == []
+
+        # Case C: Draining "cancelled" send followed by native failed_sending
+        # (e.g., active D2H aborted by cancel) upgrades monotonically to
+        # SEND_FAILURE and force-releases via complete_request_blocks.
+        worker3, engine3, facade3 = self._seeded_prefill_worker(
+            req_id="send-cancel-then-fail", uuid=805, expiration_time=0.0
+        )
+        assert worker3.get_finished() == (set(), set())
+        assert worker3._stage3_draining_sends == {"send-cancel-then-fail": "cancelled"}
+        engine3.poll_results.append(([], [], ["send-cancel-then-fail"]))
+        assert worker3.get_finished() == (set(), set())
+        assert worker3._stage3_draining_sends == {"send-cancel-then-fail": "failed"}
+        engine3.settled = True
+        assert worker3.get_finished() == ({"send-cancel-then-fail"}, set())
+        results3 = worker3.take_pd_send_results()
+        assert results3 is not None
+        assert results3.outcomes == {
+            "send-cancel-then-fail": RaidenSendOutcome.SEND_FAILURE
+        }
+        assert len(facade3.complete_request_blocks_calls) == 1
+
+        # Seed _stage3_draining_sends (plus timestamp/logged tracking) for BOTH
+        # an expired tombstone and a registered send named in reqs_to_release,
+        # and verify process_send_load removes both entries.
+        worker2._stage3_terminal_sends["send-restart-drain"] = _Stage3RegisteredSend(
+            uuid=703,
+            local_block_ids=(0,),
+            num_tokens=1024,
+            expiration_time=0.0,
+        )
+        worker2._stage3_draining_sends["send-restart-drain"] = "cancelled"
+        worker2._stage3_draining_send_since["send-restart-drain"] = 1.0
+        worker2._stage3_draining_send_logged.add("send-restart-drain")
+
+        worker2._stage3_registered_sends["send-release-drain"] = _Stage3RegisteredSend(
+            uuid=704,
+            local_block_ids=(1,),
+            num_tokens=1024,
+            expiration_time=1e20,
+            finish_pending=True,
+        )
+        worker2._stage3_draining_sends["send-release-drain"] = "cancelled"
+        worker2._stage3_draining_send_since["send-release-drain"] = 2.0
+        worker2._stage3_draining_send_logged.add("send-release-drain")
+
+        worker2.process_send_load(
+            TPUConnectorMetadata(reqs_to_release={"send-release-drain": 704})
+        )
+        assert "send-restart-drain" not in worker2._stage3_draining_sends
+        assert "send-restart-drain" not in worker2._stage3_draining_send_since
+        assert "send-restart-drain" not in worker2._stage3_draining_send_logged
+        assert "send-release-drain" not in worker2._stage3_draining_sends
+        assert "send-release-drain" not in worker2._stage3_draining_send_since
+        assert "send-release-drain" not in worker2._stage3_draining_send_logged
+        assert "send-release-drain" not in worker2._stage3_registered_sends
+        assert facade2.release_request_blocks_calls == [
+            {"req_id": "send-release-drain", "uuid": 704}
+        ]
+
+    def test_prefill_cancel_unblocks_stalled_drain_and_skips_done(self, monkeypatch):
+        from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
+            RaidenSendOutcome,
+        )
+
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setattr(
+            f"{_MOD}.dist_utils.get_stage3_status_probe_s", lambda: 1e-9
+        )
+
+        # Case 1: Stalled expired send drains while cancel(uuid) returns False,
+        # then retires once cancel(uuid) returns True.
+        class _StalledUntilCancelEngine(_DmaDrainEngine):
+            def cancel(self, uuid):
+                self.cancel_calls.append(int(uuid))
+                self.calls.append(("cancel", int(uuid)))
+                return len(self.cancel_calls) >= 2
+
+        worker1, _, _ = self._seeded_prefill_worker(
+            req_id="send-stalled-cancel", uuid=777, expiration_time=0.0
+        )
+        engine1 = _StalledUntilCancelEngine()
+        worker1._raiden_transfer_engine = engine1
+
+        assert worker1.get_finished() == (set(), set())
+        assert engine1.cancel_calls == [777]
+        assert worker1._stage3_draining_sends == {"send-stalled-cancel": "cancelled"}
+
+        assert worker1.get_finished() == ({"send-stalled-cancel"}, set())
+        assert engine1.cancel_calls == [777, 777]
+        results1 = worker1.take_pd_send_results()
+        assert results1 is not None
+        assert results1.outcomes == {
+            "send-stalled-cancel": RaidenSendOutcome.UNCLAIMED_TIMEOUT
+        }
+
+        # Case 2: Failed send calls cancel(uuid) on each draining poll until
+        # True, and never again after retiring.
+        worker2, engine2, _ = self._seeded_prefill_worker(
+            req_id="send-failed-cancel", uuid=778
+        )
+        engine2.poll_results.append(([], [], ["send-failed-cancel"]))
+        assert worker2.get_finished() == (set(), set())
+        assert worker2.get_finished() == (set(), set())
+        assert engine2.cancel_calls == [778, 778]
+
+        engine2.settled = True
+        assert worker2.get_finished() == ({"send-failed-cancel"}, set())
+        assert engine2.cancel_calls == [778, 778, 778]
+        results2 = worker2.take_pd_send_results()
+        assert results2 is not None
+        assert results2.outcomes == {
+            "send-failed-cancel": RaidenSendOutcome.SEND_FAILURE
+        }
+        assert worker2.get_finished() == (set(), set())
+        assert engine2.cancel_calls == [778, 778, 778]
+
+        # Case 3: Healthy done_sending must NEVER call engine.cancel(...),
+        # retiring immediately even when engine.settled is False.
+        worker3, engine3, _ = self._seeded_prefill_worker(
+            req_id="send-done-drain", uuid=779
+        )
+        engine3.settled = False
+        engine3.poll_results.append((["send-done-drain"], [], []))
+        assert worker3.get_finished() == ({"send-done-drain"}, set())
+        assert engine3.cancel_calls == []
+        assert worker3._stage3_draining_sends == {}
+        results3 = worker3.take_pd_send_results()
+        assert results3 is not None
+        assert results3.outcomes == {"send-done-drain": RaidenSendOutcome.SUCCESS}
+
+        # Case 4: Unclaimed STATUS_CANCELLED still calls cancel(uuid) even
+        # when already settled, poisoning late sub-plan dispatches.
+        worker4, engine4, facade4 = self._seeded_prefill_worker(
+            req_id="send-probe-poison", uuid=780
+        )
+        engine4.settled = True
+        facade4.request_block_statuses[("send-probe-poison", 780)] = (
+            _STAGE3_REGISTRY_STATUS_CANCELLED
+        )
+        assert worker4.get_finished() == (set(), set())
+        assert worker4.get_finished() == ({"send-probe-poison"}, set())
+        assert engine4.cancel_calls == [780]
+
+    def test_prefill_cancel_runtime_error_preserves_batch(self, monkeypatch):
+        from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
+            RaidenSendOutcome,
+        )
+
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+        worker, engine, _ = self._seeded_prefill_worker(req_id="send-err", uuid=751)
+        worker._stage3_registered_sends["send-ok"] = _Stage3RegisteredSend(
+            uuid=752,
+            local_block_ids=(1,),
+            num_tokens=1024,
+            expiration_time=1e20,
+            finish_pending=False,
+        )
+
+        cancel_calls: list[int] = []
+        fail_cancel_751 = [True]
+
+        def _raising_cancel(uuid):
+            cancel_calls.append(int(uuid))
+            if int(uuid) == 751 and fail_cancel_751[0]:
+                raise RuntimeError("injected native cancel failure")
+            return True
+
+        engine.cancel = _raising_cancel
+        worker._stage3_send_outcomes["send-err"] = "failed"
+        worker._stage3_send_outcomes["send-ok"] = "done"
+
+        # Poll 1: cancel(751) raising RuntimeError must log an error once,
+        # keep send-err parked in _stage3_draining_sends, and still report send-ok
+        # without calling cancel(752).
+        with patch(f"{_MOD}.logger.error") as err_log:
+            assert worker.get_finished() == ({"send-ok"}, set())
+            assert cancel_calls == [751]
+            assert err_log.call_count == 1
+            assert "Stage-3 cancel %s failed" in err_log.call_args.args[0]
+            assert err_log.call_args.args[1] == "send"
+            assert worker._stage3_draining_sends == {"send-err": "failed"}
+            assert "send-err" in worker._stage3_cancel_send_error_logged
+            results1 = worker.take_pd_send_results()
+            assert results1 is not None
+            assert results1.outcomes == {"send-ok": RaidenSendOutcome.SUCCESS}
+
+            # Poll 2: a second raised cancel keeps send-err parked without
+            # duplicating the error log.
+            assert worker.get_finished() == (set(), set())
+            assert cancel_calls == [751, 751]
+            assert err_log.call_count == 1
+            assert worker._stage3_draining_sends == {"send-err": "failed"}
+
+            # Poll 3: once cancel(751) succeeds, send-err retires as
+            # SEND_FAILURE and clears the log-once tracker.
+            fail_cancel_751[0] = False
+            assert worker.get_finished() == ({"send-err"}, set())
+        assert cancel_calls == [751, 751, 751]
+        results2 = worker.take_pd_send_results()
+        assert results2 is not None
+        assert results2.outcomes == {"send-err": RaidenSendOutcome.SEND_FAILURE}
+        assert worker._stage3_draining_sends == {}
+        assert worker._stage3_cancel_send_error_logged == set()
+
+    def test_transient_cancel_errors_retry_on_prefill_inline_and_async_decode(
+        self, monkeypatch
+    ):
+        from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
+            RaidenSendOutcome,
+        )
+
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+
+        # Prefill: first cancel raises, second returns False (draining), third settles.
+        class _TransientCancelSendEngine(_DmaDrainEngine):
+            def cancel(self, uuid):
+                self.cancel_calls.append(int(uuid))
+                self.calls.append(("cancel", int(uuid)))
+                if len(self.cancel_calls) == 1:
+                    raise RuntimeError("transient cancel send")
+                return len(self.cancel_calls) >= 3
+
+        prefill_worker, _, _ = self._seeded_prefill_worker(
+            req_id="send-retry", uuid=802, expiration_time=0.0
+        )
+        prefill_engine = _TransientCancelSendEngine()
+        prefill_worker._raiden_transfer_engine = prefill_engine
+
+        assert prefill_worker.get_finished() == (set(), set())
+        assert prefill_engine.cancel_calls == [802]
+        assert prefill_worker._stage3_draining_sends == {"send-retry": "cancelled"}
+
+        assert prefill_worker.get_finished() == (set(), set())
+        assert prefill_engine.cancel_calls == [802, 802]
+
+        assert prefill_worker.get_finished() == ({"send-retry"}, set())
+        assert prefill_engine.cancel_calls == [802, 802, 802]
+        prefill_res = prefill_worker.take_pd_send_results()
+        assert prefill_res is not None
+        assert prefill_res.outcomes == {
+            "send-retry": RaidenSendOutcome.UNCLAIMED_TIMEOUT
+        }
+
+        # Decode engine where first cancel raises, second succeeds and settles.
+        class _TransientCancelRecvEngine(_DmaDrainEngine):
+            def cancel(self, uuid):
+                self.cancel_calls.append(int(uuid))
+                self.calls.append(("cancel", int(uuid)))
+                if len(self.cancel_calls) == 1:
+                    raise RuntimeError("transient cancel receive")
+                return True
+
+        # Inline decode: _wait_for_recving retries cancel without hanging.
+        inline_worker, _ = self._seeded_decode_worker(
+            dst_req_id="dst-inline-retry",
+            src_req_id="src-inline-retry",
+            uuid=803,
+            blocks=[5],
+        )
+        inline_engine = _TransientCancelRecvEngine()
+        inline_worker._raiden_transfer_engine = inline_engine
+        inline_worker._stage3_controller_accepted.add("dst-inline-retry")
+
+        now_s = [100.0]
+
+        def _fake_time():
+            now_s[0] += 1.0
+            return now_s[0]
+
+        sleeps = [0]
+
+        def _bounded_sleep(_s):
+            sleeps[0] += 1
+            assert sleeps[0] <= 20, "inline _wait_for_recving hung on cancel retry"
+
+        monkeypatch.setattr(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", lambda: 2.0)
+        monkeypatch.setattr(f"{_MOD}.time.time", _fake_time)
+        monkeypatch.setattr(f"{_MOD}.time.sleep", _bounded_sleep)
+
+        inline_worker._wait_for_recving({"dst-inline-retry"})
+        assert inline_engine.cancel_calls == [803, 803]
+        assert "dst-inline-retry" in inline_worker._failed_recving
+        assert inline_worker._stage3_draining_cancelled_loads == {}
+        assert inline_worker.get_block_ids_with_load_errors() == {5}
+
+        # Async decode: expired uncertain load retries cancel on next poll.
+        monkeypatch.setattr(f"{_MOD}.dist_utils.get_raiden_inline_load", lambda: False)
+        async_worker, _ = self._seeded_decode_worker(
+            dst_req_id="dst-async-retry",
+            src_req_id="src-async-retry",
+            uuid=804,
+            blocks=[6],
+        )
+        async_engine = _TransientCancelRecvEngine()
+        async_worker._raiden_transfer_engine = async_engine
+        async_worker._stage3_controller_accepted.add("dst-async-retry")
+        async_worker._stage3_receive_waits["dst-async-retry"] = _Stage3ReceiveWait(
+            0.0, uncertain=True
+        )
+
+        assert async_worker.get_finished() == (set(), set())
+        assert async_engine.cancel_calls == [804]
+        assert async_worker._stage3_draining_cancelled_loads == {"dst-async-retry": 804}
+
+        assert async_worker.get_finished() == (set(), {"dst-async-retry"})
+        assert async_engine.cancel_calls == [804, 804]
+        assert async_worker._stage3_draining_cancelled_loads == {}
+        assert async_worker.get_block_ids_with_load_errors() == {6}
+
+    def test_raised_cancel_keeps_load_parked_until_cancel_succeeds(self, monkeypatch):
+        """A raised cancel keeps the load parked across the initial cancel
+        and retry polls, logging once per request until cancel succeeds."""
+        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setattr(f"{_MOD}.dist_utils.get_raiden_inline_load", lambda: False)
+        worker, engine = self._seeded_decode_worker(
+            dst_req_id="dst-settled-err",
+            src_req_id="src-settled-err",
+            uuid=805,
+            blocks=[7],
+        )
+
+        def _flaky_cancel(uuid):
+            engine.cancel_calls.append(int(uuid))
+            if len(engine.cancel_calls) <= 2:
+                raise RuntimeError("transient cancel failure")
+            return True
+
+        engine.cancel = _flaky_cancel
+        worker._stage3_controller_accepted.add("dst-settled-err")
+        worker._stage3_receive_waits["dst-settled-err"] = _Stage3ReceiveWait(
+            0.0, uncertain=True
+        )
+
+        # Poll 1 (_cancel_or_drain_stage3_load): cancel raises -> logs once and
+        # stays parked.
+        with patch(f"{_MOD}.logger.error") as err_log:
+            assert worker.get_finished() == (set(), set())
+            assert engine.cancel_calls == [805]
+            assert err_log.call_count == 1
+            assert "Stage-3 cancel %s failed" in err_log.call_args.args[0]
+            assert err_log.call_args.args[1] == "receive"
+            assert worker._stage3_draining_cancelled_loads == {"dst-settled-err": 805}
+            assert "dst-settled-err" in worker._stage3_cancel_receive_error_logged
+            assert worker.get_block_ids_with_load_errors() == set()
+
+            # Poll 2 (_poll_finished retry): cancel raises again -> still parked
+            # without logging a duplicate error.
+            assert worker.get_finished() == (set(), set())
+            assert engine.cancel_calls == [805, 805]
+            assert err_log.call_count == 1
+            assert worker._stage3_draining_cancelled_loads == {"dst-settled-err": 805}
+            assert worker.get_block_ids_with_load_errors() == set()
+
+            # Poll 3: cancel succeeds -> settles, reports failed blocks,
+            # and clears the log-once tracker.
+            assert worker.get_finished() == (set(), {"dst-settled-err"})
+        assert engine.cancel_calls == [805, 805, 805]
+        assert worker._stage3_draining_cancelled_loads == {}
+        assert worker._stage3_cancel_receive_error_logged == set()
+        assert worker.get_block_ids_with_load_errors() == {7}
+
+
+class TestStage3HandoffAlign:
+    @pytest.mark.parametrize(
+        "key,value",
+        [
+            ("destination_hash_block_size", -1),
+            ("destination_num_hash_lookahead_tokens", -1),
+            ("destination_drop_eagle_block", "false"),
+        ],
+    )
+    def test_invalid_destination_config_fails_at_startup(self, key, value):
+        cfg = _make_vllm_config(is_producer=True)
+        cfg.kv_transfer_config.kv_connector_extra_config = {key: value}
+        with pytest.raises(ValueError, match=key):
+            TPURaidenConnectorScheduler(cfg)
+
+    @pytest.mark.parametrize(
+        "length,unit,drop,lookahead,keep",
+        [
+            (33, 16, False, 0, 32),
+            (40, 16, False, 0, 32),
+            (40, 16, True, 0, 16),
+            (33, 16, False, 2, 16),
+            (16, 16, False, 0, 15),
+            (10, 16, False, 0, 9),
+            (31, 16, True, 0, 30),
+            (64, 16, False, 0, 48),
+            (48, 32, False, 0, 32),
+            (32, 0, False, 0, 31),
+        ],
+    )
+    def test_mamba_truncation_aligns_and_refreshes_block_hashes(
+        self, monkeypatch, raiden_pd_env, length, unit, drop, lookahead, keep
+    ):
+        from vllm.sampling_params import SamplingParams
+        from vllm.utils.hashing import sha256
+        from vllm.v1.core import kv_cache_utils
+        from vllm.v1.request import Request
+
+        monkeypatch.setattr(kv_cache_utils, "NONE_HASH", None, raising=False)
+        kv_cache_utils.init_none_hash(sha256)
+        cfg = _make_vllm_config(is_producer=True, block_size=8)
+        cfg.num_hash_lookahead_tokens = 1 if unit == 32 else 0
+        cfg.kv_transfer_config.kv_connector_extra_config = {
+            "destination_hash_block_size": unit,
+            "destination_drop_eagle_block": drop,
+            "destination_num_hash_lookahead_tokens": lookahead,
+        }
+        cache = _make_stage3_hybrid_kv_cache_config()
+        cache.hash_block_size = 16
+        producer = TPURaidenConnector(cfg, KVConnectorRole.SCHEDULER, cache)
+        hasher = kv_cache_utils.get_request_block_hasher(
+            16, sha256, cfg.num_hash_lookahead_tokens
+        )
+        tokens = [3 * i + 7 for i in range(length)]
+
+        def make_request(ids):
+            return Request(
+                request_id="req-align",
+                prompt_token_ids=ids,
+                sampling_params=SamplingParams(max_tokens=1),
+                pooling_params=None,
+                block_hasher=hasher,
+            )
+
+        req = make_request(tokens.copy())
+        producer.on_new_request(req)
+        assert req.num_prompt_tokens == keep
+        assert req.prompt_token_ids == req._all_token_ids == tokens[:keep]
+        assert req.kv_transfer_params["_p_side_next_prompt_token_id"] == tokens[keep]
+        assert req.block_hashes == make_request(tokens[:keep]).block_hashes
+
+    @pytest.mark.parametrize(
+        "offset,expected", [(20, 32), (25, 32), (26, 39), (32, 39), (None, 39)]
+    )
+    def test_alignment_preserves_mm_items_and_skips_window_only(self, offset, expected):
+        cfg = _make_vllm_config(is_producer=True)
+        cfg.kv_transfer_config.kv_connector_extra_config = {
+            "destination_hash_block_size": 16
+        }
+        producer = TPURaidenConnectorScheduler(cfg, hash_block_size=16)
+        producer._stage3_transfer_groups = (
+            _Stage3TransferGroup(cache_group_index=0, page_tokens=16, window_tokens=64),
+        )
+        producer._stage3_mamba_group_indices = [] if offset is None else [1]
+        req = SimpleNamespace(
+            request_id="req-window",
+            prompt_token_ids=list(range(40)),
+            _all_token_ids=list(range(40)),
+            num_prompt_tokens=40,
+            kv_transfer_params=None,
+            truncate_block_hashes=MagicMock(),
+            mm_features=[]
+            if offset is None
+            else [
+                SimpleNamespace(mm_position=SimpleNamespace(offset=offset, length=7))
+            ],
+        )
+        producer.on_new_request(req)
+        assert req.num_prompt_tokens == expected
+        assert req.kv_transfer_params["_p_side_next_prompt_token_id"] == expected

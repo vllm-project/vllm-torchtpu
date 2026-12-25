@@ -23,7 +23,16 @@ Builds the vllm-torchtpu image from the repository root as the docker context.
 Options:
   -t, --image-tag TAG      Tag for the built image (default: vllm-torchtpu-local)
   -s, --vllm-source DIR    Local vLLM source tree to install in editable mode
-      --target TARGET      Dockerfile stage to build: prod, dev, ci, or omni (default: prod)
+      --target TARGET      Dockerfile stage to build: prod, dev, or ci (default: prod)
+      --vllm-rs            Compile vLLM's Rust frontend (vllm-rs) into the image; takes minutes
+      --experimental-rvllm-url LOCATION
+                           Include the native Rust serving runtime (rvllm) from
+                           LOCATION (https:// or a public gs:// path) holding
+                           rvllm and its metadata.json; checked against its sha256
+      --label KEY=VALUE    Label to set on the image; repeat for several
+      --cache-from SPEC    BuildKit cache import spec; repeat for several
+      --cache-to SPEC      BuildKit cache export spec; repeat for several
+      --push               Push the built image directly to its registry tag
   -h, --help               Show this help and exit
 
 Examples:
@@ -43,6 +52,13 @@ IMAGE_TAG="vllm-torchtpu-local"
 VLLM_SOURCE=""
 VLLM_COMMIT_HASH=""
 TARGET="prod"
+BUILD_VLLM_RS="false"
+WITH_EXPERIMENTAL_RVLLM="false"
+EXPERIMENTAL_RVLLM_DOWNLOAD_URL=""
+LABELS=()
+CACHE_FROM=()
+CACHE_TO=()
+PUSH_IMAGE="false"
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -62,6 +78,43 @@ while [[ $# -gt 0 ]]; do
     --target)
       TARGET="$2"
       shift 2
+      ;;
+    --vllm-rs)
+      BUILD_VLLM_RS="true"
+      shift
+      ;;
+    --experimental-rvllm-url)
+      WITH_EXPERIMENTAL_RVLLM="true"
+      EXPERIMENTAL_RVLLM_DOWNLOAD_URL="$2"
+      shift 2
+      ;;
+    --label)
+      if [[ "${2:-}" != ?*=* ]]; then
+        echo "--label expects KEY=VALUE, got: ${2:-}" >&2
+        exit 1
+      fi
+      LABELS+=("$2")
+      shift 2
+      ;;
+    --cache-from)
+      if [[ -z "${2:-}" ]]; then
+        echo "--cache-from expects a cache spec" >&2
+        exit 1
+      fi
+      CACHE_FROM+=("$2")
+      shift 2
+      ;;
+    --cache-to)
+      if [[ -z "${2:-}" ]]; then
+        echo "--cache-to expects a cache spec" >&2
+        exit 1
+      fi
+      CACHE_TO+=("$2")
+      shift 2
+      ;;
+    --push)
+      PUSH_IMAGE="true"
+      shift
       ;;
     -h|--help)
       usage
@@ -144,14 +197,33 @@ else
 fi
 
 echo "Build Target: $TARGET"
+echo "Compile vllm-rs: $BUILD_VLLM_RS"
+echo "Include rvllm: $WITH_EXPERIMENTAL_RVLLM"
 DOCKER_ARGS=(
+  --pull \
   --progress=plain \
   -f "${SCRIPT_DIR}/Dockerfile" \
   -t "${IMAGE_TAG}" \
   --target "${TARGET}" \
   --build-arg VLLM_SOURCE="${VLLM_SOURCE}" \
   --build-arg VLLM_COMMIT_HASH="${VLLM_COMMIT_HASH}" \
+  --build-arg BUILD_VLLM_RS="${BUILD_VLLM_RS}" \
+  --build-arg WITH_EXPERIMENTAL_RVLLM="${WITH_EXPERIMENTAL_RVLLM}" \
+  --build-arg EXPERIMENTAL_RVLLM_DOWNLOAD_URL="${EXPERIMENTAL_RVLLM_DOWNLOAD_URL}" \
 )
+# A label is image metadata, not a layer: it leaves the layer cache alone.
+for LABEL in "${LABELS[@]}"; do
+  DOCKER_ARGS+=(--label "${LABEL}")
+done
+for SPEC in "${CACHE_FROM[@]}"; do
+  DOCKER_ARGS+=(--cache-from "${SPEC}")
+done
+for SPEC in "${CACHE_TO[@]}"; do
+  DOCKER_ARGS+=(--cache-to "${SPEC}")
+done
+if [ "${PUSH_IMAGE}" = "true" ]; then
+  DOCKER_ARGS+=(--push)
+fi
 
 # Run docker build
 DOCKER_BUILDKIT=1 docker build "${DOCKER_ARGS[@]}" "${REPO_ROOT}"

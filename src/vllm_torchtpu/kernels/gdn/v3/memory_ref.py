@@ -24,9 +24,20 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.kernels.gdn.v3 import config
 
 
-def granule_view(ref: jax.Ref, leading_shape: tuple[int, ...]) -> jax.Ref:
-    num_lanes = pltpu.get_tpu_info().num_lanes
-    return ref.bitcast(jnp.uint32).reshape(*leading_shape, -1, 1, num_lanes)
+def granule_view(
+    ref: jax.Ref, leading_shape: tuple[int, ...], width: int | None = None
+) -> jax.Ref:
+    """View `ref` as uint32 granules of `width` words (default: one lane row).
+
+    The state refs below pass `_granule_width`; the experimental GDN PCP
+    kernel (`gdn_pcp_fused/pcp_wrapper.py`) uses the one-lane-row default.
+    Mosaic reshapes a VMEM ref only while its minor tiled dimension stays
+    put, so a state whose last axis is wider than one lane row (OLMo 3.5's
+    d_v = 512) must keep that axis as the granule width.
+    """
+    if width is None:
+        width = pltpu.get_tpu_info().num_lanes
+    return ref.bitcast(jnp.uint32).reshape(*leading_shape, -1, 1, width)
 
 
 @jax.tree_util.register_dataclass
@@ -95,6 +106,11 @@ class MetadataRef:
     # speculative decoding, where the only checkpoint is the slot's own
     # state block (`s_idx_to_state_indices`).
     s_idx_to_ckpt_indices: Any = None
+    # Internal prefill checkpoint (PER_SEQ only): the state after batch row
+    # s_idx_to_prefill_ckpt_row[s] - 1 (-1 if none) is also written to state
+    # block s_idx_to_prefill_ckpt_index[s].
+    s_idx_to_prefill_ckpt_row: Any = None
+    s_idx_to_prefill_ckpt_index: Any = None
 
     @classmethod
     def create(
@@ -110,6 +126,8 @@ class MetadataRef:
         s_idx_to_state_indices: jax.Array,
         s_idx_to_read_offset: jax.Array,
         s_idx_to_ckpt_indices: jax.Array | None = None,
+        s_idx_to_prefill_ckpt_row: jax.Array | None = None,
+        s_idx_to_prefill_ckpt_index: jax.Array | None = None,
     ):
         # NOTE: First dim does not matter when it comes to calculating stride.
         shape = (1, cfgs.seq_tile_size)
@@ -124,7 +142,19 @@ class MetadataRef:
             s_idx_to_state_indices=s_idx_to_state_indices,
             s_idx_to_read_offset=s_idx_to_read_offset,
             s_idx_to_ckpt_indices=s_idx_to_ckpt_indices,
+            s_idx_to_prefill_ckpt_row=s_idx_to_prefill_ckpt_row,
+            s_idx_to_prefill_ckpt_index=s_idx_to_prefill_ckpt_index,
         )
+
+    def is_prefill_ckpt_tile(self, p_id, idx) -> jax.Array:
+        """Returns whether tile (p_id, idx) ends at its prefill checkpoint row.
+
+        The -1 sentinel never matches: tile_end >= 0.
+        """
+        assert self.s_idx_to_prefill_ckpt_row is not None
+        s_idx = self.p_id_to_s_idx[p_id, idx]
+        tile_end = self.p_id_to_r_base[p_id, idx] + self.p_id_to_r_size[p_id, idx]
+        return tile_end == self.s_idx_to_prefill_ckpt_row[s_idx]
 
     def __len__(self) -> int:
         return len(jax.tree_util.tree_leaves(self))
@@ -250,15 +280,43 @@ class OutBufferedRef(BaseBufferedRef):
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class _GranuleStateRef(BaseBufferedRef):
-    """Shared addressing of the per-sequence state refs below.
+    """Base class for copying per-sequence state between HBM and VMEM.
 
-    A state block is addressed in 512-byte granules (`granule_view`): one
-    unified-pool row holds both state regions, told apart by `offset`, and a
-    dense state tensor is the same view with `offset` 0.
+    Each state block is copied as a list of equal-size chunks ("granules")
+    instead of in its real tensor shape (see `granule_view`).
+
+    Two HBM storage modes:
+      * Unified pool: conv and recurrent state share one row. `offset` (in
+        granules) says where each region starts.
+      * Dense: conv and recurrent state are separate tensors; `offset` is 0.
     """
 
-    # HBM address offset.
+    # Where this state's region starts in a unified-pool row, in granules.
     offset: int = dataclasses.field(default=0, metadata=dict(static=True))
+
+    def _granule_width(self, ref: jax.Ref) -> int:
+        """Number of 32-bit words per DMA granule (see `granule_view`).
+
+        fp32 VMEM is tiled (8, 128), and Mosaic only reshapes a VMEM ref if
+        its last (lane) axis stays intact. That gives three cases:
+
+          * Unified pool: 128 words (one lane row). Region offsets are in lane
+            rows, and `ref` is the KV pool, not the state. Recurrent states
+            always use a compact VMEM window (see `create_allocs`),
+            whose last axis is already 128 words.
+          * Dense, last axis of exactly 128 words: one row per granule.
+          * Dense, last axis > 128 words: the whole row, since one row already
+            spans several tiles. This covers an fp32 recurrent state with
+            d_v > 128 (e.g. OLMo 3.5's 512) and the fp32 conv state of every
+            dense model, whose last axis is the conv width (q + k + v channels).
+            The wrapper rejects a dense bf16 recurrent state with d_v > 128.
+        """
+        num_lanes = pltpu.get_tpu_info().num_lanes
+        if self.cfg.is_shared:
+            return num_lanes
+        if ref.shape[-1] > num_lanes:
+            return ref.shape[-1]
+        return num_lanes
 
     def _ckpt_state_idx(self, s_idx, ckpt):
         """Source block holding checkpoint `ckpt` of sequence `s_idx`.
@@ -296,8 +354,9 @@ class StateInBufferedRef(_GranuleStateRef):
         vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
         p_id = grid_indices[0]
 
-        vmem_ref = granule_view(vmem_ref, vmem_ref.shape[:2])
-        src_ref = granule_view(src_ref, src_ref.shape[:1])
+        width = self._granule_width(src_ref)
+        vmem_ref = granule_view(vmem_ref, vmem_ref.shape[:2], width)
+        src_ref = granule_view(src_ref, src_ref.shape[:1], width)
         num_granules = vmem_ref.shape[2]
 
         for idx in range(self.cfg.seq_tile_size):
@@ -352,6 +411,12 @@ class StateOutBufferedRef(_GranuleStateRef):
     `min(r_size, window_size)` checkpoints are written back, checkpoint `t`
     to its own source block. Without speculative decoding `window_size` is
     1 and this writes the single state back to `state_indices[s]`.
+
+    A PER_SEQ tile that ends at a sequence's prefill checkpoint row also
+    writes window position 0 to block `s_idx_to_prefill_ckpt_index[s]`.
+    `inner_kernel` leaves every tile's final state in the window, so the
+    copy is the same DMA as a last tile's, and `wait_out` counts it with
+    the others.
     """
 
     def copy_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
@@ -362,8 +427,9 @@ class StateOutBufferedRef(_GranuleStateRef):
         vmem_ref = cast(jax.Ref, self.window_ref.at[slot])
         p_id = grid_indices[0]
 
-        vmem_ref = granule_view(vmem_ref, vmem_ref.shape[:2])
-        dst_ref = granule_view(dst_ref, dst_ref.shape[:1])
+        width = self._granule_width(dst_ref)
+        vmem_ref = granule_view(vmem_ref, vmem_ref.shape[:2], width)
+        dst_ref = granule_view(dst_ref, dst_ref.shape[:1], width)
         num_granules = vmem_ref.shape[2]
 
         for idx in range(self.cfg.seq_tile_size):
@@ -388,6 +454,24 @@ class StateOutBufferedRef(_GranuleStateRef):
                     sem,
                 ).start()
 
+            if self.metadata_ref.s_idx_to_prefill_ckpt_row is not None:
+                assert self.cfg.mode == config.GDNMode.PER_SEQ
+                assert self.cfg.window_size == 1
+                is_ckpt_tile = self.metadata_ref.is_prefill_ckpt_tile(p_id, idx)
+                dma_size = jnp.where(is_ckpt_tile, 1, 0)
+                # -1 marks a sequence without a checkpoint; clamp so the
+                # zero-length DMA below never starts at a negative row.
+                ckpt_idx = jnp.maximum(
+                    self.metadata_ref.s_idx_to_prefill_ckpt_index[s_idx], 0
+                )
+                pltpu.make_async_copy(
+                    vmem_ref.at[pl.ds(idx, dma_size), 0],
+                    dst_ref.at[
+                        pl.ds(ckpt_idx, dma_size), pl.ds(self.offset, num_granules)
+                    ],
+                    sem,
+                ).start()
+
     def wait_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         assert self.sem_sends is not None
         assert self.window_ref is not None
@@ -402,6 +486,9 @@ class StateOutBufferedRef(_GranuleStateRef):
             r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
             num_ckpts = jnp.minimum(r_size, self.cfg.window_size)
             dma_size += jnp.where(is_last_tile, num_ckpts, 0)
+            if self.metadata_ref.s_idx_to_prefill_ckpt_row is not None:
+                is_ckpt_tile = self.metadata_ref.is_prefill_ckpt_tile(p_id, idx)
+                dma_size += jnp.where(is_ckpt_tile, 1, 0)
 
         # Each checkpoint moved one window row's worth of bytes; see
         # StateInBufferedRef.wait_in for why this counts them on the typed tile.
@@ -492,6 +579,16 @@ def create_allocs(
         cfg.kq_head_dim // packing,
         cfg.v_head_dim,
     )
+    if cfg.is_shared:
+        # Split each row into 128-lane chunks (one for d_v == 128) so the
+        # window's bytes are row-major and match the pool (see
+        # `vmem_ldst.load_compact_rows`).
+        recurrent_shape = (
+            *recurrent_shape[:-1],
+            cfg.v_head_dim // cfg.num_lanes,
+            1,
+            cfg.num_lanes,
+        )
     state_in_partial = functools.partial(
         StateInBufferedRef.input,
         buffer_count=pipeline_mode.buffer_count,

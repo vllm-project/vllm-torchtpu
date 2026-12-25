@@ -21,8 +21,6 @@ exactly that 64 KiB. The FA lowering is checked by reassembling every
 destination shard's request-global byte space from per-rank producer pages.
 """
 
-import types
-
 import pytest
 
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
@@ -33,62 +31,20 @@ from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import RegionSpec
 
-from .raiden_test_utils import FakeTensor
+from .raiden_test_utils import (
+    SOL_LAYOUT,
+    SOL_PRODUCER_SHAPE,
+    seq_on_lane_manifest,
+    sol_tp8_gdn,
+)
 
-# Qwen3.5-397B FA: 2 KV heads, head_dim 256, fp8.
-PRODUCER_SHAPE = (2048, 4, 64, 4, 128)  # 262,144 tokens = 32 blocks of 8192
 TP2_SHAPE = (4096, 2, 64, 4, 128)  # 524,288 tokens = 64 blocks of 8192
 TOKEN_MAJOR_SHAPE = (1024, 256, 1, 4, 256)
 
-SOL_LAYOUT = ((4, 3, 2, 1, 0), ((4, 128), (4, 1)), 8)
-
-
-def _fa_group(layer_names, *, block_size, num_kv_heads, head_size):
-    return types.SimpleNamespace(
-        layer_names=tuple(layer_names),
-        kv_cache_spec=types.SimpleNamespace(
-            block_size=block_size, num_kv_heads=num_kv_heads, head_size=head_size
-        ),
-    )
-
-
-def _gdn_group(layer_names):
-    return types.SimpleNamespace(
-        layer_names=tuple(layer_names), kv_cache_spec=types.SimpleNamespace()
-    )
-
-
-TP8_GDN = rpm.GdnHeadGeometry(
-    local_key_heads=2, local_value_heads=8, key_head_dim=128, value_head_dim=128
-)
+TP8_GDN = sol_tp8_gdn()
 TP2_GDN = rpm.GdnHeadGeometry(
     local_key_heads=8, local_value_heads=32, key_head_dim=128, value_head_dim=128
 )
-
-
-def _manifest(fa_shape, gdn_geometry, *, num_kv_heads, builder):
-    fa_name = "model.layers.3.self_attn.attn"
-    gdn_name = "model.layers.0.linear_attn"
-    tokens = fa_shape[0] * fa_shape[4]
-    blocks = tokens // 8192
-    conv = FakeTensor((blocks, 3, gdn_geometry.conv_dim), 2, dtype="torch.bfloat16")
-    ssm = FakeTensor(
-        (blocks, gdn_geometry.local_value_heads, 128, 128), 4, dtype="torch.float32"
-    )
-    named = {
-        fa_name: FakeTensor(fa_shape, 1, dtype="torch.float8_e4m3fn"),
-        gdn_name: (conv, ssm),
-    }
-    groups = (
-        _fa_group([fa_name], block_size=8192, num_kv_heads=num_kv_heads, head_size=256),
-        _gdn_group([gdn_name]),
-    )
-    return builder(
-        named_kv_caches=named,
-        kv_cache_groups=groups,
-        raw_tensors=(),
-        gdn_geometry=gdn_geometry,
-    )
 
 
 # --------------------------------------------------------------------------
@@ -97,7 +53,7 @@ def _manifest(fa_shape, gdn_geometry, *, num_kv_heads, builder):
 
 
 def test_geometry_from_producer_and_tp2_shapes():
-    producer = sol.sol_fa_geometry_from_shape(PRODUCER_SHAPE)
+    producer = sol.sol_fa_geometry_from_shape(SOL_PRODUCER_SHAPE)
     assert producer.kv_rows == 4
     assert producer.head_dim == 256
     assert producer.slab_bytes == 32 * 1024
@@ -128,7 +84,7 @@ def test_geometry_rejects_non_seq_on_lane_shapes(shape, itemsize):
 
 
 def test_regions_are_one_dense_kernel_page_run_per_block():
-    geometry = sol.sol_fa_geometry_from_shape(PRODUCER_SHAPE)
+    geometry = sol.sol_fa_geometry_from_shape(SOL_PRODUCER_SHAPE)
     (region,) = sol.sol_fa_regions(block_size_tokens=8192, geometry=geometry)
     assert region.name == sol.SOL_REGION_NAME
     assert region.stride_bytes == 128 * 1024
@@ -142,8 +98,8 @@ def test_regions_are_one_dense_kernel_page_run_per_block():
 
 
 def test_sol_manifest_fa_geometry_and_page_tokens():
-    producer = _manifest(
-        PRODUCER_SHAPE,
+    producer = seq_on_lane_manifest(
+        SOL_PRODUCER_SHAPE,
         TP8_GDN,
         num_kv_heads=2,
         builder=sol.build_qwen35_pool_manifest_sol,
@@ -156,7 +112,7 @@ def test_sol_manifest_fa_geometry_and_page_tokens():
     assert sol.sol_fa_page_tokens(producer) == 8192
     assert sol.sol_fa_geometry_from_manifest(producer).kv_rows == 4
 
-    shard = _manifest(
+    shard = seq_on_lane_manifest(
         TP2_SHAPE, TP2_GDN, num_kv_heads=1, builder=sol.build_qwen35_pool_manifest_sol
     )
     (fa2,) = [pool for pool in shard.pools if pool.tag == rpm.TAG_FA]
@@ -179,7 +135,7 @@ def test_sol_manifest_fa_geometry_and_page_tokens():
 
 def test_sol_manifest_rejects_token_major_fa_cache():
     with pytest.raises(sol.SeqOnLaneError):
-        _manifest(
+        seq_on_lane_manifest(
             TOKEN_MAJOR_SHAPE,
             TP8_GDN,
             num_kv_heads=2,
@@ -188,7 +144,7 @@ def test_sol_manifest_rejects_token_major_fa_cache():
 
 
 def test_token_major_builder_is_unchanged_by_the_hook():
-    manifest = _manifest(
+    manifest = seq_on_lane_manifest(
         TOKEN_MAJOR_SHAPE,
         TP8_GDN,
         num_kv_heads=2,
@@ -253,7 +209,7 @@ def _producer_pages(
 def test_fa_lowering_reassembles_each_destination_shard(
     parallelism, dst_shards, page_tokens, num_tokens
 ):
-    geometry = sol.sol_fa_geometry_from_shape(PRODUCER_SHAPE)
+    geometry = sol.sol_fa_geometry_from_shape(SOL_PRODUCER_SHAPE)
     interleave = 128
     shard_bytes = geometry.shard_bytes(dst_shards)
     total_kps = (num_tokens + 127) // 128
@@ -322,7 +278,7 @@ def test_fa_lowering_reassembles_each_destination_shard(
 
 
 def test_fa_lowering_tail_ships_a_whole_kernel_page():
-    geometry = sol.sol_fa_geometry_from_shape(PRODUCER_SHAPE)
+    geometry = sol.sol_fa_geometry_from_shape(SOL_PRODUCER_SHAPE)
     # 32,767 tokens: chunk 255 (rank 7) holds 127 tokens yet ships 64 KiB.
     registration = sol.lower_fa_spans_sol(
         num_tokens=32767,
@@ -341,7 +297,7 @@ def test_fa_lowering_tail_ships_a_whole_kernel_page():
 
 
 def test_fa_lowering_source_packing_across_blocks():
-    geometry = sol.sol_fa_geometry_from_shape(PRODUCER_SHAPE)
+    geometry = sol.sol_fa_geometry_from_shape(SOL_PRODUCER_SHAPE)
     # page 1024 tokens = 8 kernel pages per block; rank 2 owns chunks 2, 10,
     # 18, ... -> local kernel pages 0, 1, 2, ...: the 9th lands in block 1.
     registration = sol.lower_fa_spans_sol(
@@ -368,7 +324,7 @@ def test_fa_lowering_source_packing_across_blocks():
 
 
 def test_fa_lowering_fails_closed():
-    geometry = sol.sol_fa_geometry_from_shape(PRODUCER_SHAPE)
+    geometry = sol.sol_fa_geometry_from_shape(SOL_PRODUCER_SHAPE)
     kwargs = dict(
         num_tokens=32767,
         transfer_rank=0,
@@ -515,22 +471,22 @@ def test_gdn_ssm_shard_lowering_and_single_shard_identity():
 
 
 def test_sol_fingerprint_is_role_invariant_and_layout_specific():
-    producer = _manifest(
-        PRODUCER_SHAPE,
+    producer = seq_on_lane_manifest(
+        SOL_PRODUCER_SHAPE,
         TP8_GDN,
         num_kv_heads=2,
         builder=sol.build_qwen35_pool_manifest_sol,
     )
-    shard = _manifest(
+    shard = seq_on_lane_manifest(
         TP2_SHAPE, TP2_GDN, num_kv_heads=1, builder=sol.build_qwen35_pool_manifest_sol
     )
     getter = lambda tensor: SOL_LAYOUT  # noqa: E731
     version = lambda name: f"{name}-test"  # noqa: E731
     fp_a, payload_a = sol.measured_sol_layout_fingerprint(
-        producer, layout_getter=getter, package_version=version
+        producer, rope_in_graph=True, layout_getter=getter, package_version=version
     )
     fp_b, payload_b = sol.measured_sol_layout_fingerprint(
-        shard, layout_getter=getter, package_version=version
+        shard, rope_in_graph=True, layout_getter=getter, package_version=version
     )
     assert fp_a == fp_b
     assert payload_a == payload_b
@@ -548,7 +504,7 @@ def test_sol_fingerprint_is_role_invariant_and_layout_specific():
     assert fp_a == sol.canonical_fingerprint(payload_a)
     # A token-major peer cannot produce this fingerprint: the module refuses
     # its manifest outright (and the schema token differs anyway).
-    token_major = _manifest(
+    token_major = seq_on_lane_manifest(
         TOKEN_MAJOR_SHAPE,
         TP8_GDN,
         num_kv_heads=2,
@@ -556,12 +512,18 @@ def test_sol_fingerprint_is_role_invariant_and_layout_specific():
     )
     with pytest.raises(sol.SeqOnLaneError):
         sol.measured_sol_layout_fingerprint(
-            token_major, layout_getter=getter, package_version=version
+            token_major,
+            rope_in_graph=True,
+            layout_getter=getter,
+            package_version=version,
         )
     bad_tiles = lambda tensor: ((4, 3, 2, 1, 0), ((8, 128), (4, 1)), 8)  # noqa
     with pytest.raises(RuntimeError):
         sol.measured_sol_layout_fingerprint(
-            producer, layout_getter=bad_tiles, package_version=version
+            producer,
+            rope_in_graph=True,
+            layout_getter=bad_tiles,
+            package_version=version,
         )
 
 

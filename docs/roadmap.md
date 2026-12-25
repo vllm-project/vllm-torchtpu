@@ -32,7 +32,7 @@ For what is supported **today**, see [Supported Models & Features](user_guide/su
 | **24-Hour Day-0 Model Onboarding Pipeline** | Community Enablement | Deploy an automated CI pipeline to ingest, benchmark, and publish support matrices for newly released open-weight models within 24 hours of launch. |
 | **Qwen 3.5, Kimi K3 & GLM 5.2/5.3 Benchmarks** | SOTA Performance | Complete performance hill-climbing and publish competitive AgentX load-tester submissions (including llm-d xP/yD runs) for Qwen 3.5, Kimi K3, and GLM 5.2 / 5.3 (1M context). |
 | **Speculative Decoding & Agentic Traces** | Latency Acceleration | Roll out Speculative Decoding (including Multi-Token Prediction) and publish AgentX benchmark submissions for multi-host speculative decoding and agentic trace distributions. |
-| **Native Diffusion Model Serving** | Multimodal Serving | Integrate native serving support for major video and image diffusion models (e.g., Wan 2.2, Lightrick2) directly into `vllm-torchtpu` via `vllm-omni`. |
+| **Native Diffusion Model Serving** | Multimodal Serving | Deliver native serving support for video and image diffusion models (such as Wan 2.2 and LTX-2) on TPU in [`vllm-omni-torchtpu`](https://github.com/vllm-project/vllm-omni-torchtpu). |
 | **Public Nightly CI/CD Support Matrix** | Developer Tooling | Launch a public, nightly-updated CI/CD support matrix tracking model execution status, quantization formats (BF16, FP8, MXFP4), serving features, and automated evaluation scores. |
 
 ### December 2026
@@ -41,6 +41,7 @@ For what is supported **today**, see [Supported Models & Features](user_guide/su
 | :--- | :--- | :--- |
 | **DeepSeek V4 Readiness** | Frontier Model Expansion | Deliver Day-0 functional support, kernel performance optimization, and official AgentX benchmark submissions for DeepSeek V4. |
 | **Smart Caching, Routing & Memory Tiers** | Advanced Serving | Roll out prefix-aware, cache-aware, and session-aware routing alongside dynamic length bucketing, llm-d TPU memory-tier routing, and ecosystem-driven KV-cache backends. |
+| **RL Rollout Engine** | Reinforcement Learning | Make `vllm-torchtpu` an efficient RL rollout engine with end-to-end verl, TorchTitan, and Tunix integration, FP8/FP4 rollouts, trainer/sampler numerical parity, and a shared KV-cache pool (tracked in [#3497](https://github.com/vllm-project/vllm-torchtpu/issues/3497)). |
 
 ---
 

@@ -42,7 +42,7 @@ def _cfg(batch_size: int, tile_size: int = 64) -> config.GDNConfig:
 
 def test_tile_metadata_is_sized_by_tiles_not_tokens():
     # The kernel copies these arrays to SMEM on every call: one entry per tile
-    # the batch can hold (full tiles plus one partial tile per sequence).
+    # the batch can hold (full tiles plus two partial tiles per sequence).
     max_num_seqs, tile = 8, 64
     lengths = np.array([100, 64, 4000, 1], np.int32)
     batch_size = 8192
@@ -61,7 +61,7 @@ def test_tile_metadata_is_sized_by_tiles_not_tokens():
         end_seq=jnp.int32(lengths.size),
     )
 
-    assert meta.p_id_to_s_idx.data.shape == (batch_size // tile + max_num_seqs,)
+    assert meta.p_id_to_s_idx.data.shape == (batch_size // tile + 2 * max_num_seqs,)
     tiles = -(-lengths // tile)
     num_tiles = int(meta.num_tiles)
     assert num_tiles == tiles.sum()
@@ -77,4 +77,30 @@ def test_tile_metadata_is_sized_by_tiles_not_tokens():
     )
     np.testing.assert_array_equal(
         meta.p_id_is_last_tile.data[:num_tiles], tile_in_seq == tiles[seq] - 1
+    )
+
+
+def test_tile_metadata_holds_the_partial_tiles_of_prefill_checkpoints():
+    # Every sequence takes three tiles: one row up to its checkpoint, a full
+    # tile and one more row.
+    num_seqs, tile, length = 8, 64, 66
+    query_start = np.arange(num_seqs + 1, dtype=np.int32) * length
+    meta = metadata.compute_per_seq_metadata(
+        cfg=_cfg(num_seqs * length, tile),
+        seq_lens=jnp.full(num_seqs, length, jnp.int32),
+        query_start_loc=jnp.asarray(query_start),
+        state_indices=jnp.arange(1, num_seqs + 1, dtype=jnp.int32),
+        read_offsets=jnp.zeros(num_seqs, jnp.int32),
+        start_seq=jnp.int32(0),
+        end_seq=jnp.int32(num_seqs),
+        prefill_ckpt_offsets=jnp.ones(num_seqs, jnp.int32),
+        prefill_ckpt_indices=jnp.arange(num_seqs, dtype=jnp.int32) + num_seqs + 1,
+    )
+
+    num_tiles = int(meta.num_tiles)
+    assert num_tiles == 3 * num_seqs
+    base = (query_start[:-1, None] + np.array([0, 1, 1 + tile])).ravel()
+    np.testing.assert_array_equal(meta.p_id_to_r_base.data[:num_tiles], base)
+    np.testing.assert_array_equal(
+        meta.p_id_to_r_size.data[:num_tiles], np.tile([1, tile, 1], num_seqs)
     )

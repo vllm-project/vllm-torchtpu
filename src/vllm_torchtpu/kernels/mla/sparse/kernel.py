@@ -24,6 +24,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.mla import kv_cache_utils
+from vllm_torchtpu.kernels.mla.ragged_addressing import token_seq_ids
 from vllm_torchtpu.kernels.mla.sparse import dsa_gather, native_sc_gather
 
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
@@ -31,6 +32,9 @@ TENSORCORE_CACHE_LAYOUT = "tensorcore"
 SPARSECORE_CACHE_LAYOUT = "sparsecore"
 DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE = 64
 DEFAULT_ATTENTION_KERNEL_BATCH_SIZE = 16
+# Atoms the native SparseCore gather keeps in flight in its DMA ring; 0 serves
+# the gather with its nested `emit_pipeline` instead.
+DEFAULT_SPARSECORE_GATHER_RING_SLOTS = 4
 # The native SparseCore gather's unit, which `topk_cap` must be a multiple of.
 GATHER_ATOM_ROWS = native_sc_gather.OCCURRENCES_PER_ATOM
 
@@ -244,6 +248,7 @@ def prepare_capped_window_indices(
     page_size: int,
     total_num_pages: int,
     block_tokens: int | None = None,
+    num_seqs: jax.Array | int | None = None,
 ) -> jax.Array:
     """Launches the TPU kernel to translate logical slots to physical rows.
 
@@ -263,6 +268,8 @@ def prepare_capped_window_indices(
         page_size: Tokens per physical page (e.g. 256).
         total_num_pages: Total physical cache pages allocated.
         block_tokens: Token sub-tile size inside each chunk (e.g. 16 or 32).
+        num_seqs: Active sequence count (`distribution[2]`); when set, trailing
+          slots `>= num_seqs` in `cu_q_lens` are ignored.
 
     Returns:
         Array of shape [num_chunks * num_windows * chunk_size, topk_cap]
@@ -294,10 +301,7 @@ def prepare_capped_window_indices(
         page_table = jnp.pad(page_table, ((0, 0), (0, padded_pps - pages_per_seq)))
 
     # Associate each token with its sequence ID to look up its page table row.
-    tokens_per_seq = cu_q_lens[1:] - cu_q_lens[:-1]
-    seq_ids_segment = jnp.repeat(
-        jnp.arange(max_num_seqs), tokens_per_seq, total_repeat_length=num_tokens
-    )
+    seq_ids_segment = token_seq_ids(cu_q_lens, num_tokens, num_seqs=num_seqs)
     windows = page_table[seq_ids_segment]  # i32[num_tokens, padded_pps]
 
     def token_block(w, c, tb, lw):
@@ -1010,6 +1014,18 @@ def _chunk_kernel_batch_size(
     return small_chunk, _largest_divisor(chunk_size, batch_cap)
 
 
+def supports_split_q(q_nope: jax.Array, q_pe: jax.Array) -> bool:
+    """Whether `(q_nope, q_pe)` satisfies the `q_pe=` split-Q kernel envelope."""
+    return (
+        q_nope.ndim == 3
+        and q_pe.ndim == 3
+        and q_pe.shape[:2] == q_nope.shape[:2]
+        and q_pe.dtype == q_nope.dtype
+        and q_nope.shape[-1] % 128 == 0
+        and q_nope.shape[1] % get_dtype_packing(q_nope.dtype) == 0
+    )
+
+
 def prepare_q_inputs(
     q: jax.Array,  # [max_num_tokens, actual_num_q_heads, actual_head_dim],
 ):
@@ -1054,6 +1070,7 @@ def prepare_outputs(
         "sparsecore_atoms_per_batch",
         "sparsecore_gather_wait_mode",
         "sparsecore_gather_pipelined",
+        "sparsecore_gather_ring_slots",
         "small_chunk_tokens",
         "small_chunk_batch_size",
         "small_chunk_live_gather",
@@ -1087,6 +1104,7 @@ def sparse_ragged_paged_attention(
     sparsecore_atoms_per_batch: int = 16,
     sparsecore_gather_wait_mode: str = "overlap_rope",
     sparsecore_gather_pipelined: bool = True,
+    sparsecore_gather_ring_slots: int = DEFAULT_SPARSECORE_GATHER_RING_SLOTS,
     small_chunk_tokens: int = 16,
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
@@ -1122,9 +1140,15 @@ def sparse_ragged_paged_attention(
       sparsecore_atoms_per_batch: Native SparseCore gather pipeline atoms per
         owner batch.
       sparsecore_gather_wait_mode: Whether native SparseCore NOPE output DMA
-        overlaps ROPE work.
+        overlaps ROPE work on the `emit_pipeline` path (ignored when the DMA
+        ring path is active).
       sparsecore_gather_pipelined: Whether to pipeline native SparseCore gather
-        serving.
+        serving on the `emit_pipeline` path (ignored when the DMA ring path is
+        active).
+      sparsecore_gather_ring_slots: Serve the native SparseCore gather with a
+        DMA ring of this many atoms (`dsa_gather_native_sc(ring_slots=...)`)
+        instead of its nested `emit_pipeline`; 0 keeps the pipeline.
+        Bit-identical output.
       small_chunk_tokens: Chunks of at most this many tokens (the decode
         bucket) take the small-chunk path below; 0 disables it. Full
         `gather_and_attention_chunk_size` prefill chunks are unaffected.
@@ -1239,12 +1263,12 @@ def sparse_ragged_paged_attention(
     _, actual_num_q_heads, actual_head_dim = q.shape
 
     if q_pe is not None:
-        if q_pe.shape[:2] != q.shape[:2] or q_pe.dtype != q.dtype:
+        if q_pe.ndim != 3 or q_pe.shape[:2] != q.shape[:2] or q_pe.dtype != q.dtype:
             raise ValueError(
-                f"q_pe {q_pe.shape}/{q_pe.dtype} must match q_nope "
+                f"q_pe {q_pe.shape}/{q_pe.dtype} must be 3D and match q_nope "
                 f"{q.shape}/{q.dtype} in tokens, heads and dtype"
             )
-        if actual_head_dim % 128 or actual_num_q_heads % get_dtype_packing(q.dtype):
+        if not supports_split_q(q, q_pe):
             raise ValueError(
                 f"split q needs a 128-multiple nope dim and packed heads, got {q.shape}"
             )
@@ -1317,6 +1341,7 @@ def sparse_ragged_paged_attention(
             topk_cap=topk_cap,
             page_size=page_size,
             total_num_pages=cache_kv_nope.shape[0],
+            num_seqs=distribution[2],
         )
     else:
         kv_lens, physical_indices = prepare_gather_indices(
@@ -1325,6 +1350,7 @@ def sparse_ragged_paged_attention(
             cu_q_lens,
             page_size=page_size,
             total_num_pages=cache_kv_nope.shape[0],
+            num_seqs=distribution[2],
         )
 
     # Rows the grid never reaches (padding past `batch_end`) keep this
@@ -1363,6 +1389,7 @@ def sparse_ragged_paged_attention(
             sparsecore_atoms_per_batch=sparsecore_atoms_per_batch,
             sparsecore_gather_wait_mode=sparsecore_gather_wait_mode,
             sparsecore_gather_pipelined=sparsecore_gather_pipelined,
+            sparsecore_gather_ring_slots=sparsecore_gather_ring_slots,
             small_chunk_tokens=small_chunk_tokens,
             small_chunk_batch_size=small_chunk_batch_size,
             small_chunk_live_gather=small_chunk_live_gather,
@@ -1401,6 +1428,7 @@ def prepare_gather_indices(
     *,
     page_size: int,
     total_num_pages: int,
+    num_seqs: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Per-token valid top-k counts and flat cache row indices to gather.
 
@@ -1421,10 +1449,7 @@ def prepare_gather_indices(
                 f"page_indices size ({num_page_indices}) must be divisible by "
                 f"the sequence count ({max_num_seqs})"
             )
-        tokens_per_seq = cu_q_lens[1:] - cu_q_lens[:-1]
-        seq_ids_segment = jnp.repeat(
-            jnp.arange(max_num_seqs), tokens_per_seq, total_repeat_length=num_tokens
-        )
+        seq_ids_segment = token_seq_ids(cu_q_lens, num_tokens, num_seqs=num_seqs)
         seq_page_ids = topk_indices // page_size
         token_offset = topk_indices % page_size
         page_ids = gather_page_ids(
@@ -1470,6 +1495,7 @@ def sparse_attention_chunk(
     sparsecore_atoms_per_batch: int = 16,
     sparsecore_gather_wait_mode: str = "overlap_rope",
     sparsecore_gather_pipelined: bool = True,
+    sparsecore_gather_ring_slots: int = DEFAULT_SPARSECORE_GATHER_RING_SLOTS,
     small_chunk_tokens: int = 0,
     small_chunk_batch_size: int | None = None,
     small_chunk_live_gather: bool = False,
@@ -1749,6 +1775,7 @@ def sparse_attention_chunk(
                 atoms_per_batch=gather_atoms,
                 wait_mode=sparsecore_gather_wait_mode,
                 serve_pipelined=sparsecore_gather_pipelined,
+                ring_slots=sparsecore_gather_ring_slots,
                 num_live_indices=num_live_capped,
                 live_multiple=kernel_batch_size * topk_cap,
             )
@@ -1782,6 +1809,7 @@ def sparse_attention_chunk(
                 atoms_per_batch=gather_atoms,
                 wait_mode=sparsecore_gather_wait_mode,
                 serve_pipelined=sparsecore_gather_pipelined,
+                ring_slots=sparsecore_gather_ring_slots,
                 **live_kwargs,
             )
         )

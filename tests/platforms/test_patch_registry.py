@@ -13,20 +13,20 @@
 # limitations under the License.
 """Checks staged patch execution without importing the TPU runtime."""
 
-import contextlib
 import importlib.util
-import logging
 import multiprocessing
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import get_args
 from unittest.mock import Mock
 
 import pytest
 from vllm.config.parallel import ParallelConfig
 
 import vllm_torchtpu.envs as envs
+from tests.log_capture import captured_records
 from vllm_torchtpu import _patch_sequence_parallel_moe_admission
 
 _REGISTRY_PATH = (
@@ -57,33 +57,6 @@ def _patch(registry, callbacks, name, stages, **kwargs):
     patch = registry.Patch(f"{callbacks.__name__}:{name}", stages, **kwargs)
     registry.PATCHES += (patch,)
     return patch
-
-
-@contextlib.contextmanager
-def captured_records(logger):
-    """Collect the INFO records emitted on `logger`.
-
-    Deliberately not pytest's `caplog`: vLLM's dictConfig sets
-    `propagate=False` on the `vllm` logger, so records from its children never
-    reach the root logger where `caplog` installs its handler. Any test that
-    imports vLLM first leaves this one capturing nothing.
-    """
-    records: list[logging.LogRecord] = []
-    handler = logging.Handler(logging.INFO)
-    handler.emit = records.append
-    old_level = logger.level
-    # Another test may have raised the level or called logging.disable();
-    # either drops the record before any handler runs.
-    old_disable = logging.root.manager.disable
-    logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
-    logging.disable(logging.NOTSET)
-    try:
-        yield records
-    finally:
-        logger.removeHandler(handler)
-        logger.setLevel(old_level)
-        logging.disable(old_disable)
 
 
 def test_order_and_idempotence_across_stages(registry):
@@ -209,48 +182,112 @@ def test_invalid_stage_is_rejected(registry):
         reg.apply("worker")
 
 
+def test_every_declared_stage_is_accepted(registry):
+    reg, callbacks = registry
+    seen = []
+    for stage in get_args(reg.Stage):
+        setattr(callbacks, stage, lambda stage=stage: seen.append(stage))
+        _patch(reg, callbacks, stage, (stage,))
+        reg.apply(stage)
+    assert seen == list(get_args(reg.Stage))
+
+
+def test_vllm_config_is_forwarded_when_requested(registry):
+    reg, callbacks = registry
+    callbacks.with_cfg = Mock()
+    callbacks.without_cfg = Mock()
+    _patch(
+        reg,
+        callbacks,
+        "with_cfg",
+        ("platform_activation",),
+        model_config=True,
+        vllm_config=True,
+    )
+    _patch(
+        reg,
+        callbacks,
+        "without_cfg",
+        ("platform_activation",),
+        model_config=True,
+        vllm_config=False,
+    )
+    model_cfg = object()
+    vllm_cfg = object()
+    reg.apply("platform_activation", model_config=model_cfg, vllm_config=vllm_cfg)
+    callbacks.with_cfg.assert_called_once_with(
+        model_config=model_cfg, vllm_config=vllm_cfg
+    )
+    callbacks.without_cfg.assert_called_once_with(model_config=model_cfg)
+
+
 def test_manifest_preserves_lifecycle_dependencies():
     reg = _load_registry()
     targets = [p.target for p in reg.PATCHES]
     assert len(targets) == len(set(targets))
     stages = {
         stage: [p.target.split(":")[-1] for p in reg.PATCHES if stage in p.stages]
-        for stage in (
-            "import",
-            "platform_activation",
-            "engine_core",
-            "worker_init",
-            "model_load",
-        )
+        for stage in get_args(reg.Stage)
     }
-    assert stages["import"] == ["_patch_jax_pallas_fori_lowering"]
+    assert stages["plugin_load"] == [
+        "_patch_vllm_gqa_dcp_limit",
+        "register_mamba3_config",
+        "install_device_ids_patch",
+    ]
+    assert stages["pre_register"] == ["_patch_vllm_tpu_runner_validation"]
     assert stages["engine_core"] == [
         "_patch_vllm_hybrid_pcp_block_sizes",
         "_patch_vllm_dcp_fine_prefix_hits",
+        "patch_internal_dcp_fine_prefix_hits",
         "_patch_vllm_mamba_split_scheduler_block_size",
         "_patch_vllm_offloading_config_build",
         "_patch_vllm_offload_all_ranks_kv_bytes",
         "_patch_vllm_offload_fine_prefix_alignment",
         "_patch_vllm_hybrid_kv_load_failure_recovery",
         "_patch_vllm_abort_on_preemption",
+        "_patch_vllm_raiden_pd_completion",
         "_patch_vllm_same_step_prefix_hits",
-        "patch_disable_eagle_block_drop",
-        "_patch_dflash_drafting_slot_budget",
+        "patch_scheduler",
+        "patch_newreq_blkarr",
+        "patch_spin_until_readable",
         "_patch_vllm_merge_multimodal_embeddings",
+        "patch_mm_host_copies",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
     )
     assert stages["model_load"] == [
         "maybe_patch_qwen3_vl",
+        "maybe_patch_qwen3_vl_video_prompt",
+        "maybe_patch_qwen3_vl_hf_text",
+        "maybe_patch_qwen3_vl_budget_inputs",
         "maybe_patch_qwen3_next",
         "maybe_patch_qwen2",
+        "maybe_patch_qwen3_5_attn_moe_overlap",
+        "maybe_patch_gemma4_dense_sequence_parallel",
+        "maybe_patch_gemma4_mm_dp_encoder",
+        "maybe_patch_bailing_moe_v3",
     ]
+    gemma4_patch_entry = next(
+        p
+        for p in reg.PATCHES
+        if p.target.endswith(":maybe_patch_gemma4_dense_sequence_parallel")
+    )
+    assert gemma4_patch_entry.vllm_config is True
+    newreq_entry = next(
+        p for p in reg.PATCHES if p.target.endswith(":patch_newreq_blkarr")
+    )
+    assert newreq_entry.vllm_config is True
+    gemma4_dp_encoder_entry = next(
+        p for p in reg.PATCHES if p.target.endswith(":maybe_patch_gemma4_mm_dp_encoder")
+    )
+    assert gemma4_dp_encoder_entry.target.startswith("vllm_torchtpu.models.gemma4.")
+    assert gemma4_dp_encoder_entry.model_config is True
+    assert gemma4_dp_encoder_entry.vllm_config is False
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
-    for names in (stages["platform_activation"], stages["worker_init"]):
-        assert names.index("_patch_vllm_force_v1_runner_tpu") < names.index(
-            "_patch_vllm_config_triton_tpu"
-        )
+    assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
+    assert "patch_opencv_one_pass_decode" in stages["worker_init"]
+    assert "patch_mm_host_copies" in stages["worker_init"]
 
 
 def test_plugin_import_sets_environment_before_jax():
@@ -261,25 +298,15 @@ def test_plugin_import_sets_environment_before_jax():
     env = dict(os.environ, PYTHONPATH=str(source), JAX_PLATFORMS="tpu")
     env.pop("TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS", None)
     code = """
-import builtins
 import os
 import sys
-original_import = builtins.__import__
-seen = []
-def checked_import(name, *args, **kwargs):
-    if name == "jax._src.pallas.mosaic":
-        assert os.environ["TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS"] == "false"
-        assert os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
-        assert "torch_tpu" not in sys.modules
-        seen.append(name)
-        raise ImportError("JAX unavailable")
-    return original_import(name, *args, **kwargs)
-builtins.__import__ = checked_import
 import vllm_torchtpu
-assert seen == ["jax._src.pallas.mosaic"]
+assert os.environ["TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS"] == "false"
+assert os.environ["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "0"
+assert "jax" not in sys.modules
 assert "vllm" not in sys.modules
 assert "torch_tpu" not in sys.modules
-"""  # noqa: E501
+"""
     result = subprocess.run(
         [sys.executable, "-c", code],
         env=env,
@@ -391,11 +418,29 @@ def test_sequence_parallel_moe_admission(monkeypatch):
     )
     assert not ParallelConfig.use_sequence_parallel_moe.fget(cfg_tp1)
 
-    # EP=True, TP=8, DP=2 -> False
-    cfg_dp2 = Mock(
+    # EP=True, TP=1, DP=2 -> False
+    cfg_tp1_dp2 = Mock(
+        enable_expert_parallel=True, tensor_parallel_size=1, data_parallel_size=2
+    )
+    assert not ParallelConfig.use_sequence_parallel_moe.fget(cfg_tp1_dp2)
+
+    # EP=True, TP=4, DP=2 -> True
+    cfg_tp4_dp2 = Mock(
+        enable_expert_parallel=True, tensor_parallel_size=4, data_parallel_size=2
+    )
+    assert ParallelConfig.use_sequence_parallel_moe.fget(cfg_tp4_dp2)
+
+    # EP=True, TP=8, DP=2 -> True
+    cfg_tp8_dp2 = Mock(
         enable_expert_parallel=True, tensor_parallel_size=8, data_parallel_size=2
     )
-    assert not ParallelConfig.use_sequence_parallel_moe.fget(cfg_dp2)
+    assert ParallelConfig.use_sequence_parallel_moe.fget(cfg_tp8_dp2)
+
+    # EP=True, TP=4, DP=4 -> True
+    cfg_tp4_dp4 = Mock(
+        enable_expert_parallel=True, tensor_parallel_size=4, data_parallel_size=4
+    )
+    assert ParallelConfig.use_sequence_parallel_moe.fget(cfg_tp4_dp4)
 
     # EP=True, TP=8, DP=1 -> True
     cfg_sp = Mock(

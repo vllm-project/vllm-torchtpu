@@ -1166,6 +1166,9 @@ class SparseMlaLayerBranchTest(parameterized.TestCase):
 
         with (
             mock.patch.object(
+                attention_interface.envs, "TPU_MLA_SPARSE_SPLIT_Q", False
+            ),
+            mock.patch.object(
                 attention_interface,
                 "sparse_mla_ragged_paged_attention",
                 side_effect=sparse_kernel,
@@ -1219,6 +1222,9 @@ class SparseMlaLayerBranchTest(parameterized.TestCase):
                     sm_scale=self.SM_SCALE,
                     k_scale=self.K_SCALE,
                     cache_layout=NOPE_SPEC.layout.value,
+                    sparsecore_gather_ring_slots=(
+                        sparse_mla_kernel.DEFAULT_SPARSECORE_GATHER_RING_SLOTS
+                    ),
                 ),
             )
             # The rope tail is cropped from the sparse output.

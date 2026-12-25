@@ -1,0 +1,9 @@
+{
+  "isl1024_osl1024_c64": {
+    "completed": 320,
+    "median_tpot_ms": 8.48691981856699,
+    "num_prompts": 320,
+    "output_token_throughput": 6613.513339516849,
+    "total_token_throughput": 13201.806404718183
+  }
+}

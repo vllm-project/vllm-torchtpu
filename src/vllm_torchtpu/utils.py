@@ -11,10 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
 import importlib
 import os
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import wraps
 from typing import Any, NamedTuple, cast
 
@@ -26,6 +27,7 @@ from vllm import utils
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.math_utils import largest_divisor as largest_divisor
 
 GBYTES = 1024 * 1024 * 1024
 TPU_HEAD_SIZE_ALIGNMENT = 128
@@ -48,14 +50,6 @@ def get_megacore() -> bool:
     return _megacore
 
 
-def largest_divisor(x: int, cap: int) -> int:
-    """Largest divisor of `x` that is <= `cap`."""
-    for candidate in range(min(x, cap), 0, -1):
-        if x % candidate == 0:
-            return candidate
-    return 1
-
-
 def get_num_kv_heads_by_tp(num_kv_heads: int, tp_size: int) -> int:
     if tp_size <= num_kv_heads:
         assert num_kv_heads % tp_size == 0
@@ -72,21 +66,40 @@ def get_dp_size(parallel_config) -> int:
     )
 
 
+def min_over_group(value: int, cpu_group: Any) -> int:
+    """Return the minimum of `value` over the ranks of a gloo `cpu_group`."""
+    t = torch.tensor([value], dtype=torch.int64, device="cpu")
+    torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN, group=cpu_group)
+    return int(t.item())
+
+
+def dp_engines_in_lockstep(parallel_config) -> bool:
+    """Whether EP couples the DP engines. Their MoE combine reduces partial
+    expert outputs across engines, so every engine must enter the same
+    collectives with matching token buckets each step; uncoupled DP engines
+    stay independently schedulable."""
+    return get_dp_size(parallel_config) > 1 and parallel_config.enable_expert_parallel
+
+
+def ep_rank(
+    *, dp_rank: int, tp_rank: int, tp_size: int, pcp_rank: int = 0, pcp_size: int = 1
+) -> int:
+    """vLLM's EP rank of a DP x PCP x TP rank: the EP group spans all three,
+    DP-major."""
+    return (dp_rank * pcp_size + pcp_rank) * tp_size + tp_rank
+
+
 def min_across_ep_dp(parallel_config, value: int) -> int:
     """Return the minimum of `value` across the DP engines coupled by EP.
 
     EP-coupled engines must compile identical programs, so a value baked into
     them (such as the KV cache size) has to agree; uncoupled engines keep theirs.
     """
-    if get_dp_size(parallel_config) == 1 or not parallel_config.enable_expert_parallel:
+    if not dp_engines_in_lockstep(parallel_config):
         return value
     from vllm.distributed.parallel_state import get_dp_group
 
-    t = torch.tensor([value], dtype=torch.int64, device="cpu")
-    torch.distributed.all_reduce(
-        t, op=torch.distributed.ReduceOp.MIN, group=get_dp_group().cpu_group
-    )
-    return int(t.item())
+    return min_over_group(value, get_dp_group().cpu_group)
 
 
 def hbm_usage_bytes(devices: Any) -> list[tuple[int, int]]:
@@ -95,7 +108,7 @@ def hbm_usage_bytes(devices: Any) -> list[tuple[int, int]]:
     if multihost_backend == "ray":
         # MemoryStats is only supported for addressable PjRt devices.
         # Assume all the devices have similar memory usage for now.
-        # TODO(ranlihao): find a proper way to get the memory usage of each device.
+        # TODO: find a proper way to get the memory usage of each device.
         for device in devices:
             try:
                 hbm_used = device.memory_stats()["bytes_in_use"]
@@ -120,8 +133,19 @@ def hbm_usage_bytes(devices: Any) -> list[tuple[int, int]]:
     return usage
 
 
+def local_device_kind() -> str:
+    """The `device_kind` of this process's first local JAX device (e.g.
+    `"TPU7x"`, or `"cpu"` off TPU). No collective."""
+    devices = jax.local_devices()
+    if not devices:
+        raise RuntimeError(
+            "No local JAX devices in this process; can't read the device kind"
+        )
+    return str(devices[0].device_kind)
+
+
 def get_device_name(num_devices: int | None = None):
-    kind = jax.devices()[0].device_kind
+    kind = local_device_kind()
     if "TPU" not in kind:
         raise RuntimeError("Expected TPU devices")
     suffix = ""
@@ -201,6 +225,42 @@ class HbmBudget(NamedTuple):
     total_used: int
     cap: int
     available: int
+
+
+class HbmReserves(NamedTuple):
+    """HBM allocated after profile_run, which the KV-cache budget must leave
+    free. Its sum is what the budget subtracts.
+
+    All fields are bytes:
+      kv_connector:    what the KV connector allocates, such as the offload
+                       H2D staging pool.
+      lora_slot_write: what an adapter swap holds while it runs.
+      pp_handoff:      what the buffered pipeline hand-off's buffers take.
+      routed_experts:  what the routed-experts capture tables take.
+      megakernel:      what the megakernel's compiled steps and bind buffers
+                       take (allocated at capture_model).
+      draft_step:      the transients of a DFlash2 draft step, whose warmup
+                       runs only after the KV cache is sized.
+      draft_probs:     what probabilistic DSpark drafting holds: the buffer
+                       of draft distributions q, kept from precompile on,
+                       and while a step runs, one chunk's q, noise and draft
+                       logits and the q a verify chunk gathers.
+      encoder_rows:    what encoder outputs held by row handles take
+                       beyond vLLM's per-item outputs (their padding).
+      pcp_streaming:   peak single-layer scratch buffers for interleaved PCP
+                       streamed attention and GDN kernels, which profile_run
+                       skips on an empty KV cache.
+    """
+
+    kv_connector: int
+    lora_slot_write: int
+    pp_handoff: int
+    routed_experts: int
+    megakernel: int = 0
+    draft_step: int = 0
+    draft_probs: int = 0
+    encoder_rows: int = 0
+    pcp_streaming: int = 0
 
 
 def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget:
@@ -325,6 +385,24 @@ def tpu_bind_kv_cache(
         forward_context[layer_name].kv_cache = kv_cache
 
 
+_UNSET = object()
+
+
+@contextlib.contextmanager
+def override_attribute(obj: Any, name: str, value: Any) -> Iterator[None]:
+    """Shadow `obj.<name>` with `value` on the instance while the block runs,
+    then restore the instance's own value or, without one, its class's."""
+    previous = obj.__dict__.get(name, _UNSET)
+    setattr(obj, name, value)
+    try:
+        yield
+    finally:
+        if previous is _UNSET:
+            del obj.__dict__[name]
+        else:
+            setattr(obj, name, previous)
+
+
 def synchronize_device() -> None:
     """Synchronize the TPU hardware execution stream (Device Stream Barrier).
 
@@ -362,6 +440,32 @@ def synchronize_tensors(
     sync.synchronize(tensors=tensors, wait=wait)
 
 
+def record_fence_event() -> torch.Event:
+    """Records a TPU stream event that completes after all enqueued work.
+
+    Callers enqueue the writes they need fenced (for example with
+    `synchronize_tensors(..., wait=False)`) before recording.
+    """
+    # pyrefly: ignore[missing-attribute]
+    event = torch.tpu.Event()
+    event.record()
+    return event
+
+
+# Copied by `fresh_buffer` through bfloat16, which holds each of their non-NaN
+# values exactly. Not `float4_e2m1fn_x2`: it packs two values per element, and
+# a bfloat16 round trip corrupts it.
+_FLOAT8_DTYPES = frozenset(
+    {
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+        torch.float8_e8m0fnu,
+        torch.float8_e4m3fnuz,
+        torch.float8_e5m2fnuz,
+    }
+)
+
+
 def fresh_buffer(t: torch.Tensor) -> torch.Tensor:
     """Return a copy of `t` backed by a fresh device buffer of its own shape.
 
@@ -373,11 +477,57 @@ def fresh_buffer(t: torch.Tensor) -> torch.Tensor:
 
     `torch.empty(...).copy_(t)` is not enough: torch_tpu may satisfy a
     same-shape, same-dtype `copy_` by aliasing the destination's storage to
-    `t`'s base buffer, which keeps the shape mismatch. On TPU the `+ 0` forces
-    a real op whose output buffer has `t`'s logical shape. Other devices get a
-    plain contiguous clone (CPU has no `add` kernel for float8 dtypes).
+    `t`'s base buffer, which keeps the shape mismatch. On TPU a real op forces
+    an output buffer of `t`'s logical shape: `+ 0`, or for float8 a round trip
+    through bfloat16. Other devices get a plain contiguous clone (CPU has no
+    `add` kernel for float8 dtypes).
+
+    Float8 takes the round trip because torch_tpu builds since commit cf43c606
+    (google-pytorch/torch_tpu) have no float8 `add`, while casts stay
+    supported. Every non-NaN value comes back bit-identical; a NaN stays NaN
+    but may lose its sign or payload. A uint8 `+ 0` viewed back as float8 is no
+    substitute: the result is a dtype view, and a model loaded that way halted
+    at its first warmup step in torch_tpu's `tt_jit_execute_as_strided`
+    programs.
+
+    TODO: a plain clone once the pinned torch_tpu has the fix for
+    https://github.com/google-pytorch/torch_tpu/issues/7425.
     """
     out = torch.clone(t, memory_format=torch.contiguous_format)
     if out.device.type == "tpu":
-        out = out + 0
+        if out.dtype in _FLOAT8_DTYPES:
+            out = out.to(torch.bfloat16).to(out.dtype)
+        else:
+            out = out + 0
     return out
+
+
+class HostScheduleModel:
+    """Mixin for models that read ``AttentionMetadata.host_schedule``.
+
+    ``TPUModelRunner`` constructs ``HostScheduleSnapshot`` on non-PCP
+    steps (and all-zero snapshots on idle ``dp_lockstep`` non-PCP dummy
+    runs) only when the loaded model subclasses ``HostScheduleModel``.
+    """
+
+
+class TokenLookbackModel:
+    """Mixin requesting per-step host token lookback windows.
+
+    Set ``token_lookback_depth`` to the number of preceding token IDs per
+    request that ``TPUModelRunner`` stages and passes to ``model.forward`` as
+    ``lookback_token_ids`` (``int32[max_num_reqs, token_lookback_depth]``).
+    ``0`` disables lookback staging and omits the kwarg.
+
+    For each active request row at ``num_computed_tokens`` position ``start``,
+    column ``k`` (``0 <= k < token_lookback_depth``) holds the token ID at
+    position ``start - (k + 1)`` (reverse offset order). Positions outside
+    ``[0, max(num_prompt_tokens, replay_start))`` — including generated tokens
+    during normal decode — are filled with ``-1`` (``LOOKBACK_PAD_TOKEN_ID``);
+    unlike upstream vLLM v0.34.0's stateless path, models using this mixin are
+    expected to resolve generated history from device-side cache and only use
+    host lookback for prompt tokens and pre-``replay_start`` tokens skipped
+    during bounded replay.
+    """
+
+    token_lookback_depth: int = 0

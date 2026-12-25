@@ -20,8 +20,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from absl.testing import absltest, parameterized
+from jax import export
+from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
-from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import metadata
+from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
+    get_kv_cache_shape,
+    metadata,
+    streamindex_topk,
+)
 
 
 @pytest.mark.tpu_test
@@ -590,6 +596,52 @@ class ChunkedMetadataTest(parameterized.TestCase):
         """The empty branch has to agree with the schedule branch on shape."""
         meta_ = self._chunk_meta((0, 256, 512), start_seq_idx=0, end_seq_idx=0)
         np.testing.assert_array_equal(np.array(meta_.num_steps), [0, 0, 0])
+
+
+class StreamIndexLoweringTest(parameterized.TestCase):
+    """CPU-only deviceless TPU7x lowering tests for StreamIndex Top-K."""
+
+    @parameterized.named_parameters(
+        ("dsv4_decode_sal", 128, (32, 32, 32), (1, 128, 128), None, 1),
+        ("glm52_dcp4_sal", 256, (2, 8, 2), (1, 4, 128), 4, 4),
+    )
+    def test_sal_page_major_lowers_on_tpu7x(
+        self, page_size, bkv_p, bq_sz, uniform_q_len, cp_size
+    ):
+        """The SEQ_ALONG_LANE kernel lowers for TPU7x without a device."""
+        kv_layout = "seq_along_lane"
+        T, H, D, B, pps = 16, 32, 128, 4, max(bkv_p)
+        cache_shape = get_kv_cache_shape(B * pps, page_size, D, kv_layout)
+        args = (
+            jax.ShapeDtypeStruct((T, H, D), jnp.bfloat16),
+            jax.ShapeDtypeStruct((T, H), jnp.float32),
+            jax.ShapeDtypeStruct(cache_shape, jnp.uint8),
+            jax.ShapeDtypeStruct((B,), jnp.int32),
+            jax.ShapeDtypeStruct((B * pps,), jnp.int32),
+            jax.ShapeDtypeStruct((B + 1,), jnp.int32),
+            jax.ShapeDtypeStruct((3,), jnp.int32),
+        )
+
+        def _fn(*a):
+            return streamindex_topk(
+                *a,
+                k=128,
+                compression_ratio=1,
+                num_kv_pages_per_block=bkv_p,
+                num_queries_per_block=bq_sz,
+                kv_layout=kv_layout,
+                uniform_q_len=uniform_q_len,
+                cp_size=cp_size,
+                cp_rank=jnp.int32(0),
+                interleave_size=1,
+            )
+
+        mesh = AbstractMesh(
+            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+        )
+        with use_abstract_mesh(mesh):
+            exported = export.export(jax.jit(_fn), platforms=("tpu",))(*args)
+        self.assertIn("tpu_custom_call", exported.mlir_module())
 
 
 if __name__ == "__main__":

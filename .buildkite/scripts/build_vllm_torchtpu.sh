@@ -55,9 +55,11 @@
 #
 # Environment:
 #   VLLM_REPO          vLLM git remote (default: upstream vllm-project/vllm).
-#   VLLM_REF_OVERRIDE  Dev only: build this vLLM branch, tag or full SHA
-#                      instead of the pyproject.toml pin. Never set it for a
-#                      release; the result was not tested with this core.
+#   VLLM_REF_OVERRIDE  Build this vLLM branch, tag or full SHA instead of the
+#                      pyproject.toml pin: for dev builds, and for the wheel
+#                      lane, which passes the ref the CI image is built from.
+#                      Never set it for a release; the result was not tested
+#                      with this core.
 #   OUTPUT_DIR         Output directory (default: <repo-root>/dist). Old
 #                      vllm_torchtpu-* files are removed; core files are kept.
 #   KEEP_VLLM_SRC      Set to 1 to keep the patched clone for debugging.
@@ -73,9 +75,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TORCHTPU_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-# Provides get_vllm_commit_hash (the vLLM pin in pyproject.toml).
-# shellcheck source=/dev/null
-source "${SCRIPT_DIR}/configs/pipeline_config.sh"
 
 VLLM_REPO="${VLLM_REPO:-https://github.com/vllm-project/vllm.git}"
 OUTPUT_DIR="${OUTPUT_DIR:-${TORCHTPU_ROOT}/dist}"
@@ -106,7 +105,7 @@ usage() {
     echo "              e.g. X.Y.ZrcN -> both X.Y.ZrcN."
     echo ""
     echo "vLLM is built at the ref pinned in pyproject.toml (tag or full commit SHA)"
-    echo "(VLLM_REF_OVERRIDE=<ref> for dev builds only)."
+    echo "(VLLM_REF_OVERRIDE=<ref> for dev builds and the wheel lane; never a release)."
     echo ""
     echo "Examples: $0 X.Y.Z        # official release"
     echo "          $0 X.Y.ZrcN     # pre-release"
@@ -131,15 +130,6 @@ CORE_VERSION=$1
 WHEEL_VERSION="${CORE_VERSION}"
 [[ -n "${CORE_VERSION}" ]] || die "CORE_VERSION must not be empty."
 
-# The vLLM ref CI tested: the pin in pyproject.toml, unless overridden.
-PINNED_VLLM_REF="$(get_vllm_commit_hash)" \
-    || die "could not read the vLLM pin from ${TORCHTPU_ROOT}/pyproject.toml."
-VLLM_REF="${VLLM_REF_OVERRIDE:-${PINNED_VLLM_REF}}"
-if [[ "${VLLM_REF}" != "${PINNED_VLLM_REF}" ]]; then
-    echo "WARNING: building vLLM ${VLLM_REF} (VLLM_REF_OVERRIDE), not the" \
-         "pyproject.toml pin ${PINNED_VLLM_REF}. Do not publish this wheel." >&2
-fi
-
 # Make it absolute; the build runs from inside the temp clone.
 mkdir -p "${OUTPUT_DIR}"
 OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
@@ -161,6 +151,15 @@ for tool in cargo rustc; do
             "${WHEEL_PLATFORM_TAG}. Run without Rust on PATH."
     fi
 done
+
+# The vLLM ref CI tested: the pin in pyproject.toml, unless overridden.
+PINNED_VLLM_REF="$("${PYTHON}" "${SCRIPT_DIR}/bootstrap.py" vllm-pin)" \
+    || die "could not read the vLLM pin from ${TORCHTPU_ROOT}/pyproject.toml."
+VLLM_REF="${VLLM_REF_OVERRIDE:-${PINNED_VLLM_REF}}"
+if [[ "${VLLM_REF}" != "${PINNED_VLLM_REF}" ]]; then
+    echo "WARNING: building vLLM ${VLLM_REF} (VLLM_REF_OVERRIDE), not the" \
+         "pyproject.toml pin ${PINNED_VLLM_REF}. Do not publish this wheel." >&2
+fi
 
 # --- Temp workspace and cleanup ----------------------------------------------
 # Set up before cloning so the clone is always removed, even on failure.

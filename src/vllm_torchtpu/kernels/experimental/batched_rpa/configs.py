@@ -14,6 +14,7 @@
 
 import dataclasses
 import enum
+import math
 
 import jax
 import jax.numpy as jnp
@@ -52,6 +53,10 @@ class ModelConfigs:
         sm_scale: Softmax scaling factor.
         soft_cap: Soft-capping threshold for attention logits.
         sliding_window: Size of the sliding attention window.
+        causal: If False, every query attends to all of its sequence's KV
+            positions, including later ones in the same step (e.g. DFlash
+            draft blocks). With a sliding window, a query at position q sees
+            keys with |q - k| < sliding_window within [0, kv_len).
     """
 
     num_q_heads: int
@@ -61,6 +66,7 @@ class ModelConfigs:
     sm_scale: float = 1.0
     soft_cap: float | None = None
     sliding_window: int | None = None
+    causal: bool = True
 
     @property
     def num_q_heads_per_kv_head(self) -> int:
@@ -166,6 +172,7 @@ class ServingConfigs:
     kv_layout: KVLayout = KVLayout.HEAD_ALONG_SUBLANE
     smem_fraction_limit_for_schedule_generation: float = 0.33
     max_schedule_size_multiplier: int = 16
+    page_indices_window_size: int = 2048
     decode_query_size: int = 1
     cp_group_size: int | None = None
     attention_scope: AttentionScope = AttentionScope.FULL
@@ -264,7 +271,7 @@ class RpaConfigs:
         fixed_bytes = 0
         fixed_bytes += self.serve.num_seqs  # kv_lens
         fixed_bytes += self.serve.num_seqs + 1  # cu_q_lens
-        fixed_bytes += self.serve.num_seqs * self.serve.pages_per_seq  # page_indices
+        fixed_bytes += 2 * self.page_window_slot_len  # page_indices windows
         fixed_bytes += 3  # distribution
         fixed_bytes += self.block.batch_size  # lane_lengths
         fixed_bytes += 1  # actual_steps
@@ -296,6 +303,29 @@ class RpaConfigs:
         num_lanes = pltpu.get_tpu_info().num_lanes
         max_steps_ub = max(1, max_steps_ub // num_lanes) * num_lanes
         return int(max_steps_ub)
+
+    @property
+    def page_window_seqs(self) -> int:
+        """Sequences per page_indices DMA window: a power of two dividing num_seqs."""
+        max_rows = max(
+            1, self.serve.page_indices_window_size // self.serve.pages_per_seq
+        )
+        rows = 1 << (max_rows.bit_length() - 1)
+        return math.gcd(rows, self.serve.num_seqs)
+
+    @property
+    def page_window_entries(self) -> int:
+        return self.page_window_seqs * self.serve.pages_per_seq
+
+    @property
+    def page_window_slot_len(self) -> int:
+        """SMEM entries per window slot: lane-aligned, plus a lane group of slack
+        when the window itself is not."""
+        num_lanes = pltpu.get_tpu_info().num_lanes
+        entries = self.page_window_entries
+        return utils.align_to(entries, num_lanes) + (
+            num_lanes if entries % num_lanes else 0
+        )
 
     @property
     def bkv_p(self) -> int:
@@ -515,7 +545,13 @@ class RpaConfigs:
     @property
     def max_schedule_size_multiplier(self) -> int:
         # By default, setting an upper bound of ~5x the SMEM capacity on schedule.
-        return self.serve.max_schedule_size_multiplier
+        multiplier = self.serve.max_schedule_size_multiplier
+        # Without the causal triangle, a prefill visits every KV tile for every
+        # Q tile: about twice the steps. DECODE queries end the sequence, so the
+        # causal bound already covers every KV tile and needs no extra room.
+        if not self.model.causal and self.mode == RpaCase.MIXED:
+            multiplier *= 2
+        return multiplier
 
     def validate_inputs(
         self,
@@ -637,10 +673,28 @@ class RpaConfigs:
                     "Context Parallel does not support sliding window right now"
                 )
 
-        if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE:
-            bkv_sz = self.block.bkv_sz
-            page_size = self.serve.page_size
-            if bkv_sz % page_size != 0:
+        if self.model.sliding_window is not None and self.model.sliding_window <= 0:
+            raise ValueError(
+                f"Expected sliding_window > 0, got {self.model.sliding_window}."
+            )
+
+        # Non-causal attention: features whose non-causal semantics are undefined.
+        if not self.model.causal:
+            if self.serve.cp_group_size is not None:
                 raise NotImplementedError(
-                    f"SEQ_ALONG_LANE expects {bkv_sz=} to be aligned to {page_size=}."
+                    "Non-causal attention does not support Context Parallel."
                 )
+            if self.serve.attention_scope != AttentionScope.FULL:
+                raise NotImplementedError(
+                    "Non-causal attention only supports AttentionScope.FULL."
+                )
+
+        # The schedule maps KV block k_idx to tokens starting at k_idx * bkv_sz
+        # and to pages starting at k_idx * bkv_p, which only agree when bkv_sz
+        # is a multiple of page_size. This holds for both KV layouts.
+        bkv_sz = self.block.bkv_sz
+        page_size = self.serve.page_size
+        if bkv_sz % page_size != 0:
+            raise NotImplementedError(
+                f"BatchedRPA expects {bkv_sz=} to be aligned to {page_size=}."
+            )

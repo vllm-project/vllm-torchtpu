@@ -17,31 +17,26 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 import torch
-from vllm.v1.spec_decode.ngram_proposer import NgramProposer
+from vllm.v1.core.sched.output import SchedulerOutput
 
+from tests.runner.runner_input_test_utils import _fresh_metadata_manager
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
 )
+from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
 
 @pytest.mark.tpu_test
 def test_speculative_decoding_manager_metadata_indices(device):
-    # Mock TPUModelRunner
-    mock_runner = MagicMock()
-    mock_runner.device = device
-    mock_runner.arange_np = np.arange(100, dtype=np.int32)
-    mock_runner.num_tokens_paddings = [8, 16, 32, 64]
-
     # Mock CPU input IDs tensor
     # Total length is logits indices size
     # E.g., 10 scheduled tokens
     input_ids_cpu = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], dtype=torch.int32)
-    mock_runner.input_ids_cpu = input_ids_cpu
 
-    # Instantiate manager
-    manager = SpeculativeDecodingManager(mock_runner)
+    # Instantiate manager on a mock TPUModelRunner
+    manager = _fresh_metadata_manager(device, input_ids_cpu)
 
     # Mock input batch:
     # num_draft_tokens = [3, 2] (batch_size = 2)
@@ -102,10 +97,13 @@ def test_speculative_decoding_manager_metadata_indices(device):
     assert torch.equal(metadata.group_indices, expected_group_indices)
 
 
-def _make_manager_with_eagle3_drafter(num_reqs=2):
+def _make_manager_with_eagle3_drafter(num_reqs=2, dynamic_sd=False):
     mock_runner = MagicMock()
     mock_runner.input_batch.num_reqs = num_reqs
     mock_runner.speculative_config.method = "eagle3"
+    mock_runner.speculative_config.uses_dynamic_speculative_decoding.return_value = (
+        dynamic_sd
+    )
     mock_drafter = MagicMock(spec=Eagle3Proposer)
     mock_runner.drafter = mock_drafter
     mock_runner._async_drafter = mock_drafter
@@ -158,6 +156,41 @@ def test_propose_draft_token_ids_sync_device_seeded_caches_host_list():
     assert args[0] is None
     assert kwargs["return_device"] is False
     assert kwargs["next_tokens_per_chunk"] == ["chunk0"]
+
+
+@pytest.mark.parametrize(
+    ("dynamic_sd", "num_spec_tokens_to_schedule", "expected"),
+    [
+        (True, 0, [[], []]),
+        (True, 2, [[1, 2], [4, 5]]),
+        (True, 3, [[1, 2, 3], [4, 5, 6]]),
+        # Without a schedule the step's K is not read: SchedulerOutputs built
+        # by hand, as in warmup, leave it at 0.
+        (False, 0, [[1, 2, 3], [4, 5, 6]]),
+    ],
+)
+def test_propose_draft_token_ids_sync_cuts_drafts_to_dynamic_k(
+    dynamic_sd, num_spec_tokens_to_schedule, expected
+):
+    """Sync scheduling schedules every host draft it is handed, so a dynamic
+    speculative decoding schedule must cut them to the step's K."""
+    manager, mock_runner, mock_drafter = _make_manager_with_eagle3_drafter(
+        num_reqs=2, dynamic_sd=dynamic_sd
+    )
+    mock_runner.input_batch.req_ids = ["req-a", "req-b"]
+    mock_drafter.propose.return_value = [[1, 2, 3], [4, 5, 6]]
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.num_spec_tokens_to_schedule = num_spec_tokens_to_schedule
+
+    manager.propose_draft_token_ids(
+        sampled_token_ids=None,
+        scheduler_output=scheduler_output,
+        next_tokens_per_chunk=["chunk0"],
+    )
+
+    draft_token_ids = manager.take_draft_token_ids()
+    assert draft_token_ids is not None
+    assert draft_token_ids.draft_token_ids == expected
 
 
 def test_propose_draft_token_ids_async_spec_returns_device_tensor():
@@ -258,15 +291,6 @@ def test_propose_draft_token_ids_ngram_dispatches_correctly():
     mock_drafter.propose.assert_called_once_with(4, [[1], [2]], "NTS", "TIDS")
 
 
-def _fresh_metadata_manager(device, input_ids):
-    mock_runner = MagicMock()
-    mock_runner.device = device
-    mock_runner.arange_np = np.arange(100, dtype=np.int32)
-    mock_runner.num_tokens_paddings = [8, 16, 32, 64]
-    mock_runner.input_ids_cpu = input_ids
-    return SpeculativeDecodingManager(mock_runner)
-
-
 @pytest.mark.tpu_test
 def test_spec_decode_metadata_cache_hit_reuses_index_tensors(device):
     # Same (num_draft_tokens, cu_num_scheduled_tokens, padded_num_reqs) ->
@@ -316,7 +340,7 @@ def test_spec_decode_metadata_deferred_draft_token_ids(device):
             nd, cu, 4
         )
         assert ref.deferred_draft_token_ids_cpu is None
-        uploaded = md.upload_deferred_draft_token_ids(device)
+        uploaded = md.upload_deferred_draft_token_ids(manager.runner)
         assert uploaded.device.type == device.type
         assert torch.equal(uploaded.cpu(), ref.draft_token_ids.cpu())
 
@@ -350,3 +374,66 @@ def test_spec_decode_metadata_cache_miss_on_changed_inputs(device):
             f"{f} differs from uncached build"
         )
     assert np.array_equal(m2.draft_lengths_cpu, nd2)
+
+
+def _staged(runner):
+    return [host for host, _ in runner._unfenced_h2d_sources]
+
+
+_INDEX_FIELDS = (
+    "draft_lengths",
+    "target_logits_indices",
+    "bonus_logits_indices",
+    "final_logits_indices",
+    "segment_ids",
+    "group_indices",
+)
+
+
+def test_spec_decode_metadata_uploads_are_staged():
+    """Every upload of `get_spec_decode_metadata` goes through
+    `stage_h2d_upload`: each source is a host array built for the call, and a
+    non-blocking upload reads it after the call returns. On CPU an upload
+    returns its host tensor, so a staged upload is exactly a tensor held in
+    `_unfenced_h2d_sources`. A cache hit stages only `draft_token_ids`."""
+    input_ids = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], dtype=torch.int32)
+    manager = _fresh_metadata_manager(torch.device("cpu"), input_ids)
+    nd = np.array([3, 2], dtype=np.int32)
+    cu = np.array([4, 7], dtype=np.int32)
+
+    m1 = manager.get_spec_decode_metadata(nd, cu, 4)
+    staged = _staged(manager.runner)
+    assert len(staged) == 7
+    assert {id(getattr(m1, f)) for f in ("draft_token_ids", *_INDEX_FIELDS)} == {
+        id(t) for t in staged
+    }
+    assert m1.draft_token_ids.tolist()[:5] == [2, 3, 4, 6, 7]
+
+    manager.runner.input_ids_cpu = input_ids + 100
+    m2 = manager.get_spec_decode_metadata(nd.copy(), cu.copy(), 4)
+    staged = _staged(manager.runner)
+    assert len(staged) == 8
+    assert m2.draft_token_ids is staged[-1]
+    assert m2.draft_token_ids.tolist()[:5] == [102, 103, 104, 106, 107]
+
+
+def test_spec_decode_metadata_deferred_draft_upload_is_staged():
+    """With deferral, `get_spec_decode_metadata` stages no draft-token
+    upload, and `upload_deferred_draft_token_ids` stages the host copy, on
+    the uncached and the cached path."""
+    input_ids = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], dtype=torch.int32)
+    nd = np.array([3, 2], dtype=np.int32)
+    cu = np.array([4, 7], dtype=np.int32)
+    manager = _fresh_metadata_manager(torch.device("cpu"), input_ids)
+    runner = manager.runner
+    # The uncached build stages its 6 index tensors; a cache hit stages none.
+    for step_ids, index_uploads in ((input_ids, 6), (input_ids + 100, 0)):
+        runner.input_ids_cpu = step_ids
+        before = len(_staged(runner))
+        md = manager.get_spec_decode_metadata(nd, cu, 4, defer_draft_token_ids=True)
+        assert md.draft_token_ids is None
+        assert len(_staged(runner)) == before + index_uploads
+        uploaded = md.upload_deferred_draft_token_ids(runner)
+        assert len(_staged(runner)) == before + index_uploads + 1
+        assert uploaded is _staged(runner)[-1]
+        assert uploaded.tolist()[:5] == step_ids[[1, 2, 3, 5, 6]].tolist()

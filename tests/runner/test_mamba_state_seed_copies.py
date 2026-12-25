@@ -34,8 +34,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from model_features_test_utils import turn_on
 
 import vllm_torchtpu.runner.tpu_runner as runner_mod
+from vllm_torchtpu.gdn_pool_layout import PrefillCheckpointUnits
+from vllm_torchtpu.runner import spec_seed_rows
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 BLOCK_SIZE = 256
@@ -45,6 +48,15 @@ NUM_BLOCKS = 32
 _HAS_SPLIT = "_pool_block_split" in inspect.getsource(
     TPUModelRunner._collect_mamba_state_seed_copies
 )
+
+
+@pytest.fixture(autouse=True, params=[False, True], ids=["eager_seed", "fused_seed"])
+def spec_seed_rows_compiled(request, monkeypatch):
+    """Every selection test runs with SharedFeatures.spec_seed_rows_compiled
+    off (the default, eager per-group selection) and on (one program per
+    buffer set): both must stage the same pairs."""
+    turn_on(monkeypatch, spec_seed_rows_compiled=request.param)
+    return request.param
 
 
 def _table(block_rows, num_rows=16, num_cols=8):
@@ -127,7 +139,9 @@ def _make_self(
         "_pad_dev_to_bucket",
         "_expand_pool_split",
         "_spec_seed_sources",
+        "_spec_seed_copies",
         "_copy_mamba_state_blocks",
+        "_mamba_column_stride",
     ):
         setattr(ns, name, getattr(TPUModelRunner, name).__get__(ns))
     return ns, raws
@@ -948,3 +962,330 @@ def test_async_state_seed_keeps_actual_crossing_when_all_drafts_accepted():
     _collect(fake, _sched({"a": 4}))
     assert fake._mamba_state_pos["a"] == 1
     assert _real_pairs(fake._pending_mamba_state_copies[0]) == [(8, 6)]
+
+
+# --- internal prefill checkpoints -------------------------------------------
+#
+# A step that ends at seq_len has its prefill checkpoint block at column
+# cdiv(seq_len, B) - 2, one before the state column. It lies strictly between
+# the seed source (the previous state column) and destination (the new one),
+# so no seed copy reads or writes it in the step that exports it. The tables
+# below are the worker's append-only rows that MambaManager produces (vLLM
+# #59759 moves a spec block into the checkpoint column), scaled from B = 3072
+# to B = BLOCK_SIZE.
+
+_B = BLOCK_SIZE
+
+
+def _ckpt_units(drop_eagle_block):
+    return PrefillCheckpointUnits(
+        hash_block_size=_B,
+        cache_hit_alignment_tokens=_B,
+        mamba_block_size=_B,
+        alignment=64,
+        drop_eagle_block=drop_eagle_block,
+    )
+
+
+def _ckpt_block(units, row, computed, scheduled):
+    """The block the step's prefill checkpoint is exported into, or None."""
+    offsets = np.zeros(1, dtype=np.int32)
+    units.fill_offsets(offsets, np.array([computed + scheduled]), np.array([scheduled]))
+    if offsets[0] == 0:
+        return None
+    return row[(computed + scheduled - 1) // _B - 1]
+
+
+# (steps, drop_eagle_block): each step is (computed, scheduled, worker row
+# after the step's allocation, expected seed pairs, expect a checkpoint).
+_CKPT_LAYOUTS = {
+    # 8191 tokens in one chunk with MTP: [null, ckpt, state, spec]; the next
+    # verify step crosses from the state into the spec column.
+    "one_chunk_mtp": (
+        [
+            (0, 2 * _B + 255, [0, 4, 5, 6], [], True),
+            (2 * _B + 255, 2, [0, 4, 5, 6], [(5, 6)], False),
+        ],
+        True,
+    ),
+    # 22000 tokens as [15360, 22000] with MTP: chunk 2 relocates chunk 1's
+    # spec block 8 into its checkpoint column 6.
+    "two_chunks_mtp_relocated": (
+        [
+            (0, 5 * _B, [0, 0, 0, 6, 7, 8], [], True),
+            (5 * _B, 2 * _B + 41, [0, 0, 0, 6, 7, 8, 8, 11, 12], [(7, 11)], True),
+        ],
+        True,
+    ),
+    # 19456 tokens as [15360, 19456] without MTP: checkpoint at column 5.
+    "two_chunks_no_mtp": (
+        [
+            (0, 5 * _B, [0, 0, 0, 6, 7], [], True),
+            (5 * _B, _B + 85, [0, 0, 0, 6, 7, 9, 10], [(7, 10)], True),
+        ],
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("window", [1, 2])
+@pytest.mark.parametrize("layout", sorted(_CKPT_LAYOUTS))
+def test_prefill_checkpoint_block_is_never_a_seed_copy_operand(layout, window):
+    steps, drop_eagle_block = _CKPT_LAYOUTS[layout]
+    units = _ckpt_units(drop_eagle_block)
+    fake, _ = _make_self(
+        ["a"],
+        [0],
+        [[[0]]],
+        num_cols=12,
+        ckpt_window=window,
+        # Prefill steps leave every read offset at 0.
+        read_offsets=(
+            torch.zeros(NUM_BLOCKS, dtype=torch.int32) if window > 1 else None
+        ),
+    )
+    table = fake.input_batch.block_table[1].get_cpu_tensor()
+    for computed, scheduled, row, expected_pairs, expect_ckpt in steps:
+        fake.input_batch.num_computed_tokens_cpu[0] = computed
+        table[0, : len(row)] = torch.tensor(row, dtype=torch.int32)
+        fake._pending_mamba_state_copies = []
+
+        _collect(fake, _sched({"a": scheduled}))
+
+        pairs = [
+            pair
+            for staged in fake._pending_mamba_state_copies
+            for pair in _real_pairs(staged)
+        ]
+        assert pairs == expected_pairs
+        ckpt = _ckpt_block(units, row, computed, scheduled)
+        assert (ckpt is not None) == expect_ckpt
+        if ckpt is not None:
+            assert ckpt != 0
+            assert all(ckpt not in pair for pair in pairs)
+
+
+@pytest.mark.parametrize("split", [1, 2, 3])
+@pytest.mark.parametrize("num_crossings", [1, 5, 9])
+def test_spec_seed_copies_split_lands_on_bucket_ladder(split, num_crossings):
+    offsets = torch.zeros(128, dtype=torch.int32)
+    offsets[10] = 2
+    fake, _ = _spec_self(0, window=3, split=split)
+    fake.mamba_slot_read_offsets = offsets
+    rows = []
+    expected_pairs = []
+    for i in range(num_crossings):
+        base = 10 + 4 * i
+        new_owner = int(i % 2 == 1)
+        dst = base + 3
+        ckpts = [base, base + 1, base + 2]
+        rows.append([base, new_owner, 1, dst, *ckpts])
+        picked = ckpts[0] if new_owner else ckpts[int(offsets[base])]
+        for j in range(split):
+            expected_pairs.append((picked * split + j, dst * split + j))
+
+    src_t, dst_t = fake._spec_seed_copies(rows, window=3)
+    expected_len = TPUModelRunner._bucket_len(num_crossings * split)
+    assert src_t.shape == (expected_len,)
+    assert dst_t.shape == (expected_len,)
+    actual_pairs = [(s, d) for s, d in zip(src_t.tolist(), dst_t.tolist()) if s or d]
+    assert actual_pairs == expected_pairs
+
+
+def _seed_rows_case(split):
+    """Read offsets, packed rows and out_len of a live and a new owner."""
+    offsets = torch.zeros(32, dtype=torch.int32)
+    offsets[5] = 2
+    offsets[10] = 1
+    rows = [
+        spec_seed_rows.spec_row(5, False, 8, [5, 6, 7]),  # offset 2 -> block 7
+        spec_seed_rows.spec_row(10, True, 13, [10, 11, 12]),  # new owner -> 10
+    ]
+    out_len = TPUModelRunner._bucket_len(len(rows) * split)
+    packed = spec_seed_rows.pack_rows(rows, out_len, split, window=3)
+    assert tuple(packed.shape) == spec_seed_rows.packed_shape(out_len, split, 3)
+    return offsets, packed, out_len
+
+
+@pytest.mark.parametrize("split", [1, 2, 3])
+def test_spec_seed_rows_impl_fullgraph_compile(split):
+    offsets, packed, out_len = _seed_rows_case(split)
+    ref_src, ref_dst = spec_seed_rows.spec_seed_rows_impl(
+        offsets, packed, split, out_len
+    )
+    compiled = torch.compile(
+        spec_seed_rows.spec_seed_rows_impl,
+        backend="eager",
+        fullgraph=True,
+        dynamic=False,
+    )
+    got_src, got_dst = compiled(offsets, packed, split, out_len)
+    assert torch.equal(got_src, ref_src)
+    assert torch.equal(got_dst, ref_dst)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("split", [1, 2])
+def test_spec_seed_rows_compiled_on_tpu_matches_reference(split):
+    import torch_tpu  # noqa: F401
+
+    offsets, packed, out_len = _seed_rows_case(split)
+    ref_src, ref_dst = spec_seed_rows.spec_seed_rows_impl(
+        offsets, packed, split, out_len
+    )
+    device = torch.device("tpu")
+    got_src, got_dst = runner_mod._spec_seed_rows_compiled(
+        offsets.to(device), packed.to(device), split, out_len
+    )
+    assert torch.equal(got_src.cpu(), ref_src)
+    assert torch.equal(got_dst.cpu(), ref_dst)
+
+
+@pytest.mark.parametrize("split", [1, 2, 3])
+def test_precompile_mamba_rollback_helpers_warms_spec_seed_ladder(
+    monkeypatch, split, spec_seed_rows_compiled
+):
+    from contextlib import nullcontext
+
+    from vllm_torchtpu.runner import tpu_runner
+
+    warmed_spec_shapes: set[tuple[tuple[int, int], int, int]] = set()
+    monkeypatch.setattr(
+        tpu_runner,
+        "_rollback_offsets_seed_compiled",
+        lambda offsets, dst: None,
+    )
+    monkeypatch.setattr(
+        tpu_runner,
+        "_rollback_offsets_migrate_compiled",
+        lambda offsets, src, dst: None,
+    )
+    monkeypatch.setattr(
+        tpu_runner,
+        "_spec_seed_rows_compiled",
+        lambda offsets, packed, sp, out_len: warmed_spec_shapes.add(
+            (tuple(packed.shape), sp, out_len)
+        ),
+    )
+
+    window = 3
+    max_num_reqs = 6
+    fake, _ = _spec_self(0, window=window, split=split)
+    fake.mamba_slot_read_offsets = torch.zeros(128, dtype=torch.int32)
+    fake.max_num_reqs = max_num_reqs
+    fake.kv_cache_config = None
+    fake._precompile_timed = lambda _label: nullcontext()
+    TPUModelRunner._precompile_mamba_rollback_helpers(fake)
+    if not spec_seed_rows_compiled:
+        # Off: the program is never built, so nothing is warmed for it.
+        assert warmed_spec_shapes == set()
+        return
+
+    num_groups = len(fake._mamba_copy_plan)
+    observed_shapes: set[tuple[tuple[int, int], int, int]] = set()
+    monkeypatch.setattr(
+        spec_seed_rows,
+        "spec_seed_rows_impl",
+        lambda offsets, packed, sp, out_len: (
+            observed_shapes.add((tuple(packed.shape), sp, out_len))
+            or (
+                torch.zeros(out_len, dtype=torch.int32),
+                torch.zeros(out_len, dtype=torch.int32),
+            )
+        ),
+    )
+    for count in range(1, num_groups * max_num_reqs + 1):
+        rows = [[10, 0, 1, 13, 10, 11, 12] for _ in range(count)]
+        fake._spec_seed_copies(rows, window=window)
+
+    assert observed_shapes <= warmed_spec_shapes
+
+
+def test_precompile_mamba_rollback_helpers_skips_spec_seed_ladder_without_plan(
+    monkeypatch, spec_seed_rows_compiled
+):
+    """Outside align mode the copy plan is empty and the collector returns
+    before any selection, so the warm-up builds no seed-row program."""
+    from contextlib import nullcontext
+
+    from vllm_torchtpu.runner import tpu_runner
+
+    warmed = []
+    monkeypatch.setattr(tpu_runner, "_rollback_offsets_seed_compiled", lambda *a: None)
+    monkeypatch.setattr(
+        tpu_runner, "_rollback_offsets_migrate_compiled", lambda *a: None
+    )
+    monkeypatch.setattr(
+        tpu_runner, "_spec_seed_rows_compiled", lambda *a: warmed.append(a)
+    )
+    fake, _ = _spec_self(0, window=3)
+    fake._mamba_copy_plan = []
+    fake.mamba_slot_read_offsets = torch.zeros(128, dtype=torch.int32)
+    fake.max_num_reqs = 6
+    fake.kv_cache_config = None
+    fake._precompile_timed = lambda _label: nullcontext()
+    TPUModelRunner._precompile_mamba_rollback_helpers(fake)
+    assert warmed == []
+
+
+def test_spec_seed_rows_join_groups_on_one_buffer_set(spec_seed_rows_compiled):
+    """Feature on: two mamba groups on the same raw buffers are selected by
+    one `_spec_seed_copies` call holding both groups' rows, and the eager
+    `_spec_seed_sources` never runs."""
+    if not spec_seed_rows_compiled:
+        pytest.skip("feature-on path")
+    read_offsets = torch.zeros(NUM_BLOCKS, dtype=torch.int32)
+    read_offsets[10] = 2
+    fake, raws = _make_self(
+        ["a"],
+        [BLOCK_SIZE],
+        [[[10, 11, 12, 13]], [[20, 21, 22, 23]]],
+        state_pos={"a": 0},
+        ckpt_window=3,
+        read_offsets=read_offsets,
+    )
+    shared = [raws[0]]
+    fake._mamba_copy_plan = [(1, shared), (2, shared)]
+    calls = []
+    real = fake._spec_seed_copies
+
+    def record(rows, window):
+        calls.append([list(r) for r in rows])
+        return real(rows, window)
+
+    def eager(*_args):
+        raise AssertionError("eager selection ran with the feature on")
+
+    fake._spec_seed_copies = record
+    fake._spec_seed_sources = eager
+    _collect(fake, _sched({"a": 1}))
+    assert calls == [
+        [
+            spec_seed_rows.spec_row(10, False, 11, [10, 11, 12]),
+            spec_seed_rows.spec_row(20, False, 21, [20, 21, 22]),
+        ]
+    ]
+    assert len(fake._pending_mamba_state_copies) == 1
+    staged_raws, *_ = fake._pending_mamba_state_copies[0]
+    assert staged_raws is shared
+    assert _real_pairs(fake._pending_mamba_state_copies[0]) == [(12, 11), (20, 21)]
+
+
+def test_spec_seed_source_read_before_destination_offset_reset():
+    """A crossing whose state block is another crossing's destination reads
+    its offset before `_rollback_offsets_seed` zeroes that destination, on
+    both paths (the eager path selects inside the group loop)."""
+    read_offsets = torch.zeros(NUM_BLOCKS, dtype=torch.int32)
+    read_offsets[11] = 2
+    fake, _ = _make_self(
+        ["a", "b"],
+        [BLOCK_SIZE, BLOCK_SIZE],
+        [[[10, 11, 12, 13], [11, 20, 21, 22]]],
+        state_pos={"a": 0, "b": 0},
+        ckpt_window=3,
+        read_offsets=read_offsets,
+    )
+    _collect(fake, _sched({"a": 1, "b": 1}))
+    # a: offset 0 on block 10 -> source 10; b: offset 2 on block 11 -> 21.
+    assert _real_pairs(fake._pending_mamba_state_copies[0]) == [(10, 11), (21, 20)]
+    assert int(fake.mamba_slot_read_offsets[11]) == 0

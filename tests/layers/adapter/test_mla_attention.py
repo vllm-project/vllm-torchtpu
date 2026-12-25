@@ -657,7 +657,7 @@ def test_sparse_mla_op_reads_admission_when_traced(allowed):
         patch.object(
             attention_adapter,
             "get_vllm_model_wrapper_context",
-            return_value=SimpleNamespace(mesh="mesh"),
+            return_value=SimpleNamespace(mesh="mesh", vllm_config=None),
         ),
         patch(
             "vllm_torchtpu.layers.core.attention_interface.sparse_mla_attention"
@@ -669,6 +669,49 @@ def test_sparse_mla_op_reads_admission_when_traced(allowed):
             layer.allow_masked_dense = allowed
         captured["core"](*range(11))
     assert core.call_args.kwargs["allow_masked_dense"] is bool(allowed)
+
+
+@pytest.mark.parametrize(
+    "additional_config, expected",
+    [({}, True), ({"tpu_sparse_mla_sc_gather_ring": False}, False)],
+)
+def test_sparse_mla_op_passes_the_gather_ring_setting(additional_config, expected):
+    """`tpu_sparse_mla_sc_gather_ring` in `--additional-config` reaches the
+    interface as `sparsecore_gather_ring`; unset keeps the ring."""
+    impl, layer, _, _ = _make_impl_and_layer()
+    layer.layer_name = "model.layers.0.self_attn.attn"
+    layer.scale = 0.125
+    layer.kv_cache_quantized_dtype = None
+    captured = {}
+
+    def jax_op(name, fn, **kwargs):
+        captured["core"] = fn
+        return MagicMock()
+
+    vllm_config = SimpleNamespace(additional_config=additional_config)
+    with (
+        patch.object(attention_adapter.pallas, "jax_op", side_effect=jax_op),
+        patch.object(
+            attention_adapter,
+            "get_vllm_model_wrapper_context",
+            return_value=SimpleNamespace(mesh="mesh", vllm_config=vllm_config),
+        ),
+        patch(
+            "vllm_torchtpu.layers.core.attention_interface.sparse_mla_attention"
+        ) as core,
+    ):
+        impl._build_sparse_mla_op(layer)
+        layer.mla_kv_spec = ("nope_spec", "rope_spec")
+        captured["core"](*range(11))
+    assert core.call_args.kwargs["sparsecore_gather_ring"] is expected
+
+
+def test_gather_ring_setting_defaults_on_and_rejects_non_bool():
+    assert attention_adapter.sparse_mla_sc_gather_ring(None) is True
+    with pytest.raises(ValueError, match="tpu_sparse_mla_sc_gather_ring"):
+        attention_adapter.sparse_mla_sc_gather_ring(
+            SimpleNamespace(additional_config={"tpu_sparse_mla_sc_gather_ring": "0"})
+        )
 
 
 @pytest.mark.parametrize(
@@ -718,6 +761,7 @@ def test_mla_requires_declared_g_proj():
 def test_mla_weight_layout_is_restored_on_error(layout):
     attention = VllmMLAAttention.__new__(VllmMLAAttention)
     torch.nn.Module.__init__(attention)
+    attention.dcp_q_replicate = False
     attention.kv_b_proj = torch.nn.Module()
     weight = torch.arange(6, dtype=torch.float32).reshape(2, 3)
     parameter_name = "weight_packed" if layout == "packed" else "weight"
@@ -727,7 +771,7 @@ def test_mla_weight_layout_is_restored_on_error(layout):
     if layout == "flipped":
         setattr(attention.kv_b_proj, WEIGHT_FLIPPED_ATTR, True)
 
-    def upstream_process(act_dtype):
+    def upstream_process():
         observed = getattr(attention.kv_b_proj, parameter_name)
         expected = weight.T if layout == "flipped" else weight
         torch.testing.assert_close(observed, expected)
@@ -740,8 +784,82 @@ def test_mla_weight_layout_is_restored_on_error(layout):
         ),
         pytest.raises(RuntimeError, match="upstream weight processing failed"),
     ):
-        attention.process_weights_after_loading(torch.float32)
+        attention.process_weights_after_loading()
     torch.testing.assert_close(getattr(attention.kv_b_proj, parameter_name), weight)
+
+
+@pytest.mark.parametrize("with_scale", [False, True])
+def test_qrep_gather_replaces_the_parameter_upstream_registers(with_scale):
+    """Under qrep, upstream MLAAttention.process_weights_after_loading leaves
+    W_UK_T_dcp_qrep registered as a Parameter; the TPU gather must replace it
+    with one, since a module refuses a plain tensor under that name."""
+    attention = VllmMLAAttention.__new__(VllmMLAAttention)
+    torch.nn.Module.__init__(attention)
+    attention.dcp_q_replicate = True
+    w_uk_t = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+    attention.W_UK_T = torch.nn.Parameter(w_uk_t, requires_grad=False)
+    if with_scale:
+        attention.W_UK_T_scale = torch.nn.Parameter(
+            torch.ones(2, 1, 4), requires_grad=False
+        )
+    # What upstream's replace_parameter leaves behind.
+    attention.W_UK_T_dcp_qrep = torch.nn.Parameter(
+        torch.zeros(4, 3, 4), requires_grad=False
+    )
+    group = SimpleNamespace(
+        world_size=2, all_gather=lambda t, dim: torch.cat([t, t + 100], dim=dim)
+    )
+    with patch(
+        "vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op.get_dcp_group",
+        return_value=group,
+    ):
+        attention._gather_dcp_qrep_weights()
+    assert isinstance(attention.W_UK_T_dcp_qrep, torch.nn.Parameter)
+    torch.testing.assert_close(
+        attention.W_UK_T_dcp_qrep, torch.cat([w_uk_t, w_uk_t + 100])
+    )
+    if with_scale:
+        assert isinstance(attention.W_UK_T_dcp_qrep_scale, torch.nn.Parameter)
+        assert attention.W_UK_T_dcp_qrep_scale.shape == (4, 1, 4)
+    else:
+        assert attention.W_UK_T_dcp_qrep_scale is None
+
+
+def test_no_qrep_leaves_no_replicated_weights():
+    attention = VllmMLAAttention.__new__(VllmMLAAttention)
+    torch.nn.Module.__init__(attention)
+    attention.dcp_q_replicate = False
+    attention._gather_dcp_qrep_weights()
+    assert attention.W_UK_T_dcp_qrep is None
+    assert attention.W_UK_T_dcp_qrep_scale is None
+
+
+def test_upstream_weight_processing_runs_without_qrep():
+    """Upstream would gather W_UK_T across DCP as well; it must see the flag
+    off, and the flag must come back whether or not upstream raises."""
+    attention = VllmMLAAttention.__new__(VllmMLAAttention)
+    torch.nn.Module.__init__(attention)
+    attention.kv_b_proj = torch.nn.Module()
+    attention.kv_b_proj.register_parameter(
+        "weight", torch.nn.Parameter(torch.zeros(2, 3))
+    )
+    attention.dcp_q_replicate = True
+    seen = []
+
+    def upstream_process():
+        seen.append(attention.dcp_q_replicate)
+        raise RuntimeError("stop after upstream")
+
+    with (
+        patch(
+            "vllm.model_executor.layers.attention.mla_attention.MLAAttention.process_weights_after_loading",
+            side_effect=upstream_process,
+        ),
+        pytest.raises(RuntimeError, match="stop after upstream"),
+    ):
+        attention.process_weights_after_loading()
+    assert seen == [False]
+    assert attention.dcp_q_replicate is True
 
 
 def test_mla_flipped_projection_requires_weight():
@@ -750,7 +868,7 @@ def test_mla_flipped_projection_requires_weight():
     attention.kv_b_proj = torch.nn.Module()
     setattr(attention.kv_b_proj, WEIGHT_FLIPPED_ATTR, True)
     with pytest.raises(AttributeError, match="weight"):
-        attention.process_weights_after_loading(torch.float32)
+        attention.process_weights_after_loading()
 
 
 @pytest.mark.parametrize(
@@ -987,7 +1105,7 @@ def test_mla_forward_qrep_skips_the_gather_and_absorbs_group_heads(monkeypatch):
         )
     )
 
-    def _explode(*_args):
+    def _explode(*_args, **_kw):
         raise AssertionError("qrep must not all-gather the query heads")
 
     monkeypatch.setattr(attention_adapter, "all_gather_heads", _explode)
@@ -1037,7 +1155,7 @@ def test_mla_forward_without_qrep_still_gathers(monkeypatch):
     monkeypatch.setattr(
         attention_adapter,
         "all_gather_heads",
-        lambda t: (gathered.append(t), t.repeat(1, dcp_size, 1))[1],
+        lambda t, **_kw: (gathered.append(t), t.repeat(1, dcp_size, 1))[1],
     )
     monkeypatch.setattr(
         attention_adapter,
@@ -1064,7 +1182,7 @@ def test_mla_forward_without_qrep_still_gathers(monkeypatch):
     monkeypatch.setattr(
         attention_adapter,
         "all_gather_q_nope_pe_heads",
-        lambda nope, pe, rank: (
+        lambda nope, pe, rank, **_kw: (
             fused_calls.append((nope, pe, rank)),
             (nope.repeat(1, dcp_size, 1), pe.repeat(1, dcp_size, 1)),
         )[1],
@@ -1086,7 +1204,7 @@ def test_mla_forward_without_qrep_still_gathers(monkeypatch):
     monkeypatch.setattr(
         attention_adapter,
         "all_gather_heads",
-        lambda t: (unfused_calls.append(t), t.repeat(1, dcp_size, 1))[1],
+        lambda t, **_kw: (unfused_calls.append(t), t.repeat(1, dcp_size, 1))[1],
     )
     impl.forward(
         layer=layer,
@@ -1383,18 +1501,23 @@ def test_sparse_attn_indexer_streamidx_op_xla_has_sal_equivalence(monkeypatch):
     # `__getattr__`, so it raises on a module dict without the name.
     if "VLLM_TPU_INDEXER_KV_CACHE_MODE" in vars(envs):
         monkeypatch.delattr(envs, "VLLM_TPU_INDEXER_KV_CACHE_MODE")
+    # The mode comes only from the attribute: with the variable unset, an op
+    # that re-read the environment would get the default ("sal") and fail the
+    # "xla" and "has" cases below.
+    monkeypatch.delenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", raising=False)
     results = {}
     for mode, init_cache in [
         ("xla", init_has),
         ("has", init_has),
         ("sal", init_sal),
     ]:
-        monkeypatch.setenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", mode)
         indexer = mla_attention_op.VllmTPUSparseAttnIndexer.__new__(
             mla_attention_op.VllmTPUSparseAttnIndexer
         )
         indexer.topk_tokens = topk
+        indexer.pcp_size = 1
         indexer.k_cache = SimpleNamespace(prefix="model.layers.0.indexer")
+        indexer.kv_cache_mode = mode
         indexer._build_streamidx_op()
         assert captured["donate_argnums"] == (2,)
         new_cache, topk_out = captured["fn"](
@@ -1526,6 +1649,302 @@ def test_cp_scatter_indexer_k_xla_has_sal_equivalence(monkeypatch):
             kv_layout=KVLayout.SEQ_ALONG_LANE,
             **common_kw,
         )
+
+
+def _pcp_dcp_vllm_config(pcp_size: int, dcp_size: int) -> SimpleNamespace:
+    return SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=8192),
+        parallel_config=SimpleNamespace(
+            prefill_context_parallel_size=pcp_size,
+            decode_context_parallel_size=dcp_size,
+            cp_kv_cache_interleave_size=4,
+        ),
+    )
+
+
+def _patch_default_indexer_sal_env(monkeypatch):
+    import importlib
+
+    st_mod = importlib.import_module(
+        "vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk"
+    )
+    monkeypatch.setattr(st_mod, "_INDEXER_KV_LAYOUT_FALLBACK_LOGGED", set())
+    monkeypatch.delenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", raising=False)
+    monkeypatch.setattr(envs, "VLLM_TPU_INDEXER_KV_CACHE_MODE", "sal")
+    monkeypatch.setattr(envs, "TPU_USE_RAIDEN_KV_CACHE_MANAGER", False)
+    monkeypatch.setattr(envs, "TPU_RAIDEN_GLM_ADMISSION", False)
+    return st_mod
+
+
+def _patch_sparse_indexer_base_init(monkeypatch):
+    from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op
+
+    def _fake_indexer_init(self, *_a, **_kw):
+        torch.nn.Module.__init__(self)
+        self.topk_tokens = 4
+        self.k_cache = SimpleNamespace(prefix="model.layers.0.indexer")
+
+    monkeypatch.setattr(
+        mla_attention_op.SparseAttnIndexer, "__init__", _fake_indexer_init
+    )
+    return mla_attention_op
+
+
+def test_indexer_kv_layout_pcp(monkeypatch, caplog):
+    """PCP (`pcp_enabled=True`) downgrades default 'sal' to HAS with a one-time
+    warning and rejects explicit 'sal', while leaving explicit 'has'/'xla' on
+    HAS and non-PCP on SEQ_ALONG_LANE."""
+    import logging
+
+    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import KVLayout
+
+    caplog.set_level(logging.INFO)
+    st_mod = _patch_default_indexer_sal_env(monkeypatch)
+
+    assert st_mod.indexer_kv_layout(256, pcp_enabled=False) == KVLayout.SEQ_ALONG_LANE
+
+    caplog.clear()
+    assert (
+        st_mod.indexer_kv_layout(256, pcp_enabled=True) == KVLayout.HEAD_ALONG_SUBLANE
+    )
+    assert (
+        st_mod.indexer_kv_layout(256, pcp_enabled=True) == KVLayout.HEAD_ALONG_SUBLANE
+    )
+    warnings = [
+        r.message
+        for r in caplog.records
+        if "prefill_context_parallel_size > 1" in r.message
+    ]
+    assert len(warnings) == 1
+
+    monkeypatch.setenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", "sal")
+    with pytest.raises(ValueError, match="prefill_context_parallel_size > 1"):
+        st_mod.indexer_kv_layout(256, pcp_enabled=True)
+    for explicit_mode in ("has", "xla"):
+        monkeypatch.setenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", explicit_mode)
+        monkeypatch.setattr(envs, "VLLM_TPU_INDEXER_KV_CACHE_MODE", explicit_mode)
+        assert (
+            st_mod.indexer_kv_layout(256, pcp_enabled=True)
+            == KVLayout.HEAD_ALONG_SUBLANE
+        )
+
+
+@pytest.mark.parametrize(
+    "pcp_size, dcp_size, expected_pcp_kv_gather, expected_pcp_size",
+    [
+        (1, 8, False, 1),
+        (2, 8, True, 2),
+        (2, 1, False, 1),
+    ],
+)
+def test_mla_backend_impl_pcp_kv_gather_flag(
+    monkeypatch,
+    pcp_size,
+    dcp_size,
+    expected_pcp_kv_gather,
+    expected_pcp_size,
+):
+    """PallasMLAttentionBackendImpl gates pcp_kv_gather on pcp_size > 1 and
+    dcp_size > 1."""
+    monkeypatch.setattr(attention_adapter, "get_or_create_dcp_mesh", lambda: "dcp_mesh")
+    monkeypatch.setattr(
+        attention_adapter,
+        "get_current_vllm_config_or_none",
+        lambda: _pcp_dcp_vllm_config(pcp_size, dcp_size),
+    )
+    impl = PallasMLAttentionBackendImpl(
+        num_heads=16,
+        head_size=576,
+        scale=1.0,
+        num_kv_heads=1,
+        alibi_slopes=None,
+        sliding_window=None,
+        kv_cache_dtype="fp8",
+        logits_soft_cap=None,
+        attn_type="decoder",
+        kv_sharing_target_layer_name=None,
+        kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        qk_head_dim=192,
+        v_head_dim=128,
+    )
+    assert impl.pcp_kv_gather is expected_pcp_kv_gather
+    assert impl.pcp_size == expected_pcp_size
+
+
+@pytest.mark.parametrize(
+    "pcp_size, dcp_size, expected_layout",
+    [
+        (1, 8, "SEQ_ALONG_LANE"),
+        (2, 8, "HEAD_ALONG_SUBLANE"),
+    ],
+)
+def test_indexer_backend_kv_cache_shape_pcp(
+    monkeypatch,
+    pcp_size,
+    dcp_size,
+    expected_layout,
+):
+    """VllmTPUDeepseekV32IndexerBackend.get_kv_cache_shape keys layout on
+    prefill_context_parallel_size > 1."""
+    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
+        KVLayout,
+        get_kv_cache_shape,
+    )
+    from vllm_torchtpu.layers.adapter.attention import (
+        VllmTPUDeepseekV32IndexerBackend,
+    )
+
+    _patch_default_indexer_sal_env(monkeypatch)
+    monkeypatch.setattr(
+        attention_adapter,
+        "get_current_vllm_config_or_none",
+        lambda: _pcp_dcp_vllm_config(pcp_size, dcp_size),
+    )
+    assert VllmTPUDeepseekV32IndexerBackend.get_kv_cache_shape(
+        4, 256, 1, 128
+    ) == get_kv_cache_shape(4, 256, 128, KVLayout[expected_layout])
+
+
+@pytest.mark.parametrize(
+    "pcp_size, dcp_size, expected_pcp_kv_gather",
+    [
+        (1, 8, False),
+        (2, 8, True),
+        (2, 1, False),
+    ],
+)
+def test_sparse_attn_indexer_init_pcp(
+    monkeypatch,
+    pcp_size,
+    dcp_size,
+    expected_pcp_kv_gather,
+):
+    """VllmTPUSparseAttnIndexer.__init__ derives pcp_size and pcp_kv_gather
+    from parallel_config."""
+    _patch_default_indexer_sal_env(monkeypatch)
+    mla_attention_op = _patch_sparse_indexer_base_init(monkeypatch)
+    monkeypatch.setattr(
+        mla_attention_op,
+        "get_current_vllm_config_or_none",
+        lambda: _pcp_dcp_vllm_config(pcp_size, dcp_size),
+    )
+    stream_op = MagicMock(return_value="stream_op")
+    dcp_op = MagicMock(return_value="dcp_op")
+    pcp_op = MagicMock(return_value="pcp_prefill_op")
+    monkeypatch.setattr(
+        mla_attention_op.VllmTPUSparseAttnIndexer, "_build_streamidx_op", stream_op
+    )
+    monkeypatch.setattr(
+        mla_attention_op.VllmTPUSparseAttnIndexer, "_build_streamidx_dcp_op", dcp_op
+    )
+    monkeypatch.setattr(
+        mla_attention_op.VllmTPUSparseAttnIndexer,
+        "_build_pcp_prefill_topk_op",
+        pcp_op,
+    )
+
+    indexer = mla_attention_op.VllmTPUSparseAttnIndexer()
+    assert indexer.pcp_size == pcp_size
+    assert indexer.pcp_kv_gather is expected_pcp_kv_gather
+    stream_op.assert_called_once_with()
+    if dcp_size > 1:
+        dcp_op.assert_called_once_with(dcp_size, 4)
+    else:
+        dcp_op.assert_not_called()
+    if expected_pcp_kv_gather:
+        pcp_op.assert_called_once_with(dcp_size, pcp_size, 4, 8192)
+        assert indexer.topk_op_pcp_prefill == "pcp_prefill_op"
+    else:
+        pcp_op.assert_not_called()
+        assert not hasattr(indexer, "topk_op_pcp_prefill")
+
+
+@pytest.mark.parametrize(
+    "pcp_size, expected_pcp_enabled, expected_layout_name",
+    [
+        (1, False, "SEQ_ALONG_LANE"),
+        (2, True, "HEAD_ALONG_SUBLANE"),
+    ],
+)
+def test_sparse_attn_indexer_op_builders_match_cache_layout_under_pcp(
+    monkeypatch, pcp_size, expected_pcp_enabled, expected_layout_name
+):
+    """_build_streamidx_op and _build_streamidx_dcp_op forward pcp_enabled
+    from self.pcp_size > 1 to _resolve_indexer_kv_cache_mode and match
+    VllmTPUDeepseekV32IndexerBackend.get_kv_cache_shape."""
+    import jax
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import KVLayout
+    from vllm_torchtpu.layers.adapter.attention import (
+        VllmTPUDeepseekV32IndexerBackend,
+    )
+
+    _patch_default_indexer_sal_env(monkeypatch)
+    mla_attention_op = _patch_sparse_indexer_base_init(monkeypatch)
+    monkeypatch.setattr(mla_attention_op, "_INDEXER_KV_CACHE_FALLBACK_LOGGED", set())
+    monkeypatch.setattr(mla_attention_op, "_INDEXER_KV_CACHE_INFO_LOGGED", set())
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+
+    class _StopAfterResolve(Exception):
+        pass
+
+    captured = {}
+
+    def _capture_op(key):
+        def _register(_name, fn, **_kwargs):
+            captured[key] = fn
+            op = MagicMock()
+            op.register_fake = MagicMock()
+            return op
+
+        return _register
+
+    real_resolve = mla_attention_op._resolve_indexer_kv_cache_mode
+    resolved = []
+
+    def _spy_resolve(cache_kv, k_packed, **kwargs):
+        writer, kv_layout = real_resolve(cache_kv, k_packed, **kwargs)
+        resolved.append((kwargs["pcp_enabled"], kv_layout))
+        raise _StopAfterResolve((writer, kv_layout))
+
+    monkeypatch.setattr(mla_attention_op.pallas, "jax_op", _capture_op("stream"))
+    monkeypatch.setattr(mla_attention_op, "pcp_streaming_jax_op", _capture_op("dcp"))
+    monkeypatch.setattr(
+        mla_attention_op, "_resolve_indexer_kv_cache_mode", _spy_resolve
+    )
+    monkeypatch.setattr(
+        mla_attention_op, "get_or_create_dcp_mesh", lambda **_kw: "dcp_mesh"
+    )
+    monkeypatch.setattr(
+        mla_attention_op.VllmTPUSparseAttnIndexer,
+        "_build_pcp_prefill_topk_op",
+        MagicMock(return_value="pcp_prefill_op"),
+    )
+
+    cfg = _pcp_dcp_vllm_config(pcp_size, 8)
+    monkeypatch.setattr(
+        attention_adapter, "get_current_vllm_config_or_none", lambda: cfg
+    )
+    monkeypatch.setattr(
+        mla_attention_op, "get_current_vllm_config_or_none", lambda: cfg
+    )
+
+    cache_shape = VllmTPUDeepseekV32IndexerBackend.get_kv_cache_shape(4, 256, 1, 128)
+    cache_kv = jnp.zeros(cache_shape, dtype=jnp.uint8)
+    k_packed = jnp.zeros((1, 129), dtype=jnp.uint8)
+
+    mla_attention_op.VllmTPUSparseAttnIndexer()
+    for builder_key in ("stream", "dcp"):
+        with pytest.raises(_StopAfterResolve):
+            captured[builder_key](
+                None, None, cache_kv, k_packed, None, None, None, None
+            )
+
+    expected_layout = KVLayout[expected_layout_name]
+    assert resolved == [(expected_pcp_enabled, expected_layout)] * 2
 
 
 def test_indexer_kv_layout_and_op_resolution_raiden_glm_admission(monkeypatch, caplog):
@@ -1671,3 +2090,109 @@ def test_sparse_page_size_packs_rope_by_default_on_sparsecore(monkeypatch):
         )
         == padded
     )
+
+
+@pytest.mark.parametrize(
+    ("writer", "layout_name", "match"),
+    [
+        ("bogus", "HEAD_ALONG_SUBLANE", "Expected writer"),
+        ("xla", "SEQ_ALONG_LANE", "only supports HEAD_ALONG_SUBLANE"),
+    ],
+)
+def test_indexer_k_append_rejects_what_the_dcp_writer_rejects(
+    writer, layout_name, match
+):
+    """`indexer_k_append` refuses the same `writer` / `kv_layout` pairs as
+    `_cp_scatter_indexer_k`, before touching the cache."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import KVLayout
+    from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op
+
+    zeros = jnp.zeros((1,), dtype=jnp.int32)
+    with pytest.raises(ValueError, match=match):
+        mla_attention_op.indexer_k_append(
+            jnp.zeros((1, 1, 1, 1), dtype=jnp.uint8),
+            jnp.zeros((1, 1), dtype=jnp.uint8),
+            zeros,
+            zeros,
+            zeros,
+            writer=writer,
+            kv_layout=KVLayout[layout_name],
+        )
+
+
+def test_sparse_attn_indexer_resolves_the_kv_cache_mode_before_its_ops(monkeypatch):
+    """`VllmTPUSparseAttnIndexer.__init__` stores the explicit indexer cache
+    mode (None when unset) before it builds the ops that read it."""
+    from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op
+
+    cls = mla_attention_op.VllmTPUSparseAttnIndexer
+    seen = []
+    monkeypatch.setattr(
+        mla_attention_op.SparseAttnIndexer, "__init__", lambda self, *a, **k: None
+    )
+    monkeypatch.setattr(
+        cls, "_build_streamidx_op", lambda self: seen.append(self.kv_cache_mode)
+    )
+    monkeypatch.setattr(
+        mla_attention_op, "get_current_vllm_config_or_none", lambda: None
+    )
+    # See `test_sparse_attn_indexer_streamidx_op_xla_has_sal_equivalence` for
+    # why the module dict entry goes first.
+    if "VLLM_TPU_INDEXER_KV_CACHE_MODE" in vars(envs):
+        monkeypatch.delattr(envs, "VLLM_TPU_INDEXER_KV_CACHE_MODE")
+    monkeypatch.delenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", raising=False)
+    assert mla_attention_op._explicit_indexer_kv_cache_mode() is None
+    assert cls().kv_cache_mode is None
+
+    monkeypatch.setenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", "has")
+    assert mla_attention_op._explicit_indexer_kv_cache_mode() == "has"
+    assert cls().kv_cache_mode == "has"
+    assert seen == [None, "has"]
+
+
+def test_indexer_k_append_xla_writes_every_row_in_place():
+    """The XLA writer puts each real row at its sequence position's page and
+    slot, across a page boundary, and drops the padded row."""
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
+        KVLayout,
+        get_kv_cache_shape,
+    )
+    from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op
+
+    page_size, num_pages, width = 16, 8, 129
+    shape = get_kv_cache_shape(num_pages, page_size, width, KVLayout.HEAD_ALONG_SUBLANE)
+    cache = jnp.zeros(shape, dtype=jnp.uint8)
+    # Two requests: 3 new tokens at positions 5..7, 4 new tokens at 14..17
+    # (crossing a page); one padded row.
+    seq_lens = jnp.array([8, 18], dtype=jnp.int32)
+    cu_q_lens = jnp.array([0, 3, 7], dtype=jnp.int32)
+    pages = jnp.array([[2, 6], [3, 5]], dtype=jnp.int32).reshape(-1)
+    rng = np.random.default_rng(0)
+    k_packed = jnp.asarray(rng.integers(1, 255, (8, width), dtype=np.uint8))
+    out = np.asarray(
+        mla_attention_op.indexer_k_append(
+            cache,
+            k_packed,
+            seq_lens,
+            pages,
+            cu_q_lens,
+            writer="xla",
+            kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
+        )
+    )
+    kv_packing = shape[2]
+    expected = np.zeros_like(out)
+    rows = [(0, p) for p in range(5, 8)] + [(1, p) for p in range(14, 18)]
+    page_table = np.asarray(pages).reshape(2, -1)
+    for t, (r, pos) in enumerate(rows):
+        page = page_table[r, pos // page_size]
+        slot = pos % page_size
+        expected[page, slot // kv_packing, slot % kv_packing, :width] = np.asarray(
+            k_packed[t]
+        )
+    np.testing.assert_array_equal(out, expected)

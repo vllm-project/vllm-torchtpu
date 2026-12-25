@@ -91,7 +91,7 @@ class BenchmarkDataset(ABC):
         Raises:
             NotImplementedError: If a subclass does not implement this method.
         """
-        # TODO (jenniferzhao): add support for downloading data
+        # TODO: add support for downloading data
         raise NotImplementedError("load_data must be implemented in subclasses.")
 
     @abstractmethod
@@ -329,7 +329,7 @@ class MMLUDataset(BenchmarkDataset):
             completion_ids = tokenizer(completion).input_ids
             prompt_len = len(prompt_ids)
             new_output_len = len(completion_ids) if output_len is None else output_len
-            # TODO @jacobplatin?
+            # TODO: check if sequence length validation should be re-enabled.
             # if not is_valid_sequence(
             #     prompt_len,
             #     new_output_len,
@@ -741,10 +741,11 @@ class MMMUProDataset(BenchmarkDataset):
 
             answer = row.get("answer", "A")
 
-            # Collect images (image_1 through image_7).
+            # The vision subset stores its single image in "image"; the
+            # standard subsets use image_1 through image_7.
             images = []
-            for i in range(1, 8):
-                img = row.get(f"image_{i}")
+            for key in ("image", *(f"image_{i}" for i in range(1, 8))):
+                img = row.get(key)
                 if img is not None:
                     images.append(img)
 

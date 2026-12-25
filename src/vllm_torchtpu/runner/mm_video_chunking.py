@@ -43,7 +43,7 @@ import torch
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.utils import synchronize_tensors
+from vllm_torchtpu.utils import override_attribute, synchronize_tensors
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -57,9 +57,6 @@ logger = init_logger(__name__)
 # item, so chunking would not be lossless).
 _VIDEO_PIXEL_KEYS = ("pixel_values_videos",)
 _VIDEO_GRID_KEYS = ("video_grid_thw", "grid_thw")
-
-# Sentinel for "the model had no instance-level embed_multimodal attribute".
-_UNSET = object()
 
 
 def get_video_chunk_patch_size(
@@ -128,16 +125,8 @@ def chunked_video_encoding(
     def chunked_embed_multimodal(**mm_kwargs: Any) -> "MultiModalEmbeddings":
         return embed_multimodal_chunked(embed_fn, mm_kwargs, max_patches)
 
-    previous = model.__dict__.get("embed_multimodal", _UNSET)
-    model.embed_multimodal = chunked_embed_multimodal
-    try:
+    with override_attribute(model, "embed_multimodal", chunked_embed_multimodal):
         yield
-    finally:
-        if previous is _UNSET:
-            # Drop the instance attribute so the bound method is visible again.
-            model.__dict__.pop("embed_multimodal", None)
-        else:
-            model.embed_multimodal = previous
 
 
 def embed_multimodal_chunked(
@@ -262,7 +251,7 @@ def _encode_video_item(
         pixel_key: Keyword argument name for the video pixel values tensor.
         grid_key: Keyword argument name for the video grid shape tensor.
         item_kwargs: Multimodal keyword arguments for a single video item
-            (with grid shaped `[1, 3]`).
+            (with a `[1, 3]` grid tensor or a one-row list grid).
         max_patches: Maximum number of patches allowed per vision forward pass.
 
     Returns:
@@ -305,8 +294,13 @@ def _encode_video_item(
         row_start = t_start * rows_per_t
         row_end = (t_start + chunk_len) * rows_per_t
 
-        chunk_grid = grid[:1].clone()
-        chunk_grid[0, 0] = chunk_len
+        if isinstance(grid, torch.Tensor):
+            chunk_grid = grid[:1].clone()
+            chunk_grid[0, 0] = chunk_len
+        else:
+            # A batch split into groups gets its grid from the model's
+            # `select_encoder_cudagraph_items`, which Qwen-VL returns as a list.
+            chunk_grid = [[chunk_len, h, w]]
 
         chunk_kwargs = dict(item_kwargs)
         chunk_kwargs[pixel_key] = pixels[row_start:row_end]

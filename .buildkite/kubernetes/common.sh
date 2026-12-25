@@ -25,7 +25,7 @@
 # surfaces twenty minutes later as ImagePullBackOff on a TPU node that scaled up
 # to sit idle.
 #
-# A step on another variant of the image - the -omni build - names it with
+# A step on another variant of the image - e.g. the -prod build - names it with
 # DOCKER_IMAGE_SUFFIX. A step may
 # also name its own image, which the disagg lane does - it builds one of its
 # own rather than using the CI image.
@@ -105,15 +105,22 @@ FORWARD=(
   USE_MOE_SPARSE_CORE P4D2_BIND_HOST PROXY_PORT
   # Set by bootstrap.sh; benchmark configs branch on it.
   NIGHTLY CREATED_BY
+  # Arms the diff-aware function recorder in run.sh, single_host_engine.sh and
+  # multihost_entry.sh (.buildkite/scripts/diff_aware/record_env.sh). Off unless
+  # set to 1.
+  CI_DIFF_AWARE_RECORD
   # The P/D benchmark loads its results into BigQuery when this is set.
   BQ_UPLOAD
+  # run_eval_flow.sh posts the step's benchmark to the Performance tab of
+  # ci.vllm.ai when this is set, labelled with the image and the slice's chips.
+  UPLOAD_TO_VLLM_CI SHAPE WORKLOAD_IMAGE
   # Carries the -m filter into bktec's collection step; see the sharded steps
   # in pipeline_tests.yml.
   PYTEST_ADDOPTS
   # Unset on purpose: naming an unset variable is how the launcher is asked to
   # supply it from its env_secrets registry. HF_TOKEN is not here - every pod
   # inherits that one from the fleet pod defaults.
-  BUILDKITE_ANALYTICS_TOKEN
+  BUILDKITE_ANALYTICS_TOKEN INGEST_BEARER_TOKEN
   # What a slice's pods are asked to run; read by multihost_entry.sh.
   MULTIHOST_ARGS_B64
   # Names the directory whose contents the pod uploads as artifacts.

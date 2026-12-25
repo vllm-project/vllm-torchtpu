@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+from runner_output_test_utils import _host_copy_state, step_runner
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
@@ -32,11 +33,7 @@ from vllm_torchtpu.distributed.kv_transfer.kv_save_nan_check import (
     begin_kv_save_nan_check,
     wait_for_save_with_nan_check,
 )
-from vllm_torchtpu.layers.core.sequence_layout import (
-    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-    SequenceLayoutPlan,
-)
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
 
 
@@ -65,25 +62,13 @@ def events(monkeypatch):
     return events
 
 
-def plan(size, valid, token_slice=None, mapping=None):
-    return SequenceLayoutPlan(
-        descriptor=DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-        token_slice=token_slice or slice(0, size),
-        global_num_tokens=valid,
-        global_padded_num_tokens=size,
-        local_num_tokens=valid,
-        local_padded_num_tokens=size,
-        _packed_to_request_major_token_indices=mapping,
-    )
-
-
 def test_earlier_chunk_and_request_mapping_survive_reused_host_buffers(events):
     check = KVSaveNanCheck()
     query = np.array([0, 2, 3])
     hidden = torch.tensor([[0.0], [float("nan")], [1.0], [float("nan")]])
-    check.record(hidden, ("bad", "good"), query, plan(4, 3))
+    check.record(hidden, ("bad", "good"), query)
     query[:] = 0
-    check.record(torch.ones(4, 1), ("later",), np.array([0, 3]), plan(4, 3))
+    check.record(torch.ones(4, 1), ("later",), np.array([0, 3]))
     assert not check.is_ready()
     assert not any(event.synchronized for event in events)
     for event in events:
@@ -107,9 +92,7 @@ def test_pcp_repacked_tokens_ignore_padding(events, bad_row, expected):
     mapping = np.array([0, 2, -1, 1, 3, 4, -1, -1])
     hidden = torch.ones(4, 2)
     hidden[bad_row, 0] = float("nan")
-    check.record(
-        hidden, ("a", "b"), np.array([0, 2, 5]), plan(8, 5, slice(1, 5), mapping)
-    )
+    check.record(hidden, ("a", "b"), np.array([0, 2, 5]), mapping[1:5])
     events[0].ready = True
     assert check.bad_request_ids() == expected
 
@@ -117,7 +100,7 @@ def test_pcp_repacked_tokens_ignore_padding(events, bad_row, expected):
 def test_steps_hold_independent_copy_events_and_verdicts(events):
     bad, good = KVSaveNanCheck(), KVSaveNanCheck()
     for check, value in [(bad, float("nan")), (good, 0.0)]:
-        check.record(torch.tensor([[value]]), ("same",), np.array([0, 1]), plan(1, 1))
+        check.record(torch.tensor([[value]]), ("same",), np.array([0, 1]))
     events[1].ready = True
     assert good.is_ready() and not bad.is_ready()
     assert good.bad_request_ids() == set()
@@ -168,16 +151,54 @@ def test_intermediate_tensors_records_nans_across_activations(events):
             "topk_indices": torch.zeros((2, 1), dtype=torch.int32),
         }
     )
-    check.record(chunk_0, ("bad_hidden", "good_0"), np.array([0, 1, 2]), plan(2, 2))
-    check.record(chunk_1, ("good_1", "bad_residual"), np.array([0, 1, 2]), plan(2, 2))
+    check.record(chunk_0, ("bad_hidden", "good_0"), np.array([0, 1, 2]))
+    check.record(chunk_1, ("good_1", "bad_residual"), np.array([0, 1, 2]))
     for event in events:
         event.ready = True
     assert check.bad_request_ids() == {"bad_hidden", "bad_residual"}
 
 
+class _StubModelAdapter(ModelAdapter):
+    """Records the runner's adapter calls of one step."""
+
+    def __init__(self):
+        self.calls = []
+        self.token_store = torch.zeros(4, dtype=torch.int32)
+
+    def bind_model(self, model):
+        raise AssertionError("not called by execute_model")
+
+    def begin_step(self):
+        self.calls.append("begin_step")
+        return self.token_store
+
+    def prepare_inputs(self, snapshot):
+        self.calls.append(snapshot)
+        return {"chunk": snapshot.row_start}
+
+    def dummy_run(
+        self,
+        num_tokens,
+        num_reqs,
+        profile_prefix=None,
+        *,
+        dp_lockstep=False,
+        through_handoff=False,
+    ):
+        raise AssertionError("not called by execute_model")
+
+    def get_kv_cache_spec(self):
+        raise AssertionError("not called by execute_model")
+
+    def initialize_kv_cache(self, config):
+        raise AssertionError("not called by execute_model")
+
+
+@pytest.mark.parametrize("use_pcp_manager", [False, True])
 @pytest.mark.parametrize("pp_is_last", [True, False])
+@pytest.mark.parametrize("with_adapter", [False, True])
 def test_runner_execute_model_and_sample_tokens_forward_step_nan_check(
-    events, pp_is_last
+    events, pp_is_last, use_pcp_manager, with_adapter
 ):
     class OptInConnector:
         needs_kv_save_nan_check = True
@@ -202,9 +223,8 @@ def test_runner_execute_model_and_sample_tokens_forward_step_nan_check(
             pass
 
     connector = OptInConnector()
-    wave = MagicMock()
-    wave.step.return_value = contextlib.nullcontext()
-    wave.start_forward.return_value = IntermediateTensors(
+    handoff = MagicMock()
+    handoff.start_forward.return_value = IntermediateTensors(
         {"hidden_states": torch.zeros(2, 2), "residual": torch.zeros(2, 2)}
     )
 
@@ -230,111 +250,52 @@ def test_runner_execute_model_and_sample_tokens_forward_step_nan_check(
             )
         ),
     ]
-    valid_tokens_per_chunk = [2, 1]
-
-    runner = SimpleNamespace(
-        _pp_wave=None if pp_is_last else wave,
-        _dp_step_other_decode=False,
-        _pp_is_first=True,
+    pcp_manager = (
+        SimpleNamespace(
+            local_to_request_major_token_indices=None,
+            maybe_select_logits_hidden_states=lambda hs: hs[:1],
+            finalize_hidden_states=lambda hs: hs,
+        )
+        if use_pcp_manager
+        else None
+    )
+    chunk_attn_metadata = [{"chunk": 0}, {"chunk": 1}]
+    chunk_input_ids = [
+        torch.tensor([11, 12], dtype=torch.int32),
+        torch.tensor([21, 0], dtype=torch.int32),
+    ]
+    runner = step_runner(
+        [[("r0", 2)], [("r1", 1)]],
+        2,
+        MagicMock(side_effect=[(out, None) for out in chunk_outputs]),
+        chunk_attn_metadata=chunk_attn_metadata,
+        pad_reqs_extra=3,
+        chunk_input_ids=chunk_input_ids,
+        _pp_handoff=None if pp_is_last else handoff,
         _pp_is_last=pp_is_last,
-        _pp_pending_scheduler_output=None,
-        _pp_pending_kv_save_nan_check=None,
-        execute_model_state=None,
-        _update_states=lambda _so: None,
-        scheduler_config=SimpleNamespace(async_scheduling=False),
-        _mtp_prefill_only=False,
-        _reorder_batch_for_rpa=lambda _so: (0, 0),
-        _count_input_chunks=lambda _so: (2, 1),
-        _dp_coordinated_step=lambda *_args, **_kwargs: (2, 3),
-        _dp_num_tokens_across_dp=lambda _n: None,
-        supports_mm_inputs=False,
-        phase_based_profiler=None,
-        _is_async_drafter=False,
-        _greedy_top_tokens_this_step=lambda: False,
-        vllm_config=SimpleNamespace(),
-        maybe_setup_kv_connector=lambda *_args, **_kwargs: None,
-        input_batch=SimpleNamespace(
-            num_reqs=2,
-            req_ids=["r0", "r1"],
-            req_id_to_index={"r0": 0, "r1": 1},
-            max_num_logprobs=None,
-            all_greedy=True,
-            num_tokens_no_spec=[2, 1],
-            token_ids_cpu=np.zeros((2, 8), dtype=np.int32),
-        ),
-        requests={
-            "r0": SimpleNamespace(
-                num_computed_tokens=0, num_tokens=2, output_token_ids=[]
-            ),
-            "r1": SimpleNamespace(
-                num_computed_tokens=0, num_tokens=1, output_token_ids=[]
-            ),
-        },
-        _run_dp_dummy_chunk=MagicMock(),
-        query_start_loc_np=np.zeros(4, dtype=np.int32),
-        _last_sequence_layout_plan=None,
-        position_ids=torch.zeros(2, dtype=torch.int32),
-        _flush_mamba_state_seed_copies=lambda: None,
-        _reset_read_offsets_for_new_requests=lambda *_args: None,
-        input_ids=torch.zeros(2, dtype=torch.int32),
-        _apply_async_token_substitution=lambda ids, *_args: ids,
-        _record_input_staging_fence=lambda: None,
-        _get_model_inputs=lambda ids, _mm: (ids, None),
-        _token_padding_update=lambda _n: None,
         _pp_take_topk_indices=lambda *_args: None,
         _pp_outgoing_tensors=lambda tensors, _rows: tensors,
-        mesh=None,
-        _kv_cache_bundle=None,
-        _stage_timing=MagicMock(),
-        is_pooling_model=False,
-        sequence_layout_planner=SimpleNamespace(
-            maybe_select_logits_hidden_states=lambda hs, _plan, _idx: hs[:1]
-        ),
-        compute_logits_from_hidden_states=lambda _hs: torch.zeros(1, 8),
-        _attn_metadata_builder_ctx=SimpleNamespace(
-            mamba_state_indices=None, unified_mamba_state_indices=None
-        ),
-        mamba_slot_read_offsets=None,
-        speculative_config=None,
-        _fence_spec_kv_under_token_copy=False,
-        _is_dspark_pd_producer=False,
-        _get_sampling_generator=lambda: None,
-        _greedy_sample=lambda _logits: torch.tensor([7]),
-        _update_mamba_slot_read_offsets=lambda *_args: None,
-        _update_num_xla_graphs=lambda *_args: None,
+        # The DP group runs 3 forwards this step, one more than this rank.
+        _dp_lockstep_enabled=lambda: False,
+        _dp_coordinated_step=lambda *_args, **_kwargs: (2, 3),
+        _run_dp_dummy_chunk=MagicMock(),
+        pcp_manager=pcp_manager,
+        model_adapter=_StubModelAdapter() if with_adapter else None,
     )
-    runner._stage_timing.stage.return_value = contextlib.nullcontext()
-    runner._stage_timing.take_samples.return_value = ([], [])
+    orig_prepare_inputs = runner._prepare_inputs
 
-    def prepare_inputs(_so, start_index, _num_decode, _num_windowed):
-        valid = valid_tokens_per_chunk[start_index]
-        runner.query_start_loc_np[:2] = [0, valid]
-        runner._last_sequence_layout_plan = plan(2, valid)
-        empty = torch.empty(0, dtype=torch.int32)
-        return (
-            None,
-            torch.tensor([valid - 1]),
-            1,
-            1,
-            start_index + 1,
-            empty,
-            empty,
-            None,
-            None,
-            None,
-        )
+    def prepare_inputs(so, start_index, num_decode, num_windowed):
+        res = orig_prepare_inputs(so, start_index, num_decode, num_windowed)
+        if runner.pcp_manager is not None:
+            valid = int(runner.query_start_loc_np[1])
+            # Swap NaN row 1 away from r0's token in chunk 0 and onto r1 in chunk 1
+            # so dropping local_to_request_major (falling back to arange) fails.
+            runner.pcp_manager.local_to_request_major_token_indices = np.array(
+                [0, -1] if valid == 2 else [-1, 0]
+            )
+        return res
 
     runner._prepare_inputs = prepare_inputs
-    runner.forward_model = MagicMock(side_effect=[(out, None) for out in chunk_outputs])
-    for name in (
-        "_any_decode",
-        "maybe_wait_for_kv_save",
-        "get_finished_kv_transfers",
-        "_sample_tokens_pp_intermediate_stage",
-        "sample_tokens",
-        "execute_model",
-    ):
-        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
 
     scheduler_output = SimpleNamespace(
         total_num_scheduled_tokens=3,
@@ -361,23 +322,84 @@ def test_runner_execute_model_and_sample_tokens_forward_step_nan_check(
             side_effect=lambda *_a, **_kw: contextlib.nullcontext(),
         ),
         patch.object(
-            AsyncTPUCopyState,
-            "from_device_chunks",
-            side_effect=lambda chunks, lengths, spec_logprobs=None: AsyncTPUCopyState(
-                chunks_cpu=chunks,
-                chunk_real_lens=lengths,
-                copy_ready_event=MagicMock(),
-                spec_logprobs=spec_logprobs,
-            ),
+            AsyncTPUCopyState, "from_device_chunks", side_effect=_host_copy_state
         ),
     ):
         assert runner.execute_model(scheduler_output) is None
         output = runner.sample_tokens(None)
 
     runner._run_dp_dummy_chunk.assert_called_once_with(2)
+    forwarded = [
+        c.kwargs.get("model_kwargs") for c in runner.forward_model.call_args_list
+    ]
+    if with_adapter:
+        # One begin_step per step, then one snapshot per forward chunk, whose
+        # kwargs reach forward_model.
+        adapter = runner.model_adapter
+        assert adapter.calls[0] == "begin_step"
+        snapshots = adapter.calls[1:]
+        assert [s.row_start for s in snapshots] == [0, 1]
+        for idx, snapshot in enumerate(snapshots):
+            assert snapshot.token_store is adapter.token_store
+            assert snapshot.num_requests == 1
+            assert snapshot.num_tokens_padded == 2  # the step bucket
+            assert snapshot.attention_metadata is chunk_attn_metadata[idx]
+            assert torch.equal(snapshot.input_ids, chunk_input_ids[idx])
+        assert forwarded == [{"chunk": 0}, {"chunk": 1}]
+    else:
+        assert forwarded == [None, None]
     assert connector.snapshot is not None
     assert len(events) == 2
     for event in events:
         event.ready = True
-    assert connector.snapshot.bad_request_ids() == {"r0"}
+    expected_bad = {"r1"} if use_pcp_manager else {"r0"}
+    assert connector.snapshot.bad_request_ids() == expected_bad
     assert output.kv_connector_output.finished_sending == {"r0"}
+
+
+def test_runner_nan_check_asserts_pcp_mapping_is_present(events):
+    class OptInConnector:
+        needs_kv_save_nan_check = True
+
+        def wait_for_save(self, nan_check=None):
+            pass
+
+    connector = OptInConnector()
+    runner = step_runner(
+        [[("r0", 2)]],
+        2,
+        MagicMock(return_value=(torch.ones(2, 2), None)),
+        _pp_handoff=None,
+        _pp_is_last=True,
+        _pp_take_topk_indices=lambda *_args: None,
+        _dp_lockstep_enabled=lambda: False,
+        _dp_coordinated_step=lambda *_args, **_kwargs: (None, 1),
+        _run_dp_dummy_chunk=MagicMock(),
+        pcp_manager=SimpleNamespace(local_to_request_major_token_indices=None),
+    )
+    scheduler_output = SimpleNamespace(
+        total_num_scheduled_tokens=2,
+        scheduled_encoder_inputs={},
+        num_scheduled_tokens={"r0": 2},
+        finished_req_ids=set(),
+        has_structured_output_requests=False,
+    )
+    with (
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group", return_value=True
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.get_kv_transfer_group",
+            return_value=connector,
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.set_forward_context",
+            side_effect=lambda *_a, **_kw: contextlib.nullcontext(),
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.set_vllm_model_wrapper_context",
+            side_effect=lambda *_a, **_kw: contextlib.nullcontext(),
+        ),
+        pytest.raises(AssertionError, match="local-to-request-major token indices"),
+    ):
+        runner.execute_model(scheduler_output)

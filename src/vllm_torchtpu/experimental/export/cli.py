@@ -19,6 +19,7 @@ import argparse
 import dataclasses
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -59,10 +60,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     engine arguments shape the artifact, and its frontend arguments, which do not,
     are reported and ignored (see `ignored_frontend_args`).
     """
-    try:
-        from vllm.entrypoints.launchers.cli_args import make_arg_parser
-        from vllm.utils.argparse_utils import FlexibleArgumentParser
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
 
+    try:
         parser: argparse.ArgumentParser = make_arg_parser(
             FlexibleArgumentParser(
                 prog="python -m vllm_torchtpu.experimental.export",
@@ -154,7 +155,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--target-tpu",
         type=str,
         default=None,
-        help="Target TPU generation label ('v6e', 'v5p'). Auto-detected if omitted.",
+        help=(
+            "Target TPU generation label ('v6e', '7x'). Detected from "
+            "TPU_ACCELERATOR_TYPE, then local VFIO sysfs, then GCE metadata if "
+            "omitted; the export fails when it cannot be detected."
+        ),
     )
     export_group.add_argument(
         "--token-buckets",
@@ -179,6 +184,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     export_group.add_argument(
+        "--max-verify-tokens",
+        type=int,
+        default=0,
+        help=(
+            "The draft tokens a step can verify, such as tokens a grammar forces, "
+            "when more than --speculative-config's num_speculative_tokens (or with "
+            "none): a recurrent model keeps a state checkpoint per verify token, at "
+            "the cost of that much more recurrent state per sequence. Default 0."
+        ),
+    )
+    export_group.add_argument(
+        "--debug-taps",
+        default="",
+        help=(
+            "Comma-separated glob patterns of module names (e.g. "
+            "'model.layers.3.self_attn,mtp.fc'; MTP draft modules start with "
+            "'mtp.'). Also exports forward and draft for the smallest token "
+            "bucket with those modules' outputs as extra results, under "
+            "assets.extra/debug/, for comparing intermediates against vLLM. The "
+            "serving artifact is unchanged."
+        ),
+    )
+    export_group.add_argument(
         "--export-mode",
         choices=EXPORT_MODES,
         default="all",
@@ -188,6 +216,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "artifact, traced with dummy weights, and save no weights. "
             "'checkpoint': on CPU, load the real weights through vLLM and save "
             "them as an Orbax checkpoint in the existing artifact at --output-dir."
+        ),
+    )
+    export_group.add_argument(
+        "--runtime-reserve-gib",
+        type=float,
+        default=4.0,
+        help=(
+            "Per-device HBM (GiB) reserved for runtime helper executables and "
+            "temporary buffers when auto-sizing num_blocks to HBM (ignored when "
+            "--kv-cache-memory-bytes is set). Default 4.0."
+        ),
+    )
+    export_group.add_argument(
+        "--unified-hybrid-pool",
+        action="store_true",
+        default=False,
+        help=(
+            "Use a single unified physical page pool for both attention KV and "
+            "recurrent states."
         ),
     )
     # Internal: marks a worker process started by `main`.
@@ -211,7 +258,11 @@ _EXPORT_DESTS = frozenset(
         "token_buckets",
         "req_buckets",
         "num_blocks",
+        "max_verify_tokens",
+        "debug_taps",
         "export_mode",
+        "runtime_reserve_gib",
+        "unified_hybrid_pool",
         "export_worker",
         "jax_coordinator",
         "checkpoint_data_dir",
@@ -260,7 +311,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     # `vllm serve MODEL`: the positional model tag names the model, as in vLLM.
     if getattr(args, "model_tag", None):
         args.model = args.model_tag
-    if not getattr(args, "export_worker", False):
+    if not args.export_worker:
         ignored = ignored_frontend_args(parser, args)
         if ignored:
             sys.stderr.write(
@@ -272,34 +323,93 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return args
 
 
-# Speculative methods the artifact can declare: ngram drafts on the host from the
-# sequence itself, so it needs no exported draft graphs.
-SPECULATIVE_METHODS = ("ngram",)
-_SPECULATIVE_FIELDS = frozenset(
-    {"method", "num_speculative_tokens", "prompt_lookup_max", "prompt_lookup_min"}
-)
+# A repository in the HuggingFace hub cache: `.../models--{org}--{name}/snapshots/...`.
+_HF_CACHE_REPO = re.compile(r"(?:^|/)models--([^/]+?)--([^/]+)(?:/|$)")
 
 
-def export_speculative_config(raw: Any) -> dict[str, Any] | None:
+def artifact_model_name(model: str | None, served_model_name: Any = None) -> str | None:
+    """The model id the artifact records as `metadata.json`'s `model_name`.
+
+    `model_name` names the model, not where its checkpoint was read from: two exports
+    of one model must record the same value, since the KV transfer fingerprint
+    covers it. It is the first `--served-model-name` when given; else `model` when
+    that is a hub id; else, for a checkpoint location, the repository of a hub cache
+    path or the location's last component.
+    """
+    if served_model_name:
+        if isinstance(served_model_name, (list, tuple)):
+            return str(served_model_name[0])
+        return str(served_model_name)
+    if not model or ("://" not in model and not os.path.exists(model)):
+        return model
+    path = model.replace(os.sep, "/").rstrip("/")
+    if "://" not in model:
+        path = os.path.abspath(model).replace(os.sep, "/")
+    repo = _HF_CACHE_REPO.search(path)
+    if repo:
+        return f"{repo.group(1)}/{repo.group(2)}"
+    name = path.rsplit("/", 1)[-1]
+    sys.stderr.write(
+        f"[export] model_name {name!r} is the last component of {model}; pass "
+        "--served-model-name <model id> to record the model id instead\n"
+    )
+    return name
+
+
+# Speculative methods the artifact can declare, with the fields each takes: ngram
+# drafts on the host from the sequence itself; mtp drafts with an MTP draft fed
+# the target's last hidden state (the adapter's `mtp_draft()`): the model's own
+# MTP layer, or a separate checkpoint (`model`) such as Gemma 4's assistant;
+# dspark with a separate DSpark draft model (`model`, the adapter's
+# `dspark_draft()`). The export lowers either drafter as `draft` /
+# `draft_bucket{B}`.
+_SPECULATIVE_FIELDS = {
+    "ngram": frozenset(
+        {"method", "num_speculative_tokens", "prompt_lookup_max", "prompt_lookup_min"}
+    ),
+    "mtp": frozenset(
+        {"method", "num_speculative_tokens", "model", "draft_tensor_parallel_size"}
+    ),
+    "dspark": frozenset(
+        {"method", "num_speculative_tokens", "model", "draft_tensor_parallel_size"}
+    ),
+    "dflash": frozenset(
+        {"method", "num_speculative_tokens", "model", "draft_tensor_parallel_size"}
+    ),
+}
+# The method an artifact declares for each: the runtime protocol, not the
+# draft's name. A DFlash draft is driven exactly like a DSpark one (its own paged
+# KV, the target's aux hidden states, one block per step).
+_ARTIFACT_METHOD = {"dflash": "dspark"}
+SPECULATIVE_METHODS = tuple(_SPECULATIVE_FIELDS)
+
+
+def export_speculative_config(
+    raw: Any, *, tensor_parallel_size: int = 1
+) -> dict[str, Any] | None:
     """The `serving_config.speculative_config` for `--speculative-config`.
 
-    Keeps vLLM's field names. Rejects methods that would need exported draft
-    graphs (MTP, EAGLE, a draft model) and fields the runtime would not honor.
+    Keeps vLLM's field names. Rejects methods whose drafts the export does not
+    lower (EAGLE) and fields the runtime would not honor. A draft model's
+    checkpoint (`model`) and tensor parallelism are how vLLM loads it, not
+    what the runtime reads, so the record leaves them out; the drafter runs on
+    the target's tensor-parallel ranks.
     """
     if raw is None:
         return None
     cfg = json.loads(raw) if isinstance(raw, str) else dict(raw)
     method = cfg.get("method")
-    if method not in SPECULATIVE_METHODS:
+    if method not in _SPECULATIVE_FIELDS:
         raise ValueError(
             f"--speculative-config method {method!r} is not supported by the "
             f"exporter; supported: {', '.join(SPECULATIVE_METHODS)}"
         )
-    unknown = sorted(set(cfg) - _SPECULATIVE_FIELDS)
+    fields = _SPECULATIVE_FIELDS[method]
+    unknown = sorted(set(cfg) - fields)
     if unknown:
         raise ValueError(
             f"--speculative-config fields {unknown} are not supported for method "
-            f"{method!r}; supported: {sorted(_SPECULATIVE_FIELDS)}"
+            f"{method!r}; supported: {sorted(fields)}"
         )
 
     def positive(name: str) -> int:
@@ -310,13 +420,50 @@ def export_speculative_config(raw: Any) -> dict[str, Any] | None:
             )
         return value
 
-    lookup_max = positive("prompt_lookup_max")
-    cfg.setdefault("prompt_lookup_min", lookup_max)
-    return {
-        "method": method,
+    out = {
+        "method": _ARTIFACT_METHOD.get(method, method),
         "num_speculative_tokens": positive("num_speculative_tokens"),
-        "prompt_lookup_max": lookup_max,
-        "prompt_lookup_min": positive("prompt_lookup_min"),
+    }
+    if method == "ngram":
+        lookup_max = positive("prompt_lookup_max")
+        cfg.setdefault("prompt_lookup_min", lookup_max)
+        out["prompt_lookup_max"] = lookup_max
+        out["prompt_lookup_min"] = positive("prompt_lookup_min")
+    if method in ("dspark", "dflash") and (
+        not isinstance(cfg.get("model"), str) or not cfg["model"]
+    ):
+        raise ValueError(
+            f"--speculative-config method {method!r} needs the draft model's "
+            "checkpoint as 'model'"
+        )
+    if method in ("mtp", "dspark", "dflash"):
+        draft_tp = cfg.get("draft_tensor_parallel_size", tensor_parallel_size)
+        if draft_tp != tensor_parallel_size:
+            raise ValueError(
+                f"--speculative-config draft_tensor_parallel_size {draft_tp!r} must "
+                f"equal --tensor-parallel-size {tensor_parallel_size}: the drafter "
+                "runs on the target's ranks"
+            )
+    return out
+
+
+def verify_window_speculative_config(
+    max_verify_tokens: int, speculative_config: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """The speculative config vLLM loads a model with for `--max-verify-tokens`.
+
+    vLLM keeps a recurrent layer's checkpoints per speculative token, so it loads
+    `speculative_config` (the artifact's, which keeps its own draft count) with
+    `max_verify_tokens` of them. Without one, ngram adds no drafter to the model,
+    and the artifact declares no speculative decoding.
+    """
+    if speculative_config is not None:
+        return {**speculative_config, "num_speculative_tokens": max_verify_tokens}
+    return {
+        "method": "ngram",
+        "num_speculative_tokens": max_verify_tokens,
+        "prompt_lookup_max": 1,
+        "prompt_lookup_min": 1,
     }
 
 
@@ -335,22 +482,45 @@ def run_export_from_args(
 ) -> api.TextOnlyLLMExportConfig:
     """Executes the AOT model export given parsed CLI arguments."""
     speculative_config = export_speculative_config(
-        getattr(args, "speculative_config", None)
+        # Defined only by vLLM's serve parser, not `build_arg_parser`'s fallback.
+        getattr(args, "speculative_config", None),
+        tensor_parallel_size=args.tensor_parallel_size,
     )
-    # The serving runtime drafts; vLLM must not build a drafter for the export.
-    args.speculative_config = None
+    max_verify_tokens = args.max_verify_tokens
+    if max_verify_tokens < 0:
+        raise ValueError(f"--max-verify-tokens must be >= 0, got {max_verify_tokens}")
+    drafted = 0
+    if speculative_config is not None:
+        drafted = int(speculative_config["num_speculative_tokens"])
+    if max_verify_tokens and max_verify_tokens <= drafted:
+        raise ValueError(
+            f"--max-verify-tokens ({max_verify_tokens}) must exceed "
+            f"num_speculative_tokens ({drafted}), which the window already covers"
+        )
+    # vLLM loads the model with the speculative config, so recurrent layers keep
+    # a checkpoint per draft token, and builds the MTP draft for `mtp` and the
+    # draft model for `dspark`. ngram drafts on the host and exports nothing more.
     if vllm_config is None and model is None:
+        if max_verify_tokens:
+            raw = getattr(args, "speculative_config", None)
+            raw = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
+            args.speculative_config = verify_window_speculative_config(
+                max_verify_tokens,
+                # Keeps how vLLM loads a draft model (its method and `model`),
+                # which the artifact's record leaves out or renames.
+                {**speculative_config, **raw} if speculative_config else None,
+            )
         vllm_config = create_vllm_config_from_args(args)
     if vllm_config is not None:
         universal_adapter.check_supported_parallelism(vllm_config.parallel_config)
     # Load before building the export config: loading finalizes the KV block size.
-    export_mode = getattr(args, "export_mode", "model")
+    export_mode = args.export_mode
     if export_mode == "all":
         # Before any JAX use: the Pallas kernels the model loads with use JAX.
         checkpoint.init_jax(
             int(os.environ.get("RANK", 0)),
             int(os.environ.get("WORLD_SIZE", 1)),
-            getattr(args, "jax_coordinator", None),
+            args.jax_coordinator,
         )
     loaded_on_device = model is None
     if loaded_on_device:
@@ -358,19 +528,23 @@ def run_export_from_args(
             vllm_config, load_format="auto" if export_mode == "all" else "dummy"
         )
 
-    token_buckets = _parse_int_list(getattr(args, "token_buckets", None))
-    req_buckets = _parse_int_list(getattr(args, "req_buckets", None))
-    target_tpu = getattr(args, "target_tpu", None)
+    token_buckets = _parse_int_list(args.token_buckets)
+    req_buckets = _parse_int_list(args.req_buckets)
 
     export_cfg = universal_adapter.build_export_config_from_vllm(
         vllm_config,
-        model_name=getattr(args, "model", None),
-        hf_checkpoint_dir=getattr(args, "model", None),
-        target_tpu=target_tpu,
+        # Defined only by vLLM's serve parser, not `build_arg_parser`'s fallback.
+        model_name=artifact_model_name(
+            args.model, getattr(args, "served_model_name", None)
+        ),
+        hf_checkpoint_dir=args.model,
+        target_tpu=args.target_tpu,
         token_buckets=token_buckets,
         req_buckets=req_buckets,
+        max_verify_tokens=max_verify_tokens,
+        num_speculative_tokens=drafted,
     )
-    num_blocks_override = getattr(args, "num_blocks", None)
+    num_blocks_override = args.num_blocks
     if num_blocks_override is not None:
         export_cfg = dataclasses.replace(
             export_cfg, num_blocks=int(num_blocks_override)
@@ -380,6 +554,11 @@ def run_export_from_args(
             export_cfg, speculative_config=speculative_config
         )
 
+    reserve_gib = float(getattr(args, "runtime_reserve_gib", 4.0))
+    if reserve_gib < 0:
+        raise ValueError(f"--rvllm-runtime-reserve-gib must be >= 0, got {reserve_gib}")
+    rvllm_runtime_reserve_bytes = round(reserve_gib * (1024**3))
+
     if isinstance(model, api.ExportableTextOnlyLLM):
         exportable = model
     else:
@@ -387,16 +566,19 @@ def run_export_from_args(
             model=model,
             export_config=export_cfg,
             vllm_config=vllm_config,
+            unified_hybrid_pool=bool(getattr(args, "unified_hybrid_pool", False)),
         )
         cache_cfg = vllm_config.cache_config
-        kv_cache_memory_bytes = getattr(cache_cfg, "kv_cache_memory_bytes", None)
+        kv_cache_memory_bytes = cache_cfg.kv_cache_memory_bytes
         if (
             (loaded_on_device or kv_cache_memory_bytes)
             and num_blocks_override is None
             and cache_cfg.num_gpu_blocks_override is None
         ):
             exportable.fit_num_blocks_to_hbm(
-                cache_cfg.gpu_memory_utilization, kv_cache_memory_bytes
+                cache_cfg.resolved_gpu_memory_utilization,
+                kv_cache_memory_bytes,
+                rvllm_runtime_reserve_bytes=rvllm_runtime_reserve_bytes,
             )
 
     weights = (
@@ -404,12 +586,13 @@ def run_export_from_args(
         if export_mode == "all"
         else None
     )
-    exporter.export(exportable, args.output_dir)
+    debug_taps = [p for p in args.debug_taps.split(",") if p]
+    exporter.export(exportable, args.output_dir, debug_taps=debug_taps)
     if weights is not None:
         checkpoint.save_model_checkpoint(
             weights,
             args.output_dir,
-            getattr(args, "checkpoint_data_dir", None)
+            args.checkpoint_data_dir
             or os.path.join(args.output_dir, checkpoint.CHECKPOINT_DATA_DIR),
         )
     return exportable.export_config
@@ -521,7 +704,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.export_worker:
         run_export_from_args(args)
         return 0
-    tp_size = int(getattr(args, "tensor_parallel_size", 1) or 1)
+    tp_size = args.tensor_parallel_size
     _launch_workers(
         argv, tp_size, args.output_dir, save_checkpoint=args.export_mode == "all"
     )

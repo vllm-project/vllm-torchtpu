@@ -67,6 +67,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
     TAG_GDN_CONV,
     TAG_GDN_SSM,
     class_tag,
+    libtpu_key,
 )
 from vllm_torchtpu.kernels.gdn.head_geometry import derive_gdn_head_geometry
 
@@ -913,6 +914,7 @@ def canonical_fingerprint(payload: Mapping[str, Any]) -> str:
 def measured_sol_layout_fingerprint(
     manifest: PoolManifest,
     *,
+    rope_in_graph: bool,
     layout_getter: Callable[[Any], Any] | None = None,
     package_version: Callable[[str], str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
@@ -959,7 +961,7 @@ def measured_sol_layout_fingerprint(
     payload: dict[str, Any] = {
         "schema": SOL_FINGERPRINT_SCHEMA,
         "torch_tpu": version("torch_tpu"),
-        "libtpu": version("libtpu"),
+        "libtpu": libtpu_key(package_version),
         "minor_to_major": list(minor_to_major),
         "tiles": [list(tile) for tile in tiles],
         "element_size_in_bits": element_bits,
@@ -968,6 +970,7 @@ def measured_sol_layout_fingerprint(
         "fa_packing": geometry.packing,
         "pool_lane_width": LANE_WIDTH,
         "gdn_conv_layout": "qk-pair-v1" if qk_pair else "legacy-split-qk",
+        "rope_in_graph": rope_in_graph,
     }
     # See measured_fa_layout_fingerprint: pins the GDN state dtypes.
     unit_bytes = gdn_state_unit_bytes(manifest)

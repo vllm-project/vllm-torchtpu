@@ -16,8 +16,10 @@
 # especially torch_tpu which might read them at import time.
 import vllm_torchtpu.env_override  # noqa: F401  # isort: skip
 
+import importlib.util
 import os
 import time
+import uuid
 from typing import TYPE_CHECKING, Protocol, Union, cast
 
 import portpicker
@@ -30,14 +32,48 @@ from torch_tpu._internal import compile as _register_tpu_backend  # noqa: F401
 from torch_tpu._internal.utils import hardware
 from vllm.platforms.interface import Platform, PlatformEnum
 
-from vllm_torchtpu import envs, patch_registry
+from vllm_torchtpu import (
+    additional_config_flags,
+    envs,
+    kv_cache_dtypes,
+    model_features,
+    patch_registry,
+    rope_in_graph_flag,
+)
+from vllm_torchtpu.compilation import compile_options
+from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
+from vllm_torchtpu.distributed.kv_transfer.connector_names import (
+    RAIDEN_PD_CONNECTOR_NAMES,
+    kv_connector_names,
+)
+from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+    validate_raiden_pd_config,
+)
+from vllm_torchtpu.gqa_head_padding import pads_query_heads
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
+from vllm_torchtpu.model_loader_patches import (
+    apply_default_runai_streamer_memory_limit,
+)
+from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
+from vllm_torchtpu.platforms.build_app_patch import wrap_build_app
+from vllm_torchtpu.platforms.pcp_validation import (
+    PcpStaticSupportValidator,
+    effective_step_token_budget,
+    interleaved_max_local_tokens,
+    is_interleaved_pcp_enabled,
+    pcp_max_local_tokens,
+    pcp_rank0_token_count,
+    pcp_streaming_local_token_multiple,
+)
 from vllm_torchtpu.platforms.pp_validation import validate_pipeline_parallel_config
 from vllm_torchtpu.platforms.tpu_block_size_utils import (
     unified_kv_layout_enabled,
     update_tpu_block_size_and_slot_config,
 )
+from vllm_torchtpu.spec_decode.dflash2_architectures import (
+    CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
+)
+from vllm_torchtpu.worker import cpu_pinning
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -45,6 +81,7 @@ if TYPE_CHECKING:
     from vllm.inputs import EngineInput
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
     from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
@@ -82,8 +119,8 @@ logger = init_logger(__name__)
 #     as a single device, so key == X*Y*Z and the trailing T=2 is not counted.
 #   - 3D Torus (v7x / Ironwood): two cores per chip exposed as two separate
 #     devices, so key == X*Y*Z*T, twice the chip count.
-#   - Hierarchical BoardFly (TPU v8i): 4 chips per board,
-#     up to 8 boards per group, up to 32 groups per slice, so key == C*B*G.
+#   - TPU v8i: 3-tuple slice mesh topology with one device per chip, so key ==
+#     the product of the three mesh dimensions.
 #
 # Multi-host TPU slice mesh topologies for 2D Torus architectures.
 TPU_2D_TORUS_MULTIHOST_TOPOLOGY_MAP = {
@@ -106,10 +143,11 @@ TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP = {
     256: "4,8,8,2",
 }
 
-# Multi-host TPU slice mesh topologies for TPU v7x / Ironwood, which exposes
-# both cores of a chip as separate devices (8 devices per host). Same meshes
-# as above, addressed by twice as many devices.
+# TPU slice mesh topologies for TPU v7x / Ironwood, which exposes both cores
+# of a chip as separate devices (two devices per chip): one 2x2x1 host
+# (8 devices) plus the multi-host meshes above at twice their device counts.
 TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP = {
+    8: "2,2,1,2",
     16: "2,2,2,2",
     32: "2,2,4,2",
     64: "2,4,4,2",
@@ -118,10 +156,7 @@ TPU_3D_TORUS_DUAL_DEVICE_TOPOLOGY_MAP = {
     512: "4,8,8,2",
 }
 
-# Multi-host TPU slice mesh topologies for TPU v8i, which uses a hierarchical
-# BoardFly topology: (Chips per Board) x (Boards per Group) x (Groups per Slice),
-# noted as C x B x G (4 chips per board, up to 8 boards per group,
-# up to 32 groups per slice).
+# Multi-host TPU slice mesh topologies for TPU v8i.
 TPU_8I_MULTIHOST_TOPOLOGY_MAP = {
     4: "4,1,1",
     8: "4,2,1",
@@ -206,19 +241,114 @@ _DYNAMIC_COMPILE_TARGETS: list[tuple[str, str]] = [
         "get_masked_input_and_mask",
     ),
     ("vllm.model_executor.layers.fused_moe.router.grouped_topk_router", "grouped_topk"),
-    ("vllm.v1.sample.ops.logprobs", "batched_count_greater_than"),
-    ("vllm.v1.sample.ops.topk_topp_sampler", "compiled_random_sample"),
     ("vllm.utils.deep_gemm", "per_block_cast_to_fp8"),
 ]
 
 _dynamic_compile_unwrapped = False
+
+# Draft architectures TPUModelRunner does not implement: their feature name and
+# the speculative method under which they are rejected (None: any method).
+# XPress refiners exist only in vLLM's GPU speculator; DFlash candidate-head
+# drafts remain rejected until a supported TPU drafter is registered (Ricursive
+# and LiLiCorr stay rejected).
+_UNSUPPORTED_DRAFT_ARCHITECTURES: dict[str, tuple[str, str | None]] = {
+    "Qwen3XPressModel": ("xpress speculative decoding", "dflash"),
+    "DFlashQwen3XPressModel": ("xpress speculative decoding", "dflash"),
+    **dict.fromkeys(
+        CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
+        ("DFlash candidate-head drafts", "dflash"),
+    ),
+    "ParseAuxMTPModel": ("Parse 3.5 MTP", None),
+}
+_UNSUPPORTED_ARCHITECTURES = {
+    "Step5ForCausalLM": "Step5",
+    "Step5ForConditionalGeneration": "Step5",
+}
+
+
+def _tpu_async_scheduling_incompatibility(vllm_config: VllmConfig) -> str | None:
+    """Feature incompatible with TPUModelRunner's async scheduling, or None.
+
+    The single list of what TPU's async scheduling does not support:
+    speculative methods other than the EAGLE-style ones (ngram needs the
+    sampled tokens on the host, which async scheduling defers), GaaD
+    (plans draft rows from committed host grammar state), and pipeline
+    parallelism. ``VllmConfig.__post_init__``
+    (``_patch_vllm_tpu_runner_validation``) turns unrequested async scheduling
+    (``async_scheduling is None``) off for them; under explicit
+    ``async_scheduling=True``, ``check_and_update_config`` raises with the
+    returned name. ``validate_pipeline_parallel_config`` runs first and rejects
+    pipeline parallelism under async scheduling with a PP-specific remedy.
+    """
+    spec = vllm_config.speculative_config
+    if spec is not None and not spec.use_eagle():
+        return f"{spec.method}-based speculative decoding"
+    # Imported here: the structured_decoding package imports vllm.config,
+    # which needs the platform this module defines.
+    from vllm_torchtpu.structured_decoding import gaad
+
+    if gaad.is_enabled(vllm_config):
+        return "GaaD"
+    if vllm_config.parallel_config.pipeline_parallel_size > 1:
+        return "pipeline parallelism"
+    return None
+
+
+def _validate_tpu_runner_features(vllm_config: VllmConfig) -> None:
+    """Reject features TPUModelRunner does not implement.
+
+    vLLM v0.33.0 rejected these for its V1 model runner
+    (``VllmConfig._get_v1_model_runner_unsupported_features``), which TPU relied
+    on; v0.34.0 removed V1 and that check with it. On TPU this runs from
+    ``VllmConfig._validate_model_runner`` (``_patch_vllm_tpu_runner_validation``),
+    where the V1 check ran. Prefill context parallelism, DSpark (with adaptive
+    verification) and mixed sliding/full DFlash drafts are implemented by
+    TPUModelRunner and stay allowed.
+    """
+    unsupported: list[str] = []
+    spec = vllm_config.speculative_config
+    if spec is not None:
+        if spec.enable_adaptive_verification and spec.method != "dspark":
+            unsupported.append("adaptive draft verification outside DSpark")
+        if spec.draft_lm_head_quantization is not None:
+            unsupported.append("draft lm_head quantization")
+        draft_config = spec.draft_model_config
+        for arch in (draft_config.architectures or []) if draft_config else []:
+            entry = _UNSUPPORTED_DRAFT_ARCHITECTURES.get(arch)
+            if entry is not None and entry[1] in (None, spec.method):
+                unsupported.append(entry[0])
+    model_config = vllm_config.model_config
+    if model_config is not None:
+        if model_config.is_diffusion:
+            unsupported.append("diffusion models")
+        if model_config.architecture in _UNSUPPORTED_ARCHITECTURES:
+            unsupported.append(_UNSUPPORTED_ARCHITECTURES[model_config.architecture])
+        # TPUModelRunner applies no custom logits processors: the copied
+        # runner/vllm_v1 loader (_load_custom_logitsprocs) loads none, neither
+        # these nor installed vllm.logits_processors plugins. Reject them
+        # rather than ignore them silently, until TPU moves onto Model Runner
+        # V2: https://github.com/vllm-project/vllm-torchtpu/issues/3723
+        if model_config.logits_processors:
+            unsupported.append("custom logits processors")
+        # TraceReplayTracker forces plain chunks only, not verify chunks.
+        if model_config.enable_trace_replay and spec is not None:
+            unsupported.append("trace replay with speculative decoding")
+    if vllm_config.parallel_config.enable_batch_sharded_sampling:
+        unsupported.append("batch-sharded sampling")
+    if unsupported:
+        raise ValueError(
+            f"TPU does not support: {', '.join(dict.fromkeys(unsupported))}"
+        )
+
+
 _tpu_kv_connectors_registered = False
+_tpu_weight_transfer_engines_registered = False
 
 
 def _configure_torchtpu_eager_mode() -> None:
-    from torch_tpu._internal import execution_mode
+    from torch import tpu
 
-    previous_mode = execution_mode.eager_mode
+    previous_mode = tpu.eager_mode
     # Kernel-iteration mode keeps DEFER_NEVER: DEFER_AND_FUSE fuses the eager
     # region around the split-out Pallas ops into per-context device programs,
     # each of which recompiles after a kernel hot-swap. With DEFER_NEVER the
@@ -228,10 +358,10 @@ def _configure_torchtpu_eager_mode() -> None:
             "TorchTPU eager mode left at %s (TPU_KERNEL_ITER_MODE).", previous_mode.name
         )
         return
-    execution_mode.eager_mode = execution_mode.EagerMode.DEFER_AND_FUSE
+    tpu.eager_mode = tpu.EagerMode.DEFER_AND_FUSE
     logger.info(
         "TorchTPU eager mode configured: %s (previous=%s)",
-        execution_mode.eager_mode.name,
+        tpu.eager_mode.name,
         previous_mode.name,
     )
 
@@ -265,24 +395,8 @@ def _unwrap_dynamic_compile_fns() -> None:
             )
 
 
-def _patch_api_server_kernel_reload_endpoint() -> None:
-    """Add ``POST /reload_kernel`` to the OpenAI API server.
-
-    Kernel-iteration mode only. Wraps ``api_server.build_app`` so the route
-    is present on the served app; the request body may carry an optional
-    ``{"modules": [...]}`` override of the reloadable module list. Only takes
-    effect in the API-server process (the module is already imported there
-    when the platform activates); worker processes never import it.
-    """
-    if not envs.TPU_KERNEL_ITER_MODE:
-        return
-    import sys
-
-    api_server = sys.modules.get("vllm.entrypoints.openai.api_server")
-    if api_server is None or getattr(api_server, "_tpu_kernel_reload_patch", False):
-        return
-
-    orig_build_app = api_server.build_app
+def _build_app_with_reload_endpoint(orig_build_app):
+    """Adds ``POST /reload_kernel``; its body may override the modules to reload."""
 
     def build_app_with_reload(*args, **kwargs):
         app = orig_build_app(*args, **kwargs)
@@ -311,11 +425,159 @@ def _patch_api_server_kernel_reload_endpoint() -> None:
 
         return app
 
-    api_server.build_app = build_app_with_reload
-    api_server._tpu_kernel_reload_patch = True
+    return build_app_with_reload
+
+
+def _patch_api_server_kernel_reload_endpoint() -> bool | None:
+    """Kernel-iteration mode only; ``False`` until a launcher module is loaded."""
+    if not envs.TPU_KERNEL_ITER_MODE:
+        return None
+    if not wrap_build_app("_tpu_kernel_reload_patch", _build_app_with_reload_endpoint):
+        return False
     logger.info(
         "Applied TPU patch: /reload_kernel dev endpoint (TPU_KERNEL_ITER_MODE)."
     )
+    return None
+
+
+def _validate_peer_replay_config(vllm_config: "VllmConfig | None" = None) -> None:
+    """Fail fast on invalid peer-replay settings.
+
+    Peer replay hands a compiled range to the host's other ranks through the
+    compile cache (TpuCompilerAdaptor saves and replays the cache artifact),
+    so with VLLM_DISABLE_COMPILE_CACHE=1 there is nothing to replay; with
+    VLLM_USE_MEGA_AOT_ARTIFACT=1 a warm rank would skip the rank-dependent
+    compile agreement (see below).
+    `additional_config.peer_replay_scheduler` selects `'static'` (default) or
+    `'claims'` and requires both `TPU_PARALLEL_PRECOMPILE=1` and
+    `TPU_PRECOMPILE_PEER_REPLAY=1`.
+    """
+    from vllm_torchtpu.runner.utils import (
+        PEER_REPLAY_RUN_ID_KEY,
+        peer_replay_scheduler,
+    )
+
+    peer_replay_scheduler(vllm_config)
+    if not (envs.TPU_PARALLEL_PRECOMPILE and envs.TPU_PRECOMPILE_PEER_REPLAY):
+        return
+    if vllm_config is not None and isinstance(vllm_config.additional_config, dict):
+        vllm_config.additional_config.setdefault(
+            PEER_REPLAY_RUN_ID_KEY, uuid.uuid4().hex[:12]
+        )
+    # Parse it now, so a bad value fails the launch rather than the precompile
+    # that reads it after the model has loaded.
+    envs.TPU_PRECOMPILE_PEER_WAIT_S  # noqa: B018
+    if vllm_envs.VLLM_DISABLE_COMPILE_CACHE:
+        raise ValueError(
+            "TPU_PRECOMPILE_PEER_REPLAY=1 needs vLLM's compile cache: peer ranks "
+            "share compiled ranges through it, so it does nothing with "
+            "VLLM_DISABLE_COMPILE_CACHE=1. Unset VLLM_DISABLE_COMPILE_CACHE "
+            "(point VLLM_CACHE_ROOT at a temporary directory for a cold start "
+            "with nothing kept across runs) or set TPU_PRECOMPILE_PEER_REPLAY=0."
+        )
+    # The ranks agree after compiling a rank-dependent graph (agree_all_ranks
+    # in compile_all_ranges). A rank whose ranges are in vLLM's compile cache
+    # still runs compile_all_ranges (each range loads there) and so joins
+    # that collective; only a mega AOT warm start builds the piecewise
+    # backends from the artifact without it, which would leave its cold peers
+    # waiting in the collective.
+    if vllm_envs.VLLM_USE_MEGA_AOT_ARTIFACT:
+        raise ValueError(
+            "TPU_PRECOMPILE_PEER_REPLAY=1 does not work with "
+            "VLLM_USE_MEGA_AOT_ARTIFACT=1: a rank that loads the mega artifact "
+            "skips compile_all_ranges, so a peer compiling a rank-dependent "
+            "graph would wait for it forever. Set VLLM_USE_MEGA_AOT_ARTIFACT=0 "
+            "(the TPU default) or TPU_PRECOMPILE_PEER_REPLAY=0."
+        )
+
+
+def _validate_artifact_store_config(vllm_config: "VllmConfig") -> None:
+    """Fail fast on `additional_config["tpu_artifact_store"]` with vLLM's
+    compile cache off, as for peer replay.
+
+    The store holds links to the artifacts vLLM's compile cache saves and
+    replays them through it, so with VLLM_DISABLE_COMPILE_CACHE=1 it would do
+    nothing. Also rejects a non-bool value.
+    """
+    from vllm_torchtpu.compilation.tpu_compiler import artifact_store_enabled
+
+    if not artifact_store_enabled(vllm_config):
+        return
+    if vllm_envs.VLLM_DISABLE_COMPILE_CACHE:
+        raise ValueError(
+            "additional_config.tpu_artifact_store needs vLLM's compile cache: "
+            "the store keeps and replays the artifacts it saves, so it does "
+            "nothing with VLLM_DISABLE_COMPILE_CACHE=1. Unset "
+            "VLLM_DISABLE_COMPILE_CACHE or set tpu_artifact_store to false."
+        )
+
+
+def _validate_executable_reload_config(vllm_config: "VllmConfig") -> None:
+    """Warn at startup on settings degraded by VLLM_TPU_RELOAD_COMPILED_EXECUTABLE.
+
+    Clearing torch_tpu's Tier-1 CompilationCache after each newly compiled
+    bucket perturbs `per_entry_stats` telemetry and evicts earlier eager
+    (`DEFER_AND_FUSE`) programs, which reload from Tier-2/Tier-3 on their next
+    use or recompile when both caches are off.
+    """
+    if not envs.VLLM_TPU_RELOAD_COMPILED_EXECUTABLE:
+        return
+    if envs.VLLM_XLA_CHECK_RECOMPILATION:
+        logger.warning_once(
+            "VLLM_TPU_RELOAD_COMPILED_EXECUTABLE=1 clears torch_tpu's "
+            "in-memory Tier-1 CompilationCache after each newly compiled "
+            "bucket, which resets VLLM_XLA_CHECK_RECOMPILATION's cached-graph "
+            "count and causes evicted eager programs reloaded on later steps "
+            "to re-enter Tier-1 with read_count=1 and be reported as new "
+            "graphs. Unset one of the two variables if you need accurate "
+            "runtime recompilation reports."
+        )
+    tier2 = envs.TORCH_TPU_TIER2_COMPILATION_CACHE
+    tier3 = envs.TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT
+    pc = vllm_config.parallel_config
+    dp_slice_size = int(os.environ.get("TORCH_TPU_DP_SIZE", "1") or 1)
+    effective_world_size = int(
+        max(
+            pc.world_size_across_dp,
+            pc.prefill_context_parallel_size,
+            dp_slice_size,
+        )
+        * max(1, pc.nnodes)
+    )
+    tier2_enabled = tier2 != "disabled" and bool(
+        tier2 or tier3 or effective_world_size > 1
+    )
+    if not tier2_enabled:
+        logger.warning_once(
+            "VLLM_TPU_RELOAD_COMPILED_EXECUTABLE=1 is enabled while both "
+            "torch_tpu's Tier-2 (TORCH_TPU_TIER2_COMPILATION_CACHE=%r) and "
+            "Tier-3 (TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT=%r) caches are "
+            "disabled. Clearing Tier-1 after each newly compiled bucket evicts "
+            "earlier eager programs, which will recompile on their next use "
+            "(potentially during serving). Set "
+            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT (or "
+            "TORCH_TPU_TIER2_COMPILATION_CACHE=<name>, not 'disabled') to "
+            "serve those reloads from cache instead.",
+            tier2,
+            tier3,
+        )
+
+
+def _validate_model_kv_cache_dtype(platform, vllm_config: "VllmConfig") -> None:
+    """A --kv-cache-dtype a model directory registered serves only the
+    architectures it was registered for (`vllm_torchtpu.kv_cache_dtypes`)."""
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    if not isinstance(cache_dtype, str) or not kv_cache_dtypes.is_registered(
+        cache_dtype
+    ):
+        return
+    model_config = vllm_config.model_config
+    if not platform.is_kv_cache_dtype_supported(cache_dtype, model_config):
+        architectures = None if model_config is None else model_config.architectures
+        raise ValueError(
+            f"--kv-cache-dtype {cache_dtype!r} is not supported for "
+            f"architectures {architectures}"
+        )
 
 
 def _validate_phased_profiling_config(vllm_config: "VllmConfig") -> None:
@@ -342,8 +604,12 @@ def _validate_phased_profiling_config(vllm_config: "VllmConfig") -> None:
 def _validate_lora_config(vllm_config: "VllmConfig") -> None:
     """Rejects LoRA settings that the TPU LoRA path does not support yet.
 
-    LoRA runs on a single chip with a dense model without speculative decoding.
-    Other settings fail here with the reason.
+    LoRA runs on a dense generative model without speculative decoding, on
+    one chip or with tensor parallelism. Other settings fail here with the
+    reason.
+
+    The model's config hook has run by now, so padded query heads are already
+    recorded on the model config.
     """
     lora_config = vllm_config.lora_config
     if lora_config is None:
@@ -351,9 +617,17 @@ def _validate_lora_config(vllm_config: "VllmConfig") -> None:
     model_config = vllm_config.model_config
     parallel_config = vllm_config.parallel_config
     unsupported = {
-        # RowParallelLinearWithLoRA adds the bias on rank 0 only, so the ranks
-        # would compile different graphs.
-        "tensor_parallel_size > 1": parallel_config.tensor_parallel_size > 1,
+        # vLLM slices q_proj's LoRA B and o_proj's LoRA A by the checkpoint's
+        # head layout. gqa_head_padding inserts zero heads into the layers, so
+        # each rank would take the wrong slice of the adapter.
+        "tensor_parallel_size that pads the query heads": pads_query_heads(
+            model_config
+        ),
+        # vLLM does not wrap a sharded subclass of MergedColumnParallelLinear,
+        # so the adapter weights of the GDN projections would be dropped.
+        "tensor_parallel_size > 1 on a hybrid model": (
+            parallel_config.tensor_parallel_size > 1 and model_config.is_hybrid
+        ),
         # Untested; each DP engine has its own LoRA manager.
         "data_parallel_size > 1": parallel_config.data_parallel_size > 1,
         # Untested.
@@ -374,7 +648,11 @@ def _validate_lora_config(vllm_config: "VllmConfig") -> None:
         # FusedMoEWithLoRA requires a non-monolithic MoE; every TPU MoE method
         # is monolithic.
         "MoE models": model_config.is_moe,
-        # Only meaningful with tensor parallelism.
+        # The runner pads the request mapping to its bucket, but a pooler
+        # hands vLLM's classification head one row per request, so the head
+        # rejects the mapping. Embedding models are untested.
+        "pooling models": model_config.runner_type == "pooling",
+        # Untested; tensor parallelism runs vLLM's default LoRA sharding.
         "fully_sharded_loras": lora_config.fully_sharded_loras,
         # The TPU runner never sets the tower or connector mappings.
         "enable_tower_connector_lora": lora_config.enable_tower_connector_lora,
@@ -387,6 +665,84 @@ def _validate_lora_config(vllm_config: "VllmConfig") -> None:
         raise ValueError(
             f"LoRA on TPU does not support {'; '.join(rejected)}. Change these "
             "settings or disable LoRA."
+        )
+
+
+def _validate_routed_experts_config(vllm_config: "VllmConfig") -> None:
+    """Rejects `--enable-return-routed-experts` with the settings TPU capture
+    does not handle yet; vLLM rejects others itself
+    (`VllmConfig._verify_aux_output_compatibility`). `RoutedExpertsCapture`
+    rejects MoE layers armed with a fused kernel once they load."""
+    if not vllm_config.aux_output_config.enabled:
+        return
+    parallel_config = vllm_config.parallel_config
+    unsupported = {
+        **_route_misses_engine_tokens(parallel_config),
+        # Placed layers pick expert slots, not checkpoint expert ids.
+        "TPU_EXPERT_PLACEMENT": bool(envs.TPU_EXPERT_PLACEMENT),
+        # Under async scheduling the next step starts after every scheduled
+        # draft, trimmed ones included, but the step returns no row for a
+        # trimmed draft, so vLLM's connector fails the step.
+        "enable_adaptive_verification": (
+            vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.enable_adaptive_verification
+        ),
+        # Untested.
+        "kv_transfer_config": vllm_config.kv_transfer_config is not None,
+        # vLLM builds a KV transfer config from this flag only after this
+        # check runs, so the check above cannot see it.
+        "--kv-offloading-size": (
+            vllm_config.cache_config.kv_offloading_size is not None
+        ),
+    }
+    rejected = [setting for setting, hit in unsupported.items() if hit]
+    if rejected:
+        raise NotImplementedError(
+            "--enable-return-routed-experts on TPU does not support "
+            f"{'; '.join(rejected)} yet. Change these settings or disable it."
+        )
+
+
+def _route_misses_engine_tokens(parallel_config) -> dict[str, bool]:
+    """Each setting under which `route()` misses some of this engine's tokens (it
+    routes only this rank's share, or a kernel picks the experts), and whether it
+    is on: routed-experts capture and routing counts read what `route()` picks."""
+    return {
+        # Comes with fused EP v2, where SP pays off. With chunk pipelining or
+        # FP8 all-gather, `route()` would also see only this rank's tokens.
+        "MoE sequence parallelism (TPU_MOE_SEQUENCE_PARALLEL)": (
+            parallel_config.use_sequence_parallel_moe
+        ),
+        # Experts are picked on this rank's share of the tokens.
+        "TPU_K3_SP_PREFILL": envs.TPU_K3_SP_PREFILL,
+        # The kernel picks experts itself, without `route()`.
+        "MOE_FUSED_EP_KERNEL_IMPL=adaptive": (
+            envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
+        ),
+    }
+
+
+def _validate_routing_counts_config(vllm_config: "VllmConfig") -> None:
+    """Rejects a routing counts directory that is not a local path, and the
+    settings and models under which the first TP rank's `route()` does not see
+    exactly its engine's tokens; `moe_routing_counts.setup` checks the layers."""
+    if not additional_config_flags.moe_routing_counts_dir(vllm_config):
+        return
+    parallel_config = vllm_config.parallel_config
+    model_config = vllm_config.model_config
+    unsupported = {
+        # vLLM gathers the PCP ranks' rows too.
+        "PCP": parallel_config.prefill_context_parallel_size > 1,
+        **_route_misses_engine_tokens(parallel_config),
+        # Its MoE block picks the experts itself, without `route()`.
+        "Qwen4Exp": model_config is not None
+        and model_config.hf_text_config.model_type in _QWEN4_EXP_TEXT_MODEL_TYPES,
+    }
+    rejected = [setting for setting, hit in unsupported.items() if hit]
+    if rejected:
+        raise NotImplementedError(
+            f"additional_config[{additional_config_flags.MOE_ROUTING_COUNTS_DIR_KEY!r}]"
+            f" does not support {'; '.join(rejected)}."
         )
 
 
@@ -413,8 +769,14 @@ def _register_tpu_kv_connectors() -> None:
 
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 
+    # Every Raiden P/D name (TPUConnector is an alias) loads the one class.
+    for name in RAIDEN_PD_CONNECTOR_NAMES:
+        KVConnectorFactory.register_connector(
+            name,
+            "vllm_torchtpu.distributed.kv_transfer.tpu_connector",
+            "TPURaidenConnector",
+        )
     for name, module_path in (
-        ("TPURaidenConnector", "vllm_torchtpu.distributed.kv_transfer.tpu_connector"),
         (
             "TPUMultiConnector",
             "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector",
@@ -422,6 +784,28 @@ def _register_tpu_kv_connectors() -> None:
         ("TPURaidenOffloadingConnector", "vllm_torchtpu.offload.raiden_connector"),
     ):
         KVConnectorFactory.register_connector(name, module_path, name)
+
+
+def _register_tpu_weight_transfer_engines() -> None:
+    """Register TPU weight transfer engines in vLLM's factory registry.
+
+    Invoked from ``check_and_update_config()`` in processes that build a
+    ``VllmConfig`` and from ``TPUWorker.load_model()`` in spawned worker
+    processes. Defers imports lazily until a configured backend is created.
+    """
+    global _tpu_weight_transfer_engines_registered
+    if _tpu_weight_transfer_engines_registered:
+        return
+    _tpu_weight_transfer_engines_registered = True
+
+    from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory
+
+    if "raiden" not in WeightTransferEngineFactory._registry:
+        WeightTransferEngineFactory.register_engine(
+            "raiden",
+            "vllm_torchtpu.weight_sync.raiden_worker_sync",
+            "RaidenWeightTransferEngine",
+        )
 
 
 class TpuPlatform(Platform):
@@ -433,6 +817,7 @@ class TpuPlatform(Platform):
     ray_device_key: str = "TPU"
     dist_backend: str = "tpu_dist"
     device_control_env_var: str = "TPU_VISIBLE_CHIPS"
+    ray_noset_device_env_vars: list[str] = ["RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"]
     simple_compile_backend: str = "tpu"
     _is_hybrid: bool = False
 
@@ -443,6 +828,7 @@ class TpuPlatform(Platform):
         "fp8",
         "mxfp4",
         "modelopt_fp4",
+        "modelopt_mixed",
         "deepseek_v4_fp8",
     ]
 
@@ -468,15 +854,39 @@ class TpuPlatform(Platform):
         "TPU_KERNEL_RELOAD_MODULES",
         "TPU_MOE_ROUTER_TOPK",
         "MOE_FUSED_EP_V2_SHARDED_PLAN",
+        "MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS",
+        "TPU_DP_VOCAB_PARALLEL",
         "MOE_FUSED_EP_ENABLE_W4A8",
         "MOE_FUSED_EP_KERNEL_IMPL",
+        # Every EP rank must hold the same placement: a rank that served
+        # without it would route to experts its peers no longer hold.
+        "TPU_EXPERT_PLACEMENT",
         "VLLM_TPU_INDEXER_KV_CACHE_MODE",
         "TPU_DCP_INDEXER_A2A_MERGE",
         "TPU_DCP_INDEXER_A2A_MIN_TOKENS",
+        "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS",
         "TPU_USE_RAIDEN_KV_CACHE_MANAGER",
         "TPU_RAIDEN_GLM_ADMISSION",
         "TPU_KV_RESHARD_TRANSPORT",
+        "TPU_PCP_KV_WORKSPACE_TOKENS",
+        "TPU_PCP_KV_CHUNK_TOKENS",
+        "TPU_RAIDEN_DATA_NICS",
     ]
+
+    @classmethod
+    def pre_register_and_update(
+        cls, parser: "FlexibleArgumentParser | None" = None
+    ) -> None:
+        # vLLM calls this before EngineArgs builds the first VllmConfig, so the
+        # pre_register patches see that config's __post_init__.
+        patch_registry.apply("pre_register")
+        if parser is not None:
+            # Default EP weight filtering on for CLI entry points (`vllm serve`).
+            # Both model loaders gate on MoE + EP (+ non-EPLB for Run:AI), so
+            # this is a no-op for dense or non-EP runs while letting
+            # --disable-ep-weight-filter / --config YAML opt-outs travel cleanly
+            # through EngineArgs and pickled VllmConfig into spawned children.
+            parser.set_defaults(enable_ep_weight_filter=True)
 
     # The "Platform" base class has import_kernels() that tries to import
     # vllm._C, which is not available in the TPU Platform setup.
@@ -741,13 +1151,22 @@ class TpuPlatform(Platform):
         """Move DP metadata onto the TPU for DP+EP.
 
         vLLM builds ``num_tokens_across_dp_cpu`` on CPU, but TPU compiled
-        forwards require tensor arguments to be on device.
+        forwards require tensor arguments to be on device. The runner's counts
+        (``_dp_num_tokens_across_dp``) stay alive and unchanged, so they are
+        copied without blocking and the host does not wait for the device's
+        queued work before each forward.
         """
         dp_metadata = kwargs.get("dp_metadata")
         if dp_metadata is not None:
             t = dp_metadata.num_tokens_across_dp_cpu
             if t.device.type == "cpu":
-                tpu_t = t.to("tpu")
+                # Lazy: importing vllm_torchtpu.layers loads the model layers,
+                # which need vllm.platforms while it is still loading (a cycle).
+                from vllm_torchtpu.layers.core.attention_metadata import (
+                    is_persistent_h2d_source,
+                )
+
+                tpu_t = t.to("tpu", non_blocking=is_persistent_h2d_source(t))
                 try:
                     dp_metadata.num_tokens_across_dp_cpu = tpu_t
                 except Exception:
@@ -756,22 +1175,137 @@ class TpuPlatform(Platform):
         return {}
 
     @classmethod
+    def external_env_var_prefixes(cls) -> tuple[str, ...]:
+        """Prefixes owned by a reader that has no registry to check against."""
+        # vLLM-Omni reads its VLLM_OMNI_* knobs directly and has no registry.
+        # Its stages call EngineArgs.create_engine_config with this class as
+        # vLLM's current_platform (OmniTpuPlatform is only
+        # current_omni_platform), so the prefix must be known here.
+        if importlib.util.find_spec("vllm_omni") is not None:
+            return ("VLLM_OMNI_",)
+        return ()
+
+    @classmethod
+    def known_env_var_names(cls) -> set[str]:
+        """Names this package reads or writes. Subclasses may extend it."""
+        from vllm_torchtpu.env_validation import PACKAGE_WRITTEN_ENV_VARS
+
+        return (
+            set(envs.environment_variables)
+            | set(cls.additional_env_vars)
+            | PACKAGE_WRITTEN_ENV_VARS
+        )
+
+    @classmethod
+    def validate_environ(cls, hard_fail: bool) -> None:
+        """Reports set env vars that neither vLLM nor this package reads.
+
+        Replaces vLLM's check, which flags every VLLM_* name missing from
+        vLLM's registry, including this package's VLLM_TPU_* knobs.
+        EngineArgs calls it once, in the front-end process; hard_fail is
+        vLLM's --fail-on-environ-validation.
+        """
+        from vllm_torchtpu.env_validation import find_unread_env_vars
+
+        unread = find_unread_env_vars(
+            os.environ,
+            cls.known_env_var_names(),
+            vllm_envs.environment_variables,
+            cls.external_env_var_prefixes(),
+        )
+        if not unread:
+            return
+        message = (
+            "Environment variables that nothing reads (unset them, or fix the "
+            "name): " + ", ".join(str(u) for u in unread)
+        )
+        if hard_fail:
+            raise ValueError(message)
+        logger.warning(message)
+
+    @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         assert "sharding" not in cast(dict, vllm_config.additional_config), (
             "Legacy additional_config['sharding'] is no longer supported. "
             "Use --data-parallel-size and --enable-expert-parallel instead."
         )
+        from vllm_torchtpu.compilation import helper_cache
+
+        _validate_model_kv_cache_dtype(cls, vllm_config)
         _validate_phased_profiling_config(vllm_config)
+        _validate_peer_replay_config(vllm_config)
+        helper_cache.helper_compile_cache_enabled(vllm_config)
+        _validate_artifact_store_config(vllm_config)
+        # A malformed tpu_compile section fails here, where the config is first
+        # known, not in each worker that arms the options.
+        compile_options.get(vllm_config)
+        from vllm_torchtpu.executors import ray_rendezvous
+
+        ray_rendezvous.validate(vllm_config)
         if "USE_MOE_EP_KERNEL" in os.environ:
             raise ValueError(
                 "USE_MOE_EP_KERNEL is no longer supported and enables "
                 "nothing. Unset it; the fused expert-parallel MoE kernel is "
                 "USE_MOE_FUSED_EP_KERNEL=1."
             )
+        if "TPU_MOE_TOPK_WEIGHTS_FLOAT32" in os.environ:
+            raise ValueError(
+                "TPU_MOE_TOPK_WEIGHTS_FLOAT32 is no longer supported. Unset it "
+                "and pass --additional-config "
+                "'{\"tpu_moe_topk_weights_float32\": true}' instead."
+            )
+        if "USE_TPU_PCP_MANAGER" in os.environ:
+            raise ValueError(
+                "USE_TPU_PCP_MANAGER has been removed; PcpManager is now always "
+                "used when --prefill-context-parallel-size > 1. Unset it."
+            )
+        if envs.TPU_USE_ROUTING_MOE and envs.USE_MOE_FUSED_EP_KERNEL:
+            raise ValueError(
+                "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "
+                "and MOE_FUSED_EP_KERNEL_IMPL. Set only one of them."
+            )
+        _validate_routing_moe_gmm_vmem_fraction(vllm_config)
+        # Rejects non-bool MoE reference-parity values before any worker starts.
+        get_moe_reference_parity(vllm_config)
+        # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.
+        rope_in_graph_flag.in_graph_enabled(vllm_config)
+        for key in (
+            additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
+            additional_config_flags.MOE_REMOTE_SCATTER_KEY,
+            additional_config_flags.ATTN_BATCHED_RPA_KEY,
+            additional_config_flags.EMIT_PLACEMENT_KEY,
+            additional_config_flags.STAGE3_PARK_SEND_REGISTRATION_KEY,
+            additional_config_flags.NEWREQ_BLKARR_KEY,
+        ):
+            additional_config_flags.additional_config_bool(vllm_config, key)
+        # Likewise for a non-bool CPU pinning or deferred KV connector value.
+        cpu_pinning.enabled(vllm_config)
+        additional_config_flags.defer_kv_connector_init_enabled(vllm_config)
+        # And a routing counts directory that is not a local path.
+        additional_config_flags.moe_routing_counts_dir(vllm_config)
+        # Validate RL Raiden additional_config keys before any worker starts
+        # (deferred import keeps weight_sync out of early platform load).
+        from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+            get_raiden_sync_config,
+        )
+
+        get_raiden_sync_config(vllm_config)
+        # Before the activation patches: some install only for the features
+        # the served model directory turns on.
+        from vllm_torchtpu import tpu_info
+
+        model_features.configure(vllm_config)
+        tpu_info.configure_num_chips(vllm_config)
         patch_registry.apply(
-            "platform_activation", model_config=vllm_config.model_config
+            "platform_activation",
+            model_config=vllm_config.model_config,
+            vllm_config=vllm_config,
         )
         _register_tpu_kv_connectors()
+        _register_tpu_weight_transfer_engines()
+        # Apply before VllmConfig is pickled so EngineCore and all workers see
+        # the same setting.
+        apply_eagle_block_drop_override(vllm_config)
 
         if vllm_envs.VLLM_TPU_USING_PATHWAYS:
             raise NotImplementedError(
@@ -816,23 +1350,27 @@ class TpuPlatform(Platform):
         else:
             backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
-        if (
-            vllm_config.model_config is not None
-            and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
+        if vllm_config.model_config is not None and any(
+            arch in vllm_config.model_config.architectures
+            for arch in ("DeepseekV4ForCausalLM", "DeepseekV41ForCausalLM")
         ):
             supported = ["BLHNC"]
         layout = resolve_kv_cache_layout(vllm_config, [supported])
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
-        if (
-            layout is VllmKVCacheLayout.LBHNC
-            and vllm_config.model_config is not None
-            and vllm_config.model_config.get_head_size() == 64
-        ):
-            raise NotImplementedError(
-                "VLLM_KV_CACHE_LAYOUT=HND selects the SEQ_ALONG_LANE KV cache "
-                "layout, which the head_dim==64 RPA kernel does not "
-                "implement. Use VLLM_KV_CACHE_LAYOUT=NHD for this model."
+        # ModelConfig.get_head_size() collapses differing layers with max(), so
+        # also check each layer's typed ModelArchitectureConfig view.
+        if layout is VllmKVCacheLayout.LBHNC and vllm_config.model_config is not None:
+            arch_config = vllm_config.model_config.model_arch_config
+            has_hd64_layer = vllm_config.model_config.get_head_size() == 64 or any(
+                arch_config[i].head_size == 64
+                for i in range(arch_config.total_num_hidden_layers)
             )
+            if has_hd64_layer:
+                raise NotImplementedError(
+                    "VLLM_KV_CACHE_LAYOUT=HND selects the SEQ_ALONG_LANE KV cache "
+                    "layout, which the head_dim==64 RPA kernel does not "
+                    "implement. Use VLLM_KV_CACHE_LAYOUT=NHD for this model."
+                )
         kv_cache_layout = get_flashinfer_layout_string(layout)
         pcp_config = PcpStaticSupportValidator.validate_platform_config(
             vllm_config,
@@ -847,15 +1385,14 @@ class TpuPlatform(Platform):
         validate_pipeline_parallel_config(vllm_config)
         if vllm_config.parallel_config.pipeline_parallel_size > 1:
             # Engines built in this process (VLLM_ENABLE_V1_MULTIPROCESSING=0)
-            # get the hand-off push here; engine-core processes install it
-            # again on their side.
-            from vllm_torchtpu.distributed.pp_push import patch_executor_for_pp_wave
+            # get the hand-off's engine side here; engine-core processes
+            # install it again on their side.
+            from vllm_torchtpu.distributed.pp_engine import (
+                patch_executor_for_pp_buffered,
+            )
 
-            patch_executor_for_pp_wave(vllm_config)
+            patch_executor_for_pp_buffered(vllm_config)
             _configure_pipeline_chunks(vllm_config)
-            from vllm_torchtpu.core.pp_lazy_step import patch_engine_core_for_lazy_push
-
-            patch_engine_core_for_lazy_push(vllm_config)
 
         from vllm.config import CompilationMode
 
@@ -866,8 +1403,11 @@ class TpuPlatform(Platform):
         else:
             compilation_config.mode = CompilationMode.VLLM_COMPILE
 
-        # No graph splitting — TPU handles the full graph including
-        compilation_config.splitting_ops = []
+        # Compile whole graphs by default (TPU handles the full graph), but
+        # keep explicit boundaries a model config hook or the caller declared:
+        # model hooks run before this, in VllmConfig.try_verify_and_update_config.
+        if compilation_config.splitting_ops is None:
+            compilation_config.splitting_ops = []
 
         # Kernel-iteration mode splits the compiled graph at the Pallas RPA
         # custom ops so they execute eagerly outside the compiled pieces.
@@ -877,17 +1417,44 @@ class TpuPlatform(Platform):
         # are allocated at model build, so list every id the registry could
         # plausibly allocate (should_split does exact name matching).
         if envs.TPU_KERNEL_ITER_MODE:
-            compilation_config.splitting_ops = [
+            rpa_ops = [
                 f"pallas::{prefix}_{i}"
                 for prefix in ("rpa_kernel", "rpa_kernel_batched")
                 for i in range(64)
             ]
+            declared = set(compilation_config.splitting_ops)
+            compilation_config.splitting_ops.extend(
+                rpa_op for rpa_op in rpa_ops if rpa_op not in declared
+            )
+        else:
+            # The RPA ops donate kv_cache unless TPU_KERNEL_ITER_MODE is set
+            # (layers/adapter/attention.py); run eagerly at a graph boundary,
+            # the donation would kill the buffer the next piece still reads.
+            rpa_boundaries = [
+                op
+                for op in compilation_config.splitting_ops
+                if op.startswith("pallas::rpa_kernel")
+            ]
+            if rpa_boundaries:
+                raise ValueError(
+                    f"compilation_config.splitting_ops splits at RPA kernels "
+                    f"({rpa_boundaries[:2]}...) without TPU_KERNEL_ITER_MODE; "
+                    "set TPU_KERNEL_ITER_MODE=1 or drop those boundaries."
+                )
 
-        # Disable inductor-specific fusion passes (only available on CUDA).
-        compilation_config.pass_config.fuse_norm_quant = False
-        compilation_config.pass_config.fuse_act_quant = False
-        compilation_config.pass_config.fuse_attn_quant = False
-        compilation_config.pass_config.eliminate_noops = False
+        # Disable inductor-specific fusion passes (CUDA/ROCm only).
+        pass_config = compilation_config.pass_config
+        pass_config.fuse_norm_quant = False
+        pass_config.fuse_act_quant = False
+        pass_config.fuse_attn_quant = False
+        pass_config.eliminate_noops = False
+        pass_config.fuse_allreduce_rms = False
+        pass_config.fuse_act_padding = False
+        pass_config.fuse_rope_kvcache = False
+        pass_config.fuse_rope_kvcache_cat_mla = False
+        pass_config.fuse_qk_norm_rope_kvcache = False
+        pass_config.enable_qk_norm_rope_fusion = False
+        pass_config.fuse_mla_dual_rms_norm = False
 
         # Set compile_sizes to match the token padding buckets used by
         # TPUModelRunner. These are the exact shapes PiecewiseBackend
@@ -902,11 +1469,16 @@ class TpuPlatform(Platform):
                     vllm_config.model_config.max_model_len
                     + scheduler_config.max_num_seqs,
                 )
+            max_token_size = budget
+            if is_interleaved_pcp_enabled(vllm_config):
+                max_token_size = max(
+                    max_token_size, pcp_streaming_local_token_multiple()
+                )
             compilation_config.compile_sizes = cast(
                 list[int | str],
                 _get_token_paddings(
                     min_token_size=16,
-                    max_token_size=budget,
+                    max_token_size=max_token_size,
                     extra_bucket_sizes=extra_bucket_sizes,
                 ),
             )
@@ -924,6 +1496,9 @@ class TpuPlatform(Platform):
 
         if envs.TPU_MOE_SEQUENCE_PARALLEL:
             _configure_sequence_parallel_moe(vllm_config)
+        _validate_dense_sequence_parallel(vllm_config)
+        _validate_moe_remote_scatter(vllm_config)
+        _validate_attn_batched_rpa(vllm_config)
         # After the sequence-parallel filter, which can drop the largest size.
         _validate_token_budget_fits_compile_sizes(vllm_config)
 
@@ -972,22 +1547,40 @@ class TpuPlatform(Platform):
         # After the bfloat16 switch, so lora_dtype is checked against the
         # dtype the model runs in.
         _validate_lora_config(vllm_config)
+        _validate_routed_experts_config(vllm_config)
+        _validate_routing_counts_config(vllm_config)
 
         scheduler_config = vllm_config.scheduler_config
         cache_config = vllm_config.cache_config
 
         is_hybrid = model_config.is_hybrid if model_config is not None else False
-        if (
-            vllm_config.speculative_config is not None
-            and scheduler_config.async_scheduling
+        speculative_config = vllm_config.speculative_config
+        if speculative_config is not None and (
+            speculative_config.rejection_sample_method not in ("standard", "synthetic")
         ):
-            method = vllm_config.speculative_config.method
-            if not vllm_config.speculative_config.use_eagle():
-                # Ngram needs the sampled tokens on the host, which async defers.
-                raise NotImplementedError(
-                    f"Async scheduling with speculative method '{method}' is "
-                    "not supported on TPU; Run with async_scheduling=False."
-                )
+            raise NotImplementedError(
+                "TPU supports rejection_sample_method 'standard' and 'synthetic' "
+                f"(got {speculative_config.rejection_sample_method!r})."
+            )
+        is_attention_free = (
+            model_config.is_attention_free if model_config is not None else False
+        )
+        # Imported here: the structured_decoding package imports vllm.config,
+        # which needs the platform this module defines.
+        from vllm_torchtpu.structured_decoding import gaad
+
+        gaad.check_config(vllm_config)
+        if (
+            scheduler_config.async_scheduling
+            and (incompat := _tpu_async_scheduling_incompatibility(vllm_config))
+            is not None
+        ):
+            # Pipeline parallelism under async scheduling is rejected earlier,
+            # by validate_pipeline_parallel_config with its own remedy.
+            raise NotImplementedError(
+                f"Async scheduling with {incompat} is not supported on TPU; "
+                "Run with async_scheduling=False."
+            )
         # Real hybrid prefix hits need pooled Mamba state seed copies.
         # DecodeBench installs synthetic state for each request instead.
         transfer_config = vllm_config.kv_transfer_config
@@ -1011,9 +1604,29 @@ class TpuPlatform(Platform):
                     "unified KV pool; remove "
                     "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0."
                 )
+        if (
+            is_attention_free
+            and cache_config.enable_prefix_caching
+            and not is_decode_bench
+        ):
+            raise NotImplementedError(
+                "Prefix caching on attention-free models is not yet "
+                "supported on TPU; run with --no-enable-prefix-caching."
+            )
 
         parallel_config = vllm_config.parallel_config
-        parallel_config.worker_cls = "vllm_torchtpu.worker.tpu_worker.TPUWorker"
+        if parallel_config.worker_cls == "auto":
+            parallel_config.worker_cls = "vllm_torchtpu.worker.tpu_worker.TPUWorker"
+        # Each TPU worker sees only its own device, not `tpu:<local_rank>`, so
+        # keep DP batch sync on the CPU group even without async scheduling.
+        parallel_config.disable_nccl_for_dp_synchronization = True
+        _validate_executable_reload_config(vllm_config)
+
+        # Before the branches below: the --nnodes and Ray branches would accept
+        # the single-host multi-port DP option without applying it.
+        from vllm_torchtpu.distributed import tpu_multiport_dp
+
+        tpu_multiport_dp.validate(vllm_config)
 
         multihost_backend = envs.TPU_MULTIHOST_BACKEND
         if multihost_backend != "ray" and parallel_config.nnodes > 1:
@@ -1021,17 +1634,20 @@ class TpuPlatform(Platform):
             # `vllm serve --nnodes N --node-rank R [--headless]` process and
             # spawns its local TP-slice workers via TpuMultiprocExecutor.
             # Unlike the Ray path there's no actor system to discover peer
-            # hosts, so a short TCPStore rendezvous fills in the TORCH_TPU_*
-            # env vars (slicebuilder addresses spanning every host, full
-            # ICI topology, TPU_NUM_HOSTS/NODE_RANK) before workers are
-            # forked. This must be checked before the "not multihost_backend"
-            # single-host branch below: an unset TPU_MULTIHOST_BACKEND still
-            # means "mp" whenever --nnodes > 1 was actually passed.
+            # hosts, so a TCPStore rendezvous fills in the TORCH_TPU_* env
+            # vars (slicebuilder addresses, ICI topology, TPU_NUM_HOSTS/
+            # NODE_RANK of every host, or of the host's own slice when the
+            # pipeline spans slices) before workers are forked. This must be
+            # checked before the "not multihost_backend" single-host branch
+            # below: an unset TPU_MULTIHOST_BACKEND still means "mp" whenever
+            # --nnodes > 1 was actually passed.
+            from vllm_torchtpu.distributed.pp_slices import pipeline_slices
             from vllm_torchtpu.distributed.tpu_mp_multihost import (
                 prepare_mp_multihost_env,
             )
 
-            prepare_mp_multihost_env(parallel_config)
+            # validate_pipeline_parallel_config resolved the slices above.
+            prepare_mp_multihost_env(parallel_config, pipeline_slices(vllm_config))
             logger.info(
                 "Force using TpuMultiprocExecutor for TPU multi-host "
                 "(nnodes=%d, node_rank=%d).",
@@ -1052,10 +1668,16 @@ class TpuPlatform(Platform):
                 # vLLM may pass per-engine ParallelConfig objects to workers
                 # with data_parallel_size collapsed to 1. Preserve the original
                 # single-host DP size for TorchTPU rank/env setup.
-                # TODO: Remove TORCH_TPU_DP_SIZE once TorchTPU physical
-                # chip/PjRt binding no longer depends on torchrun-style
+                # TODO(https://github.com/google-pytorch/torch_tpu/issues/6757):
+                # Remove TORCH_TPU_DP_SIZE once TorchTPU physical chip/PjRt
+                # binding no longer depends on torchrun-style
                 # RANK/LOCAL_RANK/WORLD_SIZE before vLLM distributed init.
                 os.environ["TORCH_TPU_DP_SIZE"] = str(dp_size)
+                # Single-host --data-parallel-multi-port-external-lb rank
+                # (opt-in, additional_config["tpu_multiport_dp"]): fixes the
+                # shared DP master port and slicebuilder list before the
+                # defaults below.
+                multiport_dp = tpu_multiport_dp.prepare_multiport_dp_env(vllm_config)
                 os.environ.setdefault(
                     "TORCH_TPU_DP_MASTER_ADDR",
                     parallel_config.data_parallel_master_ip or "localhost",
@@ -1079,7 +1701,7 @@ class TpuPlatform(Platform):
                     prepare_mp_multihost_dp_env,
                 )
 
-                if not prepare_mp_multihost_dp_env(
+                if multiport_dp or not prepare_mp_multihost_dp_env(
                     parallel_config, parallel_config.world_size_across_dp
                 ):
                     cls._prepare_singlehost_tpu_env(
@@ -1121,33 +1743,17 @@ class TpuPlatform(Platform):
 
                 parallel_config.distributed_executor_backend = TpuMultiprocExecutor
         elif multihost_backend == "ray":
-            if parallel_config.data_parallel_size > 1:
-                if pcp_size > 1:
-                    raise NotImplementedError(
-                        "Prefill context parallelism is not supported "
-                        "together with multihost data parallelism."
-                    )
-                if not vllm_envs.VLLM_USE_RAY_V2_EXECUTOR_BACKEND:
-                    raise NotImplementedError(
-                        "Multihost data parallelism requires the Ray V2 "
-                        "executor. Set VLLM_USE_RAY_V2_EXECUTOR_BACKEND=1."
-                    )
-            if vllm_envs.VLLM_USE_RAY_V2_EXECUTOR_BACKEND:
-                from vllm_torchtpu.executors.ray_distributed_executor_v2 import (
-                    RayDistributedExecutorV2,
+            if parallel_config.data_parallel_size > 1 and pcp_size > 1:
+                raise NotImplementedError(
+                    "Prefill context parallelism is not supported "
+                    "together with multihost data parallelism."
                 )
+            from vllm_torchtpu.executors.ray_distributed_executor_v2 import (
+                RayDistributedExecutorV2,
+            )
 
-                parallel_config.distributed_executor_backend = RayDistributedExecutorV2
-                logger.info(
-                    "Force using RayDistributedExecutorV2 for TPU on multihost."
-                )
-            else:
-                from vllm_torchtpu.executors.ray_distributed_executor import (
-                    RayDistributedExecutor,
-                )
-
-                parallel_config.distributed_executor_backend = RayDistributedExecutor
-                logger.info("Force using RayDistributedExecutor for TPU on multihost.")
+            parallel_config.distributed_executor_backend = RayDistributedExecutorV2
+            logger.info("Force using RayDistributedExecutorV2 for TPU on multihost.")
         else:
             logger.warning(
                 "Unknown TPU multihost backend: %s. Using uniproc_executor.",
@@ -1164,6 +1770,7 @@ class TpuPlatform(Platform):
         )
 
         check_attention_backend_config(vllm_config)
+        apply_default_runai_streamer_memory_limit(vllm_config)
 
         if envs.DP_SCHED_ENABLED and parallel_config.data_parallel_size > 1:
             dp_sched_cls = "vllm_torchtpu.core.tpu_scheduler.TpuDpScheduler"
@@ -1193,6 +1800,13 @@ class TpuPlatform(Platform):
                 f"{_TPU_SUPPORTED_KV_CONNECTORS}, but got "
                 f"'{kv_transfer_config.kv_connector}'."
             )
+            if any(
+                name in RAIDEN_PD_CONNECTOR_NAMES
+                for name in kv_connector_names(
+                    kv_transfer_config, ("TPUMultiConnector",)
+                )
+            ):
+                validate_raiden_pd_config(vllm_config)
             is_hybrid_offloading = (
                 kv_transfer_config.kv_connector == "TPURaidenOffloadingConnector"
                 and is_hybrid
@@ -1217,6 +1831,32 @@ class TpuPlatform(Platform):
         """
         backends = cls._find_non_ssm_backends(vllm_config)
         return backends[0] if backends else None
+
+    @classmethod
+    def _find_dense_attention_backend(
+        cls, vllm_config: VllmConfig
+    ) -> "type[AttentionBackend] | None":
+        """Backend that lays out the plain `Attention` caches, or None.
+
+        `_find_non_ssm_backend` returns the first backend in layer order. When
+        the target's layers declare an MLA-family backend (e.g. caches that
+        the model owns) and a drafter adds plain `Attention` layers, the
+        drafter's pages would take the MLA geometry. With an fp8 cache, a
+        128-token block becomes a 32-token page, so the RPA kernel indexes the
+        block table at 4x the block count and, past a quarter of
+        max_model_len, beyond the table. A bf16 cache packs two tokens per
+        word, so the page is 64 tokens and the factor is 2x.
+
+        Returns the backend of the first plain `Attention` layer. Without one
+        (e.g. pure MLA, or caches that the model owns), returns
+        `_find_non_ssm_backend`.
+        """
+        from vllm.config import get_layers_from_vllm_config
+        from vllm.model_executor.layers.attention import Attention
+
+        for layer in get_layers_from_vllm_config(vllm_config, Attention).values():
+            return layer.get_attn_backend()
+        return cls._find_non_ssm_backend(vllm_config)
 
     @classmethod
     def update_block_size_for_backend(cls, vllm_config: VllmConfig) -> None:
@@ -1322,7 +1962,11 @@ class TpuPlatform(Platform):
         cls, kv_cache_dtype: str, _model_config: ModelConfig
     ) -> bool:
         supported = {"auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2"}
-        return kv_cache_dtype in supported
+        if kv_cache_dtype in supported:
+            return True
+        # A format a model directory registered for its architectures.
+        architectures = None if _model_config is None else _model_config.architectures
+        return kv_cache_dtypes.supported(kv_cache_dtype, architectures)
 
     @classmethod
     def use_sync_weight_loader(cls) -> bool:
@@ -1335,6 +1979,16 @@ class TpuPlatform(Platform):
     @classmethod
     def support_hybrid_kv_cache(cls) -> bool:
         return True
+
+    @classmethod
+    def register_custom_kv_cache_specs(cls, vllm_config: VllmConfig) -> None:
+        # Unconditional: the manager is only used for the specs the runner
+        # emits where it owns the GDN/KDA state slots (core/runner_slot_mamba.py).
+        from vllm_torchtpu.core.runner_slot_mamba import (
+            register_runner_slot_mamba_spec,
+        )
+
+        register_runner_slot_mamba_spec()
 
 
 def _get_exponential_token_paddings(
@@ -1400,17 +2054,18 @@ def _get_linear_token_paddings(max_token_size: int, longest_pass: int) -> list[i
 
 
 def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
-    """Install the time-budget scheduler for a pipeline and the engine-core
-    hook that times the stages. Off when the env disables it, when the DP
-    scheduler or another scheduler is configured, or when chunked prefill is
-    disabled."""
+    """Install the pipeline chunk scheduler and the engine-core hook that
+    collects its chunk limits from the stages. Off when both
+    TPU_PP_LONE_PROMPT_CHUNKS and TPU_PP_EQUAL_COST_CHUNKS are off, when the
+    DP scheduler or another scheduler is configured, or when chunked prefill
+    is disabled."""
     from vllm_torchtpu.core.pp_chunk_scheduler import (
         SCHEDULER_CLS,
         patch_engine_core_for_pp_chunks,
     )
 
     scheduler_config = vllm_config.scheduler_config
-    if not envs.TPU_PP_DYNAMIC_CHUNKS:
+    if not (envs.TPU_PP_LONE_PROMPT_CHUNKS or envs.TPU_PP_EQUAL_COST_CHUNKS):
         return
     if scheduler_config.scheduler_cls not in (None, SCHEDULER_CLS):
         logger.warning(
@@ -1424,7 +2079,7 @@ def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
     if not scheduler_config.enable_chunked_prefill:
         logger.warning("Pipeline chunk sizing is off: chunked prefill is disabled.")
         return
-    if envs.TPU_PP_CHUNK_SLACK < 0:
+    if envs.TPU_PP_EQUAL_COST_CHUNKS and envs.TPU_PP_CHUNK_SLACK < 0:
         raise ValueError(
             f"TPU_PP_CHUNK_SLACK must not be negative: {envs.TPU_PP_CHUNK_SLACK}"
         )
@@ -1493,6 +2148,12 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
             "TPU_MOE_SEQUENCE_PARALLEL=1 does not support pipeline parallelism "
             f"(pipeline_parallel_size={parallel_config.pipeline_parallel_size})."
         )
+    if parallel_config.prefill_context_parallel_size > 1:
+        raise ValueError(
+            "TPU_MOE_SEQUENCE_PARALLEL=1 does not support prefill context "
+            "parallelism (prefill_context_parallel_size="
+            f"{parallel_config.prefill_context_parallel_size})."
+        )
     if not envs.USE_MOE_FUSED_EP_KERNEL:
         logger.warning(
             "TPU_MOE_SEQUENCE_PARALLEL=1 without USE_MOE_FUSED_EP_KERNEL=1 "
@@ -1525,6 +2186,129 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
     cc.compile_sizes = cast(list[int | str], kept)
 
 
+def _validate_dense_sequence_parallel(vllm_config: VllmConfig) -> None:
+    """Rejects server configs incompatible with `tpu_dense_sequence_parallel`."""
+    enabled = additional_config_flags.additional_config_bool(
+        vllm_config, additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY
+    )
+    additional_config_flags.dense_sp_hier_rs_mode(vllm_config)
+    if not enabled:
+        return
+    if vllm_config.model_config is None:
+        return
+    model_type = vllm_config.model_config.hf_text_config.model_type
+    if model_type != "gemma4_text":
+        logger.warning_once(
+            "tpu_dense_sequence_parallel has no effect on model_type=%s "
+            "(only gemma4_text is supported).",
+            model_type,
+        )
+        return
+    parallel_config = vllm_config.parallel_config
+    if parallel_config.tensor_parallel_size <= 1:
+        raise ValueError(
+            "tpu_dense_sequence_parallel requires tensor_parallel_size > 1, "
+            f"got {parallel_config.tensor_parallel_size}."
+        )
+    if parallel_config.pipeline_parallel_size > 1:
+        raise NotImplementedError(
+            "tpu_dense_sequence_parallel does not support pipeline "
+            f"parallelism (pipeline_parallel_size="
+            f"{parallel_config.pipeline_parallel_size})."
+        )
+    if (
+        parallel_config.prefill_context_parallel_size > 1
+        or parallel_config.decode_context_parallel_size > 1
+    ):
+        raise NotImplementedError(
+            "tpu_dense_sequence_parallel does not support context "
+            f"parallelism (prefill_context_parallel_size="
+            f"{parallel_config.prefill_context_parallel_size}, "
+            f"decode_context_parallel_size="
+            f"{parallel_config.decode_context_parallel_size})."
+        )
+    if vllm_config.lora_config is not None:
+        raise NotImplementedError(
+            "tpu_dense_sequence_parallel does not support LoRA adapters."
+        )
+    if (
+        vllm_config.speculative_config is not None
+        and vllm_config.speculative_config.method != "ngram"
+    ):
+        raise NotImplementedError(
+            "tpu_dense_sequence_parallel does not support speculative "
+            f"method {vllm_config.speculative_config.method!r} (only 'ngram', "
+            "which uses no draft model or auxiliary hidden states, is "
+            "compatible)."
+        )
+
+
+# Text model types of Qwen4Exp, whose layers read `tpu_moe_remote_scatter` and
+# `tpu_attn_batched_rpa`.
+_QWEN4_EXP_TEXT_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
+
+
+def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
+    """Warns when `tpu_moe_remote_scatter` is set on a model that ignores it.
+
+    Routing MoE layers (TPU_USE_ROUTING_MOE) read it for any model.
+    """
+    if not additional_config_flags.additional_config_bool(
+        vllm_config, additional_config_flags.MOE_REMOTE_SCATTER_KEY
+    ):
+        return
+    if vllm_config.model_config is None or envs.TPU_USE_ROUTING_MOE:
+        return
+    model_type = vllm_config.model_config.hf_text_config.model_type
+    if model_type not in _QWEN4_EXP_TEXT_MODEL_TYPES:
+        logger.warning_once(
+            "tpu_moe_remote_scatter has no effect on model_type=%s "
+            "(only Qwen4Exp and TPU_USE_ROUTING_MOE use it).",
+            model_type,
+        )
+
+
+def _validate_routing_moe_gmm_vmem_fraction(vllm_config: VllmConfig) -> None:
+    """Rejects a bad `tpu_routing_moe_gmm_vmem_fraction` before the weights
+    load, and warns when nothing will read it.
+
+    Only TPU_USE_ROUTING_MOE layers read it; Qwen4Exp builds its own plan.
+    """
+    if additional_config_flags.routing_moe_gmm_vmem_fraction(vllm_config) is None:
+        return
+    key = additional_config_flags.ROUTING_MOE_GMM_VMEM_FRACTION_KEY
+    model_config = vllm_config.model_config
+    model_type = (
+        None if model_config is None else model_config.hf_text_config.model_type
+    )
+    if model_type in _QWEN4_EXP_TEXT_MODEL_TYPES:
+        logger.warning_once(
+            "%s has no effect on model_type=%s: Qwen4Exp's routing MoE layers "
+            "don't read it.",
+            key,
+            model_type,
+        )
+    elif not envs.TPU_USE_ROUTING_MOE:
+        logger.warning_once("%s has no effect without TPU_USE_ROUTING_MOE=1.", key)
+
+
+def _validate_attn_batched_rpa(vllm_config: VllmConfig) -> None:
+    """Warns when `tpu_attn_batched_rpa` is set on a model that ignores it."""
+    if not additional_config_flags.additional_config_bool(
+        vllm_config, additional_config_flags.ATTN_BATCHED_RPA_KEY
+    ):
+        return
+    if vllm_config.model_config is None:
+        return
+    model_type = vllm_config.model_config.hf_text_config.model_type
+    if model_type not in _QWEN4_EXP_TEXT_MODEL_TYPES:
+        logger.warning_once(
+            "tpu_attn_batched_rpa has no effect on model_type=%s "
+            "(only Qwen4Exp is supported).",
+            model_type,
+        )
+
+
 def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:
     """Reject a per-step token budget larger than the largest compile size.
 
@@ -1544,7 +2328,8 @@ def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:
     The runner deals a step's tokens to ranks in chunks of
     cp_kv_cache_interleave_size, round-robin from rank 0
     (pcp_local_token_counts), so rank 0 holds the most rows and is the one
-    that must fit.
+    that must fit. Sparse MLA (HeadTail) PCP also replicates decodes and is
+    bounded by ``pcp_max_local_tokens``.
 
     Raises:
         ValueError: if a step of the full budget could put more rows on one
@@ -1554,21 +2339,50 @@ def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:
     sc = vllm_config.scheduler_config
     if not cc.compile_sizes:
         return
+    compile_sizes = [int(s) for s in cc.compile_sizes]
     pc = vllm_config.parallel_config
     pcp = max(1, int(pc.prefill_context_parallel_size))
     interleave = max(1, int(pc.cp_kv_cache_interleave_size)) if pcp > 1 else 1
+    interleaved_pcp = is_interleaved_pcp_enabled(vllm_config)
+    budget_flag, budget = effective_step_token_budget(sc)
+    if interleaved_pcp:
+        multiple = pcp_streaming_local_token_multiple()
+        compile_sizes = [s for s in compile_sizes if s % multiple == 0]
+        min_compile_size = interleaved_max_local_tokens(budget, pcp, interleave)
+        if not compile_sizes:
+            raise ValueError(
+                f"Interleaved PCP requires a compile_sizes entry divisible by "
+                f"{multiple} and >= {min_compile_size} (got {list(cc.compile_sizes)}); "
+                f"add a {min_compile_size} bucket to "
+                "--compilation-config compile_sizes."
+            )
+    elif (
+        pcp > 1
+        and vllm_config.model_config is not None
+        and vllm_config.model_config.use_mla
+    ):
+        max_num_seqs = int(sc.max_num_seqs)
+        min_compile_size = pcp_max_local_tokens(budget, max_num_seqs, pcp)
+        largest = max(compile_sizes)
+        limit = max(largest, (largest - 3 * max_num_seqs) * pcp)
+        if budget <= limit:
+            return
+        raise ValueError(
+            f"{budget_flag} ({budget}) exceeds the largest step that fits "
+            f"compile_sizes (largest entry {largest}, {pcp} prefill context "
+            f"parallel ranks, max_num_seqs {max_num_seqs}: {limit} tokens), so "
+            f"a step could have no compiled size to pad to. Set {budget_flag} "
+            f"to at most {limit}, or add a compile size of at least "
+            f"{min_compile_size}."
+        )
+    else:
+        min_compile_size = pcp_rank0_token_count(budget, pcp, interleave)
     cycle = pcp * interleave
-    largest = max(int(s) for s in cc.compile_sizes)
+    largest = max(compile_sizes)
     # The largest step whose rank-0 rows fit `largest`.
     limit = (largest // interleave) * cycle + largest % interleave
-    budget_flag, budget = "--max-num-batched-tokens", sc.max_num_batched_tokens
-    scheduled = sc.max_num_scheduled_tokens
-    if scheduled is not None and scheduled < budget:
-        budget_flag, budget = "--max-num-scheduled-tokens", scheduled
     if budget <= limit:
         return
-    # Rank-0 rows of a full-budget step: the smallest compile size that fits.
-    min_compile_size = (budget // cycle) * interleave + min(budget % cycle, interleave)
     layout = (
         f", {pcp} prefill context parallel ranks, interleave {interleave}"
         if pcp > 1

@@ -15,8 +15,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import math
 import os
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,6 +29,8 @@ from unittest import mock
 import pytest
 import torch
 import torch.nn as nn
+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.fused_moe import GateLinear
 
 from vllm_torchtpu.experimental.export import (
     api,
@@ -38,6 +43,13 @@ from vllm_torchtpu.experimental.export import (
     validator,
     weight_mapper,
 )
+from vllm_torchtpu.layers.adapter.gate_linear import BF16X3_WEIGHT_BUFFER, TpuGateLinear
+
+
+@pytest.fixture(autouse=True)
+def _tpu_accelerator_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gives these CPU tests a TPU generation: the export refuses to guess one."""
+    monkeypatch.setenv("TPU_ACCELERATOR_TYPE", "v6e-8")
 
 
 def _mock_lower_torch_callable_to_mlir(
@@ -143,15 +155,23 @@ class _TinyPyTorchCausalLM(nn.Module):
         self.model = _TinyPyTorchBackbone(vocab_size, hidden_size, num_layers)
         self.lm_head = nn.Linear(hidden_size, vocab_size, bias=False)
         if mrope_section is not None:
-            from tests.experimental.export.test_rope_patch import (
-                _SyntheticRotaryEmbedding,
-            )
+            from tests.test_rope_patch import _SyntheticRotaryEmbedding
 
             self.rotary_emb = _SyntheticRotaryEmbedding(
                 head_size=32,
                 rotary_dim=32,
                 mrope_section=mrope_section,
             )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        kv_caches: list[torch.Tensor] | None = None,
+        attn_metadata: Any = None,
+    ) -> torch.Tensor:
+        # As a vLLM *ForCausalLM, whose forward the export calls, runs its decoder.
+        return self.model(input_ids, positions, kv_caches, attn_metadata)
 
 
 class _TinyTorchExportableLLM(api.ExportableTextOnlyLLM):
@@ -564,9 +584,15 @@ def test_metadata_has_one_serving_config_with_what_the_runtime_reads(tmp_path) -
         "tensor_parallel_size",
         "pipeline_parallel_size",
         "data_parallel_size",
+        "attention_decode_query_size",
         "tokenizer_config",
+        "checkpoint_config",
     }
     assert (serving["vocab_size"], serving["num_blocks"]) == (32, 16)
+    # A model without Pallas attention layers decodes one token per request.
+    assert serving["attention_decode_query_size"] == 1
+    # The checkpoint format every export writes (Zarr v2 arrays in an OCDBT database).
+    assert serving["checkpoint_config"] == {"format": "zarr2_ocdbt"}
 
 
 def test_metadata_declares_the_speculative_config_it_was_exported_with(
@@ -591,7 +617,8 @@ def test_metadata_declares_the_speculative_config_it_was_exported_with(
         max_num_seqs=8,
         max_model_len=64,
         token_buckets=(8,),
-        req_buckets=(4, 8),
+        # 8 requests verifying 4 drafts each: 40 LM-head rows.
+        req_buckets=(8, 40),
         emit_byte_tokenizer=True,
         speculative_config=speculative,
     )
@@ -604,6 +631,138 @@ def test_metadata_declares_the_speculative_config_it_was_exported_with(
         exporter.export(_TinyTorchExportableLLM(cfg), out_dir)
     meta = json.loads(Path(out_dir, "metadata.json").read_text())
     assert meta["serving_config"]["speculative_config"] == speculative
+
+
+@pytest.mark.parametrize(
+    ("additional", "expected"),
+    [
+        (
+            {"gaad": True, "hybrid_prefix_snapshots": 256},
+            {"gaad": True, "hybrid_prefix_snapshots": 256},
+        ),
+        ({}, None),
+        (None, None),
+    ],
+)
+def test_metadata_additional_config(
+    tmp_path,
+    additional: dict[str, Any] | None,
+    expected: dict[str, Any] | None,
+) -> None:
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny-torch",
+        vocab_size=32,
+        hidden_size=16,
+        num_layers=1,
+        num_q_heads=2,
+        num_kv_heads=2,
+        head_dim=8,
+        block_size=8,
+        num_blocks=16,
+        max_num_seqs=8,
+        max_model_len=64,
+        token_buckets=(8,),
+        req_buckets=(8,),
+        emit_byte_tokenizer=True,
+        additional_config=additional,
+    )
+    out_dir = str(tmp_path / "exported")
+    with mock.patch.object(
+        tpu_lowering,
+        "lower_torch_callable_to_mlir",
+        side_effect=_mock_lower_torch_callable_to_mlir,
+    ):
+        exporter.export(_TinyTorchExportableLLM(cfg), out_dir)
+    meta = json.loads(Path(out_dir, "metadata.json").read_text())
+    if expected is None:
+        assert "additional_config" not in meta["serving_config"]
+    else:
+        assert meta["serving_config"]["additional_config"] == expected
+
+
+def test_export_config_rejects_non_json_additional_config() -> None:
+    with pytest.raises(TypeError, match="JSON-serializable"):
+        api.TextOnlyLLMExportConfig(
+            model_name="tiny-torch",
+            additional_config={"bad": object()},
+        )
+
+
+class _TinyVerifyingExportableLLM(_TinyTorchExportableLLM):
+    """The tiny model whose attention decodes 4-token verify windows."""
+
+    def attention_decode_query_size(self) -> int:
+        return 4
+
+
+def test_metadata_records_the_attention_decode_width(tmp_path) -> None:
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny-torch",
+        vocab_size=32,
+        hidden_size=16,
+        num_layers=1,
+        num_q_heads=2,
+        num_kv_heads=2,
+        head_dim=8,
+        block_size=8,
+        num_blocks=16,
+        max_num_seqs=8,
+        max_model_len=64,
+        token_buckets=(8,),
+        req_buckets=(8, 32),
+        emit_byte_tokenizer=True,
+    )
+    out_dir = str(tmp_path / "exported")
+    with mock.patch.object(
+        tpu_lowering,
+        "lower_torch_callable_to_mlir",
+        side_effect=_mock_lower_torch_callable_to_mlir,
+    ):
+        exporter.export(_TinyVerifyingExportableLLM(cfg), out_dir)
+    meta = json.loads(Path(out_dir, "metadata.json").read_text())
+    assert meta["serving_config"]["attention_decode_query_size"] == 4
+
+
+def _pallas_attention_layer(decode_query_size: int) -> Any:
+    from vllm.model_executor.layers.attention import Attention
+
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
+
+    impl = object.__new__(PallasAttentionBackendImpl)
+    impl.decode_query_size = decode_query_size
+    layer = object.__new__(Attention)
+    layer.impl = impl
+    return layer
+
+
+@pytest.mark.parametrize(
+    ("widths", "want"),
+    [
+        # Target and sharded draft layers decoding K + 1 = 4 tokens.
+        ((4, 4), 4),
+        # A tp=1 draft layer on the 1-wide local kernel.
+        ((4, 4, 1), 1),
+        # No Pallas attention layers.
+        ((), 1),
+    ],
+)
+def test_attention_decode_width_is_the_narrowest_pallas_decode_stage(
+    widths: tuple[int, ...], want: int
+) -> None:
+    layers = {
+        f"layers.{i}.self_attn.attn": _pallas_attention_layer(w)
+        for i, w in enumerate(widths)
+    }
+    # A layer of another backend does not narrow the decode stage.
+    other = _pallas_attention_layer(1)
+    other.impl = SimpleNamespace(decode_query_size=1)
+    layers["layers.9.self_attn.attn"] = other
+    cfg = api.TextOnlyLLMExportConfig(model_name="tiny", num_layers=1)
+    adapter = _adapter_without_model(cfg)
+    adapter._vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=layers)
+    )
+    assert adapter.attention_decode_query_size() == want
 
 
 def _export_metadata(tmp_path: Path) -> dict[str, Any]:
@@ -687,6 +846,10 @@ def test_parse_args_takes_the_vllm_serve_command_line(capsys) -> None:
             "1024",
             "--block-size",
             "32",
+            "--max-verify-tokens",
+            "8",
+            "--debug-taps",
+            "model.layers.0",
             "--port",
             "8001",
             "--default-chat-template-kwargs",
@@ -697,7 +860,11 @@ def test_parse_args_takes_the_vllm_serve_command_line(capsys) -> None:
         ]
     )
     assert args.model == "Qwen/Qwen3-0.6B"
-    assert (args.max_model_len, args.block_size) == (1024, 32)
+    assert (args.max_model_len, args.block_size, args.max_verify_tokens) == (
+        1024,
+        32,
+        8,
+    )
     ignored = capsys.readouterr().err
     for flag in [
         "--port",
@@ -706,8 +873,63 @@ def test_parse_args_takes_the_vllm_serve_command_line(capsys) -> None:
         "--tool-call-parser",
     ]:
         assert flag in ignored, ignored
-    for flag in ["--max-model-len", "--block-size", "--output-dir"]:
+    for flag in [
+        "--max-model-len",
+        "--block-size",
+        "--output-dir",
+        "--max-verify-tokens",
+        "--debug-taps",
+    ]:
         assert flag not in ignored, ignored
+
+
+def test_export_options_are_never_reported_as_ignored_frontend_args() -> None:
+    parser = cli.build_arg_parser()
+    args = parser.parse_args(
+        [
+            "--model",
+            "Qwen/Qwen3-0.6B",
+            "--output-dir",
+            "/tmp/out",
+            "--target-tpu",
+            "7x",
+            "--token-buckets",
+            "16,32",
+            "--req-buckets",
+            "8,16",
+            "--num-blocks",
+            "64",
+            "--max-verify-tokens",
+            "8",
+            "--debug-taps",
+            "model.layers.0",
+            "--export-mode",
+            "model",
+        ]
+    )
+    assert cli.ignored_frontend_args(parser, args) == []
+
+
+def test_artifact_model_name_records_the_model_id_not_its_location(
+    tmp_path, capsys
+) -> None:
+    snapshot = tmp_path / "hub" / "models--Qwen--Qwen3-0.6B" / "snapshots" / "main"
+    snapshot.mkdir(parents=True)
+    local = tmp_path / "Qwen3.5-0.8B"
+    local.mkdir()
+
+    assert cli.artifact_model_name("Qwen/Qwen3-0.6B") == "Qwen/Qwen3-0.6B"
+    assert cli.artifact_model_name(str(snapshot)) == "Qwen/Qwen3-0.6B"
+    assert cli.artifact_model_name(str(snapshot) + "/") == "Qwen/Qwen3-0.6B"
+    assert capsys.readouterr().err == ""
+    assert cli.artifact_model_name(str(local)) == "Qwen3.5-0.8B"
+    assert "--served-model-name" in capsys.readouterr().err
+    assert cli.artifact_model_name("gs://bucket/ckpt/hf/Kimi-K3") == "Kimi-K3"
+    assert cli.artifact_model_name(str(local), ["Qwen/Qwen3.5-0.8B"]) == (
+        "Qwen/Qwen3.5-0.8B"
+    )
+    assert cli.artifact_model_name(str(snapshot), "my-model") == "my-model"
+    assert cli.artifact_model_name(None) is None
 
 
 def test_export_speculative_config_keeps_vllm_field_names() -> None:
@@ -720,12 +942,20 @@ def test_export_speculative_config_keeps_vllm_field_names() -> None:
         "prompt_lookup_max": 3,
         "prompt_lookup_min": 3,
     }
+    assert cli.export_speculative_config(
+        {"method": "mtp", "num_speculative_tokens": 2}
+    ) == {"method": "mtp", "num_speculative_tokens": 2}
 
 
 @pytest.mark.parametrize(
     "raw, error",
     [
-        ({"method": "mtp", "num_speculative_tokens": 1}, "not supported"),
+        ({"method": "eagle3", "num_speculative_tokens": 1}, "not supported"),
+        ({"method": "mtp", "num_speculative_tokens": 0}, "num_speculative_tokens"),
+        (
+            {"method": "mtp", "num_speculative_tokens": 1, "prompt_lookup_max": 3},
+            "fields",
+        ),
         ({"method": "ngram", "prompt_lookup_max": 3}, "num_speculative_tokens"),
         ({"method": "ngram", "num_speculative_tokens": 2}, "prompt_lookup_max"),
         (
@@ -809,6 +1039,7 @@ def test_universal_adapter_1d_and_2d_mrope_export_and_cli(tmp_path) -> None:
     hf_dir = tmp_path / "hf_ckpt"
     hf_dir.mkdir()
     (hf_dir / "tokenizer.json").write_text(json.dumps({"version": "1.0"}))
+    (hf_dir / "tokenizer_config.json").write_text(json.dumps({}))
     with open(hf_dir / "config.json", "w") as f:
         json.dump(
             {
@@ -828,37 +1059,21 @@ def test_universal_adapter_1d_and_2d_mrope_export_and_cli(tmp_path) -> None:
         num_layers=2,
         mrope_section=[4, 6, 6],
     ).to(torch.bfloat16)
-    vllm_cfg = SimpleNamespace(
-        model_config=SimpleNamespace(
-            model=str(hf_dir),
-            dtype="bfloat16",
-            max_model_len=128,
-            hf_config=SimpleNamespace(
-                vocab_size=64,
-                hidden_size=32,
-                num_hidden_layers=2,
-                num_attention_heads=2,
-                num_key_value_heads=2,
-                head_dim=16,
-                eos_token_id=[2, 0],
-                architectures=["Qwen2_5_VLForConditionalGeneration"],
-            ),
-        ),
-        cache_config=SimpleNamespace(block_size=8, num_gpu_blocks=16),
-        scheduler_config=SimpleNamespace(max_num_seqs=8),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=1,
-            data_parallel_size=1,
-            pipeline_parallel_size=1,
-            use_sequence_parallel_moe=False,
-            is_moe_model=False,
-        ),
-        compilation_config=SimpleNamespace(
-            compile_sizes=[8, 16],
-            fast_moe_cold_start=False,
-            static_forward_context={},
-        ),
+    vllm_cfg = _mock_vllm_config(
+        str(hf_dir),
+        max_model_len=128,
+        block_size=8,
+        num_gpu_blocks=16,
+        compile_sizes=[8, 16],
     )
+    vllm_cfg.model_config.hf_config = SimpleNamespace(
+        num_attention_heads=2,
+        eos_token_id=[2, 0],
+        architectures=["Qwen2_5_VLForConditionalGeneration"],
+    )
+    vllm_cfg.parallel_config.use_sequence_parallel_moe = False
+    vllm_cfg.parallel_config.is_moe_model = False
+    vllm_cfg.compilation_config.fast_moe_cold_start = False
 
     out_dir = str(tmp_path / "exported_mrope")
     args = cli.parse_args(
@@ -899,14 +1114,147 @@ def test_universal_adapter_1d_and_2d_mrope_export_and_cli(tmp_path) -> None:
     assert not os.path.exists(os.path.join(out_dir, "serving_checkpoint"))
 
 
+def _mock_vllm_config(
+    model: str,
+    *,
+    max_model_len: int = 2048,
+    max_num_seqs: int = 8,
+    block_size: int = 16,
+    num_gpu_blocks: int | None = None,
+    compile_sizes: list[int] | None = None,
+    static_forward_context: dict[str, Any] | None = None,
+    speculative_config: Any = None,
+    additional_config: dict[str, Any] | None = None,
+    **model_config_fields: Any,
+) -> Any:
+    """A `VllmConfig` stand-in with every field the export reads."""
+    hf_config = SimpleNamespace(num_attention_heads=2, eos_token_id=2)
+    model_config = SimpleNamespace(
+        model=model,
+        dtype="bfloat16",
+        max_model_len=max_model_len,
+        hf_config=hf_config,
+        hf_text_config=hf_config,
+        get_vocab_size=lambda: 64,
+        get_hidden_size=lambda: 32,
+        get_total_num_hidden_layers=lambda: 2,
+        get_total_num_kv_heads=lambda: 2,
+        get_head_size=lambda: 16,
+        uses_mrope=False,
+        try_get_generation_config=dict,
+    )
+    vars(model_config).update(model_config_fields)
+    return SimpleNamespace(
+        model_config=model_config,
+        cache_config=SimpleNamespace(
+            block_size=block_size,
+            num_gpu_blocks=num_gpu_blocks,
+            num_gpu_blocks_override=None,
+            kv_cache_memory_bytes=None,
+            resolved_gpu_memory_utilization=0.9,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+        compilation_config=SimpleNamespace(
+            compile_sizes=compile_sizes,
+            static_forward_context=static_forward_context or {},
+        ),
+        speculative_config=speculative_config,
+        additional_config={} if additional_config is None else additional_config,
+    )
+
+
+def test_build_export_config_requires_every_vllm_config_field(
+    tmp_path: Path,
+) -> None:
+    build = universal_adapter.build_export_config_from_vllm
+    cfg = build(_mock_vllm_config(str(tmp_path)))
+    assert (cfg.vocab_size, cfg.hidden_size, cfg.num_layers) == (64, 32, 2)
+    assert (cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim) == (2, 2, 16)
+    assert (cfg.max_num_seqs, cfg.max_model_len, cfg.eos_token_id) == (8, 2048, 2)
+    # A field vLLM renames or drops fails the export instead of taking a default.
+    for section, field in (
+        ("model_config", "max_model_len"),
+        ("model_config", "get_vocab_size"),
+        ("cache_config", "block_size"),
+        ("scheduler_config", "max_num_seqs"),
+        ("parallel_config", "decode_context_parallel_size"),
+        ("compilation_config", "compile_sizes"),
+    ):
+        vllm_config = _mock_vllm_config(str(tmp_path))
+        delattr(getattr(vllm_config, section), field)
+        with pytest.raises(AttributeError, match=field):
+            build(vllm_config)
+    vllm_config = _mock_vllm_config(str(tmp_path))
+    delattr(vllm_config, "additional_config")
+    with pytest.raises(AttributeError, match="additional_config"):
+        build(vllm_config)
+
+
+@pytest.mark.parametrize(
+    ("additional", "expected"),
+    [
+        (
+            {"gaad": True, "hybrid_prefix_snapshots": 256},
+            {"gaad": True, "hybrid_prefix_snapshots": 256},
+        ),
+        ({}, None),
+    ],
+)
+def test_build_export_config_copies_additional_config(
+    tmp_path: Path,
+    additional: dict[str, Any],
+    expected: dict[str, Any] | None,
+) -> None:
+    cfg = universal_adapter.build_export_config_from_vllm(
+        _mock_vllm_config(str(tmp_path), additional_config=additional)
+    )
+    assert cfg.additional_config == expected
+
+
+def test_build_export_config_sizes_an_unprofiled_kv_pool(tmp_path: Path) -> None:
+    build = universal_adapter.build_export_config_from_vllm
+    assert build(_mock_vllm_config(str(tmp_path))).num_blocks == 512
+    assert build(_mock_vllm_config(str(tmp_path), num_gpu_blocks=40)).num_blocks == 40
+    vllm_config = _mock_vllm_config(str(tmp_path))
+    vllm_config.cache_config.num_gpu_blocks_override = 24
+    assert build(vllm_config).num_blocks == 24
+
+
+def test_build_export_config_reads_eos_from_the_generation_config(
+    tmp_path: Path,
+) -> None:
+    build = universal_adapter.build_export_config_from_vllm
+    for no_eos in (
+        SimpleNamespace(num_attention_heads=2, eos_token_id=None),
+        # PretrainedConfig subclasses such as Qwen3_5MoeConfig omit the attribute.
+        SimpleNamespace(num_attention_heads=2),
+    ):
+        vllm_config = _mock_vllm_config(
+            str(tmp_path),
+            hf_config=no_eos,
+            hf_text_config=no_eos,
+            try_get_generation_config=lambda: {"eos_token_id": [200020, 200021]},
+        )
+        assert build(vllm_config).eos_token_id == 200020
+        vllm_config.model_config.try_get_generation_config = dict
+        with pytest.raises(ValueError, match="declares eos_token_id"):
+            build(vllm_config)
+
+
 def test_build_export_config_raises_block_size_to_fit_smem(tmp_path: Path) -> None:
     def cfg(max_num_seqs: int, max_model_len: int, block_size: int = 16) -> Any:
-        return SimpleNamespace(
-            model_config=SimpleNamespace(
-                model=str(tmp_path), dtype="bfloat16", max_model_len=max_model_len
-            ),
-            cache_config=SimpleNamespace(block_size=block_size),
-            scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        return _mock_vllm_config(
+            str(tmp_path),
+            max_model_len=max_model_len,
+            max_num_seqs=max_num_seqs,
+            block_size=block_size,
         )
 
     build = universal_adapter.build_export_config_from_vllm
@@ -918,12 +1266,192 @@ def test_build_export_config_raises_block_size_to_fit_smem(tmp_path: Path) -> No
     assert big.max_num_pages * 4 <= 1024 * 1024 // 2
 
 
+def test_build_export_config_reads_model_shape_from_vllm_model_config(
+    tmp_path: Path,
+) -> None:
+    # Gemma 4 declares KV heads and head_dim per layer (sliding vs full
+    # attention): transformers raises when they are read as one global value.
+    # vLLM's ModelConfig resolves them, so the export reads its accessors.
+    class AmbiguousPerLayerAttributeError(Exception):
+        """Like transformers' error: not an AttributeError, so not defaulted."""
+
+    class PerLayerHfConfig:
+        num_attention_heads = 32
+        eos_token_id = 1
+
+        def __getattr__(self, name: str) -> Any:
+            if name in ("num_key_value_heads", "head_dim"):
+                raise AmbiguousPerLayerAttributeError(f"{name!r} is per layer")
+            raise AttributeError(name)
+
+    cfg = universal_adapter.build_export_config_from_vllm(
+        _mock_vllm_config(
+            str(tmp_path),
+            hf_config=PerLayerHfConfig(),
+            hf_text_config=PerLayerHfConfig(),
+            get_total_num_kv_heads=lambda: 4,
+            get_head_size=lambda: 512,
+            get_total_num_hidden_layers=lambda: 60,
+            get_vocab_size=lambda: 262144,
+            get_hidden_size=lambda: 5376,
+        )
+    )
+
+    assert (cfg.num_layers, cfg.num_q_heads) == (60, 32)
+    assert (cfg.num_kv_heads, cfg.head_dim) == (4, 512)
+
+
+def test_build_export_config_pages_kv_at_the_attention_kernels_block_size(
+    tmp_path: Path,
+) -> None:
+    from vllm.model_executor.layers.attention import Attention
+
+    class RpaBackend:
+        @staticmethod
+        def get_supported_kernel_block_sizes(kv_cache_spec: Any = None) -> list[int]:
+            return [128, 256]
+
+        @staticmethod
+        def get_name() -> str:
+            return "RPA"
+
+    attn = object.__new__(Attention)
+    attn.attn_backend = RpaBackend
+
+    def cfg(block_size: int) -> Any:
+        return _mock_vllm_config(
+            str(tmp_path),
+            max_num_seqs=64,
+            block_size=block_size,
+            num_gpu_blocks=100,
+            static_forward_context={"layers.3.self_attn.attn": attn},
+        )
+
+    build = universal_adapter.build_export_config_from_vllm
+    # A unified block pool sizes a hybrid model's blocks to hold a recurrent
+    # state; the runner splits each into kernel pages, the largest that divides.
+    paged = build(cfg(1152))
+    assert (paged.block_size, paged.num_blocks) == (128, 900)
+    paged = build(cfg(1280))
+    assert (paged.block_size, paged.num_blocks) == (256, 500)
+    assert build(cfg(256)).block_size == 256
+    with pytest.raises(ValueError, match="No common block size"):
+        build(cfg(1000))
+
+
+def test_build_export_config_req_buckets_cover_speculative_verify_rows(
+    tmp_path: Path,
+) -> None:
+    def cfg(max_num_seqs: int, num_speculative_tokens: int | None) -> Any:
+        spec = (
+            None
+            if num_speculative_tokens is None
+            else SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
+        )
+        return _mock_vllm_config(
+            str(tmp_path),
+            max_model_len=128,
+            max_num_seqs=max_num_seqs,
+            speculative_config=spec,
+        )
+
+    build = universal_adapter.build_export_config_from_vllm
+    tokens = (16, 256)
+    # 8 requests verifying 2 drafts each run the LM head on 24 rows.
+    assert build(cfg(8, 2), token_buckets=tokens).req_buckets == (8, 16, 24)
+    assert build(cfg(8, None), token_buckets=tokens).req_buckets == (8,)
+    # A step's LM-head rows are some of its tokens, so they stop at the largest
+    # token bucket: 64 requests x 5 rows would be 320.
+    assert build(cfg(64, 4), token_buckets=tokens).req_buckets == (
+        8,
+        16,
+        32,
+        64,
+        128,
+        256,
+    )
+
+
+def test_a_gate_weight_split_is_laid_out_as_a_replicated_weight(
+    tensor_parallel_group,
+) -> None:
+    """A loaded TpuGateLinear's split, too large for a constant, is laid out as a
+    replicated weight in a tensor-parallel export."""
+    # The gate is built at one rank; the export lays it out over two.
+    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig("cpu"))):
+        gate = GateLinear(
+            256, 32, bias=False, params_dtype=torch.float32,
+            out_dtype=torch.float32, prefix="gate",
+        )  # fmt: skip
+    assert type(gate) is TpuGateLinear
+    gate.weight.weight_loader(
+        gate.weight, torch.randn(32, 256, generator=torch.Generator().manual_seed(0))
+    )
+    gate.quant_method.process_weights_after_loading(gate)
+    name = f"gate.{BF16X3_WEIGHT_BUFFER}"
+    model = nn.Module()
+    model.gate = gate
+    model.register_buffer("rank", torch.zeros(1, dtype=torch.int32))
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny", vocab_size=64, num_partitions=2
+    )
+    adapter = object.__new__(universal_adapter.UniversalVllmExportableLLM)
+    adapter._export_config = cfg
+    adapter._model = model
+
+    assert adapter.constant_names() == {"rank"}
+    params = {
+        n: s for n, s in adapter.abstract_params().items() if n.startswith("gate.")
+    }
+    layouts = exporter._tensor_layouts(
+        adapter, params, frozenset(adapter.constant_names()), exporter._axis_sizes(cfg)
+    )
+    assert math.prod(params[name].shape) > universal_adapter._MAX_CONSTANT_ELEMENTS
+    assert layouts[name] == exporter._TensorLayout(
+        shape=[3, 32, 256], sharding=[None, None, None], lowered_shape=(3, 32, 256)
+    )
+
+
 def _adapter_without_model(cfg: api.TextOnlyLLMExportConfig) -> Any:
     adapter = object.__new__(universal_adapter.UniversalVllmExportableLLM)
     adapter._export_config = cfg
     adapter._vllm_config = None
     adapter._model = nn.Module()
     return adapter
+
+
+@pytest.mark.parametrize("tp", [1, 4])
+def test_greedy_tokens_match_the_argmax_of_the_gathered_logits(tp: int) -> None:
+    """Each rank's shard maximum, gathered, names the full argmax, ties included."""
+    shard = 5
+    vocab = shard * tp
+    full = torch.zeros(4, vocab, dtype=torch.bfloat16)
+    full[0, vocab - 1] = 3  # the maximum in the last shard
+    full[1, [vocab - 2, 1]] = 2  # tied across shards (at tp > 1): the lower index wins
+    full[2, [vocab - 3, vocab - 1]] = 1  # tied within a shard
+    full[3] = -1  # every logit negative and equal
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny", vocab_size=shard * tp, num_partitions=tp
+    )
+
+    def greedy(rank: int, gather: Any) -> torch.Tensor:
+        adapter = _adapter_without_model(cfg)
+        adapter._local_logits = lambda h, w: full[:, rank * shard : (rank + 1) * shard]
+        with mock.patch(
+            "vllm.distributed.tensor_model_parallel_all_gather", side_effect=gather
+        ):
+            return adapter.greedy_tokens(torch.zeros(4, 1), torch.zeros(1))
+
+    # Record what each rank contributes to each gather, then gather it.
+    sent: list[list[torch.Tensor]] = []
+    for rank in range(tp):
+        sent.append([])
+        greedy(rank, lambda t, dim=-1, out=sent[-1]: out.append(t) or t.repeat(1, tp))
+    for rank in range(tp):
+        gathered = [torch.cat(ts, dim=-1) for ts in zip(*sent)]
+        tokens = greedy(rank, gathered)
+        assert tokens.dtype == torch.int32
+        assert torch.equal(tokens, full.argmax(dim=-1).to(torch.int32))
 
 
 def test_fit_num_blocks_to_hbm_fills_the_budget_with_exported_kv_blocks() -> None:
@@ -947,7 +1475,12 @@ def test_fit_num_blocks_to_hbm_fills_the_budget_with_exported_kv_blocks() -> Non
         available=70 * block_bytes + 7,
     )
     with mock.patch.object(utils, "compute_hbm_budget", return_value=budget) as hbm:
-        assert adapter.fit_num_blocks_to_hbm(0.9, devices=["tpu:0"]) == 70
+        assert (
+            adapter.fit_num_blocks_to_hbm(
+                0.9, devices=["tpu:0"], rvllm_runtime_reserve_bytes=0
+            )
+            == 70
+        )
     assert hbm.call_args.args == (["tpu:0"], 0.9)
     assert adapter.export_config.num_blocks == 70
     assert adapter.abstract_states()[0].shape[0] == 70
@@ -962,7 +1495,12 @@ def test_fit_num_blocks_to_hbm_uses_kv_cache_memory_bytes_without_the_device() -
     adapter = _adapter_without_model(cfg)
     block_bytes = 2 * 128 * 4 * 2 * 128 * 2
     with mock.patch.object(utils, "compute_hbm_budget") as hbm:
-        assert adapter.fit_num_blocks_to_hbm(0.9, 33 * block_bytes + 1) == 33
+        assert (
+            adapter.fit_num_blocks_to_hbm(
+                0.9, 33 * block_bytes + 1, rvllm_runtime_reserve_bytes=0
+            )
+            == 33
+        )
     hbm.assert_not_called()
     assert adapter.export_config.num_blocks == 33
 
@@ -985,8 +1523,161 @@ def test_fit_num_blocks_to_hbm_takes_recurrent_state_off_the_budget_first() -> N
 
     adapter.abstract_states = abstract_states
     fixed = cfg.num_state_slots * state_bytes
-    assert adapter.fit_num_blocks_to_hbm(0.9, fixed + 33 * kv_block_bytes + 1) == 33
+    assert (
+        adapter.fit_num_blocks_to_hbm(
+            0.9, fixed + 33 * kv_block_bytes + 1, rvllm_runtime_reserve_bytes=0
+        )
+        == 33
+    )
     assert adapter.abstract_states()[1].shape[0] == cfg.num_state_slots
+
+
+def test_fit_num_blocks_to_hbm_counts_the_mtp_draft_kv() -> None:
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny",
+        num_layers=1,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 1},
+    )
+    adapter = _adapter_without_model(cfg)
+    adapter._mtp_draft = nn.Module()
+
+    def kv() -> list[api.ShapeDtypeStruct]:
+        return [api.ShapeDtypeStruct((adapter.export_config.num_blocks, 1024), "bf16")]
+
+    adapter.abstract_states = kv
+    adapter.mtp_abstract_states = kv
+    # Each block is a target KV block and an MTP KV block: 2 x 2048 bytes.
+    assert (
+        adapter.fit_num_blocks_to_hbm(0.9, 10 * 4096 + 1, rvllm_runtime_reserve_bytes=0)
+        == 10
+    )
+
+
+def test_a_speculating_recurrent_model_keeps_a_checkpoint_per_draft_token() -> None:
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny",
+        num_layers=1,
+        max_num_seqs=8,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 2},
+    )
+    assert (cfg.recurrent_window, cfg.num_state_slots) == (3, 8 * 3 + 1)
+    adapter = _adapter_without_model(cfg)
+    adapter._has_recurrent_layers = lambda: True
+    assert adapter.extra_user_inputs() == [
+        ("mamba_state_indices", (8,)),
+        ("mamba_slot_read_offsets", (25,)),
+        ("mamba_ckpt_indices", (8, 3)),
+    ]
+    # Attention runs verify windows as mixed sequences, the recurrent kernels in
+    # their windowed segment: each gets its own request distribution.
+    assert exporter._req_dist_len(adapter) == 6
+    plain = _adapter_without_model(dataclasses.replace(cfg, speculative_config=None))
+    plain._has_recurrent_layers = lambda: True
+    assert plain.export_config.num_state_slots == 9
+    assert plain.extra_user_inputs() == [("mamba_state_indices", (8,))]
+    assert exporter._req_dist_len(plain) == 3
+
+
+def test_a_recurrent_model_verifying_without_a_drafter_keeps_its_checkpoints() -> None:
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny", num_layers=1, max_num_seqs=8, max_verify_tokens=3
+    )
+    assert (cfg.recurrent_window, cfg.num_state_slots) == (4, 8 * 4 + 1)
+    adapter = _adapter_without_model(cfg)
+    adapter._has_recurrent_layers = lambda: True
+    assert adapter.extra_user_inputs() == [
+        ("mamba_state_indices", (8,)),
+        ("mamba_slot_read_offsets", (33,)),
+        ("mamba_ckpt_indices", (8, 4)),
+    ]
+    assert exporter._req_dist_len(adapter) == 6
+    # A drafter proposing 2 tokens leaves the window at 4 verify slots.
+    mtp = {"method": "mtp", "num_speculative_tokens": 2}
+    assert dataclasses.replace(cfg, speculative_config=mtp).recurrent_window == 4
+    with pytest.raises(ValueError, match="must exceed"):
+        dataclasses.replace(
+            cfg, speculative_config={**mtp, "num_speculative_tokens": 3}
+        )
+    with pytest.raises(ValueError, match=">= 0"):
+        dataclasses.replace(cfg, max_verify_tokens=-1)
+
+
+def test_max_verify_tokens_loads_vllm_with_a_drafterless_speculative_config(
+    tmp_path: Path,
+) -> None:
+    spec = cli.verify_window_speculative_config(3)
+    assert spec["method"] == "ngram" and spec["num_speculative_tokens"] == 3
+    assert cli.export_speculative_config(spec) == spec
+    # The artifact declares none, and its forced verify rows skip the LM head, so
+    # the request buckets cover one row per request.
+    vllm_config = _mock_vllm_config(
+        str(tmp_path),
+        max_model_len=128,
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+    )
+    cfg = universal_adapter.build_export_config_from_vllm(
+        vllm_config, token_buckets=(16, 256), max_verify_tokens=3
+    )
+    assert (cfg.speculative_config, cfg.max_verify_tokens) == (None, 3)
+    assert cfg.req_buckets == (8,)
+    # With MTP, vLLM loads the artifact's config with the wider window, and the
+    # request buckets cover the drafter's rows only.
+    mtp = {"method": "mtp", "num_speculative_tokens": 2}
+    assert cli.verify_window_speculative_config(8, mtp) == {
+        "method": "mtp",
+        "num_speculative_tokens": 8,
+    }
+    vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=8)
+    cfg = universal_adapter.build_export_config_from_vllm(
+        vllm_config,
+        token_buckets=(16, 256),
+        max_verify_tokens=8,
+        num_speculative_tokens=2,
+    )
+    assert cfg.req_buckets == (8, 16, 24)
+    args = SimpleNamespace(
+        speculative_config=mtp, tensor_parallel_size=1, max_verify_tokens=2
+    )
+    with pytest.raises(ValueError, match="must exceed"):
+        cli.run_export_from_args(args, vllm_config=vllm_config)
+
+
+def _target_with_mtp_draft() -> nn.Module:
+    """A target with a tied LM head, and an MTP draft sharing its embedding and
+    LM head, with its own `fc` and a buffer."""
+    target = nn.Module()
+    target.model = nn.Module()
+    target.model.embed_tokens = nn.Embedding(8, 4)
+    target.lm_head = nn.Linear(4, 8, bias=False)
+    target.lm_head.weight = target.model.embed_tokens.weight
+    draft = nn.Module()
+    draft.model = nn.Module()
+    draft.model.embed_tokens = target.model.embed_tokens
+    draft.model.fc = nn.Linear(8, 4, bias=False)
+    draft.model.register_buffer("scale", torch.ones(2))
+    draft.lm_head = target.lm_head
+    object.__setattr__(target, universal_adapter.MTP_DRAFT_ATTR, draft)
+    return target
+
+
+def test_mtp_draft_weights_keep_the_target_names_they_share() -> None:
+    target = _target_with_mtp_draft()
+    assert universal_adapter.mtp_draft_names(target) == {
+        "model.embed_tokens.weight": "model.embed_tokens.weight",
+        "model.fc.weight": "mtp.fc.weight",
+        "lm_head.weight": "model.embed_tokens.weight",
+        "model.scale": "mtp.scale",
+    }
+    # The draft is not part of the target's module tree.
+    assert not any("fc" in n for n, _ in target.named_parameters())
+    tensors = checkpoint.local_tensors(target)
+    assert tensors["mtp.fc.weight"] is target._export_mtp_draft.model.fc.weight
+    assert set(tensors) == {
+        "model.embed_tokens.weight",
+        "lm_head.weight",
+        "mtp.fc.weight",
+        "mtp.scale",
+    }
 
 
 def test_fit_num_blocks_to_hbm_rejects_a_budget_without_room_for_a_block() -> None:
@@ -1011,6 +1702,7 @@ def test_companion_files_are_copied_and_declared_in_serving_config(tmp_path) -> 
     (hf_dir / "generation_config.json").write_text(
         json.dumps({"eos_token_id": [2, 0], "do_sample": False})
     )
+    (hf_dir / "tokenizer_config.json").write_text(json.dumps({"bos_token": "<s>"}))
     out_dir = tmp_path / "artifact"
     out_dir.mkdir()
     cfg = api.TextOnlyLLMExportConfig(
@@ -1023,9 +1715,15 @@ def test_companion_files_are_copied_and_declared_in_serving_config(tmp_path) -> 
         "source": {"TokenizerPath": {"path": "tokenizer.json"}}
     }
     assert serving_config["generation_config"] == {"path": "generation_config.json"}
-    for name in ("tokenizer.json", "generation_config.json"):
+    assert serving_config["hf_config"] == {"path": "config.json"}
+    assert serving_config["hf_tokenizer_config"] == {"path": "tokenizer_config.json"}
+    for name in (
+        "tokenizer.json",
+        "generation_config.json",
+        "config.json",
+        "tokenizer_config.json",
+    ):
         assert (out_dir / name).read_text() == (hf_dir / name).read_text()
-    assert not (out_dir / "config.json").exists()
 
 
 def test_generation_config_is_not_declared_when_the_checkpoint_has_none(
@@ -1035,6 +1733,7 @@ def test_generation_config_is_not_declared_when_the_checkpoint_has_none(
     hf_dir.mkdir()
     (hf_dir / "config.json").write_text(json.dumps({"eos_token_id": 2}))
     (hf_dir / "tokenizer.json").write_text(json.dumps({"version": "1.0"}))
+    (hf_dir / "tokenizer_config.json").write_text(json.dumps({}))
     out_dir = tmp_path / "artifact"
     out_dir.mkdir()
     cfg = api.TextOnlyLLMExportConfig(
@@ -1045,6 +1744,39 @@ def test_generation_config_is_not_declared_when_the_checkpoint_has_none(
 
     assert "generation_config" not in serving_config
     assert not (out_dir / "generation_config.json").exists()
+
+
+@pytest.mark.parametrize("missing", ["config.json", "tokenizer_config.json"])
+def test_companion_files_require_hf_config_files(tmp_path, missing: str) -> None:
+    hf_dir = tmp_path / "hf_ckpt"
+    hf_dir.mkdir()
+    (hf_dir / "tokenizer.json").write_text(json.dumps({"version": "1.0"}))
+    for name in ("config.json", "tokenizer_config.json"):
+        if name != missing:
+            (hf_dir / name).write_text(json.dumps({}))
+    out_dir = tmp_path / "artifact"
+    out_dir.mkdir()
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny", vocab_size=64, hf_checkpoint_dir=str(hf_dir)
+    )
+
+    with pytest.raises(FileNotFoundError, match=re.escape(missing)):
+        exporter._emit_model_companion_files(cfg, str(out_dir))
+
+
+def test_byte_tokenizer_artifact_declares_no_hf_config_files(tmp_path) -> None:
+    out_dir = tmp_path / "artifact"
+    out_dir.mkdir()
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny", vocab_size=64, emit_byte_tokenizer=True
+    )
+
+    serving_config = exporter._emit_model_companion_files(cfg, str(out_dir))
+
+    assert serving_config == {
+        "tokenizer_config": {"source": {"TokenizerPath": {"path": "tokenizer.json"}}}
+    }
+    assert sorted(os.listdir(out_dir)) == ["tokenizer.json"]
 
 
 @pytest.mark.parametrize(
@@ -1081,6 +1813,8 @@ def test_chat_template_is_written_and_declared_like_huggingface_finds_it(
     hf_dir = tmp_path / "hf_ckpt"
     hf_dir.mkdir()
     (hf_dir / "tokenizer.json").write_text(json.dumps({"version": "1.0"}))
+    (hf_dir / "config.json").write_text(json.dumps({}))
+    (hf_dir / "tokenizer_config.json").write_text(json.dumps({}))
     for name, text in files.items():
         (hf_dir / name).write_text(text)
     out_dir = tmp_path / "artifact"
@@ -1100,18 +1834,12 @@ def test_chat_template_is_written_and_declared_like_huggingface_finds_it(
 
 
 def _parallel_vllm_cfg(tmp_path: Path, tp: int, dp: int, pp: int) -> Any:
-    return SimpleNamespace(
-        model_config=SimpleNamespace(
-            model=str(tmp_path), dtype="bfloat16", max_model_len=128
-        ),
-        cache_config=SimpleNamespace(block_size=16),
-        scheduler_config=SimpleNamespace(max_num_seqs=8),
-        parallel_config=SimpleNamespace(
-            tensor_parallel_size=tp,
-            data_parallel_size=dp,
-            pipeline_parallel_size=pp,
-        ),
-    )
+    vllm_config = _mock_vllm_config(str(tmp_path), max_model_len=128)
+    parallel_config = vllm_config.parallel_config
+    parallel_config.tensor_parallel_size = tp
+    parallel_config.data_parallel_size = dp
+    parallel_config.pipeline_parallel_size = pp
+    return vllm_config
 
 
 @pytest.mark.parametrize(("dp", "pp"), [(2, 1), (1, 2)])
@@ -1122,6 +1850,44 @@ def test_build_export_config_rejects_data_and_pipeline_parallelism(
         universal_adapter.build_export_config_from_vllm(
             _parallel_vllm_cfg(tmp_path, 1, dp, pp)
         )
+
+
+def test_build_export_config_fails_when_the_tpu_generation_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The kernels in the artifact are tuned for one TPU generation, so the
+    # export must record the real one rather than guess.
+    from vllm_torchtpu import tpu_info
+
+    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: None)
+    with pytest.raises(RuntimeError, match="--target-tpu"):
+        universal_adapter.build_export_config_from_vllm(
+            _parallel_vllm_cfg(tmp_path, 1, 1, 1)
+        )
+
+    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: "foo-8")
+    with pytest.raises(RuntimeError, match=r"foo-8.*--target-tpu"):
+        universal_adapter.build_export_config_from_vllm(
+            _parallel_vllm_cfg(tmp_path, 1, 1, 1)
+        )
+
+
+def test_build_export_config_records_the_detected_tpu_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm_torchtpu import tpu_info
+
+    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: "tpu7x-8")
+    cfg = universal_adapter.build_export_config_from_vllm(
+        _parallel_vllm_cfg(tmp_path, 1, 1, 1)
+    )
+    assert cfg.target_tpu == "7x"
+    # An explicit --target-tpu is kept as given, with no detection.
+    monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: None)
+    cfg = universal_adapter.build_export_config_from_vllm(
+        _parallel_vllm_cfg(tmp_path, 1, 1, 1), target_tpu="v6e"
+    )
+    assert cfg.target_tpu == "v6e"
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4])
@@ -1202,7 +1968,7 @@ def test_resolve_hf_checkpoint_dir_uses_cached_hub_snapshot(tmp_path: Path) -> N
         if repo != "org/tiny":
             raise OSError(f"{repo} is not on the Hub")
         fetched.append((filename, kwargs.get("local_files_only", False)))
-        if filename == "generation_config.json":
+        if filename in ("generation_config.json", "tokenizer_config.json"):
             assert kwargs["_raise_exceptions_for_missing_entries"] is False
             return None
         return str(snapshot / filename)
@@ -1220,6 +1986,7 @@ def test_resolve_hf_checkpoint_dir_uses_cached_hub_snapshot(tmp_path: Path) -> N
         ("config.json", False),
         ("tokenizer.json", False),
         ("generation_config.json", False),
+        ("tokenizer_config.json", False),
     ]
 
 
@@ -1349,6 +2116,8 @@ def test_compute_logits_returns_the_vocabulary_without_padding() -> None:
     exportable = SimpleNamespace(
         _export_config=SimpleNamespace(vocab_size=10),
         _local_logits=lambda h, w: torch.matmul(h, w.T),
+        _model=nn.Module(),
+        _vllm_config=None,
     )
     hidden = torch.ones(3, 4)
     lm_head = torch.arange(48.0).reshape(12, 4)
@@ -1357,6 +2126,40 @@ def test_compute_logits_returns_the_vocabulary_without_padding() -> None:
     )
     assert logits.shape == (3, 10)
     assert torch.equal(logits, torch.matmul(hidden, lm_head.T)[:, :10])
+
+
+class _SoftCappedLM(nn.Module):
+    """A vLLM-style LM whose `compute_logits` soft-caps after the projection."""
+
+    def __init__(self, tied: bool) -> None:
+        super().__init__()
+        self.model = nn.Module()
+        self.model.embed_tokens = nn.Embedding(10, 4)
+        if not tied:
+            self.lm_head = nn.Linear(4, 10, bias=False)
+
+    def head(self) -> torch.Tensor:
+        return (getattr(self, "lm_head", None) or self.model.embed_tokens).weight
+
+    def compute_logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        return 2.0 * torch.tanh(torch.matmul(hidden, self.head().T) / 2.0)
+
+
+@pytest.mark.parametrize("tied", [False, True])
+def test_compute_logits_runs_the_models_own_with_the_bound_head(tied: bool) -> None:
+    """The model's post-projection steps are exported, with the weight input bound."""
+    model = _SoftCappedLM(tied)
+    adapter = _adapter_without_model(
+        api.TextOnlyLLMExportConfig(model_name="tiny", vocab_size=10)
+    )
+    adapter._model = model
+    adapter._vllm_config = SimpleNamespace()
+    hidden = torch.randn(3, 4)
+    # A weight other than the module's own, so the bound one must be the one used.
+    weight = torch.randn(10, 4) * 5
+    logits = adapter.compute_logits(hidden, weight)
+    torch.testing.assert_close(logits, 2.0 * torch.tanh(hidden @ weight.T / 2.0))
+    assert not torch.equal(model.head(), weight)
 
 
 class _LlamaLikeBackbone(nn.Module):
@@ -1395,11 +2198,11 @@ class _KvCacheArgBackbone(_LlamaLikeBackbone):
 def _run_backbone_forward(backbone: nn.Module) -> tuple[Sequence[Any], Any]:
     cfg = api.TextOnlyLLMExportConfig(model_name="tiny", num_layers=0)
     adapter = _adapter_without_model(cfg)
-    adapter._model = nn.Module()
-    adapter._model.model = backbone
+    # The export calls the model's own forward, here the backbone's.
+    adapter._model = backbone
     weight = torch.arange(32.0).reshape(8, 4)
     return adapter.forward(
-        {"model.embed_tokens.weight": weight},
+        {"embed_tokens.weight": weight},
         [],
         input_ids=torch.tensor([1, 2, 3]),
         positions=torch.tensor([0, 1, 2]),
@@ -1433,6 +2236,230 @@ def _bare_layer(cls_path: str) -> Any:
     module_name, cls_name = cls_path.rsplit(".", 1)
     module = __import__(module_name, fromlist=[cls_name])
     return object.__new__(getattr(module, cls_name))
+
+
+def _decoder_attention(window: int | None) -> Any:
+    """A vLLM decoder `Attention` layer with only what the KV cache spec reads."""
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backend import AttentionType
+
+    layer = object.__new__(Attention)
+    nn.Module.__init__(layer)
+    layer.attn_type = AttentionType.DECODER
+    layer.kv_sharing_target_layer_name = None
+    layer.num_kv_heads, layer.head_size = 2, 128
+    layer.sliding_window = window
+    layer.impl = _pallas_impl(None)
+    layer.get_kv_cache_spec = lambda vllm_config: _kv_cache_spec(window)
+    return layer
+
+
+def _kv_cache_spec(window: int | None) -> Any:
+    """The KV cache spec vLLM's `Attention.get_kv_cache_spec` returns for a layer."""
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+
+    fields: dict[str, Any] = {
+        "block_size": 16,
+        "num_kv_heads": 2,
+        "head_size": 128,
+        "dtype": torch.bfloat16,
+    }
+    if window is None:
+        return FullAttentionSpec(**fields)
+    return SlidingWindowSpec(**fields, sliding_window=window)
+
+
+def _grouping_vllm_config() -> Any:
+    """The fields of a `VllmConfig` that vLLM's KV cache grouping reads."""
+    return SimpleNamespace(
+        cache_config=SimpleNamespace(
+            block_size=16,
+            get_resolved_kv_cache_layout=lambda: SimpleNamespace(
+                is_block_outermost=False
+            ),
+        ),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        attention_config=SimpleNamespace(hisparse_config=None),
+        speculative_config=None,
+        model_config=None,
+    )
+
+
+def _adapter_with_layers(
+    windows: Sequence[int | None], monkeypatch: pytest.MonkeyPatch
+) -> Any:
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    # The runner normalizes specs with the backend of the model's layers.
+    monkeypatch.setattr(
+        TpuPlatform,
+        "_find_non_ssm_backend",
+        classmethod(lambda cls, vllm_config: PallasAttentionBackend),
+    )
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny", num_blocks=16, block_size=16, max_num_seqs=4
+    )
+    adapter = _adapter_without_model(cfg)
+    adapter._vllm_config = _grouping_vllm_config()
+    layers = [
+        (f"layers.{i}.attn", _decoder_attention(w)) for i, w in enumerate(windows)
+    ]
+    adapter._named_attention_layers = lambda: layers
+    return adapter
+
+
+def test_sliding_window_and_full_layers_export_vllm_kv_cache_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Layers keep vLLM's groups: one page table each, layer `j` of every group
+    sharing KV tensor `j`."""
+    adapter = _adapter_with_layers(
+        [2048, None, 2048, 2048, 2048, None, 2048, 2048], monkeypatch
+    )
+    assert adapter.kv_cache_groups() == [
+        api.KvCacheGroup("kv0", ("layers.0.attn", "layers.4.attn"), 2048),
+        api.KvCacheGroup("kv1", ("layers.2.attn", "layers.6.attn"), 2048),
+        api.KvCacheGroup("kv2", ("layers.3.attn", "layers.7.attn"), 2048),
+        api.KvCacheGroup("kv3", ("layers.1.attn", "layers.5.attn"), None),
+    ]
+    kv = adapter._layer_state_specs([_decoder_attention(None)])[0][0]
+    assert list(adapter.abstract_states()) == [kv, kv]
+    max_pages = adapter.export_config.max_num_pages
+    assert adapter.extra_user_inputs() == [
+        (f"kv{i}_block_tables", (max_pages,)) for i in (1, 2, 3)
+    ]
+    assert exporter._block_tables_name(adapter) == "kv0_block_tables"
+    assert [
+        n
+        for n, _ in exporter._user_inputs(
+            adapter.export_config, 16, 3, "kv0_block_tables"
+        )
+    ] == [
+        "input_ids",
+        "positions",
+        "kv_lens",
+        "kv0_block_tables",
+        "query_start_loc",
+        "req_dist",
+    ]
+    assert exporter._kv_cache_groups_serving_config(adapter) == {
+        "kv_cache_groups": [
+            {"name": "kv0", "retention": {"window": 2048}},
+            {"name": "kv1", "retention": {"window": 2048}},
+            {"name": "kv2", "retention": {"window": 2048}},
+            {"name": "kv3", "retention": "all"},
+        ]
+    }
+
+
+def test_a_model_with_one_kv_cache_group_keeps_block_tables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for windows in ([None, None], [2048, 2048]):
+        adapter = _adapter_with_layers(windows, monkeypatch)
+        assert adapter.kv_cache_groups() == []
+        assert len(list(adapter.abstract_states())) == 2
+        assert adapter.extra_user_inputs() == []
+        assert exporter._block_tables_name(adapter) == "block_tables"
+        assert exporter._kv_cache_groups_serving_config(adapter) == {}
+
+
+def test_a_model_without_sliding_window_layers_skips_the_spec_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full-attention models never reach vLLM's spec or grouping code, so their
+    artifacts stay byte-identical to the ones exported before groups existed."""
+    adapter = _adapter_with_layers([None, None, None], monkeypatch)
+    for _, layer in adapter._named_attention_layers():
+        layer.get_kv_cache_spec = lambda vllm_config: pytest.fail("spec path ran")
+    assert adapter.kv_cache_groups() == []
+
+
+def test_a_model_that_drafts_with_mtp_keeps_one_page_table(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = _adapter_with_layers([2048, None], monkeypatch)
+    adapter._drafts_with_mtp = lambda: True
+    assert adapter.kv_cache_groups() == []
+    assert adapter.extra_user_inputs() == []
+    assert exporter._block_tables_name(adapter) == "block_tables"
+    assert exporter._kv_cache_groups_serving_config(adapter) == {}
+
+
+def test_kv_cache_groups_come_from_each_layers_own_spec(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The groups follow what each layer reports, as the runner's do: a layer
+    whose spec is full attention joins the full group whatever its attributes."""
+    adapter = _adapter_with_layers([2048, None, 2048, None], monkeypatch)
+    _, layer = adapter._named_attention_layers()[2]
+    layer.get_kv_cache_spec = lambda vllm_config: _kv_cache_spec(None)
+    groups = adapter.kv_cache_groups()
+    window_layers = {n for g in groups if g.window is not None for n in g.layer_names}
+    full_layers = {n for g in groups if g.window is None for n in g.layer_names}
+    assert window_layers == {"layers.0.attn"}
+    assert full_layers == {"layers.1.attn", "layers.2.attn", "layers.3.attn"}
+
+
+class _GroupRecordingBackbone(nn.Module):
+    """Backbone that writes each layer's KV in place, as the attention kernel
+    does, and records the page table each layer reads."""
+
+    def __init__(self, layers: Sequence[tuple[str, Any]]) -> None:
+        super().__init__()
+        self.layers = layers
+        self.tables: dict[str, torch.Tensor] = {}
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        attn_metadata: Any = None,
+    ) -> torch.Tensor:
+        for i, (name, layer) in enumerate(self.layers):
+            self.tables[name] = attn_metadata[name].block_tables
+            layer.kv_cache.copy_(layer.kv_cache + 10**i)
+        return input_ids.float()
+
+
+def test_forward_binds_shared_kv_tensors_and_group_page_tables() -> None:
+    cfg = api.TextOnlyLLMExportConfig(model_name="tiny", num_layers=0)
+    adapter = _adapter_without_model(cfg)
+    layers = [(f"l{i}", SimpleNamespace(kv_cache=None)) for i in range(4)]
+    adapter._named_attention_layers = lambda: layers
+    adapter._kv_cache_groups = [
+        api.KvCacheGroup("kv0", ("l0", "l2"), 2048),
+        api.KvCacheGroup("kv1", ("l1", "l3"), None),
+    ]
+    backbone = _GroupRecordingBackbone(layers)
+    # The export calls the top-level model's forward, as the runner does.
+    adapter._model = backbone
+    kvs = [torch.zeros(2), torch.zeros(2)]
+    tables = {
+        "kv0_block_tables": torch.tensor([1]),
+        "kv1_block_tables": torch.tensor([2]),
+    }
+    updated, _ = adapter.forward(
+        {},
+        kvs,
+        input_ids=torch.tensor([1]),
+        positions=torch.tensor([0]),
+        kv_lens=torch.tensor([1]),
+        query_start_loc=torch.tensor([0, 1]),
+        req_dist=torch.tensor([0, 0, 1]),
+        **tables,
+    )
+    # Layer `j` of both groups writes tensor `j`, on top of the other's write.
+    assert updated[0] is kvs[0] and updated[1] is kvs[1]
+    assert updated[0].tolist() == [11.0, 11.0]  # l0, l1
+    assert updated[1].tolist() == [1100.0, 1100.0]  # l2, l3
+    assert {n: int(t[0]) for n, t in backbone.tables.items()} == {
+        "l0": 1,
+        "l1": 2,
+        "l2": 1,
+        "l3": 2,
+    }
 
 
 @pytest.mark.parametrize(
@@ -1538,6 +2565,41 @@ def test_layer_state_specs_declare_the_mla_latent_cache(
     )
     packing = 4 if kv_dtype else 2
     assert kv.shape == (16, 1024 // packing, packing, 640)
+
+
+def test_layer_state_specs_take_the_kv_shape_of_the_layers_backend() -> None:
+    """The KV state is the shape the runner allocates: the layer's backend's,
+    read under the model's config, which names the KV cache layout (the
+    batched RPA backend lays out `VLLM_KV_CACHE_LAYOUT=HND` differently)."""
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+
+    vllm_config = object()
+    seen: list[str] = []
+
+    class _LayoutBackend(PallasAttentionBackend):
+        @staticmethod
+        def get_kv_cache_shape(num_blocks, block_size, num_kv_heads, head_size, dt):
+            seen.append("shape")
+            return (num_blocks, num_kv_heads, block_size, head_size)
+
+    layer = SimpleNamespace(impl=_pallas_impl(None), attn_backend=_LayoutBackend)
+    adapter = _adapter_without_model(
+        api.TextOnlyLLMExportConfig(model_name="tiny", num_blocks=7, block_size=16)
+    )
+    with mock.patch("vllm.config.set_current_vllm_config") as set_config:
+        set_config.return_value.__enter__.side_effect = lambda: seen.append("set")
+        adapter._vllm_config = vllm_config
+        kv = adapter._layer_state_specs([layer])[0][0]
+    assert kv.shape == (7, 2, 16, 128)
+    set_config.assert_called_once_with(vllm_config)
+    assert seen == ["set", "shape"]
+    # A layer without a Pallas backend of its own keeps the base layout.
+    adapter._vllm_config = None
+    plain = SimpleNamespace(impl=_pallas_impl(None))
+    base = adapter._layer_state_specs([plain])[0][0]
+    assert base.shape == tuple(
+        PallasAttentionBackend.get_kv_cache_shape(7, 16, 2, 128, torch.bfloat16)
+    )
 
 
 def test_layer_state_specs_reject_sparse_mla() -> None:
@@ -1767,9 +2829,19 @@ class _BackboneWithRouter(nn.Module):
         return input_ids.float()[:, None] + self.experts.router.bias[None, :]
 
 
+class _CausalLMOf(nn.Module):
+    """A vLLM-style *ForCausalLM around `model`: its forward runs the decoder."""
+
+    def __init__(self, model: nn.Module) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> Any:
+        return self.model(input_ids, positions)
+
+
 def test_forward_binds_weights_held_outside_the_module_tree() -> None:
-    wrapper = nn.Module()
-    wrapper.model = _BackboneWithRouter()
+    wrapper = _CausalLMOf(_BackboneWithRouter())
     original = wrapper.model.gate.bias
     exportable = object.__new__(universal_adapter.UniversalVllmExportableLLM)
     exportable._model = wrapper
@@ -1903,3 +2975,664 @@ def test_zero_temperature_rows_take_the_argmax() -> None:
         uniform,
     )
     assert tokens.squeeze(-1).tolist() == [1, 0]
+
+
+class _TinyMtpExportableLLM(_TinyTorchExportableLLM):
+    """The tiny model with an MTP layer: its own `mtp.fc` among its parameters,
+    the target's embedding and LM head, and one paged KV state."""
+
+    def abstract_params(self) -> Mapping[str, api.ShapeDtypeStruct]:
+        cfg = self._cfg
+        return {
+            **super().abstract_params(),
+            "mtp.fc.weight": api.ShapeDtypeStruct(
+                (2 * cfg.hidden_size, cfg.hidden_size), cfg.dtype
+            ),
+        }
+
+    def mtp_abstract_states(self) -> Sequence[api.ShapeDtypeStruct]:
+        cfg = self._cfg
+        return [
+            api.ShapeDtypeStruct(
+                (cfg.num_blocks, cfg.block_size, 2 * cfg.num_kv_heads, cfg.head_dim),
+                cfg.dtype,
+            )
+        ]
+
+    def mtp_draft(
+        self,
+        weights: Mapping[str, torch.Tensor],
+        kv_caches: Sequence[torch.Tensor],
+        *,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        kv_lens: torch.Tensor,
+        block_tables: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        req_dist: torch.Tensor,
+        last_token_indices: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> tuple[Sequence[torch.Tensor], torch.Tensor]:
+        del positions, kv_lens, block_tables, query_start_loc, req_dist
+        emb = weights["model.embed_tokens.weight"][input_ids.to(torch.int64)]
+        fused = torch.cat([emb, hidden_states.to(emb.dtype)], dim=-1)
+        rows = torch.matmul(fused, weights["mtp.fc.weight"])[
+            last_token_indices.to(torch.int64)
+        ]
+        logits = torch.matmul(rows, weights["lm_head.weight"])
+        return list(kv_caches), logits.argmax(dim=-1).to(torch.int32).view(-1, 1)
+
+
+class _ReadTracker(torch.Tensor):
+    """A lowering argument that records, in `reads`, whether any op used it."""
+
+    reads: set[int]
+    arg_index: int
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        flat, _ = torch.utils._pytree.tree_flatten((args, kwargs))
+        for a in flat:
+            if isinstance(a, _ReadTracker):
+                a.reads.add(a.arg_index)
+        with torch._C.DisableTorchFunctionSubclass():
+            return func(*args, **kwargs)
+
+
+def _mock_lower_reading_used_args(
+    fn: Any,
+    arg_specs: Sequence[api.ShapeDtypeStruct],
+    *,
+    donate_argnums: Sequence[int] = (),
+    module_name: str | None = None,
+) -> str:
+    """Like `_mock_lower_torch_callable_to_mlir`, but `@main` reads only the
+    arguments that `fn` used, as the traced graph of a real lowering does."""
+    reads: set[int] = set()
+
+    def tracked(*args: torch.Tensor) -> Any:
+        wrapped = []
+        for i, a in enumerate(args):
+            t = a.as_subclass(_ReadTracker)
+            t.reads, t.arg_index = reads, i
+            wrapped.append(t)
+        return fn(*wrapped)
+
+    mlir = _mock_lower_torch_callable_to_mlir(
+        tracked, arg_specs, donate_argnums=donate_argnums, module_name=module_name
+    )
+    return "\n".join(
+        line
+        for line in mlir.split("\n")
+        if not (
+            "optimization_barrier" in line
+            and int(line.split("%arg")[1].split(")")[0]) not in reads
+        )
+    )
+
+
+def _mtp_config() -> api.TextOnlyLLMExportConfig:
+    return api.TextOnlyLLMExportConfig(
+        model_name="tiny-torch",
+        vocab_size=32,
+        hidden_size=16,
+        num_layers=1,
+        num_q_heads=2,
+        num_kv_heads=2,
+        head_dim=8,
+        block_size=8,
+        num_blocks=16,
+        max_num_seqs=8,
+        max_model_len=64,
+        token_buckets=(8, 16),
+        req_buckets=(4, 8, 16),
+        emit_byte_tokenizer=True,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 1},
+    )
+
+
+def _export_mtp(tmp_path: Path, model_cls: type = _TinyMtpExportableLLM) -> str:
+    cfg = _mtp_config()
+    out_dir = str(tmp_path / "exported")
+    with mock.patch.object(
+        tpu_lowering,
+        "lower_torch_callable_to_mlir",
+        side_effect=_mock_lower_reading_used_args,
+    ):
+        exporter.export(model_cls(cfg), out_dir)
+    return out_dir
+
+
+def test_mtp_draft_follows_the_contract(tmp_path) -> None:
+    out_dir = _export_mtp(tmp_path)
+    meta = json.loads(Path(out_dir, "metadata.json").read_text())
+    functions = meta["functions"]
+    assert set(functions["draft"]) == set(functions["forward"]) == {"8", "16"}
+    assert meta["serving_config"]["speculative_config"]["method"] == "mtp"
+
+    variant = functions["draft"]["16"]
+    assert variant["file_path"].endswith("draft_bucket16.mlir"), variant["file_path"]
+    by_name = {i["name"]: i for i in variant["inputs"]}
+    assert Path(out_dir, variant["file_path"]).is_file()
+    # The forward's controls, shifted input_ids, then the last accepted rows.
+    user = [i["name"] for i in variant["inputs"] if i["argument_type"] == "user_io"]
+    assert user == [
+        "input_ids",
+        "positions",
+        "kv_lens",
+        "block_tables",
+        "query_start_loc",
+        "req_dist",
+        "last_token_indices",
+    ]
+    assert by_name["last_token_indices"]["shape"] == [8]
+    assert by_name["hidden_states"]["argument_type"] == "intermediate"
+    assert by_name["hidden_states"]["shape"] == [16, 16]
+
+    # Shared weights bind the target's slots; the MTP layer's own get new ones.
+    forward_slots = {
+        i["name"]: i["index"]
+        for i in functions["forward"]["16"]["inputs"]
+        if i["argument_type"] == "weight"
+    }
+    logits_slots = {
+        i["name"]: i["index"]
+        for i in functions["compute_logits"]["4"]["inputs"]
+        if i["argument_type"] == "weight"
+    }
+    assert (
+        by_name["model.embed_tokens.weight"]["index"]
+        == forward_slots["model.embed_tokens.weight"]
+    )
+    assert by_name["lm_head.weight"]["index"] == logits_slots["lm_head.weight"]
+    assert "mtp.fc.weight" not in forward_slots
+    # mtp_draft takes the weights it reads: the shared ones, then its own.
+    weights = [i["name"] for i in variant["inputs"] if i["argument_type"] == "weight"]
+    assert weights == ["model.embed_tokens.weight", "lm_head.weight", "mtp.fc.weight"]
+    assert by_name["mtp.fc.weight"]["index"] not in forward_slots.values()
+
+    # The MTP KV is a donated state numbered after the target's.
+    target_states = [
+        i for i in functions["forward"]["16"]["inputs"] if i["argument_type"] == "state"
+    ]
+    mtp_state = by_name["mtp_kv_cache_layer_0"]
+    assert mtp_state["buffer_donor"] is True
+    assert mtp_state["index"] == len(target_states)
+    draft = [o for o in variant["outputs"] if o["name"] == "draft_tokens"]
+    assert draft[0]["shape"] == [8, 1] and draft[0]["dtype"] == "i32"
+
+
+class _SlotMtpExportableLLM(_TinyMtpExportableLLM):
+    """The tiny MTP model whose draft can run for only the first `draft_slots`
+    requests, as the universal adapter's drafters do."""
+
+    def mtp_draft(  # type: ignore[override]
+        self, weights, kv_caches, *, draft_slots=None, **controls
+    ):
+        kvs, tokens = super().mtp_draft(weights, kv_caches, **controls)
+        n = tokens.shape[0] if draft_slots is None else draft_slots
+        pad = tokens.new_zeros((tokens.shape[0] - n, tokens.shape[1]))
+        return kvs, torch.cat([tokens[:n], pad])
+
+
+def test_draft_slot_counts_are_powers_of_two_up_to_a_buckets_requests() -> None:
+    assert exporter.draft_slot_counts(16, 64) == [1, 2, 4, 8, 16]
+    assert exporter.draft_slot_counts(1024, 64) == [1, 2, 4, 8, 16, 32, 64]
+    assert exporter.draft_slot_counts(48, 64) == [1, 2, 4, 8, 16, 32, 48]
+    assert exporter.draft_slot_counts(8, 1) == [1]
+
+
+def test_a_draft_taking_draft_slots_is_one_module_branching_on_the_request_count(
+    tmp_path,
+) -> None:
+    plain = json.loads(
+        Path(_export_mtp(tmp_path / "plain"), "metadata.json").read_text()
+    )["functions"]["draft"]
+    out_dir = _export_mtp(tmp_path / "slots", _SlotMtpExportableLLM)
+    functions = json.loads(Path(out_dir, "metadata.json").read_text())["functions"]
+    # The artifact contract is unchanged: the same executables, inputs and outputs.
+    assert functions["draft"] == plain
+    for bucket in ("8", "16"):
+        mlir = Path(out_dir, functions["draft"][bucket]["file_path"]).read_text()
+        assert mlir.count('"stablehlo.case"') == 1
+        assert f"_slots{max(exporter.draft_slot_counts(int(bucket), 8))}" not in mlir
+        found = re.findall(r"func\.func private @branch_(\d+)\(", mlir)
+        branches = sorted(int(n) for n in found)
+        assert branches == exporter.draft_slot_counts(int(bucket), 8)
+        # The composed `@main` keeps the donated state aliased to its output.
+        main = mlir[mlir.index("func.func public @main") :].split("\n", 1)[0]
+        assert "tf.aliasing_output" in main or "jax.buffer_donor" in main
+
+
+class _KvSharingMtpExportableLLM(_TinyMtpExportableLLM):
+    """The tiny MTP model whose draft reads the target's KV (Gemma 4's
+    assistant) instead of keeping its own."""
+
+    def mtp_state_indices(self) -> list[int]:
+        return [0]
+
+
+def test_a_kv_sharing_mtp_draft_takes_the_target_kv_state(tmp_path) -> None:
+    out_dir = _export_mtp(tmp_path, _KvSharingMtpExportableLLM)
+    functions = json.loads(Path(out_dir, "metadata.json").read_text())["functions"]
+    forward_state = next(
+        i for i in functions["forward"]["16"]["inputs"] if i["argument_type"] == "state"
+    )
+    variant = functions["draft"]["16"]
+    states = [i for i in variant["inputs"] if i["argument_type"] == "state"]
+    # One buffer: the forward's state, under its name and index, donated and
+    # returned as the forward returns it.
+    assert [(s["name"], s["index"]) for s in states] == [("kv_cache_layer_0", 0)]
+    for key in ("shape", "dtype", "sharding", "buffer_donor"):
+        assert states[0].get(key) == forward_state.get(key), key
+    out = [o for o in variant["outputs"] if o["argument_type"] == "state"]
+    assert [(o["name"], o["index"]) for o in out] == [("kv_cache_out_layer_0", 0)]
+
+
+class _TappableMtpExportableLLM(_TinyMtpExportableLLM):
+    """`_TinyMtpExportableLLM` whose forward and draft run modules a debug tap
+    can hook: the target's `final` and the draft's `fc_act`, which the chain
+    would call once per draft."""
+
+    def __init__(self, cfg: api.TextOnlyLLMExportConfig) -> None:
+        super().__init__(cfg)
+        self.model = nn.Module()
+        self.model.final = nn.Tanh()
+        draft = nn.Module()
+        draft.model = nn.Module()
+        draft.model.fc_act = nn.Tanh()
+        object.__setattr__(self.model, universal_adapter.MTP_DRAFT_ATTR, draft)
+
+    def forward(self, weights, kv_caches, **controls):  # type: ignore[override]
+        kvs, hidden = super().forward(weights, kv_caches, **controls)
+        return kvs, self.model.final(hidden)
+
+    def mtp_draft(self, weights, kv_caches, **controls):  # type: ignore[override]
+        draft = getattr(self.model, universal_adapter.MTP_DRAFT_ATTR)
+        hidden = draft.model.fc_act(controls.pop("hidden_states"))
+        draft.model.fc_act(hidden)
+        return super().mtp_draft(weights, kv_caches, hidden_states=hidden, **controls)
+
+
+def test_debug_taps_export_tapped_variants_under_assets_extra(tmp_path) -> None:
+    out_dir = str(tmp_path / "exported")
+    with mock.patch.object(
+        tpu_lowering,
+        "lower_torch_callable_to_mlir",
+        side_effect=_mock_lower_reading_used_args,
+    ):
+        exporter.export(
+            _TappableMtpExportableLLM(_mtp_config()),
+            out_dir,
+            debug_taps=["final", "mtp.fc_*"],
+        )
+    manifest = json.loads(Path(out_dir, "assets.extra/debug/taps.json").read_text())
+    functions = manifest["functions"]
+    # The smallest token bucket only, after the serving variant's own results:
+    # the forward's one state and hidden_states, the draft's state and drafts.
+    forward = functions["forward"]["8"]
+    assert set(functions["forward"]) == set(functions["draft"]) == {"8"}
+    assert forward["num_outputs"] == 2
+    assert forward["taps"] == [
+        {"name": "final", "output_index": 2, "shape": [8, 16], "dtype": "bf16"}
+    ]
+    assert Path(out_dir, forward["file_path"]).is_file()
+    assert forward["file_path"].startswith("assets.extra/debug/")
+    # A module the chain calls twice records each call.
+    draft_taps = [t["name"] for t in functions["draft"]["8"]["taps"]]
+    assert draft_taps == ["mtp.fc_act", "mtp.fc_act#1"]
+    # The serving artifact does not name the debug modules.
+    meta = Path(out_dir, "metadata.json").read_text()
+    assert "assets.extra" not in meta and "_debug_" not in meta
+
+
+def test_a_debug_tap_must_match_a_module(tmp_path) -> None:
+    with pytest.raises(ValueError, match="matches no module"):
+        exporter.export(
+            _TappableMtpExportableLLM(_mtp_config()),
+            str(tmp_path / "out"),
+            debug_taps=["no.such.module"],
+        )
+
+
+def test_a_speculative_export_needs_request_buckets_for_every_verify_row(
+    tmp_path,
+) -> None:
+    # 8 requests verifying 1 draft each run the LM head on 16 rows.
+    model = _TinyMtpExportableLLM(
+        dataclasses.replace(
+            _TinyMtpExportableLLM(_mtp_config()).export_config, req_buckets=(4, 8)
+        )
+    )
+    with pytest.raises(ValueError, match="16 LM-head rows"):
+        exporter.export(model, str(tmp_path / "out"))
+
+
+def test_a_speculative_export_needs_no_request_bucket_above_the_largest_step(
+    tmp_path,
+) -> None:
+    # 8 requests verifying 1 draft each would be 16 rows, but a step takes at most
+    # 8 tokens, so request buckets up to 8 suffice.
+    cfg = dataclasses.replace(_mtp_config(), token_buckets=(8,), req_buckets=(4, 8))
+    with mock.patch.object(
+        tpu_lowering,
+        "lower_torch_callable_to_mlir",
+        side_effect=_mock_lower_reading_used_args,
+    ):
+        exporter.export(_TinyMtpExportableLLM(cfg), str(tmp_path / "out"))
+
+
+def test_mtp_needs_a_model_that_drafts(tmp_path) -> None:
+    with pytest.raises(ValueError, match="mtp_abstract_states"):
+        _export_mtp(tmp_path, model_cls=_TinyTorchExportableLLM)
+
+
+class _TinyMtpWithoutWeights(_TinyMtpExportableLLM):
+    """Drafts, but its parameters have no `mtp.` layer."""
+
+    def abstract_params(self) -> Mapping[str, api.ShapeDtypeStruct]:
+        return _TinyTorchExportableLLM.abstract_params(self)
+
+
+def test_mtp_needs_the_mtp_layer_among_the_parameters(tmp_path) -> None:
+    with pytest.raises(ValueError, match="no 'mtp.' parameters"):
+        _export_mtp(tmp_path, model_cls=_TinyMtpWithoutWeights)
+
+
+@pytest.mark.parametrize("method", validator.DRAFTER_METHODS)
+def test_validator_rejects_a_draft_missing_a_bucket(tmp_path, method) -> None:
+    # Every drafter method holds the artifact to the same `draft` contract.
+    out_dir = _export_mtp(tmp_path)
+    meta_path = Path(out_dir, "metadata.json")
+    meta = json.loads(meta_path.read_text())
+    meta["serving_config"]["speculative_config"]["method"] = method
+    meta_path.write_text(json.dumps(meta))
+    validator.validate_exported_model_dir(out_dir)
+    del meta["functions"]["draft"]["8"]
+    meta_path.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="differ from forward buckets"):
+        validator.validate_exported_model_dir(out_dir)
+    del meta["functions"]["draft"]
+    meta_path.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="exports no draft"):
+        validator.validate_exported_model_dir(out_dir)
+
+
+def test_a_row_parallel_layer_selects_its_input_slice_by_a_per_rank_constant() -> None:
+    """A RowParallelLinear that splits its input picks its rank's slice in-graph."""
+    from vllm.model_executor.layers.linear import RowParallelLinear
+
+    seen: list[torch.Tensor] = []
+
+    class Layer(RowParallelLinear):
+        def __init__(self) -> None:
+            nn.Module.__init__(self)
+            self.input_is_parallel = False
+            self.bias = None
+            self.skip_bias_add = False
+            self.weight = nn.Parameter(torch.zeros(1))
+
+        def forward(self, input_):  # type: ignore[override]
+            assert self.input_is_parallel
+            seen.append(input_)
+            return input_
+
+    model = nn.Module()
+    model.down = Layer()
+    with (
+        mock.patch("vllm.distributed.model_parallel_is_initialized", return_value=True),
+        mock.patch(
+            "vllm.distributed.get_tensor_model_parallel_world_size", return_value=4
+        ),
+        mock.patch("vllm.distributed.get_tensor_model_parallel_rank", return_value=2),
+    ):
+        assert universal_adapter._patch_row_parallel_input_split(model) == 1
+    # The rank is a buffer, a per-device constant, not a Python int in the trace.
+    assert model.down.export_tp_rank.tolist() == [2]
+    x = torch.arange(16.0).reshape(2, 8)
+    model.down(x)
+    torch.testing.assert_close(seen[0], x[:, 4:6])
+    assert model.down.input_is_parallel is False
+
+    # Only rank 0 adds the bias, which the trace would bake in too.
+    model.down = Layer()
+    model.down.bias = nn.Parameter(torch.zeros(1))
+    with (
+        mock.patch("vllm.distributed.model_parallel_is_initialized", return_value=True),
+        mock.patch(
+            "vllm.distributed.get_tensor_model_parallel_world_size", return_value=4
+        ),
+        mock.patch("vllm.distributed.get_tensor_model_parallel_rank", return_value=2),
+        pytest.raises(NotImplementedError, match="adds a bias"),
+    ):
+        universal_adapter._patch_row_parallel_input_split(model)
+
+
+def test_tensor_layouts_sharded_scalar_buffer() -> None:
+    params = {
+        "rank_scalar": SimpleNamespace(shape=(), dtype="i32", sharding="model"),
+        "rank_scalar_list": SimpleNamespace(shape=(), dtype="i32", sharding=["model"]),
+    }
+    layouts = exporter._tensor_layouts(
+        SimpleNamespace(),  # type: ignore[arg-type]
+        params,
+        frozenset(),
+        {"data": 1, "model": 8},
+    )
+    for name in ("rank_scalar", "rank_scalar_list"):
+        layout = layouts[name]
+        assert layout.shape == [8]
+        assert layout.sharding == ["model"]
+        assert layout.lowered_shape == (1,)
+        assert layout.reshape == ()
+
+
+def test_params_read_by_forward_unions_buckets_and_case_branches() -> None:
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny",
+        target_tpu="v6e",
+        vocab_size=32,
+        hidden_size=16,
+        num_layers=1,
+        num_kv_heads=2,
+        head_dim=8,
+        dtype="bfloat16",
+        max_num_seqs=4,
+        max_model_len=64,
+        token_buckets=(4, 16),
+    )
+    branch_a = object()
+    branch_b = object()
+    model = SimpleNamespace(
+        export_config=cfg,
+        state_specs=lambda: [],
+        forward_case_variants=lambda b: (lambda *a: a[0], [branch_a, branch_b])
+        if b == 4
+        else None,
+    )
+    params_map = {
+        "lm_head.weight": api.ShapeDtypeStruct((32, 16), "bf16"),
+        "w_small_a": api.ShapeDtypeStruct((16,), "bf16"),
+        "w_small_b": api.ShapeDtypeStruct((16,), "bf16"),
+        "w_large": api.ShapeDtypeStruct((16,), "bf16"),
+        "w_unused": api.ShapeDtypeStruct((16,), "bf16"),
+    }
+    n_user = exporter._NUM_USER_INPUTS
+
+    def fake_lower(target, *, bucket_size, **kwargs):
+        del kwargs
+        if bucket_size == 4 and target is branch_a:
+            arg_idx = n_user + 0  # w_small_a
+        elif bucket_size == 4 and target is branch_b:
+            arg_idx = n_user + 1  # w_small_b
+        else:
+            arg_idx = n_user + 2  # w_large
+        args = ", ".join(f"%arg{i}: tensor<i32>" for i in range(n_user + 4))
+        return (
+            f"module {{\n  func.func public @main({args}) -> tensor<i32> {{\n"
+            f"    return %arg{arg_idx} : tensor<i32>\n  }}\n}}\n"
+        )
+
+    with mock.patch.object(
+        tpu_lowering, "lower_torch_forward_to_mlir", side_effect=fake_lower
+    ):
+        kept = exporter._params_read_by_forward(model, params_map)  # type: ignore[arg-type]
+
+    assert set(kept) == {"lm_head.weight", "w_small_a", "w_small_b", "w_large"}
+
+
+def test_draft_hooks_intermediates_override_and_mamba_state_indices() -> None:
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny",
+        target_tpu="v6e",
+        vocab_size=32,
+        hidden_size=16,
+        num_layers=1,
+        num_kv_heads=2,
+        head_dim=8,
+        dtype="bfloat16",
+        max_num_seqs=4,
+        max_model_len=64,
+        token_buckets=(4,),
+        speculative_config={"method": "mtp", "num_speculative_tokens": 1},
+    )
+
+    def mtp_draft(
+        input_ids,
+        positions,
+        block_tables,
+        kv_lens,
+        query_start_loc,
+        req_dist,
+        last_token_indices,
+        mamba_state_indices,
+    ):
+        return mamba_state_indices
+
+    model = SimpleNamespace(
+        export_config=cfg,
+        forward_extra_outputs=lambda: [("extra_feat", 8)],
+        drafter_intermediates=lambda: ("hidden_states", "extra_feat"),
+        extra_user_inputs=lambda: [("mamba_state_indices", (4,)), ("ignored", (4,))],
+        mtp_draft=mtp_draft,
+    )
+    drafter = exporter._DRAFTERS["mtp"]
+    inter = exporter._draft_intermediates(model, drafter, bucket_size=4)  # type: ignore[arg-type]
+    assert [name for name, _ in inter] == ["hidden_states", "extra_feat"]
+
+    user_inputs = exporter._draft_user_inputs(model, bucket_size=4)  # type: ignore[arg-type]
+    names = [name for name, _ in user_inputs]
+    assert "mamba_state_indices" in names
+    assert "ignored" not in names
+
+
+def test_parse_xla_flag_tokens_and_compile_options_hooks(tmp_path) -> None:
+    parsed = exporter._parse_xla_flag_tokens(
+        [
+            "--xla_tpu_foo=true",
+            "--xla_tpu_bar=42",
+            "--xla_tpu_flag",
+            "--non_xla_ignored=1",
+        ]
+    )
+    assert parsed == {
+        "xla_tpu_foo": True,
+        "xla_tpu_bar": 42,
+        "xla_tpu_flag": True,
+    }
+
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny",
+        target_tpu="v6e",
+        vocab_size=32,
+        hidden_size=16,
+        num_layers=1,
+        num_kv_heads=2,
+        head_dim=8,
+        dtype="bfloat16",
+        max_num_seqs=4,
+        max_model_len=64,
+        token_buckets=(4,),
+        req_buckets=(4,),
+        emit_byte_tokenizer=True,
+    )
+    model = _TinyTorchExportableLLM(cfg)
+    model.compile_env = lambda: {"xla_tpu_env_flag": True}  # type: ignore[method-assign]
+    model.libtpu_init_args = lambda: ["--xla_tpu_bar=7"]  # type: ignore[method-assign]
+    model.device_assignment = lambda: [0, 1, 2, 3]  # type: ignore[method-assign]
+
+    out_dir = tmp_path / "compile_hooks"
+    with mock.patch.object(
+        tpu_lowering,
+        "lower_torch_callable_to_mlir",
+        side_effect=_mock_lower_torch_callable_to_mlir,
+    ):
+        exporter.export(model, str(out_dir))
+
+    meta = json.loads((out_dir / "metadata.json").read_text())
+    co = meta["compile_options"]
+    assert co["env_option_overrides"]["xla_tpu_env_flag"] is True
+    assert co["env_option_overrides"]["xla_tpu_bar"] == 7
+    assert co["device_assignment"] == [0, 1, 2, 3]
+
+
+def test_export_draft_case_variants_composes_branches(tmp_path) -> None:
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny",
+        target_tpu="v6e",
+        vocab_size=32,
+        hidden_size=16,
+        num_layers=1,
+        num_kv_heads=2,
+        head_dim=8,
+        dtype="bfloat16",
+        max_num_seqs=4,
+        max_model_len=64,
+        token_buckets=(4,),
+        speculative_config={"method": "mtp", "num_speculative_tokens": 1},
+    )
+    branch_a = object()
+    branch_b = object()
+    model = SimpleNamespace(
+        export_config=cfg,
+        mtp_abstract_states=lambda: [],
+        mtp_draft=lambda *a, **kw: None,
+        draft_case_variants=lambda b: (lambda *a: a[0], [branch_a, branch_b]),
+    )
+    drafter = exporter._DRAFTERS["mtp"]
+    lowered_targets: list[Any] = []
+
+    def fake_lower(target, **kwargs):
+        del kwargs
+        lowered_targets.append(target)
+        return f"mlir_{len(lowered_targets)}"
+
+    with (
+        mock.patch.object(
+            tpu_lowering, "lower_torch_draft_to_mlir", side_effect=fake_lower
+        ),
+        mock.patch.object(
+            exporter,
+            "_compose_case_variants",
+            side_effect=lambda mlirs, sel, inputs, name: f"composed({mlirs})",
+        ) as compose,
+    ):
+        variants = exporter._export_draft(
+            model,  # type: ignore[arg-type]
+            drafter,
+            params_map={},
+            layouts={},
+            weight_slots={},
+            target_dir=str(tmp_path),
+            subdir="subgraphs",
+            draft_weight_names=[],
+            first_state_index=1,
+            constants=frozenset(),
+        )
+    assert lowered_targets == [branch_a, branch_b]
+    compose.assert_called_once()
+    assert "4" in variants
+    assert (
+        tmp_path / "draft_bucket4.mlir"
+    ).read_text() == "composed(['mlir_1', 'mlir_2'])"

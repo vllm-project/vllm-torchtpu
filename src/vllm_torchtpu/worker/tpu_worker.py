@@ -17,14 +17,18 @@
 import vllm_torchtpu.env_override  # noqa: F401  # isort: skip
 
 import ctypes
+import gc
 import os
 import time
-from typing import Any, cast
+import types
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlparse
 
 import torch
 import torch.profiler
 import torch_tpu  # noqa: F401
+import vllm.envs as vllm_envs
+from torch._dynamo.utils import counters as dynamo_counters
 from torch.compiler._cache import CacheArtifactManager
 from torch_tpu._internal.profiler import TpuProfilerConfig
 from vllm.config import VllmConfig, set_current_vllm_config
@@ -35,25 +39,42 @@ from vllm.distributed.kv_transfer import (
 )
 from vllm.distributed.parallel_state import (
     ensure_model_parallel_initialized,
+    get_dp_group,
+    get_ep_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+    get_world_group,
     init_distributed_environment,
+    model_parallel_is_initialized,
 )
+from vllm.lora.request import LoRARequest
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.torch_utils import set_torch_threads_for_runtime
 from vllm.v1 import utils as vllm_utils
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
-import vllm_torchtpu.distributed.utils as dist_utils
-from vllm_torchtpu import envs, profiler_trace, utils
+from vllm_torchtpu import additional_config_flags, envs, profiler_trace, utils
+from vllm_torchtpu.compilation import compile_options, helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
+from vllm_torchtpu.distributed.pp_slices import init_slice, pipeline_slices
+from vllm_torchtpu.distributed.tpu_mp_multihost import rendezvous_store
+from vllm_torchtpu.layers.adapter import moe_routing_counts
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.tpu_info import pci_ordered_device
+from vllm_torchtpu.worker import cpu_pinning
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
+
+if TYPE_CHECKING:
+    from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+        RaidenWeightTransferEngine,
+    )
+    from vllm_torchtpu.weight_sync.weight_installer import ShardingCoords
 
 logger = init_logger(__name__)
 
@@ -80,6 +101,46 @@ def _configure_tpu_process_env(
         os.environ.pop("WORLD_SIZE", None)
 
 
+def _reconcile_tpu_visible_device_paths(local_world_size: int) -> None:
+    """Clear an inherited ``TPU_VISIBLE_DEVICE_PATHS`` when per-rank binding applies.
+
+    ``libtpu`` prioritizes ``TPU_VISIBLE_DEVICE_PATHS`` over ``TPU_VISIBLE_CHIPS``
+    and opens every listed path inside each process, so a pod-wide list breaks
+    per-rank device binding, device-order overrides, and rank offsets. Clear the
+    list when multiple ranks share the host, when more than one path is listed,
+    or when ``VLLM_TPU_DEVICE_ORDER``, ``TPU_LOCAL_RANK_OFFSET``, or
+    ``DEBUG_TPU_LOCAL_RANK_OFFSET`` is set so ``TPU_VISIBLE_CHIPS`` selects the
+    device.
+    """
+    raw_paths = envs.TPU_VISIBLE_DEVICE_PATHS
+    if not raw_paths:
+        return
+    paths = [p.strip() for p in raw_paths.split(",") if p.strip()]
+    reasons: list[str] = []
+    if local_world_size > 1:
+        reasons.append(f"local_world_size={local_world_size}")
+    if len(paths) > 1:
+        reasons.append(f"multiple device paths ({len(paths)})")
+    if envs.VLLM_TPU_DEVICE_ORDER:
+        reasons.append(f"VLLM_TPU_DEVICE_ORDER={envs.VLLM_TPU_DEVICE_ORDER!r}")
+    if envs.TPU_LOCAL_RANK_OFFSET:
+        reasons.append(f"TPU_LOCAL_RANK_OFFSET={envs.TPU_LOCAL_RANK_OFFSET}")
+    if envs.DEBUG_TPU_LOCAL_RANK_OFFSET:
+        reasons.append(
+            f"DEBUG_TPU_LOCAL_RANK_OFFSET={envs.DEBUG_TPU_LOCAL_RANK_OFFSET}"
+        )
+    if not reasons:
+        return
+    os.environ.pop("TPU_VISIBLE_DEVICE_PATHS", None)
+    logger.warning_once(
+        "TPUWorker | Clearing TPU_VISIBLE_DEVICE_PATHS=%r (%s); each rank "
+        "binds its device through TPU_VISIBLE_CHIPS, which needs every TPU "
+        "device node of the host to be visible to this process.",
+        raw_paths,
+        ", ".join(reasons),
+    )
+
+
 def _release_free_host_heap() -> None:
     """Return free allocator pages from model loading and compilation to the OS."""
     process = ctypes.CDLL(None)
@@ -91,7 +152,107 @@ def _release_free_host_heap() -> None:
         logger.info("Released free host heap via glibc malloc_trim.")
 
 
+def _world_cpu_group() -> Any:
+    """Return the world CPU process group when multi-rank groups are ready."""
+    dist = torch.distributed
+    if (
+        dist.is_available()
+        and dist.is_initialized()
+        and model_parallel_is_initialized()
+    ):
+        world = get_world_group()
+        if world.world_size > 1:
+            return world.cpu_group
+    return None
+
+
+def _barrier_before_kv_connector_registration() -> None:
+    """Synchronize ranks on the world CPU group before deferred connector init.
+
+    Without this barrier after deferred compilation, compile-time skew across
+    ranks can cause fast ranks to enter `register_runner()` and hit
+    `ReshardStore`'s `_wait_for_address_ready` timeout while slower ranks are
+    still compiling.
+    """
+    if (cpu_group := _world_cpu_group()) is not None:
+        torch.distributed.barrier(group=cpu_group)
+
+
+# TODO(https://github.com/pytorch/pytorch/issues/206390): Remove this constant,
+# _drop_traced_module_refs(), and its call in compile_or_warm_up_model() once
+# torch's aot_module_simplified stops attaching the traced module's zero_grad,
+# named_parameters and named_buffers to the forward it returns; the
+# graph-liveness check in test_drop_traced_module_refs_frees_compile_time_graphs
+# then fails.
+_AOT_TRACED_MODULE_ATTRS = ("zero_grad", "named_parameters", "named_buffers")
+
+
+def _drop_traced_module_refs() -> None:
+    """Drop the traced modules that aot_autograd leaves on compiled forwards.
+
+    `aot_module_simplified` hangs the traced GraphModule's `zero_grad`,
+    `named_parameters` and `named_buffers` on the forward it returns, and
+    Dynamo's `disable()` wrapper copies them along with the forward's
+    `__qualname__`. Inference never calls them, but they keep every
+    compile-time graph, with its fake tensors and stack traces, in host memory
+    for the life of the worker.
+    """
+    # Every compile path that reaches `aot_module_simplified` increments
+    # `counters["aot_autograd"]["ok"]` in `AotAutograd.__call__`, while cached
+    # artifact replays (`deserialize_bundled_cache_entry`) do not. Skip the
+    # full-heap scan when no fresh AOTAutograd compiles ran in this worker
+    # (including profile_run).
+    if not dynamo_counters["aot_autograd"]["ok"]:
+        return
+    dropped = 0
+    for obj in gc.get_objects():
+        # type(), not isinstance(): isinstance() reads __class__, which some
+        # deprecated torch objects turn into a warning.
+        if type(obj) is not types.FunctionType or not obj.__qualname__.endswith(
+            "aot_module_simplified.<locals>.forward"
+        ):
+            continue
+        attrs = obj.__dict__
+        for name in _AOT_TRACED_MODULE_ATTRS:
+            if name in attrs:
+                del attrs[name]
+                dropped += 1
+    logger.info("Dropped %d traced-module references from compiled forwards.", dropped)
+
+
+def _resolve_sharding_coords(worker: "TPUWorker") -> "ShardingCoords":
+    """Return local ``ShardingCoords`` for ``tp``, ``dp``, ``ep``, and ``moe_tp``."""
+    from vllm_torchtpu.weight_sync.weight_installer import resolve_sharding_coords
+
+    pc = worker.parallel_config
+    tp_size = int(get_tensor_model_parallel_world_size())
+    tp_rank = int(get_tensor_model_parallel_rank())
+    dp_size = int(worker._dp_size)
+    dp_rank = int(worker._dp_rank)
+    ep_group = None
+    if pc.enable_expert_parallel:
+        ep_group = get_ep_group()
+        # Under EP, expert sharding reads DP group position rather than the
+        # data_parallel_index label, which Ray slices may permute.
+        dp_group = get_dp_group()
+        dp_size = int(dp_group.world_size)
+        dp_rank = int(dp_group.rank_in_group)
+    return resolve_sharding_coords(
+        parallel_config=pc,
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        dp_rank=dp_rank,
+        dp_size=dp_size,
+        ep_group=ep_group,
+    )
+
+
 class TPUWorker(WorkerBase):
+    # Runner class to build in init_device(); Omni workers override it with a
+    # runner that adds the stage-specific hooks.
+    model_runner_cls: type[TPUModelRunner] = TPUModelRunner
+    weight_transfer_engine: "RaidenWeightTransferEngine | None" = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -102,11 +263,19 @@ class TPUWorker(WorkerBase):
         devices=None,
         ip: str = "localhost",
     ):
-        from vllm_torchtpu import patch_registry
+        # Arm this process's tpu_compile functions (tpu_compile options, all
+        # off by default) before any compiled function can run.
+        compile_options.apply(vllm_config)
 
+        from vllm_torchtpu import model_features, patch_registry, tpu_info
+
+        # Before the worker patches: some install only for the features the
+        # served model directory turns on.
+        model_features.configure(vllm_config)
+        tpu_info.configure_num_chips(vllm_config)
         patch_registry.apply("worker_init")
         # This process creates the worker's reply ring to the engine.
-        from vllm_torchtpu.distributed.pp_push import widen_message_rings
+        from vllm_torchtpu.distributed.pp_engine import widen_message_rings
 
         widen_message_rings(vllm_config)
 
@@ -173,8 +342,13 @@ class TPUWorker(WorkerBase):
             logger.info(
                 "Profiling enabled. Traces will be saved to: %s", self.profile_dir
             )
+        self._dp_rank: int = 0
+        self._dp_size: int = 1
+        self.weight_transfer_engine = None
 
-    def set_kv_cache_layout(self, kv_cache_layout: str) -> None:
+    def set_kv_cache_layout(
+        self, kv_cache_layout: str, cp_kv_cache_interleave_size: int
+    ) -> None:
         # TPU resolves before model load because layout determines its page
         # geometry. Check the actual loaded backends when engine core publishes
         # that choice; its pre-resolved-config path does not validate them.
@@ -184,7 +358,7 @@ class TPUWorker(WorkerBase):
                 f"TPU KV cache layout {kv_cache_layout} is incompatible with "
                 f"the loaded attention backends; supported layouts: {supported}"
             )
-        super().set_kv_cache_layout(kv_cache_layout)
+        super().set_kv_cache_layout(kv_cache_layout, cp_kv_cache_interleave_size)
 
     def initialize_cache(self, num_gpu_blocks: int, num_cpu_blocks: int) -> None:
         self.cache_config.num_gpu_blocks = num_gpu_blocks
@@ -206,12 +380,16 @@ class TPUWorker(WorkerBase):
         pc = self.parallel_config
         dp_size = utils.get_dp_size(pc)
         pcp_size = pc.prefill_context_parallel_size
+        # A pipeline over several TPU slices runs a torch.distributed world
+        # per slice, and the binding's ranks are the slice's (pp_slices).
+        layout = pipeline_slices(self.vllm_config)
         binding = get_tpu_worker_binding(
             pc,
             self.rank,
             self.local_rank,
             env=os.environ,
             use_spawned_pcp_local_rank=True,
+            layout=layout,
         )
         # Slice-global rank: unique per worker process across DP replicas and
         # TP/PP ranks, which is what trace filenames must be keyed on. Set
@@ -219,6 +397,12 @@ class TPUWorker(WorkerBase):
         # takes these at construction time.
         self.profile_rank = binding.rank
         self.profile_world_size = binding.world_size
+        self._dp_rank = int(binding.dp_rank)
+        self._dp_size = int(binding.dp_size)
+        if layout is not None:
+            # The slices' ranks overlap; the engine's do not.
+            self.profile_rank = self.rank
+            self.profile_world_size = pc.world_size
         if dp_size > 1:
             per_engine_world = pc.world_size
             dp_rank = binding.dp_rank
@@ -324,20 +508,24 @@ class TPUWorker(WorkerBase):
                 # uses, so independent replicas don't contend for the same
                 # chips. Both TPU_VISIBLE_CHIPS and TPU_VISIBLE_DEVICES must
                 # be set -- TorchTPU only honors the chip pin under the
-                # RANK/WORLD_SIZE distributed bootstrap when both agree.
-                os.environ["TPU_VISIBLE_CHIPS"] = str(binding.native_local_rank)
-                os.environ["TPU_VISIBLE_DEVICES"] = str(binding.native_local_rank)
+                # RANK/WORLD_SIZE distributed bootstrap when both agree. The
+                # binding resolves the chip (TpuWorkerBinding.chip).
+                chip = binding.chip
+                assert chip is not None, "a dense DP binding names its chip"
+                os.environ["TPU_VISIBLE_CHIPS"] = str(chip)
+                os.environ["TPU_VISIBLE_DEVICES"] = str(chip)
                 os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] = "1"
                 init_rank = binding.init_rank
                 init_world = binding.init_world_size
                 dist_init_method = self.distributed_init_method
+            tpu_device_local_world = binding.slice_local_world_size
             local_rank_for_init = binding.init_local_rank
             dist_world_size = binding.world_size
             logger.info(
                 "TPU DP worker: dp_size=%d dp_rank=%d per_engine_world=%d "
                 "self.rank=%d self.local_rank=%d -> tpu_rank=%d "
                 "tpu_local_rank=%d global_world=%d "
-                "init_local_rank=%d "
+                "init_local_rank=%d chip=%s "
                 "(vllm_init_rank=%d vllm_init_world=%d)",
                 dp_size,
                 dp_rank,
@@ -348,6 +536,7 @@ class TPUWorker(WorkerBase):
                 binding.local_rank,
                 binding.world_size,
                 binding.init_local_rank,
+                binding.chip,
                 init_rank,
                 init_world,
             )
@@ -386,6 +575,7 @@ class TPUWorker(WorkerBase):
                 local_rank_for_init = binding.init_local_rank
                 dist_world_size = binding.world_size
                 os.environ.update(binding.as_env())
+                tpu_device_local_world = binding.local_world_size
             else:
                 local_world = os.environ.get("LOCAL_WORLD_SIZE") or pc.world_size
                 local_rank_for_init = int(self.local_rank)
@@ -409,9 +599,41 @@ class TPUWorker(WorkerBase):
                 init_rank = self.rank
                 init_world = pc.world_size
                 dist_world_size = pc.world_size
+                if layout is not None:
+                    init_rank = binding.init_rank
+                    init_world = dist_world_size = binding.init_world_size
                 _configure_tpu_process_env(
-                    self.rank, tpu_local_rank_env, pc.world_size, tpu_local_world
+                    init_rank, tpu_local_rank_env, init_world, tpu_local_world
                 )
+                # Name the chip the binding resolved (TpuWorkerBinding.chip).
+                # A spawned worker already has it from the spawn wrapper; a
+                # worker in the engine's own process gets it here. Under
+                # DEBUG_TPU_LOCAL_RANK_OFFSET the position is the LOCAL_RANK
+                # set above, not the binding's, so the chip is resolved again
+                # for it, unless the binding kept an inherited chip.
+                # VLLM_TPU_DEVICE_ORDER is the spawn wrapper's to apply, and
+                # is not read for a worker in the engine's own process.
+                position = binding.local_rank
+                chip = binding.chip
+                if debug_local_rank_offset and not binding.chip_inherited:
+                    position = tpu_local_rank_env
+                    chip = pci_ordered_device(
+                        position=position,
+                        # The slice's chips on this host, as the binding
+                        # counts them.
+                        slice_size=binding.local_world_size - binding.local_rank_offset,
+                    )
+                if chip is not None and not envs.VLLM_TPU_DEVICE_ORDER:
+                    os.environ["TPU_VISIBLE_CHIPS"] = str(chip)
+                    os.environ["TPU_VISIBLE_DEVICES"] = str(chip)
+                    logger.info(
+                        "TPU chip binding | rank=%d tpu_local_rank=%d -> chip %d "
+                        "(PCI address order)",
+                        self.rank,
+                        position,
+                        chip,
+                    )
+                tpu_device_local_world = tpu_local_world
             if envs.TPU_LOCAL_RANK_OFFSET:
                 logger.info(
                     "TPU local-rank offset binding | rank=%d local_rank=%d "
@@ -423,6 +645,8 @@ class TPUWorker(WorkerBase):
                     binding.local_world_size,
                 )
 
+        _reconcile_tpu_visible_device_paths(tpu_device_local_world)
+
         if not self.devices:
             self.devices = [torch.device("tpu")]
 
@@ -433,14 +657,6 @@ class TPUWorker(WorkerBase):
         tpu_platform = cast(TpuPlatform, current_platform)
         dist_backend = tpu_platform.get_worker_distributed_backend(dist_world_size)
 
-        with set_current_vllm_config(self.vllm_config):
-            init_distributed_environment(
-                world_size=init_world,
-                rank=init_rank,
-                local_rank=local_rank_for_init,
-                distributed_init_method=dist_init_method,
-                backend=dist_backend,
-            )
         # The PCP group keeps its natural rank order. Reordering it used to be
         # how the ring was chosen, on the understanding that the ring followed
         # the group's own rank order. google-pytorch/torch_tpu#3522 binds
@@ -448,25 +664,52 @@ class TPUWorker(WorkerBase):
         # rank order and a permuted group no longer reaches it. What a permuted
         # group would still do is make rank_in_group differ from the rank the
         # kernels index by, while the host splits tokens by rank_in_group --
-        # the mismatch this path exists to avoid. The ring stays good because
-        # the rank -> chip binding is already a Hamiltonian cycle: libtpu opens
-        # devices in ascending PCI order, and consecutive ranks land on
-        # ICI-adjacent chips.
-        with (
-            set_current_vllm_config(self.vllm_config),
-            pcp_topology_order(
-                None,
-                preserve_dcp_order=(
-                    pcp_size > 1
-                    and self.parallel_config.decode_context_parallel_size > 1
+        # the mismatch this path exists to avoid. The ring is then only as good
+        # as the rank -> chip binding (tpu_rank_binding.py), which has put
+        # consecutive ranks on ICI-adjacent chips on the topologies measured.
+        # The ring has not been measured where TpuWorkerBinding.chip moves the
+        # chips. The spawn wrapper logs the placement ("Applied TPU patch:
+        # worker spawn env ...", _patch_multiproc_worker_global_rank_env).
+        def init_model_parallel(stages: int) -> None:
+            with (
+                set_current_vllm_config(self.vllm_config),
+                pcp_topology_order(
+                    None,
+                    preserve_dcp_order=(
+                        pcp_size > 1
+                        and self.parallel_config.decode_context_parallel_size > 1
+                    ),
                 ),
-            ),
-        ):
-            ensure_model_parallel_initialized(
-                tensor_model_parallel_size=self.parallel_config.tensor_parallel_size,
-                pipeline_model_parallel_size=self.parallel_config.pipeline_parallel_size,
-                prefill_context_model_parallel_size=pcp_size,
-                decode_context_model_parallel_size=self.parallel_config.decode_context_parallel_size,
+            ):
+                ensure_model_parallel_initialized(
+                    tensor_model_parallel_size=self.parallel_config.tensor_parallel_size,
+                    pipeline_model_parallel_size=stages,
+                    prefill_context_model_parallel_size=pcp_size,
+                    decode_context_model_parallel_size=self.parallel_config.decode_context_parallel_size,
+                )
+
+        if layout is None:
+            with set_current_vllm_config(self.vllm_config):
+                init_distributed_environment(
+                    world_size=init_world,
+                    rank=init_rank,
+                    local_rank=local_rank_for_init,
+                    distributed_init_method=dist_init_method,
+                    backend=dist_backend,
+                )
+            init_model_parallel(pc.pipeline_parallel_size)
+        else:
+            # The torch world of this worker's slice alone (pp_slices).
+            init_slice(
+                self.vllm_config,
+                layout,
+                self.rank,
+                rendezvous_store(pc),
+                local_rank=local_rank_for_init,
+                distributed_init_method=dist_init_method,
+                backend=dist_backend,
+                init_distributed_environment=init_distributed_environment,
+                init_model_parallel=init_model_parallel,
             )
 
         pp_group = get_pp_group()
@@ -477,7 +720,7 @@ class TPUWorker(WorkerBase):
         # WorkerBase declares `nn.Module | None`; this worker always holds a
         # TPUModelRunner from here on.
         # pyrefly: ignore[bad-override-mutable-attribute]
-        self.model_runner: TPUModelRunner = TPUModelRunner(
+        self.model_runner: TPUModelRunner = self.model_runner_cls(
             self.vllm_config,
             self.devices[0],
             profiler_rank=self.profile_rank,
@@ -488,21 +731,41 @@ class TPUWorker(WorkerBase):
             "rank=%s | "
             "is_first_rank=%s | "
             "is_last_rank=%s | "
-            "node_id=%s | "
             "is_driver_worker=%s | ",
             self.rank,
             is_first_rank,
             is_last_rank,
-            dist_utils.get_node_id(),
             self.is_driver_worker,
         )
         # f"hbm={utils.hbm_usage_gb(self.devices)}GiB")
         vllm_utils.report_usage_stats(self.vllm_config)
 
+    def _kv_cache_size_pinned(self) -> bool:
+        """Whether every rank's KV block count is already fixed by
+        `num_gpu_blocks_override`, set by the user or by the runner's uniform
+        hybrid sizing in get_kv_cache_spec, which vLLM calls before
+        determine_available_memory. Compact-mamba sizing does not set it until
+        after the profile run (KVCacheManager.size_compact_mamba_kv_cache).
+
+        Agreed (MIN) across the world group, which is exactly the ranks that
+        share the profile run's collectives: this engine's TP x PCP x PP ranks,
+        plus the other DP engines only when EP couples them -- dense DP engines
+        each get their own tpu_dist world (see init_device).
+        """
+        pinned = int(self.cache_config.num_gpu_blocks_override is not None)
+        if (cpu_group := _world_cpu_group()) is not None:
+            pinned = utils.min_over_group(pinned, cpu_group)
+        return bool(pinned)
+
     def determine_available_memory(self) -> int:
         # To determine a reasonable kv_cache_memory_bytes for a specific vllm
         # setup, users can run vllm without this flag, and collect the
-        # total_hbm_avail_gb value logged later in this function.
+        # total_hbm_avail_gb value logged later in this function -- only from
+        # a run whose log says profile_run=ran. With profile_run=skipped (the
+        # KV size was pinned first, by --num-gpu-blocks-override or the uniform
+        # hybrid sizing) that value was measured before any activation memory
+        # was allocated, so it over-sizes the KV cache: pin
+        # --num-gpu-blocks-override from the "TPU KV cache size" line instead.
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             msg = (
                 "kv_cache_memory_bytes in cache_config is specified."
@@ -515,31 +778,72 @@ class TPUWorker(WorkerBase):
                 "correspondingly."
             )
             logger.info(msg)
+            self.model_runner.kv_cache_manager.size_compact_mamba_kv_cache(
+                kv_cache_memory_bytes
+            )
             return kv_cache_memory_bytes
 
-        # VLLM directive of the percentage of HBM memory the model executor can use
-        self.model_runner.profile_run(self.model_runner.max_num_tokens)
+        profile_skipped = self._kv_cache_size_pinned()
+        if profile_skipped:
+            # The KV cache size is already fixed: vLLM replaces the block count
+            # derived from the budget below with num_gpu_blocks_override, so
+            # profiling it would only cost a throwaway compile of the largest
+            # token bucket. The kernel pre-warm it also does already ran in
+            # load_model (_initialize_pallas_kernels), and its sampling
+            # precompiles run again in capture_model. The budget below then
+            # sees the HBM in use after load_model, without the profile
+            # compile's activation slab and program reservation.
+            logger.info(
+                "Skipping the profile run: the KV cache size is pinned "
+                "(num_gpu_blocks_override=%d) before memory profiling.",
+                self.cache_config.num_gpu_blocks_override,
+            )
+        else:
+            self.model_runner.profile_run(self.model_runner.max_num_tokens)
 
-        gpu_memory_utilization = self.cache_config.gpu_memory_utilization
+        # VLLM directive of the percentage of HBM memory the model executor can use.
+        # gpu_memory_utilization is None when unset; the resolved value applies
+        # its default.
+        gpu_memory_utilization = self.cache_config.resolved_gpu_memory_utilization
         budget = utils.compute_hbm_budget(self.devices, gpu_memory_utilization)
 
         # Some KV connectors allocate HBM AFTER profile_run completes — e.g.,
         # an offload spec with a host<->device transfer staging buffer, or a
-        # P/D disagg connector with NCCL receive buffers. vLLM's normal
-        # accounting misses those bytes. Ask the active connector how much
-        # to reserve and subtract from the KV-cache budget. Returns 0 if no
-        # connector needs a reserve. The connector owns the size formula.
-        kv_connector_hbm_reserve = utils.estimate_kv_connector_hbm_reserve(
-            self.vllm_config
-        )
-        available = utils.min_across_ep_dp(
-            self.parallel_config, budget.available - kv_connector_hbm_reserve
-        )
+        # P/D disagg connector with NCCL receive buffers. An adapter swap
+        # holds HBM only while it runs, and the buffered pipeline hand-off,
+        # the megakernel, DFlash2 draft-step transients, encoder outputs held
+        # as row handles, and interleaved PCP streaming scratch allocate HBM
+        # after profile_run too. vLLM's normal accounting misses those bytes,
+        # so subtract them from the KV-cache budget.
+        reserves = self.model_runner.post_profile_hbm_reserves()
+        local_available = budget.available - sum(reserves)
+        # A model adapter that owns its cache can report the bytes that cache
+        # takes (e.g. sized by profiling on a scratch pool). That number is
+        # the adapter's whole KV budget: it already accounts for what the
+        # adapter's configuration needs, so it replaces the measured one.
+        adapter = self.model_runner.model_adapter
+        sized = adapter.kv_cache_memory_budget() if adapter is not None else None
+        if sized is not None:
+            logger.info(
+                "KV cache budget from the model adapter: %.2f GiB (measured %.2f GiB)",
+                sized / utils.GBYTES,
+                local_available / utils.GBYTES,
+            )
+            local_available = sized
+        available = utils.min_across_ep_dp(self.parallel_config, local_available)
 
         total_hbm_limit_gb = round(budget.total_limit / utils.GBYTES, 2)
         total_hbm_limit_cap_gb = round(budget.cap / utils.GBYTES, 2)
         total_hbm_used_gb = round(budget.total_used / utils.GBYTES, 2)
-        kv_connector_hbm_reserve_gb = round(kv_connector_hbm_reserve / utils.GBYTES, 2)
+        kv_connector_hbm_reserve_gb = round(reserves.kv_connector / utils.GBYTES, 2)
+        lora_slot_write_hbm_gb = round(reserves.lora_slot_write / utils.GBYTES, 2)
+        pp_handoff_hbm_reserve_gb = round(reserves.pp_handoff / utils.GBYTES, 2)
+        routed_experts_hbm_reserve_gb = round(reserves.routed_experts / utils.GBYTES, 2)
+        megakernel_hbm_reserve_gb = round(reserves.megakernel / utils.GBYTES, 2)
+        draft_step_hbm_reserve_gb = round(reserves.draft_step / utils.GBYTES, 2)
+        draft_probs_hbm_reserve_gb = round(reserves.draft_probs / utils.GBYTES, 2)
+        encoder_rows_hbm_reserve_gb = round(reserves.encoder_rows / utils.GBYTES, 2)
+        pcp_streaming_hbm_reserve_gb = round(reserves.pcp_streaming / utils.GBYTES, 2)
         total_hbm_avail_gb = round(available / utils.GBYTES, 2)
         logger.info(
             "Memory statistics | "
@@ -547,22 +851,77 @@ class TPUWorker(WorkerBase):
             "total_hbm_limit_cap_gb=%rGiB | "
             "total_hbm_used_gb=%rGiB | "
             "kv_connector_hbm_reserve_gb=%rGiB | "
-            "total_hbm_avail_gb=%rGiB",
+            "lora_slot_write_hbm_gb=%rGiB | "
+            "pp_handoff_hbm_reserve_gb=%rGiB | "
+            "routed_experts_hbm_reserve_gb=%rGiB | "
+            "megakernel_hbm_reserve_gb=%rGiB | "
+            "draft_step_hbm_reserve_gb=%rGiB | "
+            "draft_probs_hbm_reserve_gb=%rGiB | "
+            "encoder_rows_hbm_reserve_gb=%rGiB | "
+            "pcp_streaming_hbm_reserve_gb=%rGiB | "
+            "total_hbm_avail_gb=%rGiB | "
+            "profile_run=%s",
             total_hbm_limit_gb,
             total_hbm_limit_cap_gb,
             total_hbm_used_gb,
             kv_connector_hbm_reserve_gb,
+            lora_slot_write_hbm_gb,
+            pp_handoff_hbm_reserve_gb,
+            routed_experts_hbm_reserve_gb,
+            megakernel_hbm_reserve_gb,
+            draft_step_hbm_reserve_gb,
+            draft_probs_hbm_reserve_gb,
+            encoder_rows_hbm_reserve_gb,
+            pcp_streaming_hbm_reserve_gb,
             total_hbm_avail_gb,
+            "skipped" if profile_skipped else "ran",
         )
 
         if available <= 0:
-            raise ValueError(
-                f"{total_hbm_used_gb=}GiB exceeds "
-                f"{total_hbm_limit_cap_gb=}GiB by "
-                f"{-total_hbm_avail_gb}GiB. Please consider "
+            fix = (
                 f"increasing --gpu-memory-utilization from "
-                f"{gpu_memory_utilization} to a larger value."
+                f"{gpu_memory_utilization} to a larger value"
             )
+            if reserves.lora_slot_write > 0:
+                fix += ", or lowering --max-loras or --max-lora-rank"
+            if reserves.routed_experts > 0:
+                fix += (
+                    ", or lowering --max-num-batched-tokens or --max-num-seqs, "
+                    "or dropping compile_sizes above --max-num-batched-tokens"
+                )
+            if reserves.megakernel > 0:
+                fix += ", or turning the megakernel off"
+            if reserves.draft_step > 0:
+                fix += ", or lowering num_speculative_tokens or --max-num-seqs"
+            if reserves.draft_probs > 0:
+                fix += (
+                    ', or drafting greedily (draft_sample_method="greedy" in '
+                    "--speculative-config), or lowering --max-num-seqs"
+                )
+            if reserves.encoder_rows > 0:
+                fix += (
+                    ", or lowering --max-num-batched-tokens (the encoder "
+                    "cache size), or turning cudagraph_mm_encoder off"
+                )
+            if reserves.pcp_streaming > 0 and reserves.routed_experts == 0:
+                fix += ", or lowering --max-num-batched-tokens or --max-num-seqs"
+            raise ValueError(
+                f"{total_hbm_used_gb=}GiB plus the HBM reserved after the "
+                f"memory profile ({kv_connector_hbm_reserve_gb=}GiB, "
+                f"{lora_slot_write_hbm_gb=}GiB, "
+                f"{pp_handoff_hbm_reserve_gb=}GiB, "
+                f"{routed_experts_hbm_reserve_gb=}GiB, "
+                f"{megakernel_hbm_reserve_gb=}GiB, "
+                f"{draft_step_hbm_reserve_gb=}GiB, "
+                f"{draft_probs_hbm_reserve_gb=}GiB, "
+                f"{encoder_rows_hbm_reserve_gb=}GiB, "
+                f"{pcp_streaming_hbm_reserve_gb=}GiB) exceeds "
+                f"{total_hbm_limit_cap_gb=}GiB by "
+                f"{-total_hbm_avail_gb}GiB. Please consider {fix}."
+            )
+
+        # From the post-profile budget, so the pool leaves room for activations.
+        self.model_runner.kv_cache_manager.size_compact_mamba_kv_cache(available)
 
         cap = self._pooling_kv_cache_cap_bytes()
         if cap is not None and cap < available:
@@ -614,24 +973,31 @@ class TPUWorker(WorkerBase):
     def sample_tokens(self, grammar_output):
         return self.model_runner.sample_tokens(grammar_output)
 
-    def pp_push(self):
-        return self.model_runner.pp_push()
-
-    def pp_settle(self):
-        return self.model_runner.pp_settle()
-
-    def pp_drains_before_handoff(self) -> bool:
-        """Whether this worker's stage drains the slice before each hand-off
-        launch."""
-        wave = self.model_runner._pp_wave
-        return bool(getattr(wave, "drain_before_handoff", False))
-
     def profile_pipeline_chunks(self) -> dict:
-        return self.model_runner.profile_pipeline_chunks()
+        # The engine core profiles after warm-up; its forwards route random
+        # tokens, which the routing counts file leaves out, also those of a
+        # profile that raises part way.
+        try:
+            report = self.model_runner.profile_pipeline_chunks()
+        except BaseException:
+            try:
+                moe_routing_counts.leave_out_counted()
+            except Exception:
+                # The profile's error propagates, not this one.
+                logger.exception(
+                    "MoE routing counts not read after a failed pipeline chunk profile"
+                )
+            raise
+        moe_routing_counts.leave_out_counted()
+        return report
+
+    def pipeline_chunk_limits(self) -> dict:
+        return self.model_runner.pipeline_chunk_limits()
 
     def take_draft_token_ids(self):
         return self.model_runner.take_draft_token_ids()
 
+    @torch.no_grad()
     def execute_dummy_batch(self) -> None:
         """Run an idle DP step with the same collective pattern as active DP."""
         runner = self.model_runner
@@ -755,6 +1121,11 @@ class TPUWorker(WorkerBase):
             self.profile_capture_dir = None
             self.profile_canonical_ts = None
             self.profile_session_key = None
+            # Some of the capture's results are left in reference cycles, which
+            # only the cyclic collector frees, and on a serving worker its next
+            # full pass can be far off. Collect now so the capture does not
+            # keep several GiB of host memory on a rank until then.
+            gc.collect()
 
     def _next_profile_session_key(self) -> str:
         """Marker key for the start/stop cycle that is beginning.
@@ -770,32 +1141,83 @@ class TPUWorker(WorkerBase):
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         from vllm_torchtpu import patch_registry
 
-        patch_registry.apply("model_load", model_config=self.model_config)
+        patch_registry.apply(
+            "model_load",
+            model_config=self.model_config,
+            vllm_config=self.vllm_config,
+        )
         self.model_runner.load_model()
         # The host buffers the weights were staged in are freed, but the
         # allocator keeps their pages. Return them before initialize_from_config,
         # where a KV connector may allocate its host store.
         _release_free_host_heap()
+        weight_transfer_config = self.vllm_config.weight_transfer_config
+        if weight_transfer_config is not None:
+            from vllm.distributed.weight_transfer import WeightTransferEngineFactory
+
+            from vllm_torchtpu.platforms.tpu_platform import (
+                _register_tpu_weight_transfer_engines,
+            )
+
+            # Spawned worker processes do not re-run check_and_update_config(),
+            # so ensure TPU engines are registered in this process's factory.
+            _register_tpu_weight_transfer_engines()
+            wt_device = self.devices[0] if self.devices else torch.device("tpu")
+            engine = WeightTransferEngineFactory.create_engine(
+                weight_transfer_config,
+                self.vllm_config,
+                wt_device,
+                self.model_runner.get_model(),
+            )
+            self.weight_transfer_engine = self._ensure_raiden_weight_transfer_engine(
+                engine, shutdown_on_error=True
+            )
+        # Switch to the serving thread count right after weight loading so
+        # profile_run(), initialize_kv_cache(), and capture_model() all trace
+        # under the runtime GLOBAL_STATE guard.
+        set_torch_threads_for_runtime()
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         start = time.perf_counter()
-        if getattr(self, "speculative_config", None) is not None:
-            # Record the warm-up traces under the serving thread count. Other
-            # models keep upstream's warm-up at the startup count.
-            set_torch_threads_for_runtime()
         self.model_runner.capture_model()
+        # After the stock precompile too: the megakernel's once-per-bind hook.
+        if self.model_runner._megakernel is not None:
+            self.model_runner._megakernel.on_warmup_done(self.model_runner)
         compilation_time = time.perf_counter() - start
         self.compilation_config.compilation_time = compilation_time
-        set_torch_threads_for_runtime()
         # torch records every compile artifact for save_cache_artifacts(), which
         # vLLM never calls; drop the record so its memory can be freed.
         CacheArtifactManager.clear()
+        # Before freeze_gc_heap(), whose collection then frees the graphs.
+        _drop_traced_module_refs()
+        if (
+            has_kv_transfer_group()
+            and additional_config_flags.defer_kv_connector_init_enabled(
+                self.vllm_config
+            )
+            and not vllm_envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH
+        ):
+            # Reclaim dropped traced-module graphs and return freed compiler
+            # heap pages to the OS before connector registration faults host
+            # staging buffers.
+            gc.collect()
+            _release_free_host_heap()
+            _barrier_before_kv_connector_registration()
+            self.model_runner.register_kv_connector_caches()
         # The warmed worker holds a large static heap (model, compiled
         # executables, KV bookkeeping); freezing it keeps a gen-2 collection
         # from scanning those objects mid-step.
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
+        if cpu_pinning.enabled(self.vllm_config):
+            if self.parallel_config.numa_bind:
+                # The user bound the worker with --numa-bind; keep that.
+                logger.info("CPU pin skipped: --numa-bind is set")
+            else:
+                cpu_pinning.apply(self.rank, self.local_rank)
+        # After warm-up, whose routes the counts file leaves out.
+        moe_routing_counts.start_writing()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
@@ -831,6 +1253,21 @@ class TPUWorker(WorkerBase):
     def get_kv_cache_spec(self):
         return self.model_runner.get_kv_cache_spec()
 
+    def reset_encoder_cache(self) -> None:
+        self.model_runner.reset_encoder_cache()
+
+    def add_lora(self, lora_request: LoRARequest) -> bool:
+        return self.model_runner.add_lora(lora_request)
+
+    def remove_lora(self, lora_id: int) -> bool:
+        return self.model_runner.remove_lora(lora_id)
+
+    def pin_lora(self, lora_id: int) -> bool:
+        return self.model_runner.pin_lora(lora_id)
+
+    def list_loras(self) -> set[int]:
+        return self.model_runner.list_loras()
+
     def get_num_gpu_blocks_override(self) -> int | None:
         return self.vllm_config.cache_config.num_gpu_blocks_override
 
@@ -841,39 +1278,204 @@ class TPUWorker(WorkerBase):
         self.model_runner.prewarm_kv_offload_shape(p)
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
+        # Configure helper cache after profile_run so unpinned-KV startup
+        # keeps profile_run's helper sweep on the plain backend; pinned-KV runs
+        # skip profile_run and cache all helper compiles in capture_model.
+        helper_cache.configure_if_enabled(self.vllm_config)
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self.model_runner.initialize_kv_cache(kv_cache_config)
+        # Elastic EP scale-up skips compile_or_warm_up_model(), so register
+        # eagerly whenever deferred init is disabled or warmup will not run.
+        if (
+            not additional_config_flags.defer_kv_connector_init_enabled(
+                self.vllm_config
+            )
+            or vllm_envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH
+        ):
+            self.model_runner.register_kv_connector_caches()
 
-    def get_node_kv_ip_port(self) -> tuple[int, str, int]:
-        node_id = dist_utils.get_node_id()
-        ip = dist_utils.get_host_ip()
-        tp_size = self.parallel_config.tensor_parallel_size
-        n_cfg = dist_utils.get_transfer_channel_number()
-        n_channels = tp_size if n_cfg <= 0 else min(n_cfg, tp_size)
-        n_channels = max(1, n_channels)
-        base_port = int(dist_utils.get_kv_transfer_port()) + node_id * n_channels
-        return (node_id, ip, base_port)
+    def get_weight_mapping_manifest(self, *, expert_axis_grouped: bool = True) -> str:
+        """Return the serialized ``weight_mapping`` JSON manifest for this model."""
+        from vllm_torchtpu.weight_sync.manifest_generator import generate_manifest
 
-    def sync_weights(
+        return generate_manifest(
+            self.get_model(),
+            parallel_config=self.parallel_config,
+            model_config=self.model_config,
+            vllm_config=self.vllm_config,
+            expert_axis_grouped=expert_axis_grouped,
+        )
+
+    def apply_converted_weights(
         self,
-        updated_weights,
-        mappings: dict[str, tuple[str, tuple[str]]],
-        transpose_keys: dict[str, tuple[int]],
-        reshard_fn=None,
+        weights_path: str,
+        manifest_json: str | None = None,
     ) -> None:
-        return self.model_runner._sync_weights(
-            updated_weights=updated_weights,
-            mappings=mappings,
-            transpose_keys=transpose_keys,
-            reshard_fn=reshard_fn,
+        """Local test/debug RPC: load converted safetensors and install in place.
+
+        Guards against active megakernels and delegates manifest validation,
+        rank slicing, in-place copy, and per-parameter TPU synchronization to
+        :func:`vllm_torchtpu.weight_sync.weight_installer.install_converted_weights`.
+        """
+        from vllm_torchtpu.megakernel.adapter import guard_weight_update
+        from vllm_torchtpu.weight_sync.weight_installer import (
+            install_converted_weights,
+        )
+
+        guard_weight_update(self.model_runner)
+        manifest_str = (
+            manifest_json
+            if manifest_json is not None
+            else self.get_weight_mapping_manifest()
+        )
+        install_converted_weights(
+            self.get_model(),
+            weights_path,
+            manifest_str,
+            _resolve_sharding_coords(self),
+        )
+
+    # ------------------------------------------------------------------
+    # Upstream vLLM WeightTransferEngine lifecycle hooks
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _ensure_raiden_weight_transfer_engine(
+        engine: Any, *, shutdown_on_error: bool = False
+    ) -> "RaidenWeightTransferEngine":
+        from vllm_torchtpu.weight_sync.raiden_worker_sync import (
+            RaidenWeightTransferEngine,
+        )
+
+        if not isinstance(engine, RaidenWeightTransferEngine):
+            if shutdown_on_error:
+                engine.shutdown()
+            raise NotImplementedError(
+                f"Unsupported TPU weight transfer engine "
+                f"{type(engine).__name__!r}; only RaidenWeightTransferEngine "
+                "is supported on TPU."
+            )
+        return engine
+
+    def _require_weight_transfer_engine(self) -> "RaidenWeightTransferEngine":
+        engine = self.weight_transfer_engine
+        if engine is None:
+            raise RuntimeError(
+                "Weight transfer not configured. "
+                "Please set weight_transfer_config to enable weight transfer."
+            )
+        return self._ensure_raiden_weight_transfer_engine(engine)
+
+    def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
+        """Initialize the configured ``WeightTransferEngine`` on this worker."""
+        from vllm_torchtpu.megakernel.adapter import guard_weight_update
+
+        engine = self._require_weight_transfer_engine()
+        guard_weight_update(self.model_runner)
+        engine.set_sharding_coords(_resolve_sharding_coords(self))
+        typed_init_info = engine.parse_init_info(init_info or {})
+        engine.init_transfer_engine(typed_init_info)
+
+    def shutdown_weight_transfer_engine(self) -> None:
+        """Release weight-transfer resources without stopping inference."""
+        if self.weight_transfer_engine is None:
+            return
+        engine = self._require_weight_transfer_engine()
+        if engine.weight_update_active:
+            raise RuntimeError(
+                "Cannot release a trainer connection during an active weight update; "
+                "call finish_weight_update first."
+            )
+        engine.shutdown()
+
+    def has_incomplete_weight_update(self) -> bool:
+        """Whether an in-place weight update session is active or failed."""
+        if self.weight_transfer_engine is None:
+            return False
+        return self._require_weight_transfer_engine().has_incomplete_weight_update
+
+    def start_weight_update(self) -> None:
+        """Open a weight update session on the configured transfer engine."""
+        self._require_weight_transfer_engine().start_weight_update()
+
+    def update_weights(
+        self, update_info: dict[str, Any] | list[dict[str, Any]]
+    ) -> None:
+        """Receive and commit one weight update chunk on the transfer engine."""
+        engine = self._require_weight_transfer_engine()
+        if isinstance(update_info, list):
+            pc = self.vllm_config.parallel_config
+            local_update_info = update_info[
+                pc.data_parallel_index * pc.world_size + self.rank
+            ]
+        else:
+            local_update_info = update_info
+        engine.update_weights(local_update_info)
+
+    def finish_weight_update(self) -> None:
+        """Close the active weight update session on the transfer engine."""
+        self._require_weight_transfer_engine().finish_weight_update()
+
+    def get_weight_transfer_metadata(self) -> dict[str, Any]:
+        """Return backend rendezvous metadata (e.g. Raiden ``WorkUnitMetadata``)."""
+        return self._require_weight_transfer_engine().metadata_dict()
+
+    def get_weight_transfer_metrics(self) -> dict[str, Any]:
+        """Return transfer metrics from the configured transfer engine."""
+        return self._require_weight_transfer_engine().metrics()
+
+    def get_weight_transfer_checksums(self) -> dict[str, float | int]:
+        """Return post-H2D verification checksums from the transfer engine."""
+        return self._require_weight_transfer_engine().last_checksums
+
+    def get_weight_mesh_shapes(self) -> dict[str, list[int]]:
+        """Return {parameter_name: mesh_shape} for all bindable weights.
+
+        Read-only: reads layouts from the weight manifest without binding
+        Raiden, so the orchestrator can align trainer sharding before Round 0.
+        """
+        from vllm_torchtpu.weight_sync.raiden_worker_sync import weight_mesh_shapes
+
+        return weight_mesh_shapes(
+            self.get_model(),
+            coords=_resolve_sharding_coords(self),
+            parallel_config=self.vllm_config.parallel_config,
+            model_config=self.vllm_config.model_config,
+            vllm_config=self.vllm_config,
         )
 
     def get_kv_connector_handshake_metadata(self) -> dict | None:
         if not has_kv_transfer_group():
             return None
+        if self.model_runner.has_pending_kv_connector_caches:
+            raise RuntimeError(
+                "KV connector caches were deferred in initialize_from_config() "
+                "but register_kv_connector_caches() has not run yet "
+                "(compile_or_warm_up_model() was skipped). Disable deferred "
+                "init via additional_config"
+                f"[{additional_config_flags.DEFER_KV_CONNECTOR_INIT_KEY!r}] = False."
+            )
         connector = get_kv_transfer_group()
         metadata = connector.get_handshake_metadata()
         if metadata is None:
             return None
         return {_get_kv_connector_handshake_metadata_key(metadata): metadata}
+
+    def shutdown(self) -> None:
+        engine = self.weight_transfer_engine
+        self.weight_transfer_engine = None
+        try:
+            if engine is not None:
+                engine.shutdown()
+        finally:
+            try:
+                # None until init_device builds it.
+                if self.model_runner is not None:
+                    self.model_runner.close_routed_experts()
+            finally:
+                try:
+                    # The routing counts since their last rewrite.
+                    moe_routing_counts.write(final=True)
+                finally:
+                    super().shutdown()

@@ -78,6 +78,11 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.core.tpu_scheduler import (
+    blocks_to_allocate,
+    next_unblocked_waiting,
+    prefix_hit,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -300,11 +305,11 @@ class SrptPrefillScheduler(AsyncScheduler):
 
     def _long_prefill_threshold(self, num_eligible_reqs: int) -> int:
         # Mirrors the long_prefill_token_threshold computation inline in
-        # Scheduler.schedule() (vLLM v0.32.0, scheduler.py ~L640-655). Re-sync
+        # Scheduler.schedule() (vLLM v0.34.0, scheduler.py ~L770-785). Re-sync
         # on vLLM upgrades.
         lptt = (
             self.scheduler_config.long_prefill_token_threshold
-            if num_eligible_reqs > 1
+            if self.scheduler_config.enable_chunked_prefill and num_eligible_reqs > 1
             else 0
         )
         if lptt > 0 and self.adaptive_long_prefill_threshold:
@@ -322,7 +327,7 @@ class SrptPrefillScheduler(AsyncScheduler):
         the attention work it uses and whether it schedules a prefill chunk.
 
         Mirrors the per-request ``num_new_tokens`` math inline in that pass
-        (vLLM v0.32.0, scheduler.py ~L657-751); re-sync on vLLM upgrades.
+        (vLLM v0.34.0, scheduler.py ~L809-903); re-sync on vLLM upgrades.
         Encoder, Mamba-alignment and KV-allocation limits are not modelled, so
         a misestimate only makes a hold miss, which the backoff absorbs.
         """
@@ -380,23 +385,10 @@ class SrptPrefillScheduler(AsyncScheduler):
 
     def _next_waiting(self) -> Request | None:
         """The request upstream's WAITING pass admits next."""
-        return next(
-            (
-                r
-                for r in chain(self.kv_holding_waiting, self.waiting)
-                if not self._is_blocked_waiting_status(r.status)
-            ),
-            None,
-        )
+        return next_unblocked_waiting(self)
 
     def _prefix_hit(self, request: Request) -> tuple[KVCacheBlocks, int]:
-        if request.num_computed_tokens > 0:
-            return (
-                self.kv_cache_manager.empty_kv_cache_blocks,
-                request.num_computed_tokens,
-            )
-        blocks, num_hit_tokens, _, _ = self._get_local_prefix_cache_hit(request)
-        return blocks, num_hit_tokens
+        return prefix_hit(self, request)
 
     def _select_chunks_to_hold(self) -> tuple[list[Request], Request | None]:
         """Return ``(chunks_to_hold, target_waiting_request)``."""
@@ -475,7 +467,6 @@ class SrptPrefillScheduler(AsyncScheduler):
         """Whether free KV blocks cover ``kept`` running requests plus
         ``target``, counted as KVCacheManager.allocate_slots() counts them,
         so a hold never forces a preemption."""
-        coordinator = self.kv_cache_manager.coordinator
         empty_blocks = self.kv_cache_manager.empty_kv_cache_blocks.blocks
 
         def blocks_for(
@@ -485,17 +476,13 @@ class SrptPrefillScheduler(AsyncScheduler):
             computed_blocks: tuple,
         ) -> int:
             num_tokens_main = computed_tokens + num_new_tokens
-            return coordinator.get_num_blocks_to_allocate(
-                request_id=request.request_id,
-                num_tokens=min(
-                    num_tokens_main + self.num_lookahead_tokens, self.max_model_len
-                ),
-                new_computed_blocks=computed_blocks,
-                num_encoder_tokens=0,
-                total_computed_tokens=computed_tokens,
-                num_local_computed_tokens=computed_tokens,
+            return blocks_to_allocate(
+                self,
+                request,
+                computed_tokens,
+                min(num_tokens_main + self.num_lookahead_tokens, self.max_model_len),
+                computed_blocks,
                 num_tokens_main_model=num_tokens_main,
-                prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
             )
 
         needed = sum(
@@ -509,16 +496,13 @@ class SrptPrefillScheduler(AsyncScheduler):
             full_num_tokens = min(target.num_tokens, self.max_model_len)
             target_blocks = max(
                 target_blocks,
-                coordinator.get_num_blocks_to_allocate(
-                    request_id=target.request_id,
-                    num_tokens=full_num_tokens,
-                    new_computed_blocks=hit_blocks.blocks,
-                    num_encoder_tokens=0,
-                    total_computed_tokens=hit_tokens,
-                    num_local_computed_tokens=hit_tokens,
-                    num_tokens_main_model=full_num_tokens,
+                blocks_to_allocate(
+                    self,
+                    target,
+                    hit_tokens,
+                    full_num_tokens,
+                    hit_blocks.blocks,
                     apply_admission_cap=True,
-                    prefill_end=max(target.num_prompt_tokens, target.num_tokens - 1),
                 ),
             )
         needed += target_blocks
