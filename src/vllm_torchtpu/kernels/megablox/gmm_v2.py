@@ -1351,6 +1351,20 @@ def calculate_tiling(
     # run_matmul_step), so a split K keeps one bucket.
     max_num_buckets = 4 if pl.cdiv(dims.size_k, tile_k) == 1 else 1
     bucket_base = tile_m
+    if (
+        lhs_cfgs.has_scale
+        and max_num_buckets > 1
+        and tile_m >= 128
+        and tile_m // 2 % dims.size_lhs_sublane == 0
+    ):
+        # A group's last gm tile computes its whole bucket, past the group's end.
+        # Half-size buckets, six of them, halve that tail for about the code of
+        # four full-size ones (21 vs 20 half buckets of unrolled matmul). Each
+        # bucket is straight-line code: at the 6144x4096 fp8 gate/up shape this
+        # is 26k bundles, where a 69k-bundle variant (1024-row buckets) measured
+        # 2.8x slower, so the ladder is held to about the old code size.
+        bucket_base, max_num_buckets = tile_m // 2, 6
+        tile_m = bucket_base
     for _ in range(1, max_num_buckets):
         new_tile_m = tile_m + bucket_base
         if new_tile_m > dims.size_m:

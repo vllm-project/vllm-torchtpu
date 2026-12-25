@@ -989,7 +989,13 @@ def test_calculate_tiling_splits_k_evenly_for_a_packed_lhs(monkeypatch, vmem_mib
     """A packed lhs tile holds whole 512-value blocks and K has no tail tile."""
     tiles = _prequantized_tiling(monkeypatch, 7168, vmem_mib)
     assert tiles.tile_k % 512 == 0 and 7168 % tiles.tile_k == 0, tiles
-    assert tiles.bucket_base == 128, tiles
+    # Half-size buckets need a single K step (see calculate_tiling).
+    assert tiles.bucket_base == (64 if tiles.tile_k == 7168 else 128), tiles
+
+
+def test_calculate_tiling_runs_half_size_buckets_for_a_prequantized_lhs(monkeypatch):
+    tiles = _prequantized_tiling(monkeypatch, 6144, 57.6)
+    assert tiles == TileSizes(tile_m=384, tile_k=6144, tile_n=1024, bucket_base=64)
 
 
 def test_gmm_v2_rejects_prequantized_lhs_on_dequant_before_matmul(monkeypatch):
@@ -1059,7 +1065,14 @@ def test_gmm_prequantized_lhs_matches_reference(packed, fuse_act):
         [2049, 7, 384, 256, 1, 1023],
     ],
 )
-def test_gmm_prequantized_lhs_splits_groups_over_tiles(group_sizes):
+@pytest.mark.parametrize(
+    "tile_info",
+    [
+        calculate_tiling,
+        TileSizes(tile_m=512, tile_k=512, tile_n=256, bucket_base=128),
+    ],
+)
+def test_gmm_prequantized_lhs_splits_groups_over_tiles(group_sizes, tile_info):
     _require_tpu()
 
     in_size, out_size = 512, 512
@@ -1089,7 +1102,7 @@ def test_gmm_prequantized_lhs_splits_groups_over_tiles(group_sizes):
         preferred_element_type=jnp.bfloat16,
         fuse_act="silu",
         lhs_scale=jnp.broadcast_to(lhs_scale, (batch_size, 128)),
-        tile_info=TileSizes(tile_m=512, tile_k=in_size, tile_n=256, bucket_base=128),
+        tile_info=tile_info,
     )
     scale = float(jnp.max(jnp.abs(expected)))
     _assert_allclose(
