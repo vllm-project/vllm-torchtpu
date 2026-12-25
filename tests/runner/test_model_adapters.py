@@ -35,6 +35,7 @@ from vllm_torchtpu.runner.model_adapters import (
     select_model_adapter,
 )
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.spec_decode.methods import EAGLE_STYLE_METHODS, use_eagle
 
 ARCH = "ToyAdapterForCausalLM"
 
@@ -503,9 +504,7 @@ def test_pp_adapter_supports_pipeline_and_eagle_spec(kwargs):
 
 
 def test_use_eagle_covers_all_eagle_style_methods():
-    from vllm_torchtpu.spec_decode.methods import EAGLE_STYLE_METHODS, use_eagle
-
-    assert EAGLE_STYLE_METHODS == {"eagle", "eagle3", "mtp", "dflash", "dspark"}
+    assert {"eagle", "eagle3", "mtp", "dflash", "dspark"} == EAGLE_STYLE_METHODS
     assert use_eagle(None) is False
     for method in EAGLE_STYLE_METHODS:
         assert use_eagle(_spec(method)) is True
