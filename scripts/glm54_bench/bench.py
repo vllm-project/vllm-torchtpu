@@ -231,7 +231,14 @@ async def run(args: argparse.Namespace) -> None:
     ) as session:
         for phase in phases:
             profile = phase == "profile"
-            output_len = 16 if prefill else (512 if profile else 1024)
+            default_output_len = 1 if prefill else (512 if profile else 1024)
+            output_len = (
+                args.output_len
+                if getattr(args, "output_len", None) is not None
+                else default_output_len
+            )
+            if output_len < 1:
+                raise ValueError("--output-len must be positive")
             for case, rows in cases.items():
                 rates = []
                 for _ in range(3 if phase == "benchmark" else 1):
@@ -278,5 +285,14 @@ if __name__ == "__main__":
     parser.add_argument(
         "--phase", choices=("all", "benchmark", "profile", "replay"), default="all"
     )
+    parser.add_argument(
+        "--output-len",
+        type=int,
+        help="Generated tokens per hot request "
+        "(default 1 for prefill, 512 for decode profile, 1024 for decode)",
+    )
     parser.add_argument("--url", default="http://127.0.0.1:8000")
-    asyncio.run(run(parser.parse_args()))
+    args = parser.parse_args()
+    if args.output_len is not None and args.output_len < 1:
+        parser.error("--output-len must be positive")
+    asyncio.run(run(args))

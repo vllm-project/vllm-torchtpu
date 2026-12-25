@@ -49,7 +49,6 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     FullAttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
@@ -98,7 +97,6 @@ from vllm_torchtpu.layers.adapter.attention import (
 from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
@@ -809,21 +807,31 @@ class KVCacheManager:
             pin_page_size=not subpage_packing,
         )
         # After normalization: vLLM groups layers by their normalized specs.
-        # When MLA + SlidingWindowMLA (e.g. GLM-5.4 Cycle 1 SWA-128) coexist
-        # with smaller-page DSA indexer K-caches, unify page_size_padded across
-        # MLA-family specs up front so vLLM's `unify_kv_cache_spec_page_size`
-        # keeps two true hybrid groups (Full+Indexer vs SWA) instead of falling
-        # back to full attention (DCP=1) or raising NotImplementedError (DCP>1).
-        if any(
-            isinstance(spec, SlidingWindowMLASpec) for spec in kv_cache_spec.values()
+        # Under layer-outer layouts, MLA + SlidingWindowMLA coexisting with
+        # smaller-page DSA indexer K-caches cannot keep mixed page sizes in
+        # separate groups, so pad non-DSv4 MLA-family specs up front. Under
+        # block-outermost layouts (e.g. GLM-5.4 BLNHC), mixed MLA + Indexer
+        # pages pack natively in one full-attention group without padding.
+        non_dsv4_specs = {
+            name: spec
+            for name, spec in kv_cache_spec.items()
+            if name not in ds_v4_layers
+        }
+        if (
+            any(
+                isinstance(spec, SlidingWindowMLASpec)
+                for spec in non_dsv4_specs.values()
+            )
+            and not self._is_block_outermost_kv_layout()
         ):
             max_page_bytes = max(
-                spec.page_size_bytes for spec in kv_cache_spec.values()
+                spec.page_size_bytes for spec in non_dsv4_specs.values()
             )
             kv_cache_spec = {
                 name: (
                     dataclasses.replace(spec, page_size_padded=max_page_bytes)
-                    if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                    if name not in ds_v4_layers
+                    and isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
                     and spec.page_size_bytes < max_page_bytes
                     else spec
                 )
@@ -899,6 +907,20 @@ class KVCacheManager:
                         "must own the same shape"
                     )
 
+    def _is_block_outermost_kv_layout(self) -> bool:
+        """Whether the resolved KV cache layout is block-outermost (e.g. BLNHC)."""
+        vllm_config = getattr(self.runner, "vllm_config", None)
+        cache_config = getattr(vllm_config, "cache_config", None) or getattr(
+            self.runner, "cache_config", None
+        )
+        getter = getattr(cache_config, "get_resolved_kv_cache_layout", None)
+        if getter is None:
+            return False
+        try:
+            return bool(getter().is_block_outermost)
+        except ValueError:
+            return False
+
     def _pad_native_attention_regions(
         self,
         kv_cache_specs: dict[str, KVCacheSpec],
@@ -914,19 +936,12 @@ class KVCacheManager:
         # Layouts that cannot share a packed pool need separate native arrays;
         # identical geometries can still share an array across
         # groups because each block ID belongs to only one group at a time.
+        if self._is_block_outermost_kv_layout():
+            # Block-outermost layouts pack mixed page sizes side-by-side per
+            # block rather than overlaying dissimilar geometries at one offset.
+            return kv_cache_specs
         config = self.runner.vllm_config
-        if (
-            getattr(self.runner, "_glm_loop_pp", False) is True
-            and GlmLoopKVCacheOptions.from_vllm_config(config).swa
-        ):
-            # The outer stages have no local SWA layers. Grouping them alone
-            # would leave small indexer pages unpadded and force vLLM's global
-            # planner to allocate full attention for the middle stages too.
-            groups = [
-                KVCacheGroupSpec([name], spec) for name, spec in kv_cache_specs.items()
-            ]
-        else:
-            groups = get_kv_cache_groups(config, kv_cache_specs.copy())
+        groups = get_kv_cache_groups(config, kv_cache_specs.copy())
         if len(groups) <= 1:
             return kv_cache_specs
         native_pages = {}
@@ -937,7 +952,10 @@ class KVCacheManager:
                 spec,
             )
             backend: type[_TpuKVCacheBackend]
-            if _is_deepseek_v32_indexer_spec(spec):
+            if (
+                _is_deepseek_v32_indexer_spec(spec)
+                and spec.page_size_padded is not None
+            ):
                 backend = cast(
                     "type[_TpuKVCacheBackend]", VllmTPUDeepseekV32IndexerBackend
                 )

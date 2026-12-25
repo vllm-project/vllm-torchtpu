@@ -1297,11 +1297,25 @@ class TpuPlatform(Platform):
         else:
             backend = PallasAttentionBackend
         supported = [layout.name for layout in backend.supported_kv_cache_layouts()]
-        if (
-            vllm_config.model_config is not None
-            and "DeepseekV4ForCausalLM" in vllm_config.model_config.architectures
-        ):
-            supported = ["BLHNC"]
+        model_config = vllm_config.model_config
+        if model_config is not None:
+            architectures = model_config.architectures or ()
+            if "DeepseekV4ForCausalLM" in architectures:
+                supported = ["BLHNC"]
+            elif any(
+                arch in ("GlmLoopForCausalLM", "GlmLoopForConditionalGeneration")
+                for arch in architectures
+            ):
+                from vllm_torchtpu.models.vllm.glm_loop.kv_config import (
+                    GlmLoopKVCacheOptions,
+                )
+
+                scheduler_config = vllm_config.scheduler_config
+                if (
+                    scheduler_config is None
+                    or not scheduler_config.disable_hybrid_kv_cache_manager
+                ) and GlmLoopKVCacheOptions.from_vllm_config(vllm_config).swa:
+                    supported = ["BLNHC"]
         layout = resolve_kv_cache_layout(vllm_config, [supported])
         # The hd64 kernel allocates HEAD_ALONG_SUBLANE pages even under HND.
         # ModelConfig.get_head_size() collapses differing layers with max(), so

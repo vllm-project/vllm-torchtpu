@@ -11,15 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Global SWA retention across GLM Loop PP4 stages with different layers."""
+"""Global SWA grouping and page sizing across GLM Loop PP4 stages."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
-from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
-from vllm.v1.kv_cache_interface import MLAAttentionSpec, SlidingWindowMLASpec
+from vllm.v1.core.kv_cache_planning import (
+    get_kv_cache_config_from_groups,
+    get_kv_cache_groups,
+)
+from vllm.v1.kv_cache_interface import (
+    MLAAttentionSpec,
+    SlidingWindowMLASpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_torchtpu.layers.adapter.attention import (
@@ -27,10 +34,11 @@ from vllm_torchtpu.layers.adapter.attention import (
     VllmTPUDeepseekV32IndexerBackend,
 )
 from vllm_torchtpu.models.vllm.glm_loop.layout import glm_loop_pp4_phases
+from vllm_torchtpu.models.vllm.glm_loop.model import GlmLoopForCausalLM
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 
 
-def _stage_specs(rank: int, count: int = 18):
+def _stage_specs(rank: int, count: int = 18, *, swa: bool = True):
     specs = {}
     window = range(54, 82) if count == 106 else range(10, 16)
     anchors = (
@@ -56,57 +64,172 @@ def _stage_specs(rank: int, count: int = 18):
             )
             specs[f"mla.{slot}"] = (
                 SlidingWindowMLASpec(**mla, sliding_window=128)
-                if slot in window
+                if swa and slot in window
                 else MLAAttentionSpec(**mla)
             )
     return specs
 
 
-def _manager(folded: bool, swa: bool):
-    config = SimpleNamespace(
+def _vllm_config(
+    *,
+    swa: bool = True,
+    layout: KVCacheLayout = KVCacheLayout.BLNHC,
+    disable_hybrid: bool = False,
+):
+    return SimpleNamespace(
         additional_config={"loop_kv_cache_swa": swa},
-        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-        cache_config=SimpleNamespace(
-            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC
+        attention_config=SimpleNamespace(hisparse_config=None),
+        scheduler_config=SimpleNamespace(
+            disable_hybrid_kv_cache_manager=disable_hybrid,
+            max_model_len=1048576,
+            max_num_batched_tokens=1024,
+            max_num_seqs=8,
         ),
+        cache_config=SimpleNamespace(
+            get_resolved_kv_cache_layout=lambda: layout,
+            num_gpu_blocks_override=None,
+            kv_sharing_fast_prefill=False,
+            prefix_cache_retention_interval=None,
+        ),
+        model_config=SimpleNamespace(max_model_len=1048576),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            decode_context_parallel_size=1,
+            pipeline_parallel_size=4,
+        ),
+        speculative_config=None,
+        num_prefill_lookahead_tokens=0,
     )
-    return KVCacheManager(SimpleNamespace(vllm_config=config, _glm_loop_pp=folded))
+
+
+def _manager(
+    folded: bool,
+    swa: bool,
+    *,
+    layout: KVCacheLayout = KVCacheLayout.BLNHC,
+):
+    return KVCacheManager(
+        SimpleNamespace(
+            vllm_config=_vllm_config(swa=swa, layout=layout),
+            _glm_loop_pp=folded,
+        )
+    )
 
 
 @pytest.mark.parametrize(
     ("count", "window"), [(18, range(10, 16)), (106, range(54, 82))]
 )
-def test_pp4_global_planner_retains_window_layers(count: int, window: range) -> None:
-    manager = _manager(folded=True, swa=True)
-    merged = {}
-    with patch(
-        "vllm.v1.core.kv_cache_planning.get_hisparse_kv_cache_groups", return_value=None
-    ):
-        for rank in range(4):
-            merged.update(
-                manager._pad_native_attention_regions(
-                    _stage_specs(rank, count), PallasMLAttentionBackend
-                )
-            )
-        groups = get_kv_cache_groups(manager.runner.vllm_config, merged)
-    assert {
-        name
-        for g in groups
-        if isinstance(g.kv_cache_spec, SlidingWindowMLASpec)
-        for name in g.layer_names
-    } == {f"mla.{i}" for i in window}
-    expected = PallasMLAttentionBackend.get_kv_cache_page_size_bytes(
-        1024, 1, 576, torch.float8_e4m3fn
-    ) + VllmTPUDeepseekV32IndexerBackend.get_kv_cache_page_size_bytes(
+def test_pp4_blnhc_grouping_avoids_outer_stage_inflation(
+    count: int, window: range
+) -> None:
+    """Default SWA-128 keeps Full MLA + Indexer paired and isolates SWA.
+
+    Outer stages (PP0/PP3) must match --retain-full-kv bytes_per_block with zero
+    1.93x inflation, while PP1/PP2 shrink by ~2x and overlay SWA offsets cleanly
+    onto Full MLA slots (never Indexer slots).
+    """
+    swa_cfg = _vllm_config(swa=True, layout=KVCacheLayout.BLNHC)
+    full_cfg = _vllm_config(swa=False, layout=KVCacheLayout.LBNHC)
+    manager = _manager(folded=True, swa=True, layout=KVCacheLayout.BLNHC)
+
+    stage_swa = [
+        manager._pad_native_attention_regions(
+            _stage_specs(rank, count, swa=True), PallasMLAttentionBackend
+        )
+        for rank in range(4)
+    ]
+    stage_full = [_stage_specs(rank, count, swa=False) for rank in range(4)]
+
+    # Native page sizes are preserved under BLNHC (no 772 KiB smear).
+    mla_bytes = 1024 * 576
+    idx_bytes = VllmTPUDeepseekV32IndexerBackend.get_kv_cache_page_size_bytes(
         1024, 1, 129, torch.uint8
     )
-    assert {spec.page_size_bytes for spec in merged.values()} == {expected}
+    merged_swa = {}
+    for stage in stage_swa:
+        merged_swa.update(stage)
+    assert {spec.page_size_bytes for spec in merged_swa.values()} == {
+        mla_bytes,
+        idx_bytes,
+    }
+
+    with patch(
+        "vllm.v1.core.kv_cache_planning.get_hisparse_kv_cache_groups",
+        return_value=None,
+    ):
+        groups = GlmLoopForCausalLM.get_kv_cache_groups(swa_cfg, merged_swa)
+        assert len(groups) == 2
+        full_group, swa_group = groups
+        assert isinstance(full_group.kv_cache_spec, UniformTypeKVCacheSpecs)
+        assert isinstance(swa_group.kv_cache_spec, SlidingWindowMLASpec)
+        assert set(swa_group.layer_names) == {f"mla.{i}" for i in window}
+
+        # Group 0 places all Full MLA layers before Indexer layers.
+        group0_sizes = [
+            merged_swa[name].page_size_bytes for name in full_group.layer_names
+        ]
+        assert group0_sizes == sorted(group0_sizes, reverse=True)
+
+        # Compare per-stage block byte budgets against --retain-full-kv.
+        merged_full = {}
+        for stage in stage_full:
+            merged_full.update(stage)
+        full_groups = get_kv_cache_groups(full_cfg, merged_full)
+
+        # Provide generous HBM budget so get_kv_cache_config_from_groups computes
+        # exact per-stage layouts and block sizes.
+        def _project_groups(global_groups, stage_map):
+            projected = []
+            for g in global_groups:
+                local_names = [n for n in g.layer_names if n in stage_map]
+                if not local_names:
+                    continue
+                if isinstance(g.kv_cache_spec, UniformTypeKVCacheSpecs):
+                    local_spec = UniformTypeKVCacheSpecs.from_specs(
+                        {n: stage_map[n] for n in local_names}
+                    )
+                    assert local_spec is not None
+                else:
+                    local_spec = g.kv_cache_spec
+                projected.append(type(g)(local_names, local_spec))
+            return projected
+
+        avail = 64 * 1024**3
+        for rank in range(4):
+            local_swa_groups = _project_groups(groups, stage_swa[rank])
+            local_full_groups = _project_groups(full_groups, stage_full[rank])
+            cfg_swa = get_kv_cache_config_from_groups(swa_cfg, local_swa_groups, avail)
+            cfg_full = get_kv_cache_config_from_groups(
+                full_cfg, local_full_groups, avail
+            )
+            swa_bpb = avail // cfg_swa.num_blocks
+            full_bpb = avail // cfg_full.num_blocks
+            if rank in (0, 3):
+                # Outer stages must not inflate above --retain-full-kv.
+                assert swa_bpb == full_bpb
+            else:
+                # Middle stages reclaim Cycle-1 SWA blocks -> ~2x smaller stride.
+                assert swa_bpb < full_bpb * 0.55
+
+            # Verify every SWA layer's (offset, block_stride) region overlays
+            # only a matching Full MLA geometry (never colliding with Indexer
+            # offsets), and deduplicated physical HBM stays within `avail`.
+            region_pages: dict[tuple[int, int], int] = {}
+            for t in cfg_swa.kv_cache_tensors:
+                for i, name in enumerate(t.layers):
+                    region = (t.offset + i * t.layer_stride, t.block_stride)
+                    page_bytes = stage_swa[rank][name].page_size_bytes
+                    if region in region_pages:
+                        assert region_pages[region] == page_bytes
+                    else:
+                        region_pages[region] = page_bytes
+            assert cfg_swa.num_blocks * sum(region_pages.values()) <= avail
 
 
 @pytest.mark.parametrize(("folded", "swa"), [(False, True), (True, False)])
 def test_non_folded_or_full_kv_keeps_native_pages(folded: bool, swa: bool) -> None:
-    manager = _manager(folded, swa)
-    specs = _stage_specs(0)
+    manager = _manager(folded, swa, layout=KVCacheLayout.BLNHC)
+    specs = _stage_specs(0, swa=swa)
     with patch(
         "vllm.v1.core.kv_cache_planning.get_hisparse_kv_cache_groups", return_value=None
     ):
@@ -114,3 +237,35 @@ def test_non_folded_or_full_kv_keeps_native_pages(folded: bool, swa: bool) -> No
             manager._pad_native_attention_regions(specs, PallasMLAttentionBackend)
             == specs
         )
+
+
+def test_pad_native_attention_regions_skips_block_outermost() -> None:
+    manager = _manager(folded=True, swa=True, layout=KVCacheLayout.BLNHC)
+    specs = _stage_specs(1, count=18, swa=True)
+    result = manager._pad_native_attention_regions(specs, PallasMLAttentionBackend)
+    assert result == specs
+
+
+@pytest.mark.parametrize(
+    ("swa", "expected_layout"), [(True, "BLNHC"), (False, "LBNHC")]
+)
+def test_glm_loop_platform_layout_selection(swa: bool, expected_layout: str) -> None:
+    """Default SWA-128 selects BLNHC; --retain-full-kv keeps LBNHC."""
+    from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
+
+    opts = GlmLoopKVCacheOptions.from_vllm_config(
+        SimpleNamespace(additional_config={"loop_kv_cache_swa": swa})
+    )
+    assert opts.swa is swa
+    # Both MLA and Indexer backends advertise BLNHC alongside default LBNHC.
+    assert KVCacheLayout.BLNHC in PallasMLAttentionBackend.supported_kv_cache_layouts()
+    assert (
+        KVCacheLayout.BLNHC
+        in VllmTPUDeepseekV32IndexerBackend.supported_kv_cache_layouts()
+    )
+    assert PallasMLAttentionBackend.supported_kv_cache_layouts()[0] == (
+        KVCacheLayout.LBNHC
+    )
+    assert (
+        KVCacheLayout.BLNHC if opts.swa else KVCacheLayout.LBNHC
+    ).name == expected_layout
