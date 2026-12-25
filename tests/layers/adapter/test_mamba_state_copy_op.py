@@ -289,51 +289,40 @@ def test_large_copy_chunks_pairs_in_order(
 
 
 def test_copy_blocks_max_smem_pairs_scales_with_chip_smem():
-    """Chunk size adapts to the chip's reported SMEM capacity and only falls
-    back on missing-TPU ValueError."""
-    with patch.object(
-        pool_adapters.pltpu,
-        "get_tpu_info",
-        return_value=SimpleNamespace(smem_capacity_bytes=1024 * 1024),
+    """Chunk size scales with chip SMEM and uses the default only when no
+    recognized TPU device is active."""
+    with patch.object(pool_adapters.pltpu, "is_tpu_device", return_value=True):
+        for smem_bytes, want in (
+            (1024 * 1024, (65_536, 32_768)),
+            (2 * 1024 * 1024, (131_072, 65_536)),
+        ):
+            with patch.object(
+                pool_adapters.pltpu,
+                "get_tpu_info",
+                return_value=SimpleNamespace(smem_capacity_bytes=smem_bytes),
+            ):
+                assert pool_adapters._copy_blocks_max_smem_pairs(2) == want[0]
+                assert pool_adapters._copy_blocks_max_smem_pairs(3) == want[1]
+
+        for exc in (
+            ValueError("Unsupported TPU device kind: cpu."),
+            RuntimeError("tpu init failed"),
+        ):
+            with (
+                patch.object(pool_adapters.pltpu, "get_tpu_info", side_effect=exc),
+                pytest.raises(type(exc), match=re.escape(str(exc))),
+            ):
+                pool_adapters._copy_blocks_max_smem_pairs(2)
+
+    with (
+        patch.object(pool_adapters.pltpu, "is_tpu_device", return_value=False),
+        patch.object(pool_adapters.pltpu, "get_tpu_info") as mock_info,
+        patch.object(pool_adapters, "logger") as mock_logger,
     ):
         assert pool_adapters._copy_blocks_max_smem_pairs(2) == 65_536
         assert pool_adapters._copy_blocks_max_smem_pairs(3) == 32_768
-
-    with patch.object(
-        pool_adapters.pltpu,
-        "get_tpu_info",
-        return_value=SimpleNamespace(smem_capacity_bytes=2 * 1024 * 1024),
-    ):
-        assert pool_adapters._copy_blocks_max_smem_pairs(2) == 131_072
-        assert pool_adapters._copy_blocks_max_smem_pairs(3) == 65_536
-
-    with patch.object(
-        pool_adapters.pltpu,
-        "get_tpu_info",
-        side_effect=ValueError("Unsupported TPU device kind: cpu."),
-    ):
-        assert pool_adapters._copy_blocks_max_smem_pairs(2) == 65_536
-        assert pool_adapters._copy_blocks_max_smem_pairs(3) == 32_768
-
-    with (
-        patch.object(
-            pool_adapters.pltpu,
-            "get_tpu_info",
-            side_effect=ValueError("bad chip"),
-        ),
-        pytest.raises(ValueError, match="bad chip"),
-    ):
-        pool_adapters._copy_blocks_max_smem_pairs(2)
-
-    with (
-        patch.object(
-            pool_adapters.pltpu,
-            "get_tpu_info",
-            side_effect=RuntimeError("tpu init failed"),
-        ),
-        pytest.raises(RuntimeError, match="tpu init failed"),
-    ):
-        pool_adapters._copy_blocks_max_smem_pairs(2)
+        mock_info.assert_not_called()
+        assert mock_logger.warning_once.call_count == 2
 
 
 @pytest.mark.parametrize("flag", [False, True])
@@ -438,3 +427,32 @@ def test_with_debug_checks_both_programs_copy_valid_pairs_on_tpu():
     the test fails. A pair outside the pool is not run here, because the halt
     would fail every later program in the session."""
     run_in_isolated_process(_copies_with_debug_checks_on_tpu)
+
+
+@pytest.mark.tpu_test
+def test_copy_blocks_runs_two_real_smem_chunks_on_tpu():
+    """Run `copy_blocks` at `2 * _copy_blocks_max_smem_pairs(2)` with debug
+    checks off to verify the real-cap launch fits SMEM and keeps chunk order."""
+    chunk = pool_adapters._copy_blocks_max_smem_pairs(2)
+    num_pairs = 2 * chunk
+    rng = np.random.default_rng(0)
+    pool = jnp.asarray(rng.standard_normal((1024, 16, 2, 2, 128)), dtype=jnp.bfloat16)
+    expected = np.array(pool)
+    src = np.zeros(num_pairs, dtype=np.int32)
+    dst = np.zeros(num_pairs, dtype=np.int32)
+    # Disjoint within each chunk, chained across the chunk boundary.
+    for idx, s, d in (
+        (0, 1, 2),
+        (chunk - 1, 3, 4),
+        (chunk, 2, 5),
+        (num_pairs - 1, 4, 6),
+    ):
+        src[idx], dst[idx] = s, d
+
+    copy = jax.jit(pool_adapters.copy_blocks, donate_argnums=(0,))
+    with pl.enable_debug_checks(False):
+        after = np.asarray(copy(pool, jnp.asarray(src), jnp.asarray(dst)))
+
+    expected[2] = expected[5] = expected[1]
+    expected[4] = expected[6] = expected[3]
+    np.testing.assert_array_equal(after, expected)

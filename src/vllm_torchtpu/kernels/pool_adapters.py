@@ -514,22 +514,19 @@ def copy_blocks(pool, src_indices, dst_indices):
 
 
 # Baseline 1 MiB SMEM capacity (TPU v5e/v5p/v6e/v7x), used only when tracing
-# without a TPU device present (for example, CPU-only AOT lowering tests).
+# without a recognized TPU device active (for example, CPU-only lowering).
 _DEFAULT_SMEM_CAPACITY_BYTES = 1024 * 1024
 
 
 def _copy_blocks_max_smem_pairs(num_arrays: int) -> int:
     """Max index pairs per Pallas launch so scalar-prefetched int32 arrays
     fit within half of the chip's SMEM (rounded down to a power of 2)."""
-    try:
+    if pltpu.is_tpu_device():
         smem_bytes = pltpu.get_tpu_info().smem_capacity_bytes
-    except ValueError as exc:
-        if "Unsupported TPU device kind" not in str(exc):
-            raise
+    else:
         logger.warning_once(
-            "TPU info unavailable (%s); falling back to %d-byte SMEM "
+            "No recognized TPU device is active. Using default %d-byte SMEM "
             "capacity for copy_blocks chunking.",
-            str(exc),
             _DEFAULT_SMEM_CAPACITY_BYTES,
         )
         smem_bytes = _DEFAULT_SMEM_CAPACITY_BYTES
@@ -554,9 +551,7 @@ def _copy_blocks_unchecked(pool, src_indices, dst_indices, in_pool=None):
         src_c = lax.dynamic_slice_in_dim(src_indices, start, chunk)
         dst_c = lax.dynamic_slice_in_dim(dst_indices, start, chunk)
         ok_c = (
-            None
-            if in_pool is None
-            else lax.dynamic_slice_in_dim(in_pool, start, chunk)
+            None if in_pool is None else lax.dynamic_slice_in_dim(in_pool, start, chunk)
         )
         return _copy_blocks_chunk(p, src_c, dst_c, ok_c)
 
