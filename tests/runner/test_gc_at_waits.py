@@ -22,7 +22,11 @@ from collections import deque
 from types import SimpleNamespace
 
 import pytest
-from vllm.distributed.device_communicators.shm_broadcast import SpinCondition
+from vllm.distributed.device_communicators.shm_broadcast import (
+    MessageQueue,
+    SpinCondition,
+)
+from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.executor.multiproc_executor import FutureWrapper
 
 from vllm_torchtpu import additional_config_flags
@@ -103,6 +107,7 @@ def test_spin_condition_and_future_wrapper_wait_collect_first(monkeypatch):
     seen = []
     monkeypatch.setattr(spin_wait, "_WAIT_HOOKS", [])
     monkeypatch.setattr(spin_wait, "_READ_HOOKS", [])
+    monkeypatch.setattr(spin_wait, "_CONDITION_ONLY_HOOKS", set())
     monkeypatch.setattr(spin_wait, "spinloop_ext_enabled", lambda: False)
     monkeypatch.setattr(
         SpinCondition,
@@ -114,6 +119,9 @@ def test_spin_condition_and_future_wrapper_wait_collect_first(monkeypatch):
         "record_read",
         lambda self: seen.append("record_read"),
     )
+    orig_spin_until_readable = MessageQueue.spin_until_readable
+    monkeypatch.setattr(MessageQueue, "spin_until_readable", orig_spin_until_readable)
+    monkeypatch.setattr(EngineCoreProc, "__init__", EngineCoreProc.__init__)
     monkeypatch.setattr(
         FutureWrapper,
         "wait_briefly",
@@ -127,6 +135,12 @@ def test_spin_condition_and_future_wrapper_wait_collect_first(monkeypatch):
     )
     gc_at_waits.patch_gc_at_waits(vllm_config=cfg)
     assert gc_at_waits.ENABLED is True
+    # ensure_spin_condition_installed() leaves MessageQueue.spin_until_readable
+    # unwrapped, and a subsequent patch_spin_until_readable() (e.g. forked or
+    # in-process engine_core) also keeps it unwrapped for condition-only hooks.
+    assert MessageQueue.spin_until_readable is orig_spin_until_readable
+    spin_wait.patch_spin_until_readable()
+    assert MessageQueue.spin_until_readable is orig_spin_until_readable
 
     SpinCondition.wait(object(), 5)
     assert seen == ["collect", ("spin_wait", 5)]
@@ -153,6 +167,41 @@ def test_spin_condition_and_future_wrapper_wait_collect_first(monkeypatch):
     )
     future.wait_briefly([1, 2], 12.5)
     assert seen == ["collect", ("future_wait", 2, 12.5)]
+
+
+def test_spinloop_ext_enabled_still_wraps_future_wrapper_only(monkeypatch):
+    seen = []
+    monkeypatch.setattr(spin_wait, "_WAIT_HOOKS", [])
+    monkeypatch.setattr(spin_wait, "_READ_HOOKS", [])
+    monkeypatch.setattr(spin_wait, "_CONDITION_ONLY_HOOKS", set())
+    monkeypatch.setattr(spin_wait, "spinloop_ext_enabled", lambda: True)
+
+    def orig_spin_wait(self, timeout_ms=None):
+        seen.append(("spin_wait", timeout_ms))
+
+    orig_spin_until_readable = MessageQueue.spin_until_readable
+    monkeypatch.setattr(SpinCondition, "wait", orig_spin_wait)
+    monkeypatch.setattr(MessageQueue, "spin_until_readable", orig_spin_until_readable)
+    monkeypatch.setattr(FutureWrapper, "wait_briefly", FutureWrapper.wait_briefly)
+    monkeypatch.setattr(gc_at_waits, "ENABLED", False)
+    monkeypatch.setattr(gc_at_waits, "collect_due", lambda: seen.append("collect"))
+
+    cfg = SimpleNamespace(
+        additional_config={additional_config_flags.GC_AT_WAITS_KEY: True}
+    )
+    gc_at_waits.patch_gc_at_waits(vllm_config=cfg)
+    assert SpinCondition.wait is orig_spin_wait
+    assert MessageQueue.spin_until_readable is orig_spin_until_readable
+
+    future = FutureWrapper(
+        futures_queue=deque(),
+        get_response=lambda: None,
+        wait_for_response=lambda pending, deadline: seen.append(
+            ("future_wait", len(pending), deadline)
+        ),
+    )
+    future.wait_briefly([1], 3.0)
+    assert seen == ["collect", ("future_wait", 1, 3.0)]
 
 
 def test_flag_off_installs_nothing(monkeypatch):
