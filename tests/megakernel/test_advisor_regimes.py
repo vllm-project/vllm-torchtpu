@@ -66,7 +66,7 @@ from vllm_torchtpu.megakernel.advisor.regimes import (
     _EvalTarget,
     _SearchEvalOpts,
     _select_layouts_for_target,
-    _with_preset_prefill,
+    _with_preset_prefill_tagged,
 )
 from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
 
@@ -1740,22 +1740,18 @@ def test_saturation_batch_shared_between_summary_and_regime_rows() -> None:
         base_wl = advisor.WorkloadSpec(
             phase="decode", batch=raw_batch, tp=8, ep=8, dp=decode_dp
         )
-        moved = _with_preset_prefill(
+        moved = _with_preset_prefill_tagged(
             (
                 (f"Decode Saturated (B={raw_batch}, T=1, 32K)", base_wl),
                 ("Spec Verify High (B=32, K=3)", base_wl),
             ),
             preset,
         )
-        moved_dec_label, moved_dec_wl = next(
-            (lbl, moved_workload)
-            for lbl, moved_workload in moved
-            if lbl.startswith("Decode Saturated")
+        moved_dec_label, moved_dec_wl, _ = next(
+            entry for entry in moved if entry[0].startswith("Decode Saturated")
         )
-        moved_ver_label, moved_ver_wl = next(
-            (lbl, moved_workload)
-            for lbl, moved_workload in moved
-            if lbl.startswith("Spec Verify Saturated")
+        moved_ver_label, moved_ver_wl, _ = next(
+            entry for entry in moved if entry[0].startswith("Spec Verify Saturated")
         )
         assert moved_dec_wl.batch == expected_unified_batch
         assert moved_ver_wl.batch == expected_unified_batch
@@ -2175,11 +2171,11 @@ def test_sweep_roles_validate_custom_layer_groups() -> None:
         layer_groups=decode_groups,
         batch_explicit=True,
     )
-    moved = _with_preset_prefill(
+    moved = _with_preset_prefill_tagged(
         _build_reference_workloads(base_wl, constants.DEFAULT_SPEC_TOKENS),
         custom_preset,
     )
-    for label, role_wl in moved:
+    for label, role_wl, _ in moved:
         advisor.validate_advise_inputs(profile, role_wl, chip_tpu7x)
         if role_wl.phase == "prefill" or "Saturated" in label:
             assert role_wl.layer_groups == ()
@@ -5238,7 +5234,7 @@ def test_regime_search_measurements_dedup_and_tailoring_gaps(tmp_path: Path) -> 
     pq = models.DEPLOYMENT_PRESETS["qwen3.5-397b"]
     wd = specs.WorkloadSpec(phase="decode", batch=16, tp=8, ep=8)
     assert len(
-        _with_preset_prefill((("Decode A", wd), ("Decode B", wd)), pq)
+        _with_preset_prefill_tagged((("Decode A", wd), ("Decode B", wd)), pq)
     ) == 1 + len(pq.prefill_windows)
 
     for exp, ws_b, s_b, lg_f in (

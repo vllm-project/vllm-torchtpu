@@ -344,6 +344,48 @@ def resolve_effective_mesh(
     )
 
 
+def compute_step_token_counts(
+    workload: WorkloadSpec, eff_pcp: int | None = None
+) -> tuple[int, int, int, int, int, int, int]:
+    """Return per-core request and step token breakdown."""
+    pcp = effective_pcp(workload) if eff_pcp is None else max(1, eff_pcp)
+    uncached_isl = max(1, round(workload.isl * (1.0 - workload.prefix_hit_rate)))
+    batch_local = ceil(workload.batch / workload.dp)
+    chunk_isl = workload.chunk_size or uncached_isl
+    s_tok = workload.spec_tokens
+    verify_tokens = (
+        max(1, s_tok) + 1
+        if workload.phase == "verify"
+        else (s_tok + 1 if s_tok > 0 else 1)
+    )
+    pf_tok = (
+        ceil(workload.chunk_size / pcp)
+        if workload.chunk_size
+        else ceil(
+            batch_local * uncached_isl / max(1, (workload.microbatches or 1) * pcp)
+        )
+    )
+    decode_tokens = (
+        0
+        if workload.phase == "prefill"
+        else batch_local * (1 if workload.phase == "decode" else verify_tokens)
+    )
+    prefill_rows = (
+        pf_tok
+        if workload.phase == "prefill"
+        else (ceil(chunk_isl / pcp) if workload.phase == "mixed" else 0)
+    )
+    return (
+        uncached_isl,
+        batch_local,
+        chunk_isl,
+        verify_tokens,
+        decode_tokens,
+        prefill_rows,
+        decode_tokens + prefill_rows,
+    )
+
+
 def scope_per_token_vmem_bytes(
     scope: FusionScope,
     scope_context: VmemScopeInputs,
