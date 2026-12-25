@@ -151,10 +151,10 @@ def test_compact_bit_exact(layout, t):
         assert bad == 0
 
 
-@pytest.mark.parametrize("t", [512, 4096])
+@pytest.mark.parametrize("t", [512, 2048, 4096])
 def test_compact_bit_exact_when_the_bound_does_not_shrink(t):
     """DCP2 at interleave 256 (the PP x DCP prefill): the bound is above the
-    bucket, and the rows are still compacted, bit-exactly."""
+    bucket; from 2048 tokens the rows are still compacted, bit-exactly."""
     dcp, il, seqs, pps, layout = 2, 256, SEQS, PPS, _SAL
     assert (
         kv_cache_append.owned_rows_bound(

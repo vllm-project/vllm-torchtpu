@@ -85,7 +85,11 @@ _MAX_SAFE_VMEM_BYTES = 24 * 1024 * 1024
 # Tokens per call. SMEM holds `dst_rows` and the run table (`12 B` per token),
 # so this keeps it under 600 KB.
 _MAX_TOKENS = 48 * 1024
-# Largest bucket `compact_owned_rows` compacts when its bound does not shrink it.
+# Buckets `compact_owned_rows` compacts when its bound does not shrink them:
+# the compaction costs more than the writer's moves it saves below 2048 tokens
+# (DCP2 SAL K write, one TensorCore: 512 tokens +9 us, 2048 -45 us, 4096
+# -120 us), and its index is quadratic above 8192.
+_MIN_FULL_COMPACT = 2048
 _MAX_FULL_COMPACT = 8192
 
 
@@ -1141,8 +1145,8 @@ def compact_owned_rows(
     order, so the writer forms exactly the same runs. When the bound does not
     shrink the arrays (many sequence slots at a wide interleave) the rows are
     still moved to the front, so the writer's scalar walk moves no token in
-    VMEM, for buckets of up to `_MAX_FULL_COMPACT` tokens; buckets the
-    writer's no-move kernel takes (`<= 128` tokens) are returned untouched.
+    VMEM, for buckets of `_MIN_FULL_COMPACT` to `_MAX_FULL_COMPACT` tokens;
+    other buckets are returned untouched.
 
     The compaction index is `idx[j] = #{t : cumsum(valid)[t] <= j}`, the
     first token with `j + 1` writable tokens at or before it -- a dense
@@ -1156,7 +1160,7 @@ def compact_owned_rows(
     )
     if cap >= num_tokens:
         # The index below is a dense [cap, T] count, quadratic in T.
-        if num_tokens <= _LANES or num_tokens > _MAX_FULL_COMPACT:
+        if not _MIN_FULL_COMPACT <= num_tokens <= _MAX_FULL_COMPACT:
             return src, dst_rows
         cap = num_tokens
     valid = dst_rows >= 0
