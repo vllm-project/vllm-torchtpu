@@ -754,6 +754,14 @@ def test_validate_config_rejects_uni_executor_and_bad_options(monkeypatch):
         cpu_pinning.validate_config(
             _cfg({"mode": "slice", "reserve": 2, "engine": "reserved"}, "uni")
         )
+    # Each launched rank's worker also runs inside its EngineCore.
+    with pytest.raises(cpu_pinning.SlicePinError, match="external_launcher"):
+        cpu_pinning.validate_config(
+            _cfg(
+                {"mode": "slice", "reserve": 2, "engine": "reserved"},
+                "external_launcher",
+            )
+        )
 
     # validate_config calls engine_target(): rejects bad node and empty reserve.
     with pytest.raises(cpu_pinning.SlicePinError, match="node 1 has no TPU devices"):
