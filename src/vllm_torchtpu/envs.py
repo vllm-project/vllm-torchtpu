@@ -113,6 +113,8 @@ if TYPE_CHECKING:
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
+    TPU_MOE_COMBINE_PARTS: int = 2
+    TPU_MOE_COMBINE_PART_MIN_TOKENS: int = 256
     USE_MOE_FUSED_EP_KERNEL: bool = False
     TPU_USE_ROUTING_MOE: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
@@ -912,6 +914,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # docs/reference/env_vars.md.
     "TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE": lambda: (
         float(v) if (v := os.getenv("TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE")) else None
+    ),
+    # Split the EP MoE's SparseCore combine and its hierrs_tc reduce-scatter
+    # into this many parts of every rank's tokens, so one part's combine runs
+    # while the previous part's reduce-scatter does. Only for calls whose
+    # parts keep at least TPU_MOE_COMBINE_PART_MIN_TOKENS tokens per rank
+    # (below that, as at decode, the combine already fits the shared expert's
+    # time and a split only adds a call's fixed cost); 0 or 1 turns it off.
+    # FP8 MoE layers only (the ones that prebuild the parts ops).
+    "TPU_MOE_COMBINE_PARTS": env_nonnegative_int("TPU_MOE_COMBINE_PARTS", 2),
+    "TPU_MOE_COMBINE_PART_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MOE_COMBINE_PART_MIN_TOKENS", 256
     ),
     # Run the whole expert-parallel MoE layer -- top-k, dispatch, both expert
     # matmuls, combine, and the cross-rank transport -- as one SPMD Pallas

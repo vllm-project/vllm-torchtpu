@@ -108,6 +108,7 @@ from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
     gathers_fp8_rows,
     pipelined_fused_moe_gmm,
+    prebuild_combine_parts_kernels,
 )
 from vllm_torchtpu.layers.adapter.quantization import fp4_moe_requant
 from vllm_torchtpu.layers.adapter.quantization.configs import (
@@ -1163,20 +1164,25 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 activation=activation_str,
             )
             return
-        prebuild_fused_moe_kernel(
+        op_kwargs = dict(
             topk_weights_float32=self._tpu_topk_weights_float32,
             topk=layer.moe_config.experts_per_token,
             activation=activation_str,
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
         )
+        prebuild_fused_moe_kernel(**op_kwargs)
+        op_variants = [op_kwargs]
         if gathers_fp8_rows(layer.w13_weight, layer.w13_weight_scale_inv):
-            prebuild_fused_moe_kernel(
-                topk_weights_float32=self._tpu_topk_weights_float32,
-                topk=layer.moe_config.experts_per_token,
-                activation=activation_str,
-                use_ep=layer.moe_config.moe_parallel_config.use_ep,
-                fp8_rows_act_dtype=layer.moe_config.in_dtype,
+            op_variants.append(
+                {**op_kwargs, "fp8_rows_act_dtype": layer.moe_config.in_dtype}
             )
+            prebuild_fused_moe_kernel(**op_variants[-1])
+        if moe_owns_collectives():
+            for variant in op_variants:
+                prebuild_combine_parts_kernels(
+                    is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+                    **variant,
+                )
         if is_fp4:
             fp4_moe_requant.log_fp4_gmm(requant_block_size)
             return
@@ -1355,6 +1361,8 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             return pipelined_fused_moe_gmm(
                 **kwargs,
                 is_sequence_parallel=layer.moe_config.is_sequence_parallel,
+                # process_weights_after_loading prebuilt these ops.
+                max_combine_parts=envs.TPU_MOE_COMBINE_PARTS,
             )
 
         return fused_moe_gmm(**kwargs)

@@ -269,17 +269,36 @@ def _ineligible_reason(
     fp8_comm: bool = False,
     fp8_row_scale: bool = False,
 ) -> str | None:
+    if x.dim() != 2:
+        return f"the input has {x.dim()} dims, not 2"
+    return _ineligible_shape_reason(
+        num_devices,
+        x.shape[0],
+        x.shape[1],
+        x.dtype,
+        fp8_comm=fp8_comm,
+        fp8_row_scale=fp8_row_scale,
+    )
+
+
+def _ineligible_shape_reason(
+    num_devices: int,
+    rows: int,
+    hidden: int,
+    dtype: torch.dtype,
+    *,
+    fp8_comm: bool = False,
+    fp8_row_scale: bool = False,
+) -> str | None:
     from vllm_torchtpu.kernels.collectives.hierrs_tc.dispatch import fp8_min_bytes
     from vllm_torchtpu.kernels.collectives.hierrs_tc.wrapper import (
         is_supported_by_hierrs_tc,
         supports_hidden,
     )
 
-    if x.dim() != 2:
-        return f"the input has {x.dim()} dims, not 2"
-    if x.dtype != torch.bfloat16:
-        return f"the input is {x.dtype}, not bfloat16"
-    hidden = int(x.shape[1])
+    if dtype != torch.bfloat16:
+        return f"the input is {dtype}, not bfloat16"
+    hidden = int(hidden)
     if not supports_hidden(num_devices, hidden):
         return f"hidden size {hidden} does not split over {num_devices} devices"
     # Only inspect the row count for fp8_min_bytes when hidden fits BF16 but not
@@ -289,12 +308,12 @@ def _ineligible_reason(
         and not supports_hidden(
             num_devices, hidden, fp8_comm=True, row_scale=fp8_row_scale
         )
-        and x.shape[0] * hidden * x.element_size() >= fp8_min_bytes(num_devices)
+        and rows * hidden * dtype.itemsize >= fp8_min_bytes(num_devices)
     ):
         return (
             f"hidden size {hidden} exceeds the FP8 VMEM budget on {num_devices} devices"
         )
-    if not is_supported_by_hierrs_tc(num_devices, x.shape[0], hidden):
+    if not is_supported_by_hierrs_tc(num_devices, rows, hidden):
         if num_devices == 16:
             return (
                 "the row count must be a positive multiple of 128 "
@@ -302,6 +321,43 @@ def _ineligible_reason(
             )
         return f"the row count does not give {num_devices} devices 8 rows or more each"
     return None
+
+
+def splits_moe_combine(
+    group: Any, rows: int, parts: int, hidden: int, dtype: torch.dtype
+) -> bool:
+    """Whether `moe_combine_reduce_scatter` of a [rows, hidden] input over
+    `group`, and of each of its `parts` row slices, runs on hierrs_tc with
+    the same kernel and wire dtype, so every row is reduced as in the whole."""
+    from vllm_torchtpu.kernels.collectives.hierrs_tc.dispatch import (
+        fp8_min_bytes,
+        uses_stream,
+    )
+
+    armed = _ARMED
+    if armed is None or tuple(int(r) for r in group.ranks) != armed.ranks:
+        return False
+    num_devices = len(armed.ranks)
+    part_rows = rows // parts
+
+    def route(n: int) -> tuple[bool, bool] | None:
+        if _ineligible_shape_reason(
+            num_devices,
+            n,
+            hidden,
+            dtype,
+            fp8_comm=armed.fp8_comm,
+            fp8_row_scale=armed.fp8_row_scale,
+        ):
+            return None
+        fp8 = armed.fp8_comm and n * hidden * dtype.itemsize >= fp8_min_bytes(
+            num_devices
+        )
+        stream = num_devices == 16 or uses_stream(n, hidden, dtype.itemsize)
+        return fp8, stream
+
+    whole = route(rows)
+    return whole is not None and rows % parts == 0 and route(part_rows) == whole
 
 
 def moe_combine_reduce_scatter(group: Any, x: torch.Tensor) -> torch.Tensor:

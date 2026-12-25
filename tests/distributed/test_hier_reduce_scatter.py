@@ -559,3 +559,51 @@ def test_pipelined_moe_routes_single_chunk_through_dispatcher(monkeypatch, num_c
         assert calls == [group] and group.calls == 0
     else:
         assert not calls and group.calls == num_chunks
+
+
+@pytest.mark.parametrize(
+    ("rows", "hidden", "parts", "expected"),
+    [
+        # GLM-5.2 mixed: 201 MB, and each half 100 MB, on the FP8 wire.
+        (16384, 6144, 2, True),
+        # 24 MiB whole on the FP8 wire, each 12 MiB half below the cutoff.
+        (2048, 6144, 2, False),
+        # Both below the cutoff: the bf16 wire either way.
+        (512, 6144, 2, True),
+        # Halves of 64 rows are not a multiple of 128 rows on 16 devices.
+        (128, 6144, 2, False),
+    ],
+)
+def test_splits_moe_combine_keeps_the_whole_calls_wire(
+    monkeypatch, rows, hidden, parts, expected
+):
+    from vllm_torchtpu.kernels.collectives.hierrs_tc import dispatch
+
+    # The cases are sized for a 16 MiB cutoff.
+    monkeypatch.setattr(dispatch, "FP8_MIN_BYTES_16", dispatch.FP8_MIN_BYTES)
+    ranks = tuple(range(16))
+    monkeypatch.setattr(
+        hrs,
+        "_ARMED",
+        hrs._Armed(op=_Op(), ranks=ranks, fp8_comm=True, fp8_row_scale=True),
+    )
+    got = hrs.splits_moe_combine(_Group(ranks), rows, parts, hidden, torch.bfloat16)
+    assert got is expected
+
+
+def test_splits_moe_combine_at_the_16_device_fp8_cutoff(monkeypatch):
+    ranks = tuple(range(16))
+    monkeypatch.setattr(
+        hrs,
+        "_ARMED",
+        hrs._Armed(op=_Op(), ranks=ranks, fp8_comm=True, fp8_row_scale=True),
+    )
+    # 3 MiB whole on the FP8 wire, each 1.5 MiB half below the 2 MiB cutoff.
+    assert not hrs.splits_moe_combine(_Group(ranks), 256, 2, 6144, torch.bfloat16)
+    # Halves of 6 MiB stay on the FP8 wire with the 12 MiB whole.
+    assert hrs.splits_moe_combine(_Group(ranks), 1024, 2, 6144, torch.bfloat16)
+
+
+def test_splits_moe_combine_needs_the_armed_group(monkeypatch):
+    monkeypatch.setattr(hrs, "_ARMED", None)
+    assert not hrs.splits_moe_combine(_Group(), 16384, 2, 6144, torch.bfloat16)

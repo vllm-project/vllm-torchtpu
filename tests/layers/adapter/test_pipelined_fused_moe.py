@@ -26,6 +26,7 @@ from vllm_torchtpu.distributed import tpu_communicator
 from vllm_torchtpu.layers.adapter.fused_moe import fused_moe_gmm
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     calculate_moe_chunks,
+    combine_parts,
     enable_pipelined_collective_and_compute,
     pipelined_fused_moe_gmm,
 )
@@ -635,9 +636,10 @@ class TestMoEForwardPrecisionBranches:
         sig_fused = inspect.signature(fused_moe_gmm)
         sig_pipelined = inspect.signature(pipelined_fused_moe_gmm)
 
-        pipelined_only = {"is_sequence_parallel"}
-        # The pipeline passes these for the rows it gathers itself.
-        fused_only = {"lhs_scale", "act_dtype"}
+        pipelined_only = {"is_sequence_parallel", "max_combine_parts"}
+        # The pipeline passes these for the rows it gathers itself, and the
+        # combine parts for the reduce-scatters it runs.
+        fused_only = {"lhs_scale", "act_dtype", "combine_parts", "combine_groups"}
         pipelined_shared = [
             k for k in sig_pipelined.parameters if k not in pipelined_only
         ]
@@ -1208,6 +1210,119 @@ def test_pipelined_moe_single_chunk_dp_greater_than_one():
     rs_calls = [c for c in dp_group.call_log if c[0] == "reduce_scatter"]
     assert len(ag_calls) == 2
     assert len(rs_calls) == 1
+
+
+def _combine_parts_patches(serves=True, parts=2, min_tokens=256):
+    pfm = "vllm_torchtpu.layers.adapter.pipelined_fused_moe"
+    return (
+        patch.object(envs, "TPU_MOE_COMBINE_PARTS", parts),
+        patch.object(envs, "TPU_MOE_COMBINE_PART_MIN_TOKENS", min_tokens),
+        patch.object(envs, "USE_MOE_SPARSE_CORE", True),
+        patch(f"{pfm}.splits_moe_combine", return_value=serves),
+        patch(f"{pfm}._onehot_permute_threshold", return_value=0),
+    )
+
+
+@pytest.mark.parametrize(
+    ("seq_len", "serves", "parts", "expected"),
+    [
+        (1024, True, 2, 2),
+        (1024, True, 4, 4),
+        (512, True, 2, 2),
+        (256, True, 2, 1),  # 128 tokens per part: under the minimum
+        (64, True, 2, 1),
+        (1024, False, 2, 1),  # a part's reduce-scatter would not run on hierrs_tc
+        (1024, True, 1, 1),
+        (1024, True, 0, 1),
+        (1024, True, 8, 4),  # capped by what the caller prebuilt
+    ],
+)
+def test_combine_parts_splits_only_large_calls_hierrs_serves(
+    seq_len, serves, parts, expected
+):
+    group = _MockCollectiveGroup(world_size=16, rank=0)
+    p = _combine_parts_patches(serves=serves, parts=parts)
+    with p[0], p[1], p[2], p[3], p[4]:
+        got = combine_parts(
+            seq_len,
+            group,
+            topk=8,
+            hidden_size=6144,
+            act_dtype=torch.bfloat16,
+            max_parts=4,
+        )
+    assert got == expected
+
+
+@pytest.mark.parametrize("serves", [True, False])
+def test_pipelined_moe_reduce_scatters_each_combine_part(serves):
+    """With combine parts the kernel returns one output per part, each part is
+    reduce-scattered on its own, and the rank's slices are concatenated.
+    Without, the call is the prebuilt single-output op's (one group)."""
+    world, seq_len, hidden_dim, topk = 4, 1024, 64, 2
+    dp_group = _MockCollectiveGroup(world_size=world, rank=1)
+    hidden_states = torch.randn(seq_len, hidden_dim, dtype=torch.bfloat16)
+    topk_weights = torch.full((seq_len, topk), 0.5, dtype=torch.bfloat16)
+    topk_ids = torch.zeros(seq_len, topk, dtype=torch.int32)
+    w1 = torch.randn(4, hidden_dim, hidden_dim * 2, dtype=torch.bfloat16)
+    w2 = torch.randn(4, hidden_dim * 2, hidden_dim, dtype=torch.bfloat16)
+    seen = {}
+
+    def mock_kernel_fn(hidden_states, *args, combine_parts, combine_groups, **kwargs):
+        seen.update(parts=combine_parts, groups=combine_groups)
+        if combine_parts == 1:
+            return hidden_states * 2
+        # Rank r's gathered rows are distinguishable: (r + 1) x its input.
+        rows = hidden_states.reshape(world, seq_len, -1) * torch.arange(
+            1, world + 1, dtype=hidden_states.dtype
+        ).reshape(world, 1, 1)
+        blocks = rows.reshape(world, combine_parts, seq_len // combine_parts, -1)
+        return [
+            blocks[:, p].reshape(-1, hidden_states.shape[-1])
+            for p in range(combine_parts)
+        ]
+
+    p = _combine_parts_patches(serves=serves)
+    with (
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        p[4],
+        patch(
+            "vllm_torchtpu.distributed.tpu_communicator.get_dp_group",
+            return_value=dp_group,
+        ),
+        patch(
+            "vllm_torchtpu.layers.adapter.pipelined_fused_moe.fused_moe_gmm",
+            side_effect=mock_kernel_fn,
+        ),
+    ):
+        out = pipelined_fused_moe_gmm(
+            hidden_states=hidden_states,
+            w1=w1,
+            w2=w2,
+            w1_scale=None,
+            w2_scale=None,
+            w1_bias=None,
+            w2_bias=None,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            experts_start=torch.tensor(0, dtype=torch.int32),
+            topk=topk,
+            activation="silu",
+            max_combine_parts=2,
+        )
+
+    rs_calls = [c for c in dp_group.call_log if c[0] == "reduce_scatter"]
+    if serves:
+        assert seen == {"parts": 2, "groups": world}
+        assert [c[1] for c in rs_calls] == [(seq_len * world // 2, hidden_dim)] * 2
+    else:
+        assert seen == {"parts": 1, "groups": 1}
+        assert [c[1] for c in rs_calls] == [(seq_len * world, hidden_dim)]
+    # Rank 1 gets its own tokens, in order, from the two parts.
+    torch.testing.assert_close(out, hidden_states * 2)
 
 
 def test_pipelined_moe_dp_size_one_no_collectives():

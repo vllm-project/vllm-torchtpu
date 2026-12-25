@@ -33,7 +33,10 @@ from vllm_torchtpu.distributed.collectives import (
     all_gather_packed,
     quantized_all_gather,
 )
-from vllm_torchtpu.distributed.hier_reduce_scatter import moe_combine_reduce_scatter
+from vllm_torchtpu.distributed.hier_reduce_scatter import (
+    moe_combine_reduce_scatter,
+    splits_moe_combine,
+)
 from vllm_torchtpu.distributed.pcp import get_pcp_group
 from vllm_torchtpu.distributed.tpu_communicator import moe_collective_group
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
@@ -44,8 +47,10 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import gathers_extra
 from vllm_torchtpu.layers.adapter.fused_moe import (
     fused_moe_gmm,
+    prebuild_fused_moe_kernel,
     quantize_rows_for_moe,
 )
+from vllm_torchtpu.layers.core.fused_moe_gmm import resolve_onehot_permute_threshold
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -184,6 +189,72 @@ def calculate_moe_chunks(
     return num_chunks, chunk_size_local
 
 
+@torch.compiler.assume_constant_result
+def _onehot_permute_threshold() -> int:
+    return resolve_onehot_permute_threshold()
+
+
+def combine_parts(
+    seq_len: int,
+    collective_group,
+    *,
+    topk: int,
+    hidden_size: int,
+    act_dtype: torch.dtype,
+    max_parts: int,
+) -> int:
+    """How many parts of every rank's ``seq_len`` tokens the EP combine and its
+    reduce-scatter run in (``TPU_MOE_COMBINE_PARTS``), 1 for one call each.
+
+    The SparseCore combine of one part then runs while the TensorCore
+    reduce-scatter of the part before it does. Parts need the SparseCore
+    combine and the hierrs_tc reduce-scatter (a TensorCore kernel, so a
+    SparseCore op can overlap it) for each part, reducing each row as the
+    whole call would. ``max_parts`` is what the caller prebuilt ops for.
+    """
+    parts = min(envs.TPU_MOE_COMBINE_PARTS, max_parts)
+    if parts <= 1 or collective_group is None or not envs.USE_MOE_SPARSE_CORE:
+        return 1
+    ranks = int(collective_group.world_size)
+    if (
+        ranks <= 1
+        or seq_len % parts
+        or seq_len // parts < max(envs.TPU_MOE_COMBINE_PART_MIN_TOKENS, 1)
+        or seq_len * ranks * topk <= _onehot_permute_threshold()
+        # Experts take the dense path there, whose output is not split.
+        or seq_len * ranks <= envs.TPU_MOE_DENSE_EXPERT_THRESHOLD
+        or not splits_moe_combine(
+            collective_group, seq_len * ranks, parts, hidden_size, act_dtype
+        )
+    ):
+        return 1
+    return parts
+
+
+def prebuild_combine_parts_kernels(
+    *, is_sequence_parallel: bool = False, **op_kwargs
+) -> None:
+    """Prebuilds the fused MoE ops ``pipelined_fused_moe_gmm`` calls with
+    combine parts (``combine_parts``), beside ``prebuild_fused_moe_kernel``'s
+    own: one per collective group size, which these ops are built for."""
+    parts = envs.TPU_MOE_COMBINE_PARTS
+    if (
+        parts <= 1
+        or envs.TPU_MOE_EP_HIER_RS == "off"
+        or not envs.USE_MOE_SPARSE_CORE
+        or not op_kwargs.get("use_ep")
+    ):
+        return
+    collective_group, _ = _get_moe_collective_group(is_sequence_parallel)
+    if collective_group is None or int(collective_group.world_size) <= 1:
+        return
+    prebuild_fused_moe_kernel(
+        **op_kwargs,
+        combine_parts=parts,
+        combine_groups=int(collective_group.world_size),
+    )
+
+
 def _get_moe_collective_group(is_sequence_parallel: bool = False):
     """Select the collective group whose expert shards the kernel combines."""
     pcp_group = get_pcp_group()
@@ -279,6 +350,7 @@ def pipelined_fused_moe_gmm(
     row_info: torch.Tensor | None = None,
     return_rows: bool = False,
     is_sequence_parallel: bool = False,
+    max_combine_parts: int = 1,
 ) -> torch.Tensor:
     """Wrapper around fused_moe_gmm to pipeline DP/PCP/EP collectives and compute.
 
@@ -320,6 +392,9 @@ def pipelined_fused_moe_gmm(
             after this wrapper's reduce-scatter would already have run.
         is_sequence_parallel: Whether the enclosing MoE layer is token-sharded
             (sequence parallel), in which case collectives run over the EP group.
+        max_combine_parts: Most combine parts (``combine_parts``) a
+            single-chunk call may run in; a caller passing more than 1 must
+            have prebuilt those ops (``prebuild_combine_parts_kernels``).
 
     Returns:
         torch.Tensor: Reduced local output activations [S, H].
@@ -420,6 +495,16 @@ def pipelined_fused_moe_gmm(
             ag_topk_weights = topk_weights
             ag_topk_ids = topk_ids
 
+        parts = 1
+        if parallel_size > 1 and experts_start is not None:
+            parts = combine_parts(
+                seq_len,
+                collective_group,
+                topk=topk,
+                hidden_size=hidden_states.shape[-1],
+                act_dtype=act_dtype,
+                max_parts=max_combine_parts,
+            )
         out = fused_moe_gmm(
             hidden_states=ag_hidden_states,
             w1=w1,
@@ -440,10 +525,18 @@ def pipelined_fused_moe_gmm(
             row_info=ag_row_info,
             lhs_scale=ag_scales,
             act_dtype=act_dtype,
+            combine_parts=parts,
+            combine_groups=parallel_size if parts > 1 else 1,
         )
 
         if parallel_size > 1:
             assert collective_group is not None
+            if parts > 1:
+                # Each part holds a slice of every rank's tokens, in order.
+                return torch.cat(
+                    [moe_combine_reduce_scatter(collective_group, p) for p in out],
+                    dim=0,
+                )
             return moe_combine_reduce_scatter(collective_group, out)
         return out
 
