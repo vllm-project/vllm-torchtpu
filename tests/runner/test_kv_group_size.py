@@ -27,6 +27,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     SlidingWindowSpec,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_torchtpu import model_features
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
@@ -97,7 +98,7 @@ def _make_builder_vllm_config():
         cache_config=SimpleNamespace(
             mamba_page_size_padded=None,
             enable_prefix_caching=False,
-            get_resolved_kv_cache_layout=lambda: "NHD",
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
         ),
     )
 
