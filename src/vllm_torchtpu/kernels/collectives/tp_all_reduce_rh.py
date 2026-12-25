@@ -193,6 +193,9 @@ def _add_norm_epilogue(res_ref, w_ref, y_ref, n_out, r_out, m: int, rb: int,
 
 # Entry-barrier signal weights of `_call` / `_call_q`: each exceeds the sum of
 # the lighter ones, so a wait for one passes only once that partner signalled.
+# A partner's next-call signal cannot arrive early: every core's output needs
+# this core's owned chunk, sent only after all three waits (a kernel without
+# that full all-gather could not reuse these staged waits).
 _SIB_SIGNAL, _P2_SIGNAL, _P3_SIGNAL = 4, 2, 1
 
 

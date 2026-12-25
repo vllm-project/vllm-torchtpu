@@ -166,6 +166,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_MODE: str = "f32"
+    TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS: str = ""
     TPU_XLA_DEDUP_MIN_BUNDLES: str = ""
     TPU_XLA_BUCKET_OPTIONS: str = ""
     TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS: int = 2
@@ -1798,6 +1799,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # its scale rows. The draft all-reduce never takes an int8 mode.
     "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE": env_with_choices(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE", "f32", ["f32", "bf16", "i8", "i8rs", "i8q1"]
+    ),
+    # Row ranges in which an int8 TP all-reduce takes another int8 mode:
+    # "mode@lo-hi[;mode@lo-hi...]" (modes i8 / i8rs / i8q1), e.g.
+    # "i8q1@64-96" keeps TPU_TP_PALLAS_ALL_REDUCE_RH_MODE=i8 from 128 rows and
+    # gives 64/96 rows the 1hop int8 kernel (96 rows, not a multiple of 64,
+    # otherwise run mode bf16). Same precision class; the draft all-reduce
+    # (mode bf16) is unaffected. "" (default) = off.
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS": env_str(
+        "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS", ""
     ),
     # Column parts per chunk that kernel pipelines (same bits for any value).
     "TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS": env_int(

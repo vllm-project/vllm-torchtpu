@@ -131,11 +131,12 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
           rh_max_rows: int = 0, rh_pad_q: bool = False):
     def body(x, rank):
         rows, hidden = x.shape
+        mode = rh_rows_mode(rows, rh_mode)
         rh_min = rh_min_rows if rh_tab is not None else 0
         # Static per bucket: decided at trace time inside the op. Buckets the
         # int8 RH modes take above the byte cap (rh_max_rows) go before qar.
         if (qar_tab is not None and 0 < qar_min_rows <= rows
-                and not rh_extended(rows, hidden, n, rh_min, rh_max_rows, rh_mode)):
+                and not rh_extended(rows, hidden, n, rh_min, rh_max_rows, mode)):
             if rows not in _QAR_TRACED:
                 # JAX trace time (once per bucket), not the torch forward.
                 _QAR_TRACED.add(rows)
@@ -145,26 +146,26 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
         qdq = 0 < qdq_min_rows <= rows
         if qdq:
             x = _qdq(x)
-        padded = rh_pad_rows(rows, hidden, n, rh_min, rh_max_rows, rh_mode) if rh_pad_q else 0
+        padded = rh_pad_rows(rows, hidden, n, rh_min, rh_max_rows, mode) if rh_pad_q else 0
         if padded:
             if rows not in _RH_PAD_TRACED:
                 _RH_PAD_TRACED.add(rows)
                 logger.warning("tp_all_reduce: tp_all_reduce_rh %s on [%d, %d] padded to %d rows"
-                               " (TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q)", rh_mode, rows, hidden, padded)
+                               " (TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q)", mode, rows, hidden, padded)
             xp = jnp.pad(x, ((0, padded - rows), (0, 0)))
-            out = rh_ar.all_reduce(xp, rank, rh_tab, rh_mode, rh_parts)[:rows]
-        elif rh_applies(rows, hidden, n, rh_min, rh_max_rows, rh_mode):
+            out = rh_ar.all_reduce(xp, rank, rh_tab, mode, rh_parts)[:rows]
+        elif rh_applies(rows, hidden, n, rh_min, rh_max_rows, mode):
             if (rows not in _RH_EXT_TRACED
                     and (rows * hidden * 2 > kernel.MAX_VIEW_BYTES
                          or (qar_tab is not None and 0 < qar_min_rows <= rows))
-                    and rh_extended(rows, hidden, n, rh_min, rh_max_rows, rh_mode)):
+                    and rh_extended(rows, hidden, n, rh_min, rh_max_rows, mode)):
                 _RH_EXT_TRACED.add(rows)
                 logger.warning("tp_all_reduce: tp_all_reduce_rh %s lowered for [%d, %d]"
                                " (qar or byte-cap range, TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS)",
-                               rh_mode, rows, hidden)
+                               mode, rows, hidden)
             # Its own range (up to the kernel's VMEM cap), independent of the
             # flat kernel's byte cap.
-            out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts)
+            out = rh_ar.all_reduce(x, rank, rh_tab, mode, rh_parts)
         elif 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
             if (hier_tab is not None and rows >= hier_min_rows
                     and hier_applies_ar(rows, hidden, n, hier_rows, direct_rows)):
@@ -181,6 +182,31 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
         return _qdq(out) if qdq else out
 
     return body
+
+
+def _parse_mode_rows(spec: str) -> tuple[tuple[str, int, int], ...]:
+    out = []
+    for item in filter(None, (t.strip() for t in spec.split(";"))):
+        mode, _, span = item.partition("@")
+        lo, _, hi = span.partition("-")
+        if (mode not in rh_ar.Q_MODES or not lo.isdigit() or not hi.isdigit()
+                or int(lo) > int(hi)):
+            raise ValueError(f"TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS: bad item {item!r}"
+                             f" (want <{'|'.join(rh_ar.Q_MODES)}>@<lo>-<hi>)")
+        out.append((mode, int(lo), int(hi)))
+    return tuple(out)
+
+
+def rh_rows_mode(rows: int, rh_mode: str) -> str:
+    """The RH mode an all-reduce of `rows` rows takes: an int8 op's
+    TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS range holding rows names another
+    int8 mode; else (and for non-int8 ops, such as the draft's) rh_mode."""
+    if rh_mode not in rh_ar.Q_MODES:
+        return rh_mode
+    for mode, lo, hi in _parse_mode_rows(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS):
+        if lo <= rows <= hi:
+            return mode
+    return rh_mode
 
 
 def rh_applies(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: int = 0,
@@ -830,6 +856,28 @@ def collective_flags(libtpu_args: str) -> dict[str, str]:
     return found
 
 
+def _rh_mode_rows_selftest(op, rank, n: int, hidden: int, device):
+    """Self-test the first row count each TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS
+    range sends to its mode, routed as `_body` routes it (with an int8
+    RH_MODE this also parses the spec at arm time)."""
+    rh_min = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0)
+    rh_max = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0)
+    for mode, lo, hi in _parse_mode_rows(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS):
+        rows = next((r for r in range(-(-lo // 8) * 8, hi + 1, 8)
+                     if rh_applies(r, hidden, n, rh_min, rh_max, mode)
+                     and rh_ar.q_supported(r, mode)), None)
+        if rows is None:
+            logger.warning("tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS %s@%d-%d"
+                           " unused: no RH row count there takes mode %s", mode, lo, hi, mode)
+            continue
+        seen = _gather(_qar_selftest(op, rank, n, hidden, device, rows))
+        if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= 0.03:
+            raise RuntimeError(f"tp_all_reduce_rh: {mode}@{lo}-{hi} self-test failed: {seen}")
+        logger.info("tp_all_reduce_rh: mode %s on %d..%d rows (TPU_TP_PALLAS_ALL_REDUCE_RH_"
+                    "MODE_ROWS); self-test at %d rows passed: rel %s", mode, lo, hi, rows,
+                    [round(r["rel"], 5) for r in seen])
+
+
 def arm(hidden: int, device: torch.device) -> bool:
     """Route the TP group's small bf16 all-reduces through the kernel; returns
     whether it armed. Collective over the TP group."""
@@ -907,11 +955,19 @@ def arm(hidden: int, device: torch.device) -> bool:
             logger.info(
                 "tp_all_reduce: recursive-halving kernel (mode %s, %d parts) on Pallas"
                 " all-reduces of >= %d rows (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, up to"
-                " %d B); self-test at %d rows passed: rel %s",
+                " %d B); self-test at %d rows (mode %s there) passed: rel %s",
                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE, envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS,
                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, kernel.MAX_VIEW_BYTES, rh_rows,
+                rh_rows_mode(rh_rows, envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE),
                 [round(r["rel"], 5) for r in seen],
             )
+            if quantized:
+                _rh_mode_rows_selftest(op, rank, n, hidden, device)
+            elif envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS:
+                logger.warning("tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS=%r unused:"
+                               " RH_MODE %s is not an int8 mode",
+                               envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS,
+                               envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE)
             ext = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS
             if envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE == "bf16":
                 ext = min(ext, RH_EXT_BF16_MAX_ROWS) // 8 * 8
@@ -1267,9 +1323,9 @@ def flat_sums(op_args: tuple, rows: int, hidden: int) -> bool:
     mesh, max_bytes, direct_rows, qdq_min_rows, qar_min_rows, hier_tab, rh_tab = (
         op_args[:7]
     )
-    rh_mode = (op_args[7] if len(op_args) > 7 else None) or (
+    rh_mode = rh_rows_mode(rows, (op_args[7] if len(op_args) > 7 else None) or (
         envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
-    )
+    ))
     n = int(mesh.size)
     rh_min = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0) if rh_tab is not None else 0
     rh_max = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0)
