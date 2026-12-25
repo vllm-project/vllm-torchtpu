@@ -456,6 +456,7 @@ def test_should_enable_blhnc_and_multi_shape_raiden_offload_when_arch_is_dsv41(
     captured: list[Any] = []
     fake_connector = SimpleNamespace(
         _vllm_config=vcfg,
+        _staging_blocks=0,
         connector_worker=SimpleNamespace(
             kv_cache_config=SimpleNamespace(
                 num_blocks=small_cfg.num_blocks,
