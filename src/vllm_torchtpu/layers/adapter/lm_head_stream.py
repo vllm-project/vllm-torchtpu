@@ -21,7 +21,10 @@ per compiled bucket, so each bucket takes one path).
 
 `arm_all_to_all` (TPU_LM_HEAD_STREAM_A2A) adds the kernel with the split
 verify head's row-block all-to-all fused in (`verify_rows_all_to_all`), and
-its all-gather form for the gathered logits (`selected_logits_all_gather`)."""
+its all-gather form for the gathered logits (`selected_logits_all_gather`).
+An e4m3 head (`Fp8LMHeadMethod`, TPU_LM_HEAD_TARGET_FP8) gets the same fused
+ops on its e4m3 weight (`StreamFp8LMHeadMethod`); its unfused calls keep the
+e4m3 head kernel."""
 
 import dataclasses
 import faulthandler
@@ -39,6 +42,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 
 from vllm_torchtpu.kernels import lm_head_stream as kernel
+from vllm_torchtpu.layers.adapter.quantization.fp8_lm_head import Fp8LMHeadMethod
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -55,33 +59,44 @@ _LOGITS_OP.register_fake(
 )
 
 
-def _make_a2a_op(mesh, gather: bool):
+def _make_a2a_op(mesh, gather: bool, fp8: bool = False):
     """`kernel.lm_head_logits_all_to_all` (``gather``: its all-gather form)
     as a torch op over ``mesh`` (the rows, the weight shard and the mesh index
-    sharded over it)."""
+    sharded over it). ``fp8``: the e4m3 form, whose padded scale row follows
+    the weight (`StreamFp8LMHeadMethod.a2a_weights`)."""
     axis = mesh.axis_names[0]
     n = int(mesh.size)
-    specs = (P(axis),) * 3
+    specs = (P(axis),) * (4 if fp8 else 3)
+
+    def body(x, w, *rest):
+        scale, rank = rest if fp8 else (None, *rest)
+        return kernel.lm_head_logits_all_to_all(
+            x, w, rank.reshape(1), n, gather=gather, scale=scale
+        )
+
     sharded = jax.shard_map(
-        lambda x, w, rank: kernel.lm_head_logits_all_to_all(
-            x, w, rank.reshape(1), n, gather=gather
-        ),
-        mesh=mesh,
-        in_specs=specs,
-        out_specs=P(axis),
-        check_vma=False,
+        body, mesh=mesh, in_specs=specs, out_specs=P(axis), check_vma=False
     )
 
-    # torch_tpu reads the operand types from these annotations.
-    def fn(x: jax.Array, w: jax.Array, rank: jax.Array) -> jax.Array:
-        args = (x, w, rank)
+    def call(*args):
         return sharded(
             *(jax.device_put(a, NamedSharding(mesh, p)) for a, p in zip(args, specs))
         )
 
+    # torch_tpu reads the operand types from these annotations.
+    if fp8:
+
+        def fn(x: jax.Array, w: jax.Array, s: jax.Array, rank: jax.Array) -> jax.Array:
+            return call(x, w, s, rank)
+
+    else:
+
+        def fn(x: jax.Array, w: jax.Array, rank: jax.Array) -> jax.Array:
+            return call(x, w, rank)
+
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
-        f"pallas::lm_head_stream_{'ag' if gather else 'a2a'}",
+        f"pallas::{'fp8_' if fp8 else ''}lm_head_stream_{'ag' if gather else 'a2a'}",
         fn,
         mesh=mesh,
         input_partition_specs=specs,
@@ -89,7 +104,7 @@ def _make_a2a_op(mesh, gather: bool):
     )
     blocks = 1 if gather else n
     op.register_fake(
-        lambda x, w, rank: x.new_empty(
+        lambda x, w, *rest: x.new_empty(
             (n, x.shape[0] // blocks, kernel.padded_vocab(w.shape[0]))
         )
     )
@@ -124,7 +139,7 @@ def selected_logits_all_gather(
         or not method.fuses(a2a.n * x.shape[0], x.shape[0], x, head.weight)
     ):
         return None
-    return a2a.gather_op(x.contiguous(), head.weight, a2a.rank)
+    return a2a.gather_op(x.contiguous(), *method.a2a_weights(head), a2a.rank)
 
 
 def _language_model(model: torch.nn.Module) -> torch.nn.Module:
@@ -155,6 +170,10 @@ class StreamLMHeadMethod(UnquantizedEmbeddingMethod):
             rows_out, rows, weight.shape[1], weight.shape[0], self.vmem_budget
         )
 
+    def a2a_weights(self, layer: torch.nn.Module) -> tuple[torch.Tensor, ...]:
+        """The weight operands of the fused ops."""
+        return (layer.weight,)
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -169,29 +188,81 @@ class StreamLMHeadMethod(UnquantizedEmbeddingMethod):
         return out if bias is None else out + bias
 
 
-def arm(model: torch.nn.Module) -> bool:
-    """Put the target's LM head (a draft that shares the module with it
-    included) on the streaming method. Returns whether it was armed."""
-    lm = _language_model(model)
-    if not getattr(lm, "stream_lm_head", False):
-        return False
-    head = getattr(lm, "lm_head", None)
+class StreamFp8LMHeadMethod(Fp8LMHeadMethod):
+    """`Fp8LMHeadMethod` with the fused ops on its e4m3 weight
+    (`arm_all_to_all`); its applies are the e4m3 head kernel's."""
+
+    def __init__(self):
+        super().__init__()
+        self.a2a: _AllToAll | None = None
+        self.vmem_budget = kernel.vmem_budget()
+
+    def streams(self, rows: int, x: torch.Tensor, weight: torch.Tensor) -> bool:
+        """Whether a call's reference (the unfused apply) is the e4m3 head
+        kernel: every bf16 call. Nothing streams outside the fused ops."""
+        return x.dtype == torch.bfloat16
+
+    def fuses(
+        self, rows_out: int, rows: int, x: torch.Tensor, weight: torch.Tensor
+    ) -> bool:
+        return (
+            x.dtype == torch.bfloat16
+            and weight.dtype == torch.float8_e4m3fn
+            and kernel.fits_all_to_all(
+                rows_out, rows, weight.shape[1], weight.shape[0], self.vmem_budget, 1
+            )
+        )
+
+    def a2a_weights(self, layer: torch.nn.Module) -> tuple[torch.Tensor, ...]:
+        return layer.weight, layer.weight_scale_padded
+
+
+def _stream_refusal(head: torch.nn.Module | None) -> str | None:
     method = getattr(head, "quant_method", None)
     if type(method) is not UnquantizedEmbeddingMethod:
-        logger.info(
-            "TPU_LM_HEAD_STREAM: not armed, the LM head uses %s",
-            type(method).__name__,
-        )
-        return False
-    budget = kernel.vmem_budget()
+        return f"the LM head uses {type(method).__name__}"
+    return None
+
+
+def _put_on_stream(head: torch.nn.Module, budget: int, which: str) -> None:
     head.quant_method = StreamLMHeadMethod(budget)
     logger.info(
-        "TPU_LM_HEAD_STREAM=1: LM head shard %s streamed by the Pallas kernel "
-        "for calls of at most %d rows (VMEM budget %d MiB)",
+        "TPU_LM_HEAD_STREAM=1: %s LM head shard %s streamed by the Pallas "
+        "kernel for calls of at most %d rows (VMEM budget %d MiB)",
+        which,
         tuple(head.weight.shape),
         kernel.MAX_ROWS,
         budget >> 20,
     )
+
+
+def arm(model: torch.nn.Module, draft: torch.nn.Module | None = None) -> bool:
+    """Put the target's LM head (a draft that shares the module with it
+    included) on the streaming method, and a draft's own LM head module (one
+    the target does not share, e.g. once TPU_LM_HEAD_TARGET_FP8 gave the
+    target an e4m3 copy) when the draft opts in too. Returns whether any head
+    was armed."""
+    lm = _language_model(model)
+    if not getattr(lm, "stream_lm_head", False):
+        return False
+    budget = kernel.vmem_budget()
+    head = getattr(lm, "lm_head", None)
+    why = _stream_refusal(head)
+    if why is None:
+        _put_on_stream(head, budget, "target")
+    else:
+        logger.info("TPU_LM_HEAD_STREAM: target not armed, %s", why)
+    draft_head = getattr(draft, "lm_head", None)
+    if draft_head is None or draft_head is head:
+        return why is None
+    if not getattr(draft, "stream_lm_head", False):
+        logger.info("TPU_LM_HEAD_STREAM: the draft's own LM head is not opted in")
+        return why is None
+    draft_why = _stream_refusal(draft_head)
+    if draft_why is not None:
+        logger.info("TPU_LM_HEAD_STREAM: draft not armed, %s", draft_why)
+        return why is None
+    _put_on_stream(draft_head, budget, "draft's own")
     return True
 
 
@@ -215,15 +286,17 @@ def verify_rows_all_to_all(
         or not method.fuses(rows, rows, x, head.weight)
     ):
         return None
-    return a2a.op(x.contiguous(), head.weight, a2a.rank)
+    return a2a.op(x.contiguous(), *method.a2a_weights(head), a2a.rank)
 
 
 def _a2a_refusal(model: torch.nn.Module, armed) -> str | None:
     lm = _language_model(model)
     head = getattr(lm, "lm_head", None)
     proc = getattr(lm, "logits_processor", None)
-    if not isinstance(getattr(head, "quant_method", None), StreamLMHeadMethod):
-        return "the LM head is not streamed (TPU_LM_HEAD_STREAM)"
+    if not isinstance(
+        getattr(head, "quant_method", None), (StreamLMHeadMethod, Fp8LMHeadMethod)
+    ):
+        return "the LM head is neither streamed (TPU_LM_HEAD_STREAM) nor e4m3"
     if armed is None:
         return "the Pallas TP all-reduce is not armed for the TP group"
     if not armed.rank_ordered:
@@ -236,16 +309,20 @@ def _a2a_refusal(model: torch.nn.Module, armed) -> str | None:
         return "the logits processor transforms the head's output"
     if getattr(proc, "logits_as_input", False):
         return "the logits processor takes logits as input"
-    # LogitsProcessor._apply_head calls quant_method.apply only when
-    # head_dtype is unset or equals the activation (= weight) dtype.
-    if getattr(proc, "head_dtype", None) not in (None, head.weight.dtype):
+    # The unfused head this replaces: LogitsProcessor._apply_head calls
+    # quant_method.apply only when head_dtype is unset or equals the
+    # activation dtype, which is bf16 on every call the fused ops take (an
+    # e4m3 head's weight dtype is not the activation dtype).
+    if getattr(proc, "head_dtype", None) not in (None, torch.bfloat16):
         return f"the logits processor sets head_dtype {proc.head_dtype}"
     return None
 
 
 # Rows a rank sends per peer in the self-test: the served split verify head's
-# blocks (target + bonus rows per rank at buckets 32 / 48 / 64 / 96).
-_A2A_SELFTEST_BLOCKS = (5, 7, 9, 14)
+# blocks (target + bonus rows per rank at buckets 32 / 48 / 64 / 96 under DCP
+# 2, at 96 / 128 / 192 / 256 under DCP 4). A case whose reference call does
+# not stream is skipped (the bf16 head's past 16).
+_A2A_SELFTEST_BLOCKS = (5, 7, 9, 14, 18, 28, 36)
 # Rows the all-gather form's self-test runs (the unsplit verify head at the
 # 16-token bucket; a bonus-row count).
 _AG_SELFTEST_ROWS = (16, 8)
@@ -308,6 +385,21 @@ def _a2a_selftest(model, head, tp, device) -> tuple[bool, dict[bool, int]]:
     return ok, checked
 
 
+def _fuse_e4m3(head: torch.nn.Module) -> None:
+    """Put an `Fp8LMHeadMethod` head on `StreamFp8LMHeadMethod` with the
+    padded scale row its fused ops read."""
+    head.quant_method = StreamFp8LMHeadMethod()
+    scale = head.weight_scale
+    # A copy taken here: the served head's scale is fixed after loading.
+    head.register_buffer(
+        "weight_scale_padded",
+        torch.nn.functional.pad(
+            scale, (0, kernel.padded_vocab(scale.shape[1]) - scale.shape[1])
+        ),
+        persistent=False,
+    )
+
+
 def arm_all_to_all(model: torch.nn.Module, device: torch.device) -> bool:
     """TPU_LM_HEAD_STREAM_A2A: give the streamed LM head the fused head +
     all-to-all and head + all-gather ops over the Pallas all-reduce's mesh
@@ -330,10 +422,13 @@ def arm_all_to_all(model: torch.nn.Module, device: torch.device) -> bool:
         logger.info("TPU_LM_HEAD_STREAM_A2A: not armed: %s", refusals)
         return False
     head = _language_model(model).lm_head
+    fp8 = isinstance(head.quant_method, Fp8LMHeadMethod)
+    if fp8:
+        _fuse_e4m3(head)
     method = head.quant_method
     method.a2a = _AllToAll(
-        _make_a2a_op(armed.mesh, gather=False),
-        _make_a2a_op(armed.mesh, gather=True),
+        _make_a2a_op(armed.mesh, gather=False, fp8=fp8),
+        _make_a2a_op(armed.mesh, gather=True, fp8=fp8),
         armed.rank,
         int(armed.mesh.size),
     )
@@ -360,9 +455,10 @@ def arm_all_to_all(model: torch.nn.Module, device: torch.device) -> bool:
         gather_op=method.a2a.gather_op if tested[True] else None,
     )
     logger.info(
-        "TPU_LM_HEAD_STREAM_A2A=1: inside the streamed LM head over %d ranks: "
-        "the split verify head's all-to-all %s, the selected logits' "
+        "TPU_LM_HEAD_STREAM_A2A=1: inside the streamed %s LM head over %d "
+        "ranks: the split verify head's all-to-all %s, the selected logits' "
         "all-gather %s",
+        "e4m3" if fp8 else "bf16",
         int(armed.mesh.size),
         "armed" if tested[False] else "not armed (untested)",
         "armed" if tested[True] else "not armed (untested)",

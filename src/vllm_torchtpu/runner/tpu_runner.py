@@ -8008,7 +8008,7 @@ class TPUModelRunner(GPUModelRunner):
         if envs.TPU_LM_HEAD_STREAM and self._pp_is_last:
             from vllm_torchtpu.layers.adapter import lm_head_stream
 
-            lm_head_stream.arm(self.model)
+            lm_head_stream.arm(self.model, getattr(self.drafter, "draft_model", None))
 
         # After the drafter, so its MTP layer is armed too.
         if envs.FUSED_MOE_DECODE_KERNEL:

@@ -22,7 +22,9 @@ accumulation, rounded to the output dtype once) and its output columns leave
 by DMA while the next chunks stream in.
 
 `lm_head_logits_all_to_all` is the same pass with an all-to-all of its row
-blocks fused in: each chunk's row block ``d`` goes to mesh index ``d``.
+blocks fused in: each chunk's row block ``d`` goes to mesh index ``d``. Given
+a per-row ``scale`` it streams an e4m3 weight instead (half the bytes): each
+chunk's product is scaled as `kernels.fp8_lm_head` scales it.
 """
 
 import jax
@@ -41,6 +43,12 @@ SLOTS = 4
 # The most rows a call streams (measured on tpu7x up to 256 rows, where the
 # chunk dot still hides under its weight DMA).
 MAX_ROWS = 256
+# The e4m3 weight's: the fused all-to-all runs as long as its exchange at
+# 112-288 rows on tpu7x (the 8 x 36-row verify head of a 256-token bucket).
+MAX_ROWS_E4M3 = 288
+# The e4m3 all-gather form's: past it the e4m3 head kernel then XLA's
+# all-gather is faster (8 / 16 / 32 / 48 rows on tpu7x: -34 / -19 / 0 / +80 us).
+MAX_GATHER_ROWS_E4M3 = 16
 # Output chunks in flight (staging buffers).
 OUT_SLOTS = 2
 # VMEM left to the compiler beside a call's buffers.
@@ -51,15 +59,18 @@ def _tail(vocab: int) -> int:
     return vocab % CHUNK_ROWS
 
 
-def vmem_bytes(rows: int, hidden: int, vocab: int) -> int:
-    """VMEM a call's buffers take (also the all-to-all form's)."""
+def vmem_bytes(rows: int, hidden: int, vocab: int, w_bytes: int = 2) -> int:
+    """VMEM a call's buffers take (also the all-to-all form's) for a weight
+    of ``w_bytes`` per element."""
     tail = _tail(vocab) or 16  # unused (16 rows) when there is no tail
     # The tail buffer: a whole zero-padded chunk when the tail is whole bf16
-    # sublane tiles (`lm_head_logits`, `lm_head_logits_all_to_all`).
-    tail_rows = CHUNK_ROWS if _tail(vocab) % 16 == 0 and _tail(vocab) else tail
+    # sublane tiles (`lm_head_logits`, `lm_head_logits_all_to_all`), and
+    # always for an e4m3 weight (`lm_head_logits_all_to_all` with a scale).
+    whole = _tail(vocab) % 16 == 0 or w_bytes == 1
+    tail_rows = CHUNK_ROWS if whole and _tail(vocab) else tail
     return (
         rows * hidden * 2  # activation rows (bf16)
-        + (SLOTS * CHUNK_ROWS + tail_rows) * hidden * 2  # weight ring + tail chunk
+        + (SLOTS * CHUNK_ROWS + tail_rows) * hidden * w_bytes  # weight ring + tail
         + (OUT_SLOTS * CHUNK_ROWS + tail) * rows * 2  # output staging
         + rows * CHUNK_ROWS * 4  # f32 product
     )
@@ -70,12 +81,12 @@ def vmem_budget() -> int:
     return pltpu.get_tpu_info().vmem_capacity_bytes - VMEM_HEADROOM
 
 
-def fits(rows: int, hidden: int, vocab: int, budget: int) -> bool:
+def fits(rows: int, hidden: int, vocab: int, budget: int, w_bytes: int = 2) -> bool:
     """Whether a ``rows``-row call's buffers fit ``budget`` bytes of VMEM."""
     return (
-        0 < rows <= MAX_ROWS
+        0 < rows <= (MAX_ROWS if w_bytes == 2 else MAX_ROWS_E4M3)
         and vocab >= CHUNK_ROWS
-        and vmem_bytes(rows, hidden, vocab) <= budget
+        and vmem_bytes(rows, hidden, vocab, w_bytes) <= budget
     )
 
 
@@ -85,16 +96,20 @@ def _dot(x, w):
     )
 
 
-def _stream(x_ref, w_hbm, buf, tbuf, sem, tsem, vocab, emit, pad_tail=False):
+def _stream(
+    x_ref, w_hbm, buf, tbuf, sem, tsem, vocab, emit, pad_tail=False, zero_tail=True
+):
     """Walk the weight in `CHUNK_ROWS`-row chunks (the last one the tail),
     calling ``emit(c, cols, logits)`` per chunk: ``c`` its index (traced for
     full chunks, the Python int ``full`` for the tail), ``cols`` its output
     column slice, ``logits`` the f32 product. ``pad_tail``: ``tbuf`` is a
     whole chunk whose rows past the tail are zeroed, so the tail's product
-    and column slice are a whole chunk wide (zero columns past the vocab)."""
+    and column slice are a whole chunk wide (zero columns past the vocab);
+    with ``zero_tail`` False those rows are left as they are and ``emit``
+    must mask the tail's columns past the vocab."""
     ch, ns = CHUNK_ROWS, SLOTS
     full, tail = vocab // ch, _tail(vocab)
-    if pad_tail and tail:
+    if pad_tail and zero_tail and tail:
         tbuf[pl.ds(tail, ch - tail), :] = jnp.zeros(
             (ch - tail, tbuf.shape[1]), tbuf.dtype
         )
@@ -220,21 +235,30 @@ def padded_vocab(vocab: int) -> int:
     return pl.cdiv(vocab, CHUNK_ROWS) * CHUNK_ROWS
 
 
-def a2a_vmem_bytes(rows_out: int, rows: int, hidden: int, vocab: int) -> int:
+def a2a_vmem_bytes(
+    rows_out: int, rows: int, hidden: int, vocab: int, w_bytes: int = 2
+) -> int:
     """VMEM of a `lm_head_logits_all_to_all` call delivering ``rows_out``
-    rows (from every rank) on each rank."""
-    return vmem_bytes(rows, hidden, vocab) + rows_out * padded_vocab(vocab) * 2
+    rows (from every rank) on each rank (an e4m3 weight's call: ``w_bytes``
+    1 and its padded scale row)."""
+    vp = padded_vocab(vocab)
+    scale = 0 if w_bytes == 2 else 8 * vp * 4  # [1, vp] f32, 8 sublanes
+    return vmem_bytes(rows, hidden, vocab, w_bytes) + rows_out * vp * 2 + scale
 
 
 def fits_all_to_all(
-    rows_out: int, rows: int, hidden: int, vocab: int, budget: int
+    rows_out: int, rows: int, hidden: int, vocab: int, budget: int, w_bytes: int = 2
 ) -> bool:
-    """Whether a fused call fits ``budget`` bytes of VMEM (its tail must be
-    a whole number of bf16 sublane tiles: it is zero-padded to a chunk)."""
+    """Whether a fused call fits ``budget`` bytes of VMEM (a bf16 tail must
+    be a whole number of sublane tiles: it is zero-padded to a chunk; an
+    e4m3 tail's columns are masked instead) and an e4m3 all-gather form
+    (``rows_out`` past ``rows``) is within `MAX_GATHER_ROWS_E4M3`."""
+    gather = rows_out > rows
     return (
-        fits(rows, hidden, vocab, budget)
-        and _tail(vocab) % 16 == 0
-        and a2a_vmem_bytes(rows_out, rows, hidden, vocab) <= budget
+        fits(rows, hidden, vocab, budget, w_bytes)
+        and (w_bytes == 2 or not gather or rows <= MAX_GATHER_ROWS_E4M3)
+        and (w_bytes == 1 or _tail(vocab) % 16 == 0)
+        and a2a_vmem_bytes(rows_out, rows, hidden, vocab, w_bytes) <= budget
     )
 
 
@@ -244,6 +268,7 @@ def lm_head_logits_all_to_all(
     rank: jax.Array,
     n: int,
     gather: bool = False,
+    scale: jax.Array | None = None,
     interpret=False,
 ) -> jax.Array:
     """`lm_head_logits` of ``x [n * rpr, hidden]`` on this rank's vocab shard
@@ -259,6 +284,10 @@ def lm_head_logits_all_to_all(
     same per-row dot, moved); the pad columns are 0. ``gather``: every rank
     receives all of ``x``'s rows instead (an all-gather, ``rpr`` = rows).
 
+    ``scale``: ``w`` is e4m3 and ``scale`` (f32 ``[1, padded_vocab(vocab)]``,
+    the per-row scale of `kernels.fp8_lm_head` zero-padded) multiplies each
+    chunk's f32 product before rounding, as that kernel does.
+
     Peers write into a VMEM receive buffer (the same scratch offset on every
     rank), which goes to the output in HBM once every chunk has arrived."""
     rows, hidden = x.shape
@@ -267,28 +296,21 @@ def lm_head_logits_all_to_all(
     rpr = rows // blocks
     if rpr * blocks != rows:
         raise ValueError(f"{rows} rows do not split over {n} ranks")
-    if _tail(vocab) % 16:
+    fp8 = scale is not None
+    if not fp8 and _tail(vocab) % 16:
         raise ValueError(f"a {vocab}-row shard's tail is not whole sublane tiles")
     ch = CHUNK_ROWS
     chunks = pl.cdiv(vocab, ch)
     vp = chunks * ch
+    if fp8 and scale.shape != (1, vp):
+        raise ValueError(f"scale {scale.shape} is not [1, {vp}]")
     mesh = pl.DeviceIdType.MESH
+    tail = _tail(vocab)
 
-    def kernel(
-        rank_ref,
-        x_ref,
-        w_hbm,
-        o_hbm,
-        buf,
-        tbuf,
-        stage,
-        recv,
-        sem,
-        tsem,
-        send_sem,
-        recv_sem,
-        out_sem,
-    ):
+    def kernel(rank_ref, x_ref, w_hbm, *refs):
+        # An e4m3 call's scale row follows the weight.
+        s_ref, refs = (refs[0], refs[1:]) if fp8 else (None, refs)
+        o_hbm, buf, tbuf, stage, recv, sem, tsem, send_sem, recv_sem, out_sem = refs
         me = rank_ref[0]
 
         def block(d):
@@ -342,7 +364,13 @@ def lm_head_logits_all_to_all(
                 pl.semaphore_signal(sem_, inc=1, device_id=(d,), device_id_type=mesh)
             pl.semaphore_wait(sem_, n)
 
-        def emit(c, _, logits):
+        def emit(c, chunk_cols, logits):
+            if fp8:
+                logits = logits * s_ref[:, chunk_cols]
+                if isinstance(c, int) and tail:
+                    # The tail chunk's weight rows past the vocab are stale.
+                    col = lax.broadcasted_iota(jnp.int32, logits.shape, 1)
+                    logits = jnp.where(col < tail, logits, 0.0)
             logits = logits.astype(stage.dtype)
             s = c % OUT_SLOTS if isinstance(c, int) else lax.rem(c, OUT_SLOTS)
             when(c == 0, barrier)
@@ -352,7 +380,18 @@ def lm_head_logits_all_to_all(
             for cp in sends(c):
                 cp.start()
 
-        _stream(x_ref, w_hbm, buf, tbuf, sem, tsem, vocab, emit, pad_tail=True)
+        _stream(
+            x_ref,
+            w_hbm,
+            buf,
+            tbuf,
+            sem,
+            tsem,
+            vocab,
+            emit,
+            pad_tail=True,
+            zero_tail=not fp8,
+        )
         for c in range(max(chunks - OUT_SLOTS, 0), chunks):
             wait_sends(c)
         # Each peer sends one [rpr, chunk] block per chunk (a staging block
@@ -370,12 +409,14 @@ def lm_head_logits_all_to_all(
         out.start()
         out.wait()
 
+    w_bytes = 1 if fp8 else 2
     return pl.pallas_call(
         kernel,
         in_specs=[
             pl.BlockSpec(memory_space=pltpu.SMEM),
             pl.BlockSpec(memory_space=pltpu.VMEM),
             pl.BlockSpec(memory_space=pl.ANY),
+            *([pl.BlockSpec(memory_space=pltpu.VMEM)] if fp8 else []),
         ],
         out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
         out_shape=jax.ShapeDtypeStruct((n, rpr, vp), x.dtype),
@@ -394,9 +435,10 @@ def lm_head_logits_all_to_all(
             # Its barrier spans every rank of the 1-D TP mesh, as the Pallas
             # TP all-reduce's does.
             collective_id=ar.COLLECTIVE_ID,
-            vmem_limit_bytes=a2a_vmem_bytes(n * rpr, rows, hidden, vocab)
+            vmem_limit_bytes=a2a_vmem_bytes(n * rpr, rows, hidden, vocab, w_bytes)
             + VMEM_HEADROOM,
         ),
-        name="lm_head_stream_ag" if gather else "lm_head_stream_a2a",
+        name=("fp8_" if fp8 else "")
+        + ("lm_head_stream_ag" if gather else "lm_head_stream_a2a"),
         interpret=interpret,
-    )(rank, x, w)
+    )(rank, x, w, *([scale] if fp8 else []))

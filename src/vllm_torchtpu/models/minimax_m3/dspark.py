@@ -525,6 +525,10 @@ class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
     # Under DCP the draft's sliding-window KV is sharded over the group like
     # the target's (`layers/adapter/cp_draft_attention`), not whole per rank.
     shards_draft_kv_over_dcp = True
+    # Its own LM head module (the target's bf16 one when the target reads an
+    # e4m3 copy, TPU_LM_HEAD_TARGET_FP8) streams as the target's does
+    # (layers/adapter/lm_head_stream.py).
+    stream_lm_head = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         nn.Module.__init__(self)
