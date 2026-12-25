@@ -107,7 +107,7 @@ def test_pipeline_probe(monkeypatch, fault):
 @pytest.mark.parametrize(
     ("mode", "dp", "prime", "warm", "length", "hit", "output"),
     [
-        ("prefill", 2, 49153, 1, 61440, 49152, 16),
+        ("prefill", 2, 49153, 1, 61440, 49152, 1),
         ("decode", 4, 89986, 64, 90000, 88064, 1024),
     ],
 )
@@ -161,8 +161,8 @@ def test_decode_wave_sends_eight_distinct_requests_per_rank(tmp_path, monkeypatc
 @pytest.mark.parametrize(
     ("chips", "mode", "dp", "clients", "hit", "output"),
     [
-        (8, "prefill", 4, 16, 49152, 16),
-        (8, "prefill", 4, 32, 49152, 16),
+        (8, "prefill", 4, 16, 49152, 1),
+        (8, "prefill", 4, 32, 49152, 1),
         (16, "decode", 16, 128, 88064, 1024),
         (16, "decode", 16, 128, 98304, 1024),
     ],
@@ -198,8 +198,9 @@ def test_long_context_trials(
         salt = payload["cache_salt"]
         prompt = payload["prompt"]
         count = payload["max_tokens"]
-        hot = count == output
+        hot = salt in primes
         if hot:
+            assert count == output
             assert len(primes) % clients == 0
             assert primes[salt] == (rank, prompt[0])
             extended.append(salt)
@@ -244,8 +245,10 @@ def test_long_context_trials(
         "--chips 16 --long-context decode --concurrency 32",
         "--chips 8 --long-context prefill --concurrency 24",
         "--long-context prefill --concurrency 32",
+        "--long-context prefill --output-len 0",
         "--long-context decode --trials 0",
         "--long-context prefill --timeout -1",
+        "--pipeline --output-len 16",
         "--pipeline --trials 3",
     ],
 )
@@ -292,4 +295,36 @@ def test_original_long_context_defaults(tmp_path, monkeypatch, mode, dp):
     smoke.main()
     data = json.loads(path.read_text())
     assert (data["chips"], data["trials"], data["per_rank"]) == (4, 1, 8)
+    assert data["output_tokens"] == (1 if mode == "prefill" else 1024)
     assert Counter(calls) == {rank: 16 for rank in range(dp)}
+
+
+def test_long_context_prefill_output_len_and_c8_override(tmp_path, monkeypatch):
+    path = tmp_path / "c8.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "smoke.py",
+            "--output",
+            str(path),
+            "--long-context",
+            "prefill",
+            "--concurrency",
+            "8",
+            "--output-len",
+            "16",
+        ],
+    )
+    hot_counts = []
+
+    def request(port, rank, prompt, salt, expected_hit, count):
+        if expected_hit:
+            hot_counts.append(count)
+        return [42] * count
+
+    monkeypatch.setattr(smoke, "_request", request)
+    smoke.main()
+    data = json.loads(path.read_text())
+    assert (data["concurrency"], data["output_tokens"]) == (8, 16)
+    assert hot_counts == [16] * 8

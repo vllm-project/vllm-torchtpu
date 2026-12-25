@@ -236,6 +236,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_gqa_dcp_limit",
         "register_mamba3_config",
         "install_device_ids_patch",
+        "register_glm_loop_control_plane",
     ]
     assert stages["pre_register"] == ["_patch_vllm_tpu_runner_validation"]
     assert stages["engine_core"] == [
@@ -256,6 +257,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_spin_until_readable",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_mm_host_copies",
+        "register_glm_loop_control_plane",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]

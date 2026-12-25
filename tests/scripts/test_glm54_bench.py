@@ -70,7 +70,7 @@ def test_phase_order_and_counts(mode, tmp_path, monkeypatch):
         assert warm[3] == hot[3]
         assert warm[4:] == (1 if prefill else 64, 0)
         assert hot[1] == (4 if prefill else 16)
-        assert hot[4] == (16 if prefill else 512 if hot[2] == "profile" else 1024)
+        assert hot[4] == (1 if prefill else 512 if hot[2] == "profile" else 1024)
         assert hot[5] == (49152 if prefill else 88064)
     report = json.loads(args.output.read_text())
     assert report["complete"]
@@ -80,6 +80,28 @@ def test_phase_order_and_counts(mode, tmp_path, monkeypatch):
         else {"decode-90k-c128": 4096}
     )
     assert "client_tok_s_chip" not in report["trials"][-1]["hot"]
+
+
+def test_prefill_output_len_override(tmp_path, monkeypatch):
+    seen_output_lens = []
+
+    async def wave(session, rows, dp, phase, trial, output_len, hit):
+        if phase != "prime":
+            seen_output_lens.append(output_len)
+        return dict(wall_s=1.0)
+
+    monkeypatch.setattr(bench, "wave", wave)
+    monkeypatch.setattr(bench, "counters", AsyncMock(return_value={}))
+    args = SimpleNamespace(
+        dataset=Path("synthetic"),
+        mode="prefill",
+        output=tmp_path / "override.json",
+        phase="replay",
+        output_len=16,
+        url="http://127.0.0.1:8000",
+    )
+    asyncio.run(bench.run(args))
+    assert seen_output_lens == [16, 16]
 
 
 def test_wait_for_all_engines():
