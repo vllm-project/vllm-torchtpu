@@ -350,8 +350,6 @@ def test_chip_and_tp_size_guards(monkeypatch: pytest.MonkeyPatch) -> None:
         ),
         ({"kv_cache_dtype": "auto"}, {}, None),
         ({"kv_cache_dtype": "fp8"}, {}, "kv_cache_dtype"),
-        ({"mamba_cache_mode": "none"}, {}, None),
-        ({"mamba_cache_mode": "align"}, {}, "mamba_cache_mode"),
         ({"enable_prefix_caching": "False"}, {}, None),
         ({"enable_prefix_caching": "true"}, {}, "enable_prefix_caching"),
     ],

@@ -203,10 +203,11 @@ def vllm_config():
     vllm_config.cache_config = MagicMock(spec=CacheConfig)
     vllm_config.cache_config.block_size = None
     vllm_config.cache_config.user_specified_block_size = False
-    vllm_config.cache_config.mamba_cache_mode = None
+    vllm_config.cache_config.enable_prefix_caching = False
     vllm_config.cache_config.mamba_page_size_padded = None
     vllm_config.cache_config.mamba_block_size = None
     vllm_config.cache_config.cache_dtype = "auto"
+    vllm_config.cache_config.use_replayssm = False
     vllm_config.kv_transfer_config = None
     vllm_config.parallel_config = MagicMock()
     vllm_config.parallel_config.tensor_parallel_size = 1
@@ -236,7 +237,7 @@ def _configure_hybrid(
     vllm_config.cache_config.block_size = block_size
     vllm_config.cache_config.user_specified_block_size = user_specified
     vllm_config.cache_config.mamba_block_size = block_size
-    vllm_config.cache_config.mamba_cache_mode = "align"
+    vllm_config.cache_config.enable_prefix_caching = True
     vllm_config.cache_config.cache_dtype = "fp8"
     vllm_config.kv_transfer_config = kv_transfer_config
     vllm_config.parallel_config.tensor_parallel_size = tp_size
@@ -301,7 +302,7 @@ def test_kimi_linear_padded_ssm_fit(vllm_config):
     vllm_config.model_config.get_head_size.return_value = 576
     vllm_config.cache_config.block_size = 16
     vllm_config.cache_config.mamba_block_size = 16
-    vllm_config.cache_config.mamba_cache_mode = "align"
+    vllm_config.cache_config.enable_prefix_caching = True
     vllm_config.parallel_config.tensor_parallel_size = 8
 
     _update(vllm_config, backend_cls=FakeKimiMLABackend, model_cls=FakeKimiLinearModel)
@@ -600,7 +601,7 @@ def test_spec_ckpt_blocks_keep_block_size_independent_of_num_spec(
         vllm_config.model_config.architecture = "Qwen3_5MoeForConditionalGeneration"
         vllm_config.cache_config.block_size = 2112
         vllm_config.cache_config.mamba_block_size = 2112
-        vllm_config.cache_config.mamba_cache_mode = "align"
+        vllm_config.cache_config.enable_prefix_caching = True
         vllm_config.cache_config.mamba_page_size_padded = None
         vllm_config.speculative_config = MagicMock()
         vllm_config.speculative_config.num_speculative_tokens = num_spec
@@ -620,9 +621,9 @@ def test_spec_ckpt_blocks_keep_block_size_independent_of_num_spec(
     assert sizes[1] == 1280, sizes
 
 
-def test_hybrid_mode_none_still_sizes_the_envelope_slot(vllm_config):
+def test_hybrid_without_prefix_caching_still_sizes_the_envelope_slot(vllm_config):
     _configure_hybrid(vllm_config)
-    vllm_config.cache_config.mamba_cache_mode = "none"
+    vllm_config.cache_config.enable_prefix_caching = False
 
     _update(vllm_config)
 
@@ -636,7 +637,7 @@ def test_hybrid_gdn_pcp_rejects_non_sharding_shape_calculator(vllm_config):
     vllm_config.model_config.architecture = "FutureHybridForCausalLM"
     vllm_config.cache_config.block_size = 256
     vllm_config.cache_config.mamba_block_size = 256
-    vllm_config.cache_config.mamba_cache_mode = "align"
+    vllm_config.cache_config.enable_prefix_caching = True
     vllm_config.parallel_config.prefill_context_parallel_size = 4
 
     with (

@@ -31,18 +31,21 @@ from vllm.config import CacheConfig, DeviceConfig, ModelConfig, VllmConfig
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
 from vllm.v1.core import kv_cache_planning as kcu
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
-    KVCacheSpec,
+    KVCacheGroup,
+    KVCacheLayerConfig,
     KVCacheTensor,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
-    UniformTypeKVCacheSpecs,
 )
 
+from vllm_torchtpu.core.kv_cache_compat import is_circular_buffer_entry
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41 import (
     dsv41_gather_cache_rows,
@@ -76,50 +79,64 @@ SPARSECORE_CAP_BYTES: int = 16 << 30
 MAX_L20_SINGLE_BANK_BLOCKS: int = 524_288
 
 
+def _kv_cache_config_from_memory(
+    vllm_config: VllmConfig,
+    groups: list[KVCacheGroup],
+    available_memory: int,
+) -> KVCacheConfig:
+    if not groups:
+        return kcu.get_kv_cache_config_from_groups(vllm_config, groups, 1)
+    probe = kcu.get_kv_cache_config_from_groups(vllm_config, groups, 1)
+    bytes_per_block = probe.kv_cache_tensors[0].size
+    return kcu.get_kv_cache_config_from_groups(
+        vllm_config, groups, available_memory // bytes_per_block
+    )
+
+
 class _StubCacheModule(DsV41CacheMixin, AttentionLayerBase):
-    def __init__(self, spec: KVCacheSpec | None) -> None:
+    def __init__(self, spec: KVCacheLayerConfig | None) -> None:
         super().__init__()
         self.spec = spec
 
     def get_attn_backend(self) -> type[Any]:
         return PallasAttentionBackend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
         del vllm_config
         return self.spec
 
 
 class _DualDsV41AndV4SWACache(DsV41CacheMixin, DeepseekV4SWACache):
-    def __init__(self, spec: KVCacheSpec) -> None:
+    def __init__(self, spec: KVCacheLayerConfig) -> None:
         torch.nn.Module.__init__(self)
         self.spec = spec
         self.backend_cls = PallasAttentionBackend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         del vllm_config
         return self.spec
 
 
 class _PureDsV4SWACache(DeepseekV4SWACache):
-    def __init__(self, spec: KVCacheSpec) -> None:
+    def __init__(self, spec: KVCacheLayerConfig) -> None:
         torch.nn.Module.__init__(self)
         self.spec = spec
         self.backend_cls = PallasAttentionBackend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         del vllm_config
         return self.spec
 
 
 class _PlainAttnLayer(torch.nn.Module, AttentionLayerBase):
-    def __init__(self, spec: KVCacheSpec) -> None:
+    def __init__(self, spec: KVCacheLayerConfig) -> None:
         super().__init__()
         self.spec = spec
 
     def get_attn_backend(self) -> type[Any]:
         return PallasAttentionBackend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         del vllm_config
         return self.spec
 
@@ -183,7 +200,7 @@ def _build_dsv41_specs(
     ring_block_size: int = 8,
     head_dim: int = 512,
     index_head_dim: int = 128,
-) -> dict[str, KVCacheSpec]:
+) -> dict[str, KVCacheLayerConfig]:
     resolved_kv = {2: 2, 8: 2, 14: 2, 20: 1} if kv_sources is None else dict(kv_sources)
     resolved_idx = (
         {2: 2, 8: 2, 14: 2, 20: 1, 24: 1, 28: 1, 32: 1, 36: 1}
@@ -191,49 +208,61 @@ def _build_dsv41_specs(
         else dict(index_sources)
     )
     init_mla_bs = math.lcm(block_size, *resolved_kv.values(), *resolved_idx.values())
-    specs: dict[str, KVCacheSpec] = {}
+    specs: dict[str, KVCacheLayerConfig] = {}
     for layer_id, ratio in resolved_kv.items():
-        specs[f"model.layers.{layer_id}.attn"] = MLAAttentionSpec(
-            block_size=init_mla_bs,
-            num_kv_heads=1,
-            head_size=head_dim,
-            dtype=torch.uint8,
-            tokens_per_state=ratio,
-            cache_dtype_str="fp8",
-            alignment=512,
-            model_version="deepseek_v4",
-            state_content_bytes=(head_dim * 5) // 4,
+        specs[f"model.layers.{layer_id}.attn"] = FullAttentionManager.layer_config(
+            MLAAttentionSpec(
+                block_size=init_mla_bs,
+                num_kv_heads=1,
+                head_size=head_dim,
+                dtype=torch.uint8,
+                tokens_per_state=ratio,
+                cache_dtype_str="fp8",
+                alignment=512,
+                model_version="deepseek_v4",
+                state_content_bytes=(head_dim * 5) // 4,
+            )
         )
         if ratio > 1:
             specs[f"model.layers.{layer_id}.attn.compressor.state_cache"] = (
-                CircularBufferSpec(
-                    block_size=ring_block_size,
-                    num_kv_heads=1,
-                    head_size=head_dim * 2,
-                    head_size_v=0,
-                    dtype=torch.float32,
+                CircularBufferManager.layer_config(
+                    AttentionSpec(
+                        block_size=ring_block_size,
+                        num_kv_heads=1,
+                        head_size=head_dim * 2,
+                        head_size_v=0,
+                        dtype=torch.float32,
+                    )
                 )
             )
     for layer_id, ratio in resolved_idx.items():
-        specs[f"model.layers.{layer_id}.attn.indexer.k_cache"] = MLAAttentionSpec(
-            block_size=init_mla_bs,
-            num_kv_heads=1,
-            head_size=index_head_dim,
-            dtype=torch.bfloat16,
-            tokens_per_state=ratio,
-            alignment=512,
+        specs[f"model.layers.{layer_id}.attn.indexer.k_cache"] = (
+            FullAttentionManager.layer_config(
+                MLAAttentionSpec(
+                    block_size=init_mla_bs,
+                    num_kv_heads=1,
+                    head_size=index_head_dim,
+                    dtype=torch.bfloat16,
+                    tokens_per_state=ratio,
+                    alignment=512,
+                )
+            )
         )
     for layer_id in range(num_swa_layers):
-        specs[f"model.layers.{layer_id}.attn.swa_cache"] = SlidingWindowMLASpec(
-            block_size=block_size,
-            num_kv_heads=1,
-            max_tp_shards=1,
-            head_size=head_dim,
-            dtype=torch.bfloat16,
-            sliding_window=128,
-            cache_dtype_str="fp8",
-            alignment=512,
-            model_version="deepseek_v4",
+        specs[f"model.layers.{layer_id}.attn.swa_cache"] = (
+            SlidingWindowManager.layer_config(
+                MLAAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    max_tp_shards=1,
+                    head_size=head_dim,
+                    dtype=torch.bfloat16,
+                    cache_dtype_str="fp8",
+                    alignment=512,
+                    model_version="deepseek_v4",
+                ),
+                sliding_window=128,
+            )
         )
     return specs
 
@@ -428,18 +457,18 @@ def test_should_enable_blhnc_and_multi_shape_raiden_offload_when_arch_is_dsv41(
     prepared = DsV41KVCacheAllocator.prepare_kv_cache_specs(raw_specs, 16)
     groups = kcu.get_kv_cache_groups(vcfg, prepared.copy())
     upstream_bpb = (
-        kcu.get_kv_cache_config_from_groups(vcfg, groups, GIB_BYTES)
+        _kv_cache_config_from_memory(vcfg, groups, GIB_BYTES)
         .kv_cache_tensors[0]
         .block_stride
     )
     assert upstream_bpb == expected_bpb
-    small_cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, upstream_bpb * 4)
+    small_cfg = _kv_cache_config_from_memory(vcfg, groups, upstream_bpb * 4)
 
     monkeypatch.setattr(raiden_store, "_all_ranks_leaf_kv_cache_specs", None)
     record_all_ranks_leaf_kv_cache_specs([small_cfg])
     assert has_multi_shapes_kv_caches() is True
     for leaf in prepared.values():
-        if isinstance(leaf, CircularBufferSpec):
+        if is_circular_buffer_entry(leaf):
             assert multi_shapes_leaf_block_shape(vcfg, leaf) is None
 
     k_bs, per_block_shapes, kv_dtypes, dev_bs = resolve_kernel_geometry(vcfg, small_cfg)
@@ -450,7 +479,7 @@ def test_should_enable_blhnc_and_multi_shape_raiden_offload_when_arch_is_dsv41(
     runner = _make_manager_runner(vcfg, {})
     allocator = DsV41KVCacheAllocator(cast(TPUModelRunner, runner))
     kv_caches: dict[str, Any] = {}
-    allocator.initialize_kv_cache(small_cfg, lambda n: prepared[n], kv_caches)
+    allocator.initialize_kv_cache(small_cfg, lambda n: prepared[n].spec, kv_caches)
     assert len(kv_caches) == expected_layers
 
     captured: list[Any] = []
@@ -510,15 +539,15 @@ def test_should_prioritize_dsv41_before_dsv4_in_kv_cache_manager(
     ):
         specs = manager.get_kv_cache_spec()
     assert "model.layers.0.attn" not in specs
-    assert specs["model.layers.20.attn"].block_size == 32
+    assert specs["model.layers.20.attn"].spec.block_size == 32
 
     groups = kcu.get_kv_cache_groups(vcfg, specs.copy())
     bpb = (
-        kcu.get_kv_cache_config_from_groups(vcfg, groups, GIB_BYTES)
+        _kv_cache_config_from_memory(vcfg, groups, GIB_BYTES)
         .kv_cache_tensors[0]
         .block_stride
     )
-    kv_cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, bpb * 3)
+    kv_cfg = _kv_cache_config_from_memory(vcfg, groups, bpb * 3)
 
     monkeypatch.setattr("vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", 1)
     with pytest.raises(NotImplementedError, match="the DSv4.1 word-pool KV layout"):
@@ -558,7 +587,7 @@ def test_should_prioritize_dsv41_before_dsv4_in_kv_cache_manager(
     ):
         v4_specs = v4_mgr.get_kv_cache_spec()
         v4_groups = kcu.get_kv_cache_groups(v4_runner.vllm_config, v4_specs.copy())
-        v4_cfg = kcu.get_kv_cache_config_from_groups(
+        v4_cfg = _kv_cache_config_from_memory(
             v4_runner.vllm_config, v4_groups, 1024 * 1024
         )
         v4_mgr.initialize_kv_cache(v4_cfg)
@@ -577,8 +606,10 @@ def test_should_prioritize_dsv41_before_dsv4_in_kv_cache_manager(
         v4_mgr.initialize_kv_cache(v4_cfg)
     monkeypatch.setattr("vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", 0)
 
-    plain_spec = FullAttentionSpec(
-        block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+    plain_spec = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+        )
     )
     plain_layer = _PlainAttnLayer(plain_spec)
     plain_layer.kv_cache = [torch.empty(0)]
@@ -588,7 +619,7 @@ def test_should_prioritize_dsv41_before_dsv4_in_kv_cache_manager(
     plain_groups = kcu.get_kv_cache_groups(
         plain_runner.vllm_config, {"model.layers.0.attn": plain_spec}
     )
-    plain_cfg = kcu.get_kv_cache_config_from_groups(
+    plain_cfg = _kv_cache_config_from_memory(
         plain_runner.vllm_config, plain_groups, 1024 * 1024
     )
     with (
@@ -648,23 +679,23 @@ def test_should_pack_dsv41_into_contiguous_pools_with_zero_waste_up_to_sc_limit(
     raw_specs = _build_dsv41_specs(index_sources=index_sources)
     prepared = DsV41KVCacheAllocator.prepare_kv_cache_specs(raw_specs, 16)
     groups = kcu.get_kv_cache_groups(vcfg, prepared.copy())
-    full_cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, budget_gib * GIB_BYTES)
+    full_cfg = _kv_cache_config_from_memory(vcfg, groups, budget_gib * GIB_BYTES)
 
     upstream_bpb = full_cfg.kv_cache_tensors[0].block_stride
     assert upstream_bpb == expected_bpb
     assert full_cfg.num_blocks == (budget_gib * GIB_BYTES) // upstream_bpb
     assert full_cfg.num_blocks * 64 * 512 <= SPARSECORE_CAP_BYTES
 
-    small_cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, upstream_bpb * 6)
+    small_cfg = _kv_cache_config_from_memory(vcfg, groups, upstream_bpb * 6)
     runner = _make_manager_runner(vcfg, {})
     allocator = DsV41KVCacheAllocator(cast(TPUModelRunner, runner))
     kv_caches: dict[str, Any] = {}
-    allocator.initialize_kv_cache(small_cfg, lambda n: prepared[n], kv_caches)
+    allocator.initialize_kv_cache(small_cfg, lambda n: prepared[n].spec, kv_caches)
     check_kv_caches_cover_block_ids(
         kv_caches,
         small_cfg.kv_cache_tensors,
         small_cfg.num_blocks,
-        lambda n: prepared[n],
+        lambda n: prepared[n].spec,
     )
 
     physical_bpb = sum(int(t.shape[1]) * 512 for t in runner.kv_cache_raw_tensors)
@@ -703,7 +734,7 @@ def test_should_accept_524288_blocks_and_reject_524289_single_bank_sc_limit(
         _build_dsv41_specs(index_sources=index_sources), 16
     )
     groups = kcu.get_kv_cache_groups(vcfg, prepared.copy())
-    legal_cfg = kcu.get_kv_cache_config_from_groups(
+    legal_cfg = _kv_cache_config_from_memory(
         vcfg, groups, MAX_L20_SINGLE_BANK_BLOCKS * expected_bpb
     )
     assert legal_cfg.num_blocks == MAX_L20_SINGLE_BANK_BLOCKS
@@ -716,7 +747,7 @@ def test_should_accept_524288_blocks_and_reject_524289_single_bank_sc_limit(
         runner = _make_manager_runner(vcfg, {})
         allocator = DsV41KVCacheAllocator(cast(TPUModelRunner, runner))
         kv_caches: dict[str, Any] = {}
-        allocator.initialize_kv_cache(legal_cfg, lambda n: prepared[n], kv_caches)
+        allocator.initialize_kv_cache(legal_cfg, lambda n: prepared[n].spec, kv_caches)
         assert len(runner.kv_cache_raw_tensors) == expected_roots
         l20_nope = kv_caches["model.layers.20.attn"][0]
         assert l20_nope.shape == (MAX_L20_SINGLE_BANK_BLOCKS, 64, 128)
@@ -728,7 +759,7 @@ def test_should_accept_524288_blocks_and_reject_524289_single_bank_sc_limit(
         )
 
         with pytest.raises(ValueError, match="16 GiB single-bank SparseCore"):
-            allocator.initialize_kv_cache(over_cfg, lambda n: prepared[n], {})
+            allocator.initialize_kv_cache(over_cfg, lambda n: prepared[n].spec, {})
 
 
 def test_should_keep_shared_pools_disjoint_and_preserve_cow_and_zero_blocks_when_bound(
@@ -741,11 +772,11 @@ def test_should_keep_shared_pools_disjoint_and_preserve_cow_and_zero_blocks_when
     )
     groups = kcu.get_kv_cache_groups(vcfg, prepared.copy())
     upstream_bpb = (
-        kcu.get_kv_cache_config_from_groups(vcfg, groups, GIB_BYTES)
+        _kv_cache_config_from_memory(vcfg, groups, GIB_BYTES)
         .kv_cache_tensors[0]
         .block_stride
     )
-    cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, upstream_bpb * 5)
+    cfg = _kv_cache_config_from_memory(vcfg, groups, upstream_bpb * 5)
 
     forward_ctx: dict[str, Any] = {
         name: _StubCacheModule(spec) for name, spec in prepared.items()
@@ -754,13 +785,15 @@ def test_should_keep_shared_pools_disjoint_and_preserve_cow_and_zero_blocks_when
     runner = _make_manager_runner(vcfg, forward_ctx)
     runner.shared_kv_cache_layers = {"shared.l2.alias": "model.layers.2.attn"}
     runner.enforce_eager = False
-    cfg.kv_cache_groups[0].layer_names.append("shared.l2.alias")
+    cfg.kv_cache_groups[0].kv_cache_specs["shared.l2.alias"] = next(
+        iter(cfg.kv_cache_groups[0].kv_cache_specs.values())
+    )
 
     allocator = DsV41KVCacheAllocator(cast(TPUModelRunner, runner))
     allocator.bind_paged_caches(forward_ctx)
 
     kv_caches: dict[str, Any] = {}
-    allocator.initialize_kv_cache(cfg, lambda n: prepared[n], kv_caches)
+    allocator.initialize_kv_cache(cfg, lambda n: prepared[n].spec, kv_caches)
     runner.precompile_seed_spy.assert_called_once()
     tpu_bind_kv_cache(kv_caches, forward_ctx, runner.kv_caches)
     allocator.bind_paged_caches(forward_ctx)
@@ -987,41 +1020,46 @@ def test_should_fail_fast_when_dsv41_null_block_zero_invariant_is_violated() -> 
 
 
 def test_should_reject_overlapping_same_group_bindings_when_corrupted() -> None:
-    swa_spec = SlidingWindowMLASpec(
+    swa_spec = MLAAttentionSpec(
         block_size=16,
         num_kv_heads=1,
         max_tp_shards=1,
         head_size=512,
         dtype=torch.bfloat16,
-        sliding_window=128,
         cache_dtype_str="fp8",
         alignment=512,
         model_version="deepseek_v4",
     )
-    group_spec = UniformTypeKVCacheSpecs.from_specs(
-        {"l0.swa_cache": swa_spec, "l1.swa_cache": swa_spec}
-    )
-    assert group_spec is not None
+    swa_lc = SlidingWindowManager.layer_config(swa_spec, sliding_window=128)
+    group = KVCacheGroup.from_layers({"l0.swa_cache": swa_lc, "l1.swa_cache": swa_lc})
     cfg = KVCacheConfig(
         num_blocks=2,
         kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec(["l0.swa_cache", "l1.swa_cache"], group_spec)
-        ],
+        kv_cache_groups=[group],
     )
     runner = _make_manager_runner(_make_blhnc_vllm_config(), {})
     allocator = DsV41KVCacheAllocator(cast(TPUModelRunner, runner))
     kv_caches: dict[str, Any] = {}
     allocator.initialize_kv_cache(cfg, lambda _n: swa_spec, kv_caches)
 
-    bad_group = KVCacheGroupSpec(["l0.swa_cache", "l0.swa_cache"], group_spec)
+    class _CorruptedGroup(KVCacheGroup):
+        @property
+        def layer_names(self) -> list[str]:
+            return ["l0.swa_cache", "l0.swa_cache"]
+
+    bad_group = _CorruptedGroup(
+        kv_cache_specs=group.kv_cache_specs,
+        manager_config=group.manager_config,
+        block_size=group.block_size,
+        dcp_sharded=group.dcp_sharded,
+    )
     corrupted_cfg = dataclasses.replace(cfg, kv_cache_groups=[bad_group])
     with pytest.raises(ValueError, match="DeepSeek-V4.1 KV overlay collision"):
         allocator.initialize_kv_cache(corrupted_cfg, lambda _n: swa_spec, {})
 
 
 def test_should_reject_undersized_cache_and_ignore_noop_zero_block_ids() -> None:
-    ring_spec = CircularBufferSpec(
+    ring_spec = AttentionSpec(
         block_size=8,
         num_kv_heads=1,
         head_size=1024,
@@ -1092,7 +1130,7 @@ def test_should_keep_exact_budget_across_ring_capacities_block_sizes_and_head_di
     )
     prepared = DsV41KVCacheAllocator.prepare_kv_cache_specs(raw_specs, swa_bs)
     groups = kcu.get_kv_cache_groups(vcfg, prepared.copy())
-    full_cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, budget_gib * GIB_BYTES)
+    full_cfg = _kv_cache_config_from_memory(vcfg, groups, budget_gib * GIB_BYTES)
     upstream_bpb = full_cfg.kv_cache_tensors[0].block_stride
 
     scale_blocks = 4
@@ -1101,18 +1139,16 @@ def test_should_keep_exact_budget_across_ring_capacities_block_sizes_and_head_di
         "vllm_torchtpu.runner.kv_cache_dsv41.SPARSECORE_MAX_TENSOR_BYTES",
         scaled_sc_cap,
     )
-    small_cfg = kcu.get_kv_cache_config_from_groups(
-        vcfg, groups, upstream_bpb * scale_blocks
-    )
+    small_cfg = _kv_cache_config_from_memory(vcfg, groups, upstream_bpb * scale_blocks)
     runner = _make_manager_runner(vcfg, {})
     allocator = DsV41KVCacheAllocator(cast(TPUModelRunner, runner))
     kv_caches: dict[str, Any] = {}
-    allocator.initialize_kv_cache(small_cfg, lambda n: prepared[n], kv_caches)
+    allocator.initialize_kv_cache(small_cfg, lambda n: prepared[n].spec, kv_caches)
     check_kv_caches_cover_block_ids(
         kv_caches,
         small_cfg.kv_cache_tensors,
         small_cfg.num_blocks,
-        lambda n: prepared[n],
+        lambda n: prepared[n].spec,
     )
 
     physical_bpb = sum(int(t.shape[1]) * 512 for t in runner.kv_cache_raw_tensors)
@@ -1131,11 +1167,19 @@ def test_should_handle_edge_topologies_overflow_and_invalid_specs() -> None:
     swa_only = _build_dsv41_specs(kv_sources={}, index_sources={}, num_swa_layers=2)
     assert DsV41KVCacheAllocator.prepare_kv_cache_specs(swa_only, 16) == swa_only
 
-    odd_state_spec = CircularBufferSpec(
-        block_size=1, num_kv_heads=1, head_size=128, head_size_v=0, dtype=torch.float32
+    odd_state_spec = CircularBufferManager.layer_config(
+        AttentionSpec(
+            block_size=1,
+            num_kv_heads=1,
+            head_size=128,
+            head_size_v=0,
+            dtype=torch.float32,
+        )
     )
-    bad_full = FullAttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    bad_full = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+        )
     )
     passthrough_specs = _build_dsv41_specs(
         kv_sources={20: 1},
@@ -1160,41 +1204,51 @@ def test_should_handle_edge_topologies_overflow_and_invalid_specs() -> None:
         head_dim=576,
     )
     prep_overflow = DsV41KVCacheAllocator.prepare_kv_cache_specs(overflow_specs, 128)
-    assert prep_overflow["model.layers.2.attn"].block_size == 256
+    assert prep_overflow["model.layers.2.attn"].spec.block_size == 256
 
     runner = _make_manager_runner(_make_blhnc_vllm_config(), {})
     allocator = DsV41KVCacheAllocator(cast(TPUModelRunner, runner))
     empty_cfg = KVCacheConfig(num_blocks=2, kv_cache_tensors=[], kv_cache_groups=[])
-    allocator.initialize_kv_cache(empty_cfg, lambda n: overflow_specs[n], {})
+    allocator.initialize_kv_cache(empty_cfg, lambda n: overflow_specs[n].spec, {})
     assert runner.kv_cache_raw_tensors == []
 
-    bad_group = UniformTypeKVCacheSpecs.from_specs({"bad.attn": bad_full})
-    assert bad_group is not None
     bad_cfg = KVCacheConfig(
         num_blocks=2,
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(["bad.attn"], bad_group)],
+        kv_cache_groups=[KVCacheGroup.from_layers({"bad.attn": bad_full})],
     )
     with pytest.raises(ValueError, match="Unsupported DeepSeek-V4.1 KV cache layer"):
-        allocator.initialize_kv_cache(bad_cfg, lambda _n: bad_full, {})
+        allocator.initialize_kv_cache(bad_cfg, lambda _n: bad_full.spec, {})
 
-    swa_small = SlidingWindowMLASpec(
-        block_size=16,
-        num_kv_heads=1,
-        max_tp_shards=1,
-        head_size=512,
-        dtype=torch.bfloat16,
+    swa_small = SlidingWindowManager.layer_config(
+        MLAAttentionSpec(
+            block_size=16,
+            num_kv_heads=1,
+            max_tp_shards=1,
+            head_size=512,
+            dtype=torch.bfloat16,
+            cache_dtype_str="fp8",
+            alignment=512,
+            model_version="deepseek_v4",
+        ),
         sliding_window=128,
-        cache_dtype_str="fp8",
-        alignment=512,
-        model_version="deepseek_v4",
     )
-    swa_large = dataclasses.replace(swa_small, block_size=32)
-    st_small = CircularBufferSpec(
-        block_size=8, num_kv_heads=1, head_size=1024, head_size_v=0, dtype=torch.float32
+    swa_large = dataclasses.replace(
+        swa_small, spec=dataclasses.replace(swa_small.spec, block_size=32)
     )
-    st_large = dataclasses.replace(st_small, block_size=16)
-    het_specs: dict[str, KVCacheSpec] = {
+    st_small = CircularBufferManager.layer_config(
+        AttentionSpec(
+            block_size=8,
+            num_kv_heads=1,
+            head_size=1024,
+            head_size_v=0,
+            dtype=torch.float32,
+        )
+    )
+    st_large = dataclasses.replace(
+        st_small, spec=dataclasses.replace(st_small.spec, block_size=16)
+    )
+    het_specs: dict[str, KVCacheLayerConfig] = {
         "swa0.swa_cache": swa_small,
         "swa1.swa_cache": swa_large,
         "st_odd.compressor.state_cache": odd_state_spec,
@@ -1205,16 +1259,16 @@ def test_should_handle_edge_topologies_overflow_and_invalid_specs() -> None:
         num_blocks=2,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(["swa0.swa_cache"], swa_small),
-            KVCacheGroupSpec(["swa1.swa_cache"], swa_large),
-            KVCacheGroupSpec(["st_odd.compressor.state_cache"], odd_state_spec),
-            KVCacheGroupSpec(["st0.compressor.state_cache"], st_small),
-            KVCacheGroupSpec(["st1.compressor.state_cache"], st_large),
+            KVCacheGroup.from_layers({"swa0.swa_cache": swa_small}),
+            KVCacheGroup.from_layers({"swa1.swa_cache": swa_large}),
+            KVCacheGroup.from_layers({"st_odd.compressor.state_cache": odd_state_spec}),
+            KVCacheGroup.from_layers({"st0.compressor.state_cache": st_small}),
+            KVCacheGroup.from_layers({"st1.compressor.state_cache": st_large}),
         ],
     )
     runner.shared_kv_cache_layers = {"unrelated.shared": "unrelated.target"}
     het_caches: dict[str, Any] = {}
-    allocator.initialize_kv_cache(het_cfg, lambda n: het_specs[n], het_caches)
+    allocator.initialize_kv_cache(het_cfg, lambda n: het_specs[n].spec, het_caches)
     assert len(het_caches) == 5
     allocator.bind_paged_caches({"unrelated.other": object()})
 
@@ -1232,15 +1286,15 @@ def test_should_split_non_pow2_mla_layers_into_dyadic_pools_for_swa_overlay() ->
     prepared = DsV41KVCacheAllocator.prepare_kv_cache_specs(raw_specs, 16)
     groups = kcu.get_kv_cache_groups(vcfg, prepared.copy())
     upstream_bpb = (
-        kcu.get_kv_cache_config_from_groups(vcfg, groups, GIB_BYTES)
+        _kv_cache_config_from_memory(vcfg, groups, GIB_BYTES)
         .kv_cache_tensors[0]
         .block_stride
     )
-    small_cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, upstream_bpb * 4)
+    small_cfg = _kv_cache_config_from_memory(vcfg, groups, upstream_bpb * 4)
     runner = _make_manager_runner(vcfg, {})
     allocator = DsV41KVCacheAllocator(cast(TPUModelRunner, runner))
     kv_caches: dict[str, Any] = {}
-    allocator.initialize_kv_cache(small_cfg, lambda n: prepared[n], kv_caches)
+    allocator.initialize_kv_cache(small_cfg, lambda n: prepared[n].spec, kv_caches)
 
     pool_rows = sorted(
         (int(t.shape[1]) for t in runner.kv_cache_raw_tensors), reverse=True
@@ -1261,36 +1315,44 @@ def test_should_cap_overlay_group_by_target_block_bytes_when_sibling_overflows()
     # state layers each need 64 rows (state_slots=1). Padding state against
     # target_block_bytes (not anchor_bytes) forces 1 state layer per group so
     # initialize_kv_cache allocates zero unbudgeted state overflow HBM.
-    raw_specs: dict[str, KVCacheSpec] = {
-        "model.layers.2.attn": MLAAttentionSpec(
-            block_size=256,
-            num_kv_heads=1,
-            head_size=512,
-            dtype=torch.uint8,
-            tokens_per_state=4,
-            state_content_bytes=640,
+    raw_specs: dict[str, KVCacheLayerConfig] = {
+        "model.layers.2.attn": FullAttentionManager.layer_config(
+            MLAAttentionSpec(
+                block_size=256,
+                num_kv_heads=1,
+                head_size=512,
+                dtype=torch.uint8,
+                tokens_per_state=4,
+                state_content_bytes=640,
+            )
         ),
-        "model.layers.0.swa_cache": SlidingWindowMLASpec(
-            block_size=96,
-            num_kv_heads=1,
-            max_tp_shards=1,
-            head_size=256,
-            dtype=torch.bfloat16,
+        "model.layers.0.swa_cache": SlidingWindowManager.layer_config(
+            MLAAttentionSpec(
+                block_size=96,
+                num_kv_heads=1,
+                max_tp_shards=1,
+                head_size=256,
+                dtype=torch.bfloat16,
+            ),
             sliding_window=96,
         ),
-        "model.layers.2.compressor.state_cache": CircularBufferSpec(
-            block_size=32,
-            num_kv_heads=1,
-            head_size=512,
-            head_size_v=0,
-            dtype=torch.bfloat16,
+        "model.layers.2.compressor.state_cache": CircularBufferManager.layer_config(
+            AttentionSpec(
+                block_size=32,
+                num_kv_heads=1,
+                head_size=512,
+                head_size_v=0,
+                dtype=torch.bfloat16,
+            )
         ),
-        "model.layers.8.compressor.state_cache": CircularBufferSpec(
-            block_size=32,
-            num_kv_heads=1,
-            head_size=512,
-            head_size_v=0,
-            dtype=torch.bfloat16,
+        "model.layers.8.compressor.state_cache": CircularBufferManager.layer_config(
+            AttentionSpec(
+                block_size=32,
+                num_kv_heads=1,
+                head_size=512,
+                head_size_v=0,
+                dtype=torch.bfloat16,
+            )
         ),
     }
     prepared = DsV41KVCacheAllocator.prepare_kv_cache_specs(raw_specs, 16)
@@ -1300,15 +1362,15 @@ def test_should_cap_overlay_group_by_target_block_bytes_when_sibling_overflows()
     ]
     assert len(state_groups) == 2
     upstream_bpb = (
-        kcu.get_kv_cache_config_from_groups(vcfg, groups, GIB_BYTES)
+        _kv_cache_config_from_memory(vcfg, groups, GIB_BYTES)
         .kv_cache_tensors[0]
         .block_stride
     )
-    small_cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, upstream_bpb * 4)
+    small_cfg = _kv_cache_config_from_memory(vcfg, groups, upstream_bpb * 4)
     runner = _make_manager_runner(vcfg, {})
     allocator = DsV41KVCacheAllocator(cast(TPUModelRunner, runner))
     kv_caches: dict[str, Any] = {}
-    allocator.initialize_kv_cache(small_cfg, lambda n: prepared[n], kv_caches)
+    allocator.initialize_kv_cache(small_cfg, lambda n: prepared[n].spec, kv_caches)
     physical_bpb = sum(int(t.shape[1]) * 512 for t in runner.kv_cache_raw_tensors)
     assert physical_bpb == upstream_bpb
 
@@ -1325,19 +1387,19 @@ def test_should_prevent_unbudgeted_hbm_when_mla_cap_clamps_merging() -> None:
         index_head_dim=128,
     )
     prepared = DsV41KVCacheAllocator.prepare_kv_cache_specs(raw_specs, 16)
-    assert prepared["model.layers.2.attn"].block_size == 128
+    assert prepared["model.layers.2.attn"].spec.block_size == 128
 
     groups = kcu.get_kv_cache_groups(vcfg, prepared.copy())
     upstream_bpb = (
-        kcu.get_kv_cache_config_from_groups(vcfg, groups, GIB_BYTES)
+        _kv_cache_config_from_memory(vcfg, groups, GIB_BYTES)
         .kv_cache_tensors[0]
         .block_stride
     )
-    small_cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, upstream_bpb * 4)
+    small_cfg = _kv_cache_config_from_memory(vcfg, groups, upstream_bpb * 4)
     runner = _make_manager_runner(vcfg, {})
     allocator = DsV41KVCacheAllocator(cast(TPUModelRunner, runner))
     kv_caches: dict[str, Any] = {}
-    allocator.initialize_kv_cache(small_cfg, lambda n: prepared[n], kv_caches)
+    allocator.initialize_kv_cache(small_cfg, lambda n: prepared[n].spec, kv_caches)
     physical_bpb = sum(int(t.shape[1]) * 512 for t in runner.kv_cache_raw_tensors)
     assert physical_bpb == upstream_bpb
 
@@ -1355,34 +1417,38 @@ def test_should_prevent_unbudgeted_hbm_when_mla_cap_clamps_merging() -> None:
             ),
         ),
     ):
-        allocator_over.initialize_kv_cache(over_cfg, lambda n: prepared[n], {})
+        allocator_over.initialize_kv_cache(over_cfg, lambda n: prepared[n].spec, {})
 
     # Also verify that when num_blocks exceeds BOTH a narrower earlier MLA layer
     # (32 rows, limit 1,048,576) and a wider later MLA layer (64 rows, limit 524,288),
     # max_legal_blocks is reported from the widest layer (524,288, not 1,048,576).
-    mixed_specs: dict[str, KVCacheSpec] = {
-        "model.layers.2.attn": MLAAttentionSpec(
-            block_size=64,
-            num_kv_heads=1,
-            head_size=512,
-            dtype=torch.uint8,
-            tokens_per_state=2,
+    mixed_specs: dict[str, KVCacheLayerConfig] = {
+        "model.layers.2.attn": FullAttentionManager.layer_config(
+            MLAAttentionSpec(
+                block_size=64,
+                num_kv_heads=1,
+                head_size=512,
+                dtype=torch.uint8,
+                tokens_per_state=2,
+            )
         ),
-        "model.layers.20.attn": MLAAttentionSpec(
-            block_size=64,
-            num_kv_heads=1,
-            head_size=512,
-            dtype=torch.uint8,
-            tokens_per_state=1,
+        "model.layers.20.attn": FullAttentionManager.layer_config(
+            MLAAttentionSpec(
+                block_size=64,
+                num_kv_heads=1,
+                head_size=512,
+                dtype=torch.uint8,
+                tokens_per_state=1,
+            )
         ),
     }
     mixed_groups = kcu.get_kv_cache_groups(vcfg, mixed_specs.copy())
     mixed_bpb = (
-        kcu.get_kv_cache_config_from_groups(vcfg, mixed_groups, GIB_BYTES)
+        _kv_cache_config_from_memory(vcfg, mixed_groups, GIB_BYTES)
         .kv_cache_tensors[0]
         .block_stride
     )
-    mixed_cfg = kcu.get_kv_cache_config_from_groups(vcfg, mixed_groups, mixed_bpb * 4)
+    mixed_cfg = _kv_cache_config_from_memory(vcfg, mixed_groups, mixed_bpb * 4)
     ordered_mixed_layers = [
         name for group in mixed_cfg.kv_cache_groups for name in group.layer_names
     ]
@@ -1405,7 +1471,7 @@ def test_should_prevent_unbudgeted_hbm_when_mla_cap_clamps_merging() -> None:
     ):
         DsV41KVCacheAllocator(
             cast(TPUModelRunner, _make_manager_runner(vcfg, {}))
-        ).initialize_kv_cache(over_both_cfg, lambda n: mixed_specs[n], {})
+        ).initialize_kv_cache(over_both_cfg, lambda n: mixed_specs[n].spec, {})
 
     # Regression: when allocated bytes/block exceed vLLM's budgeted block_stride
     # (e.g. unbudgeted overflow pools), fail fast instead of oversubscribing HBM.
@@ -1416,26 +1482,28 @@ def test_should_prevent_unbudgeted_hbm_when_mla_cap_clamps_merging() -> None:
     with pytest.raises(ValueError, match="exceeding vLLM's budgeted block_stride"):
         DsV41KVCacheAllocator(
             cast(TPUModelRunner, _make_manager_runner(vcfg, {}))
-        ).initialize_kv_cache(underbudget_cfg, lambda n: prepared[n], {})
+        ).initialize_kv_cache(underbudget_cfg, lambda n: prepared[n].spec, {})
 
     # Regression: when num_blocks is so large that raw_max_sc_rows < 8,
     # clamping max_mla_rows_per_block to 8 must not bypass the 16 GiB fail-fast guard.
     # head_size=512 gives nope_rows=8, which bypassed the old `8 > max(8, 7)` check.
-    min_mla_spec = MLAAttentionSpec(
-        block_size=32,
-        num_kv_heads=1,
-        head_size=512,
-        dtype=torch.uint8,
-        tokens_per_state=4,
+    min_mla_spec = FullAttentionManager.layer_config(
+        MLAAttentionSpec(
+            block_size=32,
+            num_kv_heads=1,
+            head_size=512,
+            dtype=torch.uint8,
+            tokens_per_state=4,
+        )
     )
-    min_specs: dict[str, KVCacheSpec] = {"model.layers.0.attn": min_mla_spec}
+    min_specs: dict[str, KVCacheLayerConfig] = {"model.layers.0.attn": min_mla_spec}
     min_groups = kcu.get_kv_cache_groups(vcfg, min_specs.copy())
     min_bpb = (
-        kcu.get_kv_cache_config_from_groups(vcfg, min_groups, GIB_BYTES)
+        _kv_cache_config_from_memory(vcfg, min_groups, GIB_BYTES)
         .kv_cache_tensors[0]
         .block_stride
     )
-    min_cfg = kcu.get_kv_cache_config_from_groups(vcfg, min_groups, min_bpb * 4)
+    min_cfg = _kv_cache_config_from_memory(vcfg, min_groups, min_bpb * 4)
     min_max_blocks = SPARSECORE_CAP_BYTES // (8 * 512)
     extreme_over_cfg = dataclasses.replace(min_cfg, num_blocks=min_max_blocks + 1)
     with (
@@ -1451,7 +1519,7 @@ def test_should_prevent_unbudgeted_hbm_when_mla_cap_clamps_merging() -> None:
     ):
         DsV41KVCacheAllocator(
             cast(TPUModelRunner, _make_manager_runner(vcfg, {}))
-        ).initialize_kv_cache(extreme_over_cfg, lambda n: min_specs[n], {})
+        ).initialize_kv_cache(extreme_over_cfg, lambda n: min_specs[n].spec, {})
 
 
 def test_should_reject_unaligned_row_bytes_and_bind_swa_raw_pool_directly() -> None:
@@ -1461,63 +1529,67 @@ def test_should_reject_unaligned_row_bytes_and_bind_swa_raw_pool_directly() -> N
     # instead of truncating to 0 rows or aliasing adjacent blocks.
     for bad_bs in (1, 3):
         bad_specs = _build_dsv41_specs(num_swa_layers=1)
-        bad_specs["model.layers.0.attn.swa_cache"] = SlidingWindowMLASpec(
-            block_size=bad_bs,
-            num_kv_heads=1,
-            head_size=128,
-            dtype=torch.bfloat16,
+        bad_specs["model.layers.0.attn.swa_cache"] = SlidingWindowManager.layer_config(
+            MLAAttentionSpec(
+                block_size=bad_bs,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.bfloat16,
+            ),
             sliding_window=128,
         )
         with pytest.raises(ValueError, match="positive multiple of 512 bytes"):
             DsV41KVCacheAllocator.prepare_kv_cache_specs(bad_specs, 16)
 
     # Unaligned MLA NoPE page size (num_states=1, head_size=256 -> 256B) fails fast.
-    bad_mla_specs: dict[str, KVCacheSpec] = {
-        "model.layers.0.attn": MLAAttentionSpec(
-            block_size=32,
-            num_kv_heads=1,
-            head_size=256,
-            dtype=torch.uint8,
-            tokens_per_state=32,
+    bad_mla_specs: dict[str, KVCacheLayerConfig] = {
+        "model.layers.0.attn": FullAttentionManager.layer_config(
+            MLAAttentionSpec(
+                block_size=32,
+                num_kv_heads=1,
+                head_size=256,
+                dtype=torch.uint8,
+                tokens_per_state=32,
+            )
         )
     }
     bad_mla_groups = kcu.get_kv_cache_groups(vcfg, bad_mla_specs.copy())
     bad_mla_bpb = (
-        kcu.get_kv_cache_config_from_groups(vcfg, bad_mla_groups, GIB_BYTES)
+        _kv_cache_config_from_memory(vcfg, bad_mla_groups, GIB_BYTES)
         .kv_cache_tensors[0]
         .block_stride
     )
-    bad_mla_cfg = kcu.get_kv_cache_config_from_groups(
-        vcfg, bad_mla_groups, bad_mla_bpb * 4
-    )
+    bad_mla_cfg = _kv_cache_config_from_memory(vcfg, bad_mla_groups, bad_mla_bpb * 4)
     with pytest.raises(ValueError, match="positive multiple of 512 bytes"):
         DsV41KVCacheAllocator(
             cast(TPUModelRunner, _make_manager_runner(vcfg, {}))
-        ).initialize_kv_cache(bad_mla_cfg, lambda n: bad_mla_specs[n], {})
+        ).initialize_kv_cache(bad_mla_cfg, lambda n: bad_mla_specs[n].spec, {})
 
     # SWA binds the 3D raw_pool directly (like Indexer and State), supporting
     # 512B-aligned shapes like head_size=896, block_size=16 (56 rows/page).
-    swa_only_specs: dict[str, KVCacheSpec] = {
-        "model.layers.0.attn.swa_cache": SlidingWindowMLASpec(
-            block_size=16,
-            num_kv_heads=1,
-            head_size=896,
-            dtype=torch.bfloat16,
+    swa_only_specs: dict[str, KVCacheLayerConfig] = {
+        "model.layers.0.attn.swa_cache": SlidingWindowManager.layer_config(
+            MLAAttentionSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=896,
+                dtype=torch.bfloat16,
+            ),
             sliding_window=128,
         )
     }
     swa_groups = kcu.get_kv_cache_groups(vcfg, swa_only_specs.copy())
     swa_bpb = (
-        kcu.get_kv_cache_config_from_groups(vcfg, swa_groups, GIB_BYTES)
+        _kv_cache_config_from_memory(vcfg, swa_groups, GIB_BYTES)
         .kv_cache_tensors[0]
         .block_stride
     )
-    swa_cfg = kcu.get_kv_cache_config_from_groups(vcfg, swa_groups, swa_bpb * 4)
+    swa_cfg = _kv_cache_config_from_memory(vcfg, swa_groups, swa_bpb * 4)
     swa_runner = _make_manager_runner(vcfg, {})
     swa_allocator = DsV41KVCacheAllocator(cast(TPUModelRunner, swa_runner))
     swa_kv_caches: dict[str, Any] = {}
     swa_allocator.initialize_kv_cache(
-        swa_cfg, lambda n: swa_only_specs[n], swa_kv_caches
+        swa_cfg, lambda n: swa_only_specs[n].spec, swa_kv_caches
     )
     bound_swa = swa_kv_caches["model.layers.0.attn.swa_cache"]
     assert bound_swa.ndim == 3
@@ -1534,16 +1606,16 @@ def test_should_align_shared_mla_and_rope_page_scales_for_csa_gather(
     )
     groups = kcu.get_kv_cache_groups(vcfg, prepared.copy())
     bpb = (
-        kcu.get_kv_cache_config_from_groups(vcfg, groups, GIB_BYTES)
+        _kv_cache_config_from_memory(vcfg, groups, GIB_BYTES)
         .kv_cache_tensors[0]
         .block_stride
     )
-    cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, bpb * 4)
+    cfg = _kv_cache_config_from_memory(vcfg, groups, bpb * 4)
     forward_ctx = {name: _StubCacheModule(spec) for name, spec in prepared.items()}
     runner = _make_manager_runner(vcfg, forward_ctx)
     allocator = DsV41KVCacheAllocator(cast(TPUModelRunner, runner))
     kv_caches: dict[str, Any] = {}
-    allocator.initialize_kv_cache(cfg, lambda n: prepared[n], kv_caches)
+    allocator.initialize_kv_cache(cfg, lambda n: prepared[n].spec, kv_caches)
     tpu_bind_kv_cache(kv_caches, forward_ctx, runner.kv_caches)
     allocator.bind_paged_caches(forward_ctx)
 
@@ -1589,18 +1661,18 @@ def test_should_roundtrip_3d_shared_mla_pools_on_tpu7x() -> None:
     prepared = DsV41KVCacheAllocator.prepare_kv_cache_specs(raw_specs, 16)
     groups = kcu.get_kv_cache_groups(vcfg, prepared.copy())
     upstream_bpb = (
-        kcu.get_kv_cache_config_from_groups(vcfg, groups, GIB_BYTES)
+        _kv_cache_config_from_memory(vcfg, groups, GIB_BYTES)
         .kv_cache_tensors[0]
         .block_stride
     )
-    cfg = kcu.get_kv_cache_config_from_groups(vcfg, groups, upstream_bpb * 4)
+    cfg = _kv_cache_config_from_memory(vcfg, groups, upstream_bpb * 4)
 
     forward_ctx = {name: _StubCacheModule(spec) for name, spec in prepared.items()}
     runner = _make_manager_runner(vcfg, forward_ctx)
     runner.device = dev
     allocator = DsV41KVCacheAllocator(cast(TPUModelRunner, runner))
     kv_caches: dict[str, Any] = {}
-    allocator.initialize_kv_cache(cfg, lambda n: prepared[n], kv_caches)
+    allocator.initialize_kv_cache(cfg, lambda n: prepared[n].spec, kv_caches)
     tpu_bind_kv_cache(kv_caches, forward_ctx, runner.kv_caches)
     allocator.bind_paged_caches(forward_ctx)
 

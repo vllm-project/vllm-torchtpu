@@ -25,9 +25,17 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.models.deepseek_v4 import attention as dsv4_attention
 from vllm.models.deepseek_v4.attention import DeepseekV4Indexer, DeepseekV4IndexerCache
-from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheLayerConfig,
+    KVCacheSpec,
+)
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.core.kv_cache_compat import (
+    KVCacheLayerEntry,
+    make_mla_entry,
+    unwrap_layer_spec,
+)
 from vllm_torchtpu.kernels.deepseek_v4.compress_and_store import (
     config as compressor_config,
 )
@@ -185,7 +193,7 @@ def _indexer_jax(
 class VllmDeepseekV4IndexerCache(DeepseekV4IndexerCache):
     """Indexer K cache as a packed uint8 record on TPU."""
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def _build_indexer_entry(self) -> KVCacheLayerEntry:
         block_size = self.cache_config.block_size
         _, sublane_groups, packing, _ = get_kv_cache_shape(
             1,
@@ -193,7 +201,7 @@ class VllmDeepseekV4IndexerCache(DeepseekV4IndexerCache):
             128,
             KVLayout.SEQ_ALONG_LANE,
         )
-        return MLAAttentionSpec(
+        return make_mla_entry(
             block_size=block_size,
             num_kv_heads=1,
             head_size=sublane_groups * packing,
@@ -201,6 +209,14 @@ class VllmDeepseekV4IndexerCache(DeepseekV4IndexerCache):
             tokens_per_state=min(self.compress_ratio, block_size),
             alignment=None,
         )
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+        del vllm_config
+        return unwrap_layer_spec(self._build_indexer_entry())
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        del vllm_config
+        return cast(KVCacheLayerConfig, self._build_indexer_entry())
 
 
 class VllmDeepseekV4Indexer(DeepseekV4Indexer):

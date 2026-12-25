@@ -2384,6 +2384,15 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         self.non_causal_multi_token_decode = bool(
             kwargs.get("non_causal_multi_token_decode", False)
         )
+        # vLLM v0.35's MLAAttention.__init__ checks self.impl.is_sparse when
+        # use_sparse=True and passes indexer and topk_indices_buffer to impl_cls.
+        # Assign via __dict__ because MLAAttentionImpl.is_sparse is ClassVar[bool]
+        # while PallasMLAttentionBackendImpl serves both dense and sparse MLA.
+        self.__dict__["is_sparse"] = bool(
+            kwargs.get("use_sparse", False)
+            or kwargs.get("topk_indices_buffer") is not None
+            or kwargs.get("indexer") is not None
+        )
 
         parallel_config = getattr(
             get_current_vllm_config_or_none(), "parallel_config", None

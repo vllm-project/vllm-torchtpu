@@ -31,11 +31,11 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
 )
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
@@ -436,21 +436,18 @@ def _build_scheduler(max_num_batched_tokens: int, method: str) -> Scheduler:
     )
     num_blocks = 32
     vllm_config.cache_config.num_gpu_blocks = num_blocks
-    register_all_kvcache_specs(vllm_config)
+    layer_config = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=kv_block_size,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.float16,
+        )
+    )
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer0"],
-                FullAttentionSpec(
-                    block_size=kv_block_size,
-                    num_kv_heads=1,
-                    head_size=64,
-                    dtype=torch.float16,
-                ),
-            )
-        ],
+        kv_cache_groups=[KVCacheGroup.from_layers({"layer0": layer_config})],
     )
     scheduler = Scheduler(
         vllm_config=vllm_config,

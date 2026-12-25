@@ -29,12 +29,16 @@ from vllm.v1.core import kv_cache_coordinator, kv_cache_utils
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     MambaSpec,
-    SlidingWindowSpec,
 )
 from vllm.v1.request import Request
 
@@ -89,76 +93,90 @@ def _vllm_config(kv_transfer_config=None, pcp: int = 1, dcp: int = 1):
 
 def _manager(
     dcp: int,
-    eagle: bool = False,
+    lookahead: int = 0,
     layout: str = "internal_dcp",
     retention_interval: int | None = 0,
     vllm_config=None,
     vllm_dcp: int = 1,
 ) -> KVCacheManager:
     """Mamba state group at B, main-KV group at dcp*B (same page), and with
-    ``eagle`` an MTP-draft main-KV group at B. ``retention_interval`` is the
-    Mamba checkpoint retention (0, vLLM's default: only reachable boundaries;
-    None: every block, so decode leaves a checkpoint at each boundary it
-    crosses). ``vllm_dcp`` > 1 is vLLM's own DCP: the main-KV spec keeps B
-    per rank and vLLM scales it to dcp*B. The hit alignment is resolved as
-    the engine core does."""
+    ``lookahead`` > 0 an MTP-draft main-KV group at B. ``retention_interval``
+    is the Mamba checkpoint retention (0, vLLM's default: only reachable
+    boundaries; None: every block, so decode leaves a checkpoint at each
+    boundary it crosses). ``vllm_dcp`` > 1 is vLLM's own DCP: the main-KV spec
+    keeps B per rank and vLLM scales it to dcp*B. The hit alignment is resolved
+    as the engine core does."""
     init_none_hash(sha256)
     if vllm_dcp > 1:
         assert dcp == vllm_dcp and vllm_config is None
         vllm_config = _vllm_config(dcp=vllm_dcp)
-    attention = FullAttentionSpec(
+    attention_spec = AttentionSpec(
         block_size=dcp * B // vllm_dcp,
         num_kv_heads=1,
         head_size=64,
         dtype=torch.float32,
         dcp_sharded=vllm_dcp > 1,
     )
-    state = MambaSpec(
-        block_size=B,
-        shapes=((1, 64),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
-        page_size_padded=attention.page_size_bytes,
+    attention = FullAttentionManager.layer_config(attention_spec)
+    state = MambaManager.layer_config(
+        MambaSpec(
+            block_size=B,
+            shapes=((1, 64),),
+            dtypes=(torch.float32,),
+            page_size_padded=attention_spec.page_size_bytes,
+        ),
+        enable_prefix_caching=True,
     )
     groups = [
-        KVCacheGroupSpec(["state"], state),
-        KVCacheGroupSpec(["attention"], attention),
+        KVCacheGroup.from_layers({"state": state}),
+        KVCacheGroup.from_layers({"attention": attention}),
     ]
     if layout == "no_align_group":
         # A B-token full-attention group in place of the Mamba align group.
-        groups[0] = KVCacheGroupSpec(
-            ["local"],
-            FullAttentionSpec(
-                block_size=B,
-                num_kv_heads=1,
-                head_size=64,
-                dtype=torch.float32,
-                page_size_padded=attention.page_size_bytes,
-            ),
+        groups[0] = KVCacheGroup.from_layers(
+            {
+                "local": FullAttentionManager.layer_config(
+                    AttentionSpec(
+                        block_size=B,
+                        num_kv_heads=1,
+                        head_size=64,
+                        dtype=torch.float32,
+                        page_size_padded=attention_spec.page_size_bytes,
+                        dcp_sharded=False,
+                    )
+                )
+            }
         )
     elif layout == "sliding_window":
         # Prefix-cacheable, no fine-grained lookup, block != B.
         groups.append(
-            KVCacheGroupSpec(
-                ["window"],
-                SlidingWindowSpec(
-                    block_size=dcp * B,
-                    num_kv_heads=1,
-                    head_size=64,
-                    dtype=torch.float32,
-                    sliding_window=4 * dcp * B,
-                ),
+            KVCacheGroup.from_layers(
+                {
+                    "window": SlidingWindowManager.layer_config(
+                        AttentionSpec(
+                            block_size=dcp * B,
+                            num_kv_heads=1,
+                            head_size=64,
+                            dtype=torch.float32,
+                            dcp_sharded=False,
+                        ),
+                        sliding_window=4 * dcp * B,
+                    )
+                }
             )
         )
-    if eagle:
-        draft = FullAttentionSpec(
-            block_size=B,
-            num_kv_heads=1,
-            head_size=64,
-            dtype=torch.float32,
-            page_size_padded=attention.page_size_bytes,
+    if lookahead > 0:
+        draft = FullAttentionManager.layer_config(
+            AttentionSpec(
+                block_size=B,
+                num_kv_heads=1,
+                head_size=64,
+                dtype=torch.float32,
+                page_size_padded=attention_spec.page_size_bytes,
+                dcp_sharded=False,
+            )
         )
-        groups.append(KVCacheGroupSpec(["draft"], draft, is_eagle_group=True))
+        groups.append(KVCacheGroup.from_layers({"draft": draft}))
     config = KVCacheConfig(
         num_blocks=128,
         kv_cache_tensors=[],
@@ -177,18 +195,18 @@ def _manager(
         scheduler_block_size=dcp * B,
         hash_block_size=B,
         enable_caching=True,
-        use_eagle=eagle,
+        num_hash_lookahead_tokens=lookahead,
         dcp_world_size=vllm_dcp,
     )
 
 
-def _request(request_id: str, tokens: list[int]) -> Request:
+def _request(request_id: str, tokens: list[int], lookahead: int = 0) -> Request:
     return Request(
         request_id,
         tokens,
         SamplingParams(max_tokens=200),
         None,
-        block_hasher=get_request_block_hasher(B, sha256),
+        block_hasher=get_request_block_hasher(B, sha256, lookahead),
     )
 
 
@@ -284,25 +302,26 @@ def test_prompt_tail_hit_inside_dcp_block_with_cow(patched, monkeypatch, dcp):
 
 @pytest.mark.parametrize("fine", [True, False])
 def test_shared_prefix_hit_with_the_mtp_draft_group(patched, monkeypatch, fine):
-    # The MTP draft main-KV group is at B and is the only EAGLE group, so the
-    # EAGLE drop is one hash unit with the feature and one D*B block without
-    # it. D=4: at D=2 a prompt-tail hit minus one unit is a block multiple.
+    # The MTP draft main-KV group is at B and uses 1-token hash lookahead, so
+    # a shared prefix past the prompt-tail boundary hits that boundary with the
+    # feature and rounds down to a D*B block without it.
     dcp = 4
     _flags(monkeypatch, fine=fine)
-    manager = _manager(dcp, eagle=True)
+    manager = _manager(dcp, lookahead=1)
     coordinator = manager.coordinator
     assert coordinator.enable_partial_hash_hits == fine
     boundary = (2 * dcp - 1) * B
-    _run(manager, _request("a", list(range(boundary + 8))))
+    _run(manager, _request("a", list(range(boundary + 8)), lookahead=1))
     attention_a = coordinator.single_type_managers[1].req_to_blocks["a"]
     hit, copies = _run(
-        manager, _request("b", _shared_then_diverge(boundary + 4, boundary + 40))
+        manager,
+        _request("b", _shared_then_diverge(boundary + 4, boundary + 40), lookahead=1),
     )
     if not fine:
-        assert hit == 0
+        assert hit == dcp * B
         assert copies == []
         return
-    assert hit == boundary - B
+    assert hit == boundary
     assert hit % (dcp * B) != 0
     # One CoW: A's partially hit main-KV block into B's private block.
     attention_b = coordinator.single_type_managers[1].req_to_blocks["b"]
@@ -350,14 +369,28 @@ def test_sequence_tail_entry_after_free(patched, monkeypatch, seq_tail):
 
 @pytest.mark.parametrize("seq_tail", [True, False])
 def test_sequence_tail_needs_mamba_retention(patched, monkeypatch, seq_tail):
-    # vLLM's default retention 0 keeps no Mamba checkpoint at 3B after
-    # decode, so both arms hit at the 2B boundary.
+    # Under sparse retention (retention_interval=0), vLLM v0.35's MambaManager
+    # retains the latest decode-crossed boundary on free (7B here), while
+    # intermediate decode boundaries (5B, 6B) still have no Mamba checkpoint.
+    # A next turn sharing 5B+5 tokens therefore hits only 4B in both arms; one
+    # sharing 7B+5 hits 7B only with sequence-tail registration.
     _flags(monkeypatch, fine=True, seq_tail=seq_tail)
-    manager = _manager(2, retention_interval=0)
-    a = _seq_tail_turn(manager, 2 * B + 8, 3 * B + 5)
-    assert manager.block_pool.get_cached_block(a.block_hashes[2], [0]) is None
-    hit, _ = _run(manager, _request("b", list(a.all_token_ids[: 3 * B + 5]) + [7] * 30))
-    assert hit == 2 * B
+    manager = _manager(4, retention_interval=0)
+    a = _seq_tail_turn(manager, 4 * B + 8, 7 * B + 5)
+    assert manager.block_pool.get_cached_block(a.block_hashes[4], [0]) is None
+    assert manager.block_pool.get_cached_block(a.block_hashes[6], [0]) is not None
+    hit_mid, _ = _run(
+        manager, _request("b", list(a.all_token_ids[: 5 * B + 5]) + [7] * 30)
+    )
+    assert hit_mid == 4 * B
+    hit_tip, copies = _run(
+        manager, _request("c", list(a.all_token_ids[: 7 * B + 5]) + [8] * 30)
+    )
+    if seq_tail:
+        assert hit_tip == 7 * B
+        assert len(copies) == 1
+    else:
+        assert hit_tip == 4 * B
 
 
 def test_sequence_tail_keeps_every_boundary_at_dcp_4(patched, monkeypatch):
@@ -399,6 +432,24 @@ def test_sequence_tail_skips_upstream_partial_hits(patched, monkeypatch):
     assert manager.block_pool.get_cached_block(a.block_hashes[2], [1]) is None
 
 
+def test_sequence_tail_with_lookahead_skips_uncomputed_boundary(patched, monkeypatch):
+    # With 1-token hash lookahead (MTP), a request finishing at 7B computed
+    # tokens with one newly sampled (uncomputed) token has 7 block hashes,
+    # including 7B, but the lookahead token past 7B was never computed.
+    # Sequence-tail registration must subtract lookahead and register 6B only.
+    _flags(monkeypatch, fine=True, seq_tail=True)
+    manager = _manager(4, lookahead=1, retention_interval=None)
+    a = _request("a", list(range(7 * B)), lookahead=1)
+    _run(manager, a, decode=0)
+    assert a.num_computed_tokens == 7 * B
+    a.append_output_token_ids(10_000)
+    assert len(a.block_hashes) == 7
+    manager.free(a)
+    manager.new_step_starts()
+    assert manager.block_pool.get_cached_block(a.block_hashes[5], [1]) is not None
+    assert manager.block_pool.get_cached_block(a.block_hashes[6], [1]) is None
+
+
 @pytest.mark.parametrize("allow", [True, False])
 def test_allow_partial_hash_hits_false_keeps_hits_off(patched, monkeypatch, allow):
     # A caller that passes allow_partial_hash_hits=False (vLLM's simple KV
@@ -411,13 +462,12 @@ def test_allow_partial_hash_hits_false_keeps_hits_off(patched, monkeypatch, allo
         kv_cache_config=config,
         max_model_len=1024,
         max_in_flight_tokens=1024,
-        use_eagle=False,
         enable_caching=True,
         enable_kv_cache_events=False,
         dcp_world_size=1,
-        pcp_world_size=1,
         scheduler_block_size=2 * B,
         hash_block_size=B,
+        num_hash_lookahead_tokens=0,
         allow_partial_hash_hits=allow,
     )
     assert isinstance(coordinator, kv_cache_coordinator.HybridKVCacheCoordinator)
@@ -498,8 +548,6 @@ def test_scheduler_split_after_a_mid_block_hit(patched, monkeypatch, fine):
         block_size=dcp * B,
         hash_block_size=B,
         kv_cache_manager=manager,
-        use_eagle=False,
-        use_eagle_block_drop=False,
         num_hash_lookahead_tokens=0,
         max_num_scheduled_tokens=1024,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),

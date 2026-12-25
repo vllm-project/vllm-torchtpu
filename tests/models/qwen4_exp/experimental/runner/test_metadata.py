@@ -22,12 +22,11 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    MambaSpec,
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, MambaSpec
 
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from vllm_torchtpu.layers.core.attention_metadata import (
@@ -90,35 +89,29 @@ class TestStagedMetadataCopy:
             )
             block_tables.append(bt)
         runner.input_batch.block_table = block_tables
-        default_spec = FullAttentionSpec(
-            block_size=16,
-            num_kv_heads=2,
-            head_size=128,
-            dtype=torch.bfloat16,
-            page_size_padded=16384,
-        )
-        runner.kv_cache_config = KVCacheConfig(
-            num_blocks=max_num_blocks_per_req,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    layer_names=[f"attn.{gid}"], kv_cache_spec=default_spec
-                )
-                for gid in range(num_groups)
-            ],
-        )
+        runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[])
         return runner
 
+    def _set_kv_group(self, runner, gid, group):
+        groups = runner.kv_cache_config.kv_cache_groups
+        while len(groups) <= gid:
+            groups.append(None)
+        groups[gid] = group
+
     def _make_builder(self, runner, kv_cache_group_id=0):
-        spec = FullAttentionSpec(
+        spec = AttentionSpec(
             block_size=16,
             num_kv_heads=2,
             head_size=128,
             dtype=torch.bfloat16,
             page_size_padded=16384,
         )
-        runner.kv_cache_config.kv_cache_groups[kv_cache_group_id] = KVCacheGroupSpec(
-            layer_names=["attn.0"], kv_cache_spec=spec
+        self._set_kv_group(
+            runner,
+            kv_cache_group_id,
+            KVCacheGroup.from_layers(
+                {"attn.0": FullAttentionManager.layer_config(spec)}
+            ),
         )
         return AttentionMetadataBuilder(
             kv_cache_spec=spec,
@@ -136,8 +129,10 @@ class TestStagedMetadataCopy:
             dtypes=[torch.bfloat16, torch.float32],
             page_size_padded=16384,
         )
-        runner.kv_cache_config.kv_cache_groups[kv_cache_group_id] = KVCacheGroupSpec(
-            layer_names=["gdn.0"], kv_cache_spec=spec
+        self._set_kv_group(
+            runner,
+            kv_cache_group_id,
+            KVCacheGroup.from_layers({"gdn.0": MambaManager.layer_config(spec)}),
         )
         return AttentionMetadataBuilder(
             kv_cache_spec=spec,
@@ -697,16 +692,21 @@ class TestStagedMetadataCopy:
         def mamba(runner, gid, has_ckpt):
             spec = MambaSpec(
                 block_size=16,
-                shapes=[(4, 128), (8, 64, 32)],
-                dtypes=[torch.bfloat16, torch.float32],
+                shapes=((4, 128), (8, 64, 32)),
+                dtypes=(torch.bfloat16, torch.float32),
                 page_size_padded=16384,
-                mamba_cache_mode="align",
-                num_prefill_checkpoint_blocks=1 if has_ckpt else 0,
-                prefill_checkpoint_alignment=64 if has_ckpt else None,
             )
-            runner.kv_cache_config.kv_cache_groups[gid] = KVCacheGroupSpec(
-                layer_names=[f"gdn.{gid}"], kv_cache_spec=spec
+            group = KVCacheGroup.from_layers(
+                {
+                    f"gdn.{gid}": MambaManager.layer_config(
+                        spec,
+                        enable_prefix_caching=True,
+                        num_prefill_checkpoint_blocks=1 if has_ckpt else 0,
+                        prefill_checkpoint_alignment=64 if has_ckpt else None,
+                    )
+                }
             )
+            runner.kv_cache_config.kv_cache_groups.append(group)
             return AttentionMetadataBuilder(
                 kv_cache_spec=spec,
                 layer_names=[f"gdn.{gid}"],
@@ -722,7 +722,8 @@ class TestStagedMetadataCopy:
             )
             runner._unified_kv_layout = True
             runner._block_table_stage_cpu = None
-            builders = [self._make_builder(runner, kv_cache_group_id=0)] + [
+            attn_builder = self._make_builder(runner, kv_cache_group_id=0)
+            builders = [attn_builder] + [
                 mamba(runner, gid, has) for gid, has in enumerate(declares, start=1)
             ]
             groups = self._make_attn_groups(runner, builders)

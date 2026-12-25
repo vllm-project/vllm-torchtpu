@@ -47,7 +47,12 @@ ENGINE_ARGS = {
     "max_num_batched_tokens": 64,
     "gpu_memory_utilization": 0.6,
 }
-LORA_ARGS = {"enable_lora": True, "max_loras": 2, "max_lora_rank": RANK}
+LORA_ARGS = {
+    "enable_lora": True,
+    "max_loras": 2,
+    "max_lora_rank": RANK,
+    "enable_lora_embedding_modules": True,
+}
 
 PROMPTS = [
     "The capital of France is",

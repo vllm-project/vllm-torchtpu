@@ -69,7 +69,10 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasMLAttentionBackendImpl,
     VllmTPUDeepseekV32IndexerBackend,
 )
-from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+from vllm_torchtpu.layers.adapter.linear_common import (
+    KEEP_VLLM_LAYOUT_ATTR,
+    WEIGHT_FLIPPED_ATTR,
+)
 from vllm_torchtpu.layers.adapter.quantization.configs import should_quantize_on_load
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.dcp_indexer_cache import scatter_indexer_k_rows
@@ -1001,6 +1004,14 @@ class VllmTPUIndexer(Indexer):
         indexer.k_cache.head_dim = (
             indexer.head_dim + indexer.head_dim // indexer.quant_block_size
         )
+        # `init_indexer_wk_weights_proj` aliases `wk`/`weights_proj` into
+        # `wk_weights_proj.weight` (a plain tensor, not a Parameter) and
+        # `fuse_indexer_wk_weights_proj` copies them in vLLM's `[n_out, n_in]`
+        # layout during `process_weights_after_loading`.
+        for proj_name in ("wk", "weights_proj", "wk_weights_proj"):
+            proj = getattr(indexer, proj_name, None)
+            if proj is not None:
+                setattr(proj, KEEP_VLLM_LAYOUT_ATTR, True)
         return cast("VllmTPUIndexer", indexer)
 
     def _project_k(
@@ -1008,7 +1019,8 @@ class VllmTPUIndexer(Indexer):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """`(k_pe, k_nope, weights)`: K normed and split, before the rope."""
         # Fused wk + weights_proj: one GEMM, then split
-        kw, _ = self.wk_weights_proj(hidden_states)
+        wk_weights_proj = cast(torch.nn.Module, self.wk_weights_proj)
+        kw, _ = wk_weights_proj(hidden_states)
         k = kw[:, : self.head_dim]
         weights = kw[:, self.head_dim :]
 
@@ -1132,6 +1144,7 @@ class VllmTPUMLAAttention(MLAAttention):
                 attn_backend=attn_backend,
                 use_sparse=use_sparse,
                 indexer=indexer,
+                topk_indices_buffer=topk_indices_buffer,
                 **extra_impl_args,
             )
         finally:
@@ -1470,6 +1483,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None = None,
+        skip_o_proj: bool = False,
         prefill_group=None,
     ) -> torch.Tensor:
         if self.kimi_preprocess is not None:
@@ -1570,6 +1584,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             attn_out *= output_gate.sigmoid()
         elif self.g_proj is not None:
             attn_out *= self.g_proj(hidden_states)[0].sigmoid()
+        if skip_o_proj:
+            return attn_out
         if prefill_group is not None:
             return prefill_group.project_reduce_scatter(attn_out, self.o_proj)
         return self.o_proj(attn_out)[0]

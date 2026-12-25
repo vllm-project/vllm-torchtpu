@@ -105,7 +105,7 @@ class TestTpuCompilerCache:
         *,
         max_num_seqs=16,
         num_gpu_blocks=1024,
-        mamba_cache_mode="none",
+        enable_prefix_caching=False,
         prefix_match_unit=None,
     ):
         return SimpleNamespace(
@@ -113,7 +113,7 @@ class TestTpuCompilerCache:
                 resolved_gpu_memory_utilization=0.9,
                 num_gpu_blocks=num_gpu_blocks,
                 num_gpu_blocks_override=None,
-                mamba_cache_mode=mamba_cache_mode,
+                enable_prefix_caching=enable_prefix_caching,
                 mamba_block_size=3072,
                 prefix_match_unit=prefix_match_unit,
             ),
@@ -184,13 +184,13 @@ class TestTpuCompilerCache:
         ):
             disabled = compute_tpu_compilation_hash(self._config())
             enabled = compute_tpu_compilation_hash(
-                self._config(mamba_cache_mode="align")
+                self._config(enable_prefix_caching=True)
             )
             enabled_block_unit = compute_tpu_compilation_hash(
-                self._config(mamba_cache_mode="align", prefix_match_unit=3072)
+                self._config(enable_prefix_caching=True, prefix_match_unit=3072)
             )
             disabled_fine_unit = compute_tpu_compilation_hash(
-                self._config(mamba_cache_mode="align", prefix_match_unit=1024)
+                self._config(enable_prefix_caching=True, prefix_match_unit=1024)
             )
 
         assert disabled != enabled

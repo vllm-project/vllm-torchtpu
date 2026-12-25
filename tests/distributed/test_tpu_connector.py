@@ -36,10 +36,15 @@ import torch
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
+    KVCacheLayerConfig,
     MambaSpec,
 )
 from vllm.v1.request import RequestStatus
@@ -66,7 +71,6 @@ from .raiden_test_utils import (
     dsv4_kv_cache_groups,
     dsv4_materialization,
     glm_named_kv_caches,
-    uniform_type_group,
 )
 
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
@@ -105,20 +109,26 @@ def _with_overrides(params: dict[str, Any], overrides: dict[str, Any]):
     return {key: value for key, value in params.items() if value is not _MISSING}
 
 
+def _kv_cache_group(
+    layer_names: list[str], layer_config: KVCacheLayerConfig
+) -> KVCacheGroup:
+    return KVCacheGroup.from_layers({name: layer_config for name in layer_names})
+
+
+def _fa_layer_config(**kwargs: Any) -> KVCacheLayerConfig:
+    return FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16, **kwargs
+        )
+    )
+
+
 def _make_test_kv_cache_config() -> KVCacheConfig:
     return KVCacheConfig(
         num_blocks=0,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=["model.layers.0.self_attn"],
-                kv_cache_spec=FullAttentionSpec(
-                    block_size=16,
-                    num_kv_heads=1,
-                    head_size=8,
-                    dtype=torch.bfloat16,
-                ),
-            )
+            _kv_cache_group(["model.layers.0.self_attn"], _fa_layer_config())
         ],
     )
 
@@ -128,22 +138,12 @@ def _make_stage3_hybrid_kv_cache_config(
     fa_group_index: int = 2,
     num_speculative_blocks: int = 0,
 ) -> KVCacheConfig:
-    fa_group = KVCacheGroupSpec(
-        layer_names=["model.layers.2.self_attn"],
-        kv_cache_spec=FullAttentionSpec(
-            block_size=16,
-            num_kv_heads=1,
-            head_size=8,
-            dtype=torch.bfloat16,
-        ),
-    )
+    fa_group = _kv_cache_group(["model.layers.2.self_attn"], _fa_layer_config())
     mamba_groups = [
-        KVCacheGroupSpec(
-            layer_names=[f"model.layers.{index}.linear_attn"],
-            kv_cache_spec=MambaSpec(
-                block_size=16,
-                shapes=((1,),),
-                dtypes=(torch.bfloat16,),
+        _kv_cache_group(
+            [f"model.layers.{index}.linear_attn"],
+            MambaManager.layer_config(
+                MambaSpec(block_size=16, shapes=((1,),), dtypes=(torch.bfloat16,)),
                 num_speculative_blocks=num_speculative_blocks,
             ),
         )
@@ -166,7 +166,7 @@ def _mamba_only_groups():
     return [
         group
         for group in hybrid.kv_cache_groups
-        if isinstance(group.kv_cache_spec, MambaSpec)
+        if group.manager_config.manager_cls is MambaManager
     ]
 
 
@@ -199,7 +199,13 @@ def test_stage3_transfer_groups_keeps_each_groups_page_size(
 def test_stage3_transfer_groups_match_between_worker_and_scheduler_configs():
     groups = _make_stage3_dsv4_kv_cache_config().kv_cache_groups
     worker_groups = [
-        uniform_type_group(group.layer_names, group.kv_cache_spec) for group in groups
+        KVCacheGroup(
+            kv_cache_specs=dict(group.kv_cache_specs),
+            manager_config=group.manager_config,
+            block_size=group.block_size,
+            dcp_sharded=group.dcp_sharded,
+        )
+        for group in groups
     ]
     plan = _stage3_transfer_groups(worker_groups, multi_group=True)
     assert plan == _stage3_transfer_groups(groups, multi_group=True)
@@ -837,18 +843,22 @@ class TestTPUConnector:
 
     @patch(f"{_MOD}.TPURaidenConnectorWorker")
     @patch(f"{_MOD}.TPURaidenConnectorScheduler")
-    def test_stage3_worker_connector_finds_mamba_groups_under_the_wrapper(
+    def test_stage3_worker_connector_finds_mamba_groups_in_kv_cache_group(
         self, mock_raiden_sched_cls, mock_raiden_worker_cls, raiden_pd_env
     ):
-        """A worker's config can hold each group's specs under
-        `UniformTypeKVCacheSpecs`; the scheduler's never does."""
+        """A worker's config can hold per-layer specs inside `KVCacheGroup`."""
         cfg = _make_vllm_config(is_producer=True, pcp_size=8)
         bare = _make_stage3_hybrid_kv_cache_config(fa_group_index=2)
         cache_config = KVCacheConfig(
             num_blocks=0,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                uniform_type_group(group.layer_names, group.kv_cache_spec)
+                KVCacheGroup(
+                    kv_cache_specs=dict(group.kv_cache_specs),
+                    manager_config=group.manager_config,
+                    block_size=group.block_size,
+                    dcp_sharded=group.dcp_sharded,
+                )
                 for group in bare.kv_cache_groups
             ],
         )
@@ -2205,30 +2215,32 @@ def _synthetic_qwen35_unified_pool_materialization(*, tp_size: int, pcp_size: in
             gdn_name = gdn_names[group_ordinal * len(fa_names) + pool_index]
             named[gdn_name] = [pool]
 
-    fa_spec = FullAttentionSpec(
-        block_size=manager_block_tokens,
-        num_kv_heads=fa_kv_heads,
-        head_size=4,
-        dtype=torch.uint8,
-        page_size_padded=manager_page_bytes,
-    )
-    mamba_specs = [
-        MambaSpec(
+    fa_config = FullAttentionManager.layer_config(
+        AttentionSpec(
             block_size=manager_block_tokens,
-            shapes=((3, conv_dim), (value_heads, 2, 2)),
-            dtypes=(torch.bfloat16, torch.float32),
+            num_kv_heads=fa_kv_heads,
+            head_size=4,
+            dtype=torch.uint8,
             page_size_padded=manager_page_bytes,
+        )
+    )
+    mamba_configs = [
+        MambaManager.layer_config(
+            MambaSpec(
+                block_size=manager_block_tokens,
+                shapes=((3, conv_dim), (value_heads, 2, 2)),
+                dtypes=(torch.bfloat16, torch.float32),
+                page_size_padded=manager_page_bytes,
+            )
         )
         for _ in range(3)
     ]
     groups = (
-        KVCacheGroupSpec(layer_names=fa_names, kv_cache_spec=fa_spec),
+        _kv_cache_group(fa_names, fa_config),
         *(
-            KVCacheGroupSpec(
-                layer_names=gdn_names[
-                    index * len(fa_names) : (index + 1) * len(fa_names)
-                ],
-                kv_cache_spec=mamba_specs[index],
+            _kv_cache_group(
+                gdn_names[index * len(fa_names) : (index + 1) * len(fa_names)],
+                mamba_configs[index],
             )
             for index in range(3)
         ),
@@ -7135,7 +7147,7 @@ def test_block_major_layout_reaches_the_qwen35_manifest(monkeypatch):
     assert seen["raw_tensors"] == tuple(runner.kv_cache_raw_tensors)
 
 
-def test_hybrid_admission_numbers_mamba_groups_under_the_wrapper(monkeypatch):
+def test_hybrid_admission_numbers_mamba_groups_in_kv_cache_group(monkeypatch):
     monkeypatch.setattr(
         tpu_envs, "TPU_RAIDEN_CONTROLLER_ADDRESS", "controller.test:27000"
     )
@@ -7143,7 +7155,13 @@ def test_hybrid_admission_numbers_mamba_groups_under_the_wrapper(monkeypatch):
     bare = runner.kv_cache_config.kv_cache_groups
     runner.kv_cache_config = SimpleNamespace(
         kv_cache_groups=tuple(
-            uniform_type_group(group.layer_names, group.kv_cache_spec) for group in bare
+            KVCacheGroup(
+                kv_cache_specs=dict(group.kv_cache_specs),
+                manager_config=group.manager_config,
+                block_size=group.block_size,
+                dcp_sharded=group.dcp_sharded,
+            )
+            for group in bare
         )
     )
     seen = {}
@@ -9846,6 +9864,7 @@ class TestStage3HandoffAlign:
             ("destination_hash_block_size", -1),
             ("destination_num_hash_lookahead_tokens", -1),
             ("destination_drop_eagle_block", "false"),
+            ("destination_drop_eagle_block", True),
         ],
     )
     def test_invalid_destination_config_fails_at_startup(self, key, value):
@@ -9855,22 +9874,20 @@ class TestStage3HandoffAlign:
             TPURaidenConnectorScheduler(cfg)
 
     @pytest.mark.parametrize(
-        "length,unit,drop,lookahead,keep",
+        "length,unit,lookahead,keep",
         [
-            (33, 16, False, 0, 32),
-            (40, 16, False, 0, 32),
-            (40, 16, True, 0, 16),
-            (33, 16, False, 2, 16),
-            (16, 16, False, 0, 15),
-            (10, 16, False, 0, 9),
-            (31, 16, True, 0, 30),
-            (64, 16, False, 0, 48),
-            (48, 32, False, 0, 32),
-            (32, 0, False, 0, 31),
+            (33, 16, 0, 32),
+            (40, 16, 0, 32),
+            (33, 16, 2, 16),
+            (16, 16, 0, 15),
+            (10, 16, 0, 9),
+            (64, 16, 0, 48),
+            (48, 32, 0, 32),
+            (32, 0, 0, 31),
         ],
     )
     def test_mamba_truncation_aligns_and_refreshes_block_hashes(
-        self, monkeypatch, raiden_pd_env, length, unit, drop, lookahead, keep
+        self, monkeypatch, raiden_pd_env, length, unit, lookahead, keep
     ):
         from vllm.sampling_params import SamplingParams
         from vllm.utils.hashing import sha256
@@ -9883,7 +9900,6 @@ class TestStage3HandoffAlign:
         cfg.num_hash_lookahead_tokens = 1 if unit == 32 else 0
         cfg.kv_transfer_config.kv_connector_extra_config = {
             "destination_hash_block_size": unit,
-            "destination_drop_eagle_block": drop,
             "destination_num_hash_lookahead_tokens": lookahead,
         }
         cache = _make_stage3_hybrid_kv_cache_config()

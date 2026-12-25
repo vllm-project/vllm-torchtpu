@@ -46,7 +46,6 @@ def pool_config(tp=1, kv="fp8_e4m3", ssm="bfloat16"):
         block_size=128,
         cache_dtype=kv,
         enable_prefix_caching=True,
-        mamba_cache_mode="align",
         mamba_ssm_cache_dtype=ssm,
     )
     cache.kv_cache_layout = "BLHNC"
@@ -68,9 +67,12 @@ def pool_config(tp=1, kv="fp8_e4m3", ssm="bfloat16"):
     )
 
 
-@pytest.mark.parametrize("mode", ["align", "none"])
-def test_pool_initialize_builds_mamba_plan_from_materialized_layers(monkeypatch, mode):
-    from vllm.v1.kv_cache_interface import MambaSpec
+@pytest.mark.parametrize("enable_prefix_caching", [True, False])
+def test_pool_initialize_builds_mamba_plan_from_materialized_layers(
+    monkeypatch, enable_prefix_caching
+):
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec
 
     from vllm_torchtpu.kv_cache_materializer import MaterializedKVCache
     from vllm_torchtpu.models.qwen4_exp.experimental import pooled_cache
@@ -83,15 +85,18 @@ def test_pool_initialize_builds_mamba_plan_from_materialized_layers(monkeypatch,
         block_size=128,
         page_size_padded=256,
     )
+    mamba_cfg = MambaManager.layer_config(
+        spec, enable_prefix_caching=enable_prefix_caching
+    )
     groups = [
-        NS(kv_cache_spec=spec, layer_names=["gdn", "gdn.alias"]),
-        NS(kv_cache_spec=spec, layer_names=["ple"]),
+        KVCacheGroup.from_layers({"gdn": mamba_cfg, "gdn.alias": mamba_cfg}),
+        KVCacheGroup.from_layers({"ple": mamba_cfg}),
     ]
     config = NS(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups)
     runner = NS(
         device=torch.device("cpu"),
         vllm_config=NS(),
-        cache_config=NS(mamba_cache_mode=mode),
+        cache_config=NS(enable_prefix_caching=enable_prefix_caching),
         enforce_eager=True,
         _pool_block_split=1,
         may_reinitialize_input_batch=lambda *args: None,
@@ -108,7 +113,7 @@ def test_pool_initialize_builds_mamba_plan_from_materialized_layers(monkeypatch,
     cache.attn_groups = [
         [
             NS(
-                kv_cache_spec=g.kv_cache_spec,
+                kv_cache_spec=spec,
                 layer_names=g.layer_names,
                 metadata_builders=[],
             )
@@ -130,7 +135,7 @@ def test_pool_initialize_builds_mamba_plan_from_materialized_layers(monkeypatch,
     assert all(tensors[0] is raw for tensors in transfer_caches.values())
     assert runner.bm_pool_layout is None
     assert runner.kv_cache_raw_tensors[0] is raw
-    if mode == "align":
+    if enable_prefix_caching:
         assert runner._mamba_state_block_size == 128
         assert runner._pool_block_split == 2
         assert [gid for gid, tensors in runner._mamba_copy_plan] == [0, 1]
@@ -154,14 +159,13 @@ def test_native_pool_preserves_prefix_alignment_and_qsa_owner_aliases(
 
     cfg = pool_config(tp, kv, ssm)
     cfg.cache_config.enable_prefix_caching = prefix
-    cfg.cache_config.mamba_cache_mode = "align" if prefix else "none"
     layout, specs = pooled_cache_specs(cfg)
     cfg.cache_config.block_size = layout.block_size
     cfg.cache_config.mamba_block_size = (
         layout.block_size if prefix else cfg.model_config.max_model_len
     )
     groups = get_kv_cache_groups(cfg, specs)
-    native = get_kv_cache_config_from_groups(cfg, groups, 1024**3)
+    native = get_kv_cache_config_from_groups(cfg, groups, 1024**3 // layout.page_bytes)
     placements = layer_to_pool_index(native)
     scheduler = generate_scheduler_kv_cache_config([native])
     scheduler_block, _ = resolve_kv_cache_block_sizes(scheduler, cfg)
@@ -172,18 +176,20 @@ def test_native_pool_preserves_prefix_alignment_and_qsa_owner_aliases(
     )
     assert layout.page_bytes >= max(layout.gdn_state_bytes, layout.ple_state_bytes)
     assert layout.block_size % 128 == 0
-    assert {s.page_size_bytes for s in specs.values()} == {layout.page_bytes}
-    for spec in specs.values():
-        if isinstance(spec, MambaSpec):
-            assert spec.mamba_cache_mode == cfg.cache_config.mamba_cache_mode
-            assert spec.block_size == cfg.cache_config.mamba_block_size
+    assert {entry.spec.page_size_bytes for entry in specs.values()} == {
+        layout.page_bytes
+    }
+    for entry in specs.values():
+        if isinstance(entry.spec, MambaSpec):
+            assert entry.manager_config.params.enable_prefix_caching == prefix
+            assert entry.spec.block_size == cfg.cache_config.mamba_block_size
     for name in specs:
         if name.endswith(".self_attn"):
             owner, _ = layout.compressed_owner(name)
             assert (
                 placements[name] == placements[owner] == placements[name + ".raw_ring"]
             )
-            assert specs[name].block_size == specs[owner].block_size
+            assert specs[name].spec.block_size == specs[owner].spec.block_size
 
 
 def test_ple_geometry_can_determine_the_pool_page():
@@ -199,7 +205,7 @@ def test_ple_geometry_can_determine_the_pool_page():
 
 def test_pool_warmup_tables_match_native_ring_padding():
     """The first request supplied 256 ring integers to an 8-integer warmup."""
-    from vllm.v1.kv_cache_interface import MambaSpec
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
     from vllm_torchtpu.models.qwen4_exp.experimental.pooled_cache import (
@@ -215,19 +221,18 @@ def test_pool_warmup_tables_match_native_ring_padding():
     cfg.cache_config.block_size = cfg.cache_config.mamba_block_size = layout.block_size
     runner = NS(vllm_config=cfg, max_model_len=9216, device=torch.device("cpu"))
     cache = Qwen4ExpPooledCache(runner, model=None)
-    specs = [g.kv_cache_spec for g in cache.groups]
     native = MultiGroupBlockTable(
         max_num_reqs=8,
         max_num_batched_tokens=128,
         pin_memory=False,
         device=runner.device,
-        block_sizes=[s.block_size for s in specs],
-        max_num_blocks=[s.max_num_blocks_per_req(cfg, 9216) for s in specs],
+        block_sizes=[g.block_size for g in cache.groups],
+        max_num_blocks=[g.max_num_blocks_per_req(cfg, 9216) for g in cache.groups],
         slot_mapping_modes=[
             SlotMappingMode.NONE
-            if isinstance(s, MambaSpec)
+            if g.manager_cls is MambaManager
             else SlotMappingMode.TOKEN_TO_KV_SLOT
-            for s in specs
+            for g in cache.groups
         ],
     )
     metadata = AttentionMetadata(
@@ -240,7 +245,7 @@ def test_pool_warmup_tables_match_native_ring_padding():
     warmup = cache.dummy_metadata(metadata, active_rows=1)
     for gid, group in enumerate(cache.groups):
         item = warmup[group.layer_names[0]]
-        if isinstance(group.kv_cache_spec, MambaSpec):
+        if group.manager_cls is MambaManager:
             assert item.mamba_state_indices.shape == (8,)
         else:
             assert (
@@ -258,7 +263,7 @@ def test_pool_warmup_state_tables_match_serving(num_spec):
     serving stages. Here a mixed batch of three verify windows plus one
     prefill: attention tables take the served shape, state groups carry no
     prefill checkpoint (the tail fold is retired) and keep the window table."""
-    from vllm.v1.kv_cache_interface import MambaSpec
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
     from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
     from vllm_torchtpu.models.qwen4_exp.experimental.pooled_cache import (
@@ -280,34 +285,41 @@ def test_pool_warmup_state_tables_match_serving(num_spec):
         cfg.speculative_config = NS(num_speculative_tokens=num_spec)
     cache.groups = [
         replace(
-            g, kv_cache_spec=replace(g.kv_cache_spec, num_speculative_blocks=num_spec)
+            g,
+            manager_config=replace(
+                g.manager_config,
+                params=replace(
+                    g.manager_config.params, num_speculative_blocks=num_spec
+                ),
+            ),
         )
-        if isinstance(g.kv_cache_spec, MambaSpec)
+        if g.manager_cls is MambaManager
         else g
         for g in cache.groups
     ]
-    specs = [g.kv_cache_spec for g in cache.groups]
-    assert any(isinstance(s, MambaSpec) for s in specs)
+    assert any(g.manager_cls is MambaManager for g in cache.groups)
     assert all(
-        s.num_prefill_checkpoint_blocks == 0 for s in specs if isinstance(s, MambaSpec)
+        g.manager_config.params.num_prefill_checkpoint_blocks == 0
+        for g in cache.groups
+        if g.manager_cls is MambaManager
     )
     rows, window = 8, num_spec + 1
     # What `stage_block_table_uploads` hands each group in serving
     # (use_max_model_len: the BlockTable's own row width).
     # vLLM's GPUModelRunner.may_reinitialize_input_batch sizes each group's
-    # row as spec.max_num_blocks_per_req(vllm_config, max_model_len).
+    # row as group.max_num_blocks_per_req(vllm_config, max_model_len).
     table_kwargs = dict(
         max_num_reqs=rows,
         max_num_batched_tokens=128,
         pin_memory=False,
         device=runner.device,
-        block_sizes=[s.block_size for s in specs],
-        max_num_blocks=[s.max_num_blocks_per_req(cfg, 9216) for s in specs],
+        block_sizes=[g.block_size for g in cache.groups],
+        max_num_blocks=[g.max_num_blocks_per_req(cfg, 9216) for g in cache.groups],
         slot_mapping_modes=[
             SlotMappingMode.NONE
-            if isinstance(s, MambaSpec)
+            if g.manager_cls is MambaManager
             else SlotMappingMode.TOKEN_TO_KV_SLOT
-            for s in specs
+            for g in cache.groups
         ],
     )
     accepted = inspect.signature(MultiGroupBlockTable.__init__).parameters
@@ -330,7 +342,7 @@ def test_pool_warmup_state_tables_match_serving(num_spec):
     for gid, group in enumerate(cache.groups):
         item = warmup[group.layer_names[0]]
         served = native[gid].get_cpu_tensor().flatten().shape
-        if not isinstance(group.kv_cache_spec, MambaSpec):
+        if group.manager_cls is not MambaManager:
             assert item.block_tables.shape == served
             continue
         assert item.mamba_state_indices.shape == (rows,)
@@ -419,8 +431,6 @@ def packed_config(*, spec_tokens=3, tp=8):
     cfg.speculative_config = NS(
         num_speculative_tokens=spec_tokens,
         method="mtp",
-        use_eagle=lambda: True,
-        use_eagle_block_drop=lambda: True,
     )
     return cfg
 
@@ -448,7 +458,7 @@ def test_packed_compressed_keys_share_owner_pages_including_mtp():
     assert owners == [
         attention[i] + ".compressed_k" for i in range(0, len(attention), slots)
     ]
-    assert all(isinstance(specs[n], MLAAttentionSpec) for n in owners)
+    assert all(isinstance(specs[n].spec, MLAAttentionSpec) for n in owners)
     cfg.cache_config.block_size = layout.block_size
     cfg.cache_config.mamba_block_size = layout.block_size
     groups = get_kv_cache_groups(cfg, specs)
@@ -537,7 +547,8 @@ def unpaired_config(monkeypatch, **features):
 
 
 def test_paired_main_kv_pairs_target_layers_and_keeps_mtp_pages(monkeypatch):
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
     from vllm_torchtpu.models.qwen4_exp.experimental.pool_layout import (
         check_packed_compressed_groups,
@@ -560,7 +571,11 @@ def test_paired_main_kv_pairs_target_layers_and_keeps_mtp_pages(monkeypatch):
     assert owners == targets[::2] + attention[-1:]
     assert set(unpaired) - set(specs) == set(targets[1::2])
     assert all(specs[n] == unpaired[n] for n in specs)
-    assert all(isinstance(specs[n], FullAttentionSpec) for n in owners)
+    assert all(
+        specs[n].manager_cls is FullAttentionManager
+        and isinstance(specs[n].spec, AttentionSpec)
+        for n in owners
+    )
     assert replace(layout, main_owners=()) == unpaired_layout
     cfg.cache_config.block_size = layout.block_size
     cfg.cache_config.mamba_block_size = layout.block_size
@@ -708,14 +723,17 @@ def test_main_kv_dcp_doubles_only_target_main_kv_spans(monkeypatch, pair):
     draft = "mtp.layers.48.self_attn"
     targets = [n for n in specs if n.endswith(".self_attn") and n != draft]
     assert set(layout.main_dcp_owners) == set(targets) and targets
-    for name, spec in specs.items():
+    for name, entry in specs.items():
+        spec = entry.spec
         assert spec.page_size_bytes == layout.page_bytes, name
         if name in targets:
             assert (spec.block_size, spec.tokens_per_state) == (2 * B, 2), name
-            assert replace(spec, block_size=B, tokens_per_state=1) == off[name], name
+            assert replace(spec, block_size=B, tokens_per_state=1) == off[name].spec, (
+                name
+            )
         else:
-            assert spec == off[name], name
-    assert specs[draft].block_size == B
+            assert entry == off[name], name
+    assert specs[draft].spec.block_size == B
 
 
 @pytest.mark.parametrize("pair", [False, True])
@@ -729,9 +747,15 @@ def test_mtp_kv_dcp_doubles_the_draft_main_kv_span_too(monkeypatch, pair):
     B = layout.block_size
     draft = "mtp.layers.48.self_attn"
     assert draft in layout.main_dcp_owners
-    assert (specs[draft].block_size, specs[draft].tokens_per_state) == (2 * B, 2)
-    assert specs[draft].page_size_bytes == layout.page_bytes
-    assert replace(specs[draft], block_size=B, tokens_per_state=1) == target_only[draft]
+    assert (specs[draft].spec.block_size, specs[draft].spec.tokens_per_state) == (
+        2 * B,
+        2,
+    )
+    assert specs[draft].spec.page_size_bytes == layout.page_bytes
+    assert (
+        replace(specs[draft].spec, block_size=B, tokens_per_state=1)
+        == target_only[draft].spec
+    )
     assert {n: s for n, s in specs.items() if n != draft} == {
         n: s for n, s in target_only.items() if n != draft
     }
@@ -744,7 +768,7 @@ def test_main_kv_dcp_schedules_lcm_and_hashes_gcd_blocks(monkeypatch):
     cfg.cache_config.block_size = B
     cfg.cache_config.mamba_block_size = B
     groups = get_kv_cache_groups(cfg, specs)
-    native = get_kv_cache_config_from_groups(cfg, groups, 1024**3)
+    native = get_kv_cache_config_from_groups(cfg, groups, 1024**3 // layout.page_bytes)
     placements = layer_to_pool_index(native)
     scheduler = generate_scheduler_kv_cache_config([native])
     assert resolve_kv_cache_block_sizes(scheduler, cfg) == (2 * B, B)
@@ -752,7 +776,7 @@ def test_main_kv_dcp_schedules_lcm_and_hashes_gcd_blocks(monkeypatch):
     for name in layout.main_dcp_owners:
         owner, _ = layout.compressed_owner(name)
         assert placements[name] == placements[owner] == placements[name + ".raw_ring"]
-    main = {g.layer_names[0] for g in groups if g.kv_cache_spec.block_size == 2 * B}
+    main = {g.layer_names[0] for g in groups if g.block_size == 2 * B}
     assert main and main <= set(layout.main_dcp_owners)
 
 
@@ -780,27 +804,35 @@ def test_main_kv_dcp_rejects_an_unsupported_prefill_tile_at_init(monkeypatch):
 def test_main_kv_dcp_pool_geometry_keeps_the_page(monkeypatch):
     """The unified pool's page shape comes from a one-row-per-token attention
     spec, or from the split spec's B stored rows: never 2B rows."""
-    from vllm.v1.kv_cache_interface import MambaSpec
+    from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec
 
     from vllm_torchtpu.kv_cache_materializer import _pool_attention_geometry
 
     layout, specs = pooled_cache_specs(dcp_config(monkeypatch))
     B = layout.block_size
     target, draft = layout.main_dcp_owners[0], "mtp.layers.48.self_attn"
-    mamba = next(s for s in specs.values() if isinstance(s, MambaSpec))
-    config = NS(kv_cache_groups=[NS(kv_cache_spec=mamba)])
+    mamba_entry = next(s for s in specs.values() if isinstance(s.spec, MambaSpec))
+    config = NS(
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({target: specs[target]}),
+            KVCacheGroup.from_layers({draft: specs[draft]}),
+            KVCacheGroup.from_layers({"gdn": mamba_entry}),
+        ]
+    )
 
     def group(gid, name):
-        return NS(kv_cache_spec=specs[name], kv_cache_group_id=gid, backend="pallas")
+        return NS(
+            kv_cache_spec=specs[name].spec, kv_cache_group_id=gid, backend="pallas"
+        )
 
     spec, _, kernel = _pool_attention_geometry(
         config, [[group(0, target)], [group(1, draft)]], {0: 2 * B, 1: B}
     )
-    assert spec is specs[draft] and kernel == B
+    assert spec is specs[draft].spec and kernel == B
     spec, _, kernel = _pool_attention_geometry(config, [[group(0, target)]], {0: 2 * B})
     assert (spec.block_size, spec.tokens_per_state, kernel) == (B, 1, B)
     assert spec.page_size_bytes == layout.page_bytes
-    assert replace(spec, block_size=2 * B, tokens_per_state=2) == specs[target]
+    assert replace(spec, block_size=2 * B, tokens_per_state=2) == specs[target].spec
 
 
 @pytest.mark.parametrize("dcp", ["1", "2"])
@@ -822,7 +854,7 @@ def test_main_kv_dcp_allocation_and_prefix_hits_align_to_scheduler_blocks(
     cfg.cache_config.block_size = B
     cfg.cache_config.mamba_block_size = B
     groups = get_kv_cache_groups(cfg, specs)
-    native = get_kv_cache_config_from_groups(cfg, groups, 1024**3)
+    native = get_kv_cache_config_from_groups(cfg, groups, 1024**3 // layout.page_bytes)
     scheduler = generate_scheduler_kv_cache_config([native])
     scheduler_block, hash_block = resolve_kv_cache_block_sizes(scheduler, cfg)
     assert (scheduler_block, hash_block) == (D * B, B)
@@ -855,11 +887,11 @@ def test_main_kv_dcp_allocation_and_prefix_hits_align_to_scheduler_blocks(
     for g, m in zip(
         scheduler.kv_cache_groups, manager.coordinator.single_type_managers
     ):
-        spec = g.kv_cache_spec
+        spec = next(iter(g.kv_cache_specs.values()))
         if isinstance(spec, MambaSpec) or g.layer_names[0].endswith(".raw_ring"):
             continue
         blocks = len(m.req_to_blocks["a"])
-        assert blocks == -(-len(prompt) // spec.block_size), g.layer_names
+        assert blocks == -(-len(prompt) // g.block_size), g.layer_names
     manager.free(first)
     manager.new_step_starts()  # the repeated prompt arrives in a later step
     second = request("b")

@@ -14,6 +14,7 @@
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from typing import Any, cast
 
 import torch
 from vllm.config import VllmConfig, set_current_vllm_config
@@ -83,7 +84,7 @@ def normalize_kv_cache_specs_for_tpu[T: KVCacheLayerEntry](
     row_compressing = sorted(
         name
         for name, entry in kv_cache_specs.items()
-        if name not in exempt and compresses_rows(unwrap_layer_spec(entry))
+        if name not in exempt and compresses_rows(entry)
     )
     if row_compressing and not (
         enable_unified_kv_layout
@@ -109,7 +110,7 @@ def normalize_kv_cache_specs_for_tpu[T: KVCacheLayerEntry](
             normalized[layer_name] = entry
             continue
         norm_spec = _normalize_one_spec(
-            unwrap_layer_spec(entry),
+            entry,
             kv_cache_dtype,
             attention_backend=attention_backend,
             pin_page_size=pin_page_size,
@@ -165,7 +166,10 @@ def packed_attention_block_sizes(
     named: dict[str, KVCacheLayerEntry] = {str(i): s for i, s in enumerate(specs)}
     if can_layers_share_block_table(named):
         return None
-    unified = unify_kv_cache_spec_page_size(named)
+    # vLLM v0.35's `unify_kv_cache_spec_page_size` accepts
+    # `dict[str, KVCacheLayerConfig]`; narrow from `KVCacheLayerEntry` for
+    # static type checking.
+    unified = unify_kv_cache_spec_page_size(cast(Any, named))
     block_sizes: dict[int, int] = {}
     unified_specs: list[KVCacheSpec] = []
     for original_entry, unified_entry in zip(specs, unified.values()):
@@ -409,12 +413,13 @@ def _is_deepseek_v32_indexer_spec(spec: KVCacheSpec) -> bool:
 
 
 def _normalize_one_spec(
-    spec: KVCacheSpec,
+    entry: KVCacheLayerEntry,
     kv_cache_dtype: torch.dtype,
     *,
     attention_backend: type[PallasAttentionBackend] | None,
     pin_page_size: bool = True,
 ) -> KVCacheSpec:
+    spec = unwrap_layer_spec(entry)
     if not isinstance(spec, AttentionSpec):
         return spec
 
@@ -439,7 +444,7 @@ def _normalize_one_spec(
         assert attention_backend is not None
         backend = attention_backend
     page_size = backend.get_kv_cache_page_size_bytes(
-        stored_rows(spec),
+        stored_rows(entry),
         spec.num_kv_heads,
         spec.head_size,
         kv_cache_dtype,

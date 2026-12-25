@@ -211,9 +211,12 @@ def test_maybe_patch_qwen3_vl_hf_text_keeps_video_outputs(
     monkeypatch.setattr(tokenizer_cls, "__call__", tokenize)
     want = run()
     calls = len(tokenized)
+    assert calls > 0
     assert patch.maybe_patch_qwen3_vl_hf_text(model_config) is None
     got = run()
-    assert len(tokenized) - calls == calls - 1  # the video's text is not tokenized
+    # Both the video call (via call_hf_processor) and the non-video image call
+    # (which vLLM v0.35+ passes with video=0) skip HF text tokenization.
+    assert len(tokenized) == calls
     _assert_same_outputs(got, want, ["image", "video"])
 
 

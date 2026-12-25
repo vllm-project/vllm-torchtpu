@@ -972,34 +972,47 @@ def test_padding_state_switches_keep_the_shared_mask_values(
 def _tail_fold_kv_cache_config(
     *, alignments=(64, 64), block_sizes=(256, 256), hash_block_size=1024
 ):
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
+        AttentionSpec,
         KVCacheConfig,
-        KVCacheGroupSpec,
+        KVCacheGroup,
         MambaSpec,
     )
 
     groups = [
-        KVCacheGroupSpec(
-            ["attn.0"],
-            FullAttentionSpec(
-                block_size=256, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
-            ),
+        KVCacheGroup.from_layers(
+            {
+                "attn.0": FullAttentionManager.layer_config(
+                    AttentionSpec(
+                        block_size=256,
+                        num_kv_heads=1,
+                        head_size=128,
+                        dtype=torch.bfloat16,
+                    )
+                )
+            }
         )
     ]
     for gid, (alignment, block_size) in enumerate(zip(alignments, block_sizes)):
         groups.append(
-            KVCacheGroupSpec(
-                [f"gdn.{gid}"],
-                MambaSpec(
-                    block_size=block_size,
-                    shapes=((3, 768), (4, 128, 128)),
-                    dtypes=(torch.bfloat16, torch.float32),
-                    mamba_cache_mode="align",
-                    num_speculative_blocks=1,
-                    num_prefill_checkpoint_blocks=0 if alignment is None else 1,
-                    prefill_checkpoint_alignment=alignment,
-                ),
+            KVCacheGroup.from_layers(
+                {
+                    f"gdn.{gid}": MambaManager.layer_config(
+                        MambaSpec(
+                            block_size=block_size,
+                            shapes=((3, 768), (4, 128, 128)),
+                            dtypes=(torch.bfloat16, torch.float32),
+                        ),
+                        enable_prefix_caching=True,
+                        num_speculative_blocks=1,
+                        num_prefill_checkpoint_blocks=0 if alignment is None else 1,
+                        prefill_checkpoint_alignment=alignment,
+                    )
+                }
             )
         )
     config = KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups)
@@ -1015,7 +1028,7 @@ def _tail_fold_steps(monkeypatch, *, enabled=True, lookahead=0):
         _prefill_ckpt_units=None,
         max_num_reqs=4,
         vllm_config=SimpleNamespace(
-            speculative_config=SimpleNamespace(use_eagle_block_drop=lambda: True),
+            speculative_config=SimpleNamespace(),
             num_hash_lookahead_tokens=lookahead,
         ),
     )
@@ -1034,8 +1047,6 @@ def test_tail_fold_places_the_checkpoints_with_the_engine_core_units(
         cache_hit_alignment_tokens=1024,
         mamba_block_size=512,  # the Mamba block across the PCP group
         alignment=64,
-        # Dropped with the EAGLE block unless the hash looks ahead.
-        drop_eagle_block=not lookahead,
         num_hash_lookahead_tokens=lookahead,
     )
     offsets = s.runner._prefill_ckpt_offsets_cpu
@@ -1055,7 +1066,7 @@ def _shared_units(monkeypatch, config, lookahead):
     runner = SimpleNamespace(
         max_num_reqs=4,
         vllm_config=SimpleNamespace(
-            speculative_config=SimpleNamespace(use_eagle_block_drop=lambda: True),
+            speculative_config=SimpleNamespace(),
             num_hash_lookahead_tokens=lookahead,
         ),
     )

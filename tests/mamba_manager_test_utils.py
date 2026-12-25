@@ -33,10 +33,14 @@ from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
     init_none_hash,
 )
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     MambaSpec,
 )
 from vllm.v1.request import Request
@@ -66,7 +70,6 @@ class Geometry:
     block: int
     hash_block: int
     spec_blocks: int
-    eagle: bool
     budget: int
     retention: int | None
     lookahead: int = 0
@@ -87,27 +90,32 @@ class Geometry:
 
 def make_kv_cache_manager(geometry: Geometry, num_blocks: int = 4096) -> KVCacheManager:
     init_none_hash(sha256)
-    mamba = MambaSpec(
-        block_size=geometry.block,
-        shapes=((1,), (1,)),
-        dtypes=(torch.float32, torch.float32),
-        mamba_cache_mode="align",
+    mamba = MambaManager.layer_config(
+        MambaSpec(
+            block_size=geometry.block,
+            shapes=((1,), (1,)),
+            dtypes=(torch.float32, torch.float32),
+        ),
+        enable_prefix_caching=True,
         num_speculative_blocks=geometry.spec_blocks,
         num_prefill_checkpoint_blocks=1,
         prefill_checkpoint_alignment=PREFILL_CHECKPOINT_ALIGNMENT,
     )
-    attention = FullAttentionSpec(
-        block_size=geometry.attention_block or geometry.hash_block,
-        num_kv_heads=1,
-        head_size=1,
-        dtype=torch.float32,
+    attention = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=geometry.attention_block or geometry.hash_block,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float32,
+            dcp_sharded=False,
+        )
     )
     config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(["attn"], attention),
-            KVCacheGroupSpec(["gdn"], mamba),
+            KVCacheGroup.from_layers({"attn": attention}),
+            KVCacheGroup.from_layers({"gdn": mamba}),
         ],
         prefix_cache_retention_interval=geometry.retention,
     )
@@ -133,8 +141,6 @@ def make_kv_cache_manager(geometry: Geometry, num_blocks: int = 4096) -> KVCache
         scheduler_block_size=geometry.scheduler_block,
         hash_block_size=geometry.hash_block,
         enable_caching=True,
-        # The scheduler passes use_eagle_block_drop, True under MTP.
-        use_eagle=geometry.eagle,
         enable_kv_cache_events=True,
         num_hash_lookahead_tokens=geometry.lookahead,
     )
@@ -175,8 +181,6 @@ class Lockstep:
             block_size=geometry.scheduler_block,
             hash_block_size=geometry.hash_block,
             kv_cache_manager=self.manager,
-            use_eagle=geometry.eagle,
-            use_eagle_block_drop=geometry.eagle,
             num_hash_lookahead_tokens=geometry.lookahead,
             max_num_scheduled_tokens=geometry.budget,
             scheduler_config=SimpleNamespace(
@@ -199,7 +203,6 @@ class Lockstep:
             ),
             mamba_block_size=geometry.block,
             alignment=PREFILL_CHECKPOINT_ALIGNMENT,
-            drop_eagle_block=geometry.eagle,
             num_hash_lookahead_tokens=geometry.lookahead,
         )
         self.requests: dict[str, Request] = {}
@@ -451,7 +454,9 @@ def run_scenario(lockstep: Lockstep, seed: int) -> None:
 
     def new_request(num_tokens: int, tokens=None) -> Request:
         token_ids = (tokens or base)[:num_tokens]
-        return make_request(f"r{next(counter)}", token_ids, hash_block)
+        return make_request(
+            f"r{next(counter)}", token_ids, hash_block, lookahead=geometry.lookahead
+        )
 
     # Two copies of one prompt admitted together, so neither hits the other.
     first, twin = new_request(length), new_request(length)

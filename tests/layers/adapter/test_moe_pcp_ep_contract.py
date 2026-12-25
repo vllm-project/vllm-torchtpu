@@ -17,7 +17,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
-from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEParallelConfig,
+    RoutedScaleMode,
+)
 from vllm.model_executor.layers.fused_moe.runner import moe_runner as moe_runner_mod
 
 import vllm_torchtpu.envs as envs
@@ -178,6 +181,7 @@ def _make_rank_zero_runner():
     runner.routed_input_transform = None
     runner.routed_output_transform = None
     runner.routed_scaling_factor = 1.0
+    runner.routed_scale_mode = RoutedScaleMode.ROUTER
     runner.layer_name = "contract_test.moe"
     runner._sequence_parallel_context = contextlib.nullcontext
     runner._forward_entry = moe_runner_mod._moe_forward

@@ -20,7 +20,8 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
 from vllm_torchtpu.runner import model_adapters, tpu_runner
 from vllm_torchtpu.runner.model_adapters import (
@@ -194,13 +195,14 @@ def test_registered_warmup_failure_hook_runs_at_its_call_site(
     def execute_model(so):
         raise error("warmup step failed")
 
-    spec = FullAttentionSpec(
+    spec = AttentionSpec(
         block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
+    group = KVCacheGroup.from_layers({"attn": FullAttentionManager.layer_config(spec)})
     runner = NS(
         max_model_len=40960,
         speculative_config=NS(num_speculative_tokens=3),
-        kv_cache_config=NS(num_blocks=4096, kv_cache_groups=[NS(kv_cache_spec=spec)]),
+        kv_cache_config=NS(num_blocks=4096, kv_cache_groups=[group]),
         vllm_config=NS(parallel_config=NS(decode_context_parallel_size=1)),
         execute_model=execute_model,
         sample_tokens=lambda _: None,

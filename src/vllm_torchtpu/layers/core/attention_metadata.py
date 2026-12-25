@@ -37,7 +37,6 @@ from vllm_torchtpu.core.kv_cache_compat import (
     get_mamba_num_prefill_checkpoint_blocks,
     get_mamba_num_speculative_blocks,
     group_max_num_blocks_per_req,
-    group_representative_entry,
     is_uniform_type_spec,
 )
 from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
@@ -499,11 +498,10 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         # (None otherwise) so _gather_prefill_ckpt_ids knows how many trailing
         # speculative columns to scan for relocated blocks.
         kv_group = runner.kv_cache_config.kv_cache_groups[kv_cache_group_id]
-        kv_entry = group_representative_entry(kv_group)
         self.prefill_ckpt_spec_blocks: int | None = (
-            get_mamba_num_speculative_blocks(kv_entry)
+            get_mamba_num_speculative_blocks(kv_group)
             if self.is_mamba_group
-            and get_mamba_num_prefill_checkpoint_blocks(kv_entry) > 0
+            and get_mamba_num_prefill_checkpoint_blocks(kv_group) > 0
             else None
         )
         self.has_prefill_ckpt_blocks = self.prefill_ckpt_spec_blocks is not None
@@ -588,7 +586,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
                 # `num_speculative_blocks` (= window - 1) checkpoint blocks
                 # after the request's positional state block, so a mamba row
                 # is that much wider than the positional part alone. This
-                # mirrors `MambaSpec.max_num_blocks_per_req`, which the
+                # mirrors `MambaManager.max_num_blocks_per_req`, which the
                 # use_max_model_len branch above already gets for free.
                 # Without it the row stops short of the checkpoint group and
                 # `in_row` below silently redirects checkpoints to the null

@@ -100,7 +100,6 @@ from vllm_torchtpu.core.kv_cache_compat import (
     group_block_size,
     group_layer_page_size_bytes,
     group_max_num_blocks_per_req,
-    group_representative_entry,
     group_representative_spec,
     is_mamba_entry,
 )
@@ -258,6 +257,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUCopyState,
     AsyncTPUModelRunnerOutput,
     LogprobsChunk,
+    TPUModelRunnerOutput,
     compiled_extract_draft_token_ids,
     compiled_subtract_num_rejected_tokens,
     compiled_subtract_rejected_packed,
@@ -276,6 +276,7 @@ from vllm_torchtpu.spec_decode.dflash2_architectures import (
 )
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer, sampling_drafter
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+from vllm_torchtpu.spec_decode.methods import use_eagle
 from vllm_torchtpu.spec_decode.proposer_registry import build_draft_proposer
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
@@ -931,10 +932,7 @@ class TPUModelRunner(GPUModelRunner):
         """
         if not self.speculative_config or not self._pp_is_last:
             return False
-        return (
-            self.speculative_config.use_eagle()
-            or self.speculative_config.method == "dflash"
-        )
+        return use_eagle(self.speculative_config)
 
     @property
     def _fence_spec_kv_under_token_copy(self) -> bool:
@@ -1750,7 +1748,7 @@ class TPUModelRunner(GPUModelRunner):
                 self.drafter = _dflash_proposer_cls(archs)(self, self.vllm_config)
             elif self.speculative_config.method == "dspark":
                 self.drafter = DSparkProposer(self, self.vllm_config)
-            elif self.speculative_config.use_eagle():
+            elif use_eagle(self.speculative_config):
                 # A model directory may supply its own proposer for its draft
                 # architecture; none registered builds the shared one.
                 self.drafter = build_draft_proposer(self, self.vllm_config)
@@ -2236,6 +2234,9 @@ class TPUModelRunner(GPUModelRunner):
 
     # KV-cache spec derivation, sizing and allocation live on
     # `self.kv_cache_manager` now; these forward the runner's existing callers.
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerEntry]:
+        return self.get_kv_cache_spec()
+
     def get_kv_cache_spec(self) -> dict[str, KVCacheLayerEntry]:
         if self.pcp_manager is not None:
             # After the model is built, before any compile.
@@ -2282,9 +2283,8 @@ class TPUModelRunner(GPUModelRunner):
 
         They must match the engine core's: the hash block and cache-hit
         alignment it resolved into kv_cache_config, the Mamba block at the
-        column stride the metadata builder reads the block table with, the eagle
-        bit including the TPU override, and the lookahead block hashes, which
-        replace the eagle drop.
+        column stride the metadata builder reads the block table with, and the
+        lookahead block hashes.
         """
         self._prefill_ckpt_units = None
         self._prefill_ckpt_offsets_cpu = None
@@ -2294,17 +2294,13 @@ class TPUModelRunner(GPUModelRunner):
         ckpt_groups = [
             group
             for group in kv_cache_config.kv_cache_groups
-            if is_mamba_entry(group_representative_entry(group))
-            and get_mamba_num_prefill_checkpoint_blocks(
-                group_representative_entry(group)
-            )
-            > 0
+            if is_mamba_entry(group)
+            and get_mamba_num_prefill_checkpoint_blocks(group) > 0
         ]
         if not ckpt_groups:
             return
         alignments = {
-            get_mamba_prefill_checkpoint_alignment(group_representative_entry(group))
-            for group in ckpt_groups
+            get_mamba_prefill_checkpoint_alignment(group) for group in ckpt_groups
         }
         block_sizes = {group_block_size(group) for group in ckpt_groups}
         if len(alignments) != 1 or len(block_sizes) != 1:
@@ -2326,20 +2322,13 @@ class TPUModelRunner(GPUModelRunner):
                 f"kv_cache_config; got {hash_block_size=} "
                 f"{cache_hit_alignment_tokens=}."
             )
-        speculative_config = self.vllm_config.speculative_config
-        num_hash_lookahead_tokens = self.vllm_config.num_hash_lookahead_tokens
         units = PrefillCheckpointUnits(
             hash_block_size=hash_block_size,
             cache_hit_alignment_tokens=cache_hit_alignment_tokens,
             mamba_block_size=group_block_size(ckpt_groups[0])
             * get_pcp_group().world_size,
             alignment=alignment,
-            drop_eagle_block=(
-                speculative_config is not None
-                and speculative_config.use_eagle_block_drop()
-                and not num_hash_lookahead_tokens
-            ),
-            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            num_hash_lookahead_tokens=self.vllm_config.num_hash_lookahead_tokens,
         )
         self._prefill_ckpt_units = units
         self._prefill_ckpt_offsets_cpu = torch.zeros(
@@ -2348,12 +2337,11 @@ class TPUModelRunner(GPUModelRunner):
         logger.info(
             "GDN internal prefill checkpoints enabled: hash_block_size=%d "
             "cache_hit_alignment_tokens=%d mamba_block_size=%d alignment=%d "
-            "drop_eagle_block=%s num_hash_lookahead_tokens=%d",
+            "num_hash_lookahead_tokens=%d",
             units.hash_block_size,
             units.cache_hit_alignment_tokens,
             units.mamba_block_size,
             units.alignment,
-            units.drop_eagle_block,
             units.num_hash_lookahead_tokens,
         )
 
@@ -2458,13 +2446,12 @@ class TPUModelRunner(GPUModelRunner):
         """Map each mamba kv-cache group to the raw pool buffers hosting its
         layers, for the per-step state-block seed copies.
 
-        Seed copies only exist in mamba align mode, where the state block
-        follows the request's last token through the block table. In any
-        other mode each request keeps one fixed state block for its whole
-        lifetime, so the plan stays empty and the per-step collector is a
-        no-op.
+        Seed copies only exist with prefix caching, where the state block
+        follows the request's last token through the block table. Without it
+        each request keeps one fixed state block for its whole lifetime, so
+        the plan stays empty and the per-step collector is a no-op.
         """
-        if self.cache_config.mamba_cache_mode != "align":
+        if not self.cache_config.enable_prefix_caching:
             self._mamba_copy_plan = []
             self._mamba_state_block_size = None
             return
@@ -2472,7 +2459,7 @@ class TPUModelRunner(GPUModelRunner):
         state_block_size: int | None = None
         manager_page_bytes: int | None = None
         for gid, group in enumerate(kv_cache_config.kv_cache_groups):
-            if not is_mamba_entry(group_representative_entry(group)):
+            if not is_mamba_entry(group):
                 continue
             raws: list[torch.Tensor] = []
             seen: set[int] = set()
@@ -6923,7 +6910,7 @@ class TPUModelRunner(GPUModelRunner):
                     pooler_output.extend(out)
 
         with self._stage_timing.host_stage("output_assembly"):
-            model_runner_output = ModelRunnerOutput(
+            model_runner_output = TPUModelRunnerOutput(
                 req_ids=req_ids,
                 sampled_token_ids=[],  # Filled in AsyncTPUModelRunnerOutput get_output
                 logprobs=None,  # Filled in AsyncTPUModelRunnerOutput get_output
@@ -6934,10 +6921,9 @@ class TPUModelRunner(GPUModelRunner):
                 ),
                 pooler_output=pooler_output,
                 kv_connector_output=kv_connector_output,
+                # Read by SrptPrefillScheduler.update_from_output.
+                other_rank_decoding=self._dp_step_other_decode,
             )
-            # Read by SrptPrefillScheduler.update_from_output.
-            # pyrefly: ignore[missing-attribute]
-            model_runner_output.other_rank_decoding = self._dp_step_other_decode
 
             async_output = AsyncTPUModelRunnerOutput(
                 model_runner_output=model_runner_output,
@@ -7002,7 +6988,7 @@ class TPUModelRunner(GPUModelRunner):
         if self.supports_mm_inputs:
             unsupported.append("multimodal inputs")
         spec = self.speculative_config
-        if spec is not None and not spec.use_eagle():
+        if spec is not None and not use_eagle(spec):
             unsupported.append(f"speculative decoding method {spec.method!r}")
         if spec is not None and spec.enable_adaptive_verification:
             unsupported.append("adaptive verification")
@@ -8077,7 +8063,7 @@ class TPUModelRunner(GPUModelRunner):
         block_aligned = (
             self.kv_cache_config is not None
             and self.kv_cache_config.has_mamba_layers
-            and self.cache_config.mamba_cache_mode == "align"
+            and self.cache_config.enable_prefix_caching
         )
         granularity = chunk_granularity(
             self.cache_config.block_size, self.max_num_tokens, block_aligned

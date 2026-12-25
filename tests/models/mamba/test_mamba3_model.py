@@ -137,7 +137,6 @@ def _make_vllm_config(
         mamba_cache_dtype="auto",
         mamba_ssm_cache_dtype="auto",
         enable_prefix_caching=False,
-        mamba_cache_mode="none",
         mamba_block_size=256,
         mamba_page_size_padded=None,
         use_replayssm=False,
@@ -430,7 +429,6 @@ class TestMamba3RegistrationAndConfig:
             device_config=DeviceConfig(device="cpu"),
         )
         vllm_cfg.compilation_config.mode = CompilationMode.NONE
-        assert vllm_cfg.cache_config.mamba_cache_mode == "none"
         assert vllm_cfg.cache_config.mamba_block_size == 128
 
         with (
@@ -442,8 +440,11 @@ class TestMamba3RegistrationAndConfig:
             ),
         ):
             model = Mamba3ForCausalLM(vllm_config=vllm_cfg)
-            spec = model.backbone.layers[0].mixer.get_kv_cache_spec(vllm_cfg)
+            layer_config = model.backbone.layers[0].mixer.get_kv_cache_config(vllm_cfg)
 
+        # Without prefix caching the state is not kept per block.
+        assert not layer_config.manager_config.params.enable_prefix_caching
+        spec = layer_config.spec
         assert isinstance(spec, MambaSpec)
         assert spec.shapes == Mamba3ForCausalLM.get_mamba_state_shape_from_config(
             vllm_cfg

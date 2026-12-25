@@ -25,8 +25,15 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.models.deepseek_v4 import compressor as dsv4_compressor
 from vllm.models.deepseek_v4.compressor import CompressorStateCache, DeepseekCompressor
-from vllm.v1.kv_cache_interface import KVCacheSpec, SlidingWindowMLASpec
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, KVCacheSpec
 
+from vllm_torchtpu.core.kv_cache_compat import (
+    HAS_KV_CACHE_LAYER_CONFIG,
+    KVCacheLayerEntry,
+    SlidingWindowMLASpec,
+    make_sliding_window_mla_entry,
+    unwrap_layer_spec,
+)
 from vllm_torchtpu.kernels.deepseek_v4.compress_and_store import (
     config as compressor_config,
 )
@@ -250,48 +257,53 @@ def _compressor_jax_indexer(
     return new_cache
 
 
-class RunLocalStateSpec(SlidingWindowMLASpec):
-    """Compressor state whose window is exactly one compressed run.
+if SlidingWindowMLASpec is not None:
 
-    The HCA (ratio 128) compressor pools each 128-token run into one
-    compressed entry; its state window is just that run (the ratio-4
-    compressor's 8-token window also covers the previous run). With the block
-    size a multiple of 128, a prefix hit resumes at a run start and never
-    reads state from before the hit, so the state needs no caching.
+    class RunLocalStateSpec(SlidingWindowMLASpec):
+        """Compressor state whose window is exactly one compressed run.
 
-    As a plain 128-token sliding window, vLLM would cache and offload these
-    blocks at every block boundary. Not prefix-cacheable, the group is skipped
-    by the hit lookup, caches nothing, and is left out of KV offload; blocks
-    for tokens being computed are allocated as usual.
-    """
+        The HCA (ratio 128) compressor pools each 128-token run into one
+        compressed entry; its state window is just that run (the ratio-4
+        compressor's 8-token window also covers the previous run). With the block
+        size a multiple of 128, a prefix hit resumes at a run start and never
+        reads state from before the hit, so the state needs no caching.
 
-    @property
-    def prefix_cacheable(self) -> bool:
-        return False
+        As a plain 128-token sliding window, vLLM would cache and offload these
+        blocks at every block boundary. Not prefix-cacheable, the group is skipped
+        by the hit lookup, caches nothing, and is left out of KV offload; blocks
+        for tokens being computed are allocated as usual.
+        """
 
-    # The inherited grouping checks neither the spec type nor prefix
-    # caching. These overrides only run when vLLM calls them on a
-    # RunLocalStateSpec, so they miss a mixed list led by a cacheable
-    # SlidingWindowMLASpec. In the packed layout DSv4 uses,
-    # DsV4KVCacheAllocator._classify_ds_v4_layers rejects such a group; with a
-    # merged group spec the state is just cached as before.
-    @classmethod
-    def merge(cls, specs: list[Self]) -> Self:
-        # AssertionError, not ValueError: vLLM's `is_kv_cache_spec_uniform`
-        # catches only AssertionError. Raised explicitly so `python -O` keeps it.
-        if not all(isinstance(spec, RunLocalStateSpec) for spec in specs):
-            raise AssertionError(
-                "RunLocalStateSpec cannot share a KV cache group with a "
-                "prefix-cacheable SlidingWindowMLASpec."
-            )
-        return super().merge(specs)
+        @property
+        def prefix_cacheable(self) -> bool:
+            return False
 
-    def is_uniform_with_collection(
-        self, kv_cache_specs: dict[str, KVCacheSpec]
-    ) -> bool:
-        return all(
-            isinstance(spec, RunLocalStateSpec) for spec in kv_cache_specs.values()
-        ) and super().is_uniform_with_collection(kv_cache_specs)
+        # The inherited grouping checks neither the spec type nor prefix
+        # caching. These overrides only run when vLLM calls them on a
+        # RunLocalStateSpec, so they miss a mixed list led by a cacheable
+        # SlidingWindowMLASpec. In the packed layout DSv4 uses,
+        # DsV4KVCacheAllocator._classify_ds_v4_layers rejects such a group; with a
+        # merged group spec the state is just cached as before.
+        @classmethod
+        def merge(cls, specs: list[Self]) -> Self:
+            # AssertionError, not ValueError: vLLM's `is_kv_cache_spec_uniform`
+            # catches only AssertionError. Raised explicitly so `python -O` keeps it.
+            if not all(isinstance(spec, cls) for spec in specs):
+                raise AssertionError(
+                    "RunLocalStateSpec cannot share a KV cache group with a "
+                    "prefix-cacheable SlidingWindowMLASpec."
+                )
+            return super().merge(specs)
+
+        def is_uniform_with_collection(
+            self, kv_cache_specs: dict[str, KVCacheSpec]
+        ) -> bool:
+            return all(
+                isinstance(spec, type(self)) for spec in kv_cache_specs.values()
+            ) and super().is_uniform_with_collection(kv_cache_specs)
+
+else:
+    RunLocalStateSpec = None
 
 
 class VllmCompressorStateCache(CompressorStateCache):
@@ -318,8 +330,9 @@ class VllmCompressorStateCache(CompressorStateCache):
         # small default at construction time -- the platform's DSv4 override
         # is not visible on any config reachable from a submodule constructor
         # -- and at that size every mode's state page floors to zero rows.
-        # `get_kv_cache_spec` recomputes it from the finalized config, which
-        # runs before `_build_compressor_op` bakes it into the kernel.
+        # `get_kv_cache_config` / `_build_state_entry` recomputes it from the
+        # finalized config, which runs before `_build_compressor_op` bakes it
+        # into the kernel.
 
     def _derive_block_size(self, kv_cache_block_size: int) -> int:
         """State tokens per page of the array that hosts this state.
@@ -368,10 +381,10 @@ class VllmCompressorStateCache(CompressorStateCache):
 
     @property
     def run_local(self) -> bool:
-        """Whether the state window is one compressed run (RunLocalStateSpec)."""
+        """Whether the state window is one compressed run (rebuilt by replay)."""
         return self.sliding_window == self.compress_ratio
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def _build_state_entry(self, vllm_config: VllmConfig) -> KVCacheLayerEntry:
         kv_cache_block_size = vllm_config.cache_config.block_size
         run_local = self.run_local
         # Run-local state is only safe if every prefix hit lands on a run start.
@@ -380,8 +393,8 @@ class VllmCompressorStateCache(CompressorStateCache):
                 f"DeepSeek-V4 compressor state cache {self.prefix!r}: block size "
                 f"{kv_cache_block_size} is not a multiple of the compress ratio "
                 f"{self.compress_ratio}: a prefix hit could land mid-run, whose "
-                "earlier state RunLocalStateSpec does not cache; set "
-                f"--block-size to a multiple of {self.compress_ratio}"
+                "earlier state run-local (rebuilt-by-replay) caches do not store; "
+                f"set --block-size to a multiple of {self.compress_ratio}"
             )
         # `_build_compressor_op` bakes `block_size` in as the kernel's
         # `state_block_size`, so spec and kernel must not disagree.
@@ -391,7 +404,18 @@ class VllmCompressorStateCache(CompressorStateCache):
         # the packed layout the host array actually uses. The physical overlay
         # onto that host is done by the runner.
         bytes_per_row = self.state_dim * 4
+        if HAS_KV_CACHE_LAYER_CONFIG:
+            return make_sliding_window_mla_entry(
+                block_size=self.block_size,
+                num_kv_heads=1,
+                head_size=align_to(bytes_per_row, 128),
+                dtype=torch.uint8,
+                sliding_window=self.sliding_window,
+                rebuilt_by_replay=run_local,
+                alignment=None,
+            )
         spec_cls = RunLocalStateSpec if run_local else SlidingWindowMLASpec
+        assert spec_cls is not None
         return spec_cls(
             block_size=self.block_size,
             num_kv_heads=1,
@@ -400,6 +424,12 @@ class VllmCompressorStateCache(CompressorStateCache):
             sliding_window=self.sliding_window,
             alignment=None,
         )
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        return cast(KVCacheLayerConfig, self._build_state_entry(vllm_config))
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+        return unwrap_layer_spec(self._build_state_entry(vllm_config))
 
 
 class VllmDeepseekCompressor(DeepseekCompressor):
@@ -463,7 +493,7 @@ class VllmDeepseekCompressor(DeepseekCompressor):
     def compressor_op(self):
         """Built on first use, since `state_block_size` is baked in statically.
 
-        Until `get_kv_cache_spec` runs during KV cache init, that attribute
+        Until `get_kv_cache_config` runs during KV cache init, that attribute
         holds the base class's CUDA-derived value rather than what this host
         page can take, and the op would trace against the wrong geometry.
         """
@@ -474,18 +504,19 @@ class VllmDeepseekCompressor(DeepseekCompressor):
         return op
 
     def _build_compressor_op(self):
-        # RunLocalStateSpec leaves the state before a prefix hit uncached, so
-        # the kernel must not read the previous run's state: no overlap.
-        # Upstream sizes the window as (1 + overlap) * compress_ratio, so this
-        # cannot fire today; it guards a future overlapping kernel mode.
+        # Run-local (rebuilt-by-replay) caches leave the state before a prefix
+        # hit uncached, so the kernel must not read the previous run's state:
+        # no overlap. Upstream sizes the window as (1 + overlap) * compress_ratio,
+        # so this cannot fire today; it guards a future overlapping kernel mode.
         run_local = (
             isinstance(self.state_cache, VllmCompressorStateCache)
             and self.state_cache.run_local
         )
         if run_local and self.overlap:
             raise RuntimeError(
-                f"{self.prefix!r}: RunLocalStateSpec does not cache the previous "
-                "run's state, which an overlapping compressor kernel reads"
+                f"{self.prefix!r}: run-local (rebuilt-by-replay) caches do not "
+                "store the previous run's state, which an overlapping "
+                "compressor kernel reads"
             )
         mesh = get_pallas_op_mesh()
 

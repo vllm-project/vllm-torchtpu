@@ -288,24 +288,12 @@ class TestVllmMambaMixer2:
         mock_build.assert_called_once_with()
         assert layer.mamba_op is mock_op
 
-    @pytest.mark.parametrize(
-        ("enable_prefix_caching", "mamba_cache_mode"),
-        [
-            (True, "none"),
-            (False, "align"),
-            (False, "all"),
-        ],
-    )
-    def test_init_rejects_prefix_caching(
-        self, enable_prefix_caching: bool, mamba_cache_mode: str
-    ):
+    def test_init_rejects_prefix_caching(self):
         def _super_init(self_obj, *args, **kwargs):
             _fake_mamba_super_init(
                 self_obj,
                 cache_config=SimpleNamespace(
-                    enable_prefix_caching=enable_prefix_caching,
-                    mamba_cache_mode=mamba_cache_mode,
-                    use_replayssm=False,
+                    enable_prefix_caching=True, use_replayssm=False
                 ),
             )
 
@@ -419,7 +407,6 @@ class TestVllmMambaMixer2:
             _fake_mamba_super_init(self_obj)
             self_obj.cache_config = SimpleNamespace(
                 enable_prefix_caching=False,
-                mamba_cache_mode="none",
                 use_replayssm=False,
             )
 
@@ -1382,7 +1369,6 @@ class TestVllmMambaMixer2:
             head_dtype=None,
             max_model_len=128,
         )
-        vllm_cfg.cache_config.mamba_cache_mode = "none"
         vllm_cfg.cache_config.mamba_block_size = 128
 
         mesh = jax_cpu_mesh()
@@ -1540,7 +1526,6 @@ def test_vllm_mamba_mixer2_torch_compile_tpu(dist_ctx, monkeypatch):
         head_dtype=None,
         max_model_len=128,
     )
-    vllm_cfg.cache_config.mamba_cache_mode = "none"
     vllm_cfg.cache_config.mamba_block_size = 128
 
     with (

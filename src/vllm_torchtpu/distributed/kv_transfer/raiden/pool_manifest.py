@@ -52,9 +52,8 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
-
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.core.kv_cache_compat import KVCacheGroupEntry, group_named_specs
 from vllm_torchtpu.gdn_pool_layout import (
     derive_pooled_gdn_state_layout,
     pooled_gdn_conv_state_bytes,
@@ -492,10 +491,22 @@ def gdn_state_unit_bytes(manifest: PoolManifest) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
+def _layer_spec_in_group(group: KVCacheGroupEntry, layer_name: str) -> Any:
+    """Look up `layer_name` in `group`'s per-layer spec map, or raise."""
+    specs = group_named_specs(group)
+    if layer_name not in specs:
+        raise ManifestError(
+            f"layer {layer_name} is missing from its cache group's "
+            f"spec map (has {sorted(specs)})"
+        )
+    return specs[layer_name]
+
+
 def _group_spec_for_layer(kv_cache_groups: Sequence[Any], layer_name: str) -> Any:
+    """Return the per-layer leaf spec for `layer_name` from its cache group."""
     for group in kv_cache_groups:
         if layer_name in group.layer_names:
-            return group.kv_cache_spec
+            return _layer_spec_in_group(group, layer_name)
     raise ManifestError(f"layer {layer_name} is in no kv cache group")
 
 
@@ -1461,27 +1472,6 @@ def _dsv4_row_region(*, row_bytes: int, num_rows: int) -> tuple[RegionSpec, ...]
     )
 
 
-def _dsv4_layer_spec(group_spec: Any, layer_name: str) -> Any:
-    """The per-layer spec behind a DSv4 cache group.
-
-    The group's spec is a `UniformTypeKVCacheSpecs` wrapper. Role geometry
-    (`tokens_per_state`, `num_states`) is defined on its per-layer specs only;
-    the wrapper raises `NotImplementedError` for both. The `_per_layer_spec`
-    closure in `KVCacheManager.initialize_kv_cache`
-    (`runner/kv_cache_manager.py`) unwraps the same way before allocating.
-    """
-    if not isinstance(group_spec, UniformTypeKVCacheSpecs):
-        return group_spec
-    specs = group_spec.kv_cache_specs
-    try:
-        return specs[layer_name]
-    except KeyError:
-        raise ManifestError(
-            f"DSv4 layer {layer_name} is not in its own cache group's "
-            f"spec map (has {sorted(specs)})"
-        ) from None
-
-
 def _dsv4_spec_field(spec: Any, field: str, layer_name: str) -> int:
     """One geometry field off a per-layer spec, or a hard failure.
 
@@ -1552,7 +1542,7 @@ def _dsv4_classify(
             if "swa_cache" in layer_name:
                 continue
             kv_tag_by_layer[layer_name] = _dsv4_kv_tag(
-                layer_name, _dsv4_layer_spec(group.kv_cache_spec, layer_name)
+                layer_name, _layer_spec_in_group(group, layer_name)
             )
 
     entries: list[Dsv4LayerEntry] = []
@@ -1617,7 +1607,7 @@ def _dsv4_classify(
                 _dsv4_check_role_rows(
                     kv_tag,
                     layer_name,
-                    _dsv4_layer_spec(group.kv_cache_spec, layer_name),
+                    _layer_spec_in_group(group, layer_name),
                     arrays,
                 )
     return entries

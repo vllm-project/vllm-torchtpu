@@ -265,9 +265,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 group.group_idx: group.tokens_per_chunk for group in group_configs
             },
             mamba_group_ids={
-                group.group_idx
-                for group in group_configs
-                if is_mamba_entry(group.kv_cache_spec)
+                group.group_idx for group in group_configs if is_mamba_entry(group)
             },
         )
         return split_external_hit(tokens_by_source, num_external_tokens)
@@ -381,11 +379,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             return 0
         block_hashes = request.block_hashes
         limit = max(request.num_tokens - 1, 0)
-        group_configs = [
-            group_config
-            for group_config in self.config.kv_group_configs
-            if not group_config.is_eagle_group
-        ]
+        group_configs = self.config.kv_group_configs
         if any(g.sliding_window_size_in_chunks is not None for g in group_configs):
             return 0
         hit_end: int | None = None

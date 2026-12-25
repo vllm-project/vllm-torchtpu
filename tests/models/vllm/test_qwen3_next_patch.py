@@ -33,19 +33,19 @@ from vllm_torchtpu.models.vllm.qwen3_next_patch import (
     patched_decoder_layer_forward,
 )
 
-# The patched copies track vLLM v0.34.0 (pyproject.toml pin).
-PINNED_VLLM_VERSION = "0.34.0"
+# The patched copies track vLLM v0.35.0 (pyproject.toml pin).
+PINNED_VLLM_VERSION = "0.35.0"
 PINNED_DECODER_LAYER_HASH = (
     "359c047f120f585e0c519a3bc438f037f996f4d48c7b64495dadddc59a709b4a"
 )
 PINNED_MODEL_FORWARD_HASH = (
-    "a9c1265f14e88e54138394b9038db621813bb6357a9077ad50d1691db0ac4398"
+    "f8f08c43f6edfdd374aa2bec40f7bb1bce8ad9176ee8ea778b36def0928288a6"
 )
-# qwen3_5_mtp.py replaces this upstream drafter forward with a copy that
-# keeps its SP chunk before the MTP layer and all-gather after the final
-# norm, which is what lets tpu_platform admit MTP under SP.
+# Pin upstream's Qwen3.5 drafter forward to confirm it still embeds without
+# PP rank checks and keeps its SP chunk + all-gather, which is what lets
+# tpu_platform admit MTP under SP.
 PINNED_QWEN3_5_MTP_FORWARD_HASH = (
-    "af988ccd1ba49bf2953bb9858d7a2082c405d260d2ebb64413c6707c34a80d22"
+    "4d9a70075189d3b4733e5b15446181eccab2cb013d85b712e946c329496eacc2"
 )
 requires_pinned_vllm = pytest.mark.skipif(
     vllm.__version__ != PINNED_VLLM_VERSION,
@@ -75,14 +75,13 @@ def test_upstream_qwen3_next_forward_unchanged():
 
 @requires_pinned_vllm
 def test_upstream_qwen3_5_mtp_forward_unchanged():
-    """Pin the upstream Qwen3.5 drafter forward that qwen3_5_mtp.py copies."""
+    """Pin upstream's Qwen3.5 drafter forward used unpatched on vLLM v0.35+."""
     source = inspect.getsource(UPSTREAM_PREDICTOR_FORWARD)
     actual_hash = hashlib.sha256(source.encode("utf-8")).hexdigest()
     assert actual_hash == PINNED_QWEN3_5_MTP_FORWARD_HASH, (
-        "Upstream Qwen3_5MultiTokenPredictor.forward has drifted. Re-sync "
-        "src/vllm_torchtpu/models/vllm/qwen3_5_mtp.py and re-check that it "
-        "still chunks and all-gathers under SP before admitting MTP in "
-        "tpu_platform.py."
+        "Upstream Qwen3_5MultiTokenPredictor.forward has drifted. Verify that "
+        "using upstream's forward unpatched still chunks and all-gathers under "
+        "SP before admitting MTP in tpu_platform.py."
     )
 
 

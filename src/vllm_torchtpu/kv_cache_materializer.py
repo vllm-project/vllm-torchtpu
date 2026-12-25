@@ -28,16 +28,18 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.core.kv_cache_compat import (
+    KVCacheLayerEntry,
     group_block_size,
     group_layer_page_size_bytes,
-    group_representative_entry,
     group_representative_spec,
     group_spec_for_builder,
     is_encoder_only_spec,
     is_full_attention_entry,
     is_mamba_entry,
     is_uniform_type_spec,
+    iter_leaf_entries,
     iter_leaf_specs,
+    unwrap_layer_spec,
 )
 
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
@@ -145,29 +147,32 @@ def format_kv_cache_layout_summary(
     return "\n".join(lines)
 
 
-def compresses_rows(spec: KVCacheSpec) -> bool:
-    """Whether ``spec``'s page stores ``block_size // tokens_per_state`` rows.
+def compresses_rows(entry: KVCacheLayerEntry) -> bool:
+    """Whether ``entry``'s page stores ``block_size // tokens_per_state`` rows.
 
     True for a non-MLA full-attention spec with an int ``tokens_per_state``
     above 1, whatever packs several tokens into one stored row (a KV split
     over rank pairs, or a compressed cache). MLA specs are left out: their
     page geometry comes from the MLA backend.
     """
-    if is_uniform_type_spec(spec):
-        return any(compresses_rows(leaf) for leaf in iter_leaf_specs(spec))
+    if is_uniform_type_spec(entry):
+        return any(compresses_rows(leaf) for leaf in iter_leaf_specs(entry))
+    spec = unwrap_layer_spec(entry)
     return (
-        is_full_attention_entry(spec)
+        is_full_attention_entry(entry)
         and not isinstance(spec, MLAAttentionSpec)
         and isinstance(spec.tokens_per_state, int)
         and spec.tokens_per_state > 1
     )
 
 
-def stored_rows(spec: AttentionSpec) -> int:
-    """Rows a page of ``spec`` stores: ``block_size``, or vLLM's
+def stored_rows(entry: KVCacheLayerEntry) -> int:
+    """Rows a page of ``entry`` stores: ``block_size``, or vLLM's
     ``spec.num_states`` (``block_size // tokens_per_state``) when
     :func:`compresses_rows`."""
-    if not compresses_rows(spec):
+    spec = unwrap_layer_spec(entry)
+    assert isinstance(spec, AttentionSpec)
+    if not compresses_rows(entry):
         return spec.block_size
     tokens_per_state = cast(int, spec.tokens_per_state)
     if spec.block_size % tokens_per_state:
@@ -185,10 +190,7 @@ def _pool_attention_geometry(
 ) -> tuple[AttentionSpec, Any, int] | None:
     """(attention spec, backend, kernel block size) of the unified pool,
     or None when the config has no hybrid attention+mamba sharing."""
-    has_mamba = any(
-        is_mamba_entry(group_representative_entry(group))
-        for group in kv_cache_config.kv_cache_groups
-    )
+    has_mamba = any(is_mamba_entry(group) for group in kv_cache_config.kv_cache_groups)
     if not has_mamba:
         return None
     candidates = [
@@ -203,10 +205,13 @@ def _pool_attention_geometry(
 
     geometry_group = candidates[0]
     spec = cast(AttentionSpec, geometry_group.kv_cache_spec)
+    geometry_entry = iter_leaf_entries(
+        kv_cache_config.kv_cache_groups[geometry_group.kv_cache_group_id]
+    )[0]
     kernel_block_size = kernel_block_size_by_gid.get(
         geometry_group.kv_cache_group_id, spec.block_size
     )
-    if compresses_rows(spec):
+    if compresses_rows(geometry_entry):
         # Describe the page by a one-row-per-token full-attention group if
         # there is one (for example an unsplit draft group), else by the
         # spec's stored rows.
@@ -214,7 +219,9 @@ def _pool_attention_geometry(
             (
                 g
                 for g in candidates
-                if is_full_attention_entry(g.kv_cache_spec)
+                if is_full_attention_entry(
+                    kv_cache_config.kv_cache_groups[g.kv_cache_group_id]
+                )
                 and not isinstance(g.kv_cache_spec, MLAAttentionSpec)
                 and g.kv_cache_spec.tokens_per_state == 1
             ),
@@ -235,7 +242,9 @@ def _pool_attention_geometry(
                 tokens_per_state,
             )
             kernel_block_size = spec.get_num_kernel_states(kernel_block_size)
-            spec = replace(spec, block_size=stored_rows(spec), tokens_per_state=1)
+            spec = replace(
+                spec, block_size=stored_rows(geometry_entry), tokens_per_state=1
+            )
     return spec, geometry_group.backend, kernel_block_size
 
 
@@ -300,7 +309,11 @@ def resolve_block_major_pool_layout(
     # This layout is derived from the first attention spec's block size, while
     # a pool with a row-compressing spec is allocated from its stored rows
     # (_pool_attention_geometry); the two would disagree on `split`.
-    if any(compresses_rows(s) for s in attention_specs):
+    if any(
+        compresses_rows(entry)
+        for group in kv_cache_config.kv_cache_groups
+        for entry in iter_leaf_entries(group)
+    ):
         raise NotImplementedError(
             "the block-major pool does not support attention specs whose page "
             "stores block_size // tokens_per_state rows"
@@ -522,6 +535,8 @@ def _can_allocate_attention_cache_directly(
         if not isinstance(rep, AttentionSpec):
             return False
         if is_uniform_type_spec(group_spec_for_builder(group)):
+            return False
+        if any(leaf != rep for leaf in iter_leaf_specs(group)):
             return False
     return True
 

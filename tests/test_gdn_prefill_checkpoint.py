@@ -39,33 +39,39 @@ BUDGET = 16384
 MAMBA_GROUP = 1
 
 
-def _offsets(seq_lens, query_lens, *, drop_eagle_block, alignment=64):
+def _offsets(seq_lens, query_lens, *, alignment=64, num_hash_lookahead_tokens=0):
     units = PrefillCheckpointUnits(
         hash_block_size=BLOCK,
         cache_hit_alignment_tokens=BLOCK,
         mamba_block_size=BLOCK,
         alignment=alignment,
-        drop_eagle_block=drop_eagle_block,
+        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
     )
     out = np.zeros(len(seq_lens), dtype=np.int32)
     units.fill_offsets(out, np.array(seq_lens), np.array(query_lens))
     return out
 
 
-@pytest.mark.parametrize(("drop_eagle_block", "offset"), [(True, 3072), (False, 6144)])
+@pytest.mark.parametrize(
+    ("num_hash_lookahead_tokens", "offset"), [(0, 6144), (1, 6144), (2048, 3072)]
+)
 def test_one_chunk_prompt_checkpoints_below_its_last_full_block(
-    drop_eagle_block, offset
+    num_hash_lookahead_tokens, offset
 ):
-    offsets = _offsets([8191], [8191], drop_eagle_block=drop_eagle_block)
+    # The checkpoint's hash covers the lookahead tokens past it, so a long
+    # lookahead moves it down a block.
+    offsets = _offsets(
+        [8191], [8191], num_hash_lookahead_tokens=num_hash_lookahead_tokens
+    )
     assert offsets.dtype == np.int32
     assert offsets.tolist() == [offset]
 
 
 def test_each_chunk_ending_on_a_valid_position_checkpoints():
-    # 19456 tokens in 16K-budget chunks, no MTP: 15360 then 4096. The first
-    # chunk has a valid checkpoint at 12288 as well; whether the manager
-    # reserves it is checked against the block table (see the lockstep tests).
-    offsets = _offsets([15360, 19456], [15360, 4096], drop_eagle_block=False)
+    # 19456 tokens in 16K-budget chunks: 15360 then 4096. The first chunk has
+    # a valid checkpoint at 12288 as well; whether the manager reserves it is
+    # checked against the block table (see the lockstep tests).
+    offsets = _offsets([15360, 19456], [15360, 4096])
     assert offsets.tolist() == [12288, 3072]
 
 
@@ -75,20 +81,17 @@ def test_rows_without_a_valid_checkpoint_get_zero():
         # a checkpoint, and a fresh 8191-token prefill.
         [9001, 4000, 6000, 8191],
         [1, 2000, 2928, 8191],
-        drop_eagle_block=True,
     )
-    assert offsets.tolist() == [0, 0, 0, 3072]
+    assert offsets.tolist() == [0, 0, 0, 6144]
 
 
 def test_no_alignment_means_no_checkpoints():
-    offsets = _offsets(
-        [8191, 19456], [8191, 4096], drop_eagle_block=False, alignment=None
-    )
+    offsets = _offsets([8191, 19456], [8191, 4096], alignment=None)
     assert offsets.tolist() == [0, 0]
 
 
 def _vllm_config(
-    mamba_cache_mode="align",
+    enable_prefix_caching=True,
     architecture="Qwen3_5MoeForConditionalGeneration",
     decode_context_parallel_size=1,
     prefix_match_unit=None,
@@ -97,7 +100,7 @@ def _vllm_config(
 ):
     return SimpleNamespace(
         cache_config=SimpleNamespace(
-            mamba_cache_mode=mamba_cache_mode,
+            enable_prefix_caching=enable_prefix_caching,
             prefix_match_unit=prefix_match_unit,
             mamba_block_size=mamba_block_size,
         ),
@@ -124,15 +127,16 @@ def test_checkpoints_are_on_for_unified_pool_gdn(default_pool):
 @pytest.mark.parametrize(
     "config",
     [
-        _vllm_config(mamba_cache_mode="none"),
-        _vllm_config(mamba_cache_mode="all"),
+        _vllm_config(enable_prefix_caching=False),
         _vllm_config(decode_context_parallel_size=2),
         # Hybrid families on the per-layer KV caches.
         _vllm_config(architecture="NemotronHForCausalLM"),
         _vllm_config(architecture="FalconH1ForCausalLM"),
     ],
 )
-def test_checkpoints_need_align_mode_the_unified_pool_and_no_dcp(default_pool, config):
+def test_checkpoints_need_prefix_caching_the_unified_pool_and_no_dcp(
+    default_pool, config
+):
     assert not prefill_checkpoint_enabled(config)
 
 
@@ -188,14 +192,14 @@ def upstream_block_pool(monkeypatch):
     pin_upstream_block_pool(monkeypatch)
 
 
-def _geometry(drop_eagle_block: bool, num_speculative_blocks: int) -> Geometry:
+def _geometry(num_speculative_blocks: int, *, lookahead: int = 0) -> Geometry:
     return Geometry(
         block=BLOCK,
         hash_block=BLOCK,
         spec_blocks=num_speculative_blocks,
-        eagle=drop_eagle_block,
         budget=BUDGET,
         retention=0,
+        lookahead=lookahead,
     )
 
 
@@ -227,72 +231,59 @@ def _reservations(lockstep: Lockstep, request) -> tuple[list, list]:
 
 
 @pytest.mark.parametrize(
-    (
-        "num_tokens",
-        "drop_eagle_block",
-        "num_speculative_blocks",
-        "chunks",
-        "worker_positions",
-    ),
+    ("num_tokens", "num_speculative_blocks", "lookahead", "chunks", "worker_positions"),
     [
-        (8191, True, 1, [8191], [3072]),
-        (8191, False, 0, [8191], [6144]),
-        (19456, False, 0, [15360, 4096], [12288, 18432]),
-        (19456, True, 1, [15360, 4096], [12288, None]),
+        (8191, 0, 0, [8191], [6144]),
+        (8191, 1, 0, [8191], [6144]),
+        (19456, 0, 0, [15360, 4096], [12288, 18432]),
+        # The checkpoint keeps the first chunk's speculative block in place.
+        (19456, 1, 0, [15360, 4096], [12288, 18432]),
         # The second chunk's checkpoint takes the first chunk's speculative
         # block, which the worker table also holds one column lower.
-        (22000, True, 1, [15360, 6640], [12288, 18432]),
+        (22000, 1, 0, [15360, 6640], [12288, 21504]),
+        # MTP hashes one lookahead token alongside its speculative block.
+        (22000, 1, 1, [15360, 6640], [12288, 21504]),
         # The checkpoint keeps the first chunk's second speculative block in
         # place.
-        (22000, True, 2, [15360, 6640], [12288, 18432]),
+        (22000, 2, 0, [15360, 6640], [12288, 21504]),
     ],
 )
 def test_worker_offsets_match_manager_reservations(
     scheduler_split,
     upstream_block_pool,
     num_tokens,
-    drop_eagle_block,
     num_speculative_blocks,
+    lookahead,
     chunks,
     worker_positions,
 ):
-    geometry = _geometry(drop_eagle_block, num_speculative_blocks)
+    geometry = _geometry(num_speculative_blocks, lookahead=lookahead)
     lockstep = Lockstep(geometry, scheduler_split)
-    request = make_request("r", _token_ids(num_tokens), BLOCK)
+    request = make_request("r", _token_ids(num_tokens), BLOCK, lookahead=lookahead)
     scheduled, reserved = _reservations(lockstep, request)
     assert scheduled == chunks
     ends = np.cumsum(chunks).tolist()
     starts = [0, *ends[:-1]]
-    offsets = _offsets(ends, chunks, drop_eagle_block=drop_eagle_block).tolist()
+    offsets = _offsets(ends, chunks, num_hash_lookahead_tokens=lookahead).tolist()
     assert [s + o if o else None for s, o in zip(starts, offsets)] == (worker_positions)
     assert reserved == _expected_reservations(geometry, worker_positions)
 
 
-@pytest.mark.parametrize(
-    ("drop_eagle_block", "num_speculative_blocks", "hit_tokens", "checkpoint"),
-    [(False, 0, 21504, 27648), (True, 1, 18432, 24576), (True, 2, 18432, 24576)],
-)
+@pytest.mark.parametrize("num_speculative_blocks", [0, 1, 2])
 def test_worker_table_matches_manager_after_a_prefix_hit(
-    scheduler_split,
-    upstream_block_pool,
-    drop_eagle_block,
-    num_speculative_blocks,
-    hit_tokens,
-    checkpoint,
+    scheduler_split, upstream_block_pool, num_speculative_blocks
 ):
-    lockstep = Lockstep(
-        _geometry(drop_eagle_block, num_speculative_blocks), scheduler_split
-    )
+    lockstep = Lockstep(_geometry(num_speculative_blocks), scheduler_split)
     first = make_request("r", _token_ids(22000), BLOCK)
     lockstep.prefill(first)
     lockstep.free(first)
     # A longer prompt with the same prefix resumes from the cached checkpoint
-    # and reserves one of its own in the one remaining chunk.
+    # at 21504 and reserves one of its own in the one remaining chunk.
     resend = make_request("resend", _token_ids(30000), BLOCK)
-    assert lockstep.admit(resend) == hit_tokens
+    assert lockstep.admit(resend) == 21504
     ((_, start, end),) = lockstep.step([resend])
-    assert (start, end) == (hit_tokens, 30000)
-    assert lockstep.mamba._checkpoints["resend"][0] == checkpoint
+    assert (start, end) == (21504, 30000)
+    assert lockstep.mamba._checkpoints["resend"][0] == 27648
 
 
 @pytest.mark.parametrize("num_speculative_blocks", [1, 2])
@@ -307,7 +298,6 @@ def test_worker_skips_chunks_the_manager_did_not_reserve(
         block=BLOCK,
         hash_block=BLOCK,
         spec_blocks=num_speculative_blocks,
-        eagle=False,
         budget=8192,
         retention=0,
     )
@@ -321,12 +311,12 @@ def test_worker_skips_chunks_the_manager_did_not_reserve(
 
 
 GEOMETRIES = [
-    Geometry(block, hash_block, spec_blocks, eagle, budget, retention)
+    Geometry(block, hash_block, spec_blocks, budget, retention, lookahead=lookahead)
     for block, hash_block in [(3072, 3072), (1024, 128), (2048, 1024)]
     for spec_blocks in (0, 1, 2)
-    for eagle in (True, False)
     for budget in (16384, 8192, 4096)
     for retention in (0, None)
+    for lookahead in (0, 1)
 ]
 
 
@@ -377,14 +367,14 @@ INTERNAL_DCP_GEOMETRIES = [
         1024,
         1024,
         spec_blocks,
-        eagle,
         budget,
         retention,
+        lookahead=lookahead,
         attention_block=dcp * 1024,
     )
     for dcp in (2, 4)
     for spec_blocks in (0, 1)
-    for eagle in (True, False)
+    for lookahead in (0, 1)
     for budget in (16384, 4096)
     for retention in (0, None)
 ]

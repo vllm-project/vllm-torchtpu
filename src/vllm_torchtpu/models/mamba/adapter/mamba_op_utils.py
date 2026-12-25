@@ -38,10 +38,7 @@ def validate_tpu_mamba_config(
     use_replayssm: bool = False,
 ) -> None:
     """Validate unsupported TPU Mamba configurations at startup or layer build."""
-    if cache_config is not None and (
-        cache_config.enable_prefix_caching
-        or cache_config.mamba_cache_mode in ("all", "align")
-    ):
+    if cache_config is not None and cache_config.enable_prefix_caching:
         raise NotImplementedError(
             f"Prefix caching is not yet supported for {layer_name} on TPU. "
             "Pass --no-enable-prefix-caching."

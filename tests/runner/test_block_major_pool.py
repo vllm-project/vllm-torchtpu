@@ -26,10 +26,14 @@ import numpy as np
 import pytest
 import torch
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     KVCacheTensor,
     MambaSpec,
 )
@@ -42,6 +46,7 @@ from vllm_torchtpu.block_major_pool import (
     kernel_view,
     unified_block_major_enabled,
 )
+from vllm_torchtpu.core.kv_cache_compat import group_spec_for_builder
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 from vllm_torchtpu.kv_cache_materializer import (
     layer_to_pool_index,
@@ -65,7 +70,7 @@ MAMBA = [f"model.layers.{i}.mamba" for i in (1, 2, 3, 5, 6, 7, 9, 10, 11)]
 
 
 def _specs():
-    attn = FullAttentionSpec(
+    attn = AttentionSpec(
         block_size=BLOCK,
         num_kv_heads=2,
         head_size=8,
@@ -83,11 +88,13 @@ def _specs():
 
 def _groups():
     attn, mamba = _specs()
+    attn_config = FullAttentionManager.layer_config(attn)
+    mamba_config = MambaManager.layer_config(mamba)
     return [
-        KVCacheGroupSpec(layer_names=ATTN, kv_cache_spec=attn),
-        KVCacheGroupSpec(layer_names=MAMBA[0::3], kv_cache_spec=mamba),
-        KVCacheGroupSpec(layer_names=MAMBA[1::3], kv_cache_spec=mamba),
-        KVCacheGroupSpec(layer_names=MAMBA[2::3], kv_cache_spec=mamba),
+        KVCacheGroup.from_layers(dict.fromkeys(ATTN, attn_config)),
+        KVCacheGroup.from_layers(dict.fromkeys(MAMBA[0::3], mamba_config)),
+        KVCacheGroup.from_layers(dict.fromkeys(MAMBA[1::3], mamba_config)),
+        KVCacheGroup.from_layers(dict.fromkeys(MAMBA[2::3], mamba_config)),
     ]
 
 
@@ -133,7 +140,7 @@ def _attn_groups(cfg):
             AttentionGroup(
                 backend=FakeAttentionBackend,
                 layer_names=list(group.layer_names),
-                kv_cache_spec=group.kv_cache_spec,
+                kv_cache_spec=group_spec_for_builder(group),
                 kv_cache_group_id=gid,
             )
         ]
@@ -538,7 +545,7 @@ def _patched_geometry(block_major: bool):
             tuple(
                 leaf
                 for group in layer_outermost_config().kv_cache_groups
-                for leaf in raiden_store.iter_leaf_kv_cache_specs(group.kv_cache_spec)
+                for leaf in raiden_store.iter_leaf_kv_cache_specs(group)
             ),
         ),
     ]

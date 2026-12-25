@@ -47,7 +47,7 @@ from vllm.v1.executor.ray_utils import (
     build_actor_name,
     get_bundles_sorted_by_node,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed.slicebuilder_hosts import (
@@ -1294,13 +1294,13 @@ class RayDistributedExecutorV2(RayExecutorV2):
         assert current_placement_group is not None
         self.parallel_config.placement_group = current_placement_group
 
-    def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
-        specs = super().get_kv_cache_specs()
+    def get_kv_cache_layer_configs(self) -> list[dict[str, KVCacheLayerConfig]]:
+        configs = super().get_kv_cache_layer_configs()
         # Tolerates per-worker HBM measurement jitter exactly like
         # TpuMultiprocExecutor: build 155 died here on a 3-block spread
         # (6456..6459 at TP=32) when this path demanded exact agreement.
         adopt_worker_num_gpu_blocks_override(self)
-        return specs
+        return configs
 
     def determine_available_memory(self) -> list[int]:
         available = super().determine_available_memory()

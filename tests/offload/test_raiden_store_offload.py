@@ -1374,8 +1374,10 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
     def _make_sched(self, manager):
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (  # noqa: E501
             GroupOffloadConfig,
+            OnComputeStoreHandler,
             SchedulerOffloadConfig,
         )
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
         from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
 
@@ -1395,8 +1397,8 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
                     hashes_per_chunk=1,
                     kv_event_group_spec=MagicMock(),
                     sliding_window_size_in_chunks=None,
-                    kv_cache_spec=MagicMock(),
-                    manager_cls=MagicMock(),
+                    block_size=self.TPC,
+                    manager_config=FullAttentionManager.config(),
                 ),
             ),
             blocks_per_chunk=1,
@@ -1409,13 +1411,19 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         sched._raiden_manager = manager
         sched._fence_pending = {}
         sched._req_status = {}
-        sched._jobs = {}
+        sched._job_statuses = {}
+        sched._stale_job_threshold = 0
         sched._job_counter = 0
         sched._block_id_to_pending_jobs = {}
         sched._current_batch_allocated_block_ids = set()
         sched._current_batch_jobs_to_flush = set()
         sched._connector_stats = MagicMock()
         sched._events_tracker = MagicMock()
+        sched._store_handlers = {
+            OnComputeStoreHandler.trigger: OnComputeStoreHandler(
+                sched.config, sched._events_tracker
+            )
+        }
         return sched
 
     def _track(self, sched, req, keys, block_ids):
@@ -1424,6 +1432,7 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         )
         from vllm.v1.kv_offload.base import RequestOffloadingContext
 
+        req.block_hashes = [None] * len(keys)
         req_status = RequestOffloadState(
             config=sched.config,
             req=req,
@@ -1441,9 +1450,21 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         )
 
         req_status.transfer_jobs.add(job_id)
-        sched._jobs[job_id] = TransferJobStatus(
-            req_id=req_status.req.request_id, pending_count=2, keys=set(), is_store=True
+        sched._job_statuses[job_id] = TransferJobStatus(
+            req_id=req_status.req.request_id, pending_count=2, keys=(), is_store=True
         )
+
+    def _build_store_jobs(self, sched, scheduler_output):
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+            _StoreJobSink,
+        )
+
+        jobs = {}
+        for handler in sched._store_handlers.values():
+            sink = _StoreJobSink(sched, handler.trigger)
+            handler.build_store_jobs(scheduler_output, sched._req_status, sink)
+            jobs |= sink.jobs
+        return jobs
 
     def _sched_output(self, req_id):
         from vllm.v1.core.sched.output import SchedulerOutput
@@ -1468,7 +1489,7 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
     def test_aborted_request_stores_only_allocated_computed_chunks(self):
         # 8 chunks of hashes, 3 blocks allocated, 12 tokens computed: store chunks 0-2.
         sched, keys = self._aborted_setup()
-        jobs = sched._build_store_jobs(self._sched_output("r1"))
+        jobs = self._build_store_jobs(sched, self._sched_output("r1"))
         (job,) = jobs.values()
         self.assertEqual(job.dst_spec.keys, keys[:3])
         self.assertEqual(job.src_spec.block_ids.tolist(), [1, 2, 3])
@@ -1477,7 +1498,7 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         # 3 blocks allocated but only 10 tokens computed:
         # unwritten third block is omitted.
         sched, keys = self._aborted_setup(num_computed_tokens=10)
-        jobs = sched._build_store_jobs(self._sched_output("r1"))
+        jobs = self._build_store_jobs(sched, self._sched_output("r1"))
         (job,) = jobs.values()
         self.assertEqual(job.dst_spec.keys, keys[:2])
         self.assertEqual(job.src_spec.block_ids.tolist(), [1, 2])
@@ -1490,9 +1511,9 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         sched = self._make_sched(make_manager(store))
         req = _FakeFinishedRequest("r1", 32, 0, RequestStatus.FINISHED_ABORTED)
         self._track(sched, req, [_key(i) for i in range(8)], [])
-        jobs = sched._build_store_jobs(self._sched_output("r1"))
+        jobs = self._build_store_jobs(sched, self._sched_output("r1"))
         self.assertEqual(jobs, {})
-        # _build_store_jobs no longer cleans up request state; that is
+        # build_store_jobs does not clean up request state; that is
         # deferred to build_connector_meta, which drops finished requests
         # with no outstanding transfer jobs.
         self.assertIn("r1", sched._req_status)
@@ -1510,7 +1531,7 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         )
         keys = [_key(0), _key(1)]
         self._track(sched, req, keys, [1, 2])
-        jobs = sched._build_store_jobs(self._sched_output("r1"))
+        jobs = self._build_store_jobs(sched, self._sched_output("r1"))
         (job,) = jobs.values()
         self.assertEqual(job.dst_spec.keys, keys)
         self.assertEqual(job.src_spec.block_ids.tolist(), [1, 2])
@@ -2863,17 +2884,32 @@ class TestNamespace(unittest.TestCase):
 class TestHybridGeometry(unittest.TestCase):
     """resolve_kernel_geometry on hybrid unified-pool group structures."""
 
+    def _wrap_group(self, spec):
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            FullAttentionManager,
+            MambaManager,
+        )
+        from vllm.v1.kv_cache_interface import KVCacheGroup, MambaSpec
+
+        mgr = MambaManager if isinstance(spec, MambaSpec) else FullAttentionManager
+        return KVCacheGroup(
+            kv_cache_specs={"layer": spec},
+            manager_config=mgr.config(),
+            block_size=spec.block_size,
+        )
+
     def _resolve(self, groups, unified=True):
+        from vllm_torchtpu.core.kv_cache_compat import iter_leaf_entries
         from vllm_torchtpu.offload import raiden_store as rs
 
-        kv_cache_config = SimpleNamespace(
-            kv_cache_groups=[SimpleNamespace(kv_cache_spec=s) for s in groups]
-        )
+        wrapped_groups = [self._wrap_group(s) for s in groups]
+        kv_cache_config = SimpleNamespace(kv_cache_groups=wrapped_groups)
+        leaves = tuple(iter_leaf_entries(g)[0] for g in wrapped_groups)
         backend = MagicMock()
         backend.get_kv_cache_shape.return_value = (1, 256, 8, 2, 128)
         backend.is_ssm.return_value = False
         with (
-            patch.object(rs, "_all_ranks_leaf_kv_cache_specs", tuple(groups)),
+            patch.object(rs, "_all_ranks_leaf_kv_cache_specs", leaves),
             patch(
                 "vllm_torchtpu.platforms.tpu_platform.TpuPlatform."
                 "_find_non_ssm_backend",
@@ -2889,9 +2925,9 @@ class TestHybridGeometry(unittest.TestCase):
             return rs.resolve_kernel_geometry(MagicMock(), kv_cache_config)
 
     def _attn_spec(self, page=1310720):
-        from vllm.v1.kv_cache_interface import FullAttentionSpec
+        from vllm.v1.kv_cache_interface import AttentionSpec
 
-        spec = MagicMock(spec=FullAttentionSpec)
+        spec = MagicMock(spec=AttentionSpec)
         spec.block_size = 1280
         spec.num_kv_heads = 8
         spec.head_size = 128
@@ -2903,6 +2939,7 @@ class TestHybridGeometry(unittest.TestCase):
         from vllm.v1.kv_cache_interface import MambaSpec
 
         spec = MagicMock(spec=MambaSpec)
+        spec.block_size = 1280
         spec.page_size_bytes = page
         return spec
 
@@ -2953,7 +2990,7 @@ class TestHybridGeometry(unittest.TestCase):
             "draft.attn": drafter,
         }
         kv_cache_config = SimpleNamespace(
-            kv_cache_groups=[SimpleNamespace(kv_cache_spec=self._attn_spec())]
+            kv_cache_groups=[self._wrap_group(self._attn_spec())]
         )
         with (
             patch(
@@ -2975,16 +3012,18 @@ class TestHybridGeometry(unittest.TestCase):
         # In EngineCore process, resolve attention backend via selector fallback.
         from contextlib import nullcontext
 
+        from vllm_torchtpu.core.kv_cache_compat import iter_leaf_entries
         from vllm_torchtpu.offload import raiden_store as rs
 
-        kv_cache_config = SimpleNamespace(
-            kv_cache_groups=[SimpleNamespace(kv_cache_spec=self._attn_spec())]
-        )
+        group = self._wrap_group(self._attn_spec())
+        kv_cache_config = SimpleNamespace(kv_cache_groups=[group])
         backend = MagicMock()
         backend.get_kv_cache_shape.return_value = (1, 256, 8, 2, 128)
         backend.is_ssm.return_value = False
         with (
-            patch.object(rs, "_all_ranks_leaf_kv_cache_specs", (self._attn_spec(),)),
+            patch.object(
+                rs, "_all_ranks_leaf_kv_cache_specs", iter_leaf_entries(group)
+            ),
             patch(
                 "vllm_torchtpu.platforms.tpu_platform.TpuPlatform."
                 "_find_non_ssm_backend",
@@ -3052,9 +3091,9 @@ class TestMultiShapesGeometry(unittest.TestCase):
         dtype=torch.float16,
         page_size_padded=None,
     ):
-        from vllm.v1.kv_cache_interface import FullAttentionSpec
+        from vllm.v1.kv_cache_interface import AttentionSpec
 
-        return FullAttentionSpec(
+        return AttentionSpec(
             block_size=block_size,
             num_kv_heads=num_kv_heads,
             head_size=head_size,
@@ -3064,10 +3103,25 @@ class TestMultiShapesGeometry(unittest.TestCase):
         )
 
     @staticmethod
-    def _resolve(*group_specs, recorded=None, through_kernel_geometry=False):
-        """Resolve `group_specs` as one worker's groups; the recorded
-        per-layer specs default to that worker's. `through_kernel_geometry`
-        goes through `resolve_kernel_geometry`, which decides the path."""
+    def _sliding_window(spec, sliding_window=128):
+        from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
+        return SlidingWindowManager.layer_config(spec, sliding_window=sliding_window)
+
+    @staticmethod
+    def _resolve(*groups, recorded=None, through_kernel_geometry=False):
+        """Resolve `groups` as one worker's groups; the recorded per-layer
+        specs default to that worker's. A bare spec or layer config is a
+        one-layer group, a bare spec a full-attention one.
+        `through_kernel_geometry` goes through `resolve_kernel_geometry`,
+        which decides the path."""
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+        from vllm.v1.kv_cache_interface import (
+            KVCacheGroup,
+            KVCacheLayerConfig,
+            KVCacheSpec,
+        )
+
         from vllm_torchtpu.offload import raiden_store as rs
 
         resolve = (
@@ -3076,12 +3130,21 @@ class TestMultiShapesGeometry(unittest.TestCase):
             else rs._resolve_multi_shapes_kv_geometry
         )
 
+        def as_group(group):
+            if isinstance(group, KVCacheSpec):
+                group = FullAttentionManager.layer_config(group)
+            if isinstance(group, KVCacheLayerConfig):
+                group = KVCacheGroup.from_layers({"layer": group})
+            return group
+
         kv_cache_config = SimpleNamespace(
-            kv_cache_groups=[SimpleNamespace(kv_cache_spec=s) for s in group_specs]
+            kv_cache_groups=[as_group(group) for group in groups]
         )
         if recorded is None:
             recorded = tuple(
-                leaf for s in group_specs for leaf in rs.iter_leaf_kv_cache_specs(s)
+                leaf
+                for group in kv_cache_config.kv_cache_groups
+                for leaf in rs.iter_leaf_kv_cache_specs(group)
             )
         with (
             patch.object(rs, "_all_ranks_leaf_kv_cache_specs", recorded),
@@ -3097,20 +3160,12 @@ class TestMultiShapesGeometry(unittest.TestCase):
             return multi_shapes_leaf_block_shape(MagicMock(), leaf)
 
     def test_leaf_block_shapes(self):
-        from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
-
         mla = self._mla()
         self.assertEqual(self._leaf_shape(mla), (mla.num_states, 1, 576))
         # The backend page (8 KV heads x K/V packed two per fp16 sublane)
         # and the page bytes.
         self.assertEqual(self._leaf_shape(self._full()), (256, 8, 2, 128, 1048576))
-        swa_mla = SlidingWindowMLASpec(
-            block_size=64,
-            num_kv_heads=1,
-            head_size=576,
-            dtype=torch.bfloat16,
-            sliding_window=128,
-        )
+        swa_mla = self._sliding_window(self._mla(block_size=64))
         self.assertIsNone(self._leaf_shape(swa_mla))
 
     def test_full_attention_leaf_hashes_the_padded_backend_page(self):
@@ -3170,28 +3225,31 @@ class TestMultiShapesGeometry(unittest.TestCase):
             self.assertFalse(rs.has_multi_shapes_kv_caches())
 
     def test_full_attention_leaves_come_from_the_recorded_specs(self):
-        from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+        from vllm.v1.kv_cache_interface import KVCacheGroup
 
-        # The scheduler's config keeps the group's first leaf (MLA); the
-        # drafter K/V leaf reaches the geometry from the recorded specs.
+        # A config holding only the MLA leaf still gets the drafter K/V leaf
+        # from the recorded specs.
         mla, indexer, full = self._mla(), self._mla(head_size=128), self._full()
-        group = UniformTypeKVCacheSpecs(
-            block_size=256,
-            kv_cache_specs={"attn": mla, "indexer": indexer, "draft": full},
+        group = KVCacheGroup.from_layers(
+            {
+                name: FullAttentionManager.layer_config(spec)
+                for name, spec in (("attn", mla), ("indexer", indexer), ("draft", full))
+            }
         )
         recorded = (mla, indexer, full) * 4
         worker = self._resolve(group, recorded=recorded, through_kernel_geometry=True)
-        scheduler = self._resolve(mla, recorded=recorded, through_kernel_geometry=True)
+        mla_only = self._resolve(mla, recorded=recorded, through_kernel_geometry=True)
         self.assertIn((256, 8, 2, 128, 1048576), worker[1])
-        # The scheduler misses the indexer leaf (#3688), not the drafter's.
-        self.assertEqual(scheduler[1], worker[1] - {(indexer.num_states, 1, 128)})
-        # A drafter with other KV heads changes the scheduler's geometry.
+        # The MLA-only config misses the indexer leaf, not the drafter's.
+        self.assertEqual(mla_only[1], worker[1] - {(indexer.num_states, 1, 128)})
+        # A drafter with other KV heads changes the geometry.
         other = self._resolve(
             mla,
             recorded=(mla, indexer, self._full(num_kv_heads=4)),
             through_kernel_geometry=True,
         )
-        self.assertNotEqual(other[1], scheduler[1])
+        self.assertNotEqual(other[1], mla_only[1])
 
     def test_worker_hashes_the_runner_backend_page(self):
         # In a worker whose first attention layer is MLA,
@@ -3236,19 +3294,17 @@ class TestMultiShapesGeometry(unittest.TestCase):
 
     def test_engine_core_selects_the_kv_leaf_backend_as_its_layer(self):
         # Without a model, the K/V leaf's backend is selected as a drafter's
-        # plain `Attention` layer selects it: not MLA, its own head size and
-        # sliding window.
-        import dataclasses
-
+        # plain `Attention` layer selects it: not MLA, its own head size. A
+        # full-attention leaf carries no window (vLLM drops it when it
+        # promotes a sliding-window layer to full attention).
         from vllm_torchtpu.offload.raiden_store import multi_shapes_leaf_block_shape
 
-        swa = dataclasses.replace(self._full(head_size=64), sliding_window=4096)
         with _full_attention_backend_patches() as selector:
-            multi_shapes_leaf_block_shape(MagicMock(), swa)
+            multi_shapes_leaf_block_shape(MagicMock(), self._full(head_size=64))
         kwargs = selector.call_args.kwargs
         self.assertEqual(
             (kwargs["head_size"], kwargs["use_mla"], kwargs["has_sliding_window"]),
-            (64, False, True),
+            (64, False, False),
         )
 
     def test_mla_only_layout_resolves_as_before(self):
@@ -3265,16 +3321,10 @@ class TestMultiShapesGeometry(unittest.TestCase):
             self._resolve(self._mla(), self._full(head_size_v=64))
 
     def test_rejects_non_full_attention_leaf(self):
-        from vllm.v1.kv_cache_interface import SlidingWindowSpec
-
-        swa = SlidingWindowSpec(
-            block_size=256,
-            num_kv_heads=8,
-            head_size=128,
-            dtype=torch.bfloat16,
-            sliding_window=128,
-        )
-        with self.assertRaisesRegex(NotImplementedError, "SlidingWindowSpec"):
+        swa = self._sliding_window(self._full(dtype=torch.bfloat16))
+        with self.assertRaisesRegex(
+            NotImplementedError, "MLA-family and full-attention layers only"
+        ):
             self._resolve(self._mla(), swa)
 
     def test_rejects_anchors_with_different_block_sizes(self):
@@ -3282,23 +3332,15 @@ class TestMultiShapesGeometry(unittest.TestCase):
             self._resolve(self._mla(block_size=256), self._full(block_size=128))
 
     def test_rejects_layout_without_full_attention_anchor(self):
-        from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
-
-        swa_mla = SlidingWindowMLASpec(
-            block_size=64,
-            num_kv_heads=1,
-            head_size=576,
-            dtype=torch.bfloat16,
-            sliding_window=128,
-        )
+        swa_mla = self._sliding_window(self._mla(block_size=64))
         with self.assertRaisesRegex(ValueError, "no full-attention layer"):
             self._resolve(swa_mla)
 
 
 class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
     """TPURaidenStoreOffloadingSpec and RaidenStoreOffloadingWorker over a
-    multi-shape group holding MLA caches and a drafter's FullAttentionSpec
-    K/V layers, planned as vLLM plans the KV cache and allocated as the TPU
+    multi-shape group holding MLA caches and a drafter's full-attention K/V
+    layers, planned as vLLM plans the KV cache and allocated as the TPU
     runner allocates it."""
 
     BLOCK_SIZE = 128
@@ -3309,17 +3351,20 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
     PAGES = (163840, 32768, 65536)
 
     def _worker_config(self, draft_layers=1, sliding_window=None):
-        from vllm.v1.kv_cache_interface import (
-            FullAttentionSpec,
-            MLAAttentionSpec,
-            UniformTypeKVCacheSpecs,
-        )
+        from dataclasses import replace
 
-        from tests.offload.test_multi_shapes_kv import NUM_BLOCKS, _config
+        from vllm.v1.core.single_type_kv_cache_manager import (
+            FullAttentionManager,
+            SlidingWindowManager,
+        )
+        from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
+
+        from tests.offload.test_multi_shapes_kv import NUM_BLOCKS, _config, _full
         from vllm_torchtpu.layers.adapter.attention import (
             PallasAttentionBackend,
             PallasMLAttentionBackend,
         )
+        from vllm_torchtpu.offload import raiden_store as rs
 
         assert self.NUM_BLOCKS == NUM_BLOCKS
         block, dtype = self.BLOCK_SIZE, self.DTYPE
@@ -3337,28 +3382,35 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
             )
 
         leaves = {"layers.0.attn": mla(576), "layers.0.indexer": mla(128)}
+        raw_layers = {
+            name: FullAttentionManager.layer_config(spec)
+            for name, spec in leaves.items()
+        }
         for i in range(draft_layers):
-            leaves[f"draft.layers.{i}.attn"] = FullAttentionSpec(
+            draft_spec = AttentionSpec(
                 block_size=block,
                 num_kv_heads=1,
                 head_size=128,
                 dtype=dtype,
-                sliding_window=sliding_window,
-                is_draft=True,
                 page_size_padded=PallasAttentionBackend.get_kv_cache_page_size_bytes(
                     block, 1, 128, dtype
                 ),
             )
+            name = f"draft.layers.{i}.attn"
+            leaves[name] = draft_spec
+            raw_cfg = (
+                SlidingWindowManager.layer_config(
+                    draft_spec, sliding_window=sliding_window
+                )
+                if sliding_window is not None
+                else FullAttentionManager.layer_config(draft_spec)
+            )
+            raw_layers[name] = replace(raw_cfg, is_draft=True)
         pages = tuple(leaf.page_size_bytes for leaf in leaves.values())
         assert pages == self.PAGES + self.PAGES[-1:] * (draft_layers - 1)
-        return _config(
-            [
-                (
-                    ",".join(leaves),
-                    UniformTypeKVCacheSpecs(block_size=block, kv_cache_specs=leaves),
-                )
-            ]
-        )
+        cfg = _config([_full(leaves)])
+        rs.attach_draft_kv_layer_names(cfg, raw_layers)
+        return cfg
 
     def _spec(
         self,
@@ -3423,18 +3475,17 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         import dataclasses
 
         from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
-        from vllm.v1.kv_cache_interface import KVCacheGroupSpec
 
         from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
 
         worker_config = self._worker_config()
         scheduler_config = generate_scheduler_kv_cache_config([worker_config])
         group = worker_config.kv_cache_groups[0]
-        leaves = dict(group.kv_cache_spec.kv_cache_specs)
+        leaves = dict(group.kv_cache_specs)
         draft = leaves["draft.layers.0.attn"]
         # A drafter with twice the KV heads (pages padded as the backend
-        # pads them): the scheduler's config, the group's first MLA leaf and
-        # the tensors, is unchanged.
+        # pads them), recorded from the workers; the scheduler's config is
+        # the same in both runs.
         leaves["draft.layers.0.attn"] = dataclasses.replace(
             draft,
             num_kv_heads=2,
@@ -3444,15 +3495,7 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         )
         other_worker = dataclasses.replace(
             worker_config,
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    group.layer_names,
-                    dataclasses.replace(group.kv_cache_spec, kv_cache_specs=leaves),
-                )
-            ],
-        )
-        self.assertEqual(
-            generate_scheduler_kv_cache_config([other_worker]), scheduler_config
+            kv_cache_groups=[dataclasses.replace(group, kv_cache_specs=leaves)],
         )
         before = self._spec(scheduler_config, [worker_config] * 4)
         after = self._spec(scheduler_config, [other_worker] * 4)
@@ -3476,7 +3519,7 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
             TPURaidenOffloadingConnector,
         )
 
-        leaves = worker_config.kv_cache_groups[0].kv_cache_spec.kv_cache_specs
+        leaves = worker_config.kv_cache_groups[0].kv_cache_specs
         kv_caches = {}
         for name, leaf in leaves.items():
             backend = (
@@ -3681,26 +3724,14 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         # The planned bytes per block cover one group, the drafter's pages
         # every group: with two groups the host pool could exceed
         # cpu_bytes_to_use.
-        from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
-
-        from tests.offload.test_multi_shapes_kv import _config
+        from tests.offload.test_multi_shapes_kv import _config, _full
 
         (group,) = self._worker_config(sliding_window=4096).kv_cache_groups
-        leaves = group.kv_cache_spec.kv_cache_specs
+        leaves = group.kv_cache_specs
         draft = {"draft.layers.0.attn": leaves["draft.layers.0.attn"]}
         target = {k: v for k, v in leaves.items() if k not in draft}
 
-        two_groups = _config(
-            [
-                (
-                    ",".join(names),
-                    UniformTypeKVCacheSpecs(
-                        block_size=self.BLOCK_SIZE, kv_cache_specs=names
-                    ),
-                )
-                for names in (target, draft)
-            ]
-        )
+        two_groups = _config([_full(target), _full(draft)])
         with self.assertRaisesRegex(
             ValueError, r"needs a single KV cache group \(.*\), got 2"
         ):
@@ -4173,9 +4204,20 @@ def _build_spec(
         vllm_config.parallel_config.data_parallel_rank if dp_index is None else dp_index
     )
     if kv_cache_config is None:
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
+        default_layer = FullAttentionManager.layer_config(
+            AttentionSpec(
+                block_size=max(1, tokens_per_block // pcp_size),
+                num_kv_heads=1,
+                head_size=8,
+                dtype=torch.bfloat16,
+            )
+        )
         kv_cache_config = SimpleNamespace(
             kv_cache_groups=kv_cache_groups
-            or [SimpleNamespace(kv_cache_spec=object())],
+            or [KVCacheGroup.from_layers({"attn": default_layer})],
             kv_cache_tensors=[object()],
         )
     with contextlib.ExitStack() as stack:
@@ -4202,13 +4244,16 @@ class TestOffloadedGroupSubset(unittest.TestCase):
 
     def test_groups_are_matched_by_group_id(self):
         import torch
-        from vllm.v1.kv_cache_interface import FullAttentionSpec
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
 
         def group(block_size):
-            spec = FullAttentionSpec(
+            spec = AttentionSpec(
                 block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.uint8
             )
-            return SimpleNamespace(kv_cache_spec=spec)
+            return KVCacheGroup.from_layers(
+                {"attn": FullAttentionManager.layer_config(spec)}
+            )
 
         spec = _build_spec(
             {"cpu_bytes_to_use": 1 << 20},
@@ -4255,11 +4300,20 @@ class TestAllRanksKvBytesPerBlock(unittest.TestCase):
         self.assertEqual(rs.all_ranks_kv_bytes_per_block(), 4096)
 
     def test_falls_back_to_groups_without_tensors(self):
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+        from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup
+
         from vllm_torchtpu.offload import raiden_store as rs
 
-        group = SimpleNamespace(
-            kv_cache_spec=SimpleNamespace(page_size_bytes=256), layer_names=["a", "b"]
+        layer = FullAttentionManager.layer_config(
+            AttentionSpec(
+                block_size=4,
+                num_kv_heads=1,
+                head_size=16,
+                dtype=torch.bfloat16,
+            )
         )
+        group = KVCacheGroup.from_layers({"a": layer, "b": layer})
         cfg = SimpleNamespace(
             num_blocks=4,
             hisparse_host_num_blocks=None,
@@ -5202,7 +5256,7 @@ class TestDivergedHybridHitLookup(unittest.TestCase):
         )
         (job,) = self.scheduler._current_batch_load_jobs.values()
         self.assertEqual(list(job.dst_spec.block_ids), [11, 12, 13, 23])
-        (status,) = self.scheduler._jobs.values()
+        (status,) = self.scheduler._job_statuses.values()
         loaded = {self._key(self.ATTN, chunk) for chunk in (1, 2, 3)}
         self.assertEqual(set(status.keys), loaded | {self._key(self.MAMBA, 3)})
         # prepare_load pinned the Mamba state's host blocks for the transfer.
@@ -5306,18 +5360,25 @@ def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False)
     """Arguments of TPURaidenOffloadingScheduler for a full-attention model,
     with a Mamba group as well if `hybrid`."""
     import torch
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
     from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
+        AttentionSpec,
         KVCacheConfig,
-        KVCacheGroupSpec,
+        KVCacheGroup,
         MambaSpec,
     )
     from vllm.v1.kv_offload.base import OffloadingKVEventsConfig
+    from vllm.v1.kv_offload.config import OffloadAccessMode
 
-    attn = FullAttentionSpec(
-        block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    attn = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+        )
     )
-    groups = [KVCacheGroupSpec(["attn"], attn)]
+    groups = [KVCacheGroup.from_layers({"attn": attn})]
     tokens_per_block = [block_size]
     spec_groups = [
         SimpleNamespace(
@@ -5325,13 +5386,13 @@ def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False)
         )
     ]
     if hybrid:
-        mamba = MambaSpec(
-            block_size=block_size,
-            shapes=((2, 8),),
-            dtypes=(torch.bfloat16,),
-            mamba_cache_mode="align",
+        mamba = MambaManager.layer_config(
+            MambaSpec(
+                block_size=block_size, shapes=((2, 8),), dtypes=(torch.bfloat16,)
+            ),
+            enable_prefix_caching=True,
         )
-        groups.append(KVCacheGroupSpec(["gdn"], mamba))
+        groups.append(KVCacheGroup.from_layers({"gdn": mamba}))
         tokens_per_block.append(block_size)
         spec_groups.append(
             SimpleNamespace(
@@ -5352,6 +5413,8 @@ def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False)
         tokens_per_block=tokens_per_block,
         tokens_per_hash=block_size,
         offload_prompt_only=False,
+        async_init=False,
+        access_mode=OffloadAccessMode.READWRITE,
         extra_config={},
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=False, self_describing_kv_events=False
@@ -5879,15 +5942,12 @@ class TestExternalPrefixProbe(unittest.TestCase):
         return sched
 
     @staticmethod
-    def _group(
-        group_idx=0, sliding=None, eagle=False, tokens_per_chunk=128, hashes_per_chunk=1
-    ):
+    def _group(group_idx=0, sliding=None, tokens_per_chunk=128, hashes_per_chunk=1):
         return SimpleNamespace(
             group_idx=group_idx,
             tokens_per_chunk=tokens_per_chunk,
             hashes_per_chunk=hashes_per_chunk,
             sliding_window_size_in_chunks=sliding,
-            is_eagle_group=eagle,
         )
 
     @staticmethod
@@ -5928,8 +5988,8 @@ class TestExternalPrefixProbe(unittest.TestCase):
             windowed = self._scheduler([self._group(), self._group(1, sliding=window)])
             self.assertEqual(windowed.peek_external_prefix_tokens(req, 0), 0)
             self.assertEqual([c for c in self.store.calls if c.name == "lookup"], [])
-        eagle_only = self._scheduler([self._group(eagle=True)])
-        self.assertEqual(eagle_only.peek_external_prefix_tokens(req, 0), 0)
+        empty = self._scheduler([])
+        self.assertEqual(empty.peek_external_prefix_tokens(req, 0), 0)
         skip = self._request(num_tokens=1000, num_hashes=4, skip=True)
         full = self._scheduler([self._group()])
         self.assertEqual(full.peek_external_prefix_tokens(skip, 0), 0)

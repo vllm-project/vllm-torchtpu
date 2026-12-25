@@ -179,9 +179,7 @@ def test_profile_on_scratch_then_planned_pool(monkeypatch):
     assert budget == expected_blocks // cache.block_bytes * cache.block_bytes
 
     # The engine plans from that budget; initialize swaps in the planned pool.
-    planned = get_kv_cache_config_from_groups(
-        runner.vllm_config, cache.groups, 64 * cache.block_bytes
-    )
+    planned = get_kv_cache_config_from_groups(runner.vllm_config, cache.groups, 64)
     planned.kv_cache_layout = runner.cache_config.kv_cache_layout
     _budget(monkeypatch, used=10 * GiB)
     cache.initialize(planned)
@@ -219,9 +217,7 @@ def test_packed_pool_plans_fewer_groups_and_binds_every_slot(monkeypatch):
     assert cache.block_bytes == cache.layout.page_bytes
     _budget(monkeypatch, used=10 * GiB)
     cache.allocate(16)
-    planned = get_kv_cache_config_from_groups(
-        runner.vllm_config, cache.groups, 64 * cache.block_bytes
-    )
+    planned = get_kv_cache_config_from_groups(runner.vllm_config, cache.groups, 64)
     planned.kv_cache_layout = runner.cache_config.kv_cache_layout
     for config in (None, planned):
         if config is not None:
@@ -253,9 +249,7 @@ def test_paired_main_kv_pool_binds_owner_pages_and_slots(monkeypatch):
     assert len(cache.groups) == unpaired_groups - len(attention) // 2
     _budget(monkeypatch, used=10 * GiB)
     cache.allocate(16)
-    planned = get_kv_cache_config_from_groups(
-        runner.vllm_config, cache.groups, 64 * cache.block_bytes
-    )
+    planned = get_kv_cache_config_from_groups(runner.vllm_config, cache.groups, 64)
     planned.kv_cache_layout = runner.cache_config.kv_cache_layout
     for config in (None, planned):
         if config is not None:

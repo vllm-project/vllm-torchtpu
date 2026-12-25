@@ -29,6 +29,11 @@ from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout, flat_manager_ids
+from vllm_torchtpu.core.kv_cache_compat import (
+    get_mamba_num_prefill_checkpoint_blocks,
+    get_mamba_prefill_checkpoint_alignment,
+    unwrap_layer_spec,
+)
 from vllm_torchtpu.layers.adapter.custom_ops import gdn_attention_op
 from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
     VllmGatedDeltaNetAttention,
@@ -73,13 +78,20 @@ def _vllm_config(
             block_size=block_size,
             mamba_block_size=4096,
             mamba_page_size_padded=mamba_page_size_padded,
-            mamba_cache_mode=None,
+            enable_prefix_caching=False,
             use_kda_recoverssm=False,
             use_replayssm=False,
         ),
+        # vLLM's Mamba checkpoint alignment looks up every registered layer.
+        compilation_config=SimpleNamespace(static_forward_context={}),
         speculative_config=None,
         num_speculative_tokens=0,
     )
+
+
+def _layer_spec(attn, vllm_config):
+    """The layer's KV cache spec as vLLM's KV planner reads it."""
+    return unwrap_layer_spec(attn.get_kv_cache_config(vllm_config))
 
 
 def _qwen35_397b_gdn_attn(prefix: str, *, bias: bool = False, tp_size: int = 1):
@@ -101,7 +113,9 @@ def _qwen35_397b_gdn_attn(prefix: str, *, bias: bool = False, tp_size: int = 1):
         architecture="Qwen3_5MoeForCausalLM",
     )
     attn.cache_config = SimpleNamespace(
-        mamba_cache_dtype="bfloat16", mamba_ssm_cache_dtype="float32"
+        mamba_cache_dtype="bfloat16",
+        mamba_ssm_cache_dtype="float32",
+        use_replayssm=False,
     )
     return attn
 
@@ -309,12 +323,12 @@ class TestVllmGatedDeltaNetAttention:
         assert captured["pool_block_tokens"] == 4096
         assert new_pool.shape == raw_pool.shape
 
-    def test_get_kv_cache_spec_localizes_gdn_state_for_pcp(self):
+    def test_get_kv_cache_config_localizes_gdn_state_for_pcp(self):
         attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
         attn.get_state_dtype = lambda: (torch.bfloat16, torch.float32)
 
-        full_spec = attn.get_kv_cache_spec(_vllm_config(pcp_size=1))
-        local_spec = attn.get_kv_cache_spec(_vllm_config(pcp_size=8))
+        full_spec = _layer_spec(attn, _vllm_config(pcp_size=1))
+        local_spec = _layer_spec(attn, _vllm_config(pcp_size=8))
 
         assert isinstance(full_spec, MambaSpec)
         assert isinstance(local_spec, MambaSpec)
@@ -324,12 +338,12 @@ class TestVllmGatedDeltaNetAttention:
         assert local_spec.shapes[1][1:] == full_spec.shapes[1][1:]
         assert local_spec.page_size_bytes == full_spec.page_size_bytes // 8
 
-    def test_get_kv_cache_spec_accounts_for_replicated_kq_heads(self):
+    def test_get_kv_cache_config_accounts_for_replicated_kq_heads(self):
         attn = _qwen38_gdn_attn("language_model.model.layers.0.linear_attn")
         attn.get_state_dtype = lambda: (torch.bfloat16, torch.float32)
 
-        full_spec = attn.get_kv_cache_spec(_vllm_config(pcp_size=1))
-        local_spec = attn.get_kv_cache_spec(_vllm_config(pcp_size=8))
+        full_spec = _layer_spec(attn, _vllm_config(pcp_size=1))
+        local_spec = _layer_spec(attn, _vllm_config(pcp_size=8))
 
         assert isinstance(full_spec, MambaSpec)
         assert isinstance(local_spec, MambaSpec)
@@ -340,21 +354,22 @@ class TestVllmGatedDeltaNetAttention:
         assert local_spec.shapes[1] == (4, 128, 128)
         assert local_spec.page_size_bytes == (3 * 768 * 2 + 4 * 128 * 128 * 4)
 
-    def test_get_kv_cache_spec_drops_full_unpadded_padding_after_localizing(self):
+    def test_get_kv_cache_config_drops_full_unpadded_padding_after_localizing(self):
         attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
         attn.get_state_dtype = lambda: (torch.bfloat16, torch.float32)
-        full_spec = attn.get_kv_cache_spec(_vllm_config(pcp_size=1))
+        full_spec = _layer_spec(attn, _vllm_config(pcp_size=1))
         assert isinstance(full_spec, MambaSpec)
 
-        local_spec = attn.get_kv_cache_spec(
-            _vllm_config(pcp_size=8, mamba_page_size_padded=full_spec.page_size_bytes)
+        local_spec = _layer_spec(
+            attn,
+            _vllm_config(pcp_size=8, mamba_page_size_padded=full_spec.page_size_bytes),
         )
 
         assert isinstance(local_spec, MambaSpec)
         assert local_spec.page_size_padded is None
         assert local_spec.page_size_bytes == full_spec.page_size_bytes // 8
 
-    def test_get_kv_cache_spec_rejects_dim_first_state_for_pcp(self):
+    def test_get_kv_cache_config_rejects_dim_first_state_for_pcp(self):
         attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
         attn.get_state_dtype = lambda: (torch.bfloat16, torch.float32)
 
@@ -366,7 +381,7 @@ class TestVllmGatedDeltaNetAttention:
             ),
             pytest.raises(NotImplementedError, match="VLLM_SSM_CONV_STATE_LAYOUT=SD"),
         ):
-            attn.get_kv_cache_spec(_vllm_config(pcp_size=8))
+            attn.get_kv_cache_config(_vllm_config(pcp_size=8))
 
     def test_init_builds_only_regular_gdn_op_without_pcp(self):
         regular_op = MagicMock()
@@ -1634,13 +1649,13 @@ def test_pooled_op_block_major_folds_the_pool_and_restores_its_shape(
 def _ckpt_vllm_config(
     *,
     pcp_size: int = 8,
-    mamba_cache_mode: str | None = "align",
+    enable_prefix_caching: bool = True,
     dcp_size: int = 1,
     architecture: str = "Qwen3_5MoeForCausalLM",
     prefix_match_unit: int | None = None,
 ):
     config = _vllm_config(pcp_size=pcp_size)
-    config.cache_config.mamba_cache_mode = mamba_cache_mode
+    config.cache_config.enable_prefix_caching = enable_prefix_caching
     config.cache_config.prefix_match_unit = prefix_match_unit
     config.cache_config.mamba_block_size = 384
     config.parallel_config.decode_context_parallel_size = dcp_size
@@ -1661,16 +1676,19 @@ def ckpt_env(monkeypatch):
 
 
 @pytest.mark.parametrize("pcp_size", [1, 8])
-def test_spec_declares_one_prefill_checkpoint_block_in_align_mode(ckpt_env, pcp_size):
-    spec = _spec_attn().get_kv_cache_spec(_ckpt_vllm_config(pcp_size=pcp_size))
-    plain = _spec_attn().get_kv_cache_spec(
-        _ckpt_vllm_config(pcp_size=pcp_size, mamba_cache_mode="none")
+def test_config_declares_one_prefill_checkpoint_block_with_prefix_caching(
+    ckpt_env, pcp_size
+):
+    config = _spec_attn().get_kv_cache_config(_ckpt_vllm_config(pcp_size=pcp_size))
+    plain = _spec_attn().get_kv_cache_config(
+        _ckpt_vllm_config(pcp_size=pcp_size, enable_prefix_caching=False)
     )
+    spec, plain = unwrap_layer_spec(config), unwrap_layer_spec(plain)
 
     assert isinstance(spec, MambaSpec)
-    assert spec.num_prefill_checkpoint_blocks == 1
-    assert spec.prefill_checkpoint_alignment == 1
-    # Only the two checkpoint fields change; the PCP-local state shapes stay.
+    assert get_mamba_num_prefill_checkpoint_blocks(config) == 1
+    assert get_mamba_prefill_checkpoint_alignment(config) == 1
+    # Only the two checkpoint params change; the PCP-local state shapes stay.
     assert spec.shapes == plain.shapes
     assert spec.page_size_bytes == plain.page_size_bytes
 
@@ -1678,8 +1696,7 @@ def test_spec_declares_one_prefill_checkpoint_block_in_align_mode(ckpt_env, pcp_
 @pytest.mark.parametrize(
     "env, config_kwargs",
     [
-        ({}, {"mamba_cache_mode": "none"}),
-        ({}, {"mamba_cache_mode": "all"}),
+        ({}, {"enable_prefix_caching": False}),
         ({}, {"dcp_size": 2}),
         ({"TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL": "0"}, {}),
         ({}, {"architecture": "LlamaForCausalLM"}),
@@ -1687,16 +1704,16 @@ def test_spec_declares_one_prefill_checkpoint_block_in_align_mode(ckpt_env, pcp_
         ({}, {"prefix_match_unit": 1024}),
     ],
 )
-def test_spec_declares_no_prefill_checkpoint_block_when_gated_off(
+def test_config_declares_no_prefill_checkpoint_block_when_gated_off(
     ckpt_env, env, config_kwargs
 ):
     for name, value in env.items():
         ckpt_env.setenv(name, value)
-    spec = _spec_attn().get_kv_cache_spec(_ckpt_vllm_config(**config_kwargs))
+    config = _spec_attn().get_kv_cache_config(_ckpt_vllm_config(**config_kwargs))
 
-    assert isinstance(spec, MambaSpec)
-    assert spec.num_prefill_checkpoint_blocks == 0
-    assert spec.prefill_checkpoint_alignment is None
+    assert isinstance(unwrap_layer_spec(config), MambaSpec)
+    assert get_mamba_num_prefill_checkpoint_blocks(config) == 0
+    assert get_mamba_prefill_checkpoint_alignment(config) is None
 
 
 def _pooled_forward_attn(kv_cache):

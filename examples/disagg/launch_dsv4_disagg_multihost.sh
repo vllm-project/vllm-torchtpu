@@ -32,8 +32,8 @@
 #   - --block-size and --num-gpu-blocks-override are meaningless here. DSv4
 #     derives six per-group page sizes and one override would be wrong for
 #     five of them.
-#   - the Mamba and Qwen-VL flags (--mamba-cache-mode, --language-model-only,
-#     --attention-backend) have no DSv4 equivalent.
+#   - the Qwen-VL flags (--language-model-only, --attention-backend) have no
+#     DSv4 equivalent.
 
 set -euo pipefail
 

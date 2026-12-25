@@ -97,7 +97,7 @@ class _CapacityPreemption:
         # Preserve preemption metrics and event timeline so capacity evictions
         # remain observable alongside FinishReason.ERROR.
         request.num_preemptions += 1
-        if scheduler.log_stats:
+        if scheduler.collect_stats:
             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
         request.stop_reason = "kv_cache_preempted"
         self.pending[request.request_id] = (

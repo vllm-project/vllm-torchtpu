@@ -78,7 +78,7 @@ def _make_scheduler(
 
     coordinator = MagicMock()
 
-    def find_hit(block_hashes, max_len):
+    def find_hit(block_hashes, max_len, num_request_tokens=None):
         if raise_on_lookup:
             raise RuntimeError("simulated coordinator failure")
         for r in requests:

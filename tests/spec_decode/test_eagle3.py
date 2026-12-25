@@ -24,7 +24,11 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.deepseek_mtp import DeepSeekMultiTokenPredictor
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+)
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.layers.adapter.sample import (
@@ -2554,20 +2558,26 @@ def test_prefill_only_mtp_draft_cache_specs_require_full_attention():
     unsupported routing."""
     proposer = make_proposer(draft_tp=1, method="mtp")
     draft_attn_layer_names = {"draft.attn"}
-    full_spec = FullAttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    full = FullAttentionManager.layer_config(
+        AttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+        )
     )
     proposer.runner = SimpleNamespace(
-        get_kv_cache_spec=lambda: {"draft.attn": full_spec}
+        get_kv_cache_layer_configs=lambda: {"draft.attn": full}
     )
 
     proposer._validate_prefill_only_draft_model(draft_attn_layer_names)
 
-    mamba_spec = MambaSpec(block_size=1, shapes=((1, 4, 8),), dtypes=(torch.bfloat16,))
-    proposer.runner = SimpleNamespace(
-        get_kv_cache_spec=lambda: {"draft.attn": mamba_spec}
+    mamba = MambaManager.layer_config(
+        MambaSpec(block_size=1, shapes=((1, 4, 8),), dtypes=(torch.bfloat16,))
     )
-    with pytest.raises(NotImplementedError, match="FullAttentionSpec.*draft.attn"):
+    proposer.runner = SimpleNamespace(
+        get_kv_cache_layer_configs=lambda: {"draft.attn": mamba}
+    )
+    with pytest.raises(
+        NotImplementedError, match="full attention.*draft.attn.*MambaManager"
+    ):
         proposer._validate_prefill_only_draft_model(draft_attn_layer_names)
 
 
@@ -2968,7 +2978,7 @@ def _dsa_layer_classes():
 
 def _dsa_draft_proposer(layers, specs, draft_tp=8, target_tp=8):
     proposer = make_proposer(draft_tp=draft_tp, target_tp=target_tp, method="mtp")
-    proposer.runner.get_kv_cache_spec.return_value = specs
+    proposer.runner.get_kv_cache_layer_configs.return_value = specs
     return proposer, set(layers)
 
 
@@ -2978,7 +2988,7 @@ def test_validate_dsa_draft_is_a_noop_for_a_non_sparse_draft():
     proposer = make_proposer(method="eagle3")
     layers = {"draft.attn": torch.nn.Module()}
     proposer._validate_dsa_draft(layers, {"draft.attn"})
-    proposer.runner.get_kv_cache_spec.assert_not_called()
+    proposer.runner.get_kv_cache_layer_configs.assert_not_called()
 
 
 def test_validate_dsa_draft_rejects_an_indexer_without_mla():

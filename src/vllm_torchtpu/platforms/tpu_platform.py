@@ -41,7 +41,6 @@ from vllm_torchtpu import (
     rope_in_graph_flag,
 )
 from vllm_torchtpu.compilation import compile_options
-from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
     kv_connector_names,
@@ -73,6 +72,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
 from vllm_torchtpu.spec_decode.dflash2_architectures import (
     CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
 )
+from vllm_torchtpu.spec_decode.methods import use_eagle
 from vllm_torchtpu.worker import cpu_pinning
 
 if TYPE_CHECKING:
@@ -281,7 +281,7 @@ def _tpu_async_scheduling_incompatibility(vllm_config: VllmConfig) -> str | None
     pipeline parallelism under async scheduling with a PP-specific remedy.
     """
     spec = vllm_config.speculative_config
-    if spec is not None and not spec.use_eagle():
+    if spec is not None and not use_eagle(spec):
         return f"{spec.method}-based speculative decoding"
     # Imported here: the structured_decoding package imports vllm.config,
     # which needs the platform this module defines.
@@ -1259,6 +1259,12 @@ class TpuPlatform(Platform):
                 "USE_TPU_PCP_MANAGER has been removed; PcpManager is now always "
                 "used when --prefill-context-parallel-size > 1. Unset it."
             )
+        if "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP" in os.environ:
+            raise ValueError(
+                "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP has been removed; full-block "
+                "EAGLE trailing-block dropping was replaced by lookahead block "
+                "hashing in vLLM v0.35. Unset it."
+            )
         if envs.TPU_USE_ROUTING_MOE and envs.USE_MOE_FUSED_EP_KERNEL:
             raise ValueError(
                 "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "
@@ -1303,9 +1309,6 @@ class TpuPlatform(Platform):
         )
         _register_tpu_kv_connectors()
         _register_tpu_weight_transfer_engines()
-        # Apply before VllmConfig is pickled so EngineCore and all workers see
-        # the same setting.
-        apply_eagle_block_drop_override(vllm_config)
 
         if vllm_envs.VLLM_TPU_USING_PATHWAYS:
             raise NotImplementedError(
@@ -1588,22 +1591,20 @@ class TpuPlatform(Platform):
             transfer_config is not None
             and transfer_config.kv_connector == "DecodeBenchConnector"
         )
-        if is_hybrid and cache_config.enable_prefix_caching and not is_decode_bench:
-            if cache_config.mamba_cache_mode != "align":
-                raise NotImplementedError(
-                    "Prefix caching on hybrid Mamba models requires "
-                    "mamba_cache_mode='align' (got "
-                    f"{cache_config.mamba_cache_mode!r})."
-                )
-            if not unified_kv_layout_enabled(vllm_config):
-                # Seed copies live on the pooled path only, so the per-layer
-                # layout restores no Mamba state on a prefix-cache hit and
-                # would silently generate from an unrelated slot.
-                raise NotImplementedError(
-                    "Prefix caching on hybrid Mamba models requires the "
-                    "unified KV pool; remove "
-                    "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0."
-                )
+        # Seed copies live on the pooled path only, so the per-layer layout
+        # restores no Mamba state on a prefix-cache hit and would silently
+        # generate from an unrelated slot.
+        if (
+            is_hybrid
+            and cache_config.enable_prefix_caching
+            and not is_decode_bench
+            and not unified_kv_layout_enabled(vllm_config)
+        ):
+            raise NotImplementedError(
+                "Prefix caching on hybrid Mamba models requires the "
+                "unified KV pool; remove "
+                "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0."
+            )
         if (
             is_attention_free
             and cache_config.enable_prefix_caching

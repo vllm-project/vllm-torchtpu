@@ -682,9 +682,7 @@ def _mock_config_verify_vllm_cfg(
     additional_config: dict[str, object] | None,
 ) -> VllmConfig:
     monkeypatch.setattr(
-        qwen4_config_mod.Qwen4ExpForCausalLMConfig,
-        "verify_and_update_config",
-        staticmethod(lambda _cfg: None),
+        qwen4_config_mod, "verify_and_update_text_config", lambda _cfg: None
     )
     monkeypatch.setattr(
         qwen4_config_mod,

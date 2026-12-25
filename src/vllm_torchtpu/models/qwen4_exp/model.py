@@ -47,6 +47,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.models.interfaces import (
     HasInnerState,
     IsHybrid,
+    MambaStateShapes,
     SupportsKVCacheGrouping,
 )
 from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
@@ -61,19 +62,15 @@ from vllm.models.qwen4_exp.common.hyperconnection import (
     HyperConnectionConfig,
 )
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_planning import (
-    create_kv_cache_group_specs,
-    is_kv_cache_spec_uniform,
-)
+from vllm.v1.core.kv_cache_planning import can_share_block_table
 from vllm.v1.core.kv_cache_planning import (
     get_kv_cache_groups as default_get_kv_cache_groups,
 )
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
     HiddenStateCacheSpec,
-    KVCacheGroupSpec,
-    KVCacheSpec,
-    UniformTypeKVCacheSpecs,
+    KVCacheGroup,
+    KVCacheLayerConfig,
 )
 
 from vllm_torchtpu.additional_config_flags import (
@@ -400,24 +397,23 @@ class Qwen4ExpModel(nn.Module):
 
 def _uses_default_kv_grouping(
     vllm_config: VllmConfig,
-    kv_cache_spec: dict[str, KVCacheSpec],
+    layer_configs: dict[str, KVCacheLayerConfig],
 ) -> bool:
-    """Whether vLLM's default KV grouping should handle ``kv_cache_spec``."""
-    if not kv_cache_spec or (
+    """Whether vLLM's default KV grouping should handle ``layer_configs``."""
+    if not layer_configs or (
         vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
     ):
         return True
     return (
-        any(isinstance(spec, HiddenStateCacheSpec) for spec in kv_cache_spec.values())
-        or len({spec.page_size_bytes for spec in kv_cache_spec.values()}) != 1
-        or is_kv_cache_spec_uniform(kv_cache_spec)
-        or UniformTypeKVCacheSpecs.from_specs(kv_cache_spec) is not None
+        any(isinstance(lc.spec, HiddenStateCacheSpec) for lc in layer_configs.values())
+        or len({lc.spec.page_size_bytes for lc in layer_configs.values()}) != 1
+        or can_share_block_table(layer_configs)
     )
 
 
 def _best_hybrid_group_size(
     vllm_config: VllmConfig,
-    buckets: dict[KVCacheSpec, list[str]],
+    buckets: dict[KVCacheLayerConfig, list[str]],
 ) -> int:
     """Returns the candidate group size minimizing per-request layer-blocks.
 
@@ -428,8 +424,8 @@ def _best_hybrid_group_size(
     unpadded at 26 layers and splitting O(1) Mamba into two groups.
 
     Each FullAttention bucket stays unsplit (``group_size >= len(layers)``) so
-    layers sharing a spec (such as QSA's main and index caches) stay on one
-    block table. Distinct FullAttention specs with equal padded page size land
+    layers sharing a config (such as QSA's main and index caches) stay on one
+    block table. Distinct FullAttention configs with equal padded page size land
     in separate groups, which ``_check_qsa_caches_share_a_group`` rejects for a
     QSA layer's main and index caches. Watchpoint: if PLEStateCache ever stops
     sharing GDN's MambaSpec (for example via ``tp_replicated=True``), PLE
@@ -438,15 +434,15 @@ def _best_hybrid_group_size(
     bucket_costs = [
         (
             len(layers),
-            cdiv(spec.max_memory_usage_bytes(vllm_config), spec.page_size_bytes),
+            cdiv(lc.max_memory_usage_bytes(vllm_config), lc.spec.page_size_bytes),
         )
-        for spec, layers in buckets.items()
+        for lc, layers in buckets.items()
     ]
     min_attn_group_size = max(
         (
             len(layers)
-            for spec, layers in buckets.items()
-            if isinstance(spec, FullAttentionSpec)
+            for lc, layers in buckets.items()
+            if issubclass(lc.manager_cls, FullAttentionManager)
         ),
         default=1,
     )
@@ -464,7 +460,7 @@ def _best_hybrid_group_size(
     return min(candidates, key=per_request_layer_blocks)
 
 
-def _check_qsa_caches_share_a_group(groups: list[KVCacheGroupSpec]) -> None:
+def _check_qsa_caches_share_a_group(groups: list[KVCacheGroup]) -> None:
     """Rejects groups that separate a QSA layer's main and index caches.
 
     ``Qwen4ExpQSA`` addresses its index cache through the main cache's block
@@ -543,7 +539,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsKVCacheGro
     @classmethod
     def get_mamba_state_dtype_from_config(
         cls, vllm_config: VllmConfig
-    ) -> tuple[torch.dtype, torch.dtype]:
+    ) -> tuple[torch.dtype, ...]:
         return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
             vllm_config.model_config.dtype,
             vllm_config.cache_config.mamba_cache_dtype,
@@ -553,7 +549,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsKVCacheGro
     @classmethod
     def get_mamba_state_shape_from_config(
         cls, vllm_config: VllmConfig
-    ) -> tuple[tuple[int, int], tuple[int, int, int]]:
+    ) -> MambaStateShapes:
         config = cast("Qwen4ExpTextConfig", vllm_config.model_config.hf_text_config)
         spec_config = vllm_config.speculative_config
         return MambaStateShapeCalculator.gated_delta_net_state_shape(
@@ -576,14 +572,14 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsKVCacheGro
     def get_kv_cache_groups(
         cls,
         vllm_config: VllmConfig,
-        kv_cache_spec: dict[str, KVCacheSpec],
-    ) -> list[KVCacheGroupSpec]:
+        layer_configs: dict[str, KVCacheLayerConfig],
+    ) -> list[KVCacheGroup]:
         """Cost-based hybrid KV grouping, also used for the vision-language arch."""
-        if _uses_default_kv_grouping(vllm_config, kv_cache_spec):
-            return default_get_kv_cache_groups(vllm_config, kv_cache_spec)
-        buckets: dict[KVCacheSpec, list[str]] = defaultdict(list)
-        for layer_name, spec in kv_cache_spec.items():
-            buckets[spec].append(layer_name)
+        if _uses_default_kv_grouping(vllm_config, layer_configs):
+            return default_get_kv_cache_groups(vllm_config, layer_configs)
+        buckets: dict[KVCacheLayerConfig, list[str]] = defaultdict(list)
+        for layer_name, lc in layer_configs.items():
+            buckets[lc].append(layer_name)
         best_size = _best_hybrid_group_size(vllm_config, buckets)
         grouped_layers: list[list[str]] = []
         for layers in buckets.values():
@@ -594,7 +590,10 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsKVCacheGro
             best_size,
             tuple(len(layers) for layers in grouped_layers),
         )
-        groups = create_kv_cache_group_specs(kv_cache_spec, grouped_layers)
+        groups = [
+            KVCacheGroup.from_layers({name: layer_configs[name] for name in names})
+            for names in grouped_layers
+        ]
         _check_qsa_caches_share_a_group(groups)
         return groups
 

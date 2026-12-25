@@ -153,14 +153,14 @@ class NaViT(UpstreamNaViT):
             frequencies.append(freq.reshape(size, self.rope_dim // 2, 2))
 
             if self.sparse_attention_factor > 1:
-                perm, lengths, _ = _get_sparse_attention_perm(
+                sparse_perm, lengths, _ = _get_sparse_attention_perm(
                     offset,
                     gh,
                     gw,
                     self.pos_emb_grid_height,
                     self.pos_emb_grid_width,
-                    host,
                 )
+                perm = torch.from_numpy(sparse_perm)
                 window_lengths.extend(lengths.tolist())
             else:
                 perm = torch.arange(offset, offset + size)

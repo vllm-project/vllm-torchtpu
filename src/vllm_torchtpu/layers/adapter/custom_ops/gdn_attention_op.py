@@ -30,13 +30,17 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 )
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, KVCacheSpec, MambaSpec
 
 from vllm_torchtpu import envs, model_features
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolBindable,
     kernel_view,
     unified_block_major_enabled,
+)
+from vllm_torchtpu.core.kv_cache_compat import (
+    replace_layer_spec,
+    unwrap_layer_spec,
 )
 from vllm_torchtpu.distributed.pcp import (
     get_or_create_pcp_mesh,
@@ -472,7 +476,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         num_v_heads: int,
         quant_config: QuantizationConfig | None,
         prefix: str,
-    ) -> MergedColumnParallelLinear:
+    ) -> torch.nn.Module:
         if self.gqa_interleaved_layout:
             group_v = num_v_heads // self.num_k_heads
             return GdnInterleavedColumnParallelLinear(
@@ -500,12 +504,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         )
         self.conv1d.weight.data = self.conv1d.weight.data.unsqueeze(1)
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
-        spec = super().get_kv_cache_spec(vllm_config)
-        if spec is None:
-            return None
+    def _localize_spec_for_pcp(
+        self, spec: KVCacheSpec, vllm_config: VllmConfig
+    ) -> MambaSpec:
         assert isinstance(spec, MambaSpec)
-        spec = _localize_gdn_mamba_spec_for_pcp(
+        return _localize_gdn_mamba_spec_for_pcp(
             spec,
             _get_pcp_size(vllm_config),
             num_kq_heads=self.tp_head_geometry.local_num_kq_heads,
@@ -513,17 +516,30 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             d_k=self.head_k_dim,
             d_v=self.head_v_dim,
         )
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        config = super().get_kv_cache_config(vllm_config)
+        if config is None:
+            return None
+        config = replace_layer_spec(
+            config, self._localize_spec_for_pcp(unwrap_layer_spec(config), vllm_config)
+        )
         if prefill_checkpoint_enabled(vllm_config):
             # Gate only on config shared across all processes so every stage and
-            # rank declares identical MambaSpecs (required by the scheduler).
+            # rank declares identical Mamba configs (required by the scheduler).
             # Alignment is 1 because the GDN v3 kernels can export a checkpoint
             # at any query row.
-            spec = dataclasses.replace(
-                spec,
-                num_prefill_checkpoint_blocks=1,
-                prefill_checkpoint_alignment=1,
+            return cast(
+                KVCacheLayerConfig,
+                dataclasses.replace(
+                    cast(Any, config),
+                    manager_config=config.manager_config.replace_params(
+                        num_prefill_checkpoint_blocks=1,
+                        prefill_checkpoint_alignment=1,
+                    ),
+                ),
             )
-        return spec
+        return cast(KVCacheLayerConfig, config)
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         conv_state_dtype, temporal_state_dtype = super().get_state_dtype()

@@ -2391,6 +2391,21 @@ def test_mla_wrapper_uses_global_rows_after_local_preprocessing():
         calls[0], torch.full((64, 384), 0.5, dtype=torch.bfloat16)
     )
 
+    wrapper.o_proj = lambda _x: pytest.fail(
+        "o_proj must not be called when skip_o_proj=True"
+    )
+    skipped = wrapper(
+        torch.arange(64),
+        torch.empty(2, 7168, dtype=torch.bfloat16),
+        prefill_group=group,
+        skip_o_proj=True,
+    )
+    assert skipped.shape == (64, 384)
+    torch.testing.assert_close(
+        skipped, torch.full((64, 384), 0.5, dtype=torch.bfloat16)
+    )
+    assert len(calls) == 1
+
 
 @pytest.mark.parametrize(
     "tokens", [0, 1, 8, 31, 32, 64, 96, 1024, 1056, 2048, 4096, 8192, 16384]

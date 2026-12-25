@@ -52,11 +52,9 @@ def _coordinator():
         config,
         max_model_len=DSV4_CSA_BLOCK_TOKENS * 8,
         max_in_flight_tokens=DSV4_CSA_BLOCK_TOKENS,
-        use_eagle=False,
         enable_caching=False,
         enable_kv_cache_events=False,
         dcp_world_size=1,
-        pcp_world_size=1,
         scheduler_block_size=DSV4_CSA_BLOCK_TOKENS,
         hash_block_size=DSV4_CSA_BLOCK_TOKENS,
     )

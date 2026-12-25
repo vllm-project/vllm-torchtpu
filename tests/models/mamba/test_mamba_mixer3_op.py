@@ -170,17 +170,11 @@ class TestVllmMambaMixer3:
         mock_build.assert_called_once_with()
         assert layer.mamba_op is mock_op
 
-    @pytest.mark.parametrize(
-        "cache_kwargs",
-        [
-            {"enable_prefix_caching": True, "mamba_cache_mode": "none"},
-            {"enable_prefix_caching": False, "mamba_cache_mode": "all"},
-            {"enable_prefix_caching": False, "mamba_cache_mode": "align"},
-        ],
-    )
-    def test_init_rejects_prefix_caching(self, cache_kwargs):
+    def test_init_rejects_prefix_caching(self):
         def _fake_base_init(self, *args, **kwargs):
-            self.cache_config = SimpleNamespace(use_replayssm=False, **cache_kwargs)
+            self.cache_config = SimpleNamespace(
+                enable_prefix_caching=True, use_replayssm=False
+            )
 
         with (
             set_vllm_model_wrapper_context(
@@ -198,7 +192,6 @@ class TestVllmMambaMixer3:
         def _fake_base_init(self, *args, **kwargs):
             self.cache_config = SimpleNamespace(
                 enable_prefix_caching=False,
-                mamba_cache_mode="none",
                 use_replayssm=False,
             )
 
@@ -253,7 +246,6 @@ class TestVllmMambaMixer3:
         def _fake_replay_init(self, *args, **kwargs):
             self.cache_config = SimpleNamespace(
                 enable_prefix_caching=False,
-                mamba_cache_mode="none",
                 use_replayssm=True,
             )
 
@@ -287,7 +279,6 @@ class TestVllmMambaMixer3:
         def _fake_clean_init(self, *args, **kwargs):
             self.cache_config = SimpleNamespace(
                 enable_prefix_caching=False,
-                mamba_cache_mode="none",
                 use_replayssm=False,
             )
 
@@ -1778,7 +1769,6 @@ def test_vllm_mamba_mixer3_torch_compile_tpu(dist_ctx, monkeypatch, is_mimo: boo
         cache_config=CacheConfig(enable_prefix_caching=False),
     )
     vllm_cfg.compilation_config.mode = CompilationMode.NONE
-    vllm_cfg.cache_config.mamba_cache_mode = "none"
     vllm_cfg.cache_config.mamba_block_size = 128
 
     with (
