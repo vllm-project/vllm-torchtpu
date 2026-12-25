@@ -55,7 +55,13 @@ from vllm.v1 import utils as vllm_utils
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
-from vllm_torchtpu import additional_config_flags, envs, profiler_trace, utils
+from vllm_torchtpu import (
+    additional_config_flags,
+    envs,
+    gc_policy,
+    profiler_trace,
+    utils,
+)
 from vllm_torchtpu.compilation import compile_options, helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.distributed.pp_slices import init_slice, pipeline_slices
@@ -63,6 +69,7 @@ from vllm_torchtpu.distributed.tpu_mp_multihost import rendezvous_store
 from vllm_torchtpu.layers.adapter import moe_routing_counts
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner.model_adapters import model_hooks
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.tpu_info import pci_ordered_device
@@ -781,7 +788,9 @@ class TPUWorker(WorkerBase):
             self.model_runner.kv_cache_manager.size_compact_mamba_kv_cache(
                 kv_cache_memory_bytes
             )
-            return kv_cache_memory_bytes
+            return model_hooks(self.model_runner).available_kv_cache_memory(
+                self.model_runner, kv_cache_memory_bytes, auto=False
+            )
 
         profile_skipped = self._kv_cache_size_pinned()
         if profile_skipped:
@@ -934,7 +943,9 @@ class TPUWorker(WorkerBase):
                 (available - cap) / utils.GBYTES,
             )
             available = cap
-        return available
+        return model_hooks(self.model_runner).available_kv_cache_memory(
+            self.model_runner, available, auto=True
+        )
 
     def _pooling_kv_cache_cap_bytes(self) -> int | None:
         """Deterministic KV budget for pure pooling models, or None.
@@ -1001,7 +1012,9 @@ class TPUWorker(WorkerBase):
     def execute_dummy_batch(self) -> None:
         """Run an idle DP step with the same collective pattern as active DP."""
         runner = self.model_runner
-        bucket, target_num_chunks = runner._dp_coordinated_step(0, 0)
+        bucket, target_num_chunks = runner._dp_coordinated_step(
+            0, 0, needs_draft_proposals=False
+        )
         if bucket is None:
             # TPU compiles exact token buckets, so the idle-engine dummy must
             # use one of the precompiled model-forward shapes.
@@ -1208,6 +1221,8 @@ class TPUWorker(WorkerBase):
         # executables, KV bookkeeping); freezing it keeps a gen-2 collection
         # from scanning those objects mid-step.
         freeze_gc_heap()
+        # The serving gc policy (shared feature gc_policy), if any.
+        gc_policy.arm_after_warmup()
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
         if cpu_pinning.enabled(self.vllm_config):
