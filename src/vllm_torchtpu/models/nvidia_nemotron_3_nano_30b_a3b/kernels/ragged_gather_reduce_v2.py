@@ -21,8 +21,11 @@ wrapper.py) at 498a0df735; changes: the legal-partitioning loop drops its
 lane-alignment condition, a hidden size that needs padding pads to a width
 with few column chunks (`aligned_hidden_size`), the wrapper pads x's columns
 to that width, and the column chunk and its compute loop are sized for this
-model (`max_col_chunk_size`, `col_loop_unroll`, `skip_garbage_writes`). The
-kernel itself is the shared one.
+model (`max_col_chunk_size`, `col_loop_unroll`, `skip_garbage_writes`). A
+column partition gathered in one chunk (hidden 2688) runs the SparseCore body
+`ragged_gather_reduce_v2_pipeline`, which computes the shared kernel's values
+in one software pipeline per subcore over `window_size`-row windows; any
+other runs the shared body.
 """
 
 import dataclasses
@@ -41,6 +44,9 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2 import (
     wrapper,
 )
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
+from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels import (
+    ragged_gather_reduce_v2_pipeline as pipeline,
+)
 
 
 class Config(config.Config):
@@ -55,12 +61,34 @@ class Config(config.Config):
     def col_loop_unroll(self) -> int:
         return 4
 
-    # Rows whose group is not final in their sub-chunk (about a quarter of
-    # the routed rows at EP8, more under skewed routing) would all scatter to
-    # the one garbage row; their DMAs contend on it.
+    # On the shared body, rows whose group is not final in their sub-chunk
+    # (about a quarter of the routed rows at EP8, more under skewed routing)
+    # would all scatter to the one garbage row; their DMAs contend on it.
     @property
     def skip_garbage_writes(self) -> bool:
         return True
+
+    @property
+    def pipelined(self) -> bool:
+        """Whether the combine runs the pipelined body (one column chunk)."""
+        return self.num_col_chunks == 1
+
+    @property
+    def max_window(self) -> int:
+        """Blocks per window that fit the running body's scratch: of
+        `row_chunk_size` rows on the shared body, `INDEX_ROWS` on the
+        pipelined one."""
+        if not self.pipelined:
+            return super().max_window
+        rows = pipeline.window_rows_capacity(self)
+        max_blocks = pl.cdiv(self.row_partition_size, pipeline.INDEX_ROWS)
+        return max(1, min(rows // pipeline.INDEX_ROWS, max_blocks))
+
+    @property
+    def window_size(self) -> int:
+        if not self.pipelined:
+            return super().window_size
+        return self.max_window * pipeline.INDEX_ROWS
 
     @property
     def num_column_partitions(self) -> int:
@@ -242,22 +270,24 @@ def ragged_gather_reduce_v2(
         subcore_axis_name=cfg.subcore_axis_name,
     )
 
-    # The output gets one extra row: the kernel's garbage scatter destination.
+    if cfg.pipelined:
+        body = pipeline.main_kernel
+        scratch = pipeline.Scratch.create_scratch_types(cfg)
+        out_rows = cfg.padded_input_size // reduce_group_size
+    else:
+        # The shared body's garbage scatter destination is one extra row.
+        body = wrapper.main_kernel
+        scratch = memory_ref.ScratchRef.create_scratch_types(cfg)
+        out_rows = cfg.padded_input_size // reduce_group_size + 1
     out = core_map_helper.kernel(
-        functools.partial(wrapper.main_kernel, cfg=cfg),
-        out_type=jax.ShapeDtypeStruct(
-            (
-                cfg.padded_input_size // reduce_group_size + 1,
-                cfg.aligned_hidden_size,
-            ),
-            jnp.float32,
-        ),
+        functools.partial(body, cfg=cfg),
+        out_type=jax.ShapeDtypeStruct((out_rows, cfg.aligned_hidden_size), jnp.float32),
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=True,
             disable_bounds_checks=True,
             needs_layout_passes=False,
         ),
-        scratch_types=(memory_ref.ScratchRef.create_scratch_types(cfg),),
+        scratch_types=(scratch,),
         mesh=vector_mesh,
         name="sc_ragged_gather_reduce_v2",
     )(scalar, x, topk_weights_f32)

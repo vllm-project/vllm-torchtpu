@@ -76,6 +76,9 @@ def test_config_partitions_an_odd_lane_tile_hidden_size():
     assert cfg.col_loop_unroll == 4 and cfg.skip_garbage_writes
     shared = _config(shared_config.Config, 2048)
     assert shared.col_loop_unroll == 1 and not shared.skip_garbage_writes
+    # The pipelined body stages a row partition's whole sort window at once.
+    assert cfg.window_size == cfg.row_partition_size == 3072
+    assert cfg.row_partition_size_padded == 3072
 
 
 def _reference_ragged_gather_reduce(
@@ -156,4 +159,66 @@ def test_sc_ragged_gather_reduce_v2_gathers_a_prepadded_x_as_is():
     assert actual.shape == (out_size // rgs, width)
     np.testing.assert_array_equal(
         np.asarray(actual[:, :hidden], np.float32), np.asarray(expected, np.float32)
+    )
+
+
+@pytest.mark.tpu_test
+def test_sc_ragged_gather_reduce_v2_runs_its_rows_in_several_windows(monkeypatch):
+    """Two-block (128-row) windows: the reduction carry, the group that goes
+    on into the next window and a short last window give the single-window
+    result bit for bit, under skewed routing."""
+    out_size, hidden, rgs = 49152, 2688, 6
+    key = jax.random.key(2)
+    x = jax.random.normal(key, (out_size, hidden), jnp.float32).astype(jnp.bfloat16)
+    indices = jax.random.permutation(key, out_size)
+    topk_weights = jax.random.normal(key, (out_size,), jnp.bfloat16)
+    # Most routes of the first token partitions are local, few of the rest.
+    route = jnp.arange(out_size)
+    valid_rows_mask = jnp.where(
+        route < out_size // 4, indices % 4 != 0, indices % 9 == 0
+    )
+    if get_sparse_core_info(pltpu.get_tpu_info()) is None:
+        pytest.skip("no SparseCore on this TPU")
+    expected = rgr_v2.ragged_gather_reduce_v2(
+        x, indices, topk_weights, valid_rows_mask, rgs
+    )
+
+    monkeypatch.setattr(rgr_v2.Config, "max_window", property(lambda self: 2))
+    small_windows = jax.jit(
+        rgr_v2.ragged_gather_reduce_v2.__wrapped__,
+        static_argnames=("reduce_group_size",),
+    )
+    actual = small_windows(x, indices, topk_weights, valid_rows_mask, rgs)
+
+    np.testing.assert_array_equal(
+        np.asarray(actual, np.float32), np.asarray(expected, np.float32)
+    )
+
+
+@pytest.mark.tpu_test
+def test_sc_ragged_gather_reduce_v2_pipelined_body_equals_the_shared_body(
+    monkeypatch,
+):
+    """The pipelined body computes the shared body's sums in its order."""
+    out_size, hidden, rgs = 49152, 2688, 6
+    key = jax.random.key(3)
+    x = jax.random.normal(key, (out_size, hidden), jnp.float32).astype(jnp.bfloat16)
+    indices = jax.random.permutation(key, out_size)
+    topk_weights = jax.random.normal(key, (out_size,), jnp.bfloat16)
+    valid_rows_mask = indices % 8 < 3
+    if get_sparse_core_info(pltpu.get_tpu_info()) is None:
+        pytest.skip("no SparseCore on this TPU")
+    pipelined = rgr_v2.ragged_gather_reduce_v2(
+        x, indices, topk_weights, valid_rows_mask, rgs
+    )
+
+    monkeypatch.setattr(rgr_v2.Config, "pipelined", property(lambda self: False))
+    shared_body = jax.jit(
+        rgr_v2.ragged_gather_reduce_v2.__wrapped__,
+        static_argnames=("reduce_group_size",),
+    )
+    shared = shared_body(x, indices, topk_weights, valid_rows_mask, rgs)
+
+    np.testing.assert_array_equal(
+        np.asarray(pipelined, np.float32), np.asarray(shared, np.float32)
     )
