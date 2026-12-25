@@ -108,8 +108,10 @@ from vllm_torchtpu.offload.metrics import (
 )
 from vllm_torchtpu.offload.raiden_store import (
     AdmissionOp,
+    PeerReadHook,
     RaidenLoadStoreSpec,
     RaidenOffloadingManager,
+    RemoteLookupHook,
     TPURaidenStoreOffloadingSpec,
     check_kv_leaves_registered,
     draft_kv_layer_names,
@@ -225,6 +227,17 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
+
+    def set_peer_read_hooks(
+        self,
+        *,
+        allow_remote_lookup: RemoteLookupHook | None = None,
+        allow_peer_read: PeerReadHook | None = None,
+    ) -> None:
+        self._raiden_manager.set_peer_read_hooks(
+            allow_remote_lookup=allow_remote_lookup,
+            allow_peer_read=allow_peer_read,
+        )
 
     def _load_spec(self, req_id: str) -> RaidenLoadStoreSpec:
         """The source spec of the load job this step created for `req_id`."""
@@ -558,6 +571,19 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         return self.connector_scheduler.peek_external_prefix_tokens(
             request, num_local_tokens
         )
+
+    def set_peer_read_hooks(
+        self,
+        *,
+        allow_remote_lookup: RemoteLookupHook | None = None,
+        allow_peer_read: PeerReadHook | None = None,
+    ) -> None:
+        """Register scheduler-side peer-read gating hooks (no-op on workers)."""
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.set_peer_read_hooks(
+                allow_remote_lookup=allow_remote_lookup,
+                allow_peer_read=allow_peer_read,
+            )
 
     # -- worker-side hooks -------------------------------------------------
     def register_kv_caches(

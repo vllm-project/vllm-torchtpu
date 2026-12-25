@@ -13,12 +13,17 @@
 # limitations under the License.
 """TPU Multi Connector wrapper for combining disagg and offloading."""
 
-from typing import Protocol, cast
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Protocol, cast
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 
 from vllm_torchtpu.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm_torchtpu.offload.raiden_store import PeerReadHook, RemoteLookupHook
 
 logger = init_logger(__name__)
 
@@ -109,6 +114,21 @@ class TPUMultiConnector(MultiConnector):
             fn = getattr(c, "register_runner", None)
             if fn is not None:
                 fn(runner)
+
+    def set_peer_read_hooks(
+        self,
+        *,
+        allow_remote_lookup: RemoteLookupHook | None = None,
+        allow_peer_read: PeerReadHook | None = None,
+    ) -> None:
+        """Forward peer-read gating hooks to children that support them."""
+        for c in self._connectors:
+            fn = getattr(c, "set_peer_read_hooks", None)
+            if fn is not None:
+                fn(
+                    allow_remote_lookup=allow_remote_lookup,
+                    allow_peer_read=allow_peer_read,
+                )
 
     def get_block_ids_with_load_errors_group_index(self) -> int | None:
         """Return the KV cache group shared by all children's load errors.
