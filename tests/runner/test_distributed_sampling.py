@@ -1143,6 +1143,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
     runner = SimpleNamespace(
         model_adapter=None,
         _pp_handoff=None,
+        _pp_last_async_output=False,
         _dp_step_other_decode=False,
         _thinking_budget=None,
         _trace_replay=None,
@@ -1216,6 +1217,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         mamba_slot_read_offsets=None,
         speculative_config=None,
         _fence_spec_kv_under_token_copy=False,
+        _copygate_registers_ahead=False,
         _is_dspark_pd_producer=False,
         _adaptive_verification=None,
         _get_sampling_generator=lambda: None,
