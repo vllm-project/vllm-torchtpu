@@ -289,6 +289,11 @@ def _rank0_pcp_plan() -> SequenceLayoutPlan:
 
 
 class _CarryAggregationAfterGatherPlan:
+    descriptor = SequenceLayoutDescriptor(
+        kind=SequenceLayoutKind.PARTIAL,
+        protocol=PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
+    )
+
     def __init__(self, events):
         self._events = events
 
@@ -652,7 +657,18 @@ def test_draft_seed_ops_ignore_request_count_and_partial_prefill(seed_source):
     assert seed_ops(6, [6]) == baseline
 
 
-def test_propose_delegates_carry_aggregation_after_gather():
+class _DefaultLayoutPlan(_CarryAggregationAfterGatherPlan):
+    descriptor = SequenceLayoutDescriptor()
+
+    def aggregate_request_aligned_tensor(self, tensor, owner_mask):
+        raise AssertionError("a default layout aggregates nothing")
+
+
+@pytest.mark.parametrize("default_layout", [False, True])
+def test_propose_delegates_carry_aggregation_after_gather(default_layout):
+    """A partial layout clamps the -1 index of a row it does not own and
+    aggregates the carry after the gather; a default layout gathers at the
+    indices as given (none is -1 there) and aggregates nothing."""
     device = torch.device("cpu")
     proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.speculative_config.num_speculative_tokens = 1
@@ -675,7 +691,9 @@ def test_propose_delegates_carry_aggregation_after_gather():
         device=device,
         hidden_states=torch.zeros((3, 1), device=device),
         attn_ctx=SimpleNamespace(use_max_model_len=True),
-        sequence_layout_plan=_CarryAggregationAfterGatherPlan(events),
+        sequence_layout_plan=(
+            _DefaultLayoutPlan if default_layout else _CarryAggregationAfterGatherPlan
+        )(events),
     )
     proposer.draft_chunks = [chunk]
     proposer.draft_model = SimpleNamespace(
@@ -684,7 +702,9 @@ def test_propose_delegates_carry_aggregation_after_gather():
     proposer._prepare_draft_inputs = lambda *_args, **_kwargs: (
         torch.zeros(3, dtype=torch.int32, device=device),
         chunk.position_ids,
-        torch.tensor([-1, 2], dtype=torch.int64, device=device),
+        torch.tensor(
+            [1 if default_layout else -1, 2], dtype=torch.int64, device=device
+        ),
         np.zeros(2, dtype=np.int32),
     )
     proposer._forward_draft = lambda **_kwargs: (
@@ -694,7 +714,7 @@ def test_propose_delegates_carry_aggregation_after_gather():
 
     def record_gather(hidden, positions, last_hidden, gather_indices):
         events.append("gather")
-        assert gather_indices.cpu().tolist() == [0, 2]
+        assert gather_indices.cpu().tolist() == [1 if default_layout else 0, 2]
         return (hidden[:2], positions[:2], last_hidden[gather_indices])
 
     proposer._draft_gather_rows = record_gather
@@ -711,7 +731,10 @@ def test_propose_delegates_carry_aggregation_after_gather():
         scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
     )
 
-    assert events == ["gather", "aggregate", "propose_token"]
+    if default_layout:
+        assert events == ["gather", "propose_token"]
+    else:
+        assert events == ["gather", "aggregate", "propose_token"]
 
 
 @pytest.mark.tpu_test

@@ -1470,7 +1470,20 @@ class Eagle3Proposer:
             # [p, h] / [p] carries + first-pass draft token, computed in compiled
             # regions (the three gathers, then lm-head+argmax) so torch-tpu's
             # eager DEFER_AND_FUSE path can't fuse them into per-context programs.
-            owner_mask, safe_gather_indices = _step0_gather_indices(last_token_indices)
+            # A default layout keeps every row on this rank, so no index is -1
+            # and the rows need no aggregation: gathering at the raw indices
+            # keeps the mask and the clamp, an eager program of their own
+            # between the first pass and the gather, out of the step.
+            all_rows_local = (
+                chunk.sequence_layout_plan.descriptor
+                == DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
+            )
+            if all_rows_local:
+                owner_mask, safe_gather_indices = None, last_token_indices
+            else:
+                owner_mask, safe_gather_indices = _step0_gather_indices(
+                    last_token_indices
+                )
             if self._share_mtp_indices:
                 saved_topk_per_chunk.append(
                     self._mtp_compact_and_save(safe_gather_indices)
@@ -1478,11 +1491,12 @@ class Eagle3Proposer:
             hidden_carry, positions_carry, last_hidden_carry = self._draft_gather_rows(
                 hidden, positions, last_hidden, safe_gather_indices
             )
-            last_hidden_carry = (
-                chunk.sequence_layout_plan.aggregate_request_aligned_tensor(
-                    last_hidden_carry, owner_mask
+            if owner_mask is not None:
+                last_hidden_carry = (
+                    chunk.sequence_layout_plan.aggregate_request_aligned_tensor(
+                        last_hidden_carry, owner_mask
+                    )
                 )
-            )
             hidden_carry_per_chunk.append(hidden_carry)
             positions_carry_per_chunk.append(positions_carry)
             with set_model_tag("eagle_head"):
