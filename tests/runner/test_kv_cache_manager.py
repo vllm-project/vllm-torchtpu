@@ -25,6 +25,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from vllm.config import (
     CacheConfig,
     DeviceConfig,
@@ -56,6 +57,12 @@ from tests.runner.runner_input_test_utils import (
     attention_layer_mock as _attention_layer_mock,
 )
 from vllm_torchtpu import utils
+from vllm_torchtpu.core.mamba_checkpoint_retention import (
+    OFF,
+    OWN,
+    OWN_AND_HIT,
+    RetainedCheckpointMambaSpec,
+)
 from vllm_torchtpu.core.runner_slot_mamba import RunnerSlotMambaSpec
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
@@ -1279,6 +1286,63 @@ class TestKVCacheManager:
             spec = kv_cache_specs[f"mamba_{i}"]
             expected = RunnerSlotMambaSpec if expect_runner_slot else MambaSpec
             assert type(spec) is expected
+            assert spec.page_size_padded == 203776
+
+    @pytest.mark.parametrize(
+        "retention_mode, expected_spec_cls",
+        [
+            (OFF, MambaSpec),
+            (OWN, RetainedCheckpointMambaSpec),
+            (OWN_AND_HIT, RetainedCheckpointMambaSpec),
+        ],
+        ids=["retention_off", "retention_own", "retention_own_and_hit"],
+    )
+    @patch("vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config")
+    @patch(
+        "vllm_torchtpu.runner.tpu_runner.PallasAttentionBackend.get_kv_cache_page_size_bytes",
+        return_value=4096,
+    )
+    @patch(
+        "vllm_torchtpu.utils.torch.accelerator.get_memory_info",
+        return_value=(10 * 1024 * 1024 * 1024, 10 * 1024 * 1024 * 1024),
+    )
+    def test_get_kv_cache_spec_mamba_checkpoint_retention(
+        self,
+        mock_mem_info,
+        mock_get_page_size,
+        mock_get_layers,
+        monkeypatch,
+        retention_mode,
+        expected_spec_cls,
+    ):
+        """Align-mode MambaBase layers reach vLLM as RetainedCheckpointMambaSpec
+        when mamba_checkpoint_retention is turned on, and stay MambaSpec when off."""
+        turn_on(monkeypatch, mamba_checkpoint_retention=retention_mode)
+        self.runner.cache_config.mamba_cache_mode = "align"
+
+        class _DummyAlignGdn(DummyGdn):
+            def get_kv_cache_spec(self, vllm_config):
+                return dataclasses.replace(
+                    super().get_kv_cache_spec(vllm_config),
+                    mamba_cache_mode="align",
+                )
+
+        mock_attn = _attention_layer_mock()
+        mock_attn.attn_type = AttentionType.DECODER
+        mock_attn.num_kv_heads = 2
+        mock_attn.head_size = 128
+        mock_attn.kv_sharing_target_layer_name = None
+        mock_attn.sliding_window = None
+        layers = {"attn_0": mock_attn}
+        layers.update({f"mamba_{i}": _DummyAlignGdn() for i in range(3)})
+        mock_get_layers.return_value = layers
+
+        kv_cache_specs = self.runner.get_kv_cache_spec()
+
+        assert type(kv_cache_specs["attn_0"]) is FullAttentionSpec
+        for i in range(3):
+            spec = kv_cache_specs[f"mamba_{i}"]
+            assert type(spec) is expected_spec_cls
             assert spec.page_size_padded == 203776
 
     @patch.object(

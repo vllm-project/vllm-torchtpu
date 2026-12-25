@@ -85,9 +85,11 @@ class Geometry:
         return self.retention != 0
 
 
-def make_kv_cache_manager(geometry: Geometry, num_blocks: int = 4096) -> KVCacheManager:
+def make_kv_cache_manager(
+    geometry: Geometry, num_blocks: int = 4096, mamba_spec_cls: type = MambaSpec
+) -> KVCacheManager:
     init_none_hash(sha256)
-    mamba = MambaSpec(
+    mamba = mamba_spec_cls(
         block_size=geometry.block,
         shapes=((1,), (1,)),
         dtypes=(torch.float32, torch.float32),
