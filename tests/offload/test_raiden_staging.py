@@ -519,11 +519,16 @@ def test_device_programs_move_exact_pages_on_tpu():
 @pytest.mark.tpu_test
 def test_xla_honors_pack_and_unpack_donation_and_bounds_temps():
     """Compiled `pack` and `unpack` must alias the donated staging / KV pool
-    buffers in place (no full-pool copies) and keep temporary HBM bounded."""
+    buffers in place (no full-pool copies) across every compiled bucket and
+    keep temporary HBM bounded to a small multiple of the bucket payload."""
+    num_blocks = 1024
     rows = 16
-    geoms = _multi_shape_geometries(tokens=64)
+    geoms = [
+        ((shape[0] // NUM_BLOCKS * num_blocks,) + shape[1:], dtype)
+        for shape, dtype in _multi_shape_geometries(tokens=64)
+    ]
     layout = ks.StagingLayout(
-        num_blocks=NUM_BLOCKS,
+        num_blocks=num_blocks,
         rows=rows,
         pools=tuple(
             ks.PoolGeometry(
@@ -534,50 +539,66 @@ def test_xla_honors_pack_and_unpack_donation_and_bounds_temps():
             for shape, dtype in geoms
         ),
     )
-    bucket = rs.bucket_len(rows // 2)
 
     staging_spec = jax.ShapeDtypeStruct(layout.staging_shape, jnp.int8)
     pool_specs = [
         jax.ShapeDtypeStruct(g.shape, jnp.dtype(g.dtype)) for g in layout.pools
     ]
-    idx_spec = jax.ShapeDtypeStruct((bucket,), jnp.int32)
-
-    pack_compiled = (
-        jax.jit(ks.make_pack_fn(layout), donate_argnums=(0,))
-        .lower(staging_spec, pool_specs, idx_spec, idx_spec)
-        .compile()
-    )
-    unpack_compiled = (
-        jax.jit(ks.make_unpack_fn(layout), donate_argnums=(0,))
-        .lower(pool_specs, staging_spec, idx_spec, idx_spec)
-        .compile()
-    )
-
-    pack_mem = pack_compiled.memory_analysis()
-    unpack_mem = unpack_compiled.memory_analysis()
-    assert pack_mem is not None and unpack_mem is not None
-
     staging_bytes = int(np.prod(layout.staging_shape))
     pools_bytes = sum(int(np.prod(g.shape)) * g.itemsize for g in layout.pools)
 
-    # pack donates staging (arg 0): alias_size_in_bytes must cover the full
-    # staging buffer with no unaliased copy.
-    assert pack_mem.alias_size_in_bytes >= staging_bytes, (pack_mem, staging_bytes)
-    assert pack_mem.alias_size_in_bytes == pack_mem.output_size_in_bytes, pack_mem
-    assert "input_output_alias" in pack_compiled.as_text()
+    for bucket in rs.bucket_lengths(rows):
+        idx_spec = jax.ShapeDtypeStruct((bucket,), jnp.int32)
+        pack_compiled = (
+            jax.jit(ks.make_pack_fn(layout), donate_argnums=(0,))
+            .lower(staging_spec, pool_specs, idx_spec, idx_spec)
+            .compile()
+        )
+        unpack_compiled = (
+            jax.jit(ks.make_unpack_fn(layout), donate_argnums=(0,))
+            .lower(pool_specs, staging_spec, idx_spec, idx_spec)
+            .compile()
+        )
 
-    # unpack donates all KV pools (arg 0): alias_size_in_bytes must cover every
-    # pool buffer in place (output_size_in_bytes only adds the small output
-    # tuple header, no full-pool copy).
-    assert unpack_mem.alias_size_in_bytes >= pools_bytes, (unpack_mem, pools_bytes)
-    assert unpack_mem.output_size_in_bytes - unpack_mem.alias_size_in_bytes <= (
-        64 * len(layout.pools)
-    ), unpack_mem
-    assert "input_output_alias" in unpack_compiled.as_text()
+        pack_mem = pack_compiled.memory_analysis()
+        unpack_mem = unpack_compiled.memory_analysis()
+        assert pack_mem is not None and unpack_mem is not None
 
-    # Temporary HBM should scale with the bucket rather than the full KV pools.
-    assert pack_mem.temp_size_in_bytes < pools_bytes, (pack_mem, pools_bytes)
-    assert unpack_mem.temp_size_in_bytes < pools_bytes, (unpack_mem, pools_bytes)
+        # pack donates staging (arg 0): alias_size_in_bytes must cover the full
+        # staging buffer with no unaliased copy.
+        assert pack_mem.alias_size_in_bytes >= staging_bytes, (
+            bucket,
+            pack_mem,
+            staging_bytes,
+        )
+        assert pack_mem.alias_size_in_bytes == pack_mem.output_size_in_bytes, (
+            bucket,
+            pack_mem,
+        )
+        assert "input_output_alias" in pack_compiled.as_text()
+
+        # unpack donates all KV pools (arg 0): alias_size_in_bytes must cover
+        # every pool buffer in place (output_size_in_bytes only adds the small
+        # output tuple header, no full-pool copy).
+        assert unpack_mem.alias_size_in_bytes >= pools_bytes, (
+            bucket,
+            unpack_mem,
+            pools_bytes,
+        )
+        assert unpack_mem.output_size_in_bytes - unpack_mem.alias_size_in_bytes <= (
+            64 * len(layout.pools)
+        ), (bucket, unpack_mem)
+        assert "input_output_alias" in unpack_compiled.as_text()
+
+        # Temporary HBM must stay within a small multiple of the bucket payload
+        # (well below the full KV pools).
+        temp_cap = 2 * bucket * layout.row_bytes
+        assert pack_mem.temp_size_in_bytes <= temp_cap, (bucket, pack_mem, temp_cap)
+        assert unpack_mem.temp_size_in_bytes <= temp_cap, (
+            bucket,
+            unpack_mem,
+            temp_cap,
+        )
 
 
 # -- scheduler side ------------------------------------------------------------
@@ -780,6 +801,37 @@ class TestStagedStores(unittest.TestCase):
         self.assertEqual(len(load.args[0]), 2)
         self.assertEqual(out.packs, {})
         self.assertEqual(staged.rows.num_free, 0)
+
+    def test_store_launches_while_load_holds_its_half(self):
+        # 4 rows -> 2 reserved for loads, 2 for stores: a load holding its 2
+        # rows must not block a store from taking the remaining 2 rows.
+        store, manager, staged = _staged(rows=4)
+        lkeys = [_key(1), _key(2)]
+        for k in lkeys:
+            seed_host_entries(store, k, 1)
+        manager.prepare_load(lkeys, SimpleNamespace(req_id="r"))
+        staged.add_load_job(1, lkeys, [30, 31], "r")
+        _step(staged)
+        self.assertEqual(len(store.calls_named("load")), 1)
+        self.assertEqual(staged.rows.num_free, 2)
+
+        skeys = [_key(10), _key(11), _key(12), _key(13)]
+        manager.prepare_store(skeys, SimpleNamespace(req_id="s"))
+        staged.add_store_job(2, skeys, [40, 41, 42, 43])
+        out = _step(staged)
+        # First 2-block store part starts immediately; second waits for rows.
+        self.assertEqual(len(out.packs), 1)
+        self.assertEqual(staged.rows.num_free, 0)
+        self.assertEqual(staged._store_rows_held, 2)
+        (part_id,) = out.packs
+        staged.on_fenced({part_id: 2})
+        (save,) = store.calls_named("save")
+        store.complete_save(save.args[0])
+        out = _step(staged)
+        # Releasing the first store part decrements _store_rows_held so the
+        # second store part starts in the same step.
+        self.assertEqual(len(out.packs), 1)
+        self.assertEqual(staged._store_rows_held, 2)
 
     def test_flush_cancels_unlaunched_and_never_drains_launched(self):
         store, manager, staged = _staged(rows=3)  # parts of 1; 1 row reserved
@@ -1175,6 +1227,82 @@ class TestStagedNamespaceAndSpec(unittest.TestCase):
                 patch_geometry=False,
             )
             self.assertEqual(spec.offload_logical_blocks_capacity, 10)
+
+    def test_staged_host_capacity_pp_with_skip_draft_kv(self):
+        # PP=2 with uneven payloads where only stage 1 holds a drafter
+        # FullAttentionSpec leaf: skip_draft_kv subtracts per-rank draft bytes
+        # before padding each rank's row.
+        from vllm.v1.kv_cache_interface import (
+            FullAttentionSpec,
+            UniformTypeKVCacheSpecs,
+        )
+
+        from vllm_torchtpu.offload import raiden_store as store
+
+        draft_leaf = FullAttentionSpec(
+            block_size=64,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.uint8,
+            sliding_window=128,
+            is_draft=True,
+        )
+        d1 = draft_leaf.page_size_bytes  # 8192 bytes
+        p0, p1 = 4097, 12287 + d1
+        target_leaf_0 = _mla(p0)
+        target_leaf_1 = _mla(12287)
+
+        def _cfg(total_bytes, leaves):
+            return SimpleNamespace(
+                num_blocks=1,
+                hisparse_host_num_blocks=None,
+                kv_cache_tensors=[SimpleNamespace(size=total_bytes)],
+                kv_cache_groups=[
+                    SimpleNamespace(
+                        kv_cache_spec=UniformTypeKVCacheSpecs(
+                            block_size=64, kv_cache_specs=leaves
+                        ),
+                        layer_names=list(leaves),
+                    )
+                ],
+            )
+
+        worker_cfgs = [
+            _cfg(p0, {"layers.0.attn": target_leaf_0}),
+            _cfg(p1, {"layers.1.attn": target_leaf_1, "draft.attn": draft_leaf}),
+        ]
+        expected_per_block = ks.padded_row_bytes(p0) + ks.padded_row_bytes(p1 - d1)
+        budget = expected_per_block * 10
+        with (
+            patch.object(store, "_all_ranks_kv_bytes_per_block", None),
+            patch.object(store, "_per_rank_kv_bytes_per_block", None),
+            patch.object(store, "_all_ranks_leaf_kv_cache_specs", None),
+            patch.object(store, "_per_rank_draft_kv_bytes_per_block", None),
+            patch.object(
+                store,
+                "resolve_kernel_geometry",
+                return_value=(64, {(1, p0), (1, 12287)}, {torch.uint8}, 64),
+            ),
+            patch.object(store, "resolve_block_major_contract", return_value=None),
+            patch.object(store, "multi_shapes_kv_leaf_counts", return_value=()),
+            patch.object(store, "derive_offload_namespace", return_value=b"\0" * 16),
+        ):
+            store.record_all_ranks_kv_bytes_per_block(worker_cfgs)
+            store.record_all_ranks_leaf_kv_cache_specs(worker_cfgs)
+            spec = base._build_spec(
+                {
+                    "cpu_bytes_to_use": budget,
+                    "staging_blocks": 8,
+                    "skip_draft_kv": True,
+                },
+                tp_size=1,
+                pp_size=2,
+                speculative_config=SimpleNamespace(model="draft", revision=None),
+                patch_geometry=False,
+            )
+            self.assertEqual(
+                spec.offload_logical_blocks_capacity, budget // expected_per_block
+            )
 
 
 if __name__ == "__main__":
