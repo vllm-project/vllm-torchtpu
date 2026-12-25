@@ -15,8 +15,7 @@
 
 from __future__ import annotations
 
-import contextlib
-from collections.abc import AsyncIterator, Callable
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from vllm_torchtpu.additional_config_flags import (
@@ -24,7 +23,10 @@ from vllm_torchtpu.additional_config_flags import (
     additional_config_bool,
 )
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.platforms.build_app_patch import wrap_build_app
+from vllm_torchtpu.platforms.build_app_patch import (
+    prepend_lifespan_startup,
+    wrap_build_app,
+)
 from vllm_torchtpu.telemetry.placement_emitter import publish_placement
 
 if TYPE_CHECKING:
@@ -51,15 +53,9 @@ def with_placement(build_app: Callable[..., FastAPI]) -> Callable[..., FastAPI]:
 
 def publish_at_startup(app: FastAPI) -> None:
     """Publishes before vLLM's own lifespan, once ``init_app_state`` has run."""
-    inner = app.router.lifespan_context
-
-    @contextlib.asynccontextmanager
-    async def lifespan_with_placement(app_: FastAPI) -> AsyncIterator[Any]:
-        publish_placement(app_.state.vllm_config)
-        async with inner(app_) as state:
-            yield state
-
-    app.router.lifespan_context = lifespan_with_placement
+    prepend_lifespan_startup(
+        app, lambda app_: publish_placement(app_.state.vllm_config)
+    )
 
 
 def _patch_api_server_placement_hook(

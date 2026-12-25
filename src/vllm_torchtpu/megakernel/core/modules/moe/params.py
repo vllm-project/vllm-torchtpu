@@ -25,6 +25,11 @@ from ...ops import col_chunk, round_up
 
 logger = logging.getLogger(__name__)
 
+# Row-bucketed experts (`row_bucket`): rows of the small block (one bf16 sublane tile).
+RB_SMALL = 16
+# Sentinel first-pick position of an expert no row picked (`dedup_vec`); exact in f32.
+DEDUP_BIG = 1 << 20
+
 
 @dataclass(frozen=True)
 class MoEParams:
@@ -66,6 +71,19 @@ class MoEParams:
     zero_centered_norm: bool
     sh13_scaled: bool = True
     sh2_scaled: bool = True
+    # Resolved `MoETunables.dedup_vec` (EP `dedup_local` path, ER <= 128).
+    dedup_vec: bool = False
+    skip_pad: bool = False
+    exact_width: bool = False
+    local_wn: bool = False
+    # Routed-row bucketing on the PIPE_EP expert path (`MoETunables.row_bucket`,
+    # resolved): each expert's matmuls run on its gathered routed rows, in one
+    # `rb_small`-row block or in `rb_chunk`-row chunks.
+    RB: bool = False
+    rb_small: int = RB_SMALL
+    rb_chunk: int = 16
+    RB_HOIST: bool = False
+    kern_route_vec: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,6 +105,24 @@ class MoETunables:
     route_vec: bool = False
     topk_lanes: bool = False  # Batcher odd-even top-k on lanes for E >= 128
     moe_unroll: bool = False  # Unrolled expert tile loops + grouped expert refills
+    # Vectorized first-appearance dedup of routed experts (EP `dedup_local`, ER <= 128).
+    dedup_vec: bool = False
+    # Skip padded suffix rows (`row >= moe_valid_rows[0]`) in router weights,
+    # gate, and dedup. Assumes contiguous suffix padding (`[0, n_valid)` valid,
+    # `[n_valid, B)` pad); use `ExecSpec.live_rows` for mid-batch pad rows.
+    skip_pad: bool = False
+    # Slice active `MR` rows in `PIPE_EP` when `MR < MB`.
+    exact_width: bool = False
+    # Rank-local 128-lane `wn` scratch and wcol scan on EP.
+    local_wn: bool = False
+    # PIPE_EP experts: gather each expert's routed rows into a 16-row block
+    # (or 16/32-row chunks), run e13/e2 on those rows only, and scatter-add
+    # weighted rows into `part`.
+    row_bucket: bool = False
+    # Hoist row-bucket gather row / small one-hot gather matrix outside the K-tile loop.
+    rb_hoist: bool = False
+    # Order-preserving vector pass on `hitv` for EP hit-list construction.
+    kern_route_vec: bool = False
 
     # `exact`: moving the field keeps hidden states and caches bit-identical
     # (scheduling only); `approx`: changes or may change the arithmetic.
@@ -100,6 +136,13 @@ class MoETunables:
         "route_vec": "approx",  # vectorized routing policy
         "topk_lanes": "approx",  # Batcher odd-even lane top-k
         "moe_unroll": "approx",  # unrolled expert tiles (not exact on TPU, bisect)
+        "dedup_vec": "exact",  # same hit list and order as the scalar dedup
+        "skip_pad": "approx",  # masks padded rows >= n_valid (exact on real rows)
+        "exact_width": "approx",  # slices active MR rows when MR < MB
+        "local_wn": "approx",  # rank-local 128-lane wn scratch/reduction on EP
+        "row_bucket": "approx",  # routed-row blocks (bitwise up to signed zeros)
+        "rb_hoist": "exact",  # hoist gather_mat/rbpreT load outside K-tile loop
+        "kern_route_vec": "exact",  # same hit list and order as scalar dedup_local
     }
 
 
@@ -124,8 +167,32 @@ register_debug("moe", MoEDebug)
 
 # `scr["seen"]` is `[8, 128]` int32 SMEM (zeroed from 8 VMEM rows of `hitv`).
 MAX_SEEN_EXPERTS = 8 * 128
+# Sentinel > every pick index (`B * TOPK < KERN_ROUTE_BIG`) for `kern_route_vec`.
+KERN_ROUTE_BIG = 1 << 12
 
-_ROUTE_VEC_FALLBACK_LOGGED: set[tuple[Any, ...]] = set()
+_TUNABLE_FALLBACK_LOGGED: set[tuple[Any, ...]] = set()
+
+
+def _resolve_gated_tunable(
+    name: str,
+    requested: bool,
+    checks: tuple[tuple[str, bool], ...],
+    log_ctx: dict[str, Any],
+) -> bool:
+    """Resolve an opt-in tunable against static gates, logging once if disabled."""
+    failed = [label for label, ok in checks if not ok]
+    if requested and failed:
+        log_key = (name, tuple(log_ctx.items()))
+        if log_key not in _TUNABLE_FALLBACK_LOGGED:
+            _TUNABLE_FALLBACK_LOGGED.add(log_key)
+            details = ", ".join(f"{k}={v}" for k, v in log_ctx.items())
+            logger.info(
+                "MoETunables.%s=True disabled (failed: %s) for %s",
+                name,
+                ", ".join(failed),
+                details,
+            )
+    return bool(requested and not failed)
 
 
 def validate_moe_geometry(
@@ -245,27 +312,114 @@ def derive_moe_params(
             "MoEDebug.row_mask requires identity expert placement "
             f"(got ecopy=True with moe_tp=False, e_slots={e_slots} > ER={er})"
         )
+    live_rows = bool(getattr(ex, "live_rows", 0))
+    if live_rows and ecopy:
+        raise MegakernelConfigError(
+            "ExecSpec.live_rows requires identity expert placement "
+            f"(got e_slots={e_slots} > ER={er})"
+        )
+    if live_rows and dbg.row_mask:
+        raise MegakernelConfigError(
+            "ExecSpec.live_rows and MoEDebug.row_mask are exclusive row masks"
+        )
     nb_picks = round_up(ex.B * g.TOPK, 128)
-    route_vec_checks = (
-        ("ecopy", ecopy),  # redundant-expert placement table active
-        ("E % 128 == 0", g.E % 128 == 0),  # 128-lane expert bitmask tiling
-        ("(E >> 5) <= 256", (g.E >> 5) <= 256),  # bitmask rows fit 256-lane scratch
-        ("E // 128 + 1 <= MR", g.E // 128 + 1 <= ex.MR),  # MROW + 1 <= MR scratch
-        ("R * extra + R + 1 <= 128", ex.R * extra + ex.R + 1 <= 128),  # <= 128 lanes
-        ("nb_picks >= ER", nb_picks >= er),  # elist/wlist covers ER local slots
+    route_vec = _resolve_gated_tunable(
+        "route_vec",
+        tt.route_vec,
+        (
+            ("ecopy", ecopy),  # redundant-expert placement table active
+            ("E % 128 == 0", g.E % 128 == 0),  # 128-lane expert bitmask tiling
+            ("(E >> 5) <= 256", (g.E >> 5) <= 256),  # bitmask rows fit 256-lane scratch
+            ("E // 128 + 1 <= MR", g.E // 128 + 1 <= ex.MR),  # MROW + 1 <= MR scratch
+            ("R * extra + R + 1 <= 128", ex.R * extra + ex.R + 1 <= 128),  # <=128 lanes
+            ("nb_picks >= ER", nb_picks >= er),  # elist/wlist covers ER local slots
+        ),
+        {
+            "E": g.E,
+            "R": ex.R,
+            "B": ex.B,
+            "MR": ex.MR,
+            "ecopy": ecopy,
+            "extra": extra,
+            "nb_picks": nb_picks,
+            "er": er,
+        },
     )
-    failed_rvec = [name for name, ok in route_vec_checks if not ok]
-    route_vec = bool(tt.route_vec and not failed_rvec)
-    if tt.route_vec and failed_rvec:
-        log_key = (g.E, ex.R, ex.B, ex.MR, ecopy, extra, nb_picks, er)
-        if log_key not in _ROUTE_VEC_FALLBACK_LOGGED:
-            _ROUTE_VEC_FALLBACK_LOGGED.add(log_key)
-            logger.info(
-                "MoETunables.route_vec=True disabled (failed: %s) for E=%d, R=%d, "
-                "B=%d, MR=%d, ecopy=%s, extra=%d, nb_picks=%d, er=%d",
-                ", ".join(failed_rvec),
-                *log_key,
-            )
+    dedup_vec = _resolve_gated_tunable(
+        "dedup_vec",
+        tt.dedup_vec,
+        (
+            ("not ecopy", not ecopy),  # `dedup_local` path (no redundant copies)
+            ("not moe_tp", not moe_tp),  # EP: ER local experts fit the 128 lanes
+            ("not row_mask", not dbg.row_mask),
+            ("not live_rows", not live_rows),  # vector dedup takes no row mask
+            ("0 < ER <= 128", 0 < er <= 128),
+            ("TOPK <= 128", g.TOPK <= 128),
+            ("B * TOPK < DEDUP_BIG", ex.B * g.TOPK < DEDUP_BIG),
+        ),
+        {
+            "E": g.E,
+            "R": ex.R,
+            "B": ex.B,
+            "TOPK": g.TOPK,
+            "er": er,
+            "ecopy": ecopy,
+            "moe_tp": moe_tp,
+            "row_mask": dbg.row_mask,
+            "live_rows": live_rows,
+        },
+    )
+    if tt.kern_route_vec and (
+        ecopy
+        or route_vec
+        or dedup_vec
+        or moe_tp
+        or er > 128
+        or ex.B * g.TOPK >= KERN_ROUTE_BIG
+    ):
+        raise MegakernelConfigError(
+            "MoETunables.kern_route_vec=True requires EP routing without "
+            "ECOPY / route_vec / dedup_vec, ER <= 128, and B * TOPK < "
+            f"{KERN_ROUTE_BIG} (ECOPY={ecopy}, route_vec={route_vec}, "
+            f"dedup_vec={dedup_vec}, moe_tp={moe_tp}, ER={er}, "
+            f"B={ex.B}, TOPK={g.TOPK})"
+        )
+    rb = _resolve_gated_tunable(
+        "row_bucket",
+        tt.row_bucket,
+        (
+            ("pipe_ep", pipe_ep),
+            ("MB > RB_SMALL", ex.MB > RB_SMALL),  # one RB_SMALL block is dense path
+            ("MB % 16 == 0", ex.MB % 16 == 0),  # 16/32-row chunks must tile MB
+            ("MR <= 128", ex.MR <= 128),  # per-expert row codes fit one lane row
+            ("E % 128 == 0", g.E % 128 == 0),  # 128-lane rows of row counts
+        ),
+        {
+            "E": g.E,
+            "MB": ex.MB,
+            "MR": ex.MR,
+            "pipe_ep": pipe_ep,
+        },
+    )
+    local_wn = _resolve_gated_tunable(
+        "local_wn",
+        tt.local_wn,
+        (
+            ("not moe_tp", not moe_tp),
+            ("not ecopy", not ecopy),
+            ("E > 128", g.E > 128),
+            ("E % 128 == 0", g.E % 128 == 0),
+            ("ER <= 128", er <= 128),
+            ("128 % ER == 0", 128 % er == 0),
+        ),
+        {
+            "E": g.E,
+            "R": ex.R,
+            "er": er,
+            "moe_tp": moe_tp,
+            "ecopy": ecopy,
+        },
+    )
     return MoEParams(
         H=g.H,
         E=g.E,
@@ -299,4 +453,14 @@ def derive_moe_params(
         zero_centered_norm=bool(getattr(g, "zero_centered_norm", True)),
         sh13_scaled=bool(sh13_scaled),
         sh2_scaled=bool(sh2_scaled),
+        dedup_vec=dedup_vec,
+        skip_pad=bool(tt.skip_pad),
+        exact_width=bool(tt.exact_width),
+        local_wn=local_wn,
+        RB=rb,
+        rb_small=RB_SMALL,
+        # Chunks tile MB exactly, so a chunk never runs past the [MB, .] buffers.
+        rb_chunk=32 if ex.MB % 32 == 0 else 16,
+        RB_HOIST=bool(rb and tt.rb_hoist),
+        kern_route_vec=bool(tt.kern_route_vec),
     )

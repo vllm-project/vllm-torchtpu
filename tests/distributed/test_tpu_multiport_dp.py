@@ -265,7 +265,7 @@ _FRESH_ENGINE_CORE = textwrap.dedent(
     from vllm.v1.engine.core import EngineCoreProc
     from vllm_torchtpu import patch_registry
 
-    patch_registry.apply = lambda stage: None
+    patch_registry.apply = lambda stage, **kwargs: None
     pp_engine.patch_executor_for_pp_buffered = lambda cfg: None
     pp_chunks.patch_engine_core_for_pp_chunks = lambda cfg: None
     seen = {}
@@ -318,7 +318,7 @@ def _stub_engine_core_entry(monkeypatch):
     import vllm_torchtpu.core.pp_chunk_scheduler as pp_chunks
     import vllm_torchtpu.distributed.pp_engine as pp_engine
 
-    monkeypatch.setattr(patch_registry, "apply", lambda stage: None)
+    monkeypatch.setattr(patch_registry, "apply", lambda stage, **kwargs: None)
     monkeypatch.setattr(pp_engine, "patch_executor_for_pp_buffered", lambda cfg: None)
     monkeypatch.setattr(pp_chunks, "patch_engine_core_for_pp_chunks", lambda cfg: None)
     run = Mock()

@@ -15,10 +15,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import sys
-from collections.abc import Callable
-from typing import TYPE_CHECKING
+from collections.abc import AsyncIterator, Callable
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -47,3 +48,18 @@ def wrap_build_app(mark: str, wrap: Callable[[BuildApp], BuildApp]) -> bool:
         # pyrefly: ignore[missing-attribute]
         module.build_app = wrapped
     return bool(modules)
+
+
+def prepend_lifespan_startup(
+    app: FastAPI, on_startup: Callable[[FastAPI], None]
+) -> None:
+    """Runs ``on_startup(app)`` before ``app``'s existing lifespan context."""
+    inner = app.router.lifespan_context
+
+    @contextlib.asynccontextmanager
+    async def lifespan_with_hook(app_: FastAPI) -> AsyncIterator[Any]:
+        on_startup(app_)
+        async with inner(app_) as state:
+            yield state
+
+    app.router.lifespan_context = lifespan_with_hook

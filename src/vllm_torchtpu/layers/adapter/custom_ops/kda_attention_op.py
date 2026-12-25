@@ -14,7 +14,7 @@
 """Torch custom-op bridge for Kimi KDA on the fused conv1d + GDN v3 kernel."""
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TypeVar
 
 import jax
@@ -22,6 +22,7 @@ import jax.numpy as jnp
 import torch
 from torch.tpu import pallas
 from vllm.config import VllmConfig
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 from vllm_torchtpu import envs as tpu_envs
@@ -38,12 +39,160 @@ from vllm_torchtpu.gdn_pool_layout import (
 from vllm_torchtpu.kernels import pool_adapters
 from vllm_torchtpu.kernels.gdn.v3 import config as gdn_config
 from vllm_torchtpu.kernels.gdn.v3 import wrapper as gdn_wrapper
+from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.causal_conv1d import ragged_causal_conv1d
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.utils import fresh_buffer
 
 logger = init_logger(__name__)
 
 _VerifyWindowResult = TypeVar("_VerifyWindowResult")
+_KdaOp = Callable[..., torch.Tensor]
+
+
+def build_kda_ops(
+    prefix: str,
+    *,
+    lower_bound: float | None,
+    eps: float,
+    vllm_config: VllmConfig,
+    num_spec_tokens: int,
+    beta_scale: float = 1.0,
+) -> tuple[_KdaOp, _KdaOp]:
+    """Build the dense and pooled execution paths for a KDA layer."""
+    # Both fused ops perform the short convolution, so callers must pass
+    # the raw QKV projections without applying a separate convolution.
+    dense = build_kimi_dispatched_kda_op(
+        prefix,
+        lower_bound=lower_bound,
+        eps=eps,
+        num_spec_tokens=num_spec_tokens,
+        beta_scale=beta_scale,
+    )
+    pooled = build_kimi_pooled_kda_op(
+        prefix,
+        lower_bound=lower_bound,
+        eps=eps,
+        vllm_config=vllm_config,
+        num_spec_tokens=num_spec_tokens,
+        beta_scale=beta_scale,
+    )
+    return dense, pooled
+
+
+def get_kda_metadata(prefix: str) -> AttentionMetadata | None:
+    if not is_forward_context_available():
+        return None
+    metadata = get_forward_context().attn_metadata
+    if not isinstance(metadata, dict):
+        return None
+    layer_metadata = metadata[prefix]
+    if not isinstance(layer_metadata, AttentionMetadata):
+        raise TypeError("KDA received incompatible attention metadata")
+    return layer_metadata
+
+
+def kda_state_shape(
+    *,
+    num_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    conv_kernel_size: int,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Per-rank conv and recurrent state shapes of one KDA layer.
+
+    The conv state is declared in the fused kernel's (taps, 1, q | k | v
+    channels) slot layout so XLA does not relayout the whole pool around
+    every call.
+    """
+    return (
+        (conv_kernel_size - 1, 1, num_heads * (2 * head_k_dim + head_v_dim)),
+        (num_heads, head_k_dim, head_v_dim),
+    )
+
+
+def fold_kda_conv_weights(
+    weights: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    shape: tuple[int, ...],
+) -> torch.Tensor:
+    """Materialize checkpoint conv taps once in the fused kernel's layout."""
+    fused = torch.cat(tuple(weight[:, 0, :].t() for weight in weights), dim=1)
+    # Without fresh_buffer, torch_tpu replays the lazy cat of views as a
+    # tt_jit_as_strided program at the op boundary on every step. As with
+    # FP8 w_scale, materialize the weights once in a plain row-major buffer.
+    return fresh_buffer(fused.reshape(shape))
+
+
+def run_kda_attention(
+    mixed_qkv: torch.Tensor,
+    raw_gate: torch.Tensor,
+    beta: torch.Tensor,
+    output_gate: torch.Tensor,
+    kv_cache: Sequence[torch.Tensor] | None,
+    metadata: AttentionMetadata | None,
+    *,
+    dispatched_op: _KdaOp,
+    pooled_op: _KdaOp,
+    conv_weight: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    norm_weight: torch.Tensor,
+) -> torch.Tensor:
+    """Dispatch profiling, pooled, or dense KDA; return [tokens, heads * value]."""
+    if metadata is None or not kv_cache or kv_cache[0].numel() == 0:
+        return torch.zeros_like(output_gate)
+    pooled = len(kv_cache) == 1
+    if pooled and metadata.use_pcp_streaming:
+        raise NotImplementedError(
+            "KDA does not support PCP streaming prefill with the unified KV pool"
+        )
+    state_indices = metadata.mamba_state_indices
+    if state_indices is None:
+        if not pooled:
+            raise NotImplementedError(
+                "KDA does not support a KV connector without the unified KV pool "
+                "when the connector uses the uniform Mamba layout. "
+                "Set TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=1."
+            )
+        raise RuntimeError("KDA requires mamba_state_indices in the attention metadata")
+
+    # Donated state follows the four projections in both custom-op signatures.
+    projections = (mixed_qkv, raw_gate, beta, output_gate)
+    weights = (conv_weight, a_log, dt_bias, norm_weight)
+    step_metadata = (
+        metadata.query_start_loc,
+        state_indices,
+        metadata.seq_lens,
+        metadata.request_distribution,
+    )
+    window_distribution = metadata.mamba_request_distribution
+    slot_read_offsets = metadata.mamba_slot_read_offsets
+    if pooled:
+        return pooled_op(
+            *projections,
+            kv_cache[0],
+            *weights,
+            *step_metadata,
+            window_distribution,
+            slot_read_offsets,
+            metadata.mamba_ckpt_indices,
+        ).flatten(1)
+
+    sconv_cache, recurrent_cache = kv_cache
+    if window_distribution is None:
+        window_distribution = metadata.request_distribution
+    if slot_read_offsets is None:
+        # The non-speculative dense kernel ignores this tensor-only operand.
+        slot_read_offsets = state_indices
+    return dispatched_op(
+        *projections,
+        sconv_cache,
+        recurrent_cache,
+        *weights,
+        *step_metadata,
+        window_distribution,
+        slot_read_offsets,
+    ).flatten(1)
 
 
 def _guard_kda_verify_window(
@@ -348,7 +497,6 @@ def build_kimi_dispatched_kda_op(
     *,
     lower_bound: float | None,
     eps: float,
-    state_dim_first: bool,
     num_spec_tokens: int = 0,
     beta_scale: float = 1.0,
 ):

@@ -429,10 +429,7 @@ def _verify_step(
         4,
         MagicMock(side_effect=[(torch.ones(4, 2) * i, None) for i in (1, 2)]),
         model_hooks=hooks,
-        sequence_layout_planner=NS(
-            maybe_select_logits_hidden_states=lambda *_args: None
-        ),
-        _finalize_hidden_states=lambda hs, _plan: hs,
+        _finalize_hidden_states=lambda hs: hs,
         _logits_at_dp_vocab_rows=lambda hs, idx: ("stock", hs[idx]),
         **overrides,
     )
@@ -583,9 +580,19 @@ def patch_load_model_deps(
     )
 
 
-def test_load_model_ends_with_on_load(monkeypatch):
+@pytest.mark.parametrize("counting", [False, True])
+def test_load_model_ends_with_on_load(monkeypatch, tmp_path, counting):
     """A registered `on_load` runs through `TPUModelRunner.load_model`, once
-    the model is loaded and every later step of `load_model` has run."""
+    the model is loaded and every later step of `load_model` has run. With a
+    routing counts directory, the MoE layers get their counts once the padding
+    mask exists and the MoE kernels are armed."""
+    from vllm_torchtpu.additional_config_flags import MOE_ROUTING_COUNTS_DIR_KEY
+    from vllm_torchtpu.layers.adapter import (
+        moe_routing_counts,
+        moe_tp_decode,
+        token_padding,
+    )
+
     events = []
     model = torch.nn.Linear(1, 1)
 
@@ -596,17 +603,35 @@ def test_load_model_ends_with_on_load(monkeypatch):
 
     register_model_adapter([ARCH], _LoadRecorder)
     patch_load_model_deps(monkeypatch, model, events)
+    # On only to check that counting is set up after `arm`.
+    monkeypatch.setattr(tpu_runner.envs, "USE_MOE_TP_DECODE_KERNEL", counting)
+    counts_dir = str(tmp_path) if counting else ""
+    monkeypatch.setattr(token_padding, "_padding_state", None)
+    monkeypatch.setattr(moe_tp_decode, "arm", lambda m, draft: events.append("arm"))
+
+    def setup_counts(m, device, setup_dir):
+        assert m is model and device == runner.device and setup_dir == counts_dir
+        # Counting leaves padded rows out by the runner's padding mask.
+        padding = token_padding.get_padding_mask_for_tokens(1, is_local_tensor=True)
+        events.append(("routing_counts", padding is not None))
+
+    monkeypatch.setattr(moe_routing_counts, "setup", setup_counts)
 
     runner = NS(
         model_config=NS(architecture=ARCH, quantization=None),
         kv_cache_manager=NS(),
         device_config=NS(),
-        vllm_config=NS(),
+        vllm_config=NS(
+            parallel_config=NS(use_sequence_parallel_moe=False),
+            additional_config={MOE_ROUTING_COUNTS_DIR_KEY: counts_dir},
+        ),
         load_config=None,
         mesh=None,
         lora_config=None,
         parallel_config=NS(pipeline_parallel_size=1),
         is_pooling_model=True,
+        max_num_tokens=8,
+        drafter=None,
         _pp_is_last=True,
         _is_async_drafter=False,
         _resolve_bf16_moe_skip_policy=lambda: None,
@@ -625,6 +650,8 @@ def test_load_model_ends_with_on_load(monkeypatch):
         "load",
         "pooler",
         "kernels",
+        *(["arm"] if counting else []),
+        ("routing_counts", counting),
         "all_reduce",
         "hier_rs",
         "load_model",

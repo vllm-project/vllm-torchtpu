@@ -15,7 +15,8 @@
 
 import enum
 import functools
-from collections.abc import Callable
+import zlib
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -23,6 +24,7 @@ from torch.tpu import pallas
 from vllm.config import get_current_vllm_config_or_none
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.layers.adapter import expert_placement, moe_routing
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     quantize_nmajor_to_packed_fp4_kmajor,
@@ -37,6 +39,7 @@ from vllm_torchtpu.moe_reference_parity import (
     SILU_BF16_KEY,
     get_moe_reference_parity,
 )
+from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
 
@@ -240,6 +243,37 @@ def unpack_packed_fp4_kmajor_torch(w_u8: torch.Tensor) -> torch.Tensor:
             "pallas::fp4_unpack_packed_kmajor", unpack_packed_fp4_kmajor
         )
     return _unpack_packed_fp4_kmajor_op(w_u8)
+
+
+def fill_dummy_fp4_experts(layer, weights: Sequence[torch.Tensor], seed: int) -> None:
+    """Fill packed FP4 experts ``[local experts, N, K/2]`` (uint8) with random
+    signed E2M1 half-units for ``--load-format dummy``.
+
+    The checkpoint expert in each local slot draws from its own CPU generator,
+    seeded by ``seed``, the layer name and the expert id, so it gets the same
+    values under any EP size or expert placement. Each weight is generated on
+    the host, so no second weight buffer is needed on TPU.
+    """
+    seed += zlib.crc32(layer.layer_name.encode())
+    # The checkpoint expert in each local slot.
+    start = moe_routing.get_experts_start(layer) or 0
+    slots = range(start, start + weights[0].shape[0])
+    order = expert_placement.expert_order(layer)
+    experts = slots if order is None else [order[s] for s in slots]
+    generators = [
+        torch.Generator(device="cpu").manual_seed(seed + e * 104729) for e in experts
+    ]
+    for weight in weights:
+        values = torch.empty(weight.shape, dtype=torch.uint8, device="cpu")
+        for i, generator in enumerate(generators):
+            torch.randint(0, 256, weight.shape[1:], generator=generator, out=values[i])
+        # Each E2M1 nibble is independently +0.5 (1) or -0.5 (9).
+        values.bitwise_and_(0x88).bitwise_or_(0x11)
+        weight.copy_(values)
+        if weight.device.type == "tpu":
+            synchronize_tensors([weight])
+        # Free this host copy before the next weight allocates its own.
+        del values
 
 
 def _allocate_kernel_instance_id() -> int:

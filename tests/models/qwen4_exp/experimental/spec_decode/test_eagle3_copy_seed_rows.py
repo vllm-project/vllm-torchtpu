@@ -24,9 +24,6 @@ from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
 from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
     make_proposer,
 )
-from vllm_torchtpu.layers.core.sequence_layout import (
-    PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR,
-)
 from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3 import (
     _async_draft_seed_impl,
     _async_seed_inputs_impl,
@@ -113,20 +110,30 @@ def test_seed_extras_rows_follows_draft_rows_and_layout(
 
 
 @pytest.mark.parametrize(
-    "pcp_size,expected",
+    "pcp_size,max_num_reqs,expected",
     [
         (
             None,
+            32,
             [(16, 8), (16, 16), (32, 8), (32, 16), (32, 32)],
         ),
         (
             2,
+            32,
+            [(32, 8), (32, 16), (32, 32), (64, 8), (64, 16), (64, 32)],
+        ),
+        (
+            2,
+            64,
             [(32, 8), (32, 16), (32, 32), (64, 8), (64, 16), (64, 32)],
         ),
     ],
 )
 def test_precompile_draft_seed_uses_global_buckets_under_pcp_manager(
-    pcp_size: int | None, expected: list[tuple[int, int]], monkeypatch
+    pcp_size: int | None,
+    max_num_reqs: int,
+    expected: list[tuple[int, int]],
+    monkeypatch,
 ):
     monkeypatch.setattr(
         "vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3.synchronize_tensors",
@@ -138,7 +145,7 @@ def test_precompile_draft_seed_uses_global_buckets_under_pcp_manager(
         device=torch.device("cpu"),
         num_tokens_paddings=[16, 32],
         num_reqs_paddings=[8, 16, 32],
-        max_num_reqs=32,
+        max_num_reqs=max_num_reqs,
         pcp_manager=(
             SimpleNamespace(sharding_plan=SimpleNamespace(pcp_size=pcp_size))
             if pcp_size is not None
@@ -159,22 +166,16 @@ def test_precompile_draft_seed_uses_global_buckets_under_pcp_manager(
     assert seen == expected
 
 
-@pytest.mark.parametrize("use_pcp_manager", [True, False])
-def test_build_dp_dummy_draft_sets_sequence_layout_descriptor(use_pcp_manager: bool):
+@pytest.mark.parametrize(
+    "pcp_manager,expected",
+    [
+        (SimpleNamespace(uses_pcp_streaming=True), True),
+        (SimpleNamespace(uses_pcp_streaming=False), False),
+        (None, False),
+    ],
+)
+def test_build_dp_dummy_draft_sets_use_pcp_streaming(pcp_manager, expected: bool):
     proposer = make_proposer(draft_tp=1, method="mtp")
-    prepare_calls = []
-
-    def fake_prepare_dummy(*, num_tokens, num_reqs, kv_cache_initialized):
-        prepare_calls.append((num_tokens, num_reqs, kv_cache_initialized))
-        return SimpleNamespace(descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR)
-
-    pcp_manager = (
-        SimpleNamespace(
-            sequence_layout_descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
-        )
-        if use_pcp_manager
-        else None
-    )
     proposer.runner = SimpleNamespace(
         _dp_target_bucket=64,
         _dp_step_max_reqs=16,
@@ -186,11 +187,6 @@ def test_build_dp_dummy_draft_sets_sequence_layout_descriptor(use_pcp_manager: b
         uses_mrope=False,
         pcp_manager=pcp_manager,
         kv_cache_config=None,
-        sequence_layout_planner=(
-            None
-            if use_pcp_manager
-            else SimpleNamespace(prepare_dummy=fake_prepare_dummy)
-        ),
         _dp_lockstep_enabled=lambda: True,
     )
     proposer.draft_model = SimpleNamespace(
@@ -201,9 +197,19 @@ def test_build_dp_dummy_draft_sets_sequence_layout_descriptor(use_pcp_manager: b
 
     dummy = proposer._build_dp_dummy_draft()
 
-    assert (
-        dummy.chunk.attn_ctx.sequence_layout_descriptor
-        == PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR
+    assert dummy.chunk.attn_ctx.use_pcp_streaming is expected
+
+
+def test_async_seed_warm_keys_clamps_to_max_loop_bucket():
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        num_tokens_paddings=[16, 32],
+        num_reqs_paddings=[8, 16, 32, 64],
+        max_num_reqs=64,
+        num_reqs_max_model_len=8,
+        num_reqs_most_model_len=32,
     )
-    expected_calls = [] if use_pcp_manager else [(64, 16, False)]
-    assert prepare_calls == expected_calls
+    assert proposer._async_seed_warm_keys(64, 64) == []
+    assert proposer._async_seed_warm_keys(64, 32) == [(32, 9), (32, 33)]
+    proposer.runner.num_reqs_paddings = [16, 64]
+    assert proposer._async_seed_warm_keys(64, 64) == [(32, 9), (32, 33)]

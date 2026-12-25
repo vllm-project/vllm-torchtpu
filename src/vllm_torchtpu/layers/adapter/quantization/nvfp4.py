@@ -41,11 +41,13 @@ Requires torch_tpu's native `torch.float4_e2m1fn_x2` dtype
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import vllm.model_executor.kernels.linear as linear_kernels
 import vllm.model_executor.layers.quantization.modelopt as modelopt_module
+from vllm.config import get_current_vllm_config_or_none
 from vllm.config.quantization import QuantSpec
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, RoutedExperts
@@ -77,6 +79,7 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
 from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
+    fill_dummy_fp4_experts,
     fused_moe_gmm,
     load_kmajor_fp4,
     prebuild_fused_moe_kernel,
@@ -429,6 +432,36 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             )
         return activation_str
 
+    def _initialize_dummy_quantized_weights(self, layer: TpuRoutedExperts) -> None:
+        """Initialize the checkpoint representation before TPU requantization.
+
+        Each checkpoint expert gets the same fan-in-scaled FP4 weights at any EP size.
+        TODO(https://github.com/vllm-project/vllm/issues/75939): remove once vLLM's
+        initialize_single_dummy_weight seeds each layer and expert on its own
+        instead of every tensor with 1234.
+        """
+        config = get_current_vllm_config_or_none()
+        if config is None or config.load_config.load_format != "dummy":
+            return
+        fill_dummy_fp4_experts(
+            layer,
+            [layer.w13_weight.data, layer.w2_weight.data],
+            config.model_config.seed + int(self.moe.tp_rank),
+        )
+        for name, fan_in_multiplier in (("w13", 1), ("w2", self.moe.tp_size)):
+            packed = getattr(layer, f"{name}_weight").data
+            block_scale = getattr(layer, f"{name}_weight_scale").data
+            global_scale = getattr(layer, f"{name}_weight_scale_2").data
+            block_scale.fill_(1.0)
+            fan_in = packed.shape[-1] * 2 * int(fan_in_multiplier)
+            global_scale.fill_(2.0 / math.sqrt(fan_in))
+            if packed.device.type == "tpu":
+                synchronize_tensors([block_scale, global_scale])
+        logger.info_once(
+            "Initialized NVFP4 dummy experts with signed FP4 "
+            "half-units and positive fan-in scales."
+        )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         assert isinstance(layer, RoutedExperts)
         layer = cast("TpuRoutedExperts", layer)
@@ -441,6 +474,8 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             self.allow_fused_ep and envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
         )
         activation_str = self._set_tpu_activation(layer)
+
+        self._initialize_dummy_quantized_weights(layer)
 
         from vllm_torchtpu.layers.adapter.fused_moe_ep import (
             FUSED_MOE_EP_OP_ATTR,

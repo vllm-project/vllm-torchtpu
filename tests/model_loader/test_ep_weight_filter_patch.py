@@ -13,12 +13,8 @@
 # limitations under the License.
 """Unit tests for the DefaultModelLoader EP weight-filter patch.
 
-vLLM 0.27.0's ``should_skip_weight`` only matches names ending in
-``.weight``, so a compressed-tensors MXFP4 checkpoint (``.weight_packed`` /
-``.weight_scale``) reads every expert's bytes on every rank. The TPU patch
-widens the suffix allowlist, and skips tensors the loading model marks
-unused (``is_unused_checkpoint_weight``) before they are read. No TPU, no
-network.
+Covers ``_should_skip_weight_tpu``, ``_EXPERT_WEIGHT_SUFFIXES``, unused-weight
+skipping, and EP-local byte-range prefetch. No TPU, no network.
 """
 
 import os
@@ -66,6 +62,8 @@ def test_remote_expert_packed_and_scale_skipped():
     assert _should_skip_weight_tpu(_expert_name(500, ".weight_scale"), _LOCAL)
     assert _should_skip_weight_tpu(_expert_name(500, ".weight_scale_inv"), _LOCAL)
     assert _should_skip_weight_tpu(_expert_name(500, ".weight_scale_2"), _LOCAL)
+    assert _should_skip_weight_tpu(_expert_name(500, ".weight_global_scale"), _LOCAL)
+    assert _should_skip_weight_tpu(_expert_name(500, ".input_global_scale"), _LOCAL)
     assert _should_skip_weight_tpu(_expert_name(500, ".weight"), _LOCAL)
 
 
@@ -81,11 +79,12 @@ def test_local_expert_packed_and_scale_kept():
     assert not _should_skip_weight_tpu(_expert_name(27, ".weight_scale"), _LOCAL)
     assert not _should_skip_weight_tpu(_expert_name(27, ".weight_scale_inv"), _LOCAL)
     assert not _should_skip_weight_tpu(_expert_name(27, ".weight_scale_2"), _LOCAL)
+    assert not _should_skip_weight_tpu(_expert_name(27, ".weight_global_scale"), _LOCAL)
+    assert not _should_skip_weight_tpu(_expert_name(27, ".input_global_scale"), _LOCAL)
 
 
 def test_remote_expert_input_scale_kept():
-    # NVFP4 per-expert activation scales feed a global-max reduction in
-    # FlashInfer backends; they must stay unfiltered on every rank.
+    # Activation scales needed globally by some backends stay unfiltered.
     assert not _should_skip_weight_tpu(_expert_name(500, ".input_scale"), _LOCAL)
 
 
@@ -206,11 +205,15 @@ def test_lazy_iterator_filters_remote_packed_and_scale(tmp_path, monkeypatch):
         f"{e}.0.w1.weight_scale": torch.zeros(1, dtype=torch.uint8),
         f"{e}.0.w1.weight_scale_inv": torch.zeros(1, dtype=torch.float32),
         f"{e}.0.w1.weight_scale_2": torch.zeros(1, dtype=torch.float32),
+        f"{e}.0.w1.weight_global_scale": torch.zeros(1, dtype=torch.float32),
+        f"{e}.0.w1.input_global_scale": torch.zeros(1, dtype=torch.float32),
         f"{e}.7.w1.weight_packed": torch.zeros(8, dtype=torch.uint8),
         f"{e}.7.w1.weight_scale": torch.zeros(1, dtype=torch.uint8),
         f"{e}.7.w1.weight_scale_inv": torch.zeros(1, dtype=torch.float32),
         f"{e}.7.w1.weight_scale_2": torch.zeros(1, dtype=torch.float32),
+        f"{e}.7.w1.weight_global_scale": torch.zeros(1, dtype=torch.float32),
         f"{e}.7.w1.input_scale": torch.zeros(1, dtype=torch.float32),
+        f"{e}.7.w1.input_global_scale": torch.zeros(1, dtype=torch.float32),
         "model.layers.0.self_attn.o_proj.weight": torch.zeros(2, 2),
     }
     shard = tmp_path / "model-00001.safetensors"
@@ -236,17 +239,23 @@ def test_lazy_iterator_filters_remote_packed_and_scale(tmp_path, monkeypatch):
     assert f"{e}.0.w1.weight_scale" in yielded
     assert f"{e}.0.w1.weight_scale_inv" in yielded
     assert f"{e}.0.w1.weight_scale_2" in yielded
+    assert f"{e}.0.w1.weight_global_scale" in yielded
+    assert f"{e}.0.w1.input_global_scale" in yielded
     assert f"{e}.7.w1.input_scale" in yielded
     assert "model.layers.0.self_attn.o_proj.weight" in yielded
     assert f"{e}.7.w1.weight_packed" not in yielded
     assert f"{e}.7.w1.weight_scale" not in yielded
     assert f"{e}.7.w1.weight_scale_inv" not in yielded
     assert f"{e}.7.w1.weight_scale_2" not in yielded
+    assert f"{e}.7.w1.weight_global_scale" not in yielded
+    assert f"{e}.7.w1.input_global_scale" not in yielded
     # Skipped tensors must never be read from disk, not just not yielded.
     assert f"{e}.7.w1.weight_packed" not in read_names
     assert f"{e}.7.w1.weight_scale" not in read_names
     assert f"{e}.7.w1.weight_scale_inv" not in read_names
     assert f"{e}.7.w1.weight_scale_2" not in read_names
+    assert f"{e}.7.w1.weight_global_scale" not in read_names
+    assert f"{e}.7.w1.input_global_scale" not in read_names
 
 
 # ---------------------------------------------------------------------------

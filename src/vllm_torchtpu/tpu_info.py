@@ -20,6 +20,7 @@ import re
 import socket
 from dataclasses import dataclass
 from importlib import metadata as importlib_metadata
+from typing import Any
 
 import requests
 from jax.experimental.pallas import tpu as pltpu
@@ -252,7 +253,68 @@ def _accel_device_files() -> list[str]:
     return [p for p in glob.glob("/dev/accel*") if not os.path.isdir(p)]
 
 
+# TODO(https://github.com/ray-project/ray/issues/68548): remove this override,
+# `parse_num_chips_override`, `configure_num_chips`, and its
+# `HASH_IGNORED_ADDITIONAL_CONFIG_KEYS` entry once Ray excludes SR-IOV PFs and
+# non-compute management VFs, `count_vfio_tpu_chips()` covers every
+# bare-metal SR-IOV/container `/dev/accel*` and `/dev/vfio*` layout where
+# visible device nodes differ from allocated compute chips, and host-local
+# callers no longer rely on `get_num_chips()` (`_validate_driver_ray_tpu_device_count`
+# in `executors/ray_distributed_executor_v2.py` needs the node's compute chip
+# count, while `TpuPlatform.device_count()` in `platforms/tpu_platform.py` for
+# the same-host rank check and `device_id_to_physical_device_id()` wrap needs
+# the host-local rank count, which `pp_slices.py` already takes from
+# `parallel_config.local_world_size`).
+TPU_NUM_CHIPS_KEY = "tpu_num_chips"
+_num_chips_override: int | None = None
+
+
+def parse_num_chips_override(vllm_config: Any) -> int | None:
+    """Parse and validate ``additional_config['tpu_num_chips']`` if set."""
+    if vllm_config is None:
+        return None
+    extra = vllm_config.additional_config
+    if not isinstance(extra, dict) or TPU_NUM_CHIPS_KEY not in extra:
+        return None
+    value = extra[TPU_NUM_CHIPS_KEY]
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ValueError(
+            f"additional_config[{TPU_NUM_CHIPS_KEY!r}] must be a positive int, "
+            f"got {value!r}"
+        )
+    return value
+
+
+def configure_num_chips(vllm_config: Any) -> int | None:
+    """Apply ``additional_config['tpu_num_chips']`` to this process."""
+    global _num_chips_override
+    if vllm_config is None:
+        return _num_chips_override
+    _num_chips_override = parse_num_chips_override(vllm_config)
+    return _num_chips_override
+
+
+def reset_num_chips_override() -> None:
+    """Clear the process-local chip-count override (for tests)."""
+    global _num_chips_override
+    _num_chips_override = None
+
+
 def get_num_chips() -> int:
+    num_chips = _num_chips_override
+    if num_chips is not None:
+        # scope="process": callers can invoke get_num_chips() before
+        # vllm.distributed.parallel_state is initialized.
+        logger.warning_once(
+            "tpu_info | Using additional_config[%r]=%d override; skipping "
+            "/dev/accel* and /dev/vfio* device detection.",
+            TPU_NUM_CHIPS_KEY,
+            num_chips,
+            scope="process",
+        )
+        return num_chips
     accel_files = _accel_device_files()
     if accel_files:
         return len(accel_files)

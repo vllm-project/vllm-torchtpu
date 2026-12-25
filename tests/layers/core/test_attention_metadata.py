@@ -20,7 +20,12 @@ import jax
 import jax.numpy as jnp
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    MambaSpec,
+)
 
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
@@ -30,11 +35,6 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     _gather_prefill_ckpt_ids,
     stage_block_table_uploads,
     stage_h2d_upload,
-)
-from vllm_torchtpu.layers.core.sequence_layout import (
-    PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
-    SequenceLayoutDescriptor,
-    SequenceLayoutKind,
 )
 
 
@@ -71,6 +71,23 @@ class TestAttentionMetadataBuilderPlumbing:
             )
             block_tables.append(bt)
         runner.input_batch.block_table = block_tables
+        default_spec = FullAttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.bfloat16,
+            page_size_padded=16384,
+        )
+        runner.kv_cache_config = KVCacheConfig(
+            num_blocks=max_num_blocks_per_req,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroupSpec(
+                    layer_names=[f"attn.{gid}"], kv_cache_spec=default_spec
+                )
+                for gid in range(num_groups)
+            ],
+        )
         return runner
 
     def _make_builder(self, runner, kv_cache_group_id=0):
@@ -80,6 +97,9 @@ class TestAttentionMetadataBuilderPlumbing:
             head_size=128,
             dtype=torch.bfloat16,
             page_size_padded=16384,
+        )
+        runner.kv_cache_config.kv_cache_groups[kv_cache_group_id] = KVCacheGroupSpec(
+            layer_names=["attn.0"], kv_cache_spec=spec
         )
         return AttentionMetadataBuilder(
             kv_cache_spec=spec,
@@ -96,6 +116,9 @@ class TestAttentionMetadataBuilderPlumbing:
             shapes=[(4, 128), (8, 64, 32)],
             dtypes=[torch.bfloat16, torch.float32],
             page_size_padded=16384,
+        )
+        runner.kv_cache_config.kv_cache_groups[kv_cache_group_id] = KVCacheGroupSpec(
+            layer_names=["gdn.0"], kv_cache_spec=spec
         )
         return AttentionMetadataBuilder(
             kv_cache_spec=spec,
@@ -154,34 +177,8 @@ class TestAttentionMetadataBuilderPlumbing:
         assert copies.non_blocking == []
         assert copies.staged
 
-    def test_build_carries_sequence_layout_metadata(self):
-        runner = self._make_runner_mock()
-        builder = self._make_builder(runner)
-
-        descriptor = SequenceLayoutDescriptor(
-            kind=SequenceLayoutKind.PARTIAL,
-            protocol=PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL,
-            version=7,
-        )
-        runner._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
-            num_reqs=2,
-            start_index=0,
-            use_max_model_len=True,
-            seq_lens=torch.ones((4,), dtype=torch.int32),
-            query_start_loc=torch.arange(5, dtype=torch.int32),
-            request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
-            sequence_layout_descriptor=descriptor,
-        )
-
-        meta = builder.build(common_prefix_len=0, common_attn_metadata=self._make_cm(4))
-
-        assert meta.sequence_layout_kind == SequenceLayoutKind.PARTIAL.value
-        assert meta.sequence_layout_protocol == PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL
-        assert meta.sequence_layout_version == 7
-        assert meta.use_pcp_streaming is True
-
     @pytest.mark.parametrize("use_pcp_streaming", [False, True])
-    def test_build_carries_use_pcp_streaming(self, use_pcp_streaming: bool):
+    def test_build_carries_use_pcp_streaming(self, use_pcp_streaming):
         runner = self._make_runner_mock()
         builder = self._make_builder(runner)
 
@@ -901,6 +898,9 @@ class TestPrefillCheckpointIds:
             num_speculative_blocks=num_speculative_blocks,
             num_prefill_checkpoint_blocks=1 if declares else 0,
             prefill_checkpoint_alignment=64 if declares else None,
+        )
+        runner.kv_cache_config.kv_cache_groups[gid] = KVCacheGroupSpec(
+            layer_names=[f"gdn.{gid}"], kv_cache_spec=spec
         )
         return AttentionMetadataBuilder(
             kv_cache_spec=spec,

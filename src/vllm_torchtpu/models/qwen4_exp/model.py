@@ -118,7 +118,12 @@ def hc_config(vllm_config: VllmConfig) -> HyperConnectionConfig:
 
 
 def drop_unused_indexer_mapper(module: nn.Module) -> WeightsMapper:
-    """Skips QSA indexer weights when no Qwen4ExpAttention builds an indexer."""
+    """Skips QSA indexer weights when no Qwen4ExpAttention builds an indexer.
+
+    Within ``dense_max_model_len`` QSA runs as dense attention (see
+    ``Qwen4ExpAttention``) and needs no indexer, so checkpoint indexer weights
+    have no target parameters.
+    """
     if any(
         isinstance(sub, Qwen4ExpAttention) and sub.indexer is not None
         for sub in module.modules()

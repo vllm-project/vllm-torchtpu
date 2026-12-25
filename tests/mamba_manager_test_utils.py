@@ -24,6 +24,7 @@ import numpy as np
 import torch
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
+from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
@@ -69,6 +70,13 @@ class Geometry:
     budget: int
     retention: int | None
     lookahead: int = 0
+    # Main-KV group block when it is a multiple of the Mamba block while
+    # vLLM's DCP size is 1 (DCP inside the model); None: the hash block.
+    attention_block: int | None = None
+
+    @property
+    def scheduler_block(self) -> int:
+        return self.attention_block or self.block
 
     def reserves_every_chunk(self) -> bool:
         """Whether the manager reserves a checkpoint on every chunk that has
@@ -89,7 +97,10 @@ def make_kv_cache_manager(geometry: Geometry, num_blocks: int = 4096) -> KVCache
         prefill_checkpoint_alignment=PREFILL_CHECKPOINT_ALIGNMENT,
     )
     attention = FullAttentionSpec(
-        block_size=geometry.hash_block, num_kv_heads=1, head_size=1, dtype=torch.float32
+        block_size=geometry.attention_block or geometry.hash_block,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
     )
     config = KVCacheConfig(
         num_blocks=num_blocks,
@@ -100,10 +111,26 @@ def make_kv_cache_manager(geometry: Geometry, num_blocks: int = 4096) -> KVCache
         ],
         prefix_cache_retention_interval=geometry.retention,
     )
+    # The engine core resolves the hit alignment the workers read.
+    config.hash_block_size = geometry.hash_block
+    config.cache_hit_alignment_tokens = (
+        kv_cache_utils.resolve_cache_hit_alignment_tokens(
+            config,
+            SimpleNamespace(
+                cache_config=SimpleNamespace(enable_prefix_caching=True),
+                parallel_config=SimpleNamespace(
+                    decode_context_parallel_size=1, prefill_context_parallel_size=1
+                ),
+                kv_transfer_config=None,
+            ),
+            geometry.scheduler_block,
+            geometry.hash_block,
+        )
+    )
     return KVCacheManager(
         config,
         max_model_len=131072,
-        scheduler_block_size=geometry.block,
+        scheduler_block_size=geometry.scheduler_block,
         hash_block_size=geometry.hash_block,
         enable_caching=True,
         # The scheduler passes use_eagle_block_drop, True under MTP.
@@ -145,8 +172,9 @@ class Lockstep:
         self.pool = self.manager.block_pool
         self.scheduler = SimpleNamespace(
             cache_config=SimpleNamespace(block_size=geometry.block),
-            block_size=geometry.block,
+            block_size=geometry.scheduler_block,
             hash_block_size=geometry.hash_block,
+            kv_cache_manager=self.manager,
             use_eagle=geometry.eagle,
             use_eagle_block_drop=geometry.eagle,
             num_hash_lookahead_tokens=geometry.lookahead,
@@ -157,14 +185,18 @@ class Lockstep:
             mamba_has_prefill_checkpoint_blocks=True,
             mamba_prefill_checkpoint_alignment=PREFILL_CHECKPOINT_ALIGNMENT,
             mamba_partial_cache_hit=(
-                geometry.hash_block < geometry.block
+                geometry.hash_block < geometry.scheduler_block
                 and self.manager.coordinator.enable_partial_hash_hits
             ),
             mamba_shared_prefix_checkpoint=False,
         )
+        # The worker reads the alignment from kv_cache_config, the manager
+        # from the coordinator; they must agree.
         self.units = PrefillCheckpointUnits(
             hash_block_size=geometry.hash_block,
-            cache_hit_alignment_tokens=self.mamba.cache_hit_alignment_tokens,
+            cache_hit_alignment_tokens=(
+                self.manager.coordinator.kv_cache_config.cache_hit_alignment_tokens
+            ),
             mamba_block_size=geometry.block,
             alignment=PREFILL_CHECKPOINT_ALIGNMENT,
             drop_eagle_block=geometry.eagle,

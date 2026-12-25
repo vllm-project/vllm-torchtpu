@@ -1145,6 +1145,7 @@ class _StubRoutedExperts(torch.nn.Module):
             else SimpleNamespace(experts_per_token=2, is_sequence_parallel=False)
         )
         self.capture_fn = None
+        self._tpu_routing_counts = None
 
     def _ensure_moe_quant_config_init(self) -> None:
         return None

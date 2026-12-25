@@ -113,6 +113,14 @@ PATCHES = (
         _ENGINE,
         refresh="vllm_torchtpu:_patch_vllm_dcp_fine_prefix_hits",
     ),
+    # Hash-unit prefix hits for DCP inside the model (model_features
+    # internal_dcp_fine_prefix, off by default).
+    # TODO(https://github.com/vllm-project/vllm/issues/71725): Remove once vLLM's DCP
+    # hybrid coordinator hits at the hash unit.
+    Patch(
+        "vllm_torchtpu.core.internal_dcp_fine_prefix:patch_internal_dcp_fine_prefix_hits",
+        _ENGINE,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_mamba_split_scheduler_block_size", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offloading_config_build", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_offload_all_ranks_kv_bytes", _ENGINE),
@@ -124,6 +132,21 @@ PATCHES = (
     # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
     # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.
     Patch("vllm_torchtpu.structured_decoding.gaad:patch_scheduler", _ENGINE),
+    # TODO(vllm-project/vllm#75084): Remove this patch once the pinned vLLM
+    # includes NewRequestData.packed_block_ids.
+    Patch(
+        "vllm_torchtpu.core.newreq_blkarr:patch_newreq_blkarr",
+        _ENGINE,
+        vllm_config=True,
+    ),
+    # TODO(https://github.com/vllm-project/vllm/pull/77240): Remove once vLLM
+    # provides native SpinCondition wait/read hooks, spin_until_readable
+    # integration, and EngineCoreProc init/idle hooks (replacing the
+    # EngineCoreProc.__init__ and input_queue.get wrappers in spin_wait.py).
+    Patch(
+        "vllm_torchtpu.core.spin_wait:patch_spin_until_readable",
+        ("engine_core",),
+    ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
@@ -206,6 +229,16 @@ PATCHES = (
     # needs no `VLLM_PLUGINS` entry.
     Patch(
         "vllm_torchtpu.telemetry.placement_hook:_patch_api_server_placement_hook",
+        _ACTIVE,
+        vllm_config=True,
+    ),
+    # With `tpu_cpu_pinning` in `core` mode or `slice` mode with `engine` set,
+    # pins each API-server process at lifespan startup.
+    # TODO(https://github.com/vllm-project/vllm/issues/74698): Replace
+    # with vLLM's startup hook once the pinned vLLM gives a platform one that
+    # needs no `VLLM_PLUGINS` entry.
+    Patch(
+        "vllm_torchtpu.worker.cpu_pinning:patch_api_server_cpu_pin",
         _ACTIVE,
         vllm_config=True,
     ),

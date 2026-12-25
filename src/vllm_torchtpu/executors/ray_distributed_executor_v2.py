@@ -67,8 +67,9 @@ from vllm_torchtpu.platforms.tpu_platform import (
     TPU_3D_TORUS_MULTIHOST_TOPOLOGY_MAP,
     get_tpu_multihost_topology,
 )
-from vllm_torchtpu.tpu_info import get_num_chips
+from vllm_torchtpu.tpu_info import configure_num_chips, get_num_chips
 from vllm_torchtpu.utils import get_dp_size
+from vllm_torchtpu.worker import cpu_pinning
 from vllm_torchtpu.worker.tpu_rank_binding import slice_binding_env
 
 
@@ -1141,6 +1142,9 @@ class RayDistributedExecutorV2(RayExecutorV2):
 
     def _initialize_ray_cluster(self) -> None:
         """Initialize Ray and select this engine's placement group."""
+        # Ray DP engine-core actors (DPMoEEngineCoreActor / EngineCoreActor)
+        # construct the executor without going through EngineCoreProc.run_engine_core.
+        configure_num_chips(self.vllm_config)
         # Check if placement group is already provided (e.g., by ray.serve.llm)
         if self.parallel_config.placement_group is not None:
             # _init_executor builds the slice from Ray's device counts on this
@@ -1313,6 +1317,11 @@ class RayDistributedExecutorV2(RayExecutorV2):
             return
         for p in shapes[0]:
             self.collective_rpc("prewarm_kv_offload_shape", args=(p,))
+
+    def compile_or_warm_up_model(self) -> Any:
+        result = super().compile_or_warm_up_model()
+        cpu_pinning.pin_engine_core(self.vllm_config)
+        return result
 
     def _get_bundle_assignments(
         self,
