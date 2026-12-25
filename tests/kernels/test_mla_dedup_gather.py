@@ -25,8 +25,6 @@ import pytest
 from vllm_torchtpu.kernels.mla.sparse import native_sc_dedup as dd
 from vllm_torchtpu.kernels.mla.sparse import native_sc_gather as G
 
-pytestmark = pytest.mark.tpu_test
-
 TOKENS, TOPK, CHUNK = 512, 2048, 256
 PAGES, PAGE = 2048, 256
 
@@ -55,6 +53,7 @@ def _rows(rng, pool):
     return rows.astype(np.int32), kv.astype(np.int32)
 
 
+@pytest.mark.tpu_test
 @pytest.mark.parametrize("pool", [1500, 3000, 9000])
 def test_plan_and_gather_match_skip_dead(pool):
     _require_tpu()
@@ -140,3 +139,4 @@ def test_dedup_supported_bounds():
     assert not dd.dedup_supported(4096, TOPK, 512, dd.DEDUP_CAP, rows)
     assert not dd.dedup_supported(4096, TOPK, CHUNK, dd.DEDUP_CAP, 1 << 28)
     assert not dd.dedup_supported(4096 + 16, TOPK, CHUNK, dd.DEDUP_CAP, rows)
+    assert not dd.dedup_supported(4096, 2 * TOPK, CHUNK, dd.DEDUP_CAP, rows)

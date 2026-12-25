@@ -73,14 +73,16 @@ POS_BITS = 12
 KEY_BITS = 14
 STAMP_PERIOD = (1 << (31 - POS_BITS - KEY_BITS)) - 1
 # The gather's per-subcore VMEM grows with the chunk (its groups' union
-# pieces and sizes); the Spmem budget above holds at 256-token chunks.
+# pieces and sizes), the plan's with topk (two groups' row lists); the
+# memory budgets above hold at 256-token chunks of a 2048-slot top-k.
 MAX_CHUNK_TOKENS = 256
+MAX_TOPK = 2048
 OVERFLOW = -1
 RING = 4
 # Fill pipeline: slots of 16 union rows per subcore; a stream's rows reach
 # Spmem FILL_LAG streams after its HBM reads.
 FILL_SLOTS = 4
-FILL_LAG = FILL_SLOTS
+FILL_LAG = FILL_SLOTS  # a whole number of rounds of FILL_SLOTS ticks
 
 
 def dedup_supported(
@@ -91,6 +93,7 @@ def dedup_supported(
     return (
         num_tokens % chunk_tokens == 0
         and chunk_tokens <= MAX_CHUNK_TOKENS
+        and topk <= MAX_TOPK
         and num_rows <= 1 << (SET_BITS + KEY_BITS)
         # each core serves an even number of groups (two Spmem buffers)
         and chunk_tokens % (GROUP_TOKENS * NUM_CORES * 2) == 0
@@ -505,12 +508,20 @@ def _gather_kernel(
             for cp in fill_reads(j, t, slot):
                 cp.start()
 
-    fill_ticks = fill_streams + FILL_LAG
+    # Ticks run in rounds of FILL_SLOTS (a traced loop: slots stay Python
+    # ints, and the program stays small, which shortens each call's start).
+    fill_rounds = pl.cdiv(fill_streams + FILL_LAG, FILL_SLOTS)
+
+    def fill_ticks(j, sb, n, first_round, last_round):
+        def one_round(r, carry):
+            for slot in range(FILL_SLOTS):
+                fill_tick(j, sb, n, r * FILL_SLOTS + slot, slot)
+            return carry
+
+        lax.fori_loop(first_round, last_round, one_round, 0)
 
     def fill_now(j, sb):
-        n = my_streams(j)
-        for t in range(fill_ticks):
-            fill_tick(j, sb, n, t, t % FILL_SLOTS)
+        fill_ticks(j, sb, my_streams(j), 0, fill_rounds)
 
     def expand(j, ib, src_nope, src_rope, in_sem, row_base):
         """Copy each of this subcore's atoms' live streams out of `src` (its
@@ -593,9 +604,8 @@ def _gather_kernel(
         for a in range(RING - 1):
             act_reads(a, a, masks[a], True)
 
-        # One fori step = `unroll` atoms, whole ring rounds: ring slots are
-        # Python ints.
-        unroll = 2 * RING
+        # One fori step = one ring round: ring slots are Python ints.
+        unroll = RING
         steps = atoms // unroll
 
         def step(s, carry):
@@ -632,15 +642,14 @@ def _gather_kernel(
         n = jnp.where(
             j + 1 < my_groups, my_streams(jnp.minimum(j + 1, my_groups - 1)), 0
         )
-        for t in range(FILL_LAG):
-            fill_tick(j + 1, nb, n, t, t % FILL_SLOTS)
+        lag_rounds = FILL_LAG // FILL_SLOTS
+        fill_ticks(j + 1, nb, n, 0, lag_rounds)
         overflow = size_of(j) == OVERFLOW
         pl.when(overflow)(lambda: expand(j, ib, nope_hbm, rope_hbm, hbm_sem, 0))
         pl.when(jnp.logical_not(overflow))(
             lambda: expand(j, ib, spm_nope, spm_rope, spm_read_sem, ib * cap)
         )
-        for t in range(FILL_LAG, fill_ticks):
-            fill_tick(j + 1, nb, n, t, t % FILL_SLOTS)
+        fill_ticks(j + 1, nb, n, lag_rounds, fill_rounds)
 
     start_idx(0, 0)
     for cp in uni_cps:
