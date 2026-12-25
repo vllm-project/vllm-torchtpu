@@ -81,9 +81,10 @@ def _qnorm_rope_jax(
     cos_sin: jax.Array,
     *,
     eps: float,
+    head_dim: int,
 ) -> jax.Array:
     """Per-head RMSNorm (no weight) fused with RoPE on the query heads."""
-    return rope_kernel.qnorm_rope(x, cos_sin, eps=eps)
+    return rope_kernel.qnorm_rope(x, cos_sin, eps=eps, head_dim=head_dim)
 
 
 def _rope_jax(
@@ -477,19 +478,32 @@ class VllmDeepseekV4MLAAttention(
             return op
 
         eps = float(self.mla_attn.eps)
-        op_name = f"pallas::deepseek_v4_qnorm_rope_e{_name_float(eps)}"
+        head_dim = int(self.mla_attn.head_dim)
+        n_local_heads = int(self.mla_attn.n_local_heads)
+        op_name = (
+            f"pallas::deepseek_v4_qnorm_rope_e{_name_float(eps)}"
+            f"_h{n_local_heads}_d{head_dim}"
+        )
         op = _pallas_op_cache.get(op_name)
         if op is None:
             op = pallas.jax_op(
                 op_name,
-                functools.partial(_qnorm_rope_jax, eps=eps),
+                functools.partial(_qnorm_rope_jax, eps=eps, head_dim=head_dim),
                 mesh=get_pallas_op_mesh(),
                 input_partition_specs=(
-                    P(None, "model", None),  # q
+                    P(None, "model"),  # q is 2D: [tokens, n_local_heads * head_dim]
                     P(),  # cos_sin
                 ),
             )
-            op.register_fake(_fake_rope)
+
+            def _fake_qnorm_rope(q, _cos_sin):
+                return torch.empty(
+                    (q.shape[0], n_local_heads, head_dim),
+                    dtype=q.dtype,
+                    device=q.device,
+                )
+
+            op.register_fake(_fake_qnorm_rope)
             _pallas_op_cache[op_name] = op
         object.__setattr__(self, "_qnorm_rope_op_instance", op)
         return op
@@ -540,9 +554,7 @@ class VllmDeepseekV4MLAAttention(
         self, qr: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor:
         """Query heads with q-RMSNorm and RoPE: [num_tokens, heads, head_dim]."""
-        q = self.wq_b(qr).view(
-            qr.shape[0], self.mla_attn.n_local_heads, self.mla_attn.head_dim
-        )
+        q = self.wq_b(qr)
         return self.qnorm_rope(q, positions)
 
     def attention_impl(

@@ -400,7 +400,7 @@ def test_mla_attention_rope_wrappers_gather_positions():
         lambda o, cs, w, s: o_calls.append(cs) or o[:, 0, :4],
     )
 
-    attn.qnorm_rope(torch.zeros(num_tokens, 8, 128, dtype=torch.bfloat16), positions)
+    attn.qnorm_rope(torch.zeros(num_tokens, 8 * 128, dtype=torch.bfloat16), positions)
     attn.kv_rope(torch.zeros(num_tokens, 128, dtype=torch.bfloat16), positions)
     attn._o_proj(torch.zeros(num_tokens, 8, 128, dtype=torch.bfloat16), positions)
     assert torch.equal(q_calls[0], expected)
@@ -441,7 +441,7 @@ def test_mla_attention_rope_and_o_proj_op_builders_and_fakes(monkeypatch):
     kv_op = attn.kv_rope_op
     o_op = attn.o_proj_op
 
-    assert q_op.kwargs["input_partition_specs"] == (P(None, "model", None), P())
+    assert q_op.kwargs["input_partition_specs"] == (P(None, "model"), P())
     assert kv_op.kwargs["input_partition_specs"] == (P(), P())
     assert o_op.kwargs["input_partition_specs"] == (
         P(None, "model", None),
@@ -450,13 +450,14 @@ def test_mla_attention_rope_and_o_proj_op_builders_and_fakes(monkeypatch):
         P(),
     )
 
+    q_2d = torch.empty(4, 8 * 128, dtype=torch.bfloat16)
     q = torch.empty(4, 8, 128, dtype=torch.bfloat16)
     kv = torch.empty(4, 128, dtype=torch.bfloat16)
     cos_sin = torch.empty(4, 64, dtype=torch.float32)
     wo_a = torch.empty(1024, 32, dtype=torch.float8_e4m3fn)
     wo_a_scale = torch.empty(32, dtype=torch.float32)
 
-    q_out = q_op.fake(q, cos_sin)
+    q_out = q_op.fake(q_2d, cos_sin)
     assert q_out.shape == q.shape and q_out.dtype == q.dtype
     kv_out = kv_op.fake(kv, cos_sin)
     assert kv_out.shape == kv.shape and kv_out.dtype == kv.dtype

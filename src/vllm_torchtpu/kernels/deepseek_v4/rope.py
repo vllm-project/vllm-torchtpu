@@ -21,12 +21,29 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.layers.core.quantization import dtype_max
+from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import largest_divisor
 
-# Native lane count; the roped channels are the tail of the last lane block.
+logger = init_logger(__name__)
+
+# Native lane/sublane counts; the roped channels are the tail of the last lane block.
 LANE = 128
+SUBLANE = 8
 
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
+
+
+def _select_tile_n(num_tokens: int, *, cap: int, align_sublane: bool) -> int:
+    """Pick token tile size dividing ``num_tokens`` (at most ``cap``).
+
+    For 2D inputs, dim 0 is the sublane-tiled axis so multi-tile slicing
+    requires ``tile_n`` to be a multiple of ``SUBLANE`` (8). Callers fall back
+    to the 3D path when ``num_tokens > cap`` is not divisible by 8.
+    """
+    if align_sublane and num_tokens > cap:
+        assert num_tokens % SUBLANE == 0
+        return largest_divisor(num_tokens // SUBLANE, cap=cap // SUBLANE) * SUBLANE
+    return largest_divisor(num_tokens, cap=cap)
 
 
 def _lane_gather(operand: jax.Array, indices: jax.Array) -> jax.Array:
@@ -235,18 +252,18 @@ def _qnorm_rope_body(
     cos_sin_ref: jax.Ref,
     out_ref: jax.Ref,
     *,
+    head_dim: int,
     rotary_dim: int,
     eps: float,
     inverse: bool,
     out_dtype: jnp.dtype,
 ) -> None:
-    """Process one ``(tile_n, num_heads, head_dim)`` chunk.
-
-    Per-head RMSNorm (no weight) over the whole ``head_dim``, then the same
-    rotation ``_rope_body`` applies.
-    """
+    """Process one token block: per-head RMSNorm (no weight) over head_dim then RoPE."""
+    x = x_ref[...]
+    if x.ndim == 2:
+        x = x.reshape(x.shape[0], -1, head_dim)
     out_ref[...] = _qnorm_rope_values(
-        x_ref[...], cos_sin_ref[...], rotary_dim=rotary_dim, eps=eps, inverse=inverse
+        x, cos_sin_ref[...], rotary_dim=rotary_dim, eps=eps, inverse=inverse
     ).astype(out_dtype)
 
 
@@ -296,20 +313,30 @@ def _qnorm_rope_kernel(
     # HBM inputs
     x_hbm_ref: jax.Ref,
     cos_sin_hbm_ref: jax.Ref,
-    # HBM output, aliased onto x_hbm_ref
+    # HBM output
     out_hbm_ref: jax.Ref,
     *,
     num_tiles: int,
     tile_n: int,
-    x_block_shape: tuple[int, ...],
+    in_block_shape: tuple[int, ...],
+    out_block_shape: tuple[int, ...],
+    head_dim: int,
     rotary_dim: int,
     eps: float,
     inverse: bool,
     in_dtype: jnp.dtype,
     cos_sin_dtype: jnp.dtype,
 ) -> None:
-    x_spec = pl.BlockSpec(
-        block_shape=x_block_shape,
+    in_index_map = (
+        (lambda i: (i, 0, 0)) if len(in_block_shape) == 3 else (lambda i: (i, 0))
+    )
+    in_spec = pl.BlockSpec(
+        block_shape=in_block_shape,
+        memory_space=pltpu.VMEM,
+        index_map=in_index_map,
+    )
+    out_spec = pl.BlockSpec(
+        block_shape=out_block_shape,
         memory_space=pltpu.VMEM,
         index_map=lambda i: (i, 0, 0),
     )
@@ -323,19 +350,20 @@ def _qnorm_rope_kernel(
     pipeline = pltpu.emit_pipeline(
         functools.partial(
             _qnorm_rope_body,
+            head_dim=head_dim,
             rotary_dim=rotary_dim,
             eps=eps,
             inverse=inverse,
             out_dtype=in_dtype,
         ),
         grid=(num_tiles,),
-        in_specs=[x_spec, cos_sin_spec],
-        out_specs=[x_spec],
+        in_specs=[in_spec, cos_sin_spec],
+        out_specs=[out_spec],
     )
     allocations = (
-        pltpu.BufferedRef.input(x_spec, in_dtype, buffer_count=2),
+        pltpu.BufferedRef.input(in_spec, in_dtype, buffer_count=2),
         cos_sin_alloc,
-        pltpu.BufferedRef.output(x_spec, in_dtype, buffer_count=2),
+        pltpu.BufferedRef.output(out_spec, in_dtype, buffer_count=2),
     )
 
     @pl.with_scoped(allocations=allocations)
@@ -470,37 +498,85 @@ def rope(
     )
 
 
+# Cannot use donate_argnames=("x",) here because 2D [T, H * D] inputs have a
+# different rank than the 3D [T, H, D] output (JAX warns and ignores
+# shape-mismatched donation).
 @functools.partial(
     jax.jit,
-    static_argnames=("eps", "inverse", "name"),
-    donate_argnames=("x",),
+    static_argnames=("eps", "inverse", "name", "head_dim"),
 )
 def qnorm_rope(
-    x: jax.Array,  # [num_tokens, num_heads, head_dim] | [num_tokens, head_dim]
+    x: jax.Array,  # [T, H, D] or [T, H * D]
     cos_sin: jax.Array,  # [num_tokens, rotary_dim] float32
     *,
     eps: float = 1e-6,
     inverse: bool = False,
     name: str = "qnorm_rope",
+    head_dim: int | None = None,
 ) -> jax.Array:
-    """Per-head RMSNorm (no weight) fused with DeepSeek-V4 RoPE."""
-    assert x.ndim == 3
+    """Per-head RMSNorm (no weight) fused with DeepSeek-V4 RoPE.
+
+    Accepts either 3D ``[T, H, D]`` or 2D ``[T, H * D]`` (with ``head_dim=D``),
+    always returning 3D ``[T, H, D]``.
+    """
+    assert x.ndim in (2, 3)
     assert cos_sin.ndim == 2 and cos_sin.shape[0] == x.shape[0]
 
     num_tokens = x.shape[0]
-    head_dim = x.shape[-1]
-    rows_per_token = x.shape[1]
     rotary_dim = cos_sin.shape[1]
-    assert head_dim % LANE == 0
-    assert rotary_dim % 2 == 0 and rotary_dim <= LANE
-    tile_n = largest_divisor(num_tokens, cap=64)
 
-    x_block_shape = (tile_n, rows_per_token, head_dim)
+    if x.ndim == 2:
+        if head_dim is None:
+            raise ValueError("head_dim is required for 2D qnorm_rope input")
+        if x.shape[1] % head_dim != 0:
+            raise ValueError(
+                f"channels {x.shape[1]} must be divisible by head_dim {head_dim}"
+            )
+        # Fall back to the 3D path when num_tokens > 64 is not divisible by
+        # SUBLANE (8), so custom serving buckets never fail.
+        if num_tokens > 64 and num_tokens % SUBLANE != 0:
+            logger.warning_once(
+                "qnorm_rope: 2D input has num_tokens=%d > 64 not divisible by "
+                "SUBLANE=%d; falling back to 3D reshape path.",
+                num_tokens,
+                SUBLANE,
+            )
+            x = x.reshape(num_tokens, x.shape[1] // head_dim, head_dim)
+
+    tile_n = _select_tile_n(num_tokens, cap=64, align_sublane=(x.ndim == 2))
+
+    if x.ndim == 3:
+        if head_dim is not None and head_dim != x.shape[-1]:
+            raise ValueError(
+                f"head_dim={head_dim} does not match 3D x.shape[-1]={x.shape[-1]}"
+            )
+        resolved_head_dim = int(x.shape[-1])
+        rows_per_token = x.shape[1]
+        in_block_shape: tuple[int, ...] = (tile_n, rows_per_token, resolved_head_dim)
+        out_block_shape: tuple[int, ...] = in_block_shape
+        out_shape = jax.ShapeDtypeStruct(x.shape, x.dtype)
+        input_output_aliases = {0: 0}
+    else:
+        assert head_dim is not None
+        resolved_head_dim = head_dim
+        rows_per_token = x.shape[1] // resolved_head_dim
+        in_block_shape = (tile_n, x.shape[1])
+        out_block_shape = (tile_n, rows_per_token, resolved_head_dim)
+        out_shape = jax.ShapeDtypeStruct(
+            (num_tokens, rows_per_token, resolved_head_dim), x.dtype
+        )
+        input_output_aliases = {}
+
+    assert resolved_head_dim % LANE == 0
+    assert rotary_dim % 2 == 0 and rotary_dim <= LANE
+
     kernel = functools.partial(
         _qnorm_rope_kernel,
         num_tiles=num_tokens // tile_n,
         tile_n=tile_n,
-        x_block_shape=x_block_shape,
+        in_block_shape=in_block_shape,
+        out_block_shape=out_block_shape,
+        head_dim=resolved_head_dim,
         rotary_dim=rotary_dim,
         eps=eps,
         inverse=inverse,
@@ -518,9 +594,9 @@ def qnorm_rope(
 
     return pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
+        out_shape=out_shape,
         grid_spec=grid_spec,
-        input_output_aliases={0: 0},  # x -> out
+        input_output_aliases=input_output_aliases,
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=DEFAULT_VMEM_LIMIT_BYTES,
             disable_bounds_checks=True,

@@ -226,6 +226,62 @@ class QNormRopeTest(parameterized.TestCase):
         )
         np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2)
 
+    @parameterized.product(
+        num_tokens=(4, 8, 64, 120, 256),
+        num_heads=(64, 128),
+        head_dim=(256, HEAD_DIM),
+    )
+    def test_matches_reference_2d(self, num_tokens, num_heads, head_dim):
+        """2D [tokens, heads * head_dim] matches 3D qnorm_rope (<=1 ULP on ties)."""
+        shape_3d = (num_tokens, num_heads, head_dim)
+        rng = np.random.default_rng(2)
+        x_3d = jnp.asarray(rng.normal(size=shape_3d), dtype=jnp.bfloat16)
+        x_2d = x_3d.reshape(num_tokens, num_heads * head_dim)
+        positions = rng.integers(0, 4096, size=(num_tokens,)).astype(np.int32)
+        cos_sin = jnp.asarray(make_cos_sin_cache(4096, ROTARY_DIM, 2)[positions])
+
+        out_3d = qnorm_rope(x_3d, cos_sin, eps=1e-6, inverse=False)
+        out_2d = qnorm_rope(x_2d, cos_sin, eps=1e-6, inverse=False, head_dim=head_dim)
+        assert out_2d.shape == shape_3d
+        if (num_tokens, num_heads, head_dim) == (120, 128, 512):
+            # Mosaic's 2D in-VMEM reshape lowering can shift fp32 reduction
+            # rounding by 1 bf16 ULP on exact midpoint ties (3D(60) and 3D(40)
+            # are bit-exact).
+            u_3d = np.asarray(out_3d).view(np.uint16).astype(np.int32)
+            u_2d = np.asarray(out_2d).view(np.uint16).astype(np.int32)
+            assert int(np.max(np.abs(u_2d - u_3d))) <= 1
+        else:
+            assert_bits_equal(out_2d, out_3d)
+
+    def test_2d_rejects_missing_or_indivisible_head_dim(self):
+        """2D qnorm_rope raises ValueError on invalid head_dim arguments."""
+        cos_sin = jnp.zeros((8, ROTARY_DIM), dtype=jnp.float32)
+        with pytest.raises(ValueError, match="head_dim is required"):
+            qnorm_rope(jnp.zeros((8, 512), dtype=jnp.bfloat16), cos_sin)
+        with pytest.raises(ValueError, match="must be divisible by head_dim"):
+            qnorm_rope(jnp.zeros((8, 384), dtype=jnp.bfloat16), cos_sin, head_dim=256)
+        with pytest.raises(ValueError, match="does not match 3D"):
+            qnorm_rope(
+                jnp.zeros((8, 2, 256), dtype=jnp.bfloat16), cos_sin, head_dim=512
+            )
+
+    def test_2d_fallback_and_inverse(self):
+        """2D qnorm_rope handles non-8-divisible T>64 fallback and inverse=True."""
+        for num_tokens, inverse in ((65, False), (64, True)):
+            shape_3d = (num_tokens, 64, HEAD_DIM)
+            rng = np.random.default_rng(4)
+            x_3d = jnp.asarray(rng.normal(size=shape_3d), dtype=jnp.bfloat16)
+            x_2d = x_3d.reshape(num_tokens, 64 * HEAD_DIM)
+            positions = rng.integers(0, 4096, size=(num_tokens,)).astype(np.int32)
+            cos_sin = jnp.asarray(make_cos_sin_cache(4096, ROTARY_DIM, 4)[positions])
+
+            out_3d = qnorm_rope(x_3d, cos_sin, eps=1e-6, inverse=inverse)
+            out_2d = qnorm_rope(
+                x_2d, cos_sin, eps=1e-6, inverse=inverse, head_dim=HEAD_DIM
+            )
+            assert out_2d.shape == shape_3d
+            assert_bits_equal(out_2d, out_3d)
+
 
 if __name__ == "__main__":
     jax.config.update("jax_default_matmul_precision", "highest")
