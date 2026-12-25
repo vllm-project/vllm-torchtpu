@@ -18,9 +18,8 @@ pinned to its chip's NUMA node after warmup) and vocabulary-parallel sampling
 (`tpu_vocab_parallel_sampling: "all"`, `runner/distributed_sampling.py`) and
 decode-only token buckets (`tpu_decode_only_buckets`,
 `runner/decode_only_buckets.py`: the 16- and 32-token programs run pure-decode
-steps only, so the Mamba-2 mixers call their decode kernel without a
-`lax.cond`, copying only the live rows' cache slots; a mixed step that small
-runs the 64-token program) with
+steps only, so the Mamba-2 mixers run their decode kernel without the
+prefill branch; a mixed step that small runs the 64-token program) with
 `setdefault`, so a value passed in `--additional-config` still wins.
 
 ## How it runs

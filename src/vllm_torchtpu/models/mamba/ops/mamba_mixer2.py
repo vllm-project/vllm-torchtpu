@@ -106,7 +106,8 @@ def _decode_state_resident(
     decode kernels take 223 -> 147 us per step with 32 live rows, 138 -> 111
     with 16, 94 -> 88 with 8, 88 -> 91 with 4 and 84 -> 93 with 1 (below ~8
     live rows the copies of the slots no live row wrote cost more than the
-    ring kernel; those steps were host-bound there).
+    ring kernel; those steps were host-bound there). Decode-only programs
+    choose by ``_decode_only_runs_resident`` as well.
     """
     if projected_states.shape[0] > max_reqs:
         return False
@@ -126,6 +127,21 @@ def _decode_state_resident(
         ),
         pltpu.get_tpu_info().vmem_capacity_bytes,
     )
+
+
+def _decode_only_runs_resident(num_rows: int, num_slots: int) -> bool:
+    """Whether a decode-only program (``decode_only_bucket``) runs the resident
+    kernel, whose caches XLA copies into VMEM and back whole, rather than the
+    ring kernel, which copies only the live rows' slots.
+
+    Measured on NemotronH (TP8, 33 slots, full-depth microbenchmark, decode
+    step per device): with 32 rows the resident kernel (inside a cond, so its
+    caches are prefetched beside other work) takes the c32 step 2960 -> 2926 us
+    against the ring kernel; with 16 rows the ring kernel takes c16 2221 -> 2122
+    and c1 1177 -> 1036 us against the conditional program, and the resident
+    kernel gains only part of that.
+    """
+    return 2 * num_rows > num_slots
 
 
 def mamba2_recurrent_state_shape(
@@ -575,10 +591,11 @@ def run_jax_mamba_mixer_local(
         ).reshape(recurrent_state.shape)
         return new_conv_state, updated_recurrent_state, Y_final
 
+    # In a pure-decode step request k owns token row k (k < k_cap). The
+    # kernel takes whole 8-row blocks; padded rows are past n, so idle.
+    rows = -(-k_cap // 8) * 8
+
     def _kernel_decode_step() -> tuple[jax.Array, jax.Array, jax.Array]:
-        # In a pure-decode step request k owns token row k (k < k_cap). The
-        # kernel takes whole 8-row blocks; padded rows are past n, so idle.
-        rows = -(-k_cap // 8) * 8
         valid_slot = meta.valid_state_slot[:k_cap]
         row_meta = jnp.concatenate(
             [
@@ -608,19 +625,7 @@ def run_jax_mamba_mixer_local(
             dt_offset=tped_intermediate_size + tped_conv_size,
             n_groups=n_groups,
             silu=has_silu_activation,
-            # Without the lax.cond XLA keeps the caches in HBM, so the resident
-            # kernel would stage both whole caches through VMEM on every call;
-            # the ring kernel copies only the live rows' slots.
-            state_resident=not decode_only
-            and _decode_state_resident(
-                projected_states=j_projected_states,
-                num_rows=rows,
-                max_reqs=max_reqs,
-                conv_state=conv_state,
-                recurrent_state=recurrent_state,
-                n_groups=n_groups,
-                interpret=interpret,
-            ),
+            state_resident=state_resident,
             interpret=interpret,
         )
         y = jnp.pad(
@@ -638,11 +643,38 @@ def run_jax_mamba_mixer_local(
         n_groups=n_groups,
         interpret=interpret,
     )
+    state_resident = (
+        use_decode_kernel
+        and not prefill_only
+        and _decode_state_resident(
+            projected_states=j_projected_states,
+            num_rows=rows,
+            max_reqs=max_reqs,
+            conv_state=conv_state,
+            recurrent_state=recurrent_state,
+            n_groups=n_groups,
+            interpret=interpret,
+        )
+        and (not decode_only or _decode_only_runs_resident(rows, num_slots))
+    )
     # Without the lax.cond, the batch-only metadata is shared by every layer
     # of the step instead of rebuilt inside each layer's branch, and XLA may
     # overlap copies with it.
     if prefill_only:
         new_conv_state, updated_recurrent_state, Y_final = _xla_step(_prefill_ssm)
+    elif decode_only and use_decode_kernel and state_resident:
+        # XLA prefetches the caches into VMEM for a kernel inside a cond, as in
+        # the programs that keep the prefill branch; outside one it leaves them
+        # in HBM, and the resident kernel would stage both whole per call.
+        new_conv_state, updated_recurrent_state, Y_final = jax.lax.cond(
+            meta.num_valid_seqs > 0,
+            _kernel_decode_step,
+            lambda: (
+                conv_state,
+                recurrent_state,
+                jnp.zeros((num_tokens, num_heads * head_dim), j_projected_states.dtype),
+            ),
+        )
     elif decode_only and use_decode_kernel:
         new_conv_state, updated_recurrent_state, Y_final = _kernel_decode_step()
     elif decode_only:

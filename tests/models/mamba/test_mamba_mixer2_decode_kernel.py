@@ -89,24 +89,31 @@ def _run(args, n_groups, token_buckets=(), decode_only_bucket=None):
     return [np.asarray(out, np.float32) for out in fn(*args)]
 
 
-def _num_conds(jaxpr) -> int:
-    """`cond`s in a jaxpr and its sub-jaxprs, not counting kernel bodies."""
-    count = 0
+def _sub_jaxprs(eqn):
+    for param in eqn.params.values():
+        for sub in param if isinstance(param, tuple) else (param,):
+            sub = getattr(sub, "jaxpr", sub)
+            if hasattr(sub, "eqns"):
+                yield sub
+
+
+def _eqns(jaxpr):
+    """Every equation of a jaxpr and its sub-jaxprs, not looking into kernels."""
     for eqn in jaxpr.eqns:
-        count += eqn.primitive.name == "cond"
-        if eqn.primitive.name == "pallas_call":
-            continue
-        for param in eqn.params.values():
-            for sub in param if isinstance(param, tuple) else (param,):
-                sub = getattr(sub, "jaxpr", sub)
-                if hasattr(sub, "eqns"):
-                    count += _num_conds(sub)
-    return count
+        yield eqn
+        if eqn.primitive.name != "pallas_call":
+            for sub in _sub_jaxprs(eqn):
+                yield from _eqns(sub)
 
 
-def _has_conditional(args, n_groups, decode_only_bucket):
+def _conds(args, n_groups, decode_only_bucket):
     fn = _jit(n_groups, decode_only_bucket=decode_only_bucket)
-    return _num_conds(jax.make_jaxpr(fn)(*args).jaxpr) > 0
+    jaxpr = jax.make_jaxpr(fn)(*args).jaxpr
+    return [e for e in _eqns(jaxpr) if e.primitive.name == "cond"]
+
+
+def _runs_a_kernel(jaxpr) -> bool:
+    return any(e.primitive.name == "pallas_call" for e in _eqns(jaxpr))
 
 
 @pytest.mark.parametrize("state_resident", [False, True])
@@ -137,41 +144,59 @@ def test_pure_decode_kernel_matches_xla_path(
     assert not np.any(y[n:])
 
 
-@pytest.mark.parametrize("use_kernel", [True, False])
-@pytest.mark.parametrize(("num_tokens", "n"), [(32, 21), (16, 5)])
+@pytest.mark.parametrize(
+    ("kernel", "num_tokens", "n"),
+    [
+        ("ring", 32, 21),
+        ("ring", 16, 5),
+        ("resident", 32, 21),
+        ("xla", 32, 21),
+        ("xla", 16, 5),
+    ],
+)
 def test_decode_only_program_matches_the_conditional_one(
-    monkeypatch, num_tokens, n, use_kernel
+    monkeypatch, kernel, num_tokens, n
 ):
     # The runner keeps programs of at most decode_only_bucket tokens for
-    # pure-decode steps; they run the decode path with no lax.cond.
+    # pure-decode steps; they run the decode path without the prefill branch.
     n_groups = 1
     args = _decode_batch(num_tokens, n, n_groups, with_bias=True, seed=n)
-    if use_kernel:
-        # Decode-only programs run the ring kernel (their caches stay in HBM);
-        # the reference runs it too, so the two match bit for bit. (On TPU the
-        # resident kernel matches the ring kernel bit for bit as well.)
-        monkeypatch.setattr(mamba_mixer2, "_decode_state_resident", lambda **_: False)
-    else:
+    if kernel == "xla":
         monkeypatch.setattr(mamba_mixer2, "_use_decode_kernel", lambda **_: False)
+    else:
+        # Both programs run the same kernel, so they match bit for bit (on TPU
+        # the resident kernel also matches the ring kernel bit for bit).
+        resident = kernel == "resident"
+        monkeypatch.setattr(
+            mamba_mixer2, "_decode_state_resident", lambda **_: resident
+        )
     ref = _run(args, n_groups)
     out = _run(args, n_groups, decode_only_bucket=32)
 
     for got, want in zip(out, ref, strict=True):
-        if use_kernel:  # the same kernel call on the same operands
-            np.testing.assert_array_equal(got, want)
-        else:  # XLA:CPU may contract the state update's f32 multiply-adds
+        if kernel == "xla":  # XLA:CPU may contract the f32 multiply-adds
             np.testing.assert_allclose(got, want, rtol=1e-6, atol=1e-6)
-    assert _has_conditional(args, n_groups, decode_only_bucket=None)
-    assert not _has_conditional(args, n_groups, decode_only_bucket=32)
+        else:  # the same kernel call on the same operands
+            np.testing.assert_array_equal(got, want)
+    assert len(_conds(args, n_groups, decode_only_bucket=None)) == 1
+    decode_only_conds = _conds(args, n_groups, decode_only_bucket=32)
+    if kernel == "resident":
+        # The kernel sits in a cond whose other branch passes the caches through.
+        (cond,) = decode_only_conds
+        branches = [b.jaxpr for b in cond.params["branches"]]
+        assert sorted(_runs_a_kernel(b) for b in branches) == [False, True]
+    else:
+        assert not decode_only_conds
     # A program past the decode-only bucket keeps the conditional.
-    assert _has_conditional(args, n_groups, decode_only_bucket=num_tokens // 2)
+    assert len(_conds(args, n_groups, decode_only_bucket=num_tokens // 2)) == 1
 
 
 @pytest.mark.parametrize(
-    ("decode_only_bucket", "resident"), [(None, True), (32, False)]
+    ("num_tokens", "decode_only_bucket", "resident"),
+    [(32, None, True), (32, 32, True), (16, None, True), (16, 32, False)],
 )
-def test_decode_only_programs_run_the_ring_kernel(
-    monkeypatch, decode_only_bucket, resident
+def test_decode_only_programs_of_at_most_half_the_slots_run_the_ring_kernel(
+    monkeypatch, num_tokens, decode_only_bucket, resident
 ):
     seen = []
     real = mamba_mixer2.mamba2_decode_step
@@ -182,7 +207,7 @@ def test_decode_only_programs_run_the_ring_kernel(
 
     monkeypatch.setattr(mamba_mixer2, "mamba2_decode_step", spy)
     _run(
-        _decode_batch(32, 21, 1, with_bias=True, seed=21),
+        _decode_batch(num_tokens, 5, 1, with_bias=True, seed=5),
         1,
         decode_only_bucket=decode_only_bucket,
     )

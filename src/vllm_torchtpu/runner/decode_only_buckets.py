@@ -17,8 +17,9 @@ With ``additional_config["tpu_decode_only_buckets"]`` on, the runner pads every
 step that schedules more than one token for some request past the decode
 bucket: the smallest token bucket that holds one token per request. Every
 program at or below it then runs pure-decode steps only, so a model may compile
-them without its prefill path (the Mamba-2 mixer drops its per-layer
-``lax.cond``). A small mixed step pays the next larger bucket instead.
+them without its prefill path (the Mamba-2 mixer drops the prefill branch of
+its per-layer ``lax.cond``). A small mixed step pays the next larger bucket
+instead.
 """
 
 from __future__ import annotations
