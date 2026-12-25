@@ -282,7 +282,7 @@ def _tpu_async_scheduling_incompatibility(vllm_config: VllmConfig) -> str | None
     """
     spec = vllm_config.speculative_config
     if spec is not None and not spec.use_eagle():
-        return f"{spec.method}-based speculative decoding"
+        return f"{spec.method or spec.custom_method}-based speculative decoding"
     # Imported here: the structured_decoding package imports vllm.config,
     # which needs the platform this module defines.
     from vllm_torchtpu.structured_decoding import gaad

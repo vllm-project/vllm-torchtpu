@@ -30,7 +30,9 @@ GaaD is on when ``--additional-config`` has a ``gaad`` entry, for example
 The model drafter fills at most ``draft_tokens`` of them (all of them when
 unset) and the grammar may force tokens into the rest, so a wide row costs the
 drafter nothing. The runner computes target logits only for ``MODEL`` slots and
-the bonus slot.
+the bonus slot. Without a drafter, ``--speculative-config '{"method":
+"gaad", "num_speculative_tokens": K}'`` activates GaaD on its own and fills
+every row.
 """
 
 from __future__ import annotations
@@ -38,6 +40,14 @@ from __future__ import annotations
 import functools
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
+
+from vllm.config import SpeculativeConfig
+from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+    SpeculatorConfig,
+)
+from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+    register_speculative_method as _register_speculative_method,
+)
 
 from vllm_torchtpu.logger import init_logger
 
@@ -49,6 +59,50 @@ logger = init_logger(__name__)
 DRAFT_FLAG_EMPTY = 0
 DRAFT_FLAG_MODEL = 1
 DRAFT_FLAG_GRAMMAR = 2
+
+GAAD_METHOD = "gaad"
+GAAD_SPECULATOR_CONFIG = "vllm_torchtpu.structured_decoding.gaad.GaadSpeculatorConfig"
+# Placeholder speculator class named by GaadSpeculatorConfig.
+GAAD_PROPOSER = "vllm_torchtpu.structured_decoding.gaad.GrammarOnlyProposer"
+
+
+class GaadSpeculatorConfig(SpeculatorConfig):
+    """Speculator config for standalone Grammar-as-a-Drafter."""
+
+    speculator_class = GAAD_PROPOSER
+
+
+class GrammarOnlyProposer:
+    """Placeholder speculator class named by ``GaadSpeculatorConfig``.
+
+    vLLM's GPU V2 speculator registry requires ``speculator_class``; the TPU
+    runner checks ``is_standalone`` and sets ``self.drafter = None`` because the
+    scheduler plans every draft from the grammar.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+
+    def propose(self, *args: Any, **kwargs: Any) -> list[list[int]]:
+        del args, kwargs
+        return []
+
+
+def register_speculative_method() -> None:
+    """Registers ``method='gaad'`` with vLLM's speculator config registry."""
+    _register_speculative_method(GAAD_METHOD, GAAD_SPECULATOR_CONFIG)
+
+
+def is_standalone(speculative_config: SpeculativeConfig | None) -> bool:
+    """Whether the speculative config selects GaaD without a drafter."""
+    if speculative_config is None:
+        return False
+    if speculative_config.method == GAAD_METHOD:
+        return True
+    return (
+        isinstance(speculative_config, SpeculativeConfig)
+        and speculative_config.custom_method == GAAD_METHOD
+    )
 
 
 def _options(vllm_config: VllmConfig) -> Any:
@@ -81,6 +135,11 @@ def check_config(vllm_config: VllmConfig) -> None:
     speculative_config = vllm_config.speculative_config
     options = _options(vllm_config)
     if options is None:
+        if is_standalone(speculative_config):
+            raise ValueError(
+                f"Speculative method {GAAD_METHOD!r} needs a gaad entry in "
+                "additional_config, e.g. --additional-config '{\"gaad\": {}}'."
+            )
         return
     if not isinstance(options, dict):
         raise ValueError(f'additional_config["gaad"] must be a dict, got {options!r}.')
@@ -92,7 +151,8 @@ def check_config(vllm_config: VllmConfig) -> None:
         )
     if speculative_config is None:
         raise ValueError(
-            'additional_config["gaad"] needs a speculative config with a drafter.'
+            'additional_config["gaad"] needs a speculative config: a drafter, '
+            f'or {{"method": "{GAAD_METHOD}", "num_speculative_tokens": K}}.'
         )
     k = speculative_config.num_speculative_tokens
     draft_tokens = options.get("draft_tokens", k)

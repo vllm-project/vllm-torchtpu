@@ -2,7 +2,7 @@
 
 Speculative decoding accelerates token generation (reducing median TPOT and end-to-end latency) by proposing `K` draft tokens per step and verifying them in parallel in a single target-model forward pass.
 
-`vllm-torchtpu` supports six speculative decoding methods on Cloud TPU (`tests/entrypoints/llm/test_speculative_decoding.py`):
+`vllm-torchtpu` supports seven speculative decoding methods on Cloud TPU (`tests/entrypoints/llm/test_speculative_decoding.py`):
 
 | Method | `--speculative-config` `"method"` | Requires Draft Checkpoint? | Best For |
 | :--- | :--- | :--- | :--- |
@@ -12,6 +12,7 @@ Speculative decoding accelerates token generation (reducing median TPOT and end-
 | **DSpark** | `"dspark"` | Yes (`deepseek-ai/dspark_*`, `Inferact/Kimi-K3-DSpark`), or built into the checkpoint (`DeepSeek-V4`) | Semi-autoregressive parallel block drafting (DFlash-style non-causal block forward conditioned on target auxiliary hidden states, followed by a sequential Markov head) (`Qwen3`, `DeepSeek-V4`, `Kimi-K3`); optional adaptive verification. |
 | **N-Gram** | `"ngram"` | No | Prompts with repetitive structure, code edits, citations, or RAG extraction. |
 | **Suffix Decoding** | `"suffix"` | No | Speculating from a suffix tree built over prompt and prior responses. |
+| **Grammar-as-a-Drafter (GaaD)** | `"gaad"` | No | Standalone deterministic drafting from structured-output grammars (`xgrammar`) without a model or lookup drafter; requires `--additional-config '{"gaad": {}}'`. |
 
 ---
 
@@ -243,9 +244,11 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
 
 ## 5. Grammar-as-a-Drafter (GaaD)
 
-Grammar-as-a-Drafter (GaaD) combines speculative decoding with structured outputs (JSON schemas, regex, or EBNF grammars via `xgrammar`). When a request's grammar uniquely forces the next token sequence, the scheduler plans those grammar-forced tokens directly into the request's speculative draft row alongside model-drafted tokens.
+Grammar-as-a-Drafter (GaaD) accelerates structured outputs (JSON schemas, regex, or EBNF grammars via `xgrammar`) by letting the grammar act as a drafter. When a request's grammar uniquely forces the next token sequence, the scheduler plans those grammar-forced tokens directly into the request's speculative draft row—either paired with another drafter (`"mtp"`, `"eagle3"`, `"dflash"`, `"dspark"`, `"ngram"`) or standalone with `"method": "gaad"`.
 
-Enable GaaD by passing a `"gaad"` entry in `--additional-config` together with `--speculative-config`. For example:
+### Combined with a Drafter
+
+Enable GaaD alongside a drafter by passing a `"gaad"` entry in `--additional-config` together with `--speculative-config`. For example:
 
 ```bash
 vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
@@ -262,6 +265,20 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
   }'
 ```
 
-- **`"gaad"`**: Enables GaaD. Must be a JSON object (empty `{}` is valid) and requires `--speculative-config`.
-- **`"draft_tokens"`** (optional integer in `[1, num_speculative_tokens]`, defaults to `num_speculative_tokens`): Maximum number of slots in each draft row filled by the model drafter. Any remaining slots up to `num_speculative_tokens` can still be filled by grammar-forced tokens, letting a wider row amortize longer forced spans without extra draft-model work.
+### Standalone (`"method": "gaad"`)
+
+When no neural or lookup drafter is configured, set `"method": "gaad"` in `--speculative-config` together with `--additional-config '{"gaad": {}}'` so the scheduler fills up to `num_speculative_tokens` slots from the grammar alone. For example:
+
+```bash
+vllm serve Qwen/Qwen3-8B \
+  --tensor-parallel-size 2 \
+  --speculative-config '{
+    "method": "gaad",
+    "num_speculative_tokens": 7
+  }' \
+  --additional-config '{"gaad": {}}'
+```
+
+- **`"gaad"`**: Enables GaaD. Must be a JSON object (empty `{}` is valid) and requires `--speculative-config`. Standalone `"method": "gaad"` also requires `--additional-config '{"gaad": {}}'`; omitting it raises a validation error.
+- **`"draft_tokens"`** (optional integer in `[1, num_speculative_tokens]`, defaults to `num_speculative_tokens`): Maximum number of slots in each draft row filled by the model drafter. Any remaining slots up to `num_speculative_tokens` can still be filled by grammar-forced tokens, letting a wider row amortize longer forced spans without extra draft-model work. Standalone `"method": "gaad"` has no model drafter, so the grammar can fill up to `num_speculative_tokens` slots.
 - **Async scheduling**: Because GaaD plans each draft row on the host from the committed grammar state after the previous step, `vllm-torchtpu` automatically disables unrequested async scheduling when GaaD is enabled. Passing `--async-scheduling` explicitly with GaaD raises an error (`NotImplementedError`); pass `--no-async-scheduling` or omit `--async-scheduling`.

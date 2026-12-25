@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import copy
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
+import torch
 
 from vllm_torchtpu.structured_decoding import gaad
 from vllm_torchtpu.structured_decoding.gaad import (
@@ -257,7 +260,20 @@ def _vllm_config(speculative_config=None, async_scheduling=True, gaad=None):
     )
 
 
+_STANDALONE = SimpleNamespace(
+    method=gaad.GAAD_METHOD, model=None, num_speculative_tokens=7
+)
 _DRAFTER = SimpleNamespace(method="mtp", model=None, num_speculative_tokens=7)
+
+
+def test_check_config_needs_gaad_for_standalone():
+    with pytest.raises(ValueError, match="gaad entry"):
+        gaad.check_config(_vllm_config(_STANDALONE))
+
+
+def test_check_config_accepts_standalone_gaad():
+    config = _vllm_config(_STANDALONE, async_scheduling=False, gaad={})
+    gaad.check_config(config)
 
 
 def test_check_config_needs_a_speculative_config():
@@ -290,6 +306,116 @@ def test_check_config_leaves_other_configs_alone():
     config = _vllm_config(SimpleNamespace(method="ngram", model=None))
     gaad.check_config(config)
     assert config.scheduler_config.async_scheduling is True
+
+
+def test_register_speculative_method_accepts_standalone_gaad():
+    from vllm.config import SpeculativeConfig
+
+    gaad.register_speculative_method()
+    target_mc = MagicMock()
+    target_mc.max_model_len = 2048
+    target_mc.hf_overrides = None
+    target_pc = SimpleNamespace(decode_context_parallel_size=1)
+    spec_cfg = SpeculativeConfig(
+        method="gaad",
+        num_speculative_tokens=4,
+        target_model_config=target_mc,
+        target_parallel_config=target_pc,
+    )
+    assert spec_cfg.custom_method == "gaad"
+    assert spec_cfg.method is None
+    assert spec_cfg.draft_model_config is target_mc
+    assert not spec_cfg.use_eagle()
+    assert gaad.is_standalone(spec_cfg)
+    gaad.check_config(_vllm_config(spec_cfg, async_scheduling=False, gaad={}))
+
+
+def _manager_for(req_ids, enabled):
+    from vllm_torchtpu.runner.speculative_decoding_manager import (
+        SpeculativeDecodingManager,
+    )
+
+    manager = SpeculativeDecodingManager.__new__(SpeculativeDecodingManager)
+    manager.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        input_batch=SimpleNamespace(req_ids=req_ids),
+        vllm_config=_vllm_config(_DRAFTER, gaad={} if enabled else None),
+        _registered_h2d_sources=set(),
+        _unfenced_h2d_sources=[],
+    )
+    return manager
+
+
+def test_draft_flags_are_laid_out_like_the_drafts():
+    manager = _manager_for(["x", "a", "b", "c"], enabled=True)
+    flat = manager._flat_draft_flags(
+        np.array([3, 0, 2], dtype=np.int32), {"a": [G, G, M], "c": [G]}, start_index=1
+    )
+    # a: its flags; b: no drafts; c: G then MODEL by default.
+    assert flat.tolist() == [G, G, M, G, M]
+    flags = manager._build_draft_flags_tensor(flat, 8)
+    assert flags.tolist() == [G, G, M, G, M, 0, 0, 0]
+    assert len(manager.runner._unfenced_h2d_sources) == 1
+    assert manager.runner._unfenced_h2d_sources[0][0].tolist() == [
+        G,
+        G,
+        M,
+        G,
+        M,
+        0,
+        0,
+        0,
+    ]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_get_spec_decode_metadata_skips_draft_flags_when_gaad_disabled(
+    monkeypatch, enabled
+):
+    manager = _manager_for(["a", "b"], enabled)
+    manager._meta_cache_key = None
+    manager._meta_cache = None
+    manager._meta_cache_np = None
+    manager.runner.input_ids_cpu = torch.arange(16, dtype=torch.int32)
+    manager.runner.arange_np = np.arange(16, dtype=np.int32)
+    manager.runner.num_tokens_paddings = [8, 16]
+
+    calls = {"flat": 0, "build": 0}
+    orig_flat = manager._flat_draft_flags
+    orig_build = manager._build_draft_flags_tensor
+
+    def spy_flat(*args, **kwargs):
+        calls["flat"] += 1
+        return orig_flat(*args, **kwargs)
+
+    def spy_build(*args, **kwargs):
+        calls["build"] += 1
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "_flat_draft_flags", spy_flat)
+    monkeypatch.setattr(manager, "_build_draft_flags_tensor", spy_build)
+
+    num_drafts = np.array([2, 1], dtype=np.int32)
+    cu_tokens = np.array([3, 5], dtype=np.int32)
+    flags_map = {"a": [G, M], "b": [M]}
+
+    miss_meta = manager.get_spec_decode_metadata(
+        num_drafts, cu_tokens, padded_num_reqs=2, scheduled_spec_decode_flags=flags_map
+    )
+    hit_meta = manager.get_spec_decode_metadata(
+        num_drafts, cu_tokens, padded_num_reqs=2, scheduled_spec_decode_flags=flags_map
+    )
+
+    if enabled:
+        assert calls == {"flat": 2, "build": 2}
+        assert miss_meta.draft_flags is not None
+        assert hit_meta.draft_flags is not None
+        assert miss_meta.draft_flags.tolist()[:3] == [G, M, M]
+        assert hit_meta.draft_flags.tolist()[:3] == [G, M, M]
+    else:
+        assert calls == {"flat": 0, "build": 0}
+        assert miss_meta.draft_flags is None
+        assert hit_meta.draft_flags is None
 
 
 def test_the_drafter_fills_only_its_share_of_the_row():

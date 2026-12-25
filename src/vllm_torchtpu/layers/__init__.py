@@ -22,6 +22,9 @@ from vllm_torchtpu.layers.adapter import gate_linear as gate_linear
 from vllm_torchtpu.layers.adapter import linear as linear
 from vllm_torchtpu.models import register_model_directories
 from vllm_torchtpu.models.vllm import register_models
+from vllm_torchtpu.structured_decoding.gaad import (
+    register_speculative_method as register_gaad_speculative_method,
+)
 from vllm_torchtpu.tokenizers import register_tokenizers
 
 
@@ -30,3 +33,4 @@ def register_layers() -> None:
     register_models()
     register_model_directories()
     register_tokenizers()
+    register_gaad_speculative_method()

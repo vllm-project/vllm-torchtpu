@@ -200,6 +200,22 @@ def test_trim_leaves_the_scheduler_copy_untouched():
     assert len(so.scheduled_spec_decode_tokens["b"]) == K
 
 
+def test_trim_preserves_and_trims_scheduled_spec_decode_flags():
+    so = _decode_step({"a": K, "b": K})
+    assert (
+        getattr(
+            trim_scheduled_drafts(so, {"a": 2}),
+            "scheduled_spec_decode_flags",
+            None,
+        )
+        is None
+    )
+    so.scheduled_spec_decode_flags = {"a": [1, 2, 1, 2], "b": [2, 1, 1, 1]}
+    trimmed = trim_scheduled_drafts(so, {"a": 2, "b": 0})
+    assert trimmed.scheduled_spec_decode_flags == {"a": [1, 2]}
+    assert so.scheduled_spec_decode_flags == {"a": [1, 2, 1, 2], "b": [2, 1, 1, 1]}
+
+
 def test_manager_trims_the_least_confident_drafts():
     manager = _manager()
     _record(manager, {"a": 0.9, "b": 0.1})

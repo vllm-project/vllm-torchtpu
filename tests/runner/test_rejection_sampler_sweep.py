@@ -30,6 +30,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+from vllm_torchtpu.structured_decoding import gaad
 
 FLAG = "TPU_PARALLEL_PRECOMPILE"
 K = 3
@@ -92,9 +93,13 @@ def _logits(dummy_logits, bonus_logits_indices, target_logits_indices):
     return bonus_logits_indices, dummy_logits
 
 
-def _runner():
+def _runner(gaad_options=None):
     runner = SimpleNamespace(
         _is_async_drafter=True,
+        _mtp_prefill_only=False,
+        vllm_config=SimpleNamespace(
+            additional_config={} if gaad_options is None else {"gaad": gaad_options}
+        ),
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         rejection_sampler=_Sampler(),
         num_tokens_paddings=[32, 64, 128, 256, 384, 512, 768],
@@ -341,6 +346,8 @@ def test_rotated_sweep_holds_no_collective(
     vocab_size = 2 * CANDIDATE_BLOCK if optional_paths else 16
     runner = SimpleNamespace(
         _is_async_drafter=True,
+        _mtp_prefill_only=False,
+        vllm_config=SimpleNamespace(additional_config={}),
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         rejection_sampler=rs.RejectionSampler(spec_config, torch.device("cpu")),
         num_tokens_paddings=[8, 16],
@@ -425,6 +432,59 @@ def _exchange(x: torch.Tensor) -> torch.Tensor:
 @_exchange.register_fake
 def _(x):
     return torch.empty_like(x)
+
+
+class _FlagsRecorder(_Sampler):
+    """Records (do_sampling, top_tokens, draft_token_ids.shape[0], draft_flags)."""
+
+    def __init__(self):
+        super().__init__()
+        self.flag_records: list[tuple[bool, bool, int, torch.Tensor | None]] = []
+
+    def __call__(self, *, draft_token_ids, num_draft_tokens, **kwargs):
+        self.flag_records.append(
+            (
+                bool(kwargs.get("do_sampling", False)),
+                kwargs.get("target_argmax") is not None,
+                draft_token_ids.shape[0],
+                kwargs.get("draft_flags"),
+            )
+        )
+        return super().__call__(
+            draft_token_ids=draft_token_ids, num_draft_tokens=num_draft_tokens, **kwargs
+        )
+
+
+@pytest.mark.parametrize("gaad_enabled", [False, True])
+def test_gaad_warmup_passes_int32_draft_flags_to_every_verify_path(
+    monkeypatch, gaad_enabled
+):
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.delenv(FLAG, raising=False)
+    runner, _ = _runner(gaad_options={} if gaad_enabled else None)
+    runner.rejection_sampler = sampler = _FlagsRecorder()
+    runner.spec_bonus_and_target_tokens = lambda tokens, b, t: (b, t)
+    runner._precompile_top_token_verify = functools.partial(
+        TPUModelRunner._precompile_top_token_verify, runner
+    )
+
+    TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+    TPUModelRunner._precompile_top_token_verify_sweep(runner)  # type: ignore[arg-type]
+
+    greedy = [r for r in sampler.flag_records if not r[0] and not r[1]]
+    non_greedy = [r for r in sampler.flag_records if r[0]]
+    top_tokens = [r for r in sampler.flag_records if r[1]]
+    assert len(greedy) == len(PAIRS)
+    assert len(non_greedy) == len(PAIRS) * len(random_sampler_variants(0))
+    assert len(top_tokens) == len(PAIRS)
+    for _, _, num_tokens, flags in sampler.flag_records:
+        if not gaad_enabled:
+            assert flags is None
+        else:
+            assert flags is not None
+            assert flags.dtype == torch.int32
+            assert flags.shape == (num_tokens,)
+            assert torch.equal(flags, torch.full_like(flags, gaad.DRAFT_FLAG_MODEL))
 
 
 def test_check_flags_a_traced_collective(tmp_path):
