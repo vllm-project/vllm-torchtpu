@@ -151,7 +151,7 @@ mkdir -p "${TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT}" "${VLLM_CACHE_ROOT}"
 
 TEST_PROMPT="The capital of France is"
 
-python3 examples/offline_inference.py --model "${MODEL}" \
+python3 tools/offline_inference.py --model "${MODEL}" \
   --max-model-len 256 --max-num-batched-tokens 256 --max-tokens 8 \
   --prompt "${TEST_PROMPT}" 2>&1 | tee "${CACHE_DIR}/cold_run.log" || {
   status=$?
@@ -227,7 +227,7 @@ echo "=== 🏃 [Test 3] Warm Start Cache Hit Verification"
 echo "================================================================="
 clean_tpu_processes
 
-python3 examples/offline_inference.py --model "${MODEL}" \
+python3 tools/offline_inference.py --model "${MODEL}" \
   --max-model-len 256 --max-num-batched-tokens 256 --max-tokens 8 \
   --prompt "${TEST_PROMPT}" 2>&1 | tee "${CACHE_DIR}/warm_run.log" || {
   status=$?
@@ -375,7 +375,7 @@ STORE_ARGS=(--model "${MODEL}" --max-model-len 256 --max-num-batched-tokens 256
 
 clean_tpu_processes
 VLLM_CACHE_ROOT="${STORE_ROOT}" VLLM_DISABLE_COMPILE_CACHE=0 \
-  python3 examples/offline_inference.py "${STORE_ARGS[@]}" 2>&1 \
+  python3 tools/offline_inference.py "${STORE_ARGS[@]}" 2>&1 \
   | tee "${CACHE_DIR}/store_seed.log" || {
   status=$?
   fail "[Test 6 FAILED] Store seed run exited with status ${status}!"
@@ -388,7 +388,7 @@ clean_tpu_processes
 # program: vLLM's directory misses, the store's key does not.
 VLLM_CACHE_ROOT="${STORE_ROOT}" VLLM_DISABLE_COMPILE_CACHE=0 \
   VLLM_LOG_BATCHSIZE_INTERVAL=60 \
-  python3 examples/offline_inference.py "${STORE_ARGS[@]}" 2>&1 \
+  python3 tools/offline_inference.py "${STORE_ARGS[@]}" 2>&1 \
   | tee "${CACHE_DIR}/store_replay.log" || {
   status=$?
   fail "[Test 6 FAILED] Store replay run exited with status ${status}!"
@@ -434,7 +434,7 @@ clean_tpu_processes
 VLLM_DISABLE_COMPILE_CACHE=0 \
 VLLM_CACHE_ROOT="${HELPER_CACHE_DIR}/vllm" \
 TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="${HELPER_CACHE_DIR}/tier3" \
-python3 examples/offline_inference.py --model "${MODEL}" \
+python3 tools/offline_inference.py --model "${MODEL}" \
   --max-model-len 256 --max-num-batched-tokens 256 --max-tokens 8 \
   --kv-cache-memory-bytes 10000000000 \
   --additional-config '{"helper_compile_cache": true}' \
@@ -450,7 +450,7 @@ clean_tpu_processes
 VLLM_DISABLE_COMPILE_CACHE=0 \
 VLLM_CACHE_ROOT="${HELPER_CACHE_DIR}/vllm" \
 TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="${HELPER_CACHE_DIR}/tier3" \
-python3 examples/offline_inference.py --model "${MODEL}" \
+python3 tools/offline_inference.py --model "${MODEL}" \
   --max-model-len 256 --max-num-batched-tokens 256 --max-tokens 8 \
   --kv-cache-memory-bytes 10000000000 \
   --additional-config '{"helper_compile_cache": true}' \

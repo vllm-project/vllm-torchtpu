@@ -107,7 +107,7 @@ steps:
         # Add --tensor_parallel_size=N for TP/EP runs, and set SHAPE to
         # tpu7x-standard-4t/2x2x1 when it needs more than one chip.
         .buildkite/kubernetes/run.sh bash -c '
-          python3 examples/offline_inference.py \
+          python3 tools/offline_inference.py \
             --model Qwen/Qwen3-0.6B \
             --max-model-len 256 \
             --max-num-batched-tokens 256 \
