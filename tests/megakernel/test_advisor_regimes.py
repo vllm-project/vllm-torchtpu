@@ -1079,19 +1079,91 @@ def test_glm52_regime_sweep_and_disagg_indexer_wire_bytes() -> None:
     assert KERNEL_NAME_DENYLIST.search(table_text) is None
 
 
-@pytest.mark.parametrize("preset_slug", sorted(models.MODEL_PRESETS))
-def test_disagg_handoff_wire_payload_aligns_with_kv_and_dsa_terms(
-    preset_slug: str,
-) -> None:
-    """Verify P/D handoff wire payload matches geometry-derived KV, DSA, and state."""
-    p, isl = advisor.resolve_model_profile(preset_slug), constants.DEFAULT_PREFILL_ISL
-    kv_elem = constants.DTYPE_BYTES[constants.canonical_kv_dtype(p.kv_dtype)]
+def _hf_int_val(mapping: Mapping[str, object], key: str) -> int:
+    """Return strict integer value for `key` from an HF JSON config mapping."""
+    val = mapping[key]
+    assert type(val) is int
+    return val
+
+
+def _sparse_disagg_kv_wire_from_hf(slug: str, seq_len: int) -> float:
+    """Compute closed-form HF geometry KV+index wire bytes for sparse presets."""
+    raw = load_hf_snapshot_config(slug)
+    tc = specs.as_mapping(raw.get("text_config", raw))
+    assert tc is not None
+    fp8_bytes = constants.DTYPE_BYTES["fp8"]
+    if slug == "qwen3.8-flash-next":
+        # QSA: 12 full_attention layers * (2*2*256*1B KV + 1*128*4B FP32 idx / 4)
+        #    = 13,824 B/tok (56.623104 MB at ISL=4096, 113.246208 MB at ISL=8192).
+        layer_types = specs.as_sequence(tc["layer_types"])
+        assert layer_types is not None
+        attn_l = sum(1 for t in layer_types if t == "full_attention")
+        kv_b = (
+            2
+            * _hf_int_val(tc, "num_key_value_heads")
+            * _hf_int_val(tc, "head_dim")
+            * fp8_bytes
+        )
+        idx_b = (
+            _hf_int_val(tc, "indexer_kv_heads")
+            * _hf_int_val(tc, "indexer_head_dim")
+            * constants.FP32_BYTES
+        ) / _hf_int_val(tc, "indexer_compress_ratio")
+        return float(attn_l * seq_len * (kv_b + idx_b))
+    if slug == "deepseek-v4.1-flash":
+        # CSA+SWA: 40 SWA BF16 layers (min(seq_len, 128)*512*2B) + ring (3*2*512*4B)
+        #        + 4 MQA KV owners (3 at ratio=2, 1 at ratio=1, 512+4B)
+        #        + 8 index owners (3 at ratio=2, 5 at ratio=1, 128+4B)
+        #        = 5,255,168 + 2,148*seq_len (14.053376 MB @ 4096, 22.851584 MB @ 8192).
+        n_l = _hf_int_val(tc, "num_hidden_layers")
+        hd, idim = _hf_int_val(tc, "head_dim"), _hf_int_val(tc, "index_head_dim")
+        win = _hf_int_val(tc, "sliding_window")
+        ratios = specs.int_tuple(tc["compress_ratios"], "compress_ratios")
+        kv_srcs = specs.int_tuple(tc["kv_source_layer_ids"], "kv_source_layer_ids")
+        idx_srcs = specs.int_tuple(
+            tc["index_source_layer_ids"], "index_source_layer_ids"
+        )
+        swa_b = n_l * min(seq_len, win) * (hd * constants.BF16_BYTES)
+        ring_b = sum(
+            ratios[s] * hd * constants.FP32_BYTES for s in kv_srcs if ratios[s] > 1
+        )
+        kv_b = sum(
+            (seq_len / ratios[s]) * (hd * fp8_bytes + constants.WORD_ALIGN_BYTES)
+            for s in kv_srcs
+        )
+        idx_b = sum(
+            (seq_len / ratios[s]) * (idim * fp8_bytes + constants.WORD_ALIGN_BYTES)
+            for s in idx_srcs
+        )
+        return float(swa_b + ring_b + kv_b + idx_b)
+    assert slug == "minimax-m3.1-flash"
+    # MSA: 60 layers * (2*4*128*1B KV + 1*128*1B FP8 idx) = 69,120 B/tok
+    #    = 283.115520 MB at ISL=4096, 566.231040 MB at ISL=8192.
+    n_l = _hf_int_val(tc, "num_hidden_layers")
+    sa = specs.as_mapping(tc["sparse_attention_config"])
+    assert sa is not None
+    kv_b = (
+        2
+        * _hf_int_val(tc, "num_key_value_heads")
+        * _hf_int_val(tc, "head_dim")
+        * fp8_bytes
+    )
+    idx_b = _hf_int_val(sa, "sparse_index_dim") * fp8_bytes
+    return float(n_l * seq_len * (kv_b + idx_b))
+
+
+def _expected_disagg_kv_wire(p: models.ModelProfile, seq_len: int) -> float:
+    """Compute closed-form HF geometry KV, DSA, and sparse wire bytes for `seq_len`."""
+    if p.sparse_attn is not None:
+        return _sparse_disagg_kv_wire_from_hf(p.name, seq_len)
+    kv_dt = constants.canonical_kv_dtype(p.kv_dtype)
+    kv_elem, n_l = constants.DTYPE_BYTES[kv_dt], p.num_attention_layers
     kv_geom = (
         (p.kv_lora_rank + p.qk_rope_head_dim)
         if p.kv_lora_rank > 0
         else 2.0 * p.num_kv_heads * p.head_dim
     )
-    exp_kv = p.num_attention_layers * isl * kv_geom * kv_elem * p.kv_compress_factor
+    exp_kv = n_l * seq_len * kv_geom * kv_elem * p.kv_compress_factor
     if p.num_indexer_layers > 0 and p.index_topk > 0:
         raw_i = p.index_head_dim + math.ceil(
             p.index_head_dim / constants.INDEXER_SCALE_BLOCK_SIZE
@@ -1099,7 +1171,25 @@ def test_disagg_handoff_wire_payload_aligns_with_kv_and_dsa_terms(
         al_i = (
             (raw_i + constants.WORD_ALIGN_BYTES - 1) // constants.WORD_ALIGN_BYTES
         ) * constants.WORD_ALIGN_BYTES
-        exp_kv += p.num_indexer_layers * isl * al_i
+        exp_kv += p.num_indexer_layers * seq_len * al_i
+    return exp_kv
+
+
+@pytest.mark.parametrize("preset_slug", sorted(models.MODEL_PRESETS))
+def test_disagg_handoff_wire_payload_aligns_with_kv_and_dsa_terms(
+    preset_slug: str,
+) -> None:
+    """Verify P/D handoff wire payload matches geometry-derived KV, DSA, and state."""
+    p, isl = advisor.resolve_model_profile(preset_slug), constants.DEFAULT_PREFILL_ISL
+    exp_kv, exp_kv_2x = (
+        _expected_disagg_kv_wire(p, isl),
+        _expected_disagg_kv_wire(p, 2 * isl),
+    )
+    sparse_expected_mb = {
+        "qwen3.8-flash-next": (56.623104, 113.246208),
+        "deepseek-v4.1-flash": (14.053376, 22.851584),
+        "minimax-m3.1-flash": (283.115520, 566.231040),
+    }
     zd = p.linear_value_heads * p.linear_value_dim
     ql = 2 * p.linear_key_heads * p.linear_key_dim + zd
     exp_st = p.num_linear_layers * (
@@ -1122,8 +1212,12 @@ def test_disagg_handoff_wire_payload_aligns_with_kv_and_dsa_terms(
     sc = _build_disagg_handoff(p, resolve_chip_spec("tpu7x"), None, isl=2 * isl)
     assert sc.isl == 2 * isl
     assert (sc.kv_wire_mb, sc.state_wire_mb, sc.total_wire_mb) == pytest.approx(
-        (2.0 * exp_kv / mb, exp_st / mb, (2.0 * exp_kv + exp_st) / mb), abs=tol
+        (exp_kv_2x / mb, exp_st / mb, (exp_kv_2x + exp_st) / mb), abs=tol
     )
+    if preset_slug in sparse_expected_mb:
+        exp_4k_mb, exp_8k_mb = sparse_expected_mb[preset_slug]
+        assert h.kv_wire_mb == pytest.approx(exp_4k_mb, abs=0.01)
+        assert sc.kv_wire_mb == pytest.approx(exp_8k_mb, abs=0.01)
 
 
 def _assert_capped_crossover(
