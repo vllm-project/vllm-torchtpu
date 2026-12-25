@@ -46,10 +46,10 @@ def _make_layer(
     """A RowParallelLinear stand-in: ``__new__`` without ``__init__``, which
     would need an initialised distributed group."""
 
-    def apply(layer, inp, bias_):
+    def apply(layer, inp, bias=None):
         out = inp @ weight_block.T
-        if bias_ is not None:
-            out = out + bias_
+        if bias is not None:
+            out = out + bias
         return out
 
     layer = TpuRowParallelLinear.__new__(TpuRowParallelLinear)

@@ -25,9 +25,13 @@ Run on TPU (when available):
     pytest tests/layers/adapter/quantization/test_fp8.py -v --use-tpu
 """
 
+from types import SimpleNamespace
+
 import jax.numpy as jnp
 import pytest
 import torch
+from vllm.distributed import parallel_state
+from vllm.model_executor.layers.quantization import fp8 as vllm_fp8
 
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.adapter.quantization.fp8 import (
@@ -49,6 +53,36 @@ def test_fp8_config_rejects_store_dtype():
                 "store_dtype": "mxfp4",
             }
         )
+
+
+@pytest.mark.cpu_test
+def test_fp8_linear_create_weights_sets_null_kernel_and_restores_factory(monkeypatch):
+    """create_weights populates fp8_linear with a null input_quant_key and
+    restores vllm's init_fp8_linear_kernel afterward."""
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0)
+    )
+    orig_factory = vllm_fp8.init_fp8_linear_kernel
+    quant_config = VllmFp8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic",
+        weight_block_size=[128, 128],
+    )
+    method = VllmFp8LinearMethodTPU(quant_config)
+    assert vllm_fp8.init_fp8_linear_kernel is orig_factory
+
+    layer = torch.nn.Module()
+    method.create_weights(
+        layer,
+        input_size_per_partition=128,
+        output_partition_sizes=[128],
+        input_size=128,
+        output_size=128,
+        params_dtype=torch.bfloat16,
+    )
+
+    assert method.fp8_linear.input_quant_key() is None
+    assert vllm_fp8.init_fp8_linear_kernel is orig_factory
 
 
 @pytest.mark.parametrize(

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -783,7 +784,10 @@ def test_mla_fused_gate_requires_q_lora_rank():
 
 
 def test_mla_requires_declared_g_proj():
-    modules = SimpleNamespace(**vars(_gate_modules("none", 2)))
+    gate_modules = _gate_modules("none", 2)
+    modules = SimpleNamespace(
+        **{f.name: getattr(gate_modules, f.name) for f in fields(gate_modules)}
+    )
     del modules.g_proj
     with pytest.raises(AttributeError, match="g_proj"):
         _gate_wrapper(modules, 2)

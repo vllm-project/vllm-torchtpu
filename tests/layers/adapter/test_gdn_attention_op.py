@@ -101,7 +101,9 @@ def _qwen35_397b_gdn_attn(prefix: str, *, bias: bool = False, tp_size: int = 1):
         architecture="Qwen3_5MoeForCausalLM",
     )
     attn.cache_config = SimpleNamespace(
-        mamba_cache_dtype="bfloat16", mamba_ssm_cache_dtype="float32"
+        mamba_cache_dtype="bfloat16",
+        mamba_ssm_cache_dtype="float32",
+        use_replayssm=False,
     )
     return attn
 
