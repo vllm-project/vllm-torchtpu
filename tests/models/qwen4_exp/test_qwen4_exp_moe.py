@@ -36,6 +36,7 @@ from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
 from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
 from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
 
+from vllm_torchtpu import tpu_info
 from vllm_torchtpu.models.qwen4_exp.adapter import moe as moe_adapter
 from vllm_torchtpu.models.qwen4_exp.distributed.mesh import build_mesh
 from vllm_torchtpu.models.qwen4_exp.layers import moe as moe_layer
@@ -820,6 +821,10 @@ def _quantize_4d_fp8(
 )
 def test_build_moe_tpu_matches_reference(mode: str) -> None:
     """Validates build_moe on TPU against a float32 PyTorch reference."""
+    if mode == "fp8_per_channel" and not tpu_info.is_matmul_supported(
+        tpu_info.get_chip_version().value, "float8_e4m3fn", "float8_e4m3fn"
+    ):
+        pytest.skip("per-channel fp8 weights need a native float8_e4m3fn matmul")
     torch.default_generator.manual_seed(0)
     num_tokens, hidden, intermediate = 17, 256, 256
     num_experts, topk = 8, 2

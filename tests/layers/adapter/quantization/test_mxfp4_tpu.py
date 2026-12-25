@@ -17,6 +17,7 @@ import pytest
 import torch
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEFactory
 
+from tests.chip_test_utils import skip_without_native_fp4
 from vllm_torchtpu.layers.adapter.quantization.mxfp4 import VllmDeepseekV4Mxfp4MoEMethod
 
 pytestmark = pytest.mark.tpu_test
@@ -207,6 +208,7 @@ class TestMxfp4MoETPU:
 
     def test_mxfp4_moe_forward_tpu(self, device):
         """Test direct in-memory weight processing and forward execution."""
+        skip_without_native_fp4()
         layer, method = _build_layer_and_method(device)
         method.process_weights_after_loading(layer)
 

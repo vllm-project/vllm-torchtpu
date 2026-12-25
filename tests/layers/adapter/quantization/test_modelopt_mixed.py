@@ -31,6 +31,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import get_quantization_config
 
+from tests.chip_test_utils import skip_without_native_fp4
 from vllm_torchtpu.layers.adapter import linear_common
 from vllm_torchtpu.layers.adapter.quantization import (
     fp8,
@@ -737,6 +738,7 @@ class TestForwardPass:
     def test_nvfp4_family_fused_linear_forward_tpu(self):
         if jax.default_backend() != "tpu":
             pytest.fail(f"Expected JAX TPU backend, got {jax.default_backend()!r}")
+        skip_without_native_fp4()
         device = torch.device("tpu:0")
         group_size, k, n = 16, 256, 128
         prefix = f"{LAYER1}.mlp.shared_expert"

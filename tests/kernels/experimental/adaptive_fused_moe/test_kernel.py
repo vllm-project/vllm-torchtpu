@@ -40,6 +40,7 @@ from jax import lax
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
+from tests.chip_test_utils import skip_without_native_fp4
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     AXIS,
     WeightFormat,
@@ -721,6 +722,7 @@ def test_qwen38_nvfp4_tracks_dense_reference(qwen38_weights, tokens):
 @pytest.mark.parametrize("local_experts", [8, 64])
 def test_fp4_scale_pipeline_sparse_visits_and_multiple_tiles(local_experts):
     """Per-expert scales survive ring wrap, sparse IDs, empty ranks and reuse."""
+    skip_without_native_fp4()
     from vllm_torchtpu.kernels.fused_moe.v2 import fused_ep_moe_v2
 
     mesh = _mesh()

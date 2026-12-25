@@ -21,6 +21,7 @@ import torch
 import torch.nn.functional as F
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 
+from tests.chip_test_utils import skip_without_native_fp4
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a16 import (  # noqa: E501
     VllmCompressedTensorsW4A16MoEMethod,
 )
@@ -490,6 +491,7 @@ class TestW4MoECorrectness:
         """Verify execution of FP4 requantized MoE on TPU."""
         if device.type != "tpu":
             pytest.skip("Pallas W4A16 MoE kernel execution requires TPU device.")
+        skip_without_native_fp4()
 
         # Test parameters
         num_experts = 4

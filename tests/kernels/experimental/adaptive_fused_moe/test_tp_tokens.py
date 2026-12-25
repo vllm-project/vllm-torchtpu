@@ -25,6 +25,7 @@ import pytest
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
+from tests.chip_test_utils import skip_without_native_fp4
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     AXIS,
     WeightFormat,
@@ -203,6 +204,8 @@ def _assert_outputs_match(actual, reference, rows, groups):
 def test_single_host_replicas_match_original_layer(
     single_host_mesh, groups, rows, weight_format
 ):
+    if weight_format == WeightFormat.FP4:
+        skip_without_native_fp4()
     mesh = single_host_mesh
     rank, inputs = _make_inputs(mesh, groups, rows, weight_format)
     reference = _run_layer(mesh, rank, inputs, None, weight_format)

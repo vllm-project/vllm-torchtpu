@@ -17,6 +17,7 @@ import pytest
 import torch
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 
+from tests.chip_test_utils import skip_without_native_fp4
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_mxfp4 import (  # noqa: E501
     VllmCompressedTensorsW4ANMxfp4MoEMethod,
 )
@@ -230,6 +231,7 @@ def test_mxfp4_apply_masks_padded_token_routes():
 @pytest.mark.tpu_test
 def test_mxfp4_duplicate_active_rows_with_padding_are_identical():
     """The decode-shaped MoE call must not mix otherwise identical rows."""
+    skip_without_native_fp4()
     moe_config = MagicMock(w13_num_shards=2)
     moe_config.tp_size = 1
     moe_config.tp_rank = 0

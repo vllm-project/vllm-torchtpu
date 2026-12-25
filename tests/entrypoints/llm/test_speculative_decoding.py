@@ -39,6 +39,7 @@ from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.sampling_params import StructuredOutputsParams
 from vllm.v1.metrics.reader import Counter
 
+from tests.chip_test_utils import skip_without_native_fp4
 from vllm_torchtpu import tpu_info
 
 pytestmark = pytest.mark.tpu_test
@@ -2811,6 +2812,8 @@ def test_dsv4_dspark_correctness_greedy(
     mode, none of which the Qwen3 checkpoint reaches.
     """
     _require_chips_for_dp(1, DSV4_DSPARK_TP_SIZE)
+    # The DeepSeek-V4 routed experts run on fp4 weights.
+    skip_without_native_fp4()
     _test_correctness_helper(
         monkeypatch,
         sampling_config,
@@ -2830,6 +2833,8 @@ def test_dsv4_dspark_performance_greedy(
 ):
     """The DeepSeek-V4 draft proposes and gets drafts accepted."""
     _require_chips_for_dp(1, DSV4_DSPARK_TP_SIZE)
+    # The DeepSeek-V4 routed experts run on fp4 weights.
+    skip_without_native_fp4()
     _test_performance_helper(
         monkeypatch,
         sampling_config,

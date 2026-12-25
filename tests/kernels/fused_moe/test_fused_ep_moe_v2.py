@@ -42,6 +42,7 @@ from jax import lax
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
+from tests.chip_test_utils import skip_without_native_fp4
 from vllm_torchtpu.kernels.fused_moe.v2 import (
     AXIS,
     WeightFormat,
@@ -1644,6 +1645,7 @@ def test_any_mesh_axis_name_works():
 
 def test_fp4_block512_tracks_dense_reference_and_routing_plan():
     """FP4 block scales and FP8 transport, including a single-block W2."""
+    skip_without_native_fp4()
     mesh = _mesh()
     weights, scales, decoded = _make_fp4_weights(
         mesh, 42, hidden=1024, inter=512, e_total=32, rhs_qb=512
@@ -1696,6 +1698,7 @@ SECOND_MINOR_SHAPES = [
 def test_fp4_expert_second_minor_scale_reads_are_bit_exact(shape, w1_minor, w2_minor):
     """Reading either scale table expert-second-minor changes only its
     addressing."""
+    skip_without_native_fp4()
     mesh = _mesh()
     weights, scales, _ = _make_fp4_weights(
         mesh,
@@ -1735,6 +1738,7 @@ def test_fp4_expert_second_minor_scales_reach_the_kernel_uncopied(flag):
     """Scale tables staged {2,0,1} reach the kernel with no copy when the
     flags say so. Without them XLA copies both into the default layout, which
     shows the check can see a copy."""
+    skip_without_native_fp4()
     from jax._src.layout import Format, Layout
 
     shape = SECOND_MINOR_SHAPES[1]
@@ -1861,6 +1865,7 @@ def test_fp4_agrees_across_every_weight_schedule(at_prefetch_depth):
     The band against the dense reference is what stops that agreement from
     being vacuous: three identically broken schedules would still match.
     """
+    skip_without_native_fp4()
     mesh = _mesh()
     weights, scales, decoded = _make_fp4_weights(
         mesh,
@@ -1922,6 +1927,7 @@ CHUNKED = dict(hidden=3584, inter=1024, e_total=32, topk=4, tokens=256)
 def test_fp4_chunked_stream_agrees_with_the_prefetch_schedule(at_prefetch_depth):
     """Column-chunk refills compute what whole-slab prefetch computes, bit for
     bit: they move only where each DMA starts and is waited."""
+    skip_without_native_fp4()
     assert kernel.stream_chunk(2 * CHUNKED["inter"]) > 0
     assert CHUNKED["hidden"] // kernel.stream_chunk(CHUNKED["hidden"]) == 2
     mesh = _mesh()
@@ -1998,6 +2004,7 @@ def test_fp4_chunked_stream_holds_a_multi_tile_expert(
     Without room for a second scale slot, the scales start after the tile
     loop instead of at the visit's head; that schedule must match too.
     """
+    skip_without_native_fp4()
     assert (2 * CHUNKED_MIXED["inter"]) // kernel.stream_chunk(
         2 * CHUNKED_MIXED["inter"]
     ) == 2
@@ -2140,6 +2147,7 @@ def test_fp4_two_rung_ladder_matches_the_default_ladder(
     the outputs agree bit for bit; the dense reference keeps that agreement
     from being vacuous.
     """
+    skip_without_native_fp4()
     mesh = _mesh()
     weights, scales, decoded = _make_fp4_weights(
         mesh,
