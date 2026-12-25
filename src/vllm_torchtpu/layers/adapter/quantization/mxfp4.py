@@ -21,9 +21,11 @@ scaling.
 == Execution Flow ==
 
 1. MODEL LOADING:
-   - vLLM detects quantization="mxfp4" in model config
-   - get_tpu_quantization_config() returns VllmMxfp4Config
-   - VllmMxfp4Config is registered with vLLM's quantization registry
+   - vLLM detects quantization="mxfp4" in model config (gpt-oss checkpoints
+     resolve to "gpt_oss_mxfp4")
+   - get_tpu_quantization_config() returns VllmMxfp4Config (or its subclass
+     VllmGptOssMxfp4Config for "gpt_oss_mxfp4")
+   - Both are registered with vLLM's quantization registry
 
 2. LAYER CREATION:
    - For each RoutedExperts layer, vLLM calls quant_config.get_quant_method(layer)
@@ -69,6 +71,7 @@ from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fused_moe_gmm,
+    pad_gate_up,
     prebuild_fused_moe_kernel,
     quantize_native_fp4_kmajor,
     resolve_activation_name,
@@ -78,7 +81,11 @@ from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     pipelined_fused_moe_gmm,
 )
 from vllm_torchtpu.layers.adapter.quantization.configs import VllmQuantConfig
-from vllm_torchtpu.layers.core.quant_methods import MXFP4, get_tpu_quant_method
+from vllm_torchtpu.layers.core.quant_methods import (
+    GPT_OSS_MXFP4,
+    MXFP4,
+    get_tpu_quant_method,
+)
 from vllm_torchtpu.layers.core.quantization import (
     dequantize_mxfp4_packed,
     dequantize_tensor,
@@ -159,6 +166,19 @@ class VllmMxfp4Config(Mxfp4Config, VllmQuantConfig):
             )
 
         return None
+
+
+@register_quantization_config(get_tpu_quant_method(GPT_OSS_MXFP4))
+class VllmGptOssMxfp4Config(VllmMxfp4Config):
+    """MXFP4 config for checkpoints vLLM resolves to ``gpt_oss_mxfp4``.
+
+    ``RoutedExperts.weight_loader`` loads all experts of a MoE weight in one
+    call only when the quant config reports this name.
+    """
+
+    @classmethod
+    def get_name(cls) -> QuantizationMethods:
+        return GPT_OSS_MXFP4
 
 
 def _dequantize_mxfp4_packed_on_device(
@@ -264,6 +284,14 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
         w13_weight = w13_weight.transpose(1, 2).contiguous()
         w2_weight = w2_weight.transpose(1, 2).contiguous()
 
+        intermediate = w2_weight.shape[1]
+        # Pad the intermediate dim to a multiple of 128 lanes so the fused GMM
+        # kernel's sub-view of the up half lands on a tile boundary.
+        pad_intermediate = (-intermediate) % 128
+        if pad_intermediate:
+            w13_weight = pad_gate_up(w13_weight, intermediate, pad_intermediate)
+            w2_weight = torch.nn.functional.pad(w2_weight, (0, 0, 0, pad_intermediate))
+
         layer.w13_weight = torch.nn.Parameter(w13_weight, requires_grad=False)
         layer.w2_weight = torch.nn.Parameter(w2_weight, requires_grad=False)
 
@@ -278,6 +306,8 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
                 w3_bias = w13_bias[:, 1::2]
                 w13_bias = torch.cat([w1_bias, w3_bias], dim=1)
 
+            if pad_intermediate:
+                w13_bias = pad_gate_up(w13_bias, intermediate, pad_intermediate)
             layer.w13_bias = torch.nn.Parameter(
                 w13_bias.unsqueeze(1).to(torch.float32),
                 requires_grad=False,
@@ -558,16 +588,8 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
 
         w13_bias_padded = w2_bias_padded = None
         if w13_bias is not None:
-            b1, b3 = (
-                w13_bias[:, :orig_intermediate_size],
-                w13_bias[:, orig_intermediate_size:],
-            )
-            w13_bias_padded = torch.cat(
-                [
-                    torch.nn.functional.pad(b1, (0, pad_intermediate)),
-                    torch.nn.functional.pad(b3, (0, pad_intermediate)),
-                ],
-                dim=1,
+            w13_bias_padded = pad_gate_up(
+                w13_bias, orig_intermediate_size, pad_intermediate
             ).unsqueeze(1)
         if w2_bias is not None:
             w2_bias_padded = torch.nn.functional.pad(
