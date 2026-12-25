@@ -1126,6 +1126,7 @@ def test_post_profile_hbm_reserves_counts_each_draft_reserve_for_its_proposer(
             max_num_reqs=4,
             num_reqs_max_model_len=1,
             lora_slot_write_hbm_bytes=lambda: 0,
+            _raiden_staging_hbm_reserve_bytes=lambda: 0,
             pp_handoff_hbm_reserve_bytes=lambda: 0,
             megakernel_hbm_reserve_bytes=lambda: 0,
             pcp_streaming_hbm_reserve_bytes=lambda: pcp_streaming,
