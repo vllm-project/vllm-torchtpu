@@ -69,6 +69,10 @@ DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 
+# Run disaggregated decode async remote-KV admissions during engine-core waits.
+# Off by default; host-only, so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+ADMIT_OFF_KEY = "tpu_admit_off"
+
 # Opt-in event-gated Stage-3 send registration on pipeline KV producers
 # (distributed/kv_transfer/tpu_connector.py). Off by default. Host-side only,
 # so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.

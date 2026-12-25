@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 
 from vllm_torchtpu.additional_config_flags import (
+    ADMIT_OFF_KEY,
     ATTN_BATCHED_RPA_KEY,
     DENSE_SEQUENCE_PARALLEL_KEY,
     DENSE_SP_HIER_RS_KEY,
@@ -41,6 +42,7 @@ BOOL_KEYS = [
     MOE_REMOTE_SCATTER_KEY,
     ATTN_BATCHED_RPA_KEY,
     EMIT_PLACEMENT_KEY,
+    ADMIT_OFF_KEY,
     NEWREQ_BLKARR_KEY,
 ]
 
