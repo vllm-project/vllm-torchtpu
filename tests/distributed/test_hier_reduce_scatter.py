@@ -604,6 +604,26 @@ def test_splits_moe_combine_at_the_16_device_fp8_cutoff(monkeypatch):
     assert hrs.splits_moe_combine(_Group(ranks), 1024, 2, 6144, torch.bfloat16)
 
 
+def test_splits_moe_combine_under_dynamo_with_a_dynamic_row_count(monkeypatch):
+    ranks = tuple(range(16))
+    monkeypatch.setattr(
+        hrs,
+        "_ARMED",
+        hrs._Armed(op=_Op(), ranks=ranks, fp8_comm=True, fp8_row_scale=True),
+    )
+    group = _Group(ranks)
+
+    def parts_or_not(x):
+        if hrs.splits_moe_combine(group, x.shape[0] * 16, 2, 6144, torch.bfloat16):
+            return x + 1
+        return x - 1
+
+    x = torch.zeros(1024)
+    torch._dynamo.mark_dynamic(x, 0)
+    out = torch.compile(parts_or_not, backend="eager")(x)
+    assert torch.equal(out, torch.ones(1024))
+
+
 def test_splits_moe_combine_needs_the_armed_group(monkeypatch):
     monkeypatch.setattr(hrs, "_ARMED", None)
     assert not hrs.splits_moe_combine(_Group(), 16384, 2, 6144, torch.bfloat16)

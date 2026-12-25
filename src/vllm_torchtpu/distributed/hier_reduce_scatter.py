@@ -340,7 +340,7 @@ def splits_moe_combine(
     num_devices = len(armed.ranks)
     part_rows = rows // parts
 
-    def route(n: int) -> tuple[bool, bool] | None:
+    def route(n: int) -> tuple[str, str] | None:
         if _ineligible_shape_reason(
             num_devices,
             n,
@@ -350,11 +350,15 @@ def splits_moe_combine(
             fp8_row_scale=armed.fp8_row_scale,
         ):
             return None
+        # Branches, not the bare tests: under a symbolic row count those are
+        # SymBools, which sympy cannot compare (no Eq of two relations).
         fp8 = armed.fp8_comm and n * hidden * dtype.itemsize >= fp8_min_bytes(
             num_devices
         )
+        wire = "fp8" if fp8 else "bf16"
         stream = num_devices == 16 or uses_stream(n, hidden, dtype.itemsize)
-        return fp8, stream
+        kernel = "stream" if stream else "micro_batched"
+        return wire, kernel
 
     whole = route(rows)
     return whole is not None and rows % parts == 0 and route(part_rows) == whole
