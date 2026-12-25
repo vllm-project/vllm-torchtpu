@@ -446,7 +446,9 @@ def test_two_stage_extraction_exact_when_all_top_k_cluster_in_one_lane():
     assert {i + 1000 for i in contig_ids}.issubset(set(ids[1].tolist()))
 
 
-def _assert_exact_candidates_with_masked_logits(extract, dtype, device):
+def _assert_exact_candidates_with_masked_logits(
+    extract, dtype, device, *, stable: bool = False, return_sentinel: bool = False
+):
     """``extract`` returns each row's top candidates and their token ids when
     the shard holds ``-inf`` logits and needs block padding."""
     num_candidates = distributed_sampling_ops.CANDIDATES_PER_SHARD
@@ -461,13 +463,28 @@ def _assert_exact_candidates_with_masked_logits(extract, dtype, device):
     logits[3, 100:160] = torch.randn(60, generator=gen)
     logits = logits.to(dtype)
 
-    vals, ids = extract(
-        logits.to(device), torch.tensor(start, dtype=torch.int32).to(device)
-    )
+    out = extract(logits.to(device), torch.tensor(start, dtype=torch.int32).to(device))
+    if return_sentinel:
+        vals, ids, sent = out
+        sent = sent.cpu().float()
+    else:
+        vals, ids = out
+        sent = None
     vals, ids = vals.cpu().float(), ids.cpu().long() - start
 
-    expected = torch.topk(logits.float(), num_candidates, dim=-1).values
-    assert torch.equal(vals.sort(dim=-1).values, expected.sort(dim=-1).values)
+    if stable:
+        sorted_vals, sorted_idx = torch.sort(
+            logits.float(), dim=-1, descending=True, stable=True
+        )
+        assert torch.equal(vals, sorted_vals[:, :num_candidates])
+        assert torch.equal(ids, sorted_idx[:, :num_candidates])
+        if sent is not None:
+            assert torch.equal(
+                sent, sorted_vals[:, num_candidates : num_candidates + 1]
+            )
+    else:
+        expected = torch.topk(logits.float(), num_candidates, dim=-1).values
+        assert torch.equal(vals.sort(dim=-1).values, expected.sort(dim=-1).values)
     finite = torch.isfinite(vals)
     assert int(finite[3].sum()) == 60
     at_ids = logits.float().gather(1, ids.clamp(0, shard_vocab - 1))
@@ -490,21 +507,33 @@ def test_two_stage_extraction_preserves_nan_logits(dtype):
     assert not torch.isnan(vals[1]).any()
 
 
+@pytest.mark.parametrize("stable", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_two_stage_extraction_exact_with_masked_logits(dtype):
+def test_two_stage_extraction_exact_with_masked_logits(dtype, stable):
+    def extract(x, start):
+        return distributed_sampling_ops._extract_candidates(
+            x, start, return_sentinel=stable, stable=stable
+        )
+
     _assert_exact_candidates_with_masked_logits(
-        distributed_sampling_ops._extract_candidates, dtype, "cpu"
+        extract, dtype, "cpu", stable=stable, return_sentinel=stable
     )
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("stable", [False, True])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @torch.inference_mode()
-def test_two_stage_extraction_exact_with_masked_logits_compiled(dtype):
-    compiled = torch.compile(
-        distributed_sampling_ops._extract_candidates, backend="tpu", fullgraph=True
+def test_two_stage_extraction_exact_with_masked_logits_compiled(dtype, stable):
+    def extract(x, start):
+        return distributed_sampling_ops._extract_candidates(
+            x, start, return_sentinel=stable, stable=stable
+        )
+
+    compiled = torch.compile(extract, backend="tpu", fullgraph=True)
+    _assert_exact_candidates_with_masked_logits(
+        compiled, dtype, "tpu", stable=stable, return_sentinel=stable
     )
-    _assert_exact_candidates_with_masked_logits(compiled, dtype, "tpu")
 
 
 @pytest.mark.parametrize("tp_size", [2, 4, 8])
