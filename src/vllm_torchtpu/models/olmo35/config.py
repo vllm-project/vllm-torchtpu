@@ -352,23 +352,20 @@ class TPUOlmo35Config(VerifyAndUpdateConfig):
             unified_kv_layout_enabled_for_architecture,
         )
 
-        # The KDA state lives in per-layer slot arrays, not the unified pool,
-        # so it cannot be prefix-cached. The platform would otherwise demand
-        # the unified pool for a hybrid model with prefix caching on.
+        # The compact layout keeps the KDA state in per-request slot arrays,
+        # which cannot be prefix-cached; only the unified pool can.
         cache_config = vllm_config.cache_config
-        if cache_config.enable_prefix_caching:
+        unified = unified_kv_layout_enabled_for_architecture(
+            vllm_config.model_config.architecture
+        )
+        if cache_config.enable_prefix_caching and not unified:
             logger.warning(
-                "OLMo 3.5 on TPU does not support prefix caching; turning it "
-                "off. Pass --no-enable-prefix-caching to silence this."
+                "OLMo 3.5 on TPU caches prefixes only with the unified block "
+                "pool; turning prefix caching off. Unset "
+                "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0 to enable it, or pass "
+                "--no-enable-prefix-caching to silence this."
             )
             cache_config.enable_prefix_caching = False
-        if unified_kv_layout_enabled_for_architecture(
-            vllm_config.model_config.architecture
-        ):
-            raise NotImplementedError(
-                "OLMo 3.5 on TPU has no unified-pool KDA path; set "
-                "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0."
-            )
         if vllm_config.speculative_config is not None:
             raise NotImplementedError(
                 "OLMo 3.5 on TPU has no speculative decoding; remove "

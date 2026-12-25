@@ -61,6 +61,10 @@ POOLED_GDN_ARCHITECTURES = QWEN_GDN_ARCHITECTURES | frozenset(
         # pool.
         "KimiLinearForCausalLM",
         "KimiK3ForConditionalGeneration",
+        # OLMo 3.5 runs its wide-value-head KDA layers in place on the pool
+        # (build_kimi_pooled_kda_op), in both its config formats.
+        "Olmo35ForCausalLM",
+        "Olmo3MoeForCausalLM",
     }
 )
 
