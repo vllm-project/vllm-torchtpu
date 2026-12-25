@@ -55,6 +55,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorRole,
     KVConnectorTransferResults,
+    KVConnectorWorkerMetadata,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -71,6 +72,7 @@ from vllm.distributed.parallel_state import (
 from vllm.utils.math_utils import round_down
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
@@ -796,6 +798,44 @@ def pd_staging_rows(vllm_config: VllmConfig) -> int:
     return parse_packed_staging_rows(extra)
 
 
+def _stage3_early_source_release_enabled(vllm_config: VllmConfig) -> bool:
+    """Whether packed Stage-3 producers release source HBM blocks right after pack.
+
+    On unsliced packed producers without explicit send-completion gating, the
+    worker reports ``finished_sending`` once a request's KV is copied into HBM
+    staging and registered with the controller, freeing source HBM blocks while
+    staging rows stay pinned until Raiden finishes the P2P transfer.
+    """
+    kv_cfg = vllm_config.kv_transfer_config
+    return bool(
+        kv_cfg is not None
+        and kv_cfg.is_kv_producer
+        and _use_raiden_stage3_transport()
+        and pd_staging_rows(vllm_config) > 0
+        and int(tpu_envs.TPU_RAIDEN_STAGE3_SLICE_PAGES) <= 0
+        and not send_completion_enabled(vllm_config)
+    )
+
+
+@dataclass
+class _PackedStage3WirePending(KVConnectorWorkerMetadata):
+    """Per-step union of Stage-3 packed sends still live on the wire.
+
+    Always emitted (even when ``live`` is empty) while early source release is
+    active so ``KVOutputAggregator`` forwards the empty snapshot and the
+    scheduler retires ``_stage3_finished_sends`` and ``has_pending_push_work``
+    once the final rank finishes P2P cleanup.
+    """
+
+    live: set[str] = dataclasses.field(default_factory=set)
+
+    def aggregate(self, other: KVConnectorWorkerMetadata) -> "_PackedStage3WirePending":
+        assert isinstance(other, _PackedStage3WirePending), (
+            f"Expected _PackedStage3WirePending, got {type(other).__name__}"
+        )
+        return _PackedStage3WirePending(live=self.live | other.live)
+
+
 def pd_draft_kv_swa_cap(vllm_config: VllmConfig) -> bool:
     """Whether lossless draft SWA capping is enabled for MiniMax Stage-3."""
     if not _use_raiden_minimax_admission():
@@ -1330,6 +1370,18 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
             return self._stage3_fa_group_index
         return None
 
+    def build_connector_worker_meta(self) -> KVConnectorWorkerMetadata | None:
+        worker = self.connector_worker
+        if isinstance(worker, TPURaidenConnectorWorker):
+            return worker.take_worker_meta()
+        return None
+
+    def has_pending_push_work(self) -> bool:
+        scheduler = self.connector_scheduler
+        if isinstance(scheduler, TPURaidenConnectorScheduler):
+            return scheduler.has_pending_push_work()
+        return False
+
     def update_connector_output(self, connector_output: Any) -> None:
         """Retires scheduler-side Stage-3 dedup state on real completion."""
         scheduler = self.connector_scheduler
@@ -1342,13 +1394,6 @@ class TPURaidenConnector(TPUConnector):
     selection over ``kv_connector_extra_config.use_raiden_connector``."""
 
     force_raiden_connector = True
-
-    def build_connector_worker_meta(self) -> RaidenSendResults | None:
-        assert self.connector_worker is not None, (
-            "Raiden worker metadata must be collected from the worker role"
-        )
-        worker = cast(TPURaidenConnectorWorker, self.connector_worker)
-        return worker.take_pd_send_results()
 
 
 class TPUConnectorScheduler:
@@ -1826,6 +1871,12 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         self._stage3_finished_sends: OrderedDict[
             str, tuple[int, tuple[int, ...], int, dict[str, Any]]
         ] = OrderedDict()
+        self._stage3_early_source_release = _stage3_early_source_release_enabled(
+            vllm_config
+        )
+        # Early-released packed sends whose source HBM blocks are free while
+        # staging rows remain live on the wire on at least one rank.
+        self._stage3_draining_sends: set[str] = set()
         self._stage3_fa_group_index = 0
         self._stage3_transfer_groups: tuple[_Stage3TransferGroup, ...] = ()
         self._stage3_mamba_group_indices: list[int] = []
@@ -2952,8 +3003,24 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         )
         return True, params
 
+    def has_pending_push_work(self) -> bool:
+        return bool(self._stage3_draining_sends)
+
     def update_connector_output(self, connector_output: Any) -> None:
-        for req_id in connector_output.finished_sending or ():
+        finished = set(connector_output.finished_sending or ())
+        if self._stage3_early_source_release:
+            worker_meta = (
+                connector_output.kv_connector_worker_meta
+                if isinstance(connector_output, KVConnectorOutput)
+                else None
+            )
+            if isinstance(worker_meta, _PackedStage3WirePending):
+                candidates = self._stage3_draining_sends | finished
+                for req_id in candidates - worker_meta.live:
+                    self._stage3_finished_sends.pop(req_id, None)
+                self._stage3_draining_sends = candidates & worker_meta.live
+                return
+        for req_id in finished:
             self._stage3_finished_sends.pop(req_id, None)
 
     def get_finished_count(self) -> int:
@@ -3027,6 +3094,9 @@ class TPURaidenConnectorWorker:
         self._stage3_terminal_sends: dict[str, _Stage3RegisteredSend] = {}
         self._stage3_terminal_cleanup: dict[str, bool] = {}
         self._stage3_reported_sends: set[str] = set()
+        self._stage3_early_source_release = _stage3_early_source_release_enabled(
+            vllm_config
+        )
         self._stage3_submitted_loads: dict[str, int] = {}
         self._stage3_submitted_load_tokens: dict[str, int] = {}
         self._stage3_submitted_load_metas: dict[str, _Stage3LoadMeta] = {}
@@ -5833,6 +5903,14 @@ class TPURaidenConnectorWorker:
                 num_tokens=num_tokens,
                 expiration_time=expiration_time,
             )
+            source_released = (
+                self._stage3_early_source_release
+                and self._pd_send_results is None
+                and packed.slice_pages <= 0
+                and req_id not in self._stage3_send_slice_to_base
+            )
+            if source_released:
+                self._done_sending.add(req_id)
             event = {
                 "event": "raiden_stage3_request_blocks_registered",
                 "req_id": req_id,
@@ -5844,6 +5922,7 @@ class TPURaidenConnectorWorker:
                 "request_pages": len(scheduler_ids),
                 "owned_pages": len(src_rows),
                 "packed": True,
+                "source_released": source_released,
                 "declared_bytes": {reg.tag: reg.declared_bytes for reg in pool_spans},
             }
             logger.info("%s", json.dumps(event, sort_keys=True))
@@ -5878,6 +5957,12 @@ class TPURaidenConnectorWorker:
             return
         if packed.has_packing_sends:
             self._drain_stage3_packed_packing_sends(wait=False)
+        for req_id, req_meta in metadata.reqs_to_send.items():
+            if req_meta.registered_ahead:
+                raise NotImplementedError(
+                    "Stage-3 packed staging does not support register-ahead sends "
+                    f"(req_id={req_id})"
+                )
         multi_slices = packed.enqueue_sends(
             reqs_to_send=metadata.reqs_to_send,
             page_tokens=page_tokens,
@@ -7155,6 +7240,17 @@ class TPURaidenConnectorWorker:
             return None
         self._pd_send_results = RaidenSendResults()
         return results
+
+    def take_worker_meta(self) -> KVConnectorWorkerMetadata | None:
+        if self._pd_send_results is not None:
+            return self.take_pd_send_results()
+        if (
+            self._stage3_early_source_release
+            and self._stage3_packed is not None
+            and self._stage3_packed.slice_pages <= 0
+        ):
+            return _PackedStage3WirePending(live=set(self._stage3_registered_sends))
+        return None
 
     @staticmethod
     def _start_stage3_transfer_with_d5_retry(facade: Any, **kwargs: Any) -> bool:
@@ -9069,8 +9165,8 @@ class TPURaidenConnectorWorker:
             for req_id in wire_done_sending:
                 registration = self._stage3_registered_sends.get(req_id)
                 if (
-                    req_id not in self._stage3_reported_sends
-                    and registration is not None
+                    registration is not None
+                    and req_id not in self._stage3_terminal_cleanup
                 ):
                     logger.info(
                         "%s",

@@ -586,7 +586,19 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         self._promote_all_waiting()
         queues = self._waiting_queues()
         queue = queues[0] if queues else None
-        decoders = [r for r in self.running if not r.is_prefill_chunk]
+        # Exclude async requests that already reached max_tokens via output
+        # placeholders so prefill-only legs never treat finishing prompts as
+        # active decoders and emit spurious 0-token spacing steps.
+        decoders = [
+            r
+            for r in self.running
+            if not r.is_prefill_chunk
+            and not (
+                r.num_output_placeholders > 0
+                and r.num_computed_tokens + 2 - r.num_output_placeholders
+                >= r.num_prompt_tokens + r.max_tokens
+            )
+        ]
         decoding = bool(decoders)
         if not decoding:
             self._debt_s = 0.0

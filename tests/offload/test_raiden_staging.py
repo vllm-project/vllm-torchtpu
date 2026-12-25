@@ -29,6 +29,7 @@
 
 import unittest
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import jax
@@ -2000,3 +2001,322 @@ def test_connector_staged_256_init_and_multipart_steps_stay_within_128():
     ]
     assert conn._fenced_jobs == {1: 1, 2: 1, 5: 1, 6: 1}
     assert conn._unpacked_jobs == {3: 1, 4: 1}
+
+
+@pytest.mark.parametrize("is_pack", [True, False])
+@pytest.mark.parametrize("has_num_valid", [True, False])
+def test_build_staging_fx_lints_and_preserves_arg_order(is_pack, has_num_valid):
+    """_build_staging_fx builds a valid 1-op GraphModule with exact arg order."""
+    recorded: list[tuple[Any, ...]] = []
+
+    def fake_op(*args):
+        recorded.append(args)
+        if is_pack:
+            staging_arg = args[0]
+            rows_arg = args[3]
+            return staging_arg + 1, rows_arg[0]
+        pools_arg = args[0]
+        blocks_arg = args[3]
+        return [p + (i + 1) for i, p in enumerate(pools_arg)], blocks_arg[0]
+
+    gm = rs._build_staging_fx(
+        fake_op, num_pools=3, is_pack=is_pack, has_num_valid=has_num_valid
+    )
+
+    staging = torch.zeros((4, 8), dtype=torch.int8)
+    pools = [
+        torch.full((4, 2), 10, dtype=torch.uint8),
+        torch.full((4, 2), 20.0, dtype=torch.float32),
+        torch.full((4, 2), 30.0, dtype=torch.bfloat16),
+    ]
+    blocks = torch.tensor([1, 3, 5, 7], dtype=torch.int32)
+    rows = torch.tensor([0, 2, 4, 6], dtype=torch.int32)
+    num_valid = torch.tensor([4], dtype=torch.int32)
+    extra = (num_valid,) if has_num_valid else ()
+
+    if is_pack:
+        outs = gm(staging, *pools, blocks, rows, *extra)
+        assert len(outs) == 2
+        assert torch.equal(outs[0], staging + 1)
+        assert int(outs[1]) == int(rows[0])
+        assert recorded[0][0] is staging
+        assert list(recorded[0][1]) == pools
+        assert recorded[0][2] is blocks
+        assert recorded[0][3] is rows
+    else:
+        outs = gm(*pools, staging, rows, blocks, *extra)
+        assert len(outs) == 4
+        for idx, pool in enumerate(pools):
+            assert torch.equal(outs[idx], pool + (idx + 1))
+        assert int(outs[-1]) == int(blocks[0])
+        assert list(recorded[0][0]) == pools
+        assert recorded[0][1] is staging
+        assert recorded[0][2] is rows
+        assert recorded[0][3] is blocks
+    if has_num_valid:
+        assert recorded[0][4] is num_valid
+
+
+def test_make_static_runners_caches_per_bucket_and_updates_in_place(monkeypatch):
+    """_make_static_runners compiles a fresh GraphModule once per bucket length,
+    invokes unboxed executables, and updates mixed-dtype pools in place."""
+    from torch_tpu._internal.compile import compiler as tpu_compiler_mod
+
+    compiled_calls: list[tuple[str, int, int]] = []
+
+    class FakeStaticCompiler:
+        def __call__(self, gm, example_inputs, *, is_fwd=True, module_name=""):
+            assert is_fwd is True
+            gm.graph.lint()
+            compiled_calls.append((module_name, id(gm), len(example_inputs)))
+
+            def _exe(*args):
+                return gm(*args)
+
+            return _exe
+
+    monkeypatch.setattr(tpu_compiler_mod, "StaticCompiler", FakeStaticCompiler)
+
+    def _pack_target(staging, pools, blocks, rows, num_valid):
+        # Encode blocks[0] and rows[0] distinctly so swapping them fails.
+        out = staging.clone()
+        out[0, 0] = int(blocks[0]) + 10
+        out[0, 1] = int(rows[0]) + 20
+        out[0, 2] = int(num_valid[0])
+        return out, rows[0]
+
+    def _unpack_target(pools, staging, rows, blocks, num_valid):
+        # Distinct marker per pool (and verify rows vs blocks order).
+        delta = int(rows[0]) * 2 + int(blocks[0]) + int(num_valid[0])
+        updated = [
+            torch.full_like(p, float(i + 1 + delta))
+            if p.is_floating_point()
+            else torch.full_like(p, (i + 1 + delta) & 0xFF)
+            for i, p in enumerate(pools)
+        ]
+        return updated, blocks[0]
+
+    fake_pack_op = SimpleNamespace(_opoverload=_pack_target)
+    fake_unpack_op = SimpleNamespace(_opoverload=_unpack_target)
+
+    run_pack, run_unpack = rs._make_static_runners(
+        fake_pack_op,
+        fake_unpack_op,
+        tag="deadbeef1234",
+        num_pools=4,
+        has_num_valid=True,
+    )
+
+    staging = torch.zeros((4, 8), dtype=torch.int8)
+    pools = [
+        torch.zeros((4, 2), dtype=torch.uint8),
+        torch.zeros((4, 2), dtype=torch.float32),
+        torch.zeros((4, 2), dtype=torch.bfloat16),
+        torch.zeros((4, 2), dtype=torch.float8_e4m3fn),
+    ]
+    storage_ptrs = [p.untyped_storage().data_ptr() for p in pools]
+
+    for bucket in (8, 32, 128, 8, 32):
+        blocks = torch.arange(1, bucket + 1, dtype=torch.int32)
+        rows = torch.arange(5, bucket + 5, dtype=torch.int32)
+        nv = torch.tensor([6], dtype=torch.int32)
+        marker_p = run_pack(staging, pools, blocks, rows, nv)
+        assert int(marker_p) == 5
+        assert int(staging[0, 0]) == 11
+        assert int(staging[0, 1]) == 25
+        assert int(staging[0, 2]) == 6
+
+        marker_u = run_unpack(pools, staging, rows, blocks, nv)
+        assert int(marker_u) == 1
+        delta = 5 * 2 + 1 + 6
+        for i, p in enumerate(pools):
+            assert p.untyped_storage().data_ptr() == storage_ptrs[i]
+            expected = (
+                torch.full_like(p, float(i + 1 + delta))
+                if p.is_floating_point()
+                else torch.full_like(p, (i + 1 + delta) & 0xFF)
+            )
+            assert torch.equal(p, expected)
+
+    # Exactly 3 unique buckets (8, 32, 128) compiled for pack and 3 for unpack,
+    # each receiving a distinct GraphModule object and exact flat arg arity.
+    pack_mods = [c for c in compiled_calls if "_pack_" in c[0]]
+    unpack_mods = [c for c in compiled_calls if "_unpack_" in c[0]]
+    assert [c[0] for c in pack_mods] == [
+        "raiden_staging_pack_deadbeef1234_n8",
+        "raiden_staging_pack_deadbeef1234_n32",
+        "raiden_staging_pack_deadbeef1234_n128",
+    ]
+    assert [c[0] for c in unpack_mods] == [
+        "raiden_staging_unpack_deadbeef1234_n8",
+        "raiden_staging_unpack_deadbeef1234_n32",
+        "raiden_staging_unpack_deadbeef1234_n128",
+    ]
+    assert all(c[2] == len(pools) + 4 for c in compiled_calls)
+    assert len({c[1] for c in compiled_calls}) == 6
+
+
+def test_make_static_runners_rejects_bad_output_arity_without_caching(monkeypatch):
+    """A compiled executable returning wrong output arity raises and is not cached."""
+    from torch_tpu._internal.compile import compiler as tpu_compiler_mod
+
+    compile_count = 0
+
+    class BrokenStaticCompiler:
+        def __call__(self, gm, example_inputs, *, is_fwd=True, module_name=""):
+            nonlocal compile_count
+            compile_count += 1
+            return lambda *args: (args[0],)
+
+    monkeypatch.setattr(tpu_compiler_mod, "StaticCompiler", BrokenStaticCompiler)
+
+    dummy_op = SimpleNamespace(_opoverload=lambda *args: (args[0], args[-1]))
+    run_pack, run_unpack = rs._make_static_runners(
+        dummy_op, dummy_op, tag="badarity", num_pools=2, has_num_valid=False
+    )
+    staging = torch.zeros((4, 8), dtype=torch.int8)
+    pools = [torch.zeros((4, 2), dtype=torch.uint8) for _ in range(2)]
+    idx = torch.zeros(8, dtype=torch.int32)
+
+    with pytest.raises(RuntimeError, match="expected 2 outputs"):
+        run_pack(staging, pools, idx, idx)
+    with pytest.raises(RuntimeError, match="expected 2 outputs"):
+        run_pack(staging, pools, idx, idx)
+    with pytest.raises(RuntimeError, match="expected 3 outputs"):
+        run_unpack(pools, staging, idx, idx)
+    assert compile_count == 3
+
+
+def test_staging_buffer_rejects_non_contiguous_or_offset_tpu_storage():
+    """StagingBuffer fails fast on TPU when staging or pool tensors do not own
+    full contiguous storage starting at offset 0."""
+    base = torch.zeros((8, 4, 4), dtype=torch.uint8)
+    non_contig = base.transpose(1, 2)
+    offset_view = base[2:]
+    sliced_storage = base[:4]
+    valid = torch.zeros((4, 4, 4), dtype=torch.uint8)
+
+    rs._require_full_contiguous_storage("valid", valid)
+    for bad_name, bad_tensor in (
+        ("non_contig", non_contig),
+        ("offset_view", offset_view),
+        ("sliced_storage", sliced_storage),
+    ):
+        with pytest.raises(ValueError, match="contiguous with storage_offset 0"):
+            rs._require_full_contiguous_storage(bad_name, bad_tensor)
+
+    # Also verify StagingBuffer.__init__ enforces this when device.type != "cpu"
+    # and programs is None (default device path).
+    layout = rs.layout_from_tensors([valid], num_blocks=4, rows=4, dma=False)
+    staging_ok = torch.zeros(layout.staging_shape, dtype=torch.int8)
+    fake_tpu_device = SimpleNamespace(type="tpu")
+
+    with pytest.raises(ValueError, match="staging pool\\[0\\]"):
+        rs.StagingBuffer(
+            [offset_view],
+            num_blocks=6,
+            rows=4,
+            device=fake_tpu_device,  # type: ignore[arg-type]
+            dma=False,
+            tensor=staging_ok,
+        )
+
+    staging_sliced = torch.zeros(
+        (layout.staging_shape[0] + 2, *layout.staging_shape[1:]), dtype=torch.int8
+    )[: layout.staging_shape[0]]
+    with pytest.raises(ValueError, match="staging tensor"):
+        rs.StagingBuffer(
+            [valid],
+            num_blocks=4,
+            rows=4,
+            device=fake_tpu_device,  # type: ignore[arg-type]
+            dma=False,
+            tensor=staging_sliced,
+        )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("dma", [False, True])
+def test_device_programs_static_compiler_bit_exact_and_preserves_storage(
+    dma: bool,
+) -> None:
+    """On-device TPU gate for _make_static_runners across DMA and XLA paths:
+    precompile(), 8 -> 32 -> 128 -> 8 bucket round-trips, bit-exactness across
+    mixed dtypes, and storage-identity stability."""
+    from vllm_torchtpu.utils import synchronize_tensors
+
+    device = torch.device("tpu")
+    num_blocks = 160
+    rows = 128
+    specs: list[tuple[tuple[int, ...], torch.dtype]] = [
+        ((num_blocks, 4, 4, 1024), torch.uint8),
+        ((num_blocks, 8, 2, 4, 128), torch.float8_e4m3fn),
+        ((num_blocks, 4, 4, 256), torch.int8),
+        ((num_blocks, 4, 128), torch.float32),
+    ]
+    if not dma:
+        specs.append(((num_blocks, 4, 128), torch.bfloat16))
+
+    rng = np.random.default_rng(2026)
+    ref_pools: list[torch.Tensor] = []
+    tpu_pools: list[torch.Tensor] = []
+    for shape, dtype in specs:
+        if dtype == torch.float32:
+            t = torch.from_numpy(
+                rng.integers(-1000, 1000, size=shape, dtype=np.int32).astype(np.float32)
+            )
+        else:
+            nbytes = int(np.prod(shape)) * torch.empty(0, dtype=dtype).element_size()
+            raw = torch.from_numpy(rng.integers(0, 256, size=(nbytes,), dtype=np.uint8))
+            t = raw.view(dtype).reshape(shape)
+        ref_pools.append(t.clone())
+        tpu_pools.append(t.to(device))
+
+    buf = rs.StagingBuffer(
+        tpu_pools,
+        num_blocks=num_blocks,
+        rows=rows,
+        device=device,
+        dma=dma,
+        wide=True,
+    )
+    assert buf.layout.dma is dma
+
+    with torch.no_grad():
+        buf.precompile()
+    synchronize_tensors([buf.tensor, *tpu_pools])
+
+    staging_ptr = buf.tensor.untyped_storage().data_ptr()
+    pool_ptrs = [p.untyped_storage().data_ptr() for p in tpu_pools]
+
+    # Exercise buckets 8 -> 32 -> 128 -> 8 with non-trivial num_valid < bucket
+    # and distinct source blocks, staging rows, and destination blocks.
+    rounds = [
+        (5, 0, 7, 40),
+        (19, 10, 31, 60),
+        (100, 20, 13, 55),
+        (7, 140, 3, 120),
+    ]
+    for count, src_start, row_start, dst_start in rounds:
+        src_blocks = [(src_start + i) % num_blocks for i in range(count)]
+        staging_rows = [(row_start + i) % rows for i in range(count)]
+        dst_blocks = [(dst_start + i) % num_blocks for i in range(count)]
+
+        buf.pack(src_blocks, staging_rows)
+        buf.unpack(staging_rows, dst_blocks)
+        synchronize_tensors([buf.tensor, *tpu_pools])
+
+        assert buf.tensor.untyped_storage().data_ptr() == staging_ptr
+        assert [p.untyped_storage().data_ptr() for p in tpu_pools] == pool_ptrs
+
+        for ref in ref_pools:
+            staged_copies = [ref[s].clone() for s in src_blocks]
+            for d, data in zip(dst_blocks, staged_copies):
+                ref[d].copy_(data)
+
+        for pool_idx, (tp, ref) in enumerate(zip(tpu_pools, ref_pools)):
+            got_b = tp.cpu().view(torch.uint8).numpy()
+            want_b = ref.view(torch.uint8).numpy()
+            assert np.array_equal(got_b, want_b), (
+                f"dma={dma} count={count} pool={pool_idx} bit mismatch"
+            )

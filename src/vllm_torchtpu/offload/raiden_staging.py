@@ -718,14 +718,175 @@ def layout_from_tensors(
     return StagingLayout(num_blocks=num_blocks, rows=rows, pools=geoms)
 
 
+def _build_staging_fx(
+    op_target: Any,
+    *,
+    num_pools: int,
+    is_pack: bool,
+    has_num_valid: bool,
+) -> Any:
+    """Build a 1-op FX GraphModule invoking a staging jax_op OpOverload."""
+    import operator
+
+    import torch.fx
+
+    graph = torch.fx.Graph()
+    if is_pack:
+        staging = graph.placeholder("staging")
+        pools = [graph.placeholder(f"pool_{i}") for i in range(num_pools)]
+        blocks = graph.placeholder("blocks")
+        rows = graph.placeholder("rows")
+        op_args = (
+            (staging, pools, blocks, rows, graph.placeholder("num_valid"))
+            if has_num_valid
+            else (staging, pools, blocks, rows)
+        )
+        res = graph.call_function(op_target, op_args)
+        new_staging = graph.call_function(operator.getitem, (res, 0))
+        marker = graph.call_function(operator.getitem, (res, 1))
+        graph.output((new_staging, marker))
+    else:
+        pools = [graph.placeholder(f"pool_{i}") for i in range(num_pools)]
+        staging = graph.placeholder("staging")
+        rows = graph.placeholder("rows")
+        blocks = graph.placeholder("blocks")
+        op_args = (
+            (pools, staging, rows, blocks, graph.placeholder("num_valid"))
+            if has_num_valid
+            else (pools, staging, rows, blocks)
+        )
+        res = graph.call_function(op_target, op_args)
+        new_pools = graph.call_function(operator.getitem, (res, 0))
+        pool_outs = [
+            graph.call_function(operator.getitem, (new_pools, i))
+            for i in range(num_pools)
+        ]
+        marker = graph.call_function(operator.getitem, (res, 1))
+        graph.output((*pool_outs, marker))
+    graph.lint()
+    return torch.fx.GraphModule({}, graph)
+
+
+def _make_static_runners(
+    pack_op: Any,
+    unpack_op: Any,
+    *,
+    tag: str,
+    num_pools: int,
+    has_num_valid: bool,
+) -> tuple[Callable[..., Any], Callable[..., Any]]:
+    """Compile staging pack/unpack directly via StaticCompiler per bucket.
+
+    Bypasses per-call TorchDynamo pool-list and storage-offset guards plus
+    AOTAutograd wrapper overhead while preserving the jax_op donation and
+    per-tensor ``copy_`` writeback contract.
+    """
+    from torch_tpu._internal.compile.compiler import StaticCompiler
+
+    compiler = StaticCompiler()
+    pack_execs: dict[int, Any] = {}
+    unpack_execs: dict[int, Any] = {}
+
+    def run_pack(staging, pools, blocks, rows, num_valid=None):
+        if len(pools) != num_pools:
+            raise ValueError(f"expected {num_pools} staging pools, got {len(pools)}")
+        if has_num_valid != (num_valid is not None):
+            raise TypeError("num_valid must be provided iff layout.dma is enabled")
+        bucket = int(blocks.shape[0])
+        flat_args = (
+            (staging, *pools, blocks, rows, num_valid)
+            if has_num_valid
+            else (staging, *pools, blocks, rows)
+        )
+        exe = pack_execs.get(bucket)
+        first_compile = exe is None
+        if first_compile:
+            gm = _build_staging_fx(
+                pack_op._opoverload,
+                num_pools=num_pools,
+                is_pack=True,
+                has_num_valid=has_num_valid,
+            )
+            exe = compiler(
+                gm,
+                flat_args,
+                is_fwd=True,
+                module_name=f"raiden_staging_pack_{tag}_n{bucket}",
+            )
+        outs = exe(*flat_args)
+        if first_compile:
+            if len(outs) != 2:
+                raise RuntimeError(
+                    f"raiden staging pack expected 2 outputs, got {len(outs)}"
+                )
+            pack_execs[bucket] = exe
+        new_staging, marker = outs
+        staging.copy_(new_staging)
+        return marker
+
+    def run_unpack(pools, staging, rows, blocks, num_valid=None):
+        if len(pools) != num_pools:
+            raise ValueError(f"expected {num_pools} staging pools, got {len(pools)}")
+        if has_num_valid != (num_valid is not None):
+            raise TypeError("num_valid must be provided iff layout.dma is enabled")
+        bucket = int(rows.shape[0])
+        flat_args = (
+            (*pools, staging, rows, blocks, num_valid)
+            if has_num_valid
+            else (*pools, staging, rows, blocks)
+        )
+        exe = unpack_execs.get(bucket)
+        first_compile = exe is None
+        if first_compile:
+            gm = _build_staging_fx(
+                unpack_op._opoverload,
+                num_pools=num_pools,
+                is_pack=False,
+                has_num_valid=has_num_valid,
+            )
+            exe = compiler(
+                gm,
+                flat_args,
+                is_fwd=True,
+                module_name=f"raiden_staging_unpack_{tag}_n{bucket}",
+            )
+        outs = exe(*flat_args)
+        if first_compile:
+            if len(outs) != num_pools + 1:
+                raise RuntimeError(
+                    f"raiden staging unpack expected {num_pools + 1} outputs, "
+                    f"got {len(outs)}"
+                )
+            unpack_execs[bucket] = exe
+        for pool, new_pool in zip(pools, outs[:-1]):
+            pool.copy_(new_pool)
+        return outs[-1]
+
+    return run_pack, run_unpack
+
+
+def _require_full_contiguous_storage(name: str, tensor: torch.Tensor) -> None:
+    storage_bytes = tensor.untyped_storage().nbytes()
+    if (
+        not tensor.is_contiguous()
+        or tensor.storage_offset() != 0
+        or tensor.numel() * tensor.element_size() != storage_bytes
+    ):
+        raise ValueError(
+            f"{name} must be contiguous with storage_offset 0 and own its "
+            f"storage; got shape {tuple(tensor.shape)}, "
+            f"offset {tensor.storage_offset()}, storage {storage_bytes} bytes"
+        )
+
+
 @functools.cache
 def _device_programs(
     layout: StagingLayout,
 ) -> tuple[Callable[..., Any], Callable[..., Any]]:
     """The compiled pack and unpack of one layout (torch_tpu only)."""
-    import torch
     from torch_tpu._internal import pallas
 
+    num_pools = len(layout.pools)
     if layout.dma:
         pack_fn, unpack_fn = make_dma_programs(layout)
         tag = layout.signature()
@@ -754,21 +915,13 @@ def _device_programs(
         unpack_op = pallas.jax_op(
             f"pallas::raiden_staging_unpack_{tag}", _unpack_dma, donate_argnums=(0,)
         )
-
-        @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-        def run_pack_dma(staging, pools, blocks, rows, num_valid):
-            new_staging, marker = pack_op(staging, pools, blocks, rows, num_valid)
-            staging.copy_(new_staging)
-            return marker
-
-        @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-        def run_unpack_dma(pools, staging, rows, blocks, num_valid):
-            new_pools, marker = unpack_op(pools, staging, rows, blocks, num_valid)
-            for pool, new_pool in zip(pools, new_pools):
-                pool.copy_(new_pool)
-            return marker
-
-        return run_pack_dma, run_unpack_dma
+        return _make_static_runners(
+            pack_op,
+            unpack_op,
+            tag=tag,
+            num_pools=num_pools,
+            has_num_valid=True,
+        )
 
     pack_fn = make_pack_fn(layout)
     unpack_fn = make_unpack_fn(layout)
@@ -790,22 +943,13 @@ def _device_programs(
     unpack_op = pallas.jax_op(
         f"pallas::raiden_staging_unpack_{tag}", _unpack, donate_argnums=(0,)
     )
-
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-    def run_pack(staging, pools, blocks, rows):
-        # Donation + copy_ writeback, aliased in place (as `copy_pool_blocks`).
-        new_staging, marker = pack_op(staging, pools, blocks, rows)
-        staging.copy_(new_staging)
-        return marker
-
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-    def run_unpack(pools, staging, rows, blocks):
-        new_pools, marker = unpack_op(pools, staging, rows, blocks)
-        for pool, new_pool in zip(pools, new_pools):
-            pool.copy_(new_pool)
-        return marker
-
-    return run_pack, run_unpack
+    return _make_static_runners(
+        pack_op,
+        unpack_op,
+        tag=tag,
+        num_pools=num_pools,
+        has_num_valid=False,
+    )
 
 
 class StagingBuffer:
@@ -861,6 +1005,10 @@ class StagingBuffer:
             self.tensor = torch.zeros(
                 self.layout.staging_shape, dtype=torch.int8, device=device
             )
+        if device.type != "cpu" and programs is None:
+            _require_full_contiguous_storage("staging tensor", self.tensor)
+            for idx, pool in enumerate(self.pools):
+                _require_full_contiguous_storage(f"staging pool[{idx}]", pool)
         self._programs = programs or _device_programs
         # Cached device scalar tensors `[count]` (int32) for DMA `num_valid`,
         # uploaded once with a blocking copy so no temporary CPU buffer is ever

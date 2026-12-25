@@ -1126,3 +1126,108 @@ def test_sort_queue_window_skips_external_load_check_when_disabled(
     s.add_request(_req("r2", 32, h, 2, T0))
     s.schedule()
     assert calls == 0
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_async_prefill_only_placeholders_do_not_trigger_spacing_bubbles(
+    model_config, monkeypatch, sync
+):
+    """Finishing max_tokens=1 requests held in running with output placeholders
+    under async scheduling must not be counted as active decoders or emit
+    spurious 0-token spacing steps (sync=True acts as the sync control)."""
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    monkeypatch.setenv("VLLM_TPU_PREFILL_SPACING_MIN_TOKENS", "64")
+    mono = [100.0]
+    fake_time = SimpleNamespace(time=lambda: T0, monotonic=lambda: mono[0])
+    monkeypatch.setattr(pss, "time", fake_time)
+    s, h = _build(
+        model_config,
+        monkeypatch,
+        srpt=False,
+        spacing_frac=0.5,
+        max_num_batched_tokens=64,
+        max_num_seqs=16,
+        num_blocks=256,
+        sync=sync,
+    )
+
+    def _prefill_req(rid: str, seed: int) -> Request:
+        params = SamplingParams(max_tokens=1, ignore_eos=True)
+        params.update_from_generation_config({}, 2)
+        prompt = [seed * 100_000 + i for i in range(100)]
+        r = Request(rid, prompt, params, None, block_hasher=h)
+        r.arrival_time = T0
+        return r
+
+    def _fake_output(sched_out, completed: dict[str, bool]):
+        req_ids = list(sched_out.num_scheduled_tokens.keys())
+        return ModelRunnerOutput(
+            req_ids=req_ids,
+            req_id_to_index={rid: i for i, rid in enumerate(req_ids)},
+            sampled_token_ids=[[42] if completed[rid] else [] for rid in req_ids],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[None for _ in req_ids],
+        )
+
+    # Emulate batch_queue_size=2 in async mode: schedule(T+1) runs before
+    # update_from_output(T), leaving T's prompt-finishing max_tokens=1 request
+    # in self.running with is_prefill_chunk=False and num_output_placeholders=1.
+    pending = None
+    empty_steps = 0
+    for step in range(60):
+        s.add_request(_prefill_req(f"p{step}", step + 1))
+        out = s.schedule()
+        completed = {
+            rid: s.requests[rid].num_computed_tokens
+            >= s.requests[rid].num_prompt_tokens
+            for rid in out.num_scheduled_tokens
+        }
+        if out.total_num_scheduled_tokens == 0:
+            empty_steps += 1
+        mono[0] += 0.1
+        if sync:
+            s.update_from_output(out, _fake_output(out, completed))
+        else:
+            if pending is not None:
+                prev_out, prev_completed = pending
+                s.update_from_output(prev_out, _fake_output(prev_out, prev_completed))
+            pending = (out, completed)
+
+    assert empty_steps == 0
+    assert s._debt_s == 0.0
+
+
+def test_async_genuine_decoder_with_placeholder_still_triggers_spacing(
+    model_config, monkeypatch
+):
+    """Must-fail control: a real multi-token decoder with an in-flight async
+    placeholder must still be recognized as decoding and accumulate debt."""
+    monkeypatch.setenv("VLLM_TPU_PREFILL_SPACING_MIN_TOKENS", "64")
+    s, h = _build(
+        model_config,
+        monkeypatch,
+        srpt=False,
+        spacing_frac=0.5,
+        max_num_batched_tokens=64,
+        max_num_seqs=16,
+        num_blocks=256,
+        sync=False,
+    )
+    # Seed step timing so _account charges non-zero debt on a _LONG step.
+    s._step_s[pss._LONG] = 0.1
+    # Genuine decoder (max_tokens=8): completes 32-tok prompt in step 1 ->
+    # enters step 2 in self.running with is_prefill_chunk=False and
+    # num_output_placeholders=1, still far from max_tokens.
+    s.add_request(_req("dec0", 32, h, 1, T0))
+    s.schedule()
+    assert len(s.running) == 1
+    assert not s.running[0].is_prefill_chunk
+    assert s.running[0].num_output_placeholders == 1
+
+    # Add a long prompt (>= 64 tokens); step 2 runs _LONG while dec0 is active.
+    s.add_request(_req("long0", 128, h, 2, T0))
+    out2 = s.schedule()
+    assert out2.total_num_scheduled_tokens > 0
+    assert s._debt_s > 0.0

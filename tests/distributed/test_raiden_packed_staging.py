@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import threading
 import time
 from types import SimpleNamespace
@@ -3252,3 +3254,457 @@ class TestStage3AsyncPackedSends:
         assert readiness_gathers[0] == [True, True, True]
         assert set(submitted) == {"dst_wave#s0", "dst_wave#s2"}
         assert "dst_wave" in worker._failed_recving
+
+
+class TestStage3PackedEarlySourceRelease:
+    """Tests for S5-A2 early source HBM release on unsliced packed Stage-3 sends."""
+
+    @staticmethod
+    def _make_producer(
+        monkeypatch,
+        *,
+        tp_rank: int = 0,
+        tp_size: int = 1,
+        dcp_size: int = 4,
+        packed_rows: int = 4,
+        slice_pages: int = 0,
+        async_scheduling: bool = True,
+        send_completion: bool = False,
+    ):
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "1")
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", str(tp_size))
+        monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", str(tp_size))
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_SLICE_PAGES", str(slice_pages))
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_rank", lambda: tp_rank)
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_world_size", lambda: tp_size)
+        monkeypatch.setattr(tc.dist_utils, "get_stage3_status_probe_s", lambda: 0.0)
+
+        cfg = minimax_m3_vllm_config(
+            is_producer=True,
+            tp_size=tp_size,
+            dcp_size=dcp_size,
+            packed_staging_rows=packed_rows,
+        )
+        cfg.kv_transfer_config.kv_role = "kv_producer"
+        cfg.scheduler_config.async_scheduling = async_scheduling
+        if send_completion:
+            cfg.additional_config = {"raiden_pd_send_completion": True}
+        worker = TPURaidenConnectorWorker(cfg)
+        worker.tp_rank = tp_rank
+        worker.tp_size = tp_size
+        worker._stage3_row_geometry = {TAG_MM3_PACKED: (128, 128)}
+        worker._raiden_work_unit = f"prod-unit-{tp_rank}"
+        worker._raiden_controller_address = "10.0.0.1:47700"
+        facade = MagicMock()
+        worker._raiden_controller_facade = facade
+        engine = MagicMock()
+        engine.poll_stats.return_value = ([], [], [])
+        worker._raiden_transfer_engine = engine
+
+        staging = MagicMock(
+            pools=["pool0"],
+            tensor=SimpleNamespace(
+                device=SimpleNamespace(type="tpu" if async_scheduling else "cpu")
+            ),
+        )
+        packed = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=staging,
+            rows=StagingRows(packed_rows),
+            slice_pages=slice_pages,
+        )
+        pack_events: list[_FakePackEvent] = []
+
+        def _make_fence() -> _FakePackEvent:
+            ev = _FakePackEvent(retired=False)
+            pack_events.append(ev)
+            return ev
+
+        packed.enqueue_staging_pack_fence = _make_fence  # type: ignore[method-assign]
+        packed.sync_staging = lambda: None  # type: ignore[method-assign]
+        worker._stage3_packed = packed
+        return worker, engine, facade, packed, pack_events, cfg
+
+    @staticmethod
+    def _json_events(caplog, event_name: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for rec in caplog.records:
+            msg = rec.getMessage()
+            if event_name not in msg:
+                continue
+            try:
+                payload = json.loads(msg)
+            except json.JSONDecodeError:
+                continue
+            if payload.get("event") == event_name:
+                out.append(payload)
+        return out
+
+    def test_async_early_release_fence_ordering_telemetry_and_exact_once(
+        self, monkeypatch, caplog
+    ):
+        """Async packed sends release source HBM only after the pack fence retires,
+        keep staging rows until native completion, and log sender_complete once."""
+        caplog.set_level(logging.INFO, logger=tc.logger.name)
+        worker, engine, facade, packed, pack_events, _cfg = self._make_producer(
+            monkeypatch, packed_rows=4, async_scheduling=True
+        )
+        connector = tc.TPUConnector.__new__(tc.TPUConnector)
+        connector.connector_worker = worker
+        connector.connector_scheduler = None
+
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["r_early"] = SendMeta(
+            uuid=701,
+            local_block_ids=[1, 2],
+            num_tokens=1024,
+            expiration_time=9e9,
+        )
+        worker.process_send_load(meta)
+
+        # Before pack fence retires: not registered, not reported, live empty.
+        assert len(pack_events) == 1
+        assert facade.register_request_blocks.call_count == 0
+        assert worker.get_finished() == (set(), set())
+        assert connector.build_connector_worker_meta() == tc._PackedStage3WirePending(
+            live=set()
+        )
+
+        # Retire pack fence -> registers, reports early finished_sending, holds rows.
+        connector.wait_for_save()
+        assert pack_events[0].sync_calls == 1
+        assert facade.register_request_blocks.call_count == 1
+        reg_events = self._json_events(
+            caplog, "raiden_stage3_request_blocks_registered"
+        )
+        assert len(reg_events) == 1
+        assert reg_events[0]["req_id"] == "r_early"
+        assert reg_events[0]["source_released"] is True
+
+        assert worker.get_finished() == ({"r_early"}, set())
+        assert "r_early" in packed.send_rows
+        assert packed.rows.num_free == 2
+        assert connector.build_connector_worker_meta() == tc._PackedStage3WirePending(
+            live={"r_early"}
+        )
+
+        # Idle poll while P2P still in flight: exact-once finished_sending, live kept.
+        assert worker.get_finished() == (set(), set())
+        assert connector.build_connector_worker_meta() == tc._PackedStage3WirePending(
+            live={"r_early"}
+        )
+        assert packed.rows.num_free == 2
+
+        # Native completion frees staging rows, emits empty non-None snapshot,
+        # logs sender_complete once, and does not re-emit finished_sending.
+        engine.poll_stats.return_value = (["r_early"], [], [])
+        assert worker.get_finished() == (set(), set())
+        assert "r_early" not in packed.send_rows
+        assert packed.rows.num_free == 4
+        assert connector.build_connector_worker_meta() == tc._PackedStage3WirePending(
+            live=set()
+        )
+        done_events = self._json_events(caplog, "raiden_stage3_sender_complete")
+        assert len(done_events) == 1
+        assert done_events[0]["req_id"] == "r_early"
+        assert done_events[0]["uuid"] == 701
+
+        # Replayed native terminal is ignored and never double-logs.
+        assert worker.get_finished() == (set(), set())
+        assert len(self._json_events(caplog, "raiden_stage3_sender_complete")) == 1
+
+    def test_tp2_skewed_keepalive_aggregator_multiconnector_and_rpc_retry(
+        self, monkeypatch, caplog
+    ):
+        """TP2 skewed pack + wire drain through real KVOutputAggregator and
+        TPUMultiConnector keeps has_pending_push_work True until final rank
+        finishes P2P cleanup (including across RPC failure retry)."""
+        from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+        from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+            MultiKVConnectorWorkerMetadata,
+        )
+        from vllm.v1.outputs import KVConnectorOutput
+
+        from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
+            TPUMultiConnector,
+        )
+
+        caplog.set_level(logging.INFO, logger=tc.logger.name)
+        w0, eng0, fac0, packed0, _ev0, cfg0 = self._make_producer(
+            monkeypatch,
+            tp_rank=0,
+            tp_size=2,
+            dcp_size=2,
+            packed_rows=4,
+            async_scheduling=True,
+        )
+        w1, eng1, fac1, packed1, _ev1, _cfg1 = self._make_producer(
+            monkeypatch,
+            tp_rank=1,
+            tp_size=2,
+            dcp_size=2,
+            packed_rows=4,
+            async_scheduling=True,
+        )
+        monkeypatch.setattr(tc.dist_utils, "get_kv_ips", lambda: "127.0.0.1")
+        monkeypatch.setattr(tc.dist_utils, "get_kv_ports", lambda: 9100)
+        monkeypatch.setattr(tc.dist_utils, "get_side_channel_port", lambda: "9600")
+        monkeypatch.setenv("TPU_RAIDEN_JOB_NAME", "prefill")
+        monkeypatch.setenv("TPU_RAIDEN_ENGINE_ID", "0")
+        monkeypatch.setenv("TPU_RAIDEN_CONTROLLER_ADDRESS", "10.0.0.1:47700")
+
+        sched = tc.TPURaidenConnectorScheduler(cfg0)
+        tpu_sched = tc.TPUConnector.__new__(tc.TPUConnector)
+        tpu_sched.connector_scheduler = sched
+        tpu_sched.connector_worker = None
+        offload_stub = SimpleNamespace(
+            has_pending_push_work=lambda: False,
+            update_connector_output=lambda _out: None,
+            build_connector_worker_meta=lambda: None,
+        )
+        multi_sched = object.__new__(TPUMultiConnector)
+        multi_sched._connectors = [offload_stub, tpu_sched]
+
+        def _make_worker_multi(w):
+            c = tc.TPUConnector.__new__(tc.TPUConnector)
+            c.connector_worker = w
+            c.connector_scheduler = None
+            m = object.__new__(TPUMultiConnector)
+            m._connectors = [offload_stub, c]
+            return c, m
+
+        c0, mw0 = _make_worker_multi(w0)
+        c1, mw1 = _make_worker_multi(w1)
+        agg = KVOutputAggregator(expected_finished_count=2)
+
+        def _step_aggregate():
+            outs = []
+            for conn, multi_w in ((c0, mw0), (c1, mw1)):
+                ds, dr = conn.get_finished(set())
+                outs.append(
+                    SimpleNamespace(
+                        kv_connector_output=KVConnectorOutput(
+                            finished_sending=ds or None,
+                            finished_recving=dr or None,
+                            kv_connector_worker_meta=multi_w.build_connector_worker_meta(),
+                        )
+                    )
+                )
+            merged = agg.aggregate(outs, output_rank=0)
+            return merged.kv_connector_output
+
+        def _publish(req_id: str, block_ids: list[int]) -> TPUConnectorMetadata:
+            req = SimpleNamespace(
+                request_id=req_id,
+                num_prompt_tokens=512,
+                num_computed_tokens=512,
+                status=tc.RequestStatus.FINISHED_LENGTH_CAPPED,
+                kv_transfer_params={},
+            )
+            delay, params = sched.request_finished(req, block_ids)
+            assert delay is True and params is not None
+            return sched.build_connector_meta(None)
+
+        # Seed scheduler dedup entry for r1 via the real scheduler metadata path.
+        meta = _publish("r1", [10, 11])
+        assert "r1" in sched._stage3_finished_sends
+        assert multi_sched.has_pending_push_work() is False
+        w0.process_send_load(meta)
+        w1.process_send_load(meta)
+
+        # Step 1: only rank 0 finishes packing (1/2); finished_sending not yet emitted.
+        w0.wait_for_packed_sends()
+        out1 = _step_aggregate()
+        assert out1.finished_sending is None
+        multi_sched.update_connector_output(out1)
+        assert "r1" in sched._stage3_finished_sends
+        assert multi_sched.has_pending_push_work() is False
+
+        # Step 2: rank 1 finishes packing (2/2) -> finished_sending={"r1"} frees HBM,
+        # while keepalive stays True because staging rows are still live on wire.
+        w1.wait_for_packed_sends()
+        out2 = _step_aggregate()
+        assert out2.finished_sending == {"r1"}
+        multi_sched.update_connector_output(out2)
+        assert "r1" in sched._stage3_finished_sends
+        assert sched._stage3_draining_sends == {"r1"}
+        assert multi_sched.has_pending_push_work() is True
+
+        # Step 3: rank 0 finishes P2P, rank 1 still live -> union keeps r1 live.
+        eng0.poll_stats.return_value = (["r1"], [], [])
+        out3 = _step_aggregate()
+        assert out3.finished_sending is None
+        assert "r1" not in packed0.send_rows
+        assert "r1" in packed1.send_rows
+        multi_sched.update_connector_output(out3)
+        assert "r1" in sched._stage3_finished_sends
+        assert multi_sched.has_pending_push_work() is True
+
+        # Step 4: rank 1 finishes P2P -> empty snapshot survives MultiConnector +
+        # KVOutputAggregator and clears dedup & keepalive.
+        eng0.poll_stats.return_value = ([], [], [])
+        eng1.poll_stats.return_value = (["r1"], [], [])
+        out4 = _step_aggregate()
+        assert out4.kv_connector_worker_meta == MultiKVConnectorWorkerMetadata(
+            metadata=(None, tc._PackedStage3WirePending(live=set()))
+        )
+        assert "r1" not in packed1.send_rows
+        multi_sched.update_connector_output(out4)
+        assert "r1" not in sched._stage3_finished_sends
+        assert sched._stage3_draining_sends == set()
+        assert multi_sched.has_pending_push_work() is False
+
+        # Same-step early+wire completion driven through real workers immediately
+        # retires _stage3_finished_sends without entering keepalive.
+        meta_same = _publish("r_same", [12, 13])
+        w0.process_send_load(meta_same)
+        w1.process_send_load(meta_same)
+        w0.wait_for_packed_sends()
+        w1.wait_for_packed_sends()
+        eng0.poll_stats.return_value = (["r_same"], [], [])
+        eng1.poll_stats.return_value = (["r_same"], [], [])
+        out_same = _step_aggregate()
+        assert out_same.finished_sending == {"r_same"}
+        assert out_same.kv_connector_worker_meta == MultiKVConnectorWorkerMetadata(
+            metadata=(None, tc._PackedStage3WirePending(live=set()))
+        )
+        multi_sched.update_connector_output(out_same)
+        assert "r_same" not in sched._stage3_finished_sends
+        assert multi_sched.has_pending_push_work() is False
+
+        # Already-cancelled registration driven through real workers immediately
+        # retires _stage3_finished_sends without entering keepalive.
+        eng0.poll_stats.return_value = ([], [], [])
+        eng1.poll_stats.return_value = ([], [], [])
+        cancel_err = RuntimeError("Request block registration was cancelled")
+        fac0.register_request_blocks.side_effect = cancel_err
+        fac1.register_request_blocks.side_effect = cancel_err
+        meta_cancel = _publish("r_acancel", [14, 15])
+        w0.process_send_load(meta_cancel)
+        w1.process_send_load(meta_cancel)
+        w0.wait_for_packed_sends()
+        w1.wait_for_packed_sends()
+        fac0.register_request_blocks.side_effect = None
+        fac1.register_request_blocks.side_effect = None
+        out_cancel = _step_aggregate()
+        assert out_cancel.finished_sending == {"r_acancel"}
+        multi_sched.update_connector_output(out_cancel)
+        assert "r_acancel" not in sched._stage3_finished_sends
+        assert multi_sched.has_pending_push_work() is False
+
+        # complete_request_blocks RPC failure retry keeps r_rpc live in
+        # worker_meta and logs raiden_stage3_sender_complete only once.
+        caplog.clear()
+        meta_rpc = _publish("r_rpc", [20, 21])
+        w0.process_send_load(meta_rpc)
+        w0.wait_for_packed_sends()
+        assert w0.get_finished() == ({"r_rpc"}, set())
+        fac0.complete_request_blocks.side_effect = RuntimeError("rpc transient")
+        eng0.poll_stats.return_value = (["r_rpc"], [], [])
+        with pytest.raises(RuntimeError, match="rpc transient"):
+            w0.get_finished()
+        assert c0.build_connector_worker_meta() == tc._PackedStage3WirePending(
+            live={"r_rpc"}
+        )
+        assert len(self._json_events(caplog, "raiden_stage3_sender_complete")) == 1
+
+        # Retry succeeds -> clears live without duplicate sender_complete log.
+        fac0.complete_request_blocks.side_effect = None
+        assert w0.get_finished() == (set(), set())
+        assert c0.build_connector_worker_meta() == tc._PackedStage3WirePending(
+            live=set()
+        )
+        assert len(self._json_events(caplog, "raiden_stage3_sender_complete")) == 1
+
+    def test_exclusion_gates_block_early_release(self, monkeypatch):
+        """Early release stays disabled for send_completion and slice_pages > 0,
+        and packed staging fails fast on unsupported register_ahead metadata."""
+        from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
+            RaidenSendOutcome,
+        )
+
+        # Gate A: send_completion_enabled -> no early release, emits RaidenSendResults.
+        w_sc, eng_sc, _fac_sc, _p_sc, _ev_sc, _cfg_sc = self._make_producer(
+            monkeypatch, packed_rows=4, async_scheduling=True, send_completion=True
+        )
+        c_sc = tc.TPUConnector.__new__(tc.TPUConnector)
+        c_sc.connector_worker = w_sc
+        c_sc.connector_scheduler = None
+        m_sc = TPUConnectorMetadata()
+        m_sc.reqs_to_send["r_sc"] = SendMeta(
+            uuid=801, local_block_ids=[1, 2], num_tokens=1024, expiration_time=9e9
+        )
+        w_sc.process_send_load(m_sc)
+        w_sc.wait_for_packed_sends()
+        assert w_sc.get_finished() == (set(), set())
+        assert c_sc.build_connector_worker_meta() is None
+        eng_sc.poll_stats.return_value = (["r_sc"], [], [])
+        assert w_sc.get_finished() == ({"r_sc"}, set())
+        res_sc = c_sc.build_connector_worker_meta()
+        assert isinstance(res_sc, tc.RaidenSendResults)
+        assert res_sc.outcomes == {"r_sc": RaidenSendOutcome.SUCCESS}
+
+        # Gate B: slice_pages > 0 -> disabled even for a short 1-slice request.
+        w_sl, eng_sl, _fac_sl, _p_sl, _ev_sl, _cfg_sl = self._make_producer(
+            monkeypatch, packed_rows=4, slice_pages=2, async_scheduling=True
+        )
+        m_sl = TPUConnectorMetadata()
+        m_sl.reqs_to_send["r_short"] = SendMeta(
+            uuid=802, local_block_ids=[3], num_tokens=512, expiration_time=9e9
+        )
+        w_sl.process_send_load(m_sl)
+        w_sl.wait_for_packed_sends()
+        assert w_sl.get_finished() == (set(), set())
+        assert w_sl.take_worker_meta() is None
+        eng_sl.poll_stats.return_value = (["r_short"], [], [])
+        assert w_sl.get_finished() == ({"r_short"}, set())
+
+        # Gate C: register_ahead fails fast under packed staging.
+        w_ah, *_ = self._make_producer(
+            monkeypatch, packed_rows=4, slice_pages=0, async_scheduling=False
+        )
+        m_ah = TPUConnectorMetadata()
+        m_ah.reqs_to_send["r_ahead"] = SendMeta(
+            uuid=803,
+            local_block_ids=[4, 5],
+            num_tokens=1024,
+            expiration_time=9e9,
+            registered_ahead=True,
+        )
+        with pytest.raises(NotImplementedError, match="register-ahead"):
+            w_ah.process_send_load(m_ah)
+
+    def test_sync_backpressure_early_releases_only_packed_sends(self, monkeypatch):
+        """Sync packed sends early-release only requests that fit in staging;
+        queued sends wait until staging rows free and then report once."""
+        w, eng, _fac, packed, _ev, _cfg = self._make_producer(
+            monkeypatch, packed_rows=4, slice_pages=0, async_scheduling=False
+        )
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["req1"] = SendMeta(
+            uuid=901, local_block_ids=[1, 2, 3], num_tokens=1536, expiration_time=9e9
+        )
+        meta.reqs_to_send["req2"] = SendMeta(
+            uuid=902, local_block_ids=[4, 5], num_tokens=1024, expiration_time=9e9
+        )
+        w.process_send_load(meta)
+
+        # req1 packed & early-released; req2 queued in pending_sends (NOT reported).
+        assert list(packed.pending_send_ids) == ["req2"]
+        assert w.get_finished() == ({"req1"}, set())
+        assert w.take_worker_meta() == tc._PackedStage3WirePending(live={"req1"})
+
+        # Native terminal for req1 frees rows -> drains & early-releases req2 once.
+        eng.poll_stats.return_value = (["req1"], [], [])
+        assert w.get_finished() == ({"req2"}, set())
+        assert "req1" not in packed.send_rows
+        assert "req2" in packed.send_rows
+        assert w.take_worker_meta() == tc._PackedStage3WirePending(live={"req2"})
+
+        # Native terminal for req2 frees rows and emits empty snapshot.
+        eng.poll_stats.return_value = (["req2"], [], [])
+        assert w.get_finished() == (set(), set())
+        assert packed.rows.num_free == 4
+        assert w.take_worker_meta() == tc._PackedStage3WirePending(live=set())
