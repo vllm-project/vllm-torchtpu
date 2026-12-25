@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Build diff-aware selection's step -> code map from one build's recordings.
+
+A Nightly of main's tests and integration steps record which code they run
+(record_env.sh; .buildkite/README.md, "Recording which code each step runs")
+and upload it under diff_aware_recordings/fnrec/<step key>/<parallel job>/,
+with a <pod>/ level for multi-pod steps. This folds one build's files into a
+JSON map: for each step, every function of the package and of tests/ that any
+of its processes entered, plus the step's health. Milestone 3's selector reads
+the map; a step whose `thin` list is not empty may only say "run", never
+"skip".
+
+Nothing here lists steps. The steps are whatever recorded, a step's job count
+comes from its recordings' headers, its TPU generation from tpu_generations.py
+and its PR name from pipeline_tests.yml, and whether it passed from Buildkite.
+
+    python3 build_map.py DOWNLOAD_DIR --commit SHA --outcomes-from-agent \
+        --out diff_aware_map.json
+
+Stdlib only, like bootstrap.py: it runs on the cpu queue.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+import tpu_generations  # noqa: E402
+
+MAP_VERSION = 1
+# Where record_env.sh uploads, relative to the download directory.
+RECORDINGS_DIR = pathlib.PurePosixPath("diff_aware_recordings/fnrec")
+# The file whose PR steps a Nightly step can stand for (see pr_name).
+TESTS_PIPELINE = ".buildkite/pipeline_tests.yml"
+_KEY_RE = re.compile(r"""^[ \t-]*key:[ \t]*["']?([A-Za-z0-9_-]+)""", re.MULTILINE)
+_NIGHTLY_SUFFIX = "_nightly"
+_PR_SUFFIX = "_pr"
+# The build this map came from, as Buildkite names it.
+_BUILD_ENV = (
+    "BUILDKITE_PIPELINE_SLUG",
+    "BUILDKITE_BUILD_NUMBER",
+    "BUILDKITE_BUILD_URL",
+)
+
+
+def _fields(parts: Iterable[str]) -> dict[str, str]:
+    return dict(p.split("=", 1) for p in parts if "=" in p)
+
+
+def _int(value: str | None) -> int | None:
+    try:
+        return int(value) if value else None
+    except ValueError:
+        return None
+
+
+@dataclass
+class Process:
+    """One fnrec process file (fnrec.py writes one per process)."""
+
+    header: dict[str, str] = field(default_factory=dict)
+    root: str = ""
+    tests_root: str = ""
+    functions: list[tuple[str, str]] = field(default_factory=list)
+    clean_exit: bool = False
+    errors: int = 0
+
+    @property
+    def job_count(self) -> int | None:
+        return _int(self.header.get("BUILDKITE_PARALLEL_JOB_COUNT"))
+
+    @property
+    def retry(self) -> int:
+        return _int(self.header.get("BUILDKITE_RETRY_COUNT")) or 0
+
+
+def read_process(path: pathlib.Path) -> Process:
+    """Read one process file to its end.
+
+    A file without `#end` is read like any other: fnrec writes each record as
+    it happens, and a process that was killed rather than exiting (a torn-down
+    peer pod, a worker stopped at shutdown) simply never wrote that last line.
+    """
+    proc = Process()
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.split("\t")
+        tag = parts[0]
+        if tag == "#start":
+            proc.header = _fields(parts[1:])
+            proc.root = proc.root or proc.header.get("root", "")
+        elif tag == "#root" and len(parts) > 1 and parts[1]:
+            proc.root = parts[1]
+        elif tag == "#tests" and len(parts) > 1 and parts[1]:
+            proc.tests_root = parts[1]
+        elif tag in ("#stat", "#end"):
+            # Running totals, so the last one counts, not their sum.
+            proc.errors = max(proc.errors, _int(_fields(parts[1:]).get("errors")) or 0)
+            proc.clean_exit = proc.clean_exit or tag == "#end"
+        elif not tag.startswith("#") and len(parts) == 3:
+            proc.functions.append((parts[0], parts[1]))
+    return proc
+
+
+class RepoPaths:
+    """Turn a recorded absolute filename into a path in this checkout.
+
+    The package directory is found in the checkout by the recorded root's
+    name (`src/<name>` or `<name>`), and tests/ by the recorded tests root's
+    name, so the map names files the way a PR diff does wherever the
+    recording ran.
+    """
+
+    def __init__(self, repo: pathlib.Path) -> None:
+        self._repo = repo
+        self._dirs: dict[str, str | None] = {}
+
+    def _in_repo(
+        self, recorded_root: str, candidates: Callable[[str], Iterable[str]]
+    ) -> str | None:
+        name = pathlib.PurePosixPath(recorded_root.rstrip("/")).name
+        if name not in self._dirs:
+            self._dirs[name] = next(
+                (c for c in candidates(name) if (self._repo / c).is_dir()), None
+            )
+        return self._dirs[name]
+
+    def repo_path(self, filename: str, proc: Process) -> str | None:
+        for recorded, candidates in (
+            (proc.root, lambda n: (f"src/{n}", n)),
+            (proc.tests_root, lambda n: (n,)),
+        ):
+            base = recorded if recorded.endswith("/") else recorded + "/"
+            if recorded and filename.startswith(base):
+                directory = self._in_repo(base, candidates)
+                if directory is None:
+                    return None
+                return f"{directory}/{filename[len(base) :]}"
+        return None
+
+
+def collect(
+    download: pathlib.Path,
+) -> dict[str, dict[str, dict[str, list[pathlib.Path]]]]:
+    """step key -> parallel job -> pod ("" for a single-pod step) -> files."""
+    base = download / RECORDINGS_DIR
+    steps: dict[str, dict[str, dict[str, list[pathlib.Path]]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(list))
+    )
+    if not base.is_dir():
+        return {}
+    for path in sorted(base.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(base).parts
+        if len(rel) not in (3, 4):
+            continue
+        pod = rel[2] if len(rel) == 4 else ""
+        steps[rel[0]][rel[1]][pod].append(path)
+    return steps
+
+
+def _read_pytest(path: pathlib.Path, totals: dict[str, int]) -> None:
+    """Add fnrec_pytest's session rows to `totals`."""
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("event") == "collected":
+            totals["collected_sessions"] += 1
+        elif row.get("event") == "session":
+            totals["sessions"] += 1
+            for key in ("passed", "failed", "errors", "skipped"):
+                if isinstance(row.get(key), int):
+                    totals[key] += row[key]
+
+
+def build_step(
+    jobs: Mapping[str, Mapping[str, list[pathlib.Path]]],
+    paths: RepoPaths,
+    outcome: str | None,
+) -> dict[str, Any]:
+    """One step's row: its functions and its health."""
+    functions: dict[str, set[str]] = defaultdict(set)
+    tests: dict[str, int] = defaultdict(int)
+    expected_jobs = 1
+    pods_by_job: dict[int, list[str]] = {}
+    processes = clean_exits = recorder_errors = 0
+    retries: set[int] = set()
+    for job, pods in jobs.items():
+        job_index = _int(job)
+        if job_index is None:
+            continue
+        pods_by_job[job_index] = sorted(p for p in pods if p)
+        for files in pods.values():
+            for path in files:
+                if path.name.startswith("pytest.") and path.suffix == ".jsonl":
+                    _read_pytest(path, tests)
+                if not (path.name.startswith("fn.") and path.suffix == ".txt"):
+                    continue
+                proc = read_process(path)
+                processes += 1
+                clean_exits += proc.clean_exit
+                recorder_errors += proc.errors
+                retries.add(proc.retry)
+                if proc.job_count:
+                    expected_jobs = max(expected_jobs, proc.job_count)
+                for filename, qualname in proc.functions:
+                    repo_path = paths.repo_path(filename, proc)
+                    if repo_path is not None:
+                        functions[repo_path].add(qualname)
+
+    all_pods = sorted({p for pods in pods_by_job.values() for p in pods})
+    health: dict[str, Any] = {
+        "outcome": outcome,
+        "jobs_expected": expected_jobs,
+        "jobs_seen": sorted(pods_by_job),
+        "pods": all_pods,
+        "processes": processes,
+        "clean_exits": clean_exits,
+        "recorder_errors": recorder_errors,
+        "retries": sorted(retries),
+        "tests": dict(tests),
+        "files": len(functions),
+        "functions": sum(len(v) for v in functions.values()),
+    }
+    health["thin"] = thin_reasons(health, pods_by_job)
+    return {
+        "functions": {p: sorted(names) for p, names in sorted(functions.items())},
+        "health": health,
+        "healthy": not health["thin"],
+    }
+
+
+def thin_reasons(
+    health: Mapping[str, Any], pods_by_job: Mapping[int, list[str]]
+) -> list[str]:
+    """Why a step's row is too weak to skip the step on. Empty means healthy.
+
+    A thin row may still say "run", never "skip" (as upstream ci-infra's
+    table builder rules). No rule asks for `#end` in every file: about a
+    quarter of a healthy step's processes are killed rather than exiting.
+    """
+    reasons = []
+    if health["outcome"] is None:
+        reasons.append("step outcome unknown")
+    elif health["outcome"] != "passed":
+        reasons.append(f"step outcome {health['outcome']}")
+    missing = sorted(set(range(health["jobs_expected"])) - set(health["jobs_seen"]))
+    if missing:
+        reasons.append(f"parallel jobs missing: {missing}")
+    if health["pods"]:
+        if len(health["pods"]) < 2:
+            reasons.append(f"only one pod recorded: {health['pods'][0]}")
+        for job, pods in sorted(pods_by_job.items()):
+            if absent := sorted(set(health["pods"]) - set(pods)):
+                reasons.append(f"job {job} is missing pods {absent}")
+    if not health["functions"]:
+        reasons.append("recorded no functions")
+    if health["processes"] and not health["clean_exits"]:
+        reasons.append("no process exited cleanly")
+    if health["tests"].get("sessions") and not health["tests"].get("passed"):
+        reasons.append("no test passed")
+    return reasons
+
+
+def split_generation(step_key: str) -> tuple[str, str]:
+    """(TPU generation name, key without its prefix); "" when it has none."""
+    for gen in tpu_generations.TPU_GENERATIONS_BY_NAME.values():
+        if step_key.startswith(gen.key_prefix):
+            return gen.name, step_key[len(gen.key_prefix) :]
+    return "", step_key
+
+
+def pr_keys(repo: pathlib.Path) -> set[str]:
+    """The step keys pipeline_tests.yml defines (no generation prefix)."""
+    path = repo / TESTS_PIPELINE
+    try:
+        return set(_KEY_RE.findall(path.read_text(encoding="utf-8")))
+    except OSError:
+        return set()
+
+
+def pr_name(key: str, keys: set[str]) -> str:
+    """The PR step a Nightly step stands for: `<x>_nightly` is `<x>_pr` when
+    pipeline_tests.yml has that step, else the key as is.
+
+    The Nightly step runs the PR step's tests and more (its marker filter
+    keeps the nightly ones), so it can only credit the PR step with too much
+    code, which runs it more often, never less.
+    """
+    if key.endswith(_NIGHTLY_SUFFIX):
+        twin = key[: -len(_NIGHTLY_SUFFIX)] + _PR_SUFFIX
+        if twin in keys:
+            return twin
+    return key
+
+
+def build_map(
+    download: pathlib.Path,
+    *,
+    repo: pathlib.Path,
+    commit: str,
+    outcomes: Mapping[str, str],
+    build: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """The map: {version, commit, build, generations: {gen: {step: row}}}."""
+    paths = RepoPaths(repo)
+    keys = pr_keys(repo)
+    generations: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    for step_key, jobs in sorted(collect(download).items()):
+        gen, key = split_generation(step_key)
+        name = pr_name(key, keys)
+        row = build_step(jobs, paths, outcomes.get(step_key))
+        row["recorded_as"] = [step_key]
+        if name in generations[gen]:
+            # Two recorded steps stand for one PR step. Keep the union, and
+            # never skip on it.
+            other = generations[gen][name]
+            for path, names in row["functions"].items():
+                other["functions"][path] = sorted(
+                    set(other["functions"].get(path, [])) | set(names)
+                )
+            other["recorded_as"] += row["recorded_as"]
+            other["health"]["thin"].append(
+                f"recorded as several steps: {other['recorded_as']}"
+            )
+            other["healthy"] = False
+            continue
+        generations[gen][name] = row
+    return {
+        "version": MAP_VERSION,
+        "commit": commit,
+        "build": dict(build or {}),
+        "generations": {
+            g: dict(sorted(s.items())) for g, s in sorted(generations.items())
+        },
+    }
+
+
+def agent_outcomes(
+    step_keys: Iterable[str],
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, str]:
+    """Each step's outcome in this build, from `buildkite-agent step get`.
+
+    A step the agent cannot answer for is left out, which the map reads as
+    "outcome unknown", so the step is never skipped on.
+    """
+    outcomes = {}
+    for key in step_keys:
+        try:
+            proc = run(
+                ["buildkite-agent", "step", "get", "outcome", "--step", key],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        value = (proc.stdout or "").strip()
+        if proc.returncode == 0 and value:
+            outcomes[key] = value
+    return outcomes
+
+
+def summary(step_map: Mapping[str, Any]) -> list[str]:
+    lines = []
+    for gen, steps in step_map["generations"].items():
+        for name, row in steps.items():
+            h = row["health"]
+            status = "healthy" if row["healthy"] else "THIN: " + "; ".join(h["thin"])
+            lines.append(
+                f"{gen or '-'} {name} (recorded as {', '.join(row['recorded_as'])}): "
+                f"{h['functions']} functions in {h['files']} files, jobs "
+                f"{len(h['jobs_seen'])}/{h['jobs_expected']}, pods {h['pods'] or '-'}, "
+                f"{h['processes']} processes ({h['clean_exits']} clean exits), {status}"
+            )
+    return lines
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument(
+        "download", type=pathlib.Path, help="where the recordings were downloaded"
+    )
+    ap.add_argument("--commit", required=True, help="the commit the recordings ran at")
+    ap.add_argument("--repo", type=pathlib.Path, default=pathlib.Path.cwd())
+    ap.add_argument(
+        "--out", type=pathlib.Path, default=pathlib.Path("diff_aware_map.json")
+    )
+    source = ap.add_mutually_exclusive_group()
+    source.add_argument(
+        "--outcomes-from-agent",
+        action="store_true",
+        help="ask buildkite-agent for each recorded step's outcome",
+    )
+    source.add_argument(
+        "--outcomes", type=pathlib.Path, help="a JSON file of step key -> outcome"
+    )
+    args = ap.parse_args(argv)
+
+    recorded = sorted(collect(args.download))
+    if not recorded:
+        print(
+            f"No diff-aware recordings under {args.download / RECORDINGS_DIR}",
+            file=sys.stderr,
+        )
+        return 2
+    if args.outcomes_from_agent:
+        outcomes = agent_outcomes(recorded)
+    elif args.outcomes:
+        outcomes = json.loads(args.outcomes.read_text(encoding="utf-8"))
+    else:
+        outcomes = {}
+    step_map = build_map(
+        args.download,
+        repo=args.repo,
+        commit=args.commit,
+        outcomes=outcomes,
+        build={k: os.environ[k] for k in _BUILD_ENV if os.environ.get(k)},
+    )
+    args.out.write_text(json.dumps(step_map, sort_keys=True) + "\n", encoding="utf-8")
+    print("\n".join(summary(step_map)))
+    print(f"Wrote {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
