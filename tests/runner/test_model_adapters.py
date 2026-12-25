@@ -451,10 +451,9 @@ class _RunnerNS(NS):
     forward_model = TPUModelRunner.forward_model
 
 
-def _spec(method, *, eagle=False, adaptive=False):
+def _spec(method, *, adaptive=False):
     return NS(
         method=method,
-        use_eagle=lambda: eagle,
         enable_adaptive_verification=adaptive,
     )
 
@@ -482,7 +481,7 @@ def test_adapter_supports_one_stage_no_lora_and_the_async_drafter():
     TPUModelRunner._check_model_adapter_support(_support_runner())
     TPUModelRunner._check_model_adapter_support(
         _support_runner(
-            spec=_spec("mtp", eagle=True),
+            spec=_spec("mtp"),
             async_drafter=True,
         )
     )
@@ -492,8 +491,8 @@ def test_adapter_supports_one_stage_no_lora_and_the_async_drafter():
     "kwargs",
     [
         {"pp": 2},
-        {"pp": 2, "spec": _spec("mtp", eagle=True)},
-        {"pp": 2, "spec": _spec("dflash", eagle=True)},
+        {"pp": 2, "spec": _spec("mtp")},
+        {"pp": 2, "spec": _spec("dflash")},
     ],
 )
 def test_pp_adapter_supports_pipeline_and_eagle_spec(kwargs):
@@ -505,9 +504,9 @@ def test_pp_adapter_supports_pipeline_and_eagle_spec(kwargs):
 @pytest.mark.parametrize(
     "kwargs, what",
     [
-        ({"pp": 2, "spec": _spec("ngram", eagle=False)}, "'ngram'"),
+        ({"pp": 2, "spec": _spec("ngram")}, "'ngram'"),
         (
-            {"pp": 2, "spec": _spec("dspark", eagle=True, adaptive=True)},
+            {"pp": 2, "spec": _spec("dspark", adaptive=True)},
             "adaptive verification",
         ),
         ({"pp": 2, "lora": object()}, "LoRA"),
@@ -529,12 +528,12 @@ def test_pp_adapter_still_rejects_unsupported_configurations(kwargs, what):
         ({"lora": object()}, "LoRA"),
         ({"mm": True}, "multimodal inputs"),
         (
-            {"spec": _spec("ngram", eagle=False)},
+            {"spec": _spec("ngram")},
             "'ngram'",
         ),
         (
             {
-                "spec": _spec("dspark", eagle=True, adaptive=True),
+                "spec": _spec("dspark", adaptive=True),
                 "async_drafter": True,
             },
             "adaptive verification",

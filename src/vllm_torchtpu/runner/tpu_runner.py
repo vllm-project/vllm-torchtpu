@@ -6988,7 +6988,7 @@ class TPUModelRunner(GPUModelRunner):
         if self.supports_mm_inputs:
             unsupported.append("multimodal inputs")
         spec = self.speculative_config
-        if spec is not None and not spec.use_eagle():
+        if spec is not None and not use_eagle(spec):
             unsupported.append(f"speculative decoding method {spec.method!r}")
         if spec is not None and spec.enable_adaptive_verification:
             unsupported.append("adaptive verification")

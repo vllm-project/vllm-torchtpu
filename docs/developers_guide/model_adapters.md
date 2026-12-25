@@ -107,10 +107,10 @@ supported. An adapter supports:
 - one pipeline stage by default, or pipeline parallelism (`pipeline_parallel_size > 1`) when the adapter sets `supports_pipeline_parallel = True`,
 - no LoRA,
 - text-only inputs (no multimodal inputs),
-- no speculative decoding, or speculative decoding through the async
-  hidden-state drafter only (`_is_async_drafter`: the methods in
-  `spec_decode.methods.EAGLE_STYLE_METHODS`, DFlash among them), without
-  adaptive verification.
+- no speculative decoding, or speculative decoding through an EAGLE-style
+  async hidden-state drafter only (`spec_decode.methods.use_eagle(spec)`,
+  i.e. `EAGLE_STYLE_METHODS`, DFlash among them), without adaptive
+  verification.
 
 `_dummy_run` also raises `NotImplementedError` for a decode-shaped profile
 (`profile_decode_query_lens`), or for a pipeline hand-off (`through_handoff`)
