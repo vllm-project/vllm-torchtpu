@@ -6105,6 +6105,7 @@ class TPUModelRunner(GPUModelRunner):
             # request on the full logits.
             assert not top_tokens
             logits = self._repetition_penalty.apply(
+                self,
                 logits,
                 self.input_batch,
                 self.requests,
@@ -8503,7 +8504,9 @@ class TPUModelRunner(GPUModelRunner):
             for num_rows in _rotate_precompile_sweep(
                 self.num_reqs_paddings, "repetition_penalty"
             ):
-                out = self._repetition_penalty.warmup(self._dummy_logits(num_rows))
+                out = self._repetition_penalty.warmup(
+                    self, self._dummy_logits(num_rows)
+                )
                 synchronize_tensors(out)
                 logger.info("  -- num_rows: %d", num_rows)
 
