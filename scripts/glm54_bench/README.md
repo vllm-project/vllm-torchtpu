@@ -64,10 +64,14 @@ all hosts if needed and repeat the capacity check. Leave block counts on auto.
   rows per engine. Check the sampled scheduler log and per-engine counters
   for occupancy, draft acceptance, preemption and actual output. Non-dummy
   multihost runs automatically pass `--safetensors-load-strategy=prefetch`.
-  Multihost decode defaults to `TPU_PRECOMPILE_BIGGEST_FIRST=1` and
+  Multihost decode defaults to `USE_MOE_FUSED_EP_KERNEL=1`,
+  `MOE_FUSED_EP_KERNEL_MIN_TOKENS=0`, and `TPU_GLM52_SGL_MOE_DECODE=1`
+  (engaging the EP32 SGL MoE decode kernel on 16- and 48-row steps and
+  fused EP MoE v2 on other buckets, while PP4 prefill keeps the
+  grouped-matmul MoE path), as well as `TPU_PRECOMPILE_BIGGEST_FIRST=1` and
   `TPU_PRECOMPILE_PEER_WAIT_S=3300`. With parallel precompile and peer
   replay enabled, this starts the largest bucket first and gives peers
-  time to reuse it. Set either variable before launch to override it.
+  time to reuse it. Set any of these variables before launch to override it.
   Optional decode flags verified with MTP5 are `TPU_DP_VOCAB_PARALLEL=1`,
   `TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY=1`, `TPU_GREEDY_TOP_TOKENS=1`, and
   `VLLM_TPU_FUSED_DRAFT_LOOP=1` (all default off).
@@ -299,6 +303,10 @@ give each probe a fresh result path.
 | mtp5 | 1 | 2 | 2 | 4 | 8 | 5 |
 | pp4 | 4 | 1 | 1 | 2 | 2 | 0 |
 
+- The `PP=1` modes (`pp1`, `dcp1`, `dcp2`, `mtp5`) default to
+  `USE_MOE_FUSED_EP_KERNEL=1`, `MOE_FUSED_EP_KERNEL_MIN_TOKENS=0`, and
+  `TPU_GLM52_SGL_MOE_DECODE=1` (overridable in the environment before
+  launch), while `pp4` keeps the grouped-matmul MoE path.
 - Repeat a mode with `serve.py --retain-full-kv` to keep all Loop 1 KV while
   preserving its window mask. Compare the probe token IDs at fixed placement.
 - In the three DP4 modes, add `--decode-batch` to **smoke.py** to request
