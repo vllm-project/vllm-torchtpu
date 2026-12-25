@@ -54,7 +54,8 @@ def _preprocess_scalar_data(
 
     Returns:
       sorted_by_validity: original row index of each slot after the stable
-        sort, flattened across partitions and padded to ``row_chunk_size``.
+        sort (mask-padded slots point at the last route), flattened across
+        partitions and padded to ``row_chunk_size``.
       num_src_rows_per_row_partition: valid row count per partition, padded to
         ``num_simd_lanes`` so the kernel can load it as a single vector.
       mask: per output group, whether the group has any valid source row.
@@ -70,6 +71,9 @@ def _preprocess_scalar_data(
     sorted_by_validity += (
         jnp.arange(cfg.num_row_partitions)[:, None] * cfg.row_partition_size
     )
+    # Mask-padded slots read past indices/topk_weights; point them at the last route.
+    if cfg.padded_input_size != cfg.input_size:
+        sorted_by_validity = jnp.minimum(sorted_by_validity, cfg.input_size - 1)
 
     padding = cfg.row_partition_size_padded - cfg.row_partition_size
     sorted_by_validity = jnp.pad(sorted_by_validity, ((0, 0), (0, padding)))
