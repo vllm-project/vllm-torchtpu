@@ -687,6 +687,104 @@ def test_default_layout_accepts_a_layout_blind_kernel_entry(nhd, monkeypatch):
     assert "kv_layout" not in bound.keywords
 
 
+def test_mm_prefix_adapter_op_wiring_and_forward(nhd, monkeypatch):
+    """`use_mm_prefix` exposes `mm_prefix_ranges` as the 10th op operand, keeps
+    separate registry entries, and forwards `attn_metadata.mm_prefix_ranges`."""
+    import inspect
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
+    from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+    from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
+        set_vllm_model_wrapper_context,
+    )
+
+    # 1. With use_mm_prefix=False, mm_prefix_ranges=None is bound into the partial.
+    impl_off = _batched_impl()
+    bound_off = _build_rpa_kernel(impl_off, monkeypatch)
+    assert bound_off.keywords["mm_prefix_ranges"] is None
+
+    # 2. With use_mm_prefix=True, the wrapped fn exposes mm_prefix_ranges as
+    #    the 10th positional operand and forwards it as a keyword to the entry.
+    seen: dict[str, object] = {}
+
+    def fake_entry(*args, **kwargs):
+        seen["args"] = args
+        seen["kwargs"] = kwargs
+        return args[0], args[1]
+
+    impl_on = _batched_impl()
+    impl_on.use_mm_prefix = True
+    monkeypatch.setattr(impl_on, "_kernel_entry", fake_entry)
+    wrapped_on = _build_rpa_kernel(impl_on, monkeypatch)
+    params = list(inspect.signature(wrapped_on).parameters)
+    assert len(params) == 10 and params[-1] == "mm_prefix_ranges"
+    sentinel = object()
+    wrapped_on(*range(9), sentinel)
+    assert seen["args"] == tuple(range(9))
+    assert seen["kwargs"]["mm_prefix_ranges"] is sentinel
+
+    # 3. use_mm_prefix=True and False never collide in the shared registry.
+    registry: dict = {}
+    monkeypatch.setattr(PallasAttentionBackendImpl, "_kernel_registry", registry)
+    monkeypatch.setattr(
+        PallasAttentionBackendImpl,
+        "_select_kernel_mesh",
+        staticmethod(lambda _mesh, _pcp: (object(), object(), None)),
+    )
+
+    class _FakeOp:
+        def register_fake(self, _fn):
+            pass
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.adapter.attention.pallas.jax_op",
+        lambda _name, _fn, **_kw: _FakeOp(),
+    )
+    mesh = SimpleNamespace(shape={"attn_dp": 1, "expert": 1, "model": 1})
+    a, b = _batched_impl(), _batched_impl()
+    b.use_mm_prefix = True
+    with set_vllm_model_wrapper_context(mesh=mesh, vllm_config=None):
+        op_a = a._build_rpa_kernel(None, None, None)
+        op_b = b._build_rpa_kernel(None, None, None)
+    assert op_a is not op_b and len(registry) == 2
+
+    # 4. forward() passes attn_metadata.mm_prefix_ranges as the 10th operand
+    #    iff use_mm_prefix is True.
+    calls: list[tuple] = []
+
+    def stub_kernel(*args):
+        calls.append(args)
+        return args[1]
+
+    ranges_tensor = torch.full((2, 4, 2), -1, dtype=torch.int32)
+    metadata = AttentionMetadata(
+        input_positions=None,
+        block_tables=torch.zeros((2, 4), dtype=torch.int32),
+        seq_lens=torch.zeros((2,), dtype=torch.int32),
+        query_start_loc=torch.zeros((3,), dtype=torch.int32),
+        request_distribution=torch.zeros((3,), dtype=torch.int32),
+        mm_prefix_ranges=ranges_tensor,
+    )
+    q = torch.zeros((4, 2, 128), dtype=torch.bfloat16)
+    k = torch.zeros((4, 1, 128), dtype=torch.bfloat16)
+    kv_cache = torch.zeros((4, 16, 1, 2, 128), dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.adapter.attention.synchronize_tensors",
+        lambda *_a, **_kw: None,
+    )
+    for flag, expected_len in ((False, 9), (True, 10)):
+        calls.clear()
+        impl = _batched_impl()
+        impl.use_mm_prefix = flag
+        monkeypatch.setattr(impl, "_build_rpa_kernel", lambda *_a, **_kw: stub_kernel)
+        with set_vllm_model_wrapper_context(mesh=mesh, vllm_config=None):
+            impl.forward(SimpleNamespace(), q, k, k, kv_cache, metadata)
+        assert len(calls) == 1 and len(calls[0]) == expected_len
+        if flag:
+            assert calls[0][-1] is ranges_tensor
+
+
 def _build_mixed_shared_pool(
     *,
     num_blocks: int,

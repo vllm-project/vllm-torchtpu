@@ -201,6 +201,7 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 | `TPU_SPARSE_MLA_ROPE_LAYOUT` | `"sparsecore"` | Memory layout for Sparse MLA RoPE KV cache (`"sparsecore"` or `"tc"`). |
 | `TPU_SPARSE_MLA_CHUNK_TOKENS` | `None` | Query-token chunk size for Sparse MLA attention (each chunk gathers its tokens' top-k KV rows into one buffer and attends over it; unset keeps the kernel default of `64`). |
 | `USE_RPA_PIPELINED_DMA_STAGING` | `False` | Enables pipelined DMA staging in Ragged Paged Attention. |
+| `VLLM_TPU_MM_PREFIX_MAX_RANGES` | `16` | For models whose image and video tokens attend to each other in both directions (Gemma 3, Gemma 4) on `--attention-backend CUSTOM`: how many image/video spans per request, per prefill step, do so. Spans past this count attend causally, and a warning is logged once. `0` makes every span causal. |
 
 ### Sparse MLA SparseCore gather ring
 

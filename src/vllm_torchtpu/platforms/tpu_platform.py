@@ -1096,6 +1096,17 @@ class TpuPlatform(Platform):
                 )
             selected_backend = AttentionBackendEnum.FLASH_ATTN
         logger.info("Using %s backend.", selected_backend.name)
+        if (
+            attn_selector_config.use_mm_prefix
+            and not selected_backend.get_class().supports_mm_prefix()
+        ):
+            logger.warning_once(
+                "The model expects image and video tokens to attend to each "
+                "other in both directions (mm_prefix), which the %s attention "
+                "backend does not support: they will attend causally and "
+                "output quality may drop. Use --attention-backend CUSTOM.",
+                selected_backend.name,
+            )
         return selected_backend.get_path()
 
     @classmethod

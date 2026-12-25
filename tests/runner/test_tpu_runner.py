@@ -2714,6 +2714,8 @@ class TestInitializeAttentionKernelsThreshold:
         runner = MagicMock(spec=TPUModelRunner)
         runner._attention_kernels_initialized = False
         runner.model = None
+        runner.supports_mm_inputs = False
+        runner._mm_prefix = None
         runner.mesh = MagicMock()
         runner.vllm_config = MagicMock()
         runner.parallel_config = SimpleNamespace(
@@ -2879,6 +2881,55 @@ class TestInitializeAttentionKernelsThreshold:
         assert layers["draft"].impl.decode_query_size == 4
         assert layers["target"].impl.decode_query_size == 4
         assert runner.reorder_batch_threshold == 4
+
+    @pytest.mark.parametrize(
+        ("bidi_mode", "expect_full_opted_in"),
+        [("vision", False), (None, True)],
+        ids=["gemma4_vision_sliding_only", "gemma3_all_layers"],
+    )
+    def test_mm_prefix_layer_opt_in_and_stager_allocation(
+        self, monkeypatch, bidi_mode, expect_full_opted_in
+    ):
+        from vllm_torchtpu.runner import mm_prefix as mm_prefix_mod
+
+        monkeypatch.setattr(mm_prefix_mod.envs, "VLLM_TPU_MM_PREFIX_MAX_RANGES", 8)
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            mm_prefix_mod.logger,
+            "warning_once",
+            lambda msg, *a: warnings.append(msg % a),
+        )
+        runner, layers = self._make_runner(
+            {"sliding": 1, "full": 1, "draft": 1},
+            draft_names=("draft",),
+            draft_tp=2,
+        )
+        runner.supports_mm_inputs = True
+        runner.max_num_reqs = 4
+        runner.device = "cpu"
+        runner.model = SimpleNamespace(
+            mm_prefix_clamp_sliding_window=(bidi_mode == "vision"),
+            modules=lambda: (),
+        )
+        runner.model_config = SimpleNamespace(
+            is_mm_prefix_lm=True,
+            get_sliding_window=lambda: 1024,
+            hf_text_config=SimpleNamespace(use_bidirectional_attention=bidi_mode),
+        )
+        for name, sw in (("sliding", 1024), ("full", None), ("draft", 1024)):
+            layers[name].use_mm_prefix = True
+            layers[name].impl.sliding_window = sw
+            layers[name].impl.use_mm_prefix = False
+            layers[name].impl.mm_prefix_unsupported_reason.return_value = None
+
+        self._run(runner, layers)
+
+        assert layers["sliding"].impl.use_mm_prefix is True
+        assert layers["full"].impl.use_mm_prefix is expect_full_opted_in
+        assert layers["draft"].impl.use_mm_prefix is False
+        assert any("draft" in w for w in warnings)
+        assert isinstance(runner._mm_prefix, mm_prefix_mod.MmPrefixRangeStager)
+        assert runner._mm_prefix.config.max_ranges == 8
 
     def test_narrow_draft_caps_threshold(self):
         """A draft whose tile is narrower than the target's (e.g. an impl that
@@ -3674,6 +3725,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         mamba_slot_read_offsets=None,
         _mamba_ckpt_window=1,
         _prefill_ckpt_units=None,
+        _mm_prefix=None,
         _unified_kv_layout=False,
         empty_slot_mappings={},
         position_ids=torch.zeros(64, dtype=torch.int32),

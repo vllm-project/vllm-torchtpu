@@ -96,6 +96,7 @@ def ref_ragged_paged_attention(
     q_scale: float | None = None,
     k_scale: float | None = None,
     v_scale: float | None = None,
+    mm_prefix_ranges: jax.Array | None = None,
 ):
     if out_dtype is None:
         out_dtype = jnp.float32 if queries.dtype == jnp.float32 else jnp.bfloat16
@@ -178,6 +179,15 @@ def ref_ragged_paged_attention(
         # Non-causal attention sees the whole sequence; a sliding window is
         # symmetric (|q - k| < sliding_window).
         mask = q_span >= kv_span if use_causal_mask else jnp.ones_like(attn, bool)
+        if mm_prefix_ranges is not None:
+            # The tokens of a range attend to each other in both directions.
+            for first, last in np.asarray(mm_prefix_ranges[i]).tolist():
+                if first < last:
+                    in_range = jnp.logical_and(
+                        jnp.logical_and(first <= q_span, q_span <= last),
+                        jnp.logical_and(first <= kv_span, kv_span <= last),
+                    )
+                    mask = jnp.logical_or(mask, in_range)
         if sliding_window is not None:
             mask = jnp.logical_and(mask, q_span < kv_span + sliding_window)
             if not use_causal_mask:
@@ -225,6 +235,7 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
         nan_new_seq_idx: int | None = None,
         mask_invalid_v: bool | None = None,
         use_causal_mask: bool = True,
+        mm_prefix_ranges: list[list[tuple[int, int]]] | None = None,
     ):
         if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
             # Tokens live on the lane dim, so page_size must be a multiple of 128.
@@ -352,6 +363,12 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             "v_scale": v_scale,
             "use_causal_mask": use_causal_mask,
         }
+        if mm_prefix_ranges is not None:
+            max_ranges = max(len(ranges) for ranges in mm_prefix_ranges)
+            padded = np.full((max_num_seq, max_ranges, 2), -1, dtype=np.int32)
+            for seq_idx, ranges in enumerate(mm_prefix_ranges):
+                padded[seq_idx, : len(ranges)] = np.array(ranges).reshape(-1, 2)
+            kwargs["mm_prefix_ranges"] = jnp.array(padded)
 
         expected, expected_kv_cache = ref_ragged_paged_attention(
             *jax.tree.map(lambda x: x.copy(), args),
@@ -767,6 +784,116 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             kv_layout=kv_layout,
             use_causal_mask=False,
             sliding_window=sliding_window,
+        )
+
+    @parameterized.product(
+        dtype=[jnp.float32, jnp.bfloat16],
+        block_sizes=[
+            # (bq_sz, bkv_sz, bq_csz)
+            (64, 256, 32),
+            (60, 48, 30),
+        ],
+        kv_layout=[
+            configs.KVLayout.HEAD_ALONG_SUBLANE,
+            configs.KVLayout.SEQ_ALONG_LANE,
+        ],
+        sliding_window=[None, 5, 128],
+        distribution=[(0, 0, 6), (2, 2, 6)],
+    )
+    def test_ragged_paged_attention_mm_prefix(
+        self, dtype, block_sizes, kv_layout, sliding_window, distribution
+    ):
+        # The tokens of each range attend to each other in both directions, so
+        # a Q tile inside a range visits KV tiles past its diagonal, up to the
+        # range's last token. Ranges cross Q block and KV tile boundaries, begin
+        # in already-cached KV (seq 2: kv_cache_len=136, range starts at 120),
+        # sit back to back, and end at the sequence's last token; a sliding
+        # window still bounds backward distance.
+        # Both q_len=1 sequences come first so distribution=(2, 2, 6) exercises
+        # the DECODE stage (cfgs.mm_ranges == 0) alongside MIXED sequences
+        # reading the flat range table at non-zero s_idx offsets.
+        seq_lens = [(1, 129), (1, 18), (192, 328), (64, 64), (7, 300), (130, 515)]
+        mm_prefix_ranges = [
+            [],
+            [],
+            [(120, 200), (210, 327)],
+            [(3, 40), (41, 60)],
+            [(294, 298)],
+            [(385, 400), (401, 470), (500, 514)],
+        ]
+        bq_sz, bkv_sz, bq_csz = block_sizes
+        self._test_ragged_paged_attention(
+            seq_lens,
+            (32, 8),
+            128,
+            16,
+            dtype,
+            dtype,
+            1000,
+            bq_sz=bq_sz,
+            bkv_sz=bkv_sz,
+            bq_csz=bq_csz,
+            kv_layout=kv_layout,
+            sliding_window=sliding_window,
+            distribution=jnp.array(distribution, dtype=jnp.int32),
+            mm_prefix_ranges=mm_prefix_ranges,
+        )
+
+    def test_ragged_paged_attention_mm_prefix_differs_from_causal(self):
+        # Must-fail control: using the same uniform [0, 1) input distribution
+        # and fp32 tolerance (0.15) as `_test_ragged_paged_attention`, a kernel
+        # that ignores `mm_prefix_ranges` fails the reference check while the
+        # bidirectional kernel passes it.
+        if not jtu.is_device_tpu_at_least(version=4):
+            self.skipTest("Expect TPUv4+")
+        rng = np.random.default_rng(1234)
+        q = jnp.array(rng.random((64, 32, 128), dtype=np.float32))
+        k = jnp.array(rng.random((64, 8, 128), dtype=np.float32))
+        v = jnp.array(rng.random((64, 8, 128), dtype=np.float32))
+        kv_cache = jnp.zeros((16, 16, 16, 1, 128), jnp.float32)
+        kv_lens = jnp.array([64, 0], jnp.int32)
+        page_indices = jnp.arange(16, dtype=jnp.int32)
+        cu_q_lens = jnp.array([0, 64, 64], jnp.int32)
+        distribution = jnp.array([0, 0, 1], jnp.int32)
+        mm_ranges = jnp.array([[[4, 59]], [[-1, -1]]], jnp.int32)
+        ref_out, _ = ref_ragged_paged_attention(
+            q,
+            k,
+            v,
+            kv_cache.copy(),
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            mm_prefix_ranges=mm_ranges,
+        )
+        causal_out, _ = wrapper.ragged_paged_attention(
+            q,
+            k,
+            v,
+            kv_cache.copy(),
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+        )
+        bidi_out, _ = wrapper.ragged_paged_attention(
+            q,
+            k,
+            v,
+            kv_cache.copy(),
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+            mm_prefix_ranges=mm_ranges,
+        )
+        tol = 0.15
+        self.assertAllClose(bidi_out, ref_out, atol=tol, rtol=tol)
+        self.assertFalse(
+            np.allclose(np.asarray(causal_out), np.asarray(ref_out), atol=tol, rtol=tol)
         )
 
     @parameterized.product(

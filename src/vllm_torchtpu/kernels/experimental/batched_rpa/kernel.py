@@ -230,6 +230,10 @@ class StitchMetadata:
     new_kv_len_start: list[jax.Array]
 
 
+# Start of an empty mm range slot, relative to a Q block: past every query.
+_NO_QUERY = 1 << 30
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class ComputeMetadata:
@@ -238,6 +242,10 @@ class ComputeMetadata:
     causal_offset: list[jax.Array]
     local_k_start: list[jax.Array] | None = None
     local_k_end: list[jax.Array] | None = None
+    # Per lane, then per mm range: the range's first position relative to the
+    # Q block and its last relative to the KV tile.
+    mm_q_start: list[list[jax.Array]] | None = None
+    mm_k_end: list[list[jax.Array]] | None = None
 
 
 def _tile_kv_len(stitch_meta: StitchMetadata, b_idx: int) -> jax.Array:
@@ -328,6 +336,7 @@ def fetch_compute_metadata(
     schedule_ref: schedule.RpaSchedule,
     q_offsets_ref: jax.Ref,
     kv_cache_lens_ref: jax.Ref,
+    mm_ranges_ref: jax.Ref | None = None,
     *,
     cfgs: configs.RpaConfigs,
 ) -> ComputeMetadata:
@@ -339,12 +348,16 @@ def fetch_compute_metadata(
         q_offsets_ref: Query offset per sequence.
         kv_cache_lens_ref: Cached KV length per sequence. Only read when the
             attention scope needs `local_k_end`.
+        mm_ranges_ref: [num_seqs * mm_ranges * 2]. Each sequence's mm ranges;
+            see `wrapper.ragged_paged_attention`. Only read with mm ranges.
         cfgs: Kernel configs.
 
     Returns:
         The mask intervals for every batch element in this step.
     """
     causal_offset_list = []
+    mm_q_start_list = [] if cfgs.mm_ranges else None
+    mm_k_end_list = [] if cfgs.mm_ranges else None
     local_k_start_list = (
         []
         if cfgs.serve.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY
@@ -372,11 +385,26 @@ def fetch_compute_metadata(
         if local_k_end_list is not None:
             kv_cache_len_val = jnp.where(is_valid, kv_cache_lens_ref[s_idx], 0)
             local_k_end_list.append(kv_cache_len_val - k_id)
+        if mm_q_start_list is not None and mm_k_end_list is not None:
+            assert mm_ranges_ref is not None
+            row = jnp.where(is_valid, s_idx, 0) * cfgs.mm_ranges
+            q_starts = []
+            k_ends = []
+            for i in range(cfgs.mm_ranges):
+                start = mm_ranges_ref[(row + i) * 2]
+                end = mm_ranges_ref[(row + i) * 2 + 1]
+                # An empty slot (start >= end) starts past every query.
+                q_starts.append(jnp.where(start < end, start - q_base, _NO_QUERY))
+                k_ends.append(end - k_id)
+            mm_q_start_list.append(q_starts)
+            mm_k_end_list.append(k_ends)
 
     return ComputeMetadata(
         causal_offset=causal_offset_list,
         local_k_start=local_k_start_list,
         local_k_end=local_k_end_list,
+        mm_q_start=mm_q_start_list,
+        mm_k_end=mm_k_end_list,
     )
 
 
@@ -391,8 +419,10 @@ def generate_mask(
     """Generates the per-batch-lane QK masks.
 
     Causal attention combines the causal, sliding-window and attention-scope
-    masks. Non-causal attention bounds keys by the tile's valid KV count and,
-    with a sliding window, covers keys with `|q - k| < sliding_window`.
+    masks. A query inside an mm range also sees the later keys of that range;
+    the sliding window still bounds how far back it sees. Non-causal attention
+    bounds keys by the tile's valid KV count and, with a sliding window, covers
+    keys with `|q - k| < sliding_window`.
     """
     b, k_heads, tq, s = shape
 
@@ -407,6 +437,10 @@ def generate_mask(
     q_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 1)
     q_iota //= cfgs.aligned_num_q_heads_per_kv_head
     q_kv_diff = q_iota - kv_iota
+    q_local = None
+    if step_meta.mm_q_start is not None:
+        q_local = lax.broadcasted_iota(jnp.int32, (1, tq, 1), 1)
+        q_local //= cfgs.aligned_num_q_heads_per_kv_head
 
     masks = []
     for b_idx in range(b):
@@ -425,6 +459,20 @@ def generate_mask(
             mask_b = q_kv_diff >= offset
         else:
             mask_b = kv_iota < _tile_kv_len(stitch_meta, b_idx)
+
+        if step_meta.mm_q_start is not None and step_meta.mm_k_end is not None:
+            assert q_local is not None
+            # Ranges are sorted and disjoint, so the last one that starts at or
+            # before a query is the only one that can hold it; a query past
+            # that range's end gains nothing over the causal mask. Later keys
+            # have no causal bound, so stop them at the tile's valid KV count.
+            reach = jnp.full((1, tq, 1), -1, dtype=jnp.int32)
+            for q_start, k_end in zip(
+                step_meta.mm_q_start[b_idx], step_meta.mm_k_end[b_idx]
+            ):
+                reach = jnp.where(q_local >= q_start - bq_start, k_end, reach)
+            reach = jnp.minimum(reach, _tile_kv_len(stitch_meta, b_idx) - 1)
+            mask_b = jnp.logical_or(mask_b, kv_iota <= reach)
 
         if sliding_window is not None:
             mask_b = jnp.logical_and(mask_b, q_kv_diff < sliding_window + offset)
@@ -461,6 +509,7 @@ def rpa_body(
     q_offsets_ref: jax.Ref,
     kv_cache_lens_ref: jax.Ref,
     kv_new_lens_ref: jax.Ref,
+    mm_ranges_ref: jax.Ref | None = None,
     # Configs.
     cfgs: configs.RpaConfigs,
     # DMA-issue hooks. Both only start copies; the matching waits live in
@@ -528,6 +577,7 @@ def rpa_body(
         schedule_ref,
         q_offsets_ref,
         kv_cache_lens_ref,
+        mm_ranges_ref,
         cfgs=cfgs,
     )
 
@@ -837,6 +887,8 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
         name += f"-sw{cfgs.model.sliding_window}"
     if not cfgs.model.causal:
         name += "-nc"
+    if cfgs.mm_ranges:
+        name += f"-mm{cfgs.mm_ranges}"
     return name
 
 
@@ -866,6 +918,7 @@ def rpa_kernel(
     *,
     cfgs: configs.RpaConfigs,
     computer_cls: type[schedule.BaseMetadataComputer] = schedule.BaseMetadataComputer,
+    mm_ranges: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
     """Perform batched ragged paged attention with scheduler data.
 
@@ -889,6 +942,9 @@ def rpa_kernel(
             concatenated along num kv heads dim.
         lse_hbm: pre-allocated buffer for LSE output. None when return_lse=False.
         cfgs: Configuration of the kernel.
+        mm_ranges: [num_seqs * mm_ranges * 2]. Each sequence's mm ranges; see
+            `wrapper.ragged_paged_attention`. Set if and only if
+            `cfgs.mm_ranges` is nonzero.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -914,6 +970,8 @@ def rpa_kernel(
         o_hbm_ref: jax.Ref,
         o_kv_cache_hbm_ref: jax.Ref,
         o_lse_hbm_ref: jax.Ref | None = None,
+        *,
+        mm_ranges_ref: jax.Ref | None = None,
     ):
         del o_kv_cache_hbm_ref
         if o_lse_hbm_ref is not None:
@@ -1050,6 +1108,7 @@ def rpa_kernel(
                         q_offsets_ref=q_offsets_ref,
                         kv_cache_lens_ref=kv_cache_lens_ref,
                         kv_new_lens_ref=kv_new_lens_ref,
+                        mm_ranges_ref=mm_ranges_ref,
                         cfgs=cfgs,
                         start_next_fetch=start_next_fetch,
                         start_kv_writeback=start_kv_writeback,
@@ -1082,6 +1141,18 @@ def rpa_kernel(
         kv_cache_lens,
         kv_new_lens,
     )
+    assert (mm_ranges is not None) == bool(cfgs.mm_ranges)
+    if mm_ranges is not None:
+        scalar_prefetches += (mm_ranges,)
+
+    def pipeline_fn(*refs):
+        # The mm ranges, if any, are the last scalar prefetch.
+        if mm_ranges is None:
+            return ragged_paged_attention_pipeline(*refs)
+        return ragged_paged_attention_pipeline(
+            *refs[:4], *refs[5:], mm_ranges_ref=refs[4]
+        )
+
     num_scalar_prefetch = len(scalar_prefetches)
     num_active_scalers = len(scalar_prefetches)
 
@@ -1098,7 +1169,7 @@ def rpa_kernel(
         )
 
     return pl.pallas_call(
-        ragged_paged_attention_pipeline,
+        pipeline_fn,
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=num_scalar_prefetch,
@@ -1126,10 +1197,7 @@ def rpa_kernel(
         name=get_kernel_name(cfgs),
         metadata=get_kernel_metadata(cfgs),
     )(
-        cu_q_lens,
-        q_offsets,
-        kv_cache_lens,
-        kv_new_lens,
+        *scalar_prefetches,
         schedule_hbm,
         q_hbm,
         new_kv_hbm,

@@ -229,6 +229,7 @@ def _runner_bound_draft_impl(draft_tp: int) -> Any:
     runner = MagicMock(spec=TPUModelRunner)
     runner._attention_kernels_initialized = False
     runner.model = None
+    runner.supports_mm_inputs = False
     runner.mesh = MagicMock()
     runner.vllm_config = MagicMock()
     # Export requires the draft's tp to equal the target's
