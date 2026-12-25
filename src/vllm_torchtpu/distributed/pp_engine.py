@@ -39,7 +39,10 @@ from typing import Any, cast
 
 from vllm.logger import init_logger
 
+from vllm_torchtpu import envs
+
 logger = init_logger(__name__)
+_orig_worker_init_message_queues: Callable[..., Any] | None = None
 
 
 def _classify_worker_rpc(rpc_request: Any) -> str:
@@ -97,17 +100,22 @@ class _RpcLookaheadQueue:
 
 def _install_glm_loop_rpc_lookahead() -> None:
     """Expose non-blocking RPC lookahead to GLM Loop PP4 middle-stage runners."""
+    global _orig_worker_init_message_queues
     from vllm.v1.executor.multiproc_executor import WorkerProc
 
     if getattr(WorkerProc, "_tpu_glm_loop_lookahead_patch", False):
         return
     orig_init_mq = WorkerProc._init_message_queues
+    _orig_worker_init_message_queues = orig_init_mq
 
     def _init_message_queues(
         self: Any, input_shm_handle: Any, vllm_config: Any
     ) -> None:
         orig_init_mq(self, input_shm_handle, vllm_config)
-        inner_worker = getattr(self.worker, "worker", self.worker)
+        worker = getattr(self, "worker", None)
+        if worker is None:
+            return
+        inner_worker = getattr(worker, "worker", worker)
         runner = getattr(inner_worker, "model_runner", None)
         if runner is None or not getattr(runner, "_glm_loop_pp", False):
             return
@@ -121,6 +129,21 @@ def _install_glm_loop_rpc_lookahead() -> None:
 
     WorkerProc._init_message_queues = _init_message_queues  # type: ignore[method-assign]
     WorkerProc._tpu_glm_loop_lookahead_patch = True  # type: ignore[attr-defined]
+
+
+def _uninstall_glm_loop_rpc_lookahead() -> None:
+    """Restore ``WorkerProc._init_message_queues`` after lookahead patching."""
+    global _orig_worker_init_message_queues
+    from vllm.v1.executor.multiproc_executor import WorkerProc
+
+    if not getattr(WorkerProc, "_tpu_glm_loop_lookahead_patch", False):
+        return
+    if _orig_worker_init_message_queues is not None:
+        WorkerProc._init_message_queues = (  # type: ignore[method-assign]
+            _orig_worker_init_message_queues
+        )
+        _orig_worker_init_message_queues = None
+    delattr(WorkerProc, "_tpu_glm_loop_lookahead_patch")
 
 
 def buffered_extra_steps(stages: int) -> int:
@@ -192,7 +215,8 @@ def widen_message_rings(vllm_config: Any) -> None:
     if stages > 1:
         _widen_rpc_ring(stages, buffered_extra_steps(stages))
         _raise_steps_in_flight()
-        _install_glm_loop_rpc_lookahead()
+        if envs.TPU_PP_HANDOFF_DEPTH >= 2:
+            _install_glm_loop_rpc_lookahead()
 
 
 def _install_take_draft_token_ids(executor_cls: Any) -> None:

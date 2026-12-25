@@ -22,6 +22,10 @@ from vllm_torchtpu.distributed import pp_engine
 @pytest.fixture(autouse=True)
 def fresh_ring_minimum(monkeypatch):
     monkeypatch.setattr(pp_engine, "_ring_chunks_needed", 0)
+    try:
+        yield
+    finally:
+        pp_engine._uninstall_glm_loop_rpc_lookahead()
 
 
 @pytest.fixture(autouse=True)
@@ -264,3 +268,28 @@ def test_rpc_lookahead_queue_skips_noops_and_preserves_order():
     inner.items.append(rpc_fwd)
     inner.shutting_down = True
     assert q.has_next_forward() is False
+
+
+def test_worker_lookahead_patch_gates_on_handoff_depth_and_uninstalls(
+    monkeypatch, queue
+):
+    from vllm.v1.executor.multiproc_executor import WorkerProc
+
+    orig_init_mq = WorkerProc._init_message_queues
+    assert not getattr(WorkerProc, "_tpu_glm_loop_lookahead_patch", False)
+
+    # depth=1 does not patch WorkerProc._init_message_queues.
+    monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "1")
+    pp_engine.widen_message_rings(_config(4))
+    assert WorkerProc._init_message_queues is orig_init_mq
+    assert not getattr(WorkerProc, "_tpu_glm_loop_lookahead_patch", False)
+
+    # depth=2 installs the lookahead wrapper, and uninstall cleanly restores it.
+    monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "2")
+    pp_engine.widen_message_rings(_config(4))
+    assert WorkerProc._init_message_queues is not orig_init_mq
+    assert getattr(WorkerProc, "_tpu_glm_loop_lookahead_patch", False)
+
+    pp_engine._uninstall_glm_loop_rpc_lookahead()
+    assert WorkerProc._init_message_queues is orig_init_mq
+    assert not getattr(WorkerProc, "_tpu_glm_loop_lookahead_patch", False)

@@ -39,6 +39,7 @@ def _runner(**attrs):
     runner.model_config = MagicMock()
     runner.model_config.dtype = torch.bfloat16
     runner._pp_intermediate_template = None
+    runner._pp_handoff = None
     runner._pp_topk_buffer = None
     runner._glm_loop_pp = False
     runner._pp_pending_kv_save_nan_check = None
@@ -556,6 +557,7 @@ class TestGlmLoopPingPongLockstep:
     def test_idle_pairing_zero_chunks_drains_deferred_phase1(self):
         drained = []
         r = _runner(
+            _glm_loop_pingpong_active=True,
             _glm_loop_pending=self._make_pending(
                 1024, is_dummy=False, gen=7, tag="prev"
             ),
@@ -569,6 +571,50 @@ class TestGlmLoopPingPongLockstep:
         TPUModelRunner._run_dp_idle_pairing(r, bucket=1024, num_chunks=0)
         assert len(drained) == 1 and drained[0].generation == 7
         assert r._glm_loop_pending is None
+
+    def test_simple_namespace_standin_skips_pingpong_without_attribute_error(self):
+        """Bare SimpleNamespace runner stand-ins without _glm_loop_* attrs work."""
+        calls: list[object] = []
+        stub = SimpleNamespace(
+            _execute_dp_mm_encoder=lambda: calls.append("encoder"),
+            _run_dp_dummy_chunk=lambda bucket: calls.append(("dummy", bucket)),
+            _pp_is_last=False,
+            _is_async_drafter=False,
+        )
+        TPUModelRunner._run_dp_idle_pairing(stub, bucket=16, num_chunks=0)
+        TPUModelRunner._run_dp_idle_pairing(stub, bucket=16, num_chunks=2)
+        assert calls == ["encoder", "encoder", ("dummy", 16), ("dummy", 16)]
+
+        # Bare SimpleNamespace in _dummy_run skips pingpong drain cleanly.
+        dummy_stub = SimpleNamespace(
+            _wait_input_staging_fence=lambda: calls.append("fence"),
+            model_adapter=SimpleNamespace(
+                dummy_run=lambda *_a, **_kw: calls.append("adapter") or 1.25
+            ),
+        )
+        assert TPUModelRunner._dummy_run(dummy_stub, 16, 1) == 1.25
+        assert calls[-2:] == ["fence", "adapter"]
+
+        # _glm_loop_pingpong_active checks GlmLoopForCausalLM type, not hasattr.
+        from vllm_torchtpu.models.vllm.glm_loop.model import GlmLoopForCausalLM
+
+        handoff = MagicMock(spec=tpu_runner.GlmLoopHandoff)
+        handoff.depth = 2
+        handoff.stage = 1
+        real_runner = TPUModelRunner.__new__(TPUModelRunner)
+        real_runner._glm_loop_pp = True
+        real_runner._pp_handoff = handoff
+        real_runner.model = SimpleNamespace(forward_pp4_phase0=lambda *_a, **_kw: None)
+        assert real_runner._glm_loop_pingpong_active is False
+        assert tpu_runner._is_glm_loop_pingpong_active(real_runner) is False
+        real_runner.model = MagicMock(spec=GlmLoopForCausalLM)
+        assert real_runner._glm_loop_pingpong_active is True
+        assert tpu_runner._is_glm_loop_pingpong_active(real_runner) is True
+        assert tpu_runner._is_glm_loop_pingpong_active(stub) is False
+        assert (
+            tpu_runner._is_glm_loop_pingpong_active(MagicMock(spec=TPUModelRunner))
+            is False
+        )
 
     def test_dp_consensus_drains_when_one_rank_is_idle(self, monkeypatch):
         """Partial DP readiness must fall back to drain instead of deadlocking."""

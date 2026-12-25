@@ -294,6 +294,17 @@ class _GlmLoopPendingPhase1:
     dp_lockstep: bool
 
 
+def _is_glm_loop_pingpong_active(runner: Any) -> bool:
+    """Check whether ``runner`` is a TPUModelRunner with PP1/PP2 ping-pong on.
+
+    Guards against ``SimpleNamespace`` and ``MagicMock(spec=TPUModelRunner)``
+    test stand-ins that call unbound runner methods without running ``__init__``.
+    """
+    return (
+        isinstance(runner, TPUModelRunner) and runner._glm_loop_pingpong_active is True
+    )
+
+
 @dataclass
 class ExecuteModelState:
     scheduler_output: "SchedulerOutput"
@@ -2198,13 +2209,16 @@ class TPUModelRunner(GPUModelRunner):
     @property
     def _glm_loop_pingpong_active(self) -> bool:
         """Whether PP1/PP2 decouple Cycle 0 and Cycle 1 for 2-microbatch overlap."""
-        return (
+        if not (
             self._glm_loop_pp
             and isinstance(self._pp_handoff, GlmLoopHandoff)
             and self._pp_handoff.depth == 2
             and self._pp_handoff.stage in (1, 2)
-            and hasattr(self.model, "forward_pp4_phase0")
-        )
+        ):
+            return False
+        from vllm_torchtpu.models.vllm.glm_loop.model import GlmLoopForCausalLM
+
+        return isinstance(self.model, GlmLoopForCausalLM)
 
     def close_glm_loop_handoff(self) -> None:
         self._glm_loop_pending = None
@@ -4721,7 +4735,7 @@ class TPUModelRunner(GPUModelRunner):
         """
         if more_chunks_in_step:
             return True
-        handoff = getattr(self, "_pp_handoff", None)
+        handoff = self._pp_handoff
         if isinstance(handoff, GlmLoopHandoff) and handoff.stage == 2:
             return handoff.recv_defer_decision()
 
@@ -4760,7 +4774,7 @@ class TPUModelRunner(GPUModelRunner):
 
     def _glm_loop_post_next_recv(self) -> None:
         """Pre-post the next planned entry receive after Phase 1 ordering settles."""
-        handoff = getattr(self, "_pp_handoff", None)
+        handoff = self._pp_handoff
         if isinstance(handoff, GlmLoopHandoff):
             handoff.post_next()
 
@@ -4999,11 +5013,12 @@ class TPUModelRunner(GPUModelRunner):
         # run_dp_dummy_draft read _dp_target_bucket for the coordinated,
         # equal-token shape.
         self._dp_target_bucket = bucket
-        if num_chunks == 0:
-            self._glm_loop_drain_pending()
+        pingpong_active = _is_glm_loop_pingpong_active(self)
+        if num_chunks == 0 and pingpong_active:
+            TPUModelRunner._glm_loop_drain_pending(self)
         # Phase 1: all TARGET dummy forwards.
         for chunk_idx in range(num_chunks):
-            if self._glm_loop_pingpong_active:
+            if pingpong_active:
                 pending = self._glm_loop_run_dummy_phase0(bucket, dp_lockstep=True)
                 self._glm_loop_advance_phase(
                     pending, more_chunks_in_step=chunk_idx + 1 < num_chunks
@@ -5250,11 +5265,12 @@ class TPUModelRunner(GPUModelRunner):
             if has_kv_transfer_group()
             else None
         )
+        pingpong_active = _is_glm_loop_pingpong_active(self)
         while chunk_index < target_num_chunks:
             more_chunks = chunk_index + 1 < target_num_chunks
             if start_index >= self.input_batch.num_reqs:
                 assert self._dp_target_bucket is not None
-                if self._glm_loop_pingpong_active:
+                if pingpong_active:
                     pending = self._glm_loop_run_dummy_phase0(
                         self._dp_target_bucket, dp_lockstep=True
                     )
@@ -5400,7 +5416,7 @@ class TPUModelRunner(GPUModelRunner):
                 )
 
             if (
-                self._glm_loop_pingpong_active
+                pingpong_active
                 and model_kwargs is None
                 and self._routed_experts is None
                 and nan_check is None
@@ -5419,8 +5435,8 @@ class TPUModelRunner(GPUModelRunner):
                 chunk_index += 1
                 continue
 
-            if self._glm_loop_pending is not None:
-                self._glm_loop_drain_pending()
+            if pingpong_active and self._glm_loop_pending is not None:
+                TPUModelRunner._glm_loop_drain_pending(self)
             intermediate_tensors = None
             if self._pp_handoff is not None:
                 intermediate_tensors = self._pp_handoff.start_forward(num_tokens_padded)
@@ -7700,8 +7716,9 @@ class TPUModelRunner(GPUModelRunner):
         """
         # Same fence discipline as a serving chunk: release the previous
         # chunk's host sources, then fence this one's before its forward.
-        if _glm_loop_phase0_capture is None:
-            self._glm_loop_drain_pending()
+        pingpong_active = _is_glm_loop_pingpong_active(self)
+        if _glm_loop_phase0_capture is None and pingpong_active:
+            TPUModelRunner._glm_loop_drain_pending(self)
         self._wait_input_staging_fence()
         if self.model_adapter is not None:
             # The adapter owns its dummy-run geometry: it lays out the batch
@@ -7916,7 +7933,7 @@ class TPUModelRunner(GPUModelRunner):
                 sum(profile_query_lens) if profiling else 0, num_tokens
             )
         self._record_input_staging_fence()
-        if through_handoff and self._glm_loop_pingpong_active:
+        if through_handoff and pingpong_active:
             assert self._pp_handoff is not None and not profiling
             assert isinstance(self._pp_handoff, GlmLoopHandoff)
             handoff = self._pp_handoff
