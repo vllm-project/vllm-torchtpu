@@ -48,6 +48,17 @@ ROUTING_MOE_GMM_VMEM_FRACTION_KEY = "tpu_routing_moe_gmm_vmem_fraction"
 # Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
 ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 
+# Opt-in single-exchange packed all_to_all GQA decode merge under DCP (default
+# off; falls back to cp_lse_ag_out_rs above 512 tokens). Uses an
+# --additional-config boolean during rollout (R-6.2) with a 512-token cutoff
+# for single-exchange packed jax.lax.all_to_all pallas.jax_op over GQA
+# head_dim, kept separate from Sparse MLA's older TPU_DCP_LSE_MERGE_A2A
+# (64-token two-exchange all_to_all over kv_lora_rank in cp_mla_attention.py).
+# Changes the compiled graph, so it stays out of HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+# Removal condition (R-6.2): remove once packed all_to_all is validated as the
+# default GQA DCP decode merge path or superseded by a unified collective path.
+DCP_COMM_PACKED_A2A_KEY = "tpu_dcp_comm_packed_a2a"
+
 # PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
 # KV connector (host offload) could load as warm. Off by default because host
 # tokens still need new HBM blocks at admission; it becomes the default (and

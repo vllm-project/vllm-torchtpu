@@ -22,13 +22,15 @@ DCP ranks own *different* Q heads but share one GQA-replicated KV head.
 from __future__ import annotations
 
 import functools
+from typing import Any
 
 import jax
 import torch
 from torch.tpu import pallas
+from vllm.compilation import backends as vllm_compilation_backends
 
 from vllm_torchtpu.distributed.dcp import get_dcp_group
-from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
+from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs, cp_lse_packed_a2a
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs as _batched_rpa_configs,
 )
@@ -289,10 +291,13 @@ def forward_with_dcp(
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
     decode_query_size: int = 1,
+    dcp_comm_packed_a2a: bool = False,
+    packed_a2a_op: Any | None = None,
 ) -> torch.Tensor:
     """Two-pass DCP attention forward.
     1. CACHE_ONLY: query is all-gathered by heads to attend every rank's KV
-        shard, then partials are merged by `cp_lse_ag_out_rs` back to own heads.
+        shard, then partials are merged by `cp_lse_ag_out_rs` (or opt-in
+        `cp_lse_packed_a2a` on small backbone decode buckets) back to own heads.
     2. NEW_TOKENS_ONLY: new tokens aren't DCP-sharded (every rank has the
         full local K/V for this step), so this rank's own heads attend
             directly; no gather/combine needed.
@@ -335,9 +340,14 @@ def forward_with_dcp(
 
     ctx_output, ctx_lse = cache_kernel(kv_cache, query_across_dcp, *shared_args)
 
-    ctx_output, ctx_lse = cp_lse_ag_out_rs(
-        ctx_output, ctx_lse, dcp_group, return_lse=True
-    )
+    if dcp_comm_packed_a2a and vllm_compilation_backends.model_tag == "backbone":
+        ctx_output, ctx_lse = cp_lse_packed_a2a(
+            ctx_output, ctx_lse, dcp_group, prebuilt_op=packed_a2a_op
+        )
+    else:
+        ctx_output, ctx_lse = cp_lse_ag_out_rs(
+            ctx_output, ctx_lse, dcp_group, return_lse=True
+        )
 
     new_output, new_lse = new_kernel(kv_cache, query, *shared_args)
 
