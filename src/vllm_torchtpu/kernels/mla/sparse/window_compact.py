@@ -222,15 +222,16 @@ def compact_swa128_with_fallback(
     query_start_loc: jax.Array,
     request_distribution: jax.Array,
     *,
-    write_fn: Callable[..., jax.Array],
-    fallback_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]],
+    write_fn: Callable[..., jax.Array] | None,
+    fallback_fn: Callable[..., tuple[jax.Array, ...]],
     sm_scale: float,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Runtime-guarded dispatch returning ``(out, lse, updated_kv_cache)``.
 
-    Passes all array arguments explicitly through ``lax.cond`` operands (rather
-    than closed-over captures) and keeps the KV cache scatter inside each branch
-    so outer ``donate_argnums`` / buffer aliasing semantics are preserved.
+    When ``write_fn`` is ``None``, the caller has already updated ``kv_cache``
+    in place before entering ``lax.cond`` so the conditional returns only the
+    small ``(out, lse)`` tensors and never forces XLA to materialize a
+    conditional copy of the full KV pool.
     """
     num_pages_per_seq = block_tables.size // seq_lens.shape[0]
     max_valid_seq = num_pages_per_seq * _PAGE_SIZE
@@ -244,6 +245,46 @@ def compact_swa128_with_fallback(
         & (seq_lens[0] >= _TOKENS_FAST)
         & (seq_lens[0] <= max_valid_seq)
     )
+
+    if write_fn is None:
+
+        def _fast_attend_only(
+            c: jax.Array,
+            q: jax.Array,
+            qr: jax.Array,
+            x: jax.Array,
+            xr: jax.Array,
+            s: jax.Array,
+            bt: jax.Array,
+            _cu: jax.Array,
+            _dist: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return compact_swa128_stripe(
+                c,
+                q,
+                qr,
+                x,
+                xr,
+                s,
+                bt,
+                sm_scale=sm_scale,
+            )
+
+        out, lse = jax.lax.cond(
+            use_fast,
+            _fast_attend_only,
+            fallback_fn,
+            kv_cache,
+            ql_nope,
+            q_pe,
+            kv_c_normed,
+            k_pe,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+        )
+        return out, lse, kv_cache
 
     def _fast_branch(
         c: jax.Array,

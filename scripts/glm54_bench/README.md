@@ -99,7 +99,7 @@ done
 
 | Hot prompt | Prime input → output | Expected cached tokens | Hot output |
 | ---: | ---: | ---: | ---: |
-| 61440 | 49153 → 1 | 49152 | 16 |
+| 61440 | 49153 → 1 | 49152 | 1 |
 | 90000 | 89986 → 64 | 88064 | 1024 |
 | 100000 | 99986 → 64 | 98304 | 1024 |
 
@@ -146,11 +146,13 @@ python million.py "$MODE" "$MODEL_DIR" "$RESULT_DIR/million.json"
 python bench.py "$MODE" "$DATA" "$RESULT_DIR/replay.json" --phase replay
 ```
 
-- Benchmark uses three trials per case. Both C16 and C32 generate 16 tokens.
-  Their rates count 12,288 new prompt tokens per request over client wall
-  time, divided by eight chips. C128 generates 1,024 tokens per request and
-  verifies 88,064 cached tokens. All requests check usage and returned IDs.
-  The JSON medians are client rates. Replay uses one fresh trial per case.
+- Benchmark uses three trials per case. Both C16 and C32 default to 1
+  generated token (matching disaggregated P/D prefill nodes; pass
+  `--output-len` to override). Their rates count 12,288 new prompt tokens per
+  request over client wall time, divided by eight chips. C128 generates 1,024
+  tokens per request and verifies 88,064 cached tokens. All requests check
+  usage and returned IDs. The JSON medians are client rates. Replay uses one
+  fresh trial per case.
 - Profile primes fresh prefixes and checks that every engine has zero running
   and waiting requests for five seconds before each RPC. It uses the same
   capture worker and [rank audit](../glm52_bench/audit_profile.py) as GLM-5.2.
@@ -324,10 +326,11 @@ retains both index tables until the return visit. Each stage processes
 one chunk at a time. The two DP columns can have different active requests.
 The launcher disables peer replay and dynamic chunk selection for PP4.
 By default sends are synchronous. Add `--pp-handoff-depth 2` to **serve.py**
-to post the next input while a stage finishes sending the last output.
-The two middle stages keep the cycle exchange synchronous. They finish
-the previous transfer before writing the next chunk's index tables. This
-limit applies to each stage, independently of the scheduler queue length.
+to enable 2-microbatch ping-pong interleaving across stages 1 and 2 while
+overlapping stage sends and receives. Middle stages snapshot and restore
+Cycle-0 Top-K tables and gate state across interleaved visits so both DP
+columns advance in EP lockstep while keeping at most seven posted ICI receives
+per stage.
 
 In a second terminal, exercise each column in isolation, issue concurrent
 multi-chunk requests on both columns, disconnect a stream after its first
@@ -351,7 +354,7 @@ python scripts/glm54_bench/smoke.py --long-context decode --output /tmp/mtp5-lon
 
 | Phase | Requests | Shared prefix | Prime input → output | Hot input → output | Required hit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Prefill | 16 | 49152 | 49153 → 1 | 61440 → 16 | 49152 |
+| Prefill | 16 | 49152 | 49153 → 1 | 61440 → 1 | 49152 |
 | Decode | 32 | 89984 | 89986 → 64 | 90000 → 1024 | 88064 |
 
 The prime diverges immediately after the shared prefix. A prompt ending
