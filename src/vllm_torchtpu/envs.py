@@ -381,6 +381,8 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_MIB: int = 128
     VLLM_TPU_OFFLOAD_MAX_INFLIGHT_STORE_MIB: int = 64
     VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS: int = 0
+    VLLM_TPU_OFFLOAD_MAX_INFLIGHT_REMOTE_LOAD_CHUNKS: int = 0
+    VLLM_TPU_OFFLOAD_REMOTE_LOAD_CHUNK_BLOCKS: int = 0
     VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH: bool = False
     VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY: str = ""
     VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC: float = 0.30
@@ -2925,6 +2927,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # queue the step's programs wait in. Applies only with the MiB bound on.
     "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS": env_int(
         "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS", 0
+    ),
+    # Maximum concurrent read_remote() chunks tracked in a separate budget from
+    # local host->HBM loads (0: legacy shared VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_MIB).
+    "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_REMOTE_LOAD_CHUNKS": env_int(
+        "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_REMOTE_LOAD_CHUNKS", 0
+    ),
+    # Maximum logical blocks per read_remote() chunk when the separate remote
+    # load budget is enabled (0: reuse the local inflight sub-block cap).
+    "VLLM_TPU_OFFLOAD_REMOTE_LOAD_CHUNK_BLOCKS": env_int(
+        "VLLM_TPU_OFFLOAD_REMOTE_LOAD_CHUNK_BLOCKS", 0
     ),
     # Raiden KV offload: refresh a request's host-resident chain head last
     # (`RaidenOffloadingManager.refresh_resident`), so a live conversation's

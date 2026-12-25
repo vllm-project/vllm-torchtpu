@@ -665,6 +665,10 @@ class RaidenOffloadingManager(OffloadingManager):
     # Peer/storage-tier (L3) remote-read counters and last log timestamp.
     _l3_stats: collections.Counter | None = None
     _l3_last_log: float | None = None
+    _max_inflight_remote_load_chunks: int = 0
+    _remote_load_chunk_sub_blocks: int = 0
+    _remote_busy_since: float | None = None
+    _remote_busy_s: float = 0.0
     # Peer-sharing controls & per-step prefix prefetch cache (class defaults so
     # bare instances built without __init__ in tests keep working).
     _enable_global: bool = False
@@ -750,6 +754,9 @@ class RaidenOffloadingManager(OffloadingManager):
         # sub-blocks) in flight at once, with the sub-block bound on (0: no
         # bound); see `_launch_queued_loads`.
         max_inflight_load_runs: int = 0,
+        # Separate chunked remote-read pacing (0: legacy shared budget).
+        max_inflight_remote_load_chunks: int = 0,
+        remote_load_chunk_sub_blocks: int = 0,
         # Most save sub-blocks in flight at once (0: no bound); see
         # `_launch_queued_stores`.
         max_inflight_store_sub_blocks: int = 0,
@@ -1002,8 +1009,30 @@ class RaidenOffloadingManager(OffloadingManager):
 
         # Load pacing: launched-but-unresolved load sub-hashes (local and
         # remote), and the loads still waiting for room.
+        if max_inflight_remote_load_chunks < 0 or remote_load_chunk_sub_blocks < 0:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: remote load pacing bounds must be "
+                "non-negative, got "
+                f"chunks={max_inflight_remote_load_chunks}, "
+                f"chunk_sub_blocks={remote_load_chunk_sub_blocks}."
+            )
+        if (
+            max_inflight_remote_load_chunks > 0
+            and remote_load_chunk_sub_blocks == 0
+            and max_inflight_load_sub_blocks <= 0
+        ):
+            raise ValueError(
+                "TPURaidenOffloadingConnector: separate remote load budget "
+                "requires a positive chunk size or local inflight load bound."
+            )
         self._max_inflight_loads = max_inflight_load_sub_blocks
         self._inflight_loads: set[bytes] = set()
+        self._max_inflight_remote_load_chunks = max_inflight_remote_load_chunks
+        self._remote_load_chunk_sub_blocks = remote_load_chunk_sub_blocks
+        self._inflight_remote_chunks: list[set[bytes]] = []
+        self._inflight_remote_loads: set[bytes] = set()
+        self._remote_busy_since: float | None = None
+        self._remote_busy_s: float = 0.0
         self._queued_loads: deque[_QueuedLoad] = deque()
         # Copies in flight (the in-flight sub-hashes that start one), bounded
         # by `_max_inflight_load_runs` (0: no bound). A copy holds the core's
@@ -2092,6 +2121,13 @@ class RaidenOffloadingManager(OffloadingManager):
         if self._l3_last_log is not None and now - self._l3_last_log < interval_s:
             return
         self._l3_last_log = now
+        if self._remote_busy_since is not None:
+            self._remote_busy_s += max(0.0, now - self._remote_busy_since)
+            self._remote_busy_since = now
+        if self._remote_busy_s > 0.0:
+            if self._l3_stats is None:
+                self._l3_stats = collections.Counter()
+            self._l3_stats["read_remote_busy_ms"] = round(self._remote_busy_s * 1000.0)
         parts = [f"{k}={v}" for k, v in sorted((self._l3_stats or {}).items())]
         if self._enable_global or slru is not None:
             with self._eviction_lock:
@@ -3229,7 +3265,9 @@ class RaidenOffloadingManager(OffloadingManager):
             local_hashes, dst_device_ids_for_local, local_host_ids = _dma_order(
                 local_hashes, dst_device_ids_for_local, local_host_ids
             )
-        if self._max_inflight_loads > 0:
+        if self._max_inflight_loads > 0 or (
+            remote_batches and self._max_inflight_remote_load_chunks > 0
+        ):
             # Local, remote, and mixed loads share the host->HBM transfer path
             # (`_launch_queued_loads`), so all of them are paced against
             # `_max_inflight_loads`.
@@ -3247,7 +3285,11 @@ class RaidenOffloadingManager(OffloadingManager):
             for sub_hash in sub_hashes:
                 self._hash_to_admission[sub_hash] = admission
             run_starts: list[bool] = []
-            if local_hashes and self._max_inflight_load_runs > 0:
+            if (
+                local_hashes
+                and self._max_inflight_loads > 0
+                and self._max_inflight_load_runs > 0
+            ):
                 self._load_stats.add_submitted(dst_device_ids_for_local, local_host_ids)
                 run_starts = _run_starts(dst_device_ids_for_local, local_host_ids)
             self._queued_loads.append(
@@ -3533,6 +3575,27 @@ class RaidenOffloadingManager(OffloadingManager):
         if self._inflight_run_starts:
             self._inflight_run_starts.difference_update(done)
             self._inflight_run_starts.difference_update(failed)
+        if self._inflight_remote_loads:
+            self._inflight_remote_loads.difference_update(done)
+            self._inflight_remote_loads.difference_update(failed)
+            if not self._inflight_remote_loads and self._remote_busy_since is not None:
+                self._remote_busy_s += max(
+                    0.0, time.monotonic() - self._remote_busy_since
+                )
+                self._remote_busy_since = None
+                if self._l3_stats is None:
+                    self._l3_stats = collections.Counter()
+                self._l3_stats["read_remote_busy_ms"] = round(
+                    self._remote_busy_s * 1000.0
+                )
+        if self._inflight_remote_chunks:
+            remaining_chunks: list[set[bytes]] = []
+            for chunk in self._inflight_remote_chunks:
+                chunk.difference_update(done)
+                chunk.difference_update(failed)
+                if chunk:
+                    remaining_chunks.append(chunk)
+            self._inflight_remote_chunks = remaining_chunks
 
     def _poll_once(self) -> None:
         has_spills = bool(self._spill_inflight_hashes)
@@ -3646,6 +3709,11 @@ class RaidenOffloadingManager(OffloadingManager):
         than the bound lands over several scheduler steps.
         """
         runs_bound = self._max_inflight_load_runs > 0
+        if self._max_inflight_remote_load_chunks > 0:
+            self._launch_queued_loads_split(runs_bound)
+            if runs_bound:
+                self._load_stats.maybe_log()
+            return
         while self._queued_loads:
             room = self._max_inflight_loads - len(self._inflight_loads)
             if room <= 0:
@@ -3723,6 +3791,103 @@ class RaidenOffloadingManager(OffloadingManager):
             self._fail_unlaunched_load(head.admission, unlaunched)
         if runs_bound:
             self._load_stats.maybe_log()
+
+    def _launch_queued_loads_split(self, runs_bound: bool) -> None:
+        """Launch remote and local loads against independent budgets.
+
+        Remote reads run H2H across the network before H2D, so keeping a
+        separate chunked remote budget lets consecutive remote chunks overlap
+        H2H with H2D and prevents remote reads from stalling local host->HBM
+        loads (and vice versa). Slots are always released by hash membership
+        in `_clear_inflight_load_tracking`, never by which poll API surfaced
+        the completion.
+        """
+        chunk_limit = self._remote_load_chunk_sub_blocks or self._max_inflight_loads
+
+        # Pass 1: fill the separate remote chunk budget in FIFO order.
+        while len(self._inflight_remote_chunks) < self._max_inflight_remote_load_chunks:
+            item = next((q for q in self._queued_loads if q.remote_batches), None)
+            if item is None:
+                break
+            batch = item.remote_batches[0]
+            take = min(chunk_limit, len(batch.hashes))
+            r_hashes = batch.hashes[:take]
+            r_slices = batch.slices[:take]
+            r_dev_ids = batch.device_ids[:take]
+            batch.hashes = batch.hashes[take:]
+            batch.slices = batch.slices[take:]
+            batch.device_ids = batch.device_ids[take:]
+            if not batch.hashes:
+                item.remote_batches.popleft()
+            if not item.remote_batches and not item.hashes:
+                self._queued_loads.remove(item)
+            if self._store.read_remote(r_hashes, r_slices, r_dev_ids):
+                if not self._inflight_remote_loads:
+                    self._remote_busy_since = time.monotonic()
+                self._inflight_remote_chunks.append(set(r_hashes))
+                self._inflight_remote_loads.update(r_hashes)
+                self._l3_count("read_remote_calls", 1)
+                self._l3_count("read_remote_sub", len(r_hashes))
+                continue
+            self._l3_count("read_remote_launch_failed", 1)
+            unlaunched = r_hashes + self._queued_remaining_hashes(item)
+            logger.error(
+                "TPURaidenOffloadingConnector: load job %d: read_remote() "
+                "launch failed for %d sub-blocks",
+                item.admission.job_id,
+                len(unlaunched),
+            )
+            if item in self._queued_loads:
+                self._queued_loads.remove(item)
+            self._fail_unlaunched_load(item.admission, unlaunched)
+
+        # Pass 2: fill the local host->HBM budget independently in FIFO order.
+        while self._queued_loads:
+            item = next((q for q in self._queued_loads if q.hashes), None)
+            if item is None:
+                break
+            if self._max_inflight_loads > 0:
+                room = self._max_inflight_loads - len(self._inflight_loads)
+                if room <= 0:
+                    self._load_stats.capped += runs_bound
+                    break
+                take = min(room, len(item.hashes))
+            else:
+                take = len(item.hashes)
+            starts: list[bool] = []
+            if runs_bound and item.run_starts:
+                runs_room = self._max_inflight_load_runs - len(
+                    self._inflight_run_starts
+                )
+                if runs_room <= 0:
+                    self._load_stats.capped += 1
+                    break
+                take = _prefix_within_runs(item.run_starts, take, runs_room)
+                starts = [True, *item.run_starts[1:take]]
+                item.run_starts = item.run_starts[take:]
+            hashes, device_ids = item.hashes[:take], item.device_ids[:take]
+            item.hashes, item.device_ids = item.hashes[take:], item.device_ids[take:]
+            if not item.remote_batches and not item.hashes:
+                self._queued_loads.remove(item)
+            if self._store.load(hashes, device_ids):
+                if self._max_inflight_loads > 0:
+                    self._inflight_loads.update(hashes)
+                if starts:
+                    self._inflight_run_starts.update(
+                        h for h, start in zip(hashes, starts, strict=True) if start
+                    )
+                    self._load_stats.add(len(hashes), sum(starts))
+                continue
+            unlaunched = hashes + self._queued_remaining_hashes(item)
+            logger.error(
+                "TPURaidenOffloadingConnector: load job %d: load() launch failed "
+                "for %d sub-blocks",
+                item.admission.job_id,
+                len(unlaunched),
+            )
+            if item in self._queued_loads:
+                self._queued_loads.remove(item)
+            self._fail_unlaunched_load(item.admission, unlaunched)
 
     def _fail_unlaunched_load(self, admission: Admission, hashes: list[bytes]) -> None:
         admission.failed = True
@@ -5574,6 +5739,13 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     envs.VLLM_TPU_OFFLOAD_MAX_INFLIGHT_STORE_MIB
                 ),
                 max_inflight_load_runs=envs.VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS,
+                max_inflight_remote_load_chunks=(
+                    envs.VLLM_TPU_OFFLOAD_MAX_INFLIGHT_REMOTE_LOAD_CHUNKS
+                ),
+                remote_load_chunk_sub_blocks=(
+                    envs.VLLM_TPU_OFFLOAD_REMOTE_LOAD_CHUNK_BLOCKS
+                    * self.device_block_size_factor
+                ),
                 slru_probation_frac=slru_frac,
                 tail_first_store_order=self.tail_first_store_order,
                 spill_to_peer=self.spill_to_peer,
