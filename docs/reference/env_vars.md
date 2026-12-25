@@ -101,7 +101,15 @@ Removed context-parallel variables. Startup fails while any of them is set:
 
 ### Worker CPU pinning
 
-`--additional-config '{"tpu_cpu_pinning": true}'` (default `false`) pins each worker's threads to the CPUs of its chip's NUMA node after warmup. A model directory can turn it on by default for its architectures (see [Model directories](../developers_guide/model_directories.md#optional-behaviour)); `false` then turns it off. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. See [Parallelism](../user_guide/parallelism.md#6-worker-cpu-pinning-after-warmup).
+`--additional-config '{"tpu_cpu_pinning": ...}'` (default `false`) pins each worker's threads after warmup. Accepts a `bool` (`true` = `{"mode": "numa"}`, `false` = `{"mode": "off"}`) or a JSON object with keys:
+
+- `mode`: `"off"` (default), `"numa"` (chip NUMA node CPUs), `"slice"` (disjoint per-worker physical core slices), or `"core"` (dedicated physical core per worker step thread, with EngineCore and API servers kept off step cores).
+- `reserve` (`int`, default `2`): physical cores per NUMA node left free by worker slices in `"slice"` mode.
+- `engine` (`str`, default `"off"`): `"off"`, `"reserved"`, or `"reserved:<node>"`; in `"slice"` mode with a multiprocess executor (unsupported with `uni`), pins EngineCore and API-server processes to the reserved cores.
+- `migrate` (`bool`, default `false`): moves each pinned worker's private pages to its chip's NUMA node via `libnuma` (`numa_migrate_pages` + `numa_set_preferred`).
+- `skip_cpus` (`str`, default `""`): CPU list (e.g. `"0"` or `"0-23"`) whose physical cores are omitted from worker slices and the engine reserve while keeping each slice's size.
+
+A model directory can turn `tpu_cpu_pinning` on by default for its architectures (see [Model directories](../developers_guide/model_directories.md#optional-behaviour)); `false` or `{"mode": "off"}` then turns it off. Unknown keys or invalid types/values fail at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. See [Parallelism](../user_guide/parallelism.md#6-worker-cpu-pinning-after-warmup).
 
 ### Deferred KV connector initialization
 

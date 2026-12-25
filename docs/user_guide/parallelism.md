@@ -185,9 +185,23 @@ Sizing:
 
 ## 6. Worker CPU Pinning After Warmup
 
-A tpu7x host has two NUMA nodes, each with half of the chips. `--additional-config '{"tpu_cpu_pinning": true}'` turns on CPU pinning (default `false`). Some model directories turn it on by default for their architectures; for those, `{"tpu_cpu_pinning": false}` turns it off. A non-bool value fails at startup.
+A tpu7x host has two NUMA nodes, each with half of the chips. CPU pinning is off by default and configured under `--additional-config '{"tpu_cpu_pinning": ...}'`:
 
-With pinning on, each worker changes the CPU affinity of its threads after warmup, so warmup compiles still use every CPU of the host. Each thread is limited to the CPUs of its chip's NUMA node that it may already use, so a `taskset`, `numactl` or cgroup CPU set is never widened. Memory placement does not change. Each worker logs one line:
+- `true` / `false`: shorthand for `{"mode": "numa"}` and `{"mode": "off"}`. Some model directories turn `tpu_cpu_pinning` on by default for their architectures; for those, `{"tpu_cpu_pinning": false}` turns it off.
+- Object form: `{"mode": "off"|"numa"|"slice"|"core", "reserve": 2, "engine": "off"|"reserved"|"reserved:<node>", "migrate": false, "skip_cpus": ""}`. Unknown keys, wrong types, or invalid values fail at startup.
+
+Modes:
+
+- `numa`: limits every thread of each worker to the CPUs of its chip's NUMA node within the process's allowed CPU set (`taskset`, `numactl`, or cgroup cpuset is never widened).
+- `slice`: partitions each node's usable physical cores (with their SMT siblings) into disjoint per-worker slices, leaving the last `reserve` cores (default `2`) free for EngineCore, the API server, and the kernel. `skip_cpus` (e.g. `"0"` or `"0-23"`) omits physical cores containing any listed CPU after cores-per-slot is fixed, shifting slices past those cores while keeping slice sizes unchanged. On multi-tenant sub-host slices sharing host CPUs without cpuset partitioning, slots are indexed across all host TPU PCI functions on the node so co-located slices choose disjoint slices.
+- `core`: isolates each worker's step thread on one physical core (first CPU only, SMT sibling idle), pins other worker threads to the node's remaining CPUs (with a background watcher for newly spawned threads), and keeps EngineCore and API-server processes off all workers' step cores.
+
+Additional options:
+
+- `engine` (`"off"`, `"reserved"`, `"reserved:<node>"`): requires `mode: "slice"` and a multiprocess executor (unsupported with `uni`); pins EngineCore (after worker warmup) and API-server processes (at lifespan startup) to the cores left free by worker slices.
+- `migrate` (`bool`, default `false`): moves each pinned worker's private pages to its chip's NUMA node via `libnuma` (`numa_migrate_pages`) and sets `numa_set_preferred` for the step thread's new allocations.
+
+With pinning on, each worker changes thread affinity after warmup so warmup compiles still use every CPU of the host, and logs one line:
 
 ```text
 CPU pin: rank 0 local_rank 0 node 0 cpus [0, 1, ...] (N threads)

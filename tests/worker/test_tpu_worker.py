@@ -1543,7 +1543,9 @@ def test_kv_connector_handshake_metadata_raises_while_registration_pending(
 
 def test_warmup_pins_cpus_only_when_the_config_turns_it_on(monkeypatch):
     applied = []
-    monkeypatch.setattr(cpu_pinning, "apply", lambda *args: applied.append(args))
+    monkeypatch.setattr(
+        cpu_pinning, "apply", lambda *args, **_kwargs: applied.append(args)
+    )
 
     def worker(pin, numa_bind=False):
         return _warmup_worker(
@@ -1723,6 +1725,43 @@ def test_failed_pipeline_chunk_profile_is_left_out_of_the_routing_counts(
     with pytest.raises(ValueError, match="bucket does not fit"):
         worker.profile_pipeline_chunks()
     assert events == ["profile", "leave out"]
+
+
+@pytest.mark.parametrize(
+    "pin_config, numa_bind, expected_mode",
+    [
+        ({"mode": "slice"}, True, None),
+        ({"mode": "slice"}, False, "slice"),
+        ({"mode": "core"}, False, "core"),
+        (True, False, "numa"),
+        (False, False, None),
+        ({"mode": "off"}, False, None),
+    ],
+)
+def test_warmup_cpu_pinning_branches(pin_config, numa_bind, expected_mode):
+    from vllm_torchtpu.worker import cpu_pinning
+
+    worker = _warmup_worker(
+        additional_config={cpu_pinning.KEY: pin_config},
+        parallel_config=SimpleNamespace(numa_bind=numa_bind),
+        rank=2,
+        local_rank=1,
+    )
+    applied: list[tuple[int, int, str]] = []
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+        patch(
+            "vllm_torchtpu.worker.cpu_pinning.apply",
+            side_effect=lambda r, lr, options: applied.append((r, lr, options.mode)),
+        ),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+    if expected_mode is None:
+        assert applied == []
+    else:
+        assert applied == [(2, 1, expected_mode)]
 
 
 def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():

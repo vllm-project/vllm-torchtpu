@@ -232,6 +232,16 @@ PATCHES = (
         _ACTIVE,
         vllm_config=True,
     ),
+    # With `tpu_cpu_pinning` in `core` mode or `slice` mode with `engine` set,
+    # pins each API-server process at lifespan startup.
+    # TODO(https://github.com/vllm-project/vllm/issues/74698): Replace
+    # with vLLM's startup hook once the pinned vLLM gives a platform one that
+    # needs no `VLLM_PLUGINS` entry.
+    Patch(
+        "vllm_torchtpu.worker.cpu_pinning:patch_api_server_cpu_pin",
+        _ACTIVE,
+        vllm_config=True,
+    ),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.
