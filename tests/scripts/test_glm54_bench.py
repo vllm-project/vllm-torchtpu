@@ -15,7 +15,9 @@
 
 import asyncio
 import json
+import runpy
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -143,23 +145,44 @@ def test_token_stream_and_cache_guard():
     assert prime["cache_salt"] == hot["cache_salt"]
 
 
-def test_scheduler_to_common_window(tmp_path, monkeypatch):
-    # Exercise the real observer with a fake upstream scheduler and 16 ranks.
-    class Parent:
-        def update_from_output(self, scheduler_output, model_runner_output):
-            return model_runner_output
+def _load_verify_scheduler(monkeypatch, parent_cls=None):
+    if parent_cls is None:
+
+        class Parent:
+            def update_from_output(self, scheduler_output, model_runner_output):
+                return model_runner_output
+
+        parent_cls = Parent
 
     monkeypatch.setitem(
         sys.modules,
         "vllm.v1.core.sched.async_scheduler",
-        SimpleNamespace(AsyncScheduler=Parent),
+        SimpleNamespace(AsyncScheduler=parent_cls),
     )
-    import runpy
+    return runpy.run_path(str(Path(steady.__file__).with_name("verify_scheduler.py")))
 
-    classes = runpy.run_path(
-        str(Path(steady.__file__).with_name("verify_scheduler.py"))
+
+def _make_step_io(keys, *, tokens=3, finish_reason=None, full=True):
+    sched = SimpleNamespace(
+        num_scheduled_tokens=dict.fromkeys(keys, 6 if full else 5),
+        scheduled_spec_decode_tokens=dict.fromkeys(keys, [-1] * (5 if full else 4)),
     )
+    outputs = [
+        SimpleNamespace(
+            request_id=k,
+            new_token_ids=[4] * tokens,
+            finish_reason=finish_reason,
+        )
+        for k in keys
+    ]
+    return sched, {0: SimpleNamespace(outputs=outputs)}
+
+
+def test_scheduler_to_common_window(tmp_path, monkeypatch):
+    # Exercise the real observer with a fake upstream scheduler and 16 ranks.
+    classes = _load_verify_scheduler(monkeypatch)
     monkeypatch.setenv("RESULT_DIR", str(tmp_path))
+    monkeypatch.delenv("GLM54_STEP_LOG_DIR", raising=False)
     clock = Mock()
     monkeypatch.setattr(classes["time"], "time_ns", clock)
     trial = "b" * 32
@@ -173,23 +196,14 @@ def test_scheduler_to_common_window(tmp_path, monkeypatch):
         ]
         for step in range(1, 10):
             clock.return_value = step * 50_000_000
-            sched = SimpleNamespace(
-                num_scheduled_tokens=dict.fromkeys(keys, 6),
-                scheduled_spec_decode_tokens=dict.fromkeys(keys, [-1] * 5),
+            sched, outputs = _make_step_io(
+                keys,
+                tokens=1 if step == 5 else 3,
+                finish_reason="length" if step == 9 else None,
+                full=not (step == 4 and rank == 3),
             )
-            if step == 4 and rank == 3:
-                # 40 live rows fit a 48-row program but break the entire DP window.
-                sched.scheduled_spec_decode_tokens = dict.fromkeys(keys, [-1] * 4)
-                sched.num_scheduled_tokens = dict.fromkeys(keys, 5)
-            outputs = [
-                SimpleNamespace(
-                    request_id=k,
-                    new_token_ids=[4] * (1 if step == 5 else 3),
-                    finish_reason="length" if step == 9 else None,
-                )
-                for k in keys
-            ]
-            scheduler.update_from_output(sched, {0: SimpleNamespace(outputs=outputs)})
+            scheduler.update_from_output(sched, outputs)
+        scheduler.shutdown()
     summary = steady.decode(tmp_path)[f"benchmark-{trial}"]
     assert summary["step_ms"] == 50.0
     assert summary["mean_tokens_per_verify"] == 3
@@ -208,6 +222,156 @@ def test_scheduler_to_common_window(tmp_path, monkeypatch):
     (tmp_path / "benchmark.json").write_text('{"trials": [], "complete": true}')
     with pytest.raises(ValueError, match="mismatched"):
         steady.decode(tmp_path)
+
+
+def test_recording_scheduler_decouples_io_from_step_loop(tmp_path, monkeypatch):
+    parent_shutdown = Mock()
+
+    class Parent:
+        def update_from_output(self, scheduler_output, model_runner_output):
+            return model_runner_output
+
+        def shutdown(self):
+            parent_shutdown()
+
+    classes = _load_verify_scheduler(monkeypatch, parent_cls=Parent)
+    monkeypatch.setenv("RESULT_DIR", str(tmp_path))
+    monkeypatch.delenv("GLM54_STEP_LOG_DIR", raising=False)
+    monkeypatch.setenv("HOST_RANK", "0")
+    (tmp_path / "host-0").mkdir()
+
+    target = tmp_path / "host-0" / "steps-0.jsonl"
+    real_open = Path.open
+    open_started = threading.Event()
+    allow_io = threading.Event()
+    counts = {"open": 0, "close": 0}
+
+    class TrackedStream:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            counts["close"] += 1
+            self._inner.close()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def gated_open(self, *args, **kwargs):
+        mode = args[0] if args else kwargs.get("mode", "r")
+        if self == target and "a" in mode:
+            counts["open"] += 1
+            open_started.set()
+            assert allow_io.wait(timeout=5.0), "scheduler blocked on file open"
+            return TrackedStream(real_open(self, *args, **kwargs))
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", gated_open)
+    clock = Mock()
+    monkeypatch.setattr(classes["time"], "time_ns", clock)
+
+    scheduler = classes["RecordingScheduler"]()
+    scheduler.parallel_config = SimpleNamespace(data_parallel_rank=0)
+    trial = "c" * 32
+    keys = [f"cmpl-glm54-replay-{trial}-{i}-0-abcdef" for i in range(0, 128, 16)]
+
+    try:
+        for step in range(1, 11):
+            clock.return_value = step * 10_000_000
+            sched, outputs = _make_step_io(keys, tokens=2)
+            assert scheduler.update_from_output(sched, outputs) is outputs
+        assert open_started.wait(timeout=5.0)
+        assert not target.exists()
+    finally:
+        allow_io.set()
+
+    scheduler.shutdown()
+    parent_shutdown.assert_called_once_with()
+    assert counts == {"open": 1, "close": 1}
+    rows = [json.loads(line) for line in target.read_text().splitlines()]
+    assert len(rows) == 10
+    assert [row[0] for row in rows] == list(range(1, 11))
+    assert [row[1] for row in rows] == [s * 10_000_000 for s in range(1, 11)]
+    assert all(row[2] is True and row[3] == dict.fromkeys(keys, 2) for row in rows)
+
+
+def test_recording_scheduler_step_log_dir_and_atexit_flush(tmp_path, monkeypatch):
+    classes = _load_verify_scheduler(monkeypatch)
+    remote_dir = tmp_path / "remote"
+    local_dir = tmp_path / "local"
+    (remote_dir / "host-1").mkdir(parents=True)
+    monkeypatch.setenv("RESULT_DIR", str(remote_dir))
+    monkeypatch.setenv("GLM54_STEP_LOG_DIR", str(local_dir))
+    monkeypatch.setenv("HOST_RANK", "1")
+
+    registered = []
+    unregistered = []
+    monkeypatch.setattr(classes["atexit"], "register", registered.append)
+    monkeypatch.setattr(classes["atexit"], "unregister", unregistered.append)
+    clock = Mock()
+    monkeypatch.setattr(classes["time"], "time_ns", clock)
+
+    scheduler = classes["RecordingScheduler"]()
+    scheduler.parallel_config = SimpleNamespace(data_parallel_rank=4)
+    trial = "d" * 32
+    keys = [f"cmpl-glm54-benchmark-{trial}-{i}-0-abcdef" for i in range(4, 128, 16)]
+
+    for step in range(1, 4):
+        clock.return_value = step * 20_000_000
+        sched, outputs = _make_step_io(keys, tokens=3)
+        scheduler.update_from_output(sched, outputs)
+
+    scheduler.flush_step_log()
+    local_file = local_dir / "host-1" / "steps-4.jsonl"
+    assert not (remote_dir / "host-1" / "steps-4.jsonl").exists()
+    assert len(local_file.read_text().splitlines()) == 3
+    assert len(registered) == 1
+
+    clock.return_value = 80_000_000
+    sched, outputs = _make_step_io(keys, tokens=4, finish_reason="length")
+    scheduler.update_from_output(sched, outputs)
+
+    # Simulate process exit via atexit without an explicit scheduler.shutdown().
+    registered[0]()
+    assert len(unregistered) == 1
+    rows = [json.loads(line) for line in local_file.read_text().splitlines()]
+    assert [row[0] for row in rows] == [1, 2, 3, 4]
+    assert rows[-1][3] == dict.fromkeys(keys, None)
+
+    # Subsequent shutdown is an idempotent no-op.
+    scheduler.shutdown()
+
+
+def test_recording_scheduler_propagates_writer_error(tmp_path, monkeypatch):
+    classes = _load_verify_scheduler(monkeypatch)
+    monkeypatch.setenv("RESULT_DIR", str(tmp_path))
+    monkeypatch.delenv("GLM54_STEP_LOG_DIR", raising=False)
+    monkeypatch.setenv("HOST_RANK", "0")
+    (tmp_path / "host-0").mkdir()
+
+    target = tmp_path / "host-0" / "steps-0.jsonl"
+    real_open = Path.open
+
+    def failing_open(self, *args, **kwargs):
+        if self == target:
+            raise OSError("disk full")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", failing_open)
+    scheduler = classes["RecordingScheduler"]()
+    scheduler.parallel_config = SimpleNamespace(data_parallel_rank=0)
+    trial = "e" * 32
+    keys = [f"cmpl-glm54-benchmark-{trial}-{i}-0-abcdef" for i in range(0, 128, 16)]
+    sched, outputs = _make_step_io(keys, tokens=2)
+    scheduler.update_from_output(sched, outputs)
+
+    with pytest.raises(OSError, match="disk full"):
+        scheduler.flush_step_log()
+    with pytest.raises(OSError, match="disk full"):
+        scheduler.shutdown()
 
 
 def test_no_shared_steady_window():
