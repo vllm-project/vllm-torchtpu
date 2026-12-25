@@ -842,19 +842,9 @@ def _patch_multiproc_worker_global_rank_env() -> None:
 
 
 def _run_engine_core_with_tpu_patches(*args, **kwargs):
-    from vllm_torchtpu import model_features, patch_registry, tpu_info
+    from vllm_torchtpu.distributed.engine_setup import setup_engine_core
 
-    # Before the engine-core patches: some install only for the features the
-    # served model directory turns on (model_features).
-    vllm_config = kwargs.get("vllm_config")
-    model_features.configure(vllm_config)
-    tpu_info.configure_num_chips(vllm_config)
-    patch_registry.apply("engine_core", vllm_config=vllm_config)
-    from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
-    from vllm_torchtpu.distributed.pp_engine import patch_executor_for_pp_buffered
-
-    patch_executor_for_pp_buffered(kwargs.get("vllm_config"))
-    patch_engine_core_for_pp_chunks(kwargs.get("vllm_config"))
+    setup_engine_core(kwargs.get("vllm_config"), activate_platform=False)
 
     from vllm.v1.engine.core import EngineCoreProc
 

@@ -81,6 +81,7 @@ def _child_config(rank, *, dp=4, tp=2, external_lb=True, rpc_port=29550):
         data_parallel_external_lb=external_lb,
         data_parallel_rpc_port=rpc_port,
         nnodes=1,
+        data_parallel_backend="mp",
         world_size=tp,
         world_size_across_dp=dp * tp,
         _data_parallel_master_port_list=[11111, 22222],
@@ -205,6 +206,14 @@ def test_multi_node_is_rejected():
     pc = _child_config(0)
     pc.nnodes = 2
     with pytest.raises(NotImplementedError, match="nnodes"):
+        mpdp.validate(_vllm_config(pc, ON))
+
+
+def test_ray_dp_with_mp_executor_is_rejected(monkeypatch):
+    monkeypatch.setenv("TPU_MULTIHOST_BACKEND", "mp")
+    pc = _child_config(0)
+    pc.data_parallel_backend = "ray"
+    with pytest.raises(NotImplementedError, match="--data-parallel-backend ray"):
         mpdp.validate(_vllm_config(pc, ON))
 
 

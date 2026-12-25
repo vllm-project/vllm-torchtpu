@@ -254,7 +254,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_mm_host_copies",
     ]
     assert stages["platform_activation"] == (
-        stages["worker_init"] + stages["model_load"]
+        stages["worker_init"] + stages["model_load"] + ["_install_ray_dp_actors"]
     )
     assert stages["model_load"] == [
         "maybe_patch_qwen3_vl",

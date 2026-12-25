@@ -296,6 +296,15 @@ PATCHES = (
         ("platform_activation", "model_load"),
         model_config=True,
     ),
+    # TODO(https://github.com/vllm-project/vllm/issues/77446):
+    # Remove the rebind once pinned vLLM runs a platform setup hook in dense
+    # and MoE Ray actors before DP reconfiguration and device selection,
+    # including actors created during scale-up.
+    Patch(
+        "vllm_torchtpu.platforms.tpu_platform:_install_ray_dp_actors",
+        ("platform_activation",),
+        vllm_config=True,
+    ),
 )
 
 _applied: set[str] = set()

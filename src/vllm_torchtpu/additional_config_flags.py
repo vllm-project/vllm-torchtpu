@@ -22,6 +22,10 @@ from typing import TYPE_CHECKING, Any, cast
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
+# Reserved for the EP device-control boolean shared by the Ray DP driver
+# and engine actors. Excluded from the compilation hash.
+TPU_EP_DEVICE_CONTROL_KEY = "_tpu_ep_device_control"
+
 # Sequence parallelism for dense tensor-parallel decoder layers (wired for
 # dense per-channel or per-tensor FP8 Gemma 4). Off by default.
 DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"

@@ -24,6 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 from vllm.config import VllmConfig
+from vllm.config.utils import hash_factors
 
 from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics, tpu_info
 from vllm_torchtpu.additional_config_flags import (
@@ -33,6 +34,7 @@ from vllm_torchtpu.additional_config_flags import (
     NEWREQ_BLKARR_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
     STAGE3_PARK_SEND_REGISTRATION_KEY,
+    TPU_EP_DEVICE_CONTROL_KEY,
 )
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.distributed import tpu_multiport_dp
@@ -214,6 +216,17 @@ def test_compile_factors_additional_config_is_left_alone(patched_compile_factors
     assert patched_compile_factors(config) == _upstream_compile_factors()(config)
 
 
+@pytest.mark.parametrize("decision", [False, True])
+def test_ray_dp_device_control_does_not_change_compile_hash(
+    patched_compile_factors, decision
+):
+    baseline = patched_compile_factors(_StubVllmConfig({}))
+    factors = patched_compile_factors(
+        _StubVllmConfig({TPU_EP_DEVICE_CONTROL_KEY: decision})
+    )
+    assert hash_factors(factors) == hash_factors(baseline)
+
+
 def test_patch_is_idempotent(patched_compile_factors):
     _patch_vllm_config_hash_ignore_diagnostics()
 
@@ -237,6 +250,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         NEWREQ_BLKARR_KEY,
         PAW_CONNECTOR_WARMTH_KEY,
         STAGE3_PARK_SEND_REGISTRATION_KEY,
+        TPU_EP_DEVICE_CONTROL_KEY,
         cpu_pinning.KEY,
         tpu_info.TPU_NUM_CHIPS_KEY,
         RAIDEN_RL_AUTO_H2D_KEY,
