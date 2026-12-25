@@ -374,7 +374,7 @@ class TwinCoordinator:
             "allocate_new_blocks", request_id, (request_id,) + args, kwargs
         ):
             out[self.index[id(c.rep)]] = rep_res
-            if ran:
+            if ran and twin_res is not None:
                 for m, r in zip(c.twins, twin_res):
                     out[self.index[id(m)]] = r
         return tuple(out)
