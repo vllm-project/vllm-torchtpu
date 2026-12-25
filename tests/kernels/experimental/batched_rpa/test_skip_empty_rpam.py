@@ -149,6 +149,39 @@ def test_rpa_metadata_schedule_empty_count_writes_only_scalars(
         assert true_prims.count("dma_start") > 1
         assert true_prims.count("dma_wait") == true_prims.count("dma_start")
 
+        # Non-empty flushes use a dynamic slice size (filled steps, not static
+        # max_steps_ub); partial-chunk numeric parity is covered by the TPU
+        # correctness tests (e.g. test_seq_along_lane_parity.py).
+        non_scalar_dmas = [
+            e
+            for e in true_branch.jaxpr.eqns
+            if e.primitive.name == "dma_start" and e.invars[0].aval.shape[0] > 1
+        ]
+        assert non_scalar_dmas
+        for dma_eqn in non_scalar_dmas:
+            src_ref, dst_ref, *_ = jax.tree_util.tree_unflatten(
+                dma_eqn.params["tree"], dma_eqn.invars
+            )
+            src_size = src_ref.transforms[0].indices[0].size
+            assert isinstance(src_size, jax_core.Var)
+            assert dst_ref.transforms[0].indices[0].size is src_size
+
+
+def test_trimmed_schedule_lowers_for_tpu7x():
+    """Dynamic-size schedule flush lowers cleanly for TPU v7x."""
+    inputs = _make_dummy_inputs()
+    device = jax.sharding.AbstractDevice(
+        device_kind="TPU7x", num_cores=1, platform="tpu"
+    )
+    mesh = jax.sharding.AbstractMesh((), (), abstract_device=device)
+    with jax.sharding.use_abstract_mesh(mesh):
+        lowered = (
+            jax.jit(wrapper.ragged_paged_attention)
+            .trace(*inputs)
+            .lower(lowering_platforms=("tpu",))
+        )
+    assert "rpa_metadata_schedule" in lowered.as_text()
+
 
 @pytest.mark.tpu_test
 def test_tpu_schedule_exact_chunk_boundary_matches_closed_form():
