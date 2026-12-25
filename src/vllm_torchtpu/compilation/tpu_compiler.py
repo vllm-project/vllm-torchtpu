@@ -358,6 +358,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/vllm/deepseek_v4/attention.py",
     # Builds the chip-pair wo_a o-fetch Pallas op.
     "vllm_torchtpu/models/vllm/deepseek_v4/attn_intra_chip.py",
+    # Builds the DeepSeek-V4.1 trailing-channel RoPE Pallas op
+    # (`pallas::dsv41_kv_rope`).
+    "vllm_torchtpu/models/vllm/deepseek_v41/metadata.py",
     # `get_pallas_op_mesh` decides whether the DSv4 Pallas ops are built with
     # the wrapper mesh or with none, like `build_ep_mesh` above.
     "vllm_torchtpu/models/vllm/vllm_model_wrapper_context.py",
