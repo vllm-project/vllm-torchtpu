@@ -32,6 +32,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.sampling_params import StructuredOutputsParams
 
 from vllm_torchtpu.layers.adapter import dp_vocab_parallel
+from vllm_torchtpu.layers.adapter.sample import counter_uniform
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
@@ -495,15 +496,17 @@ def test_distributed_sampling_modes_lockstep_padding_and_ties(
 
 
 @pytest.mark.parametrize(
-    "tp_size, mode, top_k_val, top_p_val, max_kl, max_tvd",
+    "tp_size, mode, top_k_val, top_p_val, max_kl, max_tvd, counter_rng",
     [
-        (2, Mode.TOPK_TOPP, 32, 0.90, 0.005, 0.020),
-        (4, Mode.TOPK_TOPP, 100, 0.90, 0.010, 0.030),
-        (2, Mode.PURE_TEMP, -1, 1.0, 0.060, 0.075),
+        (2, Mode.TOPK_TOPP, 32, 0.90, 0.005, 0.020, False),
+        (4, Mode.TOPK_TOPP, 100, 0.90, 0.010, 0.030, False),
+        (2, Mode.PURE_TEMP, -1, 1.0, 0.060, 0.075, False),
+        # The runner's PURE_TEMP draw: in-graph uniforms of a stepping counter.
+        (8, Mode.PURE_TEMP, -1, 1.0, 0.060, 0.075, True),
     ],
 )
 def test_statistical_kl_and_support_parity(
-    monkeypatch, tp_size, mode, top_k_val, top_p_val, max_kl, max_tvd
+    monkeypatch, tp_size, mode, top_k_val, top_p_val, max_kl, max_tvd, counter_rng
 ):
     gen = torch.Generator().manual_seed(123 + tp_size)
     # Use shard_vocab > 4096 for TOPK_TOPP to exercise the two-stage block-max
@@ -544,8 +547,16 @@ def test_statistical_kl_and_support_parity(
     counts = torch.zeros(vocab, dtype=torch.float32)
 
     u_width = distributed_sampling_ops.rng_width(mode, tp_size, shard_vocab)
-    for _ in range(n_draws // batch):
-        u = torch.rand((batch, u_width), generator=gen, dtype=torch.float32)
+    for step in range(n_draws // batch):
+        if counter_rng:
+            u = distributed_sampling_ops.pure_temp_uniforms(
+                torch.tensor(counter_uniform.initial_counter(3) + step).int(),
+                batch,
+                tp_size,
+                shard_vocab,
+            )
+        else:
+            u = torch.rand((batch, u_width), generator=gen, dtype=torch.float32)
         if mode is Mode.TOPK_TOPP:
             outs = _run_across_ranks(
                 lambda r, u_step=u: distributed_sampling_ops.sample_topk_topp(
@@ -898,6 +909,7 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
     runner.input_batch = ib
     runner.vocab_size = 512
     runner._sampling_params_upload = None
+    runner._pure_temp_counter = torch.tensor(5, dtype=torch.int32)
 
     seen: dict[Mode, tuple[torch.Tensor, tuple[int, ...]]] = {}
 
@@ -908,31 +920,37 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
 
         return fn
 
+    def record_pure_temp(hidden, temps, counter):
+        seen[Mode.PURE_TEMP] = (temps, (int(counter),))
+        tokens = torch.full((hidden.shape[0], 1), 22, dtype=torch.int64)
+        return tokens, counter + 1
+
     runner.sample_distributed_topk_topp = record(Mode.TOPK_TOPP, 11)
-    runner.sample_distributed_pure_temp = record(Mode.PURE_TEMP, 22)
+    runner.sample_distributed_pure_temp = record_pure_temp
     runner.select_mixed_distributed_tokens = lambda tk, topk_t, pure_t: torch.where(
         tk > 0, topk_t, pure_t
     )
     out = runner._sample_distributed(
         torch.zeros((4, 8), dtype=torch.bfloat16), mode, 0, 2, None
     )
+    topk_u_shape = (4, distributed_sampling_ops.rng_width(Mode.TOPK_TOPP, 2, 4096))
+    # PURE_TEMP draws in-graph from the runner's counter and advances it.
+    pure_temp_drew = mode is not Mode.TOPK_TOPP
+    assert int(runner._pure_temp_counter) == (6 if pure_temp_drew else 5)
     if mode is Mode.MIXED:
         assert set(seen) == {Mode.TOPK_TOPP, Mode.PURE_TEMP}
         assert out[:2, 0].tolist() == [11, 22]
+        assert seen[Mode.TOPK_TOPP][1] == topk_u_shape
+        assert seen[Mode.PURE_TEMP][1] == (5,)
         for sub_mode in (Mode.TOPK_TOPP, Mode.PURE_TEMP):
-            temps, u_shape = seen[sub_mode]
-            assert temps.dtype == torch.float32
-            assert u_shape == (
-                4,
-                distributed_sampling_ops.rng_width(sub_mode, 2, 4096),
-            )
+            assert seen[sub_mode][0].dtype == torch.float32
     else:
-        temps, u_shape = seen[mode]
+        temps, drawn = seen[mode]
         assert temps.dtype == torch.float32
         torch.testing.assert_close(
             temps[:2, 0], torch.tensor([0.7, 0.3], dtype=torch.float32), rtol=0, atol=0
         )
-        assert u_shape == (4, distributed_sampling_ops.rng_width(mode, 2, 4096))
+        assert drawn == (topk_u_shape if mode is Mode.TOPK_TOPP else (5,))
 
 
 @pytest.mark.parametrize("preselected_hidden", [False, True])
@@ -1175,6 +1193,8 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
     seen_u: list[torch.Tensor] = []
     seen_temp_dtypes: list[torch.dtype] = []
     mixed_calls: list[int] = []
+    seen_counters: list[torch.Tensor] = []
+    counter = torch.tensor(7, dtype=torch.int32)
 
     def _rec_select(h: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
         select_grad_modes.append(torch.is_grad_enabled())
@@ -1184,6 +1204,11 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         seen_temp_dtypes.append(temps.dtype)
         seen_u.append(u)
         return torch.zeros((u.shape[0], 1), dtype=torch.int64)
+
+    def _rec_pure_temp(h: torch.Tensor, temps: torch.Tensor, c: torch.Tensor):
+        seen_temp_dtypes.append(temps.dtype)
+        seen_counters.append(c)
+        return torch.zeros((h.shape[0], 1), dtype=torch.int64), c + 1
 
     @contextlib.contextmanager
     def _timed(_name: str):
@@ -1204,7 +1229,8 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         _precompile_timed=_timed,
         select_sample_hidden_states=_rec_select,
         sample_distributed_topk_topp=lambda _h, t, _k, _p, u: _rec_sample(t, u),
-        sample_distributed_pure_temp=lambda _h, t, u: _rec_sample(t, u),
+        sample_distributed_pure_temp=_rec_pure_temp,
+        _pure_temp_rng_counter=lambda: counter,
         select_mixed_distributed_tokens=lambda tk, a, b: (
             mixed_calls.append(tk.shape[0]) or torch.where(tk > 0, a, b)
         ),
@@ -1212,8 +1238,12 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
     TPUModelRunner._precompile_distributed_sampling(runner)
     assert select_grad_modes and not any(select_grad_modes)
     assert seen_temp_dtypes == [torch.float32] * 4
-    assert len(seen_u) == 4
-    assert len({id(t) for t in seen_u}) == 4
+    assert len(seen_u) == 2
+    assert len({id(t) for t in seen_u}) == 2
+    # Warmup draws PURE_TEMP from the stream's counter without advancing it.
+    assert len(seen_counters) == 2
+    assert all(c is counter for c in seen_counters)
+    assert not hasattr(runner, "_pure_temp_counter")
     assert mixed_calls == [4, 8]
 
 

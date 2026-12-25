@@ -41,6 +41,7 @@ import torch.nn.functional as F
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.utils.math_utils import cdiv
 
+from vllm_torchtpu.layers.adapter.sample.counter_uniform import counter_uniform_at
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
     MASKED_LOGIT_VALUE,
@@ -77,6 +78,19 @@ def rng_width(mode: DistributedSamplingMode, tp_size: int, shard_vocab: int) -> 
     if mode is DistributedSamplingMode.PURE_TEMP:
         return tp_size + cdiv(shard_vocab, CANDIDATE_BLOCK) + CANDIDATE_BLOCK
     raise ValueError(f"rng_width expects TOPK_TOPP or PURE_TEMP, got {mode!r}")
+
+
+def pure_temp_uniforms(
+    counter: torch.Tensor, rows: int, tp_size: int, shard_vocab: int
+) -> torch.Tensor:
+    """In-graph ``[rows, rng_width(PURE_TEMP)]`` uniforms of ``counter``'s draw.
+
+    Every TP rank holds the same ``counter``, so every rank draws the same
+    columns, as ``sample_pure_temp`` requires.
+    """
+    width = rng_width(DistributedSamplingMode.PURE_TEMP, tp_size, shard_vocab)
+    idx = torch.arange(rows * width, dtype=torch.int32, device=counter.device)
+    return counter_uniform_at(counter, idx.view(rows, width))
 
 
 def _mask_shard_padding(

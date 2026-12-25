@@ -143,6 +143,7 @@ from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
 from vllm_torchtpu.layers.adapter.quantization import get_tpu_quantization_config
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import validate_online_fp8
 from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantizedConfig
+from vllm_torchtpu.layers.adapter.sample import counter_uniform
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
@@ -1308,6 +1309,9 @@ class TPUModelRunner(GPUModelRunner):
         # Dedicated RNG for non-greedy sampling, to keep the draws consistent
         # across a replica's TP ranks (else they diverge -> collective hang).
         self._sampling_generator: torch.Generator | None = None
+        # Device int32 counter of the in-graph PURE_TEMP uniform stream
+        # (`_pure_temp_rng_counter`), advanced by each PURE_TEMP draw.
+        self._pure_temp_counter: torch.Tensor | None = None
         # JAX Mesh for shard_map ops in TPU kernels. Real DP is vLLM
         # multi-engine DP, so this per-worker mesh only has a model axis.
         self.mesh = self._create_mesh_for_parallelism()
@@ -5557,6 +5561,21 @@ class TPUModelRunner(GPUModelRunner):
             self._sampling_generator = gen
         return self._sampling_generator
 
+    def _pure_temp_rng_counter(self) -> torch.Tensor:
+        """Return the counter of the next vocab-parallel ``PURE_TEMP`` draw.
+
+        Seeded once from ``model_config.seed`` like ``_get_sampling_generator``,
+        so a replica's TP ranks draw the same uniforms; the draw's program
+        returns the next value, keeping the stream in-graph.
+        """
+        if self._pure_temp_counter is None:
+            self._pure_temp_counter = torch.tensor(
+                counter_uniform.initial_counter(int(self.model_config.seed or 0)),
+                dtype=torch.int32,
+                device=self.device,
+            )
+        return self._pure_temp_counter
+
     @torch.no_grad()
     def _update_mamba_slot_read_offsets(
         self,
@@ -8001,9 +8020,6 @@ class TPUModelRunner(GPUModelRunner):
         topk_topp_width = distributed_sampling_ops.rng_width(
             mode.TOPK_TOPP, tp_size, shard_vocab
         )
-        pure_temp_width = distributed_sampling_ops.rng_width(
-            mode.PURE_TEMP, tp_size, shard_vocab
-        )
         # Iterate unrotated: distributed sampling graphs contain TP all-gathers,
         # so every TP rank must warm buckets in identical order.
         with self._precompile_timed("distributed_sampling"):
@@ -8040,13 +8056,9 @@ class TPUModelRunner(GPUModelRunner):
                     topk_topp_u,
                 )
                 synchronize_tensors(out_topk)
-                pure_temp_u = torch.rand(
-                    (num_reqs, pure_temp_width),
-                    dtype=torch.float32,
-                    device=self.device,
-                )
-                out_pure = self.sample_distributed_pure_temp(
-                    dummy_hidden, dummy_temperatures, pure_temp_u
+                # Warmup leaves the served draw stream where it was.
+                out_pure, _ = self.sample_distributed_pure_temp(
+                    dummy_hidden, dummy_temperatures, self._pure_temp_rng_counter()
                 )
                 synchronize_tensors(out_pure)
                 out_mix = self.select_mixed_distributed_tokens(
@@ -10696,15 +10708,26 @@ class TPUModelRunner(GPUModelRunner):
         self,
         hidden_states: torch.Tensor,
         temperatures: torch.Tensor,
-        u: torch.Tensor,
-    ) -> torch.Tensor:
+        counter: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Samples ``PURE_TEMP`` rows with uniforms drawn in-graph for ``counter``.
+
+        Returns the token IDs and the counter of the next draw.
+        """
         if self._distributed_sampling_owner is None:
             raise RuntimeError(
                 "distributed sampling path requires a resolved head owner"
             )
-        return distributed_sampling_ops.sample_pure_temp(
+        tp_size, shard_vocab = distributed_sampling.head_tp_and_shard_vocab(
+            self._distributed_sampling_owner
+        )
+        u = distributed_sampling_ops.pure_temp_uniforms(
+            counter, hidden_states.shape[0], tp_size, shard_vocab
+        )
+        tokens = distributed_sampling_ops.sample_pure_temp(
             self._distributed_sampling_owner, hidden_states, temperatures, u
         )
+        return tokens, counter + 1
 
     @tpu_compile
     def select_mixed_distributed_tokens(
@@ -10738,38 +10761,32 @@ class TPUModelRunner(GPUModelRunner):
         device = sample_hidden_states.device
         modes = distributed_sampling_ops.DistributedSamplingMode
 
-        def _draw_u(draw_mode: distributed_sampling_ops.DistributedSamplingMode):
-            width = distributed_sampling_ops.rng_width(draw_mode, tp_size, shard_vocab)
-            return torch.rand(
+        def _topk_topp() -> torch.Tensor:
+            width = distributed_sampling_ops.rng_width(
+                modes.TOPK_TOPP, tp_size, shard_vocab
+            )
+            u = torch.rand(
                 (rows, width),
                 dtype=torch.float32,
                 device=device,
                 generator=sampling_generator,
             )
+            return self.sample_distributed_topk_topp(
+                sample_hidden_states, temperatures, top_k, top_p, u
+            )
+
+        def _pure_temp() -> torch.Tensor:
+            tokens, self._pure_temp_counter = self.sample_distributed_pure_temp(
+                sample_hidden_states, temperatures, self._pure_temp_rng_counter()
+            )
+            return tokens
 
         if mode is modes.TOPK_TOPP:
-            return self.sample_distributed_topk_topp(
-                sample_hidden_states,
-                temperatures,
-                top_k,
-                top_p,
-                _draw_u(modes.TOPK_TOPP),
-            )
+            return _topk_topp()
         if mode is modes.PURE_TEMP:
-            return self.sample_distributed_pure_temp(
-                sample_hidden_states, temperatures, _draw_u(modes.PURE_TEMP)
-            )
-        topk_tokens = self.sample_distributed_topk_topp(
-            sample_hidden_states,
-            temperatures,
-            top_k,
-            top_p,
-            _draw_u(modes.TOPK_TOPP),
-        )
-        pure_tokens = self.sample_distributed_pure_temp(
-            sample_hidden_states, temperatures, _draw_u(modes.PURE_TEMP)
-        )
-        return self.select_mixed_distributed_tokens(top_k, topk_tokens, pure_tokens)
+            return _pure_temp()
+        topk_tokens = _topk_topp()
+        return self.select_mixed_distributed_tokens(top_k, topk_tokens, _pure_temp())
 
     def _greedy_top_tokens_this_step(self) -> bool:
         # A request below min_tokens or with repetition_penalty needs the full

@@ -21,6 +21,7 @@ from typing import Any
 import torch
 
 from vllm_torchtpu.experimental.export import api, random_sample, tpu_lowering
+from vllm_torchtpu.layers.adapter.sample.counter_uniform import fmix32
 from vllm_torchtpu.layers.adapter.sample.repetition_penalty import scale_seen_logits
 
 
@@ -29,10 +30,8 @@ def greedy_tokens(logits: torch.Tensor) -> torch.Tensor:
     return torch.argmax(logits, dim=-1, keepdim=True).to(torch.int64)
 
 
-# Multipliers of a 32-bit integer hash (MurmurHash3's finalizer), as signed i32.
+# Golden-ratio stride for hashing token IDs in signed int32.
 _HASH_SEED_STEP = -1640531527  # 0x9E3779B9
-_HASH_MUL_1 = -2048144789  # 0x85EBCA6B
-_HASH_MUL_2 = -1028477387  # 0xC2B2AE35
 
 
 def uniform_per_logit(uniform: torch.Tensor, vocab: int) -> torch.Tensor:
@@ -44,13 +43,7 @@ def uniform_per_logit(uniform: torch.Tensor, vocab: int) -> torch.Tensor:
     """
     seed = uniform.to(torch.float32).contiguous().view(torch.int32).unsqueeze(-1)
     ids = torch.arange(vocab, device=uniform.device, dtype=torch.int32).unsqueeze(0)
-    x = seed ^ (ids * _HASH_SEED_STEP)
-    # Right shifts are arithmetic on i32; the masks make them logical.
-    x = x ^ ((x >> 16) & 0xFFFF)
-    x = x * _HASH_MUL_1
-    x = x ^ ((x >> 13) & 0x7FFFF)
-    x = x * _HASH_MUL_2
-    x = x ^ ((x >> 16) & 0xFFFF)
+    x = fmix32(seed ^ (ids * _HASH_SEED_STEP))
     mantissa = (x >> 8) & 0xFFFFFF
     return (mantissa.to(torch.float32) + 0.5) * (1.0 / (1 << 24))
 
