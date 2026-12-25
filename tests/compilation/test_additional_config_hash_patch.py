@@ -29,6 +29,7 @@ from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics, tpu_info
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
+    MIN_TOKENS_SHARED_STOP_WHERE_KEY,
     MOE_ROUTING_COUNTS_DIR_KEY,
     NEWREQ_BLKARR_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
@@ -234,6 +235,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         MOE_ROUTING_COUNTS_DIR_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
         EMIT_PLACEMENT_KEY,
+        MIN_TOKENS_SHARED_STOP_WHERE_KEY,
         NEWREQ_BLKARR_KEY,
         PAW_CONNECTOR_WARMTH_KEY,
         STAGE3_PARK_SEND_REGISTRATION_KEY,
@@ -320,5 +322,16 @@ def test_tpu_num_chips_setting_reuses_compile_cache(patched_compile_factors):
     baseline = patched_compile_factors(_StubVllmConfig())
     assert (
         patched_compile_factors(_StubVllmConfig({tpu_info.TPU_NUM_CHIPS_KEY: 4}))
+        == baseline
+    )
+
+
+def test_min_tokens_shared_stop_where_reuses_compile_cache(patched_compile_factors):
+    """Standalone @helper_compile subgraph; keeps backbone AOT compile cache."""
+    baseline = patched_compile_factors(_StubVllmConfig())
+    assert (
+        patched_compile_factors(
+            _StubVllmConfig({MIN_TOKENS_SHARED_STOP_WHERE_KEY: True})
+        )
         == baseline
     )

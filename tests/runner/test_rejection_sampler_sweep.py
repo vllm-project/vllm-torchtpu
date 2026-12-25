@@ -27,7 +27,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
     random_sampler_variants,
 )
-from vllm_torchtpu.runner import tpu_runner
+from vllm_torchtpu.runner import min_tokens, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 
@@ -109,6 +109,7 @@ def _runner():
         # The greedy top-token verify and top-k candidate warmups are off,
         # and the drafter is greedy (no draft-probs variants).
         _greedy_head_owner=None,
+        _min_tokens_shared_stop_where=False,
         _topk_candidate_blocks=lambda: 0,
         drafter=None,
     )
@@ -303,10 +304,11 @@ def test_rotated_sweep_holds_no_collective(
     anywhere in the sweep would deadlock them. Run the real sweep on CPU, with
     the real rejection sampler and verify preludes recorded as they compile,
     and with torch.distributed's collectives raising if called eagerly.
-    optional_paths also warms the greedy top-token verify and the top-k
-    candidate sampling path. A probabilistic drafter also warms the random
-    path with q; its q gather is a CPU stub here, so the sweep covers the
-    sampler's graph with q but not the gather's own graph."""
+    optional_paths also warms the greedy top-token verify, the top-k candidate
+    sampling path, and the shared-stop masked-argmax verify path. A
+    probabilistic drafter also warms the random path with q; its q gather is a
+    CPU stub here, so the sweep covers the sampler's graph with q but not the
+    gather's own graph."""
     graphs: list[torch.fx.GraphModule] = []
     sampler_graphs: dict[str, list[torch.fx.GraphModule]] = {}
     for name in (
@@ -318,6 +320,16 @@ def test_rotated_sweep_holds_no_collective(
         monkeypatch.setattr(
             rs, name, _recording(getattr(rs, name), graphs, sampler_graphs[name])
         )
+    masked_argmax_graphs: list[torch.fx.GraphModule] = []
+    monkeypatch.setattr(
+        min_tokens,
+        "spec_bonus_and_target_argmax_masked",
+        _recording(
+            min_tokens.spec_bonus_and_target_argmax_masked,
+            graphs,
+            masked_argmax_graphs,
+        ),
+    )
     for name in (
         "all_reduce",
         "all_gather",
@@ -348,6 +360,7 @@ def test_rotated_sweep_holds_no_collective(
         max_num_reqs=4,
         vocab_size=vocab_size,
         _greedy_head_owner=object() if optional_paths else None,
+        _min_tokens_shared_stop_where=optional_paths,
         drafter=_drafter(probabilistic, vocab_size),
         _hidden_states_dtype=torch.float32,
         device="cpu",
@@ -413,6 +426,7 @@ def test_rotated_sweep_holds_no_collective(
     )
     # The optional paths ran only when enabled.
     assert bool(token_graphs) == optional_paths
+    assert bool(masked_argmax_graphs) == optional_paths
     assert candidate_calls
     assert [op for gm in graphs + token_graphs for op in _ops_outside_aten(gm)] == []
 

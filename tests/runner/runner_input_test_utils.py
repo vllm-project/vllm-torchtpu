@@ -482,6 +482,7 @@ def _make_sample_runner(
             speculative_decoding=spec_k is not None,
         ),
         _routed_experts=None,
+        _min_tokens_shared_stop_where=False,
         _greedy_head_owner=object() if top_tokens else None,
         _distributed_sampling_owner=None,
         speculative_config=spec_cfg,

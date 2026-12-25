@@ -1274,6 +1274,7 @@ class TpuPlatform(Platform):
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
             additional_config_flags.EMIT_PLACEMENT_KEY,
+            additional_config_flags.MIN_TOKENS_SHARED_STOP_WHERE_KEY,
             additional_config_flags.STAGE3_PARK_SEND_REGISTRATION_KEY,
             additional_config_flags.NEWREQ_BLKARR_KEY,
         ):

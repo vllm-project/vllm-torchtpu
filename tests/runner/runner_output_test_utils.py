@@ -99,6 +99,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         _thinking_budget=None,
         _trace_replay=None,
         _routed_experts=None,
+        _min_tokens_shared_stop_where=False,
         is_pooling_model=False,
         drafter=SimpleNamespace(),
         spec_decode_manager=SimpleNamespace(

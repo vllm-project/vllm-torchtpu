@@ -87,7 +87,11 @@ from vllm.v1.outputs import (
 )
 
 from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
-from vllm_torchtpu.additional_config_flags import moe_routing_counts_dir
+from vllm_torchtpu.additional_config_flags import (
+    MIN_TOKENS_SHARED_STOP_WHERE_KEY,
+    additional_config_bool,
+    moe_routing_counts_dir,
+)
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
@@ -888,6 +892,7 @@ class TPUModelRunner(GPUModelRunner):
     # Default for a runner built without __init__.
     _pp_handoff: PPBuffered | None = None
     _dp_step_other_decode: bool = False
+    _min_tokens_shared_stop_where: bool = False
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
     _token_lookback: token_lookback.TokenLookbackBuffer | None = None
@@ -1430,9 +1435,24 @@ class TPUModelRunner(GPUModelRunner):
         self._greedy_head_owner: torch.nn.Module | None = None
         # Set at load when additional_config["tpu_vocab_parallel_sampling"] == "all".
         self._distributed_sampling_owner: torch.nn.Module | None = None
+        # Opt-in shared-stop-set min_tokens mask fused into greedy spec verify.
+        self._init_min_tokens_shared_stop_where(vllm_config)
 
         self._init_phased_profiling()
         self._stage_timing = RunnerStageTiming(profiler_rank)
+
+    def _init_min_tokens_shared_stop_where(self, vllm_config: VllmConfig) -> None:
+        enabled = additional_config_bool(vllm_config, MIN_TOKENS_SHARED_STOP_WHERE_KEY)
+        if enabled and self._dp_lockstep_enabled():
+            logger.warning(
+                "Disabling additional_config[%r]: incompatible with "
+                "EP-DP lockstep (data_parallel_size > 1 with "
+                "enable_expert_parallel); falling back to scatter "
+                "min_tokens masking.",
+                MIN_TOKENS_SHARED_STOP_WHERE_KEY,
+            )
+            enabled = False
+        self._min_tokens_shared_stop_where = enabled
 
     def _init_token_buckets_and_host_buffers(self, vllm_config: VllmConfig) -> None:
         """Resolves per-rank and global token buckets and pre-sizes CPU staging
@@ -5948,12 +5968,10 @@ class TPUModelRunner(GPUModelRunner):
     ) -> torch.Tensor:
         """Masks the stop tokens of the rows still below min_tokens; `rows` as
         in `min_tokens.build_stop_table`. Returns `logits` when none is."""
-        if not rows:
-            return logits
-        table = min_tokens_mask.build_stop_table(min_toks, rows, logits.shape[0])
-        if table is None:
-            return logits
-        return min_tokens_mask.apply_stop_table(self, logits, *table)
+        masked, _ = min_tokens_mask.prepare_verify_stop_mask(
+            self, logits, rows, min_toks, use_shared_where=False
+        )
+        return masked
 
     def _sample_chunk_logits(
         self,
@@ -6146,6 +6164,7 @@ class TPUModelRunner(GPUModelRunner):
         min_toks: min_tokens_mask.MinTokensState | None = None,
         processors: Sequence[chunk_processors.SpecChunkProcessor] = (),
         chunk_context: tuple[Any, int, Any] | None = None,
+        allow_shared_stop_mask: bool = True,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Bonus-token sampling + draft rejection for one spec-verify chunk.
 
@@ -6206,17 +6225,25 @@ class TPUModelRunner(GPUModelRunner):
         else:
             min_toks = min_toks or {}
             min_tokens_rows = None
+            shared_stop_mask: tuple[np.ndarray, np.ndarray] | None = None
             if min_toks and any(cur_start_idx <= i < cur_end_idx for i in min_toks):
                 draft_lengths = md.draft_lengths_cpu[: cur_end_idx - cur_start_idx]
                 if grammar_output is None:
-                    # Mask before the gathers, so a greedy chunk keeps the fused
-                    # verify prelude.
-                    logits = self._mask_min_tokens(
+                    # Mask before the gathers, so a greedy chunk keeps the
+                    # fused verify prelude (or defers shared stop masking).
+                    logits, shared_stop_mask = min_tokens_mask.prepare_verify_stop_mask(
+                        self,
                         logits,
                         min_tokens_mask.verify_logits_rows(
                             min_toks, cur_start_idx, draft_lengths.tolist()
                         ),
                         min_toks,
+                        use_shared_where=(
+                            self._min_tokens_shared_stop_where
+                            and allow_shared_stop_mask
+                            and all_greedy
+                            and not processors
+                        ),
                     )
                 else:
                     # After the grammar mask, which the structured-output
@@ -6225,9 +6252,20 @@ class TPUModelRunner(GPUModelRunner):
                         min_toks, cur_start_idx, draft_lengths.tolist()
                     )
             if all_greedy and grammar_output is None and not processors:
-                bonus_token_ids, target_logits = self.spec_bonus_and_target_logits(
-                    logits, md.bonus_logits_indices, md.target_logits_indices
-                )
+                if shared_stop_mask is not None:
+                    bonus_token_ids, target_argmax = (
+                        min_tokens_mask.verify_shared_stop_argmax_masked(
+                            self,
+                            logits,
+                            md.bonus_logits_indices,
+                            md.target_logits_indices,
+                            shared_stop_mask,
+                        )
+                    )
+                else:
+                    bonus_token_ids, target_logits = self.spec_bonus_and_target_logits(
+                        logits, md.bonus_logits_indices, md.target_logits_indices
+                    )
             else:
                 bonus_logits, target_logits = self.spec_gather_bonus_and_target_logits(
                     logits, md.bonus_logits_indices, md.target_logits_indices
@@ -6501,6 +6539,11 @@ class TPUModelRunner(GPUModelRunner):
                         tb_chunk = tb_step.spec_chunk(cur_start_idx, cur_end_idx)
                         if tb_chunk is not None:
                             spec_processors.append(tb_chunk)
+                    sample_kwargs = (
+                        {"allow_shared_stop_mask": not needs_logprobs}
+                        if self._min_tokens_shared_stop_where
+                        else {}
+                    )
                     with self._stage_timing.stage("sample"):
                         next_tokens = self._sample_spec_verify_chunk(
                             logits,
@@ -6515,6 +6558,7 @@ class TPUModelRunner(GPUModelRunner):
                             min_toks,
                             spec_processors,
                             (mamba_indices, num_reqs, draft_chunk),
+                            **sample_kwargs,
                         )
                     owned_offsets = None
                     if isinstance(next_tokens, tuple):
@@ -8929,6 +8973,21 @@ class TPUModelRunner(GPUModelRunner):
                     ),
                 )
                 synchronize_tensors(out)
+                if self._min_tokens_shared_stop_where:
+                    synchronize_tensors(
+                        min_tokens_mask.warmup_shared_stop_argmax_masked(
+                            self,
+                            dummy_logits,
+                            draft_token_ids,
+                            draft_lengths,
+                            bonus_logits_indices,
+                            target_logits_indices,
+                            segment_ids,
+                            group_indices,
+                            k,
+                            warm_accept_u,
+                        )
+                    )
                 # --- non-greedy verify path (do_sampling=True) ---
                 _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
                     dummy_logits, bonus_logits_indices, target_logits_indices

@@ -69,6 +69,21 @@ DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 
+# Opt-in shared-stop-set min_tokens mask fused into
+# spec_bonus_and_target_argmax_masked via a 1D [vocab] boolean mask built from
+# STOP_IDS_WIDTH scalar comparisons instead of scattering into a flattened
+# [rows * vocab] copy. Off by default so servers that do not use min_tokens skip
+# compiling extra helper graphs per verify bucket during
+# _precompile_rejection_sampler; falls back to apply_stop_table for
+# heterogeneous, wide (> 8), or structured-output restore stop tables, and under
+# EP-DP lockstep the runner logs a warning and disables the setting so helper
+# graphs are not warmed. Listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS because
+# spec_bonus_and_target_argmax_masked is an isolated @helper_compile subgraph
+# (its helper cache dir is keyed by helper name, with graph fingerprint and
+# input metadata keying each entry inside that directory) and changes no
+# backbone, drafter, or existing helper graph.
+MIN_TOKENS_SHARED_STOP_WHERE_KEY = "tpu_min_tokens_shared_stop_where"
+
 # Opt-in event-gated Stage-3 send registration on pipeline KV producers
 # (distributed/kv_transfer/tpu_connector.py). Off by default. Host-side only,
 # so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
