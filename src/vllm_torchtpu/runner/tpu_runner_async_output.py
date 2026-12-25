@@ -582,6 +582,46 @@ substitute_and_extract_drafts = torch.compile(
 )(_substitute_and_extract_drafts)
 
 
+def _subtract_substitute_extract(
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    num_rejected: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+    input_ids: torch.Tensor,
+    cur_input_indices: torch.Tensor,
+    pre_next_tokens_indices: torch.Tensor,
+    next_tokens: torch.Tensor,
+    logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """A spec decode chunk's input prep as one program (TPU_SPEC_PREP_FUSION):
+    `subtract_num_rejected_tokens`, the async token substitution
+    (tpu_runner._substitute_placeholder_token's values, written out of place)
+    and `extract_draft_token_ids` on the substituted ids. Returns (seq_lens,
+    positions, input_ids, draft ids)."""
+    seq_lens, positions = subtract_num_rejected_tokens(
+        seq_lens,
+        positions,
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+    )
+    keep = pre_next_tokens_indices > -1
+    new_values = next_tokens[torch.clamp_min(pre_next_tokens_indices, 0)].to(
+        input_ids.dtype
+    )
+    values = torch.where(keep, new_values, input_ids[cur_input_indices])
+    ids = input_ids.scatter(0, cur_input_indices, values)
+    drafts = extract_draft_token_ids(ids, logits_indices, target_logits_indices)
+    return seq_lens, positions, ids, drafts
+
+
+subtract_substitute_extract = torch.compile(
+    backend="tpu", fullgraph=True, dynamic=False
+)(_subtract_substitute_extract)
+
+
 def compute_num_rejected(
     next_tokens: torch.Tensor, num_draft: torch.Tensor
 ) -> torch.Tensor:

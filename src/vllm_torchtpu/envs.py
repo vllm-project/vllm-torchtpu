@@ -281,6 +281,7 @@ if TYPE_CHECKING:
     TPU_SPEC_VERIFY_ROW_SPLIT_HEAD: bool = False
     TPU_SPEC_VERIFY_ROW_SPLIT_BONUS: bool = False
     TPU_SPEC_SUBST_EXTRACT_FUSION: bool = False
+    TPU_SPEC_PREP_FUSION: bool = False
     TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: bool = False
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
     TPU_HOST_TOKEN_PADDING_REUSE: bool = False
@@ -2538,6 +2539,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SPEC_SUBST_EXTRACT_FUSION": env_bool(
         "TPU_SPEC_SUBST_EXTRACT_FUSION", default=False
     ),
+    # With TPU_SPEC_GLUE_FUSION, async spec decode: a decode chunk's
+    # rejected-count subtract (seq_lens / positions), its token substitution
+    # from the parked source and its draft re-sourcing run as one compiled
+    # program, one launch before the backbone instead of two or three.
+    # Shapes the warm-up did not compile keep today's programs. Same values.
+    "TPU_SPEC_PREP_FUSION": env_bool("TPU_SPEC_PREP_FUSION", default=False),
     # Async spec, a chunk with prefill tokens: re-source the verify's draft
     # ids from the parked substitution source plus host values, not by an
     # eager gather over the chunk's input_ids. The eager gather's program is
