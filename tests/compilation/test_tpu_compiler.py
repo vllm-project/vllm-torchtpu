@@ -1301,8 +1301,29 @@ class TestTpuCompilerCache:
         (a, b), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch
         )
-        compile(a)
-        fn, handle = compile(b)
+        with self._capture_vllm_info() as messages:
+            compile(a)
+            with tpu_compiler_module.wait_for_peer_artifact(1.0):
+                fn, handle = compile(b)
+
+        artifact = os.path.join(a.cache_dir, "artifact_bucket")
+        assert any(
+            "Backend call finished for artifact_bucket: backend=" in m
+            and "bundle=" in m
+            and "serializable=True" in m
+            for m in messages
+        )
+        assert any(f"Saved compiled artifact to {artifact} in " in m for m in messages)
+        assert any(
+            f"Loaded compiled artifact {artifact}: read_and_unpickle=" in m
+            and "rebuild=" in m
+            for m in messages
+        )
+        assert any(
+            "Peer artifact lookup for artifact_bucket: elapsed=" in m
+            and "found=True" in m
+            for m in messages
+        )
 
         assert compiled == [0]
         # Each compiling rank also reloads the artifact it saved.
@@ -1479,6 +1500,38 @@ class TestTpuCompilerCache:
         # Each compiling rank also reloads the artifact it saved.
         assert replayed == ["entry-from-rank-1"]
 
+    @pytest.mark.parametrize("outcome", ["saved", "failed", "timeout"])
+    def test_subgroup_owner_timings(self, tmp_path, monkeypatch, outcome):
+        (_, b), _, _, _ = self._peer_compilers(tmp_path, monkeypatch)
+        owner = str(tmp_path / "owner")
+        if outcome == "saved":
+            Path(owner).touch()
+            expected = f"Found subgroup artifact {owner} after 0.000s"
+        elif outcome == "failed":
+            Path(owner + ".failed").write_text("fp")
+            expected = f"{owner}: its owner could not save it after waiting 0.000s"
+        else:
+            expected = (
+                f"Timed out waiting for {owner}: owner_wait=0.000s total_wait=5.000s"
+            )
+
+        # A stale candidate consumes the deadline before the owner wait starts.
+        clock = SimpleNamespace(monotonic=lambda: 0.0)
+
+        def lookup(key, allowed_dirs):
+            clock.monotonic = lambda: 5.0
+            return [str(tmp_path / "stale")]
+
+        monkeypatch.setattr(tpu_compiler_module, "time", clock)
+        monkeypatch.setattr(b, "_peer_paths", lookup)
+        monkeypatch.setattr(b, "_claim", lambda *args: owner)
+        with (
+            self._capture_vllm_info() as messages,
+            tpu_compiler_module.wait_for_peer_artifact(5.0),
+        ):
+            assert b._replay_from_peer("bucket", None, False, "fp") is None
+        assert any(expected in m for m in messages)
+
     def test_a_rank_stops_waiting_when_the_owner_cannot_save(
         self, tmp_path, monkeypatch
     ):
@@ -1502,8 +1555,9 @@ class TestTpuCompilerCache:
         compile(a)
         assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
         start = time.monotonic()
-        with wait_for_peer_artifact(30.0):
+        with self._capture_vllm_info() as messages, wait_for_peer_artifact(30.0):
             fn, _ = compile(b)
+        assert any("its owner could not save it after waiting " in m for m in messages)
         assert time.monotonic() - start < 10.0
         assert replayed == []
         # The lazy backend compiles on the first call: b built its own.
