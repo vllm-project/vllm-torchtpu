@@ -154,6 +154,14 @@ class SharedPlacement:
         # front end (one API server: the shell) would otherwise keep the file.
         atexit.register(_unlink, path)
         state.publish(client)
+        # Every API server of a front end must name the same file; one that
+        # does not balances on its own requests alone.
+        logger.info(
+            "dp decode rank slack: API server %d of %d shares %s",
+            client.client_index,
+            num_clients,
+            path,
+        )
         return state
 
     def publish(self, client) -> None:
