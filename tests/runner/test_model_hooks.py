@@ -199,6 +199,7 @@ def test_registered_warmup_failure_hook_runs_at_its_call_site(
     )
     runner = NS(
         max_model_len=40960,
+        scheduler_config=NS(async_scheduling=False),
         speculative_config=NS(num_speculative_tokens=3),
         kv_cache_config=NS(num_blocks=4096, kv_cache_groups=[NS(kv_cache_spec=spec)]),
         vllm_config=NS(parallel_config=NS(decode_context_parallel_size=1)),

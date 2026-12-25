@@ -76,6 +76,7 @@ def _runner(exc):
         kv_cache_spec=SimpleNamespace(max_num_blocks_per_req=lambda cfg, pos: 2)
     )
     r.__dict__.update(
+        scheduler_config=SimpleNamespace(async_scheduling=False),
         speculative_config=SimpleNamespace(num_speculative_tokens=1),
         kv_cache_config=SimpleNamespace(num_blocks=64, kv_cache_groups=[group]),
         max_model_len=256,
