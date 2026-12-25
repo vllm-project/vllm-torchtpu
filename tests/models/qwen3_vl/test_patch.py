@@ -23,7 +23,13 @@ import pytest
 import torch
 from huggingface_hub import snapshot_download
 from PIL import Image
-from transformers import Qwen3_5Config, Qwen3VLConfig
+from transformers import (
+    Qwen3_5Config,
+    Qwen3_5MoeConfig,
+    Qwen3Config,
+    Qwen3VLConfig,
+    Qwen4ExpConfig,
+)
 from transformers.processing_utils import ProcessorMixin
 from vllm.config import ModelConfig
 from vllm.model_executor.models import qwen3_vl
@@ -43,10 +49,27 @@ CALLBACKS = [
 
 @pytest.mark.parametrize("callback", CALLBACKS)
 @pytest.mark.parametrize(
-    "model_config", [None, SimpleNamespace(hf_config=Qwen3_5Config())]
+    "model_config",
+    [
+        None,
+        SimpleNamespace(hf_config=Qwen3Config()),
+        SimpleNamespace(hf_config=Qwen4ExpConfig()),
+    ],
 )
 def test_other_models_are_not_patched(callback, model_config):
     assert callback(model_config) is False
+
+
+@pytest.mark.parametrize("callback", CALLBACKS)
+@pytest.mark.parametrize(
+    "hf_config",
+    [Qwen3_5Config(), Qwen3_5MoeConfig()],
+    ids=lambda v: type(v).__name__,
+)
+def test_qwen3_5_models_are_patched(monkeypatch, callback, hf_config):
+    _unpatched_qwen3_vl(monkeypatch)
+    _unpatched_processor(monkeypatch)
+    assert callback(SimpleNamespace(hf_config=hf_config)) is None
 
 
 def _unpatched_qwen3_vl(monkeypatch):

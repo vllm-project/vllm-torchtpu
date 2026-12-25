@@ -4043,8 +4043,12 @@ class TPUModelRunner(GPUModelRunner):
                 self.mrope_positions.cpu[
                     :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
                 ] = 0
-            self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
-                self.device, non_blocking=True
+            # Slicing columns of (3, max_num_tokens + 1) is non-contiguous;
+            # materialize it contiguously on the host and stage it so the
+            # temporary stays alive until the next input-staging fence (and
+            # avoids strided H2D copies on backends that do not copy on host).
+            self.position_ids = stage_h2d_upload(
+                self, self.mrope_positions.cpu[:, local_token_slice].contiguous()
             )
         if use_max_model_len:
             target_num_reqs = self.num_reqs_max_model_len
