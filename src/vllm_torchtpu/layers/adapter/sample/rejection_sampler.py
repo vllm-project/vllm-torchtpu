@@ -511,6 +511,11 @@ def _greedy_rejection_sample_from_token_ids(
     return selected_tokens[:batch_size]
 
 
+def _per_slot(per_request: torch.Tensor, segment_ids: torch.Tensor) -> torch.Tensor:
+    """``per_request[segment_ids]`` for a [num_reqs, 1] sampling param."""
+    return table_lookup.take(per_request[:, 0], segment_ids).unsqueeze(1)
+
+
 @tpu_compile
 def _random_verify_from_logits(
     logits: torch.Tensor,
@@ -545,9 +550,9 @@ def _random_verify_from_logits(
         segment_ids,
         group_indices,
         max_draft_tokens,
-        temperatures[segment_ids],
-        None if top_k is None else top_k[segment_ids],
-        None if top_p is None else top_p[segment_ids],
+        _per_slot(temperatures, segment_ids),
+        None if top_k is None else _per_slot(top_k, segment_ids),
+        None if top_p is None else _per_slot(top_p, segment_ids),
         accept_u,
         recover_u,
         synthetic_conditional_rates,
@@ -603,7 +608,9 @@ def _random_rejection_sample_with_segment(
     if synthetic_mode:
         # The acceptance schedule does not read the target distribution.
         assert synthetic_conditional_rates is not None
-        conditional_rates = synthetic_conditional_rates[group_indices.to(torch.int64)]
+        conditional_rates = table_lookup.take(
+            synthetic_conditional_rates, group_indices.to(torch.int64)
+        )
         accepted = accept_u < conditional_rates
     else:
         target_probs = _target_probs(target_logits, temperatures, top_k, top_p)
@@ -668,9 +675,9 @@ def _random_rejection_sample_with_segment(
     if total_tokens > 0:
         # Clamp padding segment sentinels for a safe gather.
         safe_segment_ids = segment_ids.clamp(min=0, max=batch_size - 1)
-        first_rejection_idx_broadcast = first_rejection_idx_per_segment[
-            safe_segment_ids
-        ]
+        first_rejection_idx_broadcast = table_lookup.take(
+            first_rejection_idx_per_segment, safe_segment_ids
+        )
         before_rejection = valid_slot_mask & (
             group_indices < first_rejection_idx_broadcast
         )
@@ -707,7 +714,7 @@ def _random_rejection_sample_with_segment(
             draft_token_ids.to(torch.int32),
             torch.where(
                 at_rejection,
-                recovered_token_ids[safe_segment_ids],
+                table_lookup.take(recovered_token_ids, safe_segment_ids),
                 torch.tensor(PLACEHOLDER_TOKEN_ID, dtype=torch.int32, device=device),
             ),
         )
