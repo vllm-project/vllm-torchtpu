@@ -876,6 +876,7 @@ def coalesced_kv_append(
     kv_layout: KVLayout | str | None = KVLayout.HEAD_ALONG_SUBLANE,
     *,
     interpret: bool = False,
+    num_seqs: jax.Array | int | None = None,
 ) -> jax.Array:
     """Appends this step's K rows into an unsharded paged indexer cache.
 
@@ -887,6 +888,8 @@ def coalesced_kv_append(
       cu_q_lens: `[num_seqs + 1]` cumulative new-token counts.
       kv_layout: Cache layout.
       interpret: Forwarded to `scatter_rows`.
+      num_seqs: Optional active sequence count; ignores trailing `cu_q_lens`
+        slots `>= num_seqs` when provided.
 
     Returns:
       The updated `cache_kv`.
@@ -899,6 +902,7 @@ def coalesced_kv_append(
         cu_q_lens,
         page_size=page_size,
         num_pages=cache_kv.shape[0],
+        num_seqs=num_seqs,
     )
     return scatter_rows(
         cache_kv,
@@ -921,6 +925,7 @@ def coalesced_kv_append_dcp(
     interleave_size: int,
     kv_layout: KVLayout | str | None = KVLayout.HEAD_ALONG_SUBLANE,
     interpret: bool = False,
+    num_seqs: jax.Array | int | None = None,
 ) -> jax.Array:
     """DCP twin of `coalesced_kv_append`: writes the rows this rank owns.
 
@@ -940,6 +945,8 @@ def coalesced_kv_append_dcp(
       interleave_size: Consecutive positions per rank per round-robin step.
       kv_layout: Cache layout.
       interpret: Forwarded to `scatter_rows`.
+      num_seqs: Optional active sequence count; ignores trailing `cu_q_lens`
+        slots `>= num_seqs` when provided.
 
     Returns:
       The updated cache shard.
@@ -955,6 +962,7 @@ def coalesced_kv_append_dcp(
         num_pages=cache_kv.shape[0],
         dcp_size=dcp_size,
         interleave_size=interleave_size,
+        num_seqs=num_seqs,
     )
     return scatter_rows(
         cache_kv,
