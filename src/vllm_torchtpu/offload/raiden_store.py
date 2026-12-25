@@ -127,7 +127,6 @@ from vllm_torchtpu.core.kv_cache_compat import (
     group_block_size,
     group_leaf_entries,
     group_leaf_specs,
-    group_named_specs,
     group_representative_entry,
     group_representative_spec,
     is_full_attention_entry,
@@ -217,6 +216,7 @@ def _get_ephemeral_port_range(
 # recorded from the per-worker KV cache configs before the offloading spec is
 # built (see ``_patch_vllm_offload_all_ranks_kv_bytes``). None until recorded.
 _all_ranks_kv_bytes_per_block: int | None = None
+_per_rank_kv_bytes_per_block: tuple[int, ...] | None = None
 
 
 def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
@@ -258,8 +258,10 @@ def record_all_ranks_kv_bytes_per_block(kv_cache_configs: Sequence[Any]) -> int:
     over the per-worker configs is what one worker's figure times the world
     size cannot give.
     """
-    global _all_ranks_kv_bytes_per_block
-    total = sum(_worker_kv_bytes_per_block(cfg) for cfg in kv_cache_configs)
+    global _all_ranks_kv_bytes_per_block, _per_rank_kv_bytes_per_block
+    per_rank = tuple(_worker_kv_bytes_per_block(cfg) for cfg in kv_cache_configs)
+    total = sum(per_rank)
+    _per_rank_kv_bytes_per_block = per_rank
     _all_ranks_kv_bytes_per_block = total
     return total
 
@@ -268,12 +270,17 @@ def all_ranks_kv_bytes_per_block() -> int | None:
     return _all_ranks_kv_bytes_per_block
 
 
+def per_rank_kv_bytes_per_block() -> tuple[int, ...] | None:
+    return _per_rank_kv_bytes_per_block
+
+
 # Per-layer KV cache specs of every worker, recorded from the per-worker KV
 # cache configs with the bytes per block (see
 # ``_patch_vllm_offload_all_ranks_kv_bytes``). The scheduler's own config keeps
 # one spec per `UniformTypeKVCacheSpecs` group, so this is where it sees every
 # layer. None until recorded.
 _all_ranks_leaf_kv_cache_specs: tuple[Any, ...] | None = None
+_per_rank_draft_kv_bytes_per_block: tuple[int, ...] | None = None
 
 
 def record_all_ranks_leaf_kv_cache_specs(
@@ -284,12 +291,21 @@ def record_all_ranks_leaf_kv_cache_specs(
     Called where `record_all_ranks_kv_bytes_per_block` is, from the same list,
     so the engine core and each worker record the same specs.
     """
-    global _all_ranks_leaf_kv_cache_specs
+    global _all_ranks_leaf_kv_cache_specs, _per_rank_draft_kv_bytes_per_block
     _all_ranks_leaf_kv_cache_specs = tuple(
         leaf
         for cfg in kv_cache_configs
         for group in cfg.kv_cache_groups
         for leaf in group_leaf_entries(group)
+    )
+    _per_rank_draft_kv_bytes_per_block = tuple(
+        sum(
+            leaf.page_size_bytes
+            for group in cfg.kv_cache_groups
+            for leaf in group_leaf_entries(group)
+            if is_draft_kv_leaf(leaf)
+        )
+        for cfg in kv_cache_configs
     )
     return _all_ranks_leaf_kv_cache_specs
 
@@ -3038,6 +3054,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # that hold different layers; without it, every rank holds the same
         # bytes only on a single stage.
         bytes_per_block_all_ranks = all_ranks_kv_bytes_per_block()
+        recorded_per_rank = per_rank_kv_bytes_per_block()
+        per_rank_payloads: tuple[int, ...] | None = None
         if bytes_per_block_all_ranks is None:
             if parallel.pp_size > 1:
                 raise ValueError(
@@ -3049,6 +3067,12 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             bytes_per_block_all_ranks = (
                 config.worker_kv_bytes_per_block * self.world_size
             )
+            per_rank_payloads = (config.worker_kv_bytes_per_block,) * self.world_size
+        elif (
+            recorded_per_rank is not None
+            and sum(recorded_per_rank) == bytes_per_block_all_ranks
+        ):
+            per_rank_payloads = recorded_per_rank
         # skip_draft_kv: keep the speculative drafter's K/V out of the host
         # store. Its layers are sliding-window, so after a host hit only its
         # last window is missing and the cost is draft acceptance on that
@@ -3085,21 +3109,39 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     "in the recorded KV cache specs"
                 )
             bytes_per_block_all_ranks -= draft_bytes
+            if (
+                per_rank_payloads is not None
+                and _per_rank_draft_kv_bytes_per_block is not None
+                and len(_per_rank_draft_kv_bytes_per_block) == len(per_rank_payloads)
+                and sum(_per_rank_draft_kv_bytes_per_block) == draft_bytes
+            ):
+                per_rank_payloads = tuple(
+                    p - d
+                    for p, d in zip(
+                        per_rank_payloads, _per_rank_draft_kv_bytes_per_block
+                    )
+                )
+            else:
+                per_rank_payloads = None
         assert bytes_per_block_all_ranks > 0
         self.bytes_per_block_all_ranks = bytes_per_block_all_ranks
         # Block-major HBM staging for multi-shape KV (`raiden_staging`): each
         # block moves as one DMA of a staging row instead of one per array.
         self.staging_blocks = parse_staging_blocks(self.extra_config)
         # Host bytes one block takes over all ranks. With staging rows every
-        # rank registers its host blocks at the tile-padded row size
-        # (`_init_staging`), so the budget is spent at that size: a 17408-byte
-        # payload takes a 20480-byte row. The per-rank payload is the mean
-        # over the ranks, which is every rank's under tensor parallelism.
+        # rank registers its host blocks at its own tile-padded row size
+        # (`_init_staging`), so the budget is spent at the sum of each rank's
+        # padded row (e.g. under PP > 1 where stages hold different layers).
         host_bytes_per_block = bytes_per_block_all_ranks
         if self.staging_blocks:
-            host_bytes_per_block = self.world_size * padded_row_bytes(
-                -(-bytes_per_block_all_ranks // self.world_size)
-            )
+            if per_rank_payloads is not None:
+                host_bytes_per_block = sum(
+                    padded_row_bytes(p) for p in per_rank_payloads
+                )
+            else:
+                host_bytes_per_block = self.world_size * padded_row_bytes(
+                    -(-bytes_per_block_all_ranks // self.world_size)
+                )
         self.offload_logical_blocks_capacity = int(
             int(cpu_bytes_to_use) // host_bytes_per_block
         )

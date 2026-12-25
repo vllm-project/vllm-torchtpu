@@ -516,6 +516,70 @@ def test_device_programs_move_exact_pages_on_tpu():
             ), blk
 
 
+@pytest.mark.tpu_test
+def test_xla_honors_pack_and_unpack_donation_and_bounds_temps():
+    """Compiled `pack` and `unpack` must alias the donated staging / KV pool
+    buffers in place (no full-pool copies) and keep temporary HBM bounded."""
+    rows = 16
+    geoms = _multi_shape_geometries(tokens=64)
+    layout = ks.StagingLayout(
+        num_blocks=NUM_BLOCKS,
+        rows=rows,
+        pools=tuple(
+            ks.PoolGeometry(
+                shape=shape,
+                dtype=dtype,
+                itemsize=jnp.dtype(dtype).itemsize,
+            )
+            for shape, dtype in geoms
+        ),
+    )
+    bucket = rs.bucket_len(rows // 2)
+
+    staging_spec = jax.ShapeDtypeStruct(layout.staging_shape, jnp.int8)
+    pool_specs = [
+        jax.ShapeDtypeStruct(g.shape, jnp.dtype(g.dtype)) for g in layout.pools
+    ]
+    idx_spec = jax.ShapeDtypeStruct((bucket,), jnp.int32)
+
+    pack_compiled = (
+        jax.jit(ks.make_pack_fn(layout), donate_argnums=(0,))
+        .lower(staging_spec, pool_specs, idx_spec, idx_spec)
+        .compile()
+    )
+    unpack_compiled = (
+        jax.jit(ks.make_unpack_fn(layout), donate_argnums=(0,))
+        .lower(pool_specs, staging_spec, idx_spec, idx_spec)
+        .compile()
+    )
+
+    pack_mem = pack_compiled.memory_analysis()
+    unpack_mem = unpack_compiled.memory_analysis()
+    assert pack_mem is not None and unpack_mem is not None
+
+    staging_bytes = int(np.prod(layout.staging_shape))
+    pools_bytes = sum(int(np.prod(g.shape)) * g.itemsize for g in layout.pools)
+
+    # pack donates staging (arg 0): alias_size_in_bytes must cover the full
+    # staging buffer with no unaliased copy.
+    assert pack_mem.alias_size_in_bytes >= staging_bytes, (pack_mem, staging_bytes)
+    assert pack_mem.alias_size_in_bytes == pack_mem.output_size_in_bytes, pack_mem
+    assert "input_output_alias" in pack_compiled.as_text()
+
+    # unpack donates all KV pools (arg 0): alias_size_in_bytes must cover every
+    # pool buffer in place (output_size_in_bytes only adds the small output
+    # tuple header, no full-pool copy).
+    assert unpack_mem.alias_size_in_bytes >= pools_bytes, (unpack_mem, pools_bytes)
+    assert unpack_mem.output_size_in_bytes - unpack_mem.alias_size_in_bytes <= (
+        64 * len(layout.pools)
+    ), unpack_mem
+    assert "input_output_alias" in unpack_compiled.as_text()
+
+    # Temporary HBM should scale with the bucket rather than the full KV pools.
+    assert pack_mem.temp_size_in_bytes < pools_bytes, (pack_mem, pools_bytes)
+    assert unpack_mem.temp_size_in_bytes < pools_bytes, (unpack_mem, pools_bytes)
+
+
 # -- scheduler side ------------------------------------------------------------
 
 
@@ -608,6 +672,35 @@ class TestStagedLoads(unittest.TestCase):
         self.assertEqual(len(store.calls_named("load")), 2)
         self.assertEqual(store.pinned_hashes(), {})
 
+    def test_failed_part_abandons_queued_remote_slices_without_releasing(self):
+        store, manager, staged = _staged(rows=2)  # parts of 1
+        keys = [_key(i) for i in range(3)]
+        # Part 1 (local) fails, part 2 (local) succeeds, part 3 (remote) is
+        # still queued when part 1 fails so abandon_load clears its slice.
+        seed_host_entries(store, keys[0], 1)
+        seed_host_entries(store, keys[1], 1)
+        (remote_h,) = sub_hashes(keys[2], 1)
+        store.storage_entries.add(remote_h)
+        req = SimpleNamespace(req_id="r")
+        for k in keys:
+            manager.lookup(k, req)
+        spec = manager.prepare_load(keys, req)
+        self.assertIn(remote_h, manager._pending_remote_slices)
+        staged.add_load_job(1, keys, [10, 11, 12], "r", pinned=spec.pinned)
+        _step(staged)
+        loads = store.calls_named("load")
+        self.assertEqual(len(loads), 2)
+        store.complete_load(loads[0].args[0], success=False)
+        store.complete_load(loads[1].args[0])
+        out = _step(staged)
+        self.assertEqual(out.finished_load_jobs, {1: "r"})
+        self.assertEqual(out.failed_load_req_ids, {"r"})
+        self.assertEqual(manager._pending_remote_slices, {})
+        released = [h for c in store.calls_named("release") for h in c.args[0]]
+        self.assertNotIn(remote_h, released)
+        self.assertEqual(store.pinned_hashes(), {})
+        self.assertEqual(staged.rows.num_free, 2)
+
     def test_unpinned_load_fails_without_rows(self):
         store, manager, staged = _staged(rows=2)
         staged.add_load_job(3, [_key(1)], [9], "r", pinned=False)
@@ -655,7 +748,7 @@ class TestStagedStores(unittest.TestCase):
         self.assertEqual(staged.rows.num_free, 4)
 
     def test_loads_take_rows_before_stores(self):
-        store, manager, staged = _staged(rows=2)
+        store, manager, staged = _staged(rows=1)
         staged.add_store_job(5, [_key(1)], [40])
         key = _key(9)
         seed_host_entries(store, key, 1)
@@ -663,11 +756,33 @@ class TestStagedStores(unittest.TestCase):
         staged.add_load_job(6, [key], [50], "r")
         out = _step(staged)
         self.assertEqual(len(store.calls_named("load")), 1)
+        self.assertEqual(out.packs, {})
+        self.assertEqual(staged.rows.num_free, 0)
+
+    def test_stores_keep_max_part_rows_free_for_loads(self):
+        # 4 rows -> max_part_rows=2: stores leave 2 rows free so a full-part
+        # load arriving while stores are queued launches immediately.
+        store, manager, staged = _staged(rows=4)
+        skeys = [_key(i) for i in range(6)]
+        manager.prepare_store(skeys, SimpleNamespace(req_id="s"))
+        staged.add_store_job(5, skeys, [40, 41, 42, 43, 44, 45])
+        out = _step(staged)
         self.assertEqual(len(out.packs), 1)
+        self.assertEqual(staged.rows.num_free, 2)
+
+        lkeys = [_key(10), _key(11)]
+        for k in lkeys:
+            seed_host_entries(store, k, 1)
+        manager.prepare_load(lkeys, SimpleNamespace(req_id="r"))
+        staged.add_load_job(6, lkeys, [50, 51], "r")
+        out = _step(staged)
+        (load,) = store.calls_named("load")
+        self.assertEqual(len(load.args[0]), 2)
+        self.assertEqual(out.packs, {})
         self.assertEqual(staged.rows.num_free, 0)
 
     def test_flush_cancels_unlaunched_and_never_drains_launched(self):
-        store, manager, staged = _staged(rows=2)  # parts of 1
+        store, manager, staged = _staged(rows=3)  # parts of 1; 1 row reserved
         keys = [_key(i) for i in range(3)]
         manager.prepare_store(keys, SimpleNamespace(req_id="r"))
         staged.add_store_job(5, keys, [40, 41, 42])
@@ -675,7 +790,7 @@ class TestStagedStores(unittest.TestCase):
         (p_launch, p_fence) = sorted(out.packs)
         staged.on_fenced({p_launch: 2})
         self.assertEqual(len(store.calls_named("save")), 1)
-        # Part 3 is still queued (no rows); part 2 is fencing.
+        # Part 3 is still queued (1 row reserved for loads); part 2 is fencing.
         with patch.object(manager, "drain_jobs") as drain:
             out = rs.StagedStepOutput()
             staged.flush({5}, out)
@@ -684,16 +799,16 @@ class TestStagedStores(unittest.TestCase):
         self.assertNotIn(keys[1], manager._inflight_store_keys)
         self.assertNotIn(keys[2], manager._inflight_store_keys)
         # The fencing part's rows return only once its pack retired everywhere.
-        self.assertEqual(staged.rows.num_free, 0)
-        staged.on_fenced({p_fence: 2})
         self.assertEqual(staged.rows.num_free, 1)
+        staged.on_fenced({p_fence: 2})
+        self.assertEqual(staged.rows.num_free, 2)
         self.assertEqual(len(store.calls_named("save")), 1)
         # The launched save completes normally, then the job is finished.
         (save,) = store.calls_named("save")
         store.complete_save(save.args[0])
         out = _step(staged)
         self.assertEqual(out.finished_store_job_ids, [5])
-        self.assertEqual(staged.rows.num_free, 2)
+        self.assertEqual(staged.rows.num_free, 3)
 
     def test_store_created_and_flushed_same_step(self):
         store, manager, staged = _staged(rows=2)
@@ -719,17 +834,18 @@ def test_stats_log_counts_queued_stores_a_flush_drops():
     staged.add_store_job(5, keys, [40, 41, 42])
     with patch("vllm_torchtpu.offload.raiden_staging.logger") as log:
         out = _step(staged)
-        # Parts of one block: two take the rows, the third waits for one.
-        assert len(out.packs) == 2
+        # Parts of one block with 1 row reserved for loads: one takes a row,
+        # the other two wait.
+        assert len(out.packs) == 1
         staged.flush({5}, rs.StagedStepOutput())
-        assert staged.stats["store_dropped_queued_parts"] == 1
-        assert staged.stats["store_cancelled_parts"] == 2
+        assert staged.stats["store_dropped_queued_parts"] == 2
+        assert staged.stats["store_cancelled_parts"] == 1
         now[0] = 61.0
         _step(staged)
         (call,) = log.info.call_args_list
         assert "queued parts dropped" in call.args[0]
         # Cancelled (packed) parts, then dropped (queued) parts.
-        assert call.args[1:][9:11] == (2, 1)
+        assert call.args[1:][9:11] == (1, 2)
 
 
 class TestStagedConnector(unittest.TestCase):
@@ -920,7 +1036,7 @@ class TestStagedWorkerConnector(unittest.TestCase):
                 side_effect=lambda t: order.append("enqueue"),
             ),
             patch(
-                "vllm_torchtpu.offload.raiden_connector._record_fence_event",
+                "vllm_torchtpu.offload.raiden_connector.record_fence_event",
                 side_effect=lambda: (order.append("record"), next(events))[1],
             ),
             patch(
@@ -1019,6 +1135,46 @@ class TestStagedNamespaceAndSpec(unittest.TestCase):
 
             self.assertEqual(capacity({}), budget // (4 * 17408))
             self.assertEqual(capacity({"staging_blocks": 8}), 10)
+
+    def test_staged_host_capacity_pads_each_rank_separately_under_pp(self):
+        # PP=2 with uneven stage payloads (4097 and 12287 bytes): the mean is
+        # 8192 (padded 16384 total), but the two ranks pin 8192 + 12288 = 20480
+        # bytes per block.
+        from vllm_torchtpu.offload import raiden_store as store
+
+        worker_cfgs = [
+            SimpleNamespace(
+                num_blocks=1,
+                hisparse_host_num_blocks=None,
+                kv_cache_tensors=[SimpleNamespace(size=4097)],
+            ),
+            SimpleNamespace(
+                num_blocks=1,
+                hisparse_host_num_blocks=None,
+                kv_cache_tensors=[SimpleNamespace(size=12287)],
+            ),
+        ]
+        budget = (8192 + 12288) * 10
+        with (
+            patch.object(store, "_all_ranks_kv_bytes_per_block", None),
+            patch.object(store, "_per_rank_kv_bytes_per_block", None),
+            patch.object(
+                store,
+                "resolve_kernel_geometry",
+                return_value=(64, {(1, 4097), (1, 12287)}, {torch.uint8}, 64),
+            ),
+            patch.object(store, "resolve_block_major_contract", return_value=None),
+            patch.object(store, "multi_shapes_kv_leaf_counts", return_value=()),
+            patch.object(store, "derive_offload_namespace", return_value=b"\0" * 16),
+        ):
+            store.record_all_ranks_kv_bytes_per_block(worker_cfgs)
+            spec = base._build_spec(
+                {"cpu_bytes_to_use": budget, "staging_blocks": 8},
+                tp_size=1,
+                pp_size=2,
+                patch_geometry=False,
+            )
+            self.assertEqual(spec.offload_logical_blocks_capacity, 10)
 
 
 if __name__ == "__main__":
@@ -1183,6 +1339,11 @@ def _runner(extra):
     runner.lora_slot_write_hbm_bytes = lambda: 0
     runner.pp_handoff_hbm_reserve_bytes = lambda: 0
     runner.megakernel_hbm_reserve_bytes = lambda: 0
+    runner.speculative_config = None
+    runner.drafter = None
+    runner._pp_is_first = True
+    runner._encoder_outside_budget_graphs = lambda: "no encoder"
+    runner.pcp_streaming_hbm_reserve_bytes = lambda: 0
     # Routed-experts capture is off (no aux output) and reserves nothing.
     runner.vllm_config.aux_output_config = SimpleNamespace(enabled=False)
     runner.num_tokens_paddings = [16]
@@ -1208,11 +1369,15 @@ def test_runner_reserves_staging_bytes_exactly():
     assert _reserves(None).kv_connector == 1000
 
 
-@pytest.mark.parametrize("extra", [{}, {"staging_blocks": 0}, {"skip_draft_kv": True}])
+@pytest.mark.parametrize(
+    "extra", [None, {}, {"staging_blocks": 0}, {"skip_draft_kv": True}]
+)
 def test_runner_reserve_skips_the_spec_without_staging_rows(extra):
     # get_kv_cache_spec sizes the KV budget on hybrid Mamba layouts, which
-    # reads this reserve: without staging rows it must not be called.
+    # reads this reserve before _kv_cache_spec is populated: without staging
+    # rows it must return 0 without raising or calling get_kv_cache_spec.
     runner = _runner(extra)
+    runner._kv_cache_spec = None
 
     def no_spec():
         raise AssertionError("get_kv_cache_spec called")
@@ -1404,9 +1569,9 @@ def test_init_log_reports_rows_bytes_reserve_and_arrays():
 
 def test_periodic_stats_log():
     now = [0.0]
-    store, manager, _ = _staged(rows=4)
+    store, manager, _ = _staged(rows=6)
     staged = rs.StagedTransferScheduler(
-        manager, 4, 2, row_bytes=1 << 20, log_interval_s=60.0, clock=lambda: now[0]
+        manager, 6, 2, row_bytes=1 << 20, log_interval_s=60.0, clock=lambda: now[0]
     )
     keys = [_key(i) for i in range(2)]
     for k in keys:
