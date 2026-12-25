@@ -3612,6 +3612,7 @@ class TPURaidenConnectorWorker:
                 expiration_time=(time.time() if now is None else now)
                 + float(dist_utils.get_p2p_wait_pull_timeout()),
             )
+
     def _require_stage3_controller(self) -> tuple[Any, str]:
         facade = self._raiden_controller_facade
         address = str(self._raiden_controller_address or "").strip()
