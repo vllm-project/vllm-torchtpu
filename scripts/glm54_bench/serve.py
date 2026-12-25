@@ -37,6 +37,9 @@ def _launch_env(mode: str | None = None) -> dict[str, str]:
         "TPU_SKIP_MDS_QUERY": os.environ.get("TPU_SKIP_MDS_QUERY") or "1",
         "TPU_GLM_DENSE_INDEXER_V2": "1",
         "TPU_MULTIHOST_BACKEND": "mp",
+        "VLLM_ENGINE_READY_TIMEOUT_S": (
+            os.environ.get("VLLM_ENGINE_READY_TIMEOUT_S") or "7200"
+        ),
     }
     if mode == "pp4":
         overrides.update(

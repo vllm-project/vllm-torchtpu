@@ -33,12 +33,16 @@ def model(tmp_path: Path) -> Path:
 
 def test_single_host_metadata_hints(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("TPU_SKIP_MDS_QUERY", raising=False)
+    monkeypatch.delenv("VLLM_ENGINE_READY_TIMEOUT_S", raising=False)
     monkeypatch.setenv("TPU_NAME", "test-host")
     assert serve._launch_env()["TPU_SKIP_MDS_QUERY"] == "1"
+    assert serve._launch_env()["VLLM_ENGINE_READY_TIMEOUT_S"] == "7200"
     assert serve._launch_env()["TPU_NAME"] == "test-host"
     assert "USE_MOE_FUSED_EP_KERNEL" not in serve._launch_env()
     monkeypatch.setenv("TPU_SKIP_MDS_QUERY", "0")
+    monkeypatch.setenv("VLLM_ENGINE_READY_TIMEOUT_S", "9000")
     assert serve._launch_env()["TPU_SKIP_MDS_QUERY"] == "0"
+    assert serve._launch_env()["VLLM_ENGINE_READY_TIMEOUT_S"] == "9000"
     monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "0")
     monkeypatch.setenv("MOE_FUSED_EP_KERNEL_MIN_TOKENS", "1024")
     monkeypatch.setenv("TPU_GLM52_SGL_MOE_DECODE", "0")
@@ -70,6 +74,7 @@ def test_dry_run(
         "USE_MOE_FUSED_EP_KERNEL",
         "MOE_FUSED_EP_KERNEL_MIN_TOKENS",
         "TPU_GLM52_SGL_MOE_DECODE",
+        "VLLM_ENGINE_READY_TIMEOUT_S",
     ):
         monkeypatch.delenv(var, raising=False)
     result = subprocess.check_output(
@@ -129,6 +134,7 @@ def test_dry_run(
         assert env["USE_MOE_FUSED_EP_KERNEL"] == "1"
         assert env["MOE_FUSED_EP_KERNEL_MIN_TOKENS"] == "0"
         assert env["TPU_GLM52_SGL_MOE_DECODE"] == "1"
+    assert command["env"]["VLLM_ENGINE_READY_TIMEOUT_S"] == "7200"
     assert ("--cp-kv-cache-interleave-size=4" in argv) == (dcp == 2)
     buckets = json.loads(argv[argv.index("--compilation-config") + 1])["compile_sizes"]
     assert buckets[-1] == 1024

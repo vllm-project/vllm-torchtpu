@@ -51,6 +51,15 @@ after startup. The limit alone says nothing about resident concurrency.
 The memory utilization target defaults to 0.90. Adjust it consistently on
 all hosts if needed and repeat the capacity check. Leave block counts on auto.
 
+- Both multihost modes default `VLLM_ENGINE_READY_TIMEOUT_S=7200` (overridable
+  in the environment before launch) so multi-bucket XLA compilation, weight
+  prefetch, and peer replay do not trip upstream vLLM's 600-second engine-ready
+  timeout. Cycle-0 → Cycle-1 Bank A SparseCore-gathered KV HBM reuse
+  (`TPU_GLM_LOOP_SHARE_GATHER_KV=1`) is enabled by default across `PP=4`
+  prefill (per-microbatch ping-pong buffers on middle stages `PP1` and `PP2`
+  only, leaving `PP0` and `PP3` HBM untouched) and `PP=1` decode (`num_tokens
+  <= 64`, zero `T=1024` or KV-block capacity overhead); set
+  `TPU_GLM_LOOP_SHARE_GATHER_KV=0` before launch for baseline A/B comparisons.
 - Prefill uses synchronous chunked execution and hand-off depth 2.
   Physical layers 26/14/14/24 occupy 26/28/28/24 slots. Stage 1 sends
   the last first-visit Top-K table (anchor 38 in the synthetic model).
@@ -78,12 +87,13 @@ all hosts if needed and repeat the capacity check. Leave block counts on auto.
 
 ### Run clients on host 0
 
-Wait for all engines to initialize. Run the short probe first, then use
-only the block matching the running server.
+Wait for all engines to initialize. Pass `--wait-ready` (default 5400 seconds,
+or `--wait-ready 7200`) to let `smoke.py` poll `/health` through cold XLA and
+MTP warmup instead of using a short external timeout. Run the short probe
+first, then use only the block matching the running server.
 
 ```bash
-curl -fsS http://127.0.0.1:8000/health
-python scripts/glm54_bench/smoke.py --boundaries --output /tmp/boundaries.json
+python scripts/glm54_bench/smoke.py --wait-ready --boundaries --output /tmp/boundaries.json
 ```
 
 On 8 chips, exercise four and eight sequences per rank on the same server.
@@ -274,10 +284,14 @@ process. Use `--preflight` alone for the host report. The stage mesh check
 reports the installed API only. The single-host defaults skip the GCE
 metadata query, while the JAX probe still verifies the devices.
 
-After the server is ready, run the probe in a second terminal on the same host.
+After the server is ready (cold `mtp5` compiles eight local workers across
+`[16, 32, 48, 1024]`, MTP draft graphs, and spec-decode warmup in ~1,820 s on
+one 4-chip v7x host, so `serve.py` defaults `VLLM_ENGINE_READY_TIMEOUT_S=7200`
+and `--wait-ready` waits up to 5,400 s by default), run the probe in a second
+terminal on the same host.
 
 ```bash
-python scripts/glm54_bench/smoke.py --boundaries --output /tmp/pp1.json
+python scripts/glm54_bench/smoke.py --wait-ready --boundaries --output /tmp/pp1.json
 ```
 
 The probe pins requests to DP rank 0. It compares 16 greedy token IDs from

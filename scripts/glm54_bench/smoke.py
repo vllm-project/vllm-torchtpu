@@ -26,12 +26,43 @@ from http.client import HTTPConnection
 from pathlib import Path
 
 # Physical chip count and workload map to (DP size, supported client counts).
+DEFAULT_READY_TIMEOUT_S = 5400
 _LONG_CONTEXT = {
     (4, "prefill"): (2, (16, 8)),
     (4, "decode"): (4, (32,)),
     (8, "prefill"): (4, (16, 32)),
     (16, "decode"): (16, (128,)),
 }
+
+
+def wait_ready(
+    port: int,
+    timeout: int = DEFAULT_READY_TIMEOUT_S,
+    *,
+    poll_interval: float = 2.0,
+) -> float:
+    """Poll GET /health until HTTP 200 so cold XLA/MTP compiles are not cut off."""
+    if timeout < 1:
+        raise ValueError("Expected a positive readiness timeout")
+    start = time.perf_counter()
+    deadline = start + timeout
+    while True:
+        conn = HTTPConnection("127.0.0.1", port, timeout=min(10, timeout))
+        try:
+            conn.request("GET", "/health")
+            response = conn.getresponse()
+            response.read()
+            if response.status == 200:
+                return time.perf_counter() - start
+        except OSError:
+            pass
+        finally:
+            conn.close()
+        if time.perf_counter() >= deadline:
+            raise TimeoutError(
+                f"Server on port {port} did not become ready within {timeout}s"
+            )
+        time.sleep(poll_interval)
 
 
 def _complete(port: int, rank: int, payload: dict, *, timeout: int = 600) -> dict:
@@ -255,6 +286,14 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
+        "--wait-ready",
+        nargs="?",
+        const=DEFAULT_READY_TIMEOUT_S,
+        type=int,
+        metavar="SECONDS",
+        help=f"Wait for /health before probing (default {DEFAULT_READY_TIMEOUT_S}s)",
+    )
+    parser.add_argument(
         "--boundaries", action="store_true", help="Check window and page boundaries"
     )
     workload = parser.add_mutually_exclusive_group()
@@ -295,6 +334,8 @@ def main() -> None:
         "--pipeline", action="store_true", help="Check two PP columns and disconnect"
     )
     args = parser.parse_args()
+    if args.wait_ready is not None and args.wait_ready < 1:
+        parser.error("--wait-ready must be positive")
     if args.decode_length is not None and args.long_context != "decode":
         parser.error("--decode-length requires --long-context decode")
     if args.long_context:
@@ -313,6 +354,11 @@ def main() -> None:
             parser.error("--trials must be positive")
         if args.timeout is not None and args.timeout < 1:
             parser.error("--timeout must be positive")
+        ready_wait_s = (
+            wait_ready(args.port, args.wait_ready)
+            if args.wait_ready is not None
+            else None
+        )
         result = long_context(
             args.port,
             args.long_context,
@@ -323,6 +369,8 @@ def main() -> None:
             trials=args.trials or 1,
             timeout=args.timeout or (7200 if args.chips > 4 else None),
         )
+        if ready_wait_s is not None:
+            result["ready_wait_s"] = ready_wait_s
         args.output.write_text(json.dumps(result) + "\n")
         return
     if args.chips != 4 or any(
@@ -331,6 +379,8 @@ def main() -> None:
     ):
         parser.error("Larger topologies and timing options require --long-context")
     report: dict[str, object] = {}
+    if args.wait_ready is not None:
+        report["ready_wait_s"] = wait_ready(args.port, args.wait_ready)
     if args.pipeline:
         report["pipeline"] = pipeline_probe(args.port)
     report["probe"] = probe(args.port, 0, 0)
