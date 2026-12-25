@@ -28,6 +28,7 @@ from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_ten
     VllmCompressedTensorsW4ANMxfp4MoEMethod,
 )
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
+from vllm_torchtpu.layers.adapter.quantization.int8 import VllmInt8MoEMethodTPU
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedConfig,
 )
@@ -89,6 +90,7 @@ class VllmCompressedTensorsMoEMethod(CompressedTensorsMoEMethod):
         from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
             _build_fp8_config,
             _is_int4_w4aN,
+            _is_w8a8_int8_channel,
             _is_weight_fp8,
         )
 
@@ -116,6 +118,14 @@ class VllmCompressedTensorsMoEMethod(CompressedTensorsMoEMethod):
             # compressed-tensors names block scales `weight_scale`, not
             # `weight_scale_inv`.
             return VllmFp8MoEMethodTPU(
+                fp8_config,
+                quant_config.get_moe_config(layer),
+                weight_scale_name="weight_scale",
+            )
+        # 4. Dispatch channel-wise W8A8 INT8 MoE
+        if _is_w8a8_int8_channel(weight_quant, input_quant):
+            fp8_config = _build_fp8_config(weight_quant, input_quant)
+            return VllmInt8MoEMethodTPU(
                 fp8_config,
                 quant_config.get_moe_config(layer),
                 weight_scale_name="weight_scale",
