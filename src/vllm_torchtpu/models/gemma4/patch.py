@@ -30,7 +30,8 @@ _GEMMA4_MM_ARCHITECTURE = "Gemma4ForConditionalGeneration"
 # torch_tpu's `spmd_safe`, so the plugin can leave
 # TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS at its default everywhere
 # it sets it (`src/sitecustomize.py`, `env_override.py` and the test setup),
-# or once Gemma 4 encodes through `MMEncoderManager` instead of eager
+# or once Gemma 4 always encodes through `MMEncoderManager`: with
+# `cudagraph_mm_encoder` off (vLLM's default) it still runs the eager
 # `_dp_execute_and_gather`.
 def maybe_patch_gemma4_mm_dp_encoder(
     model_config: "ModelConfig | None" = None,

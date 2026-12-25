@@ -21,7 +21,13 @@ from torch._dynamo.testing import CompileCounter
 from vllm.distributed import ec_transfer, parallel_state
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
 from vllm.v1.worker import encoder_cudagraph
-from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG,
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 from vllm_torchtpu import utils
 from vllm_torchtpu.runner import mm_encoder_manager as mm
@@ -1083,16 +1089,41 @@ def test_row_handles_only_where_outputs_need_no_tensors(
     assert reserve == (64 * 3 * 4 if row_handles else 0)
 
 
+@pytest.mark.parametrize(
+    "dp_size, expert_parallel",
+    [(1, False), (2, False), (1, True), (2, True)],
+    ids=["no_dp", "dp_no_ep", "ep_no_dp", "dp_ep"],
+)
 @pytest.mark.parametrize("image_limit", [1, 0], ids=["image", "no_image"])
-@pytest.mark.parametrize("capture_axes", [(), ((1, 2),)])
+@pytest.mark.parametrize(
+    ("capture_axes", "non_row_widths"),
+    [
+        ((), False),
+        (((1, 2),), False),
+        ((((1, 2), (2, 2)),), True),
+        (((0, 1),), True),
+        (((True, 2),), True),
+    ],
+    ids=["no_axes", "row_widths", "patch_grids", "mixed_non_positive", "bool_axis"],
+)
 @pytest.mark.parametrize(
     "enabled, supported", [(False, True), (True, False), (True, True)]
 )
 def test_factory_requires_enabled_and_supported(
-    monkeypatch, enabled, supported, capture_axes, image_limit
+    monkeypatch,
+    enabled,
+    supported,
+    capture_axes,
+    non_row_widths,
+    image_limit,
+    dp_size,
+    expert_parallel,
 ):
-    """A manager is built only for an enabled, supported model without capture
-    axes and with one of its replayed modalities enabled."""
+    """A manager is built only for an enabled, supported model with one of its
+    replayed modalities enabled; capture-axes models replay only when every key
+    is a positive non-bool row-width integer (patch grids, mixed non-positive
+    ints, and bools stay eager), and are skipped under lockstep attention DP,
+    which needs both DP and EP."""
     limits = {"image": image_limit, "video": 0}
     mm_config = SimpleNamespace(get_limit_per_prompt=lambda m: limits[m])
     config = SimpleNamespace(
@@ -1100,7 +1131,12 @@ def test_factory_requires_enabled_and_supported(
         model_config=SimpleNamespace(
             enforce_eager=False, get_multimodal_config=lambda: mm_config
         ),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=dp_size,
+            enable_expert_parallel=expert_parallel,
+        ),
     )
+    dp_lockstep = dp_size > 1 and expert_parallel
     model = Mock()
     model.get_encoder_cudagraph_config.return_value.capture_axes = capture_axes
     model.get_encoder_cudagraph_config.return_value.modalities = ["image"]
@@ -1109,8 +1145,10 @@ def test_factory_requires_enabled_and_supported(
     constructor = Mock()
     monkeypatch.setattr(mm, "supports_encoder_cudagraph", supports)
     monkeypatch.setattr(mm, "MMEncoderManager", constructor)
+    monkeypatch.setattr(mm, "logger", Mock())
     result = mm.maybe_create_mm_encoder_manager(config, device, model)
-    if enabled and supported and not capture_axes and image_limit:
+    eligible = enabled and supported and image_limit
+    if eligible and not non_row_widths and not (capture_axes and dp_lockstep):
         assert result is constructor.return_value
         constructor.assert_called_once_with(config, device, model)
     else:
@@ -1118,6 +1156,16 @@ def test_factory_requires_enabled_and_supported(
         constructor.assert_not_called()
     if not enabled:
         supports.assert_not_called()
+    if eligible and capture_axes and not non_row_widths and dp_lockstep:
+        mm.logger.warning.assert_called_once()
+        message, reason = mm.logger.warning.call_args.args
+        assert "image and video requests fail" in message
+        assert "capture axes" in reason
+    else:
+        mm.logger.warning.assert_not_called()
+    if eligible and non_row_widths:
+        mm.logger.info.assert_called_once()
+        assert "tokens per row" in mm.logger.info.call_args.args[1]
 
 
 def test_execute_local_chunks_oversized_video_into_compiled_budgets(compile_mock):
@@ -1355,3 +1403,670 @@ def test_execute_local_chunks_a_split_video_with_a_list_grid(compile_mock):
     assert mgr.graph_hits == 4
     assert mgr.graph_misses == 0
     model.encoder_eager_forward.assert_not_called()
+
+
+_POOL = 2  # Patches per output token, as Gemma 4's pooling kernel.
+
+
+def _encode(image):
+    """The fake encoder's output for one image, computed without batching."""
+    tokens = image.reshape(-1, _POOL).sum(-1)
+    return torch.stack([tokens, -tokens], dim=-1)
+
+
+class _RowWidthEncoder:
+    """A Gemma 4-like image encoder: a batch pads its images, rows of `_POOL`
+    patches per token, to the widest, whose tokens are the batch's capture
+    axis key, and gathers each image's tokens from the pooled rows. It
+    declares video too, as Gemma 4 does: `max_frames` decides whether video
+    is enabled."""
+
+    modalities = ("image", "video")
+
+    def __init__(self, capture_axes):
+        self.capture_axes = capture_axes
+        self.captures = []
+        self.encoder_eager_forward = Mock()
+
+    def get_encoder_cudagraph_config(self):
+        def pad_pixels(dst, src):
+            dst.zero_()
+            dst[: src.shape[0], : src.shape[1]].copy_(src)
+
+        return EncoderCudaGraphConfig(
+            modalities=list(self.modalities),
+            buffer_keys=["pixel_values", "gather_indices"],
+            out_hidden_size=2,
+            padding_logics={"pixel_values": pad_pixels},
+            capture_axes=self.capture_axes,
+        )
+
+    def get_encoder_cudagraph_item_specs(self, mm_kwargs):
+        images = mm_kwargs["pixel_values"]
+        row_tokens = max((len(image) for image in images), default=0) // _POOL
+        return [
+            EncoderItemSpec(
+                input_size=len(image),
+                output_tokens=len(image) // _POOL,
+                path_output_tokens={"default": row_tokens},
+            )
+            for image in images
+        ]
+
+    def select_encoder_cudagraph_items(self, mm_kwargs, indices):
+        images = [mm_kwargs["pixel_values"][i] for i in indices]
+        row_tokens = max((len(image) for image in images), default=0) // _POOL
+        return {
+            "pixel_values": images,
+            ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG: (row_tokens,),
+        }
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self, budget, max_batch_size, max_frames, device, dtype, path, axis_keys
+    ):
+        self.captures.append((budget, axis_keys))
+        (row_tokens,) = axis_keys
+        rows = min(max(max_batch_size, max_frames), max(1, budget // row_tokens))
+        return EncoderCudaGraphCaptureInputs(
+            values={
+                "pixel_values": torch.zeros(rows, _POOL * row_tokens, dtype=dtype),
+                "gather_indices": torch.zeros(budget, dtype=torch.long),
+            }
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self, mm_kwargs, max_batch_size, max_frames, path
+    ):
+        images = mm_kwargs["pixel_values"]
+        width = max(len(image) for image in images)
+        pixels = torch.zeros(len(images), width)
+        gather = []
+        for row, image in enumerate(images):
+            pixels[row, : len(image)] = image
+            gather.append(row * (width // _POOL) + torch.arange(len(image) // _POOL))
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": pixels, "gather_indices": torch.cat(gather)}
+        )
+
+    def encoder_cudagraph_forward(self, inputs, path):
+        pixels = inputs["pixel_values"]
+        tokens = pixels.reshape(pixels.shape[0], -1, _POOL).sum(-1).flatten()
+        out = tokens[inputs["gather_indices"]]
+        return torch.stack([out, -out], dim=-1)
+
+    def postprocess_encoder_output(
+        self, outputs, indices, per_item_out_tokens, dest, clone, batch_mm_kwargs
+    ):
+        # Upstream's default, `scatter_output_slices`.
+        offset = 0
+        for index in indices:
+            count = per_item_out_tokens[index]
+            dest[index] = outputs["default"][offset : offset + count].clone()
+            offset += count
+
+
+def _make_axis_manager(
+    capture_axes=((2, 4),),
+    budgets=(2, 4, 8, 16),
+    max_items=2,
+    max_frames=0,
+    tp=1,
+    model_cls=_RowWidthEncoder,
+):
+    model = model_cls(capture_axes)
+    model.use_data_parallel = tp > 1
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            dtype=torch.float32,
+            multimodal_config=SimpleNamespace(
+                get_limit_per_prompt=lambda m: int(m == "video" and max_frames > 0),
+                mm_encoder_tp_mode="weights",
+            ),
+        ),
+        compilation_config=SimpleNamespace(
+            encoder_cudagraph_token_budgets=list(budgets),
+            encoder_cudagraph_max_token_budget=None,
+            encoder_cudagraph_max_vision_items_per_batch=max_items,
+            encoder_cudagraph_max_frames_per_batch=max_frames,
+        ),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+    )
+    return mm.MMEncoderManager(config, torch.device("cpu"), model)
+
+
+@pytest.fixture
+def compile_counter(monkeypatch):
+    """Compile the encoder forward with Dynamo and a counting backend."""
+    torch._dynamo.reset()
+    counter = CompileCounter()
+    real_compile = torch.compile
+    monkeypatch.setattr(
+        mm.torch,
+        "compile",
+        lambda fn, **kwargs: real_compile(fn, **{**kwargs, "backend": counter}),
+    )
+    monkeypatch.setattr(mm, "synchronize_tensors", lambda *args, **kwargs: None)
+    yield counter
+    torch._dynamo.reset()
+
+
+def test_capture_axes_warm_up_compiles_each_key_and_serving_replays_it(
+    compile_counter,
+):
+    """Warm-up compiles each (budget, key) graph a batch of that key reaches,
+    from that key's templates; batches then replay their key's graph through
+    upstream's `execute`, with nothing compiled while serving."""
+    manager = _make_axis_manager()
+    assert manager.budget_templates == {"default": {}}
+    manager.precompile_vision_encoder()
+    # At most 2 images a batch: 2-token rows fill budgets 2 and 4, and
+    # 4-token rows 4 and 8; no batch reaches budget 16.
+    assert manager.model.captures == [(2, (2,)), (4, (2,)), (4, (4,)), (8, (4,))]
+    assert {
+        keys: {budget: tuple(t["pixel_values"].shape) for budget, t in sets.items()}
+        for (_, keys), sets in manager.axis_templates.items()
+    } == {(2,): {2: (1, 4), 4: (2, 4)}, (4,): {4: (1, 8), 8: (2, 8)}}
+    assert compile_counter.frame_count == 4
+
+    wide, narrow, other = torch.arange(8.0), torch.arange(4.0) + 10, torch.arange(4.0)
+    # A batch with a wide and a narrow image pads both to 4 tokens: budget 8.
+    # Three images exceed max_batch_size=2 and split into two compiled groups.
+    for images in (
+        [wide],
+        [narrow],
+        [narrow, other],
+        [narrow, wide],
+        [wide, narrow, other],
+    ):
+        outputs = manager.execute({"pixel_values": images})
+        for image, output in zip(images, outputs, strict=True):
+            torch.testing.assert_close(output, _encode(image))
+    assert compile_counter.frame_count == 4
+    assert manager.graph_hits == 9
+    assert manager.budget_templates == {"default": {}}
+    manager.model.encoder_eager_forward.assert_not_called()
+
+
+class _BudgetInputsRowWidthEncoder(_RowWidthEncoder):
+    """A `_RowWidthEncoder` with the budget-inputs hook, which records the
+    pixel shape of each template it gets."""
+
+    def __init__(self, capture_axes):
+        super().__init__(capture_axes)
+        self.template_shapes = []
+
+    def prepare_encoder_budget_inputs(self, mm_kwargs, template, upload):
+        self.template_shapes.append(tuple(template["pixel_values"].shape))
+        if mm_kwargs is None:
+            return {}
+        return self.prepare_encoder_cudagraph_replay_buffers(
+            mm_kwargs, 0, 0, "default"
+        ).values
+
+
+def test_capture_axes_budget_inputs_get_the_template_of_the_batch_key(
+    compile_counter,
+):
+    """The budget-inputs hook gets the template of the batch's key at warm-up
+    and while serving, so budget 4 of 2-token rows (2 rows) and of 4-token
+    rows (1 row) keep apart, as do their output rows."""
+    manager = _make_axis_manager(model_cls=_BudgetInputsRowWidthEncoder)
+    assert manager.budget_inputs is manager.model
+    manager.precompile_vision_encoder()
+    assert manager.model.template_shapes == [(1, 4), (2, 4), (1, 8), (2, 8)]
+    assert manager.output_rows == {
+        (2, (2,)): 2,
+        (4, (2,)): 4,
+        (4, (4,)): 4,
+        (8, (4,)): 8,
+    }
+    wide, narrow, other = torch.arange(8.0), torch.arange(4.0) + 10, torch.arange(4.0)
+    for images, shape in (([narrow, other], (2, 4)), ([wide], (1, 8))):
+        outputs = manager.execute({"pixel_values": images})
+        for image, output in zip(images, outputs, strict=True):
+            torch.testing.assert_close(output, _encode(image))
+        assert manager.model.template_shapes[-1] == shape
+    assert compile_counter.frame_count == 4
+    assert manager.budget_templates == {"default": {}}
+
+
+class _FrameEncoder(_RowWidthEncoder):
+    """Videos as Gemma 4 encodes them: each video's frames are rows of its
+    width, so a batch's rows are its frames, which neither items nor tokens
+    bound to encoder_cudagraph_max_frames_per_batch."""
+
+    def get_encoder_cudagraph_item_specs(self, mm_kwargs):
+        return [
+            EncoderItemSpec(input_size=v.numel(), output_tokens=v.numel() // _POOL)
+            for v in mm_kwargs["pixel_values"]
+        ]
+
+    def select_encoder_cudagraph_items(self, mm_kwargs, indices):
+        videos = [mm_kwargs["pixel_values"][i] for i in indices]
+        row_tokens = max((v.shape[1] for v in videos), default=0) // _POOL
+        return {
+            "pixel_values": videos,
+            ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG: (row_tokens,),
+        }
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self, mm_kwargs, max_batch_size, max_frames, path
+    ):
+        frames = torch.cat(list(mm_kwargs["pixel_values"]))
+        return EncoderCudaGraphReplayBuffers(
+            values={
+                "pixel_values": frames,
+                "gather_indices": torch.arange(frames.numel() // _POOL),
+            }
+        )
+
+
+def test_capture_axes_template_holds_more_frames_than_max_frames_per_batch(
+    compile_counter, monkeypatch
+):
+    """Two 4-frame videos of 2-token frames fill budget 16 with 8 frame rows,
+    though at most 2 frames a batch are configured: the template holds every
+    frame row a batch within the budget can bring, and warm-up compiled its
+    graph."""
+    manager = _make_axis_manager(max_frames=2, model_cls=_FrameEncoder)
+    assert manager.max_frames_per_batch == 2
+    monkeypatch.setattr(mm, "logger", Mock())
+    manager.precompile_vision_encoder()
+    warmed = compile_counter.frame_count
+    videos = [torch.arange(16.0).reshape(4, 4), torch.arange(16.0).reshape(4, 4) + 1]
+    outputs = manager.execute({"pixel_values": videos})
+    for video, output in zip(videos, outputs, strict=True):
+        torch.testing.assert_close(output, _encode(video))
+    template = manager.axis_templates["default", (2,)][16]
+    assert tuple(template["pixel_values"].shape) == (8, 4)
+    assert compile_counter.frame_count == warmed
+    mm.logger.warning.assert_not_called()
+    manager.model.encoder_eager_forward.assert_not_called()
+
+
+def test_capture_axes_template_holds_video_frames_when_row_width_below_min_budget(
+    compile_counter, monkeypatch
+):
+    """A row-width key below the smallest configured budget (e.g. Gemma 4's
+    70 with budgets starting at 128) still sizes video templates to fit up to
+    budget // key frames, so multi-video batches do not overflow."""
+    manager = _make_axis_manager(
+        capture_axes=((70,),),
+        budgets=(128, 2048),
+        max_items=8,
+        max_frames=8,
+        model_cls=_FrameEncoder,
+    )
+    monkeypatch.setattr(mm, "logger", Mock())
+    manager.precompile_vision_encoder()
+    warmed = compile_counter.frame_count
+    videos = [
+        torch.arange(8 * 140, dtype=torch.float32).reshape(8, 140),
+        torch.arange(8 * 140, dtype=torch.float32).reshape(8, 140) + 1,
+    ]
+    outputs = manager.execute({"pixel_values": videos})
+    for video, output in zip(videos, outputs, strict=True):
+        torch.testing.assert_close(output, _encode(video))
+    template = manager.axis_templates["default", (70,)][2048]
+    assert tuple(template["pixel_values"].shape) == (29, 140)
+    assert compile_counter.frame_count == warmed
+    mm.logger.warning.assert_not_called()
+    manager.model.encoder_eager_forward.assert_not_called()
+
+
+class _ImageRowWidthEncoder(_RowWidthEncoder):
+    """The image-only `_RowWidthEncoder`."""
+
+    modalities = ("image",)
+
+
+def test_capture_axes_warm_up_plan_without_video_keeps_the_row_cap(compile_mock):
+    """A model without video has a positive max_frames_per_batch too (vLLM
+    allows 999 items of a modality the limits leave out), but its batches
+    have at most max_batch_size rows, so its plan keeps that cap."""
+    manager = _make_axis_manager(max_frames=4, model_cls=_ImageRowWidthEncoder)
+    assert manager.max_frames_per_batch == 4
+    assert manager._axis_warmup_plan() == [
+        ("default", 2, (2,)),
+        ("default", 4, (2,)),
+        ("default", 4, (4,)),
+        ("default", 8, (4,)),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("model_cls", "max_frames", "rows"),
+    [
+        (_RowWidthEncoder, 0, 3),  # video disabled
+        (_ImageRowWidthEncoder, 2, 3),  # no video modality, positive frames
+        (_RowWidthEncoder, 2, 4),  # video: every frame row budget 16 fits
+    ],
+    ids=["video_disabled", "image_only_model", "video"],
+)
+def test_capture_axes_image_templates_keep_max_batch_size_rows(
+    compile_counter, model_cls, max_frames, rows
+):
+    """Without video, an image batch has at most max_batch_size rows, so its
+    template keeps that many though the budget fits more: three 4-token
+    images fill budget 16 in 3 rows of 4. With video, the template holds
+    every frame row the budget fits."""
+    manager = _make_axis_manager(
+        budgets=(4, 8, 16), max_items=3, max_frames=max_frames, model_cls=model_cls
+    )
+    images = [torch.arange(8.0), torch.arange(8.0) + 1, torch.arange(8.0) + 2]
+    outputs = manager.execute({"pixel_values": images})
+    for image, output in zip(images, outputs, strict=True):
+        torch.testing.assert_close(output, _encode(image))
+    template = manager.axis_templates["default", (4,)][16]
+    assert tuple(template["pixel_values"].shape) == (rows, 8)
+
+
+def test_capture_axes_template_frames_only_for_row_keys(compile_mock, monkeypatch):
+    """With video, any positive non-bool single integer key (including one
+    below the smallest budget, so user budgets never shrink a video template)
+    gets max_frames_per_batch set to the rows its budget fits; other keys
+    (MiniCPM-V's patch grids, bool keys, non-positive ints) keep
+    max_frames_per_batch."""
+    manager = _make_axis_manager(max_frames=2)
+    frames = []
+
+    def capture(budget, max_batch_size, max_frames, *args, **kwargs):
+        frames.append(max_frames)
+        return EncoderCudaGraphCaptureInputs(values={})
+
+    monkeypatch.setattr(
+        manager.model, "prepare_encoder_cudagraph_capture_inputs", capture
+    )
+    manager._budget_template(16, "default", (2,))
+    manager._budget_template(16, "default", (1,))
+    manager._budget_template(16, "default", ((1, 2),))
+    manager._budget_template(16, "default", (True,))
+    manager._budget_template(16, "default", (0,))
+    assert frames == [8, 16, 2, 2, 2]
+
+
+def test_capture_axes_graph_warm_up_skipped_compiles_once_on_first_use(
+    compile_counter, monkeypatch
+):
+    """A batch of a key that is no capture axis key (8-token images) builds
+    its template and compiles its graph once, with a warning."""
+    manager = _make_axis_manager()
+    monkeypatch.setattr(mm, "logger", Mock())
+    manager.precompile_vision_encoder()
+    mm.logger.warning.assert_not_called()
+    images = [torch.arange(16.0), torch.arange(16.0) - 3]
+    for _ in range(2):
+        outputs = manager.execute({"pixel_values": images})
+        for image, output in zip(images, outputs, strict=True):
+            torch.testing.assert_close(output, _encode(image))
+    assert compile_counter.frame_count == 5
+    assert list(manager.axis_templates["default", (8,)]) == [16]
+    mm.logger.warning.assert_called_once()
+    assert mm.logger.warning.call_args.args[1:] == (
+        16,
+        "default",
+        (8,),
+        "warm-up skipped it",
+    )
+
+
+@pytest.mark.parametrize(
+    ("capture_axes", "budgets", "max_items", "max_frames", "expected"),
+    [
+        # Gemma 4 with 8 images a batch and 4096-token budgets: 12 of 21.
+        (
+            ((70, 140, 280),),
+            (70, 140, 280, 560, 1120, 2240, 4096),
+            8,
+            0,
+            {
+                (70,): [70, 140, 280, 560],
+                (140,): [140, 280, 560, 1120],
+                (280,): [280, 560, 1120, 2240],
+            },
+        ),
+        # With video, frames are bounded only by the budget: a row-width key
+        # warms every budget one row fits.
+        (((2, 4),), (2, 4, 8, 16), 2, 4, {(2,): [2, 4, 8, 16], (4,): [4, 8, 16]}),
+        # Gemma 4 with video and 4096-token budgets: 18 of 21.
+        (
+            ((70, 140, 280),),
+            (70, 140, 280, 560, 1120, 2240, 4096),
+            8,
+            8,
+            {
+                (70,): [70, 140, 280, 560, 1120, 2240, 4096],
+                (140,): [140, 280, 560, 1120, 2240, 4096],
+                (280,): [280, 560, 1120, 2240, 4096],
+            },
+        ),
+        # User budgets starting above a row width still prune unreachable graphs.
+        (((70,),), (128, 256, 512, 2048), 2, 0, {(70,): [128, 256]}),
+        # Other keys passed directly (patch grids, several axes, bool, <= 0):
+        # warm every positive budget without row-width pruning.
+        ((((1, 2), (2, 2)),), (2, 4), 2, 0, {((1, 2),): [2, 4], ((2, 2),): [2, 4]}),
+        (((2, 4), ("a",)), (2, 4), 2, 0, {(2, "a"): [2, 4], (4, "a"): [2, 4]}),
+        (
+            ((False, True),),
+            (64, 128, 256),
+            8,
+            0,
+            {(False,): [64, 128, 256], (True,): [64, 128, 256]},
+        ),
+        # With a 1-token budget (upstream then allows 1 item a batch), True
+        # (== 1) would otherwise read as 1 token per row and keep budget 1 only.
+        (
+            ((False, True),),
+            (1, 2, 4, 16),
+            1,
+            0,
+            {(False,): [1, 2, 4, 16], (True,): [1, 2, 4, 16]},
+        ),
+        (
+            ((-1, 0),),
+            (64, 128, 256),
+            8,
+            0,
+            {(-1,): [64, 128, 256], (0,): [64, 128, 256]},
+        ),
+    ],
+)
+def test_capture_axes_warm_up_skips_budgets_no_batch_of_a_row_width_reaches(
+    compile_mock, capture_axes, budgets, max_items, max_frames, expected
+):
+    manager = _make_axis_manager(capture_axes, budgets, max_items, max_frames)
+    assert manager._axis_warmup_plan() == [
+        ("default", budget, keys) for keys, used in expected.items() for budget in used
+    ]
+
+
+@pytest.mark.parametrize(
+    ("capture_axes", "budgets", "max_items", "expected"),
+    [
+        # Row-width key: 0 is skipped and does not change the reached budgets.
+        (
+            ((70, 140, 280),),
+            (70, 140, 280, 560),
+            2,
+            {(70,): [70, 140], (140,): [140, 280], (280,): [280, 560]},
+        ),
+        # Keys that warm every budget (bool, patch-grid tuples): 0 is skipped.
+        (
+            ((False, True),),
+            (64, 128),
+            8,
+            {(False,): [64, 128], (True,): [64, 128]},
+        ),
+        ((((1, 2), (2, 2)),), (2, 4), 2, {((1, 2),): [2, 4], ((2, 2),): [2, 4]}),
+    ],
+)
+def test_capture_axes_warm_up_plan_skips_zero_budget(
+    compile_mock, capture_axes, budgets, max_items, expected
+):
+    """Budget 0 (which `allow_zero_tokens` adds) is never planned for warm-up,
+    for row-width keys and for keys that warm every budget alike."""
+    manager = _make_axis_manager(capture_axes, budgets, max_items, 0)
+    manager.path_token_budgets["default"] = [0, *budgets]
+    assert manager._axis_warmup_plan() == [
+        ("default", budget, keys) for keys, used in expected.items() for budget in used
+    ]
+
+
+@pytest.mark.parametrize(
+    ("widths", "assignments"), [([4, 2, 2], [[0], [1, 2]]), ([4], [[0], []])]
+)
+@pytest.mark.parametrize("rank", [0, 1])
+def test_capture_axes_data_parallel_ranks_replay_their_own_keys(
+    compile_counter, monkeypatch, widths, assignments, rank
+):
+    """Under encoder data parallelism each rank replays its share with its
+    share's key (rank 0 4-token rows, rank 1 2-token rows), and a rank with no
+    image only joins the all-gather."""
+    manager = _make_axis_manager(tp=2)
+    assert manager.use_dp
+    images = [
+        torch.arange(_POOL * w, dtype=torch.float32) + i for i, w in enumerate(widths)
+    ]
+    tp = SimpleNamespace(all_gather=Mock())
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
+    monkeypatch.setattr(
+        encoder_cudagraph, "get_tensor_model_parallel_world_size", lambda: 2
+    )
+    monkeypatch.setattr(
+        encoder_cudagraph, "get_tensor_model_parallel_rank", lambda: rank
+    )
+    # Each rank's slot holds 4 tokens, the smallest budget for any share.
+    slots = torch.zeros(2, 4, 2)
+    for peer, assigned in enumerate(assignments):
+        if assigned:
+            rows = torch.cat([_encode(images[i]) for i in assigned])
+            slots[peer, : len(rows)] = rows
+
+    def all_gather(padded, *, dim):
+        torch.testing.assert_close(padded, slots[rank])
+        return slots.flatten(0, 1)
+
+    tp.all_gather.side_effect = all_gather
+    outputs = manager.execute({"pixel_values": images})
+    for image, output in zip(images, outputs, strict=True):
+        torch.testing.assert_close(output, _encode(image))
+    tp.all_gather.assert_called_once()
+    assert compile_counter.frame_count == (1 if assignments[rank] else 0)
+
+
+def test_capture_axes_failed_replay_raises_without_eager_fallback(compile_mock):
+    """A capture-axes model's eager forward need not return the rows the
+    graph does, so a failed replay raises instead of falling back."""
+    manager = _make_axis_manager()
+    manager._compiled_budget_forward.side_effect = RuntimeError("execute")
+    with pytest.raises(RuntimeError, match="execute"):
+        manager.execute({"pixel_values": [torch.ones(4)]})
+    manager.model.encoder_eager_forward.assert_not_called()
+    assert manager.budget_templates == {"default": {}}
+
+
+def test_capture_axes_coordinated_encoding_raises_before_any_collective(
+    compile_mock, monkeypatch
+):
+    manager = _make_axis_manager()
+    gather = Mock()
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    with pytest.raises(NotImplementedError, match="capture axes"):
+        manager.execute_dp_coordinated({"pixel_values": [torch.ones(4)]})
+    gather.assert_not_called()
+
+
+def test_capture_axes_failed_precompile_logs_axis_keys_and_drops_template(
+    compile_mock, monkeypatch
+):
+    """A precompile error logs `axis_keys` and leaves the budget uncached so a
+    later serving call does not think it was warmed up: it retries the graph,
+    with a warning that its warm-up failed."""
+    manager = _make_axis_manager()
+    manager._compiled_budget_forward.side_effect = RuntimeError("boom")
+    monkeypatch.setattr(mm, "logger", Mock())
+    manager._capture_budget_graph(4, path="default", axis_keys=(2,))
+    assert 4 not in manager.axis_templates.get(("default", (2,)), {})
+    assert manager.budget_templates == {"default": {}}
+    mm.logger.warning.assert_called_once()
+    assert mm.logger.warning.call_args.args[1:4] == (4, "default", (2,))
+    assert manager._failed_axis_warmups == {("default", 4, (2,))}
+
+    manager._compiled_budget_forward.side_effect = None
+    out = manager._run_budget_graph(
+        {"pixel_values": [torch.ones(4)]}, 4, axis_keys=(2,)
+    )
+    assert out is manager._compiled_budget_forward.return_value
+    assert mm.logger.warning.call_count == 2
+    assert mm.logger.warning.call_args.args[1:] == (
+        4,
+        "default",
+        (2,),
+        "its warm-up failed, retrying",
+    )
+    assert 4 in manager.axis_templates["default", (2,)]
+    assert manager._failed_axis_warmups == set()
+
+
+def test_capture_axes_template_build_failure_is_skipped_at_warm_up(
+    compile_mock, monkeypatch
+):
+    """A template that fails to build during warm-up is logged and skipped,
+    like a failed compile, instead of failing startup."""
+    manager = _make_axis_manager()
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("build")
+
+    monkeypatch.setattr(manager.model, "prepare_encoder_cudagraph_capture_inputs", fail)
+    monkeypatch.setattr(mm, "logger", Mock())
+    manager._capture_budget_graph(4, path="default", axis_keys=(2,))
+    assert ("default", (2,)) not in manager.axis_templates
+    assert manager.budget_templates == {"default": {}}
+    assert 4 not in manager.compiled_budgets["default"]
+    mm.logger.warning.assert_called_once()
+    assert mm.logger.warning.call_args.args[1:4] == (4, "default", (2,))
+    manager._compiled_budget_forward.assert_not_called()
+    assert manager._failed_axis_warmups == {("default", 4, (2,))}
+
+
+def test_capture_axes_failed_precompile_keeps_an_existing_template(
+    compile_counter, monkeypatch
+):
+    """A precompile error for a budget whose template an earlier capture built
+    keeps that template."""
+    manager = _make_axis_manager()
+    manager._capture_budget_graph(4, path="default", axis_keys=(2,))
+    template = manager.axis_templates["default", (2,)][4]
+    manager._compiled_budget_forward = Mock(side_effect=RuntimeError("boom"))
+    monkeypatch.setattr(mm, "logger", Mock())
+    manager._capture_budget_graph(4, path="default", axis_keys=(2,))
+    assert manager.axis_templates["default", (2,)][4] is template
+    assert manager.budget_templates == {"default": {}}
+    # Serving reuses the kept template without a rebuild, so nothing to name.
+    assert manager._failed_axis_warmups == set()
+    mm.logger.warning.assert_called_once()
+
+
+def test_capture_axes_batch_without_axis_keys_raises(compile_mock):
+    """A capture-axes batch without keys has no graph to replay, and its
+    model's eager forward need not keep the graph's rows, so it raises."""
+    manager = _make_axis_manager()
+    with pytest.raises(ValueError, match="encoder_cudagraph_axis_keys"):
+        manager._run_budget_graph({"pixel_values": [torch.ones(4)]}, 4)
+    manager.model.encoder_eager_forward.assert_not_called()
+    assert manager.axis_templates == {}
+
+
+def test_capture_axes_zero_budget_counts_as_miss(compile_mock):
+    """Budget 0 is never a compiled graph, even when `allow_zero_tokens` puts 0
+    in `path_token_budgets`."""
+    manager = _make_axis_manager()
+    manager.path_token_budgets["default"] = [0, 2, 4]
+    out = manager._run_budget_graph(
+        {"pixel_values": [torch.ones(4)]}, 0, path="default", axis_keys=(2,)
+    )
+    assert out is None
+    assert manager.graph_misses == 1
+    assert ("default", (2,)) not in manager.axis_templates
+    assert manager.model.captures == []
