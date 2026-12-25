@@ -26,6 +26,7 @@ Flow:
 """
 
 import copy
+import importlib
 
 from vllm.config import VllmConfig
 from vllm.model_executor.layers import quantization as vllm_quantization
@@ -33,6 +34,7 @@ from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.platforms import current_platform
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     VllmCompressedTensorsConfig,
 )
@@ -154,6 +156,17 @@ def get_tpu_quantization_config(
         NotImplementedError: If the quantization method is not supported on TPU.
     """
     model_config = copy.deepcopy(vllm_config.model_config)
+    model_quant_config = model_features.current().quant_config_class
+    if model_quant_config:
+        # The served model directory's own config, whatever the checkpoint's
+        # quant method (`SharedFeatures.quant_config_class`).
+        module, _, name = model_quant_config.partition(":")
+        model_quant_cls = getattr(importlib.import_module(module), name)
+        model_quant_cls.set_configs(vllm_config)
+        model_config.quantization = quant_methods.get_tpu_quant_method(
+            model_quant_cls.get_name()
+        )
+        return VllmConfig.get_quantization_config(model_config, vllm_config.load_config)
 
     method_to_config = {**_BUILTIN_QUANT_CONFIGS, **_MODEL_QUANT_CONFIGS}
 

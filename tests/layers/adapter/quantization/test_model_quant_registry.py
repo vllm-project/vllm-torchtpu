@@ -20,8 +20,10 @@ import torch
 import vllm.config.model as vllm_model_config
 import vllm.model_executor.layers.quantization as vllm_quantization
 from vllm.config import ModelConfig
+from vllm.model_executor.layers.quantization import register_quantization_config
 from vllm.platforms import current_platform
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.layers.adapter import quantization
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
@@ -168,3 +170,39 @@ def test_builtin_method_conflict_is_rejected(registry) -> None:
 def test_name_mismatch_is_rejected(registry) -> None:
     with pytest.raises(ValueError, match="get_name"):
         quantization.register_tpu_quant_config("other_fmt", _ConfigA)
+
+
+@register_quantization_config("tpu-model_own_fmt")
+class _ModelOwnConfig(VllmUnquantizedConfig):
+    @classmethod
+    def get_name(cls) -> str:
+        return "model_own_fmt"
+
+
+def test_quant_config_class_feature_overrides_the_table(monkeypatch) -> None:
+    monkeypatch.setattr(
+        model_features,
+        "_current",
+        model_features.SharedFeatures(
+            quant_config_class=f"{__name__}:{_ModelOwnConfig.__name__}"
+        ),
+    )
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            # A method the table serves with another class.
+            quantization="fp8",
+            quantization_config=None,
+            hf_config=SimpleNamespace(quantization_config={"quant_method": "x"}),
+            dtype=torch.bfloat16,
+            model="unused",
+            revision=None,
+        ),
+        load_config=None,
+        additional_config={},
+    )
+
+    config = quantization.get_tpu_quantization_config(vllm_config)
+
+    assert type(config) is _ModelOwnConfig
+    assert _ModelOwnConfig.vllm_config is vllm_config
+    assert vllm_config.model_config.quantization == "fp8"
