@@ -59,6 +59,7 @@ PAW_MAX_WAIT_S_KEY = "paw_max_wait_s"
 PAW_WINDOW_KEY = "paw_window"
 PAW_EXTERNAL_WEIGHT_KEY = "paw_external_weight"
 PAW_REMOTE_WEIGHT_KEY = "paw_remote_weight"
+PAW_MAX_EXT_PENALTY_KEY = "paw_max_ext_penalty"
 PAW_MAX_INFLIGHT_LOADS_KEY = "paw_max_inflight_loads"
 PAW_MAX_INFLIGHT_LOAD_BLOCKS_KEY = "paw_max_inflight_load_blocks"
 PAW_SRPT_AGING_FLOOR_KEY = "paw_srpt_aging_floor"
@@ -83,6 +84,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         PAW_WINDOW_KEY,
         PAW_EXTERNAL_WEIGHT_KEY,
         PAW_REMOTE_WEIGHT_KEY,
+        PAW_MAX_EXT_PENALTY_KEY,
         PAW_MAX_INFLIGHT_LOADS_KEY,
         PAW_MAX_INFLIGHT_LOAD_BLOCKS_KEY,
         PAW_SRPT_AGING_FLOOR_KEY,

@@ -29,7 +29,9 @@ Cached means resident in HBM or, when the KV connector implements
 host-resident prefix costs a DMA, not a prefill, so it must not rank as cold.
 With `paw_external_weight` in additional config (default 1.0, range `[0, 1]`),
 host-resident tokens are weighted relative to HBM-local tokens for ranking
-while true warmth is kept for budget accounting and telemetry.
+while true warmth is kept for budget accounting and telemetry; optional
+`paw_max_ext_penalty` (default 0 = uncapped) bounds the total weighted external
+token penalty so very long warm conversations stay ranked ahead of cold prompts.
 
 With `paw_max_inflight_loads` in additional config (default 0 = unlimited), at
 most that many async external loads admitted through this scheduler's gate may
@@ -113,6 +115,7 @@ from vllm_torchtpu.offload.draft_swa import (
 from vllm_torchtpu.runner.utils import (
     PAW_EXTERNAL_PROBE_REFRESH_STEPS_KEY,
     PAW_EXTERNAL_WEIGHT_KEY,
+    PAW_MAX_EXT_PENALTY_KEY,
     PAW_MAX_INFLIGHT_LOAD_BLOCKS_KEY,
     PAW_MAX_INFLIGHT_LOADS_KEY,
     PAW_MAX_PROBES_PER_STEP_KEY,
@@ -142,6 +145,14 @@ DEFAULT_PAW_WINDOW = 64
 # tokens (additional_config PAW_EXTERNAL_WEIGHT_KEY; 1.0 treats HBM and host
 # hits equally, < 1.0 prioritizes HBM-resident prefixes over host DMA loads).
 DEFAULT_PAW_EXTERNAL_WEIGHT = 1.0
+
+# Maximum weighted token penalty added for external (host/remote) prefix hits
+# (additional_config PAW_MAX_EXT_PENALTY_KEY; 0 = uncapped). Bounding the
+# external penalty preserves HBM priority over DRAM/remote hits on unaged
+# ranking while preventing very long warm conversations from scoring worse than
+# cold prompts (under positive SRPT aging, scores below paw_srpt_aging_floor
+# age normally).
+DEFAULT_PAW_MAX_EXT_PENALTY = 0
 
 # Maximum concurrent in-flight async external KV loads allowed before deferring
 # new external-load starts (additional_config PAW_MAX_INFLIGHT_LOADS_KEY;
@@ -256,6 +267,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
     _paw_max_wait_s: float = DEFAULT_PAW_MAX_WAIT_S
     _paw_external_weight: float = DEFAULT_PAW_EXTERNAL_WEIGHT
     _paw_remote_weight: float | None = None
+    _paw_max_ext_penalty: int = DEFAULT_PAW_MAX_EXT_PENALTY
     _paw_max_inflight_loads: int = DEFAULT_PAW_MAX_INFLIGHT_LOADS
     _paw_max_inflight_load_blocks: int = DEFAULT_PAW_MAX_INFLIGHT_LOAD_BLOCKS
     _paw_external_probe_refresh_steps: int = DEFAULT_PAW_EXTERNAL_PROBE_REFRESH_STEPS
@@ -298,6 +310,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         self.WINDOW = _window_from_config(self.vllm_config, default=type(self).WINDOW)
         self._paw_external_weight = _external_weight_from_config(self.vllm_config)
         self._paw_remote_weight = _remote_weight_from_config(self.vllm_config)
+        self._paw_max_ext_penalty = _max_ext_penalty_from_config(self.vllm_config)
         self._paw_max_inflight_loads = _max_inflight_loads_from_config(self.vllm_config)
         self._paw_max_inflight_load_blocks = _max_inflight_load_blocks_from_config(
             self.vllm_config
@@ -351,13 +364,14 @@ class _PrefixAwareMixin(_PrefixAwareBase):
 
         logger.info(
             "PrefixAwareScheduler ACTIVE (window=%d, max_wait=%.0fs, "
-            "external_weight=%.2f, remote_weight=%.2f, max_inflight_loads=%d, "
-            "max_inflight_load_blocks=%d, probe_refresh_steps=%d, "
-            "max_probes_per_step=%d, connector warmth=%s)",
+            "external_weight=%.2f, remote_weight=%.2f, max_ext_penalty=%d, "
+            "max_inflight_loads=%d, max_inflight_load_blocks=%d, "
+            "probe_refresh_steps=%d, max_probes_per_step=%d, connector warmth=%s)",
             self.WINDOW,
             self._paw_max_wait_s,
             self._paw_external_weight,
             self._effective_remote_weight(),
+            self._paw_max_ext_penalty,
             self._paw_max_inflight_loads,
             self._paw_max_inflight_load_blocks,
             self._paw_external_probe_refresh_steps,
@@ -375,12 +389,17 @@ class _PrefixAwareMixin(_PrefixAwareBase):
     def _weighted_cold_tokens(
         self, request: Request, local: int, local_ext: int, remote_ext: int
     ) -> float:
-        return float(
+        weighted = float(
             request.num_tokens
             - local
             - self._paw_external_weight * local_ext
             - self._effective_remote_weight() * remote_ext
         )
+        cap = self._paw_max_ext_penalty
+        if cap <= 0:
+            return weighted
+        uncached = request.num_tokens - local - local_ext - remote_ext
+        return min(weighted, float(uncached + cap))
 
     def _align_local_for_external_lookup(self, local: int) -> tuple[int, int]:
         """Return ``(block_aligned_local, partial_tail)`` mirroring upstream
@@ -1295,3 +1314,12 @@ def _remote_weight_from_config(vllm_config: Any) -> float | None:
     """`paw_remote_weight` from `--additional-config` in [0.0, 1.0], or None
     to inherit `paw_external_weight`."""
     return _unit_weight_from_config(vllm_config, PAW_REMOTE_WEIGHT_KEY)
+
+
+def _max_ext_penalty_from_config(
+    vllm_config: Any, default: int = DEFAULT_PAW_MAX_EXT_PENALTY
+) -> int:
+    """`paw_max_ext_penalty` from `--additional-config` (default 0 = uncapped)."""
+    return _int_from_config(
+        vllm_config, PAW_MAX_EXT_PENALTY_KEY, default=default, min_value=0
+    )

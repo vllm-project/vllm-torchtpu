@@ -1200,3 +1200,131 @@ def test_local_hit_draft_swa_guard_lookup_is_cached_per_kvm(monkeypatch):
     s.kv_cache_manager = other_kvm
     assert s._local_hit(req) == 10_240
     assert lookup_calls == 3
+
+
+def test_max_ext_penalty_config_validation_and_hash_ignored():
+    from vllm_torchtpu.core.prefix_aware_scheduler import (
+        DEFAULT_PAW_MAX_EXT_PENALTY,
+        _max_ext_penalty_from_config,
+    )
+    from vllm_torchtpu.runner.utils import PAW_MAX_EXT_PENALTY_KEY
+
+    assert DEFAULT_PAW_MAX_EXT_PENALTY == 0
+    assert PAW_MAX_EXT_PENALTY_KEY in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+    assert _max_ext_penalty_from_config(None) == 0
+    assert _max_ext_penalty_from_config(SimpleNamespace(additional_config={})) == 0
+    assert (
+        _max_ext_penalty_from_config(
+            SimpleNamespace(additional_config={PAW_MAX_EXT_PENALTY_KEY: 8192})
+        )
+        == 8192
+    )
+    assert (
+        _max_ext_penalty_from_config(
+            SimpleNamespace(additional_config={PAW_MAX_EXT_PENALTY_KEY: "8192"})
+        )
+        == 8192
+    )
+    for bad in (True, False, -1, 1.5, None, "abc"):
+        with pytest.raises(ValueError, match="paw_max_ext_penalty"):
+            _max_ext_penalty_from_config(
+                SimpleNamespace(additional_config={PAW_MAX_EXT_PENALTY_KEY: bad})
+            )
+
+
+def test_max_ext_penalty_bounds_warm_giant_below_cold_while_protecting_hbm():
+    from vllm_torchtpu.core.prefill_spacing_scheduler import SyncPrefillSpacingScheduler
+
+    now = time.time()
+    r_hbm = _make_request("hbm_hot", num_tokens=200_000, arrival_time=now - 5)
+    r_small_dram = _make_request("small_dram", num_tokens=11_000, arrival_time=now - 8)
+    r_giant = _make_request("warm_giant", num_tokens=200_000, arrival_time=now - 10)
+    r_cold = _make_request("cold_turn0", num_tokens=30_000, arrival_time=now - 20)
+
+    tiers = {
+        "hbm_hot": (0, 0),
+        "small_dram": (10_000, 0),
+        "warm_giant": (139_760, 49_000),
+        "cold_turn0": (0, 0),
+    }
+
+    class _TieredProbe:
+        def peek_external_prefix_tokens(self, req, local):
+            loc, rem = tiers[req.request_id]
+            return loc + rem
+
+        def peek_external_prefix_tokens_by_tier(self, req, local):
+            return tiers[req.request_id]
+
+    s = _make_scheduler(
+        [r_cold, r_giant, r_hbm, r_small_dram],
+        {"hbm_hot": 197_000, "small_dram": 0, "warm_giant": 10_240, "cold_turn0": 0},
+    )
+    s._paw_probe = _TieredProbe()
+    s._paw_external_weight = 0.90
+    s._paw_remote_weight = 0.65
+    s._paw_max_ext_penalty = 0
+    s.block_size = 1024
+
+    # Uncapped (0): 200k warm giant (10,240 HBM + 139,760 DRAM + 49,000 remote)
+    # penalty = 0.10*139,760 + 0.35*49,000 = 31,126 -> total 32,126, losing to
+    # 30k cold Turn-0.
+    rank_giant_uncapped, warmth_giant_uncapped = s._rank_and_warmth(r_giant)
+    rank_cold_uncapped, _ = s._rank_and_warmth(r_cold)
+    assert warmth_giant_uncapped == 199_000
+    assert rank_giant_uncapped[1] == pytest.approx(32_126.0)
+    assert rank_cold_uncapped[1] == pytest.approx(30_000.0)
+    assert rank_cold_uncapped < rank_giant_uncapped
+
+    # Capped (8192): giant drops to 1,000 + 8,192 = 9,192 (beats 30k cold Turn-0),
+    # while HBM-hot (3,000) and below-cap small DRAM (1,000 + 1,000 = 2,000) stay ahead.
+    s._paw_max_ext_penalty = 8192
+    rank_hbm, warmth_hbm = s._rank_and_warmth(r_hbm)
+    rank_small, warmth_small = s._rank_and_warmth(r_small_dram)
+    rank_giant, warmth_giant = s._rank_and_warmth(r_giant)
+    rank_cold, _ = s._rank_and_warmth(r_cold)
+    assert warmth_hbm == 197_000
+    assert warmth_small == 10_000
+    assert warmth_giant == 199_000
+    assert rank_small[1] == pytest.approx(2_000.0)
+    assert rank_hbm[1] == pytest.approx(3_000.0)
+    assert rank_giant[1] == pytest.approx(9_192.0)
+    assert rank_cold[1] == pytest.approx(30_000.0)
+    assert rank_small < rank_hbm < rank_giant < rank_cold
+
+    order = []
+    while s.waiting:
+        s._promote_all_waiting()
+        order.append(s.waiting.pop_request().request_id)
+    assert order == [
+        "small_dram",
+        "hbm_hot",
+        "warm_giant",
+        "cold_turn0",
+    ]
+
+    # _update_rescue also respects the cap: warm giant (9,192 <= 16,384) is not
+    # rescued as a cold prompt, while cold Turn-0 (30,000 > 16,384) is rescued.
+    r_giant.arrival_time = now - 300
+    r_cold.arrival_time = now - 200
+    r_giant.status = RequestStatus.WAITING
+    r_cold.status = RequestStatus.WAITING
+    sp = object.__new__(SyncPrefillSpacingScheduler)
+    sp.kv_cache_manager = s.kv_cache_manager
+    sp._paw_probe = _TieredProbe()
+    sp._paw_external_weight = 0.90
+    sp._paw_remote_weight = 0.65
+    sp._paw_max_ext_penalty = 8192
+    sp._rescue_id = None
+    sp._rescue_tok = 0
+    sp._prefill_tok = 100_000
+    sp._rescue_frac = 0.1
+    sp._rescue_wait_s = 60.0
+    sp._rescues = 0
+    sp._srpt_now = now
+    sp._srpt_aging_floor = 16_384
+    q_sp = FCFSRequestQueue()
+    q_sp.add_request(r_giant)
+    q_sp.add_request(r_cold)
+    sp._update_rescue((q_sp,))
+    assert sp._rescue_id == "cold_turn0"

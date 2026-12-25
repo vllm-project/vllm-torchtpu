@@ -1231,3 +1231,37 @@ def test_async_genuine_decoder_with_placeholder_still_triggers_spacing(
     out2 = s.schedule()
     assert out2.total_num_scheduled_tokens > 0
     assert s._debt_s > 0.0
+
+
+def test_max_ext_penalty_config_caps_rank_but_not_budget_or_hash(
+    model_config, monkeypatch, clock
+):
+    """paw_max_ext_penalty bounds only the external term of the ranking key: a
+    host-resident prompt passes a longer cold one, while _window_cold keeps the
+    true uncached tokens and the config hash is unchanged."""
+    hashes = set()
+    for cap, order, cold, key in (
+        (0, ["cold", "ext"], [80, 16], [80.0, 96.0]),
+        (16, ["ext", "cold"], [16, 80], [32.0, 80.0]),
+    ):
+        s, h = _build(
+            model_config,
+            monkeypatch,
+            srpt=True,
+            aging=0.0,
+            sync=True,
+            additional_config={"paw_external_weight": 0.5, "paw_max_ext_penalty": cap},
+        )
+        s._paw_probe = SimpleNamespace(
+            peek_external_prefix_tokens=lambda req, local: 160
+            if req.request_id == "ext"
+            else 0
+        )
+        s.add_request(_req("ext", 176, h, 1, T0))
+        s.add_request(_req("cold", 80, h, 2, T0))
+        s._promote_all_waiting()
+        assert [r.request_id for r in s.waiting] == order
+        assert s._window_cold == cold
+        assert s._window_key == key
+        hashes.add(s.vllm_config.compute_hash())
+    assert len(hashes) == 1
