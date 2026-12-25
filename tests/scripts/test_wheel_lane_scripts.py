@@ -41,6 +41,9 @@ import yaml
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _BUILDKITE = _REPO_ROOT / ".buildkite"
 _SCRIPTS_DIR = _BUILDKITE / "scripts"
+# A full commit SHA for BUILDKITE_COMMIT, which the wheel scripts fall back to
+# when their checkout has no .git.
+_COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 _spec = importlib.util.spec_from_file_location(
     "wheel_utils", _SCRIPTS_DIR / "wheel_utils.py"
@@ -160,10 +163,13 @@ class TestWheelLaneScripts(unittest.TestCase):
             path.chmod(0o755)
         self.elsewhere = self.tmp / "elsewhere"
         self.elsewhere.mkdir()
+        # No GIT_* variables: GIT_DIR (set under a git hook) would point the
+        # scripts' git at another repository and its HEAD.
         self.env = {
             k: v
             for k, v in os.environ.items()
             if k not in ("PUBLISH_PYPI", "VLLM_REF_OVERRIDE")
+            and not k.startswith("GIT_")
         }
         self.env["PATH"] = f"{self.stub / 'bin'}{os.pathsep}{self.env['PATH']}"
         self.env["STUB_DIR"] = str(self.stub)
@@ -205,22 +211,10 @@ class TestWheelLaneScripts(unittest.TestCase):
         if shutil.which("git") is None:
             self.skipTest("needs git")
         root = self._tree(["release/lib.sh", "release/set_test_wheel_version.sh"], {})
-        git_env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
-
-        def git(*args: str) -> str:
-            return subprocess.run(
-                ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t"]
-                + list(args),
-                env={**self.env, **git_env},
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout.strip()
-
-        git("init", "-q")
-        git("add", "-A")
-        git("commit", "-q", "-m", "a commit")
-        version = f"0.0.0+g{git('rev-parse', 'HEAD')[:12]}"
+        self._git(root, "init", "-q")
+        self._git(root, "add", "-A")
+        self._git(root, "commit", "-q", "-m", "a commit")
+        version = f"0.0.0+g{self._git(root, 'rev-parse', 'HEAD')[:12]}"
         script = str(root / ".buildkite/release/set_test_wheel_version.sh")
 
         # Run from another directory: the version is the script's checkout's.
@@ -247,22 +241,26 @@ class TestWheelLaneScripts(unittest.TestCase):
         (self.stub / "meta" / "release-version").write_text(version, encoding="utf-8")
         script = str(_BUILDKITE / "scripts" / "build_core_wheel.sh")
         # PYTHON=false stops the script where it would make its build venv, so
-        # nothing is built and nothing is fetched.
+        # nothing is built and nothing is fetched. The script checks which
+        # commit it builds from (release_revision) before PyPI. Where the
+        # checkout has no .git (the CI image), that is BUILDKITE_COMMIT, so a
+        # fixed one keeps the test from depending on the environment.
         venv = "could not create a venv"
+        env = {"PYTHON": "false", "BUILDKITE_COMMIT": _COMMIT}
 
-        skipped = self._bash(script, "--skip-pypi-check", PYTHON="false")
+        skipped = self._bash(script, "--skip-pypi-check", **env)
         self.assertIn(venv, skipped.stderr)
         self.assertEqual(self._log("curl.log"), "")
 
         # Without the argument the check runs, as in a release.
-        unset = self._bash(script, PYTHON="false")
+        unset = self._bash(script, **env)
         self.assertIn("PUBLISH_PYPI) is not set", unset.stderr)
         self.assertNotIn(venv, unset.stderr)
-        checked = self._bash(script, PYTHON="false", PUBLISH_PYPI="vllm-torchtpu-core")
+        checked = self._bash(script, PUBLISH_PYPI="vllm-torchtpu-core", **env)
         self.assertIn(venv, checked.stderr)
         self.assertIn(f"/pypi/vllm-torchtpu-core/{version}/json", self._log("curl.log"))
 
-        unknown = self._bash(script, "--nope", PYTHON="false")
+        unknown = self._bash(script, "--nope", **env)
         self.assertNotEqual(unknown.returncode, 0)
         self.assertIn("unknown argument '--nope'", unknown.stderr)
 
@@ -299,8 +297,13 @@ class TestWheelLaneScripts(unittest.TestCase):
         )
         (self.stub / "meta" / "release-version").write_text("1.2.3", encoding="utf-8")
         script = str(root / ".buildkite/release/build_vllm_torchtpu_wheel.sh")
-        self.assertEqual(self._bash(script).returncode, 0)
-        self.assertEqual(self._bash(script, VLLM_REF_OVERRIDE="abc123").returncode, 0)
+        # The tree has no .git: the commit it is built from is Buildkite's.
+        done = self._bash(script, BUILDKITE_COMMIT=_COMMIT)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        overridden = self._bash(
+            script, BUILDKITE_COMMIT=_COMMIT, VLLM_REF_OVERRIDE="abc123"
+        )
+        self.assertEqual(overridden.returncode, 0, overridden.stderr)
         self.assertEqual(
             self._log("build.log").splitlines(),
             ["version=1.2.3 vllm=pin", "version=1.2.3 vllm=abc123"],
@@ -337,6 +340,122 @@ class TestWheelLaneScripts(unittest.TestCase):
             'VLLM_REF_OVERRIDE="$$(buildkite-agent meta-data get VLLM_COMMIT_HASH)"',
             lane,
         )
+
+    def _git(self, root: pathlib.Path, *args: str) -> str:
+        env = {
+            **self.env,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+        }
+        return subprocess.run(
+            ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t"]
+            + list(args),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    def _release_checkout(
+        self, real: Sequence[str], fake: Mapping[str, str]
+    ) -> tuple[pathlib.Path, str]:
+        """A one-commit repository of `_tree(real, fake)`, at the release
+        version preflight.sh would store; returns its root and its HEAD."""
+        if shutil.which("git") is None:
+            self.skipTest("needs git")
+        root = self._tree(real, fake)
+        self._git(root, "init", "-q")
+        self._git(root, "add", "-A")
+        self._git(root, "commit", "-q", "-m", "gated")
+        (self.stub / "meta" / "release-version").write_text("1.2.3", encoding="utf-8")
+        return root, self._git(root, "rev-parse", "HEAD")
+
+    def _commit_again(self, root: pathlib.Path) -> str:
+        """Moves `root` past the commit preflight gated; returns the new HEAD."""
+        (root / "later.txt").write_text("later\n", encoding="utf-8")
+        self._git(root, "add", "-A")
+        self._git(root, "commit", "-q", "-m", "later")
+        return self._git(root, "rev-parse", "HEAD")
+
+    def _bash_release(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        """`_bash` with no Buildkite commit, so only the checkout says which
+        commit it holds."""
+        self.env.pop("BUILDKITE_COMMIT", None)
+        return self._bash(*args, **env)
+
+    def test_core_wheel_is_built_from_the_commit_preflight_gated(self) -> None:
+        root, gated = self._release_checkout(
+            ["release/lib.sh", "scripts/build_core_wheel.sh"], {}
+        )
+        (self.stub / "meta" / "release-revision").write_text(gated, encoding="utf-8")
+        script = str(root / ".buildkite/scripts/build_core_wheel.sh")
+
+        # PYTHON=false stops the script where it would make its build venv:
+        # getting there means the commit check passed.
+        done = self._bash_release(script, "--skip-pypi-check", PYTHON="false")
+        self.assertIn("could not create a venv", done.stderr)
+        self.assertIn(f"Commit: {gated}", done.stdout)
+
+    def test_no_core_wheel_is_built_from_a_commit_preflight_did_not_gate(
+        self,
+    ) -> None:
+        root, gated = self._release_checkout(
+            ["release/lib.sh", "scripts/build_core_wheel.sh"], {}
+        )
+        (self.stub / "meta" / "release-revision").write_text(gated, encoding="utf-8")
+        later = self._commit_again(root)
+        script = str(root / ".buildkite/scripts/build_core_wheel.sh")
+
+        refused = self._bash_release(
+            script, PYTHON="false", PUBLISH_PYPI="vllm-torchtpu-core"
+        )
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(
+            f"this step's checkout is at {later}, but preflight gated the release"
+            f" on {gated}.",
+            refused.stderr,
+        )
+        # Stopped before PyPI was asked and before the build venv.
+        self.assertNotIn("could not create a venv", refused.stderr)
+        self.assertEqual(self._log("curl.log"), "")
+
+    def test_vllm_torchtpu_wheel_is_built_from_the_commit_preflight_gated(
+        self,
+    ) -> None:
+        root, gated = self._release_checkout(
+            ["release/lib.sh", "release/build_vllm_torchtpu_wheel.sh"],
+            {"scripts/build_vllm_torchtpu.sh": _FAKE_BUILD},
+        )
+        (self.stub / "meta" / "release-revision").write_text(gated, encoding="utf-8")
+        script = str(root / ".buildkite/release/build_vllm_torchtpu_wheel.sh")
+
+        done = self._bash_release(script)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(f"Commit: {gated}", done.stdout)
+        self.assertEqual(
+            self._log("build.log").splitlines(), ["version=1.2.3 vllm=pin"]
+        )
+
+    def test_no_vllm_torchtpu_wheel_is_built_from_a_commit_preflight_did_not_gate(
+        self,
+    ) -> None:
+        root, gated = self._release_checkout(
+            ["release/lib.sh", "release/build_vllm_torchtpu_wheel.sh"],
+            {"scripts/build_vllm_torchtpu.sh": _FAKE_BUILD},
+        )
+        (self.stub / "meta" / "release-revision").write_text(gated, encoding="utf-8")
+        later = self._commit_again(root)
+        script = str(root / ".buildkite/release/build_vllm_torchtpu_wheel.sh")
+
+        refused = self._bash_release(script)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(
+            f"this step's checkout is at {later}, but preflight gated the release"
+            f" on {gated}.",
+            refused.stderr,
+        )
+        self.assertEqual(self._log("build.log"), "")
+        self.assertNotIn("artifact upload", self._log("agent.log"))
 
     def test_verify_built_wheel_takes_a_local_version(self) -> None:
         def verify(file_version: str, expected: str) -> None:

@@ -71,11 +71,9 @@ _read_release_metadata() {
     esac
 }
 
-# The commit the image build checks against preflight.sh: the one preflight
-# gated on CI and stored in meta-data. Only build_images.sh checks this today;
-# the wheel build steps still use their own checkouts. A checkout at <repo_root>
-# holding another commit fails here, before any image is built. Running a step
-# standalone, with nothing stored, uses the checkout's commit.
+# Print the commit the checkout at <repo_root> holds; die unless it is the one
+# preflight.sh gated (release-revision), since each step checks out on its own
+# agent. Build steps call this first. With nothing stored, it is unchecked.
 release_revision() {
     local repo_root="$1" checkout gated rc=0
     # errexit is off inside the caller's $(...), so a failure is passed on by hand.
