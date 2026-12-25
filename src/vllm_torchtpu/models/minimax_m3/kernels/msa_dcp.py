@@ -1876,7 +1876,7 @@ def _prefill_rows_candidates(
             vmem_limit_bytes=msa_select._VMEM_LIMIT_BYTES,
         ),
         interpret=pltpu.InterpretParams() if interpret else False,
-        name="minimax_m3_msa_prefill_slot_candidates",
+        name="minimax_m3_msa_prefill_slot_candidates_rows",
     )(
         rank_array(rank),
         needed,

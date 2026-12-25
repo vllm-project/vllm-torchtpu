@@ -4396,8 +4396,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # vregs instead of `topk` cross-sublane picks); class scores it does not
     # take (`msa_dcp.prefill_rows_supported`) keep the slot kernel. Same
     # candidates bit for bit. "" (default): `_prefill_slot_kernel`.
-    "TPU_MINIMAX_M3_PREFILL_SLOT_SELECT": env_str(
-        "TPU_MINIMAX_M3_PREFILL_SLOT_SELECT", ""
+    "TPU_MINIMAX_M3_PREFILL_SLOT_SELECT": env_with_choices(
+        "TPU_MINIMAX_M3_PREFILL_SLOT_SELECT", "", ["", "rows"]
     ),
     # The full verify (TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER, and the real
     # non-greedy verify) on the dense-row top-p kernel (needs
