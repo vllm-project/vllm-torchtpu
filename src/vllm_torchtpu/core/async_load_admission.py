@@ -210,10 +210,14 @@ def _blocked_head(scheduler: Scheduler) -> Request | None:
     state that the step did not schedule failed to allocate its chunk.
     """
     for request in scheduler.kv_holding_waiting:
-        if request.status in (
-            RequestStatus.WAITING,
-            RequestStatus.PREEMPTED,
-        ) and request.num_computed_tokens > 0:
+        if (
+            request.status
+            in (
+                RequestStatus.WAITING,
+                RequestStatus.PREEMPTED,
+            )
+            and request.num_computed_tokens > 0
+        ):
             return request
         return None
     return None
@@ -291,9 +295,9 @@ def install() -> None:
 
     def _request_remaining_blocks(self, request: Request) -> int:
         full_num_tokens = min(request.num_tokens, self.max_model_len)
-        return original_remaining(
-            self, request
-        ) + _recycling_reservation_correction(self, request, full_num_tokens)
+        return original_remaining(self, request) + _recycling_reservation_correction(
+            self, request, full_num_tokens
+        )
 
     def schedule(self, *args, **kwargs):
         _release_for_blocked_head(self)

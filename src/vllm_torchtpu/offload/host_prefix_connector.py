@@ -38,7 +38,8 @@ Enable it on the prefill instance of a P/D deployment as the second child of
 `TPUMultiConnector`:
 
     {"kv_connector": "TPUMultiConnector",
-     "kv_connector_module_path": "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector",
+     "kv_connector_module_path":
+        "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector",
      "kv_role": "kv_producer",
      "kv_connector_extra_config": {"connectors": [
         {"kv_connector": "TPURaidenConnector", ...},
@@ -112,6 +113,8 @@ def _checksum_on() -> bool:
     if _CHECKSUM_FILE:
         return os.path.exists(_CHECKSUM_FILE)
     return _CHECKSUM
+
+
 # Seconds between `HOSTKV stats` log lines of one worker.
 _STATS_EVERY_S = float(os.environ.get("VLLM_TPU_HOST_KV_STATS_S", "60"))
 
@@ -334,7 +337,11 @@ def coalesce_runs(
     starts_dst: list[int] = []
     sizes: list[int] = []
     for s, d in zip(src, dst):
-        if sizes and s == starts_src[-1] + sizes[-1] and d == starts_dst[-1] + sizes[-1]:
+        if (
+            sizes
+            and s == starts_src[-1] + sizes[-1]
+            and d == starts_dst[-1] + sizes[-1]
+        ):
             sizes[-1] += 1
         else:
             starts_src.append(s)
@@ -674,7 +681,9 @@ class _Stats:
         self.max_dma_s = {True: 0.0, False: 0.0}
         self.max_total_s = {True: 0.0, False: 0.0}
 
-    def add(self, is_store: bool, blocks: int, nbytes: int, dma_s: float, total_s: float):
+    def add(
+        self, is_store: bool, blocks: int, nbytes: int, dma_s: float, total_s: float
+    ):
         self.n[is_store] += 1
         self.blocks[is_store] += blocks
         self.bytes[is_store] += nbytes
@@ -692,11 +701,13 @@ class _Stats:
                 parts.append(
                     f"{name}: events={self.n[is_store]} blocks={self.blocks[is_store]} "
                     f"GB={self.bytes[is_store] / 1e9:.2f} "
-                    f"GBps={self.bytes[is_store] / max(self.dma_s[is_store], 1e-9) / 1e9:.2f} "
+                    f"GBps={self.bytes[is_store] / max(self.dma_s[is_store], 1e-9) / 1e9:.2f} "  # noqa: E501
                     f"max_dma_ms={self.max_dma_s[is_store] * 1e3:.1f} "
                     f"max_total_ms={self.max_total_s[is_store] * 1e3:.1f}"
                 )
-        logger.info("HOSTKV stats over %.0f s | %s", now - self._last, " | ".join(parts))
+        logger.info(
+            "HOSTKV stats over %.0f s | %s", now - self._last, " | ".join(parts)
+        )
         self._last = now
         self._reset()
 
@@ -720,7 +731,9 @@ class TPUHostPrefixConnector(SimpleCPUOffloadConnector):
             vllm_config, role, kv_cache_config
         )
         extra = self._kv_transfer_config.kv_connector_extra_config or {}
-        cpu_capacity_bytes = int(extra.get("cpu_bytes_to_use", DEFAULT_CPU_CAPACITY_BYTES))
+        cpu_capacity_bytes = int(
+            extra.get("cpu_bytes_to_use", DEFAULT_CPU_CAPACITY_BYTES)
+        )
         world_size = vllm_config.parallel_config.world_size
         cpu_capacity_per_rank = int(
             extra.get("cpu_bytes_to_use_per_rank", cpu_capacity_bytes // world_size)
