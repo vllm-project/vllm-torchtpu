@@ -59,7 +59,7 @@ def main_kernel_v2(
     end_vmem_ref: jax.Ref,
     idx_vmem_ref: jax.Ref,
     sem_ref: jax.Ref,
-    *,
+    *ring_refs: jax.Ref,
     core_axis_name: str,
     subcore_axis_name: str,
     col_size: int,
@@ -131,12 +131,13 @@ def main_kernel_v2(
         _gather_packed_rows(
             in_hbm_ref,
             out_hbm_i32,
-            subchunk_idxs,
+            idx_vmem_ref,
+            skew,
             first,
             count,
+            *ring_refs,
             num_simd_lanes=num_simd_lanes,
             col_size=col_size,
-            unpack_col_chunk=unpack_col_chunk,
         )
         return
 
@@ -196,57 +197,126 @@ def main_kernel_v2(
     )(in_hbm_i32, out_hbm_i32)
 
 
+# Ring slots of the packed-rows gather: two gathers in flight beside one
+# slot's writes.
+_PACKED_RING_SLOTS = 3
+
+
+def _packed_ring_col_size(half_width: int, lanes: int, budget_bytes: float) -> int:
+    """The widest 128-multiple divisor of the packed width whose ring fits."""
+    bytes_per_col = _PACKED_RING_SLOTS * lanes * 4
+    for col in range(half_width, 127, -128):
+        if half_width % col == 0 and col * bytes_per_col <= budget_bytes:
+            return col
+    raise ValueError(f"No packed gather column block fits {budget_bytes} bytes")
+
+
 def _gather_packed_rows(
     in_hbm_ref,
     out_hbm_i32,
-    subchunk_idxs,
+    idx_vmem_ref,
+    skew,
     first,
     count,
+    ring_ref,
+    ring_sem_ref,
     *,
     num_simd_lanes,
     col_size,
-    unpack_col_chunk,
 ):
-    """The subchunks of ``pack_row_halves`` rows: a gathered word holds a
-    row's bf16 columns ``c`` and ``c + h/2``; two rows' words make the bf16
-    row pair of output columns ``c`` (low halves) and ``c + h/2`` (high)."""
-    num_cols = in_hbm_ref.shape[-1] // col_size
+    """The subchunks of ``pack_row_halves`` rows, through a ring of slots.
 
-    def col_loop(col_base, gather_ref, lo_ref, hi_ref):
-        col_slice = pl.ds(col_base, unpack_col_chunk)
-        for i in range(num_simd_lanes // 2):
-            a = gather_ref[pl.ds(2 * i, 1), col_slice]
-            b = gather_ref[pl.ds(2 * i + 1, 1), col_slice]
-            lo_ref[pl.ds(i, 1), col_slice] = jnp.bitwise_or(
-                jnp.bitwise_and(a, 0xFFFF), jnp.left_shift(b, 16)
-            )
-            hi_ref[pl.ds(i, 1), col_slice] = jnp.bitwise_or(
-                jnp.bitwise_and(jnp.right_shift(a, 16), 0xFFFF),
-                jnp.bitwise_and(b, -0x10000),
-            )
+    A unit gathers 16 rows x ``col_size`` packed words into a slot. A gathered
+    word holds a row's bf16 columns ``c`` and ``c + h/2``; each 128-column
+    chunk is turned in place into the bf16 row pairs of output columns ``c``
+    (slot rows 0-7, low halves) and ``c + h/2`` (rows 8-15, high halves), which
+    two DMAs write straight from the slot. A slot is refilled once its writes
+    land, so the gathers of the next units stay in flight while a unit is
+    transformed and written: the kernel streams at the SparseCore DMA rate.
+    """
+    slots = ring_ref.shape[0]
+    half_rows = num_simd_lanes // 2
+    half_width = in_hbm_ref.shape[-1]
+    num_cols = half_width // col_size
+    units = count * num_cols
+    in_sems, out_sems = ring_sem_ref.at[:slots], ring_sem_ref.at[slots:]
 
-    def body(gather_ref, lo_ref, hi_ref):
-        plsc.parallel_loop(0, col_size, step=unpack_col_chunk)(
-            functools.partial(
-                col_loop, gather_ref=gather_ref, lo_ref=lo_ref, hi_ref=hi_ref
-            )
+    def gather(u, slot):
+        r, c = u // num_cols, u % num_cols
+        idx = idx_vmem_ref.at[pl.ds(skew + r * num_simd_lanes, num_simd_lanes)]
+        cols = pl.ds(pl.multiple_of(c * col_size, 128), col_size)
+        return pltpu.make_async_copy(
+            in_hbm_ref.at[idx, cols], ring_ref.at[slot], in_sems.at[slot]
         )
 
-    def out_spec(half):
-        return pl.BlockSpec(
-            (num_simd_lanes // 2, col_size),
-            lambda r, col_id: (first + r, col_id + half * num_cols),
-        )
+    def writes(u, slot):
+        r, c = u // num_cols, u % num_cols
+        rows = pl.ds(pl.multiple_of((first + r) * half_rows, half_rows), half_rows)
+        return [
+            pltpu.make_async_copy(
+                ring_ref.at[slot, pl.ds(h * half_rows, half_rows)],
+                out_hbm_i32.at[
+                    rows,
+                    pl.ds(pl.multiple_of(c * col_size + h * half_width, 128), col_size),
+                ],
+                out_sems.at[slot],
+            )
+            for h in range(2)
+        ]
 
-    pltpu.emit_pipeline(
-        body,
-        grid=(count, num_cols),
-        in_specs=pl.BlockSpec(
-            (pl.Indirect(num_simd_lanes), col_size),
-            lambda r, col_id: (subchunk_idxs(r), col_id),
-        ),
-        out_specs=[out_spec(0), out_spec(1)],
-    )(in_hbm_ref, out_hbm_i32, out_hbm_i32)
+    def transform(slot):
+        buf = ring_ref.at[slot]
+
+        def col_loop(col_base):
+            cols = pl.ds(col_base, 128)
+            # Every row of the chunk is read before any is overwritten.
+            rows = [buf[pl.ds(k, 1), cols] for k in range(num_simd_lanes)]
+            for i in range(half_rows):
+                a, b = rows[2 * i], rows[2 * i + 1]
+                buf[pl.ds(i, 1), cols] = jnp.bitwise_or(
+                    jnp.bitwise_and(a, 0xFFFF), jnp.left_shift(b, 16)
+                )
+                buf[pl.ds(half_rows + i, 1), cols] = jnp.bitwise_or(
+                    lax.shift_right_logical(a, 16), jnp.bitwise_and(b, -0x10000)
+                )
+
+        plsc.parallel_loop(0, col_size, step=128)(col_loop)
+
+    for slot in range(slots - 1):
+
+        @pl.when(slot < units)
+        def _():
+            gather(slot, slot).start()
+
+    # Unrolled by the ring size so every slot index is static.
+    @pl.loop(0, pl.cdiv(units, slots))
+    def _(step):
+        for slot in range(slots):
+            u = step * slots + slot
+            prev = (slot - 1) % slots
+
+            @pl.when(u < units)
+            def _():
+                gather(u, slot).wait()
+                transform(slot)
+                for w in writes(u, slot):
+                    w.start()
+
+                @pl.when(u >= 1)
+                def _():
+                    for w in writes(u - 1, prev):
+                        w.wait()
+
+                @pl.when(u + slots - 1 < units)
+                def _():
+                    gather(u + slots - 1, prev).start()
+
+    for slot in range(slots):
+
+        @pl.when((units > 0) & ((units - 1) % slots == slot))
+        def _():
+            for w in writes(units - 1, slot):
+                w.wait()
 
 
 def pack_row_halves(x: jax.Array) -> jax.Array:
@@ -311,9 +381,7 @@ def ragged_gather_v2(
     if rows_packed:
         if x.shape[1] % 128:
             raise ValueError(f"Packed rows need h/2 % 128 == 0, got {list(x.shape)}")
-        # 16 gathered words and 2 x 8 output words per column, as packing 1.
         hidden_size = 2 * x.shape[1]
-        col_size = calculate_col_size(x.shape[1], 1)
         aligned_hidden_size = hidden_size
     else:
         hidden_size = x.shape[1]
@@ -328,6 +396,19 @@ def ragged_gather_v2(
     num_loaded = pl.cdiv(indices.size // num_simd_lanes, num_cores) * num_simd_lanes
     if 4 * num_loaded > 0.2 * sc_info.vmem_capacity_bytes:
         raise ValueError(f"{out_size} indices exceed the SparseCore index scratch")
+    ring_scratch = []
+    if rows_packed:
+        # The ring is the packed path's only buffer: it takes what the index
+        # scratch leaves of 90% of VMEM (whole rows at h/2 = 2304).
+        col_size = _packed_ring_col_size(
+            x.shape[1],
+            num_simd_lanes,
+            0.9 * sc_info.vmem_capacity_bytes - 4 * num_loaded,
+        )
+        ring_scratch = [
+            pltpu.VMEM((_PACKED_RING_SLOTS, num_simd_lanes, col_size), jnp.int32),
+            pltpu.SemaphoreType.DMA((2 * _PACKED_RING_SLOTS,)),
+        ]
 
     vector_mesh = plsc.VectorSubcoreMesh(
         num_cores=sc_info.num_cores,
@@ -356,6 +437,7 @@ def ragged_gather_v2(
             pltpu.VMEM((16,), jnp.int32),
             pltpu.VMEM((num_loaded,), jnp.int32),
             pltpu.SemaphoreType.DMA((1,)),
+            *ring_scratch,
         ],
         mesh=vector_mesh,
         name="sc_ragged_gather_v2",

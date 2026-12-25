@@ -68,29 +68,38 @@ class GatherTest(jtu.JaxTestCase):
         self.assertArraysEqual(actual, desired)
 
     @parameterized.product(
-        in_out_size=[(512, 400), (8192, 65536)],
-        hidden_size=[512, 4608],
+        in_out_size_hidden=[
+            (512, 400, 512),
+            (512, 400, 4608),
+            (512, 1024, 16384),
+            (8192, 65536, 512),
+            (8192, 65536, 4608),
+        ],
+        start_end=[(0, -7), (5, 37), (10, 8397)],
     )
-    def test_sc_gather_packed_rows(self, in_out_size, hidden_size):
+    def test_sc_gather_packed_rows(self, in_out_size_hidden, start_end):
         """bf16 rows packed as column halves gather bit-identically to the
-        bf16 rows."""
-        in_size, out_size = in_out_size
+        bf16 rows: whole packed rows per unit (4608), several column blocks
+        (16384), runs shorter than the ring and runs not 16-row aligned."""
+        in_size, out_size, hidden_size = in_out_size_hidden
+        start, end = start_end
+        end = min(end % out_size, out_size)
+        start = min(start, end)
         key = jax.random.key(1)
         x = jax.random.normal(key, (in_size, hidden_size), jnp.float32)
         x = x.astype(jnp.bfloat16)
         indices = jax.random.randint(key, (out_size,), 0, in_size, jnp.int32)
-        start = jnp.array([0], jnp.int32)
-        end = jnp.array([out_size - 7], jnp.int32)
+        start_arr = jnp.array([start], jnp.int32)
+        end_arr = jnp.array([end], jnp.int32)
 
-        expected = ragged_gather_v2(x, indices, start, end)
         actual = ragged_gather_v2(
-            pack_row_halves(x), indices, start, end, rows_packed=True
+            pack_row_halves(x), indices, start_arr, end_arr, rows_packed=True
         )
 
         self.assertEqual(actual.dtype, jnp.bfloat16)
         np.testing.assert_array_equal(
-            np.asarray(actual[: out_size - 7]).view(np.uint16),
-            np.asarray(expected[: out_size - 7]).view(np.uint16),
+            np.asarray(actual[start:end]).view(np.uint16),
+            np.asarray(x[indices][start:end]).view(np.uint16),
         )
 
     @pytest.mark.nightly
