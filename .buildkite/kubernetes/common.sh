@@ -79,6 +79,24 @@ export CI_RUNNER="kube"
 # Nothing reads a Spanner row for this fleet.
 export SKIP_SPANNER_UPLOAD="1"
 
+# Collect any configured compile-cache directories on the agent side so run.sh's
+# IN_POD script can mkdir them without naming `vllm` in its bash -c argv (which
+# integration scripts' kill patterns match against; see test_diff_aware_record.py).
+_ci_cache_dirs=""
+for _dir in \
+  "${VLLM_CACHE_ROOT:-}" \
+  "${VLLM_XLA_CACHE_PATH:-}" \
+  "${TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT:-}" \
+  "${JAX_COMPILATION_CACHE_DIR:-}"; do
+  if [[ -n "$_dir" ]]; then
+    _ci_cache_dirs="${_ci_cache_dirs:+${_ci_cache_dirs}:}${_dir}"
+  fi
+done
+if [[ -n "$_ci_cache_dirs" ]]; then
+  export CI_CACHE_DIRS="$_ci_cache_dirs"
+fi
+unset _ci_cache_dirs _dir
+
 # Names the launcher cannot guess. A name the step has not set is skipped
 # rather than injected empty, which several of these depend on.
 FORWARD=(
@@ -98,8 +116,14 @@ FORWARD=(
   # storage.
   TMPDIR RAY_TMPDIR
   # vLLM's compile caches default to ~/.cache/vllm, on the pod's ephemeral
-  # storage. A step that compiles a large model points them at /cache/jax.
+  # storage. Steps point these (plus torch_tpu Tier-3 and JAX persistent
+  # caches) at /cache/jax on TPU pods or /tmp on CPU pods.
   VLLM_CACHE_ROOT VLLM_XLA_CACHE_PATH
+  TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT
+  JAX_COMPILATION_CACHE_DIR
+  JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS
+  JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES
+  CI_CACHE_DIRS
   SERVED_MODEL_NAME RUN_ROOT VLLM_ENGINE_READY_TIMEOUT_S
   TPU_ACCELERATOR_TYPE TPU_MULTIHOST_BACKEND TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL
   USE_MOE_SPARSE_CORE P4D2_BIND_HOST PROXY_PORT

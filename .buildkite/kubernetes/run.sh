@@ -60,6 +60,13 @@ IN_POD='
   # Diff-aware recording, off unless CI_DIFF_AWARE_RECORD=1. Sourced, so it
   # adds no process; see record_env.sh for why that matters.
   [ "${CI_DIFF_AWARE_RECORD:-}" = 1 ] && . .buildkite/scripts/diff_aware/record_env.sh
+  if [ -n "${CI_CACHE_DIRS:-}" ]; then
+    _old_ifs=$IFS; IFS=:
+    for _cache_dir in $CI_CACHE_DIRS; do
+      [ -n "$_cache_dir" ] && mkdir -p "$_cache_dir"
+    done
+    IFS=$_old_ifs
+  fi
   [ -n "${ARTIFACTS_DIR:-}" ] && mkdir -p "$ARTIFACTS_DIR"
   "$@"
   rc=$?

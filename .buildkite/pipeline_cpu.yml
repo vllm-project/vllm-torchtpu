@@ -25,6 +25,13 @@ x-cpu-env: &cpu_env
   # Without it JAX looks for a TPU.
   JAX_PLATFORMS: "cpu"
 
+x-cpu-jax-cache-env: &cpu_jax_cache_env
+  # Local in-pod JAX CPU cache reuses lowered XLA CPU programs across repeated
+  # inline jax.jit calls within a shard (zero GCS/network I/O).
+  JAX_COMPILATION_CACHE_DIR: "/tmp/jax_cpu_cc"
+  JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS: "1"
+  JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES: "0"
+
 x-cpu-unit-test-defaults: &cpu_unit_test_defaults
   depends_on: "build_docker"
   # The fleet's cpu queue: a pod with no chip on an autoscaled CPU node, through
@@ -35,7 +42,7 @@ x-cpu-unit-test-defaults: &cpu_unit_test_defaults
   commands:
     - .buildkite/kubernetes/run.sh bash -c 'bktec run || [ $$? -eq 5 ]'
   env:
-    <<: *cpu_env
+    <<: [*cpu_env, *cpu_jax_cache_env]
 
 # The `if` of the experimental model-folder PR steps; bootstrap.py sets the
 # variable. .buildkite/README.md ("Lanes, labels, and scheduling") has the rules.
@@ -73,7 +80,7 @@ steps:
         # cleanly across shards without including deselected TPU/nightly tests.
         parallelism: 12
         env:
-          <<: *cpu_env
+          <<: [*cpu_env, *cpu_jax_cache_env]
           PYTEST_ADDOPTS: "-m 'not tpu_test and not multichip and not nightly'"
         plugins:
           - *kube_plugin
@@ -114,7 +121,7 @@ steps:
         # location-prefix so nightly timings do not skew PR sharding.
         parallelism: 8
         env:
-          <<: *cpu_env
+          <<: [*cpu_env, *cpu_jax_cache_env]
           PYTEST_ADDOPTS: "-m 'not tpu_test and not multichip'"
         plugins:
           - *kube_plugin

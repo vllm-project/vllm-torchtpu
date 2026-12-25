@@ -4381,6 +4381,81 @@ class TestBootstrapUnits(unittest.TestCase):
                         len(set(prefixes)),
                         (lane, gen.name, prefixes),
                     )
+                if lane == "tests":
+                    cache_prefix = f"/cache/jax/ci-unit-tests/{gen.name}/"
+                    for step in uploaded[f"{lane}:{gen.name}"]:
+                        if "key" not in step:
+                            continue
+                        step_env = step.get("env") or {}
+                        for var in (
+                            "VLLM_XLA_CACHE_PATH",
+                            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
+                            "JAX_COMPILATION_CACHE_DIR",
+                        ):
+                            val = step_env.get(var, "")
+                            self.assertTrue(
+                                val.startswith(cache_prefix),
+                                (lane, gen.name, step.get("key"), var, val),
+                            )
+                        if not step.get("key", "").endswith(
+                            "unit_tests_spec_decode_multichip_nightly"
+                        ):
+                            self.assertNotIn(
+                                "VLLM_CACHE_ROOT",
+                                step_env,
+                                (lane, gen.name, step.get("key")),
+                            )
+                        self.assertEqual(
+                            step_env.get("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"),
+                            "1",
+                            (lane, gen.name, step.get("key")),
+                        )
+                        self.assertEqual(
+                            step_env.get("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES"),
+                            "0",
+                            (lane, gen.name, step.get("key")),
+                        )
+
+        for step in uploaded["cpu"]:
+            if step.get("key", "").startswith("unit_tests_"):
+                step_env = step.get("env") or {}
+                self.assertEqual(
+                    step_env.get("JAX_COMPILATION_CACHE_DIR"),
+                    "/tmp/jax_cpu_cc",
+                    step.get("key"),
+                )
+                self.assertEqual(
+                    step_env.get("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS"),
+                    "1",
+                    step.get("key"),
+                )
+                self.assertEqual(
+                    step_env.get("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES"),
+                    "0",
+                    step.get("key"),
+                )
+
+        common_sh = (
+            self.bp._REPO_ROOT / ".buildkite" / "kubernetes" / "common.sh"
+        ).read_text(encoding="utf-8")
+        m_forward = re.search(r"^FORWARD=\((.*?)^\)", common_sh, re.M | re.S)
+        self.assertIsNotNone(m_forward, "FORWARD array not found in common.sh")
+        assert m_forward is not None
+        forwarded = {
+            tok
+            for line in m_forward.group(1).splitlines()
+            for tok in line.partition("#")[0].split()
+        }
+        for var in (
+            "VLLM_CACHE_ROOT",
+            "VLLM_XLA_CACHE_PATH",
+            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
+            "JAX_COMPILATION_CACHE_DIR",
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS",
+            "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES",
+            "CI_CACHE_DIRS",
+        ):
+            self.assertIn(var, forwarded)
 
         def _pytest_marker_expr(args: str) -> str | None:
             tokens = shlex.split(args)
