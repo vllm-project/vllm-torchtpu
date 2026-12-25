@@ -62,9 +62,9 @@ def _decode_batch(num_tokens, n, n_groups, *, with_bias, seed):
     )
 
 
-def _run(args, n_groups, token_buckets=()):
+def _jit(n_groups, token_buckets=(), decode_only_bucket=None):
     hp = N_HEADS * HEAD_DIM
-    fn = jax.jit(
+    return jax.jit(
         lambda *a: mamba_mixer2.run_jax_mamba_mixer_local(
             *a,
             tped_intermediate_size=hp,
@@ -78,10 +78,35 @@ def _run(args, n_groups, token_buckets=()):
             chunk_size=64,
             rms_norm_eps=1e-5,
             token_buckets=token_buckets,
+            decode_only_bucket=decode_only_bucket,
             interpret=True,
         )
     )
+
+
+def _run(args, n_groups, token_buckets=(), decode_only_bucket=None):
+    fn = _jit(n_groups, token_buckets, decode_only_bucket)
     return [np.asarray(out, np.float32) for out in fn(*args)]
+
+
+def _num_conds(jaxpr) -> int:
+    """`cond`s in a jaxpr and its sub-jaxprs, not counting kernel bodies."""
+    count = 0
+    for eqn in jaxpr.eqns:
+        count += eqn.primitive.name == "cond"
+        if eqn.primitive.name == "pallas_call":
+            continue
+        for param in eqn.params.values():
+            for sub in param if isinstance(param, tuple) else (param,):
+                sub = getattr(sub, "jaxpr", sub)
+                if hasattr(sub, "eqns"):
+                    count += _num_conds(sub)
+    return count
+
+
+def _has_conditional(args, n_groups, decode_only_bucket):
+    fn = _jit(n_groups, decode_only_bucket=decode_only_bucket)
+    return _num_conds(jax.make_jaxpr(fn)(*args).jaxpr) > 0
 
 
 @pytest.mark.parametrize("state_resident", [False, True])
@@ -110,6 +135,58 @@ def test_pure_decode_kernel_matches_xla_path(
     # f32 reassociation.
     np.testing.assert_allclose(y, ref_y, rtol=1e-2, atol=1e-2)
     assert not np.any(y[n:])
+
+
+@pytest.mark.parametrize("use_kernel", [True, False])
+@pytest.mark.parametrize(("num_tokens", "n"), [(32, 21), (16, 5)])
+def test_decode_only_program_matches_the_conditional_one(
+    monkeypatch, num_tokens, n, use_kernel
+):
+    # The runner keeps programs of at most decode_only_bucket tokens for
+    # pure-decode steps; they run the decode path with no lax.cond.
+    n_groups = 1
+    args = _decode_batch(num_tokens, n, n_groups, with_bias=True, seed=n)
+    if use_kernel:
+        # Decode-only programs run the ring kernel (their caches stay in HBM);
+        # the reference runs it too, so the two match bit for bit. (On TPU the
+        # resident kernel matches the ring kernel bit for bit as well.)
+        monkeypatch.setattr(mamba_mixer2, "_decode_state_resident", lambda **_: False)
+    else:
+        monkeypatch.setattr(mamba_mixer2, "_use_decode_kernel", lambda **_: False)
+    ref = _run(args, n_groups)
+    out = _run(args, n_groups, decode_only_bucket=32)
+
+    for got, want in zip(out, ref, strict=True):
+        if use_kernel:  # the same kernel call on the same operands
+            np.testing.assert_array_equal(got, want)
+        else:  # XLA:CPU may contract the state update's f32 multiply-adds
+            np.testing.assert_allclose(got, want, rtol=1e-6, atol=1e-6)
+    assert _has_conditional(args, n_groups, decode_only_bucket=None)
+    assert not _has_conditional(args, n_groups, decode_only_bucket=32)
+    # A program past the decode-only bucket keeps the conditional.
+    assert _has_conditional(args, n_groups, decode_only_bucket=num_tokens // 2)
+
+
+@pytest.mark.parametrize(
+    ("decode_only_bucket", "resident"), [(None, True), (32, False)]
+)
+def test_decode_only_programs_run_the_ring_kernel(
+    monkeypatch, decode_only_bucket, resident
+):
+    seen = []
+    real = mamba_mixer2.mamba2_decode_step
+
+    def spy(*args, state_resident, **kwargs):
+        seen.append(state_resident)
+        return real(*args, state_resident=state_resident, **kwargs)
+
+    monkeypatch.setattr(mamba_mixer2, "mamba2_decode_step", spy)
+    _run(
+        _decode_batch(32, 21, 1, with_bias=True, seed=21),
+        1,
+        decode_only_bucket=decode_only_bucket,
+    )
+    assert seen == [resident]
 
 
 @pytest.mark.parametrize(

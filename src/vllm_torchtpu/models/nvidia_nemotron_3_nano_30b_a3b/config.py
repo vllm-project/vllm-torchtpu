@@ -44,7 +44,9 @@ _TPU_COMPILE_DEFAULTS = {
 
 
 def apply_defaults(vllm_config: VllmConfig) -> None:
-    # runner.utils imports torch_tpu and vLLM's scheduler: kept off plugin load.
+    # The runner package imports torch_tpu and vLLM's scheduler: kept off
+    # plugin load.
+    from vllm_torchtpu.runner import decode_only_buckets
     from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
 
     additional = cast("dict[str, Any]", vllm_config.additional_config)
@@ -60,6 +62,9 @@ def apply_defaults(vllm_config: VllmConfig) -> None:
     # candidates cross TP, instead of every rank gathering and sampling the
     # full [rows, vocab] logits (runner/distributed_sampling.py).
     additional.setdefault(VOCAB_PARALLEL_SAMPLING_KEY, "all")
+    # Decode-sized programs run without the prefill branch of the 23 Mamba
+    # mixers' per-layer lax.cond; a mixed step that small pays the next bucket.
+    additional.setdefault(decode_only_buckets.KEY, True)
 
 
 class TPUNemotronHForCausalLMConfig(VerifyAndUpdateConfig):

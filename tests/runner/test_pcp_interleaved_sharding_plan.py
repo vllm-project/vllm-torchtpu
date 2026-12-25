@@ -604,6 +604,7 @@ def test_init_token_buckets_and_host_buffers_narrows_paddings_and_presizes_buffe
     r.supports_mm_inputs = True
     r.scheduler_config.max_num_batched_tokens = 2049
     r.vllm_config.compilation_config.compile_sizes = list(compile_sizes)
+    r.vllm_config.additional_config = {}
     r._backbone_token_paddings = TPUModelRunner._backbone_token_paddings.__get__(r)
     _attach_interleaved_manager(
         r, pcp_size=4, pcp_rank=0, interleave_size=128, max_num_batched_tokens=2049

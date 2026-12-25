@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.config import apply_defaults
+from vllm_torchtpu.runner import decode_only_buckets
 from vllm_torchtpu.worker import cpu_pinning
 
 
@@ -29,6 +30,7 @@ def test_defaults_turn_on_pinning_and_dispatch_shortcuts():
         "lean_aot_forward": True,
         "direct_split_call": True,
     }
+    assert vllm_config.additional_config[decode_only_buckets.KEY] is True
 
 
 def test_user_values_win():
@@ -36,9 +38,11 @@ def test_user_values_win():
         additional_config={
             cpu_pinning.KEY: False,
             compile_options.SECTION: {"fast_compiled_call": False},
+            decode_only_buckets.KEY: False,
         }
     )
     apply_defaults(vllm_config)
+    assert vllm_config.additional_config[decode_only_buckets.KEY] is False
     assert not cpu_pinning.enabled(vllm_config)
     assert (
         vllm_config.additional_config[compile_options.SECTION]["fast_compiled_call"]

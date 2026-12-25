@@ -296,12 +296,21 @@ def _first_ge(paddings: list[int] | tuple[int, ...], value: int) -> int:
     return int(paddings[index])
 
 
-def _all_padded_num_tokens(runner: Any, total_num_scheduled_tokens: int) -> int:
-    """The token bucket of a chunk every device holds whole, raised to the
-    data-parallel step's bucket."""
-    padded_num_tokens = _first_ge(
-        runner.num_tokens_paddings, int(total_num_scheduled_tokens)
-    )
+def _all_padded_num_tokens(
+    runner: Any, total_num_scheduled_tokens: int, num_scheduled_tokens_per_req: Any
+) -> int:
+    """The token bucket of a chunk every device holds whole, raised past the
+    runner's decode-only bucket when a request has more than one token
+    (`vllm_torchtpu.runner.decode_only_buckets`), then to the data-parallel
+    step's bucket."""
+    min_num_tokens = int(total_num_scheduled_tokens)
+    decode_only_bucket = runner._decode_only_token_bucket
+    if (
+        decode_only_bucket is not None
+        and int(num_scheduled_tokens_per_req.max(initial=0)) > 1
+    ):
+        min_num_tokens = max(min_num_tokens, decode_only_bucket + 1)
+    padded_num_tokens = _first_ge(runner.num_tokens_paddings, min_num_tokens)
     dp_target_bucket = runner._dp_target_bucket
     if dp_target_bucket is not None and dp_target_bucket > padded_num_tokens:
         padded_num_tokens = int(dp_target_bucket)
@@ -344,13 +353,12 @@ class AllSequenceLayoutPlanner:
             scheduler_output,
             start_index,
             num_reqs,
-            num_scheduled_tokens_per_req,
             use_max_model_len,
             target_num_reqs,
             padded_num_reqs,
         )
         padded_num_tokens = _all_padded_num_tokens(
-            runner, int(total_num_scheduled_tokens)
+            runner, int(total_num_scheduled_tokens), num_scheduled_tokens_per_req
         )
 
         return SequenceLayoutPlan(
@@ -373,7 +381,11 @@ class AllSequenceLayoutPlanner:
         """The ``local_padded_num_tokens`` of the plan ``prepare_real``
         builds for this chunk, computed without staging anything."""
         del scheduler_output, start_index
-        return _all_padded_num_tokens(runner, int(num_scheduled_tokens_per_req.sum()))
+        return _all_padded_num_tokens(
+            runner,
+            int(num_scheduled_tokens_per_req.sum()),
+            num_scheduled_tokens_per_req,
+        )
 
     def prepare_dummy(
         self,

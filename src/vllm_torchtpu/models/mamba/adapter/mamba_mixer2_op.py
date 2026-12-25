@@ -28,6 +28,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.mamba.adapter.mamba_op_utils import (
+    compiled_decode_only_bucket,
     compiled_token_buckets,
     finish_mamba_forward,
     resolve_tpu_mamba_mesh_and_validate,
@@ -110,6 +111,7 @@ class VllmMambaMixer2(MambaMixer2):
         self._apply_py_norm = not apply_rms_norm
         has_silu_activation = self.activation in ("silu", "swish")
         token_buckets = compiled_token_buckets()
+        decode_only_bucket = compiled_decode_only_bucket()
         out_dim = (self.num_heads // self.tp_size) * self.head_dim
 
         op_key = (
@@ -126,6 +128,7 @@ class VllmMambaMixer2(MambaMixer2):
             apply_rms_norm,
             has_silu_activation,
             token_buckets,
+            decode_only_bucket,
             interpret,
         )
         wrapped_fn = functools.partial(
@@ -144,6 +147,7 @@ class VllmMambaMixer2(MambaMixer2):
             apply_rms_norm=apply_rms_norm,
             has_silu_activation=has_silu_activation,
             token_buckets=token_buckets,
+            decode_only_bucket=decode_only_bucket,
             interpret=interpret,
         )
         return get_shared_mamba_jax_op(

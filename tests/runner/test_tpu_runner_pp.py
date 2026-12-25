@@ -352,6 +352,7 @@ class TestBufferedForwardRows:
             num_reqs_most_model_len=most_reqs,
             num_tokens_paddings=[16, 32, 64, 128],
             _dp_target_bucket=None,
+            _decode_only_token_bucket=None,
             sequence_layout_planner=AllSequenceLayoutPlanner(),
             pcp_manager=None,
         )

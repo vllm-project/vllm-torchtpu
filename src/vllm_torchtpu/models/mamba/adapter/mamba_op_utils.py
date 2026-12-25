@@ -120,6 +120,18 @@ def compiled_token_buckets() -> tuple[int, ...]:
     return tuple(sorted(int(size) for size in sizes))
 
 
+def compiled_decode_only_bucket() -> int | None:
+    """The largest token bucket the runner keeps for pure-decode steps
+    (`runner.decode_only_buckets`); None outside a configured engine."""
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is None:
+        return None
+    # The runner package imports torch_tpu: kept off plugin load.
+    from vllm_torchtpu.runner.decode_only_buckets import decode_only_token_bucket
+
+    return decode_only_token_bucket(vllm_config)
+
+
 def use_fused_jax_rms_norm(norm: Any, tp_size: int) -> bool:
     """Return True when ``norm`` needs no cross-rank PyTorch collective."""
     return norm.weight is None or norm.n_groups % tp_size == 0

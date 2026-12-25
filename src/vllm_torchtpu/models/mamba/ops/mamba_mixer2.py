@@ -273,6 +273,7 @@ def run_jax_mamba_mixer_local(
     apply_rms_norm: bool = True,
     has_silu_activation: bool = True,
     token_buckets: tuple[int, ...] = (),
+    decode_only_bucket: int | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Run local per-rank Mamba-2 mixer over a ragged batch.
@@ -280,7 +281,9 @@ def run_jax_mamba_mixer_local(
     ``recurrent_state`` is ``(S, N, H * P)``, each slot's state transposed
     (``mamba2_recurrent_state_shape``). ``token_buckets`` are the token counts
     the runner pads steps to: programs too large for any pure-decode batch run
-    the prefill path alone.
+    the prefill path alone. Programs of at most ``decode_only_bucket`` tokens,
+    which the runner keeps for pure-decode batches
+    (``vllm_torchtpu.runner.decode_only_buckets``), run the decode path alone.
     """
     expected_state = mamba2_recurrent_state_shape(num_heads, head_dim, d_state)
     if recurrent_state.shape[1:] != expected_state:
@@ -314,6 +317,11 @@ def run_jax_mamba_mixer_local(
     )
 
     prefill_only = _runs_no_pure_decode(num_tokens, max_reqs, token_buckets)
+    decode_only = (
+        not prefill_only
+        and decode_only_bucket is not None
+        and num_tokens <= decode_only_bucket
+    )
 
     # Decode-bucket programs keep the XLA conv in their (never taken in
     # serving) prefill branch.
@@ -600,7 +608,11 @@ def run_jax_mamba_mixer_local(
             dt_offset=tped_intermediate_size + tped_conv_size,
             n_groups=n_groups,
             silu=has_silu_activation,
-            state_resident=_decode_state_resident(
+            # Without the lax.cond XLA keeps the caches in HBM, so the resident
+            # kernel would stage both whole caches through VMEM on every call;
+            # the ring kernel copies only the live rows' slots.
+            state_resident=not decode_only
+            and _decode_state_resident(
                 projected_states=j_projected_states,
                 num_rows=rows,
                 max_reqs=max_reqs,
@@ -618,19 +630,24 @@ def run_jax_mamba_mixer_local(
         # Back to slot-major: the inverse of `_tap_major`, also a bitcast.
         return jnp.swapaxes(decode_conv_state, 0, 1), decode_recurrent_state, y
 
-    if prefill_only:
-        # Without the lax.cond, the batch-only metadata of the conv and the SSD
-        # scan is shared by every layer of the step instead of rebuilt inside
-        # each layer's branch.
-        new_conv_state, updated_recurrent_state, Y_final = _xla_step(_prefill_ssm)
-    elif _use_decode_kernel(
+    use_decode_kernel = _use_decode_kernel(
         projected_states=j_projected_states,
         num_rows=k_cap,
         conv_state=conv_state,
         recurrent_state=recurrent_state,
         n_groups=n_groups,
         interpret=interpret,
-    ):
+    )
+    # Without the lax.cond, the batch-only metadata is shared by every layer
+    # of the step instead of rebuilt inside each layer's branch, and XLA may
+    # overlap copies with it.
+    if prefill_only:
+        new_conv_state, updated_recurrent_state, Y_final = _xla_step(_prefill_ssm)
+    elif decode_only and use_decode_kernel:
+        new_conv_state, updated_recurrent_state, Y_final = _kernel_decode_step()
+    elif decode_only:
+        new_conv_state, updated_recurrent_state, Y_final = _xla_step(_decode_ssm)
+    elif use_decode_kernel:
         new_conv_state, updated_recurrent_state, Y_final = jax.lax.cond(
             meta.is_pure_decode,
             _kernel_decode_step,
@@ -686,6 +703,7 @@ def run_jax_mamba_mixer(
     apply_rms_norm: bool = True,
     has_silu_activation: bool = True,
     token_buckets: tuple[int, ...] = (),
+    decode_only_bucket: int | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Run Mamba-2 mixer over the worker's single-device TPU mesh."""
@@ -704,6 +722,7 @@ def run_jax_mamba_mixer(
         apply_rms_norm=apply_rms_norm,
         has_silu_activation=has_silu_activation,
         token_buckets=token_buckets,
+        decode_only_bucket=decode_only_bucket,
         interpret=interpret,
     )
     return run_replicated_shard_map(

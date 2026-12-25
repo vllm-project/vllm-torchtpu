@@ -189,6 +189,7 @@ def _make_runner(
         TPUModelRunner._take_prefetched_upload, runner
     )
     runner._dp_target_bucket = None
+    runner._decode_only_token_bucket = None
     runner._has_mamba_state = False
     # One pipeline stage: the runner embeds its own inputs.
     runner._pp_is_first = True

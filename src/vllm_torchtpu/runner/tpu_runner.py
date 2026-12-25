@@ -188,6 +188,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabl
 from vllm_torchtpu.runner import (
     bounded_replay,
     chunk_processors,
+    decode_only_buckets,
     distributed_sampling,
     greedy_top_tokens,
     prompt_logprobs,
@@ -1402,6 +1403,16 @@ class TPUModelRunner(GPUModelRunner):
             self.max_num_tokens = self.num_tokens_paddings[-1]
         if len(backbone_paddings) < len(compile_sizes):
             vllm_config.compilation_config.compile_sizes = list(backbone_paddings)
+        # Steps that are not pure decode are padded past it
+        # (`sequence_layout._all_padded_num_tokens`).
+        self._decode_only_token_bucket = decode_only_buckets.decode_only_token_bucket(
+            vllm_config
+        )
+        if self._decode_only_token_bucket is not None and self.pcp_manager is not None:
+            raise ValueError(
+                f"additional_config[{decode_only_buckets.KEY!r}] needs the "
+                "default sequence layout, not USE_TPU_PCP_MANAGER."
+            )
 
         # CPU staging tensors (TPU prepares inputs on CPU then transfers).
         # Under PcpManager, pre-size token staging buffers once for the full
@@ -4832,10 +4843,8 @@ class TPUModelRunner(GPUModelRunner):
                     scheduler_output=scheduler_output,
                 )
             else:
-                padded_total_tokens = _get_padded_token_len(
-                    self.num_tokens_paddings,
-                    scheduler_output.total_num_scheduled_tokens,
-                )
+                # As _prepare_inputs pads them (decode-only buckets included).
+                padded_total_tokens = sum(self._pp_forward_rows(scheduler_output))
             batch_composition_stats = runner_utils.get_batch_composition_stats(
                 batch_id=self.batch_counter,
                 input_batch=self.input_batch,

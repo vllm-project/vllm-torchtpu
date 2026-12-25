@@ -322,6 +322,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/collectives.py",
     "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
     "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
+    # `decode_only_token_bucket` decides whether the Mamba-2 op traces its
+    # decode-sized programs with or without the prefill branch.
+    "vllm_torchtpu/runner/decode_only_buckets.py",
     # `prefill_checkpoint_enabled` decides whether the GDN op traces with
     # prefill checkpoint operands or with constant None inputs.
     "vllm_torchtpu/gdn_pool_layout.py",

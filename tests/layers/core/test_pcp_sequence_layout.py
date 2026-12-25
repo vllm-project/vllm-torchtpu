@@ -643,6 +643,7 @@ def _planner_runner_stub(*, scheduled, computed, prompt, token_paddings):
         num_tokens_paddings=list(token_paddings),
         max_num_tokens=max_tokens,
         _dp_target_bucket=None,
+        _decode_only_token_bucket=None,
     )
     runner.positions_np = runner.positions_cpu.numpy()
     req_ids = [f"req{i}" for i in range(len(scheduled))]

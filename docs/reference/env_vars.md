@@ -87,6 +87,10 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 
 `--additional-config '{"tpu_cpu_pinning": true}'` (default `false`) pins each worker's threads to the CPUs of its chip's NUMA node after warmup. A model directory can turn it on by default for its architectures (see [Model directories](../developers_guide/model_directories.md#optional-behaviour)); `false` then turns it off. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. See [Parallelism](../user_guide/parallelism.md#6-worker-cpu-pinning-after-warmup).
 
+### Decode-only token buckets
+
+`--additional-config '{"tpu_decode_only_buckets": true}'` (default `false`; the NemotronH config hook, `models/nvidia_nemotron_3_nano_30b_a3b/config.py`, defaults it to `true`) keeps the token buckets up to the decode bucket (the smallest bucket that holds one token per request) for pure-decode steps: a step that schedules more than one token for some request runs the next larger bucket instead. Models may then compile those programs without their prefill path; the Mamba-2 mixer drops its per-layer `lax.cond` there (`runner/decode_only_buckets.py`). It takes effect only on a single data-parallel, pipeline and prefill-context-parallel rank without speculative decoding, and only when a bucket above the decode bucket exists. It changes compiled graphs, so it is part of the compile cache key. A non-bool value fails at startup.
+
 ## 3. Mixture-of-Experts (MoE) & Quantization
 
 | Variable | Default | Description |

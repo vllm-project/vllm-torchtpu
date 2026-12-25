@@ -15,7 +15,12 @@ then turns on the host-side `tpu_compile` dispatch options
 (`fast_compiled_call`, `lean_aot_forward`, `direct_split_call`; see
 `docs/user_guide/compilation_cache.md`), `tpu_cpu_pinning` (each worker
 pinned to its chip's NUMA node after warmup) and vocabulary-parallel sampling
-(`tpu_vocab_parallel_sampling: "all"`, `runner/distributed_sampling.py`) with
+(`tpu_vocab_parallel_sampling: "all"`, `runner/distributed_sampling.py`) and
+decode-only token buckets (`tpu_decode_only_buckets`,
+`runner/decode_only_buckets.py`: the 16- and 32-token programs run pure-decode
+steps only, so the Mamba-2 mixers call their decode kernel without a
+`lax.cond`, copying only the live rows' cache slots; a mixed step that small
+runs the 64-token program) with
 `setdefault`, so a value passed in `--additional-config` still wins.
 
 ## How it runs

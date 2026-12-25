@@ -68,6 +68,7 @@ def _runner(max_logprobs=3, **overrides):
         _prompt_logprobs_unsupported=None,
         _dp_lockstep_enabled=lambda: False,
         _dp_target_bucket=None,
+        _decode_only_token_bucket=None,
         _dp_step_num_chunks=0,
         _dp_step_prompt_logprob_rows=0,
         _hidden_states_dtype=torch.float32,
