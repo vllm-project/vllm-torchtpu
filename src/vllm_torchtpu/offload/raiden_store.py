@@ -968,6 +968,29 @@ class RaidenOffloadingManager(OffloadingManager):
             batch *= 2
         return resident_keys
 
+    def is_key_resident(self, key: OffloadKey) -> bool:
+        """Return True if every sub-hash of `key` is loadable under `lookup`'s
+        status rules, probed without pinning or mutating `_remote_slices`."""
+        sub_hashes = self._sub_hashes(key)
+        if not sub_hashes:
+            return False
+        allow_remote = self._enable_global
+        matches = self._probe(sub_hashes, enable_global=allow_remote)
+        if len(matches) < len(sub_hashes):
+            return False
+        loadable = (
+            self._block_status.HOST,
+            self._block_status.HOST_AND_HBM,
+            self._block_status.SHARED_STORAGE,
+        )
+        resident = {
+            sub_hash
+            for sub_hash, block in matches
+            if block.status in loadable
+            or (block.status == self._block_status.REMOTE and allow_remote)
+        }
+        return all(sub_hash in resident for sub_hash in sub_hashes)
+
     def touch(self, keys, req_context: ReqContext) -> None:
         # A lookup pins what it finds and releasing drops the entry back at
         # the Most Recently Used position, so probe-then-release is the touch:
@@ -3097,6 +3120,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 )
             bytes_per_block_all_ranks -= draft_bytes
         assert bytes_per_block_all_ranks > 0
+        self.bytes_per_block_all_ranks = bytes_per_block_all_ranks
         self.offload_logical_blocks_capacity = int(
             int(cpu_bytes_to_use) // bytes_per_block_all_ranks
         )
@@ -3121,6 +3145,11 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # makes per-replica -- set it explicitly whenever another party must
         # resolve this pool's spec.
         self.kv_pool_group = str(self.extra_config.get("kv_pool_group", ""))
+        self.prefix_lookup_log = _parse_storage_flag(
+            self.extra_config.get("prefix_lookup_log"),
+            default=False,
+            what="prefix_lookup_log",
+        )
 
         # Generate the compatibility namespace hash to isolate global registry
         # entries across incompatible engine configurations.
