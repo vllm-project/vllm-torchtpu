@@ -88,6 +88,15 @@ class SharedFeatures:
         default=False, metadata=GRAPH_NEUTRAL
     )
 
+    # Planner + runner (hybrid models): uniform-page KV cache group sizing rule
+    # ("min" = upstream vLLM default; "gcd" = GCD of multi-layer buckets,
+    # padding smaller buckets up to it).
+    # Off by default: "gcd" changes vLLM's grouping heuristic and can split
+    # attention into more groups on non-divisible ratios. TODO(hhb): remove
+    # once upstream vLLM supports configurable GCD group sizing
+    # (https://github.com/vllm-project/vllm/issues/54106).
+    kv_cache_group_size_rule: str = "min"
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
@@ -103,6 +112,11 @@ class SharedFeatures:
                     f"shared feature {field.name!r} must be {expected.__name__}, "
                     f"got {value!r}"
                 )
+        if self.kv_cache_group_size_rule not in ("min", "gcd"):
+            raise ValueError(
+                "shared feature 'kv_cache_group_size_rule' must be 'min' or "
+                f"'gcd', got {self.kv_cache_group_size_rule!r}"
+            )
 
 
 _current = SharedFeatures()

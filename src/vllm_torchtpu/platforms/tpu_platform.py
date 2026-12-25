@@ -1991,6 +1991,16 @@ class TpuPlatform(Platform):
 
         register_runner_slot_mamba_spec()
 
+    @classmethod
+    def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
+        # TODO(https://github.com/vllm-project/vllm/issues/54106): Remove once
+        # upstream vLLM supports configurable GCD uniform-page group sizing.
+        from vllm_torchtpu import model_features
+
+        if model_features.current().kv_cache_group_size_rule == "gcd":
+            return "vllm_torchtpu.runner.kv_group_size.TpuKVCacheConfigBuilder"
+        return super().get_kv_cache_config_builder_cls(vllm_config)
+
 
 def _get_exponential_token_paddings(
     min_token_size: int, max_token_size: int
