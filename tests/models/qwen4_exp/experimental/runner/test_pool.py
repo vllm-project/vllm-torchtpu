@@ -866,3 +866,25 @@ def test_main_kv_dcp_allocation_and_prefix_hits_align_to_scheduler_blocks(
     _, hit, *_ = manager.get_computed_blocks(second)
     assert hit > 0 and hit % scheduler_block == 0, (hit, scheduler_block)
     assert hit <= len(prompt) - 1
+
+
+def test_pooled_cache_specs_wraps_align_mamba_with_demote_flag():
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    from vllm_torchtpu.additional_config_flags import (
+        PREFIX_DEMOTE_STALE_CHECKPOINT_KEY,
+    )
+    from vllm_torchtpu.core.prefix_cache_policy import DemoteStaleCheckpointMambaSpec
+
+    cfg = pool_config()
+    cfg.additional_config = {PREFIX_DEMOTE_STALE_CHECKPOINT_KEY: True}
+    _, specs = pooled_cache_specs(cfg)
+    mamba_specs = [s for s in specs.values() if isinstance(s, MambaSpec)]
+    assert mamba_specs
+    assert all(type(s) is DemoteStaleCheckpointMambaSpec for s in mamba_specs)
+    groups = get_kv_cache_groups(cfg, specs)
+    mamba_groups = [g for g in groups if isinstance(g.kv_cache_spec, MambaSpec)]
+    assert mamba_groups
+    assert all(
+        type(g.kv_cache_spec) is DemoteStaleCheckpointMambaSpec for g in mamba_groups
+    )

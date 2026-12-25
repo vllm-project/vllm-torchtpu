@@ -1276,6 +1276,7 @@ class TpuPlatform(Platform):
             additional_config_flags.EMIT_PLACEMENT_KEY,
             additional_config_flags.STAGE3_PARK_SEND_REGISTRATION_KEY,
             additional_config_flags.NEWREQ_BLKARR_KEY,
+            additional_config_flags.PREFIX_DEMOTE_STALE_CHECKPOINT_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning or deferred KV connector value.
@@ -1990,6 +1991,15 @@ class TpuPlatform(Platform):
         )
 
         register_runner_slot_mamba_spec()
+
+        # TODO(https://github.com/vllm-project/vllm/pull/69626): Remove once
+        # vllm-torchtpu pins a vLLM release that includes upstream superseded
+        # Mamba state deprioritization.
+        from vllm_torchtpu.core.prefix_cache_policy import (
+            register_demote_stale_checkpoint_mamba_spec,
+        )
+
+        register_demote_stale_checkpoint_mamba_spec()
 
 
 def _get_exponential_token_paddings(

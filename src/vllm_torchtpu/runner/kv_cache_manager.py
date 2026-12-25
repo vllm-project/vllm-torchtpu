@@ -83,6 +83,9 @@ from vllm_torchtpu.core.kv_cache_compat import (
     replace_layer_spec,
     unwrap_layer_spec,
 )
+from vllm_torchtpu.core.prefix_cache_policy import (
+    maybe_demote_stale_checkpoint_mamba_spec,
+)
 from vllm_torchtpu.core.runner_slot_mamba import (
     check_runner_slot_groups,
     maybe_runner_slot_mamba_spec,
@@ -506,10 +509,16 @@ class KVCacheManager:
             if isinstance(attn_module, MambaBase):
                 spec = attn_module.get_kv_cache_spec(self.runner.vllm_config)
                 if spec is not None:
-                    kv_cache_spec[layer_name] = maybe_runner_slot_mamba_spec(
+                    spec = maybe_runner_slot_mamba_spec(
                         spec,
                         self.runner.vllm_config,
                         runner_owns_slots=runner_owns_mamba_slots,
+                    )
+                    kv_cache_spec[layer_name] = (
+                        maybe_demote_stale_checkpoint_mamba_spec(
+                            spec,
+                            self.runner.vllm_config,
+                        )
                     )
             elif is_cache_for_ds_v41(attn_module):
                 ds_v41_layers.add(layer_name)
