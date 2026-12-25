@@ -88,4 +88,4 @@ vllm serve openai/gpt-oss-120b \
 ```
 
 > [!TIP]
-> **Maximizing KV Cache Capacity on `v6e` (`32 GB` HBM/chip)**: Always pass `--kv-cache-dtype fp8` on TPU v6e to double available KV cache blocks and prevent preemption under long-context or high-concurrency workloads.
+> **Maximizing KV Cache Capacity on `v6e` (`32 GB` HBM/chip)**: Always pass `--kv-cache-dtype fp8` on TPU v6e to double available KV cache blocks and prevent preemption under long-context or high-concurrency workloads. On v6e it stores the cache as `fp8_e5m2`, which the v6e matrix unit takes natively and is faster, but keeps 2 mantissa bits instead of 3: pass `--kv-cache-dtype fp8_e4m3` for accuracy-sensitive long-context workloads. MLA models and P/D disaggregation keep e4m3 for `fp8`.
