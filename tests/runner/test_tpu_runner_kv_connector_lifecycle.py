@@ -117,6 +117,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         _is_async_drafter=method == "mtp",
         _mtp_prefill_only=False,
         _fence_spec_kv_under_token_copy=fence,
+        _submit_deferred_kv_loads=lambda: None,
         _is_dspark_pd_producer=False,
         _adaptive_verification=None,
         _routed_experts=None,
@@ -262,3 +263,57 @@ def test_spec_kv_fence_runs_after_drafter_before_connector_save(is_async):
     assert output.sampled_token_ids == [[7]]
     expected = ["draft", "fence", "rearm"] if is_async else ["draft", "rearm"]
     assert events == expected + ["save", "poll", "clear"]
+
+
+def test_submit_deferred_kv_loads_runs_before_modify_prev_and_poll():
+    """Real execution check: `sample_tokens` submits deferred KV loads before
+    `_modify_prev_results` and before `get_finished_kv_transfers` clears metadata."""
+    events: list[str] = []
+    runner = _fake_runner(None, True, False, lambda **_kw: None)
+    runner._submit_deferred_kv_loads = TPUModelRunner._submit_deferred_kv_loads.__get__(
+        runner
+    )
+    runner._modify_prev_results = lambda: events.append("modify_prev")
+    connector = _recording_connector(events)
+    connector.submit_deferred_loads.side_effect = lambda: events.append(
+        "submit_deferred"
+    )
+
+    with (
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.get_kv_transfer_group",
+            return_value=connector,
+        ),
+        patch.object(
+            AsyncTPUCopyState, "from_device_chunks", side_effect=_host_copy_state
+        ),
+    ):
+        output = TPUModelRunner.sample_tokens(runner, None)
+
+    output.get_output()
+    modify_idx = events.index("modify_prev")
+    poll_idx = events.index("poll")
+    assert "submit_deferred" in events[:modify_idx]
+    assert "submit_deferred" in events[modify_idx:poll_idx]
+    assert poll_idx < events.index("clear")
+
+    # No-forward steps call get_finished_kv_transfers without sample_tokens;
+    # deferred loads must still be submitted before polling results.
+    events.clear()
+    connector.metadata_bound = True
+    with (
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.has_kv_transfer_group",
+            return_value=True,
+        ),
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.get_kv_transfer_group",
+            return_value=connector,
+        ),
+    ):
+        runner.get_finished_kv_transfers(runner.execute_model_state.scheduler_output)
+    assert events == ["submit_deferred", "poll", "clear"]
