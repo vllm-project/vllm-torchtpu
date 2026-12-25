@@ -466,7 +466,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: str = ""
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_PALLAS_GATHER: str = (
-        "rows=1-512,shared=1-512,cand=1-512,q=1-48,kvq=1-48,skvq=1-96"
+        "rows=1-512,shared=1-512,cand=1-512,q=1-48,kvq=1-48,skvq=1-96,qcand=1-48"
     )
     TPU_MINIMAX_M3_DCP_Q_GATHER_FP8: str = "1-48,128-512"
     TPU_MINIMAX_M3_DCP_GATHER_PARTNERS_MIN_BYTES: int = 524288
@@ -3486,10 +3486,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # heads), `kvq` (the query heads ride the K/V rows' Pallas call: one entry
     # barrier instead of two, on DCP-attention steps whose rows take it),
     # `skvq` (as `kvq`, Shared layers only, their heads as e4m3 wherever the
-    # attention takes e4m3 queries). The default routes every decode-sized
+    # attention takes e4m3 queries), `qcand` (on DCP-attention steps whose
+    # `q` and `cand` both take it, the query heads ride the candidates' call
+    # instead of a call of their own: one entry barrier, not two, where no
+    # K/V rows' call carries them). The default routes every decode-sized
     # step's rows and candidates, the query heads up to 48 tokens (where the
     # gathered heads stay under 1 MiB, libtpu's SparseCore all-gather offload
-    # size on the decode leg of a 2x2x1 / DCP 8) in the K/V rows' call, and a
+    # size on the decode leg of a 2x2x1 / DCP 8) in the K/V rows' call, or,
+    # where no K/V rows' call runs, in the candidates' call, and a
     # Shared layer's up to 96 tokens, where its prologue would otherwise wait
     # for the SparseCore query gather (c32 twin with chip-partner gathers and
     # decode qk8, so e4m3 heads: j-512ee240 vs j-1bec627d, 1.0018x, 96-token
@@ -3500,7 +3504,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tokens: c32 1.0308x more, j-772ab3a7 / j-33d2d87a). "" = off.
     "TPU_MINIMAX_M3_DCP_PALLAS_GATHER": env_str(
         "TPU_MINIMAX_M3_DCP_PALLAS_GATHER",
-        "rows=1-512,shared=1-512,cand=1-512,q=1-48,kvq=1-48,skvq=1-96",
+        "rows=1-512,shared=1-512,cand=1-512,q=1-48,kvq=1-48,skvq=1-96,qcand=1-48",
     ),
     # MiniMax M3 DCP over several KV heads at DCP 8 on a 2x2x1 (4 chips x 2
     # cores): the K/V rows' one-shot Pallas gathers (`rows`, `shared`, and the

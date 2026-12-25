@@ -592,6 +592,7 @@ def _dcp_attend(
     rh_table=None,
     pallas_gather=False,
     pallas_q_gather=False,
+    pallas_qcand_gather=False,
     cand_exchange=False,
 ):
     """The DCP attention of rows ``q [R, Hl, D]`` (this rank's rotated query
@@ -599,14 +600,28 @@ def _dcp_attend(
     `q_gathered`: ``q`` is already the group's heads ``[R, dcp * Hl, D]``,
     unrotated unless `q_rotated`. `pallas_gather` / `pallas_q_gather`: the
     candidates / query heads take `msa_dcp_gather` instead of XLA's
-    all-gather (the same values). Steps that `q_gather_fp8` gather the query
-    heads cast to e4m3, the cast the attention's fp8 QK dot applies anyway.
+    all-gather (the same values). `pallas_qcand_gather` (with both): the
+    query heads ride the candidates' call, one entry barrier for the two.
+    Steps that `q_gather_fp8` gather the query heads cast to e4m3, the cast
+    the attention's fp8 QK dot applies anyway.
     `cand_exchange`: steps that `cand_exchange_applies` merge their candidates
     by `exchange_selection` (the same selection)."""
     if not q_gathered and q_gather_fp8(q.shape[0]):
         q = q.astype(jnp.float8_e4m3fn)
+    exchange = cand_exchange and cand_exchange_applies(
+        candidates, block_tables, seq_lens, topk=topk, dcp=dcp
+    )
+    q_rides = (
+        not q_gathered
+        and pallas_q_gather
+        and pallas_gather
+        and pallas_qcand_gather
+        and not exchange
+    )
     if q_gathered:
         q_all = msa_fp4.rotate_queries_unless(q, q_rotated)
+    elif q_rides:
+        q_all = None  # gathered with the candidates below
     elif pallas_q_gather:
         # [dcp, R, Hl, D] -> [R, dcp * Hl, D]
         parts = msa_dcp_gather.all_gather(
@@ -623,37 +638,34 @@ def _dcp_attend(
         interpret=interpret,
     )
     num_kv_heads = candidates.shape[1] // (2 * topk)
+    rows, heads, head_dim = (
+        (q.shape[0], dcp * q.shape[1], q.shape[2]) if q_rides else q_all.shape
+    )
     send = (
         not fold
         and not merge_a2a
         and scale_cache is not None
-        and msa_dcp_send_merge.applies(
-            q_all.shape[0], q_all.shape[1], num_kv_heads, q_all.shape[2], dcp
-        )
+        and msa_dcp_send_merge.applies(rows, heads, num_kv_heads, head_dim, dcp)
     )
     pairs = (
         send
-        and msa_dcp_send_merge.pairs_apply(q_all.shape[0])
+        and msa_dcp_send_merge.pairs_apply(rows)
         and msa_dcp_send_merge.pairs_ok(rh_table)
     )
     if send:
         attend["dcp_send"] = (
             msa_dcp_send_merge.spec(
                 axis, dcp, pairs,
-                tight_vmem=msa_dcp_send_merge.tight_vmem_applies(q_all.shape[0]),
-                defer=msa_dcp_send_merge.pair_defer_applies(q_all.shape[0]),
-                send_first=msa_dcp_send_merge.pair_send_first_applies(q_all.shape[0]),
-                early=msa_dcp_send_merge.pair_early_applies(q_all.shape[0]),
-                stage=msa_dcp_send_merge.stage_applies(q_all.shape[0]),
-                chunks=msa_dcp_send_merge.pair_chunks(q_all.shape[0]),
+                tight_vmem=msa_dcp_send_merge.tight_vmem_applies(rows),
+                defer=msa_dcp_send_merge.pair_defer_applies(rows),
+                send_first=msa_dcp_send_merge.pair_send_first_applies(rows),
+                early=msa_dcp_send_merge.pair_early_applies(rows),
+                stage=msa_dcp_send_merge.stage_applies(rows),
+                chunks=msa_dcp_send_merge.pair_chunks(rows),
             ),
-            msa_dcp_send_merge.head_order(
-                rank, rh_table, q_all.shape[1], num_kv_heads, dcp
-            ),
+            msa_dcp_send_merge.head_order(rank, rh_table, heads, num_kv_heads, dcp),
         )
-    if cand_exchange and cand_exchange_applies(
-        candidates, block_tables, seq_lens, topk=topk, dcp=dcp
-    ):
+    if exchange:
         selected = exchange_selection(
             candidates, rank, axis=axis, dcp=dcp, topk=topk, interpret=interpret
         )
@@ -661,7 +673,13 @@ def _dcp_attend(
             q_all, kv_cache, selected, seq_lens, block_tables, cu, **attend
         )
     else:
-        if pallas_gather:
+        if q_rides:
+            # [dcp, R, Hl, D] -> [R, dcp * Hl, D], as the query gather above.
+            cand_all, parts = msa_dcp_gather.all_gather_many(
+                (candidates, q), rank, axis=axis, dcp=dcp, interpret=interpret
+            )
+            q_all = parts.transpose(1, 0, 2, 3).reshape(rows, heads, head_dim)
+        elif pallas_gather:
             cand_all = msa_dcp_gather.all_gather(
                 candidates, rank, axis=axis, dcp=dcp, interpret=interpret
             )
@@ -2930,6 +2948,7 @@ def _attend_and_merge(
             rh_table=rh_table,
             pallas_gather=msa_dcp_gather.routes("cand", num_tokens),
             pallas_q_gather=msa_dcp_gather.routes("q", num_tokens),
+            pallas_qcand_gather=msa_dcp_gather.routes("qcand", num_tokens),
             cand_exchange=True,
             **common,
         )

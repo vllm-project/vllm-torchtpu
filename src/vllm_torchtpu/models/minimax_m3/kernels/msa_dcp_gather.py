@@ -43,7 +43,7 @@ from jax.experimental.pallas import tpu as pltpu
 # The barrier semaphore of the one-shot MSA DCP collectives.
 COLLECTIVE_ID = 0
 
-GATHERS = ("rows", "shared", "cand", "q", "kvq", "skvq")
+GATHERS = ("rows", "shared", "cand", "q", "kvq", "skvq", "qcand")
 
 
 def token_ranges(spec: str) -> dict[str, tuple[int, int]]:

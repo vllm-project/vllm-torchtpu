@@ -15,7 +15,8 @@
 subprocess) returns `jax.lax.all_gather`'s bits, and its query-head form
 `jax.lax.all_gather(q, axis=1, tiled=True)`'s (`msa_dcp_heads._dcp_attend`);
 `all_gather_many` returns each operand's gather from one call (the K/V rows
-and the query heads of TPU_MINIMAX_M3_DCP_PALLAS_GATHER "kvq"); both return
+and the query heads of TPU_MINIMAX_M3_DCP_PALLAS_GATHER "kvq", the candidates
+and the query heads of "qcand"); both return
 the same bits through chip partners (`chip_peers`) on shuffled 4-chip x
 2-core mesh orders."""
 
@@ -81,8 +82,9 @@ spec.loader.exec_module(g)
 
 dcp = 8
 mesh = Mesh(np.array(jax.devices()[:dcp]), ("dcp",))
-rows = jax.random.normal(jax.random.key(0), (dcp * 4, 256), jnp.float32)
-rows = rows.astype(jnp.bfloat16)
+first = tuple(int(s) for s in sys.argv[3].split("x"))
+rows = jax.random.normal(jax.random.key(0), (dcp * first[0], *first[1:]), jnp.float32)
+rows = rows.astype(jnp.dtype(sys.argv[4]))
 q = jax.random.normal(jax.random.key(1), (dcp * 16, 8, 128), jnp.float32)
 q = q.astype(jnp.dtype(sys.argv[2]))
 rank = jnp.arange(dcp, dtype=jnp.int32)
@@ -200,8 +202,15 @@ def test_dcp_gather_matches_all_gather(shape, dtype):
 
 
 @pytest.mark.parametrize("q_dtype", ["bfloat16", "float8_e4m3fn"])
-def test_dcp_gather_many_matches_all_gathers(q_dtype):
-    res = _run_worker(_MANY_WORKER, q_dtype)
+@pytest.mark.parametrize(
+    "first,first_dtype",
+    [
+        ("4x256", "bfloat16"),  # K/V rows ("kvq")
+        ("16x128", "float32"),  # candidates ("qcand")
+    ],
+)
+def test_dcp_gather_many_matches_all_gathers(q_dtype, first, first_dtype):
+    res = _run_worker(_MANY_WORKER, q_dtype, first, first_dtype)
     assert res.returncode == 0 and "OK" in res.stdout, res.stderr[-4000:]
 
 
@@ -252,6 +261,7 @@ def test_token_ranges():
     }
     assert g.token_ranges("kvq=1-48") == {"kvq": (1, 48)}
     assert g.token_ranges("kvq=1-48,skvq=1-96") == {"kvq": (1, 48), "skvq": (1, 96)}
+    assert g.token_ranges("q=1-48,qcand=1-48") == {"q": (1, 48), "qcand": (1, 48)}
     for bad in ("kv=1-2", "rows=352", "rows=a-b", "rows=512-352", "q=1-2,q=3-4"):
         with pytest.raises(ValueError):
             g.token_ranges(bad)
