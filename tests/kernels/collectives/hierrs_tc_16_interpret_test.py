@@ -16,10 +16,12 @@
 Runs `reduce_scatter_stream_16_local` (directly and through
 `dispatch.make_reduce_scatter_fn`) across 16 host CPU devices under
 `pltpu.InterpretParams(detect_races=True)`, covering `bf16` and `fp8`, identity
-and TPU v7x `ep_rank_order` permutations, and `num_blocks` in 1..5 (all drain
-branches and 4-slot reuse) plus non-16-aligned `block_rows=24`.
+and TPU v7x `ep_rank_order` permutations, and `num_blocks` in 1..7 (all drain
+branches, slot reuse with 5 slots and, forced, with 4) plus non-16-aligned
+`block_rows=24`.
 """
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -153,14 +155,18 @@ def _run_in_process() -> None:
                 f"DMA race detected for rows={rows} wire={wire}"
             )
 
-    # Explicit block_rows=8 at rows=512 (num_blocks=4 drain branch) and
-    # block_rows=24 at rows=384 (non-16-aligned gcd(24, 16) = 8 sub-tile).
-    for rows, block_rows, wire, seed in [
-        (512, 8, "bf16", 10),
-        (512, 8, "fp8", 11),
-        (384, 24, "bf16", 12),
-        (384, 24, "fp8", 13),
-        (384, 24, "fp8row", 14),
+    # Explicit block_rows=8 at rows=512 (num_blocks=4 drain branch),
+    # block_rows=24 at rows=384 (non-16-aligned gcd(24, 16) = 8 sub-tile), and
+    # num_blocks=7 with 5 slots and forced to 4 (slot reuse on both schedules).
+    for rows, block_rows, wire, seed, slots in [
+        (512, 8, "bf16", 10, None),
+        (512, 8, "fp8", 11, None),
+        (384, 24, "bf16", 12, None),
+        (384, 24, "fp8", 13, None),
+        (384, 24, "fp8row", 14, None),
+        (896, 8, "fp8row", 15, None),
+        (896, 8, "fp8row", 16, 4),
+        (896, 8, "bf16", 17, 4),
     ]:
         fp8, static_scale = _WIRES[wire]
         rng = np.random.default_rng(seed)
@@ -192,10 +198,16 @@ def _run_in_process() -> None:
 
             return _local(z)
 
-        got = np.asarray(jax.device_get(_run(x_global)), dtype=np.float32)
+        forced = (
+            mock.patch.object(kernel_stream_16, "_slots_16", lambda *_, n=slots: n)
+            if slots is not None
+            else contextlib.nullcontext()
+        )
+        with forced:
+            got = np.asarray(jax.device_get(_run(x_global)), dtype=np.float32)
         got = got.reshape(_NUM_DEVICES, rows // _NUM_DEVICES, _HIDDEN)
         ref = _numpy_ref(x_bf16_np, _EP_ORDER)
-        ctx = f"explicit rows={rows} br={block_rows} wire={wire}"
+        ctx = f"explicit rows={rows} br={block_rows} wire={wire} slots={slots}"
         if wire == "fp8row":
             _assert_rows_close(got, ref, ctx=ctx)
         else:

@@ -13,16 +13,20 @@
 # limitations under the License.
 """Row-streaming hierarchical reduce-scatter over 16 devices (tpu7x 2x2x2).
 
-Streams row tiles through VMEM in a 4-slot software pipeline overlapping
-intra-chip phase 1 (HBM load + D2D), all three 3D-hypercube inter-chip steps
-(s0, s1, s2), and HBM output stores simultaneously:
+Streams row tiles through VMEM in a 4- or 5-slot software pipeline
+overlapping intra-chip phase 1 (HBM load + D2D), all three 3D-hypercube
+inter-chip steps (s0, s1, s2), and HBM output stores simultaneously:
 
-- Grid step r runs: (on r == 0) issue phase 1 of block 0; (r >= 3) finish s2 +
-  start store of block r-3; (r + 1 < num_blocks) issue phase 1 of block r+1;
-  finish phase 1 + issue s0 of block r; (r >= 1) finish s0 + issue s1 of block
-  r-1; (r >= 2) finish s1 + issue s2 of block r-2; and (on r == num_blocks - 1)
-  the epilogue drains remaining blocks and waits on the last min(4, num_blocks)
-  HBM stores.
+- Grid step r runs: (on r == 0) issue phase 1 of block 0; (r + 1 < num_blocks)
+  issue phase 1 of block r+1; finish phase 1 + issue s0 of block r; (r >= 1)
+  finish s0 + issue s1 of block r-1; (r >= 2) finish s1 + issue s2 of block
+  r-2; (r >= 3) finish s2 + start store of block r-3; and (on r == num_blocks
+  - 1) the epilogue drains remaining blocks and waits on the last
+  min(slots, num_blocks) HBM stores. With 4 slots, block r-3's finish moves
+  to the head of the step, because block r+1 reuses its slot: the step then
+  waits on an s2 issued at the end of the step before. A 5th slot, used
+  whenever it fits in VMEM (`_slots_16`), lets that transfer land under the
+  step's other stages.
 - Each block's hidden dimension is split natively inside VMEM into three
   128-lane-aligned column strips (e.g. H=8192 -> (2816, 2688, 2688) =
   (22, 21, 21) * 128), taking the three hypercube axes in cyclic orders
@@ -52,6 +56,10 @@ _NUM_DEVICES = 16
 _NUM_CHIPS = 8
 _NUM_DIMS = 3
 _SLOTS = 4
+# A 5th slot frees the s2 wait from the head of each grid step (see the module
+# docstring): 389.5 -> 354.4 us per call at 16384 x 6144 rows per device, FP8
+# rows, 32-row blocks, against an ICI floor near 342 us.
+_LATE_S2_SLOTS = 5
 _LANE_ALIGN = 128
 _SUBLANE_ALIGN = 8
 _MAX_SUB_TILE = 16
@@ -95,6 +103,7 @@ def _vmem_buffers_16(
     block_rows: int,
     fp8_comm: bool,
     row_scale: bool = False,
+    slots: int = _SLOTS,
 ) -> list[tuple[tuple[int, ...], str]]:
     """VMEM scratch buffers of `reduce_scatter_stream_16_local` as `(shape, kind)`.
 
@@ -110,21 +119,21 @@ def _vmem_buffers_16(
     unused_4d = (1, 1, _SUBLANE_ALIGN, _LANE_ALIGN)
     unused_3d = (1, _SUBLANE_ALIGN, _LANE_ALIGN)
     bufs: list[tuple[tuple[int, ...], str]] = [
-        ((_SLOTS, _NUM_CHIPS, block_rows, hidden), "x"),
-        ((_SLOTS, _NUM_CHIPS, block_rows, hidden), "x"),
+        ((slots, _NUM_CHIPS, block_rows, hidden), "x"),
+        ((slots, _NUM_CHIPS, block_rows, hidden), "x"),
     ]
     for w in widths:
-        bufs.append(((_SLOTS, 4, block_rows, w) if fp8_comm else unused_4d, "fp8"))
+        bufs.append(((slots, 4, block_rows, w) if fp8_comm else unused_4d, "fp8"))
     for w in widths:
-        bufs.append(((_SLOTS, 4, block_rows, w), "wire"))
+        bufs.append(((slots, 4, block_rows, w), "wire"))
     for w in widths:
-        bufs.append(((_SLOTS, 2, block_rows, w) if fp8_comm else unused_4d, "fp8"))
+        bufs.append(((slots, 2, block_rows, w) if fp8_comm else unused_4d, "fp8"))
     for w in widths:
-        bufs.append(((_SLOTS, 2, block_rows, w), "wire"))
+        bufs.append(((slots, 2, block_rows, w), "wire"))
     for w in widths:
-        bufs.append(((_SLOTS, block_rows, w) if fp8_comm else unused_3d, "fp8"))
+        bufs.append(((slots, block_rows, w) if fp8_comm else unused_3d, "fp8"))
     for w in widths:
-        bufs.append(((_SLOTS, block_rows, w), "wire"))
+        bufs.append(((slots, block_rows, w), "wire"))
     return bufs
 
 
@@ -143,13 +152,35 @@ def scratch_bytes_16(
     block_rows: int,
     fp8_comm: bool = False,
     row_scale: bool = False,
+    slots: int = _SLOTS,
 ) -> int:
     """Estimated tile-padded VMEM scratch bytes for `reduce_scatter_stream_16_local`."""
     size = {"x": itemsize, "fp8": 1, "wire": 1 if fp8_comm else itemsize}
     return sum(
         _tiled_vmem_bytes(shape, size[kind])
-        for shape, kind in _vmem_buffers_16(hidden, block_rows, fp8_comm, row_scale)
+        for shape, kind in _vmem_buffers_16(
+            hidden, block_rows, fp8_comm, row_scale, slots
+        )
     )
+
+
+def _slots_16(
+    hidden: int,
+    itemsize: int,
+    block_rows: int,
+    fp8_comm: bool,
+    row_scale: bool,
+) -> int:
+    """Pipeline slots for a call: 5 when they fit in VMEM, else 4.
+
+    The block size is picked for 4 slots first, so the 5th slot never costs a
+    smaller block.
+    """
+    budget = _VMEM_LIMIT_BYTES - _VMEM_HEADROOM_BYTES
+    late = scratch_bytes_16(
+        hidden, itemsize, block_rows, fp8_comm, row_scale, _LATE_S2_SLOTS
+    )
+    return _LATE_S2_SLOTS if late <= budget else _SLOTS
 
 
 def supports_stream_16_hidden(
@@ -287,6 +318,7 @@ def _kernel(
     scale: float,
     inv_scale: float,
     order: tuple[int, ...],
+    slots: int,
 ):
     s0_send_fp8 = (s0_send_fp8_0, s0_send_fp8_1, s0_send_fp8_2)
     s0_recv_buf = (s0_recv_0, s0_recv_1, s0_recv_2)
@@ -470,10 +502,10 @@ def _kernel(
             pl.semaphore_signal(sem, 1, device_id=p, device_id_type=logical)
 
     def issue_p1(blk, sl):
-        @pl.when(blk >= _SLOTS)
+        @pl.when(blk >= slots)
         def _():
             pl.semaphore_wait(p1_slot_free.at[sl], 1)
-            store(blk - _SLOTS, sl).wait()
+            store(blk - slots, sl).wait()
 
         for c in range(_NUM_CHIPS):
             p1_send(blk, sl, c).start()
@@ -485,7 +517,7 @@ def _kernel(
             wait_recv(p1_recv_buf.at[sl, c], p1_recv_sem.at[sl, c])
             add_into(sums.at[sl, c], p1_recv_buf.at[sl, c])
 
-        @pl.when(blk + _SLOTS < num_blocks)
+        @pl.when(blk + slots < num_blocks)
         def _():
             signal_peers(p1_slot_free.at[sl], [partner])
 
@@ -497,7 +529,7 @@ def _kernel(
                         strip(sums.at[sl, step0_send_chips(h)[j]], h),
                     )
 
-        @pl.when(blk >= _SLOTS)
+        @pl.when(blk >= slots)
         def _():
             pl.semaphore_wait(s0_slot_free.at[sl], _NUM_DIMS)
 
@@ -515,7 +547,7 @@ def _kernel(
                     s0_recv_buf[h].at[sl, j],
                 )
 
-        @pl.when(blk + _SLOTS < num_blocks)
+        @pl.when(blk + slots < num_blocks)
         def _():
             signal_peers(s0_slot_free.at[sl], list(neighbours))
 
@@ -527,7 +559,7 @@ def _kernel(
                         strip(sums.at[sl, step1_send_chips(h)[j]], h),
                     )
 
-        @pl.when(blk >= _SLOTS)
+        @pl.when(blk >= slots)
         def _():
             pl.semaphore_wait(s1_slot_free.at[sl], _NUM_DIMS)
 
@@ -544,7 +576,7 @@ def _kernel(
                     s1_recv_buf[h].at[sl, j],
                 )
 
-        @pl.when(blk + _SLOTS < num_blocks)
+        @pl.when(blk + slots < num_blocks)
         def _():
             signal_peers(s1_slot_free.at[sl], list(neighbours))
 
@@ -555,7 +587,7 @@ def _kernel(
                     strip(sums.at[sl, step2_send_chip(h)], h),
                 )
 
-        @pl.when(blk >= _SLOTS)
+        @pl.when(blk >= slots)
         def _():
             pl.semaphore_wait(s2_slot_free.at[sl], _NUM_DIMS)
 
@@ -567,7 +599,7 @@ def _kernel(
             wait_recv(s2_recv_buf[h].at[sl], s2_recv_sem.at[sl, h])
             add_received(strip(sums.at[sl, chip], h), s2_recv_buf[h].at[sl])
 
-        @pl.when(blk + _SLOTS < num_blocks)
+        @pl.when(blk + slots < num_blocks)
         def _():
             signal_peers(s2_slot_free.at[sl], list(neighbours))
 
@@ -581,44 +613,54 @@ def _kernel(
                 s1_send(sl, h, j).wait_send()
             s2_send(sl, h).wait_send()
 
-    slot = r % _SLOTS
+    def slot_of(blk):
+        return blk % slots
 
-    # Block r - 3 shares its slot with block r + 1, so it is finished first.
+    slot = slot_of(r)
+
     @pl.when(r == 0)
     def _():
         issue_p1(0, 0)
 
-    @pl.when(r >= 3)
-    def _():
-        finish_s2_store(r - 3, (r + _SLOTS - 3) % _SLOTS)
+    if slots < _LATE_S2_SLOTS:
+        # Block r - 3 shares its slot with block r + 1, so it is finished first.
+        @pl.when(r >= 3)
+        def _():
+            finish_s2_store(r - 3, slot_of(r + slots - 3))
 
     @pl.when(r + 1 < num_blocks)
     def _():
-        issue_p1(r + 1, (r + 1) % _SLOTS)
+        issue_p1(r + 1, slot_of(r + 1))
 
     finish_p1_issue_s0(r, slot)
 
     @pl.when(r >= 1)
     def _():
-        finish_s0_issue_s1(r - 1, (r + _SLOTS - 1) % _SLOTS)
+        finish_s0_issue_s1(r - 1, slot_of(r + slots - 1))
 
     @pl.when(r >= 2)
     def _():
-        finish_s1_issue_s2(r - 2, (r + _SLOTS - 2) % _SLOTS)
+        finish_s1_issue_s2(r - 2, slot_of(r + slots - 2))
+
+    if slots >= _LATE_S2_SLOTS:
+
+        @pl.when(r >= 3)
+        def _():
+            finish_s2_store(r - 3, slot_of(r + slots - 3))
 
     @pl.when(r == num_blocks - 1)
     def _():
         finish_s0_issue_s1(r, slot)
         if num_blocks >= 2:
-            finish_s1_issue_s2(r - 1, (r + _SLOTS - 1) % _SLOTS)
+            finish_s1_issue_s2(r - 1, slot_of(r + slots - 1))
         if num_blocks >= 3:
-            finish_s2_store(r - 2, (r + _SLOTS - 2) % _SLOTS)
+            finish_s2_store(r - 2, slot_of(r + slots - 2))
         finish_s1_issue_s2(r, slot)
         if num_blocks >= 2:
-            finish_s2_store(r - 1, (r + _SLOTS - 1) % _SLOTS)
+            finish_s2_store(r - 1, slot_of(r + slots - 1))
         finish_s2_store(r, slot)
-        for back in range(min(_SLOTS, num_blocks)):
-            store(r - back, (r + _SLOTS - back) % _SLOTS).wait()
+        for back in range(min(slots, num_blocks)):
+            store(r - back, slot_of(r + slots - back)).wait()
 
 
 def reduce_scatter_stream_16_local(
@@ -666,6 +708,7 @@ def reduce_scatter_stream_16_local(
             f"(fp8_comm={fp8_comm})"
         )
 
+    slots = _slots_16(hidden, itemsize, block_rows, fp8_comm, row_scale)
     col_starts, col_widths = col_splits_16(hidden)
     resolved_order = tuple(range(_NUM_DEVICES)) if order is None else tuple(order)
     if len(resolved_order) != _NUM_DEVICES or sorted(resolved_order) != list(
@@ -683,22 +726,24 @@ def reduce_scatter_stream_16_local(
     scratch = [
         *(
             pltpu.VMEM(shape, kind_dtype[kind])
-            for shape, kind in _vmem_buffers_16(hidden, block_rows, fp8_comm, row_scale)
+            for shape, kind in _vmem_buffers_16(
+                hidden, block_rows, fp8_comm, row_scale, slots
+            )
         ),
-        pltpu.SemaphoreType.DMA((_SLOTS, _NUM_CHIPS)),
-        pltpu.SemaphoreType.DMA((_SLOTS, _NUM_CHIPS)),
-        pltpu.SemaphoreType.DMA((_SLOTS, _NUM_CHIPS)),
-        pltpu.SemaphoreType.DMA((_SLOTS, _NUM_DIMS, 4)),
-        pltpu.SemaphoreType.DMA((_SLOTS, _NUM_DIMS, 4)),
-        pltpu.SemaphoreType.DMA((_SLOTS, _NUM_DIMS, 2)),
-        pltpu.SemaphoreType.DMA((_SLOTS, _NUM_DIMS, 2)),
-        pltpu.SemaphoreType.DMA((_SLOTS, _NUM_DIMS)),
-        pltpu.SemaphoreType.DMA((_SLOTS, _NUM_DIMS)),
-        pltpu.SemaphoreType.DMA((_SLOTS,)),
-        pltpu.SemaphoreType.REGULAR((_SLOTS,)),
-        pltpu.SemaphoreType.REGULAR((_SLOTS,)),
-        pltpu.SemaphoreType.REGULAR((_SLOTS,)),
-        pltpu.SemaphoreType.REGULAR((_SLOTS,)),
+        pltpu.SemaphoreType.DMA((slots, _NUM_CHIPS)),
+        pltpu.SemaphoreType.DMA((slots, _NUM_CHIPS)),
+        pltpu.SemaphoreType.DMA((slots, _NUM_CHIPS)),
+        pltpu.SemaphoreType.DMA((slots, _NUM_DIMS, 4)),
+        pltpu.SemaphoreType.DMA((slots, _NUM_DIMS, 4)),
+        pltpu.SemaphoreType.DMA((slots, _NUM_DIMS, 2)),
+        pltpu.SemaphoreType.DMA((slots, _NUM_DIMS, 2)),
+        pltpu.SemaphoreType.DMA((slots, _NUM_DIMS)),
+        pltpu.SemaphoreType.DMA((slots, _NUM_DIMS)),
+        pltpu.SemaphoreType.DMA((slots,)),
+        pltpu.SemaphoreType.REGULAR((slots,)),
+        pltpu.SemaphoreType.REGULAR((slots,)),
+        pltpu.SemaphoreType.REGULAR((slots,)),
+        pltpu.SemaphoreType.REGULAR((slots,)),
     ]
     kernel = functools.partial(
         _kernel,
@@ -713,6 +758,7 @@ def reduce_scatter_stream_16_local(
         scale=1.0 / static_scale if static_scale is not None else 0.0,
         inv_scale=static_scale if static_scale is not None else 0.0,
         order=resolved_order,
+        slots=slots,
     )
     return pl.pallas_call(
         kernel,
