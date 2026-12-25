@@ -31,9 +31,34 @@ logger = init_logger(__name__)
 _ROUTER_TOPK = envs.TPU_MOE_ROUTER_TOPK
 
 # rows * experts * topk up to which reading the weights inside the top-k kernel
-# beats a separate gather: each pass adds a masked max. On TPU v7x the two tie
-# at 4096 x 512 x 10 and the kernel still wins by 7% at 8192 x 256 x 8.
-_FUSED_GATHER_MAX_WORK = 1 << 24
+# beats a separate gather on TPU v7x (each pass adds a masked max; crossover
+# is around 2048 x 512 x 8). scores.shape[0] is the padded token bucket size.
+_FUSED_GATHER_MAX_WORK = 1 << 22
+
+_IS_TPU_7X: bool | None = None
+
+
+@torch.compiler.assume_constant_result
+def _is_tpu_7x() -> bool:
+    """True on TPU v7x; resolved lazily so import stays device-free."""
+    global _IS_TPU_7X
+    if _IS_TPU_7X is not None:
+        return _IS_TPU_7X
+    from jax.experimental.pallas import tpu as pltpu
+
+    try:
+        val = pltpu.get_tpu_info().chip_version == pltpu.ChipVersion.TPU_7X
+    except (RuntimeError, ValueError):
+        val = False
+    _IS_TPU_7X = val
+    return val
+
+
+def _use_fused_bias_weights(scores: torch.Tensor, topk: int) -> bool:
+    """Use the in-kernel weight read on TPU v7x (and CPU) within the work bound."""
+    if _ROUTER_TOPK != "rowmax" or scores.numel() * topk > _FUSED_GATHER_MAX_WORK:
+        return False
+    return scores.device.type != "tpu" or _is_tpu_7x()
 
 
 def _get_topk_weights_dtype(
@@ -360,7 +385,7 @@ def select_experts(
         bias_shape = [1] * (scores.dim() - 1) + [-1]
         bias = e_score_correction_bias.float().view(bias_shape)
         scores_for_choice = scores + bias
-        if _ROUTER_TOPK == "rowmax" and scores.numel() * topk <= _FUSED_GATHER_MAX_WORK:
+        if _use_fused_bias_weights(scores, topk):
             topk_weights, topk_ids = rowmax_select_with_weights(
                 scores_for_choice, scores, topk
             )

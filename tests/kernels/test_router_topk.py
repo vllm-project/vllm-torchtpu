@@ -28,6 +28,7 @@ from jax.sharding import AbstractDevice, AbstractMesh, AxisType, use_abstract_me
 
 from vllm_torchtpu.kernels.router_topk import (
     MAX_BLOCK_ROWS,
+    NEG,
     router_topk_with_weights,
     select,
     select_with_weights,
@@ -194,8 +195,10 @@ def _edge_rows(choice, weights):
 
 
 def _reference(choice, weights, topk):
-    _, ids = select(jnp.asarray(choice), topk, interpret=True)
-    return np.take_along_axis(weights, np.asarray(ids), axis=-1), np.asarray(ids)
+    """Independent CPU reference: clamp <= NEG, stable argsort, gather weights."""
+    clamped = np.where(choice > NEG, choice, NEG)
+    ids = np.argsort(-clamped, axis=-1, kind="stable")[:, :topk].astype(np.int32)
+    return np.take_along_axis(weights, ids, axis=-1), ids
 
 
 def _assert_bits_equal(got, want):
@@ -246,6 +249,6 @@ def test_select_with_weights_on_tpu_matches_select_then_gather(rows, experts, to
     got_w, got_i = jax.jit(select_with_weights, static_argnums=2)(
         jnp.asarray(choice), jnp.asarray(weights), topk
     )
-    _, ids = jax.jit(select, static_argnums=1)(jnp.asarray(choice), topk)
-    np.testing.assert_array_equal(np.asarray(got_i), np.asarray(ids))
-    _assert_bits_equal(got_w, np.take_along_axis(weights, np.asarray(ids), axis=-1))
+    want_w, want_i = _reference(choice, weights, topk)
+    np.testing.assert_array_equal(np.asarray(got_i), want_i)
+    _assert_bits_equal(got_w, want_w)

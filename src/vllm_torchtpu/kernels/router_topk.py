@@ -52,6 +52,7 @@ def _select_kernel(*refs, topk: int, n: int):
     """
     x_ref, *g_ref, w_ref, i_ref = refs
     g = g_ref[0][...] if g_ref else None
+    g_nan = jnp.isnan(g) if g is not None else None
     x = jnp.where(x_ref[...] > NEG, x_ref[...], NEG)
     masked = jnp.finfo(x.dtype).min
     iota = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
@@ -61,10 +62,11 @@ def _select_kernel(*refs, topk: int, n: int):
         # so the min never selects a phantom.
         idx = jnp.min(jnp.where(x == m, iota, n - 1), axis=1)
         hit = iota == idx[:, None]
-        if g is not None:
-            # A max over one live column keeps -0.0 and NaN, which a sum
-            # would not; only f32 subnormals flush, as in any VPU consumer.
-            w_ref[:, j] = jnp.max(jnp.where(hit, g, -jnp.inf), axis=1)
+        if g is not None and g_nan is not None:
+            # A max over one live column keeps -0.0; restore NaN explicitly
+            # because JAX CPU drops NaN in jnp.max for >=64 rows.
+            v = jnp.max(jnp.where(hit, g, -jnp.inf), axis=1)
+            w_ref[:, j] = jnp.where(jnp.any(hit & g_nan, axis=1), jnp.nan, v)
         else:
             w_ref[:, j] = m[:, 0]
         i_ref[:, j] = idx.astype(jnp.int32)
