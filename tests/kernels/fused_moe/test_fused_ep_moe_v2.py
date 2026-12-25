@@ -625,6 +625,76 @@ def test_sharded_routing_plan_is_bit_exact_with_the_replicated_plan():
     np.testing.assert_array_equal(np.asarray(sharded), np.asarray(replicated))
 
 
+@pytest.mark.parametrize(
+    "weight_format", [WeightFormat.FP8, WeightFormat.BF16], ids=["fp8", "bf16"]
+)
+def test_route_kernel_and_its_row_gather_are_bit_exact(monkeypatch, weight_format):
+    """The route-plan kernel, and the token rows it gathers, change nothing.
+
+    A decode-size step (32 tokens a shard) with the XLA plan and all-gather,
+    with the route-plan kernel, and with the kernel also gathering the rows:
+    the layer output is the same, bit for bit. The spy checks that the kernel
+    was built, and built with the rows, so a silent fallback to the XLA path
+    cannot pass.
+    """
+    from vllm_torchtpu.kernels.fused_moe.v2 import layer as v2_layer
+
+    built = []
+    real_build = v2_layer.build_route_plan
+
+    def spy(**kwargs):
+        built.append(kwargs.get("rows"))
+        return real_build(**kwargs)
+
+    monkeypatch.setattr(v2_layer, "build_route_plan", spy)
+    mesh = _mesh()
+    w1, w2, w1_scale, w2_scale = _make_weights(
+        mesh,
+        24,
+        hidden=SMALL["hidden"],
+        inter=SMALL["inter"],
+        e_total=SMALL["e_total"],
+        weight_format=weight_format,
+    )
+    x, gating = _make_inputs(
+        mesh,
+        25,
+        tokens=SMALL["tokens"],
+        hidden=SMALL["hidden"],
+        e_total=SMALL["e_total"],
+    )
+    common = dict(
+        topk=SMALL["topk"],
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=weight_format,
+        sharded_plan=True,
+    )
+    xla = fused_ep_moe_v2(x, w1, w2, w1_scale, w2_scale, gating, **common)
+    assert built == []
+    kernel = fused_ep_moe_v2(
+        x, w1, w2, w1_scale, w2_scale, gating, use_route_kernel=True, **common
+    )
+    n_plan_only = len(built)
+    assert n_plan_only >= 1 and all(r is None for r in built)
+    rows = fused_ep_moe_v2(
+        x,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        gating,
+        use_route_kernel=True,
+        route_kernel_gathers_rows=True,
+        **common,
+    )
+    with_rows = built[n_plan_only:]
+    assert with_rows and all(r is not None for r in with_rows)
+    np.testing.assert_array_equal(np.asarray(kernel), np.asarray(xla))
+    np.testing.assert_array_equal(np.asarray(rows), np.asarray(xla))
+
+
 @pytest.mark.parametrize("sharded_plan", [False, True], ids=["replicated", "sharded"])
 @pytest.mark.parametrize(
     "shape,shared_weights",
