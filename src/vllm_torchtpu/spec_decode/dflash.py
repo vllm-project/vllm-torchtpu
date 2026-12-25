@@ -318,10 +318,10 @@ class DFlashProposer:
         return K + 1
 
     def _observe_draft_aux(
-        self, aux: torch.Tensor, chunk_index: int, chunk: DraftChunkInputs
+        self, aux: Any, chunk_index: int, chunk: DraftChunkInputs
     ) -> None:
-        """Receives the second output of a chunk's
-        `_dflash_forward_and_sample`; `chunk_index` 0 starts a `propose`."""
+        """Receives the second output of a chunk's draft forward;
+        `chunk_index` 0 starts a `propose`."""
 
     def load_model(self, target_model) -> None:
         """Load the draft model, share embeddings, and tag target layers."""
@@ -1001,11 +1001,17 @@ class DFlashProposer:
                     continue
 
                 self._dummy_draft_forward(
-                    num_tokens=num_tokens, use_max_model_len=True, sync=True
+                    num_tokens=num_tokens,
+                    use_max_model_len=True,
+                    sync=True,
+                    warmup=True,
                 )
                 if runner.most_model_len is not None:
                     self._dummy_draft_forward(
-                        num_tokens=num_tokens, use_max_model_len=False, sync=True
+                        num_tokens=num_tokens,
+                        use_max_model_len=False,
+                        sync=True,
+                        warmup=True,
                     )
 
     def _dummy_sequential_token_positions(
@@ -1116,9 +1122,11 @@ class DFlashProposer:
         num_tokens: int,
         use_max_model_len: bool,
         sync: bool,
+        warmup: bool = False,
     ) -> None:
         """One draft forward on constant dummies; `sync` as in
-        `_dummy_precompute_and_update_kv_cache`."""
+        `_dummy_precompute_and_update_kv_cache`, and `warmup` marks the
+        precompile pass."""
         runner = self.runner
         block_size = self.block_size
 
@@ -1179,7 +1187,7 @@ class DFlashProposer:
             input_ids,
             positions,
             None,
-            warmup=sync,
+            warmup=warmup,
         )
         synchronize_tensors(draft_tokens_chunk, wait=sync)
 
@@ -1417,10 +1425,10 @@ class DFlashProposer:
         positions: torch.Tensor,
         chunk: DraftChunkInputs | None,
         warmup: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, Any]:
         """One chunk's draft forward and sampling; returns the `[rows, K]`
-        draft tokens and `_dflash_forward_and_sample`'s second output (hidden
-        states, or confidence when `use_confidence_head`). The forward runs
+        draft tokens and the draft forward's second output (hidden states, or
+        confidence when `use_confidence_head`). The forward runs
         inside `forward_context()`, which an override may enter late or leave
         early to work outside it. `chunk` is None for a padding forward, where
         `warmup` marks the precompile pass."""
