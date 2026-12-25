@@ -81,14 +81,6 @@ def _verify_parallel_config(parallel_config: ParallelConfig) -> None:
         )
 
 
-# Architectures a Qwen4-MoE checkpoint can declare; both serve the Qwen4Exp
-# text model.
-QWEN4_MOE_ARCHITECTURES = (
-    "Qwen4MoeForCausalLM",
-    "Qwen4MoeForConditionalGeneration",
-)
-
-
 # TODO: drop these subclasses and register_qwen4_moe_hf_config() once the
 # pinned transformers or vLLM parses qwen4_moe configs itself.
 # These subclasses parse Qwen4-MoE checkpoints with the Qwen4Exp fields, which

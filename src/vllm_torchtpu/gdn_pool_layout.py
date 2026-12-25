@@ -45,6 +45,8 @@ QWEN_GDN_ARCHITECTURES = frozenset(
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        # The same checkpoints under the experimental tier's name.
+        "Qwen4ExpExperimentalForCausalLM",
         "Qwen4MoeForCausalLM",
         "Qwen4MoeForConditionalGeneration",
     }
