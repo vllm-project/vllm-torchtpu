@@ -21,6 +21,7 @@ from .errors import MegakernelPluginError, MegakernelUnsupported
 from .hooks import StepContext, is_suppressed, suppressed
 
 _DRIVER_EXPORTS = frozenset({"ProgramDriver"})
+_STEP_META_EXPORTS = frozenset({"TorchStepMetaOps"})
 _JAX_BRIDGE_EXPORTS = frozenset({"build_jax_step_op", "sharded_jax_callable"})
 
 
@@ -55,6 +56,10 @@ def __getattr__(name: str) -> Any:
         from . import driver
 
         return getattr(driver, name)
+    if name in _STEP_META_EXPORTS:
+        from . import step_meta_ops
+
+        return getattr(step_meta_ops, name)
     if name == "find_backbone":
         from .backbone import find_backbone
 
@@ -71,6 +76,7 @@ __all__ = [
     "MegakernelUnsupported",
     "ProgramDriver",
     "StepContext",
+    "TorchStepMetaOps",
     "build_jax_step_op",
     "find_backbone",
     "guard_weight_update",
