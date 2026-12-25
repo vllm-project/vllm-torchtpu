@@ -487,6 +487,68 @@ def test_gaad_warmup_passes_int32_draft_flags_to_every_verify_path(
             assert torch.equal(flags, torch.full_like(flags, gaad.DRAFT_FLAG_MODEL))
 
 
+def test_gaad_skip_rows_precompile_bounds_and_small_buckets(monkeypatch):
+    """Under GaaD:
+    1. _precompile_compute_selected_logits bounds num_rows by max_logits_len,
+       not just num_tokens.
+    2. _precompile_rejection_sampler warms num_rows below padded_num_reqs down
+       to prev_num_reqs + 1 (such as num_rows=6 when padded_num_reqs=8 and
+       prev_num_reqs=4)."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.delenv(FLAG, raising=False)
+
+    logits_shapes: list[tuple[int, int]] = []
+    gather_shapes: list[tuple[int, int, int]] = []
+
+    runner = SimpleNamespace(
+        _is_async_drafter=True,
+        _mtp_prefill_only=False,
+        drafter=None,
+        vllm_config=SimpleNamespace(additional_config={"gaad": {}}),
+        speculative_config=SimpleNamespace(num_speculative_tokens=1),
+        model_config=SimpleNamespace(get_hidden_size=lambda: 4),
+        rejection_sampler=_Sampler(),
+        num_tokens_paddings=[4, 6, 8, 16, 32],
+        num_reqs_paddings=[4, 8, 16],
+        max_num_reqs=5,
+        vocab_size=4,
+        _hidden_states_dtype=torch.float32,
+        device="cpu",
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+        _topk_candidate_blocks=lambda: 0,
+        compute_selected_logits=lambda hidden, indices: (
+            logits_shapes.append((hidden.shape[0], indices.shape[0])) or hidden
+        ),
+        spec_bonus_and_target_logits=lambda dummy, bonus, target: (bonus, dummy),
+        spec_gather_bonus_and_target_logits=lambda dummy, bonus, target: (
+            gather_shapes.append((dummy.shape[0], bonus.shape[0], target.shape[0]))
+            or (bonus, dummy)
+        ),
+    )
+    runner._spec_verify_bucket_reachable = functools.partial(
+        TPUModelRunner._spec_verify_bucket_reachable, runner
+    )
+    runner._max_spec_verify_len = functools.partial(
+        TPUModelRunner._max_spec_verify_len, runner
+    )
+    runner._spec_verify_warm_pairs = functools.partial(
+        TPUModelRunner._spec_verify_warm_pairs, runner
+    )
+
+    TPUModelRunner._precompile_compute_selected_logits(runner)  # type: ignore[arg-type]
+    # max_num_reqs=5, K=1 -> max_logits_len = 16; num_rows never hits 32.
+    assert max(r for _, r in logits_shapes) == 16
+    assert (32, 16) in logits_shapes
+    assert (32, 32) not in logits_shapes
+
+    TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+    # For padded_num_reqs=8 (prev_num_reqs=4), num_rows=6 < 8 is warmed while
+    # num_rows=4 <= prev_num_reqs is skipped.
+    assert (6, 8, 8) in gather_shapes
+    assert (6, 8, 16) in gather_shapes
+    assert (4, 8, 8) not in gather_shapes
+
+
 def test_check_flags_a_traced_collective(tmp_path):
     """Positive control on the thing the check exists for: a collective call
     compiled into a graph (one-rank gloo group, so it can trace on CPU). An

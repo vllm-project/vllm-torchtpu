@@ -3798,6 +3798,19 @@ class TPUModelRunner(GPUModelRunner):
             return self.pcp_manager.maybe_select_logits_hidden_states(hidden_states)
         return None
 
+    def _can_skip_grammar_rows(self) -> bool:
+        """Whether GRAMMAR drafts can skip the LM head this step.
+
+        Logprobs (top-k or logprob_token_ids) and min_tokens read every verify
+        row by position, so GRAMMAR rows stay in logits when any is active.
+        """
+        return (
+            gaad.is_enabled(self.vllm_config)
+            and self.input_batch.max_num_logprobs is None
+            and not token_id_logprobs.has_active(self.input_batch.logprob_token_ids)
+            and not self._min_tokens
+        )
+
     def _prepare_inputs(
         self,
         scheduler_output: "SchedulerOutput",
@@ -4181,6 +4194,7 @@ class TPUModelRunner(GPUModelRunner):
                             scheduler_output, "scheduled_spec_decode_flags", None
                         ),
                         start_index=start_index,
+                        skip_grammar_rows=self._can_skip_grammar_rows(),
                     )
                 )
 
@@ -8264,6 +8278,11 @@ class TPUModelRunner(GPUModelRunner):
 
     def _precompile_compute_selected_logits(self) -> None:
         hsize = self.model_config.get_hidden_size()
+        max_logits_len = (
+            self._max_spec_verify_len()
+            if gaad.is_enabled(self.vllm_config) and self.speculative_config is not None
+            else None
+        )
         with self._precompile_timed("compute_selected_logits"):
             for num_tokens in self.num_tokens_paddings:
                 dummy_hidden = torch.zeros(
@@ -8279,6 +8298,19 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     if num_reqs >= min(num_tokens, self.max_num_reqs):
                         break
+                if max_logits_len is not None:
+                    # A verify step's logits rows are a token bucket; GaaD drops
+                    # GRAMMAR rows, so any bucket up to min(num_tokens,
+                    # max_logits_len) occurs.
+                    for num_rows in self.num_tokens_paddings:
+                        if num_rows > min(num_tokens, max_logits_len):
+                            break
+                        indices = torch.zeros(num_rows, dtype=torch.int32).to(
+                            self.device
+                        )
+                        synchronize_tensors(
+                            self.compute_selected_logits(dummy_hidden, indices)
+                        )
 
     def _precompile_compute_logits_from_hidden_states(self) -> None:
         hsize = self.model_config.get_hidden_size()
@@ -8958,6 +8990,27 @@ class TPUModelRunner(GPUModelRunner):
                 _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
                     dummy_logits, bonus_logits_indices, target_logits_indices
                 )
+                if gaad.is_enabled(self.vllm_config):
+                    idx = bisect.bisect_left(self.num_reqs_paddings, num_reqs)
+                    prev_num_reqs = self.num_reqs_paddings[idx - 1] if idx > 0 else 0
+                    # GaaD computes logits only for MODEL and bonus rows, so the
+                    # gather also reads from fewer rows: every smaller bucket that
+                    # still holds more than prev_num_reqs rows.
+                    for num_rows in self.num_tokens_paddings:
+                        if num_rows >= num_tokens:
+                            break
+                        if num_rows <= prev_num_reqs:
+                            continue
+                        synchronize_tensors(
+                            self.spec_gather_bonus_and_target_logits(
+                                torch.zeros(
+                                    (num_rows, self.vocab_size),
+                                    dtype=self._hidden_states_dtype,
+                                ).to(self.device),
+                                bonus_logits_indices,
+                                target_logits_indices,
+                            )
+                        )
                 warm_temps = torch.zeros(
                     (num_tokens, 1),
                     dtype=self._hidden_states_dtype,
@@ -10402,7 +10455,9 @@ class TPUModelRunner(GPUModelRunner):
                 so.num_scheduled_tokens = {rid: 1 + K}
                 so.total_num_scheduled_tokens = 1 + K
                 so.num_spec_tokens_to_schedule = K
-                so.scheduled_spec_decode_tokens = {rid: [int(x) for x in list(cur)[:K]]}
+                so.scheduled_spec_decode_tokens = {
+                    rid: [int(x) for x in (list(cur) + [0] * K)[:K]]
+                }
                 assert self.execute_model(so) is None
                 self.sample_tokens(None)
                 d = self.take_draft_token_ids()

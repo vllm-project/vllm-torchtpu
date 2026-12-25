@@ -242,6 +242,10 @@ def _make_runner(
         runner
     )
     runner._bounded_replay = bounded_replay.BoundedReplayTracker()
+    runner._min_tokens = min_tokens.MinTokensTracker()
+    runner._can_skip_grammar_rows = types.MethodType(
+        TPUModelRunner._can_skip_grammar_rows, runner
+    )
     runner._needs_host_schedule = False
     runner._token_lookback = None
     runner._prepare_async_token_substitution_indices = lambda *_args, **_kwargs: (
@@ -298,6 +302,8 @@ def _make_runner(
         token_ids_cpu=token_ids_cpu.numpy(),
         token_ids_cpu_tensor=token_ids_cpu,
         block_table=[_BlockTable(block_tables)],
+        max_num_logprobs=None,
+        logprob_token_ids={},
     )
     runner.input_batch = input_batch
 
