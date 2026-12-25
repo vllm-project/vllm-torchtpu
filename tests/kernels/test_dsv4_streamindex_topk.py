@@ -26,6 +26,7 @@ import pytest
 # function rather than the submodule, so it is imported by name here.
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     KVLayout,
+    select_with_prefill_page_window,
     streamindex_topk,
 )
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import (
@@ -1652,3 +1653,83 @@ def test_static_verify_segment_matches_mixed_pass(
             atol=0.3,
             err_msg=f"row {row}: scores differ from naive reference",
         )
+
+
+@pytest.mark.parametrize("num_tokens", [256, 1024])
+def test_prefill_page_window_matches_full_width(num_tokens):
+    """Running `streamindex_topk` through `select_with_prefill_page_window` on
+    a 1,024-token SAL cache wider than 64 pages matches the full-width kernel
+    bit-for-bit on fitting mixed/boundary batches and on over-limit fallback."""
+    page_size, window_pages, pages_per_seq = 1024, 64, 68
+    num_seqs, topk, h_i, d_i = 3, 2048, 4, 128
+    num_pages = num_seqs * pages_per_seq
+
+    rng = np.random.default_rng(123)
+    q = jnp.asarray(
+        rng.standard_normal((num_tokens, h_i, d_i)), dtype=jnp.float8_e4m3fn
+    )
+    weights = jnp.asarray(rng.uniform(-1.5, 1.5, (num_tokens, h_i)), dtype=jnp.float32)
+
+    # Build a fragmented SAL cache directly in vectorized JAX so every
+    # (seq, logical_page) points to a distinct physical page.
+    kv_f32 = jax.random.normal(jax.random.key(7), (num_pages, page_size, d_i))
+    quant, scale = quantize_fp8_ue8m0(kv_f32, d_i)
+    width = align_to(d_i + d_i // 128, 128)
+    record = jnp.concatenate([_to_byte_lane(quant), _to_byte_lane(scale)], axis=-1)
+    record = jnp.pad(record, ((0, 0), (0, 0), (0, width - record.shape[-1])))
+    cache_has = record.reshape(num_pages, page_size // 4, 4, width)
+    cache_sal = convert_cache_to_seq_along_lane(cache_has, d_i)
+
+    page_table = (
+        rng.permutation(num_pages).astype(np.int32).reshape(num_seqs, pages_per_seq)
+    )
+    full_page_indices = jnp.asarray(page_table.ravel())
+    narrow_page_indices = jnp.asarray(page_table[:, :window_pages].ravel())
+    # 1 decode token + multi-token prefill + trailing padding rows in the bucket.
+    prefill_end = min(num_tokens, 193)
+    cu_q_lens = jnp.array([0, 1, prefill_end, prefill_end], dtype=jnp.int32)
+    distribution = jnp.array([1, 1, 2], dtype=jnp.int32)
+
+    def _run(page_ids, seq_lens):
+        return streamindex_topk(
+            q,
+            weights,
+            cache_sal,
+            seq_lens,
+            page_ids,
+            cu_q_lens,
+            distribution,
+            k=topk,
+            compression_ratio=1,
+            num_kv_pages_per_block=(2, 2, 2),
+            num_queries_per_block=(1, 128, 128),
+            enable_early_exit=True,
+            kv_layout=_SAL,
+        )
+
+    @jax.jit
+    def _run_windowed(seq_lens):
+        return select_with_prefill_page_window(
+            lambda p: _run(p, seq_lens),
+            full_page_indices,
+            seq_lens,
+            distribution,
+            page_size=page_size,
+            window_pages=window_pages,
+        )
+
+    # 1. Mixed batch hitting the exact 65,536-token inclusive boundary, with a
+    # stale over-limit length in the inactive slot.
+    fitting_lens = jnp.array([49152, 65536, pages_per_seq * page_size], dtype=jnp.int32)
+    full_fitting = np.asarray(_run(full_page_indices, fitting_lens))
+    narrow_fitting = np.asarray(_run(narrow_page_indices, fitting_lens))
+    windowed_fitting = np.asarray(_run_windowed(fitting_lens))
+    _verify_padding_at_end(narrow_fitting)
+    np.testing.assert_array_equal(narrow_fitting, full_fitting)
+    np.testing.assert_array_equal(windowed_fitting, full_fitting)
+
+    # 2. One token past the 65,536-token boundary falls back to full width.
+    overflow_lens = jnp.array([49152, 65537, 0], dtype=jnp.int32)
+    full_overflow = np.asarray(_run(full_page_indices, overflow_lens))
+    windowed_overflow = np.asarray(_run_windowed(overflow_lens))
+    np.testing.assert_array_equal(windowed_overflow, full_overflow)

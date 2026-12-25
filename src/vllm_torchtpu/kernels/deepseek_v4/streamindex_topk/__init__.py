@@ -49,6 +49,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import 
     cp_rank_as_data,
     get_kv_cache_shape,
     indexer_kv_layout,
+    select_with_prefill_page_window,
     streamindex_topk,
     streamindex_topk_dcp,
 )
@@ -81,6 +82,7 @@ __all__ = [
     "indexer_kv_layout",
     "scatter_rows",
     "scatter_rows_reference",
+    "select_with_prefill_page_window",
     "streamindex_topk",
     "streamindex_topk_dcp",
 ]

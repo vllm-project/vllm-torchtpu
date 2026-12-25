@@ -2228,3 +2228,184 @@ def test_indexer_k_append_xla_writes_every_row_in_place():
             k_packed[t]
         )
     np.testing.assert_array_equal(out, expected)
+
+
+@pytest.mark.parametrize(
+    (
+        "num_tokens",
+        "topk",
+        "layout_name",
+        "page_size",
+        "bkv_p",
+        "chip_version",
+        "expected",
+    ),
+    [
+        (256, 2048, "SEQ_ALONG_LANE", 1024, (2, 2, 2), "TPU_7X", True),
+        (1024, 2048, "SEQ_ALONG_LANE", 1024, (2, 2, 2), "TPU_7X", True),
+        (256, 2048, "SEQ_ALONG_LANE", 1024, (2, 2, 2), "TPU_V6E", False),
+        (256, 2048, "SEQ_ALONG_LANE", 1024, (2, 2, 2), None, False),
+        (128, 2048, "SEQ_ALONG_LANE", 1024, (2, 2, 2), "TPU_7X", False),
+        (256, 1024, "SEQ_ALONG_LANE", 1024, (2, 2, 2), "TPU_7X", False),
+        (256, 2048, "HEAD_ALONG_SUBLANE", 1024, (2, 2, 2), "TPU_7X", False),
+        (256, 2048, "SEQ_ALONG_LANE", 256, (2, 2, 2), "TPU_7X", False),
+        (256, 2048, "SEQ_ALONG_LANE", 1024, (2, 2, 8), "TPU_7X", False),
+    ],
+)
+def test_uses_prefill_page_window_envelope(
+    monkeypatch,
+    num_tokens,
+    topk,
+    layout_name,
+    page_size,
+    bkv_p,
+    chip_version,
+    expected,
+):
+    """`_uses_prefill_page_window` admits only the validated TPU7x SAL
+    1,024-token page envelope and rejects other chips, layouts, and shapes."""
+    import jax.numpy as jnp
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
+        KVLayout,
+        get_kv_cache_shape,
+    )
+    from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op
+
+    if chip_version is None:
+
+        def _raise_cpu():
+            raise ValueError("Unsupported TPU device kind: cpu")
+
+        monkeypatch.setattr(mla_attention_op.pltpu, "get_tpu_info", _raise_cpu)
+    else:
+        info = pltpu.get_tpu_info_for_chip(getattr(pltpu.ChipVersion, chip_version), 1)
+        monkeypatch.setattr(mla_attention_op.pltpu, "get_tpu_info", lambda: info)
+
+    layout = KVLayout[layout_name]
+    cache_kv = jnp.zeros(get_kv_cache_shape(2, page_size, 128, layout), dtype=jnp.uint8)
+    assert (
+        mla_attention_op._uses_prefill_page_window(
+            num_tokens=num_tokens,
+            topk=topk,
+            kv_layout=layout,
+            cache_kv=cache_kv,
+            kv_pages_per_block=bkv_p,
+        )
+        is expected
+    )
+
+
+def test_build_streamidx_op_dispatches_prefill_page_window(monkeypatch):
+    """`_build_streamidx_op` routes qualifying TPU7x calls through the 64-page
+    window while leaving `indexer_k_append` on the full table and assigning
+    disjoint scheduling-group slots across cond branches when chunked."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
+        KVLayout,
+        get_kv_cache_shape,
+    )
+    from vllm_torchtpu.layers.adapter.custom_ops import mla_attention_op
+
+    _patch_default_indexer_sal_env(monkeypatch)
+    monkeypatch.setattr(mla_attention_op, "_INDEXER_KV_CACHE_FALLBACK_LOGGED", set())
+    monkeypatch.setattr(mla_attention_op, "_INDEXER_KV_CACHE_INFO_LOGGED", set())
+    tpu7x = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(mla_attention_op.pltpu, "get_tpu_info", lambda: tpu7x)
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+    monkeypatch.setattr(envs, "TPU_STREAMIDX_CHUNK_TOKENS", 64)
+    monkeypatch.setattr(envs, "TPU_STREAMIDX_SMALL_BUCKET_BQ", None)
+    monkeypatch.setattr(envs, "TPU_STREAMIDX_SMALL_BUCKET_BKVP", None)
+    monkeypatch.setattr(
+        mla_attention_op, "get_current_vllm_config_or_none", lambda: None
+    )
+
+    def _fake_init(self, *_a, **_kw):
+        torch.nn.Module.__init__(self)
+        self.topk_tokens = 2048
+        self.k_cache = SimpleNamespace(prefix="model.layers.3.indexer.k_cache")
+
+    monkeypatch.setattr(mla_attention_op.SparseAttnIndexer, "__init__", _fake_init)
+
+    captured = {}
+
+    def _capture_jax_op(_name, fn, **_kwargs):
+        captured["fn"] = fn
+        op = MagicMock()
+        op.register_fake = MagicMock()
+        return op
+
+    monkeypatch.setattr(mla_attention_op.pallas, "jax_op", _capture_jax_op)
+
+    num_seqs, pages = 3, 96
+    append_widths: list[int] = []
+    topk_calls: list[tuple[int, int | None]] = []
+
+    def _fake_append(cache_kv, _k_packed, _seq_lens, page_indices, _cu_q_lens, **_kw):
+        append_widths.append(page_indices.shape[0])
+        return cache_kv
+
+    def _fake_topk(
+        _q,
+        _weights,
+        _cache_kv,
+        _seq_lens,
+        page_indices,
+        *,
+        scheduling_group_slot,
+        **_kw,
+    ):
+        topk_calls.append((page_indices.shape[0], scheduling_group_slot))
+        view = page_indices.reshape(num_seqs, -1)
+        return jnp.pad(view, ((0, 0), (0, pages - view.shape[1])), constant_values=-1)
+
+    monkeypatch.setattr(mla_attention_op, "indexer_k_append", _fake_append)
+    monkeypatch.setattr(mla_attention_op, "streamindex_topk", _fake_topk)
+
+    mla_attention_op.VllmTPUSparseAttnIndexer()
+    run = jax.jit(captured["fn"])
+
+    table = (
+        np.random.default_rng(7).permutation(num_seqs * pages).reshape(num_seqs, pages)
+    )
+    q_bytes = jnp.zeros((256, 4, 128), dtype=jnp.uint8)
+    weights = jnp.zeros((256, 4), dtype=jnp.float32)
+    cache_kv = jnp.zeros(
+        get_kv_cache_shape(2, 1024, 128, KVLayout.SEQ_ALONG_LANE), dtype=jnp.uint8
+    )
+    k_packed = jnp.zeros((256, 129), dtype=jnp.uint8)
+    page_indices = jnp.asarray(table.ravel(), dtype=jnp.int32)
+    cu_q_lens = jnp.array([0, 128, 256, 256], dtype=jnp.int32)
+
+    for lengths, dist, expected_pages in (
+        ([65536, 49152, 1048576], [0, 0, 2], 64),
+        ([49152, 65537, 0], [0, 0, 2], pages),
+        ([49152, 49152, 0], [2, 2, 2], pages),
+    ):
+        _, actual = run(
+            q_bytes,
+            weights,
+            cache_kv,
+            k_packed,
+            jnp.array(lengths, dtype=jnp.int32),
+            page_indices,
+            cu_q_lens,
+            jnp.array(dist, dtype=jnp.int32),
+        )
+        expected = table.copy()
+        expected[:, expected_pages:] = -1
+        np.testing.assert_array_equal(np.asarray(actual), expected)
+
+    assert append_widths == [num_seqs * pages]
+    assert {w for w, _ in topk_calls} == {num_seqs * 64, num_seqs * pages}
+    slots_by_width = dict(topk_calls)
+    assert slots_by_width[num_seqs * pages] == 3
+    assert (
+        slots_by_width[num_seqs * 64]
+        == mla_attention_op.streamidx_config.MAX_SCHEDULING_GROUP_SLOT - 3
+    )
