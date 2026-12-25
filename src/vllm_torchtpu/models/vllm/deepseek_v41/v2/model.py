@@ -227,6 +227,15 @@ def _replay_bounds(plan, positions, reuse: dict):
     return _reused(reuse, "bounds", key, bounds)
 
 
+def _decoder_tokens_across_dp(across_dp: torch.Tensor, num_tokens: int, reuse: dict):
+    """Every DP rank's decoder token count, ``num_tokens``, as ``across_dp``'s
+    device tensor: built once per count, not by a device program per step."""
+    key = (num_tokens, across_dp.shape, across_dp.dtype, across_dp.device)
+    return _reused(
+        reuse, "tokens_across_dp", key, lambda: torch.full_like(across_dp, num_tokens)
+    )
+
+
 def _gather_replay_inputs(gather, *tensors):
     """``tensor[gather]`` for each decoder input; None stays None."""
     return tuple(
@@ -587,7 +596,8 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
 
     @cached_property
     def _replay_upload(self) -> dict:
-        """Last decoder replay plan tensors (``_replay_rows``, ``_replay_bounds``)."""
+        """Last decoder replay tensors (``_replay_rows``, ``_replay_bounds``,
+        ``_decoder_tokens_across_dp``)."""
         return {}
 
     @cached_property
@@ -1221,9 +1231,10 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             dp_metadata=(
                 replace(
                     context.dp_metadata,
-                    num_tokens_across_dp_cpu=torch.full_like(
+                    num_tokens_across_dp_cpu=_decoder_tokens_across_dp(
                         context.dp_metadata.num_tokens_across_dp_cpu,
                         decoder_positions.shape[0],
+                        self._replay_upload,
                     ),
                     local_sizes=None,
                 )
