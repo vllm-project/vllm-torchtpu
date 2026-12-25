@@ -534,3 +534,79 @@ def test_kv_twin_groups_container_mutation_tracking_and_idempotent_writes():
         coord.remove_skipped_blocks("r1", 16)
         assert tc.ran == prev_ran + 1
         assert len(call_log[1]) == prev_twin_calls + 1
+
+
+def test_kv_twin_groups_partial_tail_block_caching(monkeypatch):
+    """Partial-tail block caching (block_size = 2 * hash_block_size, prompt
+    ending mid-block) must register entries for all twin groups so a subsequent
+    request gets the same prefix hit as with twins off."""
+    init_none_hash(sha256)
+    hash_block_size = 16
+    block_size = 32
+
+    def _run_partial_tail(enable_twins: bool):
+        orig_init = KVCacheManager.__init__
+        monkeypatch.setattr(KVCacheManager, "__init__", orig_init)
+        monkeypatch.setattr(KVCacheManager, "_tpu_twin_patch", False, raising=False)
+        if enable_twins:
+            assert (
+                kv_twin_groups.patch_kv_cache_manager_for_twins(_make_vllm_config(True))
+                is True
+            )
+        config = KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroupSpec(
+                    [f"full_{i}"],
+                    FullAttentionSpec(
+                        block_size=block_size,
+                        num_kv_heads=2,
+                        head_size=64,
+                        dtype=torch.bfloat16,
+                    ),
+                )
+                for i in range(3)
+            ],
+        )
+        mgr = KVCacheManager(
+            kv_cache_config=config,
+            max_model_len=256,
+            scheduler_block_size=block_size,
+            hash_block_size=hash_block_size,
+            enable_caching=True,
+        )
+        hasher = get_request_block_hasher(hash_block_size, sha256)
+        prompt = list(range(20))  # Ends mid-block (16 < 20 < 32).
+
+        mgr.new_step_starts()
+        r1 = Request(
+            "r1",
+            list(prompt),
+            SamplingParams(max_tokens=8),
+            None,
+            block_hasher=hasher,
+        )
+        computed1, num_hit1 = mgr.get_computed_blocks(r1)[:2]
+        assert num_hit1 == 0
+        assert mgr.allocate_slots(r1, len(prompt), num_hit1, computed1) is not None
+        r1.num_computed_tokens = len(prompt)
+
+        mgr.new_step_starts()
+        r2 = Request(
+            "r2",
+            list(prompt),
+            SamplingParams(max_tokens=8),
+            None,
+            block_hasher=hasher,
+        )
+        computed2, num_hit2 = mgr.get_computed_blocks(r2)[:2]
+        mgr.free(r1)
+        return num_hit2, getattr(mgr.coordinator, "_tpu_twins", None)
+
+    off_hit, off_tc = _run_partial_tail(False)
+    on_hit, on_tc = _run_partial_tail(True)
+    assert off_tc is None
+    assert on_tc is not None
+    assert off_hit == hash_block_size
+    assert on_hit == off_hit
