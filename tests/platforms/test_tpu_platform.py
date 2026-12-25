@@ -246,22 +246,16 @@ def test_prepare_singlehost_tpu_env_leaves_embedded_host_env_alone(
 @pytest.mark.parametrize("embedded", [False, True])
 def test_configure_torchtpu_eager_mode_spares_embedded_host(monkeypatch, embedded):
     """The eager mode is process-global; an embedded engine leaves it alone."""
-    from torch_tpu._internal import execution_mode
+    from torch import tpu
 
     monkeypatch.delenv("TPU_KERNEL_ITER_MODE", raising=False)
     monkeypatch.setenv("TPU_VLLM_EMBEDDED_ENGINE", "1" if embedded else "0")
-    monkeypatch.setattr(
-        execution_mode, "eager_mode", execution_mode.EagerMode.DEFER_NEVER
-    )
+    monkeypatch.setattr(tpu, "eager_mode", tpu.EagerMode.DEFER_NEVER)
 
     tpu_platform._configure_torchtpu_eager_mode()
 
-    expected = (
-        execution_mode.EagerMode.DEFER_NEVER
-        if embedded
-        else execution_mode.EagerMode.DEFER_AND_FUSE
-    )
-    assert execution_mode.eager_mode == expected
+    expected = tpu.EagerMode.DEFER_NEVER if embedded else tpu.EagerMode.DEFER_AND_FUSE
+    assert tpu.eager_mode == expected
 
 
 @pytest.mark.parametrize("inherited_endpoint", [False, True])
