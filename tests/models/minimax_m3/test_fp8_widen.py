@@ -250,6 +250,7 @@ def test_widen_kernels_compile_for_tpu7x(rows, n):
     "rows,k,n",
     [
         # TP8 shared expert gate_up / down, dense gate_up / down, o_proj, qkv
+        # (2688 columns: TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ at DCP8)
         (r, k, n)
         for k, n in (
             (6144, 768),
@@ -258,8 +259,9 @@ def test_widen_kernels_compile_for_tpu7x(rows, n):
             (1536, 6144),
             (1024, 6144),
             (6144, 1536),
+            (6144, 2688),
         )
-        for r in (16, 64, 96, 128, 192, 448, 512)
+        for r in (16, 64, 96, 128, 192, 256, 448, 480, 512)
     ],
 )
 def test_scoped_limits_compile_for_tpu7x(rows, k, n):
