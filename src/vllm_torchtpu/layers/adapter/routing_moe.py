@@ -1026,8 +1026,11 @@ def _swap_slots_fn(mesh, split: int, masks: tuple[int, ...]):
 @functools.cache
 def _build_swap_op(mesh, split: int, masks: tuple[int, ...], param: str):
     sharded = PartitionSpec(EP_AXIS_NAME)
+    # A distinct name per pairing: ops registered under one name share a
+    # dispatch entry.
+    pairings = "_".join(map(str, masks))
     return pallas.jax_op(
-        f"{ROUTING_MOE_OP_NAME}_split{split}_swap_{param}_r{len(masks)}",
+        f"{ROUTING_MOE_OP_NAME}_split{split}_swap_{param}_m{pairings}",
         _swap_slots_fn(mesh, split, masks),
         mesh=mesh,
         input_partition_specs=(sharded, sharded, PartitionSpec(), PartitionSpec()),
@@ -1053,25 +1056,23 @@ def swap_groups(layer) -> tuple[int, tuple[int, ...]]:
 
 def swap_expert_slots(layer, slots, active) -> None:
     """Run the swap rounds slots, active [rounds, groups]
-    (routing_moe_eplb.schedule, padded here to whole sweeps of `swap_groups`)
-    on the layer's expert parameters; with no rounds, one sweep that moves
-    nothing (to compile the op)."""
+    (routing_moe_eplb.schedule: round r pairs the groups by
+    `swap_groups`' mask r % sweep) on the layer's expert parameters. A round
+    with no swap is skipped: each round that runs moves one slot of every
+    device (a group without a swap sends its slot back to itself)."""
     _, split = _ep_and_split(layer)
-    groups, masks = swap_groups(layer)
-    sweep = len(masks)
-    rounds = max(1, -(-len(slots) // sweep)) * sweep
-    plan_slots = np.zeros((rounds, groups), np.int32)
-    plan_active = np.zeros((rounds, groups), np.int32)
-    plan_slots[: len(slots)] = slots
-    plan_active[: len(active)] = active
+    _, masks = swap_groups(layer)
     mesh = build_ep_mesh()
     device = layer.w13_weight.device
     shard = getattr(layer, ROUTING_MOE_EP_SHARD_IDX_ATTR)
-    for start in range(0, rounds, sweep):
+    for r in range(len(slots)):
+        if not np.any(active[r]):
+            continue
         plan = (
-            torch.tensor(plan_slots[start : start + sweep], device=device),
-            torch.tensor(plan_active[start : start + sweep], device=device),
+            torch.tensor(slots[r : r + 1], dtype=torch.int32, device=device),
+            torch.tensor(active[r : r + 1], dtype=torch.int32, device=device),
         )
+        mask = (masks[r % len(masks)],)
         # One parameter at a time: each swap returns a new copy of it.
         for name in (
             "w13_weight",
@@ -1080,7 +1081,7 @@ def swap_expert_slots(layer, slots, active) -> None:
             "w2_weight_scale_inv",
         ):
             param = getattr(layer, name)
-            op = _build_swap_op(mesh, split, masks, name)
+            op = _build_swap_op(mesh, split, mask, name)
             param.data.copy_(op(param, shard, *plan))
 
 

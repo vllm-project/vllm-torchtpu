@@ -42,6 +42,7 @@ break the other way once they trade slots.
 """
 
 import dataclasses
+import time
 
 import numpy as np
 import torch
@@ -278,12 +279,14 @@ def setup(models) -> None:
             envs.TPU_ROUTING_MOE_EPLB_STEPS,
         )
     else:
-        # Compile the swap and the router permutation now and run a trade of
-        # two slots there and back, so the collectives run before serving.
-        groups, _ = routing_moe.swap_groups(_layers[0].layer)
+        # Compile the swap of every group pairing and the router permutation
+        # now, and run each pairing's trade of two slots there and back, so
+        # every collective runs before serving.
+        groups, masks = routing_moe.swap_groups(_layers[0].layer)
         per = _layers[0].layer.global_num_experts // groups
-        for _ in range(2):
-            _apply(_layers[0], [(0, per)])
+        trades = [(0, mask * per) for mask in masks]
+        _apply(_layers[0], trades)
+        _apply(_layers[0], trades[::-1])
         logger.info(
             "Routing MoE expert balancing: %d layers, after %d steps then at "
             "doubling intervals, up to %d swaps per layer",
@@ -358,6 +361,7 @@ def step() -> None:
     from vllm_torchtpu.layers.adapter import routing_moe
 
     moved = 0
+    start = time.perf_counter()
     # Nothing of the steps before may still run beside the swaps' collectives.
     synchronize_device()
     for entry, counts in zip(_layers, _read_counts()):
@@ -371,4 +375,9 @@ def step() -> None:
             _apply(entry, swaps)
             moved += len(swaps)
     synchronize_device()
-    logger.info("Routing MoE expert balancing at step %d: %d swaps", _steps, moved)
+    logger.info(
+        "Routing MoE expert balancing at step %d: %d swaps in %.2f s",
+        _steps,
+        moved,
+        time.perf_counter() - start,
+    )

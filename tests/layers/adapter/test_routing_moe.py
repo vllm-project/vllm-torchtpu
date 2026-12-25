@@ -1258,3 +1258,23 @@ def test_fused_front_matches_the_separate_kernels_bitwise(
     got, want = np.asarray(got, np.float32), np.asarray(want, np.float32)
     np.testing.assert_array_equal(got[padding], 0.0)
     np.testing.assert_array_equal(got, want)
+
+
+def test_swap_ops_of_different_pairings_have_different_names():
+    """Each group pairing's swap is its own op: ops registered under one name
+    share a dispatch entry, so one pairing's would run for all."""
+    names = []
+
+    def jax_op(name, fn, **_kwargs):
+        names.append(name)
+        return SimpleNamespace(name=name)
+
+    bridge._build_swap_op.cache_clear()
+    with patch.object(bridge.pallas, "jax_op", jax_op):
+        # Hashable, as functools.cache needs.
+        mesh = type("Mesh", (), {"shape": {bridge.EP_AXIS_NAME: 32}})()
+        for mask in range(1, 16):
+            bridge._build_swap_op(mesh, 2, (mask,), "w13_weight")
+        bridge._build_swap_op(mesh, 2, (1,), "w2_weight")
+    bridge._build_swap_op.cache_clear()
+    assert len(set(names)) == len(names) == 16
