@@ -62,66 +62,13 @@ def test_fp8_config_rejects_store_dtype():
     ],
 )
 def test_fp8_routed_experts_checkpoint_allocation(
-    monkeypatch, block_size, shard_size, deepseek_v4
+    make_fp8_experts, block_size, shard_size, deepseek_v4
 ):
     """Exercise upstream construction and loading with TPU checkpoint geometry."""
     from math import gcd
-    from types import SimpleNamespace
-
-    from vllm.config import set_current_vllm_config
-    from vllm.model_executor.layers.fused_moe import RoutedExperts
-    from vllm.model_executor.layers.fused_moe.config import (
-        FusedMoEConfig,
-        FusedMoEParallelConfig,
-        MoEActivation,
-        RoutingMethodType,
-    )
-    from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
 
     from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
 
-    parallel = FusedMoEParallelConfig(
-        tp_size=2,
-        pcp_size=1,
-        dp_size=1,
-        ep_size=1,
-        tp_rank=1,
-        pcp_rank=0,
-        dp_rank=0,
-        ep_rank=0,
-        sp_size=1,
-        use_ep=False,
-        all2all_backend="allgather_reducescatter",
-        enable_eplb=False,
-    )
-    config = FusedMoEConfig(
-        num_experts=2,
-        experts_per_token=1,
-        hidden_dim=256,
-        intermediate_size=2 * shard_size,
-        num_local_experts=2,
-        num_logical_experts=2,
-        activation=MoEActivation.SILU,
-        device=torch.device("cpu"),
-        routing_method=RoutingMethodType.Renormalize,
-        moe_parallel_config=parallel,
-        in_dtype=torch.bfloat16,
-    )
-    expert_map = ExpertMapManager(
-        max_num_batched_tokens=16,
-        top_k=1,
-        global_num_experts=2,
-        num_redundant_experts=0,
-        num_expert_group=None,
-        moe_parallel_config=parallel,
-        placement_strategy="linear",
-        enable_eplb=False,
-    )
-    monkeypatch.setattr(
-        "vllm.model_executor.layers.quantization.fp8."
-        "get_tensor_model_parallel_world_size",
-        lambda: 2,
-    )
     quant_cls = VllmFp8Config
     if deepseek_v4:
         from vllm_torchtpu.layers.adapter.quantization.deepseek_v4_fp8 import (
@@ -134,18 +81,7 @@ def test_fp8_routed_experts_checkpoint_allocation(
         activation_scheme="dynamic",
         weight_block_size=block_size,
     )
-    quant.vllm_config = SimpleNamespace(
-        parallel_config=SimpleNamespace(enable_expert_parallel=False),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(expert_dtype="fp8")),
-    )
-    with set_current_vllm_config(quant.vllm_config):
-        layer = RoutedExperts(
-            layer_name="model.layers.0.mlp.experts",
-            params_dtype=torch.bfloat16,
-            moe_config=config,
-            quant_config=quant,
-            expert_map_manager=expert_map,
-        )
+    layer = make_fp8_experts(quant, shard_size)
 
     assert isinstance(layer.quant_method, VllmFp8MoEMethodTPU)
     eff_block = gcd(128, shard_size) if block_size else None
@@ -196,6 +132,21 @@ def test_fp8_routed_experts_tp_shard_loading(monkeypatch, tp_size, full_inter):
     shard = full_inter // tp_size
     padded = (shard + 127) // 128 * 128
     n_blocks = (full_inter + 127) // 128
+    from vllm.distributed import parallel_state
+
+    monkeypatch.setattr(
+        parallel_state,
+        "_TP",
+        SimpleNamespace(world_size=tp_size, rank_in_group=0),
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.get_tensor_model_parallel_world_size",
+        lambda: tp_size,
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_tensor_model_parallel_world_size",
+        lambda: tp_size,
+    )
     monkeypatch.setattr(
         "vllm.model_executor.layers.quantization.fp8."
         "get_tensor_model_parallel_world_size",
@@ -273,6 +224,7 @@ def test_fp8_routed_experts_tp_shard_loading(monkeypatch, tp_size, full_inter):
         quant.vllm_config = SimpleNamespace(
             parallel_config=SimpleNamespace(enable_expert_parallel=False),
             model_config=SimpleNamespace(hf_config=SimpleNamespace(expert_dtype="fp8")),
+            load_config=SimpleNamespace(load_format="auto"),
         )
         with set_current_vllm_config(quant.vllm_config):
             layer = RoutedExperts(
@@ -328,16 +280,17 @@ def test_fp8_routed_experts_tp_shard_loading(monkeypatch, tp_size, full_inter):
         (16, 1024, [64, 64]),  # Qwen3.5-397B shared geometry: shard 64.
         (8, 768, [32, 32]),  # Shard 96: the smallest block still allowed.
         (2, 512, [128, 128]),  # Shard 256: whole blocks, nothing to refine.
-        (16, 640, None),  # Shard 40: gcd 8 < 32, refused.
+        (16, 640, [8, 8]),  # Lossless load-time refinement for shard 40.
     ],
 )
 def test_fp8_routed_experts_block_refine(
     monkeypatch, tp_size, full_inter, expected_block
 ):
-    """Sub-block shards use upstream's refine: blocks under 32 are refused."""
+    """Sub-block shards retain the checkpoint scales before runtime padding."""
     from types import SimpleNamespace
 
     from vllm.config import set_current_vllm_config
+    from vllm.distributed import parallel_state
     from vllm.model_executor.layers.fused_moe import RoutedExperts
     from vllm.model_executor.layers.fused_moe.config import (
         FusedMoEConfig,
@@ -347,6 +300,19 @@ def test_fp8_routed_experts_block_refine(
     )
     from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
 
+    monkeypatch.setattr(
+        parallel_state,
+        "_TP",
+        SimpleNamespace(world_size=tp_size, rank_in_group=0),
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.get_tensor_model_parallel_world_size",
+        lambda: tp_size,
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_tensor_model_parallel_world_size",
+        lambda: tp_size,
+    )
     monkeypatch.setattr(
         "vllm.model_executor.layers.quantization.fp8."
         "get_tensor_model_parallel_world_size",
@@ -397,6 +363,7 @@ def test_fp8_routed_experts_block_refine(
     quant.vllm_config = SimpleNamespace(
         parallel_config=SimpleNamespace(enable_expert_parallel=False),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(expert_dtype="fp8")),
+        load_config=SimpleNamespace(load_format="auto"),
     )
 
     def build():
@@ -719,6 +686,255 @@ class TestFp8LinearSubBlockTP:
             )
 
 
+def _fp8_config(block_size):
+    return VllmFp8Config(
+        is_checkpoint_fp8_serialized=True,
+        activation_scheme="dynamic",
+        weight_block_size=block_size,
+    )
+
+
+@pytest.mark.cpu_test
+def test_fp8_tp_rejects_partial_checkpoint_block(make_fp8_experts):
+    # A whole I=800 checkpoint has a partial scale block. Refining its ceil
+    # scale grid then evenly slicing it would silently misassign TP scales.
+    with pytest.raises(ValueError, match="checkpoint dimensions"):
+        make_fp8_experts(_fp8_config([128, 128]), 100, tp_size=8, tp_rank=0)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "intermediate,tp_size",
+    [(512, 2), (384, 2), (640, 1), (640, 2), (640, 4), (640, 8), (768, 3), (800, 1)],
+)
+def test_fp8_tp_shards_reconstruct_checkpoint(
+    make_fp8_experts, monkeypatch, intermediate, tp_size
+):
+    """Every rank must load all its scale blocks, including split block edges."""
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+        _process_fp8_moe_weights,
+        _quantize_and_format_single_moe_weight,
+    )
+    from vllm_torchtpu.layers.core.quantization import dequantize_tensor
+
+    local = intermediate // tp_size
+    full = torch.arange(intermediate * 256).reshape(intermediate, 256)
+    full = (full % 7 - 3).to(torch.float8_e4m3fn)
+    # Powers of two keep dequantization exact and expose wrong block ownership.
+    scales = 2.0 ** (torch.arange((intermediate + 127) // 128 * 2).reshape(-1, 2) % 5)
+    expected = (
+        full.float()
+        * scales.repeat_interleave(128, 0).repeat_interleave(128, 1)[:intermediate]
+    )
+    gates, downs = [], []
+    for rank in range(tp_size):
+        layer = make_fp8_experts(
+            _fp8_config([128, 128]), local, tp_size=tp_size, tp_rank=rank
+        )
+        for name, weight, scale in (
+            ("gate", full, scales),
+            ("up", full, scales),
+            ("down", full.t().contiguous(), scales.t().contiguous()),
+        ):
+            list(
+                layer.load_weights(
+                    iter(
+                        [
+                            (f"0.{name}_proj.weight", weight),
+                            (f"0.{name}_proj.weight_scale_inv", scale),
+                        ]
+                    )
+                )
+            )
+        gate = dequantize_tensor(
+            layer.w13_weight[:1], layer.w13_weight_scale_inv[:1], axis=(1, 2)
+        )[0]
+        down = dequantize_tensor(
+            layer.w2_weight[:1], layer.w2_weight_scale_inv[:1], axis=(1, 2)
+        )[0]
+        padded = layer.w2_weight.shape[-1]
+        torch.testing.assert_close(
+            gate[padded : padded + local],
+            expected[rank * local : (rank + 1) * local],
+            rtol=0,
+            atol=0,
+        )
+        gates.append(gate[:local])
+        downs.append(down[:, :local])
+        # Observe the FP32 tensor before runtime requantization; this also checks
+        # no rank-dependent padding mask discards real neurons after loading.
+        observed = {}
+
+        def capture(w, *, name, observed=observed, **kwargs):
+            observed[name] = w[0].clone()
+            return _quantize_and_format_single_moe_weight(w, name=name, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "vllm_torchtpu.layers.adapter.quantization.fp8._quantize_and_format_single_moe_weight",
+                capture,
+            )
+            _process_fp8_moe_weights(
+                layer,
+                weight_block_size=tuple(layer.quant_method.moe_block_shape),
+                activation="silu",
+            )
+        torch.testing.assert_close(observed["w13"][:local], gates[-1], rtol=0, atol=0)
+        torch.testing.assert_close(observed["w2"][:, :local], downs[-1], rtol=0, atol=0)
+        runtime = _process_fp8_moe_weights(
+            layer,
+            weight_block_size=tuple(layer.quant_method.moe_block_shape),
+            activation="silu",
+        )
+        aligned = (local + 127) // 128 * 128
+        assert runtime[0].shape == (2, 256, 2 * aligned)
+        assert runtime[2].shape == (2, aligned, 256)
+        assert torch.count_nonzero(runtime[0][0, :, local:aligned].float()) == 0
+        assert torch.count_nonzero(runtime[0][0, :, aligned + local :].float()) == 0
+        assert torch.count_nonzero(runtime[2][0, local:].float()) == 0
+    torch.testing.assert_close(torch.cat(gates), expected, rtol=0, atol=0)
+    torch.testing.assert_close(torch.cat(downs, dim=1), expected.t(), rtol=0, atol=0)
+
+
+def _stub_moe_kernel_setup(monkeypatch):
+    """Stub the routing and kernel setup; return the layers it ran for."""
+    from vllm_torchtpu.layers.adapter import fused_moe_ep
+    from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
+
+    calls = []
+    monkeypatch.setattr(
+        fp8_mod.moe_routing,
+        "register_experts_start_buffer",
+        lambda layer, **kwargs: calls.append(layer),
+    )
+    monkeypatch.setattr(fp8_mod, "prebuild_fused_moe_kernel", lambda **kwargs: None)
+    monkeypatch.setattr(fused_moe_ep, "prebuild_fused_moe_ep", lambda *a, **k: None)
+    return calls
+
+
+def _runtime_params(layer):
+    return (
+        layer.w13_weight,
+        layer.w13_weight_scale_inv,
+        layer.w2_weight,
+        layer.w2_weight_scale_inv,
+    )
+
+
+def _compressed_tensors_channel_fp8_config():
+    from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+        VllmCompressedTensorsConfig,
+    )
+
+    return VllmCompressedTensorsConfig.from_config(
+        {
+            "config_groups": {
+                "group_0": {
+                    "weights": {"type": "float", "strategy": "channel"},
+                    "targets": ["Linear"],
+                }
+            },
+            "format": "float-quantized",
+            "quant_method": "compressed-tensors",
+        }
+    )
+
+
+_FP8_EXPERTS_CONFIGS = [
+    pytest.param(
+        lambda: VllmFp8Config(is_checkpoint_fp8_serialized=False),
+        torch.bfloat16,
+        id="online",
+    ),
+    pytest.param(
+        lambda: VllmFp8Config(
+            is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
+        ),
+        torch.float8_e4m3fn,
+        id="serialized_block_quant",
+    ),
+    pytest.param(
+        lambda: VllmFp8Config(
+            is_checkpoint_fp8_serialized=True, weight_block_size=None
+        ),
+        torch.float8_e4m3fn,
+        id="serialized_per_tensor",
+    ),
+    pytest.param(
+        _compressed_tensors_channel_fp8_config,
+        torch.float8_e4m3fn,
+        id="serialized_compressed_tensors_channel",
+    ),
+]
+
+
+@pytest.mark.parametrize("make_config, _expected_eager_dtype", _FP8_EXPERTS_CONFIGS)
+def test_fp8_experts_dummy_load(
+    make_fp8_experts, monkeypatch, make_config, _expected_eager_dtype
+):
+    """A dummy load allocates on meta, then vLLM processes the layer on its own."""
+    from vllm.config.load import LoadConfig
+    from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
+
+    calls = _stub_moe_kernel_setup(monkeypatch)
+    layer = make_fp8_experts(
+        make_config(),
+        256,
+        tp_size=1,
+        tp_rank=0,
+        load_format="dummy",
+    )
+    assert layer.quant_method.uses_meta_device
+    params = list(layer.parameters())
+    assert params
+    assert all(p.is_meta for p in params)
+
+    DummyModelLoader(LoadConfig(load_format="dummy")).load_weights(layer, None)
+
+    assert layer.w13_weight.dtype == torch.float8_e4m3fn
+    assert layer.w2_weight.dtype == torch.float8_e4m3fn
+    for param in _runtime_params(layer):
+        assert not param.is_meta
+        assert param.float().isfinite().all()
+    assert calls == [layer]
+
+    # The model-wide call after loading leaves the processed layer alone.
+    quantized = _runtime_params(layer)
+    layer.quant_method.process_weights_after_loading(layer)
+    assert calls == [layer]
+    for got, ref in zip(_runtime_params(layer), quantized):
+        assert got is ref
+
+
+@pytest.mark.parametrize("make_config, expected_eager_dtype", _FP8_EXPERTS_CONFIGS)
+def test_fp8_experts_real_load_is_eager(
+    make_fp8_experts, make_config, expected_eager_dtype
+):
+    """A real checkpoint keeps eager allocation (processed after loading)."""
+    layer = make_fp8_experts(make_config(), 256, tp_size=1, tp_rank=0)
+    assert not layer.quant_method.uses_meta_device
+    assert not layer.w13_weight.is_meta
+    assert layer.w13_weight.dtype == expected_eager_dtype
+
+
+@pytest.mark.parametrize("make_config, expected_eager_dtype", _FP8_EXPERTS_CONFIGS)
+def test_fp8_experts_load_eagerly_with_expert_placement(
+    make_fp8_experts, monkeypatch, make_config, expected_eager_dtype
+):
+    """TPU_EXPERT_PLACEMENT needs the whole checkpoint before any processing."""
+    monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "placement.json")
+    layer = make_fp8_experts(
+        make_config(),
+        256,
+        tp_size=1,
+        tp_rank=0,
+        load_format="dummy",
+    )
+    assert not layer.quant_method.uses_meta_device
+    assert not layer.w13_weight.is_meta
+    assert layer.w13_weight.dtype == expected_eager_dtype
+
+
 class FakeQuant:
     """Minimal quant config for testing."""
 
@@ -855,6 +1071,32 @@ class TestFp8MoEScaleReshape:
                     )
 
 
+def test_reshaped_tensors_leave_the_checkpoint_buffers():
+    """The transposed weight and the squeezed per-channel scale get buffers
+    of their own instead of being copied into the checkpoint's."""
+    out_dim, in_dim = 64, 128
+
+    layer = torch.nn.Module()
+    layer.logical_widths = None
+    layer.weight = torch.nn.Parameter(
+        torch.ones(out_dim, in_dim, dtype=torch.bfloat16).to(torch.float8_e4m3fn),
+        requires_grad=False,
+    )
+    layer.weight_scale = torch.nn.Parameter(
+        torch.ones(out_dim, 1, dtype=torch.float32), requires_grad=False
+    )
+    loaded = [layer.weight.untyped_storage(), layer.weight_scale.untyped_storage()]
+
+    method = VllmFp8LinearMethodTPU(FakeQuant(weight_block_size=None))
+    method.process_weights_after_loading(layer)
+
+    assert layer.weight.shape == (in_dim, out_dim)
+    assert layer.weight_scale.shape == (out_dim,)
+    runtime = [layer.weight.untyped_storage(), layer.weight_scale.untyped_storage()]
+    for new, old in zip(runtime, loaded):
+        assert new.data_ptr() != old.data_ptr()
+
+
 @pytest.mark.tpu_test
 class TestFp8LinearRuntimeQuant:
     """Tests for ullm-style runtime FP8 dense linear weights."""
@@ -875,6 +1117,10 @@ class TestFp8LinearRuntimeQuant:
         layer.logical_widths = None
         layer.weight = torch.nn.Parameter(weight_fp8, requires_grad=False)
         layer.weight_scale_inv = torch.nn.Parameter(scale_inv, requires_grad=False)
+        # create_weights registers weight_scale over the same data.
+        layer.weight_scale = torch.nn.Parameter(
+            layer.weight_scale_inv.data, requires_grad=False
+        )
 
         method = VllmFp8LinearMethodTPU(FakeQuant(weight_block_size=[block_h, block_w]))
         method.process_weights_after_loading(layer)
@@ -905,6 +1151,10 @@ class TestFp8LinearRuntimeQuant:
         layer.logical_widths = None
         layer.weight = torch.nn.Parameter(weight_fp8, requires_grad=False)
         layer.weight_scale_inv = torch.nn.Parameter(scale_inv, requires_grad=False)
+        # create_weights registers weight_scale over the same data.
+        layer.weight_scale = torch.nn.Parameter(
+            layer.weight_scale_inv.data, requires_grad=False
+        )
 
         method = VllmFp8LinearMethodTPU(FakeQuant(weight_block_size=[block_h, block_w]))
         method.process_weights_after_loading(layer)
@@ -1048,6 +1298,10 @@ class TestFp8LinearRuntimeQuant:
                 dtype=torch.float32,
             ),
             requires_grad=False,
+        )
+        # create_weights registers weight_scale over the same data.
+        layer.weight_scale = torch.nn.Parameter(
+            layer.weight_scale_inv.data, requires_grad=False
         )
 
         method = VllmFp8LinearMethodTPU(FakeQuant(weight_block_size=[block_h, block_w]))
@@ -1214,6 +1468,8 @@ class TestOnlineFp8Quantization:
         layer.moe_config.experts_per_token = 2
         layer.moe_config.moe_parallel_config.use_ep = False
         layer.renormalize = True
+        # Not counted (moe_routing_counts).
+        layer._tpu_routing_counts = None
 
         mock_routing = MagicMock(
             return_value=(torch.ones(4, 2), torch.zeros(4, 2, dtype=torch.int32))
@@ -1310,7 +1566,15 @@ if __name__ == "__main__":
 @pytest.mark.tpu_test
 class TestMoERequantizationChunks:
     """Requantizing a few experts at a time must give the whole-tensor
-    result."""
+    result, for the fp8 and fp4 MOE_REQUANTIZE_WEIGHT_DTYPE targets (FP4
+    chunks are joined as packed uint8 and unpacked once)."""
+
+    @pytest.fixture(params=["float8_e4m3fn", "fp4"])
+    def target(self, request, monkeypatch):
+        monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", request.param)
+        monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
+        monkeypatch.delenv("TPU_MOE_REQUANT_CHUNK_BYTES", raising=False)
+        return torch.float4_e2m1fn_x2 if request.param == "fp4" else torch.float8_e4m3fn
 
     @staticmethod
     def _layer(device, dtype, num_experts=6, inter=256, hidden=512, block=128):
@@ -1349,28 +1613,50 @@ class TestMoERequantizationChunks:
         return layer, 2 * 2 * inter * hidden * 4
 
     @staticmethod
-    def _same(whole, chunked):
+    def _same(whole, chunked, target):
+        assert whole[0].dtype == whole[2].dtype == target
         for a, b in zip(whole[:4], chunked[:4]):
-            assert a.shape == b.shape
+            assert a.dtype == b.dtype and a.shape == b.shape
+            a, b = a.cpu(), b.cpu()
+            if a.dtype == torch.float4_e2m1fn_x2:
+                a, b = a.view(torch.uint8), b.view(torch.uint8)
             assert torch.equal(a.float(), b.float())
 
-    def test_fp8_checkpoint(self, device, monkeypatch):
+    def test_fp8_checkpoint(self, device, monkeypatch, target):
         from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
 
         torch.manual_seed(0)
         layer, chunk_bytes = self._layer(device, torch.float8_e4m3fn)
         kwargs = dict(weight_block_size=(128, 128), activation="silu")
         whole = fp8_mod._process_fp8_moe_weights(layer, **kwargs)
-        monkeypatch.setattr(fp8_mod, "_REQUANT_CHUNK_BYTES", chunk_bytes)
+        # On TPU the pass rebinds the layer's checkpoint w13 and scale to
+        # the requantized pair, so the chunked pass takes a fresh layer.
+        torch.manual_seed(0)
+        layer, _ = self._layer(device, torch.float8_e4m3fn)
+        monkeypatch.setenv("TPU_MOE_REQUANT_CHUNK_BYTES", str(chunk_bytes))
         chunked = fp8_mod._process_fp8_moe_weights(layer, **kwargs)
-        self._same(whole, chunked)
+        self._same(whole, chunked, target)
 
-    def test_bf16_checkpoint(self, device, monkeypatch):
+    def test_bf16_checkpoint(self, device, monkeypatch, target):
         from vllm_torchtpu.layers.adapter.quantization import fp8 as fp8_mod
 
         torch.manual_seed(0)
         layer, chunk_bytes = self._layer(device, torch.bfloat16)
         whole = fp8_mod._quantize_bf16_moe_weights(layer, activation="silu")
-        monkeypatch.setattr(fp8_mod, "_REQUANT_CHUNK_BYTES", chunk_bytes)
+        monkeypatch.setenv("TPU_MOE_REQUANT_CHUNK_BYTES", str(chunk_bytes))
         chunked = fp8_mod._quantize_bf16_moe_weights(layer, activation="silu")
-        self._same(whole, chunked)
+        self._same(whole, chunked, target)
+
+    def test_chunk_bytes_default(self, monkeypatch):
+        from vllm_torchtpu import envs
+
+        monkeypatch.delenv("TPU_MOE_REQUANT_CHUNK_BYTES", raising=False)
+        assert envs.TPU_MOE_REQUANT_CHUNK_BYTES == 1 << 30
+
+    @pytest.mark.parametrize("value", ["0", "-1"])
+    def test_chunk_bytes_rejects_non_positive(self, monkeypatch, value):
+        from vllm_torchtpu import envs
+
+        monkeypatch.setenv("TPU_MOE_REQUANT_CHUNK_BYTES", value)
+        with pytest.raises(ValueError):
+            envs.TPU_MOE_REQUANT_CHUNK_BYTES  # noqa: B018

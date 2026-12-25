@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Deviceless duck-typed tensor fakes for the Raiden pool-manifest tests.
 
 Moved out of tpu_connector_v2_test_utils.py so that collecting the live
@@ -71,7 +83,7 @@ def kimi_pool_manifest(heads, pool=None, kv_dtype="bfloat16"):
     state_shape = ((3, 3, heads, 128), (heads, 128, 128))
     layout = derive_pooled_gdn_state_layout(
         ssm_bytes=heads * 128 * 128 * 4,
-        conv_bytes=3 * 3 * heads * 128 * 2,
+        conv_bytes=3 * 3 * heads * 128 * 4,
         token_bytes=2560,
     )
     rows = layout.required_tokens
@@ -145,29 +157,62 @@ DSV4_CSA_COMPRESS_RATIO = 4
 DSV4_SWA_BLOCK_TOKENS = DSV4_CSA_BLOCK_TOKENS // DSV4_CSA_COMPRESS_RATIO // 2
 
 
+def dsv4_mla_spec(*, block_size, head_size, tokens_per_state):
+    """A DSv4 compressed-KV layer spec. torch and vLLM are imported in these
+    builders rather than at module scope so the fake-tensor helpers above stay
+    importable without them."""
+    import torch
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    return MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=head_size,
+        dtype=torch.uint8,
+        tokens_per_state=tokens_per_state,
+        alignment=None,
+    )
+
+
+def dsv4_swa_spec(*, block_size, sliding_window, head_size=1024):
+    """A DSv4 sliding-window layer spec."""
+    import torch
+    from vllm.v1.kv_cache_interface import SlidingWindowMLASpec
+
+    return SlidingWindowMLASpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=head_size,
+        dtype=torch.uint8,
+        sliding_window=sliding_window,
+        alignment=None,
+    )
+
+
+def uniform_type_group(layer_names, spec):
+    """A cache group as a worker sees it: one spec per layer under vLLM's
+    uniform-type wrapper, which `generate_scheduler_kv_cache_config` strips
+    for the scheduler."""
+    from vllm.v1.kv_cache_interface import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+
+    wrapper = UniformTypeKVCacheSpecs.from_specs(dict.fromkeys(layer_names, spec))
+    assert wrapper is not None
+    return KVCacheGroupSpec(layer_names=list(layer_names), kv_cache_spec=wrapper)
+
+
 def dsv4_kv_cache_groups():
     """The three real DSv4 attention groups: CSA, indexer, then SWA.
 
     Page sizes differ per group by design, so no single connector-wide page
-    size can validate all three. torch and vLLM are imported here rather than
-    at module scope so the fake-tensor helpers above stay importable without
-    them.
+    size can validate all three.
     """
-    import torch
-    from vllm.v1.kv_cache_interface import (
-        KVCacheGroupSpec,
-        MLAAttentionSpec,
-        SlidingWindowMLASpec,
-    )
+    from vllm.v1.kv_cache_interface import KVCacheGroupSpec
 
     def mla(head_size):
-        return MLAAttentionSpec(
+        return dsv4_mla_spec(
             block_size=DSV4_CSA_BLOCK_TOKENS,
-            num_kv_heads=1,
             head_size=head_size,
-            dtype=torch.uint8,
             tokens_per_state=DSV4_CSA_COMPRESS_RATIO,
-            model_version="deepseek_v4",
         )
 
     return [
@@ -179,60 +224,11 @@ def dsv4_kv_cache_groups():
         ),
         KVCacheGroupSpec(
             layer_names=["model.layers.1.self_attn"],
-            kv_cache_spec=SlidingWindowMLASpec(
-                block_size=DSV4_SWA_BLOCK_TOKENS,
-                num_kv_heads=1,
-                head_size=1024,
-                dtype=torch.uint8,
-                sliding_window=512,
-                model_version="deepseek_v4",
+            kv_cache_spec=dsv4_swa_spec(
+                block_size=DSV4_SWA_BLOCK_TOKENS, sliding_window=512
             ),
         ),
     ]
-
-
-class FakeKVCacheGroup:
-    """Duck-typed KVCacheGroupSpec (layer names plus one shared spec)."""
-
-    def __init__(self, layer_names, spec):
-        self.layer_names = list(layer_names)
-        self.kv_cache_spec = spec
-
-
-class FakeDsv4Spec:
-    """Duck-typed DSv4 KV cache spec: only the fields the manifest reads.
-
-    Field names track vLLM's. A fake left on a renamed field keeps the suite
-    green while production reads an attribute that no longer exists.
-    """
-
-    def __init__(self, *, num_states, tokens_per_state=1, sliding_window=None):
-        self.num_states = int(num_states)
-        self.tokens_per_state = int(tokens_per_state)
-        self.sliding_window = sliding_window
-        # What the scheduler pages this group at, one row per
-        # `tokens_per_state` tokens.
-        self.block_size = self.num_states * self.tokens_per_state
-
-
-class FakeUniformTypeSpecs:
-    """Duck-typed `UniformTypeKVCacheSpecs`, how vLLM hands DSv4 its groups.
-
-    The wrapper reports the uncompressed `block_size` and carries no
-    `tokens_per_state`, so anything reading role geometry off it sees every
-    layer as an uncompressed page. Callers have to unwrap per layer.
-    """
-
-    def __init__(self, specs):
-        self.kv_cache_specs = dict(specs)
-        self.block_size = max(spec.block_size for spec in self.kv_cache_specs.values())
-
-
-def _dsv4_group(layer_names, spec):
-    """A DSv4 cache group: per-layer specs under a uniform-type wrapper."""
-    return FakeKVCacheGroup(
-        layer_names, FakeUniformTypeSpecs({name: spec for name in layer_names})
-    )
 
 
 def dsv4_materialization(*, num_blocks=16, tokens_per_page=256):
@@ -257,7 +253,7 @@ def dsv4_materialization(*, num_blocks=16, tokens_per_page=256):
     # allocates them; everything overlaid on NoPE inherits that.
     csa_nope = [words(tokens) for _ in range(2)]
     csa_rope = [words(tokens // 4) for _ in range(2)]
-    indexer = [cache(tokens // 4, 256) for _ in range(2)]
+    indexer = [cache(33, 256) for _ in range(2)]
     hca = cache(tokens * 2, 128)
 
     csa_names = [f"model.layers.{i}.self_attn.attn" for i in range(2)]
@@ -289,22 +285,88 @@ def dsv4_materialization(*, num_blocks=16, tokens_per_page=256):
         named[name] = host
     named[hca_state] = csa_nope[0]
 
-    csa_spec = FakeDsv4Spec(num_states=tokens, tokens_per_state=4)
-    idx_spec = FakeDsv4Spec(num_states=tokens, tokens_per_state=4)
-    hca_spec = FakeDsv4Spec(num_states=tokens, tokens_per_state=1)
+    import torch
+
+    from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4 import (
+        deepseek_v4_compressor,
+    )
+
+    csa_spec = dsv4_mla_spec(block_size=tokens * 4, head_size=1024, tokens_per_state=4)
+    idx_spec = dsv4_mla_spec(block_size=tokens * 4, head_size=256, tokens_per_state=4)
+    hca_spec = dsv4_mla_spec(block_size=tokens, head_size=1024, tokens_per_state=1)
     # SWA keeps raw latents, so its page holds an eighth of the CSA group's
     # tokens at the same byte size, and it pages at that smaller size.
-    swa_spec = FakeDsv4Spec(
-        num_states=tokens // 2, tokens_per_state=1, sliding_window=tokens // 2
+    swa_spec = dsv4_swa_spec(block_size=tokens // 2, sliding_window=tokens // 2)
+    # Each state role has its own window, so vLLM puts it in its own group;
+    # the HCA state is run-local (`RunLocalStateSpec`).
+    csa_state_spec = dsv4_swa_spec(
+        block_size=tokens * 4, head_size=1024, sliding_window=tokens * 4
     )
-    # Each state role has its own window, so vLLM puts it in its own group.
+    idx_state_spec = dsv4_swa_spec(
+        block_size=tokens * 4, head_size=256, sliding_window=tokens * 4
+    )
+    hca_state_spec = deepseek_v4_compressor.RunLocalStateSpec(
+        block_size=tokens,
+        num_kv_heads=1,
+        head_size=1024,
+        dtype=torch.uint8,
+        sliding_window=tokens,
+        alignment=None,
+    )
     groups = [
-        _dsv4_group(csa_names, csa_spec),
-        _dsv4_group(idx_names, idx_spec),
-        _dsv4_group([hca_name], hca_spec),
-        _dsv4_group(swa_names, swa_spec),
-        _dsv4_group(csa_state, csa_spec),
-        _dsv4_group(idx_state, idx_spec),
-        _dsv4_group([hca_state], hca_spec),
+        uniform_type_group(csa_names, csa_spec),
+        uniform_type_group(idx_names, idx_spec),
+        uniform_type_group([hca_name], hca_spec),
+        uniform_type_group(swa_names, swa_spec),
+        uniform_type_group(csa_state, csa_state_spec),
+        uniform_type_group(idx_state, idx_state_spec),
+        uniform_type_group([hca_state], hca_state_spec),
     ]
     return named, groups
+
+
+# Qwen3.5-397B seq-on-lane FA: 2 KV heads, head_dim 256, fp8.
+SOL_PRODUCER_SHAPE = (2048, 4, 64, 4, 128)  # 262,144 tokens = 32 blocks of 8192
+SOL_LAYOUT = ((4, 3, 2, 1, 0), ((4, 128), (4, 1)), 8)
+
+
+def sol_tp8_gdn():
+    """TP8 GDN head geometry for seq-on-lane manifest tests."""
+    from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+
+    return rpm.GdnHeadGeometry(
+        local_key_heads=2, local_value_heads=8, key_head_dim=128, value_head_dim=128
+    )
+
+
+def seq_on_lane_manifest(fa_shape, gdn_geometry, *, num_kv_heads, builder):
+    """Build a synthetic Qwen3.5 FA + GDN manifest for seq-on-lane tests."""
+    fa_name = "model.layers.3.self_attn.attn"
+    gdn_name = "model.layers.0.linear_attn"
+    tokens = fa_shape[0] * fa_shape[4]
+    blocks = tokens // 8192
+    conv = FakeTensor((blocks, 3, gdn_geometry.conv_dim), 2, dtype="torch.bfloat16")
+    ssm = FakeTensor(
+        (blocks, gdn_geometry.local_value_heads, 128, 128), 4, dtype="torch.float32"
+    )
+    named = {
+        fa_name: FakeTensor(fa_shape, 1, dtype="torch.float8_e4m3fn"),
+        gdn_name: (conv, ssm),
+    }
+    groups = (
+        types.SimpleNamespace(
+            layer_names=(fa_name,),
+            kv_cache_spec=types.SimpleNamespace(
+                block_size=8192, num_kv_heads=num_kv_heads, head_size=256
+            ),
+        ),
+        types.SimpleNamespace(
+            layer_names=(gdn_name,), kv_cache_spec=types.SimpleNamespace()
+        ),
+    )
+    return builder(
+        named_kv_caches=named,
+        kv_cache_groups=groups,
+        raw_tensors=(),
+        gdn_geometry=gdn_geometry,
+    )

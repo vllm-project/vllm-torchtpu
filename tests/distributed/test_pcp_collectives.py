@@ -1,8 +1,20 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 import builtins
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import jax
 import pytest
@@ -10,6 +22,10 @@ import torch
 from vllm.distributed import parallel_state
 
 from vllm_torchtpu.distributed import mesh_utils, pcp
+
+# The real function, captured before any test patches it, so the fakes below
+# reject a call that its signature would reject.
+_REAL_GET_PALLAS_MESH = torch.tpu.pallas.get_pallas_mesh
 
 
 @pytest.fixture(autouse=True)
@@ -245,10 +261,10 @@ def _pcp_mesh_environment(monkeypatch, layout_holder, world_size=2):
             )
         ),
     )
-    from torch_tpu._internal import pallas as pallas_module
-
-    get_pallas_mesh = Mock(side_effect=lambda **kwargs: object())
-    monkeypatch.setattr(pallas_module, "get_pallas_mesh", get_pallas_mesh)
+    get_pallas_mesh = create_autospec(
+        _REAL_GET_PALLAS_MESH, side_effect=lambda **kwargs: object()
+    )
+    monkeypatch.setattr(torch.tpu.pallas, "get_pallas_mesh", get_pallas_mesh)
     return get_pallas_mesh
 
 
@@ -294,15 +310,14 @@ def _stage_mesh_environment(monkeypatch, holder, mesh_device_ids):
         world_size=2, rank_in_group=0, ranks=[2, 3], device_group=object()
     )
     monkeypatch.setattr(parallel_state, "get_pcp_group", lambda: group)
-    from torch_tpu._internal import pallas as pallas_module
 
     mesh = SimpleNamespace(
         devices=SimpleNamespace(
             flat=[SimpleNamespace(id=device_id) for device_id in mesh_device_ids]
         )
     )
-    get_pallas_mesh = Mock(return_value=mesh)
-    monkeypatch.setattr(pallas_module, "get_pallas_mesh", get_pallas_mesh)
+    get_pallas_mesh = create_autospec(_REAL_GET_PALLAS_MESH, return_value=mesh)
+    monkeypatch.setattr(torch.tpu.pallas, "get_pallas_mesh", get_pallas_mesh)
     return group, mesh, get_pallas_mesh
 
 

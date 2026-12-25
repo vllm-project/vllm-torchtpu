@@ -1,5 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """DeepSeek-V4 KV-cache allocation: layer classification and cache arrays.
 
 Moved verbatim out of `TPUModelRunner`; see vllm-project/vllm-torchtpu#713.
@@ -20,7 +31,13 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_torchtpu.kernels.deepseek_v4 import csa_cache_layout
+from vllm_torchtpu.kernels.deepseek_v4.compress_and_store import (
+    config as compressor_config,
+)
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_compressor import (
+    RunLocalStateSpec,
+)
 from vllm_torchtpu.layers.core.attention_metadata import attention_block_table_width
 from vllm_torchtpu.logger import init_logger
 
@@ -68,9 +85,9 @@ class DsV4KVCacheAllocator:
     def _is_ds_v4_swa_layer(layer_name: str, spec: KVCacheSpec) -> bool:
         """A DSv4 sliding-window cache (not a compressor state cache).
 
-        Both declare `SlidingWindowMLASpec`, so the name separates them.
+        Both use sliding-window MLA specs, so the name separates them.
         """
-        return isinstance(spec, SlidingWindowMLASpec) and "swa_cache" in layer_name
+        return "swa_cache" in layer_name and isinstance(spec, SlidingWindowMLASpec)
 
     def _classify_ds_v4_layers(
         self,
@@ -90,17 +107,34 @@ class DsV4KVCacheAllocator:
         swa_layer_groups: list[list[str]] = []
         state_layer_names: list[str] = []
         for group in kv_cache_config.kv_cache_groups:
+            # vLLM's grouping compares neither the spec type nor prefix
+            # caching, so a cacheable window of the same size and block size
+            # can share a group with the run-local state; one side would then
+            # be prefix-cached wrongly. Layers keep their own spec only in the
+            # packed layout DSv4 uses; a merged group spec maps every layer
+            # to one spec, so this check cannot see a mix there.
+            run_local = {
+                isinstance(per_layer_spec(layer_name), RunLocalStateSpec)
+                for layer_name in group.layer_names
+                if layer_name not in self.runner.shared_kv_cache_layers
+            }
+            if len(run_local) > 1:
+                raise ValueError(
+                    "DeepSeek-V4 cache group mixes RunLocalStateSpec layers, "
+                    "which are not prefix-cacheable, with prefix-cacheable "
+                    f"layers: layers={group.layer_names}"
+                )
             swa_in_group: list[str] = []
             for layer_name in group.layer_names:
                 if layer_name in self.runner.shared_kv_cache_layers:
                     continue
                 spec = per_layer_spec(layer_name)
-                if isinstance(spec, MLAAttentionSpec):
-                    mla_layer_names.append(layer_name)
-                elif layer_name.endswith(self._DS_V4_STATE_CACHE_SUFFIX):
+                if layer_name.endswith(self._DS_V4_STATE_CACHE_SUFFIX):
                     state_layer_names.append(layer_name)
                 elif self._is_ds_v4_swa_layer(layer_name, spec):
                     swa_in_group.append(layer_name)
+                elif isinstance(spec, MLAAttentionSpec):
+                    mla_layer_names.append(layer_name)
                 else:
                     raise ValueError(
                         "DeepSeek-V4 layer has no known role (expected an "
@@ -189,9 +223,17 @@ class DsV4KVCacheAllocator:
             spec = per_layer_spec(layer_name)
             page_size = spec.num_states
             if layer_name.endswith(self._DS_V4_INDEXER_CACHE_SUFFIX):
-                # Lightning indexer: 128 fp8 values + 1 e8m0 scale per token,
-                # padded to a 256B record; 4 tokens per row.
-                shape = (num_blocks, page_size // packing, packing, 256)
+                # SEQ_ALONG_LANE: token t is lane t of 32 fp8 groups + 1
+                # e8m0 scale group (132B/token of key traffic); the
+                # compressor state still addresses the page as
+                # (33, 4, 256) rows, hence exactly 256 tokens per page.
+                compressor_config.check_seq_along_lane_page_size(page_size)
+                shape = (
+                    num_blocks,
+                    compressor_config.SAL_SUBLANE_GROUPS,
+                    packing,
+                    page_size,
+                )
                 kv_caches[layer_name] = _create_cache(shape, layer_name)
             elif spec.tokens_per_state == self._DS_V4_CSA_COMPRESS_RATIO:
                 # CSA is split across two arrays, for NoPE and RoPE.
@@ -317,7 +359,7 @@ class DsV4KVCacheAllocator:
         `TPUModelRunner._refresh_smem_request_caps` with those groups left
         out, so it must run after the runner's own refresh.
         """
-        # TODO(patemotter): give TPUModelRunner._refresh_smem_request_caps a
+        # TODO: give TPUModelRunner._refresh_smem_request_caps a
         # way to skip groups whose kernels never copy their full block table
         # into SMEM (for example a backend flag), then delete this copy.
         runner = self.runner
@@ -340,7 +382,7 @@ class DsV4KVCacheAllocator:
             return max(
                 attention_block_table_width(
                     runner.input_batch.block_table[gid],
-                    groups[gid].kv_cache_spec,
+                    groups[gid],
                     runner.vllm_config,
                     model_len,
                 )

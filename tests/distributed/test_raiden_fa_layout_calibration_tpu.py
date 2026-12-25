@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """E0' raw-layout calibration for controller-driven PCP8 -> DP8 FA.
 
 This standing device gate writes the same logical fp8 pattern into the live
@@ -219,7 +231,9 @@ def _run_qwen35_fa_raw_token_range_identity_tpu():
         assert pool.block_stride_bytes == case.block_stride_bytes
         assert pool.live_bytes_per_block == case.block_stride_bytes
 
-        fingerprint, payload = rlf.measured_fa_layout_fingerprint(manifest)
+        fingerprint, payload = rlf.measured_fa_layout_fingerprint(
+            manifest, rope_in_graph=False
+        )
         fingerprints.add(fingerprint)
         fingerprint_payload = payload
         minor_to_major, tiles, raw_bits = layout_api.get_device_layout_if_materialized(

@@ -1,8 +1,24 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 import pytest
 
-from vllm_torchtpu.gdn_pool_layout import derive_pooled_gdn_state_layout
+from vllm_torchtpu.gdn_pool_layout import (
+    derive_pooled_gdn_state_layout,
+    pooled_gdn_conv_state_bytes,
+    pooled_gdn_ssm_state_bytes,
+)
 
 
 @pytest.mark.parametrize(
@@ -39,6 +55,16 @@ def test_qwen35_layout_includes_conv_tile_padding(
         # The conv tile no longer needs to divide the SSM region, so it may
         # exceed it in token count.
         pytest.param(3 * 1024, 12 * 1024, 1024, 3, 16, id="conv-wider-than-ssm"),
+        # OLMo 3.5 TP8: one KDA head with d_k=256 and a 512-wide value
+        # head, conv K=4, on a 1024-byte RPA token row.
+        pytest.param(
+            pooled_gdn_ssm_state_bytes(num_v_heads=1, head_k_dim=256, head_v_dim=512),
+            pooled_gdn_conv_state_bytes(kernel_size=4, conv_dim=256 + 256 + 512),
+            1024,
+            512,
+            16,
+            id="olmo35-tp8",
+        ),
     ],
 )
 def test_layout_pads_states_to_token_rows(

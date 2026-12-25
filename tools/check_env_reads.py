@@ -60,15 +60,15 @@ EXEMPT_PATHS = {
 #
 #   __init__.py             os.environ["LOCAL_RANK"] must raise when unset;
 #                           a worker silently becoming rank 0 is worse.
-#   model_loader_patches.py chains LOCAL_RANK -> RANK -> "0".
 #   tpu_worker.py           falls back to pc.world_size, a runtime value, and
 #                           os.environ["TORCH_TPU_DP_MASTER_PORT"] must raise.
 #   tpu_platform.py         os.environ.pop("TORCH_TPU_DP_SIZE") consumes the
 #                           value; the registry has no equivalent.
 #   raiden_store.py         checks whether PYTHONHASHSEED is set, not its
 #                           value, and it is a CPython knob, not one of ours.
-#   omni/platform.py        os.environ["MASTER_PORT"] (exported per worker by
-#                           vLLM-Omni's DiffusionWorker) must raise when unset.
+#   model_loader_patches.py RUNAI_STREAMER_PROCESS_GROUP_SIZE is exported by
+#                           the Run:AI streamer's first host-rank discovery in
+#                           the process; unset means that has not run yet.
 #
 # The TORCH_TPU_* names and TPU_NUM_HOSTS are computed from the slice shape
 # by tpu_platform.py, tpu_mp_multihost.py and the Ray executors, written to
@@ -78,12 +78,16 @@ EXEMPT_PATHS = {
 # Only names actually read in this package are listed. Adding a new bootstrap
 # read fails this hook with a message pointing here, which is the moment to
 # decide whether it belongs in envs.py instead.
+#   slicebuilder_hosts.py   reads LWS_WORKER_INDEX, TPU_WORKER_HOSTNAMES and
+#                           TPU_WORKER_ID inside a stdlib-only Ray probe
+#                           closure that must not import vllm_torchtpu.
 BOOTSTRAP_VARS = {
     "LOCAL_RANK",
     "LOCAL_WORLD_SIZE",
-    "MASTER_PORT",
+    "LWS_WORKER_INDEX",
     "PYTHONHASHSEED",
     "RANK",
+    "RUNAI_STREAMER_PROCESS_GROUP_SIZE",
     "TORCH_TPU_DP_MASTER_ADDR",
     "TORCH_TPU_DP_MASTER_PORT",
     "TORCH_TPU_DP_SIZE",
@@ -91,7 +95,8 @@ BOOTSTRAP_VARS = {
     "TORCH_TPU_TOPOLOGY",
     "TORCH_TPU_XPROF_SESSION_ID",
     "TPU_NUM_HOSTS",
-    "TPU_VISIBLE_CHIPS",
+    "TPU_WORKER_HOSTNAMES",
+    "TPU_WORKER_ID",
     "WORLD_SIZE",
 }
 

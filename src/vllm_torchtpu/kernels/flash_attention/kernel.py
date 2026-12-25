@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Flash Attention TPU kernel."""
 
 from __future__ import annotations
@@ -72,7 +84,7 @@ class BlockSizes:
 
     @classmethod
     def get_default(cls, batch_size, num_heads, q_seq_len, kv_len, d_model):
-        # TODO(apaszke,sharadmv): Select better parameters based on a heuristic.
+        # TODO: Select better parameters based on a heuristic.
         del batch_size, num_heads, q_seq_len, kv_len, d_model  # Unused.
         return BlockSizes(
             block_q=128,
@@ -352,7 +364,7 @@ def _flash_attention_kernel_single_batch(
             )  # [block_q, block_k]
 
             # Add attention bias if needed.
-            # TODO(tanburn) Should the attention bias be added before or after
+            # TODO: Should the attention bias be added before or after
             # multiplication by sm_scale?
             if ab_tile_ref is not None:
                 ab = ab_tile_ref[
@@ -561,7 +573,7 @@ def _flash_attention_impl(
     _verify_block("block_k", "kv_seq_len", block_k, kv_seq_len)
     _verify_block("block_b", "batch", block_b, batch_size, should_divide=False)
 
-    # TODO(apaszke): Tile over heads as well.
+    # TODO: Tile over heads as well.
     grid = (
         pl.cdiv(batch_size, block_b),
         num_heads,

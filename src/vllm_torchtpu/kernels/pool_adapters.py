@@ -31,30 +31,22 @@ the pool in place (`input_output_aliases`); the unwritten complement is
 preserved via the HBM alias, with no read-modify-write.
 """
 
+import functools
 import math
 
 import jax
 import jax.numpy as jnp
+import numpy as np
+from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
-from vllm import envs
 
 from vllm_torchtpu.kernels import typed_ldst
-from vllm_torchtpu.kernels.gdn.v3 import config as gdn_v3_config
-
-
-def is_seq_along_lane_pool() -> bool:
-    """True if pool uses the SEQ_ON_LANE
-    (nb, heads2, packed_d, pack, page_size) layout."""
-    return envs.VLLM_KV_CACHE_LAYOUT == "HND"
 
 
 def _pool_geometry(pool):
     """(block_size, payload dims between token and lane, lanes)."""
     assert pool.ndim >= 3, pool.shape
-    if is_seq_along_lane_pool():
-        page_size = pool.shape[-1]
-        return page_size, tuple(pool.shape[1:-1]), pool.shape[-1]
     return pool.shape[1], tuple(pool.shape[2:-1]), pool.shape[-1]
 
 
@@ -90,6 +82,24 @@ def _out_rows(payload: tuple[int, ...], ntok: int) -> int:
     return rows
 
 
+def _lane_regroup(rows: int, lanes: int, out_lanes: int | None) -> tuple[int, int, int]:
+    """(lane_split, rows, lanes) of a typed region read ``out_lanes`` wide
+    instead of at the pool's lane width.
+
+    A narrower width (a divisor of the pool's lanes) splits each row in
+    place; row-major bytes, and so the pool layout, are unchanged.
+    """
+    if out_lanes is None or out_lanes == lanes:
+        return 1, rows, lanes
+    if out_lanes > lanes:
+        raise ValueError(
+            f"typed view of {out_lanes} lanes is wider than the pool's {lanes} lanes"
+        )
+    assert lanes % out_lanes == 0, (lanes, out_lanes)
+    lane_split = lanes // out_lanes
+    return lane_split, rows * lane_split, out_lanes
+
+
 def gather_region(
     pool,
     state_indices,
@@ -118,7 +128,8 @@ def gather_region(
     ``out_lanes`` (a divisor of the pool's lane count) the kernel splits
     lanes in place, so callers reshaping to a narrower-lane state shape
     pay no XLA lane-crossing relayout; the remaining outside reshape is
-    lane-preserving (free).
+    lane-preserving (free). An ``out_lanes`` wider than the pool's lanes
+    raises ``ValueError``.
     """
     if split > 1:
         kernel_bs = pool.shape[1]
@@ -167,17 +178,14 @@ def gather_region(
         # 3-D pool: the block ref is 2-D and the bitcast rescales the
         # token/row dim itself (the old validated sublane convention).
         out_rows = _rescale_rows(g, pool.dtype, out_dtype)
-    lane_split = 1
-    if out_lanes is not None and out_lanes != lanes:
-        assert lanes % out_lanes == 0, (lanes, out_lanes)
-        lane_split = lanes // out_lanes
-        out_rows *= lane_split
-    o_lanes = lanes // lane_split
+    lane_split, out_rows, o_lanes = _lane_regroup(out_rows, lanes, out_lanes)
     pad = (0,) * (len(payload) + 1)
 
     def _kernel(sidx_ref, pool_ref, o_ref):
         o_ref[...] = typed_ldst.load_typed(
-            pool_ref.at[0], view_dtype=out_dtype, lane_split=lane_split
+            pool_ref.at[0],
+            view_dtype=out_dtype,
+            lane_split=lane_split,
         )[None]
 
     return pl.pallas_call(
@@ -227,18 +235,15 @@ def _gather_window(
     rows_pb = _out_rows(out_payload, block_size)
     if not payload and not same_dtype:
         rows_pb = _rescale_rows(block_size, pool.dtype, out_dtype)
-    lane_split = 1
-    if out_lanes is not None and out_lanes != lanes:
-        assert lanes % out_lanes == 0, (lanes, out_lanes)
-        lane_split = lanes // out_lanes
-        rows_pb *= lane_split
-    o_lanes = lanes // lane_split
+    lane_split, rows_pb, o_lanes = _lane_regroup(rows_pb, lanes, out_lanes)
     pad = (0,) * (len(payload) + 1)
 
     def _kernel(sidx_ref, pool_ref, o_ref):
         for j in range(nblocks):
             o_ref[0, j * rows_pb : (j + 1) * rows_pb, :] = typed_ldst.load_typed(
-                pool_ref.at[kb0 + j], view_dtype=out_dtype, lane_split=lane_split
+                pool_ref.at[kb0 + j],
+                view_dtype=out_dtype,
+                lane_split=lane_split,
             )
 
     return pl.pallas_call(
@@ -278,11 +283,7 @@ def _scatter_window(pool, vals, mgr_indices, *, split: int, kb0: int, nblocks: i
     if not payload and not same_dtype:
         rows_pb = _rescale_rows(block_size, pool.dtype, vals.dtype)
     v_lanes = vals.shape[-1]
-    lane_split = 1
-    if v_lanes != lanes:
-        assert lanes % v_lanes == 0, (lanes, v_lanes)
-        lane_split = lanes // v_lanes
-    v_rows_pb = rows_pb * lane_split
+    lane_split, v_rows_pb, _ = _lane_regroup(rows_pb, lanes, v_lanes)
     assert vals.shape == (na, nblocks * v_rows_pb, v_lanes), (
         vals.shape,
         nblocks,
@@ -330,7 +331,7 @@ def scatter_region(pool, vals, state_indices, *, tok0: int, ntok: int, split: in
 
     pool: (num_blocks, block_size, heads2, lanes) KV dtype (aliased;
     unwritten bytes preserved).
-    vals: (num_reqs, rows, lanes) — the gather_region shape.
+    vals: (num_reqs, rows, out_lanes) — the gather_region shape.
     returns: the updated pool.
     """
     if split > 1:
@@ -369,13 +370,9 @@ def scatter_region(pool, vals, state_indices, *, tok0: int, ntok: int, split: in
     if not payload and not same_dtype:
         out_rows = _rescale_rows(g, pool.dtype, vals.dtype)
     v_lanes = vals.shape[-1]
-    lane_split = 1
-    if v_lanes != lanes:
-        # Narrow-lane vals (the gather out_lanes shape): merge lanes back
-        # in-kernel; 128-aligned lane concat preserves row-major order.
-        assert lanes % v_lanes == 0, (lanes, v_lanes)
-        lane_split = lanes // v_lanes
-    v_rows = out_rows * lane_split
+    # Vals in the gather out_lanes shape are regrouped back to the pool's
+    # lanes in-kernel, preserving row-major order.
+    lane_split, v_rows, _ = _lane_regroup(out_rows, lanes, v_lanes)
     assert vals.shape == (na, chunks * v_rows, v_lanes), (
         vals.shape,
         chunks * v_rows,
@@ -386,7 +383,11 @@ def scatter_region(pool, vals, state_indices, *, tok0: int, ntok: int, split: in
     def _kernel(sidx_ref, val_ref, pool_in_ref, pool_out_ref):
         # The output block covers exactly the region chunk and is fully
         # written; the complement is preserved via the HBM alias.
-        typed_ldst.store_typed(pool_out_ref.at[0], val_ref[0], lane_split=lane_split)
+        typed_ldst.store_typed(
+            pool_out_ref.at[0],
+            val_ref[0],
+            lane_split=lane_split,
+        )
 
     return pl.pallas_call(
         _kernel,
@@ -408,6 +409,63 @@ def scatter_region(pool, vals, state_indices, *, tok0: int, ntok: int, split: in
     )(state_indices, vals.reshape(na * chunks, v_rows, v_lanes), pool)
 
 
+def copy_pairs_in_pool(src_indices, dst_indices, num_blocks: int):
+    """True for each copy pair whose src and dst are both in `[0, num_blocks)`."""
+    return (
+        (src_indices >= 0)
+        & (src_indices < num_blocks)
+        & (dst_indices >= 0)
+        & (dst_indices < num_blocks)
+    )
+
+
+def null_out_of_range_pairs(src_indices, dst_indices, num_blocks: int, *, in_pool=None):
+    """Replaces every copy pair with an index outside `[0, num_blocks)` by `(0, 0)`.
+
+    Block 0 is vLLM's reserved null block and `(0, 0)` is the copy's padding
+    pair: it copies the null block onto itself, so a replaced pair writes
+    nothing outside the pool and changes no block in it. A pair with both
+    indices in range is returned unchanged.
+
+    `in_pool`, if given, must be `copy_pairs_in_pool(src_indices, dst_indices,
+    num_blocks)`. A caller that also needs that mask passes it, so that it is
+    computed once.
+    """
+    if in_pool is None:
+        in_pool = copy_pairs_in_pool(src_indices, dst_indices, num_blocks)
+    return (
+        jnp.where(in_pool, src_indices, jnp.zeros_like(src_indices)),
+        jnp.where(in_pool, dst_indices, jnp.zeros_like(dst_indices)),
+    )
+
+
+def _replaced_pair_message(num_blocks: int) -> str:
+    return (
+        f"block copy: (src, dst) pair outside [0, {num_blocks}) replaced by the "
+        "(0, 0) padding pair"
+    )
+
+
+def _report_on_host(num_blocks, in_pool, src_indices, dst_indices):
+    jax.debug.callback(
+        functools.partial(_raise_on_replaced_pairs, num_blocks),
+        in_pool,
+        src_indices,
+        dst_indices,
+    )
+    return jnp.zeros((), jnp.int32)
+
+
+def _raise_on_replaced_pairs(num_blocks, in_pool, src_indices, dst_indices):
+    bad = np.flatnonzero(~np.asarray(in_pool))
+    if bad.size:
+        pairs = [(int(src_indices[i]), int(dst_indices[i])) for i in bad[:8]]
+        raise RuntimeError(
+            f"{_replaced_pair_message(num_blocks)}: {bad.size} pair(s), "
+            f"first ones: {pairs}"
+        )
+
+
 def copy_blocks(pool, src_indices, dst_indices):
     """Whole-block copies within the pool: pool[dst[i]] = pool[src[i]].
 
@@ -415,198 +473,82 @@ def copy_blocks(pool, src_indices, dst_indices):
     the block-table-derived state block advances (chunked-prefill boundary,
     decode crossing, or prefix-cache resume). Pairs with src == dst are
     no-ops used as padding.
+
+    Valid indices are `[0, pool.shape[0])`. A pair whose src or dst is
+    outside that range is replaced by the `(0, 0)` padding pair
+    (`null_out_of_range_pairs`) and changes no block. Pairs inside the pool
+    are copied unchanged.
+
+    Replaced pairs are reported only when `pl.enable_debug_checks` is set as
+    the program is traced; otherwise nothing is added to the program. With it
+    set, the report depends on where the program runs:
+    - on TPU, the copy kernel runs `pl.debug_check` on each pair, like the
+      other kernel debug checks, so a replaced pair fails the kernel's check;
+    - on the host (CPU, including Pallas's TPU interpret mode, where
+      `pl.debug_check` does nothing), a host callback raises `RuntimeError`
+      naming the first replaced pairs.
     """
+    num_blocks = pool.shape[0]
+    in_pool = copy_pairs_in_pool(src_indices, dst_indices, num_blocks)
+    src, dst = null_out_of_range_pairs(
+        src_indices, dst_indices, num_blocks, in_pool=in_pool
+    )
+    if not pl.enable_debug_checks.value:
+        return _copy_blocks_unchecked(pool, src, dst)
+    # The callback only where it can run: a TPU program holds none.
+    checked = lax.platform_dependent(
+        in_pool,
+        src_indices,
+        dst_indices,
+        cpu=functools.partial(_report_on_host, num_blocks),
+        default=lambda *_: jnp.zeros((), jnp.int32),
+    )
+    # `checked` is always 0. Adding it makes the copy depend on the report, so
+    # the report runs before the kernel; do not drop it as a no-op.
+    return _copy_blocks_unchecked(
+        pool, src + checked.astype(src.dtype), dst, in_pool=in_pool
+    )
+
+
+def _copy_blocks_unchecked(pool, src_indices, dst_indices, in_pool=None):
+    """The copy kernel of `copy_blocks`. It does no bounds checks: every index
+    must be inside the pool. With `in_pool`, each grid step also runs
+    `pl.debug_check` on its pair's entry."""
     na = src_indices.shape[0]
     block_shape = (1,) + pool.shape[1:]
     pad = (0,) * (pool.ndim - 1)
 
-    def _copy_kernel(src_ref, dst_ref, pool_in_ref, pool_out_ref):
+    if in_pool is None:
+
+        def _copy_kernel(src_ref, dst_ref, pool_in_ref, pool_out_ref):
+            pool_out_ref[...] = pool_in_ref[...]
+
+        return pl.pallas_call(
+            _copy_kernel,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=2,
+                grid=(na,),
+                in_specs=[pl.BlockSpec(block_shape, lambda i, s, d: (s[i],) + pad)],
+                out_specs=pl.BlockSpec(block_shape, lambda i, s, d: (d[i],) + pad),
+            ),
+            out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
+            input_output_aliases={2: 0},
+        )(src_indices, dst_indices, pool)
+
+    message = _replaced_pair_message(pool.shape[0])
+
+    def _copy_kernel(src_ref, dst_ref, ok_ref, pool_in_ref, pool_out_ref):
+        pl.debug_check(ok_ref[pl.program_id(0)] != 0, message)
         pool_out_ref[...] = pool_in_ref[...]
 
     return pl.pallas_call(
         _copy_kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=3,
             grid=(na,),
-            in_specs=[pl.BlockSpec(block_shape, lambda i, s, d: (s[i],) + pad)],
-            out_specs=pl.BlockSpec(block_shape, lambda i, s, d: (d[i],) + pad),
+            in_specs=[pl.BlockSpec(block_shape, lambda i, s, d, ok: (s[i],) + pad)],
+            out_specs=pl.BlockSpec(block_shape, lambda i, s, d, ok: (d[i],) + pad),
         ),
         out_shape=jax.ShapeDtypeStruct(pool.shape, pool.dtype),
-        input_output_aliases={2: 0},
-    )(src_indices, dst_indices, pool)
-
-
-def _conv_qk_pair_rows_perm(
-    taps: int, conv_dim: int, n_v: int, d_v: int, lanes: int
-) -> tuple[int, ...] | None:
-    """Typed-row permutation for the QK pair-blocked pooled conv layout.
-
-    Stored order per tap interleaves Q and K row-pairs —
-    ``[Q0, K0, Q1, K1, ..., V...]`` — so that one whole pool token holds
-    one head-pair's Q and K rows and a full-width state can receive a
-    TP-rank shard's first conv token as a single contiguous token copy.
-    Returns the load-order permutation (``logical[i] = stored[perm[i]]``),
-    or ``None`` when the stored order equals the logical order (head-shard
-    states whose Q segment is a single typed row).
-    """
-    v_elems = n_v * d_v
-    qk_elems = conv_dim - v_elems
-    q_elems = qk_elems // 2
-    if 2 * q_elems != qk_elems or q_elems % lanes:
-        raise NotImplementedError(
-            "QK pair-blocked conv layout requires lane-aligned equal Q/K "
-            f"segments: conv_dim={conv_dim}, n_v*d_v={v_elems}, "
-            f"lanes={lanes}"
-        )
-    if v_elems % lanes:
-        raise NotImplementedError(
-            f"QK pair-blocked conv layout requires lane-aligned V: {v_elems} % {lanes}"
-        )
-    q_rows = q_elems // lanes
-    v_rows = v_elems // lanes
-    rows_per_tap = conv_dim // lanes
-    if q_rows <= 1:
-        return None
-    perm: list[int] = []
-    for tap in range(taps):
-        base = tap * rows_per_tap
-        perm.extend(base + 2 * i for i in range(q_rows))
-        perm.extend(base + 2 * i + 1 for i in range(q_rows))
-        perm.extend(base + 2 * q_rows + j for j in range(v_rows))
-    return tuple(perm)
-
-
-def v3_state_source(
-    pool,
-    *,
-    split: int,
-    ssm_ntok: int,
-    conv_tok0: int,
-    conv_ntok: int,
-    conv_dim: int,
-    n_v: int,
-    d_k: int,
-    d_v: int,
-    kernel_size: int,
-    recurrent_state_dtype: jnp.dtype = jnp.float32,
-    qk_pair_layout: bool = False,
-) -> gdn_v3_config.StateSourcePlan:
-    """Static copy-plan letting the fused GDN V3 kernel stream the mamba
-    state regions directly between this pool and its double-buffered
-    pipeline — the exact bytes ``gather_region``/``scatter_region`` move
-    for these regions, without the external round trip.
-
-    The SSM region is the whole kernel blocks at the start of the manager
-    window (one contiguous DMA per slot), viewed in the configured storage
-    dtype. FP32 uses a ``d_v``-wide typed view; BF16 preserves the raw pool
-    ref's full minormost width. The Conv region is ``conv_ntok`` token rows
-    inside a single kernel block, viewed as BF16 with the tail rows
-    zero-padded.
-    Arguments mirror the region geometry computed by the pooled GDN
-    caller; ``pool`` contributes only its shape and dtype.
-
-    The plan describes one checkpoint. With speculative decoding the
-    caller names one source block per checkpoint
-    (``MetadataRef.s_idx_to_ckpt_indices``), matching how vLLM's reference
-    GDN kernel indexes ``ssm_state_indices[seq, ckpt]``; every checkpoint
-    reuses this same intra-block geometry, so the block size stays
-    independent of ``num_speculative_tokens``.
-    """
-    block_size, payload, lanes = _pool_geometry(pool)
-    if is_seq_along_lane_pool():
-        tok_bytes = math.prod(payload) * jnp.dtype(pool.dtype).itemsize
-    else:
-        tok_bytes = math.prod(payload) * lanes * jnp.dtype(pool.dtype).itemsize
-    recurrent_state_dtype = jnp.dtype(recurrent_state_dtype)
-
-    ssm_rows = n_v * d_k
-    ssm_elements = ssm_rows * d_v
-    # The SSM region may extend past the typed state bytes when the state does
-    # not divide the pool token row; the kernel truncates loads to rows_used
-    # and zero-fills the padding rows on store.
-    assert ssm_ntok * tok_bytes >= (ssm_elements * recurrent_state_dtype.itemsize), (
-        ssm_ntok,
-        tok_bytes,
-        n_v,
-        d_k,
-        d_v,
-        recurrent_state_dtype,
-    )
-    if ssm_ntok % block_size == 0:
-        ssm_nblocks, ssm_nrows = ssm_ntok // block_size, block_size
-    else:
-        assert ssm_ntok < block_size, (ssm_ntok, block_size)
-        ssm_nblocks, ssm_nrows = 1, ssm_ntok
-    assert lanes % d_v == 0, (lanes, d_v)
-    ssm_lane_split = lanes // d_v
-    ssm_out_lanes = d_v
-
-    # load_state_region treats these rows as one contiguous element stream and
-    # reshapes it to (n_v, d_k, d_v); store_state_region reverses that reshape.
-    assert ssm_elements % ssm_out_lanes == 0, (ssm_elements, ssm_out_lanes)
-    ssm_rows_used = ssm_elements // ssm_out_lanes
-
-    # Reading/writing VMEM directly with a bfloat16 view_dtype emits excessive
-    # vrot instructions between VREG and VMEM. View BF16 recurrent state as
-    # uint32 in VMEM (2 bfloat16 elements per uint32) and bitcast in VREG,
-    # which halves the number of view rows used.
-    if recurrent_state_dtype == jnp.bfloat16:
-        ssm_view_dtype = jnp.dtype(jnp.uint32)
-        assert ssm_rows_used % 2 == 0, ssm_rows_used
-        ssm_rows_used //= 2
-    else:
-        ssm_view_dtype = recurrent_state_dtype
-
-    ssm = gdn_v3_config.StateRegion(
-        kb0=0,
-        nblocks=ssm_nblocks,
-        row0=0,
-        nrows=ssm_nrows,
-        view_dtype=ssm_view_dtype,
-        lane_split=ssm_lane_split,
-        rows_used=ssm_rows_used,
-    )
-
-    kb0, row0 = divmod(conv_tok0, block_size)
-    if row0 + conv_ntok > block_size:
-        raise NotImplementedError(
-            "conv region partially straddles kernel blocks: "
-            f"tok0={conv_tok0} ntok={conv_ntok} kernel_block={block_size}"
-        )
-    assert conv_tok0 + conv_ntok <= split * block_size, (
-        conv_tok0,
-        conv_ntok,
-        split,
-        block_size,
-    )
-    assert (kernel_size - 1) * conv_dim % lanes == 0, (kernel_size, conv_dim, lanes)
-    # The kernel regroups conv rows into (kernel_size - 1, conv_dim) via
-    # 128-aligned lane concat, which needs whole rows per conv row.
-    assert conv_dim % lanes == 0, (conv_dim, lanes)
-    conv_rows = (kernel_size - 1) * conv_dim // lanes
-    assert conv_rows * 2 * lanes <= conv_ntok * tok_bytes, (
-        conv_rows,
-        conv_ntok,
-        tok_bytes,
-    )
-    conv_rows_perm = None
-    if qk_pair_layout:
-        conv_rows_perm = _conv_qk_pair_rows_perm(
-            kernel_size - 1, conv_dim, n_v, d_v, lanes
-        )
-    conv = gdn_v3_config.StateRegion(
-        kb0=kb0,
-        nblocks=1,
-        row0=row0,
-        nrows=conv_ntok,
-        view_dtype=jnp.dtype(jnp.bfloat16),
-        lane_split=1,
-        rows_used=conv_rows,
-        rows_perm=conv_rows_perm,
-    )
-    return gdn_v3_config.StateSourcePlan(
-        stride=split,
-        conv=conv,
-        recurrent=ssm,
-        whole_block_dma=is_seq_along_lane_pool(),
-    )
+        input_output_aliases={3: 0},
+    )(src_indices, dst_indices, in_pool.astype(jnp.int32), pool)

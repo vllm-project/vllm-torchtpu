@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """An MTP draft's loop steps 1..K-1 as one compiled program.
 
 Each loop step used to be two host dispatches -- the draft forward and the
@@ -26,6 +38,8 @@ from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.sequence import IntermediateTensors
 
+from vllm_torchtpu.layers.adapter.sample.distributed_sampling import greedy_tokens
+
 
 class MtpDraftModel(Protocol):
     """What the loop calls on the MTP draft. The draft is an nn.Module, but
@@ -44,12 +58,18 @@ class _MtpFusedLoop(nn.Module):
         prefix: str = "",
         mtp: MtpDraftModel,
         num_steps: int,
+        greedy_owner: nn.Module | None,
     ) -> None:
         super().__init__()
         # Own compile-cache folder, as in MtpLoopStepModel.
         self.prefix = prefix
         self.mtp = mtp
         self.num_steps = num_steps
+        # The module holding the draft's LM head when each step's token comes
+        # from the per-vocab-shard (max, id) pairs (`greedy_tokens`); None
+        # takes the argmax of the gathered logits. It is `mtp` or one of its
+        # modules: the tuple keeps nn.Module from registering it twice.
+        self._greedy_owner: tuple[nn.Module | None] = (greedy_owner,)
 
     def forward(
         self,
@@ -62,6 +82,7 @@ class _MtpFusedLoop(nn.Module):
     ) -> tuple[torch.Tensor, ...]:
         """`positions` and `seq_lens` are step 1's. Returns the K-1 draft
         tokens, one [p] int32 tensor per step."""
+        (greedy_owner,) = self._greedy_owner
         tokens = []
         for i in range(self.num_steps):
             if i > 0:
@@ -83,9 +104,13 @@ class _MtpFusedLoop(nn.Module):
                 last_hidden, hidden_states = out
             else:
                 last_hidden = hidden_states = out
-            input_ids = (
-                self.mtp.compute_logits(last_hidden).argmax(dim=-1).to(torch.int32)
-            )
+            if greedy_owner is not None:
+                greedy = greedy_tokens(greedy_owner, last_hidden)
+                input_ids = greedy.view(-1).to(torch.int32)
+            else:
+                input_ids = (
+                    self.mtp.compute_logits(last_hidden).argmax(dim=-1).to(torch.int32)
+                )
             tokens.append(input_ids)
         return tuple(tokens)
 
@@ -96,6 +121,7 @@ def build_mtp_fused_loop(
     prefix: str,
     mtp: MtpDraftModel,
     num_steps: int,
+    greedy_owner: nn.Module | None,
     dynamic_arg_dims: dict,
 ) -> nn.Module:
     """Compile `_MtpFusedLoop` with the draft's own dynamic dims (Qwen3.5's
@@ -104,4 +130,10 @@ def build_mtp_fused_loop(
     cls = support_torch_compile(dynamic_arg_dims=dict(dynamic_arg_dims))(
         type("MtpFusedLoop", (_MtpFusedLoop,), {})
     )
-    return cls(vllm_config=vllm_config, prefix=prefix, mtp=mtp, num_steps=num_steps)
+    return cls(
+        vllm_config=vllm_config,
+        prefix=prefix,
+        mtp=mtp,
+        num_steps=num_steps,
+        greedy_owner=greedy_owner,
+    )

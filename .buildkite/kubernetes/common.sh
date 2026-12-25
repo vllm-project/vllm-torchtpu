@@ -17,20 +17,20 @@
 # the launcher's --env flags in `env_args`.
 
 # Must name the tag setup_docker_env.sh pushes, so ask it rather than rebuild
-# the name: it publishes what it pushed as CI_IMAGE_TAG, which is what every
-# bare-metal consumer already reads. Composing the tag here means this file has
+# the name: it publishes what it pushed as CI_IMAGE_TAG, which every
+# consumer reads. Composing the tag here means this file has
 # to track every change to the scheme, and it did not - the tag carries the vLLM
 # commit as well as ours, for registry isolation, so a bare commit SHA names an
 # image that was never pushed. Nothing catches that: the build is green, and it
 # surfaces twenty minutes later as ImagePullBackOff on a TPU node that scaled up
 # to sit idle.
 #
-# A step on another variant of the image - the -omni build - names it with
-# DOCKER_IMAGE_SUFFIX, as run_in_docker.sh reads it on bare metal. A step may
+# A step on another variant of the image - e.g. the -prod build - names it with
+# DOCKER_IMAGE_SUFFIX. A step may
 # also name its own image, which the disagg lane does - it builds one of its
 # own rather than using the CI image.
 if [[ -z "${WORKLOAD_IMAGE:-}" ]]; then
-  WORKLOAD_IMAGE=$(buildkite-agent meta-data get "CI_IMAGE_TAG${DOCKER_IMAGE_SUFFIX:-}" \
+  WORKLOAD_IMAGE=$(buildkite-agent meta-data get "${CI_IMAGE_TAG_KEY:-CI_IMAGE_TAG${DOCKER_IMAGE_SUFFIX:-}}" \
     --default "" 2>/dev/null || true)
 fi
 if [[ -z "${WORKLOAD_IMAGE:-}" ]]; then
@@ -43,12 +43,33 @@ if [[ -z "${WORKLOAD_IMAGE:-}" ]]; then
 fi
 export WORKLOAD_IMAGE
 
+# The image the Kimi-K3 AgentX pair's engines run (kimi-k3-agentx-1p1d.yaml
+# substitutes it; no pod reads it from here): the step's, else the one the build
+# published from build_k3_engine_image.sh, else the build's own.
+if [[ -z "${K3_ENGINE_IMAGE:-}" ]]; then
+  K3_ENGINE_IMAGE=$(buildkite-agent meta-data get K3_ENGINE_IMAGE --default "" 2>/dev/null || true)
+fi
+export K3_ENGINE_IMAGE="${K3_ENGINE_IMAGE:-$WORKLOAD_IMAGE}"
+
+# Whether that pair's pods get the fleet's caches (kimi-k3-agentx-1p1d.yaml
+# substitutes it; no pod reads it from here): the step's, else `none` for a
+# megakernel point and empty, which keeps them, for anything else. A megakernel
+# boot needs the host memory the gcsfuse file cache would hold; see the
+# manifest. Tested for set rather than empty, so a step can keep the caches by
+# setting it empty.
+if [[ -z "${K3_FLEET_CACHES+set}" ]]; then
+  case "${K3_PD_CONFIG:-}" in
+    kimi-k3-megakernel*/*) K3_FLEET_CACHES=none ;;
+    *) K3_FLEET_CACHES="" ;;
+  esac
+fi
+export K3_FLEET_CACHES
+
 # Anything exported here must also be named in FORWARD below: the launcher
 # forwards only what --env names.
 export FORCE_COLOR="1"
 export TQDM_MININTERVAL="30"
 export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_TORCHTPU_CORE="0.0.0"
-export UV_INDEX_TORCH_TPU_REGISTRY_USERNAME="oauth2accesstoken"
 export UV_NO_CACHE="1"
 
 # Which fleet a benchmark row came from: two fleets write the same BigQuery
@@ -64,16 +85,17 @@ FORWARD=(
   # cpu on the cpu queue; unset on a TPU host, where JAX finds the chips.
   JAX_PLATFORMS
   FORCE_COLOR TQDM_MININTERVAL SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_TORCHTPU_CORE
-  UV_INDEX_TORCH_TPU_REGISTRY_USERNAME UV_NO_CACHE
+  UV_NO_CACHE
   CI_RUNNER SKIP_SPANNER_UPLOAD
   BENCHMARK_WARMUP_RUNS RUN_CODE_EVAL RUN_LM_EVAL RUN_TYPE MODEL_PATH MODEL_URI
   EVAL_SOFT_FAIL
   # Lets a one-off build force an xprof capture; unset leaves the day rule in
   # benchmark_with_profile.sh to decide.
   CAPTURE_PROFILE
-  # run_in_docker.sh turns CONTAINER_TMPDIR into these two. A DSv4 compile
-  # writes ~40 GB of inductor cache per host and a capture run ~30 GB of temp
-  # JSON, which is an evicted pod if it lands on ephemeral storage.
+  # Scratch, which steps needing more than the pod's disk point at /dev/shm. A
+  # DSv4 compile writes ~40 GB of inductor cache per host and a capture run
+  # ~30 GB of temp JSON, which is an evicted pod if it lands on ephemeral
+  # storage.
   TMPDIR RAY_TMPDIR
   # vLLM's compile caches default to ~/.cache/vllm, on the pod's ephemeral
   # storage. A step that compiles a large model points them at /cache/jax.
@@ -83,19 +105,33 @@ FORWARD=(
   USE_MOE_SPARSE_CORE P4D2_BIND_HOST PROXY_PORT
   # Set by bootstrap.sh; benchmark configs branch on it.
   NIGHTLY CREATED_BY
+  # Arms the diff-aware function recorder in run.sh, single_host_engine.sh and
+  # multihost_entry.sh (.buildkite/scripts/diff_aware/record_env.sh). Off unless
+  # set to 1.
+  CI_DIFF_AWARE_RECORD
   # The P/D benchmark loads its results into BigQuery when this is set.
   BQ_UPLOAD
+  # run_eval_flow.sh posts the step's benchmark to the Performance tab of
+  # ci.vllm.ai when this is set, labelled with the image and the slice's chips.
+  UPLOAD_TO_VLLM_CI SHAPE WORKLOAD_IMAGE
   # Carries the -m filter into bktec's collection step; see the sharded steps
-  # in pipeline_tests_kube.yml.
+  # in pipeline_tests.yml.
   PYTEST_ADDOPTS
   # Unset on purpose: naming an unset variable is how the launcher is asked to
   # supply it from its env_secrets registry. HF_TOKEN is not here - every pod
   # inherits that one from the fleet pod defaults.
-  BUILDKITE_ANALYTICS_TOKEN
+  BUILDKITE_ANALYTICS_TOKEN INGEST_BEARER_TOKEN
   # What a slice's pods are asked to run; read by multihost_entry.sh.
   MULTIHOST_ARGS_B64
   # Names the directory whose contents the pod uploads as artifacts.
   ARTIFACTS_DIR
+  # The Kimi-K3 AgentX pair's job switches, read by k3_agentx_client_pod.sh
+  # and the megakernel recipe: the eval-only job, the eval smoke, and skipping
+  # the post-replay eval.
+  AGENTX_EVAL_JOB AGENTX_EVAL_SMOKE AGENTX_SKIP_POST_EVAL
+  # The config both engines of the pair and its client read, when a step serves
+  # another than the manifest's default (a Kimi-K3 megakernel recipe point).
+  K3_PD_CONFIG
 )
 
 # The `tests` plugin mints these on the agent and their two-hour life starts

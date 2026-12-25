@@ -34,11 +34,11 @@ from typing import Any
 import torch
 from vllm.distributed import parallel_state
 
+import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.dcp import get_dcp_world_size
 from vllm_torchtpu.distributed.mesh_utils import (
-    _collect_rank_to_device_id,
     _get_current_global_rank,
-    _get_tpu_global_device_id,
+    get_cp_group_layout,
     get_pipeline_stage,
     get_stage_mesh,
 )
@@ -55,7 +55,27 @@ logger = init_logger(__name__)
 EP_AXIS_NAME = "d"
 
 _MESH_CACHE: dict[tuple[str, tuple[int, ...]], Any] = {}
+_SINGLE_RANK_MESH_CACHE: dict[tuple[str, int, int, str], Any] = {}
 _TOKEN_GROUP_CACHE: dict[tuple, tuple[tuple[int, ...], ...]] = {}
+_SORTED_GATHER_CACHE: dict[tuple, tuple[Any, tuple[int, ...]]] = {}
+# EP group ranks (or single-rank `(0,)`) -> TPU global device ids recorded for
+# `ep_device_placement_key`.
+_GATHERED_DEVICE_IDS: dict[tuple[int, ...], tuple[int, ...]] = {}
+# Set once `ep_device_placement_key` has been read.
+_PLACEMENT_KEY_READ = False
+
+
+def _record_device_placement(
+    ranks: tuple[int, ...], device_ids: tuple[int, ...]
+) -> None:
+    if _PLACEMENT_KEY_READ and _GATHERED_DEVICE_IDS.get(ranks) != device_ids:
+        raise RuntimeError(
+            "TPU device placement recorded after the compile cache key was taken, "
+            "so the key does not cover it. Either a Pallas mesh is built after "
+            "weight load, or the compile cache key is read before weight load. "
+            f"ranks={ranks}, device_ids={device_ids}"
+        )
+    _GATHERED_DEVICE_IDS[ranks] = device_ids
 
 
 def ep_token_replica_groups(
@@ -132,22 +152,39 @@ def ep_device_ids() -> tuple[int, ...] | None:
 
     This is the natural order -- mesh index i would be EP rank i -- but it is
     NOT the order `build_ep_mesh` uses; see `ep_rank_order` for why. Returns
-    None when EP is off.
+    None when EP is off. The gather is `get_cp_group_layout`'s, cached there.
+    Records the result for `ep_device_placement_key`.
     """
     group = get_ep_group()
     if group is None:
         return None
-    ranks = tuple(int(r) for r in group.ranks)
-    rank_to_device_id = _collect_rank_to_device_id(
-        group, _get_current_global_rank(), _get_tpu_global_device_id()
-    )
-    missing = [r for r in ranks if r not in rank_to_device_id]
-    if missing:
-        raise RuntimeError(
-            "Could not map all EP ranks to TPU global device ids: "
-            f"missing={missing}, ranks={ranks}, gathered={rank_to_device_id}"
-        )
-    return tuple(rank_to_device_id[r] for r in ranks)
+    layout = get_cp_group_layout(group)
+    ranks, device_ids = layout.ranks, layout.device_ids
+    _record_device_placement(ranks, device_ids)
+    return device_ids
+
+
+def ep_device_placement_key() -> tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]:
+    """Every (ranks, device ids) pair recorded by EP or single-rank mesh builders.
+
+    Programs built over the EP or single-rank Pallas mesh have the TPU device
+    placement compiled in as constants (the mesh's DeviceAssignment, and for
+    multi-rank EP the expert relabelling and token replica groups). That
+    placement can differ between two starts sharing a compile cache -- both on
+    multi-host EP slices and between even/odd single-core TPU v7x workers
+    (PJRT device id 0 vs 1, where replaying a device-0 executable on device 1
+    fails at enqueue with `local device count is 0`). The compile cache
+    therefore keys on this so each placement compiles once into its own cache
+    directory (see docs/user_guide/compilation_cache.md).
+
+    Reads only what was recorded, with no collective of its own, so every mesh
+    user must call `ep_device_ids` or `build_single_rank_mesh` at weight load,
+    before anything compiles. A new placement recorded after this has been read
+    raises.
+    """
+    global _PLACEMENT_KEY_READ
+    _PLACEMENT_KEY_READ = True
+    return tuple(sorted(_GATHERED_DEVICE_IDS.items()))
 
 
 def _ep_mesh_order(device_ids: tuple[int, ...]) -> tuple[int, ...]:
@@ -174,13 +211,21 @@ def _ep_mesh_order(device_ids: tuple[int, ...]) -> tuple[int, ...]:
     conflicting device assignments" -- for DCP whenever a DCP group is not a
     contiguous tile of the sorted EP mesh, e.g. TP4/DCP4 on tpu7x, whose DCP
     groups are devices [0, 1, 4, 5] and [6, 7, 2, 3].
+
+    With MOE_FUSED_EP_SORTED_GATHER the mesh stays in rank order too, and the
+    activation all-gather gets the device-id order on its own instead; see
+    `ep_sorted_gather_group`.
     """
     if len(set(device_ids)) != len(device_ids):
         raise RuntimeError(
             f"Two EP ranks report the same TPU global device id: {device_ids}"
         )
     ep_ranks = range(len(device_ids))
-    if get_pcp_world_size() > 1 or get_dcp_world_size() > 1:
+    if (
+        get_pcp_world_size() > 1
+        or get_dcp_world_size() > 1
+        or envs.MOE_FUSED_EP_SORTED_GATHER
+    ):
         return tuple(ep_ranks)
     return tuple(sorted(ep_ranks, key=device_ids.__getitem__))
 
@@ -212,6 +257,45 @@ def ep_mesh_index() -> int | None:
         return None
     ranks = tuple(int(r) for r in group.ranks)
     return _ep_mesh_order(device_ids).index(ranks.index(_get_current_global_rank()))
+
+
+def ep_sorted_gather_group() -> tuple[Any, tuple[int, ...]] | None:
+    """A process group over the EP ranks in ascending device-id order.
+
+    Returns (group, positions), where positions[i] is the group rank of EP
+    rank i, or None when EP is off. An all-gather over this group is the
+    SparseCore gather the device-id ordered EP mesh got its N-dimensional
+    algorithm from, while the Pallas kernels around it keep a rank-ordered
+    DeviceAssignment: torch_tpu lets a torch collective's group order differ
+    from the kernels' and rewrites its replica groups into the module's
+    partitions, but requires every JAX op in a module to share one order.
+    The gather's blocks come out in group order, which
+    `fused_ep_moe_v2(gather_positions=...)` reads.
+
+    `torch.distributed.new_group` is collective over the whole world, so this
+    must be called by every rank in the same order, at weight load.
+    """
+    group = get_ep_group()
+    device_ids = ep_device_ids()
+    if group is None or device_ids is None:
+        return None
+    ranks = tuple(int(r) for r in group.ranks)
+    key = (ranks, device_ids)
+    cached = _SORTED_GATHER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    order = tuple(sorted(range(len(ranks)), key=device_ids.__getitem__))
+    # sort_ranks=False, or new_group sorts the list back into global-rank
+    # order and the gather comes out in rank order again.
+    pg = torch.distributed.new_group([ranks[e] for e in order], sort_ranks=False)
+    positions = tuple(order.index(e) for e in range(len(ranks)))
+    logger.info(
+        "Built EP sorted-gather group | device_ids=%s | ep_rank_order=%s",
+        [device_ids[e] for e in order],
+        order,
+    )
+    _SORTED_GATHER_CACHE[key] = (pg, positions)
+    return pg, positions
 
 
 def build_ep_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
@@ -255,7 +339,7 @@ def build_ep_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
 
     import numpy as np
     from jax.sharding import Mesh
-    from torch_tpu._internal.pallas import get_pallas_mesh
+    from torch.tpu.pallas import get_pallas_mesh
 
     if stages > 1:
         # The EP group is one pipeline stage.
@@ -282,4 +366,86 @@ def build_ep_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
         order,
     )
     _MESH_CACHE[cache_key] = mesh
+    return mesh
+
+
+def build_single_rank_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
+    """A cached 1-device mesh over the local TPU at world_size 1, or None.
+
+    `build_ep_mesh()` returns None when `world_size <= 1`. For single-rank TP=1
+    kernels that run without cross-rank collectives, this builds a 1-device
+    Pallas mesh over `axis_name`. Future single-rank (`TP=1`) Pallas kernels
+    should build their 1-device mesh through this helper so odd-core TPU v7x
+    device-id alignment and compile-cache placement keying stay consistent.
+
+    `torch.tpu.pallas.get_pallas_mesh()` currently assigns device id 0 when
+    `world_size == 1`, which mismatches odd TPU v7x TensorCores (visible chips
+    1, 3, 5, 7) whose PJRT device id is 1. When they differ, re-wrap the single
+    device with `tpu_distributed.global_device_id()` so multiple independent
+    TP=1 engines can share a multi-core TPU v7x host, and cache the resulting
+    mesh so callers (such as target and draft models) share op entries. If
+    `tpu_distributed.global_device_id()` fails, the exception propagates rather
+    than falling back to 0, so callers (such as `arm_fused_moe_decode()`) can
+    catch it and decline to arm without polluting placement keys or mesh caches.
+    """
+    if (
+        not torch.distributed.is_available()
+        or not torch.distributed.is_initialized()
+        or int(torch.distributed.get_world_size()) != 1
+    ):
+        return None
+    try:
+        tp_size = int(parallel_state.get_tensor_model_parallel_world_size())
+    except (AssertionError, AttributeError, RuntimeError):
+        return None
+    if tp_size != 1:
+        return None
+
+    from torch_tpu._internal.distributed import tpu_distributed
+
+    dev_id = int(tpu_distributed.global_device_id())
+
+    import numpy as np
+    from jax.sharding import Mesh
+    from torch.tpu.pallas import get_pallas_mesh
+
+    ranked = get_pallas_mesh(axis_names=(axis_name,))
+    dev0 = ranked.devices.flat[0]
+    dev0_id = int(dev0.id)
+    # Record the local PJRT device id for `ep_device_placement_key` so even
+    # (id 0) and odd (id 1) TPU v7x cores sharing `VLLM_CACHE_ROOT` do not
+    # collide on an executable whose DeviceAssignment embeds the other core.
+    _record_device_placement((0,), (dev_id,))
+    cache_key = (axis_name, dev0_id, dev_id, str(dev0.device_kind))
+    cached = _SINGLE_RANK_MESH_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    if dev0_id != dev_id:
+        # TODO(google-pytorch/torch_tpu#7208): remove re-wrap once
+        # torch_tpu's get_pallas_mesh() returns the local PJRT device id
+        # for world_size == 1.
+        from torch_tpu._internal.pallas.pallas import _PallasDevice
+
+        logger.info(
+            "Re-wrapping 1-rank Pallas mesh device id %d -> %d (%s)",
+            dev0_id,
+            dev_id,
+            dev0.device_kind,
+        )
+        mesh = Mesh(
+            np.array(
+                [
+                    _PallasDevice(
+                        id=dev_id,
+                        process_index=dev0.process_index,
+                        device_kind=dev0.device_kind,
+                    )
+                ]
+            ),
+            axis_names=(axis_name,),
+        )
+    else:
+        mesh = ranked
+    _SINGLE_RANK_MESH_CACHE[cache_key] = mesh
     return mesh

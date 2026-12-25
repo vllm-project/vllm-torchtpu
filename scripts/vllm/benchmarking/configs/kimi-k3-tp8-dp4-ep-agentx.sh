@@ -1,4 +1,18 @@
 #!/bin/bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # shellcheck disable=SC2034  # Variables are sourced by k3_1p1d.sh
 # Kimi-K3 on a 1P1D pair serving the InferenceX AgentX trace replay.
 #
@@ -11,7 +25,8 @@
 #   GPU_MEMORY_UTILIZATION  0.80  -> 0.90, which that window needs to boot
 #   compile_sizes           adds 1,2,4 so the buckets bracket the ladder
 #   serve flags             adds the tool-call parser the traces need
-#   AGENTX_*                the cases and the row labels, which the base has no use for
+#   AGENTX_*                the cases, the row labels and the quality evals, which
+#                           the base has no use for
 #
 # Nothing else differs. k3_agentx_client_pod.sh reads AGENTX_CONC_LIST from
 # here, as agentx_sweep.sh does for the aggregate lane, so the cases live in one
@@ -37,6 +52,17 @@ AGENTX_CONC_LIST="1 4"
 # The row labels, which the model-agnostic client takes as arguments.
 AGENTX_MODEL_PREFIX=kimik3
 AGENTX_PRECISION=fp4
+
+# The model's own quality eval, which InferenceX attaches to every kimik3
+# throughput point after its replay (infx/matrix/generate.py);
+# k3_agentx_client_pod.sh appends it after the ladder. GSM8K, which every
+# agentic row gets as a separate eval-only job, is not the config's to name.
+AGENTX_POST_EVAL_SUITES="kimi_tool_call_schema_full"
+
+# What the client pod puts in front of the pair: "toy" (examples/disagg/
+# toy_proxy_server.py, the default) or "router" (vllm-router in its
+# prefill/decode mode, built into the image). Same two-hop protocol.
+AGENTX_PROXY=toy
 
 # An assertion, not an override: the base is 8 too, but as a single-request
 # probe's value, and it only happens to equal twice this ladder's top

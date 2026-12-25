@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Load-time selection and communication ownership of adaptive fused MoE."""
 
 from types import SimpleNamespace
@@ -219,7 +231,9 @@ def test_adaptive_runner_owns_reduction_and_pcp(monkeypatch, armed):
     # Stand-ins for upstream's outer PCP collectives, so the test can see
     # whether VllmMoERunner deferred to them.
     monkeypatch.setattr(
-        mr.MoERunner, "_maybe_dispatch", lambda self, x, gate: ("outer_dispatch", gate)
+        mr.MoERunner,
+        "_maybe_dispatch",
+        lambda self, x, gate: ("outer_dispatch", gate, None),
     )
     monkeypatch.setattr(
         mr.MoERunner,
@@ -240,7 +254,7 @@ def test_adaptive_runner_owns_reduction_and_pcp(monkeypatch, armed):
     runner.moe_config = SimpleNamespace(pcp_size=8, skip_final_all_reduce=False)
     assert runner._fused_output_is_reduced is armed
     assert runner._maybe_dispatch("x", "gate") == (
-        ("x", "gate") if armed else ("outer_dispatch", "gate")
+        ("x", "gate", None) if armed else ("outer_dispatch", "gate", None)
     )
     assert runner._maybe_combine("shared", "x") == (
         ("shared", "x") if armed else ("shared", "outer_combine")

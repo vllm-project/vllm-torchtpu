@@ -30,6 +30,7 @@ For MoE tests, see test_generate_tp_moe.py.
 Run with: pytest tests/entrypoints/llm/test_generate.py -v
 """
 
+import math
 import weakref
 
 import pytest
@@ -61,9 +62,12 @@ GREEDY_SAMPLING_PARAMS = SamplingParams(temperature=0.0, max_tokens=4)
 def llm():
     # pytest caches the fixture so we use weakref.proxy to
     # enable garbage collection
+    # Every call sends at most 4 prompts, so 8 sequences is the only request
+    # bucket a step uses; the default compiles them up to 64.
     llm = LLM(
         model=MODEL_NAME,
         max_num_batched_tokens=64,
+        max_num_seqs=8,
         max_model_len=64,
         tensor_parallel_size=1,
         # TODO: Reduce GPU memory utilization after KV cache optimization.
@@ -172,7 +176,100 @@ def test_logprobs(llm: LLM):
         assert output.outputs[0].logprobs is not None
         assert len(output.outputs[0].logprobs) > 0
 
+    # Pure `logprob_token_ids`: use non-zero IDs so any leaked padded token 0 fails.
+    requested_ids = [10, 20, 30]
+    custom_outputs = llm.generate(
+        PROMPTS,
+        sampling_params=SamplingParams(
+            temperature=0.0, max_tokens=4, logprob_token_ids=requested_ids
+        ),
+    )
+    assert len(PROMPTS) == len(custom_outputs)
+    compared = 0
+    for topk_out, custom_out in zip(outputs, custom_outputs):
+        topk_comp = topk_out.outputs[0]
+        custom_comp = custom_out.outputs[0]
+        assert custom_comp.logprobs is not None
+        assert len(custom_comp.logprobs) == len(custom_comp.token_ids)
+        for idx, (token_id, entry) in enumerate(
+            zip(custom_comp.token_ids, custom_comp.logprobs)
+        ):
+            assert set(entry.keys()) == set(requested_ids) | {token_id}
+            assert all(math.isfinite(lp.logprob) for lp in entry.values())
+            if idx < len(topk_comp.token_ids) and topk_comp.token_ids[idx] == token_id:
+                compared += 1
+                assert entry[token_id].logprob == pytest.approx(
+                    topk_comp.logprobs[idx][token_id].logprob, abs=0.05
+                )
+    assert compared > 0
+
+    # Mixed batch: heterogeneous `logprob_token_ids` lengths (including token 0
+    # and len < top-k), top-k, logprobs=0, and empty [] together.
+    hetero_ids = [0, 10]
+    mixed_outputs = llm.generate(
+        PROMPTS,
+        sampling_params=[
+            SamplingParams(temperature=0.0, max_tokens=4, logprob_token_ids=hetero_ids),
+            SamplingParams(temperature=0.0, max_tokens=4, logprobs=5),
+            SamplingParams(temperature=0.0, max_tokens=4, logprobs=0),
+            SamplingParams(temperature=0.0, max_tokens=4, logprob_token_ids=[]),
+        ],
+    )
+    comp0, comp1, comp2, comp3 = (o.outputs[0] for o in mixed_outputs)
+    assert comp0.logprobs is not None
+    for token_id, entry in zip(comp0.token_ids, comp0.logprobs):
+        assert set(entry.keys()) == set(hetero_ids) | {token_id}
+        assert all(math.isfinite(lp.logprob) for lp in entry.values())
+    assert comp1.logprobs is not None
+    for token_id, entry in zip(comp1.token_ids, comp1.logprobs):
+        assert token_id in entry and len(entry) in (5, 6)
+    assert comp2.logprobs is not None
+    for token_id, entry in zip(comp2.token_ids, comp2.logprobs):
+        assert set(entry.keys()) == {token_id}
+    assert comp3.logprobs is None
+
+
+def test_prompt_logprobs(llm: LLM):
+    """Every prompt token gets a logprob, and the rows over a greedy
+    continuation match the logprobs it was sampled with. The four prompts with
+    their continuations exceed max_num_batched_tokens, so prefill is chunked."""
+    greedy = llm.generate(
+        PROMPTS, SamplingParams(temperature=0.0, max_tokens=16, logprobs=0)
+    )
+    scored = llm.generate(
+        [
+            {"prompt_token_ids": [*out.prompt_token_ids, *out.outputs[0].token_ids]}
+            for out in greedy
+        ],
+        SamplingParams(temperature=0.0, max_tokens=1, prompt_logprobs=2),
+    )
+    for out, scored_out in zip(greedy, scored):
+        prompt_logprobs = scored_out.prompt_logprobs
+        assert prompt_logprobs is not None
+        assert len(prompt_logprobs) == len(scored_out.prompt_token_ids)
+        assert prompt_logprobs[0] is None
+        for token, logprobs in zip(
+            scored_out.prompt_token_ids[1:], prompt_logprobs[1:]
+        ):
+            assert token in logprobs and len(logprobs) in (2, 3)
+        sampled = out.outputs[0]
+        assert sampled.logprobs is not None
+        continuation = prompt_logprobs[len(out.prompt_token_ids) :]
+        for token, sampled_logprobs, logprobs in zip(
+            sampled.token_ids, sampled.logprobs, continuation
+        ):
+            assert logprobs[token].logprob == pytest.approx(
+                sampled_logprobs[token].logprob, abs=0.05
+            )
+
 
 def test_log_stats(llm: LLM):
     outputs = llm.generate(PROMPTS, sampling_params=GREEDY_SAMPLING_PARAMS)
     assert all(output.metrics is not None for output in outputs)
+
+
+def test_reset_encoder_cache(llm: LLM):
+    baseline = llm.generate(PROMPTS[:1], sampling_params=GREEDY_SAMPLING_PARAMS)
+    llm.llm_engine.reset_encoder_cache()
+    outputs = llm.generate(PROMPTS[:1], sampling_params=GREEDY_SAMPLING_PARAMS)
+    assert outputs[0].outputs[0].token_ids == baseline[0].outputs[0].token_ids

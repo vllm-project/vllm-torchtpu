@@ -13,6 +13,9 @@
 # limitations under the License.
 
 steps:
+  # Untested nightly images for the vllm-torchtpu-nightly-image pipeline, until
+  # vllm-torchtpu-nightly (pipeline_nightly.yml) publishes only qualified ones.
+  # Releases are published by vllm-torchtpu-release (release/pipeline.yml).
   - group: "Publish Nightly Docker Images"
     key: "publish_nightly_images_group"
     steps:
@@ -20,5 +23,21 @@ steps:
         key: "publish_nightly_images"
         agents:
           queue: cpu_64_core
+        env:
+          PUBLISH_DOCKERHUB: "1"
+          DOCKERHUB_REPO: "vllm/vllm-torchtpu"
+          DOCKERHUB_USERNAME: "vllm"
+        secrets:
+          - DOCKERHUB_TOKEN_VLLM_TORCHTPU
         commands:
           - bash .buildkite/scripts/publish_nightly_images.sh
+
+      - label: ":docker: Publish Nightly Experimental Dev Image (GAR only)"
+        key: "publish_nightly_experimental_gar"
+        depends_on: "publish_nightly_images"
+        if: 'build.branch == "main"'
+        soft_fail: true
+        agents:
+          queue: cpu_64_core
+        commands:
+          - bash .buildkite/scripts/publish_nightly_experimental_gar.sh
