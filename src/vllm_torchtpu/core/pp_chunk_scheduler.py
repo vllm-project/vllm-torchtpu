@@ -31,7 +31,7 @@ busy server keeps full steps and first-come order. With equal-cost chunking
 step's remaining time holds under a cost model the stages time at startup.
 Either way a step holds at most as many (query block, KV block) attention
 pairs as the batched attention kernel can schedule, which bounds a chunk
-deep in a very long prompt so the kernel never overruns its SMEM. The
+deep in a very long prompt so the kernel never overruns its schedule. The
 limits arrive after the engine core has built its executor and scheduler;
 until then chunks are cut by token count alone.
 """
