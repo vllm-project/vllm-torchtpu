@@ -70,9 +70,13 @@ def supports_chip_topology(num_chips: int, cores_per_chip: int) -> bool:
     )
 
 
-def supports_hidden(num_devices: int, hidden: int, *, fp8_comm: bool = False) -> bool:
+def supports_hidden(
+    num_devices: int, hidden: int, *, fp8_comm: bool = False, row_scale: bool = False
+) -> bool:
     if num_devices == 16:
-        return supports_stream_16_hidden(hidden, _BF16_ITEMSIZE, fp8_comm=fp8_comm)
+        return supports_stream_16_hidden(
+            hidden, _BF16_ITEMSIZE, fp8_comm=fp8_comm, row_scale=row_scale
+        )
     return splits_hidden_evenly(hidden, _MIN_SAFE_MICRO_BATCHES, num_devices)
 
 

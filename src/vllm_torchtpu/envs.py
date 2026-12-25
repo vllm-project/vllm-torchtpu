@@ -908,7 +908,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_EP_HIER_RS": env_with_choices(
         "TPU_MOE_EP_HIER_RS", "off", ["off", "bf16", "fp8"]
     ),
-    # Required with fp8; see docs/reference/env_vars.md.
+    # Required with fp8 on 8 devices (16 scale per row without it); see
+    # docs/reference/env_vars.md.
     "TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE": lambda: (
         float(v) if (v := os.getenv("TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE")) else None
     ),

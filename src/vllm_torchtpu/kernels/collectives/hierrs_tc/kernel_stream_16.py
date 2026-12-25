@@ -58,6 +58,9 @@ _MAX_SUB_TILE = 16
 _CANDIDATE_BLOCK_ROWS = (64, 32, 16, 8)
 _VMEM_LIMIT_BYTES = 56 << 20
 _VMEM_HEADROOM_BYTES = 2 << 20
+# With a per-row FP8 scale, each FP8 strip row carries its exponent in this many
+# extra lanes (the narrowest lane-aligned tail).
+_ROW_SCALE_LANES = _LANE_ALIGN
 
 
 def _sub_tile_rows(block_rows: int) -> int:
@@ -91,6 +94,7 @@ def _vmem_buffers_16(
     hidden: int,
     block_rows: int,
     fp8_comm: bool,
+    row_scale: bool = False,
 ) -> list[tuple[tuple[int, ...], str]]:
     """VMEM scratch buffers of `reduce_scatter_stream_16_local` as `(shape, kind)`.
 
@@ -100,7 +104,9 @@ def _vmem_buffers_16(
       s1_send_fp8_0..2, s1_recv_0..2,
       s2_send_fp8_0..2, s2_recv_0..2.
     """
-    _, widths = col_splits_16(hidden)
+    _, data_widths = col_splits_16(hidden)
+    tail = _ROW_SCALE_LANES if fp8_comm and row_scale else 0
+    widths = tuple(w + tail for w in data_widths)
     unused_4d = (1, 1, _SUBLANE_ALIGN, _LANE_ALIGN)
     unused_3d = (1, _SUBLANE_ALIGN, _LANE_ALIGN)
     bufs: list[tuple[tuple[int, ...], str]] = [
@@ -136,12 +142,13 @@ def scratch_bytes_16(
     itemsize: int,
     block_rows: int,
     fp8_comm: bool = False,
+    row_scale: bool = False,
 ) -> int:
     """Estimated tile-padded VMEM scratch bytes for `reduce_scatter_stream_16_local`."""
     size = {"x": itemsize, "fp8": 1, "wire": 1 if fp8_comm else itemsize}
     return sum(
         _tiled_vmem_bytes(shape, size[kind])
-        for shape, kind in _vmem_buffers_16(hidden, block_rows, fp8_comm)
+        for shape, kind in _vmem_buffers_16(hidden, block_rows, fp8_comm, row_scale)
     )
 
 
@@ -150,12 +157,16 @@ def supports_stream_16_hidden(
     itemsize: int = 2,
     *,
     fp8_comm: bool = False,
+    row_scale: bool = False,
 ) -> bool:
     """Whether `hidden` splits into 3 128-aligned strips and fits in VMEM."""
     if hidden < _NUM_DIMS * _LANE_ALIGN or hidden % _LANE_ALIGN != 0:
         return False
     budget = _VMEM_LIMIT_BYTES - _VMEM_HEADROOM_BYTES
-    return scratch_bytes_16(hidden, itemsize, _SUBLANE_ALIGN, fp8_comm) <= budget
+    return (
+        scratch_bytes_16(hidden, itemsize, _SUBLANE_ALIGN, fp8_comm, row_scale)
+        <= budget
+    )
 
 
 def pick_block_rows_16(
@@ -163,6 +174,7 @@ def pick_block_rows_16(
     hidden: int,
     itemsize: int,
     fp8_comm: bool = False,
+    row_scale: bool = False,
 ) -> int | None:
     """Pick `block_rows` for 16-device 3D VMEM streaming, or None if unsupported."""
     chunk = rows // _NUM_DEVICES
@@ -183,7 +195,8 @@ def pick_block_rows_16(
             if (
                 chunk % br == 0
                 and chunk // br >= min_blocks
-                and scratch_bytes_16(hidden, itemsize, br, fp8_comm) <= budget
+                and scratch_bytes_16(hidden, itemsize, br, fp8_comm, row_scale)
+                <= budget
             ):
                 return br
     return None
@@ -196,6 +209,7 @@ def supports_stream_16(
     *,
     block_rows: int | None = None,
     fp8_comm: bool = False,
+    row_scale: bool = False,
 ) -> bool:
     """Whether `rows x hidden` per device fits the 16-device 3D streaming kernel."""
     chunk = rows // _NUM_DEVICES
@@ -212,7 +226,7 @@ def supports_stream_16(
         # candidate and has the smallest VMEM footprint), without adding
         # tile-choice guards on symbolic row counts during Dynamo tracing.
         return chunk % _SUBLANE_ALIGN == 0 and supports_stream_16_hidden(
-            hidden, itemsize, fp8_comm=fp8_comm
+            hidden, itemsize, fp8_comm=fp8_comm, row_scale=row_scale
         )
     if (
         block_rows < _SUBLANE_ALIGN
@@ -221,7 +235,7 @@ def supports_stream_16(
     ):
         return False
     budget = _VMEM_LIMIT_BYTES - _VMEM_HEADROOM_BYTES
-    return scratch_bytes_16(hidden, itemsize, block_rows, fp8_comm) <= budget
+    return scratch_bytes_16(hidden, itemsize, block_rows, fp8_comm, row_scale) <= budget
 
 
 def _kernel(
@@ -269,6 +283,7 @@ def _kernel(
     col_starts: tuple[int, int, int],
     col_widths: tuple[int, int, int],
     fp8: bool,
+    row_scale: bool,
     scale: float,
     inv_scale: float,
     order: tuple[int, ...],
@@ -423,15 +438,30 @@ def _kernel(
             dst[s, :] = dst[s, :] + src[s, :]
 
     def add_dequantized_into(dst, src):
+        width = dst.shape[-1]
         for i in range(block_rows // sub_tile):
             s = pl.ds(i * sub_tile, sub_tile)
-            dq = fp8_wire.dequantize_to_bf16(src[s, :], scale)
+            if row_scale:
+                k = src[s, pl.ds(width, _ROW_SCALE_LANES)].astype(jnp.float32)
+                row = fp8_wire.exp2_int(-k[:, :1])
+                dq = fp8_wire.dequantize_to_bf16(src[s, pl.ds(0, width)], row)
+            else:
+                dq = fp8_wire.dequantize_to_bf16(src[s, :], scale)
             dst[s, :] = dst[s, :] + dq
 
     def quantize(dst, src):
+        width = src.shape[-1]
         for i in range(block_rows // sub_tile):
             s = pl.ds(i * sub_tile, sub_tile)
-            dst[s, :] = fp8_wire.quantize(src[s, :].astype(jnp.float32), inv_scale)
+            x = src[s, :].astype(jnp.float32)
+            if row_scale:
+                k = fp8_wire.row_exponent(x)
+                dst[s, pl.ds(0, width)] = fp8_wire.quantize(x, fp8_wire.exp2_int(k))
+                dst[s, pl.ds(width, _ROW_SCALE_LANES)] = jnp.broadcast_to(
+                    k, (sub_tile, _ROW_SCALE_LANES)
+                ).astype(fp8_wire.FP8)
+            else:
+                dst[s, :] = fp8_wire.quantize(x, inv_scale)
 
     add_received = add_dequantized_into if fp8 else add_into
 
@@ -596,7 +626,7 @@ def reduce_scatter_stream_16_local(
     *,
     axis_name: str = "x",
     fp8_comm: bool = False,
-    fp8_static_scale: float = 16.0,
+    fp8_static_scale: float | None = 16.0,
     order: tuple[int, ...] | None = None,
     block_rows: int | None = None,
     interpret: bool | pltpu.InterpretParams = False,
@@ -605,14 +635,17 @@ def reduce_scatter_stream_16_local(
 
     Expects an ascending-device-id 2x2x2 mesh (8 chips x 2 TensorCores). Mesh
     index `m` receives the sum of input row block `order[m]` (or `m` when
-    `order` is None).
+    `order` is None). With `fp8_comm` and `fp8_static_scale=None`, every FP8
+    strip row is scaled by its own power of two (`fp8_wire.row_exponent`).
     """
+    row_scale = fp8_comm and fp8_static_scale is None
+    static_scale = fp8_static_scale if fp8_comm else None
     rows_per_device, hidden = local_x.shape
     dtype = local_x.dtype
     itemsize = jnp.dtype(dtype).itemsize
     if block_rows is None:
         block_rows = pick_block_rows_16(
-            rows_per_device, hidden, itemsize, fp8_comm=fp8_comm
+            rows_per_device, hidden, itemsize, fp8_comm=fp8_comm, row_scale=row_scale
         )
         if block_rows is None:
             raise ValueError(
@@ -625,6 +658,7 @@ def reduce_scatter_stream_16_local(
         itemsize,
         block_rows=block_rows,
         fp8_comm=fp8_comm,
+        row_scale=row_scale,
     ):
         raise ValueError(
             "reduce_scatter_stream_16_local does not support shape "
@@ -641,6 +675,7 @@ def reduce_scatter_stream_16_local(
 
     chunk_rows = rows_per_device // _NUM_DEVICES
     num_blocks = chunk_rows // block_rows
+    wire_tag = "_fp8row" if row_scale else "_fp8" if fp8_comm else ""
     fp8_dtype = jnp.float8_e4m3fn
     wire_dtype = fp8_dtype if fp8_comm else dtype
     kind_dtype = {"x": dtype, "fp8": fp8_dtype, "wire": wire_dtype}
@@ -648,7 +683,7 @@ def reduce_scatter_stream_16_local(
     scratch = [
         *(
             pltpu.VMEM(shape, kind_dtype[kind])
-            for shape, kind in _vmem_buffers_16(hidden, block_rows, fp8_comm)
+            for shape, kind in _vmem_buffers_16(hidden, block_rows, fp8_comm, row_scale)
         ),
         pltpu.SemaphoreType.DMA((_SLOTS, _NUM_CHIPS)),
         pltpu.SemaphoreType.DMA((_SLOTS, _NUM_CHIPS)),
@@ -674,8 +709,9 @@ def reduce_scatter_stream_16_local(
         col_starts=col_starts,
         col_widths=col_widths,
         fp8=fp8_comm,
-        scale=1.0 / fp8_static_scale,
-        inv_scale=fp8_static_scale,
+        row_scale=row_scale,
+        scale=1.0 / static_scale if static_scale is not None else 0.0,
+        inv_scale=static_scale if static_scale is not None else 0.0,
         order=resolved_order,
     )
     return pl.pallas_call(
@@ -688,7 +724,7 @@ def reduce_scatter_stream_16_local(
             scratch_shapes=scratch,
             grid=(num_blocks,),
         ),
-        name=f"hier_rs_stream16_r{block_rows}{'_fp8' if fp8_comm else ''}",
+        name=f"hier_rs_stream16_r{block_rows}{wire_tag}",
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=_VMEM_LIMIT_BYTES,

@@ -16,13 +16,17 @@
 The fused EP MoE kernel scales per row: the scale rides with the row inside the
 kernel, and a row with no usable scale is zeroed whole (see `row_scale`).
 
-hierrs_tc scales per chunk: each scale is its own remote DMA, and the minimum DMA
-inner slice is 128 f32 lanes, so a scale per row would add one such transfer per
-row. It sums partial results for the group, so like its BF16 wire it passes NaN
-through and lets the output show it (see `chunk_scale`).
+hierrs_tc's micro-batched kernel scales per chunk: each scale is its own remote
+DMA, and the minimum DMA inner slice is 128 f32 lanes, so a scale per row would
+add one such transfer per row. Its 16-device row-streaming kernel instead scales
+each row by a power of two whose exponent rides in the row itself, in 128 extra
+FP8 lanes (see `row_exponent`). hierrs_tc sums partial results for the group,
+so like its BF16 wire it passes NaN through and lets the output show it (see
+`chunk_scale`).
 """
 
 import jax.numpy as jnp
+from jax import lax
 
 FP8_E4M3_MAX = 448.0
 FP8 = jnp.float8_e4m3fn
@@ -34,6 +38,33 @@ def quantize(x_f32, inv_scale):
 
 def dequantize_to_bf16(x_fp8, scale):
     return (x_fp8.astype(jnp.float32) * scale).astype(jnp.bfloat16)
+
+
+# Per-row power-of-two exponents travel as E4M3 values, which hold every integer
+# in this range exactly.
+ROW_EXP_MIN = -16
+ROW_EXP_MAX = 16
+
+
+def exp2_int(k_f32):
+    """2**k for integer-valued f32 k in [-126, 127], built from the exponent
+    bits, so exact whatever exp2 lowers to."""
+    k = k_f32.astype(jnp.int32)
+    return lax.bitcast_convert_type((k + 127) << 23, jnp.float32)
+
+
+def row_exponent(x_f32):
+    """Per-row k with max |row| * 2**k in (224, 448], clamped to
+    [ROW_EXP_MIN, ROW_EXP_MAX] (an all-zero row takes ROW_EXP_MAX).
+
+    A power of two keeps the scaling exact, so the cast is the only rounding.
+    Like the static scale, an infinite value is clipped to the FP8 range. A
+    row holding a NaN takes k = 0, so both ends agree on its scale and the NaN
+    itself passes through.
+    """
+    amax = jnp.max(jnp.abs(x_f32), axis=-1, keepdims=True)
+    k = jnp.floor(jnp.log2(FP8_E4M3_MAX / amax))
+    return jnp.where(jnp.isnan(k), 0.0, jnp.clip(k, ROW_EXP_MIN, ROW_EXP_MAX))
 
 
 def chunk_scale(x_f32):

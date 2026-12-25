@@ -314,7 +314,31 @@ def test_prebuild_arms_the_fp8_wire(arming, monkeypatch):
     assert arming.builds[0][3] == dict(fp8_comm=True, fp8_static_scale=16.0)
 
 
-@pytest.mark.parametrize("scale", [None, 0.0, -1.0])
+def test_prebuild_arms_the_row_scaled_fp8_wire_on_16_devices(arming, monkeypatch):
+    from vllm_torchtpu.distributed import ep_mesh
+
+    monkeypatch.setattr(hrs.envs, "TPU_MOE_EP_HIER_RS", "fp8", raising=False)
+    monkeypatch.setattr(
+        hrs.envs, "TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE", None, raising=False
+    )
+    arming.mesh = _mesh(range(16))
+    monkeypatch.setattr(ep_mesh, "ep_rank_order", lambda: tuple(range(16)))
+    assert hrs.prebuild_hier_reduce_scatter() is True
+    assert arming.builds[0][3] == dict(fp8_comm=True, fp8_static_scale=None)
+    assert hrs._ARMED is not None and hrs._ARMED.fp8_row_scale
+
+
+def test_prebuild_rejects_fp8_without_a_static_scale_on_8_devices(arming, monkeypatch):
+    monkeypatch.setattr(hrs.envs, "TPU_MOE_EP_HIER_RS", "fp8", raising=False)
+    monkeypatch.setattr(
+        hrs.envs, "TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE", None, raising=False
+    )
+    with pytest.raises(ValueError, match="TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE"):
+        hrs.prebuild_hier_reduce_scatter()
+    assert not arming.builds
+
+
+@pytest.mark.parametrize("scale", [0.0, -1.0])
 def test_prebuild_rejects_fp8_without_a_positive_static_scale(monkeypatch, scale):
     monkeypatch.setattr(hrs, "_ARMED", None)
     monkeypatch.setattr(hrs, "_REFUSED", None)

@@ -61,17 +61,18 @@ def make_reduce_scatter_fn(
     The kernels read the blocks in that order themselves, so the input is
     never copied to reorder it. With `fp8_comm`, calls of at least
     FP8_MIN_BYTES per device send FP8 between chips, scaled by
-    `fp8_static_scale`. `interpret` is forwarded on the 16-device path only
-    (ignored by the 8-device kernels).
+    `fp8_static_scale`, or on 16 devices with no static scale by a power of
+    two per row. `interpret` is forwarded on the 16-device path only (ignored
+    by the 8-device kernels).
     """
     if fp8_static_scale is not None and fp8_static_scale <= 0:
         raise ValueError(f"fp8_static_scale must be > 0, got {fp8_static_scale}")
-    if fp8_comm and fp8_static_scale is None:
-        raise ValueError(
-            "fp8_comm needs fp8_static_scale: the row-streaming kernel has no "
-            "dynamic FP8 scale."
-        )
     num_devices = len(order)
+    if fp8_comm and fp8_static_scale is None and num_devices != 16:
+        raise ValueError(
+            "fp8_comm needs fp8_static_scale on 8 devices: the row-streaming "
+            "kernel there has no dynamic FP8 scale."
+        )
 
     def local(part: jax.Array) -> jax.Array:
         rows, hidden = part.shape
@@ -82,10 +83,7 @@ def make_reduce_scatter_fn(
                 axis_name=axis_name,
                 order=order,
                 fp8_comm=fp8,
-                # Unused when fp8 is False (fp8_comm=True requires a scale above).
-                fp8_static_scale=(
-                    fp8_static_scale if fp8_static_scale is not None else 16.0
-                ),
+                fp8_static_scale=fp8_static_scale,
                 interpret=interpret,
             )
         if uses_stream(rows, hidden, part.dtype.itemsize):

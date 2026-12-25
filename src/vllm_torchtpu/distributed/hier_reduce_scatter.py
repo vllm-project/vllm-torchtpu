@@ -38,6 +38,8 @@ class _Armed(NamedTuple):
     op: Any
     ranks: tuple[int, ...]
     fp8_comm: bool = False
+    # FP8 scaled per row (no static scale; 16 devices only).
+    fp8_row_scale: bool = False
 
 
 _ARMED: _Armed | None = None
@@ -189,12 +191,6 @@ def prebuild_hier_reduce_scatter(draft_model: bool = False) -> bool:
             f"TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE must be a positive number, got "
             f"{scale}."
         )
-    if fp8 and scale is None:
-        raise ValueError(
-            "TPU_MOE_EP_HIER_RS=fp8 needs TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: the "
-            "row-streaming kernel has no dynamic scale. See "
-            "docs/reference/env_vars.md for how to choose it."
-        )
 
     from vllm_torchtpu.distributed.ep_mesh import (
         EP_AXIS_NAME,
@@ -212,6 +208,12 @@ def prebuild_hier_reduce_scatter(draft_model: bool = False) -> bool:
         assert mesh is not None and order is not None and ep is not None
         # build_ep_mesh gives every rank the same mesh, so they decide alike.
         reason = _unordered_mesh_reason(mesh)
+    if reason is None and fp8 and scale is None and len(order) != 16:
+        raise ValueError(
+            "TPU_MOE_EP_HIER_RS=fp8 needs TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE on "
+            f"{len(order)} devices: only the 16-device kernel scales each row "
+            "itself. See docs/reference/env_vars.md for how to choose it."
+        )
     if reason is not None:
         _REFUSED = reason
         logger.warning_once(
@@ -230,13 +232,19 @@ def prebuild_hier_reduce_scatter(draft_model: bool = False) -> bool:
         fp8_comm=fp8,
         fp8_static_scale=scale if fp8 else None,
     )
-    _ARMED = _Armed(op=op, ranks=tuple(int(r) for r in ep.ranks), fp8_comm=fp8)
+    _ARMED = _Armed(
+        op=op,
+        ranks=tuple(int(r) for r in ep.ranks),
+        fp8_comm=fp8,
+        fp8_row_scale=fp8 and scale is None,
+    )
+    fp8_scaling = f", static scale {scale}" if scale is not None else ", scale per row"
     logger.info_once(
         "MoE combine reduce-scatter runs on hierrs_tc: %d devices, ici_dtype=%s%s, "
         "rank at each mesh index=%s.%s",
         len(order),
         envs.TPU_MOE_EP_HIER_RS,
-        f", static scale {scale}" if fp8 else "",
+        fp8_scaling if fp8 else "",
         order,
         " Layers the fused EP kernel serves combine inside it instead."
         if envs.USE_MOE_FUSED_EP_KERNEL
@@ -255,7 +263,11 @@ def _log_fallback(reason: str) -> None:
 
 
 def _ineligible_reason(
-    num_devices: int, x: torch.Tensor, *, fp8_comm: bool = False
+    num_devices: int,
+    x: torch.Tensor,
+    *,
+    fp8_comm: bool = False,
+    fp8_row_scale: bool = False,
 ) -> str | None:
     from vllm_torchtpu.kernels.collectives.hierrs_tc.dispatch import FP8_MIN_BYTES
     from vllm_torchtpu.kernels.collectives.hierrs_tc.wrapper import (
@@ -274,7 +286,9 @@ def _ineligible_reason(
     # FP8, avoiding an extra Dynamo guard on rows for normal hidden sizes.
     if (
         fp8_comm
-        and not supports_hidden(num_devices, hidden, fp8_comm=True)
+        and not supports_hidden(
+            num_devices, hidden, fp8_comm=True, row_scale=fp8_row_scale
+        )
         and x.shape[0] * hidden * x.element_size() >= FP8_MIN_BYTES
     ):
         return (
@@ -294,7 +308,12 @@ def moe_combine_reduce_scatter(group: Any, x: torch.Tensor) -> torch.Tensor:
     """`group.reduce_scatter(x, dim=0)`, on hierrs_tc when armed and eligible."""
     armed = _ARMED
     if armed is not None and tuple(int(r) for r in group.ranks) == armed.ranks:
-        reason = _ineligible_reason(len(armed.ranks), x, fp8_comm=armed.fp8_comm)
+        reason = _ineligible_reason(
+            len(armed.ranks),
+            x,
+            fp8_comm=armed.fp8_comm,
+            fp8_row_scale=armed.fp8_row_scale,
+        )
         if reason is None:
             return armed.op(x)
         _log_fallback(reason)
