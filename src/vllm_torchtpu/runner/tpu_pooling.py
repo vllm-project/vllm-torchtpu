@@ -38,7 +38,7 @@ from vllm.model_executor.layers.pooler.seqwise.poolers import SequencePooler
 from vllm.utils.math_utils import cdiv
 from vllm.v1.pool.metadata import PoolingMetadata, PoolingStates
 
-from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.core.kv_cache_compat import (
     is_exact_full_attention_entry,
     unwrap_layer_spec,
@@ -498,7 +498,7 @@ def _static_pool_impl(
     return pooled
 
 
-_static_pool_compiled = tpu_compile(_static_pool_impl)
+_static_pool_compiled = helper_compile("static_pool")(_static_pool_impl)
 
 
 @dataclass

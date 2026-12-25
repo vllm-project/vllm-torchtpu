@@ -90,7 +90,6 @@ from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, 
 from vllm_torchtpu.additional_config_flags import moe_routing_counts_dir
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
-from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.core.kv_cache_compat import (
     KVCacheGroupEntry,
@@ -382,10 +381,18 @@ def _rollback_offsets_migrate_impl(
     read_offsets.index_put_((dst_t,), read_offsets[src_t])
 
 
-_reset_read_offsets_compiled = tpu_compile(_reset_read_offsets_impl)
-_rollback_offsets_seed_compiled = tpu_compile(_rollback_offsets_seed_impl)
-_rollback_offsets_migrate_compiled = tpu_compile(_rollback_offsets_migrate_impl)
-_spec_seed_rows_compiled = tpu_compile(spec_seed_rows.spec_seed_rows_impl)
+_reset_read_offsets_compiled = helper_compile("reset_read_offsets")(
+    _reset_read_offsets_impl
+)
+_rollback_offsets_seed_compiled = helper_compile("rollback_offsets_seed")(
+    _rollback_offsets_seed_impl
+)
+_rollback_offsets_migrate_compiled = helper_compile("rollback_offsets_migrate")(
+    _rollback_offsets_migrate_impl
+)
+_spec_seed_rows_compiled = helper_compile("spec_seed_rows")(
+    spec_seed_rows.spec_seed_rows_impl
+)
 
 
 def _reset_read_offsets(
@@ -3503,7 +3510,7 @@ class TPUModelRunner(GPUModelRunner):
             )
         return self._tpu_pin_drafts_to_rank0(drafts, self._tp_rank0_mask)
 
-    @tpu_compile
+    @helper_compile("tpu_pin_drafts_to_rank0")
     def _tpu_pin_drafts_to_rank0(
         self, drafts: torch.Tensor, rank0_mask: torch.Tensor
     ) -> torch.Tensor:
@@ -11032,13 +11039,13 @@ class TPUModelRunner(GPUModelRunner):
             )
         )
 
-    @tpu_compile
+    @helper_compile("select_sample_hidden_states")
     def select_sample_hidden_states(
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
     ) -> torch.Tensor:
         return torch.index_select(hidden_states, 0, indices_do_sample)
 
-    @tpu_compile
+    @helper_compile("sample_distributed_topk_topp")
     def sample_distributed_topk_topp(
         self,
         hidden_states: torch.Tensor,
@@ -11060,7 +11067,7 @@ class TPUModelRunner(GPUModelRunner):
             u,
         )
 
-    @tpu_compile
+    @helper_compile("sample_distributed_pure_temp")
     def sample_distributed_pure_temp(
         self,
         hidden_states: torch.Tensor,
@@ -11075,7 +11082,7 @@ class TPUModelRunner(GPUModelRunner):
             self._distributed_sampling_owner, hidden_states, temperatures, u
         )
 
-    @tpu_compile
+    @helper_compile("sample_distributed_cutoff_search")
     def sample_distributed_cutoff_search(
         self,
         hidden_states: torch.Tensor,

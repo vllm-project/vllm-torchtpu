@@ -31,7 +31,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
 )
 
-from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.core.kv_cache_compat import (
     KVCacheGroupEntry,
     get_mamba_num_prefill_checkpoint_blocks,
@@ -329,7 +329,7 @@ def _staged_walk_products(
     return tuple(outs) + tuple(states) + tuple(ckpts) + tuple(prefill_ckpts)
 
 
-@tpu_compile
+@helper_compile("staged_walk_products")
 def _staged_walk_products_compiled(
     staged_dev: torch.Tensor,
     seq_lens: torch.Tensor,
