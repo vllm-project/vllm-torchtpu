@@ -294,6 +294,9 @@ class PhaseBasedProfiler:
         self.world_size = world_size
         self.profile_context: Any | None = None
         self._canonical_dst_ts: str | None = None
+        # Buffer per-step stats until the phase ends to keep file I/O
+        # outside the profiling window.
+        self._pending_stats: list[tuple[datetime.datetime, dict[str, Any]]] = []
 
         logger.info(
             "Phase-based profiler enabled. Traces will be saved to: %s",
@@ -315,24 +318,23 @@ class PhaseBasedProfiler:
                 self.prefill_kv_len_threshold,
             )
 
-    def _write_batch_composition_stats_to_file_helper(
-        self, batch_composition_stats: dict
-    ) -> None:
-        """Writes the batch composition stats to a file."""
-        if not self.profile_dir_with_phase_suffix:
-            return
-        now = datetime.datetime.now()
-        date_string_in_profiler_format = now.strftime("%Y_%m_%d_%H_%M_%S_%f")
+    def _record_batch_stats(self, stats: dict[str, Any]) -> None:
+        self._pending_stats.append((datetime.datetime.now(), stats.copy()))
 
-        stats_file = os.path.join(
-            self.profile_dir_with_phase_suffix,
-            f"batch_composition_stats_{date_string_in_profiler_format}.json",
-        )
-        try:
-            with open(stats_file, "w") as f:
-                f.write(json.dumps(batch_composition_stats) + "\n")
-        except Exception as e:
-            logger.warning("Failed to write batch composition stats: %s", e)
+    def _flush_batch_stats(self) -> None:
+        if not self._pending_stats or self.profile_dir_with_phase_suffix is None:
+            self._pending_stats.clear()
+            return
+
+        for timestamp, stats in self._pending_stats:
+            filename = f"batch_composition_stats_{timestamp:%Y_%m_%d_%H_%M_%S_%f}.json"
+            try:
+                path = os.path.join(self.profile_dir_with_phase_suffix, filename)
+                with open(path, "w") as f:
+                    f.write(json.dumps(stats) + "\n")
+            except (OSError, TypeError, ValueError) as e:
+                logger.warning("Failed to write batch composition stats: %s", e)
+        self._pending_stats.clear()
 
     def _resolve_canonical_dst_ts(self, phase_dir: str) -> str:
         """Resolve the canonical destination timestamp for this phase."""
@@ -393,7 +395,7 @@ class PhaseBasedProfiler:
             )
             os.makedirs(self.profile_dir_with_phase_suffix, exist_ok=True)
 
-            self._write_batch_composition_stats_to_file_helper(batch_composition_stats)
+            self._record_batch_stats(batch_composition_stats)
 
             # Start PyTorch/XLA profiler
             handler = torch.profiler.tensorboard_trace_handler(
@@ -419,6 +421,7 @@ class PhaseBasedProfiler:
                 self.profile_context.__enter__()
             except Exception as e:
                 logger.error("Failed to start PyTorch profiler: %s", e)
+                self._flush_batch_stats()
                 self.profile_context = None
                 self.current_phase = ""
                 self.profiling_n_steps_left = 0
@@ -427,7 +430,7 @@ class PhaseBasedProfiler:
     def _step_or_stop_profiling(self, batch_composition_stats: dict) -> None:
         """Steps or stops the profiler."""
         if self.current_phase != "":
-            self._write_batch_composition_stats_to_file_helper(batch_composition_stats)
+            self._record_batch_stats(batch_composition_stats)
             self.profiling_n_steps_left -= 1
             if self.profiling_n_steps_left <= 0:
                 self._finish_current_phase()
@@ -442,6 +445,7 @@ class PhaseBasedProfiler:
                 logger.error("Failed to stop PyTorch profiler: %s", e)
             self.profile_context = None
 
+        self._flush_batch_stats()
         self._merge_profile_directories()
         logger.info("Profiling for %s phase finished", self.current_phase)
         self.current_phase = ""
