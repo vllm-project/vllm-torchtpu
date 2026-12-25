@@ -176,6 +176,13 @@ class TestBuildCandidateImages(unittest.TestCase):
         self.assertEqual(len(builds), 3)
         for build in builds:
             self.assertIn(f"org.opencontainers.image.revision={commit}", build)
+        self.assertEqual(
+            [
+                (build[build.index("--target") + 1], "--no-cache" in build)
+                for build in builds
+            ],
+            [("ci", True), ("dev", False), ("prod", False)],
+        )
 
     def test_other_branches_fail_before_building(self) -> None:
         for branch in ("releases/v0.32.0", "feature"):

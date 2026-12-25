@@ -32,6 +32,7 @@ Options:
       --label KEY=VALUE    Label to set on the image; repeat for several
       --cache-from SPEC    BuildKit cache import spec; repeat for several
       --cache-to SPEC      BuildKit cache export spec; repeat for several
+      --no-cache           Do not use cache when building the image
       --push               Push the built image directly to its registry tag
   -h, --help               Show this help and exit
 
@@ -58,6 +59,7 @@ EXPERIMENTAL_RVLLM_DOWNLOAD_URL=""
 LABELS=()
 CACHE_FROM=()
 CACHE_TO=()
+NO_CACHE="false"
 PUSH_IMAGE="false"
 
 # Parse arguments
@@ -111,6 +113,10 @@ while [[ $# -gt 0 ]]; do
       fi
       CACHE_TO+=("$2")
       shift 2
+      ;;
+    --no-cache)
+      NO_CACHE="true"
+      shift
       ;;
     --push)
       PUSH_IMAGE="true"
@@ -199,6 +205,7 @@ fi
 echo "Build Target: $TARGET"
 echo "Compile vllm-rs: $BUILD_VLLM_RS"
 echo "Include rvllm: $WITH_EXPERIMENTAL_RVLLM"
+echo "No cache: $NO_CACHE"
 DOCKER_ARGS=(
   --pull \
   --progress=plain \
@@ -221,6 +228,9 @@ done
 for SPEC in "${CACHE_TO[@]}"; do
   DOCKER_ARGS+=(--cache-to "${SPEC}")
 done
+if [ "${NO_CACHE}" = "true" ]; then
+  DOCKER_ARGS+=(--no-cache)
+fi
 if [ "${PUSH_IMAGE}" = "true" ]; then
   DOCKER_ARGS+=(--push)
 fi

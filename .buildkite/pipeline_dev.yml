@@ -67,7 +67,8 @@ steps:
   # Build step (required by every demo below)
   # Builds docker/Dockerfile --target dev and pushes it tagged with this
   # commit. Same script the CI pipeline_build.yml uses. A commit whose image
-  # is already in the registry reuses it (CI_IMAGE_REBUILD=1 builds anyway),
+  # is already in the registry reuses it unless CI_IMAGE_REBUILD=1 or this is a
+  # non-canary nightly or release build (which rebuilds fresh with --no-cache),
   # and a build that sets CI_IMAGE=<image> uses that image as it is.
   # -----------------------------------------------------------------
   - label: ":docker: Build and Push Dev Image"
