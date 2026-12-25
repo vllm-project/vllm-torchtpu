@@ -208,6 +208,7 @@ if TYPE_CHECKING:
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     OPENCV_FFMPEG_THREADS: str = ""
     VLLM_TPU_ONE_PASS_VIDEO_DECODE: bool = False
+    VLLM_TPU_MM_TP_SHARDED_H2D: bool = False
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
@@ -1360,6 +1361,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Skips that seek on honest constant-rate clips, but can double the decode
     # time of long variable-rate or over-counting clips, which are read again.
     "VLLM_TPU_ONE_PASS_VIDEO_DECODE": env_bool("VLLM_TPU_ONE_PASS_VIDEO_DECODE"),
+    # Opt-in. Shard host-batch multimodal pixel H2D uploads in `rows_to_device`
+    # across TP ranks (1/TP rows uploaded per rank) and reconstruct the full
+    # budget chunk via TP ICI `all_gather` (default False). Cuts PCIe H2D and
+    # CPU XlaLinearize work by TPx when `mm_encoder_tp_mode == "weights"`.
+    "VLLM_TPU_MM_TP_SHARDED_H2D": env_bool("VLLM_TPU_MM_TP_SHARDED_H2D"),
     # Pooling models: run LAST/CLS/MEAN embed pooling through the AOT-compiled
     # static pooler over the (token, request) bucket grid. 0 falls back to the
     # eager vLLM pooler (finished-mask gating still applies).
