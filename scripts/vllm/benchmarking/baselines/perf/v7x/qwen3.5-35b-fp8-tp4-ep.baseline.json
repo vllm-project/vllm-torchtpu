@@ -1,4 +1,20 @@
 {
+  "_meta": {
+    "accelerator": "v7x",
+    "engine": "qwen3.5-35b-fp8-tp4-ep",
+    "load": "bench_serve_1k1k_c64",
+    "params": {
+      "concurrency": [
+        64
+      ],
+      "isl_osl": [
+        "1024:1024"
+      ],
+      "random_range_ratio": 0.8,
+      "temperature": 0
+    },
+    "schema_version": 1
+  },
   "isl1024_osl1024_c64": {
     "completed": 320,
     "median_tpot_ms": 9.722600225290684,

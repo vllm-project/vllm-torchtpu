@@ -1,0 +1,28 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+schema_version: 1
+id: qwen3.5-35b-fp8-tp4-ep
+engine: qwen3.5-35b-fp8-tp4-ep
+accelerator: v7x
+description: Qwen3.5-35B-A3B-FP8 TP4 EP accuracy and serving speed gate on TPU v7x.
+checks:
+  - load: mmlu_pro
+    golden: scripts/vllm/benchmarking/baselines/eval/qwen3.5-35b-fp8-tp4-ep.mmlu_pro.baseline.json
+    gate: required
+    tolerance: 0.02
+  - load: bench_serve_1k1k_c64
+    golden: scripts/vllm/benchmarking/baselines/perf/v7x/qwen3.5-35b-fp8-tp4-ep.baseline.json
+    gate: required
+    tolerance: 0.05

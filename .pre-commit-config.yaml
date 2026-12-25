@@ -165,6 +165,13 @@ repos:
     files: ^(src/vllm_torchtpu|tests)/models/qwen4_exp/
     exclude: ^(src/vllm_torchtpu|tests)/models/qwen4_exp/(experimental|alibaba)/
     pass_filenames: false
+  - id: validate-eval-manifests
+    name: Validate evaluation manifests and schemas
+    entry: python scripts/vllm/benchmarking/validate_evals.py --require-jsonschema
+    language: python
+    additional_dependencies: [pyyaml, jsonschema]
+    files: ^(\.eval-contract\.yaml|scripts/vllm/benchmarking/(evals|loads|configs|schema|baselines)/|scripts/vllm/benchmarking/validate_evals\.py$)
+    pass_filenames: false
   - id: suggestion
     name: Suggestion
     entry: bash -c 'echo "To bypass pre-commit hooks, add --no-verify to git commit."'

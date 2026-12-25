@@ -16,6 +16,7 @@
 
 Usage:
     check_regression.py --mode <perf|eval> --results-dir <dir> --baseline <baseline.json> [--tolerance 0.05]
+    check_regression.py --eval <manifest.yaml> --results-dir <dir> [--output-json <gate_result.json>] [--repo-root <dir>]
     check_regression.py --mode perf --results-dir <dir> --roofline-targets <targets.json> --config-name <config> [--chips <N>] [--min-roofline-ratio 0.04]
     check_regression.py --mode perf --results-dir <dir> --agentx-gpu-reference <gpu.json> --chips <N> [--min-gpu-ratio 0.8]
     check_regression.py --mode <perf|eval> --calibrate --results-dir <dir> [<dir2> ...]
@@ -28,11 +29,13 @@ import argparse
 import dataclasses
 import json
 import math
+import os
 import statistics
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -142,56 +145,166 @@ def get_baseline_metric(entry: dict, metric: Metric) -> float | None:
     return None
 
 
-def check_perf(
-    results: dict[str, dict], baseline: dict[str, dict], tolerance: float
-) -> int:
-    rows: list[tuple[str, str, float, float, float, str]] = []
-    failed = 0
+class PerfRow(NamedTuple):
+    """One line of the perf regression report table."""
+
+    key: str
+    metric: str
+    direction: str
+    actual: float | None
+    baseline: float | None
+    ratio: float | None
+    status: str
+
+
+def evaluate_perf_rows(
+    results: dict[str, dict],
+    baseline: dict[str, dict],
+    tolerance: float,
+    *,
+    fail_on_missing_metric: bool = False,
+) -> list[PerfRow]:
+    """Compare perf cell metrics against a baseline and return structured rows."""
+    rows: list[PerfRow] = []
 
     keys = sorted(set(baseline) | set(results))
     for key in keys:
         if key not in baseline:
-            rows.append((key, "(no baseline)", 0.0, 0.0, 0.0, "SKIP"))
+            rows.append(
+                PerfRow(
+                    key, "(no baseline)", "higher_is_better", None, None, None, "SKIP"
+                )
+            )
             continue
         if key not in results:
-            rows.append((key, "(no result)", 0.0, 0.0, 0.0, "FAIL"))
-            failed += 1
+            rows.append(
+                PerfRow(
+                    key, "(no result)", "higher_is_better", None, None, None, "FAIL"
+                )
+            )
             continue
 
         b = baseline[key]
         r = results[key]
 
-        baseline_completed = b.get("completed")
-        completed = r.get("completed")
-        if (
-            baseline_completed is not None
-            and completed is not None
-            and baseline_completed > 0
-        ):
-            ratio = completed / baseline_completed
-            if ratio < COMPLETION_FLOOR_RATIO:
-                rows.append(
-                    (key, "completed", completed, baseline_completed, ratio, "FAIL")
-                )
-                failed += 1
+        if fail_on_missing_metric:
+            baseline_completed = baseline_policy.finite_number(b.get("completed"))
+            raw_completed = r.get("completed")
+            completed = baseline_policy.finite_number(raw_completed)
+            if baseline_completed is not None and baseline_completed > 0:
+                if completed is None:
+                    if raw_completed is not None:
+                        raise ValueError(
+                            f"non-finite or invalid completed count for {key}"
+                        )
+                    rows.append(
+                        PerfRow(
+                            key,
+                            "completed",
+                            "higher_is_better",
+                            None,
+                            baseline_completed,
+                            None,
+                            "FAIL",
+                        )
+                    )
+                else:
+                    ratio = completed / baseline_completed
+                    if ratio < COMPLETION_FLOOR_RATIO:
+                        rows.append(
+                            PerfRow(
+                                key,
+                                "completed",
+                                "higher_is_better",
+                                completed,
+                                baseline_completed,
+                                ratio,
+                                "FAIL",
+                            )
+                        )
+        else:
+            legacy_base_completed = b.get("completed")
+            legacy_completed = r.get("completed")
+            if (
+                legacy_base_completed is not None
+                and legacy_completed is not None
+                and legacy_base_completed > 0
+            ):
+                ratio = legacy_completed / legacy_base_completed
+                if ratio < COMPLETION_FLOOR_RATIO:
+                    rows.append(
+                        PerfRow(
+                            key,
+                            "completed",
+                            "higher_is_better",
+                            float(legacy_completed),
+                            float(legacy_base_completed),
+                            ratio,
+                            "FAIL",
+                        )
+                    )
 
         for metric in GATED_METRICS:
-            actual = r.get(metric.result_field)
+            raw_actual = r.get(metric.result_field)
             base = get_baseline_metric(b, metric)
-            if actual is None or base is None or base == 0:
+            if base is None or base == 0:
+                actual_val = (
+                    baseline_policy.finite_number(raw_actual)
+                    if fail_on_missing_metric
+                    else (float(raw_actual) if raw_actual is not None else None)
+                )
                 rows.append(
-                    (
+                    PerfRow(
                         key,
                         metric.baseline_field,
-                        actual or 0.0,
-                        base or 0.0,
-                        0.0,
+                        metric.direction,
+                        actual_val,
+                        float(base) if base is not None else None,
+                        None,
                         "SKIP",
                     )
                 )
                 continue
-            actual = float(actual)
-            ratio = actual / base
+            if fail_on_missing_metric:
+                if not math.isfinite(base):
+                    raise ValueError(
+                        f"non-finite baseline metric for {key}.{metric.baseline_field}"
+                    )
+                actual_val = baseline_policy.finite_number(raw_actual)
+                if actual_val is None:
+                    if raw_actual is not None:
+                        raise ValueError(
+                            f"non-finite or invalid metric for "
+                            f"{key}.{metric.baseline_field}"
+                        )
+                    rows.append(
+                        PerfRow(
+                            key,
+                            metric.baseline_field,
+                            metric.direction,
+                            None,
+                            base,
+                            None,
+                            "FAIL",
+                        )
+                    )
+                    continue
+            else:
+                if raw_actual is None:
+                    rows.append(
+                        PerfRow(
+                            key,
+                            metric.baseline_field,
+                            metric.direction,
+                            None,
+                            base,
+                            None,
+                            "SKIP",
+                        )
+                    )
+                    continue
+                actual_val = float(raw_actual)
+            ratio = actual_val / base
             if metric.direction == "higher_is_better":
                 threshold = 1.0 - tolerance
                 ok = ratio >= threshold
@@ -199,20 +312,43 @@ def check_perf(
                 threshold = 1.0 + tolerance
                 ok = ratio <= threshold
             status = "PASS" if ok else "FAIL"
-            if not ok:
-                failed += 1
-            rows.append((key, metric.baseline_field, actual, base, ratio, status))
+            rows.append(
+                PerfRow(
+                    key,
+                    metric.baseline_field,
+                    metric.direction,
+                    actual_val,
+                    base,
+                    ratio,
+                    status,
+                )
+            )
 
+    return rows
+
+
+def print_perf_table(rows: Sequence[PerfRow], tolerance: float) -> None:
+    """Print the Markdown perf comparison table for `rows`."""
     print(f"\n## Perf regression check (tolerance: {tolerance * 100:.2f}%)\n")
     print("| key | metric | actual | baseline | actual/base | status |")
     print("|---|---|---:|---:|---:|---|")
-    for key, metric, actual, base, ratio, status in rows:
+    for row in rows:
+        actual = row.actual or 0.0
+        base = row.baseline or 0.0
+        ratio = row.ratio or 0.0
         print(
-            f"| `{key}` | {metric} | {actual:.4g} | "
-            f"{base:.4g} | {ratio:.4f} | {status} |"
+            f"| `{row.key}` | {row.metric} | {actual:.4g} | "
+            f"{base:.4g} | {ratio:.4f} | {row.status} |"
         )
     print()
-    return failed
+
+
+def check_perf(
+    results: dict[str, dict], baseline: dict[str, dict], tolerance: float
+) -> int:
+    rows = evaluate_perf_rows(results, baseline, tolerance)
+    print_perf_table(rows, tolerance)
+    return sum(1 for row in rows if row.status == "FAIL")
 
 
 def calibrate_perf(
@@ -255,37 +391,75 @@ def find_eval_results_jsons(results_dir: Path) -> list[Path]:
     return list(results_dir.rglob("results_*.json"))
 
 
-def load_eval_results(results_dir: Path) -> dict[str, dict]:
+def _load_raw_eval_results(results_dir: Path) -> dict[str, dict]:
+    """Read and merge raw `results` mappings from `results_*.json` oldest-first."""
     jsons = find_eval_results_jsons(results_dir)
     if not jsons:
         return {}
     # One results file per lm-eval task; oldest first so a re-run wins.
-    data: dict = {"results": {}}
+    raw_results: dict[str, dict] = {}
     for path in sorted(jsons, key=lambda p: p.stat().st_mtime):
         try:
             with path.open() as fh:
-                data["results"].update(json.load(fh).get("results") or {})
+                loaded = json.load(fh).get("results") or {}
+                if isinstance(loaded, dict):
+                    raw_results.update(loaded)
         except (OSError, json.JSONDecodeError) as e:
             print(f"Warning: failed to parse {path}: {e}", file=sys.stderr)
+    return raw_results
 
+
+def _filter_eval_results(raw_results: dict[str, dict]) -> dict[str, dict]:
+    """Extract finite numeric accuracy and stderr values, skipping booleans."""
     out: dict[str, dict] = {}
-    for task, metrics in (data.get("results") or {}).items():
+    for task, metrics in raw_results.items():
         if not isinstance(metrics, dict):
             continue
         slot = {}
         for k in ACC_KEYS:
-            if not isinstance(metrics.get(k), (int, float)):
+            val = baseline_policy.finite_number(metrics.get(k))
+            if val is None:
                 continue
-            slot[k] = float(metrics[k])
+            slot[k] = val
             # Only pair a stderr with an accuracy value we actually recorded;
             # an orphan stderr would otherwise make the task look present but
             # metric-less, turning a missing-result FAIL into a silent SKIP.
             err_k = stderr_key(k)
-            if isinstance(metrics.get(err_k), (int, float)):
-                slot[err_k] = float(metrics[err_k])
+            err_val = baseline_policy.finite_number(metrics.get(err_k))
+            if err_val is not None:
+                slot[err_k] = err_val
         if slot:
             out[task] = slot
     return out
+
+
+def load_eval_results(results_dir: Path) -> dict[str, dict]:
+    """Read lm-eval results_*.json and map each task to its accuracy/stderr."""
+    return _filter_eval_results(_load_raw_eval_results(results_dir))
+
+
+def _validate_gated_eval_results_finite(
+    raw_results: dict[str, dict], baseline: dict[str, dict]
+) -> None:
+    """Reject non-finite raw accuracy or stderr floats on gated baseline tasks."""
+    for task in sorted(baseline):
+        b = primary_metric(baseline[task])
+        if b is None:
+            continue
+        metrics = raw_results.get(task)
+        if not isinstance(metrics, dict):
+            continue
+        raw_val = metrics.get(b.name)
+        if isinstance(raw_val, float) and not math.isfinite(raw_val):
+            raise ValueError(
+                f"non-finite accuracy metric: {task} {b.name} is not finite"
+            )
+        err_k = stderr_key(b.name)
+        raw_err = metrics.get(err_k)
+        if isinstance(raw_err, float) and not math.isfinite(raw_err):
+            raise ValueError(
+                f"non-finite accuracy stderr: {task} {err_k} is not finite"
+            )
 
 
 class PrimaryMetric(NamedTuple):
@@ -307,10 +481,7 @@ def primary_stderr(entry: dict, metric_name: str | None = None) -> float | None:
             return None
         metric_name = m.name
     key = stderr_key(metric_name)
-    val = entry.get(key)
-    if isinstance(val, (int, float)):
-        return float(val)
-    return None
+    return baseline_policy.finite_number(entry.get(key))
 
 
 def delta_stderr(
@@ -497,6 +668,780 @@ def calibrate_eval(
 
 
 UPDATE_MODE_ARGS = frozenset({"mode", "baseline", "previous_baseline"})
+EVAL_MANIFEST_ARGS = frozenset(
+    {
+        "eval_manifest",
+        "results_dir",
+        "output_json",
+        "repo_root",
+        "accelerator",
+        "write_error_json",
+        "error_message",
+    }
+)
+_COMPLETED_ALLOWED_DROP = round(1.0 - COMPLETION_FLOOR_RATIO, 10)
+
+
+def _import_validate_evals():
+    """Import `validate_evals` lazily so non-`--eval` modes need no PyYAML."""
+    import validate_evals
+
+    return validate_evals
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".gate_result_")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True, allow_nan=False)
+            fh.write("\n")
+        os.chmod(tmp_path, 0o644)
+        tmp_path.replace(path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _validate_bench_serve_params(
+    load_params: dict[str, Any], config_data: dict[str, Any]
+) -> list[str]:
+    """Compare declared bench_serve load params against results_dir/config.json."""
+    mismatches: list[str] = []
+    if "isl_osl" in load_params:
+        expected_isl_osl = [str(item) for item in load_params["isl_osl"]]
+        raw_isl_osl = config_data.get("isl_osl_configs")
+        actual_isl_osl = raw_isl_osl.split() if isinstance(raw_isl_osl, str) else []
+        if sorted(actual_isl_osl) != sorted(expected_isl_osl):
+            mismatches.append(
+                f"isl_osl expected {expected_isl_osl!r}, got {actual_isl_osl!r}"
+            )
+    if "concurrency" in load_params:
+        expected_conc = [int(item) for item in load_params["concurrency"]]
+        raw_conc = config_data.get("concurrency_options")
+        actual_conc: list[int] | None = None
+        if isinstance(raw_conc, str):
+            try:
+                actual_conc = [int(tok) for tok in raw_conc.split()]
+            except ValueError:
+                actual_conc = None
+        if actual_conc is None or sorted(actual_conc) != sorted(expected_conc):
+            mismatches.append(
+                f"concurrency expected {expected_conc!r}, got {raw_conc!r}"
+            )
+    if "num_prompts" in load_params:
+        expected_prompts = int(load_params["num_prompts"])
+        actual_prompts = baseline_policy.finite_number(config_data.get("num_prompts"))
+        if actual_prompts is None or int(actual_prompts) != expected_prompts:
+            mismatches.append(
+                f"num_prompts expected {expected_prompts!r}, "
+                f"got {config_data.get('num_prompts')!r}"
+            )
+    if "random_range_ratio" in load_params:
+        expected_ratio = float(load_params["random_range_ratio"])
+        actual_ratio = baseline_policy.finite_number(
+            config_data.get("random_range_ratio")
+        )
+        if actual_ratio is None or not math.isclose(
+            actual_ratio, expected_ratio, rel_tol=0.0, abs_tol=1e-9
+        ):
+            mismatches.append(
+                f"random_range_ratio expected {expected_ratio!r}, "
+                f"got {config_data.get('random_range_ratio')!r}"
+            )
+    if "temperature" in load_params:
+        expected_temp = float(load_params["temperature"])
+        actual_temp = baseline_policy.finite_number(
+            config_data.get("benchmark_temperature")
+        )
+        if actual_temp is None or not math.isclose(
+            actual_temp, expected_temp, rel_tol=0.0, abs_tol=1e-9
+        ):
+            mismatches.append(
+                f"temperature expected {expected_temp!r}, "
+                f"got {config_data.get('benchmark_temperature')!r}"
+            )
+    return mismatches
+
+
+def _parse_lm_eval_seed(raw_seed: str) -> tuple[int | None, ...]:
+    parts = [part.strip() for part in raw_seed.split(",")]
+    parsed: list[int | None] = []
+    for part in parts:
+        if part.lower() == "none" or part == "":
+            parsed.append(None)
+        else:
+            parsed.append(int(part))
+    if len(parsed) == 1:
+        return (parsed[0], parsed[0], parsed[0], parsed[0])
+    return tuple(parsed)
+
+
+def _extract_model_arg_int(model_args: Any, key: str) -> int | None:
+    if isinstance(model_args, dict):
+        val = model_args.get(key)
+        if isinstance(val, bool):
+            return None
+        if isinstance(val, (int, float)):
+            return int(val)
+        if isinstance(val, str) and val.strip():
+            try:
+                return int(val.strip())
+            except ValueError:
+                return None
+        return None
+    if isinstance(model_args, str):
+        found: int | None = None
+        for token in model_args.split(","):
+            name, sep, value = token.partition("=")
+            if sep and name.strip() == key:
+                try:
+                    found = int(value.strip())
+                except ValueError:
+                    return None
+        return found
+    return None
+
+
+def _validate_lm_eval_params(
+    load_params: dict[str, Any], results_dir: Path, task: str
+) -> list[str]:
+    """Compare declared lm_eval params against results_*.json config when present."""
+    jsons = sorted(
+        find_eval_results_jsons(results_dir), key=lambda p: p.stat().st_mtime
+    )
+    matched_cfg: dict[str, Any] | None = None
+    for path in jsons:
+        try:
+            with path.open(encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        results = doc.get("results")
+        cfg = doc.get("config")
+        if isinstance(results, dict) and task in results and isinstance(cfg, dict):
+            matched_cfg = cfg
+    if matched_cfg is None:
+        return []
+
+    mismatches: list[str] = []
+    if "limit" in load_params and "limit" in matched_cfg:
+        expected_limit = float(load_params["limit"])
+        actual_limit = baseline_policy.finite_number(matched_cfg.get("limit"))
+        if actual_limit is None or not math.isclose(
+            actual_limit, expected_limit, rel_tol=0.0, abs_tol=1e-9
+        ):
+            mismatches.append(
+                f"limit expected {load_params['limit']!r}, "
+                f"got {matched_cfg.get('limit')!r}"
+            )
+    if "num_concurrent" in load_params and "model_args" in matched_cfg:
+        expected_nc = int(load_params["num_concurrent"])
+        actual_nc = _extract_model_arg_int(
+            matched_cfg.get("model_args"), "num_concurrent"
+        )
+        if actual_nc is not None and actual_nc != expected_nc:
+            mismatches.append(
+                f"num_concurrent expected {expected_nc!r}, got {actual_nc!r}"
+            )
+    if "seed" in load_params:
+        seed_keys = ("random_seed", "numpy_seed", "torch_seed", "fewshot_seed")
+        if any(k in matched_cfg for k in seed_keys):
+            try:
+                expected_seeds = _parse_lm_eval_seed(str(load_params["seed"]))
+            except ValueError:
+                expected_seeds = ()
+            actual_seeds = tuple(matched_cfg.get(k) for k in seed_keys)
+            if len(expected_seeds) == 4 and actual_seeds != expected_seeds:
+                mismatches.append(
+                    f"seed expected {expected_seeds!r}, got {actual_seeds!r}"
+                )
+    return mismatches
+
+
+def _build_error_gate_result(
+    *,
+    eval_id: str,
+    engine: str,
+    accelerator: str | None,
+    message: str,
+    schemas_dir: Path | None,
+) -> dict[str, Any]:
+    validate_evals = _import_validate_evals()
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "eval_id": eval_id,
+        "engine": engine,
+        "accelerator": accelerator,
+        "verdict": "ERROR",
+        "message": message,
+        "checks": [],
+    }
+    validate_evals.validate_gate_result(payload, schemas_dir=schemas_dir)
+    return payload
+
+
+def evaluate_eval_manifest(
+    manifest_ref: str,
+    results_dir: Path,
+    *,
+    repo_root: Path | None = None,
+    accelerator: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate every check in an eval manifest and return a gate_result payload."""
+    validate_evals = _import_validate_evals()
+    contract = validate_evals.load_contract(repo_root)
+    manifest_path = validate_evals.resolve_eval_path(manifest_ref, contract)
+    manifest = validate_evals.load_eval_manifest(
+        manifest_path, schemas_dir=contract.schemas_dir
+    )
+
+    detected_accelerator: str | None = None
+    if accelerator is not None:
+        detected_accelerator = validate_evals.normalize_accelerator(accelerator)
+
+    resolved_checks: list[tuple[Any, Any, float]] = []
+    has_active_perf_check = False
+    for check in manifest.checks:
+        load_path = contract.loads_dir / f"{check.load}.yaml"
+        if not load_path.is_file():
+            raise ValueError(
+                f"{manifest_path}: load {check.load!r} missing at {load_path}"
+            )
+        load_spec = validate_evals.load_load_spec(
+            load_path, schemas_dir=contract.schemas_dir
+        )
+        validate_evals.validate_check_tolerance(
+            load_spec, check, label=str(manifest_path)
+        )
+        if check.tolerance is not None:
+            tolerance = check.tolerance
+        elif load_spec.runner == "json_schema":
+            tolerance = 0.0
+        elif load_spec.kind == "perf":
+            tolerance = 0.05
+        else:
+            tolerance = 0.015
+        if load_spec.kind == "perf" and check.gate != "off":
+            has_active_perf_check = True
+        resolved_checks.append((check, load_spec, tolerance))
+
+    if has_active_perf_check and manifest.accelerator is None:
+        return _build_error_gate_result(
+            eval_id=manifest.eval_id,
+            engine=manifest.engine,
+            accelerator=detected_accelerator,
+            message="manifest with active perf check(s) must declare 'accelerator'",
+            schemas_dir=contract.schemas_dir,
+        )
+
+    if (
+        detected_accelerator is not None
+        and manifest.accelerator is not None
+        and detected_accelerator != manifest.accelerator
+    ):
+        return _build_error_gate_result(
+            eval_id=manifest.eval_id,
+            engine=manifest.engine,
+            accelerator=detected_accelerator,
+            message=(
+                f"hardware accelerator mismatch: detected {detected_accelerator!r}, "
+                f"manifest requires {manifest.accelerator!r}"
+            ),
+            schemas_dir=contract.schemas_dir,
+        )
+
+    if (
+        has_active_perf_check
+        and manifest.accelerator is not None
+        and detected_accelerator is None
+    ):
+        return _build_error_gate_result(
+            eval_id=manifest.eval_id,
+            engine=manifest.engine,
+            accelerator=None,
+            message=(
+                f"hardware accelerator not detected for perf check "
+                f"(manifest requires {manifest.accelerator!r})"
+            ),
+            schemas_dir=contract.schemas_dir,
+        )
+
+    config_json_path = results_dir / "config.json"
+    config_data: dict[str, Any] | None = None
+    if config_json_path.is_file():
+        config_data = baseline_policy.load_json_object(
+            config_json_path, label="config.json"
+        )
+
+    raw_eval_results_cache: dict[str, dict] | None = None
+    eval_results_cache: dict[str, dict] | None = None
+    perf_results_cache: dict[str, dict] | None = None
+    check_entries: list[dict[str, Any]] = []
+
+    for check, load_spec, tolerance in resolved_checks:
+        golden_file: Path | None = None
+        golden_sha: str | None = None
+        if check.golden is not None:
+            try:
+                golden_file = validate_evals.resolve_golden_path(
+                    contract, manifest, check.golden
+                )
+            except ValueError as exc:
+                return _build_error_gate_result(
+                    eval_id=manifest.eval_id,
+                    engine=manifest.engine,
+                    accelerator=detected_accelerator,
+                    message=str(exc),
+                    schemas_dir=contract.schemas_dir,
+                )
+            if golden_file.is_file():
+                golden_sha = validate_evals.git_blob_sha1(golden_file)
+
+        if check.gate == "off":
+            check_entries.append(
+                {
+                    "load": check.load,
+                    "kind": load_spec.kind,
+                    "runner": load_spec.runner,
+                    "gate": check.gate,
+                    "status": "SKIP",
+                    "golden_path": check.golden,
+                    "golden_blob_sha": golden_sha,
+                    "tolerance": tolerance,
+                    "message": "check gate is off",
+                    "metrics": [],
+                }
+            )
+            continue
+
+        if load_spec.runner not in validate_evals.SUPPORTED_FLOW_RUNNERS:
+            return _build_error_gate_result(
+                eval_id=manifest.eval_id,
+                engine=manifest.engine,
+                accelerator=detected_accelerator,
+                message=(
+                    f"unsupported active runner {load_spec.runner!r} for check "
+                    f"{check.load!r}"
+                ),
+                schemas_dir=contract.schemas_dir,
+            )
+
+        if load_spec.runner == "bench_serve":
+            if config_data is None:
+                return _build_error_gate_result(
+                    eval_id=manifest.eval_id,
+                    engine=manifest.engine,
+                    accelerator=detected_accelerator,
+                    message=(
+                        f"config.json not found in results directory for active "
+                        f"bench_serve check {check.load!r}"
+                    ),
+                    schemas_dir=contract.schemas_dir,
+                )
+            if load_spec.params:
+                mismatches = _validate_bench_serve_params(load_spec.params, config_data)
+                if mismatches:
+                    return _build_error_gate_result(
+                        eval_id=manifest.eval_id,
+                        engine=manifest.engine,
+                        accelerator=detected_accelerator,
+                        message=(
+                            f"load params mismatch config.json for {check.load!r}: "
+                            + "; ".join(mismatches)
+                        ),
+                        schemas_dir=contract.schemas_dir,
+                    )
+
+        if load_spec.runner == "lm_eval" and load_spec.params:
+            lm_mismatches = _validate_lm_eval_params(
+                load_spec.params, results_dir, load_spec.suite
+            )
+            if lm_mismatches:
+                return _build_error_gate_result(
+                    eval_id=manifest.eval_id,
+                    engine=manifest.engine,
+                    accelerator=detected_accelerator,
+                    message=(
+                        f"load params mismatch results for {check.load!r}: "
+                        + "; ".join(lm_mismatches)
+                    ),
+                    schemas_dir=contract.schemas_dir,
+                )
+
+        if golden_file is None or not golden_file.is_file():
+            check_entries.append(
+                {
+                    "load": check.load,
+                    "kind": load_spec.kind,
+                    "runner": load_spec.runner,
+                    "gate": check.gate,
+                    "status": "MISSING_GOLDEN",
+                    "golden_path": check.golden,
+                    "golden_blob_sha": None,
+                    "tolerance": tolerance,
+                    "message": f"golden baseline not found: {check.golden}",
+                    "metrics": [],
+                }
+            )
+            continue
+
+        golden_data = baseline_policy.load_json_object(golden_file, label="golden")
+        try:
+            validate_evals.validate_golden_meta(
+                golden_data,
+                label=check.golden or golden_file.name,
+                manifest=manifest,
+                load_spec=load_spec,
+                repo_root=contract.repo_root,
+            )
+        except validate_evals.StaleGoldenParamsError as exc:
+            check_entries.append(
+                {
+                    "load": check.load,
+                    "kind": load_spec.kind,
+                    "runner": load_spec.runner,
+                    "gate": check.gate,
+                    "status": "MISSING_GOLDEN",
+                    "golden_path": check.golden,
+                    "golden_blob_sha": golden_sha,
+                    "tolerance": tolerance,
+                    "message": str(exc),
+                    "metrics": [],
+                }
+            )
+            continue
+        except ValueError as exc:
+            return _build_error_gate_result(
+                eval_id=manifest.eval_id,
+                engine=manifest.engine,
+                accelerator=detected_accelerator,
+                message=str(exc),
+                schemas_dir=contract.schemas_dir,
+            )
+
+        baseline = baseline_policy.gated_entries(golden_data)
+
+        if load_spec.kind == "accuracy":
+            if raw_eval_results_cache is None:
+                raw_eval_results_cache = _load_raw_eval_results(results_dir)
+                eval_results_cache = _filter_eval_results(raw_eval_results_cache)
+            _validate_gated_eval_results_finite(raw_eval_results_cache, baseline)
+            if not eval_results_cache:
+                check_entries.append(
+                    {
+                        "load": check.load,
+                        "kind": load_spec.kind,
+                        "runner": load_spec.runner,
+                        "gate": check.gate,
+                        "status": "MISSING_RESULT",
+                        "golden_path": check.golden,
+                        "golden_blob_sha": golden_sha,
+                        "tolerance": tolerance,
+                        "message": (
+                            f"no accuracy result files (results_*.json) found "
+                            f"for {check.load}"
+                        ),
+                        "metrics": [],
+                    }
+                )
+                continue
+            eval_res = check_eval(eval_results_cache, baseline, tolerance)
+            metrics_out = []
+            unknown_key_count = 0
+            for row in eval_res.rows:
+                missing_res = row.metric == "(no result)"
+                unknown_key = row.metric == "(no acc)"
+                if unknown_key:
+                    unknown_key_count += 1
+                    metrics_out.append(
+                        {
+                            "target": row.task,
+                            "metric": row.metric,
+                            "direction": "higher_is_better",
+                            "actual": None,
+                            "golden": None,
+                            "delta": None,
+                            "ratio": None,
+                            "allowed_drop": None,
+                            "stderr_diff": None,
+                            "status": "FAIL",
+                        }
+                    )
+                    continue
+                if not missing_res and not math.isfinite(row.actual):
+                    raise ValueError(
+                        f"non-finite accuracy metric for {row.task}.{row.metric}"
+                    )
+                if not math.isfinite(row.stderr) or not math.isfinite(row.allowed_drop):
+                    raise ValueError(
+                        f"non-finite accuracy tolerance/stderr for {row.task}"
+                    )
+                metrics_out.append(
+                    {
+                        "target": row.task,
+                        "metric": row.metric,
+                        "direction": "higher_is_better",
+                        "actual": None if missing_res else row.actual,
+                        "golden": row.baseline if row.gated else None,
+                        "delta": None if missing_res else row.delta,
+                        "ratio": None,
+                        "allowed_drop": row.allowed_drop,
+                        "stderr_diff": row.stderr,
+                        "status": row.status,
+                    }
+                )
+            compared_eval = [
+                m
+                for m in metrics_out
+                if m["status"] in ("PASS", "FAIL") and m["metric"] != "(no acc)"
+            ]
+            if not compared_eval:
+                status = "FAIL"
+                msg = "no gated metrics were compared"
+            elif eval_res.failed_count > 0:
+                if all(r.metric == "(no result)" for r in eval_res.failed_rows):
+                    status = "MISSING_RESULT"
+                    msg = f"missing accuracy result for {check.load}"
+                else:
+                    status = "FAIL"
+                    tol_str = format_drop_range(
+                        [row.allowed_drop for row in eval_res.failed_rows]
+                    )
+                    msg = f"{eval_res.failed_count} task(s) regressed beyond {tol_str}"
+            elif unknown_key_count > 0:
+                status = "FAIL"
+                msg = (
+                    f"{unknown_key_count} golden task(s) had no recognized accuracy key"
+                )
+            else:
+                status = "PASS"
+                msg = None
+            check_entries.append(
+                {
+                    "load": check.load,
+                    "kind": load_spec.kind,
+                    "runner": load_spec.runner,
+                    "gate": check.gate,
+                    "status": status,
+                    "golden_path": check.golden,
+                    "golden_blob_sha": golden_sha,
+                    "tolerance": tolerance,
+                    "message": msg,
+                    "metrics": metrics_out,
+                }
+            )
+            continue
+
+        # Perf check
+        if perf_results_cache is None:
+            perf_results_cache = load_perf_results(results_dir)
+        if not perf_results_cache:
+            check_entries.append(
+                {
+                    "load": check.load,
+                    "kind": load_spec.kind,
+                    "runner": load_spec.runner,
+                    "gate": check.gate,
+                    "status": "MISSING_RESULT",
+                    "golden_path": check.golden,
+                    "golden_blob_sha": golden_sha,
+                    "tolerance": tolerance,
+                    "message": (
+                        f"no perf result files (isl*_osl*_c*.json) found "
+                        f"for {check.load}"
+                    ),
+                    "metrics": [],
+                }
+            )
+            continue
+        perf_rows = evaluate_perf_rows(
+            perf_results_cache, baseline, tolerance, fail_on_missing_metric=True
+        )
+        print_perf_table(perf_rows, tolerance)
+        failed_perf = [row for row in perf_rows if row.status == "FAIL"]
+        metrics_out = []
+        for row in perf_rows:
+            if row.metric == "completed":
+                row_allowed_drop: float | None = _COMPLETED_ALLOWED_DROP
+            elif row.status == "SKIP":
+                row_allowed_drop = None
+            else:
+                row_allowed_drop = tolerance
+            metrics_out.append(
+                {
+                    "target": row.key,
+                    "metric": row.metric,
+                    "direction": row.direction,
+                    "actual": row.actual,
+                    "golden": row.baseline,
+                    "delta": (
+                        (row.actual - row.baseline)
+                        if (row.actual is not None and row.baseline is not None)
+                        else None
+                    ),
+                    "ratio": row.ratio,
+                    "allowed_drop": row_allowed_drop,
+                    "stderr_diff": None,
+                    "status": row.status,
+                }
+            )
+        compared_perf = [m for m in metrics_out if m["status"] in ("PASS", "FAIL")]
+        if not compared_perf:
+            status = "FAIL"
+            msg = "no gated metrics were compared"
+        elif failed_perf:
+            if all(row.metric == "(no result)" for row in failed_perf):
+                status = "MISSING_RESULT"
+                msg = f"missing perf result cell(s) for {check.load}"
+            else:
+                status = "FAIL"
+                missing_metric_count = sum(
+                    1
+                    for row in failed_perf
+                    if row.actual is None and row.metric != "(no result)"
+                )
+                if missing_metric_count == len(failed_perf):
+                    msg = (
+                        f"{missing_metric_count} gated metric(s) missing from "
+                        f"perf result for {check.load}"
+                    )
+                else:
+                    msg = (
+                        f"{len(failed_perf)} metric(s) regressed beyond "
+                        f"{tolerance * 100:.2f}%"
+                    )
+        else:
+            status = "PASS"
+            msg = None
+        check_entries.append(
+            {
+                "load": check.load,
+                "kind": load_spec.kind,
+                "runner": load_spec.runner,
+                "gate": check.gate,
+                "status": status,
+                "golden_path": check.golden,
+                "golden_blob_sha": golden_sha,
+                "tolerance": tolerance,
+                "message": msg,
+                "metrics": metrics_out,
+            }
+        )
+
+    required_checks = [c for c in check_entries if c["gate"] == "required"]
+    if any(
+        c["status"] in ("FAIL", "MISSING_RESULT", "MISSING_GOLDEN")
+        for c in required_checks
+    ):
+        verdict = "FAIL"
+    elif not required_checks:
+        verdict = "NEUTRAL"
+    else:
+        verdict = "PASS"
+
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "eval_id": manifest.eval_id,
+        "engine": manifest.engine,
+        "accelerator": detected_accelerator,
+        "verdict": verdict,
+        "checks": check_entries,
+    }
+    validate_evals.validate_gate_result(payload, schemas_dir=contract.schemas_dir)
+    return payload
+
+
+def _write_error_gate_json(args: argparse.Namespace) -> int:
+    validate_evals = _import_validate_evals()
+    try:
+        contract = validate_evals.load_contract(args.repo_root)
+        manifest_path = validate_evals.resolve_eval_path(args.eval_manifest, contract)
+        manifest = validate_evals.load_eval_manifest(
+            manifest_path, schemas_dir=contract.schemas_dir
+        )
+        detected_accelerator: str | None = None
+        if args.accelerator is not None:
+            detected_accelerator = validate_evals.normalize_accelerator(
+                args.accelerator
+            )
+        payload = _build_error_gate_result(
+            eval_id=manifest.eval_id,
+            engine=manifest.engine,
+            accelerator=detected_accelerator,
+            message=args.error_message or "evaluation flow aborted before gate check",
+            schemas_dir=contract.schemas_dir,
+        )
+        _atomic_write_json(args.write_error_json, payload)
+    except (ValueError, RuntimeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _run_eval_manifest(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> int:
+    rejected = sorted(
+        dest
+        for dest, value in vars(args).items()
+        if dest not in EVAL_MANIFEST_ARGS and value != parser.get_default(dest)
+    )
+    if rejected:
+        flags = ", ".join("--" + dest.replace("_", "-") for dest in rejected)
+        parser.error(f"{flags}: not valid with --eval")
+    if args.write_error_json is not None:
+        return _write_error_gate_json(args)
+    if args.error_message is not None:
+        parser.error("--error-message requires --write-error-json")
+    if len(args.results_dir) != 1:
+        parser.error("--results-dir must be given once with --eval")
+    effective_accelerator = args.accelerator
+    if effective_accelerator is None:
+        env_accel = os.environ.get("TPU_ACCELERATOR_TYPE", "").strip()
+        if env_accel:
+            effective_accelerator = env_accel
+    try:
+        payload = evaluate_eval_manifest(
+            args.eval_manifest,
+            args.results_dir[0],
+            repo_root=args.repo_root,
+            accelerator=effective_accelerator,
+        )
+    except (ValueError, RuntimeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    if args.output_json is not None:
+        try:
+            _atomic_write_json(args.output_json, payload)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+    verdict = payload["verdict"]
+    if verdict == "ERROR":
+        err_msg = payload.get("message") or "gate error"
+        print(f"ERROR: eval {payload['eval_id']}: {err_msg}", file=sys.stderr)
+        return 2
+    if verdict == "FAIL":
+        failing = [
+            f"{c['load']} ({c['status']})"
+            for c in payload["checks"]
+            if c["gate"] == "required" and c["status"] != "PASS"
+        ]
+        print(
+            f"FAILED: eval {payload['eval_id']} failed required check(s): "
+            f"{', '.join(failing)}",
+            file=sys.stderr,
+        )
+        return 1
+    if verdict == "NEUTRAL":
+        print(f"NEUTRAL: eval {payload['eval_id']} has no required checks.")
+        return 0
+    print(f"PASS: eval {payload['eval_id']} passed all required checks.")
+    return 0
 
 
 def _run_update(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
@@ -678,9 +1623,43 @@ def main() -> int:
     parser.add_argument(
         "--mode",
         choices=["perf", "eval", "update"],
-        required=True,
+        default=None,
         help="perf or eval gate results against a baseline; update checks "
         "that a baseline file change follows its freeze policy.",
+    )
+    parser.add_argument(
+        "--eval",
+        dest="eval_manifest",
+        default=None,
+        help="Eval manifest ID or path (evals/<id>.yaml) for unified gating.",
+    )
+    parser.add_argument(
+        "--output-json",
+        type=Path,
+        default=None,
+        help="With --eval: write unified gate_result.json to this path.",
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=None,
+        help="With --eval: override repository root for manifest resolution.",
+    )
+    parser.add_argument(
+        "--accelerator",
+        default=None,
+        help="With --eval: detected hardware accelerator chip (e.g. v7x, v6e).",
+    )
+    parser.add_argument(
+        "--write-error-json",
+        type=Path,
+        default=None,
+        help="With --eval: atomically write a schema-valid ERROR gate_result.json.",
+    )
+    parser.add_argument(
+        "--error-message",
+        default=None,
+        help="With --write-error-json: diagnostic message for the ERROR verdict.",
     )
     parser.add_argument(
         "--results-dir",
@@ -729,6 +1708,12 @@ def main() -> int:
     agentx_gate.add_agentx_args(parser)
     args = parser.parse_args()
 
+    if args.eval_manifest is not None:
+        return _run_eval_manifest(parser, args)
+
+    if args.mode is None:
+        parser.error("one of --mode or --eval is required")
+
     if args.mode == "update":
         # A flag whose value equals its default counts as not given.
         rejected = sorted(
@@ -740,6 +1725,17 @@ def main() -> int:
             flags = ", ".join("--" + dest.replace("_", "-") for dest in rejected)
             parser.error(f"{flags}: not valid with --mode update")
         return _run_update(parser, args)
+
+    if args.output_json is not None:
+        parser.error("--output-json requires --eval")
+    if args.repo_root is not None:
+        parser.error("--repo-root requires --eval")
+    if args.accelerator is not None:
+        parser.error("--accelerator requires --eval")
+    if args.write_error_json is not None:
+        parser.error("--write-error-json requires --eval")
+    if args.error_message is not None:
+        parser.error("--error-message requires --eval")
 
     if args.previous_baseline is not None:
         selected = f"--mode {args.mode}"

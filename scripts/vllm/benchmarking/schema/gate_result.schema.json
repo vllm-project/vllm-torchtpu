@@ -1,0 +1,140 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vllm-project.github.io/vllm-torchtpu/schemas/gate_result.schema.json",
+  "title": "Unified Evaluation Gate Result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "eval_id", "engine", "accelerator", "verdict", "checks"],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "eval_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]*$"
+    },
+    "engine": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]*$"
+    },
+    "accelerator": {
+      "type": ["string", "null"]
+    },
+    "verdict": {
+      "type": "string",
+      "enum": ["PASS", "FAIL", "NEUTRAL", "ERROR"]
+    },
+    "message": {
+      "type": ["string", "null"],
+      "description": "Optional top-level diagnostic message (for example, why verdict is ERROR); must not contain absolute filesystem paths."
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "load",
+          "kind",
+          "runner",
+          "gate",
+          "status",
+          "golden_path",
+          "golden_blob_sha",
+          "tolerance",
+          "metrics"
+        ],
+        "properties": {
+          "load": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["accuracy", "perf"]
+          },
+          "runner": {
+            "type": "string",
+            "enum": ["lm_eval", "evalscope", "json_schema", "bench_serve", "agentx"]
+          },
+          "gate": {
+            "type": "string",
+            "enum": ["required", "advisory", "off"]
+          },
+          "status": {
+            "type": "string",
+            "enum": ["PASS", "FAIL", "SKIP", "MISSING_RESULT", "MISSING_GOLDEN"]
+          },
+          "golden_path": {
+            "type": ["string", "null"]
+          },
+          "golden_blob_sha": {
+            "type": ["string", "null"],
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "tolerance": {
+            "type": "number",
+            "minimum": 0.0
+          },
+          "message": {
+            "type": ["string", "null"]
+          },
+          "metrics": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "target",
+                "metric",
+                "direction",
+                "actual",
+                "golden",
+                "delta",
+                "ratio",
+                "allowed_drop",
+                "stderr_diff",
+                "status"
+              ],
+              "properties": {
+                "target": {
+                  "type": "string"
+                },
+                "metric": {
+                  "type": "string"
+                },
+                "direction": {
+                  "type": "string",
+                  "enum": ["higher_is_better", "lower_is_better"]
+                },
+                "actual": {
+                  "type": ["number", "null"]
+                },
+                "golden": {
+                  "type": ["number", "null"]
+                },
+                "delta": {
+                  "type": ["number", "null"]
+                },
+                "ratio": {
+                  "type": ["number", "null"]
+                },
+                "allowed_drop": {
+                  "type": ["number", "null"],
+                  "minimum": 0.0,
+                  "description": "Allowed regression limit: absolute drop for accuracy checks (max(tolerance, 1.645 * stderr_diff)); relative degradation fraction for perf checks (check tolerance for latency and throughput metrics, and fixed 0.05 for the 95% completed-requests floor); null when ungated."
+                },
+                "stderr_diff": {
+                  "type": ["number", "null"]
+                },
+                "status": {
+                  "type": "string",
+                  "enum": ["PASS", "FAIL", "SKIP"]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
