@@ -1317,6 +1317,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Only for an engine with one worker in the host's process: startup
     # rejects TP, PP, PCP or DP above 1, --nnodes above 1,
     # TPU_MULTIHOST_BACKEND=ray and VLLM_ENABLE_V1_MULTIPROCESSING=1.
+    # AsyncLLM (and so vllm serve) always runs its engine core in a separate
+    # process, which startup cannot see, so it is not supported either.
     "TPU_VLLM_EMBEDDED_ENGINE": env_bool("TPU_VLLM_EMBEDDED_ENGINE"),
     # First slicebuilder port; each chip on a host takes base + local rank.
     "TORCH_TPU_BASE_PORT": env_int("TORCH_TPU_BASE_PORT", 8070),
