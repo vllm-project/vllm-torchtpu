@@ -15,15 +15,18 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import hashlib
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import jax
 import jax.numpy as jnp
 import torch
 from tokamax._src.ops.experimental.routing_moe.common import spec as tensor_spec
+from tokamax._src.ops.experimental.routing_moe.gmm import plan as gmm_plan_lib
 from tokamax._src.ops.experimental.routing_moe.layer import modular, plan
 from tokamax._src.ops.experimental.routing_moe.layer import spec as moe_spec
 from torch.tpu import pallas
@@ -34,6 +37,69 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from jax.sharding import Mesh
+
+
+_ACC_DTYPES = frozenset({jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float32)})
+
+
+def _resolve_weight_quant_dtype(name: str | None) -> jnp.dtype | None:
+    """Resolves an optional logical weight dtype name to a numeric JAX dtype."""
+    if name is None:
+        return None
+    if not name.strip():
+        raise ValueError(f"Unsupported weight_quant_dtype {name!r}.")
+    dtype = jnp.dtype(name)
+    if not (jnp.issubdtype(dtype, jnp.floating) or jnp.issubdtype(dtype, jnp.integer)):
+        raise ValueError(
+            f"Unsupported weight_quant_dtype {name!r}; expected a numeric dtype."
+        )
+    return dtype
+
+
+def _resolve_acc_dtype(name: str | None) -> jnp.dtype | None:
+    """Resolves an optional GMM accumulator dtype name (bfloat16 or float32)."""
+    if name is None:
+        return None
+    if not name.strip():
+        raise ValueError(f"Unsupported acc_dtype {name!r}.")
+    dtype = jnp.dtype(name)
+    if dtype not in _ACC_DTYPES:
+        raise ValueError(
+            f"Unsupported acc_dtype {name!r}; expected bfloat16 or float32."
+        )
+    return dtype
+
+
+def _merge_acc_dtype(
+    moe_plan: plan.RoutingMoEPlan | None,
+    acc_dtype: jnp.dtype | None,
+) -> plan.RoutingMoEPlan | None:
+    """Applies ``acc_dtype`` to ``moe_plan.gmm_plan`` when unset."""
+    if acc_dtype is None:
+        return moe_plan
+    base_gmm = None if moe_plan is None else moe_plan.gmm_plan
+    if base_gmm is not None and base_gmm.acc_dtype is not None:
+        return moe_plan
+    gmm_plan = (
+        gmm_plan_lib.RoutingGmmPlan(acc_dtype=acc_dtype)
+        if base_gmm is None
+        else dataclasses.replace(base_gmm, acc_dtype=acc_dtype)
+    )
+    if moe_plan is None:
+        return plan.RoutingMoEPlan(gmm_plan=gmm_plan)
+    return dataclasses.replace(moe_plan, gmm_plan=gmm_plan)
+
+
+def _bitcast_weight(weight: jnp.ndarray, quant_dtype: jnp.dtype | None) -> jnp.ndarray:
+    """Bitcasts a same-bitwidth carrier weight to its logical ``quant_dtype``."""
+    if quant_dtype is None or weight.dtype == quant_dtype:
+        return weight
+    if jax.dtypes.itemsize_bits(weight.dtype) != jax.dtypes.itemsize_bits(quant_dtype):
+        raise ValueError(
+            f"Weight dtype {weight.dtype} and weight_quant_dtype {quant_dtype} "
+            "must have the same bitwidth."
+        )
+    return jax.lax.bitcast_convert_type(weight, quant_dtype)
 
 
 def _representative_spec(
@@ -119,6 +185,8 @@ def build_moe(
     scale_ndim: int | None,
     moe_plan: plan.RoutingMoEPlan | None = None,
     remote_scatter: bool = False,
+    weight_quant_dtype: str | None = None,
+    acc_dtype: str | None = None,
 ) -> tuple[Callable[..., torch.Tensor], bool]:
     """Builds the routed experts of a model as a function of torch tensors.
 
@@ -134,6 +202,10 @@ def build_moe(
       remote_scatter: Opt-in token-owner scatter
         (`RoutingMoEPlan(remote_scatter=True)`). Mutually exclusive with
         passing a non-None moe_plan.
+      weight_quant_dtype: Optional logical weight dtype name when weights use a
+        same-bitwidth carrier dtype.
+      acc_dtype: Optional GMM accumulator dtype name (``"bfloat16"`` or
+        ``"float32"``).
 
     Returns:
       A ``(moe, reduce_output)`` pair where ``reduce_output`` reports whether
@@ -156,6 +228,9 @@ def build_moe(
         if moe_plan is not None:
             raise ValueError("Pass moe_plan or remote_scatter, not both.")
         moe_plan = plan.RoutingMoEPlan(remote_scatter=True)
+    resolved_w_dtype = _resolve_weight_quant_dtype(weight_quant_dtype)
+    resolved_acc_dtype = _resolve_acc_dtype(acc_dtype)
+    effective_plan = _merge_acc_dtype(moe_plan, resolved_acc_dtype)
     return _build_moe_cached(
         mesh=mesh,
         ep_axis=ep_axis,
@@ -163,7 +238,8 @@ def build_moe(
         activation=activation,
         sequence_parallel=sequence_parallel,
         scale_ndim=scale_ndim,
-        moe_plan=moe_plan,
+        moe_plan=effective_plan,
+        weight_quant_dtype=resolved_w_dtype,
     )
 
 
@@ -177,6 +253,7 @@ def _build_moe_cached(
     sequence_parallel: bool,
     scale_ndim: int | None,
     moe_plan: plan.RoutingMoEPlan | None,
+    weight_quant_dtype: jnp.dtype | None = None,
 ) -> tuple[Callable[..., torch.Tensor], bool]:
     """Caches op registration per routing-MoE plan."""
     remote_scatter = moe_plan is not None and bool(moe_plan.remote_scatter)
@@ -209,8 +286,8 @@ def _build_moe_cached(
             hidden_states=hidden_states,
             topk_weights=topk_weights,
             topk_indices=topk_indices,
-            w1=w1,
-            w2=w2,
+            w1=_bitcast_weight(w1, weight_quant_dtype),
+            w2=_bitcast_weight(w2, weight_quant_dtype),
             w1_scale=w1_scale,
             w2_scale=w2_scale,
             w1_bias=None,
@@ -227,7 +304,8 @@ def _build_moe_cached(
 
     # Include the plan hash and sharding/scale tags so distinct ops get unique
     # registrations and compile-cache entries.
-    plan_hash = hashlib.sha256(repr(moe_plan).encode()).hexdigest()[:8]
+    plan_key = (moe_plan, weight_quant_dtype)
+    plan_hash = hashlib.sha256(repr(plan_key).encode()).hexdigest()[:8]
     tokens = "sp" if sequence_parallel else "replicated"
     sharding = f"ep_{ep_axis or 'none'}_tp_{tp_axis or 'none'}"
     scales = f"scale{scale_ndim}d" if scale_ndim is not None else "unquant"

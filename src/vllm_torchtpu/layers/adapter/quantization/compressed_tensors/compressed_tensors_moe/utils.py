@@ -55,6 +55,7 @@ def get_cpu_weight_loader_hook(
         *args: Any,
         **kwargs: Any,
     ) -> bool:
+        global_expert_id = expert_id
         local_expert_id = layer._map_global_expert_id_to_local_expert_id(expert_id)
         if local_expert_id == -1:
             return False
@@ -71,12 +72,14 @@ def get_cpu_weight_loader_hook(
         # just use the original weight loader.
         if not is_main_weight:
             if orig_loader is not None:
+                # orig_loader remaps global -> local itself; passing local_expert_id
+                # would double-map under EP.
                 return orig_loader(
                     param,
                     loaded_weight,
                     weight_name,
                     shard_id,
-                    expert_id,
+                    global_expert_id,
                     *args,
                     **kwargs,
                 )
@@ -89,8 +92,11 @@ def get_cpu_weight_loader_hook(
             else:
                 untransposed_shape = shape
 
+            scratch_dtype = (
+                loaded_weight.dtype if "weight_scale" in weight_name else param.dtype
+            )
             param._cpu_scratch = Parameter(
-                torch.empty(untransposed_shape, dtype=param.dtype, device="cpu"),
+                torch.empty(untransposed_shape, dtype=scratch_dtype, device="cpu"),
                 requires_grad=False,
             )
 

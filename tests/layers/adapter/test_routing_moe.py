@@ -37,6 +37,7 @@ from tokamax._src.ops.experimental.routing_moe.common import (
 from tokamax._src.ops.experimental.routing_moe.common import spec as tk_spec
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as tk_gmm_plan
 from tokamax._src.ops.experimental.routing_moe.gmm import spec as tk_gmm_spec
+from tokamax._src.ops.experimental.routing_moe.layer import modular as tk_modular
 from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 
 import vllm_torchtpu.envs as envs
@@ -177,6 +178,14 @@ _GMM_BUDGET = tk_gmm_plan.RoutingGmmPlan(vmem_usage_fraction=0.6)
 def test_plan_leaves_unset_choices_to_tokamax(remote_scatter, fraction, want):
     """A choice not asked for stays None so tokamax's heuristic makes it."""
     assert bridge._moe_plan(remote_scatter, fraction) == want
+
+
+def test_plan_combines_vmem_fraction_and_acc_dtype():
+    f32 = jnp.dtype(jnp.float32)
+    assert bridge._moe_plan(True, 0.6, f32) == tk_plan.RoutingMoEPlan(
+        remote_scatter=True,
+        gmm_plan=tk_gmm_plan.RoutingGmmPlan(vmem_usage_fraction=0.6, acc_dtype=f32),
+    )
 
 
 @pytest.mark.parametrize("fraction", [None, 0.6], ids=["unset", "set"])
@@ -387,6 +396,143 @@ def test_identity_ep_order_needs_no_relabelling():
     seen = []
     _prebuild(_layer(), build_op=lambda *args, **kw: seen.append(args) or "op")
     assert seen[0][2] is None
+
+
+def test_prebuild_forwards_weight_quant_and_acc_dtypes():
+    seen_kw = []
+    layer = _layer()
+    mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP})
+    vllm_config = SimpleNamespace(additional_config={})
+    with (
+        patch.object(
+            bridge, "get_current_vllm_config_or_none", return_value=vllm_config
+        ),
+        patch.object(bridge, "build_ep_mesh", return_value=mesh),
+        patch.object(bridge, "ep_mesh_index", return_value=0),
+        patch.object(bridge, "ep_rank_order", return_value=(0, 1)),
+        patch.object(
+            bridge,
+            "_build_op",
+            side_effect=lambda *args, **kw: seen_kw.append(kw) or "op",
+        ),
+    ):
+        assert (
+            bridge.prebuild_routing_moe(
+                layer,
+                activation="silu",
+                weight_quant_dtype="int4",
+                acc_dtype="float32",
+            )
+            == "op"
+        )
+    assert seen_kw == [
+        {
+            "weight_quant_dtype": jnp.dtype(jnp.int4),
+            "acc_dtype": jnp.dtype(jnp.float32),
+        }
+    ]
+
+
+def test_bitcast_and_dtype_validation():
+    raw = jnp.array([0, 3, -5, -8, 7], dtype=jnp.int4)
+    carrier = jax.lax.bitcast_convert_type(raw, jnp.float4_e2m1fn)
+    recovered = bridge._bitcast_weight(carrier, jnp.dtype(jnp.int4))
+    assert recovered.dtype == jnp.dtype(jnp.int4)
+    np.testing.assert_array_equal(np.asarray(recovered), np.asarray(raw))
+
+    with pytest.raises(ValueError, match="same bitwidth"):
+        bridge._bitcast_weight(
+            jnp.zeros((2, 4), dtype=jnp.float8_e4m3fn), jnp.dtype(jnp.int4)
+        )
+    with pytest.raises(ValueError, match="acc_dtype"):
+        bridge._resolve_acc_dtype("int32")
+
+
+@pytest.mark.parametrize(
+    "vmem_fraction, vmem_suffix",
+    [(None, ""), (0.6, "_vmem0p6")],
+    ids=["default_vmem", "vmem_0.6"],
+)
+def test_build_op_wires_plan_name_and_weight_bitcast(vmem_fraction, vmem_suffix):
+    """_build_op builds RoutingGmmPlan(acc_dtype), distinct op names, and bitcasts."""
+    mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP})
+    captured = {}
+
+    def _fake_moe_spec(_mesh, activation, use_sp):
+        return SimpleNamespace(
+            activation=activation,
+            tp_axis=None,
+            ep_axis=bridge.EP_AXIS_NAME,
+            use_sp=use_sp,
+            reduce_output=True,
+            act_pspec=None,
+            w1_pspec=None,
+            w2_pspec=None,
+            w1_scale_pspec=None,
+            w2_scale_pspec=None,
+            ep_shard_idx_pspec=None,
+            out_pspec=None,
+        )
+
+    def _fake_jax_op(name, fn, **_kwargs):
+        captured["name"] = name
+        captured["fn"] = fn
+        return SimpleNamespace(register_fake=lambda _f: None)
+
+    modular_calls = []
+
+    def _fake_modular(*args, **kwargs):
+        modular_calls.append((args, kwargs))
+        return args[0]
+
+    with (
+        patch.object(bridge, "_moe_spec", side_effect=_fake_moe_spec),
+        patch.object(bridge.pallas, "jax_op", side_effect=_fake_jax_op),
+        patch.object(tk_modular, "routing_moe", side_effect=_fake_modular),
+    ):
+        bridge._build_op.__wrapped__(
+            mesh,
+            "silu",
+            None,
+            False,
+            False,
+            vmem_fraction,
+            weight_quant_dtype=jnp.dtype(jnp.int4),
+            acc_dtype=jnp.dtype(jnp.float32),
+        )
+        raw_w1 = jnp.array([[[0, 3], [-5, 7]]], dtype=jnp.int4)
+        raw_w2 = jnp.array([[[-8, 1], [2, -1]]], dtype=jnp.int4)
+        w1_carrier = jax.lax.bitcast_convert_type(raw_w1, jnp.float4_e2m1fn)
+        w2_carrier = jax.lax.bitcast_convert_type(raw_w2, jnp.float4_e2m1fn)
+        captured["fn"](
+            jnp.zeros((1, 2), jnp.bfloat16),
+            jnp.ones((1, 1), jnp.float32),
+            jnp.zeros((1, 1), jnp.int32),
+            w1_carrier,
+            w2_carrier,
+            jnp.ones((1, 1, 1, 2), jnp.float32),
+            jnp.ones((1, 1, 1, 2), jnp.float32),
+            jnp.zeros((1,), jnp.int32),
+        )
+
+    expected_plan = tk_plan.RoutingMoEPlan(
+        remote_scatter=None,
+        gmm_plan=tk_gmm_plan.RoutingGmmPlan(
+            vmem_usage_fraction=vmem_fraction,
+            acc_dtype=jnp.dtype(jnp.float32),
+        ),
+    )
+    assert (
+        captured["name"]
+        == f"pallas::routing_moe_silu_local_replicated{vmem_suffix}_int4_acc_float32"
+    )
+    assert len(modular_calls) == 1
+    args, kwargs = modular_calls[0]
+    assert args[3].dtype == jnp.dtype(jnp.int4)
+    assert args[4].dtype == jnp.dtype(jnp.int4)
+    np.testing.assert_array_equal(np.asarray(args[3]), np.asarray(raw_w1))
+    np.testing.assert_array_equal(np.asarray(args[4]), np.asarray(raw_w2))
+    assert kwargs["plan"] == expected_plan
 
 
 def test_relabel_table():
