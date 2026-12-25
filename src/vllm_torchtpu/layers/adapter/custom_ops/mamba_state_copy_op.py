@@ -84,7 +84,8 @@ def _copy_step_budget_bytes() -> int:
     """Returns the per-step VMEM byte budget for `copy_blocks`.
 
     Half of the core's VMEM is left to the compiler and the rest is divided
-    across four block buffers (double-buffered input and output). Evaluated at
+    across at least four ring slots (`vmem_capacity_bytes // 2 // 4`, so up to 8
+    smaller slots also fit within `vmem_capacity_bytes // 2`). Evaluated at
     trace time: `get_tpu_info()` initializes the PJRT runtime.
     """
     return pltpu.get_tpu_info().vmem_capacity_bytes // 2 // 4
@@ -106,7 +107,13 @@ def _row_copy_step_rows(rows: int, kernel_block_bytes: int, budget_bytes: int) -
 
 
 @functools.cache
-def _row_copy_fn(num_pools: int, split: int, step_rows: int):
+def _row_copy_fn(
+    num_pools: int,
+    split: int,
+    step_rows: int,
+    *,
+    vmem_budget_bytes: int | None = None,
+):
     """Compiles the whole-row copy `pool[dst[i]] = pool[src[i]]` for one geometry.
 
     A manager row of the `(num_blocks, num_pools * split, *page)` pool packs
@@ -133,11 +140,14 @@ def _row_copy_fn(num_pools: int, split: int, step_rows: int):
         offsets = jnp.arange(steps, dtype=src.dtype)
         src_steps = (src[:, None] * steps + offsets).reshape(-1)
         dst_steps = (dst[:, None] * steps + offsets).reshape(-1)
-        new_pool = pool_adapters.copy_blocks(view, src_steps, dst_steps)
+        new_pool = pool_adapters.copy_blocks(
+            view, src_steps, dst_steps, vmem_budget_bytes=vmem_budget_bytes
+        )
         return new_pool.reshape(pool.shape), src[0]
 
+    budget_suffix = "" if vmem_budget_bytes is None else f"b{vmem_budget_bytes}"
     op = pallas.jax_op(
-        f"pallas::mamba_state_row_copy_{num_pools}x{split}s{step_rows}",
+        f"pallas::mamba_state_row_copy_{num_pools}x{split}s{step_rows}{budget_suffix}",
         _rows_fn,
         donate_argnums=(0,),
     )
@@ -164,7 +174,8 @@ def copy_mamba_state_rows(
     and reports them as `copy_blocks` describes.
     """
     kernel_block_bytes = pool[0, 0].numel() * pool.element_size()
-    step_rows = _row_copy_step_rows(
-        num_pools * split, kernel_block_bytes, _copy_step_budget_bytes()
+    step_budget = _copy_step_budget_bytes()
+    step_rows = _row_copy_step_rows(num_pools * split, kernel_block_bytes, step_budget)
+    return _row_copy_fn(num_pools, split, step_rows, vmem_budget_bytes=step_budget * 4)(
+        pool, src, dst
     )
-    return _row_copy_fn(num_pools, split, step_rows)(pool, src, dst)

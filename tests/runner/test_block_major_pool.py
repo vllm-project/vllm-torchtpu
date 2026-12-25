@@ -285,8 +285,8 @@ def test_copy_mamba_state_rows_sizes_the_step_from_the_pool():
     kernel_block_bytes = (BLOCK // 2) * 2 * 2 * 8 * 2
     seen = {}
 
-    def fake_row_copy_fn(num_pools, split, step_rows):
-        seen["key"] = (num_pools, split, step_rows)
+    def fake_row_copy_fn(num_pools, split, step_rows, *, vmem_budget_bytes=None):
+        seen["key"] = (num_pools, split, step_rows, vmem_budget_bytes)
         return lambda *_args: torch.tensor(0)
 
     with (
@@ -300,7 +300,7 @@ def test_copy_mamba_state_rows_sizes_the_step_from_the_pool():
         mamba_state_copy_op.copy_mamba_state_rows(
             pool, torch.tensor([1]), torch.tensor([2]), num_pools=3, split=2
         )
-    assert seen["key"] == (3, 2, 3)
+    assert seen["key"] == (3, 2, 3, 12 * kernel_block_bytes)
 
 
 # --- selection ---------------------------------------------------------------
