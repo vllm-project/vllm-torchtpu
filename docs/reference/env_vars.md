@@ -57,6 +57,10 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 
 `--additional-config '{"tpu_num_chips": <N>}'` (a positive `int`, unset by default; an explicit `null` also counts as unset; normal deployments use `/dev/accel*` and `/dev/vfio*` auto-detection) overrides the host-local TPU chip count used when device node visibility does not match the allocated slice. It sets `TpuPlatform.device_count()` (used by vLLM's same-host rank check and `device_id_to_physical_device_id()` device-index wrapping) and the local usable-device count checked by `RayDistributedExecutorV2` at driver startup. Non-integer, boolean, or non-positive values fail at startup in `TpuPlatform.check_and_update_config()`; the key does not change any compiled graph and is excluded from the compile cache key.
 
+### Late non-output-rank RPC fan-in (`additional_config`)
+
+- `tpu_fanin_late` (`bool`, default `False`, excluded from compile cache via `HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`): In `TpuMultiprocExecutor.collective_rpc`, reads non-output ranks' `execute_model`/`sample_tokens` replies one RPC late and drains before idle. Refused (falls back to `super().collective_rpc` with a warning) when `len(response_mqs) <= 1`, `kv_output_aggregator` is None, `ec_output_aggregator` is active, `pipeline_parallel_size != 1`, or `MultiprocExecutor.collective_rpc` source SHA256 mismatches; forces a full read on steps with `has_sync_kv_loads`. Becomes default once multi-rank KV-connector decode benchmarks confirm lower inter-step latency with zero regressions.
+
 ---
 
 ## 2. Parallelism, Mesh & Scheduling
