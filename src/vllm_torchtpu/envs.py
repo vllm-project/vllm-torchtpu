@@ -115,6 +115,8 @@ if TYPE_CHECKING:
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
     USE_MOE_FUSED_EP_KERNEL: bool = False
     TPU_USE_ROUTING_MOE: bool = False
+    TPU_ROUTING_MOE_X_QUANT_BLOCK_SIZE: int = 0
+    MOE_FP4_QUANTIZE_LHS: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
@@ -921,6 +923,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Run expert-parallel MoE layers with tokamax's routing_moe kernel
     # (layers/adapter/routing_moe.py). Exclusive with USE_MOE_FUSED_EP_KERNEL.
     "TPU_USE_ROUTING_MOE": env_bool("TPU_USE_ROUTING_MOE"),
+    # Activation quantization block of TPU_USE_ROUTING_MOE layers that
+    # quantize their activations; 0 keeps the default (tokamax's for FP8,
+    # min(512, weight block) for FP4).
+    "TPU_ROUTING_MOE_X_QUANT_BLOCK_SIZE": env_nonnegative_int(
+        "TPU_ROUTING_MOE_X_QUANT_BLOCK_SIZE", 0
+    ),
+    # FP4 MoE experts (MOE_REQUANTIZE_WEIGHT_DTYPE=fp4) quantize their
+    # activations to FP8 (W4A8) instead of keeping bf16 (W4A16). Read by
+    # TPU_USE_ROUTING_MOE layers.
+    "MOE_FP4_QUANTIZE_LHS": env_bool("MOE_FP4_QUANTIZE_LHS"),
     # Explicit implementation selection also enables fused EP. When unset,
     # preserve the legacy enable flag and v2 behavior. Adaptive owns its
     # admission, automatically supports FP4 and never falls back to GMM.

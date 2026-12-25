@@ -846,6 +846,11 @@ class TpuPlatform(Platform):
         "REQUANTIZE_WEIGHT_DTYPE",
         "MOE_REQUANTIZE_BLOCK_SIZE",
         "MOE_REQUANTIZE_WEIGHT_DTYPE",
+        # FP4 MoE activation numerics and the routing MoE kernel are decided
+        # per rank at weight load; every rank must see the driver's choice.
+        "MOE_FP4_QUANTIZE_LHS",
+        "TPU_USE_ROUTING_MOE",
+        "TPU_ROUTING_MOE_X_QUANT_BLOCK_SIZE",
         "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS",
         "TORCHINDUCTOR_AUTOGRAD_CACHE",
         "TORCH_TPU_SLICEBUILDER_ADDRESSES",
