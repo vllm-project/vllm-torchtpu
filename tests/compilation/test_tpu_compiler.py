@@ -2771,3 +2771,111 @@ def test_runtime_cache_key_covers_the_qwen3_5_kernel_copies():
     modules = {path.relative_to(source_root).as_posix() for path in copy.rglob("*.py")}
     assert "vllm_torchtpu/models/qwen3_5/kernels/gdn/wrapper.py" in modules
     assert modules <= hashed, sorted(modules - hashed)
+
+
+class TestCodeLayoutOverrides:
+    """Per-bucket XLA deduplicated-calls overrides via additional_config."""
+
+    @staticmethod
+    def _install_fake_compiler_options(monkeypatch):
+        import sys
+        import types
+
+        entered: list[dict[str, str]] = []
+
+        @contextlib.contextmanager
+        def _fake_custom_compiler_options(overrides: dict[str, str]):
+            entered.append(dict(overrides))
+            yield
+
+        fake_mod = types.ModuleType("torch_tpu._internal.compiler_options")
+        fake_mod.__dict__["custom_compiler_options"] = _fake_custom_compiler_options
+        monkeypatch.setitem(
+            sys.modules, "torch_tpu._internal.compiler_options", fake_mod
+        )
+        return entered
+
+    def test_code_layout_overrides_respects_max_tokens(self):
+        assert tpu_compiler_module.code_layout_overrides(32, 0) == {}
+        assert tpu_compiler_module.code_layout_overrides(None, 0) == {}
+
+        assert tpu_compiler_module.code_layout_overrides(1, 64) == {
+            "xla_tpu_enable_deduplicated_calls": "DISABLED"
+        }
+        assert tpu_compiler_module.code_layout_overrides(64, 64) == {
+            "xla_tpu_enable_deduplicated_calls": "DISABLED"
+        }
+        assert tpu_compiler_module.code_layout_overrides(65, 64) == {}
+        assert tpu_compiler_module.code_layout_overrides(None, 64) == {}
+
+    def test_compile_applies_code_layout_options_from_compile_factors(
+        self, monkeypatch
+    ):
+        import torch
+        from vllm.config.utils import Range
+
+        entered = self._install_fake_compiler_options(monkeypatch)
+        monkeypatch.setattr(
+            tpu_compiler_module, "_tpu_backend", lambda g, inputs: lambda *a: a
+        )
+        monkeypatch.setattr(
+            tpu_compiler_module,
+            "compute_tpu_compilation_hash",
+            lambda cfg: "fake_hash",
+        )
+
+        adaptor = tpu_compiler_module.TpuCompilerAdaptor()
+        cfg = SimpleNamespace(
+            additional_config={
+                "tpu_compile": {"disable_deduplicated_calls_max_tokens": 64}
+            }
+        )
+        adaptor.compile_factors(cfg)
+
+        gm = torch.fx.symbolic_trace(lambda x: x + 1)
+        adaptor.compile(gm, [torch.zeros(16)], {}, Range(16, 16))
+        assert entered == [{"xla_tpu_enable_deduplicated_calls": "DISABLED"}]
+
+        adaptor.compile(gm, [torch.zeros(128)], {}, Range(128, 128))
+        assert len(entered) == 1
+
+        adaptor.compile(gm, [torch.zeros(16)], {}, Range(1, 16))
+        assert len(entered) == 1
+
+    def test_load_self_healing_recompile_applies_code_layout_options(
+        self, monkeypatch, tmp_path
+    ):
+        import torch
+        from vllm.config.utils import Range
+
+        entered = self._install_fake_compiler_options(monkeypatch)
+        monkeypatch.setattr(
+            tpu_compiler_module, "_tpu_backend", lambda g, inputs: lambda *a: a
+        )
+        monkeypatch.setattr(
+            tpu_compiler_module,
+            "compute_tpu_compilation_hash",
+            lambda cfg: "fake_hash",
+        )
+
+        adaptor = tpu_compiler_module.TpuCompilerAdaptor()
+        adaptor.initialize_cache(str(tmp_path), disable_cache=True)
+        cfg = SimpleNamespace(
+            additional_config={
+                "tpu_compile": {"disable_deduplicated_calls_max_tokens": 64}
+            }
+        )
+        adaptor.compile_factors(cfg)
+
+        gm = torch.fx.symbolic_trace(lambda x: x + 1)
+        missing_small = str(tmp_path / "missing_16.pkl")
+        adaptor.load(
+            ("k16", missing_small, True), gm, [torch.zeros(16)], 0, Range(16, 16)
+        )
+        assert entered == [{"xla_tpu_enable_deduplicated_calls": "DISABLED"}]
+
+        missing_large = str(tmp_path / "missing_128.pkl")
+        adaptor.load(
+            ("k128", missing_large, True), gm, [torch.zeros(128)], 0, Range(128, 128)
+        )
+        assert len(entered) == 1
