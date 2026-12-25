@@ -11,23 +11,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Argument checks of .buildkite/kubernetes/disagg_benchmark.sh.
+"""Tests for `.buildkite/kubernetes/disagg_benchmark.sh`.
 
-Every run passes --check-args, which makes the script exit once its arguments
-are checked, or an argument the script rejects before that point. PATH is an
-empty directory, so the script can start nothing but shell builtins.
-
---check-args prints the parse_gke_results.py command from the same helper
-publish_result runs, so the chip flags asserted here are the ones each
-published row gets.
+Covers argument validation (`--check-args`), manifest flag compatibility,
+default pod host/port wiring, proxy startup and health monitoring, and cell
+publishing order.
 """
 
 import pathlib
+import re
 import shutil
+import socket
 import subprocess
+import sys
 
 import pytest
 import yaml
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from command_stubs import read_calls, write_stub
 
 _SCRIPT = (
     pathlib.Path(__file__).resolve().parents[2]
@@ -37,6 +39,7 @@ _SCRIPT = (
 )
 _MANIFEST = _SCRIPT.parent / "manifests" / "workloads" / "qwen3.5-397b-1p1d.yaml"
 _BASH = shutil.which("bash")
+_CURL = shutil.which("curl")
 
 
 def _check_args(tmp_path, *args) -> tuple[int, str]:
@@ -134,3 +137,273 @@ def test_a_chip_count_the_parser_would_reject_fails_before_startup(
     tmp_path, args, error
 ):
     assert _check_args(tmp_path, *args) == (1, f"{error}\n")
+
+
+# Every cell, in the order the script runs them: (label, concurrency, input
+# length, output length, prompts).
+_CELLS = [
+    ("pd_disagg_decode_smoke_c8_i8192_o32", 8, 8192, 32, 8),
+    *[
+        (f"pd_disagg_prefill_c{c}_i8192_o1", c, 8192, 1, 512)
+        for c in (8, 16, 32, 64, 128, 256)
+    ],
+    *[(f"pd_disagg_ttft_c1_i{i}_o1", 1, i, 1, 16) for i in (8192, 16384, 32768, 65536)],
+    *[
+        (f"pd_disagg_decode_round{r}_c8_i8192_o1024", 8, 8192, 1024, 8)
+        for r in (1, 2, 3)
+    ],
+    *[
+        (f"pd_disagg_decode_daily_round{r}_c256_i65536_o1024", 256, 65536, 1024, 256)
+        for r in (1, 2, 3)
+    ],
+]
+
+# Stays up until the script that started it exits. With start_new_session=True
+# on the bash process, os.getpgrp() equals bash's PID, so reparenting breaks the
+# loop even if bash exits before this interpreter starts.
+_TOY_PROXY_UP = """\
+import time
+while os.getppid() == os.getpgrp():
+    time.sleep(0.1)
+"""
+_TOY_PROXY_DIES = """\
+sys.exit(1)
+"""
+# Writes a cell whose requests all completed.
+_WRITE_RESULT = """\
+out = next(a for a in args if a.startswith("--result-file="))
+pathlib.Path(out.split("=", 1)[1]).write_text('{"completed": 8, "failed": 0}\\n')
+"""
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _cmd_args(calls: list[dict[str, object]], cmd: str) -> list[list[str]]:
+    return [c["args"] for c in calls if c["cmd"] == cmd and isinstance(c["args"], list)]
+
+
+def _run_pod(
+    tmp_path: pathlib.Path,
+    toy_proxy: str,
+    *,
+    engine_port: int | None = None,
+    fail_first_health: bool = False,
+    stub_curl: bool = False,
+    workload_name: str | None = None,
+) -> tuple[subprocess.CompletedProcess, int | None, list[dict[str, object]]]:
+    """Runs the script as the manifest's pod does against local command stubs."""
+    if not stub_curl and _CURL is None:
+        pytest.skip("curl not found on PATH")
+
+    repo = tmp_path / "repo"
+    disagg_dir = repo / "examples" / "disagg"
+    disagg_dir.mkdir(parents=True, exist_ok=True)
+    write_stub(disagg_dir, "toy_proxy_server.py", toy_proxy)
+
+    scripts_dir = repo / ".buildkite" / "scripts"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    write_stub(scripts_dir, "parse_gke_results.py", "")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (bin_dir / "python3").symlink_to(sys.executable)
+    write_stub(bin_dir, "vllm", _WRITE_RESULT)
+    write_stub(bin_dir, "buildkite-agent", "")
+    for noop in ("pip", "sleep"):
+        write_stub(bin_dir, noop, "")
+    if stub_curl:
+        write_stub(bin_dir, "curl", "")
+    elif fail_first_health:
+        assert _CURL is not None
+        write_stub(
+            bin_dir,
+            "curl",
+            f"""\
+marker = pathlib.Path(os.environ["TEST_CALL_LOG"]).with_name("health.failed_once")
+if not marker.exists():
+    marker.touch()
+    sys.exit(7)
+os.execv({_CURL!r}, [{_CURL!r}, *args])
+""",
+        )
+
+    path_entries = [str(bin_dir)]
+    if _CURL is not None:
+        curl_dir = str(pathlib.Path(_CURL).parent)
+        if curl_dir not in path_entries:
+            path_entries.append(curl_dir)
+    for sys_dir in ("/usr/bin", "/bin"):
+        if sys_dir not in path_entries:
+            path_entries.append(sys_dir)
+
+    call_log = tmp_path / "calls.jsonl"
+    cmd = [
+        _BASH,
+        str(_SCRIPT),
+        "--prefill-chips=4",
+        "--decode-chips=4",
+        f"--repo-dir={repo}",
+        f"--benchmark-results-dir={tmp_path / 'results'}",
+    ]
+    proxy_port: int | None = None
+    if engine_port is not None:
+        proxy_port = _free_port()
+        cmd.extend(
+            [
+                "--prefill-host=127.0.0.1",
+                "--decode-host=localhost",
+                f"--engine-port={engine_port}",
+                f"--proxy-port={proxy_port}",
+            ]
+        )
+
+    env = {
+        "PATH": ":".join(path_entries),
+        "TEST_CALL_LOG": str(call_log),
+        "BQ_UPLOAD": "1",
+    }
+    if workload_name is not None:
+        env["WORKLOAD_NAME"] = workload_name
+
+    proc = subprocess.run(
+        cmd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        start_new_session=True,
+    )
+    return proc, proxy_port, read_calls(call_log)
+
+
+def test_every_cell_runs_through_the_toy_proxy_and_is_published(tmp_path, make_gateway):
+    engine = make_gateway()
+    proc, proxy_port, calls = _run_pod(
+        tmp_path,
+        _TOY_PROXY_UP,
+        engine_port=engine.port,
+        fail_first_health=True,
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "Waiting for prefill and decode health checks..." in proc.stdout
+    assert _cmd_args(calls, "toy_proxy_server.py") == [
+        [
+            "--host",
+            "0.0.0.0",
+            "--port",
+            str(proxy_port),
+            "--prefiller-host",
+            "127.0.0.1",
+            "--prefiller-port",
+            str(engine.port),
+            "--decoder-host",
+            "localhost",
+            "--decoder-port",
+            str(engine.port),
+        ]
+    ]
+    assert engine.requests == [("GET", "/health"), ("GET", "/health")]
+
+    results = tmp_path / "results"
+    cells = _cmd_args(calls, "vllm")
+    assert [argv[:2] for argv in cells] == [["bench", "serve"]] * len(_CELLS)
+    for argv, (label, c, ilen, olen, prompts) in zip(cells, _CELLS, strict=True):
+        for flag in (
+            "--host=localhost",
+            f"--port={proxy_port}",
+            f"--label={label}",
+            f"--max-concurrency={c}",
+            f"--random-input-len={ilen}",
+            f"--random-output-len={olen}",
+            f"--num-prompts={prompts}",
+            f"--result-file={results / label}.json",
+        ):
+            assert flag in argv, (label, flag, argv)
+
+    published = _cmd_args(calls, "parse_gke_results.py")
+    assert [argv[0] for argv in published] == [
+        f"{results / label}.json" for label, *_ in _CELLS
+    ]
+    for argv, (label, *_) in zip(published, _CELLS, strict=True):
+        assert argv[1].endswith(f"-{label}"), argv
+        assert argv[2:] == ["--prefill-chips=4", "--decode-chips=4"]
+    assert [argv[-1] for argv in _cmd_args(calls, "buildkite-agent")] == [
+        f"{label}.json" for label, *_ in _CELLS
+    ]
+
+    # Verify per-cell cross-command order: benchmark -> artifact upload -> BQ insert.
+    cell_events = [
+        c["cmd"]
+        for c in calls
+        if c["cmd"] in ("vllm", "buildkite-agent", "parse_gke_results.py")
+    ]
+    assert cell_events == [
+        "vllm",
+        "buildkite-agent",
+        "parse_gke_results.py",
+    ] * len(_CELLS)
+
+
+def test_defaults_derive_engine_hosts_from_workload_name_and_use_default_ports(
+    tmp_path,
+):
+    proc, _, calls = _run_pod(
+        tmp_path,
+        _TOY_PROXY_UP,
+        stub_curl=True,
+        workload_name="qwen35-1p1d",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _cmd_args(calls, "toy_proxy_server.py") == [
+        [
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "10000",
+            "--prefiller-host",
+            "qwen35-1p1d-prefill-0-0.qwen35-1p1d",
+            "--prefiller-port",
+            "8000",
+            "--decoder-host",
+            "qwen35-1p1d-decode-0-0.qwen35-1p1d",
+            "--decoder-port",
+            "8000",
+        ]
+    ]
+    assert _cmd_args(calls, "curl") == [
+        [
+            "-fsS",
+            "-m",
+            "10",
+            "http://qwen35-1p1d-prefill-0-0.qwen35-1p1d:8000/health",
+        ],
+        [
+            "-fsS",
+            "-m",
+            "10",
+            "http://qwen35-1p1d-decode-0-0.qwen35-1p1d:8000/health",
+        ],
+    ]
+    cells = _cmd_args(calls, "vllm")
+    assert len(cells) == len(_CELLS)
+    assert all("--port=10000" in argv for argv in cells)
+
+
+def test_a_proxy_that_exits_fails_the_run_before_any_cell(tmp_path):
+    # Nothing listens on the engine port, so the script waits on the engines
+    # and finds the proxy gone.
+    proc, _, calls = _run_pod(tmp_path, _TOY_PROXY_DIES, engine_port=_free_port())
+
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert re.search(
+        r"ERROR: the proxy \(pid [1-9][0-9]*\) exited; nothing can reach the engines\.",
+        proc.stdout,
+    ), proc.stdout
+    assert len(_cmd_args(calls, "toy_proxy_server.py")) == 1
+    assert _cmd_args(calls, "vllm") == []
