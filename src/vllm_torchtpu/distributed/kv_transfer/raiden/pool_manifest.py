@@ -1734,6 +1734,11 @@ def _build_dsv41_pool_manifest(
             "TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES splits slab pools; it needs "
             "TPU_RAIDEN_DSV41_SLAB_POOLS=1"
         )
+    if tpu_envs.TPU_RAIDEN_DSV41_SLAB_CHUNK_COMPANIONS and not chunk_bytes:
+        raise ManifestError(
+            "TPU_RAIDEN_DSV41_SLAB_CHUNK_COMPANIONS splits companions with "
+            "the slab chunks; it needs TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES"
+        )
     pools = layer_pools
     if tpu_envs.TPU_RAIDEN_DSV41_SLAB_POOLS:
         pools = _dsv41_slab_pools(
@@ -1745,7 +1750,12 @@ def _build_dsv41_pool_manifest(
                     "TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES needs the most pages a "
                     "request can hold in each paged cache group (chunk_groups)"
                 )
-            pools = _dsv41_chunk_slabs(pools, chunk_groups, chunk_bytes)
+            pools = _dsv41_chunk_slabs(
+                pools,
+                chunk_groups,
+                chunk_bytes,
+                companions=tpu_envs.TPU_RAIDEN_DSV41_SLAB_CHUNK_COMPANIONS,
+            )
     manifest = PoolManifest(binding=BINDING_ALIASED_RAW, storages=storages, pools=pools)
     _check_dsv4_group_block_counts(manifest)
     manifest.geometry_by_tag()
@@ -1895,7 +1905,11 @@ def _dsv41_slab_pools(
 
 
 def _dsv41_chunk_slabs(
-    slabs: Sequence[PoolEntry], chunk_groups: Mapping[int, int], chunk_bytes: int
+    slabs: Sequence[PoolEntry],
+    chunk_groups: Mapping[int, int],
+    chunk_bytes: int,
+    *,
+    companions: bool = False,
 ) -> list[PoolEntry]:
     """Splits each slab of a paged group into page-range chunks.
 
@@ -1905,7 +1919,14 @@ def _dsv41_chunk_slabs(
     same slab (same storage, offset, stride and unit) under its own tag,
     carrying request pages [k * pages, (k + 1) * pages) of the group, with
     `pages = chunk_bytes // unit`; the connector registers and requests each
-    chunk's pages separately, so no single upload exceeds ~chunk_bytes.
+    chunk's pages as their own tag, so no single upload exceeds ~chunk_bytes.
+
+    A slab whose chunk would hold every page (a scale companion of a few KiB
+    per page) stays whole, unless `companions`: then it is split at the page
+    count of the split slab before it in its group, and chunk k of it follows
+    that slab's chunk k. A whole companion is one burst of one copy per page
+    of the request, landing after all of the split slab's chunks; split, each
+    piece lands and uploads beside the pages it belongs to.
 
     Args:
         slabs: The slab pools of `_dsv41_slab_pools`.
@@ -1915,26 +1936,46 @@ def _dsv41_chunk_slabs(
             consumer must derive it alike (max model length / page tokens):
             the chunk count is part of the tag set.
         chunk_bytes: Largest upload of one chunk.
+        companions: Split the slabs that would stay whole by the split slab
+            before them in their group, as above.
 
     Returns:
-        The slabs in order, a split slab replaced by its chunks in page order,
-        tagged `<slab>.k<chunk>x<pages per chunk>.g<group>`.
+        The slabs in order, a split slab replaced by its chunks in page order
+        (each followed by its companions' chunks of the same pages), tagged
+        `<slab>.k<chunk>x<pages per chunk>.g<group>`.
     """
-    pools: list[PoolEntry] = []
-    for slab in slabs:
+
+    def chunk(slab: PoolEntry, index: int, pages: int) -> PoolEntry:
         base, group = slab.tag.rsplit(".g", 1)
-        max_pages = chunk_groups.get(int(group))
+        return dataclasses.replace(
+            slab, tag=dsv4_group_tag(f"{base}.k{index}x{pages}", int(group))
+        )
+
+    # A whole slab, or the rows of a split one: row k is its chunk k and the
+    # companions' chunks k.
+    entries: list[PoolEntry | list[list[PoolEntry]]] = []
+    lead: dict[int, tuple[list[list[PoolEntry]], int]] = {}
+    for slab in slabs:
+        group = int(slab.tag.rsplit(".g", 1)[1])
+        max_pages = chunk_groups.get(group)
         (region,) = slab.regions
         pages = max(1, chunk_bytes // int(region.unit_bytes))
-        if max_pages is None or pages >= max_pages:
-            pools.append(slab)
-            continue
-        pools.extend(
-            dataclasses.replace(
-                slab, tag=dsv4_group_tag(f"{base}.k{chunk}x{pages}", int(group))
-            )
-            for chunk in range(-(-max_pages // pages))
-        )
+        if max_pages is not None and pages < max_pages:
+            rows = [[chunk(slab, k, pages)] for k in range(-(-max_pages // pages))]
+            lead[group] = (rows, pages)
+            entries.append(rows)
+        elif companions and group in lead:
+            rows, pages = lead[group]
+            for k, row in enumerate(rows):
+                row.append(chunk(slab, k, pages))
+        else:
+            entries.append(slab)
+    pools: list[PoolEntry] = []
+    for entry in entries:
+        if isinstance(entry, PoolEntry):
+            pools.append(entry)
+        else:
+            pools.extend(pool for row in entry for pool in row)
     return pools
 
 

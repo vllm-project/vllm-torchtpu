@@ -908,7 +908,8 @@ def _use_raiden_glm_admission() -> bool:
 # Stage-3 metadata key the producer sets when it registers DSv4.1 slab pools.
 _SLAB_POOLS_PARAM = "raiden_dsv41_slab_pools"
 # ... and, when it splits them (TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES), what sets
-# its chunk tags: [chunk bytes, max model length].
+# its chunk tags: [chunk bytes, max model length], plus a trailing 1 when it
+# splits the companions too (TPU_RAIDEN_DSV41_SLAB_CHUNK_COMPANIONS).
 _SLAB_CHUNK_PARAM = "raiden_dsv41_slab_chunks"
 
 
@@ -917,7 +918,10 @@ def _stage3_slab_chunk_param(vllm_config: VllmConfig) -> list[int] | None:
     chunk_bytes = int(tpu_envs.TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES)
     if not chunk_bytes:
         return None
-    return [chunk_bytes, int(vllm_config.model_config.max_model_len)]
+    param = [chunk_bytes, int(vllm_config.model_config.max_model_len)]
+    if tpu_envs.TPU_RAIDEN_DSV41_SLAB_CHUNK_COMPANIONS:
+        param.append(1)
+    return param
 
 
 def _use_raiden_dsv4_admission() -> bool:
@@ -1918,7 +1922,8 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             if producer_chunks != consumer_chunks:
                 reason = (
                     "Stage-3 producer and consumer disagree on DSv4.1 slab "
-                    "chunks [TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES, max_model_len] "
+                    "chunks [TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES, max_model_len, "
+                    "TPU_RAIDEN_DSV41_SLAB_CHUNK_COMPANIONS] "
                     f"(producer {producer_chunks}, consumer {consumer_chunks}); "
                     "set them alike on both"
                 )
