@@ -83,6 +83,7 @@ class MoEParams:
     rb_small: int = RB_SMALL
     rb_chunk: int = 16
     RB_HOIST: bool = False
+    fp4_experts: bool = False
     kern_route_vec: bool = False
 
 
@@ -121,6 +122,8 @@ class MoETunables:
     row_bucket: bool = False
     # Hoist row-bucket gather row / small one-hot gather matrix outside the K-tile loop.
     rb_hoist: bool = False
+    # Declare routed expert weights e13/e2 as float4_e2m1fn.
+    fp4_experts: bool = False
     # Order-preserving vector pass on `hitv` for EP hit-list construction.
     kern_route_vec: bool = False
 
@@ -142,6 +145,7 @@ class MoETunables:
         "local_wn": "approx",  # rank-local 128-lane wn scratch/reduction on EP
         "row_bucket": "approx",  # routed-row blocks (bitwise up to signed zeros)
         "rb_hoist": "exact",  # hoist gather_mat/rbpreT load outside K-tile loop
+        "fp4_experts": "approx",  # float4_e2m1fn routed expert weights
         "kern_route_vec": "exact",  # same hit list and order as scalar dedup_local
     }
 
@@ -462,5 +466,6 @@ def derive_moe_params(
         # Chunks tile MB exactly, so a chunk never runs past the [MB, .] buffers.
         rb_chunk=32 if ex.MB % 32 == 0 else 16,
         RB_HOIST=bool(rb and tt.rb_hoist),
+        fp4_experts=bool(tt.fp4_experts),
         kern_route_vec=bool(tt.kern_route_vec),
     )
