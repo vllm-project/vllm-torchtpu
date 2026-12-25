@@ -2342,3 +2342,118 @@ def test_indexer_k_append_xla_writes_every_row_in_place():
             k_packed[t]
         )
     np.testing.assert_array_equal(out, expected)
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2])
+def test_dual_bank_reuses_captured_gathered_kv_and_skips_prefix_gather(
+    monkeypatch, dcp_size
+):
+    """Cycle-1 Bank A consumes Cycle-0's captured gathered KV without calling
+    the paged source_kv_cache gather op, and falls back when uncaptured."""
+    impl, src_layer, inputs, op_out = _make_impl_and_layer(k_scale=1.0, num_tokens=8)
+    _, dst_layer, dst_inputs, _ = _make_impl_and_layer(k_scale=1.0, num_tokens=8)
+    impl.dcp_size = dcp_size
+    impl.pcp_kv_gather = False
+
+    src_layer.layer_name = "model.layers.4.self_attn.attn"
+    dst_layer.layer_name = "model.layers.10.self_attn.attn"
+    dst_layer.loop_source_layer_name = src_layer.layer_name
+    dst_layer.__dict__["loop_source_mla_attn"] = src_layer
+    dst_layer.loop_swa_window = 128
+
+    unified_cache = (torch.zeros((2, 9, 128), dtype=torch.int32),)
+    topk = torch.zeros((8, 32), dtype=torch.int32)
+    inputs["kv_cache"] = unified_cache
+    inputs["topk_indices"] = topk
+    dst_inputs["kv_cache"] = unified_cache
+    dst_inputs["topk_indices"] = topk
+
+    g_tuple = (
+        (
+            *(torch.ones((8, 4, 128), dtype=torch.int32) for _ in range(8)),
+            *(torch.ones((8, 1, 128), dtype=torch.int32) for _ in range(8)),
+            torch.full((8,), 32, dtype=torch.int32),
+        )
+        if dcp_size == 1
+        else (
+            torch.ones((8, 32, 128), dtype=torch.int32),
+            torch.ones((8, 8, 128), dtype=torch.int32),
+            torch.full((8,), 32, dtype=torch.int32),
+        )
+    )
+    lse_zeros = torch.zeros((8, src_layer.num_heads * dcp_size), dtype=torch.float32)
+    dcp_out = op_out.repeat(1, dcp_size, 1)
+
+    if dcp_size == 1:
+        src_layer.sparse_mla_export_gathered_op = MagicMock(
+            return_value=(op_out, g_tuple)
+        )
+        dst_layer.sparse_mla_gathered_prefix_lse_op = MagicMock(
+            return_value=(op_out, lse_zeros)
+        )
+        dst_layer.sparse_mla_prefix_read_lse_op = MagicMock(
+            return_value=(op_out, lse_zeros)
+        )
+        dst_layer.sparse_mla_window_lse_op = MagicMock(return_value=(op_out, lse_zeros))
+    else:
+        monkeypatch.setattr(
+            attention_adapter,
+            "all_gather_heads",
+            lambda x, **_kw: x.repeat(1, dcp_size, 1),
+        )
+        monkeypatch.setattr(
+            attention_adapter,
+            "all_gather_q_nope_pe_heads",
+            lambda qn, qp, *_a, **_kw: (
+                qn.repeat(1, dcp_size, 1),
+                qp.repeat(1, dcp_size, 1),
+            ),
+        )
+        monkeypatch.setattr(
+            attention_adapter,
+            "merge_lse_partials_scatter_heads",
+            lambda partial, lse, **_kw: partial[:, : src_layer.num_heads, :],
+        )
+        dst_layer._dcp_is_rank0 = 0
+        src_layer.sparse_mla_dcp_op = MagicMock(return_value=(dcp_out, lse_zeros))
+        src_layer.sparse_mla_dcp_export_gathered_op = MagicMock(
+            return_value=(dcp_out, lse_zeros, g_tuple)
+        )
+        dst_layer.sparse_mla_dcp_gathered_prefix_lse_op = MagicMock(
+            return_value=(dcp_out, lse_zeros)
+        )
+        dst_layer.sparse_mla_dcp_prefix_read_lse_op = MagicMock(
+            return_value=(dcp_out, lse_zeros)
+        )
+        dst_layer.sparse_mla_window_lse_op = MagicMock(
+            return_value=(dcp_out, lse_zeros)
+        )
+
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.attention.attention.get_attention_context",
+        lambda _name: (inputs["attn_metadata"], None, unified_cache, None),
+    )
+
+    # 1. Capture active: Cycle 0 exports gathered KV, Cycle 1 consumes it.
+    src_layer.__dict__["_capture_loop_gathered_kv"] = True
+    impl.forward(layer=src_layer, **inputs)
+    assert src_layer.__dict__.get("_captured_loop_gathered_kv") is g_tuple
+    impl.forward(layer=dst_layer, **dst_inputs)
+
+    if dcp_size == 1:
+        src_layer.sparse_mla_export_gathered_op.assert_called_once()
+        dst_layer.sparse_mla_gathered_prefix_lse_op.assert_called_once()
+        dst_layer.sparse_mla_prefix_read_lse_op.assert_not_called()
+    else:
+        src_layer.sparse_mla_dcp_export_gathered_op.assert_called_once()
+        dst_layer.sparse_mla_dcp_gathered_prefix_lse_op.assert_called_once()
+        dst_layer.sparse_mla_dcp_prefix_read_lse_op.assert_not_called()
+
+    # 2. Uncaptured (e.g. PP=1 T=1024 bucket): Cycle 1 falls back to prefix read.
+    src_layer.__dict__.pop("_capture_loop_gathered_kv", None)
+    src_layer.__dict__.pop("_captured_loop_gathered_kv", None)
+    impl.forward(layer=dst_layer, **dst_inputs)
+    if dcp_size == 1:
+        dst_layer.sparse_mla_prefix_read_lse_op.assert_called_once()
+    else:
+        dst_layer.sparse_mla_dcp_prefix_read_lse_op.assert_called_once()
