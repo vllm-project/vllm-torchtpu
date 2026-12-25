@@ -355,7 +355,8 @@ class Program:
 
 def operands(x, gate, w13, w13_scale, w2):
     """`Program`'s operands with their specs (x and gate in VMEM, the weights
-    and scales in HBM), gate last: [(array, spec)]."""
+    and scales in HBM), gate last: [(array, spec)]. A caller may place x and
+    gate in HBM and copy them into VMEM itself (routing MoE's side does)."""
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pl.ANY)
     scale = w13_scale.astype(jnp.float32)

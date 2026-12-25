@@ -794,13 +794,18 @@ def _shared_expert_side(
         window=_SHARED_WINDOW,
         parts=_shared_parts(x.shape[1], w2.shape[0]),
     )
-    operands, in_specs = zip(
-        *shared_expert_stream.operands(x, gate, w13, w13_scale, w2)
-    )
+    operands, _ = zip(*shared_expert_stream.operands(x, gate, w13, w13_scale, w2))
+    # Every operand in HBM, x, gate and the norm weight DMA'd by the program
+    # itself: VMEM operands would be copied in, and waited for, before the
+    # kernel's first instruction (the gather's entry signals, the weights).
+    in_specs = (pl.BlockSpec(memory_space=pl.ANY),) * len(operands)
     if spec.parts not in (1, 2):
         raise ValueError(f"routing_moe: {spec.parts} shared-expert parts")
+    # Split, each core uses the half its chip peer computed: x and the weights
+    # are the same on both (replicated tokens, a replicated shared expert).
     split = spec.parts == 2
     scratch = shared_expert_stream.scratch_shapes(spec)
+    n_stream = len(scratch)
     if split:
         # Semaphores of the swaps with the chip's other core: SiLU*up halves
         # (send, recv), then down strips (send, recv).
@@ -809,16 +814,16 @@ def _shared_expert_side(
     num_tokens, hidden = x.shape
     if next_norm:
         operands = (*operands, *next_norm)
-        in_specs = (
-            *in_specs,
-            pl.BlockSpec(memory_space=pl.ANY),
-            pl.BlockSpec(memory_space=pltpu.VMEM),
-        )
+        in_specs += (pl.BlockSpec(memory_space=pl.ANY),) * 2
         scratch += [
             pltpu.SemaphoreType.DMA((1,)),
             # rows' sums of squares per combine column range
             pltpu.VMEM((hidden // _COMBINE_COLS, num_tokens, 1), jnp.float32),
         ]
+    # x, gate (and the norm weight) in VMEM, and their copies' semaphores.
+    inputs = [x, gate, *next_norm[1:]]
+    scratch += [pltpu.VMEM(a.shape, a.dtype) for a in inputs]
+    scratch.append(pltpu.SemaphoreType.DMA((len(inputs),)))
     rounds, g, d = [], 0, 0  # [(gate_up chunks, down strips)] per round
     for n_g, n_d in _SHARED_ROUNDS:
         g_hi = min(g + n_g, spec.chunks)
@@ -837,18 +842,31 @@ def _shared_expert_side(
             f"routing_moe: no shared-expert combine for {num_tokens} tokens"
         )
 
-    def program(x_ref, w13_hbm, scale_hbm, w2_hbm, gate_ref, *rest, row):
+    def program(x_hbm, w13_hbm, scale_hbm, w2_hbm, gate_hbm, *rest, row):
         ss = None
         if next_norm:
-            residual, weight, *rest = rest
-            *rest, sem, ss, out_ref, normed = rest
-            # The residual waits in the output until the combine adds to it.
-            copy = pltpu.make_async_copy(residual, out_ref, sem.at[0])
-            copy.start()
+            residual, weight_hbm, *rest = rest
+            *rest, out_ref, normed = rest
         else:
             *rest, out_ref = rest
-        n_swap = 4 if split else 0
-        scratch_refs, swap = rest[: len(rest) - n_swap], rest[len(rest) - n_swap :]
+        *rest, in_sems = rest
+        in_refs, rest = rest[len(rest) - len(inputs) :], rest[: len(rest) - len(inputs)]
+        copies = [
+            pltpu.make_async_copy(src, dst, in_sems.at[i])
+            for i, (src, dst) in enumerate(
+                zip((x_hbm, gate_hbm, *([weight_hbm] if next_norm else [])), in_refs)
+            )
+        ]
+        for copy in copies:  # x first: `prepare` waits for it
+            copy.start()
+        x_ref, gate_ref = in_refs[:2]
+        weight = in_refs[2] if next_norm else None
+        if next_norm:
+            *rest, sem, ss = rest
+            # The residual waits in the output until the combine adds to it.
+            res_copy = pltpu.make_async_copy(residual, out_ref, sem.at[0])
+            res_copy.start()
+        scratch_refs, swap = rest[:n_stream], rest[n_stream:]
         part = staged_tp32.core_of(row) if split else 0
         prog = shared_expert_stream.Program(
             spec, x_ref, w13_hbm, scale_hbm, w2_hbm, *scratch_refs, part=part
@@ -891,6 +909,7 @@ def _shared_expert_side(
 
         prog.start()
         yield
+        copies[0].wait()
         prog.prepare()
         yield
         for (g_lo, g_hi), (d_lo, d_hi) in rounds:
@@ -900,8 +919,10 @@ def _shared_expert_side(
             yield []
         gate_up(g, spec.chunks)
         block = yield staged_tp32.GATHERED
-        if next_norm:
+        for copy in copies[1:]:
             copy.wait()
+        if next_norm:
+            res_copy.wait()
         # This core's column ranges and the other's, alternately: the other's
         # strips arrive while this core computes its own.
         for i in range(part_combines):
