@@ -34,16 +34,21 @@ from vllm_torchtpu.kernels.flash_attention.tuned_params import (
 _VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 
 
-def _qkv(num_heads: int, seq_len: int, head_dim: int):
-    qkv = jax.ShapeDtypeStruct((1, num_heads, seq_len, head_dim), jnp.bfloat16)
-    segment = jax.ShapeDtypeStruct((1, seq_len), jnp.int32)
+def _qkv(num_heads: int, seq_len: int, head_dim: int, batch_size: int = 1):
+    qkv = jax.ShapeDtypeStruct((batch_size, num_heads, seq_len, head_dim), jnp.bfloat16)
+    segment = jax.ShapeDtypeStruct((batch_size, seq_len), jnp.int32)
     return qkv, SegmentIds(q=segment, kv=segment)
 
 
 def _tuning_params(
-    num_heads: int, seq_len: int, head_dim: int, *, has_segment_ids: bool = True
+    num_heads: int,
+    seq_len: int,
+    head_dim: int,
+    *,
+    has_segment_ids: bool = True,
+    batch_size: int = 1,
 ) -> TunableParams | None:
-    qkv, _ = _qkv(num_heads, seq_len, head_dim)
+    qkv, _ = _qkv(num_heads, seq_len, head_dim, batch_size)
     key = make_tuning_key(
         qkv,
         qkv,
@@ -57,21 +62,44 @@ def _tuning_params(
     return get_tuned_params(key)
 
 
+# The batched vision entries: (seq_len, batch_size) -> block sizes.
+_BATCHED_VISION = {
+    (2560, 1): TunableParams(2560, 2560, 512, 1),
+    (2560, 2): TunableParams(640, 2560, 512, 2),
+    (2560, 3): TunableParams(2560, 2560, 512, 1),
+    (2560, 4): TunableParams(640, 2560, 512, 4),
+    (2560, 6): TunableParams(1280, 2560, 512, 2),
+    (2560, 8): TunableParams(1280, 2560, 512, 2),
+    (1280, 1): TunableParams(1280, 1280, 256, 1),
+    (1280, 2): TunableParams(1280, 1280, 256, 2),
+    (1280, 4): TunableParams(1280, 1280, 256, 4),
+    (1280, 8): TunableParams(1280, 1280, 256, 8),
+    (640, 1): TunableParams(640, 640, 128, 1),
+    (640, 2): TunableParams(640, 640, 128, 2),
+    (640, 4): TunableParams(640, 640, 128, 4),
+    (640, 8): TunableParams(640, 640, 128, 8),
+}
+
+
 def test_tuned_entries_use_valid_blocks() -> None:
     for key, params in tuned_params_mapping.items():
         assert params.block_q <= key.q_seq_len
         assert key.kv_seq_len % params.block_k_major == 0
         assert params.block_k_major % params.block_k == 0
+        assert key.batch_size % params.block_b == 0
 
 
 def test_tuning_table_has_requested_vision_grids() -> None:
     kimi_seq_lens = (256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 67328)
     qwen_seq_lens = (256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536)
-    expected = {(12, 128, seq_len) for seq_len in kimi_seq_lens} | {
-        (16, 80, seq_len) for seq_len in qwen_seq_lens
-    }
+    expected = (
+        {(12, 128, seq_len, 1) for seq_len in kimi_seq_lens}
+        | {(16, 80, seq_len, 1) for seq_len in qwen_seq_lens}
+        | {(16, 72, seq_len, batch) for seq_len, batch in _BATCHED_VISION}
+    )
     actual = {
-        (key.num_heads, key.head_dim, key.q_seq_len) for key in tuned_params_mapping
+        (key.num_heads, key.head_dim, key.q_seq_len, key.batch_size)
+        for key in tuned_params_mapping
     }
 
     assert actual == expected
@@ -95,6 +123,21 @@ def test_representative_vision_tuning(
     num_heads: int, seq_len: int, head_dim: int, expected: TunableParams
 ) -> None:
     assert _tuning_params(num_heads, seq_len, head_dim) == expected
+
+
+@pytest.mark.parametrize(("seq_len", "batch_size"), sorted(_BATCHED_VISION))
+def test_batched_vision_tuning(seq_len: int, batch_size: int) -> None:
+    assert (
+        _tuning_params(16, seq_len, 72, batch_size=batch_size)
+        == _BATCHED_VISION[seq_len, batch_size]
+    )
+
+
+def test_batched_vision_tuning_needs_exact_batch() -> None:
+    # The batch size is part of the key: untuned batch sizes use the fallback.
+    assert _tuning_params(16, 2560, 72, batch_size=5) is None
+    assert _tuning_params(16, 2560, 72, batch_size=7) is None
+    assert _tuning_params(16, 1280, 72, batch_size=6) is None
 
 
 def test_tuning_lookup_requires_exact_setup() -> None:
@@ -171,19 +214,20 @@ def test_explicit_block_sizes_take_precedence(monkeypatch: pytest.MonkeyPatch) -
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
-    ("num_heads", "seq_len", "head_dim", "has_tuning"),
+    ("num_heads", "seq_len", "head_dim", "batch_size", "has_tuning"),
     (
-        (12, 21760, 128, False),
-        (12, 44032, 128, False),
-        (12, 65536, 128, True),
-        (12, 67200, 128, False),
-        (12, 67328, 128, True),
-        (16, 32768, 80, True),
-        (16, 65536, 80, True),
+        (12, 21760, 128, 1, False),
+        (12, 44032, 128, 1, False),
+        (12, 65536, 128, 1, True),
+        (12, 67200, 128, 1, False),
+        (12, 67328, 128, 1, True),
+        (16, 32768, 80, 1, True),
+        (16, 65536, 80, 1, True),
+        *((16, seq, 72, batch, True) for seq, batch in sorted(_BATCHED_VISION)),
     ),
 )
 def test_profile_compiles(
-    num_heads: int, seq_len: int, head_dim: int, has_tuning: bool
+    num_heads: int, seq_len: int, head_dim: int, batch_size: int, has_tuning: bool
 ) -> None:
     devices = jax.local_devices()
     if not devices or devices[0].platform != "tpu":
@@ -191,8 +235,9 @@ def test_profile_compiles(
     if devices[0].device_kind != "TPU7x":
         pytest.skip("tuned for TPU7x")
 
-    qkv, segment_ids = _qkv(num_heads, seq_len, head_dim)
-    assert (_tuning_params(num_heads, seq_len, head_dim) is not None) is has_tuning
+    qkv, segment_ids = _qkv(num_heads, seq_len, head_dim, batch_size)
+    tuned = _tuning_params(num_heads, seq_len, head_dim, batch_size=batch_size)
+    assert (tuned is not None) is has_tuning
 
     try:
         flash_attention.lower(
@@ -204,3 +249,72 @@ def test_profile_compiles(
         ).compile()
     finally:
         flash_attention.clear_cache()
+
+
+def _softmax_attention(q, k, v, segment, scale):
+    """fp32 softmax attention for one row; ``segment=None`` attends to all."""
+    highest = jax.lax.Precision.HIGHEST
+    q, k, v = (x.astype(jnp.float32) for x in (q, k, v))
+    logits = jnp.einsum("hqd,hkd->hqk", q, k, precision=highest) * scale
+    if segment is not None:
+        same = segment[None, :, None] == segment[None, None, :]
+        logits = jnp.where(same, logits, -jnp.inf)
+    probs = jax.nn.softmax(logits, axis=-1)
+    return jnp.einsum("hqk,hkd->hqd", probs, v, precision=highest)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(("seq", "batch"), sorted(_BATCHED_VISION))
+def test_batched_vision_entry_matches_reference(seq: int, batch: int) -> None:
+    """Each batched vision entry against plain softmax attention.
+
+    Each row has its own number of real tokens and its own segment ID, so a
+    tile that mixed two rows' Q/K/V, scratch or segment IDs would not match.
+    """
+    devices = jax.local_devices()
+    if not devices or devices[0].platform != "tpu":
+        pytest.skip("requires a TPU")
+    if devices[0].device_kind != "TPU7x":
+        pytest.skip("tuned for TPU7x")
+
+    heads, dim = 16, 72
+    assert (
+        _tuning_params(heads, seq, dim, batch_size=batch) == _BATCHED_VISION[seq, batch]
+    )
+    keys = jax.random.split(jax.random.PRNGKey(0), 3)
+    q, k, v = (
+        jax.random.normal(key, (batch, heads, seq, dim), jnp.bfloat16) for key in keys
+    )
+    # Row b: real tokens in segment b + 1, padding in segment 0.
+    step = seq // (2 * batch)
+    num_real = jnp.array([seq - 40 - step * b for b in range(batch)])
+    real = jnp.arange(seq)[None, :] < num_real[:, None]
+    segment = jnp.where(real, jnp.arange(1, batch + 1)[:, None], 0).astype(jnp.int32)
+    scale = dim**-0.5
+
+    try:
+        out = flash_attention(
+            q,
+            k,
+            v,
+            segment_ids=SegmentIds(q=segment, kv=segment),
+            sm_scale=scale,
+            vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+        ).astype(jnp.float32)
+    finally:
+        flash_attention.clear_cache()
+
+    def rel_err(got, want):
+        mask = real[:, None, :, None]
+        diff = jnp.sum(jnp.where(mask, jnp.abs(got - want), 0.0))
+        return float(diff / jnp.sum(jnp.where(mask, jnp.abs(want), 0.0)))
+
+    want = jnp.stack(
+        [_softmax_attention(q[b], k[b], v[b], segment[b], scale) for b in range(batch)]
+    )
+    assert rel_err(out, want) < 1e-2
+    # Must-fail control: attending to the padding is caught by this check.
+    unmasked = jnp.stack(
+        [_softmax_attention(q[b], k[b], v[b], None, scale) for b in range(batch)]
+    )
+    assert rel_err(unmasked, want) > 1e-2
