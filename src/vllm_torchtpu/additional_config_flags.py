@@ -79,6 +79,11 @@ STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
 
+# Compute prompt prefix-cache block hashes in the Python frontend MPClient
+# using EngineCoreReadyResponse.prefix_hash_config so EngineCore skips hashing.
+# Off by default; host-only, so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+FRONTEND_BLOCK_HASH_KEY = "tpu_frontend_block_hash"
+
 
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
     if vllm_config is None:

@@ -57,6 +57,10 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 
 `--additional-config '{"tpu_num_chips": <N>}'` (a positive `int`, unset by default; an explicit `null` also counts as unset; normal deployments use `/dev/accel*` and `/dev/vfio*` auto-detection) overrides the host-local TPU chip count used when device node visibility does not match the allocated slice. It sets `TpuPlatform.device_count()` (used by vLLM's same-host rank check and `device_id_to_physical_device_id()` device-index wrapping) and the local usable-device count checked by `RayDistributedExecutorV2` at driver startup. Non-integer, boolean, or non-positive values fail at startup in `TpuPlatform.check_and_update_config()`; the key does not change any compiled graph and is excluded from the compile cache key.
 
+### Frontend prompt block hashing (`additional_config`)
+
+- `tpu_frontend_block_hash` (`bool`, default `False`, excluded from compile cache via `HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`): Computes prompt prefix-cache block hashes in the Python frontend `MPClient` using vLLM's `EngineCoreReadyResponse.prefix_hash_config` and attaches them to `EngineCoreRequest.block_hashes`, so `EngineCore.preprocess_add_request` does zero prompt block hashing. No-op when prefix caching and KV connectors are both disabled (`prefix_hash_config is None`) or when `EngineCoreRequest.block_hashes` is already populated (e.g. Rust frontend). Becomes default once upstream PR `vllm-project/vllm#77240` lands or high-concurrency long-prompt benchmarks confirm lower EngineCore step latency.
+
 ---
 
 ## 2. Parallelism, Mesh & Scheduling

@@ -149,6 +149,13 @@ PATCHES = (
     ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
+    # TODO(https://github.com/vllm-project/vllm/pull/77240): Remove once vLLM
+    # computes prompt block hashes natively in Python MPClient.
+    Patch(
+        "vllm_torchtpu.core.frontend_block_hash:patch_frontend_block_hash",
+        _ACTIVE,
+        vllm_config=True,
+    ),
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
     Patch(
         "vllm_torchtpu:_patch_vllm_tpu_runner_validation",
