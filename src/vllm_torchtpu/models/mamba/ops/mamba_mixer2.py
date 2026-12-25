@@ -166,6 +166,19 @@ def _tap_major(conv_state: jax.Array) -> jax.Array:
     return jnp.swapaxes(conv_state, 0, 1)
 
 
+def _runs_no_pure_decode(
+    num_tokens: int, max_reqs: int, token_buckets: tuple[int, ...]
+) -> bool:
+    """Whether a program of ``num_tokens`` rows never gets a pure-decode batch.
+
+    Such a batch has at most ``max_reqs`` tokens, so the runner pads it to at
+    most the smallest of ``token_buckets`` (its token paddings) holding
+    ``max_reqs``. With no buckets known, any program may get one.
+    """
+    decode_bucket = min((b for b in token_buckets if b >= max_reqs), default=None)
+    return decode_bucket is not None and num_tokens > decode_bucket
+
+
 def _ragged_ssd_block_rows(
     *,
     num_heads: int,
@@ -225,12 +238,15 @@ def run_jax_mamba_mixer_local(
     rms_norm_eps: float,
     apply_rms_norm: bool = True,
     has_silu_activation: bool = True,
+    token_buckets: tuple[int, ...] = (),
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Run local per-rank Mamba-2 mixer over a ragged batch.
 
     ``recurrent_state`` is ``(S, N, H * P)``, each slot's state transposed
-    (``mamba2_recurrent_state_shape``).
+    (``mamba2_recurrent_state_shape``). ``token_buckets`` are the token counts
+    the runner pads steps to: programs too large for any pure-decode batch run
+    the prefill path alone.
     """
     expected_state = mamba2_recurrent_state_shape(num_heads, head_dim, d_state)
     if recurrent_state.shape[1:] != expected_state:
@@ -526,7 +542,12 @@ def run_jax_mamba_mixer_local(
         # Back to slot-major: the inverse of `_tap_major`, also a bitcast.
         return jnp.swapaxes(decode_conv_state, 0, 1), decode_recurrent_state, y
 
-    if _use_decode_kernel(
+    if _runs_no_pure_decode(num_tokens, max_reqs, token_buckets):
+        # Without the lax.cond, the batch-only metadata of the conv and the SSD
+        # scan is shared by every layer of the step instead of rebuilt inside
+        # each layer's branch.
+        new_conv_state, updated_recurrent_state, Y_final = _xla_step(_prefill_ssm)
+    elif _use_decode_kernel(
         projected_states=j_projected_states,
         num_rows=k_cap,
         conv_state=conv_state,
@@ -588,6 +609,7 @@ def run_jax_mamba_mixer(
     rms_norm_eps: float = 1e-5,
     apply_rms_norm: bool = True,
     has_silu_activation: bool = True,
+    token_buckets: tuple[int, ...] = (),
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Run Mamba-2 mixer over the worker's single-device TPU mesh."""
@@ -605,6 +627,7 @@ def run_jax_mamba_mixer(
         rms_norm_eps=rms_norm_eps,
         apply_rms_norm=apply_rms_norm,
         has_silu_activation=has_silu_activation,
+        token_buckets=token_buckets,
         interpret=interpret,
     )
     return run_replicated_shard_map(

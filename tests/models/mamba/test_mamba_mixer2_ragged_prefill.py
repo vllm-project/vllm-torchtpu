@@ -20,6 +20,7 @@ import functools
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from vllm_torchtpu.models.mamba.ops import mamba_mixer2
 
@@ -28,7 +29,7 @@ INTERMEDIATE = H * P
 CONV = INTERMEDIATE + 2 * G * N
 
 
-def _run(args):
+def _run(args, token_buckets):
     fn = functools.partial(
         mamba_mixer2.run_jax_mamba_mixer_local,
         tped_intermediate_size=INTERMEDIATE,
@@ -41,12 +42,16 @@ def _run(args):
         kernel_size=K,
         chunk_size=64,
         rms_norm_eps=1e-5,
+        token_buckets=token_buckets,
         interpret=True,
     )
     return jax.jit(fn)(*args)
 
 
-def test_ragged_prefill_matches_chunked_path(monkeypatch):
+# Without buckets the step runs the decode lax.cond; with them its 256 tokens
+# are past the decode bucket (16 for 8 requests) and it runs the prefill alone.
+@pytest.mark.parametrize("token_buckets", [(), (16, 256)])
+def test_ragged_prefill_matches_chunked_path(monkeypatch, token_buckets):
     rng = np.random.default_rng(0)
     num_tokens, num_slots = 256, 9
     # Three decode rows, a chunked prefill continuing from its cached state,
@@ -84,9 +89,9 @@ def test_ragged_prefill_matches_chunked_path(monkeypatch):
         state_dtype=jnp.float32,
         interpret=True,
     )
-    conv_r, state_r, y_r = _run(args)
+    conv_r, state_r, y_r = _run(args, token_buckets)
     monkeypatch.setattr(mamba_mixer2, "_use_ragged_ssd", lambda **_: False)
-    conv_c, state_c, y_c = _run(args)
+    conv_c, state_c, y_c = _run(args, token_buckets)
 
     live = int(qsl[len(lens)])
     y_r = np.asarray(y_r, np.float32)[:live]

@@ -62,7 +62,7 @@ def _decode_batch(num_tokens, n, n_groups, *, with_bias, seed):
     )
 
 
-def _run(args, n_groups):
+def _run(args, n_groups, token_buckets=()):
     hp = N_HEADS * HEAD_DIM
     fn = jax.jit(
         lambda *a: mamba_mixer2.run_jax_mamba_mixer_local(
@@ -77,6 +77,7 @@ def _run(args, n_groups):
             kernel_size=KERNEL,
             chunk_size=64,
             rms_norm_eps=1e-5,
+            token_buckets=token_buckets,
             interpret=True,
         )
     )
@@ -109,6 +110,43 @@ def test_pure_decode_kernel_matches_xla_path(
     # f32 reassociation.
     np.testing.assert_allclose(y, ref_y, rtol=1e-2, atol=1e-2)
     assert not np.any(y[n:])
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "max_reqs", "token_buckets", "expected"),
+    [
+        (8192, 32, (16, 32, 8192), True),  # the mixed-step program
+        (32, 32, (16, 32, 8192), False),  # a full decode batch's program
+        (16, 8, (16, 32, 64), False),  # decode batches of 8 pad to 16
+        (64, 33, (16, 32, 64, 128), False),  # 33 decode rows pad to 64
+        (128, 33, (16, 32, 64, 128), True),
+        (8192, 32, (16, 8192), False),  # decode batches of 17-32 pad to 8192
+        (8192, 32, (), False),  # buckets unknown
+    ],
+)
+def test_runs_no_pure_decode(num_tokens, max_reqs, token_buckets, expected):
+    assert (
+        mamba_mixer2._runs_no_pure_decode(num_tokens, max_reqs, token_buckets)
+        is expected
+    )
+
+
+def test_decode_batch_in_a_larger_program_matches_decode_kernel():
+    # A program larger than the decode bucket runs the prefill path with no
+    # lax.cond; a pure-decode batch padded into it must match the decode kernel.
+    n, n_groups = 21, 1
+    args = _decode_batch(32, n, n_groups, with_bias=True, seed=n)
+    conv, ssm, y = _run(args, n_groups, token_buckets=(16, 32, 64))
+    padded = (jnp.pad(args[0], ((0, 32), (0, 0))),) + args[1:]
+    big_conv, big_ssm, big_y = _run(padded, n_groups, token_buckets=(16, 32))
+
+    np.testing.assert_array_equal(big_conv, conv)
+    # The prefill scan rounds dt * x to bf16 (ragged_ssd_pallas); the decode
+    # kernel keeps it in f32.
+    scale = np.abs(ssm).max()
+    np.testing.assert_allclose(big_ssm, ssm, rtol=0, atol=4e-3 * scale)
+    np.testing.assert_allclose(big_y[:32], y, rtol=1e-2, atol=4e-3 * np.abs(y).max())
+    assert not np.any(big_y[n:])
 
 
 @pytest.mark.parametrize(

@@ -110,6 +110,16 @@ def resolve_tpu_mamba_mesh_and_validate(
     return vllm_context.mesh
 
 
+def compiled_token_buckets() -> tuple[int, ...]:
+    """The token counts the runner pads steps to (TPUPlatform sets
+    ``compile_sizes`` to them); empty outside a configured engine."""
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is None:
+        return ()
+    sizes = vllm_config.compilation_config.compile_sizes or ()
+    return tuple(sorted(int(size) for size in sizes))
+
+
 def use_fused_jax_rms_norm(norm: Any, tp_size: int) -> bool:
     """Return True when ``norm`` needs no cross-rank PyTorch collective."""
     return norm.weight is None or norm.n_groups % tp_size == 0
