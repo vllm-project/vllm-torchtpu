@@ -34,6 +34,11 @@ the ranks' counts and so plans the same swaps; the swaps are rank-uniform
 parameter updates between steps. The counts add a compare and a sum over the
 shard's routes to every sequence-parallel MoE layer's program; the swaps
 change no program.
+
+With a partner replica (``GroupLayout.partner``), a group's last slot also
+has a copy on the group half the ring away: a refresh then also moves the
+group's hottest replicated expert into that slot (``plan_swaps``) and resends
+the slot to the partner.
 """
 
 import hashlib
@@ -68,6 +73,13 @@ MAX_SWAPS = 4
 # than the one it displaces (scores are routes, halved at every refresh).
 SWAP_RATIO = 2
 SWAP_MARGIN = 256
+# The hottest replicated expert takes the last slot (the partner's copy) when
+# it has 5/4 of the work of the one there, plus SWAP_MARGIN.
+LAST_SLOT_RATIO = (5, 4)
+# Own rows a group's refresh rewrites (MAX_SWAPS swaps into the replicated
+# slots and one within them) and replicated rows it resends.
+MOVED_ROWS = 2 * MAX_SWAPS + 2
+SENT_ROWS = MAX_SWAPS + 2
 
 
 def declare(module: torch.nn.Module, num_experts: int, device) -> None:
@@ -93,26 +105,39 @@ def count(module: torch.nn.Module, topk_ids: torch.Tensor) -> None:
 
 
 def plan_swaps(
-    scores: np.ndarray, groups: int, per_group: int, replicas: int
+    scores: np.ndarray, groups: int, per_group: int, replicas: int, partner: int = 0
 ) -> list[tuple[int, int, int]]:
-    """``(group, slot, replicated slot)`` pairs to swap so each group's
+    """``(group, slot, slot)`` pairs to swap, in order, so each group's
     replicated slots (its last ``replicas``) hold its hottest experts by
     ``scores`` [groups * per_group]: up to MAX_SWAPS times (leaving one
     replicated slot unswapped), the hottest
     unreplicated expert displaces the coldest replicated one while it beats it
-    by SWAP_RATIO and SWAP_MARGIN. Integer scores, so every rank plans the
+    by SWAP_RATIO and SWAP_MARGIN. With ``partner``, the hottest replicated
+    expert then takes the last slot if it beats the one there by
+    LAST_SLOT_RATIO and SWAP_MARGIN. Integer scores, so every rank plans the
     same."""
     swaps = []
     first = per_group - replicas
+    last = per_group - 1
     for g in range(groups):
-        own = scores[g * per_group : (g + 1) * per_group]
+        own = list(scores[g * per_group : (g + 1) * per_group])
         inside = sorted(range(first, per_group), key=lambda s: (own[s], s))
         outside = sorted(range(first), key=lambda s: (-own[s], s))
-        # One replicated slot stays put: move_indices pads with it.
+        # At most replicas - 1: a refresh never replaces every replicated
+        # expert.
         for s_in, s_out in list(zip(outside, inside))[: min(MAX_SWAPS, replicas - 1)]:
             if own[s_in] < own[s_out] * SWAP_RATIO + SWAP_MARGIN:
                 break
             swaps.append((g, s_in, s_out))
+            own[s_in], own[s_out] = own[s_out], own[s_in]
+        if partner:
+            hottest = max(range(first, per_group), key=lambda s: (own[s], -s))
+            num, den = LAST_SLOT_RATIO
+            if (
+                own[hottest] * den >= (own[last] + SWAP_MARGIN) * num
+                and hottest != last
+            ):
+                swaps.append((g, hottest, last))
     return swaps
 
 
@@ -131,37 +156,46 @@ def swap_permutation(
 class GroupLayout:
     """This rank's place among the EP groups. Its expert tensors hold its
     group's ``per_group`` slots, then a copy of the previous group's last
-    ``replicas``."""
+    ``replicas``, then (``partner`` 1) a copy of the last slot of the group
+    ``groups / 2`` along."""
 
     groups: int
     per_group: int
     replicas: int
     group: int
+    partner: int = 0
 
 
 def _group_rows(
     swaps: Sequence[tuple[int, int]], layout: GroupLayout
 ) -> tuple[list[int], list[int], list[int]]:
-    """One group's ``(dst, src, sent)`` rows of ``move_rows`` for its swaps,
-    padded to MAX_SWAPS with rows that rewrite or resend what they hold."""
+    """One group's ``(dst, src, sent)`` rows of ``move_rows`` for its swaps
+    (applied in order): the slots whose expert changes, where it comes from,
+    and the replicated ones among them; padded to MOVED_ROWS / SENT_ROWS by
+    repeating a row (the same write, the same send)."""
     per_group, first = layout.per_group, layout.per_group - layout.replicas
-    touched = {s for pair in swaps for s in pair}
-    keep = min(set(range(per_group)) - touched)
-    pad = [keep] * (MAX_SWAPS - len(swaps))
-    dst = [a for a, _ in swaps] + pad + [b for _, b in swaps] + pad
-    src = [b for _, b in swaps] + pad + [a for a, _ in swaps] + pad
-    changed = [b for _, b in swaps]
-    unchanged = min(set(range(first, per_group)) - set(changed))
-    return dst, src, changed + [unchanged] * (MAX_SWAPS - len(changed))
+    perm = list(range(per_group))
+    for a, b in swaps:
+        perm[a], perm[b] = perm[b], perm[a]
+    dst = [i for i in range(per_group) if perm[i] != i] or [0]
+    sent = [i for i in dst if i >= first] or [first]
+    pad = MOVED_ROWS - len(dst)
+    return (
+        dst + dst[:1] * pad,
+        [perm[i] for i in dst] + [perm[dst[0]]] * pad,
+        sent + sent[:1] * (SENT_ROWS - len(sent)),
+    )
 
 
 def move_indices(
     swaps: Sequence[tuple[int, int, int]], layout: GroupLayout
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """This rank's int32 ``(swap_dst, swap_src, send_rows, recv_rows)`` of
-    ``move_rows`` for one layer's ``plan_swaps``: its group swaps rows
-    ``dst <- src`` and sends rows ``send``; it writes what the previous group
-    sends into the replica rows that copy those slots."""
+) -> tuple[np.ndarray, ...]:
+    """This rank's int32 ``(swap_dst, swap_src, send_rows, recv_rows,
+    partner_send, partner_recv)`` of ``move_rows`` for one layer's
+    ``plan_swaps``: its group swaps rows ``dst <- src`` and sends rows
+    ``send``; it writes what the previous group sends into the replica rows
+    that copy those slots. Its last slot goes to the partner, whose last slot
+    lands in the partner row (used only with ``layout.partner``)."""
     by_group: list[list[tuple[int, int]]] = [[] for _ in range(layout.groups)]
     for g, a, b in swaps:
         by_group[g].append((a, b))
@@ -169,21 +203,40 @@ def move_indices(
     _, _, prev_send = _group_rows(by_group[(layout.group - 1) % layout.groups], layout)
     first = layout.per_group - layout.replicas
     recv = [layout.per_group + s - first for s in prev_send]
-    return tuple(np.asarray(x, np.int32) for x in (dst, src, send, recv))
+    partner = ([layout.per_group - 1], [layout.per_group + layout.replicas])
+    return tuple(np.asarray(x, np.int32) for x in (dst, src, send, recv, *partner))
 
 
-def move_rows(params, swap_dst, swap_src, send_rows, recv_rows, *, axis, pairs):
+def move_rows(
+    params,
+    swap_dst,
+    swap_src,
+    send_rows,
+    recv_rows,
+    partner_send,
+    partner_recv,
+    *,
+    axis,
+    pairs,
+    partner_pairs=None,
+):
     """Per rank, under ``shard_map`` over ``axis``: in every expert-major
     array of ``params``, rows ``swap_dst`` take rows ``swap_src``, then rows
     ``send_rows`` go to the rank ``pairs`` names and the rows received land at
-    ``recv_rows``. The two row sets are disjoint (own and replica slots)."""
+    ``recv_rows``; with ``partner_pairs``, likewise ``partner_send`` to
+    ``partner_recv``. The row sets are disjoint (own, replica and partner
+    slots)."""
     import jax
 
     out = []
     for p in params:
         p = p.at[swap_dst].set(p[swap_src])
         received = jax.lax.ppermute(p[send_rows], axis, pairs)
-        out.append(p.at[recv_rows].set(received))
+        p = p.at[recv_rows].set(received)
+        if partner_pairs is not None:
+            received = jax.lax.ppermute(p[partner_send], axis, partner_pairs)
+            p = p.at[partner_recv].set(received)
+        out.append(p)
     return tuple(out)
 
 
@@ -202,18 +255,19 @@ EXPERT_PARAMS = (
 Mover = Callable[[list[torch.Tensor], list[torch.Tensor], torch.Tensor], None]
 
 
-def pack_index(perm, swap_dst, swap_src, send_rows, recv_rows) -> np.ndarray:
-    """A ``Mover``'s int32 ``index``: one host-to-device copy per layer."""
-    parts = (perm, swap_dst, swap_src, send_rows, recv_rows)
-    return np.concatenate([np.asarray(x, np.int32) for x in parts])
+def pack_index(perm, *rows) -> np.ndarray:
+    """A ``Mover``'s int32 ``index``: one host-to-device copy per layer, of
+    the permutation and ``move_indices``'s rows."""
+    return np.concatenate([np.asarray(x, np.int32) for x in (perm, *rows)])
 
 
 def split_index(index: torch.Tensor, experts: int) -> tuple[torch.Tensor, ...]:
     """``pack_index``'s parts: ``(perm, swap_dst, swap_src, send_rows,
-    recv_rows)`` of a layer of ``experts`` slots."""
-    k = MAX_SWAPS
+    recv_rows, partner_send, partner_recv)`` of a layer of ``experts``
+    slots."""
     # Python ints: traced under torch.compile, numpy would be a tensor.
-    ends = list(itertools.accumulate([experts, 2 * k, 2 * k, k, k]))
+    sizes = [experts, MOVED_ROWS, MOVED_ROWS, SENT_ROWS, SENT_ROWS, 1, 1]
+    ends = list(itertools.accumulate(sizes))
     assert index.shape[0] == ends[-1], (index.shape, ends)
     return tuple(index[a:b] for a, b in zip([0, *ends[:-1]], ends))
 
@@ -279,7 +333,9 @@ class ReplicaRebalancer:
         lay = self.layout
         start = time.perf_counter()
         plans = [
-            plan_swaps(self.scores[i], lay.groups, lay.per_group, lay.replicas)
+            plan_swaps(
+                self.scores[i], lay.groups, lay.per_group, lay.replicas, lay.partner
+            )
             for i in range(len(self.layers))
         ]
         # Every rank must move the same rows: one collective per layer.
@@ -306,11 +362,11 @@ class ReplicaRebalancer:
     def apply(self, gate, experts, swaps, perm: np.ndarray) -> None:
         """Move one layer's slots by ``swaps`` (global permutation ``perm``:
         new[i] = old[perm[i]]): the router rows and score bias on every rank,
-        this rank's own expert rows, and its replicas of the previous group's
-        new replicated slots. Each expert keeps its router row, bias and
-        weights, so a step computes the same experts' sum; the order of the
-        sum (combine rows, cross-rank partial sums) and top-k's tie-break by
-        slot follow the slots."""
+        this rank's own expert rows, its replicas of the previous group's
+        new replicated slots, and its copy of the partner's last slot. Each
+        expert keeps its router row, bias and weights, so a step computes the
+        same experts' sum; the order of the sum (combine rows, cross-rank
+        partial sums) and top-k's tie-break by slot follow the slots."""
         index = pack_index(perm, *move_indices(swaps, self.layout))
         device = gate.e_score_correction_bias.device
         with torch.no_grad():
@@ -359,9 +415,27 @@ def ring_pairs(
     return pairs
 
 
-def _mesh_mover(mesh, pairs: list[tuple[int, int]], experts: int) -> Mover:
+def partner_pairs(
+    order: Sequence[int], groups: int, tp_size: int
+) -> list[tuple[int, int]]:
+    """``move_rows`` partner pairs over the mesh of ``ring_pairs``: each rank
+    sends to its expert shard's rank in the group ``groups / 2`` along."""
+    index = {rank: i for i, rank in enumerate(order)}
+    pairs = []
+    for rank in range(groups * tp_size):
+        g, t = divmod(rank, tp_size)
+        pairs.append((index[rank], index[((g + groups // 2) % groups) * tp_size + t]))
+    return pairs
+
+
+def _mesh_mover(
+    mesh,
+    pairs: list[tuple[int, int]],
+    experts: int,
+    partner: list[tuple[int, int]] | None = None,
+) -> Mover:
     """``Mover`` as one compiled program per layer: the router permutation
-    and one jax op over the EP mesh (an XLA collective permute) whose expert
+    and one jax op over the EP mesh (XLA collective permutes) whose expert
     tensors are donated, so only the moved rows are written."""
     import functools
 
@@ -372,16 +446,16 @@ def _mesh_mover(mesh, pairs: list[tuple[int, int]], experts: int) -> Mover:
 
     axis = mesh.axis_names[0]
     spec = P(axis)
-    body = functools.partial(move_rows, axis=axis, pairs=pairs)
+    body = functools.partial(move_rows, axis=axis, pairs=pairs, partner_pairs=partner)
 
-    def sharded(params, swap_dst, swap_src, send_rows, recv_rows):
+    def sharded(params, *rows):
         return jax.shard_map(
             lambda *a: body(a[:4], *a[4:]),
             mesh=mesh,
-            in_specs=(spec,) * 8,
+            in_specs=(spec,) * 10,
             out_specs=(spec,) * 4,
             check_vma=False,
-        )(*params, swap_dst, swap_src, send_rows, recv_rows)
+        )(*params, *rows)
 
     # torch_tpu reads the operand types from these annotations.
     def fn(
@@ -393,10 +467,23 @@ def _mesh_mover(mesh, pairs: list[tuple[int, int]], experts: int) -> Mover:
         swap_src: jax.Array,
         send_rows: jax.Array,
         recv_rows: jax.Array,
+        partner_send: jax.Array,
+        partner_recv: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
         args = [
             jax.device_put(a, NamedSharding(mesh, spec))
-            for a in (w13, w2, s13, s2, swap_dst, swap_src, send_rows, recv_rows)
+            for a in (
+                w13,
+                w2,
+                s13,
+                s2,
+                swap_dst,
+                swap_src,
+                send_rows,
+                recv_rows,
+                partner_send,
+                partner_recv,
+            )
         ]
         return sharded(args[:4], *args[4:])
 
@@ -405,7 +492,7 @@ def _mesh_mover(mesh, pairs: list[tuple[int, int]], experts: int) -> Mover:
         fn,
         donate_argnums=(0, 1, 2, 3),
         mesh=mesh,
-        input_partition_specs=(spec,) * 8,
+        input_partition_specs=(spec,) * 10,
         output_partition_specs=(spec,) * 4,
     )
     op.register_fake(
@@ -416,9 +503,9 @@ def _mesh_mover(mesh, pairs: list[tuple[int, int]], experts: int) -> Mover:
 
 
 def compiled_mover(op, experts: int, backend: str = "tpu") -> Mover:
-    """``Mover`` of ``op(*params, swap_dst, swap_src, send_rows, recv_rows)``
-    -> new params (``move_rows`` over the EP group, params donated): one
-    compiled program with the router permutation. Compiled, the copy_ back
+    """``Mover`` of ``op(*params, *move_indices rows)`` -> new params
+    (``move_rows`` over the EP group, params donated): one compiled program
+    with the router permutation. Compiled, the copy_ back
     into the donated tensors folds into the donation (an alias); eager, each
     would copy a whole expert tensor (``partial_kv_update.pallas_index_copy_``)."""
 
@@ -436,20 +523,24 @@ def compiled_mover(op, experts: int, backend: str = "tpu") -> Mover:
 def check_ring(rebalancer: ReplicaRebalancer) -> bool:
     """Collective check of ``rebalancer``'s mover on the first layer, which
     also compiles its program before serving. (1) Sending each group's first
-    MAX_SWAPS replicated slots on to the next group, without swaps or a
-    router change, writes into the replica rows what they already hold: they
-    copy those slots. (2) A refresh swapping every group's slot 0 with its
-    first replicated slot moves those rows and the router rows, and the same
-    refresh again restores every row it touched, bit for bit."""
+    SENT_ROWS replicated slots on to the next group (and its last slot to its
+    partner), without swaps or a router change, writes into the replica rows
+    (and the partner row) what they already hold: they copy those slots.
+    (2) A refresh swapping every group's slot 0 with its first replicated
+    slot moves those rows and the router rows, and the same refresh again
+    restores every row it touched, bit for bit."""
     lay = rebalancer.layout
     _, gate, experts = rebalancer.layers[0]
     params = [getattr(experts, name).data for name in EXPERT_PARAMS]
     router = router_tensors(gate, experts)
     first = lay.per_group - lay.replicas
     # The first replicated slots (repeated when there are fewer than
-    # MAX_SWAPS) and the replica rows that copy them.
-    sent = [first + i % lay.replicas for i in range(MAX_SWAPS)]
-    replica_rows = slice(lay.per_group, lay.per_group + min(MAX_SWAPS, lay.replicas))
+    # SENT_ROWS), the replica rows that copy them, and the partner row.
+    sent = [first + i % lay.replicas for i in range(SENT_ROWS)]
+    replica_rows = (
+        list(range(lay.per_group, lay.per_group + min(SENT_ROWS, lay.replicas)))
+        + [lay.per_group + lay.replicas] * lay.partner
+    )
     rows = (0, first)
 
     def snapshot():
@@ -468,10 +559,12 @@ def check_ring(rebalancer: ReplicaRebalancer) -> bool:
     replicas, own, router_before = snapshot()
     index = pack_index(
         np.arange(lay.groups * lay.per_group),
-        [0] * (2 * MAX_SWAPS),
-        [0] * (2 * MAX_SWAPS),
+        [0] * MOVED_ROWS,
+        [0] * MOVED_ROWS,
         sent,
         [lay.per_group + s - first for s in sent],
+        [lay.per_group - 1],
+        [lay.per_group + lay.replicas],
     )
     with torch.no_grad():
         rebalancer.mover(params, router, torch.as_tensor(index).to(params[0].device))
@@ -602,7 +695,7 @@ class RebalanceHooks(ModelHooks):
 
         _, _, experts = self.layers[0]
         moe = experts.moe_config
-        groups, replicas = experts.quant_method.ring_replicas
+        groups, replicas, partner = experts.quant_method.ring_replicas
         tp_size = moe.moe_parallel_config.tp_size
         rank = moe.ep_rank * tp_size + moe.moe_parallel_config.tp_rank
         if rank != get_ep_group().rank_in_group:
@@ -614,14 +707,19 @@ class RebalanceHooks(ModelHooks):
         mesh = build_ep_mesh(axis_name=EP_AXIS_NAME)
         order = ep_rank_order()
         assert mesh is not None and order is not None
-        layout = GroupLayout(groups, moe.num_local_experts, replicas, moe.ep_rank)
+        layout = GroupLayout(
+            groups, moe.num_local_experts, replicas, moe.ep_rank, partner
+        )
         cpu_group = get_tp_group().cpu_group
         agree = _agree_over(cpu_group)
         self.rebalancer = ReplicaRebalancer(
             self.layers,
             layout,
             _mesh_mover(
-                mesh, ring_pairs(order, groups, tp_size), experts.global_num_experts
+                mesh,
+                ring_pairs(order, groups, tp_size),
+                experts.global_num_experts,
+                partner_pairs(order, groups, tp_size) if partner else None,
             ),
             agree,
             _total_over(cpu_group),
@@ -645,11 +743,12 @@ class RebalanceHooks(ModelHooks):
         self.serving = True
         logger.info(
             "Ring replicas rebalanced from routing counts: %d MoE layers, group %d "
-            "of %d, %d replicated slots",
+            "of %d, %d replicated slots, %d partner replica",
             len(self.layers),
             layout.group,
             groups,
             replicas,
+            partner,
         )
 
     def try_forward(self, runner, inputs):

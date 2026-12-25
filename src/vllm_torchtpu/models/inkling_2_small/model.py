@@ -42,6 +42,11 @@ class Inkling2ForConditionalGeneration(Inkling2LoopForConditionalGeneration):
     # MoE all-reduce waits less for the busiest group. Costs half again the
     # expert weights in HBM (the KV pool shrinks by as much).
     moe_replicated_fraction = 0.5
+    # The group half the ring away also holds each group's last expert, where
+    # the rebalancer keeps the group's hottest: prefill steps level each such
+    # pair with it before the ring flow, so a group's hottest expert can shed
+    # work along two edges (0.76 GB a rank of the KV pool).
+    moe_partner_replica = True
     # Mixed steps of the served 8192-token bucket keep the residual stream
     # sharded by token: the attention-residual mixes and output convs run on
     # T / TP rows, attention trades rows for heads by all-to-alls (with full

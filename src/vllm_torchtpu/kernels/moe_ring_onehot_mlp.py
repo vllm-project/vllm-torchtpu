@@ -399,6 +399,7 @@ def ring_replica_onehot_mlp_from_scores(
     activation: str,
     num_groups: int,
     replicas: int,
+    partner: int,
     valid_tokens: jax.Array | None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """``ring_replica_onehot_routing_from_scores`` and the grouped matmuls of
@@ -408,10 +409,10 @@ def ring_replica_onehot_mlp_from_scores(
 
     Args:
         choice, scores, hidden_states, experts_start, topk, scale,
-            num_groups, replicas, valid_tokens: as
+            num_groups, replicas, partner, valid_tokens: as
             ``ring_replica_onehot_routing_from_scores`` (``weights_dtype`` is
             the rows' dtype, ``experts_per_group`` the local experts less
-            ``replicas``).
+            ``replicas`` and ``partner``).
         w1, w1_scale: the local experts' gate|up weights and their FP32
             scales, ``[local experts, hidden, 2 * inter]`` and ``[local
             experts, 1, 1, 2 * inter]``.
@@ -426,12 +427,13 @@ def ring_replica_onehot_mlp_from_scores(
     tokens, hidden = hidden_states.shape
     routes = tokens * topk
     local_experts = w1.shape[0]
+    per_group = local_experts - replicas - partner
     check_onehot_routing_from_scores(
         choice,
         scores,
         topk=topk,
         num_groups=num_groups,
-        experts_per_group=local_experts - replicas,
+        experts_per_group=per_group,
         replicas=replicas,
     )
     if valid_tokens is None:
@@ -440,9 +442,8 @@ def ring_replica_onehot_mlp_from_scores(
         routes, hidden_states.dtype, w1, w1_scale, w2, w2_scale, activation
     )
     tiles, sub, n_out = cfgs.tiles, cfgs.dims.size_lhs_sublane, cfgs.down_size_n
-    placement = dict(
-        groups=num_groups, per_group=local_experts - replicas, replicas=replicas
-    )
+    # A partner replica (the last local expert) runs no decode route.
+    placement = dict(groups=num_groups, per_group=per_group, replicas=replicas)
     group = lax.div(experts_start.astype(jnp.int32), placement["per_group"]).reshape(1)
     valid = jnp.broadcast_to(
         valid_tokens.astype(jnp.int32).reshape(1, 1), (1, _round_up(tokens, 128))

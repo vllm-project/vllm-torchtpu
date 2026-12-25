@@ -70,6 +70,14 @@ layout by expert id. It stays off with routed-experts capture, when the EP
 group is not the TP group, and on dummy weights (whose replica rows are no
 copies).
 
+Each group also holds a copy of the last slot of the group half the ring
+along (four groups at the served EP size; its partner), where the rebalancer
+keeps the group's hottest expert. Prefill and
+mixed steps first level each partner pair with that expert's routes, then run
+the ring flow, so a group's hottest expert can shed work along two edges;
+decode steps leave the copy idle. It costs one expert per layer of HBM
+(~0.76 GB a rank at the served TP16).
+
 The checkpoint's `config.json` declares an `fp8` stub; its real precisions are
 in `hf_quant_config.json` (`quant_method: inkling2`), which
 `TPUInkling2Config` loads and serves as `inkling2`. Do not pass

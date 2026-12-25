@@ -31,6 +31,13 @@ A prefill call (``SPLIT_MIN_TOKENS`` up), whose work is routed rows, levels
 them more finely: the replicated expert a group's flow ends inside is split
 between the two groups by its routes' tokens (``_place_split_rows``).
 
+Optionally (``partner``) each group's last expert also has a copy on its
+partner group, ``num_groups / 2`` along the ring, after the replicas in the
+partner's local weights. A prefill call first levels each partner pair with
+the routes of that expert, then runs the ring flow: a group's hottest expert
+(the rebalancer keeps it last) can then shed work along two edges. Decode
+calls leave the copy idle.
+
 It is one VMEM-resident Pallas call: as a chain of XLA ops the same integer
 arithmetic is ~15 small kernels, which cost more than their work in a decode
 layer. For the same reason ``ring_replica_onehot_routing`` goes on, in the
@@ -140,8 +147,14 @@ def _group_work(
 
 
 def _level_flow(load, group_movable, lane_group, *, groups: int) -> jax.Array:
+    """``_level_search``'s flows."""
+    return _level_search(load, group_movable, lane_group, groups=groups)[0]
+
+
+def _level_search(load, group_movable, lane_group, *, groups: int):
     """Each lane's group's flow, the work it hands to the next group, scaled
-    by ``groups`` so the mean is integral. For a level T, group g hands g + 1
+    by ``groups`` so the mean is integral, and the level it brings the groups
+    to (likewise scaled). For a level T, group g hands g + 1
     what it holds above T, received work included:
     flow_g = max(0, load_g + flow_{g-1} - T), around the ring twice so a
     wrap-around settles. T is feasible when no group must hand on more than
@@ -162,10 +175,11 @@ def _level_flow(load, group_movable, lane_group, *, groups: int) -> jax.Array:
         jnp.logical_and, [f <= m * groups for f, m in zip(flows, group_movable)]
     )
     lowest = jnp.min(jnp.where(feasible, level_lane, _LEVELS - 1))
-    return _select(
+    flow = _select(
         lane_group,
         [jnp.sum(jnp.where(level_lane == lowest, f, 0)) for f in flows],
     )
+    return flow, jnp.sum(jnp.where(level_lane == lowest, levels, 0))
 
 
 def _count_routes(ids_ref, lane) -> jax.Array:
@@ -242,6 +256,7 @@ def _kernel(
     per_group: int,
     replicas: int,
     rows_per_expert_load: int,
+    partner: int,
 ):
     rows = ids_ref.shape[0]
     lane = lax.broadcasted_iota(jnp.int32, (1, groups * per_group), 1)
@@ -258,6 +273,7 @@ def _kernel(
             groups=groups,
             per_group=per_group,
             replicas=replicas,
+            partner=partner,
         )
         return
     place = _whole_expert_placer(
@@ -285,6 +301,55 @@ def _kernel(
         )
 
 
+def _level_partners(
+    counts,
+    lane_group,
+    offset_lane,
+    movable,
+    load,
+    group_movable,
+    *,
+    groups: int,
+    per_group: int,
+    load_cost: int,
+):
+    """The partner step of the prefill placement: in each pair of groups
+    ``g, g + groups / 2``, the busier hands the other the routes of its last
+    expert (which both hold) for as many of its first tokens as bring the two
+    loads closest, the other paying that expert's weight load (``load_cost``
+    rows). Returns the loads, the lanes' ring-movable work (the last lanes'
+    less what moved) and group totals, and the rows each group handed its
+    partner."""
+    last = offset_lane == per_group - 1
+    last_rows = [
+        jnp.sum(jnp.where((lane_group == g) & last, counts, 0)) for g in range(groups)
+    ]
+    load, handed = list(load), [None] * groups
+    half = groups // 2
+    for g in range(half):
+        h = g + half
+        g_busier = load[g] >= load[h]
+        rows = jnp.where(g_busier, last_rows[g], last_rows[h])
+        gap = jnp.abs(load[g] - load[h])
+        moved = jnp.clip((gap - load_cost) // 2, 0, rows)
+        # All its rows gone, the busier group loads that expert no more.
+        shed = moved + jnp.where((moved > 0) & (moved == rows), load_cost, 0)
+        taken = moved + jnp.where(moved > 0, load_cost, 0)
+        handed[g] = jnp.where(g_busier, moved, 0)
+        handed[h] = jnp.where(g_busier, 0, moved)
+        load[g], load[h] = (
+            load[g] + jnp.where(g_busier, -shed, taken),
+            load[h] + jnp.where(g_busier, taken, -shed),
+        )
+    left = counts - jnp.where(last, _select(lane_group, handed), 0)
+    left_work = left + jnp.where(left > 0, load_cost, 0)
+    movable = jnp.where(last, left_work, movable)
+    group_movable = [
+        jnp.sum(jnp.where(lane_group == g, movable, 0)) for g in range(groups)
+    ]
+    return load, movable, group_movable, left, handed
+
+
 def _place_split_rows(
     ids_ref,
     out_ref,
@@ -295,13 +360,16 @@ def _place_split_rows(
     groups: int,
     per_group: int,
     replicas: int,
+    partner: int,
 ):
     """The prefill placement: flows from the level search, split experts.
 
     Group g moves its replicated experts in id order
     while they fit in its flow, and of the next one the routes of its first
     tokens: as many as the rest of the flow holds after that expert's weight
-    load, which the next group pays too.
+    load, which the next group pays too. With ``partner``, the partner step
+    (``_level_partners``) runs first and the ring moves only the last
+    expert's routes it left (those of the later tokens).
     """
     rows, topk = ids_ref.shape
     first_replica = per_group - replicas
@@ -314,27 +382,59 @@ def _place_split_rows(
         per_group=per_group,
         replicas=replicas,
     )
-    flow = _level_flow(load, group_movable, lane_group, groups=groups)
+    offset_lane = lane - lane_group * per_group
+    flow, level = _level_search(load, group_movable, lane_group, groups=groups)
+    ring_counts, handed = counts, [0] * groups
+    if partner:
+        p_load, p_movable, p_group_movable, p_counts, p_handed = _level_partners(
+            counts,
+            lane_group,
+            offset_lane,
+            movable,
+            load,
+            group_movable,
+            groups=groups,
+            per_group=per_group,
+            load_cost=rows_per_expert_load,
+        )
+        p_flow, p_level = _level_search(
+            p_load, p_group_movable, lane_group, groups=groups
+        )
+        # Levelling the pairs first can crowd a group the ring flow needed
+        # as a sink: it runs only when it brings the busiest group lower.
+        paired = p_level < level
+        flow = jnp.where(paired, p_flow, flow)
+        movable = jnp.where(paired, p_movable, movable)
+        ring_counts = jnp.where(paired, p_counts, counts)
+        handed = [jnp.where(paired, h, 0) for h in p_handed]
     # Whole moves: a prefix of the group's replicated lanes (the running work
     # only grows), untouched ones included. The split lane follows it.
     whole = replica_lane & ((passed + movable) * groups <= flow)
     moves = [jnp.sum(jnp.where((lane_group == g) & whole, 1, 0)) for g in range(groups)]
-    offset_lane = lane - lane_group * per_group
     split_lane = replica_lane & (
         offset_lane == first_replica + _select(lane_group, moves)
     )
     left = (flow - passed * groups) // groups - rows_per_expert_load
-    split_rows = jnp.where(split_lane, jnp.clip(left, 0, counts), 0)
+    split_rows = jnp.where(split_lane, jnp.clip(left, 0, ring_counts), 0)
     splits = [jnp.sum(jnp.where(lane_group == g, split_rows, 0)) for g in range(groups)]
     split_ids = [g * per_group + first_replica + moves[g] for g in range(groups)]
+    # The ring's split of a last expert takes the tokens after the partner's.
+    split_ends = [
+        splits[g] + jnp.where(moves[g] == replicas - 1, handed[g], 0)
+        for g in range(groups)
+    ]
+    partner_ids = [g * per_group + per_group - 1 for g in range(groups)]
     # The routes of a group's split expert that move are those of its first
     # tokens: of every token whose earlier tokens hold fewer than the split's
     # rows of that expert (a prefix of the tokens, `cut` long). On lanes, one
-    # per group.
+    # per group, then (partner) one per group for its last expert.
+    cut_lanes = 2 * groups if partner else groups
     group_lane = lax.broadcasted_iota(jnp.int32, (1, 128), 1)
-    split_lane_ids = _select(group_lane, split_ids)
-    split_lane_ids = jnp.where(group_lane < groups, split_lane_ids, -1)
-    split_lane_rows = jnp.where(group_lane < groups, _select(group_lane, splits), 0)
+    split_lane_ids = _select(group_lane, split_ids + partner_ids)
+    split_lane_ids = jnp.where(group_lane < cut_lanes, split_lane_ids, -1)
+    split_lane_rows = jnp.where(
+        group_lane < cut_lanes, _select(group_lane, split_ends + handed), 0
+    )
     earlier = (
         lax.broadcasted_iota(jnp.int32, (_CHUNK_ROWS, _CHUNK_ROWS), 0)
         > lax.broadcasted_iota(jnp.int32, (_CHUNK_ROWS, _CHUNK_ROWS), 1)
@@ -364,6 +464,9 @@ def _place_split_rows(
 
     carry = lax.fori_loop(0, rows // _CHUNK_ROWS, cut_body, carry)
     cuts = [jnp.sum(jnp.where(group_lane == g, carry[1], 0)) for g in range(groups)]
+    partner_cuts = [
+        jnp.sum(jnp.where(group_lane == groups + g, carry[1], 0)) for g in range(groups)
+    ]
 
     def place(ids: jax.Array, start) -> jax.Array:
         home = _group_of(ids, groups, per_group)
@@ -374,6 +477,15 @@ def _place_split_rows(
         is_moved |= (ids == _select(home, split_ids)) & (token < _select(home, cuts))
         placed = jnp.where(is_moved, jnp.where(home == groups - 1, 0, home + 1), home)
         local = jnp.where(is_moved, per_group + replica, offset)
+        if partner:
+            to_partner = (offset == per_group - 1) & (
+                token < _select(home, partner_cuts)
+            )
+            half = groups // 2
+            placed = jnp.where(
+                to_partner, jnp.where(home >= half, home - half, home + half), placed
+            )
+            local = jnp.where(to_partner, per_group + replicas, local)
         return jnp.where(placed == group, local, -1)
 
     @pl.loop(0, rows // _CHUNK_ROWS)
@@ -391,6 +503,7 @@ def ring_replica_local_ids(
     num_groups: int,
     experts_per_group: int,
     replicas: int,
+    partner: int = 0,
     rows_per_expert_load: int = ROWS_PER_EXPERT_LOAD,
     interpret: bool = False,
 ) -> jax.Array:
@@ -405,17 +518,24 @@ def ring_replica_local_ids(
         num_groups: expert groups on the ring.
         experts_per_group: experts each group owns.
         replicas: trailing experts of each group also held by the next group.
+        partner: 1 if each group's last expert also has a copy on group
+            ``(g + num_groups / 2) % num_groups``, after the replicas there
+            (used by prefill calls only), else 0.
         rows_per_expert_load: work of loading an expert, in routed rows, for
             calls below ``SPLIT_MIN_TOKENS`` (prefill calls price a load at
             ``PREFILL_ROWS_PER_EXPERT_LOAD``).
         interpret: run the kernel on the host, for tests without a TPU.
 
     Returns:
-        int32 ``[tokens, topk]``: an index into ``[own; replicated]`` local
-        experts where this rank's group runs the route, else -1.
+        int32 ``[tokens, topk]``: an index into ``[own; replicated; partner]``
+        local experts where this rank's group runs the route, else -1.
     """
     if not 0 < replicas <= experts_per_group:
         raise ValueError(f"replicas={replicas} outside (0, {experts_per_group}]")
+    if partner not in (0, 1) or (partner and num_groups % 2):
+        raise ValueError(
+            f"partner={partner}: 0, or 1 on an even number of groups ({num_groups})"
+        )
     if topk_ids.shape[0] > MAX_TOKENS:
         raise ValueError(
             f"Ring-replica placement holds {topk_ids.shape[0]} tokens' routes in "
@@ -427,6 +547,7 @@ def ring_replica_local_ids(
         per_group=experts_per_group,
         replicas=replicas,
         rows_per_expert_load=rows_per_expert_load,
+        partner=partner,
     )
     group = lax.div(experts_start.astype(jnp.int32), experts_per_group).reshape(1)
     return pl.pallas_call(
@@ -754,6 +875,7 @@ def _onehot_routing_kernel(
     per_group: int,
     replicas: int,
     rows_per_expert_load: int,
+    slots: int,
     masks_padding: bool,
     select: tuple[int, float] | None,
 ):
@@ -798,10 +920,8 @@ def _onehot_routing_kernel(
     sort = onehot_sort(r, rows_per_expert_load=rows_per_expert_load, **placement)
     topk, rows = r.ids.shape
     routes = rows * topk
-    local_experts = per_group + replicas
     weights, position, local = r.weights, sort.position, sort.local
     valid_routes = sort.valid_routes
-    expert = _iota((_round_up(local_experts, 8), rows), 0)
     computed_ref[...] = (_iota((1, routes), 1) < valid_routes).astype(i32)
     combine_ref[...] = jnp.zeros_like(combine_ref)
 
@@ -842,12 +962,13 @@ def _onehot_routing_kernel(
 
     # The group sizes on lanes, off the chain to the blocks: computed and
     # copied while the last blocks' copies run.
+    # Of all ``slots`` local experts: those past the placement's (a partner
+    # replica) get no route.
+    slot = _iota((_round_up(slots, 8), rows), 0)
     routed = functools.reduce(
-        jnp.add, [(local[k : k + 1] == expert).astype(i32) for k in range(topk)]
+        jnp.add, [(local[k : k + 1] == slot).astype(i32) for k in range(topk)]
     ).astype(bf16)
-    sizes_vmem[...] = _dot_nt(jnp.ones((8, rows), bf16), routed)[
-        :1, :local_experts
-    ].astype(i32)
+    sizes_vmem[...] = _dot_nt(jnp.ones((8, rows), bf16), routed)[:1, :slots].astype(i32)
     sizes_copy = pltpu.make_async_copy(sizes_vmem, sizes_ref, sems.at[0])
     sizes_copy.start()
     sizes_copy.wait()
@@ -869,6 +990,7 @@ def ring_replica_onehot_routing(
     num_groups: int,
     experts_per_group: int,
     replicas: int,
+    partner: int = 0,
     rows_per_expert_load: int = ROWS_PER_EXPERT_LOAD,
     valid_tokens: jax.Array | None = None,
     interpret: bool = False,
@@ -889,6 +1011,8 @@ def ring_replica_onehot_routing(
             (where the decode layer's producer leaves them).
         experts_start, num_groups, experts_per_group, replicas,
             rows_per_expert_load, interpret: as ``ring_replica_local_ids``.
+        partner: as ``ring_replica_local_ids``: ``group_sizes`` then counts the
+            partner replica too (no route goes there).
         valid_tokens: optional int32 ``[1]``, the count of valid leading
             tokens (the rest pad the bucket): the padding tokens' routes are
             left out of the placement and computed by no group, so their
@@ -915,6 +1039,7 @@ def ring_replica_onehot_routing(
         num_groups=num_groups,
         experts_per_group=experts_per_group,
         replicas=replicas,
+        partner=partner,
         rows_per_expert_load=rows_per_expert_load,
         valid_tokens=valid_tokens,
         interpret=interpret,
@@ -933,6 +1058,7 @@ def ring_replica_onehot_routing_from_scores(
     num_groups: int,
     experts_per_group: int,
     replicas: int,
+    partner: int = 0,
     rows_per_expert_load: int = ROWS_PER_EXPERT_LOAD,
     valid_tokens: jax.Array | None = None,
     interpret: bool = False,
@@ -952,7 +1078,7 @@ def ring_replica_onehot_routing_from_scores(
         scale: the router's scale of the renormalized weights.
         weights_dtype: the routing weights' dtype, that of ``combine``.
         hidden_states, experts_start, num_groups, experts_per_group, replicas,
-            rows_per_expert_load, valid_tokens, interpret: as
+            partner, rows_per_expert_load, valid_tokens, interpret: as
             ``ring_replica_onehot_routing``.
 
     Returns:
@@ -977,6 +1103,7 @@ def ring_replica_onehot_routing_from_scores(
         num_groups=num_groups,
         experts_per_group=experts_per_group,
         replicas=replicas,
+        partner=partner,
         rows_per_expert_load=rows_per_expert_load,
         valid_tokens=valid_tokens,
         interpret=interpret,
@@ -1041,6 +1168,7 @@ def _onehot_routing(
     num_groups: int,
     experts_per_group: int,
     replicas: int,
+    partner: int,
     rows_per_expert_load: int,
     valid_tokens: jax.Array | None,
     interpret: bool,
@@ -1049,13 +1177,14 @@ def _onehot_routing(
     _check_onehot_routing(tokens, topk, experts_per_group, replicas)
     routes = tokens * topk
     hidden = hidden_states.shape[1]
-    local_experts = experts_per_group + replicas
+    local_experts = experts_per_group + replicas + partner
     kernel = functools.partial(
         _onehot_routing_kernel,
         groups=num_groups,
         per_group=experts_per_group,
         replicas=replicas,
         rows_per_expert_load=rows_per_expert_load,
+        slots=local_experts,
         masks_padding=valid_tokens is not None,
         select=select,
     )

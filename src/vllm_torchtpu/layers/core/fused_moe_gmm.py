@@ -1015,7 +1015,7 @@ def _fused_moe_from_scores(
     topk: int,
     scale: float,
     activation: str,
-    ring_replicas: tuple[int, int],
+    ring_replicas: tuple[int, int, int],
     rhs_quant_dtype: jnp.dtype | None,
     quantize_activations: bool,
     combined: bool,
@@ -1038,7 +1038,7 @@ def _fused_moe_from_scores(
     padded_hidden_size = w1.shape[1] * get_packing_factor(w1.dtype, rhs_quant_dtype)
     # As fused_moe_func's one-hot path: a non-finite row stays with its token.
     hidden_states = jnp.where(jnp.isfinite(hidden_states), hidden_states, 0)
-    num_groups, replicas = ring_replicas
+    num_groups, replicas, partner = ring_replicas
     rows = jnp.pad(hidden_states, ((0, 0), (0, padded_hidden_size - hidden_size)))
     tokens = hidden_states.shape[0]
     if _fuses_down_gmm(
@@ -1069,6 +1069,7 @@ def _fused_moe_from_scores(
             activation=activation,
             num_groups=num_groups,
             replicas=replicas,
+            partner=partner,
             valid_tokens=row_info,
         )
         return _onehot_output(
@@ -1088,8 +1089,9 @@ def _fused_moe_from_scores(
         scale=scale,
         weights_dtype=hidden_states.dtype,
         num_groups=num_groups,
-        experts_per_group=w1.shape[0] - replicas,
+        experts_per_group=w1.shape[0] - replicas - partner,
         replicas=replicas,
+        partner=partner,
         valid_tokens=row_info,
     )
     return _ring_onehot_moe(
@@ -1136,7 +1138,7 @@ def fused_moe_from_scores_func(
     topk: int,
     scale: float,
     activation: str,
-    ring_replicas: tuple[int, int],
+    ring_replicas: tuple[int, int, int],
     rhs_quant_dtype: jnp.dtype | None = None,
     quantize_activations: bool = True,
 ) -> jax.Array:
@@ -1190,7 +1192,7 @@ def fused_moe_from_scores_uncombined_func(
     topk: int,
     scale: float,
     activation: str,
-    ring_replicas: tuple[int, int],
+    ring_replicas: tuple[int, int, int],
     rhs_quant_dtype: jnp.dtype | None = None,
     quantize_activations: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -1257,7 +1259,7 @@ def fused_moe_func(
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
-    ring_replicas: tuple[int, int] | None = None,
+    ring_replicas: tuple[int, int, int] | None = None,
     rows_packed: bool = False,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
@@ -1288,9 +1290,10 @@ def fused_moe_func(
     [num_tokens, topk, hidden] (see ``moe_gmm_rows``) instead of their
     weighted sum.
 
-    ``ring_replicas = (num_groups, replicas)`` (EP only) says the experts sit
-    on ``num_groups`` groups whose local weights end with a copy of the
-    previous group's last ``replicas`` experts; each call then places the
+    ``ring_replicas = (num_groups, replicas, partner)`` (EP only) says the
+    experts sit on ``num_groups`` groups whose local weights end with a copy
+    of the previous group's last ``replicas`` experts (and with ``partner``
+    1, of the partner group's last expert); each call then places the
     routes with ``kernels/moe_ring_placement.ring_replica_local_ids`` instead of the
     linear ``experts_start`` remap; on the one-hot decode path,
     ``ring_replica_onehot_routing`` also builds the sorted routing operands.
@@ -1375,15 +1378,16 @@ def fused_moe_func(
         # The decode one-hot path with its routing operands and sorted rows
         # from one kernel; the same GMMs and combine as the local-id path
         # below. Padded rows (from ``row_info``) are routed to no group.
-        num_groups, replicas = ring_replicas
+        num_groups, replicas, partner = ring_replicas
         routing = ring_replica_onehot_routing(
             topk_ids,
             topk_weights,
             jnp.pad(hidden_states, ((0, 0), (0, padded_hidden_size - hidden_size))),
             experts_start,
             num_groups=num_groups,
-            experts_per_group=w1.shape[0] - replicas,
+            experts_per_group=w1.shape[0] - replicas - partner,
             replicas=replicas,
+            partner=partner,
             valid_tokens=row_info if skip_padded_tokens else None,
         )
         return _ring_onehot_moe(
@@ -1406,13 +1410,14 @@ def fused_moe_func(
         else:
             # Every rank must see the same topk_ids (replicated routing), or a
             # route could run on no rank or on two.
-            num_groups, replicas = ring_replicas
+            num_groups, replicas, partner = ring_replicas
             local_ids = ring_replica_local_ids(
                 topk_ids,
                 experts_start,
                 num_groups=num_groups,
-                experts_per_group=w1.shape[0] - replicas,
+                experts_per_group=w1.shape[0] - replicas - partner,
                 replicas=replicas,
+                partner=partner,
             )
         valid = (local_ids >= 0) & (local_ids < w1.shape[0])
         topk_weights = jnp.where(valid, topk_weights, jnp.zeros_like(topk_weights))

@@ -833,11 +833,12 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
 
     _use_adaptive_fused_moe: bool = False
     _adaptive_fused_moe_op: torch.library.CustomOpDef | None = None
-    # (num_groups, replicas) when the layer's experts are ring-replicated (see
-    # kernels/moe_ring_placement.py); set by a subclass that loads them so.
+    # (num_groups, replicas, partner) when the layer's experts are
+    # ring-replicated (see kernels/moe_ring_placement.py); set by a subclass
+    # that loads them so.
     # Only the fused_moe_gmm path places routes over replicas: such a subclass
     # must arm none of the other apply_monolithic paths, which remap linearly.
-    ring_replicas: tuple[int, int] | None = None
+    ring_replicas: tuple[int, int, int] | None = None
     # False: the GMMs keep bf16 activations (W8A16), for a subclass that loads
     # its weights with one scale per output channel. Only the fused_moe_gmm
     # path serves it.

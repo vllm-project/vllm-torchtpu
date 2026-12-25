@@ -264,7 +264,7 @@ def _build_fused_moe_custom_op(
     quantize_activations: bool = True,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
-    ring_replicas: tuple[int, int] | None = None,
+    ring_replicas: tuple[int, int, int] | None = None,
     rows_packed: bool = False,
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
@@ -325,7 +325,7 @@ def _get_fused_moe_custom_op(
     has_row_info: bool,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
-    ring_replicas: tuple[int, int] | None = None,
+    ring_replicas: tuple[int, int, int] | None = None,
     rows_packed: bool = False,
 ) -> Callable:
     # A custom op is always called with the same operands, so the variant that
@@ -372,7 +372,7 @@ def prebuild_fused_moe_kernel(
     topk_weights_float32: bool = False,
     has_row_info: bool = False,
     return_rows: bool = False,
-    ring_replicas: tuple[int, int] | None = None,
+    ring_replicas: tuple[int, int, int] | None = None,
     rows_packed: bool = False,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing.
@@ -403,7 +403,7 @@ def get_fused_moe_from_scores_op(
     topk: int,
     scale: float,
     activation: str,
-    ring_replicas: tuple[int, int],
+    ring_replicas: tuple[int, int, int],
     combined: bool = True,
     quantize_activations: bool = True,
 ) -> Callable:
@@ -456,7 +456,7 @@ def fused_moe_gmm_from_scores(
     topk: int,
     scale: float,
     activation: str,
-    ring_replicas: tuple[int, int],
+    ring_replicas: tuple[int, int, int],
     combined: bool = True,
     quantize_activations: bool = True,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -514,7 +514,7 @@ def fused_moe_gmm(
     topk_weights_float32: bool = False,
     row_info: torch.Tensor | None = None,
     return_rows: bool = False,
-    ring_replicas: tuple[int, int] | None = None,
+    ring_replicas: tuple[int, int, int] | None = None,
     rows_packed: bool = False,
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.

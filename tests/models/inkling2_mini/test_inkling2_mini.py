@@ -784,7 +784,7 @@ def test_moe_leaves_padded_rows_out_of_ring_replicated_experts():
 
     class Method(model_mod.VllmFp8MoEMethodTPU):
         def __init__(self):
-            self.ring_replicas = (8, 24)
+            self.ring_replicas = (8, 24, 0)
 
         def takes_routes(self):
             return True
@@ -985,10 +985,14 @@ def test_loaders_keep_this_ranks_experts_as_gate_then_up(fmt, ep_rank, ep_size, 
     torch.testing.assert_close(w2, expected_w2, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("partner", [False, True])
 @pytest.mark.parametrize("ep_rank", [0, 2])
-def test_ring_replicated_loaders_append_the_previous_groups_last_experts(ep_rank):
+def test_ring_replicated_loaders_append_the_previous_groups_last_experts(
+    ep_rank, partner
+):
     """Under ``ring_replicated_experts(0.5)`` an EP group holds its experts and
-    then the previous group's last half (group 0 wraps to the last group)."""
+    then the previous group's last half (group 0 wraps to the last group),
+    then with ``partner`` the last expert of the group half the ring away."""
     experts, hidden, inter, ep_size = 16, 128, 256, 4
     config = {
         **ref.TINY_TEXT_CONFIG,
@@ -1004,15 +1008,17 @@ def test_ring_replicated_loaders_append_the_previous_groups_last_experts(ep_rank
     layer = _expert_layer(
         experts=experts, inter=inter, hidden=hidden, ep_rank=ep_rank, ep_size=ep_size
     )
-    with quant_mod.ring_replicated_experts(0.5):
+    with quant_mod.ring_replicated_experts(0.5, partner):
         method = _create(quant_mod.Inkling2Mxfp8MoEMethod, layer, hidden)
-    assert method.ring_replicas == (ep_size, 2)
+    assert method.ring_replicas == (ep_size, 2, int(partner))
     _load(layer, tensors, prefix)
 
     per_group = experts // ep_size
     previous = (ep_rank - 1) % ep_size
     own = list(range(ep_rank * per_group, (ep_rank + 1) * per_group))
     replicated = list(range((previous + 1) * per_group - 2, (previous + 1) * per_group))
+    mate = (ep_rank + ep_size // 2) % ep_size
+    replicated += [(mate + 1) * per_group - 1] * partner
     full = ref.dequantized_experts(tensors)
     gate, up = _gate_up(full[f"{prefix}w13_weight"].double()[own + replicated])
     w13 = ref.decode_mxfp8(layer.w13_weight, layer.w13_weight_scale)

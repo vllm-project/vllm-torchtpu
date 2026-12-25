@@ -55,6 +55,20 @@ def test_plan_swaps_caps_swaps_per_group(monkeypatch):
     assert rb.plan_swaps(scores, G, PG, R) == [(0, 0, 5)]
 
 
+def test_plan_swaps_puts_the_hottest_replicated_expert_last_for_a_partner():
+    scores = np.zeros(G * PG, np.int64)
+    # Slot 0 enters the replicated slots in place of slot 3 (the coldest),
+    # and as the hottest then takes the last slot, 5.
+    scores[:PG] = [9000, 0, 0, 20, 4000, 3000]
+    swaps = rb.plan_swaps(scores, G, PG, R, partner=1)
+    assert swaps == [(0, 0, 3), (0, 3, 5)]
+    new = scores[rb.swap_permutation(swaps, G, PG)]
+    assert new[PG - 1] == 9000 and sorted(new[R:PG]) == [3000, 4000, 9000]
+    # A close second keeps the last slot.
+    scores[:PG] = [0, 0, 0, 3000, 4000, 3600]
+    assert rb.plan_swaps(scores, G, PG, R, partner=1) == []
+
+
 def test_plan_swaps_leaves_a_replicated_slot():
     scores = np.zeros(G * PG, np.int64)
     scores[:PG] = [9000, 8000, 7000, 0, 0, 0]
@@ -67,8 +81,13 @@ def _expected(ids: np.ndarray, layout: rb.GroupLayout) -> np.ndarray:
     """Expert ids of a rank's rows for global slot order ``ids``."""
     g, pg, r = layout.group, layout.per_group, layout.replicas
     prev = (g - 1) % layout.groups
+    partner = (g + layout.groups // 2) % layout.groups
     return np.concatenate(
-        [ids[g * pg : (g + 1) * pg], ids[(prev + 1) * pg - r : (prev + 1) * pg]]
+        [
+            ids[g * pg : (g + 1) * pg],
+            ids[(prev + 1) * pg - r : (prev + 1) * pg],
+            ids[(partner + 1) * pg - 1 : (partner + 1) * pg][: layout.partner],
+        ]
     )
 
 
@@ -76,27 +95,32 @@ def _move_numpy(rows: list[np.ndarray], indices, layout_of) -> list[np.ndarray]:
     """``move_rows`` over ranks 0..n-1 (rank = group * 2 + expert-TP rank)."""
     swapped = []
     for rank, p in enumerate(rows):
-        dst, src, _, _ = indices[rank]
+        dst, src = indices[rank][:2]
         p = p.copy()
         p[dst] = p[src]
         swapped.append(p)
     out = []
     for rank, p in enumerate(swapped):
         g, t = divmod(rank, 2)
-        prev = ((g - 1) % layout_of(rank).groups) * 2 + t
-        _, _, _, recv = indices[rank]
+        lay = layout_of(rank)
+        prev = ((g - 1) % lay.groups) * 2 + t
+        recv, partner_recv = indices[rank][3], indices[rank][5]
         p = p.copy()
         p[recv] = swapped[prev][indices[prev][2]]
+        if lay.partner:
+            partner = ((g + lay.groups // 2) % lay.groups) * 2 + t
+            p[partner_recv] = swapped[partner][indices[partner][4]]
         out.append(p)
     return out
 
 
-def test_move_indices_give_the_new_layout():
+@pytest.mark.parametrize("partner", [0, 1])
+def test_move_indices_give_the_new_layout(partner):
     rng = np.random.default_rng(1)
     scores = rng.integers(0, 20000, G * PG)
-    swaps = rb.plan_swaps(scores, G, PG, R)
+    swaps = rb.plan_swaps(scores, G, PG, R, partner)
     assert swaps
-    layouts = [rb.GroupLayout(G, PG, R, rank // 2) for rank in range(2 * G)]
+    layouts = [rb.GroupLayout(G, PG, R, rank // 2, partner) for rank in range(2 * G)]
     ids = np.arange(G * PG)
     rows = [_expected(ids, lay) for lay in layouts]
     indices = [rb.move_indices(swaps, lay) for lay in layouts]
@@ -111,9 +135,17 @@ def test_ring_pairs_follow_the_mesh_order():
     pairs = rb.ring_pairs(order, groups=4, tp_size=2)
     by_rank = {order[s]: order[d] for s, d in pairs}
     assert by_rank == {0: 2, 1: 3, 2: 4, 3: 5, 4: 6, 5: 7, 6: 0, 7: 1}
+    pairs = rb.partner_pairs(order, groups=4, tp_size=2)
+    by_rank = {order[s]: order[d] for s, d in pairs}
+    assert by_rank == {0: 4, 1: 5, 2: 6, 3: 7, 4: 0, 5: 1, 6: 2, 7: 3}
 
 
 def _check_mesh_move() -> None:
+    for partner in (0, 1):
+        _check_mesh_move_of(partner)
+
+
+def _check_mesh_move_of(partner: int) -> None:
     """``move_rows`` under shard_map on 16 CPU devices in a shuffled mesh
     order, for an fp8 and an fp32 tensor, against the numpy model."""
     import jax
@@ -124,10 +156,12 @@ def _check_mesh_move() -> None:
     groups, per_group, replicas = 8, 48, 24
     order = [0, 1, 4, 5, 6, 7, 2, 3, 8, 9, 12, 13, 14, 15, 10, 11]
     mesh = Mesh(np.asarray(jax.devices("cpu")[:16]), ("x",))
-    layouts = [rb.GroupLayout(groups, per_group, replicas, r // 2) for r in range(16)]
+    layouts = [
+        rb.GroupLayout(groups, per_group, replicas, r // 2, partner) for r in range(16)
+    ]
     rng = np.random.default_rng(2)
     scores = rng.integers(0, 50000, groups * per_group)
-    swaps = rb.plan_swaps(scores, groups, per_group, replicas)
+    swaps = rb.plan_swaps(scores, groups, per_group, replicas, partner)
     assert len({g for g, _, _ in swaps}) == groups
     ids = np.arange(groups * per_group)
     rows = [_expected(ids, lay) for lay in layouts]
@@ -140,16 +174,18 @@ def _check_mesh_move() -> None:
 
     fp8 = stack([(r[:, None] % 200).astype(jnp.float8_e4m3fn) for r in rows])
     f32 = stack([r[:, None, None].astype(np.float32) + 0.5 for r in rows])
-    idx = [stack([ind[k] for ind in indices]) for k in range(4)]
+    idx = [stack([ind[k] for ind in indices]) for k in range(6)]
 
-    def move(pairs):
+    def move(pairs, partner_pairs=None):
         def body(a, b, *rows_):
-            return rb.move_rows((a, b), *rows_, axis="x", pairs=pairs)
+            return rb.move_rows(
+                (a, b), *rows_, axis="x", pairs=pairs, partner_pairs=partner_pairs
+            )
 
         fn = jax.shard_map(
             body,
             mesh=mesh,
-            in_specs=(P("x"),) * 6,
+            in_specs=(P("x"),) * 8,
             out_specs=(P("x"),) * 2,
             check_vma=False,
         )
@@ -159,7 +195,8 @@ def _check_mesh_move() -> None:
     def put(x):
         return jax.device_put(x, NamedSharding(mesh, P("x")))
 
-    got8, got32 = move(rb.ring_pairs(order, groups, 2))
+    partner_pairs = rb.partner_pairs(order, groups, 2) if partner else None
+    got8, got32 = move(rb.ring_pairs(order, groups, 2), partner_pairs)
     for i in range(16):
         w = want[order[i]]
         np.testing.assert_array_equal(got32[i], w.astype(np.float32) + 0.5)
@@ -167,11 +204,17 @@ def _check_mesh_move() -> None:
             got8[i].view(np.uint8), (w % 200).astype(jnp.float8_e4m3fn).view(np.uint8)
         )
     # Fault: pairs that take mesh index i for EP rank i.
-    _, got32 = move(rb.ring_pairs(range(16), groups, 2))
-    assert any(
-        not np.array_equal(got32[i], want[order[i]].astype(np.float32) + 0.5)
-        for i in range(16)
-    )
+    faults = [(rb.ring_pairs(range(16), groups, 2), partner_pairs)]
+    if partner:
+        faults.append(
+            (rb.ring_pairs(order, groups, 2), rb.ring_pairs(order, groups, 2))
+        )
+    for pairs in faults:
+        _, got32 = move(*pairs)
+        assert any(
+            not np.array_equal(got32[i], want[order[i]].astype(np.float32) + 0.5)
+            for i in range(16)
+        )
 
 
 def test_mesh_move_matches_the_numpy_model():
@@ -209,10 +252,10 @@ class _Gate(torch.nn.Module):
 
 
 class _Experts(torch.nn.Module):
-    def __init__(self, g):
+    def __init__(self, g, partner=0):
         super().__init__()
         ids = torch.tensor(
-            _expected(np.arange(G * PG), rb.GroupLayout(G, PG, R, g)),
+            _expected(np.arange(G * PG), rb.GroupLayout(G, PG, R, g, partner)),
             dtype=torch.float32,
         )
         shapes = {
@@ -228,15 +271,17 @@ class _Experts(torch.nn.Module):
             self.register_parameter(name, torch.nn.Parameter(x, requires_grad=False))
 
 
-def _ring_movers():
+def _ring_movers(partner=0, partner_offset=G // 2):
     """A ``Mover`` per group (one rank each) that meets the others at a
-    barrier, as the collective does."""
+    barrier, as the collective does; with ``partner``, it also sends its
+    last slot to the group ``partner_offset`` along."""
     barrier = threading.Barrier(G)
     sent: dict[int, list[torch.Tensor]] = {}
+    sent_last: dict[int, list[torch.Tensor]] = {}
 
     def mover_for(g):
         def mover(params, router, index):
-            perm, dst, src, send, recv = (
+            perm, dst, src, send, recv, psend, precv = (
                 x.long() for x in rb.split_index(index, G * PG)
             )
             rb.permute_router(router, perm)
@@ -245,9 +290,13 @@ def _ring_movers():
             for p in bits:
                 p[dst] = p[src].clone()
             sent[g] = [p[send].clone() for p in bits]
+            sent_last[g] = [p[psend].clone() for p in bits]
             barrier.wait()
             for p, got in zip(bits, sent[(g - 1) % G]):
                 p[recv] = got
+            if partner:
+                for p, got in zip(bits, sent_last[(g - partner_offset) % G]):
+                    p[precv] = got
             barrier.wait()
 
         return mover
@@ -255,17 +304,18 @@ def _ring_movers():
     return mover_for
 
 
-def test_refresh_moves_experts_with_their_router_rows():
+@pytest.mark.parametrize("partner", [0, 1])
+def test_refresh_moves_experts_with_their_router_rows(partner):
     gates = [_Gate() for _ in range(G)]  # every rank holds the whole router
-    experts = [_Experts(g) for g in range(G)]
+    experts = [_Experts(g, partner) for g in range(G)]
     for g in range(G):  # the model passes its gate's bias to the experts
         experts[g].e_score_correction_bias = gates[g].e_score_correction_bias
-    mover_for = _ring_movers()
+    mover_for = _ring_movers(partner)
     digests = []
     rebs = [
         rb.ReplicaRebalancer(
             [(None, gates[g], experts[g])],
-            rb.GroupLayout(G, PG, R, g),
+            rb.GroupLayout(G, PG, R, g, partner),
             mover_for(g),
             digests.append,
         )
@@ -288,15 +338,19 @@ def test_refresh_moves_experts_with_their_router_rows():
     [t.join(timeout=30) for t in threads]
     assert not any(t.is_alive() for t in threads) and not errors, errors
     assert len(digests) == G and len(set(digests)) == 1  # every rank, one plan
-    made = rb.plan_swaps(scores, G, PG, R)
+    made = rb.plan_swaps(scores, G, PG, R, partner)
     assert made, "the random scores must ask for swaps"
+    if partner:
+        assert any(a >= PG - R for _, a, _ in made), "and a swap into the last slot"
     for g in range(G):
         gate, ex = gates[g], experts[g]
         assert torch.equal(gate.weight, gates[0].weight)
         row = gate.e_score_correction_bias  # expert identity by slot
         assert torch.equal(gate.weight[:, 0], row)
         assert torch.equal(gate._bf16x3_weight[1, :, 0].float(), row)
-        want = torch.as_tensor(_expected(row.numpy(), rb.GroupLayout(G, PG, R, g)))
+        want = torch.as_tensor(
+            _expected(row.numpy(), rb.GroupLayout(G, PG, R, g, partner))
+        )
         for name in rb.EXPERT_PARAMS:
             p = getattr(ex, name)
             # fp8 rounds some ids; the values must travel exactly.
@@ -328,13 +382,17 @@ def _run_ranks(fn, rebs):
     return results
 
 
-@pytest.mark.parametrize("fault", [None, "router"])
-def test_check_ring_passes_a_correct_mover_only(fault):
+@pytest.mark.parametrize(
+    "fault, partner",
+    [(None, 0), ("router", 0), (None, 1), ("router", 1), ("partner", 1)],
+)
+def test_check_ring_passes_a_correct_mover_only(fault, partner):
     gates = [_Gate() for _ in range(G)]
-    experts = [_Experts(g) for g in range(G)]
+    experts = [_Experts(g, partner) for g in range(G)]
     for g in range(G):
         experts[g].e_score_correction_bias = gates[g].e_score_correction_bias
-    mover_for = _ring_movers()
+    # Fault "partner": the last slot goes to the next group instead.
+    mover_for = _ring_movers(partner, 1 if fault == "partner" else G // 2)
 
     def faulty(g):
         mover = mover_for(g)
@@ -346,7 +404,9 @@ def test_check_ring_passes_a_correct_mover_only(fault):
 
     rebs = [
         rb.ReplicaRebalancer(
-            [(None, gates[g], experts[g])], rb.GroupLayout(G, PG, R, g), faulty(g)
+            [(None, gates[g], experts[g])],
+            rb.GroupLayout(G, PG, R, g, partner),
+            faulty(g),
         )
         for g in range(G)
     ]
@@ -355,7 +415,7 @@ def test_check_ring_passes_a_correct_mover_only(fault):
         for g in range(G):
             assert torch.equal(gates[g].weight, _Gate().weight)
             for name in rb.EXPERT_PARAMS:
-                want = getattr(_Experts(g), name).float()
+                want = getattr(_Experts(g, partner), name).float()
                 assert torch.equal(getattr(experts[g], name).float(), want), name
 
 
@@ -393,6 +453,8 @@ def _one_group_move(
     src: torch.Tensor,
     send: torch.Tensor,
     recv: torch.Tensor,
+    partner_send: torch.Tensor,
+    partner_recv: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """``move_rows`` of a ring of one group (it receives what it sends), as an
     opaque op like the mesh op."""
@@ -420,7 +482,7 @@ def test_compiled_mover_traces_whole_and_moves_in_place():
     swaps = rb.plan_swaps(scores, groups, per_group, replicas)
     assert swaps
     perm = rb.swap_permutation(swaps, groups, per_group)
-    ids = torch.arange(per_group + replicas, dtype=torch.float32)
+    ids = torch.as_tensor(_expected(np.arange(per_group), lay), dtype=torch.float32)
     params = [ids.view(-1, 1).repeat(1, k).clone() for k in (3, 2, 1, 1)]
     router = [torch.arange(per_group, dtype=torch.float32)]
     mover = rb.compiled_mover(_one_group_move, per_group, backend="aot_eager")

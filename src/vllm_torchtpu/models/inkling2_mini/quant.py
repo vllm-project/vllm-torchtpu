@@ -85,27 +85,34 @@ _COMPUTE_DTYPES = ("float32", "bfloat16", "mxfp8", "nvfp4")
 _LAYER_INDEX = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 NVFP4_BLOCK = 16
 MXFP8_BLOCK = 32
-# Fraction of each EP group's experts that the next group also holds.
+# Fraction of each EP group's experts that the next group also holds, and
+# whether its partner group holds its last one too.
 _REPLICATED_FRACTION = contextvars.ContextVar("replicated_fraction", default=0.0)
+_PARTNER_REPLICA = contextvars.ContextVar("partner_replica", default=False)
 
 
 @contextlib.contextmanager
-def ring_replicated_experts(fraction: float) -> Iterator[None]:
+def ring_replicated_experts(fraction: float, partner: bool = False) -> Iterator[None]:
     """Make the MXFP8 expert methods built inside this context manager hold,
     under expert parallelism, a copy of the last ``fraction`` of the previous
     EP group's experts after their own, and place each step's routes over
-    both (``kernels/moe_ring_placement.py``)."""
+    both (``kernels/moe_ring_placement.py``). With ``partner``, on an even
+    number of groups from 4 (with 2 the next group already holds it), a group
+    then also holds a copy of the last expert of the group half the ring away,
+    which prefill steps place routes on too."""
     if not 0.0 <= fraction <= 1.0:
         raise ValueError(f"replicated fraction {fraction} outside [0, 1]")
-    token = _REPLICATED_FRACTION.set(fraction)
+    tokens = _REPLICATED_FRACTION.set(fraction), _PARTNER_REPLICA.set(partner)
     try:
         yield
     finally:
-        _REPLICATED_FRACTION.reset(token)
+        _REPLICATED_FRACTION.reset(tokens[0])
+        _PARTNER_REPLICA.reset(tokens[1])
 
 
-def _ring_replicas(moe_config) -> tuple[int, int] | None:
-    """``(num_groups, replicas)`` for this layer under the current context."""
+def _ring_replicas(moe_config) -> tuple[int, int, int] | None:
+    """``(num_groups, replicas, partner)`` for this layer under the current
+    context."""
     fraction = _REPLICATED_FRACTION.get()
     groups = moe_config.ep_size
     if not fraction or not moe_config.moe_parallel_config.use_ep or groups < 2:
@@ -116,7 +123,10 @@ def _ring_replicas(moe_config) -> tuple[int, int] | None:
             f"{groups} EP groups, got {moe_config.num_experts}."
         )
     replicas = int(moe_config.num_local_experts * fraction)
-    return (groups, replicas) if replicas else None
+    if not replicas:
+        return None
+    partner = int(_PARTNER_REPLICA.get() and groups >= 4 and groups % 2 == 0)
+    return groups, replicas, partner
 
 
 def mxfp8_layer_ids(quant_config: dict[str, Any]) -> frozenset[int]:
@@ -214,7 +224,9 @@ class _StackedExpertLoader:
     dimension of w2 (2 for packed fp4, a block for a scale).
     """
 
-    def __init__(self, layer: RoutedExperts, replicas: int = 0) -> None:
+    def __init__(
+        self, layer: RoutedExperts, replicas: int = 0, partner: int = 0
+    ) -> None:
         moe = layer.moe_config
         parallel = moe.moe_parallel_config
         self.num_experts = moe.num_local_experts
@@ -222,16 +234,23 @@ class _StackedExpertLoader:
         self.intermediate = moe.intermediate_size_per_partition
         self.tp_rank = parallel.tp_rank
         self.tp_size = parallel.tp_size
-        # The previous group's last `replicas` experts (ring order) follow.
-        self.replicas = replicas
-        previous = (self.expert_start - self.num_experts) % layer.global_num_experts
+        # The previous group's last `replicas` experts (ring order) follow,
+        # then the partner group's last expert.
+        self.replicas, self.partner = replicas, partner
+        total = layer.global_num_experts
+        previous = (self.expert_start - self.num_experts) % total
         self.replica_start = previous + self.num_experts - replicas
+        partner_start = (self.expert_start + total // 2) % total
+        self.partner_last = partner_start + self.num_experts - 1
 
     def _experts(self, loaded: torch.Tensor) -> torch.Tensor:
         own = loaded.narrow(0, self.expert_start, self.num_experts)
         if not self.replicas:
             return own
-        return torch.cat([own, loaded.narrow(0, self.replica_start, self.replicas)])
+        parts = [own, loaded.narrow(0, self.replica_start, self.replicas)]
+        if self.partner:
+            parts.append(loaded.narrow(0, self.partner_last, 1))
+        return torch.cat(parts)
 
     def w13(self, param: torch.nn.Parameter, loaded: torch.Tensor) -> None:
         """Interleaved rows -> this rank's [gate; up] rows."""
@@ -416,9 +435,10 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
         **extra_weight_attrs,
     ):
         _check_shard(intermediate_size_per_partition, MXFP8_BLOCK)
-        replicas = self.ring_replicas[1] if self.ring_replicas else 0
-        loader = _StackedExpertLoader(layer, replicas)
-        e, h, i = num_experts + replicas, hidden_size, intermediate_size_per_partition
+        _, replicas, partner = self.ring_replicas or (0, 0, 0)
+        loader = _StackedExpertLoader(layer, replicas, partner)
+        e = num_experts + replicas + partner
+        h, i = hidden_size, intermediate_size_per_partition
         for name, shape, dtype, load in (
             ("w13_weight", (e, 2 * i, h), torch.float8_e4m3fn, loader.w13),
             ("w13_weight_scale", (e, 2 * i, h // MXFP8_BLOCK), torch.uint8, loader.w13),

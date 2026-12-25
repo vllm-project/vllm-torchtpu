@@ -1660,12 +1660,13 @@ def test_prepare_routed_counting_sort_env_gate_restores_sorts(
 _RING_GROUPS, _RING_PER_GROUP, _RING_REPLICAS = 4, 8, 4
 
 
-def _ring_onehot_inputs(num_tokens, topk=4, hidden=128, inter=128):
+def _ring_onehot_inputs(num_tokens, topk=4, hidden=128, inter=128, partner=0):
     """Skewed global routing over ring-replicated experts (one group's
-    weights: its experts, then the previous group's replicated ones)."""
+    weights: its experts, then the previous group's replicated ones, then
+    with ``partner`` a partner replica)."""
     rng = np.random.default_rng(num_tokens)
     experts = _RING_GROUPS * _RING_PER_GROUP
-    local = _RING_PER_GROUP + _RING_REPLICAS
+    local = _RING_PER_GROUP + _RING_REPLICAS + partner
     probs = rng.dirichlet(np.full(experts, 0.3))
     ids = np.stack(
         [rng.choice(experts, topk, replace=False, p=probs) for _ in range(num_tokens)]
@@ -1686,7 +1687,7 @@ def _ring_onehot_inputs(num_tokens, topk=4, hidden=128, inter=128):
         use_ep=True,
         use_sparse_core=True,
         onehot_moe_permute_threshold=511,
-        ring_replicas=(_RING_GROUPS, _RING_REPLICAS),
+        ring_replicas=(_RING_GROUPS, _RING_REPLICAS, partner),
     )
 
 
@@ -1765,6 +1766,87 @@ def test_ring_moe_reads_rows_packed_as_halves(num_tokens, group):
     np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
 
 
+@pytest.mark.parametrize("num_tokens", [16, 32])
+def test_ring_decode_leaves_the_partner_replica_idle(monkeypatch, num_tokens):
+    """With a partner replica slot after the replicas, both decode paths
+    compute what they compute without it: the slot gets no route (its
+    weights here are NaN, which any route there would spread)."""
+    _interpret_ring_kernels(monkeypatch)
+    kwargs = _ring_onehot_inputs(num_tokens)
+    want, _ = _ring_moe_both_paths(kwargs, 2)
+    paired = dict(kwargs, ring_replicas=(_RING_GROUPS, _RING_REPLICAS, 1))
+    for name in ("w1", "w2"):
+        w = kwargs[name]
+        paired[name] = jnp.concatenate([w, jnp.full_like(w[:1], jnp.nan)])
+    for got in _ring_moe_both_paths(paired, 2):
+        np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+
+
+def test_ring_prefill_with_a_partner_replica_sums_to_the_dense_moe(monkeypatch):
+    """A prefill call (split placement, local ids) over ring and partner
+    replicas: summed over the groups, every route runs once, on weights that
+    hold its expert (each group's slots filled from one global table)."""
+    _interpret_ring_kernels(monkeypatch)
+    tokens, topk, hidden, inter = 1024, 4, 128, 128
+    groups, per_group, replicas = _RING_GROUPS, _RING_PER_GROUP, _RING_REPLICAS
+    rng = np.random.default_rng(5)
+    experts = groups * per_group
+    probs = rng.dirichlet(np.full(experts, 0.1))
+    ids = np.stack(
+        [rng.choice(experts, topk, replace=False, p=probs) for _ in range(tokens)]
+    )
+    weights = rng.random((tokens, topk))
+    w1 = rng.normal(size=(experts, hidden, 2 * inter)) / 8
+    w2 = rng.normal(size=(experts, inter, hidden)) / 8
+    x = jnp.asarray(rng.normal(size=(tokens, hidden)), jnp.bfloat16)
+    common = dict(
+        hidden_states=x,
+        w1_scale=None,
+        w2_scale=None,
+        w1_bias=None,
+        w2_bias=None,
+        topk_weights=jnp.asarray(weights / weights.sum(1, keepdims=True), jnp.float32),
+        topk_ids=jnp.asarray(ids, jnp.int32),
+        topk=topk,
+        activation="silu",
+        use_ep=True,
+        use_sparse_core=False,
+    )
+
+    def run(partner, slots_of):
+        total = 0
+        for g in range(groups):
+            slots = slots_of(g)
+            out = fused_moe_func(
+                w1=jnp.asarray(w1[slots], jnp.bfloat16),
+                w2=jnp.asarray(w2[slots], jnp.bfloat16),
+                experts_start=jnp.int32(g * per_group),
+                ring_replicas=(groups, replicas, partner),
+                **common,
+            )
+            total = total + np.asarray(out, np.float32)
+        return total
+
+    def ring_slots(g):
+        prev = (g - 1) % groups
+        return [*range(g * per_group, (g + 1) * per_group)] + [
+            *range((prev + 1) * per_group - replicas, (prev + 1) * per_group)
+        ]
+
+    def partner_slots(g):
+        mate = (g + groups // 2) % groups
+        return ring_slots(g) + [(mate + 1) * per_group - 1]
+
+    ring = run(0, ring_slots)
+    paired = run(1, partner_slots)
+    assert np.isfinite(paired).all()
+    # The same experts' sum in another order (bf16 partial sums per group).
+    np.testing.assert_allclose(paired, ring, rtol=0.05, atol=0.05)
+    # A partner slot holding the wrong expert breaks it.
+    wrong = run(1, lambda g: ring_slots(g) + [g * per_group])
+    assert not np.allclose(wrong, ring, rtol=0.05, atol=0.05)
+
+
 def test_ring_onehot_routing_kernel_check_catches_a_bad_mask(monkeypatch):
     """A routing whose mask keeps one unwritten GMM row (a fault the check
     must see: its NaN reaches every token through the combine matmul)."""
@@ -1781,10 +1863,43 @@ def test_ring_onehot_routing_kernel_check_catches_a_bad_mask(monkeypatch):
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("partner", [0, 1])
 @pytest.mark.parametrize("num_tokens", [1, 2, 4, 8, 16, 32, 48])
-def test_ring_onehot_routing_kernel_matches_local_id_path_on_tpu(num_tokens):
+def test_ring_onehot_routing_kernel_matches_local_id_path_on_tpu(num_tokens, partner):
     _require_tpu()
-    kwargs = _ring_onehot_inputs(num_tokens)
+    kwargs = _ring_onehot_inputs(num_tokens, partner=partner)
     for group in range(_RING_GROUPS):
         fused, local_ids = _ring_moe_both_paths(kwargs, group)
         np.testing.assert_array_equal(fused.view(np.uint16), local_ids.view(np.uint16))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tokens", [5120, 8192])
+def test_ring_partner_placement_compiles_and_matches_interpret_on_tpu(tokens):
+    """The served prefill placement (8 groups of 48, 24 replicas, a partner
+    replica) compiled for the TPU gives the interpreter's local ids."""
+    _require_tpu()
+    rng = np.random.default_rng(tokens)
+    probs = rng.dirichlet(np.full(384, 0.05))
+    ids = jnp.asarray(
+        np.stack([rng.choice(384, 8, replace=False, p=probs) for _ in range(tokens)]),
+        jnp.int32,
+    )
+    kernel = fused_moe_gmm.ring_replica_local_ids
+    for group in (0, 5):
+        start = jnp.int32(group * 48)
+        got, want = (
+            np.asarray(
+                kernel(
+                    ids,
+                    start,
+                    num_groups=8,
+                    experts_per_group=48,
+                    replicas=24,
+                    partner=1,
+                    interpret=interpret,
+                )
+            )
+            for interpret in (False, True)
+        )
+        np.testing.assert_array_equal(got, want)

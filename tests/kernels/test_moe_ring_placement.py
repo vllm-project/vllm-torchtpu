@@ -34,7 +34,7 @@ from vllm_torchtpu.kernels.router_topk import select_gather
 GROUPS, PER_GROUP, REPLICAS, TOPK = 8, 48, 24, 8
 
 
-def _place(ids, groups=GROUPS, per_group=PER_GROUP, replicas=REPLICAS):
+def _place(ids, groups=GROUPS, per_group=PER_GROUP, replicas=REPLICAS, partner=0):
     """Every group's local ids for ``ids``, as [groups, *ids.shape]."""
     fn = jax.jit(
         lambda i, start: ring_replica_local_ids(
@@ -43,6 +43,7 @@ def _place(ids, groups=GROUPS, per_group=PER_GROUP, replicas=REPLICAS):
             num_groups=groups,
             experts_per_group=per_group,
             replicas=replicas,
+            partner=partner,
             interpret=True,
         )
     )
@@ -54,11 +55,18 @@ def _place(ids, groups=GROUPS, per_group=PER_GROUP, replicas=REPLICAS):
 
 def _global(local, groups=GROUPS, per_group=PER_GROUP, replicas=REPLICAS):
     """Local ids back to global ones: own experts, then the previous group's
-    last ``replicas``."""
+    last ``replicas``, then the partner group's last expert."""
     g = np.arange(groups).reshape(-1, *([1] * (local.ndim - 1)))
     replica_base = (g - 1) % groups * per_group + per_group - replicas
+    partner_last = (g + groups // 2) % groups * per_group + per_group - 1
     return np.where(
-        local < per_group, g * per_group + local, replica_base + local - per_group
+        local < per_group,
+        g * per_group + local,
+        np.where(
+            local < per_group + replicas,
+            replica_base + local - per_group,
+            partner_last,
+        ),
     )
 
 
@@ -297,6 +305,155 @@ def test_prefill_of_partial_chunks_keeps_whole_experts():
     local = _place(ids)
     for g in range(GROUPS):
         np.testing.assert_array_equal(local[g], _reference(ids, g * PER_GROUP))
+
+
+def _partner_reference(
+    ids, start, groups=GROUPS, per_group=PER_GROUP, replicas=REPLICAS
+):
+    """The prefill placement with partner replicas in int64 NumPy: each pair
+    ``g, g + groups / 2`` levels first with the busier one's last expert (its
+    first tokens' routes), then the ring flow of ``_split_reference`` on what
+    is left, its split of a last expert taking the later tokens."""
+    ids = np.asarray(ids, np.int64)
+    first, cost = per_group - replicas, PREFILL_ROWS_PER_EXPERT_LOAD
+    counts = np.bincount(ids.ravel(), minlength=groups * per_group)
+    counts = counts.reshape(groups, per_group)
+    work = counts + np.where(counts > 0, cost, 0)
+    paired = _partner_flows(counts, work, groups, first, replicas, pair=True)
+    ring = _partner_flows(counts, work, groups, first, replicas, pair=False)
+    # The pairs level first only where that brings the busiest group lower.
+    flow, movable, ring_counts, handed, _ = paired if paired[-1] < ring[-1] else ring
+    passed = np.cumsum(movable, axis=1) - movable
+    moves = ((passed + movable) * groups <= flow[:, None]).sum(axis=1)
+    split_end = np.zeros(groups, np.int64)
+    for g in range(groups):
+        if moves[g] < replicas:
+            left = (flow[g] - passed[g, moves[g]] * groups) // groups - cost
+            split_end[g] = np.clip(left, 0, ring_counts[g, first + moves[g]])
+            if moves[g] == replicas - 1:
+                split_end[g] += handed[g]
+    home, offset = ids // per_group, ids % per_group
+    replica = offset - first
+    flat = ids.ravel()
+    rank = np.zeros(flat.shape, np.int64)
+    seen = {}
+    for i, e in enumerate(flat):  # token-major: earlier tokens first
+        rank[i] = seen.get(e, 0)
+        seen[e] = rank[i] + 1
+    rank = rank.reshape(ids.shape)
+    moved = (replica >= 0) & (replica < moves[home])
+    moved |= (replica == moves[home]) & (rank < split_end[home])
+    half = groups // 2
+    to_partner = (offset == per_group - 1) & (rank < handed[home])
+    placed = np.where(moved, (home + 1) % groups, home)
+    placed = np.where(to_partner, (home + half) % groups, placed)
+    local = np.where(moved, per_group + replica, offset)
+    local = np.where(to_partner, per_group + replicas, local)
+    return np.where(placed == start // per_group, local, -1)
+
+
+def _partner_flows(counts, work, groups, first, replicas, *, pair):
+    """``_partner_reference``'s level search, after the pair step or not:
+    ``(flow, movable, ring_counts, handed, level)``, scaled by ``groups``."""
+    cost = PREFILL_ROWS_PER_EXPERT_LOAD
+    load = work.sum(axis=1)
+    handed = np.zeros(groups, np.int64)
+    half = groups // 2
+    for g in range(half if pair else 0):
+        busy, idle = (g, g + half) if load[g] >= load[g + half] else (g + half, g)
+        rows = counts[busy, -1]
+        moved = int(np.clip((abs(load[g] - load[g + half]) - cost) // 2, 0, rows))
+        load[busy] -= moved + (cost if 0 < moved == rows else 0)
+        load[idle] += moved + (cost if moved else 0)
+        handed[busy] = moved
+    ring_counts = counts.copy()
+    ring_counts[:, -1] -= handed
+    movable = work[:, first:].copy()
+    movable[:, -1] = ring_counts[:, -1] + np.where(ring_counts[:, -1] > 0, cost, 0)
+    mean, load = load.sum(), load * groups
+    busiest = load.max()
+    levels = mean + ((busiest - mean) * np.arange(128)) // 128
+    levels[-1] = busiest
+    for level in levels:
+        flow = np.zeros(groups, np.int64)
+        for step in range(2 * groups):
+            g = step % groups
+            flow[g] = max(0, load[g] + flow[g - 1] - level)
+        if (flow <= movable.sum(axis=1) * groups).all():
+            break
+    return flow, movable, ring_counts, handed, level
+
+
+def _hot_last_routes(tokens, rng, alpha=0.1):
+    """Skewed routing whose hottest expert of each group is its last (where
+    the rebalancer keeps it)."""
+    probs = rng.dirichlet(np.full(GROUPS * PER_GROUP, alpha)).reshape(GROUPS, -1)
+    hottest = probs.argmax(axis=1)
+    rows = np.arange(GROUPS)
+    probs[rows, hottest], probs[rows, -1] = probs[rows, -1], probs[rows, hottest]
+    return _routes(tokens, rng, probs.ravel())
+
+
+@pytest.mark.parametrize("tokens", [SPLIT_MIN_TOKENS, 4096])
+@pytest.mark.parametrize("alpha", [0.05, 0.3, 50.0])
+def test_partner_prefill_matches_the_reference_exactly(tokens, alpha):
+    rng = np.random.default_rng(tokens + int(alpha * 100))
+    ids = _hot_last_routes(tokens, rng, alpha)
+    local = _place(ids, partner=1)
+    for g in range(GROUPS):
+        np.testing.assert_array_equal(local[g], _partner_reference(ids, g * PER_GROUP))
+
+
+def test_partner_runs_every_route_once_on_a_group_holding_its_expert():
+    rng = np.random.default_rng(11)
+    ids = _hot_last_routes(2048, rng, 0.05)
+    local = _place(ids, partner=1)
+    placed = local >= 0
+    assert (placed.sum(axis=0) == 1).all()
+    assert (local < PER_GROUP + REPLICAS + 1).all()
+    np.testing.assert_array_equal(
+        _global(local)[placed], np.broadcast_to(ids, local.shape)[placed]
+    )
+    # Some last expert runs on its partner, and only last experts go there.
+    on_partner = local == PER_GROUP + REPLICAS
+    assert on_partner.any()
+    assert (
+        np.broadcast_to(ids, local.shape)[on_partner] % PER_GROUP == PER_GROUP - 1
+    ).all()
+
+
+def test_partner_levels_hot_last_experts_better_than_the_ring():
+    """The busiest group's prefill work, mean over draws, falls well below the
+    ring's alone when each group's hottest expert is its last."""
+    rng = np.random.default_rng(13)
+
+    def excess(local):
+        work = [
+            (row := local[g][local[g] >= 0]).size
+            + PREFILL_ROWS_PER_EXPERT_LOAD * len(np.unique(row))
+            for g in range(GROUPS)
+        ]
+        return max(work) - np.mean(work)
+
+    ring, paired = [], []
+    for _ in range(6):
+        ids = _hot_last_routes(4096, rng, 0.05)
+        ring.append(excess(_place(ids)))
+        paired.append(excess(_place(ids, partner=1)))
+    assert np.mean(paired) < 0.7 * np.mean(ring)
+    assert (np.array(paired) <= np.array(ring) + 2 * PREFILL_ROWS_PER_EXPERT_LOAD).all()
+
+
+def test_partner_leaves_decode_calls_unchanged():
+    """Whole-expert (decode) calls ignore the partner copy."""
+    rng = np.random.default_rng(17)
+    ids = _hot_last_routes(32, rng, 0.05)
+    np.testing.assert_array_equal(_place(ids, partner=1), _place(ids))
+
+
+def test_partner_refuses_an_odd_ring():
+    with pytest.raises(ValueError, match="partner"):
+        _place(np.zeros((1, TOPK), np.int32), groups=7, partner=1)
 
 
 HIDDEN = 256

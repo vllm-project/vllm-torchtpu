@@ -42,12 +42,13 @@ def _require_tpu() -> None:
         pytest.fail(f"Expected JAX TPU backend, got {backend}.")
 
 
-def _inputs(tokens, seed=0, inter=INTER):
+def _inputs(tokens, seed=0, inter=INTER, partner=0):
     """Skewed router scores over the ring's experts and one group's FP8
-    weights (its experts, then the previous group's replicated ones) with
-    one power-of-two scale per output channel."""
+    weights (its experts, then the previous group's replicated ones, then
+    with ``partner`` a partner replica) with one power-of-two scale per
+    output channel."""
     rng = np.random.default_rng(seed)
-    experts, local = GROUPS * PER_GROUP, PER_GROUP + REPLICAS
+    experts, local = GROUPS * PER_GROUP, PER_GROUP + REPLICAS + partner
     popularity = rng.dirichlet(np.full(experts, 0.3))
     scores = rng.random((tokens, experts)) * popularity
     choice = scores + rng.normal(scale=1e-3, size=(tokens, experts))
@@ -72,7 +73,7 @@ def _inputs(tokens, seed=0, inter=INTER):
     )
 
 
-def _two_calls(x, group, valid):
+def _two_calls(x, group, valid, partner=0):
     """The chain the fused call replaces: the routing call, then gmm_v2 with
     the down GMM fused (``fused_moe_gmm._routed_gmm``'s decode branch)."""
     sizes, rows, combine, computed = ring_replica_onehot_routing_from_scores(
@@ -86,6 +87,7 @@ def _two_calls(x, group, valid):
         num_groups=GROUPS,
         experts_per_group=PER_GROUP,
         replicas=REPLICAS,
+        partner=partner,
         valid_tokens=valid,
     )
     out = gmm_v2(
@@ -104,7 +106,7 @@ def _two_calls(x, group, valid):
     return combine, computed, out
 
 
-def _one_call(x, group, valid):
+def _one_call(x, group, valid, partner=0):
     return ring_replica_onehot_mlp_from_scores(
         x["choice"],
         x["scores"],
@@ -119,6 +121,7 @@ def _one_call(x, group, valid):
         activation=ACT,
         num_groups=GROUPS,
         replicas=REPLICAS,
+        partner=partner,
         valid_tokens=valid,
     )
 
@@ -133,19 +136,20 @@ def _bits(combine, computed, rows):
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("partner", [0, 1])
 @pytest.mark.parametrize(
     ("tokens", "valid"), [(4, 3), (8, 5), (16, 16), (16, None), (32, 25)]
 )
-def test_one_call_is_the_routing_and_gmm_chain_bit_for_bit(tokens, valid):
+def test_one_call_is_the_routing_and_gmm_chain_bit_for_bit(tokens, valid, partner):
     _require_tpu()
-    x = _inputs(tokens, seed=tokens)
+    x = _inputs(tokens, seed=tokens, partner=partner)
     assert onehot_mlp_applies(
         tokens, 8, jnp.bfloat16, x["w1"], x["w1_scale"], x["w2"], x["w2_scale"], ACT
     )
     count = None if valid is None else jnp.array([valid], jnp.int32)
     for group in range(GROUPS):
-        want = _bits(*_two_calls(x, group, count))
-        got = _bits(*_one_call(x, group, count))
+        want = _bits(*_two_calls(x, group, count, partner))
+        got = _bits(*_one_call(x, group, count, partner))
         assert want[1].sum() > 0 and np.isfinite(want[2]).all()
         for g, w in zip(got, want):
             np.testing.assert_array_equal(g, w)

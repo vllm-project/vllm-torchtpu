@@ -1110,8 +1110,9 @@ class Inkling2MoE(nn.Module):
     Under expert parallelism each expert's intermediate dimension is split
     over ``expert_tp_size`` ranks, and the experts are placed over the groups
     of them (``moe_hierarchical.expert_tp_parallel_config``). Each group also
-    holds the last ``replicated_fraction`` of the previous group's experts,
-    and every step places the routes over both (``quant.ring_replicated_experts``).
+    holds the last ``replicated_fraction`` of the previous group's experts
+    (and with ``partner_replica``, its partner group's last expert), and
+    every step places the routes over them (``quant.ring_replicated_experts``).
     """
 
     def __init__(
@@ -1120,6 +1121,7 @@ class Inkling2MoE(nn.Module):
         prefix: str,
         expert_tp_size: int = 1,
         replicated_fraction: float = 0.0,
+        partner_replica: bool = False,
     ) -> None:
         super().__init__()
         config = _config(vllm_config)
@@ -1151,7 +1153,7 @@ class Inkling2MoE(nn.Module):
             if expert_tp_size > 1 and vllm_config.parallel_config.enable_expert_parallel
             else contextlib.nullcontext()
         )
-        with split, ring_replicated_experts(replicated_fraction):
+        with split, ring_replicated_experts(replicated_fraction, partner_replica):
             self.experts = FusedMoEFactory(
                 gate=self.gate,
                 num_experts=config.n_routed_experts,
@@ -1335,6 +1337,7 @@ class Inkling2DecoderLayer(nn.Module):
         prefix: str,
         moe_expert_tp_size: int = 1,
         moe_replicated_fraction: float = 0.0,
+        moe_partner_replica: bool = False,
         sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
@@ -1364,7 +1367,11 @@ class Inkling2DecoderLayer(nn.Module):
         self.attn_taps = _parameter(taps_shape, torch.float32, _load_conv_taps)
         self.mlp_taps = _parameter(taps_shape, torch.float32, _load_conv_taps)
         self.mlp = Inkling2MoE(
-            vllm_config, f"{prefix}.mlp", moe_expert_tp_size, moe_replicated_fraction
+            vllm_config,
+            f"{prefix}.mlp",
+            moe_expert_tp_size,
+            moe_replicated_fraction,
+            moe_partner_replica,
         )
         # Block attention-residual queries (fp32); layer 0 has no input mix.
         self.attn_query = (
@@ -1631,6 +1638,7 @@ class Inkling2LoopModel(nn.Module):
         prefix: str = "",
         moe_expert_tp_size: int = 1,
         moe_replicated_fraction: float = 0.0,
+        moe_partner_replica: bool = False,
         sequence_parallel: bool = False,
     ) -> None:
         super().__init__()
@@ -1661,6 +1669,7 @@ class Inkling2LoopModel(nn.Module):
                 prefix=f"{prefix}.layers.{idx}",
                 moe_expert_tp_size=moe_expert_tp_size,
                 moe_replicated_fraction=moe_replicated_fraction,
+                moe_partner_replica=moe_partner_replica,
                 sequence_parallel=self.sequence_parallel,
             )
             for idx in range(config.num_hidden_layers)
@@ -1876,6 +1885,9 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
     moe_expert_tp_size = 1
     # Fraction of each EP group's experts the next group also holds.
     moe_replicated_fraction = 0.0
+    # Whether each EP group's last expert also has a copy on the group half
+    # the ring away (``quant.ring_replicated_experts``).
+    moe_partner_replica = False
     # Whether large prefill / mixed steps keep the residual stream sharded by
     # token over the TP ranks (``TokenShard``).
     sequence_parallel = False
@@ -1932,6 +1944,7 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
             prefix=maybe_prefix(prefix, "model"),
             moe_expert_tp_size=self.moe_expert_tp_size,
             moe_replicated_fraction=self.moe_replicated_fraction,
+            moe_partner_replica=self.moe_partner_replica,
             sequence_parallel=self.sequence_parallel,
         )
         self.model_sp = None
