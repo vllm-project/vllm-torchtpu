@@ -678,3 +678,57 @@ class TestGlmLoopPingPongLockstep:
             is False
         )
         s2_handoff.recv_defer_decision.assert_called_once()
+
+    def test_pp_handoff_hbm_reserve_accounts_middle_stages_only(self, monkeypatch):
+        """Folded PP4 gathered-KV HBM reserve applies only to PP1/PP2 and scales
+        with TPU_PP_HANDOFF_DEPTH."""
+        from vllm_torchtpu import envs
+
+        hf_cfg = SimpleNamespace(
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            index_topk=2048,
+        )
+
+        def make_stage_runner(num_loop_sources: int):
+            return _runner(
+                parallel_config=SimpleNamespace(pipeline_parallel_size=4),
+                vllm_config=SimpleNamespace(
+                    parallel_config=SimpleNamespace(pipeline_parallel_size=4),
+                    scheduler_config=SimpleNamespace(enable_chunked_prefill=False),
+                ),
+                cache_config=SimpleNamespace(block_size=1024, cache_dtype="fp8"),
+                model_config=SimpleNamespace(hf_text_config=hf_cfg),
+                max_num_tokens=1024,
+                num_tokens_paddings=[16, 1024],
+                _pp_intermediate_template=TEMPLATE,
+                _glm_loop_pp=True,
+                model=SimpleNamespace(
+                    model=SimpleNamespace(
+                        _local_loop_source_mlas=tuple(range(num_loop_sources))
+                    )
+                ),
+            )
+
+        monkeypatch.setattr(
+            "vllm_torchtpu.core.pp_chunk_scheduler.uses_dynamic_chunks",
+            lambda _cfg: False,
+        )
+        monkeypatch.setattr(envs, "TPU_GLM_LOOP_SHARE_GATHER_KV", True)
+        monkeypatch.setattr(envs, "TPU_PP_HANDOFF_DEPTH", 2)
+
+        outer_runner = make_stage_runner(0)  # PP0 or PP3
+        middle_runner = make_stage_runner(14)  # PP1 or PP2 (full 78L model)
+
+        base_bytes = TPUModelRunner.pp_handoff_hbm_reserve_bytes(outer_runner)
+        mid_depth2 = TPUModelRunner.pp_handoff_hbm_reserve_bytes(middle_runner)
+        expected_gkv_depth2 = 2 * 14 * 1024 * (2048 * 640 + 4)
+        assert mid_depth2 - base_bytes == expected_gkv_depth2
+
+        monkeypatch.setattr(envs, "TPU_PP_HANDOFF_DEPTH", 1)
+        base_depth1 = TPUModelRunner.pp_handoff_hbm_reserve_bytes(outer_runner)
+        mid_depth1 = TPUModelRunner.pp_handoff_hbm_reserve_bytes(middle_runner)
+        assert mid_depth1 - base_depth1 == expected_gkv_depth2 // 2
+
+        monkeypatch.setattr(envs, "TPU_GLM_LOOP_SHARE_GATHER_KV", False)
+        assert TPUModelRunner.pp_handoff_hbm_reserve_bytes(middle_runner) == base_depth1

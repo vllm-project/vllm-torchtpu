@@ -292,6 +292,7 @@ class _GlmLoopPendingPhase1:
     valid_tokens: int
     trace_kwargs: dict[str, Any]
     dp_lockstep: bool
+    saved_gathered_kv: dict[str, torch.Tensor] = field(default_factory=dict)
 
 
 def _is_glm_loop_pingpong_active(runner: Any) -> bool:
@@ -4836,6 +4837,7 @@ class TPUModelRunner(GPUModelRunner):
                 phase0_inputs,
                 inputs_embeds,
             )
+        saved_gathered_kv = glm_model.model.pop_pp4_gathered_kv(first)
         cycle_input = first.tensors.get("cycle_input")
         beta = first.tensors.get("beta")
         handoff.finish_phase0(
@@ -4857,6 +4859,7 @@ class TPUModelRunner(GPUModelRunner):
             valid_tokens=valid_tokens,
             trace_kwargs=trace_kwargs,
             dp_lockstep=False,
+            saved_gathered_kv=saved_gathered_kv,
         )
 
     def _glm_loop_run_real_phase1(self, pending: _GlmLoopPendingPhase1) -> None:
@@ -4873,6 +4876,7 @@ class TPUModelRunner(GPUModelRunner):
             cycle_input=pending.cycle_input,
             beta=pending.beta,
         )
+        second_inputs.tensors.update(pending.saved_gathered_kv)
         glm_model.model.restore_pp4_topk(
             pending.saved_topk,
             pending.num_tokens_padded,
@@ -7968,6 +7972,7 @@ class TPUModelRunner(GPUModelRunner):
                     phase0_inputs,
                     inputs_embeds,
                 )
+            saved_gathered_kv = glm_model.model.pop_pp4_gathered_kv(first)
             cycle_input = first.tensors.get("cycle_input")
             beta = first.tensors.get("beta")
             handoff.finish_phase0(
@@ -7981,6 +7986,7 @@ class TPUModelRunner(GPUModelRunner):
                 cycle_input=cycle_input,
                 beta=beta,
             )
+            second_inputs.tensors.update(saved_gathered_kv)
             glm_model.model.restore_pp4_topk(
                 saved_topk, num_tokens, boundary_topk=boundary_topk
             )
@@ -9366,12 +9372,36 @@ class TPUModelRunner(GPUModelRunner):
                 self.cache_config.block_size, self.max_num_tokens, False
             )
             rows |= set(chunk_buckets(self.max_num_tokens, granularity))
-        return hbm_reserve_bytes(
+        reserve = hbm_reserve_bytes(
             self.max_num_tokens,
             self._pp_intermediate_template,
             envs.TPU_PP_HANDOFF_DEPTH,
             sum(rows),
         )
+        if getattr(self, "_glm_loop_pp", False) and envs.TPU_GLM_LOOP_SHARE_GATHER_KV:
+            from vllm_torchtpu.layers.adapter.attention import PallasMLAttentionBackend
+
+            model_inner = getattr(getattr(self, "model", None), "model", None)
+            source_mlas = getattr(model_inner, "_local_loop_source_mlas", ())
+            if source_mlas:
+                hf_cfg = self.model_config.hf_text_config
+                head_size = int(hf_cfg.kv_lora_rank) + int(hf_cfg.qk_rope_head_dim)
+                if PallasMLAttentionBackend.use_unified_sparse_kv_cache(
+                    self.cache_config.block_size,
+                    head_size,
+                    self.cache_config.cache_dtype,
+                ):
+                    topk = int(hf_cfg.index_topk)
+                    # Each in-flight microbatch on a folded middle stage (PP1/PP2)
+                    # retains 8 zero-copy gathered-KV chunk slots totaling
+                    # [max_num_tokens, topk, 640B] (512B NoPE + 128B unpacked RoPE)
+                    # plus int32[max_num_tokens] kv_lens per local Cycle-0 layer
+                    # across Phase 0 -> Phase 1; outer stages (PP0/PP3) hold 0.
+                    per_layer_bytes = self.max_num_tokens * (topk * 640 + 4)
+                    reserve += (
+                        envs.TPU_PP_HANDOFF_DEPTH * len(source_mlas) * per_layer_bytes
+                    )
+        return reserve
 
     def capture_model(self) -> None:
         """Precompile every torch.compile subgraph across all input buckets,

@@ -262,3 +262,198 @@ def test_pp4_pingpong_interleaved_matches_pp1(stage):
     s3 = stage(3)
     torch.testing.assert_close(s3(None, pos_a, out_2b_a), expected_a)
     torch.testing.assert_close(s3(None, pos_b, out_2b_b), expected_b)
+
+
+@torch.no_grad()
+def test_pp4_pingpong_gathered_kv_isolated_and_pp1_token_gated(monkeypatch):
+    """Interleaved PP4 Phase 0 visits must not clobber mb0's gathered KV, and
+    PP=1 gates cross-cycle caching to <= 64-token buckets."""
+    pp = SimpleNamespace()
+    monkeypatch.setattr(model, "get_pp_group", lambda: pp)
+    monkeypatch.setattr(model, "current_platform", SimpleNamespace(device_type="cpu"))
+    monkeypatch.setattr(model, "RMSNorm", lambda *a, **k: _Norm())
+    for name in ("VocabParallelEmbedding", "ParallelLMHead", "LogitsProcessor"):
+        monkeypatch.setattr(model, name, nn.Identity)
+
+    consumed_log: list[tuple[int, torch.Tensor | None]] = []
+
+    class _MockMlaLeaf:
+        def __init__(self, slot: int, source_leaf: "_MockMlaLeaf | None" = None):
+            self.slot = slot
+            self.is_loop_source_mla_attn = False
+            self.source_leaf = source_leaf
+
+    class _MockAttn(nn.Module):
+        def __init__(
+            self,
+            slot: int,
+            table: torch.Tensor,
+            *,
+            anchor: int = 0,
+            source_attn: "_MockAttn | None" = None,
+        ):
+            super().__init__()
+            self.table = table
+            self.anchor = anchor
+            src_leaf = None if source_attn is None else source_attn.mla_attn.mla_attn
+            leaf = _MockMlaLeaf(slot, src_leaf)
+            if src_leaf is not None:
+                src_leaf.is_loop_source_mla_attn = True
+            self.mla_attn = SimpleNamespace(mla_attn=leaf)
+
+        def forward(self, positions: torch.Tensor, hidden: torch.Tensor, *_args):
+            rows = self.table[: hidden.shape[0]]
+            if self.anchor:
+                rows.copy_(positions[:, None] + self.anchor)
+            leaf = self.mla_attn.mla_attn
+            if leaf.source_leaf is None:
+                if leaf.__dict__.get("_capture_loop_gathered_kv"):
+                    # Encode microbatch-specific hidden/positions in gathered KV.
+                    g_nope = (
+                        (positions[:, None, None].int() * 100 + leaf.slot)
+                        .expand(positions.shape[0], 4, 2)
+                        .clone()
+                    )
+                    g_rope = g_nope[:, :1, :].clone()
+                    g_lens = torch.full(
+                        (positions.shape[0],), positions.shape[0], dtype=torch.int32
+                    )
+                    leaf.__dict__["_captured_loop_gathered_kv"] = (
+                        *(g_nope.clone() for _ in range(8)),
+                        *(g_rope.clone() for _ in range(8)),
+                        g_lens,
+                    )
+                return rows[:, :1].float() / 100
+            captured = leaf.source_leaf.__dict__.get("_captured_loop_gathered_kv")
+            consumed_log.append(
+                (leaf.slot, None if captured is None else captured[0].clone())
+            )
+            if captured is not None:
+                return captured[0][:, 0, :1].float() / 1000
+            return rows[:, :1].float() / 100
+
+    class _MockSourceLayer(nn.Module):
+        def __init__(self, *, config, prefix, topk_indices_buffer, **_kwargs):
+            super().__init__()
+            self.hidden_size = config.hidden_size
+            self.routed_scaling_factor = 1.0
+            self.layer_idx = int(prefix.rsplit(".", 1)[1])
+            self.self_attn = _MockAttn(
+                self.layer_idx,
+                topk_indices_buffer,
+                anchor=self.layer_idx + 1
+                if config.index_topk_pattern[self.layer_idx] == "F"
+                else 0,
+            )
+            self.input_layernorm = _Norm()
+            self.post_attention_layernorm = _Norm()
+            self.mlp = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+            nn.init.constant_(self.mlp.weight, 0.01)
+
+        def forward(self, positions, hidden_states, residual):
+            if residual is None:
+                residual = hidden_states
+            else:
+                hidden_states, residual = self.input_layernorm(hidden_states, residual)
+            hidden_states = self.self_attn(positions, hidden_states)
+            hidden_states, residual = self.post_attention_layernorm(
+                hidden_states, residual
+            )
+            hidden_states = self.mlp(hidden_states)
+            return hidden_states, residual
+
+    class _MockLaterAttn(_MockAttn):
+        def __init__(self, *, source, prefix, topk_indices_buffer, **_kwargs):
+            slot = int(prefix.split(".")[2])
+            super().__init__(slot, topk_indices_buffer, source_attn=source)
+
+    monkeypatch.setattr(model, "DeepseekV2DecoderLayer", _MockSourceLayer)
+    monkeypatch.setattr(model, "DeepseekV2MLAAttention", _MockAttn)
+    monkeypatch.setattr(model, "GlmLoopLaterCycleMLAAttention", _MockLaterAttn)
+
+    def make_layers(count, layer_fn, prefix):
+        bounds = (0, 4, 8, 16, 18) if pp.world_size == 4 else (0, count)
+        start, end = bounds[pp.rank_in_group : pp.rank_in_group + 2]
+        return (
+            start,
+            end,
+            nn.ModuleList(
+                layer_fn(prefix=f"{prefix}.{i}")
+                if start <= i < end
+                else model.PPMissingLayer()
+                for i in range(count)
+            ),
+        )
+
+    monkeypatch.setattr(model, "make_layers", make_layers)
+
+    def build(rank, size=4):
+        pp.rank_in_group, pp.world_size = rank, size
+        pp.is_first_rank, pp.is_last_rank = rank == 0, rank == size - 1
+        cfg = SimpleNamespace(**build_config(full=False))
+        cfg.hidden_size, cfg.rms_norm_eps = 4, 1e-6
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=cfg),
+            quant_config=None,
+            parallel_config=SimpleNamespace(
+                eplb_config=SimpleNamespace(num_redundant_experts=0)
+            ),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=128),
+            compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
+        )
+        lm = model.GlmLoopForCausalLM(vllm_config=config)
+        for i, gate in enumerate(lm.model.loop_damp_gates):
+            nn.init.constant_(gate.weight, 0.1)
+            nn.init.constant_(gate.bias, i - 0.5)
+        return lm
+
+    # 1. PP=4 ping-pong isolation: Phase0(A) -> Phase0(B) -> Phase1(A) -> Phase1(B)
+    s1 = build(1, 4)
+    assert len(s1.model._local_loop_source_mlas) == 2
+    pos_a = torch.arange(1, 17)  # 16 rows (8-aligned)
+    pos_b = torch.arange(20, 28)  # 8 rows (8-aligned)
+    in_a = _pack(torch.ones((16, 4)))
+    in_b = _pack(torch.ones((8, 4)) * 2)
+
+    out_0a, saved_topk_a = s1.forward_pp4_phase0(None, pos_a, in_a)
+    saved_gkv_a = s1.model.pop_pp4_gathered_kv(out_0a)
+    assert len(saved_gkv_a) == 34  # 2 layers x (8 nope + 8 rope + 1 lens)
+
+    out_0b, saved_topk_b = s1.forward_pp4_phase0(None, pos_b, in_b)
+    saved_gkv_b = s1.model.pop_pp4_gathered_kv(out_0b)
+    assert len(saved_gkv_b) == 34
+
+    # Non-8-aligned rows cleanly skip 8-slot gathered-KV export without error.
+    out_odd, _ = s1.forward_pp4_phase0(None, torch.arange(7), _pack(torch.ones((7, 4))))
+    assert s1.model.pop_pp4_gathered_kv(out_odd) == {}
+
+    # Ephemeral state must be clean between visits.
+    for mla in s1.model._local_loop_source_mlas:
+        assert "_captured_loop_gathered_kv" not in mla.__dict__
+
+    consumed_log.clear()
+    s1.model.restore_pp4_topk(saved_topk_a, 16)
+    p1_in_a = _pack(_sum(out_0a), out_0a)
+    p1_in_a.tensors.update(saved_gkv_a)
+    s1.forward_pp4_phase1(pos_a, p1_in_a)
+
+    s1.model.restore_pp4_topk(saved_topk_b, 8)
+    p1_in_b = _pack(_sum(out_0b), out_0b)
+    p1_in_b.tensors.update(saved_gkv_b)
+    s1.forward_pp4_phase1(pos_b, p1_in_b)
+
+    assert [slot for slot, _ in consumed_log] == [10, 11, 10, 11]
+    assert consumed_log[0][1] is not None and consumed_log[0][1].shape[0] == 16
+    assert int(consumed_log[0][1][0, 0, 0]) == 1 * 100 + 4
+    assert consumed_log[2][1] is not None and consumed_log[2][1].shape[0] == 8
+    assert int(consumed_log[2][1][0, 0, 0]) == 20 * 100 + 4
+
+    # 2. PP=1 token bucket gate: T=48 caches gathered KV, T=128 (>64) skips caching.
+    pp1 = build(0, 1)
+    consumed_log.clear()
+    pp1(None, torch.arange(48), inputs_embeds=torch.ones((48, 4)))
+    assert len(consumed_log) == 6 and all(t is not None for _, t in consumed_log)
+
+    consumed_log.clear()
+    pp1(None, torch.arange(128), inputs_embeds=torch.ones((128, 4)))
+    assert len(consumed_log) == 6 and all(t is None for _, t in consumed_log)
