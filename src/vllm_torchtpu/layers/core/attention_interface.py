@@ -535,6 +535,7 @@ def sharded_ragged_paged_attention(
             )
             bkv = min(bs["bkv_sz"], cap_tokens)
             bkv_csz = min(bs["bkv_csz"], bkv)
+            bkv = max(bkv_csz, (bkv // bkv_csz) * bkv_csz)
             return (bs["bq_sz"], bkv, bs["bq_csz"], bkv_csz)
 
         block_kwargs["d_block_sizes"] = _capped(rpa_default.RpaCase.DECODE)
