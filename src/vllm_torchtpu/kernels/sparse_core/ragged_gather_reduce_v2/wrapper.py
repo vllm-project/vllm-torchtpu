@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import dataclasses
 import functools
 
 import jax
@@ -24,6 +25,9 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2 import (
     kernel,
     memory_ref,
 )
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def _fallback_implementation(
@@ -131,13 +135,15 @@ def main_kernel(
     )
 
 
-@jax.jit(static_argnames=("reduce_group_size",))
+@jax.jit(static_argnames=("reduce_group_size", "direct_bf16"))
 def ragged_gather_reduce_v2(
     x: jax.Array,
     indices: jax.Array,
     topk_weights: jax.Array,
     valid_rows_mask: jax.Array,
     reduce_group_size: int,
+    *,
+    direct_bf16: bool = False,
 ) -> jax.Array:
     """Gathers ``x`` by ``indices``, weights and masks, then reduces by group.
 
@@ -147,6 +153,9 @@ def ragged_gather_reduce_v2(
       topk_weights: 1-D per-row weights, ``(input_size,)``.
       valid_rows_mask: 1-D bool mask of valid gathered rows, ``(input_size,)``.
       reduce_group_size: number of consecutive rows summed into one output row.
+      direct_bf16: emit packed BF16 output pairs directly (pads partitions to
+        16 rows; falls back to FP32 with a once-logged warning on non-BF16 or
+        non-positive ``output_size``).
 
     Returns:
       Reduced output, ``(input_size // reduce_group_size, hidden_size)``.
@@ -161,6 +170,7 @@ def ragged_gather_reduce_v2(
         core_axis_name="core",
         subcore_axis_name="subcore",
         tpu_info=pltpu.get_tpu_info(),
+        direct_bf16=direct_bf16,
     )
 
     # Step 2: Fallback to compiler version if needed.
@@ -169,16 +179,39 @@ def ragged_gather_reduce_v2(
             x, indices, topk_weights, valid_rows_mask, reduce_group_size
         )
 
+    use_direct_bf16 = direct_bf16
+    if use_direct_bf16:
+        reason = cfg.direct_bf16_unsupported_reason()
+        if reason is not None:
+            logger.warning_once(
+                "ragged_gather_reduce_v2 direct_bf16 disabled; falling back "
+                "to float32 output path (%s).",
+                reason,
+            )
+            use_direct_bf16 = False
+            cfg = dataclasses.replace(cfg, direct_bf16=False)
+
     # Step 3: Pre-process inputs (weights, padding, sort by validity).
     # Simplify topk gather by using fp32 and ensure data is always word aligned.
     topk_weights_f32 = topk_weights.astype(jnp.float32)
 
-    # Pad the input so each row partition holds a whole number of reduce
-    # groups; no group is then split across two physical cores.
-    valid_rows_mask = jnp.pad(
-        valid_rows_mask,
-        (0, cfg.padded_input_size - cfg.input_size),
-        constant_values=False,
+    # Pad all three buffers to padded_input_size so trailing indirect gathers
+    # on dense last partitions stay in bounds (disable_bounds_checks=True).
+    pad_len = cfg.padded_input_size - cfg.input_size
+    if pad_len > 0:
+        indices = jnp.pad(indices, (0, pad_len), constant_values=0)
+        topk_weights_f32 = jnp.pad(topk_weights_f32, (0, pad_len), constant_values=0.0)
+        valid_rows_mask = jnp.pad(valid_rows_mask, (0, pad_len), constant_values=False)
+
+    assert (
+        indices.shape[0]
+        == topk_weights_f32.shape[0]
+        == valid_rows_mask.shape[0]
+        == cfg.padded_input_size
+    ), (
+        "indices, topk_weights_f32, and valid_rows_mask must match "
+        f"padded_input_size={cfg.padded_input_size} (got {indices.shape[0]}, "
+        f"{topk_weights_f32.shape[0]}, {valid_rows_mask.shape[0]})"
     )
 
     scalar, mask = _preprocess_scalar_data(indices, valid_rows_mask, cfg)
@@ -191,16 +224,24 @@ def ragged_gather_reduce_v2(
         subcore_axis_name=cfg.subcore_axis_name,
     )
 
-    # The output gets one extra row: the kernel's garbage scatter destination.
+    # FP32 appends one garbage scatter row; direct_bf16 skips non-final writes.
+    out_type = (
+        jax.ShapeDtypeStruct(
+            (cfg.padded_out_rows, cfg.aligned_hidden_size), jnp.bfloat16
+        )
+        if use_direct_bf16
+        else jax.ShapeDtypeStruct(
+            (cfg.padded_out_rows + 1, cfg.aligned_hidden_size), jnp.float32
+        )
+    )
+    kernel_name = (
+        "sc_ragged_gather_reduce_v2_bf16"
+        if use_direct_bf16
+        else "sc_ragged_gather_reduce_v2"
+    )
     out = core_map_helper.kernel(
         functools.partial(main_kernel, cfg=cfg),
-        out_type=jax.ShapeDtypeStruct(
-            (
-                cfg.padded_input_size // reduce_group_size + 1,
-                cfg.aligned_hidden_size,
-            ),
-            jnp.float32,
-        ),
+        out_type=out_type,
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=True,
             disable_bounds_checks=True,
@@ -208,8 +249,11 @@ def ragged_gather_reduce_v2(
         ),
         scratch_types=(memory_ref.ScratchRef.create_scratch_types(cfg),),
         mesh=vector_mesh,
-        name="sc_ragged_gather_reduce_v2",
+        name=kernel_name,
     )(scalar, x, topk_weights_f32)
+
+    if use_direct_bf16:
+        return out[: cfg.output_size, : cfg.hidden_size]
 
     # Step 5: Post-process the output (drop padding, zero empty groups, cast).
     out = out[: cfg.output_size, : cfg.hidden_size]

@@ -53,28 +53,35 @@ class ScratchRef:
     prev_dst_val_vmem: Any
     out_vmem: Any
     sem: Any
+    is_odd_vmem: Any = None
+    dma_valid_vmem: Any = None
 
     @classmethod
     def create_scratch_types(cls, cfg: config.Config) -> Any:
         num_simd_lanes = cfg.sc_info.num_lanes
         indices_vmem = pltpu.VMEM((cfg.row_chunk_size,), jnp.int32)
+        prev_shape = (
+            (2, cfg.num_col_chunks, cfg.col_chunk_size)
+            if cfg.direct_bf16
+            else (cfg.num_col_chunks, cfg.col_chunk_size)
+        )
+        out_dtype = jnp.uint32 if cfg.direct_bf16 else jnp.float32
         return cls(
             num_rows_per_row_partition_vmem=pltpu.VMEM((num_simd_lanes,), jnp.int32),
             next_window_first_row_vmem=pltpu.VMEM((num_simd_lanes,), jnp.int32),
-            prev_iter_last_row_vmem=pltpu.VMEM(
-                (cfg.col_size // cfg.col_chunk_size, cfg.col_chunk_size),
-                jnp.float32,
-            ),
+            prev_iter_last_row_vmem=pltpu.VMEM(prev_shape, jnp.float32),
             prev_dst_row_smem=pltpu.SMEM((1,), jnp.int32),
             sorted_by_validity_vmem=pltpu.VMEM((cfg.window_size,), jnp.int32),
             src_indices_vmem=indices_vmem,
             dst_indices_vmem=indices_vmem,
-            dma_src_row_vmem=indices_vmem,
+            dma_src_row_vmem=None if cfg.direct_bf16 else indices_vmem,
             dma_dst_row_vmem=indices_vmem,
             prev_dst_val_vmem=indices_vmem,
             tw_f32_vmem=pltpu.VMEM((cfg.row_chunk_size,), jnp.float32),
-            out_vmem=pltpu.VMEM((num_simd_lanes, cfg.col_chunk_size), jnp.float32),
+            out_vmem=pltpu.VMEM((num_simd_lanes, cfg.col_chunk_size), out_dtype),
             sem=pltpu.SemaphoreType.DMA((2,)),
+            is_odd_vmem=indices_vmem if cfg.direct_bf16 else None,
+            dma_valid_vmem=indices_vmem if cfg.direct_bf16 else None,
         )
 
 
