@@ -121,6 +121,7 @@ from vllm_torchtpu.core.prefix_aware_scheduler import (
     _TIER_PREEMPTED,
     PrefixAwareScheduler,
     SyncPrefixAwareScheduler,
+    _InflightLoadBudget,
     _int_from_config,
 )
 from vllm_torchtpu.logger import init_logger
@@ -489,7 +490,7 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         self,
         queue: RequestQueue,
         live_ids: set[str],
-        load_slots: list[int] | None,
+        load_budget: _InflightLoadBudget | None,
     ) -> list[tuple[tuple[int, float, float], int, Request, bool]]:
         """Sort ``queue``'s lookahead window in-place and return its admissible
         ``(rank, warmth, request, is_async_ext_load)`` entries in admission
@@ -514,7 +515,7 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             isinstance(self._paw_probe, AsyncExternalPrefixProbe)
             and self._paw_probe.external_loads_are_async
         )
-        check_ext_load = load_slots is not None or async_loads
+        check_ext_load = load_budget is not None or async_loads
         admissible: list[tuple[tuple[int, float, float], int, Request, bool]] = []
         for (rank, warmth), r in scored:
             if self._is_waiting_blocked(r) or (
@@ -522,20 +523,27 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             ):
                 continue
             is_async_ext = False
-            if check_ext_load and self._would_start_external_load(r):
-                if load_slots is not None:
-                    if load_slots[0] <= 0:
-                        continue
-                    load_slots[0] -= 1
-                if async_loads:
-                    step_cache = self._paw_step_has_ext
-                    if step_cache is not None:
-                        is_async_ext = step_cache.get(r.request_id) is True
-                    else:
-                        is_async_ext = (
-                            self._paw_max_probes_per_step <= 0
-                            or self._paw_step_probes < self._paw_max_probes_per_step
+            if check_ext_load:
+                if self._would_start_external_load(r):
+                    if load_budget is not None:
+                        cost_blocks = (
+                            self._estimated_inflight_load_blocks(r)
+                            if self._paw_max_inflight_load_blocks > 0
+                            else 0
                         )
+                        if not load_budget.try_admit(r.request_id, cost_blocks):
+                            continue
+                    if async_loads:
+                        step_cache = self._paw_step_has_ext
+                        if step_cache is not None:
+                            is_async_ext = step_cache.get(r.request_id) is True
+                        else:
+                            is_async_ext = (
+                                self._paw_max_probes_per_step <= 0
+                                or self._paw_step_probes < self._paw_max_probes_per_step
+                            )
+                elif load_budget is not None:
+                    load_budget.clear_if_head(r.request_id)
             admissible.append((rank, warmth, r, is_async_ext))
         return admissible
 
@@ -557,14 +565,12 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         if self.srpt and self._rescue_wait_s > 0:
             self._update_rescue(queues)
         live: set[str] = set()
-        load_slots = (
-            [max(self._paw_max_inflight_loads - self._paw_inflight_loads, 0)]
-            if self._paw_max_inflight_loads > 0
-            else None
+        load_budget = (
+            self._current_inflight_budget() if self._has_inflight_load_cap() else None
         )
         admissible: list[tuple[tuple[int, float, float], int, Request, bool]] = []
         for q in queues:
-            admissible.extend(self._sort_queue_window(q, live, load_slots))
+            admissible.extend(self._sort_queue_window(q, live, load_budget))
         self._prune_external_cache(live)
         # Async external loads consume 0 compute tokens on the load-launching
         # step; `_plan_reserve` adds a single shared 1-token entry trigger for

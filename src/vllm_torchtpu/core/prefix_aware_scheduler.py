@@ -37,6 +37,18 @@ be in flight (`WAITING_FOR_REMOTE_KVS`) concurrently before further external
 load starts are deferred until a gated load completes, preventing offload load
 bursts from pinning HBM and starving write-back staging rows.
 
+With `paw_max_inflight_load_blocks` in additional config (default 0 =
+unlimited), at most that many distinct HBM KV blocks may be pinned by
+concurrent gated in-flight async external loads (including aborted loads whose
+HBM free is delayed until DMA completion). When zero gated blocks are in
+flight, a single request exceeding the cap is still admitted so oversized
+prompts never deadlock; when a request is deferred by the block cap, its
+reservation is persisted across steps so smaller loads cannot starve it. This
+gate is intended for host-offload prefill admission (not composed P/D consumer
+pulls where P/D tokens exceed the offload probe) and is inactive when the
+connector reports no external prefix (e.g. sliding-window or Mamba hybrid
+models).
+
 With `paw_external_probe_refresh_steps` (default 8) and
 `paw_max_probes_per_step` (default 0 = unlimited), external warmth lookups are
 cached for that many steps and capped per step. Once the step probe budget is
@@ -67,10 +79,12 @@ Enable with:
 
 import math
 import time
+from dataclasses import dataclass
 from itertools import chain, islice
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
@@ -99,6 +113,7 @@ from vllm_torchtpu.offload.draft_swa import (
 from vllm_torchtpu.runner.utils import (
     PAW_EXTERNAL_PROBE_REFRESH_STEPS_KEY,
     PAW_EXTERNAL_WEIGHT_KEY,
+    PAW_MAX_INFLIGHT_LOAD_BLOCKS_KEY,
     PAW_MAX_INFLIGHT_LOADS_KEY,
     PAW_MAX_PROBES_PER_STEP_KEY,
     PAW_MAX_WAIT_S_KEY,
@@ -132,6 +147,13 @@ DEFAULT_PAW_EXTERNAL_WEIGHT = 1.0
 # new external-load starts (additional_config PAW_MAX_INFLIGHT_LOADS_KEY;
 # 0 = unlimited).
 DEFAULT_PAW_MAX_INFLIGHT_LOADS = 0
+
+# Maximum total HBM KV blocks pinned by concurrent in-flight async external
+# loads before deferring further external-load starts (additional_config
+# PAW_MAX_INFLIGHT_LOAD_BLOCKS_KEY; 0 = unlimited). When zero gated loads are
+# in flight, a single request exceeding the budget is still admitted to avoid
+# deadlocking oversized prompts.
+DEFAULT_PAW_MAX_INFLIGHT_LOAD_BLOCKS = 0
 
 
 def is_waiting_request_blocked(scheduler: Any, request: Request) -> bool:
@@ -173,6 +195,50 @@ DEFAULT_PAW_MAX_PROBES_PER_STEP = 0
 _HOLD_EXPIRED = float("-inf")
 
 
+@dataclass
+class _InflightLoadBudget:
+    """In-flight external-load gate state shared by admission and reservation."""
+
+    max_loads: int
+    max_blocks: int
+    loads: int = 0
+    blocks: int = 0
+    head: tuple[str, int] | None = None
+
+    def try_admit(self, request_id: str, cost_blocks: int) -> bool:
+        """Attempt to admit an external load, updating counts and head reserve.
+
+        When ``blocks == 0``, a single request exceeding ``max_blocks`` is
+        still admitted so oversized prompts never deadlock. When a request is
+        deferred by ``max_blocks``, the first deferred request becomes ``head``
+        and other loads may backfill only if ``blocks + cost + head_cost <=
+        max_blocks`` so smaller arrivals cannot starve larger or oversized
+        requests across steps.
+        """
+        if self.max_loads > 0 and self.loads >= self.max_loads:
+            return False
+        if self.max_blocks > 0:
+            if self.blocks > 0 and self.blocks + cost_blocks > self.max_blocks:
+                if self.head is None or self.head[0] == request_id:
+                    self.head = (request_id, cost_blocks)
+                return False
+            if (
+                self.head is not None
+                and self.head[0] != request_id
+                and self.blocks + cost_blocks + self.head[1] > self.max_blocks
+            ):
+                return False
+        if self.head is not None and self.head[0] == request_id:
+            self.head = None
+        self.loads += 1
+        self.blocks += cost_blocks
+        return True
+
+    def clear_if_head(self, request_id: str) -> None:
+        if self.head is not None and self.head[0] == request_id:
+            self.head = None
+
+
 if TYPE_CHECKING:
     _PrefixAwareBase = Scheduler
 else:
@@ -191,12 +257,18 @@ class _PrefixAwareMixin(_PrefixAwareBase):
     _paw_external_weight: float = DEFAULT_PAW_EXTERNAL_WEIGHT
     _paw_remote_weight: float | None = None
     _paw_max_inflight_loads: int = DEFAULT_PAW_MAX_INFLIGHT_LOADS
+    _paw_max_inflight_load_blocks: int = DEFAULT_PAW_MAX_INFLIGHT_LOAD_BLOCKS
     _paw_external_probe_refresh_steps: int = DEFAULT_PAW_EXTERNAL_PROBE_REFRESH_STEPS
     _paw_max_probes_per_step: int = DEFAULT_PAW_MAX_PROBES_PER_STEP
     _paw_step_probes: int = 0
     _paw_inflight_loads: int = 0
+    _paw_inflight_load_blocks: int = 0
+    _paw_head_deferred: tuple[str, int] | None = None
+    _paw_pending_charge: tuple[Request, int] | None = None
+    _paw_in_schedule: bool = False
     _paw_gated_load_ids: set[str] | None = None
     _paw_step_has_ext: dict[str, bool] | None = None
+    _paw_step_local_hit: dict[str, int] | None = None
     _paw_probe: ExternalPrefixProbe | None = None
     _paw_probe_cached: ExternalPrefixProbe | None = None
     _paw_eligibility_probe: ExternalPrefixEligibility | None = None
@@ -227,6 +299,9 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         self._paw_external_weight = _external_weight_from_config(self.vllm_config)
         self._paw_remote_weight = _remote_weight_from_config(self.vllm_config)
         self._paw_max_inflight_loads = _max_inflight_loads_from_config(self.vllm_config)
+        self._paw_max_inflight_load_blocks = _max_inflight_load_blocks_from_config(
+            self.vllm_config
+        )
         self._paw_external_probe_refresh_steps = (
             _external_probe_refresh_steps_from_config(self.vllm_config)
         )
@@ -235,8 +310,13 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         )
         self._paw_step_probes = 0
         self._paw_inflight_loads = 0
+        self._paw_inflight_load_blocks = 0
+        self._paw_head_deferred = None
+        self._paw_pending_charge = None
+        self._paw_in_schedule = False
         self._paw_gated_load_ids = set()
         self._paw_step_has_ext = {}
+        self._paw_step_local_hit = {}
         # Before the connector sees the block pool: contiguous_alloc keeps a
         # reference to the free queue this replaces.
         kvm = getattr(self, "kv_cache_manager", None)
@@ -272,13 +352,14 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         logger.info(
             "PrefixAwareScheduler ACTIVE (window=%d, max_wait=%.0fs, "
             "external_weight=%.2f, remote_weight=%.2f, max_inflight_loads=%d, "
-            "probe_refresh_steps=%d, max_probes_per_step=%d, "
-            "connector warmth=%s)",
+            "max_inflight_load_blocks=%d, probe_refresh_steps=%d, "
+            "max_probes_per_step=%d, connector warmth=%s)",
             self.WINDOW,
             self._paw_max_wait_s,
             self._paw_external_weight,
             self._effective_remote_weight(),
             self._paw_max_inflight_loads,
+            self._paw_max_inflight_load_blocks,
             self._paw_external_probe_refresh_steps,
             self._paw_max_probes_per_step,
             self._paw_probe is not None,
@@ -350,6 +431,8 @@ class _PrefixAwareMixin(_PrefixAwareBase):
             return request.num_computed_tokens, 0, 0
         try:
             local = self._local_hit(request)
+            if self._paw_step_local_hit is not None:
+                self._paw_step_local_hit[request.request_id] = local
             if self._sib_hold and self._sib_local is not None:
                 self._sib_local[request.request_id] = local
         except Exception:
@@ -373,7 +456,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                 local_ext = 0
                 remote_ext = 0
         if (
-            self._paw_max_inflight_loads > 0
+            self._has_inflight_load_cap()
             and self._paw_step_has_ext is not None
             and not deferred
         ):
@@ -488,44 +571,173 @@ class _PrefixAwareMixin(_PrefixAwareBase):
     def _waiting_queues(self) -> tuple[RequestQueue, ...]:
         return active_waiting_queues(self)
 
-    def _count_inflight_loads(self) -> int:
-        """Count unfinished async loads admitted through this scheduler's gate.
+    def _has_inflight_load_cap(self) -> bool:
+        return (
+            self._paw_max_inflight_loads > 0 or self._paw_max_inflight_load_blocks > 0
+        )
+
+    def _tokens_to_blocks(self, num_tokens: int) -> int:
+        """Convert token count to HBM blocks across KV cache groups."""
+        if num_tokens <= 0:
+            return 1
+        kvm = self.kv_cache_manager
+        if isinstance(kvm, KVCacheManager):
+            total = sum(
+                cdiv(num_tokens, bs)
+                for bs in kvm.coordinator.group_block_sizes
+                if bs > 0
+            )
+            if total > 0:
+                return total
+        return cdiv(num_tokens, self.block_size) if self.block_size > 0 else 1
+
+    def _current_inflight_budget(self) -> _InflightLoadBudget:
+        return _InflightLoadBudget(
+            max_loads=self._paw_max_inflight_loads,
+            max_blocks=self._paw_max_inflight_load_blocks,
+            loads=self._paw_inflight_loads,
+            blocks=self._paw_inflight_load_blocks,
+            head=self._paw_head_deferred,
+        )
+
+    def _settle_pending_charge(self) -> None:
+        """Refund the previous gated admission if upstream skipped it or
+        admitted it synchronously instead of entering WAITING_FOR_REMOTE_KVS."""
+        pending = self._paw_pending_charge
+        if pending is None:
+            return
+        self._paw_pending_charge = None
+        prev_req, prev_cost = pending
+        if prev_req.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
+            self._paw_inflight_loads = max(self._paw_inflight_loads - 1, 0)
+            self._paw_inflight_load_blocks = max(
+                self._paw_inflight_load_blocks - prev_cost, 0
+            )
+            if self._paw_gated_load_ids is not None:
+                self._paw_gated_load_ids.discard(prev_req.request_id)
+
+    def _count_inflight_loads_and_blocks(self) -> tuple[int, int]:
+        """Count unfinished async loads and their distinct pinned HBM blocks
+        admitted through this scheduler's gate.
 
         Tracks only request IDs that passed this gate so unrelated remote KV
         transfers (such as P/D consumer pulls) are never counted against the
-        host-offload cap. Any ID that did not enter ``WAITING_FOR_REMOTE_KVS``
-        or has since completed is pruned on the next step.
+        host-offload cap. Also retains aborted in-flight loads whose HBM blocks
+        are still pinned awaiting delayed free until transfer completion.
         """
         gated = self._paw_gated_load_ids
         if not gated:
-            return 0
+            return 0, 0
+        count_blocks = self._paw_max_inflight_load_blocks > 0
+        kvm = self.kv_cache_manager
+        has_real_kvm = isinstance(kvm, KVCacheManager)
+        reqs_by_id: dict[str, Request] = self.__dict__.get("requests") or {}
+        if not reqs_by_id:
+            reqs_by_id = {
+                r.request_id: r
+                for r in self.kv_holding_waiting
+                if r.request_id in gated
+            }
         still_loading: set[str] = set()
-        for r in self.kv_holding_waiting:
-            if (
-                r.request_id in gated
-                and r.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-                and r.request_id not in self.finished_recving_kv_req_ids
-            ):
-                still_loading.add(r.request_id)
+        pinned_block_ids: set[int] = set()
+        fallback_blocks = 0
+        for rid in gated:
+            r = reqs_by_id.get(rid)
+            if r is None or rid in self.finished_recving_kv_req_ids:
+                continue
+            is_loading = r.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            is_aborted_holding = False
+            req_block_ids: list[int] | None = None
+            if has_real_kvm and (is_loading or r.is_finished()):
+                req_blocks = kvm.get_blocks(rid)
+                req_block_ids = [
+                    b.block_id for g in req_blocks.blocks for b in g if not b.is_null
+                ]
+                if not is_loading and req_block_ids:
+                    is_aborted_holding = True
+            if not (is_loading or is_aborted_holding):
+                continue
+            still_loading.add(rid)
+            if count_blocks:
+                if req_block_ids:
+                    pinned_block_ids.update(req_block_ids)
+                else:
+                    fallback_blocks += self._tokens_to_blocks(r.num_computed_tokens)
         gated.intersection_update(still_loading)
-        return len(still_loading)
+        return len(still_loading), len(pinned_block_ids) + fallback_blocks
 
     def _refresh_inflight_loads(self) -> None:
         self._paw_step_probes = 0
+        self._paw_pending_charge = None
         self._drop_erased_external_warmth()
         if self._paw_step_has_ext is not None:
             self._paw_step_has_ext.clear()
-        if self._paw_max_inflight_loads > 0:
-            self._paw_inflight_loads = self._count_inflight_loads()
+        if self._paw_step_local_hit is not None:
+            self._paw_step_local_hit.clear()
+        if self._has_inflight_load_cap():
+            (
+                self._paw_inflight_loads,
+                self._paw_inflight_load_blocks,
+            ) = self._count_inflight_loads_and_blocks()
         else:
             self._paw_inflight_loads = 0
+            self._paw_inflight_load_blocks = 0
+        head = self._paw_head_deferred
+        self._paw_head_deferred = None
+        if self._paw_max_inflight_load_blocks > 0 and head is not None:
+            head_id = head[0]
+            reqs = self.__dict__.get("requests")
+            r = reqs.get(head_id) if isinstance(reqs, dict) else None
+            if (
+                r is not None
+                and r.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+                and self.pause_state == PauseState.UNPAUSED
+                and self._would_start_external_load(r)
+                and not (
+                    self._sib_hold
+                    and self._sib_max_s > 0
+                    and self._sibling_held(r, start=False)
+                )
+            ):
+                self._paw_head_deferred = head
+
+    def _estimated_inflight_load_blocks(self, request: Request) -> int:
+        """Estimated HBM blocks ``request`` will pin in
+        ``WAITING_FOR_REMOTE_KVS`` once admitted."""
+        max_prefix = max(request.num_tokens - 1, 1)
+        step_local = self._paw_step_local_hit
+        if step_local is not None and request.request_id in step_local:
+            local = step_local[request.request_id]
+        else:
+            local = self._local_hit(request)
+            if step_local is not None:
+                step_local[request.request_id] = local
+        aligned_local, _ = self._align_local_for_external_lookup(local)
+        cache = self._paw_external_cache
+        if cache is not None:
+            cached = cache.get(request.request_id)
+            if cached is not None and cached[1] == len(request.block_hashes):
+                prev_local, _, prev_ext, _ = cached
+                if prev_ext > 0:
+                    return self._tokens_to_blocks(
+                        min(max(aligned_local, prev_local + prev_ext), max_prefix)
+                    )
+        return self._tokens_to_blocks(max_prefix)
 
     def _would_start_external_load(self, request: Request) -> bool:
-        """Whether admitting ``request`` (WAITING or PREEMPTED with 0 computed
-        tokens) would query the connector for an external prefix load."""
+        """Whether admitting ``request`` (WAITING, PREEMPTED, or a failed
+        WAITING_FOR_REMOTE_KVS ready to promote, with 0 computed tokens) would
+        query the connector for an external prefix load."""
+        ready_status = request.status in (
+            RequestStatus.WAITING,
+            RequestStatus.PREEMPTED,
+        ) or (
+            request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            and request.request_id in self.finished_recving_kv_req_ids
+        )
         if (
             self._paw_probe is None
-            or request.status not in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            or not ready_status
             or request.num_computed_tokens > 0
             or request.skip_reading_prefix_cache
             or self._paw_scoring_broken
@@ -535,15 +747,22 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         step_cache = self._paw_step_has_ext
         if step_cache is not None and request.request_id in step_cache:
             return step_cache[request.request_id]
-        try:
-            local = self._local_hit(request)
-        except Exception:
-            if not self._paw_scoring_broken:
-                self._paw_scoring_broken = True
-                logger.exception(
-                    "PrefixAwareScheduler: warmth scoring failed; falling back to FCFS."
-                )
-            return False
+        step_local = self._paw_step_local_hit
+        if step_local is not None and request.request_id in step_local:
+            local = step_local[request.request_id]
+        else:
+            try:
+                local = self._local_hit(request)
+            except Exception:
+                if not self._paw_scoring_broken:
+                    self._paw_scoring_broken = True
+                    logger.exception(
+                        "PrefixAwareScheduler: warmth scoring failed; "
+                        "falling back to FCFS."
+                    )
+                return False
+            if step_local is not None:
+                step_local[request.request_id] = local
         aligned_local, partial_tail = self._align_local_for_external_lookup(local)
         if not self._can_have_external_prefix(request, aligned_local):
             if step_cache is not None:
@@ -565,6 +784,8 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         return has_ext
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
+        if self._paw_in_schedule:
+            self._settle_pending_charge()
         ready = super()._handle_blocked_waiting_request(request)
         if not ready:
             return False
@@ -573,20 +794,37 @@ class _PrefixAwareMixin(_PrefixAwareBase):
             and self._sib_max_s > 0
             and self._sibling_held(request, start=True)
         ):
+            if (
+                self._paw_head_deferred is not None
+                and self._paw_head_deferred[0] == request.request_id
+            ):
+                self._paw_head_deferred = None
             # Skipped for this step only: it stays at its place in the queue.
             return False
-        if self._paw_max_inflight_loads > 0 and self._would_start_external_load(
-            request
-        ):
-            if self._paw_inflight_loads >= self._paw_max_inflight_loads:
-                return False
-            # Count conservatively for the remainder of this step; if upstream
-            # skips the request later (e.g. LoRA/alloc fail/sync load), the
-            # next step's `_count_inflight_loads` prunes it automatically.
-            self._paw_inflight_loads += 1
-            if self._paw_gated_load_ids is None:
-                self._paw_gated_load_ids = set()
-            self._paw_gated_load_ids.add(request.request_id)
+        if self._has_inflight_load_cap():
+            if self._would_start_external_load(request):
+                cost_blocks = (
+                    self._estimated_inflight_load_blocks(request)
+                    if self._paw_max_inflight_load_blocks > 0
+                    else 0
+                )
+                budget = self._current_inflight_budget()
+                admitted = budget.try_admit(request.request_id, cost_blocks)
+                self._paw_head_deferred = budget.head
+                if not admitted:
+                    return False
+                self._paw_inflight_loads = budget.loads
+                self._paw_inflight_load_blocks = budget.blocks
+                if self._paw_gated_load_ids is None:
+                    self._paw_gated_load_ids = set()
+                self._paw_gated_load_ids.add(request.request_id)
+                if self._paw_in_schedule:
+                    self._paw_pending_charge = (request, cost_blocks)
+            elif (
+                self._paw_head_deferred is not None
+                and self._paw_head_deferred[0] == request.request_id
+            ):
+                self._paw_head_deferred = None
         return True
 
     def _sibling_held(self, request: Request, start: bool = False) -> bool:
@@ -742,6 +980,10 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         local, local_ext, remote_ext = self._prefix_warmth_tiers(request)
         warmth = local + local_ext + remote_ext
         cold_tokens = self._weighted_cold_tokens(request, local, local_ext, remote_ext)
+        head = self._paw_head_deferred
+        if head is not None and head[0] == request.request_id:
+            head_tier = _TIER_PREEMPTED if request.num_preemptions > 0 else _TIER_AGED
+            return (head_tier, -math.inf, request.arrival_time), warmth
         if request.num_preemptions > 0:
             tier = _TIER_PREEMPTED
         elif self._is_aged(request):
@@ -825,7 +1067,12 @@ class _PrefixAwareMixin(_PrefixAwareBase):
 
     def schedule(self, throttle_prefills: bool = False):
         self._promote_all_waiting()
-        return super().schedule(throttle_prefills)
+        self._paw_in_schedule = True
+        try:
+            return super().schedule(throttle_prefills)
+        finally:
+            self._settle_pending_charge()
+            self._paw_in_schedule = False
 
     def _make_cached_request_data(
         self,
@@ -982,6 +1229,15 @@ def _max_inflight_loads_from_config(
     """`paw_max_inflight_loads` from `--additional-config` (default 0 = off)."""
     return _int_from_config(
         vllm_config, PAW_MAX_INFLIGHT_LOADS_KEY, default=default, min_value=0
+    )
+
+
+def _max_inflight_load_blocks_from_config(
+    vllm_config: Any, default: int = DEFAULT_PAW_MAX_INFLIGHT_LOAD_BLOCKS
+) -> int:
+    """`paw_max_inflight_load_blocks` from `--additional-config` (default 0 = off)."""
+    return _int_from_config(
+        vllm_config, PAW_MAX_INFLIGHT_LOAD_BLOCKS_KEY, default=default, min_value=0
     )
 
 
