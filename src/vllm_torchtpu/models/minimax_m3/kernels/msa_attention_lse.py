@@ -21,6 +21,7 @@ output; the work list, page unpacking and masking are shared with it.
 
 import dataclasses
 import functools
+import itertools
 import logging
 import math
 import os
@@ -1006,21 +1007,35 @@ def _kernel(
             pl.when(start >= 0)(row_copy(slot, 0, window).wait)
             copy_rows(group)
 
-    def wait_rows(group, slot, fits):
+    def wait_rows(group, slot, fits, smallest_first=False):
         """Waits for `copy_rows` of `group` (its window's size from the
-        slot's code)."""
-        if windows:
-            code = table_rows[2][2 * slot]
-            for k, n in enumerate(sizes):
-                pl.when(code == k + 1)(row_copy(slot, 0, n).wait)
+        slot's code). `smallest_first`: the smallest window's wait is one
+        branch and every other case sits behind one more (a wait into SMEM
+        is a branch, not a predicated op, so each case costs one when not
+        taken)."""
 
-        @pl.when(jnp.logical_not(fits))
         def _rows():  # one wait per set bit of the row count
             count = work_count_ref[group]
             n = 1
             while n <= pages_per_step:
                 pl.when((count & n) != 0)(row_copy(slot, 0, n * _TABLE_ROW).wait)
                 n *= 2
+
+        code = table_rows[2][2 * slot] if windows else None
+        if smallest_first and windows:
+            pl.when(code == 1)(row_copy(slot, 0, sizes[0]).wait)
+
+            @pl.when(code != 1)
+            def _other():
+                for k, n in enumerate(sizes[1:], 1):
+                    pl.when(code == k + 1)(row_copy(slot, 0, n).wait)
+                pl.when(jnp.logical_not(fits))(_rows)
+
+            return
+        if windows:
+            for k, n in enumerate(sizes):
+                pl.when(code == k + 1)(row_copy(slot, 0, n).wait)
+        pl.when(jnp.logical_not(fits))(_rows)
 
     def row_page(slot, g, key, fits, start):
         word = page_table_lib.word_index(page_table_ref, key)
@@ -1041,6 +1056,7 @@ def _kernel(
         w,
         mode="full",
         sink=None,
+        init=True,
         q_ref=q_ref,
         o_ref=o_ref,
         lse_ref=lse_ref,
@@ -1274,12 +1290,14 @@ def _kernel(
                 scale_ref = scale_buf_ref.at[buffer] if fp4 else None
                 return page, buf_ref.at[buffer], scale_ref
 
-        @pl.when(first & jnp.logical_not(last))
         def _init():
             if not max_free:
                 m_ref[...] = jnp.full_like(m_ref, msa_attention._MASK_VALUE)
             l_ref[...] = jnp.zeros_like(l_ref)
             acc_ref[...] = jnp.zeros_like(acc_ref)
+
+        if init:  # (`_pair_loop`'s groups are their tiles' only ones: none)
+            pl.when(first & jnp.logical_not(last))(_init)
 
         def put(out):  # [H * Bq, D] or [H, Bq, D]
             out = out.reshape(num_heads, block_q, head_dim)
@@ -2138,12 +2156,13 @@ def _pair_loop(
     Pages stream through a ring of ``R`` group slots (the semaphores'),
     group ``g`` in slot ``g % R``, ``A = R - 2`` groups in flight ahead of
     the running ones: when groups ``[w, w + n)`` run, groups ``w + A ..
-    w + A + n - 1`` start. On a ring that `_pair_defers`, a pair reads their
-    page ids inside its width body, where the scheduler hides that scalar
-    work under the MXU chain, and starts their copies at its end, and a
-    group's first `_PAIR_FIXED_PAGES` copies issue as one straight-line block
-    (slots past its count copy its slot 0's page, which the body masks)
-    waited by one wait; a smaller ring starts them ahead of the pair.
+    w + A + n - 1`` start. On a ring that `_pair_defers`, the waits of a
+    pair's pages, their page ids and the start of their copies share its
+    width body's basic block (`pairs_at`: the scheduler hides them under the
+    MXU chain), and a group's first `_PAIR_FIXED_PAGES` copies issue as one
+    straight-line block (slots past its count copy its slot 0's page, which
+    the body masks) waited by one wait; a smaller ring starts them ahead of
+    the pair.
 
     With `rows` ``(copy_rows, wait_rows, row_page, window_ref, row_slots)``
     (`_kernel`'s table-row ring; the table is not in SMEM), group ``g``'s
@@ -2200,7 +2219,7 @@ def _pair_loop(
         """Waits group `group_id`'s table rows and copies those of the group
         `lead` ahead (into the slot of one whose pages started)."""
         row_slot = group_id % row_slots
-        wait_rows(group_id, row_slot, window_ref[2 * row_slot] != 0)
+        wait_rows(group_id, row_slot, window_ref[2 * row_slot] != 0, defer)
         pl.when(group_id + lead < num_groups)(
             functools.partial(copy_rows, group_id + lead)
         )
@@ -2234,13 +2253,27 @@ def _pair_loop(
             page_of=page_of,
         )
 
-    def issue(group_id, ids):
+    def issue(group_id, ids, when=None):
         """Starts group `group_id`'s page copies from its `page_ids`: the
-        first `fixed` slots' as one block, the rest in a loop."""
+        first `fixed` slots' as one block, the rest in a loop. With `when`
+        (a run-time bool), the block's copies are predicated single ops (no
+        branch: they share the caller's basic block) and the rest is returned,
+        for the caller to run later."""
         slot = group_id % ring
         for g, page in enumerate(ids.pages):
             for copy in copies(slot, slot, page, ids.kv_head, g=g):
-                copy.start(priority=g % 2)
+                if when is None:
+                    copy.start(priority=g % 2)
+                else:
+                    pl.when(when)(functools.partial(copy.start, priority=g % 2))
+        if when is None:
+            issue_rest(ids, slot)
+            return None
+        rest = functools.partial(issue_rest, ids, slot)
+        return functools.partial(pl.when(when & (ids.count > fixed)), rest)
+
+    def issue_rest(ids, slot):
+        """`issue`'s copies past the first `fixed` slots, in loops."""
 
         def one(g, queue=0):
             page = ids.page_of(g, work_page_ref[ids.base + g])
@@ -2269,11 +2302,6 @@ def _pair_loop(
 
         jax.lax.fori_loop(ids.count - rest % _START_UNROLL, ids.count, start1, 0)
 
-    def issue_if(group_id, ids):
-        pl.when((group_id < num_groups) & (ids.count > 0))(
-            functools.partial(issue, group_id, ids)
-        )
-
     def start(group_id):
         if rows is not None and defer:
             start_rows(group_id)
@@ -2293,9 +2321,21 @@ def _pair_loop(
     def start_if(group_id):
         pl.when(group_id < num_groups)(functools.partial(start, group_id))
 
-    def wait(group_id):
+    def wait(group_id, width=None):
+        """Waits group `group_id`'s page copies. With `width` (the group holds
+        at most `width` pages), every wait is a predicated single op (no
+        branch) and none waits for pages past `width`."""
         slot = group_id % ring
         count = work_count_ref[group_id]
+        if width is not None:
+            for copy in copies(slot, slot, 0, 0, fixed):
+                pl.when(count > 0)(copy.wait)
+            n = 1
+            while n <= width - fixed:
+                for copy in copies(slot, slot, 0, 0, n):
+                    pl.when((count > fixed) & (((count - fixed) & n) != 0))(copy.wait)
+                n *= 2
+            return
 
         if fixed:
 
@@ -2351,63 +2391,124 @@ def _pair_loop(
         pair_at(lo + 2 * i, i)
         return carry
 
-    def pair_at(w, i):
-        """Groups w, w + 1 (pair i of the step) in one body. With `defer`,
-        the page ids of the two groups `ahead_n` on are read inside it (hidden
-        under its MXU chain) and their copies start at its end."""
-        ahead = (w + ahead_n, w + ahead_n + 1)
-        for nxt in ahead:
-            if not defer:
-                start_if(nxt)
-            elif has_rows:
+    block_q = o_ref.shape[1] // tiles_per_step
+
+    def written(i):
+        tile = b * tiles_per_step + 2 * i
+        on_write(tile, 0, 1)
+        on_write(tile + 1, 0, 1)
+
+    def pair_rows(i):
+        return pl.ds(pl.multiple_of(2 * i * block_q, 2 * block_q), 2 * block_q)
+
+    def store(rows, outs):
+        o_ref[:, rows, :] = jnp.concatenate(
+            [outs[0].pop(), outs[1].pop()], axis=1
+        ).astype(o_ref.dtype)
+
+    def pairs_at(pairs, widths_of):
+        """With `defer`: pairs ``(w, i)`` (groups w, w + 1, pair i of the
+        step) in order, as `pair_at` runs them one at a time. Each pair's
+        softmax, both tiles' in one body, runs in a basic block that also
+        holds the waits of its pages, the page ids of the groups `ahead_n`
+        on and the start of their first copies (predicated ops, so the
+        scheduler hides them under the MXU chain), at the pair's width: a
+        `widths_of` (the pairs' counts -> [(run-time bool, widths), ...],
+        a width per pair, 0 when both its groups are empty) entry whose bool
+        holds, or None: always. The table rows of the groups ahead
+        (`start_rows`, branches) run first, the copies' loops (pages past the
+        first `fixed`) last."""
+        aheads = [(w + ahead_n, w + ahead_n + 1) for w, _ in pairs]
+        if has_rows:
+            for nxt in itertools.chain(*aheads):
                 pl.when(nxt < num_groups)(functools.partial(start_rows, nxt))
+        outs = [([], []) for _ in pairs]
+        rows = [pair_rows(i) for _, i in pairs]
+        gs = [
+            tuple(group(w + t, mode="setup", sink=o[t], init=False) for t in range(2))
+            for (w, _), o in zip(pairs, outs)
+        ]
+        if on_write is not None and _MUTATE_PAIR_WRITE:
+            for _, i in pairs:
+                written(i)
+
+        def block(pair_widths):
+            for (w, _), width in zip(pairs, pair_widths):
+                if width:
+                    wait(w, width)
+                    wait(w + 1, width)
+            ids = [[page_ids(nxt) for nxt in ahead] for ahead in aheads]
+            loops = []
+            for groups, o, out_rows, ahead, nxt_ids, width in zip(
+                gs, outs, rows, aheads, ids, pair_widths
+            ):
+                for g in groups:
+                    g.attend(width, True) if width else g.empty()
+                for nxt, nxt_id in zip(ahead, nxt_ids):
+                    when = (nxt < num_groups) & (nxt_id.count > 0)
+                    loops.append(issue(nxt, nxt_id, when=when))
+                store(out_rows, o)
+            for loop in loops:
+                loop()
+
+        counts = [jnp.maximum(g[0].count, g[1].count) for g in gs]
+        for when, pair_widths in widths_of(counts):
+            if when is None:
+                block(pair_widths)
+            else:
+                pl.when(when)(functools.partial(block, pair_widths))
+        if on_write is not None and not _MUTATE_PAIR_WRITE:
+            for _, i in pairs:
+                written(i)  # one of the branches above stored both tiles
+
+    def one_pair_widths(counts):
+        (count,) = counts
+        out = [(count == 0, (0,))]
+        for k, width in enumerate(widths):
+            fits = count > (widths[k - 1] if k else 0)
+            if width < pages_per_step:
+                fits = fits & (count <= width)
+            out.append((fits, (width,)))
+        return out
+
+    def pair_at(w, i):
+        """Groups w, w + 1 (pair i of the step) in one body (`pairs_at` with
+        `defer`)."""
+        if defer:
+            pairs_at(((w, i),), one_pair_widths)
+            return
+        for nxt in (w + ahead_n, w + ahead_n + 1):
+            start_if(nxt)
         wait(w)
         wait(w + 1)
         outs = ([], [])
         ga = group(w, mode="setup", sink=outs[0])
         gb = group(w + 1, mode="setup", sink=outs[1])
         count = jnp.maximum(ga.count, gb.count)
-        block_q = o_ref.shape[1] // tiles_per_step
-        rows = pl.ds(pl.multiple_of(2 * i * block_q, 2 * block_q), 2 * block_q)
-
-        def written():
-            tile = b * tiles_per_step + 2 * i
-            on_write(tile, 0, 1)
-            on_write(tile + 1, 0, 1)
+        rows = pair_rows(i)
 
         if on_write is not None and _MUTATE_PAIR_WRITE:
-            written()
-
-        def store():
-            o_ref[:, rows, :] = jnp.concatenate(
-                [outs[0].pop(), outs[1].pop()], axis=1
-            ).astype(o_ref.dtype)
+            written(i)
         for k, width in enumerate(widths):
             fits = count > (widths[k - 1] if k else 0)
             if width < pages_per_step:
                 fits = fits & (count <= width)
 
             def both(width=width):
-                ids = [page_ids(nxt) for nxt in ahead] if defer else []
                 ga.attend(width, True)
                 gb.attend(width, True)
-                store()
-                for nxt, nxt_ids in zip(ahead, ids):
-                    issue_if(nxt, nxt_ids)
+                store(rows, outs)
 
             pl.when(fits)(both)
 
         @pl.when(count == 0)
         def _empty():
-            ids = [page_ids(nxt) for nxt in ahead] if defer else []
             ga.empty()
             gb.empty()
-            store()
-            for nxt, nxt_ids in zip(ahead, ids):
-                issue_if(nxt, nxt_ids)
+            store(rows, outs)
 
         if on_write is not None and not _MUTATE_PAIR_WRITE:
-            written()  # one of the branches above stored both tiles
+            written(i)  # one of the branches above stored both tiles
 
     if tiles_per_step % 2:  # no pairs in a step
         jax.lax.fori_loop(lo, hi, one_by_one, 0)
