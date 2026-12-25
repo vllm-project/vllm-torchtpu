@@ -79,6 +79,11 @@ STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
 
+# Opt-in fast reasoning-token counting without delta rebuilds
+# (core/reasoning_count_patch.py). Host-only; listed in
+# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+REASONING_COUNT_FAST_KEY = "tpu_reasoning_count_fast"
+
 
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
     if vllm_config is None:

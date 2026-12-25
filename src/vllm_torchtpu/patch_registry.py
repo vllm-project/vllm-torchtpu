@@ -100,6 +100,13 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_sequence_parallel_moe_admission", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),
     Patch("vllm_torchtpu:_patch_moe_explicit_pcp_collectives", _ACTIVE),
+    # TODO(vllm-project/vllm#77244): Remove this patch once the pinned vLLM
+    # skips delta rebuilds in ParserEngineReasoningAdapter.count_reasoning_tokens.
+    Patch(
+        "vllm_torchtpu.core.reasoning_count_patch:patch_reasoning_count_fast",
+        _ACTIVE,
+        vllm_config=True,
+    ),
     # KV cache, scheduling, and offloading.
     Patch("vllm_torchtpu:_patch_vllm_compact_mamba_streaming_input", _ACTIVE),
     Patch(
