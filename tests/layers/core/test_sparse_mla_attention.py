@@ -576,6 +576,416 @@ class SparseMlaAttentionTest(parameterized.TestCase):
         )
         self._check(output, expected, valid)
 
+    @parameterized.named_parameters(
+        dict(testcase_name="small_decode_t16", num_tokens=16, num_heads=16, topk=128),
+        dict(testcase_name="multi_chunk_t256", num_tokens=256, num_heads=16, topk=128),
+        dict(
+            testcase_name="glm_prefill_t1024",
+            num_tokens=1024,
+            num_heads=64,
+            topk=2048,
+        ),
+    )
+    def test_unified_gathered_kv_reuse_matches_prefix_read_dcp1(
+        self, num_tokens, num_heads, topk
+    ):
+        """Cycle-1 Bank A from cached gathered KV matches unified prefix read."""
+        self._require_tpu()
+        page_size = 1024
+        num_pages = 8
+        total_tokens = num_pages * page_size
+        unified_spec = SparseMLAKVCacheSpec.create(
+            KVCacheType.UNIFIED,
+            KVCacheLayout.SPARSECORE,
+            num_pages,
+            page_size,
+            LKV_DIM + ROPE_DIM,
+            KV_PACKING,
+            rope_dim=ROPE_DIM,
+        )
+        mesh = self._make_mesh()
+        rng = np.random.default_rng(20261225 + num_tokens)
+        kv_cache = jnp.asarray(
+            rng.integers(0, 100, size=unified_spec.shape, dtype=np.uint32)
+        )
+        ql_nope_0 = jnp.asarray(
+            rng.standard_normal((num_tokens, num_heads, LKV_DIM)).astype(np.float32),
+            dtype=jnp.bfloat16,
+        )
+        q_pe_0 = jnp.asarray(
+            rng.standard_normal((num_tokens, num_heads, ROPE_DIM)).astype(np.float32),
+            dtype=jnp.bfloat16,
+        )
+        ql_nope_1 = jnp.asarray(
+            rng.standard_normal((num_tokens, num_heads, LKV_DIM)).astype(np.float32),
+            dtype=jnp.bfloat16,
+        )
+        q_pe_1 = jnp.asarray(
+            rng.standard_normal((num_tokens, num_heads, ROPE_DIM)).astype(np.float32),
+            dtype=jnp.bfloat16,
+        )
+        kv_c_fp8 = _quantize_fp8(
+            rng.standard_normal((num_tokens, LKV_DIM)).astype(np.float32),
+            self.k_scale,
+        )
+        k_pe_fp8 = _quantize_fp8(
+            rng.standard_normal((num_tokens, ROPE_DIM)).astype(np.float32),
+            self.k_scale,
+        )
+        active_tokens = num_tokens - 2
+        seq_lens = jnp.array([total_tokens - page_size], dtype=jnp.int32)
+        block_tables = jnp.arange(num_pages, dtype=jnp.int32)
+        query_start_loc = jnp.array([0, active_tokens], dtype=jnp.int32)
+        distribution = jnp.array([0, 1, 1], dtype=jnp.int32)
+
+        topk_np = np.full((num_tokens, topk), -1, dtype=np.int32)
+        for t in range(active_tokens):
+            count = max(1, topk - (t % 5) * 7)
+            topk_np[t, :count] = rng.choice(int(seq_lens[0]), size=count, replace=False)
+        # Exercise an empty row (raw_kv_lens == 0 -> LSE must be -inf).
+        topk_np[active_tokens - 1, :] = -1
+        topk_idx = jnp.asarray(topk_np, dtype=jnp.int32)
+
+        ref_cache, ref_out0 = attention_interface.sparse_mla_attention_unified(
+            ql_nope_0,
+            q_pe_0,
+            kv_c_fp8,
+            k_pe_fp8,
+            kv_cache,
+            topk_idx,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            distribution,
+            mesh,
+            unified_spec,
+            sm_scale=self.sm_scale,
+            k_scale=self.k_scale,
+            tune_glm52=True,
+        )
+        ref_out1, ref_lse1 = attention_interface.sparse_mla_attention_unified(
+            ql_nope_1,
+            q_pe_1,
+            None,
+            None,
+            ref_cache,
+            topk_idx,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            distribution,
+            mesh,
+            unified_spec,
+            sm_scale=self.sm_scale,
+            k_scale=self.k_scale,
+            tune_glm52=True,
+            skip_kv_update=True,
+            return_lse=True,
+        )
+
+        (
+            got_cache,
+            got_out0,
+            g_nope_slots,
+            g_rope_slots,
+            g_lens,
+        ) = attention_interface.sparse_mla_attention_unified(
+            ql_nope_0,
+            q_pe_0,
+            kv_c_fp8,
+            k_pe_fp8,
+            kv_cache,
+            topk_idx,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            distribution,
+            mesh,
+            unified_spec,
+            sm_scale=self.sm_scale,
+            k_scale=self.k_scale,
+            tune_glm52=True,
+            return_gathered_kv=True,
+        )
+        self.assertEqual(len(g_nope_slots), attention_interface.GATHERED_KV_SLOTS)
+        self.assertEqual(len(g_rope_slots), attention_interface.GATHERED_KV_SLOTS)
+        self.assertEqual(
+            g_nope_slots[0].shape,
+            (num_tokens, topk // attention_interface.GATHERED_KV_SLOTS, 128),
+        )
+        self.assertEqual(
+            g_rope_slots[0].shape,
+            (num_tokens, (topk // 4) // attention_interface.GATHERED_KV_SLOTS, 128),
+        )
+        got_out1, got_lse1 = attention_interface.sparse_mla_from_gathered_kv(
+            ql_nope_1,
+            q_pe_1,
+            g_nope_slots,
+            g_rope_slots,
+            g_lens,
+            query_start_loc,
+            distribution,
+            mesh,
+            sm_scale=self.sm_scale,
+            k_scale=self.k_scale,
+            tune_glm52=True,
+        )
+
+        np.testing.assert_array_equal(np.asarray(got_cache), np.asarray(ref_cache))
+        np.testing.assert_allclose(
+            np.asarray(got_out0, np.float32)[: active_tokens - 1],
+            np.asarray(ref_out0, np.float32)[: active_tokens - 1],
+            rtol=1e-3,
+            atol=1e-3,
+        )
+        np.testing.assert_allclose(
+            np.asarray(got_out1, np.float32)[: active_tokens - 1],
+            np.asarray(ref_out1, np.float32)[: active_tokens - 1],
+            rtol=1e-3,
+            atol=1e-3,
+        )
+        np.testing.assert_allclose(
+            np.asarray(got_lse1, np.float32)[: active_tokens - 1],
+            np.asarray(ref_lse1, np.float32)[: active_tokens - 1],
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        self.assertTrue(np.all(np.isneginf(np.asarray(got_lse1)[active_tokens - 1])))
+
+    @pytest.mark.multichip
+    @parameterized.named_parameters(
+        dict(testcase_name="dcp2_t16", num_tokens=16),
+        dict(testcase_name="dcp2_mtp5_t48", num_tokens=48),
+    )
+    def test_unified_gathered_kv_reuse_matches_prefix_read_dcp2(self, num_tokens):
+        """DCP=2 Cycle-1 Bank A from cached gathered KV matches prefix read."""
+        self._require_tpu()
+        if len(jax.local_devices()) < 2:
+            self.skipTest("DCP=2 test requires at least 2 TPU devices.")
+        dcp_size = 2
+        interleave_size = 4
+        topk = 2048
+        num_heads = 64
+        page_size = 1024
+        num_pages = 8
+        unified_spec = SparseMLAKVCacheSpec.create(
+            KVCacheType.UNIFIED,
+            KVCacheLayout.SPARSECORE,
+            num_pages,
+            page_size,
+            LKV_DIM + ROPE_DIM,
+            KV_PACKING,
+            rope_dim=ROPE_DIM,
+        )
+        mesh = jax.sharding.Mesh(
+            np.array(jax.local_devices()[:dcp_size]),
+            (streamindex_topk.DCP_AXIS_NAME,),
+        )
+        sharded_cache = jax.sharding.NamedSharding(
+            mesh, jax.sharding.PartitionSpec(streamindex_topk.DCP_AXIS_NAME)
+        )
+        replicated = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+
+        rng = np.random.default_rng(20261226 + num_tokens)
+        raw_cache = rng.integers(
+            0,
+            100,
+            size=(dcp_size * unified_spec.shape[0], *unified_spec.shape[1:]),
+            dtype=np.uint32,
+        )
+        kv_cache = jax.device_put(raw_cache, sharded_cache)
+        ql_nope_0 = jax.device_put(
+            jnp.asarray(
+                rng.standard_normal((num_tokens, num_heads, LKV_DIM)).astype(
+                    np.float32
+                ),
+                dtype=jnp.bfloat16,
+            ),
+            replicated,
+        )
+        q_pe_0 = jax.device_put(
+            jnp.asarray(
+                rng.standard_normal((num_tokens, num_heads, ROPE_DIM)).astype(
+                    np.float32
+                ),
+                dtype=jnp.bfloat16,
+            ),
+            replicated,
+        )
+        ql_nope_1 = jax.device_put(
+            jnp.asarray(
+                rng.standard_normal((num_tokens, num_heads, LKV_DIM)).astype(
+                    np.float32
+                ),
+                dtype=jnp.bfloat16,
+            ),
+            replicated,
+        )
+        q_pe_1 = jax.device_put(
+            jnp.asarray(
+                rng.standard_normal((num_tokens, num_heads, ROPE_DIM)).astype(
+                    np.float32
+                ),
+                dtype=jnp.bfloat16,
+            ),
+            replicated,
+        )
+        kv_c_fp8 = jax.device_put(
+            _quantize_fp8(
+                rng.standard_normal((num_tokens, LKV_DIM)).astype(np.float32),
+                self.k_scale,
+            ),
+            replicated,
+        )
+        k_pe_fp8 = jax.device_put(
+            _quantize_fp8(
+                rng.standard_normal((num_tokens, ROPE_DIM)).astype(np.float32),
+                self.k_scale,
+            ),
+            replicated,
+        )
+        seq_lens = jax.device_put(jnp.array([4096], dtype=jnp.int32), replicated)
+        block_tables = jax.device_put(
+            jnp.arange(num_pages, dtype=jnp.int32), replicated
+        )
+        query_start_loc = jax.device_put(
+            jnp.array([0, num_tokens], dtype=jnp.int32), replicated
+        )
+        distribution = jax.device_put(jnp.array([0, 1, 1], dtype=jnp.int32), replicated)
+
+        # Prefix-packed rank-local Top-K (~1024 valid entries per rank, plus an
+        # empty row on rank 1 to exercise owns == False -> -inf LSE).
+        local_topk_np = np.full((dcp_size * num_tokens, topk), -1, dtype=np.int32)
+        for r in range(dcp_size):
+            for t in range(num_tokens):
+                row = r * num_tokens + t
+                if r == 1 and t == num_tokens - 1:
+                    continue
+                cnt = 1000 + (t % 7) * 8
+                local_topk_np[row, :cnt] = rng.choice(2048, size=cnt, replace=False)
+        local_topk = jax.device_put(
+            local_topk_np,
+            jax.sharding.NamedSharding(
+                mesh, jax.sharding.PartitionSpec(streamindex_topk.DCP_AXIS_NAME, None)
+            ),
+        )
+
+        ref_cache, ref_out0, ref_lse0 = (
+            attention_interface.sparse_mla_attention_dcp_unified(
+                ql_nope_0,
+                q_pe_0,
+                kv_c_fp8,
+                k_pe_fp8,
+                kv_cache,
+                local_topk,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                distribution,
+                mesh,
+                unified_spec,
+                sm_scale=self.sm_scale,
+                k_scale=self.k_scale,
+                dcp_size=dcp_size,
+                interleave_size=interleave_size,
+                tune_glm52=True,
+            )
+        )
+        ref_out1, ref_lse1 = attention_interface.sparse_mla_attention_dcp_unified(
+            ql_nope_1,
+            q_pe_1,
+            None,
+            None,
+            ref_cache,
+            local_topk,
+            None,
+            block_tables,
+            query_start_loc,
+            distribution,
+            mesh,
+            unified_spec,
+            sm_scale=self.sm_scale,
+            k_scale=self.k_scale,
+            dcp_size=dcp_size,
+            interleave_size=interleave_size,
+            tune_glm52=True,
+            skip_kv_update=True,
+        )
+
+        (
+            got_cache,
+            got_out0,
+            got_lse0,
+            g_nope,
+            g_rope,
+            g_lens,
+        ) = attention_interface.sparse_mla_attention_dcp_unified(
+            ql_nope_0,
+            q_pe_0,
+            kv_c_fp8,
+            k_pe_fp8,
+            kv_cache,
+            local_topk,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            distribution,
+            mesh,
+            unified_spec,
+            sm_scale=self.sm_scale,
+            k_scale=self.k_scale,
+            dcp_size=dcp_size,
+            interleave_size=interleave_size,
+            tune_glm52=True,
+            return_gathered_kv=True,
+        )
+        got_out1, got_lse1 = attention_interface.sparse_mla_dcp_from_gathered_kv(
+            ql_nope_1,
+            q_pe_1,
+            g_nope,
+            g_rope,
+            g_lens,
+            query_start_loc,
+            distribution,
+            mesh,
+            sm_scale=self.sm_scale,
+            k_scale=self.k_scale,
+            dcp_size=dcp_size,
+            interleave_size=interleave_size,
+            tune_glm52=True,
+        )
+
+        np.testing.assert_array_equal(np.asarray(got_cache), np.asarray(ref_cache))
+        np.testing.assert_allclose(
+            np.asarray(got_out0, np.float32),
+            np.asarray(ref_out0, np.float32),
+            rtol=1e-3,
+            atol=1e-3,
+        )
+        np.testing.assert_allclose(
+            np.asarray(got_lse0, np.float32),
+            np.asarray(ref_lse0, np.float32),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        valid_rows = np.ones(dcp_size * num_tokens, dtype=bool)
+        valid_rows[dcp_size * num_tokens - 1] = False
+        np.testing.assert_allclose(
+            np.asarray(got_out1, np.float32)[valid_rows],
+            np.asarray(ref_out1, np.float32)[valid_rows],
+            rtol=1e-3,
+            atol=1e-3,
+        )
+        np.testing.assert_allclose(
+            np.asarray(got_lse1, np.float32)[valid_rows],
+            np.asarray(ref_lse1, np.float32)[valid_rows],
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        self.assertTrue(
+            np.all(np.isneginf(np.asarray(got_lse1)[dcp_size * num_tokens - 1]))
+        )
+
 
 @pytest.mark.tpu_test
 class SparseMlaAttentionDcpValidationTest(parameterized.TestCase):

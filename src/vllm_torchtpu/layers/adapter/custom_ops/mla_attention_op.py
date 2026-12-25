@@ -1377,14 +1377,23 @@ class VllmTPUMLAAttention(MLAAttention):
             self.sparse_mla_prefix_read_lse_op = (
                 impl._build_sparse_mla_prefix_read_lse_op(self)
             )
+            self.sparse_mla_gathered_prefix_lse_op = (
+                impl._build_sparse_mla_gathered_prefix_lse_op(self)
+            )
             self.sparse_mla_window_lse_op = impl._build_sparse_mla_window_lse_op(
                 self, int(self.loop_swa_window or 128)
             )
             dcp_size = getattr(impl, "dcp_size", 1)
             self.sparse_mla_dcp_prefix_read_lse_op = None
+            self.sparse_mla_dcp_gathered_prefix_lse_op = None
             if dcp_size > 1:
                 self.sparse_mla_dcp_prefix_read_lse_op = (
                     impl._build_sparse_mla_dcp_prefix_read_lse_op(
+                        self, dcp_size, impl.dcp_interleave_size
+                    )
+                )
+                self.sparse_mla_dcp_gathered_prefix_lse_op = (
+                    impl._build_sparse_mla_dcp_gathered_prefix_lse_op(
                         self, dcp_size, impl.dcp_interleave_size
                     )
                 )
@@ -1485,13 +1494,24 @@ class VllmTPUMLAAttention(MLAAttention):
             self, q_scale=q_scale, k_scale=k_scale, v_scale=v_scale
         )
         self.sparse_mla_op = impl._build_sparse_mla_op(self)
+        is_loop_source = bool(getattr(self, "is_loop_source_mla_attn", False))
+        self.sparse_mla_export_gathered_op = (
+            impl._build_sparse_mla_export_gathered_op(self) if is_loop_source else None
+        )
 
         dcp_size = getattr(impl, "dcp_size", 1)
         self.sparse_mla_dcp_op = None
+        self.sparse_mla_dcp_export_gathered_op = None
         if dcp_size > 1:
             self.sparse_mla_dcp_op = impl._build_sparse_mla_dcp_op(
                 self, dcp_size, impl.dcp_interleave_size
             )
+            if is_loop_source:
+                self.sparse_mla_dcp_export_gathered_op = (
+                    impl._build_sparse_mla_dcp_export_gathered_op(
+                        self, dcp_size, impl.dcp_interleave_size
+                    )
+                )
         self.pcp_write_split_op = None
         self.pcp_prefill_op = None
         if getattr(impl, "pcp_kv_gather", False):
