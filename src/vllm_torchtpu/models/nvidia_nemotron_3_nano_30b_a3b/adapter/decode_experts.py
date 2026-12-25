@@ -37,6 +37,14 @@ The down-projection sums run over a slice instead of the whole intermediate
 dim and are added in the all-reduce, and the kernel scales the activation by
 the routing weight (see its numerics note), so outputs are not bit-identical
 to the EP path.
+
+Larger steps also read the copy for the few experts their tokens pick most
+(`hot_experts_of`, `HOT_EXPERTS` per layer). Under EP the rank holding a hot
+expert computes all of its rows; on random-token prompts one expert can take
+most of a layer's tokens, more than an EP rank's mean share of the routed rows,
+which no placement of whole experts can spread. Every rank runs those experts
+densely over all tokens on its slice, beside the shared expert
+(`shared_and_hot_experts`), and the EP path skips their pairs.
 """
 
 import functools
@@ -85,6 +93,17 @@ SLICE_ALIGN = 16
 LANES = 128
 
 _OPS: dict[tuple, Any] = {}
+
+# Per MoE layer (decoder layer index), how many of its most-picked experts a
+# large step runs on the copy; other layers keep them on the EP path. Dense
+# compute of 3 experts over all tokens costs every rank ~60 us per layer at
+# 8192 tokens; it pays in the layers whose hottest experts each take more of a
+# step's routed rows than an EP rank's mean share on the bench's random-token
+# prompts (served capture, all 8 TensorCores, layer by layer with 3 and with
+# none). Fitted together with expert_placement_tp8_ep8.json, which balances
+# the rows these layers leave on the EP path; the layers still take it when
+# that table is not loaded.
+HOT_EXPERTS = dict.fromkeys((15, 17, 20, 22, 24, 27, 29, 31, 34, 36, 47, 49), 3)
 
 
 def _round_up(x: int, align: int) -> int:
@@ -279,6 +298,7 @@ def _moe(
     onehot_moe_permute_threshold: int,
     topk_weights_float32: bool,
     decode_in_layer_op: bool,
+    hot_experts: int = 0,
 ) -> jax.Array:
     decode = (hidden_states, w1_decode, w2_decode, topk_weights, topk_ids)
     if can_use_tp_decode_moe(*decode):
@@ -286,6 +306,9 @@ def _moe(
             # `_layer_body` computes these rows; this result is not read.
             return jnp.zeros_like(hidden_states)
         return tp_decode_moe(*decode)
+    if hot_experts:
+        # `_layer_body` computes the hot experts' pairs on the copy.
+        topk_ids = drop_hot_experts(topk_ids, w1_decode.shape[0], hot_experts)
     return fused_moe_func(
         hidden_states,
         w1,
@@ -312,6 +335,7 @@ def _get_op(
     activation: str,
     topk_weights_float32: bool,
     decode_in_layer_op: bool = False,
+    hot_experts: int = 0,
 ):
     static = {
         "topk": topk,
@@ -320,6 +344,7 @@ def _get_op(
         "onehot_moe_permute_threshold": resolve_onehot_permute_threshold(),
         "topk_weights_float32": topk_weights_float32,
         "decode_in_layer_op": decode_in_layer_op,
+        "hot_experts": hot_experts,
     }
     key = ("moe", *sorted(static.items()))
     op = _OPS.get(key)
@@ -356,6 +381,70 @@ def fused_moe(
 
 
 # ---------------------------------------------------------------------------
+# Large steps: the experts their tokens pick most, on the copy.
+# ---------------------------------------------------------------------------
+def hot_experts_of(topk_ids: jax.Array, num_experts: int, k: int) -> jax.Array:
+    """The k experts this step's tokens pick most ([k] ids). Every rank routes
+    the same tokens, so every rank picks the same experts."""
+    # The counts as a one-hot contraction on the MXU (exact: 0/1 summands in
+    # f32): an 8192-token step's 49k picks reduce 8x faster than on the VPU.
+    picks = jax.nn.one_hot(topk_ids.reshape(-1), num_experts, dtype=jnp.bfloat16)
+    ones = jnp.ones((picks.shape[0],), jnp.bfloat16)
+    counts = jnp.einsum("r,re->e", ones, picks, preferred_element_type=jnp.float32)
+    return lax.top_k(counts, k)[1]
+
+
+def _take(w: jax.Array, ids: jax.Array) -> jax.Array:
+    """w[ids] as one dynamic slice per id: TPU lowers the gather of whole
+    expert slices to a copy of all of `w`."""
+    return jnp.stack(
+        [lax.dynamic_index_in_dim(w, ids[j], keepdims=False) for j in range(len(ids))]
+    )
+
+
+def drop_hot_experts(topk_ids: jax.Array, num_experts: int, k: int) -> jax.Array:
+    """`topk_ids` with the pairs of the experts `hot_experts_of` picks moved to
+    id `num_experts`, which no EP rank holds, so the EP path skips them."""
+    ids = hot_experts_of(topk_ids, num_experts, k)
+    return jnp.where(
+        jnp.any(topk_ids[..., None] == ids, axis=-1), num_experts, topk_ids
+    )
+
+
+def shared_and_hot_experts(
+    x, shared_up_t, shared_down, up, down, topk_weights, topk_ids, ids, *, scale
+):
+    """`shared_expert` plus this rank's partial of experts `ids`' scaled
+    routed output (`scale` x routing weight x expert), run densely over all
+    tokens on its slices of the copy (`up` [E, H, wu], `down` [E, w, H]): a
+    token that did not pick an expert has routing weight 0 for it. The
+    experts' activations, scaled before their bf16 rounding, join the shared
+    expert's in one down projection, so the result is rounded once."""
+    f32 = jnp.float32
+    rows, hidden = x.shape
+    k, w = ids.shape[0], down.shape[1]
+    nt = (((1,), (1,)), ((), ()))
+    u = _round_to_bf16(lax.dot_general(x, shared_up_t, nt, preferred_element_type=f32))
+    a = _round_to_bf16(jnp.square(jnp.maximum(u, 0.0))).astype(jnp.bfloat16)
+    # The up slice is zero past the down slice's w rows.
+    uh = jnp.einsum("th,khn->tkn", x, _take(up, ids), preferred_element_type=f32)
+    uh = uh[..., :w]
+    weight = jnp.sum(
+        jnp.where(topk_ids[..., None] == ids, topk_weights[..., None].astype(f32), 0),
+        axis=1,
+    )
+    ah = jnp.square(jnp.maximum(uh, 0.0)) * (scale * weight)[..., None]
+    acts = jnp.concatenate([a, ah.astype(jnp.bfloat16).reshape(rows, k * w)], axis=1)
+    weights = jnp.concatenate([shared_down, _take(down, ids).reshape(k * w, hidden)])
+    y = _round_to_bf16(jnp.dot(acts, weights, preferred_element_type=f32))
+    return y.astype(jnp.bfloat16)
+
+
+def _round_to_bf16(v):
+    return lax.reduce_precision(v, exponent_bits=8, mantissa_bits=7)
+
+
+# ---------------------------------------------------------------------------
 # The whole MoE layer, its TP all-reduce included (`arm_layer_all_reduce`).
 # ---------------------------------------------------------------------------
 def combine(shared, routed, scale: float):
@@ -385,11 +474,14 @@ def _layer_body(
     max_rows: int,
     tile: int,
     scale: float,
+    hot_experts: int = 0,
 ):
     """One rank's MoE layer output summed over mesh `axis`, inside shard_map.
 
     `routed` is the EP path's routed partial, read only for row counts the
-    copy does not take. As vLLM's MoE runner: the shared expert's partial
+    copy does not take; with `hot_experts`, it leaves out the pairs of the
+    experts `hot_experts_of` picks, which `shared_and_hot_experts` adds. As
+    vLLM's MoE runner: the shared expert's partial
     (`shared_expert` on this rank's `shared_up` [H, S] / `shared_down` [S, H]
     slices),
     bf16(shared + bf16(scale * routed)) (`combine`), then the TP all-reduce of
@@ -421,7 +513,21 @@ def _layer_body(
         return out[:, :hidden]
     if can_use_tp_decode_moe(*decode):
         routed = tp_decode_moe(*decode)
-    shared = shared_expert(hidden_states, shared_up_t, shared_down)
+        shared = shared_expert(hidden_states, shared_up_t, shared_down)
+    elif hot_experts:
+        shared = shared_and_hot_experts(
+            hidden_states,
+            shared_up_t,
+            shared_down,
+            w1_decode,
+            w2_decode,
+            topk_weights,
+            topk_ids,
+            hot_experts_of(topk_ids, w1_decode.shape[0], hot_experts),
+            scale=scale,
+        )
+    else:
+        shared = shared_expert(hidden_states, shared_up_t, shared_down)
     return all_reduce.reduce_rows(
         combine(shared, routed, scale),
         rank,
@@ -433,8 +539,10 @@ def _layer_body(
     )
 
 
-def _layer_op(mesh, n: int, max_rows: int, tile: int, scale: float):
-    key = ("layer", mesh, n, max_rows, tile, scale)
+def _layer_op(
+    mesh, n: int, max_rows: int, tile: int, scale: float, hot_experts: int = 0
+):
+    key = ("layer", mesh, n, max_rows, tile, scale, hot_experts)
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -442,7 +550,13 @@ def _layer_op(mesh, n: int, max_rows: int, tile: int, scale: float):
     specs = (P(axis),) * 9
     sharded = jax.shard_map(
         functools.partial(
-            _layer_body, axis=axis, n=n, max_rows=max_rows, tile=tile, scale=scale
+            _layer_body,
+            axis=axis,
+            n=n,
+            max_rows=max_rows,
+            tile=tile,
+            scale=scale,
+            hot_experts=hot_experts,
         ),
         mesh=mesh,
         in_specs=specs,
@@ -603,6 +717,22 @@ def _shared_expert_refusal(mlp, hidden: int) -> str | None:
     return None
 
 
+def hot_experts_for(layer) -> int:
+    """How many most-picked experts `layer`'s large steps run on the copy:
+    NEMOTRON_H_TP_HOT_EXPERTS when set, else the layer's `HOT_EXPERTS` entry."""
+    from vllm_torchtpu.layers.adapter import expert_placement
+
+    hot = envs.NEMOTRON_H_TP_HOT_EXPERTS
+    if hot is None:
+        hot = HOT_EXPERTS.get(expert_placement.layer_index(layer.layer_name), 0)
+    if hot > layer.global_num_experts:
+        raise ValueError(
+            f"NEMOTRON_H_TP_HOT_EXPERTS={hot}: {layer.layer_name} has "
+            f"{layer.global_num_experts} experts"
+        )
+    return hot
+
+
 def arm_layer_all_reduce(model, decode_all_reduce) -> int:
     """Serve every MoE layer with the decode copy through `LayerForward`,
     whose decode steps run the TP all-reduce in the expert kernel; returns
@@ -629,9 +759,17 @@ def arm_layer_all_reduce(model, decode_all_reduce) -> int:
         if reason is not None:
             logger.info_once("NemotronH MoE layer all-reduce stays apart: %s", reason)
             continue
-        ep_op = _get_op(**getattr(layer, _STATICS_ATTR), decode_in_layer_op=True)
+        hot = hot_experts_for(layer)
+        ep_op = _get_op(
+            **getattr(layer, _STATICS_ATTR), decode_in_layer_op=True, hot_experts=hot
+        )
         layer_op = _layer_op(
-            ar.mesh, ar.n, ar.max_rows, ar.tile, float(runner.routed_scaling_factor)
+            ar.mesh,
+            ar.n,
+            ar.max_rows,
+            ar.tile,
+            float(runner.routed_scaling_factor),
+            hot,
         )
         setattr(runner, RUNNER_FORWARD_ATTR, LayerForward(layer_op, ep_op, ar.rank))
         armed += 1

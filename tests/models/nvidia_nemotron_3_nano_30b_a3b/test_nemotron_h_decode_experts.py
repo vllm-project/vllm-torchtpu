@@ -159,6 +159,28 @@ def test_ep_equal_to_tp_is_eligible(tp8):
 
 
 @pytest.mark.parametrize(
+    ("layer", "env", "hot"), [(15, None, 3), (1, None, 0), (1, 2, 2), (15, 0, 0)]
+)
+def test_the_hot_experts_come_from_the_table_unless_the_env_sets_them(
+    monkeypatch, layer, env, hot
+):
+    monkeypatch.setattr(decode_experts.envs, "NEMOTRON_H_TP_HOT_EXPERTS", env)
+    experts = SimpleNamespace(
+        layer_name=f"model.layers.{layer}.mixer.experts", global_num_experts=128
+    )
+    assert decode_experts.hot_experts_for(experts) == hot
+
+
+def test_more_hot_experts_than_the_layer_has_are_refused(monkeypatch):
+    monkeypatch.setattr(decode_experts.envs, "NEMOTRON_H_TP_HOT_EXPERTS", 129)
+    experts = SimpleNamespace(
+        layer_name="model.layers.15.mixer.experts", global_num_experts=128
+    )
+    with pytest.raises(ValueError, match="NEMOTRON_H_TP_HOT_EXPERTS=129"):
+        decode_experts.hot_experts_for(experts)
+
+
+@pytest.mark.parametrize(
     ("overrides", "reason"),
     [
         ({"use_ep": False}, "expert parallelism is off"),
@@ -322,6 +344,131 @@ def test_the_layer_body_runs_the_all_reduce_in_the_kernel_at_decode_rows(
     )
 
 
+def _skewed_ids(rows, experts=16, topk=3, hot=(5, 9)):
+    """Routing where `hot[0]` takes 3/4 of the tokens and `hot[1]` half."""
+    rng = np.random.default_rng(0)
+    ids = np.stack([rng.choice(experts, topk, replace=False) for _ in range(rows)])
+    for t in range(rows):
+        if t % 4 and hot[0] not in ids[t, 1:]:
+            ids[t, 0] = hot[0]
+        if t % 2 and hot[1] not in ids[t, [0, 2]]:
+            ids[t, 1] = hot[1]
+    return jnp.asarray(ids, jnp.int32)
+
+
+def test_hot_experts_are_the_most_picked():
+    ids = decode_experts.hot_experts_of(_skewed_ids(64), 16, 2)
+    assert list(np.asarray(ids)) == [5, 9]
+
+
+def test_on_tied_counts_the_ep_op_drops_the_experts_the_copy_runs():
+    # Round robin: every expert takes 12 picks, so top_k breaks the tie.
+    flat = jnp.asarray(np.arange(64 * 3).reshape(64, 3) % 16, jnp.int32)
+    ids = np.asarray(decode_experts.hot_experts_of(flat, 16, 3))
+    dropped = np.asarray(decode_experts.drop_hot_experts(flat, 16, 3)) == 16
+    np.testing.assert_array_equal(dropped, np.isin(np.asarray(flat), ids))
+    assert dropped.sum() == 3 * 12
+
+
+def test_the_ep_op_skips_the_pairs_of_the_hot_experts(monkeypatch):
+    seen = {}
+
+    def ep(hidden, w1, w2, *args, **kwargs):
+        seen["ids"] = args[5]
+        return hidden
+
+    monkeypatch.setattr(decode_experts, "fused_moe_func", ep)
+    monkeypatch.setattr(decode_experts, "can_use_tp_decode_moe", lambda *a: False)
+    ids = _skewed_ids(128)
+    tp_w1 = jnp.zeros((16, 1, 1))
+
+    decode_experts._moe(
+        jnp.zeros((128, 4)), None, None, tp_w1, None, None, ids, None,
+        **{**STATIC, "decode_in_layer_op": True, "hot_experts": 2},
+    )  # fmt: skip
+
+    hot = np.isin(np.asarray(ids), [5, 9])
+    np.testing.assert_array_equal(np.asarray(seen["ids"]) == 16, hot)
+    np.testing.assert_array_equal(np.asarray(seen["ids"])[~hot], np.asarray(ids)[~hot])
+
+
+def test_the_ranks_partials_sum_to_the_scaled_hot_experts():
+    """Over the 8 ranks' slices of the copy, what `shared_and_hot_experts`
+    adds to `shared_expert` sums to scale x routing weight x expert output
+    for the given experts' pairs."""
+    torch.manual_seed(0)
+    rows, hidden, inter, experts, shared, scale = 64, 128, 232, 16, 48, 2.5
+    bf16 = torch.bfloat16
+    x = (torch.randn(rows, hidden) * 0.5).to(bf16)
+    up = (torch.randn(experts, hidden, inter) * 0.1).to(bf16)
+    down = (torch.randn(experts, inter, hidden) * 0.1).to(bf16)
+    ups = decode_experts.split_up(up, inter, WORLD)
+    downs = decode_experts.split_down(down, inter, WORLD)
+    shared_up = (torch.randn(WORLD, shared, hidden) * 0.1).to(bf16)
+    shared_down = (torch.randn(WORLD, shared, hidden) * 0.1).to(bf16)
+    ids = _skewed_ids(rows, experts)
+    hot = jnp.asarray([5, 9], jnp.int32)
+    weights = jnp.asarray(np.random.default_rng(1).random((rows, 3)), jnp.bfloat16)
+
+    def j(t):
+        return jnp.asarray(t.float().numpy(), jnp.bfloat16)
+
+    def ranks_sum(fn):
+        return sum(np.asarray(fn(i), np.float64) for i in range(WORLD))
+
+    got = ranks_sum(
+        lambda i: decode_experts.shared_and_hot_experts(
+            j(x),
+            j(shared_up[i]),
+            j(shared_down[i]),
+            j(ups[i]),
+            j(downs[i]),
+            weights,
+            ids,
+            hot,
+            scale=scale,
+        )  # fmt: skip
+    ) - ranks_sum(
+        lambda i: tp_decode_moe_kernel.shared_expert(
+            j(x), j(shared_up[i]), j(shared_down[i])
+        )
+    )
+    xf, upf, downf = (t.double().numpy() for t in (x, up, down))
+    want = 0
+    for e in (5, 9):
+        w = np.where(np.asarray(ids) == e, np.asarray(weights, np.float64), 0).sum(1)
+        want = want + scale * w[:, None] * (np.maximum(xf @ upf[e], 0) ** 2 @ downf[e])
+    np.testing.assert_allclose(got, want, atol=2e-2 * np.abs(want).max())
+
+
+def test_the_layer_body_adds_the_hot_experts_to_the_shared_expert(monkeypatch):
+    """Steps the copy's decode kernel does not take add the hot experts'
+    partial (stubbed to 0.25) in place of the shared expert's (stubbed to
+    0.5), then combine and all-reduce as without them."""
+    calls = []
+    _stub_layer_kernels(monkeypatch, calls)
+
+    def hot(x, up_t, down, w1, w2, weights, topk_ids, ids, *, scale):
+        calls.append(("hot", list(np.asarray(ids)), scale))
+        return jnp.full(x.shape, 0.25, x.dtype)
+
+    monkeypatch.setattr(decode_experts, "shared_and_hot_experts", hot)
+    rows, hidden = 128, 2688
+    x = jnp.zeros((rows, hidden), jnp.bfloat16)
+    shared_up = jnp.zeros((hidden, 464), jnp.bfloat16)
+    routed = jnp.full((rows, hidden), 2.0, jnp.bfloat16)
+
+    out = decode_experts._layer_body(
+        x, jnp.zeros((16, 1, 1)), None, None, _skewed_ids(rows), shared_up,
+        shared_up.T, routed, None, axis="ep", n=WORLD, max_rows=32, tile=16,
+        scale=2.5, hot_experts=2,
+    )  # fmt: skip
+
+    assert calls[0] == ("hot", [5, 9], 2.5)
+    np.testing.assert_array_equal(np.asarray(out, np.float32), 0.25 + 2.5 * 2.0)
+    assert calls[-1][0] == "reduce"
+
+
 def _relu2():
     from vllm.model_executor.layers.activation import ReLUSquaredActivation
 
@@ -359,7 +506,11 @@ class _Runner:
     """What `arm_layer_all_reduce` reads of a VllmMoERunner."""
 
     def __init__(self, **overrides):
-        layer = SimpleNamespace(**{decode_experts.OP_ATTR: "op"})
+        layer = SimpleNamespace(
+            **{decode_experts.OP_ATTR: "op"},
+            layer_name="model.layers.15.mixer.experts",
+            global_num_experts=128,
+        )
         setattr(layer, decode_experts._STATICS_ATTR, dict(STATIC_ARGS))
         self.routed_experts = layer
         self.gate = None
@@ -382,6 +533,7 @@ def _arm(monkeypatch, runners):
     from vllm_torchtpu.layers.adapter.custom_ops import moe_runner
 
     built = []
+    monkeypatch.setattr(decode_experts.envs, "NEMOTRON_H_TP_HOT_EXPERTS", None)
     monkeypatch.setattr(moe_runner, "VllmMoERunner", _Runner)
     monkeypatch.setattr(
         decode_experts, "_get_op", lambda **kw: built.append(("ep", kw)) or "ep_op"
@@ -416,9 +568,10 @@ def test_arming_serves_layers_with_the_copy_through_the_layer_forward(monkeypatc
         "ep_op",
         "rank",
     )
+    hot = decode_experts.HOT_EXPERTS[15]
     assert built == [
-        ("ep", {**STATIC_ARGS, "decode_in_layer_op": True}),
-        ("layer", ("mesh", WORLD, 32, 16, 2.5)),
+        ("ep", {**STATIC_ARGS, "decode_in_layer_op": True, "hot_experts": hot}),
+        ("layer", ("mesh", WORLD, 32, 16, 2.5, hot)),
     ]
     assert not hasattr(plain, RUNNER_FORWARD_ATTR)
 

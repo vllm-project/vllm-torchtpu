@@ -75,6 +75,14 @@ weight copies are in flight, adds it to the scaled routed partial and
 all-reduces the sum (`tp_decode_moe_all_reduce`), its barrier round issued at
 entry beside the weight stream; the roundings and the f32 sum order of the
 routed partial and the all-reduce are those of the separate ops.
+On larger steps `LayerForward` reads the copy too, in the MoE layers
+`decode_experts.HOT_EXPERTS` lists, for the three experts the step's tokens
+pick most (`hot_experts_of`; `NEMOTRON_H_TP_HOT_EXPERTS` sets one count for
+every layer, 0 turns it off): every rank runs those experts on its slice
+densely over all tokens, beside the shared expert, and the EP path skips
+their pairs. On random-token prompts single experts take more of a layer's
+routed rows than an EP rank's mean share, which no placement of whole experts
+can spread, and the EP rank holding one sets the layer's TP all-reduce.
 
 `adapter/` and `kernels/` are hashed into the TPU compile-cache key, so an edit
 to the traced code there recompiles.
@@ -101,11 +109,13 @@ up to ~85% of a layer's tokens, and the checkpoint's contiguous blocks of 16
 experts give one rank up to 2.7x the mean routed rows of an 8192-token step.
 Every rank then waits for the busiest one in the TP all-reduce that closes the
 layer. The table moves experts between ranks (a permutation, 16 per rank) to
-balance the routed rows of 8192-token steps (decode steps read the TP copy
-above, whose work does not depend on placement), fitted on the routing of 48
-random-token prompts (seeds 1 and 2): it is tuned to that benchmark traffic,
-and real text routes differently. Placement moves experts between ranks; tokens select
-the same experts except on exact top-k ties, and the routed outputs are summed
-in another order, so outputs are not bit-identical to the unplaced model.
+balance the routed rows that 8192-token steps leave on the EP path once the
+layers in `HOT_EXPERTS` run their hottest experts on the TP copy (above; steps
+of 16, 32 or 64 tokens read the copy for every expert), fitted on the routing
+of 48 random-token prompts (seeds 1 and 2): it is tuned to that benchmark
+traffic and to the copy being on, and real text routes differently. Placement
+moves experts between ranks; tokens select the same experts except on exact
+top-k ties, and the routed outputs are summed in another order, so outputs are
+not bit-identical to the unplaced model.
 
 `experimental/` holds no experimental variant yet.

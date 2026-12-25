@@ -86,6 +86,7 @@ if TYPE_CHECKING:
     FUSED_MOE_DECODE_KERNEL: bool = False
     FUSED_MOE_DECODE_KERNEL_MAX_TOKENS: int = 256
     NEMOTRON_H_DECODE_TP_EXPERTS: bool = True
+    NEMOTRON_H_TP_HOT_EXPERTS: int | None = None
     TPU_MOE_SINGLE_SORT: bool = True
     TPU_MOE_COUNTING_SORT: bool = True
     USE_MOE_TP_DECODE_KERNEL: bool = False
@@ -791,6 +792,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # experts (models/nvidia_nemotron_3_nano_30b_a3b/adapter/decode_experts.py).
     # Costs one more copy of the routed weights per rank; 0 turns it off.
     "NEMOTRON_H_DECODE_TP_EXPERTS": env_bool("NEMOTRON_H_DECODE_TP_EXPERTS", True),
+    # With that copy, larger steps run their N most-picked experts densely on
+    # it on every rank and skip them on the EP path (decode_experts.py). Each
+    # costs every rank 1/n of the expert over all of the step's tokens, and
+    # takes its routed rows off the EP rank that holds it: it pays when single
+    # experts take more of a step's tokens than an EP rank's mean share of the
+    # routed rows, as on random-token prompts. Unset, each layer takes its
+    # entry in decode_experts.HOT_EXPERTS (fitted with the shipped placement
+    # table); a value applies to every MoE layer, 0 turns it off.
+    "NEMOTRON_H_TP_HOT_EXPERTS": env_optional_nonnegative_int(
+        "NEMOTRON_H_TP_HOT_EXPERTS"
+    ),
     # Build the MoE permutation, its inverse, and the sorted token ids from
     # one packed sort instead of three (up to 2,048 routed rows on non-ragged
     # paths). Within that cap the counting sort takes precedence unless it
