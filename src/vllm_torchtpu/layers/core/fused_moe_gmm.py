@@ -25,6 +25,7 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
 )
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     FP8_LHS_PACKING,
+    default_tile_n,
     get_packing_factor,
     gmm_v2,
     takes_prequantized_lhs,
@@ -38,7 +39,9 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce import (
     ragged_gather_reduce as ragged_gather_reduce_v1,
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2.wrapper import (
+    column_pair_period,
     ragged_gather_reduce_v2,
+    ragged_gather_reduce_v2_column_packed,
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
     ragged_gather_reduce as ragged_gather_reduce_v3,
@@ -265,14 +268,8 @@ def gmm_wrapper(
     preferred_element_type=None,
     rhs_quant_dtype=None,
     lhs_scale=None,
+    out_column_pair_period=None,
 ):
-    # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
-    # fp4 accuracy (error compounds across MoE layers) with no decode speedup
-    # (decode is weight-HBM-bound). fp8/int4 weights keep the default fp8 act.
-    is_fp4_weight = (
-        jnp.issubdtype(rhs.dtype, jnp.floating)
-        and jax.dtypes.itemsize_bits(rhs.dtype) == 4
-    )
     return gmm_v2(
         lhs=lhs,
         rhs=rhs,
@@ -283,10 +280,61 @@ def gmm_wrapper(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         preferred_element_type=preferred_element_type,
-        maybe_quantize_lhs=not is_fp4_weight,
+        maybe_quantize_lhs=_quantizes_lhs(rhs),
         rhs_quant_dtype=rhs_quant_dtype,
         lhs_scale=lhs_scale,
+        out_column_pair_period=out_column_pair_period,
     )
+
+
+def _quantizes_lhs(rhs: jax.Array) -> bool:
+    # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
+    # fp4 accuracy (error compounds across MoE layers) with no decode speedup
+    # (decode is weight-HBM-bound). fp8/int4 weights keep the default fp8 act.
+    is_fp4_weight = (
+        jnp.issubdtype(rhs.dtype, jnp.floating)
+        and jax.dtypes.itemsize_bits(rhs.dtype) == 4
+    )
+    return not is_fp4_weight
+
+
+def _combine_column_pair_period(
+    gmm1_res: jax.Array,
+    w2: jax.Array,
+    w2_scale: jax.Array | None,
+    w2_bias: jax.Array | None,
+    group_sizes: jax.Array,
+    *,
+    num_routes: int,
+    topk: int,
+    act_dtype: jnp.dtype,
+    rhs_quant_dtype: jnp.dtype | None,
+) -> int | None:
+    """The column-pair period gmm2 stores its output in for the EP SparseCore
+    combine, or None to store it as is.
+
+    The combine gathers whole rows of gmm2's output. In bfloat16's own layout
+    rows 2k and 2k + 1 share each 32-bit word, so a gathered row also reads its
+    neighbour; stored as column pairs, it reads only itself.
+    """
+    if ragged_gather_reduce is not ragged_gather_reduce_v2 or (
+        jnp.dtype(act_dtype) != jnp.bfloat16
+    ):
+        return None
+    period = column_pair_period(gmm1_res.shape[0], w2.shape[-1], num_routes, topk)
+    if period is None:
+        return None
+    tile_n = default_tile_n(
+        gmm1_res,
+        w2,
+        group_sizes,
+        w2_scale,
+        w2_bias,
+        preferred_element_type=act_dtype,
+        maybe_quantize_lhs=_quantizes_lhs(w2),
+        rhs_quant_dtype=rhs_quant_dtype,
+    )
+    return period if tile_n % period == 0 else None
 
 
 def dequantize_packed_rows(
@@ -657,6 +705,23 @@ def moe_gmm(
     topk_weights = topk_weights_flat.reshape((num_tokens, topk))
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
 
+    pair_period = None
+    if (
+        use_ep
+        and use_sparse_core
+        and argsort_revert_indices.size > onehot_moe_permute_threshold
+    ):
+        pair_period = _combine_column_pair_period(
+            gmm1_res,
+            w2,
+            w2_scale,
+            w2_bias,
+            group_sizes,
+            num_routes=argsort_revert_indices.size,
+            topk=topk,
+            act_dtype=act_dtype,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
     gmm2_res = gmm_wrapper(
         gmm1_res,
         w2,
@@ -667,7 +732,16 @@ def moe_gmm(
         zero_initialize=False,
         preferred_element_type=act_dtype,
         rhs_quant_dtype=rhs_quant_dtype,
+        out_column_pair_period=pair_period,
     )
+    if pair_period is not None:
+        return ragged_gather_reduce_v2_column_packed(
+            gmm2_res,
+            argsort_revert_indices,
+            topk_weights_flat,
+            valid_mask_flat,
+            reduce_group_size=topk,
+        ).astype(act_dtype)
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
     use_local_ragged_combine = (
