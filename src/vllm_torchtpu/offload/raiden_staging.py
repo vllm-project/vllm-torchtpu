@@ -643,8 +643,13 @@ class StagedTransferScheduler:
             self.stats["load_blocks"] += len(part.keys)
             job = self._jobs[part.base_job_id]
             self._manager.submit_load_job(part.part_id, part.keys, rows, job.req_id)
+        # Leave half the rows (`max_part_rows` whenever `num_rows >= 2`) free
+        # for incoming loads so queued stores cannot starve prefix-cache hits.
+        reserved_for_loads = self.rows.num_rows // 2
         while self._store_queue:
             part = self._parts[self._store_queue[0]]
+            if self.rows.num_free - len(part.keys) < reserved_for_loads:
+                return
             rows = self.rows.take(len(part.keys))
             if rows is None:
                 return
