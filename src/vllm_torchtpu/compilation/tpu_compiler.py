@@ -236,6 +236,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # API-server video decode: OpenCV threads and the one-pass read.
     "OPENCV_FFMPEG_THREADS",
     "VLLM_TPU_ONE_PASS_VIDEO_DECODE",
+    # Multimodal encoder cache sizing (ignored by SchedulerConfig.compile_factors).
+    "VLLM_TPU_MIN_ENCODER_CACHE_MULTIPLIER",
     # Pipeline chunk sizing: scheduling and the extra token buckets, which
     # are keyed by shape inside the same cache.
     "TPU_PP_LONE_PROMPT_CHUNKS",

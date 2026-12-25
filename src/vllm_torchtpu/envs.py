@@ -208,6 +208,7 @@ if TYPE_CHECKING:
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     OPENCV_FFMPEG_THREADS: str = ""
     VLLM_TPU_ONE_PASS_VIDEO_DECODE: bool = False
+    VLLM_TPU_MIN_ENCODER_CACHE_MULTIPLIER: int = 1
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
@@ -1360,6 +1361,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Skips that seek on honest constant-rate clips, but can double the decode
     # time of long variable-rate or over-counting clips, which are read again.
     "VLLM_TPU_ONE_PASS_VIDEO_DECODE": env_bool("VLLM_TPU_ONE_PASS_VIDEO_DECODE"),
+    # Opt-in (default 1, disabled). When set >= 2 under --async-scheduling,
+    # floors multimodal encoder_cache_size at this multiple of
+    # max(max_num_batched_tokens, max_tokens_per_mm_item) so two concurrent
+    # batches (e.g. long videos) can overlap without encoder-cache starvation.
+    "VLLM_TPU_MIN_ENCODER_CACHE_MULTIPLIER": env_nonnegative_int(
+        "VLLM_TPU_MIN_ENCODER_CACHE_MULTIPLIER", 1
+    ),
     # Pooling models: run LAST/CLS/MEAN embed pooling through the AOT-compiled
     # static pooler over the (token, request) bucket grid. 0 falls back to the
     # eager vLLM pooler (finished-mask gating still applies).
