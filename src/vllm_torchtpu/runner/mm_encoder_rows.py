@@ -164,6 +164,11 @@ def concat_embeds(embeds: list, upload: Upload) -> torch.Tensor | EncoderEmbeds:
     )
 
 
+# Drafters that read only token ids and the target's hidden states, never
+# encoder outputs.
+_ROW_HANDLE_DRAFTERS = ("ngram", "eagle3")
+
+
 def disabled_reason(runner: TPUModelRunner) -> str | None:
     """Why encoder outputs stay vLLM's per-item tensors, or None if they are
     row handles. Config and model decide it, so profiling reserves their HBM
@@ -178,7 +183,7 @@ def disabled_reason(runner: TPUModelRunner) -> str | None:
         return "a later pipeline stage embeds no tokens"
     if has_ec_transfer():
         return "an EC connector saves and loads encoder outputs as tensors"
-    if spec is not None and spec.method != "ngram":
+    if spec is not None and spec.method not in _ROW_HANDLE_DRAFTERS:
         return f"the {spec.method} drafter reads encoder outputs"
     return runner._encoder_outside_budget_graphs() or row_handles_reason(
         runner.vllm_config, runner.model

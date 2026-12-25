@@ -1043,6 +1043,12 @@ class _PostprocessingModel(_BudgetOutputsModel):
             _BudgetOutputsModel,
             {"speculative_config": SimpleNamespace(method="eagle3")},
             {},
+            True,
+        ),
+        (
+            _BudgetOutputsModel,
+            {"speculative_config": SimpleNamespace(method="dflash")},
+            {},
             False,
         ),
         (_BudgetOutputsModel, {}, {"use_dp": True}, False),
