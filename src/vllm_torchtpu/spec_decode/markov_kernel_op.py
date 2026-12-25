@@ -114,7 +114,8 @@ def _make_op(mesh, vs: int, lanes: bool = False, fast: bool = False):
 
 
 def _kernel_w2(w2p: torch.Tensor, fast: bool) -> torch.Tensor:
-    """The padded Markov rows [vp, r] in the layout the kernel reads."""
+    """The padded Markov rows in the layout the kernel reads: [vp, r], or the
+    [r, vp] transpose for the fast kernel."""
     return kernel.fast_w2(w2p).contiguous() if fast else w2p
 
 

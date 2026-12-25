@@ -391,7 +391,8 @@ def score_key(score, col):
     """A positive 31-bit key per (bf16-valued f32 score, shard column < 2**15):
     the score's bf16 order bits (-0 as +0, so equal scores give equal keys)
     above the inverted column. A larger key is a larger score or, on equal
-    scores, a lower column."""
+    scores, a lower column. NaN scores are out of scope (the pair compare
+    never picks one; a key would rank it at an end)."""
     b = lax.bitcast_convert_type(score + 0.0, jnp.int32) >> 16
     u16 = (b ^ ((b >> 15) & 0x7FFF)) + 0x8000
     return (u16 << 15) | (0x7FFF - col.astype(jnp.int32))
