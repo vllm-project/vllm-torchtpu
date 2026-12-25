@@ -29,6 +29,7 @@ groups are lane-aligned either way and come out token-major.
 """
 
 import functools
+import math
 import os
 from collections.abc import Callable
 from typing import NamedTuple
@@ -345,18 +346,22 @@ class DecodeOpt(NamedTuple):
     # sees: tokens x the index heads folded into the queries (the c32 split
     # plan folds its 4 lanes' heads: a T64 step is R = 256).
     pages_at: tuple = ()
-
-    def pages_for(self, num_tokens: int) -> int:
-        return dict(self.pages_at).get(num_tokens, self.pages)
     # Decode-sized steps score every request in the decode tiles: no large
     # class, so no conditional around it in every indexer layer. A request
     # of more than `block_q` rows (a prefill chunk) takes several tiles,
     # scored with the decode tiles' queries rather than the large tiles'.
     one_class: bool = False
+    # With `one_class`: `msa_dcp.split_candidates` picks each decode tile
+    # row's candidates where the tiles left its scores and moves only the
+    # picks to head-major token order, not every score row.
+    tile_picks: bool = False
     # With `defer`: the output in VMEM memory space, written in place, rather
     # than a resident pipelined block (two buffers and a copy-out at the
     # end), so `defer` holds up to `_VMEM_OUT_MAX_BYTES` of output.
     vmem_out: bool = False
+
+    def pages_for(self, num_tokens: int) -> int:
+        return dict(self.pages_at).get(num_tokens, self.pages)
 
 
 _DECODE_OPT_LOGGED = False
@@ -541,6 +546,8 @@ def decode_opt() -> DecodeOpt:
             opt = opt._replace(even_counts=True)
         elif item == "oneclass":
             opt = opt._replace(one_class=True)
+        elif item == "tilepicks":
+            opt = opt._replace(tile_picks=True)
         elif item == "vout":
             opt = opt._replace(vmem_out=True)
         elif item == "defer":
@@ -571,13 +578,17 @@ def decode_opt() -> DecodeOpt:
             raise ValueError(
                 f"TPU_MINIMAX_M3_INDEXER_DECODE_OPT: unknown item {item!r} in {spec!r}"
             )
+    if opt.tile_picks and not opt.one_class:
+        raise ValueError(
+            f"TPU_MINIMAX_M3_INDEXER_DECODE_OPT: tilepicks needs oneclass, got {spec!r}"
+        )
     if spec and not _DECODE_OPT_LOGGED:
         _DECODE_OPT_LOGGED = True
         logger.info(
             "TPU_MINIMAX_M3_INDEXER_DECODE_OPT=%s on: MSA indexer decode tiles run "
             "issue=%s slots=%d quad=%s noclamp=%s full=%s tail=%d counts=%s tm=%d "
             "defer=%s lanes=%s ds=%s spread=%s pages=%d (by query rows %s) even=%s "
-            "oneclass=%s vout=%s.",
+            "oneclass=%s tilepicks=%s vout=%s.",
             spec,
             opt.issue,
             opt.slots,
@@ -595,6 +606,7 @@ def decode_opt() -> DecodeOpt:
             dict(opt.pages_at),
             opt.even_counts,
             opt.one_class,
+            opt.tile_picks,
             opt.vmem_out,
         )
     return opt
@@ -2798,10 +2810,16 @@ def class_plan(
     fp8_q: bool = False,
     layer: jax.Array | int | None = None,
     one_class: bool = False,
+    small_spare_tiles: int = 0,
+    small_rows_multiple: int = 1,
+    q_pad: int | None = None,
 ) -> _ClassPlan:
     """`block_scores`' tile classes, unscored (arguments as `block_scores`).
     `one_class` (`DecodeOpt.one_class`, a decode-sized step): every request
-    in the small class, ``max_large`` 0."""
+    in the small class, ``max_large`` 0. The small class's score rows hold at
+    least `small_spare_tiles` tiles past the most it can use, rounded up to a
+    multiple of `small_rows_multiple` rows (rows nothing writes). `q_pad`:
+    the query rows' padding (default: one copy padded for both classes)."""
     num_tokens, num_heads, _ = index_q.shape
     index_stack = index_cache
     if layer is not None:  # checks on a layer's shape; the classes read the stack
@@ -2842,7 +2860,11 @@ def class_plan(
         scale_row=scale_row,
         # One padded f32 copy of the queries for both classes (~32 us per
         # layer each at DCP 8, c64 twin j-0a66fa2e).
-        q_pad=max(block_q, large_block_q * max(_bsl_super_n(), 1)),
+        q_pad=(
+            max(block_q, large_block_q * max(_bsl_super_n(), 1))
+            if q_pad is None
+            else q_pad
+        ),
         **({} if layer is None else {"layer": layer}),
     )
     # Large requests have more than block_q tokens each.
@@ -2902,6 +2924,9 @@ def class_plan(
             small_max_tiles, -(-(tight_rows + _ROW_ALIGN - 1) // tile) * max_num_seqs
         )
         max_large = 0
+    small_max_tiles += small_spare_tiles
+    tiles_multiple = small_rows_multiple // math.gcd(small_rows_multiple, tile)
+    small_max_tiles = -(-small_max_tiles // tiles_multiple) * tiles_multiple
     small = functools.partial(
         score,
         active & ~is_large,

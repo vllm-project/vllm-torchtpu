@@ -1984,6 +1984,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (no large-class conditional per indexer layer); decode requests keep
     # their bits, a longer request's scores may move (decode tiles' queries,
     # unrounded with fp8 queries on, and their padding).
+    # "tilepicks" (with "oneclass") = the decode indexer split picks its
+    # candidates in the decode tiles' rows (no score-row gather); same bits.
     # Empty = off.
     "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": env_str(
         "TPU_MINIMAX_M3_INDEXER_DECODE_OPT", ""

@@ -503,6 +503,7 @@ def _slot_candidates_kernel(
     loop_blocks=False,
     sentinel=False,
     scores_in_vmem=False,
+    static_blocks=None,
 ):
     """`_candidates_kernel_t`'s picks in about one pass instead of `topk`.
 
@@ -533,11 +534,19 @@ def _slot_candidates_kernel(
     of a block runs one emit body, and later passes rescan only the 32-column
     groups a row sees. `scores_in_vmem` (with `sentinel`, whole blocks):
     ``scores_ref`` is in VMEM and its chunks are transposed from there
-    (``raw_ref`` and ``sem`` unused)."""
+    (``raw_ref`` and ``sem`` unused).
+
+    `static_blocks` (whole blocks): ``rank_ref[1]`` is a traced count of live
+    blocks; the first `static_blocks` blocks run straight-line whatever it is,
+    the live ones past them in a loop, and the other rows of ``out_ref`` are
+    left unset."""
     rank = rank_ref[0]
     num_cols = scores_ref.shape[1]
     max_chunks = num_cols // _SLOT_CHUNK
     num_blocks = -(-num_rows // _SLOT_ROWS)
+    live = static_blocks is not None
+    num_live = rank_ref[1] if live else num_blocks
+    straight = static_blocks if live else num_blocks
     groups = _SLOT_CHUNK // _SLOTS
     max_passes = -(-topk // depth)
     neg = jnp.float32(_NEG_INF)
@@ -553,6 +562,8 @@ def _slot_candidates_kernel(
         pair,
         num_rows,
     )
+    assert not live or (not loop_blocks and num_rows % _SLOT_ROWS == 0), num_rows
+    whole = loop_blocks or live
     assert not scores_in_vmem or (sentinel and num_rows % _SLOT_ROWS == 0), (
         sentinel,
         num_rows,
@@ -590,7 +601,7 @@ def _slot_candidates_kernel(
         return spans(b, _SLOT_CHUNK) if sentinel else chunks_ref[b]
 
     def copy(b, j):
-        rows = _SLOT_ROWS if loop_blocks else min(_SLOT_ROWS, num_rows - b * _SLOT_ROWS)
+        rows = _SLOT_ROWS if whole else min(_SLOT_ROWS, num_rows - b * _SLOT_ROWS)
         base = pl.multiple_of(j * _SLOT_CHUNK, _SLOT_CHUNK)
         return pltpu.make_async_copy(
             scores_ref.at[pl.ds(row0_of(b), rows), pl.ds(base, _SLOT_CHUNK)],
@@ -762,6 +773,9 @@ def _slot_candidates_kernel(
             return
         if loop_blocks:
             pl.when(b + 1 < num_blocks)(lambda: start(b + 1))
+        elif live and not (isinstance(b, int) and b + 1 < straight):
+            if not (isinstance(b, int) and b + 1 >= num_blocks):
+                pl.when(b + 1 < num_live)(lambda: start(b + 1))
         elif b + 1 < num_blocks:
             start(b + 1)
 
@@ -896,7 +910,7 @@ def _slot_candidates_kernel(
     def finish(b):
         if not sentinel:
             later_passes(b)
-        rows = _SLOT_ROWS if loop_blocks else min(_SLOT_ROWS, num_rows - b * _SLOT_ROWS)
+        rows = _SLOT_ROWS if whole else min(_SLOT_ROWS, num_rows - b * _SLOT_ROWS)
         picks = jnp.concatenate(
             [
                 state_ref[b, 0],
@@ -917,11 +931,18 @@ def _slot_candidates_kernel(
 
         jax.lax.fori_loop(0, num_blocks, block, 0)
         return
-    for b0 in range(0, num_blocks, pair):
-        blocks = list(range(b0, min(b0 + pair, num_blocks)))
+    for b0 in range(0, straight, pair):
+        blocks = list(range(b0, min(b0 + pair, straight)))
         passes(blocks)
         for b in blocks:
             finish(b)
+    if live:
+        def live_block(b, carry):
+            passes([b])
+            finish(b)
+            return carry
+
+        jax.lax.fori_loop(straight, jnp.maximum(num_live, straight), live_block, 0)
 
 
 def slot_candidates_supported(num_cols: int, topk: int, depth: int) -> bool:
@@ -951,6 +972,7 @@ def _scores_operand(x, vmem):
         "pair",
         "interpret",
         "scores_vmem",
+        "static_rows",
     ),
 )
 def decode_candidates_packed(
@@ -967,19 +989,39 @@ def decode_candidates_packed(
     pair: int = 2,
     interpret: bool = False,
     scores_vmem: bool = False,
+    live_rows: jax.Array | None = None,
+    static_rows: int = 0,
 ) -> jax.Array:
     """``pack_candidates(*local_candidates(scores, pos, ...))`` (``[T, 2 *
     topk]`` f32, bit for bit) for token-major ``scores [T, 1, P]`` of a
     decode step (`slot_candidates_supported`), by `_slot_candidates_kernel`
-    with slot lists `depth` deep (TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS)."""
+    with slot lists `depth` deep (TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS).
+
+    With `live_rows` (a traced count; ``T`` a multiple of `_SLOT_ROWS`) only
+    the row blocks holding rows ``[0, live_rows)`` are picked, and the other
+    rows' results are unset; the blocks holding rows ``[0, static_rows)`` run
+    whatever `live_rows` is, as straight-line code."""
     num_rows, num_heads, num_cols = scores.shape
     if num_heads != 1:
         raise NotImplementedError(
             f"MSA block selection expects one index head per rank, got {num_heads}."
         )
+    num_blocks = -(-num_rows // _SLOT_ROWS)
+    static_blocks = None
+    rank = rank_array(rank)
+    if live_rows is not None:
+        if num_rows % _SLOT_ROWS:
+            raise ValueError(
+                f"live_rows needs whole {_SLOT_ROWS}-row blocks, got {num_rows} rows"
+            )
+        static_blocks = max(1, min(-(-static_rows // _SLOT_ROWS), num_blocks))
+        live = -(-jnp.asarray(live_rows, jnp.int32) // _SLOT_ROWS)
+        live_blocks = jnp.clip(live, 1, num_blocks)
+        rank = jnp.concatenate([rank[:1], live_blocks.reshape(1)])
     parts = decode_candidates_parts(
         num_rows, num_cols, block_size=block_size, topk=topk, init_blocks=init_blocks,
         local_blocks=local_blocks, dcp=dcp, depth=depth, pair=pair,
+        static_blocks=static_blocks,
     )
     # Lanes past the rows see no block: every pick (-inf, -1), never stored.
     p = jnp.pad(
@@ -1000,7 +1042,7 @@ def decode_candidates_packed(
         ),
         interpret=interpret,
         name="minimax_m3_msa_dcp_candidates",
-    )(rank_array(rank), p, _scores_operand(scores.reshape(num_rows, num_cols), scores_vmem))
+    )(rank, p, _scores_operand(scores.reshape(num_rows, num_cols), scores_vmem))
 
 
 def decode_candidates_parts(
@@ -1017,13 +1059,15 @@ def decode_candidates_parts(
     loop_blocks: bool = False,
     sentinel: bool = False,
     scores_in_vmem: bool = False,
+    static_blocks: int | None = None,
 ) -> dict:
     """`decode_candidates_packed`'s body for a parent kernel (MKB stage.run): kern(rank_smem [1], pos VMEM
     [1, pos_lanes] i32 (lanes past num_rows = -block_size), scores HBM/ANY [num_rows, num_cols],
     out VMEM [num_rows, 2 * topk] f32, *scratch). The served call uses the same body and scratch.
     loop_blocks: the blocks in a loop, one at a time (`_slot_candidates_kernel`;
     pair 1). sentinel / scores_in_vmem: `_slot_candidates_kernel`'s (the scores
-    operand VMEM: no chunk copies)."""
+    operand VMEM: no chunk copies). static_blocks: `_slot_candidates_kernel`'s
+    (rank_smem [2]: rank, live blocks)."""
     num_blocks = -(-num_rows // _SLOT_ROWS)
     pair = 1 if loop_blocks else max(1, min(pair, num_blocks))
     kernel = functools.partial(
@@ -1039,6 +1083,7 @@ def decode_candidates_parts(
         loop_blocks=loop_blocks,
         sentinel=sentinel,
         scores_in_vmem=scores_in_vmem,
+        static_blocks=static_blocks,
     )
     max_chunks = num_cols // _SLOT_CHUNK
     raw_chunks = 1 if scores_in_vmem else max_chunks
@@ -2626,13 +2671,30 @@ def split_candidates(
     part = rank_array(part)[0]
     block_size = msa.page_size(_view(index_cache, layer))
     max_num_seqs = seq_lens.shape[0]
-    _, pos, _ = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
+    seq_id, pos, _ = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
     vrank, vdcp = part * dcp + rank, parts * dcp
     fp4 = scale_cache is not None
     if fp4:
         index_q = msa_fp4.rotate_queries(index_q)
     lens = local_seq_lens(seq_lens, block_size=block_size, rank=vrank, dcp=vdcp)
     tables = split_part_tables(block_tables, max_num_seqs, part, parts)
+    depth = envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS
+    prefill = msa_indexer.is_prefill_step(num_heads * num_tokens, max_num_seqs)
+    tile_picks = msa_indexer.decode_opt().tile_picks and not prefill
+    if tile_picks and (layer is not None or loop or depth <= 0 or local_blocks <= 0):
+        _log_tile_picks_inert(layer is not None, loop, depth, local_blocks)
+        tile_picks = False
+    if tile_picks:
+        packed = _split_tile_candidates(
+            index_q, index_cache, seq_lens, lens, tables, cu_q_lens, distribution[2],
+            seq_id, vrank, block_size=block_size, topk=topk, init_blocks=init_blocks,
+            local_blocks=local_blocks, dcp=vdcp, depth=depth, interpret=interpret,
+            scale_cache=scale_cache,
+            scale_row=msa_fp4.index_scale_row(cache_heads) if fp4 else None,
+        )  # fmt: skip
+        if packed is not None:
+            return packed
+        _log_tile_picks_inert(False, False, depth, local_blocks)
     candidates = functools.partial(
         _split_part_candidates,
         num_heads=num_heads,
@@ -2664,6 +2726,121 @@ def split_candidates(
     )  # [H, T, P'] (with `layer`: the packed candidates)
     packed = scores if layer is not None else candidates(scores, pos, vrank)
     return packed.reshape(num_heads, num_tokens, -1)
+
+
+@functools.cache
+def _log_tile_picks_inert(stacked: bool, loop: bool, depth: int, local_blocks: int):
+    init_logger(__name__).warning(
+        "TPU_MINIMAX_M3_INDEXER_DECODE_OPT tilepicks is inert here (stacked caches %s, "
+        "loop %s, candidate slots %d, local blocks %d, or tiles not token-major): "
+        "the split candidates take the gathered path.",
+        stacked,
+        loop,
+        depth,
+        local_blocks,
+    )
+
+
+def _split_tile_candidates(
+    index_q, index_cache, seq_lens, lens, tables, cu_q_lens, num_seqs, seq_id, rank, *,
+    block_size, topk, init_blocks, local_blocks, dcp, depth, interpret, scale_cache,
+    scale_row,
+):
+    """`split_candidates`' packed ``[H, T, 2 * topk]`` of a decode step under
+    DecodeOpt oneclass + tilepicks: every request scores in the indexer's
+    decode tiles, its rows in token-major ``(token, head)`` order (no head
+    fold), and each tile row picks its candidates where the tiles left its
+    scores; only the ``[H * T, 2 * topk]`` picks move to (head, token) order,
+    instead of every ``[H * T, P]`` score row. Each row's scores and picks are
+    the folded path's (a row's dot products depend on its own query and its
+    request's pages only). None where it does not apply (the small tiles are
+    not token-major, or the slot kernel does not take them)."""
+    num_tokens, num_heads, head_dim = index_q.shape
+    rows = num_heads * num_tokens
+    folded_cu = num_heads * cu_q_lens
+    plan = msa_indexer.class_plan(
+        index_q.reshape(rows, 1, head_dim),
+        index_cache,
+        lens,  # shards=1: -(-lens // 1)
+        tables,
+        folded_cu,
+        num_seqs,
+        **msa.block_score_options(num_heads),
+        scale_cache=scale_cache,
+        scale_row=scale_row,
+        interpret=interpret,
+        fp8_q=msa_indexer.fp8_queries_enabled(),
+        one_class=True,
+        small_spare_tiles=1,
+        small_rows_multiple=_SLOT_ROWS,
+        # No large class: the queries pad by a small tile's read past the last row.
+        q_pad=msa_indexer.DEFAULT_BLOCK_Q,
+    )
+    if not plan.token_major:
+        return None
+    small = plan.small()
+    if not slot_candidates_supported(small.scores.shape[-1], topk, depth):
+        return None
+    lookup = msa_indexer.lookup
+    bq = plan.small_block_q
+    max_tiles = small.tile_seq.shape[0]
+    seq = small.tile_seq
+    cu0, cu1 = lookup(folded_cu, seq), lookup(folded_cu, seq + 1)
+    q_len = jnp.maximum(lookup(cu_q_lens, seq + 1) - lookup(cu_q_lens, seq), 1)
+    row = small.tile_row0[:, None] + jnp.arange(bq, dtype=jnp.int32)[None, :]
+    rel = row - cu0[:, None]
+    own = (
+        (jnp.arange(max_tiles, dtype=jnp.int32) < small.num_tiles)[:, None]
+        & (rel >= 0)
+        & (row < cu1[:, None])
+    )
+    first_pos = lookup(seq_lens, seq) - q_len
+    # A row of another request (an aligned tile start) or of no tile sees no block.
+    row_pos = jnp.where(own, first_pos[:, None] + rel // num_heads, -block_size)
+    row_pos = row_pos.reshape(-1)
+    # Padding tokens pick as a token at position 0 (`msa.token_positions`)
+    # from one spare row past the live tiles, which nothing writes: its one
+    # visible block (block 0 on rank 0) is forced, so its scores are never read.
+    pad_row = small.num_tiles * bq
+    has_pad = cu_q_lens[-1] < num_tokens
+    row_pos = jnp.where((jnp.arange(row_pos.shape[0]) == pad_row) & has_pad, 0, row_pos)
+    picks = decode_candidates_packed(
+        small.scores[:, None],
+        row_pos,
+        block_size=block_size,
+        topk=topk,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        rank=rank,
+        dcp=dcp,
+        depth=depth,
+        live_rows=pad_row + has_pad.astype(jnp.int32),
+        # At most two blocks straight-line (each pair adds ~5k bundles).
+        static_rows=min(rows, 2 * _SLOT_ROWS),
+        interpret=interpret,
+    )  # [tiles * bq, 2 * topk]
+    # Token t's head h is query row t * H + h, in its request's tiles from
+    # the request's first tile (at its aligned start row).
+    tok = jnp.arange(num_tokens, dtype=jnp.int32)
+    seq_of_token = jnp.minimum(seq_id, seq_lens.shape[0] - 1)
+    real = tok < cu_q_lens[-1]
+    q_row = tok[None] * num_heads + jnp.arange(num_heads, dtype=jnp.int32)[:, None]
+    first_row = lookup(small.first_tile, seq_of_token) * bq
+    at = (first_row - lookup(small.tile_start, seq_of_token))[None] + q_row
+    at = jnp.where(real[None], at, pad_row).reshape(-1)  # [H * T], (head, token)
+    return _row_gather(picks, at).reshape(num_heads, num_tokens, -1)
+
+
+# Rows per `_row_gather` piece: a larger row gather ran as a SparseCore
+# offload, waited inline.
+_TC_GATHER_MAX_ROWS = 1024
+
+
+def _row_gather(x: jax.Array, idx: jax.Array) -> jax.Array:
+    """``x[idx]`` as TensorCore gathers of at most `_TC_GATHER_MAX_ROWS` rows."""
+    n = _TC_GATHER_MAX_ROWS
+    parts = [x[idx[i : i + n]] for i in range(0, idx.shape[0], n)]
+    return parts[0] if len(parts) == 1 else jnp.concatenate(parts)
 
 
 def _split_part_candidates(scores, pos, rank, *, num_heads, block_size, topk, init_blocks, local_blocks, dcp,
