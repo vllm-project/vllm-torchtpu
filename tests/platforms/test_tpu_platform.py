@@ -225,20 +225,18 @@ def test_prepare_singlehost_tpu_env_keeps_inherited_slice_bootstrap(monkeypatch)
     assert os.environ["TORCH_TPU_TOPOLOGY"] == "2,2,1,2"
 
 
-@pytest.mark.parametrize("world_size", [1, 8])
-def test_prepare_singlehost_tpu_env_leaves_embedded_host_env_alone(
-    monkeypatch, world_size
-):
-    """An embedded engine's host already bootstrapped PjRt from its own env."""
+def test_prepare_singlehost_tpu_env_leaves_embedded_host_env_alone(monkeypatch):
+    """An embedded engine's host already bootstrapped PjRt from its own env.
+
+    Only a single-worker engine may be embedded (check_and_update_config
+    rejects the rest), so the world size is 1.
+    """
     monkeypatch.setenv("TPU_VLLM_EMBEDDED_ENGINE", "1")
     monkeypatch.setenv("WORLD_SIZE", "128")
-    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "host-0:8070,host-1:8070")
-    monkeypatch.delenv("TORCH_TPU_TOPOLOGY", raising=False)
-    monkeypatch.delenv("MASTER_PORT", raising=False)
+    monkeypatch.delenv("TORCH_TPU_XPROF_SESSION_ID", raising=False)
     before = dict(os.environ)
 
-    with patch.object(TpuPlatform, "_get_tpu_topology", return_value="2,2,1,2"):
-        TpuPlatform._prepare_singlehost_tpu_env(world_size)
+    TpuPlatform._prepare_singlehost_tpu_env(1)
 
     assert dict(os.environ) == before
 
@@ -1797,6 +1795,102 @@ class TestTpuPlatform:
         TpuPlatform.check_and_update_config(vllm_config)
 
         assert vllm_config.scheduler_config.scheduler_cls == expected_cls
+
+    @pytest.mark.parametrize(
+        ("parallel", "env", "reason"),
+        [
+            pytest.param(
+                {"tensor_parallel_size": 8, "world_size": 8, "world_size_across_dp": 8},
+                {},
+                "got 8 workers (tensor_parallel_size=8,",
+                id="tp8",
+            ),
+            pytest.param(
+                {
+                    "pipeline_parallel_size": 2,
+                    "world_size": 2,
+                    "world_size_across_dp": 2,
+                },
+                {},
+                "pipeline_parallel_size=2,",
+                id="pp2",
+            ),
+            pytest.param(
+                {
+                    "prefill_context_parallel_size": 2,
+                    "world_size": 2,
+                    "world_size_across_dp": 2,
+                },
+                {},
+                "prefill_context_parallel_size=2,",
+                id="pcp2",
+            ),
+            pytest.param(
+                {"data_parallel_size": 2, "world_size_across_dp": 2},
+                {},
+                "data_parallel_size=2)",
+                id="dp2",
+            ),
+            pytest.param({"nnodes": 2}, {}, "got nnodes=2.", id="nnodes2"),
+            pytest.param(
+                {},
+                {"TPU_MULTIHOST_BACKEND": "ray"},
+                "got TPU_MULTIHOST_BACKEND=ray.",
+                id="ray",
+            ),
+            pytest.param(
+                {},
+                {"VLLM_ENABLE_V1_MULTIPROCESSING": "1"},
+                "got VLLM_ENABLE_V1_MULTIPROCESSING=1.",
+                id="engine_core_process",
+            ),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_check_and_update_config_rejects_embedded_engine_beyond_one_worker(
+        self, mock_apply_patches, vllm_config, monkeypatch, parallel, env, reason
+    ):
+        """An embedded engine keeps the host's bootstrap env, which workers in
+        other processes or on other hosts cannot use: startup refuses such a
+        config before it changes the env or applies any patch."""
+        monkeypatch.setenv("TPU_VLLM_EMBEDDED_ENGINE", "1")
+        monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+        monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        for name, value in parallel.items():
+            setattr(vllm_config.parallel_config, name, value)
+        before = dict(os.environ)
+
+        with pytest.raises(
+            ValueError, match="TPU_VLLM_EMBEDDED_ENGINE=1 supports"
+        ) as excinfo:
+            TpuPlatform.check_and_update_config(vllm_config)
+
+        assert reason in str(excinfo.value)
+        assert dict(os.environ) == before
+        mock_apply_patches.assert_not_called()
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_check_and_update_config_runs_embedded_engine_in_process(
+        self, mock_apply_patches, vllm_config, monkeypatch
+    ):
+        """A single-worker embedded engine starts on the uni executor and keeps
+        the host's torchrun and TorchTPU bootstrap env."""
+        monkeypatch.setenv("TPU_VLLM_EMBEDDED_ENGINE", "1")
+        monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+        monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        monkeypatch.setenv("WORLD_SIZE", "128")
+        monkeypatch.delenv("TORCH_TPU_XPROF_SESSION_ID", raising=False)
+        # Startup pops it, and the DP tests in this file leave it set.
+        monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+        vllm_config.cache_config.block_size = 16
+        before = dict(os.environ)
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        assert vllm_config.parallel_config.distributed_executor_backend == "uni"
+        assert dict(os.environ) == before
 
     def test_get_tpu_multihost_topology(self, monkeypatch):
         # Test env override via TORCH_TPU_TOPOLOGY

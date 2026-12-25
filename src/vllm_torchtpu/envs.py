@@ -1314,6 +1314,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TorchTPU eager mode, the TORCH_TPU_* bootstrap env and the torchrun
     # RANK/LOCAL_RANK/WORLD_SIZE/LOCAL_WORLD_SIZE env are then left as the
     # host set them; the host scopes the eager mode around engine calls.
+    # Only for an engine with one worker in the host's process: startup
+    # rejects TP, PP, PCP or DP above 1, --nnodes above 1,
+    # TPU_MULTIHOST_BACKEND=ray and VLLM_ENABLE_V1_MULTIPROCESSING=1.
     "TPU_VLLM_EMBEDDED_ENGINE": env_bool("TPU_VLLM_EMBEDDED_ENGINE"),
     # First slicebuilder port; each chip on a host takes base + local rank.
     "TORCH_TPU_BASE_PORT": env_int("TORCH_TPU_BASE_PORT", 8070),

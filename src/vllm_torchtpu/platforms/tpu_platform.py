@@ -520,6 +520,42 @@ def _validate_artifact_store_config(vllm_config: "VllmConfig") -> None:
         )
 
 
+def _validate_embedded_engine_config(vllm_config: "VllmConfig") -> None:
+    """Accept TPU_VLLM_EMBEDDED_ENGINE only for an engine that runs one worker
+    in the host's own process (the "uni" executor, in-process engine core).
+
+    The flag leaves the host's TorchTPU bootstrap and torchrun env as they
+    are, which only fits a worker in the process that set them up: workers in
+    other processes or on other hosts need their own.
+    """
+    if not envs.TPU_VLLM_EMBEDDED_ENGINE:
+        return
+    pc = vllm_config.parallel_config
+    unsupported: list[str] = []
+    if pc.world_size_across_dp > 1:
+        unsupported.append(
+            f"{pc.world_size_across_dp} workers (tensor_parallel_size="
+            f"{pc.tensor_parallel_size}, pipeline_parallel_size="
+            f"{pc.pipeline_parallel_size}, prefill_context_parallel_size="
+            f"{pc.prefill_context_parallel_size}, data_parallel_size="
+            f"{pc.data_parallel_size})"
+        )
+    if pc.nnodes > 1:
+        unsupported.append(f"nnodes={pc.nnodes}")
+    if envs.TPU_MULTIHOST_BACKEND == "ray":
+        unsupported.append("TPU_MULTIHOST_BACKEND=ray")
+    if vllm_envs.VLLM_ENABLE_V1_MULTIPROCESSING:
+        unsupported.append("VLLM_ENABLE_V1_MULTIPROCESSING=1")
+    if unsupported:
+        raise ValueError(
+            "TPU_VLLM_EMBEDDED_ENGINE=1 supports only a single-worker engine in "
+            f"the host's own process, but got {'; '.join(unsupported)}. Run one "
+            "worker on one node with VLLM_ENABLE_V1_MULTIPROCESSING=0 and "
+            "without TPU_MULTIHOST_BACKEND=ray, or unset "
+            "TPU_VLLM_EMBEDDED_ENGINE."
+        )
+
+
 def _validate_executable_reload_config(vllm_config: "VllmConfig") -> None:
     """Warn at startup on settings degraded by VLLM_TPU_RELOAD_COMPILED_EXECUTABLE.
 
@@ -1253,6 +1289,7 @@ class TpuPlatform(Platform):
         _validate_peer_replay_config(vllm_config)
         helper_cache.helper_compile_cache_enabled(vllm_config)
         _validate_artifact_store_config(vllm_config)
+        _validate_embedded_engine_config(vllm_config)
         # A malformed tpu_compile section fails here, where the config is first
         # known, not in each worker that arms the options.
         compile_options.get(vllm_config)
