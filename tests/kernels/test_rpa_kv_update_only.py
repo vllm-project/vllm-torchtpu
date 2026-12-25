@@ -217,15 +217,3 @@ def test_kv_update_only_rejects_skip_kv_update(fn):
             x, x, x, cache, ints[:1], ints[:1], ints, jnp.zeros((3,), jnp.int32),
             skip_kv_update=True, kv_update_only=True,
         )  # fmt: skip
-
-
-def test_bundled_entry_rejects_kv_update_only():
-    x = jnp.zeros((1, 1, _HEAD_DIM), jnp.bfloat16)
-    shape = K.get_kv_cache_shape(1, 16, 1, _HEAD_DIM, jnp.bfloat16)
-    bundle = jnp.zeros((shape[0], 1, *shape[1:]), jnp.bfloat16)
-    ints = jnp.zeros((2,), jnp.int32)
-    with pytest.raises(ValueError, match="not supported by the bundled"):
-        K.ragged_paged_attention_bundled(
-            x, x, x, bundle, jnp.int32(0), ints[:1], ints[:1], ints,
-            jnp.zeros((3,), jnp.int32), kv_update_only=True,
-        )  # fmt: skip

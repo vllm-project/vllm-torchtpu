@@ -263,6 +263,7 @@ def _build_spmd(devices, weights, conv, recurrent):
             d_v=HEAD_DIM,
             kernel_size=KERNEL_SIZE,
             pool_block_tokens=MANAGER_TOKENS,
+            seq_along_lane=False,
         )
         outputs = dict(
             projection=projected,

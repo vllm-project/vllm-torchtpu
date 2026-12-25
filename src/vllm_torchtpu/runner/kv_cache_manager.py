@@ -43,7 +43,7 @@ from vllm.models.deepseek_v4.attention import (
     DeepseekV4IndexerCache,
 )
 from vllm.models.deepseek_v4.compressor import CompressorStateCache
-from vllm.v1.attention.backend import AttentionLayer, AttentionType
+from vllm.v1.attention.backend import AttentionBackend, AttentionLayer, AttentionType
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekV4SWACache
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
@@ -54,7 +54,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
-from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 from vllm.v1.worker.utils import (
     AttentionGroup,
     add_kv_sharing_layers_to_kv_cache_groups,
@@ -89,10 +88,12 @@ from vllm_torchtpu.core.runner_slot_mamba import (
 )
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.kv_cache_materializer import (
+    DenseBlockMajorBundle,
     LayerKVCache,
     build_kernel_block_size_by_group_id,
     can_share_attention_cache,
     format_kv_cache_layout_summary,
+    materialize_dense_block_major_bundle,
     materialize_kv_cache_tensors,
     materialize_shared_attention_cache,
 )
@@ -106,6 +107,7 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackendImpl,
     PallasMLAttentionBackend,
     VllmTPUDeepseekV32IndexerBackend,
+    is_seq_along_lane_vllm_layout,
 )
 from vllm_torchtpu.layers.adapter.dsv41_kv_cache import is_cache_for_ds_v41
 from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
@@ -528,12 +530,14 @@ class KVCacheManager:
                 if (
                     attn_module.attn_type == AttentionType.DECODER
                     and attn_module.head_size == 64
-                    and self.runner.cache_config.get_resolved_kv_cache_layout()
-                    is VllmKVCacheLayout.LBHNC
+                    and is_seq_along_lane_vllm_layout(
+                        resolved_layout
+                        := self.runner.cache_config.get_resolved_kv_cache_layout()
+                    )
                 ):
                     raise NotImplementedError(
                         f"Layer {layer_name} has head_dim==64, which the "
-                        "SEQ_ALONG_LANE (VLLM_KV_CACHE_LAYOUT=HND) RPA kernel "
+                        f"SEQ_ALONG_LANE ({resolved_layout.name}) RPA kernel "
                         "does not implement. Use VLLM_KV_CACHE_LAYOUT=NHD."
                     )
                 if (
@@ -1864,17 +1868,26 @@ class KVCacheManager:
                 == self.runner.input_batch.block_table[group_id].get_cpu_tensor().dtype
             )
 
-        block_major = unified_block_major_enabled(self.runner.vllm_config)
-        if block_major:
+        self.runner._kv_cache_bundle = None
+        is_unified_bm = unified_block_major_enabled(self.runner.vllm_config)
+        is_dense_bm = bool(envs.VLLM_TPU_BLOCK_MAJOR_KV) and not is_unified_bm
+        if is_unified_bm:
             self._check_block_major_pool_supported()
-        materialized = materialize_kv_cache_tensors(
-            kv_cache_config=kv_cache_config,
-            attn_groups=self.runner.attn_groups,
-            kernel_block_sizes=kernel_block_sizes,
-            device=self.runner.device,
-            cache_dtype=self.runner.kv_cache_dtype,
-            block_major=block_major,
-        )
+        elif is_dense_bm:
+            self._check_dense_block_major_supported(
+                kv_cache_config,
+                is_ds_v4=self._has_ds_v4_cache(),
+                is_ds_v41=self._has_ds_v41_cache(),
+            )
+        with set_current_vllm_config(self.runner.vllm_config):
+            materialized = materialize_kv_cache_tensors(
+                kv_cache_config=kv_cache_config,
+                attn_groups=self.runner.attn_groups,
+                kernel_block_sizes=kernel_block_sizes,
+                device=self.runner.device,
+                cache_dtype=self.runner.kv_cache_dtype,
+                block_major=is_unified_bm or is_dense_bm,
+            )
         kv_caches = materialized.kv_caches
         self.runner.kv_cache_raw_tensors = materialized.raw_tensors
         self.runner.bm_pool_layout = materialized.bm_pool_layout
@@ -1926,6 +1939,8 @@ class KVCacheManager:
         )
         if materialized.bm_pool_layout is not None:
             self._bind_block_major_pool_layers(materialized.bm_pool_layout)
+        elif materialized.dense_bundle is not None:
+            self._bind_dense_block_major_bundle(materialized.dense_bundle)
 
         self._stash_pending_kv_caches(cast("dict[str, LayerKVCache]", kv_caches))
 
@@ -1973,6 +1988,89 @@ class KVCacheManager:
                 "on the block-major unified pool"
             )
 
+    def _resolve_block_major_layers(
+        self,
+        layout: BlockMajorPoolLayout,
+        *,
+        allow_gdn: bool,
+        allow_shared_kv: bool,
+        allow_sinks: bool,
+        target_desc: str,
+    ) -> list[
+        tuple[
+            int,
+            AttentionLayerBase,
+            BlockMajorPoolBindable | PallasAttentionBackendImpl,
+        ]
+    ]:
+        """Resolve and validate every layer bound to a block-major pool or bundle.
+
+        Shared by `_bind_block_major_pool_layers` and
+        `_bind_dense_block_major_bundle` so layer lookup, shared-KV index
+        remapping, and `PallasAttentionBackendImpl` validation live in one
+        place.
+        """
+        pool_index = dict(layout.pool_index_by_layer)
+        if self.runner.shared_kv_cache_layers:
+            if not allow_shared_kv:
+                raise NotImplementedError(
+                    "VLLM_TPU_BLOCK_MAJOR_KV=1: KV-sharing layers are not "
+                    f"supported by {target_desc}"
+                )
+            for name, target in self.runner.shared_kv_cache_layers.items():
+                pool_index[name] = pool_index[target]
+        layers = get_layers_from_vllm_config(
+            self.runner.vllm_config, AttentionLayerBase
+        )
+        resolved: list[
+            tuple[
+                int,
+                AttentionLayerBase,
+                BlockMajorPoolBindable | PallasAttentionBackendImpl,
+            ]
+        ] = []
+        for name, index in pool_index.items():
+            layer = layers.get(name)
+            # A GDN layer that remaps its own block IDs (the shared GDN op, or
+            # a model directory's copy of it) opts in by subclassing
+            # BlockMajorPoolBindable and binds itself. It must still be a
+            # GatedDeltaNetAttention, so the non-unified and export paths that
+            # key on the GDN type keep working.
+            if allow_gdn and isinstance(layer, BlockMajorPoolBindable):
+                if not isinstance(layer, GatedDeltaNetAttention):
+                    raise TypeError(
+                        f"{type(layer).__name__} ({name}) subclasses "
+                        "BlockMajorPoolBindable but is not a GatedDeltaNetAttention"
+                    )
+                resolved.append((index, layer, layer))
+            # A Mamba layer has no `impl`: only BlockMajorPoolBindable binds it.
+            elif (
+                layer is not None
+                and not isinstance(layer, MambaBase)
+                and isinstance(layer.impl, PallasAttentionBackendImpl)
+            ):
+                if not allow_sinks and layer.impl.sinks is not None:
+                    raise NotImplementedError(
+                        "VLLM_TPU_BLOCK_MAJOR_KV=1: attention sinks are not "
+                        f"supported by {target_desc}"
+                    )
+                if (
+                    not allow_shared_kv
+                    and layer.impl.kv_sharing_target_layer_name is not None
+                ):
+                    raise NotImplementedError(
+                        "VLLM_TPU_BLOCK_MAJOR_KV=1: KV-sharing layers are not "
+                        f"supported by {target_desc}"
+                    )
+                resolved.append((index, layer, layer.impl))
+            else:
+                layer_type = type(layer).__name__ if layer is not None else "missing"
+                raise NotImplementedError(
+                    "VLLM_TPU_BLOCK_MAJOR_KV=1: layer "
+                    f"{name} ({layer_type}) cannot address {target_desc}"
+                )
+        return resolved
+
     def _bind_block_major_pool_layers(self, layout: BlockMajorPoolLayout) -> None:
         """Binds each unified-pool layer to its region index within the merged pool.
 
@@ -1984,39 +2082,14 @@ class KVCacheManager:
         region-offset remapping and is rejected to prevent cross-region
         aliasing.
         """
-        from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
-
-        pool_index = dict(layout.pool_index_by_layer)
-        for name, target in self.runner.shared_kv_cache_layers.items():
-            pool_index[name] = pool_index[target]
-        layers = get_layers_from_vllm_config(
-            self.runner.vllm_config, AttentionLayerBase
-        )
-        for name, index in pool_index.items():
-            layer = layers[name]
-            # A GDN layer that remaps its own block IDs (the shared GDN op, or
-            # a model directory's copy of it) opts in by subclassing
-            # BlockMajorPoolBindable and binds itself. It must still be a
-            # GatedDeltaNetAttention, so the non-unified and export paths that
-            # key on the GDN type keep working.
-            if isinstance(layer, BlockMajorPoolBindable):
-                if not isinstance(layer, GatedDeltaNetAttention):
-                    raise TypeError(
-                        f"{type(layer).__name__} ({name}) subclasses "
-                        "BlockMajorPoolBindable but is not a GatedDeltaNetAttention"
-                    )
-                layer.set_block_major_pool(index, layout)
-            # A Mamba layer has no `impl`: only BlockMajorPoolBindable binds it.
-            elif not isinstance(layer, MambaBase) and isinstance(
-                layer.impl, PallasAttentionBackendImpl
-            ):
-                layer.impl.set_block_major_pool(index, layout)
-            else:
-                raise NotImplementedError(
-                    "VLLM_TPU_BLOCK_MAJOR_KV=1: layer "
-                    f"{name} ({type(layer).__name__}) cannot address "
-                    "the block-major unified pool"
-                )
+        for index, _layer, target in self._resolve_block_major_layers(
+            layout,
+            allow_gdn=True,
+            allow_shared_kv=True,
+            allow_sinks=True,
+            target_desc="the block-major unified pool",
+        ):
+            target.set_block_major_pool(index, layout)
 
     def _check_adapter_runner_state(self) -> None:
         """Fail at init if a model adapter skipped runner state the step reads.
@@ -2080,6 +2153,95 @@ class KVCacheManager:
             gid: torch.empty(0, device=self.runner.device)
             for gid in range(len(kv_cache_config.kv_cache_groups))
         }
+
+    def _has_ds_v4_cache(self) -> bool:
+        """Whether any layer in the static forward context holds a DSv4 cache."""
+        forward_context = (
+            self.runner.vllm_config.compilation_config.static_forward_context
+        )
+        return any(is_cache_for_ds_v4(module) for module in forward_context.values())
+
+    def _has_ds_v41_cache(self) -> bool:
+        """Whether any layer in the static forward context holds a DSv4.1 cache."""
+        forward_context = (
+            self.runner.vllm_config.compilation_config.static_forward_context
+        )
+        return any(is_cache_for_ds_v41(module) for module in forward_context.values())
+
+    def _check_dense_block_major_supported(
+        self,
+        kv_cache_config: KVCacheConfig,
+        *,
+        is_ds_v4: bool = False,
+        is_ds_v41: bool = False,
+    ) -> None:
+        """Fail closed before HBM allocation on features unsupported by the
+        dense block-major KV bundle."""
+        runner = self.runner
+        unsupported = None
+        if runner.use_spmd:
+            unsupported = "SPMD"
+        elif kv_cache_config.has_mamba_layers:
+            unsupported = "hybrid attention+mamba models"
+        elif is_ds_v41:
+            unsupported = "the DSv4.1 word-pool KV layout"
+        elif is_ds_v4:
+            unsupported = "the DSv4 packed KV layout"
+        elif runner.parallel_config.prefill_context_parallel_size > 1:
+            unsupported = "prefill context parallelism"
+        elif runner.parallel_config.decode_context_parallel_size > 1:
+            unsupported = "decode context parallelism"
+        elif runner.parallel_config.pipeline_parallel_size > 1:
+            # Per-stage bundles require per-stage offload namespace isolation.
+            unsupported = "pipeline parallelism"
+        elif runner.speculative_config is not None:
+            # Speculative decode propose paths execute outside the bundle
+            # wrapper context.
+            unsupported = "speculative decoding"
+        elif runner.model_config.get_head_size() == 64:
+            # Dense block-major hd64 kernels are not yet validated.
+            unsupported = "head_size=64 models"
+        elif runner.shared_kv_cache_layers:
+            unsupported = "KV-sharing layers"
+        if unsupported is not None:
+            raise NotImplementedError(
+                f"VLLM_TPU_BLOCK_MAJOR_KV=1: {unsupported} is not "
+                "supported by the block-major KV bundle"
+            )
+
+    def _bind_dense_block_major_bundle(
+        self, dense_bundle: DenseBlockMajorBundle
+    ) -> None:
+        """Validate every layer named in `dense_bundle`'s layout, install the
+        bundle on the runner, flush initialization, and bind onto the shared
+        `block_major=True` RPA path."""
+        layout = dense_bundle.to_pool_layout()
+        eligible = self._resolve_block_major_layers(
+            layout,
+            allow_gdn=False,
+            allow_shared_kv=False,
+            allow_sinks=False,
+            target_desc="the dense block-major KV bundle",
+        )
+        self.runner._kv_cache_bundle = dense_bundle.bundle
+        synchronize_tensors(dense_bundle.bundle, wait=True)
+        logger.info(
+            "Block-major KV cache: allocated native bundle %s %s",
+            tuple(dense_bundle.bundle.shape),
+            dense_bundle.bundle.dtype,
+        )
+        with set_vllm_model_wrapper_context(
+            mesh=self.runner.mesh,
+            vllm_config=self.runner.vllm_config,
+            kv_cache_bundle=dense_bundle.bundle,
+        ):
+            for index, attn_layer, target in eligible:
+                assert isinstance(target, PallasAttentionBackendImpl)
+                target.bind_block_major_bundle(
+                    index,
+                    layout,
+                    cast(AttentionLayer, attn_layer),
+                )
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         """
@@ -2224,122 +2386,40 @@ class KVCacheManager:
         forward_context = (
             self.runner.vllm_config.compilation_config.static_forward_context
         )
-        _is_ds_v41 = any(
-            is_cache_for_ds_v41(module) for module in forward_context.values()
-        )
+        _is_ds_v41 = self._has_ds_v41_cache()
         # DSv4's packed layout and cache overlays are handled entirely in
         # `_initialize_ds_v4_kv_cache`, so the loop below stays DSv4-free.
         # TODO: replace per-model flags (`_unified_kv_layout`,
         # `_is_ds_v4`) with per-layout allocation dispatch around a shared tail.
-        _is_ds_v4 = not _is_ds_v41 and any(
-            is_cache_for_ds_v4(module) for module in forward_context.values()
-        )
+        _is_ds_v4 = not _is_ds_v41 and self._has_ds_v4_cache()
         if hasattr(self.runner, "_kv_block_zeroer"):
             del self.runner._kv_block_zeroer
 
         # ---- Block-major KV Cache Initialization (VLLM_TPU_BLOCK_MAJOR_KV) ----
         # Bundles all attention layer fragments into a single contiguous array in HBM:
-        #   [num_blocks, num_layers, page_size, K2/p, p, head_dim]
+        #   [num_blocks, num_layers, *page_shape]
         #
         # Because num_blocks is the outermost dimension, all layer fragments for a
-        # logical block are contiguous in memory. This collapses save, load, and
-        # transfer operations from F independent DMAs into a single hardware DMA.
-        #
-        # During forward execution, attention layers route through the bundled RPA
-        # kernel via VllmModelWrapperContext. Bound per-layer strided views share
-        # storage with the bundle, enabling deduplication during connector registration.
-        #
-        # Fail closed on unsupported model topologies to prevent
-        # cross-layout cache corruption.
+        # logical block are contiguous in memory, collapsing offload transfers
+        # from F independent DMAs into a single hardware DMA.
         self.runner._kv_cache_bundle = None
-        self.runner._kv_cache_bundle_layer_index = {}
+        dense_bundle: DenseBlockMajorBundle | None = None
         bundle_view_by_name: dict[str, torch.Tensor] = {}
         use_block_major = bool(envs.VLLM_TPU_BLOCK_MAJOR_KV)
         if use_block_major:
-            unsupported = None
-            if self.runner.use_spmd:
-                unsupported = "SPMD"
-            elif kv_cache_config.has_mamba_layers:
-                unsupported = "hybrid attention+mamba models"
-            elif _is_ds_v41:
-                unsupported = "the DSv4.1 word-pool KV layout"
-            elif _is_ds_v4:
-                unsupported = "the DSv4 packed KV layout"
-            elif self.runner.parallel_config.prefill_context_parallel_size > 1:
-                unsupported = "prefill context parallelism"
-            elif self.runner.parallel_config.pipeline_parallel_size > 1:
-                # Per-stage bundles require per-stage offload namespace isolation.
-                unsupported = "pipeline parallelism"
-            elif self.runner.speculative_config is not None:
-                # Speculative decode propose paths execute outside the
-                # bundle wrapper context.
-                unsupported = "speculative decoding"
-            elif self.runner.model_config.get_head_size() == 64:
-                # Bundled RPA kernel is not supported for head_size=64 architectures.
-                unsupported = "head_size=64 models (no bundled hd64 kernel)"
-            if unsupported is not None:
-                raise NotImplementedError(
-                    f"VLLM_TPU_BLOCK_MAJOR_KV=1: {unsupported} is not "
-                    "supported by the block-major KV bundle"
-                )
-            attn_specs = [
-                s for s in layer_name_to_spec.values() if isinstance(s, AttentionSpec)
-            ]
-            attn_keys = {
-                (s.block_size, s.num_kv_heads, s.head_size, s.dtype) for s in attn_specs
-            }
-            if len(attn_keys) != 1:
-                raise NotImplementedError(
-                    "VLLM_TPU_BLOCK_MAJOR_KV=1: heterogeneous attention "
-                    f"specs {attn_keys} cannot share one bundle"
-                )
-            for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
-                layer_names = kv_cache_tensor.layers
-                if not all(
-                    isinstance(layer_name_to_spec[n], AttentionSpec)
-                    for n in layer_names
-                ):
-                    raise NotImplementedError(
-                        "VLLM_TPU_BLOCK_MAJOR_KV=1: kv_cache_tensor "
-                        f"containing non-attention layers {layer_names}"
-                    )
-
-            if len(kv_cache_config.kv_cache_groups) != 1:
-                raise NotImplementedError(
-                    "VLLM_TPU_BLOCK_MAJOR_KV=1 requires a single uniform "
-                    "attention group"
-                )
-            from vllm_torchtpu.offload.block_major_layout import (
-                block_major_layer_indices,
+            self._check_dense_block_major_supported(
+                kv_cache_config, is_ds_v4=_is_ds_v4, is_ds_v41=_is_ds_v41
             )
-
-            sample_spec = attn_specs[0]
-            page_shape = PallasAttentionBackend.get_kv_cache_shape(
-                1,
-                sample_spec.block_size,
-                sample_spec.num_kv_heads,
-                sample_spec.head_size,
-                self.runner.kv_cache_dtype,
-            )[1:]
-            page_bytes = math.prod(page_shape) * sample_spec.dtype.itemsize
-            indices = block_major_layer_indices(kv_cache_config, page_bytes)
-            bundle = torch.zeros(
-                (kv_cache_config.num_blocks, len(set(indices.values())), *page_shape),
-                dtype=sample_spec.dtype,
-                device=self.runner.device,
+            attn_backend = cast(
+                type[AttentionBackend], backend_cls or PallasAttentionBackend
             )
-            # Kernels donate the full bundle; views serve metadata and DMA
-            # registration, retaining the native descriptor's byte offsets.
-            self.runner._kv_cache_bundle = bundle
-            synchronize_tensors(bundle, wait=True)
-            for name, index in indices.items():
-                self.runner._kv_cache_bundle_layer_index[name] = index
-                bundle_view_by_name[name] = bundle[:, index]
-            logger.info(
-                "Block-major KV cache: allocated native bundle %s %s",
-                tuple(bundle.shape),
-                bundle.dtype,
-            )
+            with set_current_vllm_config(self.runner.vllm_config):
+                dense_bundle = materialize_dense_block_major_bundle(
+                    kv_cache_config=kv_cache_config,
+                    attn_backend=attn_backend,
+                    device=self.runner.device,
+                )
+            bundle_view_by_name = dict(dense_bundle.layer_views)
 
         if _is_ds_v41:
             self.ds_v41.initialize_kv_cache(
@@ -2650,28 +2730,8 @@ class KVCacheManager:
         if _is_ds_v41:
             self.ds_v41.bind_paged_caches(forward_context)
 
-        # Pre-build and cache bundled RPA kernels across all attention layers before
-        # torch.compile tracing.
-        if self.runner._kv_cache_bundle is not None:
-            layers = get_layers_from_vllm_config(self.runner.vllm_config, Attention)
-            # Only enter wrapper context when eligible attention layers are present.
-            eligible = [
-                (name, attn_layer, impl)
-                for name, attn_layer in layers.items()
-                if name in self.runner._kv_cache_bundle_layer_index
-                and isinstance(impl := attn_layer.impl, PallasAttentionBackendImpl)
-            ]
-            if eligible:
-                with set_vllm_model_wrapper_context(
-                    mesh=self.runner.mesh,
-                    kv_cache_bundle=self.runner._kv_cache_bundle,
-                ):
-                    for name, attn_layer, impl in eligible:
-                        impl.setup_bundled(
-                            self.runner._kv_cache_bundle_layer_index[name],
-                            self.runner._kv_cache_bundle.device,
-                            cast(AttentionLayer, attn_layer),
-                        )
+        if dense_bundle is not None:
+            self._bind_dense_block_major_bundle(dense_bundle)
 
         # No-op unless DCP fine-grained prefix hits can emit CoW copies on
         # these per-layer caches (same gate as the runtime path); compile

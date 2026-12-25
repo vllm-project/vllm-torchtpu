@@ -1848,7 +1848,16 @@ class TestKVCacheManager:
             kv_cache_groups=kv_cache_groups,
         )
 
-        self.runner.vllm_config.compilation_config.static_forward_context = {}
+        stub_layers = {}
+        for name in layer_names:
+            layer = MagicMock(spec=Attention)
+            layer.get_attn_backend.return_value = PallasAttentionBackend
+            layer.impl = MagicMock(spec=PallasAttentionBackendImpl)
+            layer.impl.sinks = None
+            layer.impl.kv_sharing_target_layer_name = None
+            stub_layers[name] = layer
+        self.runner.vllm_config.compilation_config.static_forward_context = stub_layers
+        self.runner.mesh = None
         self.runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
         self.runner.kv_caches = []
         # The block-major topology gates read parallel_config (PCP/PP).
@@ -1878,17 +1887,18 @@ class TestKVCacheManager:
         ):
             self.runner.initialize_kv_cache(kv_cache_config)
 
-        # Verify bundle tensor shape (num_blocks, num_layers, *per_layer_shape) and
-        # layer index mappings.
+        # Verify bundle tensor shape (num_blocks, num_layers, *per_layer_shape).
         assert isinstance(self.runner._kv_cache_bundle, torch.Tensor)
         expected_bundle_shape = (num_blocks, len(layer_names)) + per_layer_shape
         assert tuple(self.runner._kv_cache_bundle.shape) == expected_bundle_shape
         assert self.runner._kv_cache_bundle.dtype == torch.bfloat16
-        assert self.runner._kv_cache_bundle_layer_index == {
-            "attn.0": 0,
-            "attn.1": 1,
-            "attn.2": 2,
-        }
+
+        # Each layer's impl binds the bundle once, at its own layer index.
+        for idx, name in enumerate(layer_names):
+            bind = stub_layers[name].impl.bind_block_major_bundle
+            bind.assert_called_once()
+            assert bind.call_args.args[0] == idx
+            assert bind.call_args.args[2] is stub_layers[name]
 
         # Verify that bound per-layer views alias the underlying bundle storage via
         # strided slices.
@@ -1983,12 +1993,17 @@ class TestKVCacheManager:
                 return_value=False,
             ),
             patch("vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", True),
-            pytest.raises(NotImplementedError, match="hybrid attention"),
+            pytest.raises(
+                NotImplementedError,
+                match=re.escape(
+                    "VLLM_TPU_BLOCK_MAJOR_KV=1: hybrid attention+mamba models "
+                    "is not supported by the block-major KV bundle"
+                ),
+            ),
         ):
             self.runner.initialize_kv_cache(kv_cache_config)
 
         assert self.runner._kv_cache_bundle is None
-        assert self.runner._kv_cache_bundle_layer_index == {}
 
     @pytest.mark.parametrize("alias_head_size", [128, 256])
     def test_default_attention_hma_preserves_native_pool_budget(self, alias_head_size):
