@@ -1046,7 +1046,7 @@ def test_causal_lm_builds_text_stack_and_returns_capped_logits(text_stack):
     lm = text_stack.MuseSparkForCausalLM(vllm_config=text_vllm_config(config))
     assert isinstance(lm.model.language_model, text_stack.MuseModel)
     assert lm.lm_head.org_vocab_size == 48 and lm.lm_head.weight.shape[1] == 64
-    assert lm.soft_cap is not None and not lm._dummy_load
+    assert lm.soft_cap is not None
     _initialize_text_weights(lm, 16)
 
     hidden = lm(torch.tensor([7, 8, 9]), torch.arange(3))
@@ -1147,6 +1147,17 @@ def test_causal_lm_rejects_quantize_on_load_of_router_and_experts(
     vllm_config = text_vllm_config(text_config())
     with pytest.raises(ValueError, match=message):
         text_stack.MuseSparkForCausalLM(vllm_config=vllm_config)
+
+
+@torch.inference_mode()
+def test_routing_counts_refuse_the_experts_muse_routes_itself(text_stack, tmp_path):
+    """MuseMoE keeps its routed experts without vLLM's MoE runner and picks
+    them with `select_experts`, so `moe_routing.route` never counts them."""
+    from vllm_torchtpu.layers.adapter import moe_routing_counts
+
+    lm = text_stack.MuseSparkForCausalLM(vllm_config=text_vllm_config(text_config()))
+    with pytest.raises(NotImplementedError, match="without a MoE runner"):
+        moe_routing_counts.setup(lm, torch.device("cpu"), str(tmp_path))
 
 
 class _StubAttention(nn.Module):

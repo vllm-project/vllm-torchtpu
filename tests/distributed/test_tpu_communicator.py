@@ -303,3 +303,143 @@ def test_load_model_installs_through_the_runner(monkeypatch):
     runner.model, runner.vllm_config, runner.device = "model", "cfg", "dev"
     runner._install_model_all_reduce()
     assert seen == [("model", "cfg", "dev")]
+
+
+def _other_rank(x):
+    # What the second rank contributes: distinct values, same shape.
+    return x * 3 + 1
+
+
+@pytest.mark.parametrize("is_sequence_parallel", [False, True])
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_packed_dispatch_matches_two_gathers(
+    monkeypatch, communicator, world_size, is_sequence_parallel
+):
+    group = Mock(world_size=world_size)
+    getter = "get_ep_group" if is_sequence_parallel else "get_dp_group"
+    monkeypatch.setattr(comm, getter, lambda: group)
+    group.all_gather.side_effect = lambda x, dim: torch.cat(
+        [x, _other_rank(x)], dim=dim
+    )
+    generator = torch.Generator().manual_seed(0)
+    hidden = torch.randn(3, 16, generator=generator).to(torch.bfloat16)
+    logits = torch.randn(3, 5, generator=generator).to(torch.bfloat16)
+
+    monkeypatch.setenv("TPU_MOE_PACKED_DISPATCH", "0")
+    expected = communicator.dispatch_router_logits(
+        hidden, logits, is_sequence_parallel=is_sequence_parallel
+    )
+    unpacked_calls = group.all_gather.call_count
+    group.all_gather.reset_mock()
+    monkeypatch.setenv("TPU_MOE_PACKED_DISPATCH", "1")
+    result = communicator.dispatch_router_logits(
+        hidden, logits, is_sequence_parallel=is_sequence_parallel
+    )
+
+    assert group.all_gather.call_count == (0 if world_size == 1 else 1)
+    assert unpacked_calls == (0 if world_size == 1 else 2)
+    for actual, reference in zip(result, expected):
+        assert actual.dtype == reference.dtype
+        assert torch.equal(actual, reference)
+        assert actual.is_contiguous()
+    if world_size == 2:
+        (packed,), kwargs = group.all_gather.call_args
+        assert kwargs == {"dim": 0}
+        assert packed.shape == (3, 21)
+
+
+@pytest.mark.parametrize(
+    "hidden_shape, logits_shape, logits_dtype, reason",
+    [
+        pytest.param(
+            (2, 4),
+            (2, 3),
+            torch.float32,
+            "hidden states are torch.bfloat16 and router logits torch.float32",
+            id="mixed_dtypes",
+        ),
+        pytest.param(
+            (2, 2, 4),
+            (2, 2, 3),
+            torch.bfloat16,
+            "hidden states have 3 dims and router logits 3, not 2 each",
+            id="3d",
+        ),
+    ],
+)
+def test_packed_dispatch_keeps_two_gathers(
+    monkeypatch, communicator, hidden_shape, logits_shape, logits_dtype, reason
+):
+    group = Mock(world_size=2)
+    monkeypatch.setattr(comm, "get_dp_group", lambda: group)
+    group.all_gather.side_effect = lambda x, dim: torch.cat(
+        [x, _other_rank(x)], dim=dim
+    )
+    monkeypatch.setenv("TPU_MOE_PACKED_DISPATCH", "1")
+    logs = []
+    monkeypatch.setattr(
+        comm.logger, "info_once", lambda msg, *args: logs.append(msg % args)
+    )
+    generator = torch.Generator().manual_seed(0)
+    hidden = torch.randn(hidden_shape, generator=generator).to(torch.bfloat16)
+    logits = torch.randn(logits_shape, generator=generator).to(logits_dtype)
+
+    result = communicator.dispatch_router_logits(hidden, logits)
+
+    assert group.all_gather.call_count == 2
+    expected = [torch.cat([x, _other_rank(x)]) for x in (hidden, logits)]
+    for actual, reference in zip(result, expected):
+        assert actual.dtype == reference.dtype
+        assert torch.equal(actual, reference)
+    assert logs == [
+        f"TPU_MOE_PACKED_DISPATCH: the MoE dispatch keeps two all-gathers: {reason}."
+    ]
+
+
+class _TwoRankGroup:
+    """A two-rank group dynamo can trace: the all-gather appends the second
+    rank's rows."""
+
+    world_size = 2
+
+    def __init__(self):
+        self.calls = 0
+
+    def all_gather(self, x, dim):
+        self.calls += 1
+        return torch.cat([x, _other_rank(x)], dim=dim)
+
+
+@pytest.mark.parametrize(
+    "logits_dtype, gathers",
+    [
+        pytest.param(torch.bfloat16, 1, id="packed"),
+        pytest.param(torch.float32, 2, id="mixed_dtypes"),
+    ],
+)
+def test_packed_dispatch_compiles_without_a_graph_break(
+    monkeypatch, communicator, logits_dtype, gathers
+):
+    """The real flag read and fallback log, traced as vLLM compiles the
+    dispatch."""
+    group = _TwoRankGroup()
+    monkeypatch.setattr(comm, "get_dp_group", lambda: group)
+    monkeypatch.setenv("TPU_MOE_PACKED_DISPATCH", "1")
+    generator = torch.Generator().manual_seed(0)
+    hidden = torch.randn(3, 16, generator=generator).to(torch.bfloat16)
+    logits = torch.randn(3, 5, generator=generator).to(logits_dtype)
+
+    torch._dynamo.reset()
+    try:
+        fn = torch.compile(
+            communicator.dispatch_router_logits, backend="eager", fullgraph=True
+        )
+        result = fn(hidden, logits)
+    finally:
+        torch._dynamo.reset()
+
+    assert group.calls == gathers
+    expected = [torch.cat([x, _other_rank(x)]) for x in (hidden, logits)]
+    for actual, reference in zip(result, expected):
+        assert actual.dtype == reference.dtype
+        assert torch.equal(actual, reference)

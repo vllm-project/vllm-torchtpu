@@ -679,7 +679,13 @@ class Qwen4ExpAdapter(RunnerSteps, ModelAdapter):
         )
 
     def dummy_run(
-        self, num_tokens, num_reqs, profile_prefix=None, *, dp_lockstep=False
+        self,
+        num_tokens,
+        num_reqs,
+        profile_prefix=None,
+        *,
+        dp_lockstep=False,
+        through_handoff=False,
     ):
         runner = self.runner
         if dp_lockstep:

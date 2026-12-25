@@ -463,6 +463,7 @@ def test_should_enable_blhnc_and_multi_shape_raiden_offload_when_arch_is_dsv41(
                 hisparse_host_num_blocks=None,
                 prefix_cacheable_group_ids=(0,),
             ),
+            spec=SimpleNamespace(skip_draft_kv=False),
             _init_worker=captured.append,
         ),
     )

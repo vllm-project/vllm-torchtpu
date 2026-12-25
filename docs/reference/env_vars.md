@@ -55,6 +55,10 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 
 `--additional-config '{"tpu_ray_rendezvous": {"master_addr": "<host>", "master_port": <port>}}'` overrides the TorchTPU `MASTER_ADDR` and `MASTER_PORT` forwarded to workers by `RayDistributedExecutorV2` on non-DP Ray runs (`TPU_MULTIHOST_BACKEND=ray`, `data_parallel_size == 1`), taking precedence over the derived defaults (`host_order[0]` and a random open port). Both keys are optional (`master_addr: str = ""`, `master_port: int = 0` to auto-select). Startup validation in `TpuPlatform.check_and_update_config()` rejects unknown keys, non-string or blank `master_addr`, non-integer / boolean / out-of-range `master_port` (`1..65535`), any non-default `tpu_ray_rendezvous` value without `TPU_MULTIHOST_BACKEND=ray`, and any non-default value when `data_parallel_size > 1`; `RayDistributedExecutorV2` also rejects loopback `master_addr` values on multi-host slices. The section does not change any compiled graph and is excluded from the compile cache key.
 
+### Local TPU chip count override (`additional_config`)
+
+`--additional-config '{"tpu_num_chips": <N>}'` (a positive `int`, unset by default; an explicit `null` also counts as unset; normal deployments use `/dev/accel*` and `/dev/vfio*` auto-detection) overrides the host-local TPU chip count used when device node visibility does not match the allocated slice. It sets `TpuPlatform.device_count()` (used by vLLM's same-host rank check and `device_id_to_physical_device_id()` device-index wrapping) and the local usable-device count checked by `RayDistributedExecutorV2` at driver startup. Non-integer, boolean, or non-positive values fail at startup in `TpuPlatform.check_and_update_config()`; the key does not change any compiled graph and is excluded from the compile cache key.
+
 ---
 
 ## 2. Parallelism, Mesh & Scheduling
@@ -71,9 +75,8 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_PP_CHUNK_SLACK` | `0.1` | With `TPU_PP_EQUAL_COST_CHUNKS`, the fraction above the time of a full prefix-free step that a step may take before its chunks are shortened. |
 | `TPU_PP_HANDOFF_DEPTH` | `2` | The forwards a pipeline stage may queue for sending to the next stage before it waits for room; each device holds up to this many outgoing buffers and up to 7 landing buffers for receives posted ahead of their forwards, each `--max-num-batched-tokens` x hidden size in the model dtype, and that memory is reserved before the KV cache is sized. |
 | `TPU_PCP_TOPOLOGY_AWARE_MESH` | `True` | Orders Prefill Context Parallel (`PCP`) ranks along adjacent ICI torus neighbors to minimize ring hop count. |
-| `USE_TPU_PCP_MANAGER` | `False` | Temporary rollout switch (removed once `PcpManager` replaces the legacy PCP path in #3733) that runs context parallelism through `PcpManager`. Selects `HeadTailPcpShardingPlan` on sparse MLA models (see [PCP with PCP manager](../user_guide/parallelism.md#pcp-with-pcp-manager); rejects KV connectors, PP, DP, and speculative decoding) or `InterleavedPcpShardingPlan` on non-MLA models (`PCP > 1`, `DCP = 1`, `--cp-kv-cache-interleave-size` dividing `512` and the KV page size, at least one `512`-multiple compile size, `--language-model-only` for multimodal models; supports KV connectors and `MTP` with `num_speculative_tokens=1`, accepts PP and DP at validation (PCP with expert-parallel DP fails at startup, and PCP with PP fails at startup until a TPU integration test covers multi-device pipeline stages), and rejects other speculative decoding or `num_speculative_tokens > 1`; leave headroom in `--gpu-memory-utilization` for streaming attention/GDN scratch buffers). Both plans reject LoRA and pooling models. |
-| `TPU_PCP_KV_WORKSPACE_TOKENS` | `1048576` | With `USE_TPU_PCP_MANAGER=1` on sparse MLA models (`HeadTailPcpShardingPlan`), the context tokens one forward's prefills may gather; a step that needs more runs as several forwards. Must be at least `--max-model-len`. |
-| `TPU_PCP_KV_CHUNK_TOKENS` | `65536` | With `USE_TPU_PCP_MANAGER=1` on sparse MLA models (`HeadTailPcpShardingPlan`), the context tokens each all-gather moves. |
+| `TPU_PCP_KV_WORKSPACE_TOKENS` | `1048576` | With PCP on sparse MLA models (`HeadTailPcpShardingPlan`), the context tokens one forward's prefills may gather; a step that needs more runs as several forwards. Must be at least `--max-model-len`. |
+| `TPU_PCP_KV_CHUNK_TOKENS` | `65536` | With PCP on sparse MLA models (`HeadTailPcpShardingPlan`), the context tokens each all-gather moves. |
 | `TPU_DCP_MLA_TOPK_CAP` | `0` | Caps top-k selection per Decode Context Parallel (`DCP`) rank in Sparse MLA (`0` disables cap). |
 | `TPU_GREEDY_TOP_TOKENS` | `False` | Opt-in. Steps whose requests are all greedy, with no logprobs, structured outputs, request below `min_tokens`, or `repetition_penalty`, take the vocabulary-parallel argmax (`LogitsProcessor.get_top_tokens`) instead of gathering the full logits. Model load fails with `NotImplementedError` when no module holds an `lm_head` and a `logits_processor` with `get_top_tokens`, when the logit scale is not positive, when `compute_logits` does more than one `logits_processor(lm_head, hidden_states, lm_head.bias)` call returned unchanged (for example `Gemma4ForConditionalGeneration` with `suppress_tokens`), or under expert-parallel data parallelism with a tensor-parallel LM head. |
 | `TPU_DP_VOCAB_PARALLEL` | `False` | Opt-in. Shards the input embedding and lm_head over every DP x TP rank (the EP group) instead of each DP engine's TP group, cutting their HBM per device by DP x. Needs DP with expert parallelism; ignored, with a warning, under pipeline or context parallelism, speculative decoding, LoRA, pooling or multimodal models, or `TPU_GREEDY_TOP_TOKENS`. |
@@ -88,6 +91,10 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 - `TPU_PP_LAZY_PUSH`: timed the pushes of the removed lockstep hand-off; unset it.
 - `TPU_PP_DYNAMIC_CHUNKS`: split into `TPU_PP_LONE_PROMPT_CHUNKS` and `TPU_PP_EQUAL_COST_CHUNKS`.
 
+Removed context-parallel variables. Startup fails while any of them is set:
+
+- `USE_TPU_PCP_MANAGER`: `PcpManager` is now always used when `--prefill-context-parallel-size > 1`; unset it. See [Context Parallelism](../user_guide/parallelism.md#5-context-parallelism-pcp-and-dcp).
+
 ---
 
 ### Pipeline over several slices (`additional_config`)
@@ -96,7 +103,15 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 
 ### Worker CPU pinning
 
-`--additional-config '{"tpu_cpu_pinning": true}'` (default `false`) pins each worker's threads to the CPUs of its chip's NUMA node after warmup. A model directory can turn it on by default for its architectures (see [Model directories](../developers_guide/model_directories.md#optional-behaviour)); `false` then turns it off. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. See [Parallelism](../user_guide/parallelism.md#6-worker-cpu-pinning-after-warmup).
+`--additional-config '{"tpu_cpu_pinning": ...}'` (default `false`) pins each worker's threads after warmup. Accepts a `bool` (`true` = `{"mode": "numa"}`, `false` = `{"mode": "off"}`) or a JSON object with keys:
+
+- `mode`: `"off"` (default), `"numa"` (chip NUMA node CPUs), `"slice"` (disjoint per-worker physical core slices), or `"core"` (dedicated physical core per worker step thread, with EngineCore and API servers kept off step cores).
+- `reserve` (`int`, default `2`): physical cores per NUMA node left free by worker slices in `"slice"` mode.
+- `engine` (`str`, default `"off"`): `"off"`, `"reserved"`, or `"reserved:<node>"`; in `"slice"` mode with a multiprocess executor (unsupported with `uni`), pins EngineCore and API-server processes to the reserved cores.
+- `migrate` (`bool`, default `false`): moves each pinned worker's private pages to its chip's NUMA node via `libnuma` (`numa_migrate_pages` + `numa_set_preferred`).
+- `skip_cpus` (`str`, default `""`): CPU list (e.g. `"0"` or `"0-23"`) whose physical cores are omitted from worker slices and the engine reserve while keeping each slice's size.
+
+A model directory can turn `tpu_cpu_pinning` on by default for its architectures (see [Model directories](../developers_guide/model_directories.md#optional-behaviour)); `false` or `{"mode": "off"}` then turns it off. Unknown keys or invalid types/values fail at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. See [Parallelism](../user_guide/parallelism.md#6-worker-cpu-pinning-after-warmup).
 
 ### Deferred KV connector initialization
 
@@ -105,6 +120,10 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 ### Prefix-aware scheduling: connector warmth
 
 `--additional-config '{"paw_connector_warmth": true}'` (default `false`) makes `PrefixAwareScheduler` (`--scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler`) also count the prompt tokens the KV connector could load from its own tier as warm, not only the tokens resident in HBM. Only a connector that implements `ExternalPrefixProbe` (`core/external_prefix_probe.py`) answers; today that is the Raiden offloading connector (`TPURaidenOffloadingConnector`, host-DRAM KV offload). The scheduler asks the connector for up to `PrefixAwareScheduler.WINDOW` (64) waiting requests per step and caches each answer for 8 scheduler steps; the estimate is clamped to the request's cache hit limit, and a request with a hit limit gets no connector warmth. Only the top-level connector is checked: a probing connector inside `MultiConnector` / `TPUMultiConnector` is not found, and requests then rank by HBM warmth only. If the probe raises, the scheduler logs it once and ranks by HBM warmth from then on. A non-bool value fails at startup. The setting only changes host-side admission order, so it is not part of the compile cache key. Off by default because host tokens still need new HBM blocks when the request is admitted; it becomes the default (and the key goes away) once an on/off A/B at high KV usage on a host-offload config shows a p90 E2EL and TPS gain.
+
+### Packed `NewRequestData.block_ids` (`additional_config`)
+
+`--additional-config '{"tpu_newreq_blkarr": true}'` (default `false`) packs `NewRequestData.block_ids` into a single int32 buffer during pickling and unpacks per-group `array.array('i')` on workers. A non-bool value fails at startup. Host-only serialization optimization, so it is excluded from the compile cache key. Off by default as a temporary fallback until the pinned vLLM includes upstream [vllm-project/vllm#75084](https://github.com/vllm-project/vllm/pull/75084) (at which point this key is removed; before then, it becomes default-on once an end-to-end long-context high-concurrency A/B shows a net host-CPU / TTFT win with zero regressions). See [Packed NewRequestData.block_ids](../developers_guide/newreq_blkarr.md).
 
 ## 3. Mixture-of-Experts (MoE) & Quantization
 
@@ -123,6 +142,7 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 | `TPU_EXPERT_PLACEMENT` | `""` | Static expert placement for `EP`: a JSON table (a local path or a `gs://` URI) that sets, per MoE layer, which experts each EP rank holds, as a permutation. Applied at weight load to the experts and the router, so every MoE kernel serves it unchanged. With Ray DP engines, also list it in `VLLM_RAY_EXTRA_ENV_VARS_TO_COPY`: vLLM copies only `VLLM_` variables and the names listed there to the engine actors. |
 | `TPU_MOE_SKIP_PADDED_TOKENS` | `False` | Keeps padded token rows out of MoE expert compute, so they do not activate experts whose output is discarded. FP8 MoE zeroes the padded rows' routing weights and drops those routes. BF16 MoE passes the boolean padding mask (`row_info`) into the grouped-matmul kernel, supporting TP, TP+EP, DP+EP, and `TPU_MOE_COLLECTION_CHUNK_SIZE` (DP without EP runs like TP per engine); with quantized models, PP / PCP / DCP > 1, sequence-parallel MoE combined with `TPU_MOE_COLLECTION_CHUNK_SIZE`, the fused MoE decode kernels, speculative decoding or LoRA (#3777), BF16 MoE keeps the stock path and logs a warning. These fallbacks apply only to BF16 MoE. The two filters were chosen by measurement on TPU v7x (#3350): on BF16, zeroing the padded rows' weights slowed full 16-row decode buckets by 4.5–4.9%, while on FP8 the zero-weight filter already gives the padded-row savings and the row-mask filter showed no repeatable gain. On TPU v7x (`Qwen/Qwen3.5-35B-A3B` BF16, 16-row decode bucket, off -> on): TP+EP (`TP=2, DP=1, EP`) takes 3.948 -> 3.583 ms/step (-9.2%) padded (1/16 active) and 4.551 -> 4.501 ms/step (-1.1%) full (16/16); DP+EP (`TP=2, DP=2, EP`) takes 4.459 -> 4.177 ms/step (-6.3%) padded (1/16 + idle peer rank) and 4.564 -> 4.739 ms/step (+3.8%, per-layer DP mask all-gather) full (16/16 per rank). |
 | `TPU_MOE_HIERARCHICAL_EP` | `False` | Enables two-level intra-chip / inter-chip hierarchical Expert Parallelism on dual-core TPU v7x hosts. |
+| `TPU_MOE_PACKED_DISPATCH` | `False` | Gathers the MoE dispatch's hidden states and router logits in one all-gather (packed side by side along the last dim) instead of one each. Exact: the packing only moves bytes. Applies when both are 2-D with one dtype; otherwise the two all-gathers stay and the reason is logged once. Every rank must have the same setting, so with Ray DP engines also list it in `VLLM_RAY_EXTRA_ENV_VARS_TO_COPY`: vLLM copies only `VLLM_` variables and the names listed there to the engine actors. Off by default until HLO shows that XLA keeps the two all-gathers apart without it and a prefill and decode A/B shows a gain. |
 | `TPU_MOE_EP_HIER_RS` | `"off"` | `"bf16"` or `"fp8"` runs the EP MoE combine's reduce-scatter on the hierrs_tc TensorCore kernels (on-chip first, then between chips) instead of the group's collective, sending that dtype between chips; accumulation stays bf16. `"fp8"` requires `TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE`, and calls below 16 MiB per device keep the bf16 wire. It only changes that collective, not how tokens are dispatched or where experts run, unlike `TPU_MOE_HIERARCHICAL_EP`. Off by default until it has an end-to-end accuracy and throughput evaluation. Arms only on one tpu7x 2x2x1 host (4 chips x 2 TensorCores) with the EP group equal to the DP group and to the whole world (8 devices), an EP mesh in ascending device id (so not `MOE_FUSED_EP_SORTED_GATHER`), and no MTP draft model; otherwise every rank logs a warning and keeps the group's reduce-scatter. It has no effect on layers that `USE_MOE_FUSED_EP_KERNEL=1` or `MOE_FUSED_EP_KERNEL_IMPL=adaptive` serve (their combine, transport and wire dtype are the fused EP kernel's own), nor on the multi-chunk pipeline (`TPU_MOE_COLLECTION_CHUNK_SIZE`), which keeps the group's collective so it overlaps the next chunk's compute. Per call it also needs a 2-D bf16 input whose rows split evenly over 8 devices (at least 8 rows each) and a hidden size that is a multiple of 512; other calls use the group's reduce-scatter and log the reason once. |
 | `TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE` | `None` | With `TPU_MOE_EP_HIER_RS=fp8`, the multiplier applied before the cast to FP8; must be positive. Partial sums above `448 / scale` are clipped there without any signal. What gets quantized is a partial sum over 2 devices (hypercube step 0) and 4 devices (step 1), not one device's input. `16` was calibrated on Qwen3.5-397B-A17B-FP8: its largest per-device input was `\|x\| = 13.88` over 1.68e9 captured elements, so the bound of 28 leaves 2x headroom for one device. Partial sums can exceed that, so recalibrate before reusing it on another model. |
 | `TPU_MOE_SEQUENCE_PARALLEL` | `False` | Enables sequence parallelism around MoE blocks. Takes effect with expert parallelism and `TP > 1` at any DP size, for Qwen3.5 MoE only. Startup fails with pipeline parallelism, prefill context parallelism (PCP), or a speculative method other than MTP. With `--data-parallel-backend=ray`, also list it in `VLLM_RAY_EXTRA_ENV_VARS_TO_COPY`: vLLM copies only `VLLM_` variables and the names listed there to the engine actors. |
@@ -164,6 +184,10 @@ RL and distillation workloads that compare TPU rollouts with an unfused `bfloat1
 
 Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_float32": true, "tpu_moe_silu_bf16": true}'`) to reproduce the unfused `bfloat16` MoE's rounding.
 
+### MoE routing counts (`additional_config`)
+
+`--additional-config '{"tpu_moe_routing_counts_dir": "<dir>"}'` (unset by default) counts, on device, the routes of each engine's real tokens to every expert of the target model's MoE layers that a `TPU_EXPERT_PLACEMENT` table can place, and rewrites `<dir>/routing-counts-*.npz` (one file per DP engine and pipeline stage) at most once a minute and at a clean shutdown, holding only each layer's table index and its routes per checkpoint expert. `<dir>` is a local path; a URI such as `gs://...` or a non-string value fails startup. `python -m vllm_torchtpu.tools.build_expert_placement` balances these files into a table. Counting only reads the routing; the compile cache key records whether routes are counted, not the directory. Not with Qwen4Exp, Muse Spark, PCP, MoE sequence parallelism, `TPU_K3_SP_PREFILL` or a fused kernel that picks the experts itself (`USE_MOE_FUSED_EP_KERNEL`, `MOE_FUSED_EP_KERNEL_IMPL`, `USE_MOE_TP_DECODE_KERNEL`); while it is set, `VLLM_TPU_MEGAKERNEL` declines.
+
 ---
 
 ## 4. Attention & KV Cache Layouts
@@ -204,10 +228,15 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_RAIDEN_CONTROLLER_ADDRESS` | `""` | Address (`host:port`) of the Raiden P/D coordinator (`run_raiden_controller.py`). |
 | `TPU_RAIDEN_JOB_NAME` | `""` | Role name (`"prefill"` or `"decode"`) registered with the Raiden controller. |
 | `TPU_RAIDEN_ENGINE_ID` | `"0"` | Engine replica identifier for Raiden KV transfer. |
-| `TPU_RAIDEN_TRANSFER_PARALLELISM` | `8` | Number of source ranks that transfer KV blocks in parallel in `TPURaidenConnector` (source rank transfer parallelism). Distinct from `TPU_RAIDEN_TRANSFER_STREAMS`, which sets the TCP stream count of each push. |
+| `TPU_RAIDEN_TRANSFER_PARALLELISM` | `8` | Number of source ranks that transfer KV blocks in parallel in `TPURaidenConnector` (source rank transfer parallelism). Must be `1` when `TPU_RAIDEN_DSV4_ADMISSION=1` (validated at startup). Distinct from `TPU_RAIDEN_TRANSFER_STREAMS`, which sets the TCP stream count of each push. |
 | `TPU_RAIDEN_RESHARD_IMPL` | `"controller"` | Selects `"controller"` or `"host"` KV cache resharding when Prefill and Decode topologies differ. |
 | `TPU_KV_RESHARD_TRANSPORT` | `"raiden"` | **Deprecated** (new deployments do not need to set it). Transport selector for KV cache resharding, kept only for external launch-config compatibility; defaults to and accepts only `"raiden"` (case-insensitive). Only `TPURaidenConnector` (and its `TPUConnector` alias) reads and validates it, rejecting any other value (for example the removed `"zmq"`) at startup; engines without that connector ignore it. |
+| `TPU_P2P_WAIT_PULL_TIMEOUT` | `120` | KV transfer timeout in seconds. Also sets the producer registration lease. On decode, a positive value limits how long each Stage-3 load waits for native completion after controller acceptance, excluding registration retries. Expiry triggers cancellation. With native drain support, the worker waits for in-flight copies to settle before reporting failure or recomputation. |
 | `TPU_KV_TRANSFER_PORT` | `"9100"` | Base port for the Raiden connector KV transfer control endpoints. |
+
+### Parked Stage-3 send registration
+
+`--additional-config '{"tpu_stage3_park_send_registration": true}'` (default `false`) makes a pipeline Stage-3 KV producer with speculative decoding enqueue the finishing step's KV materialization without waiting, record a device event behind it, and register that step's sends at the next `process_send_load` after the event completes. Other producers ignore it with a warning. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. Off by default because parking delays send registration by one producer step (until the next `process_send_load`, eating into the consumer's registration wait window and relying on a follow-up step to drain the last parked send); it can become the default (and the key be removed) once an on/off A/B benchmark on pipeline-parallel speculative-decoding disaggregated serving confirms a producer step-time / throughput gain without increasing consumer registration timeouts or stranding sends.
 
 ---
 
@@ -248,15 +277,20 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     tokens tie at the `top_k`-th logit on one shard.
   - Pure temperature (`top_k` unset, `top_p = 1.0`): exact two-level Gumbel-max
     per shard plus cross-shard logsumexp sampling.
-  - Mixed chunks combining `top_k` (`1 <= top_k <= 100`), pure-temperature, and
-    greedy rows run both paths and select per row.
+  - Every other chunk (`top_p < 1.0` without `top_k`, `top_k > 100`, or any
+    mixture of row kinds, such as `top_k <= 100` rows next to pure-temperature
+    rows) finds the global `top_k` / `top_p` cutoffs by quaternary search
+    over the sharded logits and draws via two-level Gumbel-max. Temperature
+    scaling and probabilities are `float32` on this path, so on a `bfloat16`
+    head the kept set can differ from full-logits sampling, which scales and
+    normalizes in `bfloat16`.
 
-Chunks with `top_p` without `top_k` or `top_k > 100`, and steps with logprobs,
-structured outputs, `min_tokens`, `repetition_penalty`, or
+Steps with logprobs, structured outputs, `min_tokens`, `repetition_penalty`, or
 `thinking_token_budget` fall back to full logits. Ineligible model/parallelism
 configs (`TP == 1`, speculative decoding, LoRA LM heads,
-`TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, or custom `compute_logits`)
-log one warning at load and fall back to full logits.
+`TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, an LM head vocabulary
+other than the logits', or custom `compute_logits`) log one warning at load and
+fall back to full logits.
 
 ---
 

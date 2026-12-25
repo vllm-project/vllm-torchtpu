@@ -112,6 +112,9 @@ def test_every_known_section_has_a_reader(section, package_modules):
 NOT_SECTIONS = frozenset(
     {
         "mamba",  # __init__.py: a vLLM layer block type
+        # models/qwen4_exp/experimental/megakernel/runtime/driver.py: the model
+        # type a megakernel driver is registered for
+        "qwen3_5",
         "tpu_dist",  # platforms/tpu_platform.py: the torch.distributed backend
         "tpu_helper_",  # compilation/helper_cache.py: a compiled helper's name prefix
         "tpu_helper_cache",  # compilation/helper_cache.py: a cache directory name

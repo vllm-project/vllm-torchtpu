@@ -56,6 +56,11 @@ DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 # additional_config_flags.additional_config_bool by platforms/tpu_platform.py and
 # models/vllm/gemma4_patch.py.
 DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
+# Hierarchical reduce-scatter + residual epilogue mode ("off"|"bf16"|"fp8")
+# when `tpu_dense_sequence_parallel` is enabled, off by default: read with
+# additional_config_flags.dense_sp_hier_rs_mode by platforms/tpu_platform.py and
+# models/vllm/gemma4_patch.py.
+DENSE_SP_HIER_RS_KEY = "tpu_dense_sp_hier_rs"
 # Opt-in startup log line with the engine's parallel configuration, off by
 # default. It changes no compiled graph, so it is listed in
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS. Read with
@@ -71,6 +76,17 @@ EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 # generation has numbers, pick the default per generation and keep this key as
 # an override.
 MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
+# The local directory MoE routing counts are written to (moe_routing_counts.py);
+# unset, nothing is counted. compute_tpu_compilation_hash hashes whether routes
+# are counted, so the key is in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS. Read with
+# additional_config_flags.moe_routing_counts_dir.
+MOE_ROUTING_COUNTS_DIR_KEY = "tpu_moe_routing_counts_dir"
+# Opt-in packed int32 buffer serialization for NewRequestData.block_ids
+# (core/newreq_blkarr.py), off by default. Host-only, so listed in
+# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS. Read with
+# additional_config_flags.additional_config_bool by platforms/tpu_platform.py
+# and core/newreq_blkarr.py.
+NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
 # Qwen4Exp's model section, a mapping of the experimental model's options
 # (HC prefill tiles, the QSA prefill bound, engram CPU offload): read by
 # models/qwen4_exp/experimental/attention.py, model.py, mtp.py and plan.py.
@@ -95,6 +111,12 @@ ROUTING_MOE_GMM_VMEM_FRACTION_KEY = "tpu_routing_moe_gmm_vmem_fraction"
 SILU_BF16_KEY = "tpu_moe_silu_bf16"
 # layers/adapter/attention.py
 SPARSE_MLA_SC_GATHER_RING_KEY = "tpu_sparse_mla_sc_gather_ring"
+# Opt-in event-gated Stage-3 send registration on pipeline KV producers
+# (distributed/kv_transfer/tpu_connector.py), off by default. Host-side only,
+# so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS. Read with
+# additional_config_flags.additional_config_bool by platforms/tpu_platform.py
+# and distributed/kv_transfer/tpu_connector.py.
+STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 # moe_reference_parity.py
 TOPK_WEIGHTS_FLOAT32_KEY = "tpu_moe_topk_weights_float32"
 # compilation/tpu_compiler.py
@@ -110,6 +132,10 @@ TPU_CPU_PINNING_KEY = "tpu_cpu_pinning"
 # distributed/tpu_multiport_dp.py: single-host multi-port DP. Launch topology
 # only, so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 TPU_MULTIPORT_DP_KEY = "tpu_multiport_dp"
+# tpu_info.py: the host-local TPU chip-count override (a positive int). It
+# changes no compiled graph, so it is listed in
+# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+TPU_NUM_CHIPS_KEY = "tpu_num_chips"
 # layers/adapter/quantization/online_fp8.py
 TPU_ONLINE_FP8_KEY = "tpu_online_fp8"
 # executors/ray_rendezvous.py: the Ray TorchTPU rendezvous endpoint overrides.
@@ -127,8 +153,11 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
         ATTN_BATCHED_RPA_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
         DENSE_SEQUENCE_PARALLEL_KEY,
+        DENSE_SP_HIER_RS_KEY,
         EMIT_PLACEMENT_KEY,
         MOE_REMOTE_SCATTER_KEY,
+        MOE_ROUTING_COUNTS_DIR_KEY,
+        NEWREQ_BLKARR_KEY,
         QWEN4_EXP_KEY,
         RAIDEN_RL_AUTO_H2D_KEY,
         RAIDEN_RL_BIND_IP_KEY,
@@ -137,12 +166,14 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
         ROUTING_MOE_GMM_VMEM_FRACTION_KEY,
         SILU_BF16_KEY,
         SPARSE_MLA_SC_GATHER_RING_KEY,
+        STAGE3_PARK_SEND_REGISTRATION_KEY,
         TOPK_WEIGHTS_FLOAT32_KEY,
         TPU_ARTIFACT_STORE_KEY,
         TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
         TPU_COMPILE_KEY,
         TPU_CPU_PINNING_KEY,
         TPU_MULTIPORT_DP_KEY,
+        TPU_NUM_CHIPS_KEY,
         TPU_ONLINE_FP8_KEY,
         TPU_RAY_RENDEZVOUS_KEY,
         TPU_ROPE_IN_GRAPH_KEY,

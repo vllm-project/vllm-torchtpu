@@ -48,6 +48,8 @@ def gdn_in(ctx: Any, gp: GDNParams, o: Any, slot: Any) -> Any:
     conv_out_key = "conv_ckpt" if VER else "conv"
     rec_out_key = "rec_ckpt" if VER else "rec"
     convb, recb, sem = scr["convb"], scr["recb"], scr["st_sem"]
+    # The pool reader already gathered the states into `recb` (after the drain).
+    rec_in_recb = bool(ST.get("rec_in_recb", False))
     with sc("gdn_in"):
         if "gdn_state" not in skip:
             if GPR:
@@ -64,7 +66,7 @@ def gdn_in(ctx: Any, gp: GDNParams, o: Any, slot: Any) -> Any:
                 ).wait()
                 if GCH:
                     rec_drain(ctx, gp, 0)
-                else:
+                elif not rec_in_recb:
                     pltpu.make_async_copy(recb, O[rec_out_key].at[0], sem.at[3]).wait()
 
             if not GPR:
@@ -72,7 +74,7 @@ def gdn_in(ctx: Any, gp: GDNParams, o: Any, slot: Any) -> Any:
                 if GCH:
                     for s_ in range(NRB):
                         rec_chunk(ctx, gp, o, s_, s_, False).start()
-                else:
+                elif not rec_in_recb:
                     for d in rec_in(ctx, gp, o):
                         d.start()
 
@@ -149,25 +151,52 @@ def conv_step(ctx: Any, gp: GDNParams, o: Any, slot: Any, ybuf: Any) -> Any:
         u = None
         if VER:
             us = []
-            for s in range(NS):
-                convb[s, _CONV_TAPS : _CONV_TAPS + T, :] = ybuf[
-                    s * T : (s + 1) * T, 0:QKV
-                ]
-                w = [convb[s, k : k + T, :] for k in range(_CONV_KERNEL)]
-                u_ = round_bf16(
-                    jax.nn.silu(
-                        w[0] * taps[0]
-                        + w[1] * taps[1]
-                        + w[2] * taps[2]
-                        + w[3] * taps[3]
+            if gp.vec_rec and GCH and NS % 2 == 0 and (2 * T) % 8 == 0:
+                sc_chunk = 4 if NS % 4 == 0 else 2
+                t0, t1, t2, t3 = [t[None, :, :] for t in taps]
+                for s0 in range(0, NS, sc_chunk):
+                    x_seq = ybuf[s0 * T : (s0 + sc_chunk) * T, 0:QKV].reshape(
+                        sc_chunk, T, QKV
                     )
-                )
-                if GCH:
-                    us.append(u_)
-                else:
-                    scr["ub"][s, 0:T, :] = u_
-            if GCH:
+                    cb = convb[s0 : s0 + sc_chunk, :, :]
+                    seq_buf = jnp.concatenate([cb[:, 0:_CONV_TAPS, :], x_seq], axis=1)
+                    if gp.HR > _CONV_TAPS + T:
+                        cb_new = jnp.concatenate(
+                            [seq_buf, cb[:, _CONV_TAPS + T :, :]], axis=1
+                        )
+                    else:
+                        cb_new = seq_buf
+                    convb[s0 : s0 + sc_chunk, :, :] = cb_new
+                    u_chunk = round_bf16(
+                        jax.nn.silu(
+                            seq_buf[:, 0:T, :] * t0
+                            + seq_buf[:, 1 : 1 + T, :] * t1
+                            + seq_buf[:, 2 : 2 + T, :] * t2
+                            + x_seq * t3
+                        )
+                    ).reshape(sc_chunk * T, QKV)
+                    us.append(u_chunk)
                 u = jnp.concatenate(us, axis=0)
+            else:
+                for s in range(NS):
+                    convb[s, _CONV_TAPS : _CONV_TAPS + T, :] = ybuf[
+                        s * T : (s + 1) * T, 0:QKV
+                    ]
+                    w = [convb[s, k : k + T, :] for k in range(_CONV_KERNEL)]
+                    u_ = round_bf16(
+                        jax.nn.silu(
+                            w[0] * taps[0]
+                            + w[1] * taps[1]
+                            + w[2] * taps[2]
+                            + w[3] * taps[3]
+                        )
+                    )
+                    if GCH:
+                        us.append(u_)
+                    else:
+                        scr["ub"][s, 0:T, :] = u_
+                if GCH:
+                    u = jnp.concatenate(us, axis=0)
         else:
             x = ybuf[0:B, 0:QKV]
             s0 = convb[0:B, :]

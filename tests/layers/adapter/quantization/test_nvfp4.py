@@ -16,9 +16,12 @@
 Verifies helper functions (fresh_buffer, _to_kernel_scale, _requant_moe_w4a8),
 VllmNvfp4Config dispatch, VllmNvfp4LinearMethod (create_weights,
 process_weights_after_loading, apply), and VllmNvfp4MoEMethod (create_weights,
-process_weights_after_loading across W4A16 and W4A8 paths, apply_monolithic).
+process_weights_after_loading across W4A16 and W4A8 paths, apply_monolithic,
+dummy-load expert initialization).
 """
 
+import zlib
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -35,6 +38,7 @@ from vllm.model_executor.layers.linear import (
 )
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.layers.adapter.quantization.nvfp4 import (
     VllmNvfp4Config,
     VllmNvfp4LinearMethod,
@@ -47,6 +51,7 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedFusedMoEMethod,
     VllmUnquantizedLinearMethod,
 )
+from vllm_torchtpu.layers.core.quantization import unpack_uint8_to_fp4
 from vllm_torchtpu.utils import fresh_buffer
 
 
@@ -82,8 +87,9 @@ class FakeRoutedExperts(RoutedExperts):
         self.expert_placement_strategy = "linear"
         self.activation = FakeActivation(activation)
         self.use_grouped_topk = False
-        # Set by VllmMoERunner; moe_routing.route reads it.
+        # Set by VllmMoERunner; moe_routing.route reads them.
         self.capture_fn = None
+        self._tpu_routing_counts = None
 
 
 def make_linear_layer(input_size: int = 64, output_size: int = 32) -> LinearBase:
@@ -1603,3 +1609,242 @@ def test_nvfp4_compact_u8_apply_monolithic_matches_default_on_tpu(monkeypatch):
     )
     assert cos > 0.9999, f"compact-u8 vs default apply_monolithic cosine too low: {cos}"
     torch.testing.assert_close(c_f32, d_f32, rtol=2e-2, atol=0.1)
+
+
+class TestNvfp4DummyInitialization:
+    """Under --load-format dummy the NVFP4 experts get random signed FP4
+    weights with fan-in scales, the same per checkpoint expert under any EP
+    size or expert placement."""
+
+    @staticmethod
+    def make_layer(
+        layer_name="model.layers.0.mlp.experts",
+        num_experts=2,
+        ep_size=1,
+        ep_rank=0,
+        tp_size=1,
+        tp_rank=0,
+        order=None,
+    ):
+        layer = FakeRoutedExperts(num_experts=num_experts, use_ep=ep_size > 1)
+        layer.layer_name = layer_name
+        layer.moe_config.ep_size = ep_size
+        layer.moe_config.ep_rank = ep_rank
+        layer.moe_config.tp_size = tp_size
+        layer.moe_config.tp_rank = tp_rank
+        if order is not None:
+            setattr(layer, expert_placement.EXPERT_ORDER_ATTR, order)
+        local = num_experts // ep_size
+        for name, shape in (("w13", (local, 128, 64)), ("w2", (local, 128, 32))):
+            for suffix, tensor in (
+                ("weight", torch.zeros(shape, dtype=torch.uint8)),
+                (
+                    "weight_scale",
+                    torch.zeros(*shape[:-1], shape[-1] // 8, dtype=torch.float8_e4m3fn),
+                ),
+                (
+                    "weight_scale_2",
+                    torch.zeros((local, 2) if name == "w13" else (local,)),
+                ),
+            ):
+                layer.register_parameter(
+                    f"{name}_{suffix}", torch.nn.Parameter(tensor, requires_grad=False)
+                )
+        return layer
+
+    @staticmethod
+    def current_config(load_format, seed=42):
+        if load_format is None:
+            config = None
+        else:
+            config = SimpleNamespace(
+                load_config=SimpleNamespace(load_format=load_format),
+                model_config=SimpleNamespace(seed=seed),
+            )
+        return patch(
+            "vllm_torchtpu.layers.adapter.quantization.nvfp4."
+            "get_current_vllm_config_or_none",
+            return_value=config,
+        )
+
+    def initialize(self, load_format="dummy", seed=42, **layer_kwargs):
+        layer = self.make_layer(**layer_kwargs)
+        method = VllmNvfp4MoEMethod(MagicMock(group_size=16), layer.moe_config)
+        with self.current_config(load_format, seed):
+            method._initialize_dummy_quantized_weights(layer)
+        return layer
+
+    @pytest.mark.parametrize("tp_size", [1, 2])
+    def test_nonzero_finite_fan_in_scaled_weights(self, tp_size):
+        layer = self.initialize(tp_size=tp_size)
+        for name in ("w13", "w2"):
+            packed = getattr(layer, f"{name}_weight")
+            nibbles = torch.stack((packed & 15, packed >> 4), dim=-1)
+            assert set(nibbles.unique().tolist()) == {1, 9}
+            assert 0.48 < (nibbles == 1).float().mean().item() < 0.52
+            block_scale = getattr(layer, f"{name}_weight_scale").float()
+            global_scale = getattr(layer, f"{name}_weight_scale_2")
+            assert torch.all(block_scale == 1)
+            assert torch.isfinite(global_scale).all() and (global_scale > 0).all()
+            fan_in = packed.shape[-1] * 2 * (tp_size if name == "w2" else 1)
+            # Both signs have the same E2M1 magnitude, so effective RMS is exact.
+            torch.testing.assert_close(
+                global_scale * 0.5, torch.full_like(global_scale, fan_in**-0.5)
+            )
+
+    def test_requantization_preserves_nonzero_weights(self):
+        layer = self.initialize()
+        s13 = (
+            layer.w13_weight_scale.float() * layer.w13_weight_scale_2[:, 0, None, None]
+        )
+        s2 = layer.w2_weight_scale.float() * layer.w2_weight_scale_2[:, None, None]
+        w13, scale13, w2, scale2 = _requant_moe_w4a8(
+            layer.w13_weight, s13, layer.w2_weight, s2, block=64
+        )
+        for packed, scale, fan_in in ((w13, scale13, 128), (w2, scale2, 64)):
+            values = unpack_uint8_to_fp4(packed)
+            assert torch.count_nonzero(values) == values.numel()
+            assert torch.isfinite(scale).all() and (scale > 0).all()
+            # Requantization changes codes, but preserves their effective magnitude.
+            expected = torch.full_like(scale, fan_in**-0.5)
+            torch.testing.assert_close(values.abs().max() * scale, expected)
+
+    def test_reproducible_but_distinct_layers_and_experts(self):
+        first = self.initialize()
+        same = self.initialize()
+        other_layer = self.initialize(layer_name="model.layers.1.mlp.experts")
+        other_tp_rank = self.initialize(tp_size=2, tp_rank=1)
+        other_seed = self.initialize(seed=7)
+        for name in ("w13_weight", "w2_weight"):
+            weight = getattr(first, name)
+            assert torch.equal(weight, getattr(same, name))
+            for other in (other_layer, other_tp_rank, other_seed):
+                assert not torch.equal(weight, getattr(other, name))
+            assert not torch.equal(weight[0], weight[1])
+
+    def test_each_expert_draws_from_its_own_generator(self):
+        """Expert e draws from crc32(layer) + model seed + TP rank + 104729 * e,
+        w13 before w2."""
+        layer = self.initialize(
+            num_experts=4, ep_size=2, ep_rank=1, tp_size=2, tp_rank=1
+        )
+        seed = zlib.crc32(layer.layer_name.encode()) + 42 + 1
+        generators = [torch.Generator().manual_seed(seed + e * 104729) for e in (2, 3)]
+        for name in ("w13_weight", "w2_weight"):
+            weight = getattr(layer, name)
+            values = torch.stack(
+                [
+                    torch.randint(
+                        0, 256, weight.shape[1:], dtype=torch.uint8, generator=g
+                    )
+                    for g in generators
+                ]
+            )
+            assert torch.equal(weight, values.bitwise_and_(0x88).bitwise_or_(0x11))
+
+    @pytest.mark.parametrize(
+        "ep_size, ep_rank, order",
+        [
+            (2, 1, None),
+            (2, 0, (3, 0, 2, 1)),
+            (2, 1, (3, 0, 2, 1)),
+            (4, 3, (3, 0, 2, 1)),
+        ],
+    )
+    def test_same_expert_same_weights_under_ep_and_placement(
+        self, ep_size, ep_rank, order
+    ):
+        full = self.initialize(num_experts=4)
+        shard = self.initialize(
+            num_experts=4, ep_size=ep_size, ep_rank=ep_rank, order=order
+        )
+        local = 4 // ep_size
+        slots = range(ep_rank * local, (ep_rank + 1) * local)
+        experts = list(slots) if order is None else [order[s] for s in slots]
+        for name in ("w13_weight", "w2_weight"):
+            assert torch.equal(getattr(shard, name), getattr(full, name)[experts])
+
+    @pytest.mark.parametrize("load_format", ["auto", "safetensors", None])
+    def test_real_loading_untouched(self, load_format):
+        layer = self.initialize(load_format=load_format)
+        assert all(torch.count_nonzero(p.float()) == 0 for p in layer.parameters())
+
+    def test_process_weights_initializes_dummy_experts(self, monkeypatch):
+        """process_weights_after_loading prepares the dummy weights, not the
+        buffers the loader left."""
+        monkeypatch.setattr(envs, "MOE_REQUANTIZE_BLOCK_SIZE", None)
+        layer = self.make_layer()
+        layer.w13_weight.data.fill_(0x77)
+        layer.w2_weight.data.fill_(0x77)
+        method = VllmNvfp4MoEMethod(
+            MagicMock(group_size=16),
+            MagicMock(has_bias=False, is_act_and_mul=True, tp_rank=0, tp_size=1),
+        )
+        loaded = []
+
+        def load(packed):
+            loaded.append(packed.clone())
+            return packed
+
+        with (
+            self.current_config("dummy"),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.load_kmajor_fp4",
+                side_effect=load,
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.moe_routing.register_experts_start_buffer"
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.prebuild_fused_moe_kernel"
+            ),
+        ):
+            method.process_weights_after_loading(layer)
+        assert len(loaded) == 2
+        for packed in loaded:
+            nibbles = torch.stack((packed & 15, packed >> 4), dim=-1)
+            assert set(nibbles.unique().tolist()) == {1, 9}
+        for scale, fan_in in (
+            (layer.w13_weight_scale, 128),
+            (layer.w2_weight_scale, 64),
+        ):
+            torch.testing.assert_close(scale, torch.full_like(scale, 2.0 / fan_in**0.5))
+
+    @pytest.mark.tpu_test
+    def test_process_weights_on_tpu(self, monkeypatch):
+        """The dummy experts written into TPU parameters reach the real K-major
+        load unchanged."""
+        monkeypatch.setattr(envs, "MOE_REQUANTIZE_BLOCK_SIZE", None)
+        reference = self.initialize()
+        layer = self.make_layer()
+        for name, parameter in list(layer.named_parameters()):
+            setattr(
+                layer,
+                name,
+                torch.nn.Parameter(parameter.data.to("tpu"), requires_grad=False),
+            )
+        method = VllmNvfp4MoEMethod(
+            MagicMock(group_size=16),
+            MagicMock(has_bias=False, is_act_and_mul=True, tp_rank=0, tp_size=1),
+        )
+        with (
+            self.current_config("dummy"),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.prebuild_fused_moe_kernel"
+            ),
+        ):
+            method.process_weights_after_loading(layer)
+        for name, fan_in in (("w13", 128), ("w2", 64)):
+            weight = getattr(layer, f"{name}_weight")
+            assert weight.device.type == "tpu"
+            assert weight.dtype == torch.float4_e2m1fn_x2
+            # [E, N, K/2] checkpoint bytes -> [E, K, N] values.
+            expected = unpack_uint8_to_fp4(getattr(reference, f"{name}_weight"))
+            torch.testing.assert_close(
+                unpack_uint8_to_fp4(weight.cpu().view(torch.uint8)),
+                expected.transpose(-1, -2),
+                rtol=0,
+                atol=0,
+            )
+            scale = getattr(layer, f"{name}_weight_scale").cpu()
+            torch.testing.assert_close(scale, torch.full_like(scale, 2.0 / fan_in**0.5))

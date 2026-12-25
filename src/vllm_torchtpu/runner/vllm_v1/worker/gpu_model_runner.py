@@ -15,7 +15,8 @@
 # Trimmed copy of vllm/v1/worker/gpu_model_runner.py from vLLM v0.33.0. It keeps
 # only the GPUModelRunner methods TPUModelRunner (or vLLM's WorkerBase, by name)
 # reaches. __init__, _update_states and get_model drop the GPU-only drafter,
-# sampler, CUDA graph and n-gram GPU code; other bodies are unchanged. See
+# sampler, CUDA graph and n-gram GPU code, and may_reinitialize_input_batch
+# routes through kv_cache_compat; other bodies are unchanged. See
 # vllm_torchtpu/runner/vllm_v1/__init__.py.
 
 
@@ -90,7 +91,6 @@ from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheSpecKind,
-    get_kv_cache_spec_kind,
 )
 from vllm.v1.outputs import (
     KVConnectorOutput,
@@ -105,6 +105,11 @@ from vllm.v1.worker.utils import (
     sanity_check_mm_encoder_outputs,
 )
 
+from vllm_torchtpu.core.kv_cache_compat import (
+    group_block_size,
+    group_max_num_blocks_per_req,
+    group_spec_kind,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import build_logitsprocs
 from vllm_torchtpu.runner.vllm_v1.sample.logits_processor.interface import (
@@ -1461,18 +1466,17 @@ class GPUModelRunner(LoRAModelRunnerMixin, ECConnectorModelRunnerMixin):
         slot_mapping_modes = []
         max_model_len = max(self.max_model_len, self.max_encoder_len)
         for kv_cache_group in kv_cache_config.kv_cache_groups:
-            kv_cache_spec = kv_cache_group.kv_cache_spec
-            kv_cache_spec_kind = get_kv_cache_spec_kind(kv_cache_spec)
+            kv_cache_spec_kind = group_spec_kind(kv_cache_group)
             if kv_cache_spec_kind == KVCacheSpecKind.ENCODER_ONLY_ATTENTION:
                 continue
-            block_size = kv_cache_spec.block_size
+            block_size = group_block_size(kv_cache_group)
             block_sizes.append(block_size)
             if kv_cache_spec_kind == KVCacheSpecKind.MAMBA:
                 slot_mapping_modes.append(SlotMappingMode.NONE)
             else:
                 slot_mapping_modes.append(SlotMappingMode.TOKEN_TO_KV_SLOT)
-            max_num_blocks_per_req = kv_cache_spec.max_num_blocks_per_req(
-                self.vllm_config, max_model_len
+            max_num_blocks_per_req = group_max_num_blocks_per_req(
+                kv_cache_group, self.vllm_config, max_model_len
             )
             max_num_blocks.append(max_num_blocks_per_req)
 

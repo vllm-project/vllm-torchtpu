@@ -34,6 +34,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+    MambaSpec,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
     UniformTypeKVCacheSpecs,
@@ -114,6 +115,7 @@ def _minimax_m3(*, int4: bool, layers: int = 3) -> KVCacheConfig:
             head_size=head_dim,
             dtype=torch.float8_e4m3fn,
             sliding_window=4096,
+            is_draft=True,
             page_size_padded=PallasAttentionBackend.get_kv_cache_page_size_bytes(
                 block, 1, head_dim, torch.float8_e4m3fn
             ),
@@ -323,6 +325,101 @@ def test_decision_from_the_recorded_specs(layout):
     )
 
 
+def test_resolve_kernel_geometry_rejects_heterogeneous_single_group():
+    """Single-group mixed MLA + drafter K/V (deepseek_v3_eagle) must still be
+    rejected on the single-shape path rather than silently adopting one leaf."""
+    cfg = _LAYOUTS["deepseek_v3_eagle"]
+    raiden_store.record_all_ranks_leaf_kv_cache_specs([cfg])
+    with pytest.raises(AssertionError, match="uniform full-attention"):
+        raiden_store.resolve_kernel_geometry(SimpleNamespace(), cfg)
+
+
+def test_resolve_attention_geometry_accepts_uniform_single_group():
+    """Single-group UniformTypeKVCacheSpecs with identical full-attention
+    leaves must resolve to their shared geometry."""
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    cfg = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                layer_names=["attn.0", "attn.1"],
+                kv_cache_spec=UniformTypeKVCacheSpecs(
+                    block_size=16,
+                    kv_cache_specs={"attn.0": spec, "attn.1": spec},
+                ),
+            )
+        ],
+    )
+    vllm_config = MagicMock()
+    vllm_config.model_config.get_head_size.return_value = 64
+    vllm_config.model_config.use_mla = False
+    with patch.object(
+        raiden_store,
+        "_attention_backend_page",
+        return_value=(16, (16, 2, 64)),
+    ):
+        spec0, kbs, shape = raiden_store.resolve_attention_geometry(vllm_config, cfg)
+    assert spec0 == spec
+    assert (kbs, shape) == (16, (16, 2, 64))
+
+
+def test_resolve_attention_geometry_rejects_heterogeneous_hybrid_attention_group():
+    """Multi-group hybrid resolution must check every attention leaf in every
+    group, not only each group's representative spec."""
+    spec_a = FullAttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    spec_b = FullAttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=128, dtype=torch.bfloat16
+    )
+    page_bytes = max(spec_a.page_size_bytes, spec_b.page_size_bytes)
+    spec_a = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=64,
+        dtype=torch.bfloat16,
+        page_size_padded=page_bytes,
+    )
+    spec_b = FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.bfloat16,
+        page_size_padded=page_bytes,
+    )
+    mamba = MambaSpec(
+        block_size=16,
+        shapes=((2, 8),),
+        dtypes=(torch.bfloat16,),
+        page_size_padded=page_bytes,
+    )
+    cfg = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                layer_names=["attn.0", "attn.1"],
+                kv_cache_spec=UniformTypeKVCacheSpecs(
+                    block_size=16,
+                    kv_cache_specs={"attn.0": spec_a, "attn.1": spec_b},
+                ),
+            ),
+            KVCacheGroupSpec(layer_names=["mamba.0"], kv_cache_spec=mamba),
+        ],
+    )
+    with (
+        patch(
+            "vllm_torchtpu.platforms.tpu_block_size_utils.unified_kv_layout_enabled",
+            return_value=True,
+        ),
+        pytest.raises(AssertionError, match="disagree on geometry"),
+    ):
+        raiden_store.resolve_attention_geometry(SimpleNamespace(), cfg)
+
+
 @pytest.mark.parametrize("layout", _MULTI_SHAPES_LAYOUTS)
 def test_geometry_on_worker_and_flattened_scheduler_config(layout):
     worker = _LAYOUTS[layout]
@@ -347,3 +444,105 @@ def test_geometry_on_worker_and_flattened_scheduler_config(layout):
             MagicMock(), scheduler
         )
     assert (worker_geometry, scheduler_geometry) == _EXPECTED_GEOMETRY[layout]
+
+
+@pytest.mark.parametrize("int4", [True, False])
+def test_draft_kv_layer_names_minimax_m3(int4):
+    # The DSpark drafter's sliding-window K/V leaves next to the MLA caches.
+    config = _minimax_m3(int4=int4)
+    assert raiden_store.draft_kv_layer_names(config) == {
+        "draft_model.layers.0.self_attn.attn",
+        "draft_model.layers.1.self_attn.attn",
+    }
+
+
+@pytest.mark.parametrize("layout", ["deepseek_v3", "deepseek_v3_eagle", "llama"])
+def test_draft_kv_layer_names_without_sliding_window_drafter(layout):
+    assert raiden_store.draft_kv_layer_names(_LAYOUTS[layout]) == set()
+
+
+def test_draft_kv_layer_names_keeps_target_sliding_window_layers():
+    # A target sliding-window K/V layer next to MLA caches, promoted to full
+    # attention under --disable-hybrid-kv-cache-manager, is not the
+    # drafter's (no KVCacheSpec.is_draft): it stays in the host store.
+    window = FullAttentionSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+        sliding_window=4096,
+    )
+    mla = MLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+    )
+    config = _config([_uniform(128, {"l0.attn": mla, "l1.attn": window})])
+    assert raiden_store.draft_kv_layer_names(config) == set()
+
+
+def test_sliding_window_spec_drafter_leaves_are_not_skipped_on_either_side():
+    # With the hybrid manager on, a drafter's window layer stays a
+    # SlidingWindowSpec. The workers register only FullAttentionSpec K/V
+    # leaves, so the spec must not subtract its pages either: both sides see
+    # no drafter layer, and skip_draft_kv raises "found no sliding-window
+    # drafter K/V layers" instead of sizing the host pool past
+    # cpu_bytes_to_use.
+    from vllm.v1.kv_cache_interface import SlidingWindowSpec
+
+    def window(is_draft):
+        return SlidingWindowSpec(
+            block_size=128,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.bfloat16,
+            sliding_window=4096,
+            is_draft=is_draft,
+        )
+
+    config = _config(
+        [_uniform(128, {"l0.attn": window(False), "draft.l0.attn": window(True)})]
+    )
+    assert raiden_store.draft_kv_layer_names(config) == set()
+    with patch.object(raiden_store, "_all_ranks_leaf_kv_cache_specs", None):
+        raiden_store.record_all_ranks_leaf_kv_cache_specs([config])
+        assert raiden_store.all_ranks_draft_kv_bytes_per_block() == 0
+
+
+def test_draft_kv_bytes_from_the_recorded_leaf_specs():
+    worker = _minimax_m3(int4=True)
+    with (
+        patch.object(raiden_store, "_all_ranks_kv_bytes_per_block", None),
+        patch.object(raiden_store, "_all_ranks_leaf_kv_cache_specs", None),
+    ):
+        total = raiden_store.record_all_ranks_kv_bytes_per_block([worker] * 8)
+        raiden_store.record_all_ranks_leaf_kv_cache_specs([worker] * 8)
+        draft = raiden_store.all_ranks_draft_kv_bytes_per_block()
+    (group,) = worker.kv_cache_groups
+    leaves = group.kv_cache_spec.kv_cache_specs
+    per_worker = sum(
+        leaves[name].page_size_bytes
+        for name in raiden_store.draft_kv_layer_names(worker)
+    )
+    assert draft == 8 * per_worker
+    assert 0 < draft < total
+
+
+def test_skip_draft_kv_salts_the_namespace():
+    cfg = MagicMock()
+    cfg.model_config.model = "m"
+    cfg.model_config.revision = "r"
+    cfg.model_config.quantization = None
+    cfg.cache_config.prefix_caching_hash_algo = "sha256"
+    kwargs = dict(
+        kernel_block_size=128,
+        per_block_shape=(128, 1, 512),
+        kv_dtype="uint8",
+        device_block_size=128,
+        world_size=8,
+        num_kv_cache_groups=1,
+        num_kv_cache_tensors=8,
+        rope_in_graph=False,
+    )
+    base = raiden_store.derive_offload_namespace(cfg, **kwargs)
+    skipped = raiden_store.derive_offload_namespace(cfg, **kwargs, skip_draft_kv=True)
+    assert base != skipped
+    assert base == raiden_store.derive_offload_namespace(cfg, **kwargs)
