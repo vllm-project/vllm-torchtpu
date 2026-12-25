@@ -90,7 +90,7 @@ def patch_gc_at_waits(vllm_config: "VllmConfig | None" = None) -> None:
         return wait_briefly
 
     was_registered = _on_spin_wait in spin_wait._WAIT_HOOKS
-    spin_wait.register_wait_hooks(on_wait=_on_spin_wait)
+    spin_wait.register_wait_hooks(on_wait=_on_spin_wait, spin_until_readable=False)
     spin_installed = spin_wait.ensure_spin_condition_installed()
     patched_future = _wrap_method(FutureWrapper, "wait_briefly", _make_wait_briefly)
     if (not was_registered and spin_installed) or patched_future:
