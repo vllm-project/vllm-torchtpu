@@ -50,6 +50,10 @@ _WAIT_HOOKS: list[Callable[[Any], None]] = []
 _READ_HOOKS: list[Callable[[Any], None]] = []
 _INIT_HOOKS: list[Callable[[Any], None]] = []
 _IDLE_HOOKS: list[Callable[[Any], None]] = []
+# Wait/read hooks registered with spin_until_readable=False; they run via
+# SpinCondition.wait/record_read without causing patch_spin_until_readable()
+# to wrap MessageQueue.spin_until_readable.
+_CONDITION_ONLY_HOOKS: set[Callable[[Any], None]] = set()
 
 
 def source_sha256(fn: Any) -> str:
@@ -79,8 +83,15 @@ def register_wait_hooks(
     on_read: Callable[[Any], None] | None = None,
     on_engine_init: Callable[[Any], None] | None = None,
     on_idle: Callable[[Any], None] | None = None,
+    spin_until_readable: bool = True,
 ) -> None:
-    """Register callbacks for engine-core wait iterations, reads, init, or idle."""
+    """Register callbacks for engine-core wait iterations, reads, init, or idle.
+
+    Set ``spin_until_readable=False`` for hooks that only need
+    ``SpinCondition.wait``/``record_read`` and should not trigger wrapping
+    ``MessageQueue.spin_until_readable`` when ``patch_spin_until_readable()``
+    runs.
+    """
     for hook, bucket in (
         (on_wait, _WAIT_HOOKS),
         (on_read, _READ_HOOKS),
@@ -89,6 +100,13 @@ def register_wait_hooks(
     ):
         if hook is not None and hook not in bucket:
             bucket.append(hook)
+    for hook in (on_wait, on_read):
+        if hook is None:
+            continue
+        if spin_until_readable:
+            _CONDITION_ONLY_HOOKS.discard(hook)
+        else:
+            _CONDITION_ONLY_HOOKS.add(hook)
 
 
 def unregister_wait_hooks(
@@ -107,6 +125,9 @@ def unregister_wait_hooks(
     ):
         if hook is not None and hook in bucket:
             bucket.remove(hook)
+    for hook in (on_wait, on_read):
+        if hook is not None:
+            _CONDITION_ONLY_HOOKS.discard(hook)
 
 
 def wrap_input_queue(engine: Any) -> None:
@@ -149,8 +170,8 @@ def make_spin_until_readable(
     return spin_until_readable
 
 
-def ensure_spin_wait_installed() -> bool:
-    """Wrap ``SpinCondition`` and ``MessageQueue.spin_until_readable`` once.
+def ensure_spin_condition_installed() -> bool:
+    """Wrap ``SpinCondition.wait`` and ``record_read`` once to dispatch hooks.
 
     Returns False if refused (e.g. ``SPINLOOP_EXT_ENABLED`` is on).
     """
@@ -183,6 +204,18 @@ def ensure_spin_wait_installed() -> bool:
             fn.__dict__["__wrapped__"] = orig
         cond_cls.wait = wait  # type: ignore[method-assign]
         cond_cls.record_read = record_read  # type: ignore[method-assign]
+    return True
+
+
+def ensure_spin_wait_installed() -> bool:
+    """Wrap ``SpinCondition`` and ``MessageQueue.spin_until_readable`` once.
+
+    Returns False if refused (e.g. ``SPINLOOP_EXT_ENABLED`` is on).
+    """
+    if not ensure_spin_condition_installed():
+        return False
+
+    from vllm.distributed.device_communicators import shm_broadcast
 
     queue_cls = shm_broadcast.MessageQueue
     orig_spin = queue_cls.spin_until_readable
@@ -223,5 +256,5 @@ def patch_spin_until_readable() -> None:
     setattr(__init__, _PATCH_FLAG, True)
     __init__.__dict__["__wrapped__"] = init
     EngineCoreProc.__init__ = __init__  # type: ignore[method-assign]
-    if _WAIT_HOOKS or _READ_HOOKS:
+    if any(hook not in _CONDITION_ONLY_HOOKS for hook in (*_WAIT_HOOKS, *_READ_HOOKS)):
         ensure_spin_wait_installed()
