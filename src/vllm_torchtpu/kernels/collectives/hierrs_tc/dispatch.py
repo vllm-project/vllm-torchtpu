@@ -36,8 +36,17 @@ from vllm_torchtpu.kernels.collectives.hierrs_tc.wrapper import (
 # where the micro-batched one needs HBM work buffers of 1.5x the input.
 STREAM_MIN_BYTES = 24 << 20
 # Below this many input bytes per device the FP8 quantize pass costs more than
-# the halved wire bytes save on tpu7x-8; 16-device calls share the same cutoff.
+# the halved wire bytes save on tpu7x-8.
 FP8_MIN_BYTES = 16 << 20
+# The same cutoff for the 16-device kernel (tpu7x 2x2x2). Per call at hidden
+# 6144, BF16 -> FP8 rows: 256 rows per device 23.7 -> 21.6 us, 512 rows
+# 33.3 -> 27.0 us, 1024 rows 54.5 -> 38.2 us.
+FP8_MIN_BYTES_16 = 2 << 20
+
+
+def fp8_min_bytes(num_devices: int) -> int:
+    """Input bytes per device from which `fp8_comm` sends FP8 between chips."""
+    return FP8_MIN_BYTES_16 if num_devices == 16 else FP8_MIN_BYTES
 
 
 def uses_stream(rows: int, hidden: int, itemsize: int) -> bool:
@@ -60,7 +69,7 @@ def make_reduce_scatter_fn(
 
     The kernels read the blocks in that order themselves, so the input is
     never copied to reorder it. With `fp8_comm`, calls of at least
-    FP8_MIN_BYTES per device send FP8 between chips, scaled by
+    `fp8_min_bytes(len(order))` per device send FP8 between chips, scaled by
     `fp8_static_scale`, or on 16 devices with no static scale by a power of
     two per row. `interpret` is forwarded on the 16-device path only (ignored
     by the 8-device kernels).
@@ -74,9 +83,11 @@ def make_reduce_scatter_fn(
             "kernel there has no dynamic FP8 scale."
         )
 
+    min_fp8_bytes = fp8_min_bytes(num_devices)
+
     def local(part: jax.Array) -> jax.Array:
         rows, hidden = part.shape
-        fp8 = fp8_comm and part.nbytes >= FP8_MIN_BYTES
+        fp8 = fp8_comm and part.nbytes >= min_fp8_bytes
         if num_devices == 16:
             return reduce_scatter_stream_16_local(
                 part,

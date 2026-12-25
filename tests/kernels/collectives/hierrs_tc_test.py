@@ -540,7 +540,7 @@ class HierarchicalReduceScatterTest(jtu.JaxTestCase):
             )
         )
         # Smaller calls keep the bf16 wire.
-        on_fp8 = fp8 and rows * hidden * 2 >= dispatch.FP8_MIN_BYTES
+        on_fp8 = fp8 and rows * hidden * 2 >= dispatch.fp8_min_bytes(n)
         min_snr = _MIN_FP8_SNR_DB if on_fp8 else _MIN_BF16_SNR_DB
         block = rows // n
         # Two calls with new data, as serving makes one per MoE layer.

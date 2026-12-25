@@ -269,7 +269,7 @@ def _ineligible_reason(
     fp8_comm: bool = False,
     fp8_row_scale: bool = False,
 ) -> str | None:
-    from vllm_torchtpu.kernels.collectives.hierrs_tc.dispatch import FP8_MIN_BYTES
+    from vllm_torchtpu.kernels.collectives.hierrs_tc.dispatch import fp8_min_bytes
     from vllm_torchtpu.kernels.collectives.hierrs_tc.wrapper import (
         is_supported_by_hierrs_tc,
         supports_hidden,
@@ -282,14 +282,14 @@ def _ineligible_reason(
     hidden = int(x.shape[1])
     if not supports_hidden(num_devices, hidden):
         return f"hidden size {hidden} does not split over {num_devices} devices"
-    # Only inspect the row count for FP8_MIN_BYTES when hidden fits BF16 but not
+    # Only inspect the row count for fp8_min_bytes when hidden fits BF16 but not
     # FP8, avoiding an extra Dynamo guard on rows for normal hidden sizes.
     if (
         fp8_comm
         and not supports_hidden(
             num_devices, hidden, fp8_comm=True, row_scale=fp8_row_scale
         )
-        and x.shape[0] * hidden * x.element_size() >= FP8_MIN_BYTES
+        and x.shape[0] * hidden * x.element_size() >= fp8_min_bytes(num_devices)
     ):
         return (
             f"hidden size {hidden} exceeds the FP8 VMEM budget on {num_devices} devices"

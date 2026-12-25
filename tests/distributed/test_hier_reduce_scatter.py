@@ -162,7 +162,12 @@ def test_world_reason_accepts_16_device_2x2x2(monkeypatch):
     assert hrs._unsupported_world_reason(draft_model=False) is None
 
 
-def test_16_device_eligibility_and_fp8_vmem_gate():
+def test_16_device_eligibility_and_fp8_vmem_gate(monkeypatch):
+    from vllm_torchtpu.kernels.collectives.hierrs_tc import dispatch
+
+    # An 8 MiB call below the cutoff keeps the BF16 wire, so the FP8 VMEM
+    # budget does not apply to it.
+    monkeypatch.setattr(dispatch, "FP8_MIN_BYTES_16", 16 << 20)
     assert (
         hrs._ineligible_reason(16, torch.zeros(128, 8192, dtype=torch.bfloat16)) is None
     )
@@ -175,7 +180,7 @@ def test_16_device_eligibility_and_fp8_vmem_gate():
     # 144 is divisible by 16 (9 rows/device) but not 8-row aligned per device.
     why_rows = hrs._ineligible_reason(16, torch.zeros(144, 8192, dtype=torch.bfloat16))
     assert why_rows is not None and "row count" in why_rows
-    # hidden=16384 fits in BF16 (and below FP8_MIN_BYTES) but not on the FP8 wire.
+    # hidden=16384 fits in BF16 (and below the FP8 cutoff) but not on the FP8 wire.
     assert (
         hrs._ineligible_reason(
             16, torch.zeros(1024, 16384, dtype=torch.bfloat16), fp8_comm=False

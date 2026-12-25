@@ -115,7 +115,10 @@ def _run_in_process() -> None:
         (256, "fp8row", _EP_ORDER, 7),
         (640, "fp8row", _IDENTITY_ORDER, 8),
     ]
-    with mock.patch.object(dispatch, "FP8_MIN_BYTES", 0):
+    with (
+        mock.patch.object(dispatch, "FP8_MIN_BYTES", 0),
+        mock.patch.object(dispatch, "FP8_MIN_BYTES_16", 0),
+    ):
         for rows, wire, order, seed in cases:
             fp8, static_scale = _WIRES[wire]
             rng = np.random.default_rng(seed)
