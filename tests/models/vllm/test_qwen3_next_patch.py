@@ -26,6 +26,7 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.models.vllm import qwen3_next_patch as patch_mod
 from vllm_torchtpu.models.vllm.qwen3_5_mtp import UPSTREAM_PREDICTOR_FORWARD
 from vllm_torchtpu.models.vllm.qwen3_next_patch import (
+    UPSTREAM_ATTENTION_FORWARD,
     UPSTREAM_DECODER_LAYER_FORWARD,
     UPSTREAM_MODEL_FORWARD,
     _check_tokens_divide_by_tp,
@@ -40,6 +41,9 @@ PINNED_DECODER_LAYER_HASH = (
 )
 PINNED_MODEL_FORWARD_HASH = (
     "a9c1265f14e88e54138394b9038db621813bb6357a9077ad50d1691db0ac4398"
+)
+PINNED_ATTENTION_FORWARD_HASH = (
+    "7b552a262776aba151fd110501d2d2fd1c22b0148d8a77b1876eb25b8bf87616"
 )
 # qwen3_5_mtp.py replaces this upstream drafter forward with a copy that
 # keeps its SP chunk before the MTP layer and all-gather after the final
@@ -69,6 +73,14 @@ def test_upstream_qwen3_next_forward_unchanged():
     ).hexdigest()
     assert actual_model_hash == PINNED_MODEL_FORWARD_HASH, (
         "Upstream Qwen3NextModel.forward has drifted. "
+        "Re-sync src/vllm_torchtpu/models/vllm/qwen3_next_patch.py."
+    )
+
+    actual_attention_hash = hashlib.sha256(
+        inspect.getsource(UPSTREAM_ATTENTION_FORWARD).encode("utf-8")
+    ).hexdigest()
+    assert actual_attention_hash == PINNED_ATTENTION_FORWARD_HASH, (
+        "Upstream Qwen3NextAttention.forward has drifted. "
         "Re-sync src/vllm_torchtpu/models/vllm/qwen3_next_patch.py."
     )
 

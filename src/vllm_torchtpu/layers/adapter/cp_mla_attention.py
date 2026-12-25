@@ -40,12 +40,15 @@ from __future__ import annotations
 from typing import Any
 
 import torch
+from torch.tpu import pallas
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.collectives import all_to_all
 from vllm_torchtpu.distributed.dcp import get_dcp_group, get_tp_group_or_none
 from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs, weight_by_lse
 from vllm_torchtpu.distributed.pcp import get_pcp_group
+from vllm_torchtpu.kernels.lse_rescale import lse_rescale_quantize
+from vllm_torchtpu.layers.core.quantization import quantize_tensor
 
 
 def _get_head_group(spans_pcp: bool) -> Any | None:
@@ -96,11 +99,29 @@ def all_gather_q_nope_pe_heads(
     )
 
 
+def project_uv_heads(
+    partial: torch.Tensor,
+    w_uv: torch.Tensor,
+    w_uv_scale: torch.Tensor | None,
+    out_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Project `[T, N, kv_lora_rank]` partial by `W_UV[n]` into `[T, N, v_head_dim]`."""
+    if out_dtype != torch.float32 and w_uv_scale is None:
+        out = torch.bmm(partial.transpose(0, 1), w_uv.to(partial.dtype))
+        return out.transpose(0, 1).to(out_dtype)
+    out = torch.bmm(partial.transpose(0, 1).to(torch.float32), w_uv.to(torch.float32))
+    if w_uv_scale is not None:
+        out = out * w_uv_scale.to(torch.float32)
+    return out.transpose(0, 1).to(out_dtype)
+
+
 def merge_lse_partials_scatter_heads(
     output: torch.Tensor,
     lse: torch.Tensor,
     is_backbone: bool = True,
     spans_pcp: bool = False,
+    wire_dtype: torch.dtype | None = None,
+    use_head_major_rescale: bool = False,
 ) -> torch.Tensor:
     """Combine this rank's partial attention output with its peers'.
 
@@ -119,8 +140,9 @@ def merge_lse_partials_scatter_heads(
     `merge_lse_partials_all_to_all`, which gives the same result.
 
     Args:
-      output: `[num_tokens, tp_local_num_heads * dcp_size, kv_lora_rank]`,
-        this rank's partial.
+      output: `[num_tokens, tp_local_num_heads * dcp_size, kv_lora_rank]`
+        (or `v_head_dim` when already projected by `W_UV`), this rank's
+        partial.
       lse: `[num_tokens, tp_local_num_heads * dcp_size]`, the matching log-sum-exps.
         Entries are `-inf` for tokens this rank owns none of the top-k for;
         such a rank was still fed a dummy key (the kernel requires
@@ -133,10 +155,14 @@ def merge_lse_partials_scatter_heads(
         reduce-scatter, exactly as with TPU_DCP_LSE_MERGE_A2A unset.
       spans_pcp: DCP spans TP x PCP (the PCP manager): scatter heads over
         TP and sum the partials over PCP.
+      wire_dtype: dtype a projected partial crosses the wire in when narrowed.
+      use_head_major_rescale: opt in to the TPU Pallas head-major rescale
+        kernel inside `cp_lse_ag_out_rs`.
 
     Returns:
-      `[num_tokens, tp_local_num_heads, kv_lora_rank]` in `output.dtype` --
-      this rank's head slice of the whole-context result.
+      `[num_tokens, tp_local_num_heads, kv_lora_rank]` (or `v_head_dim` when
+      projected by `W_UV`) in `output.dtype` -- this rank's head slice of the
+      whole-context result.
     """
     group = get_dcp_group()
     if group is None or int(group.world_size) == 1:
@@ -149,44 +175,103 @@ def merge_lse_partials_scatter_heads(
     # bucket; comparing its token count would pin that graph to the first
     # size traced. `is_backbone` is checked before the token count, so the
     # drafter never compares it.
+    narrow = envs.TPU_DCP_RS_OUT_PRECISION and is_backbone
     if (
         envs.TPU_DCP_LSE_MERGE_A2A
         and not spans_pcp
         and is_backbone
         and output.shape[0] <= envs.TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS
     ):
-        return merge_lse_partials_all_to_all(output, lse, group)
+        return merge_lse_partials_all_to_all(
+            output, lse, group, send_dtype=wire_dtype if narrow else None
+        )
 
-    rs_dtype = output.dtype if envs.TPU_DCP_RS_OUT_PRECISION and is_backbone else None
+    rs_dtype = (wire_dtype or output.dtype) if narrow else None
     if not spans_pcp:
-        return cp_lse_ag_out_rs(output, lse, group, rs_dtype=rs_dtype)
+        return cp_lse_ag_out_rs(
+            output,
+            lse,
+            group,
+            rs_dtype=rs_dtype,
+            use_head_major_rescale=use_head_major_rescale,
+        )
 
-    else:
-        # dcp = pcp x tp
-        weighted, _ = weight_by_lse(output, lse, group)
-        if rs_dtype is not None:
-            weighted = weighted.to(rs_dtype)
-        tp_group = get_tp_group_or_none()
-        if tp_group is not None and int(tp_group.world_size) > 1:
-            weighted = tp_group.reduce_scatter(weighted.contiguous(), dim=1)
-        pcp_group = get_pcp_group()
-        assert pcp_group is not None
-        return pcp_group.all_reduce(weighted.contiguous()).to(output.dtype)
+    # dcp = pcp x tp
+    weighted, _ = weight_by_lse(output, lse, group)
+    if rs_dtype is not None:
+        weighted = weighted.to(rs_dtype)
+    tp_group = get_tp_group_or_none()
+    if tp_group is not None and int(tp_group.world_size) > 1:
+        weighted = tp_group.reduce_scatter(weighted.contiguous(), dim=1)
+    pcp_group = get_pcp_group()
+    assert pcp_group is not None
+    return pcp_group.all_reduce(weighted.contiguous()).to(output.dtype)
+
+
+def _fake_lse_rescale_quantize(
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    merged_lse: torch.Tensor,
+    start: int,
+    out_dtype: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    heads, _, dim = output.shape
+    rows = lse.shape[0]
+    return (
+        output.new_empty((rows, heads * dim), dtype=getattr(torch, out_dtype)),
+        output.new_empty((rows, 1), dtype=torch.float32),
+    )
+
+
+_lse_rescale_quantize = pallas.jax_op(
+    "pallas::lse_rescale_quantize", lse_rescale_quantize
+)
+_lse_rescale_quantize.register_fake(_fake_lse_rescale_quantize)
+
+
+def weight_lse_partials(
+    output: torch.Tensor, lse: torch.Tensor, quant_dtype: torch.dtype, chunk: int
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Weight `[T, H, V]` partial by its LSE share and quantize per token."""
+    group = get_dcp_group()
+    assert group is not None
+    lse = lse.to(torch.float32)
+    lses = group.all_gather(lse.unsqueeze(0).contiguous(), dim=0)
+    pieces = zip(lse.split(chunk), torch.logsumexp(lses, dim=0).split(chunk))
+    if output.device.type == "tpu":
+        head_major = output.transpose(0, 1)
+        dtype = str(quant_dtype).removeprefix("torch.")
+        return [
+            _lse_rescale_quantize(head_major, own, merged, c * chunk, dtype)
+            for c, (own, merged) in enumerate(pieces)
+        ]
+    out = []
+    for x, (own, merged) in zip(output.split(chunk), pieces):
+        weight = torch.exp(own - merged).unsqueeze(-1)
+        weighted = torch.where(weight > 0, x.to(torch.float32) * weight, 0.0)
+        out.append(quantize_tensor(weighted.flatten(1), quant_dtype))
+    return out
 
 
 def merge_lse_partials_all_to_all(
-    output: torch.Tensor, lse: torch.Tensor, group: Any
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    group: Any,
+    send_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Same result as the reduce-scatter merge, via all-to-all.
 
     Each rank sends head block `d` of its partial and lse to rank `d`, then
     merges its own heads locally in f32. Faster for small token counts.
+    `send_dtype` is the dtype the partial crosses in; None keeps its own.
     """
     world = int(group.world_size)
     num_tokens, num_heads, vdim = output.shape
     local = num_heads // world
     # Destination-major: [world, T, local, V] and [world, T, local].
     o_send = output.reshape(num_tokens, world, local, vdim).transpose(0, 1)
+    if send_dtype is not None:
+        o_send = o_send.to(send_dtype)
     l_send = lse.to(torch.float32).reshape(num_tokens, world, local).transpose(0, 1)
     o_recv = all_to_all(o_send, group)
     l_recv = all_to_all(l_send, group)
