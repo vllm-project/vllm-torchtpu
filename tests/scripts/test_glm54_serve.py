@@ -92,7 +92,7 @@ def test_dry_run(model: Path, mode: str, tp: int, dp: int, dcp: int) -> None:
         assert "--max-num-batched-tokens=1024" in argv
         env = command["env"]
         assert env["VLLM_PP_LAYER_PARTITION"] == "4,4,8,2"
-        assert env["TPU_PP_HANDOFF_DEPTH"] == "1"
+        assert env["TPU_PP_HANDOFF_DEPTH"] == "2"
         assert (
             env["TPU_PP_LONE_PROMPT_CHUNKS"] == env["TPU_PP_EQUAL_COST_CHUNKS"] == "0"
         )
@@ -173,13 +173,13 @@ def test_pp4_depth(model: Path, monkeypatch, capsys) -> None:
         str(model),
         "--dry-run",
         "--pp-handoff-depth",
-        "2",
+        "1",
         "--mode",
         "pp4",
     ]
     monkeypatch.setattr(sys, "argv", args)
     serve.main()
-    assert json.loads(capsys.readouterr().out)["env"]["TPU_PP_HANDOFF_DEPTH"] == "2"
+    assert json.loads(capsys.readouterr().out)["env"]["TPU_PP_HANDOFF_DEPTH"] == "1"
     args[-1] = "pp1"
     with pytest.raises(SystemExit):
         serve.main()
