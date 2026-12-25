@@ -7138,6 +7138,10 @@ class TPUModelRunner(GPUModelRunner):
             )
 
             arm_post_attention_tails(self.model)
+            # An MTP draft's layer runs the target's replicated-token tail too.
+            draft = self._async_drafter.draft_model if self._is_async_drafter else None
+            if draft is not None and draft is not self.model:
+                arm_post_attention_tails(draft)
         self._arm_ring_reduce_scatter()
         routing_moe_eplb.setup(
             (
