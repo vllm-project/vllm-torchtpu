@@ -38,13 +38,23 @@ import pytest
 
 from tests.cpu_memory import (
     _RSS_LIMIT_ENV,
+    _current_rss_mib,
     _reclaim_cpu_jax_memory,
+)
+from tests.models.qwen4_exp.experimental.megakernel.cpu_malloc import (
+    _CPU_MALLOC_ENV,
+    _tune_cpu_malloc,
 )
 
 _PLUGIN_NAME = "qwen4_exp_megakernel_cpu_xla"
 _ENV_ACTIVE = "_QWEN4_EXP_MK_SUBPROC_ACTIVE"
 _ENV_NODEIDS = "_QWEN4_EXP_MK_SUBPROC_NODEIDS"
 _ENV_STREAM_FD = "_QWEN4_EXP_MK_SUBPROC_FD"
+# Recycle the 8-CPU module subprocess once its post-test (post-reclaim) RSS
+# stays above this ceiling, returning fragmented native/LLVM pages to the OS
+# before the next test in the module starts. Internal, not a user knob; 0
+# disables recycling (used by the unit tests only).
+_SUBPROC_RECYCLE_RSS_MIB = 1800
 
 _MK_XLA_FLAGS = (
     (
@@ -144,12 +154,24 @@ def _deserialize_report(item: pytest.Item, raw: dict[str, Any]) -> pytest.TestRe
 
 
 class _ChildStreamPlugin:
-    def __init__(self, nodeids_file: str, stream_fd: int) -> None:
+    def __init__(
+        self,
+        nodeids_file: str,
+        stream_fd: int,
+        recycle_rss_mib: float = 0.0,
+    ) -> None:
         with open(nodeids_file, encoding="utf-8") as f:
             self._wanted: list[str] = json.load(f)
         self._wanted_set = set(self._wanted)
         self._stream = os.fdopen(stream_fd, "w", encoding="utf-8", buffering=1)
         self._pending: dict[str, list[dict[str, Any]]] = {}
+        self._recycle_rss_mib = recycle_rss_mib
+        self._session: pytest.Session | None = None
+        self._completed = 0
+        self._total = len(self._wanted)
+
+    def pytest_sessionstart(self, session: pytest.Session) -> None:
+        self._session = session
 
     def pytest_collection_modifyitems(
         self, config: pytest.Config, items: list[pytest.Item]
@@ -164,6 +186,7 @@ class _ChildStreamPlugin:
             if bucket:
                 ordered.append(bucket.pop(0))
         items[:] = ordered
+        self._total = len(ordered)
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         self._pending.setdefault(report.nodeid, []).append(_serialize_report(report))
@@ -171,12 +194,25 @@ class _ChildStreamPlugin:
     def pytest_runtest_logfinish(
         self, nodeid: str, location: tuple[str, int | None, str]
     ) -> None:
+        self._completed += 1
+        # `logfinish` runs after teardown (including `_reclaim_megakernel_cpu_jax_cache`),
+        # so `_current_rss_mib()` reflects post-reclaim native/LLVM retention.
+        rss_mib = _current_rss_mib()
+        recycle = (
+            self._recycle_rss_mib > 0
+            and self._completed < self._total
+            and rss_mib >= self._recycle_rss_mib
+        )
         payload = {
             "nodeid": nodeid,
             "reports": self._pending.pop(nodeid, []),
+            "recycle": recycle,
+            "rss_mib": rss_mib,
         }
         self._stream.write(json.dumps(payload) + "\n")
         self._stream.flush()
+        if recycle and self._session is not None:
+            self._session.shouldstop = "megakernel cpu subprocess rss recycle"
 
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
         self._stream.close()
@@ -196,9 +232,11 @@ class _ModuleRunner:
         self.log_path = log_path
         self.nodeids_path = nodeids_path
         self.remaining = remaining
-        self.buffered: dict[str, list[dict[str, Any]]] = {}
+        self.buffered: dict[str, dict[str, Any]] = {}
 
-    def next_reports(self, nodeid: str) -> list[dict[str, Any]] | None:
+    def next_reports(self, nodeid: str) -> dict[str, Any] | None:
+        """Return the child's message for `nodeid` (`reports`, `recycle`, `rss_mib`),
+        or None if the child exited before reporting it."""
         if nodeid in self.buffered:
             return self.buffered.pop(nodeid)
         while True:
@@ -207,8 +245,8 @@ class _ModuleRunner:
                 return None
             msg = json.loads(line)
             if msg["nodeid"] == nodeid:
-                return msg["reports"]
-            self.buffered[msg["nodeid"]] = msg["reports"]
+                return msg
+            self.buffered[msg["nodeid"]] = msg
 
     def close(self, *, terminate: bool = False) -> tuple[int, str]:
         try:
@@ -233,6 +271,19 @@ class _ModuleRunner:
             self.log_path.unlink(missing_ok=True)
             self.nodeids_path.unlink(missing_ok=True)
         return rc, out
+
+
+def _report_recycle(item: pytest.Item, rss_mib: float) -> None:
+    """Print one line in the parent per child recycle, so CI logs show it."""
+    line = (
+        f"megakernel CPU subprocess recycled after {item.nodeid}: "
+        f"child RSS {rss_mib:.1f} MiB >= {_SUBPROC_RECYCLE_RSS_MIB} MiB"
+    )
+    reporter = item.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        reporter.write_line(line)
+    else:
+        print(line, file=sys.stderr, flush=True)
 
 
 class _ParentIsolationPlugin:
@@ -274,11 +325,14 @@ class _ParentIsolationPlugin:
         # the CI pod's memory.
         _reclaim_cpu_jax_memory()
         env = dict(os.environ)
+        for k, v in _CPU_MALLOC_ENV.items():
+            env.setdefault(k, v)
         env["XLA_FLAGS"] = _with_mk_xla_flags(env.get("XLA_FLAGS", ""))
         # The parent may hold the libtpu lockfile (the AOT TPU-topology tests
         # load the plugin in the child).
         env.setdefault("ALLOW_MULTIPLE_LIBTPU_LOAD", "1")
-        # Reclaim the child's caches sooner than in a whole-process run.
+        # Reclaim the child's caches sooner than in a whole-process run, and
+        # recycle the child if post-reclaim RSS stays above the ceiling.
         env.setdefault(_RSS_LIMIT_ENV, "1600")
         env[_ENV_ACTIVE] = "1"
         env[_ENV_NODEIDS] = nodeids_str
@@ -333,17 +387,22 @@ class _ParentIsolationPlugin:
         ihook = item.ihook
         ihook.pytest_runtest_logstart(nodeid=item.nodeid, location=item.location)
         try:
-            raw_reports = runner.next_reports(item.nodeid)
+            msg = runner.next_reports(item.nodeid)
         except BaseException:
             self._runners.pop(mod_path, None)
             runner.close(terminate=True)
             raise
+        raw_reports = None if msg is None else msg["reports"]
+        recycle = msg is not None and msg["recycle"]
         runner.remaining -= 1
         rc = 0
         crash_out = ""
-        if raw_reports is None or runner.remaining <= 0:
+        if raw_reports is None or recycle or runner.remaining <= 0:
             self._runners.pop(mod_path, None)
             rc, crash_out = runner.close(terminate=raw_reports is None)
+        if recycle:
+            assert msg is not None
+            _report_recycle(item, msg["rss_mib"])
 
         if raw_reports:
             for raw in raw_reports:
@@ -385,10 +444,13 @@ def register_cpu_isolation(config: pytest.Config) -> None:
     only this directory and the per-module isolation for any other run."""
     if config.pluginmanager.has_plugin(_PLUGIN_NAME):
         return
+    _tune_cpu_malloc()
     if os.environ.get(_ENV_ACTIVE) == "1":
         config.pluginmanager.register(
             _ChildStreamPlugin(
-                os.environ[_ENV_NODEIDS], int(os.environ[_ENV_STREAM_FD])
+                os.environ[_ENV_NODEIDS],
+                int(os.environ[_ENV_STREAM_FD]),
+                recycle_rss_mib=_SUBPROC_RECYCLE_RSS_MIB,
             ),
             _PLUGIN_NAME,
         )
