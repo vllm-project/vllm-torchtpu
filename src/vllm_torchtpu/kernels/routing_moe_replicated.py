@@ -1188,21 +1188,23 @@ def _routed_front_kernel(
 ):
     """input_pack, the router's picks and their dispatch arrays
     (`_routed_kernel`) and routing_gmm with remote scatter in one kernel.
-    The entry barrier's signals go out first and fly while the kernel packs
-    x and routes; each device then waits for the rows its records say it
-    receives (routing_gmm_known_rows) instead of exchanging row counts with
-    every peer: the staged gather that consumes the rows opens with its own
-    barrier. Rows of peers that pass the barrier while this device packs
-    and routes count on `recv_sem`, held for the whole kernel. With
-    `counting`, the counts input comes back as the last output with one
-    added per picked expert in its first rows (`dispatch_metadata`)."""
+    The entry barrier's signals go out first and fly while the kernel routes;
+    the first expert weights then stream in while it packs x
+    (routing_gmm_known_rows.run_pipeline's `before_prologue`). Each device
+    waits for the rows its records say it receives (routing_gmm_known_rows)
+    instead of exchanging row counts with every peer: the staged gather that
+    consumes the rows opens with its own barrier. Rows of peers that pass the
+    barrier while this device routes and packs count on `recv_sem`, held for
+    the whole kernel. With `counting`, the counts input comes back as the
+    last output with one added per picked expert in its first rows
+    (`dispatch_metadata`)."""
     counts_in = refs[0] if counting else None
     refs = refs[1:] if counting else refs
     rows_hbm, records_hbm, x_compact_hbm = refs[:3]
     counts_out = refs[3] if counting else None
     refs = refs[4:] if counting else refs[3:]
     metadata_ref, logits_ref, padding_ref, dispatch_vmem, dispatch_smem = refs[:5]
-    sems, recv_sem = refs[-2:]
+    x_vmem, sems, recv_sem = refs[-3:]
     counts_vmem = refs[5] if counting else None
     group_sizes, scatter, gather, records = (m.reshape(m.size) for m in dispatch_smem)
 
@@ -1224,11 +1226,10 @@ def _routed_front_kernel(
             )
     for copy in started:
         copy.start()
-
-    def pack(**scratch):
-        tk_pack._input_pack_kernel(x_hbm, x_compact_hbm, cfg=pack_cfg, **scratch)
-
-    pl.run_scoped(pack, **tk_pack._scratch_types(pack_cfg))
+    # x comes in behind the router's operands, before the first expert
+    # weights claim HBM's bandwidth (`before_prologue` below).
+    fetch_x = pltpu.make_async_copy(x_hbm, x_vmem, sems.at[6])
+    fetch_x.start()
     for copy in started:
         copy.wait()
     _routed_kernel(
@@ -1260,6 +1261,11 @@ def _routed_front_kernel(
     in_hbm_ref = dataclasses.replace(
         weights_hbm, x=x_compact_hbm, gather_idx=gather, scatter_idx=scatter
     )
+
+    def pack(**scratch):
+        fetch_x.wait()
+        tk_pack._input_pack_kernel(x_vmem, x_compact_hbm, cfg=pack_cfg, **scratch)
+
     routing_gmm_known_rows.run_pipeline(
         tk_metadata.MetadataInputs(
             group_sizes=group_sizes, group_offset=group_offset_ref
@@ -1272,6 +1278,8 @@ def _routed_front_kernel(
             records, tokens_per_rank, router.topk * split
         ),
         recv_sem=recv_sem,
+        # x is packed while the first expert weights stream in.
+        before_prologue=lambda: pl.run_scoped(pack, **tk_pack._scratch_types(pack_cfg)),
     )
 
 
@@ -1343,7 +1351,8 @@ def _routed_front(
     num_tokens, num_experts = logits.shape
     pack_cfg = _input_pack_config(x, cfg.gmm_in_format, cfg.plan.pack_plan)
     if (
-        num_tokens < pack_cfg.plan.tile_rows
+        # Whole pack tiles: the pack reads x from a VMEM copy of exactly T rows.
+        num_tokens % pack_cfg.plan.tile_rows
         or not routed_supported(logits.dtype, num_experts)
         or jnp.dtype(router.weights_dtype) != jnp.bfloat16
     ):
@@ -1385,9 +1394,17 @@ def _routed_front(
     ]
     if counts is not None:
         front_vmem.append(pltpu.VMEM(dispatch_2d[0], jnp.int32))
-    # VMEM held beside the pipeline for the whole kernel. (The pack's
-    # scratch is freed before the pipeline allocates its own.)
+    # VMEM held beside the pipeline: the front's and x's (fetched at the
+    # kernel's entry and packed from there) for the whole kernel, and the
+    # pack's scratch, which lives inside the pipeline's scope; its compact
+    # output buffer is laid out in whole (packing, lanes) tiles.
+    x_vmem = pltpu.VMEM(x.shape, x.dtype)
     front_bytes = _vmem_bytes(*front_vmem[:2], *front_vmem[2], *front_vmem[4:])
+    side_bytes = _vmem_bytes(x_vmem) + sum(
+        int(np.prod(t.shape)) * jnp.dtype(t.dtype).itemsize
+        for t in tk_pack._scratch_types(pack_cfg).values()
+        if getattr(t, "memory_space", None) == pltpu.VMEM
+    )
     gmm_cfg = routing_gmm_known_rows.configure(
         x_compact.spec,
         w,
@@ -1398,7 +1415,7 @@ def _routed_front(
         fuse_act=cfg.spec.activation,
         out_format=cfg.gmm_out_format,
         custom_plan=cfg.plan.gmm_plan,
-        extra_vmem_bytes=front_bytes,
+        extra_vmem_bytes=front_bytes + side_bytes,
     )
     if front_bytes > _FRONT_MAX_VMEM_BYTES or gmm_cfg is None:
         return None
@@ -1443,10 +1460,13 @@ def _routed_front(
         scratch_types=(
             tk_metadata.SortedMetadataRef.create_scratch_types(gmm_cfg),
             *front_vmem,
-            pltpu.SemaphoreType.DMA((6,)),
+            x_vmem,
+            pltpu.SemaphoreType.DMA((7,)),
             pltpu.SemaphoreType.DMA(()),
         ),
-        compiler_params=routing_gmm_known_rows.compiler_params(gmm_cfg, front_bytes),
+        compiler_params=routing_gmm_known_rows.compiler_params(
+            gmm_cfg, front_bytes + side_bytes
+        ),
         name=gmm_cfg.kernel_name,
         metadata=gmm_cfg.kernel_metadata,
     )(*operands)

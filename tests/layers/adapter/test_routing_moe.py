@@ -1190,20 +1190,26 @@ def test_swap_slots_fn_trades_the_planned_slots(two_devices):
 @pytest.mark.parametrize("split", [1, 2], ids=["whole", "split2"])
 @pytest.mark.parametrize("padded", [False, True], ids=["no_padding", "padded"])
 @pytest.mark.parametrize("counted", [False, True], ids=["plain", "counted"])
+@pytest.mark.parametrize("one_shard", [False, True], ids=["spread", "one_shard"])
 def test_fused_front_matches_the_separate_kernels_bitwise(
-    two_devices, padded, split, counted
+    two_devices, padded, split, counted, one_shard
 ):
     """The routing op with input_pack, the dispatch and routing_gmm in one
     kernel (`_routed_front`) against the same op as three kernels, on a
     2-device mesh: the same arithmetic on the same arrays, so the outputs
-    and the counts are equal bitwise."""
+    and the counts are equal bitwise. one_shard: every pick goes to shard 0's
+    experts, so with whole experts shard 1 runs no grid step (and starts no
+    weight prefetch)."""
     from vllm_torchtpu.kernels import routing_moe_replicated
 
     # Counts come in whole lane rows of experts.
     ep, local, hidden, inter, topk, rows = 2, 64, 256, 256, 2, 64
     rng = np.random.default_rng(8)
     x = np.asarray(rng.standard_normal((rows, hidden)) * 0.5, jnp.bfloat16)
-    logits = np.asarray(rng.standard_normal((rows, ep * local)) * 2, jnp.bfloat16)
+    logits = rng.standard_normal((rows, ep * local)) * 2
+    if one_shard:
+        logits[:, :local] += 100.0
+    logits = np.asarray(logits, jnp.bfloat16)
     padding = np.arange(rows) >= (rows // 2 if padded else rows)
     router = routing_moe_replicated.Router(topk=topk, weights_dtype=jnp.bfloat16)
     assert routing_moe_replicated.supported(rows, topk, ep * local, ep, split)

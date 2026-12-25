@@ -82,6 +82,7 @@ def run_pipeline(
     cfg: config.RoutingGmmConfig,
     received_rows: Callable[[], jax.Array],
     recv_sem,
+    before_prologue: Callable[[], None] | None = None,
 ) -> None:
     """tokamax's pipeline.outer_pipeline, then a wait for the rows that land
     on this device (`received_rows`, evaluated after the last copy-out).
@@ -90,7 +91,10 @@ def run_pipeline(
     prologue only waits for the peers. `recv_sem` is a DMA semaphore of the
     whole kernel: a peer that passes its barrier while this device still
     works before the pipeline lands its rows on it, which no scratch of that
-    earlier work can share."""
+    earlier work can share. `before_prologue`, when given, runs in the
+    pipeline's scope after the first grid step's weight DMAs have started
+    (`_prefetch_first_weights`) and before tokamax's prologue gathers x: work
+    that x needs (the caller's input pack) then overlaps the pipeline fill."""
     num_gm = metadata_ref.fill_metadata_and_return_num_gm(metadata_in_ref)
 
     allocs = memory_ref.PipelineAllocs.create(in_hbm_ref, metadata_ref, cfg)
@@ -109,6 +113,9 @@ def run_pipeline(
             out=dataclasses.replace(final_allocs.out, recv_sem=recv_sem),
         )
         final_allocs = final_allocs.bind_idx_refs(in_hbm_ref)
+        if before_prologue is not None:
+            final_allocs = _prefetch_first_weights(final_allocs, in_hbm_ref, num_gm)
+            before_prologue()
         tk_pipeline._prologue(final_allocs, in_hbm_ref, cfg=cfg)
         pipeline_in_ref = (
             dataclasses.replace(in_hbm_ref, gather_idx=None, scatter_idx=None)
@@ -136,6 +143,33 @@ def run_pipeline(
         )
         recv = out_hbm_ref.at[pl.ds(0, received_rows())]
         pltpu.make_async_copy(recv, recv, final_allocs.out.recv_sem).wait()
+
+
+def _prefetch_first_weights(allocs, in_hbm_ref, num_gm: jax.Array):
+    """Starts the first grid step's expert-weight DMAs into the weights'
+    first pipeline slots, and returns the allocations with those buffers
+    marked prefetched: the pipeline then waits for these DMAs at its first
+    step instead of issuing them itself (jax pipeline.py, `prefetched_count`
+    with `await_prefetch`: jax 0.12's initialize_step skips the step-0 copy
+    of such a buffer and wait_in still waits for it; a jax bump re-checks
+    this, as the fused-front bitwise test does). A device with no rows runs
+    no step, so it starts none."""
+    brefs, tree = jax.tree.flatten(
+        (allocs.inputs.w, allocs.inputs.w2),
+        is_leaf=lambda node: isinstance(node, pltpu.BufferedRef),
+    )
+    srcs = tree.flatten_up_to((in_hbm_ref.w, in_hbm_ref.w2))
+
+    @pl.when(num_gm > 0)
+    def _():
+        for bref, src in zip(brefs, srcs, strict=True):
+            bref.initialize_slots().copy_in(src, (0, 0, 0, 0))
+
+    w, w2 = tree.unflatten(
+        [dataclasses.replace(b, prefetched_count=1, await_prefetch=True) for b in brefs]
+    )
+    inputs = dataclasses.replace(allocs.inputs, w=w, w2=w2)
+    return dataclasses.replace(allocs, inputs=inputs)
 
 
 def configure(
