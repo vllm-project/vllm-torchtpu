@@ -19,14 +19,11 @@ from vllm.model_executor.layers.fused_moe import FusedMoEConfig, FusedMoEFactory
 
 from vllm_torchtpu.layers.adapter.quantization.mxfp4 import VllmDeepseekV4Mxfp4MoEMethod
 
-pytestmark = pytest.mark.tpu_test
 
-
-def _build_layer_and_method(device):
-    num_experts = 8
+def _build_layer_and_method(
+    device, intermediate_size=2048, hidden_size=512, num_experts=8
+):
     top_k = 2
-    hidden_size = 512
-    intermediate_size = 2048
 
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.config import (
@@ -191,6 +188,96 @@ def _build_layer_and_method(device):
         return layer, method
 
 
+@pytest.mark.parametrize("device_dequant", ["1", "0"])
+@pytest.mark.parametrize("hidden_size", [512, 384])
+@pytest.mark.parametrize("fused", [False, True])
+def test_chunked_mxfp4_matches_full_shard(
+    monkeypatch, fused, hidden_size, device_dequant
+):
+    """Run the JAX quantizers on CPU in place of the TPU bridge."""
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.layers.adapter import fused_moe_ep
+    from vllm_torchtpu.layers.adapter.quantization import fp8, mxfp4
+    from vllm_torchtpu.layers.core.fused_moe_gmm import (
+        quantize_to_native_fp4_kmajor,
+        unpack_packed_fp4_kmajor,
+    )
+
+    layer, method = _build_layer_and_method(
+        torch.device("cpu"), intermediate_size=512, hidden_size=hidden_size
+    )
+    monkeypatch.setenv("VLLM_TPU_MXFP4_DEVICE_DEQUANT", device_dequant)
+    monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "1")
+    monkeypatch.setenv("MOE_FUSED_EP_ENABLE_W4A8", "1")
+    monkeypatch.setattr(
+        layer,
+        "moe_config",
+        SimpleNamespace(
+            moe_parallel_config=SimpleNamespace(use_ep=fused), experts_per_token=2
+        ),
+    )
+    admitted = []
+    calls = []
+    unpacked = 0
+
+    def prebuild(layer, *, weights, **kwargs):
+        admitted.append([tuple(w.shape) for w in weights])
+        return prebuild
+
+    def to_cpu_tensor(arr):
+        return torch.from_numpy(np.asarray(arr).copy())
+
+    def quantize(w, block, pack):
+        calls.append((w.shape[0], pack))
+        q, s = quantize_to_native_fp4_kmajor(
+            jnp.asarray(w.float().numpy()), block, pack
+        )
+        return to_cpu_tensor(q if pack else q.astype(jnp.float32)), to_cpu_tensor(s)
+
+    def unpack(w):
+        nonlocal unpacked
+        unpacked += 1
+        fp4 = unpack_packed_fp4_kmajor(jnp.asarray(w.numpy()))
+        return to_cpu_tensor(fp4.astype(jnp.float32))
+
+    monkeypatch.setattr(fused_moe_ep, "prebuild_fused_moe_ep", prebuild)
+    monkeypatch.setattr(mxfp4, "quantize_native_fp4_kmajor", quantize)
+    monkeypatch.setattr(fp8, "unpack_packed_fp4_kmajor_torch", unpack)
+    monkeypatch.delenv("TPU_MOE_REQUANT_CHUNK_BYTES", raising=False)
+    reference, ref_b13, ref_b2, _ = method._prepare_weights(layer, "silu")
+    assert calls == [(8, True), (8, True)]
+    assert unpacked == (2 if fused else 0)
+    calls.clear()
+    admitted.clear()
+    unpacked = 0
+
+    per_expert = 2 * 512 * hidden_size * torch.float32.itemsize
+    monkeypatch.setenv("TPU_MOE_REQUANT_CHUNK_BYTES", str(3 * per_expert))
+    actual, b13, b2, op = method._prepare_weights(layer, "silu")
+    # w2 is half the size of w13, so the same byte budget fits 6 experts of w2.
+    assert calls == [(3, True), (3, True), (2, True), (6, True), (2, True)]
+    assert unpacked == (2 if fused else 0)
+    assert admitted == (
+        [[(8, 512, 512), (8, 512, 256), (8, 1, 1, 1024), (8, 1, 1, 512)]]
+        if fused
+        else []
+    )
+    assert (op is not None) == fused
+    assert actual[0].shape == (8, 512 if fused else 256, 1024)
+    assert actual[1].shape == (8, 512 if fused else 256, 512)
+    assert actual[2].shape == (8, 1, 1, 1024)
+    assert actual[3].shape == (8, 1, 1, 512)
+    assert b13 is not None and b13.shape == (8, 1, 1024)
+    assert b2 is not None and b2.shape == (8, 1, 512)
+    for got, expected in zip(
+        (*actual, b13, b2), (*reference, ref_b13, ref_b2), strict=True
+    ):
+        torch.testing.assert_close(got, expected, rtol=0, atol=0)
+
+
+@pytest.mark.tpu_test
 class TestMxfp4MoETPU:
     def _run_and_check_forward(
         self, layer, method, device, hidden_size=128, num_experts=8, num_tokens=16
@@ -205,8 +292,11 @@ class TestMxfp4MoETPU:
         assert not torch.isnan(out).any().item(), "Output contains NaNs!"
         assert not torch.isinf(out).any().item(), "Output contains Infs!"
 
-    def test_mxfp4_moe_forward_tpu(self, device):
+    @pytest.mark.parametrize("chunked", [False, True])
+    def test_mxfp4_moe_forward_tpu(self, device, monkeypatch, chunked):
         """Test direct in-memory weight processing and forward execution."""
+        if chunked:
+            monkeypatch.setenv("TPU_MOE_REQUANT_CHUNK_BYTES", "1")
         layer, method = _build_layer_and_method(device)
         method.process_weights_after_loading(layer)
 
@@ -221,6 +311,51 @@ class TestMxfp4MoETPU:
         assert layer.w2_weight_scale.dtype in (torch.float32, torch.bfloat16)
 
         self._run_and_check_forward(layer, method, device)
+
+    def test_chunked_prepare_weights_matches_and_lowers_peak_memory_tpu(
+        self, device, monkeypatch
+    ):
+        """Verify chunked _prepare_weights matches full output with lower peak HBM."""
+        import gc
+
+        from vllm_torchtpu.utils import synchronize_tensors
+
+        # 16 x 2048 x 1024: w13 is 256 MiB in float32, above allocator noise.
+        layer, method = _build_layer_and_method(
+            device, intermediate_size=1024, hidden_size=2048, num_experts=16
+        )
+        monkeypatch.setenv("VLLM_TPU_MXFP4_DEVICE_DEQUANT", "1")
+        monkeypatch.delenv("USE_MOE_FUSED_EP_KERNEL", raising=False)
+
+        def _run(chunk_bytes):
+            if chunk_bytes is None:
+                monkeypatch.delenv("TPU_MOE_REQUANT_CHUNK_BYTES", raising=False)
+            else:
+                monkeypatch.setenv("TPU_MOE_REQUANT_CHUNK_BYTES", str(chunk_bytes))
+            gc.collect()
+            torch.accelerator.synchronize()
+            before = torch.accelerator.memory_allocated(device)
+            torch.accelerator.reset_peak_memory_stats(device)
+            weights, b13, b2, op = method._prepare_weights(layer, "silu")
+            assert op is None and b13 is not None and b2 is not None
+            synchronize_tensors([*weights, b13, b2])
+            torch.accelerator.synchronize()
+            peak = torch.accelerator.max_memory_allocated(device) - before
+            host = tuple(t.cpu() for t in (*weights, b13, b2))
+            del weights, b13, b2
+            gc.collect()
+            torch.accelerator.synchronize()
+            return host, peak
+
+        # Warm up both shapes so one-time compilation does not skew peak stats.
+        _run(None)
+        _run("1")
+        chunked, chunked_peak = _run("1")
+        whole, whole_peak = _run(None)
+
+        for got, expected in zip(chunked, whole, strict=True):
+            assert torch.equal(got, expected)
+        assert chunked_peak < whole_peak, (chunked_peak, whole_peak)
 
     def test_mxfp4_dequantize_and_pad(self, device):
         """Verify _dequantize_and_pad properly fuses w13 and pads dimensions."""
@@ -261,6 +396,7 @@ class TestMxfp4MoETPU:
         assert w2_weight_scale.shape[0] == w2_weight_processed.shape[0]
 
 
+@pytest.mark.tpu_test
 def test_device_dequant_matches_cpu_reference_bit_for_bit(device):
     # The select-based decode must reproduce the LUT reference exactly for
     # every packed byte (all 16 x 16 nibble pairs), in fp32 and bf16.
@@ -284,6 +420,7 @@ def test_device_dequant_matches_cpu_reference_bit_for_bit(device):
         assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
 
 
+@pytest.mark.tpu_test
 @pytest.mark.parametrize(
     "experts,w13_blocks,w2_blocks,second_minor",
     [
