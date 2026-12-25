@@ -1350,3 +1350,82 @@ def test_sp_build_presums_a_tokens_rows_per_expert_shard():
     assert _worst_token_relative_l2(presum[grouped], plain[grouped]) < 1e-2
     # The pre-sum ran: a grouped row is rounded once more than the plain one.
     assert (presum[grouped] != plain[grouped]).any(axis=1).mean() > 0.5
+
+
+def test_sp_build_presums_across_a_chips_two_cores():
+    """`presum_chips` relays a core's row of a token owned off its chip to
+    the sibling core, which adds it before the push: a relayed token differs
+    from the per-shard pre-sum only by the bf16 rounding of one more partial
+    sum; the rest keep its bits, but for groups that a moved pre-sum chunk
+    boundary now rounds once more or once less (`add_partners`)."""
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+
+    hidden, inter, e_total, topk, qb, capacity = 2048, 512, 32, 4, 128, 256
+    tokens = EP * kernel.COMBINE_MIN_TOKENS
+    mesh = _mesh()
+    weights, scales, _ = _make_fp4_weights(
+        mesh, 63, hidden=hidden, inter=inter, e_total=e_total, rhs_qb=qb
+    )
+    pairs = [
+        scale_pairs.pack(s.astype(jnp.bfloat16).astype(jnp.float32)[:, :, None, :])
+        for s in scales
+    ]
+    x, gating = _make_inputs(mesh, 64, tokens=tokens, hidden=hidden, e_total=e_total)
+    ids = _grouped_ids(65, tokens=tokens, topk=topk, e_total=e_total)
+    q, q_scale = kernel.rowquant_fp8(x)
+
+    def call(presum_chips):
+        return np.asarray(
+            fused_ep_moe_v2(
+                q,
+                *weights,
+                *pairs,
+                gating,
+                topk=topk,
+                renormalize=True,
+                mesh=mesh,
+                capacity=capacity,
+                height_rungs=1,
+                commit_slab=True,
+                weight_format=WeightFormat.FP4,
+                rhs_qb=qb,
+                hash_topk_ids=jax.device_put(ids, NamedSharding(mesh, P(AXIS))),
+                wire_dtype=jnp.bfloat16,
+                fp4_colscale=True,
+                packed_scales=True,
+                x_scale=q_scale,
+                sharded_plan=True,
+                tail_barrier=False,
+                presum_rows=True,
+                presum_chips=presum_chips,
+            )
+        ).astype(np.float32)
+
+    per_shard, chips = call(False), call(True)
+    assert np.isfinite(chips).all()
+    t_local = tokens // EP
+    rows_by_dest = np.stack(
+        [
+            np.bincount(ids[d * t_local : (d + 1) * t_local].ravel(), minlength=e_total)
+            for d in range(EP)
+        ]
+    ).astype(np.int32)
+    block = host.routing_block(t_local, topk)
+    *_, relayed = host.presum_absorbed(
+        jnp.asarray(ids.reshape(-1, block)),
+        jnp.ones((tokens * topk // block, block), jnp.float32),
+        jnp.asarray(rows_by_dest),
+        e_total=e_total,
+        ep=EP,
+        t_local=t_local,
+        topk=topk,
+        chip_tile_m=capacity,
+    )
+    merged = np.asarray(relayed).reshape(tokens, topk).any(axis=1)
+    assert merged.sum() > tokens // 8 and (~merged).sum() > 0
+    same = (chips == per_shard).all(axis=1)
+    assert same[~merged].mean() > 0.95
+    assert _worst_token_relative_l2(chips[~merged], per_shard[~merged]) < 1e-2
+    assert _relative_l2(chips[merged], per_shard[merged]) < 4e-3
+    assert _worst_token_relative_l2(chips[merged], per_shard[merged]) < 1e-2
+    assert (chips[merged] != per_shard[merged]).any(axis=1).mean() > 0.5

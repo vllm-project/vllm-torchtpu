@@ -42,6 +42,7 @@ even at decode. The 35B proxy predicts the opposite (TPOT +3.9%), which is the
 usual story for anything that scales with hidden size.
 """
 
+import functools
 import math
 from typing import Any
 
@@ -69,6 +70,8 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     presum_smem_bytes,
     presum_supported,
     ragged_stride_bound,
+    relay_smem_bytes,
+    relay_tokens_bound,
     token_gather_smem_bytes,
 )
 from vllm_torchtpu.layers.adapter import token_padding
@@ -1057,11 +1060,18 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
     # The largest step that pre-sums sizes its list: the scheduler's cap
     # (unknown: 0), within the stride presum_supported accepts.
     cap = _max_node_tokens(1)
+    # The chip pre-sum runs on a mesh that pairs each chip's two cores; its
+    # relay list is sized by the cap, within the largest step it takes.
+    presum_chips = False
     if envs.MOE_FUSED_EP_V2_SHARDED_PLAN and (cap == 0 or cap >= _SP_PRESUM_MIN_TOKENS):
         stride = PRESUM_MAX_STRIDE
         if cap:
             stride = min(stride, ragged_stride_bound(cap, topk, slots, _SP_TILE_M))
         needed_smem += presum_smem_bytes(stride)
+        presum_chips = _pairs_chip_cores(mesh)
+        if presum_chips:
+            bound = relay_tokens_bound(topk, slots, _SP_TILE_M)
+            needed_smem += relay_smem_bytes(min(cap, bound) if cap else bound)
     if needed_smem > _smem_capacity_bytes():
         logger.warning_once(
             "Fused EP SP MoE not engaged: %d B of SMEM needed", needed_smem
@@ -1121,6 +1131,11 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             check_vma=False,
         )(gating, is_padding, rank)
         w1_scale, w2_scale, packed = _sp_block_scales(w1_scale, w2_scale)
+        presum = (
+            sharded_plan
+            and x.shape[0] >= _SP_PRESUM_MIN_TOKENS
+            and presum_supported(x.shape[0], topk, slots, _SP_TILE_M, hidden)
+        )
         return fused_ep_moe_v2(
             x,
             w1,
@@ -1151,9 +1166,12 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             # `tail_barrier`); under PCP the attention's streaming kernel can
             # follow this op with neither.
             tail_barrier=_pcp_size(layer) > 1,
-            presum_rows=sharded_plan
-            and x.shape[0] >= _SP_PRESUM_MIN_TOKENS
-            and presum_supported(x.shape[0], topk, slots, _SP_TILE_M, hidden),
+            presum_rows=presum,
+            presum_chips=presum
+            and presum_chips
+            and presum_supported(
+                x.shape[0], topk, slots, _SP_TILE_M, hidden, chips=True
+            ),
             agq_min_local_tokens=_sp_agq_min_local_tokens(),
             # One SparseCore call for the slab tables: as one each, XLA issues
             # them one after another behind the shared expert, the second and
@@ -1192,7 +1210,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         _SP_OPS[key] = op
     logger.info_once(
         "Fused EP SP MoE armed | hidden=%d slots=%d topk=%d rhs_qb=%d act=%s "
-        "scoring=%s routed_scale=%s sharded_plan=%s",
+        "scoring=%s routed_scale=%s sharded_plan=%s presum_chips=%s",
         hidden,
         layer.w13_weight.shape[0] * mesh.shape[EP_AXIS_NAME],
         topk,
@@ -1201,6 +1219,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         scoring_fn,
         routed_scale,
         sharded_plan,
+        presum_chips,
     )
     return op
 
@@ -1231,7 +1250,9 @@ _SP_HEIGHT_RUNGS = 1
 # kernel is bound by its bf16 return push at 8192 tokens (a 16.7% cut in
 # pushed bytes: -41..-91 us per call on served routing samples) and by
 # compute at 4096 and 6144 (the same cut: -1..-2 us), where the pre-sum's own
-# work would be a net cost.
+# work would be a net cost. Those steps also pre-sum across a chip's two cores
+# (`presum_chips`, where the mesh pairs them: `_pairs_chip_cores`): the return
+# push is bound by the off-chip links.
 _SP_PRESUM_MIN_TOKENS = 8192
 # Local tokens from which the SP op's slab scatters wait for its activation
 # all-gather (`fused_ep_moe_v2`'s ``agq_min_local_tokens``). Unfenced, XLA
@@ -1507,6 +1528,18 @@ def _max_node_tokens(ep: int, pcp: int = 1) -> int:
         return 0
     pcp = max(int(pcp), 1)
     return int(cap) * max(ep // pcp, 1)
+
+
+@functools.cache
+def _pairs_chip_cores(mesh) -> bool:
+    """Whether mesh positions 2c and 2c + 1 are the two cores of one chip."""
+    from vllm_torchtpu.distributed.pallas_all_reduce import device_layout
+
+    devs = device_layout(mesh)
+    return len(devs) % 2 == 0 and all(
+        a.coords == b.coords and a.core_on_chip != b.core_on_chip
+        for a, b in zip(devs[::2], devs[1::2])
+    )
 
 
 def _smem_capacity_bytes() -> int:

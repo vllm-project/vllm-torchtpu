@@ -347,6 +347,7 @@ def fused_ep_moe_v2(
     x_scale=None,
     tail_barrier=True,
     presum_rows=False,
+    presum_chips=False,
     agq_min_local_tokens=AGQ_MIN_LOCAL_TOKENS,
     one_scatter=False,
     small_exchange=False,
@@ -433,6 +434,10 @@ def fused_ep_moe_v2(
     token's picks on one remote shard are summed there, in f32 and scaled
     by their router weights' ratio, into the row of the pick that shard
     computes last (`host.presum_absorbed`), and only that row is pushed.
+    presum_chips (with presum_rows, an even mesh whose shards 2c and 2c + 1
+    are one chip's two cores) pre-sums the two cores' rows of a token owned
+    off their chip once more, so the chip pushes one row per (token, chip)
+    where their visits allow (`host.presum_absorbed`).
     agq_min_local_tokens: the local tokens from which the slab scatters
     wait for the activation all-gather (`AGQ_MIN_LOCAL_TOKENS`); None never
     makes them wait.
@@ -607,6 +612,16 @@ def fused_ep_moe_v2(
             f"{stage!r}, sharded_plan={sharded_plan}, commit_slab={commit_slab}, "
             f"wire {jnp.dtype(form.wire_dtype).name}, {T} tokens at top-{topk}"
         )
+    if presum_chips and (
+        not presum_rows
+        or ep % 2
+        or not presum_supported(T, topk, e_total, capacity, hidden, chips=True)
+    ):
+        raise ValueError(
+            "presum_chips takes presum_rows, an even mesh and a step "
+            f"presum_supported(chips=True) accepts; got presum_rows={presum_rows}, "
+            f"ep={ep}, {T} tokens at top-{topk}"
+        )
     if scoring_fn not in SCORING_FNS:
         raise ValueError(f"scoring_fn must be one of {SCORING_FNS}; got {scoring_fn!r}")
     if has_score_bias and score_bias.shape != (e_total,):
@@ -645,6 +660,7 @@ def fused_ep_moe_v2(
         # Passed only when not default, so default builds keep their cache key.
         **({} if tail_barrier else {"tail_barrier": False}),
         **({"presum_rows": True} if presum_rows else {}),
+        **({"relay_tokens": T} if presum_chips else {}),
     )
 
     layout = _exchange_layout(
@@ -826,7 +842,7 @@ def fused_ep_moe_v2(
         absorbed = None
         if presum_rows:
             weights_g = cast(jax.Array, weights_g).reshape(gathered.expert_blocks.shape)
-            absorbed, absorber, ratio = presum_absorbed(
+            absorbed, absorber, ratio, relayed = presum_absorbed(
                 gathered.expert_blocks,
                 weights_g,
                 rows_by_dest,
@@ -834,6 +850,7 @@ def fused_ep_moe_v2(
                 ep=ep,
                 t_local=t_local,
                 topk=topk,
+                chip_tile_m=capacity if presum_chips else None,
             )
         if sharded_plan:
             routing = build_routing_tables_sharded(
@@ -887,7 +904,10 @@ def fused_ep_moe_v2(
                 t_local=t_local,
                 topk=topk,
                 shard_stride=ragged_stride,
+                relayed=relayed,
+                tile_m=capacity,
             )
+        relay_rows = T if presum_chips else 0
         if fence_scatters:
             slab_row, scale_bits, q_g, absorb = lax.optimization_barrier(
                 (slab_row, scale_bits, q_g, absorb)
@@ -901,12 +921,16 @@ def fused_ep_moe_v2(
                 rows=slab_row,
                 scale_bits=scale_bits,
                 absorb=None if absorb is None else absorb[1:],
+                relay_rows=relay_rows,
             )
             if absorb is not None:
                 absorb = (absorb[0], *cast(tuple, entries))
         else:
             if absorb is not None:
-                absorb = (absorb[0], *absorb_list_entries(*absorb[1:], ragged_stride))
+                absorb = (
+                    absorb[0],
+                    *absorb_list_entries(*absorb[1:], ragged_stride, relay_rows),
+                )
             token_gather = shard_token_gather(
                 routing, me, shard_stride=ragged_stride, rows=slab_row
             )
@@ -1197,6 +1221,7 @@ def fused_ep_moe_v2(
         has_x_scale,
         bool(tail_barrier),
         bool(presum_rows),
+        bool(presum_chips),
         fence_scatters,
         bool(one_scatter),
         bool(small_exchange),
