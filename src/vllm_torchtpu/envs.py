@@ -406,7 +406,7 @@ if TYPE_CHECKING:
     VLLM_TPU_LOOP_LAG_WATCHDOG_S: float = 30.0
     VLLM_TPU_FREEZE_PYSPY_S: float = 120.0
     VLLM_TPU_REASONING_COUNT_SKIP_TOOLS: bool = False
-    VLLM_TPU_QSA_PREFILL_BITSET_OWNED: bool = False
+    VLLM_TPU_QSA_PREFILL_BITSET_OWNED: bool = True
     VLLM_TPU_QSA_PREFILL_LEAN_WRAPPER: bool = False
     VLLM_TPU_QSA_DCP_QGATE_PAIR_MAJOR: bool = False
     VLLM_TPU_QSA_DCP_GATE_IN_COMBINE: bool = False
@@ -2696,7 +2696,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Main-KV DCP sparse prefill: the selection bitset kernel emits this rank's
     # words only, instead of a global bitset then an owned-word gather
     # (bit-identical).
-    "VLLM_TPU_QSA_PREFILL_BITSET_OWNED": env_bool("VLLM_TPU_QSA_PREFILL_BITSET_OWNED"),
+    "VLLM_TPU_QSA_PREFILL_BITSET_OWNED": env_bool(
+        "VLLM_TPU_QSA_PREFILL_BITSET_OWNED", default=True
+    ),
     # Main-KV DCP sparse prefill: lean metadata around the kernel. The bitset
     # kernel emits this rank's words (as VLLM_TPU_QSA_PREFILL_BITSET_OWNED)
     # and visits only the selection chunks that can hold each word group (as
