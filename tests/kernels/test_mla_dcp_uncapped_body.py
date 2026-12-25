@@ -76,7 +76,17 @@ def gathered_chunk(seed, kv_lens=KV_LENS):
     )
 
 
-def attend(chunk, levers, kv_lens=KV_LENS, seed=0):
+def pack_gathered_rope(rope_words):
+    """Padded gathered rope rows -> the packed gather's (`packed_out`): row p
+    of each 16-row atom holds quad p in words [0, 64) and quad p + 8 in
+    words [64, 128)."""
+    tokens = rope_words.shape[0]
+    atoms = rope_words.reshape(-1, 16, 128)
+    packed = np.concatenate([atoms[:, :8, :64], atoms[:, 8:, :64]], axis=-1)
+    return packed.reshape(tokens, TOPK // 8, 128)
+
+
+def attend(chunk, levers, kv_lens=KV_LENS, seed=0, packed_gather=False):
     tokens = kv_lens.shape[0]
     rng = np.random.default_rng(seed + 1)
     q = jnp.asarray(rng.standard_normal((tokens, HEADS, NOPE)) * 0.5, jnp.bfloat16)
@@ -107,6 +117,7 @@ def attend(chunk, levers, kv_lens=KV_LENS, seed=0):
             lse_lane_dense=True,
             lse_mask_empty=True,
             row_levers=levers,
+            packed_gather=packed_gather,
             pre_gathered=(nope, rope, None),
         )
 
@@ -130,6 +141,8 @@ def interpret_on_cpu(monkeypatch):
 LEVER_SETS = {
     "default": sparse_mla.DCP_UNCAPPED_BODY_DEFAULT,
     "default_pair": sparse_mla.DCP_UNCAPPED_BODY_DEFAULT + ("pair",),
+    # The rung-wide fetch: rows past kv_len reach VMEM as gathered (NaN here).
+    "no_lrows": tuple(v for v in sparse_mla.DCP_UNCAPPED_BODY_DEFAULT if v != "lrows"),
 }
 
 
@@ -142,6 +155,20 @@ def test_uncapped_dcp_levers_attend_bit_identically(interpret_on_cpu, name):
     assert np.isfinite(out0[live]).all() and np.isfinite(lse0[live]).all()
     np.testing.assert_array_equal(out0[~live], 0)
     assert np.all(lse0[~live] == -np.inf)
+    np.testing.assert_array_equal(out1, out0)
+    np.testing.assert_array_equal(lse1, lse0)
+
+
+@pytest.mark.parametrize("name", ["default", "no_lrows"])
+def test_uncapped_dcp_levers_packed_rope_rows(interpret_on_cpu, name):
+    """The packed rope gather (eight keys per row): "lrows" rounds each fetch
+    to 64 rows, so kv_lens off that grain (KV_LENS) keep live keys at the
+    edge of a fetch."""
+    nope, rope = gathered_chunk(seed=20261225)
+    out0, lse0 = attend((nope, rope), ())
+    out1, lse1 = attend(
+        (nope, pack_gathered_rope(rope)), LEVER_SETS[name], packed_gather=True
+    )
     np.testing.assert_array_equal(out1, out0)
     np.testing.assert_array_equal(lse1, lse0)
 

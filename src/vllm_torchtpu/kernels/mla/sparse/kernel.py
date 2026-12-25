@@ -2009,9 +2009,11 @@ MIXED_BODY_MAX_SKIP_TOKENS = 64
 MIXED_BODY_SMALL_DEFAULT = ("tr", "zu", "pv512", "noinf", "fxskip")
 # Body levers of the uncapped DCP body (`dcp_body_levers`,
 # TPU_DCP_MLA_UNCAPPED_BODY): the bitwise-identical `MIXED_BODY_LEVERS` that
-# need neither the capped fix-up nor the in-kernel q rope, on every kv rung.
-DCP_UNCAPPED_BODY_LEVERS = ("tr", "zu", "pv512", "noinf", "pair")
-DCP_UNCAPPED_BODY_DEFAULT = ("tr", "zu", "pv512", "noinf")
+# need neither the capped fix-up nor the in-kernel q rope, on every kv rung,
+# and "lrows": each token's fetch of its gathered tile moves only its live
+# rows (kv_len rounded up to whole rope rows) instead of the step's rung.
+DCP_UNCAPPED_BODY_LEVERS = ("tr", "zu", "pv512", "noinf", "pair", "lrows")
+DCP_UNCAPPED_BODY_DEFAULT = ("tr", "zu", "pv512", "noinf", "lrows")
 
 # TPU_DCP_MLA_SEND_LAYOUT: the decode kernel writes the DCP merge's packed
 # real-rows all-to-all send buffer itself. Each of the `world` destination
@@ -2375,6 +2377,8 @@ def _attention_kernel(
     #            per token), each token's unpacked KV tile staged in a VMEM
     #            ring (`kv_stage`, the last scratch ref) and read back by the
     #            pair's PV, which runs after the next pair's softmax.
+    #   "lrows"  (row-widths body, uncapped DCP kv rungs) each token's KV fetch
+    #            moves only its live rows, not the step's width or rung.
     #   "xqk"    transposed scores: s^T = kv . q^T [w, heads], softmax over
     #            sublanes, PV with a transposed-LHS contraction; the lse
     #            arrives lane-dense (not bit-exact: reduction order).
@@ -2652,6 +2656,45 @@ def _attention_kernel(
                     False,
                 )
 
+    def _fetch_dcp_live_rows(seq_idx_start, bkv_sem_idx, rows, *, wait=False):
+        # "lrows" on the uncapped DCP rungs: token b moves rows [0, n_b) of
+        # its gathered tile, n_b = kv_len rounded up to whole 8-row rope
+        # tiles (at least one, at most the rung); one DMA per (token, cache)
+        # on the cache's semaphore, waited with the same descriptors. The
+        # VMEM rows past n_b keep an earlier step's keys: the body zeroes
+        # and masks every row past kv_len, as it does the gathered tail.
+        sem_nope = sems.at[0, bkv_sem_idx]
+        sem_rope = sems.at[3, bkv_sem_idx]
+        page_idx_start = seq_idx_start - start_seq_idx
+        unit = max(32, 8 * rope_keys_per_row)
+        for b in range(batch_size):
+            kv_b = kv_lens_ref[seq_idx_start + b]
+            n_b = jnp.clip((kv_b + unit - 1) // unit * unit, unit, rows)
+            n_b = pl.multiple_of(n_b, unit)
+            r_b = pl.multiple_of(n_b // rope_keys_per_row, 8)
+            nope_dst = bkv_nope_x2_ref.at[bkv_sem_idx, pl.ds(b, 1), pl.ds(0, n_b)]
+            rope_dst = bkv_rope_x2_ref.at[bkv_sem_idx, pl.ds(b, 1), pl.ds(0, r_b)]
+            if wait:
+                _async_copy(nope_dst, nope_dst, sem_nope, True)
+                _async_copy(rope_dst, rope_dst, sem_rope, True)
+            else:
+                _async_copy(
+                    cache_kv_nope_hbm_ref.at[
+                        pl.ds(page_idx_start + b, 1), pl.ds(0, n_b)
+                    ],
+                    nope_dst,
+                    sem_nope,
+                    False,
+                )
+                _async_copy(
+                    cache_kv_rope_hbm_ref.at[
+                        pl.ds(page_idx_start + b, 1), pl.ds(0, r_b)
+                    ],
+                    rope_dst,
+                    sem_rope,
+                    False,
+                )
+
     if is_dcp_mode:
 
         def _fetch_bkv_slice(seq_idx_start, bkv_sem_idx, slice_sz, *, wait=False):
@@ -2731,12 +2774,17 @@ def _attention_kernel(
                 )
                 return
             batch_max_kv = get_batch_max_kv_len(seq_idx_start)
+            fetch = (
+                _fetch_dcp_live_rows
+                if "lrows" in body_levers and sparsecore_layout
+                else _fetch_bkv_slice
+            )
             lo = 0
             for i, rung in enumerate(kv_rungs):
                 hi_ok = True if i == len(kv_rungs) - 1 else batch_max_kv <= rung
                 pl.when((batch_max_kv > lo) & hi_ok)(
                     functools.partial(
-                        _fetch_bkv_slice, seq_idx_start, bkv_sem_idx, rung, wait=wait
+                        fetch, seq_idx_start, bkv_sem_idx, rung, wait=wait
                     )
                 )
                 lo = rung
@@ -4683,8 +4731,9 @@ def sparse_ragged_paged_attention(
         the attention body's levers on every kv rung (`DCP_UNCAPPED_BODY_LEVERS`,
         see `MIXED_BODY_LEVERS`): the NOPE words zeroed past kv_len in place of
         the fp8 tile mask, their byte-transpose unpack, a NOPE-only PV, no
-        forced MXU/VPU dependency, two tokens per softmax. Bit for bit the
-        plain body's output.
+        forced MXU/VPU dependency, two tokens per softmax, and each token's
+        KV fetch cut to its live rows ("lrows"). Bit for bit the plain body's
+        output.
       send_world: TPU_DCP_MLA_SEND_LAYOUT. With `lse_in_kernel` taking effect
         (lane-dense lse, one chunk) and split q, on `send_layout_supported`
         geometry: the kernel writes the DCP merge's packed real-rows send
