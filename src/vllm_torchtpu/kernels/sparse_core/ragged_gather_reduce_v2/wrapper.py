@@ -273,7 +273,7 @@ def _ragged_gather_reduce_word_major(
                     cfg.padded_input_size // cfg.reduce_group_size,
                     cfg.aligned_hidden_size,
                 ),
-                x.dtype,
+                cfg.in_dtype,
             ),
             jax.ShapeDtypeStruct((row_list,), jnp.int32),
             jax.ShapeDtypeStruct((row_list,), jnp.int32),
@@ -289,6 +289,91 @@ def _ragged_gather_reduce_word_major(
         name="sc_ragged_gather_reduce_v2",
     )(scalar, x, topk_weights_f32)
     return out[: cfg.output_size, : cfg.hidden_size]
+
+
+def _config(
+    input_size: int,
+    hidden_size: int,
+    source_rows: int,
+    reduce_group_size: int,
+    in_dtype,
+) -> config.Config:
+    return config.Config(
+        input_size=input_size,
+        hidden_size=hidden_size,
+        source_rows=source_rows,
+        reduce_group_size=reduce_group_size,
+        in_dtype=in_dtype,
+        core_axis_name="core",
+        subcore_axis_name="subcore",
+        tpu_info=pltpu.get_tpu_info(),
+    )
+
+
+def _word_major_config(cfg: config.Config, column_packed: bool):
+    return word_major_config.WordMajorConfig(
+        **{f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)},
+        column_packed=column_packed,
+    )
+
+
+def column_pair_period(
+    source_rows: int, hidden_size: int, input_size: int, reduce_group_size: int
+) -> int | None:
+    """The column-pair period ``ragged_gather_reduce_v2_column_packed`` reads, or
+    None when it does not serve the call (its bfloat16 word-major kernel does
+    not).
+
+    Halving the gathered bytes is the point: x's bfloat16 rows are packed in
+    pairs per 32-bit word, so each gathered row also reads its neighbour.
+    """
+    cfg = _config(input_size, hidden_size, source_rows, reduce_group_size, jnp.bfloat16)
+    if cfg.should_fallback or not word_major_config.is_supported(cfg):
+        return None
+    period = _word_major_config(cfg, column_packed=True).col_chunk_size
+    # Each half of a period is whole lanes wide (gmm_v2 packs lane-aligned
+    # halves); a column chunk is only a lane multiple.
+    if period % (2 * cfg.tpu_info.num_lanes):
+        return None
+    return period
+
+
+@jax.jit(static_argnames=("reduce_group_size",))
+def ragged_gather_reduce_v2_column_packed(
+    x: jax.Array,
+    indices: jax.Array,
+    topk_weights: jax.Array,
+    valid_rows_mask: jax.Array,
+    reduce_group_size: int,
+) -> jax.Array:
+    """``ragged_gather_reduce_v2`` of a bfloat16 source held as column pairs.
+
+    Args:
+      x: uint32 ``(num_rows, hidden_size // 2)``: the bfloat16 source in the
+        column pairs of gmm_v2's ``out_column_pair_period``, with the period
+        ``column_pair_period`` returns.
+      indices, topk_weights, valid_rows_mask, reduce_group_size: as for
+        ``ragged_gather_reduce_v2``.
+
+    Returns:
+      The bfloat16 reduced output, ``(input_size // reduce_group_size,
+      hidden_size)``, bitwise equal to ``ragged_gather_reduce_v2`` of the
+      unpacked source.
+    """
+    assert x.dtype == jnp.uint32, x.dtype
+    cfg = _config(
+        indices.size, 2 * x.shape[-1], x.shape[0], reduce_group_size, jnp.bfloat16
+    )
+    assert not cfg.should_fallback and word_major_config.is_supported(cfg), (
+        "no column-packed kernel for this call: check column_pair_period first"
+    )
+    return _ragged_gather_reduce_word_major(
+        x,
+        indices,
+        topk_weights,
+        valid_rows_mask,
+        _word_major_config(cfg, column_packed=True),
+    )
 
 
 @jax.jit(static_argnames=("reduce_group_size",))
@@ -312,16 +397,7 @@ def ragged_gather_reduce_v2(
       Reduced output, ``(input_size // reduce_group_size, hidden_size)``.
     """
     # Step 1: Create config object.
-    cfg = config.Config(
-        input_size=indices.size,
-        hidden_size=x.shape[-1],
-        source_rows=x.shape[0],
-        reduce_group_size=reduce_group_size,
-        in_dtype=x.dtype,
-        core_axis_name="core",
-        subcore_axis_name="subcore",
-        tpu_info=pltpu.get_tpu_info(),
-    )
+    cfg = _config(indices.size, x.shape[-1], x.shape[0], reduce_group_size, x.dtype)
 
     # Step 2: Fallback to compiler version if needed.
     if cfg.should_fallback:
@@ -334,9 +410,7 @@ def ragged_gather_reduce_v2(
             indices,
             topk_weights,
             valid_rows_mask,
-            word_major_config.WordMajorConfig(
-                **{f.name: getattr(cfg, f.name) for f in dataclasses.fields(cfg)}
-            ),
+            _word_major_config(cfg, column_packed=False),
         )
 
     # Step 3: Pre-process inputs (weights, padding, row partitions).

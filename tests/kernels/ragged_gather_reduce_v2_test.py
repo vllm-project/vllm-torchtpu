@@ -25,6 +25,7 @@ from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.megablox.gmm_v2 import pack_column_pairs
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce import (
     ragged_gather_reduce as ragged_gather_reduce_v1,
 )
@@ -32,7 +33,9 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2 import (
     config as rgr_v2_config,
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2.wrapper import (
+    column_pair_period,
     ragged_gather_reduce_v2,
+    ragged_gather_reduce_v2_column_packed,
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
     ragged_gather_reduce as ragged_gather_reduce_v3,
@@ -224,6 +227,65 @@ class ScatterTest(jtu.JaxTestCase):
             atol=1e-2,
             rtol=1e-2,
         )
+
+    @parameterized.parameters(
+        dict(num_tokens=1024, hot=1.0),
+        dict(num_tokens=16384, hot=1.0),
+        dict(num_tokens=16384, hot=6.0),
+    )
+    def test_sc_ragged_gather_reduce_v2_column_packed(self, num_tokens, hot):
+        """The column-packed source gives the unpacked source's output bitwise,
+        on one expert-parallel rank's top-8 combine; hot local experts reach
+        the generic word-row shapes."""
+        topk, num_experts, num_local, hidden = 8, 256, 16, 6144
+        num_routes = num_tokens * topk
+        period = column_pair_period(num_routes, hidden, num_routes, topk)
+        if period is None:
+            self.skipTest("no column-packed word-major kernel on this TPU")
+        rng = np.random.default_rng(0)
+        logits = rng.gumbel(size=(num_tokens, num_experts))
+        logits[:, :num_local] += np.log(hot)
+        experts = np.argsort(-logits, axis=1)[:, :topk]
+        local = (experts < num_local).reshape(-1)
+        order = np.argsort(
+            np.where(local, experts.reshape(-1), num_local), kind="stable"
+        )
+        indices = np.empty_like(order)
+        indices[order] = np.arange(order.size)
+        key = jax.random.key(0)
+        x = jax.random.normal(key, (num_routes, hidden), jnp.bfloat16)
+        topk_weights = jax.random.uniform(key, (num_routes,), jnp.bfloat16)
+        indices = jnp.asarray(indices, jnp.int32)
+        valid_rows_mask = jnp.asarray(local)
+        desired = ragged_gather_reduce_v2(
+            x, indices, topk_weights, valid_rows_mask, topk
+        )
+        # gmm_v2's out_column_pair_period layout.
+        halves = x.reshape(num_routes, -1, 2, period // 2)
+        packed = pack_column_pairs(halves[:, :, 0], halves[:, :, 1])
+        actual = ragged_gather_reduce_v2_column_packed(
+            packed.reshape(num_routes, -1),
+            indices,
+            topk_weights,
+            valid_rows_mask,
+            topk,
+        )
+        np.testing.assert_array_equal(
+            jax.lax.bitcast_convert_type(actual, jnp.uint16),
+            jax.lax.bitcast_convert_type(desired, jnp.uint16),
+        )
+
+    def test_column_pair_period_is_whole_lanes_per_half(self):
+        """A period gmm_v2 can pack, or None: at hidden 7168 the column chunk
+        (896) has halves of 3.5 lanes."""
+        info = pltpu.get_tpu_info()
+        for hidden in (6144, 7168):
+            for num_tokens in (1024, 16384):
+                routes = num_tokens * 8
+                period = column_pair_period(routes, hidden, routes, 8)
+                if period is not None:
+                    self.assertEqual(period % (2 * info.num_lanes), 0)
+                    self.assertEqual(hidden % period, 0)
 
     def test_sc_ragged_gather_reduce_v2_narrow_hidden(self):
         """v2 is correct at a 768-wide hidden (a latent-MoE width), where the

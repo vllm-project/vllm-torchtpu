@@ -68,11 +68,23 @@ def is_supported(cfg: config.Config) -> bool:
 
 @dataclasses.dataclass(frozen=True)
 class WordMajorConfig(config.Config):
-    """``config.Config`` with the word-major kernel's padding and buffers."""
+    """``config.Config`` with the word-major kernel's padding and buffers.
+
+    With ``column_packed`` the source holds bfloat16 column pairs per 32-bit
+    word (gmm_v2.pack_column_pairs) instead of the row pairs of x's own layout, so
+    each gathered word carries two of the row's own values, not one.
+    """
+
+    column_packed: bool = False
 
     @property
     def max_col_chunk_size(self) -> int:
         return MAX_COL_CHUNK_SIZE
+
+    @property
+    def gather_cols(self) -> int:
+        """Source words a row gathers per column chunk."""
+        return self.col_chunk_size // 2 if self.column_packed else self.col_chunk_size
 
     @property
     def padded_input_size(self) -> int:
@@ -127,7 +139,7 @@ class WordMajorConfig(config.Config):
         # tile-group stage slots and zero tile, the generic shape's sums, and
         # the compaction's double-buffered index and weight chunks.
         fixed = (
-            2 * num_simd_lanes * self.col_chunk_size
+            2 * num_simd_lanes * self.gather_cols
             + (NUM_STAGE_SLOTS + 1) * TILE_GROUP_WORDS * self.col_chunk_size
             + 2 * self.col_chunk_size
             + 4 * self.compact_in_chunk

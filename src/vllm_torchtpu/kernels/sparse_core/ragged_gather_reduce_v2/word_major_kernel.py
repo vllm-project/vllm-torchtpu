@@ -22,6 +22,10 @@ rows a sub-chunk at a time and reduces each word row with a loop specialized
 to its row counts. Finished tile groups leave as one contiguous copy, empty
 ones as a copy of a zero tile.
 
+A column-packed source (``WordMajorConfig.column_packed``) holds a row's
+bfloat16 columns in pairs per 32-bit word, so a gathered row brings only its
+own values: each word gives two terms, one per half of the column chunk.
+
 VMEM-to-HBM copies are push streams: they ignore a destination semaphore, so
 each tracks its source read on a source semaphore (``wait_read``: the source
 may be reused) and ``wait_write`` waits on the stream's own completion count
@@ -71,6 +75,19 @@ class _State:
 # even token, rows of the odd token).
 _SHAPES = ((1, 0), (0, 1), (1, 1), (2, 0), (0, 2), (2, 1), (1, 2), (2, 2))
 _UNROLL = 8
+# A column-packed source doubles each loop body (two column halves). Unrolled
+# by _UNROLL only on the most frequent shapes, the rest by half, its program
+# keeps the base kernel's size: fully unrolled it ran 9% slower on hot routing,
+# where many shapes interleave.
+_PACKED_FULL_UNROLL_SHAPES = ((1, 0), (0, 1), (1, 1))
+
+
+def _gather_unroll(cfg: wm_config.WordMajorConfig, shape=None) -> int:
+    """Unroll of a loop over the gathered columns of a word row of `shape`
+    (None: of no specialized shape)."""
+    if not cfg.column_packed or shape in _PACKED_FULL_UNROLL_SHAPES:
+        return _UNROLL
+    return _UNROLL // 2
 
 
 def call_kernel_pipeline(
@@ -480,15 +497,21 @@ def _run_window(
 
     def row_index_map(s):
         rows = scratch.sources_vmem[pl.ds(s * num_simd_lanes, num_simd_lanes)]
-        return (jnp.bitwise_right_shift(rows, 1), col_block)
+        if not cfg.column_packed:
+            # Source rows 2k and 2k + 1 share the 32-bit row k.
+            rows = jnp.bitwise_right_shift(rows, 1)
+        return (rows, col_block)
 
+    source = refs.data.source
+    if not cfg.column_packed:
+        source = source.bitcast(jnp.uint32)
     pltpu.emit_pipeline(
         functools.partial(_subchunk_kernel, refs=refs, cfg=cfg),
         grid=(entries // num_simd_lanes,),
         in_specs=pl.BlockSpec(
-            (pl.Indirect(num_simd_lanes), cfg.col_chunk_size), row_index_map
+            (pl.Indirect(num_simd_lanes), cfg.gather_cols), row_index_map
         ),
-    )(refs.data.source.bitcast(jnp.uint32))
+    )(source)
 
 
 def _subchunk_kernel(
@@ -595,6 +618,8 @@ def _reduce_word(
         row = jnp.minimum(first_row + row, num_simd_lanes - 1)
         at = jnp.full((num_simd_lanes,), base + row, jnp.int32)
         weight = plsc.load_gather(scratch.weights_vmem, [at])
+        if cfg.column_packed:
+            return row, None, weight
         # The even (low-half) row moves into the float32 sign/exponent bits.
         source = plsc.load_gather(scratch.sources_vmem, [at])
         return row, jnp.where((source & 1) == 0, 16, 0).astype(jnp.uint32), weight
@@ -607,23 +632,44 @@ def _reduce_word(
             * weight
         )
 
+    def packed_terms(terms, cols):
+        """The terms of a column-packed word's two columns (low, high half)."""
+        row, _, weight = terms
+        val = gather_ref[row, cols]
+        return (
+            plsc.bitcast(jnp.left_shift(val, 16), jnp.float32) * weight,
+            plsc.bitcast(jnp.bitwise_and(val, mask), jnp.float32) * weight,
+        )
+
     def store(cols, even, odd):
         word_val = plsc.pack(even, odd, format=plsc.PackFormat.INTERLEAVED)
         out[cols] = plsc.bitcast(word_val, jnp.uint32)
+
+    # A column-packed word's high half is the column gather_cols further on.
+    halves = (0, cfg.gather_cols) if cfg.column_packed else (0,)
+
+    def column_terms(terms, c):
+        """Per output column half, the rows' terms at gathered columns c."""
+        cols = pl.ds(c, num_simd_lanes)
+        if cfg.column_packed:
+            return tuple(zip(*(packed_terms(t, cols) for t in terms)))
+        return ([term(t, cols) for t in terms],)
 
     def shape_loop(ne, no):
         def run():
             terms = [row_terms(r) for r in range(ne + no)]
 
             @plsc.parallel_loop(
-                0, cfg.col_chunk_size, step=num_simd_lanes, unroll=_UNROLL
+                0,
+                cfg.gather_cols,
+                step=num_simd_lanes,
+                unroll=_gather_unroll(cfg, (ne, no)),
             )
             def _(c):
-                cols = pl.ds(c, num_simd_lanes)
-                vals = [term(t, cols) for t in terms]
-                even = functools.reduce(jnp.add, vals[:ne]) if ne else zero
-                odd = functools.reduce(jnp.add, vals[ne:]) if no else zero
-                store(cols, even, odd)
+                for half, vals in zip(halves, column_terms(terms, c)):
+                    even = functools.reduce(jnp.add, vals[:ne]) if ne else zero
+                    odd = functools.reduce(jnp.add, vals[ne:]) if no else zero
+                    store(pl.ds(c + half, num_simd_lanes), even, odd)
 
         return run
 
@@ -643,25 +689,32 @@ def _reduce_word(
 
             @pl.loop(0, count)
             def _(j):
-                terms = row_terms(start + j)
+                terms = [row_terms(start + j)]
 
                 @pl.when(j == 0)
                 def _():
                     @plsc.parallel_loop(
-                        0, cfg.col_chunk_size, step=num_simd_lanes, unroll=_UNROLL
+                        0,
+                        cfg.gather_cols,
+                        step=num_simd_lanes,
+                        unroll=_gather_unroll(cfg),
                     )
                     def _(c):
-                        cols = pl.ds(c, num_simd_lanes)
-                        acc[which, cols] = term(terms, cols)
+                        for half, (val,) in zip(halves, column_terms(terms, c)):
+                            acc[which, pl.ds(c + half, num_simd_lanes)] = val
 
                 @pl.when(j > 0)
                 def _():
                     @plsc.parallel_loop(
-                        0, cfg.col_chunk_size, step=num_simd_lanes, unroll=_UNROLL
+                        0,
+                        cfg.gather_cols,
+                        step=num_simd_lanes,
+                        unroll=_gather_unroll(cfg),
                     )
                     def _(c):
-                        cols = pl.ds(c, num_simd_lanes)
-                        acc[which, cols] = acc[which, cols] + term(terms, cols)
+                        for half, (val,) in zip(halves, column_terms(terms, c)):
+                            cols = pl.ds(c + half, num_simd_lanes)
+                            acc[which, cols] = acc[which, cols] + val
 
         accumulate(0, num_even, 0)
         accumulate(num_even, num_odd, 1)
