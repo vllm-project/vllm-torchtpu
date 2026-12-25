@@ -26,6 +26,7 @@ from vllm.distributed.device_communicators.shm_broadcast import SpinCondition
 from vllm.v1.executor.multiproc_executor import FutureWrapper
 
 from vllm_torchtpu import additional_config_flags
+from vllm_torchtpu.core import spin_wait
 from vllm_torchtpu.runner import gc_at_waits
 from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
 
@@ -100,10 +101,18 @@ def test_disabled_gc_never_collects(thresholds, monkeypatch):
 
 def test_spin_condition_and_future_wrapper_wait_collect_first(monkeypatch):
     seen = []
+    monkeypatch.setattr(spin_wait, "_WAIT_HOOKS", [])
+    monkeypatch.setattr(spin_wait, "_READ_HOOKS", [])
+    monkeypatch.setattr(spin_wait, "spinloop_ext_enabled", lambda: False)
     monkeypatch.setattr(
         SpinCondition,
         "wait",
         lambda self, timeout_ms=None: seen.append(("spin_wait", timeout_ms)),
+    )
+    monkeypatch.setattr(
+        SpinCondition,
+        "record_read",
+        lambda self: seen.append("record_read"),
     )
     monkeypatch.setattr(
         FutureWrapper,
@@ -122,6 +131,18 @@ def test_spin_condition_and_future_wrapper_wait_collect_first(monkeypatch):
     SpinCondition.wait(object(), 5)
     assert seen == ["collect", ("spin_wait", 5)]
 
+    # Calling spin_wait.ensure_spin_condition_installed() or patch_gc_at_waits()
+    # again must not double-wrap SpinCondition.wait or duplicate the hook.
+    patched_spin = SpinCondition.wait
+    patched_future = FutureWrapper.wait_briefly
+    assert spin_wait.ensure_spin_condition_installed() is True
+    gc_at_waits.patch_gc_at_waits(vllm_config=cfg)
+    assert SpinCondition.wait is patched_spin
+    assert FutureWrapper.wait_briefly is patched_future
+    seen.clear()
+    SpinCondition.wait(object(), 7)
+    assert seen == ["collect", ("spin_wait", 7)]
+
     seen.clear()
     future = FutureWrapper(
         futures_queue=deque(),
@@ -133,20 +154,16 @@ def test_spin_condition_and_future_wrapper_wait_collect_first(monkeypatch):
     future.wait_briefly([1, 2], 12.5)
     assert seen == ["collect", ("future_wait", 2, 12.5)]
 
-    patched_spin = SpinCondition.wait
-    patched_future = FutureWrapper.wait_briefly
-    gc_at_waits.patch_gc_at_waits(vllm_config=cfg)
-    assert SpinCondition.wait is patched_spin
-    assert FutureWrapper.wait_briefly is patched_future
-
 
 def test_flag_off_installs_nothing(monkeypatch):
     before_spin = SpinCondition.wait
     before_future = FutureWrapper.wait_briefly
+    monkeypatch.setattr(spin_wait, "_WAIT_HOOKS", [])
     monkeypatch.setattr(gc_at_waits, "ENABLED", False)
     gc_at_waits.patch_gc_at_waits(vllm_config=SimpleNamespace(additional_config={}))
     assert SpinCondition.wait is before_spin
     assert FutureWrapper.wait_briefly is before_future
+    assert gc_at_waits._on_spin_wait not in spin_wait._WAIT_HOOKS
     assert gc_at_waits.ENABLED is False
 
 
@@ -159,7 +176,9 @@ def test_wrap_method_raises_on_missing_attr():
 
 
 def test_additional_config_flag_validation_and_hash_ignored():
-    assert additional_config_flags.GC_AT_WAITS_KEY in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+    assert (
+        additional_config_flags.GC_AT_WAITS_KEY in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+    )
     assert additional_config_flags.gc_at_waits_enabled(None) is False
     assert (
         additional_config_flags.gc_at_waits_enabled(
