@@ -28,6 +28,11 @@ from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 MAX_INDEX_WINDOW = 1024
 
 
+def _vmem_budget_bytes(sc_info) -> float:
+    """A subcore's VMEM for gather buffers, beside the staged index window."""
+    return sc_info.vmem_capacity_bytes * 0.8 - MAX_INDEX_WINDOW * 4
+
+
 def calculate_col_size(hidden_size: int, packing: int, extra_cols: int = 0) -> int:
     """Calculates the max column size bounded by VMEM limits and
     hidden_size divisibility, beside the gather buffer of `extra_cols`
@@ -39,11 +44,10 @@ def calculate_col_size(hidden_size: int, packing: int, extra_cols: int = 0) -> i
 
     # Calculate max safe column size based on VMEM budget and aligne to 128.
     # Packed rows also hold an unpacked output block; 32-bit rows leave the
-    # gather buffer by DMA (`dma_out`).
+    # gather buffer by DMA (`gather_rows`).
     num_buffers = 2
-    target_bytes = sc_info.vmem_capacity_bytes * 0.8
+    target_bytes = _vmem_budget_bytes(sc_info)
     target_bytes -= lanes * extra_cols * 4 * num_buffers
-    target_bytes -= MAX_INDEX_WINDOW * 4
     out_rows = lanes // packing if packing > 1 else 0
     bytes_per_col = (lanes + out_rows) * 4 * num_buffers
     max_safe_col = int((target_bytes // bytes_per_col) // 128) * 128
@@ -55,6 +59,15 @@ def calculate_col_size(hidden_size: int, packing: int, extra_cols: int = 0) -> i
         if hidden_size % c == 0:
             return c
     return max_safe_col
+
+
+def ring_slots(col_size: int, extra_cols: int = 0) -> int:
+    """Buffers in the 32-bit rows' gather ring: three when they fit the VMEM
+    budget `calculate_col_size` divides among two."""
+    sc_info = pltpu.get_tpu_info().sparse_core
+    assert sc_info is not None, "SparseCore info is missing."
+    slot_bytes = sc_info.num_lanes * (col_size + extra_cols) * 4
+    return 3 if 3 * slot_bytes <= _vmem_budget_bytes(sc_info) else 2
 
 
 def gathers_extra(hidden_size: int, dtype: jnp.dtype, extra_cols: int = 128) -> bool:
@@ -78,15 +91,18 @@ def main_kernel_v2(
     subcore_axis_name: str,
     index_window: int,
     has_extra: bool = False,
+    num_slots: int = 0,
 ):
     # With `has_extra`, a second array of 32-bit rows is gathered by the same
-    # indices: refs are its input, then both outputs, then the scratch.
+    # indices: refs are its input, then both outputs, then the scratch. 32-bit
+    # rows add a ring of `num_slots` gather buffers (and one for the extra
+    # rows) and its semaphores.
     extra_in_ref = extra_out_ref = None
     if has_extra:
         extra_in_ref, out_hbm_ref, extra_out_ref, *refs = refs
     else:
         out_hbm_ref, *refs = refs
-    start_vmem_ref, end_vmem_ref, idx_vmem_ref, sem_ref = refs
+    start_vmem_ref, end_vmem_ref, idx_vmem_ref, sem_ref, *ring_refs = refs
     tpu_info = pltpu.get_tpu_info()
     sc_info = tpu_info.sparse_core
     assert sc_info is not None
@@ -137,7 +153,7 @@ def main_kernel_v2(
 
     def col_loop(col_base, gather_ref, out_ref, idx_rem, unpack_col_chunk):
         # Manual bitwise extraction and packing for packing >= 2 (bfloat16,
-        # int8, int4); 32-bit rows take `dma_out` instead.
+        # int8, int4); 32-bit rows take `gather_rows` instead.
         # bf16: 0xFFFF, int8: 0xFF, int4: 0xF
         col_slice = pl.ds(col_base, unpack_col_chunk)
         mask = (1 << dtype_bits) - 1
@@ -181,24 +197,108 @@ def main_kernel_v2(
         )
         plsc.parallel_loop(0, num_phys_cols, step=unpack_col_chunk)(col_loop_fn)
 
-    def dma_out(gather_ref, extra_gather_ref=None, *, first_chunk):
-        # 32-bit rows need no unpacking: the gathered block goes back to HBM
-        # as it landed, by DMA rather than through vector loads and stores.
-        out_row = (first_chunk + pl.program_id(0)) * row_subchunk_size
-        pltpu.sync_copy(
-            gather_ref,
-            out_hbm_i32.at[
-                pl.ds(out_row, row_subchunk_size),
-                pl.ds(pl.program_id(1) * num_phys_cols, num_phys_cols),
-            ],
-        )
-        if extra_gather_ref is not None:
-            pltpu.sync_copy(
-                extra_gather_ref,
-                extra_out_ref.bitcast(jnp.int32).at[pl.ds(out_row, row_subchunk_size)],
+    def gather_rows(first_chunk, num_chunks, idx_window_base):
+        # 32-bit rows need no unpacking: each sub-chunk lands in a ring slot by
+        # DMA and goes back to HBM by DMA, its write-back overlapping the
+        # gathers of the next ones.
+        rows_buf, *extra_buf, gather_sems, write_sems = ring_refs
+        num_items = num_chunks * num_cols
+        extra_in = extra_out = None
+        if has_extra:
+            extra_in = extra_in_ref.bitcast(jnp.int32)
+            extra_out = extra_out_ref.bitcast(jnp.int32)
+
+        def cols(item):
+            return pl.ds((item % num_cols) * num_phys_cols, num_phys_cols)
+
+        def gather_copies(item, slot):
+            idx = chunk_indices(item // num_cols, first_chunk, idx_window_base)
+            copies = [
+                pltpu.make_async_copy(
+                    in_hbm_i32.at[idx, cols(item)],
+                    rows_buf.at[slot],
+                    gather_sems.at[slot],
+                )
+            ]
+            if has_extra:
+                copies.append(
+                    pltpu.make_async_copy(
+                        extra_in.at[idx], extra_buf[0].at[slot], gather_sems.at[slot]
+                    )
+                )
+            return copies
+
+        def start_gather(item, slot):
+            for copy in gather_copies(item, slot):
+                copy.start()
+
+        def write_copies(item, slot):
+            # Push streams ignore a destination semaphore: each copy tracks its
+            # source read (`wait_read`, the slot may be refilled), and
+            # `wait_write` drains the stream once at the end.
+            row = pl.multiple_of(
+                (first_chunk + item // num_cols) * row_subchunk_size,
+                row_subchunk_size,
             )
+            out_rows = pl.ds(row, row_subchunk_size)
+            copies = [
+                pltpu.make_async_copy(
+                    rows_buf.at[slot],
+                    out_hbm_i32.at[out_rows, cols(item)],
+                    src_sem=write_sems.at[slot],
+                )
+            ]
+            if has_extra:
+                copies.append(
+                    pltpu.make_async_copy(
+                        extra_buf[0].at[slot],
+                        extra_out.at[out_rows],
+                        src_sem=write_sems.at[slot],
+                    )
+                )
+            return copies
+
+        def wait_written_back(item, slot):
+            for copy in write_copies(item, slot):
+                copy.wait_read()
+
+        def step(item, slot):
+            for copy in gather_copies(item, slot):
+                copy.wait()
+            # The slot written back one step ago takes the next gather, issued
+            # before this slot's write-back.
+            prev = (slot - 1) % num_slots
+            pl.when(item >= 1)(functools.partial(wait_written_back, item - 1, prev))
+            pl.when(item + num_slots - 1 < num_items)(
+                functools.partial(start_gather, item + num_slots - 1, prev)
+            )
+            for copy in write_copies(item, slot):
+                copy.start()
+
+        # A run can hold fewer items than the ring has slots.
+        for slot in range(num_slots - 1):
+            pl.when(slot < num_items)(functools.partial(start_gather, slot, slot))
+
+        @pl.loop(0, pl.cdiv(num_items, num_slots))
+        def _(ring_step):
+            # Unrolled over the ring so every slot index is static.
+            for slot in range(num_slots):
+                item = ring_step * num_slots + slot
+                pl.when(item < num_items)(functools.partial(step, item, slot))
+
+        def drain(slot):
+            wait_written_back(num_items - 1, slot)
+            for copy in write_copies(num_items - 1, slot):
+                copy.wait_write()
+
+        last_slot = (num_items - 1) % num_slots
+        for slot in range(num_slots):
+            pl.when(last_slot == slot)(functools.partial(drain, slot))
 
     def run_window(first_chunk, num_chunks, idx_window_base):
+        if packing == 1:
+            gather_rows(first_chunk, num_chunks, idx_window_base)
+            return
         # A one-iteration column loop would leave the pipeline's own loop
         # innermost, whose software pipelining compiles 20x longer.
         unpack_col_chunk = 128 if num_phys_cols > 128 else num_simd_lanes
@@ -214,26 +314,6 @@ def main_kernel_v2(
             ),
         )
         grid = (num_chunks, num_cols)
-        if packing == 1:
-            in_specs, ins = [gather_spec], [in_hbm_i32]
-            if has_extra:
-                # Whole extra rows ride along the rows' single column chunk.
-                in_specs.append(
-                    pl.BlockSpec(
-                        (pl.Indirect(row_subchunk_size), extra_in_ref.shape[-1]),
-                        lambda c, col_id: (
-                            chunk_indices(c, first_chunk, idx_window_base),
-                            0,
-                        ),
-                    )
-                )
-                ins.append(extra_in_ref.bitcast(jnp.int32))
-            pltpu.emit_pipeline(
-                functools.partial(dma_out, first_chunk=first_chunk),
-                grid=grid,
-                in_specs=in_specs,
-            )(*ins)
-            return
         pltpu.emit_pipeline(
             functools.partial(
                 inner_pipeline,
@@ -347,6 +427,24 @@ def ragged_gather_v2(
     num_chunks = (out_size + out_pad_size) // num_simd_lanes
     index_window = min(-(-num_chunks // num_workers) * num_simd_lanes, MAX_INDEX_WINDOW)
 
+    scratch_types = [
+        pltpu.VMEM((16,), jnp.int32),
+        pltpu.VMEM((16,), jnp.int32),
+        pltpu.VMEM((index_window,), jnp.int32),
+        pltpu.SemaphoreType.DMA((1,)),
+    ]
+    num_slots = 0
+    if packing == 1:
+        num_slots = ring_slots(col_size, extra_cols)
+        scratch_types.append(
+            pltpu.VMEM((num_slots, num_simd_lanes, col_size), jnp.int32)
+        )
+        if extra is not None:
+            scratch_types.append(
+                pltpu.VMEM((num_slots, num_simd_lanes, extra_cols), jnp.int32)
+            )
+        scratch_types += [pltpu.SemaphoreType.DMA((num_slots,))] * 2
+
     vector_mesh = plsc.VectorSubcoreMesh(
         num_cores=sc_info.num_cores,
         num_subcores=sc_info.num_subcores,
@@ -372,6 +470,7 @@ def ragged_gather_v2(
             subcore_axis_name=vector_mesh.subcore_axis_name,
             index_window=index_window,
             has_extra=extra is not None,
+            num_slots=num_slots,
         ),
         out_type=out_type,
         compiler_params=pltpu.CompilerParams(
@@ -379,12 +478,7 @@ def ragged_gather_v2(
             needs_layout_passes=True,
             disable_bounds_checks=True,
         ),
-        scratch_types=[
-            pltpu.VMEM((16,), jnp.int32),
-            pltpu.VMEM((16,), jnp.int32),
-            pltpu.VMEM((index_window,), jnp.int32),
-            pltpu.SemaphoreType.DMA((1,)),
-        ],
+        scratch_types=scratch_types,
         mesh=vector_mesh,
         name="sc_ragged_gather_v2",
     )(*operands)

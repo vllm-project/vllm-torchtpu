@@ -23,8 +23,10 @@ from jax._src import test_util as jtu
 
 from vllm_torchtpu.kernels.sparse_core.ragged_gather import ragged_gather
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import (
+    calculate_col_size,
     gathers_extra,
     ragged_gather_v2,
+    ring_slots,
 )
 
 pytestmark = pytest.mark.tpu_test
@@ -105,6 +107,23 @@ class GatherTest(jtu.JaxTestCase):
         key_x, key_i = jax.random.split(jax.random.key(0))
         x = jax.random.normal(key_x, (in_size, 128), jnp.float32).astype(dtype)
         indices = jax.random.randint(key_i, (out_size,), 0, in_size, jnp.int32)
+
+        actual = ragged_gather_v2(
+            x, indices, jnp.array([start], jnp.int32), jnp.array([end], jnp.int32)
+        )
+
+        self.assertArraysEqual(actual[start:end], x[indices][start:end])
+
+    @parameterized.parameters((3, 338), (0, 16))
+    def test_sc_gather_two_slot_ring(self, start, end):
+        """32-bit rows whose column chunk leaves room for two gather slots."""
+        hidden_size = 3072
+        col_size = calculate_col_size(hidden_size, 1)
+        if col_size != hidden_size or ring_slots(col_size) != 2:
+            self.skipTest("this chip's VMEM gives the row another ring")
+        key_x, key_i = jax.random.split(jax.random.key(0))
+        x = jax.random.normal(key_x, (512, hidden_size), jnp.float32)
+        indices = jax.random.randint(key_i, (1024,), 0, 512, jnp.int32)
 
         actual = ragged_gather_v2(
             x, indices, jnp.array([start], jnp.int32), jnp.array([end], jnp.int32)
