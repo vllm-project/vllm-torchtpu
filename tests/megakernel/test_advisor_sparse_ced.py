@@ -74,6 +74,7 @@ from vllm_torchtpu.megakernel.advisor.roofline import (
     _owner_stored_tokens_per_record,
     _ScopeContextBuilder,
     _sparse_indexer_proj_params,
+    _StageEvalTarget,
 )
 from vllm_torchtpu.megakernel.core import errors
 
@@ -692,13 +693,17 @@ def test_qsa_tp_replication_and_csa_pp_zero_users() -> None:
         p_with,
         wl_pp2,
         tpu7x,
-        stage_slice=roofline.build_stage_plan(p_with, wl_pp2).stages[0],
+        _StageEvalTarget(
+            stage_slice=roofline.build_stage_plan(p_with, wl_pp2).stages[0]
+        ),
     ).build()
     s0_wo = _ScopeContextBuilder(
         p_without,
         wl_pp2,
         tpu7x,
-        stage_slice=roofline.build_stage_plan(p_without, wl_pp2).stages[0],
+        _StageEvalTarget(
+            stage_slice=roofline.build_stage_plan(p_without, wl_pp2).stages[0]
+        ),
     ).build()
     exp_owner_b = 2048 * (1 * 128 + 32) * float(constants.BF16_BYTES)
     assert s0_w.local_indexer_layers == 0
@@ -1786,7 +1791,9 @@ def test_ced_dense_prefix_moe_pp2_boundary_clamps_non_moe_scale() -> None:
     chip = make_chip()
     wl_pp2 = _zwl("prefill", batch=1, isl=isl, tp=1, pp=2, execution="ced")
     plan = roofline.build_stage_plan(p, wl_pp2)
-    b0 = roofline._ScopeContextBuilder(p, wl_pp2, chip, stage_slice=plan.stages[0])
+    b0 = roofline._ScopeContextBuilder(
+        p, wl_pp2, chip, _StageEvalTarget(stage_slice=plan.stages[0])
+    )
     scale0 = b0._build_ced_scale_factors()
     assert 0.0 <= scale0.non_moe <= 1.0
     assert 0.0 <= scale0.moe <= 1.0
@@ -1809,7 +1816,7 @@ def test_ced_dense_prefix_moe_pp2_boundary_clamps_non_moe_scale() -> None:
         p,
         _zwl("prefill", batch=1, isl=isl, tp=1, execution="ced"),
         chip,
-        stage_slice=explicit_stage,
+        _StageEvalTarget(stage_slice=explicit_stage),
     )
     scale_exp = b_exp._build_ced_scale_factors()
     assert 0.0 <= scale_exp.non_moe <= 1.0
@@ -2027,8 +2034,12 @@ def test_vmem_ced_pp2_decoder_stage_without_kv_owners() -> None:
     assert dec_stage.ced_encoder_layers == 0
     assert dec_stage.ced_decoder_layers == p.num_layers // 2
     assert dec_stage.kv_owners == ()
-    ctx_ced = _ScopeContextBuilder(p, wl_ced, chip, stage_slice=dec_stage).build()
-    ctx_full = _ScopeContextBuilder(p, wl_full, chip, stage_slice=dec_stage).build()
+    ctx_ced = _ScopeContextBuilder(
+        p, wl_ced, chip, _StageEvalTarget(stage_slice=dec_stage)
+    ).build()
+    ctx_full = _ScopeContextBuilder(
+        p, wl_full, chip, _StageEvalTarget(stage_slice=dec_stage)
+    ).build()
     assert ctx_ced.vmem_active_tokens < ctx_full.vmem_active_tokens
     vm_ced = vmem.scope_vmem_and_ops("single_layer", ctx_ced, p, wl_ced)
     vm_full = vmem.scope_vmem_and_ops("single_layer", ctx_full, p, wl_full)

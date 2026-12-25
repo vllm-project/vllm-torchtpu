@@ -42,11 +42,13 @@ from .constants import (
     CANONICAL_WEIGHT_BLOCK_K,
     CED_HALF_DEPTH_MODEL_TYPES,
     DTYPE_BYTES,
+    ENGRAM_SCALE_BLOCK_SIZE,
     FP4_WEIGHT_DTYPES,
     FP8_DTYPES,
     FP32_BYTES,
     FP32_RECURRENT_STATE_MODEL_TYPES,
     INDEXER_SCALE_BLOCK_SIZE,
+    INT32_BYTES,
     INT_QUANT_DTYPES,
     KDA_MODEL_TYPES,
     KV_ONLY_DTYPES,
@@ -71,7 +73,9 @@ from .constants import (
     canonical_kv_dtype,
 )
 from .specs import (
+    HostTableBreakSpec,
     HyperConnectionSpec,
+    Phase,
     SparseAttnSpec,
     SparseCacheOwner,
     as_mapping,
@@ -82,9 +86,11 @@ from .specs import (
     format_parallel_layout_label,
     int_tuple,
     load_strict_json,
+    parse_host_table_hbm_overrides,
     reject_unknown_keys,
     scalar_bool,
     scalar_str,
+    validate_table_overrides_tuple,
 )
 
 
@@ -263,6 +269,20 @@ SUPPORTED_QUANT_SCHEMES: frozenset[tuple[str, str | None]] = frozenset(
 PRESET_HYPER_CONNECTION_KEYS: frozenset[str] = frozenset(
     {"kind", "num_streams", "lowrank_dim", "sinkhorn_iters", "has_final_mixer"}
 )
+PRESET_HOST_TABLE_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "layers",
+        "table_bytes_total",
+        "h2d_bytes_per_token",
+        "hbm_resident",
+        "shard_axis",
+        "state_bytes_per_request",
+        "dense_proj_params",
+        "replicated_projection",
+        "lookup_elem_bytes",
+    }
+)
 HF_SPARSE_ATTENTION_CONFIG_KEYS: frozenset[str] = frozenset(
     {
         "sparse_attention_freq",
@@ -320,6 +340,7 @@ class _QuantFields:
     dense_unquantized: bool
     activation_scheme: str
     expert_weight_block_k: int | None = None
+    quant_map: Mapping[str, object] = MappingProxyType({})
 
 
 @dataclass(frozen=True)
@@ -376,6 +397,7 @@ class ModelProfile:
     sparse_attn: SparseAttnSpec | None = None
     hyper_connection: HyperConnectionSpec | None = None
     expert_weight_block_k: int | None = None
+    host_tables: tuple[HostTableBreakSpec, ...] = ()
 
 
 def hyper_connection_param_count(
@@ -492,6 +514,13 @@ def _derive_layer_families(
         families.append(hc_family)
     if 0 < moe_layers < profile.num_layers:
         families.append("dense_prefix_moe")
+    has_host_break = any(
+        not host_table.hbm_resident
+        and any(0 < layer_idx < profile.num_layers for layer_idx in host_table.layers)
+        for host_table in profile.host_tables
+    )
+    if has_host_break or 0 < profile.ced_boundary < profile.num_layers:
+        families.append("fusion_break")
     return tuple(families)
 
 
@@ -570,12 +599,22 @@ def _validate_owner_list_layers(
 
 
 def _validate_profile_layer_refs(profile: ModelProfile) -> None:
-    """Validate sparse-attention layer IDs against `num_layers`."""
+    """Validate sparse-attention and host-table layer IDs against `num_layers`."""
     if (sa := profile.sparse_attn) is not None:
         pfx, n = f"Model {profile.name!r} sparse_attn", profile.num_layers
         _validate_layer_index_list(sa.window_layers, f"{pfx}.window_layers", n)
         _validate_owner_list_layers(sa.kv_owners, f"{pfx}.kv_owners", n)
         _validate_owner_list_layers(sa.index_owners, f"{pfx}.index_owners", n)
+    seen: set[str] = set()
+    for i, tbl in enumerate(profile.host_tables):
+        if tbl.name in seen:
+            _cfg_err(f"Model {profile.name!r} duplicate host_tables name {tbl.name!r}")
+        seen.add(tbl.name)
+        _validate_layer_index_list(
+            tbl.layers,
+            f"Model {profile.name!r} host_tables[{i}].layers",
+            profile.num_layers,
+        )
 
 
 def _validate_profile_scalars(profile: ModelProfile) -> None:
@@ -806,9 +845,9 @@ def _is_periodic_schedule(flags: Sequence[bool]) -> bool:
 
 
 def _validated_layer_indices(
-    raw_indices: object, key: str, num_layers: int
+    raw_indices: object, key: str, num_layers: int, *, base: int = 0
 ) -> list[int] | None:
-    """Validate non-empty 0-based layer index sequences, or return None."""
+    """Validate non-empty `base`-indexed layer index sequences, or return None."""
     if raw_indices is None:
         return None
     seq = as_sequence(raw_indices)
@@ -820,9 +859,10 @@ def _validated_layer_indices(
         return None
     validated: list[int] = []
     seen: set[int] = set()
+    upper_bound = num_layers + base
     for raw_idx in seq:
-        if type(raw_idx) is not int or not (0 <= raw_idx < num_layers):
-            _arch_err(f"{key} index {raw_idx!r} out of range [0, {num_layers})")
+        if type(raw_idx) is not int or not (base <= raw_idx < upper_bound):
+            _arch_err(f"{key} index {raw_idx!r} out of range [{base}, {upper_bound})")
         if raw_idx in seen:
             _arch_err(f"{key} contains duplicate layer index {raw_idx}")
         seen.add(raw_idx)
@@ -1208,6 +1248,7 @@ def _extract_quant_fields(
         has_explicit_torch_dtype=has_torch_dtype,
         dense_unquantized=dense_unquantized,
         activation_scheme=activation_scheme,
+        quant_map=quant_map,
     )
 
 
@@ -1684,6 +1725,241 @@ def _parse_hf_hyper_connection(
     return None
 
 
+@lru_cache(maxsize=4096)
+def _is_prime(value: int) -> bool:
+    """Return True when integer `value` is prime."""
+    p2, p3 = 2, 3
+    if value < p2:
+        return False
+    return value == p2 or bool(
+        value % p2 and all(value % d for d in range(p3, math.isqrt(value) + 1, p2))
+    )
+
+
+def _ple_layer_row_counts(
+    text_config: Mapping[str, object],
+    ple_layer_count: int,
+    ple_dim: int,
+) -> tuple[tuple[int, ...], int]:
+    """Return `(per_layer_padded_rows, col_dim)` for PLE n-gram tables."""
+    if ple_layer_count <= 0 or ple_dim <= 0:
+        return (), 0
+    base = _hf_int_scalar(text_config, "ngram_vocab_size_base", default=0, lo=0)
+    ngram_size = _hf_int_scalar(text_config, "ngram_size", default=3, lo=2)
+    heads_per_ngram = _hf_int_scalar(text_config, "heads_per_ngram", default=8, lo=1)
+    ngram_heads = (ngram_size - 1) * heads_per_ngram
+    if ple_dim % ngram_heads != 0:
+        _arch_err(f"ple_embed_dim ({ple_dim}) must be divisible by {ngram_heads}")
+    if base <= 0:
+        return (0,) * ple_layer_count, ple_dim // ngram_heads
+    div = _hf_int_scalar(
+        text_config, "make_ngram_vocab_size_divisible_by", default=128, lo=1
+    )
+    layer_rows: list[int] = []
+    prime = base - 1
+    for _ in range(ple_layer_count):
+        layer_sum = 0
+        for _ in range(ngram_heads):
+            prime += 1
+            while not _is_prime(prime):
+                prime += 1
+            layer_sum += prime
+        layer_rows.append(ceil(layer_sum / div) * div)
+    return tuple(layer_rows), ple_dim // ngram_heads
+
+
+def compute_ple_table_bytes(
+    text_config: Mapping[str, object],
+    ple_layer_count: int,
+    ple_dim: int,
+    *,
+    elem_bytes: float = 1.0,
+) -> int:
+    """Derive PLE table bytes from n-gram primes (see `models/qwen4_exp`)."""
+    if elem_bytes <= 0.0 or not math.isfinite(elem_bytes):
+        _arch_err(f"PLE elem_bytes must be positive and finite, got {elem_bytes!r}")
+    layer_rows, col_dim = _ple_layer_row_counts(text_config, ple_layer_count, ple_dim)
+    return round(sum(layer_rows) * col_dim * elem_bytes)
+
+
+def _model_dtype_elem_bytes(model_dtype: str) -> int:
+    """Return integer element byte width for an HF config model dtype string."""
+    norm = HF_TORCH_DTYPES.get(model_dtype.strip().lower().removeprefix("torch."))
+    eb = DTYPE_BYTES.get(norm) if norm is not None else None
+    if eb is None or eb < 1.0 or not float(eb).is_integer():
+        _arch_err(f"Unsupported HF model dtype for PLE state: {model_dtype!r}")
+    return int(eb)
+
+
+def _is_ple_fp8_skipped(quant_map: Mapping[str, object], layer_idx: int) -> bool:
+    """Return whether FP8 `ignored_layers` / `modules_to_not_convert` skips PLE."""
+    raw = quant_map.get("ignored_layers")
+    if not raw:
+        raw = quant_map.get("modules_to_not_convert")
+    ignored_seq = as_sequence(raw) or ()
+    ignored = tuple(entry for entry in ignored_seq if type(entry) is str)
+    if not ignored:
+        return False
+    ignored_set = frozenset(ignored)
+    for root in ("model.layers", "model.language_model.layers"):
+        prefix = f"{root}.{layer_idx}.ple.ple_embedding.ngram_embedding"
+        shard_prefix = f"{prefix}.shard_"
+        if prefix in ignored_set or any(
+            entry.startswith(shard_prefix) for entry in ignored
+        ):
+            return True
+    return False
+
+
+def _resolve_ple_elem_bytes(
+    text_config: Mapping[str, object],
+    quant_map: Mapping[str, object],
+    quant_method: str,
+    *,
+    layer_idx: int,
+) -> float:
+    """Resolve PLE n-gram table element bytes matching `from_quant_config`."""
+    raw_ple_dt = text_config.get("ple_embedding_dtype")
+    if raw_ple_dt is not None:
+        if raw_ple_dt == "nvfp4":
+            return DTYPE_BYTES["nvfp4"]
+        if raw_ple_dt == "float8_e4m3fn":
+            return 1.0
+        _arch_err(
+            f"Unsupported ple_embedding_dtype={raw_ple_dt!r}; "
+            "expected 'nvfp4' or 'float8_e4m3fn'"
+        )
+    if not quant_map and not quant_method:
+        return float(BF16_BYTES)
+    q_method = quant_method.strip().lower()
+    if q_method == "fp8":
+        return float(BF16_BYTES) if _is_ple_fp8_skipped(quant_map, layer_idx) else 1.0
+    # CompressedTensorsConfig, MXFP8, and other supported schemes stay unquantized BF16.
+    return float(BF16_BYTES)
+
+
+@dataclass(frozen=True, slots=True)
+class _HfHostTableContext:
+    """Geometry, stream, and quantization context for HF host tables."""
+
+    num_layers: int
+    hidden_size: int
+    model_dtype: str = "bf16"
+    streams: int = 1
+    quant_map: Mapping[str, object] = MappingProxyType({})
+    quant_method: str = ""
+
+
+def _parse_hf_ple_table(
+    text_config: Mapping[str, object],
+    ctx: _HfHostTableContext,
+) -> HostTableBreakSpec | None:
+    """Parse optional 1-based Per-Layer Embedding (PLE) table spec from HF config."""
+    raw_ids = _hf_int_tuple(text_config.get("ple_layer_ids"), "ple_layer_ids")
+    valid_ids = _validated_layer_indices(
+        raw_ids, "ple_layer_ids", ctx.num_layers, base=1
+    )
+    if valid_ids is None:
+        return None
+    layers = tuple(sorted(lid - 1 for lid in valid_ids))
+    dim = _hf_int_scalar(text_config, "ple_embed_dim", default=ctx.hidden_size, lo=1)
+    conv_k = _hf_int_scalar(text_config, "ple_conv_kernel_size", default=4, lo=1)
+    ngram = _hf_int_scalar(text_config, "ngram_size", default=3, lo=2)
+    n_ple = len(layers)
+    layer_elem_bytes = tuple(
+        _resolve_ple_elem_bytes(
+            text_config, ctx.quant_map, ctx.quant_method, layer_idx=lid
+        )
+        for lid in layers
+    )
+    elem_b = (
+        layer_elem_bytes[0]
+        if len(set(layer_elem_bytes)) == 1
+        else sum(layer_elem_bytes) / n_ple
+    )
+    layer_rows, col_dim = _ple_layer_row_counts(text_config, n_ple, dim)
+    table_bytes_total = (
+        round(sum(layer_rows) * col_dim * elem_b)
+        if len(set(layer_elem_bytes)) == 1
+        else round(
+            sum(
+                rows * col_dim * layer_eb
+                for rows, layer_eb in zip(layer_rows, layer_elem_bytes, strict=True)
+            )
+        )
+    )
+    conv_b = (
+        (conv_k - 1)
+        * ngram
+        * ctx.hidden_size
+        * ctx.streams
+        * _model_dtype_elem_bytes(ctx.model_dtype)
+    )
+    return HostTableBreakSpec(
+        name="ple",
+        layers=layers,
+        table_bytes_total=table_bytes_total,
+        h2d_bytes_per_token=float(dim) * sum(layer_elem_bytes),
+        hbm_resident=True,
+        shard_axis="tp",
+        state_bytes_per_request=n_ple * (conv_b + (ngram - 1) * INT32_BYTES),
+        dense_proj_params=n_ple * (ctx.streams + 1) * ctx.hidden_size * dim,
+        replicated_projection=True,
+        lookup_elem_bytes=elem_b,
+    )
+
+
+def _parse_hf_engram_tables(
+    text_config: Mapping[str, object],
+    num_layers: int,
+    hidden_size: int,
+    *,
+    streams: int = 1,
+) -> tuple[HostTableBreakSpec, ...]:
+    """Parse optional 0-based Engram embedding table specs from HF config."""
+    raw_ids = _hf_int_tuple(text_config.get("engram_layer_ids"), "engram_layer_ids")
+    layers = _validated_layer_indices(raw_ids, "engram_layer_ids", num_layers)
+    if layers is None:
+        return ()
+    rows = _hf_int_tuple(
+        text_config.get("engram_num_embeddings"), "engram_num_embeddings"
+    )
+    if len(rows) != len(layers):
+        _arch_err(f"engram_num_embeddings len ({len(rows)}) != {len(layers)}")
+    for r in rows:
+        if r < 0:
+            _arch_err(f"engram_num_embeddings entries must be >= 0, got {r}")
+    orders = _hf_int_scalar(text_config, "engram_max_ngram_size", default=4, lo=2) - 1
+    heads = _hf_int_scalar(text_config, "engram_n_heads", default=8, lo=1)
+    hdim = _hf_int_scalar(text_config, "engram_head_dim", default=256, lo=1)
+    proj_p = orders * heads * hdim * (streams + 1) * hidden_size
+    row_b = hdim + ceil(hdim / ENGRAM_SCALE_BLOCK_SIZE)
+    h2d_b = float(orders * heads * row_b)
+    return tuple(
+        HostTableBreakSpec(
+            name=f"engram_l{lid}",
+            layers=(lid,),
+            table_bytes_total=rows[i] * row_b,
+            h2d_bytes_per_token=h2d_b,
+            hbm_resident=False,
+            shard_axis="dp_local",
+            dense_proj_params=proj_p,
+        )
+        for i, lid in enumerate(layers)
+    )
+
+
+def _parse_hf_host_tables(
+    text_config: Mapping[str, object],
+    ctx: _HfHostTableContext,
+) -> tuple[HostTableBreakSpec, ...]:
+    """Parse PLE and Engram embedding lookup tables from HF `text_config`."""
+    ple = _parse_hf_ple_table(text_config, ctx)
+    return ((ple,) if ple is not None else ()) + _parse_hf_engram_tables(
+        text_config, ctx.num_layers, ctx.hidden_size, streams=ctx.streams
+    )
+
+
 def _validate_hf_profile(
     profile: ModelProfile, raw_layer_types: tuple[object, ...] | None
 ) -> None:
@@ -1824,6 +2100,17 @@ def parse_hf_config_profile(
         model_type=model_type,
     )
     hyper_connection = _parse_hf_hyper_connection(text_config)
+    host_tables = _parse_hf_host_tables(
+        text_config,
+        _HfHostTableContext(
+            num_layers=num_layers,
+            hidden_size=hidden_size,
+            model_dtype=quant.torch_dtype,
+            streams=hyper_connection.num_streams if hyper_connection is not None else 1,
+            quant_map=quant.quant_map,
+            quant_method=quant.quant_method,
+        ),
+    )
     idx_topk, index_head_dim, idx_nheads, idx_layers = (
         (0, 0, 0, 0)
         if sparse_attn is not None
@@ -1913,6 +2200,7 @@ def parse_hf_config_profile(
         expert_act_dtype=exp_act,
         sparse_attn=sparse_attn,
         hyper_connection=hyper_connection,
+        host_tables=host_tables,
     )
     _validate_hf_profile(profile, raw_layer_types)
     try:
@@ -1980,6 +2268,35 @@ def parse_preset_hyper_connection(raw_entry: object) -> HyperConnectionSpec | No
     )
 
 
+def _parse_preset_host_tables(raw_entry: object) -> tuple[HostTableBreakSpec, ...]:
+    """Parse optional `HostTableBreakSpec` entries from `models.json`."""
+    if raw_entry is None:
+        return ()
+    if (seq := as_sequence(raw_entry)) is None:
+        _cfg_err(f"host_tables must be a sequence, got {type(raw_entry).__name__}")
+    out: list[HostTableBreakSpec] = []
+    for i, item in enumerate(seq):
+        pfx = f"host_tables[{i}]"
+        if (tbl := as_mapping(item)) is None:
+            _cfg_err(f"{pfx} must be a mapping, got {type(item).__name__}")
+        reject_unknown_keys(tbl, PRESET_HOST_TABLE_KEYS, pfx)
+        out.append(
+            dataclass_from_mapping(
+                HostTableBreakSpec,
+                tbl,
+                {
+                    "layers": lambda p, k, _d, q=pfx: int_tuple(p.get(k), f"{q}.{k}"),
+                    "shard_axis": lambda p, k, d, q=pfx: scalar_str(
+                        p.get(k, d), f"{q}.{k}"
+                    ),
+                },
+                defaults={"h2d_bytes_per_token": 0.0},
+                ctx_prefix=pfx,
+            )
+        )
+    return tuple(out)
+
+
 def _preset_to_model_profile(slug: str, entry: Mapping[str, object]) -> ModelProfile:
     """Construct and validate a ModelProfile from one `models.json` preset entry."""
     model_type = str(entry.get("model_type", ""))
@@ -1998,6 +2315,9 @@ def _preset_to_model_profile(slug: str, entry: Mapping[str, object]) -> ModelPro
                 ),
                 "hyper_connection": lambda payload, key, _default: (
                     parse_preset_hyper_connection(payload.get(key))
+                ),
+                "host_tables": lambda payload, key, _default: _parse_preset_host_tables(
+                    payload.get(key)
                 ),
             },
             defaults={"state_dtype": default_serving_state_dtype(model_type)},
@@ -2091,9 +2411,10 @@ class ParallelLayout:
     spec_tokens: int = 0
     layer_groups: tuple[int, ...] = ()
     execution: ExecutionMode = "full"
+    host_table_hbm_overrides: tuple[tuple[str, bool], ...] = ()
 
     def __post_init__(self) -> None:
-        """Validate mesh degrees, spec tokens, groups, and execution mode."""
+        """Validate mesh degrees, spec tokens, groups, execution mode, overrides."""
         for name in ("tp", "ep", "dp", "pp", "dcp", "pcp"):
             checked_int(getattr(self, name), f"ParallelLayout.{name}", lo=1)
         checked_int(self.spec_tokens, "ParallelLayout.spec_tokens", lo=0)
@@ -2103,11 +2424,19 @@ class ParallelLayout:
             valid = sorted(VALID_EXECUTION_MODES)
             msg = f"ParallelLayout.execution must be in {valid}, got {self.execution!r}"
             _cfg_err(msg)
+        validate_table_overrides_tuple(
+            self.host_table_hbm_overrides, "ParallelLayout.host_table_hbm_overrides"
+        )
 
     @property
     def effective_execution(self) -> ExecutionMode:
         """Return this layout's step execution mode."""
         return self.execution
+
+    @property
+    def effective_host_table_hbm_overrides(self) -> tuple[tuple[str, bool], ...]:
+        """Return this layout's host-table HBM residency overrides."""
+        return tuple(sorted(self.host_table_hbm_overrides))
 
     def label(self) -> str:
         """Return the layout as `TP8 x EP8 x DCP4`, omitting degree-1 axes."""
@@ -2146,6 +2475,11 @@ def parse_parallel_layout(raw: Mapping[str, object]) -> ParallelLayout:
     return dataclass_from_mapping(
         ParallelLayout,
         raw,
+        field_parsers={
+            "host_table_hbm_overrides": lambda p, k, d: d
+            if p.get(k) is None
+            else parse_host_table_hbm_overrides(p.get(k))
+        },
         defaults=ParallelLayout(tp=1, ep=1),
         ctx_prefix="parallel_layout",
     )
@@ -2171,6 +2505,32 @@ def load_deployment_presets() -> Mapping[str, DeploymentPreset]:
 
 
 DEPLOYMENT_PRESETS = load_deployment_presets()
+
+
+def get_deployment_preset(model_name: str) -> DeploymentPreset | None:
+    """Return the shipped `DeploymentPreset` matching `model_name`, ignoring case."""
+    return DEPLOYMENT_PRESETS.get(model_name.strip().lower())
+
+
+def preset_layout_for(
+    preset: DeploymentPreset,
+    *,
+    phase: Phase,
+    dp: int = 1,
+) -> ParallelLayout:
+    """Select the canonical `prefill`, `saturation`, or `decode` layout for `phase`."""
+    if phase == "prefill":
+        return preset.prefill
+    if phase in ("decode", "verify", "mixed"):
+        sat = preset.saturation
+        if sat is not None and dp > 1:
+            return sat
+        return preset.decode
+    msg = (
+        f"Unsupported phase={phase!r} for preset_layout_for; "
+        "expected one of ('decode', 'prefill', 'mixed', 'verify')"
+    )
+    raise errors.MegakernelConfigError(msg)
 
 
 def canonicalize_model_name(raw_name: str) -> str:

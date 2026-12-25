@@ -353,7 +353,7 @@ def sweep_reference_workload(
         if verify_spec_tokens <= 0 and ref_spec.spec_tokens > 0:
             verify_spec_tokens = ref_spec.spec_tokens
         if verify_spec_tokens <= 0 and sweep.parallelism.source == "deployment preset":
-            preset = models.DEPLOYMENT_PRESETS.get(sweep.model)
+            preset = models.get_deployment_preset(sweep.model)
             if preset is not None and preset.decode.spec_tokens > 0:
                 verify_spec_tokens = preset.decode.spec_tokens
         if verify_spec_tokens <= 0:

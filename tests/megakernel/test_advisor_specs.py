@@ -989,6 +989,8 @@ def test_chip_fields_without_jax_source_are_enumerated() -> None:
         "dcn_bw_gbps",
         "dcn_bw_gbps_bracket",
         "min_slice_cores",
+        "pcie_h2d_bw_bytes_per_s",
+        "pcie_h2d_bw_bracket",
         "vector_register_bytes",
         "vector_loads_per_cycle",
         "clock_hz",
@@ -1458,6 +1460,7 @@ def test_chip_spec_loader_and_overrides_fail_closed() -> None:
     single_mc = dataclasses.replace(t7, name="custom_mc", supports_megacore=True)
     dual_mc, exp_mc_cores = chips.resolve_chip_spec(single_mc, megacore=True), 2
     assert dual_mc.cores_per_device == exp_mc_cores
+    assert dual_mc.cores_per_host == constants.CHIPS_PER_HOST * dual_mc.devices_per_chip
     exp_lk = single_mc.ici_link_bw_bytes_per_s
     exp_vc = single_mc.vector_load_cap_bytes_per_s * 2
     assert dual_mc.ici_link_bw_bytes_per_s == pytest.approx(exp_lk)
