@@ -547,6 +547,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX: int = 0
+    TPU_MINIMAX_M3_PREFILL_SLOT_SELECT: str = ""
     TPU_SPEC_FULL_VERIFY_KERNEL: bool = False
     TPU_SAMPLER_TOPP_LOGIT_SEARCH: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q: bool = False
@@ -4388,6 +4389,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # itself costs 10-40 us/layer on TPU (more than it saves), so keep 0.
     "TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX": env_nonnegative_int(
         "TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX", 0
+    ),
+    # With TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: how the slot lists pick.
+    # "rows": `msa_dcp._prefill_rows_kernel` (1024-row grid steps, only the
+    # columns the rows see by DMA, the slots merged with rows dense in the
+    # vregs instead of `topk` cross-sublane picks); class scores it does not
+    # take (`msa_dcp.prefill_rows_supported`) keep the slot kernel. Same
+    # candidates bit for bit. "" (default): `_prefill_slot_kernel`.
+    "TPU_MINIMAX_M3_PREFILL_SLOT_SELECT": env_str(
+        "TPU_MINIMAX_M3_PREFILL_SLOT_SELECT", ""
     ),
     # The full verify (TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER, and the real
     # non-greedy verify) on the dense-row top-p kernel (needs

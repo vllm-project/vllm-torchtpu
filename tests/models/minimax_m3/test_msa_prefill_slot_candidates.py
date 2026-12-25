@@ -255,6 +255,11 @@ def test_candidates_dcp_routes_prefill_classes(monkeypatch):
         if depth:
             assert seen["candidates"].keywords["depth"] == depth
             assert seen["candidates"].keywords["min_ctx"] == 65536
+            assert seen["candidates"].keywords["select"] == ""
+    monkeypatch.setattr(msa_dcp.envs, "TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS", 6)
+    monkeypatch.setattr(msa_dcp.envs, "TPU_MINIMAX_M3_PREFILL_SLOT_SELECT", "rows")
+    msa_dcp.candidates_dcp(*args, rank=0, dcp=4, **kw)
+    assert seen["candidates"].keywords["select"] == "rows"
 
 
 def _gated(scores, pos, min_ctx, live_rows=None, mark=False):
@@ -355,6 +360,105 @@ def test_path_proof_log_once_per_traced_shape(monkeypatch):
             jnp.asarray(np.ascontiguousarray(scores.T)), jnp.asarray(pos), **kw
         )
     assert calls == [
-        "[prefill-slot-cand] on: depth=6 cols=160 rows=136 dcp=4",
-        "[prefill-slot-cand] on: depth=6 cols=160 rows=152 dcp=4",
+        "[prefill-slot-cand] on: depth=6 cols=160 rows=136 dcp=4 select=slots",
+        "[prefill-slot-cand] on: depth=6 cols=160 rows=152 dcp=4 select=slots",
     ]
+
+
+# ---- select="rows" (TPU_MINIMAX_M3_PREFILL_SLOT_SELECT): `_prefill_rows_kernel`
+
+
+def _rows_and_slots(scores, pos, depth, live_rows=None, **kw):
+    """(rows kernel, slot kernel) packed picks of transposed scores."""
+    s = jnp.asarray(np.ascontiguousarray(scores.T))
+    p = jnp.asarray(pos)
+    lr = None if live_rows is None else jnp.int32(live_rows)
+    common = dict(
+        block_size=BLOCK_SIZE, topk=TOPK, depth=depth, live_rows=lr,
+        interpret=True, **kw,
+    )  # fmt: skip
+    return tuple(
+        np.asarray(
+            msa_dcp.pack_candidates(
+                *msa_dcp.prefill_slot_candidates(s, p, select=select, **common)
+            )
+        )
+        for select in ("rows", "")
+    )
+
+
+def _runs_out(scores, pos, depth, *, init_blocks, local_blocks, rank, dcp):
+    """Rows whose top-k holds `depth` scores of one column slot (a slot
+    list runs out: the rows kernel rescans them)."""
+    ref = _reference(
+        scores, pos, init_blocks=init_blocks, local_blocks=local_blocks,
+        rank=rank, dcp=dcp,
+    )  # fmt: skip
+    cols = (ref[:, TOPK:] - rank) // dcp
+    real = ref[:, TOPK:] >= 0
+    slot = np.where(real, cols % 32, -1).astype(np.int64)
+    counts = np.stack([(slot == q).sum(1) for q in range(32)], 1)
+    return (counts >= depth).any(1)
+
+
+@pytest.mark.parametrize(
+    "num_rows,num_cols,depth,crowd,rank,dcp,live_rows",
+    [
+        (1024, 128, 6, False, 0, 2, None),  # one grid step, one chunk
+        (2048, 256, 2, True, 3, 4, None),  # many rescans, three passes
+        (1152, 128, 1, True, 0, 4, None),  # a partial grid step, a pass per pick
+        (3072, 512, 6, True, 2, 4, 2200),  # live rows, a 512-column chunk
+    ],
+)
+def test_prefill_rows_candidates_bitwise(
+    num_rows, num_cols, depth, crowd, rank, dcp, live_rows
+):
+    kw = dict(init_blocks=1, local_blocks=2, rank=rank, dcp=dcp)
+    scores, pos = _inputs(
+        num_rows, num_cols, dcp=dcp, seed=num_rows + depth, crowd=crowd
+    )
+    got, slots = _rows_and_slots(scores, pos, depth, live_rows=live_rows, **kw)
+    rows = num_rows if live_rows is None else live_rows
+    np.testing.assert_array_equal(
+        got[:rows].view(np.uint32), slots[:rows].view(np.uint32)
+    )
+    np.testing.assert_array_equal(got[:rows], _reference(scores, pos, **kw)[:rows])
+    if crowd:  # the inexact-prefix rescans ran
+        assert _runs_out(scores, pos, depth, **kw)[:rows].any()
+
+
+def test_prefill_rows_candidates_catch_a_tie_order_fault():
+    """Control: the inputs put exact ties in rows' picks, so picks with ties
+    to the higher column (a merge comparator fault) differ from the
+    kernel's, which equal the reference's (ties to the lower column)."""
+    kw = dict(init_blocks=1, local_blocks=2, rank=1, dcp=2)
+    scores, pos = _inputs(1024, 128, dcp=2, seed=21)
+    got, _ = _rows_and_slots(scores, pos, 6, **kw)
+    ref = _reference(scores, pos, **kw)
+    np.testing.assert_array_equal(got, ref)
+    # The same top-k scores with ties broken towards the higher column.
+    blocks = np.arange(scores.shape[1]) * 2 + 1
+    nv = (pos.astype(np.int64) // BLOCK_SIZE + 1)[:, None]
+    visible = blocks[None] < nv
+    s = np.where(visible, scores, -np.inf)
+    s = np.where(visible & (blocks >= nv - 2), msa_select._FORCED_LOCAL_SCORE, s)
+    s = np.where(visible & (blocks < 1), msa_select._FORCED_INIT_SCORE, s)
+    cols = np.broadcast_to(np.arange(s.shape[1]), s.shape)
+    order = np.lexsort((-cols, -s), axis=1)[:, :TOPK]
+    picked = np.take_along_axis(s, order, axis=1)
+    high = np.where(picked > -np.inf, order * 2 + 1, -1)
+    np.testing.assert_array_equal(picked.astype(np.float32), ref[:, :TOPK])
+    assert not np.array_equal(high, ref[:, TOPK:])
+
+
+def test_prefill_rows_unsupported_widths_keep_the_slot_kernel():
+    """Widths off the 128-column DMA grid and row counts off the 128-row
+    tiles pick by the slot kernel under select="rows"."""
+    assert msa_dcp.prefill_rows_supported(4096, 43008, TOPK, 6)
+    assert not msa_dcp.prefill_rows_supported(96, 1024, TOPK, 6)
+    assert not msa_dcp.prefill_rows_supported(128, 1000, TOPK, 6)
+    scores, pos = _inputs(300, 96, dcp=4, seed=4)
+    got, slots = _rows_and_slots(
+        scores, pos, 6, init_blocks=1, local_blocks=2, rank=0, dcp=4
+    )
+    np.testing.assert_array_equal(got.view(np.uint32), slots.view(np.uint32))

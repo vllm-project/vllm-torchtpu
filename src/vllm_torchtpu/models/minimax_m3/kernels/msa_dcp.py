@@ -1298,6 +1298,595 @@ def _prefill_slot_kernel(
         finish(b)
 
 
+# `_prefill_rows_kernel`: rows per dense block (8 row tiles of 128 lanes, one
+# vreg per column) and the columns per DMA chunk it streams.
+_DENSE_TILES = 8
+_DENSE_ROWS = _DENSE_TILES * _SLOT_ROWS
+# Chunk buffers: one being scanned while the next ones arrive.
+_RING = 3
+# Columns per DMA piece and per scan trip (the last chunk's are dynamic).
+_QUAD = 128
+
+
+def _pow2(n: int) -> int:
+    return 1 << max(0, n - 1).bit_length()
+
+
+def _ahead(a, b):
+    """Whether entry ``b = (score, column)`` comes before ``a`` in pick
+    order: score descending, ties to the lower column."""
+    return (b[0] > a[0]) | ((b[0] == a[0]) & (b[1] < a[1]))
+
+
+def _exchange(a, b):
+    """A comparator of the merge networks; ``None`` is an empty entry
+    (after every real one), placed without a compare."""
+    if b is None:
+        return a, b
+    if a is None:
+        return b, a
+    sw = _ahead(a, b)
+    first = (jnp.where(sw, b[0], a[0]), jnp.where(sw, b[1], a[1]))
+    second = (jnp.where(sw, a[0], b[0]), jnp.where(sw, a[1], b[1]))
+    return first, second
+
+
+def _first(a, b):
+    if a is None or b is None:
+        return b if a is None else a
+    sw = _ahead(a, b)
+    return jnp.where(sw, b[0], a[0]), jnp.where(sw, b[1], a[1])
+
+
+def _bitonic_sort(x):
+    """Sorts a bitonic list (a power-of-two length) into pick order."""
+    x = list(x)
+    n = len(x)
+    m = n // 2
+    while m:
+        for start in range(0, n, 2 * m):
+            for i in range(start, start + m):
+                x[i], x[i + m] = _exchange(x[i], x[i + m])
+        m //= 2
+    return x
+
+
+def _merge_lists(a, b, keep: int):
+    """The first `keep` entries (a power of two) of two pick-ordered lists
+    of one power-of-two length: all of them while they fit, else the
+    better of each pair a[i], b[n-1-i] (the first n of the union, bitonic)."""
+    n = len(a)
+    if 2 * n <= keep:
+        return _bitonic_sort(a + b[::-1])
+    return _bitonic_sort([_first(a[i], b[n - 1 - i]) for i in range(n)])
+
+
+def _prefill_rows_kernel(
+    rank_ref,
+    needed_ref,
+    nv_min_ref,
+    scores_ref,
+    pos_ref,
+    score_out_ref,
+    block_out_ref,
+    buf_ref,
+    rescan_ref,
+    sem,
+    lv_ref,
+    lc_ref,
+    tv_ref,
+    tc_ref,
+    mv_ref,
+    mc_ref,
+    pick_v_ref,
+    pick_c_ref,
+    ev_ref,
+    ec_ref,
+    stage_v_ref,
+    stage_c_ref,
+    piece_ref,
+    *,
+    num_rows,
+    chunk,
+    block_size,
+    topk,
+    init_blocks,
+    local_blocks,
+    dcp,
+    depth,
+):
+    """`_prefill_slot_kernel`'s picks, merged with rows dense in the vregs.
+
+    A grid step takes `_DENSE_TILES` row blocks of `_SLOT_ROWS` rows and
+    streams in (by DMA, `_RING - 1` chunks ahead) the chunks of `chunk`
+    columns its rows see. Each row block keeps per row and column slot
+    (column mod `_SLOTS`) the slot's `depth` best scores in pick order
+    (`slot_insert`, columns on sublanes as `_prefill_slot_kernel`; the
+    lists wait in VMEM between chunks, masks only where a quad of
+    `_QUAD` columns holds an init, local or invisible block); merge
+    networks join the slots of sublanes ``s, s + 8, ...`` into eight lists
+    per row. Those lists are transposed (a sublane-strided load) so that
+    each vreg holds one entry of all the step's rows (row block on
+    sublanes): the last merges are elementwise. The picks are exact up to
+    the first that is the last entry of a full slot (a slot may hold more
+    scores below it); row blocks with such a row rescan the scores after
+    its last exact pick (as `_prefill_slot_kernel`'s later passes) and take
+    the rest of its picks from that pass."""
+    step = pl.program_id(0)
+    rank = rank_ref[0]
+    keep = _pow2(topk)
+    width = _pow2(depth)
+    neg = jnp.float32(_NEG_INF)
+    dense = (_DENSE_TILES, _SLOT_ROWS)
+    slot_rows = (_SLOTS, _SLOT_ROWS)
+    iota = jax.lax.broadcasted_iota(jnp.int32, slot_rows, 0)
+    whole = num_rows % _DENSE_ROWS == 0
+    needed = needed_ref[step]
+    num_chunks = -(-needed // chunk)
+    quads = chunk // _QUAD
+
+    def piece(block, t, c, dst, sem_id, op):
+        """`op` on the copy of row block `t`'s chunk `c` (none past the
+        rows): the rescans'."""
+        row0 = block * _DENSE_ROWS + t * _SLOT_ROWS
+        cp = pltpu.make_async_copy(
+            scores_ref.at[
+                pl.ds(pl.multiple_of(c * chunk, chunk), chunk),
+                pl.ds(pl.multiple_of(row0, _SLOT_ROWS), _SLOT_ROWS),
+            ],
+            dst,
+            sem.at[sem_id],
+        )
+        if whole:
+            op(cp)
+        else:
+            pl.when(row0 < num_rows)(lambda: op(cp))
+
+    def chunk_copies(block, c, ring, block_needed, op):
+        """`op` on the copies of grid step `block`'s chunk `c`, in pieces of
+        `_QUAD` columns (the ones its rows see)."""
+        for k in range(quads):
+            col0 = c * chunk + k * _QUAD
+            cols = pl.ds(pl.multiple_of(col0, _QUAD), _QUAD)
+            dst = buf_ref.at[ring, pl.ds(k * _QUAD, _QUAD)]
+            if whole:
+                row0 = pl.multiple_of(block * _DENSE_ROWS, _DENSE_ROWS)
+                src = scores_ref.at[cols, pl.ds(row0, _DENSE_ROWS)]
+                copies = [
+                    (
+                        None,
+                        pltpu.make_async_copy(
+                            src, dst.at[:, pl.ds(0, _DENSE_ROWS)], sem.at[ring]
+                        ),
+                    )
+                ]
+            else:
+                copies = []
+                for t in range(_DENSE_TILES):
+                    row0 = block * _DENSE_ROWS + t * _SLOT_ROWS
+                    rows = pl.ds(pl.multiple_of(row0, _SLOT_ROWS), _SLOT_ROWS)
+                    lanes = pl.ds(t * _SLOT_ROWS, _SLOT_ROWS)
+                    copies.append(
+                        (
+                            row0,
+                            pltpu.make_async_copy(
+                                scores_ref.at[cols, rows],
+                                dst.at[:, lanes],
+                                sem.at[ring],
+                            ),
+                        )
+                    )
+            for row0, cp in copies:
+                live = col0 < block_needed
+                if row0 is not None:
+                    live = live & (row0 < num_rows)
+                pl.when(live)(lambda cp=cp: op(cp))
+
+    def list_rows(t, lvl):
+        return pl.ds(pl.multiple_of((t * depth + lvl) * _SLOTS, _SLOTS), _SLOTS)
+
+    def empty_lists():
+        return (
+            (jnp.full(slot_rows, neg),) * depth,
+            (jnp.full(slot_rows, _NO_COLUMN, jnp.int32),) * depth,
+        )
+
+    def scan(t, c, src, clean, lists, after=None):
+        """`lists` with chunk `c` (`src`, ``[chunk, 128]`` of row block `t`)
+        inserted, up to the last `_QUAD` columns the step's rows see."""
+        nv = pos_ref[pl.ds(t, 1), :] // block_size + 1
+
+        def quad(i, lists, clean):
+            for h in range(_QUAD // _SLOTS):
+                g = i * (_QUAD // _SLOTS) + h
+                col = iota + (c * chunk + g * _SLOTS)
+                x = src[pl.ds(pl.multiple_of(g * _SLOTS, _SLOTS), _SLOTS), :]
+                if not clean:
+                    x = slot_mask(
+                        x, col, nv, rank, dcp=dcp, init_blocks=init_blocks,
+                        local_blocks=local_blocks,
+                    )  # fmt: skip
+                if after is not None:
+                    ts, tc = after
+                    x = jnp.where((x < ts) | ((x == ts) & (col > tc)), x, neg)
+                lists = slot_insert(lists, x, col)
+            return lists
+
+        trips = jnp.minimum(quads, (needed - c * chunk + _QUAD - 1) // _QUAD)
+        if clean is None:
+            # Only the quads holding an init block or a row's last (local or
+            # invisible) blocks are masked.
+            lo, hi = clean_quads(c, t, trips)
+            lists = jax.lax.fori_loop(
+                0, lo, functools.partial(quad, clean=False), lists
+            )
+            lists = jax.lax.fori_loop(
+                lo, hi, functools.partial(quad, clean=True), lists
+            )
+            return jax.lax.fori_loop(
+                hi, trips, functools.partial(quad, clean=False), lists
+            )
+        return jax.lax.fori_loop(0, trips, functools.partial(quad, clean=clean), lists)
+
+    def clean_quads(c, t, trips):
+        """The range of chunk `c`'s quads (of `trips`) whose blocks every
+        row of row block `t` sees, none an init or local block."""
+        col0 = c * chunk
+        # Column j's block j * dcp + rank: init below `init_blocks`, local
+        # (or invisible) from the row block's least nv - local_blocks.
+        first = (jnp.maximum(init_blocks - rank, 0) + dcp - 1) // dcp
+        end = (
+            nv_min_ref[step * _DENSE_TILES + t] - local_blocks - rank + dcp - 1
+        ) // dcp
+        lo = jnp.clip((first - col0 + _QUAD - 1) // _QUAD, 0, trips)
+        hi = jnp.clip((end - col0) // _QUAD, lo, trips)
+        return lo, hi
+
+    def fold_slots(t, lists):
+        """Merge row block `t`'s slots ``s + 8 q`` (q < 4) into one list per
+        sublane s, stored as ``tv/tc [t, entry]``; the first in pick order
+        of its slots' last entries (empty for a slot that is not full) as
+        ``ev/ec [t]`` (`exact_prefix`)."""
+        vals, cols = lists
+        quarters = range(_SLOTS // _DENSE_TILES)
+        rows = [slice(q * _DENSE_TILES, (q + 1) * _DENSE_TILES) for q in quarters]
+        parts = [
+            [(vals[lvl][r], cols[lvl][r]) for lvl in range(depth)]
+            + [None] * (width - depth)
+            for r in rows
+        ]
+        while len(parts) > 1:
+            parts = [
+                _merge_lists(parts[i], parts[i + 1], keep)
+                for i in range(0, len(parts), 2)
+            ]
+        last = None
+        for r in rows:
+            last = _first(last, (vals[depth - 1][r], cols[depth - 1][r]))
+        for shift in (4, 2, 1):
+            last = _first(last, tuple(pltpu.roll(x, shift, 0) for x in last))
+        ev_ref[pl.ds(t, 1), :] = last[0][0:1]
+        ec_ref[pl.ds(t, 1), :] = last[1][0:1]
+        empty = (jnp.full(dense, neg), jnp.full(dense, _NO_COLUMN, jnp.int32))
+        folded = parts[0] + [None] * (keep - len(parts[0]))
+        for e, entry in enumerate(folded):
+            r = pl.ds(pl.multiple_of((t * keep + e) * _DENSE_TILES, 8), _DENSE_TILES)
+            entry = empty if entry is None else entry
+            tv_ref[r, :] = entry[0]
+            tc_ref[r, :] = entry[1]
+
+    def transposed(ref, start, stride):
+        return ref[pl.ds(start, _DENSE_TILES, stride=stride), :]
+
+    def merged():
+        """The first `topk` picks of every row, row block on sublanes."""
+        stride = keep * _DENSE_TILES
+
+        def src(q):
+            return [
+                (
+                    transposed(tv_ref, e * 8 + q, stride),
+                    transposed(tc_ref, e * 8 + q, stride),
+                )
+                for e in range(keep)
+            ]
+
+        lists = _DENSE_TILES
+        half = 0
+        while lists > 2:
+
+            def body(m, carry, src=src, half=half):
+                res = _merge_lists(src(2 * m), src(2 * m + 1), keep)
+                for e, entry in enumerate(res):
+                    r = pl.ds(pl.multiple_of((m * keep + e) * 8, 8), 8)
+                    mv_ref[half, r, :] = entry[0]
+                    mc_ref[half, r, :] = entry[1]
+                return carry
+
+            jax.lax.fori_loop(0, lists // 2, body, 0)
+            lists //= 2
+
+            def src(q, half=half):
+                return [
+                    (
+                        mv_ref[
+                            half, pl.ds(pl.multiple_of((q * keep + e) * 8, 8), 8), :
+                        ],
+                        mc_ref[
+                            half, pl.ds(pl.multiple_of((q * keep + e) * 8, 8), 8), :
+                        ],
+                    )
+                    for e in range(keep)
+                ]
+
+            half = 1 - half
+        return _merge_lists(src(0), src(1), keep)
+
+    def exact_prefix(picks):
+        """Per row, how many of `picks` are exact: up to the first that is
+        the last entry of a full slot list (`topk` when none is)."""
+        best = (ev_ref[...], ec_ref[...])
+        flagged = (best[0] > neg) & ~_ahead(best, picks[topk - 1])
+        count = sum((~_ahead(p, best)).astype(jnp.int32) for p in picks[:topk])
+        return jnp.where(flagged, count, topk)
+
+    def store_picks(picks, n):
+        for k, (v, c) in enumerate(picks[:topk]):
+            pick_v_ref[pl.ds(k * 8, 8), :] = v
+            pick_c_ref[pl.ds(k * 8, 8), :] = c
+        pick_c_ref[pl.ds(topk * 8, 8), :] = n
+
+    def load_picks():
+        picks = [
+            (pick_v_ref[pl.ds(k * 8, 8), :], pick_c_ref[pl.ds(k * 8, 8), :])
+            for k in range(topk)
+        ]
+        return picks, pick_c_ref[pl.ds(topk * 8, 8), :]
+
+    def prefetch(block, block_needed, ring0):
+        """Start grid step `block`'s first `_RING - 1` chunks."""
+        for c in range(_RING - 1):
+            chunk_copies(
+                block, c, (ring0 + c) % _RING, block_needed, lambda cp: cp.start()
+            )
+
+    def load_lists(t):
+        return (
+            tuple(lv_ref[list_rows(t, lvl), :] for lvl in range(depth)),
+            tuple(lc_ref[list_rows(t, lvl), :] for lvl in range(depth)),
+        )
+
+    # First pass: chunk by chunk (`_RING - 1` in flight; the next grid
+    # step's first ones while this one merges), row block by row block.
+    @pl.when(step == 0)
+    def _():
+        piece_ref[0] = 0
+        prefetch(0, needed, 0)
+
+    base = piece_ref[0]
+    for t in range(_DENSE_TILES):
+        vals, cols = empty_lists()
+        for lvl in range(depth):
+            lv_ref[list_rows(t, lvl), :] = vals[lvl]
+            lc_ref[list_rows(t, lvl), :] = cols[lvl]
+
+    def first(c, carry):
+        ring = (base + c) % _RING
+        chunk_copies(step, c, ring, needed, lambda cp: cp.wait())
+        chunk_copies(
+            step, c + _RING - 1, (base + c + _RING - 1) % _RING, needed,
+            lambda cp: cp.start(),
+        )  # fmt: skip
+
+        def tile(t, carry):
+            src = buf_ref.at[
+                ring, :, pl.ds(pl.multiple_of(t * _SLOT_ROWS, _SLOT_ROWS), _SLOT_ROWS)
+            ]
+            lists = scan(t, c, src, None, load_lists(t))
+            for lvl in range(depth):
+                lv_ref[list_rows(t, lvl), :] = lists[0][lvl]
+                lc_ref[list_rows(t, lvl), :] = lists[1][lvl]
+            return carry
+
+        return jax.lax.fori_loop(0, _DENSE_TILES, tile, carry)
+
+    jax.lax.fori_loop(0, num_chunks, first, 0)
+
+    @pl.when(step + 1 < pl.num_programs(0))
+    def _():
+        prefetch(step + 1, needed_ref[step + 1], (base + num_chunks) % _RING)
+
+    piece_ref[0] = base + num_chunks
+
+    def fold(t, carry):
+        fold_slots(t, load_lists(t))
+        return carry
+
+    jax.lax.fori_loop(0, _DENSE_TILES, fold, 0)
+    picks = merged()
+    store_picks(picks, exact_prefix(picks))
+
+    def unfinished():
+        """Bit t set: row block t has a row with inexact picks (one vector
+        to scalar move for all of them)."""
+        n = pick_c_ref[pl.ds(topk * 8, 8), :]
+        rows = jnp.max((n < topk).astype(jnp.int32), axis=1, keepdims=True)
+        tile_bit = jax.lax.broadcasted_iota(jnp.int32, rows.shape, 0)
+        return jnp.sum(rows << tile_bit)
+
+    def again(p, mask):
+        @pl.when(mask != 0)
+        def _():
+            done, n = load_picks()
+            ts, tc = done[0]
+            for k in range(1, topk):
+                ts = jnp.where(n > k, done[k][0], ts)
+                tc = jnp.where(n > k, done[k][1], tc)
+            # Row block t's thresholds on its lanes, broadcast over sublanes.
+            pick_v_ref[pl.ds(topk * 8, 8), :] = ts
+            pick_c_ref[pl.ds((topk + 1) * 8, 8), :] = tc
+
+            def tile(t, carry):
+                @pl.when(((mask >> t) & 1) != 0)
+                def _():
+                    after = (
+                        jnp.broadcast_to(
+                            pick_v_ref[pl.ds(topk * 8 + t, 1), :], slot_rows
+                        ),
+                        jnp.broadcast_to(
+                            pick_c_ref[pl.ds((topk + 1) * 8 + t, 1), :], slot_rows
+                        ),
+                    )
+
+                    def rescan(c, lists):
+                        piece(step, t, c, rescan_ref, _RING, lambda cp: cp.start())
+                        piece(step, t, c, rescan_ref, _RING, lambda cp: cp.wait())
+                        return scan(t, c, rescan_ref, False, lists, after)
+
+                    fold_slots(
+                        t, jax.lax.fori_loop(0, num_chunks, rescan, empty_lists())
+                    )
+
+                return carry
+
+            jax.lax.fori_loop(0, _DENSE_TILES, tile, 0)
+            more = merged()
+            n_more = exact_prefix(more)
+            out = []
+            for k in range(topk):
+                v, c = done[k]
+                for m in range(k + 1):
+                    v = jnp.where((n <= k) & (n == m), more[k - m][0], v)
+                    c = jnp.where((n <= k) & (n == m), more[k - m][1], c)
+                out.append((v, c))
+            store_picks(out, jnp.minimum(n + n_more, topk))
+
+        return unfinished()
+
+    # Later passes only for a grid step with inexact picks (one vector to
+    # scalar move per pass).
+    first_mask = unfinished()
+
+    @pl.when(first_mask != 0)
+    def _():
+        jax.lax.fori_loop(1, -(-topk // depth), again, first_mask)
+
+    picks, _ = load_picks()
+    for k, (v, c) in enumerate(picks):
+        stage_v_ref[pl.ds(k, _DENSE_TILES, stride=topk), :] = v
+        stage_c_ref[pl.ds(k, _DENSE_TILES, stride=topk), :] = jnp.where(
+            v > neg, c * dcp + rank, -1
+        )
+    for t in range(_DENSE_TILES):
+        lanes = pl.ds(t * _SLOT_ROWS, _SLOT_ROWS)
+        score_out_ref[:, lanes] = stage_v_ref[pl.ds(t * topk, topk), :]
+        block_out_ref[:, lanes] = stage_c_ref[pl.ds(t * topk, topk), :]
+
+
+def _rows_chunk(num_cols: int) -> int:
+    return next(c for c in (512, 256, 128) if num_cols % c == 0)
+
+
+def prefill_rows_supported(
+    num_cols: int, num_tokens: int, topk: int, depth: int
+) -> bool:
+    """Scores `prefill_slot_candidates` takes with ``select="rows"``."""
+    return (
+        prefill_slot_candidates_supported(num_cols, topk, depth)
+        and num_cols % _QUAD == 0
+        and num_tokens % _SLOT_ROWS == 0
+        and depth <= topk <= 16
+    )
+
+
+def _prefill_rows_candidates(
+    scores, pos, *, block_size, topk, init_blocks, local_blocks, rank, dcp, depth,
+    live_rows, interpret,
+):  # fmt: skip
+    """`prefill_slot_candidates`' picks by `_prefill_rows_kernel`."""
+    num_cols, num_tokens = scores.shape
+    if not prefill_rows_supported(num_cols, num_tokens, topk, depth):
+        raise NotImplementedError(
+            f"prefill rows candidates: {num_cols} columns, {num_tokens} rows, "
+            f"topk {topk}, depth {depth}"
+        )
+    chunk = _rows_chunk(num_cols)
+    num_blocks = -(-num_tokens // _DENSE_ROWS)
+    rows = num_blocks * _DENSE_ROWS
+    p = jnp.pad(pos, (0, rows - num_tokens))
+    nv = (p // block_size + 1).reshape(num_blocks, _DENSE_ROWS)
+    needed = jnp.clip(-(-jnp.max(nv, axis=1) // dcp), 1, num_cols).astype(jnp.int32)
+    nv_min = jnp.min(nv.reshape(-1, _SLOT_ROWS), axis=1).astype(jnp.int32)
+    grid = (
+        num_blocks
+        if live_rows is None
+        else jnp.clip(-(-live_rows // _DENSE_ROWS), 1, num_blocks),
+    )
+    keep = _pow2(topk)
+    kernel = functools.partial(
+        _prefill_rows_kernel,
+        num_rows=num_tokens,
+        chunk=chunk,
+        block_size=block_size,
+        topk=topk,
+        init_blocks=init_blocks,
+        local_blocks=local_blocks,
+        dcp=dcp,
+        depth=depth,
+    )
+    out_spec = pl.BlockSpec((topk, _DENSE_ROWS), lambda i: (0, i))
+    fold_rows = _DENSE_TILES * keep * _DENSE_TILES
+    merge_rows = (_DENSE_TILES // 2) * keep * 8
+    picked_scores, picked_blocks = tight_vmem.pallas_call(
+        kernel,
+        grid=grid,
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pl.ANY),
+            pl.BlockSpec((_DENSE_TILES, _SLOT_ROWS), lambda i: (i, 0)),
+        ],
+        out_specs=[out_spec, out_spec],
+        out_shape=[
+            jax.ShapeDtypeStruct((topk, rows), jnp.float32),
+            jax.ShapeDtypeStruct((topk, rows), jnp.int32),
+        ],
+        scratch_shapes=[
+            # A row tile wider than the step's rows: -2% at 324k-token prefixes.
+            pltpu.VMEM((_RING, chunk, _DENSE_ROWS + _SLOT_ROWS), jnp.float32),
+            pltpu.VMEM((chunk, _SLOT_ROWS), jnp.float32),
+            pltpu.SemaphoreType.DMA((_RING + 1,)),
+            pltpu.VMEM((_DENSE_TILES * depth * _SLOTS, _SLOT_ROWS), jnp.float32),
+            pltpu.VMEM((_DENSE_TILES * depth * _SLOTS, _SLOT_ROWS), jnp.int32),
+            pltpu.VMEM((fold_rows, _SLOT_ROWS), jnp.float32),
+            pltpu.VMEM((fold_rows, _SLOT_ROWS), jnp.int32),
+            pltpu.VMEM((2, merge_rows, _SLOT_ROWS), jnp.float32),
+            pltpu.VMEM((2, merge_rows, _SLOT_ROWS), jnp.int32),
+            pltpu.VMEM(((topk + 1) * 8, _SLOT_ROWS), jnp.float32),
+            pltpu.VMEM(((topk + 2) * 8, _SLOT_ROWS), jnp.int32),
+            pltpu.VMEM((_DENSE_TILES, _SLOT_ROWS), jnp.float32),
+            pltpu.VMEM((_DENSE_TILES, _SLOT_ROWS), jnp.int32),
+            pltpu.VMEM((_DENSE_TILES * topk, _SLOT_ROWS), jnp.float32),
+            pltpu.VMEM((_DENSE_TILES * topk, _SLOT_ROWS), jnp.int32),
+            pltpu.SMEM((1,), jnp.int32),
+        ],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=msa_select._VMEM_LIMIT_BYTES,
+        ),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="minimax_m3_msa_prefill_slot_candidates",
+    )(
+        rank_array(rank),
+        needed,
+        nv_min,
+        scores,
+        p.reshape(rows // _SLOT_ROWS, _SLOT_ROWS),
+    )
+    return picked_scores.T[:num_tokens], picked_blocks.T[:num_tokens]
+
+
 def prefill_slot_candidates_supported(num_cols: int, topk: int, depth: int) -> bool:
     """Transposed class scores `prefill_slot_candidates` takes."""
     return depth > 0 and num_cols % _SLOTS == 0 and 0 < topk <= _SLOT_ROWS
@@ -1313,6 +1902,7 @@ def prefill_slot_candidates_supported(num_cols: int, topk: int, depth: int) -> b
         "dcp",
         "depth",
         "pair",
+        "select",
         "interpret",
     ),
 )
@@ -1329,26 +1919,48 @@ def prefill_slot_candidates(
     depth: int,
     pair: int = 2,
     live_rows: jax.Array | None = None,
+    select: str = "",
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """`local_candidates` of transposed ``scores [P, T]`` (bit for bit) by
     `_prefill_slot_kernel` with slot lists `depth` deep
     (TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS): ``(scores [T, topk],
     blocks [T, topk])``; with `live_rows`, rows past the live row blocks
-    are unset."""
+    are unset. `select` (TPU_MINIMAX_M3_PREFILL_SLOT_SELECT): "rows" picks
+    by `_prefill_rows_kernel` where `prefill_rows_supported` (same
+    candidates bit for bit; the log line names the kernel that ran)."""
     num_cols, num_tokens = scores.shape
     if not prefill_slot_candidates_supported(num_cols, topk, depth):
         raise NotImplementedError(
             f"prefill slot candidates: {num_cols} columns, topk {topk}, depth {depth}"
         )
+    if select not in ("", "rows"):
+        raise ValueError(f"prefill slot candidates: unknown select {select!r}")
+    if select and not prefill_rows_supported(num_cols, num_tokens, topk, depth):
+        select = ""
     # Path proof in served logs: once per traced shape.
     init_logger(__name__).warning_once(
-        "[prefill-slot-cand] on: depth=%d cols=%d rows=%d dcp=%d",
+        "[prefill-slot-cand] on: depth=%d cols=%d rows=%d dcp=%d select=%s",
         depth,
         num_cols,
         num_tokens,
         dcp,
+        select or "slots",
     )
+    if select == "rows":
+        return _prefill_rows_candidates(
+            scores,
+            pos,
+            block_size=block_size,
+            topk=topk,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+            rank=rank,
+            dcp=dcp,
+            depth=depth,
+            live_rows=live_rows,
+            interpret=interpret,
+        )
     pair = max(1, min(pair, -(-num_tokens // _SLOT_ROWS)))
     block_rows = pair * _SLOT_ROWS
     pad = -num_tokens % block_rows
@@ -1526,7 +2138,9 @@ def prefill_fused_fallback(
     return out_scores.T, out_blocks[:topk].T
 
 
-def _prefill_candidates(scores, pos, *, depth, min_ctx=0, live_rows=None, **kw):
+def _prefill_candidates(
+    scores, pos, *, depth, min_ctx=0, live_rows=None, select="", **kw
+):
     """`local_candidates`, or `prefill_slot_candidates` for transposed
     class scores it takes. With ``min_ctx`` the slot kernel runs only when
     a live row's position reaches it (``lax.cond``; both pick the same
@@ -1538,7 +2152,9 @@ def _prefill_candidates(scores, pos, *, depth, min_ctx=0, live_rows=None, **kw):
         return local_candidates(scores, pos, live_rows=live_rows, **kw)
 
     def slot(s, p, lr):
-        return prefill_slot_candidates(s, p, depth=depth, live_rows=lr, **kw)
+        return prefill_slot_candidates(
+            s, p, depth=depth, live_rows=lr, select=select, **kw
+        )
 
     if min_ctx <= 0:
         return slot(scores, pos, live_rows)
@@ -2512,6 +3128,7 @@ def candidates_dcp(
                 _prefill_candidates,
                 depth=prefill_depth,
                 min_ctx=envs.TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX,
+                select=envs.TPU_MINIMAX_M3_PREFILL_SLOT_SELECT,
                 **candidates.keywords,
             )
         fused_picks = None
