@@ -225,8 +225,8 @@ def test_consumer_rejects_invalid_geometry_before_transfer(monkeypatch, field, v
     blocks = MagicMock()
     scheduler.update_state_after_alloc(request, blocks, 1024)
     blocks.get_block_ids.assert_not_called()
-    assert "destination" in request.kv_transfer_params[tc._KV_PARAMS_REJECTED]
-    assert "geometry" in request.kv_transfer_params[tc._KV_PARAMS_REJECTED]
+    assert "destination" in scheduler._kv_params_rejected["request"]
+    assert "geometry" in scheduler._kv_params_rejected["request"]
     assert scheduler.reqs_to_load["request"].release_only
     assert not scheduler._stage3_active_source_req_ids
 

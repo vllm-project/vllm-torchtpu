@@ -77,8 +77,6 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (  # isort: skip
     TPURaidenConnector,
     TPURaidenConnectorScheduler,
     TPURaidenConnectorWorker,
-    _KV_PARAMS_ADMITTED,
-    _KV_PARAMS_REJECTED,
     _STAGE3_REGISTRY_STATUS_CANCELLED,
     _STAGE3_REGISTRY_STATUS_UNKNOWN,
     _Stage3ReceiveWait,
@@ -1885,10 +1883,11 @@ class TestTPURaidenConnectorScheduler:
             ({"src_controller_address": _MISSING}, False),
         ],
     )
+    @pytest.mark.parametrize("client_marker", [{}, {"_tpu_kv_params_admitted": True}])
     def test_stage3_consumer_rejects_malformed_params_at_admission(
-        self, overrides, releases
+        self, overrides, releases, client_marker
     ):
-        req = self._stage3_request(**overrides)
+        req = self._stage3_request(**overrides, **client_marker)
         blocks = MagicMock()
         blocks.get_block_ids.return_value = ([50, 51],)
 
@@ -1897,12 +1896,13 @@ class TestTPURaidenConnectorScheduler:
         ):
             consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
             consumer.on_new_request(req)
+            assert "wire-dst" in consumer._kv_params_rejected
             assert consumer.get_num_new_matched_tokens(req, 0) == (0, False)
             consumer.update_state_after_alloc(req, blocks, 0)
             consumer.update_state_after_alloc(req, blocks, 2047)
             consumer.request_finished(req, [50, 51])
 
-        assert req.kv_transfer_params[_KV_PARAMS_REJECTED]
+        assert consumer._kv_params_rejected == {}
         if releases:
             load = consumer.reqs_to_load.pop("wire-dst")
             assert load.release_only
@@ -1928,9 +1928,17 @@ class TestTPURaidenConnectorScheduler:
         else:
             assert reason is None
 
-    def test_stage3_consumer_normalizes_numeric_strings(self):
+    @pytest.mark.parametrize(
+        "client_marker",
+        [
+            {},
+            {"_tpu_kv_params_admitted": True},
+            {"_tpu_kv_params_rejected": "client"},
+        ],
+    )
+    def test_stage3_consumer_normalizes_numeric_strings(self, client_marker):
         req = self._stage3_request(
-            uuid="997", num_tokens="2047", src_data_replica_idx="0"
+            uuid="997", num_tokens="2047", src_data_replica_idx="0", **client_marker
         )
         blocks = MagicMock()
         blocks.get_block_ids.return_value = ([50, 51],)
@@ -1956,7 +1964,7 @@ class TestTPURaidenConnectorScheduler:
         consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
         consumer.on_new_request(first)
         consumer.on_new_request(second)
-        assert second.kv_transfer_params[_KV_PARAMS_REJECTED]
+        assert "dst-b" in consumer._kv_params_rejected
         # Releasing would cancel the registration dst-a is about to pull.
         assert consumer.reqs_to_load == {}
 
@@ -1965,7 +1973,7 @@ class TestTPURaidenConnectorScheduler:
         consumer.request_finished(first, [])
         consumer.on_new_request(third)
 
-        assert third.kv_transfer_params[_KV_PARAMS_ADMITTED]
+        assert consumer._kv_params_admitted == {"dst-c": "wire-src"}
         assert consumer._stage3_active_source_req_ids == {"wire-src": "dst-c"}
 
     def test_stage3_consumer_page_mismatch_fails_only_that_load(self):
@@ -1984,11 +1992,36 @@ class TestTPURaidenConnectorScheduler:
         assert load.source_req_id == "wire-src"
         assert req.kv_transfer_params["_remote_kv_processed"]
 
-    def test_stage3_consumer_abort_with_malformed_params_does_not_raise(self):
+    def test_stage3_consumer_abort_ignores_a_client_rejected_marker(self):
+        """A client-sent rejected key does not stop an abort from releasing the
+        producer's registration, which would otherwise stay pinned until TTL."""
+        req = self._stage3_request(_tpu_kv_params_rejected="client")
+
+        with (
+            patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False),
+        ):
+            consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
+            consumer.on_new_request(req)
+            req.status = RequestStatus.FINISHED_ABORTED
+            consumer.request_finished(req, [])
+
+        load = consumer.reqs_to_load.pop("wire-dst")
+        assert load.release_only
+        assert not load.report_completion
+        assert (load.source_req_id, load.uuid) == ("wire-src", 997)
+        assert consumer.reqs_to_load == {}
+        assert consumer._kv_params_admitted == {}
+        assert consumer._stage3_active_source_req_ids == {}
+
+    @pytest.mark.parametrize(
+        "params",
+        [{"req_id": "src", "uuid": "abc"}, {"_tpu_kv_params_admitted": True}],
+    )
+    def test_stage3_consumer_abort_with_malformed_params_does_not_raise(self, params):
         req = MagicMock()
         req.request_id = "aborted"
         req.status = RequestStatus.FINISHED_ABORTED
-        req.kv_transfer_params = {"req_id": "src", "uuid": "abc"}
+        req.kv_transfer_params = dict(params)
 
         consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
         assert consumer.request_finished(req, []) == (False, None)
