@@ -42,21 +42,25 @@ def test_should_track_and_evict_replay_starts_in_update_states() -> None:
             SimpleNamespace(
                 req_id="new_replayed",
                 replay_start=16,
+                prompt_token_ids=[],
                 sampling_params=None,
             ),
             SimpleNamespace(
                 req_id="new_plain",
                 replay_start=0,
+                prompt_token_ids=[],
                 sampling_params=None,
             ),
             SimpleNamespace(
                 req_id="resumed_req",
                 replay_start=24,
+                prompt_token_ids=[],
                 sampling_params=None,
             ),
             SimpleNamespace(
                 req_id="resumed_zero",
                 replay_start=0,
+                prompt_token_ids=[],
                 sampling_params=None,
             ),
         ],

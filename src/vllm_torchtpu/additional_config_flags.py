@@ -79,6 +79,12 @@ STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
 
+# Ship only the trailing W prompt tokens (from num_computed_tokens - W) in
+# NewRequestData on kv_consumer decode engines (0=off, >=16 to engage).
+# Host-only, so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+PD_PROMPT_TAIL_KEY = "pd_prompt_tail"
+MIN_PD_PROMPT_TAIL_WINDOW = 16
+
 
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
     if vllm_config is None:
@@ -177,5 +183,31 @@ def moe_routing_counts_dir(vllm_config: "VllmConfig | None") -> str:
         raise ValueError(
             f"additional_config[{MOE_ROUTING_COUNTS_DIR_KEY!r}] must be a local "
             f"directory path, not a URI, got {value!r}"
+        )
+    return value
+
+
+def pd_prompt_tail_window(vllm_config: "VllmConfig | None") -> int:
+    """Returns `additional_config[PD_PROMPT_TAIL_KEY]` (0 when unset).
+
+    Must be an integer equal to 0 or >= ``MIN_PD_PROMPT_TAIL_WINDOW`` (16).
+    """
+    if vllm_config is None:
+        return 0
+    extra = vllm_config.additional_config
+    # Treat None or non-dict test stubs (e.g. MagicMock) as unset.
+    if not isinstance(extra, dict):
+        return 0
+    value = cast("dict[str, Any]", extra).get(PD_PROMPT_TAIL_KEY, 0)
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"additional_config[{PD_PROMPT_TAIL_KEY!r}] must be an int, got {value!r}"
+        )
+    if value != 0 and value < MIN_PD_PROMPT_TAIL_WINDOW:
+        raise ValueError(
+            f"additional_config[{PD_PROMPT_TAIL_KEY!r}] must be 0 or "
+            f">= {MIN_PD_PROMPT_TAIL_WINDOW}, got {value}."
         )
     return value

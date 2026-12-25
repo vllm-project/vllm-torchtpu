@@ -1192,6 +1192,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         mesh=None,
         _kv_cache_bundle=None,
         _stage_timing=MagicMock(),
+        _pd_prompt_tail_accepted=0,
         is_pooling_model=False,
         pcp_manager=(
             SimpleNamespace(

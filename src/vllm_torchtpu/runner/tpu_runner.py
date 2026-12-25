@@ -236,6 +236,7 @@ from vllm_torchtpu.runner.pcp import PcpManager, validate_pcp_manager_layers
 from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
     pcp_streaming_hbm_reserve_bytes,
 )
+from vllm_torchtpu.runner.prompt_tail import prepare_prompt_tails
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
@@ -891,6 +892,7 @@ class TPUModelRunner(GPUModelRunner):
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
     _token_lookback: token_lookback.TokenLookbackBuffer | None = None
+    _pd_prompt_tail_accepted: int = 0
     _adaptive_verification: AdaptiveVerificationManager | None = None
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _trace_replay: trace_replay.TraceReplayTracker | None = None
@@ -1622,6 +1624,8 @@ class TPUModelRunner(GPUModelRunner):
                 wait_for_save_with_nan_check(connector, nan_check)
 
     def get_finished_kv_transfers(self, scheduler_output):
+        prompt_tail_accepted = self._pd_prompt_tail_accepted
+        self._pd_prompt_tail_accepted = 0
         if not has_kv_transfer_group():
             self._stage_timing.take_samples()
             return None, None, set(), None, set(), None, None
@@ -1651,13 +1655,16 @@ class TPUModelRunner(GPUModelRunner):
         worker_meta = kv_connector.build_connector_worker_meta()
         kv_connector_stats = kv_connector.get_kv_connector_stats()
         cpu_samples, device_samples = self._stage_timing.take_samples()
-        if cpu_samples or device_samples:
+        if cpu_samples or device_samples or prompt_tail_accepted:
             # Preserve connector-owned stats; discard timings without a TPU sink.
             stats_to_visit = [kv_connector_stats]
             while stats_to_visit:
                 stats = stats_to_visit.pop()
                 if isinstance(stats, TpuKVConnectorStats):
-                    stats.record_runner_timings(cpu_samples, device_samples)
+                    if cpu_samples or device_samples:
+                        stats.record_runner_timings(cpu_samples, device_samples)
+                    if prompt_tail_accepted:
+                        stats.record_prompt_tail_requests(prompt_tail_accepted)
                     break
                 if isinstance(stats, MultiKVConnectorStats):
                     stats_to_visit.extend(stats.data.values())
@@ -3303,6 +3310,7 @@ class TPUModelRunner(GPUModelRunner):
         for req_state in self.requests.values():
             req_state.prev_num_draft_len = 0
         self._install_spec_token_room_guard()
+        prepare_prompt_tails(self, scheduler_output)
         copies = scheduler_output.kv_cache_block_copies
         use_page_local_copy = bool(copies and self.is_unified_pool_used())
         # Per-layer (non-pooled) attention caches, e.g. DCP fine-grained
@@ -7035,6 +7043,20 @@ class TPUModelRunner(GPUModelRunner):
             async_scheduling=bool(self.scheduler_config.async_scheduling),
             speculative_config=self.speculative_config,
         )
+        if self._token_lookback is not None:
+            from vllm_torchtpu.additional_config_flags import pd_prompt_tail_window
+
+            tail_window = pd_prompt_tail_window(self.vllm_config)
+            lookback_span = (
+                self._token_lookback.depth + self._token_lookback.extra_spec_cols
+            )
+            if 0 < tail_window < lookback_span:
+                raise ValueError(
+                    f"additional_config.pd_prompt_tail ({tail_window}) must be at "
+                    f"least the token lookback span ({lookback_span} = depth "
+                    f"{self._token_lookback.depth} + extra_spec_cols "
+                    f"{self._token_lookback.extra_spec_cols})."
+                )
 
     def load_model(self) -> None:
         # The registered hooks (no-ops without a registration) and, when they

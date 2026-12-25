@@ -1283,6 +1283,7 @@ class TpuPlatform(Platform):
         additional_config_flags.defer_kv_connector_init_enabled(vllm_config)
         # And a routing counts directory that is not a local path.
         additional_config_flags.moe_routing_counts_dir(vllm_config)
+        additional_config_flags.pd_prompt_tail_window(vllm_config)
         # Validate RL Raiden additional_config keys before any worker starts
         # (deferred import keeps weight_sync out of early platform load).
         from vllm_torchtpu.weight_sync.raiden_worker_sync import (

@@ -32,6 +32,7 @@ from vllm_torchtpu.additional_config_flags import (
     MOE_ROUTING_COUNTS_DIR_KEY,
     NEWREQ_BLKARR_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
+    PD_PROMPT_TAIL_KEY,
     STAGE3_PARK_SEND_REGISTRATION_KEY,
 )
 from vllm_torchtpu.compilation import compile_options
@@ -236,6 +237,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         EMIT_PLACEMENT_KEY,
         NEWREQ_BLKARR_KEY,
         PAW_CONNECTOR_WARMTH_KEY,
+        PD_PROMPT_TAIL_KEY,
         STAGE3_PARK_SEND_REGISTRATION_KEY,
         cpu_pinning.KEY,
         tpu_info.TPU_NUM_CHIPS_KEY,
@@ -251,6 +253,9 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
     )
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({NEWREQ_BLKARR_KEY: True})
+    )
+    assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
+        _StubVllmConfig({PD_PROMPT_TAIL_KEY: 64})
     )
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig(

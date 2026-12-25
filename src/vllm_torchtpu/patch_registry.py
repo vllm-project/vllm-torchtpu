@@ -128,6 +128,10 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_hybrid_kv_load_failure_recovery", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_abort_on_preemption", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_raiden_pd_completion", _ENGINE),
+    # TODO(https://github.com/vllm-project/vllm/pull/77256): Remove this patch
+    # once the pinned vLLM supports prompt-tail trimming in
+    # NewRequestData.from_request and RequestState.add_request.
+    Patch("vllm_torchtpu.core.pd_prompt_tail:patch_scheduler_init", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_same_step_prefix_hits", _ENGINE),
     # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
     # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.

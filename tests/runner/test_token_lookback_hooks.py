@@ -162,6 +162,7 @@ def test_should_configure_lookback_staging_via_init_token_lookback(
     # Large max_model_len confirms staging width depends only on depth + K.
     runner.max_model_len = 65536
     runner.device = torch.device("cpu")
+    runner.vllm_config = None
     runner.scheduler_config = SimpleNamespace(async_scheduling=async_scheduling)
     runner.speculative_config = (
         SimpleNamespace(num_speculative_tokens=spec_k, method="mtp")
