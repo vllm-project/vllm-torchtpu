@@ -302,6 +302,24 @@ def test_order_ends_with_own_head():
     assert order[0][0] == 3 and order[2][0] == 2
 
 
+def test_order_heads_select_same_values(monkeypatch):
+    """The one-hot select puts the selections in each rank's call order as
+    `jnp.take` does (ids incl. -1 padding, a fault: the identity order)."""
+    from vllm_torchtpu import envs
+
+    table = msa_dcp_send_merge.order_table(None, G * HG, G, N)
+    sel = np.random.default_rng(0).integers(-1, 5000, (16, G, TOPK)).astype(np.int32)
+    for spec in ("", "16-16"):
+        monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT", spec,
+                            raising=False)
+        for rank in range(N):
+            order = jnp.asarray(table[rank])
+            got = jax.jit(msa_dcp_send_merge.order_heads)(jnp.asarray(sel), order)
+            np.testing.assert_array_equal(np.asarray(got), sel[:, table[rank]])
+            assert got.dtype == jnp.int32
+    assert not (sel[:, table[0]] == sel).all()
+
+
 def test_applies(served):
     from vllm_torchtpu import envs
 

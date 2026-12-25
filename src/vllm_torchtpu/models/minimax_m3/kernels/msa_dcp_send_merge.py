@@ -60,6 +60,7 @@ SEND_FIRST_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST"
 EARLY_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY"
 STAGE_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE"
 CHUNKS_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS"
+ORDER_SELECT_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT"
 DCP = 8
 _LANES = 128
 
@@ -227,6 +228,27 @@ def head_order(
     """`order_table`'s row of `rank` (int32 ``[G]``)."""
     order = jnp.asarray(order_table(table, num_q_heads, num_kv_heads, dcp))
     return order[jnp.asarray(rank, jnp.int32)]
+
+
+def order_heads(selected: jax.Array, order: jax.Array) -> jax.Array:
+    """``selected [T, G, K]`` in a call's head order (`head_order`):
+    ``selected[:, order]``. At token counts in
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT (intervals, read at trace
+    time) by a one-hot select over the G heads, a loop fusion, instead of
+    the gather `jnp.take` lowers to (same values: one term of each sum is
+    nonzero)."""
+    from vllm_torchtpu import envs
+
+    spans = _intervals(
+        ORDER_SELECT_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT
+    )
+    if not any(lo <= selected.shape[0] <= hi for lo, hi in spans):
+        return jnp.take(selected, order, axis=1)
+    heads = selected.shape[1]
+    pick = order[:, None] == jnp.arange(heads, dtype=order.dtype)[None, :]
+    return jnp.sum(
+        jnp.where(pick[None, :, :, None], selected[:, None], 0), axis=2
+    ).astype(selected.dtype)
 
 
 def tight_vmem_applies(num_tokens: int) -> bool:

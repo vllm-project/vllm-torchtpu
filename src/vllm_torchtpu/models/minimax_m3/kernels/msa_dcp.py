@@ -59,6 +59,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
     msa_attention,
     msa_attention_lse,
+    msa_dcp_send_merge,
     msa_fp4,
     msa_indexer,
     msa_prefill_pairs,
@@ -4388,7 +4389,7 @@ def _attend_selected(
     if dcp_send is not None:
         spec, order = dcp_send
         send = (spec, order, rank)
-        selected = jnp.take(selected, order, axis=1)
+        selected = msa_dcp_send_merge.order_heads(selected, order)
     own_block = pos // block_size
     local_key = jnp.where(
         valid & (own_block % dcp == rank),
