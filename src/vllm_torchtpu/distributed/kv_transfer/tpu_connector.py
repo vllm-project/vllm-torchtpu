@@ -5818,7 +5818,9 @@ class TPURaidenConnectorWorker:
             # a full post-RPC manager timeout.
             self._track_stage3_receive(destination_req_id, uncertain=True)
             if self._stage3_fail_uncertain_loads_early:
-                self._failed_block_ids.update(pending.local_blocks)
+                self._record_stage3_load_failure(
+                    destination_req_id, pending.local_blocks
+                )
             logger.error(
                 "Stage-3 controller transfer outcome uncertain; "
                 "waiting for native terminal state req_id=%s "
