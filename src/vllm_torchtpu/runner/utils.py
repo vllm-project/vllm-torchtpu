@@ -512,24 +512,10 @@ _entry_pin_installed = False
 
 
 def _to_row_major(tensor: torch.Tensor) -> torch.Tensor:
-    """Return `tensor` re-materialized on its device with a `{1,0}` layout.
+    """Return `tensor` re-materialized on its device with a `{1,0}` layout."""
+    from vllm_torchtpu.compilation.layout import to_row_major
 
-    `LayoutContext` hooks host->device transfers only -- a device-side
-    allocation inside the context still gets the default layout -- so the
-    tensor makes one round trip through the host. Shape and values are
-    unchanged; only the physical layout differs.
-    """
-    from torch_tpu._internal.compile import tpu_torch_compile as ttc
-    from torch_tpu._internal.device_utils.annotations import LayoutContext, TpuLayout
-
-    # Keep the dtype's own tiling; only the dimension order changes.
-    _, tiles, elem_bits = ttc.get_default_layout(tensor.dtype, tensor.shape)
-    row_major = TpuLayout(
-        minor_to_major=[1, 0], tiles=tiles, element_size_in_bits=elem_bits
-    )
-    host = tensor.cpu()
-    with LayoutContext(row_major):
-        device_tensor = host.to(tensor.device)
+    device_tensor = to_row_major(tensor)
     _PINNED_ENTRY_LAYOUTS[(tensor.dtype, tuple(tensor.shape))] = [1, 0]
     return device_tensor
 
