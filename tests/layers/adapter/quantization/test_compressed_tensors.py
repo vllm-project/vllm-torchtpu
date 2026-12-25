@@ -23,12 +23,18 @@ from compressed_tensors.quantization import (
     QuantizationType,
 )
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention.attention import set_default_quant_scales
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsKVCacheMethod,
     CompressedTensorsLinearMethod,
     CompressedTensorsScheme,
+)
+from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
+    should_ignore_layer,
 )
 
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
@@ -486,19 +492,72 @@ class TestCompressedTensorsQuantMethod:
         assert method is mock_moe_method
         assert layer.moe_config is mock_moe_config
 
-    def test_get_quant_method_attention_returns_none(self):
+    @pytest.mark.parametrize("ignore", [[], ["re:.*self_attn.*"]])
+    @pytest.mark.parametrize(
+        "kv_cache_scheme",
+        [
+            None,
+            {
+                "num_bits": 8,
+                "type": "float",
+                "strategy": "tensor",
+                "symmetric": True,
+                "dynamic": False,
+            },
+        ],
+    )
+    def test_get_quant_method_attention(self, ignore, kv_cache_scheme):
         cfg = VllmCompressedTensorsConfig(
-            target_scheme_map={}, ignore=[], quant_format="dense"
+            target_scheme_map={},
+            ignore=ignore,
+            quant_format="dense",
+            kv_cache_scheme=kv_cache_scheme,
+        )
+        prefix = "model.layers.0.self_attn.attn"
+        assert should_ignore_layer(prefix, ignore=ignore) is bool(ignore)
+        attn = Attention.__new__(Attention)
+        torch.nn.Module.__init__(attn)
+        attn.kv_cache_dtype = "fp8_e4m3"
+        set_default_quant_scales(attn, register_buffer=True)
+
+        method = cfg.get_quant_method(attn, prefix)
+        assert isinstance(method, CompressedTensorsKVCacheMethod)
+        method.create_weights(attn)
+        params = dict(attn.named_parameters())
+        assert all(
+            params[n].dummy_weight_value == 1.0
+            for n in ("q_scale", "k_scale", "v_scale")
+        )
+        with torch.no_grad():
+            params["k_scale"].copy_(torch.tensor([2.0]))
+            params["v_scale"].copy_(torch.tensor([0.5]))
+        method.process_weights_after_loading(attn)
+        assert attn._k_scale_float == 2.0
+        assert attn._v_scale_float == 0.5
+
+    def test_get_quant_method_attention_rejects_attn_head(self):
+        cfg = VllmCompressedTensorsConfig(
+            target_scheme_map={},
+            ignore=[],
+            quant_format="dense",
+            kv_cache_scheme={
+                "num_bits": 8,
+                "type": "float",
+                "strategy": "attn_head",
+                "symmetric": True,
+                "dynamic": False,
+            },
         )
         attn = Attention.__new__(Attention)
         torch.nn.Module.__init__(attn)
-        method = cfg.get_quant_method(attn, "model.layers.0.self_attn")
-        assert method is None
+        with pytest.raises(NotImplementedError, match="attn_head"):
+            cfg.get_quant_method(attn, "model.layers.0.self_attn.attn")
 
     def test_get_quant_method_other_layer_returns_none(self):
         cfg = VllmCompressedTensorsConfig(
             target_scheme_map={}, ignore=[], quant_format="dense"
         )
-        other = torch.nn.Identity()
-        method = cfg.get_quant_method(other, "model.layers.0.act")
-        assert method is None
+        mla = MLAAttention.__new__(MLAAttention)
+        torch.nn.Module.__init__(mla)
+        for layer in (torch.nn.Identity(), mla):
+            assert cfg.get_quant_method(layer, "model.layers.0.act") is None

@@ -28,12 +28,19 @@ Run on TPU (when available):
 import jax.numpy as jnp
 import pytest
 import torch
+from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention.attention import set_default_quant_scales
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
+from vllm.model_executor.layers.quantization.fp8 import Fp8KVCacheMethod
+from vllm.model_executor.layers.quantization.kv_cache import KVCacheScaleParameter
+from vllm.model_executor.model_loader.weight_utils import maybe_remap_kv_scale_name
 
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.adapter.quantization.fp8 import (
     VllmFp8Config,
     VllmFp8LinearMethodTPU,
 )
+from vllm_torchtpu.layers.core.quantization import quantize_kv
 
 
 def test_fp8_config_accepts_default_store_dtype():
@@ -49,6 +56,99 @@ def test_fp8_config_rejects_store_dtype():
                 "store_dtype": "mxfp4",
             }
         )
+
+
+@pytest.mark.parametrize(
+    ("kv_cache_dtype", "k_val", "v_val", "expected_k", "expected_v"),
+    [
+        ("fp8_e4m3", 2.0, 0.5, 2.0, 0.5),
+        ("fp8_e4m3", 0.25, None, 0.25, 0.25),
+        ("fp8_e4m3", None, None, 1.0, 1.0),
+        ("auto", 2.0, 0.5, 1.0, 1.0),
+    ],
+)
+def test_fp8_attention_kv_cache_scales(
+    kv_cache_dtype: str,
+    k_val: float | None,
+    v_val: float | None,
+    expected_k: float,
+    expected_v: float,
+) -> None:
+    config = VllmFp8Config(is_checkpoint_fp8_serialized=True)
+    attn = Attention.__new__(Attention)
+    torch.nn.Module.__init__(attn)
+    attn.kv_cache_dtype = kv_cache_dtype
+    set_default_quant_scales(attn, register_buffer=True)
+
+    method = config.get_quant_method(attn, "model.layers.0.self_attn.attn")
+    assert isinstance(method, Fp8KVCacheMethod)
+    method.create_weights(attn)
+    params = dict(attn.named_parameters())
+    if k_val is not None and v_val is None:
+        # Exercise legacy single `.kv_scale` -> `.attn.k_scale` name remapping.
+        prefix = "model.layers.0.self_attn"
+        full_params = {f"{prefix}.attn.{k}": v for k, v in params.items()}
+        remapped = maybe_remap_kv_scale_name(f"{prefix}.kv_scale", full_params)
+        assert remapped == f"{prefix}.attn.k_scale"
+        param = full_params[remapped]
+        assert isinstance(param, KVCacheScaleParameter)
+        param.weight_loader(param, torch.tensor(k_val))
+    else:
+        for name, val in (("k_scale", k_val), ("v_scale", v_val)):
+            if val is not None:
+                param = params[name]
+                assert isinstance(param, KVCacheScaleParameter)
+                param.weight_loader(param, torch.tensor(val))
+    method.process_weights_after_loading(attn)
+    assert attn._k_scale_float == pytest.approx(expected_k)
+    assert attn._v_scale_float == pytest.approx(expected_v)
+
+    if kv_cache_dtype == "fp8_e4m3" and expected_k == 2.0:
+        # 576 / 2 = 288 is exact in e4m3fn; without k_scale it clips at 448.
+        k_q, v_q = quantize_kv(
+            torch.float8_e4m3fn,
+            torch.tensor([576.0]),
+            torch.tensor([1.0]),
+            attn._k_scale_float,
+            attn._v_scale_float,
+        )
+        assert v_q is not None
+        assert k_q.float().item() * attn._k_scale_float == pytest.approx(576.0)
+        assert v_q.float().item() * attn._v_scale_float == pytest.approx(1.0)
+
+
+def test_fp8_attention_dummy_load() -> None:
+    from vllm.config.load import LoadConfig
+    from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
+
+    prev_dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        config = VllmFp8Config(is_checkpoint_fp8_serialized=True)
+        attn = Attention.__new__(Attention)
+        torch.nn.Module.__init__(attn)
+        attn.kv_cache_dtype = "fp8_e4m3"
+        set_default_quant_scales(attn, register_buffer=True)
+        method = config.get_quant_method(attn, "model.layers.0.self_attn.attn")
+        assert isinstance(method, Fp8KVCacheMethod)
+        method.create_weights(attn)
+        DummyModelLoader(LoadConfig(load_format="dummy")).load_weights(attn, None)
+        params = dict(attn.named_parameters())
+        for name in ("q_scale", "k_scale", "v_scale", "prob_scale"):
+            assert params[name].item() == -1.0
+        method.process_weights_after_loading(attn)
+        assert attn._k_scale_float == 1.0
+        assert attn._v_scale_float == 1.0
+        assert attn._q_scale_float == 1.0
+    finally:
+        torch.set_default_dtype(prev_dtype)
+
+
+def test_fp8_mla_attention_returns_none() -> None:
+    config = VllmFp8Config(is_checkpoint_fp8_serialized=True)
+    mla = MLAAttention.__new__(MLAAttention)
+    torch.nn.Module.__init__(mla)
+    assert config.get_quant_method(mla, "model.layers.0.self_attn.mla_attn") is None
 
 
 @pytest.mark.parametrize(

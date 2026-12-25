@@ -19,16 +19,17 @@ These classes provide the foundation for all TPU-specific quantization configs.
 
 from typing import TYPE_CHECKING, Any
 
+import torch
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.utils import set_weight_attrs
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
-    import torch
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
         CompressedTensorsScheme,
     )
@@ -80,6 +81,27 @@ def should_quantize_on_load(prefix: str) -> bool:
     QUANTIZE_ON_LOAD_PREFIXES."""
     padded = f".{prefix}."
     return any(f".{p.strip('.')}." in padded for p in envs.QUANTIZE_ON_LOAD_PREFIXES)
+
+
+def set_kv_cache_dummy_scales(layer: torch.nn.Module, value: float = 1.0) -> None:
+    """Pin dummy-loader KV-cache scale parameters on ``layer`` to ``value``.
+
+    Without ``dummy_weight_value``, vLLM's ``DummyModelLoader`` calls
+    ``uniform_(-1e-3, 1e-3)`` on TPU because ``TpuPlatform`` is OOT
+    (``is_tpu()`` is False); on ``torch_tpu`` that writes ``0.0`` for
+    ``bfloat16`` (tripping ``BaseKVCacheMethod``'s ``assert layer.k_scale > 0.0``)
+    and negative values for ``float32`` (propagated by
+    ``CompressedTensorsKVCacheMethod``).
+
+    TODO: Remove this helper and its thin KV-cache method subclasses once the
+    ``vllm`` pin includes https://github.com/vllm-project/vllm/pull/65562.
+    """
+    for name in ("q_scale", "k_scale", "v_scale", "prob_scale"):
+        param = getattr(layer, name, None)
+        if isinstance(param, torch.nn.Parameter) and not hasattr(
+            param, "dummy_weight_value"
+        ):
+            set_weight_attrs(param, {"dummy_weight_value": value})
 
 
 class VllmQuantLinearConfig:

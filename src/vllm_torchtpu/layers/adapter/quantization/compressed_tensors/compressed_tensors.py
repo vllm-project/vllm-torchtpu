@@ -31,6 +31,7 @@ from vllm.model_executor.layers.quantization import (
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     CompressedTensorsConfig,
+    CompressedTensorsKVCacheMethod,
     CompressedTensorsLinearMethod,
     CompressedTensorsScheme,
 )
@@ -42,7 +43,10 @@ from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe import (  # noqa: E501
     VllmCompressedTensorsMoEMethod,
 )
-from vllm_torchtpu.layers.adapter.quantization.configs import VllmQuantConfig
+from vllm_torchtpu.layers.adapter.quantization.configs import (
+    VllmQuantConfig,
+    set_kv_cache_dummy_scales,
+)
 from vllm_torchtpu.layers.adapter.quantization.fp8 import (
     VllmFp8Config,
     VllmFp8LinearMethodTPU,
@@ -204,6 +208,12 @@ class VllmCompressedTensorsConfig(CompressedTensorsConfig, VllmQuantConfig):
         layer: torch.nn.Module,
         prefix: str,
     ) -> QuantizeMethodBase | None:
+        # Check Attention before should_ignore_layer to match upstream
+        # CompressedTensorsConfig: kv_cache_scheme is top-level, while ignore
+        # targets weight/activation layers.
+        if isinstance(layer, Attention):
+            return VllmCompressedTensorsKVCacheMethod(self)
+
         if should_ignore_layer(
             prefix, ignore=self.ignore, fused_mapping=self.packed_modules_mapping
         ):
@@ -245,10 +255,26 @@ class VllmCompressedTensorsConfig(CompressedTensorsConfig, VllmQuantConfig):
                     self, layer, layer_name=prefix
                 )
 
-            case Attention():
-                # TODO: KV-cache quantization for compressed-tensors checkpoints
-                # is not implemented on TPU yet.
-                return None
-
             case _:
                 return VllmUnquantizedConfig.get_quant_method(self, layer, prefix)
+
+
+class VllmCompressedTensorsKVCacheMethod(CompressedTensorsKVCacheMethod):
+    """Compressed-tensors KV-cache method with unit dummy-load scales for TPU."""
+
+    def __init__(self, quant_config: CompressedTensorsConfig) -> None:
+        scheme = quant_config.kv_cache_scheme
+        if scheme is not None and (
+            scheme.get("strategy") == QuantizationStrategy.ATTN_HEAD
+        ):
+            # TODO: support per-head KV-cache scales.
+            raise NotImplementedError(
+                "Per-head compressed-tensors KV-cache quantization "
+                "(strategy='attn_head') is not supported on TPU; TPU attention "
+                "kernels only accept per-tensor scalar KV-cache scales."
+            )
+        super().__init__(quant_config)
+
+    def create_weights(self, layer: torch.nn.Module) -> None:
+        super().create_weights(layer)
+        set_kv_cache_dummy_scales(layer)
