@@ -149,8 +149,8 @@ def make_spin_until_readable(
     return spin_until_readable
 
 
-def ensure_spin_wait_installed() -> bool:
-    """Wrap ``SpinCondition`` and ``MessageQueue.spin_until_readable`` once.
+def ensure_spin_condition_installed() -> bool:
+    """Wrap ``SpinCondition.wait`` and ``record_read`` once to dispatch hooks.
 
     Returns False if refused (e.g. ``SPINLOOP_EXT_ENABLED`` is on).
     """
@@ -183,6 +183,18 @@ def ensure_spin_wait_installed() -> bool:
             fn.__dict__["__wrapped__"] = orig
         cond_cls.wait = wait  # type: ignore[method-assign]
         cond_cls.record_read = record_read  # type: ignore[method-assign]
+    return True
+
+
+def ensure_spin_wait_installed() -> bool:
+    """Wrap ``SpinCondition`` and ``MessageQueue.spin_until_readable`` once.
+
+    Returns False if refused (e.g. ``SPINLOOP_EXT_ENABLED`` is on).
+    """
+    if not ensure_spin_condition_installed():
+        return False
+
+    from vllm.distributed.device_communicators import shm_broadcast
 
     queue_cls = shm_broadcast.MessageQueue
     orig_spin = queue_cls.spin_until_readable
