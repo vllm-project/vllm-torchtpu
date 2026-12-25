@@ -19,6 +19,7 @@ test runner.
 """
 
 import collections
+import dataclasses
 from types import SimpleNamespace
 
 import jax
@@ -29,6 +30,7 @@ import torch
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.activation import SwigluStepAndMul
 
+from vllm_torchtpu.kernels.megablox import gmm_v2 as megablox_gmm_v2
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     Dimensions,
     InputConfigs,
@@ -39,6 +41,9 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     interleave_lane,
     silu_and_mul_bf16,
     situ_and_mul,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.nonep_moe import (
+    gmm_v2 as nonep_gmm_v2,
 )
 
 _GroupConfig = collections.namedtuple(
@@ -929,3 +934,47 @@ def test_calculate_tiling_keeps_one_bucket_when_k_is_split(monkeypatch):
     scale tiles split (2880 rows) keeps one bucket."""
     tiles = _compact_tiling(monkeypatch, 5760, 2880, 256)
     assert tiles.tile_k < 2880 and tiles.tile_m == tiles.bucket_base, tiles
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    "module", [megablox_gmm_v2, nonep_gmm_v2], ids=["megablox", "qwen4_exp_nonep"]
+)
+def test_calculate_tiling_rejects_an_n_narrower_than_a_lane_tile(monkeypatch, module):
+    """N=64 pads to one 128-column lane tile, which cannot shrink: a whole K
+    that does not fit the VMEM budget there raises instead of looping. N=129
+    still tiles: its one shrink step (to 128, below its limit of 129) is
+    rolled back to 256, and K splits."""
+    _validation_tpu_info(monkeypatch)
+    dims = module.Dimensions(
+        size_m=128,
+        size_k=49152,
+        size_n=64,
+        size_group=8,
+        size_lhs_group=8,
+        size_lhs_sublane=16,
+    )
+    bf16 = module.InputConfigs(
+        quant_dtype=None, quant_block_size=49152, dtype=jnp.bfloat16
+    )
+    budget = int(64 * 1024 * 1024 * 0.9)
+    with pytest.raises(
+        ValueError, match="need 63045632 B of VMEM, above the 60397977 B"
+    ):
+        module.calculate_tiling(dims, bf16, bf16, budget)
+    fp8 = module.InputConfigs(
+        quant_dtype=jnp.float8_e4m3fn,
+        quant_block_size=256,
+        dtype=jnp.float8_e4m3fn,
+        has_scale=True,
+    )
+    lhs_fp8 = module.InputConfigs(
+        quant_dtype=jnp.float8_e4m3fn, quant_block_size=512, dtype=jnp.bfloat16
+    )
+    with pytest.raises(ValueError, match="need 67469312 B of VMEM"):
+        module.calculate_tiling(
+            dataclasses.replace(dims, size_k=65536), lhs_fp8, fp8, budget
+        )
+    wider = dataclasses.replace(dims, size_n=129)
+    tiles = module.calculate_tiling(wider, bf16, bf16, budget)
+    assert (tiles.tile_n, tiles.tile_k) == (256, 24576), tiles
