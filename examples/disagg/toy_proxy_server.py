@@ -460,6 +460,9 @@ async def send_request_to_prefill(
         req_data["max_completion_tokens"] = 1
     if "stream_options" in req_data:
         del req_data["stream_options"]
+    # Prefill generates one token, so a client minimum above 1 would fail
+    # vLLM's min_tokens <= max_tokens check. Decode still gets the original.
+    req_data.pop("min_tokens", None)
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
