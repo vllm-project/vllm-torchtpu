@@ -28,6 +28,12 @@ ranks before the bucket is picked:
    levels of 8 bits resolve the k-th score exactly.
 3. Each rank then emits only its own winners. Ties at the k-th score go to the
    lower ranks first, from the ranks' own counts in the final bucket.
+4. With `compact`, a streamed part is read whole only until its survivors
+   (its keys in the current window or above it: this rank's counts say how
+   many before the pass) fit a cap (`_compact_cap`). That level's pass copies them,
+   with their columns and in column order, to a survivor buffer in HBM and
+   takes the level's histogram from them; the later levels and the emit read
+   only them. The same histograms and the same output.
 
 Each row has an owner rank, which alone receives the row's histograms, sums
 and picks, and sends each rank back the row's state: two short rounds per
@@ -76,11 +82,31 @@ NUM_CORES = 2
 NUM_SUBCORES = 16
 ROWS_PER_PASS = NUM_CORES * NUM_SUBCORES
 NUM_LEVELS = 1 + len(REFINEMENT_LEVELS)
+# Survivors a streamed part may keep under `compact` (module docstring, 4), at
+# most; `_compact_cap` gives what tile memory leaves room for.
+COMPACT_CAP = 16384
+# Tile-memory words `_compact_cap` leaves to the compiler, and the fewest
+# survivors worth the two buffers.
+TILE_RESERVE_WORDS = 8 * 1024
+MIN_COMPACT_CAP = 2048
 
 # Per-row selection state in SMEM, NF words per row: the row, its part's
-# length on this rank, and the selection.
-(F_ROW, F_LEN, F_PREFIX, F_SHIFT, F_QUOTA, F_DONE, F_KEEP, F_MINE, F_BEFORE) = range(9)
-NF = 9
+# length on this rank (its survivors' once compacted), the selection, whether
+# the part was compacted, and how many of its keys lie above the window.
+(
+    F_ROW,
+    F_LEN,
+    F_PREFIX,
+    F_SHIFT,
+    F_QUOTA,
+    F_DONE,
+    F_KEEP,
+    F_MINE,
+    F_BEFORE,
+    F_COMP,
+    F_ABOVE,
+) = range(11)
+NF = 11
 # The state an owner sends back, one STATE_WORDS vector per row and rank.
 STATE_FIELDS = (F_PREFIX, F_SHIFT, F_QUOTA, F_DONE, F_KEEP, F_MINE, F_BEFORE)
 STATE_WORDS = LANES
@@ -88,6 +114,35 @@ STATE_WORDS = LANES
 
 def _align16(x):
     return jnp.bitwise_and(x + (LANES - 1), jnp.int32(-LANES))
+
+
+def _scratch_words(b: int, k: int, dcp_size: int) -> int:
+    """Tile-memory words of a vector subcore's scratch without `compact`, as
+    `sparsecore_topk_dcp` allocates it."""
+    pad = ROWS_PER_PASS * MAX_ROWS + LANES
+    return (
+        ROW_WORDS  # rows_vmem
+        + (1 + dcp_size) * MAX_ROWS * NUM_BUCKETS  # hist_vmem, peer_vmem
+        + NUM_BUCKETS
+        + LANES  # glob_vmem
+        + k
+        + LANES  # rowbuf_vmem
+        + dcp_size * MAX_ROWS * STATE_WORDS  # state_vmem
+        + 2 * (b + pad)  # len_vmem, bnd_vmem
+        + LANES  # ctrl_vmem
+    )
+
+
+def _compact_cap(b: int, n: int, k: int, dcp_size: int, tile_words: int) -> int:
+    """Survivors a streamed part may keep under `compact`: COMPACT_CAP, or as
+    many as the two survivor buffers leave room for in `tile_words` of tile
+    memory; 0 (no compaction) when that is under MIN_COMPACT_CAP or when no
+    part can be streamed (a pass's rows always fit ROW_WORDS)."""
+    if MAX_ROWS * n <= ROW_WORDS:
+        return 0
+    room = tile_words - TILE_RESERVE_WORDS - _scratch_words(b, k, dcp_size)
+    cap = min(COMPACT_CAP, (room // 2 - LANES) // LANES * LANES)
+    return cap if cap >= MIN_COMPACT_CAP else 0
 
 
 def score_keys(bits):
@@ -108,6 +163,7 @@ def _vector_body(
     bounds_hbm,  # i32[b + pad], the same on every rank, >= every rank's length
     after_hbm,  # i32[LANES], only orders this call after another
     out_hbm,  # i32[b * k]
+    surv_hbm=None,  # i32[ROWS_PER_PASS * MAX_ROWS * 2 * cap], `compact`
     *,
     rows_vmem,
     hist_vmem,
@@ -134,7 +190,11 @@ def _vector_body(
     axis_name: str,
     spread_pick: bool,
     keys_in: bool,
+    compact: bool,
+    cap: int,
     help_smem: Any = None,
+    surv_keys_vmem: Any = None,
+    surv_cols_vmem: Any = None,
     **_,
 ):
     del after_hbm
@@ -245,8 +305,8 @@ def _vector_body(
         0, (b + LANES - 1) // LANES, carry=jnp.asarray(0, jnp.int32)
     )(last_live)  # pytype: disable=bad-argument-type
 
-    def mask_tail(part, length):
-        """-inf past `length` in the last 16-word chunk of `part`."""
+    def mask_tail(part, length, fill=neg_inf_word):
+        """`fill` (-inf) past `length` in the last 16-word chunk of `part`."""
         tail = jnp.bitwise_and(length - 1, jnp.int32(-LANES))
 
         @pl.when(length > 0)
@@ -254,8 +314,15 @@ def _vector_body(
             part[pl.ds(tail, LANES)] = jnp.where(
                 tail + lane_iota < length,
                 part[pl.ds(tail, LANES)],
-                neg_inf_word,
+                fill,
             )
+
+    def compacted(j):
+        return get(j, F_COMP) != 0 if compact else jnp.bool_(False)
+
+    def surv_base(j):
+        """Row slot `j`'s survivor keys in surv_hbm; its columns follow."""
+        return (flat * MAX_ROWS + j) * (2 * cap)
 
     # The stream of a pass whose rows do not fit, after the rows' states in
     # state_smem: the rows_vmem half the next segment lands in, and the row
@@ -267,16 +334,29 @@ def _vector_body(
             get(j, F_LEN) + (SEG_WORDS - 1), SEG_WORDS.bit_length() - 1
         )
 
-    def seg_copy(j, seg, half):
+    def seg_copy(j, seg, half, src_hbm=scores_hbm, src=None):
         words = _align16(jnp.minimum(get(j, F_LEN) - seg * SEG_WORDS, SEG_WORDS))
-        src = pl.multiple_of(get(j, F_ROW) * n + seg * SEG_WORDS, LANES)
+        if src is None:
+            src = get(j, F_ROW) * n + seg * SEG_WORDS
         return pltpu.make_async_copy(
-            scores_hbm.at[pl.ds(src, words)],
+            src_hbm.at[pl.ds(pl.multiple_of(src, LANES), words)],
             rows_vmem.at[pl.ds(pl.multiple_of(half * SEG_WORDS, LANES), words)],
             seg_sems.at[half],
         )
 
-    def for_segments(j, carry, *, stride, streamed, nrows, keys, body, then, live):
+    def seg_start(j, seg, half):
+        """Starts row `j`'s segment `seg`: of its part, or of its survivors
+        (one segment) once compacted. `seg_copy(...).wait()` waits for either."""
+        if not compact:
+            seg_copy(j, seg, half).start()
+            return
+        comp = compacted(j)
+        pl.when(~comp)(lambda: seg_copy(j, seg, half).start())
+        pl.when(comp)(lambda: seg_copy(j, seg, half, surv_hbm, surv_base(j)).start())
+
+    def for_segments(
+        j, carry, *, stride, streamed, nrows, keys, body, then, live, then_live=True
+    ):
         """Folds `body(part, length, col0, carry)` over row `j`'s segments.
 
         A pass whose rows fit tile memory fetches each once into its slot, and
@@ -287,8 +367,8 @@ def _vector_body(
         each is masked here, and turned into keys when `keys` unless the
         scores are keys already (`keys_in`). While a row's
         last segment is worked on, the first of row `j + 1` is fetched if
-        `live(j + 1)`, or of row `then` after the last row (None: nothing
-        follows; the next level may find it done, see `drain`).
+        `live(j + 1)`, or of row `then` after the last row if `then_live`
+        (None: nothing follows; the next level may find it done, see `drain`).
         """
         length = get(j, F_LEN)
 
@@ -303,7 +383,7 @@ def _vector_body(
 
         @pl.when((segs > 0) & (state_smem[S_NEXT] != j))
         def _():
-            seg_copy(j, 0, base).start()
+            seg_start(j, 0, base)
 
         state_smem[S_NEXT] = jnp.int32(-1)
         within = j + 1 < nrows
@@ -311,7 +391,7 @@ def _vector_body(
         has_next = within & live(nxt)
         if then is not None:
             nxt = jnp.where(within, nxt, then)
-            has_next = has_next | ~within
+            has_next = has_next | (~within & then_live)
         has_next = has_next & (num_segments(nxt) > 0)
 
         def streamed_seg(seg, c):
@@ -320,18 +400,20 @@ def _vector_body(
 
             @pl.when(seg + 1 < segs)
             def _():
-                seg_copy(j, seg + 1, 1 - half).start()
+                seg_start(j, seg + 1, 1 - half)
 
             @pl.when((seg + 1 == segs) & has_next)
             def _():
-                seg_copy(nxt, 0, 1 - half).start()
+                seg_start(nxt, 0, 1 - half)
                 state_smem[S_NEXT] = nxt
 
             part = rows_vmem.at[
                 pl.ds(pl.multiple_of(half * SEG_WORDS, LANES), SEG_WORDS)
             ]
             seg_len = jnp.minimum(length - seg * SEG_WORDS, SEG_WORDS)
-            mask_tail(part, seg_len)
+            # Survivors are keys already.
+            comp = compacted(j)
+            mask_tail(part, seg_len, jnp.where(comp, neg_inf_key, neg_inf_word))
             if keys and not keys_in:
 
                 def to_keys(i):
@@ -340,7 +422,9 @@ def _vector_body(
                     )
 
                 plsc.parallel_loop(
-                    0, jnp.right_shift(seg_len + LANES - 1, 4), unroll=8
+                    0,
+                    jnp.where(comp, 0, jnp.right_shift(seg_len + LANES - 1, 4)),
+                    unroll=8,
                 )(to_keys)
             return body(part, seg_len, seg * SEG_WORDS, c)
 
@@ -359,8 +443,33 @@ def _vector_body(
             state_smem[S_NEXT] = jnp.int32(-1)
 
     def hist_row(j, carry, *, level, stride, streamed, nrows):
-        """Level `level`'s histogram of row `j`."""
+        """Level `level`'s histogram of row `j`; with `compact`, a level > 0
+        also compacts a streamed part whose survivors now fit (module
+        docstring, 4)."""
+        compacting = compact and level > 0
         hist = hist_vmem.at[pl.ds(pl.multiple_of(j * NUM_BUCKETS, LANES), NUM_BUCKETS)]
+        if compacting:
+            # The keys above the new window: those above the last one, and
+            # those of the last level's histogram (still in `hist`) above its
+            # pick.
+            fresh = streamed & (get(j, F_DONE) == 0) & ~compacted(j)
+            pick = get(j, F_PREFIX)
+            pick = (
+                pick + NUM_BUCKETS // 2 if level == 1 else jnp.bitwise_and(pick, 0xFF)
+            )
+
+            def count_above(i, acc):
+                h = hist[pl.ds(i * LANES, LANES)]
+                h = jnp.where(i * LANES + lane_iota > pick, h, 0)
+                return acc + plsc.cumsum(h)[LANES - 1]
+
+            above = plsc.parallel_loop(
+                0,
+                jnp.where(fresh, NUM_BUCKETS // LANES, 0),
+                carry=get(j, F_ABOVE),
+            )(count_above)  # pytype: disable=bad-argument-type
+            put(j, F_ABOVE, above)
+            shrink = fresh & (above + get(j, F_MINE) <= cap)
 
         def zero(i):
             hist[pl.ds(i * LANES, LANES)] = jnp.zeros((LANES,), jnp.int32)
@@ -386,16 +495,42 @@ def _vector_body(
             shift, mask = REFINEMENT_LEVELS[level - 1]
             lo_excl, hi_incl = key_window(get(j, F_PREFIX), get(j, F_SHIFT))
 
-            def segment(part, length, col0, c):
+            def hist_of(part):
                 def body(i):
                     key = part[pl.ds(i * LANES, LANES)]
                     match = (key > lo_excl) & (key <= hi_incl)
                     bucket = jnp.bitwise_and(jnp.right_shift(key, shift), mask)
                     hist_add(hist, bucket, match)
 
+                return body
+
+            def segment(part, length, col0, c):
                 chunks = jnp.right_shift(length + (LANES - 1), 4)
-                plsc.parallel_loop(0, chunks, unroll=SCAN_UNROLL)(body)
-                return c
+                if not compacting:
+                    plsc.parallel_loop(0, chunks, unroll=SCAN_UNROLL)(hist_of(part))
+                    return c
+                plsc.parallel_loop(0, jnp.where(shrink, 0, chunks), unroll=SCAN_UNROLL)(
+                    hist_of(part)
+                )
+
+                def keep(i, woff):
+                    # The window and the keys above it, with their columns;
+                    # `shrink` guarantees they fit.
+                    key = part[pl.ds(i * LANES, LANES)]
+                    kept = key > lo_excl
+                    plsc.store_compressed(
+                        surv_keys_vmem.at[pl.ds(woff, LANES)], key, mask=kept
+                    )
+                    plsc.store_compressed(
+                        surv_cols_vmem.at[pl.ds(woff, LANES)],
+                        col0 + i * LANES + lane_iota,
+                        mask=kept,
+                    )
+                    return woff + plsc.all_reduce_population_count(kept)[0]
+
+                return plsc.parallel_loop(
+                    0, jnp.where(shrink, chunks, 0), unroll=SCAN_UNROLL, carry=c
+                )(keep)  # pytype: disable=bad-argument-type
 
             live = get(j, F_DONE) == 0
 
@@ -404,9 +539,9 @@ def _vector_body(
 
         @pl.when(live)
         def _():
-            for_segments(
+            kept = for_segments(
                 j,
-                0,
+                jnp.int32(0),
                 stride=stride,
                 streamed=streamed,
                 nrows=nrows,
@@ -414,7 +549,38 @@ def _vector_body(
                 body=segment,
                 then=0,  # the next level, or the emit, starts at row 0
                 live=row_live,
+                # unless this level may still compact row 0 (the last row).
+                then_live=nrows > 1 if compacting else True,
             )
+            if not compacting:
+                return
+
+            @pl.when(shrink)
+            def _():
+                words = _align16(kept)
+                mask_tail(surv_keys_vmem, kept, neg_inf_key)
+                base = pl.multiple_of(surv_base(j), LANES)
+
+                @pl.when(kept > 0)
+                def _():
+                    copy_all(
+                        (
+                            (
+                                surv_keys_vmem.at[pl.ds(0, words)],
+                                surv_hbm.at[pl.ds(base, words)],
+                            ),
+                            (
+                                surv_cols_vmem.at[pl.ds(0, words)],
+                                surv_hbm.at[pl.ds(base + cap, words)],
+                            ),
+                        )
+                    )
+
+                plsc.parallel_loop(0, jnp.right_shift(words, 4), unroll=SCAN_UNROLL)(
+                    hist_of(surv_keys_vmem)
+                )
+                put(j, F_COMP, 1)
+                put(j, F_LEN, kept)
 
         pl.when(~live)(functools.partial(drain, j))
         return carry
@@ -674,36 +840,66 @@ def _vector_body(
         def segment(part, length, col0, c: tuple[jax.Array, jax.Array]):
             chunks = jnp.right_shift(length + (LANES - 1), 4)
 
-            def emit(i, woff, sel):
-                plsc.store_compressed(
-                    rowbuf_vmem.at[pl.ds(woff, LANES)],
-                    col0 + i * LANES + lane_iota,
-                    mask=sel,
+            def loops(column, chunks, c):
+                """Emits chunks [0, chunks) of `part`, chunk i's columns
+                `column(i)`."""
+
+                def emit(i, woff, sel):
+                    plsc.store_compressed(
+                        rowbuf_vmem.at[pl.ds(woff, LANES)], column(i), mask=sel
+                    )
+                    return woff + plsc.all_reduce_population_count(sel)[0]
+
+                def emit_whole(i, woff):
+                    return emit(i, woff, part[pl.ds(i * LANES, LANES)] > gate)
+
+                woff = plsc.parallel_loop(
+                    0,
+                    jnp.where(whole_bucket, chunks, 0),
+                    unroll=SCAN_UNROLL,
+                    carry=c[0],
+                )(emit_whole)  # pytype: disable=bad-argument-type
+
+                def emit_ranked(i, cr):
+                    woff, rank_in_bucket = cr
+                    key = part[pl.ds(i * LANES, LANES)]
+                    in_set = key > lo_excl
+                    strict = key > hi_incl
+                    tie_rank = (
+                        plsc.cumsum(in_set.astype(jnp.int32) - strict.astype(jnp.int32))
+                        + rank_in_bucket
+                    )
+                    sel = strict | (in_set & (tie_rank <= my_take))
+                    return emit(i, woff, sel), tie_rank[LANES - 1]
+
+                return plsc.parallel_loop(
+                    0, jnp.where(whole_bucket, 0, chunks), unroll=4, carry=(woff, c[1])
+                )(emit_ranked)
+
+            def part_column(i):
+                return col0 + i * LANES + lane_iota
+
+            if not compact:
+                return loops(part_column, chunks, c)
+            comp = compacted(j)
+            c = loops(part_column, jnp.where(comp, 0, chunks), c)
+            return loops(
+                lambda i: surv_cols_vmem[pl.ds(i * LANES, LANES)],
+                jnp.where(comp, chunks, 0),
+                c,
+            )
+
+        if compact:
+            # A compacted part's survivor columns, for `segment`.
+            @pl.when(compacted(j) & (get(j, F_LEN) > 0))
+            def _():
+                words = _align16(get(j, F_LEN))
+                pltpu.sync_copy(
+                    surv_hbm.at[
+                        pl.ds(pl.multiple_of(surv_base(j) + cap, LANES), words)
+                    ],
+                    surv_cols_vmem.at[pl.ds(0, words)],
                 )
-                return woff + plsc.all_reduce_population_count(sel)[0]
-
-            def emit_whole(i, woff):
-                return emit(i, woff, part[pl.ds(i * LANES, LANES)] > gate)
-
-            woff = plsc.parallel_loop(
-                0, jnp.where(whole_bucket, chunks, 0), unroll=SCAN_UNROLL, carry=c[0]
-            )(emit_whole)  # pytype: disable=bad-argument-type
-
-            def emit_ranked(i, cr):
-                woff, rank_in_bucket = cr
-                key = part[pl.ds(i * LANES, LANES)]
-                in_set = key > lo_excl
-                strict = key > hi_incl
-                tie_rank = (
-                    plsc.cumsum(in_set.astype(jnp.int32) - strict.astype(jnp.int32))
-                    + rank_in_bucket
-                )
-                sel = strict | (in_set & (tie_rank <= my_take))
-                return emit(i, woff, sel), tie_rank[LANES - 1]
-
-            return plsc.parallel_loop(
-                0, jnp.where(whole_bucket, 0, chunks), unroll=4, carry=(woff, c[1])
-            )(emit_ranked)
 
         for_segments(
             j,
@@ -750,6 +946,8 @@ def _vector_body(
             length = jnp.minimum(vec_at(len_vmem, row), n)
             put(j, F_ROW, row)
             put(j, F_LEN, length)
+            put(j, F_COMP, 0)
+            put(j, F_ABOVE, 0)
             words = _align16(length)
 
             @pl.when((words > 0) & ~streamed)
@@ -817,6 +1015,7 @@ def _scalar_body(
     bounds_hbm,
     after_hbm,
     out_hbm,
+    surv_hbm=None,
     *,
     hist_shared,
     state_shared,
@@ -836,7 +1035,7 @@ def _scalar_body(
     peer its part, wait for every peer's part to arrive, release the subcores.
     A pass runs NUM_LEVELS levels of two rounds.
     """
-    del scores_hbm, lengths_hbm, bounds_hbm, after_hbm, out_hbm
+    del scores_hbm, lengths_hbm, bounds_hbm, after_hbm, out_hbm, surv_hbm
     rank = lax.axis_index(axis_name)
     core = lax.axis_index("core")
 
@@ -927,6 +1126,7 @@ def sparsecore_topk_dcp(
     after: jax.Array | None = None,
     spread_pick: bool | None = None,
     keys_in: bool = False,
+    compact: bool | None = None,
 ) -> jax.Array:  # i32[b, k]
     """This rank's share of the exact top-k of rows split over `axis_name`.
 
@@ -947,6 +1147,12 @@ def sparsecore_topk_dcp(
     `keys_in`: `scores` holds `score_keys` of the f32 bits, which the kernel
     compares as read instead of converting each streamed row part again at
     every pass; `-inf` is then `KEY_NEG_INF`.
+
+    `compact` (None reads ``TPU_SC_TOPK_DCP_COMPACT``): streamed parts' later
+    levels and emit read their survivors only (module docstring, 4). Same
+    output. It costs an HBM scratch output of up to 32 MiB and two tile-memory
+    buffers, and is skipped where no part can stream or tile memory has too
+    little room left (`_compact_cap`).
     """
     b, n = scores.shape
     if n % LANES:
@@ -1018,6 +1224,18 @@ def sparsecore_topk_dcp(
         scratch_types["help_smem"] = pallas_core.CoreMemorySpace(
             pltpu.MemorySpace.SMEM, vmesh
         )((MAX_ROWS * NF,), jnp.int32)
+    if compact is None:
+        compact = envs.TPU_SC_TOPK_DCP_COMPACT
+    cap = _compact_cap(b, n, k, dcp_size, sc.vmem_capacity_bytes // 4) if compact else 0
+    compact = cap > 0
+    out_type = [jax.ShapeDtypeStruct((b * k,), jnp.int32)]
+    if compact:
+        scratch_types["surv_keys_vmem"] = vmem((cap + LANES,), jnp.int32)
+        scratch_types["surv_cols_vmem"] = vmem((cap + LANES,), jnp.int32)
+        # Scratch the kernel writes and reads back; not used after the call.
+        out_type.append(
+            jax.ShapeDtypeStruct((ROWS_PER_PASS * MAX_ROWS * 2 * cap,), jnp.int32)
+        )
     params = dict(
         b=b,
         n=n,
@@ -1026,13 +1244,15 @@ def sparsecore_topk_dcp(
         axis_name=axis_name,
         spread_pick=spread_pick,
         keys_in=keys_in,
+        compact=compact,
+        cap=cap,
     )
-    out = pl.kernel(
+    outs = pl.kernel(
         [
             functools.partial(_vector_body, **params),
             functools.partial(_scalar_body, **params),
         ],
-        out_type=jax.ShapeDtypeStruct((b * k,), jnp.int32),
+        out_type=tuple(out_type),
         mesh=[vmesh, smesh],
         scratch_types=scratch_types,
         # No collective_id: XLA compiles it to a barrier semaphore it also
@@ -1042,10 +1262,12 @@ def sparsecore_topk_dcp(
             needs_layout_passes=False,
         ),
         name=(
-            f"sc_topk_dcp{'_spread' if spread_pick else ''}_b{b}_n{n}_k{k}_d{dcp_size}"
+            f"sc_topk_dcp{'_spread' if spread_pick else ''}{'_cmp' if compact else ''}"
+            f"_b{b}_n{n}_k{k}_d{dcp_size}"
         ),
         # pyrefly: ignore[bad-argument-count]
     )(words.reshape(-1), lengths, bounds, after)
+    out = outs[0]
     if scheduling_group_id is not None:
         out = xla_metadata.set_xla_metadata(
             out, _scheduling_group_id=scheduling_group_id

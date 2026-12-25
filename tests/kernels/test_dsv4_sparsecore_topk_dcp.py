@@ -26,7 +26,13 @@ import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.deepseek_v4.sparsecore_topk_dcp import (
+    COMPACT_CAP,
+    LANES,
+    MIN_COMPACT_CAP,
     ROW_WORDS,
+    TILE_RESERVE_WORDS,
+    _compact_cap,
+    _scratch_words,
     score_keys,
     sparsecore_topk_dcp,
 )
@@ -42,13 +48,16 @@ def _need_devices(dcp_size):
         pytest.skip(f"needs {dcp_size} devices, have {len(jax.devices())}")
 
 
-def _run(scores, lengths, k, lanes=False, spread_pick=False, keys_in=False):
+def _run(
+    scores, lengths, k, lanes=False, spread_pick=False, keys_in=False, compact=None
+):
     """scores f32[dcp, b, n], lengths i32[dcp, b] -> i32[dcp, b, k].
 
     `lanes` puts a leading size-1 axis on the mesh, as the served DCP mesh
     carries for the TP lanes DCP does not shard over. `spread_pick` has every
     subcore of the owner rank pick its share of the owned rows. `keys_in`
-    hands the kernel `score_keys` of the scores instead.
+    hands the kernel `score_keys` of the scores instead. `compact` is passed
+    through (None: the env default).
     """
     dcp_size = scores.shape[0]
     devices = np.array(jax.devices()[:dcp_size])
@@ -70,6 +79,7 @@ def _run(scores, lengths, k, lanes=False, spread_pick=False, keys_in=False):
             axis_name=AXIS,
             spread_pick=spread_pick,
             keys_in=keys_in,
+            compact=compact,
         )[None]
 
     fn = jax.jit(
@@ -175,6 +185,82 @@ def test_parts_longer_than_tile_memory_are_streamed(keys_in):
     n = 2 * ROW_WORDS + 4096
     scores, lengths = _case(dcp_size, 4, n, ROW_WORDS + 1, n, 3)
     _check(_run(scores, lengths, 2048, keys_in=keys_in), scores, lengths, 2048)
+
+
+def _streamed_case(dcp_size, b, seed, kind):
+    """Parts longer than tile memory, drawn so that a part's survivors (its
+    keys in the window or above it) fit COMPACT_CAP at level 1 ("normal"),
+    only at a later level ("flat": most keys share two level-0 buckets), at
+    level 1 on rank 0 and later on the others ("skew"), or never ("ties": four
+    distinct scores).
+    """
+    rng = np.random.default_rng(seed)
+    n = 2 * ROW_WORDS + 4096
+    lengths = rng.integers(ROW_WORDS + 1, n + 1, size=(dcp_size, b)).astype(np.int32)
+    lengths[1, 0] = 0  # a rank with nothing of a row
+    lengths[0, 1] = 17  # a part shorter than one survivor vector
+    normal = rng.standard_normal((dcp_size, b, n))
+    flat = rng.uniform(1.0, 4.0, size=(dcp_size, b, n))
+    scores = {
+        "normal": normal,
+        "flat": flat,
+        "skew": np.concatenate([normal[:1], flat[1:]]),
+        "ties": rng.integers(0, 4, size=(dcp_size, b, n)) / 4,
+    }[kind].astype(np.float32)
+    scores[rng.random(scores.shape) < 0.01] = -np.inf
+    return scores, lengths
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("kind", ["normal", "flat", "skew", "ties"])
+@pytest.mark.parametrize(
+    "dcp_size,spread_pick,keys_in",
+    [(2, True, True), (2, False, False), (4, True, False)],
+)
+def test_compaction_is_bit_exact(dcp_size, spread_pick, keys_in, kind):
+    """Compacted parts give the streamed parts' output, column order included."""
+    _need_devices(dcp_size)
+    k = 2048
+    scores, lengths = _streamed_case(dcp_size, 40, 11 + dcp_size, kind)
+    kw = dict(spread_pick=spread_pick, keys_in=keys_in)
+    want = _run(scores, lengths, k, compact=False, **kw)
+    got = _run(scores, lengths, k, compact=True, **kw)
+    _check(got, scores, lengths, k)
+    np.testing.assert_array_equal(got, want)
+
+
+def test_streamed_case_kinds_cover_both_sides_of_the_cap():
+    """The "normal" parts' level-1 survivors fit COMPACT_CAP and the "flat"
+    ones do not, so the test above compacts at level 1 and at later levels."""
+    k = 2048
+    for kind, fits in (("normal", True), ("flat", False)):
+        scores, lengths = _streamed_case(2, 4, 3, kind)
+        for row in range(2, 4):
+            vals = np.concatenate([scores[r, row, : lengths[r, row]] for r in range(2)])
+            kth = np.sort(vals[vals > -np.inf])[-k]
+            # The level-0 bucket of a positive key: its top 8 bits.
+            bucket = np.float32(kth).view(np.int32) >> 24
+            part = scores[0, row, : lengths[0, row]].view(np.int32) >> 24
+            kept = int((part >= bucket).sum())
+            assert (kept <= COMPACT_CAP) == fits, (kind, row, kept)
+
+
+@pytest.mark.parametrize("dcp_size", [2, 4, 8, 16])
+@pytest.mark.parametrize("k", [512, 2048, 4096])
+@pytest.mark.parametrize("b", [256, 4096])
+def test_compaction_fits_tile_memory(b, k, dcp_size):
+    """The survivor buffers are sized to what the other scratch leaves of a
+    subcore's 512 KiB; compaction is off where too little is left, and where
+    no part can be streamed."""
+    tile_words = 512 * 1024 // 4
+    cap = _compact_cap(b, 1 << 19, k, dcp_size, tile_words)
+    assert cap == 0 or MIN_COMPACT_CAP <= cap <= COMPACT_CAP
+    assert cap % LANES == 0
+    used = _scratch_words(b, k, dcp_size) + (2 * (cap + LANES) if cap else 0)
+    assert used + TILE_RESERVE_WORDS <= tile_words
+    if (b, k, dcp_size) == (256, 2048, 2):
+        assert cap == COMPACT_CAP  # the served prefill chunk
+    assert _compact_cap(b, ROW_WORDS // 8, k, dcp_size, tile_words) == 0
 
 
 @pytest.mark.multichip

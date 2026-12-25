@@ -265,6 +265,7 @@ if TYPE_CHECKING:
     TPU_SC_TOPK_RUNTIME_P: bool = False
     TPU_SC_TOPK_SAMPLED_BOUND: bool = True
     TPU_SC_TOPK_SPREAD_PICK: bool = False
+    TPU_SC_TOPK_DCP_COMPACT: bool = True
     TPU_SC_TOPK_KEYS_FROM_SCORES: bool = True
     TPU_DCP_INDEXER_SMALL_AG: bool = True
     TPU_DCP_INDEXER_A2A_SMALL_COLL: bool = False
@@ -2467,6 +2468,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # spreading the picks, once a serving run shows it no slower at every
     # prefill size.
     "TPU_SC_TOPK_SPREAD_PICK": env_bool("TPU_SC_TOPK_SPREAD_PICK", default=False),
+    # sparsecore_topk_dcp: a row part streamed from HBM is read whole only
+    # until its keys in or above the current window fit a survivor buffer;
+    # the later levels and the emit read those alone. Same columns, same order.
+    "TPU_SC_TOPK_DCP_COMPACT": env_bool("TPU_SC_TOPK_DCP_COMPACT", default=True),
     # streamindex_topk with the DCP SparseCore top-k: the scoring kernel writes
     # order-preserving int32 keys of the f32 scores (sparsecore_topk_dcp.
     # score_keys), so the top-k reads them as keys instead of converting every
