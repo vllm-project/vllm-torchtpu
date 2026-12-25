@@ -269,6 +269,7 @@ def test_rowmax_select_with_weights_on_tpu_and_compile(monkeypatch):
 
     torch._dynamo.reset()
     monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "rowmax")
+    monkeypatch.setattr(moe_routing, "_is_tpu_7x", lambda: True)
     layer = _routing_layer(
         topk=topk,
         scoring_func="sigmoid",
@@ -276,6 +277,7 @@ def test_rowmax_select_with_weights_on_tpu_and_compile(monkeypatch):
     )
     hidden = torch.randn(rows, 8, dtype=torch.bfloat16).to("tpu")
     logits = torch.randn(rows, experts).to("tpu")
+    assert moe_routing._use_fused_bias_weights(logits, topk)
 
     def run(h, r):
         return moe_routing.select_experts(
@@ -289,11 +291,25 @@ def test_rowmax_select_with_weights_on_tpu_and_compile(monkeypatch):
 
     compiled = torch.compile(run, fullgraph=True, backend="eager", dynamic=False)
     cw, ci = compiled(hidden, logits)
+
+    calls = []
+    real = moe_routing.rowmax_select_with_weights
+
+    def spy(choice, weights, k):
+        calls.append(choice.shape)
+        return real(choice, weights, k)
+
+    monkeypatch.setattr(moe_routing, "rowmax_select_with_weights", spy)
     rw, ri = run(hidden, logits)
+    assert calls == [(rows, experts)]
     assert torch.equal(cw.cpu(), rw.cpu()) and torch.equal(ci.cpu(), ri.cpu())
 
+    calls.clear()
     monkeypatch.setattr(moe_routing, "_is_tpu_7x", lambda: False)
     assert not moe_routing._use_fused_bias_weights(logits, topk)
+    off_w, off_i = run(hidden, logits)
+    assert calls == []
+    assert torch.equal(off_w.cpu(), rw.cpu()) and torch.equal(off_i.cpu(), ri.cpu())
 
 
 @pytest.mark.tpu_test

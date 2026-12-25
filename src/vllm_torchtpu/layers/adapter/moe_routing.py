@@ -46,10 +46,7 @@ def _is_tpu_7x() -> bool:
         return _IS_TPU_7X
     from jax.experimental.pallas import tpu as pltpu
 
-    try:
-        val = pltpu.get_tpu_info().chip_version == pltpu.ChipVersion.TPU_7X
-    except (RuntimeError, ValueError):
-        val = False
+    val = pltpu.get_tpu_info().chip_version == pltpu.ChipVersion.TPU_7X
     _IS_TPU_7X = val
     return val
 
