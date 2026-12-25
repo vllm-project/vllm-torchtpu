@@ -88,6 +88,38 @@ class SharedFeatures:
         default=False, metadata=GRAPH_NEUTRAL
     )
 
+    # Spec decode (MTP): evaluate draft step 0 at each request's last token
+    # only for a draft implementing `supports_draft_rows`.
+    # Off by default: requires a draft supporting row-selected step 0 and
+    # either K == 1 or a fused draft loop, validated only on Qwen4Exp.
+    # TODO(hhb): make it the default for supporting drafts once a second MTP
+    # model implements `supports_draft_rows` and passes TPU decode latency
+    # and accuracy parity checks.
+    mtp_draft_rows: bool = False
+
+    # Spec decode (MTP, with `mtp_draft_rows`): run a separately compiled
+    # step-0 program evaluating `decode_rows_count(T, K + 1)` rows when a
+    # chunk's request count fits within that bound.
+    # Off by default: adds a second compiled step-0 program per accepted
+    # bucket (permanent HBM reservation), timed only on Qwen4Exp.
+    # TODO(hhb): evaluate making it the default once HBM reservation and
+    # decode step latency are verified across MTP models with
+    # `VLLM_XLA_CHECK_RECOMPILATION=1`.
+    mtp_draft_decode_rows: bool = False
+
+    # Spec decode (MTP, with `TPU_MOE_SKIP_PADDED_TOKENS`): update the MoE
+    # token padding mask before row-evaluated draft forwards.
+    # Graph-neutral: read only eagerly in `Eagle3Proposer._mark_draft_padding`
+    # to update `TokenPaddingState.local_padding_mask` in place via H2D
+    # `copy_`; no traced program reads it (traced MoE graphs are governed by
+    # `TPU_MOE_SKIP_PADDED_TOKENS`).
+    # Off by default: timed only on Qwen4Exp MoE drafts.
+    # TODO(hhb): make it the default whenever `TPU_MOE_SKIP_PADDED_TOKENS`
+    # is active once verified on a second MoE MTP model.
+    mtp_draft_padding_mask: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
