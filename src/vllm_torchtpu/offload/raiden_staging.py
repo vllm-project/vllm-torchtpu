@@ -468,6 +468,7 @@ class StagedTransferScheduler:
         self._jobs: dict[int, _BaseJob] = {}
         self._load_queue: deque[int] = deque()
         self._store_queue: deque[int] = deque()
+        self._store_rows_held = 0
 
     # -- intake ------------------------------------------------------------
 
@@ -643,17 +644,21 @@ class StagedTransferScheduler:
             self.stats["load_blocks"] += len(part.keys)
             job = self._jobs[part.base_job_id]
             self._manager.submit_load_job(part.part_id, part.keys, rows, job.req_id)
-        # Leave half the rows (`max_part_rows` whenever `num_rows >= 2`) free
-        # for incoming loads so queued stores cannot starve prefix-cache hits.
+        # Cap store-held rows at `num_rows - reserved_for_loads` so queued
+        # stores always leave half the buffer free for loads, while an active
+        # load holding its own rows does not block stores from using the store
+        # half (`num_rows == 1` reserves 0 so stores can still run).
         reserved_for_loads = self.rows.num_rows // 2
+        max_store_rows = self.rows.num_rows - reserved_for_loads
         while self._store_queue:
             part = self._parts[self._store_queue[0]]
-            if self.rows.num_free - len(part.keys) < reserved_for_loads:
+            if self._store_rows_held + len(part.keys) > max_store_rows:
                 return
             rows = self.rows.take(len(part.keys))
             if rows is None:
                 return
             self._store_queue.popleft()
+            self._store_rows_held += len(rows)
             part.rows = rows
             part.state = "fencing"
             out.packs[part.part_id] = (list(part.device_block_ids), list(rows))
@@ -709,6 +714,9 @@ class StagedTransferScheduler:
 
     def _release(self, part: _Part) -> None:
         if part.rows is not None:
+            if part.is_store:
+                self._store_rows_held -= len(part.rows)
+                assert self._store_rows_held >= 0
             self.rows.give(part.rows)
             part.rows = None
         self._parts.pop(part.part_id, None)
