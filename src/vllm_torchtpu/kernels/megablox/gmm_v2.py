@@ -469,6 +469,19 @@ class GmmConfigs:
     acc_dtype: jnp.dtype
     zero_init: bool
     fuse_act: str | None
+    # See gmm_v2's out_column_pair_period.
+    out_column_pair_period: int | None = None
+
+    @property
+    def out_store_dtype(self) -> jnp.dtype:
+        """The dtype the output array is stored in."""
+        if self.out_column_pair_period is None:
+            return self.out_dtype
+        return jnp.dtype(jnp.uint32)
+
+    def out_store_cols(self, cols: int) -> int:
+        """Stored columns holding `cols` output columns."""
+        return cols if self.out_column_pair_period is None else cols // 2
 
     @property
     def num_quant_blocks_per_tile_k(self) -> int:
@@ -599,7 +612,11 @@ def generate_block_specs(
     )
 
     out_block_spec = pl.BlockSpec(
-        (bounded_slice_gm, cfgs.dims.size_lhs_sublane, cfgs.tiles.tile_n),
+        (
+            bounded_slice_gm,
+            cfgs.dims.size_lhs_sublane,
+            cfgs.out_store_cols(cfgs.tiles.tile_n),
+        ),
         index_map.out_index_map,
     )
 
@@ -607,6 +624,24 @@ def generate_block_specs(
 
 
 # Define kernels.
+
+
+def pack_column_pairs(lo: jax.Array, hi: jax.Array) -> jax.Array:
+    """uint32 words holding bfloat16 `lo` in their low and `hi` in their high
+    16 bits.
+
+    gmm_v2's `out_column_pair_period` pairs column c of each period's first
+    half with column c of its second half this way. A gather of a row then
+    reads only that row: in a bfloat16 array's own layout rows 2k and 2k + 1
+    share each 32-bit word.
+    """
+
+    def bits(x):
+        return lax.bitcast_convert_type(
+            x.astype(jnp.bfloat16).astype(jnp.float32), jnp.uint32
+        )
+
+    return (bits(lo) >> 16) | (bits(hi) & jnp.uint32(0xFFFF0000))
 
 
 def inner_kernel(
@@ -836,15 +871,30 @@ def inner_kernel(
             acc_masked = jnp.where(mask, acc, 0)
 
             # Write the final output to the output ref.
-            tiled_out_2d_ref = tiled_out_ref.reshape(-1, cfgs.tiles.tile_n)
-            tiled_out_2d_ref[:acc_m] = acc_masked.astype(tiled_out_ref.dtype)
+            tiled_out_2d_ref = tiled_out_ref.reshape(
+                -1, cfgs.out_store_cols(cfgs.tiles.tile_n)
+            )
+            period = cfgs.out_column_pair_period
+            if period is None:
+                tiled_out_2d_ref[:acc_m] = acc_masked.astype(tiled_out_ref.dtype)
+            else:
+                half = period // 2
+                for start in range(0, cfgs.tiles.tile_n, period):
+                    tiled_out_2d_ref[:acc_m, start // 2 : start // 2 + half] = (
+                        pack_column_pairs(
+                            acc_masked[:, start : start + half],
+                            acc_masked[:, start + half : start + period],
+                        )
+                    )
 
             # If this is the first tile for grid[n_id, :, :], we initialize the
             # partial out to zeros. Otherwise, partial out from last tile of
             # grid[n_id-1, :, :] can be used and cause numeric issues.
             partial_out_zeros = jnp.zeros_like(partial_out_ref)
 
-            # Accumulate the partial output from the previous step.
+            # Accumulate the partial output from the previous step. Rows of the
+            # other group are zero on each side, so this merges packed words too
+            # (keeping a -0.0 that the bfloat16 add turns into +0.0).
             tiled_out_ref[0] += jnp.where(
                 gm_id == 0, partial_out_zeros, partial_out_ref[...]
             )
@@ -1477,7 +1527,11 @@ def get_cost_estimate(cfgs: GmmConfigs):
     if cfgs.rhs_cfgs.has_bias:
         rhs_bytes += dims.size_group * dims.size_n * fp32_bytes
 
-    out_bytes = dims.size_m * cfgs.out_size_n * cfgs.out_dtype.itemsize
+    out_bytes = (
+        dims.size_m
+        * cfgs.out_store_cols(cfgs.out_size_n)
+        * cfgs.out_store_dtype.itemsize
+    )
 
     total_bytes = lhs_bytes + rhs_bytes + out_bytes
 
@@ -1515,6 +1569,7 @@ def make_gmm_configs(
     rhs_quant_dtype: jnp.dtype | None = None,
     rhs_global_scale: jax.Array | None = None,
     lhs_scale: jax.Array | None = None,
+    out_column_pair_period: int | None = None,
 ):
     """Fills the GMM config for the GMM kernel."""
 
@@ -1626,6 +1681,23 @@ def make_gmm_configs(
     else:
         tiles = tile_info(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act)
 
+    if out_column_pair_period is not None:
+        num_lanes = pltpu.get_tpu_info().num_lanes
+        if (
+            fuse_act is not None
+            or jnp.dtype(out_dtype) != jnp.bfloat16
+            or out_column_pair_period % (2 * num_lanes)
+            or tiles.tile_n % out_column_pair_period
+            or dims.size_n % tiles.tile_n
+        ):
+            raise ValueError(
+                f"out_column_pair_period={out_column_pair_period} needs a bfloat16 "
+                f"output without a fused activation, a multiple of {2 * num_lanes} "
+                f"columns dividing tile_n={tiles.tile_n}, and tile_n dividing "
+                f"size_n={dims.size_n}; got out dtype {out_dtype}, "
+                f"fuse_act={fuse_act}"
+            )
+
     return GmmConfigs(
         dims=dims,
         tiles=tiles,
@@ -1635,7 +1707,51 @@ def make_gmm_configs(
         acc_dtype=jnp.dtype(acc_dtype),
         zero_init=zero_initialize,
         fuse_act=fuse_act,
+        out_column_pair_period=out_column_pair_period,
     )
+
+
+def _default_vmem_limit_bytes() -> int:
+    return int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
+
+
+def default_tile_n(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    group_sizes: jax.Array,
+    rhs_scale: jax.Array | None = None,
+    rhs_bias: jax.Array | None = None,
+    *,
+    preferred_element_type: jnp.dtype | None = None,
+    maybe_quantize_lhs: bool = True,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    lhs_scale: jax.Array | None = None,
+) -> int:
+    """The tile_n gmm_v2's default tiling picks for these operands, from their
+    shapes and dtypes: what an `out_column_pair_period` has to divide."""
+    size_m = lhs.shape[0]
+    padded_m = align_to(size_m, _get_lhs_sublane_size(lhs.dtype, size_m))
+
+    def padded(x):
+        return jax.ShapeDtypeStruct((padded_m, *x.shape[1:]), x.dtype)
+
+    cfgs = make_gmm_configs(
+        padded(lhs),
+        rhs,
+        rhs_scale,
+        rhs_bias,
+        group_sizes,
+        jnp.zeros((1,), jnp.int32),
+        tile_info=calculate_tiling,
+        vmem_limit_bytes=_default_vmem_limit_bytes(),
+        out_dtype=preferred_element_type,
+        acc_dtype=None,
+        maybe_quantize_lhs=maybe_quantize_lhs,
+        zero_initialize=False,
+        rhs_quant_dtype=rhs_quant_dtype,
+        lhs_scale=None if lhs_scale is None else padded(lhs_scale),
+    )
+    return cfgs.tiles.tile_n
 
 
 def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
@@ -1660,6 +1776,7 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
         "zero_initialize",
         "fuse_act",
         "rhs_quant_dtype",
+        "out_column_pair_period",
     ]
 )
 def gmm_v2(
@@ -1681,6 +1798,7 @@ def gmm_v2(
     rhs_quant_dtype: jnp.dtype | None = None,
     rhs_global_scale: jax.Array | None = None,
     lhs_scale: jax.Array | None = None,
+    out_column_pair_period: int | None = None,
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -1718,9 +1836,13 @@ def gmm_v2(
             (broadcast across lanes) for a pre-quantized lhs. The rhs must be
             one `takes_prequantized_lhs` accepts, and `preferred_element_type`
             is required.
+        out_column_pair_period: Optional. Store a bfloat16 output as uint32
+            [size_m, size_n // 2] column pairs of this period
+            (`pack_column_pairs`), for a consumer that gathers whole rows.
 
     Returns:
-        Output of shape [size_m, size_n].
+        Output of shape [size_m, size_n], or the uint32 [size_m, size_n // 2]
+        column pairs with `out_column_pair_period`.
     """
 
     del precision
@@ -1743,7 +1865,7 @@ def gmm_v2(
             group_offset = group_offset[None]
 
     if vmem_limit_bytes is None:
-        vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
+        vmem_limit_bytes = _default_vmem_limit_bytes()
 
     cfgs = make_gmm_configs(
         lhs,
@@ -1762,6 +1884,7 @@ def gmm_v2(
         rhs_quant_dtype=rhs_quant_dtype,
         rhs_global_scale=rhs_global_scale,
         lhs_scale=lhs_scale,
+        out_column_pair_period=out_column_pair_period,
     )
     dims = cfgs.dims
     tiles = cfgs.tiles
@@ -1832,7 +1955,10 @@ def gmm_v2(
     acc_cols = 2 * tiles.tile_n if cfgs.fuse_act is not None else tiles.tile_n
     scratch_shapes = [
         # partial_out_ref
-        pltpu.VMEM((dims.size_lhs_sublane, tiles.tile_n), cfgs.out_dtype),
+        pltpu.VMEM(
+            (dims.size_lhs_sublane, cfgs.out_store_cols(tiles.tile_n)),
+            cfgs.out_store_dtype,
+        ),
         # acc_ref
         pltpu.VMEM((tiles.tile_m, acc_cols), cfgs.acc_dtype),
         # metadata_ref
@@ -1857,19 +1983,19 @@ def gmm_v2(
         # (which is smallest allowed column size for DMA) and reuse the buffer by
         # size_n//num_lanes times in a single tile, we can significantly increase
         # tile_zero_m without triggering OOM.
-        out_bytes = jnp.dtype(cfgs.out_dtype).itemsize
+        out_bytes = cfgs.out_store_dtype.itemsize
         tile_zero_m = target_zero_ref_bytes // num_lanes // out_bytes
         tile_zero_m = min(tile_zero_m, dims.size_m)
 
         scratch_shapes += [
-            pltpu.VMEM((tile_zero_m, num_lanes), cfgs.out_dtype),
+            pltpu.VMEM((tile_zero_m, num_lanes), cfgs.out_store_dtype),
             pltpu.SemaphoreType.DMA((1,)),
         ]
     else:
         scratch_shapes += [None, None]
 
-    aligned_n = align_to(cfgs.out_size_n, num_lanes)
-    out_init = jax.ShapeDtypeStruct((dims.size_m, aligned_n), cfgs.out_dtype)
+    aligned_n = cfgs.out_store_cols(align_to(cfgs.out_size_n, num_lanes))
+    out_init = jax.ShapeDtypeStruct((dims.size_m, aligned_n), cfgs.out_store_dtype)
     rhs_weights = WeightsRef(
         weight=rhs, scale=rhs_scale, bias=rhs_bias, global_scale=rhs_global_scale
     )
@@ -1906,4 +2032,6 @@ def gmm_v2(
         name=get_scope_name(cfgs),
         cost_estimate=get_cost_estimate(cfgs),
         metadata=get_metadata(cfgs),
-    )(group_sizes, group_offset, lhs_in, rhs_weights)[:size_m, : cfgs.out_size_n]
+    )(group_sizes, group_offset, lhs_in, rhs_weights)[
+        :size_m, : cfgs.out_store_cols(cfgs.out_size_n)
+    ]

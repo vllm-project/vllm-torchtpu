@@ -35,8 +35,10 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     TileSizes,
     apply_act_fn,
     calculate_tiling,
+    default_tile_n,
     gmm_v2,
     interleave_lane,
+    pack_column_pairs,
     pack_fp8_lhs,
     quantize_pack_fp8_lhs,
     silu_and_mul_bf16,
@@ -348,6 +350,45 @@ def test_gmm_weight_quantized_matches_reference(weight_dtype, block_size):
     ).astype(lhs.dtype)
 
     _assert_allclose(actual, expected, atol=3e-1, rtol=3e-1)
+
+
+def test_pack_column_pairs_puts_the_first_half_in_the_low_bits():
+    lo = jnp.asarray([[1.0, -2.5]], jnp.bfloat16)
+    hi = jnp.asarray([[3.0, 0.0]], jnp.bfloat16)
+    bits = np.asarray(jax.lax.bitcast_convert_type(jnp.stack([lo, hi]), jnp.uint16))
+    words = np.asarray(pack_column_pairs(lo, hi))
+    np.testing.assert_array_equal(words, bits[0] | bits[1].astype(np.uint32) << 16)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("period", [512, 1024])
+def test_gmm_column_pair_output_packs_the_bfloat16_output(period):
+    """The column-pair output is the bfloat16 output packed bitwise, across
+    group boundaries off the lhs sublane tiling (rows of two groups share an
+    output tile there)."""
+    _require_tpu()
+    batch_size, in_size, out_size, num_groups = 1000, 1024, 2048, 16
+    key = jax.random.key(0)
+    lhs = jax.random.uniform(key, (batch_size, in_size), jnp.bfloat16, -1, 1)
+    rhs = jax.random.uniform(key, (num_groups, in_size, out_size), jnp.bfloat16, -1, 1)
+    rhs_q, rhs_scale = quantize_tensor(rhs, jnp.float8_e4m3fn, axis=1, block_size=128)
+    rhs_scale = jnp.expand_dims(rhs_scale, axis=2)
+    group_sizes = get_group_sizes(batch_size, num_groups)
+    kwargs = dict(
+        rhs_scale=rhs_scale,
+        group_offset=jnp.array(0, dtype=jnp.int32),
+        preferred_element_type=jnp.bfloat16,
+    )
+    assert default_tile_n(lhs, rhs_q, group_sizes, rhs_scale) % period == 0
+
+    expected = gmm_v2(lhs, rhs_q, group_sizes, **kwargs)
+    actual = gmm_v2(lhs, rhs_q, group_sizes, out_column_pair_period=period, **kwargs)
+
+    halves = expected.reshape(batch_size, -1, 2, period // 2)
+    packed = pack_column_pairs(halves[:, :, 0], halves[:, :, 1])
+    np.testing.assert_array_equal(
+        np.asarray(actual), np.asarray(packed).reshape(batch_size, -1)
+    )
 
 
 @pytest.mark.tpu_test
@@ -924,6 +965,19 @@ def test_gmm_v2_rejects_partial_m_buckets_with_split_k(monkeypatch):
             jnp.full((2,), 256, dtype=jnp.int32),
             maybe_quantize_lhs=False,
             tile_info=TileSizes(tile_m=256, tile_k=1024, tile_n=256, bucket_base=64),
+        )
+
+
+def test_gmm_v2_rejects_column_pairs_off_the_output_tile(monkeypatch):
+    _validation_tpu_info(monkeypatch)
+    with pytest.raises(ValueError, match="out_column_pair_period=768"):
+        gmm_v2(
+            jnp.zeros((512, 512), jnp.bfloat16),
+            jnp.zeros((2, 512, 1024), jnp.bfloat16),
+            jnp.full((2,), 256, dtype=jnp.int32),
+            maybe_quantize_lhs=False,
+            preferred_element_type=jnp.bfloat16,
+            out_column_pair_period=768,
         )
 
 
