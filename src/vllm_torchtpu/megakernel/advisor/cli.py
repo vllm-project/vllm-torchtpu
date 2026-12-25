@@ -21,10 +21,12 @@ import math
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, get_args
 
 from vllm_torchtpu.megakernel.core import errors
 
+from . import models
 from .calibrate import (
     CalibrateOptions,
     calibrate_trace,
@@ -50,11 +52,7 @@ from .constants import (
     VALID_DMA_BUFFERS,
 )
 from .models import (
-    DEPLOYMENT_PRESETS,
     DTYPE_BASIS_PHRASES,
-    MODEL_PRESET_DTYPE_BASIS,
-    MODEL_PRESET_SOURCES,
-    MODEL_PRESETS,
     ModelProfile,
     ParallelLayout,
     match_preset_by_geometry,
@@ -63,9 +61,9 @@ from .models import (
 from .regimes import (
     ParallelismSearchOptions,
     RegimeSweepOptions,
-    _resolve_ep,
     advise_regimes,
     recommend_parallelism,
+    resolve_ep,
 )
 from .report import (
     build_bucket_schedule,
@@ -89,6 +87,7 @@ from .specs import (
     ObjectiveMode,
     Phase,
     WorkloadSpec,
+    is_invalid_config_verdict,
     load_measurements,
 )
 from .text_format import (
@@ -98,10 +97,10 @@ from .text_format import (
 )
 from .verdict import advise, search_layer_groups
 from .vmem import (
-    _mesh_divisibility_reasons,
     effective_pcp,
     effective_tp,
     format_effective_layout_label,
+    mesh_divisibility_reasons,
 )
 from .workbench import write_workbench_html
 
@@ -261,16 +260,16 @@ def format_model_listing() -> str:
         *_format_chip_budget_lines(),
         "",
     ]
-    for preset_name in MODEL_PRESETS:
+    for preset_name in models.MODEL_PRESETS:
         profile = resolve_model_profile(preset_name)
         families_text = ",".join(profile.layer_families) or "none"
-        basis_phrase = DTYPE_BASIS_PHRASES[MODEL_PRESET_DTYPE_BASIS[preset_name]]
+        basis_phrase = DTYPE_BASIS_PHRASES[models.MODEL_PRESET_DTYPE_BASIS[preset_name]]
         lines.append(
             f"  {preset_name}: families={families_text} | "
             f"dtypes={profile.weight_dtype}/{profile.expert_dtype} ({basis_phrase})"
         )
-        lines.append(f"    source: {MODEL_PRESET_SOURCES.get(preset_name, '')}")
-        if (deployment := DEPLOYMENT_PRESETS.get(preset_name)) is not None:
+        lines.append(f"    source: {models.MODEL_PRESET_SOURCES.get(preset_name, '')}")
+        if (deployment := models.DEPLOYMENT_PRESETS.get(preset_name)) is not None:
             lines.extend(
                 f"    {role}: {layout.label()} ({layout.submodule_label()})"
                 for role, layout in deployment.named_layouts()
@@ -639,10 +638,12 @@ def _is_sweep_mode(args: argparse.Namespace) -> bool:
     )
 
 
-FLAG_EXEMPT_DEFAULTS: dict[str, tuple[object, ...]] = {
-    "--objective": ("step",),
-    "--hbm-utilization-cap": (HBM_UTILIZATION_CAP,),
-}
+FLAG_EXEMPT_DEFAULTS: Mapping[str, tuple[object, ...]] = MappingProxyType(
+    {
+        "--objective": ("step",),
+        "--hbm-utilization-cap": (HBM_UTILIZATION_CAP,),
+    }
+)
 CLI_NO_VALUE_FLAGS: frozenset[str] = frozenset(
     {
         "--list-models",
@@ -706,101 +707,103 @@ CLI_VALUE_FLAGS: frozenset[str] = frozenset(
 CLI_KNOWN_FLAGS: frozenset[str] = (
     CLI_NO_VALUE_FLAGS | CLI_OPTIONAL_VALUE_FLAGS | CLI_VALUE_FLAGS
 )
-FLAG_APPLICABILITY_TABLE: dict[str, tuple[str, ...]] = {
-    "regime_sweep": (
-        "--search-layer-groups",
-        "--explain",
-        "--phase",
-        "--batch",
-        "--decoding-seqs",
-        "--output-tok-s",
-        "--mean-tpot-ms",
-        "--isl",
-        "--osl",
-        "--context",
-        "--prefix-hit-rate",
-        "--spec-tokens",
-        "--chunk-size",
-        "--microbatches",
-        "--segment-layers",
-        "--kv-split",
-        "--layer-groups",
-        "--moe-mode",
-        "--per-op-step-us",
-        "--step-coverage",
-    ),
-    "search_layer_groups": (
-        "--explain",
-        "--unresolved",
-        "--objective",
-        "--per-op-step-us",
-        "--step-coverage",
-        "--hbm-utilization-cap",
-        "--segment-layers",
-        "--microbatches",
-        "--spec-tokens",
-    ),
-    "single_decode": (
-        "--microbatches",
-        "--chunk-size",
-        "--prefix-hit-rate",
-        "--spec-tokens",
-    ),
-    "single_verify": ("--microbatches", "--chunk-size", "--prefix-hit-rate"),
-    "single_prefill": (
-        "--decoding-seqs",
-        "--output-tok-s",
-        "--mean-tpot-ms",
-        "--spec-tokens",
-        "--max-rows-per-call",
-    ),
-    "single_mixed": ("--microbatches",),
-    "list_models": (),
-    "calibrate": (
-        "--regime-sweep",
-        "--search-layer-groups",
-        "--html",
-        "--workbench-html",
-        "--bucket-schedule",
-        "--explain",
-        "--unresolved",
-        "--isl",
-        "--osl",
-        "--context",
-        "--prefix-hit-rate",
-        "--chunk-size",
-        "--microbatches",
-        "--segment-layers",
-        "--spec-tokens",
-        "--layer-groups",
-        "--kv-split",
-        "--dma-buffers",
-        "--moe-mode",
-        "--measurements",
-        "--op-overhead-us",
-        "--dispatch-regime",
-        "--host-head-us",
-        "--per-op-step-us",
-        "--step-coverage",
-        "--max-rows-per-call",
-        "--objective",
-        "--json",
-        "--list-models",
-        "--no-deployment-preset",
-        "--no-vmem-alias",
-        "--vmem-fit-headroom",
-        "--vmem-budget-mib",
-        "--hbm-utilization-cap",
-        "--act-dtype",
-        "--kv-dtype",
-        "--state-dtype",
-        "--config",
-        "--hf-repo",
-        "--decoding-seqs",
-        "--output-tok-s",
-        "--mean-tpot-ms",
-    ),
-}
+FLAG_APPLICABILITY_TABLE: Mapping[str, tuple[str, ...]] = MappingProxyType(
+    {
+        "regime_sweep": (
+            "--search-layer-groups",
+            "--explain",
+            "--phase",
+            "--batch",
+            "--decoding-seqs",
+            "--output-tok-s",
+            "--mean-tpot-ms",
+            "--isl",
+            "--osl",
+            "--context",
+            "--prefix-hit-rate",
+            "--spec-tokens",
+            "--chunk-size",
+            "--microbatches",
+            "--segment-layers",
+            "--kv-split",
+            "--layer-groups",
+            "--moe-mode",
+            "--per-op-step-us",
+            "--step-coverage",
+        ),
+        "search_layer_groups": (
+            "--explain",
+            "--unresolved",
+            "--objective",
+            "--per-op-step-us",
+            "--step-coverage",
+            "--hbm-utilization-cap",
+            "--segment-layers",
+            "--microbatches",
+            "--spec-tokens",
+        ),
+        "single_decode": (
+            "--microbatches",
+            "--chunk-size",
+            "--prefix-hit-rate",
+            "--spec-tokens",
+        ),
+        "single_verify": ("--microbatches", "--chunk-size", "--prefix-hit-rate"),
+        "single_prefill": (
+            "--decoding-seqs",
+            "--output-tok-s",
+            "--mean-tpot-ms",
+            "--spec-tokens",
+            "--max-rows-per-call",
+        ),
+        "single_mixed": ("--microbatches",),
+        "list_models": (),
+        "calibrate": (
+            "--regime-sweep",
+            "--search-layer-groups",
+            "--html",
+            "--workbench-html",
+            "--bucket-schedule",
+            "--explain",
+            "--unresolved",
+            "--isl",
+            "--osl",
+            "--context",
+            "--prefix-hit-rate",
+            "--chunk-size",
+            "--microbatches",
+            "--segment-layers",
+            "--spec-tokens",
+            "--layer-groups",
+            "--kv-split",
+            "--dma-buffers",
+            "--moe-mode",
+            "--measurements",
+            "--op-overhead-us",
+            "--dispatch-regime",
+            "--host-head-us",
+            "--per-op-step-us",
+            "--step-coverage",
+            "--max-rows-per-call",
+            "--objective",
+            "--json",
+            "--list-models",
+            "--no-deployment-preset",
+            "--no-vmem-alias",
+            "--vmem-fit-headroom",
+            "--vmem-budget-mib",
+            "--hbm-utilization-cap",
+            "--act-dtype",
+            "--kv-dtype",
+            "--state-dtype",
+            "--config",
+            "--hf-repo",
+            "--decoding-seqs",
+            "--output-tok-s",
+            "--mean-tpot-ms",
+        ),
+    }
+)
 CALIBRATE_SUPPORTED_FLAGS: tuple[str, ...] = (
     "--trace",
     "--out",
@@ -892,6 +895,43 @@ def _disallowed_flags_for_mode(
     return bad
 
 
+def _validate_single_mode_flags(
+    args: argparse.Namespace,
+    explicit_flags: frozenset[str] | None,
+    parsed_flags: Mapping[str, object],
+) -> None:
+    """Validate single-run and `--search-layer-groups` flag constraints."""
+    if args.search_layer_groups and (
+        bad := _disallowed_flags_for_mode(
+            "search_layer_groups", parsed_flags, explicit_flags
+        )
+    ):
+        msg = f"--search-layer-groups cannot be combined with {', '.join(bad)}"
+        raise errors.MegakernelConfigError(msg)
+    phase = args.phase or DEFAULT_PHASE
+    if bad := _disallowed_flags_for_mode(
+        f"single_{phase}", parsed_flags, explicit_flags
+    ):
+        msg = f"{', '.join(bad)} is not valid with --phase {phase}"
+        raise errors.MegakernelConfigError(msg)
+    if (
+        args.segment_layers is not None or "--segment-layers" in (explicit_flags or ())
+    ) and args.layer_groups is not None:
+        msg = "--segment-layers cannot be combined with --layer-groups"
+        raise errors.MegakernelConfigError(msg)
+    eff_isl = DEFAULT_PREFILL_ISL if args.isl is None else args.isl
+    if args.context is not None and 0 < args.context < eff_isl:
+        msg = f"--context ({args.context}) must be >= --isl ({eff_isl}) when nonzero"
+        raise errors.MegakernelConfigError(msg)
+    if (
+        phase == "prefill"
+        and (args.chunk_size or 0) > 0
+        and args.microbatches is not None
+    ):
+        msg = "--microbatches cannot be combined with positive --chunk-size"
+        raise errors.MegakernelConfigError(msg)
+
+
 def _validate_cli_combinations(
     args: argparse.Namespace,
     explicit_flags: frozenset[str] | None = None,
@@ -922,35 +962,7 @@ def _validate_cli_combinations(
             msg = f"{mode_flag} cannot be combined with {', '.join(bad)}"
             raise errors.MegakernelConfigError(msg)
         return
-    if args.search_layer_groups and (
-        bad := _disallowed_flags_for_mode(
-            "search_layer_groups", parsed_flags, explicit_flags
-        )
-    ):
-        msg = f"--search-layer-groups cannot be combined with {', '.join(bad)}"
-        raise errors.MegakernelConfigError(msg)
-    phase = args.phase or DEFAULT_PHASE
-    if bad := _disallowed_flags_for_mode(
-        f"single_{phase}", parsed_flags, explicit_flags
-    ):
-        msg = f"{', '.join(bad)} is not valid with --phase {phase}"
-        raise errors.MegakernelConfigError(msg)
-    if (
-        args.segment_layers is not None or "--segment-layers" in (explicit_flags or ())
-    ) and args.layer_groups is not None:
-        msg = "--segment-layers cannot be combined with --layer-groups"
-        raise errors.MegakernelConfigError(msg)
-    eff_isl = DEFAULT_PREFILL_ISL if args.isl is None else args.isl
-    if args.context is not None and 0 < args.context < eff_isl:
-        msg = f"--context ({args.context}) must be >= --isl ({eff_isl}) when nonzero"
-        raise errors.MegakernelConfigError(msg)
-    if (
-        phase == "prefill"
-        and (args.chunk_size or 0) > 0
-        and args.microbatches is not None
-    ):
-        msg = "--microbatches cannot be combined with positive --chunk-size"
-        raise errors.MegakernelConfigError(msg)
+    _validate_single_mode_flags(args, explicit_flags, parsed_flags)
 
 
 def _validate_unique_output_paths(args: argparse.Namespace) -> None:
@@ -1189,9 +1201,7 @@ def _run_sweep_command(
         measurements=measurements_path,
     )
     sweep = advise_regimes(profile, chip_spec, options=sweep_options)
-    invalid = any(
-        entry.verdict.startswith("invalid_config(") for entry in sweep.regimes
-    )
+    invalid = any(is_invalid_config_verdict(entry.verdict) for entry in sweep.regimes)
     exit_code = INVALID_CONFIG_EXIT_CODE if invalid else 0
     if args.html is not None:
         write_advisor_html(sweep, args.html)
@@ -1201,6 +1211,7 @@ def _run_sweep_command(
                 measurements_path,
                 chip_name=chip_spec.name,
                 model_name=profile.name,
+                model_canonicalizer=models.canonicalize_model_name,
             )
             if measurements_path is not None
             else None
@@ -1243,7 +1254,7 @@ def _format_single_layout_source(
         if workload.phase in ("decode", "verify")
         else ("prefill" if workload.phase == "prefill" else "")
     )
-    preset = DEPLOYMENT_PRESETS.get(profile.name) if role else None
+    preset = models.DEPLOYMENT_PRESETS.get(profile.name) if role else None
     if preset is None:
         return "auto-recommended"
     preset_layout = preset.decode if role == "decode" else preset.prefill
@@ -1311,7 +1322,7 @@ def _run_single_command(
                 pcp=args.pcp,
             )
         )
-        ep_degree = _resolve_ep(profile, eff_tp_degree, args.dp, eff_pcp, ep_degree)
+        ep_degree = resolve_ep(profile, eff_tp_degree, args.dp, eff_pcp, ep_degree)
     workload = replace(
         base_workload,
         tp=tp_degree,
@@ -1322,7 +1333,7 @@ def _run_single_command(
         search_report = search_layer_groups(
             profile, workload, chip_spec, measurements=measurements_path
         )
-        invalid = bool(_mesh_divisibility_reasons(profile, workload, chip_spec))
+        invalid = bool(mesh_divisibility_reasons(profile, workload, chip_spec))
         exit_code = _finish_output(
             args,
             search_report.to_dict(),
@@ -1346,7 +1357,7 @@ def _run_single_command(
                 layout_source=layout_source,
             ),
             INVALID_CONFIG_EXIT_CODE
-            if report.verdict.startswith("invalid_config(")
+            if is_invalid_config_verdict(report.verdict)
             else 0,
         )
     if args.json is None and args.ep is None and profile.num_experts > 0:
@@ -1641,6 +1652,7 @@ def _resolve_serve_targets(
             cleaned_measurements,
             chip_name=chip_specification.name,
             model_name=model_profile.name,
+            model_canonicalizer=models.canonicalize_model_name,
         )
         if cleaned_measurements is not None
         else None
@@ -1691,7 +1703,7 @@ def _run_serve_cli(argv: Sequence[str]) -> int:
         return (
             INVALID_CONFIG_EXIT_CODE
             if any(
-                entry.verdict.startswith("invalid_config(")
+                is_invalid_config_verdict(entry.verdict)
                 for entry in sweep_report.regimes
             )
             else 0

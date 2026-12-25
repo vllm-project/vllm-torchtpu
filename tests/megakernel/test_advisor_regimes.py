@@ -23,6 +23,7 @@ import re
 import runpy
 import sys
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -2702,7 +2703,11 @@ def test_saturation_batch_stays_within_cap_for_wide_dp(
         prefill_windows=base_preset.prefill_windows,
         source=base_preset.source,
     )
-    monkeypatch.setitem(models.DEPLOYMENT_PRESETS, "qwen3.5-397b", custom_preset)
+    monkeypatch.setattr(
+        models,
+        "DEPLOYMENT_PRESETS",
+        MappingProxyType({**models.DEPLOYMENT_PRESETS, "qwen3.5-397b": custom_preset}),
+    )
     sweep_report = advisor.advise_regimes("qwen3.5-397b", "tpu7x")
     saturated_rows = [
         regime_entry
@@ -2737,7 +2742,11 @@ def test_saturated_verify_row_uses_saturation_layout_draft_tokens(
         prefill_windows=base_preset.prefill_windows,
         source=base_preset.source,
     )
-    monkeypatch.setitem(models.DEPLOYMENT_PRESETS, "qwen3.5-397b", custom_preset)
+    monkeypatch.setattr(
+        models,
+        "DEPLOYMENT_PRESETS",
+        MappingProxyType({**models.DEPLOYMENT_PRESETS, "qwen3.5-397b": custom_preset}),
+    )
     sweep_report = advisor.advise_regimes("qwen3.5-397b", "tpu7x")
     verify_saturated = next(
         regime_entry
@@ -3348,8 +3357,14 @@ def test_cli_entrypoint_reports_config_errors_without_traceback(
         monkeypatch.setattr(
             sys, "argv", ["vllm_torchtpu.megakernel.advisor", *cli_args]
         )
+        monkeypatch.delitem(
+            sys.modules, "vllm_torchtpu.megakernel.advisor.__main__", raising=False
+        )
         with pytest.raises(SystemExit) as exc_info:
             runpy.run_module("vllm_torchtpu.megakernel.advisor", run_name="__main__")
+        monkeypatch.delitem(
+            sys.modules, "vllm_torchtpu.megakernel.advisor.__main__", raising=False
+        )
         captured = capsys.readouterr()
         assert exc_info.value.code == expected_exit
         assert "Traceback" not in captured.err
@@ -4851,3 +4866,85 @@ def test_advise_regimes_isolates_host_head_by_phase_and_workload_by_batch() -> N
         assert "calibrated_host_head_us" not in other_phase.metrics
         assert other_phase.metrics["host_head_us"]["tag"] == "ASSUMED"
         assert other_phase.metrics["launch_gap_us"]["tag"] == "MEASURED"
+
+
+def test_advise_regimes_and_recommend_accept_other_phase_measurements() -> None:
+    """Verify prefill measurements never break decode layout search on custom models."""
+    base_profile = advisor.resolve_model_profile("qwen3.5-397b")
+    custom_profile = dataclasses.replace(base_profile, name="custom-nonpreset-profile")
+    prefill_meas = {
+        "schema": "advisor.measurements.v1",
+        "source": {"chip": "tpu7x", "model": custom_profile.name, "phase": "prefill"},
+        "step_time_us": {"p50": 50000.0, "p90": 52000.0, "n": 4},
+    }
+    sweep_base = advisor.advise_regimes(custom_profile, "tpu7x")
+    sweep_meas = advisor.advise_regimes(
+        custom_profile,
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(measurements=prefill_meas),
+    )
+    assert sweep_meas.parallelism == sweep_base.parallelism
+    rec = advisor.recommend_parallelism(
+        custom_profile,
+        "tpu7x",
+        options=advisor.ParallelismSearchOptions(
+            phase="decode", measurements=prefill_meas
+        ),
+    )
+    assert rec.tp >= 1
+
+
+def test_compare_parallelism_candidates_scopes_measurements_per_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify candidate rows keep per_op_step_us when matching row dims != template."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    per_op_us = 12345.0
+    cal = {
+        "schema": "advisor.measurements.v1",
+        "source": {
+            "chip": "tpu7x",
+            "model": profile.name,
+            "phase": "decode",
+            "tp": 8,
+            "ep": 8,
+            "dp": 2,
+            "batch": 32,
+        },
+        "per_op_step_us": {"p50": per_op_us, "p90": per_op_us, "n": 5},
+    }
+    seen_per_op: dict[tuple[int, int, int, int], tuple[float, str]] = {}
+    real_advise = verdict.advise
+
+    def _recording_advise(
+        prof: models.ModelProfile | str | Mapping[str, object],
+        wl: advisor.WorkloadSpec,
+        chip: advisor.ChipSpec | str = "tpu7x",
+        measurements: object = None,
+        *,
+        priors: specs.CostModelPriors = specs.DEFAULT_COST_MODEL_PRIORS,
+    ) -> specs.AdvisorReport:
+        """Record per_op_step_us measurement provenance for each advised layout."""
+        rep = real_advise(
+            prof,
+            wl,
+            chip,
+            measurements=cast("specs.MeasurementsData | None", measurements),
+            priors=priors,
+        )
+        metric = rep.metrics["per_op_step_us"]
+        key = (wl.tp, wl.ep, wl.dp, wl.batch)
+        seen_per_op[key] = (float(metric["value"]), str(metric["tag"]))
+        return rep
+
+    monkeypatch.setattr(verdict, "advise", _recording_advise)
+    template = advisor.WorkloadSpec(phase="decode", batch=16, context=4096, tp=4, ep=4)
+    layouts = [
+        advisor.ParallelLayout(tp=4, ep=4, dp=1),
+        advisor.ParallelLayout(tp=8, ep=8, dp=2),
+    ]
+    advisor.compare_parallelism_candidates(
+        profile, layouts, chip="tpu7x", base_workload=template, measurements=cal
+    )
+    assert seen_per_op[(4, 4, 1, 16)][1] != "MEASURED"
+    assert seen_per_op[(8, 8, 2, 32)] == (pytest.approx(per_op_us), "MEASURED")

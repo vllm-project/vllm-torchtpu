@@ -45,15 +45,19 @@ from vllm_torchtpu.megakernel.advisor import (
 )
 from vllm_torchtpu.megakernel.advisor.__main__ import _run_cli_entrypoint
 from vllm_torchtpu.megakernel.advisor.cli import _disallowed_flags_for_mode
-from vllm_torchtpu.megakernel.advisor.regimes import _select_layouts
+from vllm_torchtpu.megakernel.advisor.regimes import (
+    _EvalTarget,
+    _select_layouts_for_target,
+)
 from vllm_torchtpu.megakernel.advisor.roofline import (
-    _evaluate_scopes,
-    _evaluate_scopes_with_context,
-    _EvaluatedScopes,
+    EvaluatedScopes,
+    ScopeEvalOptions,
     _ScopeContextBuilder,
     _split_residual,
     build_stage_plan,
     evaluate_pipeline_stage_totals,
+    evaluate_scopes_for_context,
+    evaluate_scopes_with_context,
 )
 from vllm_torchtpu.megakernel.advisor.verdict import _scope_sync_boundaries
 from vllm_torchtpu.megakernel.core import errors
@@ -177,7 +181,7 @@ def _scope_by_name(
 
 
 def _install_counting_eval(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """Patch `verdict._evaluate_scopes_with_context` and return mutable call counter."""
+    """Patch `verdict.evaluate_scopes_with_context` and return mutable call counter."""
     call_counts = [0]
 
     def _counting_eval(
@@ -185,20 +189,15 @@ def _install_counting_eval(monkeypatch: pytest.MonkeyPatch) -> list[int]:
         eval_workload: specs.WorkloadSpec,
         chip_spec: advisor.ChipSpec,
         *,
-        plan_error: str = "",
-        measurements: specs.MeasurementsData | None = None,
-    ) -> _EvaluatedScopes:
-        """Increment call count and delegate to `_evaluate_scopes_with_context`."""
+        options: ScopeEvalOptions | None = None,
+    ) -> EvaluatedScopes:
+        """Increment call count and delegate to `evaluate_scopes_with_context`."""
         call_counts[0] += 1
-        return _evaluate_scopes_with_context(
-            profile,
-            eval_workload,
-            chip_spec,
-            plan_error=plan_error,
-            measurements=measurements,
+        return evaluate_scopes_with_context(
+            profile, eval_workload, chip_spec, options=options
         )
 
-    monkeypatch.setattr(verdict, "_evaluate_scopes_with_context", _counting_eval)
+    monkeypatch.setattr(verdict, "evaluate_scopes_with_context", _counting_eval)
     return call_counts
 
 
@@ -206,18 +205,18 @@ def _roofline_boundary_sync_fd_deltas(
     profile: advisor.ModelProfile,
     workload: advisor.WorkloadSpec,
     chip: advisor.ChipSpec,
-) -> tuple[_EvaluatedScopes, dict[advisor.FusionScope, float]]:
+) -> tuple[EvaluatedScopes, dict[advisor.FusionScope, float]]:
     """Return evaluated scopes and per-scope boundary-sync FD upper deltas."""
-    evaluated = _evaluate_scopes_with_context(profile, workload, chip)
+    evaluated = evaluate_scopes_with_context(profile, workload, chip)
     # Zero first_slot_bytes to isolate boundary-sync hop delta from DMA fill/drain.
     zero_slot_ctx = dataclasses.replace(evaluated.scope_context, first_slot_bytes=0.0)
-    est_with_factor, _ = _evaluate_scopes(
+    est_with_factor, _ = evaluate_scopes_for_context(
         zero_slot_ctx,
         profile,
         evaluated.eval_workload,
         upper_priors=(True, True),
     )
-    est_without_factor, _ = _evaluate_scopes(
+    est_without_factor, _ = evaluate_scopes_for_context(
         zero_slot_ctx,
         profile,
         evaluated.eval_workload,
@@ -236,7 +235,7 @@ def _assert_boundary_sync_sensitivity_matches_fd(
     workload: advisor.WorkloadSpec,
     chip: advisor.ChipSpec,
     report: advisor.AdvisorReport,
-) -> tuple[_EvaluatedScopes, dict[advisor.FusionScope, float]]:
+) -> tuple[EvaluatedScopes, dict[advisor.FusionScope, float]]:
     """Verify `boundary_sync_hop_factor` sensitivity matches roofline FD delta."""
     evaluated, fill_deltas = _roofline_boundary_sync_fd_deltas(profile, workload, chip)
     per_op_est = report.scopes[0]
@@ -1500,8 +1499,8 @@ def test_asymptotic_decode_intensity_invariant_to_dcp_and_caps_dsa() -> None:
     wl_norep_d2 = advisor.WorkloadSpec(
         phase="decode", batch=16, context=4096, tp=2, ep=8, dp=4, dcp=2
     )
-    ev_norep_d1 = _evaluate_scopes_with_context(qwen_profile, wl_norep_d1, chip_tpu7x)
-    ev_norep_d2 = _evaluate_scopes_with_context(qwen_profile, wl_norep_d2, chip_tpu7x)
+    ev_norep_d1 = evaluate_scopes_with_context(qwen_profile, wl_norep_d1, chip_tpu7x)
+    ev_norep_d2 = evaluate_scopes_with_context(qwen_profile, wl_norep_d2, chip_tpu7x)
     r_norep_d1 = advisor.advise(qwen_profile, wl_norep_d1, chip_tpu7x)
     r_norep_d2 = advisor.advise(qwen_profile, wl_norep_d2, chip_tpu7x)
     assert (
@@ -1739,7 +1738,7 @@ def test_uncalibrated_how_to_settle_mentions_no_unlanded_cli_flags() -> None:
 def test_advise_matches_evaluate_scopes_with_measurements_ring_plan(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify advise shares _evaluate_scopes_with_context once with evaluate_scopes."""
+    """Verify advise shares evaluate_scopes_with_context once with evaluate_scopes."""
     qwen_profile = advisor.resolve_model_profile("qwen3.5-397b")
     workload = advisor.WorkloadSpec(
         phase="decode", batch=16, tp=8, ep=8, moe_mode_explicit=True
@@ -1836,13 +1835,13 @@ def test_scope_assumption_sensitivities_match_roofline_upper_deltas(
     if mode == "pp_decode":
         assert by_name["boundary_sync_hop_factor"] > 0.0
 
-    est_with_coll, _ = _evaluate_scopes(
+    est_with_coll, _ = evaluate_scopes_for_context(
         evaluated.scope_context,
         profile,
         evaluated.eval_workload,
         upper_priors=(True, True),
     )
-    est_without_coll, _ = _evaluate_scopes(
+    est_without_coll, _ = evaluate_scopes_for_context(
         evaluated.scope_context,
         profile,
         evaluated.eval_workload,
@@ -2301,15 +2300,15 @@ def test_collective_sensitivities_match_finite_differences(
     assert by_name["collective_latency_us"] > 0.0, model_slug
     if "call_factor" not in expected_features:
         assert "per_op_collective_call_factor" not in by_name, model_slug
-    ev_lo = _evaluate_scopes_with_context(profile, workload, chip_lo)
-    ev_hi = _evaluate_scopes_with_context(profile, workload, chip_hi)
-    s_lo, _ = _evaluate_scopes(
+    ev_lo = evaluate_scopes_with_context(profile, workload, chip_lo)
+    ev_hi = evaluate_scopes_with_context(profile, workload, chip_hi)
+    s_lo, _ = evaluate_scopes_for_context(
         ev_lo.scope_context,
         profile,
         ev_lo.eval_workload,
         upper_priors=(False, False),
     )
-    s_hi, _ = _evaluate_scopes(
+    s_hi, _ = evaluate_scopes_for_context(
         ev_hi.scope_context,
         profile,
         ev_hi.eval_workload,
@@ -3662,7 +3661,7 @@ def _assert_gpipe_weights_slowest_evaluated_stage() -> None:
         op_overhead_us=10.0,
         layer_groups=groups,
     )
-    eval_res = _evaluate_scopes_with_context(q35, wl, chip)
+    eval_res = evaluate_scopes_with_context(q35, wl, chip)
     plan = build_stage_plan(q35, eval_res.eval_workload)
     stage_ests: list[tuple[specs.ScopeEstimate, ...]] = []
     for stage_idx, stage in enumerate(plan.stages):
@@ -3680,7 +3679,7 @@ def _assert_gpipe_weights_slowest_evaluated_stage() -> None:
             launch_gap_upper_us=eval_res.scope_context.launch_gap_upper_us,
         )
         stage_ests.append(
-            tuple(_evaluate_scopes(sub_ctx, q35, eval_res.eval_workload)[0])
+            tuple(evaluate_scopes_for_context(sub_ctx, q35, eval_res.eval_workload)[0])
         )
     pp_tot = evaluate_pipeline_stage_totals(
         q35,
@@ -3713,7 +3712,7 @@ def _assert_pp_e2e_scope_selection_and_source_scope_gate() -> None:
     wl_pp8 = specs.WorkloadSpec(
         phase="decode", batch=8, isl=2048, context=2048, tp=8, ep=8, pp=8
     )
-    eval_res = _evaluate_scopes_with_context(q35, wl_pp8, chip)
+    eval_res = evaluate_scopes_with_context(q35, wl_pp8, chip)
     pp_totals = evaluate_pipeline_stage_totals(
         q35,
         eval_res.eval_workload,
@@ -3811,7 +3810,7 @@ def _assert_canonical_sharding_helpers() -> None:
     expected_ep_kimi = 128
     dp_thirty_two = 32
     assert (
-        vmem.default_ep_degree(kimi, expected_tp_eight, dp_thirty_two, 1)
+        specs.default_ep_degree(kimi, expected_tp_eight, dp_thirty_two, 1)
         == expected_ep_kimi
     )
     rec = advisor.recommend_parallelism(
@@ -3831,28 +3830,26 @@ def _assert_canonical_sharding_helpers() -> None:
     assert rec.hbm_used_gb == ref_advise.hbm_used_gb
 
     expected_dcp_four = 4
-    sel = _select_layouts(
-        q35,
-        chip,
+    eval_target = _EvalTarget(q35, chip)
+    sel = _select_layouts_for_target(
+        eval_target,
         specs.WorkloadSpec(phase="decode"),
-        advisor.RegimeSweepOptions(tp=1, dcp=4, pcp=2),
+        advisor.ParallelismSearchOptions(phase="decode", tp=1, dcp=4, pcp=2),
         None,
     )
     assert sel.decode.tp == expected_dcp_four
     assert sel.decode.dcp == expected_dcp_four
-    sel_pcp1 = _select_layouts(
-        q35,
-        chip,
+    sel_pcp1 = _select_layouts_for_target(
+        eval_target,
         specs.WorkloadSpec(phase="decode"),
-        advisor.RegimeSweepOptions(tp=1, dcp=4, pcp=1),
+        advisor.ParallelismSearchOptions(phase="decode", tp=1, dcp=4, pcp=1),
         None,
     )
     assert sel_pcp1.decode.tp == expected_dcp_four
-    sel_tp8 = _select_layouts(
-        q35,
-        chip,
+    sel_tp8 = _select_layouts_for_target(
+        eval_target,
         specs.WorkloadSpec(phase="decode"),
-        advisor.RegimeSweepOptions(tp=8, dcp=4, pcp=2),
+        advisor.ParallelismSearchOptions(phase="decode", tp=8, dcp=4, pcp=2),
         None,
     )
     assert sel_tp8.decode.tp == expected_tp_eight
@@ -3876,11 +3873,10 @@ def _assert_canonical_sharding_helpers() -> None:
     with pytest.raises(
         errors.MegakernelConfigError, match=r"tp=1 shorthand.*invalid when pcp > 1"
     ):
-        _select_layouts(
-            q35,
-            chip,
+        _select_layouts_for_target(
+            eval_target,
             specs.WorkloadSpec(phase="mixed"),
-            advisor.RegimeSweepOptions(tp=1, dcp=4, pcp=2),
+            advisor.ParallelismSearchOptions(phase="mixed", tp=1, dcp=4, pcp=2),
             None,
         )
 
