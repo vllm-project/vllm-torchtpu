@@ -414,3 +414,71 @@ def test_fused_prefill_direct_q8_matches_reference():
             bm = _block_maxima(row_pad[None, :], 8)[0]
             bm[-1] = np.inf
             np.testing.assert_array_equal(pub[r], _expected_topk(bm, publish))
+
+
+def test_scorer_init_copies_use_separate_semaphores(monkeypatch):
+    """Copies in flight together at scorer start must not share a DMA semaphore.
+
+    DMA semaphores count bytes, so a wait on a shared one can return on the bytes
+    of another copy. The wrong top-k this caused is too rare to test for directly.
+    """
+    _require_tpu_v7()
+    make_copy = fused_score_topk._dma
+    scorer = fused_score_topk._FusedDenseKernel
+    run_scorer = scorer.run
+    in_flight, waited, init_semaphores = [], [False], []
+
+    class RecordedCopy:
+        def __init__(self, src, dst, sem):
+            self.copy, self.sem = make_copy(src, dst, sem), sem
+
+        def start(self):
+            if waited[0]:
+                in_flight.clear()
+            waited[0] = False
+            in_flight.append(self.sem)
+            self.copy.start()
+
+        def wait(self):
+            waited[0] = True
+            self.copy.wait()
+
+    def recorded_run(self):
+        init_semaphores.extend(in_flight)
+        run_scorer(self)
+
+    monkeypatch.setattr(fused_score_topk, "_dma", RecordedCopy)
+    monkeypatch.setattr(scorer, "run", recorded_run)
+    requests, queries, width = 16, 6, 16384
+    rows, layout = requests * queries, PackedFP8Layout(32, page_size=256)
+
+    def select(q, pool, table, weights, lengths, offsets):
+        return fused_score_topk.fused_score_and_block_topk(
+            q,
+            (pool,),
+            table,
+            weights,
+            lengths,
+            offsets,
+            layout=layout,
+            topk=512,
+            width=width,
+            query_size=queries,
+            maxima_block=8,
+            publish=2048,
+        )
+
+    # Tracing the kernels is enough; nothing runs on the device.
+    jax.eval_shape(
+        select,
+        jax.ShapeDtypeStruct((rows, 32, 128), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((layout.pages * layout.page_stride, 128), jnp.int32),
+        jax.ShapeDtypeStruct((requests, width // 256), jnp.int32),
+        jax.ShapeDtypeStruct((rows, 32), jnp.float32),
+        jax.ShapeDtypeStruct((rows,), jnp.int32),
+        jax.ShapeDtypeStruct((requests + 1,), jnp.int32),
+    )
+    assert init_semaphores
+    # The same semaphore object used by two of these copies is the bug.
+    for i, sem in enumerate(init_semaphores):
+        assert all(sem is not other for other in init_semaphores[:i])
