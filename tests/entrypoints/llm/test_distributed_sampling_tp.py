@@ -19,9 +19,11 @@ Run with: pytest tests/entrypoints/llm/test_distributed_sampling_tp.py -v
 import os
 
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
 
+from vllm_torchtpu import tpu_info
 from vllm_torchtpu.layers.adapter.sample.distributed_sampling import (
     DistributedSamplingMode,
 )
@@ -51,6 +53,14 @@ def _get_local_tpu_chip_count() -> int:
         pytest.skip(f"Unable to detect local TPU chip count: {e}")
 
 
+def _tp_size() -> int:
+    """Two, except on v6e, which has no two-chip topology: there, the eight of
+    the lane's other TP tests."""
+    if tpu_info.get_chip_version() is pltpu.ChipVersion.TPU_V6E:
+        return 8
+    return 2
+
+
 def _install_distributed_sampling_counters(worker):
     runner = worker.model_runner
     orig_dist = runner._sample_distributed
@@ -78,13 +88,17 @@ def _install_distributed_sampling_counters(worker):
 
 
 def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatch):
+    # Count chips first, since get_chip_version() reports TPU7x when it cannot tell.
     num_chips = _get_local_tpu_chip_count()
-    if num_chips < 2:
-        pytest.skip(f"Distributed sampling TP test needs >= 2 chips, found {num_chips}")
+    tp_size = _tp_size()
+    if num_chips < tp_size:
+        pytest.skip(
+            f"Distributed sampling TP test needs >= {tp_size} chips, found {num_chips}"
+        )
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
     # Save/restore TPU distributed bootstrap env vars mutated by TpuPlatform so
-    # this TP=2 test does not leak a 2-chip TORCH_TPU_TOPOLOGY into subsequent
+    # this test's TP=2 does not leak a 2-chip TORCH_TPU_TOPOLOGY into subsequent
     # TP=8 tests running in the same pytest process.
     saved_env = {k: os.environ.get(k) for k in _TPU_LAUNCH_ENV_KEYS}
     llm = None
@@ -96,7 +110,7 @@ def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatc
             max_num_batched_tokens=32,
             max_num_seqs=8,
             max_model_len=64,
-            tensor_parallel_size=2,
+            tensor_parallel_size=tp_size,
             async_scheduling=True,
             gpu_memory_utilization=0.6,
             enforce_eager=False,
