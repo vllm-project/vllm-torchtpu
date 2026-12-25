@@ -216,6 +216,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    TPU_DCP_HYBRID_FINE_PREFIX_HITS: bool = False
 
 
 def env_with_choices(
@@ -1401,6 +1402,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
+    ),
+    # Enable sub-block prefix-cache hits on hybrid full-attention + SWA models
+    # under DCP > 1 (uses --prefix-match-unit if set, else GCD of cacheable
+    # group block sizes).
+    "TPU_DCP_HYBRID_FINE_PREFIX_HITS": env_bool(
+        "TPU_DCP_HYBRID_FINE_PREFIX_HITS", default=False
     ),
 }
 

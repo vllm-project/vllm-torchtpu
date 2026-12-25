@@ -2932,6 +2932,25 @@ class TPUModelRunner(GPUModelRunner):
         )
         self._copy_mamba_state_blocks(self.kv_cache_raw_tensors, src_t, dst_t)
 
+    def _dense_kv_copy_fine_unit(self) -> int | None:
+        from vllm_torchtpu import _dcp_fine_prefix_match_unit
+
+        kv_cache_config = getattr(self, "kv_cache_config", None)
+        if (
+            kv_cache_config is None
+            or kv_cache_config.has_mamba_layers
+            or self.is_unified_pool_used()
+            or not getattr(self, "kv_caches", None)
+        ):
+            return None
+        # Fixed once the KV cache config is set; cache it per config.
+        cached = getattr(self, "_dense_kv_copy_cache", None)
+        if cached is None or cached[0] is not kv_cache_config:
+            unit = _dcp_fine_prefix_match_unit(kv_cache_config, self.vllm_config)
+            cached = (kv_cache_config, unit)
+            self._dense_kv_copy_cache = cached
+        return cached[1]
+
     def _dense_kv_copy_supported(self) -> bool:
         """Whether CoW copies run on the per-layer KV cache tensors.
 
@@ -2942,23 +2961,7 @@ class TPUModelRunner(GPUModelRunner):
         layer whose dim 0 is the (kernel-granular) block axis. Mamba state
         without the unified pool is not block-indexed that way.
         """
-        from vllm_torchtpu import _dcp_fine_prefix_match_unit
-
-        kv_cache_config = getattr(self, "kv_cache_config", None)
-        if (
-            kv_cache_config is None
-            or kv_cache_config.has_mamba_layers
-            or self.is_unified_pool_used()
-            or not getattr(self, "kv_caches", None)
-        ):
-            return False
-        # Fixed once the KV cache config is set; cache it per config.
-        cached = getattr(self, "_dense_kv_copy_cache", None)
-        if cached is None or cached[0] is not kv_cache_config:
-            unit = _dcp_fine_prefix_match_unit(kv_cache_config, self.vllm_config)
-            cached = (kv_cache_config, unit is not None)
-            self._dense_kv_copy_cache = cached
-        return cached[1]
+        return self._dense_kv_copy_fine_unit() is not None
 
     def _dense_kv_copy_pool_sets(self) -> dict[int, list[torch.Tensor]]:
         """Group the unique per-layer caches by manager-block split.
@@ -3015,14 +3018,24 @@ class TPUModelRunner(GPUModelRunner):
         are quiescent, like the seed-copy precompile. All-zero indices copy
         the null block onto itself.
         """
-        if not self._dense_kv_copy_supported():
+        unit = self._dense_kv_copy_fine_unit()
+        if unit is None:
             return
         pool_sets = self._dense_kv_copy_pool_sets()
-        # At most one CoW pair per newly scheduled request per step.
+        from vllm_torchtpu.core.dcp_fine_prefix_hits import (
+            count_dcp_cow_eligible_groups,
+        )
+
+        num_cow_groups = count_dcp_cow_eligible_groups(
+            self.kv_cache_config, self.vllm_config, unit
+        )
+        # At most one CoW pair per CoW-eligible group (resolved block size
+        # larger than the fine prefix-match unit) per newly scheduled request
+        # per step.
         with self._precompile_timed("dense KV CoW copies"):
             for split, pools in pool_sets.items():
                 synchronize_tensors(pools)
-                limit = self._bucket_len(self.max_num_reqs * split)
+                limit = self._bucket_len(self.max_num_reqs * num_cow_groups * split)
                 n = 8
                 while n <= limit:
                     src = torch.zeros(n, dtype=torch.int32).to(self.device)
