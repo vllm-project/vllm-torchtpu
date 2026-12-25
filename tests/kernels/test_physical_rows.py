@@ -143,10 +143,11 @@ def test_physical_rows_match_reference(case):
     np.testing.assert_array_equal(got, want)
 
 
+@pytest.mark.parametrize("rows_chunk", [0, 32])
 @pytest.mark.parametrize("windowed", [False, True])
 @pytest.mark.parametrize("is_dcp_mode", [False, True])
 @pytest.mark.parametrize("case", list(CASES))
-def test_token_major_rows_match_reference(case, is_dcp_mode, windowed):
+def test_token_major_rows_match_reference(case, is_dcp_mode, windowed, rows_chunk):
     """The [tokens, topk] form `prepare_gather_indices` returns without
     `linear_chunk_tokens` (the DCP path) holds the same rows, from the
     table-resident kernel and, past its table budget, the windowed walk."""
@@ -180,6 +181,7 @@ def test_token_major_rows_match_reference(case, is_dcp_mode, windowed):
             total_num_pages=total_pages,
             is_dcp_mode=is_dcp_mode,
             num_valid_tokens=jnp.int32(used),
+            rows_chunk_tokens=rows_chunk,
         )
     want_lens = (topk_indices != -1).sum(axis=1)
     if is_dcp_mode:

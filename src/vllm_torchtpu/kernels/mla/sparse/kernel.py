@@ -361,6 +361,7 @@ def prepare_physical_rows(
     page_size: int,
     total_num_pages: int,
     token_major: bool = False,
+    token_offset: int = 0,
 ) -> tuple[jax.Array, ...]:
     """`prepare_gather_indices`' physical rows, one kernel call per chunk.
 
@@ -370,7 +371,9 @@ def prepare_physical_rows(
     gather's flat index list as a bitcast. Separate calls let each chunk's
     gather start as soon as its own rows exist. Page-table entries must be
     page ids in [0, total_num_pages). `token_major`: each chunk's rows as
-    i32[chunk, topk] instead (the [tokens, topk] form).
+    i32[chunk, topk] instead (the [tokens, topk] form). `token_offset`: the
+    tokens are rows `token_offset...` of a larger batch (for the -1 slots'
+    hashed rows); `cu_q_lens` must then be shifted by it too.
     """
     num_tokens, topk = topk_indices.shape
     if topk % 128:
@@ -421,7 +424,7 @@ def prepare_physical_rows(
         out = pl.pallas_call(
             functools.partial(
                 _physical_rows_kernel,
-                first_token=start,
+                first_token=token_offset + start,
                 block_tokens=block_tokens,
                 topk=topk,
                 page_size=page_size,
@@ -1363,7 +1366,9 @@ def _live_fused_vmem_limit(
     num_tokens: int,
 ) -> int:
     """Scoped VMEM for `prepare_capped_window_live_fused`: 32 MiB unless its blocks need more."""
-    blocks = 2 * 4 * (chunk_size * padded_pps + chunk_size * row_stride * 128 + num_tokens)
+    blocks = (
+        2 * 4 * (chunk_size * padded_pps + chunk_size * row_stride * 128 + num_tokens)
+    )
     scratch = 4 * 128 * (2 * chunk_rows + topk_cap // 128 * chunk_size)
     # 1.5x covers Mosaic's own temporaries (34.1 MiB compiled on a 26.4 MiB estimate).
     need = (blocks + scratch) * 3 // 2
@@ -5346,6 +5351,7 @@ def sparse_ragged_paged_attention(
             is_dcp_mode=is_dcp_mode,
             num_valid_tokens=cu_q_lens[distribution[2]],
             linear_chunk_tokens=(gather_and_attention_chunk_size if linear_rows else 0),
+            rows_chunk_tokens=gather_and_attention_chunk_size,
         )
         if dcp_gather_dedup:
             dedup_plan = prepare_dedup_gather(
@@ -5711,6 +5717,7 @@ def prepare_gather_indices(
     is_dcp_mode: bool = False,
     num_valid_tokens: jax.Array | None = None,  # i32
     linear_chunk_tokens: int = 0,
+    rows_chunk_tokens: int = 0,
 ) -> tuple[jax.Array, Any]:
     """Per-token valid top-k counts and flat cache row indices to gather.
 
@@ -5718,6 +5725,9 @@ def prepare_gather_indices(
     `linear_chunk_tokens` (with `page_indices`): the rows come as
     `prepare_physical_rows`' tuple, one i32[chunk * topk // 128, 128] array
     per chunk of that many tokens, instead of one i32[num_tokens, topk].
+    `rows_chunk_tokens`: build that [num_tokens, topk] array (and the counts)
+    from independent pieces of that many tokens, so a consumer of one piece
+    waits only for that piece of the top-k. Same values.
     """
     if linear_chunk_tokens and page_indices is None:
         raise ValueError("linear physical rows need a page table")
@@ -5760,17 +5770,35 @@ def prepare_gather_indices(
         <= _PHYS_TOKEN_MAJOR_TABLE_BYTES
     ):
         # The same rows as the page-table path below, from the table-resident
-        # lookup kernel in one call (no per-token window of the table).
-        (physical_indices,) = prepare_physical_rows(
-            topk_indices,
-            live_slots,
-            page_indices,
-            cu_q_lens,
-            chunk_tokens=num_tokens,
-            page_size=page_size,
-            total_num_pages=total_num_pages,
-            token_major=True,
-        )
+        # lookup kernel (no per-token window of the table).
+        piece = num_tokens
+        if rows_chunk_tokens and num_tokens % rows_chunk_tokens == 0:
+            piece = rows_chunk_tokens
+        lens, pieces = [], []
+        for start in range(0, num_tokens, piece):
+            part = topk_indices[start : start + piece]
+            live = jnp.sum(part != -1, axis=-1)
+            lens.append(live)
+            pieces += prepare_physical_rows(
+                part,
+                live,
+                page_indices,
+                cu_q_lens - start,
+                chunk_tokens=piece,
+                page_size=page_size,
+                total_num_pages=total_num_pages,
+                token_major=True,
+                token_offset=start,
+            )
+        physical_indices = jnp.concatenate(pieces) if len(pieces) > 1 else pieces[0]
+        if len(lens) > 1:
+            kv_lens = jnp.concatenate(lens)
+            if is_dcp_mode and num_valid_tokens is not None:
+                kv_lens = jnp.where(
+                    jnp.arange(num_tokens, dtype=jnp.int32) < num_valid_tokens,
+                    kv_lens,
+                    0,
+                )
         return kv_lens, physical_indices
     is_padding = topk_indices == -1
     flat_element_index = jnp.arange(num_tokens * topk, dtype=jnp.int32).reshape(
