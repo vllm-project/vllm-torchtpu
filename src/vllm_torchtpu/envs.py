@@ -148,6 +148,7 @@ if TYPE_CHECKING:
     SGLJAX_SKIP_PREQUANT: bool = False
     TPU_GLM_DCP_BLOCK_TOPK: bool = False
     TPU_GLM_DENSE_INDEXER_V2: bool = True
+    TPU_GLM_DENSE_INDEXER_FUSED: bool = False
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int = 0
     TPU_DCP_INDEXER_LOCAL_WINDOW: int = 0
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
@@ -1084,6 +1085,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use the DSV4.1 packed FP8 dense v2 scorer + SparseCore selector for GLM-5.2
     # decode (DCP2) and prefill (DCP1) on TPU v7x SAL caches. Default enabled for GLM.
     "TPU_GLM_DENSE_INDEXER_V2": env_bool("TPU_GLM_DENSE_INDEXER_V2", default=True),
+    # Opt-in to the persistent TC+SC fused score + block top-k kernel with
+    # active-length dynamic bounding inside glm52_dense_indexer_local.
+    "TPU_GLM_DENSE_INDEXER_FUSED": env_bool(
+        "TPU_GLM_DENSE_INDEXER_FUSED", default=False
+    ),
     # Override the dense FP8 MQA scorer's MXU issue depth (0 keeps the default).
     "TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH": env_nonnegative_int(
         "TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH", default=0

@@ -34,8 +34,12 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streamindex_topk import (
     _effective_row_lengths,
 )
+from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk.streaming_topk_config import (
+    STREAMING_TOPK_CONFIG,
+)
 from vllm_torchtpu.kernels.deepseek_v41.index_selection import (
     block_topk,
+    fused_score_topk,
     glm52_dense,
 )
 from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8 import dense_logits_v2
@@ -93,6 +97,184 @@ def _decode_sal_pages(cache_np: np.ndarray, page_ids: np.ndarray):
 
 def test_default_env_flag_enabled():
     assert envs.TPU_GLM_DENSE_INDEXER_V2 is True
+    assert envs.TPU_GLM_DENSE_INDEXER_FUSED is False
+
+
+def test_fused_env_flag_gates_glm52_dense_indexer_local(monkeypatch):
+    """Verify TPU_GLM_DENSE_INDEXER_FUSED defaults OFF and activates fused when 1."""
+    tokens = 48
+    k = 2048
+    pages_per_seq = 128  # 131K width -> exercises 64K active-length dynamic bounding
+    q = jnp.zeros((tokens, HEADS, HEAD_DIM), dtype=jnp.float8_e4m3fn)
+    weights = jnp.ones((tokens, HEADS), dtype=jnp.float32)
+    cache_kv = jnp.zeros((16, 33, 4, PAGE_SIZE), dtype=jnp.uint8)
+    seq_lens = jnp.array([4096] + [0] * 7, dtype=jnp.int32)
+    local_page_table = jnp.zeros((8, pages_per_seq), dtype=jnp.int32)
+    cu_q_lens = jnp.array([0, tokens] + [tokens] * 7, dtype=jnp.int32)
+    distribution = jnp.array([0, 0, 1], dtype=jnp.int32)
+
+    fused_widths: list[int] = []
+    baseline_calls: list[int] = []
+
+    monkeypatch.setattr(fused_score_topk, "is_supported", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        glm52_dense, "_choose_selector", lambda *_a, **_kw: "block_topk"
+    )
+
+    def fake_fused(*_args, width: int, **_kwargs):
+        fused_widths.append(width)
+        return jnp.full((tokens, k), width, dtype=jnp.int32)
+
+    def fake_dense_logits(*_args, max_model_len: int, **_kwargs):
+        baseline_calls.append(max_model_len)
+        return (
+            jnp.zeros((tokens, max_model_len), dtype=jnp.float32),
+            jnp.zeros((tokens, max_model_len // 8), dtype=jnp.float32),
+        )
+
+    def fake_block_topk(*_args, **_kwargs):
+        return jnp.full((tokens, k), 7, dtype=jnp.int32)
+
+    monkeypatch.setattr(fused_score_topk, "fused_score_and_block_topk", fake_fused)
+    monkeypatch.setattr(glm52_dense, "dense_logits_v2", fake_dense_logits)
+    monkeypatch.setattr(block_topk, "block_topk", fake_block_topk)
+
+    # 1. Default OFF: preserves baseline dense_logits_v2 + block_topk path.
+    monkeypatch.setattr(envs, "TPU_GLM_DENSE_INDEXER_FUSED", False)
+    out_default = glm52_dense.glm52_dense_indexer_local(
+        q, weights, cache_kv, seq_lens, local_page_table, cu_q_lens, distribution, k=k
+    )
+    assert fused_widths == []
+    assert baseline_calls == [131072]
+    assert int(out_default[0, 0]) == 7
+
+    # 2. Opt-in ON: activates fused_score_and_block_topk with 64K dynamic bounding.
+    baseline_calls.clear()
+    monkeypatch.setattr(envs, "TPU_GLM_DENSE_INDEXER_FUSED", True)
+    out_fused_short = glm52_dense.glm52_dense_indexer_local(
+        q, weights, cache_kv, seq_lens, local_page_table, cu_q_lens, distribution, k=k
+    )
+    assert baseline_calls == []
+    assert fused_widths == [65536, 131072]
+    assert int(out_fused_short[0, 0]) == 65536
+
+    # Long active length (> 65536) takes the full-width branch.
+    fused_widths.clear()
+    long_seq_lens = jnp.array([100000] + [0] * 7, dtype=jnp.int32)
+    out_fused_full = glm52_dense.glm52_dense_indexer_local(
+        q,
+        weights,
+        cache_kv,
+        long_seq_lens,
+        local_page_table,
+        cu_q_lens,
+        distribution,
+        k=k,
+    )
+    assert baseline_calls == []
+    assert fused_widths == [65536, 131072]
+    assert int(out_fused_full[0, 0]) == 131072
+
+    # 3. Explicit selector="fused" works even when env flag is False.
+    fused_widths.clear()
+    monkeypatch.setattr(envs, "TPU_GLM_DENSE_INDEXER_FUSED", False)
+    out_explicit = glm52_dense.glm52_dense_indexer_local(
+        q,
+        weights,
+        cache_kv,
+        seq_lens,
+        local_page_table,
+        cu_q_lens,
+        distribution,
+        k=k,
+        selector="fused",
+    )
+    assert baseline_calls == []
+    assert fused_widths == [65536, 131072]
+    assert int(out_explicit[0, 0]) == 65536
+
+
+def test_streaming_topk_config_covers_glm_prefill_widths():
+    for width in (65536, 131072, 262144, 524288, 1048576):
+        cfg = STREAMING_TOPK_CONFIG[(7, width, 2048)]
+        assert cfg.loop_unroll == 4
+
+
+def test_resolve_query_size_and_fused_group_ids():
+    assert glm52_dense._resolve_query_size(48, None) == 6
+    assert glm52_dense._resolve_query_size(128, None) == 6
+    assert glm52_dense._resolve_query_size(256, None) == 8
+    assert glm52_dense._resolve_query_size(1024, None) == 8
+    assert glm52_dense._resolve_query_size(1024, 6) == 6
+
+    g0, g1 = glm52_dense._alloc_fused_group_ids(0, 2)
+    h0, h1 = glm52_dense._alloc_fused_group_ids(1, 2)
+    assert len({g0, g1, h0, h1}) == 4
+    assert g1 == g0 + 1
+    assert h1 == h0 + 1
+
+
+@pytest.mark.parametrize(
+    "rows,width,k,bsz,mblk,wrap,return_scores",
+    [
+        # Prefill 64K fast path (resident SC, unwrapped ring)
+        (1024, 65536, 2048, 8, None, False, False),
+        # Prefill 131K path (given maxima, unwrapped ring: 1024*131072 == 128M)
+        (1024, 131072, 2048, 8, 8, False, False),
+        # Prefill 1M path (folded 16->8 maxima, wrapped ring)
+        (1024, 1048576, 2048, 16, 8, True, False),
+        # Decode DCP2 64K path (resident SC, return_scores=True)
+        (48, 65536, 2048, 8, None, False, True),
+        # Decode DCP2 512K path (given maxima, return_scores=True)
+        (48, 524288, 2048, 8, 8, False, True),
+        # MTP5 draft T=8 DCP2 64K path
+        (8, 65536, 2048, 8, None, False, True),
+    ],
+)
+def test_fused_sc_plan_vmem_budget_glm54_shapes(
+    rows, width, k, bsz, mblk, wrap, return_scores
+):
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    sp = fused_score_topk._sc_plan(
+        info,
+        rows,
+        width,
+        k,
+        bsz,
+        mblk,
+        0,
+        0,
+        wrap,
+        return_scores=return_scores,
+    )
+    assert sp is not None
+    sc = info.sparse_core
+    assert sc is not None
+    stride, ring, actual_wrap = fused_score_topk._ring_geometry(
+        rows, width, sc.num_cores, sc.num_subcores
+    )
+    assert actual_wrap == wrap
+    assert ring * width <= fused_score_topk.FUSED_SCORE_ELEMENTS
+    plan = fused_score_topk._Plan(
+        info=info,
+        sc_cores=sc.num_cores,
+        sc_subcores=sc.num_subcores,
+        sc_lanes=sc.num_lanes,
+        sc_vmem_bytes=sc.vmem_capacity_bytes,
+        tile=8 if rows > 128 else 6,
+        key_tile=min(width, 65536),
+        plan=[],
+        capacity=width,
+        stride=stride,
+        ring_rows=ring,
+        wrap=wrap,
+        given=mblk is not None,
+        sel_block=bsz,
+        max_block=mblk or bsz,
+        sp=sp,
+    )
+    _, _, _, _, _, _, total_words = fused_score_topk._sc_scratch_layout(plan, k, 0)
+    assert 4 * total_words <= sc.vmem_capacity_bytes
 
 
 @pytest.mark.parametrize("active", [0, 7, 8])
@@ -320,6 +502,7 @@ def test_mla_attention_op_glm_dense_v2_dispatch_and_fallback(monkeypatch):
     dummy = SimpleNamespace(
         topk_tokens=8,
         kv_cache_mode="sal",
+        pcp_size=1,
         k_cache=SimpleNamespace(prefix="model.layers.0.self_attn.indexer.k_cache"),
     )
     args = (
@@ -731,3 +914,146 @@ def test_glm52_dcp1_prefill_and_multilayer_scheduling_slots():
             cs = set(int(x) for x in cand0_np[row] if x >= 0)
             assert len(cs) == len(rs), f"T={T} row {row}: {len(cs)} != {len(rs)}"
             assert len(rs & cs) / len(rs) >= 0.99
+
+
+@pytest.mark.tpu_test
+def test_fused_score_topk_sal_return_scores_and_causal_parity():
+    """Verify fused_score_and_block_topk on 4D SAL uint8 + UE8M0 + return_scores."""
+    _require_v7_sparsecore()
+    num_pages = 80
+    pages_per_seq = 64  # 64K local width (resident SC fast path)
+    width = pages_per_seq * PAGE_SIZE
+    cache = jnp.asarray(_build_sal_cache(num_pages, seed=91))
+    rng = np.random.default_rng(92)
+    T = 48
+    seq_lens_list = [45056, 45059, 45061, 45064, 2048, 2050, 1025, 0]
+    q = jnp.asarray(
+        rng.standard_normal((T, HEADS, HEAD_DIM), dtype=np.float32) * 0.5,
+        dtype=jnp.float8_e4m3fn,
+    )
+    weights = jnp.asarray(rng.uniform(0.5, 1.5, size=(T, HEADS)).astype(np.float32))
+    seq_lens = jnp.asarray(seq_lens_list, dtype=jnp.int32)
+    cu_q_lens = jnp.asarray([0, 6, 12, 18, 24, 30, 36, 42, 42], dtype=jnp.int32)
+    pt_np = np.zeros((8, pages_per_seq), dtype=np.int32)
+    for i in range(7):
+        pt_np[i] = (np.arange(pages_per_seq) + i * 7 + 1) % num_pages
+    page_table = jnp.asarray(pt_np)
+    distribution = jnp.asarray([0, 0, 7], dtype=jnp.int32)
+    layout = PackedFP8Layout(num_pages, page_size=PAGE_SIZE)
+
+    row_lengths = _effective_row_lengths(seq_lens, cu_q_lens, distribution, T, width, 1)
+    offsets = cu_q_lens.at[-1].set(T)
+
+    ref_scores, ref_maxima = jax.jit(
+        lambda: dense_logits_v2.fp8_paged_mqa_logits(
+            q,
+            cache,
+            weights,
+            row_lengths,
+            page_table,
+            query_start_loc=offsets,
+            max_model_len=width,
+            query_size=6,
+            cache_layout=layout,
+            block_maxima=8,
+            visible_only=True,
+            ue8m0_scale=True,
+        )
+    )()
+    ref_ids, ref_bits = jax.jit(
+        lambda: block_topk.block_topk(
+            ref_scores,
+            row_lengths,
+            k=TOPK,
+            block_size=8,
+            maxima=ref_maxima,
+            maxima_block=8,
+            return_scores=True,
+        )
+    )()
+    fused_ids, fused_bits = jax.jit(
+        lambda: fused_score_topk.fused_score_and_block_topk(
+            q,
+            cache,
+            page_table,
+            weights,
+            row_lengths,
+            offsets,
+            layout=layout,
+            topk=TOPK,
+            width=width,
+            query_size=6,
+            maxima_block=8,
+            ue8m0_scale=True,
+            return_scores=True,
+            scheduling_group_id=9001,
+        )
+    )()
+    np.testing.assert_array_equal(np.asarray(fused_ids), np.asarray(ref_ids))
+    np.testing.assert_array_equal(np.asarray(fused_bits), np.asarray(ref_bits))
+    # Trailing padding rows must be -1 / -inf.
+    assert np.all(np.asarray(fused_ids)[42:] == -1)
+    assert np.all(np.isneginf(np.asarray(fused_bits)[42:].view(np.float32)))
+
+
+@pytest.mark.tpu_test
+def test_glm52_dcp1_active_length_1m_scaling_and_parity(monkeypatch):
+    """Active-length dynamic bounding keeps 61K parity & speed at 1M max_model_len."""
+    import time
+
+    _require_v7_sparsecore()
+    monkeypatch.setattr(envs, "TPU_GLM_DENSE_INDEXER_FUSED", True)
+    T = 1024
+    ctx_len = 61440
+    num_pages = 1088
+    cache = jnp.asarray(_build_sal_cache(num_pages, seed=409))
+    rng = np.random.default_rng(410)
+    q = jnp.asarray(
+        rng.standard_normal((T, HEADS, HEAD_DIM), dtype=np.float32) * 0.5,
+        dtype=jnp.float8_e4m3fn,
+    )
+    w = jnp.asarray(rng.uniform(0.5, 1.5, size=(T, HEADS)).astype(np.float32))
+    sl = jnp.asarray([ctx_len] + [0] * 7, dtype=jnp.int32)
+    cq = jnp.asarray([0, T] + [T] * 7, dtype=jnp.int32)
+    dist = jnp.asarray([0, 0, 1], dtype=jnp.int32)
+    n_pages = (ctx_len + PAGE_SIZE - 1) // PAGE_SIZE
+
+    def make_pi(pages_per_seq):
+        pt = np.zeros((8, pages_per_seq), dtype=np.int32)
+        pt[0, :n_pages] = (np.arange(n_pages) + 1) % num_pages
+        return jnp.asarray(pt.reshape(-1))
+
+    pi_131k = make_pi(128)
+    pi_1m = make_pi(1024)
+
+    fn_131k = jax.jit(
+        lambda q_, w_, sl_, pi_, cq_, d_: glm52_dense.glm52_dense_indexer(
+            q_, w_, cache, sl_, pi_, cq_, d_, k=TOPK, scheduling_group_slot=2
+        )
+    )
+    fn_1m = jax.jit(
+        lambda q_, w_, sl_, pi_, cq_, d_: glm52_dense.glm52_dense_indexer(
+            q_, w_, cache, sl_, pi_, cq_, d_, k=TOPK, scheduling_group_slot=3
+        )
+    )
+
+    out_131k = np.asarray(fn_131k(q, w, sl, pi_131k, cq, dist).block_until_ready())
+    out_1m = np.asarray(fn_1m(q, w, sl, pi_1m, cq, dist).block_until_ready())
+    # Exact bit-for-bit parity between 131K and 1M max_model_len on 61K active ctx.
+    np.testing.assert_array_equal(out_1m, out_131k)
+
+    # Active-length scaling check: 1M max_model_len must NOT blow up 8x at 61K ctx.
+    iters = 20
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        fn_131k(q, w, sl, pi_131k, cq, dist).block_until_ready()
+    t_131k = (time.perf_counter() - t0) / iters
+
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        fn_1m(q, w, sl, pi_1m, cq, dist).block_until_ready()
+    t_1m = (time.perf_counter() - t0) / iters
+    assert t_1m < t_131k * 1.5, (
+        f"1M active-length regression: t_1m={t_1m * 1e3:.3f}ms vs "
+        f"t_131k={t_131k * 1e3:.3f}ms"
+    )
