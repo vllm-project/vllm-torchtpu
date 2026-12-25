@@ -2471,7 +2471,11 @@ class Eagle3Proposer:
             ),
             self._draft_moe_ctx(),
         ):
-            if model is self._mtp_loop_model and not self._mtp_loop_model_warm:
+            if (
+                self._mtp_loop_model is not None
+                and model is self._mtp_loop_model
+                and not self._mtp_loop_model_warm
+            ):
                 # This call traces and compiles the loop-step program. Like
                 # the draft's own first call (see the retry in
                 # TPUModelRunner._warmup_spec_decode), its output can carry

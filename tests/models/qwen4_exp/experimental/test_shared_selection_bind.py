@@ -18,9 +18,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from torch import nn
 
-from model_features_test_utils import turn_on
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import pin_plan
 from vllm_torchtpu.models.qwen4_exp.experimental import mtp as mtp_module
 

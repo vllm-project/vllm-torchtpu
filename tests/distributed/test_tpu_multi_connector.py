@@ -63,9 +63,6 @@ class _FakeRaidenChild:
     def register_runner(self, runner):
         self.runner = runner
 
-    def submit_deferred_loads(self):
-        self.deferred_submits = getattr(self, "deferred_submits", 0) + 1
-
     def get_block_ids_with_load_errors_group_index(self):
         return 2
 
@@ -199,15 +196,6 @@ class TestTPUMultiConnectorRegisterRunner:
         # forward register_runner; if this starts failing, upstream grew
         # native support and the override should be dropped.
         assert not hasattr(MultiConnector, "register_runner")
-
-
-class TestTPUMultiConnectorSubmitDeferredLoads:
-    def test_submit_deferred_loads_reaches_supporting_children(self):
-        connector = _build()
-        connector.submit_deferred_loads()
-        raiden, offload = connector._connectors
-        assert raiden.deferred_submits == 1
-        assert not hasattr(offload, "submit_deferred_loads")
 
 
 def test_failed_load_group_index_reaches_child_connector():

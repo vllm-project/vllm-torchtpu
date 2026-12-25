@@ -3807,7 +3807,7 @@ def test_propose_with_draft_rows_raises_if_fused_loop_falls_back():
         max_num_reqs=16,
         num_reqs_max_model_len=16,
         num_reqs_most_model_len=16,
-        num_tokens_paddings=[16],
+        num_tokens_paddings=[8, 16],
         device=device,
         uses_mrope=False,
         _dp_lockstep_enabled=lambda: False,
@@ -3872,7 +3872,7 @@ def test_propose_with_draft_rows_uses_row_outputs_as_carries():
         max_num_reqs=16,
         num_reqs_max_model_len=16,
         num_reqs_most_model_len=16,
-        num_tokens_paddings=[16],
+        num_tokens_paddings=[8, 16],
         device=device,
         uses_mrope=False,
         _dp_lockstep_enabled=lambda: False,
@@ -3923,8 +3923,12 @@ def test_propose_with_draft_rows_uses_row_outputs_as_carries():
     proposer._prepare_draft_inputs = _prepare
     calls = []
 
-    def _forward_draft(*, input_ids, positions, step_idx, draft_rows=None, **_):
-        calls.append((step_idx, draft_rows, positions.clone()))
+    def _forward_draft(
+        *, input_ids, positions, target_hidden_states, step_idx, draft_rows=None, **_
+    ):
+        calls.append(
+            (step_idx, draft_rows, positions.clone(), target_hidden_states.shape[0])
+        )
         n = input_ids.shape[0] if draft_rows is None else len(draft_rows)
         if step_idx == 0:
             # Padded with -1 to the chunk's request capacity so the traced
@@ -3948,9 +3952,11 @@ def test_propose_with_draft_rows_uses_row_outputs_as_carries():
     assert propose_rows[0] == last.shape[0]
     assert calls[0][0] == 0 and torch.equal(calls[0][1][:4], last)
     assert (calls[0][1][4:] == -1).all()
-    # The loop step starts from the gathered step-0 positions, plus one.
+    # The loop step runs at the 8-row bucket (< 16 capacity), proving `hidden`
+    # was trimmed from capacity rows before loop padding.
     assert calls[1][1] is None
     assert calls[1][2][:2].tolist() == [103, 107]
+    assert calls[1][3] == 8
 
 
 @pytest.mark.parametrize(
@@ -4009,9 +4015,7 @@ def test_load_model_binds_shared_selection_only_when_draft_rows_on(
     )
     proposer = make_proposer(draft_tp=1, target_tp=1, method="mtp")
     proposer.speculative_config.num_speculative_tokens = num_spec_tokens
-    proposer.vllm_config.scheduler_config = SimpleNamespace(
-        max_num_batched_tokens=512
-    )
+    proposer.vllm_config.scheduler_config = SimpleNamespace(max_num_batched_tokens=512)
     proposer.runner._dp_lockstep_enabled = lambda: False
 
     target = SimpleNamespace(

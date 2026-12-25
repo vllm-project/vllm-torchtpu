@@ -201,9 +201,7 @@ def test_load_model_binds_shared_selection_only_when_draft_rows_on(
     """`load_model` binds shared QSA selection only when `_resolve_draft_rows()`
     returns True (not under IndexShare, PCP, or EP-DP lockstep)."""
     proposer = make_proposer(draft_tp=1, target_tp=1, method="mtp")
-    proposer.vllm_config.scheduler_config = SimpleNamespace(
-        max_num_batched_tokens=512
-    )
+    proposer.vllm_config.scheduler_config = SimpleNamespace(max_num_batched_tokens=512)
     proposer.runner._pcp_enabled = pcp
     proposer.runner._dp_lockstep_enabled = lambda: lockstep
 

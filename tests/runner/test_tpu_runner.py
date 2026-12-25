@@ -1434,10 +1434,7 @@ def test_get_finished_kv_transfers_drains_invalid_block_ids(
     connector.get_block_ids_with_load_errors_group_index.return_value = 2
     connector.build_connector_worker_meta.return_value = {"jobs": []}
     connector.get_kv_connector_stats.return_value = stats
-    runner = SimpleNamespace(
-        _stage_timing=MagicMock(),
-        _submit_deferred_kv_loads=lambda: None,
-    )
+    runner = SimpleNamespace(_stage_timing=MagicMock())
     runner._stage_timing.take_samples.return_value = (cpu_samples, device_samples)
     scheduler_output = SimpleNamespace(finished_req_ids={"finished"})
 
@@ -6181,24 +6178,3 @@ def test_park_async_spec_source_has_one_length(chunk_reqs):
     assert parked.shape == (bound,) and parked._base is None
     assert torch.equal(parked, full)
     assert parked_rejected.shape == (rows,)
-
-
-def test_submit_deferred_kv_loads_calls_connector_hook(monkeypatch):
-    """`_submit_deferred_kv_loads` invokes `submit_deferred_loads` when the
-    active KV connector provides it and stays a no-op otherwise."""
-    runner = object.__new__(TPUModelRunner)
-    calls: list[str] = []
-
-    monkeypatch.setattr(tpu_runner, "has_kv_transfer_group", lambda: False)
-    runner._submit_deferred_kv_loads()
-    assert calls == []
-
-    monkeypatch.setattr(tpu_runner, "has_kv_transfer_group", lambda: True)
-    monkeypatch.setattr(tpu_runner, "get_kv_transfer_group", lambda: SimpleNamespace())
-    runner._submit_deferred_kv_loads()
-    assert calls == []
-
-    connector = SimpleNamespace(submit_deferred_loads=lambda: calls.append("submitted"))
-    monkeypatch.setattr(tpu_runner, "get_kv_transfer_group", lambda: connector)
-    runner._submit_deferred_kv_loads()
-    assert calls == ["submitted"]

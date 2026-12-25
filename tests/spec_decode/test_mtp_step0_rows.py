@@ -111,6 +111,32 @@ def test_step0_wrappers(monkeypatch):
         )
 
 
+def test_step0_decode_rows_traces_under_torch_compile():
+    """`MtpStep0DecodeRows` traces its dynamic `draft_rows` slice cleanly under
+    `torch.compile(backend="eager", fullgraph=True)` across token counts."""
+    torch._dynamo.reset()
+    model = mtp_loop_model.MtpStep0DecodeRows(
+        vllm_config=None,
+        prefix="p",
+        mtp=FakeDraft(),
+        tokens_per_request=4,
+    )
+    compiled = torch.compile(model, backend="eager", fullgraph=True)
+    for tokens, want_rows in ((160, 48), (256, 64)):
+        rows = torch.full((tokens,), -1, dtype=torch.int64)
+        rows[:3] = torch.tensor([3, 7, 11])
+        hidden = torch.arange(tokens, dtype=torch.float32)[:, None]
+        out, used = compiled(
+            torch.zeros(tokens, dtype=torch.int32),
+            torch.zeros(tokens, dtype=torch.int32),
+            hidden,
+            rows,
+        )
+        assert used.shape[0] == want_rows
+        assert out.shape[0] == want_rows
+        assert out[:3, 0].tolist() == [3.0, 7.0, 11.0]
+
+
 def _proposer(capacity=128, decode=True):
     proposer = eagle3.Eagle3Proposer.__new__(eagle3.Eagle3Proposer)
     proposer.runner = types.SimpleNamespace(
@@ -249,7 +275,9 @@ def test_build_step0_programs_and_run_draft_model_step0_branch(monkeypatch):
     draft._dynamic_arg_dims = dict(DRAFT_DIMS)
     seen = {}
     monkeypatch.setattr(mtp_loop_model, "support_torch_compile", _fake_compile(seen))
-    monkeypatch.setattr(bucket_filter, "TorchCompileWithNoGuardsWrapper", torch.nn.Module)
+    monkeypatch.setattr(
+        bucket_filter, "TorchCompileWithNoGuardsWrapper", torch.nn.Module
+    )
     monkeypatch.setattr(eagle3, "set_model_tag", lambda _tag: contextlib.nullcontext())
     monkeypatch.setattr(
         eagle3,
