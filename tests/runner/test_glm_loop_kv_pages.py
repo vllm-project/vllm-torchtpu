@@ -13,6 +13,7 @@
 # limitations under the License.
 """Global SWA retention across GLM Loop PP4 stages with different layers."""
 
+import math
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -114,3 +115,65 @@ def test_non_folded_or_full_kv_keeps_native_pages(folded: bool, swa: bool) -> No
             manager._pad_native_attention_regions(specs, PallasMLAttentionBackend)
             == specs
         )
+
+
+@pytest.mark.parametrize(
+    ("count", "window", "loop_layers"),
+    [(18, range(10, 16), 6), (106, range(54, 82), 28)],
+)
+def test_pp4_global_planner_uniform_sparse_pages_with_loop_sources(
+    count: int, window: range, loop_layers: int
+) -> None:
+    """Folded PP4 middle stages with dual-bank ``loop_source_layer_name`` links
+    must keep the exact same sparse-MLA + indexer page size as outer stages so
+    global HMA planning retains SWA-128 without cross-stage page-size skew."""
+    merged = {}
+    with patch(
+        "vllm.v1.core.kv_cache_planning.get_hisparse_kv_cache_groups", return_value=None
+    ):
+        for rank in range(4):
+            stage_specs = _stage_specs(rank, count)
+            sparse_mla_layers = {
+                name for name in stage_specs if name.startswith("mla.")
+            }
+            static_ctx = {
+                name: SimpleNamespace(
+                    loop_source_layer_name=(
+                        f"mla.{int(name.split('.')[1]) - loop_layers}"
+                        if name.startswith("mla.") and int(name.split(".")[1]) in window
+                        else None
+                    )
+                )
+                for name in stage_specs
+            }
+            manager = _manager(folded=True, swa=True)
+            manager.runner.vllm_config.compilation_config = SimpleNamespace(
+                static_forward_context=static_ctx
+            )
+            merged.update(
+                manager._pad_native_attention_regions(
+                    stage_specs,
+                    PallasMLAttentionBackend,
+                    sparse_mla_layers=sparse_mla_layers,
+                )
+            )
+        groups = get_kv_cache_groups(manager.runner.vllm_config, merged)
+
+    assert {
+        name
+        for g in groups
+        if isinstance(g.kv_cache_spec, SlidingWindowMLASpec)
+        for name in g.layer_names
+    } == {f"mla.{i}" for i in window}
+    sparse_mla_bytes = sum(
+        math.prod(s.shape) * s.torch_dtype.itemsize
+        for s in PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+            1, 1024, 576, torch.float8_e4m3fn
+        )
+    )
+    indexer_bytes = VllmTPUDeepseekV32IndexerBackend.get_kv_cache_page_size_bytes(
+        1024, 1, 129, torch.uint8
+    )
+    assert {spec.page_size_bytes for spec in merged.values()} == {
+        sparse_mla_bytes + indexer_bytes
+    }

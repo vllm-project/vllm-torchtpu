@@ -21,8 +21,8 @@ from __future__ import annotations
 import copy
 import dataclasses
 import math
-from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, Protocol, cast
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import torch
 from vllm.config import get_layers_from_vllm_config, set_current_vllm_config
@@ -137,6 +137,103 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+_RegionKey = tuple[int, int] | tuple[str, int]
+
+
+def _collect_loop_source_layers(
+    static_forward_context: Mapping[str, Any],
+) -> dict[str, str]:
+    """Return ``{consumer_layer: source_layer}`` for dual-bank loop layers."""
+    loop_sources: dict[str, str] = {}
+    for layer_name, module in static_forward_context.items():
+        source_name = getattr(module, "loop_source_layer_name", None)
+        if isinstance(source_name, str) and source_name:
+            loop_sources[layer_name] = source_name
+    return loop_sources
+
+
+def _plan_loop_disjoint_regions(
+    groups: Iterable[Sequence[str]],
+    layer_to_region: Mapping[str, _RegionKey],
+    all_regions: Sequence[_RegionKey],
+    loop_source_by_layer: Mapping[str, str],
+) -> tuple[dict[str, _RegionKey], list[tuple[tuple[str, int], str]]]:
+    """Move dual-bank loop consumer layers off any region holding a source layer.
+
+    In a looped model (e.g. GLM-5.4), a later-cycle dual-bank attention layer
+    reads its Cycle-0 source layer's KV cache (Bank A) while mutating its own
+    KV cache in place (Bank B). Sharing a physical backing tensor between any
+    Cycle-0 source layer and any Cycle-1 consumer layer creates a live-range
+    conflict that forces XLA CopyInsertion to emit full-cache HBM copies.
+
+    Each conflicting consumer is reassigned to a non-source region unused by
+    its own KV-cache group (preserving HMA's per-group uniqueness invariant
+    while letting distinct groups with disjoint block IDs share non-conflicting
+    regions). If a consumer group has more layers than non-source regions, the
+    excess receive shared overflow keys ``("loop_overflow", idx)`` numbered per
+    group so distinct consumer groups can still overlay them.
+
+    Returns:
+        ``(resolved_regions, overflow_reps)`` where ``resolved_regions`` maps
+        every layer in ``layer_to_region`` to its conflict-free region key and
+        ``overflow_reps`` lists each unique overflow region key paired with a
+        representative consumer layer name for HBM budgeting.
+    """
+    consumer_layers = {
+        consumer
+        for consumer, source in loop_source_by_layer.items()
+        if consumer in layer_to_region and source in layer_to_region
+    }
+    if not consumer_layers:
+        return dict(layer_to_region), []
+
+    source_layers = {loop_source_by_layer[c] for c in consumer_layers}
+    source_regions = {layer_to_region[s] for s in source_layers}
+    free_regions = [r for r in all_regions if r not in source_regions]
+
+    resolved: dict[str, _RegionKey] = dict(layer_to_region)
+    overflow_reps: dict[tuple[str, int], str] = {}
+
+    for group_layers in groups:
+        moving = [
+            name
+            for name in group_layers
+            if name in consumer_layers and resolved.get(name) in source_regions
+        ]
+        if not moving:
+            continue
+        moving_set = set(moving)
+        used_in_group: set[_RegionKey] = {
+            resolved[name]
+            for name in group_layers
+            if name in resolved and name not in moving_set
+        }
+        for name in moving:
+            orig_region = layer_to_region[name]
+            target: _RegionKey | None = None
+            for candidate in free_regions:
+                if candidate in used_in_group:
+                    continue
+                if (
+                    isinstance(candidate[0], int)
+                    and isinstance(orig_region[0], int)
+                    and candidate[1] != orig_region[1]
+                ):
+                    continue
+                target = candidate
+                break
+            if target is None:
+                ov_idx = 0
+                while ("loop_overflow", ov_idx) in used_in_group:
+                    ov_idx += 1
+                ov_key = ("loop_overflow", ov_idx)
+                target = ov_key
+                overflow_reps.setdefault(ov_key, name)
+            resolved[name] = target
+            used_in_group.add(target)
+
+    return resolved, list(overflow_reps.items())
 
 
 def dcp_replicated_page_tokens(
@@ -843,6 +940,7 @@ class KVCacheManager:
                 kv_cache_spec,
                 cast("type[_TpuKVCacheBackend]", backend_cls),
                 owned_block_shapes,
+                sparse_mla_layers,
             )
         return kv_cache_spec
 
@@ -899,26 +997,41 @@ class KVCacheManager:
                         "must own the same shape"
                     )
 
+    def _is_folded_glm_loop_pp_swa(self) -> bool:
+        """True on folded GLM Loop PP stages with later-cycle SWA enabled.
+
+        All four folded PP stages must publish the same ``page_size_padded``
+        so vLLM's global planner preserves the hybrid SWA group across outer
+        stages (no local SWA) and middle stages (Cycle-0 + Cycle-1 on the same
+        stage). Loop-disjoint overflow budgeting and reassignment are skipped
+        on folded PP stages so cross-stage page sizes stay uniform and middle
+        stages remain within their budgeted HMA regions.
+        """
+        return (
+            getattr(self.runner, "_glm_loop_pp", False) is True
+            and GlmLoopKVCacheOptions.from_vllm_config(self.runner.vllm_config).swa
+        )
+
     def _pad_native_attention_regions(
         self,
         kv_cache_specs: dict[str, KVCacheSpec],
         backend_cls: type[_TpuKVCacheBackend],
         owned_block_shapes: dict[str, tuple[int, ...]] | None = None,
+        sparse_mla_layers: set[str] | None = None,
     ) -> dict[str, KVCacheSpec]:
         """`owned_block_shapes`: per-block shapes of model-owned caches
         (`TpuOwnedKVCache.kv_cache_shape`), budgeted as allocated rather than
         through the backend's shape for their spec."""
         owned_block_shapes = owned_block_shapes or {}
+        sparse_mla_layers = sparse_mla_layers or set()
         if can_share_attention_cache(list(kv_cache_specs.values()), backend_cls):
             return kv_cache_specs
         # Layouts that cannot share a packed pool need separate native arrays;
         # identical geometries can still share an array across
         # groups because each block ID belongs to only one group at a time.
         config = self.runner.vllm_config
-        if (
-            getattr(self.runner, "_glm_loop_pp", False) is True
-            and GlmLoopKVCacheOptions.from_vllm_config(config).swa
-        ):
+        is_folded_glm_loop_pp_swa = self._is_folded_glm_loop_pp_swa()
+        if is_folded_glm_loop_pp_swa:
             # The outer stages have no local SWA layers. Grouping them alone
             # would leave small indexer pages unpadded and force vLLM's global
             # planner to allocate full attention for the middle stages too.
@@ -929,7 +1042,8 @@ class KVCacheManager:
             groups = get_kv_cache_groups(config, kv_cache_specs.copy())
         if len(groups) <= 1:
             return kv_cache_specs
-        native_pages = {}
+        native_pages: dict[tuple[tuple[tuple[int, ...], torch.dtype], ...], int] = {}
+        layer_native_bytes: dict[str, int] = {}
         for group in groups:
             spec = group.kv_cache_spec
             assert isinstance(spec, AttentionSpec), (
@@ -959,32 +1073,85 @@ class KVCacheManager:
                     f"must own the same shape; group {group.layer_names} has "
                     f"owned shapes {sorted(owned)}"
                 )
-            shape = (
-                next(iter(owned))
-                if owned
-                else tuple(
-                    backend.get_kv_cache_shape(
-                        1,
-                        spec.block_size,
-                        spec.num_kv_heads,
-                        spec.head_size,
-                        spec.dtype,
+            if (
+                not owned
+                and isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                and sparse_mla_layers
+                and all(n in sparse_mla_layers for n in group.layer_names)
+            ):
+                sparse_specs = PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+                    1,
+                    spec.block_size,
+                    spec.head_size,
+                    spec.dtype,
+                )
+                geom_key = tuple((tuple(s.shape), s.torch_dtype) for s in sparse_specs)
+                geom_bytes = sum(
+                    math.prod(shape) * dtype.itemsize for shape, dtype in geom_key
+                )
+            else:
+                shape = (
+                    next(iter(owned))
+                    if owned
+                    else tuple(
+                        backend.get_kv_cache_shape(
+                            1,
+                            spec.block_size,
+                            spec.num_kv_heads,
+                            spec.head_size,
+                            spec.dtype,
+                        )
                     )
                 )
+                geom_key = ((shape, spec.dtype),)
+                geom_bytes = math.prod(shape) * spec.dtype.itemsize
+            native_pages[geom_key] = geom_bytes
+            for name in group.layer_names:
+                layer_native_bytes[name] = geom_bytes
+
+        vllm_config = getattr(self.runner, "vllm_config", None)
+        comp_config = getattr(vllm_config, "compilation_config", None)
+        static_ctx = getattr(comp_config, "static_forward_context", None) or {}
+        loop_sources = (
+            {} if is_folded_glm_loop_pp_swa else _collect_loop_source_layers(static_ctx)
+        )
+        num_regions = max(len(g.layer_names) for g in groups)
+        overflow_bytes = 0
+        if loop_sources:
+            all_region_keys: list[_RegionKey] = [(idx, 0) for idx in range(num_regions)]
+            layer_to_reg: dict[str, _RegionKey] = {
+                name: (idx, 0) for g in groups for idx, name in enumerate(g.layer_names)
+            }
+            _, overflow_reps = _plan_loop_disjoint_regions(
+                [g.layer_names for g in groups],
+                layer_to_reg,
+                all_region_keys,
+                loop_sources,
             )
-            native_pages[shape, spec.dtype] = math.prod(shape) * spec.dtype.itemsize
-        if len(native_pages) <= 1:
+            overflow_bytes = sum(layer_native_bytes[rep] for _, rep in overflow_reps)
+
+        if len(native_pages) <= 1 and overflow_bytes == 0:
             return kv_cache_specs
         # Each layer position can contain at most one array of each native
         # geometry. Repeated groups with the same geometry add no HBM cost.
+        base_region_bytes = sum(native_pages.values())
+        if overflow_bytes > 0:
+            amortized = math.ceil(
+                (num_regions * base_region_bytes + overflow_bytes) / num_regions
+            )
+            # Keep block_stride 256-byte aligned across regions.
+            region_page_bytes = ((amortized + 255) // 256) * 256
+        else:
+            region_page_bytes = base_region_bytes
         page_bytes = max(
-            sum(native_pages.values()),
+            region_page_bytes,
             max(spec.page_size_bytes for spec in kv_cache_specs.values()),
         )
         logger.info(
             "Pure-attention HMA: budgeting %d native cache geometries per "
-            "layer region, %d bytes per block",
+            "layer region (+%d loop-isolated overflow bytes), %d bytes per block",
             len(native_pages),
+            overflow_bytes,
             page_bytes,
         )
         return {
@@ -2341,7 +2508,7 @@ class KVCacheManager:
         # _update_mamba_page_size_padded and must keep those allocations.
         share_attention_regions = not kv_cache_config.has_mamba_layers
         attention_regions: dict[
-            tuple[int, int],
+            _RegionKey,
             dict[
                 tuple[tuple[tuple[int, ...], torch.dtype], ...],
                 tuple[torch.Tensor, ...],
@@ -2351,8 +2518,66 @@ class KVCacheManager:
         # per-layer attention and mamba caches), flushed after the loop.
         device_caches: list[torch.Tensor] = []
 
+        static_forward_context = (
+            self.runner.vllm_config.compilation_config.static_forward_context
+        )
+        loop_source_by_layer = (
+            {}
+            if self._is_folded_glm_loop_pp_swa()
+            else _collect_loop_source_layers(static_forward_context)
+        )
+        resolved_attention_regions: dict[str, _RegionKey] = {}
+        total_region_budget = 0
+        if share_attention_regions and not use_block_major and not _is_ds_v4:
+            raw_layer_to_region: dict[str, _RegionKey] = {}
+            seen_regions: dict[tuple[int, int], None] = {}
+            for tensor in kv_cache_config.kv_cache_tensors:
+                for index, name in enumerate(tensor.layers):
+                    reg = (
+                        tensor.offset + index * tensor.layer_stride,
+                        tensor.block_stride,
+                    )
+                    raw_layer_to_region[name] = reg
+                    seen_regions[reg] = None
+            ordered_regions: list[_RegionKey] = sorted(
+                seen_regions.keys(), key=lambda r: r[0]
+            )
+            total_region_budget = sum(
+                kv_cache_config.num_blocks * reg[1] for reg in seen_regions
+            )
+            if loop_source_by_layer:
+                non_shared_groups = [
+                    [
+                        name
+                        for name in group.layer_names
+                        if name not in self.runner.shared_kv_cache_layers
+                    ]
+                    for group in kv_cache_config.kv_cache_groups
+                ]
+                resolved_attention_regions, overflow_reps = _plan_loop_disjoint_regions(
+                    non_shared_groups,
+                    raw_layer_to_region,
+                    ordered_regions,
+                    loop_source_by_layer,
+                )
+                reassigned = sum(
+                    1
+                    for name in loop_source_by_layer
+                    if name in resolved_attention_regions
+                    and resolved_attention_regions[name]
+                    != raw_layer_to_region.get(name)
+                )
+                if reassigned or overflow_reps:
+                    logger.info(
+                        "Loop-disjoint KV allocation: isolated %d dual-bank "
+                        "consumer layers from Cycle-0 source regions "
+                        "(%d overflow backing tensors).",
+                        reassigned,
+                        len(overflow_reps),
+                    )
+
         def allocate_attention_region(
-            region: tuple[int, int],
+            region: _RegionKey,
             geometry: list[tuple[tuple[int, ...], torch.dtype]],
         ) -> tuple[torch.Tensor, ...]:
             native_caches = None
@@ -2369,12 +2594,25 @@ class KVCacheManager:
                 required_bytes = sum(
                     math.prod(shape) * dtype.itemsize for shape, dtype in geometry
                 )
-                budget = kv_cache_config.num_blocks * region[1]
-                assert allocated_bytes + required_bytes <= budget, (
-                    "Native TPU attention arrays exceed the padded region "
-                    f"budget: region={region}, allocated={allocated_bytes}, "
-                    f"required={required_bytes}, budget={budget}"
-                )
+                if isinstance(region[0], int):
+                    budget = kv_cache_config.num_blocks * region[1]
+                    assert allocated_bytes + required_bytes <= budget, (
+                        "Native TPU attention arrays exceed the padded region "
+                        f"budget: region={region}, allocated={allocated_bytes}, "
+                        f"required={required_bytes}, budget={budget}"
+                    )
+                if loop_source_by_layer and total_region_budget > 0:
+                    total_allocated = sum(
+                        cache.nbytes
+                        for reg_caches in attention_regions.values()
+                        for caches in reg_caches.values()
+                        for cache in caches
+                    )
+                    assert total_allocated + required_bytes <= total_region_budget, (
+                        "Loop-isolated TPU attention arrays exceed total HMA "
+                        f"region budget: allocated={total_allocated}, "
+                        f"required={required_bytes}, budget={total_region_budget}"
+                    )
             # Allocate on the device: a host tensor staged through `.to()` costs
             # about twice the cache size in host RAM per worker.
             caches = tuple(
@@ -2386,7 +2624,7 @@ class KVCacheManager:
                 native_caches[key] = caches
             return caches
 
-        shared_attention_caches: dict[tuple[int, int], torch.Tensor] = {}
+        shared_attention_caches: dict[_RegionKey, torch.Tensor] = {}
         if share_attention_regions and not use_block_major and not _is_ds_v4:
             region_specs: dict[tuple[int, int], list[tuple[str, KVCacheSpec]]] = {}
             for tensor in kv_cache_config.kv_cache_tensors:
@@ -2452,9 +2690,12 @@ class KVCacheManager:
             num_blocks = kv_cache_config.num_blocks
             for layer_index, layer_name in enumerate(kv_cache_tensor.layers):
                 kv_cache_spec = _per_layer_spec(layer_name)
-                region = (
+                default_region = (
                     kv_cache_tensor.offset + layer_index * kv_cache_tensor.layer_stride,
                     kv_cache_tensor.block_stride,
+                )
+                region: _RegionKey = resolved_attention_regions.get(
+                    layer_name, default_region
                 )
 
                 if isinstance(kv_cache_spec, MambaSpec):
