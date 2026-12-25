@@ -284,6 +284,7 @@ class DSparkProposer(DFlashProposer):
             and input_ids.shape[0] // block_size
             <= self.draft_model.fused_markov_max_rows
             and not self.use_confidence_head
+            and (not stage.laid_out or self.draft_model.markov_laid_out_ready)
         ):
             # TPU_DSPARK_DRAFT_STAGE: the layers + lm_head as one kernel
             # (spec_decode/draft_stage_op.py); same Markov kernel after it.
@@ -291,9 +292,13 @@ class DSparkProposer(DFlashProposer):
             logits = stage.logits(
                 self._block_input_embeds(input_ids, block_size), positions
             )
-            req_logits = logits[: padded_num_reqs * block_size].view(
-                padded_num_reqs, block_size, -1
-            )
+            if stage.laid_out:
+                # [block, padded rows, padded vocab]: the Markov kernel's input
+                req_logits = logits[:, :padded_num_reqs, : stage.vs].permute(1, 0, 2)
+            else:
+                req_logits = logits[: padded_num_reqs * block_size].view(
+                    padded_num_reqs, block_size, -1
+                )
             prev = input_ids[: padded_num_reqs * block_size].view(
                 padded_num_reqs, block_size
             )[:, 0]
@@ -303,7 +308,12 @@ class DSparkProposer(DFlashProposer):
                 # (every logit column shifted by one) must show up as
                 # differing drafts.
                 req_logits = torch.roll(req_logits, 1, dims=-1)
-            drafts = self.draft_model.markov_draft_fused(req_logits, prev)
+                # Laid out, the roll also crosses the -inf vocab pad columns.
+                logits = torch.roll(logits, 1, dims=-1)
+            if stage.laid_out:
+                drafts = self.draft_model.markov_draft_laid_out(logits, prev)
+            else:
+                drafts = self.draft_model.markov_draft_fused(req_logits, prev)
             if not check:
                 return drafts, logits
             # TPU_DSPARK_DRAFT_STAGE_CHECK: the per-op draft on the same

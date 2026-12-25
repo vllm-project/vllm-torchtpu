@@ -346,14 +346,18 @@ class _Stream:
         for j in range(min(self.depth, self.total)):
             self._cp(j).start()
 
-    def dot(self, j0, tiles, x, out_ref):
+    def dot(self, j0, tiles, x, out_ref, emit=None):
+        """emit(c0, w, y): stores a chunk's f32 product in place of out_ref[:, c0:c0 + w] = y (rounded)."""
         for i, chunks in enumerate(tiles):
             j = j0 + i
             self._cp(j).wait()
             s = j % self.depth
             for r0, k, c0, w in chunks:
                 y = jnp.dot(x, self.buf[s, r0:r0 + k, :w], preferred_element_type=F32)
-                out_ref[:, pl.ds(c0, w)] = y.astype(out_ref.dtype)
+                if emit is None:
+                    out_ref[:, pl.ds(c0, w)] = y.astype(out_ref.dtype)
+                else:
+                    emit(c0, w, y)
             if j + self.depth < self.total:
                 self._cp(j + self.depth).start()
         return j0 + len(tiles)
@@ -581,6 +585,27 @@ def ctx_in_parent(st, j, tl, me, *, n, layers, d, rd, eps, kb, aux, hn, kn, ccos
     return j, waits
 
 
+def blocks_writer(out_ref, ybuf, blk, nb, vs):
+    """`_Stream.dot`'s emit for logits laid out as out_ref [blk, rows_padded, vocab_padded]: row r * blk + i of the
+    [rows, vs] product goes to [i, r] (the vocab pad -inf, the row pad 0, written here). ybuf: [rows, 128] f32 (a
+    strided row load needs a 128-lane base, so each chunk goes through it in 128-lane slabs)."""
+    _, rp, vp = out_ref.shape
+    if rp > nb:
+        out_ref[:, nb:, :] = jnp.zeros((blk, rp - nb, vp), out_ref.dtype)
+    if vp > vs:
+        out_ref[:, :nb, vs:] = jnp.full((blk, nb, vp - vs), -jnp.inf, out_ref.dtype)
+
+    def emit(c0, w, y):
+        for l0 in range(0, w, 128):
+            lw = min(128, w - l0)
+            ybuf[:, :lw] = y[:, l0:l0 + lw]
+            for i in range(blk):
+                rows_i = ybuf[pl.ds(i, nb, stride=blk), :]
+                out_ref[i, 0:nb, pl.ds(c0 + l0, lw)] = rows_i[:, :lw].astype(out_ref.dtype)
+
+    return emit
+
+
 # ---- v2: the whole draft layer stack (+ lm_head) in one kernel ----
 #
 # One pre-tiled stream for the step: qkv_0, then per layer (o, gu, d, next) with next = qkv_{i+1} or the lm_head.
@@ -614,7 +639,8 @@ def _rope_vals(x, c, s, rd):
 
 
 def _full_body(rank_ref, tab_ref, meta_ref, pages, blocks, clens, qlens, qstarts, *refs, layers, t, hq, d, rd, eps,
-               swiglu, arp, hier, ag, mparts, plan, total, nreq, emb_reduced, ctx=None, early_pages=False):
+               swiglu, arp, hier, ag, mparts, plan, total, nreq, emb_reduced, ctx=None, early_pages=False,
+               blocks_out=None):
     from vllm_torchtpu.kernels.collectives import pair_lse_merge as plm
     from vllm_torchtpu.kernels.experimental.mkb import dense_stage, layer as mkl, stage
     from vllm_torchtpu.layers.adapter import cp_draft_attention as cda
@@ -632,6 +658,8 @@ def _full_body(rank_ref, tab_ref, meta_ref, pages, blocks, clens, qlens, qstarts
     (buf, sems, res_v, xa_v, s_v, gu_v, act_v, qkv_v, a_v, q_v, k_v, v_v, qall_v, att_v, lse_v, o_v,
      pg_bar, pg_send, pg_recv, mg_bar, pg_loc) = refs[:21]
     rest = refs[21:]
+    if blocks_out is not None:
+        ybuf, rest = rest[0], rest[1:]
     if ctx is not None:
         ctx_scr, rest = rest[:10], rest[10:]
     att_scr, mg_scr = rest[:6], rest[6:]
@@ -650,6 +678,7 @@ def _full_body(rank_ref, tab_ref, meta_ref, pages, blocks, clens, qlens, qstarts
     def nrm(x, w):
         return _norm_rows(x, w, eps).astype(BF16)
 
+    emit = None if blocks_out is None else blocks_writer(logits, ybuf, *blocks_out)
     waits = [None] * layers
     j = 0
     if ctx is not None:
@@ -691,13 +720,14 @@ def _full_body(rank_ref, tab_ref, meta_ref, pages, blocks, clens, qlens, qstarts
         r = (s_v[...].astype(F32) + res_v[...].astype(F32)).astype(BF16)
         res_v[...] = r
         last = i == layers - 1
-        j = st.dot(j, tl[f"nx{i}"], nrm(r, nw_in[i + 1:i + 2, :]), logits if last else qkv_v)
+        j = st.dot(j, tl[f"nx{i}"], nrm(r, nw_in[i + 1:i + 2, :]), logits if last else qkv_v,
+                   emit=emit if last else None)
 
 
 def full_call(*, t, rows, h, hq, d, ff, vs, n, layers, ar_mode, eps, swiglu, rd, emb, cos2, sin2, nw_in, nw_post,
               qn, kn, wt, caches, meta, scalars, num_cols, window, sm_scale, rank, tab, depth=6, block=7,
               emb_reduced=False, attend_opt=frozenset({"pagemask", "pf3"}), dcp=2, head_ranks=2, k_scale=None,
-              v_scale=None, ctx=None, early_pages=None):
+              v_scale=None, ctx=None, early_pages=None, blocks_out=None):
     """v2 per rank: the draft layers + lm_head in one call. emb [rows, h] (pre-AR), cos2 / sin2 [t, d] f32,
     nw_in [layers + 1, h] f32 (last = final norm), nw_post [layers, h], qn / kn [layers, d], wt [tiles, SLOT_K,
     SLOT_N], caches: layers paged e4m3 caches, meta i32 [2] (peer, dcp rank), scalars: window_scalars' 5 arrays.
@@ -708,6 +738,10 @@ def full_call(*, t, rows, h, hq, d, ff, vs, n, layers, ar_mode, eps, swiglu, rd,
     cache slots (cda.write_kv's layout + token_runs)). wt then starts with ctx_plan's tiles (fc K blocks, wkv); the
     caches are written through (plain HBM-pinned operands, no input_output_aliases next to remote DMA: an aliased
     operand of this collective call gets an XLA copy in and out, 2 x 640 MiB per step; mkb c32_layer.hbm_caches).
+
+    blocks_out (optional): (requests R) - logits come out as [block, padded_rows(R), padded_vocab(vs)], row
+    r * block + i of [rows, vs] at [i, r, :vs], the vocab pad -inf and the row pad 0: the layout the fast Markov
+    kernel reads (markov_argmax(..., rows=R)).
 
     early_pages (default: on without ctx): each layer's first attention page copies start as soon as the previous
     layer's attention has released its buffers (layer 0's at entry), not after its q gather. Same bits."""
@@ -747,6 +781,14 @@ def full_call(*, t, rows, h, hq, d, ff, vs, n, layers, ar_mode, eps, swiglu, rd,
                pltpu.VMEM((nreq, 1, block * 2 * hq), F32), pltpu.VMEM((t, hq, d), BF16),
                pltpu.SemaphoreType.REGULAR, pltpu.SemaphoreType.DMA(()), pltpu.SemaphoreType.DMA(()),
                pltpu.SemaphoreType.REGULAR, pltpu.SemaphoreType.DMA(())]
+    out_shape = jax.ShapeDtypeStruct((rows, vs), BF16)
+    if blocks_out is not None:
+        from vllm_torchtpu.kernels.collectives import markov_argmax
+        assert blocks_out * block <= rows, (blocks_out, block, rows)
+        out_shape = jax.ShapeDtypeStruct(
+            (block, markov_argmax.padded_rows(blocks_out), markov_argmax.padded_vocab(vs)), BF16)
+        scratch.append(pltpu.VMEM((rows, 128), F32))
+        blocks_out = (block, int(blocks_out), vs)
     if ctx is not None:
         cshape = caches[0].shape
         scratch += [pltpu.VMEM((tc, nfc), F32), pltpu.VMEM((tc, nfc), BF16), pltpu.VMEM((n, tc, nfc), BF16),
@@ -773,8 +815,8 @@ def full_call(*, t, rows, h, hq, d, ff, vs, n, layers, ar_mode, eps, swiglu, rd,
         functools.partial(_full_body, layers=layers, t=t, hq=hq, d=d, rd=rd, eps=float(eps), swiglu=tuple(swiglu),
                           arp=arp, hier=ar_mode != "flat", ag=ag, mparts=mparts,
                           plan=tuple((nm, tuple(tuple(c) for c in x)) for nm, x in plan), total=total, nreq=nreq,
-                          emb_reduced=bool(emb_reduced), ctx=cfg, early_pages=early_pages),
-        out_shape=jax.ShapeDtypeStruct((rows, vs), BF16),
+                          emb_reduced=bool(emb_reduced), ctx=cfg, early_pages=early_pages, blocks_out=blocks_out),
+        out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(num_scalar_prefetch=len(sc), grid=(1,), in_specs=specs,
                                                out_specs=vm, scratch_shapes=scratch),
         compiler_params=pltpu.CompilerParams(collective_id=arp.collective_id, vmem_limit_bytes=62 << 20,

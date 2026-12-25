@@ -53,6 +53,7 @@ class FusedMarkov:
     w1: torch.Tensor  # [vocab, r]
     w2p: torch.Tensor  # [padded_vocab(vs), r] bf16; fast: [r, padded_vocab(vs)]
     vs: int
+    laid_op: object = None  # fast only: `op` on logits already in the kernel's layout
 
     def draft(self, logits: torch.Tensor, prev0: torch.Tensor) -> torch.Tensor:
         """``[rows, k]`` int64 greedy drafts from this rank's ``[rows, k, vs]``
@@ -67,15 +68,35 @@ class FusedMarkov:
         )
         return ids.to(torch.int64)
 
+    def draft_laid_out(
+        self, logits: torch.Tensor, prev0: torch.Tensor
+    ) -> torch.Tensor:
+        """`draft` from this rank's logits in the kernel's layout ``[k,
+        padded_rows(rows), padded_vocab(vs)]`` (draft_stage.full_call's
+        ``blocks_out``)."""
+        ids = self.laid_op(
+            logits,
+            prev0.to(torch.int32),
+            self.w1,
+            self.w2p,
+            self.rank,
+            self.start,
+        )
+        return ids.to(torch.int64)
 
-def _make_op(mesh, vs: int, lanes: bool = False, fast: bool = False):
+
+def _make_op(
+    mesh, vs: int, lanes: bool = False, fast: bool = False, laid_out: bool = False
+):
     axis = mesh.axis_names[0]
     n = int(mesh.size)
     specs = (P(axis),) * 6
+    assert fast or not laid_out
 
     def body(logits, prev0, w1, w2p, rank, start):
         return kernel.markov_argmax(
-            logits, prev0, w1, w2p, rank, start, n, vs, lanes=lanes, fast=fast
+            logits, prev0, w1, w2p, rank, start, n, vs, lanes=lanes, fast=fast,
+            rows=prev0.shape[0] if laid_out else None,
         )
 
     sharded = jax.shard_map(
@@ -99,17 +120,25 @@ def _make_op(mesh, vs: int, lanes: bool = False, fast: bool = False):
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         "pallas::dspark_markov_argmax"
-        + ("_fast" if fast else "_lanes" if lanes else ""),
+        + ("_fast" if fast else "_lanes" if lanes else "")
+        + ("_laid" if laid_out else ""),
         fn,
         mesh=mesh,
         input_partition_specs=specs,
         output_partition_specs=P(axis),
     )
-    op.register_fake(
-        lambda logits, prev0, w1, w2p, rank, start: logits.new_empty(
-            logits.shape[:2], dtype=torch.int32
+    if laid_out:
+        op.register_fake(
+            lambda logits, prev0, w1, w2p, rank, start: prev0.new_empty(
+                (prev0.shape[0], logits.shape[0]), dtype=torch.int32
+            )
         )
-    )
+    else:
+        op.register_fake(
+            lambda logits, prev0, w1, w2p, rank, start: logits.new_empty(
+                logits.shape[:2], dtype=torch.int32
+            )
+        )
     return op
 
 
@@ -146,6 +175,16 @@ def selftest_inputs(n: int, vs: int, vocab: int, rank_dim: int, k: int):
         prev = scores.argmax(-1)  # first max = lowest id
         expected.append(prev)
     return logits, w1, w2, prev0, np.stack(expected, 1)
+
+
+def lay_out(logits: np.ndarray, vp: int) -> np.ndarray:
+    """[rows, k, vs] -> the fast kernel's [k, padded_rows(rows), vp] (vocab pad
+    -inf, row pad 0)."""
+    rows, k, vs = logits.shape
+    out = np.zeros((k, kernel.padded_rows(rows), vp), np.float32)
+    out[:, :rows, vs:] = -np.inf
+    out[:, :rows, :vs] = logits.transpose(1, 0, 2)
+    return out
 
 
 def _gather(obj) -> list:
@@ -210,6 +249,7 @@ def arm(
     fast = bool(envs.TPU_DSPARK_MARKOV_KERNEL_FAST)
     lanes = bool(envs.TPU_DSPARK_MARKOV_KERNEL_LANES) and not fast
     op = _make_op(mesh, vs, lanes, fast)
+    laid_op = _make_op(mesh, vs, lanes, fast, laid_out=True) if fast else None
     rank_t = torch.tensor([[mesh_index]], dtype=torch.int32, device=device)
     tp_rank = tp.rank_in_group
 
@@ -227,12 +267,21 @@ def arm(
         torch.from_numpy(tw1).to(torch.bfloat16).to(w1_dtype).to(device),
         _kernel_w2(t_w2, fast).to(device),
         vs,
+        laid_op,
     )
     got = test.draft(
         torch.from_numpy(lg[tp_rank]).to(torch.bfloat16).to(device),
         torch.from_numpy(p0).to(device),
     ).cpu().numpy()
     ok = bool(np.array_equal(got, expected))
+    if laid_op is not None:
+        got = test.draft_laid_out(
+            torch.from_numpy(lay_out(lg[tp_rank], vp))
+            .to(torch.bfloat16)
+            .to(device),
+            torch.from_numpy(p0).to(device),
+        ).cpu().numpy()
+        ok = ok and bool(np.array_equal(got, expected))
     del test
     results = _gather(ok)
     if not all(results):
@@ -251,6 +300,7 @@ def arm(
         w1.detach().to(w1_dtype).contiguous(),
         _kernel_w2(w2p, fast),
         vs,
+        laid_op,
     )
     logger.info(
         "TPU_DSPARK_MARKOV_KERNEL=1: fused DSpark Markov kernel armed over %d "

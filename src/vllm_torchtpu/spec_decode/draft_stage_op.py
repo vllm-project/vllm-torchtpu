@@ -88,13 +88,15 @@ class DraftStage:
     kn: torch.Tensor            # [L, d] f32
     attns: list                 # the draft layers' Attention modules (caches, metadata key)
     rotary: object
+    laid_out: bool = False      # logits in the fast Markov kernel's layout (full_call blocks_out)
     ref: dict = dataclasses.field(default_factory=dict)  # f32 reference inputs (CHECK=f32): ws, lm_head, geometry
 
     def serves(self, rows: int) -> bool:
         return rows in self.buckets
 
     def logits(self, emb: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        """[t, vs] bf16 draft logits shard of every row (the caller slices the request rows)."""
+        """bf16 draft logits shard: [t, vs] for every row (the caller slices the request rows), or with `laid_out`
+        the request rows as [block, padded_rows(t // block), padded_vocab(vs)] (`markov_draft_laid_out`'s input)."""
         from vllm.forward_context import get_forward_context
 
         md = get_forward_context().attn_metadata
@@ -213,12 +215,17 @@ def _make_op(mesh, cfg: dict):
                          meta=meta.reshape(2), scalars=scal, num_cols=ncol, window=cfg["window"],
                          sm_scale=cfg["sm_scale"], rank=rank.reshape(1), tab=tab, block=cfg["block"],
                          emb_reduced=True, attend_opt=cfg["opt"], dcp=cfg["dcp"], head_ranks=cfg["head_ranks"],
-                         k_scale=cfg["k_scale"], v_scale=cfg["v_scale"])
-        return y[:t]
+                         k_scale=cfg["k_scale"], v_scale=cfg["v_scale"],
+                         **({"blocks_out": t // cfg["block"]} if cfg["laid_out"] else {}))
+        return y if cfg["laid_out"] else y[:t]
 
     specs = tuple(P(axis) for _ in NAMES)
 
     def fake(emb, *args):
+        if cfg["laid_out"]:
+            from vllm_torchtpu.kernels.collectives import markov_argmax
+            return emb.new_empty((cfg["block"], markov_argmax.padded_rows(emb.shape[0] // cfg["block"]),
+                                  markov_argmax.padded_vocab(cfg["vs"])))
         return emb.new_empty((emb.shape[0], cfg["vs"]))
 
     return mkbb._jax_op("pallas::dspark_draft_stage", mesh, body, NAMES, specs, P(axis), fake,
@@ -316,7 +323,8 @@ def arm(draft_model, block_size: int):
                rd=int(a0.rotary_emb.rotary_dim), ff=ws[0][3].shape[0], vs=draft_model.lm_head.weight.shape[0],
                layers=len(layers), eps=float(layers[0].input_layernorm.variance_epsilon),
                swiglu=(act.swiglu_limit, act.alpha, act.beta), sm_scale=float(impl.scale),
-               opt=frozenset(cda.attend_opt()), k_scale=sd["k_scale"], v_scale=sd["v_scale"])
+               opt=frozenset(cda.attend_opt()), k_scale=sd["k_scale"], v_scale=sd["v_scale"],
+               laid_out=bool(envs.TPU_DSPARK_MARKOV_KERNEL_FAST))
     f32 = lambda x: x.detach().to(torch.float32)
     nw_in = torch.stack([f32(norm_hoist.gemma_weight(lyr.input_layernorm)) for lyr in layers]
                         + [f32(norm_hoist.gemma_weight(model.norm))]).contiguous()
@@ -327,7 +335,7 @@ def arm(draft_model, block_size: int):
     stage = DraftStage(op=op, buckets=buckets, block=block_size, vs=cfg["vs"], rank=armed.rank,
                        meta=attns[0].draft_pair_meta.reshape(1, 2).to(torch.int32),
                        dcp_rank=attns[0].draft_dcp_rank.reshape(1).to(torch.int32), wt=wt, nw_in=nw_in,
-                       nw_post=nw_post, qn=qn, kn=kn, attns=attns, rotary=a0.rotary_emb)
+                       nw_post=nw_post, qn=qn, kn=kn, attns=attns, rotary=a0.rotary_emb, laid_out=cfg["laid_out"])
     if envs.TPU_DSPARK_DRAFT_STAGE_CHECK == "f32":
         stage.ref = dict(ws=ws, lm_head=draft_model.lm_head.weight, eps=cfg["eps"], rd=cfg["rd"], hq=hq,
                          d=cfg["d"], swiglu=cfg["swiglu"])

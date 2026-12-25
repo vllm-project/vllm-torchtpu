@@ -716,6 +716,7 @@ def markov_argmax(
     ablate: frozenset = frozenset(),
     lanes: bool = False,
     fast: bool = False,
+    rows: int | None = None,
 ) -> jax.Array:
     """Greedy Markov drafts ``[rows, k]`` int32 (global ids).
 
@@ -730,23 +731,36 @@ def markov_argmax(
       rank   [1] int32           this rank's mesh index
       start  [1] int32           global id of this rank's first vocab column
 
-    ``fast`` selects `_call_fast` (scores as ``lanes``; same ids).
+    ``fast`` selects `_call_fast` (scores as ``lanes``; same ids). ``rows``
+    (fast only): ``logits`` is already the kernel's layout ``[k,
+    padded_rows(rows), padded_vocab(vs)]`` (vocab pad -inf, row pad 0), as
+    draft_stage.full_call(blocks_out=rows) writes it.
     """
-    rows, k, width = logits.shape
+    laid_out = rows is not None
+    if laid_out:
+        assert fast, "a laid-out input feeds the fast kernel"
+        k, rp_in, width = logits.shape
+    else:
+        rows, k, width = logits.shape
     assert rows <= MAX_ROWS, (rows, MAX_ROWS)
-    assert width == vs, (width, vs)
     rank_dim, vp = w2p.shape if fast else w2p.shape[::-1]
     assert vp == padded_vocab(vs), (vp, vs)
+    assert width == (vp if laid_out else vs), (width, vs)
     vocab = w1.shape[0]
     rp = padded_rows(rows)
+    assert not laid_out or rp_in == rp, (rp_in, rows)
     assert not (fast and ablate), ablate
-    lg = jnp.transpose(logits, (1, 0, 2))
-    if lanes or fast:
+    if laid_out:
+        lg = logits
+    elif lanes or fast:
+        lg = jnp.transpose(logits, (1, 0, 2))
         # Pad columns can never win: -inf plus any finite bias.
         lg = jnp.pad(lg, ((0, 0), (0, 0), (0, vp - vs)), constant_values=-jnp.inf)
         lg = jnp.pad(lg, ((0, 0), (0, rp - rows), (0, 0)))
     else:
-        lg = jnp.pad(lg, ((0, 0), (0, rp - rows), (0, vp - vs)))
+        lg = jnp.pad(
+            jnp.transpose(logits, (1, 0, 2)), ((0, 0), (0, rp - rows), (0, vp - vs))
+        )
     p0 = jnp.pad(prev0.astype(jnp.int32), (0, rp - rows))
     if fast:
         # Interpret mode has no non-decrementing semaphore wait: it runs the

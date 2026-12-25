@@ -674,6 +674,18 @@ class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         assert self._fused_markov is not None
         return self._fused_markov.draft(logits_3d, prev)
 
+    @property
+    def markov_laid_out_ready(self) -> bool:
+        return self._fused_markov is not None and self._fused_markov.laid_op is not None
+
+    def markov_draft_laid_out(
+        self, logits: torch.Tensor, prev: torch.Tensor
+    ) -> torch.Tensor:
+        """`markov_draft_fused` from the logits shard in the fast kernel's
+        layout ``[k, padded_rows(rows), padded_vocab(vs)]``."""
+        assert self.markov_laid_out_ready
+        return self._fused_markov.draft_laid_out(logits, prev)
+
     def compute_draft_logits_shard(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This rank's vocab shard of ``compute_draft_logits`` (pad columns
         included), without the all-gather."""
