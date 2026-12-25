@@ -17,6 +17,8 @@
 #   (reference at 7d62e73201948ae35d23dbb6574ed14d5917784e). Qwen3.8 change:
 #   optional all-gather of the FP8 activations over a leading axis. The served
 #   reference's unrouted-row skip (MOE_ADAPTIVE_SKIP_UNROUTED).
+#   It builds with the model-owned kernel copy (`kernel.py` here), which
+#   takes the plan's MOE_ADAPTIVE_PREFILL_RUNGS as `prefill_rungs`.
 """Serving layer for the fused expert-parallel MoE kernel.
 
 adaptive_fused_moe wraps the kernel builder in a shard_map over the
@@ -56,10 +58,6 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.host import (
     weight_form,
     weight_format_of_dtype,
 )
-from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.kernel import (
-    build_fused_ep_moe_kernel,
-    rowquant_fp8,
-)
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.router_ops import (
     pallas_select,
 )
@@ -69,6 +67,10 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.token_parallel import
 from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     build_combine_kernel,
     combine_step_tokens,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.adaptive_fused_moe.kernel import (  # noqa: E501
+    build_fused_ep_moe_kernel,
+    rowquant_fp8,
 )
 
 # Per-setup options: the model plan's values (plan.KERNEL_OPTIONS),
@@ -443,13 +445,6 @@ def adaptive_fused_moe(
         )
     has_w1_bias = w1_bias is not None
     has_w2_bias = w2_bias is not None
-    # The tail-tile height rungs are a build argument the shared kernel takes
-    # only once it has them; with them off, the build is the kernel's default
-    # and the argument is left out, so the off setting builds on a kernel that
-    # predates them.
-    rung_args = (
-        {"prefill_rungs": True} if _OPTIONS["MOE_ADAPTIVE_PREFILL_RUNGS"] else {}
-    )
     kfn = build_fused_ep_moe_kernel(
         g_local=g_local,
         capacity=capacity,
@@ -462,7 +457,7 @@ def adaptive_fused_moe(
         act_fn=act_fn,
         has_w1_bias=has_w1_bias,
         has_w2_bias=has_w2_bias,
-        **rung_args,
+        prefill_rungs=_OPTIONS["MOE_ADAPTIVE_PREFILL_RUNGS"],
     )
 
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
