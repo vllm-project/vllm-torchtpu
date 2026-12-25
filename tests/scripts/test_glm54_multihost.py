@@ -52,6 +52,7 @@ def test_multihost_plan(
         "TPU_GLM52_SGL_MOE_DECODE",
         "TPU_PRECOMPILE_BIGGEST_FIRST",
         "TPU_PRECOMPILE_PEER_WAIT_S",
+        "VLLM_ENGINE_READY_TIMEOUT_S",
     ):
         monkeypatch.delenv(var, raising=False)
     prefill = mode == "prefill"
@@ -91,6 +92,7 @@ def test_multihost_plan(
             "--data-parallel-rpc-port=29500",
         }.issubset(argv)
         assert env["TPU_MULTIHOST_BACKEND"] == "mp"
+        assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "7200"
         assert not {"TPU_NAME", "TPU_WORKER_ID", "TPU_ACCELERATOR_TYPE"}.intersection(
             env
         )
@@ -144,6 +146,7 @@ def test_dummy_text_model_exec(model: Path, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("TPU_GLM52_SGL_MOE_DECODE", "0")
     monkeypatch.setenv("TPU_PRECOMPILE_BIGGEST_FIRST", "0")
     monkeypatch.setenv("TPU_PRECOMPILE_PEER_WAIT_S", "120")
+    monkeypatch.setenv("VLLM_ENGINE_READY_TIMEOUT_S", "9000")
     args = _argv(model, "decode") + [
         "--load-format=dummy",
         "--gpu-memory-utilization=0.75",
@@ -160,6 +163,7 @@ def test_dummy_text_model_exec(model: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert env["TPU_GLM52_SGL_MOE_DECODE"] == "0"
     assert env["TPU_PRECOMPILE_BIGGEST_FIRST"] == "0"
     assert env["TPU_PRECOMPILE_PEER_WAIT_S"] == "120"
+    assert env["VLLM_ENGINE_READY_TIMEOUT_S"] == "9000"
     root = Path(multihost.__file__).resolve().parents[2]
     assert env["PYTHONPATH"].split(os.pathsep)[:2] == [str(root / "src"), str(root)]
 

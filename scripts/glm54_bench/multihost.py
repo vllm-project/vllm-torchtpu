@@ -134,6 +134,9 @@ def main() -> None:
         "TPU_MULTIHOST_BACKEND": "mp",
         "TPU_SKIP_MDS_QUERY": "1",
         "TPU_GLM_DENSE_INDEXER_V2": "1",
+        "VLLM_ENGINE_READY_TIMEOUT_S": os.environ.get(
+            "VLLM_ENGINE_READY_TIMEOUT_S", "7200"
+        ),
     }
     if prefill:
         overrides.update(
