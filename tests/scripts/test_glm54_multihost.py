@@ -43,7 +43,11 @@ def _argv(model: Path, mode: str) -> list[str]:
 
 
 @pytest.mark.parametrize("mode", ["prefill", "decode"])
-def test_multihost_plan(model: Path, mode: str) -> None:
+def test_multihost_plan(
+    model: Path, mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("TPU_PRECOMPILE_BIGGEST_FIRST", raising=False)
+    monkeypatch.delenv("TPU_PRECOMPILE_PEER_WAIT_S", raising=False)
     prefill = mode == "prefill"
     hosts, pp, tp, dp, local = (2, 4, 1, 4, 2) if prefill else (4, 1, 2, 16, 4)
     for rank in range(hosts):
@@ -103,7 +107,11 @@ def test_multihost_plan(model: Path, mode: str) -> None:
             assert env["TPU_PP_HANDOFF_DEPTH"] == "2"
             assert env["TPU_PARALLEL_PRECOMPILE"] == "0"
             assert env["TPU_PRECOMPILE_PEER_REPLAY"] == "0"
+            assert "TPU_PRECOMPILE_BIGGEST_FIRST" not in env
+            assert "TPU_PRECOMPILE_PEER_WAIT_S" not in env
         else:
+            assert env["TPU_PRECOMPILE_BIGGEST_FIRST"] == "1"
+            assert env["TPU_PRECOMPILE_PEER_WAIT_S"] == "3300"
             assert buckets["compile_sizes"] == [16, 32, 48, 1024]
             assert "--async-scheduling" in argv
             assert "--cp-kv-cache-interleave-size=4" in argv
@@ -119,6 +127,8 @@ def test_dummy_text_model_exec(model: Path, monkeypatch: pytest.MonkeyPatch) -> 
     text = cfg["text_config"] | {"quantization_config": cfg["quantization_config"]}
     (model / "config.json").write_text(json.dumps(text))
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "4,4,8,2")
+    monkeypatch.setenv("TPU_PRECOMPILE_BIGGEST_FIRST", "0")
+    monkeypatch.setenv("TPU_PRECOMPILE_PEER_WAIT_S", "120")
     args = _argv(model, "decode") + [
         "--load-format=dummy",
         "--gpu-memory-utilization=0.75",
@@ -130,6 +140,8 @@ def test_dummy_text_model_exec(model: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert not any(arg.startswith("--safetensors-load-strategy") for arg in argv)
     assert "--gpu-memory-utilization=0.75" in argv
     assert "VLLM_PP_LAYER_PARTITION" not in env
+    assert env["TPU_PRECOMPILE_BIGGEST_FIRST"] == "0"
+    assert env["TPU_PRECOMPILE_PEER_WAIT_S"] == "120"
     root = Path(multihost.__file__).resolve().parents[2]
     assert env["PYTHONPATH"].split(os.pathsep)[:2] == [str(root / "src"), str(root)]
 

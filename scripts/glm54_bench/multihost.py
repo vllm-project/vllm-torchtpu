@@ -145,6 +145,15 @@ def main() -> None:
             TPU_PRECOMPILE_PEER_REPLAY="0",
             TPU_PRECOMPILE_TRACE_FIRST="0",
         )
+    else:
+        overrides.update(
+            TPU_PRECOMPILE_BIGGEST_FIRST=os.environ.get(
+                "TPU_PRECOMPILE_BIGGEST_FIRST", "1"
+            ),
+            TPU_PRECOMPILE_PEER_WAIT_S=os.environ.get(
+                "TPU_PRECOMPILE_PEER_WAIT_S", "3300"
+            ),
+        )
     if args.result_dir is not None:
         if not args.result_dir.is_absolute():
             parser.error("--result-dir must be absolute")

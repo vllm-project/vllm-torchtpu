@@ -403,11 +403,21 @@ def test_no_shared_steady_window():
         steady.common_window(groups)
 
 
-def test_million(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("mode", "output_len", "expected"),
+    [
+        ("prefill", None, [1, 1]),
+        ("decode", None, [32, 32, 1024]),
+        ("decode", 1, [1, 1, 1024]),
+    ],
+)
+def test_million(tmp_path, monkeypatch, mode, output_len, expected):
     prompts = []
+    lengths = []
 
     def complete(port, rank, payload, timeout):
         n = payload["max_tokens"]
+        lengths.append(n)
         prompts.append(payload["prompt"])
         return dict(
             choices=[dict(token_ids=[0] * n)],
@@ -415,24 +425,38 @@ def test_million(tmp_path, monkeypatch):
                 prompt_tokens=len(prompts[-1]),
                 completion_tokens=n,
                 prompt_tokens_details=dict(
-                    cached_tokens=1034240 if len(prompts) == 2 else 0
+                    cached_tokens=(1034240 if mode == "decode" else 1036288)
+                    if len(prompts) == 2
+                    else 0
                 ),
             ),
         )
 
     monkeypatch.setattr(million, "_complete", complete)
     path = tmp_path / "million.json"
-    million.run("decode", Path("synthetic"), path, 8000)
-    cold, hot, decode = prompts
+    million.run(mode, Path("synthetic"), path, 8000, output_len)
+    assert lengths == expected
+    cold, hot = prompts[:2]
     assert len(cold) == len(hot) == 1048544
     assert cold[:1036288] == hot[:1036288]
     assert cold[1036288] != hot[1036288]
-    assert len(decode) == 1047552
+    if mode == "decode":
+        assert len(prompts[2]) == 1047552
     assert json.loads(path.read_text())["checks"]["extend"]["retrieval_ok"] is None
 
 
-@pytest.mark.parametrize("correct", [True, False])
-def test_million_checks_retrieval(tmp_path, monkeypatch, correct):
+@pytest.mark.parametrize("output_len", [0, 33])
+def test_million_rejects_invalid_length(tmp_path, output_len):
+    with pytest.raises(ValueError, match="--output-len"):
+        million.run(
+            "prefill", Path("synthetic"), tmp_path / "out.json", 8000, output_len
+        )
+
+
+@pytest.mark.parametrize(
+    ("output_len", "correct"), [(None, True), (8, False), (1, None), (7, None)]
+)
+def test_million_checks_retrieval(tmp_path, monkeypatch, output_len, correct):
     from tokenizers import Tokenizer, models, pre_tokenizers
 
     tokenizer = Tokenizer(
@@ -449,11 +473,13 @@ def test_million_checks_retrieval(tmp_path, monkeypatch, correct):
         assert prompt.count(2) == 1
         assert 786432 <= prompt.index(2) < 786464
         seen.append(payload["cache_salt"])
+        length = payload["max_tokens"]
+        assert length == (output_len or 32)
         return dict(
-            choices=[dict(token_ids=[2 if correct else 0] + [1] * 31)],
+            choices=[dict(token_ids=[2 if correct else 0] + [1] * (length - 1))],
             usage=dict(
                 prompt_tokens=len(prompt),
-                completion_tokens=32,
+                completion_tokens=length,
                 prompt_tokens_details=dict(
                     cached_tokens=0 if len(seen) == 1 else 1036288
                 ),
@@ -462,13 +488,15 @@ def test_million_checks_retrieval(tmp_path, monkeypatch, correct):
 
     monkeypatch.setattr(million, "_complete", complete)
     path = tmp_path / "probe.json"
-    if correct:
-        million.run("prefill", tmp_path, path, 8000)
+    if correct is not False:
+        million.run("prefill", tmp_path, path, 8000, output_len)
     else:
         with pytest.raises(ValueError, match="1M probe failed"):
-            million.run("prefill", tmp_path, path, 8000)
+            million.run("prefill", tmp_path, path, 8000, output_len)
     assert len(seen) == 2 and seen[0] == seen[1]
-    checks = json.loads(path.read_text())["checks"]
+    report = json.loads(path.read_text())
+    assert report["retrieval"] == (correct is not None)
+    checks = report["checks"]
     assert {row["retrieval_ok"] for row in checks.values()} == {correct}
 
 
