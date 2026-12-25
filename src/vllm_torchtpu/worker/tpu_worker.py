@@ -1472,7 +1472,10 @@ class TPUWorker(WorkerBase):
             try:
                 # None until init_device builds it.
                 if self.model_runner is not None:
-                    self.model_runner.close_routed_experts()
+                    try:
+                        self.model_runner.close_glm_loop_handoff()
+                    finally:
+                        self.model_runner.close_routed_experts()
             finally:
                 try:
                     # The routing counts since their last rewrite.

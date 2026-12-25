@@ -49,10 +49,14 @@ from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
+    SlidingWindowMLASpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 from vllm.v1.worker.utils import (
@@ -111,6 +115,7 @@ from vllm_torchtpu.layers.adapter.dsv41_kv_cache import is_cache_for_ds_v41
 from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
@@ -264,7 +269,7 @@ def check_kv_caches_cover_block_ids(
         for layer_name in kv_cache_tensor.layers:
             spec = spec_for_layer(layer_name)
             if not isinstance(spec, AttentionSpec) or isinstance(
-                spec, MLAAttentionSpec
+                spec, (MLAAttentionSpec, SlidingWindowMLASpec)
             ):
                 continue
             kv_cache = kv_caches.get(layer_name)
@@ -699,6 +704,8 @@ class KVCacheManager:
             elif isinstance(attn_module, MLAAttention):
                 if layer_name in kv_cache_spec:
                     continue
+                mla_sliding_window = getattr(attn_module, "sliding_window", None)
+                mla_dcp_sharded = getattr(attn_module, "dcp_sharded", True)
                 sparse_page_size = (
                     None
                     if self.runner._hybrid_uniform_page_size_bytes is not None
@@ -709,16 +716,31 @@ class KVCacheManager:
                 if sparse_page_size is not None:
                     # Published as `customize_spec` would, but from the
                     # (nope, rope) arrays actually allocated.
-                    kv_cache_spec[layer_name] = make_mla_entry(
-                        block_size=block_size,
-                        num_kv_heads=1,
-                        head_size=attn_module.head_size,
-                        dtype=self.runner.kv_cache_dtype,
-                        cache_dtype_str=cache_dtype_str,
-                        page_size_padded=sparse_page_size,
-                        num_head_slots=1,
-                        state_content_bytes=sparse_page_size // block_size,
-                    )
+                    if mla_sliding_window is not None:
+                        kv_cache_spec[layer_name] = SlidingWindowMLASpec(
+                            block_size=block_size,
+                            num_kv_heads=1,
+                            head_size=attn_module.head_size,
+                            dtype=self.runner.kv_cache_dtype,
+                            cache_dtype_str=cache_dtype_str,
+                            sliding_window=mla_sliding_window,
+                            dcp_sharded=mla_dcp_sharded,
+                            page_size_padded=sparse_page_size,
+                            num_head_slots=1,
+                            state_content_bytes=sparse_page_size // block_size,
+                        )
+                    else:
+                        kv_cache_spec[layer_name] = make_mla_entry(
+                            block_size=block_size,
+                            num_kv_heads=1,
+                            head_size=attn_module.head_size,
+                            dtype=self.runner.kv_cache_dtype,
+                            cache_dtype_str=cache_dtype_str,
+                            dcp_sharded=mla_dcp_sharded,
+                            page_size_padded=sparse_page_size,
+                            num_head_slots=1,
+                            state_content_bytes=sparse_page_size // block_size,
+                        )
                     sparse_mla_layers.add(layer_name)
                     continue
                 page_size_padded = (
@@ -731,14 +753,27 @@ class KVCacheManager:
                         self.runner.kv_cache_dtype,
                     )
                 )
-                kv_cache_spec[layer_name] = make_mla_entry(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=attn_module.head_size,
-                    dtype=self.runner.kv_cache_dtype,
-                    cache_dtype_str=cache_dtype_str,
-                    page_size_padded=page_size_padded,
-                )
+                if mla_sliding_window is not None:
+                    kv_cache_spec[layer_name] = SlidingWindowMLASpec(
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=attn_module.head_size,
+                        dtype=self.runner.kv_cache_dtype,
+                        cache_dtype_str=cache_dtype_str,
+                        sliding_window=mla_sliding_window,
+                        dcp_sharded=mla_dcp_sharded,
+                        page_size_padded=page_size_padded,
+                    )
+                else:
+                    kv_cache_spec[layer_name] = make_mla_entry(
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=attn_module.head_size,
+                        dtype=self.runner.kv_cache_dtype,
+                        cache_dtype_str=cache_dtype_str,
+                        dcp_sharded=mla_dcp_sharded,
+                        page_size_padded=page_size_padded,
+                    )
             elif isinstance(attn_module, DeepseekV32IndexerCache):
                 # DSA indexer K cache: the module declares its own uint8 spec
                 # (head_dim fp8 bytes + 1 e8m0 scale byte per token).
@@ -838,6 +873,26 @@ class KVCacheManager:
             pin_page_size=not subpage_packing,
         )
         # After normalization: vLLM groups layers by their normalized specs.
+        # When MLA + SlidingWindowMLA (e.g. GLM-5.4 Cycle 1 SWA-128) coexist
+        # with smaller-page DSA indexer K-caches, unify page_size_padded across
+        # MLA-family specs up front so vLLM's `unify_kv_cache_spec_page_size`
+        # keeps two true hybrid groups (Full+Indexer vs SWA) instead of falling
+        # back to full attention (DCP=1) or raising NotImplementedError (DCP>1).
+        if any(
+            isinstance(spec, SlidingWindowMLASpec) for spec in kv_cache_spec.values()
+        ):
+            max_page_bytes = max(
+                spec.page_size_bytes for spec in kv_cache_spec.values()
+            )
+            kv_cache_spec = {
+                name: (
+                    dataclasses.replace(spec, page_size_padded=max_page_bytes)
+                    if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
+                    and spec.page_size_bytes < max_page_bytes
+                    else spec
+                )
+                for name, spec in kv_cache_spec.items()
+            }
         self._check_owned_groups(kv_cache_spec, owned_block_shapes)
         if ds_v41_layers:
             kv_cache_spec = self.ds_v41.prepare_kv_cache_specs(
@@ -930,7 +985,19 @@ class KVCacheManager:
         # Layouts that cannot share a packed pool need separate native arrays;
         # identical geometries can still share an array across
         # groups because each block ID belongs to only one group at a time.
-        groups = get_kv_cache_groups(self.runner.vllm_config, kv_cache_specs.copy())
+        config = self.runner.vllm_config
+        if (
+            getattr(self.runner, "_glm_loop_pp", False) is True
+            and GlmLoopKVCacheOptions.from_vllm_config(config).swa
+        ):
+            # The outer stages have no local SWA layers. Grouping them alone
+            # would leave small indexer pages unpadded and force vLLM's global
+            # planner to allocate full attention for the middle stages too.
+            groups = [
+                KVCacheGroupSpec([name], spec) for name, spec in kv_cache_specs.items()
+            ]
+        else:
+            groups = get_kv_cache_groups(config, kv_cache_specs.copy())
         if len(groups) <= 1:
             return kv_cache_specs
         native_pages = {}
@@ -956,11 +1023,15 @@ class KVCacheManager:
                 )
             for leaf in leaves:
                 assert isinstance(leaf, AttentionSpec)
-                backend = (
-                    PallasMLAttentionBackend
-                    if isinstance(leaf, MLAAttentionSpec)
-                    else backend_cls
-                )
+                backend: type[_TpuKVCacheBackend]
+                if _is_deepseek_v32_indexer_spec(leaf):
+                    backend = cast(
+                        "type[_TpuKVCacheBackend]", VllmTPUDeepseekV32IndexerBackend
+                    )
+                elif isinstance(leaf, (MLAAttentionSpec, SlidingWindowMLASpec)):
+                    backend = PallasMLAttentionBackend
+                else:
+                    backend = backend_cls
                 shape = (
                     next(iter(owned))
                     if owned
@@ -2428,7 +2499,7 @@ class KVCacheManager:
                     (name, spec)
                     for name, spec in layer_specs
                     if isinstance(spec, AttentionSpec)
-                    and not isinstance(spec, MLAAttentionSpec)
+                    and not isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
                 ]
                 replicated = any(
                     dcp_replicated_page_tokens(
@@ -2504,7 +2575,9 @@ class KVCacheManager:
                         )
                     device_caches.extend(mamba_states)
                     kv_caches[layer_name] = tuple(mamba_states)
-                elif isinstance(kv_cache_spec, MLAAttentionSpec):
+                elif isinstance(
+                    kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
+                ):
                     attn_module = self.runner.vllm_config.compilation_config.static_forward_context.get(  # noqa: E501
                         layer_name
                     )
