@@ -254,7 +254,13 @@ def _prep_kernel(
 
             return total
 
-        cnt = lax.fori_loop(0, GROUP_TOKENS, query, jnp.int32(0))
+        # A group past the cap is gathered from HBM and its entries are never
+        # read: stop at the query that crosses it.
+        _, cnt = lax.while_loop(
+            lambda qc: (qc[0] < GROUP_TOKENS) & (qc[1] <= cap),
+            lambda qc: (qc[0] + 1, query(qc[0], qc[1])),
+            (jnp.int32(0), jnp.int32(0)),
+        )
         overflow = cnt > cap
 
         @pl.when(jnp.logical_not(overflow))
@@ -668,7 +674,13 @@ def _gather_kernel(
 
         wait_idx(j, ib)
         serve(j, ib)
-        plsc.subcore_barrier()
+        # The meeting publishes group j + 1's union and frees buffer ib for
+        # group j + 2's: needless when neither group uses Spmem.
+        hbm_only = (size_of(j) == OVERFLOW) & (
+            (j + 1 >= my_groups)
+            | (size_of(jnp.minimum(j + 1, my_groups - 1)) == OVERFLOW)
+        )
+        pl.when(jnp.logical_not(hbm_only))(plsc.subcore_barrier)
         return carry
 
     lax.fori_loop(0, my_groups, group, 0)
