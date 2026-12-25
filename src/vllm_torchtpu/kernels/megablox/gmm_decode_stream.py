@@ -196,6 +196,8 @@ def _kernel(
         refs = list(refs)
         # row_mask: the second output (after out_hbm, refs[7]) is the row mask.
         mask_ref = refs.pop(8) if kw.pop("row_mask", False) else None
+        if kw.get("col_passes", 1) > 1 and kw.pop("widen_scales", False):
+            kw["sw_ref"] = refs.pop()
         _stream(*refs, fold=None, mask_ref=mask_ref, **kw)
         return
     (gs_ref, go_ref, vc_ref, hid_hbm, rev_ref, wt_ref, w1_hbm, s1_hbm, w2_hbm,
@@ -277,6 +279,7 @@ def _stream(
     on_pass=None,
     pass_block=None,
     x_in_place: bool = False,
+    sw_ref=None,
 ):
     """pre / under / issued: parent hooks (mkb ep_routed overlap knobs; default none = the served body). pre() runs once the
     first slots - 1 weight-chunk DMAs are in flight and before entry 0's lhs copy starts (so it may still write the
@@ -325,7 +328,7 @@ def _stream(
             cs_ref, w_ref, s_ref, ent_ref, cnt_ref, wsem, xsem, osem, mask_ref=mask_ref,
             num_groups=num_groups, chunk=chunk, slots=slots, buckets=buckets, fuse_act=fuse_act,
             pre=pre, under=under, issued=issued, col_passes=col_passes, on_pass=on_pass,
-            pass_block=pass_block,
+            pass_block=pass_block, sw_ref=sw_ref,
         )
         return
 
@@ -662,7 +665,7 @@ def _stream(
 def _stream_cols(
     gs_ref, go_ref, lhs_ref, w1_hbm, s1_hbm, w2_hbm, s2_hbm, out_ref, x_ref, a_ref, o_ref,
     cs_ref, w_ref, s_ref, ent_ref, cnt_ref, wsem, xsem, osem, *, mask_ref, num_groups,
-    chunk, slots, buckets, fuse_act, pre, under, issued, col_passes, on_pass, pass_block,
+    chunk, slots, buckets, fuse_act, pre, under, issued, col_passes, on_pass, pass_block, sw_ref=None,
 ):
     """_stream with col_passes > 1 (see there): chunk t < nA = entries * c1 is
     gate_up k-slice t % c1 of entry t // c1; then one chunk per (pass p,
@@ -670,7 +673,9 @@ def _stream_cols(
     pass's npc columns in ring slot columns [r * npc, +npc) and its scale rows
     in scale slot block r (s_ref [slots, f / chunk, kbc, cols]). The matmuls
     read the entry's lhs / h rows in place (lhs_ref is VMEM here, with
-    buckets[-1] rows past its last entry's slab): no row copies."""
+    buckets[-1] rows past its last entry's slab): no row copies. sw_ref (VMEM f32 [f / chunk, kbc, npc], packed
+    scales): a down chunk's scale words of its pass's half, widened once per chunk in whole vregs (the half is the
+    pass's column block, traced: unpacking one quant-block row per matmul would unpack both halves and select)."""
     k1 = w1_hbm.shape[1]
     n = w1_hbm.shape[2]
     f = w2_hbm.shape[1]
@@ -857,6 +862,15 @@ def _stream_cols(
                         idx = (pl.ds(pl.multiple_of(a + sb, _SUB), _SUB), pl.ds(c0, act_cols))
                         lhs_ref[idx] = jnp.where(mine, hv[sb : sb + _SUB], lhs_ref[idx])
 
+    def widen_b(t):
+        """Down chunk t's scale words of its pass's half as f32 into sw_ref, whole vregs at a time (once per chunk,
+        ahead of the bucket branches)."""
+        p, _ = split_b(t - n_a)
+        high = block_of(p) * npc >= n // 2
+        for r in range(cb):
+            words = s_ref[t % slots, r, :, pl.ds(0, npc)]
+            sw_ref[r] = jnp.where(high, scale_pairs.unpack_half(words, True), scale_pairs.unpack_half(words, False))
+
     def compute_b(t, mb):
         slot = t % slots
         p, j = split_b(t - n_a)
@@ -878,7 +892,9 @@ def _stream_cols(
                         x[:, kb * qb : (kb + 1) * qb], w.astype(jnp.float8_e4m3fn),
                         preferred_element_type=jnp.float32,
                     )
-                    if packed:
+                    if sw_ref is not None:
+                        sc = sw_ref[r, pl.ds(kb, 1), pl.ds(c0, _NCOL)]
+                    elif packed:
                         words = s_slot[r, pl.ds(kb, 1), pl.ds(c0, _NCOL)]
                         sc = jnp.where(high, scale_pairs.unpack_half(words, True),
                                        scale_pairs.unpack_half(words, False))
@@ -955,6 +971,8 @@ def _stream_cols(
 
             @pl.when(jnp.logical_not(is_a))
             def _():
+                if sw_ref is not None:
+                    widen_b(t)
                 if len(buckets) == 1:
                     branches_b[0](t)
                 else:
@@ -1268,8 +1286,11 @@ def gmm_decode_stream_mlp(
     )
     # col_passes (parts only): a down chunk holds every k-slice of its pass: scale slots [f / chunk, kbc, cols]
     s_shape = (slots, chunk_rows // qb, s_cols) if col_passes == 1 else (slots, f // chunk_rows, chunk_rows // qb, s_cols)
+    # col_passes with bf16 pairs: the pass's half of a down chunk's scales widened to f32 (sw_ref, _stream_cols)
+    widen = col_passes > 1 and scale_pairs.is_packed(rhs1_scale)
     if col_passes > 1:
         need += slots * (f // chunk_rows - 1) * _gmm.align_to(chunk_rows // qb, 8) * s_cols * 4
+        need += widen * (f // chunk_rows) * _gmm.align_to(chunk_rows // qb, 8) * (n // col_passes) * 4
         need -= 3 * mcap * k1 * 2  # no row slots: the lhs / h rows are read in place (_stream_cols)
     elif x_in_place:
         need -= 2 * mcap * k1 * 2  # the lhs rows are read in place: x_ref holds h only
@@ -1292,6 +1313,7 @@ def gmm_decode_stream_mlp(
         fuse_act=fuse_act,
         w_load=w_load,
         row_mask=row_mask,
+        **({"widen_scales": True} if widen else {}),
     )
     scratch = [
         # col_passes: the matmuls read the lhs rows in place, no row slots (a stand-in keeps the scratch order)
@@ -1312,6 +1334,7 @@ def gmm_decode_stream_mlp(
             if zero_tail
             else []
         ),
+        *([pltpu.VMEM((f // chunk_rows, chunk_rows // qb, n // col_passes), jnp.float32)] if widen else []),
     ]
     assert parts or (col_passes == 1 and not x_in_place), "col_passes / x_in_place: parent kernels (parts=) only"
     if parts:
