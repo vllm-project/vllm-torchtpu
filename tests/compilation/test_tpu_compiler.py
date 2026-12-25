@@ -506,7 +506,22 @@ class TestTpuCompilerCache:
             for path in (source_root / "vllm_torchtpu").rglob("*.py")
             if re.search(r"\bjax_op\s*\(", path.read_text())
         }
-        assert custom_op_boundaries <= hashed
+        # Model directories hash their own sources through compile_key.register()
+        # (register_compile_cache_key); read its PATHS without registering.
+        model_registered = tuple(
+            f"{rel_path}/"
+            for compile_key in (source_root / "vllm_torchtpu/models").glob(
+                "*/experimental/compile_key.py"
+            )
+            for node in ast.parse(compile_key.read_text()).body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "PATHS" for t in node.targets)
+            for rel_path in ast.literal_eval(node.value)
+        )
+        model_owned = {
+            path for path in custom_op_boundaries if path.startswith(model_registered)
+        }
+        assert custom_op_boundaries - model_owned <= hashed
         assert {
             "vllm_torchtpu/gdn_pool_layout.py",
             "vllm_torchtpu/kv_cache_spec_normalizer.py",
