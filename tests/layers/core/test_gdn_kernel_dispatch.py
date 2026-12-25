@@ -31,6 +31,7 @@ import numpy as np
 import pytest
 from jax.sharding import Mesh
 from model_features_test_utils import turn_on
+from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_torchtpu import model_features
 from vllm_torchtpu.kernels.gdn.v3 import wrapper as main_gdn_wrapper
@@ -166,6 +167,7 @@ def _run_pooled_local(kernel_module):
         kernel_size=KERNEL_SIZE,
         pool_block_tokens=16,
         kernel_module=kernel_module,
+        seq_along_lane_pool=False,
     )
 
 
@@ -220,6 +222,7 @@ def _run_pooled_sharded(kernel_module):
         pool_block_tokens=16,
         mesh=mesh,
         kernel_module=kernel_module,
+        seq_along_lane_pool=False,
     )
 
 
@@ -280,6 +283,7 @@ def _run_pooled_core_tpu(kernel_module):
         pool_block_tokens=16,
         recurrent_state_dtype=jnp.dtype(jnp.float32),
         kernel_module=kernel_module,
+        seq_along_lane_pool=False,
     )
 
 
@@ -332,7 +336,11 @@ def _vllm_config():
             cp_kv_cache_interleave_size=16,
             data_parallel_size=1,
         ),
-        cache_config=SimpleNamespace(block_size=16, mamba_cache_mode=None),
+        cache_config=SimpleNamespace(
+            block_size=16,
+            mamba_cache_mode=None,
+            get_resolved_kv_cache_layout=lambda: KVCacheLayout.LBNHC,
+        ),
     )
 
 

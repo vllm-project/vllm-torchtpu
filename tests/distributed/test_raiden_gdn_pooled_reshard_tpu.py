@@ -238,6 +238,7 @@ def _run_reshard_prefill_then_decode(
             d_v=d_v,
             kernel_size=kernel_size,
             pool_block_tokens=pool_block_tokens,
+            seq_along_lane_pool=False,
             recurrent_state_dtype=ssm_dtype,
         )
 
@@ -352,6 +353,7 @@ def _run_reshard_prefill_then_decode(
         d_v=d_v,
         kernel_size=kernel_size,
         pool_block_tokens=pool_block_tokens,
+        seq_along_lane_pool=False,
         recurrent_state_dtype=ssm_dtype,
     )
 

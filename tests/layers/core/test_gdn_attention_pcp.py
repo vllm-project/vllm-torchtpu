@@ -38,7 +38,6 @@ from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
 from vllm_torchtpu.kernels.gdn.head_geometry import derive_gdn_head_geometry
 from vllm_torchtpu.kernels.gdn.v3 import wrapper as gdn_v3_wrapper
 from vllm_torchtpu.kernels.quantized_matmul import util as quantized_matmul_util
-from vllm_torchtpu.layers.core import gdn_attention as gdn_attention_module
 from vllm_torchtpu.layers.core.gdn_attention import (
     _derive_pcp_ragged_exchange_descriptors,
     _derive_pcp_rank_major_reorder_indices,
@@ -500,6 +499,7 @@ def test_pooled_pcp_prefill_projection_rejects_unvalidated_tpu_chip(monkeypatch,
             d_v=128,
             kernel_size=4,
             pool_block_tokens=128,
+            seq_along_lane_pool=False,
             pcp_size=1,
             interleave_size=1,
             mesh=mesh,
@@ -727,6 +727,7 @@ def test_pcp_prefill_matches_non_pcp_baseline_with_raw_qkv_layout(
                 jnp.zeros(global_pool_shape, dtype=jnp.float8_e4m3fn)
             ),
             pool_block_tokens=pool_block_tokens,
+            seq_along_lane_pool=False,
             **common_pcp_kwargs,
         )
 
@@ -792,7 +793,6 @@ def test_pooled_pcp_prefill_fused_projection_matches_non_pcp_baseline(
     kv_layout,
     projection_dtype,
     weight_scheme,
-    monkeypatch,
 ):
     """Cover PCP stage metadata, native BF16/FP8 projection, and pooled GDN."""
     lengths = np.asarray(lengths, dtype=np.int32)
@@ -979,9 +979,6 @@ def test_pooled_pcp_prefill_fused_projection_matches_non_pcp_baseline(
     # never addressed by state_indices and must come back bit-identical.
     pool_num_blocks = num_blocks + 2
     if kv_layout == "HND":
-        monkeypatch.setattr(
-            gdn_attention_module, "_is_seq_along_lane_pool", lambda: True
-        )
         # (kernel blocks, Kx2, D // P, P, page): two KV heads of head_dim 256
         # in fp8 with the page on lanes, as the Qwen3.5 attention pool.
         local_pool_shape = (
@@ -1052,6 +1049,7 @@ def test_pooled_pcp_prefill_fused_projection_matches_non_pcp_baseline(
         d_v=d_v,
         kernel_size=kernel_size,
         pool_block_tokens=pool_block_tokens,
+        seq_along_lane_pool=kv_layout == "HND",
         pcp_size=pcp_size,
         interleave_size=interleave_size,
         mesh=mesh,
@@ -1285,7 +1283,7 @@ _PREFILL_CKPT_PRODUCTION_POOL = _PrefillCkptPoolConfig(
 )
 @pytest.mark.multichip
 def test_pooled_pcp_prefill_fused_projection_writes_prefill_checkpoint(
-    lengths, ckpt_offsets, request_absolute_starts, pool_config, monkeypatch
+    lengths, ckpt_offsets, request_absolute_starts, pool_config
 ):
     """The checkpoint block matches a reference run truncated at the row."""
     pcp_size = 2
@@ -1295,10 +1293,6 @@ def test_pooled_pcp_prefill_fused_projection_writes_prefill_checkpoint(
     interleave_size = pool_config.interleave_size
     pool_block_tokens = pool_config.pool_block_tokens
     recurrent_state_dtype = pool_config.recurrent_state_dtype
-    if pool_config.kv_layout == "HND":
-        monkeypatch.setattr(
-            gdn_attention_module, "_is_seq_along_lane_pool", lambda: True
-        )
     _require_tpu_devices(
         pcp_size,
         f"GDN PCP numerical test requires {pcp_size} TPU devices.",
@@ -1577,6 +1571,7 @@ def test_pooled_pcp_prefill_fused_projection_writes_prefill_checkpoint(
         d_v=d_v,
         kernel_size=kernel_size,
         pool_block_tokens=pool_block_tokens,
+        seq_along_lane_pool=pool_config.kv_layout == "HND",
         pcp_size=pcp_size,
         interleave_size=interleave_size,
         mesh=mesh,
