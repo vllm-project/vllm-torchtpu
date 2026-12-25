@@ -90,12 +90,13 @@ def _expected_swa_word_pool(original, records, values, page_size, shift=0):
 # ---------------------------------------------------------------------------
 
 
-def test_gather_chunk_size_for_compiled_query_buckets():
+def test_gather_chunk_size_splits_only_measured_small_buckets():
+    # The 288-query decode bucket was measured faster in 96-row chunks; other
+    # buckets up to 512 queries stay one chunk, larger ones use 128 rows.
     assert csa2_gather_chunk_size(288) == 96
-    assert csa2_gather_chunk_size(2048) == 2048
-    for tokens in (1, 6, 48, 128, 144, 287, 289, 512):
+    for tokens in (1, 6, 128, 144, 287, 289, 512):
         assert csa2_gather_chunk_size(tokens) == tokens
-    for tokens in (513, 2047, 2049, 8192):
+    for tokens in (513, 2048, 8192):
         assert csa2_gather_chunk_size(tokens) == 128
 
 
@@ -366,8 +367,9 @@ def test_publish_csa2_kv_matches_numpy_reference(sparsecore_device, banked):
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("deep", [False, True])
 @pytest.mark.parametrize("banked", [False, True])
-def test_gather_csa2_kv_sc_zeroes_out_of_range_ids(sparsecore_device, banked):
+def test_gather_csa2_kv_sc_zeroes_out_of_range_ids(sparsecore_device, banked, deep):
     """Out-of-range record IDs (>= total rows or < 0) zero-fill without OOB DMA."""
     rng = np.random.default_rng(57)
     bank0_rows, bank1_rows = 113, 97
@@ -386,7 +388,7 @@ def test_gather_csa2_kv_sc_zeroes_out_of_range_ids(sparsecore_device, banked):
         scales_dev = (scales_dev[:bank0_rows], scales_dev[bank0_rows:])
 
     got_words, got_scales = gather_csa2_kv_sc(
-        words_dev, scales_dev, jnp.asarray(records_np)
+        words_dev, scales_dev, jnp.asarray(records_np), deep=deep
     )
     in_bounds = (records_np >= 0) & (records_np < total_rows)
     safe_ids = np.where(in_bounds, records_np, 0)
@@ -549,7 +551,7 @@ def test_chunked_attention_preserves_requests_and_reusable_kv(
         jnp.take_along_axis(expected_scales, order, axis=1),
     )
 
-    def pipeline(chunk):
+    def pipeline(chunk, deep_gather=False):
         return csa2_pipeline(
             q,
             word_banks,
@@ -564,11 +566,16 @@ def test_chunked_attention_preserves_requests_and_reusable_kv(
             bounds if non_causal else None,
             counts,
             chunk_size=chunk,
+            deep_gather=deep_gather,
             **kwargs,
         )
 
     output, gathered_words, gathered_scales = pipeline(chunk_size)
     single_out, single_words, single_scales = pipeline(tokens)
+    for chunk in (48, chunk_size, tokens):
+        reference = pipeline(chunk)
+        for variant, default in zip(pipeline(chunk, deep_gather=True), reference):
+            np.testing.assert_array_equal(variant, default)
     np.testing.assert_array_equal(single_words, gathered_words)
     np.testing.assert_array_equal(single_scales, gathered_scales)
     np.testing.assert_allclose(single_out, output, atol=2e-3, rtol=2e-2)
