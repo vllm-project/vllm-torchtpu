@@ -360,6 +360,48 @@ def _mla_q_prep_op(rope_dim: int):
     return op
 
 
+@cache
+def _rope_heads_op(num_heads: int, rope_dim: int):
+    """`kernels.mla.q_prep.rope_heads` as a torch op: `(q, cos_sin)`."""
+
+    def core(q: jax.Array, cos_sin: jax.Array) -> jax.Array:
+        return q_prep.rope_heads(q, cos_sin, num_heads=num_heads, rope_dim=rope_dim)
+
+    def fake(q: torch.Tensor, cos_sin: torch.Tensor):
+        return q.new_empty(q.shape[0], num_heads, q.shape[1] // num_heads)
+
+    op = pallas.jax_op(f"pallas::rope_heads_h{num_heads}_rope{rope_dim}", core)
+    op.register_fake(fake)
+    return op
+
+
+def _ropes_in_kernel(rotary_emb: Any, rope_dim: int) -> bool:
+    """Whether `rotary_emb` is a GPT-J rope over `rope_dim` lanes whose (cos,
+    sin) rows `_rope_rows` reads exactly."""
+    return (
+        tpu_rope.rotates_in_fp32_by_query_dtype_rows(rotary_emb)
+        and not rotary_emb.is_neox_style
+        and rotary_emb.rotary_dim == rope_dim
+    )
+
+
+def _rope_rows(
+    rotary_emb: Any,
+    positions: torch.Tensor,
+    key: torch.Tensor,
+    like: torch.Tensor,
+    rope_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`(cos_sin, key)`: the rope's own `(cos, sin)` rows `[T, rope_dim]` in
+    `like`'s dtype, and `key` rotated as the rope always does. Rotating the unit
+    pairs (1, 0) yields exactly the rows, x1 cos - x2 sin = cos and
+    x2 cos + x1 sin = sin."""
+    unit_pairs = like.new_zeros(like.shape[0], 1, rope_dim)
+    unit_pairs[..., 0::2] = 1
+    cos_sin, key = rotary_emb(positions, unit_pairs, key)
+    return cos_sin.squeeze(1), key
+
+
 def _topk_rows(
     buf: torch.Tensor, topk_tokens: int, num_tokens: int, topk_indices: torch.Tensor
 ) -> torch.Tensor:
@@ -1065,6 +1107,15 @@ class VllmTPUIndexer(Indexer):
         indexer.k_cache.head_dim = (
             indexer.head_dim + indexer.head_dim // indexer.quant_block_size
         )
+        # Built here, not in the compiled forward: Dynamo cannot trace
+        # `pallas.jax_op`'s construction.
+        indexer.rope_heads_op = (
+            _rope_heads_op(indexer.n_head, indexer.rope_dim)
+            if q_prep.supports_rope_heads(
+                indexer.n_head, indexer.head_dim, indexer.rope_dim
+            )
+            else None
+        )
         return cast("VllmTPUIndexer", indexer)
 
     def _project_k(
@@ -1086,21 +1137,30 @@ class VllmTPUIndexer(Indexer):
         self, hidden_states: torch.Tensor, qr: torch.Tensor, positions, rotary_emb
     ) -> torch.Tensor:
         q, _ = self.wq_b(qr)
-        q = q.view(-1, self.n_head, self.head_dim)
-        q_pe, q_nope = torch.split(
-            q, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1
-        )
         k_pe, k_nope, weights = self._project_k(hidden_states)
 
-        q_pe, k_pe = rotary_emb(positions, q_pe, k_pe.unsqueeze(1))
-        # Note: RoPE (NeoX) can introduce extra leading dimensions during
-        # compilation so we need to reshape back to token-flattened shapes
-        q_pe = q_pe.reshape(-1, self.n_head, self.rope_dim)
+        if (
+            self.rope_heads_op is not None
+            and q.dtype == torch.bfloat16
+            and _ropes_in_kernel(rotary_emb, self.rope_dim)
+        ):
+            cos_sin, k_pe = _rope_rows(
+                rotary_emb, positions, k_pe.unsqueeze(1), q, self.rope_dim
+            )
+            q = self.rope_heads_op(q, cos_sin)
+        else:
+            q = q.view(-1, self.n_head, self.head_dim)
+            q_pe, q_nope = torch.split(
+                q, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1
+            )
+            q_pe, k_pe = rotary_emb(positions, q_pe, k_pe.unsqueeze(1))
+            # Note: RoPE (NeoX) can introduce extra leading dimensions during
+            # compilation so we need to reshape back to token-flattened shapes
+            q_pe = q_pe.reshape(-1, self.n_head, self.rope_dim)
+            # `rotary_emb` is shape-preserving; `q_pe` is already
+            # [num_tokens, n_head, rope_dim].
+            q = torch.cat([q_pe, q_nope], dim=-1)
         k_pe = k_pe.reshape(-1, 1, self.rope_dim)
-
-        # `rotary_emb` is shape-preserving; `q_pe` is already
-        # [num_tokens, n_head, rope_dim].
-        q = torch.cat([q_pe, q_nope], dim=-1)
         # `k_pe` is [num_tokens, 1, rope_dim] (MQA).
         k = torch.cat([k_pe.squeeze(-2), k_nope], dim=-1)
 
@@ -1533,10 +1593,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         return (
             topk_indices is not None
             and llama_4_scaling is None
-            and self.rotary_emb is not None
-            and not self.rotary_emb.is_neox_style
-            and self.rotary_emb.rotary_dim == self.qk_rope_head_dim
-            and tpu_rope.rotates_in_fp32_by_query_dtype_rows(self.rotary_emb)
+            and _ropes_in_kernel(self.rotary_emb, self.qk_rope_head_dim)
             and self.mla_attn.fuses_q_prep
         )
 
@@ -1621,14 +1678,12 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
 
         q_absorbed = self._fuses_q_prep(topk_indices, llama_4_scaling)
         if q_absorbed:
-            assert self.rotary_emb is not None
-            # Rotating the unit pairs (1, 0) yields the rope's own (cos, sin).
-            unit_pairs = q.new_zeros(q.shape[0], 1, self.qk_rope_head_dim)
-            unit_pairs[..., 0::2] = 1
             k_pe_dtype = k_pe.dtype
-            cos_sin, k_pe = self.rotary_emb(positions, unit_pairs, k_pe)
+            cos_sin, k_pe = _rope_rows(
+                self.rotary_emb, positions, k_pe, q, self.qk_rope_head_dim
+            )
             k_pe = k_pe.to(dtype=k_pe_dtype)
-            q_nope, q_pe = self.mla_attn.prepare_q(q, cos_sin.squeeze(1))
+            q_nope, q_pe = self.mla_attn.prepare_q(q, cos_sin)
         else:
             # `dcp_group_size` is 1 unless query replication is on, in which
             # case the projection already returned the whole DCP group's heads.

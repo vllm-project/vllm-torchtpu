@@ -414,6 +414,51 @@ def test_rope_receives_pe_slices_and_tolerates_extra_leading_dims():
     assert weights.shape == (num_tokens, N_HEAD)
 
 
+def test_gptj_rope_runs_in_the_rope_heads_kernel(monkeypatch):
+    """A GPT-J rope that rotates in fp32 hands q and its (cos, sin) rows to the
+    `rope_heads` kernel; with the kernel's math, the triple is bit-identical to
+    the rope-then-cat path's."""
+    n_head = 16
+    rope = make_rope(
+        rope_dim=ROPE_DIM,
+        max_position_embeddings=MAX_MODEL_LEN,
+        dtype=torch.bfloat16,
+        is_neox_style=False,
+    )
+    seen = []
+
+    def rope_heads_op(num_heads, rope_dim):
+        def op(q, cos_sin):
+            seen.append(cos_sin)
+            x = q.view(q.shape[0], num_heads, -1)
+            pe = x[..., :rope_dim].float()
+            cos = cos_sin[:, None, 0::2].float()
+            sin = cos_sin[:, None, 1::2].float()
+            x1, x2 = pe[..., 0::2], pe[..., 1::2]
+            out = torch.stack((x1 * cos - x2 * sin, x2 * cos + x1 * sin), -1)
+            return torch.cat([out.flatten(-2).to(q.dtype), x[..., rope_dim:]], -1)
+
+        return op
+
+    triples = []
+    for in_kernel in (False, True):
+        monkeypatch.setattr(mla_attention_op, "_rope_heads_op", rope_heads_op)
+        layer = _randomize(_build_indexer(torch.bfloat16, n_head=n_head))
+        assert layer.rope_heads_op is not None
+        if not in_kernel:
+            layer.rope_heads_op = None
+        _run(layer, rope, num_tokens=16, dtype=torch.bfloat16)
+        triples.append(layer.indexer_op.last_call[1:])
+        monkeypatch.undo()
+
+    assert len(seen) == 1
+    cos, sin = rope.cos_sin_cache.to(torch.bfloat16)[torch.arange(16)].chunk(2, -1)
+    torch.testing.assert_close(seen[0][:, 0::2], cos, rtol=0, atol=0)
+    torch.testing.assert_close(seen[0][:, 1::2], sin, rtol=0, atol=0)
+    for base, kernel in zip(*triples):
+        torch.testing.assert_close(kernel.float(), base.float(), rtol=0, atol=0)
+
+
 def test_decode_single_token():
     """The decode shape (one token) keeps the per-head layout."""
     layer = _randomize(_build_indexer())

@@ -87,3 +87,44 @@ def test_rotation_pairs_are_not_swappable():
 )
 def test_supports_q_prep(num_heads, head_dim, rope_dim, supported):
     assert q_prep.supports_q_prep(num_heads, head_dim, rope_dim) is supported
+
+
+IDX_HEADS, IDX_HEAD_DIM = 32, 128
+
+
+def _indexer_reference(q, cos, sin):
+    """The torch ops' chain: split, GPT-J rope of the leading lanes, cat."""
+    q = q.reshape(q.shape[0], IDX_HEADS, IDX_HEAD_DIM)
+    x = q[..., :ROPE].astype(jnp.float32)
+    c = cos[:, None].astype(jnp.float32)
+    s = sin[:, None].astype(jnp.float32)
+    x1, x2 = x[..., ::2], x[..., 1::2]
+    q_pe = jnp.stack((x1 * c - x2 * s, x2 * c + x1 * s), -1).reshape(x.shape)
+    return jnp.concatenate([q_pe.astype(q.dtype), q[..., ROPE:]], -1)
+
+
+@pytest.mark.parametrize("num_tokens", [16, 64, 1024, 5])
+def test_rope_heads_matches_xla_chain_bitwise(num_tokens):
+    _, _, cos, sin = _inputs(num_tokens)
+    q = 2 * jax.random.normal(
+        jax.random.key(3), (num_tokens, IDX_HEADS * IDX_HEAD_DIM)
+    ).astype(jnp.bfloat16)
+    got = q_prep.rope_heads(
+        q, _cos_sin_pairs(cos, sin), num_heads=IDX_HEADS, rope_dim=ROPE
+    )
+    want = _indexer_reference(q, cos, sin)
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+@pytest.mark.parametrize(
+    "num_heads, head_dim, rope_dim, supported",
+    [
+        (32, 128, 64, True),
+        (16, 128, 128, True),
+        (8, 128, 64, False),
+        (32, 256, 64, False),
+        (32, 128, 63, False),
+    ],
+)
+def test_supports_rope_heads(num_heads, head_dim, rope_dim, supported):
+    assert q_prep.supports_rope_heads(num_heads, head_dim, rope_dim) is supported

@@ -415,7 +415,7 @@ TPU_MROPE_CLASSES: dict[str, type[MRotaryEmbedding]] = {
 TpuRotaryEmbedding = TPU_ROPE_CLASSES["RotaryEmbedding"]
 
 
-def rotates_in_fp32_by_query_dtype_rows(rope: torch.nn.Module) -> bool:
+def rotates_in_fp32_by_query_dtype_rows(rope: object) -> bool:
     """Whether `rope` rotates a query in FP32 by cos/sin rows rounded to the
     query's dtype, so that rotating unit pairs `(1, 0)` returns those rows."""
     if not isinstance(rope, tuple(TPU_ROPE_CLASSES.values())):
