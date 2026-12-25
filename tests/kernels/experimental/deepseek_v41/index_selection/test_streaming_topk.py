@@ -20,10 +20,11 @@ import pytest
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection import (
-    streaming_topk as _streaming_topk_mod,
+    publication,
+    tuned_block_sizes,
 )
 from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection import (
-    tuned_block_sizes,
+    streaming_topk as _streaming_topk_mod,
 )
 from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8.tuned import (
     PACKED_FP8_MQA_CONFIG,
@@ -75,6 +76,65 @@ def test_streaming_topk_config_matches_v7_capacities_and_warns_on_miss(monkeypat
     )
     assert len(warnings) == 1
     assert "width=25600" in warnings[0]
+
+
+def test_streaming_topk_reuses_publication_ordered_bits():
+    """streaming_topk imports its FP32 radix ordering definitions from publication."""
+    assert _streaming_topk_mod._ordered_bits is publication._ordered_bits
+    for name in (
+        "FP32_BITS",
+        "FP32_SIGN_BIT",
+        "UINT32_MAX",
+        "FP32_NEG_INF_BITS",
+        "ORDERED_NEG_INF",
+    ):
+        assert getattr(_streaming_topk_mod, name) == getattr(publication, name)
+
+
+def test_streaming_topk_tags_kernel_before_slice(monkeypatch):
+    """set_xla_metadata tags the unsliced kernel output when k % 128 != 0."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    monkeypatch.setattr(
+        _streaming_topk_mod.plsc, "get_sparse_core_info", lambda: info.sparse_core
+    )
+
+    tagged_shapes: list[tuple[tuple[int, ...], int]] = []
+
+    def fake_kernel(*args, **kwargs):
+        out_type = kwargs["out_type"]
+        return lambda fn: (lambda *call_args: jnp.zeros(out_type.shape, out_type.dtype))
+
+    def fake_set_xla_metadata(val, *, _scheduling_group_id):
+        tagged_shapes.append((val.shape, _scheduling_group_id))
+        return val
+
+    monkeypatch.setattr(_streaming_topk_mod.pl, "kernel", fake_kernel)
+    monkeypatch.setattr(
+        _streaming_topk_mod.plsc,
+        "VectorSubcoreMesh",
+        lambda **kw: kw,
+    )
+    monkeypatch.setattr(
+        _streaming_topk_mod.xla_metadata, "set_xla_metadata", fake_set_xla_metadata
+    )
+    monkeypatch.setattr(
+        _streaming_topk_mod,
+        "logger",
+        type("_FakeLogger", (), {"warning_once": staticmethod(lambda *a, **kw: None)}),
+    )
+
+    scores = jnp.zeros((4, 4096), jnp.float32)
+    lengths = jnp.full((4,), 4096, jnp.int32)
+    out = _streaming_topk_mod.streaming_topk.__wrapped__(
+        scores,
+        valid_lengths=lengths,
+        k=16,
+        scheduling_group_id=42,
+    )
+    assert out.shape == (4, 16)
+    assert tagged_shapes == [((4, 128), 42)]
 
 
 @pytest.mark.tpu_test
@@ -150,6 +210,46 @@ def test_streaming_topk_contract(
             np.testing.assert_array_equal(np.sort(got_keys), np.sort(keys[order]))
         else:
             np.testing.assert_array_equal(ids, np.sort(eligible[order]))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("unordered", [False, True])
+def test_streaming_topk_multi_row_per_subcore(unordered):
+    """96 rows (3 rows/subcore on v7x) at width 4096 exercise VMEM->HBM push wait."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore selection requires TPU")
+    rows, width, k = 96, 4096, 512
+    rng = np.random.default_rng(29 + int(unordered))
+    scores = rng.normal(size=(rows, width)).astype(np.float32)
+    lengths = np.resize(
+        np.array([0, 1, 17, 511, 512, 513, 1024, 2049, 4095, width], np.int32), rows
+    )
+    actual = np.asarray(
+        streaming_topk(
+            jnp.asarray(scores),
+            valid_lengths=jnp.asarray(lengths),
+            k=k,
+            exclude_neg_inf=True,
+            unordered=unordered,
+        )
+    )
+    for row, length in enumerate(lengths):
+        raw_ids = actual[row]
+        valid_ids = raw_ids[raw_ids >= 0]
+        eligible = np.flatnonzero((np.arange(width) < length) & (scores[row] > -np.inf))
+        bits = scores[row, eligible].view(np.uint32)
+        keys = bits ^ np.where(bits >> 31, np.uint32(0xFFFFFFFF), np.uint32(0x80000000))
+        order = np.lexsort((eligible, ~keys))[:k]
+        assert np.unique(valid_ids).size == valid_ids.size
+        if unordered:
+            assert np.all(valid_ids < min(length, width))
+            got_bits = scores[row, valid_ids].view(np.uint32)
+            got_keys = got_bits ^ np.where(
+                got_bits >> 31, np.uint32(0xFFFFFFFF), np.uint32(0x80000000)
+            )
+            np.testing.assert_array_equal(np.sort(got_keys), np.sort(keys[order]))
+        else:
+            np.testing.assert_array_equal(valid_ids, np.sort(eligible[order]))
 
 
 @pytest.mark.tpu_test

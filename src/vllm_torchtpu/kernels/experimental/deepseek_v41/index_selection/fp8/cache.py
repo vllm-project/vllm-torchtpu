@@ -25,6 +25,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.fp8_wire import FP8_E4M3_MAX, dequantize_to_bf16
+
 from .prepare import prepare_sorted_fp8, supports_sorted_fp8
 
 PAGE_RECORDS = 128
@@ -41,7 +43,7 @@ def quantize_index_rows(values: jax.Array) -> tuple[jax.Array, jax.Array, jax.Ar
         raise ValueError("V4.1 FP8 index vectors must have 128 channels")
     values = values.astype(jnp.float32)
     amax = jnp.maximum(jnp.abs(values).max(axis=-1), 1e-4)
-    exponent = jnp.ceil(jnp.log2(amax / 448.0)).astype(jnp.int32)
+    exponent = jnp.ceil(jnp.log2(amax / FP8_E4M3_MAX)).astype(jnp.int32)
     scale_bytes = (exponent + 127).astype(jnp.uint8)
     scales = jax.lax.bitcast_convert_type(
         scale_bytes.astype(jnp.uint32) << 23, jnp.float32
@@ -217,18 +219,16 @@ def _write_fp8_records_native(
             values,
             page_size=layout.page_size,
         )
+    field_offsets = jnp.arange(PAGE_ROWS)[None, :] * layout.page_size + columns[:, None]
+    rows = base[:, None] + field_offsets // PAGE_RECORDS
+    lanes = field_offsets % PAGE_RECORDS
     updated = []
     offset = 0
     for bank in banks:
-        words = (
-            base[:, None] * PAGE_RECORDS
-            + jnp.arange(PAGE_ROWS)[None, :] * layout.page_size
-            + columns[:, None]
-        )
-        local = words // PAGE_RECORDS - offset
+        local = rows - offset
         active = valid[:, None] & (local >= 0) & (local < bank.shape[0])
         local = jnp.where(active, local, bank.shape[0])
-        updated.append(bank.at[local, words % PAGE_RECORDS].set(values, mode="drop"))
+        updated.append(bank.at[local, lanes].set(values, mode="drop"))
         offset += bank.shape[0]
     return tuple(updated)
 
@@ -240,17 +240,15 @@ def read_fp8_records(
     layout.validate(tuple(bank.shape[0] for bank in banks))
     shape = records.shape
     base, columns, valid = _record_addresses(records.reshape(-1), layout)
-    addresses = (
-        base[:, None] * PAGE_RECORDS
-        + jnp.arange(PAGE_ROWS)[None, :] * layout.page_size
-        + columns[:, None]
-    )
-    words = jnp.zeros(addresses.shape, jnp.int32)
+    field_offsets = jnp.arange(PAGE_ROWS)[None, :] * layout.page_size + columns[:, None]
+    rows = base[:, None] + field_offsets // PAGE_RECORDS
+    lanes = field_offsets % PAGE_RECORDS
+    words = jnp.zeros(rows.shape, jnp.int32)
     offset = 0
     for bank in banks:
-        local = addresses // PAGE_RECORDS - offset
+        local = rows - offset
         active = valid[:, None] & (local >= 0) & (local < bank.shape[0])
-        gathered = bank[jnp.clip(local, 0, bank.shape[0] - 1), addresses % PAGE_RECORDS]
+        gathered = bank[jnp.clip(local, 0, bank.shape[0] - 1), lanes]
         words = jnp.where(active, gathered, words)
         offset += bank.shape[0]
     bits = (words[:, :32, None].astype(jnp.uint32) >> (jnp.arange(4) * 8)) & 255
@@ -258,7 +256,7 @@ def read_fp8_records(
         bits.astype(jnp.uint8).reshape(-1, PAGE_RECORDS), jnp.float8_e4m3fn
     )
     scales = jax.lax.bitcast_convert_type(words[:, 32], jnp.float32)
-    result = (values.astype(jnp.float32) * scales[:, None]).astype(jnp.bfloat16)
+    result = dequantize_to_bf16(values, scales[:, None])
     return jnp.where(valid[:, None], result, 0).reshape(*shape, PAGE_RECORDS)
 
 

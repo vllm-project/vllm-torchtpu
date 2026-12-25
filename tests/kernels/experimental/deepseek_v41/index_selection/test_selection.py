@@ -63,6 +63,34 @@ def test_permuted_pipeline(tiles, bounded, serial):
     np.testing.assert_array_equal(owners, np.arange(3 * tiles) // 3)
 
 
+def test_pipeline_scheduling_group_slot():
+    from vllm_torchtpu.kernels import scheduling_groups
+
+    score_groups = []
+    select_groups = []
+
+    def score(start, group):
+        score_groups.append(group)
+        return start + jnp.arange(3)
+
+    def select(tile, values, group):
+        select_groups.append(group)
+        return values
+
+    pipeline_score_topk(
+        4,
+        3,
+        score,
+        select,
+        jnp.full((12,), -1, jnp.int32),
+        bounded=True,
+        scheduling_group_slot=5,
+    )
+    base = scheduling_groups.slot_scheduling_group_ids(5, 3)
+    assert score_groups == [None, base, base + 1, base + 2]
+    assert select_groups == [base, base + 1, base + 2, None]
+
+
 @pytest.mark.parametrize("case", ["padded", "decode", "narrow", "wide", "short"])
 def test_select_topk_tiles(monkeypatch, case):
     # Shrink the score budget so small arrays reach the same tile decisions.
@@ -208,6 +236,7 @@ def test_select_topk_blocks_publishing(monkeypatch, mode):
         maxima_block,
         publish,
         skip_short_rows,
+        scheduling_group_slot=None,
     ):
         fused_calls.append(
             dict(
@@ -220,6 +249,7 @@ def test_select_topk_blocks_publishing(monkeypatch, mode):
                 maxima_block=maxima_block,
                 publish=publish,
                 skip_short_rows=skip_short_rows,
+                scheduling_group_slot=scheduling_group_slot,
             )
         )
         rows = q[:, 0, 0].astype(jnp.int32)

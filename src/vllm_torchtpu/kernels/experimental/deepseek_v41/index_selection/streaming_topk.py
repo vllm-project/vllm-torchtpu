@@ -35,6 +35,14 @@ from jax.experimental.pallas import tpu_sc as plsc
 
 from vllm_torchtpu.logger import init_logger
 
+from .publication import (
+    FP32_BITS,
+    FP32_NEG_INF_BITS,
+    FP32_SIGN_BIT,
+    ORDERED_NEG_INF,
+    UINT32_MAX,
+    _ordered_bits,
+)
 from .tuned_block_sizes import (
     STREAMING_TOPK_CONFIG,
     StreamingTopKConfig,
@@ -47,14 +55,9 @@ logger = init_logger(__name__)
 RADIX_BITS = jnp.iinfo(jnp.uint8).bits
 RADIX_BUCKETS = 1 << RADIX_BITS
 RADIX_MASK = RADIX_BUCKETS - 1
-FP32_BITS = jnp.finfo(jnp.float32).bits
-FP32_SIGN_BIT = 1 << (FP32_BITS - 1)
 FP32_EXPONENT_MASK = ((1 << jnp.finfo(jnp.float32).nexp) - 1) << jnp.finfo(
     jnp.float32
 ).nmant
-UINT32_MAX = jnp.iinfo(jnp.uint32).max
-FP32_NEG_INF_BITS = 0xFF800000
-ORDERED_NEG_INF = UINT32_MAX ^ FP32_NEG_INF_BITS
 BF16_BITS = jnp.finfo(jnp.bfloat16).bits
 BF16_HIGH_MASK = (UINT32_MAX << BF16_BITS) & UINT32_MAX
 
@@ -65,13 +68,6 @@ class _Selection(NamedTuple):
     threshold_id: jax.Array
     have_threshold: jax.Array
     boundary_ties: jax.Array
-
-
-def _ordered_bits(keys: jax.Array) -> jax.Array:
-    """Preserve FP32 radix ordering, including signed zero."""
-    bits = keys.view(jnp.uint32)
-    sign = (bits.view(jnp.int32) >> (FP32_BITS - 1)).view(jnp.uint32)
-    return bits ^ (sign | jnp.uint32(FP32_SIGN_BIT))
 
 
 class _BufferSizes(NamedTuple):
@@ -987,9 +983,14 @@ def streaming_topk(
                     candidate_ids[pl.ds(i, lanes)] = jnp.where(slots >= 0, logical, -1)
             elif not unordered:
                 sort_selected()
-            pltpu.async_copy(
-                candidate_ids.at[:output_width], out_indices_ref.at[row], sem
-            ).wait()
+            push = pltpu.make_async_copy(
+                candidate_ids.at[:output_width],
+                out_indices_ref.at[row],
+                None,
+                src_sem=sem,
+            )
+            push.start()
+            push.wait()
 
     start = (
         (jnp.broadcast_to(jnp.asarray(start_request, jnp.int32), (lanes,)),)
@@ -999,12 +1000,12 @@ def streaming_topk(
     result = kernel(
         scores, lengths, block_order, (logical_blocks,) if mapped else (), start
     )
-    if output_width != k:
-        result = result[:, :k]
     if scheduling_group_id is not None:
         result = xla_metadata.set_xla_metadata(
             result, _scheduling_group_id=scheduling_group_id
         )
+    if output_width != k:
+        result = result[:, :k]
     return result
 
 

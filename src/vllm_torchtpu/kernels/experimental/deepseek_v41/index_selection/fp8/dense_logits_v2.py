@@ -35,7 +35,6 @@ _DENSE_V2_STATIC_ARGS = (
     "query_size",
     "query_count",
     "visible_only",
-    "issue_depth",
 )
 
 
@@ -727,6 +726,34 @@ class _QueryBlock(common.DenseQueryBlock):
         return *self.groups[1:], self.limits[1:], self.step + 1, base, ready
 
 
+def _dense_tile_plan(
+    info: pltpu.TpuInfo,
+    query_size: int,
+    max_model_len: int,
+    page_size: int,
+    heads: int,
+    dim: int,
+) -> tuple[int, int, list[tuple[tuple[int, int], int, slice]] | None]:
+    """Derive ``(query_tile, key_tile, plan)``; ``plan`` is None if unsupported."""
+    tile = tuned.paged_mqa_query_tile(query_size, heads)
+    key_tile = tuned.paged_mqa_key_tile(
+        max_model_len, page_size, PACKED_FP8_MQA_CONFIG.key_tile
+    )
+    mxu, slots = info.mxu_column_size, info.num_sublanes
+    if tile > 1 and tile % 2 == 1 and tile < slots:
+        tile += 1
+    packed_shape = info.generation == 7 and heads * slots == mxu == 2 * dim
+    aligned = key_tile % (_GROUP * mxu) == 0
+    inner = max(0, 2 * tile - slots)
+    plan: list[tuple[tuple[int, int], int, slice]] = []
+    if packed_shape and aligned and (tile == 1 or tile % 2 == 0) and 2 * inner <= slots:
+        plan = [(p, tile, slice(inner, tile)) for p in zip(_OUTER, _INNER)]
+        if inner:
+            plan.append((_INNER, inner, slice(0, inner)))
+    direct = packed_shape and aligned and not plan and tile == slots
+    return tile, key_tile, plan if (plan or direct) else None
+
+
 @jax.jit(static_argnames=_DENSE_V2_STATIC_ARGS)
 def fp8_paged_mqa_logits(
     q: jax.Array,
@@ -743,7 +770,6 @@ def fp8_paged_mqa_logits(
     query_start: jax.Array | int = 0,
     query_count: int | None = None,
     visible_only: bool = False,
-    issue_depth: int | None = None,
 ) -> jax.Array:
     """Score request-ordered FP8 E4M3 queries [T,32,128] against paged FP8 keys.
 
@@ -762,24 +788,11 @@ def fp8_paged_mqa_logits(
     if (empty := output.empty_result()) is not None:
         return empty
     info = cast(pltpu.TpuInfo, pltpu.get_tpu_info())
-    tile = tuned.paged_mqa_query_tile(query_size, heads)
     config = PACKED_FP8_MQA_CONFIG
-    key_tile = tuned.paged_mqa_key_tile(
-        max_model_len, layout.page_size, config.key_tile
+    tile, key_tile, plan = _dense_tile_plan(
+        info, query_size, max_model_len, layout.page_size, heads, dim
     )
-    mxu, slots = info.mxu_column_size, info.num_sublanes
-    if tile > 1 and tile % 2 == 1 and tile < slots:
-        tile += 1
-    packed_shape = info.generation == 7 and heads * slots == mxu == 2 * dim
-    aligned = key_tile % (_GROUP * mxu) == 0
-    inner = max(0, 2 * tile - slots)
-    plan = []
-    if packed_shape and aligned and (tile == 1 or tile % 2 == 0) and 2 * inner <= slots:
-        plan = [(p, tile, slice(inner, tile)) for p in zip(_OUTER, _INNER)]
-        if inner:
-            plan.append((_INNER, inner, slice(0, inner)))
-    direct = packed_shape and aligned and not plan and tile == slots
-    if not (plan or direct):
+    if plan is None:
         raise NotImplementedError(
             "fp8_paged_mqa_logits requires TPU v7 with 4-fragment aligned key tiles "
             f"(got generation={info.generation}, tile={tile}, key_tile={key_tile}, "
@@ -798,8 +811,7 @@ def fp8_paged_mqa_logits(
     )
     start = jnp.int32(query_start)
     smem = (query_start_loc, context_lens, start, valid_pages)
-    depth = issue_depth or config.issue_depth
-    tiling = replace(config, key_tile=key_tile, query_tile=tile, issue_depth=depth)
+    tiling = replace(config, key_tile=key_tile, query_tile=tile)
     static = (
         tiling,
         info,

@@ -79,6 +79,120 @@ def test_ring_geometry_bounds_hbm_footprint():
     assert fused_score_topk._ring_geometry(2048, 131072, 2, 16) == (32, 256, True)
     # Excessively wide rows that cannot fit 2 waves return unsupported (0, 0, False).
     assert fused_score_topk._ring_geometry(288, 1 << 22, 2, 16) == (0, 0, False)
+    # Including maxima_ring columns keeps combined ring scratch <= 512 MiB:
+    # 256 * (524288 + 65536) > 128M -> wraps to 224 rows (<= 512 MiB combined).
+    assert fused_score_topk._ring_geometry(256, 524288, 2, 16, 65536) == (
+        32,
+        224,
+        True,
+    )
+    # 144 * (1048576 + 131072) > 128M -> wraps to 96 rows (432 MiB combined).
+    assert fused_score_topk._ring_geometry(144, 1048576, 2, 16, 131072) == (
+        32,
+        96,
+        True,
+    )
+
+
+def test_selection_and_ring_plan_bounds_combined_ring_hbm_and_matches_dense_plan(
+    monkeypatch,
+):
+    """Combined scores_ring + maxima_ring stays <= 512 MiB and shares dense plan."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    layout = PackedFP8Layout(32, page_size=256)
+
+    for tokens, width, maxima_block, publish, qsize in (
+        (256, 524288, 8, 2048, 6),
+        (144, 1048576, 8, 2048, 6),
+        (288, 526336, 8, 2048, 6),
+        (288, 1053696, 8, 2048, 6),
+        (256, 524288, 4, 2048, 8),
+    ):
+        plan = fused_score_topk._selection_and_ring_plan(
+            tokens, width, 512, maxima_block, publish, qsize, layout
+        )
+        assert plan is not None and plan.given
+        mcols = fused_score_topk._maxima_ring_cols(
+            plan.capacity, maxima_block, plan.sel_block, plan.sp.bw
+        )
+        assert (
+            plan.ring_rows * (plan.capacity + mcols)
+            <= fused_score_topk.FUSED_SCORE_ELEMENTS
+        )
+        tile, kt, dense_plan = dense_logits_v2._dense_tile_plan(
+            info, qsize, width, layout.page_size, 32, 128
+        )
+        assert (plan.tile, plan.key_tile, plan.plan) == (tile, kt, dense_plan)
+
+    # 256 rows @ 512K fits scores alone unwrapped, but adding maxima_ring forces wrap.
+    plan_512k = fused_score_topk._selection_and_ring_plan(
+        256, 524288, 512, 8, 2048, 6, layout
+    )
+    assert plan_512k is not None and plan_512k.wrap and plan_512k.ring_rows == 224
+    # 144 rows @ 1M wraps to 96 rows (432 MiB combined instead of 576 MiB).
+    plan_1m = fused_score_topk._selection_and_ring_plan(
+        144, 1048576, 512, 8, 2048, 6, layout
+    )
+    assert plan_1m is not None and plan_1m.wrap and plan_1m.ring_rows == 96
+
+
+def test_fused_scheduling_group_slot(monkeypatch):
+    """Passing scheduling_group_slot takes the id from slot_scheduling_group_ids."""
+    from vllm_torchtpu.kernels import scheduling_groups
+
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    monkeypatch.setattr(pltpu, "with_memory_space_constraint", lambda x, _: x)
+
+    captured: list[str] = []
+
+    class _CaptureMeta:
+        def __init__(self, _scheduling_group_id):
+            captured.append(_scheduling_group_id)
+
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(fused_score_topk, "set_xla_metadata", _CaptureMeta)
+    monkeypatch.setattr(
+        fused_score_topk,
+        "_build_tc_kernel",
+        lambda *a, **kw: (lambda *args: (jnp.zeros((1,), jnp.int32),)),
+    )
+    monkeypatch.setattr(
+        fused_score_topk,
+        "_build_sc_kernel",
+        lambda *a, **kw: (lambda *args: (jnp.zeros((48, 512), jnp.int32),)),
+    )
+
+    layout = PackedFP8Layout(64, page_size=256)
+    pool = jnp.zeros((layout.pages * layout.page_stride, 128), jnp.int32)
+    table = jnp.zeros((8, 64), jnp.int32)
+    q = jnp.zeros((48, 32, 128), jnp.float8_e4m3fn)
+    weights = jnp.ones((48, 32), jnp.float32)
+    lengths = jnp.full((48,), 1024, jnp.int32)
+    offsets = jnp.arange(9, dtype=jnp.int32) * 6
+
+    fused_score_topk.fused_score_and_block_topk(
+        q,
+        pool,
+        table,
+        weights,
+        lengths,
+        offsets,
+        layout=layout,
+        topk=512,
+        width=16384,
+        query_size=6,
+        scheduling_group_slot=3,
+    )
+    assert captured == [str(scheduling_groups.slot_scheduling_group_ids(3, 1))]
 
 
 def test_default_blocks_reserves_extra_block():

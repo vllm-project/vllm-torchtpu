@@ -28,6 +28,7 @@ from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8 import 
     sparse_logits,
 )
 from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8.cache import (
+    PAGE_RECORDS,
     PAGE_ROWS,
     PackedFP8Layout,
 )
@@ -68,6 +69,56 @@ def test_non_v7_raises_not_implemented(monkeypatch, query_size):
             query_size=query_size,
             cache_layout=layout,
         )
+
+
+def test_supports_sorted_fp8_rejects_non_v7_tpu(monkeypatch):
+    """Sorted FP8 preparation is admitted only on measured TPU v7 buckets."""
+    from vllm_torchtpu.kernels.experimental.deepseek_v41 import decode_preparation
+
+    warnings: list[str] = []
+
+    class _FakeLogger:
+        def warning_once(self, msg, *args):
+            warnings.append(msg % args)
+
+    banks = (
+        jnp.zeros((66, 128), jnp.int32),
+        jnp.zeros((66, 128), jnp.int32),
+    )
+    records = jnp.arange(128, dtype=jnp.int32)
+    keys = jnp.zeros((128, 128), jnp.bfloat16)
+    monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
+    monkeypatch.setattr(decode_preparation, "logger", _FakeLogger())
+    monkeypatch.setattr(decode_preparation, "get_tpu_version", lambda: 6)
+    assert not cache.supports_sorted_fp8(banks, records, keys, 256)
+    assert len(warnings) == 1
+    assert "v7" in warnings[0]
+    monkeypatch.setattr(decode_preparation, "get_tpu_version", lambda: 7)
+    assert cache.supports_sorted_fp8(banks, records, keys, 256)
+
+
+@pytest.mark.parametrize("page_size", [128, 256])
+def test_native_write_and_read_fp8_records_round_trip(page_size):
+    """CPU write/read handles two banks, invalid slots, and 128/256 pages."""
+    rng = np.random.default_rng(19 + page_size)
+    pages = 6
+    layout = PackedFP8Layout(pages, page_size=page_size)
+    size = pages * page_size
+    original = jnp.asarray(rng.standard_normal((size, 128)), jnp.bfloat16)
+    pool, _ = _pack(original, layout)
+    banks = tuple(jnp.split(jnp.asarray(pool), 2))
+    valid_slots = rng.choice(size, size=10, replace=False).astype(np.int32)
+    records = jnp.asarray(np.concatenate(([-1, size], valid_slots)), jnp.int32)
+    keys = jnp.asarray(rng.standard_normal((records.size, 128)), jnp.bfloat16)
+    actual = cache._write_fp8_records_native(banks, records, keys, layout)
+    updated = original.at[records[2:]].set(keys[2:])
+    expected, dequantized = _pack(updated, layout)
+    np.testing.assert_array_equal(jnp.concatenate(actual), expected)
+    read = cache.read_fp8_records(actual, records, layout)
+    np.testing.assert_array_equal(read[:2], 0)
+    np.testing.assert_array_equal(
+        read[2:], dequantized[records[2:]].astype(jnp.bfloat16)
+    )
 
 
 @pytest.mark.parametrize(
@@ -529,14 +580,16 @@ def test_fp8_writer_matches_native_and_packed_reference(page_size):
     )
 
 
+@pytest.mark.parametrize("page_size", [128, 256])
+@pytest.mark.parametrize("block", [8, 16])
 @pytest.mark.tpu_test
-def test_gathered_pair_logits_across_banks():
+def test_gathered_pair_logits_across_banks(page_size, block):
     _require_tpu_v7()
-    # A-only, shared, B-only. The second window starts 8 tokens off a page
+    # A-only, shared, B-only. The second window starts 1 block off a page
     # boundary. Its wide output reaches past the end of the packed union.
-    block, per_query = 8, 2048
+    per_query = 16384 // block
     width = 2 * per_query * block
-    layout = PackedFP8Layout(width // 128, page_size=128)
+    layout = PackedFP8Layout(width // page_size, page_size=page_size)
     rng = np.random.default_rng(88)
     table = rng.permutation(layout.pages).astype(np.int32)
     values = jnp.asarray(rng.uniform(0.25, 2, (width, 128)), jnp.bfloat16)
@@ -549,7 +602,7 @@ def test_gathered_pair_logits_across_banks():
         jnp.asarray(table[None]),
         jnp.stack((ids, ids + start)),
         jnp.zeros(2, jnp.int32),
-        (layout.pages, layout.page_stride, 0, 128),
+        (layout.pages, layout.page_stride, 0, page_size),
         block,
         width,
     )
@@ -558,10 +611,17 @@ def test_gathered_pair_logits_across_banks():
     np.testing.assert_array_equal(spans, [[0, start], [start, 15]])
     np.testing.assert_array_equal(logical, jnp.stack((ids, ids + start)))
     end = (start + per_query) * block
-    physical = table[np.arange(end) // 128] * 128 + np.arange(end) % 128
-    packed = keys[: width // 128 * PAGE_ROWS].reshape(-1, PAGE_ROWS, 128)
+    tokens = np.arange(end)
+    physical = table[tokens // page_size] * page_size + tokens % page_size
+    packed = keys[: width // PAGE_RECORDS * PAGE_ROWS].reshape(
+        -1, PAGE_ROWS, PAGE_RECORDS
+    )
     fields = packed.transpose(0, 2, 1).reshape(width, PAGE_ROWS)
-    src = pool.reshape(-1, PAGE_ROWS, 128).transpose(0, 2, 1).reshape(width, PAGE_ROWS)
+    src = (
+        pool.reshape(-1, PAGE_ROWS, page_size)
+        .transpose(0, 2, 1)
+        .reshape(width, PAGE_ROWS)
+    )
     np.testing.assert_array_equal(fields[:end], src[physical])
     lengths = jnp.array([per_query * block - 3, end - 5], jnp.int32)
     windows = sparse_logits.candidate_windows(logical, spans, lengths, block)

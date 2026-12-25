@@ -29,6 +29,7 @@ def supports_sorted_fp8(
         INDEXER_TOKENS,
         admit,
         first_problem,
+        tpu_version_problem,
     )
 
     if keys.ndim != 2:
@@ -53,6 +54,7 @@ def supports_sorted_fp8(
             ),
             "index cache is not two int32[*,128] banks",
         ),
+        ((version := tpu_version_problem()) is None, version or ""),
     )
     return admit("indexer_fp8", problem, tokens=keys.shape[0], buckets=INDEXER_TOKENS)
 

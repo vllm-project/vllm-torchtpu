@@ -33,9 +33,12 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 from jax.experimental.xla_metadata import set_xla_metadata
 
-from vllm_torchtpu.kernels.scheduling_groups import reserve_scheduling_group_ids
+from vllm_torchtpu.kernels.scheduling_groups import (
+    reserve_scheduling_group_ids,
+    slot_scheduling_group_ids,
+)
 
-from .fp8 import common, dense_logits_v2, tuned
+from .fp8 import common, dense_logits_v2
 from .fp8.cache import PAGE_RECORDS, PAGE_ROWS, PackedFP8Layout
 from .fp8.common import _dma_rows
 from .fp8.tuned import PACKED_FP8_MQA_CONFIG
@@ -201,14 +204,23 @@ def _sc_plan(
     return None
 
 
+def _maxima_ring_cols(capacity: int, maxima_block: int, sel_block: int, bw: int) -> int:
+    return max(capacity // maxima_block, (sel_block // maxima_block) * bw)
+
+
 def _ring_geometry(
-    tokens: int, capacity: int, sc_num_cores: int, sc_num_subcores: int
+    tokens: int,
+    capacity: int,
+    sc_num_cores: int,
+    sc_num_subcores: int,
+    maxima_cols: int = 0,
 ) -> tuple[int, int, bool]:
     """Return ``(stride, ring_rows, use_ring_wrap)`` bounded by 512 MiB."""
     stride = sc_num_cores * sc_num_subcores
-    if tokens * capacity <= FUSED_SCORE_ELEMENTS:
+    row_elements = capacity + maxima_cols
+    if tokens * row_elements <= FUSED_SCORE_ELEMENTS:
         return stride, tokens, False
-    max_rows = (FUSED_SCORE_ELEMENTS // capacity) // stride * stride
+    max_rows = (FUSED_SCORE_ELEMENTS // row_elements) // stride * stride
     if max_rows < 2 * stride:
         return 0, 0, False
     return stride, min(max_rows, _MAX_RING_WAVES * stride), True
@@ -235,21 +247,10 @@ def _selection_and_ring_plan(
     if PAGE_RECORDS % maxima_block:
         return None
 
-    tile = tuned.paged_mqa_query_tile(query_size, 32)
-    tile += int(tile > 1 and tile % 2)
-    kt = tuned.paged_mqa_key_tile(
-        width, layout.page_size, PACKED_FP8_MQA_CONFIG.key_tile
+    tile, kt, plan = dense_logits_v2._dense_tile_plan(
+        info, query_size, width, layout.page_size, 32, 128
     )
-    mxu, sub = info.mxu_column_size, info.num_sublanes
-    slots, ok, inner = mxu // 32, (mxu, sub) == (256, 8), max(0, 2 * tile - mxu // 32)
-    aligned = kt % (dense_logits_v2._GROUP * mxu) == 0
-    plan: list[Any] = []
-    if ok and aligned and (tile == 1 or tile % 2 == 0) and 2 * inner <= slots:
-        pairs = zip(dense_logits_v2._OUTER, dense_logits_v2._INNER)
-        plan = [(p, tile, slice(inner, tile)) for p in pairs]
-        if inner:
-            plan.append((dense_logits_v2._INNER, inner, slice(0, inner)))
-    if not (plan or (ok and aligned and tile == slots)):
+    if plan is None:
         return None
 
     cap = _align(width, kt)
@@ -257,20 +258,34 @@ def _selection_and_ring_plan(
     if ring == 0:
         return None
 
-    def try_plan(bsz, mblk, pf):
-        return _sc_plan(info, tokens, cap, topk, bsz, mblk, pf, publish, wrap)
+    def try_plan(bsz, mblk, pf, use_wrap):
+        return _sc_plan(info, tokens, cap, topk, bsz, mblk, pf, publish, use_wrap)
 
-    res = try_plan(maxima_block, None, 0)
+    res = try_plan(maxima_block, None, 0, wrap)
     if res is not None and res.resident:
         sp, sblk, given = res, maxima_block, False
     else:
+        if kt % (maxima_block * info.num_lanes) != 0:
+            return None
         sp, sblk, given = None, 0, True
         for sz in (maxima_block, 2 * maxima_block):
-            cand = try_plan(sz, maxima_block, publish)
-            if cand is not None:
-                sp, sblk = cand, sz
-                break
-        if sp is None or kt % (maxima_block * info.num_lanes) != 0:
+            cand = try_plan(sz, maxima_block, publish, wrap)
+            if cand is None:
+                continue
+            mcols = _maxima_ring_cols(cap, maxima_block, sz, cand.bw)
+            cand_stride, cand_ring, cand_wrap = _ring_geometry(
+                tokens, cap, sc.num_cores, sc.num_subcores, mcols
+            )
+            if cand_ring == 0:
+                continue
+            if cand_wrap != wrap:
+                cand = try_plan(sz, maxima_block, publish, cand_wrap)
+                if cand is None:
+                    continue
+            stride, ring, wrap = cand_stride, cand_ring, cand_wrap
+            sp, sblk = cand, sz
+            break
+        if sp is None:
             return None
     return _Plan(
         info=info,
@@ -1291,6 +1306,7 @@ def fused_score_and_block_topk(
     maxima_block: int = 8,
     publish: int = 0,
     skip_short_rows: bool = False,
+    scheduling_group_slot: int | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Run persistent TensorCore scoring and SparseCore block top-k concurrently."""
     if q.ndim != 3 or q.shape[1:] != (32, 128):
@@ -1343,14 +1359,17 @@ def fused_score_and_block_topk(
     sc_call = _build_sc_kernel(p, tokens, topk, publish, eff_skip)
 
     scores_ring = lax.empty((p.ring_rows, cap), _f32)
-    mcols = 0
-    if p.given:
-        mcols = max(cap // maxima_block, (p.sel_block // maxima_block) * p.sp.bw)
+    mcols = _maxima_ring_cols(cap, maxima_block, p.sel_block, p.sp.bw) if p.given else 0
     maxima_ring = lax.empty((p.ring_rows, mcols), _f32) if p.given else None
     sds = jax.ShapeDtypeStruct
     out_t = (
         sds((tokens, topk), _i32),
         *((sds((tokens, publish), _i32),) if publish else ()),
+    )
+    gid = str(
+        slot_scheduling_group_ids(scheduling_group_slot, 1)
+        if scheduling_group_slot is not None
+        else reserve_scheduling_group_ids(1)
     )
 
     def launch(_):
@@ -1363,7 +1382,6 @@ def fused_score_and_block_topk(
         ack_opt = (pin(jnp.broadcast_to(_i32(0), (p.stride, lanes))),) if wrap else ()
         shared = (scores_h, *max_opt, ready_h, *ack_opt)
         tc_head = tuple(map(pin, (q, w_f32, *banks, table, offsets)))
-        gid = str(reserve_scheduling_group_ids(1))
         # Share one program-unique scheduling group so XLA co-schedules the
         # persistent TC producer and SC consumer concurrently on the same ring.
         with set_xla_metadata(_scheduling_group_id=gid):

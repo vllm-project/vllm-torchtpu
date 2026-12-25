@@ -110,6 +110,7 @@ def select_topk_indices(
     from_scores: Callable,
     blocks: TileBlocks | None = None,
     narrow_prefill: bool = True,
+    scheduling_group_slot: int | None = None,
 ):
     """Select token IDs and optional block IDs. Requests ascend; padding trails."""
     tokens = q.shape[0]
@@ -189,6 +190,7 @@ def select_topk_indices(
                 maxima_block=maxima_block,
                 publish=publish,
                 skip_short_rows=fused_skip_short,
+                scheduling_group_slot=scheduling_group_slot,
             )
             if fused_skip_short:
                 # SparseCore already writes exact ascending 0..len-1 for short
@@ -329,6 +331,7 @@ def select_topk_indices(
             and (rows < tokens or blocks is not None or is_prefill),
             serial=not use_pipeline,
             tile_order=tile_order,
+            scheduling_group_slot=scheduling_group_slot,
         )
         if not use_pipeline:
             return jax.tree.map(lambda x: x[:tokens], selected)

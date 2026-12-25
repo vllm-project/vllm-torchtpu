@@ -385,17 +385,20 @@ def canonical_candidate_blocks(
                 pltpu.make_async_copy(
                     window_a.at[pl.ds(slot * a_slot, per_query)],
                     out_ids.at[start],
-                    sems.at[slot, 2],
+                    None,
+                    src_sem=sems.at[slot, 2],
                 ),
                 pltpu.make_async_copy(
                     union.at[pl.ds(slot * union_slot, 2 * per_query)],
                     out_union.at[pair],
-                    sems.at[slot, 3],
+                    None,
+                    src_sem=sems.at[slot, 3],
                 ),
                 pltpu.make_async_copy(
                     counts.at[pl.ds(slot * alignment, alignment)],
                     out_counts.at[pair],
-                    sems.at[slot, 4],
+                    None,
+                    src_sem=sems.at[slot, 4],
                 ),
             )
             for copy in first:
@@ -403,7 +406,8 @@ def canonical_candidate_blocks(
             second = pltpu.make_async_copy(
                 window_b.at[pl.ds(slot * b_slot, per_query)],
                 out_ids.at[jnp.minimum(start + 1, tokens - 1)],
-                sems.at[slot, 5],
+                None,
+                src_sem=sems.at[slot, 5],
             )
             pl.when(queries > 1)(second.wait if wait else second.start)
 
@@ -827,7 +831,9 @@ def gather_candidate_keys(
                 target = out.reshape(-1, block).at[
                     pl.ds(destination(step) * span, span)
                 ]
-                copy = pltpu.make_async_copy(words.at[slot], target, write_sem.at[slot])
+                copy = pltpu.make_async_copy(
+                    words.at[slot], target, None, src_sem=write_sem.at[slot]
+                )
                 (copy.wait if wait else copy.start)()
 
         for step in range(min(buffers - 1, steps)):

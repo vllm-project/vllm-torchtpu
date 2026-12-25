@@ -20,7 +20,10 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from vllm_torchtpu.kernels.scheduling_groups import reserve_scheduling_group_ids
+from vllm_torchtpu.kernels.scheduling_groups import (
+    reserve_scheduling_group_ids,
+    slot_scheduling_group_ids,
+)
 
 
 def pipeline_score_topk(
@@ -33,6 +36,7 @@ def pipeline_score_topk(
     bounded: bool,
     serial: bool = False,
     tile_order: jax.Array | None = None,
+    scheduling_group_slot: int | None = None,
 ) -> Any:
     """Score and select each fixed tile, optionally limiting score lifetimes.
 
@@ -72,7 +76,12 @@ def pipeline_score_topk(
     if num_tiles > 16:
         return _pipeline_loop(num_tiles, prepare, score, select_tile, write, output)
 
-    group_base = reserve_scheduling_group_ids(num_tiles - 1) if num_tiles > 1 else 0
+    if num_tiles > 1 and scheduling_group_slot is not None:
+        group_base = slot_scheduling_group_ids(scheduling_group_slot, num_tiles - 1)
+    elif num_tiles > 1:
+        group_base = reserve_scheduling_group_ids(num_tiles - 1)
+    else:
+        group_base = 0
     # Gate current scores and next preparation on the previous selection
     # so unrolling does not extend every score buffer's lifetime.
     # Each pair shares a program-unique scheduling group for TPU overlap.
