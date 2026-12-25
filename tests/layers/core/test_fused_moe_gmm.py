@@ -14,6 +14,7 @@
 """Tests for the local-routing fused MoE GMM wrapper."""
 
 import types
+from typing import NamedTuple
 from unittest.mock import patch
 
 import jax
@@ -21,13 +22,21 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
 import vllm_torchtpu.envs as envs
-from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn, interleave_lane
+from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn, gmm_v2, interleave_lane
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    _MLP_KERNEL_MAX_ROWS,
+    _ONEHOT_DECODE_CAP,
+    ExpertMlpOptions,
+    ExpertMlpWeights,
+    expert_mlp,
     fused_moe_func,
+    is_fp4_weight,
     moe_gmm,
+    normalize_scale_4d,
     prepare_routed_gmm_inputs,
 )
 
@@ -1884,3 +1893,610 @@ def test_prepare_routed_row_info_rejects_mismatched_length():
             skip_padded_tokens=True,
             row_info=jnp.zeros((8,), dtype=jnp.bool_),
         )
+
+
+@pytest.mark.parametrize(
+    ("explicit", "sc_block_rows", "step_routed_rows", "expected"),
+    [
+        (None, 512, 0, 511),
+        (None, 512, 240, 511),
+        (None, 512, 512, 512),
+        (None, 512, 960, 960),
+        (None, 512, _ONEHOT_DECODE_CAP, _ONEHOT_DECODE_CAP),
+        (None, 512, 8192, _ONEHOT_DECODE_CAP),
+        (None, 256, 960, 960),
+        (None, 1024, 240, 512),
+        (None, None, 960, 0),
+        (None, 0, 960, 0),
+        (None, 0, -10, 0),
+        (-1, 0, -10, 0),
+        (-2, 0, -10, 0),
+        (None, -4, 960, 0),
+        (None, 1, -10, 0),
+        (None, 512, -10, 511),
+        (0, 512, 960, 0),
+        (128, 512, 960, 128),
+    ],
+)
+def test_compute_onehot_permute_threshold_decode_cap(
+    explicit: int | None,
+    sc_block_rows: int | None,
+    step_routed_rows: int,
+    expected: int,
+) -> None:
+    """Verify pure one-hot threshold calculation covers decode steps up to cap.
+
+    Args:
+        explicit: Explicit env override or None for auto mode.
+        sc_block_rows: SparseCore block row count or None when absent.
+        step_routed_rows: Routed rows in one decode step.
+        expected: Expected threshold.
+    """
+    actual = fused_moe_gmm.compute_onehot_permute_threshold(
+        explicit=explicit,
+        sc_block_rows=sc_block_rows,
+        step_routed_rows=step_routed_rows,
+    )
+    assert actual == expected
+
+
+@pytest.mark.parametrize(
+    ("explicit", "device_kind", "step_routed_rows", "expected"),
+    [
+        (0, "TPU7x", 960, 0),
+        (128, "TPU7x", 960, 128),
+        (None, "TPU7x", 0, 511),
+        (None, "TPU7x", 960, 960),
+        (-1, "TPU7x", 8192, _ONEHOT_DECODE_CAP),
+        (None, "TPU v6 lite", 0, 255),
+        (-1, "TPU v6 lite", 960, 960),
+        (None, "TPU v5 lite", 960, 0),
+    ],
+)
+def test_resolve_onehot_permute_threshold_with_step_routed_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    explicit: int | None,
+    device_kind: str,
+    step_routed_rows: int,
+    expected: int,
+) -> None:
+    """Verify resolve_onehot_permute_threshold integrates step_routed_rows per chip.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture for env override.
+        explicit: Configured ``ONEHOT_MOE_PERMUTE_THRESHOLD`` value.
+        device_kind: Abstract TPU device kind string.
+        step_routed_rows: Decode-step routed row count.
+        expected: Expected resolved threshold.
+    """
+    monkeypatch.setattr(envs, "ONEHOT_MOE_PERMUTE_THRESHOLD", explicit, raising=False)
+    mesh = AbstractMesh(
+        (), (), (), abstract_device=AbstractDevice(device_kind, 1, "tpu")
+    )
+    with use_abstract_mesh(mesh):
+        actual = fused_moe_gmm.resolve_onehot_permute_threshold(
+            step_routed_rows=step_routed_rows
+        )
+    assert actual == expected
+
+
+class _ExpertMlpDispatchCase(NamedTuple):
+    """Parameter bundle for CPU HLO dispatch tests of ``expert_mlp``."""
+
+    device_kind: str
+    num_rows: int
+    w1_dtype: jnp.dtype
+    w2_dtype: jnp.dtype
+    expect_fused: bool
+    w1_bias: bool = False
+    w2_bias: bool = False
+    padded_inter: bool = False
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _ExpertMlpDispatchCase(
+            "TPU7x", 64, jnp.float4_e2m1fn, jnp.float4_e2m1fn, expect_fused=True
+        ),
+        _ExpertMlpDispatchCase(
+            "TPU7x",
+            _MLP_KERNEL_MAX_ROWS,
+            jnp.float4_e2m1fn,
+            jnp.float4_e2m1fn,
+            expect_fused=True,
+        ),
+        _ExpertMlpDispatchCase(
+            "TPU7x",
+            _MLP_KERNEL_MAX_ROWS + 1,
+            jnp.float4_e2m1fn,
+            jnp.float4_e2m1fn,
+            expect_fused=False,
+        ),
+        _ExpertMlpDispatchCase("TPU7x", 64, jnp.int8, jnp.int8, expect_fused=False),
+        _ExpertMlpDispatchCase(
+            "TPU7x",
+            64,
+            jnp.float8_e4m3fn,
+            jnp.float8_e4m3fn,
+            expect_fused=False,
+        ),
+        _ExpertMlpDispatchCase(
+            "TPU7x", 64, jnp.bfloat16, jnp.bfloat16, expect_fused=False
+        ),
+        _ExpertMlpDispatchCase(
+            "TPU v5 lite",
+            64,
+            jnp.float4_e2m1fn,
+            jnp.float4_e2m1fn,
+            expect_fused=True,
+        ),
+        _ExpertMlpDispatchCase(
+            "TPU v5 lite",
+            64,
+            jnp.float8_e4m3fn,
+            jnp.float8_e4m3fn,
+            expect_fused=False,
+        ),
+        _ExpertMlpDispatchCase(
+            "TPU v5 lite", 64, jnp.bfloat16, jnp.bfloat16, expect_fused=False
+        ),
+        _ExpertMlpDispatchCase(
+            "TPU7x",
+            64,
+            jnp.float4_e2m1fn,
+            jnp.float8_e4m3fn,
+            expect_fused=False,
+        ),
+        _ExpertMlpDispatchCase(
+            "TPU7x",
+            64,
+            jnp.float4_e2m1fn,
+            jnp.float4_e2m1fn,
+            expect_fused=False,
+            w1_bias=True,
+        ),
+        _ExpertMlpDispatchCase(
+            "TPU7x",
+            64,
+            jnp.float4_e2m1fn,
+            jnp.float4_e2m1fn,
+            expect_fused=False,
+            w2_bias=True,
+        ),
+        _ExpertMlpDispatchCase(
+            "TPU7x",
+            64,
+            jnp.float4_e2m1fn,
+            jnp.float4_e2m1fn,
+            expect_fused=False,
+            padded_inter=True,
+        ),
+    ],
+)
+def test_expert_mlp_dispatch_on_cpu(case: _ExpertMlpDispatchCase) -> None:
+    """Verify expert_mlp lowers to gmm_v2_mlp only for eligible FP4 weights on CPU.
+
+    Args:
+        case: Parametrized chip, shape, dtype, bias, and expected dispatch mode.
+    """
+    num_groups = 4
+    hidden_size = 1024
+    inter_size = 512
+    w1_inter = 768 if case.padded_inter else inter_size
+    block_size = 256
+    x_spec = jax.ShapeDtypeStruct((case.num_rows, hidden_size), jnp.bfloat16)
+    w1_spec = jax.ShapeDtypeStruct(
+        (num_groups, hidden_size, 2 * w1_inter), case.w1_dtype
+    )
+    w2_spec = jax.ShapeDtypeStruct((num_groups, inter_size, hidden_size), case.w2_dtype)
+    w1_scale_spec = jax.ShapeDtypeStruct(
+        (num_groups, hidden_size // block_size, 1, 2 * w1_inter), jnp.float32
+    )
+    w2_scale_spec = jax.ShapeDtypeStruct(
+        (num_groups, inter_size // block_size, 1, hidden_size), jnp.float32
+    )
+    w1_bias_spec = (
+        jax.ShapeDtypeStruct((num_groups, 1, 2 * w1_inter), jnp.float32)
+        if case.w1_bias
+        else None
+    )
+    w2_bias_spec = (
+        jax.ShapeDtypeStruct((num_groups, 1, hidden_size), jnp.float32)
+        if case.w2_bias
+        else None
+    )
+    sizes_spec = jax.ShapeDtypeStruct((num_groups,), jnp.int32)
+    offset_spec = jax.ShapeDtypeStruct((1,), jnp.int32)
+    weights_spec = ExpertMlpWeights(
+        w1_spec, w1_scale_spec, w1_bias_spec, w2_spec, w2_scale_spec, w2_bias_spec
+    )
+    options = ExpertMlpOptions(activation="silu")
+    mesh = AbstractMesh(
+        (), (), (), abstract_device=AbstractDevice(case.device_kind, 1, "tpu")
+    )
+    with use_abstract_mesh(mesh):
+        hlo = (
+            jax.jit(
+                lambda x_in, w1, w1_s, w1_b, w2, w2_s, w2_b, sz, off: expert_mlp(
+                    x_in,
+                    ExpertMlpWeights(w1, w1_s, w1_b, w2, w2_s, w2_b),
+                    sz,
+                    off,
+                    options,
+                )
+            )
+            .trace(
+                x_spec,
+                weights_spec.w1,
+                weights_spec.w1_scale,
+                weights_spec.w1_bias,
+                weights_spec.w2,
+                weights_spec.w2_scale,
+                weights_spec.w2_bias,
+                sizes_spec,
+                offset_spec,
+            )
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+    assert ("gmm_v2_mlp" in hlo) is case.expect_fused
+
+
+@pytest.mark.parametrize(
+    ("explicit", "step_routed_rows", "expected"),
+    [
+        (-1, _ONEHOT_DECODE_CAP - 1, _ONEHOT_DECODE_CAP - 1),
+        (-1, _ONEHOT_DECODE_CAP, _ONEHOT_DECODE_CAP),
+        (-1, _ONEHOT_DECODE_CAP + 1, _ONEHOT_DECODE_CAP),
+    ],
+)
+def test_compute_onehot_permute_threshold_decode_cap_edges(
+    explicit: int,
+    step_routed_rows: int,
+    expected: int,
+) -> None:
+    """Verify explicit=-1 and exact boundary values around _ONEHOT_DECODE_CAP."""
+    actual = fused_moe_gmm.compute_onehot_permute_threshold(
+        explicit=explicit,
+        sc_block_rows=512,
+        step_routed_rows=step_routed_rows,
+    )
+    assert actual == expected
+
+
+def _assert_expert_mlp_dispatch(
+    x: jax.Array,
+    weights: ExpertMlpWeights,
+    sizes: jax.Array,
+    *,
+    expect_fused: bool,
+    maybe_quantize_lhs: bool,
+) -> None:
+    """Assert expert_mlp HLO dispatch choice and bitwise parity vs two-call gmm_v2."""
+    group_offset = jnp.array([0], dtype=jnp.int32)
+    options = ExpertMlpOptions(activation="silu")
+    hlo = (
+        jax.jit(lambda x_in: expert_mlp(x_in, weights, sizes, group_offset, options))
+        .lower(x)
+        .as_text()
+    )
+    if expect_fused:
+        assert "gmm_v2_mlp" in hlo
+    else:
+        assert "gmm_v2_mlp" not in hlo
+    inter_ref = gmm_v2(
+        x,
+        weights.w1,
+        sizes,
+        rhs_scale=weights.w1_scale,
+        rhs_bias=weights.w1_bias,
+        group_offset=group_offset[0],
+        zero_initialize=False,
+        fuse_act=options.activation,
+        maybe_quantize_lhs=maybe_quantize_lhs,
+    )
+    inter_ref = inter_ref[:, : weights.w2.shape[1]]
+    expected = gmm_v2(
+        inter_ref,
+        weights.w2,
+        sizes,
+        rhs_scale=weights.w2_scale,
+        rhs_bias=weights.w2_bias,
+        group_offset=group_offset[0],
+        zero_initialize=False,
+        preferred_element_type=x.dtype,
+        maybe_quantize_lhs=maybe_quantize_lhs,
+    )
+    actual = expert_mlp(x, weights, sizes, group_offset, options)
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+
+
+@pytest.mark.tpu_test
+def test_expert_mlp_fallback_and_fused_dispatch_match_two_call_gmm() -> None:
+    """Verify expert_mlp covers unscaled, padded-inter, over-cap, biased, and fused."""
+    _require_tpu()
+    num_groups = 4
+    hidden_size = 1024
+    inter_size = 512
+    padded_inter_size = 768
+    block_size = 256
+    key = jax.random.key(31)
+    k_x, k_w1, k_w2, k_s1, k_s2 = jax.random.split(key, 5)
+
+    # 1. Unscaled BF16 falls back cleanly to two-call gmm_wrapper.
+    rows_bf16 = 64
+    x_bf16 = jax.random.uniform(k_x, (rows_bf16, hidden_size), jnp.bfloat16, -1.0, 1.0)
+    w1_bf16 = jax.random.uniform(
+        k_w1, (num_groups, hidden_size, 2 * inter_size), jnp.bfloat16, -0.5, 0.5
+    )
+    w2_bf16 = jax.random.uniform(
+        k_w2, (num_groups, inter_size, hidden_size), jnp.bfloat16, -0.5, 0.5
+    )
+    sizes_bf16 = jnp.array([16, 16, 16, 16], dtype=jnp.int32)
+    bf16_weights = ExpertMlpWeights(w1_bf16, None, None, w2_bf16, None, None)
+    _assert_expert_mlp_dispatch(
+        x_bf16,
+        bf16_weights,
+        sizes_bf16,
+        expect_fused=False,
+        maybe_quantize_lhs=True,
+    )
+
+    # 2. Padded intermediate dim (w1 out_size_n > w2.shape[1]) falls back cleanly.
+    w1_pad = jax.random.uniform(
+        k_w1, (num_groups, hidden_size, 2 * padded_inter_size), jnp.float32, -6.0, 6.0
+    ).astype(jnp.float4_e2m1fn)
+    w1_pad_scale = jax.random.uniform(
+        k_s1,
+        (num_groups, hidden_size // block_size, 1, 2 * padded_inter_size),
+        jnp.float32,
+        0.005,
+        0.02,
+    )
+    w2_fp4 = jax.random.uniform(
+        k_w2, (num_groups, inter_size, hidden_size), jnp.float32, -6.0, 6.0
+    ).astype(jnp.float4_e2m1fn)
+    w2_fp4_scale = jax.random.uniform(
+        k_s2,
+        (num_groups, inter_size // block_size, 1, hidden_size),
+        jnp.float32,
+        0.005,
+        0.02,
+    )
+    pad_weights = ExpertMlpWeights(
+        w1_pad, w1_pad_scale, None, w2_fp4, w2_fp4_scale, None
+    )
+    _assert_expert_mlp_dispatch(
+        x_bf16,
+        pad_weights,
+        sizes_bf16,
+        expect_fused=False,
+        maybe_quantize_lhs=False,
+    )
+
+    # 3. Rows exceeding the 4096-row fused MLP cap fall back to two-call GMM.
+    over_cap_rows = _MLP_KERNEL_MAX_ROWS + 16
+    x_over = jax.random.uniform(
+        k_x, (over_cap_rows, hidden_size), jnp.bfloat16, -1.0, 1.0
+    )
+    w1_fp4 = w1_pad[:, :, : 2 * inter_size]
+    w1_fp4_scale = w1_pad_scale[:, :, :, : 2 * inter_size]
+    sizes_over = jnp.array(
+        [1024, 1024, 1024, over_cap_rows - 3 * 1024], dtype=jnp.int32
+    )
+    fp4_weights = ExpertMlpWeights(
+        w1_fp4, w1_fp4_scale, None, w2_fp4, w2_fp4_scale, None
+    )
+    _assert_expert_mlp_dispatch(
+        x_over,
+        fp4_weights,
+        sizes_over,
+        expect_fused=False,
+        maybe_quantize_lhs=False,
+    )
+
+    # 4. Biased FP4 with fused-eligible shapes falls back so biases are kept.
+    w1_bias = jnp.full((num_groups, 1, 2 * inter_size), 0.125, dtype=jnp.float32)
+    w2_bias = jnp.full((num_groups, 1, hidden_size), -0.0625, dtype=jnp.float32)
+    biased_weights = ExpertMlpWeights(
+        w1_fp4, w1_fp4_scale, w1_bias, w2_fp4, w2_fp4_scale, w2_bias
+    )
+    _assert_expert_mlp_dispatch(
+        x_bf16,
+        biased_weights,
+        sizes_bf16,
+        expect_fused=False,
+        maybe_quantize_lhs=False,
+    )
+
+    # 5. Eligible decode-sized FP4 dispatches to fused gmm_v2_mlp.
+    _assert_expert_mlp_dispatch(
+        x_bf16,
+        fp4_weights,
+        sizes_bf16,
+        expect_fused=True,
+        maybe_quantize_lhs=False,
+    )
+
+
+def test_is_fp4_weight_and_normalize_scale_4d() -> None:
+    """Verify FP4 dtype classification and 3-D to 4-D block-scale normalization."""
+    assert is_fp4_weight(jax.ShapeDtypeStruct((2, 16, 16), jnp.float4_e2m1fn))
+    assert not is_fp4_weight(jax.ShapeDtypeStruct((2, 16, 16), jnp.float8_e4m3fn))
+    assert not is_fp4_weight(jax.ShapeDtypeStruct((2, 16, 16), jnp.int4))
+    assert not is_fp4_weight(jax.ShapeDtypeStruct((2, 16, 16), jnp.bfloat16))
+
+    assert normalize_scale_4d(None) is None
+
+    scale_3d_arr = jnp.ones((4, 8, 128), dtype=jnp.float32)
+    norm_arr = normalize_scale_4d(scale_3d_arr)
+    assert isinstance(norm_arr, jax.Array)
+    assert norm_arr.shape == (4, 8, 1, 128)
+
+    scale_4d_arr = jnp.ones((4, 8, 1, 128), dtype=jnp.float32)
+    assert normalize_scale_4d(scale_4d_arr) is scale_4d_arr
+
+    scale_3d_spec = jax.ShapeDtypeStruct((4, 8, 128), jnp.float32)
+    norm_spec = normalize_scale_4d(scale_3d_spec)
+    assert isinstance(norm_spec, jax.ShapeDtypeStruct)
+    assert norm_spec == jax.ShapeDtypeStruct((4, 8, 1, 128), jnp.float32)
+
+    scale_4d_spec = jax.ShapeDtypeStruct((4, 8, 1, 128), jnp.float32)
+    assert normalize_scale_4d(scale_4d_spec) is scale_4d_spec
+
+    scale_3d_u8_arr = jnp.ones((4, 8, 128), dtype=jnp.uint8)
+    assert normalize_scale_4d(scale_3d_u8_arr) is scale_3d_u8_arr
+
+    scale_3d_u8_spec = jax.ShapeDtypeStruct((4, 8, 128), jnp.uint8)
+    assert normalize_scale_4d(scale_3d_u8_spec) is scale_3d_u8_spec
+
+
+@pytest.mark.parametrize(
+    ("use_w1_global_scale", "use_w2_global_scale"),
+    [(True, False), (False, True)],
+)
+def test_expert_mlp_single_global_scale_bypasses_fused_mlp(
+    *,
+    use_w1_global_scale: bool,
+    use_w2_global_scale: bool,
+) -> None:
+    """Verify either global scale bypasses gmm_v2_mlp on fused-eligible inputs.
+
+    Args:
+        use_w1_global_scale: Whether to pass a ``w1_global_scale`` tensor.
+        use_w2_global_scale: Whether to pass a ``w2_global_scale`` tensor.
+    """
+    num_groups, rows, hidden_size, inter_size, block_size = 4, 64, 1024, 512, 256
+    x = jnp.zeros((rows, hidden_size), dtype=jnp.bfloat16)
+    w1 = jnp.zeros((num_groups, hidden_size, 2 * inter_size), dtype=jnp.float4_e2m1fn)
+    w2 = jnp.zeros((num_groups, inter_size, hidden_size), dtype=jnp.float4_e2m1fn)
+    w1_scale = jnp.ones(
+        (num_groups, hidden_size // block_size, 1, 2 * inter_size), dtype=jnp.float32
+    )
+    w2_scale = jnp.ones(
+        (num_groups, inter_size // block_size, 1, hidden_size), dtype=jnp.float32
+    )
+    group_sizes = jnp.array([16, 16, 16, 16], dtype=jnp.int32)
+    group_offset = jnp.array([0], dtype=jnp.int32)
+    options = ExpertMlpOptions(activation="silu")
+    mesh = AbstractMesh((), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu"))
+    with use_abstract_mesh(mesh):
+        assert fused_moe_gmm.mlp_supported(
+            x,
+            fused_moe_gmm.MlpWeights(
+                w1=w1, w2=w2, w1_scale=w1_scale, w2_scale=w2_scale
+            ),
+            group_sizes,
+            fused_moe_gmm.MlpOptions(
+                fuse_act=options.activation, maybe_quantize_lhs=False
+            ),
+        )
+        w1_gs = (
+            jnp.ones((num_groups, 1, 2 * inter_size), dtype=jnp.float32)
+            if use_w1_global_scale
+            else None
+        )
+        w2_gs = (
+            jnp.ones((num_groups, 1, hidden_size), dtype=jnp.float32)
+            if use_w2_global_scale
+            else None
+        )
+        weights = ExpertMlpWeights(
+            w1,
+            w1_scale,
+            None,
+            w2,
+            w2_scale,
+            None,
+            w1_global_scale=w1_gs,
+            w2_global_scale=w2_gs,
+        )
+        expected_w1_out = jnp.zeros((rows, 2 * inter_size), dtype=jnp.bfloat16)
+        expected_w2_out = jnp.ones((rows, hidden_size), dtype=jnp.bfloat16)
+        with (
+            patch.object(
+                fused_moe_gmm,
+                "mlp_supported",
+                side_effect=AssertionError(
+                    "mlp_supported should not run with global scale"
+                ),
+            ),
+            patch.object(
+                fused_moe_gmm,
+                "gmm_v2_mlp",
+                side_effect=AssertionError(
+                    "gmm_v2_mlp should not run with global scale"
+                ),
+            ),
+            patch.object(
+                fused_moe_gmm,
+                "gmm_wrapper",
+                side_effect=[expected_w1_out, expected_w2_out],
+            ) as mock_gmm,
+        ):
+            out = expert_mlp(x, weights, group_sizes, group_offset, options)
+
+    expected_gmm_calls = 2
+    assert out is expected_w2_out
+    assert mock_gmm.call_count == expected_gmm_calls
+    assert mock_gmm.call_args_list[0].kwargs["rhs_global_scale"] is w1_gs
+    assert mock_gmm.call_args_list[1].kwargs["rhs_global_scale"] is w2_gs
+
+
+def test_expert_mlp_global_scale_falls_back_to_two_call_gmm() -> None:
+    """Global-scale callers bypass gmm_v2_mlp and forward rhs_global_scale."""
+    num_groups, rows, hidden_size, inter_size, block_size = 2, 16, 64, 32, 16
+    x = jnp.zeros((rows, hidden_size), dtype=jnp.bfloat16)
+    w1 = jnp.zeros((num_groups, hidden_size, 2 * inter_size), dtype=jnp.float4_e2m1fn)
+    w2 = jnp.zeros((num_groups, inter_size, hidden_size), dtype=jnp.float4_e2m1fn)
+    w1_scale = jnp.zeros(
+        (num_groups, hidden_size // block_size, 2 * inter_size), dtype=jnp.uint8
+    )
+    w2_scale = jnp.zeros(
+        (num_groups, inter_size // block_size, hidden_size), dtype=jnp.uint8
+    )
+    w1_gs = jnp.ones((num_groups, 1, 2 * inter_size), dtype=jnp.float32)
+    w2_gs = jnp.ones((num_groups, 1, hidden_size), dtype=jnp.float32)
+    weights = ExpertMlpWeights(
+        w1,
+        w1_scale,
+        None,
+        w2,
+        w2_scale,
+        None,
+        w1_global_scale=w1_gs,
+        w2_global_scale=w2_gs,
+    )
+    group_sizes = jnp.array([8, 8], dtype=jnp.int32)
+    group_offset = jnp.array([0], dtype=jnp.int32)
+    options = ExpertMlpOptions(activation="swigluoai")
+
+    expected_w1_out = jnp.zeros((rows, 2 * inter_size), dtype=jnp.bfloat16)
+    expected_w2_out = jnp.ones((rows, hidden_size), dtype=jnp.bfloat16)
+    with (
+        patch.object(
+            fused_moe_gmm,
+            "mlp_supported",
+            side_effect=AssertionError(
+                "mlp_supported should not run with global scale"
+            ),
+        ),
+        patch.object(
+            fused_moe_gmm,
+            "gmm_v2_mlp",
+            side_effect=AssertionError("gmm_v2_mlp should not run with global scale"),
+        ),
+        patch.object(
+            fused_moe_gmm,
+            "gmm_wrapper",
+            side_effect=[expected_w1_out, expected_w2_out],
+        ) as mock_gmm,
+    ):
+        out = expert_mlp(x, weights, group_sizes, group_offset, options)
+
+    expected_gmm_calls = 2
+    assert out is expected_w2_out
+    assert mock_gmm.call_count == expected_gmm_calls
+    assert mock_gmm.call_args_list[0].kwargs["rhs_global_scale"] is w1_gs
+    assert mock_gmm.call_args_list[1].kwargs["rhs_global_scale"] is w2_gs
