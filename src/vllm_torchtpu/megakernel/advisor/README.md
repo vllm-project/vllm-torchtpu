@@ -63,6 +63,7 @@ Run `python -m vllm_torchtpu.megakernel.advisor serve --help` for workbench serv
 | `--per-op-step-us` / `--step-coverage` | Measured baseline `per_op` E2E pipeline step latency (`us`, full pipeline when `PP > 1`) and fused-eligible step fraction `(0, 1]`. |
 | `--max-rows-per-call` | Most decode or verify rows served per multi-layer fused call (`0` applies no per-call row cap; limited by scratchpad capacity, while core legality checks `CORE_LIMITS.max_batch_rows` and default bucket tops). |
 | `--objective` | Optimization objective (`step`, `throughput`, or `both`). |
+| `--execution` | Step execution mode (`full` or `ced` Chunked Encoder-Decoder split for prefill/mixed on CED models; fails closed when zero CED savings exist). |
 | `--regime-sweep` / `--no-deployment-preset` | Evaluate the canonical phase, context, and batch regime table (optionally ignoring presets). |
 | `--search-layer-groups` | Compare candidate `layer_group` partitions against `per_op`. |
 | `--explain` / `--unresolved` | Print provenance tags and unresolved `ASSUMED` inputs ranked by sensitivity (`--unresolved` is plain-text only; invalid with `--json` or `--bucket-schedule` alone). |
