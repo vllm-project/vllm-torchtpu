@@ -3708,3 +3708,1101 @@ class TestStage3PackedEarlySourceRelease:
         assert w.get_finished() == (set(), set())
         assert packed.rows.num_free == 4
         assert w.take_worker_meta() == tc._PackedStage3WirePending(live=set())
+
+
+def _shm_gather_tp2_worker(rank: int, port: int, result_queue: Any) -> None:
+    """Subprocess entry point for real TP2 POSIX SHM all_gather_objects test."""
+    import os
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.distributed.init_process_group(backend="gloo", rank=rank, world_size=2)
+    try:
+        from vllm.distributed.device_communicators.shm_broadcast import (
+            MessageQueue,
+        )
+        from vllm.distributed.parallel_state import GroupCoordinator
+
+        pg = torch.distributed.new_group([0, 1], backend="gloo")
+        coord = GroupCoordinator.__new__(GroupCoordinator)
+        coord.rank = rank
+        coord.ranks = [0, 1]
+        coord.world_size = 2
+        coord.rank_in_group = rank
+        coord.cpu_group = pg
+        coord.device_group = pg
+        coord.use_device_communicator = False
+        coord.device_communicator = None
+        coord.use_message_queue_broadcaster = True
+        coord.mq_broadcaster = MessageQueue.create_from_process_group(
+            pg, 262144, 4, writer_rank=0
+        )
+
+        staging = MagicMock(pools=["p0"])
+        ctrl = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=staging,
+            rows=StagingRows(4),
+        )
+        first = ctrl.all_gather_objects(coord, [True, rank == 0])
+        assert ctrl._all_gather._state is not None
+        assert not ctrl._all_gather._disabled
+
+        # Poison Gloo all_gather_object after init to prove steady-state calls
+        # ride POSIX SHM rings + mq_broadcaster with zero Gloo traffic.
+        orig_gloo = torch.distributed.all_gather_object
+
+        def _forbid_gloo(*args: Any, **kwargs: Any) -> None:
+            raise AssertionError("steady-state all_gather_objects touched Gloo")
+
+        torch.distributed.all_gather_object = _forbid_gloo  # type: ignore[assignment]
+        try:
+            second = ctrl.all_gather_objects(coord, {f"req_r{rank}": rank == 1})
+        finally:
+            torch.distributed.all_gather_object = orig_gloo  # type: ignore[assignment]
+
+        result_queue.put(("ok", rank, first, second))
+    except BaseException as exc:  # pylint: disable=broad-except
+        result_queue.put(("err", rank, repr(exc), None))
+        raise
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+class TestStage3Wave3BFastPath:
+    """Unit tests for Wave 3B-1 Stage-3 Decode fast path & 2-lane producer."""
+
+    def test_shm_all_gather_objects_same_node_tp2(self):
+        """Same-node TP2 workers initialize POSIX SHM gather rings once and
+        exchange readiness vectors and retirement deltas without Gloo TCP."""
+        import socket
+
+        import torch.multiprocessing as mp
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        ctx = mp.get_context("spawn")
+        result_queue = ctx.Queue()
+        procs = [
+            ctx.Process(
+                target=_shm_gather_tp2_worker,
+                args=(rank, port, result_queue),
+            )
+            for rank in range(2)
+        ]
+        for proc in procs:
+            proc.start()
+        results: dict[int, tuple[Any, Any]] = {}
+        try:
+            for _ in range(2):
+                status, rank, first, second = result_queue.get(timeout=30.0)
+                assert status == "ok", f"rank {rank} worker failed: {first}"
+                results[rank] = (first, second)
+        finally:
+            for proc in procs:
+                proc.join(timeout=15.0)
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join(timeout=5.0)
+
+        assert all(proc.exitcode == 0 for proc in procs)
+        expected_first = [[True, True], [True, False]]
+        expected_second = [{"req_r0": False}, {"req_r1": True}]
+        assert results[0] == (expected_first, expected_second)
+        assert results[1] == (expected_first, expected_second)
+
+    def test_shm_all_gather_objects_multihost_and_init_error_fallback(
+        self, monkeypatch
+    ):
+        """Multi-host groups and follower SHM allocation failures fall back
+        symmetrically to torch.distributed.all_gather_object."""
+        from vllm.distributed import parallel_state
+        from vllm.distributed.device_communicators import shm_broadcast
+
+        class _FakePG(torch.distributed.ProcessGroup):
+            def __init__(self) -> None:
+                pass
+
+        def _make_coord(rank: int) -> Any:
+            coord = parallel_state.GroupCoordinator.__new__(
+                parallel_state.GroupCoordinator
+            )
+            coord.world_size = 2
+            coord.rank_in_group = rank
+            coord.cpu_group = _FakePG()
+            coord.mq_broadcaster = object()
+            return coord
+
+        # Case A: multi-host (in_the_same_node_as reports a remote rank).
+        gloo_calls: list[Any] = []
+
+        def _fake_gloo_a(out: list[Any], obj: Any, group: Any = None) -> None:
+            del group
+            gloo_calls.append(obj)
+            out[:] = [obj, obj]
+
+        monkeypatch.setattr(
+            parallel_state,
+            "in_the_same_node_as",
+            lambda pg, source_rank=0: [True, False],
+        )
+        monkeypatch.setattr(torch.distributed, "all_gather_object", _fake_gloo_a)
+        ctrl_a = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(4),
+        )
+        out_a = ctrl_a.all_gather_objects(_make_coord(0), {"a": True})
+        assert out_a == [{"a": True}, {"a": True}]
+        assert ctrl_a._all_gather._disabled is True
+        assert ctrl_a._all_gather._state is None
+        assert gloo_calls == [{"a": True}]
+
+        # Case B: follower MessageQueue init raises -> symmetric fallback.
+        monkeypatch.setattr(
+            parallel_state,
+            "in_the_same_node_as",
+            lambda pg, source_rank=0: [True, True],
+        )
+
+        def _fail_mq(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("simulated /dev/shm exhaustion")
+
+        monkeypatch.setattr(shm_broadcast, "MessageQueue", _fail_mq)
+        gloo_calls_b: list[Any] = []
+
+        def _fake_gloo_b(out: list[Any], obj: Any, group: Any = None) -> None:
+            del group
+            gloo_calls_b.append(obj)
+            if obj is None:
+                out[:] = [None, None]
+            else:
+                out[:] = [obj, obj]
+
+        monkeypatch.setattr(torch.distributed, "all_gather_object", _fake_gloo_b)
+        ctrl_b = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(4),
+        )
+        out_b = ctrl_b.all_gather_objects(_make_coord(1), [True])
+        assert out_b == [[True], [True]]
+        assert ctrl_b._all_gather._disabled is True
+        assert ctrl_b._all_gather._state is None
+        # First call exchanges failed handles ([None, None]); second does data.
+        assert gloo_calls_b == [None, [True]]
+
+        # Case C: rank-0 create_from_handle raises -> ready_flags[0] is False,
+        # symmetric fallback without wait_until_ready() hang.
+        class _FakeMQFailAttach:
+            @staticmethod
+            def create_from_handle(handle: Any, rank: int) -> Any:
+                del handle, rank
+                raise OSError("EMFILE opening ZMQ socket")
+
+        monkeypatch.setattr(shm_broadcast, "MessageQueue", _FakeMQFailAttach)
+        gloo_calls_c: list[Any] = []
+
+        def _fake_gloo_c(out: list[Any], obj: Any, group: Any = None) -> None:
+            del group
+            gloo_calls_c.append(obj)
+            if obj is None:
+                out[:] = [None, "fake_handle"]
+            elif isinstance(obj, bool):
+                out[:] = [obj, True]
+            else:
+                out[:] = [obj, obj]
+
+        monkeypatch.setattr(torch.distributed, "all_gather_object", _fake_gloo_c)
+        ctrl_c = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(4),
+        )
+        out_c = ctrl_c.all_gather_objects(_make_coord(0), {"c": 1})
+        assert out_c == [{"c": 1}, {"c": 1}]
+        assert ctrl_c._all_gather._disabled is True
+        assert gloo_calls_c == [None, False, {"c": 1}]
+
+        # Case D: rank-0 attach gets ShmRingBuffer missing shared_memory
+        # (swallowed FileNotFoundError) -> fails before wait_until_ready().
+        class _FakeMQMissingShm:
+            @staticmethod
+            def create_from_handle(handle: Any, rank: int) -> Any:
+                del handle, rank
+                return SimpleNamespace(buffer=SimpleNamespace())
+
+        monkeypatch.setattr(shm_broadcast, "MessageQueue", _FakeMQMissingShm)
+        gloo_calls_d: list[Any] = []
+
+        def _fake_gloo_d(out: list[Any], obj: Any, group: Any = None) -> None:
+            del group
+            gloo_calls_d.append(obj)
+            if obj is None:
+                out[:] = [None, "fake_handle"]
+            elif isinstance(obj, bool):
+                out[:] = [obj, True]
+            else:
+                out[:] = [obj, obj]
+
+        monkeypatch.setattr(torch.distributed, "all_gather_object", _fake_gloo_d)
+        ctrl_d = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(4),
+        )
+        out_d = ctrl_d.all_gather_objects(_make_coord(0), {"d": 2})
+        assert out_d == [{"d": 2}, {"d": 2}]
+        assert ctrl_d._all_gather._disabled is True
+        assert gloo_calls_d == [None, False, {"d": 2}]
+
+    def test_follower_lightweight_validation_and_single_rank_veto(self, monkeypatch):
+        """Sharded-consumer followers skip RPC staging on 1-item and multi-item
+        async waves while still catching local validation errors and honoring
+        leader vetoes."""
+        gather_payloads: list[Any] = []
+        leader_veto_index: dict[str, int | None] = {"idx": None}
+
+        def _all_gather(out: list[Any], obj: Any, group: Any = None) -> None:
+            del group
+            gather_payloads.append(obj)
+            if isinstance(obj, list):
+                leader = [True] * len(obj)
+                if leader_veto_index["idx"] is not None:
+                    leader[leader_veto_index["idx"]] = False
+                out[0] = leader
+                out[1] = list(obj)
+            else:
+                out[0] = leader_veto_index["idx"] is None
+                out[1] = obj
+
+        monkeypatch.setattr(torch.distributed, "all_gather_object", _all_gather)
+        tp_group = SimpleNamespace(
+            world_size=2,
+            cpu_group="cpu",
+            broadcast_object=lambda obj, src=0: obj,
+        )
+        helper = TestStage3SlicedConsumerLifecycle()
+        worker, _engine, _facade, _packed, _submitted, *_ = helper._make_consumer(
+            monkeypatch,
+            packed_rows=8,
+            slice_pages=2,
+            tp_rank=1,
+            tp_size=2,
+            tp_group=tp_group,
+        )
+
+        # Ensure follower NEVER touches leader-only RPC/RaidenId staging.
+        def _forbid(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("follower must not stage RPC submit tasks")
+
+        monkeypatch.setattr(worker, "_new_raiden_id", _forbid)
+        monkeypatch.setattr(worker, "_new_raiden_controller_facade", _forbid)
+        monkeypatch.setattr(worker, "_stage_stage3_submit_task", _forbid)
+        monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "1")
+
+        # 1) Single-item wave: valid load succeeds on follower without staging.
+        meta_ok = helper._load_meta("src_ok", 10, [0, 1], slice_pages=2)
+        worker._load_block_ids["dst_ok"] = [0, 1]
+        assert _packed is not None
+        _packed.draft_recv_rows["dst_ok"] = [0]
+        worker._dispatch_stage3_packed_wave(
+            wave=[("dst_ok", meta_ok, [0, 1], False)],
+            dst_controller_address="10.0.0.2:47700",
+            tp_group=tp_group,
+        )
+        assert "dst_ok" in worker._stage3_tp_submits
+        assert "dst_ok" in worker._stage3_inflight_submits
+        assert "dst_ok" not in worker._failed_recving
+
+        # 2) Single-item wave: follower detects mismatched parallelism -> veto.
+        meta_bad_p = helper._load_meta("src_badp", 11, [2, 3], slice_pages=2)
+        meta_bad_p.src_parallelism = 99
+        worker._load_block_ids["dst_badp"] = [2, 3]
+        _packed.draft_recv_rows["dst_badp"] = [0]
+        worker._dispatch_stage3_packed_wave(
+            wave=[("dst_badp", meta_bad_p, [2, 3], False)],
+            dst_controller_address="10.0.0.2:47700",
+            tp_group=tp_group,
+        )
+        assert gather_payloads[-1] is False
+        assert "dst_badp" in worker._failed_recving
+        assert "dst_badp" not in worker._stage3_tp_submits
+
+        # 3) Multi-item wave: item 0 healthy, item 1 follower-invalid (empty
+        #    controller address), item 2 leader-vetoed -> only item 0 submits.
+        m0 = helper._load_meta("src_w0", 20, [0, 1], slice_pages=2)
+        m1 = helper._load_meta("src_w1", 21, [2, 3], slice_pages=2)
+        m1.src_controller_address = "   "
+        m2 = helper._load_meta("src_w2", 22, [4, 5], slice_pages=2)
+        for req_id, blks in (
+            ("dst_w0", [0, 1]),
+            ("dst_w1", [2, 3]),
+            ("dst_w2", [4, 5]),
+        ):
+            worker._load_block_ids[req_id] = blks
+            _packed.draft_recv_rows[req_id] = [0]
+        leader_veto_index["idx"] = 2
+        worker._dispatch_stage3_packed_wave(
+            wave=[
+                ("dst_w0", m0, [0, 1], False),
+                ("dst_w1", m1, [2, 3], False),
+                ("dst_w2", m2, [4, 5], False),
+            ],
+            dst_controller_address="10.0.0.2:47700",
+            tp_group=tp_group,
+        )
+        assert gather_payloads[-1] == [True, False, True]
+        assert "dst_w0" in worker._stage3_tp_submits
+        assert "dst_w1" in worker._failed_recving
+        assert "dst_w2" in worker._failed_recving
+        assert "dst_w1" not in worker._stage3_tp_submits
+        assert "dst_w2" not in worker._stage3_tp_submits
+
+        # 4) Follower catches draft_recv_rows mismatch and GDN state mismatch.
+        leader_veto_index["idx"] = None
+        meta_draft = helper._load_meta("src_dr", 30, [0, 1], slice_pages=2)
+        worker._load_block_ids["dst_dr"] = [0, 1]
+        _packed.draft_recv_rows["dst_dr"] = [0, 1]  # expected 1, got 2
+        worker._dispatch_stage3_packed_wave(
+            wave=[("dst_dr", meta_draft, [0, 1], False)],
+            dst_controller_address="10.0.0.2:47700",
+            tp_group=tp_group,
+        )
+        assert gather_payloads[-1] is False
+        assert "dst_dr" in worker._failed_recving
+
+        worker._stage3_state_group_count = 1
+        monkeypatch.setattr(
+            worker, "_stage3_state_registration_tags", lambda: [("gdn0", 0)]
+        )
+        meta_gdn = helper._load_meta("src_gdn", 31, [0, 1], slice_pages=2)
+        meta_gdn.mamba_state_block_ids = []
+        worker._load_block_ids["dst_gdn"] = [0, 1]
+        _packed.draft_recv_rows["dst_gdn"] = [0]
+        worker._dispatch_stage3_packed_wave(
+            wave=[("dst_gdn", meta_gdn, [0, 1], False)],
+            dst_controller_address="10.0.0.2:47700",
+            tp_group=tp_group,
+        )
+        assert gather_payloads[-1] is False
+        assert "dst_gdn" in worker._failed_recving
+
+        # Exercise the GDN ordinal validation loop (valid length, bad ordinal value).
+        meta_gdn_bad = helper._load_meta("src_gdn2", 32, [0, 1], slice_pages=2)
+        meta_gdn_bad.mamba_state_block_ids = ["not_an_int"]
+        worker._load_block_ids["dst_gdn2"] = [0, 1]
+        _packed.draft_recv_rows["dst_gdn2"] = [0]
+        worker._dispatch_stage3_packed_wave(
+            wave=[("dst_gdn2", meta_gdn_bad, [0, 1], False)],
+            dst_controller_address="10.0.0.2:47700",
+            tp_group=tp_group,
+        )
+        assert gather_payloads[-1] is False
+        assert "dst_gdn2" in worker._failed_recving
+
+    def test_packed_retry_backoff_deadline_clamp_and_cycle_break(self, monkeypatch):
+        """Packed retries use capped exponential backoff (50 -> 100 -> 200 ms),
+        clamp to 50 ms near defer_deadline, clear pending.task on all exits,
+        and strip exception tracebacks in _execute_stage3_submit."""
+        helper = TestStage3SlicedConsumerLifecycle()
+        worker, _engine, facade, packed, *_ = helper._make_consumer(
+            monkeypatch,
+            packed_rows=4,
+            slice_pages=0,
+            tp_rank=0,
+            tp_size=1,
+            tp_group=None,
+        )
+        monkeypatch.setattr(
+            tc.dist_utils, "get_stage3_registration_wait_s", lambda: 10.0
+        )
+
+        # Verify _execute_stage3_submit strips exc.__traceback__.
+        facade.start_transfer.side_effect = RuntimeError(
+            "Missing producer block registration for req_id=src_bo"
+        )
+        req_meta = helper._load_meta("src_bo", 77, [0, 1], slice_pages=0)
+        worker._load_block_ids["dst_bo"] = [0, 1]
+        worker._stage3_submitted_loads["dst_bo"] = 77
+        assert packed is not None
+        packed.draft_recv_rows["dst_bo"] = [0]
+        pending0 = worker._build_stage3_pending_submit(
+            destination_req_id="dst_bo",
+            req_meta=req_meta,
+            dst_transfer_blocks=[0, 1],
+            dst_controller_address="10.0.0.2:47700",
+            tp_group=None,
+            synchronous=False,
+        )
+        task0 = worker._stage_stage3_submit_task(pending0, False)
+        assert task0 is not None
+        outcome0 = worker._execute_stage3_submit(task0)
+        assert outcome0.error is not None
+        assert outcome0.error.__traceback__ is None
+
+        # Step through retries 0 -> 1 -> 2 -> 3 verifying 50, 100, 200, 200 ms
+        # and then deadline clamp back to 50 ms.
+        expected_backoffs = [0.05, 0.10, 0.20, 0.20]
+        base_t = time.time()
+        for step, expected_s in enumerate(expected_backoffs):
+            dst_rows = packed.rows.take(2)
+            assert dst_rows is not None
+            packed.recv_rows["dst_bo"] = dst_rows
+            assert packed.draft_rows is not None
+            draft_rows = packed.draft_rows.take(1)
+            assert draft_rows is not None
+            packed.draft_recv_rows["dst_bo"] = draft_rows
+            pending = worker._build_stage3_pending_submit(
+                destination_req_id="dst_bo",
+                req_meta=req_meta,
+                dst_transfer_blocks=dst_rows,
+                dst_controller_address="10.0.0.2:47700",
+                tp_group=None,
+                synchronous=False,
+            )
+            assert pending.retry_count == step
+            pending.defer_deadline = base_t + 5.0
+            pending.task = worker._stage_stage3_submit_task(pending, False)
+            assert pending.task is not None
+            outcome = tc._Stage3SubmitOutcome(
+                task=pending.task,
+                error=RuntimeError("Missing producer block registration"),
+                submit_ms=0.1,
+                attempted_at=base_t,
+            )
+            worker._apply_stage3_submit_outcome(outcome)
+            assert pending.task is None
+            assert packed._retry_not_before["dst_bo"] == pytest.approx(
+                base_t + expected_s, rel=0, abs=1e-6
+            )
+            assert worker._stage3_packed_retry_state["dst_bo"][3] == step + 1
+            packed.pending_loads.clear()
+
+        # Near deadline (attempted_at + 0.20 >= defer_deadline): clamp to 0.05s.
+        dst_rows = packed.rows.take(2)
+        assert dst_rows is not None
+        packed.recv_rows["dst_bo"] = dst_rows
+        assert packed.draft_rows is not None
+        draft_rows = packed.draft_rows.take(1)
+        assert draft_rows is not None
+        packed.draft_recv_rows["dst_bo"] = draft_rows
+        pending_clamp = worker._build_stage3_pending_submit(
+            destination_req_id="dst_bo",
+            req_meta=req_meta,
+            dst_transfer_blocks=dst_rows,
+            dst_controller_address="10.0.0.2:47700",
+            tp_group=None,
+            synchronous=False,
+        )
+        assert pending_clamp.retry_count == 4
+        pending_clamp.defer_deadline = base_t + 0.15
+        pending_clamp.task = worker._stage_stage3_submit_task(pending_clamp, False)
+        assert pending_clamp.task is not None
+        worker._apply_stage3_submit_outcome(
+            tc._Stage3SubmitOutcome(
+                task=pending_clamp.task,
+                error=RuntimeError("Missing producer block registration"),
+                submit_ms=0.1,
+                attempted_at=base_t,
+            )
+        )
+        assert pending_clamp.task is None
+        assert packed._retry_not_before["dst_bo"] == pytest.approx(
+            base_t + 0.05, rel=0, abs=1e-6
+        )
+        packed.pending_loads.clear()
+
+        # Success path also breaks pending.task reference cycle.
+        packed.draft_recv_rows["dst_bo"] = [0]
+        pending_ok = worker._build_stage3_pending_submit(
+            destination_req_id="dst_bo",
+            req_meta=req_meta,
+            dst_transfer_blocks=[0, 1],
+            dst_controller_address="10.0.0.2:47700",
+            tp_group=None,
+            synchronous=False,
+        )
+        pending_ok.task = worker._stage_stage3_submit_task(pending_ok, False)
+        assert pending_ok.task is not None
+        worker._apply_stage3_submit_outcome(
+            tc._Stage3SubmitOutcome(
+                task=pending_ok.task,
+                error=None,
+                submit_ms=0.1,
+                attempted_at=base_t + 1.0,
+            )
+        )
+        assert pending_ok.task is None
+
+        # Already-released request path also breaks pending.task.
+        worker._stage3_submitted_loads.pop("dst_bo", None)
+        pending_rel = worker._build_stage3_pending_submit(
+            destination_req_id="dst_bo",
+            req_meta=req_meta,
+            dst_transfer_blocks=[0, 1],
+            dst_controller_address="10.0.0.2:47700",
+            tp_group=None,
+            synchronous=False,
+        )
+        pending_rel.task = worker._stage_stage3_submit_task(pending_rel, False)
+        assert pending_rel.task is not None
+        worker._apply_stage3_submit_outcome(
+            tc._Stage3SubmitOutcome(
+                task=pending_rel.task,
+                error=None,
+                submit_ms=0.1,
+                attempted_at=base_t + 2.0,
+            )
+        )
+        assert pending_rel.task is None
+
+        # Non-retryable error path also breaks pending.task.
+        worker._stage3_submitted_loads["dst_bo"] = 77
+        pending_err = worker._build_stage3_pending_submit(
+            destination_req_id="dst_bo",
+            req_meta=req_meta,
+            dst_transfer_blocks=[0, 1],
+            dst_controller_address="10.0.0.2:47700",
+            tp_group=None,
+            synchronous=False,
+        )
+        pending_err.task = worker._stage_stage3_submit_task(pending_err, False)
+        assert pending_err.task is not None
+        worker._apply_stage3_submit_outcome(
+            tc._Stage3SubmitOutcome(
+                task=pending_err.task,
+                error=RuntimeError("fatal transport error"),
+                submit_ms=0.1,
+                attempted_at=base_t + 3.0,
+            )
+        )
+        assert pending_err.task is None
+
+    def test_work_units_cache_hit_and_invalidation(self, monkeypatch):
+        """Source and destination RaidenId work-unit caches reuse immutable
+        lists on repeated calls, return defensive copies, and invalidate on
+        function or module replacement."""
+        import sys
+
+        helper = TestStage3SlicedConsumerLifecycle()
+        worker, *_ = helper._make_consumer(
+            monkeypatch,
+            packed_rows=4,
+            slice_pages=0,
+            tp_rank=0,
+            tp_size=4,
+            tp_group=None,
+        )
+        # Restore real bound methods bypassed by _make_consumer().
+        monkeypatch.setattr(
+            worker,
+            "_stage3_source_work_units",
+            TPURaidenConnectorWorker._stage3_source_work_units.__get__(
+                worker, TPURaidenConnectorWorker
+            ),
+        )
+        monkeypatch.setattr(
+            worker,
+            "_raiden_hbm_memory_type",
+            TPURaidenConnectorWorker._raiden_hbm_memory_type,
+        )
+        calls_v1: list[dict[str, Any]] = []
+
+        def _build_v1(fields: dict[str, Any]) -> tuple[str, str]:
+            calls_v1.append(dict(fields))
+            return ("v1", str(fields["job_replica_id"]))
+
+        monkeypatch.setattr(worker, "_new_raiden_id", _build_v1)
+        req_meta = helper._load_meta("src_c", 90, [0, 1], slice_pages=0)
+        req_meta.src_parallelism = 4
+        monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "4")
+
+        s1 = worker._stage3_source_work_units(req_meta)
+        s1.append(("mutated", "x"))
+        s2 = worker._stage3_source_work_units(req_meta)
+        assert len(calls_v1) == 4
+        assert len(s2) == 4
+        assert s2[0][0] == "v1"
+
+        d1 = worker._raiden_destination_work_units()
+        d1.clear()
+        d2 = worker._raiden_destination_work_units()
+        assert len(calls_v1) == 8
+        assert len(d2) == 4
+        assert d2[0][0] == "v1"
+
+        # Replacing _new_raiden_id invalidates both caches immediately.
+        calls_v2: list[dict[str, Any]] = []
+
+        def _build_v2(fields: dict[str, Any]) -> tuple[str, str]:
+            calls_v2.append(dict(fields))
+            return ("v2", str(fields["job_replica_id"]))
+
+        monkeypatch.setattr(worker, "_new_raiden_id", _build_v2)
+        assert worker._stage3_source_work_units(req_meta)[0][0] == "v2"
+        assert worker._raiden_destination_work_units()[0][0] == "v2"
+        assert len(calls_v2) == 8
+
+        # Replacing sys.modules["tpu_sync.rpc.raiden_controller"] invalidates.
+        fake_rpc_1 = SimpleNamespace(
+            RaidenId=lambda **kw: ("rpc1", kw["job_replica_id"]),
+            RaidenMemoryType=SimpleNamespace(HBM="hbm1"),
+        )
+        fake_rpc_2 = SimpleNamespace(
+            RaidenId=lambda **kw: ("rpc2", kw["job_replica_id"]),
+            RaidenMemoryType=SimpleNamespace(HBM="hbm2"),
+        )
+        monkeypatch.setattr(
+            worker,
+            "_new_raiden_id",
+            TPURaidenConnectorWorker._new_raiden_id,
+        )
+        monkeypatch.setitem(sys.modules, "tpu_sync.rpc.raiden_controller", fake_rpc_1)
+        assert worker._stage3_source_work_units(req_meta)[0][0] == "rpc1"
+        assert worker._raiden_destination_work_units()[0][0] == "rpc1"
+        assert worker._raiden_hbm_memory_type() == "hbm1"
+        monkeypatch.setitem(sys.modules, "tpu_sync.rpc.raiden_controller", fake_rpc_2)
+        assert worker._stage3_source_work_units(req_meta)[0][0] == "rpc2"
+        assert worker._raiden_destination_work_units()[0][0] == "rpc2"
+        assert worker._raiden_hbm_memory_type() == "hbm2"
+
+        # In-place attribute monkeypatch on RaidenId also invalidates caches.
+        monkeypatch.setattr(
+            fake_rpc_2,
+            "RaidenId",
+            lambda **kw: ("rpc2_inplace", kw["job_replica_id"]),
+        )
+        assert worker._stage3_source_work_units(req_meta)[0][0] == "rpc2_inplace"
+        assert worker._raiden_destination_work_units()[0][0] == "rpc2_inplace"
+
+    def test_producer_two_lane_bypass_draft_parity_cancel_and_multirank_skew(
+        self, monkeypatch
+    ):
+        """Producer 2-lane static partition eliminates HoL blocking behind
+        giant sends, preserves draft SWA row-lane parity on all exit paths,
+        supports cancel/dedup, and stays deadlock-free under TP release skew."""
+        pack_batches: list[list[int]] = []
+
+        def _fake_pack(
+            staging: Any,
+            src_blocks: Any,
+            dst_rows: Any,
+            chunk_max: int = 128,
+        ) -> None:
+            del staging, src_blocks, chunk_max
+            pack_batches.append(list(dst_rows))
+
+        monkeypatch.setattr(ps, "pack_blocks_chunked", _fake_pack)
+
+        def _make_ctrl() -> PackedStage3StagingController:
+            ctrl = PackedStage3StagingController(
+                tag=TAG_MM3_PACKED,
+                staging=MagicMock(pools=["p0"]),
+                rows=StagingRows(10),
+                draft_tag=TAG_MM3_DRAFT_PACKED,
+                draft_staging=MagicMock(pools=["d0"]),
+                draft_rows=StagingRows(10),
+                draft_sliding_window=2048,
+                small_lane_rows=4,
+                small_lane_max_pages=2,
+            )
+            ctrl.sync_staging = lambda: None  # type: ignore[method-assign]
+            return ctrl
+
+        ctrl = _make_ctrl()
+        assert ctrl.max_transfer_rows == 6
+        assert ctrl._small_rows is not None
+        assert ctrl._small_draft_rows is not None
+
+        # Requests exceeding large-lane capacity (6) fail fast.
+        with pytest.raises(ValueError, match="exceeding capacity 6"):
+            ctrl.enqueue_sends(
+                reqs_to_send={
+                    "too_big": SendMeta(
+                        uuid=1,
+                        local_block_ids=list(range(7)),
+                        num_tokens=7 * 1024,
+                        expiration_time=9e9,
+                    )
+                },
+                terminal_sends={},
+                registered_sends={},
+                page_tokens=128,
+                src_dcp_size=8,
+            )
+
+        # Enqueue G1 (5 pages, fits large), G2 (4 pages, blocks large),
+        # S1 (2 pages, fits small), S2 (2 pages, fits small), S3 (1 page, waits
+        # in small).
+        ctrl.enqueue_sends(
+            reqs_to_send={
+                "G1": SendMeta(
+                    uuid=10,
+                    local_block_ids=[0, 1, 2, 3, 4],
+                    num_tokens=5 * 1024,
+                    expiration_time=9e9,
+                ),
+                "G2": SendMeta(
+                    uuid=11,
+                    local_block_ids=[10, 11, 12, 13],
+                    num_tokens=4 * 1024,
+                    expiration_time=9e9,
+                ),
+                "S1": SendMeta(
+                    uuid=12,
+                    local_block_ids=[20, 21],
+                    num_tokens=2 * 1024,
+                    expiration_time=9e9,
+                ),
+                "S2": SendMeta(
+                    uuid=13,
+                    local_block_ids=[30, 31],
+                    num_tokens=2 * 1024,
+                    expiration_time=9e9,
+                ),
+                "S3": SendMeta(
+                    uuid=14,
+                    local_block_ids=[40],
+                    num_tokens=1024,
+                    expiration_time=9e9,
+                ),
+            },
+            terminal_sends={},
+            registered_sends={},
+            page_tokens=128,
+            src_dcp_size=8,
+        )
+        assert ctrl.num_pending_sends == 5
+
+        registered: list[str] = []
+
+        def _reg(req_id, req_meta, scheduler_ids, src_rows, pool_spans):
+            del req_meta, scheduler_ids, src_rows, pool_spans
+            registered.append(req_id)
+            return True
+
+        def _drain(target: PackedStage3StagingController, reg_fn: Any) -> None:
+            target.drain_pending_sends(
+                page_tokens=128,
+                src_dcp_size=8,
+                transfer_rank=0,
+                transfer_parallelism=2,
+                row_bytes=1024,
+                draft_row_bytes=256,
+                register_one=reg_fn,
+            )
+
+        _drain(ctrl, _reg)
+        # S1 and S2 bypassed blocked G2; G1 + S1 + S2 packed in ONE target call!
+        assert set(registered) == {"S1", "S2", "G1"}
+        # One target pack call + one draft pack call for the combined wave.
+        assert len(pack_batches) == 2
+        assert ctrl.num_pending_sends == 2
+        assert {rid for rid, _ in ctrl.iter_pending_sends()} == {"S3", "G2"}
+
+        # Verify disjoint row ownership & draft lane parity.
+        assert set(ctrl.send_rows["S1"]) <= ctrl._small_row_ids
+        assert set(ctrl.send_rows["S2"]) <= ctrl._small_row_ids
+        assert set(ctrl.send_rows["G1"]).isdisjoint(ctrl._small_row_ids)
+        assert set(ctrl.draft_send_rows["S1"]) <= ctrl._small_draft_row_ids
+        assert set(ctrl.draft_send_rows["G1"]).isdisjoint(ctrl._small_draft_row_ids)
+
+        # Dedup detects S3 in small pending queue; cancel drops S3 cleanly.
+        ctrl.enqueue_sends(
+            reqs_to_send={
+                "S3": SendMeta(
+                    uuid=14,
+                    local_block_ids=[40],
+                    num_tokens=1024,
+                    expiration_time=9e9,
+                )
+            },
+            terminal_sends={},
+            registered_sends={},
+            page_tokens=128,
+            src_dcp_size=8,
+        )
+        assert ctrl.num_pending_sends == 2
+        dropped = ctrl.cancel_pending_send_slices(["S3"])
+        assert [d.slice_req_id for d in dropped] == ["S3"]
+        assert ctrl.num_pending_sends == 1
+
+        # Releasing G1 unblocks G2 immediately even while small lane is full!
+        ctrl.release_send_rows("G1")
+        _drain(ctrl, _reg)
+        assert "G2" in ctrl.send_rows
+        assert not ctrl.has_pending_sends
+
+        # Releasing remaining rows restores 100% of both target & draft pools.
+        for rid in ("S1", "S2", "G2"):
+            ctrl.release_send_rows(rid)
+        assert ctrl.rows.num_free == 6
+        assert ctrl._small_rows.num_free == 4
+        assert ctrl.draft_rows is not None and ctrl.draft_rows.num_free == 6
+        assert ctrl._small_draft_rows.num_free == 4
+
+        # Exception rollback during pack returns both lanes cleanly.
+        ctrl.enqueue_sends(
+            reqs_to_send={
+                "RB_S": SendMeta(
+                    uuid=20,
+                    local_block_ids=[1, 2],
+                    num_tokens=2048,
+                    expiration_time=9e9,
+                ),
+                "RB_L": SendMeta(
+                    uuid=21,
+                    local_block_ids=[3, 4, 5],
+                    num_tokens=3072,
+                    expiration_time=9e9,
+                ),
+            },
+            terminal_sends={},
+            registered_sends={},
+            page_tokens=128,
+            src_dcp_size=8,
+        )
+
+        def _boom(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("pack failed")
+
+        monkeypatch.setattr(ps, "pack_blocks_chunked", _boom)
+        with pytest.raises(RuntimeError, match="pack failed"):
+            _drain(ctrl, _reg)
+        assert ctrl.rows.num_free == 6
+        assert ctrl._small_rows.num_free == 4
+        assert ctrl.draft_rows.num_free == 6
+        assert ctrl._small_draft_rows.num_free == 4
+
+        # 2-rank staggered-release multi-rank skew: zero AB-BA deadlock.
+        monkeypatch.setattr(ps, "pack_blocks_chunked", _fake_pack)
+        rank0 = _make_ctrl()
+        rank1 = _make_ctrl()
+        stream = {
+            "G1": SendMeta(
+                uuid=101,
+                local_block_ids=[0, 1, 2, 3],
+                num_tokens=4096,
+                expiration_time=9e9,
+            ),
+            "G2": SendMeta(
+                uuid=102,
+                local_block_ids=[4, 5, 6, 7],
+                num_tokens=4096,
+                expiration_time=9e9,
+            ),
+            "S1": SendMeta(
+                uuid=103,
+                local_block_ids=[8, 9],
+                num_tokens=2048,
+                expiration_time=9e9,
+            ),
+            "S2": SendMeta(
+                uuid=104,
+                local_block_ids=[10, 11],
+                num_tokens=2048,
+                expiration_time=9e9,
+            ),
+            "S3": SendMeta(
+                uuid=105,
+                local_block_ids=[12, 13],
+                num_tokens=2048,
+                expiration_time=9e9,
+            ),
+            "G3": SendMeta(
+                uuid=106,
+                local_block_ids=[14, 15, 16, 17],
+                num_tokens=4096,
+                expiration_time=9e9,
+            ),
+        }
+        for rank_ctrl in (rank0, rank1):
+            rank_ctrl.enqueue_sends(
+                reqs_to_send=stream,
+                terminal_sends={},
+                registered_sends={},
+                page_tokens=128,
+                src_dcp_size=8,
+            )
+            _drain(rank_ctrl, lambda *a: True)
+
+        # Complete sends only when registered on BOTH ranks, with opposite
+        # staggered release order across rank 0 and rank 1.
+        completed: set[str] = set()
+        for _ in range(10):
+            both_reg = (set(rank0.send_rows) & set(rank1.send_rows)) - completed
+            if not both_reg:
+                break
+            ordered = sorted(both_reg)
+            # Staggered release: rank0 drops first item, rank1 drops last item.
+            r0_drop = ordered[0]
+            r1_drop = ordered[-1]
+            rank0.release_send_rows(r0_drop)
+            rank1.release_send_rows(r1_drop)
+            # Drain while skewed, then release counterparts.
+            _drain(rank0, lambda *a: True)
+            _drain(rank1, lambda *a: True)
+            if r1_drop != r0_drop:
+                rank0.release_send_rows(r1_drop)
+                rank1.release_send_rows(r0_drop)
+                _drain(rank0, lambda *a: True)
+                _drain(rank1, lambda *a: True)
+            completed.add(r0_drop)
+            completed.add(r1_drop)
+
+        assert completed == set(stream)
+        for rank_ctrl in (rank0, rank1):
+            assert not rank_ctrl.has_pending_sends
+            assert rank_ctrl.rows.num_free == 6
+            assert rank_ctrl._small_rows is not None
+            assert rank_ctrl._small_rows.num_free == 4
+            assert rank_ctrl.draft_rows is not None
+            assert rank_ctrl.draft_rows.num_free == 6
+            assert rank_ctrl._small_draft_rows is not None
+            assert rank_ctrl._small_draft_rows.num_free == 4
+
+    def test_resolve_producer_small_lane_and_controller_bounds(self):
+        """2-lane sizing keeps the large lane reachable for all max_req_blocks,
+        bounds small-lane reservation, and enforces consumer/init invariants."""
+        from vllm_torchtpu.distributed.kv_transfer.raiden.packed_staging import (
+            resolve_producer_small_lane,
+        )
+
+        # Target MiniMax 1M (max_req_blocks=1024) + surplus 512 -> (512, 256).
+        assert resolve_producer_small_lane(1536, 1024) == (512, 256)
+        # Large surplus caps small lane at 2 * max_small_pages so large lane grows.
+        assert resolve_producer_small_lane(3072, 1024) == (512, 256)
+        # Short max_model_len (max_req_blocks <= 256) never strands large lane.
+        assert resolve_producer_small_lane(512, 256) == (256, 128)
+        assert resolve_producer_small_lane(256, 128) == (128, 64)
+        # Smaller surplus ensures >=2 concurrent max-small sends.
+        assert resolve_producer_small_lane(1280, 1024) == (256, 128)
+        # Tiny surplus or max_req_blocks < 2 disables 2-lane cleanly.
+        assert resolve_producer_small_lane(1025, 1024) == (0, 0)
+        assert resolve_producer_small_lane(1024, 1024) == (0, 0)
+        assert resolve_producer_small_lane(256, 1) == (0, 0)
+
+        # Controller rejects unreachable large lane (small_lane_max_pages >= large).
+        with pytest.raises(ValueError, match="small_lane_max_pages"):
+            PackedStage3StagingController(
+                tag=TAG_MM3_PACKED,
+                staging=MagicMock(pools=["p0"]),
+                rows=StagingRows(10),
+                small_lane_rows=6,
+                small_lane_max_pages=4,
+            )
+
+        # Consumer methods fail fast when 2-lane producer partitioning is active.
+        ctrl = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(10),
+            small_lane_rows=4,
+            small_lane_max_pages=2,
+        )
+        with pytest.raises(ValueError, match="producer sends"):
+            ctrl.enqueue_load(
+                req_id="c1",
+                req_meta=SimpleNamespace(num_tokens=1024, has_draft=False),
+                local_blocks=[0],
+                synchronous=False,
+            )
+        with pytest.raises(ValueError, match="producer sends"):
+            ctrl.drain_pending_loads(
+                tp_group=None,
+                tp_rank=0,
+                aborted_req_ids=set(),
+                load_block_ids={},
+                reclaim_delay_s=1.0,
+                on_drop=lambda *a: None,
+                on_dispatch=lambda *a: None,
+            )
+
+    def test_producer_two_lane_async_pack_cancel_and_pre_register_rollback(
+        self, monkeypatch
+    ):
+        """Async 2-lane packing returns small-lane target+draft rows cleanly on
+        cancel, register_one False/exception, and return_unregistered_send_rows."""
+        monkeypatch.setattr(ps, "pack_blocks_chunked", lambda *a, **kw: None)
+        ctrl = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(10),
+            draft_tag=TAG_MM3_DRAFT_PACKED,
+            draft_staging=MagicMock(pools=["d0"]),
+            draft_rows=StagingRows(10),
+            draft_sliding_window=2048,
+            small_lane_rows=4,
+            small_lane_max_pages=2,
+        )
+        ev = _FakePackEvent(retired=False)
+        ctrl.enqueue_staging_pack_fence = lambda: ev  # type: ignore[method-assign]
+        monkeypatch.setattr(ps, "event_is_retired", lambda e: e.retired)
+
+        ctrl.enqueue_sends(
+            reqs_to_send={
+                "S_cancel": SendMeta(
+                    uuid=201,
+                    local_block_ids=[0, 1],
+                    num_tokens=2048,
+                    expiration_time=9e9,
+                ),
+                "S_false": SendMeta(
+                    uuid=202,
+                    local_block_ids=[2],
+                    num_tokens=1024,
+                    expiration_time=9e9,
+                ),
+                "S_ok": SendMeta(
+                    uuid=203,
+                    local_block_ids=[3],
+                    num_tokens=1024,
+                    expiration_time=9e9,
+                ),
+            },
+            terminal_sends={},
+            registered_sends={},
+            page_tokens=128,
+            src_dcp_size=8,
+        )
+        ctrl.drain_pending_sends(
+            page_tokens=128,
+            src_dcp_size=8,
+            transfer_rank=0,
+            transfer_parallelism=1,
+            row_bytes=1024,
+            draft_row_bytes=256,
+            register_one=lambda *a: True,
+            asynchronous=True,
+        )
+        assert ctrl._small_rows is not None and ctrl._small_rows.num_free == 0
+        ctrl.cancel_packing_send_slices(["S_cancel"])
+        ev.retired = True
+
+        seen_spans: dict[str, tuple[list[int], list[Any]]] = {}
+
+        def _reg_mixed(req_id, req_meta, scheduler_ids, src_rows, pool_spans):
+            del req_meta, scheduler_ids
+            if req_id == "S_false":
+                return False
+            seen_spans[req_id] = (list(src_rows), list(pool_spans))
+            return True
+
+        ctrl.drain_packing_sends(register_one=_reg_mixed)
+        # S_cancel (2 rows) and S_false (1 row) returned to small lane; S_ok (1) live.
+        assert ctrl._small_rows.num_free == 3
+        assert ctrl._small_draft_rows is not None
+        assert ctrl._small_draft_rows.num_free == 3
+        assert list(ctrl.send_rows) == ["S_ok"]
+
+        # Simulate pre-register failure rollback via return_unregistered_send_rows.
+        s_ok_rows = ctrl.send_rows.pop("S_ok")
+        ctrl.draft_send_rows.pop("S_ok", None)
+        ctrl.return_unregistered_send_rows(s_ok_rows, seen_spans["S_ok"][1])
+        assert ctrl._small_rows.num_free == 4
+        assert ctrl._small_draft_rows.num_free == 4
+        assert ctrl.rows.num_free == 6
+        assert ctrl.draft_rows is not None and ctrl.draft_rows.num_free == 6

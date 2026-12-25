@@ -56,6 +56,191 @@ PACKED_STAGING_ROWS_KEY = "packed_staging_rows"
 # buckets ([8, 32, 128]) and transient HBM stays bounded regardless of depth.
 PACKED_STAGE3_CHUNK_MAX = 128
 
+# Per-rank SHM gather chunk cap for same-node TP Stage-3 control sync.
+# 256 KiB comfortably holds >4,000 request-ID retirement deltas while using
+# only 7 MiB total /dev/shm across 7 follower rings (4 chunks each).
+_SHM_GATHER_MAX_CHUNK_BYTES = 262144
+_SHM_GATHER_MAX_CHUNKS = 4
+
+
+def resolve_producer_small_lane(
+    packed_rows: int,
+    max_req_blocks: int,
+    *,
+    max_small_pages: int = 256,
+) -> tuple[int, int]:
+    """Derive producer ``(small_lane_rows, small_lane_max_pages)`` from surplus.
+
+    Leaves at least ``max_req_blocks`` rows in the large lane, caps small-lane
+    reservation at ``2 * max_small_pages`` so oversized staging buffers still
+    benefit large requests, and ensures ``small_lane_max_pages`` stays strictly
+    below both half the small lane (``>= 2`` concurrent max-small sends) and
+    half the large lane (keeping the large lane reachable for every
+    ``max_req_blocks >= 2``).
+    """
+    surplus = int(packed_rows) - int(max_req_blocks)
+    if surplus < 2 or int(max_req_blocks) < 2 or int(max_small_pages) <= 0:
+        return 0, 0
+    small_lane_rows = min(surplus, 2 * int(max_small_pages))
+    large_lane_rows = int(packed_rows) - small_lane_rows
+    small_lane_max_pages = min(
+        int(max_small_pages), small_lane_rows // 2, large_lane_rows // 2
+    )
+    if small_lane_max_pages <= 0:
+        return 0, 0
+    return small_lane_rows, small_lane_max_pages
+
+
+class ShmObjectAllGather:
+    """Same-node POSIX SHM object all-gather with symmetric Gloo fallback.
+
+    Uses per-follower vLLM ``MessageQueue`` SHM rings into rank 0 followed by
+    ``tp_group.broadcast_object`` (~0.12 ms vs ~4.6 ms Gloo TCP on 8 ranks).
+    Falls back symmetrically across all ranks to
+    ``torch.distributed.all_gather_object`` on multi-host groups, mocks, or any
+    SHM ring initialization failure on any rank.
+    """
+
+    def __init__(self) -> None:
+        self._state: tuple[Any, Any, list[Any]] | None = None
+        self._disabled = False
+
+    def _init(self, tp_group: Any) -> bool:
+        if self._state is not None:
+            return self._state[0] is tp_group
+        if self._disabled:
+            return False
+        from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
+        from vllm.distributed.parallel_state import (
+            GroupCoordinator,
+            in_the_same_node_as,
+        )
+
+        if (
+            not isinstance(tp_group, GroupCoordinator)
+            or tp_group.mq_broadcaster is None
+            or int(tp_group.world_size) <= 1
+            or not isinstance(tp_group.cpu_group, torch.distributed.ProcessGroup)
+        ):
+            self._disabled = True
+            return False
+        same_node = in_the_same_node_as(tp_group.cpu_group, source_rank=0)
+        if not all(same_node):
+            self._disabled = True
+            return False
+        world_size = int(tp_group.world_size)
+        rank = int(tp_group.rank_in_group)
+        send_q: Any = None
+        handle: Any = None
+        if rank != 0:
+            try:
+                send_q = MessageQueue(
+                    n_reader=1,
+                    n_local_reader=1,
+                    local_reader_ranks=[0],
+                    max_chunk_bytes=_SHM_GATHER_MAX_CHUNK_BYTES,
+                    max_chunks=_SHM_GATHER_MAX_CHUNKS,
+                )
+                handle = send_q.export_handle()
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.warning(
+                    "Stage-3 SHM gather ring init failed on rank %d; "
+                    "falling back to Gloo all_gather: %s",
+                    rank,
+                    exc,
+                )
+                send_q = None
+                handle = None
+        all_handles: list[Any] = [None] * world_size
+        torch.distributed.all_gather_object(
+            all_handles, handle, group=tp_group.cpu_group
+        )
+        if any(h is None for h in all_handles[1:]):
+            self._disabled = True
+            return False
+        recv_qs: list[Any] = []
+        rank0_ok = True
+        if rank == 0:
+            try:
+                for peer_rank in range(1, world_size):
+                    mq = MessageQueue.create_from_handle(all_handles[peer_rank], 0)
+                    if mq.buffer is None or mq.buffer.shared_memory.buf is None:
+                        raise FileNotFoundError(
+                            f"SHM segment missing for peer rank {peer_rank}"
+                        )
+                    recv_qs.append(mq)
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.warning(
+                    "Stage-3 SHM gather attach failed on rank 0; "
+                    "falling back to Gloo all_gather: %s",
+                    exc,
+                )
+                recv_qs.clear()
+                rank0_ok = False
+        # Confirm rank-0 SHM attachment before any rank enters wait_until_ready().
+        ready_flags: list[bool | None] = [None] * world_size
+        torch.distributed.all_gather_object(
+            ready_flags, rank0_ok, group=tp_group.cpu_group
+        )
+        if not ready_flags[0]:
+            self._disabled = True
+            return False
+        if rank == 0:
+            for mq in recv_qs:
+                mq.wait_until_ready()
+        else:
+            assert send_q is not None
+            send_q.wait_until_ready()
+        self._state = (tp_group, send_q, recv_qs)
+        return True
+
+    def __call__(self, tp_group: Any, obj: Any) -> list[Any]:
+        if self._init(tp_group):
+            assert self._state is not None
+            _, send_q, recv_qs = self._state
+            rank = int(tp_group.rank_in_group)
+            if rank == 0:
+                gathered = [obj]
+                for mq in recv_qs:
+                    gathered.append(mq.dequeue())
+                return tp_group.broadcast_object(gathered, src=0)
+            assert send_q is not None
+            send_q.enqueue(obj)
+            return tp_group.broadcast_object(None, src=0)
+        world_size = int(tp_group.world_size)
+        out: list[Any] = [None] * world_size
+        torch.distributed.all_gather_object(out, obj, group=tp_group.cpu_group)
+        return out
+
+
+class _RowSubsetPool:
+    """Disjoint free list over an explicit subset of staging row IDs."""
+
+    def __init__(self, row_ids: Sequence[int]) -> None:
+        if not row_ids:
+            raise ValueError("row_ids must be non-empty")
+        self.num_rows = len(row_ids)
+        self._free: list[int] = list(reversed(row_ids))
+        self._taken: set[int] = set()
+
+    @property
+    def num_free(self) -> int:
+        return len(self._free)
+
+    def take(self, n: int) -> list[int] | None:
+        assert 0 < n <= self.num_rows, (n, self.num_rows)
+        if n > len(self._free):
+            return None
+        taken = [self._free.pop() for _ in range(n)]
+        self._taken.update(taken)
+        return taken
+
+    def give(self, rows: Sequence[int]) -> None:
+        for row in rows:
+            assert row in self._taken, f"staging row {row} returned twice"
+            self._taken.remove(row)
+            self._free.append(row)
+
 
 class _PreparedPackedSend(NamedTuple):
     req_id: str
@@ -353,11 +538,18 @@ class PackedStage3StagingController:
         draft_rows: StagingRows | None = None,
         draft_sliding_window: int | None = None,
         draft_block_translator: Callable[[Sequence[int], str], list[int]] | None = None,
+        small_lane_rows: int = 0,
+        small_lane_max_pages: int = 0,
+        all_gather: ShmObjectAllGather | None = None,
     ) -> None:
         if chunk_max <= 0:
             raise ValueError(f"chunk_max must be positive, got {chunk_max}")
         if slice_pages < 0:
             raise ValueError(f"slice_pages must be non-negative, got {slice_pages}")
+        if small_lane_rows < 0 or small_lane_max_pages < 0:
+            raise ValueError(
+                "small_lane_rows and small_lane_max_pages must be non-negative"
+            )
         draft_args = (draft_tag, draft_staging, draft_rows, draft_sliding_window)
         if any(arg is not None for arg in draft_args) and not all(
             arg is not None for arg in draft_args
@@ -380,10 +572,58 @@ class PackedStage3StagingController:
         self.draft_rows = draft_rows
         self.draft_sliding_window = draft_sliding_window
         self.draft_block_translator = draft_block_translator
+        # Optional deterministic 2-lane static partition for unsliced producers:
+        # disjoint small/large row pools eliminate HoL blocking behind giant
+        # requests with zero cross-rank collectives and zero AB-BA risk.
+        self._small_rows: _RowSubsetPool | None = None
+        self._small_draft_rows: _RowSubsetPool | None = None
+        self._small_row_ids: frozenset[int] = frozenset()
+        self._small_draft_row_ids: frozenset[int] = frozenset()
+        self._small_lane_max_pages = 0
+        self._large_lane_capacity = int(rows.num_rows)
+        if small_lane_rows > 0:
+            if self.slice_pages > 0:
+                raise ValueError("small_lane_rows requires unsliced staging")
+            if small_lane_rows >= int(rows.num_rows):
+                raise ValueError(
+                    f"small_lane_rows ({small_lane_rows}) must be < "
+                    f"rows.num_rows ({rows.num_rows})"
+                )
+            large_lane_capacity = int(rows.num_rows) - int(small_lane_rows)
+            if (
+                small_lane_max_pages <= 0
+                or small_lane_max_pages > small_lane_rows
+                or small_lane_max_pages >= large_lane_capacity
+            ):
+                raise ValueError(
+                    f"small_lane_max_pages ({small_lane_max_pages}) must be in "
+                    f"[1, min({small_lane_rows}, {large_lane_capacity - 1})]"
+                )
+            if draft_rows is not None and int(draft_rows.num_rows) != int(
+                rows.num_rows
+            ):
+                raise ValueError(
+                    "small_lane_rows requires draft_rows.num_rows == rows.num_rows"
+                )
+            small_ids = rows.take(small_lane_rows)
+            assert small_ids is not None
+            self._small_rows = _RowSubsetPool(small_ids)
+            self._small_row_ids = frozenset(small_ids)
+            if draft_rows is not None:
+                small_draft_ids = draft_rows.take(small_lane_rows)
+                assert small_draft_ids is not None
+                self._small_draft_rows = _RowSubsetPool(small_draft_ids)
+                self._small_draft_row_ids = frozenset(small_draft_ids)
+            self._small_lane_max_pages = int(small_lane_max_pages)
+            self._large_lane_capacity = large_lane_capacity
         self.send_rows: dict[str, list[int]] = {}
         self.draft_send_rows: dict[str, list[int]] = {}
         self.pending_sends: deque[tuple[str, Any]] = deque()
+        self._small_pending_sends: deque[tuple[str, Any]] = deque()
         self.pending_send_ids: set[str] = set()
+        self._all_gather = (
+            all_gather if all_gather is not None else ShmObjectAllGather()
+        )
         # Async producer packs enqueued on the TPU stream awaiting fence
         # retirement before controller registration:
         # deque of (prepared_items, fence_event).
@@ -423,11 +663,35 @@ class PackedStage3StagingController:
 
     @property
     def num_pending_sends(self) -> int:
-        return len(self.pending_sends)
+        return len(self.pending_sends) + len(self._small_pending_sends)
 
     @property
     def has_pending_sends(self) -> bool:
-        return bool(self.pending_sends)
+        return bool(self.pending_sends or self._small_pending_sends)
+
+    def iter_pending_sends(self) -> Iterable[tuple[str, Any]]:
+        yield from self._small_pending_sends
+        yield from self.pending_sends
+
+    def _give_send_rows(self, rows: Sequence[int]) -> None:
+        if self._small_rows is not None and rows and rows[0] in self._small_row_ids:
+            self._small_rows.give(rows)
+        else:
+            self.rows.give(rows)
+
+    def _give_draft_send_rows(self, rows: Sequence[int]) -> None:
+        if (
+            self._small_draft_rows is not None
+            and rows
+            and rows[0] in self._small_draft_row_ids
+        ):
+            self._small_draft_rows.give(rows)
+        elif self.draft_rows is not None:
+            self.draft_rows.give(rows)
+
+    def all_gather_objects(self, tp_group: Any, obj: Any) -> list[Any]:
+        """Gather ``obj`` from every rank in ``tp_group`` via ``_all_gather``."""
+        return self._all_gather(tp_group, obj)
 
     @property
     def has_packing_sends(self) -> bool:
@@ -454,20 +718,20 @@ class PackedStage3StagingController:
     def release_send_rows(self, req_id: str) -> None:
         rows = self.send_rows.pop(req_id, None)
         if rows is not None:
-            self.rows.give(rows)
+            self._give_send_rows(rows)
         draft_rows = self.draft_send_rows.pop(req_id, None)
         if draft_rows is not None and self.draft_rows is not None:
-            self.draft_rows.give(draft_rows)
+            self._give_draft_send_rows(draft_rows)
 
     def return_unregistered_send_rows(
         self, src_rows: Sequence[int], pool_spans: Sequence[PoolSpanRegistration]
     ) -> None:
         """Return target (and optional SWA draft) send rows on pre-register failure."""
-        self.rows.give(src_rows)
+        self._give_send_rows(src_rows)
         if self.draft_rows is not None and self.draft_tag is not None:
             for reg in pool_spans:
                 if reg.tag == self.draft_tag:
-                    self.draft_rows.give(list(reg.block_ids))
+                    self._give_draft_send_rows(list(reg.block_ids))
                     break
 
     @property
@@ -475,7 +739,7 @@ class PackedStage3StagingController:
         """Maximum target rows a single staged transfer may touch."""
         if self.slice_pages > 0:
             return min(self.num_rows, self.slice_pages)
-        return self.num_rows
+        return self._large_lane_capacity
 
     def load_fits(
         self,
@@ -517,8 +781,16 @@ class PackedStage3StagingController:
         targets = set(slice_ids) & self.pending_send_ids
         if not targets:
             return []
-        kept: deque[tuple[str, Any]] = deque()
         dropped: list[_PackedSendSlice] = []
+        kept_small: deque[tuple[str, Any]] = deque()
+        for req_id, req_meta in self._small_pending_sends:
+            if req_id in targets:
+                self.pending_send_ids.discard(req_id)
+                dropped.append(req_meta)
+            else:
+                kept_small.append((req_id, req_meta))
+        self._small_pending_sends = kept_small
+        kept: deque[tuple[str, Any]] = deque()
         for req_id, req_meta in self.pending_sends:
             if req_id in targets:
                 self.pending_send_ids.discard(req_id)
@@ -600,11 +872,16 @@ class PackedStage3StagingController:
                         logical_block_tokens,
                     )
                     draft_need = num_pages - first_swa
-                    if draft_need > self.draft_num_rows:
+                    max_draft = (
+                        self._large_lane_capacity
+                        if self._small_draft_rows is not None
+                        else self.draft_num_rows
+                    )
+                    if draft_need > max_draft:
                         raise ValueError(
                             "Stage-3 draft packed send for "
                             f"req_id={s.slice_req_id} needs {draft_need} draft "
-                            f"staging rows, exceeding capacity {self.draft_num_rows}"
+                            f"staging rows, exceeding capacity {max_draft}"
                         )
                 terminal = terminal_sends.get(s.slice_req_id)
                 if terminal is not None:
@@ -648,7 +925,7 @@ class PackedStage3StagingController:
                     any_known = True
                     continue
                 if s.slice_req_id in self.pending_send_ids:
-                    for pending_id, pending_meta in self.pending_sends:
+                    for pending_id, pending_meta in self.iter_pending_sends():
                         if pending_id != s.slice_req_id:
                             continue
                         pending_ids = tuple(
@@ -684,7 +961,13 @@ class PackedStage3StagingController:
                         s.slice_req_id for s in plan.slices
                     )
         for entry in staged_entries:
-            self.pending_sends.append((entry.slice_req_id, entry))
+            if (
+                self._small_rows is not None
+                and len(entry.local_block_ids) <= self._small_lane_max_pages
+            ):
+                self._small_pending_sends.append((entry.slice_req_id, entry))
+            else:
+                self.pending_sends.append((entry.slice_req_id, entry))
             self.pending_send_ids.add(entry.slice_req_id)
         return multi_slice_groups
 
@@ -719,9 +1002,9 @@ class PackedStage3StagingController:
             self.packing_send_ids.pop(item.req_id, None)
             if return_rows:
                 self.cancelled_packing_send_ids.discard(item.req_id)
-                self.rows.give(item.src_rows)
+                self._give_send_rows(item.src_rows)
                 if item.draft_src_rows is not None and self.draft_rows is not None:
-                    self.draft_rows.give(item.draft_src_rows)
+                    self._give_draft_send_rows(item.draft_src_rows)
 
     def _register_packed_send_batch(
         self,
@@ -733,9 +1016,9 @@ class PackedStage3StagingController:
         for idx, item in enumerate(prepared):
             if item.req_id in self.cancelled_packing_send_ids:
                 self.cancelled_packing_send_ids.discard(item.req_id)
-                self.rows.give(item.src_rows)
+                self._give_send_rows(item.src_rows)
                 if item.draft_src_rows is not None and self.draft_rows is not None:
-                    self.draft_rows.give(item.draft_src_rows)
+                    self._give_draft_send_rows(item.draft_src_rows)
                 continue
             try:
                 registered = register_one(
@@ -751,18 +1034,18 @@ class PackedStage3StagingController:
                 # registration if register_one failed after registering.
                 for rem in prepared[idx + 1 :]:
                     self.cancelled_packing_send_ids.discard(rem.req_id)
-                    self.rows.give(rem.src_rows)
+                    self._give_send_rows(rem.src_rows)
                     if rem.draft_src_rows is not None and self.draft_rows is not None:
-                        self.draft_rows.give(rem.draft_src_rows)
+                        self._give_draft_send_rows(rem.draft_src_rows)
                 raise
             if registered:
                 self.send_rows[item.req_id] = item.src_rows
                 if item.draft_src_rows is not None:
                     self.draft_send_rows[item.req_id] = item.draft_src_rows
             else:
-                self.rows.give(item.src_rows)
+                self._give_send_rows(item.src_rows)
                 if item.draft_src_rows is not None and self.draft_rows is not None:
-                    self.draft_rows.give(item.draft_src_rows)
+                    self._give_draft_send_rows(item.draft_src_rows)
 
     def drain_packing_sends(
         self,
@@ -832,7 +1115,7 @@ class PackedStage3StagingController:
         registration referencing ``src_rows``; any subsequent unattempted batch
         rows are always returned to ``self.rows``.
         """
-        if not self.pending_sends:
+        if not self.has_pending_sends:
             return
         logical_block_tokens = page_tokens * src_dcp_size
         if self.has_draft_swa and draft_row_bytes <= 0:
@@ -843,39 +1126,57 @@ class PackedStage3StagingController:
         batch: list[
             tuple[str, Any, tuple[int, ...], list[int], int, list[int] | None]
         ] = []
-        while self.pending_sends:
-            req_id, req_meta = self.pending_sends[0]
-            scheduler_ids = tuple(
-                int(block_id) for block_id in req_meta.local_block_ids
+        lanes: list[tuple[deque[tuple[str, Any]], Any, Any]] = []
+        if self._small_rows is not None:
+            lanes.append(
+                (self._small_pending_sends, self._small_rows, self._small_draft_rows)
             )
-            num_tokens = int(req_meta.num_tokens or 0)
-            src_rows = self.rows.take(len(scheduler_ids))
-            if src_rows is None:
-                break
-            first_swa = 0
-            draft_src_rows: list[int] | None = None
-            wants_draft = (
-                self.draft_rows is not None
-                and self.draft_sliding_window is not None
-                and (not isinstance(req_meta, _PackedSendSlice) or req_meta.has_draft)
-            )
-            if wants_draft:
-                assert self.draft_rows is not None
-                assert self.draft_sliding_window is not None
-                from vllm_torchtpu.offload.draft_swa import draft_swa_live_block_slice
-
-                first_swa, num_pages = draft_swa_live_block_slice(
-                    num_tokens, self.draft_sliding_window, logical_block_tokens
+        lanes.append((self.pending_sends, self.rows, self.draft_rows))
+        for queue, target_pool, draft_pool in lanes:
+            while queue:
+                req_id, req_meta = queue[0]
+                scheduler_ids = tuple(
+                    int(block_id) for block_id in req_meta.local_block_ids
                 )
-                draft_src_rows = self.draft_rows.take(num_pages - first_swa)
-                if draft_src_rows is None:
-                    self.rows.give(src_rows)
+                num_tokens = int(req_meta.num_tokens or 0)
+                src_rows = target_pool.take(len(scheduler_ids))
+                if src_rows is None:
                     break
-            self.pending_sends.popleft()
-            self.pending_send_ids.discard(req_id)
-            batch.append(
-                (req_id, req_meta, scheduler_ids, src_rows, first_swa, draft_src_rows)
-            )
+                first_swa = 0
+                draft_src_rows: list[int] | None = None
+                wants_draft = (
+                    draft_pool is not None
+                    and self.draft_sliding_window is not None
+                    and (
+                        not isinstance(req_meta, _PackedSendSlice) or req_meta.has_draft
+                    )
+                )
+                if wants_draft:
+                    assert draft_pool is not None
+                    assert self.draft_sliding_window is not None
+                    from vllm_torchtpu.offload.draft_swa import (
+                        draft_swa_live_block_slice,
+                    )
+
+                    first_swa, num_pages = draft_swa_live_block_slice(
+                        num_tokens, self.draft_sliding_window, logical_block_tokens
+                    )
+                    draft_src_rows = draft_pool.take(num_pages - first_swa)
+                    if draft_src_rows is None:
+                        target_pool.give(src_rows)
+                        break
+                queue.popleft()
+                self.pending_send_ids.discard(req_id)
+                batch.append(
+                    (
+                        req_id,
+                        req_meta,
+                        scheduler_ids,
+                        src_rows,
+                        first_swa,
+                        draft_src_rows,
+                    )
+                )
 
         if not batch:
             return
@@ -959,9 +1260,9 @@ class PackedStage3StagingController:
                 self.sync_staging()
         except Exception:
             for _, _, _, src_rows, _, draft_src_rows in batch:
-                self.rows.give(src_rows)
+                self._give_send_rows(src_rows)
                 if draft_src_rows is not None and self.draft_rows is not None:
-                    self.draft_rows.give(draft_src_rows)
+                    self._give_draft_send_rows(draft_src_rows)
             raise
 
         if asynchronous:
@@ -986,6 +1287,8 @@ class PackedStage3StagingController:
         logical_block_tokens: int = 0,
     ) -> bool:
         """Queue a consumer load if ``local_blocks`` fits staging capacity."""
+        if self._small_rows is not None:
+            raise ValueError("small_lane_rows is only supported for producer sends")
         if not self.load_fits(
             req_meta=req_meta,
             local_blocks=local_blocks,
@@ -1126,10 +1429,7 @@ class PackedStage3StagingController:
         self.local_retired.clear()
         if tp_group is not None:
             world_size = int(tp_group.world_size)
-            all_deltas: list[dict[str, bool] | None] = [None] * world_size
-            torch.distributed.all_gather_object(
-                all_deltas, delta, group=tp_group.cpu_group
-            )
+            all_deltas = self.all_gather_objects(tp_group, delta)
             rank_deltas = [d or {} for d in all_deltas]
         else:
             world_size = 1
@@ -1298,6 +1598,8 @@ class PackedStage3StagingController:
     ) -> set[str]:
         """Allocate TP-synchronized staging rows for queued consumer loads and
         dispatch them. Must be called at a TP-wide step boundary."""
+        if self._small_rows is not None:
+            raise ValueError("small_lane_rows is only supported for producer sends")
         self.sync_consumer_retirements(
             tp_group=tp_group,
             tp_rank=tp_rank,
