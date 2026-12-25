@@ -174,8 +174,7 @@ def _barrier_before_kv_connector_registration() -> None:
     `ReshardStore`'s `_wait_for_address_ready` timeout while slower ranks are
     still compiling.
     """
-    if (cpu_group := _world_cpu_group()) is not None:
-        torch.distributed.barrier(group=cpu_group)
+    utils.world_barrier("KV connector registration")
 
 
 # TODO(https://github.com/pytorch/pytorch/issues/206390): Remove this constant,
