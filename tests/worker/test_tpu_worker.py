@@ -2215,6 +2215,52 @@ class TestRaidenRLWeightSync:
 
         assert isinstance(worker.weight_transfer_engine, RaidenWeightTransferEngine)
 
+    @pytest.mark.parametrize("with_engine", [False, True])
+    def test_tunix_raiden_rpc_lifecycle(self, with_engine):
+        _, worker = self._make_raiden_worker(tp_size=1, with_engine=with_engine)
+        worker.devices = [torch.device("cpu")]
+        original = worker.weight_transfer_engine
+        sync = MagicMock(delta_enabled=False, auto_h2d=False)
+        sync.metadata_dict.return_value = {"unit": {"job_replica_id": "0"}}
+        sync.metrics.return_value = {"last_h2d_time_ms": 1.0}
+        with (
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_world_size",
+                return_value=1,
+            ),
+            patch(
+                "vllm_torchtpu.worker.tpu_worker.get_tensor_model_parallel_rank",
+                return_value=0,
+            ),
+            patch(
+                "vllm_torchtpu.weight_sync.raiden_worker_sync.RaidenWorkerSync",
+                return_value=sync,
+            ) as factory,
+        ):
+            metadata = worker.bind_raiden_sync(2, 8, "replica_0", auto_h2d=False)
+        if with_engine:
+            assert worker.weight_transfer_engine is original
+        assert factory.call_args.kwargs["worker_index"] == 2
+        assert factory.call_args.kwargs["parallelism"] == 8
+        assert factory.call_args.kwargs["job_name"] == "replica_0"
+        assert factory.call_args.kwargs["auto_h2d"] is False
+        assert (
+            worker.get_raiden_metadata() == metadata == sync.metadata_dict.return_value
+        )
+        with pytest.raises(NotImplementedError, match="KV cache"):
+            worker.start_weight_update(free_kv_cache=True)
+        with pytest.raises(RuntimeError, match="start_weight_update"):
+            worker.raiden_h2d(uuid=7)
+        worker.start_weight_update(free_kv_cache=False)
+        assert worker.raiden_h2d(uuid=7) == {}
+        sync.h2d.assert_called_once_with(uuid=7)
+        assert worker.raiden_metrics() == sync.metrics.return_value
+        sync.check_bound_ptrs_unchanged.reset_mock()
+        worker.refresh_model_state_leaves()
+        sync.check_bound_ptrs_unchanged.assert_called_once_with()
+        worker.finish_weight_update()
+        assert not worker.has_incomplete_weight_update()
+
     def test_unconfigured_worker_rejects_weight_transfer_rpcs(self):
         _, worker = self._make_raiden_worker(tp_size=1, with_engine=False)
         assert not worker.has_incomplete_weight_update()

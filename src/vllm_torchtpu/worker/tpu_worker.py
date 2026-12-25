@@ -71,6 +71,8 @@ from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
 if TYPE_CHECKING:
+    from vllm.config.weight_transfer import WeightTransferConfig
+
     from vllm_torchtpu.weight_sync.raiden_worker_sync import (
         RaidenWeightTransferEngine,
     )
@@ -1152,25 +1154,7 @@ class TPUWorker(WorkerBase):
         _release_free_host_heap()
         weight_transfer_config = self.vllm_config.weight_transfer_config
         if weight_transfer_config is not None:
-            from vllm.distributed.weight_transfer import WeightTransferEngineFactory
-
-            from vllm_torchtpu.platforms.tpu_platform import (
-                _register_tpu_weight_transfer_engines,
-            )
-
-            # Spawned worker processes do not re-run check_and_update_config(),
-            # so ensure TPU engines are registered in this process's factory.
-            _register_tpu_weight_transfer_engines()
-            wt_device = self.devices[0] if self.devices else torch.device("tpu")
-            engine = WeightTransferEngineFactory.create_engine(
-                weight_transfer_config,
-                self.vllm_config,
-                wt_device,
-                self.model_runner.get_model(),
-            )
-            self.weight_transfer_engine = self._ensure_raiden_weight_transfer_engine(
-                engine, shutdown_on_error=True
-            )
+            self._create_weight_transfer_engine(weight_transfer_config)
         # Switch to the serving thread count right after weight loading so
         # profile_run(), initialize_kv_cache(), and capture_model() all trace
         # under the runtime GLOBAL_STATE guard.
@@ -1340,6 +1324,29 @@ class TPUWorker(WorkerBase):
     # Upstream vLLM WeightTransferEngine lifecycle hooks
     # ------------------------------------------------------------------
 
+    def _create_weight_transfer_engine(
+        self, weight_transfer_config: "WeightTransferConfig"
+    ) -> None:
+        from vllm.distributed.weight_transfer import WeightTransferEngineFactory
+
+        from vllm_torchtpu.platforms.tpu_platform import (
+            _register_tpu_weight_transfer_engines,
+        )
+
+        # Spawned worker processes do not re-run check_and_update_config(),
+        # so ensure TPU engines are registered in this process's factory.
+        _register_tpu_weight_transfer_engines()
+        wt_device = self.devices[0] if self.devices else torch.device("tpu")
+        engine = WeightTransferEngineFactory.create_engine(
+            weight_transfer_config,
+            self.vllm_config,
+            wt_device,
+            self.model_runner.get_model(),
+        )
+        self.weight_transfer_engine = self._ensure_raiden_weight_transfer_engine(
+            engine, shutdown_on_error=True
+        )
+
     @staticmethod
     def _ensure_raiden_weight_transfer_engine(
         engine: Any, *, shutdown_on_error: bool = False
@@ -1395,8 +1402,10 @@ class TPUWorker(WorkerBase):
             return False
         return self._require_weight_transfer_engine().has_incomplete_weight_update
 
-    def start_weight_update(self) -> None:
-        """Open a weight update session on the configured transfer engine."""
+    def start_weight_update(self, *, free_kv_cache: bool = False) -> None:
+        """Open an in-place update; Tunix normally keeps KV buffers allocated."""
+        if free_kv_cache:
+            raise NotImplementedError("Raiden does not support freeing the KV cache.")
         self._require_weight_transfer_engine().start_weight_update()
 
     def update_weights(
@@ -1428,6 +1437,47 @@ class TPUWorker(WorkerBase):
     def get_weight_transfer_checksums(self) -> dict[str, float | int]:
         """Return post-H2D verification checksums from the transfer engine."""
         return self._require_weight_transfer_engine().last_checksums
+
+    # Compatibility RPCs for Tunix VllmSampler until it uses the native
+    # weight-transfer RPCs. Keep one engine and one update lifecycle.
+    def bind_raiden_sync(
+        self,
+        worker_index: int = 0,
+        parallelism: int = 4,
+        job_name: str = "rollout",
+        auto_h2d: bool | None = None,
+        delta_layers: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Bind a legacy caller that selects the backend at RPC time."""
+        if self.weight_transfer_engine is None:
+            from vllm.config.weight_transfer import WeightTransferConfig
+
+            self._create_weight_transfer_engine(WeightTransferConfig(backend="raiden"))
+        self.init_weight_transfer_engine(
+            {
+                "worker_index": worker_index,
+                "parallelism": parallelism,
+                "job_name": job_name,
+                "auto_h2d": auto_h2d,
+                "delta_layers": delta_layers,
+            }
+        )
+        return self.get_weight_transfer_metadata()
+
+    def get_raiden_metadata(self) -> dict[str, Any]:
+        return self.get_weight_transfer_metadata()
+
+    def raiden_h2d(self, uuid: int) -> dict[str, float | int]:
+        """Commit a generation inside the sampler's open update session."""
+        self.update_weights({"uuid": uuid})
+        return self.get_weight_transfer_checksums()
+
+    def raiden_metrics(self) -> dict[str, Any]:
+        return self.get_weight_transfer_metrics()
+
+    def refresh_model_state_leaves(self) -> None:
+        """Torch updates in place; verify the bound storage is still live."""
+        self._require_weight_transfer_engine().check_bound_ptrs_unchanged()
 
     def get_weight_mesh_shapes(self) -> dict[str, list[int]]:
         """Return {parameter_name: mesh_shape} for all bindable weights.
