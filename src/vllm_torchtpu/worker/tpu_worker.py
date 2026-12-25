@@ -1218,6 +1218,7 @@ class TPUWorker(WorkerBase):
                 cpu_pinning.apply(self.rank, self.local_rank)
         # After warm-up, whose routes the counts file leaves out.
         moe_routing_counts.start_writing()
+        self.model_runner.warmup_done = True
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
