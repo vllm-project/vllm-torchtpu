@@ -398,3 +398,25 @@ def test_connector_probe_failure_disables_probe():
     s._paw_probe = _Broken()
     assert s._prefix_warmth(r1) == 100
     assert s._paw_probe is None
+
+
+def test_prefix_aware_srpt_scheduler_chains_both_layers():
+    from vllm_torchtpu.core.experimental.srpt_prefill_scheduler import (
+        PrefixAwareSrptScheduler,
+        SrptPrefillScheduler,
+    )
+
+    now = time.time()
+    cold = _make_request("cold", num_tokens=1000, arrival_time=now - 10)
+    warm = _make_request("warm", num_tokens=1000, arrival_time=now - 5)
+    seen_order = []
+
+    def srpt_schedule(self, throttle_prefills=False):
+        seen_order.append(([r.request_id for r in self.waiting], throttle_prefills))
+
+    s = _make_scheduler([cold, warm], {"cold": 0, "warm": 800})
+    s.__class__ = PrefixAwareSrptScheduler
+    with patch.object(SrptPrefillScheduler, "schedule", srpt_schedule):
+        s.schedule()
+    # PAW reorders waiting warm-first before SrptPrefillScheduler.schedule runs.
+    assert seen_order == [(["warm", "cold"], False)]
