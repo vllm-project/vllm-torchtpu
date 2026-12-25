@@ -243,6 +243,29 @@ def test_split_forward_matches_vllm_forward(monkeypatch, armed):
     assert [g.shape[0] for g in gathered] == [rows] * (len(model.layers) + 1)
 
 
+def test_patched_forward_routes_by_bucket_without_a_closure(monkeypatch, armed):
+    """The installed forward has no closure, which `lean_forward.lean_function`
+    refuses (the served host loop then rebuilds ~900 graph inputs per step
+    through Dynamo's code), and sends only split buckets to `forward`."""
+    stock = sequence_parallel._ORIGINAL_FORWARD or nemotron_h.NemotronHModel.forward
+    monkeypatch.setattr(sequence_parallel, "_ORIGINAL_FORWARD", None)
+    monkeypatch.setattr(nemotron_h.NemotronHModel, "forward", stock)
+    calls = []
+    original = nemotron_h.NemotronHModel.forward
+    sequence_parallel.patch_model_forward()
+    patched = nemotron_h.NemotronHModel.forward
+    assert patched is not original
+    assert patched.__closure__ is None and not patched.__code__.co_freevars
+
+    monkeypatch.setattr(
+        sequence_parallel, "_ORIGINAL_FORWARD", lambda *a: calls.append("stock")
+    )
+    monkeypatch.setattr(sequence_parallel, "forward", lambda *a: calls.append("split"))
+    for tokens in (16, 1024):
+        patched(None, torch.zeros(tokens, dtype=torch.long), None)
+    assert calls == ["stock", "split"]
+
+
 def test_split_forward_refuses_without_the_installed_all_reduce(monkeypatch, armed):
     monkeypatch.setattr(tpu_communicator, "installed_model_all_reduce", lambda: None)
 

@@ -312,6 +312,20 @@ def forward(
     return normed
 
 
+def _model_forward(
+    self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None
+):
+    """`NemotronHModel.forward` as `patch_model_forward` installs it: a module
+    function, since the lean AOT forward (`compilation/lean_forward`) only
+    rewrites a transformed forward without a closure."""
+    tokens = input_ids if input_ids is not None else inputs_embeds
+    if not shards_rows(tokens.shape[0]):
+        return _ORIGINAL_FORWARD(
+            self, input_ids, positions, intermediate_tensors, inputs_embeds
+        )
+    return forward(self, input_ids, inputs_embeds)
+
+
 def patch_model_forward() -> None:
     """Route `NemotronHModel.forward` to `forward` on the buckets
     `shards_rows` admits. vLLM compiles that method as one unit and the
@@ -321,17 +335,6 @@ def patch_model_forward() -> None:
 
     if _ORIGINAL_FORWARD is not None:
         return
-    original = _ORIGINAL_FORWARD = NemotronHModel.forward
-
-    @functools.wraps(original)
-    def _forward(
-        self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None
-    ):
-        tokens = input_ids if input_ids is not None else inputs_embeds
-        if not shards_rows(tokens.shape[0]):
-            return original(
-                self, input_ids, positions, intermediate_tensors, inputs_embeds
-            )
-        return forward(self, input_ids, inputs_embeds)
-
-    NemotronHModel.forward = _forward
+    _ORIGINAL_FORWARD = NemotronHModel.forward
+    functools.update_wrapper(_model_forward, _ORIGINAL_FORWARD)
+    NemotronHModel.forward = _model_forward
