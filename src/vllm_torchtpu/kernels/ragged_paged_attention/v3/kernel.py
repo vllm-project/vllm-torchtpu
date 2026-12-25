@@ -423,6 +423,15 @@ def _ragged_paged_attention_kernel_loop(
     kv_q_gap = kv_len - q_len
     cur_seq_start_bkv_idx = 0
     next_seq_start_bkv_idx = 0
+    # Sliding-window decode with several chunks per fetch block: skip the
+    # chunks before the window and do not fetch their pages. Other cases and
+    # one chunk per fetch block compile as before.
+    skip_chunks_before_window = (
+        case == RpaCase.DECODE
+        and sliding_window is not None
+        and not kv_update_only
+        and bkv_csz < bkv_sz
+    )
 
     if kv_update_only or sliding_window is not None:
         next_seq_idx = jnp.minimum(seq_idx + 1, end_seq_idx - 1)
@@ -609,6 +618,15 @@ def _ragged_paged_attention_kernel_loop(
         bkv_sz_frm_new = jnp.minimum(bkv_sz - bkv_sz_frm_cache, kv_left_frm_new)
         page_indices_offset = seq_idx * pages_per_seq + kv_p_start
 
+        # Pages before the first chunk the compute loop reads (whole pages,
+        # since bkv_csz is a page multiple).
+        skip_sz = 0
+        if skip_chunks_before_window:
+            first_visible = jnp.maximum(
+                kv_len - q_len - sliding_window + 1 - kv_len_start, 0
+            )
+            skip_sz = jnp.minimum(first_visible // bkv_csz * bkv_csz, bkv_sz_frm_cache)
+
         debug_print(
             f"[RPA debug] -----------{'wait' if wait else 'start'}_fetch_bkv-----------"
         )
@@ -635,6 +653,8 @@ def _ragged_paged_attention_kernel_loop(
             for i in range(0 if kv_update_only else bkv_p):
                 # Ensure only effective kvs are copied.
                 sz = jnp.clip(kv_left_frm_cache - i * page_size, 0, page_size)
+                if skip_chunks_before_window:
+                    sz = jnp.where((i + 1) * page_size <= skip_sz, 0, sz)
                 # If the page index is out of bound, we set page_idx to the last page.
                 # And there will be no copy since sz will be 0.
                 page_idx = jnp.minimum(page_indices_offset + i, num_page_indices - 1)
@@ -655,9 +675,10 @@ def _ragged_paged_attention_kernel_loop(
                 wait,
             )
         else:
+            # Skipped pages sent no bytes.
             fetched_sz = bkv_sz_frm_new
             if not kv_update_only:
-                fetched_sz += bkv_sz_frm_cache
+                fetched_sz += bkv_sz_frm_cache - skip_sz
             dst = vmem_ref.at[pl.ds(0, fetched_sz)]
             _async_copy(
                 src=dst,
@@ -1036,7 +1057,15 @@ def _ragged_paged_attention_kernel_loop(
 
                 num_loops = cdiv(effective_bkv_sz, bkv_csz)
 
-                @pl.loop(0, num_loops, unroll=False)
+                # Never earlier than the pages skipped in _fetch_bkv.
+                start_loop = 0
+                if skip_chunks_before_window:
+                    first_visible_kv = jnp.maximum(
+                        processed_q_len - sliding_window + 1 - processed_kv_len, 0
+                    )
+                    start_loop = jnp.minimum(first_visible_kv // bkv_csz, num_loops)
+
+                @pl.loop(start_loop, num_loops, unroll=False)
                 def attention_loop(idx):
                     prev_lm_slice = None
                     prev_p = None
@@ -1578,6 +1607,35 @@ def static_validate_inputs(
     del v_scale
 
 
+_DECODE_BKV_CSZ = 512
+
+
+def _whole_chunks(bkv_sz: int, bkv_csz: int) -> tuple[int, int]:
+    """(bkv_csz, bkv_sz) with the chunk at most the fetch block and the fetch
+    block rounded down to whole chunks, so ``bkv_sz % bkv_csz == 0``."""
+    bkv_csz = min(bkv_csz, bkv_sz)
+    return bkv_csz, bkv_sz // bkv_csz * bkv_csz
+
+
+def _decode_compute_block(
+    bkv_sz: int, page_size: int, kv_packing: int = 2
+) -> tuple[int, int]:
+    """(bkv_csz, bkv_sz) for v6 decode: a page-aligned chunk of at most
+    _DECODE_BKV_CSZ tokens for 16-bit KV, twice that for 8-bit KV (512 fp8
+    tokens per chunk made long-context decode slower), at least one page.
+    Sub-8-bit KV is untimed and stays at the 8-bit chunk."""
+    tokens = _DECODE_BKV_CSZ * min(max(1, kv_packing // 2), 2)
+    bkv_csz = max(page_size, tokens // page_size * page_size)
+    return _whole_chunks(align_to(bkv_sz, page_size), bkv_csz)
+
+
+def _cap_kv_block(bs: dict[str, int], cap_tokens: int) -> tuple[int, int, int, int]:
+    """(bq_sz, bkv_sz, bq_csz, bkv_csz) with the fetch block capped at
+    ``cap_tokens`` (a page multiple) and kept a multiple of the chunk."""
+    bkv_csz, bkv_sz = _whole_chunks(min(bs["bkv_sz"], cap_tokens), bs["bkv_csz"])
+    return (bs["bq_sz"], bkv_sz, bs["bq_csz"], bkv_csz)
+
+
 def get_default_block_sizes(
     q_dtype,
     kv_dtype,
@@ -1615,7 +1673,14 @@ def get_default_block_sizes(
                 bq_sz = 1
                 bkv_sz = min(min_bkv_sz_to_peak, max_kv)
                 bq_csz = 1
-                bkv_csz = min(min_bkv_sz_to_peak, max_kv)
+                if tpu_version == 6:
+                    # Large fetch block, small compute chunks: the loop stops
+                    # at kv_len only at a chunk boundary. v5 is untimed.
+                    bkv_csz, bkv_sz = _decode_compute_block(
+                        bkv_sz, page_size, kv_packing
+                    )
+                else:
+                    bkv_csz = bkv_sz
             else:
                 bq_sz = min(1024 // num_q_heads_per_kv_head, max_q // 2)
                 bkv_sz = min(1024, max_kv)
