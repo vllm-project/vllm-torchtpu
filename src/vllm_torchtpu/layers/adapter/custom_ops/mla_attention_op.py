@@ -361,7 +361,7 @@ def _mla_q_prep_op(rope_dim: int):
 
 
 @cache
-def _mla_qb_q_prep_op(rope_dim: int):
+def _mla_qb_q_prep_op(rope_dim: int, scheduling_group_id: int | None):
     """`kernels.mla.q_prep.mla_qb_q_prep` as a torch op:
     `(q_c, w_q, w_scale, W_UK_T, cos_sin)`."""
 
@@ -373,7 +373,13 @@ def _mla_qb_q_prep_op(rope_dim: int):
         cos_sin: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
         return q_prep.mla_qb_q_prep(
-            q_c, w_q, w_scale, w_uk_t, cos_sin, rope_dim=rope_dim
+            q_c,
+            w_q,
+            w_scale,
+            w_uk_t,
+            cos_sin,
+            rope_dim=rope_dim,
+            scheduling_group_id=scheduling_group_id,
         )
 
     def fake(
@@ -389,9 +395,19 @@ def _mla_qb_q_prep_op(rope_dim: int):
             q_c.new_empty(q_c.shape[0], num_heads, rope_dim),
         )
 
-    op = pallas.jax_op(f"pallas::mla_qb_q_prep_rope{rope_dim}", core)
+    group = "" if scheduling_group_id is None else f"_g{scheduling_group_id}"
+    op = pallas.jax_op(f"pallas::mla_qb_q_prep_rope{rope_dim}{group}", core)
     op.register_fake(fake)
     return op
+
+
+def topk_partner_scheduling_group_id(indexer_cache_prefix: str) -> int:
+    """The XLA scheduling group of the indexer top-k on the SparseCore whose
+    K cache is `indexer_cache_prefix`, which the layer's q prep kernel joins
+    so it runs while the top-k sorts."""
+    return streamidx_config.slot_partner_scheduling_group_id(
+        streamidx_config.layer_scheduling_group_slot(indexer_cache_prefix)
+    )
 
 
 def _per_channel_fp8_weights(
@@ -639,6 +655,8 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         scheduling_group_slot = streamidx_config.layer_scheduling_group_slot(
             self.k_cache.prefix
         )
+        # The wrapper puts the layer's q prep kernel in this top-k's group.
+        topk_partner_group_id = topk_partner_scheduling_group_id(self.k_cache.prefix)
 
         def _streamidx_topk_jax(
             q_bytes: jax.Array,  # uint8 view of fp8 q [num_tokens, H, D]
@@ -701,6 +719,13 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
                 chunk_tokens=chunk_tokens,
                 scheduling_group_slot=streamidx_config.chunked_scheduling_group_slot(
                     scheduling_group_slot, q.shape[0], chunk_tokens
+                ),
+                # A pipelined call may put its top-k under the early exit's
+                # cond, which XLA cannot group with work outside it.
+                last_topk_scheduling_group_id=(
+                    topk_partner_group_id
+                    if streamidx_config.num_chunks(q.shape[0], chunk_tokens) == 1
+                    else None
                 ),
             )
             return cache_kv, topk_indices
@@ -1332,6 +1357,9 @@ class VllmTPUMLAAttention(MLAAttention):
         # Set once the weights are final (`process_weights_after_loading`).
         self.fuses_q_prep = False
         self.q_prep_op = None
+        self.qb_q_prep_op = None
+        # Set by the wrapper when its indexer runs a top-k in this layer.
+        self.q_prep_scheduling_group_id: int | None = None
 
     def _gather_dcp_qrep_weights(self) -> None:
         """Query replication attends with the whole DCP group's heads, so the
@@ -1465,7 +1493,9 @@ class VllmTPUMLAAttention(MLAAttention):
             _mla_q_prep_op(self.qk_rope_head_dim) if self.fuses_q_prep else None
         )
         self.qb_q_prep_op = (
-            _mla_qb_q_prep_op(self.qk_rope_head_dim) if self.fuses_q_prep else None
+            _mla_qb_q_prep_op(self.qk_rope_head_dim, self.q_prep_scheduling_group_id)
+            if self.fuses_q_prep
+            else None
         )
 
     def prepare_q(
@@ -1611,6 +1641,11 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             topk_indices_buffer=self.topk_indices_buffer,
             non_causal_multi_token_decode=non_causal_multi_token_decode,
         )
+        if self.indexer is not None and not self.skip_topk:
+            # The q prep kernel does not wait for the indexer's top-k: group
+            # the two so it runs while the SparseCore sorts.
+            group = topk_partner_scheduling_group_id(self.indexer.k_cache.prefix)
+            self.mla_attn.q_prep_scheduling_group_id = group
 
         self.prefix = prefix
 

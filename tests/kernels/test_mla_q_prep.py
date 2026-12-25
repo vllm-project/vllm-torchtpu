@@ -17,6 +17,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax import export
+from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
 from vllm_torchtpu.kernels.mla import q_prep
 from vllm_torchtpu.kernels.quantized_matmul.util import (
@@ -130,6 +132,27 @@ def test_qb_q_prep_applies_both_scales():
     q = xla_quantized_matmul(q_c, w_q, jnp.ones_like(w_scale))
     unscaled_ql, _ = q_prep.mla_q_prep(q, w_uk_t, cos_sin, rope_dim=ROPE)
     assert not np.array_equal(np.asarray(ql_nope), np.asarray(unscaled_ql))
+
+
+def test_qb_q_prep_scheduling_group_tags_the_kernel():
+    """The kernel, and only the kernel, carries the group: a quantize op in
+    the group would join the indexer's path to its top-k, with gaps."""
+    q_c, w_q, w_scale = _latent_inputs(16)
+    _, w_uk_t, cos, sin = _inputs(16)
+    args = (q_c, w_q, w_scale, w_uk_t, _cos_sin_pairs(cos, sin))
+    mesh = AbstractMesh((), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu"))
+    with use_abstract_mesh(mesh):
+        text = export.export(
+            jax.jit(
+                lambda *a: q_prep.mla_qb_q_prep(
+                    *a, rope_dim=ROPE, scheduling_group_id=1234
+                )
+            ),
+            platforms=("tpu",),
+        )(*args).mlir_module()
+    tagged = [line for line in text.splitlines() if "_scheduling_group_id" in line]
+    assert len(tagged) == 1 and "tpu_custom_call" in tagged[0], tagged
+    assert '"1234"' in tagged[0]
 
 
 @pytest.mark.parametrize(

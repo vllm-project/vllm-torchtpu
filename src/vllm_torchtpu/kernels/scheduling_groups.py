@@ -105,6 +105,13 @@ def slot_scheduling_group_ids(slot: int, count: int) -> int:
     return SLOT_ID_BASE + slot * MAX_IDS_PER_SLOT
 
 
+def slot_partner_scheduling_group_id(slot: int) -> int:
+    """The id call site `slot` uses to group its pipeline's last SparseCore
+    top-k with TensorCore work outside the pipeline (e.g. the layer's q
+    projection): the slot's last id, past what a pipeline takes."""
+    return slot_scheduling_group_ids(slot, 1) + MAX_IDS_PER_SLOT - 1
+
+
 # Slots for call sites whose name holds no single layer index. They start past
 # any real layer index, so they cannot collide with `layer_scheduling_group_slot`'s
 # index-derived slots.

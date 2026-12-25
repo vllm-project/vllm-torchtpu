@@ -36,6 +36,7 @@ import functools
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
@@ -265,7 +266,7 @@ def supports_qb_q_prep(
     )
 
 
-@functools.partial(jax.jit, static_argnames=("rope_dim",))
+@functools.partial(jax.jit, static_argnames=("rope_dim", "scheduling_group_id"))
 def mla_qb_q_prep(
     q_c: jax.Array,
     w_q: jax.Array,
@@ -274,6 +275,7 @@ def mla_qb_q_prep(
     cos_sin: jax.Array,
     *,
     rope_dim: int,
+    scheduling_group_id: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """`mla_q_prep` of the per-channel W8A8 FP8 q_b projection of `q_c`.
 
@@ -287,6 +289,8 @@ def mla_qb_q_prep(
         canonical `(k, n)` layout.
       w_scale: `[H * (nope + rope)]` f32, its per-column scales.
       w_uk_t, cos_sin, rope_dim: as in `mla_q_prep`.
+      scheduling_group_id: XLA scheduling group of the kernel, to run it while
+        an asynchronous op of the same group is in flight. None: ungrouped.
 
     Returns:
       `ql_nope [T, H, lkv]` and `q_pe [T, H, rope]`, as `mla_q_prep`.
@@ -342,6 +346,10 @@ def mla_qb_q_prep(
         ),
         name="mla_qb_q_prep",
     )(x_q, x_scale, w_q, w_scale.reshape(1, -1), w_uk_t, cos_sin)
+    if scheduling_group_id is not None:
+        ql_nope, q_pe = xla_metadata.set_xla_metadata(
+            (ql_nope, q_pe), _scheduling_group_id=scheduling_group_id
+        )
     return ql_nope[:num_tokens], q_pe[:num_tokens]
 
 

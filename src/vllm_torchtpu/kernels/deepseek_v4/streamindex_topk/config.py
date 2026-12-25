@@ -35,6 +35,9 @@ from vllm_torchtpu.kernels.scheduling_groups import (
     reset_scheduling_group_ids as reset_scheduling_group_ids,
 )
 from vllm_torchtpu.kernels.scheduling_groups import (
+    slot_partner_scheduling_group_id as slot_partner_scheduling_group_id,
+)
+from vllm_torchtpu.kernels.scheduling_groups import (
     slot_scheduling_group_ids as slot_scheduling_group_ids,
 )
 
@@ -128,9 +131,11 @@ def chunked_scheduling_group_slot(
 ) -> int | None:
     """`slot` if a `num_tokens` call is pipelined, else None.
 
-    Only a pipelined call has scheduling groups, so only it needs its own
-    slot. The slot is a static argument of the jitted kernel: passing one to
-    an unpipelined call would split `jax.jit`'s trace cache by call site for
-    nothing, and every layer would trace every unchunked bucket again.
+    Only a pipelined call has scheduling groups of its own (an unpipelined
+    one at most joins its caller's, `last_topk_scheduling_group_id`), so only
+    it needs its own slot. The slot is a static argument of the jitted
+    kernel: passing one to an unpipelined call would split `jax.jit`'s trace
+    cache by call site for nothing, and every layer would trace every
+    unchunked bucket again.
     """
     return slot if num_chunks(num_tokens, chunk_tokens) > 1 else None

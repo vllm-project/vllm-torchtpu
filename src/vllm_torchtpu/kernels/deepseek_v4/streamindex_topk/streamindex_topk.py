@@ -1081,6 +1081,7 @@ def _effective_row_lengths(
         "return_scores",
         "uniform_q_len",
         "scheduling_group_slot",
+        "last_topk_scheduling_group_id",
     ),
 )
 def streamindex_topk(
@@ -1111,6 +1112,7 @@ def streamindex_topk(
     return_scores: bool = False,
     uniform_q_len: int | None = None,
     scheduling_group_slot: int | None = None,
+    last_topk_scheduling_group_id: int | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """StreamIndex Top-K retrieval.
 
@@ -1188,6 +1190,11 @@ def streamindex_topk(
         traces anew. Only a pipelined call reads it; callers should pass
         `config.chunked_scheduling_group_slot(...)`, which is None for an
         unpipelined call, so that call sites keep sharing those traces.
+      last_topk_scheduling_group_id: XLA scheduling group of the last (or
+        only) chunk's SparseCore top-k, for the caller to put TensorCore work
+        that does not wait for the top-k in the same group, so it runs while
+        the SparseCore sorts. None leaves that top-k ungrouped. A static
+        argument: call sites with distinct ids trace the call separately.
 
     Returns:
       Top-K indices (rank-local when `cp_size > 1`, global compressed positions
@@ -1626,9 +1633,11 @@ def streamindex_topk(
         for m in range(num_chunks):
             # Group g holds chunk g's SparseCore top-k and chunk g+1's TensorCore
             # scoring, so the scheduler emits `sc(g).start, tc(g+1), sc(g).done`.
-            # Chunk 0's scoring and the last top-k have no partner.
+            # Chunk 0's scoring has no partner; the last top-k has the caller's.
             tc_group = None if m == 0 else group_base + m - 1
-            sc_group = None if m == num_chunks - 1 else group_base + m
+            sc_group = (
+                last_topk_scheduling_group_id if m == num_chunks - 1 else group_base + m
+            )
 
             start = m * chunk_len
             scores = _scores_for_chunk(

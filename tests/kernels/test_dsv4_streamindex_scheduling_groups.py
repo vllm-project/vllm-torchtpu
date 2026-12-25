@@ -42,11 +42,12 @@ _ARGS = (
 )
 
 
-def _layer_group_ids(slots):
+def _layer_group_ids(slots, chunk_tokens=_CHUNK, last_topk_ids=None):
     """Group ids of each layer's call, each lowered on its own like a per-layer
     `pallas.jax_op`, within one program (one counter reset)."""
+    last_topk_ids = last_topk_ids or [None] * len(slots)
 
-    def make_layer(slot):
+    def make_layer(slot, last_topk_id):
         def layer(*args):
             return streamindex_topk(
                 *args,
@@ -55,8 +56,9 @@ def _layer_group_ids(slots):
                 num_kv_pages_per_block=2,
                 num_queries_per_block=8,
                 enable_early_exit=False,
-                chunk_tokens=_CHUNK,
+                chunk_tokens=chunk_tokens,
                 scheduling_group_slot=slot,
+                last_topk_scheduling_group_id=last_topk_id,
             )
 
         return layer
@@ -65,10 +67,10 @@ def _layer_group_ids(slots):
     config.reset_scheduling_group_ids()
     ids = []
     with use_abstract_mesh(mesh):
-        for slot in slots:
-            exported = export.export(jax.jit(make_layer(slot)), platforms=("tpu",))(
-                *_ARGS
-            )
+        for slot, last_topk_id in zip(slots, last_topk_ids, strict=True):
+            exported = export.export(
+                jax.jit(make_layer(slot, last_topk_id)), platforms=("tpu",)
+            )(*_ARGS)
             text = exported.mlir_module()
             ids.append(
                 set(map(int, re.findall(r'_scheduling_group_id\s*=\s*"?(\d+)', text)))
@@ -102,6 +104,24 @@ def test_slot_id_ranges():
     for slot, count in ((-1, 1), (last + 1, 1), (0, config.MAX_IDS_PER_SLOT + 1)):
         with pytest.raises(ValueError):
             config.slot_scheduling_group_ids(slot, count)
+
+
+def test_last_topk_joins_the_callers_group():
+    partner = config.slot_partner_scheduling_group_id(0)
+    # Unpipelined: the one top-k is the only annotated op, in the caller's group.
+    assert _layer_group_ids([None], None, [partner]) == [{partner}]
+    # Pipelined: the chunk pairs keep their slot's ids, the last top-k joins.
+    (ids,) = _layer_group_ids([0], _CHUNK, [partner])
+    first = config.slot_scheduling_group_ids(0, 3)
+    assert ids == {first, first + 1, first + 2, partner}, ids
+
+
+def test_slot_partner_id_is_past_the_slots_pipeline_ids():
+    for slot in (0, 7, config.MAX_SCHEDULING_GROUP_SLOT):
+        first = config.slot_scheduling_group_ids(slot, 1)
+        partner = config.slot_partner_scheduling_group_id(slot)
+        assert first + config.MAX_IDS_PER_SLOT - 1 == partner < 2**31
+        assert partner not in range(first, first + config.num_chunks(262144, 4) - 1)
 
 
 @pytest.mark.parametrize(
