@@ -129,7 +129,7 @@ def _fused_call(
     n: int,
     rotated: bool,
     interpret=None,
-    compute: bool = True,
+    compute: bool = True,  # False / comm False: benchmark removal arms only
     comm: bool = True,
     tn: int = 512,
     rc: int = 256,
@@ -510,9 +510,10 @@ def a2a_quant_matmul(
 
 def quantize_rows_pow2(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     """e4m3 rows of bf16 ``x`` and their f32 scales, each the least power of
-    two >= amax / 448, from amax's f32 bits (sp_o_proj's XLA quantization)."""
+    two >= amax / 448, from amax's f32 bits: the kernel's quantization."""
     amax = jnp.max(jnp.abs(x.astype(F32)), axis=-1, keepdims=True)
     bits = lax.bitcast_convert_type(jnp.maximum(amax, 1e-30), jnp.uint32)
+    # 448 = 1.75 * 2**8: amax's exponent less 8, plus one above a 1.75 mantissa.
     e = (bits >> 23) - 8 + ((bits & 0x7FFFFF) > 0x600000)
     scale = lax.bitcast_convert_type(e << 23, F32)
     inv = lax.bitcast_convert_type((254 - e) << 23, F32)

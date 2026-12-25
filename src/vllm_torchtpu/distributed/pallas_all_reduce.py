@@ -351,8 +351,8 @@ def _qar_devices(mesh) -> list[_ChipCore]:
 
 
 def chip_cores(mesh) -> list[_ChipCore]:
-    """The mesh's devices with chip coordinates and core index, in mesh order
-    (for kernels that lay out their transfers over the armed op's mesh)."""
+    """`_qar_devices`, for kernels outside this module that lay out their
+    transfers over the armed op's mesh."""
     return _qar_devices(mesh)
 
 

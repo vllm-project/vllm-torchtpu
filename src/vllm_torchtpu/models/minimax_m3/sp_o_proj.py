@@ -256,14 +256,9 @@ def _quantize_rows_pow2(x: jax.Array) -> tuple[jax.Array, jax.Array]:
 
 def _quantize_rows_pow2_xla(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     """e4m3 rows of bf16 ``x`` and their f32 scales, each the least power of
-    two >= amax / 448, derived from amax's f32 bits."""
-    amax = jnp.max(jnp.abs(x.astype(jnp.float32)), axis=-1, keepdims=True)
-    bits = jax.lax.bitcast_convert_type(jnp.maximum(amax, 1e-30), jnp.uint32)
-    # 448 = 1.75 * 2**8: amax's exponent less 8, plus one above a 1.75 mantissa.
-    e = (bits >> 23) - 8 + ((bits & 0x7FFFFF) > 0x600000)
-    scale = jax.lax.bitcast_convert_type(e << 23, jnp.float32)
-    inv = jax.lax.bitcast_convert_type((254 - e) << 23, jnp.float32)
-    return (x.astype(jnp.float32) * inv).astype(jnp.float8_e4m3fn), scale
+    two >= amax / 448, derived from amax's f32 bits (the fused exchange +
+    o_proj kernel quantizes to the same bits)."""
+    return a2am.quantize_rows_pow2(x)
 
 
 def _scale_rows(rows: int, k: int) -> int:
@@ -437,6 +432,8 @@ _FUSED_OPS: dict[bool, object] = {}
 # rounds in flight.
 _FUSED_TILES = dict(tn=1536, rc=256, nbuf=2)
 _FUSED_DEPTH = 7
+# Rows per rank of the arm-time self-test call.
+_SELFTEST_ROWS = 256
 
 
 def _fused_fits(rows: int, k: int, cols: int) -> bool:
@@ -506,7 +503,7 @@ def _fused_selftest(
     order, so the output must equal bf16 of the exact sum; a block paired with
     the wrong weight block, a misplaced row or a wrong scale does not."""
     me = int(rank.reshape(-1)[0].item())
-    rows = 256
+    rows = _SELFTEST_ROWS
     gen = torch.Generator().manual_seed(131)
     # [source, destination, rows, k]: what each rank sends each rank.
     q = torch.randint(-16, 17, (tp, tp, rows, k), generator=gen).float()
@@ -558,6 +555,14 @@ def arm_fused(model: nn.Module) -> int:
         if rotated in _FUSED_OPS:
             continue
         k, cols = local_weight(o_proj).shape
+        if not _fused_fits(_SELFTEST_ROWS, k, cols):
+            logger.warning(
+                "TPU_MINIMAX_M3_SP_OPROJ_FUSED not armed: o_proj [%d, %d] is not "
+                "tiled by the kernel",
+                k,
+                cols,
+            )
+            return 0
         op = _make_fused_op(armed.mesh, order, rotated)
         exact = _fused_selftest(op, armed.rank, tp.world_size, k, cols, rotated)
         seen = [None] * tp.world_size
