@@ -74,7 +74,7 @@ from .report import (
     write_advisor_html,
     write_bucket_schedule,
 )
-from .roofline import evaluate_scopes, experts_hit_busiest
+from .roofline import experts_hit_busiest
 from .serve import (
     WorkbenchServerOptions,
     create_workbench_server,
@@ -88,9 +88,12 @@ from .specs import (
     AdvisorSweepReport,
     BucketScheduleEntry,
     BucketScheduleReport,
+    DcpSpan,
     DisaggHandoffSpec,
     EfficiencySpec,
     FusionScope,
+    HyperConnectionKind,
+    HyperConnectionSpec,
     LayerGroupCandidate,
     LayerGroupSearchReport,
     MoEMode,
@@ -113,7 +116,12 @@ from .text_format import (
     format_regime_table,
     vector_register_load_cap_line,
 )
-from .verdict import advise, compare_parallelism_candidates, search_layer_groups
+from .verdict import (
+    advise,
+    compare_parallelism_candidates,
+    evaluate_scopes,
+    search_layer_groups,
+)
 from .vmem import (
     compute_all_reduce_transfer_cost,
     compute_per_token_vmem_bytes,
@@ -145,9 +153,12 @@ __all__ = [
     "ChipSpec",
     "CollectiveSummary",
     "CoreLimits",
+    "DcpSpan",
     "DisaggHandoffSpec",
     "EfficiencySpec",
     "FusionScope",
+    "HyperConnectionKind",
+    "HyperConnectionSpec",
     "LayerGroupCandidate",
     "LayerGroupSearchReport",
     "MoEMode",
