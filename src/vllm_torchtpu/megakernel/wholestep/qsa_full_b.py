@@ -290,6 +290,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         )
         # Parts (VLLM_TPU_MK_QSA_NVIS_PARTS, measurement only): t = thresholds, c = row
         # compaction, u = union compaction.
+        self._has_env_nvis_parts = "VLLM_TPU_MK_QSA_NVIS_PARTS" in os.environ
         parts = os.environ.get("VLLM_TPU_MK_QSA_NVIS_PARTS", "tcu")
         self.nvis_thr = self.select_nvis and "t" in parts
         self.nvis_cmp = self.select_nvis and "c" in parts
@@ -298,6 +299,7 @@ class QSAFullIndexedBlock(QSAFullBlock):
         # thresholds / compaction only up to VLLM_TPU_MK_QSA_NVIS_CUT groups (past it the
         # chunk loops cost more than the static full scan: exos ctx 100K), the ranged union
         # up to VLLM_TPU_MK_QSA_NVIS_UCUT; larger requests take the original path.
+        self._has_env_nvis_cut = "VLLM_TPU_MK_QSA_NVIS_CUT" in os.environ
         self.nvis_cut = int(os.environ.get("VLLM_TPU_MK_QSA_NVIS_CUT", "16384"))
         self.nvis_ucut = int(
             os.environ.get("VLLM_TPU_MK_QSA_NVIS_UCUT", str(max_groups))
@@ -325,6 +327,16 @@ class QSAFullIndexedBlock(QSAFullBlock):
         self.thr_kw = dict(
             tie_skip="t" in fast, early_exit=(ex_bit, ex_every) if "e" in fast else ()
         )
+        if (
+            not self._has_env_nvis_parts
+            and not compressed_dcp
+            and max_groups <= 65536
+            and "e" in fast
+        ):
+            # Packed INT16 `_value_passes16_early` + `tie_skip` loads `qi_s` once into
+            # VREGs and exits early, outperforming 47-pass VMEM-reloading I32
+            # `thresholds_chunks` while removing the `jax.lax.cond` branch from IMEM.
+            self.nvis_thr = False
         # Tiers for the thresholds (h) / the compaction (c) / both (r); "2": tiers S/2, S only
         # (each tier is one more static copy of the scan: code size).
         self.thr_tiers = "r" in fast or "h" in fast
@@ -339,6 +351,13 @@ class QSAFullIndexedBlock(QSAFullBlock):
     @property
     def n_chunks(self) -> int:
         return self.max_groups // GPK // self.chunk_pages
+
+    @property
+    def _row_ids(self) -> bool:
+        return True
+
+    def _qi_q_dtype(self, ex: ExecSpec) -> Any:
+        return F32
 
     # ------------------------------------------------- compressed-key DCP (`compressed_dcp`)
     # Score layout: rank r's own groups, in local order, fill chunks [r * NC / D, (r + 1) * NC / D)
@@ -499,7 +518,11 @@ class QSAFullIndexedBlock(QSAFullBlock):
                 else [ScratchReq("qi_ck", pltpu.VMEM((G, ix.IDX_DIM), BF16))]
             ),
             ScratchReq(
-                "qi_q", pltpu.VMEM((MB // ex.T, ex.T * ix.IDX_HEADS, ix.IDX_DIM), F32)
+                "qi_q",
+                pltpu.VMEM(
+                    (MB // ex.T, ex.T * ix.IDX_HEADS, ix.IDX_DIM),
+                    self._qi_q_dtype(ex),
+                ),
             ),
             *(
                 [ScratchReq("qi_cc", pltpu.SMEM((1,), I32))]
@@ -533,8 +556,14 @@ class QSAFullIndexedBlock(QSAFullBlock):
             ScratchReq("qi_th", pltpu.VMEM((MB, 1, 128), I32)),
             ScratchReq("qi_tm", pltpu.VMEM((MB, 1, 128), I32)),
             ScratchReq("qi_nv", pltpu.VMEM((MB, 1, 128), I32)),
-            ScratchReq("qi_id", pltpu.VMEM((MB, 1, K), I32)),
-            ScratchReq("qi_ids", pltpu.SMEM((MB, K + 128), I32)),
+            *(
+                [
+                    ScratchReq("qi_id", pltpu.VMEM((MB, 1, K), I32)),
+                    ScratchReq("qi_ids", pltpu.SMEM((MB, K + 128), I32)),
+                ]
+                if self._row_ids
+                else []
+            ),
             ScratchReq("qi_kvl", pltpu.SMEM((MB,), I32)),
             ScratchReq("qi_z", pltpu.VMEM((1, 128), I32)),
             *(

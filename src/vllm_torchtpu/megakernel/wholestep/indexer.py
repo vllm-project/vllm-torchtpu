@@ -126,7 +126,7 @@ def thresholds(bits: jax.Array, ids: jax.Array, nv: jax.Array, K: int, G: int,
     over = nv > K
     lo = jnp.zeros(nv.shape, I32)
     packed = bits.shape[1] % 16 == 0 and G <= 1 << 16
-    if early_exit and packed:
+    if early_exit and packed and early_exit[1] in (1, 2):
         lo = _value_passes16_early(bits, over, K, *early_exit)
     elif early_exit:
         lo = _value_passes_early(bits, cnt, over, K, *early_exit)

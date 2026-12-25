@@ -154,17 +154,23 @@ class QSAFullBlock(Block):
         nh = self.nh(g, ex)
         return {"xb2": nh * g.HD, "acc": max(qkvg_width(nh, g.HD), 5 * 128)}
 
+    @property
+    def _packed_dcp_q(self) -> bool:
+        return False
+
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
         nh, f8 = self.nh(g, ex), jnp.float8_e4m3fn
+        packed_q = self._packed_dcp_q
+        q_shape = (ex.MB // ex.T, ex.T * nh, g.HD) if packed_q else (ex.MB, nh, g.HD)
         return [
             ScratchReq("qf_ring", pltpu.VMEM((self.slots, TILE, 1, 4, 256), f8)),
             ScratchReq("qf_ring_sem", pltpu.SemaphoreType.DMA((self.slots,))),
-            # F32 (BF16-valued): rows are written by static single-row stores, which a
-            # packed
-            # BF16 tile or a strided per-head DMA does not lower to (Mosaic tile
-            # alignment).
-            ScratchReq("qf_q", pltpu.VMEM((ex.MB, nh, g.HD), F32)),
-            ScratchReq("qf_g", pltpu.VMEM((ex.MB, nh, g.HD), F32)),
+            ScratchReq("qf_q", pltpu.VMEM(q_shape, F32)),
+            *(
+                []
+                if packed_q
+                else [ScratchReq("qf_g", pltpu.VMEM((ex.MB, nh, g.HD), F32))]
+            ),
             ScratchReq("qf_kv", pltpu.VMEM((ex.MB, 2 * g.HD), BF16)),
             ScratchReq("qf_rope", pltpu.VMEM((ex.MB, 128), F32)),
             ScratchReq("qf_sem", pltpu.SemaphoreType.DMA((2,))),
@@ -186,19 +192,42 @@ class QSAFullBlock(Block):
         cos = scr["qf_rope"][:, : rot // 2]
         sin = scr["qf_rope"][:, rot // 2 : rot]
         qn, kn = ctx.sm(slot, "qsa_qn"), ctx.sm(slot, "qsa_kn")
-        for h in range(nh):
-            q = rmsnorm(
-                y[:, 2 * h * hd : (2 * h + 1) * hd], qn, g.eps, zero_centered=True
-            )
-            q = main_rope(q, cos, sin, rot)
-            gt = y[:, (2 * h + 1) * hd : (2 * h + 2) * hd]
-            for r in range(
-                ex.MB
-            ):  # head-major -> [MB, nh, HD] by static single-row stores
-                scr["qf_q"][r, h : h + 1, :] = q[r : r + 1]
-                scr["qf_g"][r, h : h + 1, :] = gt[r : r + 1]
-            if "qf_gh" in scr:  # head-major gates (`_dcp_combine`)
-                scr["qf_gh"][h] = gt
+        if "qf_gh" in scr:
+            q_heads = []
+            for h in range(nh):
+                q = rmsnorm(
+                    y[:, 2 * h * hd : (2 * h + 1) * hd],
+                    qn,
+                    g.eps,
+                    zero_centered=True,
+                )
+                q_heads.append(main_rope(q, cos, sin, rot))
+                scr["qf_gh"][h] = y[:, (2 * h + 1) * hd : (2 * h + 2) * hd].astype(
+                    scr["qf_gh"].dtype
+                )
+            nreq, T = ex.MB // ex.T, ex.T
+            for q_idx in range(nreq):
+                scr["qf_q"][q_idx] = jnp.concatenate(
+                    [
+                        q_heads[h][q_idx * T + t : q_idx * T + t + 1]
+                        for t in range(T)
+                        for h in range(nh)
+                    ],
+                    axis=0,
+                )
+        else:
+            for h in range(nh):
+                q = rmsnorm(
+                    y[:, 2 * h * hd : (2 * h + 1) * hd],
+                    qn,
+                    g.eps,
+                    zero_centered=True,
+                )
+                q = main_rope(q, cos, sin, rot)
+                gt = y[:, (2 * h + 1) * hd : (2 * h + 2) * hd]
+                for r in range(ex.MB):
+                    scr["qf_q"][r, h : h + 1, :] = q[r : r + 1]
+                    scr["qf_g"][r, h : h + 1, :] = gt[r : r + 1]
         k0 = 2 * nh * hd
         k = rmsnorm(y[:, k0 : k0 + hd], kn, g.eps, zero_centered=True)
         scr["qf_kv"][:, :hd] = main_rope(k, cos, sin, rot).astype(BF16)

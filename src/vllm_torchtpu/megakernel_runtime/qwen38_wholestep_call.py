@@ -235,12 +235,11 @@ BUCKET_TUNE: dict[int, dict[str, Any]] = {
     # nbe/nbd trades (14/8, 10/12, 8/8) are within noise or worse on top of rel_fetch.
     24: {"rel_fetch": True, "moe.topk_lanes": True},
     32: {"rel_fetch": True, "moe.topk_lanes": True},
-    48: {"moe.topk_lanes": True},
-    64: {"moe.topk_lanes": True},
+    48: {"rel_fetch": True, "moe.topk_lanes": True},
+    64: {"rel_fetch": True, "moe.topk_lanes": True},
 }
-# VLLM_TPU_MK_BUCKET_TUNE_WIDE=1 (default off): rel_fetch at b48/b64 too (the L45 partial-cycle
-# hang is fixed; exos c32 served env: b48 -266/-245, b64 -104/-105 us per call at ctx 20K/50K,
-# output hash identical, ~/q38f/mkc32/mk_c32_budget.md section 8).
+# VLLM_TPU_MK_BUCKET_TUNE_WIDE=1: preserved for compatibility; rel_fetch is now on by
+# default at b48/b64 (L45 partial-cycle hang fixed; output hash identical).
 if os.environ.get("VLLM_TPU_MK_BUCKET_TUNE_WIDE", "0") == "1":
     for _b in (48, 64):
         BUCKET_TUNE.setdefault(_b, {})["rel_fetch"] = True
@@ -342,15 +341,15 @@ def wholestep_tiles(B: int, max_groups: int = 0, flat_rows: int = 0) -> Tiles:
 
 DEFAULT_DCP_VMEM_CUTS = "io,chunk,acc,lean,vmem64,ring"
 DEFAULT_DCP_NOCHUNK_RING_CUTS = "acc,lean,vmem64,ring"
-DEFAULT_DCP_WIDE_NOCHUNK_CUTS = "io,acc,lean,vmem64"
+DEFAULT_DCP_WIDE_NOCHUNK_CUTS = "io,acc,lean,vmem64,ring"
 DEFAULT_DCP_VMEM_CUT_MIN_ROWS = 4
 DEFAULT_DCP_VMEM_CUT_MAX_ROWS = 64
 
 
 def _vmem_cuts(t: Tiles, B: int) -> Tiles:
     """Apply VMEM cuts when configured or by default on DCP-2 4..64-row buckets
-    (restores `pipe_ep=True` at b8 `nbe=12` and b32 `nbe=9:8` without `io_chunk`,
-    keeps `io,chunk` at b16 `nbe=12`, and avoids `io_chunk` overhead at b64 `6:4`)."""
+    (restores `pipe_ep=True` at b8 `nbe=12`, b16 `nbe=12` with `io,chunk`, b32 `nbe=9:8`
+    without `io_chunk`, and b48/b64 `nbe=9:4` without `io_chunk` inside 64 MiB VMEM)."""
     raw_cuts = os.environ.get("VLLM_TPU_MK_VMEM_CUTS", "")
     if raw_cuts.lower() in ("none", "0", "off"):
         return t
@@ -804,7 +803,7 @@ def build_wholestep_call(
         rank = args[
             i + 4 + 2 * n_qsa :
         ]  # main-KV DCP: the pair rank, int32 [1] per rank
-        x = pad(hidden)
+        x = hidden if ex.IO_ROWS == B else pad(hidden)
         if pre_rows is not None:
             assert meta[0].shape[0] == pre_rows[1], (meta[0].shape, pre_rows)
             rb, wb, hi = given_blocks(meta, write)
@@ -853,10 +852,8 @@ def build_wholestep_call(
             *extra,
             *rank,
         )
-        # The final HC mixer after the call reads `res`; released only with the
-        # written pool, it runs after the cache writes, which hide its weight prefetch.
-        res, pool = jax.lax.optimization_barrier((res, pool))
-        return (unpad(res), pool, outs[4 + n_ck]) if stats else (unpad(res), pool)
+        res_out = res if ex.IO_ROWS == B else unpad(res)
+        return (res_out, pool, outs[4 + n_ck]) if stats else (res_out, pool)
 
     in_specs = (
         (tp,)

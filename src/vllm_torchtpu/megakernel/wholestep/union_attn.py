@@ -527,12 +527,55 @@ def attend_request(
             jnp.zeros((T * nh, dim), F32),
         )
     state = jax.lax.fori_loop(0, ntiles, tile, init)
-    if stack:
-        state = tuple(tuple(x[r * nh : (r + 1) * nh] for x in state) for r in range(T))
     rk, rv, ok_rows, ok_any = recent
     rkey = rk * scale_k
     rval = jnp.where(ok_any, rv * scale_v, 0.0)
     partials = dcp > 1 or split is not None
+    if stack:
+        m, l_sum, acc = state
+        ok_i32 = jnp.zeros((T * nh, rkey.shape[0]), I32)
+        for r in range(T):
+            ok_i32 = ok_i32 | jnp.where((rowbit == r) & ok_rows[r], 1, 0)
+        ok_cat = ok_i32 != 0
+        sc_mat = jax.lax.dot_general(
+            qcat, rkey, (((1,), (1,)), ((), ())), preferred_element_type=F32
+        )
+        sc_mat = jnp.where(ok_cat, sc_mat * sm_scale, -jnp.inf)
+        m_new = jnp.maximum(m, jnp.max(sc_mat, axis=-1, keepdims=True))
+        safe = jnp.where(m_new == -jnp.inf, 0.0, m_new)
+        p = jnp.where(ok_cat, jnp.exp(sc_mat - safe), 0.0)
+        alpha = jnp.where(m == -jnp.inf, 0.0, jnp.exp(m - safe))
+        l_sum = l_sum * alpha + jnp.sum(p, axis=-1, keepdims=True)
+        acc = acc * alpha + jnp.dot(p, rval, preferred_element_type=F32)
+        pos_l = l_sum > 0
+        safe_l = jnp.where(pos_l, l_sum, 1.0)
+        attn_all = acc / safe_l
+        if partials:
+            lse_all = jnp.where(pos_l, m_new + jnp.log(safe_l), -jnp.inf)
+            attn_all = jnp.where(pos_l, attn_all, 0.0)
+            return [
+                (
+                    attn_all[r * nh : (r + 1) * nh],
+                    lse_all[r * nh : (r + 1) * nh],
+                )
+                for r in range(T)
+            ]
+        gate_cat = jnp.concatenate([g.astype(F32) for g in gates], axis=0)
+        gated_all = (
+            (
+                attn_all.astype(BF16).astype(F32)
+                * jax.nn.sigmoid(gate_cat).astype(BF16).astype(F32)
+            )
+            .astype(BF16)
+            .astype(F32)
+        )
+        out_stacked = []
+        for r in range(T):
+            row_has = has[r] | (jnp.max(jnp.where(ok_rows[r], 1, 0)) > 0)
+            out_stacked.append(
+                jnp.where(row_has, gated_all[r * nh : (r + 1) * nh], 0.0)
+            )
+        return out_stacked
     if partials:
         partial = []
     out = []
