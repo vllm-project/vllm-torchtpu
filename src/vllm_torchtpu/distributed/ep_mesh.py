@@ -29,6 +29,7 @@ the ids it could and could not see, rather than letting a caller build a mesh
 that silently addresses the wrong device.
 """
 
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -367,6 +368,33 @@ def build_ep_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:
     )
     _MESH_CACHE[cache_key] = mesh
     return mesh
+
+
+def built_ep_mesh_orders() -> tuple[tuple[int, ...], ...]:
+    """The device ids, in mesh order, of every mesh `build_ep_mesh` has built.
+
+    A JAX op over another mesh can join a compiled program holding ops over
+    these only if its mesh orders the same devices the same way.
+    """
+    return tuple(device_ids for _, device_ids in _MESH_CACHE)
+
+
+def ep_mesh_order_reason(device_ids: Sequence[int]) -> str | None:
+    """Why a JAX op over a mesh that orders its devices as `device_ids` cannot
+    join the compiled programs of the meshes `build_ep_mesh` has built, or
+    None when every one of them orders its devices that way (or none is
+    built): every JAX op of one compiled program runs on one device order.
+
+    Also records the EP device placement, which the op's programs compile in,
+    for the compile cache key (`ep_device_ids`; a no-op without EP). Call it
+    once the model's EP meshes are built, outside a traced region.
+    """
+    ep_device_ids()
+    expected = tuple(int(d) for d in device_ids)
+    for order in built_ep_mesh_orders():
+        if order != expected:
+            return f"an EP mesh orders the devices {order}, not {expected}"
+    return None
 
 
 def build_single_rank_mesh(axis_name: str = EP_AXIS_NAME) -> Any | None:

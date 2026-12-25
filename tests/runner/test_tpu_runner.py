@@ -6178,3 +6178,23 @@ def test_park_async_spec_source_has_one_length(chunk_reqs):
     assert parked.shape == (bound,) and parked._base is None
     assert torch.equal(parked, full)
     assert parked_rejected.shape == (rows,)
+
+
+@pytest.mark.parametrize(
+    "spec, max_num_reqs, bucket",
+    [
+        pytest.param(None, 26, 32, id="no_spec"),
+        # 17 x 4 = 68 tokens pad to 128; 17 x 3 would pad to 64.
+        pytest.param(SimpleNamespace(num_speculative_tokens=3), 17, 128, id="mtp3"),
+        pytest.param(SimpleNamespace(num_speculative_tokens=3), 128, 256, id="capped"),
+    ],
+)
+def test_max_decode_tokens(spec, max_num_reqs, bucket):
+    """The bucket a decode step of max_num_reqs requests and their speculative
+    tokens pads to, capped at the largest."""
+    runner = SimpleNamespace(
+        speculative_config=spec,
+        max_num_reqs=max_num_reqs,
+        num_tokens_paddings=[16, 32, 64, 128, 256],
+    )
+    assert TPUModelRunner._max_decode_tokens(runner) == bucket
