@@ -46,8 +46,14 @@ def _argv(model: Path, mode: str) -> list[str]:
 def test_multihost_plan(
     model: Path, mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("TPU_PRECOMPILE_BIGGEST_FIRST", raising=False)
-    monkeypatch.delenv("TPU_PRECOMPILE_PEER_WAIT_S", raising=False)
+    for var in (
+        "USE_MOE_FUSED_EP_KERNEL",
+        "MOE_FUSED_EP_KERNEL_MIN_TOKENS",
+        "TPU_GLM52_SGL_MOE_DECODE",
+        "TPU_PRECOMPILE_BIGGEST_FIRST",
+        "TPU_PRECOMPILE_PEER_WAIT_S",
+    ):
+        monkeypatch.delenv(var, raising=False)
     prefill = mode == "prefill"
     hosts, pp, tp, dp, local = (2, 4, 1, 4, 2) if prefill else (4, 1, 2, 16, 4)
     for rank in range(hosts):
@@ -107,9 +113,15 @@ def test_multihost_plan(
             assert env["TPU_PP_HANDOFF_DEPTH"] == "2"
             assert env["TPU_PARALLEL_PRECOMPILE"] == "0"
             assert env["TPU_PRECOMPILE_PEER_REPLAY"] == "0"
+            assert "USE_MOE_FUSED_EP_KERNEL" not in env
+            assert "MOE_FUSED_EP_KERNEL_MIN_TOKENS" not in env
+            assert "TPU_GLM52_SGL_MOE_DECODE" not in env
             assert "TPU_PRECOMPILE_BIGGEST_FIRST" not in env
             assert "TPU_PRECOMPILE_PEER_WAIT_S" not in env
         else:
+            assert env["USE_MOE_FUSED_EP_KERNEL"] == "1"
+            assert env["MOE_FUSED_EP_KERNEL_MIN_TOKENS"] == "0"
+            assert env["TPU_GLM52_SGL_MOE_DECODE"] == "1"
             assert env["TPU_PRECOMPILE_BIGGEST_FIRST"] == "1"
             assert env["TPU_PRECOMPILE_PEER_WAIT_S"] == "3300"
             assert buckets["compile_sizes"] == [16, 32, 48, 1024]
@@ -127,6 +139,9 @@ def test_dummy_text_model_exec(model: Path, monkeypatch: pytest.MonkeyPatch) -> 
     text = cfg["text_config"] | {"quantization_config": cfg["quantization_config"]}
     (model / "config.json").write_text(json.dumps(text))
     monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "4,4,8,2")
+    monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", "0")
+    monkeypatch.setenv("MOE_FUSED_EP_KERNEL_MIN_TOKENS", "1024")
+    monkeypatch.setenv("TPU_GLM52_SGL_MOE_DECODE", "0")
     monkeypatch.setenv("TPU_PRECOMPILE_BIGGEST_FIRST", "0")
     monkeypatch.setenv("TPU_PRECOMPILE_PEER_WAIT_S", "120")
     args = _argv(model, "decode") + [
@@ -140,6 +155,9 @@ def test_dummy_text_model_exec(model: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert not any(arg.startswith("--safetensors-load-strategy") for arg in argv)
     assert "--gpu-memory-utilization=0.75" in argv
     assert "VLLM_PP_LAYER_PARTITION" not in env
+    assert env["USE_MOE_FUSED_EP_KERNEL"] == "0"
+    assert env["MOE_FUSED_EP_KERNEL_MIN_TOKENS"] == "1024"
+    assert env["TPU_GLM52_SGL_MOE_DECODE"] == "0"
     assert env["TPU_PRECOMPILE_BIGGEST_FIRST"] == "0"
     assert env["TPU_PRECOMPILE_PEER_WAIT_S"] == "120"
     root = Path(multihost.__file__).resolve().parents[2]
