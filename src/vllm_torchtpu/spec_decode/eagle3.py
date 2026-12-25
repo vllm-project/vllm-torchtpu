@@ -758,10 +758,18 @@ class Eagle3Proposer:
             padded_nr[: chunk.num_reqs] = num_rejected.astype(np.int32, copy=False)
             rejected_dev = torch.from_numpy(padded_nr).to(runner.device)
         qsl_np = np.minimum(np.arange(knr + 1, dtype=np.int32), chunk.num_reqs)
-        query_start_loc = torch.from_numpy(qsl_np).to(runner.device)
-        request_distribution = torch.tensor(
-            [chunk.num_reqs] * 3, dtype=torch.int32, device=runner.device
-        )
+        qsl_host = torch.from_numpy(qsl_np)
+        req_dist_host = torch.tensor([chunk.num_reqs] * 3, dtype=torch.int32)
+        if isinstance(getattr(runner, "_h2d_reuse", None), dict):
+            query_start_loc = runner._upload_unless_unchanged(
+                "eagle3_loop_qsl", qsl_host, non_blocking=False
+            )
+            request_distribution = runner._upload_unless_unchanged(
+                "eagle3_loop_req_dist", req_dist_host, non_blocking=False
+            )
+        else:
+            query_start_loc = qsl_host.to(runner.device)
+            request_distribution = req_dist_host.to(runner.device)
         return _ChunkLoopInputs(rejected_dev, query_start_loc, request_distribution)
 
     def _draft_model_for_step(self, step_idx: int) -> torch.nn.Module:
@@ -1617,15 +1625,25 @@ class Eagle3Proposer:
         has any, so the seed ops have one sequence and shape for every step.
         """
         runner = self.runner
-        overrides = np.full(len(req_ids), INVALID_TOKEN_ID, dtype=np.int32)
-        for i, req_id in enumerate(req_ids):
-            if start + i in discard_set:
-                req_state = runner.requests[req_id]
-                overrides[i] = req_state.get_token_id(
-                    req_state.num_computed_tokens
-                    + scheduler_output.num_scheduled_tokens[req_id]
-                )
-        return torch.from_numpy(overrides[rows]).to(runner.device)
+        if not discard_set:
+            overrides_host = torch.from_numpy(
+                np.full(len(rows), INVALID_TOKEN_ID, dtype=np.int32)
+            )
+        else:
+            overrides = np.full(len(req_ids), INVALID_TOKEN_ID, dtype=np.int32)
+            for i, req_id in enumerate(req_ids):
+                if start + i in discard_set:
+                    req_state = runner.requests[req_id]
+                    overrides[i] = req_state.get_token_id(
+                        req_state.num_computed_tokens
+                        + scheduler_output.num_scheduled_tokens[req_id]
+                    )
+            overrides_host = torch.from_numpy(overrides[rows])
+        if isinstance(getattr(runner, "_h2d_reuse", None), dict):
+            return runner._upload_unless_unchanged(
+                "eagle3_seed_overrides", overrides_host, non_blocking=False
+            )
+        return overrides_host.to(runner.device)
 
     def _prepare_draft_inputs(
         self,

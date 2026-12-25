@@ -31,6 +31,7 @@ from vllm_torchtpu.models.vllm.glm_loop.layout import (
     expand_glm_loop_config,
     glm_loop_pp4_partition,
 )
+from vllm_torchtpu.worker import cpu_pinning
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
@@ -406,6 +407,9 @@ class TPUGlmLoopConfig(VerifyAndUpdateConfig):
             )
         # Validate additional_config.loop_kv_cache_swa early.
         GlmLoopKVCacheOptions.from_vllm_config(vllm_config)
+        # Pin each TPU worker to its chip's NUMA node after warmup unless the
+        # user explicitly opts out.
+        vllm_config.additional_config.setdefault(cpu_pinning.KEY, True)
 
         if vllm_config.parallel_config.pipeline_parallel_size != 1:
             _verify_folded_pipeline(vllm_config)
