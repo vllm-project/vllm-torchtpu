@@ -7,6 +7,7 @@ existing native cache as these words.
 """
 
 import functools
+import math
 from typing import cast
 
 import jax
@@ -230,6 +231,24 @@ def _gather_sc_banked(words, scales, records):
     )
 
 
+def _deep_subchunks(count: int, cores: int, lanes: int, streams: int) -> int:
+    """Lane groups per worker block of the deep gather: the most, up to 512
+    ids a block, whose blocks tile ``count`` exactly, so no worker gathers
+    padding and no output rows are sliced off (48 tokens: 24 groups, where 32
+    left 8 of 32 workers gathering zero rows and cost an output copy).
+
+    A block stays whole 128-id tiles and whole ``streams`` groups, with at
+    least two pipeline steps; 32 groups when nothing divides.
+    """
+    largest, step = 512 // lanes, math.lcm(streams, 128 // lanes)
+    if count % (cores * lanes) == 0:
+        per_worker = count // (cores * lanes)
+        for subchunks in range(largest, 2 * streams - 1, -step):
+            if per_worker % subchunks == 0:
+                return subchunks
+    return largest
+
+
 def _gather_sc_banked_deep(words, scales, records):
     """``_gather_sc_banked`` with three slots and DMA-zeroed invalid rows.
 
@@ -250,9 +269,10 @@ def _gather_sc_banked_deep(words, scales, records):
     assert info is not None
     lanes = info.num_lanes
     cores = info.num_cores * info.num_subcores
-    streams, subchunks, slots = (4 if len(words) == 1 else 2), 512 // lanes, 3
-    block = cores * lanes * subchunks
+    streams, slots = (4 if len(words) == 1 else 2), 3
     count = records.size
+    subchunks = _deep_subchunks(count, cores, lanes, streams)
+    block = cores * lanes * subchunks
     padding = -count % block
     steps_total = (count + padding) // block
     indices = jnp.pad(records.reshape(-1), (0, padding), constant_values=-1)
