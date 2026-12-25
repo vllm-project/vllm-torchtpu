@@ -24,6 +24,9 @@ from jax.experimental.pallas import tpu_sc as plsc
 from vllm_torchtpu.kernels.sparse_core import core_map_helper
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 
+# The most indices one subcore stages at a time (a 4 KiB VMEM window).
+MAX_INDEX_WINDOW = 1024
+
 
 def calculate_col_size(hidden_size: int, packing: int, extra_cols: int = 0) -> int:
     """Calculates the max column size bounded by VMEM limits and
@@ -40,6 +43,7 @@ def calculate_col_size(hidden_size: int, packing: int, extra_cols: int = 0) -> i
     num_buffers = 2
     target_bytes = sc_info.vmem_capacity_bytes * 0.8
     target_bytes -= lanes * extra_cols * 4 * num_buffers
+    target_bytes -= MAX_INDEX_WINDOW * 4
     out_rows = lanes // packing if packing > 1 else 0
     bytes_per_col = (lanes + out_rows) * 4 * num_buffers
     max_safe_col = int((target_bytes // bytes_per_col) // 128) * 128
@@ -72,7 +76,7 @@ def main_kernel_v2(
     *refs: jax.Ref,
     core_axis_name: str,
     subcore_axis_name: str,
-    num_row_subchunks: int,
+    index_window: int,
     has_extra: bool = False,
 ):
     # With `has_extra`, a second array of 32-bit rows is gathered by the same
@@ -82,7 +86,7 @@ def main_kernel_v2(
         extra_in_ref, out_hbm_ref, extra_out_ref, *refs = refs
     else:
         out_hbm_ref, *refs = refs
-    start_vmem_ref, end_vmem_ref, sem_ref = refs
+    start_vmem_ref, end_vmem_ref, idx_vmem_ref, sem_ref = refs
     tpu_info = pltpu.get_tpu_info()
     sc_info = tpu_info.sparse_core
     assert sc_info is not None
@@ -96,10 +100,9 @@ def main_kernel_v2(
     assert isinstance(hidden_size, int), (
         f"hidden_size must be int, got {type(hidden_size)}"
     )
-    num_cores = jax.lax.axis_size((core_axis_name, subcore_axis_name))
+    num_workers = jax.lax.axis_size((core_axis_name, subcore_axis_name))
+    worker = lax.axis_index((core_axis_name, subcore_axis_name))
     row_subchunk_size = num_simd_lanes
-    row_chunk_size = row_subchunk_size * num_row_subchunks
-    block_size = row_chunk_size * num_cores
 
     recv_sem = sem_ref.at[0]
 
@@ -113,37 +116,24 @@ def main_kernel_v2(
     start = start_vmem_ref[...][0]
     end = end_vmem_ref[...][0]
 
-    block_start = start // block_size
-    block_end = pl.cdiv(end, block_size)
-    num_blocks = block_end - block_start
-    num_blocks = jnp.where(end <= start, 0, num_blocks)
+    # The rows [start, end) are split into 16-row sub-chunks, and every
+    # subcore takes one contiguous run of them through a single pipeline, so
+    # no subcore gathers rows past `end` beyond its last sub-chunk and the
+    # pipeline fills once per call.
+    start_chunk = start // row_subchunk_size
+    end_chunk = pl.cdiv(end, row_subchunk_size)
+    chunks_per_worker = pl.cdiv(jnp.maximum(end_chunk - start_chunk, 0), num_workers)
+    my_first_chunk = start_chunk + worker * chunks_per_worker
+    my_num_chunks = jnp.clip(end_chunk - my_first_chunk, 0, chunks_per_worker)
 
     num_cols = pl.cdiv(hidden_size, col_size)
-
-    dtype = out_hbm_ref.dtype
-    dtype_bits = jax.dtypes.itemsize_bits(dtype)
-    packing = 32 // dtype_bits
-
-    core_index = lax.axis_index((core_axis_name, subcore_axis_name))
+    num_phys_cols = col_size
 
     # SparseCore `.bitcast()` leverages hardware Row-Packing for
     # 16-bit -> 32-bit conversion.
     # The logical row count halves, while physical column dimensions remain unchanged.
     in_hbm_i32 = in_hbm_ref.bitcast(jnp.int32)
     out_hbm_i32 = out_hbm_ref.bitcast(jnp.int32)
-
-    num_phys_cols = col_size
-
-    # The outer pipeline runs on the Vector Core, hoisting the integer arithmetic
-    # required to decode the row-packed indices. This prevents scalar-core instruction
-    # starvation during the execution of the indirect `in_specs` block lambdas.
-
-    # TODO: The nested `emit_pipeline` design creates a pipeline bubble
-    # (DMA wait) when the inner pipeline empties and restarts with new indices. This is
-    # a known high-level API limitation, currently amortized by setting a large
-    # num_row_subchunks and shouldn't be an issue for most use cases. We should still
-    # monitor the bubble's impact on E2E performance and, if needed, manually
-    # reimplement this using primitive operations to eliminate the bubble entirely.
 
     def col_loop(col_base, gather_ref, out_ref, idx_rem, unpack_col_chunk):
         # Manual bitwise extraction and packing for packing >= 2 (bfloat16,
@@ -165,9 +155,20 @@ def main_kernel_v2(
                 packed_row = jnp.bitwise_or(packed_row, jnp.left_shift(val, pack_shift))
             out_ref[pl.ds(i, 1), col_slice] = packed_row
 
-    def inner_pipeline(gather_ref, out_ref, idx_ref, unpack_col_chunk):
-        row_slice = pl.ds(pl.program_id(0) * row_subchunk_size, row_subchunk_size)
-        subchunk_idxs = idx_ref[row_slice]
+    def chunk_indices(c, first_chunk, idx_window_base):
+        # The indices of sub-chunk `first_chunk + c`, read from the staged window.
+        offset = first_chunk * row_subchunk_size - idx_window_base
+        return idx_vmem_ref[
+            pl.ds(
+                pl.multiple_of(offset + c * row_subchunk_size, row_subchunk_size),
+                row_subchunk_size,
+            )
+        ]
+
+    def inner_pipeline(
+        gather_ref, out_ref, first_chunk, idx_window_base, unpack_col_chunk
+    ):
+        subchunk_idxs = chunk_indices(pl.program_id(0), first_chunk, idx_window_base)
         # Equivalent to `subchunk_idxs % packing`
         idx_rem = jnp.bitwise_and(subchunk_idxs, packing - 1)
 
@@ -180,13 +181,10 @@ def main_kernel_v2(
         )
         plsc.parallel_loop(0, num_phys_cols, step=unpack_col_chunk)(col_loop_fn)
 
-    def dma_out(gather_ref, extra_gather_ref=None, *, b_global):
+    def dma_out(gather_ref, extra_gather_ref=None, *, first_chunk):
         # 32-bit rows need no unpacking: the gathered block goes back to HBM
         # as it landed, by DMA rather than through vector loads and stores.
-        r = pl.program_id(0)
-        out_row = ((b_global * num_cores + core_index) * num_row_subchunks + r) * (
-            row_subchunk_size
-        )
+        out_row = (first_chunk + pl.program_id(0)) * row_subchunk_size
         pltpu.sync_copy(
             gather_ref,
             out_hbm_i32.at[
@@ -200,23 +198,22 @@ def main_kernel_v2(
                 extra_out_ref.bitcast(jnp.int32).at[pl.ds(out_row, row_subchunk_size)],
             )
 
-    def outer_pipeline(idx_ref):
-        b = pl.program_id(0)
-        b_global = b + block_start
-
-        unpack_col_chunk = 128
+    def run_window(first_chunk, num_chunks, idx_window_base):
+        # A one-iteration column loop would leave the pipeline's own loop
+        # innermost, whose software pipelining compiles 20x longer.
+        unpack_col_chunk = 128 if num_phys_cols > 128 else num_simd_lanes
         assert num_phys_cols % unpack_col_chunk == 0
         shift_amount = packing.bit_length() - 1
         gather_spec = pl.BlockSpec(
             (pl.Indirect(row_subchunk_size), num_phys_cols),
-            lambda r, col_id: (
+            lambda c, col_id: (
                 jnp.bitwise_right_shift(
-                    idx_ref[pl.ds(r * row_subchunk_size, row_subchunk_size)],
-                    shift_amount,
+                    chunk_indices(c, first_chunk, idx_window_base), shift_amount
                 ),
                 col_id,
             ),
         )
+        grid = (num_chunks, num_cols)
         if packing == 1:
             in_specs, ins = [gather_spec], [in_hbm_i32]
             if has_extra:
@@ -224,42 +221,62 @@ def main_kernel_v2(
                 in_specs.append(
                     pl.BlockSpec(
                         (pl.Indirect(row_subchunk_size), extra_in_ref.shape[-1]),
-                        lambda r, col_id: (
-                            idx_ref[pl.ds(r * row_subchunk_size, row_subchunk_size)],
+                        lambda c, col_id: (
+                            chunk_indices(c, first_chunk, idx_window_base),
                             0,
                         ),
                     )
                 )
                 ins.append(extra_in_ref.bitcast(jnp.int32))
             pltpu.emit_pipeline(
-                functools.partial(dma_out, b_global=b_global),
-                grid=(num_row_subchunks, num_cols),
+                functools.partial(dma_out, first_chunk=first_chunk),
+                grid=grid,
                 in_specs=in_specs,
             )(*ins)
             return
         pltpu.emit_pipeline(
             functools.partial(
-                inner_pipeline, idx_ref=idx_ref, unpack_col_chunk=unpack_col_chunk
+                inner_pipeline,
+                first_chunk=first_chunk,
+                idx_window_base=idx_window_base,
+                unpack_col_chunk=unpack_col_chunk,
             ),
-            grid=(num_row_subchunks, num_cols),
+            grid=grid,
             in_specs=gather_spec,
             out_specs=pl.BlockSpec(
                 (row_subchunk_size // packing, num_phys_cols),
-                lambda r, col_id: (
-                    (b_global * num_cores + core_index) * num_row_subchunks + r,
-                    col_id,
-                ),
+                lambda c, col_id: (first_chunk + c, col_id),
             ),
         )(in_hbm_i32, out_hbm_i32)
 
-    pltpu.emit_pipeline(
-        outer_pipeline,
-        grid=(num_blocks,),
-        in_specs=pl.BlockSpec(
-            (row_chunk_size,),
-            lambda b: ((b + block_start) * num_cores + core_index,),
-        ),
-    )(indices_hbm_ref)
+    def stage_window(first_chunk):
+        # Clamped so the fixed-size window stays inside the index array.
+        idx_window_base = jnp.minimum(
+            first_chunk * row_subchunk_size,
+            indices_hbm_ref.shape[0] - index_window,
+        )
+        idx_window_base = pl.multiple_of(idx_window_base, row_subchunk_size)
+        pltpu.sync_copy(
+            indices_hbm_ref.at[pl.ds(idx_window_base, index_window)], idx_vmem_ref
+        )
+        return idx_window_base
+
+    window_chunks = index_window // row_subchunk_size
+    if indices_hbm_ref.shape[0] <= index_window * num_workers:
+        # One window holds any subcore's run.
+        @pl.when(my_num_chunks > 0)
+        def _():
+            idx_window_base = stage_window(my_first_chunk)
+            run_window(my_first_chunk, my_num_chunks, idx_window_base)
+
+        return
+
+    # A longer run goes through one pipeline per window of staged indices.
+    @pl.loop(0, pl.cdiv(my_num_chunks, window_chunks))
+    def _(window):
+        first_chunk = my_first_chunk + window * window_chunks
+        num_chunks = jnp.minimum(window_chunks, my_num_chunks - window * window_chunks)
+        run_window(first_chunk, num_chunks, stage_window(first_chunk))
 
 
 @jax.jit
@@ -271,6 +288,9 @@ def ragged_gather_v2(
     extra: jax.Array | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Perform gather on indices within dynamic array start and end using BlockSpec.
+
+    Only rows [start, end) of the result are defined; the others are left
+    unwritten. Needs 0 <= start and end <= indices.size.
 
     With `extra`, a second 2-D array with the same rows, its rows are gathered
     by the same indices in the same kernel and the pair is returned. Both must
@@ -319,20 +339,13 @@ def ragged_gather_v2(
         )
 
     num_simd_lanes = sc_info.num_lanes
-    num_cores = sc_info.num_cores * sc_info.num_subcores
-    base_block_size = num_simd_lanes * num_cores
+    num_workers = sc_info.num_cores * sc_info.num_subcores
 
-    # Calculate ideal num_row_subchunks to avoid too much padding overhead.
-    num_row_subchunks = max(
-        1, min(4, (out_size + base_block_size - 1) // base_block_size)
-    )
-
-    row_subchunk_size = num_simd_lanes
-    row_chunk_size = row_subchunk_size * num_row_subchunks
-    block_size = row_chunk_size * num_cores
-
-    out_pad_size = ((out_size + block_size - 1) // block_size) * block_size - out_size
+    out_pad_size = -out_size % num_simd_lanes
     indices = jnp.pad(indices, ((0, out_pad_size)))
+    # Room for the longest run of sub-chunks one subcore takes, up to the cap.
+    num_chunks = (out_size + out_pad_size) // num_simd_lanes
+    index_window = min(-(-num_chunks // num_workers) * num_simd_lanes, MAX_INDEX_WINDOW)
 
     vector_mesh = plsc.VectorSubcoreMesh(
         num_cores=sc_info.num_cores,
@@ -357,7 +370,7 @@ def ragged_gather_v2(
             main_kernel_v2,
             core_axis_name=vector_mesh.core_axis_name,
             subcore_axis_name=vector_mesh.subcore_axis_name,
-            num_row_subchunks=num_row_subchunks,
+            index_window=index_window,
             has_extra=extra is not None,
         ),
         out_type=out_type,
@@ -369,6 +382,7 @@ def ragged_gather_v2(
         scratch_types=[
             pltpu.VMEM((16,), jnp.int32),
             pltpu.VMEM((16,), jnp.int32),
+            pltpu.VMEM((index_window,), jnp.int32),
             pltpu.SemaphoreType.DMA((1,)),
         ],
         mesh=vector_mesh,

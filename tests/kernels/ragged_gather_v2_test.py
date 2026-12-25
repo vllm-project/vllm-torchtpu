@@ -94,6 +94,24 @@ class GatherTest(jtu.JaxTestCase):
         self.assertArraysEqual(rows[start:end], x[indices][start:end])
         self.assertArraysEqual(extra_rows[start:end], extra[indices][start:end])
 
+    @parameterized.product(
+        start_end=[(5, 65531), (0, 17), (4100, 4100)],
+        dtype=[jnp.int32, jnp.bfloat16],
+    )
+    def test_sc_gather_subcore_runs(self, start_end, dtype):
+        """Runs longer than one staged index window, one sub-chunk, and none."""
+        start, end = start_end
+        in_size, out_size = 2048, 65536
+        key_x, key_i = jax.random.split(jax.random.key(0))
+        x = jax.random.normal(key_x, (in_size, 128), jnp.float32).astype(dtype)
+        indices = jax.random.randint(key_i, (out_size,), 0, in_size, jnp.int32)
+
+        actual = ragged_gather_v2(
+            x, indices, jnp.array([start], jnp.int32), jnp.array([end], jnp.int32)
+        )
+
+        self.assertArraysEqual(actual[start:end], x[indices][start:end])
+
     def test_gathers_extra_needs_one_column_chunk(self):
         self.assertTrue(gathers_extra(1536, jnp.int32))
         self.assertFalse(gathers_extra(1536, jnp.bfloat16))
