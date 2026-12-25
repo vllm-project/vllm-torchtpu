@@ -290,6 +290,35 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert "patch_mm_host_copies" in stages["worker_init"]
 
 
+def test_register_patch_appends_once_and_applies(registry):
+    reg, callbacks = registry
+    callbacks.first = Mock(return_value=None)
+    callbacks.model = Mock(return_value=None)
+    _patch(reg, callbacks, "first", ("platform_activation",))
+    patch = reg.Patch(
+        f"{callbacks.__name__}:model", ("platform_activation",), vllm_config=True
+    )
+    reg.register_patch(patch)
+    reg.register_patch(patch)
+    assert reg.PATCHES[1:] == (patch,)
+    vllm_cfg = object()
+    reg.apply("platform_activation", vllm_config=vllm_cfg)
+    callbacks.model.assert_called_once_with(vllm_config=vllm_cfg)
+
+
+def test_register_patch_rejects_a_conflicting_target_or_plugin_load(registry):
+    reg, callbacks = registry
+    target = f"{callbacks.__name__}:model"
+    reg.register_patch(reg.Patch(target, ("model_load",)))
+    with pytest.raises(ValueError, match="already registered"):
+        reg.register_patch(reg.Patch(target, ("model_load",), vllm_config=True))
+    with pytest.raises(ValueError, match="plugin_load"):
+        reg.register_patch(reg.Patch(f"{target}2", ("plugin_load",)))
+    with pytest.raises(ValueError, match="engine_core"):
+        reg.register_patch(reg.Patch(f"{target}3", ("engine_core",)))
+    assert len(reg.PATCHES) == 1
+
+
 def test_plugin_import_sets_environment_before_jax():
     import os
     import subprocess
