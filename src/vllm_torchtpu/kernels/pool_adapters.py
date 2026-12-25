@@ -484,7 +484,7 @@ def copy_blocks(
 
     When `vmem_budget_bytes` is given, the FIFO ring scratch budget scales up to
     `min(8, vmem_budget_bytes // block_bytes)` slots; otherwise a 32 MiB
-    default fits half of 64 MiB VMEM. Whenever ring scratch exceeds 16 MiB
+    default fits half of 64 MiB VMEM. Whenever ring scratch is at least 16 MiB
     (the smallest default compile-time scoped VMEM limit across supported TPU
     generations, including TPU v5e/v5p),
     `pltpu.CompilerParams(vmem_limit_bytes=budget * 2)` is set so Pallas raises
@@ -593,7 +593,7 @@ def _run_ring_copy_loop(
     already orders WAR).
     """
     read_lead = max(1, num_slots // 2)
-    zero, one, two = jnp.int32(0), jnp.int32(1), jnp.int32(2)
+    zero, one = jnp.int32(0), jnp.int32(1)
     n_i32 = jnp.int32(num_slots)
 
     def _slot(slot):
@@ -701,10 +701,6 @@ def _run_ring_copy_loop(
                 _slot(r_head), _pout(r_dst), out_sems.at[r_head]
             ).start(priority=1)
 
-        slot_state = tuple(
-            jnp.where(need_promote & (r_head == jnp.int32(k)), two, slot_state[k])
-            for k in range(num_slots)
-        )
         r_head = jnp.where(need_promote, (r_head + one) % n_i32, r_head)
         in_cnt = jnp.where(need_promote, in_cnt - one, in_cnt)
         out_cnt = jnp.where(need_promote, out_cnt + one, out_cnt)
@@ -763,7 +759,7 @@ def _copy_blocks_unchecked(
     `pl.debug_check` on its entry. Pairs with src == dst skip both HBM DMAs
     inside the kernel; multi-pair launches within the scratch budget stream
     through an N-slot FIFO ring overlapping reads (`priority=0`) and writes
-    (`priority=1`). Whenever ring scratch exceeds 16 MiB,
+    (`priority=1`). Whenever ring scratch is at least 16 MiB,
     `CompilerParams(vmem_limit_bytes=budget * 2)` is passed so Pallas raises
     its default scoped VMEM cap across supported TPU generations."""
     na = src_indices.shape[0]
@@ -781,7 +777,7 @@ def _copy_blocks_unchecked(
     scratch_bytes = num_slots * block_bytes
     compiler_params = (
         pltpu.CompilerParams(vmem_limit_bytes=budget * 2)
-        if scratch_bytes > _COPY_MIN_SCOPED_VMEM_BYTES
+        if scratch_bytes >= _COPY_MIN_SCOPED_VMEM_BYTES
         else None
     )
     message = None if in_pool is None else _replaced_pair_message(pool.shape[0])

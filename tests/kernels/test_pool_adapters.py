@@ -419,28 +419,35 @@ def test_copy_ring_slots_respects_budget_and_na(shape, na, budget, expected):
 @pytest.mark.parametrize(
     ("pool_shape", "budget", "expected_slots", "expected_vmem_limit"),
     [
-        ((NB, 64, 32, 2, 2, LANES), None, 8, None),  # 2 MiB * 8 = 16 MiB
+        ((NB, 64, 16, 2, 2, LANES), None, 8, None),  # 1 MiB * 8 = 8 MiB
         ((NB, BS, KH, PACK, LANES), 64 << 20, 8, None),  # 64 KiB -> 512 KiB
+        ((NB, 64, 32, 2, 2, LANES), None, 8, 64 << 20),  # 2 MiB * 8 = 16 MiB
+        ((NB, 48, 64, 2, 2, LANES), None, 8, 64 << 20),  # 3 MiB * 8 = 24 MiB
         ((NB, 64, 64, 2, 2, LANES), None, 8, 64 << 20),  # 4 MiB * 8 = 32 MiB
         ((NB, 128, 64, 2, 2, LANES), 32 << 20, 4, 64 << 20),  # 8 MiB * 4 = 32 MiB
         ((NB, 128, 64, 2, 2, LANES), 64 << 20, 8, 128 << 20),  # 8 MiB * 8 = 64 MiB
         ((NB, 64, 128, 4, 2, LANES), 64 << 20, 4, 128 << 20),  # 16 MiB * 4 = 64 MiB
+        ((NB, 128, 128, 4, 2, LANES), 64 << 20, 2, 128 << 20),  # 32 MiB * 2 = 64 MiB
     ],
     ids=[
-        "2mib-at-16mib-boundary",
+        "1mib-below-16mib",
         "small-block-64mib-budget",
+        "2mib-at-16mib-boundary",
+        "3mib-24mib-between-16-and-32",
         "default-32mib-scratch",
         "explicit-32mib-budget",
         "8mib-block-64mib-budget",
         "16mib-block-64mib-budget",
+        "32mib-block-64mib-budget",
     ],
 )
-def test_copy_blocks_sets_compiler_vmem_limit_above_16mib(
+def test_copy_blocks_sets_compiler_vmem_limit_at_or_above_16mib(
     debug_checks, pool_shape, budget, expected_slots, expected_vmem_limit
 ):
     """Verify `copy_blocks` forwards `vmem_budget_bytes` (with debug checks off
-    and on), raises CompilerParams.vmem_limit_bytes only when ring scratch
-    exceeds 16 MiB, and lowers cleanly for TPU."""
+    and on), allocates `expected_slots` VMEM scratch slots, raises
+    CompilerParams.vmem_limit_bytes when ring scratch is at least 16 MiB, and
+    lowers cleanly for TPU."""
     pool = jax.ShapeDtypeStruct(pool_shape, jnp.bfloat16)
     src = jnp.zeros((8,), dtype=jnp.int32)
     dst = jnp.zeros((8,), dtype=jnp.int32)
@@ -458,6 +465,16 @@ def test_copy_blocks_sets_compiler_vmem_limit_above_16mib(
         cp = pallas_eqns[0].params.get("compiler_params")
         actual_limit = cp.vmem_limit_bytes if cp is not None else None
         assert actual_limit == expected_vmem_limit
+        vmem_refs = [
+            iv
+            for iv in pallas_eqns[0].params["jaxpr"].invars
+            if getattr(iv.aval, "memory_space", None) == pltpu.VMEM
+        ]
+        assert len(vmem_refs) == 1
+        assert vmem_refs[0].aval.shape == (expected_slots, *pool_shape[1:])
+        assert pallas_eqns[0].params["grid_mapping"].grid == (
+            (1,) if expected_slots > 1 else (8,)
+        )
 
         lowered = (
             jax.jit(lambda p, s, d: pool_adapters.copy_blocks(p, s, d, **extra))
