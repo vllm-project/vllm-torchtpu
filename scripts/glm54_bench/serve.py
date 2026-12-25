@@ -43,7 +43,7 @@ def _launch_env(mode: str | None = None) -> dict[str, str]:
             VLLM_PP_LAYER_PARTITION="4,4,8,2",
             TPU_PP_LONE_PROMPT_CHUNKS="0",
             TPU_PP_EQUAL_COST_CHUNKS="0",
-            TPU_PP_HANDOFF_DEPTH="1",
+            TPU_PP_HANDOFF_DEPTH="2",
             TPU_PARALLEL_PRECOMPILE="0",
             TPU_PRECOMPILE_PEER_REPLAY="0",
             TPU_PRECOMPILE_TRACE_FIRST="0",
@@ -169,7 +169,7 @@ def main() -> None:
         "--pp-handoff-depth",
         type=int,
         choices=(1, 2),
-        help="PP4 only. Overlap an outgoing packet with the next receive at depth 2.",
+        help="PP4 only. Default 2 overlaps transfers. Use 1 for synchronous sends.",
     )
     parser.add_argument(
         "--gpu-memory-utilization",
