@@ -86,6 +86,9 @@ PATCHES = (
     # After compile_all_ranges: wraps the compile_all_ranges it installs under
     # TPU_PARALLEL_PRECOMPILE.
     Patch("vllm_torchtpu.compilation.bucket_filter:patch_bucket_filter", _ACTIVE),
+    # TODO(vllm-project/vllm#76706): Remove this patch once the pinned vLLM
+    # forwards the constructor prefix to TorchCompileWithNoGuardsWrapper.__init__
+    # for non-encoder modules.
     Patch("vllm_torchtpu:_patch_vllm_compile_prefix_isolation", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_config_hash_ignore_diagnostics", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_disable_compile_ranges", _ACTIVE),

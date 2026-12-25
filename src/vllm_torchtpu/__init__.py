@@ -1798,6 +1798,8 @@ def _patch_vllm_compile_prefix_isolation() -> None:
 
     from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 
+    from vllm_torchtpu.compilation.compile_prefix import infer_compile_prefix
+
     original_init = TorchCompileWithNoGuardsWrapper.__init__
     if getattr(original_init, "_tpu_compile_prefix_isolation_patch", False):
         return
@@ -1806,15 +1808,17 @@ def _patch_vllm_compile_prefix_isolation() -> None:
 
     def patched_init(self, compile_prefix: str = "", is_encoder: bool = False) -> None:
         if not compile_prefix and not is_encoder:
-            prefix = getattr(self, "prefix", None)
+            prefix = getattr(self, "prefix", None) or infer_compile_prefix(self)
             if prefix:
                 compile_prefix = prefix
             else:
-                # No self.prefix: fall back to a counter. Stable within a
-                # process but not across restarts, so the cache won't persist.
+                # No self.prefix and none inferable: fall back to a counter.
+                # Stable within a process but not across restarts, so the cache
+                # won't persist.
                 compile_prefix = f"_tpu_instance_{next(counter)}"
                 logger.warning(
-                    "compile_prefix isolation: %s has no self.prefix; using "
+                    "compile_prefix isolation: %s has no self.prefix and none "
+                    "could be inferred from child modules; using "
                     "non-deterministic fallback %s (its on-disk compile "
                     "cache will not persist across restarts).",
                     type(self).__name__,
@@ -1826,7 +1830,7 @@ def _patch_vllm_compile_prefix_isolation() -> None:
     TorchCompileWithNoGuardsWrapper.__init__ = patched_init
     logger.info(
         "Applied TPU patch: per-instance compile-artifact cache isolation "
-        "(compile_prefix keyed off self.prefix)."
+        "(compile_prefix keyed off self.prefix or inferred from child modules)."
     )
 
 
