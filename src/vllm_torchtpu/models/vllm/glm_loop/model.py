@@ -68,6 +68,8 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.mla.kv_cache_utils import KVCacheType
 from vllm_torchtpu.layers.adapter.dp_vocab_parallel import configure_glm_loop_top_tokens
 from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
 from vllm_torchtpu.models.vllm.glm_loop.layout import (
@@ -80,6 +82,24 @@ from vllm_torchtpu.models.vllm.glm_loop.layout import (
     remap_glm_loop_weight_name,
 )
 from vllm_torchtpu.utils import fresh_buffer
+
+# On PP=1 (shared prefill + decode/verify engine), limit cross-cycle HBM
+# gathered-KV caching to decode/verify buckets (matching the 64-token backbone
+# trace partition of TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS) so T=1024 prefill does
+# not retain 28 layers x 1.125 GiB in HBM. Folded PP=4 middle stages cache up
+# to max_num_batched_tokens using their otherwise-idle HBM headroom.
+_PP1_SHARE_GATHER_KV_MAX_TOKENS = 64
+_LOOP_GKV_PREFIX = "_loop_gkv_"
+_LOOP_GKV_SLOTS = 8
+
+
+def _loop_gkv_keys(index: int) -> tuple[str, ...]:
+    base = f"{_LOOP_GKV_PREFIX}{index}_"
+    return (
+        *(f"{base}n{i}" for i in range(_LOOP_GKV_SLOTS)),
+        *(f"{base}r{i}" for i in range(_LOOP_GKV_SLOTS)),
+        f"{base}lens",
+    )
 
 
 def _normalize_positions(positions: torch.Tensor) -> torch.Tensor:
@@ -175,6 +195,7 @@ class GlmLoopLaterCycleMLAAttention(nn.Module):
         # VllmTPUMLAAttention instance.
         src_mla = source.mla_attn.mla_attn
         dst_mla = self.mla_attn.mla_attn
+        src_mla.is_loop_source_mla_attn = True
         dst_mla.loop_source_layer_name = src_mla.layer_name
         # Non-submodule reference so Cycle 0 owns W_UK_T/W_UV extraction first
         # and Cycle 1 aliases the processed weights without re-reading kv_b_proj.
@@ -434,6 +455,27 @@ class GlmLoopModel(DeepseekV2Model):
         self._cycle0_topk_buffers = list(
             {id(b): b for b in slot_builder.slot_buffers.values()}.values()
         )
+        if len(self.pp4_phases) == 2:
+            candidate_cycle0_slots: Iterable[int] = self.pp4_phases[0]
+        elif len(self.pp4_phases) == 0:
+            candidate_cycle0_slots = range(
+                layout.first_cycle_start, layout.first_loop_end
+            )
+        else:
+            candidate_cycle0_slots = ()
+        source_mlas: list[Any] = []
+        for slot in candidate_cycle0_slots:
+            if not (0 <= slot < len(self.layers)):
+                continue
+            layer = self.layers[slot]
+            if isinstance(layer, PPMissingLayer):
+                continue
+            self_attn = getattr(layer, "self_attn", None)
+            wrapper = getattr(self_attn, "mla_attn", None)
+            mla = getattr(wrapper, "mla_attn", None)
+            if mla is not None and getattr(mla, "is_loop_source_mla_attn", False):
+                source_mlas.append(mla)
+        self._local_loop_source_mlas: tuple[Any, ...] = tuple(source_mlas)
 
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -486,6 +528,53 @@ class GlmLoopModel(DeepseekV2Model):
         # Next layer may mutate residual in place; clone to protect cycle_input.
         return hidden_states.clone(), None
 
+    def _clear_ephemeral_gathered_kv(self) -> None:
+        for mla in self._local_loop_source_mlas:
+            mla.__dict__.pop("_capture_loop_gathered_kv", None)
+            mla.__dict__.pop("_captured_loop_gathered_kv", None)
+
+    def pop_pp4_gathered_kv(
+        self, tensors: IntermediateTensors
+    ) -> dict[str, torch.Tensor]:
+        """Extract local Phase-0 gathered-KV buffers from ``IntermediateTensors``."""
+        keys = [k for k in tensors.tensors if k.startswith(_LOOP_GKV_PREFIX)]
+        return {k: tensors.tensors.pop(k) for k in keys}
+
+    def pp4_dummy_gathered_kv_inputs(
+        self, rows: int, device: torch.device
+    ) -> dict[str, torch.Tensor]:
+        """Build zero gathered-KV tensors matching Phase-1's real input schema."""
+        if not (self._local_loop_source_mlas and envs.TPU_GLM_LOOP_SHARE_GATHER_KV):
+            return {}
+        topk = int(self.config.index_topk)
+        if rows % _LOOP_GKV_SLOTS != 0 or topk % (_LOOP_GKV_SLOTS * 4) != 0:
+            return {}
+        dummy: dict[str, torch.Tensor] = {}
+        for idx, mla in enumerate(self._local_loop_source_mlas):
+            specs = getattr(mla, "mla_kv_spec", None)
+            if (
+                not specs
+                or len(specs) != 1
+                or specs[0].cache_type is not KVCacheType.UNIFIED
+            ):
+                return {}
+            cache_dtype = specs[0].torch_dtype
+            keys = _loop_gkv_keys(idx)
+            for k in keys[:_LOOP_GKV_SLOTS]:
+                dummy[k] = torch.zeros(
+                    (rows, topk // _LOOP_GKV_SLOTS, 128),
+                    dtype=cache_dtype,
+                    device=device,
+                )
+            for k in keys[_LOOP_GKV_SLOTS : 2 * _LOOP_GKV_SLOTS]:
+                dummy[k] = torch.zeros(
+                    (rows, (topk // 4) // _LOOP_GKV_SLOTS, 128),
+                    dtype=cache_dtype,
+                    device=device,
+                )
+            dummy[keys[-1]] = torch.ones((rows,), dtype=torch.int32, device=device)
+        return dummy
+
     def _run_pp4_phase(
         self,
         positions: torch.Tensor,
@@ -504,14 +593,41 @@ class GlmLoopModel(DeepseekV2Model):
         if slots[0] in self.loop_layout.cycle_starts:
             hidden, residual = self._enter_region(slots[0], hidden, residual, state)
         positions = _normalize_positions(positions)
-        for slot in slots:
-            hidden, residual = self.layers[slot](positions, hidden, residual)
+        topk = int(self.config.index_topk)
+        share_gkv = (
+            bool(self._local_loop_source_mlas)
+            and envs.TPU_GLM_LOOP_SHARE_GATHER_KV
+            and positions.shape[0] % _LOOP_GKV_SLOTS == 0
+            and topk % (_LOOP_GKV_SLOTS * 4) == 0
+        )
+        if phase == 0 and share_gkv:
+            for mla in self._local_loop_source_mlas:
+                mla.__dict__["_capture_loop_gathered_kv"] = True
+        elif phase == 1 and share_gkv:
+            for idx, mla in enumerate(self._local_loop_source_mlas):
+                keys = _loop_gkv_keys(idx)
+                if keys[0] in inputs.tensors:
+                    mla.__dict__["_captured_loop_gathered_kv"] = tuple(
+                        inputs[k] for k in keys
+                    )
+        captured_tensors: dict[str, torch.Tensor] = {}
+        try:
+            for slot in slots:
+                hidden, residual = self.layers[slot](positions, hidden, residual)
+            if phase == 0 and share_gkv:
+                for idx, mla in enumerate(self._local_loop_source_mlas):
+                    captured = mla.__dict__.get("_captured_loop_gathered_kv")
+                    if captured is not None:
+                        for k, val in zip(_loop_gkv_keys(idx), captured, strict=True):
+                            captured_tensors[k] = val
+        finally:
+            self._clear_ephemeral_gathered_kv()
 
         if slots[-1] + 1 == self.loop_layout.first_coda_slot:
             hidden, _ = self._enter_region(slots[-1] + 1, hidden, residual, state)
             residual = torch.zeros_like(hidden)
         assert residual is not None
-        result = {"hidden_states": hidden, "residual": residual}
+        result = {"hidden_states": hidden, "residual": residual, **captured_tensors}
         if state.cycle_input is not None:
             assert state.beta is not None
             result.update(cycle_input=state.cycle_input, beta=state.beta)
@@ -566,18 +682,32 @@ class GlmLoopModel(DeepseekV2Model):
         layout = self.loop_layout
         state = _GlmLoopState()
         aux_hidden_states: list[torch.Tensor] = []
+        share_gkv = (
+            bool(self._local_loop_source_mlas)
+            and envs.TPU_GLM_LOOP_SHARE_GATHER_KV
+            and positions_1d.shape[0] <= _PP1_SHARE_GATHER_KV_MAX_TOKENS
+        )
+        if share_gkv:
+            for mla in self._local_loop_source_mlas:
+                mla.__dict__["_capture_loop_gathered_kv"] = True
 
-        for slot in range(self.start_layer, self.end_layer):
-            if slot in self.aux_hidden_state_layers:
-                aux_hidden_states.append(
-                    hidden_states + residual if residual is not None else hidden_states
-                )
-            if slot in layout.region_boundaries:
-                hidden_states, residual = self._enter_region(
-                    slot, hidden_states, residual, state
-                )
-            layer = self.layers[slot]
-            hidden_states, residual = layer(positions_1d, hidden_states, residual)
+        try:
+            for slot in range(self.start_layer, self.end_layer):
+                if slot in self.aux_hidden_state_layers:
+                    aux_hidden_states.append(
+                        hidden_states + residual
+                        if residual is not None
+                        else hidden_states
+                    )
+                if slot in layout.region_boundaries:
+                    hidden_states, residual = self._enter_region(
+                        slot, hidden_states, residual, state
+                    )
+                layer = self.layers[slot]
+                hidden_states, residual = layer(positions_1d, hidden_states, residual)
+        finally:
+            if share_gkv:
+                self._clear_ephemeral_gathered_kv()
 
         if layout.coda_layers == 0 and state.cycle_input is not None:
             hidden_states, residual = self._enter_region(
@@ -770,14 +900,14 @@ class GlmLoopForCausalLM(DeepseekV2ForCausalLM, SupportsKVCacheGrouping):
         """Build zero return-trip tensors matching the real Phase-1 signature."""
         rows = hidden.shape[0]
         beta_shape = (rows, 1) if self.model.pp4_boundary_topk is not None else (rows,)
-        return IntermediateTensors(
-            {
-                "hidden_states": hidden,
-                "residual": torch.zeros_like(hidden),
-                "cycle_input": torch.zeros_like(hidden),
-                "beta": hidden.new_zeros(beta_shape),
-            }
-        )
+        tensors: dict[str, torch.Tensor] = {
+            "hidden_states": hidden,
+            "residual": torch.zeros_like(hidden),
+            "cycle_input": torch.zeros_like(hidden),
+            "beta": hidden.new_zeros(beta_shape),
+            **self.model.pp4_dummy_gathered_kv_inputs(rows, hidden.device),
+        }
+        return IntermediateTensors(tensors)
 
     def forward(
         self,
@@ -794,6 +924,7 @@ class GlmLoopForCausalLM(DeepseekV2ForCausalLM, SupportsKVCacheGrouping):
             return first
 
         assert isinstance(first, IntermediateTensors)
+        saved_gathered_kv = self.model.pop_pp4_gathered_kv(first)
         table = self.model.pp4_boundary_topk
         if table is not None:
             # Own the outgoing rows independently of the next indexer's donation.
@@ -818,6 +949,7 @@ class GlmLoopForCausalLM(DeepseekV2ForCausalLM, SupportsKVCacheGrouping):
                     else hidden.new_zeros((hidden.shape[0],)),
                 }
             )
+        second.tensors.update(saved_gathered_kv)
         return self.second_phase(positions, second)
 
     def set_moe_parameters(self) -> None:
