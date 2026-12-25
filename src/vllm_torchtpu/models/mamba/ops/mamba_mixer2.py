@@ -27,6 +27,9 @@ from vllm_torchtpu.kernels.ssd_scan import (
     mamba2_decode_state_fits_resident,
     mamba2_decode_step,
     mamba2_decode_vmem_bytes,
+    ragged_conv1d_block_tokens,
+    ragged_conv1d_pallas,
+    ragged_conv1d_supported,
     ragged_ssd_block_rows,
     ragged_ssd_pallas,
     ragged_ssd_supported,
@@ -206,6 +209,37 @@ def _ragged_ssd_block_rows(
     )
 
 
+def _conv_block_tokens(
+    *,
+    projected_states: jax.Array,
+    conv_state: jax.Array,
+    x_offset: int,
+    dim: int,
+    kernel_size: int,
+    num_seqs: int,
+    interpret: bool,
+) -> int | None:
+    """Tokens per grid step of ``ragged_conv1d_pallas`` (static shapes), or
+    None when the prefill conv cannot run it."""
+    num_tokens, width = projected_states.shape
+    if conv_state.ndim != 3 or not ragged_conv1d_supported(
+        width,
+        num_tokens,
+        x_offset,
+        dim,
+        kernel_size,
+        projected_states.dtype,
+        conv_state.dtype,
+    ):
+        return None
+    vmem_capacity = (
+        1 << 62  # CPU tests: no TPU VMEM to fit
+        if interpret
+        else pltpu.get_tpu_info().vmem_capacity_bytes
+    )
+    return ragged_conv1d_block_tokens(num_tokens, dim, num_seqs, vmem_capacity)
+
+
 def _use_ragged_ssd(**kwargs) -> bool:
     """Whether the prefill scan runs ``ragged_ssd_pallas`` (static shapes)."""
     return _ragged_ssd_block_rows(**kwargs) is not None
@@ -279,7 +313,46 @@ def run_jax_mamba_mixer_local(
         num_slots=num_slots,
     )
 
+    prefill_only = _runs_no_pure_decode(num_tokens, max_reqs, token_buckets)
+
+    # Decode-bucket programs keep the XLA conv in their (never taken in
+    # serving) prefill branch.
+    conv_block_tokens = (
+        _conv_block_tokens(
+            projected_states=j_projected_states,
+            conv_state=conv_state,
+            x_offset=tped_intermediate_size,
+            dim=tped_conv_size,
+            kernel_size=kernel_size,
+            num_seqs=state_indices.shape[0],
+            interpret=interpret,
+        )
+        if prefill_only
+        else None
+    )
+
     def _conv() -> tuple[jax.Array, jax.Array]:
+        if conv_block_tokens is not None:
+            total_tokens = jnp.minimum(meta.effective_query_start_loc[-1], num_tokens)
+            out_conv, tap_major_state = ragged_conv1d_pallas(
+                j_projected_states.T,
+                _tap_major(conv_state),
+                jnp.swapaxes(j_conv_weight[:, 0, :], 0, 1),
+                j_conv_bias,
+                meta.effective_query_start_loc,
+                state_indices,
+                meta.valid_state_slot & meta.has_initial_state,
+                meta.valid_state_slot
+                & (meta.effective_query_start_loc[1:] <= total_tokens),
+                total_tokens,
+                x_offset=tped_intermediate_size,
+                dim=tped_conv_size,
+                silu=has_silu_activation,
+                block_tokens=conv_block_tokens,
+                interpret=interpret,
+            )
+            # Back to slot-major: the inverse of `_tap_major`, also a bitcast.
+            return jnp.swapaxes(tap_major_state, 0, 1), out_conv
         out_conv, new_conv_state = causal_conv1d.ragged_causal_conv1d(
             hidden_states_B_C,
             conv_state,
@@ -542,7 +615,7 @@ def run_jax_mamba_mixer_local(
         # Back to slot-major: the inverse of `_tap_major`, also a bitcast.
         return jnp.swapaxes(decode_conv_state, 0, 1), decode_recurrent_state, y
 
-    if _runs_no_pure_decode(num_tokens, max_reqs, token_buckets):
+    if prefill_only:
         # Without the lax.cond, the batch-only metadata of the conv and the SSD
         # scan is shared by every layer of the step instead of rebuilt inside
         # each layer's branch.

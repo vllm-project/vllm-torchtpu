@@ -13,6 +13,11 @@
 # limitations under the License.
 """Pallas TPU kernels for Mamba-2 and Mamba-3 Selective State Space (SSD) scan."""
 
+from vllm_torchtpu.kernels.ssd_scan.mamba2_conv import (
+    ragged_conv1d_block_tokens,
+    ragged_conv1d_pallas,
+    ragged_conv1d_supported,
+)
 from vllm_torchtpu.kernels.ssd_scan.mamba2_decode import (
     mamba2_decode_fits_vmem,
     mamba2_decode_state_fits_resident,
@@ -43,6 +48,9 @@ __all__ = [
     "mamba2_decode_state_fits_resident",
     "mamba2_decode_step",
     "mamba2_decode_vmem_bytes",
+    "ragged_conv1d_block_tokens",
+    "ragged_conv1d_pallas",
+    "ragged_conv1d_supported",
     "ragged_ssd_fits_vmem",
     "ragged_ssd_pallas",
     "ragged_ssd_supported",
