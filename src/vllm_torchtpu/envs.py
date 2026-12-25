@@ -112,6 +112,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_FP8_GATHER: bool = False
     TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER: bool = False
     TPU_MINIMAX_M3_SP_FUSED_NORM: bool = False
+    TPU_MINIMAX_M3_DECODE_ADD_NORM: str = ""
+    TPU_MINIMAX_M3_DECODE_ADD_NORM_RES_HBM: bool = False
     TPU_MINIMAX_M3_SP_E4M3_QKV: bool = False
     TPU_MINIMAX_M3_SP_E4M3_SHARED: bool = False
     TPU_MINIMAX_M3_SP_A2A_OPROJ: str = "off"
@@ -1288,6 +1290,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (models/minimax_m3/kernels/sp_norm.py) instead of three XLA fusions.
     "TPU_MINIMAX_M3_SP_FUSED_NORM": env_bool(
         "TPU_MINIMAX_M3_SP_FUSED_NORM", default=False
+    ),
+    # Decode steps whose residual add + Gemma RMSNorm runs as one Pallas pass
+    # over VMEM rows (models/minimax_m3/kernels/decode_add_norm.py) instead of
+    # XLA's fusions: "name@lo-hi" entries ("," or ";" separated), name one of
+    # the decoder layer's input_layernorm / post_attention_layernorm, lo-hi
+    # the step's token range, lo < hi (e.g. "post_attention_layernorm@65-128":
+    # a single-size range would specialize the traced token count).
+    "TPU_MINIMAX_M3_DECODE_ADD_NORM": env_str("TPU_MINIMAX_M3_DECODE_ADD_NORM", ""),
+    # With TPU_MINIMAX_M3_DECODE_ADD_NORM: the kernel writes the new residual
+    # to HBM itself, block by block under its own compute, instead of handing
+    # XLA a VMEM buffer to evict.
+    "TPU_MINIMAX_M3_DECODE_ADD_NORM_RES_HBM": env_bool(
+        "TPU_MINIMAX_M3_DECODE_ADD_NORM_RES_HBM", default=False
     ),
     # "full" SP with the e4m3 gathers: qkv_proj and a dense layer's MLP gate_up
     # contract the gathered e4m3 rows against their e4m3 weight (e4m3 x e4m3,
