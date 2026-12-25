@@ -272,6 +272,38 @@ if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsPP
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
+    from vllm_torchtpu.models.vllm.glm_loop.model import GlmLoopForCausalLM
+
+
+@dataclass
+class _GlmLoopPendingPhase1:
+    """Deferred Cycle-1 visit state on folded PP4 middle stages (PP1/PP2)."""
+
+    num_tokens_padded: int
+    is_dummy: bool
+    generation: int | None
+    positions: torch.Tensor
+    attn_metadata: dict[str, AttentionMetadata]
+    saved_topk: tuple[torch.Tensor, ...]
+    boundary_topk: torch.Tensor | None
+    cycle_input: torch.Tensor | None
+    beta: torch.Tensor | None
+    num_reqs: int
+    valid_tokens: int
+    trace_kwargs: dict[str, Any]
+    dp_lockstep: bool
+
+
+def _is_glm_loop_pingpong_active(runner: Any) -> bool:
+    """Check whether ``runner`` is a TPUModelRunner with PP1/PP2 ping-pong on.
+
+    Guards against ``SimpleNamespace`` and ``MagicMock(spec=TPUModelRunner)``
+    test stand-ins that call unbound runner methods without running ``__init__``.
+    """
+    return (
+        isinstance(runner, TPUModelRunner) and runner._glm_loop_pingpong_active is True
+    )
+
 
 @dataclass
 class ExecuteModelState:
@@ -791,6 +823,8 @@ class TPUModelRunner(GPUModelRunner):
     # Default for a runner built without __init__.
     _pp_handoff: PPBuffered | GlmLoopHandoff | None = None
     _glm_loop_pp: bool = False
+    _glm_loop_pending: _GlmLoopPendingPhase1 | None = None
+    _glm_loop_next_step_probe: Callable[[], bool] | None = None
     _dp_step_other_decode: bool = False
     _bounded_replay: bounded_replay.BoundedReplayTracker | None = None
     _needs_host_schedule: bool = False
@@ -1296,6 +1330,8 @@ class TPUModelRunner(GPUModelRunner):
         # Hand-off between stages (pp_buffered); built in capture_model,
         # where every stage reaches the same point.
         self._pp_handoff = None
+        self._glm_loop_pending = None
+        self._glm_loop_next_step_probe = None
         # A sparse model's shared top-k index table, when this stage's layers
         # cannot all recompute it; set at load time under a pipeline.
         self._pp_topk_buffer: torch.Tensor | None = None
@@ -2166,7 +2202,26 @@ class TPUModelRunner(GPUModelRunner):
         if self._routed_experts is not None:
             self._routed_experts.close()
 
+    def set_glm_loop_next_step_probe(self, probe: Callable[[], bool] | None) -> None:
+        """Register a non-blocking RPC probe for folded PP4 ping-pong."""
+        self._glm_loop_next_step_probe = probe
+
+    @property
+    def _glm_loop_pingpong_active(self) -> bool:
+        """Whether PP1/PP2 decouple Cycle 0 and Cycle 1 for 2-microbatch overlap."""
+        if not (
+            self._glm_loop_pp
+            and isinstance(self._pp_handoff, GlmLoopHandoff)
+            and self._pp_handoff.depth == 2
+            and self._pp_handoff.stage in (1, 2)
+        ):
+            return False
+        from vllm_torchtpu.models.vllm.glm_loop.model import GlmLoopForCausalLM
+
+        return isinstance(self.model, GlmLoopForCausalLM)
+
     def close_glm_loop_handoff(self) -> None:
+        self._glm_loop_pending = None
         if isinstance(self._pp_handoff, GlmLoopHandoff):
             self._pp_handoff.close()
 
@@ -4664,6 +4719,280 @@ class TPUModelRunner(GPUModelRunner):
                     scheduler_output.free_encoder_mm_hashes,
                 )
 
+    def _glm_loop_should_defer_phase1(self, *, more_chunks_in_step: bool) -> bool:
+        """Agree across DP ranks and PP1/PP2 whether another forward follows.
+
+        All DP ranks on a stage must execute Phase 0 and Phase 1 in lockstep so
+        EP MoE collectives never deadlock, and PP1 and PP2 must make the exact
+        same defer/drain decision for every microbatch so the shared PP1->PP2
+        ICI link preserves strict FIFO send/receive order across hops 1 and 3.
+
+        Within a multi-chunk step, ``target_num_chunks`` is already identical
+        across DP ranks and PP stages. At a step boundary, PP1 runs the DP
+        readiness consensus (with a brief spin on partial readiness to absorb
+        IPC skew) and sends the authoritative decision to PP2 over the PP CPU
+        group; PP2 receives that decision instead of re-probing locally.
+        """
+        if more_chunks_in_step:
+            return True
+        handoff = self._pp_handoff
+        if isinstance(handoff, GlmLoopHandoff) and handoff.stage == 2:
+            return handoff.recv_defer_decision()
+
+        probe = self._glm_loop_next_step_probe
+        defer = False
+        if probe is not None:
+            if not self._dp_lockstep_enabled():
+                defer = bool(probe())
+            else:
+                from vllm.distributed.parallel_state import get_dp_group
+
+                dp_group = get_dp_group()
+                dp_size = dp_group.world_size
+                if dp_size <= 1:
+                    defer = bool(probe())
+                else:
+                    buf = torch.empty((1,), dtype=torch.int32, device="cpu")
+                    for attempt in range(4):
+                        buf[0] = 1 if probe() else 0
+                        torch.distributed.all_reduce(
+                            buf,
+                            op=torch.distributed.ReduceOp.SUM,
+                            group=dp_group.cpu_group,
+                        )
+                        ready = int(buf[0].item())
+                        if ready == dp_size:
+                            defer = True
+                            break
+                        if ready == 0:
+                            break
+                        if attempt < 3:
+                            time.sleep(0.00025)
+        if isinstance(handoff, GlmLoopHandoff) and handoff.stage == 1:
+            handoff.send_defer_decision(defer)
+        return defer
+
+    def _glm_loop_post_next_recv(self) -> None:
+        """Pre-post the next planned entry receive after Phase 1 ordering settles."""
+        handoff = self._pp_handoff
+        if isinstance(handoff, GlmLoopHandoff):
+            handoff.post_next()
+
+    def _glm_loop_run_real_phase0(
+        self,
+        *,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        attn_metadata: dict[str, AttentionMetadata],
+        num_tokens_padded: int,
+        num_reqs: int,
+        trace_kwargs: dict[str, Any],
+    ) -> _GlmLoopPendingPhase1:
+        handoff = self._pp_handoff
+        assert isinstance(handoff, GlmLoopHandoff)
+        glm_model = cast("GlmLoopForCausalLM", self.model)
+        gen, phase0_inputs = handoff.start_phase0(num_tokens_padded)
+        boundary_topk: torch.Tensor | None = None
+        if self._pp_topk_buffer is not None:
+            received_topk = phase0_inputs.tensors.get(_TOPK_INDICES)
+            if received_topk is not None:
+                boundary_topk = fresh_buffer(received_topk)
+        self._pp_take_topk_indices(phase0_inputs, num_tokens_padded)
+        plan = self._last_sequence_layout_plan
+        if plan is not None and plan.kind is SequenceLayoutKind.ALL:
+            valid_tokens = min(plan.local_num_tokens, num_tokens_padded)
+        else:
+            valid_tokens = num_tokens_padded
+        trace_name = f"ModelForwardPhase0: {num_reqs} reqs, {num_tokens_padded} toks"
+        if "min_kv_len" in trace_kwargs:
+            trace_name += (
+                f", kv_len min={trace_kwargs['min_kv_len']} "
+                f"avg={trace_kwargs['avg_kv_len']} "
+                f"max={trace_kwargs['max_kv_len']}"
+            )
+        with (
+            TraceAnnotation(
+                name=trace_name,
+                num_reqs=num_reqs,
+                **trace_kwargs,
+            ),
+            set_forward_context(
+                attn_metadata,
+                self.vllm_config,
+                num_tokens=num_tokens_padded,
+                num_tokens_across_dp=self._dp_num_tokens_across_dp(num_tokens_padded),
+            ),
+            set_vllm_model_wrapper_context(
+                mesh=self.mesh,
+                vllm_config=self.vllm_config,
+                kv_cache_bundle=self._kv_cache_bundle,
+            ),
+            self._stage_timing.stage("main_forward"),
+        ):
+            first, saved_topk = glm_model.forward_pp4_phase0(
+                input_ids,
+                positions,
+                phase0_inputs,
+                inputs_embeds,
+            )
+        cycle_input = first.tensors.get("cycle_input")
+        beta = first.tensors.get("beta")
+        handoff.finish_phase0(
+            gen,
+            num_tokens_padded,
+            self._pp_outgoing_tensors(first.tensors, num_tokens_padded),
+        )
+        return _GlmLoopPendingPhase1(
+            num_tokens_padded=num_tokens_padded,
+            is_dummy=False,
+            generation=gen,
+            positions=positions,
+            attn_metadata=attn_metadata,
+            saved_topk=saved_topk,
+            boundary_topk=boundary_topk,
+            cycle_input=cycle_input,
+            beta=beta,
+            num_reqs=num_reqs,
+            valid_tokens=valid_tokens,
+            trace_kwargs=trace_kwargs,
+            dp_lockstep=False,
+        )
+
+    def _glm_loop_run_real_phase1(self, pending: _GlmLoopPendingPhase1) -> None:
+        handoff = self._pp_handoff
+        assert isinstance(handoff, GlmLoopHandoff)
+        assert pending.generation is not None
+        glm_model = cast("GlmLoopForCausalLM", self.model)
+        padding_state = getattr(self, "_token_padding_state", None)
+        if padding_state is not None:
+            padding_state.update(pending.valid_tokens, pending.num_tokens_padded)
+        second_inputs = handoff.start_phase1(
+            pending.generation,
+            pending.num_tokens_padded,
+            cycle_input=pending.cycle_input,
+            beta=pending.beta,
+        )
+        glm_model.model.restore_pp4_topk(
+            pending.saved_topk,
+            pending.num_tokens_padded,
+            boundary_topk=pending.boundary_topk,
+        )
+        trace_name = (
+            f"ModelForwardPhase1: {pending.num_reqs} reqs, "
+            f"{pending.num_tokens_padded} toks"
+        )
+        with (
+            TraceAnnotation(
+                name=trace_name,
+                num_reqs=pending.num_reqs,
+                **pending.trace_kwargs,
+            ),
+            set_forward_context(
+                pending.attn_metadata,
+                self.vllm_config,
+                num_tokens=pending.num_tokens_padded,
+                num_tokens_across_dp=self._dp_num_tokens_across_dp(
+                    pending.num_tokens_padded
+                ),
+            ),
+            set_vllm_model_wrapper_context(
+                mesh=self.mesh,
+                vllm_config=self.vllm_config,
+                kv_cache_bundle=self._kv_cache_bundle,
+            ),
+            self._stage_timing.stage("main_forward"),
+        ):
+            phase1_out = glm_model.forward_pp4_phase1(pending.positions, second_inputs)
+        handoff.finish_phase1(
+            pending.generation,
+            pending.num_tokens_padded,
+            self._pp_outgoing_tensors(phase1_out.tensors, pending.num_tokens_padded),
+        )
+
+    def _glm_loop_run_dummy_phase0(
+        self, bucket: int, *, dp_lockstep: bool
+    ) -> _GlmLoopPendingPhase1:
+        captured: list[_GlmLoopPendingPhase1] = []
+        self._dummy_run(
+            bucket,
+            self.num_reqs_max_model_len,
+            self.max_num_blocks_per_req,
+            use_max_model_len=True,
+            dp_lockstep=dp_lockstep,
+            _glm_loop_phase0_capture=captured,
+        )
+        assert len(captured) == 1
+        return captured[0]
+
+    def _glm_loop_run_dummy_phase1(self, pending: _GlmLoopPendingPhase1) -> None:
+        glm_model = cast("GlmLoopForCausalLM", self.model)
+        padding_state = getattr(self, "_token_padding_state", None)
+        if padding_state is not None:
+            padding_state.update(pending.valid_tokens, pending.num_tokens_padded)
+        hidden = torch.zeros(
+            (pending.num_tokens_padded, self.model_config.get_hidden_size()),
+            dtype=self._hidden_states_dtype,
+            device=self.device,
+        )
+        second_inputs = glm_model.make_dummy_pp4_phase1_inputs(hidden)
+        with (
+            self.maybe_select_dummy_loras(
+                self.lora_config,
+                np.array([pending.num_tokens_padded], dtype=np.int32),
+            ),
+            set_forward_context(
+                pending.attn_metadata,
+                self.vllm_config,
+                num_tokens=pending.num_tokens_padded,
+                num_tokens_across_dp=self._dp_num_tokens_across_dp(
+                    pending.num_tokens_padded
+                ),
+            ),
+            set_vllm_model_wrapper_context(
+                mesh=self.mesh,
+                vllm_config=self.vllm_config,
+                kv_cache_bundle=self._kv_cache_bundle,
+            ),
+            megakernel_adapter.suppressed(self),
+        ):
+            out = glm_model.forward_pp4_phase1(pending.positions, second_inputs)
+            synchronize_tensors(
+                list(out.tensors.values()), wait=not pending.dp_lockstep
+            )
+
+    def _glm_loop_run_phase1(self, pending: _GlmLoopPendingPhase1) -> None:
+        if pending.is_dummy:
+            self._glm_loop_run_dummy_phase1(pending)
+        else:
+            self._glm_loop_run_real_phase1(pending)
+
+    def _glm_loop_advance_phase(
+        self,
+        new_pending: _GlmLoopPendingPhase1,
+        *,
+        more_chunks_in_step: bool,
+    ) -> None:
+        """Advance PP1/PP2 ping-pong state by one microbatch in DP lockstep."""
+        prev = self._glm_loop_pending
+        self._glm_loop_pending = None
+        if prev is not None:
+            self._glm_loop_run_phase1(prev)
+        if self._glm_loop_should_defer_phase1(more_chunks_in_step=more_chunks_in_step):
+            self._glm_loop_pending = new_pending
+        else:
+            self._glm_loop_run_phase1(new_pending)
+        self._glm_loop_post_next_recv()
+
+    def _glm_loop_drain_pending(self) -> None:
+        """Complete any suspended Phase 1 before non-pingpong or idle steps."""
+        pending = self._glm_loop_pending
+        if pending is None:
+            return
+        self._glm_loop_pending = None
+        self._glm_loop_run_phase1(pending)
+        self._glm_loop_post_next_recv()
+
     def _run_dp_dummy_chunk(self, bucket: int) -> None:
         # Idle DP columns execute both local graphs without a transfer.
         # Finish any tail before those graphs can reuse the index tables.
@@ -4684,9 +5013,18 @@ class TPUModelRunner(GPUModelRunner):
         # run_dp_dummy_draft read _dp_target_bucket for the coordinated,
         # equal-token shape.
         self._dp_target_bucket = bucket
+        pingpong_active = _is_glm_loop_pingpong_active(self)
+        if num_chunks == 0 and pingpong_active:
+            TPUModelRunner._glm_loop_drain_pending(self)
         # Phase 1: all TARGET dummy forwards.
-        for _ in range(num_chunks):
-            self._run_dp_dummy_chunk(bucket)
+        for chunk_idx in range(num_chunks):
+            if pingpong_active:
+                pending = self._glm_loop_run_dummy_phase0(bucket, dp_lockstep=True)
+                self._glm_loop_advance_phase(
+                    pending, more_chunks_in_step=chunk_idx + 1 < num_chunks
+                )
+            else:
+                self._run_dp_dummy_chunk(bucket)
         if self._pp_is_last:
             # Only the last pipeline stage scores prompt rows.
             self._dp_prompt_logprob_dummies(
@@ -4927,10 +5265,20 @@ class TPUModelRunner(GPUModelRunner):
             if has_kv_transfer_group()
             else None
         )
+        pingpong_active = _is_glm_loop_pingpong_active(self)
         while chunk_index < target_num_chunks:
+            more_chunks = chunk_index + 1 < target_num_chunks
             if start_index >= self.input_batch.num_reqs:
                 assert self._dp_target_bucket is not None
-                self._run_dp_dummy_chunk(self._dp_target_bucket)
+                if pingpong_active:
+                    pending = self._glm_loop_run_dummy_phase0(
+                        self._dp_target_bucket, dp_lockstep=True
+                    )
+                    self._glm_loop_advance_phase(
+                        pending, more_chunks_in_step=more_chunks
+                    )
+                else:
+                    self._run_dp_dummy_chunk(self._dp_target_bucket)
                 chunk_index += 1
                 continue
 
@@ -5023,10 +5371,6 @@ class TPUModelRunner(GPUModelRunner):
             assert sizing_input is not None
             num_tokens_padded = sizing_input.shape[0]
             self._token_padding_update(num_tokens_padded)
-            intermediate_tensors = None
-            if self._pp_handoff is not None:
-                intermediate_tensors = self._pp_handoff.start_forward(num_tokens_padded)
-                self._pp_take_topk_indices(intermediate_tensors, num_tokens_padded)
 
             trace_kwargs: dict[str, Any] = {}
             if TraceAnnotation.is_enabled():
@@ -5070,6 +5414,33 @@ class TPUModelRunner(GPUModelRunner):
                         input_ids=input_ids,
                     )
                 )
+
+            if (
+                pingpong_active
+                and model_kwargs is None
+                and self._routed_experts is None
+                and nan_check is None
+            ):
+                pending = self._glm_loop_run_real_phase0(
+                    input_ids=input_ids,
+                    positions=self.position_ids,
+                    inputs_embeds=inputs_embeds,
+                    attn_metadata=attn_metadata,
+                    num_tokens_padded=num_tokens_padded,
+                    num_reqs=num_reqs,
+                    trace_kwargs=trace_kwargs,
+                )
+                self._glm_loop_advance_phase(pending, more_chunks_in_step=more_chunks)
+                start_index = end_index
+                chunk_index += 1
+                continue
+
+            if pingpong_active and self._glm_loop_pending is not None:
+                TPUModelRunner._glm_loop_drain_pending(self)
+            intermediate_tensors = None
+            if self._pp_handoff is not None:
+                intermediate_tensors = self._pp_handoff.start_forward(num_tokens_padded)
+                self._pp_take_topk_indices(intermediate_tensors, num_tokens_padded)
 
             trace_name = f"ModelForward: {num_reqs} reqs, {num_tokens_padded} toks"
             if "min_kv_len" in trace_kwargs:
@@ -7323,6 +7694,7 @@ class TPUModelRunner(GPUModelRunner):
         profile_prefix: int | None = None,
         through_handoff: bool = False,
         profile_decode_query_lens: Sequence[int] | None = None,
+        _glm_loop_phase0_capture: list[_GlmLoopPendingPhase1] | None = None,
     ) -> float | None:
         """Run the forward at one bucket shape.
 
@@ -7344,6 +7716,9 @@ class TPUModelRunner(GPUModelRunner):
         """
         # Same fence discipline as a serving chunk: release the previous
         # chunk's host sources, then fence this one's before its forward.
+        pingpong_active = _is_glm_loop_pingpong_active(self)
+        if _glm_loop_phase0_capture is None and pingpong_active:
+            TPUModelRunner._glm_loop_drain_pending(self)
         self._wait_input_staging_fence()
         if self.model_adapter is not None:
             # The adapter owns its dummy-run geometry: it lays out the batch
@@ -7558,6 +7933,82 @@ class TPUModelRunner(GPUModelRunner):
                 sum(profile_query_lens) if profiling else 0, num_tokens
             )
         self._record_input_staging_fence()
+        if through_handoff and pingpong_active:
+            assert self._pp_handoff is not None and not profiling
+            assert isinstance(self._pp_handoff, GlmLoopHandoff)
+            handoff = self._pp_handoff
+            glm_model = cast("GlmLoopForCausalLM", self.model)
+            gen, phase0_inputs = handoff.start_phase0(num_tokens)
+            boundary_topk: torch.Tensor | None = None
+            if self._pp_topk_buffer is not None:
+                received_topk = phase0_inputs.tensors.get(_TOPK_INDICES)
+                if received_topk is not None:
+                    boundary_topk = fresh_buffer(received_topk)
+            self._pp_take_topk_indices(phase0_inputs, num_tokens)
+            with (
+                self.maybe_select_dummy_loras(
+                    self.lora_config, np.array([num_tokens], dtype=np.int32)
+                ),
+                set_forward_context(
+                    per_layer_attn_metadata,
+                    self.vllm_config,
+                    num_tokens=num_tokens,
+                    num_tokens_across_dp=self._dp_num_tokens_across_dp(num_tokens),
+                ),
+                set_vllm_model_wrapper_context(
+                    mesh=self.mesh,
+                    vllm_config=self.vllm_config,
+                    kv_cache_bundle=self._kv_cache_bundle,
+                ),
+                megakernel_adapter.suppressed(self),
+            ):
+                first, saved_topk = glm_model.forward_pp4_phase0(
+                    input_ids,
+                    position_ids,
+                    phase0_inputs,
+                    inputs_embeds,
+                )
+            cycle_input = first.tensors.get("cycle_input")
+            beta = first.tensors.get("beta")
+            handoff.finish_phase0(
+                gen,
+                num_tokens,
+                self._pp_outgoing_tensors(first.tensors, num_tokens),
+            )
+            second_inputs = handoff.start_phase1(
+                gen,
+                num_tokens,
+                cycle_input=cycle_input,
+                beta=beta,
+            )
+            glm_model.model.restore_pp4_topk(
+                saved_topk, num_tokens, boundary_topk=boundary_topk
+            )
+            with (
+                self.maybe_select_dummy_loras(
+                    self.lora_config, np.array([num_tokens], dtype=np.int32)
+                ),
+                set_forward_context(
+                    per_layer_attn_metadata,
+                    self.vllm_config,
+                    num_tokens=num_tokens,
+                    num_tokens_across_dp=self._dp_num_tokens_across_dp(num_tokens),
+                ),
+                set_vllm_model_wrapper_context(
+                    mesh=self.mesh,
+                    vllm_config=self.vllm_config,
+                    kv_cache_bundle=self._kv_cache_bundle,
+                ),
+                megakernel_adapter.suppressed(self),
+            ):
+                phase1_out = glm_model.forward_pp4_phase1(position_ids, second_inputs)
+            handoff.finish_phase1(
+                gen,
+                num_tokens,
+                self._pp_outgoing_tensors(phase1_out.tensors, num_tokens),
+            )
+            synchronize_tensors(None, wait=False)
+            return None
         intermediate_tensors = None
         if through_handoff:
             assert self._pp_handoff is not None and not profiling
@@ -7602,6 +8053,35 @@ class TPUModelRunner(GPUModelRunner):
                     inputs.append(self._pp_topk_buffer)
                 synchronize_tensors(inputs)
             started = time.perf_counter()
+            if _glm_loop_phase0_capture is not None:
+                assert intermediate_tensors is not None
+                glm_model = cast("GlmLoopForCausalLM", self.model)
+                glm_model.forward_pp4_phase0(
+                    input_ids,
+                    position_ids,
+                    intermediate_tensors,
+                    inputs_embeds,
+                    snapshot_topk=False,
+                )
+                _glm_loop_phase0_capture.append(
+                    _GlmLoopPendingPhase1(
+                        num_tokens_padded=num_tokens,
+                        is_dummy=True,
+                        generation=None,
+                        positions=position_ids,
+                        attn_metadata=per_layer_attn_metadata,
+                        saved_topk=(),
+                        boundary_topk=None,
+                        cycle_input=None,
+                        beta=None,
+                        num_reqs=actual_num_reqs,
+                        valid_tokens=0,
+                        trace_kwargs={},
+                        dp_lockstep=dp_lockstep,
+                    )
+                )
+                synchronize_tensors(None, wait=not dp_lockstep)
+                return None
             out, _ = self.forward_model(
                 input_ids=input_ids,
                 positions=position_ids,

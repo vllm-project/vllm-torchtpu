@@ -209,3 +209,56 @@ def test_nested_gate_checkpoint(stage):
         ("model.loop_damp_gates.0.weight", gate),
         ("model.loop_damp_gates.1.bias", gate),
     ]
+
+
+@pytest.mark.parametrize("stage", [False, True], indirect=["stage"])
+@torch.no_grad()
+def test_pp4_pingpong_interleaved_matches_pp1(stage):
+    """Two interleaved microbatches with different row counts match PP1 exactly."""
+    pos_a = torch.arange(7)
+    x_a = torch.arange(28).reshape(7, 4).float() / 10
+    pos_b = torch.arange(10, 15)
+    x_b = (torch.arange(20).reshape(5, 4).float() + 3.0) / 10
+
+    pp1 = stage(0, 1)
+    expected_a = pp1(None, pos_a, inputs_embeds=x_a)
+    expected_b = pp1(None, pos_b, inputs_embeds=x_b)
+
+    s0 = stage(0)
+    in_a = s0(None, pos_a, inputs_embeds=x_a)
+    in_b = s0(None, pos_b, inputs_embeds=x_b)
+    s1, s2 = stage(1), stage(2)
+
+    # Beat 0: 1a(A)
+    out_1a_a, saved_1a_a = s1.forward_pp4_phase0(None, pos_a, in_a)
+    assert out_1a_a["boundary_topk"].data_ptr() != saved_1a_a[-1].data_ptr()
+
+    # Beat 1: 2a(A) || 1a(B) (overwrites s1 anchor buffers with B!)
+    btopk_a = out_1a_a["boundary_topk"].clone()
+    s2.model.topk_indices_buffer[:7].copy_(btopk_a)
+    out_2a_a, saved_2a_a = s2.forward_pp4_phase0(None, pos_a, _pack(_sum(out_1a_a)))
+
+    out_1a_b, saved_1a_b = s1.forward_pp4_phase0(None, pos_b, in_b)
+
+    # Beat 2: 1b(A) || 2a(B) (overwrites s2 boundary & anchor buffers with B!)
+    s1.model.restore_pp4_topk(saved_1a_a, 7)
+    out_1b_a = s1.forward_pp4_phase1(pos_a, _pack(_sum(out_2a_a), out_1a_a))
+
+    btopk_b = out_1a_b["boundary_topk"].clone()
+    s2.model.topk_indices_buffer[:5].copy_(btopk_b)
+    out_2a_b, saved_2a_b = s2.forward_pp4_phase0(None, pos_b, _pack(_sum(out_1a_b)))
+
+    # Beat 3: 2b(A) || 1b(B)
+    s2.model.restore_pp4_topk(saved_2a_a, 7, boundary_topk=btopk_a)
+    out_2b_a = s2.forward_pp4_phase1(pos_a, _pack(_sum(out_1b_a), out_1b_a))
+
+    s1.model.restore_pp4_topk(saved_1a_b, 5)
+    out_1b_b = s1.forward_pp4_phase1(pos_b, _pack(_sum(out_2a_b), out_1a_b))
+
+    # Drain: 2b(B)
+    s2.model.restore_pp4_topk(saved_2a_b, 5, boundary_topk=btopk_b)
+    out_2b_b = s2.forward_pp4_phase1(pos_b, _pack(_sum(out_1b_b), out_1b_b))
+
+    s3 = stage(3)
+    torch.testing.assert_close(s3(None, pos_a, out_2b_a), expected_a)
+    torch.testing.assert_close(s3(None, pos_b, out_2b_b), expected_b)

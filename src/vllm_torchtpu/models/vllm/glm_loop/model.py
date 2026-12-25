@@ -51,6 +51,7 @@ from vllm.model_executor.models.deepseek_v2 import (
     DeepseekV2Model,
     DeepseekV2MoE,
 )
+from vllm.model_executor.models.interfaces import SupportsKVCacheGrouping
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
@@ -60,6 +61,12 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.v1.kv_cache_interface import (
+    KVCacheGroupSpec,
+    KVCacheSpec,
+    SlidingWindowMLASpec,
+    UniformTypeKVCacheSpecs,
+)
 
 from vllm_torchtpu.layers.adapter.dp_vocab_parallel import configure_glm_loop_top_tokens
 from vllm_torchtpu.models.vllm.glm_loop.kv_config import GlmLoopKVCacheOptions
@@ -393,6 +400,7 @@ class GlmLoopModel(DeepseekV2Model):
         )
         self.pp4_phases: tuple[tuple[int, ...], ...] = ()
         self.pp4_boundary_topk: torch.Tensor | None = None
+        self.pp4_cycle0_anchor_buffers: tuple[torch.Tensor, ...] = ()
         pp = get_pp_group()
         if pp.world_size == 4:
             rank = pp.rank_in_group
@@ -409,6 +417,15 @@ class GlmLoopModel(DeepseekV2Model):
                 ]
             if len(self.pp4_phases) == 2:
                 self.prefix = f"{self.prefix}.pp{rank}_cycle0"
+                anchors: list[torch.Tensor] = []
+                seen_anchors: set[int] = set()
+                for slot in self.pp4_phases[0]:
+                    if config.index_topk_pattern[slot] == "F":
+                        buf = slot_builder.slot_buffers[slot]
+                        if id(buf) not in seen_anchors:
+                            seen_anchors.add(id(buf))
+                            anchors.append(buf)
+                self.pp4_cycle0_anchor_buffers = tuple(anchors)
         else:
             self.start_layer, self.end_layer, self.layers = make_layers(
                 config.num_hidden_layers, slot_builder.build, prefix=f"{prefix}.layers"
@@ -500,6 +517,29 @@ class GlmLoopModel(DeepseekV2Model):
             result.update(cycle_input=state.cycle_input, beta=state.beta)
         return IntermediateTensors(result)
 
+    def snapshot_pp4_topk(self, rows: int) -> tuple[torch.Tensor, ...]:
+        """Copy local Cycle-0 anchor Top-K rows into independent buffers."""
+        return tuple(fresh_buffer(buf[:rows]) for buf in self.pp4_cycle0_anchor_buffers)
+
+    def restore_pp4_topk(
+        self,
+        saved: tuple[torch.Tensor, ...],
+        rows: int,
+        *,
+        boundary_topk: torch.Tensor | None = None,
+    ) -> None:
+        """Restore saved Top-K tables before Phase 1 of that microbatch."""
+        if boundary_topk is not None:
+            if rows == self.topk_indices_buffer.shape[0]:
+                self.topk_indices_buffer.copy_(boundary_topk)
+            else:
+                self.topk_indices_buffer[:rows].copy_(boundary_topk)
+        for buf, snap in zip(self.pp4_cycle0_anchor_buffers, saved, strict=True):
+            if rows == buf.shape[0]:
+                buf.copy_(snap)
+            else:
+                buf[:rows].copy_(snap)
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -581,10 +621,74 @@ class _GlmLoopSecondPhase(nn.Module):
         return self.backbone._run_pp4_phase(positions, intermediate_tensors, 1)
 
 
-class GlmLoopForCausalLM(DeepseekV2ForCausalLM):
+class GlmLoopForCausalLM(DeepseekV2ForCausalLM, SupportsKVCacheGrouping):
     """Text-only GLM-5.4 CausalLM with physical->logical weight remapping."""
 
     model_cls = GlmLoopModel
+
+    @classmethod
+    def get_kv_cache_groups(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: dict[str, KVCacheSpec],
+    ) -> list[KVCacheGroupSpec]:
+        """Keep Full MLA and Full Indexer paired in one group; isolate SWA.
+
+        Under a block-outermost layout (BLNHC/BLHNC), Full MLA and smaller-page
+        DSA Indexer layers share identical block lifetime and stay in one
+        ``UniformTypeKVCacheSpecs`` group, ordered by descending page size so
+        Full MLA offsets come first. Later-cycle ``SlidingWindowMLASpec`` layers
+        form their own window group whose per-block offsets overlay only Full
+        MLA geometries (never Indexer offsets), avoiding cross-stage padding
+        inflation while preserving 128-token sliding-window block reclamation.
+        """
+        from vllm.v1.core.kv_cache_planning import (
+            create_kv_cache_group_specs,
+            get_kv_cache_groups,
+            is_kv_cache_spec_uniform,
+            unify_hybrid_kv_cache_specs,
+        )
+
+        if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+            unify_hybrid_kv_cache_specs(kv_cache_spec)
+            return get_kv_cache_groups(vllm_config, kv_cache_spec)
+
+        swa_specs = {
+            name: spec
+            for name, spec in kv_cache_spec.items()
+            if isinstance(spec, SlidingWindowMLASpec)
+        }
+        full_specs = {
+            name: spec for name, spec in kv_cache_spec.items() if name not in swa_specs
+        }
+        layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+        if not swa_specs or not full_specs or not layout.is_block_outermost:
+            return get_kv_cache_groups(vllm_config, kv_cache_spec)
+
+        # Stable descending sort puts Full MLA layers before smaller Indexer
+        # layers so SWA offsets align strictly with Full MLA tensors.
+        ordered_full = dict(
+            sorted(full_specs.items(), key=lambda item: -item[1].page_size_bytes)
+        )
+        if is_kv_cache_spec_uniform(ordered_full):
+            full_groups = create_kv_cache_group_specs(
+                ordered_full, [list(ordered_full)]
+            )
+        else:
+            uniform_full = UniformTypeKVCacheSpecs.from_specs(ordered_full)
+            if uniform_full is None:
+                return get_kv_cache_groups(vllm_config, kv_cache_spec)
+            full_groups = [KVCacheGroupSpec(list(ordered_full), uniform_full)]
+
+        if is_kv_cache_spec_uniform(swa_specs):
+            swa_groups = create_kv_cache_group_specs(swa_specs, [list(swa_specs)])
+        else:
+            uniform_swa = UniformTypeKVCacheSpecs.from_specs(swa_specs)
+            if uniform_swa is None:
+                return get_kv_cache_groups(vllm_config, kv_cache_spec)
+            swa_groups = [KVCacheGroupSpec(list(swa_specs), uniform_swa)]
+
+        return full_groups + swa_groups
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         nn.Module.__init__(self)
@@ -630,6 +734,50 @@ class GlmLoopForCausalLM(DeepseekV2ForCausalLM):
             self.model.make_empty_intermediate_tensors
         )
         self.set_moe_parameters()
+
+    def forward_pp4_phase0(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors,
+        inputs_embeds: torch.Tensor | None = None,
+        *,
+        snapshot_topk: bool = True,
+    ) -> tuple[IntermediateTensors, tuple[torch.Tensor, ...]]:
+        """Run Cycle-0 visit on a folded PP4 middle stage and snapshot Top-K."""
+        assert self.second_phase is not None
+        first = self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+        assert isinstance(first, IntermediateTensors)
+        rows = first["hidden_states"].shape[0]
+        saved_topk = self.model.snapshot_pp4_topk(rows) if snapshot_topk else ()
+        table = self.model.pp4_boundary_topk
+        if table is not None and snapshot_topk:
+            # Keep outgoing hop-1 storage disjoint from saved_topk so an
+            # in-flight async send never aliases a restored working buffer.
+            first["boundary_topk"] = fresh_buffer(table[:rows])
+        return first, saved_topk
+
+    def forward_pp4_phase1(
+        self,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors,
+    ) -> IntermediateTensors:
+        """Run Cycle-1 visit on a folded PP4 middle stage."""
+        assert self.second_phase is not None
+        return self.second_phase(positions, intermediate_tensors)
+
+    def make_dummy_pp4_phase1_inputs(self, hidden: torch.Tensor) -> IntermediateTensors:
+        """Build zero return-trip tensors matching the real Phase-1 signature."""
+        rows = hidden.shape[0]
+        beta_shape = (rows, 1) if self.model.pp4_boundary_topk is not None else (rows,)
+        return IntermediateTensors(
+            {
+                "hidden_states": hidden,
+                "residual": torch.zeros_like(hidden),
+                "cycle_input": torch.zeros_like(hidden),
+                "beta": hidden.new_zeros(beta_shape),
+            }
+        )
 
     def forward(
         self,

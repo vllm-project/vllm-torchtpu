@@ -461,10 +461,13 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         model_config = getattr(vllm_config, "model_config", None)
         hf_text_config = getattr(model_config, "hf_text_config", None)
         hf_config = getattr(model_config, "hf_config", None)
-        model_type = getattr(hf_text_config, "model_type", None) or getattr(
-            hf_config, "model_type", None
+        text_model_type = getattr(hf_text_config, "model_type", None)
+        model_type = (
+            text_model_type
+            if isinstance(text_model_type, str)
+            else getattr(hf_config, "model_type", None)
         )
-        is_glm = model_type in (
+        is_glm = isinstance(model_type, str) and model_type in (
             "glm_moe_dsa",
             "glm_loop",
             "glm_loop_text",
@@ -484,20 +487,28 @@ class VllmTPUSparseAttnIndexer(SparseAttnIndexer):
         self.pcp_kv_gather = pcp_size > 1 and dcp_size > 1
         # Build eagerly: pallas.jax_op runs inspect.signature(), which Dynamo
         # cannot trace if the op is first built inside a compiled forward.
-        self.topk_op = self._build_streamidx_op(
-            glm52_prefill=is_glm,
-            glm_dense_v2=glm_dense_v2,
+        self.topk_op = (
+            self._build_streamidx_op(
+                glm52_prefill=is_glm,
+                glm_dense_v2=glm_dense_v2,
+            )
+            if is_glm
+            else self._build_streamidx_op()
         )
         self.topk_op_dcp = None
         self.interleave_size = 1
         if dcp_size > 1:
             assert parallel_config is not None
             self.interleave_size = parallel_config.cp_kv_cache_interleave_size
-            self.topk_op_dcp = self._build_streamidx_dcp_op(
-                dcp_size,
-                self.interleave_size,
-                glm_dcp_block_selector=(is_glm and envs.TPU_GLM_DCP_BLOCK_TOPK),
-                glm_dense_v2=glm_dense_v2,
+            self.topk_op_dcp = (
+                self._build_streamidx_dcp_op(
+                    dcp_size,
+                    self.interleave_size,
+                    glm_dcp_block_selector=(is_glm and envs.TPU_GLM_DCP_BLOCK_TOPK),
+                    glm_dense_v2=glm_dense_v2,
+                )
+                if is_glm
+                else self._build_streamidx_dcp_op(dcp_size, self.interleave_size)
             )
         if self.pcp_kv_gather:
             self.topk_op_pcp_prefill = self._build_pcp_prefill_topk_op(

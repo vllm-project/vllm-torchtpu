@@ -815,6 +815,22 @@ def test_glm52_sparse_mla_policy(monkeypatch, model_type, dense_v2, split_q, exp
     assert not attention_adapter._use_glm52_sparse_mla(None)
 
 
+def test_sparse_indexer_model_type_ignores_non_str_hf_text_config(monkeypatch):
+    """MagicMock hf_text_config must not shadow a real hf_config.model_type."""
+    config = MagicMock()
+    config.model_config.hf_config.model_type = "glm_moe_dsa"
+    # Unconfigured MagicMock.model_type is not a str; fallback must resolve it.
+    assert not isinstance(config.model_config.hf_text_config.model_type, str)
+    monkeypatch.setattr(envs, "TPU_GLM_DENSE_INDEXER_V2", True)
+    monkeypatch.setattr(envs, "TPU_MLA_SPARSE_SPLIT_Q", None)
+    assert attention_adapter._use_glm52_sparse_mla(config) is True
+    # String hf_text_config.model_type takes precedence (multimodal configs).
+    config.model_config.hf_text_config.model_type = "glm_loop_text"
+    assert attention_adapter._use_glm52_sparse_mla(config) is True
+    config.model_config.hf_text_config.model_type = "deepseek_v3"
+    assert attention_adapter._use_glm52_sparse_mla(config) is False
+
+
 def test_gather_ring_setting_defaults_on_and_rejects_non_bool():
     assert attention_adapter.sparse_mla_sc_gather_ring(None) is True
     with pytest.raises(ValueError, match="tpu_sparse_mla_sc_gather_ring"):

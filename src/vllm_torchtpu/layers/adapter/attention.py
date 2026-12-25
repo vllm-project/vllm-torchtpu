@@ -181,11 +181,15 @@ def _use_glm52_sparse_mla(config: VllmConfig | None) -> bool:
     model_config = getattr(config, "model_config", None)
     hf_text_config = getattr(model_config, "hf_text_config", None)
     hf_config = getattr(model_config, "hf_config", None)
-    model_type = getattr(hf_text_config, "model_type", None) or getattr(
-        hf_config, "model_type", None
+    text_model_type = getattr(hf_text_config, "model_type", None)
+    model_type = (
+        text_model_type
+        if isinstance(text_model_type, str)
+        else getattr(hf_config, "model_type", None)
     )
     return (
-        model_type in _GLM_SPARSE_MODEL_TYPES
+        isinstance(model_type, str)
+        and model_type in _GLM_SPARSE_MODEL_TYPES
         and envs.TPU_GLM_DENSE_INDEXER_V2
         and envs.TPU_MLA_SPARSE_SPLIT_Q is not False
     )
@@ -791,7 +795,7 @@ class PallasAttentionBackend(AttentionBackend):
     def supported_kv_cache_layouts(cls) -> tuple[VllmKVCacheLayout, ...]:
         if envs.VLLM_TPU_BLOCK_MAJOR_KV:
             return (VllmKVCacheLayout.BLNHC,)
-        return (VllmKVCacheLayout.LBNHC,)
+        return (VllmKVCacheLayout.LBNHC, VllmKVCacheLayout.BLNHC)
 
     @classmethod
     def supports_subpage_packing(cls) -> bool:
@@ -2186,7 +2190,7 @@ class PallasMLAttentionBackend(AttentionBackend):
     def supported_kv_cache_layouts(cls) -> tuple[VllmKVCacheLayout, ...]:
         if envs.VLLM_TPU_BLOCK_MAJOR_KV:
             return (VllmKVCacheLayout.BLNHC,)
-        return (VllmKVCacheLayout.LBNHC,)
+        return (VllmKVCacheLayout.LBNHC, VllmKVCacheLayout.BLNHC)
 
     @classmethod
     def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
@@ -2284,7 +2288,7 @@ class VllmTPUDeepseekV32IndexerBackend(DeepseekV32IndexerBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[VllmKVCacheLayout, ...]:
-        return (VllmKVCacheLayout.LBNHC,)
+        return (VllmKVCacheLayout.LBNHC, VllmKVCacheLayout.BLNHC)
 
     @staticmethod
     def get_name() -> str:
@@ -3920,26 +3924,61 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                         q_pe_dcp = all_gather_heads(
                             q_pe_flat, spans_pcp=self.pcp_kv_gather
                         )
-                    prefix_out, prefix_lse = layer.sparse_mla_dcp_prefix_read_lse_op(
-                        source_kv_cache,
-                        ql_nope_dcp,
-                        q_pe_dcp,
-                        topk_indices,
-                        source_metadata.block_tables,
-                        source_metadata.query_start_loc,
-                        source_metadata.request_distribution,
+                    # When Bank B (SWA) overlays Bank A's physical backing
+                    # tensor under HMA, update Bank B first so its donated
+                    # write runs before the read-only Bank A gather over
+                    # disjoint block IDs (avoiding XLA CopyInsertion of the
+                    # entire KV pool).
+                    shared_bank = (
+                        len(kv_cache) == len(source_kv_cache)
+                        and kv_cache[0] is source_kv_cache[0]
                     )
-                    window_out, window_lse = layer.sparse_mla_window_lse_op(
-                        kv_cache,
-                        ql_nope_dcp,
-                        q_pe_dcp,
-                        kv_c_normed_flat,
-                        k_pe_flat,
-                        attn_metadata.seq_lens,
-                        attn_metadata.block_tables,
-                        attn_metadata.query_start_loc,
-                        attn_metadata.request_distribution,
-                    )
+                    if shared_bank:
+                        window_out, window_lse = layer.sparse_mla_window_lse_op(
+                            kv_cache,
+                            ql_nope_dcp,
+                            q_pe_dcp,
+                            kv_c_normed_flat,
+                            k_pe_flat,
+                            attn_metadata.seq_lens,
+                            attn_metadata.block_tables,
+                            attn_metadata.query_start_loc,
+                            attn_metadata.request_distribution,
+                        )
+                        prefix_out, prefix_lse = (
+                            layer.sparse_mla_dcp_prefix_read_lse_op(
+                                source_kv_cache,
+                                ql_nope_dcp,
+                                q_pe_dcp,
+                                topk_indices,
+                                source_metadata.block_tables,
+                                source_metadata.query_start_loc,
+                                source_metadata.request_distribution,
+                            )
+                        )
+                    else:
+                        prefix_out, prefix_lse = (
+                            layer.sparse_mla_dcp_prefix_read_lse_op(
+                                source_kv_cache,
+                                ql_nope_dcp,
+                                q_pe_dcp,
+                                topk_indices,
+                                source_metadata.block_tables,
+                                source_metadata.query_start_loc,
+                                source_metadata.request_distribution,
+                            )
+                        )
+                        window_out, window_lse = layer.sparse_mla_window_lse_op(
+                            kv_cache,
+                            ql_nope_dcp,
+                            q_pe_dcp,
+                            kv_c_normed_flat,
+                            k_pe_flat,
+                            attn_metadata.seq_lens,
+                            attn_metadata.block_tables,
+                            attn_metadata.query_start_loc,
+                            attn_metadata.request_distribution,
+                        )
                     dcp_is_rank0 = getattr(layer, "_dcp_is_rank0", None)
                     if dcp_is_rank0 is None:
                         dcp_group = _get_dcp_group()
@@ -3970,27 +4009,59 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                                 layer, int(layer.loop_swa_window)
                             )
                         )
-                    prefix_out, prefix_lse = layer.sparse_mla_prefix_read_lse_op(
-                        source_kv_cache,
-                        ql_nope_flat,
-                        q_pe_flat,
-                        topk_indices,
-                        source_metadata.seq_lens,
-                        source_metadata.block_tables,
-                        source_metadata.query_start_loc,
-                        source_metadata.request_distribution,
+                    shared_bank = (
+                        len(kv_cache) == len(source_kv_cache)
+                        and kv_cache[0] is source_kv_cache[0]
                     )
-                    window_out, window_lse = layer.sparse_mla_window_lse_op(
-                        kv_cache,
-                        ql_nope_flat,
-                        q_pe_flat,
-                        kv_c_normed_flat,
-                        k_pe_flat,
-                        attn_metadata.seq_lens,
-                        attn_metadata.block_tables,
-                        attn_metadata.query_start_loc,
-                        attn_metadata.request_distribution,
-                    )
+                    if shared_bank:
+                        # Update Bank B before reading Bank A when both groups
+                        # overlay the same HMA tensor: Group 0 and Group 1
+                        # block IDs are disjoint, and running the donated
+                        # update first keeps live-range aliasing conflict-free
+                        # (zero XLA CopyInsertion of the KV pool).
+                        window_out, window_lse = layer.sparse_mla_window_lse_op(
+                            kv_cache,
+                            ql_nope_flat,
+                            q_pe_flat,
+                            kv_c_normed_flat,
+                            k_pe_flat,
+                            attn_metadata.seq_lens,
+                            attn_metadata.block_tables,
+                            attn_metadata.query_start_loc,
+                            attn_metadata.request_distribution,
+                        )
+                        prefix_out, prefix_lse = layer.sparse_mla_prefix_read_lse_op(
+                            source_kv_cache,
+                            ql_nope_flat,
+                            q_pe_flat,
+                            topk_indices,
+                            source_metadata.seq_lens,
+                            source_metadata.block_tables,
+                            source_metadata.query_start_loc,
+                            source_metadata.request_distribution,
+                        )
+                    else:
+                        prefix_out, prefix_lse = layer.sparse_mla_prefix_read_lse_op(
+                            source_kv_cache,
+                            ql_nope_flat,
+                            q_pe_flat,
+                            topk_indices,
+                            source_metadata.seq_lens,
+                            source_metadata.block_tables,
+                            source_metadata.query_start_loc,
+                            source_metadata.request_distribution,
+                        )
+                        window_out, window_lse = layer.sparse_mla_window_lse_op(
+                            kv_cache,
+                            ql_nope_flat,
+                            q_pe_flat,
+                            kv_c_normed_flat,
+                            k_pe_flat,
+                            attn_metadata.seq_lens,
+                            attn_metadata.block_tables,
+                            attn_metadata.query_start_loc,
+                            attn_metadata.request_distribution,
+                        )
                     outputs, _ = merge_attn_lse_pair(
                         prefix_out, prefix_lse, window_out, window_lse
                     )

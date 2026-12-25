@@ -27,7 +27,7 @@ from pathlib import Path
 
 # Physical chip count and workload map to (DP size, supported client counts).
 _LONG_CONTEXT = {
-    (4, "prefill"): (2, (16,)),
+    (4, "prefill"): (2, (16, 8)),
     (4, "decode"): (4, (32,)),
     (8, "prefill"): (4, (16, 32)),
     (16, "decode"): (16, (128,)),
@@ -169,6 +169,7 @@ def long_context(
     *,
     chips: int = 4,
     decode_length: int = 90000,
+    output_len: int | None = None,
     trials: int = 1,
     timeout: int | None = None,
 ) -> dict:
@@ -177,14 +178,18 @@ def long_context(
         raise ValueError(f"Unsupported workload: {chips} chips, {mode}")
     if trials < 1:
         raise ValueError("Expected at least one trial")
+    if output_len is not None and output_len < 1:
+        raise ValueError("Expected a positive output length")
     dp, supported = _LONG_CONTEXT[chips, mode]
     if per_rank is None:
         per_rank = supported[0] // dp
     concurrency = dp * per_rank
     if mode == "prefill":
-        length, shared, hit, warm, generated = 61440, 49152, 49152, 1, 16
+        length, shared, hit, warm = 61440, 49152, 49152, 1
+        generated = 1 if output_len is None else output_len
     else:
-        length, warm, generated = decode_length, 64, 1024
+        length, warm = decode_length, 64
+        generated = 1024 if output_len is None else output_len
         shared = length - 16
         # DCP2 stripes each 1024-token local page over two ranks.
         hit = shared // 2048 * 2048
@@ -268,8 +273,14 @@ def main() -> None:
     parser.add_argument(
         "--concurrency",
         type=int,
-        help="4 chips: prefill 16 or decode 32. 8 chips: prefill 16 (default) or 32. "
-        "16 chips: decode 128.",
+        help="4 chips: prefill 16 (default) or 8, or decode 32. "
+        "8 chips: prefill 16 (default) or 32. 16 chips: decode 128.",
+    )
+    parser.add_argument(
+        "--output-len",
+        type=int,
+        help="Generated tokens per hot request "
+        "(default 1 for prefill, 1024 for decode)",
     )
     parser.add_argument("--trials", type=int, help="Warm/hot pairs (default 1)")
     parser.add_argument(
@@ -296,6 +307,8 @@ def main() -> None:
         clients = args.concurrency if args.concurrency is not None else supported[0]
         if clients not in supported:
             parser.error(f"Choose --concurrency from {supported} for {key}")
+        if args.output_len is not None and args.output_len < 1:
+            parser.error("--output-len must be positive")
         if args.trials is not None and args.trials < 1:
             parser.error("--trials must be positive")
         if args.timeout is not None and args.timeout < 1:
@@ -306,13 +319,15 @@ def main() -> None:
             clients // dp,
             chips=args.chips,
             decode_length=args.decode_length or 90000,
+            output_len=args.output_len,
             trials=args.trials or 1,
             timeout=args.timeout or (7200 if args.chips > 4 else None),
         )
         args.output.write_text(json.dumps(result) + "\n")
         return
     if args.chips != 4 or any(
-        arg is not None for arg in (args.concurrency, args.trials, args.timeout)
+        arg is not None
+        for arg in (args.concurrency, args.output_len, args.trials, args.timeout)
     ):
         parser.error("Larger topologies and timing options require --long-context")
     report: dict[str, object] = {}

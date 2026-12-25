@@ -93,6 +93,9 @@ def _make_runner(
     runner._pp_is_first = True
     runner._pp_is_last = True
     runner._pp_handoff = None
+    runner._glm_loop_pp = False
+    runner._glm_loop_pending = None
+    runner._glm_loop_next_step_probe = None
     runner._adaptive_verification = None
     runner._routed_experts = None
     runner._dp_vocab_logits = False  # noqa: SLF001 -- runner stub state

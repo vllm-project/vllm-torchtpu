@@ -33,12 +33,117 @@ process widens its own reply ring (``widen_message_rings``); the ring size
 is the widest any pipeline in the process asked for.
 """
 
+from collections import deque
 from collections.abc import Callable
 from typing import Any, cast
 
 from vllm.logger import init_logger
 
+from vllm_torchtpu import envs
+
 logger = init_logger(__name__)
+_orig_worker_init_message_queues: Callable[..., Any] | None = None
+
+
+def _classify_worker_rpc(rpc_request: Any) -> str:
+    """Classify a WorkerProc RPC for folded PP4 middle-stage lookahead."""
+    if not isinstance(rpc_request, tuple) or len(rpc_request) < 4:
+        return "other"
+    method, args, _kwargs, _output_rank = rpc_request
+    if method == "sample_tokens":
+        return "noop"
+    if method == "execute_dummy_batch":
+        return "forward"
+    if method == "execute_model" and args:
+        total = getattr(args[0], "total_num_scheduled_tokens", None)
+        if total == 0:
+            return "noop"
+        if isinstance(total, int) and total > 0:
+            return "forward"
+    return "other"
+
+
+class _RpcLookaheadQueue:
+    """Non-blocking lookahead wrapper around ``WorkerProc.rpc_broadcast_mq``.
+
+    Allows folded PP4 middle stages (PP1/PP2) to inspect whether another
+    forward step is already queued behind no-op ``sample_tokens`` / 0-token
+    RPCs without ever blocking or reordering RPC execution.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self._buf: deque[Any] = deque()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def dequeue(self, timeout: float | None = None, indefinite: bool = False) -> Any:
+        if self._buf:
+            return self._buf.popleft()
+        return self._inner.dequeue(timeout=timeout, indefinite=indefinite)
+
+    def has_next_forward(self) -> bool:
+        """Return True iff the next non-noop queued RPC is a forward step."""
+        while True:
+            for item in self._buf:
+                kind = _classify_worker_rpc(item)
+                if kind == "noop":
+                    continue
+                return kind == "forward"
+            if getattr(self._inner, "shutting_down", False):
+                return False
+            if not self._inner.readable():
+                return False
+            self._buf.append(self._inner.dequeue(indefinite=False))
+
+
+def _install_glm_loop_rpc_lookahead() -> None:
+    """Expose non-blocking RPC lookahead to GLM Loop PP4 middle-stage runners."""
+    global _orig_worker_init_message_queues
+    from vllm.v1.executor.multiproc_executor import WorkerProc
+
+    if getattr(WorkerProc, "_tpu_glm_loop_lookahead_patch", False):
+        return
+    orig_init_mq = WorkerProc._init_message_queues
+    _orig_worker_init_message_queues = orig_init_mq
+
+    def _init_message_queues(
+        self: Any, input_shm_handle: Any, vllm_config: Any
+    ) -> None:
+        orig_init_mq(self, input_shm_handle, vllm_config)
+        worker = getattr(self, "worker", None)
+        if worker is None:
+            return
+        inner_worker = getattr(worker, "worker", worker)
+        runner = getattr(inner_worker, "model_runner", None)
+        if runner is None or not getattr(runner, "_glm_loop_pp", False):
+            return
+        from vllm.distributed.parallel_state import get_pp_group
+
+        if get_pp_group().rank_in_group not in (1, 2):
+            return
+        if not isinstance(self.rpc_broadcast_mq, _RpcLookaheadQueue):
+            self.rpc_broadcast_mq = _RpcLookaheadQueue(self.rpc_broadcast_mq)
+        runner.set_glm_loop_next_step_probe(self.rpc_broadcast_mq.has_next_forward)
+
+    WorkerProc._init_message_queues = _init_message_queues  # type: ignore[method-assign]
+    WorkerProc._tpu_glm_loop_lookahead_patch = True  # type: ignore[attr-defined]
+
+
+def _uninstall_glm_loop_rpc_lookahead() -> None:
+    """Restore ``WorkerProc._init_message_queues`` after lookahead patching."""
+    global _orig_worker_init_message_queues
+    from vllm.v1.executor.multiproc_executor import WorkerProc
+
+    if not getattr(WorkerProc, "_tpu_glm_loop_lookahead_patch", False):
+        return
+    if _orig_worker_init_message_queues is not None:
+        WorkerProc._init_message_queues = (  # type: ignore[method-assign]
+            _orig_worker_init_message_queues
+        )
+        _orig_worker_init_message_queues = None
+    delattr(WorkerProc, "_tpu_glm_loop_lookahead_patch")
 
 
 def buffered_extra_steps(stages: int) -> int:
@@ -110,6 +215,8 @@ def widen_message_rings(vllm_config: Any) -> None:
     if stages > 1:
         _widen_rpc_ring(stages, buffered_extra_steps(stages))
         _raise_steps_in_flight()
+        if envs.TPU_PP_HANDOFF_DEPTH >= 2:
+            _install_glm_loop_rpc_lookahead()
 
 
 def _install_take_draft_token_ids(executor_cls: Any) -> None:

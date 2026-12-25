@@ -22,6 +22,10 @@ from vllm_torchtpu.distributed import pp_engine
 @pytest.fixture(autouse=True)
 def fresh_ring_minimum(monkeypatch):
     monkeypatch.setattr(pp_engine, "_ring_chunks_needed", 0)
+    try:
+        yield
+    finally:
+        pp_engine._uninstall_glm_loop_rpc_lookahead()
 
 
 @pytest.fixture(autouse=True)
@@ -224,3 +228,68 @@ def test_a_single_stage_keeps_its_draft_tokens(monkeypatch, queue):
     single.vllm_config = _config(1)
     assert single.take_draft_token_ids() == "drafts"
     assert executor_cls().take_draft_token_ids() is None
+
+
+def test_rpc_lookahead_queue_skips_noops_and_preserves_order():
+    from collections import deque
+
+    class _InnerMQ:
+        def __init__(self, items):
+            self.items = deque(items)
+            self.shutting_down = False
+
+        def readable(self):
+            return bool(self.items)
+
+        def dequeue(self, timeout=None, indefinite=False):
+            return self.items.popleft()
+
+    rpc_sample = ("sample_tokens", (None,), {}, 3)
+    rpc_zero = ("execute_model", (_step(0, 0),), {}, 3)
+    rpc_fwd = ("execute_model", (_step(1024, 1),), {}, 3)
+    rpc_dummy = ("execute_dummy_batch", (), {}, 3)
+    rpc_ctrl = ("arm_glm_profile", ("prefill-c16",), {}, None)
+
+    inner = _InnerMQ([rpc_sample, rpc_zero, rpc_fwd, rpc_ctrl, rpc_dummy])
+    q = pp_engine._RpcLookaheadQueue(inner)
+    assert q.has_next_forward() is True
+    assert q.dequeue() is rpc_sample
+    assert q.dequeue() is rpc_zero
+    assert q.dequeue() is rpc_fwd
+    # Next item is a control RPC, so lookahead stops and returns False.
+    assert q.has_next_forward() is False
+    assert q.dequeue() is rpc_ctrl
+    # execute_dummy_batch counts as a forward step.
+    assert q.has_next_forward() is True
+    assert q.dequeue() is rpc_dummy
+    assert q.has_next_forward() is False
+
+    # Shutting down never blocks or raises during lookahead.
+    inner.items.append(rpc_fwd)
+    inner.shutting_down = True
+    assert q.has_next_forward() is False
+
+
+def test_worker_lookahead_patch_gates_on_handoff_depth_and_uninstalls(
+    monkeypatch, queue
+):
+    from vllm.v1.executor.multiproc_executor import WorkerProc
+
+    orig_init_mq = WorkerProc._init_message_queues
+    assert not getattr(WorkerProc, "_tpu_glm_loop_lookahead_patch", False)
+
+    # depth=1 does not patch WorkerProc._init_message_queues.
+    monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "1")
+    pp_engine.widen_message_rings(_config(4))
+    assert WorkerProc._init_message_queues is orig_init_mq
+    assert not getattr(WorkerProc, "_tpu_glm_loop_lookahead_patch", False)
+
+    # depth=2 installs the lookahead wrapper, and uninstall cleanly restores it.
+    monkeypatch.setenv("TPU_PP_HANDOFF_DEPTH", "2")
+    pp_engine.widen_message_rings(_config(4))
+    assert WorkerProc._init_message_queues is not orig_init_mq
+    assert getattr(WorkerProc, "_tpu_glm_loop_lookahead_patch", False)
+
+    pp_engine._uninstall_glm_loop_rpc_lookahead()
+    assert WorkerProc._init_message_queues is orig_init_mq
+    assert not getattr(WorkerProc, "_tpu_glm_loop_lookahead_patch", False)

@@ -263,6 +263,7 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert stages["plugin_load"] == [
         "_patch_vllm_gqa_dcp_limit",
         "register_mamba3_config",
+        "register_glm_loop_control_plane",
     ]
     assert stages["pre_register"] == ["_patch_vllm_tpu_runner_validation"]
     assert stages["engine_core"] == [
@@ -278,6 +279,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_same_step_prefix_hits",
         "patch_scheduler",
         "_patch_vllm_merge_multimodal_embeddings",
+        "register_glm_loop_control_plane",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]

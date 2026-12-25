@@ -1199,10 +1199,23 @@ def sparse_mla_attention_unified(
         query_start_loc_,
         request_distribution_,
     ):
-        def _default_path(c, q_n, q_r, k_c, k_r, s_len, b_tab, q_loc, r_dist):
+        def _default_path(
+            c,
+            q_n,
+            q_r,
+            k_c,
+            k_r,
+            s_len,
+            b_tab,
+            q_loc,
+            r_dist,
+            *,
+            do_kv_update: bool = not skip_kv_update,
+            return_updated_cache: bool = not skip_kv_update,
+        ):
             local_kv_cache = c
             local_topk_idx = topk_idx
-            if not skip_kv_update:
+            if do_kv_update:
                 local_kv_cache = sparse_mla_write_unified_kv_shard(
                     local_kv_cache,
                     k_c,
@@ -1250,12 +1263,12 @@ def sparse_mla_attention_unified(
                 lse = jnp.where(owns[:, None], lse, -jnp.inf)
                 out_slice = output[..., :lkv_dim]
                 return (
-                    (out_slice, lse)
-                    if skip_kv_update
-                    else (out_slice, lse, local_kv_cache)
+                    (out_slice, lse, local_kv_cache)
+                    if return_updated_cache
+                    else (out_slice, lse)
                 )
             out_slice = res[..., :lkv_dim]
-            return (out_slice,) if skip_kv_update else (out_slice, local_kv_cache)
+            return (out_slice, local_kv_cache) if return_updated_cache else (out_slice,)
 
         if allow_compact_swa128 and sparse_mla_window_compact.can_use_compact_swa128(
             ql_nope,
@@ -1275,8 +1288,20 @@ def sparse_mla_attention_unified(
             sm_scale=effective_sm_scale,
             dcp_size=mesh.shape.get(streamindex_topk.DCP_AXIS_NAME, 1),
         ):
-            return sparse_mla_window_compact.compact_swa128_with_fallback(
+            # Both branches execute the identical KV shard scatter. Hoisting it
+            # outside jax.lax.cond donates kv_cache in place and avoids a full
+            # conditional output buffer copy of the KV pool in XLA HLO.
+            updated_cache = sparse_mla_write_unified_kv_shard(
                 kv_cache,
+                kv_c_normed,
+                k_pe,
+                seq_lens_,
+                block_tables_,
+                query_start_loc_,
+                spec=spec,
+            )
+            return sparse_mla_window_compact.compact_swa128_with_fallback(
+                updated_cache,
                 ql_nope,
                 q_pe,
                 kv_c_normed,
@@ -1285,10 +1310,22 @@ def sparse_mla_attention_unified(
                 block_tables_,
                 query_start_loc_,
                 request_distribution_,
-                write_fn=lambda c, x, xr, s, bt, cu: sparse_mla_write_unified_kv_shard(
-                    c, x, xr, s, bt, cu, spec=spec
+                write_fn=None,
+                fallback_fn=lambda c, q_n, q_r, k_c, k_r, s_len, b_tab, q_loc, r_dist: (
+                    _default_path(
+                        c,
+                        q_n,
+                        q_r,
+                        k_c,
+                        k_r,
+                        s_len,
+                        b_tab,
+                        q_loc,
+                        r_dist,
+                        do_kv_update=False,
+                        return_updated_cache=False,
+                    )
                 ),
-                fallback_fn=_default_path,
                 sm_scale=effective_sm_scale,
             )
         return _default_path(
