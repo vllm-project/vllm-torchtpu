@@ -20,6 +20,7 @@ queries) are mocked at construction time so that all tests run without a real
 TPU.
 """
 
+import asyncio
 import contextlib
 import dataclasses
 import sys
@@ -29,20 +30,27 @@ import unittest
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 import torch
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm import SamplingParams
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorBase_V1,
+    KVConnectorRole,
+)
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.async_llm import AsyncLLM
+from vllm.v1.engine.output_processor import RequestState
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
     MambaSpec,
 )
-from vllm.v1.request import RequestStatus
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
@@ -962,6 +970,27 @@ class TestTPUConnector:
 # ---------------------------------------------------------------------------
 
 
+def _decode_request_state(kv_transfer_params: dict[str, Any]) -> RequestState:
+    """vLLM's output-processor state for a decode request with these params."""
+    request = EngineCoreRequest(
+        request_id="decode-req",
+        prompt_token_ids=[1] * 33,
+        mm_features=None,
+        sampling_params=SamplingParams(
+            max_tokens=4,
+            detokenize=False,
+            extra_args={"kv_transfer_params": dict(kv_transfer_params)},
+        ),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    request.external_req_id = "decode-req"
+    return RequestState.from_new_request(None, request, None, None, 0, None, False, 1)
+
+
 class TestTPURaidenConnectorScheduler:
     def setup_method(self):
         self.consumer = _make_raiden_scheduler(is_producer=False)
@@ -1277,6 +1306,7 @@ class TestTPURaidenConnectorScheduler:
             params
             == duplicate_params
             == {
+                "do_remote_prefill": True,
                 "req_id": req.request_id,
                 "uuid": 777,
                 "num_tokens": 65_023,
@@ -1297,6 +1327,100 @@ class TestTPURaidenConnectorScheduler:
         )
         assert duplicate_meta.reqs_to_send == {}
         assert req.status == status
+
+    def test_stage3_finish_params_mark_remote_prefill(self):
+        producer = _make_raiden_scheduler(is_producer=True, block_size=16, pcp_size=1)
+        consumer = _make_raiden_scheduler(block_size=16)
+        req = SimpleNamespace(
+            request_id="cached-handoff",
+            num_prompt_tokens=33,
+            num_computed_tokens=33,
+            kv_transfer_params=None,
+            status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        )
+        with (
+            patch(
+                f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
+                "prefill-controller.test:27000",
+            ),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1),
+            patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False),
+        ):
+            delay, params = producer.request_finished(req, [100, 101, 102])
+            assert delay
+            assert params["do_remote_prefill"] is True
+            # vLLM's P scheduler adds this to the params it returns to the client.
+            params["remote_prefill_cached_tokens"] = 16
+
+            req.kv_transfer_params = params
+            assert consumer.get_num_new_matched_tokens(req, 0) == (32, True)
+
+        # vLLM's output processor reports prefill's count only for params
+        # marked as remote prefill; unmarked, decode counts the pulled KV.
+        assert _decode_request_state(params).remote_prefill_cached_tokens == 16
+        unmarked = {k: v for k, v in params.items() if k != "do_remote_prefill"}
+        assert _decode_request_state(unmarked).remote_prefill_cached_tokens is None
+
+    def test_rejected_request_notice_releases_producer_registration(self):
+        producer = _make_raiden_scheduler(is_producer=True, block_size=16, pcp_size=1)
+        consumer = _make_raiden_scheduler(block_size=16)
+        finished = SimpleNamespace(
+            request_id="rejected-source",
+            num_prompt_tokens=33,
+            num_computed_tokens=33,
+            kv_transfer_params=None,
+            status=RequestStatus.FINISHED_LENGTH_CAPPED,
+        )
+        with (
+            patch(
+                f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
+                "prefill-controller.test:27000",
+            ),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1),
+            patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False),
+        ):
+            _, params = producer.request_finished(finished, [100, 101, 102])
+        # The notice vLLM itself submits for a rejected request, as the engine
+        # core turns it into a scheduler request.
+        engine_core = MagicMock(add_request_async=AsyncMock())
+        asyncio.run(
+            AsyncLLM.notify_kv_transfer_request_rejected(
+                SimpleNamespace(engine_core=engine_core),  # type: ignore[arg-type]
+                "rejected",
+                params,
+            )
+        )
+        notice = Request.from_engine_core_request(
+            engine_core.add_request_async.await_args.args[0], None
+        )
+        connector = TPURaidenConnector.__new__(TPURaidenConnector)
+        connector.connector_scheduler = consumer
+        connector._stage3_transfer_groups = [SimpleNamespace(cache_group_index=0)]
+        connector._stage3_mamba_group_indices = []
+        connector._stage3_fa_group_index = 0
+
+        with patch(f"{_MOD}.logger") as log:
+            consumer.on_new_request(notice)
+            notice.status = RequestStatus.FINISHED_ABORTED
+            # vLLM hands over one empty block list per KV cache group.
+            assert connector.request_finished_all_groups(notice, ([],)) == (
+                False,
+                None,
+            )
+
+        release = consumer.reqs_to_load["rejected"]
+        assert release.release_only
+        assert release.source_req_id == params["req_id"]
+        assert release.uuid == params["uuid"]
+        log.warning.assert_not_called()
+
+    def test_raiden_connector_keeps_remote_prefill_loads_out_of_async_queue(self):
+        connector = TPURaidenConnector.__new__(TPURaidenConnector)
+        req = SimpleNamespace(kv_transfer_params={"do_remote_prefill": True})
+
+        # vLLM's default would route the request to the async KV load queue.
+        assert KVConnectorBase_V1.may_load_async(connector, req)
+        assert connector.may_load_async(req) is False
 
     @pytest.mark.parametrize("num_computed_tokens", [32_775, 32_768])
     def test_v3_stage3_finish_trims_blocks_past_the_transfer_prefix(
@@ -1859,6 +1983,7 @@ class TestTPURaidenConnectorScheduler:
         req.num_prompt_tokens = 2048
         req.prompt_token_ids = [0] * 2048
         req.status = RequestStatus.RUNNING
+        req.abort_immediately = False
         req.kv_transfer_params = _with_overrides(cls._VALID_STAGE3_PARAMS, overrides)
         return req
 
@@ -1894,6 +2019,7 @@ class TestTPURaidenConnectorScheduler:
 
         with (
             patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False),
+            patch(f"{_MOD}.logger.warning") as warning,
         ):
             consumer = _make_raiden_scheduler(is_producer=False, block_size=1024)
             consumer.on_new_request(req)
@@ -1902,6 +2028,10 @@ class TestTPURaidenConnectorScheduler:
             consumer.update_state_after_alloc(req, blocks, 2047)
             consumer.request_finished(req, [50, 51])
 
+        assert any(
+            "the request prefills locally" in call.args[0]
+            for call in warning.call_args_list
+        )
         assert req.kv_transfer_params[_KV_PARAMS_REJECTED]
         if releases:
             load = consumer.reqs_to_load.pop("wire-dst")

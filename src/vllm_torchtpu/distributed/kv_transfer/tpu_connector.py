@@ -854,6 +854,14 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
             request, num_computed_tokens
         )
 
+    def may_load_async(self, request: "Request") -> bool:
+        # vLLM's default answers from `do_remote_prefill`, which the producer
+        # sets. Starting Stage-3 loads while the batch is full
+        # (--max-num-inflight-kv-loads) is not validated on TPU, and inline
+        # loads are not async at all, so keep these requests in the regular
+        # waiting queue.
+        return False
+
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
@@ -1335,12 +1343,20 @@ class TPURaidenConnectorScheduler:
         owner = self._stage3_active_source_req_ids.get(source_req_id or "")
         if owner is None or owner == request.request_id:
             self._enqueue_stage3_release(request)
-        logger.warning(
-            "Ignoring invalid kv_transfer_params for req_id=%s: %s; "
-            "the request prefills locally",
-            request.request_id,
-            reason,
-        )
+        if request.abort_immediately:
+            # vLLM's notice for a request rejected before it reached the
+            # engine: a one-token stand-in, so its params never validate.
+            logger.info(
+                "req_id=%s was rejected before it reached the engine; nothing to load",
+                request.request_id,
+            )
+        else:
+            logger.warning(
+                "Ignoring invalid kv_transfer_params for req_id=%s: %s; "
+                "the request prefills locally",
+                request.request_id,
+                reason,
+            )
         params[_KV_PARAMS_REJECTED] = reason
         params["_remote_kv_processed"] = True
 
@@ -2065,6 +2081,9 @@ class TPURaidenConnectorScheduler:
             registered_ahead=ahead,
         )
         params: dict[str, Any] = {
+            # vLLM's P/D marker: P's scheduler then attaches its own cached-token
+            # count, which D's output processor reports instead of the pulled KV.
+            "do_remote_prefill": True,
             "req_id": request.request_id,
             "uuid": uuid,
             "num_tokens": num_tokens,
