@@ -170,6 +170,69 @@ def test_swa_decode_bkv_capped_at_half_window_prefill_uncapped():
     assert v6e_swa_dec == v6e_full_dec
 
 
+def test_swa_512_caps_decode_and_prefill_on_v7x_only():
+    """On TPU v7x, sliding_window=512 caps decode bkv_sz to 256 and prefill to 512."""
+    swa_cfg = configs.ModelConfigs(
+        num_q_heads=8,
+        num_kv_heads=1,
+        head_dim=128,
+        mask_value=-1e9,
+        sliding_window=512,
+    )
+    full_cfg = dataclasses.replace(swa_cfg, sliding_window=None)
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=8,
+        page_size=256,
+        total_q_tokens=2048,
+        num_page_indices=64 * 8,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.float8_e4m3fn,
+        dtype_out=jnp.bfloat16,
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+    )
+    vmem_limit = 64 * 1024 * 1024
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x", mxu_column_size=256),
+    ):
+        swa_dec, swa_pre = wrapper.calculate_block_sizes(
+            swa_cfg, serve_cfg, vmem_limit, decode_query_size=9
+        )
+        full_dec, full_pre = wrapper.calculate_block_sizes(
+            full_cfg, serve_cfg, vmem_limit, decode_query_size=9
+        )
+        # When page_size exceeds the 512 cap, align_to rounds the cap up to bkv_stride.
+        # Use num_q_heads=2 so uncapped prefill also exceeds 1024 and the cap fires.
+        large_page_size = 1024
+        large_page_cfg = dataclasses.replace(serve_cfg, page_size=large_page_size)
+        large_swa_cfg = dataclasses.replace(swa_cfg, num_q_heads=2)
+        large_full_cfg = dataclasses.replace(full_cfg, num_q_heads=2)
+        swa_dec_large, swa_pre_large = wrapper.calculate_block_sizes(
+            large_swa_cfg, large_page_cfg, vmem_limit, decode_query_size=9
+        )
+        full_dec_large, full_pre_large = wrapper.calculate_block_sizes(
+            large_full_cfg, large_page_cfg, vmem_limit, decode_query_size=9
+        )
+    assert full_dec.bkv_sz > 256 and full_pre.bkv_sz > 512
+    assert swa_dec.bkv_sz == 256 and swa_dec.bq_sz == 9
+    assert swa_pre.bkv_sz == 512 and swa_pre.bq_sz == 512
+    assert full_dec_large.bkv_sz > large_page_size
+    assert full_pre_large.bkv_sz > large_page_size
+    assert swa_dec_large.bkv_sz == large_page_size
+    assert swa_pre_large.bkv_sz == large_page_size
+    assert swa_pre_large.bq_sz == large_page_size
+
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(6, chip_version="v6e", mxu_column_size=256),
+    ):
+        assert wrapper.calculate_block_sizes(
+            swa_cfg, serve_cfg, vmem_limit, decode_query_size=9
+        ) == wrapper.calculate_block_sizes(
+            full_cfg, serve_cfg, vmem_limit, decode_query_size=9
+        )
+
+
 def test_head_along_sublane_large_page_size_aligns_bkv_default():
     """When page_size > mxu_column_size, bkv_default aligns up to page_size."""
     model_cfg = configs.ModelConfigs(
