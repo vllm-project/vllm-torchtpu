@@ -102,7 +102,15 @@ Removed context-parallel variables. Startup fails while any of them is set:
 
 ### Worker CPU pinning
 
-`--additional-config '{"tpu_cpu_pinning": true}'` (default `false`) pins each worker's threads to the CPUs of its chip's NUMA node after warmup. A model directory can turn it on by default for its architectures (see [Model directories](../developers_guide/model_directories.md#optional-behaviour)); `false` then turns it off. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. See [Parallelism](../user_guide/parallelism.md#6-worker-cpu-pinning-after-warmup).
+`--additional-config '{"tpu_cpu_pinning": ...}'` (default `false`) pins each worker's threads after warmup. Accepts a `bool` (`true` = `{"mode": "numa"}`, `false` = `{"mode": "off"}`) or a JSON object with keys:
+
+- `mode`: `"off"` (default), `"numa"` (chip NUMA node CPUs), `"slice"` (disjoint per-worker physical core slices), or `"core"` (dedicated physical core per worker step thread, with EngineCore and API servers kept off step cores).
+- `reserve` (`int`, default `2`): physical cores per NUMA node left free by worker slices in `"slice"` mode.
+- `engine` (`str`, default `"off"`): `"off"`, `"reserved"`, or `"reserved:<node>"`; in `"slice"` mode with a multiprocess executor (unsupported with `uni`), pins EngineCore and API-server processes to the reserved cores.
+- `migrate` (`bool`, default `false`): moves each pinned worker's private pages to its chip's NUMA node via `libnuma` (`numa_migrate_pages` + `numa_set_preferred`).
+- `skip_cpus` (`str`, default `""`): CPU list (e.g. `"0"` or `"0-23"`) whose physical cores are omitted from worker slices and the engine reserve while keeping each slice's size.
+
+A model directory can turn `tpu_cpu_pinning` on by default for its architectures (see [Model directories](../developers_guide/model_directories.md#optional-behaviour)); `false` or `{"mode": "off"}` then turns it off. Unknown keys or invalid types/values fail at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. See [Parallelism](../user_guide/parallelism.md#6-worker-cpu-pinning-after-warmup).
 
 ### Deferred KV connector initialization
 
@@ -111,6 +119,10 @@ Removed context-parallel variables. Startup fails while any of them is set:
 ### Prefix-aware scheduling: connector warmth
 
 `--additional-config '{"paw_connector_warmth": true}'` (default `false`) makes `PrefixAwareScheduler` (`--scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler`) also count the prompt tokens the KV connector could load from its own tier as warm, not only the tokens resident in HBM. Only a connector that implements `ExternalPrefixProbe` (`core/external_prefix_probe.py`) answers; today that is the Raiden offloading connector (`TPURaidenOffloadingConnector`, host-DRAM KV offload). The scheduler asks the connector for up to `PrefixAwareScheduler.WINDOW` (64) waiting requests per step and caches each answer for 8 scheduler steps; the estimate is clamped to the request's cache hit limit, and a request with a hit limit gets no connector warmth. Only the top-level connector is checked: a probing connector inside `MultiConnector` / `TPUMultiConnector` is not found, and requests then rank by HBM warmth only. If the probe raises, the scheduler logs it once and ranks by HBM warmth from then on. A non-bool value fails at startup. The setting only changes host-side admission order, so it is not part of the compile cache key. Off by default because host tokens still need new HBM blocks when the request is admitted; it becomes the default (and the key goes away) once an on/off A/B at high KV usage on a host-offload config shows a p90 E2EL and TPS gain.
+
+### Packed `NewRequestData.block_ids` (`additional_config`)
+
+`--additional-config '{"tpu_newreq_blkarr": true}'` (default `false`) packs `NewRequestData.block_ids` into a single int32 buffer during pickling and unpacks per-group `array.array('i')` on workers. A non-bool value fails at startup. Host-only serialization optimization, so it is excluded from the compile cache key. Off by default as a temporary fallback until the pinned vLLM includes upstream [vllm-project/vllm#75084](https://github.com/vllm-project/vllm/pull/75084) (at which point this key is removed; before then, it becomes default-on once an end-to-end long-context high-concurrency A/B shows a net host-CPU / TTFT win with zero regressions). See [Packed NewRequestData.block_ids](../developers_guide/newreq_blkarr.md).
 
 ## 3. Mixture-of-Experts (MoE) & Quantization
 
@@ -221,6 +233,10 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_P2P_WAIT_PULL_TIMEOUT` | `120` | KV transfer timeout in seconds. Also sets the producer registration lease. On decode, a positive value limits how long each Stage-3 load waits for native completion after controller acceptance, excluding registration retries. Expiry triggers cancellation. With native drain support, the worker waits for in-flight copies to settle before reporting failure or recomputation. |
 | `TPU_KV_TRANSFER_PORT` | `"9100"` | Base port for the Raiden connector KV transfer control endpoints. |
 
+### Parked Stage-3 send registration
+
+`--additional-config '{"tpu_stage3_park_send_registration": true}'` (default `false`) makes a pipeline Stage-3 KV producer with speculative decoding enqueue the finishing step's KV materialization without waiting, record a device event behind it, and register that step's sends at the next `process_send_load` after the event completes. Other producers ignore it with a warning. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. Off by default because parking delays send registration by one producer step (until the next `process_send_load`, eating into the consumer's registration wait window and relying on a follow-up step to drain the last parked send); it can become the default (and the key be removed) once an on/off A/B benchmark on pipeline-parallel speculative-decoding disaggregated serving confirms a producer step-time / throughput gain without increasing consumer registration timeouts or stranding sends.
+
 ---
 
 ## 6. Profiling & Developer Debugging
@@ -260,15 +276,20 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     tokens tie at the `top_k`-th logit on one shard.
   - Pure temperature (`top_k` unset, `top_p = 1.0`): exact two-level Gumbel-max
     per shard plus cross-shard logsumexp sampling.
-  - Mixed chunks combining `top_k` (`1 <= top_k <= 100`), pure-temperature, and
-    greedy rows run both paths and select per row.
+  - Every other chunk (`top_p < 1.0` without `top_k`, `top_k > 100`, or any
+    mixture of row kinds, such as `top_k <= 100` rows next to pure-temperature
+    rows) finds the global `top_k` / `top_p` cutoffs by quaternary search
+    over the sharded logits and draws via two-level Gumbel-max. Temperature
+    scaling and probabilities are `float32` on this path, so on a `bfloat16`
+    head the kept set can differ from full-logits sampling, which scales and
+    normalizes in `bfloat16`.
 
-Chunks with `top_p` without `top_k` or `top_k > 100`, and steps with logprobs,
-structured outputs, `min_tokens`, `repetition_penalty`, or
+Steps with logprobs, structured outputs, `min_tokens`, `repetition_penalty`, or
 `thinking_token_budget` fall back to full logits. Ineligible model/parallelism
 configs (`TP == 1`, speculative decoding, LoRA LM heads,
-`TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, or custom `compute_logits`)
-log one warning at load and fall back to full logits.
+`TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, an LM head vocabulary
+other than the logits', or custom `compute_logits`) log one warning at load and
+fall back to full logits.
 
 ---
 

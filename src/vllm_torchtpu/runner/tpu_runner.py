@@ -6983,29 +6983,26 @@ class TPUModelRunner(GPUModelRunner):
         return async_output
 
     def _check_model_adapter_support(self) -> None:
-        """Reject configurations the model adapter path does not support.
+        """Reject configurations unsupported by the model adapter path.
 
-        Supported: one pipeline stage, no LoRA, text-only inputs, and
-        speculative decoding only through the async (hidden-state) drafter,
-        whose layers the adapter binds with `bind_draft`, without adaptive
-        verification (its decode-shaped profile runs are not supported).
-        A runner subclass must not override `forward_model`: the adapter path
-        calls `_forward_model_with_kwargs` directly, so the override would be
-        skipped (the omni runner's `TPUARModelRunner.forward_model`, say).
+        See `docs/developers_guide/model_adapters.md` for the supported matrix.
         """
+        adapter = self.model_adapter
+        supports_pp = adapter is not None and adapter.supports_pipeline_parallel
+        pp_size = self.parallel_config.pipeline_parallel_size
         unsupported = []
         if type(self).forward_model is not TPUModelRunner.forward_model:
             unsupported.append(
                 f"a runner that overrides forward_model ({type(self).__qualname__})"
             )
-        if self.parallel_config.pipeline_parallel_size != 1:
+        if pp_size != 1 and not supports_pp:
             unsupported.append("pipeline parallelism")
         if self.lora_config is not None:
             unsupported.append("LoRA")
         if self.supports_mm_inputs:
             unsupported.append("multimodal inputs")
         spec = self.speculative_config
-        if spec is not None and not self._is_async_drafter:
+        if spec is not None and not spec.use_eagle():
             unsupported.append(f"speculative decoding method {spec.method!r}")
         if spec is not None and spec.enable_adaptive_verification:
             unsupported.append("adaptive verification")
@@ -7596,18 +7593,25 @@ class TPUModelRunner(GPUModelRunner):
         # chunk's host sources, then fence this one's before its forward.
         self._wait_input_staging_fence()
         if self.model_adapter is not None:
-            # The adapter owns its dummy-run geometry: it lays out the batch
-            # from num_tokens and num_reqs against its own cache, so
-            # num_blocks and use_max_model_len (which only size the runner's
-            # block tables) are not passed on. Decode-shaped profiles and
-            # pipeline hand-offs are not supported.
-            if through_handoff or profile_decode_query_lens is not None:
+            # The adapter owns its dummy-run geometry, so num_blocks and
+            # use_max_model_len (which only size the runner's block tables)
+            # are not passed on.
+            if profile_decode_query_lens is not None:
                 raise NotImplementedError(
-                    "A model adapter's dummy run supports neither through_handoff "
-                    "nor profile_decode_query_lens"
+                    "A model adapter's dummy run does not support "
+                    "profile_decode_query_lens"
+                )
+            if through_handoff and not self.model_adapter.supports_pipeline_parallel:
+                raise NotImplementedError(
+                    "A model adapter's dummy run does not support "
+                    "through_handoff unless supports_pipeline_parallel is True"
                 )
             return self.model_adapter.dummy_run(
-                num_tokens, num_reqs, profile_prefix, dp_lockstep=dp_lockstep
+                num_tokens,
+                num_reqs,
+                profile_prefix,
+                dp_lockstep=dp_lockstep,
+                through_handoff=through_handoff,
             )
         profiling = profile_prefix is not None
         assert profile_decode_query_lens is None or profiling
@@ -8329,7 +8333,10 @@ class TPUModelRunner(GPUModelRunner):
         pure_temp_width = distributed_sampling_ops.rng_width(
             mode.PURE_TEMP, tp_size, shard_vocab
         )
-        # Iterate unrotated: distributed sampling graphs contain TP all-gathers,
+        search_width = distributed_sampling_ops.rng_width(
+            mode.SEARCH_TOPK_TOPP, tp_size, shard_vocab
+        )
+        # Iterate unrotated: distributed sampling graphs contain TP collectives,
         # so every TP rank must warm buckets in identical order.
         with self._precompile_timed("distributed_sampling"):
             for num_reqs in self.num_reqs_paddings:
@@ -8374,10 +8381,21 @@ class TPUModelRunner(GPUModelRunner):
                     dummy_hidden, dummy_temperatures, pure_temp_u
                 )
                 synchronize_tensors(out_pure)
-                out_mix = self.select_mixed_distributed_tokens(
-                    dummy_top_k, out_topk, out_pure
+                search_u = torch.rand(
+                    (num_reqs, search_width),
+                    dtype=torch.float32,
+                    device=self.device,
                 )
-                synchronize_tensors(out_mix)
+                # top_k=None and top_k=tensor compile to separate graphs.
+                for search_top_k in (None, dummy_top_k):
+                    out_search = self.sample_distributed_cutoff_search(
+                        dummy_hidden,
+                        dummy_temperatures,
+                        search_top_k,
+                        dummy_top_p,
+                        search_u,
+                    )
+                    synchronize_tensors(out_search)
                 logger.info("  -- num_seqs: %d", num_reqs)
 
     def _precompile_structured_decoding(self) -> None:
@@ -9352,6 +9370,7 @@ class TPUModelRunner(GPUModelRunner):
         ):
             for P in prompt_lens:
                 if pipeline:
+                    self._pp_warmup_barrier(f"MTP prefill warmup P={P}")
                     if not self._warmup_one_mtp_prefill(P):
                         raise RuntimeError(
                             f"MTP prefill warmup failed at P={P}; refusing to "
@@ -9570,6 +9589,7 @@ class TPUModelRunner(GPUModelRunner):
         own.
         """
         assert self._pp_handoff is not None
+        self._pp_warmup_barrier()
         started = time.perf_counter()
         for num_tokens in self.num_tokens_paddings:
             self._dummy_run(
@@ -9593,6 +9613,18 @@ class TPUModelRunner(GPUModelRunner):
         logger.info(
             "Pipeline hand-off warmup: %d buckets in %.1f s",
             len(self.num_tokens_paddings),
+            time.perf_counter() - started,
+        )
+
+    def _pp_warmup_barrier(self, what: str = "hand-off warmup") -> None:
+        """Drain device work before the CPU barrier so cross-stage compile
+        skew is absorbed under the CPU timeout rather than timing out warmup."""
+        synchronize_device()
+        started = time.perf_counter()
+        utils.world_barrier(f"pipeline {what}")
+        logger.info(
+            "Pipeline %s barrier: waited %.1f s for the other stages",
+            what,
             time.perf_counter() - started,
         )
 
@@ -11058,13 +11090,26 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     @tpu_compile
-    def select_mixed_distributed_tokens(
+    def sample_distributed_cutoff_search(
         self,
-        top_k: torch.Tensor,
-        topk_tokens: torch.Tensor,
-        pure_temp_tokens: torch.Tensor,
+        hidden_states: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_k: torch.Tensor | None,
+        top_p: torch.Tensor,
+        u: torch.Tensor,
     ) -> torch.Tensor:
-        return torch.where(top_k > 0, topk_tokens, pure_temp_tokens)
+        if self._distributed_sampling_owner is None:
+            raise RuntimeError(
+                "distributed sampling path requires a resolved head owner"
+            )
+        return distributed_sampling_ops.sample_by_cutoff_search(
+            self._distributed_sampling_owner,
+            hidden_states,
+            temperatures,
+            top_k,
+            top_p,
+            u,
+        )
 
     def _sample_distributed(
         self,
@@ -11110,17 +11155,13 @@ class TPUModelRunner(GPUModelRunner):
             return self.sample_distributed_pure_temp(
                 sample_hidden_states, temperatures, _draw_u(modes.PURE_TEMP)
             )
-        topk_tokens = self.sample_distributed_topk_topp(
+        return self.sample_distributed_cutoff_search(
             sample_hidden_states,
             temperatures,
-            top_k,
+            top_k if mode is modes.SEARCH_TOPK_TOPP else None,
             top_p,
-            _draw_u(modes.TOPK_TOPP),
+            _draw_u(mode),
         )
-        pure_tokens = self.sample_distributed_pure_temp(
-            sample_hidden_states, temperatures, _draw_u(modes.PURE_TEMP)
-        )
-        return self.select_mixed_distributed_tokens(top_k, topk_tokens, pure_tokens)
 
     def _greedy_top_tokens_this_step(self) -> bool:
         # A request below min_tokens or with repetition_penalty needs the full

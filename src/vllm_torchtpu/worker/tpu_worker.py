@@ -160,8 +160,7 @@ def _barrier_before_kv_connector_registration() -> None:
     `ReshardStore`'s `_wait_for_address_ready` timeout while slower ranks are
     still compiling.
     """
-    if (cpu_group := utils.world_cpu_group()) is not None:
-        torch.distributed.barrier(group=cpu_group)
+    utils.world_barrier("KV connector registration")
 
 
 # TODO(https://github.com/pytorch/pytorch/issues/206390): Remove this constant,
@@ -1242,12 +1241,13 @@ class TPUWorker(WorkerBase):
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
-        if cpu_pinning.enabled(self.vllm_config):
+        pin_opts = cpu_pinning.options(self.vllm_config)
+        if pin_opts.mode != "off":
             if self.parallel_config.numa_bind:
                 # The user bound the worker with --numa-bind; keep that.
                 logger.info("CPU pin skipped: --numa-bind is set")
             else:
-                cpu_pinning.apply(self.rank, self.local_rank)
+                cpu_pinning.apply(self.rank, self.local_rank, options=pin_opts)
         # After warm-up, whose routes the counts file leaves out.
         moe_routing_counts.start_writing()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)

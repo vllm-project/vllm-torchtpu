@@ -152,6 +152,8 @@ def _patch_vllm_mamba_split_scheduler_block_size() -> None:
 
     from vllm.v1.core.sched.scheduler import Scheduler
 
+    from vllm_torchtpu.core.internal_dcp_fine_prefix import split_block_size
+
     original_split = Scheduler._mamba_block_aligned_split
     if getattr(original_split, "_tpu_scheduler_block_size_patch", False):
         return
@@ -161,9 +163,14 @@ def _patch_vllm_mamba_split_scheduler_block_size() -> None:
         physical_cache_config = self.cache_config
         if physical_cache_config.block_size == self.block_size:
             return original_split(self, *args, **kwargs)
+        # With internal DCP fine prefix hits a hit can end at any Mamba block,
+        # so the split keeps the Mamba block, not the D*B scheduler block.
+        block_size = split_block_size(self) or self.block_size
+        if physical_cache_config.block_size == block_size:
+            return original_split(self, *args, **kwargs)
 
         scheduler_cache_config = copy.copy(physical_cache_config)
-        scheduler_cache_config.block_size = self.block_size
+        scheduler_cache_config.block_size = block_size
         # schedule() calls this method synchronously on the EngineCore thread,
         # and the upstream implementation contains no callback or await point.
         self.cache_config = scheduler_cache_config
@@ -839,9 +846,10 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
 
     # Before the engine-core patches: some install only for the features the
     # served model directory turns on (model_features).
-    model_features.configure(kwargs.get("vllm_config"))
-    tpu_info.configure_num_chips(kwargs.get("vllm_config"))
-    patch_registry.apply("engine_core")
+    vllm_config = kwargs.get("vllm_config")
+    model_features.configure(vllm_config)
+    tpu_info.configure_num_chips(vllm_config)
+    patch_registry.apply("engine_core", vllm_config=vllm_config)
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
     from vllm_torchtpu.distributed.pp_engine import patch_executor_for_pp_buffered
 
