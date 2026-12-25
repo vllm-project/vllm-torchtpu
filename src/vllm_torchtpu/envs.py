@@ -509,6 +509,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_SPLIT_Q: bool = False
     TPU_MINIMAX_M3_SP_A2A_PALLAS: bool = False
+    TPU_MINIMAX_M3_SP_OPROJ_FUSED: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_LANE_SELECT: bool = False
     TPU_MINIMAX_M3_DCP_LSE_PLANES: bool = False
     TPU_MINIMAX_M3_NORM_WEIGHT_HOIST: bool = False
@@ -1470,6 +1471,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of 128 (others keep XLA's).
     "TPU_MINIMAX_M3_SP_A2A_PALLAS": env_bool(
         "TPU_MINIMAX_M3_SP_A2A_PALLAS", default=False
+    ),
+    # With TPU_MINIMAX_M3_SP_A2A_E4M3: one Pallas call per SP o_proj (one
+    # piece) sends the e4m3 heads by remote DMA and multiplies each source's
+    # rows into o_proj as they land (kernels/collectives/a2a_matmul_e4m3.py),
+    # in place of the all-to-all and the dot after it. Each source's partial
+    # product is scaled by its own row scales (no requantization to a common
+    # scale) and summed in f32 in arrival order: o_proj's output bits change.
+    # Armed with the Pallas TP all-reduce on a rank-ordered 8-core mesh;
+    # steps whose rows per rank the kernel does not tile keep the all-to-all.
+    "TPU_MINIMAX_M3_SP_OPROJ_FUSED": env_bool(
+        "TPU_MINIMAX_M3_SP_OPROJ_FUSED", default=False
     ),
     # With TPU_MINIMAX_M3_SP_A2A_E4M3: the e4m3 row quantization of the heads
     # runs as Pallas (kernels/sp_quant_rows.py):
