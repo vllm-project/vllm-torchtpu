@@ -299,6 +299,7 @@ def _use_fused_async_draft_seed(
         )
         and not overrides
         and next_tokens.device.type == "tpu"
+        and next_tokens.dtype == torch.int32
     )
 
 
