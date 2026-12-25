@@ -30,6 +30,14 @@ DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
 DENSE_SP_HIER_RS_KEY = "tpu_dense_sp_hier_rs"
 _DENSE_SP_HIER_RS_VALUES = frozenset({"off", "bf16", "fp8"})
 
+# Opt-in pre-MLP fused RMSNorm + dynamic FP8 quantization ahead of gate_up_proj
+# (wired for dense per-channel or per-tensor FP8 Gemma 4 on TPU v7x). Off by
+# default: the fused kernel is not bit-identical to the unfused path.
+# TODO(#4714): flip the default on TPU v7x once measured across additional
+# dense FP8 models, or remove this key once norm-to-FP8-linear fusion paths
+# are consolidated.
+FUSED_RMSNORM_FP8_KEY = "tpu_fused_rmsnorm_fp8"
+
 # Opt-in remote token-owner scatter in tokamax routing MoE: Qwen4Exp (pure EP
 # with --enable-hc-sp) and `TPU_USE_ROUTING_MOE=1` with per-device tokens. Off
 # by default.

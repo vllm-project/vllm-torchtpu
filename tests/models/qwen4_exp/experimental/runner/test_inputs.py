@@ -654,7 +654,10 @@ def test_load_model_arms_the_target_before_the_padding_state(monkeypatch):
         model_config=NS(architecture="Qwen4ExpForCausalLM", quantization=None),
         kv_cache_manager=NS(),
         device_config=NS(),
-        vllm_config=NS(parallel_config=NS(use_sequence_parallel_moe=False)),
+        vllm_config=NS(
+            parallel_config=NS(use_sequence_parallel_moe=False),
+            additional_config={},
+        ),
         load_config=None,
         mesh=None,
         lora_config=None,
