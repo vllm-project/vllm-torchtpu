@@ -47,6 +47,10 @@ from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
 from vllm_torchtpu import envs
+from vllm_torchtpu.additional_config_flags import (
+    DCP_GQA_RS_BF16_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
     flat_kernel_ids,
@@ -1044,6 +1048,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # Whether kernels consume the merged block-major unified pool via
         # `kernel_view` and block tables remapped by `flat_kernel_ids`.
         self._bm_kernel = unified_block_major_enabled(vllm_config)
+        self.dcp_gqa_rs_bf16 = additional_config_bool(vllm_config, DCP_GQA_RS_BF16_KEY)
         self._pool_is_seq_along_lane = (
             isinstance(self, PallasBatchedRPAAttentionBackendImpl)
             and self.kv_layout is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
@@ -1455,6 +1460,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             dcp_rank=self.dcp_rank,
             kv_layout=self.kv_layout,
             decode_query_size=self.decode_query_size,
+            gqa_rs_bf16=self.dcp_gqa_rs_bf16,
         )
 
     def _validate_pcp_streaming_support(self, skip_kv_update: bool) -> None:

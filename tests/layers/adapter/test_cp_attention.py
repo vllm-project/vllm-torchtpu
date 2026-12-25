@@ -30,6 +30,8 @@ from vllm.config import (
 )
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
+from vllm_torchtpu.additional_config_flags import DCP_GQA_RS_BF16_KEY
+from vllm_torchtpu.distributed import dcp_comm
 from vllm_torchtpu.kernels.experimental.batched_rpa.configs import (
     AttentionScope,
     KVLayout,
@@ -38,6 +40,7 @@ from vllm_torchtpu.layers.adapter import attention, cp_attention
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
+from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
 
 @pytest.fixture
@@ -200,3 +203,236 @@ def test_dcp_hnd_rejects_backends_that_allocate_nhd(
         pytest.raises(NotImplementedError, match="DCP with HND requires"),
     ):
         impl.initialize_kernel(layer)
+
+
+@pytest.mark.parametrize("gqa_rs_bf16", [False, True])
+def test_dcp_gqa_rs_bf16_switch_controls_reduce_scatter_dtype(monkeypatch, gqa_rs_bf16):
+    seen = {}
+
+    class _Group:
+        world_size = 2
+        rank_in_group = 0
+
+        def all_gather(self, tensor, dim=0):
+            return torch.cat([tensor, tensor], dim=dim)
+
+        def reduce_scatter(self, tensor, dim=0):
+            seen["rs_dtype"] = tensor.dtype
+            return (2 * tensor).chunk(2, dim=dim)[0]
+
+    monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: _Group())
+    monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
+
+    real_merge = dcp_comm.cp_lse_ag_out_rs
+    real_weight = dcp_comm.weight_by_lse
+
+    def _spy_merge(*args, **kwargs):
+        seen["weight_in_out_dtype"] = kwargs.get("weight_in_out_dtype", False)
+        seen["rs_dtype_arg"] = kwargs.get("rs_dtype")
+        return real_merge(*args, **kwargs)
+
+    def _spy_weight(*args, **kwargs):
+        seen["weight_out_dtype"] = kwargs.get("out_dtype")
+        return real_weight(*args, **kwargs)
+
+    monkeypatch.setattr(cp_attention, "cp_lse_ag_out_rs", _spy_merge)
+    monkeypatch.setattr(dcp_comm, "weight_by_lse", _spy_weight)
+
+    def _cache_kernel(_kv, q_ag, *args):
+        return torch.full_like(q_ag, 1.5), torch.zeros(
+            q_ag.shape[:2], dtype=torch.bfloat16
+        )
+
+    def _new_kernel(_kv, q, *args):
+        return torch.full_like(q, 2.5), torch.zeros(q.shape[:2], dtype=torch.bfloat16)
+
+    monkeypatch.setattr(
+        cp_attention, "build_dcp_kernels", lambda **_kw: (_cache_kernel, _new_kernel)
+    )
+    layer = SimpleNamespace(_k_scale_float=1.0, _v_scale_float=1.0)
+    meta = SimpleNamespace(
+        seq_lens=torch.zeros(1, dtype=torch.int32),
+        block_tables=torch.zeros(1, dtype=torch.int32),
+        query_start_loc=torch.zeros(2, dtype=torch.int32),
+        request_distribution=torch.zeros(3, dtype=torch.int32),
+    )
+    q = torch.ones(4, 8, 16, dtype=torch.bfloat16)
+    k = torch.ones(4, 1, 16, dtype=torch.bfloat16)
+    out = cp_attention.forward_with_dcp(
+        layer=layer,
+        query=q,
+        key=k,
+        value=k,
+        kv_cache=torch.empty(1, dtype=torch.bfloat16),
+        attn_metadata=meta,
+        sliding_window=None,
+        sm_scale=0.25,
+        logits_soft_cap=None,
+        kv_cache_quantized_dtype=None,
+        dcp_world_size=2,
+        dcp_rank=0,
+        gqa_rs_bf16=gqa_rs_bf16,
+    )
+    expected_dtype = torch.bfloat16 if gqa_rs_bf16 else None
+    assert seen["weight_in_out_dtype"] is gqa_rs_bf16
+    assert seen["rs_dtype_arg"] == expected_dtype
+    assert seen["weight_out_dtype"] == expected_dtype
+    assert out.dtype == torch.bfloat16
+    assert seen["rs_dtype"] == (torch.bfloat16 if gqa_rs_bf16 else torch.float32)
+    torch.testing.assert_close(
+        out, torch.full_like(q, 11.0 / 6.0), atol=1e-2, rtol=1e-2
+    )
+
+
+def test_dcp_gqa_rs_bf16_additional_config_validation_and_wiring(
+    cpu_vllm_config_context, monkeypatch
+):
+    cfg = get_current_vllm_config()
+    captured = {}
+
+    def _fake_forward(**kwargs):
+        captured["gqa_rs_bf16"] = kwargs["gqa_rs_bf16"]
+        return torch.zeros_like(kwargs["query"])
+
+    monkeypatch.setattr(attention, "_forward_with_dcp", _fake_forward)
+    dummy = torch.zeros(2, 8, 16, dtype=torch.bfloat16)
+
+    for extra, expected in [
+        (None, False),
+        ({}, False),
+        ({DCP_GQA_RS_BF16_KEY: False}, False),
+        ({DCP_GQA_RS_BF16_KEY: True}, True),
+    ]:
+        cfg.additional_config = extra
+        impl = _impl()
+        assert impl.dcp_gqa_rs_bf16 is expected
+        captured.clear()
+        impl._run_dcp_forward(
+            SimpleNamespace(), dummy, dummy, dummy, dummy, SimpleNamespace()
+        )
+        assert captured["gqa_rs_bf16"] is expected
+
+    cfg.additional_config = {DCP_GQA_RS_BF16_KEY: False}
+    TpuPlatform.check_and_update_config(cfg)
+
+    cfg.additional_config = {DCP_GQA_RS_BF16_KEY: "yes"}
+    with pytest.raises(ValueError, match=DCP_GQA_RS_BF16_KEY):
+        TpuPlatform.check_and_update_config(cfg)
+
+
+def test_weight_by_lse_out_dtype_avoids_f32_output_cast_and_masks_nan():
+    class _Group:
+        def all_gather(self, tensor, dim=0):
+            peer = torch.tensor([[[1.0], [-float("inf")], [1.0], [1.0]]])
+            return torch.cat([tensor, peer], dim=dim)
+
+    output = torch.tensor(
+        [
+            [[float("nan"), float("inf")]],  # lse=-inf -> weight=0
+            [[2.0, -4.0]],  # peer=-inf -> weight=1
+            [[1.0, 3.0]],  # equal finite -> weight=0.5
+            [[9.0, -7.0]],  # lse=-1000 -> weight underflows to 0
+        ],
+        dtype=torch.bfloat16,
+    )
+    lse = torch.tensor([[-float("inf")], [2.0], [1.0], [-1000.0]], dtype=torch.float32)
+
+    w_bf16, merged_bf16 = dcp_comm.weight_by_lse(
+        output, lse, _Group(), out_dtype=torch.bfloat16
+    )
+    w_f32, merged_f32 = dcp_comm.weight_by_lse(output, lse, _Group(), out_dtype=None)
+    assert w_bf16.dtype == torch.bfloat16
+    assert w_f32.dtype == torch.float32
+    assert merged_bf16.dtype == torch.float32
+    torch.testing.assert_close(merged_bf16, merged_f32)
+    torch.testing.assert_close(
+        w_bf16,
+        torch.tensor(
+            [[[0.0, 0.0]], [[2.0, -4.0]], [[0.5, 1.5]], [[0.0, 0.0]]],
+            dtype=torch.bfloat16,
+        ),
+    )
+
+    # Also test out_dtype != output.dtype (e.g. f32 input narrowed to bf16).
+    w_cast, merged_cast = dcp_comm.weight_by_lse(
+        output.to(torch.float32), lse, _Group(), out_dtype=torch.bfloat16
+    )
+    assert w_cast.dtype == torch.bfloat16
+    torch.testing.assert_close(w_cast, w_bf16)
+    torch.testing.assert_close(merged_cast, merged_f32)
+
+    # Verify fullgraph compile parity and zero 3D f32 casts in exported graph.
+    compiled_fn = torch.compile(
+        lambda o, lse_in: dcp_comm.weight_by_lse(
+            o, lse_in, _Group(), out_dtype=torch.bfloat16
+        ),
+        backend="eager",
+        fullgraph=True,
+    )
+    cw, cm = compiled_fn(output, lse)
+    torch.testing.assert_close(cw, w_bf16)
+    torch.testing.assert_close(cm, merged_bf16)
+
+    def _is_3d_f32_cast(node: torch.fx.Node) -> bool:
+        if node.op != "call_function":
+            return False
+        target = str(node.target)
+        if "aten.to.dtype" not in target and "to_copy" not in target:
+            return False
+        dtype_arg = node.args[1] if len(node.args) > 1 else node.kwargs.get("dtype")
+        return dtype_arg == torch.float32 and len(node.args[0].meta["val"].shape) == 3
+
+    class _Mod(torch.nn.Module):
+        def forward(self, o, lse_in):
+            return dcp_comm.weight_by_lse(
+                o, lse_in, _Group(), out_dtype=torch.bfloat16
+            )[0]
+
+    gm = torch.export.export(_Mod(), (output, lse)).graph_module
+    f32_3d_casts = [n for n in gm.graph.nodes if _is_3d_f32_cast(n)]
+    assert f32_3d_casts == [], f"Unexpected 3D f32 casts: {f32_3d_casts}"
+    mul_dtypes = {
+        n.meta["val"].dtype
+        for n in gm.graph.nodes
+        if n.op == "call_function" and "aten.mul" in str(n.target)
+    }
+    assert mul_dtypes == {torch.bfloat16}
+
+    # Verify cp_lse_ag_out_rs preserves default f32 multiply for existing callers
+    # (weight_in_out_dtype=False) while skipping the 3D f32 cast when enabled.
+    class _PassThroughGroup:
+        world_size = 2
+        rank_in_group = 0
+
+        def all_gather(self, tensor, dim=0):
+            return torch.cat([tensor, tensor], dim=dim)
+
+        def reduce_scatter(self, tensor, dim=0):
+            return tensor.chunk(2, dim=dim)[0]
+
+    def _export_merge(weight_in_out_dtype: bool):
+        class _MergeMod(torch.nn.Module):
+            def forward(self, o, lse_in):
+                return dcp_comm.cp_lse_ag_out_rs(
+                    o,
+                    lse_in,
+                    _PassThroughGroup(),
+                    rs_dtype=torch.bfloat16,
+                    weight_in_out_dtype=weight_in_out_dtype,
+                )
+
+        exported = torch.export.export(
+            _MergeMod(), (output.repeat(1, 2, 1), lse.repeat(1, 2))
+        ).graph_module
+        casts = sum(1 for n in exported.graph.nodes if _is_3d_f32_cast(n))
+        dtypes = {
+            n.meta["val"].dtype
+            for n in exported.graph.nodes
+            if n.op == "call_function" and "aten.mul" in str(n.target)
+        }
+        return casts, dtypes
+
+    casts_default, mul_default = _export_merge(False)
+    casts_opt, mul_opt = _export_merge(True)
+    assert casts_default > 0 and mul_default == {torch.float32}
+    assert casts_opt == 0 and mul_opt == {torch.bfloat16}
