@@ -132,6 +132,7 @@ _TEMP_CONFIG = """\
     integration_scripts:
       scripts/vllm/integration/run_a.sh:
         - integration_a
+      scripts/vllm/integration/run_nightly.sh: []
 """
 
 
@@ -144,6 +145,17 @@ class SelectPrTestsTest(unittest.TestCase):
                 "tests/foo/test_tpu.py": "@pytest.mark.tpu_test\ndef test_x(): ...\n",
                 "tests/foo/helpers.py": "X = 1\n",
                 sp.SPEC_DECODE_E2E: "def test_spec(): ...\n",
+                "tests/models/m/experimental/test_exp.py": "def test_x(): ...\n",
+                "tests/models/m/experimental/test_exp_base.py": "TOL = 1e-3\n",
+                "tests/models/m/experimental/sub/test_exp_user.py": (
+                    "from tests.models.m.experimental.test_exp_base import TOL\n"
+                ),
+                # Shared tests in other experimental/ directories.
+                "tests/kernels/experimental/test_k.py": "def test_x(): ...\n",
+                "tests/experimental/test_e.py": "def test_x(): ...\n",
+                "tests/models/m/sub/experimental/test_nested.py": (
+                    "def test_x(): ...\n"
+                ),
                 # Test modules other tests import from, in each import form.
                 "tests/foo/test_base.py": "TOL = 1e-3\n",
                 "tests/foo/test_user.py": "from tests.foo.test_base import TOL\n",
@@ -244,6 +256,7 @@ class SelectPrTestsTest(unittest.TestCase):
             return sp.classify(path, self.config, self.repo.root)[0]
 
         self.assertEqual(steps("scripts/vllm/integration/run_a.sh"), {"integration_a"})
+        self.assertEqual(steps("scripts/vllm/integration/run_nightly.sh"), frozenset())
         self.assertEqual(steps("mkdocs.yml"), frozenset())
         self.assertEqual(steps(".github/workflows/x.yml"), frozenset())
         # Docs: the same pattern bootstrap's docs-only check uses.
@@ -254,6 +267,24 @@ class SelectPrTestsTest(unittest.TestCase):
             self.assertEqual(steps(path), sp.UNIT_TEST_STEPS, path)
         self.assertEqual(steps("tests/foo/test_deleted.py"), frozenset())
         self.assertEqual(steps(sp.SPEC_DECODE_E2E), sp.SPEC_DECODE_STEPS)
+        # Experimental model-folder tests run only in their own steps, which
+        # bootstrap.py uploads for any change to experimental code and no
+        # selector skips; the unit-test steps do not collect them.
+        for path in (
+            "tests/models/m/experimental/test_exp.py",
+            "tests/models/m/experimental/sub/test_exp_user.py",
+        ):
+            self.assertEqual(steps(path), frozenset(), path)
+        # Only tests/models/<model>/experimental/ is the Experimental tier.
+        # Other experimental/ directories hold shared tests, which the
+        # unit-test steps still collect (their exclude pattern's `*` is one
+        # path segment), so a change there selects those steps.
+        for path in (
+            "tests/kernels/experimental/test_k.py",
+            "tests/experimental/test_e.py",
+            "tests/models/m/sub/experimental/test_nested.py",
+        ):
+            self.assertEqual(steps(path), sp.UNIT_TEST_STEPS, path)
         # A module named only in a docstring or comment is not imported.
         self.assertEqual(steps("tests/foo/test_named.py"), sp.UNIT_TEST_STEPS)
         # Anything else needs the full build: shared source, test helpers,
@@ -268,6 +299,9 @@ class SelectPrTestsTest(unittest.TestCase):
             "tests/foo/test_base4.py",
             "tests/foo/test_base6.py",
             "tests/foo/test_base7.py",
+            # Imported by another test, which can sit outside experimental/.
+            "tests/models/m/experimental/test_exp_base.py",
+            "tests/models/m/experimental/conftest.py",
             # Deleted, but another test still runs it by filename.
             "tests/foo/test_gone.py",
             "tests/conftest.py",
@@ -565,7 +599,7 @@ class SelectPrTestsTest(unittest.TestCase):
                         changed = True
         for script, steps in config.integration_scripts.items():
             self.assertTrue((_REPO_ROOT / script).is_file(), script)
-            self.assertEqual(refs.get(script), set(steps), script)
+            self.assertEqual(refs.get(script, set()), set(steps), script)
 
     def test_cpu_only_paths_are_not_read_by_pr_tpu_steps(self) -> None:
         config = sp.load_config(_REPO_ROOT)
@@ -611,11 +645,12 @@ class SelectPrTestsTest(unittest.TestCase):
             for s in _pipeline_steps("tests")
             if _runs_on_prs(s)
         }
-        # Both collect every test file under tests/ but the spec-decode file.
+        # Both collect every test file under tests/ but the spec-decode file
+        # and the experimental model-folder tests.
         for key in sp.UNIT_TEST_STEPS:
             self.assertEqual(steps[key].get("test-file-pattern"), _UNIT_TEST_PATTERN)
             self.assertEqual(
-                steps[key].get("test-file-exclude-pattern"), sp.SPEC_DECODE_E2E
+                steps[key].get("test-file-exclude-pattern"), sp.UNIT_TEST_EXCLUDE
             )
         for key in sp.SPEC_DECODE_STEPS:
             self.assertEqual(steps[key].get("test-file-pattern"), sp.SPEC_DECODE_E2E)
@@ -624,6 +659,78 @@ class SelectPrTestsTest(unittest.TestCase):
         for key in set(config.test_steps) - sp.UNIT_TEST_STEPS - sp.SPEC_DECODE_STEPS:
             pattern = steps[key].get("test-file-pattern", "")
             self.assertFalse(pattern.startswith("tests/"), key)
+
+    def test_experimental_model_tests_run_only_in_their_own_steps(self) -> None:
+        # classify sends a changed experimental test to no selectable step, so
+        # the PR steps that run those tests must not be selectable (bootstrap.py
+        # uploads them for any change to experimental code), and every other
+        # step that collects tests/, PR or nightly, must leave them out. The
+        # steps that run them are soft_fail.
+        config = sp.load_config(_REPO_ROOT)
+        experimental = {
+            "cpu": {
+                "unit_tests_experimental_models_cpu_pr",
+                "unit_tests_experimental_models_cpu_nightly",
+            },
+            "tests": {
+                "unit_tests_experimental_models_pr",
+                "unit_tests_experimental_models_multichip_pr",
+                "unit_tests_experimental_models_nightly",
+                "unit_tests_experimental_models_multichip_nightly",
+            },
+        }
+        for lane, keys in experimental.items():
+            steps = _pipeline_steps(lane)
+            for step in steps:
+                plugin = _tests_plugin(step)
+                pattern = plugin.get("test-file-pattern", "")
+                key = step.get("key")
+                if key in keys:
+                    self.assertEqual(pattern, sp.EXPERIMENTAL_MODEL_TEST_FILES, key)
+                    self.assertNotIn(key, config.selectable)
+                    self.assertIs(step.get("soft_fail"), True, key)
+                    if _runs_on_prs(step):
+                        # Created only for a change to experimental code.
+                        self.assertIn(
+                            '"${CI_EXPERIMENTAL_MODEL_TESTS:-1}" == "1"',
+                            step.get("if", ""),
+                            key,
+                        )
+                elif pattern == _UNIT_TEST_PATTERN:
+                    self.assertIn(
+                        sp.EXPERIMENTAL_MODEL_TESTS,
+                        plugin.get("test-file-exclude-pattern", ""),
+                        key,
+                    )
+                    self.assertNotIn("soft_fail", step, key)
+            self.assertLessEqual(keys, {s.get("key") for s in steps})
+
+    def test_experimental_model_rule_is_defined_once(self) -> None:
+        # classify and bootstrap.py's touches_experimental_models both read
+        # is_experimental_model_file: a changed rule moves both together, so a
+        # changed experimental test never lands in no step at all.
+        with (
+            mock.patch.dict(sys.modules),
+            mock.patch.object(sys, "path", [str(_SCRIPTS_DIR), *sys.path]),
+        ):
+            bootstrap = importlib.import_module("bootstrap")
+        rules = bootstrap.select_pr_tests
+
+        def steps(path: str) -> Any:
+            return rules.classify(path, self.config, self.repo.root)[0]
+
+        exp, shared = "tests/models/m/experimental/test_exp.py", "tests/foo/test_cpu.py"
+        self.assertEqual((steps(exp), steps(shared)), (frozenset(), sp.UNIT_TEST_STEPS))
+        self.assertTrue(bootstrap.touches_experimental_models([exp]))
+        self.assertFalse(bootstrap.touches_experimental_models([shared]))
+        with mock.patch.object(
+            rules, "_EXPERIMENTAL_MODEL_RE", re.compile("^tests/foo/")
+        ):
+            self.assertEqual(
+                (steps(exp), steps(shared)), (sp.UNIT_TEST_STEPS, frozenset())
+            )
+            self.assertFalse(bootstrap.touches_experimental_models([exp]))
+            self.assertTrue(bootstrap.touches_experimental_models([shared]))
 
     def test_selectable_steps_besides_unit_tests_run_nothing_under_tests(
         self,

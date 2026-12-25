@@ -45,13 +45,35 @@ def cpu_vllm_config_context():
 
 @pytest.mark.parametrize("rotary_dim", [32, 64, 128, 192])
 def test_flat_rope_rows_preserve_logical_cos_sin_and_padding(rotary_dim):
+    from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.custom_op import op_registry_oot
     from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
+    from vllm.utils.torch_utils import set_default_torch_dtype
 
+    import vllm_torchtpu.layers.adapter.rotary_embedding as tpu_rope
+    from vllm_torchtpu import rope_in_graph_flag
+
+    assert op_registry_oot["RotaryEmbedding"] is tpu_rope.TpuRotaryEmbedding
     positions = 33
-    cache = make_rope_cache(positions, rotary_dim=rotary_dim, theta=10000000.0)
+    # Exercise make_rope_cache with TPU OOT rotary active, in-graph RoPE on,
+    # and the bf16 default dtype active during model loading.
+    in_graph_config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        additional_config={rope_in_graph_flag.KEY: True},
+    )
+    with (
+        set_current_vllm_config(in_graph_config),
+        set_default_torch_dtype(torch.bfloat16),
+    ):
+        cache = make_rope_cache(positions, rotary_dim=rotary_dim, theta=10000000.0)
     assert cache.shape == (positions, (rotary_dim + 127) // 128 * 128)
     assert cache.dtype == torch.bfloat16
-    with torch.device("cpu"):
+    # The reference is the precomputed table, which in-graph RoPE does not build.
+    table_config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        additional_config={rope_in_graph_flag.KEY: False},
+    )
+    with set_current_vllm_config(table_config), torch.device("cpu"):
         expected = RotaryEmbedding(
             head_size=rotary_dim,
             rotary_dim=rotary_dim,
@@ -278,29 +300,6 @@ def test_independent_rope_contracts_and_compression_order():
     assert np.max(np.abs(expected - wrong)) > 0.1
 
 
-def _skip_rope_cache_compaction(monkeypatch):
-    """No-op the TPU rope classes' cache compaction: the module function, and the
-    in-graph rope classes' ``_on_table_cache_init`` hook, which holds the function
-    itself (bound when the class was built, so patching the module misses it)."""
-    from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
-
-    from vllm_torchtpu.layers.adapter import rotary_embedding as tpu_rope
-
-    compact = getattr(tpu_rope, "_maybe_compact_neox_rope_cache", None)
-    if compact is None:
-        return
-    monkeypatch.setattr(tpu_rope, "_maybe_compact_neox_rope_cache", lambda self: None)
-    pending, seen = [RotaryEmbeddingBase], set()
-    while pending:
-        cls = pending.pop()
-        if cls in seen:
-            continue
-        seen.add(cls)
-        pending.extend(cls.__subclasses__())
-        if cls.__dict__.get("_on_table_cache_init") is compact:
-            monkeypatch.setattr(cls, "_on_table_cache_init", lambda self: None)
-
-
 @pytest.mark.parametrize("dtype", ["auto", "fp8", "fp8_e4m3"])
 def test_model_cache_binding_reaches_real_custom_op_schema(dtype, monkeypatch):
     # Kernel-only tests cannot detect the model passing the wrong number or
@@ -315,9 +314,6 @@ def test_model_cache_binding_reaches_real_custom_op_schema(dtype, monkeypatch):
     monkeypatch.setattr(
         "vllm.model_executor.parameter.get_tensor_model_parallel_world_size", lambda: 1
     )
-    # The TPU rope class inspects its cache values to compact it, which fake
-    # tensors cannot answer; the cache layout is not what this test checks.
-    _skip_rope_cache_compaction(monkeypatch)
     with torch.device("cpu"), FakeTensorMode():
         model = Qwen4ExpQSA(
             config=attention_config(),

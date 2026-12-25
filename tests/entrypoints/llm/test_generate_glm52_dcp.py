@@ -21,8 +21,8 @@ graph compile, neither visible in unit tests that stub upstream out.
 
 The real GLM-5.2 config, cut to four layers that keep the production
 pattern (three full indexers then a shared one; one dense MLP then MoE),
-serves a few greedy tokens at TP 8 x DCP 8 and TP 4 x PCP 2 x DCP 8
-(``USE_TPU_PCP_MANAGER=1``). Per PR: the FP8 checkpoint this repo serves,
+serves a few greedy tokens at TP 8 x DCP 8 and TP 4 x PCP 2 x DCP 8.
+Per PR: the FP8 checkpoint this repo serves,
 with the model config's default (q-replicate on for pure DCP, off under
 PCP). Nightly: the NVFP4 checkpoint, and q-replicate off on the bf16 one.
 The weights are random, so only that it runs is checked, not what it says.
@@ -115,7 +115,7 @@ def _mla_runtime_state(model) -> list[dict[str, Any]]:
             4,
             2,
             None,
-            {"USE_TPU_PCP_MANAGER": "1"},
+            {},
             id="fp8-pcp2",
         ),
         # Block-512 MoE scales, as the NVFP4 nightly integration job serves.
@@ -156,7 +156,6 @@ def test_glm52_dcp_generates(
         )
     # The variable overrides dcp_q_replicate when set; leave the choice to it.
     monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
-    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
     monkeypatch.delenv("VLLM_TPU_INDEXER_KV_CACHE_MODE", raising=False)
     # apply_model sends a function to the workers.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")

@@ -25,7 +25,7 @@
 #
 #   - prefill is DP, not PCP. Every rank owns whole requests, so no page is
 #     ever striped across ranks and TPU_RAIDEN_TRANSFER_PARALLELISM is 1.
-#     Anything else makes the connector raise out of request_finished.
+#     Startup validation (`validate_raiden_pd_config`) rejects anything else.
 #   - TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL selects the GDN pooled layout, which
 #     DSv4 does not implement. With it set every worker dies in
 #     _pool_row_tokens before the caches are allocated.
@@ -214,8 +214,8 @@ fi
 
 if [[ "${TPU_RAIDEN_TRANSFER_PARALLELISM}" != "1" ]]; then
   echo "ERROR: DSv4 runs DP attention, so TPU_RAIDEN_TRANSFER_PARALLELISM must" \
-    "be 1; got ${TPU_RAIDEN_TRANSFER_PARALLELISM}. The connector raises out of" \
-    "request_finished on anything else." >&2
+    "be 1; got ${TPU_RAIDEN_TRANSFER_PARALLELISM}. Startup validation" \
+    "(validate_raiden_pd_config) rejects anything else." >&2
   exit 2
 fi
 

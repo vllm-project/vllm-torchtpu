@@ -309,6 +309,7 @@ def _pallas_rpa_kernel_impl(
     block_major: bool = False,
     subpage_split: int = 1,
     chunk_prefill_size: int | None = None,
+    kv_update_only: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     pool_shape = kv_cache.shape
     # Fold the block-major pool's `(num_blocks, rows_per_block, *page)` layout so
@@ -384,6 +385,7 @@ def _pallas_rpa_kernel_impl(
         use_causal_mask=use_causal_mask,
         kv_layout=kv_layout,
         chunk_prefill_size=chunk_prefill_size,
+        kv_update_only=kv_update_only,
     )
     if len(pool_shape) == 4:
         # A 4-D pool is never block-major, so the ndim == 4 branch set this.
@@ -418,6 +420,7 @@ def _pallas_rpa_kernel_default(
     use_causal_mask: bool = True,
     block_major: bool = False,
     chunk_prefill_size: int | None = None,
+    kv_update_only: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Default Pallas RPA kernel entry — used by `PallasAttentionBackendImpl`.
 
@@ -446,6 +449,7 @@ def _pallas_rpa_kernel_default(
         use_causal_mask=use_causal_mask,
         block_major=block_major,
         chunk_prefill_size=chunk_prefill_size,
+        kv_update_only=kv_update_only,
     )
 
 
@@ -477,6 +481,7 @@ def _pallas_rpa_kernel_local(
     skip_kv_update: bool,
     use_causal_mask: bool = True,
     chunk_prefill_size: int | None = None,
+    kv_update_only: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Local (non-shard_map) RPA entry for the tp=1 eagle3 draft.
 
@@ -508,6 +513,7 @@ def _pallas_rpa_kernel_local(
         kv_block_cap=_DRAFT_KV_BLOCK_CAP,
         use_causal_mask=use_causal_mask,
         chunk_prefill_size=chunk_prefill_size,
+        kv_update_only=kv_update_only,
     )
 
 
@@ -962,6 +968,12 @@ class PallasAttentionBackendImpl(AttentionImpl):
     # request (DFlash: one draft block). None leaves the stage out of the
     # kernel, and RPA v3 then skips requests routed to it.
     chunk_prefill_size: int | None = None
+    # Set before initialize_kernel() by a caller that writes K/V through this
+    # layer without attending (the DFlash/DSpark draft's context K/V), so the
+    # kernel for forward(kv_update_only=True) is built before torch.compile
+    # traces the model. `has_kv_update_only_kernel` says whether it was.
+    kv_update_only_requested: bool = False
+    has_kv_update_only_kernel: bool = False
 
     # Bundled (block-major) RPA kernel entry: accepts the full KV cache bundle
     # and a dynamic scalar layer_idx. Registered under a dedicated prefix to avoid
@@ -1098,15 +1110,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self, use_pcp_streaming: bool, entry_params: Mapping[str, Any]
     ) -> int | None:
         """The chunk_prefill_size the layer-major kernel gets: only RPA v3
-        entries declare it (`entry_params` is the entry's signature)."""
-        # TODO: the hd64 kernel has a PREFILL stage too, but
-        # `sharded_ragged_paged_attention` does not pass chunk_prefill_size to
-        # it yet, so head_dim 64 layers get none.
-        if (
-            use_pcp_streaming
-            or self.head_size == 64
-            or "chunk_prefill_size" not in entry_params
-        ):
+        entries declare it (`entry_params` is the entry's signature). They
+        pass it to the hd64 kernel for head_dim 64, which has the stage too."""
+        if use_pcp_streaming or "chunk_prefill_size" not in entry_params:
             return None
         return self.chunk_prefill_size
 
@@ -1116,7 +1122,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
 
         A request routed to a stage the kernel lacks is skipped silently, so
         callers that route rows by stage must ask this. RPA v3 has a PREFILL
-        stage of `chunk_prefill_size` queries when that is set.
+        stage of `chunk_prefill_size` queries when that is set, and so does
+        the hd64 kernel that `sharded_ragged_paged_attention` runs for
+        head_dim 64.
         """
         if self.rpa_kernel is None:
             return None
@@ -1133,6 +1141,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         use_pcp_streaming: bool = False,
         cp_kv_cache_interleave_size: int = 0,
         block_major: bool = False,
+        kv_update_only: bool = False,
     ):
         ctx = get_vllm_model_wrapper_context()
         vllm_config = cast("VllmConfig | None", ctx.vllm_config)
@@ -1163,6 +1172,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             # entry, PCP streaming (both in this key) and per-layer constants.
             self._kernel_entry,
             self.chunk_prefill_size,
+            kv_update_only,
         )
         existing = self._kernel_config_cache.get(config_key)
         if existing is not None:
@@ -1211,6 +1221,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             block_major,
             self._subpage_split,
             chunk_prefill_size,
+            kv_update_only,
         )
         existing = self._kernel_registry.get(registry_key)
         if existing is not None:
@@ -1252,6 +1263,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 entry_kwargs["decode_query_size"] = self.decode_query_size
             if chunk_prefill_size is not None:
                 entry_kwargs["chunk_prefill_size"] = chunk_prefill_size
+            if kv_update_only:
+                entry_kwargs["kv_update_only"] = True
             if block_major:
                 if "block_major" not in entry_params:
                     raise NotImplementedError(
@@ -1607,6 +1620,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         and after the mesh is available via the model wrapper context, but
         before forward().
         """
+        self.has_kv_update_only_kernel = False
         if self.sharded_draft_dcp is not None:
             # The drafter's implementation writes and attends for this layer
             # (`enable_sharded_draft_dcp`): no RPA kernel runs for it.
@@ -1703,6 +1717,31 @@ class PallasAttentionBackendImpl(AttentionImpl):
             skip_kv_update=skip_kv_update,
             block_major=self._bm_kernel,
         )
+        # Only RPA v3 entries take kv_update_only, so hd64 layers keep the full
+        # call. Block-major pools (`_bm_kernel`) keep it too: forward rejects
+        # the flag on the bundled block-major path, and the block-major kernel
+        # variant is not built or tested with it.
+        self.has_kv_update_only_kernel = (
+            self.kv_update_only_requested
+            and not skip_kv_update
+            and not self._bm_kernel
+            and self.head_size != 64
+            and "kv_update_only" in inspect.signature(self._kernel_entry).parameters
+        )
+        if self.kv_update_only_requested and not self.has_kv_update_only_kernel:
+            logger.info_once(
+                "%s layers write K/V with a full attention call where a "
+                "kv_update_only call was requested: the kernel has no such mode.",
+                self._kernel_op_prefix,
+            )
+        if self.has_kv_update_only_kernel:
+            self._build_rpa_kernel(
+                q_scale,
+                k_scale,
+                v_scale,
+                block_major=False,
+                kv_update_only=True,
+            )
 
     def runs_batched_rpa_schedule(self) -> bool:
         return False
@@ -1727,6 +1766,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         output: torch.Tensor | None = None,
         output_scale: torch.Tensor | None = None,
         output_block_scale: torch.Tensor | None = None,
+        kv_update_only: bool = False,
     ) -> torch.Tensor:
         """Forward pass with Pallas attention.
 
@@ -1750,6 +1790,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
             attn_metadata: Metadata for attention.
             output: buffer written in place, shape
                 = [num_tokens, num_heads, head_size_v]
+            kv_update_only: write key/value into kv_cache without attending
+                (the same cache as a normal call, see RPA v3's
+                `kv_update_only`); the returned output is unspecified. Needs
+                `has_kv_update_only_kernel`.
         Returns:
             shape = [num_tokens, num_heads, head_size]
         """
@@ -1757,6 +1801,15 @@ class PallasAttentionBackendImpl(AttentionImpl):
             raise NotImplementedError(
                 "fused output quantization is not yet supported"
                 " for PallasAttentionBackendImpl"
+            )
+        if kv_update_only and not self.has_kv_update_only_kernel:
+            raise NotImplementedError(
+                "forward(kv_update_only=True) needs the RPA v3 kernel's "
+                "kv_update_only mode: set kv_update_only_requested before "
+                "initialize_kernel(), and check has_kv_update_only_kernel (it "
+                "is False for hd64, batched RPA, block-major, PCP, non-draft "
+                "DCP and KV-sharing layers, which must run a normal forward "
+                "instead)."
             )
 
         # For determine_available_memory case.
@@ -1903,6 +1956,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             use_pcp_streaming=use_pcp_streaming,
             cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
             block_major=self._bm_kernel,
+            kv_update_only=kv_update_only,
         )
 
         # TODO: the support of this API is pending discussion.
@@ -1916,10 +1970,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # updates to the full bundle. During profile_run, `ctx.kv_cache_bundle` is None;
         # Dynamo guards on this check trigger retracing once the bundle is initialized.
         if ctx.kv_cache_bundle is not None:
-            if use_pcp_streaming or skip_kv_update:
+            if use_pcp_streaming or skip_kv_update or kv_update_only:
                 raise NotImplementedError(
                     "VLLM_TPU_BLOCK_MAJOR_KV=1: the bundled RPA path does "
-                    "not support PCP streaming or KV sharing"
+                    "not support PCP streaming, KV sharing or kv_update_only"
                 )
             assert self.rpa_kernel_bundled is not None
             outputs = self.rpa_kernel_bundled(

@@ -13,9 +13,14 @@
 # limitations under the License.
 """TPU roundtrip tests for the unified-pool region adapters."""
 
+import contextlib
+
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels import pool_adapters
 
@@ -73,19 +78,88 @@ def test_same_dtype_region_roundtrip():
 
 
 @pytest.mark.tpu_test
-def test_copy_blocks():
+@pytest.mark.parametrize(
+    "debug_checks", [False, True], ids=["debug-checks-off", "debug-checks-on"]
+)
+def test_copy_blocks(debug_checks):
+    """With `pl.enable_debug_checks`, the copy kernel also runs `pl.debug_check`
+    on every pair. On TPU a check that fires halts the core, so only valid
+    pairs run here: a check that fired on them would leave the pool uncopied
+    and fail the test."""
     pool = _pool()
     before = np.asarray(pool)
     src = jnp.asarray([0, 2], dtype=jnp.int32)
     dst = jnp.asarray([3, 1], dtype=jnp.int32)
 
-    pool = pool_adapters.copy_blocks(pool, src, dst)
+    with pl.enable_debug_checks(debug_checks):
+        pool = pool_adapters.copy_blocks(pool, src, dst)
 
     after = np.asarray(pool)
     np.testing.assert_array_equal(after[3], before[0])
     np.testing.assert_array_equal(after[1], before[2])
     np.testing.assert_array_equal(after[0], before[0])
     np.testing.assert_array_equal(after[2], before[2])
+
+
+@pytest.mark.parametrize(
+    "mode", [pytest.param("tpu", marks=pytest.mark.tpu_test), "interpret"]
+)
+def test_copy_blocks_replaces_a_pair_outside_the_pool_by_the_null_pair(mode):
+    """The real copy kernel, on TPU or in Pallas's TPU interpret mode on the
+    host (which raises on a block index outside the pool): each pair that
+    joins a live block to an index outside the pool copies nothing. The
+    interpret run is pinned to the CPU device, which it needs even where the
+    default device is a TPU."""
+    interpret = mode == "interpret"
+    with (
+        jax.default_device(jax.devices("cpu")[0])
+        if interpret
+        else contextlib.nullcontext()
+    ):
+        pool = _pool()
+        before = np.asarray(pool)
+        # Each bad index is joined to a live block, as src and as dst.
+        src = jnp.asarray([2, NB, -1, 1, 2**31 - 1, 1], dtype=jnp.int32)
+        dst = jnp.asarray([3, 1, 1, NB, 1, -1], dtype=jnp.int32)
+        with (
+            pltpu.force_tpu_interpret_mode(pltpu.InterpretParams())
+            if interpret
+            else contextlib.nullcontext()
+        ):
+            pool = pool_adapters.copy_blocks(pool, src, dst)
+        after = np.asarray(pool)
+
+    np.testing.assert_array_equal(after[3], before[2])
+    for block in (0, 1, 2):
+        np.testing.assert_array_equal(after[block], before[block])
+
+
+def test_copy_blocks_debug_check_raises_on_the_host():
+    """With `pl.enable_debug_checks`, the real kernel under `jax.jit` in
+    Pallas's TPU interpret mode on the host: valid pairs copy as without the
+    flag, and a pair outside the pool raises. The kernel's `pl.debug_check`
+    does nothing in interpret mode; the host callback raises. Pinned to the
+    CPU device: on a TPU device the program would take the TPU branch, which
+    has no callback."""
+    copy = jax.jit(pool_adapters.copy_blocks)
+    with (
+        jax.default_device(jax.devices("cpu")[0]),
+        pl.enable_debug_checks(True),
+        pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()),
+    ):
+        pool = _pool()
+        before = np.asarray(pool)
+        after = np.asarray(
+            copy(pool, jnp.asarray([2, 0], jnp.int32), jnp.asarray([3, 0], jnp.int32))
+        )
+        jax.effects_barrier()
+        np.testing.assert_array_equal(after[3], before[2])
+        with pytest.raises(
+            (RuntimeError, jax.errors.JaxRuntimeError),
+            match=r"outside \[0, 4\) replaced by the \(0, 0\) padding pair",
+        ):
+            copy(pool, jnp.asarray([2, NB], jnp.int32), jnp.asarray([3, 1], jnp.int32))
+            jax.effects_barrier()
 
 
 @pytest.mark.tpu_test
@@ -116,6 +190,18 @@ def test_out_of_block_region_rejected():
     idx = jnp.asarray([0], dtype=jnp.int32)
     with pytest.raises(AssertionError):
         pool_adapters.gather_region(pool, idx, tok0=48, ntok=32, out_dtype=jnp.float32)
+
+
+def test_view_wider_than_pool_lanes_rejected():
+    pool = _pool()
+    idx = jnp.asarray([0], dtype=jnp.int32)
+    with pytest.raises(ValueError, match="wider than the pool"):
+        pool_adapters.gather_region(
+            pool, idx, tok0=0, ntok=8, out_dtype=jnp.float32, out_lanes=2 * LANES
+        )
+    vals = jnp.zeros((1, 4, 2 * LANES), jnp.float32)
+    with pytest.raises(ValueError, match="wider than the pool"):
+        pool_adapters.scatter_region(pool, vals, idx, tok0=0, ntok=8)
 
 
 @pytest.mark.tpu_test
@@ -355,7 +441,7 @@ class TestLaneSplitGather:
         assert narrow.shape == ref.shape, (narrow.shape, ref.shape)
         assert (narrow.view(jnp.int32) == ref.view(jnp.int32)).all()
 
-    def test_f32_lane_merge_scatter_roundtrip(self):
+    def test_f32_lane_split_scatter_roundtrip(self):
         import jax.numpy as jnp
 
         from vllm_torchtpu.kernels import pool_adapters
@@ -376,14 +462,12 @@ class TestLaneSplitGather:
 
 
 @pytest.mark.tpu_test
-class TestLaneMergeGather:
-    """out_lanes wider than pool lanes (a state row wider than a pool row,
-    e.g. a 512-wide value head on a 256-lane pool): wide row ``r`` is the
-    pool-lane view's rows ``[r * m, (r + 1) * m)`` side by side, for
-    ``m = out_lanes // lanes``, so the pool layout is unchanged."""
+class TestLaneSplitWindow:
+    """out_lanes narrower than pool lanes on the split > 1 window path
+    (``_gather_window`` / ``_scatter_window``)."""
 
     NB, BS, KH, PACK, LANES = 6, 64, 1, 2, 256
-    OUT_LANES = 512
+    OUT_LANES = 128
 
     def _pool(self):
         return _arange_pool(
@@ -391,7 +475,7 @@ class TestLaneMergeGather:
         )
 
     def _vals(self, num_reqs, ntok):
-        # One f32 per pool token row and lane; merged into OUT_LANES rows.
+        # One f32 per pool token row and lane, split into OUT_LANES rows.
         # BF16 values widened to f32, so each word's low half is zero: the
         # pool is BF16, and TPU canonicalizes BF16 NaN payloads and flushes
         # BF16 denormals when it moves the pool, which arbitrary f32 low
@@ -402,51 +486,7 @@ class TestLaneMergeGather:
             rng.standard_normal((num_reqs, rows, self.OUT_LANES)), dtype=jnp.bfloat16
         ).astype(jnp.float32)
 
-    def test_f32_lane_merge_matches_reference(self):
-        pool = self._pool()
-        idx = jnp.array([2, 0], dtype=jnp.int32)
-        narrow = pool_adapters.gather_region(
-            pool, idx, tok0=0, ntok=self.BS, out_dtype=jnp.float32
-        )
-        wide = pool_adapters.gather_region(
-            pool,
-            idx,
-            tok0=0,
-            ntok=self.BS,
-            out_dtype=jnp.float32,
-            out_lanes=self.OUT_LANES,
-        )
-        ref = narrow.reshape(narrow.shape[0], -1, self.OUT_LANES)
-        assert wide.shape == ref.shape, (wide.shape, ref.shape)
-        assert (wide.view(jnp.int32) == ref.view(jnp.int32)).all()
-
-    def test_f32_lane_merge_scatter_preserves_rest_of_block(self):
-        pool = self._pool()
-        before = np.asarray(pool.view(jnp.int16))
-        idx = jnp.array([3, 1], dtype=jnp.int32)
-        ntok = self.BS // 2
-        vals = self._vals(2, ntok)
-        pool2 = pool_adapters.scatter_region(pool, vals, idx, tok0=0, ntok=ntok)
-        got = pool_adapters.gather_region(
-            pool2,
-            idx,
-            tok0=0,
-            ntok=ntok,
-            out_dtype=jnp.float32,
-            out_lanes=self.OUT_LANES,
-        )
-        assert (got.view(jnp.int32) == vals.view(jnp.int32)).all()
-        after = np.asarray(pool2.view(jnp.int16))
-        np.testing.assert_array_equal(after[:, ntok:], before[:, ntok:])
-        untouched = [b for b in range(self.NB) if b not in (1, 3)]
-        np.testing.assert_array_equal(after[untouched], before[untouched])
-        # Matches what a pool-lane scatter of the same bytes writes.
-        pool3 = pool_adapters.scatter_region(
-            pool, vals.reshape(2, -1, self.LANES), idx, tok0=0, ntok=ntok
-        )
-        assert (pool3.view(jnp.int16) == pool2.view(jnp.int16)).all()
-
-    def test_split_lane_merge_matches_per_block_and_roundtrips(self):
+    def test_split_lane_split_matches_per_block_and_roundtrips(self):
         # Manager block = 3 kernel blocks: the window path.
         pool = self._pool()
         mgr = jnp.array([1, 0], dtype=jnp.int32)

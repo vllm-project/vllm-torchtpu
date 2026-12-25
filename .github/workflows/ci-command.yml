@@ -20,10 +20,7 @@ on:
   issue_comment:
     types: [created]
   pull_request_target:
-    types: [opened, ready_for_review, auto_merge_disabled]
-    # Until cutover, only the canary branch, so PRs on main show no extra check.
-    # Remove this filter when setting CI_COMMANDS_LIVE=true.
-    branches: [mq-canary]
+    types: [opened, ready_for_review, auto_merge_disabled, enqueued, dequeued]
 
 permissions:
   actions: write
@@ -34,6 +31,10 @@ permissions:
 jobs:
   ci-command:
     name: Handle /ci command
+    concurrency:
+      group: >-
+        ${{ (github.event_name == 'pull_request_target' && (github.event.action == 'enqueued' || github.event.action == 'dequeued')) && format('ci-command-mq-{0}', github.event.pull_request.number) || format('ci-command-{0}', github.run_id) }}
+      cancel-in-progress: false
     if: >-
       github.repository == 'vllm-project/vllm-torchtpu' &&
       ((github.event_name == 'issue_comment' &&
@@ -42,9 +43,11 @@ jobs:
         contains(github.event.comment.body, '/ci')) ||
        (github.event_name == 'pull_request_target' &&
         (github.event.action == 'auto_merge_disabled' ||
+         github.event.action == 'enqueued' ||
+         github.event.action == 'dequeued' ||
          (!github.event.pull_request.draft &&
           github.event.pull_request.user.type != 'Bot'))))
-    runs-on: ubuntu-slim
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,12 +58,15 @@ jobs:
       - name: Run /ci handler
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILDKITE_API_TOKEN: ${{ github.event_name == 'issue_comment' && secrets.BUILDKITE_API_TOKEN || '' }}
+          BUILDKITE_API_TOKEN: ${{ (github.event_name == 'issue_comment' || (github.event_name == 'pull_request_target' && (github.event.action == 'enqueued' || github.event.action == 'dequeued'))) && secrets.BUILDKITE_API_TOKEN || '' }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_EVENT_ACTION: ${{ github.event.action }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_MERGED: ${{ github.event.pull_request.merged }}
+          DEQUEUE_REASON: ${{ github.event.reason }}
           ACTOR_LOGIN: ${{ github.event.comment.user.login || github.event.pull_request.user.login }}
           ACTOR_TYPE: ${{ github.event.comment.user.type || github.event.pull_request.user.type }}
           COMMENT_BODY: ${{ github.event.comment.body }}

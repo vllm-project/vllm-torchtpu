@@ -31,6 +31,7 @@ from vllm_torchtpu.runner.model_adapters import (
     run_model_setup,
 )
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 
 ARCH = "ToyHooksForCausalLM"
 
@@ -219,7 +220,7 @@ def test_registered_warmup_failure_hook_runs_at_its_call_site(
 
 def _forward_runner(hooks):
     model = MagicMock(return_value=torch.ones(2, 3))
-    runner = NS(model=model, model_hooks=hooks, _megakernel=None)
+    runner = NS(model=model, model_hooks=hooks, _megakernel=None, _token_lookback=None)
     runner._forward_model_with_kwargs = (
         TPUModelRunner._forward_model_with_kwargs.__get__(runner)
     )
@@ -428,10 +429,7 @@ def _verify_step(
         4,
         MagicMock(side_effect=[(torch.ones(4, 2) * i, None) for i in (1, 2)]),
         model_hooks=hooks,
-        sequence_layout_planner=NS(
-            maybe_select_logits_hidden_states=lambda *_args: None
-        ),
-        _finalize_hidden_states=lambda hs, _plan: hs,
+        _finalize_hidden_states=lambda hs: hs,
         _logits_at_dp_vocab_rows=lambda hs, idx: ("stock", hs[idx]),
         **overrides,
     )
@@ -526,9 +524,10 @@ def test_initialize_kv_cache_calls_on_kv_cache_config(monkeypatch):
     ]
 
 
-def test_load_model_ends_with_on_load(monkeypatch):
-    """A registered `on_load` runs through `TPUModelRunner.load_model`, once
-    the model is loaded and every later step of `load_model` has run."""
+def patch_load_model_deps(
+    monkeypatch, model, events, *, skip_padded_tokens: bool = False
+) -> None:
+    """Stub external dependencies so `TPUModelRunner.load_model` runs on CPU."""
     import contextlib
 
     from vllm_torchtpu import model_loader_patches, rope_in_graph_flag
@@ -539,15 +538,6 @@ def test_load_model_ends_with_on_load(monkeypatch):
     )
     from vllm_torchtpu.runner import distributed_sampling
 
-    events = []
-    model = torch.nn.Linear(1, 1)
-
-    class _LoadRecorder(_Recorder):
-        def on_load(self, runner):
-            assert runner.model is model
-            events.append("on_load")
-
-    register_model_adapter([ARCH], _LoadRecorder)
     nullctx = lambda *a, **k: contextlib.nullcontext()  # noqa: E731
     real_device = torch.device
     monkeypatch.setattr(
@@ -582,26 +572,72 @@ def test_load_model_ends_with_on_load(monkeypatch):
         "TPU_ROPE_CACHE_ROW_MAJOR",
         "TPU_MOE_HASH_TABLE_ROW_MAJOR",
         "FUSED_MOE_DECODE_KERNEL",
-        "TPU_MOE_SKIP_PADDED_TOKENS",
         "USE_MOE_TP_DECODE_KERNEL",
     ):
         monkeypatch.setattr(tpu_runner.envs, flag, False)
+    monkeypatch.setattr(
+        tpu_runner.envs, "TPU_MOE_SKIP_PADDED_TOKENS", skip_padded_tokens
+    )
+
+
+@pytest.mark.parametrize("counting", [False, True])
+def test_load_model_ends_with_on_load(monkeypatch, tmp_path, counting):
+    """A registered `on_load` runs through `TPUModelRunner.load_model`, once
+    the model is loaded and every later step of `load_model` has run. With a
+    routing counts directory, the MoE layers get their counts once the padding
+    mask exists and the MoE kernels are armed."""
+    from vllm_torchtpu.additional_config_flags import MOE_ROUTING_COUNTS_DIR_KEY
+    from vllm_torchtpu.layers.adapter import (
+        moe_routing_counts,
+        moe_tp_decode,
+        token_padding,
+    )
+
+    events = []
+    model = torch.nn.Linear(1, 1)
+
+    class _LoadRecorder(_Recorder):
+        def on_load(self, runner):
+            assert runner.model is model
+            events.append("on_load")
+
+    register_model_adapter([ARCH], _LoadRecorder)
+    patch_load_model_deps(monkeypatch, model, events)
+    # On only to check that counting is set up after `arm`.
+    monkeypatch.setattr(tpu_runner.envs, "USE_MOE_TP_DECODE_KERNEL", counting)
+    counts_dir = str(tmp_path) if counting else ""
+    monkeypatch.setattr(token_padding, "_padding_state", None)
+    monkeypatch.setattr(moe_tp_decode, "arm", lambda m, draft: events.append("arm"))
+
+    def setup_counts(m, device, setup_dir):
+        assert m is model and device == runner.device and setup_dir == counts_dir
+        # Counting leaves padded rows out by the runner's padding mask.
+        padding = token_padding.get_padding_mask_for_tokens(1, is_local_tensor=True)
+        events.append(("routing_counts", padding is not None))
+
+    monkeypatch.setattr(moe_routing_counts, "setup", setup_counts)
 
     runner = NS(
         model_config=NS(architecture=ARCH, quantization=None),
         kv_cache_manager=NS(),
         device_config=NS(),
-        vllm_config=NS(),
+        vllm_config=NS(
+            parallel_config=NS(use_sequence_parallel_moe=False),
+            additional_config={MOE_ROUTING_COUNTS_DIR_KEY: counts_dir},
+        ),
         load_config=None,
         mesh=None,
         lora_config=None,
         parallel_config=NS(pipeline_parallel_size=1),
         is_pooling_model=True,
+        max_num_tokens=8,
+        drafter=None,
         _pp_is_last=True,
         _is_async_drafter=False,
         _resolve_bf16_moe_skip_policy=lambda: None,
         _prompt_logprobs_unsupported_reason=lambda: None,
         _resolve_static_pooler=lambda: events.append("pooler"),
+        _init_token_lookback=lambda: None,
         _initialize_pallas_kernels=lambda: events.append("kernels"),
         _install_model_all_reduce=lambda: events.append("all_reduce"),
         _arm_hier_reduce_scatter=lambda: events.append("hier_rs"),
@@ -614,6 +650,8 @@ def test_load_model_ends_with_on_load(monkeypatch):
         "load",
         "pooler",
         "kernels",
+        *(["arm"] if counting else []),
+        ("routing_counts", counting),
         "all_reduce",
         "hier_rs",
         "load_model",
@@ -687,7 +725,33 @@ def _sv_runner(hooks=None, *, no_top_k=True):
     runner._unfenced_h2d_sources = []
     runner._registered_h2d_sources = set()
     runner._hidden_states_dtype = torch.bfloat16
+    # Greedy drafting: the verify takes no q (draft_probs).
+    runner.drafter = None
     return runner
+
+
+def _sv_sampling_drafter(runner, q):
+    """Make `runner`'s drafter sample its drafts, from the distributions q
+    [num_tokens, vocab], which its verify then takes as draft_probs. Each q
+    gather's arguments are recorded in `drafter.gathers`."""
+    drafter = object.__new__(DSparkProposer)
+    drafter.probabilistic = True
+    drafter.gathers = []
+
+    def gather_draft_probs(*args):
+        drafter.gathers.append(args)
+        return q
+
+    drafter.gather_draft_probs = gather_draft_probs
+    runner.drafter = drafter
+    runner.input_batch.req_ids = ["r0", "r1"]
+    return runner
+
+
+def _sv_q(seed=0):
+    # Not one-hot, so accepting x at p(x)/q(x) differs from p(x).
+    noise = torch.randn((4, _SV_VOCAB), generator=torch.Generator().manual_seed(seed))
+    return torch.softmax(noise, dim=-1)
 
 
 def _sv_verify(runner, logits, *, grammar_output=None, all_greedy=False, seed=0):
@@ -752,6 +816,7 @@ class _ReferenceVerify(ModelHooks):
             do_sampling=True,
             topk_candidates=inputs.topk_candidates,
             apply_topk_topp=inputs.apply_topk_topp,
+            draft_probs=inputs.draft_probs,
         )
 
 
@@ -770,6 +835,34 @@ def test_verify_inputs_reproduce_the_stock_non_greedy_verify(seed, no_top_k):
     assert torch.equal(got, want)
     # The stop token is never selected below min_tokens (positions 0-1).
     assert _SV_STOP not in want[0, :2].tolist()
+
+
+def test_verify_inputs_carry_q_from_a_sampling_drafter():
+    """Under a drafter that samples its drafts, the stock verify takes q;
+    `verify_inputs` carries the same q, so a hook that passes it to the
+    rejection sampler returns the stock verify's tokens. Verifying the
+    drafts as one-hot instead accepts them at p(x), not p(x)/q(x), which
+    changes some of these seeds' tokens."""
+    changed = 0
+    for seed in range(6):
+        logits, q = _sv_logits(seed), _sv_q(100 + seed)
+        want = _sv_verify(_sv_sampling_drafter(_sv_runner(), q), logits, seed=seed)
+        hooks = _ReferenceVerify()
+        runner = _sv_sampling_drafter(_sv_runner(hooks), q)
+        got = _sv_verify(runner, logits, seed=seed)
+        assert len(hooks.inputs) == 1 and hooks.inputs[0].draft_probs is q
+        assert torch.equal(got, want), seed
+        # q is gathered once, for the chunk's requests and drafts.
+        md = _sv_md()
+        ((req_ids, draft_lengths, segment_ids, group_indices),) = runner.drafter.gathers
+        assert req_ids == ["r0", "r1"]
+        assert list(draft_lengths) == list(md.draft_lengths_cpu)
+        assert torch.equal(segment_ids, md.segment_ids)
+        assert torch.equal(group_indices, md.group_indices)
+        one_hot = _sv_verify(_sv_runner(), logits, seed=seed)
+        changed += not torch.equal(want, one_hot)
+    # Else a verify that dropped q on both sides would pass the loop.
+    assert changed
 
 
 def test_verify_inputs_hold_the_runner_draws_and_params():
@@ -893,9 +986,12 @@ def test_verify_inputs_leave_other_chunks_to_the_runner(case):
         assert torch.equal(got, _sv_verify(control, _sv_logits(), **kwargs))
 
 
-def test_warm_verify_inputs_match_the_live_inputs():
+@pytest.mark.parametrize("live_q", [False, True])
+def test_warm_verify_inputs_match_the_live_inputs(live_q):
     """The warm-up inputs have the live inputs' shapes and dtypes at the same
-    bucket, so a program the model warms with them is the one serving runs."""
+    bucket, so a program the model warms with them is the one serving runs.
+    A live chunk drafted by a sampling drafter takes q, which
+    `with_draft_probs` warms."""
     import dataclasses
 
     from vllm_torchtpu.runner.spec_verify_inputs import (
@@ -904,6 +1000,8 @@ def test_warm_verify_inputs_match_the_live_inputs():
     )
 
     runner = _sv_runner()
+    if live_q:
+        _sv_sampling_drafter(runner, _sv_q())
     md = _sv_md(padded_num_reqs=2)
     # A verify bucket (padded logits length 4, padded request count 2):
     # logits rows and draft slots are padded to the logits length, the
@@ -922,11 +1020,15 @@ def test_warm_verify_inputs_match_the_live_inputs():
             sampling_generator=torch.Generator().manual_seed(0),
         ),
     )
-    warm = warm_verify_inputs(runner, 4, 2)
+    warm = warm_verify_inputs(runner, 4, 2, with_draft_probs=live_q)
     for field in dataclasses.fields(live):
         a, b = getattr(live, field.name), getattr(warm, field.name)
         if isinstance(a, torch.Tensor):
             assert (b.shape, b.dtype) == (a.shape, a.dtype), field.name
+    assert (live.draft_probs is not None) == (warm.draft_probs is not None) == live_q
+    # A sampling drafter's chunk can also verify without q, which the
+    # default warms.
+    assert warm_verify_inputs(runner, 4, 2).draft_probs is None
     assert warm.temperatures.view(-1).tolist() == [1.0] * 2
     assert warm.top_p.view(-1).tolist() == [1.0] * 2
     assert (warm.topk_candidates, warm.apply_topk_topp, warm.any_top_k) == (

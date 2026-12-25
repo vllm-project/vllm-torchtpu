@@ -1137,24 +1137,24 @@ def test_mrope_2d_positions_wrong_leading_dim_raises():
 
 
 def test_mrope_plugin_alias_subclass_produces_spec(monkeypatch: pytest.MonkeyPatch):
-    """Plugin aliases like `vllm_omni`'s `OmniMRotaryEmbedding` are recognized."""
+    """Plugin subclass aliases replacing `MRotaryEmbedding` are recognized."""
     from vllm.model_executor.layers import rotary_embedding as vllm_rope
 
     from vllm_torchtpu import rope_in_graph, rope_patch
 
-    class FakeOmniMRotaryEmbedding(MRotaryEmbedding):
+    class FakePluginMRotaryEmbedding(MRotaryEmbedding):
         pass
 
-    aliases = rope_in_graph.mrope_aliases(FakeOmniMRotaryEmbedding)
-    assert aliases == (FakeOmniMRotaryEmbedding, MRotaryEmbedding)
+    aliases = rope_in_graph.mrope_aliases(FakePluginMRotaryEmbedding)
+    assert aliases == (FakePluginMRotaryEmbedding, MRotaryEmbedding)
 
-    monkeypatch.setattr(vllm_rope, "MRotaryEmbedding", FakeOmniMRotaryEmbedding)
+    monkeypatch.setattr(vllm_rope, "MRotaryEmbedding", FakePluginMRotaryEmbedding)
     # Bypass CustomOp.__new__ so the instance's exact type is the plugin alias.
-    mod = object.__new__(FakeOmniMRotaryEmbedding)
+    mod = object.__new__(FakePluginMRotaryEmbedding)
     MRotaryEmbedding.__init__(
         mod, 64, 64, 128, 10000.0, True, torch.float32, mrope_section=[8, 12, 12]
     )
-    assert type(mod) is FakeOmniMRotaryEmbedding
+    assert type(mod) is FakePluginMRotaryEmbedding
     assert rope_patch.is_in_graph_rope_eligible(mod)
     spec = rope_in_graph.spec_from_module(mod)
     assert spec is not None

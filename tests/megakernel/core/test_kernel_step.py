@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import logging
 from types import SimpleNamespace
 from typing import Any
 
@@ -787,3 +788,104 @@ def test_random_spec_logical_weights_eplb_shapes_values_and_subset_layer_rejecti
     w_fake = random_spec_logical_weights(jax.random.PRNGKey(45), full_no_hf, ex)
     assert w_fake["e_cores"] == want_cores
     np.testing.assert_array_equal(w_fake["ecopy"], want_ecopy)
+
+
+def test_hbm_io_rejects_mb_neq_m():
+    """`Tiles.hbm_io=True` raises `MegakernelConfigError` when `MB != M`."""
+    ms = make_fake_model_spec(L=1, att_every=1, H=256)
+    ex = ExecSpec(
+        B=4,
+        T=1,
+        R=2,
+        ctx=128,
+        tiles=dataclasses.replace(TINY_TILES, hbm_io=True, mb8=2),
+        interpret=True,
+    )
+    assert ex.MB != ex.M
+    with pytest.raises(MegakernelConfigError, match="hbm_io.*MB.*M"):
+        kernel.build(ms, ex)
+
+
+def test_io_chunk_non_divisible_warns_and_falls_back(caplog: pytest.LogCaptureFixture):
+    """Non-divisible `Tiles.io_chunk` logs a warning and falls back to `ex.MB`."""
+    ms = make_fake_model_spec(L=1, att_every=1, H=256)
+    ex = ExecSpec(
+        B=4,
+        T=1,
+        R=2,
+        ctx=128,
+        tiles=dataclasses.replace(TINY_TILES, io_chunk=12),
+        interpret=True,
+    )
+    assert ex.MB == 16
+    with caplog.at_level(logging.WARNING):
+        kernel.build(ms, ex)
+    assert any(
+        "Tiles.io_chunk=12 does not divide MB=16; falling back to io_chunk=16"
+        in r.message
+        for r in caplog.records
+    )
+
+    ex_neg = dataclasses.replace(ex, tiles=dataclasses.replace(TINY_TILES, io_chunk=-1))
+    with pytest.raises(MegakernelConfigError, match="io_chunk must be non-negative"):
+        kernel.build(ms, ex_neg)
+
+
+def test_kernel_make_step_partial_cycle_matches_spec_reference_step():
+    """Full megakernel step matches `spec_reference_step` for `L % period != 0`."""
+    from vllm_torchtpu.megakernel.core.modules.gdn import GDNModule
+    from vllm_torchtpu.megakernel.core.modules.gqa import GQAModule
+
+    R = 2
+    B, T = 4, 1
+    # L=5 with period=4 (3 GDN + 1 GQA) has a 1-layer partial tail -> 4 GDN + 1 GQA.
+    g = FakeGeometry(
+        L=5,
+        att_every=4,
+        H=256,
+        NH=2,
+        NKV=2,
+        HD=256,
+        ROT=64,
+        KH=2,
+        VH=2,
+        KD=128,
+        VD=128,
+        E=128,
+        TOPK=2,
+        I=256,
+        IS=256,
+    )
+    mixer = SwitchSlot("mixer", (GDNModule(), GQAModule()), (3, 1))
+    spec = ModelSpec("synth_partial", g, LayerType("synth_layer", (mixer, MoEModule())))
+    tiles = TINY_TILES.with_modules({"gqa": {"kv_blk": 128, "nkv": 2}})
+    ex = ExecSpec(B=B, T=T, R=R, ctx=256, stack_e=True, tiles=tiles, interpret=True)
+    mesh = Mesh(np.array(jax.devices("cpu")[:R]), ("tp",))
+
+    p = planner.plan(spec, ex)
+    assert p.module_layer_counts["gdn"] == 4
+    assert p.module_layer_counts["gqa"] == 1
+
+    pos, hid, w_log, st_log = random_spec_inputs(jax.random.PRNGKey(54), spec, ex)
+    pos_mk, hid_mk, w_mk, st_mk = pack_spec_inputs(
+        pos, hid, w_log, st_log, spec, ex, mesh=mesh
+    )
+
+    step, _ = kernel.make_step(mesh, spec, ex)
+    out_hid_mk, out_st_mk = step(pos_mk, hid_mk, w_mk, st_mk)
+    jax.block_until_ready(out_hid_mk)
+
+    out_hid_r = out_hid_mk.reshape(R, ex.M, spec.config.H)[:, :B]
+    np.testing.assert_array_equal(out_hid_r[0], out_hid_r[1])
+
+    ref_hid, ref_st = spec_reference_step(
+        spec, spec.config, ex, pos, hid, w_log, st_log
+    )
+    np.testing.assert_allclose(
+        out_hid_r[0].astype(F32), ref_hid.astype(F32), rtol=2e-2, atol=2e-2
+    )
+    for k in ("kc", "vc", "rec"):
+        mk_st = kernel.unfold(out_st_mk[k], R)
+        np.testing.assert_allclose(
+            mk_st.astype(F32), ref_st[k].astype(F32), rtol=2e-2, atol=2e-2
+        )

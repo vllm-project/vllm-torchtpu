@@ -54,11 +54,12 @@ export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="/path/to/persistent_cache"
     - When every token is separated by a space, tab, carriage return, or line feed and has the canonical `--<name>[=<value>]` form (`name` starts with a letter or underscore and continues with letters, digits, or underscores, with no quotes or backslashes and no `--flagfile`/`--fromenv`/`--tryfromenv`), repeated non-empty values of `--xla_disable_hlo_passes` and `--xla_enable_hlo_passes_only` are deduplicated in place. All other flags stay in their relative input order.
     - Strings containing quotes, backslashes, indirect-expansion flags, non-canonical tokens, or whitespace characters outside those parser separators keep their complete sequence after applying only those parser whitespace rules and skip HLO deduplication. Other flags are kept in input order because their parser semantics are not enumerated here.
 
-## Device Placement (Multi-host EP and Single-rank Pallas)
+## Device Placement (Multi-host EP, TP Pallas, and Single-rank Pallas)
 
-Programs built over an expert-parallel (EP) mesh or single-rank Pallas mesh—such as the fused EP MoE kernel and `fused_moe_decode`—have the TPU device placement compiled in (the mesh's `DeviceAssignment`, plus expert relabelling and token replica groups for multi-rank EP). The compile cache key (`ep_device_placement_key`) includes this placement, so a program compiled for one placement is never reused under another one:
+Programs built over an expert-parallel (EP) mesh, tensor-parallel (TP) Pallas mesh (`build_tp_mesh`, used by `tpu_dense_sp_hier_rs`), or single-rank Pallas mesh—such as the fused EP MoE kernel, hierarchical dense SP reduce-scatter, and `fused_moe_decode`—have the TPU device placement compiled in (the mesh's `DeviceAssignment`, plus expert relabelling / token replica groups for multi-rank EP and `tp_rank_order` for TP Pallas). The compile cache key (`ep_device_placement_key`) records both EP and TP placements, so a program compiled for one placement is never reused under another one:
 
 - **Multi-host EP**: on a multi-host slice the placement can change between starts of the same deployment, because the host that runs EP ranks 0-7 does not always hold the lowest device ids.
+- **TP Pallas (`tpu_dense_sp_hier_rs`)**: dense DP replicas sharing a cache directory or restarts with a different TP-rank-to-device-id order embed `tp_rank_order` in the op name and mesh assignment, so each distinct TP placement gets its own cache key via `ep_device_placement_key`.
 - **Single-rank Pallas (`TP=1` on TPU v7x)**: independent single-core workers on even TensorCores (`PJRT` device id `0`) and odd TensorCores (`PJRT` device id `1`) embed their local device id in the compiled executable; replaying a device-0 executable on device 1 fails at enqueue (`local device count is 0`).
 
 What this costs an operator:

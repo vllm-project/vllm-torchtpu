@@ -31,8 +31,9 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 )
 from vllm.distributed.parallel_state import get_dp_group, get_ep_group
 
+import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.hier_reduce_scatter import (
-    _agreed_reason,
+    agreed_refusal_reason,
     moe_combine_reduce_scatter,
 )
 from vllm_torchtpu.logger import init_logger
@@ -122,7 +123,7 @@ def install_model_all_reduce(
     if impl is None:
         return False
     ranks = impl.setup(model, vllm_config, device)
-    reason = _agreed_reason(None if ranks is not None else "setup() declined")
+    reason = agreed_refusal_reason(None if ranks is not None else "setup() declined")
     if reason is not None:
         logger.warning_once(
             "The model's own all-reduce is not installed; vLLM's all-reduce "
@@ -133,6 +134,32 @@ def install_model_all_reduce(
     assert ranks is not None
     _model_all_reduce = _Installed(impl, ranks)
     return True
+
+
+def _packed_dispatch_reason(
+    hidden_states: torch.Tensor, router_logits: torch.Tensor
+) -> str | None:
+    """Why the MoE dispatch cannot gather both inputs in one all-gather."""
+    if hidden_states.dim() != 2 or router_logits.dim() != 2:
+        return (
+            f"hidden states have {hidden_states.dim()} dims and router logits "
+            f"{router_logits.dim()}, not 2 each"
+        )
+    if hidden_states.dtype != router_logits.dtype:
+        return (
+            f"hidden states are {hidden_states.dtype} and router logits "
+            f"{router_logits.dtype}"
+        )
+    return None
+
+
+@torch.compiler.assume_constant_result
+def _log_unpacked_dispatch(reason: str) -> None:
+    """Trace-time log; takes no symbolic values."""
+    logger.info_once(
+        "TPU_MOE_PACKED_DISPATCH: the MoE dispatch keeps two all-gathers: %s.",
+        reason,
+    )
 
 
 class TpuNullAll2AllManager(All2AllManagerBase):
@@ -176,6 +203,19 @@ class TpuDeviceCommunicator(DeviceCommunicatorBase):
         group = moe_collective_group(is_sequence_parallel)
         if group is None:
             return hidden_states, router_logits
+        if envs.TPU_MOE_PACKED_DISPATCH:
+            reason = _packed_dispatch_reason(hidden_states, router_logits)
+            if reason is None:
+                # Both gathers as one: per token, the hidden state and its
+                # router logits sit side by side in one row, so each rank's
+                # rows arrive in the same order as the two separate gathers
+                # deliver them.
+                width = hidden_states.shape[-1]
+                packed = group.all_gather(
+                    torch.cat([hidden_states, router_logits], dim=-1), dim=0
+                )
+                return packed[:, :width].contiguous(), packed[:, width:].contiguous()
+            _log_unpacked_dispatch(reason)
         hidden_states = group.all_gather(hidden_states, dim=0)
         router_logits = group.all_gather(router_logits, dim=0)
         return hidden_states, router_logits

@@ -107,7 +107,9 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   | `kernels/` | JAX/Pallas kernels, tuned tables, kernel-eligibility predicates | jax/pallas + small pure helpers (`utils.py`, `logger.py`). **No vLLM imports, no torch** (torch only inside dedicated adapter files, e.g. `vllm_adapter.py`, that bridge a kernel to the torch side), no env reads |
   | `layers/core/` | Shared numeric/layout logic usable from any front-end | jax first; keep torch and vLLM imports at the boundary and minimal |
   | `layers/adapter/` | The vLLM/torch-facing layer: quant methods, fused-MoE wiring, attention backends, `custom_ops/` jax_op bridges | torch, vLLM, layers/core, kernels |
-  | `megakernel/core/` | The megakernel library and its framework-free runtime contract (`megakernel/core/runtime/contract.py`) | jax/pallas + small pure helpers, as `kernels/`. **No vLLM imports, no torch, no `megakernel/adapter/`** |
+  | `megakernel/core/` | The megakernel library and its framework-free runtime contract (`megakernel/core/runtime/contract.py`) | Use relative imports within core. Limit absolute imports to the standard library, JAX/Pallas and NumPy. Do not import `vllm_torchtpu`, vLLM or torch. |
+  | `megakernel/advisor/` | Offline fusion and memory estimates | No torch. Only `chips.py` and `spec_bridge.py` may import JAX. |
+  | `roofline/` | Offline serving estimates | No vLLM, torch, `torch_tpu`, NumPy or absolute `vllm_torchtpu` imports. The only parent import is `from ..kernels.gdn.head_geometry import derive_gdn_head_geometry`. |
   | `megakernel/adapter/` | The torch / vLLM bridge for megakernel plugins: config and plugin loading, runner views, startup guards, agreements, the per-step driver | torch, vLLM, jax, `megakernel/core/`; the modules a model folder's `SPEC` imports (`plugin`, `hooks`, `errors`) stay stdlib-only at import |
   | `platforms/`, `runner/`, `worker/`, `executors/` | vLLM integration surface | thin translation only |
 
@@ -151,9 +153,27 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   | Area | Read first |
   |---|---|
   | `kernels/` | R-2.3, R-2.4, and §1 (Performance) of [optimization_best_practices.md](optimization_best_practices.md) (perf evidence, tuned tables, envelopes) |
+  | `megakernel/` and model-specific megakernel code | R-2.8 (fusion and reuse), R-3.2 (model-owned copies) |
   | `layers/adapter/quantization/`, `layers/core/quantization.py` | §2 (Quantization) of [optimization_best_practices.md](optimization_best_practices.md) (numeric verification, memory validation) |
   | `env_override.py`, `__init__.py` startup patches, version pins in `pyproject.toml` | R-2.5, R-2.6 (pins are load-bearing) |
   | `platforms/`, `runner/`, `custom_ops/*_op.py` bridges | R-2.2 (interface files stay thin) |
+  | `models/` (adding a new model) | [model_directories.md](model_directories.md#adding-a-model-directory) (tracking issue or PR description with executable plan, target date, and DRI; PR description note asking a `models/` code owner to add the model to the model tracker; `@kyuyeunk`, `@qizzzh`, or `@Nanfang-Li` approval) |
+
+- **R-2.8** **Megakernel owns how operations run together, not what they mean.**
+    - Reuse shared math primitives when the fused schedule and R-2.1 permit.
+      Otherwise, explain the constraint in the PR and test both implementations
+      against the same reference.
+    - Share hardware facts, layout contracts, memory accounting and validation
+      across serving, `roofline/` and `megakernel/advisor/`. When core cannot
+      import a helper, pass the result through `megakernel/adapter/`. For
+      example, derive GDN head splits with `derive_gdn_head_geometry` from
+      `kernels/gdn/head_geometry.py` outside core and pass in the local counts.
+    - Keep fusion-specific DMA scheduling, VMEM allocation and operation ordering
+      in `megakernel/`. In `megakernel/advisor/`, report fusion scratch space
+      separately from the standalone operation's memory requirements.
+    - For a model-specific copy of shared megakernel code, follow R-3.2 and
+      include a consolidation plan in the PR. Name the owner, the shared target
+      and the condition for removing the copy.
 
 ## 3. Reuse upstream first
 

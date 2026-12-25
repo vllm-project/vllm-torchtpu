@@ -238,6 +238,7 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert stages["engine_core"] == [
         "_patch_vllm_hybrid_pcp_block_sizes",
         "_patch_vllm_dcp_fine_prefix_hits",
+        "patch_internal_dcp_fine_prefix_hits",
         "_patch_vllm_mamba_split_scheduler_block_size",
         "_patch_vllm_offloading_config_build",
         "_patch_vllm_offload_all_ranks_kv_bytes",
@@ -247,7 +248,9 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_raiden_pd_completion",
         "_patch_vllm_same_step_prefix_hits",
         "patch_scheduler",
+        "patch_newreq_blkarr",
         "_patch_vllm_merge_multimodal_embeddings",
+        "patch_mm_host_copies",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
@@ -255,6 +258,8 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert stages["model_load"] == [
         "maybe_patch_qwen3_vl",
         "maybe_patch_qwen3_vl_video_prompt",
+        "maybe_patch_qwen3_vl_hf_text",
+        "maybe_patch_qwen3_vl_budget_inputs",
         "maybe_patch_qwen3_next",
         "maybe_patch_qwen2",
         "maybe_patch_qwen3_5_attn_moe_overlap",
@@ -268,6 +273,10 @@ def test_manifest_preserves_lifecycle_dependencies():
         if p.target.endswith(":maybe_patch_gemma4_dense_sequence_parallel")
     )
     assert gemma4_patch_entry.vllm_config is True
+    newreq_entry = next(
+        p for p in reg.PATCHES if p.target.endswith(":patch_newreq_blkarr")
+    )
+    assert newreq_entry.vllm_config is True
     gemma4_dp_encoder_entry = next(
         p for p in reg.PATCHES if p.target.endswith(":maybe_patch_gemma4_mm_dp_encoder")
     )
@@ -276,6 +285,8 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert gemma4_dp_encoder_entry.vllm_config is False
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
+    assert "patch_opencv_one_pass_decode" in stages["worker_init"]
+    assert "patch_mm_host_copies" in stages["worker_init"]
 
 
 def test_plugin_import_sets_environment_before_jax():
@@ -406,11 +417,29 @@ def test_sequence_parallel_moe_admission(monkeypatch):
     )
     assert not ParallelConfig.use_sequence_parallel_moe.fget(cfg_tp1)
 
-    # EP=True, TP=8, DP=2 -> False
-    cfg_dp2 = Mock(
+    # EP=True, TP=1, DP=2 -> False
+    cfg_tp1_dp2 = Mock(
+        enable_expert_parallel=True, tensor_parallel_size=1, data_parallel_size=2
+    )
+    assert not ParallelConfig.use_sequence_parallel_moe.fget(cfg_tp1_dp2)
+
+    # EP=True, TP=4, DP=2 -> True
+    cfg_tp4_dp2 = Mock(
+        enable_expert_parallel=True, tensor_parallel_size=4, data_parallel_size=2
+    )
+    assert ParallelConfig.use_sequence_parallel_moe.fget(cfg_tp4_dp2)
+
+    # EP=True, TP=8, DP=2 -> True
+    cfg_tp8_dp2 = Mock(
         enable_expert_parallel=True, tensor_parallel_size=8, data_parallel_size=2
     )
-    assert not ParallelConfig.use_sequence_parallel_moe.fget(cfg_dp2)
+    assert ParallelConfig.use_sequence_parallel_moe.fget(cfg_tp8_dp2)
+
+    # EP=True, TP=4, DP=4 -> True
+    cfg_tp4_dp4 = Mock(
+        enable_expert_parallel=True, tensor_parallel_size=4, data_parallel_size=4
+    )
+    assert ParallelConfig.use_sequence_parallel_moe.fget(cfg_tp4_dp4)
 
     # EP=True, TP=8, DP=1 -> True
     cfg_sp = Mock(

@@ -60,10 +60,12 @@ from vllm_torchtpu.compilation import compile_options, helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.distributed.pp_slices import init_slice, pipeline_slices
 from vllm_torchtpu.distributed.tpu_mp_multihost import rendezvous_store
+from vllm_torchtpu.layers.adapter import moe_routing_counts
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.tpu_info import pci_ordered_device
 from vllm_torchtpu.worker import cpu_pinning
 from vllm_torchtpu.worker.runai_repull import ensure_runai_aux_files
 from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
@@ -265,11 +267,12 @@ class TPUWorker(WorkerBase):
         # off by default) before any compiled function can run.
         compile_options.apply(vllm_config)
 
-        from vllm_torchtpu import model_features, patch_registry
+        from vllm_torchtpu import model_features, patch_registry, tpu_info
 
         # Before the worker patches: some install only for the features the
         # served model directory turns on.
         model_features.configure(vllm_config)
+        tpu_info.configure_num_chips(vllm_config)
         patch_registry.apply("worker_init")
         # This process creates the worker's reply ring to the engine.
         from vllm_torchtpu.distributed.pp_engine import widen_message_rings
@@ -505,9 +508,12 @@ class TPUWorker(WorkerBase):
                 # uses, so independent replicas don't contend for the same
                 # chips. Both TPU_VISIBLE_CHIPS and TPU_VISIBLE_DEVICES must
                 # be set -- TorchTPU only honors the chip pin under the
-                # RANK/WORLD_SIZE distributed bootstrap when both agree.
-                os.environ["TPU_VISIBLE_CHIPS"] = str(binding.native_local_rank)
-                os.environ["TPU_VISIBLE_DEVICES"] = str(binding.native_local_rank)
+                # RANK/WORLD_SIZE distributed bootstrap when both agree. The
+                # binding resolves the chip (TpuWorkerBinding.chip).
+                chip = binding.chip
+                assert chip is not None, "a dense DP binding names its chip"
+                os.environ["TPU_VISIBLE_CHIPS"] = str(chip)
+                os.environ["TPU_VISIBLE_DEVICES"] = str(chip)
                 os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] = "1"
                 init_rank = binding.init_rank
                 init_world = binding.init_world_size
@@ -519,7 +525,7 @@ class TPUWorker(WorkerBase):
                 "TPU DP worker: dp_size=%d dp_rank=%d per_engine_world=%d "
                 "self.rank=%d self.local_rank=%d -> tpu_rank=%d "
                 "tpu_local_rank=%d global_world=%d "
-                "init_local_rank=%d "
+                "init_local_rank=%d chip=%s "
                 "(vllm_init_rank=%d vllm_init_world=%d)",
                 dp_size,
                 dp_rank,
@@ -530,6 +536,7 @@ class TPUWorker(WorkerBase):
                 binding.local_rank,
                 binding.world_size,
                 binding.init_local_rank,
+                binding.chip,
                 init_rank,
                 init_world,
             )
@@ -598,6 +605,34 @@ class TPUWorker(WorkerBase):
                 _configure_tpu_process_env(
                     init_rank, tpu_local_rank_env, init_world, tpu_local_world
                 )
+                # Name the chip the binding resolved (TpuWorkerBinding.chip).
+                # A spawned worker already has it from the spawn wrapper; a
+                # worker in the engine's own process gets it here. Under
+                # DEBUG_TPU_LOCAL_RANK_OFFSET the position is the LOCAL_RANK
+                # set above, not the binding's, so the chip is resolved again
+                # for it, unless the binding kept an inherited chip.
+                # VLLM_TPU_DEVICE_ORDER is the spawn wrapper's to apply, and
+                # is not read for a worker in the engine's own process.
+                position = binding.local_rank
+                chip = binding.chip
+                if debug_local_rank_offset and not binding.chip_inherited:
+                    position = tpu_local_rank_env
+                    chip = pci_ordered_device(
+                        position=position,
+                        # The slice's chips on this host, as the binding
+                        # counts them.
+                        slice_size=binding.local_world_size - binding.local_rank_offset,
+                    )
+                if chip is not None and not envs.VLLM_TPU_DEVICE_ORDER:
+                    os.environ["TPU_VISIBLE_CHIPS"] = str(chip)
+                    os.environ["TPU_VISIBLE_DEVICES"] = str(chip)
+                    logger.info(
+                        "TPU chip binding | rank=%d tpu_local_rank=%d -> chip %d "
+                        "(PCI address order)",
+                        self.rank,
+                        position,
+                        chip,
+                    )
                 tpu_device_local_world = tpu_local_world
             if envs.TPU_LOCAL_RANK_OFFSET:
                 logger.info(
@@ -629,10 +664,12 @@ class TPUWorker(WorkerBase):
         # rank order and a permuted group no longer reaches it. What a permuted
         # group would still do is make rank_in_group differ from the rank the
         # kernels index by, while the host splits tokens by rank_in_group --
-        # the mismatch this path exists to avoid. The ring stays good because
-        # the rank -> chip binding is already a Hamiltonian cycle: libtpu opens
-        # devices in ascending PCI order, and consecutive ranks land on
-        # ICI-adjacent chips.
+        # the mismatch this path exists to avoid. The ring is then only as good
+        # as the rank -> chip binding (tpu_rank_binding.py), which has put
+        # consecutive ranks on ICI-adjacent chips on the topologies measured.
+        # The ring has not been measured where TpuWorkerBinding.chip moves the
+        # chips. The spawn wrapper logs the placement ("Applied TPU patch:
+        # worker spawn env ...", _patch_multiproc_worker_global_rank_env).
         def init_model_parallel(stages: int) -> None:
             with (
                 set_current_vllm_config(self.vllm_config),
@@ -774,9 +811,10 @@ class TPUWorker(WorkerBase):
         # an offload spec with a host<->device transfer staging buffer, or a
         # P/D disagg connector with NCCL receive buffers. An adapter swap
         # holds HBM only while it runs, and the buffered pipeline hand-off,
-        # the megakernel, and DFlash2 draft-step transients allocate HBM after
-        # profile_run too. vLLM's normal accounting misses those bytes, so
-        # subtract them from the KV-cache budget.
+        # the megakernel, DFlash2 draft-step transients, encoder outputs held
+        # as row handles, and interleaved PCP streaming scratch allocate HBM
+        # after profile_run too. vLLM's normal accounting misses those bytes,
+        # so subtract them from the KV-cache budget.
         reserves = self.model_runner.post_profile_hbm_reserves()
         local_available = budget.available - sum(reserves)
         # A model adapter that owns its cache can report the bytes that cache
@@ -803,6 +841,9 @@ class TPUWorker(WorkerBase):
         routed_experts_hbm_reserve_gb = round(reserves.routed_experts / utils.GBYTES, 2)
         megakernel_hbm_reserve_gb = round(reserves.megakernel / utils.GBYTES, 2)
         draft_step_hbm_reserve_gb = round(reserves.draft_step / utils.GBYTES, 2)
+        draft_probs_hbm_reserve_gb = round(reserves.draft_probs / utils.GBYTES, 2)
+        encoder_rows_hbm_reserve_gb = round(reserves.encoder_rows / utils.GBYTES, 2)
+        pcp_streaming_hbm_reserve_gb = round(reserves.pcp_streaming / utils.GBYTES, 2)
         total_hbm_avail_gb = round(available / utils.GBYTES, 2)
         logger.info(
             "Memory statistics | "
@@ -815,6 +856,9 @@ class TPUWorker(WorkerBase):
             "routed_experts_hbm_reserve_gb=%rGiB | "
             "megakernel_hbm_reserve_gb=%rGiB | "
             "draft_step_hbm_reserve_gb=%rGiB | "
+            "draft_probs_hbm_reserve_gb=%rGiB | "
+            "encoder_rows_hbm_reserve_gb=%rGiB | "
+            "pcp_streaming_hbm_reserve_gb=%rGiB | "
             "total_hbm_avail_gb=%rGiB | "
             "profile_run=%s",
             total_hbm_limit_gb,
@@ -826,6 +870,9 @@ class TPUWorker(WorkerBase):
             routed_experts_hbm_reserve_gb,
             megakernel_hbm_reserve_gb,
             draft_step_hbm_reserve_gb,
+            draft_probs_hbm_reserve_gb,
+            encoder_rows_hbm_reserve_gb,
+            pcp_streaming_hbm_reserve_gb,
             total_hbm_avail_gb,
             "skipped" if profile_skipped else "ran",
         )
@@ -846,6 +893,18 @@ class TPUWorker(WorkerBase):
                 fix += ", or turning the megakernel off"
             if reserves.draft_step > 0:
                 fix += ", or lowering num_speculative_tokens or --max-num-seqs"
+            if reserves.draft_probs > 0:
+                fix += (
+                    ', or drafting greedily (draft_sample_method="greedy" in '
+                    "--speculative-config), or lowering --max-num-seqs"
+                )
+            if reserves.encoder_rows > 0:
+                fix += (
+                    ", or lowering --max-num-batched-tokens (the encoder "
+                    "cache size), or turning cudagraph_mm_encoder off"
+                )
+            if reserves.pcp_streaming > 0 and reserves.routed_experts == 0:
+                fix += ", or lowering --max-num-batched-tokens or --max-num-seqs"
             raise ValueError(
                 f"{total_hbm_used_gb=}GiB plus the HBM reserved after the "
                 f"memory profile ({kv_connector_hbm_reserve_gb=}GiB, "
@@ -853,7 +912,10 @@ class TPUWorker(WorkerBase):
                 f"{pp_handoff_hbm_reserve_gb=}GiB, "
                 f"{routed_experts_hbm_reserve_gb=}GiB, "
                 f"{megakernel_hbm_reserve_gb=}GiB, "
-                f"{draft_step_hbm_reserve_gb=}GiB) exceeds "
+                f"{draft_step_hbm_reserve_gb=}GiB, "
+                f"{draft_probs_hbm_reserve_gb=}GiB, "
+                f"{encoder_rows_hbm_reserve_gb=}GiB, "
+                f"{pcp_streaming_hbm_reserve_gb=}GiB) exceeds "
                 f"{total_hbm_limit_cap_gb=}GiB by "
                 f"{-total_hbm_avail_gb}GiB. Please consider {fix}."
             )
@@ -912,7 +974,22 @@ class TPUWorker(WorkerBase):
         return self.model_runner.sample_tokens(grammar_output)
 
     def profile_pipeline_chunks(self) -> dict:
-        return self.model_runner.profile_pipeline_chunks()
+        # The engine core profiles after warm-up; its forwards route random
+        # tokens, which the routing counts file leaves out, also those of a
+        # profile that raises part way.
+        try:
+            report = self.model_runner.profile_pipeline_chunks()
+        except BaseException:
+            try:
+                moe_routing_counts.leave_out_counted()
+            except Exception:
+                # The profile's error propagates, not this one.
+                logger.exception(
+                    "MoE routing counts not read after a failed pipeline chunk profile"
+                )
+            raise
+        moe_routing_counts.leave_out_counted()
+        return report
 
     def pipeline_chunk_limits(self) -> dict:
         return self.model_runner.pipeline_chunk_limits()
@@ -1139,6 +1216,8 @@ class TPUWorker(WorkerBase):
                 logger.info("CPU pin skipped: --numa-bind is set")
             else:
                 cpu_pinning.apply(self.rank, self.local_rank)
+        # After warm-up, whose routes the counts file leaves out.
+        moe_routing_counts.start_writing()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
@@ -1395,4 +1474,8 @@ class TPUWorker(WorkerBase):
                 if self.model_runner is not None:
                     self.model_runner.close_routed_experts()
             finally:
-                super().shutdown()
+                try:
+                    # The routing counts since their last rewrite.
+                    moe_routing_counts.write(final=True)
+                finally:
+                    super().shutdown()
