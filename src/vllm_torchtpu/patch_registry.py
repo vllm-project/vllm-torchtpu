@@ -196,6 +196,10 @@ PATCHES = (
     ),
     Patch("vllm_torchtpu.multimodal.mm_resize_patch:patch_mm_resize_strips", _ACTIVE),
     Patch("vllm_torchtpu.multimodal.mm_host_copy_patch:patch_mm_host_copies", _ENGINE),
+    Patch(
+        "vllm_torchtpu.multimodal.shm_arena_fence_patch:patch_shm_arena_tpu_fence",
+        _ACTIVE,
+    ),
     # Platform runtime configuration.
     Patch(
         "vllm_torchtpu.platforms.tpu_platform:_configure_torchtpu_eager_mode", _ACTIVE
