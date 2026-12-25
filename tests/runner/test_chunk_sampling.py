@@ -14,7 +14,7 @@
 """Tests for the per-chunk sampling helpers of ``TPUModelRunner``."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -22,7 +22,7 @@ import torch
 from vllm import SamplingParams
 
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
-from vllm_torchtpu.runner import min_tokens
+from vllm_torchtpu.runner import min_tokens, spec_verify_argmax
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 
@@ -36,15 +36,17 @@ def _eager_kernels():
         yield
 
 
-def _runner(*, all_greedy: bool = True, spec_k: int | None = None) -> SimpleNamespace:
-    """Sampling at temperature 0.7 with top-k 2; strict verify with ``spec_k``."""
+def _runner(
+    *, all_greedy: bool = True, spec_k: int | None = None, synthetic: bool = False
+) -> SimpleNamespace:
+    """Sampling at temp 0.7 with top-k 2; strict or synthetic verify."""
     spec_config = (
         None
         if spec_k is None
         else SimpleNamespace(
             num_speculative_tokens=spec_k,
-            rejection_sample_method="strict",
-            synthetic_acceptance_rates=None,
+            rejection_sample_method="synthetic" if synthetic else "strict",
+            synthetic_acceptance_rates=[0.5] * spec_k if synthetic else None,
         )
     )
     runner = SimpleNamespace(
@@ -79,7 +81,6 @@ def _runner(*, all_greedy: bool = True, spec_k: int | None = None) -> SimpleName
         TPUModelRunner._mask_min_tokens,
         TPUModelRunner._apply_temperature,
         TPUModelRunner._sampler_applies_topk_topp,
-        TPUModelRunner.spec_bonus_and_target_logits,
         TPUModelRunner.spec_bonus_and_target_tokens,
         TPUModelRunner.spec_gather_bonus_and_target_logits,
     ):
@@ -192,9 +193,7 @@ def _verify_md(drafts: list[int], pad_tokens: int = 4, pad_reqs: int = 4):
 @pytest.mark.parametrize("mode", ["greedy", "top_tokens", "random"])
 def test_spec_verify_chunk_accepts_drafts_and_samples_the_bonus(mode: str) -> None:
     runner = _runner(all_greedy=mode != "random", spec_k=2)
-    fused = MagicMock(side_effect=runner.spec_bonus_and_target_logits)
     gathered = MagicMock(side_effect=runner.spec_gather_bonus_and_target_logits)
-    runner.spec_bonus_and_target_logits = fused
     runner.spec_gather_bonus_and_target_logits = gathered
     # The target rows prefer the drafts 30 and 31 and the bonus row 32, far above
     # every other logit, so sampling at temperature 0.7 agrees with greedy.
@@ -203,18 +202,23 @@ def test_spec_verify_chunk_accepts_drafts_and_samples_the_bonus(mode: str) -> No
         logits[row, tok] = 6.0
     values = torch.argmax(logits, -1, keepdim=True) if mode == "top_tokens" else logits
 
-    out = runner._sample_spec_verify_chunk(
-        values,
-        _verify_md([30, 31]),
-        None,
-        SimpleNamespace(scheduled_spec_decode_tokens={}),
-        0,
-        1,
-        mode != "random",
-        torch.Generator().manual_seed(0),
-        mode == "top_tokens",
-        {},
-    )
+    with patch.object(
+        spec_verify_argmax,
+        "spec_bonus_and_target_argmax",
+        side_effect=spec_verify_argmax.spec_bonus_and_target_argmax,
+    ) as fused:
+        out = runner._sample_spec_verify_chunk(
+            values,
+            _verify_md([30, 31]),
+            None,
+            SimpleNamespace(scheduled_spec_decode_tokens={}),
+            0,
+            1,
+            mode != "random",
+            torch.Generator().manual_seed(0),
+            mode == "top_tokens",
+            {},
+        )
 
     assert out[0].tolist() == [30, 31, 32]
     # Only an all-greedy chunk on the full logits takes the fused verify prelude.
@@ -563,9 +567,7 @@ def test_spec_verify_chunk_uses_what_the_processors_return(
     mode: str, change: dict, expected: list[int]
 ) -> None:
     runner = _runner(all_greedy=mode != "random", spec_k=2)
-    fused = MagicMock(side_effect=runner.spec_bonus_and_target_logits)
     gathered = MagicMock(side_effect=runner.spec_gather_bonus_and_target_logits)
-    runner.spec_bonus_and_target_logits = fused
     runner.spec_gather_bonus_and_target_logits = gathered
     logits = torch.full((4, 128), -20.0)
     for row, tok in enumerate((30, 31, 32)):
@@ -573,19 +575,24 @@ def test_spec_verify_chunk_uses_what_the_processors_return(
     values = torch.argmax(logits, -1, keepdim=True) if mode == "top_tokens" else logits
     events: list[str] = []
 
-    out = runner._sample_spec_verify_chunk(
-        values,
-        _verify_md([30, 31]),
-        None,
-        SimpleNamespace(scheduled_spec_decode_tokens={}),
-        0,
-        1,
-        mode != "random",
-        torch.Generator().manual_seed(0),
-        mode == "top_tokens",
-        {},
-        [_SpecRecorder("p1", events), _SpecRecorder("p2", events, **change)],
-    )
+    with patch.object(
+        spec_verify_argmax,
+        "spec_bonus_and_target_argmax",
+        side_effect=spec_verify_argmax.spec_bonus_and_target_argmax,
+    ) as fused:
+        out = runner._sample_spec_verify_chunk(
+            values,
+            _verify_md([30, 31]),
+            None,
+            SimpleNamespace(scheduled_spec_decode_tokens={}),
+            0,
+            1,
+            mode != "random",
+            torch.Generator().manual_seed(0),
+            mode == "top_tokens",
+            {},
+            [_SpecRecorder("p1", events), _SpecRecorder("p2", events, **change)],
+        )
 
     assert out[0].tolist() == expected
     prepare = "prepare_tokens" if mode == "top_tokens" else "prepare_logits"
@@ -667,3 +674,134 @@ def test_padded_sampling_params_uploads_are_staged() -> None:
     assert temperatures == pytest.approx([0.7, 0.9, 1.0, 1.0])
     assert top_k == [0, 7, 0, 0]
     assert top_p == pytest.approx([0.9, 1.0, 1.0, 1.0])
+
+
+@pytest.mark.parametrize("synthetic", [False, True], ids=["strict", "synthetic"])
+@pytest.mark.parametrize("use_min_tokens", [False, True], ids=["plain", "min_tokens"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_greedy_verify_argmax_first_matches_dense_reference(
+    synthetic: bool,
+    use_min_tokens: bool,
+    dtype: torch.dtype,
+) -> None:
+    # r0 has 3 drafts (rows 0..2, bonus 3); r1 has 1 draft (row 4, bonus 5).
+    # Include exact ties so tie-breaking parity is verified alongside normal rows.
+    logits = torch.tensor(
+        [
+            [0.0, 4.0, 4.0, 1.0, 2.0, 0.0, 3.0, -1.0],  # tie at 1, 2
+            [1.0, 0.0, 5.0, 2.0, 0.0, 3.0, 1.0, 0.0],  # argmax 2
+            [0.0, 1.0, 0.0, 6.0, 6.0, 0.0, 2.0, 0.0],  # tie at 3, 4
+            [0.0, 0.0, 0.0, 7.0, 0.0, 5.0, 2.0, 0.0],  # bonus r0: argmax 3
+            [2.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],  # tie at 0, 1
+            [0.0, 3.0, 1.0, 0.0, 5.0, 0.0, 0.0, 5.0],  # bonus r1: tie at 4, 7
+        ],
+        dtype=dtype,
+    )
+    snapshot = logits.clone()
+    md = SimpleNamespace(
+        draft_token_ids=torch.tensor([1, 2, 0, 0], dtype=torch.int32),
+        draft_lengths=torch.tensor([3, 1], dtype=torch.int32),
+        draft_lengths_cpu=np.array([3, 1], dtype=np.int32),
+        target_logits_indices=torch.tensor([0, 1, 2, 4], dtype=torch.int32),
+        bonus_logits_indices=torch.tensor([3, 5], dtype=torch.int32),
+        segment_ids=torch.tensor([0, 0, 0, 1], dtype=torch.int64),
+        group_indices=torch.tensor([0, 1, 2, 0], dtype=torch.int32),
+    )
+    min_toks = _below_min_tokens(1) if use_min_tokens else None
+    runner = _runner(all_greedy=True, spec_k=3, synthetic=synthetic)
+
+    # Reference dense-prelude verify: mask min_tokens, gather target_logits, call
+    # RejectionSampler with target_logits instead of target_argmax.
+    ref_gen = torch.Generator(device="cpu").manual_seed(1234)
+    logits_ref = (
+        runner._mask_min_tokens(
+            logits,
+            min_tokens.verify_logits_rows(min_toks, 0, md.draft_lengths_cpu.tolist()),
+            min_toks,
+        )
+        if min_toks
+        else logits
+    )
+    ref_bonus = torch.argmax(
+        torch.index_select(logits_ref, 0, md.bonus_logits_indices), dim=-1
+    )
+    ref_target = torch.index_select(logits_ref, 0, md.target_logits_indices)
+    ref_u = (
+        torch.rand(
+            md.draft_token_ids.shape,
+            dtype=torch.float32,
+            device=logits.device,
+            generator=ref_gen,
+        )
+        if synthetic
+        else None
+    )
+    ref_out = runner.rejection_sampler(
+        draft_token_ids=md.draft_token_ids,
+        num_draft_tokens=md.draft_lengths,
+        target_logits=ref_target,
+        bonus_token_ids=ref_bonus,
+        segment_ids=md.segment_ids,
+        group_indices=md.group_indices,
+        max_draft_tokens=3,
+        accept_u=ref_u,
+    )
+
+    opt_gen = torch.Generator(device="cpu").manual_seed(1234)
+    with patch.object(
+        spec_verify_argmax,
+        "spec_bonus_and_target_argmax",
+        wraps=spec_verify_argmax.spec_bonus_and_target_argmax,
+    ) as argmax_spy:
+        opt_out = runner._sample_spec_verify_chunk(
+            logits,
+            md,
+            None,
+            SimpleNamespace(scheduled_spec_decode_tokens={}),
+            0,
+            2,
+            True,
+            opt_gen,
+            False,
+            min_toks,
+            (),
+        )
+
+    assert argmax_spy.call_count == 1
+    assert torch.equal(opt_out, ref_out)
+    assert torch.equal(logits, snapshot)
+
+
+def test_helper_fx_graph_gathers_only_1d_token_ids() -> None:
+    logits = torch.randn(4, 32, dtype=torch.float32)
+    bonus_idx = torch.tensor([3], dtype=torch.int32)
+    target_idx = torch.tensor([0, 1, 2], dtype=torch.int32)
+    captured: list[torch.fx.GraphModule] = []
+
+    def backend(gm: torch.fx.GraphModule, _inputs):
+        captured.append(gm)
+        return gm
+
+    orig = spec_verify_argmax.spec_bonus_and_target_argmax.__wrapped__
+    compiled = torch.compile(orig, backend=backend, fullgraph=True, dynamic=False)
+    torch._dynamo.reset()
+    try:
+        with torch.compiler.set_stance("default"):
+            bonus_out, target_out = compiled(logits, bonus_idx, target_idx)
+    finally:
+        torch._dynamo.reset()
+
+    assert len(captured) == 1
+    call_nodes = [
+        n for n in captured[0].graph.nodes if n.op in ("call_function", "call_method")
+    ]
+    argmax_nodes = [n for n in call_nodes if "argmax" in str(n.target)]
+    select_nodes = [n for n in call_nodes if "index_select" in str(n.target)]
+    assert len(argmax_nodes) == 1
+    assert len(select_nodes) == 2
+    assert all(n.args[0] is argmax_nodes[0] for n in select_nodes)
+    assert bonus_out.shape == (1,) and bonus_out.dtype == torch.int64
+    assert target_out.shape == (3,) and target_out.dtype == torch.int64
+    ref_bonus, ref_target = orig(logits, bonus_idx, target_idx)
+    assert torch.equal(bonus_out, ref_bonus)
+    assert torch.equal(target_out, ref_target)
