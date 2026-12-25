@@ -1884,3 +1884,94 @@ def test_prepare_routed_row_info_rejects_mismatched_length():
             skip_padded_tokens=True,
             row_info=jnp.zeros((8,), dtype=jnp.bool_),
         )
+
+
+@pytest.mark.parametrize(
+    "rhs_dtype,env_val,expected_quantize_lhs",
+    [
+        (jnp.float4_e2m1fn, None, False),
+        (jnp.float4_e2m1fn, "0", False),
+        (jnp.float4_e2m1fn, "1", True),
+        (jnp.float8_e4m3fn, None, True),
+        (jnp.float8_e4m3fn, "0", True),
+    ],
+)
+def test_gmm_fp4_maybe_quantize_lhs_env(
+    monkeypatch, rhs_dtype, env_val, expected_quantize_lhs
+):
+    """MOE_FP4_QUANTIZE_LHS=1 opts FP4 MoE weights into W4A8 LHS quantization."""
+    if env_val is None:
+        monkeypatch.delenv("MOE_FP4_QUANTIZE_LHS", raising=False)
+    else:
+        monkeypatch.setenv("MOE_FP4_QUANTIZE_LHS", env_val)
+
+    captured = {}
+
+    def fake_gmm_v2(**kwargs):
+        captured.update(kwargs)
+        return jnp.zeros((2, 4), dtype=jnp.bfloat16)
+
+    monkeypatch.setattr(fused_moe_gmm, "gmm_v2", fake_gmm_v2)
+
+    lhs = jnp.zeros((2, 256), dtype=jnp.bfloat16)
+    rhs = jnp.zeros((1, 256, 4), dtype=rhs_dtype)
+    group_sizes = jnp.array([2], dtype=jnp.int32)
+    group_offset = jnp.array([0], dtype=jnp.int32)
+
+    fused_moe_gmm.gmm_wrapper(
+        lhs=lhs,
+        rhs=rhs,
+        rhs_scale=None,
+        rhs_bias=None,
+        group_sizes=group_sizes,
+        group_offset=group_offset,
+    )
+    assert captured["maybe_quantize_lhs"] is expected_quantize_lhs
+
+
+@pytest.mark.parametrize(
+    "k_dim,num_blocks,expected_lhs_qbs",
+    [
+        (1024, 4, 256),  # block_size=256 < 512 -> clamped to 256
+        (1024, 2, 512),  # block_size=512 -> stays 512
+        (1024, 1, 512),  # block_size=1024 > 512 -> stays 512
+    ],
+)
+def test_make_gmm_configs_lhs_quant_block_size_clamped_to_rhs(
+    monkeypatch, k_dim, num_blocks, expected_lhs_qbs
+):
+    """LHS quantization block size does not exceed RHS scale block size (< 512)."""
+    from vllm_torchtpu.kernels.megablox.gmm_v2 import TileSizes, make_gmm_configs
+
+    fake_tpu_info = types.SimpleNamespace(
+        fp8_ops_per_second=1.0,
+        int8_ops_per_second=0.0,
+        mxu_column_size=256,
+        num_lanes=128,
+        get_sublane_tiling=lambda dtype: 16,
+    )
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: fake_tpu_info)
+
+    lhs = jnp.zeros((16, k_dim), dtype=jnp.bfloat16)
+    rhs = jnp.zeros((2, k_dim, 256), dtype=jnp.float4_e2m1fn)
+    rhs_scale = jnp.ones((2, num_blocks, 1, 256), dtype=jnp.float32)
+    group_sizes = jnp.array([8, 8], dtype=jnp.int32)
+    group_offset = jnp.array([0], dtype=jnp.int32)
+
+    cfgs = make_gmm_configs(
+        lhs=lhs,
+        rhs=rhs,
+        rhs_scale=rhs_scale,
+        rhs_bias=None,
+        group_sizes=group_sizes,
+        group_offset=group_offset,
+        tile_info=TileSizes(tile_m=16, tile_k=256, tile_n=256, bucket_base=16),
+        vmem_limit_bytes=16 * 1024 * 1024,
+        out_dtype=jnp.bfloat16,
+        acc_dtype=None,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+    )
+    assert cfgs.lhs_cfgs.quant_dtype == jnp.dtype(jnp.float8_e4m3fn)
+    assert cfgs.lhs_cfgs.quant_block_size == expected_lhs_qbs
+    assert cfgs.rhs_cfgs.quant_block_size == k_dim // num_blocks

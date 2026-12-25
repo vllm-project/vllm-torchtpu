@@ -1332,7 +1332,9 @@ def make_gmm_configs(
         # scale value. Since this operation is very memory intensive, we use a
         # block size that is small enough to minimize memory overhead but large
         # enough to minimize compute overhead of quantization.
-        quant_block_size=512,
+        quant_block_size=(
+            min(512, block_size) if (has_scale and block_size < 512) else 512
+        ),
         dtype=lhs.dtype,
     )
 
