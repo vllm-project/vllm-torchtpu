@@ -745,5 +745,21 @@ class DeepseekV4ForCausalLM(nn.Module, SupportsPP):
 
         return loaded_params
 
+    def process_weights_after_loading(
+        self, act_dtype: torch.dtype | None = None
+    ) -> None:
+        """Transpose compressor weights even when ``load_weights`` is skipped.
+
+        Under ``load_format="dummy"`` (e.g. RL rollouts receiving weights via
+        Raiden), vLLM skips ``load_weights()`` and only invokes
+        ``process_weights_after_loading()``. ``transpose_wkv_wgate()`` is
+        idempotent, so calling it here ensures ``_wkv_wgate_transposed`` is
+        always set before warmup without double-transposing normal loads.
+        """
+        del act_dtype
+        for module in self.modules():
+            if isinstance(module, VllmDeepseekCompressor):
+                module.transpose_wkv_wgate()
+
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()
