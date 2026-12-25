@@ -27,6 +27,9 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.kimi_k3.attention_residual import (
+    is_supported_by_attention_residual,
+)
 from vllm_torchtpu.layers.adapter.gated_mlp import GatedMLP
 from vllm_torchtpu.utils import fresh_buffer
 
@@ -123,7 +126,9 @@ class AttentionResidual(nn.Module):
     ) -> torch.Tensor:
         if block_residuals.shape[1] == 0:
             return prefix_sum
-        if self._prefill_op is not None and prefix_sum.shape[0] % 16 == 0:
+        if self._prefill_op is not None and is_supported_by_attention_residual(
+            prefix_sum.shape[0]
+        ):
             return self._prefill_op(prefix_sum, block_residuals, self.folded_weight)
         w = self.folded_weight
         if prefix_sum.shape[0] == 1:
