@@ -211,6 +211,9 @@ class AsyncPreResults:
     # it does not count proposals for the next step. Bootstrap/non-spec: 0 or
     # absent entry (None for an entirely non-spec result).
     num_draft_per_req: dict[int, int] | None = None
+    # The sampled tokens as one flat buffer of their own (PURE_TEMP sampler):
+    # the next step's input_ids when every row keeps its place.
+    next_input_ids: torch.Tensor | None = None
 
     def wait_for_copy(self) -> torch.Tensor | None:
         if self.copy_state is None:

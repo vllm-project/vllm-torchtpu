@@ -925,7 +925,7 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
         assert rows is None
         seen[Mode.PURE_TEMP] = (temps, (int(counter),))
         tokens = torch.full((hidden.shape[0], 1), 22, dtype=torch.int64)
-        return tokens, counter + 1
+        return tokens, counter + 1, tokens.reshape(-1).to(torch.int32)
 
     runner.sample_distributed_topk_topp = record(Mode.TOPK_TOPP, 11)
     runner.sample_distributed_pure_temp = record_pure_temp
@@ -969,7 +969,8 @@ def test_pure_temp_chunk_samples_its_rows_inside_the_sampler():
 
     def pure_temp(hidden, rows, temps, counter):
         calls.append((hidden.shape, rows, temps))
-        return torch.full((rows.shape[0], 1), 5, dtype=torch.int64), counter + 1
+        tokens = torch.full((rows.shape[0], 1), 5, dtype=torch.int64)
+        return tokens, counter + 1, tokens.reshape(-1).to(torch.int32)
 
     runner.sample_distributed_pure_temp = pure_temp
     hidden = torch.zeros((16, 8), dtype=torch.bfloat16)
@@ -985,6 +986,41 @@ def test_pure_temp_chunk_samples_its_rows_inside_the_sampler():
     assert int(runner._pure_temp_counter) == 4
     with pytest.raises(AssertionError):
         runner._sample_distributed(hidden, Mode.TOPK_TOPP, 0, 2, None, rows=rows)
+
+
+def _sampler_copy_runner(sampled_tokens: torch.Tensor):
+    ib, _ = _make_batch(
+        SamplingParams(temperature=0.7), SamplingParams(temperature=0.3)
+    )
+    ib.req_ids = ["r0", "r1", None]
+    runner = object.__new__(TPUModelRunner)
+    runner._distributed_sampling_owner = object()
+    runner.input_batch = ib
+    runner._pure_temp_temperatures = None
+    runner._pure_temp_counter = torch.tensor(3, dtype=torch.int32)
+
+    def pure_temp(hidden, rows, temps, counter):
+        return sampled_tokens, counter + 1, sampled_tokens.reshape(-1).to(torch.int32)
+
+    runner.sample_distributed_pure_temp = pure_temp
+    return runner
+
+
+def test_sampler_token_copy_follows_the_pure_temp_chunk_it_sampled():
+    tokens = torch.tensor([[7], [9], [0], [0]], dtype=torch.int64)
+    runner = _sampler_copy_runner(tokens)
+    hidden = torch.zeros((4, 8), dtype=torch.bfloat16)
+    out = runner._sample_distributed(hidden, Mode.PURE_TEMP, 0, 2, None)
+
+    copy = runner._sampler_token_copy(out, None)
+    assert copy is not None and copy.dtype == torch.int32
+    assert copy.tolist() == [7, 9, 0, 0]
+    # A parked draft source, or tokens the sampler did not return as they are
+    # (a concatenation of chunks, a MIXED selection), get no copy.
+    assert runner._sampler_token_copy(out, torch.zeros(4)) is None
+    assert runner._sampler_token_copy(torch.cat([out, out]), None) is None
+    runner._pure_temp_flat_tokens = None
+    assert runner._sampler_token_copy(out, None) is None
 
 
 def test_pure_temp_temperatures_upload_once_while_the_rows_repeat():
@@ -1269,7 +1305,8 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         seen_counters.append(c)
         pure_shapes.append((h.shape[0], None if rows is None else rows.shape[0]))
         n = h.shape[0] if rows is None else rows.shape[0]
-        return torch.zeros((n, 1), dtype=torch.int64), c + 1
+        tokens = torch.zeros((n, 1), dtype=torch.int64)
+        return tokens, c + 1, tokens.reshape(-1).to(torch.int32)
 
     @contextlib.contextmanager
     def _timed(_name: str):

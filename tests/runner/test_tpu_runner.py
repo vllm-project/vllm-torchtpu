@@ -4875,7 +4875,9 @@ def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monke
         selected = torch.tensor(
             [[101], [202], [0], [0], [0], [0], [0], [0]], dtype=torch.int64
         )
-        runner._pre_async_results = SimpleNamespace(next_tokens_tpu=selected)
+        runner._pre_async_results = SimpleNamespace(
+            next_tokens_tpu=selected, next_input_ids=None
+        )
         input_ids = torch.zeros(16, dtype=torch.int32)
         input_ids[0] = -1
         input_ids[5] = -1

@@ -458,6 +458,11 @@ def _spec_logprob_row_tokens(
     return out[:num_rows, None]
 
 
+def _is_identity(indices: np.ndarray, n: int) -> bool:
+    """Whether `indices` is 0, 1, ..., n - 1."""
+    return len(indices) == n and bool((indices == np.arange(n)).all())
+
+
 @helper_compile("substitute_placeholder_token")
 def _substitute_placeholder_token(
     input_ids: torch.Tensor,
@@ -819,6 +824,8 @@ class TPUModelRunner(GPUModelRunner):
     # see `prefetch_decode_uploads`.
     _decode_prefetch_plan: tuple[slice, int, int] | None = None
     _h2d_prefetch: dict[str, tuple[bytes, torch.Tensor]] | None = None
+    # (tokens, flat copy) from this step's PURE_TEMP sampler, if it ran.
+    _pure_temp_flat_tokens: tuple[torch.Tensor, torch.Tensor] | None = None
     # 1.0 on TP rank 0, else 0.0; set when TP > 1. Kept apart from the draft
     # pin's mask, whose dtype follows the draft tokens.
     _tp_rank0_confidence_mask: torch.Tensor | None = None
@@ -2988,26 +2995,30 @@ class TPUModelRunner(GPUModelRunner):
         ):
             return input_ids
 
-        if getattr(self, "_fast_token_substitution", False):
-            # Fast path 1: Direct device token slicing for 1:1 steady-state decode
-            # Bypasses the _substitute_placeholder_token kernel entirely when unpadded
-            n_subst = len(token_in_tpu_cur_input_indices)
-            if (
-                n_subst == len(input_ids)
-                and np.array_equal(
-                    token_in_tpu_cur_input_indices,
-                    np.arange(len(input_ids), dtype=np.int32),
-                )
-                and np.array_equal(
-                    token_in_tpu_pre_next_tokens_indices,
-                    np.arange(len(input_ids), dtype=np.int32),
-                )
-            ):
-                next_tpu = self._pre_async_results.next_tokens_tpu.flatten().to(
-                    input_ids.dtype
-                )
-                if len(next_tpu) >= len(input_ids):
-                    return next_tpu[: len(input_ids)]
+        # Every slot takes the token its row sampled in the previous step: the
+        # sampler's own copy of those tokens is input_ids, so the substitution
+        # program (one more launch on the device per step) is skipped.
+        rows_in_place = _is_identity(
+            token_in_tpu_cur_input_indices, len(input_ids)
+        ) and _is_identity(token_in_tpu_pre_next_tokens_indices, len(input_ids))
+        next_input_ids = self._pre_async_results.next_input_ids
+        if (
+            rows_in_place
+            and next_input_ids is not None
+            and next_input_ids.shape == input_ids.shape
+            and next_input_ids.dtype == input_ids.dtype
+        ):
+            return next_input_ids
+
+        # Fast path 1: Direct device token slicing for 1:1 steady-state decode
+        # Bypasses the _substitute_placeholder_token kernel entirely when unpadded.
+        # A step the sampler's copy above serves never gets here.
+        if rows_in_place and getattr(self, "_fast_token_substitution", False):
+            next_tpu = self._pre_async_results.next_tokens_tpu.flatten().to(
+                input_ids.dtype
+            )
+            if len(next_tpu) >= len(input_ids):
+                return next_tpu[: len(input_ids)]
 
         # Steady decode repeats the index arrays step after step: reuse their
         # last upload while they do. The entry keeps the padded host arrays
@@ -3057,6 +3068,22 @@ class TPUModelRunner(GPUModelRunner):
             pre_next_tokens_indices,
             self._pre_async_results.next_tokens_tpu,
         )
+
+    def _sampler_token_copy(
+        self,
+        next_tokens_tpu: torch.Tensor,
+        spec_num_rejected: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """The PURE_TEMP sampler's flat int32 copy of ``next_tokens_tpu``, when
+        that is the one chunk it sampled this step and no draft is parked."""
+        flat = self._pure_temp_flat_tokens
+        if (
+            flat is None
+            or flat[0] is not next_tokens_tpu
+            or spec_num_rejected is not None
+        ):
+            return None
+        return flat[1]
 
     def _unmap_disjoint_async_results(self) -> None:
         """Unmap the previous step's results when no request of this step
@@ -6197,6 +6224,7 @@ class TPUModelRunner(GPUModelRunner):
         state = self.execute_model_state
         scheduler_output = state.scheduler_output
         self.execute_model_state = None
+        self._pure_temp_flat_tokens = None
         rep_pen = self._repetition_penalty.begin_step(self.input_batch)
         min_toks = self._min_tokens_batch_state()
 
@@ -6740,6 +6768,9 @@ class TPUModelRunner(GPUModelRunner):
                 self._pre_async_results = AsyncPreResults(
                     req_ids=req_ids,
                     next_tokens_tpu=next_tokens_tpu,
+                    next_input_ids=self._sampler_token_copy(
+                        next_tokens_tpu, spec_num_rejected
+                    ),
                     request_seq_lens=request_seq_lens,
                     discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
                     req_id_to_index_copy=req_id_to_index_copy,
@@ -8106,7 +8137,7 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 synchronize_tensors(out_topk)
                 # Warmup leaves the served draw stream where it was.
-                out_pure, _ = self.sample_distributed_pure_temp(
+                out_pure, _, _ = self.sample_distributed_pure_temp(
                     dummy_hidden,
                     None,
                     dummy_temperatures,
@@ -8129,7 +8160,7 @@ class TPUModelRunner(GPUModelRunner):
                     device=self.device,
                 )
                 for num_reqs in self.num_reqs_paddings:
-                    out_pure, _ = self.sample_distributed_pure_temp(
+                    out_pure, _, _ = self.sample_distributed_pure_temp(
                         dummy_hidden,
                         torch.zeros(num_reqs, dtype=torch.int32, device=self.device),
                         torch.ones(
@@ -10784,11 +10815,13 @@ class TPUModelRunner(GPUModelRunner):
         rows: torch.Tensor | None,
         temperatures: torch.Tensor,
         counter: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Samples ``PURE_TEMP`` rows with uniforms drawn in-graph for ``counter``.
 
         ``rows`` selects the sampled rows of ``hidden_states`` (None: all).
-        Returns the token IDs and the counter of the next draw.
+        Returns the token IDs, the counter of the next draw, and the token IDs
+        as a flat int32 buffer: the next decode step's input_ids when its rows
+        keep their order (``_apply_async_token_substitution``).
         """
         if rows is not None:
             hidden_states = torch.index_select(hidden_states, 0, rows)
@@ -10805,7 +10838,10 @@ class TPUModelRunner(GPUModelRunner):
         tokens = distributed_sampling_ops.sample_pure_temp(
             self._distributed_sampling_owner, hidden_states, temperatures, u
         )
-        return tokens, counter + 1
+        # The tokens are int64 (`_select_column`), so the int32 cast is a buffer
+        # of its own, not a view: the next steady decode step takes it as its
+        # input_ids as is.
+        return tokens, counter + 1, tokens.reshape(-1).to(torch.int32)
 
     @tpu_compile
     def select_mixed_distributed_tokens(
@@ -10867,12 +10903,13 @@ class TPUModelRunner(GPUModelRunner):
         def _pure_temp(
             temperatures: torch.Tensor, row_ids: torch.Tensor | None
         ) -> torch.Tensor:
-            tokens, self._pure_temp_counter = self.sample_distributed_pure_temp(
+            tokens, self._pure_temp_counter, flat = self.sample_distributed_pure_temp(
                 sample_hidden_states,
                 row_ids,
                 temperatures,
                 self._pure_temp_rng_counter(),
             )
+            self._pure_temp_flat_tokens = (tokens, flat)
             return tokens
 
         if mode is modes.PURE_TEMP:
