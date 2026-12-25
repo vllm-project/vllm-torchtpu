@@ -23,13 +23,18 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
-from runner_output_test_utils import _host_copy_state
+from runner_output_test_utils import (
+    _host_copy_state,
+    _sample_tokens_runner,
+    run_sample_tokens,
+)
 from vllm import SamplingParams
 from vllm import logger as vllm_logger
 from vllm.lora.layers import LogitsProcessorWithLoRA
 from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.sampling_params import StructuredOutputsParams
+from vllm.v1.outputs import LogprobsTensors
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.adapter import dp_vocab_parallel
@@ -40,7 +45,12 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     MASKED_LOGIT_VALUE,
     apply_top_k_top_p,
 )
-from vllm_torchtpu.runner import distributed_sampling, tpu_runner, trace_replay
+from vllm_torchtpu.runner import (
+    distributed_sampling,
+    token_id_logprobs,
+    tpu_runner,
+    trace_replay,
+)
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
 from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
@@ -907,6 +917,10 @@ def test_step_eligible_and_chunk_routing():
     assert not distributed_sampling.step_eligible(
         *_make_batch(SamplingParams(temperature=1.0), max_num_logprobs=1)
     )
+    # logprobs=0 asks for the sampled token alone, which the shards report.
+    assert distributed_sampling.step_eligible(
+        *_make_batch(SamplingParams(temperature=1.0), max_num_logprobs=0)
+    )
     assert not distributed_sampling.step_eligible(
         *_make_batch(SamplingParams(temperature=1.0), logprob_token_ids={"r0": [1, 2]})
     )
@@ -1319,6 +1333,11 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
     select_grad_modes: list[bool] = []
     seen_u: list[tuple[Mode, torch.Tensor]] = []
     seen_temp_dtypes: list[torch.dtype] = []
+    logprob_calls: list[tuple[torch.dtype, tuple[int, ...]]] = []
+
+    def _rec_logprobs(h: torch.Tensor, tokens: torch.Tensor) -> LogprobsTensors:
+        logprob_calls.append((h.dtype, tuple(tokens.shape)))
+        return LogprobsTensors(tokens, torch.zeros(tokens.shape), tokens[:, 0])
 
     def _rec_select(h: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
         select_grad_modes.append(torch.is_grad_enabled())
@@ -1354,6 +1373,7 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         sample_distributed_cutoff_search=lambda _h, t, k, _p, u: _rec_sample(
             Mode.SEARCH_TOPP if k is None else Mode.SEARCH_TOPK_TOPP, t, u
         ),
+        gather_distributed_sampled_logprobs=_rec_logprobs,
     )
     TPUModelRunner._precompile_distributed_sampling(runner)
     assert select_grad_modes and not any(select_grad_modes)
@@ -1371,6 +1391,7 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         assert u.shape[1] == distributed_sampling_ops.rng_width(
             mode_val, tp_size, v_loc
         )
+    assert logprob_calls == [(torch.bfloat16, (4, 1)), (torch.bfloat16, (8, 1))]
 
 
 _DTYPES = pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -1684,6 +1705,10 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
             distributed_sampling_ops.sample_by_cutoff_search,
             (h, temps, top_k, top_p, u_temp),
         ),
+        (
+            distributed_sampling_ops.sampled_token_logprobs,
+            (h, torch.zeros((4, 1), dtype=torch.int64)),
+        ),
     ):
         codes: list[str] = []
         for r in range(tp_size):
@@ -1912,3 +1937,88 @@ def test_cutoff_search_and_payload_compiled_matches_cpu(monkeypatch, dtype, use_
     )
     assert torch.equal(tpu_keep.cpu(), cpu_keep)
     assert torch.equal(tpu_tok.cpu(), cpu_tok)
+
+
+@_DTYPES
+@pytest.mark.parametrize("tp_size", [2, 8])
+def test_sampled_token_logprobs_match_full_logits(monkeypatch, dtype, tp_size):
+    """Logprobs and ranks equal ``gather_logprobs`` on the gathered logits, for
+    tokens on every shard, the argmax, the least likely token and a tie."""
+    gen = torch.Generator().manual_seed(tp_size)
+    vocab, hidden, rows = 9205, 16, 64
+    weight = torch.randn(vocab, hidden, generator=gen).to(dtype)
+    weight[11] = weight[7000]
+    # Leaves vocab padding on the last shard(s); its weights give huge logits.
+    shards = _shards(weight, tp_size, min_shard_rows=1280)
+    owners = [
+        distributed_sampling.resolve_head_owner(
+            _Owner(shard, vocab, scale=0.8), dp_lockstep=False
+        )
+        for shard in shards
+    ]
+    hidden_states = torch.randn(rows, hidden, generator=gen).to(dtype)
+    full_logits = torch.cat(
+        [
+            distributed_sampling_ops._prepare_shard_logits(owner, hidden_states)[0]
+            for owner in owners
+        ],
+        dim=-1,
+    )
+    tokens = torch.randint(0, vocab, (rows, 1), generator=gen)
+    tokens[0] = full_logits[0].argmax()
+    tokens[1] = full_logits[1, :vocab].argmin()
+    tokens[2] = 11
+    tokens[3] = vocab - 1
+
+    outs = _run_across_ranks(
+        lambda rank: distributed_sampling_ops.sampled_token_logprobs(
+            owners[rank], hidden_states, tokens
+        ),
+        tp_size,
+        monkeypatch,
+    )
+
+    logprobs, ranks = outs[0]
+    for rank_logprobs, rank_ranks in outs:
+        assert torch.equal(rank_logprobs, logprobs)
+        assert torch.equal(rank_ranks, ranks)
+    expected = token_id_logprobs.gather_logprobs(full_logits, tokens)
+    assert logprobs.dtype == expected.logprobs.dtype
+    assert ranks.dtype == expected.selected_token_ranks.dtype
+    assert torch.equal(ranks, expected.selected_token_ranks)
+    assert ranks[0] == 1 and ranks[1] == vocab and ranks[2] >= 2
+    torch.testing.assert_close(logprobs, expected.logprobs, rtol=1e-5, atol=1e-5)
+
+
+def test_sample_tokens_reports_logprobs_of_distributed_chunks():
+    """A ``logprobs=0`` step gathers each distributed chunk's logprobs from its
+    hidden states. The runner stub has no ``gather_sampled_token_logprobs`` or
+    ``gather_logprobs``, so reading them off full logits would raise."""
+    hidden = [torch.full((2, 8), 1.0), torch.full((4, 8), 2.0)]
+    runner = _sample_tokens_runner(
+        hidden,
+        [2, 3],
+        _sample_distributed=lambda h, _mode, start, _end, _gen: (
+            torch.arange(start, start + h.shape[0]).unsqueeze(-1)
+        ),
+        gather_distributed_sampled_logprobs=lambda h, tokens: LogprobsTensors(
+            logprob_token_ids=tokens.to(torch.int32),
+            logprobs=-h[:, :1] - tokens,
+            selected_token_ranks=tokens[:, 0].to(torch.int32) + 1,
+        ),
+    )
+    runner.execute_model_state.distributed_sampling_modes = [
+        Mode.TOPK_TOPP,
+        Mode.SEARCH_TOPP,
+    ]
+    batch = runner.input_batch
+    batch.all_greedy = False
+    batch.max_num_logprobs = 0
+    batch.num_logprobs = dict.fromkeys(batch.req_ids, 0)
+
+    out = run_sample_tokens(runner)
+
+    assert out.sampled_token_ids == [[0], [1], [2], [3], [4]]
+    assert out.logprobs.logprob_token_ids.tolist() == [[0], [1], [2], [3], [4]]
+    assert out.logprobs.logprobs.tolist() == [[-1.0], [-2.0], [-4.0], [-5.0], [-6.0]]
+    assert out.logprobs.sampled_token_ranks.tolist() == [1, 2, 3, 4, 5]

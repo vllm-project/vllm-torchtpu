@@ -441,11 +441,46 @@ def test_sample_tokens_two_chunks_spec_verify_and_plain_with_distinct_lengths():
     )
 
 
+def test_step_without_top_logprobs_gathers_the_sampled_token_alone():
+    """A step whose requests ask for `logprobs=0` skips the top-k graph, and the
+    sampled token's logprob and rank equal the top-k graph's."""
+    logits = torch.randn(4, 64, generator=torch.Generator().manual_seed(0))
+    tokens = torch.tensor([[3], [10], [63], [0]])
+    top_k = token_id_logprobs.gather_logprobs(
+        logits, tokens, max_logprobs=5, include_topk=True
+    )
+    calls: list[str] = []
+    runner = SimpleNamespace(
+        input_batch=SimpleNamespace(max_num_logprobs=0),
+        gather_logprobs=lambda *_args: calls.append("top_k") or top_k,
+    )
+    sampled_alone = TPUModelRunner.gather_sampled_token_logprobs.__wrapped__.__get__(
+        runner
+    )
+    runner.gather_sampled_token_logprobs = lambda *args: (
+        calls.append("sampled") or sampled_alone(*args)
+    )
+    step = dict(cur_start_idx=0, num_reqs=4, plan=token_id_logprobs.StepPlan())
+
+    alone = token_id_logprobs.gather_chunk_logprobs(runner, logits, tokens, **step)
+    runner.input_batch.max_num_logprobs = 5
+    assert (
+        token_id_logprobs.gather_chunk_logprobs(runner, logits, tokens, **step) is top_k
+    )
+
+    assert calls == ["sampled", "top_k"]
+    assert alone.logprobs.shape == alone.logprob_token_ids.shape == (4, 1)
+    assert torch.equal(alone.logprob_token_ids, top_k.logprob_token_ids[:, :1])
+    assert torch.equal(alone.logprobs, top_k.logprobs[:, :1])
+    assert torch.equal(alone.selected_token_ranks, top_k.selected_token_ranks)
+
+
 @pytest.mark.parametrize("max_lp", [20, 0, -1])
 def test_precompile_sweeps_warm_all_token_id_logprobs_buckets(monkeypatch, max_lp):
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
     monkeypatch.delenv("TPU_PARALLEL_PRECOMPILE", raising=False)
 
+    seen_sampled_alone: list[int] = []
     seen_for_ids: list[tuple[int, tuple[int, ...], tuple[int, ...]]] = []
     seen_with_ids: list[
         tuple[int, tuple[int, ...], tuple[int, ...], tuple[int, ...]]
@@ -465,6 +500,10 @@ def test_precompile_sweeps_warm_all_token_id_logprobs_buckets(monkeypatch, max_l
             (_args[-1].shape[0], 1), dtype=torch.int64
         ),
         gather_logprobs=lambda logits, _toks: SimpleNamespace(logprobs=logits),
+        gather_sampled_token_logprobs=lambda logits, _toks: (
+            seen_sampled_alone.append(logits.shape[0])
+            or SimpleNamespace(logprobs=logits)
+        ),
         gather_logprobs_for_token_ids=lambda logits, _toks, ids, mask: (
             seen_for_ids.append((logits.shape[0], tuple(ids.shape), tuple(mask.shape)))
             or SimpleNamespace(logprobs=logits)
@@ -490,9 +529,11 @@ def test_precompile_sweeps_warm_all_token_id_logprobs_buckets(monkeypatch, max_l
         if max_lp > 0
         else []
     )
+    assert seen_sampled_alone == [8, 16]
     assert seen_for_ids == expected_plain_for
     assert seen_with_ids == expected_plain_with
 
+    seen_sampled_alone.clear()
     seen_for_ids.clear()
     seen_with_ids.clear()
     TPUModelRunner._precompile_spec_logprobs(runner)
@@ -510,6 +551,7 @@ def test_precompile_sweeps_warm_all_token_id_logprobs_buckets(monkeypatch, max_l
         if max_lp > 0
         else []
     )
+    assert seen_sampled_alone == [16, 32, 64]
     assert seen_for_ids == expected_spec_for
     assert seen_with_ids == expected_spec_with
 

@@ -283,10 +283,13 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     head the kept set can differ from full-logits sampling, which scales and
     normalizes in `bfloat16`.
 
-Steps with logprobs, structured outputs, `min_tokens`, `repetition_penalty`, or
-`thinking_token_budget` fall back to full logits. Ineligible model/parallelism
-configs (`TP == 1`, speculative decoding, LoRA LM heads,
-`TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, an LM head vocabulary
+Non-greedy steps that request `logprobs=0` (the sampled token's logprob and
+rank) stay on this path: each rank reduces its shard to the token's logit, a
+`logsumexp`, and a rank count. All-greedy steps with `logprobs=0`, and steps
+with `logprobs > 0`, `logprob_token_ids`, structured outputs, `min_tokens`,
+`repetition_penalty`, or `thinking_token_budget`, fall back to full logits.
+Ineligible model/parallelism configs (`TP == 1`, speculative decoding, LoRA LM
+heads, `TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, an LM head vocabulary
 other than the logits', or custom `compute_logits`) log one warning at load and
 fall back to full logits.
 

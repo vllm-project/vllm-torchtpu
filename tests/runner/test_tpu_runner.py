@@ -4926,13 +4926,17 @@ def test_sample_tokens_deferred_logprobs_match_the_blocking_copy(
         runner.sample_from_logits_func = (
             TPUModelRunner.sample_from_logits.__wrapped__.__get__(runner)
         )
-        gather_logprobs = TPUModelRunner.gather_logprobs.__wrapped__.__get__(runner)
 
-        def recording_gather_logprobs(*args, **kwargs):
-            gathered.append(gather_logprobs(*args, **kwargs))
-            return gathered[-1]
+        def recording(gather):
+            def record(*args, **kwargs):
+                gathered.append(gather(*args, **kwargs))
+                return gathered[-1]
 
-        runner.gather_logprobs = recording_gather_logprobs
+            return record
+
+        for name in ("gather_logprobs", "gather_sampled_token_logprobs"):
+            gather = getattr(TPUModelRunner, name).__wrapped__.__get__(runner)
+            setattr(runner, name, recording(gather))
         return TPUModelRunner.sample_tokens(runner, None)
 
     deferred = run(async_scheduling)

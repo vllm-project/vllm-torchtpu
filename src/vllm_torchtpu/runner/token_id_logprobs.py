@@ -225,14 +225,19 @@ def gather_chunk_logprobs(
     row_starts: np.ndarray | None = None,
     row_counts: np.ndarray | None = None,
 ) -> LogprobsTensors:
-    """Dispatch a chunk's logprobs to the top-k, token-id, or mixed graph.
+    """Dispatch a chunk's logprobs to the sampled-token, top-k, token-id, or
+    mixed graph.
 
-    Chooses `runner.gather_logprobs` (width `1 + max_logprobs`) when `plan.width == 0`,
+    With `plan.width == 0`, chooses `runner.gather_sampled_token_logprobs`
+    (width 1) when no request of the step asks for top logprobs, else
+    `runner.gather_logprobs` (width `1 + max_logprobs`). Otherwise chooses
     `runner.gather_logprobs_for_token_ids` (width `1 + plan.width`, no top-k)
     when `not plan.include_topk`, and `runner.gather_logprobs_with_token_ids`
     (width `1 + plan.width`) for mixed batches.
     """
     if plan.width == 0:
+        if runner.input_batch.max_num_logprobs == 0:
+            return runner.gather_sampled_token_logprobs(logits, sampled_tokens)
         return runner.gather_logprobs(logits, sampled_tokens)
     chunk_req_ids = runner.input_batch.req_ids[cur_start_idx : cur_start_idx + num_reqs]
     target_ids_tpu, valid_mask_tpu, use_custom_tpu = stage_chunk_inputs(

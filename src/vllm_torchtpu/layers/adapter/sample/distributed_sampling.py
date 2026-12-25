@@ -33,7 +33,9 @@ TP:
   ``top_k > MAX_DISTRIBUTED_TOPK``, or mixed modes): cutoff search + ``PURE_TEMP``.
 
 All modes carry each rank's greedy ``(max, global id)`` pair for greedy rows;
-``greedy_tokens`` exchanges that pair alone.
+``greedy_tokens`` exchanges that pair alone. ``sampled_token_logprobs`` reports
+the sampled tokens' log-probabilities and ranks from the same shards, for steps
+that request ``logprobs=0``.
 """
 
 from __future__ import annotations
@@ -422,3 +424,43 @@ def sample_by_cutoff_search(
     payload, u_cross = _shard_sample_payload(masked, vocab_start, tp_size, u)
     gathered = _all_gather_per_shard(payload, tp_size)
     return _pick_shard_winner(gathered, u_cross, greedy, temperatures)
+
+
+def sampled_token_logprobs(
+    owner: torch.nn.Module, hidden_states: torch.Tensor, tokens: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Log-probabilities and ranks of ``tokens`` under ``softmax(logits)``.
+
+    Each rank reduces its own shard to a few values per row, so only
+    ``[B, 2]`` and ``[B]`` tensors cross TP.
+
+    Args:
+      owner: Module holding the sharded ``lm_head`` and its ``logits_processor``.
+      hidden_states: ``[B, hidden_size]`` hidden states the tokens were sampled
+        from.
+      tokens: ``[B, 1]`` global ids of the sampled tokens.
+
+    Returns:
+      ``[B, 1]`` float32 log-probabilities and ``[B]`` int32 ranks, where a
+      rank counts the logits at or above the token's.
+    """
+    logits, vocab_start, _, tp_size = _prepare_shard_logits(owner, hidden_states)
+    logits = logits.to(torch.float32)
+    token_ids = (
+        torch.arange(logits.shape[-1], dtype=torch.int32, device=logits.device)
+        + vocab_start
+    )
+    is_token = token_ids.unsqueeze(0) == tokens.to(torch.int32)
+    # Zero on every shard but the one that holds the token.
+    zero = torch.zeros((), dtype=logits.dtype, device=logits.device)
+    token_logit = torch.where(is_token, logits, zero).sum(dim=-1, keepdim=True)
+    shard_lse = torch.logsumexp(logits, dim=-1, keepdim=True)
+    gathered = _all_gather_per_shard(
+        torch.cat([token_logit, shard_lse], dim=-1), tp_size
+    )
+    token_logit = gathered[:, :, 0].sum(dim=-1, keepdim=True)
+    logprobs = token_logit - torch.logsumexp(gathered[:, :, 1], dim=-1, keepdim=True)
+    # float32 counts are exact below 2**24 tokens.
+    shard_rank = (logits >= token_logit).sum(dim=-1, dtype=torch.float32)
+    ranks = tensor_model_parallel_all_reduce(shard_rank).to(torch.int32)
+    return logprobs, ranks
