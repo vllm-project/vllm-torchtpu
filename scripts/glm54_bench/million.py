@@ -69,25 +69,33 @@ def prompts(tokenizer: "Tokenizer | None") -> tuple[list[int], list[int]]:
     return cold, hot
 
 
-def run(mode: str, model: Path, output: Path, port: int) -> None:
+def run(
+    mode: str, model: Path, output: Path, port: int, output_len: int | None = None
+) -> None:
     if output.exists():
         raise FileExistsError(f"Choose a fresh output path: {output}")
+    if output_len is None:
+        output_len = 1 if mode == "prefill" and model == Path("synthetic") else 32
+    if not 1 <= output_len <= 32:
+        raise ValueError("--output-len must be between 1 and 32")
     tokenizer = None
     if model != Path("synthetic"):
         from tokenizers import Tokenizer
 
         tokenizer = Tokenizer.from_file(str(model / "tokenizer.json"))
     cold, hot = prompts(tokenizer)
+    decoder = tokenizer if output_len >= len(_KEY) else None
     salt = uuid.uuid4().hex
     results = dict(
         mode=mode,
         shared_tokens=_SHARED,
-        retrieval=tokenizer is not None,
+        output_len=output_len,
+        retrieval=decoder is not None,
         marker_position=_POSITION if tokenizer else None,
         complete=False,
         checks={},
     )
-    requests = [("cold", cold, salt, 32), ("extend", hot, salt, 32)]
+    requests = [("cold", cold, salt, output_len), ("extend", hot, salt, output_len)]
     if mode == "decode":
         requests.append(("decode", cold[:1_047_552], uuid.uuid4().hex, 1024))
     for name, prompt, key, length in requests:
@@ -122,8 +130,8 @@ def run(mode: str, model: Path, output: Path, port: int) -> None:
             and all(type(t) is int and t >= 0 for t in tokens)
         )
         hit = None
-        if tokenizer is not None and name != "decode":
-            text = tokenizer.decode(tokens)
+        if decoder is not None and name != "decode":
+            text = decoder.decode(tokens)
             hit = bool(re.search(rf"\b{_KEY}\b", text))
         results["checks"][name] = dict(
             usage=usage,
@@ -150,5 +158,11 @@ if __name__ == "__main__":
     parser.add_argument("model", type=Path, help="Tokenizer directory or synthetic")
     parser.add_argument("output", type=Path)
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument(
+        "--output-len",
+        type=int,
+        help="Cold and extend outputs (1-32). Values below 8 skip retrieval. "
+        "Defaults to 1 for synthetic prefill and 32 otherwise.",
+    )
     args = parser.parse_args()
-    run(args.mode, args.model, args.output, args.port)
+    run(args.mode, args.model, args.output, args.port, args.output_len)

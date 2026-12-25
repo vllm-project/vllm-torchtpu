@@ -64,6 +64,10 @@ all hosts if needed and repeat the capacity check. Leave block counts on auto.
   rows per engine. Check the sampled scheduler log and per-engine counters
   for occupancy, draft acceptance, preemption and actual output. Non-dummy
   multihost runs automatically pass `--safetensors-load-strategy=prefetch`.
+  Multihost decode defaults to `TPU_PRECOMPILE_BIGGEST_FIRST=1` and
+  `TPU_PRECOMPILE_PEER_WAIT_S=3300`. With parallel precompile and peer
+  replay enabled, this starts the largest bucket first and gives peers
+  time to reuse it. Set either variable before launch to override it.
   Optional decode flags verified with MTP5 are `TPU_DP_VOCAB_PARALLEL=1`,
   `TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY=1`, `TPU_GREEDY_TOP_TOKENS=1`, and
   `VLLM_TPU_FUSED_DRAFT_LOOP=1` (all default off).
@@ -147,8 +151,9 @@ python bench.py "$MODE" "$DATA" "$RESULT_DIR/replay.json" --phase replay
 ```
 
 - Benchmark uses three trials per case. Both C16 and C32 default to 1
-  generated token (matching disaggregated P/D prefill nodes; pass
-  `--output-len` to override). Their rates count 12,288 new prompt tokens per
+  generated token to avoid mixing decode steps into prefill. This also
+  applies to profile, replay and `smoke.py --long-context prefill`. Use
+  `--output-len` to override. Rates count 12,288 new prompt tokens per
   request over client wall time, divided by eight chips. C128 generates 1,024
   tokens per request and verifies 88,064 cached tokens. All requests check
   usage and returned IDs. The JSON medians are client rates. Replay uses one
@@ -167,7 +172,12 @@ python bench.py "$MODE" "$DATA" "$RESULT_DIR/replay.json" --phase replay
   contain 1,048,544 tokens including a retrieval code at offset 786,432.
   They diverge after 1,036,288 shared tokens. MTP lookahead may invalidate
   the last 2,048-token page on decode. Check the actual hit in the result.
-  Decode also tests 1,047,552 input plus 1,024 generated tokens.
+  Cold and extend default to 32 output tokens for retrieval. Synthetic
+  prefill defaults to one. Use `--output-len 1` for a capacity and cache
+  check with no extra decode steps. Values from 1 through 7 skip the
+  eight-digit retrieval check. The maximum is 32 to fit the context limit.
+  Decode also tests 1,047,552 input plus 1,024 generated tokens regardless
+  of this option.
   For a dummy smoke test only, replace the dataset and tokenizer arguments
   with `synthetic`. This skips semantic retrieval.
 
@@ -210,14 +220,17 @@ Multi-host measurements with an FP8 78-layer GLM-5.4 checkpoint on TPU v7x
 `torch-tpu==0.2.0`, `TPU_DP_VOCAB_PARALLEL=1`,
 `TPU_DP_VOCAB_PARALLEL_LM_HEAD_ONLY=1`, `TPU_GREEDY_TOP_TOKENS=1`,
 `VLLM_TPU_FUSED_DRAFT_LOOP=1`) provide a unit and sanity check. These are
-single-run baselines without an all-optimizations-off E2E A/B; they do not
-define pass/fail thresholds.
+historical measurements without an all-optimizations-off comparison.
+Prefill reports three-trial medians with **16 output tokens**. Rerun with
+the current one-token default for isolated prefill. Decode reports one
+trial with scheduler logs on local tmpfs. A replay reached 272.05 emitted
+tok/s/chip, with matching output hashes for 113 of 128 requests.
 
-| Case | Topology | Metric (3-trial median) | Observed | Notes |
+| Case | Topology | Metric | Observed | Notes |
 | --- | --- | --- | ---: | --- |
 | Prefill C16 | 8 chips, PP4×DP4 | New prompt tok/s/chip (client wall) | 1,789.90 | TTFT p50 7.905 s; 1M cold+extend retrieval pass; replay +0.22%; PP2 local period ~230 ms |
 | Prefill C32 | 8 chips, PP4×DP4 | New prompt tok/s/chip (client wall) | 1,936.64 | TTFT p50 13.739 s; replay +0.15%; PP0–3 drained HBM 85.29 / 61.34 / 61.12 / 84.35 GiB |
-| Decode 90K C128 | 16 chips, TP2/DCP2×DP16 EP32 MTP5 | Steady emitted / fixed 3.3 / client (tok/s/chip) | 62.55 / 45.38 / 37.41 | 70.98% est. draft acceptance (4.549 tok/verify); 0 preemptions; device period ~134.8 ms; 79.17 GiB/rank drained HBM |
+| Decode 90K C128 | 16 chips, TP2/DCP2×DP16 EP32 MTP5 | Steady emitted / fixed 3.3 / client (tok/s/chip) | 272.30 / 195.98 / 126.01 | 134.71 ms steady step, 71.7% estimated draft acceptance (4.585 tok/verify), zero preemptions |
 
 Known follow-up bottlenecks observed in these captures:
 
@@ -311,7 +324,7 @@ give each probe a fresh result path.
 ### Folded prefill
 
 Use a runtime with stage-local meshes. Check the planned transfers offline,
-then verify the runtime and start a single-host, synchronous PP4 server.
+then verify the runtime and start a four-chip PP4 server on one host.
 
 ```bash
 python scripts/glm54_bench/folded.py --model /tmp/glm-loop
@@ -325,9 +338,10 @@ Stages own 4/2/4/2 physical layers and 4/4/8/2 execution slots. The path
 retains both index tables until the return visit. Each stage processes
 one chunk at a time. The two DP columns can have different active requests.
 The launcher disables peer replay and dynamic chunk selection for PP4.
-By default sends are synchronous. Add `--pp-handoff-depth 2` to **serve.py**
-to enable 2-microbatch ping-pong interleaving across stages 1 and 2 while
-overlapping stage sends and receives. Middle stages snapshot and restore
+For four-chip PP4, `serve.py` defaults to `--pp-handoff-depth 2`, matching
+multihost prefill. This interleaves two microbatches across stages 1 and 2
+and overlaps stage sends and receives. Pass `--pp-handoff-depth 1` for
+synchronous sends. Middle stages snapshot and restore
 Cycle-0 Top-K tables and gate state across interleaved visits so both DP
 columns advance in EP lockstep while keeping at most seven posted ICI receives
 per stage.
