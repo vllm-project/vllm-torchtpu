@@ -581,6 +581,17 @@ def expert_ffn_int8(
     return acc2, None
 
 
+def _signal_all(sem, ep):
+    """Signal ``sem`` on every shard, this one included."""
+    for i in range(ep):
+        pl.semaphore_signal(
+            sem,
+            inc=1,
+            device_id=(jnp.int32(i),),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+
 def _all_pairs_barrier(ep):
     """Barrier over every shard: transport peers are not only neighbours.
 
@@ -590,24 +601,12 @@ def _all_pairs_barrier(ep):
     first-phase wait of call N.
     """
     barrier_sem = pltpu.get_barrier_semaphore()
-    for i in range(ep):
-        pl.semaphore_signal(
-            barrier_sem,
-            inc=1,
-            device_id=(jnp.int32(i),),
-            device_id_type=pl.DeviceIdType.MESH,
-        )
+    _signal_all(barrier_sem, ep)
     pl.semaphore_wait(barrier_sem, ep)
 
     @functools.partial(pl.run_scoped, second=pltpu.SemaphoreType.REGULAR)
     def _(second):
-        for i in range(ep):
-            pl.semaphore_signal(
-                second,
-                inc=1,
-                device_id=(jnp.int32(i),),
-                device_id_type=pl.DeviceIdType.MESH,
-            )
+        _signal_all(second, ep)
         pl.semaphore_wait(second, ep)
 
 
@@ -1122,6 +1121,7 @@ def _build_fused_ep_moe_kernel(
             n_absorb = absorb_n_sm[0]
             # The list entry the next tile's run starts at.
             cursor_sm[0] = jnp.int32(0)
+        entry_sem = next(it)  # the entry barrier's second phase
 
         me = rank_sm[0, 0]
 
@@ -1206,7 +1206,22 @@ def _build_fused_ep_moe_kernel(
                     weight_starts(visit_sm[0], 0)
 
         prologue()
-        _all_pairs_barrier(ep)
+        # The entry barrier (`_all_pairs_barrier`'s two phases) is spread out
+        # rather than waited here: it only has to hold this shard's first
+        # write until every peer has entered the call, and nothing is written
+        # before the first tile's compute ends. Phase one is signalled now and
+        # waited once the first tile is primed (`entry_phase_two`), phase two
+        # waited after the first tile's compute (`entry_done`): each a round
+        # trip after its signal, under work that was serial behind them.
+        barrier_sem = pltpu.get_barrier_semaphore()
+        _signal_all(barrier_sem, ep)
+
+        def entry_phase_two():
+            pl.semaphore_wait(barrier_sem, ep)
+            _signal_all(entry_sem, ep)
+
+        def entry_done():
+            pl.semaphore_wait(entry_sem, ep)
 
         def _start_next_gate_up(visit_i, slot, last_tile):
             """`(n_start, n_end) -> ()`: start the NEXT expert's gate/up
@@ -2220,6 +2235,12 @@ def _build_fused_ep_moe_kernel(
                         def _(rung=rung):
                             compute_tile(rung)
 
+                # Every write -- commit, ship or push -- follows the call's
+                # first compute: that is where the entry barrier closes.
+                @pl.when(tile_count == 0)
+                def _():
+                    entry_done()
+
                 if push_from_vmem:
                     rows_out, subs_out = ship_tile(
                         parity, t, tile_block_base, live_blocks
@@ -2315,16 +2336,18 @@ def _build_fused_ep_moe_kernel(
             for p in range(host.OUT_PARITIES):
                 wait_shipped(p, carried[1 + p], carried[3 + p])
 
+        @pl.when(n_visit > 0)
+        def _():
+            prime_expert(visit_sm[0], jnp.int32(0), jnp.int32(0))
+
+        # The pre-sum list is first read on the second visit: it queues
+        # behind the first tile's index window rather than ahead of it.
         if presum_rows:
 
             @pl.when(n_absorb > 0)
             def _():
                 for copy in absorb_list_copies():
                     copy.start()
-
-        @pl.when(n_visit > 0)
-        def _():
-            prime_expert(visit_sm[0], jnp.int32(0), jnp.int32(0))
 
         # A one-group first visit has no boundary to issue the second visit's
         # window at (`tile_body`): the slot its second group would have used
@@ -2339,6 +2362,8 @@ def _build_fused_ep_moe_kernel(
             )
             def _():
                 issue_gather_window(expert_base_sm[visit_sm[1]], jnp.int32(1))
+
+        entry_phase_two()
 
         def push_rows(e, lo, hi=None):
             """Push the rows of expert e's remote runs that fall in its slab
@@ -2427,6 +2452,10 @@ def _build_fused_ep_moe_kernel(
 
         carry0 = tuple(jnp.int32(0) for _ in range(6 if push_from_vmem else 4))
         carry_end = lax.fori_loop(0, n_visit, visit_step, carry0)
+
+        @pl.when(n_visit == 0)
+        def _():
+            entry_done()
 
         def drain_transport():
             """Consume the pushes and the commits the per-tile waits left."""
@@ -2541,6 +2570,7 @@ def _build_fused_ep_moe_kernel(
             if presum_rows
             else []
         )
+        + [pltpu.SemaphoreType.REGULAR]  # entry_sem
     )
     # The staging buffer and the two weight slabs are always operands; the
     # activation row scale, the two weight scale tables and the two bias
