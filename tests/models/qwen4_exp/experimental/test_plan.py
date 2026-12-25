@@ -122,9 +122,8 @@ def test_override_is_scoped(monkeypatch, unbound):
     with plan.override(VLLM_TPU_QSA_MAIN_KV_DCP=2):
         assert plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") == 2
     assert plan.value("VLLM_TPU_QSA_MAIN_KV_DCP") == 0
-    with pytest.raises(KeyError):
-        with plan.override(NO_SUCH_FEATURE=1):
-            pass
+    with pytest.raises(KeyError), plan.override(NO_SUCH_FEATURE=1):
+        pass
 
 
 def test_ple_cpu_offload_follows_the_engram_config(monkeypatch, unbound):
@@ -135,6 +134,20 @@ def test_ple_cpu_offload_follows_the_engram_config(monkeypatch, unbound):
     cfg.additional_config["qwen4_exp"] = {"engram_config": {"cpu_offload": True}}
     plan.bind(cfg)
     assert plan.value("PLE_CPU_OFFLOAD") is True
+
+
+def test_mtp_shared_selection_override_disables_shared_selection_and_main_kv_only(
+    monkeypatch, unbound
+):
+    monkeypatch.setattr(plan, "configure_kernels", lambda **kw: None)
+    cfg = _config("agentx-c32")
+    plan.bind(cfg)
+    assert plan.value("VLLM_TPU_QSA_DRAFT_SHARED_SELECTION") is True
+    assert plan.value("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY") is True
+    cfg.additional_config["qwen4_exp"] = {"mtp_shared_selection": False}
+    plan.bind(cfg)
+    assert plan.value("VLLM_TPU_QSA_DRAFT_SHARED_SELECTION") is False
+    assert plan.value("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY") is False
 
 
 def test_compile_key_tells_profiles_apart(monkeypatch, unbound):

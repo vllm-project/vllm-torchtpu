@@ -42,11 +42,21 @@ _PLAN_FIELDS = frozenset({"profile"})
 
 def config_overrides(vllm_config: Any) -> dict[str, Any]:
     """Plan features the served config sets through ``--additional-config``:
-    ``qwen4_exp.engram_config.cpu_offload`` -> PLE_CPU_OFFLOAD (default off)."""
+    ``qwen4_exp.engram_config.cpu_offload`` -> PLE_CPU_OFFLOAD (default off);
+    ``qwen4_exp.mtp_shared_selection: false`` -> disables
+    VLLM_TPU_QSA_DRAFT_SHARED_SELECTION and VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY."""
     additional = vllm_config.additional_config
     qwen = additional.get("qwen4_exp", {}) if isinstance(additional, dict) else {}
     engram = qwen.get("engram_config", {}) if isinstance(qwen, dict) else {}
-    return {"PLE_CPU_OFFLOAD": bool(engram.get("cpu_offload", False))}
+    out: dict[str, Any] = {"PLE_CPU_OFFLOAD": bool(engram.get("cpu_offload", False))}
+    if (
+        isinstance(qwen, dict)
+        and "mtp_shared_selection" in qwen
+        and not qwen["mtp_shared_selection"]
+    ):
+        out["VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"] = False
+        out["VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"] = False
+    return out
 
 
 _UNBOUND_FEATURES: dict[str, Any] = {**DEFAULTS, "PLE_CPU_OFFLOAD": False}
