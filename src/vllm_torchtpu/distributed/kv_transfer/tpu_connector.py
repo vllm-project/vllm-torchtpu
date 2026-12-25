@@ -1,20 +1,23 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
-TPUConnector: KV-cache connector for P/D disaggregated serving on TPU.
+TPURaidenConnector: KV-cache connector for P/D disaggregated serving on TPU.
 
-Ported from vllm_torchtpu/distributed/tpu_connector.py in the tpu-inference
-(JAX) project, with the JAX transfer-server data plane replaced by a ZMQ-based
-pull-on-demand transport that moves torch tensors over the TPU host network.
-
-The default generic shm-staged ZMQ machinery lives in
-``vllm_torchtpu.distributed.kv_transfer.zmq_shm_base.ZmqShmKvConnectorBase``;
-this file holds the TPU-specific transport hooks plus the scheduler half
-of the connector. A Raiden C++ transfer backend is available as an opt-in
-alternative via ``kv_connector_extra_config.use_raiden_connector``.
-
-P/D disagg of GDN models which mixing attention and Mamba layers is available
-either via the dedicated ``TPUConnectorHMA`` connector class or via
-``kv_connector_extra_config.use_hma_connector``.
+KV blocks move between prefill and decode engines through the Raiden
+(tpu-sync) C++ transfer backend on the controller-planned Stage-3 reshard
+path, and workers report send-completion metadata back to the scheduler.
+``TPUConnector`` is a compatibility alias of ``TPURaidenConnector``.
 """
 
 import dataclasses
@@ -24,23 +27,18 @@ import queue
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 import torch
-from torch_tpu._internal.batch_transfer import (
-    batch_transfer_d2h,
-    batch_transfer_d2h_sync,
-    batch_transfer_h2d,
-    batch_transfer_h2d_sync,
-)
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorRole,
+    KVConnectorTransferResults,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -54,38 +52,56 @@ from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
-from vllm.utils.math_utils import round_down
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    get_mamba_prefill_checkpoint_position,
+)
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
 
 if TYPE_CHECKING:
     from tpu_sync.api.torch.kv_cache_manager import KVCacheManager
+    from vllm.forward_context import ForwardContext
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.request import Request
 
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
-from vllm_torchtpu.distributed.kv_transfer import kv_scatter
+from vllm_torchtpu import rope_in_graph_flag
+from vllm_torchtpu.additional_config_flags import (
+    STAGE3_PARK_SEND_REGISTRATION_KEY,
+    additional_config_bool,
+)
+from vllm_torchtpu.core.kv_cache_compat import (
+    KVCacheGroupEntry,
+    get_mamba_num_speculative_blocks,
+    get_sliding_window,
+    group_block_size,
+    group_leaf_entries,
+    is_mamba_entry,
+)
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     LoadMeta,
     ReqId,
     SendMeta,
     TPUConnectorMetadata,
 )
+from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
+    RaidenSendOutcome,
+    RaidenSendResults,
+    send_completion_enabled,
+)
+from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+    is_kimi_architecture,
+    raiden_dsv4_admission_topology,
+    raiden_qwen35_admission_topology,
+    validate_raiden_pd_config,
+)
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorPromMetrics,
     TpuKVConnectorStats,
-)
-
-# zmq/shm transport pieces: used only by the zmq-stack workers below
-# (TPUConnectorWorker), not by the Raiden connector.
-from vllm_torchtpu.distributed.kv_transfer.zmq_shm_base import (
-    ZmqShmKvConnectorBase,
-    _CoordRecvEntry,
-    _CoordSendEntry,
 )
 from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
@@ -93,38 +109,46 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-from vllm_torchtpu.utils import synchronize_tensors
+from vllm_torchtpu.utils import record_fence_event, synchronize_tensors
 
 logger = init_logger(__name__)
 
 __all__ = [
     "TPUConnector",
-    "TPUConnectorScheduler",
-    "TPUConnectorWorker",
     "TPURaidenConnector",
     "TPURaidenConnectorScheduler",
     "TPURaidenConnectorWorker",
     "TPUConnectorMetadata",
     "SendMeta",
     "LoadMeta",
-    "_CoordSendEntry",
-    "_CoordRecvEntry",
     "stage3_fa_raiden_id_fields",
 ]
 
 
-class _DoneFuture:
-    def wait(self) -> None:
-        return
+@dataclass(frozen=True)
+class _Stage3ReceiveWait:
+    deadline: float
+    uncertain: bool
 
 
-_DONE_FUTURE = _DoneFuture()
 _STAGE3_FINISH_DEDUP_LIMIT = 4096
 _STAGE3_D5_REGISTRATION_WAIT_S = 5.0
 # tpu_sync GetRequestBlockStatusResponse.Status values reported by the
-# reshard client's get_request_block_status probe.
+# reshard client's get_request_block_status probe. STATUS_UNKNOWN (1) stays
+# defined alongside STATUS_CANCELLED (4) as a named protocol constant and is
+# exercised by tests to confirm the probe never treats unknown/expired rows
+# as atomic pre-claim cancellations.
 _STAGE3_REGISTRY_STATUS_UNKNOWN = 1
 _STAGE3_REGISTRY_STATUS_CANCELLED = 4
+# Monotonic producer send-outcome priority matching
+# raiden_pd_completion._OUTCOME_PRIORITY (SEND_FAILURE > UNCLAIMED_TIMEOUT >
+# SUCCESS): a lower-priority late native terminal must never downgrade a
+# higher-priority outcome while draining.
+_STAGE3_SEND_OUTCOME_PRIORITY = {
+    "done": 0,
+    "cancelled": 1,
+    "failed": 2,
+}
 # Deferred-submit re-attempts ride cheap no-forward steps, which can cycle at
 # kHz while a load waits; rate-limit the controller RPCs per parked request.
 _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S = 0.05
@@ -150,14 +174,29 @@ _STAGE3_LEGACY_ROUTING_FIELDS = frozenset(
 )
 
 
+def _stage3_transfer_released(exc: BaseException) -> bool:
+    """True when the failed transfer left no receiver on this engine.
+
+    tpu_sync raises TransferReleasedError for it; older wheels lack the class.
+    """
+    try:
+        from tpu_sync.api.torch import reshard_client
+    except ImportError:
+        return False
+    released_error = getattr(reshard_client, "TransferReleasedError", None)
+    return released_error is not None and isinstance(exc, released_error)
+
+
 def _select_committed_mamba_blocks(
     block_tables: list[list[int]],
     num_speculative_blocks: int,
 ) -> list[int]:
     """Select each Mamba group's last committed state checkpoint.
 
-    The final ``K`` entries are speculative, so the committed checkpoint is
-    the ``-(K + 1)`` entry for a group with speculative depth ``K``.
+    The final K entries are speculative, so the committed prompt-end state sits
+    at -(K + 1) for speculative depth K. Any internal prefill checkpoint block
+    reserved by the step sits earlier at -(K + 2) and is excluded because it
+    stores an intermediate prefix state rather than the prompt-end state.
     """
     required_blocks = num_speculative_blocks + 1
     committed_blocks: list[int] = []
@@ -269,14 +308,12 @@ def _stage3_recycled_transfer_pages(
     )
 
 
-def _stage3_group_window_tokens(group_spec: Any) -> int | None:
+def _stage3_group_window_tokens(group: KVCacheGroupEntry) -> int | None:
     """The sliding window of a cache group, or None if it is full attention."""
-    # A UniformTypeKVCacheSpecs wrapper has no sliding_window of its own, and
-    # its layers are uniform, so any one of them answers for the group.
-    specs = getattr(group_spec, "kv_cache_specs", None)
-    if specs:
-        group_spec = next(iter(specs.values()))
-    window = getattr(group_spec, "sliding_window", None)
+    windows = {get_sliding_window(entry) for entry in group_leaf_entries(group)}
+    if len(windows) != 1:
+        return None
+    window = next(iter(windows))
     return int(window) if window else None
 
 
@@ -303,11 +340,11 @@ def _stage3_transfer_groups(
     groups = tuple(
         _Stage3TransferGroup(
             cache_group_index=index,
-            page_tokens=int(group.kv_cache_spec.block_size),
-            window_tokens=_stage3_group_window_tokens(group.kv_cache_spec),
+            page_tokens=group_block_size(group),
+            window_tokens=_stage3_group_window_tokens(group),
         )
         for index, group in enumerate(kv_cache_groups)
-        if not isinstance(group.kv_cache_spec, MambaSpec)
+        if not any(is_mamba_entry(entry) for entry in group_leaf_entries(group))
     )
     if not groups:
         raise ValueError(
@@ -359,49 +396,6 @@ class _Stage3Dsv4GroupPages:
 
     pages: list[int]
     num_tokens: int
-
-
-@dataclass
-class _Stage3LoadMeta:
-    """Decode-local declaration for one controller-driven FA transfer.
-
-    Source physical block IDs deliberately do not appear here.  They stay in
-    the source controller's D5 registry; the only source-side routing datum
-    crossing the P/D boundary is its controller address.
-    """
-
-    uuid: int
-    source_req_id: str
-    local_block_ids: list[int]
-    num_tokens: int
-    src_controller_address: str
-    src_job_name: str
-    src_engine_id: str
-    src_data_replica_idx: int
-    src_parallelism: int
-    # Uniform-mamba-layout destination state slots, one per mamba kv-cache
-    # group ordinal: the block holding the recurrent state for the resumed
-    # request (state follows each group's block table; None for FA-only
-    # models).
-    mamba_state_block_ids: list[int] | None = None
-    # One destination block table per transferred kv-cache group, in the
-    # Stage-3 transfer-group plan's order. See SendMeta.group_block_ids.
-    group_block_ids: list[list[int]] | None = None
-    # Prefix-aware load: tokens satisfied by the decode-local prefix cache
-    # and excluded from the transfer. local_block_ids then holds only the
-    # suffix pages; the source store clips its plan at
-    # skip_tokens * token_bytes of the FA global destination byte space.
-    skip_tokens: int = 0
-    # Full local hit: nothing to transfer; the worker only releases the
-    # producer's request-block registration instead of pulling.
-    release_only: bool = False
-    # When True on a release_only entry (e.g. a consumer request aborted while
-    # queued in reqs_to_load before reaching the worker), also record the
-    # request in _done_recving so get_finished() surfaces it and the vLLM
-    # scheduler frees the request's delayed local KV blocks.
-    report_completion: bool = False
-    # The scheduler rejected this load after allocation.
-    fail_only: bool = False
 
 
 @dataclass
@@ -463,7 +457,7 @@ class _Stage3SubmitOutcome:
     task: _Stage3SubmitTask
     error: BaseException | None
     submit_ms: float
-    # perf_counter() when the RPC was issued; paces re-attempts.
+    # Unix timestamp when the RPC was issued; paces re-attempts.
     attempted_at: float
 
 
@@ -481,25 +475,39 @@ class _Stage3RegisteredSend:
     finish_pending: bool = False
 
 
+@dataclass
+class _Stage3ParkedSends:
+    """One step's send registration and the device event that gates it."""
+
+    metadata: TPUConnectorMetadata
+    event: torch.Event
+    finished_req_ids: set[str] = dataclasses.field(default_factory=set)
+
+    def note_finished(self, finished_req_ids: Iterable[str]) -> None:
+        """Defer the scheduler's finish of a parked send until registration."""
+        self.finished_req_ids.update(
+            req_id
+            for req_id in finished_req_ids
+            if req_id in self.metadata.reqs_to_send
+        )
+
+    def register(
+        self,
+        register: Callable[[TPUConnectorMetadata], None],
+        arm_finished: Callable[[str], None],
+    ) -> None:
+        """Wait for the event, register the sends, then apply deferred finishes."""
+        self.event.synchronize()
+        register(self.metadata)
+        for req_id in sorted(self.finished_req_ids):
+            arm_finished(req_id)
+
+
 def _get_extra_config(vllm_config: VllmConfig) -> dict[str, Any]:
     config = vllm_config.kv_transfer_config
     if config is None:
         return {}
     return config.kv_connector_extra_config or {}
-
-
-def _as_bool(value: Any, default: bool = False) -> bool:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        value = value.strip().lower()
-        if value in ("1", "true", "yes", "on"):
-            return True
-        if value in ("0", "false", "no", "off"):
-            return False
-    return bool(value)
 
 
 def _as_int(value: Any) -> int | None:
@@ -521,15 +529,6 @@ def _as_str(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     return value.strip() or None
-
-
-def _as_int_list(value: Any) -> list[int] | None:
-    if not isinstance(value, (list, tuple)):
-        return None
-    ints = [_as_int(item) for item in value]
-    if any(item is None for item in ints):
-        return None
-    return ints  # type: ignore[return-value]
 
 
 def stage3_fa_raiden_id_fields(
@@ -572,10 +571,6 @@ def stage3_fa_raiden_id_fields(
     }
 
 
-def _use_raiden_stage3_transport() -> bool:
-    return str(tpu_envs.TPU_KV_RESHARD_TRANSPORT).strip().lower() == "raiden"
-
-
 def _use_per_layer_pool_tags() -> bool:
     return bool(tpu_envs.TPU_RAIDEN_POOL_TAGS_PER_LAYER)
 
@@ -591,6 +586,27 @@ def _engine_is_pipeline(vllm_config: VllmConfig) -> bool:
     """A pipeline-parallel engine: each stage transfers its own layers, so
     the transfer ranks are the pipeline stages (or their PCP ranks)."""
     return _pipeline_parallel_size(vllm_config) > 1
+
+
+def _stage3_send_park_enabled(vllm_config: VllmConfig, is_producer: bool) -> bool:
+    """Whether a producer parks Stage-3 send registration behind an event."""
+    if not is_producer or not additional_config_bool(
+        vllm_config, STAGE3_PARK_SEND_REGISTRATION_KEY
+    ):
+        return False
+    if not _engine_is_pipeline(vllm_config):
+        logger.warning(
+            "Ignoring additional_config[%r]: not a pipeline producer",
+            STAGE3_PARK_SEND_REGISTRATION_KEY,
+        )
+        return False
+    if vllm_config.speculative_config is None:
+        logger.warning(
+            "Ignoring additional_config[%r]: requires speculative decoding",
+            STAGE3_PARK_SEND_REGISTRATION_KEY,
+        )
+        return False
+    return True
 
 
 def _pipeline_stage_pcp_size(vllm_config: VllmConfig) -> int:
@@ -695,10 +711,7 @@ def _use_raiden_dsv4_admission() -> bool:
 
 
 def _is_kimi(vllm_config: VllmConfig) -> bool:
-    return getattr(vllm_config.model_config, "architecture", None) in (
-        "KimiK3ForConditionalGeneration",
-        "KimiLinearForCausalLM",
-    )
+    return is_kimi_architecture(vllm_config)
 
 
 def _uses_tp_stage3_source(vllm_config: VllmConfig) -> bool:
@@ -739,26 +752,32 @@ def _prefix_aware_load_enabled() -> bool:
     return _prefix_aware_load_requested() and _prefix_aware_load_supported()
 
 
-def _use_raiden_connector(vllm_config: VllmConfig) -> bool:
-    if _use_raiden_stage3_transport():
-        return True
-    extra_config = _get_extra_config(vllm_config)
-    if "use_raiden_connector" in extra_config:
-        return _as_bool(extra_config["use_raiden_connector"])
-    return dist_utils.get_use_raiden_connector()
+class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
+    """Raiden Stage-3 P/D connector that reports worker send outcomes."""
 
+    @property
+    def owns_raiden_telemetry_drain(self) -> bool:
+        """Whether this connector's worker drains Raiden C++ telemetry samples.
 
-class TPUConnector(KVConnectorBase_V1, SupportsHMA):
-    force_raiden_connector = False
+        Only the Raiden worker drains; the scheduler role never does.
+        """
+        worker = self.connector_worker
+        return (
+            isinstance(worker, TPURaidenConnectorWorker)
+            and worker.owns_raiden_telemetry_drain
+        )
+
+    @owns_raiden_telemetry_drain.setter
+    def owns_raiden_telemetry_drain(self, value: bool) -> None:
+        worker = self.connector_worker
+        if isinstance(worker, TPURaidenConnectorWorker):
+            worker.owns_raiden_telemetry_drain = value
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         """Stage-3 suffix loads also restore the committed Mamba state."""
         return (
-            self.use_raiden
-            and not self._kv_transfer_config.is_kv_producer
-            and _use_raiden_stage3_transport()
-            and _prefix_aware_load_enabled()
+            not self._kv_transfer_config.is_kv_producer and _prefix_aware_load_enabled()
         )
 
     def __init__(
@@ -769,66 +788,53 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
     ):
         super().__init__(vllm_config, role, kv_cache_config)
         assert vllm_config.kv_transfer_config is not None
+        validate_raiden_pd_config(vllm_config)
+        # pyrefly: ignore[bad-override-mutable-attribute]
         self._connector_metadata: TPUConnectorMetadata | None = None
-        use_raiden = self.force_raiden_connector or _use_raiden_connector(vllm_config)
-        self.use_raiden = use_raiden
-        self._stage3_fa_group_index = 0
-        self._stage3_transfer_groups: tuple[_Stage3TransferGroup, ...] = ()
-        if use_raiden and _use_raiden_stage3_transport():
-            self._stage3_transfer_groups = _stage3_transfer_groups(
+        self._stage3_transfer_groups: tuple[_Stage3TransferGroup, ...] = (
+            _stage3_transfer_groups(
                 kv_cache_config.kv_cache_groups,
                 multi_group=_use_raiden_dsv4_admission(),
             )
-            self._stage3_fa_group_index = self._stage3_transfer_groups[
-                0
-            ].cache_group_index
+        )
+        self._stage3_fa_group_index = self._stage3_transfer_groups[0].cache_group_index
         self._stage3_mamba_group_indices: list[int] = []
-        stage3_mamba_num_speculative_blocks = 0
-        if use_raiden and _use_raiden_stage3_transport():
-            speculative_depths: set[int] = set()
-            for index, group in enumerate(kv_cache_config.kv_cache_groups):
-                spec = group.kv_cache_spec
-                if isinstance(spec, MambaSpec):
-                    self._stage3_mamba_group_indices.append(index)
-                    speculative_depths.add(spec.num_speculative_blocks)
-            assert len(speculative_depths) <= 1, (
-                "Stage-3 requires a uniform speculative depth across Mamba "
-                f"KV cache groups: depths={speculative_depths}"
-            )
-            stage3_mamba_num_speculative_blocks = next(iter(speculative_depths), 0)
-            assert stage3_mamba_num_speculative_blocks >= 0, (
-                "vLLM produced a MambaSpec with a negative speculative "
-                f"depth: value={stage3_mamba_num_speculative_blocks}"
-            )
-        if use_raiden:
-            scheduler_cls = TPURaidenConnectorScheduler
-            worker_cls = TPURaidenConnectorWorker
-            backend = "Raiden"
-        else:
-            scheduler_cls = TPUConnectorScheduler
-            worker_cls = TPUConnectorWorker
-            backend = "ZMQ-shm"
-        logger.info("TPUConnector --> using %s backend", backend)
+        speculative_depths: set[int] = set()
+        for index, group in enumerate(kv_cache_config.kv_cache_groups):
+            depths = {
+                get_mamba_num_speculative_blocks(entry)
+                for entry in group_leaf_entries(group)
+                if is_mamba_entry(entry)
+            }
+            if depths:
+                self._stage3_mamba_group_indices.append(index)
+                speculative_depths |= depths
+        assert len(speculative_depths) <= 1, (
+            "Stage-3 requires a uniform speculative depth across Mamba "
+            f"KV cache groups: depths={speculative_depths}"
+        )
+        stage3_mamba_num_speculative_blocks = next(iter(speculative_depths), 0)
+        assert stage3_mamba_num_speculative_blocks >= 0, (
+            "vLLM produced a MambaSpec with a negative speculative "
+            f"depth: value={stage3_mamba_num_speculative_blocks}"
+        )
+        logger.info("TPURaidenConnector --> using Raiden backend")
 
         if role == KVConnectorRole.SCHEDULER:
-            self.connector_scheduler = scheduler_cls(vllm_config)
-            if use_raiden and _use_raiden_stage3_transport():
-                self.connector_scheduler._stage3_fa_group_index = (
-                    self._stage3_fa_group_index
-                )
-                self.connector_scheduler._stage3_transfer_groups = (
-                    self._stage3_transfer_groups
-                )
-                self.connector_scheduler._stage3_mamba_group_indices = (
-                    self._stage3_mamba_group_indices
-                )
-                self.connector_scheduler._stage3_mamba_num_speculative_blocks = (
-                    stage3_mamba_num_speculative_blocks
-                )
-            self.connector_worker = None
+            scheduler = TPURaidenConnectorScheduler(
+                vllm_config, hash_block_size=kv_cache_config.hash_block_size
+            )
+            scheduler._stage3_fa_group_index = self._stage3_fa_group_index
+            scheduler._stage3_transfer_groups = self._stage3_transfer_groups
+            scheduler._stage3_mamba_group_indices = self._stage3_mamba_group_indices
+            scheduler._stage3_mamba_num_speculative_blocks = (
+                stage3_mamba_num_speculative_blocks
+            )
+            self.connector_scheduler: TPURaidenConnectorScheduler | None = scheduler
+            self.connector_worker: TPURaidenConnectorWorker | None = None
         elif role == KVConnectorRole.WORKER:
             self.connector_scheduler = None
-            self.connector_worker = worker_cls(vllm_config)
+            self.connector_worker = TPURaidenConnectorWorker(vllm_config)
 
     # ---- Scheduler-side methods -----------------------------------------
     def on_new_request(self, request: "Request") -> None:
@@ -872,59 +878,47 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         assert self.connector_scheduler is not None
-
-        if self.use_raiden and _use_raiden_stage3_transport():
-            for transfer_group in self._stage3_transfer_groups:
-                if transfer_group.cache_group_index >= len(block_ids):
+        for transfer_group in self._stage3_transfer_groups:
+            if transfer_group.cache_group_index >= len(block_ids):
+                raise ValueError(
+                    "Stage-3 FA KV cache group is absent from request "
+                    f"block tables: group="
+                    f"{transfer_group.cache_group_index}, "
+                    f"groups={len(block_ids)}"
+                )
+        group_block_ids = None
+        if len(self._stage3_transfer_groups) > 1:
+            if not _use_raiden_dsv4_admission():
+                # Only DSv4 admission lowers per-group spans; anything
+                # else would silently transfer the first group alone.
+                raise NotImplementedError(
+                    "Stage-3 transfers a single KV cache group's pages "
+                    "per request; this model has "
+                    f"{len(self._stage3_transfer_groups)} "
+                    f"({[g.cache_group_index for g in self._stage3_transfer_groups]}) "  # noqa: E501
+                    "and needs TPU_RAIDEN_DSV4_ADMISSION=1"
+                )
+            group_block_ids = [
+                list(block_ids[group.cache_group_index])
+                for group in self._stage3_transfer_groups
+            ]
+        mamba_block_ids = None
+        if self._stage3_mamba_group_indices:
+            mamba_block_ids = []
+            for mamba_gid in self._stage3_mamba_group_indices:
+                if mamba_gid >= len(block_ids):
                     raise ValueError(
-                        "Stage-3 FA KV cache group is absent from request "
-                        f"block tables: group="
-                        f"{transfer_group.cache_group_index}, "
-                        f"groups={len(block_ids)}"
+                        "GDN state reshard: mamba KV cache group is "
+                        "absent from request block tables: "
+                        f"index={mamba_gid}, groups={len(block_ids)}"
                     )
-            group_block_ids = None
-            if len(self._stage3_transfer_groups) > 1:
-                if not _use_raiden_dsv4_admission():
-                    # Only DSv4 admission lowers per-group spans; anything
-                    # else would silently transfer the first group alone.
-                    raise NotImplementedError(
-                        "Stage-3 transfers a single KV cache group's pages "
-                        "per request; this model has "
-                        f"{len(self._stage3_transfer_groups)} "
-                        f"({[g.cache_group_index for g in self._stage3_transfer_groups]}) "  # noqa: E501
-                        "and needs TPU_RAIDEN_DSV4_ADMISSION=1"
-                    )
-                group_block_ids = [
-                    list(block_ids[group.cache_group_index])
-                    for group in self._stage3_transfer_groups
-                ]
-            mamba_block_ids = None
-            if self._stage3_mamba_group_indices:
-                mamba_block_ids = []
-                for mamba_gid in self._stage3_mamba_group_indices:
-                    if mamba_gid >= len(block_ids):
-                        raise ValueError(
-                            "GDN state reshard: mamba KV cache group is "
-                            "absent from request block tables: "
-                            f"index={mamba_gid}, groups={len(block_ids)}"
-                        )
-                    mamba_block_ids.append(list(block_ids[mamba_gid]))
-            # use_raiden here means __init__ selected
-            # TPURaidenConnectorScheduler, the only one of the two schedulers
-            # accepting mamba block ids. The checker cannot narrow the union
-            # to that subclass, so the cast says which one it is.
-            scheduler = cast(TPURaidenConnectorScheduler, self.connector_scheduler)
-            return scheduler.request_finished(
-                request,
-                block_ids[self._stage3_fa_group_index],
-                mamba_block_ids=mamba_block_ids,  # type: ignore
-                group_block_ids=group_block_ids,
-            )
-        assert len(block_ids) == 1, (
-            "Non-HMA TPUConnector expects a single kv-cache group; got "
-            f"{len(block_ids)} groups"
+                mamba_block_ids.append(list(block_ids[mamba_gid]))
+        return self.connector_scheduler.request_finished(
+            request,
+            block_ids[self._stage3_fa_group_index],
+            mamba_block_ids=mamba_block_ids,
+            group_block_ids=group_block_ids,
         )
-        return self.connector_scheduler.request_finished(request, block_ids[0])
 
     def get_finished_count(self) -> int:
         assert self.connector_scheduler is not None
@@ -962,13 +956,8 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
 
     # ---- Worker-side methods --------------------------------------------
     def register_kv_caches(self, kv_caches: dict[str, Any]):
-        """Registers the named cache materialization when the backend needs it.
-
-        ZMQ reads ``runner.kv_caches`` positionally. Raiden explicit-pool
-        admission needs the layer names and group specs to derive its
-        canonical pool manifest.
-        """
-        if self.use_raiden and self.connector_worker is not None:
+        """Registers the named cache materialization for Raiden pool admission."""
+        if self.connector_worker is not None:
             self.connector_worker.named_kv_caches = kv_caches
 
     def register_runner(self, runner: TPUModelRunner) -> None:
@@ -977,13 +966,14 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
 
     def start_load_kv(
         self,
-        _,
-        wait_for_completion: bool = False,
-        report_completion: bool = True,
-        **kwargs,
+        forward_context: "ForwardContext",
+        **kwargs: Any,
     ) -> None:
+        del forward_context
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, TPUConnectorMetadata)
+        wait_for_completion = bool(kwargs.get("wait_for_completion", False))
+        report_completion = bool(kwargs.get("report_completion", True))
         self.connector_worker.process_send_load(
             self._connector_metadata,
             wait_for_completion=wait_for_completion,
@@ -999,476 +989,93 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
         pass
 
     def wait_for_save(self):
-        """No-op. See comment in vllm_torchtpu's TPUConnector: reqs_to_send is
-        only populated after the request finishes prefill, at which point
-        total_num_scheduled_tokens may be 0 and wait_for_save is not called
-        by the KVConnectorModelRunnerMixin. We run the send from
-        start_load_kv -> process_send_load instead."""
+        """No-op: reqs_to_send is only populated after the request finishes
+        prefill, at which point total_num_scheduled_tokens may be 0 and
+        wait_for_save is not called by the KVConnectorModelRunnerMixin. We
+        run the send from start_load_kv -> process_send_load instead."""
         pass
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         assert self.connector_worker is not None
         return self.connector_worker.get_finished(finished_req_ids)
 
+    def get_transfer_results(
+        self, finished_req_ids: set[str]
+    ) -> KVConnectorTransferResults:
+        assert self.connector_worker is not None
+        return self.connector_worker.get_transfer_results(finished_req_ids)
+
     def get_block_ids_with_load_errors(self) -> set[int]:
         # Surface KV-load failures so the scheduler recomputes the affected
-        # blocks instead of running with absent KV. Only the Raiden worker
-        # tracks these; other backends fall back to the base (no errors).
-        worker = self.connector_worker
-        fn = getattr(worker, "get_block_ids_with_load_errors", None)
-        return fn() if fn is not None else set()
+        # blocks instead of running with absent KV.
+        if self.connector_worker is None:
+            return set()
+        return self.connector_worker.get_block_ids_with_load_errors()
 
     def get_block_ids_with_load_errors_group_index(self) -> int | None:
         """Scopes Stage-3 load errors to the one transferred FA group."""
-        if self.use_raiden and _use_raiden_stage3_transport():
-            return self._stage3_fa_group_index
-        return None
+        return self._stage3_fa_group_index
 
     def update_connector_output(self, connector_output: Any) -> None:
         """Retires scheduler-side Stage-3 dedup state on real completion."""
-        scheduler = self.connector_scheduler
-        if scheduler is not None and hasattr(scheduler, "update_connector_output"):
-            scheduler.update_connector_output(connector_output)
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.update_connector_output(connector_output)
+
+    def build_connector_worker_meta(self) -> RaidenSendResults | None:
+        assert self.connector_worker is not None, (
+            "Raiden worker metadata must be collected from the worker role"
+        )
+        return self.connector_worker.take_pd_send_results()
 
 
-class TPURaidenConnector(TPUConnector):
-    """Explicit Raiden connector class for callers that prefer connector name
-    selection over ``kv_connector_extra_config.use_raiden_connector``."""
+# Deprecated compatibility alias for external launch configs that still specify
+# "kv_connector": "TPUConnector". Remove once external callers migrate to
+# "TPURaidenConnector" (no in-repo configs use "TPUConnector").
+TPUConnector = TPURaidenConnector
 
-    force_raiden_connector = True
 
+class TPURaidenConnectorScheduler:
+    """Scheduler half for the Raiden Stage-3 transfer backend."""
 
-class TPUConnectorScheduler:
-    def __init__(self, vllm_config: "VllmConfig"):
+    def __init__(
+        self, vllm_config: "VllmConfig", *, hash_block_size: int | None = None
+    ):
         self.vllm_config = vllm_config
+        assert vllm_config.kv_transfer_config is not None
         self.config = vllm_config.kv_transfer_config
         self.is_producer = self.config.is_kv_producer
-
         self.block_size = vllm_config.cache_config.block_size
 
-        # Populated by request_finished() on P.
+        self._hash_block_size = hash_block_size
+        extra = _get_extra_config(vllm_config)
+
+        def nonnegative(key: str) -> int:
+            value = _as_int(extra.get(key, 0))
+            if value is None or value < 0:
+                raise ValueError(f"{key} must be a non-negative integer")
+            return value
+
+        self._destination_hash_block_size = nonnegative("destination_hash_block_size")
+        self._destination_lookahead = nonnegative(
+            "destination_num_hash_lookahead_tokens"
+        )
+        self._destination_drop_eagle_block = extra.get(
+            "destination_drop_eagle_block", False
+        )
+        if not isinstance(self._destination_drop_eagle_block, bool):
+            raise ValueError("destination_drop_eagle_block must be a boolean")
+
+        # Populated by request_finished() / _stage3_register_ahead() on P.
         self.reqs_to_send: dict[ReqId, SendMeta] = {}
         # Populated by update_state_after_alloc() on D.
         self.reqs_to_load: dict[ReqId, LoadMeta] = {}
 
-        self.kv_ip = dist_utils.get_kv_ips()
-        # Get DP rank and TP size from config and stagger kv_port and side_channel_port
-        dp_rank = (
-            vllm_config.parallel_config.data_parallel_rank
-            if vllm_config.parallel_config
-            else 0
-        )
-        tp_size = (
-            vllm_config.parallel_config.tensor_parallel_size
-            if vllm_config.parallel_config
-            else 1
-        )
-        port_base = dist_utils.get_kv_ports()
-        if isinstance(port_base, list):
-            self.kv_port = [int(p) + dp_rank * tp_size for p in port_base]
-        else:
-            self.kv_port = int(port_base) + dp_rank * tp_size
-        self.side_channel_port = int(dist_utils.get_side_channel_port()) + dp_rank
-        logger.info(
-            "TPUConnectorScheduler --> kv_ip=%s | kv_port=%s | side_channel_port=%s",
-            self.kv_ip,
-            self.kv_port,
-            self.side_channel_port,
-        )
-
-    def _maybe_truncate_prompt_for_handoff(self, request: "Request") -> None:
-        """P-side: drop the last prompt token so P stops where the handoff does.
-
-        The transfer always excludes the final prompt token, since D recomputes
-        it to get its first logits. If P computes it anyway, P sits one token
-        ahead of what it publishes, and anything derived from how far P ran
-        disagrees with the transfer extent.
-
-        Two things depend on that. Mamba state advances with every token, so
-        shipping h(N) would have D advance the recurrence over token N a second
-        time; stopping at N-1 ships h(N-1) and D's recompute gives h(N). A
-        sliding window frees pages against `num_computed_tokens` while the
-        connector skips those pages against the transfer extent, and the two
-        disagree whenever `N - W + 1` lands on a page boundary. Stopping at N-1
-        feeds both formulas the same input.
-        """
-        if request.num_prompt_tokens <= 1:
-            return
-        params = request.kv_transfer_params
-        if params is not None and params.get("_p_side_truncated"):
-            return
-        if request.prompt_token_ids is None:
-            return
-        request.prompt_token_ids.pop()
-        request._all_token_ids.pop()
-        request.num_prompt_tokens -= 1
-        if request.kv_transfer_params is None:
-            request.kv_transfer_params = {}
-        request.kv_transfer_params["_p_side_truncated"] = True
-
-    def on_new_request(self, request: "Request") -> None:
-        """Validates decoder kv_transfer_params once at admission. The Raiden
-        stage-3 subclass also truncates producer Mamba prompts here."""
-        self._admit_kv_transfer_params(request)
-
-    def _admit_kv_transfer_params(self, request: "Request") -> bool:
-        """Returns whether a decoder request carries usable remote-KV params."""
-        params = request.kv_transfer_params
-        if self.is_producer or not params:
-            return False
-        if not isinstance(params, dict):
-            logger.warning(
-                "Ignoring kv_transfer_params of type %s for req_id=%s; "
-                "the request prefills locally",
-                type(params).__name__,
-                request.request_id,
-            )
-            request.kv_transfer_params = None
-            return False
-        if params.get(_KV_PARAMS_REJECTED):
-            return False
-        if params.get(_KV_PARAMS_ADMITTED):
-            return True
-        reason = self._validate_load_params(request, params)
-        if reason is not None:
-            self._reject_kv_transfer_params(request, params, reason)
-            return False
-        params[_KV_PARAMS_ADMITTED] = True
-        return True
-
-    def _validate_load_params(
-        self, request: "Request", params: dict[str, Any]
-    ) -> str | None:
-        """Checks the ZMQ/legacy-Raiden routing fields."""
-        del request
-        uuid = _as_int(params.get("uuid"))
-        if uuid is None:
-            return f"uuid must be an integer, got {params.get('uuid')!r}"
-        remote_block_ids = _as_int_list(params.get("remote_block_ids"))
-        if remote_block_ids is None:
-            return "remote_block_ids must be a list of integers"
-        remote_host: Any = params.get("remote_host")
-        remote_port: Any = params.get("remote_port")
-        if isinstance(remote_host, list):
-            hosts = [_as_str(host) for host in remote_host]
-            ports = _as_int_list(remote_port)
-            if (
-                not hosts
-                or any(host is None for host in hosts)
-                or ports is None
-                or len(ports) != len(hosts)
-            ):
-                return (
-                    "a remote_host list needs non-empty hosts and a "
-                    "remote_port list of the same length"
-                )
-            remote_host, remote_port = hosts, ports
-        else:
-            remote_host = _as_str(remote_host)
-            remote_port = _as_int(remote_port)
-            if remote_host is None or remote_port is None:
-                return "remote_host and remote_port must be a host and a port"
-        if params.get("remote_side_channel_port") is not None:
-            side_channel_port = _as_int(params["remote_side_channel_port"])
-            if side_channel_port is None:
-                return "remote_side_channel_port must be an integer"
-            params["remote_side_channel_port"] = side_channel_port
-        params["uuid"] = uuid
-        params["remote_block_ids"] = remote_block_ids
-        params["remote_host"] = remote_host
-        params["remote_port"] = remote_port
-        return None
-
-    def _reject_kv_transfer_params(
-        self, request: "Request", params: dict[str, Any], reason: str
-    ) -> None:
-        """Marks the params unusable so every hook skips the remote load."""
-        logger.warning(
-            "Ignoring invalid kv_transfer_params for req_id=%s: %s; "
-            "the request prefills locally",
-            request.request_id,
-            reason,
-        )
-        params[_KV_PARAMS_REJECTED] = reason
-        params["_remote_kv_processed"] = True
-
-    def get_num_new_matched_tokens(
-        self,
-        request: "Request",
-        num_computed_tokens: int,
-    ) -> tuple[int, bool]:
-        """
-        D workers use this to get the number of new tokens
-        that can be loaded from remote P workers.
-        No-op for P workers.
-
-        Args:
-            request (Request): the request object.
-            num_computed_tokens (int): the number of locally
-                computed tokens for this request
-
-        Returns:
-            A tuple with the following elements:
-                - The number of tokens that will be loaded from the
-                  external KV cache.
-                - If async loading. Must be 'False' for TPU connector
-                  because TPU pulls KV cache in a blocking way.
-
-        """
-        if not self._admit_kv_transfer_params(
-            request
-        ) or request.kv_transfer_params.get("_remote_kv_processed"):
-            return 0, False
-
-        assert num_computed_tokens % self.block_size == 0
-        # Rounding must match request_finished()'s remote_block_ids computation.
-        rounded_num_prompt_tokens = round_down(
-            len(request.prompt_token_ids), self.block_size
-        )
-        count = max(rounded_num_prompt_tokens - num_computed_tokens, 0)
-        # The pull is blocking at the ZMQ layer, but we wrap it in a thread
-        # pool so from the scheduler's perspective it's async.
-        if count > 0:
-            return count, True
-        return 0, False
-
-    def update_state_after_alloc(
-        self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
-    ):
-        if not self._admit_kv_transfer_params(request):
-            return
-
-        params = request.kv_transfer_params
-        if num_external_tokens > 0:
-            local_block_ids = blocks.get_block_ids()[0]
-            # D must pull the whole prefill blocks regardless of partial
-            # prefix-cache hits, because the transport has no RDMA-style
-            # partial-pull and P publishes the full payload under a uuid.
-            self.reqs_to_load[request.request_id] = LoadMeta(
-                uuid=params["uuid"],
-                local_block_ids=local_block_ids,
-                remote_block_ids=params["remote_block_ids"],
-                remote_host=params["remote_host"],
-                remote_port=params["remote_port"],
-                remote_side_channel_port=params.get("remote_side_channel_port"),
-            )
-        else:
-            # Full prefix-cache hit or async pull done -- we still need to
-            # notify P so it can free the pending buffer.
-            self.reqs_to_load[request.request_id] = LoadMeta(
-                uuid=params["uuid"],
-                local_block_ids=None,
-                remote_block_ids=None,
-                remote_host=params["remote_host"],
-                remote_port=params["remote_port"],
-                remote_side_channel_port=params.get("remote_side_channel_port"),
-            )
-        params["_remote_kv_processed"] = True
-        logger.info(
-            "TPUConnectorScheduler update_state_after_alloc --> reqs_to_load=%s",
-            self.reqs_to_load,
-        )
-
-    def build_connector_meta(
-        self,
-        scheduler_output: SchedulerOutput | None = None,
-    ) -> TPUConnectorMetadata:
-        # scheduler_output is read only by the pipeline producer override.
-        meta = TPUConnectorMetadata()
-        if self.is_producer:
-            meta.reqs_to_send = self.reqs_to_send
-            self.reqs_to_send = {}
-        else:
-            meta.reqs_to_load = self.reqs_to_load
-            self.reqs_to_load = {}
-        return meta
-
-    def get_finished_count(self) -> int:
-        return len(self.kv_ip) if isinstance(self.kv_ip, list) else 1
-
-    def request_finished(
-        self,
-        request: "Request",
-        block_ids: list[int],
-    ) -> tuple[bool, dict[str, Any] | None]:
-        if not self.is_producer:
-            return False, None
-
-        # max_tokens is forced to 1 by the proxy on P, so the only way the
-        # prefill finishes cleanly is length cap.
-        if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
-            return False, None
-
-        # Only transfer full blocks; let D re-prefill the trailing partial
-        # block locally.
-        all_full = request.num_computed_tokens % self.block_size == 0
-        computed_block_ids = block_ids if all_full else block_ids[:-1]
-
-        delay_free_blocks = len(computed_block_ids) > 0
-        if delay_free_blocks:
-            uuid = get_uuid()
-            expiration_time = (
-                time.perf_counter() + dist_utils.get_p2p_wait_pull_timeout()
-            )
-            self.reqs_to_send[request.request_id] = SendMeta(
-                uuid=uuid,
-                local_block_ids=computed_block_ids,
-                expiration_time=expiration_time,
-            )
-            kv_transfer_params = dict(
-                uuid=uuid,
-                remote_block_ids=computed_block_ids,
-                remote_host=self.kv_ip,
-                remote_port=self.kv_port,
-                remote_side_channel_port=self.side_channel_port,
-            )
-            logger.info(
-                "TPUConnectorScheduler --> reqs_to_send=%s | kv_transfer_params=%s",
-                self.reqs_to_send,
-                kv_transfer_params,
-            )
-        else:
-            kv_transfer_params = {}
-
-        return delay_free_blocks, kv_transfer_params
-
-
-class TPUConnectorWorker(ZmqShmKvConnectorBase):
-    """TPU-specific transport hooks for the generic ZmqShmKvConnectorBase."""
-
-    def process_send_load(
-        self,
-        metadata: TPUConnectorMetadata,
-        wait_for_completion: bool = False,
-        report_completion: bool = True,
-    ) -> None:
-        del wait_for_completion, report_completion
-        super().process_send_load(metadata)
-
-    def _build_d2h_views(
-        self, slot_idx: int, num_blocks: int, block_ids: list[int]
-    ) -> tuple[list, list, int]:
-        indices = torch.tensor(block_ids, dtype=torch.int64, device=self.device)
-        kv_caches = self.runner.kv_caches
-        tpu_tensors: list = []
-        cpu_tensors: list = []
-        d2h_total_bytes = 0
-        for layer_idx, cache in enumerate(kv_caches):
-            src_shard = torch.index_select(cache, 0, indices)
-            dest_view = self._coord_pool.layer_view(
-                slot_idx, self.local_tp_rank, layer_idx, num_blocks
-            )
-            tpu_tensors.append(src_shard)
-            cpu_tensors.append(dest_view)
-            d2h_total_bytes += dest_view.numel() * dest_view.element_size()
-        return tpu_tensors, cpu_tensors, d2h_total_bytes
-
-    def _stage_d2h(
-        self, slot_idx: int, num_blocks: int, block_ids: list[int]
-    ) -> tuple[Any, list, list, int]:
-        tpu_tensors, cpu_tensors, total_bytes = self._build_d2h_views(
-            slot_idx, num_blocks, block_ids
-        )
-        future = batch_transfer_d2h(tpu_tensors, cpu_tensors)
-        return future, tpu_tensors, cpu_tensors, total_bytes
-
-    def _stage_d2h_sync(
-        self, slot_idx: int, num_blocks: int, block_ids: list[int]
-    ) -> None:
-        tpu_tensors, cpu_tensors, _ = self._build_d2h_views(
-            slot_idx, num_blocks, block_ids
-        )
-        batch_transfer_d2h_sync(tpu_tensors, cpu_tensors)
-
-    def _wait_stage(self, future: Any) -> None:
-        future.wait()
-
-    def _h2d_into_device(self, src_views: list) -> list[torch.Tensor]:
-        device_shards = [
-            torch.empty(v.shape, dtype=v.dtype, device=self.device) for v in src_views
-        ]
-        batch_transfer_h2d_sync(src_views, device_shards)
-        return device_shards
-
-    def _h2d_into_device_async(self, src_views: list) -> tuple[Any, list[torch.Tensor]]:
-        device_shards = [
-            torch.empty(v.shape, dtype=v.dtype, device=self.device) for v in src_views
-        ]
-        future = batch_transfer_h2d(src_views, device_shards)
-        return future, device_shards
-
-    def _synchronize_device(self, tensor: torch.Tensor) -> None:
-        synchronize_tensors(tensor, wait=False)
-
-    def _try_fast_scatter(
-        self,
-        device_shards: list[torch.Tensor],
-        kv_caches: list[torch.Tensor],
-        local_blocks: list[int],
-    ) -> list[torch.Tensor] | None:
-        if not self._kv_scatter_enabled:
-            return None
-        dest_blocks_dev = torch.tensor(
-            local_blocks, dtype=torch.int32, device=self.device
-        )
-        prebuilt = kv_scatter.prepare_scatter_args(dest_blocks_dev, self.device)
-        return kv_scatter.multi_layer_scatter_into(
-            device_shards, kv_caches, dest_blocks_dev, prebuilt_args=prebuilt
-        )
-
-    def _maybe_enable_kv_scatter(self) -> None:
-        """Run the startup smoke test for the multi-layer scatter kernel
-        (``kv_scatter``) and flip it on if it passes. Consumer-only. On
-        by default; any failure falls back permanently to ``index_put_``
-        with a warning. Smoke-tests with a small num_layers; compile for
-        the real per-worker num_layers happens on first invocation
-        (typically during warmup)."""
-        if self.is_producer:
-            return
-        if not kv_scatter.scatter_available():
-            logger.warning(
-                "TPUConnectorWorker %s rank%d --> kv_scatter kernel "
-                "unavailable; staying on index_put_",
-                self.node_id,
-                self.tp_rank,
-            )
-            return
-        trailing = tuple(self.shape[1:]) if len(self.shape) > 1 else (128,)
-        ok = kv_scatter.smoke_test_multi_layer_scatter(
-            device=self.device,
-            num_layers=2,
-            num_blocks=4,
-            trailing_shape=trailing,
-            dtype=self.dtype,
-        )
-        if ok:
-            self._kv_scatter_enabled = True
-            logger.info(
-                "TPUConnectorWorker %s rank%d --> multi-layer scatter "
-                "enabled for insert path",
-                self.node_id,
-                self.tp_rank,
-            )
-        else:
-            logger.warning(
-                "TPUConnectorWorker %s rank%d --> multi-layer scatter "
-                "smoke test failed; falling back to index_put_",
-                self.node_id,
-                self.tp_rank,
-            )
-
-
-class TPURaidenConnectorScheduler(TPUConnectorScheduler):
-    """Scheduler half for the opt-in Raiden transfer backend."""
-
-    def __init__(self, vllm_config: "VllmConfig"):
-        super().__init__(vllm_config)
-        stage3_consumer = not self.is_producer and _use_raiden_stage3_transport()
+        self._send_completion_enabled = send_completion_enabled(vllm_config)
         self._stage3_prefix_aware_load_enabled = (
-            stage3_consumer and _prefix_aware_load_enabled()
+            not self.is_producer and _prefix_aware_load_enabled()
         )
         if (
-            stage3_consumer
+            not self.is_producer
             and bool(vllm_config.cache_config.enable_prefix_caching)
             and not self._stage3_prefix_aware_load_enabled
         ):
@@ -1500,30 +1107,55 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         self._stage3_block_tables: dict[str, list[list[int]]] = {}
         self._stage3_early_sends: dict[str, int] = {}
         self.reqs_to_release: dict[ReqId, int] = {}
-        # Get DP rank and TP size from config and stagger kv_port and side_channel_port
-        dp_rank = (
-            vllm_config.parallel_config.data_parallel_rank
-            if vllm_config.parallel_config
-            else 0
+
+    def _stage3_handoff_prefix(self, request: "Request") -> int:
+        """Use a positive decode checkpoint that preserves all multimodal items."""
+        fallback = request.num_prompt_tokens - 1
+        if (
+            not self._stage3_mamba_group_indices
+            or not self._destination_hash_block_size
+        ):
+            return fallback
+        keep = get_mamba_prefill_checkpoint_position(
+            request.num_prompt_tokens,
+            self._destination_hash_block_size,
+            self._destination_drop_eagle_block,
+            num_hash_lookahead_tokens=self._destination_lookahead,
         )
-        tp_size = (
-            vllm_config.parallel_config.tensor_parallel_size
-            if vllm_config.parallel_config
-            else 1
+        if not keep or any(
+            item.mm_position.offset + item.mm_position.length > keep
+            for item in request.mm_features
+        ):
+            return fallback
+        return keep
+
+    def _maybe_truncate_prompt_for_handoff(self, request: "Request") -> None:
+        """Stop the producer at the published prefix, at least one token short."""
+        if request.num_prompt_tokens <= 1:
+            return
+        params = request.kv_transfer_params
+        if params is not None and params.get("_p_side_truncated"):
+            return
+        if request.prompt_token_ids is None:
+            return
+        keep = self._stage3_handoff_prefix(request)
+        next_prompt_token_id = request.prompt_token_ids[keep]
+        assert self._hash_block_size is not None
+        del request.prompt_token_ids[keep:]
+        del request._all_token_ids[keep:]
+        request.num_prompt_tokens = keep
+        request.truncate_block_hashes(
+            self._hash_block_size, self.vllm_config.num_hash_lookahead_tokens
         )
-        port_base = dist_utils.get_kv_ports()
-        if isinstance(port_base, list):
-            self.kv_port = [int(p) + 2 * dp_rank * tp_size for p in port_base]
-        else:
-            self.kv_port = int(port_base) + 2 * dp_rank * tp_size
-        logger.info(
-            "TPURaidenConnectorScheduler --> kv_ip=%s | kv_port=%s",
-            self.kv_ip,
-            self.kv_port,
+        if request.kv_transfer_params is None:
+            request.kv_transfer_params = {}
+        request.kv_transfer_params["_p_side_truncated"] = True
+        request.kv_transfer_params["_p_side_next_prompt_token_id"] = (
+            next_prompt_token_id
         )
 
     def _stage3_truncates_prompt(self) -> bool:
-        """Whether P must stop one token short of the prompt.
+        """Whether P must stop at the handoff prefix instead of the full prompt.
 
         Mamba state and sliding-window page recycling both key off how far P
         actually ran. A model with neither can run to the end of the prompt,
@@ -1547,7 +1179,6 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         DSv4 and Kimi-K3 producers keep finish-time registration."""
         return (
             self.is_producer
-            and _use_raiden_stage3_transport()
             and not _use_raiden_glm_admission()
             and not _use_raiden_dsv4_admission()
             and not _uses_tp_stage3_source(self.vllm_config)
@@ -1562,19 +1193,38 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         prefix-cache lookup. The lookup caps its hit at num_tokens - 1 of
         whatever length it sees, so shortening the prompt any later can leave
         zero new tokens to schedule."""
-        if (
-            self.is_producer
-            and _use_raiden_stage3_transport()
-            and self._stage3_truncates_prompt()
-        ):
+        if self.is_producer and self._stage3_truncates_prompt():
             self._maybe_truncate_prompt_for_handoff(request)
         self._admit_kv_transfer_params(request)
+
+    def _admit_kv_transfer_params(self, request: "Request") -> bool:
+        """Returns whether a decoder request carries usable remote-KV params."""
+        params = request.kv_transfer_params
+        if self.is_producer or not params:
+            return False
+        if not isinstance(params, dict):
+            logger.warning(
+                "Ignoring kv_transfer_params of type %s for req_id=%s; "
+                "the request prefills locally",
+                type(params).__name__,
+                request.request_id,
+            )
+            request.kv_transfer_params = None
+            return False
+        if params.get(_KV_PARAMS_REJECTED):
+            return False
+        if params.get(_KV_PARAMS_ADMITTED):
+            return True
+        reason = self._validate_load_params(request, params)
+        if reason is not None:
+            self._reject_kv_transfer_params(request, params, reason)
+            return False
+        params[_KV_PARAMS_ADMITTED] = True
+        return True
 
     def _validate_load_params(
         self, request: "Request", params: dict[str, Any]
     ) -> str | None:
-        if not _use_raiden_stage3_transport():
-            return super()._validate_load_params(request, params)
         leaked = sorted(_STAGE3_LEGACY_ROUTING_FIELDS.intersection(params))
         if leaked:
             return (
@@ -1611,6 +1261,13 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         src_parallelism = _as_int(params.get("src_parallelism"))
         if src_parallelism is None or src_parallelism <= 0:
             return "Stage-3 source transfer parallelism must be a positive integer"
+        if _use_raiden_dsv4_admission() and src_parallelism != 1:
+            # DSv4 moves whole requests between DP ranks, so a DSv4 producer
+            # is one source unit.
+            return (
+                "Stage-3 DSv4 admission requires src_parallelism=1, got "
+                f"{src_parallelism}"
+            )
         tp_size = int(self.vllm_config.parallel_config.tensor_parallel_size)
         dcp_size = int(self.vllm_config.parallel_config.decode_context_parallel_size)
         if not _uses_tp_stage3_source(self.vllm_config) and (
@@ -1666,57 +1323,43 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
     def _reject_kv_transfer_params(
         self, request: "Request", params: dict[str, Any], reason: str
     ) -> None:
-        if _use_raiden_stage3_transport():
-            # Release the prefill's pinned registration when the
-            # params still identify it, unless another admitted request
-            # owns that source.
-            source_req_id = _as_str(params.get("req_id"))
-            owner = self._stage3_active_source_req_ids.get(source_req_id or "")
-            if owner is None or owner == request.request_id:
-                self._enqueue_stage3_release(request)
-        super()._reject_kv_transfer_params(request, params, reason)
+        """Marks the params unusable so every hook skips the remote load."""
+        # Release the prefill's pinned registration when the params still
+        # identify it, unless another admitted request owns that source.
+        source_req_id = _as_str(params.get("req_id"))
+        owner = self._stage3_active_source_req_ids.get(source_req_id or "")
+        if owner is None or owner == request.request_id:
+            self._enqueue_stage3_release(request)
+        logger.warning(
+            "Ignoring invalid kv_transfer_params for req_id=%s: %s; "
+            "the request prefills locally",
+            request.request_id,
+            reason,
+        )
+        params[_KV_PARAMS_REJECTED] = reason
+        params["_remote_kv_processed"] = True
 
     def get_num_new_matched_tokens(
         self,
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int, bool]:
-        if not self._admit_kv_transfer_params(
-            request
-        ) or request.kv_transfer_params.get("_remote_kv_processed"):
+        if not self._admit_kv_transfer_params(request) or cast(
+            dict[str, Any], request.kv_transfer_params
+        ).get("_remote_kv_processed"):
             return 0, False
 
         assert num_computed_tokens % self.block_size == 0
-        if _use_raiden_stage3_transport():
-            # Unlike the legacy equal-page pull, the controller planner has a
-            # byte-precise partial-tail entry. The producer's scheduler-owned
-            # num_computed_tokens is the transfer extent: in the deployed
-            # proxy's one-token-prefill flow this can be prompt_tokens - 1.
-            # Do not replace it with prompt length here.
-            transfer_tokens = request.kv_transfer_params["num_tokens"]
-            count = max(transfer_tokens - num_computed_tokens, 0)
-            if count > 0 and dist_utils.get_raiden_inline_load():
-                return count, False
-            return count, count > 0
-
-        rounded_num_prompt_tokens = round_down(
-            len(request.prompt_token_ids), self.block_size
-        )
-        count = max(rounded_num_prompt_tokens - num_computed_tokens, 0)
-        if count > 0:
-            if dist_utils.get_raiden_inline_load():
-                total_external_tokens = num_computed_tokens + count
-                if total_external_tokens >= len(request.prompt_token_ids):
-                    count = max(count - 1, 0)
-                logger.info(
-                    "TPURaidenConnectorScheduler inline load req_id=%s "
-                    "external_tokens=%d",
-                    request.request_id,
-                    count,
-                )
-                return count, False
-            return count, True
-        return 0, False
+        # The controller planner has a byte-precise partial-tail entry. The
+        # producer's scheduler-owned num_computed_tokens is the transfer
+        # extent: in the deployed proxy's one-token-prefill flow this can be
+        # prompt_tokens - 1. Do not replace it with prompt length here.
+        assert request.kv_transfer_params is not None
+        transfer_tokens = request.kv_transfer_params["num_tokens"]
+        count = max(transfer_tokens - num_computed_tokens, 0)
+        if count > 0 and dist_utils.get_raiden_inline_load():
+            return count, False
+        return count, count > 0
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
@@ -1726,82 +1369,11 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         if not self._admit_kv_transfer_params(request):
             return
 
-        if _use_raiden_stage3_transport():
-            self._update_stage3_state_after_alloc(request, blocks, num_external_tokens)
-            return
-
         params = request.kv_transfer_params
-        if num_external_tokens > 0:
-            # D must pull the WHOLE prefill payload: P publishes it under one
-            # uuid with no partial-pull, so load into every allocated block.
-            local_block_ids = blocks.get_block_ids()[0]
-            if not local_block_ids:
-                self.reqs_to_load[request.request_id] = LoadMeta(
-                    uuid=params["uuid"],
-                    local_block_ids=None,
-                    remote_block_ids=None,
-                    remote_host=params["remote_host"],
-                    remote_port=params["remote_port"],
-                )
-                params["_remote_kv_processed"] = True
-                logger.info(
-                    "TPURaidenConnectorScheduler prefix hit req_id=%s "
-                    "releases remote send uuid=%s",
-                    request.request_id,
-                    params["uuid"],
-                )
-                return
-
-            remote_block_ids = params["remote_block_ids"]
-            if len(local_block_ids) > len(remote_block_ids):
-                self._fail_load(
-                    request,
-                    local_block_ids,
-                    "TPURaidenConnector cannot pull more local blocks than "
-                    "the producer published: "
-                    f"local={len(local_block_ids)} remote="
-                    f"{len(remote_block_ids)}",
-                )
-                return
-            remote_block_ids = remote_block_ids[-len(local_block_ids) :]
-            self.reqs_to_load[request.request_id] = LoadMeta(
-                uuid=params["uuid"],
-                local_block_ids=local_block_ids,
-                remote_block_ids=remote_block_ids,
-                remote_host=params["remote_host"],
-                remote_port=params["remote_port"],
-            )
-        else:
-            # If num_external_tokens is 0, we don't need to pull any data through
-            # this connector (either due to a full local cache hit, or because
-            # another MultiConnector child owns the load). But the producer
-            # (prefill node) doesn't know that: it has the prefill KV blocks
-            # registered under this uuid and keeps them pinned until they are
-            # pulled or p2p_wait_pull_timeout expires. So we still enqueue an
-            # empty read (LoadMeta with no block ids), which the worker turns
-            # into a "release now" signal to the producer instead of a pull.
-            # TODO: Remove this branch once the producer releases
-            # unpulled sends by another path (e.g. a direct scheduler-side
-            # release, or the unified Raiden connector); otherwise its blocks
-            # stay pinned until p2p_wait_pull_timeout.
-            self.reqs_to_load[request.request_id] = LoadMeta(
-                uuid=params["uuid"],
-                local_block_ids=None,
-                remote_block_ids=None,
-                remote_host=params["remote_host"],
-                remote_port=params["remote_port"],
-                report_completion=False,
-            )
-            logger.info(
-                "TPURaidenConnectorScheduler no-load release req_id=%s uuid=%s",
-                request.request_id,
-                params["uuid"],
-            )
-        params["_remote_kv_processed"] = True
-        logger.info(
-            "TPURaidenConnectorScheduler update_state_after_alloc --> reqs_to_load=%s",
-            self.reqs_to_load,
-        )
+        assert params is not None
+        if params.get("_remote_kv_processed"):
+            return
+        self._update_stage3_state_after_alloc(request, blocks, num_external_tokens)
 
     def _update_stage3_state_after_alloc(
         self,
@@ -1821,8 +1393,8 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                 and int(request.num_computed_tokens) == 0
             ):
                 self._enqueue_stage3_release(request)
-                if request.kv_transfer_params is not None:
-                    request.kv_transfer_params["_remote_kv_processed"] = True
+            if request.kv_transfer_params is not None:
+                request.kv_transfer_params["_remote_kv_processed"] = True
             return
         params = request.kv_transfer_params
         assert params is not None
@@ -1942,7 +1514,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             mamba_state_block_ids = _select_committed_mamba_blocks(
                 mamba_block_ids, self._stage3_mamba_num_speculative_blocks
             )
-        self.reqs_to_load[request.request_id] = _Stage3LoadMeta(
+        self.reqs_to_load[request.request_id] = LoadMeta(
             uuid=uuid,
             source_req_id=source_req_id,
             local_block_ids=local_block_ids,
@@ -2017,28 +1589,18 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         )
         params = request.kv_transfer_params
         assert isinstance(params, dict)
-        if _use_raiden_stage3_transport():
-            self.reqs_to_load[request.request_id] = _Stage3LoadMeta(
-                uuid=params["uuid"],
-                source_req_id=params["req_id"],
-                local_block_ids=list(local_block_ids),
-                num_tokens=params["num_tokens"],
-                src_controller_address=params["src_controller_address"],
-                src_job_name=params["src_job_name"],
-                src_engine_id=params["src_engine_id"],
-                src_data_replica_idx=params["src_data_replica_idx"],
-                src_parallelism=params["src_parallelism"],
-                fail_only=True,
-            )
-        else:
-            self.reqs_to_load[request.request_id] = LoadMeta(
-                uuid=params["uuid"],
-                local_block_ids=list(local_block_ids),
-                remote_block_ids=None,
-                remote_host=params["remote_host"],
-                remote_port=params["remote_port"],
-                fail_only=True,
-            )
+        self.reqs_to_load[request.request_id] = LoadMeta(
+            uuid=params["uuid"],
+            source_req_id=params["req_id"],
+            local_block_ids=list(local_block_ids),
+            num_tokens=params["num_tokens"],
+            src_controller_address=params["src_controller_address"],
+            src_job_name=params["src_job_name"],
+            src_engine_id=params["src_engine_id"],
+            src_data_replica_idx=params["src_data_replica_idx"],
+            src_parallelism=params["src_parallelism"],
+            fail_only=True,
+        )
         params["_remote_kv_processed"] = True
 
     def _enqueue_stage3_release(
@@ -2067,7 +1629,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                 request.request_id,
             )
             return
-        self.reqs_to_load[request.request_id] = _Stage3LoadMeta(
+        self.reqs_to_load[request.request_id] = LoadMeta(
             uuid=uuid,
             source_req_id=source_req_id,
             local_block_ids=[],
@@ -2094,7 +1656,13 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
     ) -> TPUConnectorMetadata:
         if scheduler_output is not None and self._stage3_register_ahead_enabled():
             self._stage3_register_ahead(scheduler_output)
-        meta = super().build_connector_meta(scheduler_output)
+        meta = TPUConnectorMetadata()
+        if self.is_producer:
+            meta.reqs_to_send = self.reqs_to_send
+            self.reqs_to_send = {}
+        else:
+            meta.reqs_to_load = self.reqs_to_load
+            self.reqs_to_load = {}
         if self.reqs_to_release:
             meta.reqs_to_release, self.reqs_to_release = self.reqs_to_release, {}
         return meta
@@ -2111,9 +1679,9 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         the dedup record or, when it does not match, releases it.
 
         Block tables are accumulated from the scheduler output the way the
-        workers accumulate theirs: a new request's table is taken whole, a
-        cached request appends its new blocks per group, and a resumed
-        request replaces its table.
+        workers accumulate theirs: a new request's table is taken whole and a
+        cached request appends its new blocks per group. A resumed request
+        arrives as a new one.
         """
         for req_id in scheduler_output.preempted_req_ids or ():
             self._stage3_block_tables.pop(req_id, None)
@@ -2131,11 +1699,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         cached = scheduler_output.scheduled_cached_reqs
         for index, req_id in enumerate(cached.req_ids):
             new_block_ids = cached.new_block_ids[index]
-            if req_id in cached.resumed_req_ids:
-                tables[req_id] = [
-                    list(group_ids) for group_ids in (new_block_ids or ())
-                ]
-            elif new_block_ids is not None and req_id in tables:
+            if new_block_ids is not None and req_id in tables:
                 for group, group_ids in zip(tables[req_id], new_block_ids):
                     group.extend(group_ids)
             computed_before[req_id] = int(cached.num_computed_tokens[index])
@@ -2178,8 +1742,6 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         mamba_block_ids: list[list[int]] | None = None,
         group_block_ids: list[list[int]] | None = None,
     ) -> tuple[bool, dict[str, Any] | None]:
-        if not _use_raiden_stage3_transport():
-            return super().request_finished(request, block_ids)
         req_id = request.request_id
         early_uuid = self._stage3_early_sends.get(req_id)
         self._stage3_early_requests.pop(req_id, None)
@@ -2258,7 +1820,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         if isinstance(finish_params, dict) and bool(
             finish_params.get("_p_side_truncated")
         ):
-            # The producer already dropped one token; N-1 is already applied.
+            # The producer already stopped at the published handoff prefix.
             # It also makes num_tokens equal computed_tokens, which the
             # sliding-window skip needs: the allocator freed against
             # computed_tokens, and any other value picks a different page
@@ -2319,30 +1881,31 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             if group_block_ids
             else self.block_size
         )
+        cp_size = pcp_size * int(parallel_config.decode_context_parallel_size)
 
         def _normalize(ids: Sequence[int], page_tokens: int) -> tuple[int, ...] | None:
             normalized = self._stage3_normalize_producer_blocks(
                 ids,
                 num_tokens=num_tokens,
                 page_tokens=page_tokens,
-                pcp_size=pcp_size,
+                pcp_size=cp_size,
             )
             if normalized is None:
-                scheduler_block_tokens = page_tokens * pcp_size
+                scheduler_block_tokens = page_tokens * cp_size
                 expected = (
                     num_tokens + scheduler_block_tokens - 1
                 ) // scheduler_block_tokens
                 logger.error(
-                    "Stage-3 producer block IDs must cover every PCP scheduler "
+                    "Stage-3 producer block IDs must cover every scheduler "
                     "block, including the partial tail: req_id=%s blocks=%d, "
-                    "expected=%d, num_tokens=%d, page_tokens=%d, pcp_size=%d; "
+                    "expected=%d, num_tokens=%d, page_tokens=%d, cp_size=%d; "
                     "skipping the transfer",
                     request.request_id,
                     len(tuple(ids)),
                     expected,
                     num_tokens,
                     page_tokens,
-                    pcp_size,
+                    cp_size,
                 )
             return normalized
 
@@ -2411,13 +1974,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             raise ValueError("TPU_RAIDEN_ENGINE_ID must not be empty")
         if src_parallelism <= 0:
             raise ValueError("TPU_RAIDEN_TRANSFER_PARALLELISM must be positive")
-        if _use_raiden_dsv4_admission():
-            if src_parallelism != 1:
-                raise ValueError(
-                    "Stage-3 DSv4 producer transfer parallelism must be 1 "
-                    f"under DP attention; got {src_parallelism}"
-                )
-        elif _uses_tp_stage3_source(self.vllm_config):
+        if _uses_tp_stage3_source(self.vllm_config):
             tp_size = int(parallel_config.tensor_parallel_size or 1)
             if src_parallelism != tp_size:
                 raise ValueError(
@@ -2488,7 +2045,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                 mamba_block_ids, self._stage3_mamba_num_speculative_blocks
             )
         uuid = get_uuid()
-        now = time.perf_counter()
+        now = time.time()
         expiration_time = now + dist_utils.get_p2p_wait_pull_timeout()
         self.reqs_to_send[request.request_id] = SendMeta(
             uuid=uuid,
@@ -2497,6 +2054,9 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             num_tokens=num_tokens,
             mamba_state_block_ids=mamba_state_block_ids,
             group_block_ids=normalized_group_block_ids,
+            next_prompt_token_id=(request.kv_transfer_params or {}).get(
+                "_p_side_next_prompt_token_id"
+            ),
             registered_ahead=ahead,
         )
         params: dict[str, Any] = {
@@ -2511,6 +2071,8 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             "dst_tp_size": _raiden_dst_shards(),
             "dst_dcp_size": _raiden_dst_dcp_size(self.vllm_config),
         }
+        if self._send_completion_enabled:
+            params["kv_transfer_pending"] = True
         if _use_raiden_glm_admission() and params["dst_dcp_size"] > 1:
             params["dst_interleave_size"] = _raiden_dst_interleave_tokens(
                 self.vllm_config
@@ -2537,9 +2099,6 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             self._stage3_finished_sends.pop(req_id, None)
 
     def get_finished_count(self) -> int:
-        if not _use_raiden_stage3_transport():
-            # Preserve the legacy connector's model-runner-world aggregation.
-            return 0
         parallel_config = self.vllm_config.parallel_config
         if not self.is_producer:
             return int(
@@ -2557,27 +2116,38 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
 
 
 class TPURaidenConnectorWorker:
-    """Worker-side integration for the opt-in Raiden transfer backend.
+    """Worker-side integration for the Raiden Stage-3 transfer backend.
 
     Python owns vLLM request metadata only. Raiden C++ owns host slots, D2H,
     H2H, H2D, readiness, and completion state.
     """
 
+    # Whether this worker drains the process-wide Raiden C++ sample buffer in
+    # `get_kv_connector_stats`. Every drain resets the buffer, so exactly one
+    # connector per process may drain it; `TPUMultiConnector` keeps ownership
+    # on `TPUConnector` on workers so `TpuKVConnectorStats` remains available
+    # for `TPUModelRunner` stage timings on every TP rank.
+    owns_raiden_telemetry_drain: bool = True
+
     def __init__(self, vllm_config: VllmConfig):
         self.vllm_config = vllm_config
+        assert vllm_config.kv_transfer_config is not None
         self.config = vllm_config.kv_transfer_config
         self.is_producer = self.config.is_kv_producer
         self._stage3_kimi = _is_kimi(vllm_config)
+        self._pd_send_results = (
+            RaidenSendResults() if send_completion_enabled(vllm_config) else None
+        )
+        self._pending_failed_recving: set[str] = set()
+        self._pending_failed_block_ids: set[int] = set()
         self.runner: TPUModelRunner | None = None
-        self.node_id = dist_utils.get_node_id()
-        self.tp_rank = get_tensor_model_parallel_rank()
+        self.tp_rank: int = get_tensor_model_parallel_rank()
         self.tp_size = get_tensor_model_parallel_world_size()
         self.dp_rank: int = (
             vllm_config.parallel_config.data_parallel_rank
             if vllm_config.parallel_config
             else 0
         )
-        self.host_ip = dist_utils.get_host_ip()
         self.kv_transfer_port = int(dist_utils.get_kv_transfer_port()) + (
             2 * self.dp_rank * self.tp_size
         )
@@ -2585,6 +2155,11 @@ class TPURaidenConnectorWorker:
         self.named_kv_caches: dict[str, Any] | None = None
         self._raiden_admission_summary: dict[str, Any] | None = None
         self._raiden_manifest: Any | None = None
+        # Bounded-staging sub-transfer window: full-attention destination
+        # pages one sub-transfer may carry (0 = whole request). Derived at
+        # pool admission from TPU_RAIDEN_POOL_STAGING_BUDGET_MB /
+        # _WINDOW_BLOCKS; requested from the source controller per load.
+        self._stage3_fa_window_blocks = 0
         self._raiden_layout_fingerprint: str | None = None
         self._raiden_layout_fingerprint_payload: dict[str, Any] | None = None
         self._raiden_controller_facade: Any | None = None
@@ -2601,10 +2176,8 @@ class TPURaidenConnectorWorker:
         self._stage3_reported_sends: set[str] = set()
         self._stage3_submitted_loads: dict[str, int] = {}
         self._stage3_submitted_load_tokens: dict[str, int] = {}
-        self._stage3_submitted_load_metas: dict[str, _Stage3LoadMeta] = {}
+        self._stage3_submitted_load_metas: dict[str, LoadMeta] = {}
         self._stage3_load_start_times: dict[str, float] = {}
-        self._legacy_registered_sends: set[str] = set()
-        self._legacy_submitted_loads: set[str] = set()
         # Consumer-side facades for the producers' controllers, keyed by
         # controller address: the consumer coordinates each load with the
         # SOURCE controller directly (it plans, arms this worker, and
@@ -2625,7 +2198,13 @@ class TPURaidenConnectorWorker:
         # native terminal (or was cancelled unclaimed) and is drained into
         # the scheduler report exactly once.
         self._stage3_send_outcomes: dict[str, str] = {}
-        # req_id -> next registry status probe time (perf_counter seconds).
+        # Cancelled/expired sends held until native D2H/push ops settle
+        # (engine.cancel(uuid) == True).
+        self._stage3_draining_sends: dict[str, str] = {}
+        self._stage3_draining_send_since: dict[str, float] = {}
+        self._stage3_draining_send_logged: set[str] = set()
+        self._stage3_cancel_send_error_logged: set[str] = set()
+        # req_id -> next registry status probe time (Unix seconds).
         self._stage3_status_probe_next: dict[str, float] = {}
         # vLLM independently randomizes the internal request ID on the
         # prefill and decode engines. D5 and the controller/native transfer
@@ -2640,14 +2219,21 @@ class TPURaidenConnectorWorker:
         # completed safely.
         self._stage3_terminal_loads: set[str] = set()
         self._stage3_finished_loads_pending_cleanup: set[str] = set()
-        # A controller RPC can fail after the receiver has been armed and
-        # sibling pushes have started. Such requests stay pending until the
-        # native manager reports a terminal state, or until a full manager
-        # timeout has elapsed after the RPC returned.
-        self._stage3_pending_controller_failures: dict[str, float] = {}
+        # Both accepted and uncertain submissions can have an armed receiver.
+        self._stage3_receive_waits: dict[str, _Stage3ReceiveWait] = {}
+        # Cancelled/timed-out receives held until native H2D DMA settles
+        # (engine.cancel(uuid) == True).
+        self._stage3_draining_cancelled_loads: dict[str, int | None] = {}
+        self._stage3_draining_cancelled_load_since: dict[str, float] = {}
+        self._stage3_draining_cancelled_load_logged: set[str] = set()
+        self._stage3_cancel_receive_error_logged: set[str] = set()
         # Loads parked for per-step re-attempt while their producer
         # request-block registrations are in flight (_Stage3PendingSubmit).
         self._stage3_pending_submits: dict[str, _Stage3PendingSubmit] = {}
+        self._stage3_send_park_enabled = _stage3_send_park_enabled(
+            vllm_config, self.is_producer
+        )
+        self._stage3_parked_sends: _Stage3ParkedSends | None = None
         # Collective membership stays identical on every TP rank, including
         # while the leader is between registration retries. Only the leader
         # owns submit tasks, retry clocks and controller RPC deadlines.
@@ -2692,34 +2278,42 @@ class TPURaidenConnectorWorker:
             and not dist_utils.get_raiden_inline_load()
         )
         self.transfer_stats = TpuKVConnectorStats()
-        dist_utils.configure_raiden_telemetry()
+        self._raiden_telemetry_backends = dist_utils.get_raiden_telemetry_backends(
+            vllm_config
+        )
+        self._worker_telemetry_rank = dist_utils.get_raiden_worker_telemetry_rank(
+            vllm_config
+        )
+        dist_utils.configure_raiden_telemetry(backends=self._raiden_telemetry_backends)
         logger.info(
-            "TPURaidenConnectorWorker --> init | ip=%s | base_port=%s | "
-            "is_producer=%s | node_id=%s | tp_rank=%d | tp_size=%d | dp_rank=%d",
-            self.host_ip,
+            "TPURaidenConnectorWorker --> init | base_port=%s | "
+            "is_producer=%s | tp_rank=%d | tp_size=%d | dp_rank=%d",
             self.kv_transfer_port,
             self.is_producer,
-            self.node_id,
             self.tp_rank,
             self.tp_size,
             self.dp_rank,
         )
 
     def _get_raiden_stats(self):
-        # Get metrics from raiden library
-        try:
-            telemetry = dist_utils.get_raiden_telemetry_module()
-            raiden_samples = {}
-            if telemetry is not None:
-                if hasattr(telemetry, "get_and_reset_metric_samples"):
-                    raiden_samples = telemetry.get_and_reset_metric_samples()
-
-                for metric_name, values in raiden_samples.items():
-                    if metric_name not in self.transfer_stats.data:
-                        self.transfer_stats.data[metric_name] = []
-                    self.transfer_stats.data[metric_name].extend(values)
-        except Exception as e:
-            logger.warning("Failed to collect TPU Raiden C++ telemetry: %s", e)
+        # Drain buffered metrics from the Raiden C++ library when buffered
+        # telemetry is active and this worker owns the drain.
+        if not self.owns_raiden_telemetry_drain:
+            return
+        backends = getattr(self, "_raiden_telemetry_backends", None)
+        if hasattr(self, "_worker_telemetry_rank"):
+            worker_rank = self._worker_telemetry_rank
+        else:
+            worker_rank = dist_utils.get_raiden_worker_telemetry_rank(
+                getattr(self, "vllm_config", None)
+            )
+        for metric_name, values in dist_utils.drain_raiden_metric_samples(
+            backends=backends,
+            worker_rank=worker_rank,
+        ).items():
+            if metric_name not in self.transfer_stats.data:
+                self.transfer_stats.data[metric_name] = []
+            self.transfer_stats.data[metric_name].extend(values)
 
     def get_kv_connector_stats(self) -> KVConnectorStats | None:
         self._get_raiden_stats()
@@ -2727,17 +2321,12 @@ class TPURaidenConnectorWorker:
         # Instrument corresponding queue lengths
         if self.tp_rank == 0:
             if self.is_producer:
-                prefill_queue_len = (
+                self.transfer_stats.record_prefill_queue_length(
                     len(self._stage3_registered_sends)
-                    if self._raiden_stage3_enabled()
-                    else len(self._legacy_registered_sends)
                 )
-                self.transfer_stats.record_prefill_queue_length(prefill_queue_len)
             else:
-                decode_queue_len = (
-                    len(self._stage3_submitted_loads) - len(self._stage3_terminal_loads)
-                    if self._raiden_stage3_enabled()
-                    else len(self._legacy_submitted_loads)
+                decode_queue_len = len(self._stage3_submitted_loads) - len(
+                    self._stage3_terminal_loads
                 )
                 self.transfer_stats.record_decode_queue_length(decode_queue_len)
 
@@ -2747,78 +2336,44 @@ class TPURaidenConnectorWorker:
 
     def register_runner(self, runner: TPUModelRunner) -> None:
         self.runner = runner
-        manager_enabled = bool(tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER)
-        qwen_admission = manager_enabled and tpu_envs.TPU_RAIDEN_QWEN35_ADMISSION
-        kimi_admission = manager_enabled and tpu_envs.TPU_RAIDEN_KIMIK3_ADMISSION
-        glm_admission = _use_raiden_glm_admission()
-        dsv4_admission = _use_raiden_dsv4_admission()
-        selected = [
-            name
-            for name, enabled in (
-                ("TPU_RAIDEN_QWEN35_ADMISSION", qwen_admission),
-                ("TPU_RAIDEN_KIMIK3_ADMISSION", kimi_admission),
-                ("TPU_RAIDEN_GLM_ADMISSION", glm_admission),
-                ("TPU_RAIDEN_DSV4_ADMISSION", dsv4_admission),
-            )
-            if enabled
-        ]
-        if len(selected) > 1:
-            raise RuntimeError(f"{' and '.join(selected)} are mutually exclusive")
-        if self._raiden_stage3_enabled() and not selected:
-            raise RuntimeError(
-                "TPU_KV_RESHARD_TRANSPORT=raiden requires explicit pool "
-                "admission (TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 and one of "
-                "TPU_RAIDEN_QWEN35_ADMISSION=1, TPU_RAIDEN_KIMIK3_ADMISSION=1, "
-                "TPU_RAIDEN_GLM_ADMISSION=1 or TPU_RAIDEN_DSV4_ADMISSION=1)"
-            )
-        if kimi_admission and not self._stage3_kimi:
-            raise ValueError(
-                "TPU_RAIDEN_KIMIK3_ADMISSION requires "
-                "KimiK3ForConditionalGeneration or "
-                "KimiLinearForCausalLM"
-            )
-        if kimi_admission and _use_per_layer_pool_tags():
-            raise ValueError("Kimi K3 does not support TPU_RAIDEN_POOL_TAGS_PER_LAYER")
-        if self._stage3_kimi and (qwen_admission or glm_admission or dsv4_admission):
-            raise ValueError(
-                "Kimi K3 requires TPU_RAIDEN_KIMIK3_ADMISSION=1; "
-                "Qwen, GLM and DSv4 admission cannot admit Kimi"
-            )
-        if qwen_admission or kimi_admission:
+        admission = validate_raiden_pd_config(
+            self.vllm_config,
+            tp_size_fallback=self.tp_size,
+            seq_on_lane=_raiden_seq_on_lane_layout(),
+        )
+        if admission in (
+            "TPU_RAIDEN_QWEN35_ADMISSION",
+            "TPU_RAIDEN_KIMIK3_ADMISSION",
+        ):
             self._admit_raiden_hybrid_kv_cache(runner)
             return
-        if glm_admission:
+        if admission == "TPU_RAIDEN_GLM_ADMISSION":
             self._admit_raiden_glm_kv_cache(runner)
             return
-        if dsv4_admission:
-            self._admit_raiden_dsv4_kv_cache(runner)
-            return
-        self._ensure_raiden_transfer_engine()
+        assert admission == "TPU_RAIDEN_DSV4_ADMISSION"
+        self._admit_raiden_dsv4_kv_cache(runner)
 
-    @staticmethod
-    def _raiden_stage3_enabled() -> bool:
-        return _use_raiden_stage3_transport()
+    def _require_reshard_controller_address(self) -> str:
+        """Hosts the reshard store if asked and returns this rank's controller."""
+        self._maybe_host_reshard_store()
+        controller_address = _resolved_reshard_controller_address(self.dp_rank)
+        if not controller_address:
+            raise ValueError(
+                "TPU_RAIDEN_CONTROLLER_ADDRESS is required for Raiden KV transfer"
+            )
+        return controller_address
 
     def _admit_raiden_hybrid_kv_cache(self, runner: TPUModelRunner) -> None:
         """Construct the Raiden engine over the model's hybrid pools."""
         if self._raiden_transfer_engine is not None:
             return
 
-        stage3_enabled = self._raiden_stage3_enabled()
         topology = self._raiden_hybrid_admission_topology()
         head_geometry = None if self._stage3_kimi else self._gdn_head_geometry()
-        if stage3_enabled and self.is_producer and head_geometry is not None:
+        if self.is_producer and head_geometry is not None:
             self._validate_gdn_transfer_geometry(head_geometry)
             _raiden_dst_dcp_size(self.vllm_config)
-        controller_address = ""
-        if stage3_enabled:
-            self._maybe_host_reshard_store()
-            controller_address = _resolved_reshard_controller_address(self.dp_rank)
-            if not controller_address:
-                raise ValueError(
-                    "TPU_RAIDEN_CONTROLLER_ADDRESS is required when "
-                    "TPU_KV_RESHARD_TRANSPORT=raiden"
-                )
+        controller_address = self._require_reshard_controller_address()
 
         from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 
@@ -2829,28 +2384,43 @@ class TPURaidenConnectorWorker:
                 "Raiden pool admission requires "
                 "register_kv_caches() before register_runner()"
             )
+        assert runner.kv_cache_config is not None
         kv_cache_groups = tuple(runner.kv_cache_config.kv_cache_groups or ())
         raw_tensors = tuple(runner.kv_cache_raw_tensors or ())
 
         mamba_group_ordinal_by_layer = None
-        if stage3_enabled:
-            group_ordinals: dict[str, int] = {}
-            ordinal = 0
-            for group in kv_cache_groups:
-                if not isinstance(group.kv_cache_spec, MambaSpec):
-                    continue
-                for layer_name in group.layer_names:
-                    group_ordinals[layer_name] = ordinal
-                ordinal += 1
-            if group_ordinals:
-                mamba_group_ordinal_by_layer = group_ordinals
-                self._stage3_state_group_count = ordinal
+        group_ordinals: dict[str, int] = {}
+        ordinal = 0
+        for group in kv_cache_groups:
+            if not any(is_mamba_entry(entry) for entry in group_leaf_entries(group)):
+                continue
+            for layer_name in group.layer_names:
+                group_ordinals[layer_name] = ordinal
+            ordinal += 1
+        if group_ordinals:
+            mamba_group_ordinal_by_layer = group_ordinals
+            self._stage3_state_group_count = ordinal
         manifest_args = dict(
             named_kv_caches=named_kv_caches,
             kv_cache_groups=kv_cache_groups,
             raw_tensors=raw_tensors,
             mamba_group_ordinal_by_layer=mamba_group_ordinal_by_layer,
         )
+        # The MTP draft's attention layers order and tag after the target's
+        # layers, so `mtp.layers.0` never collides with `model.layers.0`.
+        from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+
+        layer_index_by_name: dict[str, int] = {}
+        drafter = getattr(runner, "drafter", None)
+        if isinstance(drafter, Eagle3Proposer) and drafter._draft_attn_layer_names:
+            num_hidden_layers = self._model_config_int("num_hidden_layers", 0)
+            for name in drafter._draft_attn_layer_names:
+                index = rpm.layer_index_from_name(name)
+                if index is None:
+                    raise ValueError(
+                        f"draft attention layer has no layer index: {name}"
+                    )
+                layer_index_by_name[name] = num_hidden_layers + index
         if self._stage3_kimi:
             if runner.bm_pool_layout is not None:
                 raise NotImplementedError(
@@ -2884,6 +2454,7 @@ class TPURaidenConnectorWorker:
                     **manifest_args,
                     per_layer_tags=_use_per_layer_pool_tags(),
                     gdn_geometry=gdn_geometry,
+                    layer_index_by_name=layer_index_by_name,
                 )
             else:
                 manifest = rpm.build_qwen35_pool_manifest(
@@ -2891,6 +2462,7 @@ class TPURaidenConnectorWorker:
                     per_layer_tags=_use_per_layer_pool_tags(),
                     gdn_geometry=gdn_geometry,
                     block_major=runner.bm_pool_layout,
+                    layer_index_by_name=layer_index_by_name,
                 )
         # Hard-fail before manager construction if the pools point at storage
         # that the model kernels do not actually use.
@@ -2902,7 +2474,7 @@ class TPURaidenConnectorWorker:
         rpm.materialize_storages(manifest)
 
         storages = list(manifest.storages)
-        engine = self._construct_raiden_transfer_engine(storages, num_slots=1)
+        engine = self._construct_raiden_transfer_engine(storages)
         logger.info(
             "TPURaidenConnectorWorker rank%d --> registering %d pools "
             "with transfer engine",
@@ -2915,24 +2487,22 @@ class TPURaidenConnectorWorker:
             self.tp_rank,
         )
 
-        if stage3_enabled:
-            logger.info(
-                "TPURaidenConnectorWorker rank%d --> "
-                "registering stage3 work unit with %s",
-                self.tp_rank,
-                controller_address,
-            )
-            registration = self._register_raiden_stage3_work_unit(
-                engine=engine,
-                manifest=manifest,
-                controller_address=controller_address,
-            )
-            summary["stage3_registration"] = registration
-            logger.info(
-                "TPURaidenConnectorWorker rank%d --> stage3 work unit "
-                "registered successfully",
-                self.tp_rank,
-            )
+        logger.info(
+            "TPURaidenConnectorWorker rank%d --> registering stage3 work unit with %s",
+            self.tp_rank,
+            controller_address,
+        )
+        registration = self._register_raiden_stage3_work_unit(
+            engine=engine,
+            manifest=manifest,
+            controller_address=controller_address,
+        )
+        summary["stage3_registration"] = registration
+        logger.info(
+            "TPURaidenConnectorWorker rank%d --> stage3 work unit "
+            "registered successfully",
+            self.tp_rank,
+        )
 
         self._raiden_transfer_engine = engine
         self._raiden_manifest = manifest
@@ -3002,17 +2572,7 @@ class TPURaidenConnectorWorker:
         (MLA latent + DSA indexer)."""
         if self._raiden_transfer_engine is not None:
             return
-        if not self._raiden_stage3_enabled():
-            raise RuntimeError(
-                "TPU_RAIDEN_GLM_ADMISSION requires TPU_KV_RESHARD_TRANSPORT=raiden"
-            )
-        self._maybe_host_reshard_store()
-        controller_address = _resolved_reshard_controller_address(self.dp_rank)
-        if not controller_address:
-            raise ValueError(
-                "TPU_RAIDEN_CONTROLLER_ADDRESS is required when "
-                "TPU_KV_RESHARD_TRANSPORT=raiden"
-            )
+        controller_address = self._require_reshard_controller_address()
 
         from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 
@@ -3040,7 +2600,7 @@ class TPURaidenConnectorWorker:
         rpm.materialize_storages(manifest)
 
         storages = list(manifest.storages)
-        engine = self._construct_raiden_transfer_engine(storages, num_slots=1)
+        engine = self._construct_raiden_transfer_engine(storages)
         summary = self._register_raiden_pools(
             engine,
             manifest,
@@ -3094,14 +2654,15 @@ class TPURaidenConnectorWorker:
             )
 
     def _raiden_glm_admission_topology(self) -> str:
-        """Validates the one supported topology. Anything else fails closed here."""
+        """Validates the supported topologies. Anything else fails closed here."""
         parallel_config = self.vllm_config.parallel_config
         pcp_size = int(parallel_config.prefill_context_parallel_size or 1)
         tp_size = int(self.tp_size)
         dp_size = int(parallel_config.data_parallel_size or 1)
         supported = (
             "Raiden GLM admission supports prefill tp{N}/dp1 -> decode tp1/dp{M}, "
-            "and prefill pp{N}/tp1 -> decode tp{M}/dcp{M}/dp1"
+            "prefill pp{N}/tp1 -> decode tp{M}/dcp{M}/dp1, and prefill "
+            "tp{N}/dcp{N}/dp1 -> decode tp{N}/dcp{N}/dp1 at the same interleave"
         )
         if pcp_size != 1:
             raise ValueError(
@@ -3114,6 +2675,8 @@ class TPURaidenConnectorWorker:
                     f"tensor_parallel_size={tp_size}, "
                     f"data_parallel_size={dp_size}"
                 )
+            if int(parallel_config.decode_context_parallel_size) > 1:
+                return self._glm_dcp_producer_topology(supported)
             if _raiden_dst_dcp_size(self.vllm_config) > 1:
                 self._validate_glm_dcp_destination(supported)
             return f"tp{tp_size}_prefill"
@@ -3138,6 +2701,45 @@ class TPURaidenConnectorWorker:
             )
         return f"dp{dp_size}_decode"
 
+    def _glm_dcp_producer_topology(self, supported: str) -> str:
+        """Validates a DCP producer, which holds a token shard per rank."""
+        parallel_config = self.vllm_config.parallel_config
+        tp_size = int(self.tp_size)
+        dcp_size = int(parallel_config.decode_context_parallel_size)
+        interleave = int(parallel_config.cp_kv_cache_interleave_size)
+        if _engine_is_pipeline(self.vllm_config) or tp_size != dcp_size:
+            raise ValueError(
+                f"{supported}; a DCP producer needs tensor_parallel_size == "
+                "decode_context_parallel_size and no pipeline parallelism, got "
+                f"pipeline_parallel_size={_pipeline_parallel_size(self.vllm_config)}, "
+                f"tensor_parallel_size={tp_size}, "
+                f"decode_context_parallel_size={dcp_size}"
+            )
+        dst_dcp_size = _raiden_dst_dcp_size(self.vllm_config)
+        dst_shards = _raiden_dst_shards()
+        dst_interleave = _raiden_dst_interleave_tokens(self.vllm_config)
+        if (
+            dst_dcp_size != dcp_size
+            or dst_shards != dcp_size
+            or dst_interleave != interleave
+        ):
+            raise ValueError(
+                f"{supported}; a DCP producer needs the destination's DCP size, "
+                "TP size and interleave to equal its own: set "
+                f"destination_decode_context_parallel_size={dcp_size}, "
+                f"TPU_RAIDEN_DST_SHARDS={dcp_size} and "
+                f"destination_cp_kv_cache_interleave_size={interleave}, got "
+                f"{dst_dcp_size}, {dst_shards} and {dst_interleave}"
+            )
+        from vllm_torchtpu.distributed.dcp import get_dcp_rank
+
+        if get_dcp_rank() != self.tp_rank:
+            raise ValueError(
+                "Raiden GLM DCP producer requires dcp_rank == tp_rank: "
+                f"dcp_rank={get_dcp_rank()}, tp_rank={self.tp_rank}"
+            )
+        return f"tp{tp_size}dcp{dcp_size}_prefill"
+
     def _validate_glm_dcp_destination(self, supported: str) -> None:
         dst_dcp_size = _raiden_dst_dcp_size(self.vllm_config)
         if not _engine_is_pipeline(self.vllm_config) or self.tp_size != 1:
@@ -3156,12 +2758,14 @@ class TPURaidenConnectorWorker:
             )
         interleave = _raiden_dst_interleave_tokens(self.vllm_config)
         page_tokens = int(self.vllm_config.cache_config.block_size)
-        # Every GLM cache row packs at most one 32-bit word's worth of tokens.
-        if page_tokens % interleave or interleave % 4:
+        # SparseCore RoPE packs eight 64-byte tokens per 512-byte row;
+        # TensorCore caches and the DSA indexer pack four tokens per row.
+        min_interleave = 8 if tpu_envs.TPU_SPARSE_MLA_ROPE_LAYOUT == "sparsecore" else 4
+        if page_tokens % interleave or interleave % min_interleave:
             raise ValueError(
                 "destination_cp_kv_cache_interleave_size must be a multiple "
-                f"of 4 that divides the page: interleave={interleave}, "
-                f"page_tokens={page_tokens}"
+                f"of {min_interleave} that divides the page: "
+                f"interleave={interleave}, page_tokens={page_tokens}"
             )
 
     def _admit_raiden_dsv4_kv_cache(self, runner: TPUModelRunner) -> None:
@@ -3174,21 +2778,13 @@ class TPURaidenConnectorWorker:
         """
         if self._raiden_transfer_engine is not None:
             return
-        if not self._raiden_stage3_enabled():
-            raise RuntimeError(
-                "TPU_RAIDEN_DSV4_ADMISSION requires TPU_KV_RESHARD_TRANSPORT=raiden"
-            )
-        self._maybe_host_reshard_store()
-        controller_address = _resolved_reshard_controller_address(self.dp_rank)
-        if not controller_address:
-            raise ValueError(
-                "TPU_RAIDEN_CONTROLLER_ADDRESS is required when "
-                "TPU_KV_RESHARD_TRANSPORT=raiden"
-            )
+        controller_address = self._require_reshard_controller_address()
 
         from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 
-        topology = self._raiden_dsv4_admission_topology()
+        topology = raiden_dsv4_admission_topology(
+            self.vllm_config, is_producer=self.is_producer
+        )
         role = "kv_producer" if self.is_producer else "kv_consumer"
         named_kv_caches = self.named_kv_caches
         if not named_kv_caches:
@@ -3196,6 +2792,7 @@ class TPURaidenConnectorWorker:
                 "Raiden pool admission requires "
                 "register_kv_caches() before register_runner()"
             )
+        assert runner.kv_cache_config is not None
         kv_cache_groups = tuple(runner.kv_cache_config.kv_cache_groups or ())
         raw_tensors = tuple(runner.kv_cache_raw_tensors or ())
 
@@ -3212,7 +2809,7 @@ class TPURaidenConnectorWorker:
         rpm.materialize_storages(manifest)
 
         storages = list(manifest.storages)
-        engine = self._construct_raiden_transfer_engine(storages, num_slots=1)
+        engine = self._construct_raiden_transfer_engine(storages)
         summary = dict(engine.register_pools(manifest.pool_dicts()))
 
         registration = self._register_raiden_stage3_work_unit(
@@ -3295,9 +2892,7 @@ class TPURaidenConnectorWorker:
                 _Stage3Dsv4Pool(
                     tag=tag,
                     plan_position=position,
-                    page_tokens=int(
-                        kv_cache_groups[group_index].kv_cache_spec.block_size
-                    ),
+                    page_tokens=group_block_size(kv_cache_groups[group_index]),
                     live_bytes_per_block=int(geometry[tag]["live_bytes_per_block"]),
                     row_bytes=int(region.unit_bytes),
                 )
@@ -3307,44 +2902,31 @@ class TPURaidenConnectorWorker:
         self._stage3_dsv4_transfer_groups = transfer_groups
         return tuple(pools)
 
-    def _raiden_dsv4_admission_topology(self) -> str:
-        """Step 1: P and D run the same DP-attention sharding, so each rank
-        owns whole requests and there is nothing to stripe."""
-        parallel_config = self.vllm_config.parallel_config
-        pcp_size = int(parallel_config.prefill_context_parallel_size or 1)
-        tp_size = int(self.tp_size)
-        dp_size = int(parallel_config.data_parallel_size or 1)
-        if pcp_size != 1 or tp_size != 1:
-            raise ValueError(
-                "Raiden DSv4 admission supports DP attention only "
-                f"(tp1/pcp1); got tensor_parallel_size={tp_size}, "
-                f"prefill_context_parallel_size={pcp_size}"
-            )
-        return f"dp{dp_size}_prefill" if self.is_producer else f"dp{dp_size}_decode"
-
     @staticmethod
     def _measure_raiden_dsv4_layout(
-        manifest: Any,
+        manifest: Any, *, rope_in_graph: bool
     ) -> tuple[str, dict[str, Any]]:
         from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
             measured_dsv4_layout_fingerprint,
         )
 
-        return measured_dsv4_layout_fingerprint(manifest)
+        return measured_dsv4_layout_fingerprint(manifest, rope_in_graph=rope_in_graph)
 
     @staticmethod
     def _measure_raiden_fa_layout(
-        manifest: Any, block_major: bool = False
+        manifest: Any, block_major: bool = False, *, rope_in_graph: bool
     ) -> tuple[str, dict[str, Any]]:
         from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
             measured_fa_layout_fingerprint,
         )
 
-        return measured_fa_layout_fingerprint(manifest, block_major=block_major)
+        return measured_fa_layout_fingerprint(
+            manifest, block_major=block_major, rope_in_graph=rope_in_graph
+        )
 
     @staticmethod
     def _measure_raiden_glm_layout(
-        manifest: Any, page_tokens: int
+        manifest: Any, page_tokens: int, *, rope_in_graph: bool
     ) -> tuple[str, dict[str, Any]]:
         from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
             measured_glm_layout_fingerprint,
@@ -3355,13 +2937,17 @@ class TPURaidenConnectorWorker:
         return measured_glm_layout_fingerprint(
             manifest,
             page_tokens=page_tokens,
+            rope_in_graph=rope_in_graph,
             hash_indexer=not _use_per_layer_pool_tags(),
         )
 
     def _measure_stage3_layout(self, manifest: Any) -> tuple[str, dict[str, Any], int]:
         """Layout identity and page geometry of the admitted model."""
+        rope_in_graph = rope_in_graph_flag.in_graph_enabled(self.vllm_config)
         if _use_raiden_dsv4_admission():
-            fingerprint, payload = self._measure_raiden_dsv4_layout(manifest)
+            fingerprint, payload = self._measure_raiden_dsv4_layout(
+                manifest, rope_in_graph=rope_in_graph
+            )
             # DSv4's roles page at different sizes, so the page_tokens the
             # controller registers is nominal. The real per-tag geometry
             # travels in the fingerprint and in each span registration.
@@ -3392,12 +2978,13 @@ class TPURaidenConnectorWorker:
                 page_tokens=page_tokens,
                 state_fragment_heads=total_heads // source_tp,
                 state_fragments=source_tp // self.tp_size,
+                rope_in_graph=rope_in_graph,
             )
             return fingerprint, payload, page_tokens
         if _use_raiden_glm_admission():
             page_tokens = int(self.vllm_config.cache_config.block_size)
             fingerprint, payload = self._measure_raiden_glm_layout(
-                manifest, page_tokens
+                manifest, page_tokens, rope_in_graph=rope_in_graph
             )
             return fingerprint, payload, page_tokens
         if _raiden_seq_on_lane_layout():
@@ -3406,7 +2993,9 @@ class TPURaidenConnectorWorker:
                 sol_fa_page_tokens,
             )
 
-            fingerprint, payload = measured_sol_layout_fingerprint(manifest)
+            fingerprint, payload = measured_sol_layout_fingerprint(
+                manifest, rope_in_graph=rope_in_graph
+            )
             return fingerprint, payload, sol_fa_page_tokens(manifest)
         from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (
             fa_page_tokens,
@@ -3414,23 +3003,17 @@ class TPURaidenConnectorWorker:
 
         assert self.runner is not None
         fingerprint, payload = self._measure_raiden_fa_layout(
-            manifest, block_major=self.runner.bm_pool_layout is not None
+            manifest,
+            block_major=self.runner.bm_pool_layout is not None,
+            rope_in_graph=rope_in_graph,
         )
         return fingerprint, payload, fa_page_tokens(manifest)
 
     def _validate_stage3_transfer_parallelism(self, transfer_parallelism: int) -> None:
         """The producer must shard the transfer over exactly the rank set its
-        byte-span lowering assumes: TP ranks for GLM and Kimi, a single rank
-        for DSv4, PCP ranks otherwise."""
-        if _use_raiden_dsv4_admission():
-            # DP attention: every rank owns whole requests, so there is one
-            # transfer rank and no page striping.
-            if transfer_parallelism != 1:
-                raise ValueError(
-                    "DSv4 producer transfer parallelism must be 1 under DP "
-                    f"attention; got {transfer_parallelism}"
-                )
-            return
+        byte-span lowering assumes: TP ranks for GLM and Kimi, and PCP * TP
+        ranks otherwise (DSv4 passes the general check because startup
+        validation forces tp1/pcp1/pp1 and parallelism 1)."""
         if _uses_tp_stage3_source(self.vllm_config):
             if transfer_parallelism != self.tp_size:
                 raise ValueError(
@@ -3485,6 +3068,28 @@ class TPURaidenConnectorWorker:
         from tpu_sync.api.torch.kv_cache_manager import KVCacheManager
 
         return KVCacheManager(**kwargs)
+
+    def _raiden_transfer_streams(self) -> int:
+        """TCP streams the producer's transport opens per (pool, peer) push.
+
+        TPU_RAIDEN_TRANSFER_STREAMS decouples the stream fan-out from the
+        source rank count (TPU_RAIDEN_TRANSFER_PARALLELISM); unset or 0
+        keeps the historical one-stream-per-rank coupling, and a larger
+        value is clamped to the rank count, matching the source store's
+        planner default."""
+        parallelism = self._raiden_transfer_parallelism()
+        streams = int(tpu_envs.TPU_RAIDEN_TRANSFER_STREAMS)
+        if streams <= 0:
+            return parallelism
+        if streams > parallelism:
+            logger.warning(
+                "TPU_RAIDEN_TRANSFER_STREAMS=%d exceeds the transfer "
+                "parallelism %d; clamping",
+                streams,
+                parallelism,
+            )
+            return parallelism
+        return streams
 
     def _raiden_transfer_parallelism(self) -> int:
         parallelism = int(tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM)
@@ -3707,9 +3312,7 @@ class TPURaidenConnectorWorker:
         # Store mode: the store is brought up by this engine's rank-0
         # worker in parallel with the peer ranks' init — bounded retry
         # instead of the sidecar era's launcher-ordered readiness.
-        registration_deadline = time.perf_counter() + (
-            120.0 if _reshard_store_mode() else 0.0
-        )
+        registration_deadline = time.time() + (120.0 if _reshard_store_mode() else 0.0)
         while True:
             try:
                 facade.register_work_unit(
@@ -3724,7 +3327,7 @@ class TPURaidenConnectorWorker:
                 )
                 break
             except Exception as exc:  # noqa: BLE001 — retry-or-reraise
-                if time.perf_counter() >= registration_deadline:
+                if time.time() >= registration_deadline:
                     raise
                 logger.info(
                     "Raiden work-unit registration to %s not accepted yet "
@@ -3742,7 +3345,8 @@ class TPURaidenConnectorWorker:
         logger.info(
             "Raiden work unit registered controller=%s unit=%s "
             "data=%s listener=%s page_tokens=%d transfer_rank=%d/%d "
-            "interleave_tokens=%d layout_fingerprint=%s",
+            "interleave_tokens=%d layout_fingerprint=%s "
+            "layout_fingerprint_payload=%s",
             controller_address,
             unit,
             data_address,
@@ -3752,6 +3356,7 @@ class TPURaidenConnectorWorker:
             transfer_parallelism,
             interleave_tokens,
             fingerprint,
+            json.dumps(fingerprint_payload, sort_keys=True),
         )
         return {
             "controller_address": controller_address,
@@ -3809,87 +3414,12 @@ class TPURaidenConnectorWorker:
         return f"tp{tp_size}dp{dp_size}_{role}"
 
     def _raiden_qwen35_admission_topology(self) -> str:
-        parallel_config = self.vllm_config.parallel_config
-        pcp_size = int(parallel_config.prefill_context_parallel_size or 1)
-        tp_size = int(parallel_config.tensor_parallel_size or self.tp_size)
-        dp_size = int(parallel_config.data_parallel_size or 1)
-        pp_size = _pipeline_parallel_size(self.vllm_config)
-        if _raiden_seq_on_lane_layout() and dp_size == pp_size == 1:
-            dcp_size = int(parallel_config.decode_context_parallel_size)
-            if dcp_size <= 0 or tp_size % dcp_size:
-                raise ValueError("DCP size must divide TP size")
-            if self.is_producer and tp_size > 1 and dcp_size == 1:
-                return f"pcp{pcp_size}tp{tp_size}_prefill"
-            if not self.is_producer and pcp_size == 1 and tp_size > 1:
-                return f"tp{tp_size}dcp{dcp_size}_decode"
-        if self.is_producer and pp_size > 1 and pcp_size > 1:
-            # PP x PCP prefill: every stage-local PCP rank is a source unit
-            # (TPU_RAIDEN_TRANSFER_PARALLELISM = PP * PCP) lowering its own
-            # tokens and GDN heads of its stage's layers.
-            # TODO(yinlin): reachable once pp_validation admits context-parallel
-            # stages, i.e. once the pinned torch_tpu builds a stage group's meshes
-            # (google-pytorch/torch_tpu#4387, for a group made standalone).
-            dcp_size = int(parallel_config.decode_context_parallel_size)
-            if (
-                _raiden_seq_on_lane_layout()
-                and tp_size == 1
-                and dp_size == 1
-                and dcp_size == 1
-                and pp_size in (2, 4, 8)
-            ):
-                return f"pp{pp_size}pcp{pcp_size}_prefill"
-            raise ValueError(
-                "Raiden Qwen3.5 admission topology pp{2,4,8}pcp{N}_prefill "
-                "requires the seq-along-lane FA layout "
-                "(VLLM_KV_CACHE_LAYOUT=HND) and kv_producer with "
-                "tensor_parallel_size=1, data_parallel_size=1, "
-                "decode_context_parallel_size=1, pipeline_parallel_size in "
-                f"(2, 4, 8); got prefill_context_parallel_size={pcp_size}, "
-                f"tensor_parallel_size={tp_size}, "
-                f"data_parallel_size={dp_size}, "
-                f"decode_context_parallel_size={dcp_size}, "
-                f"pipeline_parallel_size={pp_size}"
-            )
-        if self.is_producer:
-            if tp_size == 1 and pcp_size == 1 and dp_size == 1 and pp_size in (2, 4, 8):
-                return f"pp{pp_size}_prefill"
-            if tp_size == 1 and pcp_size in (4, 8) and dp_size == 1:
-                return f"pcp{pcp_size}_prefill"
-            if tp_size == 1 and pcp_size == 1 and dp_size in (4, 8, 16):
-                return f"dp{dp_size}_prefill"
-            raise ValueError(
-                "Raiden Qwen3.5 admission topology pcp8_prefill, "
-                "pcp4_prefill, dp8_prefill, dp4_prefill, dp16_prefill, or "
-                "pp{2,4,8}_prefill requires kv_producer with "
-                "tensor_parallel_size=1 and either "
-                "prefill_context_parallel_size in (4, 8), "
-                "data_parallel_size=1; or "
-                "prefill_context_parallel_size=1, "
-                "data_parallel_size in (4, 8, 16); or "
-                "pipeline_parallel_size in (2, 4, 8) alone; got "
-                f"prefill_context_parallel_size={pcp_size}, "
-                f"tensor_parallel_size={tp_size}, "
-                f"data_parallel_size={dp_size}, "
-                f"pipeline_parallel_size={pp_size}"
-            )
-        if tp_size == 1 and pcp_size == 1 and dp_size == 1 and pp_size in (2, 4, 8):
-            return f"pp{pp_size}_decode"
-        if pcp_size != 1 or tp_size not in (1, 2) or dp_size not in (2, 4, 8, 16):
-            raise ValueError(
-                "Raiden Qwen3.5 admission topology dp{N}_decode or "
-                "dp{N}tp2_decode requires kv_consumer with "
-                "prefill_context_parallel_size=1, tensor_parallel_size in "
-                "(1, 2), data_parallel_size in (2, 4, 8, 16); got "
-                f"prefill_context_parallel_size={pcp_size}, "
-                f"tensor_parallel_size={tp_size}, "
-                f"data_parallel_size={dp_size}"
-            )
-        if tp_size > 1:
-            # Head-sharded decode engine: every TP worker is its own
-            # destination unit (transfer_rank = tp_rank) and the producer
-            # routes each KV head shard to it (TPU_RAIDEN_DST_SHARDS).
-            return f"dp{dp_size}tp{tp_size}_decode"
-        return f"dp{dp_size}_decode"
+        return raiden_qwen35_admission_topology(
+            self.vllm_config,
+            is_producer=self.is_producer,
+            tp_size_fallback=self.tp_size,
+            seq_on_lane=_raiden_seq_on_lane_layout(),
+        )
 
     def _model_config_int(self, name: str, default: int) -> int:
         model_config = self.vllm_config.model_config
@@ -3934,7 +3464,7 @@ class TPURaidenConnectorWorker:
         # A sharded pipeline source with a whole number of destination shards
         # per rank fans its heads out, copying Q/K rows to every destination
         # replica (seq_on_lane.lower_gdn_state_fanout_spans_sol).
-        # TODO(yinlin): admit the fan-out for other producers once startup
+        # TODO: admit the fan-out for other producers once startup
         # rejects the shapes the [Q|K|V] conv lowering cannot represent; they
         # keep the refusal below until then.
         if (
@@ -3972,8 +3502,11 @@ class TPURaidenConnectorWorker:
     ) -> None:
         engine = self._ensure_raiden_transfer_engine()
         if self.is_producer:
+            if self._stage3_send_park_enabled:
+                self._process_send_load_parked(metadata)
+                return
             if self.vllm_config.speculative_config is not None and any(
-                getattr(req_meta, "registered_ahead", False) is not True
+                req_meta.registered_ahead is not True
                 for req_meta in metadata.reqs_to_send.values()
             ):
                 # Publishing a source lets Raiden read its pinned buffers
@@ -3987,98 +3520,73 @@ class TPURaidenConnectorWorker:
                 # of that step under the sampled-token copy (sample_tokens),
                 # which the consumer's pull is gated on.
                 synchronize_tensors(self._flattened_kv_cache_tensors(), wait=True)
-            if self._raiden_stage3_enabled():
-                if _use_raiden_dsv4_admission():
-                    self._register_stage3_request_blocks_dsv4(metadata)
-                elif _use_raiden_glm_admission() or _uses_tp_stage3_source(
-                    self.vllm_config
-                ):
-                    self._register_stage3_request_row_spans(metadata)
-                else:
-                    self._register_stage3_request_blocks(metadata)
-                return
-            for req_id, req_meta in metadata.reqs_to_send.items():
-                engine.register_read(req_id, req_meta.uuid, req_meta.local_block_ids)
-                self._legacy_registered_sends.add(str(req_id))
-                logger.debug(
-                    "TPURaidenConnectorWorker rank%d --> registered send "
-                    "req_id=%s uuid=%s blocks=%d",
-                    self.tp_rank,
-                    req_id,
-                    req_meta.uuid,
-                    len(req_meta.local_block_ids),
-                )
+            self._register_stage3_producer_sends(metadata)
             return
 
-        if self._raiden_stage3_enabled():
-            # Inline mode waits for the loads below, so the coordination RPCs
-            # must have run before the wait loop starts polling.
-            self._submit_stage3_loads(metadata, engine, synchronous=wait_for_completion)
-            submitted_loads = set(metadata.reqs_to_load)
-            if wait_for_completion:
-                self._wait_for_recving(submitted_loads)
-                if not report_completion:
-                    self._suppress_done_recving.update(submitted_loads)
-            return
-
-        submitted_loads: set[str] = set()
-        for req_id, req_meta in metadata.reqs_to_load.items():
-            if req_meta.fail_only:
-                local_blocks = list(req_meta.local_block_ids or ())
-                self._load_block_ids[req_id] = local_blocks
-                self._failed_recving.add(req_id)
-                self._failed_block_ids.update(local_blocks)
-                submitted_loads.add(req_id)
-                continue
-            endpoint = self._resolve_remote_endpoint(req_meta)
-            if req_meta.remote_block_ids is None and req_meta.local_block_ids is None:
-                engine.start_read(req_id, req_meta.uuid, endpoint, [], [])
-                if not req_meta.report_completion:
-                    # The request is not WAITING_FOR_REMOTE_KVS on this
-                    # connector (another MultiConnector child may own its
-                    # load); reporting this empty read as finished_recving
-                    # trips the scheduler's is_finished assert or prematurely
-                    # resumes a request whose offload load is still in flight.
-                    self._suppress_done_recving.add(req_id)
-                logger.debug(
-                    "TPURaidenConnectorWorker rank%d --> released remote "
-                    "send req_id=%s uuid=%s endpoint=%s report_completion=%s",
-                    self.tp_rank,
-                    req_id,
-                    req_meta.uuid,
-                    endpoint,
-                    req_meta.report_completion,
-                )
-                continue
-            if req_meta.remote_block_ids is None or req_meta.local_block_ids is None:
-                raise ValueError(
-                    "TPURaidenConnector load metadata must contain both "
-                    "remote and local block ids, or neither"
-                )
-
-            remote_blocks = req_meta.remote_block_ids
-            local_blocks = req_meta.local_block_ids
-            engine.start_read(
-                req_id, req_meta.uuid, endpoint, remote_blocks, local_blocks
-            )
-            logger.debug(
-                "TPURaidenConnectorWorker rank%d --> submitted load "
-                "req_id=%s uuid=%s endpoint=%s remote_blocks=%d "
-                "local_blocks=%d",
-                self.tp_rank,
-                req_id,
-                req_meta.uuid,
-                endpoint,
-                len(remote_blocks),
-                len(local_blocks),
-            )
-            submitted_loads.add(req_id)
-            self._legacy_submitted_loads.add(str(req_id))
-            self._load_block_ids[req_id] = list(local_blocks)
+        # Inline mode waits for the loads below, so the coordination RPCs
+        # must have run before the wait loop starts polling.
+        self._submit_stage3_loads(metadata, engine, synchronous=wait_for_completion)
+        # A release-only entry arms no receiver and reports (or not) by
+        # its own report_completion.
+        submitted_loads = {
+            req_id
+            for req_id, req_meta in metadata.reqs_to_load.items()
+            if not req_meta.release_only
+        }
         if wait_for_completion:
             self._wait_for_recving(submitted_loads)
             if not report_completion:
                 self._suppress_done_recving.update(submitted_loads)
+
+    def _register_stage3_producer_sends(self, metadata: TPUConnectorMetadata) -> None:
+        if _use_raiden_dsv4_admission():
+            self._register_stage3_request_blocks_dsv4(metadata)
+        elif _use_raiden_glm_admission() or _uses_tp_stage3_source(self.vllm_config):
+            self._register_stage3_request_row_spans(metadata)
+        else:
+            self._register_stage3_request_blocks(metadata)
+
+    def _process_send_load_parked(self, metadata: TPUConnectorMetadata) -> None:
+        """Producer send path with event-gated parked registration."""
+        # process_send_load registers the previous parked step before parking
+        # another, so at most one step is parked.
+        parked = self._stage3_parked_sends
+        if parked is not None:
+            parked.register(
+                self._register_stage3_producer_sends, self._stage3_arm_send_finish
+            )
+            self._stage3_parked_sends = None
+        if any(
+            not req_meta.registered_ahead for req_meta in metadata.reqs_to_send.values()
+        ):
+            # Release retired ahead-of-finish registrations immediately so the
+            # same step's get_finished() cannot arm stale entries for probing
+            # or block a replacement send.
+            if metadata.reqs_to_release:
+                self._register_stage3_producer_sends(
+                    TPUConnectorMetadata(reqs_to_release=dict(metadata.reqs_to_release))
+                )
+            # Enqueue the blocking path's materialization set without waiting;
+            # the event behind it covers every write enqueued so far.
+            synchronize_tensors(self._flattened_kv_cache_tensors(), wait=False)
+            self._stage3_parked_sends = _Stage3ParkedSends(
+                TPUConnectorMetadata(reqs_to_send=dict(metadata.reqs_to_send)),
+                record_fence_event(),
+            )
+            return
+        self._register_stage3_producer_sends(metadata)
+
+    def _stage3_arm_send_finish(self, req_id: str, now: float | None = None) -> None:
+        """Start the TTL and status probe of a send registered before its
+        scheduler finish."""
+        registration = self._stage3_registered_sends.get(req_id)
+        if registration is not None and registration.finish_pending:
+            self._stage3_registered_sends[req_id] = dataclasses.replace(
+                registration,
+                finish_pending=False,
+                expiration_time=(time.time() if now is None else now)
+                + float(dist_utils.get_p2p_wait_pull_timeout()),
+            )
 
     def _require_stage3_controller(self) -> tuple[Any, str]:
         facade = self._raiden_controller_facade
@@ -4138,7 +3646,7 @@ class TPURaidenConnectorWorker:
             lowering_parallelism = parallelism // self.tp_size
             lowering_rank = transfer_rank // self.tp_size
 
-        now = time.perf_counter()
+        now = time.time()
         expired_terminal_req_ids = [
             req_id
             for req_id, registration in self._stage3_terminal_sends.items()
@@ -4158,6 +3666,8 @@ class TPURaidenConnectorWorker:
                 continue
             del self._stage3_registered_sends[req_id]
             self._stage3_status_probe_next.pop(req_id, None)
+            self._stage3_terminal_cleanup.pop(req_id, None)
+            self._stage3_prune_state_send_tracking(req_id)
             facade.release_request_blocks(req_id=req_id, uuid=int(uuid))
             logger.info(
                 "%s",
@@ -4233,6 +3743,7 @@ class TPURaidenConnectorWorker:
                     sol_fa_geometry_from_manifest,
                 )
 
+                assert self._raiden_manifest is not None
                 fa_registration = lower_fa_spans_sol(
                     num_tokens=num_tokens,
                     transfer_rank=lowering_rank,
@@ -4304,7 +3815,7 @@ class TPURaidenConnectorWorker:
                 pool_spans = list(fa_pool_spans)
                 pool_spans.extend(
                     self._stage3_state_pool_spans(
-                        getattr(req_meta, "mamba_state_block_ids", None),
+                        req_meta.mamba_state_block_ids,
                         lowering_rank,
                         lowering_parallelism,
                     )
@@ -4331,7 +3842,7 @@ class TPURaidenConnectorWorker:
                 # is no local registration to complete or release. Retain a
                 # fresh local tombstone so metadata replay is idempotent, and
                 # contribute this rank's terminal vote to PCP aggregation.
-                tombstone_deadline = time.perf_counter() + float(
+                tombstone_deadline = time.time() + float(
                     dist_utils.get_p2p_wait_pull_timeout()
                 )
                 self._stage3_terminal_sends[req_id] = _Stage3RegisteredSend(
@@ -4353,9 +3864,7 @@ class TPURaidenConnectorWorker:
             # stage; a PCP, TP or DP rank for a send published in the
             # prompt-completing step): no TTL and no status probe until
             # finished_req_ids names the request.
-            registered_ahead = (
-                pipeline or getattr(req_meta, "registered_ahead", False) is True
-            )
+            registered_ahead = pipeline or req_meta.registered_ahead is True
             self._stage3_registered_sends[req_id] = _Stage3RegisteredSend(
                 uuid=uuid,
                 local_block_ids=local_ids,
@@ -4435,6 +3944,7 @@ class TPURaidenConnectorWorker:
         one complete source fragment for each KDA state group.
         """
         from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
+            lower_glm_dcp_identity_spans,
             lower_glm_dcp_row_spans,
             lower_glm_row_spans,
         )
@@ -4446,7 +3956,7 @@ class TPURaidenConnectorWorker:
         transfer_rank = self._local_raiden_transfer_rank()
         self._maybe_delay_stage3_registration_for_test(metadata)
 
-        now = time.perf_counter()
+        now = time.time()
         expired_terminal_req_ids = [
             req_id
             for req_id, registration in self._stage3_terminal_sends.items()
@@ -4464,7 +3974,7 @@ class TPURaidenConnectorWorker:
         pipeline = _engine_is_pipeline(self.vllm_config)
         lowering_parallelism = 1 if pipeline else parallelism
         lowering_rank = 0 if pipeline else transfer_rank
-        # A DCP destination (admitted for pipeline producers only) shards
+        # A DCP destination (admitted for pipeline and DCP producers) shards
         # each page's tokens over its ranks.
         dst_dcp_size = (
             _raiden_dst_dcp_size(self.vllm_config) if _use_raiden_glm_admission() else 1
@@ -4472,6 +3982,13 @@ class TPURaidenConnectorWorker:
         dst_interleave_tokens = (
             _raiden_dst_interleave_tokens(self.vllm_config) if dst_dcp_size > 1 else 0
         )
+        # A DCP producer lowers its own pages: its DCP size fixes the scheduler
+        # block (page_tokens * dcp) its block ids cover. Admission requires the
+        # destination's DCP size to equal it.
+        src_dcp_size = int(
+            self.vllm_config.parallel_config.decode_context_parallel_size
+        )
+        dcp_source = _use_raiden_glm_admission() and src_dcp_size > 1
         for req_id, req_meta in metadata.reqs_to_send.items():
             uuid = int(req_meta.uuid)
             num_tokens = int(req_meta.num_tokens or 0)
@@ -4486,7 +4003,20 @@ class TPURaidenConnectorWorker:
                 int(block_id) for block_id in req_meta.local_block_ids
             )
             transfer_tags = ("fa",) if self._stage3_kimi else list(tag_geometry)
-            if dst_dcp_size > 1:
+            if dcp_source:
+                pool_spans = [
+                    lower_glm_dcp_identity_spans(
+                        tag=tag,
+                        num_tokens=num_tokens,
+                        page_tokens=page_tokens,
+                        dcp_size=src_dcp_size,
+                        dcp_rank=transfer_rank,
+                        live_bytes_per_block=tag_geometry[tag][0],
+                        block_ids=list(scheduler_ids),
+                    )
+                    for tag in transfer_tags
+                ]
+            elif dst_dcp_size > 1:
                 pool_spans = [
                     lower_glm_dcp_row_spans(
                         tag=tag,
@@ -4517,7 +4047,7 @@ class TPURaidenConnectorWorker:
             if self._stage3_kimi:
                 pool_spans.extend(
                     self._stage3_state_pool_spans(
-                        getattr(req_meta, "mamba_state_block_ids", None),
+                        req_meta.mamba_state_block_ids,
                         transfer_rank,
                         parallelism,
                     )
@@ -4578,7 +4108,7 @@ class TPURaidenConnectorWorker:
             except (RuntimeError, ValueError) as exc:
                 if _STAGE3_REGISTRATION_CANCELLED_ERROR not in str(exc):
                     raise
-                tombstone_deadline = time.perf_counter() + float(
+                tombstone_deadline = time.time() + float(
                     dist_utils.get_p2p_wait_pull_timeout()
                 )
                 self._stage3_terminal_sends[req_id] = _Stage3RegisteredSend(
@@ -4632,7 +4162,7 @@ class TPURaidenConnectorWorker:
         one plan position share a block table and drop the same pages.
         """
         groups = self._stage3_dsv4_transfer_groups
-        group_block_ids = getattr(req_meta, "group_block_ids", None)
+        group_block_ids = req_meta.group_block_ids
         if not group_block_ids:
             raise RuntimeError(
                 "DSv4 Stage-3 transfers require one block table per KV cache "
@@ -4683,7 +4213,7 @@ class TPURaidenConnectorWorker:
         parallelism = self._raiden_transfer_parallelism()
         transfer_rank = self._local_raiden_transfer_rank()
 
-        now = time.perf_counter()
+        now = time.time()
         for req_id in [
             req_id
             for req_id, registration in self._stage3_terminal_sends.items()
@@ -4761,7 +4291,7 @@ class TPURaidenConnectorWorker:
             except (RuntimeError, ValueError) as exc:
                 if _STAGE3_REGISTRATION_CANCELLED_ERROR not in str(exc):
                     raise
-                tombstone_deadline = time.perf_counter() + float(
+                tombstone_deadline = time.time() + float(
                     dist_utils.get_p2p_wait_pull_timeout()
                 )
                 self._stage3_terminal_sends[req_id] = _Stage3RegisteredSend(
@@ -4811,7 +4341,7 @@ class TPURaidenConnectorWorker:
         rpc = importlib.import_module("tpu_sync.rpc.raiden_controller")
         return rpc.RaidenMemoryType.HBM
 
-    def _stage3_source_work_units(self, req_meta: _Stage3LoadMeta) -> list[Any]:
+    def _stage3_source_work_units(self, req_meta: LoadMeta) -> list[Any]:
         """Enumerates the producer units this destination pulls from: the
         complete rank set. A pipeline decode stage names them all too (the
         planner keeps the prefill stage registering its layers, which needs
@@ -4847,9 +4377,86 @@ class TPURaidenConnectorWorker:
         ]
 
     def _record_stage3_load_failure(self, req_id: str, block_ids: list[int]) -> None:
+        self._load_block_ids.setdefault(req_id, list(block_ids))
         self._failed_recving.add(req_id)
         self._failed_block_ids.update(block_ids)
         self._stage3_terminal_loads.add(req_id)
+
+    def _clear_stage3_draining_cancelled_load(self, req_id: str) -> None:
+        self._stage3_draining_cancelled_loads.pop(req_id, None)
+        self._stage3_draining_cancelled_load_since.pop(req_id, None)
+        self._stage3_draining_cancelled_load_logged.discard(req_id)
+        self._stage3_cancel_receive_error_logged.discard(req_id)
+
+    def _clear_stage3_draining_send(self, req_id: str) -> None:
+        self._stage3_draining_sends.pop(req_id, None)
+        self._stage3_draining_send_since.pop(req_id, None)
+        self._stage3_draining_send_logged.discard(req_id)
+        self._stage3_cancel_send_error_logged.discard(req_id)
+
+    def _cancel_stage3_transfer(
+        self,
+        engine: Any,
+        uuid: int | None,
+        req_id: str,
+        *,
+        error_logged: set[str],
+        label: str,
+    ) -> bool | None:
+        """Cancels an armed/pending native transfer via ``engine.cancel(uuid)``.
+
+        Returns True iff no native transfer remains pending or active for ``uuid``,
+        False if cancellation was recorded and native ops are still draining, or
+        None if ``engine.cancel`` raised so the caller keeps the request parked
+        and retries on the next poll.
+
+        For windowed transfers (``dst_window_blocks``), passing the request's
+        root ``uuid`` covers every sub-plan (``SubPlanUuid(uuid, k)``) because
+        ``tpu_sync`` propagates ``root_uuid`` across the sub-plan chain and
+        cancels/blocks all sub-plans under that root UUID.
+        """
+        if uuid is None:
+            return True
+        try:
+            return bool(engine.cancel(int(uuid)))
+        except Exception as exc:  # pylint: disable=broad-except
+            if req_id not in error_logged:
+                error_logged.add(req_id)
+                logger.error(
+                    "Stage-3 cancel %s failed for req_id=%s uuid=%d: %s",
+                    label,
+                    req_id,
+                    int(uuid),
+                    exc,
+                )
+            return None
+
+    def _cancel_or_drain_stage3_load(self, engine: Any, req_id: str) -> bool:
+        """Cancels a Stage-3 load's native receive and either records immediate
+        load failure (if DMA is settled) or parks it until DMA drains."""
+        self._stage3_receive_waits.pop(req_id, None)
+        uuid = self._stage3_submitted_loads.get(req_id)
+        submit_pending = (
+            req_id in self._stage3_inflight_submits or req_id in self._stage3_tp_submits
+        )
+        settled = (
+            self._cancel_stage3_transfer(
+                engine,
+                uuid,
+                req_id,
+                error_logged=self._stage3_cancel_receive_error_logged,
+                label="receive",
+            )
+            is True
+        )
+        if settled and not submit_pending:
+            self._record_stage3_load_failure(
+                req_id, self._load_block_ids.get(req_id, [])
+            )
+            return True
+        self._stage3_draining_cancelled_loads[req_id] = uuid
+        self._stage3_draining_cancelled_load_since.setdefault(req_id, time.time())
+        return False
 
     def _stage3_fa_token_bytes(self, page_tokens: int) -> int:
         """Bytes per token of the admitted FA pools, measured from the
@@ -5006,16 +4613,15 @@ class TPURaidenConnectorWorker:
             lower_gdn_state_shard_spans_sol,
             registration_source_bytes,
             sol_fa_geometry_from_manifest,
-            sol_gdn_conv_lane_bytes,
         )
 
+        assert self._raiden_manifest is not None
         aliased_raw = self._raiden_manifest.binding == BINDING_ALIASED_RAW
         if aliased_raw and not self._stage3_kimi:
             # Raw transfers move physical bytes; admit only the fingerprinted
-            # tiled layout.  The whole-token QK pair-blocked conv layout is
-            # enforced downstream: the span lowering rejects any other conv
-            # region vocabulary, and the layout version rides the compared
-            # fingerprint payload.
+            # tiled layout.  The conv layout is enforced downstream: the
+            # span lowering requires whole-token conv segments, and the
+            # layout version rides the compared fingerprint payload.
             payload = self._raiden_layout_fingerprint_payload
             if not payload:
                 raise RuntimeError(
@@ -5041,13 +4647,11 @@ class TPURaidenConnectorWorker:
                 )
 
         physical_granule = 1024
-        conv_lane_bytes = None
         if _raiden_seq_on_lane_layout() and not self._stage3_kimi:
             if aliased_raw and payload.get("fa_kv_layout") != SOL_LAYOUT_TOKEN:
                 raise RuntimeError("HND GDN spans require an HND layout fingerprint")
             geometry = sol_fa_geometry_from_manifest(self._raiden_manifest)
             physical_granule = geometry.packing * geometry.page_tokens
-            conv_lane_bytes = sol_gdn_conv_lane_bytes(geometry)
 
         registrations = []
         for exact_tag, ordinal in self._stage3_state_registration_tags():
@@ -5092,7 +4696,6 @@ class TPURaidenConnectorWorker:
                     physical_granule_bytes=physical_granule,
                     num_key_heads=self._model_config_int("linear_num_key_heads", 0),
                     num_value_heads=self._model_config_int("linear_num_value_heads", 0),
-                    conv_lane_bytes=conv_lane_bytes,
                 )
             # Every admitted source byte is read; fan-out reads some of them
             # for several destinations.
@@ -5109,6 +4712,18 @@ class TPURaidenConnectorWorker:
     def _stage3_prune_state_send_tracking(self, base_req_id: str) -> None:
         """Drops producer terminal tracking with the base tombstone."""
         self._stage3_send_outcomes.pop(base_req_id, None)
+        self._clear_stage3_draining_send(base_req_id)
+
+    @staticmethod
+    def _merge_stage3_send_outcome(current: str | None, candidate: str) -> str:
+        """Merges producer send outcomes monotonically (failed > cancelled > done)."""
+        if (
+            current is None
+            or _STAGE3_SEND_OUTCOME_PRIORITY[candidate]
+            > _STAGE3_SEND_OUTCOME_PRIORITY[current]
+        ):
+            return candidate
+        return current
 
     def _stage3_record_producer_send_terminals(
         self, done_sending, failed_sending
@@ -5117,11 +4732,16 @@ class TPURaidenConnectorWorker:
         for req_id, failed in [(str(req_id), False) for req_id in done_sending] + [
             (str(req_id), True) for req_id in failed_sending
         ]:
+            if req_id in self._stage3_terminal_cleanup:
+                continue
             if req_id in self._stage3_registered_sends:
-                if failed:
-                    self._stage3_send_outcomes[req_id] = "failed"
-                else:
-                    self._stage3_send_outcomes.setdefault(req_id, "done")
+                existing = self._stage3_send_outcomes.get(
+                    req_id, self._stage3_draining_sends.get(req_id)
+                )
+                candidate = "failed" if failed else "done"
+                merged = self._merge_stage3_send_outcome(existing, candidate)
+                if merged != existing:
+                    self._stage3_send_outcomes[req_id] = merged
                 continue
             # Replayed native terminals after the base moved to its tombstone
             # are harmless and must not become duplicate scheduler reports.
@@ -5134,10 +4754,66 @@ class TPURaidenConnectorWorker:
                 )
 
     def _stage3_ready_producer_send_terminals(
-        self,
+        self, engine: Any
     ) -> tuple[set[str], set[str], set[str]]:
-        """Returns terminal base requests (T3.1: no sibling aggregation)."""
-        outcomes, self._stage3_send_outcomes = self._stage3_send_outcomes, {}
+        """Returns terminal base requests whose native D2H/push has settled."""
+        pending_outcomes = self._stage3_draining_sends
+        for req_id, outcome in self._stage3_send_outcomes.items():
+            pending_outcomes[req_id] = self._merge_stage3_send_outcome(
+                pending_outcomes.get(req_id), outcome
+            )
+        self._stage3_send_outcomes = {}
+        self._stage3_draining_sends = {}
+        outcomes: dict[str, str] = {}
+        now = time.time()
+        drain_timeout_s = float(dist_utils.get_p2p_wait_pull_timeout())
+        for req_id, outcome in pending_outcomes.items():
+            registration = self._stage3_registered_sends.get(req_id)
+            if registration is not None and outcome in ("cancelled", "failed"):
+                settled = (
+                    self._cancel_stage3_transfer(
+                        engine,
+                        registration.uuid,
+                        req_id,
+                        error_logged=self._stage3_cancel_send_error_logged,
+                        label="send",
+                    )
+                    is True
+                )
+                if not settled:
+                    self._stage3_draining_sends[req_id] = outcome
+                    parked_at = self._stage3_draining_send_since.setdefault(req_id, now)
+                    if (
+                        now - parked_at > drain_timeout_s
+                        and req_id not in self._stage3_draining_send_logged
+                    ):
+                        self._stage3_draining_send_logged.add(req_id)
+                        logger.error(
+                            "Stage-3 producer send still draining past "
+                            "p2p_wait_pull_timeout (%.1fs) req_id=%s uuid=%d "
+                            "blocks=%d outcome=%s",
+                            drain_timeout_s,
+                            req_id,
+                            registration.uuid,
+                            len(registration.local_block_ids),
+                            outcome,
+                        )
+                    continue
+            self._clear_stage3_draining_send(req_id)
+            outcomes[req_id] = outcome
+        if self._pd_send_results is not None:
+            result_by_native_outcome = {
+                "done": RaidenSendOutcome.SUCCESS,
+                "failed": RaidenSendOutcome.SEND_FAILURE,
+                "cancelled": RaidenSendOutcome.UNCLAIMED_TIMEOUT,
+            }
+            self._pd_send_results.outcomes.update(
+                {
+                    req_id: result_by_native_outcome[outcome]
+                    for req_id, outcome in outcomes.items()
+                    if req_id not in self._stage3_reported_sends
+                }
+            )
         done = {r for r, outcome in outcomes.items() if outcome == "done"}
         failed = {r for r, outcome in outcomes.items() if outcome == "failed"}
         cancelled = {r for r, outcome in outcomes.items() if outcome == "cancelled"}
@@ -5152,9 +4828,10 @@ class TPURaidenConnectorWorker:
         probe the registration (and vLLM's delayed block free that waits on
         every rank's send terminal) would sit until p2p_wait_pull_timeout.
         Registrations older than the probe interval and still without a
-        terminal are batch-queried at most once per interval; a cancelled
-        (or vanished) row is recorded as a cancelled terminal, exactly what
-        the TTL sweep records for its own cancellation."""
+        terminal are batch-queried at most once per interval; only an explicit
+        STATUS_CANCELLED row proves atomic pre-claim cancellation (never
+        STATUS_UNKNOWN, which also arises on TTL sweep or store restart while
+        D2H DMA may still be reading source HBM)."""
         probe_s = dist_utils.get_stage3_status_probe_s()
         probe = getattr(facade, "get_request_block_status", None)
         if probe_s <= 0 or probe is None:
@@ -5167,6 +4844,7 @@ class TPURaidenConnectorWorker:
             if (
                 req_id in self._stage3_terminal_cleanup
                 or req_id in self._stage3_send_outcomes
+                or req_id in self._stage3_draining_sends
                 or self._stage3_registered_sends[req_id].finish_pending
             ):
                 continue
@@ -5200,10 +4878,7 @@ class TPURaidenConnectorWorker:
                 f"{len(statuses)} statuses for {len(keys)} keys"
             )
         for req_id, status in zip(due, statuses):
-            if status not in (
-                _STAGE3_REGISTRY_STATUS_CANCELLED,
-                _STAGE3_REGISTRY_STATUS_UNKNOWN,
-            ):
+            if status != _STAGE3_REGISTRY_STATUS_CANCELLED:
                 continue
             self._stage3_send_outcomes[req_id] = "cancelled"
             logger.info(
@@ -5220,6 +4895,13 @@ class TPURaidenConnectorWorker:
                 ),
             )
 
+    def take_pd_send_results(self) -> RaidenSendResults | None:
+        results = self._pd_send_results
+        if results is None or not results.outcomes:
+            return None
+        self._pd_send_results = RaidenSendResults()
+        return results
+
     @staticmethod
     def _start_stage3_transfer_with_d5_retry(facade: Any, **kwargs: Any) -> bool:
         """Bridges the one-step P scheduler-to-worker registration window.
@@ -5232,7 +4914,7 @@ class TPURaidenConnectorWorker:
         precise, side-effect-free error for a short bounded interval.
         """
         configured_timeout = float(dist_utils.get_p2p_wait_pull_timeout())
-        deadline = time.perf_counter() + min(
+        deadline = time.time() + min(
             max(configured_timeout, 0.0), _STAGE3_D5_REGISTRATION_WAIT_S
         )
         attempts = 0
@@ -5243,7 +4925,7 @@ class TPURaidenConnectorWorker:
             except RuntimeError as exc:
                 if (
                     "Missing producer block registration" not in str(exc)
-                    or time.perf_counter() >= deadline
+                    or time.time() >= deadline
                 ):
                     raise
                 if attempts == 1:
@@ -5297,7 +4979,7 @@ class TPURaidenConnectorWorker:
     def _stage3_release_producer_registration(
         self,
         destination_req_id: str,
-        req_meta: _Stage3LoadMeta,
+        req_meta: LoadMeta,
         synchronous: bool = False,
     ) -> None:
         """Full local hit: cancel the producer's unclaimed request-block
@@ -5391,11 +5073,6 @@ class TPURaidenConnectorWorker:
             tp_group = get_tp_group() if self._stage3_kimi else self._stage3_tp_group()
 
         for destination_req_id, req_meta in metadata.reqs_to_load.items():
-            if not isinstance(req_meta, _Stage3LoadMeta):
-                raise TypeError(
-                    "Stage-3 consumer requires controller load metadata, got "
-                    f"{type(req_meta).__name__}"
-                )
             if req_meta.release_only:
                 if tp_group is None or self.tp_rank == 0:
                     self._stage3_release_producer_registration(
@@ -5474,14 +5151,19 @@ class TPURaidenConnectorWorker:
                     )
                 if tp_group is not None:
                     outcome = tp_group.broadcast_object(outcome, src=0)
+                assert outcome is not None
                 status, submit_ms, error_text, skip_tokens, fa_skip_bytes = outcome
-                if status == "failed":
+                if status in ("failed", "released"):
                     # FA D5 lookup and local validation fail before receiver
-                    # arming, so no late H2D is possible.
+                    # arming, and a released transfer left no receiver, so no
+                    # late H2D is possible.
                     self._record_stage3_load_failure(destination_req_id, local_blocks)
                     logger.error(
-                        "Stage-3 controller transfer failed before receiver "
-                        "arming req_id=%s destination_req_id=%s uuid=%d: %s",
+                        "Stage-3 controller transfer failed %s req_id=%s "
+                        "destination_req_id=%s uuid=%d: %s",
+                        "before receiver arming"
+                        if status == "failed"
+                        else "with no receiver left",
                         source_req_id,
                         destination_req_id,
                         uuid,
@@ -5493,13 +5175,7 @@ class TPURaidenConnectorWorker:
                     # Keep the request blocked and accept native terminal
                     # records; only surface recompute after manager failure or
                     # a full post-RPC manager timeout.
-                    self._stage3_controller_accepted.add(destination_req_id)
-                    deadline = time.perf_counter() + float(
-                        dist_utils.get_p2p_wait_pull_timeout()
-                    )
-                    self._stage3_pending_controller_failures[destination_req_id] = (
-                        deadline
-                    )
+                    self._track_stage3_receive(destination_req_id, uncertain=True)
                     logger.error(
                         "Stage-3 controller transfer outcome uncertain; "
                         "waiting for native terminal state req_id=%s "
@@ -5510,7 +5186,7 @@ class TPURaidenConnectorWorker:
                         error_text,
                     )
                     continue
-                self._stage3_controller_accepted.add(destination_req_id)
+                self._track_stage3_receive(destination_req_id, uncertain=False)
                 logger.info(
                     "%s",
                     json.dumps(
@@ -5553,7 +5229,7 @@ class TPURaidenConnectorWorker:
                 )
 
                 continue
-            now = time.perf_counter()
+            now = time.time()
             defer_wait_s = (
                 dist_utils.get_stage3_registration_wait_s()
                 if not synchronous and dist_utils.get_stage3_deferred_submit_enabled()
@@ -5610,6 +5286,7 @@ class TPURaidenConnectorWorker:
             )
             if skip_tokens % (int(self.vllm_config.cache_config.block_size) * dcp_size):
                 raise ValueError("DCP prefix must cover whole scheduler blocks")
+            assert self._raiden_manifest is not None
             return sol_fa_skip_bytes(
                 skip_tokens // dcp_size,
                 geometry=sol_fa_geometry_from_manifest(self._raiden_manifest),
@@ -5621,6 +5298,89 @@ class TPURaidenConnectorWorker:
                 int(self.vllm_config.cache_config.block_size)
             )
             return skip_tokens * token_bytes
+
+    def _stage3_load_wire_args(
+        self, req_meta: Any, local_blocks: list, num_tokens: int
+    ) -> tuple[list[str], list[int], list[int], dict[str, Any], int, int]:
+        """Builds the destination side of one coordination call.
+
+        Returns ``(transfer_tags, dst_blocks, dst_counts, clip_kwargs,
+        skip_tokens, fa_skip_bytes)``: the tags in H2D order, the destination
+        pages each tag replays over, the per-tag page counts, and the per-tag
+        clip kwargs (``dst_skip_bytes`` for a prefix hit, ``dst_window_blocks``
+        for a bounded-staging window), with the prefix skip in tokens and
+        bytes. The asynchronous submit task and the synchronous leader path
+        both go through here, so the two cannot disagree on what reaches the
+        wire.
+        """
+        # ONE transfer carries every replicated cache class; tag order fixes
+        # the H2D order ranks executor-side (the first tag = group 0 uploads
+        # first). Each tag replays over the same destination pages.
+        if _use_raiden_dsv4_admission():
+            # Each DSv4 tag replays over its own group's pages rather than
+            # one shared list. Disjoint block IDs are the only thing
+            # separating the caches that alias one array.
+            group_blocks = self._stage3_dsv4_group_blocks(req_meta, num_tokens)
+            transfer_tags: list[str] = []
+            dst_blocks: list[int] = []
+            dst_counts: list[int] = []
+            for pool in self._stage3_dsv4_plan:
+                pages = group_blocks[pool.plan_position].pages
+                transfer_tags.append(pool.tag)
+                dst_blocks.extend(pages)
+                dst_counts.append(len(pages))
+        else:
+            if _use_raiden_glm_admission():
+                transfer_tags = list(self._stage3_row_geometry)
+            else:
+                transfer_tags = self._stage3_fa_registration_tags()
+            dst_blocks = list(local_blocks) * len(transfer_tags)
+            dst_counts = [len(local_blocks)] * len(transfer_tags)
+        fa_tag_count = len(transfer_tags)
+        mamba_state_block_ids = req_meta.mamba_state_block_ids
+        if self._stage3_state_group_count:
+            if (
+                not mamba_state_block_ids
+                or len(mamba_state_block_ids) != self._stage3_state_group_count
+            ):
+                raise RuntimeError(
+                    "GDN state load requires one destination state "
+                    "block per mamba group"
+                )
+            for tag, ordinal in self._stage3_state_registration_tags():
+                transfer_tags.append(tag)
+                dst_blocks.append(int(mamba_state_block_ids[ordinal]))
+                dst_counts.append(1)
+        # Prefix-aware suffix pull: clip the FA global destination byte space
+        # at the locally-cached prefix; GDN state classes are not
+        # prefix-decomposable and always transfer whole (skip 0). Omit the
+        # kwarg entirely when there is no clip so skip-free requests stay
+        # byte-identical on the wire.
+        skip_tokens = int(req_meta.skip_tokens)
+        fa_skip_bytes = 0
+        clip_kwargs: dict[str, Any] = {}
+        if skip_tokens > 0:
+            fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
+            clip_kwargs["dst_skip_bytes"] = [fa_skip_bytes] * fa_tag_count + [0] * (
+                len(transfer_tags) - fa_tag_count
+            )
+        # Bounded-staging window: a request with more FA pages than one lease
+        # holds is pulled as a chain of sub-transfers (the source controller
+        # slices every paged tag identically; state tags ride whole in the
+        # last one). Requests that fit stay byte-identical on the wire.
+        window_blocks = int(self._stage3_fa_window_blocks)
+        if 0 < window_blocks < max(dst_counts[:fa_tag_count], default=0):
+            clip_kwargs["dst_window_blocks"] = [window_blocks] * fa_tag_count + [0] * (
+                len(transfer_tags) - fa_tag_count
+            )
+        return (
+            transfer_tags,
+            dst_blocks,
+            dst_counts,
+            clip_kwargs,
+            skip_tokens,
+            fa_skip_bytes,
+        )
 
     def _stage_stage3_submit_task(
         self, pending: _Stage3PendingSubmit, synchronous: bool
@@ -5647,60 +5407,14 @@ class TPURaidenConnectorWorker:
                     src_controller_address
                 )
                 self._stage3_source_facades[src_controller_address] = source_facade
-            # ONE transfer carries every replicated cache class; tag
-            # order fixes the H2D order ranks executor-side (the first
-            # tag = group 0 uploads first). Each tag replays over the
-            # same destination pages.
-            if _use_raiden_dsv4_admission():
-                # Each DSv4 tag replays over its own group's pages rather than
-                # one shared list. Disjoint block IDs are the only thing
-                # separating the caches that alias one array.
-                group_blocks = self._stage3_dsv4_group_blocks(
-                    req_meta, pending.num_tokens
-                )
-                transfer_tags = []
-                dst_blocks = []
-                dst_counts = []
-                for pool in self._stage3_dsv4_plan:
-                    pages = group_blocks[pool.plan_position].pages
-                    transfer_tags.append(pool.tag)
-                    dst_blocks.extend(pages)
-                    dst_counts.append(len(pages))
-            else:
-                if _use_raiden_glm_admission():
-                    transfer_tags = list(self._stage3_row_geometry)
-                else:
-                    transfer_tags = self._stage3_fa_registration_tags()
-                dst_blocks = list(local_blocks) * len(transfer_tags)
-                dst_counts = [len(local_blocks)] * len(transfer_tags)
-            fa_tag_count = len(transfer_tags)
-            mamba_state_block_ids = req_meta.mamba_state_block_ids
-            if self._stage3_state_group_count:
-                if (
-                    not mamba_state_block_ids
-                    or len(mamba_state_block_ids) != self._stage3_state_group_count
-                ):
-                    raise RuntimeError(
-                        "GDN state load requires one destination state "
-                        "block per mamba group"
-                    )
-                for tag, ordinal in self._stage3_state_registration_tags():
-                    transfer_tags.append(tag)
-                    dst_blocks.append(int(mamba_state_block_ids[ordinal]))
-                    dst_counts.append(1)
-            # Prefix-aware suffix pull: clip the FA global destination
-            # byte space at the locally-cached prefix; GDN state classes
-            # are not prefix-decomposable and always transfer whole
-            # (skip 0). Omit the kwarg entirely when there is no clip so
-            # skip-free requests stay byte-identical on the wire.
-            skip_tokens = req_meta.skip_tokens
-            fa_skip_bytes = 0
-            clip_kwargs: dict[str, Any] = {}
-            if skip_tokens > 0:
-                fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
-                clip_kwargs["dst_skip_bytes"] = [fa_skip_bytes] * fa_tag_count + [0] * (
-                    len(transfer_tags) - fa_tag_count
-                )
+            (
+                transfer_tags,
+                dst_blocks,
+                dst_counts,
+                clip_kwargs,
+                skip_tokens,
+                fa_skip_bytes,
+            ) = self._stage3_load_wire_args(req_meta, local_blocks, pending.num_tokens)
             dst_mem_type = self._raiden_hbm_memory_type()
         except Exception as exc:  # pylint: disable=broad-except
             # Local staging failed before any controller contact, so no
@@ -5813,7 +5527,7 @@ class TPURaidenConnectorWorker:
     def _stage3_source_unreachable(self, address: str) -> bool:
         with self._stage3_submit_lock:
             until = self._stage3_unreachable_sources.get(address, 0)
-        return time.perf_counter() < until
+        return time.time() < until
 
     @staticmethod
     def _stage3_source_down(address: str, exc: BaseException) -> bool:
@@ -5833,7 +5547,7 @@ class TPURaidenConnectorWorker:
         )
         with self._stage3_submit_lock:
             self._stage3_unreachable_sources[address] = (
-                time.perf_counter() + _STAGE3_UNREACHABLE_SOURCE_BACKOFF_S
+                time.time() + _STAGE3_UNREACHABLE_SOURCE_BACKOFF_S
             )
 
     def _execute_stage3_submit(self, task: _Stage3SubmitTask) -> _Stage3SubmitOutcome:
@@ -5844,6 +5558,7 @@ class TPURaidenConnectorWorker:
         completion is deliberately *not* inferred from that acknowledgement;
         get_finished polls the local manager.
         """
+        attempted_at = time.time()
         start_submit = time.perf_counter()
         if (
             task.pending.destination_req_id
@@ -5855,7 +5570,7 @@ class TPURaidenConnectorWorker:
                     "Missing producer block registration (aborted before submit)"
                 ),
                 submit_ms=0.0,
-                attempted_at=start_submit,
+                attempted_at=attempted_at,
             )
         address = str(task.call_kwargs["src_controller_address"])
         not_sent = f"Control RPC connection failed before sending request to {address}"
@@ -5864,7 +5579,7 @@ class TPURaidenConnectorWorker:
                 task=task,
                 error=RuntimeError(not_sent),
                 submit_ms=0.0,
-                attempted_at=start_submit,
+                attempted_at=attempted_at,
             )
         error: BaseException | None = None
         try:
@@ -5887,7 +5602,7 @@ class TPURaidenConnectorWorker:
             task=task,
             error=error,
             submit_ms=(time.perf_counter() - start_submit) * 1000,
-            attempted_at=start_submit,
+            attempted_at=attempted_at,
         )
 
     def _apply_stage3_submit_outcome(self, outcome: _Stage3SubmitOutcome) -> None:
@@ -5913,18 +5628,18 @@ class TPURaidenConnectorWorker:
                 outcome.error,
             )
             return
+        if destination_req_id in self._stage3_draining_cancelled_loads:
+            self._stage3_controller_accepted.add(destination_req_id)
+            return
         if outcome.error is not None:
             exc = outcome.error
             missing_registration = "Missing producer block registration" in str(exc)
-            cancelled_registration = "Request block registration was cancelled" in str(
-                exc
-            )
             aborted = destination_req_id in self._stage3_finished_loads_pending_cleanup
             if (
                 missing_registration
                 and pending.defer_deadline is not None
                 and not aborted
-                and time.perf_counter() < pending.defer_deadline
+                and time.time() < pending.defer_deadline
             ):
                 # The precise pre-arm missing-registration result is
                 # side-effect free (registrations ride a later producer
@@ -5944,50 +5659,73 @@ class TPURaidenConnectorWorker:
                     )
                 self._stage3_pending_submits[destination_req_id] = pending
                 return
-            unsent_connection_failure = (
-                str(exc)
-                == (
-                    "Control RPC connection failed before sending request to "
-                    f"{pending.req_meta.src_controller_address.strip()}"
-                )
-                and destination_req_id not in self._stage3_controller_accepted
-                and destination_req_id not in self._stage3_pending_controller_failures
+            # A pre-arm reply proves nothing about destination blocks that an
+            # earlier attempt left accepted or uncertain.
+            never_accepted = (
+                destination_req_id not in self._stage3_controller_accepted
+                and destination_req_id not in self._stage3_receive_waits
             )
-            if (
+            cancelled_registration = never_accepted and str(exc) == (
+                "Remote Controller Server execution failed: Request block "
+                "registration was cancelled for "
+                f"req_id={source_req_id}, uuid={uuid}"
+            )
+            unsent_connection_failure = never_accepted and str(exc) == (
+                "Control RPC connection failed before sending request to "
+                f"{pending.req_meta.src_controller_address.strip()}"
+            )
+            # The source controller compares both sides' layout fingerprints
+            # while it plans the transfer, before it arms any receiver.
+            layout_mismatch = never_accepted and str(exc) == (
+                "Remote Controller Server execution failed: Layout "
+                "fingerprint mismatch between source and destination"
+            )
+            prearm_failure = (
                 missing_registration
                 or cancelled_registration
                 or unsent_connection_failure
-            ):
-                # These registration lookup replies precede receiver arming
-                # for this submission, and an exact pre-send connection
-                # failure never reached the source. Match the connection
-                # failure exactly: nested worker errors or a prior uncertain
-                # attempt cannot prove that destination blocks are safe to
-                # release. Unlike a missing registration, cancellation and
-                # connection failure must not be retried against the same
-                # source here. A scheduler-finished request also resolves its
-                # delayed free.
+                or layout_mismatch
+            )
+            # The source controller confirmed that no receiver is left.
+            released = never_accepted and _stage3_transfer_released(exc)
+            if prearm_failure or released:
+                # These registration lookup replies and the layout comparison
+                # precede receiver arming for this submission, and an exact
+                # pre-send connection failure never reached the source. Match
+                # the replies exactly: nested worker errors or a prior
+                # uncertain attempt cannot prove that destination blocks are
+                # safe to release. Unlike a missing registration, the others
+                # must not be retried against the same source here. A
+                # scheduler-finished request also resolves its delayed free.
                 self._record_stage3_load_failure(
                     destination_req_id, pending.local_blocks
                 )
+                hint = (
+                    " (prefill and decode registered different KV layouts or "
+                    "tpu_rope_in_graph settings; compare layout_fingerprint "
+                    "and layout_fingerprint_payload in each side's 'Raiden "
+                    "work unit registered' log line)"
+                    if layout_mismatch
+                    else ""
+                )
                 logger.error(
-                    "Stage-3 controller transfer failed before receiver "
-                    "arming req_id=%s destination_req_id=%s uuid=%d: %s",
+                    "Stage-3 controller transfer failed %s req_id=%s "
+                    "destination_req_id=%s uuid=%d: %s%s",
+                    "before receiver arming"
+                    if prearm_failure
+                    else "with no receiver left",
                     source_req_id,
                     destination_req_id,
                     uuid,
                     exc,
+                    hint,
                 )
                 return
             # Generic RPC rejection can occur after receiver arming.
             # Keep the request blocked and accept native terminal
             # records; only surface recompute after manager failure or
             # a full post-RPC manager timeout.
-            self._stage3_controller_accepted.add(destination_req_id)
-            deadline = time.perf_counter() + float(
-                dist_utils.get_p2p_wait_pull_timeout()
-            )
-            self._stage3_pending_controller_failures[destination_req_id] = deadline
+            self._track_stage3_receive(destination_req_id, uncertain=True)
             if self._stage3_fail_uncertain_loads_early:
                 self._failed_block_ids.update(pending.local_blocks)
             logger.error(
@@ -6000,7 +5738,7 @@ class TPURaidenConnectorWorker:
                 exc,
             )
             return
-        self._stage3_controller_accepted.add(destination_req_id)
+        self._track_stage3_receive(destination_req_id, uncertain=False)
         logger.info(
             "%s",
             json.dumps(
@@ -6024,7 +5762,7 @@ class TPURaidenConnectorWorker:
             logger.info(
                 "Stage-3 deferred load submitted after %.2fs wait "
                 "req_id=%s destination_req_id=%s uuid=%d",
-                time.perf_counter() - pending.first_attempt_s,
+                time.time() - pending.first_attempt_s,
                 source_req_id,
                 destination_req_id,
                 uuid,
@@ -6067,13 +5805,17 @@ class TPURaidenConnectorWorker:
         states = {}
         if self.tp_rank == 0:
             for req_id in self._stage3_tp_submits:
+                wait = self._stage3_receive_waits.get(req_id)
                 if req_id in self._stage3_terminal_loads:
                     states[req_id] = "failed"
-                elif req_id in self._stage3_pending_controller_failures:
+                elif (wait is not None and wait.uncertain) or (
+                    req_id in self._stage3_draining_cancelled_loads
+                    and req_id not in self._stage3_inflight_submits
+                ):
                     states[req_id] = "uncertain"
                 elif req_id in self._stage3_controller_accepted:
                     states[req_id] = "accepted"
-        states = get_tp_group().broadcast_object(states, src=0)
+        states = cast(dict[str, str], get_tp_group().broadcast_object(states, src=0))
         for req_id, state in states.items():
             self._stage3_tp_submits.remove(req_id)
             if self.tp_rank == 0:
@@ -6082,12 +5824,17 @@ class TPURaidenConnectorWorker:
             if state == "failed":
                 self._record_stage3_load_failure(req_id, self._load_block_ids[req_id])
             else:
-                self._stage3_controller_accepted.add(req_id)
-                if state == "uncertain":
-                    self._stage3_pending_controller_failures[req_id] = (
-                        time.perf_counter()
-                        + float(dist_utils.get_p2p_wait_pull_timeout())
-                    )
+                self._track_stage3_receive(req_id, uncertain=state == "uncertain")
+
+    def _track_stage3_receive(self, req_id: str, *, uncertain: bool) -> None:
+        self._stage3_controller_accepted.add(req_id)
+        if req_id in self._stage3_draining_cancelled_loads:
+            return
+        timeout = float(dist_utils.get_p2p_wait_pull_timeout())
+        if uncertain or timeout > 0:
+            self._stage3_receive_waits[req_id] = _Stage3ReceiveWait(
+                time.perf_counter() + timeout, uncertain
+            )
 
     def _drain_stage3_pending_submits(self, finished_req_ids: set[str] | None) -> None:
         """Re-attempts parked Stage-3 loads once per scheduler step, paced
@@ -6118,7 +5865,7 @@ class TPURaidenConnectorWorker:
                     req_id,
                     pending.uuid,
                 )
-        now = time.perf_counter()
+        now = time.time()
         for destination_req_id in list(self._stage3_pending_submits):
             pending = self._stage3_pending_submits[destination_req_id]
             if (
@@ -6182,6 +5929,7 @@ class TPURaidenConnectorWorker:
         """Runs the source-store coordination for one request and classifies
         the result: ``("accepted", submit_ms, "", skip_tokens, fa_skip_bytes)``
         | ``("failed", None, text, 0, 0)`` (before receiver arming)
+        | ``("released", None, text, 0, 0)`` (no receiver left)
         | ``("uncertain", None, text, 0, 0)`` (after)."""
         controller_contacted = False
         fa_accepted = False
@@ -6204,45 +5952,15 @@ class TPURaidenConnectorWorker:
             # dispatch). Actual byte completion is deliberately *not*
             # inferred from that acknowledgement; get_finished polls the
             # local manager.
-            # ONE transfer carries every replicated cache class; tag
-            # order fixes the H2D order ranks executor-side (the first
-            # tag = group 0 uploads first). Each tag replays over the
-            # same destination pages.
-            transfer_tags = (
-                list(self._stage3_row_geometry)
-                if _use_raiden_glm_admission()
-                else self._stage3_fa_registration_tags()
-            )
-            fa_tag_count = len(transfer_tags)
-            dst_blocks = list(local_blocks) * len(transfer_tags)
-            dst_counts = [len(local_blocks)] * len(transfer_tags)
-            mamba_state_block_ids = getattr(req_meta, "mamba_state_block_ids", None)
-            if self._stage3_state_group_count:
-                if (
-                    not mamba_state_block_ids
-                    or len(mamba_state_block_ids) != self._stage3_state_group_count
-                ):
-                    raise RuntimeError(
-                        "GDN state load requires one destination state "
-                        "block per mamba group"
-                    )
-                for tag, ordinal in self._stage3_state_registration_tags():
-                    transfer_tags.append(tag)
-                    dst_blocks.append(int(mamba_state_block_ids[ordinal]))
-                    dst_counts.append(1)
-            # Prefix-aware suffix pull: clip the FA global destination
-            # byte space at the locally-cached prefix; GDN state classes
-            # are not prefix-decomposable and always transfer whole
-            # (skip 0). Omit the kwarg entirely when there is no clip so
-            # skip-free requests stay byte-identical on the wire.
-            skip_tokens = int(getattr(req_meta, "skip_tokens", 0) or 0)
-            fa_skip_bytes = 0
-            clip_kwargs: dict[str, Any] = {}
-            if skip_tokens > 0:
-                fa_skip_bytes = self._stage3_fa_skip_bytes(skip_tokens)
-                clip_kwargs["dst_skip_bytes"] = [fa_skip_bytes] * fa_tag_count + [0] * (
-                    len(transfer_tags) - fa_tag_count
-                )
+            (
+                transfer_tags,
+                dst_blocks,
+                dst_counts,
+                clip_kwargs,
+                skip_tokens,
+                fa_skip_bytes,
+            ) = self._stage3_load_wire_args(req_meta, local_blocks, num_tokens)
+            dst_mem_type = self._raiden_hbm_memory_type()
             start_submit = time.perf_counter()
             controller_contacted = True
             accepted = self._start_stage3_transfer_with_d5_retry(
@@ -6254,7 +5972,7 @@ class TPURaidenConnectorWorker:
                 # local scheduler lifecycle key.
                 req_id=source_req_id,
                 dst_device_block_ids=dst_blocks,
-                dst_mem_type=self._raiden_hbm_memory_type(),
+                dst_mem_type=dst_mem_type,
                 use_block_chunks=True,
                 src_controller_address=src_controller_address,
                 dst_controller_address=dst_controller_address,
@@ -6283,6 +6001,8 @@ class TPURaidenConnectorWorker:
                 )
             ):
                 return ("failed", None, str(exc), 0, 0)
+            if not fa_accepted and _stage3_transfer_released(exc):
+                return ("released", None, str(exc), 0, 0)
             return ("uncertain", None, str(exc), 0, 0)
         return ("accepted", submit_ms, "", skip_tokens, fa_skip_bytes)
 
@@ -6300,8 +6020,8 @@ class TPURaidenConnectorWorker:
             for req_id in finished_req_ids:
                 if (
                     req_id in self._stage3_submitted_loads
-                    and req_id not in self._stage3_terminal_loads
-                ):
+                    or req_id in self._stage3_draining_cancelled_loads
+                ) and req_id not in self._stage3_terminal_loads:
                     self._stage3_finished_loads_pending_cleanup.add(req_id)
                 else:
                     cleanup_req_ids.add(req_id)
@@ -6314,23 +6034,20 @@ class TPURaidenConnectorWorker:
             # loop in _wait_for_recving can run different counts on each rank
             # and must never contain a collective.
             self._drain_stage3_submit_outcomes()
-        if self.is_producer and self._raiden_stage3_enabled():
+        if self.is_producer:
             # The scheduler finished these requests: their registrations
             # made ahead of the finish start the TTL clock and the status
             # probe.
-            now = time.perf_counter()
+            now = time.time()
             for req_id in finished_req_ids or ():
-                registration = self._stage3_registered_sends.get(req_id)
-                if registration is not None and registration.finish_pending:
-                    self._stage3_registered_sends[req_id] = dataclasses.replace(
-                        registration,
-                        finish_pending=False,
-                        expiration_time=now
-                        + float(dist_utils.get_p2p_wait_pull_timeout()),
-                    )
+                self._stage3_arm_send_finish(req_id, now)
+            parked = self._stage3_parked_sends
+            if parked is not None and finished_req_ids:
+                # Applied right after the parked registration runs.
+                parked.note_finished(finished_req_ids)
         self._poll_finished(engine)
         done_sending = self._done_sending
-        if self.is_producer and self._raiden_stage3_enabled():
+        if self.is_producer:
             done_sending = done_sending - self._stage3_reported_sends
             self._stage3_reported_sends.update(done_sending)
         # Report failed recvs as finished too, so the scheduler stops waiting in
@@ -6342,7 +6059,13 @@ class TPURaidenConnectorWorker:
             recv_finished - self._suppress_done_recving - self._reported_recving
         )
         self._suppress_done_recving.difference_update(recv_finished)
-        self._reported_recving.update(done_recving)
+        self._reported_recving.update(recv_finished)
+        self._pending_failed_recving = self._failed_recving & done_recving
+        self._pending_failed_block_ids = {
+            block_id
+            for req_id in self._pending_failed_recving
+            for block_id in self._load_block_ids.get(req_id, ())
+        }
         if done_recving:
             logger.debug(
                 "TPURaidenConnectorWorker rank%d --> reporting done_recving=%s",
@@ -6387,7 +6110,8 @@ class TPURaidenConnectorWorker:
             self._stage3_submitted_load_tokens.pop(req_id, None)
             self._stage3_load_start_times.pop(req_id, None)
             self._stage3_controller_accepted.discard(req_id)
-            self._stage3_pending_controller_failures.pop(req_id, None)
+            self._stage3_receive_waits.pop(req_id, None)
+            self._clear_stage3_draining_cancelled_load(req_id)
             self._stage3_pending_submits.pop(req_id, None)
             self._stage3_tp_submits.discard(req_id)
             self._stage3_deferred_native_failures.pop(req_id, None)
@@ -6397,27 +6121,34 @@ class TPURaidenConnectorWorker:
         self._done_recving = set()
         return done_sending, done_recving
 
+    def get_transfer_results(
+        self, finished_req_ids: set[str] | None = None
+    ) -> KVConnectorTransferResults:
+        done_sending, done_recving = self.get_finished(finished_req_ids)
+        failed_recving = self._pending_failed_recving
+        failed_block_ids = self._pending_failed_block_ids
+        self._pending_failed_recving = set()
+        self._pending_failed_block_ids = set()
+        if dist_utils.get_raiden_inline_load():
+            return KVConnectorTransferResults(
+                finished_sending=done_sending,
+                finished_recving=done_recving,
+            )
+        if failed_recving:
+            self._failed_block_ids.difference_update(failed_block_ids)
+        return KVConnectorTransferResults(
+            finished_sending=done_sending,
+            finished_recving=done_recving,
+            failed_recving=failed_recving,
+        )
+
     def _poll_finished(self, engine: "KVCacheManager") -> None:
-        if (
-            not self.is_producer
-            and self._raiden_stage3_enabled()
-            and not self._stage3_sharded_consumer()
-        ):
+        if not self.is_producer and not self._stage3_sharded_consumer():
             self._drain_stage3_submit_outcomes()
         done_sending, done_recving, failed_recving = engine.poll_stats()
         sender_failures: set[str] = set()
         cancelled_sends: set[str] = set()
-        if self.is_producer and not self._raiden_stage3_enabled():
-            for req_id in done_sending:
-                self._legacy_registered_sends.discard(str(req_id))
-            for req_id in failed_recving:
-                self._legacy_registered_sends.discard(str(req_id))
-        elif not self.is_producer and not self._raiden_stage3_enabled():
-            for req_id in done_recving:
-                self._legacy_submitted_loads.discard(str(req_id))
-            for req_id in failed_recving:
-                self._legacy_submitted_loads.discard(str(req_id))
-        if self.is_producer and self._raiden_stage3_enabled():
+        if self.is_producer:
             # The native manager's third tuple is named failed_recving for
             # historical pull semantics, but ReshardPush sender failures are
             # reported there too. Native completion is per transfer plan, so
@@ -6425,7 +6156,7 @@ class TPURaidenConnectorWorker:
             # with FA onto the one base ID known to vLLM.
             self._stage3_record_producer_send_terminals(done_sending, failed_recving)
             failed_recving = []
-        elif self._raiden_stage3_enabled():
+        else:
             # Stage-3 success requires both halves: the synchronous facade RPC
             # has observed the controller's RaidenFuture, and the local manager
             # has observed byte completion. Ignore stale/unrelated manager
@@ -6474,40 +6205,121 @@ class TPURaidenConnectorWorker:
                         done_recving.append(req_id)
             for req_id in done_recving:
                 if req_id in self._stage3_inflight_submits:
-                    self._stage3_deferred_native_failures[req_id] = False
+                    self._stage3_deferred_native_failures.setdefault(req_id, False)
             for req_id in failed_recving:
                 if req_id in self._stage3_inflight_submits:
                     self._stage3_deferred_native_failures[req_id] = True
+            native_failed_recvs = list(
+                dict.fromkeys(
+                    req_id
+                    for req_id in failed_recving
+                    if req_id in self._stage3_controller_accepted
+                    and req_id not in self._stage3_inflight_submits
+                    and req_id not in self._stage3_terminal_loads
+                    and req_id not in self._stage3_draining_cancelled_loads
+                )
+            )
+            native_failed_set = set(native_failed_recvs)
             done_recving = [
                 req_id
                 for req_id in done_recving
                 if req_id in self._stage3_controller_accepted
                 and req_id not in self._stage3_inflight_submits
+                and req_id not in self._stage3_terminal_loads
+                and req_id not in self._stage3_draining_cancelled_loads
+                and req_id not in native_failed_set
             ]
-            failed_recving = [
-                req_id
-                for req_id in failed_recving
-                if req_id in self._stage3_controller_accepted
-                and req_id not in self._stage3_inflight_submits
-            ]
-            terminal_recvs = set(done_recving) | set(failed_recving)
+            failed_recving = []
+            terminal_recvs = set(done_recving) | native_failed_set
             for req_id in terminal_recvs:
-                self._stage3_pending_controller_failures.pop(req_id, None)
-            now = time.perf_counter()
-            expired_uncertain = {
+                self._stage3_receive_waits.pop(req_id, None)
+            now = time.time()
+            if self._stage3_draining_cancelled_loads:
+                drain_timeout_s = float(dist_utils.get_p2p_wait_pull_timeout())
+                settled_cancelled: list[str] = []
+                for req_id, uuid in self._stage3_draining_cancelled_loads.items():
+                    if (
+                        req_id not in self._stage3_inflight_submits
+                        and req_id not in self._stage3_tp_submits
+                        and self._cancel_stage3_transfer(
+                            engine,
+                            uuid,
+                            req_id,
+                            error_logged=self._stage3_cancel_receive_error_logged,
+                            label="receive",
+                        )
+                        is True
+                    ):
+                        settled_cancelled.append(req_id)
+                        continue
+                    parked_at = self._stage3_draining_cancelled_load_since.setdefault(
+                        req_id, now
+                    )
+                    if (
+                        now - parked_at > drain_timeout_s
+                        and req_id not in self._stage3_draining_cancelled_load_logged
+                    ):
+                        self._stage3_draining_cancelled_load_logged.add(req_id)
+                        logger.error(
+                            "Stage-3 cancelled receive still draining past "
+                            "p2p_wait_pull_timeout (%.1fs) req_id=%s "
+                            "destination_req_id=%s uuid=%s blocks=%d",
+                            drain_timeout_s,
+                            self._stage3_source_request_id(req_id),
+                            req_id,
+                            uuid if uuid is not None else "unknown",
+                            len(self._load_block_ids.get(req_id, ())),
+                        )
+                for req_id in settled_cancelled:
+                    self._clear_stage3_draining_cancelled_load(req_id)
+                    self._record_stage3_load_failure(
+                        req_id, self._load_block_ids.get(req_id, [])
+                    )
+                    failed_recving.append(req_id)
+            for req_id in native_failed_recvs:
+                if self._cancel_or_drain_stage3_load(engine, req_id):
+                    failed_recving.append(req_id)
+            now_mono = time.perf_counter()
+            expired = {
                 req_id
-                for req_id, deadline in self._stage3_pending_controller_failures.items()
-                if deadline <= now
+                for req_id, wait in self._stage3_receive_waits.items()
+                if wait.deadline <= now_mono
+                and req_id in self._stage3_controller_accepted
+                and req_id not in self._stage3_inflight_submits
+                and req_id not in self._stage3_terminal_loads
             }
-            if expired_uncertain:
-                failed_recving = list(set(failed_recving) | expired_uncertain)
-                for req_id in expired_uncertain:
-                    self._stage3_pending_controller_failures.pop(req_id, None)
+            timeout_logged: set[str] = set()
+            for req_id in expired:
+                if not self._stage3_receive_waits[req_id].uncertain:
+                    logger.error(
+                        "Stage-3 consumer load timed out req_id=%s "
+                        "destination_req_id=%s "
+                        "uuid=%s tp_rank=%d timeout_s=%s",
+                        self._stage3_source_request_id(req_id),
+                        req_id,
+                        self._stage3_submitted_loads.get(req_id, "unknown"),
+                        self.tp_rank,
+                        dist_utils.get_p2p_wait_pull_timeout(),
+                    )
+                    timeout_logged.add(req_id)
+                if self._cancel_or_drain_stage3_load(engine, req_id):
+                    failed_recving.append(req_id)
+            aborted_active = [
+                req_id
+                for req_id in self._stage3_finished_loads_pending_cleanup
+                if req_id not in terminal_recvs
+                and req_id not in self._stage3_terminal_loads
+                and req_id not in self._stage3_draining_cancelled_loads
+                and req_id not in self._stage3_pending_submits
+            ]
+            for req_id in aborted_active:
+                if self._cancel_or_drain_stage3_load(engine, req_id):
+                    failed_recving.append(req_id)
             self._stage3_terminal_loads.update(done_recving)
             self._stage3_terminal_loads.update(failed_recving)
-        if self.is_producer and self._raiden_stage3_enabled():
+        if self.is_producer:
             facade, _ = self._require_stage3_controller()
-            now = time.perf_counter()
+            now = time.time()
             self._probe_stage3_registrations(facade, now)
             expired_candidates = {
                 req_id
@@ -6515,6 +6327,7 @@ class TPURaidenConnectorWorker:
                 if registration.expiration_time <= now
                 and req_id not in self._stage3_terminal_cleanup
                 and req_id not in self._stage3_send_outcomes
+                and req_id not in self._stage3_draining_sends
             }
             if expired_candidates:
                 for req_id in expired_candidates:
@@ -6526,7 +6339,7 @@ class TPURaidenConnectorWorker:
                         # cancellation is the whole cancellation.
                         self._stage3_send_outcomes[req_id] = "cancelled"
             done_sending, sender_failures, cancelled_sends = (
-                self._stage3_ready_producer_send_terminals()
+                self._stage3_ready_producer_send_terminals(engine)
             )
             if cancelled_sends:
                 logger.warning(
@@ -6559,7 +6372,7 @@ class TPURaidenConnectorWorker:
                 self.tp_rank,
                 sender_failures,
             )
-        if self.is_producer and self._raiden_stage3_enabled():
+        if self.is_producer:
             transfer_rank = self._local_raiden_transfer_rank()
             for req_id in done_sending:
                 registration = self._stage3_registered_sends.get(req_id)
@@ -6589,7 +6402,7 @@ class TPURaidenConnectorWorker:
                     registration.uuid if registration is not None else "unknown",
                     transfer_rank,
                 )
-        elif self._raiden_stage3_enabled():
+        else:
             for req_id in done_recving:
                 uuid = self._stage3_submitted_loads.get(req_id)
                 num_tokens = self._stage3_submitted_load_tokens.get(req_id)
@@ -6628,6 +6441,8 @@ class TPURaidenConnectorWorker:
                             ),
                         )
             for req_id in failed_recving:
+                if req_id in timeout_logged:
+                    continue
                 source_req_id = self._stage3_source_request_id(req_id)
                 logger.error(
                     "Stage-3 receiver native transfer failed req_id=%s "
@@ -6636,16 +6451,12 @@ class TPURaidenConnectorWorker:
                     req_id,
                     self._stage3_submitted_loads.get(req_id, "unknown"),
                 )
-        if self.is_producer and self._raiden_stage3_enabled():
+        if self.is_producer:
             for req_id in native_terminal_sends:
                 self._stage3_terminal_cleanup[req_id] = True
             for req_id in cancelled_sends:
                 self._stage3_terminal_cleanup[req_id] = False
-        if (
-            self._stage3_terminal_cleanup
-            and self.is_producer
-            and self._raiden_stage3_enabled()
-        ):
+        if self._stage3_terminal_cleanup and self.is_producer:
             facade, _ = self._require_stage3_controller()
             # Iterate accumulated terminal sends, not only this poll's delta.
             # If the controller RPC fails, get_finished propagates the error
@@ -6675,7 +6486,7 @@ class TPURaidenConnectorWorker:
                             uuid=registration.uuid,
                             unit=self._raiden_work_unit,
                         )
-                tombstone_deadline = time.perf_counter() + float(
+                tombstone_deadline = time.time() + float(
                     dist_utils.get_p2p_wait_pull_timeout()
                 )
                 self._stage3_terminal_sends[req_id] = _Stage3RegisteredSend(
@@ -6698,7 +6509,8 @@ class TPURaidenConnectorWorker:
         if not req_ids:
             return
         engine = self._ensure_raiden_transfer_engine()
-        deadline = time.perf_counter() + float(dist_utils.get_p2p_wait_pull_timeout())
+        deadline = time.time() + float(dist_utils.get_p2p_wait_pull_timeout())
+        logged_drain_wait = False
         while True:
             finished = self._done_recving | self._failed_recving
             if req_ids <= finished:
@@ -6707,7 +6519,42 @@ class TPURaidenConnectorWorker:
             finished = self._done_recving | self._failed_recving
             if req_ids <= finished:
                 return
-            if time.perf_counter() >= deadline:
+            if time.time() >= deadline:
+                # The forward reads these blocks next, and a decode request
+                # frees its blocks without delay, so no receive may stay armed
+                # past the inline deadline: cancel every accepted or uncertain
+                # load (even before its own RPC deadline) so it drains below
+                # and surfaces as a load error for recompute.
+                for req_id in sorted(req_ids - finished):
+                    if (
+                        req_id in self._stage3_submitted_loads
+                        and req_id not in self._stage3_terminal_loads
+                        and req_id not in self._stage3_draining_cancelled_loads
+                        and req_id not in self._stage3_inflight_submits
+                        and req_id not in self._stage3_tp_submits
+                        and req_id not in self._stage3_pending_submits
+                    ):
+                        self._cancel_or_drain_stage3_load(engine, req_id)
+                finished = self._done_recving | self._failed_recving
+                if req_ids <= finished:
+                    return
+                draining = sorted(
+                    req_id
+                    for req_id in req_ids - finished
+                    if req_id in self._stage3_draining_cancelled_loads
+                )
+                if draining:
+                    if not logged_drain_wait:
+                        logged_drain_wait = True
+                        logger.warning(
+                            "TPURaidenConnectorWorker rank%d --> waiting past "
+                            "inline-load deadline for cancelled Stage-3 "
+                            "receives to settle req_ids=%s",
+                            self.tp_rank,
+                            draining,
+                        )
+                    time.sleep(0.001)
+                    continue
                 pending = sorted(req_ids - finished)
                 logger.warning(
                     "TPURaidenConnectorWorker rank%d --> timed out waiting "
@@ -6731,21 +6578,12 @@ class TPURaidenConnectorWorker:
     def _ensure_raiden_transfer_engine(self) -> "KVCacheManager":
         if self._raiden_transfer_engine is not None:
             return self._raiden_transfer_engine
-        if self.runner is None:
-            raise RuntimeError("register_runner must be called before transfer")
-        engine = self._construct_raiden_transfer_engine(
-            self._flattened_kv_cache_tensors()
-        )
-        self._raiden_transfer_engine = engine
-        return engine
+        raise RuntimeError("register_runner must be called before transfer")
 
     def _construct_raiden_transfer_engine(
-        self, kv_caches: list[Any], *, num_slots: int | None = None
+        self, kv_caches: list[Any]
     ) -> "KVCacheManager":
         max_blocks = self._max_request_blocks()
-        if num_slots is None:
-            num_slots = self._num_raiden_slots(max_blocks)
-        stage3_enabled = self._raiden_stage3_enabled()
         endpoint_rank, node_id = self._raiden_endpoint_identity()
         local_control_port = self._rank_control_port(
             self.kv_transfer_port, rank=endpoint_rank
@@ -6755,46 +6593,40 @@ class TPURaidenConnectorWorker:
             node_id=node_id,
             local_control_port=local_control_port,
             max_blocks=max_blocks,
-            num_slots=num_slots,
+            num_slots=1,
             timeout_s=float(dist_utils.get_p2p_wait_pull_timeout()),
+            listener_port=0,
+            parallelism=(self._raiden_transfer_streams() if self.is_producer else 1),
         )
-        if stage3_enabled:
+        if _reshard_store_mode():
+            # Register this worker with its engine store's dispatch
+            # controller: the reshard coordinator submits transfer
+            # programs over the persistent channel this creates.
+            dispatch_address = _reshard_dispatch_address(self.dp_rank)
+            self._wait_for_address_ready(dispatch_address, timeout_s=300.0)
             manager_kwargs.update(
-                listener_port=0,
-                parallelism=(
-                    self._raiden_transfer_parallelism() if self.is_producer else 1
-                ),
+                raiden_worker_port=0,
+                raiden_controller_address=dispatch_address,
+                worker_id=f"worker_{self._local_raiden_transfer_rank()}",
             )
-            if _reshard_store_mode():
-                # Register this worker with its engine store's dispatch
-                # controller: the reshard coordinator submits transfer
-                # programs over the persistent channel this creates.
-                dispatch_address = _reshard_dispatch_address(self.dp_rank)
-                self._wait_for_address_ready(dispatch_address, timeout_s=30.0)
+        else:
+            controller_address = str(tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS).strip()
+            if controller_address:
                 manager_kwargs.update(
                     raiden_worker_port=0,
-                    raiden_controller_address=dispatch_address,
+                    raiden_controller_address=controller_address,
                     worker_id=f"worker_{self._local_raiden_transfer_rank()}",
                 )
-            else:
-                controller_address = str(tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS).strip()
-                if controller_address:
-                    manager_kwargs.update(
-                        raiden_worker_port=0,
-                        raiden_controller_address=controller_address,
-                        worker_id=f"worker_{self._local_raiden_transfer_rank()}",
-                    )
         engine = self._new_raiden_manager(**manager_kwargs)
         logger.info(
             "TPURaidenConnectorWorker rank%d --> Raiden engine enabled | "
-            "legacy_control_port=%d data_endpoint=%s listener_endpoint=%s "
-            "max_blocks=%d num_slots=%d",
+            "local_control_port=%d data_endpoint=%s listener_endpoint=%s "
+            "max_blocks=%d num_slots=1",
             self.tp_rank,
             local_control_port,
             str(getattr(engine, "transfer_address", "")),
             str(getattr(engine, "listener_address", "")),
             max_blocks,
-            num_slots,
         )
         return engine
 
@@ -6804,13 +6636,13 @@ class TPURaidenConnectorWorker:
 
         host, port_str = address.rsplit(":", 1)
         port = int(port_str)
-        deadline = time.perf_counter() + timeout_s
+        deadline = time.time() + timeout_s
         while True:
             try:
                 with socket.create_connection((host, port), timeout=0.5):
                     return
             except OSError as err:
-                if time.perf_counter() >= deadline:
+                if time.time() >= deadline:
                     raise TimeoutError(
                         f"Timed out waiting for address {address} to be ready"
                     ) from err
@@ -6819,44 +6651,34 @@ class TPURaidenConnectorWorker:
     def _raiden_endpoint_identity(self) -> tuple[int, int]:
         """(endpoint rank, node id) of this worker's transfer engine.
 
-        The endpoint rank offsets the control port. A Stage-3 producer and
-        every pipeline stage are their own endpoint and node (the transfer
-        rank); a non-pipelined consumer is one endpoint per engine, its
-        node being the data-parallel replica.
+        The endpoint rank offsets the control port. A producer and every
+        pipeline stage are their own endpoint and node (the transfer rank);
+        a non-pipelined consumer is one endpoint per engine, its node being
+        the data-parallel replica.
         """
-        stage3_enabled = self._raiden_stage3_enabled()
-        if stage3_enabled and (
-            self.is_producer or _engine_is_pipeline(self.vllm_config)
-        ):
+        if self.is_producer or _engine_is_pipeline(self.vllm_config):
             rank = self._local_raiden_transfer_rank()
             return rank, rank
-        if stage3_enabled:
-            return self.tp_rank, self.dp_rank
-        return self.tp_rank, self.tp_rank
+        return self.tp_rank, self.dp_rank
 
-    def _rank_control_port(self, base_port: int, *, rank: int | None = None) -> int:
-        if rank is None:
-            rank = self.tp_rank
+    def _rank_control_port(self, base_port: int, *, rank: int) -> int:
         return int(base_port) + 2 * int(rank)
 
-    def _resolve_remote_endpoint(self, req_meta: LoadMeta) -> str:
-        if isinstance(req_meta.remote_host, list):
-            # If the producer is sharded across nodes, fetch the shard from
-            # the same counterpart node. Otherwise, fetch everything from the one node.
-            node_idx = self.node_id if len(req_meta.remote_host) > 1 else 0
-            host = req_meta.remote_host[node_idx]
-            base_port = int(req_meta.remote_port[node_idx])
-            # Per-node bases already carry the node offset (each entry is that
-            # node's first-rank control port), so dial with the node-local rank.
-            ranks_per_node = max(1, self.tp_size // len(req_meta.remote_host))
-            local_rank = self.tp_rank - node_idx * ranks_per_node
-            return f"{host}:{self._rank_control_port(base_port, rank=local_rank)}"
-        host = req_meta.remote_host
-        base_port = int(req_meta.remote_port)
-        return f"{host}:{self._rank_control_port(base_port)}"
-
     def _max_request_blocks(self) -> int:
-        block_size = self.vllm_config.cache_config.block_size
+        # Block ids address rank-local attention pages. PCP/DCP partition
+        # the same context axis, so one logical page spans all CP ranks.
+        # Their supported configurations use at most one of PCP/DCP > 1.
+        parallel = self.vllm_config.parallel_config
+        pcp_size = parallel.prefill_context_parallel_size
+        dcp_size = parallel.decode_context_parallel_size
+        if pcp_size > 1 and dcp_size > 1:
+            raise ValueError(
+                "Raiden staging capacity does not support PCP and DCP both > 1 "
+                f"(prefill_context_parallel_size={pcp_size}, "
+                f"decode_context_parallel_size={dcp_size})."
+            )
+        cp_size = max(pcp_size, dcp_size)
+        block_size = self.vllm_config.cache_config.block_size * cp_size
         max_model_len = self.vllm_config.model_config.max_model_len
         return max(1, (max_model_len + block_size - 1) // block_size)
 
@@ -6885,6 +6707,11 @@ class TPURaidenConnectorWorker:
             for layer_name in getattr(group, "layer_names", ()):
                 group_of_layer[str(layer_name)] = index
         fa_pages = int(self._max_request_blocks())
+        # A consumer under a staging budget leases one sub-transfer window
+        # of FA pages instead of a whole max-length request.
+        window = self._raiden_fa_window_blocks(manifest, kv_cache_groups)
+        if 0 < window < fa_pages:
+            fa_pages = window
         # storage -> {block table: blocks one transfer touches from it}
         tables_by_storage: dict[int, dict[Any, int]] = {}
         full_mirror: set[int] = set()
@@ -6912,6 +6739,103 @@ class TPURaidenConnectorWorker:
             else:
                 hints.append(sum(tables_by_storage[storage].values()))
         return hints
+
+    def _raiden_fa_window_blocks(self, manifest: Any, kv_cache_groups: Any) -> int:
+        """Full-attention destination pages one sub-transfer may carry on
+        this consumer, or 0 for whole-request transfers.
+
+        TPU_RAIDEN_POOL_STAGING_WINDOW_BLOCKS sets it directly; otherwise
+        TPU_RAIDEN_POOL_STAGING_BUDGET_MB (per rank, over every bounded
+        storage) is split evenly across the storages that stage FA pages:
+        each storage's share holds ``leases`` sub-transfers of ``window``
+        FA pages plus one state block per GDN group sharing the storage, and
+        the smallest storage window wins (all FA tags are sliced alike).
+        Producers never window: the consumer requests windows, and a
+        producer's arena must hold whatever slice it is asked to send. Both
+        peers need a tpu-sync with sub-transfer chains (the source controller
+        slices; a producer without them plans the request whole, which a
+        window-sized arena refuses). Per-layer FA tags are never windowed
+        (see below), so the arena then keeps whole-request leases.
+        """
+        if self.is_producer:
+            return 0
+        explicit = int(dist_utils.get_raiden_pool_staging_window_blocks())
+        budget_bytes = int(dist_utils.get_raiden_pool_staging_budget_mb()) * (1024**2)
+        if explicit <= 0 and budget_bytes <= 0:
+            self._stage3_fa_window_blocks = 0
+            return 0
+        if _use_per_layer_pool_tags():
+            # Per-layer FA tags replay one destination list, and the source
+            # controller does not window a tag whose destination ids another
+            # tag also names: it would plan the request whole, which an arena
+            # sized for the window then refuses. Keep whole-request leases.
+            logger.warning(
+                "Raiden pool staging budget/window requested under "
+                "TPU_RAIDEN_POOL_TAGS_PER_LAYER=1, which the source controller "
+                "does not window; keeping whole-request staging leases"
+            )
+            self._stage3_fa_window_blocks = 0
+            return 0
+        fa_pages = int(self._max_request_blocks())
+        if explicit > 0:
+            window = explicit
+        else:
+            from vllm_torchtpu.distributed.kv_transfer.raiden import (
+                pool_manifest as rpm,
+            )
+
+            leases = max(1, int(dist_utils.get_raiden_pool_staging_leases()))
+            group_of_layer: dict[str, int] = {}
+            for index, group in enumerate(kv_cache_groups or ()):
+                for layer_name in getattr(group, "layer_names", ()):
+                    group_of_layer[str(layer_name)] = index
+            # storage -> (stride bytes, has FA, state block tables)
+            strides: dict[int, int] = {}
+            fa_storages: set[int] = set()
+            state_tables: dict[int, set[Any]] = {}
+            opaque: set[int] = set()
+            for pool in manifest.pools:
+                tag = str(pool.tag)
+                storage = int(pool.storage_index)
+                strides[storage] = max(
+                    strides.get(storage, 0), int(pool.block_stride_bytes)
+                )
+                layer_name = str(pool.layer_name)
+                table = group_of_layer.get(layer_name, layer_name)
+                if tag.startswith(rpm.TAG_FA):
+                    fa_storages.add(storage)
+                elif tag.startswith(rpm.TAG_GDN_CONV) or tag.startswith(
+                    rpm.TAG_GDN_SSM
+                ):
+                    state_tables.setdefault(storage, set()).add(table)
+                else:
+                    opaque.add(storage)
+            bounded = {s for s in strides if s not in opaque}
+            fa_bounded = sorted(fa_storages & bounded)
+            if not fa_bounded:
+                self._stage3_fa_window_blocks = 0
+                return 0
+            share = budget_bytes // len(bounded)
+            window = fa_pages
+            for storage in fa_bounded:
+                slots = share // max(1, strides[storage])
+                per_lease = slots // leases
+                state_blocks = len(state_tables.get(storage, ()))
+                window = min(window, per_lease - state_blocks)
+            if window < 1:
+                raise ValueError(
+                    "TPU_RAIDEN_POOL_STAGING_BUDGET_MB="
+                    f"{dist_utils.get_raiden_pool_staging_budget_mb()} cannot "
+                    f"hold {leases} sub-transfer(s) of one full-attention page "
+                    f"plus state on each of {len(bounded)} bounded storages "
+                    f"(largest stride {max(strides[s] for s in fa_bounded)} B); "
+                    "raise the budget or lower TPU_RAIDEN_POOL_STAGING_LEASES"
+                )
+        window = int(window)
+        if window >= fa_pages:
+            window = 0
+        self._stage3_fa_window_blocks = window
+        return window
 
     def _register_raiden_pools(
         self, engine: Any, manifest: Any, kv_cache_groups: Any
@@ -6951,34 +6875,19 @@ class TPURaidenConnectorWorker:
             logger.info(
                 "Raiden host staging mode=%s leases=%s "
                 "bounded_bytes_per_shard=%s full_mirror_bytes_per_shard=%s "
-                "storages=%d",
+                "storages=%d sub_transfer_window_fa_pages=%d "
+                "(max_request_fa_pages=%d)",
                 staging.get("mode"),
                 staging.get("leases"),
                 staging.get("bounded_storage_bytes_per_shard"),
                 staging.get("full_storage_bytes_per_shard"),
                 len(staging.get("storages") or ()),
+                int(self._stage3_fa_window_blocks),
+                int(self._max_request_blocks()),
             )
         else:
             logger.info("Raiden host staging mode=full (legacy tpu_sync)")
         return summary
-
-    def _num_raiden_slots(self, max_blocks: int) -> int:
-        override = dist_utils.get_raiden_transfer_num_slots()
-        if override > 0:
-            return override
-        assert self.runner is not None
-        # Sum per-block bytes over every flattened tensor: cache entries
-        # can be heterogeneous e.g. split MLA nope/rope tesnsor list
-        # and DSA indexer tensor.
-        bytes_per_slot = 0
-        for kv_tensor in self._flattened_kv_cache_tensors():
-            tensor_bytes = kv_tensor.element_size() * max_blocks
-            for dim in kv_tensor.shape[1:]:
-                tensor_bytes *= int(dim)
-            bytes_per_slot += tensor_bytes
-        per_rank_budget = int(dist_utils.get_kv_shm_pool_gb() * (1024**3))
-        per_rank_budget //= max(1, self.tp_size)
-        return max(1, per_rank_budget // max(1, bytes_per_slot))
 
 
 def get_uuid() -> int:

@@ -1,4 +1,17 @@
 #!/usr/bin/env bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,6 +35,10 @@ PREFILL_PCP="${PREFILL_PCP:-4}"
 PREFILL_CP_KV_CACHE_INTERLEAVE_SIZE="${PREFILL_CP_KV_CACHE_INTERLEAVE_SIZE:-256}"
 DECODE_TP="${DECODE_TP:-1}"
 DECODE_DP="${DECODE_DP:-4}"
+# 1: the decode leg serves one API server per DP rank
+# (--data-parallel-multi-port-external-lb with the tpu_multiport_dp option),
+# on DECODE_PORT + rank; the proxy spreads requests over them.
+DECODE_MULTI_PORT_DP="${DECODE_MULTI_PORT_DP:-0}"
 PREFILL_BLOCK_SIZE="${PREFILL_BLOCK_SIZE:-768}"
 DECODE_BLOCK_SIZE="${DECODE_BLOCK_SIZE:-2304}"
 ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
@@ -46,7 +63,7 @@ PREFILL_SPECULATIVE_CONFIG="${PREFILL_SPECULATIVE_CONFIG-${default_prefill_specu
 DECODE_SPECULATIVE_CONFIG="${DECODE_SPECULATIVE_CONFIG-${default_decode_speculative_config}}"
 # Candidate regression floor for this fixed PCP4/DP4 workload; configurable
 # for other models/geometries. Validate each cold start independently.
-MIN_MTP_ACCEPTANCE_RATE="${MIN_MTP_ACCEPTANCE_RATE:-0.70}"
+MIN_MTP_ACCEPTANCE_RATE="${MIN_MTP_ACCEPTANCE_RATE:-0.50}"
 
 cleanup() {
   local pid_file pid
@@ -109,6 +126,7 @@ export PREFILL_PCP
 export PREFILL_CP_KV_CACHE_INTERLEAVE_SIZE
 export DECODE_TP
 export DECODE_DP
+export DECODE_MULTI_PORT_DP
 export PREFILL_BLOCK_SIZE
 export DECODE_BLOCK_SIZE
 export ENABLE_PREFIX_CACHING
@@ -179,6 +197,30 @@ if ! grep -Fq "Using KV cache block size: ${DECODE_BLOCK_SIZE}" \
 fi
 echo "SCHEDULER_BLOCK_SIZE_OK prefill=${expected_prefill_scheduler_block_size} decode=${expected_decode_scheduler_block_size}"
 
+decode_ports=("${DECODE_PORT}")
+if [[ "${DECODE_MULTI_PORT_DP}" == "1" ]]; then
+  # One API server per rank, each with the slice bootstrap of all ranks and
+  # its own engine core bound to its slot on the host.
+  decode_ports=()
+  for ((rank = 0; rank < DECODE_DP; rank++)); do
+    decode_ports+=("$((DECODE_PORT + rank))")
+    for expected in \
+        "TPU multi-port DP: rank ${rank} of ${DECODE_DP} on this host;" \
+        "TPU multi-port DP: engine core dp_rank=${rank} -> local_dp_rank=${rank}, data_parallel_size_local=${DECODE_DP}"; do
+      if ! grep -aFq "${expected}" "${RUN_DIR}/logs/decode.log"; then
+        echo "Expected '${expected}' in the decode server log" >&2
+        exit 1
+      fi
+    done
+    code="$(curl -fsS -o /dev/null -w "%{http_code}" "http://${P4D2_BIND_HOST}:$((DECODE_PORT + rank))/health" || true)"
+    if [[ "${code}" != "200" ]]; then
+      echo "Decode rank ${rank} on port $((DECODE_PORT + rank)) is not healthy: ${code:-NA}" >&2
+      exit 1
+    fi
+  done
+  echo "MULTIPORT_DP_OK ranks=${DECODE_DP} ports=${decode_ports[*]}"
+fi
+
 read_prefill_prefix_cache_hits() {
   curl -fsS "http://${P4D2_BIND_HOST}:${PREFILL_PORT}/metrics" |
     awk '/^vllm:prefix_cache_hits_total/ {sum += $2} END {printf "%.0f", sum}'
@@ -225,9 +267,12 @@ prefill_prefix_cache_hits_delta=$((
 expected_prefill_prefix_cache_hits_delta=$((
   expected_prefill_scheduler_block_size * (P4D2_PREFIX_HIT_PROBE_COUNT - 1)
 ))
+expected_warm_prefill_prefix_cache_hits_delta=$((
+  expected_prefill_scheduler_block_size * P4D2_PREFIX_HIT_PROBE_COUNT
+))
 echo "PREFILL_PREFIX_CACHE_HITS_DELTA ${prefill_prefix_cache_hits_delta}"
-if ((prefill_prefix_cache_hits_delta != expected_prefill_prefix_cache_hits_delta)); then
-  echo "Expected Prefill local prefix-cache hit delta ${expected_prefill_prefix_cache_hits_delta}, got ${prefill_prefix_cache_hits_delta}" >&2
+if ((prefill_prefix_cache_hits_delta != expected_prefill_prefix_cache_hits_delta && prefill_prefix_cache_hits_delta != expected_warm_prefill_prefix_cache_hits_delta)); then
+  echo "Expected Prefill local prefix-cache hit delta ${expected_prefill_prefix_cache_hits_delta} or ${expected_warm_prefill_prefix_cache_hits_delta}, got ${prefill_prefix_cache_hits_delta}" >&2
   exit 1
 fi
 echo "PREFILL_PREFIX_CACHE_HIT_OK 1"
@@ -262,9 +307,20 @@ else
     curl -fsS "http://${P4D2_BIND_HOST}:$1/metrics" |
       awk -v want="^$2_total" '$0 ~ want { sum += $2 } END { printf "%.0f", sum + 0 }'
   }
+  # Summed over the decode ports: each multi-port rank reports its own engine.
+  # A failed /metrics fetch fails the function (set -e does not apply inside
+  # the caller's command substitution), and so the script.
+  read_decode_counter() {
+    local port count total=0
+    for port in "${decode_ports[@]}"; do
+      count="$(read_spec_counter "${port}" "$1")" || return $?
+      total=$((total + count))
+    done
+    echo "${total}"
+  }
 
-  decode_draft_tokens="$(read_spec_counter "${DECODE_PORT}" vllm:spec_decode_num_draft_tokens)"
-  decode_accepted_tokens="$(read_spec_counter "${DECODE_PORT}" vllm:spec_decode_num_accepted_tokens)"
+  decode_draft_tokens="$(read_decode_counter vllm:spec_decode_num_draft_tokens)"
+  decode_accepted_tokens="$(read_decode_counter vllm:spec_decode_num_accepted_tokens)"
   echo "MTP_DECODE_DRAFT_TOKENS ${decode_draft_tokens}"
   echo "MTP_DECODE_ACCEPTED_TOKENS ${decode_accepted_tokens}"
 

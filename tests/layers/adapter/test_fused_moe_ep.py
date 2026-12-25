@@ -62,6 +62,7 @@ def _layer(experts=4, hidden=8, inter=16, **overrides):
         routed_scaling_factor=1.0,
         moe_config=SimpleNamespace(
             experts_per_token=2,
+            is_sequence_parallel=False,
             moe_parallel_config=SimpleNamespace(
                 use_ep=True, pcp_size=1, is_sequence_parallel=False
             ),
@@ -107,6 +108,14 @@ def _prebuild(
 
 
 @pytest.fixture(autouse=True)
+def _default_scale_layouts():
+    """Every scale table here gets the default layout unless a test says
+    otherwise: torch_tpu's layout query needs a TPU."""
+    with patch.object(bridge, "_default_scale_layout", return_value=[2, 1, 0]) as query:
+        yield query
+
+
+@pytest.fixture(autouse=True)
 def _armed():
     """Every test here runs as if the operator asked for the kernel."""
     with (
@@ -134,6 +143,68 @@ def test_native_replica_groups_reach_prebuilt_op():
         == "op"
     )
     assert seen[0]["token_replica_groups"] == groups
+
+
+@pytest.mark.parametrize(
+    "w1_minor,w2_minor", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_fp4_scale_layouts_reach_prebuilt_op(
+    _default_scale_layouts, w1_minor, w2_minor
+):
+    # Each table is read in the layout torch_tpu gives its own [E, blocks, N]
+    # shape: w13 has 2 blocks here and w2 has 4.
+    def layout(shape):
+        minor = w1_minor if shape[1] == 2 else w2_minor
+        return [2, 0, 1] if minor else [2, 1, 0]
+
+    _default_scale_layouts.side_effect = layout
+    seen = []
+    assert (
+        _prebuild(
+            _fp4_layer(hidden=1024, inter=2048),
+            weight_format="fp4",
+            rhs_qb=512,
+            build_op=lambda *args, **kw: seen.append(kw) or "op",
+        )
+        == "op"
+    )
+    queried = {c.args[0] for c in _default_scale_layouts.call_args_list}
+    assert queried == {(1, 2, 4096), (1, 4, 1024)}
+    assert seen[0]["w1_scales_expert_second_minor"] is w1_minor
+    assert seen[0]["w2_scales_expert_second_minor"] is w2_minor
+
+
+def test_fp8_never_reads_scales_expert_second_minor(_default_scale_layouts):
+    _default_scale_layouts.return_value = [2, 0, 1]
+    seen = []
+    assert (
+        _prebuild(_layer(), build_op=lambda *args, **kw: seen.append(kw) or "op")
+        == "op"
+    )
+    _default_scale_layouts.assert_not_called()
+    assert seen[0]["w1_scales_expert_second_minor"] is False
+    assert seen[0]["w2_scales_expert_second_minor"] is False
+
+
+@pytest.mark.parametrize(
+    "staged,expected,warns",
+    [
+        ([2, 0, 1], [2, 0, 1], False),
+        ([2, 1, 0], [2, 1, 0], False),
+        ([2, 1, 0], [2, 0, 1], True),
+        ([2, 0, 1], [2, 1, 0], True),
+    ],
+)
+def test_staged_scale_layout_mismatch_warns(
+    _default_scale_layouts, staged, expected, warns
+):
+    _default_scale_layouts.return_value = expected
+    with (
+        patch.object(bridge, "_staged_scale_layout", return_value=staged),
+        patch.object(bridge.logger, "warning_once") as warning,
+    ):
+        bridge._check_staged_scale_layouts([torch.ones(24, 14, 256)])
+    assert warning.called is warns
 
 
 @pytest.mark.parametrize("sharded_plan", [False, True])
@@ -180,9 +251,12 @@ def test_replica_groups_are_part_of_op_cache_and_kernel_call(
         dict(scoring_fn="sigmoid" if scoring_fn == "softmax" else "softmax"),
         dict(has_score_bias=not has_bias),
         dict(routed_scaling_factor=scale + 1.0),
+        dict(w1_scales_expert_second_minor=True),
+        dict(w2_scales_expert_second_minor=True),
+        dict(agq_min_local_tokens=2048),
     ):
         assert bridge._build_op(*args, **(options | changed)) is not replicated
-    assert len(closures) == 5
+    assert len(closures) == 8
     x = jnp.ones((8, 8), dtype=jnp.bfloat16)
     bias = jnp.arange(4, dtype=jnp.bfloat16)
     operands = (
@@ -202,6 +276,8 @@ def test_replica_groups_are_part_of_op_cache_and_kernel_call(
     assert forwarded["scoring_fn"] == scoring_fn
     assert forwarded["routed_scaling_factor"] == scale
     assert forwarded["sharded_plan"] is sharded_plan
+    assert forwarded["w1_scales_expert_second_minor"] is False
+    assert forwarded["w2_scales_expert_second_minor"] is False
     if has_bias:
         np.testing.assert_array_equal(forwarded["score_bias"], bias)
         assert forwarded["score_bias"].dtype == jnp.float32
@@ -302,12 +378,41 @@ def test_qwen_4096_bucket_is_not_refused_by_smem():
     assert _prebuild(layer, topk=10, node_tokens=32768) == "op"
 
 
-def test_fixed_smem_working_set_is_still_checked():
-    gather_bytes = token_gather_smem_bytes(bridge._TILE_M)
-    assert gather_bytes == 2048
+@pytest.mark.parametrize(
+    "taller,gather_bytes",
+    [
+        (None, 2048),  # the real gate with no chip record: _TILE_M's
+        (False, 2048),
+        (True, 3072),  # a layer whose prefill steps take 256-row tiles
+    ],
+)
+def test_fixed_smem_working_set_is_still_checked(taller, gather_bytes):
+    """The token-gather windows are sized for the tile this layer's prefill
+    steps take, as the kernel's rule decides it for the layer's expert."""
+    from vllm_torchtpu.kernels.fused_moe.v2 import host
+
+    asked = []
+
+    def tile_rows(*args, **kwargs):
+        asked.append(args)
+        return host.PREFILL_TILE_M if taller else host.TILE_M
+
+    tile = host.PREFILL_TILE_M if taller else host.TILE_M
+    assert token_gather_smem_bytes(tile) == gather_bytes
     needed = bridge._SMEM_OVERHEAD_BYTES + gather_bytes
-    assert _prebuild(_layer(), smem_bytes=needed) == "op"
-    assert _prebuild(_layer(), smem_bytes=needed - 1) is None
+    # taller=None runs the real rule with no chip record, as on a CPU host,
+    # whatever host this runs on.
+    rule = (
+        patch.object(bridge, "prefill_tile_rows", side_effect=tile_rows)
+        if taller is not None
+        else patch.object(host, "tpu_info_or_none", return_value=None)
+    )
+    with rule:
+        assert _prebuild(_layer(), smem_bytes=needed) == "op"
+        assert _prebuild(_layer(), smem_bytes=needed - 1) is None
+    if taller is not None:
+        # The layer's own expert: 4 local experts of 8 x 16, fp8 weights.
+        assert asked[0] == (4, 8, 16, "fp8", None)
 
 
 @pytest.mark.parametrize(
@@ -334,8 +439,11 @@ def test_refused_when_the_expert_blocks_are_not_equal():
     assert _prebuild(_layer(global_num_experts=4 * _STUB_EP)) == "op"
 
 
-def test_refused_on_a_non_silu_activation():
-    assert _prebuild(_layer(), activation="gelu") is None
+@pytest.mark.parametrize("activation", ["gelu", "silu_bf16", "swiglustep:4.0"])
+def test_refused_on_a_non_silu_activation(activation):
+    # "silu_bf16" (additional_config tpu_moe_silu_bf16) needs bfloat16
+    # roundings this kernel does not fuse, so such a layer must stay on gmm_v2.
+    assert _prebuild(_layer(), activation=activation) is None
 
 
 def test_refused_when_the_layer_carries_expert_biases():
@@ -360,11 +468,63 @@ def test_refused_on_routing_the_kernel_does_not_implement(routing):
     assert _prebuild(_layer(**routing)) is None
 
 
-def test_refused_while_the_routing_simulator_is_on():
+def test_refused_while_a_non_uniform_routing_simulator_is_on():
     from vllm_torchtpu.layers.adapter import moe_routing
 
-    with patch.object(moe_routing, "_SIMULATION_STRATEGY", object()):
+    with (
+        patch.object(moe_routing, "_SIMULATION_STRATEGY", object()),
+        patch.object(moe_routing, "_strategy_name", "normal_routing"),
+    ):
         assert _prebuild(_layer()) is None
+
+
+def test_arms_under_uniform_random_routing_simulation():
+    """uniform_random is honoured in-op (`_simulated_routing_operands`)."""
+    from vllm_torchtpu.layers.adapter import moe_routing
+
+    with (
+        patch.object(moe_routing, "_SIMULATION_STRATEGY", object()),
+        patch.object(moe_routing, "_strategy_name", moe_routing._UNIFORM_RANDOM),
+    ):
+        assert _prebuild(_layer()) == "op"
+
+
+def test_simulated_routing_operands_are_untouched_without_a_simulator():
+    from vllm_torchtpu.layers.adapter import moe_routing
+
+    logits = torch.randn(4, 8, dtype=torch.bfloat16)
+    bias = torch.randn(8)
+    ids = torch.zeros(4, 2, dtype=torch.int32)
+    with patch.object(moe_routing, "_SIMULATION_STRATEGY", None):
+        got = bridge._simulated_routing_operands(logits, bias, ids)
+    assert got[0] is logits and got[1] is bias and got[2] is ids
+
+
+def test_simulated_routing_operands_draw_uniform_experts():
+    from vllm_torchtpu.layers.adapter import moe_routing
+
+    tokens, experts, topk = 8192, 64, 4
+    logits = torch.randn(tokens, experts, dtype=torch.bfloat16)
+    bias = torch.randn(experts)
+    ids = torch.zeros(tokens, topk, dtype=torch.int32)
+    with (
+        patch.object(moe_routing, "_SIMULATION_STRATEGY", object()),
+        patch.object(moe_routing, "_strategy_name", moe_routing._UNIFORM_RANDOM),
+    ):
+        gating, zero_bias, sim_ids = bridge._simulated_routing_operands(
+            logits, bias, ids
+        )
+    # f32 noise: bf16 would tie and bias top-k toward low expert ids.
+    assert gating.dtype == torch.float32 and gating.shape == logits.shape
+    assert torch.equal(zero_bias, torch.zeros_like(bias))
+    assert sim_ids.dtype == torch.int32 and sim_ids.shape == ids.shape
+    # Hash ids are the noise's own top-k: distinct per token, in range.
+    assert torch.equal(sim_ids, torch.topk(gating, k=topk, dim=-1).indices.int())
+    assert int(sim_ids.min()) >= 0 and int(sim_ids.max()) < experts
+    assert all(len(set(row)) == topk for row in sim_ids.tolist())
+    # Uniform: every expert's load is near tokens * topk / experts (512 here).
+    load = torch.bincount(sim_ids.flatten().long(), minlength=experts).float()
+    assert float(load.max() / load.mean()) < 1.25
 
 
 def test_arming_is_per_layer_not_per_process():
@@ -477,6 +637,79 @@ def test_forward_masks_padded_router_logits_when_enabled(monkeypatch):
         assert torch.isnan(masked[3]).all()
     finally:
         token_padding.set_padding_state(None)
+
+
+def test_forward_masks_sequence_parallel_shard_of_router_logits(monkeypatch):
+    """Under sequence-parallel MoE, fused_moe_ep masks this TP rank's shard."""
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    seen = []
+    owner = SimpleNamespace()
+    setattr(
+        owner, bridge.FUSED_MOE_EP_OP_ATTR, lambda *args: seen.append(args) or args[0]
+    )
+    hidden = torch.zeros(2, 8)
+    weights = torch.empty(0)
+    scales = torch.ones(1, 1)
+    logits = torch.ones(2, 8, dtype=torch.float32)
+    # 4-token step with 3 valid rows over 2 TP ranks: rank 0 [F, F], rank 1 [F, T].
+    state = token_padding.TokenPaddingState.create(
+        4, device="cpu", sequence_parallel_rank=1, sequence_parallel_size=2
+    )
+    state.update(local_valid_tokens=3, local_padded_tokens=4)
+    token_padding.set_padding_state(state)
+    try:
+        monkeypatch.setattr(envs, "TPU_MOE_SKIP_PADDED_TOKENS", True)
+        bridge.fused_moe_ep(
+            owner,
+            hidden,
+            weights,
+            weights,
+            scales,
+            scales,
+            logits,
+            is_sequence_parallel=True,
+        )
+        masked = seen[-1][5]
+        assert torch.equal(masked[0], logits[0])
+        assert torch.isnan(masked[1]).all()
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_forward_masks_padding_after_uniform_random_simulation(monkeypatch):
+    """Padded rows stay NaN and real rows finite under uniform_random.
+
+    Masking first would put NaN into the simulation's mean anchor and so into
+    every row, leaving every token unrouted.
+    """
+    from vllm_torchtpu.layers.adapter import moe_routing, token_padding
+
+    seen = []
+    owner = SimpleNamespace()
+    setattr(
+        owner, bridge.FUSED_MOE_EP_OP_ATTR, lambda *args: seen.append(args) or args[0]
+    )
+    hidden = torch.zeros(4, 8)
+    weights = torch.empty(0)
+    scales = torch.ones(1, 1)
+    logits = torch.ones(4, 8, dtype=torch.bfloat16)
+    monkeypatch.setattr(envs, "TPU_MOE_SKIP_PADDED_TOKENS", True)
+    monkeypatch.setattr(moe_routing, "_SIMULATION_STRATEGY", object())
+    monkeypatch.setattr(moe_routing, "_strategy_name", moe_routing._UNIFORM_RANDOM)
+    token_padding.set_padding_state(
+        token_padding.TokenPaddingState(
+            local_padding_mask=torch.tensor([False, True, False, True])
+        )
+    )
+    try:
+        bridge.fused_moe_ep(owner, hidden, weights, weights, scales, scales, logits)
+    finally:
+        token_padding.set_padding_state(None)
+    gating = seen[-1][5]
+    assert gating.dtype == torch.float32
+    assert torch.isfinite(gating[[0, 2]]).all()
+    assert torch.isnan(gating[[1, 3]]).all()
 
 
 @pytest.mark.parametrize(
@@ -725,6 +958,7 @@ def _nvfp4_checkpoint_layer(hidden=512, inter=512, use_ep=True):
     layer.global_num_experts = _STUB_EP
     layer.moe_config = SimpleNamespace(
         experts_per_token=2,
+        is_sequence_parallel=False,
         moe_parallel_config=SimpleNamespace(
             use_ep=use_ep, pcp_size=1, is_sequence_parallel=False
         ),
@@ -831,7 +1065,7 @@ def test_nvfp4_load_prepares_scales_and_dispatches_only_when_armed(
         monkeypatch.setattr(
             nvfp4.moe_routing,
             "route",
-            lambda *args: (
+            lambda *args, **kwargs: (
                 torch.ones(2, 2, dtype=torch.bfloat16),
                 torch.zeros(2, 2, dtype=torch.int32),
             ),
@@ -1095,3 +1329,53 @@ def test_pcp_size_reads_the_layer_parallel_config():
     assert bridge._pcp_size(layer) == 1
     layer.moe_config.moe_parallel_config.pcp_size = 4
     assert bridge._pcp_size(layer) == 4
+
+
+def test_fused_scale_buffers_are_fresh_bases_aliased_by_the_parameters():
+    # A view graph input costs a materializing program per step on torch_tpu,
+    # so the kernel's tables must be base tensors, bit-identical to the
+    # squeezed loader tables, and the 4-D parameters must not hold a 2nd copy.
+    layer = torch.nn.Module()
+    w13 = torch.rand(3, 4, 1, 256)
+    w2 = torch.rand(3, 2, 1, 128)
+    layer.w13_weight_scale = torch.nn.Parameter(w13.clone(), requires_grad=False)
+    layer.w2_weight_scale = torch.nn.Parameter(w2.clone(), requires_grad=False)
+    loaded = {
+        p: getattr(layer, p).data_ptr() for p in ("w13_weight_scale", "w2_weight_scale")
+    }
+    bridge.register_fused_scale_buffers(layer)
+    for param, buf, ref in (
+        ("w13_weight_scale", "_tpu_fused_w13_scale", w13),
+        ("w2_weight_scale", "_tpu_fused_w2_scale", w2),
+    ):
+        table, weight = getattr(layer, buf), getattr(layer, param)
+        assert table._base is None and table.is_contiguous()
+        assert table.data_ptr() != loaded[param]
+        assert torch.equal(table.view(torch.int32), ref.squeeze(2).view(torch.int32))
+        assert buf in dict(layer.named_buffers())
+        assert isinstance(weight, torch.nn.Parameter) and not weight.requires_grad
+        assert weight.shape == ref.shape and weight.data_ptr() == table.data_ptr()
+
+
+def test_the_built_op_lets_the_kernel_pick_the_tile(monkeypatch):
+    """The adapter hands the kernel capacity=None: the tile height is the
+    kernel's per-step choice (host.step_tile_rows), not the adapter's."""
+    from unittest.mock import Mock
+
+    from vllm_torchtpu.kernels.fused_moe import v2
+
+    monkeypatch.setattr(bridge, "_OPS", {})
+    closures = []
+
+    def build(name, fn, **kwargs):
+        closures.append(fn)
+        return Mock()
+
+    monkeypatch.setattr(bridge, "jax_op", build)
+    kernel = Mock(side_effect=lambda x, *args, **kwargs: x)
+    monkeypatch.setattr(v2, "fused_ep_moe_v2", kernel)
+    bridge._build_op(None, 2, True, "silu", None, True)
+    x = jnp.ones((8, 8), dtype=jnp.bfloat16)
+    rank = jnp.zeros((1, 1), dtype=jnp.int32)
+    closures[0](x, None, None, None, None, jnp.zeros((8, 4)), rank)
+    assert kernel.call_args.kwargs["capacity"] is None

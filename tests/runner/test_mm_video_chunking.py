@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Unit tests for the vision-encoder video frame chunking
 (`MM_ENCODER_FRAME_CHUNK_PATCH_SIZE`).
 
@@ -12,6 +24,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import pytest
 import torch
 
 from vllm_torchtpu.runner import mm_video_chunking as mvc
@@ -125,15 +138,23 @@ class TestChunkedVideoEncodingContext:
     """``chunked_video_encoding`` swaps ``embed_multimodal`` only while the
     body runs, and only when chunking is enabled."""
 
-    def test_wraps_and_restores(self):
-        model = torch.nn.Linear(2, 2)
+    @pytest.mark.parametrize("on_instance", [True, False])
+    def test_wraps_and_restores(self, on_instance):
         calls = []
 
-        def embed_multimodal(**mm_kwargs):
+        def embed_multimodal(*_, **mm_kwargs):
             calls.append(mm_kwargs)
             return (torch.ones((4, 3)),)
 
-        model.embed_multimodal = embed_multimodal
+        if on_instance:
+            model = torch.nn.Linear(2, 2)
+            model.embed_multimodal = embed_multimodal
+        else:
+            cls = type(
+                "Model", (torch.nn.Linear,), {"embed_multimodal": embed_multimodal}
+            )
+            model = cls(2, 2)
+        original = model.embed_multimodal
         model_config = SimpleNamespace(multimodal_config=None)
 
         kwargs, _, _ = _make_video_kwargs(8, 2, 2)  # 32 patches
@@ -141,13 +162,15 @@ class TestChunkedVideoEncodingContext:
             patch.dict(os.environ, {"MM_ENCODER_FRAME_CHUNK_PATCH_SIZE": "8"}),
             mvc.chunked_video_encoding(model, model_config),
         ):
-            assert model.embed_multimodal is not embed_multimodal
+            assert model.embed_multimodal != original
             model.embed_multimodal(**kwargs)
 
         # Chunked into 4 forwards of 2 temporal patches each ...
         assert len(calls) == 4
-        # ... and the original callable is restored on exit.
-        assert model.embed_multimodal is embed_multimodal
+        # ... and the original callable is restored on exit, on the instance
+        # or, without one there, from the class.
+        assert model.embed_multimodal == original
+        assert ("embed_multimodal" in vars(model)) is on_instance
 
     def test_noop_when_disabled(self):
         model = torch.nn.Linear(2, 2)

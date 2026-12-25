@@ -99,7 +99,7 @@ def _collect_rank_to_device_id(
     rank_to_device_id: dict[int, int] = {}
     for item in gathered:
         if item is None:
-            raise RuntimeError("CP device id gather returned an empty entry.")
+            raise RuntimeError("Group device id gather returned an empty entry.")
         rank, gathered_device_id = item
         rank_to_device_id[int(rank)] = int(gathered_device_id)
     return rank_to_device_id
@@ -138,7 +138,7 @@ def get_cp_group_layout(group: Any | None) -> CpGroupLayout:
     missing = [rank for rank in ranks if rank not in rank_to_device_id]
     if missing:
         raise RuntimeError(
-            "Could not map all CP ranks to TPU global device ids: "
+            "Could not map all group ranks to TPU global device ids: "
             f"missing={missing}, ranks={ranks}, gathered={rank_to_device_id}"
         )
     device_ids = tuple(rank_to_device_id[rank] for rank in ranks)
@@ -153,14 +153,16 @@ def get_cp_group_layout(group: Any | None) -> CpGroupLayout:
 
 
 def get_pipeline_stage() -> tuple[int, int]:
-    """This worker's pipeline stage and the number of stages.
+    """This worker's pipeline stage and the number of stages, both within
+    its torch.distributed world: its slice's stages under a pipeline over
+    several slices (pp_slices), every stage otherwise.
 
     (0, 1) without pipeline parallelism or before distributed init.
     """
     try:
-        from vllm.distributed.parallel_state import get_pp_group
+        from vllm_torchtpu.distributed.pp_slices import in_slice_pipeline_group
 
-        group = get_pp_group()
+        group = in_slice_pipeline_group()
     except (AssertionError, ImportError):
         return 0, 1
     return int(group.rank_in_group), int(group.world_size)
@@ -180,9 +182,9 @@ def get_stage_mesh(
       group: the stage's process group.
       device_ids: the TPU device ids of `group`, in rank order.
     """
-    from torch_tpu._internal.pallas import get_pallas_mesh
+    from torch.tpu.pallas import get_pallas_mesh
 
-    # TODO(yinlin): torch_tpu releases refuse a mesh smaller than the world
+    # TODO: torch_tpu releases refuse a mesh smaller than the world
     # here, and pp_validation turns such stages away; make the stage group
     # standalone once the pinned torch_tpu has google-pytorch/torch_tpu#4387.
     mesh = get_pallas_mesh(

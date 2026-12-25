@@ -1,14 +1,28 @@
-# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import torch
 from vllm.v1.outputs import DraftTokenIds
-from vllm.v1.spec_decode.ngram_proposer import NgramProposer
+
+from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
+from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
+from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -47,10 +61,10 @@ class SpecDecodeMetadata:
     # uploads this only for a chunk with nothing substituted.
     deferred_draft_token_ids_cpu: np.ndarray | None = None
 
-    def upload_deferred_draft_token_ids(self, device: torch.device) -> torch.Tensor:
+    def upload_deferred_draft_token_ids(self, runner: TPUModelRunner) -> torch.Tensor:
         assert self.deferred_draft_token_ids_cpu is not None
-        return torch.from_numpy(self.deferred_draft_token_ids_cpu).to(
-            device, non_blocking=True
+        return stage_h2d_upload(
+            runner, torch.from_numpy(self.deferred_draft_token_ids_cpu)
         )
 
 
@@ -64,10 +78,10 @@ class SpeculativeDecodingManager:
         # Cached draft tokens.
         self._draft_token_ids: list[list[int]] | None = None
         # For async-scheduling: in-flight D2H copy of drafts on device,
-        # as (cpu_tensor, ready_event, req_ids snapshot). See
-        # stage_draft_token_ids_for_host.
+        # as (per-chunk cpu tensors, per-chunk real row counts, ready_event,
+        # req_ids snapshot). See stage_draft_token_ids_for_host.
         self._staged_draft_copy: (
-            tuple[torch.Tensor, torch.Event | None, list[str]] | None
+            tuple[list[torch.Tensor], list[int], torch.Event | None, list[str]] | None
         ) = None
         self.spec_token_ids: dict[str, list[int]] = {}
         # Content-keyed cache for get_spec_decode_metadata: 7 of its 8 device
@@ -85,11 +99,14 @@ class SpeculativeDecodingManager:
             # For async scheduling: the engine only asks when a step carries
             # structured-output requests, to swap real drafts into the
             # deferred grammar-bitmask computation.
-            drafts_cpu, ready_event, req_ids = self._staged_draft_copy
+            drafts_cpu, real_lens, ready_event, req_ids = self._staged_draft_copy
             self._staged_draft_copy = None
             if ready_event is not None:
                 ready_event.synchronize()
-            return DraftTokenIds(req_ids, drafts_cpu.tolist())
+            # Trim each bucketed chunk to its real rows on the host.
+            rows = [t[:n] for t, n in zip(drafts_cpu, real_lens)]
+            merged = rows[0] if len(rows) == 1 else torch.cat(rows, dim=0)
+            return DraftTokenIds(req_ids, merged.tolist())
         if self._draft_token_ids is None:
             return None
         num_reqs = self.runner.input_batch.num_reqs
@@ -98,7 +115,11 @@ class SpeculativeDecodingManager:
         self._draft_token_ids = None
         return DraftTokenIds(req_ids, draft_token_ids)
 
-    def stage_draft_token_ids_for_host(self, drafts: torch.Tensor) -> None:
+    def stage_draft_token_ids_for_host(
+        self,
+        drafts: torch.Tensor | list[torch.Tensor],
+        real_lens: list[int] | None = None,
+    ) -> None:
         """Starts a non-blocking D2H copy of drafts on device.
 
         Async scheduling keeps drafts on device (return_device=True), but the
@@ -107,18 +128,30 @@ class SpeculativeDecodingManager:
         the next step's forward, so take only waits for the copy itself.
         Note that req_ids must be snapshotted now because take_draft_token_ids()
         is called after the next step's execute_model mutates input_batch.
+
+        `drafts` is either one exact `[num_reqs, K]` tensor (eagle3) or one
+        bucketed `[rows, K]` tensor per chunk with `real_lens` giving each
+        chunk's real request count (bucketed-draft proposer, dflash/dspark).
+        Padded chunks are copied whole and trimmed on the host, so the copy's
+        shapes stay bucketed.
         """
         num_reqs = self.runner.input_batch.num_reqs
-        assert drafts.shape[0] == num_reqs, (
-            f"drafts rows {drafts.shape[0]} != num_reqs {num_reqs}"
-        )
+        if isinstance(drafts, torch.Tensor):
+            assert drafts.shape[0] == num_reqs, (
+                f"drafts rows {drafts.shape[0]} != num_reqs {num_reqs}"
+            )
+            chunks = [drafts]
+            lens = [num_reqs]
+        else:
+            chunks = list(drafts)
+            lens = [int(n) for n in real_lens or ()]
         req_ids = list(self.runner.input_batch.req_ids[:num_reqs])
-        drafts_cpu = drafts.to("cpu", non_blocking=True)
+        drafts_cpu = [t.to("cpu", non_blocking=True) for t in chunks]
         ready_event = None
-        if drafts.device.type != "cpu":
+        if chunks[0].device.type != "cpu":
             ready_event = torch.tpu.Event()
             ready_event.record()
-        self._staged_draft_copy = (drafts_cpu, ready_event, req_ids)
+        self._staged_draft_copy = (drafts_cpu, lens, ready_event, req_ids)
 
     def propose_draft_token_ids(
         self,
@@ -128,8 +161,8 @@ class SpeculativeDecodingManager:
         scheduler_output=None,
         return_device: bool = False,
         next_tokens_per_chunk: list[torch.Tensor] | None = None,
-        device_seed: torch.Tensor | None = None,
-    ) -> torch.Tensor | None:
+        device_seed: torch.Tensor | list[torch.Tensor] | None = None,
+    ) -> torch.Tensor | list[torch.Tensor] | None:
         """Proposes draft token IDs based on the speculative decoding method.
 
         The single dispatch point for all draft proposing. eagle3 is called
@@ -153,17 +186,19 @@ class SpeculativeDecodingManager:
             this step (host-seed path only; the device paths derive this
             on-device).
           scheduler_output: vLLM SchedulerOutput; carries the per-step spec
-            token budget for ngram and the partial-prefill next-token lookup
-            for eagle3.
-          return_device: return the raw ``[num_reqs, K]`` device tensor
-            instead of caching a host list for take_draft_token_ids.
+            token budget (ngram, and the host drafts of the other proposers
+            under dynamic speculative decoding) and the partial-prefill
+            next-token lookup for eagle3.
+          return_device: return the device drafts instead of caching a host
+            list: one exact ``[num_reqs, K]`` tensor (eagle3) or one bucketed
+            tensor per chunk (bucketed-draft proposers).
           next_tokens_per_chunk: on-device rejection-sampler output (spec
             verify step).
           device_seed: on-device just-sampled tokens (prefill / non-spec
-            step).
+            step): a flat batch tensor, or one bucketed tensor per chunk.
 
         Returns:
-          The raw device tensor when return_device=True; otherwise None (the
+          The raw device drafts when return_device=True; otherwise None (the
           host list is cached in self._draft_token_ids).
         """
         num_reqs = self.runner.input_batch.num_reqs
@@ -192,22 +227,48 @@ class SpeculativeDecodingManager:
             )
             return None
         elif self.runner._is_async_drafter:
-            result = self.runner._async_drafter.propose(
-                sampled_token_ids[:num_reqs]
-                if sampled_token_ids
-                else sampled_token_ids,
-                discard_sampled_tokens_req_indices or [],
-                num_rejected_tokens_np,
-                scheduler_output,
-                return_device=return_device,
-                next_tokens_per_chunk=next_tokens_per_chunk,
-                device_seed=device_seed,
+            drafter = self.runner._async_drafter
+            sampled = (
+                sampled_token_ids[:num_reqs] if sampled_token_ids else sampled_token_ids
             )
+            discard = discard_sampled_tokens_req_indices or []
+            if isinstance(drafter, DFlashProposer):
+                # Bucketed drafters take one seed tensor per chunk.
+                assert device_seed is None or isinstance(device_seed, list)
+                result = drafter.propose(
+                    sampled,
+                    discard,
+                    num_rejected_tokens_np,
+                    scheduler_output,
+                    return_device=return_device,
+                    next_tokens_per_chunk=next_tokens_per_chunk,
+                    device_seed=device_seed,
+                )
+            else:
+                assert device_seed is None or isinstance(device_seed, torch.Tensor)
+                result = drafter.propose(
+                    sampled,
+                    discard,
+                    num_rejected_tokens_np,
+                    scheduler_output,
+                    return_device=return_device,
+                    next_tokens_per_chunk=next_tokens_per_chunk,
+                    device_seed=device_seed,
+                )
             if return_device:
-                assert isinstance(result, torch.Tensor)
+                assert isinstance(result, torch.Tensor | list)
                 return result
             assert isinstance(result, list)
-            self._draft_token_ids = result
+            draft_token_ids = cast("list[list[int]]", result)
+            if self.runner.speculative_config.uses_dynamic_speculative_decoding():
+                # The drafter always proposes num_speculative_tokens. Under
+                # async scheduling the scheduler's placeholders already cap the
+                # next step's drafts at this step's K; in sync mode it schedules
+                # every draft it gets, so cut them here, as upstream proposers do.
+                assert scheduler_output is not None
+                k = scheduler_output.num_spec_tokens_to_schedule
+                draft_token_ids = [drafts[:k] for drafts in draft_token_ids]
+            self._draft_token_ids = draft_token_ids
             return None
         else:
             raise NotImplementedError(
@@ -258,8 +319,8 @@ class SpeculativeDecodingManager:
                 draft_token_ids=(
                     None
                     if defer_draft_token_ids
-                    else torch.from_numpy(padded_draft_token_ids).to(
-                        self.runner.device, non_blocking=True
+                    else stage_h2d_upload(
+                        self.runner, torch.from_numpy(padded_draft_token_ids)
                     )
                 ),
                 draft_lengths=self._meta_cache.draft_lengths,
@@ -361,36 +422,23 @@ class SpeculativeDecodingManager:
         padded_group_indices = np.zeros(padded_logits_length, dtype=np.int32)
         padded_group_indices[: group_indices.shape[0]] = group_indices
 
-        # CPU -> TPU copy.
-        device = self.runner.device
+        # CPU -> TPU copy. Each source is a host array built for this call;
+        # staging holds it until the wait on the first fence recorded after
+        # the upload.
+        def upload(host: np.ndarray) -> torch.Tensor:
+            return stage_h2d_upload(self.runner, torch.from_numpy(host))
 
         metadata = SpecDecodeMetadata(
             draft_token_ids=(
-                None
-                if defer_draft_token_ids
-                else torch.from_numpy(padded_draft_token_ids).to(
-                    device, non_blocking=True
-                )
+                None if defer_draft_token_ids else upload(padded_draft_token_ids)
             ),
-            draft_lengths=torch.from_numpy(padded_num_draft_tokens).to(
-                device, non_blocking=True
-            ),
+            draft_lengths=upload(padded_num_draft_tokens),
             draft_lengths_cpu=num_draft_tokens,
-            target_logits_indices=torch.from_numpy(padded_target_logits_indices).to(
-                device, non_blocking=True
-            ),
-            bonus_logits_indices=torch.from_numpy(padded_bonus_logits_indices).to(
-                device, non_blocking=True
-            ),
-            final_logits_indices=torch.from_numpy(padded_logits_indices).to(
-                device, non_blocking=True
-            ),
-            segment_ids=torch.from_numpy(padded_segment_ids).to(
-                device, non_blocking=True
-            ),
-            group_indices=torch.from_numpy(padded_group_indices).to(
-                device, non_blocking=True
-            ),
+            target_logits_indices=upload(padded_target_logits_indices),
+            bonus_logits_indices=upload(padded_bonus_logits_indices),
+            final_logits_indices=upload(padded_logits_indices),
+            segment_ids=upload(padded_segment_ids),
+            group_indices=upload(padded_group_indices),
             deferred_draft_token_ids_cpu=(
                 padded_draft_token_ids if defer_draft_token_ids else None
             ),

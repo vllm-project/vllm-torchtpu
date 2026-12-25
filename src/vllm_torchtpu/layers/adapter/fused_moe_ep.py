@@ -48,7 +48,7 @@ import jax
 import jax.numpy as jnp
 import torch
 from jax.sharding import PartitionSpec
-from torch_tpu._internal.pallas import jax_op
+from torch.tpu.pallas import jax_op
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.ep_mesh import (
@@ -56,22 +56,23 @@ from vllm_torchtpu.distributed.ep_mesh import (
     build_ep_mesh,
     ep_mesh_index,
     ep_rank_order,
+    ep_sorted_gather_group,
     ep_token_replica_groups,
 )
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
+    HIDDEN_LANE_BLOCK,
     PACK4,
+    TILE_M,
     U32_SUBLANE_TILE,
+    prefill_tile_rows,
     token_gather_smem_bytes,
+    tpu_info_or_none,
 )
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 logger = init_logger(__name__)
-
-# The tile height the kernel slabs rows into, and the unit its ragged stride
-# rounds to. The kernel's routing tables are built against this value, so it
-# is not free to change here alone.
-_TILE_M = 128
 
 # SMEM used by the resident routing tables and Mosaic's scalar working set,
 # excluding the two fixed token-gather windows. Measured by subtracting the
@@ -79,7 +80,8 @@ _TILE_M = 128
 _SMEM_OVERHEAD_BYTES = 236 * 1024
 
 # One op for every shape: `fused_ep_moe_v2` derives its routing block and ragged
-# stride from the operands when they are not given, so nothing here has to vary
+# stride from the operands when they are not given, and its tile height too
+# (capacity=None: host.step_tile_rows), so nothing here has to vary
 # with the token count -- which is what keeps the token count out of the traced
 # graph.
 FUSED_MOE_EP_OP_NAME = "pallas::fused_moe_ep"
@@ -177,8 +179,16 @@ def _build_op(
     has_hash_ids=False,
     *,
     token_replica_groups=None,
+    sorted_gather=None,
+    w1_scales_expert_second_minor=False,
+    w2_scales_expert_second_minor=False,
+    agq_min_local_tokens=1024,
 ):
-    """The op for this closure, built once per distinct closure and reused."""
+    """The op for this closure, built once per distinct closure and reused.
+
+    `sorted_gather` is `ep_sorted_gather_group()`'s (group, positions), or
+    None for the single fused program. With it the op is a `_SortedGatherOp`.
+    """
     from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat, fused_ep_moe_v2
 
     key = (
@@ -194,6 +204,10 @@ def _build_op(
         routed_scaling_factor,
         has_hash_ids,
         token_replica_groups,
+        None if sorted_gather is None else sorted_gather[1],
+        w1_scales_expert_second_minor,
+        w2_scales_expert_second_minor,
+        agq_min_local_tokens,
     )
     cached = _OPS.get(key)
     if cached is not None:
@@ -208,7 +222,9 @@ def _build_op(
         scoring_fn=scoring_fn, routed_scaling_factor=routed_scaling_factor
     )
 
-    def call(x, w1, w2, w1_scale, w2_scale, gating, rank, **bias_kw):
+    # Any: the layer, route or compute result depending on bias_kw's stage;
+    # each wrapper below declares the one it returns.
+    def call(x, w1, w2, w1_scale, w2_scale, gating, rank, **bias_kw) -> Any:
         # The router's top-k selector writes into an f32 accumulator ref, so a
         # bf16 gate output -- which is what the model's gate matmul produces --
         # fails inside the kernel on a dtype mismatch. Widen at the boundary;
@@ -224,7 +240,8 @@ def _build_op(
             topk=topk,
             renormalize=renormalize,
             mesh=mesh,
-            capacity=_TILE_M,
+            # The kernel picks the tile height per step (host.step_tile_rows).
+            capacity=None,
             block=None,
             ragged_stride=None,
             weight_format=WeightFormat(weight_format),
@@ -232,7 +249,10 @@ def _build_op(
             act_fn=activation,
             mesh_ep_ranks=mesh_expert_order,
             sharded_plan=sharded_plan,
+            agq_min_local_tokens=agq_min_local_tokens,
             token_replica_groups=token_replica_groups,
+            w1_scales_expert_second_minor=w1_scales_expert_second_minor,
+            w2_scales_expert_second_minor=w2_scales_expert_second_minor,
             **bias_kw,
             **routing_kw,
         )
@@ -336,8 +356,208 @@ def _build_op(
         return torch.empty_like(x)
 
     op.register_fake(_fake)
+    if sorted_gather is not None:
+        op = _build_split_ops(
+            name,
+            call,
+            mesh,
+            input_specs,
+            spec,
+            topk,
+            weight_format,
+            has_score_bias,
+            has_hash_ids,
+            token_replica_groups,
+            sorted_gather,
+        )
     _OPS[key] = op
     return op
+
+
+class _SortedGatherOp:
+    """The fused layer as route, a torch all-gather, compute.
+
+    Called exactly like the single op. The gather runs over
+    `ep_sorted_gather_group`'s device-id ordered group while both programs
+    keep the rank-ordered mesh; compute is told where each rank's rows
+    landed. Holds no mesh, so it is safe to reach from a traced forward.
+    """
+
+    def __init__(self, route, compute, group):
+        self.route = route
+        self.compute = compute
+        self.group = group
+
+    def __call__(self, x, w1, w2, w1_scale, w2_scale, gating, rank, *extra):
+        from torch.distributed import _functional_collectives as funcol
+
+        operands = (x, w1, w2, w1_scale, w2_scale, gating, rank, *extra)
+        q, router_weights, payload = self.route(*operands)
+        q_g = funcol.wait_tensor(funcol.all_gather_tensor(q, 0, self.group))
+        return self.compute(*operands, q_g, router_weights, payload)
+
+
+def _build_split_ops(
+    name,
+    call,
+    mesh,
+    input_specs,
+    spec,
+    topk,
+    weight_format,
+    has_score_bias,
+    has_hash_ids,
+    token_replica_groups,
+    sorted_gather,
+):
+    """`_SortedGatherOp` for the closure `call` was built for."""
+    from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat
+    from vllm_torchtpu.kernels.fused_moe.v2.host import weight_form
+    from vllm_torchtpu.kernels.fused_moe.v2.layer import _exchange_layout
+    from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import replica_wire_rows
+
+    group, positions = sorted_gather
+    ep = mesh.shape[EP_AXIS_NAME]
+    quantized = weight_form(WeightFormat(weight_format)).quantized_activations
+
+    def extra_kw(extra):
+        if has_score_bias:
+            return dict(score_bias=extra.astype(jnp.float32))
+        if has_hash_ids:
+            return dict(hash_topk_ids=extra.astype(jnp.int32))
+        return {}
+
+    def route(
+        x: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        gating: jax.Array,
+        rank: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return call(x, w1, w2, w1_scale, w2_scale, gating, rank, stage="route")
+
+    def route_extra(
+        x: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        gating: jax.Array,
+        rank: jax.Array,
+        extra: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return call(
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            gating,
+            rank,
+            stage="route",
+            **extra_kw(extra),
+        )
+
+    def compute(
+        x: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        gating: jax.Array,
+        rank: jax.Array,
+        q_g: jax.Array,
+        router_weights: jax.Array,
+        payload: jax.Array,
+    ) -> jax.Array:
+        return call(
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            gating,
+            rank,
+            stage="compute",
+            routed=(q_g, router_weights, payload),
+            gather_positions=positions,
+        )
+
+    def compute_extra(
+        x: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        gating: jax.Array,
+        rank: jax.Array,
+        extra: jax.Array,
+        q_g: jax.Array,
+        router_weights: jax.Array,
+        payload: jax.Array,
+    ) -> jax.Array:
+        return call(
+            x,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            gating,
+            rank,
+            stage="compute",
+            routed=(q_g, router_weights, payload),
+            gather_positions=positions,
+            **extra_kw(extra),
+        )
+
+    has_extra = has_score_bias or has_hash_ids
+    route_op = jax_op(
+        f"{name}_route",
+        route_extra if has_extra else route,
+        mesh=mesh,
+        input_partition_specs=input_specs,
+        output_partition_specs=(spec,) * 3,
+    )
+    # q_g is the whole gather on every rank: one block of mesh-wide rows per
+    # shard, so it is sharded on axis 0 like the rest.
+    compute_op = jax_op(
+        f"{name}_compute",
+        compute_extra if has_extra else compute,
+        mesh=mesh,
+        input_partition_specs=input_specs + (spec,) * 3,
+        output_partition_specs=spec,
+    )
+
+    replica_width = len(token_replica_groups[0]) if token_replica_groups else 1
+
+    # x.shape[0] is symbolic here, and must stay unguarded: see
+    # replica_wire_rows, the padded row count route returns for that reason.
+    def _route_fake(x, w1, *_args, **_kwargs):
+        t_wire = replica_wire_rows(x.shape[0], replica_width, U32_SUBLANE_TILE)
+        width = _exchange_layout(t_wire, topk, w1.shape[0] * ep, quantized)[-1]
+        q_dtype = torch.float8_e4m3fn if quantized else torch.bfloat16
+        return (
+            x.new_empty(
+                (t_wire, x.shape[1] // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK),
+                dtype=q_dtype,
+            ),
+            x.new_empty((t_wire, topk), dtype=torch.float32),
+            x.new_empty((1, width), dtype=torch.int32),
+        )
+
+    def _compute_fake(x, *_args, **_kwargs):
+        return torch.empty_like(x)
+
+    route_op.register_fake(_route_fake)
+    compute_op.register_fake(_compute_fake)
+    logger.info_once(
+        "Fused EP MoE: activation all-gather runs over the device-id ordered "
+        "group | gather_positions=%s",
+        positions,
+    )
+    return _SortedGatherOp(route_op, compute_op, group)
 
 
 def fused_moe_ep(
@@ -350,6 +570,8 @@ def fused_moe_ep(
     router_logits: torch.Tensor,
     score_bias: torch.Tensor | None = None,
     hash_ids: torch.Tensor | None = None,
+    *,
+    is_sequence_parallel: bool = False,
 ) -> torch.Tensor:
     """Run one MoE layer through the fused EP kernel.
 
@@ -376,10 +598,139 @@ def fused_moe_ep(
             _squeeze_channel_scale_checked(w1_scale),
             _squeeze_channel_scale_checked(w2_scale),
         )
+    # Simulate before masking: the padding mask writes NaN rows, which would
+    # make the simulation's mean anchor NaN and leave every row unrouted.
+    router_logits, score_bias, hash_ids = _simulated_routing_operands(
+        router_logits, score_bias, hash_ids
+    )
     if envs.TPU_MOE_SKIP_PADDED_TOKENS:
-        router_logits = token_padding.mask_router_logits_for_padding(router_logits)
+        router_logits = token_padding.mask_router_logits_for_padding(
+            router_logits, is_sequence_parallel
+        )
     extra = tuple(t for t in (score_bias, hash_ids) if t is not None)
     return op(hidden_states, w1, w2, *scales, router_logits, _RANK_BUFFER, *extra)
+
+
+def _simulated_routing_operands(
+    router_logits: torch.Tensor,
+    score_bias: torch.Tensor | None,
+    hash_ids: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """The kernel's routing operands, under `uniform_random` routing simulation.
+
+    The fused kernel scores and selects experts itself, so
+    `moe_routing.maybe_simulate_routing` never runs on this path. To make
+    `VLLM_MOE_ROUTING_SIMULATION_STRATEGY=uniform_random` mean here what it
+    means on the grouped-matmul path -- every token's experts drawn uniformly
+    at random, so expert load is balanced in expectation -- the kernel is
+    handed operands whose top-k IS that draw:
+
+    - gating: `moe_routing.uniform_random_logits`, the f32 noise anchored to
+      the real logits' mean that `moe_routing._uniform_random_routing` draws
+      from.
+    - score bias: zeros, so the correction bias cannot shift the draw.
+    - hash ids (hash-routed layers): top-k of the same noise.
+
+    The gate weights are the kernel's scoring of the noise rather than the
+    grouped-matmul path's ones; the expert choice, which is what the simulation
+    exists to control, is the same distribution. Profiling only: the model's
+    output is meaningless, as `moe_routing` already warns at import.
+
+    Returns the operands unchanged when no simulation is set.
+    """
+    from vllm_torchtpu.layers.adapter import moe_routing
+
+    if not moe_routing.is_uniform_random_simulation():
+        return router_logits, score_bias, hash_ids
+    noise = moe_routing.uniform_random_logits(router_logits)
+    if hash_ids is not None:
+        hash_ids = torch.topk(noise, k=hash_ids.shape[-1], dim=-1).indices.to(
+            torch.int32
+        )
+    if score_bias is not None:
+        score_bias = torch.zeros_like(score_bias)
+    return noise, score_bias, hash_ids
+
+
+# The minor-to-major order of an [E, blocks, N] scale table whose expert axis
+# is second-minor: stored as [blocks, E, N].
+_EXPERT_SECOND_MINOR = [2, 0, 1]
+
+
+def _default_scale_layout(shape) -> list[int]:
+    """The minor-to-major order torch_tpu gives an f32 table of `shape`."""
+    from torch_tpu._internal.compile import tpu_torch_compile
+
+    return tpu_torch_compile.get_default_layout(torch.float32, tuple(shape))[0]
+
+
+def _staged_scale_layout(table) -> list[int] | None:
+    """The minor-to-major order of `table`'s device buffer, if it has one."""
+    from torch_tpu._internal.compile import tpu_torch_compile
+
+    layout = tpu_torch_compile.get_device_layout_if_materialized(table)
+    return None if layout is None else layout[0]
+
+
+def _scales_expert_second_minor(scale) -> bool:
+    """Whether the `[E, blocks, 1, N]` scale table `scale` is staged with its
+    expert axis second-minor.
+
+    `register_fused_scale_buffers` stages it as `[E, blocks, N]`, and torch_tpu
+    picks that buffer's layout: the one with less padding, so `{2,0,1}` when
+    `blocks` fills its sublane tiles worse than E does. It is asked here rather
+    than predicted, because the op is built before the table is staged.
+    """
+    experts, blocks, _, n = scale.shape
+    return _default_scale_layout((experts, blocks, n)) == _EXPERT_SECOND_MINOR
+
+
+def register_fused_scale_buffers(layer) -> None:
+    """Stage the fp4 weight scales as the `[E, K/block, N]` tables the op takes.
+
+    The loader's tables are `[E, K/block, 1, N]`. A squeeze of one is a view,
+    and torch_tpu materializes a view graph input with a program of its own
+    before every step, in a layout the kernel then copies out of again inside
+    the step. So each table is copied once into a base tensor of its own, and
+    the 4-D parameter becomes a view of that copy rather than a second one.
+    The tables are synced here because the loaders' own sync has already run.
+    """
+    tables = []
+    for param, buf in (
+        ("w13_weight_scale", "_tpu_fused_w13_scale"),
+        ("w2_weight_scale", "_tpu_fused_w2_scale"),
+    ):
+        table = fresh_buffer(getattr(layer, param).squeeze(2))
+        layer.register_buffer(buf, table, persistent=False)
+        setattr(
+            layer, param, torch.nn.Parameter(table.unsqueeze(2), requires_grad=False)
+        )
+        tables.append(table)
+    if tables[0].device.type == "tpu":
+        synchronize_tensors(tables)
+        _check_staged_scale_layouts(tables)
+
+
+def _check_staged_scale_layouts(tables) -> None:
+    """Warn if a staged scale table is not in the layout the op was built for.
+
+    `prebuild_fused_moe_ep` reads each table expert-second-minor exactly when
+    `_scales_expert_second_minor` says torch_tpu will stage it so. A table
+    staged otherwise gives the same output, but XLA copies it on every call.
+    """
+    for table in tables:
+        staged = _staged_scale_layout(table)
+        expected = _default_scale_layout(table.shape)
+        if staged is not None and (staged == _EXPERT_SECOND_MINOR) != (
+            expected == _EXPERT_SECOND_MINOR
+        ):
+            logger.warning_once(
+                "Fused EP MoE scale table %s was staged in layout %s, but the op "
+                "was built for %s, so XLA copies it on every call.",
+                tuple(table.shape),
+                staged,
+                expected,
+            )
 
 
 # The buffer `register_score_bias_buffer` stages the bias operand under, and
@@ -503,6 +854,9 @@ def prebuild_fused_moe_ep(
     silently. So the layer's table alone does not admit it; the caller's
     promise does.
 
+    For FP4, each scale table is read in the layout torch_tpu will stage it
+    in (`_scales_expert_second_minor`), so no caller has to predict it.
+
     `weights` optionally supplies (w1, w2, w1_scale, w2_scale) before they are
     installed on the layer. NVFP4 uses meta tensors describing the proposed
     requantized layout so admission precedes any lossy weight conversion.
@@ -545,8 +899,40 @@ def prebuild_fused_moe_ep(
         )
         return None
     ep = mesh.shape[EP_AXIS_NAME]
+    # Collective over the world, so before any refusal that could differ by
+    # rank; cached after the first layer.
+    sorted_gather = (
+        ep_sorted_gather_group() if envs.MOE_FUSED_EP_SORTED_GATHER else None
+    )
 
-    gather_bytes = token_gather_smem_bytes(_TILE_M)
+    if weights is None:
+        if weight_format == "fp4":
+            weights = (
+                layer.w13_weight,
+                layer.w2_weight,
+                layer.w13_weight_scale,
+                layer.w2_weight_scale,
+            )
+        else:
+            weights = (
+                layer.w13_weight,
+                layer.w2_weight,
+                layer.w13_weight_scale_inv,
+                layer.w2_weight_scale_inv,
+            )
+    w1, w2, w1_scale, w2_scale = weights
+    local_experts, hidden = w1.shape[0], w1.shape[1]
+    # Torch stores two FP4 output elements per byte; JAX sees the logical
+    # width after the bridge converts the native FP4 tensor.
+    inter = w1.shape[2] if weight_format == "fp4" else w1.shape[2] // 2
+
+    # The token-gather windows are sized for the tile a prefill-sized step of
+    # this layer's expert takes (the kernel's own rule), so a layer that stays
+    # at TILE_M keeps that footprint.
+    prefill_tile = prefill_tile_rows(
+        local_experts, hidden, inter, weight_format, rhs_qb
+    )
+    gather_bytes = token_gather_smem_bytes(prefill_tile)
     needed_smem = _SMEM_OVERHEAD_BYTES + gather_bytes
     smem = _smem_capacity_bytes()
     if needed_smem > smem:
@@ -569,27 +955,6 @@ def prebuild_fused_moe_ep(
         [[ep_mesh_index()]], dtype=torch.int32, device=layer.w13_weight.device
     )
     mesh_expert_order = _mesh_expert_order(ep)
-
-    if weights is None:
-        if weight_format == "fp4":
-            weights = (
-                layer.w13_weight,
-                layer.w2_weight,
-                layer.w13_weight_scale,
-                layer.w2_weight_scale,
-            )
-        else:
-            weights = (
-                layer.w13_weight,
-                layer.w2_weight,
-                layer.w13_weight_scale_inv,
-                layer.w2_weight_scale_inv,
-            )
-    w1, w2, w1_scale, w2_scale = weights
-    local_experts, hidden = w1.shape[0], w1.shape[1]
-    # Torch stores two FP4 output elements per byte; JAX sees the logical
-    # width after the bridge converts the native FP4 tensor.
-    inter = w1.shape[2] if weight_format == "fp4" else w1.shape[2] // 2
 
     # The threshold is applied here rather than per step: the op is shape
     # agnostic, so the only place a token count is known outside the traced
@@ -658,19 +1023,27 @@ def prebuild_fused_moe_ep(
         routed_scale,
         has_hash_ids,
         token_replica_groups=token_replica_groups,
+        sorted_gather=sorted_gather,
+        # Only FP4 has [E, blocks, N] scale tables.
+        w1_scales_expert_second_minor=weight_format == "fp4"
+        and _scales_expert_second_minor(w1_scale),
+        w2_scales_expert_second_minor=weight_format == "fp4"
+        and _scales_expert_second_minor(w2_scale),
+        agq_min_local_tokens=envs.MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS,
     )
     logger.info_once(
         "Fused EP MoE armed | hidden=%d inter=%d local_experts=%d ep=%d "
-        "pcp=%d topk=%d capacity=%d sharded_plan=%s format=%s rhs_qb=%s "
-        "act=%s scoring=%s score_bias=%s hash_routing=%s routed_scale=%s "
-        "token_replica_groups=%s",
+        "pcp=%d topk=%d capacity=%d prefill_capacity=%d sharded_plan=%s "
+        "format=%s rhs_qb=%s act=%s scoring=%s score_bias=%s hash_routing=%s "
+        "routed_scale=%s token_replica_groups=%s",
         hidden,
         inter,
         local_experts,
         ep,
         pcp,
         topk,
-        _TILE_M,
+        TILE_M,
+        prefill_tile,
         sharded_plan,
         weight_format,
         rhs_qb,
@@ -844,12 +1217,18 @@ def _unsupported_routing_reason(layer, *, supplies_hash_ids=False) -> str | None
             )
     # The routing simulator replaces the routing output wholesale, so a run
     # that asked for it and got real routing is a profiling result that is
-    # quietly not the thing it claims to measure.
-    if moe_routing._SIMULATION_STRATEGY is not None:
+    # quietly not the thing it claims to measure. The kernel routes by itself,
+    # so it can only honour a strategy whose draw can be handed to it as
+    # routing operands: `uniform_random` can (`_simulated_routing_operands`),
+    # the others are refused.
+    if (
+        moe_routing._SIMULATION_STRATEGY is not None
+        and not moe_routing.is_uniform_random_simulation()
+    ):
         return (
-            "VLLM_MOE_ROUTING_SIMULATION_STRATEGY is set and the kernel "
-            "does its own routing, so the simulation would not be in "
-            "effect"
+            "VLLM_MOE_ROUTING_SIMULATION_STRATEGY is set to a strategy other "
+            "than uniform_random and the kernel does its own routing, so the "
+            "simulation would not be in effect"
         )
     return None
 
@@ -877,13 +1256,9 @@ def _max_node_tokens(ep: int, pcp: int = 1) -> int:
 
 
 def _smem_capacity_bytes() -> int:
-    """This chip's scalar memory, or tpu7x's outside a device process."""
-    try:
-        from jax.experimental.pallas import tpu as pltpu
-
-        return int(pltpu.get_tpu_info().smem_capacity_bytes)
-    except Exception:  # noqa: BLE001 - CPU host, or an unknown device kind
-        return 1024 * 1024
+    """This chip's scalar memory, or 1 MiB when no chip record is available."""
+    info = tpu_info_or_none()
+    return 1024 * 1024 if info is None else int(info.smem_capacity_bytes)
 
 
 def _pcp_size(layer) -> int:

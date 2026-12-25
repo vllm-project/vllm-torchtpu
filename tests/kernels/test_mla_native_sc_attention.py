@@ -616,6 +616,46 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         # Positive control: a different scatter modulus moves the padding rows.
         self.assertFalse(np.array_equal(got(windows, total_pages + 1), want))
 
+    def test_capped_window_indices_ignore_stale_trailing_cu_q_lens(self):
+        """`prepare_capped_window_indices` ignores stale tail slots with `num_seqs`."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("Mosaic kernel requires a TPU")
+        rng = np.random.default_rng(123)
+        page_size, total_pages, pages_per_seq = 256, 2085, 256
+        num_tokens, chunk, topk, cap = 16, 16, 512, 512
+        max_num_seqs, live_seqs = 5, 2
+        page_table = jnp.asarray(
+            rng.integers(0, total_pages, size=max_num_seqs * pages_per_seq), jnp.int32
+        )
+        # Slots 0..1 cover [0, 4) and [4, 10); slot 2 (seq_idx == live_seqs) holds
+        # non-empty [10, 12) on padding tokens and slot 4 overlaps [2, 8).
+        stale_cu = jnp.array([0, 4, 10, 12, 2, 8], jnp.int32)
+        clean_cu = jnp.array([0, 4, 10, 10, 10, 10], jnp.int32)
+        logical = rng.integers(0, pages_per_seq * page_size, size=(num_tokens, topk))
+        topk_idx = jnp.asarray(logical, jnp.int32)
+        got = sparse_mla.prepare_capped_window_indices(
+            topk_idx,
+            page_table,
+            stale_cu,
+            jnp.int32(1),
+            chunk_size=chunk,
+            topk_cap=cap,
+            page_size=page_size,
+            total_num_pages=total_pages,
+            num_seqs=jnp.int32(live_seqs),
+        )
+        ref = sparse_mla.prepare_capped_window_indices(
+            topk_idx,
+            page_table,
+            clean_cu,
+            jnp.int32(1),
+            chunk_size=chunk,
+            topk_cap=cap,
+            page_size=page_size,
+            total_num_pages=total_pages,
+        )
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+
     @parameterized.product(
         (
             # Decode buckets (MTP 3: q=4 per request) and a mixed step.
@@ -626,12 +666,14 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             sparse_mla.SPARSECORE_CACHE_LAYOUT,
             sparse_mla.TENSORCORE_CACHE_LAYOUT,
         ),
+        return_lse=(True, False),
     )
-    def test_split_q_lse_matches_concat(self, query_tokens, seq_q, cache_layout):
-        """TPU_MLA_SPARSE_SPLIT_Q on (`q_pe=`, `lse_lane_dense=True`) == off.
-
-        DCP-shaped: 64 heads, per-row live counts incl. empty rows and rows
-        past the 512 cap. Out and lse must match bit for bit.
+    def test_split_q_lse_matches_concat(
+        self, query_tokens, seq_q, cache_layout, return_lse
+    ):
+        """TPU_MLA_SPARSE_SPLIT_Q on (`q_pe=`) == off across DCP (`return_lse=True`,
+        `lse_lane_dense=True`, `topk_cap=512`) and non-DCP (`return_lse=False`,
+        `topk_cap=None`) lowerings. Out (and lse when returned) must match bit for bit.
         """
         if jax.devices()[0].platform != "tpu":
             self.skipTest("Sparse MLA attention requires a TPU")
@@ -658,7 +700,7 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         q_pe = problem["q"][..., NOPE_DIM:]
 
         def run(split):
-            out, lse = sparse_mla.sparse_ragged_paged_attention(
+            res = sparse_mla.sparse_ragged_paged_attention(
                 q_nope if split else problem["q"],
                 problem[f"{cache_layout}_nope"],
                 problem[f"{cache_layout}_rope"],
@@ -668,21 +710,29 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
                 distribution,
                 sm_scale=0.125,
                 k_scale=0.75,
-                return_lse=True,
+                return_lse=return_lse,
                 cache_layout=cache_layout,
-                **({"topk_cap": 512} if sparsecore else {}),
-                **({"q_pe": q_pe, "lse_lane_dense": True} if split else {}),
+                **({"topk_cap": 512} if return_lse and sparsecore else {}),
+                **(
+                    {"q_pe": q_pe, **({"lse_lane_dense": True} if return_lse else {})}
+                    if split
+                    else {}
+                ),
             )
-            return out[..., :NOPE_DIM], jnp.where(owns[:, None], lse, -jnp.inf)
+            if return_lse:
+                out, lse = res
+                return out[..., :NOPE_DIM], jnp.where(owns[:, None], lse, -jnp.inf)
+            return res[..., :NOPE_DIM], None
 
         (ref, ref_lse), (out, lse) = jax.block_until_ready((run(False), run(True)))
         np.testing.assert_array_equal(
             np.asarray(jax.lax.bitcast_convert_type(out, jnp.uint16)),
             np.asarray(jax.lax.bitcast_convert_type(ref, jnp.uint16)),
         )
-        np.testing.assert_array_equal(
-            np.asarray(lse).view(np.uint32), np.asarray(ref_lse).view(np.uint32)
-        )
+        if return_lse:
+            np.testing.assert_array_equal(
+                np.asarray(lse).view(np.uint32), np.asarray(ref_lse).view(np.uint32)
+            )
 
     def test_topk_cap_validation(self):
         q = jnp.zeros((16, 8, HEAD_DIM), jnp.bfloat16)

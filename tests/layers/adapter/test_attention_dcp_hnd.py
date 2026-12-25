@@ -207,11 +207,12 @@ def _run_adapter(args, rank, scope, monkeypatch, *, dcp_size, own_q_heads):
         kv_cache_dtype="fp8",
     )
     config = SimpleNamespace(
+        model_config=None,
         parallel_config=SimpleNamespace(
             tensor_parallel_size=_TP_SIZE,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=dcp_size,
-        )
+        ),
     )
     layer = SimpleNamespace(_k_scale_float=_K_SCALE, _v_scale_float=_V_SCALE)
     with set_vllm_model_wrapper_context(mesh=None, vllm_config=config):

@@ -93,9 +93,9 @@ export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS="${VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS:
 #     RAY_LOG_TO_STDERR -- the recipe blanks inherited multihost variables for
 #     a 2x2x1 JobSet pod. This rig is one process on one v7x-8 host, and the
 #     recipe's 2x2x1 topology would be the wrong shape to assert here.
-#   TPU_KV_SHM_POOL_GB / TPU_KV_PIN_SHM / TPU_PREMAPPED_BUFFER_* -- tuning for
-#     the disagg connector's shm staging pool, a different pool from the
-#     offload store's cpu_bytes_to_use below.
+#   TPU_PREMAPPED_BUFFER_* -- tuning for the disagg connector's DMA-mapped
+#     host buffer pool, a different pool from the offload store's
+#     cpu_bytes_to_use below.
 
 # Rig plumbing, from run_dsv4_offload_correctness.sh: the compile and timeout
 # settings the offload connector has been exercised under, a fixed hash seed,
@@ -173,6 +173,8 @@ if [[ -z "${PYTHON_BIN:-}" ]]; then
 fi
 
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.9}"
+# Decode is one token (max-num-seqs=1); prefill chunks pad up to the budget.
+COMPILE_SIZES="${COMPILE_SIZES:-16,${MAX_NUM_BATCHED_TOKENS}}"
 
 KVT='{"kv_connector":"TPURaidenOffloadingConnector","kv_connector_module_path":"vllm_torchtpu.offload.raiden_connector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":'"${CPU_BYTES_TO_USE}"',"raiden_controller_port":'"${RAIDEN_CONTROLLER_PORT}"',"raiden_job_name":"glm52-fp4-offload-probe"}}'
 
@@ -258,6 +260,7 @@ serve() {
     --gpu-memory-utilization="${GPU_MEM_UTIL}" \
     --enable-prefix-caching \
     --enable-prompt-tokens-details \
+    --compilation-config "{\"compile_sizes\":[${COMPILE_SIZES}]}" \
     --api-server-count=1 \
     --port "${PORT}" \
     --kv-transfer-config "$KVT"

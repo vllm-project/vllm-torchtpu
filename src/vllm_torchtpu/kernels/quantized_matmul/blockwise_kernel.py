@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Quantized matmul kernel with blockwise quantization support."""
 
 from typing import cast
@@ -143,7 +155,7 @@ def quantized_matmul_kernel(
     # used per batch.
     save_x_q = quantize_activation and n_in == 1 and n_out > 1
 
-    # TODO(amandaliang): Make this configurable.
+    # TODO: Make this configurable.
     acc_dtype = jnp.bfloat16
     if (
         quantize_activation
@@ -175,7 +187,7 @@ def quantized_matmul_kernel(
     # n_lane_multiplier > 1 could improve perf by reducing loop overhead and increasing
     # instruction-level parallelism, allowing the compiler to overlap output fusion and
     # packing overhead with MXU computation
-    # TODO(amandaliang): use pltpu.get_tpu_info().mxu_column_size when
+    # TODO: use pltpu.get_tpu_info().mxu_column_size when
     # JAX version is newer
     compute_tile_n = MXU_SIZE * n_lane_multiplier
     if out_block_size % compute_tile_n != 0:

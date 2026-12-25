@@ -1,4 +1,18 @@
 #!/bin/bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # shellcheck disable=SC2034  # Variables are sourced by run_benchmarks.sh
 # Nightly throughput benchmark for DeepSeek-V4-Flash on TPU v7x-8, TP=1 x DP=8
 # with EP.
@@ -44,5 +58,5 @@ export USE_PHASED_PROFILER="$CAPTURE_PROFILE"
 PROFILE_GCS_BASE="gs://tpu-commons-ci/xprof/deepseek-v4-flash/torchtpu"
 
 BENCHMARK_TEMPERATURE=0
-# todo(patemotter) decrease tolerance to 0.02 once we have more nightly results
+# TODO: decrease tolerance to 0.02 once we have more nightly results
 EVAL_TOLERANCE="0.03"

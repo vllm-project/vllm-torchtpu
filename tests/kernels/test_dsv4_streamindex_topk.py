@@ -14,7 +14,7 @@
 """Tests for Deepseek V4 StreamIndex Top-K kernel."""
 
 import functools
-from typing import NamedTuple
+from typing import Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -64,6 +64,7 @@ pytestmark = [
 ]
 
 
+@overload
 def streamindex_topk_ref(
     q,
     weights,
@@ -76,10 +77,47 @@ def streamindex_topk_ref(
     comp_ratio,
     H_I,
     H_KV,
+    return_scores: Literal[False] = False,
+) -> np.ndarray: ...
+
+
+@overload
+def streamindex_topk_ref(
+    q,
+    weights,
+    kv,
+    block_table,
+    T_list,
+    S_list,
+    cu_q_lens,
+    k,
+    comp_ratio,
+    H_I,
+    H_KV,
+    return_scores: Literal[True],
+) -> tuple[np.ndarray, np.ndarray]: ...
+
+
+def streamindex_topk_ref(
+    q,
+    weights,
+    kv,
+    block_table,
+    T_list,
+    S_list,
+    cu_q_lens,
+    k,
+    comp_ratio,
+    H_I,
+    H_KV,
+    return_scores: bool = False,
 ):
     """Naive NumPy reference implementation for StreamIndex Top-K."""
     num_tokens = q.shape[0]
     expected_topk = np.full((num_tokens, k), -1, dtype=np.int32)
+    expected_scores = (
+        np.full((num_tokens, k), -np.inf, dtype=np.float32) if return_scores else None
+    )
     B = len(T_list)
 
     for b in range(B):
@@ -101,7 +139,9 @@ def streamindex_topk_ref(
             q_abs_pos = (S_total - T_seq) + t_idx
 
             for s_idx in range(S_valid):
-                if s_idx * comp_ratio > q_abs_pos:
+                # Group s_idx is complete once its last token, at position
+                # (s_idx + 1) * comp_ratio - 1, is at or before the query.
+                if (s_idx + 1) * comp_ratio > q_abs_pos + 1:
                     continue
 
                 score = 0.0
@@ -117,11 +157,16 @@ def streamindex_topk_ref(
         for t_idx in range(T_seq):
             for i in range(k):
                 idx = seq_expected[t_idx, i]
-                if naive_scores[t_idx, idx] == -np.inf:
+                score = naive_scores[t_idx, idx]
+                if score == -np.inf:
                     expected_topk[q_start + t_idx, i] = -1
                 else:
                     expected_topk[q_start + t_idx, i] = idx
+                    if expected_scores is not None:
+                        expected_scores[q_start + t_idx, i] = score
 
+    if expected_scores is not None:
+        return expected_topk, expected_scores
     return expected_topk
 
 
@@ -504,26 +549,21 @@ def test_streamindex_topk_quantized():
                 lane_idx = s % 4
                 cache_kv[p, w_idx, lane_idx] = record
 
-    # Compute expected top-k using exact dequantized keys
-    seq_kv = np.concatenate([dequantized_kv[p] for p in range(num_pages)], axis=0)
-
-    naive_scores = np.full((T_seq, max(S_valid, k)), -np.inf, dtype=np.float32)
-
-    for t_idx in range(T_seq):
-        for s_idx in range(S_valid):
-            score = 0.0
-            for h in range(H_I):
-                h_kv = h // (H_I // H_KV)
-                inner = np.dot(q[t_idx, h], seq_kv[s_idx, h_kv])
-                score += max(0.0, inner) * weights[t_idx, h]
-            naive_scores[t_idx, s_idx] = score
-
-    expected_topk = np.argsort(-naive_scores, axis=-1)[:, :k]
-    for t_idx in range(T_seq):
-        for i in range(k):
-            idx = expected_topk[t_idx, i]
-            if naive_scores[t_idx, idx] == -np.inf:
-                expected_topk[t_idx, i] = -1
+    # Compute expected top-k using exact dequantized keys. The queries are the
+    # last T_seq tokens, so only the last one completes the final group.
+    expected_topk = streamindex_topk_ref(
+        q,
+        weights,
+        dequantized_kv,
+        [list(range(num_pages))],
+        [T_seq],
+        [S_seq],
+        [0, T_seq],
+        k,
+        comp_ratio,
+        H_I,
+        H_KV,
+    )
 
     # Pallas parameters
     actual_topk = streamindex_topk(
@@ -583,7 +623,7 @@ def _ee_pack_cache(keys):
 
 
 def _ee_inputs(q_lens, seq_lens, seed):
-    """One kernel invocation at ``compression_ratio=1``.
+    """One kernel invocation's inputs.
 
     Every sequence gets a shuffled, disjoint set of physical pages so a bug in
     the page walk cannot hide behind sequential layout.
@@ -616,7 +656,7 @@ def _ee_inputs(q_lens, seq_lens, seed):
     }
 
 
-def _ee_both_paths(q_lens, seq_lens, k, seed=11):
+def _ee_both_paths(q_lens, seq_lens, k, seed=11, compression_ratio=1):
     """Run the same batch with the flag off and on."""
     inputs = _ee_inputs(q_lens, seq_lens, seed)
 
@@ -625,7 +665,7 @@ def _ee_both_paths(q_lens, seq_lens, k, seed=11):
             streamindex_topk(
                 **{name: jnp.asarray(value) for name, value in inputs.items()},
                 k=k,
-                compression_ratio=1,
+                compression_ratio=compression_ratio,
                 num_kv_pages_per_block=_EE_BKV_P,
                 num_queries_per_block=_EE_BQ_SZ,
                 enable_early_exit=enable_early_exit,
@@ -635,16 +675,18 @@ def _ee_both_paths(q_lens, seq_lens, k, seed=11):
     return run(False), run(True)
 
 
-def _ee_visible_counts(q_lens, seq_lens):
+def _ee_visible_counts(q_lens, seq_lens, compression_ratio=1):
     """Causally visible compressed positions per query token.
 
-    At ``compression_ratio=1`` the queries are the tail of their sequence, so
-    query ``i`` of a sequence of length ``S`` sits at absolute position
-    ``S - q_len + i`` and sees every position up to and including it.
+    The queries are the tail of their sequence, so query ``i`` of a sequence of
+    length ``S`` sits at absolute position ``p = S - q_len + i`` and sees the
+    ``(p + 1) // compression_ratio`` groups complete at or before it.
     """
     counts = []
     for q_len, seq_len in zip(q_lens, seq_lens):
-        counts.extend(seq_len - q_len + i + 1 for i in range(q_len))
+        counts.extend(
+            (seq_len - q_len + i + 1) // compression_ratio for i in range(q_len)
+        )
     return counts
 
 
@@ -671,13 +713,14 @@ def _ee_assert_same_selection(early, baseline):
         )
 
 
-def _ee_assert_every_visible_position(actual, q_lens, seq_lens, k):
+def _ee_assert_every_visible_position(actual, q_lens, seq_lens, k, compression_ratio=1):
     """With the whole batch under k the answer is exact, not a ranking.
 
     Every visible position wins, so the expected index set is closed-form and
     the check does not depend on score arithmetic at all.
     """
-    for token, n_visible in enumerate(_ee_visible_counts(q_lens, seq_lens)):
+    counts = _ee_visible_counts(q_lens, seq_lens, compression_ratio)
+    for token, n_visible in enumerate(counts):
         assert n_visible <= k, "test setup: sequence is not short"
         row = actual[token]
         np.testing.assert_array_equal(
@@ -759,6 +802,27 @@ def test_streamindex_topk_early_exit_keeps_causal_mask():
     # positions 60..63, so they keep 61..64 positions respectively.
     kept = [int(np.count_nonzero(row >= 0)) for row in early]
     assert kept == [61, 62, 63, 64], kept
+
+
+def test_streamindex_topk_sees_only_complete_groups():
+    """A token never selects a group that a later token of its forward completes.
+
+    At ratio 4, sequence 0's queries sit at positions 62..65: 63 completes
+    group 15 (positions 60..63), so 62 must stop at 15 groups while 63 sees 16.
+    Sequence 1's queries sit at 0..3 and only 3 completes group 0, so the first
+    three rows are empty although the cache already holds that group. Both the
+    scoring path and the early-exit shortcut must agree.
+    """
+    q_lens, seq_lens, k = (4, 4), (66, 4), 256
+    baseline, early = _ee_both_paths(q_lens, seq_lens, k, compression_ratio=4)
+
+    counts = _ee_visible_counts(q_lens, seq_lens, compression_ratio=4)
+    assert counts == [15, 16, 16, 16, 0, 0, 0, 1], counts
+    for actual in (baseline, early):
+        _ee_assert_every_visible_position(
+            actual, q_lens, seq_lens, k, compression_ratio=4
+        )
+    _ee_assert_same_selection(early, baseline)
 
 
 def test_pallas_smem_oom_when_unclamped(monkeypatch):
@@ -1039,9 +1103,10 @@ def _verify_padding_at_end(actual_topk_np):
 CHUNK_DECODE_REQ_BATCH_SIZE = 4
 
 _HAS = KVLayout.HEAD_ALONG_SUBLANE
-# SEQ_ALONG_LANE has its own `copy_in`, which gathers a page into a lane window
-# instead of a sublane window and reads the schedule independently, so it needs
-# its own coverage rather than sharing HEAD_ALONG_SUBLANE's.
+# SEQ_ALONG_LANE has its own `copy_in`, which copies each page into its own
+# slab of a page-major block instead of a sublane window and reads the schedule
+# independently, so it needs its own coverage rather than sharing
+# HEAD_ALONG_SUBLANE's.
 _SAL = KVLayout.SEQ_ALONG_LANE
 
 
@@ -1318,8 +1383,8 @@ class TestChunkedPipelining:
                 _fragmented_pages(2), 32, _SAL,
                 id="seq_along_lane_bq16_bkv4",
             ),
-            # 12. SEQ_ALONG_LANE over 256-token pages, so a page spans two
-            # lane windows instead of one.
+            # 12. SEQ_ALONG_LANE over 256-token pages, so a page holds two
+            # 128-lane tiles instead of one.
             pytest.param(
                 2, (64, 64), (512, 512), 256, 4, 128, 128, 1, 8, 1,
                 _fragmented_pages(2, pages_per_seq=2), 32, _SAL,
@@ -1477,3 +1542,113 @@ if __name__ == "__main__":
     from absl import app
 
     app.run(main)
+
+
+@pytest.mark.parametrize("kv_layout", [_HAS, _SAL], ids=["has", "sal"])
+@pytest.mark.parametrize(
+    "page_size, bq_sz, bkv_p",
+    [
+        (128, (1, 128, 128), (32, 32, 16)),
+        (128, 8, 2),
+        # Two 256-token pages per KV block: SEQ_ALONG_LANE addresses a lane tile
+        # by (page, tile within the page), and both are non-zero only here.
+        (256, 8, 2),
+    ],
+    ids=["serving_blocks", "small_blocks", "small_blocks_page256"],
+)
+@pytest.mark.parametrize("verify_q_len", [6, 7])
+def test_static_verify_segment_matches_mixed_pass(
+    verify_q_len, page_size, bq_sz, bkv_p, kv_layout
+):
+    """Verify windows of a fixed length (1 + K) in the distribution's middle
+    segment run the static query-length pass (`uniform_q_len`). They must
+    select the same positions, with the same scores, as the same step with the
+    windows in the mixed segment, and match the naive reference. Covers the 6-
+    and 7-row query blocks (padded to 8 rows per head) that only this pass
+    runs, in both cache layouts and with the serving block sizes.
+    """
+    H_I, D, comp_ratio = 4, 128, 1
+    T_list = (1, 1, verify_q_len, verify_q_len, verify_q_len, 3, 12)
+    B = len(T_list)
+    S = 2 * page_size
+    S_list = (S,) * B
+    # k == the number of candidate positions: every visible column is selected,
+    # so no tie at the top-k boundary can make two correct answers differ.
+    k = S
+    inputs = _chunk_inputs(T_list, _fragmented_pages(B, 2), page_size, H_I, D)
+    kwargs = _chunk_call_kwargs(
+        inputs,
+        T_list,
+        S_list,
+        k,
+        comp_ratio,
+        bq_sz,
+        bkv_p,
+        kv_layout,
+        None,
+        return_scores=True,
+    )
+    assert kwargs["distribution"] == (2, 2, B), "windows start on the mixed pass"
+    mixed_idx, mixed_scores = (np.array(a) for a in streamindex_topk(**kwargs))
+    static_idx, static_scores = (
+        np.array(a)
+        for a in streamindex_topk(
+            **{**kwargs, "distribution": (2, 5, B), "uniform_q_len": verify_q_len}
+        )
+    )
+
+    expected, expected_scores = streamindex_topk_ref(
+        q=inputs.q,
+        weights=inputs.weights,
+        kv=inputs.dequantized_kv,
+        block_table=inputs.block_table,
+        T_list=list(T_list),
+        S_list=list(S_list),
+        cu_q_lens=np.concatenate([[0], np.cumsum(T_list)]).astype(np.int32),
+        k=k,
+        comp_ratio=comp_ratio,
+        H_I=H_I,
+        H_KV=1,
+        return_scores=True,
+    )
+    _verify_padding_at_end(static_idx)
+    np.testing.assert_array_equal(
+        np.sort(static_idx, axis=-1),
+        np.sort(expected, axis=-1),
+        err_msg="static-q verify pass did not match the naive ground truth",
+    )
+
+    # Same positions with bit-identical scores as the mixed pass, row by row,
+    # rows outside the segment untouched by the split, and per-position scores
+    # matching the naive NumPy reference (so a key-tile lookup bug shared by
+    # both passes fails even when k == S selects every visible column).
+    def by_position(idx, scores):
+        rows = []
+        for i, s in zip(idx, scores):
+            valid = i >= 0
+            order = np.argsort(i[valid], kind="stable")
+            rows.append((i[valid][order], s[valid][order]))
+        return rows
+
+    assert static_scores.dtype == np.int32
+    for row, (mi, ms), (si, ss), (ri, rs) in zip(
+        range(len(mixed_idx)),
+        by_position(mixed_idx, mixed_scores),
+        by_position(static_idx, static_scores),
+        by_position(expected, expected_scores),
+    ):
+        np.testing.assert_array_equal(si, mi, err_msg=f"row {row}: positions differ")
+        np.testing.assert_array_equal(ss, ms, err_msg=f"row {row}: scores differ")
+        np.testing.assert_array_equal(
+            si, ri, err_msg=f"row {row}: ref positions differ"
+        )
+        # `return_scores` packs f32 scores as i32 bits. Default TPU matmul
+        # precision rounds f32 queries to bf16 before f32 accumulation
+        # (measured max |diff| ~0.15 here vs scores up to ~90).
+        np.testing.assert_allclose(
+            ss.view(np.float32),
+            rs,
+            rtol=1e-2,
+            atol=0.3,
+            err_msg=f"row {row}: scores differ from naive reference",
+        )

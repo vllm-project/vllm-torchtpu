@@ -1,4 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -6,9 +18,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
+from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.models.qwen3_5 import Qwen3_5MoeForConditionalGeneration
+from vllm.v1.attention.backend import AttentionType
 
 from vllm_torchtpu.platforms.tpu_block_size_utils import (
     _hybrid_mamba_state_layout,
+    _tpu_attention_kv_geometry,
+    _tpu_attention_slot_size_bytes,
     update_tpu_block_size_and_slot_config,
 )
 
@@ -52,6 +69,20 @@ class FakeNonLinearPageBackend(FakeBatchedRPAAttentionBackend):
     def get_kv_cache_page_size_bytes(block_size, *_args, **_kwargs):
         tail_bytes = 16 if block_size > 1 else 0
         return block_size * 1024 + tail_bytes
+
+
+class FakeQwen3_5Fp8RPABackend(FakeBatchedRPAAttentionBackend):
+    """The batched RPA backend's sizing at Qwen3.5-397B's fp8 KV shape. One fp8
+    token row of a full-attention layer (2 KV heads, 1 per rank padded to the
+    fp8 packing of 4, x head_dim 256) is 1024 bytes at TP1, TP2 and TP8."""
+
+    @staticmethod
+    def get_min_page_size(_vllm_config):
+        return 64
+
+    @staticmethod
+    def get_supported_kernel_block_sizes():
+        return [128, 256]
 
 
 class FakeMisalignedSlotBackend(FakePlainAttentionBackend):
@@ -99,7 +130,8 @@ class FakeConfiguredGdnModel:
 class FakeCompactMambaModel:
     @staticmethod
     def get_mamba_state_shape_from_config(_):
-        # 1 physical conv row followed by 256 physical SSM rows.
+        # 2 physical conv rows (fp32 in the pool) followed by 256 physical SSM
+        # rows.
         return ((1, 512), (2, 128, 256))
 
     @staticmethod
@@ -179,6 +211,8 @@ def vllm_config():
     vllm_config.parallel_config = MagicMock()
     vllm_config.parallel_config.tensor_parallel_size = 1
     vllm_config.parallel_config.prefill_context_parallel_size = 1
+    # No layers registered: block sizing falls back to ModelConfig geometry.
+    vllm_config.compilation_config = SimpleNamespace(static_forward_context={})
     return vllm_config
 
 
@@ -272,12 +306,13 @@ def test_kimi_linear_padded_ssm_fit(vllm_config):
 
     _update(vllm_config, backend_cls=FakeKimiMLABackend, model_cls=FakeKimiLinearModel)
 
-    # State regions: ceil(262144 / 2560) = 103 pool rows + pow2(ceil(9216 /
-    # 2560)) = 4 -> 107 packed rows = 214 tokens at packing 2. The fit floor
-    # 214 beats the backend minimum of 64 and the input block size of 16.
-    assert vllm_config.cache_config.block_size == 214
-    assert vllm_config.cache_config.mamba_block_size == 214
-    assert vllm_config.cache_config.mamba_page_size_padded == 107 * 2560
+    # State regions: ceil(262144 / 2560) = 103 pool rows (1536 B of padding
+    # in the last row) + fp32 conv pow2(ceil(18432 / 2560)) = 8 -> 111 packed
+    # rows = 222 tokens at packing 2. The fit floor 222 beats the backend
+    # minimum of 64 and the input block size of 16.
+    assert vllm_config.cache_config.block_size == 222
+    assert vllm_config.cache_config.mamba_block_size == 222
+    assert vllm_config.cache_config.mamba_page_size_padded == 111 * 2560
 
 
 def test_tp_sharding_changes_the_physical_gdn_fit(vllm_config):
@@ -288,6 +323,133 @@ def test_tp_sharding_changes_the_physical_gdn_fit(vllm_config):
     # SSM=512 rows, raw conv=12 rows, tiled conv=16 rows.
     assert vllm_config.cache_config.block_size == 768
     assert vllm_config.cache_config.mamba_page_size_padded == 768 * 1024
+
+
+def test_qwen3_5_27b_tp2_startup_fit(vllm_config):
+    """Pins the Qwen3.5/3.6-27B TP=2 hybrid cache layout: 16 K / 48 V linear
+    heads shard to 8 K + 24 V local heads per rank, requiring 1600 pool rows
+    (1792 tokens after 256-token kernel block alignment)."""
+    _configure_hybrid(vllm_config, tp_size=2)
+    vllm_config.model_config.architecture = "Qwen3_5ForConditionalGeneration"
+    vllm_config.model_config.hf_text_config = SimpleNamespace(
+        linear_num_key_heads=16,
+        linear_num_value_heads=48,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+    )
+
+    _update(
+        vllm_config,
+        backend_cls=FakePlainAttentionBackend,
+        model_cls=FakeConfiguredGdnModel,
+    )
+    # Local SSM: 24*128*128*4 = 1.5 MiB (1536 rows). Pooled GDN Conv uses
+    # fp32 (4 B): 3*(8+8+24)*128*4 = 61440 B = 60 rows, rounded to 64 physical
+    # rows -> 1600 total rows.
+    assert vllm_config.cache_config.block_size == 1600
+    assert vllm_config.cache_config.mamba_page_size_padded == 1600 * 1024
+
+    vllm_config.cache_config.block_size = 256
+    vllm_config.cache_config.mamba_block_size = 256
+    _update(vllm_config, model_cls=FakeConfiguredGdnModel)
+    # 1600 aligned to this backend's 256-token kernel block is 1792.
+    assert vllm_config.cache_config.block_size == 1792
+    assert vllm_config.cache_config.mamba_block_size == 1792
+    assert vllm_config.cache_config.mamba_page_size_padded == 1792 * 1024
+
+
+def _configure_qwen3_5_397b(vllm_config, *, tp, num_spec, ssm_dtype, block_size):
+    """Qwen3.5-397B-A17B's GDN geometry at one of its prefill/decode-disaggregated
+    serving legs, with a user `--block-size`. The pool keeps the GDN conv state
+    in float32 and the SSM state in the dtype the layer declares, which follows
+    `--mamba-ssm-cache-dtype` (the checkpoints declare float32; bfloat16 is an
+    explicit opt-in); MTP widens the conv state by `num_spec` taps."""
+    _configure_hybrid(
+        vllm_config, block_size=block_size, user_specified=True, tp_size=tp
+    )
+    vllm_config.model_config.architecture = "Qwen3_5MoeForConditionalGeneration"
+    vllm_config.model_config.hf_text_config = SimpleNamespace(
+        linear_num_key_heads=16,
+        linear_num_value_heads=64,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        mamba_ssm_dtype="float32",
+    )
+    vllm_config.model_config.get_num_kv_heads.return_value = max(1, 2 // tp)
+    vllm_config.cache_config.mamba_page_size_padded = None
+    vllm_config.cache_config.mamba_cache_dtype = "auto"
+    vllm_config.cache_config.mamba_ssm_cache_dtype = ssm_dtype
+    vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=num_spec)
+    vllm_config.parallel_config.decode_context_parallel_size = 1
+
+
+@pytest.mark.parametrize(
+    ("tp", "num_spec", "ssm_dtype", "ssm_tokens", "conv_tokens"),
+    [
+        # Prefill legs: TP1, MTP K = 1 widens the conv state to 4 taps.
+        (1, 1, "bfloat16", 2048, 256),
+        (1, 1, "float32", 4096, 256),
+        # Decode legs at DP4 x TP2 and at TP8: MTP K = 3.
+        (2, 3, "bfloat16", 1024, 256),
+        (2, 3, "float32", 2048, 256),
+        (8, 3, "bfloat16", 256, 64),
+        (8, 3, "float32", 512, 64),
+    ],
+)
+def test_qwen3_5_397b_ssm_region_follows_the_declared_ssm_dtype(
+    vllm_config, tp, num_spec, ssm_dtype, ssm_tokens, conv_tokens
+):
+    """vLLM's real Qwen3.5 MoE class gives the state shapes and dtypes."""
+    _configure_qwen3_5_397b(
+        vllm_config, tp=tp, num_spec=num_spec, ssm_dtype=ssm_dtype, block_size=16
+    )
+    with patch(
+        "vllm.model_executor.models.ModelRegistry.resolve_model_cls",
+        return_value=(Qwen3_5MoeForConditionalGeneration, None),
+    ):
+        layout = _hybrid_mamba_state_layout(vllm_config, 1024)
+    assert layout is not None
+    assert (layout.ssm_tokens, layout.conv_tokens) == (ssm_tokens, conv_tokens)
+
+
+@pytest.mark.parametrize(
+    ("tp", "num_spec", "ssm_dtype", "user_block", "final_block"),
+    [
+        # The --block-size values the Qwen3.5-397B serving configurations used,
+        # under the fp32 conv state.
+        (1, 1, "bfloat16", 2176, 2304),
+        (2, 3, "bfloat16", 640, 1280),
+        (8, 3, "bfloat16", 640, 640),
+        # The values its validation entries pass.
+        (1, 1, "bfloat16", 2304, 2304),
+        (2, 3, "bfloat16", 1280, 1280),
+        # Without the bf16 opt-in (the default float32 SSM state).
+        (1, 1, "float32", 2304, 4352),
+        (2, 3, "float32", 1280, 2304),
+        (8, 3, "float32", 640, 640),
+    ],
+)
+def test_qwen3_5_397b_block_holds_the_whole_gdn_state(
+    vllm_config, tp, num_spec, ssm_dtype, user_block, final_block
+):
+    """One manager block holds a request's whole GDN state, so the block is no
+    smaller than `ssm tokens + conv tokens`, and a smaller user `--block-size`
+    is raised."""
+    _configure_qwen3_5_397b(
+        vllm_config,
+        tp=tp,
+        num_spec=num_spec,
+        ssm_dtype=ssm_dtype,
+        block_size=user_block,
+    )
+    _update(
+        vllm_config,
+        backend_cls=FakeQwen3_5Fp8RPABackend,
+        model_cls=Qwen3_5MoeForConditionalGeneration,
+    )
+    assert vllm_config.cache_config.block_size == final_block
 
 
 def test_fit_has_no_fixed_16_token_alignment(vllm_config):
@@ -301,8 +463,8 @@ def test_fit_has_no_fixed_16_token_alignment(vllm_config):
         model_cls=FakeCompactMambaModel,
     )
 
-    assert vllm_config.cache_config.block_size == 257
-    assert vllm_config.cache_config.mamba_page_size_padded == 257 * 1024
+    assert vllm_config.cache_config.block_size == 258
+    assert vllm_config.cache_config.mamba_page_size_padded == 258 * 1024
 
 
 def test_user_block_size_below_fit_is_promoted(vllm_config):
@@ -376,7 +538,7 @@ def test_pcp_kimi_pool_keeps_model_state_geometry(vllm_config, architecture):
     ):
         layout = _hybrid_mamba_state_layout(vllm_config, 1024)
     assert layout.ssm_bytes == 4 * 128 * 128 * 4
-    assert layout.conv_bytes == 3 * 3 * 4 * 128 * 2
+    assert layout.conv_bytes == 3 * 3 * 4 * 128 * 4
     assert vllm_config.parallel_config.tensor_parallel_size == 2
 
 
@@ -398,10 +560,10 @@ def test_pcp_gdn_pool_sizes_replicated_kq_state(vllm_config):
     )
 
     # Local SSM: 4*128*128*4 = 256 KiB (256 rows). Local Conv:
-    # 3*(1Q+1K+4V)*128*2 = 4608 B, rounded to 8 physical rows.
-    assert vllm_config.cache_config.block_size == 264
-    assert vllm_config.cache_config.mamba_block_size == 264
-    assert vllm_config.cache_config.mamba_page_size_padded == 264 * 1024
+    # 3*(1Q+1K+4V)*128*4 = 9216 B, rounded to 16 physical rows.
+    assert vllm_config.cache_config.block_size == 272
+    assert vllm_config.cache_config.mamba_block_size == 272
+    assert vllm_config.cache_config.mamba_page_size_padded == 272 * 1024
 
 
 def test_backend_minimum_is_part_of_the_block_floor(vllm_config):
@@ -487,3 +649,113 @@ def test_hybrid_gdn_pcp_rejects_non_sharding_shape_calculator(vllm_config):
         update_tpu_block_size_and_slot_config(
             vllm_config, FakeBatchedRPAAttentionBackend
         )
+
+
+def _pallas_backend_for_fit():
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+
+    class PallasBackendForFit(PallasAttentionBackend):
+        """Real Pallas page geometry with a fixed minimum page size."""
+
+        @staticmethod
+        def get_min_page_size(_vllm_config):
+            return 16
+
+    return PallasBackendForFit
+
+
+def _attention_layer(num_kv_heads, head_size, backend, attn_type=AttentionType.DECODER):
+    """A registered `Attention` with only the fields block sizing reads."""
+    layer = Attention.__new__(Attention)
+    torch.nn.Module.__init__(layer)
+    layer.num_kv_heads = num_kv_heads
+    layer.head_size = head_size
+    layer.attn_type = attn_type
+    layer.attn_backend = backend
+    return layer
+
+
+def _register(vllm_config, **layers):
+    vllm_config.compilation_config.static_forward_context = dict(layers)
+
+
+def test_kv_geometry_reads_the_first_matching_decoder_attention(vllm_config):
+    backend_cls = _pallas_backend_for_fit()
+    _register(
+        vllm_config,
+        **{
+            "vision.attn": _attention_layer(
+                16, 64, backend_cls, AttentionType.ENCODER_ONLY
+            ),
+            "draft.attn": _attention_layer(1, 256, FakeBatchedRPAAttentionBackend),
+            "layers.3.attn": _attention_layer(2, 128, backend_cls),
+            "layers.7.attn": _attention_layer(1, 256, backend_cls),
+        },
+    )
+    # Skips the encoder-only layer and the layer on another backend.
+    assert _tpu_attention_kv_geometry(vllm_config, backend_cls) == (2, 128)
+
+
+@pytest.mark.parametrize("unmatched_layers", [False, True])
+def test_kv_geometry_falls_back_to_model_config(vllm_config, unmatched_layers):
+    backend_cls = _pallas_backend_for_fit()
+    if unmatched_layers:
+        _register(
+            vllm_config,
+            not_attention=torch.nn.Linear(1, 1),
+            other_backend=_attention_layer(2, 128, FakeBatchedRPAAttentionBackend),
+        )
+    # No layer matches (or none is registered yet, as before load_model).
+    # get_num_kv_heads / get_head_size from the fixture: 1 x 256.
+    assert _tpu_attention_kv_geometry(vllm_config, backend_cls) == (1, 256)
+
+
+def _slot_bytes(vllm_config, backend_cls, block_size=1):
+    geometry = _tpu_attention_kv_geometry(vllm_config, backend_cls)
+    return _tpu_attention_slot_size_bytes(
+        vllm_config, backend_cls, block_size, geometry
+    )
+
+
+def test_folded_fp8_layer_halves_the_slot_and_matches_the_pallas_page(vllm_config):
+    _configure_hybrid(vllm_config)  # fp8 KV, 1 local KV head, head_dim 256.
+    backend_cls = _pallas_backend_for_fit()
+    assert _slot_bytes(vllm_config, backend_cls) == 1024
+
+    # The layer registers its 256-wide fp8 head folded into two 128-lane rows.
+    _register(vllm_config, **{"layers.3.attn": _attention_layer(2, 128, backend_cls)})
+    assert _slot_bytes(vllm_config, backend_cls) == 512
+    _update(vllm_config, backend_cls=backend_cls)
+
+    # 512 B per token: SSM=2048 rows + pooled fp32 conv 96 -> 128 rows.
+    block_size = vllm_config.cache_config.block_size
+    assert block_size == 2176
+    assert vllm_config.cache_config.mamba_block_size == block_size
+    fp8 = torch.float8_e4m3fn
+    # The pool slot equals one page of the layer the model registers.
+    assert backend_cls.get_kv_cache_shape(3, block_size, 2, 128, fp8) == (
+        3,
+        block_size,
+        1,
+        4,
+        128,
+    )
+    assert (
+        vllm_config.cache_config.mamba_page_size_padded
+        == backend_cls.get_kv_cache_page_size_bytes(block_size, 2, 128, fp8)
+        == block_size * 512
+    )
+
+
+@pytest.mark.parametrize("cache_dtype", ["fp8", "auto"])
+def test_unfolded_layer_keeps_the_1024_byte_page(vllm_config, cache_dtype):
+    _configure_hybrid(vllm_config)
+    vllm_config.cache_config.cache_dtype = cache_dtype  # auto: model dtype bf16.
+    backend_cls = _pallas_backend_for_fit()
+    _register(vllm_config, **{"layers.3.attn": _attention_layer(1, 256, backend_cls)})
+
+    assert _slot_bytes(vllm_config, backend_cls) == 1024
+    _update(vllm_config, backend_cls=backend_cls)
+    # 1024 B per token: SSM=1024 rows + pooled fp32 conv 48 -> 64 rows.
+    assert vllm_config.cache_config.block_size == 1088
+    assert vllm_config.cache_config.mamba_page_size_padded == 1088 * 1024

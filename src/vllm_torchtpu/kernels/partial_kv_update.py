@@ -1,5 +1,16 @@
-# SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """In-place Pallas partial slot update for KV cache pools.
 
 ``index_copy_`` lowers to ``stablehlo.scatter``. XLA is functional, so scatter
@@ -46,7 +57,7 @@ import jax.numpy as jnp
 import torch
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
-from torch_tpu._internal import pallas as torch_pallas
+from torch.tpu import pallas as torch_pallas
 
 
 def _blockspec_kernel(_sidx_ref, vals_ref, _pool_in_ref, pool_out_ref):

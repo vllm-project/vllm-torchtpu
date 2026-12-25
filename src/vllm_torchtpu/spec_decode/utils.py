@@ -11,39 +11,92 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from __future__ import annotations
+
 import contextlib
+import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch.nn import Parameter
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.models.utils import PPMissingLayer
 
-from vllm_torchtpu.layers.core.sequence_layout import (
-    AllSequenceLayoutPlanner,
-    SequenceLayoutPlan,
-)
+from vllm_torchtpu.layers.adapter.sample.top_k_top_p import gumbel_noise_from_uniform
+from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
 
+
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.model_executor.models.interfaces import SupportsMultiModal
+
     from vllm_torchtpu.layers.core.attention_metadata import (
         AttentionMetadataBuilderContext,
     )
+    from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
 
-_DEFAULT_DRAFT_SEQUENCE_LAYOUT_PLAN = AllSequenceLayoutPlanner().prepare_dummy(
-    num_tokens=0,
-    num_reqs=0,
-    kv_cache_initialized=False,
-)
+
+def sample_draft_tokens(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    uniform: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Samples a token per row of `logits` `[rows, vocab]` at `temperatures`
+    (`[rows]` or `[rows, 1]`; 0 takes the argmax) and returns it with q,
+    softmax(logits / T) float32: no top-k/top-p, so q is the exact proposal."""
+    temps = temperatures.reshape(-1, 1).to(torch.float32)
+    is_greedy = temps <= 0
+    scaled = logits.to(torch.float32) / torch.where(is_greedy, 1.0, temps)
+    probs = torch.softmax(scaled, dim=-1)
+    # Gumbel-max in logit space: argmax(scaled - log(-log u)) ~ softmax(scaled).
+    sampled = torch.argmax(scaled + gumbel_noise_from_uniform(uniform), dim=-1)
+    greedy = torch.argmax(logits, dim=-1)
+    token_ids = torch.where(is_greedy.squeeze(-1), greedy, sampled)
+    return token_ids, probs
+
+
+def verify_window_len(spec_config: Any) -> int:
+    """Query length of a full speculative verify window: the last accepted
+    token plus K drafts."""
+    return spec_config.num_speculative_tokens + 1
+
+
+def fit_rows(t: torch.Tensor, rows: int, value: int = 0) -> torch.Tensor:
+    """`t` with its leading dim sliced or padded (with `value`) to `rows`.
+
+    `rows` is always a bucket, never the live request count: torch-tpu compiles
+    a program per shape, so an exact-count slice costs a program per count.
+    """
+    n = t.shape[0]
+    if n == rows:
+        return t
+    if n > rows:
+        return t[:rows]
+    pad = [0] * (2 * (t.dim() - 1)) + [0, rows - n]
+    return F.pad(t, pad, value=value)
+
+
+def dp_lockstep_num_reqs(dp_step_max_reqs: int, local_num_reqs: int) -> int:
+    """Per-chunk request count all EP-DP lockstep ranks size the draft to: the
+    step's all-reduced max (_dp_coordinated_step), not the static max_num_reqs."""
+    num_reqs = max(1, dp_step_max_reqs)
+    assert local_num_reqs <= num_reqs, (
+        f"chunk has {local_num_reqs} requests but the DP-coordinated per-chunk "
+        f"bound is {num_reqs}"
+    )
+    return num_reqs
 
 
 @dataclass
@@ -58,18 +111,17 @@ class DraftChunkInputs:
     # The chunk's attention-metadata builder context (chunk-local seq_lens /
     # query_start_loc / request_distribution device tensors, plus the
     # chunk's start_index for block-table slicing).
-    attn_ctx: "AttentionMetadataBuilderContext"
+    attn_ctx: AttentionMetadataBuilderContext
     # First request of the chunk in batch order.
     start_index: int
     # Real (unpadded) request count in the chunk.
     num_reqs: int
     # Per-layer aux hidden states from the target forward; each is
-    # [padded_chunk_tokens, aux_hidden]. Only consumed when the draft
-    # checkpoint wants them.
+    # [padded_chunk_tokens, aux_hidden]. Consumed when the draft declares aux
+    # hidden-state input; EP-DP lockstep replay does not populate them.
     aux_hidden_states: list[torch.Tensor]
-    # Production supplies the exact chunk-local plan. Dummy/default consumers
-    # share this immutable ALL-layout no-op plan and PCP callers override it.
-    sequence_layout_plan: SequenceLayoutPlan = _DEFAULT_DRAFT_SEQUENCE_LAYOUT_PLAN
+    # Immutable per-chunk PCP draft layout; None when PCP is disabled.
+    pcp_draft_layout: PcpDraftLayout | None = None
     # Chunk-local per-request draft count (device tensor, padded), a snapshot
     # of the chunk's spec_decode_metadata.draft_lengths. Lets the async draft
     # path read num_draft on-device instead of re-scanning the scheduler dict
@@ -80,6 +132,10 @@ class DraftChunkInputs:
     hidden_states: torch.Tensor | None = None
     # Optional pre-built attention metadata from the target model's forward pass
     attn_metadata: Any = None
+    # DFlash on an M-RoPE target: the chunk's 1-D sequence positions
+    # ([padded_chunk_tokens], int32), computed on first use and reused by the
+    # context-KV update and the query-block build of the same step.
+    sequence_positions: torch.Tensor | None = None
 
 
 @contextlib.contextmanager
@@ -108,6 +164,56 @@ def _force_draft_tp1():
     finally:
         tp.world_size = saved_ws
         tp.rank_in_group = saved_rank
+
+
+def disable_ep_weight_filter_for_replicated_draft(
+    draft_vllm_config: VllmConfig,
+) -> None:
+    """Disable EP weight filtering on a replicated draft's VllmConfig copy.
+
+    When a draft is replicated below the target's TP (``draft_tp == 1`` with
+    ``target_tp > 1``), ``_force_draft_tp1()`` collapses the TP group to
+    world_size=1 / rank=0 while ``parallel_config.tensor_parallel_size`` stays
+    at the target's width; leaving ``enable_ep_weight_filter=True`` causes both
+    model loaders to slice a replicated MoE draft down to TP-rank-0's experts
+    only.
+    """
+    draft_parallel_config = copy.copy(draft_vllm_config.parallel_config)
+    draft_parallel_config.enable_ep_weight_filter = False
+    draft_vllm_config.parallel_config = draft_parallel_config
+
+
+def handoff_seed_tokens(
+    runner: Any, device_seed: torch.Tensor, req_ids: list[str], metadata: Any
+) -> torch.Tensor:
+    """Seeds a prefill-only draft's boundary row with the consumer's token.
+
+    A Stage-3 producer drops the last prompt token for the decode peer to
+    compute and samples a throwaway token in its place. The draft layer's KV
+    row at the prompt boundary has to be built from the real continuation,
+    which the send published in this step carries as
+    ``SendMeta.next_prompt_token_id``. Requests without such a send keep the
+    sampled seed. The rows and tokens reach ``runner``'s device through
+    ``stage_h2d_upload``.
+    """
+    reqs_to_send = getattr(metadata, "reqs_to_send", None)
+    if not reqs_to_send:
+        return device_seed
+    indices: list[int] = []
+    tokens: list[int] = []
+    for index, req_id in enumerate(req_ids):
+        send = reqs_to_send.get(req_id)
+        token = None if send is None else getattr(send, "next_prompt_token_id", None)
+        if token is not None:
+            indices.append(index)
+            tokens.append(int(token))
+    if not indices:
+        return device_seed
+    seed = device_seed.clone()
+    seed[stage_h2d_upload(runner, torch.tensor(indices, dtype=torch.long))] = (
+        stage_h2d_upload(runner, torch.tensor(tokens, dtype=seed.dtype))
+    )
+    return seed
 
 
 def gather_sharded_weight(
@@ -174,16 +280,33 @@ def maybe_share_embeddings(
     force_share: bool = False,
 ) -> None:
     target_lm = (
-        target_model.get_language_model()
+        cast("SupportsMultiModal", target_model).get_language_model()
         if hasattr(target_model, "get_language_model")
         else target_model
     )
     target_lm_model = getattr(target_lm, "model", None)
-    target_embed = (
-        getattr(target_lm_model, "embed_tokens", None)
-        if target_lm_model is not None
-        else None
-    )
+    target_embed = getattr(target_lm_model, "embed_tokens", None)
+    if target_embed is None:
+        # gpt-oss names its input embedding `model.embedding`.
+        target_embed = getattr(target_lm_model, "embedding", None)
+
+    if isinstance(target_embed, PPMissingLayer):
+        # DeepseekV2-style targets build embed_tokens only on the first PP stage, so
+        # the draft on the last stage keeps its own checkpoint-loaded embedding.
+        draft_embed = getattr(getattr(draft_model, "model", None), "embed_tokens", None)
+        needs_target = force_share or not getattr(
+            draft_model, "has_own_embed_tokens", True
+        )
+        if draft_embed is None or needs_target:
+            raise RuntimeError(
+                "The target's embed_tokens is not on this pipeline stage and the "
+                "draft has no loaded embed_tokens of its own"
+            )
+        logger.info(
+            "Target embed_tokens is not on this pipeline stage; the draft "
+            "keeps its own embed_tokens."
+        )
+        return
 
     if force_share:
         share_embed = True
@@ -199,7 +322,8 @@ def maybe_share_embeddings(
     if share_embed:
         if target_embed is None:
             raise RuntimeError(
-                "Draft embedding sharing requires target_lm.model.embed_tokens"
+                "Draft embedding sharing requires target_lm.model.embed_tokens "
+                "(or target_lm.model.embedding)"
             )
         if tp_layout_matches:
             logger.info(
@@ -301,7 +425,7 @@ def maybe_share_lm_head(
     materialize_if_mismatched: bool = True,
 ) -> None:
     target_lm = (
-        target_model.get_language_model()
+        cast("SupportsMultiModal", target_model).get_language_model()
         if hasattr(target_model, "get_language_model")
         else target_model
     )
@@ -411,12 +535,6 @@ def normalize_draft_config(hf_config) -> dict:
     DFlashProposer and DSparkProposer read dflash_config.mask_token_id and
     load_model reads dflash_config.target_layer_ids; feed both the
     resolved values so the whole base machinery applies unchanged.
-
-    This must also run BEFORE GPUModelRunner.__init__: the upstream V1
-    runner transiently constructs its own EagleProposer for any
-    use_eagle() method (the TPU runner replaces it afterwards), and its
-    _init_parallel_drafting_params only knows pard_token / ptd_token_id /
-    dflash_config.mask_token_id — not dspark_noise_token_id.
     """
     hf_dict = hf_config.to_dict() if hasattr(hf_config, "to_dict") else {}
 
