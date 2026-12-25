@@ -258,3 +258,33 @@ def test_confidence_head_loads_from_the_checkpoint(monkeypatch, request, in_chec
         # An unloaded head would score drafts at random: drop it, so the
         # proposer verifies every draft.
         assert fc.model.confidence_head is None
+
+
+def test_is_unused_checkpoint_weight(monkeypatch, request):
+    """The loader skips target-only shards and drops confidence_head when unused."""
+    fc_no_conf = _build_tiny_fc(monkeypatch, request, adaptive_verification=False)
+    for target_name in (
+        "layers.0.attn.wkv.weight",
+        "layers.7.ffn.experts.0.w1.weight",
+        "embed.weight",
+        "head.weight",
+        "norm.weight",
+    ):
+        assert fc_no_conf.is_unused_checkpoint_weight(target_name) is True
+    for draft_name in (
+        "mtp.0.attn.wq_a.weight",
+        "mtp.0.main_proj.weight",
+        "mtp.2.norm.weight",
+        "mtp.2.markov_head.markov_w1.weight",
+    ):
+        assert fc_no_conf.is_unused_checkpoint_weight(draft_name) is False
+    assert (
+        fc_no_conf.is_unused_checkpoint_weight("mtp.2.confidence_head.proj.weight")
+        is True
+    )
+
+    fc_with_conf = _build_tiny_fc(monkeypatch, request, adaptive_verification=True)
+    assert (
+        fc_with_conf.is_unused_checkpoint_weight("mtp.2.confidence_head.proj.weight")
+        is False
+    )
