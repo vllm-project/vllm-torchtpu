@@ -1278,6 +1278,26 @@ class TpuPlatform(Platform):
             additional_config_flags.NEWREQ_BLKARR_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
+        if additional_config_flags.additional_config_bool(
+            vllm_config, additional_config_flags.MOE_DEVICE_PADDING_MASK_KEY
+        ):
+            if vllm_config.parallel_config.prefill_context_parallel_size > 1:
+                raise NotImplementedError(
+                    "tpu_moe_device_padding_mask is only supported on non-PCP "
+                    "steps (not prefill context parallelism, got "
+                    "prefill_context_parallel_size="
+                    f"{vllm_config.parallel_config.prefill_context_parallel_size})."
+                )
+            if (
+                vllm_config.speculative_config is not None
+                and vllm_config.speculative_config.method in ("dflash", "dspark")
+            ):
+                raise NotImplementedError(
+                    "tpu_moe_device_padding_mask does not support "
+                    f"{vllm_config.speculative_config.method!r} speculative "
+                    "decoding (draft steps pass block-sized valid token counts "
+                    "rather than query_start_loc[-1])."
+                )
         # Likewise for a non-bool CPU pinning or deferred KV connector value.
         cpu_pinning.enabled(vllm_config)
         additional_config_flags.defer_kv_connector_init_enabled(vllm_config)

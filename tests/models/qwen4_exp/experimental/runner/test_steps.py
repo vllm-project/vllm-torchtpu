@@ -916,6 +916,41 @@ def test_on_load_keeps_the_sequence_parallel_rank_of_the_padding_state():
         token_padding.set_padding_state(None)
 
 
+def test_on_load_preserves_device_qsl_mask(monkeypatch):
+    set_features(
+        monkeypatch,
+        VLLM_TPU_TOKEN_PADDING_REUSE=True,
+        VLLM_TPU_MTP_DRAFT_PADDING_MASK=False,
+    )
+    state = token_padding.TokenPaddingState.create(16, "cpu", use_device_qsl_mask=True)
+
+    def _fail_copy(*_args, **_kwargs):
+        raise AssertionError("unexpected H2D copy on local_padding_mask")
+
+    state.local_padding_mask.copy_ = _fail_copy  # type: ignore[method-assign]
+    try:
+        got = _loaded_steps(state).runner._token_padding_state
+        assert isinstance(got, SkipUnchangedTokenPaddingState)
+        assert got.use_device_qsl_mask is True
+        got.update(3, 16)
+        got.update_from_device(3, 16, lambda: torch.zeros(16, dtype=torch.bool))
+        got.update(0, 16)
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_on_load_rejects_device_qsl_mask_with_mtp_draft_padding_mask(monkeypatch):
+    set_features(monkeypatch, VLLM_TPU_MTP_DRAFT_PADDING_MASK=True)
+    state = token_padding.TokenPaddingState.create(16, "cpu", use_device_qsl_mask=True)
+    try:
+        with pytest.raises(
+            NotImplementedError, match="VLLM_TPU_MTP_DRAFT_PADDING_MASK"
+        ):
+            _loaded_steps(state)
+    finally:
+        token_padding.set_padding_state(None)
+
+
 def test_on_load_keeps_the_shared_padding_state_without_reuse(monkeypatch):
     set_features(
         monkeypatch,

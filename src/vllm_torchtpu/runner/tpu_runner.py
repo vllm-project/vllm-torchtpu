@@ -87,7 +87,11 @@ from vllm.v1.outputs import (
 )
 
 from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
-from vllm_torchtpu.additional_config_flags import moe_routing_counts_dir
+from vllm_torchtpu.additional_config_flags import (
+    MOE_DEVICE_PADDING_MASK_KEY,
+    additional_config_bool,
+    moe_routing_counts_dir,
+)
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
@@ -5204,6 +5208,12 @@ class TPUModelRunner(GPUModelRunner):
                     f"max={trace_kwargs['max_kv_len']}"
                 )
 
+            is_padding = token_padding.build_device_padding_mask(
+                attn_metadata,
+                num_tokens_padded,
+                state=self._token_padding_state,
+                query_start_loc=self._attn_metadata_builder_ctx.query_start_loc,
+            )
             with (
                 TraceAnnotation(
                     name=trace_name,
@@ -5217,6 +5227,7 @@ class TPUModelRunner(GPUModelRunner):
                     num_tokens_across_dp=self._dp_num_tokens_across_dp(
                         num_tokens_padded
                     ),
+                    is_padding=is_padding,
                 ),
                 set_vllm_model_wrapper_context(
                     mesh=self.mesh,
@@ -7222,9 +7233,31 @@ class TPUModelRunner(GPUModelRunner):
             )
             for module in self.model.modules()
         )
+        device_qsl_mask = additional_config_bool(
+            self.vllm_config, MOE_DEVICE_PADDING_MASK_KEY
+        )
         # Routing counts leave padded rows out by the same mask.
         counts_dir = moe_routing_counts_dir(self.vllm_config)
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe or counts_dir:
+        if token_padding.should_create_padding_state(
+            self.vllm_config, uses_mxfp4_moe=uses_mxfp4_moe
+        ):
+            if device_qsl_mask:
+                # TODO: extend device QSL padding mask to PCP steps, MXFP4 MoE,
+                # and DFlashProposer / DSparkProposer (block-sized draft steps).
+                if self._pcp_enabled or self.pcp_manager is not None:
+                    raise NotImplementedError(
+                        "tpu_moe_device_padding_mask is only supported on "
+                        "non-PCP steps (not prefill context parallelism)."
+                    )
+                if uses_mxfp4_moe:
+                    raise NotImplementedError(
+                        "tpu_moe_device_padding_mask does not support MXFP4 MoE layers."
+                    )
+                if isinstance(self.drafter, DFlashProposer):
+                    raise NotImplementedError(
+                        "tpu_moe_device_padding_mask does not support "
+                        "DFlash/DSpark speculative decoding."
+                    )
             max_padded_tokens = self.max_num_tokens
             if isinstance(self.drafter, DFlashProposer):
                 # A DFlash draft forward can outgrow the largest target
@@ -7246,9 +7279,16 @@ class TPUModelRunner(GPUModelRunner):
                 max_padded_tokens,
                 self.device,
                 retain_host=lambda host: retain_h2d_source(self, host),
+                use_device_qsl_mask=device_qsl_mask,
                 **sequence_parallel,
             )
             token_padding.set_padding_state(self._token_padding_state)
+        elif device_qsl_mask:
+            logger.warning_once(
+                "additional_config[%r]=True has no effect without "
+                "TPU_MOE_SKIP_PADDED_TOKENS=1 or tpu_moe_routing_counts_dir.",
+                MOE_DEVICE_PADDING_MASK_KEY,
+            )
 
         # Last: arming needs the drafter's MTP layer and the padding mask.
         if envs.USE_MOE_TP_DECODE_KERNEL:
@@ -7829,6 +7869,13 @@ class TPUModelRunner(GPUModelRunner):
         # so set_forward_context skips coordinate_batch_across_dp(0) and matches
         # serving's active DP forward context (unconditional num_tokens matches
         # execute_model for dp_size=1 sequence-parallel MoE as well).
+        is_padding = token_padding.build_device_padding_mask(
+            per_layer_attn_metadata,
+            num_tokens,
+            state=padding_state,
+            query_start_loc=query_start_loc,
+            all_padded=not profiling,
+        )
         with (
             self.maybe_select_dummy_loras(
                 self.lora_config, np.array([num_tokens], dtype=np.int32)
@@ -7838,6 +7885,7 @@ class TPUModelRunner(GPUModelRunner):
                 self.vllm_config,
                 num_tokens=num_tokens,
                 num_tokens_across_dp=self._dp_num_tokens_across_dp(num_tokens),
+                is_padding=is_padding,
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.mesh,
@@ -7852,7 +7900,9 @@ class TPUModelRunner(GPUModelRunner):
                 input_ids, inputs_embeds = self._get_model_inputs(input_ids, None)
             if profiling:
                 # The inputs reach the device before the clock starts.
-                inputs = [t for t in (input_ids, inputs_embeds) if t is not None]
+                inputs = [
+                    t for t in (input_ids, inputs_embeds, is_padding) if t is not None
+                ]
                 if (
                     self._token_lookback is not None
                     and self._token_lookback.current is not None

@@ -343,8 +343,12 @@ def step_runner(
         _logits_at_dp_vocab_rows=lambda hs, idx: torch.zeros(idx.shape[0], 8),
         compute_logits_from_hidden_states=lambda hs: torch.zeros(hs.shape[0], 8),
         _attn_metadata_builder_ctx=SimpleNamespace(
-            mamba_state_indices=None, unified_mamba_state_indices=None, seq_lens=None
+            mamba_state_indices=None,
+            unified_mamba_state_indices=None,
+            seq_lens=None,
+            query_start_loc=None,
         ),
+        _token_padding_state=None,
         mamba_slot_read_offsets=None,
         speculative_config=None,
         _fence_spec_kv_under_token_copy=False,

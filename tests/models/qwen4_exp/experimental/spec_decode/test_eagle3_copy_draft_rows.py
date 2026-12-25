@@ -24,14 +24,45 @@ from tests.models.qwen4_exp.experimental.spec_decode.eagle3_copy_utils import (
     make_chunk,
     make_proposer,
 )
+from vllm_torchtpu import envs
+from vllm_torchtpu.additional_config_flags import (
+    MOE_DEVICE_PADDING_MASK_KEY,
+    MOE_ROUTING_COUNTS_DIR_KEY,
+)
+from vllm_torchtpu.layers.adapter import token_padding
+
+
+def _draft_cfg() -> SimpleNamespace:
+    return SimpleNamespace(
+        model_config=SimpleNamespace(dtype=torch.float32),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1,
+            use_sequence_parallel_moe=False,
+            is_moe_model=False,
+        ),
+        compilation_config=SimpleNamespace(
+            fast_moe_cold_start=False,
+            static_forward_context={},
+        ),
+    )
 
 
 def _draft_rows_proposer(monkeypatch, **runner):
-    proposer = make_proposer(draft_tp=1, method="mtp")
+    monkeypatch.setattr(
+        envs, "TPU_MOE_SKIP_PADDED_TOKENS", runner.get("skip_padded", False)
+    )
+    proposer = make_proposer(
+        draft_tp=1,
+        method="mtp",
+        additional_config=runner.get("additional_config"),
+    )
     proposer.draft_model = SimpleNamespace(supports_draft_rows=True)
+    # Match TPUModelRunner.load_model() init order: _load_async_drafter()
+    # runs while _token_padding_state is still None.
     proposer.runner = SimpleNamespace(
         _pcp_enabled=runner.get("pcp", False),
         _dp_lockstep_enabled=lambda: runner.get("lockstep", False),
+        _token_padding_state=None,
     )
     proposer._share_mtp_indices = runner.get("share", False)
     return proposer
@@ -45,6 +76,37 @@ def _draft_rows_proposer(monkeypatch, **runner):
         (True, {"share": True}, False),
         (True, {"pcp": True}, False),
         (True, {"lockstep": True}, False),
+        (
+            True,
+            {
+                "skip_padded": True,
+                "additional_config": {MOE_DEVICE_PADDING_MASK_KEY: True},
+            },
+            False,
+        ),
+        (
+            True,
+            {
+                "additional_config": {
+                    MOE_DEVICE_PADDING_MASK_KEY: True,
+                    MOE_ROUTING_COUNTS_DIR_KEY: "/tmp/counts",
+                }
+            },
+            False,
+        ),
+        (
+            True,
+            {"additional_config": {MOE_DEVICE_PADDING_MASK_KEY: True}},
+            True,
+        ),
+        (
+            True,
+            {
+                "skip_padded": True,
+                "additional_config": {MOE_DEVICE_PADDING_MASK_KEY: False},
+            },
+            True,
+        ),
     ],
 )
 def test_resolve_draft_rows(monkeypatch, supported, runner, expected):
@@ -182,3 +244,136 @@ def test_draft_rows_fixed_length_per_chunk(use_max_model_len, capacity, p):
     assert fitted.shape == (p, 2)
     assert torch.equal(fitted[:n], out[:n])
     assert (fitted[n:] == 0).all()
+
+
+def test_forward_draft_rejects_draft_rows_with_device_mask(monkeypatch) -> None:
+    """When tpu_moe_device_padding_mask is enabled, _forward_draft must reject
+    row-selected draft_rows rather than mis-sizing ForwardContext.is_padding."""
+    import contextlib
+
+    from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+    from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import eagle3 as q4e3
+
+    device = torch.device("cpu")
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.draft_vllm_config = _draft_cfg()
+    state = token_padding.TokenPaddingState.create(64, device, use_device_qsl_mask=True)
+    proposer.runner = SimpleNamespace(
+        mesh=None,
+        _dp_num_tokens_across_dp=lambda n: n,
+        _token_padding_state=state,
+    )
+    qsl = torch.tensor([0, 4, 8, 12, 16], dtype=torch.int32, device=device)
+    proposer._build_draft_attn_metadata = lambda **_kwargs: {
+        "layer.0": AttentionMetadata(input_positions=None, query_start_loc=qsl)
+    }
+    proposer.draft_model = SimpleNamespace()
+    monkeypatch.setattr(q4e3, "set_model_tag", lambda _tag: contextlib.nullcontext())
+    monkeypatch.setattr(
+        q4e3, "set_vllm_model_wrapper_context", lambda **_kw: contextlib.nullcontext()
+    )
+    proposer._draft_moe_ctx = lambda: contextlib.nullcontext()
+
+    draft_rows = torch.full((64,), -1, dtype=torch.int32, device=device)
+    draft_rows[:4] = torch.tensor([0, 7, 11, 15], dtype=torch.int32, device=device)
+
+    with pytest.raises(NotImplementedError, match="draft_rows"):
+        proposer._forward_draft(
+            chunk=SimpleNamespace(),
+            input_ids=torch.zeros(16, dtype=torch.int32, device=device),
+            positions=torch.zeros(16, dtype=torch.int32, device=device),
+            target_hidden_states=torch.zeros((16, 8), device=device),
+            step_idx=0,
+            seq_lens_delta=0,
+            num_rejected_np=None,
+            num_tokens_padded=16,
+            draft_rows=draft_rows,
+        )
+
+
+def test_dp_dummy_draft_step_masks_all_rows_with_device_mask(monkeypatch) -> None:
+    """Idle EP-DP draft replays on the qwen4_exp copy must mask every row
+    when tpu_moe_device_padding_mask is enabled, while real _forward_draft
+    calls keep all_padded=False."""
+    import contextlib
+
+    from vllm.forward_context import get_forward_context
+
+    from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+    from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import eagle3 as q4e3
+
+    device = torch.device("cpu")
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = 2
+    state = token_padding.TokenPaddingState.create(64, device, use_device_qsl_mask=True)
+    proposer.draft_vllm_config = _draft_cfg()
+    proposer.runner = SimpleNamespace(
+        mesh=None,
+        device=device,
+        _hidden_states_dtype=torch.float32,
+        uses_mrope=False,
+        pcp_manager=None,
+        kv_cache_config=None,
+        _dp_target_bucket=32,
+        _dp_step_max_reqs=8,
+        num_reqs_max_model_len=8,
+        max_num_reqs=8,
+        num_tokens_paddings=[16, 32],
+        _dp_num_tokens_across_dp=lambda n: n,
+        _dp_lockstep_enabled=lambda: True,
+        _token_padding_state=state,
+    )
+
+    seen_masks: list[tuple[int, torch.Tensor]] = []
+
+    class _Draft:
+        config = SimpleNamespace(hidden_size=8)
+        target_hidden_size = 8
+
+        def __call__(self, **kwargs):
+            step_idx = kwargs["spec_step_idx"]
+            mask = get_forward_context().is_padding
+            assert mask is not None
+            seen_masks.append((step_idx, mask))
+            return kwargs["hidden_states"]
+
+    proposer.draft_model = _Draft()
+    proposer._draft_has_moe_cache = True
+    proposer._draft_propose_token = lambda h: torch.zeros(
+        h.shape[0], dtype=torch.int32, device=device
+    )
+    proposer._draft_moe_ctx = lambda: contextlib.nullcontext()
+    proposer._build_draft_attn_metadata = lambda **_kwargs: {
+        "layer.0": AttentionMetadata(
+            input_positions=None,
+            query_start_loc=torch.arange(9, dtype=torch.int32, device=device),
+        )
+    }
+
+    monkeypatch.setattr(q4e3, "set_model_tag", lambda _tag: contextlib.nullcontext())
+    monkeypatch.setattr(
+        q4e3, "set_vllm_model_wrapper_context", lambda **_kw: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(q4e3, "synchronize_tensors", lambda *_a, **_kw: None)
+
+    dummy = proposer._build_dp_dummy_draft()
+    proposer._dp_dummy_draft_step(dummy, 0)
+    proposer._dp_dummy_draft_step(dummy, 1)
+    proposer._forward_draft(
+        chunk=dummy.chunk,
+        input_ids=dummy.input_ids,
+        positions=dummy.positions,
+        target_hidden_states=dummy.target_hidden_states,
+        step_idx=0,
+        seq_lens_delta=0,
+        num_rejected_np=None,
+        num_tokens_padded=dummy.bucket,
+    )
+
+    assert len(seen_masks) == 3
+    assert seen_masks[0][0] == 0 and seen_masks[0][1].shape == (32,)
+    assert seen_masks[0][1].all()
+    assert seen_masks[1][0] == 1 and seen_masks[1][1].shape == (dummy.loop_bucket,)
+    assert seen_masks[1][1].all()
+    assert seen_masks[2][0] == 0 and seen_masks[2][1].shape == (32,)
+    assert seen_masks[2][1].tolist() == [False] * 8 + [True] * 24

@@ -613,6 +613,17 @@ def moe_tp_decode_forward(
         raise NotImplementedError(
             "moe_tp_decode does not support padding_of_rows row selections."
         )
+    if padding.use_device_qsl_mask:
+        pad_mask = token_padding.get_padding_mask_for_tokens(
+            x.shape[0], is_local_tensor=True
+        )
+        if pad_mask is None:
+            raise RuntimeError(
+                "moe_tp_decode with tpu_moe_device_padding_mask requires "
+                "ForwardContext.is_padding."
+            )
+    else:
+        pad_mask = padding.local_padding_mask
     sw13, ss13, sw2, ss2, bias, rank = (getattr(layer, n) for n in _BUFFERS)
     # The usual path's scoring function; everything after it is the op.
     scores = moe_routing._apply_scoring_fn(layer.scoring_func, router_logits)
@@ -620,7 +631,7 @@ def moe_tp_decode_forward(
         x,
         scores,
         bias,
-        padding.local_padding_mask,
+        pad_mask,
         layer.w13_weight,
         layer.w2_weight,
         layer.w13_weight_scale_inv,

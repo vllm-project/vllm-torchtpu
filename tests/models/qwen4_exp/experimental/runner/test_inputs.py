@@ -176,6 +176,7 @@ def test_profile_binds_state_and_uses_serving_dtypes_and_full_work(
     from contextlib import nullcontext
     from types import MethodType
 
+    from vllm_torchtpu.layers.adapter import token_padding
     from vllm_torchtpu.megakernel.adapter import is_suppressed
     from vllm_torchtpu.models.qwen4_exp.experimental import inputs
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -219,6 +220,9 @@ def test_profile_binds_state_and_uses_serving_dtypes_and_full_work(
         max_num_reqs=64,
         _dp_vocab_logits=dp_vocab,
         _dp_step_max_reqs=20,
+        _token_padding_state=token_padding.TokenPaddingState.create(
+            128, "cpu", use_device_qsl_mask=True
+        ),
     )
     # The generic runner's row rules, so the idle step's logits rows are the
     # ones `TPUModelRunner._dummy_run` uses.
@@ -235,6 +239,11 @@ def test_profile_binds_state_and_uses_serving_dtypes_and_full_work(
     )
     adapter.dummy_run(128, 8)
     kwargs = captured["model_kwargs"]
+    warmup_is_padding = captured["context_kwargs"]["is_padding"]
+    assert isinstance(warmup_is_padding, torch.Tensor)
+    assert warmup_is_padding.shape == (128,)
+    assert warmup_is_padding.dtype == torch.bool
+    assert not warmup_is_padding.any()
     assert allocations == [True]
     assert captured["positions"].dtype == torch.int32
     assert captured["input_ids"].dtype == torch.int32
@@ -258,6 +267,11 @@ def test_profile_binds_state_and_uses_serving_dtypes_and_full_work(
     before.fill_(123)
     adapter.cache.allocate = lambda: pytest.fail("idle must not allocate/rebind cache")
     adapter.dummy_run(128, 8, dp_lockstep=True)
+    idle_is_padding = captured["context_kwargs"]["is_padding"]
+    assert isinstance(idle_is_padding, torch.Tensor)
+    assert idle_is_padding.shape == (128,)
+    assert idle_is_padding.dtype == torch.bool
+    assert idle_is_padding.all()
     # An idle DP engine issues the logits call of `TPUModelRunner._dummy_run`
     # at any TP size: busy engines wait on its LM-head (TP) or vocab (DP)
     # collectives. Its rows are the DP-wide bucket under vocab-parallel
@@ -654,7 +668,10 @@ def test_load_model_arms_the_target_before_the_padding_state(monkeypatch):
         model_config=NS(architecture="Qwen4ExpForCausalLM", quantization=None),
         kv_cache_manager=NS(),
         device_config=NS(),
-        vllm_config=NS(parallel_config=NS(use_sequence_parallel_moe=False)),
+        vllm_config=NS(
+            parallel_config=NS(use_sequence_parallel_moe=False),
+            additional_config=None,
+        ),
         load_config=None,
         mesh=None,
         lora_config=None,

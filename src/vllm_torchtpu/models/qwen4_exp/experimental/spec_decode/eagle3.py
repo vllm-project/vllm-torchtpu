@@ -671,8 +671,10 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         later draft steps read. A draft declaring `supports_draft_rows`
         writes those caches for all tokens and evaluates the layer at the
         given rows. Excluded: IndexShare (its saved top-k rows are per
-        token), context parallelism (rows are rank-local) and EP-DP lockstep
-        (padding chunks replay full-width step-0 collectives).
+        token), context parallelism (rows are rank-local), EP-DP lockstep
+        (padding chunks replay full-width step-0 collectives), and
+        `tpu_moe_device_padding_mask` (vLLM marks `ForwardContext.is_padding`
+        dynamic along the token bucket dim).
         """
         if self.speculative_config.method != "mtp" or not getattr(
             self.draft_model, "supports_draft_rows", False
@@ -687,10 +689,12 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             self._share_mtp_indices
             or getattr(runner, "_pcp_enabled", False)
             or runner._dp_lockstep_enabled()
+            or token_padding.device_qsl_mask_enabled(self.vllm_config)
         ):
             logger.warning_once(
                 "Row-selected draft step 0 is unsupported with IndexShare, "
-                "context parallelism or EP-DP lockstep; it runs at every token."
+                "context parallelism, EP-DP lockstep, or "
+                "tpu_moe_device_padding_mask; it runs at every token."
             )
             return False
         logger.info("MTP draft step 0 runs at each request's last token only.")
@@ -983,6 +987,11 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         loop, warm_attr = self._mtp_fused_loop, "_mtp_fused_loop_warm"
         if self._mk_fused_loop_for(num_tokens) is not None:
             loop, warm_attr = self._mtp_fused_loop_mk, "_mtp_fused_loop_mk_warm"
+        is_padding = token_padding.build_device_padding_mask(
+            attn_metadata,
+            num_tokens,
+            state=self.runner._token_padding_state,
+        )
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -990,6 +999,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 self.draft_vllm_config,
                 num_tokens=num_tokens,
                 num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
+                is_padding=is_padding,
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
@@ -1150,6 +1160,17 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             )
         )
         num_tokens = input_ids.shape[0]
+        padding_state = self.runner._token_padding_state
+        if token_padding.uses_device_qsl_mask(padding_state):
+            raise NotImplementedError(
+                "tpu_moe_device_padding_mask does not support row-selected "
+                "draft step 0 (draft_rows)."
+            )
+        is_padding = token_padding.build_device_padding_mask(
+            attn_metadata,
+            num_tokens,
+            state=padding_state,
+        )
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -1157,6 +1178,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 self.draft_vllm_config,
                 num_tokens=num_tokens,
                 num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
+                is_padding=is_padding,
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
@@ -1342,6 +1364,11 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         )
         # The loop's context, as _run_mtp_fused_loop sets it (the step-0 kernel
         # reads only its arguments and the block tables).
+        is_padding = token_padding.build_device_padding_mask(
+            loop_md,
+            width,
+            state=self.runner._token_padding_state,
+        )
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -1349,6 +1376,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 self.draft_vllm_config,
                 num_tokens=width,
                 num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(width),
+                is_padding=is_padding,
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
@@ -3145,6 +3173,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         loop_query_start_loc: torch.Tensor | None = None,
         loop_request_distribution: torch.Tensor | None = None,
         draft_rows: torch.Tensor | None = None,
+        all_padded: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         attn_metadata = self._build_draft_attn_metadata(
             chunk=chunk,
@@ -3170,6 +3199,18 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             kwargs["draft_rows"] = draft_rows
 
         model = self._draft_model_for_step(step_idx)
+        padding_state = self.runner._token_padding_state
+        if draft_rows is not None and token_padding.uses_device_qsl_mask(padding_state):
+            raise NotImplementedError(
+                "tpu_moe_device_padding_mask does not support row-selected "
+                "draft step 0 (draft_rows)."
+            )
+        is_padding = token_padding.build_device_padding_mask(
+            attn_metadata,
+            num_tokens,
+            state=padding_state,
+            all_padded=all_padded,
+        )
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -3177,6 +3218,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 self.draft_vllm_config,
                 num_tokens=num_tokens,
                 num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
+                is_padding=is_padding,
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
@@ -3614,6 +3656,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 seq_lens_delta=0,
                 num_rejected_np=None,
                 num_tokens_padded=dummy.bucket,
+                all_padded=True,
             )
             lm_head_input = dummy.first_pass_carry
         else:
@@ -3636,6 +3679,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 num_tokens_padded=dummy.loop_bucket,
                 loop_query_start_loc=dummy.loop_query_start_loc,
                 loop_request_distribution=dummy.loop_request_distribution,
+                all_padded=True,
             )
         with set_model_tag("eagle_head"):
             tok = self._draft_propose_token(lm_head_input)

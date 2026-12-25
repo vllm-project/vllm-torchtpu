@@ -111,6 +111,8 @@ class SkipUnchangedTokenPaddingState(TokenPaddingState):
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
         """Write this rank's token padding mask."""
+        if self.use_device_qsl_mask:
+            return
         key = (local_valid_tokens, local_padded_tokens)
         if plan.value("VLLM_TPU_PREFLAT_FWD_ARGS") and self._preflat_swap(key):
             return
@@ -139,6 +141,8 @@ class SkipUnchangedTokenPaddingState(TokenPaddingState):
         tensor of the same shape, e.g. Eagle3Proposer._device_constant) rather
         than a host build and a synchronous H2D. Keeps the REUSE and PREFLAT
         bookkeeping update() keeps (VLLM_TPU_MTP_DRAFT_PADDING_MASK)."""
+        if self.use_device_qsl_mask:
+            return
         key = (local_valid_tokens, local_padded_tokens)
         if plan.value("VLLM_TPU_PREFLAT_FWD_ARGS") and self._preflat_swap(key):
             return
@@ -255,6 +259,16 @@ class RunnerSteps(ModelHooks):
         # #2651: the padding mask skips its upload when its rows are unchanged
         # (same mask tensor, so whatever captured it still reads it).
         state = runner._token_padding_state
+        if (
+            state is not None
+            and state.use_device_qsl_mask
+            and plan.value("VLLM_TPU_MTP_DRAFT_PADDING_MASK")
+        ):
+            raise NotImplementedError(
+                "tpu_moe_device_padding_mask does not support "
+                "VLLM_TPU_MTP_DRAFT_PADDING_MASK (draft step 0 masks "
+                "forward_rows via device_mask rather than query_start_loc[-1])."
+            )
         if state is not None and (
             plan.value("VLLM_TPU_TOKEN_PADDING_REUSE")
             or plan.value("VLLM_TPU_PREFLAT_FWD_ARGS")
@@ -264,6 +278,7 @@ class RunnerSteps(ModelHooks):
                 local_padding_mask=state.local_padding_mask,
                 sequence_parallel_rank=state.sequence_parallel_rank,
                 sequence_parallel_size=state.sequence_parallel_size,
+                use_device_qsl_mask=state.use_device_qsl_mask,
             )
             token_padding.set_padding_state(runner._token_padding_state)
 

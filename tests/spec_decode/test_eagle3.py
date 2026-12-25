@@ -2032,6 +2032,104 @@ def test_run_dp_dummy_draft_positions_match_draft_graph_rank(
     assert first["chunk"].attn_ctx.use_pcp_streaming is use_pcp_streaming
 
 
+def test_dp_dummy_draft_step_masks_all_rows_with_device_mask(monkeypatch):
+    """Idle EP-DP draft replays must pass all_padded=True when
+    tpu_moe_device_padding_mask is enabled so ForwardContext.is_padding marks
+    every draft row as padded across both step 0 and loop steps."""
+    from vllm.forward_context import get_forward_context
+
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+    from vllm_torchtpu.layers.adapter import token_padding
+    from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+
+    monkeypatch.setattr(e3, "synchronize_tensors", lambda *a, **k: None)
+    monkeypatch.setattr(e3, "set_model_tag", lambda _tag: contextlib.nullcontext())
+    monkeypatch.setattr(
+        e3, "set_vllm_model_wrapper_context", lambda **_kw: contextlib.nullcontext()
+    )
+
+    device = torch.device("cpu")
+    proposer = make_proposer(draft_tp=1, target_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = 2
+    state = token_padding.TokenPaddingState.create(64, device, use_device_qsl_mask=True)
+    proposer.draft_vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=torch.float32),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1,
+            use_sequence_parallel_moe=False,
+            is_moe_model=False,
+        ),
+        compilation_config=SimpleNamespace(
+            fast_moe_cold_start=False,
+            static_forward_context={},
+        ),
+    )
+    proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+        _dp_target_bucket=32,
+        _dp_step_max_reqs=8,
+        num_reqs_max_model_len=8,
+        max_num_reqs=8,
+        num_tokens_paddings=[16, 32],
+        device=device,
+        _hidden_states_dtype=torch.float32,
+        uses_mrope=False,
+        pcp_manager=None,
+        kv_cache_config=None,
+        _dp_lockstep_enabled=lambda: True,
+        _dp_num_tokens_across_dp=lambda n: n,
+        mesh=None,
+        _token_padding_state=state,
+    )
+    seen_masks: list[tuple[int, torch.Tensor]] = []
+
+    class _Draft:
+        config = SimpleNamespace(hidden_size=8)
+        model = SimpleNamespace(use_aux_hidden_state=False)
+
+        def __call__(self, **kwargs):
+            mask = get_forward_context().is_padding
+            assert mask is not None
+            seen_masks.append((kwargs["spec_step_idx"], mask))
+            return kwargs["hidden_states"]
+
+    proposer.draft_model = _Draft()
+    proposer._draft_has_moe_cache = True
+    proposer._draft_moe_ctx = lambda: contextlib.nullcontext()
+    proposer._draft_propose_token = lambda h: torch.zeros(h.shape[0], dtype=torch.int32)
+    # Non-zero query_start_loc[-1] mimics target dummy metadata; all_padded=True
+    # must override it via zero_qsl_like.
+    proposer._build_draft_attn_metadata = lambda **_kwargs: {
+        "draft.attn.0": AttentionMetadata(
+            input_positions=None,
+            query_start_loc=torch.arange(9, dtype=torch.int32, device=device),
+        )
+    }
+
+    dummy = proposer._build_dp_dummy_draft()
+    proposer._dp_dummy_draft_step(dummy, 0)
+    proposer._dp_dummy_draft_step(dummy, 1)
+    proposer._forward_draft(
+        chunk=dummy.chunk,
+        input_ids=dummy.input_ids,
+        positions=dummy.positions,
+        target_hidden_states=dummy.target_hidden_states,
+        step_idx=0,
+        seq_lens_delta=0,
+        num_rejected_np=None,
+        num_tokens_padded=dummy.bucket,
+    )
+
+    assert len(seen_masks) == 3
+    assert seen_masks[0][0] == 0 and seen_masks[0][1].shape == (32,)
+    assert seen_masks[0][1].all()
+    assert seen_masks[1][0] == 1 and seen_masks[1][1].shape == (dummy.loop_bucket,)
+    assert seen_masks[1][1].all()
+    assert seen_masks[2][0] == 0 and seen_masks[2][1].shape == (32,)
+    assert seen_masks[2][1].tolist() == [False] * 8 + [True] * 24
+
+
 @pytest.mark.tpu_test
 def test_build_draft_attn_metadata_loop_cache(device):
     """Loop iterations >= 2 must reuse the step-1 metadata objects with only
@@ -2508,6 +2606,7 @@ def test_forward_draft_uses_saved_draft_config_in_both_contexts(monkeypatch, dev
         mesh=object(),
         _dp_num_tokens_across_dp=lambda n: n,
         num_tokens_paddings=[16],
+        _token_padding_state=None,
     )
     proposer._build_draft_attn_metadata = lambda **_kwargs: {"draft": "md"}
 
@@ -3131,7 +3230,10 @@ def _forward_draft_harness(monkeypatch):
     proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.draft_vllm_config = object()
     proposer.runner = SimpleNamespace(
-        mesh=object(), _dp_num_tokens_across_dp=lambda n: n, num_tokens_paddings=[2]
+        mesh=object(),
+        _dp_num_tokens_across_dp=lambda n: n,
+        num_tokens_paddings=[2],
+        _token_padding_state=None,
     )
     proposer._build_draft_attn_metadata = lambda **_kwargs: {}
 

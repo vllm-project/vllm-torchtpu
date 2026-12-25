@@ -26,6 +26,7 @@ from vllm.config import CacheConfig, VllmConfig
 from vllm.config.aux_output import AuxOutputConfig
 
 from vllm_torchtpu import patch_registry
+from vllm_torchtpu.additional_config_flags import MOE_DEVICE_PADDING_MASK_KEY
 from vllm_torchtpu.platforms import tpu_platform
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
@@ -106,6 +107,7 @@ def test_startup_rejects_use_tpu_pcp_manager_env(monkeypatch, vllm_config, value
         "tpu_moe_remote_scatter",
         "tpu_attn_batched_rpa",
         "tpu_emit_placement",
+        "tpu_moe_device_padding_mask",
         "tpu_stage3_park_send_registration",
         "tpu_newreq_blkarr",
     ],
@@ -162,6 +164,30 @@ def test_startup_rejects_routing_moe_with_fused_ep(
     monkeypatch.setenv(*fused_ep_env)
 
     with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE is exclusive"):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    "pcp_size, spec_method, expected",
+    [
+        (2, None, "prefill context parallelism"),
+        (1, "dflash", "dflash"),
+        (1, "dspark", "dspark"),
+    ],
+)
+def test_startup_rejects_unsupported_device_qsl_mask(
+    monkeypatch, vllm_config, pcp_size, spec_method, expected
+):
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
+    vllm_config.additional_config = {MOE_DEVICE_PADDING_MASK_KEY: True}
+    vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
+    vllm_config.speculative_config = (
+        None if spec_method is None else SimpleNamespace(method=spec_method)
+    )
+
+    with pytest.raises(NotImplementedError, match=expected):
         TpuPlatform.check_and_update_config(vllm_config)
 
 
