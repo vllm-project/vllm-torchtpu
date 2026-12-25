@@ -1247,6 +1247,10 @@ class TPUWorker(WorkerBase):
     def get_model(self):
         return self.model_runner.get_model()
 
+    def _get_draft_model(self):
+        drafter = getattr(self.model_runner, "drafter", None)
+        return getattr(drafter, "draft_model", None)
+
     def get_supported_tasks(self):
         return self.model_runner.get_supported_tasks()
 
@@ -1304,6 +1308,7 @@ class TPUWorker(WorkerBase):
             parallel_config=self.parallel_config,
             model_config=self.model_config,
             vllm_config=self.vllm_config,
+            draft_model=self._get_draft_model(),
             expert_axis_grouped=expert_axis_grouped,
         )
 
@@ -1374,6 +1379,7 @@ class TPUWorker(WorkerBase):
         engine = self._require_weight_transfer_engine()
         guard_weight_update(self.model_runner)
         engine.set_sharding_coords(_resolve_sharding_coords(self))
+        engine.set_draft_model(self._get_draft_model())
         typed_init_info = engine.parse_init_info(init_info or {})
         engine.init_transfer_engine(typed_init_info)
 
@@ -1443,6 +1449,7 @@ class TPUWorker(WorkerBase):
             parallel_config=self.vllm_config.parallel_config,
             model_config=self.vllm_config.model_config,
             vllm_config=self.vllm_config,
+            draft_model=self._get_draft_model(),
         )
 
     def get_kv_connector_handshake_metadata(self) -> dict | None:

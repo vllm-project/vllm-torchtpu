@@ -284,11 +284,22 @@ def _fused_col_rules(
 # ---------------------------------------------------------------------------
 
 
+def _mtp_key(raw_name: str) -> str:
+    """Map a draft-model parameter/module name to canonical `mtp.*` namespace."""
+    if raw_name.startswith("mtp."):
+        return raw_name
+    if raw_name.startswith("model."):
+        return "mtp." + raw_name[len("model.") :]
+    return "mtp." + raw_name
+
+
 def _check_supported(
     model: torch.nn.Module,
     parallel_config: Any,
     model_config: Any,
     vllm_config: Any = None,
+    *,
+    allow_mtp_params: bool = False,
 ) -> None:
     if parallel_config is not None:
         # DCP does not affect weight sharding for supported layers.
@@ -324,8 +335,11 @@ def _check_supported(
             raise NotImplementedError(
                 "LoRA (vllm_config.lora_config) is not supported."
             )
-        if getattr(vllm_config, "speculative_config", None) is not None:
-            raise NotImplementedError("Speculative decoding is not supported.")
+        spec_cfg = getattr(vllm_config, "speculative_config", None)
+        if spec_cfg is not None and getattr(spec_cfg, "method", None) != "mtp":
+            raise NotImplementedError(
+                f"Speculative decoding method {getattr(spec_cfg, 'method', None)!r} is not supported."
+            )
     if getattr(model, "lora_config", None):
         raise NotImplementedError("LoRA (model.lora_config) is not supported.")
     model_qc = getattr(model, "quant_config", None)
@@ -366,7 +380,11 @@ def _check_supported(
             )
 
     for name, param in model.named_parameters(remove_duplicate=False):
-        if name.startswith(("visual.", "mtp.", "model.visual.", "model.mtp.")):
+        if name.startswith(("visual.", "model.visual.")):
+            raise NotImplementedError(
+                f"Active vision/MTP parameter {name!r} is not supported."
+            )
+        if not allow_mtp_params and name.startswith(("mtp.", "model.mtp.")):
             raise NotImplementedError(
                 f"Active vision/MTP parameter {name!r} is not supported."
             )
@@ -1050,6 +1068,7 @@ def generate_manifest_dict(
     model_config: Any = None,
     *,
     vllm_config: Any = None,
+    draft_model: torch.nn.Module | None = None,
     tp_size: int | None = None,
     dp_size: int | None = None,
     ep_size: int | None = None,
@@ -1146,6 +1165,117 @@ def generate_manifest_dict(
                 f"Unsupported layer {cls_name!r} for parameter {name!r}."
             )
 
+    if draft_model is not None:
+        _check_supported(
+            draft_model,
+            parallel_config,
+            model_config,
+            vllm_config=vllm_config,
+            allow_mtp_params=True,
+        )
+        spec_cfg = getattr(vllm_config, "speculative_config", None)
+        raw_draft_tp = getattr(spec_cfg, "draft_tensor_parallel_size", None)
+        draft_tp = int(raw_draft_tp) if raw_draft_tp is not None else tp
+        draft_packed = _collect_packed_mapping(draft_model)
+        draft_to_hf_raw = _make_to_hf_key(draft_model, draft_packed)
+        draft_to_hf = lambda k: _mtp_key(draft_to_hf_raw(k))
+        draft_modules = dict(draft_model.named_modules())
+        for raw_name, param in draft_model.named_parameters(remove_duplicate=False):
+            if id(param) in seen_ids:
+                continue
+            mtp_name = _mtp_key(raw_name)
+            seen_ids[id(param)] = mtp_name
+            mod_prefix, leaf = (
+                raw_name.rsplit(".", 1) if "." in raw_name else ("", raw_name)
+            )
+            mod = draft_modules[mod_prefix]
+            cls_name = type(mod).__name__
+            if cls_name in _VOCAB_CLASSES:
+                draft_rules = _embedding_rule(
+                    raw_name, leaf, param, mod, draft_tp, draft_to_hf
+                )
+            elif cls_name in _QKV_CLASSES or cls_name in _MERGED_COL_CLASSES:
+                draft_rules = _qkv_or_merged_col_rule(
+                    raw_name,
+                    leaf,
+                    param,
+                    mod,
+                    mod_prefix,
+                    draft_tp,
+                    draft_to_hf,
+                    draft_packed,
+                )
+            elif cls_name in _GDN_INTERLEAVED_CLASSES or cls_name in _GDN_SEG_CLASSES:
+                draft_rules = _gdn_rule(
+                    raw_name,
+                    leaf,
+                    param,
+                    mod,
+                    mod_prefix,
+                    draft_tp,
+                    draft_to_hf,
+                    draft_packed,
+                )
+            elif cls_name in _ROW_LINEAR_CLASSES:
+                draft_rules = _linear_rule(
+                    raw_name, leaf, mod, draft_tp, draft_to_hf, shard_dim=1
+                )
+            elif cls_name in _COL_LINEAR_CLASSES:
+                draft_rules = _linear_rule(
+                    raw_name, leaf, mod, draft_tp, draft_to_hf, shard_dim=0
+                )
+            elif cls_name in _REPLICATED_LINEAR_CLASSES:
+                draft_rules = _linear_rule(
+                    raw_name, leaf, mod, draft_tp, draft_to_hf, shard_dim=None
+                )
+            elif cls_name in _ROUTED_EXPERTS_CLASSES:
+                draft_rules, layer_ep, layer_moe_tp = _routed_experts_rule(
+                    raw_name,
+                    leaf,
+                    param,
+                    mod,
+                    mod_prefix,
+                    draft_tp,
+                    ep,
+                    draft_to_hf,
+                    expert_axis_grouped=expert_axis_grouped,
+                )
+                if has_moe and (layer_ep, layer_moe_tp) != (
+                    resolved_ep,
+                    resolved_moe_tp,
+                ):
+                    raise ValueError(
+                        f"{mtp_name!r}: MTP MoE stripes ({layer_ep}, {layer_moe_tp}) != "
+                        f"({resolved_ep}, {resolved_moe_tp}) from target model."
+                    )
+                has_moe, resolved_ep, resolved_moe_tp = True, layer_ep, layer_moe_tp
+            elif cls_name in _NORM_CLASSES:
+                _check_leaf(raw_name, leaf, ("weight", "bias"))
+                draft_rules = [
+                    _rule([draft_to_hf(raw_name)], [raw_name], [], [None] * param.ndim)
+                ]
+            elif leaf in _HEAD_SHARDED_1D_LEAVES and param.ndim == 1:
+                mod_tp = int(getattr(mod, "tp_size", draft_tp))
+                draft_rules = [
+                    _rule(
+                        [draft_to_hf(raw_name)],
+                        [raw_name],
+                        [],
+                        ["tp" if mod_tp > 1 else None],
+                    )
+                ]
+            else:
+                raise NotImplementedError(
+                    f"Unsupported MTP draft layer {cls_name!r} for parameter {raw_name!r}."
+                )
+            # Rewrite non-tmp target_keys into canonical `mtp.*` namespace.
+            for r in draft_rules:
+                r["target_keys"] = [
+                    k if k.startswith(TMP_KEY_PREFIX) else _mtp_key(k)
+                    for k in r["target_keys"]
+                ]
+            rules.extend(draft_rules)
+
     stripes: dict[str, int] = {"tp_size": tp}
     if has_moe:
         stripes["ep_size"] = resolved_ep
@@ -1169,6 +1299,7 @@ def generate_manifest(
     model_config: Any = None,
     *,
     vllm_config: Any = None,
+    draft_model: torch.nn.Module | None = None,
     tp_size: int | None = None,
     dp_size: int | None = None,
     ep_size: int | None = None,
@@ -1181,6 +1312,7 @@ def generate_manifest(
             parallel_config=parallel_config,
             model_config=model_config,
             vllm_config=vllm_config,
+            draft_model=draft_model,
             tp_size=tp_size,
             dp_size=dp_size,
             ep_size=ep_size,
