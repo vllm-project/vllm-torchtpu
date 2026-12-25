@@ -945,6 +945,17 @@ class Eagle3Proposer:
             disable_ep_weight_filter_for_replicated_draft(self.draft_vllm_config)
         draft_model_config = copy.copy(self.speculative_config.draft_model_config)
         draft_model_config.runner_type = "draft"
+        frozen_mtp_load_config = self._frozen_mtp_draft_load_config()
+        if frozen_mtp_load_config is not None:
+            model_loader = get_model_loader(frozen_mtp_load_config)
+            self.draft_vllm_config.load_config = frozen_mtp_load_config
+            draft_model_config.model = envs.TPU_MTP_DRAFT_WEIGHTS_DIR
+            logger.info(
+                "Target load_format=dummy: loading the frozen MTP draft from %s "
+                "with %s; only mtp.* weights are loaded into the draft.",
+                envs.TPU_MTP_DRAFT_WEIGHTS_DIR,
+                type(model_loader).__name__,
+            )
         draft_compilation_config = copy.copy(self.vllm_config.compilation_config)
         draft_compilation_config.inductor_compile_config = copy.copy(
             self.vllm_config.compilation_config.inductor_compile_config
@@ -967,7 +978,10 @@ class Eagle3Proposer:
                 and self._draft_tp_matches_target
             ):
                 self.draft_model = self._load_mtp_draft_sharing_head(
-                    model_loader, draft_model_config, target_model
+                    model_loader,
+                    draft_model_config,
+                    target_model,
+                    mtp_weights_only=frozen_mtp_load_config is not None,
                 )
             else:
                 self.draft_model = model_loader.load_model(
@@ -975,11 +989,37 @@ class Eagle3Proposer:
                     model_config=draft_model_config,
                 )
 
+    def _frozen_mtp_draft_load_config(self) -> Any | None:
+        """The load config for a frozen MTP draft, or None for the normal path.
+
+        An RL rollout engine builds its target with load_format=dummy and gets
+        the real weights by weight sync, but the trainer has no MTP head, so
+        nothing would ever fill the draft. With TPU_MTP_DRAFT_WEIGHTS_DIR set,
+        the draft is read from that directory with the real safetensors loader
+        instead, while the target stays dummy.
+        """
+        weights_dir = envs.TPU_MTP_DRAFT_WEIGHTS_DIR
+        if not weights_dir or self.speculative_config.method != "mtp":
+            return None
+        load_format = getattr(self.vllm_config.load_config, "load_format", None)
+        load_format = str(getattr(load_format, "value", load_format)).lower()
+        if load_format != "dummy":
+            return None
+        load_config = copy.copy(self.vllm_config.load_config)
+        load_config.load_format = "safetensors"
+        load_config.model_loader_extra_config = {
+            "enable_multithread_load": True,
+            "num_threads": 8,
+        }
+        return load_config
+
     def _load_mtp_draft_sharing_head(
         self,
         model_loader,
         draft_model_config,
         target_model: torch.nn.Module,
+        *,
+        mtp_weights_only: bool = False,
     ) -> torch.nn.Module:
         """Loads an MTP draft that borrows the target's embed_tokens and lm_head.
 
@@ -988,6 +1028,10 @@ class Eagle3Proposer:
         its own full-vocabulary embedding and head (two vocab x hidden bf16
         tables) through the load and the FP8 requantization of its experts,
         and on a pipeline's last stage that HBM is not there.
+
+        ``mtp_weights_only`` feeds only ``mtp.*`` checkpoint names to the
+        draft, for a frozen draft read from a separate checkpoint directory
+        whose shards may also hold target tensors.
         """
         from vllm.model_executor.model_loader import base_loader
         from vllm.model_executor.model_loader.utils import initialize_model
@@ -1032,6 +1076,7 @@ class Eagle3Proposer:
                     (name, weight)
                     for name, weight in weights
                     if not any(key in name for key in shared_keys)
+                    and (not mtp_weights_only or name.startswith("mtp."))
                 )
 
             cast(Any, model).load_weights = load_weights
@@ -1047,6 +1092,12 @@ class Eagle3Proposer:
                 base_loader.finalize_layerwise_processing(model, draft_model_config)
             base_loader.process_weights_after_loading(
                 model, draft_model_config, target_device
+            )
+        if mtp_weights_only:
+            logger.info(
+                "Frozen MTP draft loaded: %d params, borrowed from target: %s",
+                sum(1 for _ in model.parameters()),
+                shared_keys,
             )
         return model.eval()
 

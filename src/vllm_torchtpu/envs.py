@@ -142,6 +142,8 @@ if TYPE_CHECKING:
     VLLM_TPU_RELOAD_COMPILED_EXECUTABLE: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
+    TPU_MTP_DRAFT_WEIGHTS_DIR: str = ""
+    TPU_RAIDEN_FROZEN_MTP_DRAFT: bool = False
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
     TPU_DCP_INDEXER_A2A_MIN_TOKENS: int = 64
     TPU_STREAMIDX_SMALL_BUCKET_BQ: int | None = None
@@ -1054,6 +1056,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # queries (runner/verify_prefill_stage.py); 0 keeps every verify window on
     # the mixed pass.
     "TPU_SPEC_STATIC_VERIFY": env_bool("TPU_SPEC_STATIC_VERIFY", default=True),
+    # Local directory holding an HF checkpoint for the MTP draft (mtp.*
+    # safetensors shards, their model.safetensors.index.json and config.json).
+    # Only read when the target is built with load_format=dummy (RL rollouts
+    # whose target weights arrive by weight sync): the draft is then loaded
+    # from here with the real safetensors loader, and only mtp.* names are fed
+    # to it, so the shared embed_tokens / lm_head stay borrowed from the
+    # target and follow its weight updates. Empty (default) keeps the normal
+    # draft load path.
+    "TPU_MTP_DRAFT_WEIGHTS_DIR": env_str("TPU_MTP_DRAFT_WEIGHTS_DIR", ""),
+    # Raiden weight sync: admit speculative_config.method == "mtp" with the
+    # draft held frozen. The manifest and the bind still cover the target
+    # model only, so no mtp.* tensors are synced; the draft keeps the weights
+    # it was loaded with (see TPU_MTP_DRAFT_WEIGHTS_DIR). Every other
+    # speculative method stays rejected.
+    "TPU_RAIDEN_FROZEN_MTP_DRAFT": env_bool("TPU_RAIDEN_FROZEN_MTP_DRAFT"),
     # Merge the DCP indexer candidates with an all-to-all over the token axis
     # instead of an all-gather over the candidate axis. Same result.
     "TPU_DCP_INDEXER_A2A_MERGE": env_bool("TPU_DCP_INDEXER_A2A_MERGE", default=False),

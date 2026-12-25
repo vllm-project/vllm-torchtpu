@@ -284,6 +284,20 @@ def _fused_col_rules(
 # ---------------------------------------------------------------------------
 
 
+def _is_frozen_mtp_draft(spec_cfg: Any) -> bool:
+    """True when an MTP draft is held frozen outside Raiden weight sync.
+
+    The manifest and the bind only ever see the target model, so a draft that
+    is not synced keeps the weights it was loaded with. That is only correct
+    when the operator says so explicitly, and only for MTP, whose shared
+    embed_tokens / lm_head are borrowed from the target and so still follow
+    the sync.
+    """
+    return (
+        getattr(spec_cfg, "method", None) == "mtp" and envs.TPU_RAIDEN_FROZEN_MTP_DRAFT
+    )
+
+
 def _check_supported(
     model: torch.nn.Module,
     parallel_config: Any,
@@ -324,8 +338,13 @@ def _check_supported(
             raise NotImplementedError(
                 "LoRA (vllm_config.lora_config) is not supported."
             )
-        if getattr(vllm_config, "speculative_config", None) is not None:
-            raise NotImplementedError("Speculative decoding is not supported.")
+        spec_cfg = getattr(vllm_config, "speculative_config", None)
+        if spec_cfg is not None and not _is_frozen_mtp_draft(spec_cfg):
+            raise NotImplementedError(
+                "Speculative decoding is not supported (a frozen MTP draft is "
+                "admitted with speculative_config.method='mtp' and "
+                "TPU_RAIDEN_FROZEN_MTP_DRAFT=1)."
+            )
     if getattr(model, "lora_config", None):
         raise NotImplementedError("LoRA (model.lora_config) is not supported.")
     model_qc = getattr(model, "quant_config", None)
