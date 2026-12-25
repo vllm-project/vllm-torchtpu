@@ -846,6 +846,10 @@ class TPURaidenConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
 
+    def may_load_async(self, request: "Request") -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.may_load_async(request)
+
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
@@ -1343,6 +1347,25 @@ class TPURaidenConnectorScheduler:
         )
         params[_KV_PARAMS_REJECTED] = reason
         params["_remote_kv_processed"] = True
+
+    def may_load_async(self, request: "Request") -> bool:
+        """Whether ``get_num_new_matched_tokens`` may return ``load_kv_async=True``.
+
+        Routes valid, unprocessed decode remote-KV requests into vLLM's
+        ``async_kv_waiting`` queue (used by ``--max-num-inflight-kv-loads`` and
+        upstream ``--max-async-kv-loads-per-step``).
+        """
+        if (
+            self.is_producer
+            or request.num_computed_tokens
+            or request.skip_reading_external_kv
+            or dist_utils.get_raiden_inline_load()
+        ):
+            return False
+        if not self._admit_kv_transfer_params(request):
+            return False
+        params = cast(dict[str, Any], request.kv_transfer_params)
+        return not params.get("_remote_kv_processed")
 
     def get_num_new_matched_tokens(
         self,

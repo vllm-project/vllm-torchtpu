@@ -34,7 +34,12 @@ from unittest.mock import ANY, MagicMock, patch
 import pytest
 import torch
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorBase_V1,
+    KVConnectorMetadata,
+    KVConnectorRole,
+    SupportsHMA,
+)
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -677,6 +682,10 @@ class TestTPUConnector:
         connector.on_new_request(req)
         sched.on_new_request.assert_called_once_with(req)
 
+        sched.may_load_async.return_value = True
+        assert connector.may_load_async(req) is True
+        sched.may_load_async.assert_called_once_with(req)
+
         connector.get_num_new_matched_tokens(req, 16)
         sched.get_num_new_matched_tokens.assert_called_once_with(req, 16)
 
@@ -962,6 +971,46 @@ class TestTPUConnector:
 # ---------------------------------------------------------------------------
 
 
+class _NoopOffloadChild(KVConnectorBase_V1, SupportsHMA):
+    """Minimal HMA child connector for exercising TPUMultiConnector in Scheduler."""
+
+    def get_num_new_matched_tokens(
+        self, request: Any, num_computed_tokens: int
+    ) -> tuple[int, bool]:
+        return 0, False
+
+    def update_state_after_alloc(
+        self, request: Any, blocks: Any, num_external_tokens: int
+    ) -> None:
+        return None
+
+    def build_connector_meta(self, scheduler_output: Any) -> KVConnectorMetadata:
+        return KVConnectorMetadata()
+
+    def start_load_kv(self, forward_context: Any, **kwargs: Any) -> None:
+        return None
+
+    def wait_for_layer_load(self, layer_name: str) -> None:
+        return None
+
+    def save_kv_layer(
+        self,
+        layer_name: str,
+        kv_layer: torch.Tensor,
+        attn_metadata: Any,
+        **kwargs: Any,
+    ) -> None:
+        return None
+
+    def wait_for_save(self) -> None:
+        return None
+
+    def request_finished_all_groups(
+        self, request: Any, block_ids: tuple[list[int], ...]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        return False, None
+
+
 class TestTPURaidenConnectorScheduler:
     def setup_method(self):
         self.consumer = _make_raiden_scheduler(is_producer=False)
@@ -1055,6 +1104,220 @@ class TestTPURaidenConnectorScheduler:
             assert req.kv_transfer_params["other_connector_data"] == {
                 "key": "preserved"
             }
+
+    def test_may_load_async(self):
+        def _make_req(req_id: str, params: dict[str, Any] | None = None):
+            req = MagicMock()
+            req.request_id = req_id
+            req.num_prompt_tokens = 32
+            req.num_computed_tokens = 0
+            req.skip_reading_external_kv = False
+            req.kv_transfer_params = params
+            return req
+
+        valid_params = {
+            "req_id": "prefill-may-load",
+            "uuid": 4242,
+            "num_tokens": 32,
+            "src_controller_address": "10.0.0.1:50055",
+            "src_job_name": "prefill",
+            "src_engine_id": "0",
+            "src_data_replica_idx": 0,
+            "src_parallelism": 1,
+            "dst_tp_size": 1,
+            "dst_dcp_size": 1,
+        }
+
+        consumer = self.consumer
+        req = _make_req("decode-async", dict(valid_params))
+        consumer.on_new_request(req)
+
+        # Valid unprocessed consumer request routes to async_kv_waiting.
+        with patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False):
+            assert consumer.may_load_async(req) is True
+        # Inline load is synchronous, not async.
+        with patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=True):
+            assert consumer.may_load_async(req) is False
+
+        with patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False):
+            # Requests with computed tokens or skip_reading_external_kv are not async.
+            req.num_computed_tokens = 16
+            assert consumer.may_load_async(req) is False
+            req.num_computed_tokens = 0
+
+            req.skip_reading_external_kv = True
+            assert consumer.may_load_async(req) is False
+            req.skip_reading_external_kv = False
+
+            # Processed (e.g. preempted) requests must not re-enter async_kv_waiting.
+            req.kv_transfer_params["_remote_kv_processed"] = True
+            assert consumer.may_load_async(req) is False
+
+            # Local request (no params) and invalid params return False.
+            local_req = _make_req("decode-local", None)
+            consumer.on_new_request(local_req)
+            assert consumer.may_load_async(local_req) is False
+
+            invalid_req = _make_req("decode-invalid", {"req_id": "bad"})
+            consumer.on_new_request(invalid_req)
+            assert consumer.may_load_async(invalid_req) is False
+
+            # Producer never loads async.
+            producer = _make_raiden_scheduler(is_producer=True)
+            prod_req = _make_req("prefill-req", dict(valid_params))
+            producer.on_new_request(prod_req)
+            assert producer.may_load_async(prod_req) is False
+
+    @pytest.mark.parametrize("use_multi", [False, True])
+    def test_scheduler_routes_async_kv_waiting_via_may_load_async(
+        self, use_multi, raiden_pd_env, tmp_path
+    ):
+        import json
+
+        from vllm.config import (
+            CacheConfig,
+            DeviceConfig,
+            KVTransferConfig,
+            ModelConfig,
+            ParallelConfig,
+            SchedulerConfig,
+            VllmConfig,
+        )
+        from vllm.sampling_params import SamplingParams
+        from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+        from vllm.v1.request import Request
+        from vllm.v1.structured_output import StructuredOutputManager
+
+        model_dir = tmp_path / "opt_may_load_async"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "architectures": ["OPTForCausalLM"],
+                    "model_type": "opt",
+                    "hidden_size": 64,
+                    "num_attention_heads": 2,
+                    "num_hidden_layers": 2,
+                    "ffn_dim": 128,
+                    "max_position_embeddings": 2048,
+                    "vocab_size": 1000,
+                }
+            )
+        )
+        model_config = ModelConfig(
+            model=str(model_dir),
+            tokenizer=str(model_dir),
+            skip_tokenizer_init=True,
+            dtype="float16",
+            seed=42,
+            max_model_len=2048,
+        )
+        raiden_cfg = {
+            "kv_connector": "TPURaidenConnector",
+            "kv_connector_module_path": (
+                "vllm_torchtpu.distributed.kv_transfer.tpu_connector"
+            ),
+            "kv_role": "kv_consumer",
+        }
+        if use_multi:
+            kv_transfer_config = KVTransferConfig(
+                kv_connector="TPUMultiConnector",
+                kv_connector_module_path=(
+                    "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector"
+                ),
+                kv_role="kv_consumer",
+                kv_connector_extra_config={
+                    "connectors": [
+                        raiden_cfg,
+                        {
+                            "kv_connector": "_NoopOffloadChild",
+                            "kv_connector_module_path": __name__,
+                            "kv_role": "kv_both",
+                        },
+                    ]
+                },
+            )
+        else:
+            kv_transfer_config = KVTransferConfig(**raiden_cfg)
+
+        vllm_config = VllmConfig(
+            scheduler_config=SchedulerConfig(
+                max_num_seqs=8,
+                max_num_batched_tokens=256,
+                max_model_len=2048,
+                enable_chunked_prefill=True,
+                is_encoder_decoder=False,
+                watermark=0.0,
+                max_num_inflight_kv_loads=2,
+            ),
+            model_config=model_config,
+            cache_config=CacheConfig(
+                block_size=16,
+                gpu_memory_utilization=0.9,
+                cache_dtype="auto",
+                enable_prefix_caching=False,
+            ),
+            parallel_config=ParallelConfig(),
+            kv_transfer_config=kv_transfer_config,
+            device_config=DeviceConfig(device="cpu"),
+        )
+        kv_cache_config = KVCacheConfig(
+            num_blocks=8,
+            kv_cache_tensors=[],
+            kv_cache_groups=_make_test_kv_cache_config().kv_cache_groups,
+        )
+        vllm_config.cache_config.num_gpu_blocks = 8
+        register_all_kvcache_specs(vllm_config)
+
+        monkey_init = getattr(Scheduler.__init__, "__wrapped__", Scheduler.__init__)
+        with patch.object(Scheduler, "__init__", monkey_init):
+            scheduler = Scheduler(
+                vllm_config=vllm_config,
+                kv_cache_config=kv_cache_config,
+                structured_output_manager=StructuredOutputManager(vllm_config),
+                block_size=16,
+            )
+
+        valid_params = {
+            "req_id": "prefill-real",
+            "uuid": 4242,
+            "num_tokens": 32,
+            "src_controller_address": "10.0.0.1:50055",
+            "src_job_name": "prefill",
+            "src_engine_id": "0",
+            "src_data_replica_idx": 0,
+            "src_parallelism": 1,
+            "dst_tp_size": 1,
+            "dst_dcp_size": 1,
+        }
+
+        def _make_real_req(req_id: str, params: dict[str, Any] | None) -> Request:
+            req = Request(
+                req_id,
+                list(range(1, 33)),
+                SamplingParams(max_tokens=4, detokenize=False),
+                None,
+            )
+            req.kv_transfer_params = params
+            return req
+
+        async_req = _make_real_req("decode-async", dict(valid_params))
+        local_req = _make_real_req("decode-local", None)
+        invalid_req = _make_real_req("decode-invalid", {"req_id": "bad"})
+        processed_req = _make_real_req(
+            "decode-processed",
+            {**valid_params, "req_id": "prefill-done", "_remote_kv_processed": True},
+        )
+        with patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False):
+            for req in (async_req, local_req, invalid_req, processed_req):
+                scheduler.add_request(req)
+
+        assert [r.request_id for r in scheduler.async_kv_waiting] == ["decode-async"]
+        assert [r.request_id for r in scheduler.waiting] == [
+            "decode-local",
+            "decode-invalid",
+            "decode-processed",
+        ]
 
     def test_stage3_mamba_truncation_happens_at_admission(self):
         producer = _make_raiden_scheduler(is_producer=True)
