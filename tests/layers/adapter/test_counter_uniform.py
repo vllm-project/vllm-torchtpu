@@ -32,6 +32,10 @@ def _counter_uniform(shape: tuple[int, ...], counter: torch.Tensor) -> torch.Ten
 
 
 class TestCounterUniform:
+    def test_fmix32_rejects_non_int32(self):
+        with pytest.raises(ValueError, match="int32"):
+            counter_uniform.fmix32(torch.tensor([0, 1, 42], dtype=torch.int64))
+
     def test_counter_uniform_range_and_determinism(self):
         c0 = torch.tensor(counter_uniform.initial_counter(42), dtype=torch.int32)
         c1 = torch.tensor(counter_uniform.initial_counter(43), dtype=torch.int32)
@@ -106,14 +110,14 @@ class TestCounterUniform:
         assert torch.all((buckets - expected_per_bucket).abs() < 400)
 
     def test_counter_uniform_at_bitwise_matches_counter_uniform(self):
-        ctr = torch.tensor(counter_uniform.vps_initial_counter(7), dtype=torch.int32)
+        ctr = torch.tensor(counter_uniform.initial_counter(7), dtype=torch.int32)
         full = _counter_uniform((256,), ctr)
         idx = torch.tensor([[0, 5, 17, 255], [128, 64, 3, 199]], dtype=torch.int32)
         got = counter_uniform.counter_uniform_at(ctr, idx)
         assert torch.equal(got, full[idx.long()])
 
     def test_counter_uniform_at_torch_compile_fullgraph(self):
-        ctr = torch.tensor(counter_uniform.vps_initial_counter(19), dtype=torch.int32)
+        ctr = torch.tensor(counter_uniform.initial_counter(19), dtype=torch.int32)
         full = _counter_uniform((256,), ctr)
         idx = torch.tensor([[0, 11, 42, 255], [127, 63, 1, 200]], dtype=torch.int32)
         compiled_at = torch.compile(
@@ -122,22 +126,18 @@ class TestCounterUniform:
         got = compiled_at(ctr, idx)
         assert torch.equal(got, full[idx.long()])
 
-    def test_initial_counter_and_vps_initial_counter_values(self):
+    def test_initial_counter_values(self):
         def ref_initial(seed: int) -> int:
             x = (seed * 0x9E3779B9 + 0x7F4A7C15) & 0xFFFFFFFF
             return x - (1 << 32) if x >= (1 << 31) else x
 
         for seed in (0, 42, -123456, 1 << 31, (1 << 31) + 7, 0xFFFFFFFF):
             c = counter_uniform.initial_counter(seed)
-            vc = counter_uniform.vps_initial_counter(seed)
             assert -(1 << 31) <= c < (1 << 31)
-            assert -(1 << 31) <= vc < (1 << 31)
             assert c == ref_initial(seed)
-            assert vc == ref_initial((seed ^ 0x56505352) & 0xFFFFFFFF)
-            assert vc != c
 
     def test_vps_rng_layout_disjoint_ranges(self):
-        ctr = torch.tensor(counter_uniform.vps_initial_counter(123), dtype=torch.int32)
+        ctr = torch.tensor(counter_uniform.initial_counter(123), dtype=torch.int32)
         a0, r0, total = counter_uniform.vps_rng_layout(2, 6, 6, 32)
         assert (a0, r0, total) == (64, 70, 262)
         flat = _counter_uniform((total,), ctr)
@@ -165,7 +165,7 @@ class TestCounterUniform:
         from vllm_torchtpu.utils import synchronize_tensors
 
         tpu = torch.device("tpu")
-        ctr = torch.tensor(counter_uniform.vps_initial_counter(77), dtype=torch.int32)
+        ctr = torch.tensor(counter_uniform.initial_counter(77), dtype=torch.int32)
         idx = torch.tensor(
             [[0, 1, 7, 1023], [65537, 131071, 262143, 1048575]], dtype=torch.int32
         )
