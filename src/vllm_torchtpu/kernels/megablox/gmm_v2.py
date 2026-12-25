@@ -1373,6 +1373,24 @@ def calculate_tiling(
             break
         tile_m = new_tile_m
 
+    num_buckets = tile_m // bucket_base
+    finer_base = tile_m // (num_buckets + 1)
+    if (
+        lhs_cfgs.should_quantize
+        and 1 < num_buckets < max_num_buckets
+        and tile_m % (num_buckets + 1) == 0
+        and finer_base
+        % math.lcm(
+            dims.size_lhs_sublane,
+            pltpu.get_tpu_info().get_sublane_tiling(lhs_cfgs.quant_dtype),
+        )
+        == 0
+    ):
+        # VMEM or size_m stopped tile_m short of the bucket limit: cover the
+        # same tile_m with one bucket more, so a group's last tile computes fewer
+        # rows past its end, for at most the code the limit allows.
+        bucket_base = finer_base
+
     return TileSizes(
         tile_m=tile_m, tile_k=tile_k, tile_n=tile_n, bucket_base=bucket_base
     )

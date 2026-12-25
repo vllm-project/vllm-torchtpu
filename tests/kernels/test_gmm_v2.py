@@ -993,6 +993,32 @@ def test_calculate_tiling_splits_k_evenly_for_a_packed_lhs(monkeypatch, vmem_mib
     assert tiles.bucket_base == (64 if tiles.tile_k == 7168 else 128), tiles
 
 
+def test_calculate_tiling_adds_a_bucket_when_vmem_stops_tile_m(monkeypatch):
+    """fp8 weights with a bf16 lhs quantized in the kernel, at the MoE down
+    projection's shape: VMEM stops tile_m at 384, which four 96-row buckets
+    cover."""
+    _validation_tpu_info(monkeypatch)
+    dims = Dimensions(
+        size_m=131072,
+        size_k=2048,
+        size_n=6144,
+        size_group=16,
+        size_lhs_group=16,
+        size_lhs_sublane=16,
+    )
+    rhs_cfgs = InputConfigs(
+        quant_dtype=jnp.float8_e4m3fn,
+        quant_block_size=2048,
+        dtype=jnp.float8_e4m3fn,
+        has_scale=True,
+    )
+    lhs_cfgs = InputConfigs(
+        quant_dtype=jnp.float8_e4m3fn, quant_block_size=512, dtype=jnp.bfloat16
+    )
+    tiles = calculate_tiling(dims, lhs_cfgs, rhs_cfgs, int(0.9 * 64 * 1024 * 1024))
+    assert tiles == TileSizes(tile_m=384, tile_k=2048, tile_n=6144, bucket_base=96)
+
+
 def test_calculate_tiling_runs_half_size_buckets_for_a_prequantized_lhs(monkeypatch):
     tiles = _prequantized_tiling(monkeypatch, 6144, 57.6)
     assert tiles == TileSizes(tile_m=384, tile_k=6144, tile_n=1024, bucket_base=64)
