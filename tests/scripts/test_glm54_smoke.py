@@ -248,6 +248,8 @@ def test_long_context_trials(
         "--long-context prefill --output-len 0",
         "--long-context decode --trials 0",
         "--long-context prefill --timeout -1",
+        "--wait-ready 0",
+        "--long-context decode --wait-ready -5",
         "--pipeline --output-len 16",
         "--pipeline --trials 3",
     ],
@@ -328,3 +330,47 @@ def test_long_context_prefill_output_len_and_c8_override(tmp_path, monkeypatch):
     data = json.loads(path.read_text())
     assert (data["concurrency"], data["output_tokens"]) == (8, 16)
     assert hot_counts == [16] * 8
+
+
+def test_wait_ready_polls_until_healthy_and_records_elapsed(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    attempts = iter([OSError("booting"), 503, 200])
+    sleeps = []
+    ticks = iter([10.0, 12.0, 14.0, 17.5])
+
+    def make_conn(host, port, timeout):
+        assert (host, port, timeout) == ("127.0.0.1", 8000, 10)
+        conn = Mock()
+        outcome = next(attempts)
+        if isinstance(outcome, Exception):
+            conn.request.side_effect = outcome
+        else:
+            conn.getresponse.return_value.status = outcome
+            conn.getresponse.return_value.read.return_value = b""
+        return conn
+
+    monkeypatch.setattr(smoke, "HTTPConnection", make_conn)
+    monkeypatch.setattr(smoke.time, "perf_counter", lambda: next(ticks))
+    monkeypatch.setattr(smoke.time, "sleep", sleeps.append)
+    monkeypatch.setattr(smoke, "probe", lambda port, rank, seed: {"ok": True})
+    out = tmp_path / "ready.json"
+    monkeypatch.setattr(sys, "argv", ["smoke.py", "--wait-ready", "--output", str(out)])
+    smoke.main()
+    payload = json.loads(out.read_text())
+    assert payload["ready_wait_s"] == 7.5
+    assert payload["probe"] == {"ok": True}
+    assert sleeps == [2.0, 2.0]
+
+
+def test_wait_ready_times_out_when_server_stays_unhealthy(monkeypatch):
+    from unittest.mock import Mock
+
+    conn = Mock()
+    conn.request.side_effect = OSError("refused")
+    ticks = iter([100.0, 115.0])
+    monkeypatch.setattr(smoke, "HTTPConnection", lambda *a, **k: conn)
+    monkeypatch.setattr(smoke.time, "perf_counter", lambda: next(ticks))
+    monkeypatch.setattr(smoke.time, "sleep", lambda _: None)
+    with pytest.raises(TimeoutError, match="within 12s"):
+        smoke.wait_ready(8000, 12)
