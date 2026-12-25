@@ -24,6 +24,7 @@ import threading
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm_torchtpu import additional_config_flags
+from vllm_torchtpu.core import spin_wait
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -67,6 +68,10 @@ def _wrap_method(cls: type, attr: str, wrapper_fn) -> bool:
     return True
 
 
+def _on_spin_wait(_cond: Any) -> None:
+    collect_due()
+
+
 def patch_gc_at_waits(vllm_config: "VllmConfig | None" = None) -> None:
     """Installs wait-boundary young-GC hooks when ``tpu_gc_at_waits`` is enabled."""
     global ENABLED
@@ -75,15 +80,7 @@ def patch_gc_at_waits(vllm_config: "VllmConfig | None" = None) -> None:
     if not ENABLED:
         return
 
-    from vllm.distributed.device_communicators.shm_broadcast import SpinCondition
     from vllm.v1.executor.multiproc_executor import FutureWrapper
-
-    def _make_spin_wait(orig_wait):
-        def wait(self, timeout_ms=None):
-            collect_due()
-            return orig_wait(self, timeout_ms)
-
-        return wait
 
     def _make_wait_briefly(orig_wait_briefly):
         def wait_briefly(self, pending, deadline):
@@ -92,9 +89,11 @@ def patch_gc_at_waits(vllm_config: "VllmConfig | None" = None) -> None:
 
         return wait_briefly
 
-    patched_spin = _wrap_method(SpinCondition, "wait", _make_spin_wait)
+    was_registered = _on_spin_wait in spin_wait._WAIT_HOOKS
+    spin_wait.register_wait_hooks(on_wait=_on_spin_wait)
+    spin_installed = spin_wait.ensure_spin_condition_installed()
     patched_future = _wrap_method(FutureWrapper, "wait_briefly", _make_wait_briefly)
-    if patched_spin or patched_future:
+    if (not was_registered and spin_installed) or patched_future:
         logger.info(
             "tpu_gc_at_waits=True: due young-generation collections run at "
             "wait boundaries"
