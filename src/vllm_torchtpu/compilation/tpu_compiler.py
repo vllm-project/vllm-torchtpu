@@ -267,6 +267,11 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_DEBUG_PCP_LAYOUT",
     "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
     "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",
+    # Leaves the host's eager mode and bootstrap env as they are. torch_tpu's
+    # backend compiles every graph under its own internal eager mode
+    # (_INTERNAL_COMPILE_FX_GRAPH), so the host's mode reaches only the eager
+    # ops between compiled graphs, which vLLM's compile cache does not hold.
+    "TPU_VLLM_EMBEDDED_ENGINE",
     # Affects only scheduler prefix-cache hit length and runtime GDN checkpoint
     # offsets.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP",
