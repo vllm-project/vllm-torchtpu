@@ -91,8 +91,6 @@ def unsupported_reason(layer) -> str | None:
         return "the experts are not expert-parallel"
     if layer.moe_config.pcp_size > 1:
         return "prefill context parallelism isn't wired up here"
-    if layer.moe_config.skip_final_all_reduce:
-        return "the model reduces the MoE output itself"
     return None
 
 
@@ -109,7 +107,12 @@ def _relabel_table(order: tuple[int, ...], local_experts: int) -> list[int]:
     ]
 
 
-def _moe_spec(mesh, activation: str, use_sp: bool):
+def _moe_spec(
+    mesh,
+    activation: str,
+    use_sp: bool,
+    reduce_output: bool = True,
+):
     """tokamax's layer spec, which fixes the operands' partition specs."""
 
     # Workaround until routing moe is exposed as torch-tpu op in tokamax.
@@ -141,7 +144,7 @@ def _moe_spec(mesh, activation: str, use_sp: bool):
         ep_axis=EP_AXIS_NAME,
         tp_axis=None,
         use_sp=use_sp,
-        reduce_output=True,
+        reduce_output=reduce_output,
     )
 
 
@@ -211,14 +214,16 @@ def _build_op(
     remote_scatter: bool,
     use_sp: bool,
     vmem_fraction: float | None,
+    reduce_output: bool = True,
 ):
     moe_plan = _moe_plan(remote_scatter, vmem_fraction)
-    spec = _moe_spec(mesh, activation, use_sp)
+    spec = _moe_spec(mesh, activation, use_sp, reduce_output=reduce_output)
     # A distinct name per configuration (the mesh and the expert order are the
     # process's EP group's): ops registered under one name share a dispatch
     # entry.
     scatter = "remote" if remote_scatter else "local"
     tokens = "sp" if use_sp else "replicated"
+    reduce_tag = "" if reduce_output else "_noreduce"
     # An op name can't hold "." or "-": 0.8 reads "_vmem0p8".
     vmem = (
         ""
@@ -226,7 +231,7 @@ def _build_op(
         else "_vmem" + repr(vmem_fraction).replace(".", "p").replace("-", "m")
     )
     op = pallas.jax_op(
-        f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{vmem}",
+        f"{ROUTING_MOE_OP_NAME}_{activation}_{scatter}_{tokens}{reduce_tag}{vmem}",
         _moe_fn(mesh, spec, moe_plan, mesh_expert_order),
         mesh=mesh,
         input_partition_specs=(
@@ -288,6 +293,7 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
     # rank's copy is computed.
     moe_config = layer.moe_config
     use_sp = moe_config.dp_size > 1 or moe_config.is_sequence_parallel
+    reduce_output = not moe_config.skip_final_all_reduce
     vllm_config = get_current_vllm_config_or_none()
     remote_scatter = additional_config_bool(vllm_config, MOE_REMOTE_SCATTER_KEY)
     vmem_fraction = routing_moe_gmm_vmem_fraction(vllm_config)
@@ -295,6 +301,10 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         raise _refusal(
             f"additional_config[{MOE_REMOTE_SCATTER_KEY!r}] needs each device to "
             "hold its own tokens (TPU_MOE_SEQUENCE_PARALLEL or DP > 1)"
+        )
+    if not reduce_output and (use_sp or remote_scatter):
+        raise _refusal(
+            "skip_final_all_reduce requires replicated tokens without SP/DP/remote_scatter"
         )
 
     layer.register_buffer(
@@ -307,11 +317,12 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
     order = tuple(order)
     logger.info_once(
         "[MoE]: routing_moe over %d devices, %d experts each, %s tokens; %s "
-        "scatter; routing_gmm VMEM fraction %s.",
+        "scatter; reduce_output=%s; routing_gmm VMEM fraction %s.",
         ep,
         local_experts,
         "per-device" if use_sp else "replicated",
         "remote" if remote_scatter else "default",
+        reduce_output,
         "default" if vmem_fraction is None else vmem_fraction,
     )
     return _build_op(
@@ -321,6 +332,7 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         remote_scatter,
         use_sp,
         vmem_fraction,
+        reduce_output=reduce_output,
     )
 
 

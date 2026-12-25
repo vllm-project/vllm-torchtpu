@@ -22,6 +22,10 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     TPU_ATTN_MOE_OVERLAP: bool = False
     TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER: bool = False
+    TPU_ATTN_MOE_OVERLAP_MIN_TOKENS: int = 0
+    TPU_QUANTIZED_ALL_GATHER_PACKED: bool = False
+    TPU_MOE_PIPELINE_CHUNKS: int = 1
+    TPU_MOE_PIPELINE_MIN_TOKENS: int = 1024
     TPU_K3_SP_PREFILL: bool = False
     TPU_DCP_MLA_TOPK_CAP: int = 0
     TPU_DCP_MLA_TOPK_CAP_CHUNK: int = 256
@@ -470,6 +474,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER": env_bool(
         "TPU_ATTN_MOE_OVERLAP_FP8_ALL_GATHER", default=False
     ),
+    # Optional token threshold override for TPU_ATTN_MOE_OVERLAP (0 = use the
+    # default 8 MiB per-chip activation floor).
+    "TPU_ATTN_MOE_OVERLAP_MIN_TOKENS": env_int("TPU_ATTN_MOE_OVERLAP_MIN_TOKENS", 0),
+    # Pack FP8 rows and float32 per-row scales into a single 128-byte-aligned
+    # int8 all-gather inside quantized_all_gather, eliminating the second
+    # collective launch for scales.
+    "TPU_QUANTIZED_ALL_GATHER_PACKED": env_bool(
+        "TPU_QUANTIZED_ALL_GATHER_PACKED", default=False
+    ),
+    # Number of token-pipelined chunks for overlapping MoE compute with async
+    # reduce-scatter / all-reduce in Qwen3.5 overlap forward (1 = off).
+    "TPU_MOE_PIPELINE_CHUNKS": env_int("TPU_MOE_PIPELINE_CHUNKS", 1),
+    # Minimum token count to activate token-pipelined MoE + collective overlap
+    # so decode buckets do not pay extra weight HBM reads.
+    "TPU_MOE_PIPELINE_MIN_TOKENS": env_int("TPU_MOE_PIPELINE_MIN_TOKENS", 1024),
     # Opt in to K3 TP32/EP32 sequence-parallel prefill.
     "TPU_K3_SP_PREFILL": env_bool("TPU_K3_SP_PREFILL", default=False),
     # DCP sparse MLA (SparseCore cache layout): gather and attend this many
