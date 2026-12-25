@@ -27,7 +27,11 @@ from vllm_torchtpu.kernels.experimental.small_collectives import (
     all_to_all as small_all_to_all,
 )
 from vllm_torchtpu.kernels.mla import kv_cache_utils
-from vllm_torchtpu.kernels.mla.sparse import dsa_gather, native_sc_gather
+from vllm_torchtpu.kernels.mla.sparse import (
+    dsa_gather,
+    native_sc_dedup,
+    native_sc_gather,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -4473,6 +4477,7 @@ def prepare_outputs(
         "sparsecore_gather_skip_dead",
         "dcp_gather_skip_dead",
         "dcp_kv_rungs",
+        "dcp_gather_dedup",
         "small_chunk_tokens",
         "small_chunk_batch_size",
         "small_chunk_live_gather",
@@ -4539,6 +4544,7 @@ def sparse_ragged_paged_attention(
     sparsecore_gather_skip_dead: bool = False,
     dcp_gather_skip_dead: int = 0,
     dcp_kv_rungs: tuple[int, ...] = (),
+    dcp_gather_dedup: bool = False,
     small_chunk_tokens: int = 16,
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
@@ -4652,6 +4658,11 @@ def sparse_ragged_paged_attention(
         topk / 8 * {1, 2, 4, 8}. A grid step fetches and attends the smallest
         rung covering its tokens' longest kv_len; rows past kv_len are masked
         either way, so outputs are unchanged. Empty = the default ladder.
+      dcp_gather_dedup: With `dcp_gather_skip_dead` on packed-rope chunks:
+        each 16-query group's live rows are read from HBM once, into
+        SparseCore memory, and copied out per query from there
+        (`native_sc_dedup`); one plan per call serves every chunk. The
+        gathered rows are the skip-dead gather's, so outputs are unchanged.
       small_chunk_tokens: Chunks of at most this many tokens (the decode
         bucket) take the small-chunk path below; 0 disables it. Full
         `gather_and_attention_chunk_size` prefill chunks are unaffected.
@@ -5076,6 +5087,7 @@ def sparse_ragged_paged_attention(
         )
         decode_body_levers = tuple(v for v in decode_body_levers if v != "q128")
     num_chunks = cdiv(q.shape[0], gather_and_attention_chunk_size)
+    dedup_plan = None
     # With the cap, translate the top-k once per call straight into the capped
     # window-major layout, live windows only (`prepare_capped_window_indices`),
     # whenever every chunk has one static size; otherwise the full-width
@@ -5304,6 +5316,24 @@ def sparse_ragged_paged_attention(
             num_valid_tokens=cu_q_lens[distribution[2]],
             linear_chunk_tokens=(gather_and_attention_chunk_size if linear_rows else 0),
         )
+        if dcp_gather_dedup:
+            dedup_plan = prepare_dedup_gather(
+                physical_indices,
+                kv_lens,
+                chunk_tokens=uniform_chunk,
+                small_chunk_tokens=small_chunk_tokens,
+                dcp_gather_skip_dead=dcp_gather_skip_dead,
+                sparsecore_atoms_per_batch=sparsecore_atoms_per_batch,
+                num_rows=cache_kv_nope.shape[0] * cache_kv_nope.shape[1],
+                usable=(
+                    is_dcp_mode
+                    and topk_cap is None
+                    and sparsecore_layout
+                    and not linear_rows
+                    and packed_rope
+                    and packed_gather
+                ),
+            )
 
     # Rows the grid never reaches (padding past `batch_end`) keep this
     # sentinel, so a downstream merge weights them at exp(min - max) == 0
@@ -5423,6 +5453,7 @@ def sparse_ragged_paged_attention(
             sparsecore_gather_skip_dead=skip_dead,
             dcp_gather_skip_dead=dcp_gather_skip_dead,
             dcp_kv_rungs=dcp_kv_rungs,
+            dedup_plan=dedup_plan,
             is_dcp_mode=is_dcp_mode,
             small_chunk_tokens=small_chunk_tokens,
             small_chunk_batch_size=small_chunk_batch_size,
@@ -5589,6 +5620,56 @@ def sparse_ragged_paged_attention(
     return (out, *caches) if caches else out
 
 
+def prepare_dedup_gather(
+    physical_indices: jax.Array,
+    kv_lens: jax.Array,
+    *,
+    chunk_tokens: int,
+    small_chunk_tokens: int,
+    dcp_gather_skip_dead: int,
+    sparsecore_atoms_per_batch: int,
+    num_rows: int,
+    usable: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None:
+    """`dcp_gather_dedup`'s stream-marked rows and their plan for a call's
+    uncapped skip-dead chunks (`native_sc_dedup.dsa_gather_dedup_sc`'s
+    operands after the caches).
+
+    None when the call's chunks do not take the skip-dead gather or the
+    de-dup gather does not serve their geometry.
+    """
+    num_tokens, topk = physical_indices.shape
+    if not (
+        usable
+        and dcp_gather_skip_dead
+        and chunk_tokens > small_chunk_tokens
+        and topk % native_sc_gather.OCCURRENCES_PER_ATOM == 0
+        and native_sc_gather.live_vec_geometry(
+            chunk_tokens * topk, sparsecore_atoms_per_batch
+        )[2]
+        % dcp_gather_skip_dead
+        == 0
+        and native_sc_dedup.dedup_supported(
+            num_tokens, topk, chunk_tokens, native_sc_dedup.DEDUP_CAP, num_rows
+        )
+    ):
+        return None
+    lanes = native_sc_gather.NUM_LANES
+    stream_start = jnp.arange(topk, dtype=jnp.int32) // lanes * lanes
+    marked = jnp.where(
+        stream_start[None, :] >= kv_lens[:, None],
+        native_sc_gather.DEAD_STREAM,
+        physical_indices,
+    )
+    marked = marked.reshape(-1)
+    return (
+        marked,
+        *native_sc_dedup.prepare_dedup_plan(
+            marked, kv_lens, topk=topk, num_rows=num_rows
+        ),
+    )
+
+
 def prepare_gather_indices(
     topk_indices: jax.Array,  # i32[max_num_tokens, csa_topk]
     page_indices: jax.Array | None,  # i32[max_num_seqs * pages_per_seq]
@@ -5701,6 +5782,7 @@ def sparse_attention_chunk(
     sparsecore_gather_skip_dead: bool = False,
     dcp_gather_skip_dead: int = 0,
     dcp_kv_rungs: tuple[int, ...] = (),
+    dedup_plan: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None,
     small_chunk_tokens: int = 0,
     small_chunk_batch_size: int | None = None,
     small_chunk_live_gather: bool = False,
@@ -6718,6 +6800,10 @@ def sparse_attention_chunk(
                     num_live_indices=num_valid_indices,
                     live_multiple=kernel_batch_size * topk,
                 )
+            if dedup_plan is not None and not stream_skip:
+                raise ValueError(
+                    "dedup_plan given for a chunk the skip-dead gather does not serve"
+                )
             if stream_skip:
                 live_kwargs.update(
                     linear_indices=True,
@@ -6740,7 +6826,16 @@ def sparse_attention_chunk(
             ):
                 live_kwargs["ring_buffers"] = sparsecore_gather_ring_buffers
             gathered_nope_buffer, gathered_rope_buffer = (
-                native_sc_gather.dsa_gather_native_sc(
+                native_sc_dedup.dsa_gather_dedup_sc(
+                    cache_kv_nope,
+                    cache_kv_rope,
+                    *dedup_plan,
+                    chunk=start_pos // chunk_size,
+                    chunk_tokens=chunk_size,
+                    topk=topk,
+                )
+                if dedup_plan is not None
+                else native_sc_gather.dsa_gather_native_sc(
                     cache_kv_nope,
                     cache_kv_rope,
                     indices,

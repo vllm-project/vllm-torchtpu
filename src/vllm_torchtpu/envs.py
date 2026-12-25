@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_MIXED_LIVE: bool = False
     TPU_DCP_MLA_GATHER_SKIP_DEAD: int = 4
     TPU_DCP_MLA_KV_RUNGS: str = "auto"
+    TPU_DCP_MLA_GATHER_DEDUP: bool = True
     TPU_DCP_MLA_MIXED_LIVE_WIDTHS: str = ""
     TPU_MLA_DECODE_ROW_WIDTHS: str = ""
     TPU_DCP_MLA_MIXED_BODY: str = ""
@@ -752,6 +753,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # topk / 8 * {1, 2, 4, 8}; else a comma list of ascending multiples of 128.
     # Same outputs bit for bit.
     "TPU_DCP_MLA_KV_RUNGS": lambda: os.getenv("TPU_DCP_MLA_KV_RUNGS", "auto"),
+    # Uncapped DCP sparse MLA, with TPU_DCP_MLA_GATHER_SKIP_DEAD: each 16-query
+    # group's live KV rows are read from HBM once into SparseCore memory and
+    # copied out per query from there (`native_sc_dedup`). Same outputs bit
+    # for bit. On by default.
+    "TPU_DCP_MLA_GATHER_DEDUP": env_bool("TPU_DCP_MLA_GATHER_DEDUP", default=True),
     # Capped path: the native gather skips each window row's atoms past its live
     # top-k count (outputs unchanged). On by default.
     "TPU_SPARSE_MLA_LIVE_GATHER": env_bool("TPU_SPARSE_MLA_LIVE_GATHER", default=True),
