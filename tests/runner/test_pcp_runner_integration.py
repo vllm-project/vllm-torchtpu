@@ -77,6 +77,64 @@ def test_execute_model_pcp_mtp_prefill_only_boundary(
             TPUModelRunner.execute_model(runner, _scheduler_output(scheduled_tokens))
 
 
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_execute_model_pcp_mtp_prefill_only_strips_placeholder_padding(
+    async_scheduling,
+):
+    """`execute_model` strips all-`-1` placeholder rows crossing a prompt
+    boundary before the prefill-only MTP check runs, so the step reaches
+    forward instead of raising RuntimeError."""
+    scheduled_tokens = [4, 2]
+    runner = _make_runner(
+        num_computed_tokens=[0, 7],
+        prompt_tokens=[8, 8],
+        scheduled_tokens=scheduled_tokens,
+        token_paddings=[256],
+        mtp_enabled=True,
+        pcp_size=2,
+    )
+    runner.execute_model_state = None
+    runner.scheduler_config.async_scheduling = async_scheduling
+    runner._update_states = lambda _: None
+    runner._unmap_disjoint_async_results = lambda: None
+
+    class ForwardBoundaryReached(Exception):
+        pass
+
+    seen: list[object] = []
+
+    def stop_before_forward(sched):
+        seen.append(sched)
+        raise ForwardBoundaryReached
+
+    import dataclasses
+
+    @dataclasses.dataclass
+    class _FakeSchedulerOutput:
+        total_num_scheduled_tokens: int
+        num_scheduled_tokens: dict[str, int]
+        scheduled_new_reqs: list
+        scheduled_cached_reqs: object
+        scheduled_spec_decode_tokens: dict[str, list[int]]
+        scheduled_encoder_inputs: dict
+
+    runner._reorder_batch_for_rpa = stop_before_forward
+    sched = _FakeSchedulerOutput(
+        total_num_scheduled_tokens=sum(scheduled_tokens),
+        num_scheduled_tokens={"req0": 4, "req1": 2},
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=["req0", "req1"], num_computed_tokens=[0, 7]
+        ),
+        scheduled_spec_decode_tokens={"req1": [-1]},
+        scheduled_encoder_inputs={},
+    )
+    with pytest.raises(ForwardBoundaryReached):
+        TPUModelRunner.execute_model(runner, sched)
+    assert seen[0].num_scheduled_tokens["req1"] == 1
+    assert seen[0].scheduled_spec_decode_tokens == {}
+
+
 @pytest.mark.parametrize("bucket", [1, 4])
 @pytest.mark.parametrize("chunk_size", [1, 2, 8])
 @pytest.mark.parametrize("hybrid", [False, True])

@@ -199,6 +199,7 @@ from vllm_torchtpu.runner import (
     distributed_sampling,
     greedy_top_tokens,
     mm_encoder_rows,
+    prefill_only_padding,
     prompt_logprobs,
     routed_experts,
     spec_boundary_state,
@@ -892,6 +893,7 @@ class TPUModelRunner(GPUModelRunner):
     _needs_host_schedule: bool = False
     _token_lookback: token_lookback.TokenLookbackBuffer | None = None
     _adaptive_verification: AdaptiveVerificationManager | None = None
+    _mtp_prefill_only: bool = False
     _thinking_budget: thinking_budget_tracker.ThinkingBudgetTracker | None = None
     _trace_replay: trace_replay.TraceReplayTracker | None = None
     _routed_experts: routed_experts.RoutedExpertsCapture | None = None
@@ -4850,6 +4852,10 @@ class TPUModelRunner(GPUModelRunner):
             # Before anything reads the step layout, the DP token sync
             # included: the rest of the step runs on the trimmed copy.
             scheduler_output = self._adaptive_verification.trim(scheduler_output)
+        if self._mtp_prefill_only:
+            scheduler_output = prefill_only_padding.strip_prefill_only_padding(
+                self, scheduler_output
+            )
         # Update cached state
         self._update_states(scheduler_output)
         if self._routed_experts is not None:

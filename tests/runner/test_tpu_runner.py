@@ -6182,3 +6182,106 @@ def test_park_async_spec_source_has_one_length(chunk_reqs):
     assert parked.shape == (bound,) and parked._base is None
     assert torch.equal(parked, full)
     assert parked_rejected.shape == (rows,)
+
+
+def test_strip_prefill_only_padding_returns_shallow_copy_without_mutating():
+    """`strip_prefill_only_padding` trims all-`-1` placeholder rows crossing a
+    prompt boundary across `scheduled_new_reqs`, `input_batch`, and
+    `self.requests`, leaving non-`-1` drafts, decode/verify steps, intermediate
+    prefill chunks, and the original SchedulerOutput untouched."""
+    import dataclasses
+
+    from vllm_torchtpu.runner.prefill_only_padding import strip_prefill_only_padding
+
+    @dataclasses.dataclass
+    class _FakeSchedulerOutput:
+        scheduled_new_reqs: list
+        scheduled_cached_reqs: object
+        num_scheduled_tokens: dict[str, int]
+        total_num_scheduled_tokens: int
+        scheduled_spec_decode_tokens: dict[str, list[int]]
+
+    runner = object.__new__(TPUModelRunner)
+    runner.input_batch = SimpleNamespace(
+        req_id_to_index={
+            "r_trim": 0,
+            "r_skip": 1,
+            "r_real_draft": 2,
+            "r_decode": 3,
+            "r_mid_prefill": 4,
+        },
+        num_prompt_tokens=[10, 10, 10, 10, 10],
+    )
+    runner.requests = {
+        "r_unbatched": SimpleNamespace(num_prompt_tokens=8),
+    }
+    new_req = SimpleNamespace(
+        req_id="r_new", num_computed_tokens=0, prompt_token_ids=[1, 2, 3, 4]
+    )
+    cached = SimpleNamespace(
+        req_ids=[
+            "r_trim",
+            "r_skip",
+            "r_real_draft",
+            "r_decode",
+            "r_mid_prefill",
+            "r_unbatched",
+        ],
+        num_computed_tokens=[9, 10, 9, 10, 0, 7],
+    )
+    orig_num = {
+        "r_new": 6,
+        "r_trim": 4,
+        "r_skip": 3,
+        "r_real_draft": 4,
+        "r_decode": 4,
+        "r_mid_prefill": 4,
+        "r_unbatched": 3,
+    }
+    orig_spec = {
+        "r_new": [-1, -1],
+        "r_trim": [-1, -1, -1],
+        "r_skip": [-1, -1, -1],
+        "r_real_draft": [42, -1, -1],
+        "r_decode": [-1, -1, -1],
+        "r_mid_prefill": [-1],
+        "r_unbatched": [-1, -1],
+    }
+    sched = _FakeSchedulerOutput(
+        scheduled_new_reqs=[new_req],
+        scheduled_cached_reqs=cached,
+        num_scheduled_tokens=orig_num,
+        total_num_scheduled_tokens=28,
+        scheduled_spec_decode_tokens=orig_spec,
+    )
+
+    out = strip_prefill_only_padding(runner, sched)
+    assert out is not sched
+    # Original SchedulerOutput is untouched.
+    assert sched.num_scheduled_tokens == orig_num
+    assert sched.total_num_scheduled_tokens == 28
+    assert "r_trim" in sched.scheduled_spec_decode_tokens
+    # r_new (0+6>4, 0+6-2<=4), r_trim (9+4>10, 9+4-3<=10), and r_unbatched
+    # (7+3>8, 7+3-2<=8 via self.requests) were trimmed.
+    # Kept: r_skip (n == len(drafts)), r_real_draft (non--1 draft),
+    # r_decode (10+4-3=11 > 10), and r_mid_prefill (0+4=4 <= 10).
+    assert out.num_scheduled_tokens == {
+        "r_new": 4,
+        "r_trim": 1,
+        "r_skip": 3,
+        "r_real_draft": 4,
+        "r_decode": 4,
+        "r_mid_prefill": 4,
+        "r_unbatched": 1,
+    }
+    assert out.total_num_scheduled_tokens == 21
+    assert set(out.scheduled_spec_decode_tokens) == {
+        "r_skip",
+        "r_real_draft",
+        "r_decode",
+        "r_mid_prefill",
+    }
+    assert out.scheduled_spec_decode_tokens["r_skip"] == [-1, -1, -1]
+    assert out.scheduled_spec_decode_tokens["r_real_draft"] == [42, -1, -1]
+    assert out.scheduled_spec_decode_tokens["r_decode"] == [-1, -1, -1]
+    assert out.scheduled_spec_decode_tokens["r_mid_prefill"] == [-1]
