@@ -2015,6 +2015,18 @@ MIXED_BODY_SMALL_DEFAULT = ("tr", "zu", "pv512", "noinf", "fxskip")
 DCP_UNCAPPED_BODY_LEVERS = ("tr", "zu", "pv512", "noinf", "pair", "lrows")
 DCP_UNCAPPED_BODY_DEFAULT = ("tr", "zu", "pv512", "noinf", "lrows")
 
+
+def dcp_share_kv_rungs(topk: int, dcp_size: int) -> tuple[int, ...]:
+    """`dcp_kv_rungs` at a rank's top-k share s = topk / dcp_size: s, 5s/4 and
+    3s/2 (multiples of 128 below topk), since a rank holds about s live rows
+    of a row. Measured at DCP 2 only; other sizes keep the default ladder."""
+    if dcp_size != 2:
+        return ()
+    share = topk // dcp_size
+    rungs = (share, share * 5 // 4, share * 3 // 2)
+    return tuple(r for r in rungs if r % 128 == 0 and r < topk)
+
+
 # TPU_DCP_MLA_SEND_LAYOUT: the decode kernel writes the DCP merge's packed
 # real-rows all-to-all send buffer itself. Each of the `world` destination
 # blocks is `SEND_PAD_ROWS + T * L` rows of `V` int16 words (`L = heads //
@@ -2166,6 +2178,7 @@ def _attention_kernel(
     lse_fill: bool = False,
     fault: str | None = None,
     row_widths: tuple[int, ...] = (),
+    kv_rung_rows: tuple[int, ...] = (),
     send_world: int = 0,
     out_row_offset: int = 0,
     out_in: bool = False,
@@ -2550,6 +2563,9 @@ def _attention_kernel(
         if bkv_sz % div == 0 and bkv_sz // div >= 64 and (bkv_sz // div) % 64 == 0:
             kv_rungs = [bkv_sz // div * k for k in (1, 2, 4, 8) if k <= div]
             break
+    if kv_rung_rows:
+        # `dcp_kv_rungs`: the caller's ladder (validated there).
+        kv_rungs = [r for r in kv_rung_rows if r < bkv_sz] + [bkv_sz]
 
     def attention_step1_qk_softmax(
         q,  # [num_q_heads, head_dim]
@@ -4456,6 +4472,7 @@ def prepare_outputs(
         "sparsecore_gather_buffers",
         "sparsecore_gather_skip_dead",
         "dcp_gather_skip_dead",
+        "dcp_kv_rungs",
         "small_chunk_tokens",
         "small_chunk_batch_size",
         "small_chunk_live_gather",
@@ -4521,6 +4538,7 @@ def sparse_ragged_paged_attention(
     sparsecore_gather_buffers: int = 2,
     sparsecore_gather_skip_dead: bool = False,
     dcp_gather_skip_dead: int = 0,
+    dcp_kv_rungs: tuple[int, ...] = (),
     small_chunk_tokens: int = 16,
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
@@ -4629,6 +4647,11 @@ def sparse_ragged_paged_attention(
         `atoms_per_batch`-atom windows only. 0 = off. Rows past kv_len are
         left unwritten, as the skipped windows already are; the attention
         masks them, so outputs are unchanged.
+      dcp_kv_rungs: Uncapped DCP chunks: the attention kernel's kv ladder
+        (ascending multiples of 128 below topk) in place of
+        topk / 8 * {1, 2, 4, 8}. A grid step fetches and attends the smallest
+        rung covering its tokens' longest kv_len; rows past kv_len are masked
+        either way, so outputs are unchanged. Empty = the default ladder.
       small_chunk_tokens: Chunks of at most this many tokens (the decode
         bucket) take the small-chunk path below; 0 disables it. Full
         `gather_and_attention_chunk_size` prefill chunks are unaffected.
@@ -5036,6 +5059,14 @@ def sparse_ragged_paged_attention(
         )
     if "zu" in dcp_body_levers and "pv512" not in dcp_body_levers:
         raise ValueError("dcp_body_levers: 'zu' needs 'pv512'")
+    if dcp_kv_rungs and (
+        list(dcp_kv_rungs) != sorted(set(dcp_kv_rungs))
+        or any(r % 128 or not 0 < r < topk for r in dcp_kv_rungs)
+    ):
+        raise ValueError(
+            f"dcp_kv_rungs {dcp_kv_rungs} must be ascending multiples of 128 "
+            f"below topk ({topk})"
+        )
     if q_rope_table is None:
         # "q128" narrows the in-kernel q rope's raw-head DMA; without it
         # there is nothing to narrow.
@@ -5391,6 +5422,7 @@ def sparse_ragged_paged_attention(
             sparsecore_gather_buffers=sparsecore_gather_buffers,
             sparsecore_gather_skip_dead=skip_dead,
             dcp_gather_skip_dead=dcp_gather_skip_dead,
+            dcp_kv_rungs=dcp_kv_rungs,
             is_dcp_mode=is_dcp_mode,
             small_chunk_tokens=small_chunk_tokens,
             small_chunk_batch_size=small_chunk_batch_size,
@@ -5668,6 +5700,7 @@ def sparse_attention_chunk(
     sparsecore_gather_buffers: int = 2,
     sparsecore_gather_skip_dead: bool = False,
     dcp_gather_skip_dead: int = 0,
+    dcp_kv_rungs: tuple[int, ...] = (),
     small_chunk_tokens: int = 0,
     small_chunk_batch_size: int | None = None,
     small_chunk_live_gather: bool = False,
@@ -6170,6 +6203,11 @@ def sparse_attention_chunk(
             lse_fill=lse_fill,
             fault=prologue_fault,
             row_widths=tuple(row_widths) if capped_windows is not None else (),
+            kv_rung_rows=(
+                dcp_kv_rungs
+                if is_dcp_mode and capped_windows is None and live_views is None
+                else ()
+            ),
             send_world=send_world,
             out_row_offset=out_offset,
             out_in=out_carried is not None,

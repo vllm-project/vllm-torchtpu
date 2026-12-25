@@ -86,7 +86,7 @@ def pack_gathered_rope(rope_words):
     return packed.reshape(tokens, TOPK // 8, 128)
 
 
-def attend(chunk, levers, kv_lens=KV_LENS, seed=0, packed_gather=False):
+def attend(chunk, levers, kv_lens=KV_LENS, seed=0, packed_gather=False, kv_rungs=()):
     tokens = kv_lens.shape[0]
     rng = np.random.default_rng(seed + 1)
     q = jnp.asarray(rng.standard_normal((tokens, HEADS, NOPE)) * 0.5, jnp.bfloat16)
@@ -118,6 +118,7 @@ def attend(chunk, levers, kv_lens=KV_LENS, seed=0, packed_gather=False):
             lse_mask_empty=True,
             row_levers=levers,
             packed_gather=packed_gather,
+            dcp_kv_rungs=kv_rungs,
             pre_gathered=(nope, rope, None),
         )
 
@@ -181,3 +182,28 @@ def test_a_live_nan_key_changes_the_output(interpret_on_cpu):
     nope[48, 0] = np.uint32(0x7F7F7F7F)  # token 48 (kv_len 2048), key 0
     out1, _ = attend((nope, chunk[1]), LEVER_SETS["default"])
     assert np.isnan(out1[48]).any() and not np.isnan(out0[48]).any()
+
+
+@pytest.mark.parametrize(
+    "kv_rungs", [(1024, 1280, 1536), (512, 1024, 1536), (256, 640, 1024, 1152, 1536)]
+)
+def test_dcp_kv_rungs_attend_bit_identically(interpret_on_cpu, kv_rungs):
+    """`dcp_kv_rungs`: another kv ladder (steps landing between, on and past
+    its rungs; keys past kv_len NaN) gives the default ladder's output and lse
+    bit for bit, with and without "lrows"."""
+    chunk = gathered_chunk(seed=20261224)
+    for levers in (LEVER_SETS["default"], LEVER_SETS["no_lrows"]):
+        out0, lse0 = attend(chunk, levers)
+        out1, lse1 = attend(chunk, levers, kv_rungs=kv_rungs)
+        live = KV_LENS > 0
+        assert np.isfinite(out1[live]).all()
+        np.testing.assert_array_equal(out1, out0)
+        np.testing.assert_array_equal(lse1, lse0)
+
+
+def test_dcp_share_kv_rungs():
+    """TPU_DCP_MLA_KV_RUNGS=auto: the rank-share ladder at DCP 2 only."""
+    assert sparse_mla.dcp_share_kv_rungs(2048, 2) == (1024, 1280, 1536)
+    assert sparse_mla.dcp_share_kv_rungs(512, 2) == (256, 384)
+    assert sparse_mla.dcp_share_kv_rungs(2048, 4) == ()
+    assert sparse_mla.dcp_share_kv_rungs(2048, 8) == ()

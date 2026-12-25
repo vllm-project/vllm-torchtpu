@@ -1249,6 +1249,16 @@ def _plain_body_levers(value: str) -> tuple[str, ...]:
     return tuple(v.strip() for v in value.split(",") if v.strip())
 
 
+def _dcp_kv_rungs(value: str, topk: int, dcp_size: int) -> tuple[int, ...]:
+    """TPU_DCP_MLA_KV_RUNGS -> the uncapped DCP kernel's kv ladder below topk
+    (`sparse_ragged_paged_attention(dcp_kv_rungs=)`; () = its default)."""
+    if value == "auto":
+        return sparse_mla_kernel.dcp_share_kv_rungs(topk, dcp_size)
+    if value == "0":
+        return ()
+    return tuple(int(r) for r in value.split(",") if r)
+
+
 def _dcp_body_levers(value: str) -> tuple[str, ...]:
     """TPU_DCP_MLA_UNCAPPED_BODY -> the uncapped DCP body's lever tuple ("1" =
     `DCP_UNCAPPED_BODY_DEFAULT`, else a comma list; empty / "0" = off)."""
@@ -1880,6 +1890,9 @@ def sparse_mla_attention_dcp(
             sparsecore_gather_buffers=envs.TPU_SPARSE_MLA_GATHER_BUFFERS,
             sparsecore_gather_skip_dead=envs.TPU_SPARSE_MLA_GATHER_SKIP_DEAD,
             dcp_gather_skip_dead=envs.TPU_DCP_MLA_GATHER_SKIP_DEAD,
+            dcp_kv_rungs=_dcp_kv_rungs(
+                envs.TPU_DCP_MLA_KV_RUNGS, topk_idx.shape[-1], dcp_size
+            ),
             lse_mask_empty=mask_in_kernel,
             fused_window_prep=fused_prep,
             mixed_live_gather=envs.TPU_DCP_MLA_MIXED_LIVE,

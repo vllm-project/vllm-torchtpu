@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     TPU_DCP_MLA_FUSED_PREP: bool = False
     TPU_DCP_MLA_MIXED_LIVE: bool = False
     TPU_DCP_MLA_GATHER_SKIP_DEAD: int = 4
+    TPU_DCP_MLA_KV_RUNGS: str = "auto"
     TPU_DCP_MLA_MIXED_LIVE_WIDTHS: str = ""
     TPU_MLA_DECODE_ROW_WIDTHS: str = ""
     TPU_DCP_MLA_MIXED_BODY: str = ""
@@ -744,6 +745,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DCP_MLA_GATHER_SKIP_DEAD": env_nonnegative_int(
         "TPU_DCP_MLA_GATHER_SKIP_DEAD", 4
     ),
+    # Uncapped DCP sparse MLA: the attention kernel's kv ladder below the top-k.
+    # Each 16-token grid step attends the smallest rung covering its longest
+    # per-rank kv_len. "auto" = `dcp_share_kv_rungs` (at DCP 2: topk/2, 5topk/8,
+    # 3topk/4; other DCP sizes the kernel's ladder); "0" = the kernel's
+    # topk / 8 * {1, 2, 4, 8}; else a comma list of ascending multiples of 128.
+    # Same outputs bit for bit.
+    "TPU_DCP_MLA_KV_RUNGS": lambda: os.getenv("TPU_DCP_MLA_KV_RUNGS", "auto"),
     # Capped path: the native gather skips each window row's atoms past its live
     # top-k count (outputs unchanged). On by default.
     "TPU_SPARSE_MLA_LIVE_GATHER": env_bool("TPU_SPARSE_MLA_LIVE_GATHER", default=True),
