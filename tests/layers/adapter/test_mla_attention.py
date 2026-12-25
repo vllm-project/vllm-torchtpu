@@ -447,6 +447,133 @@ def test_mla_wrapper_without_q_prep_ropes_q_itself(fuses_q_prep, rope_in_fp32):
     assert wrapper.mla_attn.call_args.kwargs["q_absorbed"] is False
 
 
+def _latent_q_prep_wrapper(q_b_weights):
+    """`_q_prep_wrapper` with a q_lora latent: `q_b_weights` is what
+    `_q_b_in_q_prep` reports for q_b_proj."""
+    wrapper = VllmMultiHeadLatentAttentionWrapper.__new__(
+        VllmMultiHeadLatentAttentionWrapper
+    )
+    torch.nn.Module.__init__(wrapper)
+    wrapper.kimi_preprocess = None
+    wrapper.q_lora_rank = 6
+    wrapper.kv_lora_rank = 4
+    wrapper.qk_nope_head_dim = 3
+    wrapper.qk_rope_head_dim = 2
+    wrapper.qk_head_dim = 5
+    wrapper.num_heads = 2
+    wrapper.v_head_dim = 2
+    q_c = torch.arange(18, dtype=torch.bfloat16).view(3, 6)
+    wrapper._project_qkv_a = lambda hidden: (
+        q_c,
+        torch.ones((hidden.shape[0], 6), dtype=hidden.dtype),
+        None,
+    )
+    wrapper.q_a_layernorm = lambda value: value
+    wrapper.q_b_proj = MagicMock(
+        return_value=(torch.zeros(3, 10, dtype=torch.bfloat16), None)
+    )
+    wrapper._q_b_in_q_prep = MagicMock(return_value=q_b_weights)
+    wrapper.kv_a_layernorm = lambda value: value
+    wrapper.rotary_emb = _GptjRope()
+    wrapper.is_sparse = True
+    wrapper.indexer = None
+    wrapper.skip_topk = True
+    wrapper.topk_indices_buffer = torch.zeros((3, 8), dtype=torch.int32)
+    wrapper.dcp_q_replicate = False
+    wrapper.dcp_group_size = 1
+    wrapper.g_proj = None
+    wrapper.gate_is_fused = False
+    wrapper.mla_attn = MagicMock(return_value=torch.ones((3, 4), dtype=torch.bfloat16))
+    wrapper.mla_attn.fuses_q_prep = True
+    prepared = (
+        torch.zeros(3, 2, 4, dtype=torch.bfloat16),
+        torch.zeros(3, 2, 2, dtype=torch.bfloat16),
+    )
+    wrapper.mla_attn.prepare_q.return_value = prepared
+    wrapper.mla_attn.prepare_q_from_latent.return_value = prepared
+    wrapper.o_proj = lambda value: (value, None)
+    with patch(
+        "vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op.tpu_rope."
+        "rotates_in_fp32_by_query_dtype_rows",
+        return_value=True,
+    ):
+        VllmMultiHeadLatentAttentionWrapper.forward(
+            wrapper,
+            positions=torch.tensor([0, 1, 2]),
+            hidden_states=torch.ones((3, 8), dtype=torch.bfloat16),
+        )
+    return wrapper, q_c
+
+
+def test_mla_wrapper_projects_q_b_in_the_q_prep_kernel():
+    w, w_scale = torch.ones(6, 10), torch.ones(10)
+    wrapper, q_c = _latent_q_prep_wrapper((w, w_scale))
+    wrapper.q_b_proj.assert_not_called()
+    wrapper.mla_attn.prepare_q.assert_not_called()
+    got_q_c, got_w, got_scale, cos_sin = (
+        wrapper.mla_attn.prepare_q_from_latent.call_args.args
+    )
+    assert got_q_c is q_c and got_w is w and got_scale is w_scale
+    positions = torch.tensor([0.0, 1.0, 2.0])
+    want = torch.stack((torch.cos(positions), torch.sin(positions)), -1)
+    torch.testing.assert_close(cos_sin, want.to(torch.bfloat16))
+    ql_nope, q_pe = wrapper.mla_attn.call_args.args[0]
+    want_ql, want_pe = wrapper.mla_attn.prepare_q_from_latent.return_value
+    assert ql_nope is want_ql and q_pe is want_pe
+    assert wrapper.mla_attn.call_args.kwargs["output_shape"] == (3, 4)
+
+
+def test_mla_wrapper_keeps_q_b_proj_it_cannot_fuse():
+    wrapper, q_c = _latent_q_prep_wrapper(None)
+    wrapper.q_b_proj.assert_called_once_with(q_c)
+    wrapper.mla_attn.prepare_q_from_latent.assert_not_called()
+    q, _ = wrapper.mla_attn.prepare_q.call_args.args
+    assert q is wrapper.q_b_proj.return_value[0]
+
+
+def _fp8_q_b_proj(**overrides):
+    method = VllmFp8LinearMethodTPU.__new__(VllmFp8LinearMethodTPU)
+    method.w8a16_max_rows = 0
+    layer = SimpleNamespace(
+        quant_method=method,
+        weight=torch.zeros(2048, 16384, dtype=torch.float8_e4m3fn),
+        weight_scale=torch.ones(16384),
+        bias=None,
+    )
+    setattr(layer, WEIGHT_FLIPPED_ATTR, True)
+    for name, value in overrides.items():
+        setattr(layer, name, value)
+    return layer
+
+
+@pytest.mark.parametrize(
+    "overrides, fuses",
+    [
+        ({}, True),
+        ({"quant_method": MagicMock()}, False),
+        ({WEIGHT_FLIPPED_ATTR: False}, False),
+        ({"bias": torch.zeros(16384)}, False),
+        ({"weight": torch.zeros(2048, 16384, dtype=torch.bfloat16)}, False),
+        ({"weight_scale": torch.ones(1, 16, 1, 16384)}, False),
+        ({"weight_scale": torch.ones(1)}, False),
+    ],
+)
+def test_per_channel_fp8_weights(overrides, fuses):
+    layer = _fp8_q_b_proj(**overrides)
+    got = mla_op_module._per_channel_fp8_weights(layer)
+    if fuses:
+        assert got is not None
+        assert got[0] is layer.weight and got[1] is layer.weight_scale
+    else:
+        assert got is None
+
+
+def test_per_channel_fp8_weights_refuses_w8a16_buckets():
+    layer = _fp8_q_b_proj()
+    layer.quant_method.w8a16_max_rows = 64
+    assert mla_op_module._per_channel_fp8_weights(layer) is None
+
+
 def _q_prep_layer(**overrides):
     layer = SimpleNamespace(
         use_sparse=True,

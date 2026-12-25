@@ -361,6 +361,54 @@ def _mla_q_prep_op(rope_dim: int):
 
 
 @cache
+def _mla_qb_q_prep_op(rope_dim: int):
+    """`kernels.mla.q_prep.mla_qb_q_prep` as a torch op:
+    `(q_c, w_q, w_scale, W_UK_T, cos_sin)`."""
+
+    def core(
+        q_c: jax.Array,
+        w_q: jax.Array,
+        w_scale: jax.Array,
+        w_uk_t: jax.Array,
+        cos_sin: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return q_prep.mla_qb_q_prep(
+            q_c, w_q, w_scale, w_uk_t, cos_sin, rope_dim=rope_dim
+        )
+
+    def fake(
+        q_c: torch.Tensor,
+        w_q: torch.Tensor,
+        w_scale: torch.Tensor,
+        w_uk_t: torch.Tensor,
+        cos_sin: torch.Tensor,
+    ):
+        num_heads, _, lkv_dim = w_uk_t.shape
+        return (
+            q_c.new_empty(q_c.shape[0], num_heads, lkv_dim),
+            q_c.new_empty(q_c.shape[0], num_heads, rope_dim),
+        )
+
+    op = pallas.jax_op(f"pallas::mla_qb_q_prep_rope{rope_dim}", core)
+    op.register_fake(fake)
+    return op
+
+
+def _per_channel_fp8_weights(
+    linear: Any,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """`linear`'s `(weight, weight_scale)` when it is a per-channel W8A8 FP8
+    matmul (`VllmFp8LinearMethodTPU.per_channel_w8a8_weights`), else None."""
+    # Imported here: the FP8 method's module imports this package.
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+    quant_method = getattr(linear, "quant_method", None)
+    if not isinstance(quant_method, VllmFp8LinearMethodTPU):
+        return None
+    return quant_method.per_channel_w8a8_weights(linear)
+
+
+@cache
 def _rope_heads_op(num_heads: int, rope_dim: int):
     """`kernels.mla.q_prep.rope_heads` as a torch op: `(q, cos_sin)`."""
 
@@ -1416,6 +1464,9 @@ class VllmTPUMLAAttention(MLAAttention):
         self.q_prep_op = (
             _mla_q_prep_op(self.qk_rope_head_dim) if self.fuses_q_prep else None
         )
+        self.qb_q_prep_op = (
+            _mla_qb_q_prep_op(self.qk_rope_head_dim) if self.fuses_q_prep else None
+        )
 
     def prepare_q(
         self, q: torch.Tensor, cos_sin: torch.Tensor
@@ -1424,6 +1475,20 @@ class VllmTPUMLAAttention(MLAAttention):
         output and the rope's `(cos, sin)` pairs `[T, qk_rope_head_dim]`."""
         assert self.q_prep_op is not None
         return self.q_prep_op(q, self.W_UK_T, cos_sin)
+
+    def prepare_q_from_latent(
+        self,
+        q_c: torch.Tensor,
+        q_b_weight: torch.Tensor,
+        q_b_weight_scale: torch.Tensor,
+        cos_sin: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`prepare_q` of the per-channel W8A8 FP8 q_b projection of the normed
+        latent `q_c` `[T, q_lora_rank]`, projected in the same kernel."""
+        assert self.qb_q_prep_op is not None
+        return self.qb_q_prep_op(
+            q_c, q_b_weight, q_b_weight_scale, self.W_UK_T, cos_sin
+        )
 
     def forward(
         self,
@@ -1597,6 +1662,20 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             and self.mla_attn.fuses_q_prep
         )
 
+    def _q_b_in_q_prep(
+        self, q_c: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """q_b_proj's `(weight, weight_scale)` when the q prep kernel can run
+        the projection too (`prepare_q_from_latent`), else None."""
+        supported = q_c.dtype == torch.bfloat16 and q_prep.supports_qb_q_prep(
+            self.num_heads,
+            self.qk_head_dim,
+            self.qk_rope_head_dim,
+            q_c.shape[-1],
+            self.kv_lora_rank,
+        )
+        return _per_channel_fp8_weights(self.q_b_proj) if supported else None
+
     def _q_proj_layer(self):
         """The projection that produces `q`, whichever of the two is wired."""
         return self.q_b_proj if self.q_lora_rank is not None else self.q_proj
@@ -1660,31 +1739,46 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             assert topk_index is not None
             topk_indices = topk_index[: hidden_states.shape[0]]
 
-        if q_c is not None:
-            assert self.q_b_proj is not None, (
-                "q_b_proj is required when q_lora_rank is not None"
-            )
-            q = self.q_b_proj(q_c)[0]
-        else:
-            assert self.q_proj is not None, (
-                "q_proj is required when q_lora_rank is None"
-            )
-            q = self.q_proj(hidden_states)[0]
+        q_absorbed = self._fuses_q_prep(topk_indices, llama_4_scaling)
+        # With the q prep kernel, a per-channel FP8 q_b projection runs inside
+        # it, and its output never goes through HBM.
+        q_b_weights = (
+            self._q_b_in_q_prep(q_c) if q_absorbed and q_c is not None else None
+        )
+        q = None
+        if q_b_weights is None:
+            if q_c is not None:
+                assert self.q_b_proj is not None, (
+                    "q_b_proj is required when q_lora_rank is not None"
+                )
+                q = self.q_b_proj(q_c)[0]
+            else:
+                assert self.q_proj is not None, (
+                    "q_proj is required when q_lora_rank is None"
+                )
+                q = self.q_proj(hidden_states)[0]
         if kv_lora is not None:
             kv_c_normed, k_pe = self._split_kv_lora(kv_lora)
 
         # Add head dim of 1 to k_pe
         k_pe = k_pe.unsqueeze(1)
 
-        q_absorbed = self._fuses_q_prep(topk_indices, llama_4_scaling)
         if q_absorbed:
             k_pe_dtype = k_pe.dtype
+            q_in = q if q is not None else q_c
+            assert q_in is not None
             cos_sin, k_pe = _rope_rows(
-                self.rotary_emb, positions, k_pe, q, self.qk_rope_head_dim
+                self.rotary_emb, positions, k_pe, q_in, self.qk_rope_head_dim
             )
             k_pe = k_pe.to(dtype=k_pe_dtype)
-            q_nope, q_pe = self.mla_attn.prepare_q(q, cos_sin)
+            if q_b_weights is not None:
+                q_nope, q_pe = self.mla_attn.prepare_q_from_latent(
+                    q_in, *q_b_weights, cos_sin
+                )
+            else:
+                q_nope, q_pe = self.mla_attn.prepare_q(q_in, cos_sin)
         else:
+            assert q is not None
             # `dcp_group_size` is 1 unless query replication is on, in which
             # case the projection already returned the whole DCP group's heads.
             q = q.view(-1, self.num_heads * self.dcp_group_size, self.qk_head_dim)
@@ -1728,7 +1822,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             (q_nope, q_pe),
             kv_c_normed,
             k_pe,
-            output_shape=(q.shape[0], self.num_heads * self.v_head_dim),
+            output_shape=(q_nope.shape[0], self.num_heads * self.v_head_dim),
             topk_indices=topk_indices,
             q_dcp_replicated=q_dcp_replicated,
             q_absorbed=q_absorbed,

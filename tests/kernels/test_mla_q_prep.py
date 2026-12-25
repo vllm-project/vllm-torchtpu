@@ -19,6 +19,10 @@ import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.mla import q_prep
+from vllm_torchtpu.kernels.quantized_matmul.util import (
+    quantize_tensor,
+    xla_quantized_matmul,
+)
 
 HEADS, NOPE, ROPE, LKV = 64, 192, 64, 512
 
@@ -87,6 +91,66 @@ def test_rotation_pairs_are_not_swappable():
 )
 def test_supports_q_prep(num_heads, head_dim, rope_dim, supported):
     assert q_prep.supports_q_prep(num_heads, head_dim, rope_dim) is supported
+
+
+Q_LORA = 2048
+
+
+def _latent_inputs(num_tokens, seed=0):
+    """A normed latent, and a per-channel FP8 q_b weight `(k, n)` with scales."""
+    keys = jax.random.split(jax.random.key(seed), 3)
+    q_c = jax.random.normal(keys[0], (num_tokens, Q_LORA)) * jax.random.uniform(
+        keys[1], (1, Q_LORA), minval=0.2, maxval=3.0
+    )
+    w = 0.02 * jax.random.normal(keys[2], (Q_LORA, HEADS * (NOPE + ROPE)))
+    w_q, w_scale = quantize_tensor(w, jnp.float8_e4m3fn, dim=0)
+    return q_c.astype(jnp.bfloat16), w_q, w_scale.reshape(-1)
+
+
+@pytest.mark.parametrize("num_tokens", [16, 48, 64, 512, 1024, 5])
+def test_qb_q_prep_matches_projection_then_q_prep_bitwise(num_tokens):
+    q_c, w_q, w_scale = _latent_inputs(num_tokens)
+    _, w_uk_t, cos, sin = _inputs(num_tokens)
+    cos_sin = _cos_sin_pairs(cos, sin)
+    ql_nope, q_pe = q_prep.mla_qb_q_prep(
+        q_c, w_q, w_scale, w_uk_t, cos_sin, rope_dim=ROPE
+    )
+    q = xla_quantized_matmul(q_c, w_q, w_scale)
+    want_ql, want_pe = q_prep.mla_q_prep(q, w_uk_t, cos_sin, rope_dim=ROPE)
+    np.testing.assert_array_equal(np.asarray(ql_nope), np.asarray(want_ql))
+    np.testing.assert_array_equal(np.asarray(q_pe), np.asarray(want_pe))
+
+
+def test_qb_q_prep_applies_both_scales():
+    """A kernel that dropped the weight's column scales fails here."""
+    q_c, w_q, w_scale = _latent_inputs(64, seed=2)
+    _, w_uk_t, cos, sin = _inputs(64, seed=2)
+    cos_sin = _cos_sin_pairs(cos, sin)
+    ql_nope, _ = q_prep.mla_qb_q_prep(q_c, w_q, w_scale, w_uk_t, cos_sin, rope_dim=ROPE)
+    q = xla_quantized_matmul(q_c, w_q, jnp.ones_like(w_scale))
+    unscaled_ql, _ = q_prep.mla_q_prep(q, w_uk_t, cos_sin, rope_dim=ROPE)
+    assert not np.array_equal(np.asarray(ql_nope), np.asarray(unscaled_ql))
+
+
+@pytest.mark.parametrize(
+    "num_heads, head_dim, rope_dim, q_lora_rank, lkv_dim, supported",
+    [
+        (64, 256, 64, 2048, 512, True),
+        (64, 256, 64, 1536, 512, True),
+        (64, 256, 64, 1000, 512, False),
+        (64, 256, 64, 3072, 512, False),
+        (64, 384, 64, 2048, 512, False),
+        (64, 256, 64, 2048, 1024, False),
+        (8, 256, 64, 2048, 512, False),
+    ],
+)
+def test_supports_qb_q_prep(
+    num_heads, head_dim, rope_dim, q_lora_rank, lkv_dim, supported
+):
+    assert (
+        q_prep.supports_qb_q_prep(num_heads, head_dim, rope_dim, q_lora_rank, lkv_dim)
+        is supported
+    )
 
 
 IDX_HEADS, IDX_HEAD_DIM = 32, 128

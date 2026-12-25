@@ -1905,6 +1905,27 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
                 f"got bias {bias_desc}"
             )
 
+    def per_channel_w8a8_weights(
+        self, layer: LinearBase
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """`(weight, weight_scale)` when `apply(layer, x)` is exactly
+        `xla_quantized_matmul(x, weight, weight_scale)` at every token count:
+        per-row FP8 activations against a float8_e4m3fn `(k, n)` weight with
+        one scale per column, no bias, no fence. Else None."""
+        tpu_layer = cast("TpuLinear", layer)
+        weight, weight_scale = tpu_layer.weight, tpu_layer.weight_scale
+        if (
+            self.w8a16_max_rows
+            or not getattr(layer, WEIGHT_FLIPPED_ATTR, False)
+            or getattr(layer, ATTN_OUT_FENCE_OP_ATTR, None) is not None
+            or layer.bias is not None
+            or weight.dtype != torch.float8_e4m3fn
+            or weight.dim() != 2
+            or tuple(weight_scale.shape) != (weight.shape[1],)
+        ):
+            return None
+        return weight, weight_scale
+
     def apply_prequantized(
         self, layer: LinearBase, x_q: torch.Tensor, x_scale: torch.Tensor
     ) -> torch.Tensor:

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Query preparation for MLA and its DSA indexer: GPT-J rope (and, for MLA,
-the W_UK absorb) in one kernel.
+the W_UK absorb, optionally after the q_b projection) in one kernel.
 
 A q projection writes `[T, H * head_dim]`: per head, its rows are tokens. The
 MLA attention kernels read `[T, H, lkv]` and `[T, H, rope]`, the indexer
@@ -23,6 +23,12 @@ several heads in the projection's own layout, works on one head at a time, and
 swaps tokens and heads in VMEM before the store. The arithmetic is the XLA
 ops' (bf16 matmul with f32 accumulation; rope in f32, rounded once), so the
 outputs are bit-identical to theirs.
+
+`mla_qb_q_prep` also runs the per-channel W8A8 FP8 q_b projection in the same
+kernel, so its `[T, H * head_dim]` output never goes through HBM. Each step
+then projects a whole head group's q for its token block with fp8 MXU dots
+(f32 accumulation, scaled by the row and column scales and rounded to bf16 as
+XLA's fusion does) before the absorb and rope.
 """
 
 import functools
@@ -32,11 +38,23 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
+
 LANES = 128
 # One bf16 sublane tile: of the outputs' head axis, and of q's token axis.
 SUBLANE_TILE = 16
 HEADS_PER_STEP = SUBLANE_TILE
 MAX_BLOCK_TOKENS = 256
+# `mla_qb_q_prep`: 512-token blocks halve the projection weight pushes of 256
+# (tpu7x, T=1024: 106 vs 118 us per call with the quantize glue); heads per
+# projection dot; and a VMEM limit that holds the weight and output blocks
+# double-buffered up to the QB_MAX_* sizes (~58 MiB at 512 tokens).
+QB_MAX_BLOCK_TOKENS = 512
+QB_DOT_HEADS = 4
+QB_MAX_Q_LORA_RANK = 2048
+QB_MAX_HEAD_DIM = 256
+QB_MAX_LKV_DIM = 512
+QB_VMEM_LIMIT_BYTES = 60 * 1024 * 1024
 
 
 def supports_q_prep(num_heads: int, head_dim: int, rope_dim: int) -> bool:
@@ -50,8 +68,8 @@ def supports_q_prep(num_heads: int, head_dim: int, rope_dim: int) -> bool:
     )
 
 
-def _block_tokens(num_tokens: int) -> int:
-    block = MAX_BLOCK_TOKENS
+def _block_tokens(num_tokens: int, max_block: int = MAX_BLOCK_TOKENS) -> int:
+    block = max_block
     while num_tokens % block:
         block //= 2
     return block
@@ -104,6 +122,45 @@ def _q_prep_kernel(q_ref, w_ref, cs_ref, ql_ref, q_pe_ref):
         )
         x = q_ref[:, start + head_dim - LANES : start + head_dim]
         q_pe.append(rotate(x.astype(jnp.float32)).astype(q_pe_ref.dtype))
+    ql_ref[...] = jnp.swapaxes(jnp.stack(ql), 0, 1)
+    q_pe_ref[...] = jnp.swapaxes(jnp.stack(q_pe), 0, 1)[:, :, LANES - rope :]
+
+
+def _qb_q_prep_kernel(
+    x_ref, x_scale_ref, w_ref, w_scale_ref, w_uk_ref, cs_ref, ql_ref, q_pe_ref
+):
+    """One token block x `HEADS_PER_STEP` heads, from the quantized latent.
+
+    x_ref [bt, q_lora] fp8 and x_scale_ref [bt, 1] f32 (the rows and their
+    scales); w_ref [q_lora, heads * head_dim] fp8 and w_scale_ref
+    [1, heads * head_dim] f32 (the q_b weight columns of these heads and their
+    scales); the rest as in `_q_prep_kernel`.
+    """
+    heads, nope, _ = w_uk_ref.shape
+    rope = q_pe_ref.shape[-1]
+    head_dim = w_ref.shape[-1] // heads
+    rotate = _gptj_rope(cs_ref)
+    x_scale = x_scale_ref[...]
+    # All projections first, then the absorbs, then the ropes: interleaving
+    # them per dot schedules worse (T=1024: +5 us).
+    q_heads = []
+    for d in range(heads // QB_DOT_HEADS):
+        cols = slice(d * QB_DOT_HEADS * head_dim, (d + 1) * QB_DOT_HEADS * head_dim)
+        acc = jnp.dot(x_ref[...], w_ref[:, cols], preferred_element_type=jnp.float32)
+        q = ((acc * x_scale) * w_scale_ref[:, cols]).astype(ql_ref.dtype)
+        q_heads += [
+            q[:, j * head_dim : (j + 1) * head_dim] for j in range(QB_DOT_HEADS)
+        ]
+    ql = [
+        jnp.dot(q[:, :nope], w_uk_ref[h], preferred_element_type=jnp.float32).astype(
+            ql_ref.dtype
+        )
+        for h, q in enumerate(q_heads)
+    ]
+    q_pe = [
+        rotate(q[:, head_dim - LANES :].astype(jnp.float32)).astype(q_pe_ref.dtype)
+        for q in q_heads
+    ]
     ql_ref[...] = jnp.swapaxes(jnp.stack(ql), 0, 1)
     q_pe_ref[...] = jnp.swapaxes(jnp.stack(q_pe), 0, 1)[:, :, LANES - rope :]
 
@@ -190,6 +247,101 @@ def mla_q_prep(
         ),
         name="mla_q_prep",
     )(q, w_uk_t, cos_sin)
+    return ql_nope[:num_tokens], q_pe[:num_tokens]
+
+
+def supports_qb_q_prep(
+    num_heads: int, head_dim: int, rope_dim: int, q_lora_rank: int, lkv_dim: int
+) -> bool:
+    """Whether `mla_qb_q_prep` takes this layout: `mla_q_prep`'s, with the
+    projection's contraction in whole lane tiles and its blocks inside the
+    VMEM limit."""
+    return (
+        supports_q_prep(num_heads, head_dim, rope_dim)
+        and q_lora_rank % LANES == 0
+        and q_lora_rank <= QB_MAX_Q_LORA_RANK
+        and head_dim <= QB_MAX_HEAD_DIM
+        and lkv_dim <= QB_MAX_LKV_DIM
+    )
+
+
+@functools.partial(jax.jit, static_argnames=("rope_dim",))
+def mla_qb_q_prep(
+    q_c: jax.Array,
+    w_q: jax.Array,
+    w_scale: jax.Array,
+    w_uk_t: jax.Array,
+    cos_sin: jax.Array,
+    *,
+    rope_dim: int,
+) -> tuple[jax.Array, jax.Array]:
+    """`mla_q_prep` of the per-channel W8A8 FP8 q_b projection of `q_c`.
+
+    Bit-identical to `xla_quantized_matmul(q_c, w_q, w_scale)` followed by
+    `mla_q_prep`: the rows are quantized by the same XLA ops, and the kernel
+    contracts and scales them as XLA's fusion does.
+
+    Args:
+      q_c: `[T, q_lora]` bf16, the normed latent.
+      w_q: `[q_lora, H * (nope + rope)]` float8_e4m3fn, the q_b weight in the
+        canonical `(k, n)` layout.
+      w_scale: `[H * (nope + rope)]` f32, its per-column scales.
+      w_uk_t, cos_sin, rope_dim: as in `mla_q_prep`.
+
+    Returns:
+      `ql_nope [T, H, lkv]` and `q_pe [T, H, rope]`, as `mla_q_prep`.
+    """
+    num_tokens, q_lora_rank = q_c.shape
+    num_heads, nope_dim, lkv_dim = w_uk_t.shape
+    head_dim = nope_dim + rope_dim
+    assert w_q.shape == (q_lora_rank, num_heads * head_dim), (w_q.shape, q_c.shape)
+    assert w_scale.shape == (num_heads * head_dim,), w_scale.shape
+    assert cos_sin.shape == (num_tokens, rope_dim), (cos_sin.shape, q_c.shape)
+    assert q_c.dtype == w_uk_t.dtype == cos_sin.dtype == jnp.bfloat16, (
+        q_c.dtype,
+        w_uk_t.dtype,
+        cos_sin.dtype,
+    )
+    assert w_q.dtype == jnp.float8_e4m3fn and w_scale.dtype == jnp.float32, (
+        w_q.dtype,
+        w_scale.dtype,
+    )
+    assert supports_qb_q_prep(num_heads, head_dim, rope_dim, q_lora_rank, lkv_dim)
+    x_q, x_scale = quantize_tensor(q_c, w_q.dtype)
+    heads = HEADS_PER_STEP
+    x_q = _pad_tokens(x_q)
+    x_scale = _pad_tokens(x_scale)
+    cos_sin = _pad_tokens(jnp.pad(cos_sin, ((0, 0), (LANES - rope_dim, 0))))
+    padded_tokens = x_q.shape[0]
+    block = _block_tokens(padded_tokens, QB_MAX_BLOCK_TOKENS)
+    group_cols = heads * head_dim
+    ql_nope, q_pe = pl.pallas_call(
+        _qb_q_prep_kernel,
+        # Head groups outermost: a group's weights stay in VMEM across its
+        # token blocks.
+        grid=(num_heads // heads, padded_tokens // block),
+        in_specs=[
+            pl.BlockSpec((block, q_lora_rank), lambda g, i: (i, 0)),
+            pl.BlockSpec((block, 1), lambda g, i: (i, 0)),
+            pl.BlockSpec((q_lora_rank, group_cols), lambda g, i: (0, g)),
+            pl.BlockSpec((1, group_cols), lambda g, i: (0, g)),
+            pl.BlockSpec((heads, nope_dim, lkv_dim), lambda g, i: (g, 0, 0)),
+            pl.BlockSpec((block, LANES), lambda g, i: (i, 0)),
+        ],
+        out_specs=[
+            pl.BlockSpec((block, heads, lkv_dim), lambda g, i: (i, g, 0)),
+            pl.BlockSpec((block, heads, rope_dim), lambda g, i: (i, g, 0)),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((padded_tokens, num_heads, lkv_dim), q_c.dtype),
+            jax.ShapeDtypeStruct((padded_tokens, num_heads, rope_dim), q_c.dtype),
+        ],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary", "arbitrary"),
+            vmem_limit_bytes=QB_VMEM_LIMIT_BYTES,
+        ),
+        name="mla_qb_q_prep",
+    )(x_q, x_scale, w_q, w_scale.reshape(1, -1), w_uk_t, cos_sin)
     return ql_nope[:num_tokens], q_pe[:num_tokens]
 
 
