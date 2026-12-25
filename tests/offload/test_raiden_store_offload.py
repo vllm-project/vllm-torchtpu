@@ -6025,5 +6025,64 @@ class TestExternalPrefixProbe(unittest.TestCase):
         self.assertEqual(peek, ext_tokens)
 
 
+class TestDefaultLoopbackHostAndIpv6(unittest.TestCase):
+    """Local-only offload falls back to bracketed ``[::1]`` on IPv6-only hosts."""
+
+    def test_default_loopback_host_probes_ipv4_bind(self):
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        mock_sock = MagicMock()
+        mock_sock.__enter__.return_value = mock_sock
+        with patch.object(rs.socket, "socket", return_value=mock_sock):
+            self.assertEqual(rs._default_loopback_host(), "127.0.0.1")
+            mock_sock.bind.assert_called_once_with(("127.0.0.1", 0))
+
+        with patch.object(rs.socket, "socket", side_effect=OSError("no IPv4")):
+            self.assertEqual(rs._default_loopback_host(), "::1")
+
+    def test_store_server_ip_empty_uses_default_loopback(self):
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        with patch.object(rs, "_default_loopback_host", return_value="127.0.0.1"):
+            self.assertEqual(rs._store_server_ip(""), "127.0.0.1")
+        with patch.object(rs, "_default_loopback_host", return_value="::1"):
+            self.assertEqual(rs._store_server_ip(""), "[::1]")
+        self.assertEqual(rs._store_server_ip("::1"), "[::1]")
+        self.assertEqual(rs._store_server_ip("[::1]"), "[::1]")
+        self.assertEqual(rs._store_server_ip("10.0.0.1"), "10.0.0.1")
+
+    def test_ipv6_only_empty_store_server_ip_reaches_store_and_worker(self):
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        spec = _build_spec({})
+        with patch.object(rs, "_default_loopback_host", return_value="::1"):
+            manager_kwargs, worker_kwargs = _get_manager_and_worker(spec)
+
+        self.assertEqual(worker_kwargs["controller_address"], "[::1]:27800")
+
+        fake_store = MagicMock()
+        fake_store.raiden_controller_address = "[::1]:27800"
+        fake_store.store_server_address = ""
+        captured: dict[str, object] = {}
+
+        def fake_kv_cache_store(**kwargs):
+            captured.update(kwargs)
+            return fake_store
+
+        fake_impl = SimpleNamespace(
+            KVCacheStore=fake_kv_cache_store,
+            RaidenId=lambda *args: args,
+            BlockStatus=FakeBlockStatus,
+            RaidenBlockId=FakeRaidenBlockId,
+        )
+        with (
+            patch.object(rs, "_default_loopback_host", return_value="::1"),
+            _fake_tpu_sync(fake_impl),
+        ):
+            rs.RaidenOffloadingManager(**manager_kwargs)
+
+        self.assertEqual(captured["store_server_ip"], "[::1]")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -183,7 +183,7 @@ def _store_server_ip(store_server_ip: str) -> str:
     Tracked in https://github.com/google/tpu-sync/issues/1704.
     """
     if not store_server_ip:
-        return "127.0.0.1"
+        store_server_ip = _default_loopback_host()
     if is_valid_ipv6_address(store_server_ip):
         return f"[{store_server_ip}]"
     return store_server_ip
@@ -192,6 +192,22 @@ def _store_server_ip(store_server_ip: str) -> str:
 _IP_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
 _IP_LOCAL_RESERVED_PORTS_PATH = "/proc/sys/net/ipv4/ip_local_reserved_ports"
 _DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
+
+
+def _default_loopback_host() -> str:
+    """Return ``127.0.0.1`` when IPv4 loopback can be bound, else ``::1``.
+
+    On IPv6-only hosts (e.g., containers without an IPv4 loopback address),
+    binding ``127.0.0.1`` fails inside C++ ``RaidenController`` and worker TCP
+    probes to ``127.0.0.1:<port>`` never connect. Probing a disposable
+    ``AF_INET`` bind on port 0 detects IPv4 loopback availability directly.
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+        return "127.0.0.1"
+    except OSError:
+        return "::1"
 
 
 def _get_ephemeral_port_range(
@@ -3270,9 +3286,10 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             )
             rank = coords.engine_rank
             # Direct workers to dial the controller on store_server_ip when configured
-            # (bind-and-advertise), falling back to loopback (127.0.0.1) for local runs.
+            # (bind-and-advertise), falling back to the host's loopback for local runs.
             controller_address = join_host_port(
-                self.store_server_ip or "127.0.0.1", self.raiden_controller_port
+                self.store_server_ip or _default_loopback_host(),
+                self.raiden_controller_port,
             )
             backend_configs: list[object] = []
             if self.storage_config is not None:
