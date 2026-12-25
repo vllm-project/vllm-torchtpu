@@ -149,7 +149,10 @@ from vllm_torchtpu.layers.adapter.custom_ops.mamba_state_copy_op import (
     copy_mamba_state_rows,
     copy_pool_blocks,
 )
-from vllm_torchtpu.layers.adapter.multimodal_utils import padded_embeddings
+from vllm_torchtpu.layers.adapter.multimodal_utils import (
+    pad_mm_embeddings_for_bucket,
+    padded_embeddings,
+)
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
 )
@@ -4523,6 +4526,76 @@ class TPUModelRunner(GPUModelRunner):
             "row handles" if rows is None else f"per-item tensors ({rows})",
         )
 
+    def _row_handles_active(self) -> bool:
+        """Whether `MMEncoderManager` currently emits `EncoderRows` handles."""
+        manager = getattr(self, "encoder_cudagraph_manager", None)
+        return isinstance(manager, MMEncoderManager) and manager.row_handles
+
+    @torch.no_grad()
+    def _precompile_padded_mm_merges(self) -> None:
+        """Warm the bucket-shaped multimodal merge for every `num_tokens_paddings`
+        when `VLLM_TPU_PAD_MM_EMBEDDINGS` is enabled and row handles are
+        inactive, shielding TP collectives in `embed_input_ids` from
+        serving-time `tt_jit_where` recompiles."""
+        if (
+            not envs.VLLM_TPU_PAD_MM_EMBEDDINGS
+            or not self.supports_mm_inputs
+            or not self._pp_is_first
+            or self._row_handles_active()
+        ):
+            return
+        from vllm.model_executor.models.interfaces import supports_encoder_cudagraph
+
+        manager = self.encoder_cudagraph_manager
+        if manager is not None:
+            out_hidden = manager.config.out_hidden_size
+        elif supports_encoder_cudagraph(self.model):
+            out_hidden = self.model.get_encoder_cudagraph_config().out_hidden_size
+        else:
+            out_hidden = self.model_config.get_hidden_size()
+
+        model: Any = self.model
+        finish = (
+            model.finish_warmup_merge
+            if isinstance(model, mm_encoder_rows.SupportsFinishWarmupMerge)
+            else None
+        )
+        clear_deepstack = getattr(model, "_clear_deepstack_input_embeds", None)
+        dtype = cast(torch.dtype, self.dtype)
+        for num_tokens in self.num_tokens_paddings:
+            if num_tokens <= 0:
+                continue
+            try:
+                self._wait_input_staging_fence()
+                ids = torch.zeros(num_tokens, dtype=torch.int32).to(self.device)
+                dummy_mm = torch.zeros((num_tokens, out_hidden), dtype=dtype).to(
+                    self.device
+                )
+                is_mm = torch.zeros(num_tokens, dtype=torch.bool)
+                is_mm[0] = True
+                retain_h2d_source(self, is_mm)
+                try:
+                    with padded_embeddings(1):
+                        embeds = model.embed_input_ids(
+                            ids,
+                            multimodal_embeddings=[dummy_mm],
+                            is_multimodal=is_mm,
+                        )
+                    synchronize_tensors([embeds])
+                finally:
+                    if finish is not None:
+                        finish(num_tokens)
+                    elif callable(clear_deepstack):
+                        clear_deepstack(num_tokens)
+                self._record_input_staging_fence()
+            except Exception as exc:
+                logger.warning(
+                    "Skipping padded multimodal merge warmup for bucket=%d: %s",
+                    num_tokens,
+                    exc,
+                )
+                return
+
     def _get_model_inputs(
         self,
         input_ids: torch.Tensor,
@@ -4544,6 +4617,19 @@ class TPUModelRunner(GPUModelRunner):
                         lambda host: stage_h2d_upload(self, host),
                     )
                 ]
+            elif (
+                envs.VLLM_TPU_PAD_MM_EMBEDDINGS
+                and mm_inputs
+                and not self._row_handles_active()
+            ):
+                padded_result = pad_mm_embeddings_for_bucket(
+                    mm_inputs, input_ids.shape[0]
+                )
+                if padded_result is not None:
+                    padded_embeds, valid_rows = padded_result
+                    mm_embeds = padded_embeds
+                    if padded_embeds[0].device.type != "cpu":
+                        synchronize_tensors(padded_embeds, wait=False)
 
             # _gather_mm_embeddings returns is_mm_embed on the host, sized to
             # the number of scheduled tokens, but TPU pads input_ids to a fixed
@@ -9267,6 +9353,14 @@ class TPUModelRunner(GPUModelRunner):
                         audio_model.precompile_audio_encoder(
                             max_step_tokens=max_step_tokens
                         )
+            if (
+                envs.VLLM_TPU_PAD_MM_EMBEDDINGS
+                and self.supports_mm_inputs
+                and self._pp_is_first
+                and not self._row_handles_active()
+            ):
+                with self._precompile_timed("padded multimodal embedding merges"):
+                    self._precompile_padded_mm_merges()
 
             # Warm the drafter's forward + sampling subgraphs at every
             # bucket shape it may see at runtime.

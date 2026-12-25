@@ -208,6 +208,7 @@ if TYPE_CHECKING:
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     OPENCV_FFMPEG_THREADS: str = ""
     VLLM_TPU_ONE_PASS_VIDEO_DECODE: bool = False
+    VLLM_TPU_PAD_MM_EMBEDDINGS: bool = False
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
@@ -1360,6 +1361,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Skips that seek on honest constant-rate clips, but can double the decode
     # time of long variable-rate or over-counting clips, which are read again.
     "VLLM_TPU_ONE_PASS_VIDEO_DECODE": env_bool("VLLM_TPU_ONE_PASS_VIDEO_DECODE"),
+    # Opt-in (default False). Pad plain 2D multimodal embeddings to the active
+    # token bucket inside TPUModelRunner._get_model_inputs and precompile the
+    # padded merges at startup when encoder row handles are inactive, so
+    # VocabParallelEmbedding's TP collective does not recompile per unseen
+    # multimodal token count.
+    "VLLM_TPU_PAD_MM_EMBEDDINGS": env_bool("VLLM_TPU_PAD_MM_EMBEDDINGS"),
     # Pooling models: run LAST/CLS/MEAN embed pooling through the AOT-compiled
     # static pooler over the (token, request) bucket grid. 0 falls back to the
     # eager vLLM pooler (finished-mask gating still applies).

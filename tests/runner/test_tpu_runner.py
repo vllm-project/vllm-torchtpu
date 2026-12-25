@@ -5829,6 +5829,125 @@ def test_row_handle_warmup_merges_fit_each_token_bucket(monkeypatch, row_handles
     assert shapes == ({(4, 2)} if row_handles else set())
 
 
+def test_model_inputs_padded_mm_embeddings_default_off_opt_in_and_row_handles_skip(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """VLLM_TPU_PAD_MM_EMBEDDINGS defaults to False (unpadded pass-through);
+    when enabled, pads plain 2D MM embeddings to the token bucket and merges
+    bit-identically, while skipping when `MMEncoderManager.row_handles` is
+    active or when `EncoderEmbeds` is passed."""
+    from vllm_torchtpu.layers.adapter.multimodal_utils import (
+        merge_multimodal_embeddings,
+    )
+    from vllm_torchtpu.runner.mm_encoder_manager import MMEncoderManager
+
+    text_table = torch.arange(32, dtype=torch.float32).reshape(8, 4)
+    seen_shapes: list[tuple[int, ...]] = []
+
+    def embed_input_ids(input_ids, multimodal_embeddings=None, *, is_multimodal=None):
+        assert multimodal_embeddings is not None
+        seen_shapes.append(tuple(multimodal_embeddings[0].shape))
+        return merge_multimodal_embeddings(
+            text_table[: input_ids.shape[0]].clone(),
+            multimodal_embeddings,
+            is_multimodal,
+        )
+
+    runner = object.__new__(TPUModelRunner)
+    runner.supports_mm_inputs = True
+    runner.encoder_cudagraph_manager = None
+    runner.device = torch.device("cpu")
+    runner._registered_h2d_sources = set()
+    runner._unfenced_h2d_sources = []
+    runner.model = SimpleNamespace(embed_input_ids=embed_input_ids)
+
+    mask = torch.tensor([False, True, True, False, False])
+    media = [torch.full((2, 4), 9.0)]
+    input_ids = torch.zeros(8, dtype=torch.int32)
+
+    # Default off -> unpadded (2, 4) passed through.
+    monkeypatch.delenv("VLLM_TPU_PAD_MM_EMBEDDINGS", raising=False)
+    _, out_off = runner._get_model_inputs(input_ids, (media, mask))
+    assert seen_shapes == [(2, 4)]
+
+    # Opt-in on (row_handles inactive) -> padded to bucket (8, 4), bit-exact.
+    monkeypatch.setenv("VLLM_TPU_PAD_MM_EMBEDDINGS", "1")
+    runner._unfenced_h2d_sources.clear()
+    _, out_on = runner._get_model_inputs(input_ids, (media, mask))
+    assert seen_shapes == [(2, 4), (8, 4)]
+    assert torch.equal(out_on, out_off)
+
+    # Opt-in on with row_handles=True -> skips bucket padding cleanly.
+    mgr = object.__new__(MMEncoderManager)
+    mgr.row_handles = True
+    runner.encoder_cudagraph_manager = mgr
+    runner._unfenced_h2d_sources.clear()
+    _, out_skip = runner._get_model_inputs(input_ids, (media, mask))
+    assert seen_shapes == [(2, 4), (8, 4), (2, 4)]
+    assert torch.equal(out_skip, out_off)
+
+
+def test_precompile_padded_mm_merges_respects_flag_row_handles_and_deepstack(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """`_precompile_padded_mm_merges` is a no-op when disabled or when
+    `row_handles` is active, and warms every token bucket (clearing deepstack
+    state) when VLLM_TPU_PAD_MM_EMBEDDINGS=1 without row handles."""
+    import vllm_torchtpu.runner.tpu_runner as tr_mod
+    from vllm_torchtpu.runner.mm_encoder_manager import MMEncoderManager
+
+    warmed: list[tuple[int, tuple[int, ...]]] = []
+    cleared: list[int] = []
+    fences = [0, 0]
+
+    def embed_input_ids(input_ids, multimodal_embeddings=None, *, is_multimodal=None):
+        assert multimodal_embeddings is not None
+        warmed.append((input_ids.shape[0], tuple(multimodal_embeddings[0].shape)))
+        return torch.zeros(input_ids.shape[0], 8)
+
+    runner = object.__new__(TPUModelRunner)
+    runner.supports_mm_inputs = True
+    runner._pp_is_first = True
+    runner.encoder_cudagraph_manager = None
+    runner.device = torch.device("cpu")
+    runner.dtype = torch.bfloat16
+    runner.num_tokens_paddings = [4, 8]
+    runner._unfenced_h2d_sources = []
+    runner.model_config = SimpleNamespace(get_hidden_size=lambda: 8)
+    runner.model = SimpleNamespace(
+        embed_input_ids=embed_input_ids,
+        _clear_deepstack_input_embeds=cleared.append,
+    )
+    monkeypatch.setattr(
+        runner,
+        "_wait_input_staging_fence",
+        lambda: fences.__setitem__(0, fences[0] + 1),
+    )
+    monkeypatch.setattr(
+        runner,
+        "_record_input_staging_fence",
+        lambda: fences.__setitem__(1, fences[1] + 1),
+    )
+    monkeypatch.setattr(tr_mod, "synchronize_tensors", lambda *a, **kw: None)
+
+    monkeypatch.delenv("VLLM_TPU_PAD_MM_EMBEDDINGS", raising=False)
+    runner._precompile_padded_mm_merges()
+    assert warmed == [] and cleared == []
+
+    monkeypatch.setenv("VLLM_TPU_PAD_MM_EMBEDDINGS", "1")
+    mgr = object.__new__(MMEncoderManager)
+    mgr.row_handles = True
+    runner.encoder_cudagraph_manager = mgr
+    runner._precompile_padded_mm_merges()
+    assert warmed == [] and cleared == []
+
+    runner.encoder_cudagraph_manager = None
+    runner._precompile_padded_mm_merges()
+    assert warmed == [(4, (4, 8)), (8, (8, 8))]
+    assert cleared == [4, 8]
+    assert fences == [2, 2]
+
+
 @pytest.mark.parametrize("fatal", [False, True])
 def test_spec_warmup_failure_hook_decides_whether_to_raise(fatal):
     spec = FullAttentionSpec(
