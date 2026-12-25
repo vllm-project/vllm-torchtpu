@@ -15,6 +15,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import mosaic
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
@@ -205,6 +206,11 @@ def ragged_gather_reduce_v2(
             use_tc_tiling_on_sc=True,
             disable_bounds_checks=True,
             needs_layout_passes=False,
+            # libtpu >= 0.0.51 defaults SparseCore custom kernels to O2
+            # (https://github.com/jax-ml/jax/issues/43276), disabling inner-loop
+            # unrolling/pipelining in col_loop. Remove once SparseCore defaults
+            # back to O3.
+            opt_level=mosaic.OptLevel.O3,
         ),
         scratch_types=(memory_ref.ScratchRef.create_scratch_types(cfg),),
         mesh=vector_mesh,

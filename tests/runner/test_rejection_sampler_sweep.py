@@ -92,6 +92,11 @@ def _logits(dummy_logits, bonus_logits_indices, target_logits_indices):
     return bonus_logits_indices, dummy_logits
 
 
+def _argmax(dummy_logits, bonus_logits_indices, target_logits_indices):
+    # target_logits_indices has the same [num_tokens] shape as target_argmax.
+    return bonus_logits_indices, target_logits_indices
+
+
 def _runner():
     runner = SimpleNamespace(
         _is_async_drafter=True,
@@ -103,7 +108,7 @@ def _runner():
         vocab_size=4,
         _hidden_states_dtype=torch.float32,
         device="cpu",
-        spec_bonus_and_target_logits=_logits,
+        spec_bonus_and_target_logits=_argmax,
         spec_gather_bonus_and_target_logits=_logits,
         _precompile_timed=lambda name: contextlib.nullcontext(),
         # The greedy top-token verify and top-k candidate warmups are off,
@@ -133,10 +138,10 @@ def _sweep(monkeypatch, flag, rank=3):
         monkeypatch.setenv(FLAG, flag)
     runner, calls = _runner()
     TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
-    # Each warmup shape runs the greedy verify path and the non-greedy one with
-    # and without top-k/top-p.
-    assert calls[::3] == calls[1::3] == calls[2::3]
-    return calls[::3]
+    # Each warmup shape runs both greedy verify paths (target_argmax and
+    # masked target_logits) and the non-greedy path with and without top-k/top-p.
+    assert calls[::4] == calls[1::4] == calls[2::4] == calls[3::4]
+    return calls[::4]
 
 
 # The reachable (padded_logits_length, padded_num_reqs) pairs for these
@@ -266,10 +271,13 @@ def test_top_token_verify_sweep_warms_every_verify_shape(monkeypatch):
     )
     TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
     stock_calls = len(sampler.calls)
+    stock_inputs = len(sampler.inputs)
     TPUModelRunner._precompile_top_token_verify_sweep(runner)  # type: ignore[arg-type]
     assert sampler.calls[stock_calls:] == PAIRS
-    stock_dtypes = {d for top, d in sampler.inputs if not top}
-    top_dtypes = [d for top, d in sampler.inputs if top]
+    stock_dtypes = {d for _, d in sampler.inputs[:stock_inputs]}
+    top_inputs = sampler.inputs[stock_inputs:]
+    assert all(uses_argmax for uses_argmax, _ in top_inputs)
+    top_dtypes = [d for _, d in top_inputs]
     assert len(stock_dtypes) == 1 and len(top_dtypes) == len(PAIRS)
     assert set(top_dtypes) == stock_dtypes
     assert heads == [
@@ -404,8 +412,9 @@ def test_rotated_sweep_holds_no_collective(
     # Each shape compiles the random path with and without top-k/top-p, plus
     # the top-k candidate variant when that path is on; each again with q
     # under a probabilistic drafter.
-    shapes = len(sampler_graphs["_greedy_rejection_sample_with_segment"])
+    shapes = len(sampler_graphs["_greedy_rejection_sample_from_argmax"])
     assert shapes > 0
+    assert len(sampler_graphs["_greedy_rejection_sample_with_segment"]) == shapes
     variants = 3 if optional_paths else 2
     passes = 2 if probabilistic else 1
     assert len(sampler_graphs["_random_rejection_sample_with_segment"]) == (

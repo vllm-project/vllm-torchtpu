@@ -23,6 +23,7 @@ VMEM limits or TPU timing.
 """
 
 import contextlib
+import functools
 import io
 import json
 import math
@@ -84,9 +85,10 @@ OUTLIER = 2.0**20
 # activations, i.e. the kernel's FP8 activations and bf16 roundings: measured
 # rel-L2 0.044 to 0.046 and cos >= 0.9989 on these inputs.
 TOLERANCE = dict(rel_l2=0.06, cos=0.998)
-# Kernel vs _expected, the same arithmetic in plain JAX ops: measured rel-L2
-# 0 to 5e-5 (a few elements one bf16 ulp apart); one scale per row of the
-# routed x instead of per 512 columns gives 0.19 on the outlier case.
+# Kernel vs _expected, the same arithmetic in plain JAX ops: jitted _expected
+# matches bit-for-bit (measured rel-L2 = 0.0) under
+# --xla_allow_excess_precision=false; one scale per row of the routed x
+# instead of per 512 columns gives 0.19 on the outlier case.
 EXPECTED_REL_L2 = 1e-3
 
 
@@ -364,50 +366,68 @@ def _gmm_v2_quantize(x, width=Q_BLOCK):
     return blocks
 
 
-def _expected(x, scores, bias, n_valid, ranks, c, *, x_block=Q_BLOCK):
-    """The kernel's arithmetic in plain JAX ops run one at a time (so bf16 is
-    rounded after every op), each part as the path it replaces computes it:
-    routing as select_experts (top-k of scores + bias; the picked unbiased
-    scores over their pick-order sum, in bf16); the routed gate_up as gmm_v2
-    (x quantized per row per x_block columns; per block a partial product
-    rounded to bf16, times the block's scales, then the weight scales in
-    bf16, summed in bf16; SiLU(gate) * up in bf16); the second matmul with
-    the intermediate times the route weight quantized to FP8 per row; the
-    shared expert as xla_quantized_matmul twice around SiluAndMul; shared +
-    scale * routed in bf16; the f32 sum of the ranks' bf16 partials in rank
-    order, in bf16, as all_reduce. x_block=h is the per-row control."""
-    i, fs = c["i"], c["fs"]
-    _, ids = jax.lax.top_k(scores + bias, c["topk"])
+@functools.partial(jax.jit, static_argnames=("num_experts", "topk", "x_block"))
+def _expected_inputs(x, scores, bias, *, num_experts, topk, x_block):
+    _, ids = jax.lax.top_k(scores + bias, topk)
     picked = jnp.take_along_axis(scores, ids, axis=-1)
     wsum = picked[:, :1]
-    for j in range(1, c["topk"]):
+    for j in range(1, topk):
         wsum = wsum + picked[:, j : j + 1]
     # select_experts' clamp(sum, min=1e-20).
     w = (picked / jnp.maximum(wsum, 1e-20)).astype(BF16).astype(F32)
-    coef = jnp.sum(jax.nn.one_hot(ids, c["e"], dtype=F32) * w[..., None], axis=1)
+    coef = jnp.sum(jax.nn.one_hot(ids, num_experts, dtype=F32) * w[..., None], axis=1)
     blocks = _gmm_v2_quantize(x, x_block)
+    return coef, blocks
+
+
+@jax.jit
+def _expected_rank(x, coef, blocks, rank_weights):
+    w13, w2, s13, s2, sw13, ss13, sw2, ss2 = rank_weights
+    num_experts = w13.shape[0]
+    inter = w13.shape[2] // 2
+    shared_inter = sw13.shape[1] // 2
+    x_block = x.shape[1] // len(blocks)
+    routed = jnp.zeros(x.shape, F32)
+    for e in range(num_experts):
+        acc = jnp.zeros((x.shape[0], 2 * inter), BF16)
+        for b, (q, scale) in enumerate(blocks):
+            rows = slice(b * x_block, (b + 1) * x_block)
+            part = jnp.matmul(q, w13[e, rows], preferred_element_type=F32)
+            acc = acc + part.astype(BF16) * scale * s13[e, 0].astype(BF16)
+        act = jax.nn.silu(acc[:, :inter]) * acc[:, inter:]
+        coeff = coef[:, e : e + 1]
+        mid = jnp.where(coeff != 0, act.astype(F32) * coeff, 0.0)
+        ms = jnp.max(jnp.abs(mid), axis=1, keepdims=True) / FP8_MAX
+        mq = (mid * jnp.where(ms == 0, 0.0, 1.0 / ms)).astype(F8)
+        for n in range(0, x.shape[1], 512):
+            cols = slice(n, n + 512)
+            y = jnp.matmul(mq, w2[e][:, cols], preferred_element_type=F32)
+            routed = routed.at[:, cols].add(y * s2[e, 0, :, cols] * ms)
+    gate_up = xla_quantized_matmul(x, sw13, ss13)
+    act = jax.nn.silu(gate_up[:, :shared_inter].astype(F32)).astype(BF16)
+    shared = xla_quantized_matmul(act * gate_up[:, shared_inter:], sw2, ss2)
+    return (shared + routed.astype(BF16) * ROUTED_SCALE).astype(F32)
+
+
+def _expected(x, scores, bias, n_valid, ranks, c, *, x_block=Q_BLOCK):
+    """The kernel's arithmetic in plain JAX ops (jitted under
+    --xla_allow_excess_precision=false so XLA:CPU matches the interpreted
+    kernel's constant-division lowering and bf16 roundings), each part as the
+    path it replaces computes it: routing as select_experts (top-k of scores +
+    bias; the picked unbiased scores over their pick-order sum, in bf16); the
+    routed gate_up as gmm_v2 (x quantized per row per x_block columns; per
+    block a partial product rounded to bf16, times the block's scales, then the
+    weight scales in bf16, summed in bf16; SiLU(gate) * up in bf16); the second
+    matmul with the intermediate times the route weight quantized to FP8 per
+    row; the shared expert as xla_quantized_matmul twice around SiluAndMul;
+    shared + scale * routed in bf16; the f32 sum of the ranks' bf16 partials in
+    rank order, in bf16, as all_reduce. x_block=h is the per-row control."""
+    coef, blocks = _expected_inputs(
+        x, scores, bias, num_experts=c["e"], topk=c["topk"], x_block=x_block
+    )
     total = None
-    for w13, w2, s13, s2, sw13, ss13, sw2, ss2 in ranks:
-        routed = jnp.zeros(x.shape, F32)
-        for e in range(c["e"]):
-            acc = jnp.zeros((x.shape[0], 2 * i), BF16)
-            for b, (q, scale) in enumerate(blocks):
-                rows = slice(b * x_block, (b + 1) * x_block)
-                part = jnp.matmul(q, w13[e, rows], preferred_element_type=F32)
-                acc = acc + part.astype(BF16) * scale * s13[e, 0].astype(BF16)
-            act = jax.nn.silu(acc[:, :i]) * acc[:, i:]
-            coeff = coef[:, e : e + 1]
-            mid = jnp.where(coeff != 0, act.astype(F32) * coeff, 0.0)
-            ms = jnp.max(jnp.abs(mid), axis=1, keepdims=True) / FP8_MAX
-            mq = (mid * jnp.where(ms == 0, 0.0, 1.0 / ms)).astype(F8)
-            for n in range(0, x.shape[1], 512):
-                cols = slice(n, n + 512)
-                y = jnp.matmul(mq, w2[e][:, cols], preferred_element_type=F32)
-                routed = routed.at[:, cols].add(y * s2[e, 0, :, cols] * ms)
-        gate_up = xla_quantized_matmul(x, sw13, ss13)
-        act = jax.nn.silu(gate_up[:, :fs].astype(F32)).astype(BF16)
-        shared = xla_quantized_matmul(act * gate_up[:, fs:], sw2, ss2)
-        partial = (shared + routed.astype(BF16) * ROUTED_SCALE).astype(F32)
+    for rank_weights in ranks:
+        partial = _expected_rank(x, coef, blocks, rank_weights)
         total = partial if total is None else total + partial
     return np.asarray(total.astype(BF16)[:n_valid]).astype(np.float32)
 
