@@ -216,6 +216,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_PRECOMPILE_PEER_REPLAY",
     "TPU_PRECOMPILE_PEER_WAIT_S",
     "TPU_PRECOMPILE_TRACE_FIRST",
+    "TPU_PRECOMPILE_REPLICA_SHARE",
+    "TPU_PRECOMPILE_MAX_COMPILES_PER_HOST",
     # KV-transfer wiring: transport selector, ports, staging leases, and
     # Stage-3 timeouts/probes. Same reasoning as the Raiden group above.
     # Every registry entry not named here joins the cache key, so omitting

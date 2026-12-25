@@ -139,6 +139,8 @@ if TYPE_CHECKING:
     TPU_PRECOMPILE_PEER_REPLAY: bool = False
     TPU_PRECOMPILE_PEER_WAIT_S: float = 600.0
     TPU_PRECOMPILE_TRACE_FIRST: bool = False
+    TPU_PRECOMPILE_REPLICA_SHARE: bool = False
+    TPU_PRECOMPILE_MAX_COMPILES_PER_HOST: int = 0
     VLLM_TPU_RELOAD_COMPILED_EXECUTABLE: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
@@ -1033,6 +1035,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # before the next group is even traced, so the groups run one after
     # another and most ranks wait. Needs TPU_PARALLEL_PRECOMPILE.
     "TPU_PRECOMPILE_TRACE_FIRST": env_bool("TPU_PRECOMPILE_TRACE_FIRST", default=False),
+    # Under TPU_PRECOMPILE_PEER_REPLAY (static scheduler), deal the buckets over
+    # every host of the world group instead of within each host, and send each
+    # artifact to the other hosts over gloo, so a bucket is compiled once per
+    # replica rather than once per host (compilation/replica_share.py).
+    "TPU_PRECOMPILE_REPLICA_SHARE": env_bool(
+        "TPU_PRECOMPILE_REPLICA_SHARE", default=False
+    ),
+    # Under TPU_PRECOMPILE_REPLICA_SHARE, at most this many ranks of a host
+    # compile at once (0: one per bucket the host owns).
+    "TPU_PRECOMPILE_MAX_COMPILES_PER_HOST": env_nonnegative_int(
+        "TPU_PRECOMPILE_MAX_COMPILES_PER_HOST", 0
+    ),
     # Temporary opt-in workaround: reloads each newly compiled PJRT executable
     # from its serialized artifact to free compile-only host DRAM, until
     # torch_tpu / libtpu release that metadata natively. Mechanism:

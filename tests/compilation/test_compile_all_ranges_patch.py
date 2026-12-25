@@ -1165,3 +1165,27 @@ def test_agree_all_ranks_returns_the_min_over_the_ranks(monkeypatch, peer_vote):
     assert tpu_compiler.agree_all_ranks(True) is bool(peer_vote)
     assert tpu_compiler.agree_all_ranks(False) is False
     assert ops == [dist.ReduceOp.MIN, dist.ReduceOp.MIN]
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_replica_share_takes_over_the_host_deal(
+    compile_all_ranges, monkeypatch, shared
+):
+    """TPU_PRECOMPILE_REPLICA_SHARE hands the ranges to replica_share, and
+    falls back to the per-host deal when it does not recognize the layout."""
+    from vllm_torchtpu.compilation import replica_share
+
+    monkeypatch.setenv("TPU_PRECOMPILE_REPLICA_SHARE", "1")
+    seen = []
+
+    def compile_ranges(pairs, compile_entry, run_id=None):
+        seen.append(sorted(e.compile_range.end for _, e in pairs))
+        return shared
+
+    monkeypatch.setattr(replica_share, "compile_ranges", compile_ranges)
+    calls = _compile(compile_all_ranges, monkeypatch, 0)
+    assert seen == [SIZES]
+    if shared:
+        assert calls == []
+    else:
+        assert _owned(calls) == [4096]
