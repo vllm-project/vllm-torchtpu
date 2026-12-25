@@ -1284,7 +1284,15 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
                 input_ids,
                 topk_weights_float32=self._tpu_topk_weights_float32,
             )
-            return routing_moe(self, layer, x, topk_weights, topk_ids)
+            return routing_moe(
+                self,
+                layer,
+                x,
+                topk_weights,
+                topk_ids,
+                w13_scale=layer.w13_weight_scale_inv,
+                w2_scale=layer.w2_weight_scale_inv,
+            )
         from vllm_torchtpu.layers.adapter.moe_tp_decode import (
             moe_tp_decode_forward,
             moe_tp_decode_supported,

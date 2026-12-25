@@ -3276,3 +3276,7 @@ def test_default_runai_streamer_memory_limit_survives_dp_collapse_reentry(
     with _device_left_unset():
         TpuPlatform.check_and_update_config(vllm_config)
     assert vllm_config.additional_config == {TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY: 5 << 30}
+
+
+def test_additional_env_vars_includes_routing_moe():
+    assert "TPU_USE_ROUTING_MOE" in TpuPlatform.additional_env_vars

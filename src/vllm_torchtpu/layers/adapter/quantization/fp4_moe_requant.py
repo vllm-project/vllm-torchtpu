@@ -102,8 +102,8 @@ def refuse_adaptive_fused_moe(requant_dtype_name: str) -> None:
 
 
 def refuse_routing_moe(requant_dtype_name: str) -> None:
-    """Raise: TPU_USE_ROUTING_MOE fails a layer it can't run rather than
-    falling back, and its kernel takes FP8 experts only."""
+    """Raise: TPU_USE_ROUTING_MOE does not serve FP4-requantized experts on
+    the FP8 MoE method; fail rather than falling back to GMM."""
     raise ValueError(
         f"TPU_USE_ROUTING_MOE does not support MOE_REQUANTIZE_WEIGHT_DTYPE="
         f"{requant_dtype_name} experts; unset TPU_USE_ROUTING_MOE to run these "
