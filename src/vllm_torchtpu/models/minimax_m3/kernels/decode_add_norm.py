@@ -11,8 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""A decode step's residual add + Gemma RMSNorm in one pass over rows held in
-VMEM (TPU_MINIMAX_M3_DECODE_ADD_NORM).
+"""A decode step's residual add + Gemma RMSNorm in one pass over rows in VMEM
+(TPU_MINIMAX_M3_DECODE_ADD_NORM): held whole up to `MAX_ROWS`, as pipelined
+row blocks above.
 
 ``x [T, H]`` and ``residual [T, H]`` bf16, ``weight [H]`` the f32 Gemma weight
 (``1 + w``). Returns the normed rows and the new residual, both bf16, with the
@@ -37,9 +38,21 @@ from jax.experimental.pallas import tpu as pltpu
 # of squares and operands well inside the vreg file.
 ROW_BLOCK = 16
 LANE_CHUNK = 1024
-# Every operand is held whole in VMEM and the row blocks are unrolled: a
-# decode-sized step only.
+# Up to this many rows every operand is held whole in VMEM and the row blocks
+# are unrolled; larger steps (up to `MAX_GRID_ROWS`) run a grid of blocks of
+# at most `GRID_ROWS` rows (`grid_rows`), each copied in and out by the
+# pipeline.
 MAX_ROWS = 256
+GRID_ROWS = 128
+MAX_GRID_ROWS = 512
+
+
+def grid_rows(rows: int) -> int:
+    """The grid's block for a step above `MAX_ROWS`: the largest multiple of
+    `ROW_BLOCK` up to `GRID_ROWS` that divides ``rows``."""
+    return max(b for b in range(ROW_BLOCK, GRID_ROWS + 1, ROW_BLOCK) if rows % b == 0)
+
+
 # The decoder layer's norms the kernel can stand in for.
 NORMS = ("input_layernorm", "post_attention_layernorm")
 
@@ -80,14 +93,16 @@ def _kernel(eps, res_hbm, x_ref, r_ref, w_ref, normed_ref, res_out, *scratch):
 
 def applies(rows: int, hidden: int) -> bool:
     """Whether `add_norm` takes a ``[rows, hidden]`` step."""
-    return rows <= MAX_ROWS and rows % ROW_BLOCK == 0 and hidden % LANE_CHUNK == 0
+    if hidden % LANE_CHUNK:
+        return False
+    return rows % ROW_BLOCK == 0 and rows <= MAX_GRID_ROWS
 
 
 def parse_spec(spec: str) -> dict[str, tuple[int, int]]:
     """TPU_MINIMAX_M3_DECODE_ADD_NORM (``name@lo-hi`` entries, "," or ";"
     separated, ``name`` one of `NORMS`) as {norm name: (lo, hi)} token ranges.
 
-    ``lo < hi <= MAX_ROWS``: the forward compares the traced token count with
+    ``lo < hi <= MAX_GRID_ROWS``: the forward compares the traced token count with
     the range, and a single-size range (``lo == hi``) would specialize the
     dynamic token dimension to one value, which the compile refuses."""
     out = {}
@@ -98,10 +113,10 @@ def parse_spec(spec: str) -> dict[str, tuple[int, int]]:
         name, at, span = entry.partition("@")
         lo, dash, hi = span.partition("-")
         ok = name in NORMS and at and dash and lo.isdigit() and hi.isdigit()
-        if not ok or not int(lo) < int(hi) <= MAX_ROWS:
+        if not ok or not int(lo) < int(hi) <= MAX_GRID_ROWS:
             raise ValueError(
                 f"TPU_MINIMAX_M3_DECODE_ADD_NORM entry {entry!r} is not name@lo-hi "
-                f"with name in {NORMS} and lo < hi <= {MAX_ROWS}"
+                f"with name in {NORMS} and lo < hi <= {MAX_GRID_ROWS}"
             )
         out[name] = (int(lo), int(hi))
     return out
@@ -118,10 +133,31 @@ def add_norm(
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """(rms_norm(bf16(x + residual)) * weight, bf16(x + residual)), every
-    operand in VMEM; with ``residual_to_hbm`` the new residual is written to
-    HBM by the kernel itself (XLA would evict it there across the MoE)."""
+    operand in VMEM up to `MAX_ROWS` rows, else in pipelined row blocks
+    (`grid_rows`); with ``residual_to_hbm`` (up to `MAX_ROWS`) the new residual
+    is written to HBM by the kernel itself (XLA would evict it there across
+    the MoE)."""
     rows, hidden = x.shape
     assert applies(rows, hidden), (rows, hidden)
+    w = weight.reshape(1, hidden).astype(jnp.float32)
+    if rows > MAX_ROWS:
+        # Blocks of rows through the pipeline (the residual goes out as a
+        # pipelined block already, so residual_to_hbm has nothing to add).
+        block_rows = grid_rows(rows)
+        block = pl.BlockSpec((block_rows, hidden), lambda i: (i, 0))
+        return pl.pallas_call(
+            functools.partial(_kernel, eps, False),
+            grid=(rows // block_rows,),
+            in_specs=[block, block, pl.BlockSpec((1, hidden), lambda i: (0, 0))],
+            out_specs=[block, block],
+            out_shape=[jax.ShapeDtypeStruct((rows, hidden), jnp.bfloat16)] * 2,
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("arbitrary",),
+                vmem_limit_bytes=2 * 4 * block_rows * hidden * 2 + (8 << 20),
+            ),
+            interpret=interpret,
+            name="minimax_m3_decode_add_norm",
+        )(x, residual, w)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     row_bytes = rows * hidden * 2
     res_spec, scratch = vmem, []
@@ -139,4 +175,4 @@ def add_norm(
         ),
         interpret=interpret,
         name="minimax_m3_decode_add_norm",
-    )(x, residual, weight.reshape(1, hidden).astype(jnp.float32))
+    )(x, residual, w)

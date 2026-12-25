@@ -1295,8 +1295,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # over VMEM rows (models/minimax_m3/kernels/decode_add_norm.py) instead of
     # XLA's fusions: "name@lo-hi" entries ("," or ";" separated), name one of
     # the decoder layer's input_layernorm / post_attention_layernorm, lo-hi
-    # the step's token range, lo < hi (e.g. "post_attention_layernorm@65-128":
-    # a single-size range would specialize the traced token count).
+    # the step's token range, lo < hi <= 512 (e.g.
+    # "post_attention_layernorm@65-128": a single-size range would specialize
+    # the traced token count); above 256 rows the kernel runs a grid of
+    # 128-row blocks.
     "TPU_MINIMAX_M3_DECODE_ADD_NORM": env_str("TPU_MINIMAX_M3_DECODE_ADD_NORM", ""),
     # With TPU_MINIMAX_M3_DECODE_ADD_NORM: the kernel writes the new residual
     # to HBM itself, block by block under its own compute, instead of handing

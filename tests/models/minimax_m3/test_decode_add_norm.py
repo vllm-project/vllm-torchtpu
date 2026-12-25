@@ -57,7 +57,7 @@ def _ulps(a, b):
 
 
 @pytest.mark.parametrize("res_hbm", [False, True])
-@pytest.mark.parametrize("rows", [16, 96, 128])
+@pytest.mark.parametrize("rows", [16, 96, 128, 352, 512])
 def test_matches_ir_provider(rows, res_hbm):
     x, r, w = _case(rows, 6144, rows)
     normed, res = decode_add_norm.add_norm(
@@ -83,6 +83,9 @@ def test_applies_only_to_whole_tiles():
     assert decode_add_norm.applies(96, 6144)
     assert not decode_add_norm.applies(8, 6144)
     assert not decode_add_norm.applies(96, 6000)
+    assert decode_add_norm.applies(512, 6144)  # four 128-row grid blocks
+    assert decode_add_norm.applies(448, 6144)  # four 112-row grid blocks
+    assert not decode_add_norm.applies(520, 6144)
     assert not decode_add_norm.applies(8192, 6144)
 
 
@@ -100,7 +103,7 @@ def test_parse_spec():
         "post_attn_layernorm@96-96",
         "input_layernorm@96-64",
         "input_layernorm@96-96",
-        "input_layernorm@96-512",
+        "input_layernorm@96-1024",
         "@1-2",
     )
     for bad in bad_specs:
