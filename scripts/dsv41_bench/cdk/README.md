@@ -38,8 +38,8 @@ CLUSTER=cloud-tpu-shared-capacity-cdk K_P=3 K_D=2 CLIENT_POD=1 D_TOPO=dp16 PHASE
 ```
 
 Users and slots are per D. Each D has its own proxy, client and half of the P ranks, and prints its
-own summary row (`d0/`, `d1/`), scored on 14 chips. Expected (3600 s): 1,259 at x 157.2 and 1,246 at
-x 156.6, errors 0.06% and 0.09%; 1,252 for the 28 chips together.
+own summary row (`d0/`, `d1/`), scored on 14 chips. Expected (3600 s): 1,274 at x 174.2 and 1,272 at
+x 172.1, errors 0.12% and 0.14%; 1,273 for the 28 chips together.
 
 The first P host runs the proxy over every P host's ranks and the client; the others only serve.
 `CLIENT_POD=1` gives the proxy and client a host of their own (at 1,024 users they needed ~75 GiB,
