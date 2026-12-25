@@ -17,7 +17,8 @@
 and loads them back on a later prefix hit. It is vLLM's
 `SimpleCPUOffloadConnector` with a TPU worker:
 
-- Scheduler side (unchanged upstream logic): a CPU `BlockPool` and a KV cache
+- Scheduler side (upstream logic, with a victim store policy in lazy mode, see
+  `TPUHostPrefixScheduler`): a CPU `BlockPool` and a KV cache
   coordinator mirror the device KV cache configuration with more blocks. Every
   KV cache group that takes part in device prefix caching takes part in the
   host tier in the same way, so a host hit restores exactly the blocks a
@@ -88,7 +89,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector i
     DEFAULT_CPU_CAPACITY_BYTES,
     SimpleCPUOffloadConnector,
 )
-from vllm.v1.kv_cache_interface import FullAttentionSpec, UniformTypeKVCacheSpecs
+from vllm.utils.math_utils import cdiv
+from vllm.v1.kv_cache_interface import (
+    CircularBufferSpec,
+    FullAttentionSpec,
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+)
 from vllm.v1.simple_kv_offload import manager as _simple_manager
 from vllm.v1.simple_kv_offload.manager import SimpleCPUOffloadScheduler
 from vllm.v1.simple_kv_offload.metadata import (
@@ -158,12 +165,78 @@ def _accept_uniform_full_attention():
         _simple_manager.FullAttentionSpec = original
 
 
+def victim_window_blocks(
+    kv_cache_config: KVCacheConfig, vllm_config: VllmConfig
+) -> int:
+    """Blocks at the head of the device free queue the host tier keeps stored.
+
+    Every group draws its blocks from the one device pool, prefix-cacheable or
+    not: DeepSeek-V4.1's bounded-replay sliding-window groups take about
+    mnbt / 64 blocks each per step. Upstream's lazy target counts
+    prefix-cacheable groups only (32 blocks for DeepSeek-V4.1 against ~540 per
+    step), so the device allocator evicts blocks the host was never offered.
+    4x a step rather than upstream's 2x: a host load or a long prompt's first
+    chunk takes more than one step's blocks at once.
+    """
+    sched = vllm_config.scheduler_config
+    per_step = 0
+    for group in kv_cache_config.kv_cache_groups:
+        spec = group.kv_cache_spec
+        if isinstance(spec, CircularBufferSpec):
+            per_step += sched.max_num_seqs
+            continue
+        per_step += cdiv(sched.max_num_batched_tokens, spec.block_size)
+        per_step += sched.max_num_seqs
+        if isinstance(spec, SlidingWindowSpec):
+            per_step += cdiv(spec.sliding_window, spec.block_size)
+    return 4 * per_step
+
+
 class TPUHostPrefixScheduler(SimpleCPUOffloadScheduler):
-    """Upstream scheduler-side manager, accepting wrapped full-attention groups."""
+    """Upstream scheduler-side manager, accepting wrapped full-attention groups.
+
+    In lazy mode the host is a victim tier: each step stores the cached blocks
+    among the next `victim_window_blocks` the device allocator will reuse (the
+    head of its free queue) and puts them back at the head once stored, so the
+    host holds what HBM evicts. Upstream's lazy walk instead advances a cursor
+    toward the tail and frees stored blocks to the tail, which stores every
+    cached block about one HBM residency before HBM evicts it; with a host pool
+    smaller than HBM, the host copy is gone by then and is never loaded.
+    """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         with _accept_uniform_full_attention():
             super().__init__(*args, **kwargs)
+        if self._lazy_mode:
+            self._target_free = victim_window_blocks(
+                self.kv_cache_config, self.vllm_config
+            )
+
+    def _prepare_lazy_store_specs(self):
+        gpu_pool = self._gpu_block_pool
+        if gpu_pool is None or self._target_free <= 0:
+            return [], [], [], None
+        cpu_pool = self.cpu_block_pool
+        host_held = cpu_pool.cached_block_hash_to_block.get_one_block
+        num_cpu_free = cpu_pool.get_num_free_blocks()
+        gpu_ids: list[int] = []
+        for covered, block in enumerate(
+            gpu_pool.free_block_queue.iter_blocks_after(None)
+        ):
+            if covered >= self._target_free or len(gpu_ids) >= num_cpu_free:
+                break
+            if (
+                block.block_hash is not None
+                and not block.is_null
+                and host_held(block.block_hash) is None
+            ):
+                gpu_ids.append(block.block_id)
+        if not gpu_ids:
+            return [], [], [], None
+        cpu_ids = [block.block_id for block in cpu_pool.get_new_blocks(len(gpu_ids))]
+        # Held until the store completes, so the allocator cannot reuse them.
+        gpu_pool.touch([gpu_pool.blocks[block_id] for block_id in gpu_ids])
+        return gpu_ids, cpu_ids, [], None
 
     def _process_store_completion(self, gpu_block_ids, cpu_block_ids, block_meta=None):
         """Register finished stores as hittable at once.
@@ -179,6 +252,16 @@ class TPUHostPrefixScheduler(SimpleCPUOffloadScheduler):
         unwritten = self.cpu_block_pool.__dict__.get("_tpu_unwritten_block_ids")
         if unwritten:
             unwritten.difference_update(cpu_block_ids)
+        if self._lazy_mode:
+            # The base class freed them to the tail; back to the head, in the
+            # order they were taken from it.
+            pool = self._gpu_block_pool
+            queue = pool.free_block_queue
+            stored = [pool.blocks[block_id] for block_id in gpu_block_ids]
+            stored = [b for b in stored if b.ref_cnt == 0 and b.block_hash is not None]
+            for block in stored:
+                queue.remove(block)
+            queue.prepend_n(stored)
 
 
 def num_host_blocks(kv_cache_config: KVCacheConfig, cpu_capacity_bytes: int) -> int:

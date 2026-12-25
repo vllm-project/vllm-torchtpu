@@ -333,5 +333,6 @@ def uninstall() -> None:
 def install_if_enabled() -> None:
     from vllm_torchtpu import envs
 
-    if envs.VLLM_TPU_ASYNC_LOAD_ADMISSION:
+    # The host prefix tier's loads fill the pool without it (module docstring).
+    if envs.VLLM_TPU_ASYNC_LOAD_ADMISSION or envs.VLLM_TPU_HOST_PREFIX_TIER_BYTES:
         install()

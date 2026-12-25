@@ -1826,14 +1826,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sliding-window blocks of loaded requests correctly, admit a load only
     # with room for the request's next chunk, and release the blocks of a
     # loaded request when no request can run. 0 (the default) keeps the
-    # upstream behavior.
+    # upstream behavior unless VLLM_TPU_HOST_PREFIX_TIER_BYTES is set.
     "VLLM_TPU_ASYNC_LOAD_ADMISSION": env_bool(
         "VLLM_TPU_ASYNC_LOAD_ADMISSION", default=False
     ),
     # Host-DRAM prefix cache tier on a P/D prefill (offload/host_prefix_connector):
     # wraps a configured TPURaidenConnector in TPUMultiConnector with
-    # TPUHostPrefixConnector holding this many bytes per engine (DP rank). 0
-    # (the default) leaves the connector as configured.
+    # TPUHostPrefixConnector holding this many bytes per engine (DP rank), in
+    # victim mode, and turns on VLLM_TPU_ASYNC_LOAD_ADMISSION. 0 (the default)
+    # leaves the connector as configured.
     "VLLM_TPU_HOST_PREFIX_TIER_BYTES": env_nonnegative_int(
         "VLLM_TPU_HOST_PREFIX_TIER_BYTES", 0
     ),
