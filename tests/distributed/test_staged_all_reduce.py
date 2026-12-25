@@ -66,7 +66,7 @@ def test_tail_max_tokens(armed, monkeypatch):
 
 def test_tail_needs_an_armed_epsilon(armed, monkeypatch):
     x = torch.zeros(64, HIDDEN, dtype=torch.bfloat16)
-    args = (x, x, torch.zeros(HIDDEN), 1e-6, x, x)
+    args = (x, x, torch.zeros(HIDDEN), 1e-6, x, x, torch.zeros(64, dtype=torch.bool))
     with pytest.raises(RuntimeError):
         sar.staged_all_reduce_tail(RANKS, *args)
     tail_op = _Op()
@@ -170,7 +170,7 @@ def _fake_tail(rows, *, router_off=1.0):
     """A tail op computing the self-test's sums and the tail from them (as
     every rank's partials are known), router logits scaled by router_off."""
 
-    def op(x, rank, residual, norm_weight, gate_weight, shared_gate_weight):
+    def op(x, rank, residual, norm_weight, gate_weight, shared_gate_weight, padding):
         hidden = x.shape[1]
         cols = np.arange(hidden)[None, :] // 128
         total = (

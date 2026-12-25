@@ -96,7 +96,8 @@ def _check_tail_in_process() -> None:
 
     from vllm_torchtpu.kernels.collectives import staged_tp32
 
-    rows, hidden, experts, eps = 16, 4096, 128, 1e-6
+    # Two all-reduce lanes of 16 rows.
+    rows, hidden, experts, eps = 32, 4096, 128, 1e-6
     rng = np.random.default_rng(11)
     # Integer partials: their sum is exact in bf16 in any order.
     parts = rng.integers(-3, 4, size=(32, rows, hidden)).astype(np.float32)
@@ -115,17 +116,24 @@ def _check_tail_in_process() -> None:
     table, _ = staged_tp32.layout(staged_tp32.device_coords(devices))
     mesh = Mesh(np.array(jax.devices()), ("x",))
 
-    def run(norm_weight):
-        def local(t, i, x, res, nw, gw, sw):
+    def run(norm_weight, valid=None):
+        def local(t, i, x, res, nw, gw, sw, n):
             return pat.all_reduce_tail(
-                x, t[i[0]], res, nw, gw, sw.reshape(1, -1), eps=eps
+                x,
+                t[i[0]],
+                res,
+                nw,
+                gw,
+                sw.reshape(1, -1),
+                eps=eps,
+                valid_rows=None if valid is None else n,
             )
 
         f = jax.jit(
             jax.shard_map(
                 local,
                 mesh=mesh,
-                in_specs=(P(), P("x"), P("x"), P("x")) + (P(),) * 3,
+                in_specs=(P(), P("x"), P("x"), P("x")) + (P(),) * 3 + (P("x"),),
                 out_specs=(P("x"),) * 4,
                 check_vma=False,
             )
@@ -139,6 +147,7 @@ def _check_tail_in_process() -> None:
                 norm_weight,
                 gate_w,
                 sg_w,
+                jnp.full((32,), valid or 0, jnp.int32),
             )
         return [np.asarray(o.astype(jnp.float32)).reshape(32, rows, -1) for o in outs]
 
@@ -154,6 +163,14 @@ def _check_tail_in_process() -> None:
         ):
             err = _rel(got[m], ref)
             assert err <= tol, (name, m, err)
+    # 9 valid rows: the first lane's rows come out bit for bit as above; the
+    # second lane is not exchanged and adds a zero sum to the residual.
+    part = run(norm_w, valid=9)
+    for got, full in zip(part, (res, normed, logits, gate), strict=True):
+        np.testing.assert_array_equal(got[:, :16], full[:, :16])
+    res_f32 = np.asarray(residual.astype(jnp.float32))
+    for m in range(32):
+        np.testing.assert_array_equal(part[0][m, 16:], res_f32[16:])
     # Fault: the norm weight without its +1 is caught downstream.
     bad = run(norm_w - jnp.asarray(1, jnp.bfloat16))
     assert _rel(bad[1][0], want[1]) > 5e-2 and _rel(bad[2][0], want[2]) > 5e-2

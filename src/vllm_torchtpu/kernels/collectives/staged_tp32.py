@@ -203,42 +203,78 @@ def _signal_peers(row, npeer):
 def _interleave(programs):
     """Runs lane programs (generators that yield after starting each
     exchange) round-robin, so one lane's transfers are in flight while
-    another waits and sums. Returns every send they started."""
-    sends = []
-    live = list(programs)
+    another waits and sums. Returns the sends each program started."""
+    programs = list(programs)
+    sends = [[] for _ in programs]
+    live = list(range(len(programs)))
     while live:
-        for prog in list(live):
+        for i in list(live):
             try:
-                sends.extend(next(prog))
+                sends[i].extend(next(programs[i]))
             except StopIteration:
-                live.remove(prog)
+                live.remove(i)
     return sends
 
 
-def _gather_stages(row, blocks, stages, send_sems, recv_sems):
+def _when(live, body) -> None:
+    """body() under `pl.when(live)`, or unconditionally when live is None."""
+    if live is None:
+        body()
+    else:
+        pl.when(live)(body)
+
+
+def _started(copies, live) -> list:
+    """The copies, started: each as it is built (`copies` is lazy) or, with
+    `live`, all of them under `pl.when(live)`."""
+    if live is None:
+        started = []
+        for copy in copies:
+            copy.start()
+            started.append(copy)
+        return started
+    copies = list(copies)
+
+    @pl.when(live)
+    def _():
+        for copy in copies:
+            copy.start()
+
+    return copies
+
+
+def _gather_stages(row, blocks, stages, send_sems, recv_sems, live=None):
     """Lane program of the all-gather stages over blocks(lo, n), a ref of n
     blocks from lo: this rank holds block row[0] on entry and every block on
-    exit."""
+    exit. With `live` (a traced bool, the same on every rank) the copies
+    start and are waited only where it holds; the descriptors are built
+    outside it, so the caller can wait the sends under the same condition."""
     q = row[0]
     held = 1
     for s, (g, col) in enumerate(_stage_layout(stages)[0]):
         mine = blocks((q // held) * held, held)
-        copies = []
-        for k in range(g - 1):
-            copy = pltpu.make_async_remote_copy(
-                mine,
-                mine,
-                send_sems.at[s, k],
-                recv_sems.at[s, k],
-                device_id=(row[col + k],),
-                device_id_type=_MESH,
-            )
-            copy.start()
-            copies.append(copy)
+        copies = _started(
+            (
+                pltpu.make_async_remote_copy(
+                    mine,
+                    mine,
+                    send_sems.at[s, k],
+                    recv_sems.at[s, k],
+                    device_id=(row[col + k],),
+                    device_id_type=_MESH,
+                )
+                for k in range(g - 1)
+            ),
+            live,
+        )
         yield copies
-        for k in range(g - 1):
-            some = blocks(0, held)
-            pltpu.make_async_copy(some, some, recv_sems.at[s, k]).wait()
+        some = blocks(0, held)
+
+        def receive(s=s, g=g, some=some):
+            for k in range(g - 1):
+                pltpu.make_async_copy(some, some, recv_sems.at[s, k]).wait()
+
+        _when(live, receive)
         held *= g
 
 
@@ -299,7 +335,7 @@ def _all_gather_kernel(
         for lane in range(lanes)
     ]
     if side_prog is None:
-        sends = _interleave(programs)
+        sends = sum(_interleave(programs), [])
         if perm is not None:
             for m in range(NUM_DEVICES):
                 o_ref[m] = stg[perm[m]]
@@ -309,7 +345,7 @@ def _all_gather_kernel(
             while (step := next(side_prog)) is not GATHERED:
                 yield step
 
-        sends = _interleave([*programs, side_steps()])
+        sends = sum(_interleave([*programs, side_steps()]), [])
         # Every lane has received its last stage: hand the side the blocks.
         qs = perm or tuple(range(NUM_DEVICES))
         try:
@@ -529,7 +565,11 @@ class Epilogue:
     vmem_limit_bytes: int
 
 
-def _all_reduce_kernel(row, x_ref, *refs, width, stages, lanes, epilogue=None):
+def _all_reduce_kernel(row, *refs, width, stages, lanes, valid, epilogue=None):
+    if valid:
+        n_valid, x_ref, *refs = refs
+    else:
+        n_valid, (x_ref, *refs) = None, refs
     prog = x_copy = None
     if epilogue is None:
         o_ref, rcv, rs_send, rs_recv, ag_send, ag_recv = refs
@@ -550,6 +590,16 @@ def _all_reduce_kernel(row, x_ref, *refs, width, stages, lanes, epilogue=None):
         o_ref[...] = x_ref[...]
     pl.semaphore_wait(barrier, npeer)
     r = o_ref.shape[0] // lanes
+    # Lanes holding valid rows; the others skip the exchange, their sum zero.
+    live = [None] * lanes
+    if n_valid is not None:
+        active = jnp.clip((n_valid[0] + r - 1) // r, 1, lanes)
+        live = [None] + [i < active for i in range(1, lanes)]
+        for i in range(1, lanes):
+
+            @pl.when(jnp.logical_not(live[i]))
+            def _(i=i):
+                o_ref[pl.ds(i * r, r), :] = jnp.zeros((r, o_ref.shape[1]), o_ref.dtype)
 
     def lane(i):
         rows = pl.ds(i * r, r)
@@ -560,10 +610,16 @@ def _all_reduce_kernel(row, x_ref, *refs, width, stages, lanes, epilogue=None):
             (rs_send.at[i], rs_recv.at[i], ag_send.at[i], ag_recv.at[i]),
             width=width,
             stages=stages,
+            live=live[i],
         )
 
-    for copy in _interleave(lane(i) for i in range(lanes)):
-        copy.wait_send()
+    for i, sends in enumerate(_interleave(lane(i) for i in range(lanes))):
+
+        def wait_sends(sends=sends):
+            for copy in sends:
+                copy.wait_send()
+
+        _when(live[i], wait_sends)
     if prog is not None:
         try:
             next(prog)
@@ -573,9 +629,10 @@ def _all_reduce_kernel(row, x_ref, *refs, width, stages, lanes, epilogue=None):
             raise RuntimeError("an Epilogue program yields once")
 
 
-def _all_reduce_lane(row, out, rcv, sems, *, width, stages):
+def _all_reduce_lane(row, out, rcv, sems, *, width, stages, live=None):
     """Lane program of the all-reduce of the rows out (rcv: those rows of
-    the receive slots)."""
+    the receive slots); with `live`, it moves and sums only where that holds
+    (`_gather_stages`)."""
     rs_send, rs_recv, ag_send, ag_recv = sems
     q = row[0]
     lay, npeer = _stage_layout(stages)
@@ -587,30 +644,31 @@ def _all_reduce_lane(row, out, rcv, sems, *, width, stages):
     held = NUM_DEVICES
     for s, (g, col) in enumerate(reversed(lay)):
         held //= g
-        copies = []
-        for k in range(g - 1):
-            peer_q = row[npeer + col + k]
-            copy = pltpu.make_async_remote_copy(
-                cols((peer_q // held) * held, held),
-                rcv.at[:, pl.ds(offsets[(s, k)], widths[s])],
-                rs_send.at[s, k],
-                rs_recv.at[s, k],
-                device_id=(row[col + k],),
-                device_id_type=_MESH,
-            )
-            copy.start()
-            copies.append(copy)
+        slots = [rcv.at[:, pl.ds(offsets[(s, k)], widths[s])] for k in range(g - 1)]
+        copies = _started(
+            (
+                pltpu.make_async_remote_copy(
+                    cols((row[npeer + col + k] // held) * held, held),
+                    slots[k],
+                    rs_send.at[s, k],
+                    rs_recv.at[s, k],
+                    device_id=(row[col + k],),
+                    device_id_type=_MESH,
+                )
+                for k in range(g - 1)
+            ),
+            live,
+        )
         yield copies
         mine = cols((q // held) * held, held)
-        for k in range(g - 1):
-            slot = rcv.at[:, pl.ds(offsets[(s, k)], widths[s])]
-            pltpu.make_async_copy(slot, slot, rs_recv.at[s, k]).wait()
-        _sum_into(
-            mine,
-            [mine]
-            + [rcv.at[:, pl.ds(offsets[(s, k)], widths[s])] for k in range(g - 1)],
-        )
-    yield from _gather_stages(row, cols, stages, ag_send, ag_recv)
+
+        def receive_and_sum(s=s, slots=slots, mine=mine):
+            for k, slot in enumerate(slots):
+                pltpu.make_async_copy(slot, slot, rs_recv.at[s, k]).wait()
+            _sum_into(mine, [mine, *slots])
+
+        _when(live, receive_and_sum)
+    yield from _gather_stages(row, cols, stages, ag_send, ag_recv, live)
 
 
 def _sum_into(dst, parts):
@@ -657,13 +715,16 @@ def all_reduce(
     collective_id: int = ALL_REDUCE_COLLECTIVE_ID,
     epilogue: Epilogue | None = None,
     name: str | None = None,
+    valid_rows: jax.Array | None = None,
 ):
     """The sum of this rank's x ([r, h]) over the 32 ranks of the mesh axis,
     on every rank. Call inside shard_map over that axis; row: this rank's
     int32 row of `layout(coords, stages)`. x must pass `all_reduce_fits`.
     The rows run in interleaved pipelines of `lane_rows` rows, a multiple of
     16 (bf16 row tiles); one when r does not split into them. With an
-    `epilogue`, returns its outputs (`Epilogue`)."""
+    `epilogue`, returns its outputs (`Epilogue`). valid_rows (int32 [1], the
+    same on every rank) says rows [0, n) carry tokens: only the lanes that
+    hold them are exchanged and summed, the other lanes' sums are zero."""
     width = x.shape[1] // NUM_DEVICES
     _, _, slots = _scatter_slots(stages, width)
     r = x.shape[0]
@@ -694,11 +755,12 @@ def all_reduce(
             width=width,
             stages=tuple(stages),
             lanes=lanes,
+            valid=valid_rows is not None,
             epilogue=epilogue,
         ),
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1,
+            num_scalar_prefetch=1 if valid_rows is None else 2,
             in_specs=in_specs,
             out_specs=out_specs,
             scratch_shapes=scratch,
@@ -709,4 +771,4 @@ def all_reduce(
             vmem_limit_bytes=vmem_limit,
         ),
         name=name or f"staged_all_reduce-r_{x.shape[0]}-h_{x.shape[1]}",
-    )(row, *operands)
+    )(row, *(() if valid_rows is None else (valid_rows,)), *operands)

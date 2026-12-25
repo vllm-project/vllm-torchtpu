@@ -1642,6 +1642,20 @@ def arm_shared_expert_norm(layer, eps: float) -> None:
     setattr(layer, ROUTING_MOE_SHARED_NORM_OPS_ATTR, ops)
 
 
+def padding_mask(num_tokens: int, device) -> torch.Tensor:
+    """The replicated tokens' bool padding mask `routing_moe_from_logits`
+    passes its op: the step's padding rows with TPU_MOE_SKIP_PADDED_TOKENS,
+    else none."""
+    padding = (
+        token_padding.local_padding_mask(num_tokens)
+        if envs.TPU_MOE_SKIP_PADDED_TOKENS
+        else None
+    )
+    if padding is None:
+        padding = torch.zeros(num_tokens, dtype=torch.bool, device=device)
+    return padding
+
+
 def routing_moe_from_logits(
     layer,
     hidden_states: torch.Tensor,
@@ -1658,14 +1672,7 @@ def routing_moe_from_logits(
         raise RuntimeError(
             "routing_moe_from_logits: the layer does not route in the op"
         )
-    num_tokens = hidden_states.shape[0]
-    padding = (
-        token_padding.local_padding_mask(num_tokens)
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS
-        else None
-    )
-    if padding is None:
-        padding = torch.zeros(num_tokens, dtype=torch.bool, device=hidden_states.device)
+    padding = padding_mask(hidden_states.shape[0], hidden_states.device)
     if shared is None:
         op, extra = getattr(layer, ROUTING_MOE_ROUTED_OP_ATTR), ()
     else:

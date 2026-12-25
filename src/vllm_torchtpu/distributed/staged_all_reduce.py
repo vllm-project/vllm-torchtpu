@@ -257,11 +257,14 @@ def _build_tail_op(mesh: Any, axis: str, table: np.ndarray, eps: float) -> Any:
         norm_weight: jax.Array,
         gate_weight: jax.Array,
         shared_gate_weight: jax.Array,
+        padding: jax.Array,
     ) -> tuple[jax.Array, ...]:
         rows, hidden = x.shape
         if not post_attention_tail.fits(rows, hidden, gate_weight.shape[1]):
             # `tail_max_tokens` admits only buckets the kernel takes.
             raise ValueError(f"staged_all_reduce_tail: no kernel for {rows} rows")
+        # Padding is the rows' suffix, the same on every rank (replicated).
+        valid = rows - jnp.sum(padding[:rows].astype(jnp.int32), keepdims=True)
         return tuple(
             post_attention_tail.all_reduce_tail(
                 x,
@@ -271,10 +274,11 @@ def _build_tail_op(mesh: Any, axis: str, table: np.ndarray, eps: float) -> Any:
                 gate_weight,
                 shared_gate_weight.reshape(1, hidden),
                 eps=eps,
+                valid_rows=valid,
             )
         )
 
-    specs = (P(axis),) * 3 + (P(),) * 3
+    specs = (P(axis),) * 3 + (P(),) * 3 + (P(axis),)
     out_specs = (P(axis),) * 4
     sharded = jax.shard_map(
         local, mesh=mesh, in_specs=specs, out_specs=out_specs, check_vma=False
@@ -288,8 +292,11 @@ def _build_tail_op(mesh: Any, axis: str, table: np.ndarray, eps: float) -> Any:
         norm_weight: jax.Array,
         gate_weight: jax.Array,
         shared_gate_weight: jax.Array,
+        padding: jax.Array,
     ) -> tuple[jax.Array, ...]:
-        return sharded(x, rank, residual, norm_weight, gate_weight, shared_gate_weight)
+        return sharded(
+            x, rank, residual, norm_weight, gate_weight, shared_gate_weight, padding
+        )
 
     # The exact epsilon: ops registered under one name share a dispatch entry.
     name = f"{TAIL_OP_NAME}_eps{float(eps).hex()}".replace("-", "m").replace(".", "_")
@@ -302,7 +309,7 @@ def _build_tail_op(mesh: Any, axis: str, table: np.ndarray, eps: float) -> Any:
         output_partition_specs=out_specs,
     )
 
-    def fake(x, rank, residual, norm_weight, gate_weight, sg_weight):
+    def fake(x, rank, residual, norm_weight, gate_weight, sg_weight, padding):
         rows = x.shape[0]
         return (
             torch.empty_like(x),
@@ -344,8 +351,10 @@ def arm_tail(
     replicated tokens (a bucket `tail_max_tokens` admits) with these weights
     (one layer's): integer partials and a zero residual must come out as
     their exact sum, and the norm, logits and gate within rounding of a host
-    reference. Call on every rank, outside Dynamo, on an armed group; a
-    failure raises."""
+    reference; with the rows past the first rows // 2 - 3 marked padding,
+    the valid rows' sums still exact and every other row's either exact or
+    zero (its lane skipped). Call on every rank, outside Dynamo, on an armed
+    group; a failure raises."""
     armed = _ARMED
     if armed is None:
         raise RuntimeError("staged_all_reduce_tail: the staged all-reduce is not armed")
@@ -368,21 +377,31 @@ def arm_tail(
     mine = torch.from_numpy(parts[index]).to(torch.bfloat16).to(device)
     zeros = torch.zeros_like(mine)
     norm_weight = torch.zeros(hidden, dtype=torch.bfloat16, device=device)
+    valid = max(1, rows // 2 - 3)
+    padding = torch.arange(rows, device=device) >= valid
     wrong = None
     faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
     try:
-        outs = op(
-            mine,
-            armed.rank,
-            zeros,
-            norm_weight,
-            gate_weight,
-            shared_gate_weight,
+        got, got_padded = (
+            [
+                o.to(torch.float32).cpu().numpy()
+                for o in op(
+                    mine,
+                    armed.rank,
+                    zeros,
+                    norm_weight,
+                    gate_weight,
+                    shared_gate_weight,
+                    pad,
+                )
+            ]
+            for pad in (torch.zeros_like(padding), padding)
         )
-        got = [o.to(torch.float32).cpu().numpy() for o in outs]
     finally:
         faulthandler.cancel_dump_traceback_later()
     total = parts.sum(0)
+    tail_rows = got_padded[0][valid:]
+    summed_or_zero = (tail_rows == total[valid:]).all(1) | (tail_rows == 0).all(1)
     normed = total / np.sqrt((total * total).mean(axis=1, keepdims=True) + eps)
     gate_w = gate_weight.to(torch.float32).cpu().numpy()
     sg_w = shared_gate_weight.to(torch.float32).cpu().numpy().reshape(hidden, 1)
@@ -393,6 +412,10 @@ def arm_tail(
 
     if not np.array_equal(got[0], total):
         wrong = "a wrong sum"
+    elif not (
+        np.array_equal(got_padded[0][:valid], total[:valid]) and summed_or_zero.all()
+    ):
+        wrong = "a wrong sum of the valid rows"
     elif not all(np.isfinite(g).all() for g in got):
         wrong = "a non-finite output"
     elif far(got[1], normed) or far(got[2], want[0]) or far(got[3][:, :1], want[1]):
@@ -411,14 +434,17 @@ def staged_all_reduce_tail(
     eps: float,
     gate_weight: torch.Tensor,
     shared_gate_weight: torch.Tensor,
+    padding: torch.Tensor,
 ) -> tuple[torch.Tensor, ...]:
     """`x` all-reduced over the group of `ranks` with a decode layer's
     post-attention tail as the epilogue (`post_attention_tail.
     all_reduce_tail`): (residual + sum, its RMS norm, router logits, shared
     gate on every lane of [tokens, 128]). shared_gate_weight is the gate's
     [hidden, 1] or [1, hidden] weight (the same row either way: a linear to
-    one output). The caller admits the bucket (`tail_max_tokens`) on a group
-    armed for `eps` (`arm_tail`)."""
+    one output). padding: the tokens' bool mask, a suffix of padding rows,
+    the same on every rank; only the exchange lanes holding valid rows run,
+    the others' rows add a zero sum. The caller admits the bucket
+    (`tail_max_tokens`) on a group armed for `eps` (`arm_tail`)."""
     armed = _ARMED
     op = _ARMED_TAILS.get(eps)
     if armed is None or op is None or tuple(int(r) for r in ranks) != armed.ranks:
@@ -432,4 +458,5 @@ def staged_all_reduce_tail(
         norm_weight,
         gate_weight,
         shared_gate_weight,
+        padding,
     )

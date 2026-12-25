@@ -495,7 +495,7 @@ def test_tail_and_sharded_traces_take_inputs_in_one_order(monkeypatch):
         lambda x, dim=0: x.narrow(dim, 0, x.shape[dim] // tp),
     )
 
-    def tail(ranks, x, residual, norm_w, eps, gate_w, sg_w):
+    def tail(ranks, x, residual, norm_w, eps, gate_w, sg_w, padding):
         # Reads the weights in another order than the anchors' (as the op
         # takes them): the anchors must decide the order.
         return residual + x, x * norm_w, x @ gate_w, x @ sg_w

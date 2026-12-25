@@ -539,6 +539,9 @@ class VllmMoERunner(MoERunner):
                 self._tail_eps,
                 self.gate.weight,
                 expert_gate.weight,
+                # The routing op's mask: its first read stays after the
+                # shared gate's and before the routed experts'.
+                routing_moe.padding_mask(partial.shape[0], partial.device),
             )
             shared = routing_moe.SharedExpert(
                 gate=gate,

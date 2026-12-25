@@ -227,7 +227,7 @@ def _check_all_gather_in_process() -> None:
     print("STAGED_OK")
 
 
-def _reduce(devices, stages, x, *, table=None, lane_rows=None):
+def _reduce(devices, stages, x, *, table=None, lane_rows=None, valid_rows=None):
     import jax
     import jax.numpy as jnp
     from jax.experimental.pallas import tpu as pltpu
@@ -238,22 +238,27 @@ def _reduce(devices, stages, x, *, table=None, lane_rows=None):
     layout_table, _ = staged_tp32.layout(staged_tp32.device_coords(devices), stages)
     table = layout_table if table is None else table
 
-    def local(t, idx, v):
+    def local(t, idx, v, n):
         return staged_tp32.all_reduce(
-            v, t[idx[0]], stages=stages, lane_rows=lane_rows or v.shape[0]
+            v,
+            t[idx[0]],
+            stages=stages,
+            lane_rows=lane_rows or v.shape[0],
+            valid_rows=None if valid_rows is None else n,
         )
 
     f = jax.jit(
         jax.shard_map(
             local,
             mesh=mesh,
-            in_specs=(P(), P("x"), P("x")),
+            in_specs=(P(), P("x"), P("x"), P("x")),
             out_specs=P("x"),
             check_vma=False,
         )
     )
+    n = jnp.full((32,), valid_rows or 0, jnp.int32)
     with pltpu.force_tpu_interpret_mode():
-        out = f(jnp.asarray(table), jnp.arange(32, dtype=jnp.int32), x)
+        out = f(jnp.asarray(table), jnp.arange(32, dtype=jnp.int32), x, n)
     return np.asarray(out, np.float32).reshape(32, -1, x.shape[1])
 
 
@@ -298,6 +303,20 @@ def _check_all_reduce_in_process() -> None:
         )
         for m in range(32):
             np.testing.assert_array_equal(out[m], parts.sum(0), err_msg=f"{rows} {m}")
+    # Valid rows: the lanes (16 rows) holding rows [0, n) get their sums, the
+    # others zero, at the 64-row bucket.
+    for n in (1, 16, 23, 40, 64):
+        out = _reduce(
+            devices,
+            staged_tp32.DEFAULT_STAGES,
+            jnp.asarray(tall.reshape(32 * 64, 4096), jnp.bfloat16),
+            lane_rows=staged_tp32.ALL_REDUCE_LANE_ROWS,
+            valid_rows=n,
+        )
+        lanes_sum = tall.sum(0)
+        lanes_sum[-(-n // 16) * 16 :] = 0
+        for m in range(32):
+            np.testing.assert_array_equal(out[m], lanes_sum, err_msg=f"valid {n} {m}")
     # Fault: peers' q swapped in the table sends each rank the wrong columns.
     devices = _slice_devices(list(range(32)))
     stages = staged_tp32.DEFAULT_STAGES

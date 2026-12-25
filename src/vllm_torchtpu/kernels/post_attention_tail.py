@@ -207,6 +207,7 @@ def all_reduce_tail(
     shared_gate_weight: jax.Array,
     *,
     eps: float,
+    valid_rows: jax.Array | None = None,
 ) -> Sequence[jax.Array]:
     """The post-attention tail of a decode layer on this rank's partial x
     [rows, hidden] bf16 (`staged_tp32.all_reduce`'s operand; row: its layout
@@ -215,7 +216,9 @@ def all_reduce_tail(
     [rows, 128]), all bf16. residual [rows, hidden] bf16; norm_weight
     [hidden]; gate_weight [hidden, experts] bf16; shared_gate_weight
     [1, hidden] bf16 (the [hidden, 1] weight as a row). Shapes must pass
-    `fits`. Call inside shard_map over the mesh axis."""
+    `fits`. Call inside shard_map over the mesh axis. valid_rows: the step's
+    token count (`staged_tp32.all_reduce`'s); rows outside the lanes that
+    hold its tokens add a zero sum to the residual."""
     rows, hidden = x.shape
     experts = gate_weight.shape[1]
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
@@ -247,5 +250,9 @@ def all_reduce_tail(
         vmem_limit_bytes=VMEM_LIMIT_BYTES,
     )
     return staged_tp32.all_reduce(
-        x, row, epilogue=epilogue, name=f"staged_all_reduce_tail-r_{rows}-h_{hidden}"
+        x,
+        row,
+        epilogue=epilogue,
+        name=f"staged_all_reduce_tail-r_{rows}-h_{hidden}",
+        valid_rows=valid_rows,
     )
