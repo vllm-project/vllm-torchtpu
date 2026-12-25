@@ -261,7 +261,8 @@ def _stub_layer_kernels(monkeypatch, calls, buckets=(16, 32, 64)):
     def can_use(x, *args, **kwargs):
         return x.shape[0] in buckets
 
-    def fused(x, up, down, w, ids, shared, rank, *, n_ranks, width, scale):
+    def fused(x, up, down, w, ids, shared_up_t, shared_down, rank, **kwargs):
+        n_ranks, width, scale = kwargs["n_ranks"], kwargs["width"], kwargs["scale"]
         calls.append(("fused", n_ranks, width, scale))
         return jnp.zeros((x.shape[0], width), x.dtype)
 
@@ -278,6 +279,11 @@ def _stub_layer_kernels(monkeypatch, calls, buckets=(16, 32, 64)):
     monkeypatch.setattr(decode_experts, "tp_decode_moe_all_reduce", fused)
     monkeypatch.setattr(decode_experts, "tp_decode_moe", tp)
     monkeypatch.setattr(all_reduce, "reduce_rows", reduce_rows)
+    monkeypatch.setattr(
+        decode_experts,
+        "shared_expert",
+        lambda x, up, down: jnp.full(x.shape, 0.5, x.dtype),
+    )
 
 
 @pytest.mark.parametrize(
@@ -289,16 +295,16 @@ def test_the_layer_body_runs_the_all_reduce_in_the_kernel_at_decode_rows(
     """Steps whose all-reduce is the two-shot kernel (16 and 32 rows at
     max_num_seqs 32) run the fused kernel; other steps combine the routed
     partial (the copy's at 64 rows, the EP op's above) with the shared one
-    as the runner does, then all-reduce."""
+    (stubbed to 0.5) as the runner does, then all-reduce."""
     calls = []
     _stub_layer_kernels(monkeypatch, calls)
     hidden = 2688
     x = jnp.zeros((rows, hidden), jnp.bfloat16)
-    shared = jnp.full((rows, hidden), 0.5, jnp.bfloat16)
+    shared_up = jnp.zeros((hidden, 464), jnp.bfloat16)
     routed = jnp.full((rows, hidden), 2.0, jnp.bfloat16)
 
     out = decode_experts._layer_body(
-        x, None, None, None, None, shared, routed, None,
+        x, None, None, None, None, shared_up, shared_up.T, routed, None,
         axis="ep", n=WORLD, max_rows=32, tile=16, scale=2.5,
     )  # fmt: skip
 
@@ -316,6 +322,39 @@ def test_the_layer_body_runs_the_all_reduce_in_the_kernel_at_decode_rows(
     )
 
 
+def _relu2():
+    from vllm.model_executor.layers.activation import ReLUSquaredActivation
+
+    # Not constructed: only its type is read.
+    return object.__new__(ReLUSquaredActivation)
+
+
+def _flipped_linear(n_in, n_out, **attrs):
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        VllmUnquantizedLinearMethod,
+    )
+
+    linear = SimpleNamespace(
+        weight=torch.zeros((n_in, n_out), dtype=torch.bfloat16),
+        bias=None,
+        quant_method=object.__new__(VllmUnquantizedLinearMethod),
+    )
+    setattr(linear, WEIGHT_FLIPPED_ATTR, True)
+    for name, value in attrs.items():
+        setattr(linear, name, value)
+    return linear
+
+
+def _shared_mlp(hidden=2688, intermediate=464, act=_relu2, **down):
+    """What `_shared_expert_refusal` reads of vLLM's NemotronHMLP."""
+    return SimpleNamespace(
+        up_proj=_flipped_linear(hidden, intermediate),
+        down_proj=_flipped_linear(intermediate, hidden, **down),
+        act_fn=act(),
+    )
+
+
 class _Runner:
     """What `arm_layer_all_reduce` reads of a VllmMoERunner."""
 
@@ -324,7 +363,7 @@ class _Runner:
         setattr(layer, decode_experts._STATICS_ATTR, dict(STATIC_ARGS))
         self.routed_experts = layer
         self.gate = None
-        self.shared_experts = object()
+        self.shared_experts = SimpleNamespace(_layer=_shared_mlp())
         self.shared_expert_gate = None
         self.routed_input_transform = None
         self.routed_output_transform = None
@@ -390,6 +429,26 @@ def test_arming_serves_layers_with_the_copy_through_the_layer_forward(monkeypatc
         ({"gate": object()}, "holds the gate"),
         ({"shared_experts": None}, "shared expert"),
         ({"shared_expert_gate": object()}, "shared expert"),
+        (
+            {"shared_experts": SimpleNamespace(_layer=_shared_mlp(act=object))},
+            "relu2",
+        ),
+        (
+            {"shared_experts": SimpleNamespace(_layer=_shared_mlp(bias=object()))},
+            "unquantized flipped bf16",
+        ),
+        (
+            {
+                "shared_experts": SimpleNamespace(
+                    _layer=_shared_mlp(quant_method=object())
+                )
+            },
+            "unquantized flipped bf16",
+        ),
+        (
+            {"shared_experts": SimpleNamespace(_layer=_shared_mlp(hidden=2816))},
+            "shared expert weights",
+        ),
         ({"routed_output_transform": object()}, "transform"),
         (
             {
@@ -599,15 +658,17 @@ def test_the_layer_kernel_equals_the_unfused_layer_bit_for_bit(tokens):
     """On the 8-device mesh at Nemotron-3-Nano's shapes: the fused kernel's
     output is bit-identical to the incumbent's ops, tp_decode_moe, the
     runner's combine (the product rounded to bf16 as the served program
-    rounds it) and the two-shot all-reduce."""
+    rounds it) and the two-shot all-reduce, with the shared expert computed
+    by XLA (`shared_expert`) instead of in the kernel."""
     if len(jax.devices()) < WORLD:
         pytest.skip(f"needs {WORLD} devices, has {len(jax.devices())}")
     hidden, experts, w, wu, topk, scale = 2688, 128, 240, 256, 6, 2.5
+    shared_w = 464
     mesh = jax.sharding.Mesh(np.array(jax.devices()[:WORLD]), ("ep",))
     sharded = NamedSharding(mesh, P("ep"))
-    keys = jax.random.split(jax.random.key(7), 6)
+    keys = jax.random.split(jax.random.key(7), 7)
 
-    @functools.partial(jax.jit, out_shardings=(sharded,) * 7)
+    @functools.partial(jax.jit, out_shardings=(sharded,) * 8)
     def make():
         def normal(k, shape, std):
             return (jax.random.normal(k, shape, jnp.float32) * std).astype(jnp.bfloat16)
@@ -618,7 +679,8 @@ def test_the_layer_kernel_equals_the_unfused_layer_bit_for_bit(tokens):
             ((0, 0), (0, 0), (0, wu - w)),
         )
         down = normal(keys[2], (WORLD * experts, w, hidden), 1 / 30)
-        shared = normal(keys[3], (WORLD * tokens, hidden), 0.1)
+        shared_up = normal(keys[3], (WORLD * hidden, shared_w), 1 / 50)
+        shared_down = normal(keys[6], (WORLD * shared_w, hidden), 1 / 30)
         ids = jax.vmap(lambda k: jax.random.permutation(k, experts)[:topk])(
             jax.random.split(keys[4], tokens)
         ).astype(jnp.int32)
@@ -630,27 +692,29 @@ def test_the_layer_kernel_equals_the_unfused_layer_bit_for_bit(tokens):
             down,
             jnp.tile(weights, (WORLD, 1)),
             jnp.tile(ids, (WORLD, 1)),
-            shared,
+            shared_up,
+            shared_down,
             rank,
         )
 
     args = make()
     statics = {"axis": "ep", "n": WORLD, "max_rows": 32, "tile": 16}
 
-    def fused(x, up, down, weights, ids, shared, rank):
+    def fused(x, up, down, weights, ids, shared_up, shared_down, rank):
         return decode_experts._layer_body(
-            x, up, down, weights, ids, shared, jnp.zeros_like(x), rank,
-            scale=scale, **statics,
+            x, up, down, weights, ids, shared_up, shared_down, jnp.zeros_like(x),
+            rank, scale=scale, **statics,
         )  # fmt: skip
 
-    def unfused(x, up, down, weights, ids, shared, rank):
+    def unfused(x, up, down, weights, ids, shared_up, shared_down, rank):
         routed = tp_decode_moe_kernel.tp_decode_moe(x, up, down, weights, ids)
+        shared = tp_decode_moe_kernel.shared_expert(x, shared_up.T, shared_down)
         y = decode_experts.combine(shared, routed, scale)
         return all_reduce.reduce_rows(y, rank, hidden=hidden, **statics)
 
     def run(body):
         f = jax.shard_map(
-            body, mesh=mesh, in_specs=(P("ep"),) * 7, out_specs=P("ep"),
+            body, mesh=mesh, in_specs=(P("ep"),) * 8, out_specs=P("ep"),
             check_vma=False,
         )  # fmt: skip
         return np.asarray(jax.jit(f)(*args).astype(jnp.float32))

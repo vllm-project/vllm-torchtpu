@@ -61,6 +61,7 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels.tp_decode_moe import (
     can_use_tp_decode_moe,
     can_use_tp_decode_moe_all_reduce,
+    shared_expert,
     tp_decode_moe,
     tp_decode_moe_all_reduce,
 )
@@ -374,7 +375,8 @@ def _layer_body(
     w2_decode,
     topk_weights,
     topk_ids,
-    shared,
+    shared_up,
+    shared_down,
     routed,
     rank,
     *,
@@ -387,10 +389,12 @@ def _layer_body(
     """One rank's MoE layer output summed over mesh `axis`, inside shard_map.
 
     `routed` is the EP path's routed partial, read only for row counts the
-    copy does not take. As vLLM's MoE runner: bf16(shared + bf16(scale *
-    routed)) (`combine`), then the TP all-reduce of `all_reduce.reduce_rows`; a decode
-    step whose all-reduce is the two-shot kernel runs all of it in
-    `tp_decode_moe_all_reduce`.
+    copy does not take. As vLLM's MoE runner: the shared expert's partial
+    (`shared_expert` on this rank's `shared_up` [H, S] / `shared_down` [S, H]
+    slices),
+    bf16(shared + bf16(scale * routed)) (`combine`), then the TP all-reduce of
+    `all_reduce.reduce_rows`; a decode step whose all-reduce is the two-shot
+    kernel runs all of it in `tp_decode_moe_all_reduce`.
     """
     from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import (
         all_reduce,
@@ -399,17 +403,25 @@ def _layer_body(
     rows, hidden = hidden_states.shape
     decode = (hidden_states, w1_decode, w2_decode, topk_weights, topk_ids)
     width = all_reduce.padded_width(hidden, n)
+    shared_up_t = shared_up.T
     fused = all_reduce.takes_kernel(rows, max_rows, tile)
     fused = fused and can_use_tp_decode_moe_all_reduce(
-        *decode, shared, n_ranks=n, width=width, scale=scale
+        *decode, shared_up_t, shared_down, n_ranks=n, width=width, scale=scale
     )
     if fused:
         out = tp_decode_moe_all_reduce(
-            *decode, shared, rank, n_ranks=n, width=width, scale=scale
+            *decode,
+            shared_up_t,
+            shared_down,
+            rank,
+            n_ranks=n,
+            width=width,
+            scale=scale,
         )
         return out[:, :hidden]
     if can_use_tp_decode_moe(*decode):
         routed = tp_decode_moe(*decode)
+    shared = shared_expert(hidden_states, shared_up_t, shared_down)
     return all_reduce.reduce_rows(
         combine(shared, routed, scale),
         rank,
@@ -427,7 +439,7 @@ def _layer_op(mesh, n: int, max_rows: int, tile: int, scale: float):
     if op is not None:
         return op
     axis = mesh.axis_names[0]
-    specs = (P(axis),) * 8
+    specs = (P(axis),) * 9
     sharded = jax.shard_map(
         functools.partial(
             _layer_body, axis=axis, n=n, max_rows=max_rows, tile=tile, scale=scale
@@ -445,7 +457,8 @@ def _layer_op(mesh, n: int, max_rows: int, tile: int, scale: float):
         w2_decode: jax.Array,
         topk_weights: jax.Array,
         topk_ids: jax.Array,
-        shared: jax.Array,
+        shared_up: jax.Array,
+        shared_down: jax.Array,
         routed: jax.Array,
         rank: jax.Array,
     ) -> jax.Array:
@@ -455,7 +468,8 @@ def _layer_op(mesh, n: int, max_rows: int, tile: int, scale: float):
             w2_decode,
             topk_weights,
             topk_ids,
-            shared,
+            shared_up,
+            shared_down,
             routed,
             rank,
         )
@@ -481,10 +495,11 @@ class LayerForward:
     all-reduce included (`moe_runner.RUNNER_FORWARD_ATTR`).
 
     As vLLM's `MoERunner.forward` with this model's layers (no gate, input or
-    output transform in the runner, a shared expert, the routed scale applied
-    to the routed output): the shared expert's TP partial, routing, the EP
-    path's routed partial for steps the copy does not take, then
-    `_layer_body`. Every bucket calls the same two ops with the same operands.
+    output transform in the runner, a relu2 shared expert, the routed scale
+    applied to the routed output): routing, the EP path's routed partial for
+    steps the copy does not take, then `_layer_body`, which computes the
+    shared expert's TP partial from its weights. Every bucket calls the same
+    two ops with the same operands.
     """
 
     def __init__(self, layer_op, ep_op, rank: torch.Tensor) -> None:
@@ -494,7 +509,7 @@ class LayerForward:
 
     def __call__(self, runner, hidden_states, router_logits):
         layer = runner.routed_experts
-        shared = runner._shared_experts._layer(hidden_states)
+        shared_mlp = runner.shared_experts._layer
         router_logits = runner.router.prepare_monolithic_logits(router_logits)
         topk_weights, topk_ids = moe_routing.route(
             layer,
@@ -519,7 +534,8 @@ class LayerForward:
             w2_decode,
             topk_weights,
             topk_ids,
-            shared,
+            shared_mlp.up_proj.weight,
+            shared_mlp.down_proj.weight,
             routed,
             self.rank,
         )
@@ -533,6 +549,9 @@ def _layer_forward_refusal(runner, hidden: int) -> str | None:
         return "the runner holds the gate"
     if runner.shared_experts is None or runner.shared_expert_gate is not None:
         return "no shared expert, or a gated one"
+    reason = _shared_expert_refusal(runner.shared_experts._layer, hidden)
+    if reason is not None:
+        return reason
     if (
         runner.routed_input_transform is not None
         or runner.routed_output_transform is not None
@@ -542,6 +561,45 @@ def _layer_forward_refusal(runner, hidden: int) -> str | None:
         return f"the MoE hidden dim {cfg.hidden_dim} is not {hidden}"
     if cfg.is_sequence_parallel or cfg.skip_final_all_reduce:
         return "the runner does not end in the TP all-reduce"
+    return None
+
+
+def _is_flipped_bf16_linear(linear) -> bool:
+    """A bias-free bf16 linear that VllmUnquantizedLinearMethod runs, its
+    weight flipped to [in, out] at load."""
+    from vllm_torchtpu.layers.adapter.linear_common import (
+        KEEP_VLLM_LAYOUT_ATTR,
+        WEIGHT_FLIPPED_ATTR,
+    )
+    from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+        VllmUnquantizedLinearMethod,
+    )
+
+    weight = getattr(linear, "weight", None)
+    return (
+        isinstance(getattr(linear, "quant_method", None), VllmUnquantizedLinearMethod)
+        and weight is not None
+        and weight.dtype == torch.bfloat16
+        and weight.dim() == 2
+        and getattr(linear, WEIGHT_FLIPPED_ATTR, False)
+        and not getattr(linear, KEEP_VLLM_LAYOUT_ATTR, False)
+        and getattr(linear, "bias", None) is None
+    )
+
+
+def _shared_expert_refusal(mlp, hidden: int) -> str | None:
+    """None when `shared_expert` computes what the shared expert module
+    `mlp` (vLLM's NemotronHMLP: up_proj, relu2, down_proj) does."""
+    from vllm.model_executor.layers.activation import ReLUSquaredActivation
+
+    up, down = getattr(mlp, "up_proj", None), getattr(mlp, "down_proj", None)
+    if not isinstance(getattr(mlp, "act_fn", None), ReLUSquaredActivation):
+        return "the shared expert is not a relu2 MLP"
+    if not (_is_flipped_bf16_linear(up) and _is_flipped_bf16_linear(down)):
+        return "the shared expert's linears are not unquantized flipped bf16"
+    shape = tuple(up.weight.shape)
+    if shape[0] != hidden or tuple(down.weight.shape) != shape[::-1]:
+        return f"shared expert weights {shape} / {tuple(down.weight.shape)}"
     return None
 
 
