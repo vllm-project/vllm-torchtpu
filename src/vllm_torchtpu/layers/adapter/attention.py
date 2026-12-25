@@ -111,6 +111,7 @@ from vllm_torchtpu.layers.core.attention_interface import (
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.pcp_workspace import pcp_chunk_pages
 from vllm_torchtpu.layers.core.quantization import quantize_kv
+from vllm_torchtpu.layers.core.turboquant import hadamard_matrix
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
@@ -181,6 +182,11 @@ def _is_fp8_kv_cache_dtype(cache_dtype_str: str) -> bool:
     covers a name a model directory registered with an fp8 storage dtype."""
     dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE.get(cache_dtype_str.lower().strip())
     return dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+
+
+def _is_fp8_hadamard_kv_cache_dtype(cache_dtype_str: str) -> bool:
+    """Whether the KV cache uses orthogonal Hadamard rotation with fp8 storage."""
+    return cache_dtype_str.lower().strip() == "fp8_hadamard"
 
 
 def _resolve_kv_cache_dtype(cache_dtype: str | torch.dtype) -> torch.dtype:
@@ -646,13 +652,17 @@ class PallasAttentionBackend(AttentionBackend):
     # (for example, custom compressed/paged-window kernels) may set this to
     # False so TPUModelRunner._refresh_smem_request_caps skips their KV groups.
     uses_rpa_smem_page_table: bool = True
-    supported_kv_cache_dtypes = [
-        "auto",
-        "bfloat16",
-        "fp8",
-        "fp8_e4m3",
-        "fp8_e5m2",
-    ]
+    supported_kv_cache_dtypes = cast(
+        Any,
+        [
+            "auto",
+            "bfloat16",
+            "fp8",
+            "fp8_e4m3",
+            "fp8_hadamard",
+            "fp8_e5m2",
+        ],
+    )
 
     @staticmethod
     def get_name() -> str:
@@ -1027,6 +1037,18 @@ class PallasAttentionBackendImpl(AttentionImpl):
             self.kv_cache_quantized_dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE[
                 kv_cache_dtype.lower().strip()
             ]
+        self.use_hadamard_kv = _is_fp8_hadamard_kv_cache_dtype(kv_cache_dtype)
+        self._hadamard_matrix_cpu: torch.Tensor | None = None
+        self._hadamard_matrix_cache: dict[
+            tuple[torch.device, torch.dtype], torch.Tensor
+        ] = {}
+        if self.use_hadamard_kv:
+            if head_size <= 0 or (head_size & (head_size - 1)) != 0:
+                raise ValueError(
+                    "fp8_hadamard KV cache requires a power-of-two head_size, "
+                    f"got head_size={head_size}."
+                )
+            self._hadamard_matrix_cpu = torch.from_numpy(hadamard_matrix(head_size))
 
         # Store sinks for attention sink optimization
         self.sinks = sinks
@@ -1755,6 +1777,54 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 self.sinks.to(torch.float32), requires_grad=False
             )
 
+    def _get_hadamard_matrix(
+        self, device: torch.device, dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Return the orthonormal Hadamard matrix on ``(device, dtype)``."""
+        assert self._hadamard_matrix_cpu is not None
+        if torch.compiler.is_compiling():
+            return self._hadamard_matrix_cpu.to(device=device, dtype=dtype)
+        key = (device, dtype)
+        mat = self._hadamard_matrix_cache.get(key)
+        if mat is None:
+            mat = self._hadamard_matrix_cpu.to(device=device, dtype=dtype)
+            self._hadamard_matrix_cache[key] = mat
+        return mat
+
+    def _rotate_hadamard(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Apply the symmetric orthonormal Hadamard rotation along head_dim."""
+        return torch.matmul(
+            tensor, self._get_hadamard_matrix(tensor.device, tensor.dtype)
+        )
+
+    def _rotate_qkv_hadamard(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        skip_kv_update: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Rotate Q, K, V into Hadamard space before FP8 KV quantization."""
+        if (
+            not skip_kv_update
+            and query.shape[0] == key.shape[0]
+            and query.dtype == key.dtype == value.dtype
+        ):
+            q_heads = query.shape[1]
+            kv_heads = key.shape[1]
+            qkv = torch.cat((query, key, value), dim=1)
+            qkv_rot = self._rotate_hadamard(qkv)
+            return (
+                qkv_rot[:, :q_heads],
+                qkv_rot[:, q_heads : q_heads + kv_heads],
+                qkv_rot[:, q_heads + kv_heads :],
+            )
+        query = self._rotate_hadamard(query)
+        if not skip_kv_update:
+            key = self._rotate_hadamard(key)
+            value = self._rotate_hadamard(value)
+        return query, key, value
+
     def forward(
         self,
         layer: AttentionLayer,
@@ -1865,6 +1935,14 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 output.copy_(outputs)
             return outputs
 
+        if self.use_hadamard_kv:
+            query, key, value = self._rotate_qkv_hadamard(
+                query,
+                key,
+                value,
+                skip_kv_update=self.kv_sharing_target_layer_name is not None,
+            )
+
         # A layer whose head_size is narrower than the page it writes into —
         # a DFlash draft layer sharing the target's unified pool, whose page
         # geometry comes from whichever attention spec defined the pool (see
@@ -1926,6 +2004,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
             )
             if outputs.shape[-1] > self.head_size:
                 outputs = outputs[..., : self.head_size]
+            if self.use_hadamard_kv:
+                outputs = self._rotate_hadamard(outputs)
             if query_dim == 2:
                 outputs = outputs.reshape(q_len, self.num_heads * self.head_size)
             if output is not None:
@@ -2012,6 +2092,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # Drop the padding added above so callers see the layer's own width.
         if outputs.shape[-1] > self.head_size:
             outputs = outputs[..., : self.head_size]
+        if self.use_hadamard_kv:
+            outputs = self._rotate_hadamard(outputs)
         # TODO: ideally we don't want this
         if not torch.compiler.is_compiling():
             synchronize_tensors(

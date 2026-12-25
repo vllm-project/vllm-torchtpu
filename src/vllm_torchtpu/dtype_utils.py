@@ -26,12 +26,43 @@ TPU_STR_DTYPE_TO_TORCH_DTYPE: dict[str, torch.dtype] = {
     "float": torch.float,
     "fp8": torch.float8_e4m3fn,
     "fp8_e4m3": torch.float8_e4m3fn,
+    "fp8_hadamard": torch.float8_e4m3fn,
     "fp8_e5m2": torch.float8_e5m2,
     "fp8_ds_mla": torch.uint8,
     "int8": torch.int8,
     "uint8": torch.uint8,
 }
 _BUILTIN_KV_CACHE_DTYPES = frozenset(TPU_STR_DTYPE_TO_TORCH_DTYPE) | {"auto"}
+_VLLM_EXTRA_BUILTIN_KV_CACHE_DTYPES: dict[str, torch.dtype] = {
+    "fp8_hadamard": torch.float8_e4m3fn,
+}
+
+
+def register_builtin_kv_cache_dtypes() -> None:
+    """Register TPU built-in ``--kv-cache-dtype`` names that vLLM does not list."""
+    from vllm.config import cache as vllm_cache
+    from vllm.v1.kv_cache_interface import KVQuantMode
+
+    is_known = getattr(vllm_cache, "is_known_kv_cache_dtype", None)
+    register = getattr(vllm_cache, "register_kv_cache_dtype", None)
+    if is_known is None or register is None:
+        return
+
+    for name, dtype in _VLLM_EXTRA_BUILTIN_KV_CACHE_DTYPES.items():
+        if is_known(name):
+            continue
+
+        class _BuiltinKVCacheDType:
+            name: str
+
+            def torch_dtype(self, dtype=dtype) -> torch.dtype:
+                return dtype
+
+            def quant_mode(self) -> KVQuantMode:
+                return KVQuantMode.FP8_PER_TENSOR
+
+        _BuiltinKVCacheDType.name = name
+        register(name)(_BuiltinKVCacheDType)
 
 
 def to_torch_dtype(dtype: str | torch.dtype) -> torch.dtype:
