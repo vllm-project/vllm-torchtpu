@@ -30,12 +30,21 @@ from vllm_torchtpu.layers.core.quantization import _safe_inverse_scale, quantize
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from vllm.model_executor.models.utils import WeightsMapper
 
     from vllm_torchtpu.layers.adapter.quantization.configs import TpuLinear
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
 
 
 logger = init_logger(__name__)
+
+
+def _validate_w8a16_max_rows(value: object, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field_name} must be a non-negative integer")
+    return value
 
 
 @dataclass
@@ -44,7 +53,10 @@ class OnlineFp8Policy:
     exclude: list[str]
     weight_scheme: str = "per_channel"
     weight_block_size: tuple[int, int] | None = None
+    w8a16_max_rows: int | None = None
+    w8a16_max_rows_overrides: dict[str, int] = field(default_factory=dict)
     matched: set[str] = field(default_factory=set)
+    matched_w8a16_overrides: set[str] = field(default_factory=set)
     selected: dict[str, list[str]] = field(default_factory=dict)
 
     @classmethod
@@ -57,6 +69,8 @@ class OnlineFp8Policy:
             "enabled",
             "weight_scheme",
             "weight_block_size",
+            "w8a16_max_rows",
+            "w8a16_max_rows_overrides",
             "targets",
             "exclude",
         }
@@ -92,6 +106,37 @@ class OnlineFp8Policy:
             block = tuple(block)
         elif "weight_block_size" in value:
             raise ValueError("weight_block_size is only valid for per_block")
+        w8a16_max_rows = (
+            _validate_w8a16_max_rows(
+                value["w8a16_max_rows"], "tpu_online_fp8.w8a16_max_rows"
+            )
+            if "w8a16_max_rows" in value
+            else None
+        )
+        raw_overrides = value.get("w8a16_max_rows_overrides", {})
+        if not isinstance(raw_overrides, dict):
+            raise ValueError(
+                "tpu_online_fp8.w8a16_max_rows_overrides must be an object "
+                "mapping exact names or fnmatch patterns to non-negative integers"
+            )
+        w8a16_max_rows_overrides: dict[str, int] = {}
+        for pattern, max_rows in raw_overrides.items():
+            if not isinstance(pattern, str) or not pattern or pattern.startswith("re:"):
+                raise ValueError(
+                    "tpu_online_fp8.w8a16_max_rows_overrides keys must be "
+                    "nonempty exact names or fnmatch patterns"
+                )
+            w8a16_max_rows_overrides[pattern] = _validate_w8a16_max_rows(
+                max_rows, f"tpu_online_fp8.w8a16_max_rows_overrides[{pattern!r}]"
+            )
+        if scheme == "per_block" and (
+            (w8a16_max_rows or 0) > 0
+            or any(v > 0 for v in w8a16_max_rows_overrides.values())
+        ):
+            raise ValueError(
+                "tpu_online_fp8.w8a16_max_rows and w8a16_max_rows_overrides must be "
+                "0 or omitted for per_block: blockwise FP8 weights always run W8A8"
+            )
         targets = value.get("targets", [])
         exclude = value.get("exclude", [])
         for name, patterns in (("targets", targets), ("exclude", exclude)):
@@ -105,12 +150,30 @@ class OnlineFp8Policy:
         if not targets:
             raise ValueError("tpu_online_fp8.targets must not be empty")
         return cls(
-            list(dict.fromkeys(targets)), list(dict.fromkeys(exclude)), scheme, block
+            list(dict.fromkeys(targets)),
+            list(dict.fromkeys(exclude)),
+            scheme,
+            block,
+            w8a16_max_rows=w8a16_max_rows,
+            w8a16_max_rows_overrides=w8a16_max_rows_overrides,
         )
 
     def apply_mapper(self, mapper: WeightsMapper) -> None:
         self.targets = mapper.apply_list(self.targets)
         self.exclude = mapper.apply_list(self.exclude)
+        if not self.w8a16_max_rows_overrides:
+            return
+        remapped: dict[str, int] = {}
+        for pattern, max_rows in self.w8a16_max_rows_overrides.items():
+            for mapped in mapper.apply_list([pattern]):
+                if mapped in remapped and remapped[mapped] != max_rows:
+                    raise ValueError(
+                        "Conflicting tpu_online_fp8.w8a16_max_rows_overrides "
+                        f"after weight-name mapping for {mapped!r}: "
+                        f"{remapped[mapped]} vs {max_rows}"
+                    )
+                remapped[mapped] = max_rows
+        self.w8a16_max_rows_overrides = remapped
 
     def select(
         self, prefix: str, packed_mapping: dict[str, list[str]]
@@ -133,6 +196,42 @@ class OnlineFp8Policy:
                 f"select or exclude all of {aliases}"
             )
         return all(choices), aliases
+
+    def resolve_w8a16_max_rows(self, prefix: str, aliases: Sequence[str]) -> int | None:
+        """Return the configured w8a16_max_rows for a selected layer, or None.
+
+        Overlapping patterns with different values raise rather than depending
+        on JSON key order, matching `VllmConfig.compute_hash`'s sorted keys.
+        """
+        if not self.w8a16_max_rows_overrides:
+            return self.w8a16_max_rows
+        alias_values: list[int | None] = []
+        alias_hits: dict[str, dict[str, int]] = {}
+        for alias in aliases:
+            names = (prefix, alias)
+            hits = {
+                pattern: max_rows
+                for pattern, max_rows in self.w8a16_max_rows_overrides.items()
+                if any(fnmatchcase(n, pattern) for n in names)
+            }
+            self.matched_w8a16_overrides.update(hits)
+            distinct = set(hits.values())
+            if len(distinct) > 1:
+                raise ValueError(
+                    f"Conflicting w8a16_max_rows_overrides for {prefix}: "
+                    f"{dict(sorted(hits.items()))}"
+                )
+            alias_values.append(next(iter(distinct)) if distinct else None)
+            if hits:
+                alias_hits[alias] = dict(sorted(hits.items()))
+        if len(set(alias_values)) > 1:
+            raise ValueError(
+                "Conflicting or partial fused-layer w8a16_max_rows_overrides "
+                f"for {prefix}: {alias_hits}; match all of {list(aliases)} "
+                "with the same value"
+            )
+        override = alias_values[0] if alias_values else None
+        return self.w8a16_max_rows if override is None else override
 
 
 def attach_online_fp8[QuantConfigT: QuantizationConfig | None](
@@ -186,6 +285,7 @@ def validate_online_fp8(
         if not getattr(layer, "_tpu_online_fp8_processed", False):
             raise ValueError(f"Online FP8 target {prefix} was not processed")
         layer = cast("TpuLinear", layer)
+        method = cast("VllmFp8LinearMethodTPU", method)
         weight, scale = layer.weight, layer.weight_scale
         keep_layout = getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False)
         n_out = weight.shape[0] if keep_layout else weight.shape[1]
@@ -210,6 +310,15 @@ def validate_online_fp8(
             or layer.weight_block_size != expected_block
         ):
             raise ValueError(f"Invalid online FP8 runtime format for {prefix}")
+        expected_w8a16 = policy.resolve_w8a16_max_rows(prefix, aliases)
+        if policy.weight_scheme == "per_block":
+            expected_w8a16 = 0
+        actual_w8a16 = method.w8a16_max_rows
+        if expected_w8a16 is not None and actual_w8a16 != expected_w8a16:
+            raise ValueError(
+                f"Invalid online FP8 w8a16_max_rows for {prefix}: "
+                f"expected {expected_w8a16}, got {actual_w8a16}"
+            )
         validated.add(prefix)
         logger.info(
             "TPU online FP8: %s",
@@ -223,16 +332,21 @@ def validate_online_fp8(
                     "scale_shape": list(scale.shape),
                     "weight_scheme": policy.weight_scheme,
                     "weight_block_size": list(expected_block),
+                    "w8a16_max_rows": actual_w8a16,
                     "converted": True,
                 }
             ),
         )
     unmatched = set(policy.targets) - policy.matched
+    unmatched_overrides = (
+        set(policy.w8a16_max_rows_overrides) - policy.matched_w8a16_overrides
+    )
     missing = set(policy.selected) - validated
-    if unmatched or missing or not validated:
+    if unmatched or unmatched_overrides or missing or not validated:
         raise ValueError(
             "Invalid online FP8 selection: "
             f"unmatched targets={sorted(unmatched)}, "
+            f"unmatched w8a16_max_rows_overrides={sorted(unmatched_overrides)}, "
             f"unprocessed modules={sorted(missing)}, "
             f"converted={len(validated)}"
         )
