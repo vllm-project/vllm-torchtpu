@@ -568,7 +568,7 @@ def _build_tc_kernel(p: _Plan, layout: PackedFP8Layout, shapes, skip_short: int)
     scratch: dict[str, Any] = {
         "dbufs": tuple(dbufs),
         "dsems": tuple(map(_DMA, dsems)),
-        "sems": (_DMA, _DMA),
+        "sems": (_DMA((4,)), _DMA),
         "bufs": tc_bufs,
     }
     if p.wrap:
@@ -587,7 +587,9 @@ def _build_tc_kernel(p: _Plan, layout: PackedFP8Layout, shapes, skip_short: int)
         ack_h = tail.pop(0) if p.wrap else None
         dummy_out = tail.pop(0)
         pairs = ((off_h, off_s), (len_h, len_s), (val_h, val_s), (w_hbm, w_v))
-        inits = [_dma(s, d, init_sem) for s, d in pairs]
+        # A DMA semaphore counts bytes, so copies in flight together need one each:
+        # otherwise a wait can be satisfied by the bytes of another copy.
+        inits = [_dma(s, d, init_sem.at[i]) for i, (s, d) in enumerate(pairs)]
         for c in inits:
             c.start()
         for c in inits:
