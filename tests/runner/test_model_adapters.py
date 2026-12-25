@@ -77,9 +77,51 @@ class _Adapter(ModelAdapter):
         self.runner.kv_caches = list(caches.values())
         return caches
 
-    def dummy_run(self, num_tokens, num_reqs, profile_prefix=None, *, dp_lockstep):
-        self.calls.append(("dummy", num_tokens, num_reqs, profile_prefix, dp_lockstep))
+    def dummy_run(
+        self,
+        num_tokens,
+        num_reqs,
+        profile_prefix=None,
+        *,
+        dp_lockstep=False,
+        through_handoff=False,
+    ):
+        self.calls.append(
+            (
+                "dummy",
+                num_tokens,
+                num_reqs,
+                profile_prefix,
+                dp_lockstep,
+                through_handoff,
+            )
+        )
         return 1.5
+
+
+class _PPAdapter(_Adapter):
+    supports_pipeline_parallel = True
+
+    def dummy_run(
+        self,
+        num_tokens,
+        num_reqs,
+        profile_prefix=None,
+        *,
+        dp_lockstep=False,
+        through_handoff=False,
+    ):
+        self.calls.append(
+            (
+                "dummy",
+                num_tokens,
+                num_reqs,
+                profile_prefix,
+                dp_lockstep,
+                through_handoff,
+            )
+        )
+        return None if through_handoff else 1.5
 
 
 def test_no_registration_selects_no_adapter():
@@ -108,6 +150,8 @@ def test_a_factory_must_return_model_hooks():
 
 def test_optional_hooks_default_to_no_ops():
     adapter = _Adapter(None)
+    assert ModelAdapter.supports_pipeline_parallel is False
+    assert adapter.supports_pipeline_parallel is False
     assert adapter.bind_draft(object()) is None
     assert adapter.precompile_fused_inputs([16], [4, None]) is None
     assert adapter.kv_cache_memory_budget() is None
@@ -249,7 +293,7 @@ def test_dummy_run_delegates_to_the_adapter():
         runner, 64, 4, 8, dp_lockstep=True, profile_prefix=128
     )
     assert ms == 1.5 and fenced == [1]
-    assert adapter.calls == [("dummy", 64, 4, 128, True)]
+    assert adapter.calls == [("dummy", 64, 4, 128, True, False)]
 
 
 @pytest.mark.parametrize(
@@ -261,6 +305,23 @@ def test_dummy_run_rejects_modes_the_adapter_does_not_take(mode):
     with pytest.raises(NotImplementedError):
         TPUModelRunner._dummy_run(runner, 64, 4, 8, profile_prefix=128, **mode)
     assert adapter.calls == []
+
+
+def test_dummy_run_forwards_through_handoff_for_pp_adapter():
+    adapter = _PPAdapter(None)
+    fenced = []
+    runner = NS(
+        model_adapter=adapter, _wait_input_staging_fence=lambda: fenced.append(1)
+    )
+    out = TPUModelRunner._dummy_run(runner, 64, 4, 8, through_handoff=True)
+    assert out is None and fenced == [1]
+    assert adapter.calls == [("dummy", 64, 4, None, False, True)]
+
+    with pytest.raises(NotImplementedError):
+        TPUModelRunner._dummy_run(
+            runner, 64, 4, 8, profile_prefix=128, profile_decode_query_lens=[1, 2]
+        )
+    assert len(adapter.calls) == 1
 
 
 @pytest.mark.parametrize("connector", [False, True])
@@ -391,13 +452,29 @@ class _RunnerNS(NS):
     forward_model = TPUModelRunner.forward_model
 
 
-def _support_runner(pp=1, lora=None, spec=None, async_drafter=False, mm=False):
+def _spec(method, *, eagle=False, adaptive=False):
+    return NS(
+        method=method,
+        use_eagle=lambda: eagle,
+        enable_adaptive_verification=adaptive,
+    )
+
+
+def _support_runner(
+    pp=1,
+    lora=None,
+    spec=None,
+    async_drafter=False,
+    mm=False,
+    adapter=None,
+):
     return _RunnerNS(
         parallel_config=NS(pipeline_parallel_size=pp),
         lora_config=lora,
         supports_mm_inputs=mm,
         speculative_config=spec,
         _is_async_drafter=async_drafter,
+        model_adapter=adapter,
         model_config=NS(architecture=ARCH),
     )
 
@@ -406,25 +483,59 @@ def test_adapter_supports_one_stage_no_lora_and_the_async_drafter():
     TPUModelRunner._check_model_adapter_support(_support_runner())
     TPUModelRunner._check_model_adapter_support(
         _support_runner(
-            spec=NS(method="mtp", enable_adaptive_verification=False),
+            spec=_spec("mtp", eagle=True),
             async_drafter=True,
         )
     )
 
 
 @pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"pp": 2},
+        {"pp": 2, "spec": _spec("mtp", eagle=True)},
+        {"pp": 2, "spec": _spec("dflash", eagle=True)},
+    ],
+)
+def test_pp_adapter_supports_pipeline_and_eagle_spec(kwargs):
+    TPUModelRunner._check_model_adapter_support(
+        _support_runner(adapter=_PPAdapter(None), **kwargs)
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs, what",
+    [
+        ({"pp": 2, "spec": _spec("ngram", eagle=False)}, "'ngram'"),
+        (
+            {"pp": 2, "spec": _spec("dspark", eagle=True, adaptive=True)},
+            "adaptive verification",
+        ),
+        ({"pp": 2, "lora": object()}, "LoRA"),
+        ({"pp": 2, "mm": True}, "multimodal inputs"),
+    ],
+)
+def test_pp_adapter_still_rejects_unsupported_configurations(kwargs, what):
+    with pytest.raises(NotImplementedError, match=what):
+        TPUModelRunner._check_model_adapter_support(
+            _support_runner(adapter=_PPAdapter(None), **kwargs)
+        )
+
+
+@pytest.mark.parametrize(
     "kwargs, what",
     [
         ({"pp": 2}, "pipeline parallelism"),
+        ({"pp": 2, "adapter": _Adapter(None)}, "pipeline parallelism"),
         ({"lora": object()}, "LoRA"),
         ({"mm": True}, "multimodal inputs"),
         (
-            {"spec": NS(method="ngram", enable_adaptive_verification=False)},
+            {"spec": _spec("ngram", eagle=False)},
             "'ngram'",
         ),
         (
             {
-                "spec": NS(method="dspark", enable_adaptive_verification=True),
+                "spec": _spec("dspark", eagle=True, adaptive=True),
                 "async_drafter": True,
             },
             "adaptive verification",
@@ -573,3 +684,15 @@ def test_forward_model_signature_is_unchanged():
         "model_kwargs"
         in inspect.signature(TPUModelRunner._forward_model_with_kwargs).parameters
     )
+
+
+def test_load_model_admits_pp_adapter_with_pipeline_parallelism(monkeypatch):
+    """An adapter that sets supports_pipeline_parallel=True passes load_model
+    with pp > 1 and binds to the KV cache manager."""
+    register_model_adapter([ARCH], _PPAdapter)
+    runner, reached = _load_model_runner(monkeypatch, pp=2)
+    with pytest.raises(_StopAfterAdapterSelection):
+        TPUModelRunner.load_model(runner)
+    assert reached == ["get_tpu_quantization_config"]
+    assert isinstance(runner.model_adapter, _PPAdapter)
+    assert runner.kv_cache_manager.model_adapter is runner.model_adapter
