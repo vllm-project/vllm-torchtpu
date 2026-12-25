@@ -100,6 +100,24 @@ def _q_index(c: dict[str, int], stages) -> int:
     return q
 
 
+def chip_peer(row, stages=DEFAULT_STAGES):
+    """The mesh index of the other TensorCore of this rank's chip, from its
+    `layout` row: the peer of the stage that is ("core",) alone."""
+    lay, _ = _stage_layout(stages)
+    return row[lay[list(stages).index(("core",))][1]]
+
+
+def core_of(row, stages=DEFAULT_STAGES):
+    """This rank's TensorCore on its chip (0 or 1), from its q (row[0])."""
+    stride = 1
+    for stage in stages:
+        for a in stage:
+            if a == "core":
+                return (row[0] // stride) % AXIS_SIZES["core"]
+            stride *= AXIS_SIZES[a]
+    raise ValueError(f"stages {stages} have no core axis")
+
+
 def unsupported_reason(devices) -> str | None:
     """Why the devices are not the 32 TensorCores of a 2x2x4 slice, or None."""
     if len(devices) != NUM_DEVICES:
@@ -260,7 +278,9 @@ def _all_gather_kernel(
     side_prog = None
     if side is not None:
         # The side's DMAs first: a stream it waits on later starts sooner.
-        side_prog = side.program(*side_in, *side_scratch, *o_refs)
+        side_prog = side.program(
+            *side_in, *side_scratch, *o_refs, **({"row": row} if side.with_row else {})
+        )
         next(side_prog)
     barrier = _signal_peers(row, npeer)
     produce(*operands, *scratch, stg.at[row[0]])
@@ -372,7 +392,8 @@ class Side:
     out by `in_specs`) and VMEM/semaphore `scratch_shapes` are its own;
     `out_shapes` are the kernel's outputs' (in VMEM).
 
-    program(*operand_refs, *scratch_refs, *out_refs) is a generator: the code
+    program(*operand_refs, *scratch_refs, *out_refs) (with `with_row`, also
+    row=this rank's `layout` row) is a generator: the code
     before its first yield runs at kernel entry (start DMAs there), before the
     second right after `produce`, while the entry barrier's signals fly; each
     later step runs between the gather lanes' exchanges (yield [] after each
@@ -387,6 +408,9 @@ class Side:
     scratch_shapes: tuple
     out_shapes: tuple
     program: Callable
+    # Pass the program this rank's `layout` row (keyword `row`), e.g. for
+    # `chip_peer` / `core_of`.
+    with_row: bool = False
 
 
 def produce_and_all_gather(
@@ -417,6 +441,9 @@ def produce_and_all_gather(
     and the block, with the producer's and the side's VMEM bytes, must pass
     `all_gather_fits` in q order at `SIDE_VMEM_LIMIT_BYTES`."""
     perm = None if tuple(qs) == tuple(range(NUM_DEVICES)) else tuple(int(q) for q in qs)
+    if side is not None and side.with_row and tuple(stages) != DEFAULT_STAGES:
+        # chip_peer / core_of read the row as DEFAULT_STAGES lays it out.
+        raise ValueError("a Side that takes the row needs the default stages")
     block_shape = tuple(block_shape)
     if block_shape[1] % (lanes * 128):
         lanes = 1

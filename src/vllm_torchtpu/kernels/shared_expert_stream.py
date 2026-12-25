@@ -17,13 +17,18 @@ bf16 down) on decode-sized rows, as one stream of both weights.
 At a few dozen rows the expert is two weight streams: gate_up in gmm_v2 (its
 N grid has two steps, so one tile's DMA and one tile's compute are exposed)
 and down in an XLA convolution fusion. Here both weights stream through VMEM
-slots back to back: first gate_up in chunks of the intermediate dim (each
-chunk's gate and up columns), then down in strips of output columns. gate_up
-runs gmm_v2's quantized arithmetic exactly (activations quantized to FP8 per
-512-column block, bf16 accumulation over the K blocks, the same op order), so
-its values are gmm_v2's bit for bit. A down strip is one dot over the whole
-intermediate dim, accumulated in f32 and rounded once: its output columns are
-final as soon as its weights land, and no f32 accumulator round-trips VMEM.
+slots back to back, a bounded window of units in flight: first gate_up in
+chunks of the intermediate dim (each chunk's gate and up columns), then down
+in strips of output columns. gate_up runs gmm_v2's quantized arithmetic
+exactly (activations quantized to FP8 per 512-column block, bf16 accumulation
+over the K blocks, the same op order), so its values are gmm_v2's bit for bit.
+A down strip is one dot over the whole intermediate dim, accumulated in f32
+and rounded once: its output columns are final as soon as its weights land,
+no f32 accumulator round-trips VMEM, and they equal the sum of the
+intermediate chunks' f32 products bit for bit. A program can run one part
+(`Spec.parts`): that part of the intermediate dim's gate_up and that part of
+the output columns' down, the other parts' SiLU*up columns supplied by the
+caller.
 
 The expert is written as a program (`Program`) of DMA starts and per-unit
 steps, so a kernel can run them between its own work: `shared_expert` runs
@@ -61,7 +66,9 @@ class Spec:
     then down in strips of `strip` output columns through `down_slots`, with
     at most `window` units (chunks or strips) in flight: outstanding DMAs share
     the engine's bandwidth, so each unit issued beside the next one needed
-    delays it."""
+    delays it. With `parts` > 1 a program runs one of that many equal parts:
+    gate_up for that part of the intermediate dim, down for that part of the
+    output columns (over the whole intermediate dim)."""
 
     rows: int
     hidden: int
@@ -71,14 +78,17 @@ class Spec:
     gate_up_slots: int = 4
     down_slots: int = 2
     window: int = 4
+    parts: int = 1
 
     def __post_init__(self):
-        if self.hidden % QUANT_BLOCK or self.hidden % self.strip:
+        if self.parts < 1 or self.intermediate % self.parts:
+            raise ValueError(f"{self.parts} parts of {self.intermediate}")
+        if self.hidden % QUANT_BLOCK or self.hidden % (self.parts * self.strip):
             raise ValueError(f"hidden {self.hidden} is not whole blocks and strips")
-        if self.chunk % _MXU or self.intermediate % self.chunk:
+        if self.chunk % _MXU or self.part_width % self.chunk:
             raise ValueError(
                 f"chunk {self.chunk} must be whole MXU widths dividing "
-                f"{self.intermediate}"
+                f"{self.part_width}"
             )
         if self.strip % _MXU:
             raise ValueError(f"strip {self.strip} is not whole MXU widths")
@@ -88,12 +98,22 @@ class Spec:
             )
 
     @property
+    def part_width(self) -> int:
+        """Intermediate columns of one part."""
+        return self.intermediate // self.parts
+
+    @property
+    def part_cols(self) -> int:
+        """Output columns of one part."""
+        return self.hidden // self.parts
+
+    @property
     def chunks(self) -> int:
-        return self.intermediate // self.chunk
+        return self.part_width // self.chunk
 
     @property
     def strips(self) -> int:
-        return self.hidden // self.strip
+        return self.part_cols // self.strip
 
     @property
     def k_blocks(self) -> int:
@@ -163,8 +183,10 @@ class Program:
     Order: `start` (first DMAs), `prepare`, `gate_up_steps(lo, hi)` over every
     chunk, then `down_step(k)` for every strip; `output` reads a strip once
     its step ran. Every DMA is waited by a step. The weights land in stream
-    order (gate_up chunks, then down strips): a slot is refilled by the step
-    that empties it, and no unit is started before the one ahead of it."""
+    order (gate_up chunks, then down strips), at most `Spec.window` units in
+    flight (`Spec.issue_after`). `part` (an int or a traced scalar) picks the
+    part the program runs (`Spec.parts`): its gate_up steps fill that part's
+    columns of `act`, and its down steps need all of `act`."""
 
     spec: Spec
     x: object
@@ -180,10 +202,12 @@ class Program:
     out: object
     gate_up_sems: object
     down_sems: object
+    part: object = 0
 
     def _gate_up_copies(self, j, slot):
         c, f = self.spec.chunk, self.spec.intermediate
-        cols = [pl.ds(_aligned(j * c, c), c), pl.ds(_aligned(f + j * c, c), c)]
+        lo = self.part * self.spec.part_width + j * c
+        cols = [pl.ds(_aligned(lo, c), c), pl.ds(_aligned(f + lo, c), c)]
         sems = self.gate_up_sems.at[slot]
         return [
             pltpu.make_async_copy(
@@ -199,11 +223,20 @@ class Program:
             for i in range(2)
         ]
 
+    def strip_cols(self, k: int):
+        """The output columns of this part's down strip k."""
+        s, w = self.spec.strip, self.spec.part_cols
+        return pl.ds(_aligned(self.part * w + k * s, s), s)
+
+    def part_act_cols(self):
+        """The columns of `act` this part's gate_up steps fill."""
+        w = self.spec.part_width
+        return pl.ds(_aligned(self.part * w, w), w)
+
     def _down_copy(self, k: int):
-        s = self.spec.strip
         slot = k % self.spec.down_slots
         return pltpu.make_async_copy(
-            self.w2.at[:, pl.ds(k * s, s)],
+            self.w2.at[:, self.strip_cols(k)],
             self.w2_buf.at[slot],
             self.down_sems.at[slot],
         )
@@ -272,7 +305,8 @@ class Program:
         up = self._gate_up(slot, 1)
         # upstream's SiluAndMul as XLA lowers it: SiLU in f32, rounded to bf16.
         h = (gate / (1.0 + jnp.exp(-gate))).astype(jnp.bfloat16) * up
-        self.act[:, pl.ds(_aligned(j * spec.chunk, spec.chunk), spec.chunk)] = h
+        col = self.part * spec.part_width + j * spec.chunk
+        self.act[:, pl.ds(_aligned(col, spec.chunk), spec.chunk)] = h
 
         # The chunk this step releases is a fixed distance ahead (`issue_after`).
         ahead = min(spec.window, spec.gate_up_slots)
@@ -300,12 +334,11 @@ class Program:
             jax.lax.fori_loop(lo, hi, lambda j, c: (self._gate_up_step(j), c)[1], 0)
 
     def down_step(self, k: int):
-        """Waits strip k's down weights and computes its output columns (after
-        every gate_up chunk)."""
-        spec, s = self.spec, self.spec.strip
+        """Waits strip k's down weights and computes its output columns
+        (`strip_cols(k)` of `out`), once all of `act` is in."""
+        spec = self.spec
         self._down_copy(k).wait()
-        cols = pl.ds(k * s, s)
-        self.out[:, cols] = jnp.dot(
+        self.out[:, self.strip_cols(k)] = jnp.dot(
             self.act[...],
             self.w2_buf[k % spec.down_slots],
             preferred_element_type=jnp.float32,
@@ -315,7 +348,8 @@ class Program:
     def output(self, gate, rows=None, cols=None):
         """bf16(gate [rows, 1] * the expert) at those rows and columns (slices;
         None: all), as upstream's gated shared expert rounds it."""
-        rows, cols = rows or slice(None), cols or slice(None)
+        rows = slice(None) if rows is None else rows
+        cols = slice(None) if cols is None else cols
         return (gate * self.out[rows, cols]).astype(jnp.bfloat16)
 
 
@@ -349,16 +383,28 @@ def shared_expert(
     w13: jax.Array,
     w13_scale: jax.Array,
     w2: jax.Array,
-    **spec_kw,
+    *,
+    chunk: int = 256,
+    strip: int = 2048,
+    gate_up_slots: int = 4,
+    down_slots: int = 2,
+    window: int = 4,
 ) -> jax.Array:
     """gate * down(SiLU(x @ gate) * (x @ up)) on [rows, hidden] bf16, rounded
     as upstream's gated shared expert.
 
     w13 [hidden, 2I] FP8 (gate | up columns) with gmm_v2's block scales
     w13_scale [1, hidden / 512, 1, 2I]; w2 [I, hidden] bf16; gate [rows, 1]
-    bf16 (the sigmoid already applied). spec_kw: `Spec`'s chunk, strip and
-    slots."""
-    spec = spec_for(x, w2, **spec_kw)
+    bf16 (the sigmoid already applied). The keywords are `Spec`'s."""
+    spec = spec_for(
+        x,
+        w2,
+        chunk=chunk,
+        strip=strip,
+        gate_up_slots=gate_up_slots,
+        down_slots=down_slots,
+        window=window,
+    )
     args, in_specs = zip(*operands(x, gate, w13, w13_scale, w2))
     return pl.pallas_call(
         functools.partial(_kernel, spec=spec),

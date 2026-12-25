@@ -64,6 +64,19 @@ def test_unsupported_reason():
     assert "2x2x4" in staged_tp32.unsupported_reason(flat)
 
 
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_chip_peer_and_core(seed):
+    """chip_peer names the other TensorCore of the rank's chip and core_of the
+    rank's own, on scrambled slices."""
+    order = [int(i) for i in np.random.default_rng(seed).permutation(32)]
+    devices = _slice_devices(order)
+    table, _ = staged_tp32.layout(staged_tp32.device_coords(devices))
+    for m, d in enumerate(devices):
+        peer = devices[int(staged_tp32.chip_peer(table[m]))]
+        assert peer.coords == d.coords and peer.core_on_chip != d.core_on_chip
+        assert int(staged_tp32.core_of(table[m])) == d.core_on_chip
+
+
 def test_all_gather_fits_the_decode_buckets_only():
     ascending = tuple(range(32))
     permuted = tuple(reversed(ascending))

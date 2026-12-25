@@ -671,16 +671,19 @@ def _output_reduce_all_gather(
     )
 
 
-# Where the shared expert's steps run beside the gather (probe j-d1bc9211: the
-# launch is the weight stream's length when the stream never stalls): gate_up
-# chunks before the entry barrier is waited, then per round of the lanes'
-# stages (gate_up chunks, down strips), the down strips only once every chunk
-# ran; the rest after the gather.
-_SHARED_PRE_BARRIER_CHUNKS = 0
-_SHARED_ROUNDS = ((2, 0), (3, 0), (3, 1))
-# Output columns per down strip: half a combine column range, so the last strip
-# (computed after its weights land, before the combine) is short.
+# The two TensorCores of a chip split the shared expert: each streams and runs
+# the gate_up of half of the intermediate dim and the down of half of the
+# output columns (over the whole intermediate dim), swapping SiLU*up halves and
+# output columns over the chip, so each core streams half the weights.
+_SHARED_PARTS = 2
+# Where the shared expert's steps run beside the gather: per round of the
+# lanes' stages (gate_up chunks, down strips), the down strips only once every
+# chunk ran; the rest after the gather. Set for Qwen3.8's 4 chunks and 4 strips
+# per core (other shapes run correctly, the leftovers after the gather).
+_SHARED_ROUNDS = ((2, 0), (2, 2), (0, 2))
+# Output columns per down strip: half a combine column range.
 _SHARED_DOWN_STRIP = 1024
+
 # Weight units (4 MiB at Qwen3.8's shapes) in flight: enough for the stream's
 # full rate, few enough that the unit needed next lands soon.
 _SHARED_WINDOW = 4
@@ -689,6 +692,16 @@ _SHARED_WINDOW = 4
 # Output rows (one bf16 sublane tile) and columns the combine adds at a time.
 _COMBINE_ROWS = 16
 _COMBINE_COLS = 2048
+
+
+def _shared_parts(hidden: int, intermediate: int) -> int:
+    """_SHARED_PARTS where each core's half is whole gate_up chunks and whole
+    combine column ranges, else 1 (each core runs the whole expert)."""
+    whole = (
+        hidden % (_SHARED_PARTS * _COMBINE_COLS) == 0
+        and intermediate % (_SHARED_PARTS * shared_expert_stream.Spec.chunk) == 0
+    )
+    return _SHARED_PARTS if whole else 1
 
 
 def shared_expert_combines(num_tokens: int, ep_size: int) -> bool:
@@ -706,13 +719,16 @@ SHARED_EXPERT_OPERANDS = 4
 SHARED_EXPERT_NORM_OPERANDS = 6
 
 
-def _combine_strip(prog, gate_ref, num_tokens, cols, block, out_ref, ss=None):
-    """out_ref[:, cols] = the gathered routed rows (`block(m)`: mesh index m's)
-    + the gated expert (`prog.output`, gate_ref [T, 1] or on every lane of
-    [T, 128]), an output row tile at a time, as upstream's shared + routed add
-    rounds them. With ss ([T, 1] f32, the rows' sum of squares so far),
-    out_ref holds the residual on entry and gets residual + that sum rounded
-    to bf16, and ss adds its squares (`_norm`)."""
+def _combine_cols(prog, gate_ref, num_tokens, c, block, out_ref, ss=None):
+    """out_ref[:, column range c] (c an int or a traced index) = the gathered
+    routed rows (`block(m)`: mesh index m's) + the gated expert
+    (`prog.output`, gate_ref [T, 1] or on every lane of [T, 128]), an output
+    row tile at a time, as upstream's shared + routed add rounds them. With ss
+    ([column ranges, T, 1] f32), out_ref holds the residual on entry and gets
+    residual + that sum rounded to bf16, and ss[c] its rows' sum of squares
+    (`_norm`)."""
+    lo = c * _COMBINE_COLS
+    cols = pl.ds(lo if isinstance(lo, int) else pl.multiple_of(lo, 128), _COMBINE_COLS)
     per_rank = num_tokens // staged_tp32.NUM_DEVICES
     ranks = _COMBINE_ROWS // per_rank  # mesh indices per output row tile
     for t in range(num_tokens // _COMBINE_ROWS):
@@ -729,17 +745,21 @@ def _combine_strip(prog, gate_ref, num_tokens, cols, block, out_ref, ss=None):
         ).astype(out_ref.dtype)
         out_ref[rows, cols] = new
         new = new.astype(jnp.float32)
-        ss[rows, :] += jnp.sum(new * new, axis=1, keepdims=True)
+        ss[c, rows] = jnp.sum(new * new, axis=1, keepdims=True)
 
 
 def _norm(out_ref, ss, normed, weight, eps):
-    """normed = out_ref's RMS norm (ss: its rows' sum of squares) times
-    (weight + 1): the next layer's input norm as
+    """normed = out_ref's RMS norm (ss: its rows' sums of squares per combine
+    column range, added in column order whatever order they were computed in)
+    times (weight + 1): the next layer's input norm as
     layers/adapter/ir_ops.fused_add_rms_norm computes it."""
     num_tokens, hidden = out_ref.shape
     for t in range(num_tokens // _COMBINE_ROWS):
         rows = slice(t * _COMBINE_ROWS, (t + 1) * _COMBINE_ROWS)
-        inv = jax.lax.rsqrt(ss[rows, :] / hidden + eps)
+        sum_sq = ss[0, rows]
+        for c in range(1, hidden // _COMBINE_COLS):
+            sum_sq = sum_sq + ss[c, rows]
+        inv = jax.lax.rsqrt(sum_sq / hidden + eps)
         for c in range(0, hidden, _COMBINE_COLS):
             cols = slice(c, c + _COMBINE_COLS)
             w = weight[cols].reshape(1, _COMBINE_COLS).astype(jnp.float32) + 1.0
@@ -761,7 +781,7 @@ def _shared_expert_side(
     expert [T, hidden], as upstream's shared + routed add rounds them. With
     (residual [T, hidden], norm weight [hidden]) after them and `norm_eps`,
     its outputs are the next layer's input: (residual + that sum, its Gemma
-    RMS norm) (`_combine_strip`, `_norm`)."""
+    RMS norm) (`_combine_cols`, `_norm`)."""
     gate, w13, w13_scale, w2, *next_norm = shared
     if bool(next_norm) != (norm_eps is not None):
         raise ValueError("routing_moe: the next norm needs its weights and epsilon")
@@ -772,11 +792,21 @@ def _shared_expert_side(
         gate_up_slots=slots[0],
         down_slots=slots[1],
         window=_SHARED_WINDOW,
+        parts=_shared_parts(x.shape[1], w2.shape[0]),
     )
     operands, in_specs = zip(
         *shared_expert_stream.operands(x, gate, w13, w13_scale, w2)
     )
+    if spec.parts not in (1, 2):
+        raise ValueError(f"routing_moe: {spec.parts} shared-expert parts")
+    split = spec.parts == 2
     scratch = shared_expert_stream.scratch_shapes(spec)
+    if split:
+        # Semaphores of the swaps with the chip's other core: SiLU*up halves
+        # (send, recv), then down strips (send, recv).
+        scratch += [pltpu.SemaphoreType.DMA((1,))] * 2
+        scratch += [pltpu.SemaphoreType.DMA((spec.strips,))] * 2
+    num_tokens, hidden = x.shape
     if next_norm:
         operands = (*operands, *next_norm)
         in_specs = (
@@ -786,57 +816,120 @@ def _shared_expert_side(
         )
         scratch += [
             pltpu.SemaphoreType.DMA((1,)),
-            pltpu.VMEM((x.shape[0], 1), jnp.float32),  # rows' sum of squares
+            # rows' sums of squares per combine column range
+            pltpu.VMEM((hidden // _COMBINE_COLS, num_tokens, 1), jnp.float32),
         ]
-    pre = min(_SHARED_PRE_BARRIER_CHUNKS, spec.chunks)
-    rounds, g, d = [], pre, 0  # [(gate_up chunks, down strips)] per round
+    rounds, g, d = [], 0, 0  # [(gate_up chunks, down strips)] per round
     for n_g, n_d in _SHARED_ROUNDS:
         g_hi = min(g + n_g, spec.chunks)
         d_hi = min(d + n_d, spec.strips) if g_hi == spec.chunks else d
         rounds.append(((g, g_hi), (d, d_hi)))
         g, d = g_hi, d_hi
-    per_combine = _COMBINE_COLS // spec.strip
-    num_tokens, hidden = x.shape
+    if spec.part_cols % _COMBINE_COLS or _COMBINE_COLS % spec.strip:
+        raise ValueError(
+            f"routing_moe: no combine of {spec.part_cols} columns per core in "
+            f"down strips of {spec.strip}"
+        )
+    per_combine = _COMBINE_COLS // spec.strip  # strips per combine column range
+    part_combines = spec.part_cols // _COMBINE_COLS
     if not shared_expert_combines(num_tokens, staged_tp32.NUM_DEVICES):
         raise ValueError(
             f"routing_moe: no shared-expert combine for {num_tokens} tokens"
         )
 
-    def program(x_ref, w13_hbm, scale_hbm, w2_hbm, gate_ref, *rest):
+    def program(x_ref, w13_hbm, scale_hbm, w2_hbm, gate_ref, *rest, row):
         ss = None
         if next_norm:
             residual, weight, *rest = rest
-            *scratch_refs, sem, ss, out_ref, normed = rest
+            *rest, sem, ss, out_ref, normed = rest
             # The residual waits in the output until the combine adds to it.
             copy = pltpu.make_async_copy(residual, out_ref, sem.at[0])
             copy.start()
         else:
-            *scratch_refs, out_ref = rest
+            *rest, out_ref = rest
+        n_swap = 4 if split else 0
+        scratch_refs, swap = rest[: len(rest) - n_swap], rest[len(rest) - n_swap :]
+        part = staged_tp32.core_of(row) if split else 0
         prog = shared_expert_stream.Program(
-            spec, x_ref, w13_hbm, scale_hbm, w2_hbm, *scratch_refs
+            spec, x_ref, w13_hbm, scale_hbm, w2_hbm, *scratch_refs, part=part
         )
+        peer = staged_tp32.chip_peer(row) if split else None
+        sends, done = [], set()
+
+        def swap_copy(cols_of, ref, i, k=0):
+            """The copy of ref[:, cols_of(k)] to the same columns of the other
+            core's ref, on swap semaphores i (send) and i + 1 (recv)."""
+            return pltpu.make_async_remote_copy(
+                ref.at[:, cols_of(k)],
+                ref.at[:, cols_of(k)],
+                swap[i].at[k],
+                swap[i + 1].at[k],
+                device_id=(peer,),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+
+        def gate_up(lo, hi):
+            prog.gate_up_steps(lo, hi)
+            if split and hi == spec.chunks and "act" not in done:
+                done.add("act")
+                sends.append(swap_copy(lambda k: prog.part_act_cols(), prog.act, 0))
+                sends[-1].start()
+
+        # The same program run by the other core: its columns.
+        other = dataclasses.replace(prog, part=1 - part)
+
+        def down(k):
+            if split and "peer_act" not in done:
+                done.add("peer_act")
+                peer_act = prog.act.at[:, other.part_act_cols()]
+                pltpu.make_async_copy(peer_act, peer_act, swap[1].at[0]).wait()
+            prog.down_step(k)
+            done.add(k)
+            if split:
+                sends.append(swap_copy(prog.strip_cols, prog.out, 2, k))
+                sends[-1].start()
+
         prog.start()
         yield
         prog.prepare()
-        prog.gate_up_steps(0, pre)
         yield
         for (g_lo, g_hi), (d_lo, d_hi) in rounds:
-            prog.gate_up_steps(g_lo, g_hi)
+            gate_up(g_lo, g_hi)
             for k in range(d_lo, d_hi):
-                prog.down_step(k)
+                down(k)
             yield []
-        prog.gate_up_steps(g, spec.chunks)
+        gate_up(g, spec.chunks)
         block = yield staged_tp32.GATHERED
         if next_norm:
             copy.wait()
-            ss[...] = jnp.zeros(ss.shape, ss.dtype)
-        for c in range(spec.strips // per_combine):
-            for k in range(max(d, c * per_combine), (c + 1) * per_combine):
-                prog.down_step(k)
-            cols = slice(c * _COMBINE_COLS, (c + 1) * _COMBINE_COLS)
-            _combine_strip(prog, gate_ref, num_tokens, cols, block, out_ref, ss)
+        # This core's column ranges and the other's, alternately: the other's
+        # strips arrive while this core computes its own.
+        for i in range(part_combines):
+            strips = range(i * per_combine, (i + 1) * per_combine)
+            for k in strips:
+                if k not in done:
+                    down(k)
+            _combine_cols(
+                prog, gate_ref, num_tokens, part * part_combines + i, block, out_ref, ss
+            )
+            if not split:
+                continue
+            for k in strips:
+                cols = prog.out.at[:, other.strip_cols(k)]
+                pltpu.make_async_copy(cols, cols, swap[3].at[k]).wait()
+            _combine_cols(
+                prog,
+                gate_ref,
+                num_tokens,
+                (1 - part) * part_combines + i,
+                block,
+                out_ref,
+                ss,
+            )
         if next_norm:
             _norm(out_ref, ss, normed, weight, norm_eps)
+        for c in sends:
+            c.wait_send()
 
     out = jax.ShapeDtypeStruct(x.shape, jnp.bfloat16)
     return staged_tp32.Side(
@@ -845,6 +938,7 @@ def _shared_expert_side(
         scratch_shapes=tuple(scratch),
         out_shapes=(out, out) if next_norm else (out,),
         program=program,
+        with_row=True,
     )
 
 
@@ -860,10 +954,13 @@ def _side_bytes(
         strip=_SHARED_DOWN_STRIP,
         gate_up_slots=slots[0],
         down_slots=slots[1],
+        parts=_shared_parts(hidden, intermediate),
     )
     outputs = (2 if next_norm else 1) * rows * hidden * 2
-    # The weight: one sublane tile; the sums: [rows, 1] f32 on whole lane tiles.
-    norm = 16 * hidden * 2 + rows * 128 * 4 if next_norm else 0
+    # The weight: one sublane tile; the sums: [rows, 1] f32 per combine column
+    # range, on whole lane tiles.
+    sums = (hidden // _COMBINE_COLS) * rows * 128 * 4
+    norm = 16 * hidden * 2 + sums if next_norm else 0
     return shared_expert_stream.vmem_bytes(spec) + rows * hidden * 2 + outputs + norm
 
 
@@ -882,7 +979,8 @@ def _shared_expert_bytes(x: jax.Array, shared: tuple, slots: tuple[int, int]) ->
 # gather: a gate_up slot holds one chunk's gate and up columns, a down slot one
 # strip of output columns over the whole intermediate dim. Fewer slots than
 # _SHARED_WINDOW narrow the window.
-_SHARED_SLOTS = ((4, 4), (4, 3), (3, 3), (3, 2), (2, 2), (2, 1))
+# (4, 3) is left out: no faster than (4, 2) at 128 rows (probe j-77df7c50).
+_SHARED_SLOTS = ((4, 4), (4, 2), (3, 2), (2, 2), (2, 1))
 
 
 def shared_expert_fits(

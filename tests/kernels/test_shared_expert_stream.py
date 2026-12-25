@@ -179,6 +179,20 @@ def test_matches_served_path(rows):
     assert _max_ulps(got, want) <= 2.0
 
 
+@pytest.mark.parametrize(
+    "hidden,inter,parts",
+    [(8192, 2048, 2), (4096, 512, 2), (2048, 512, 1), (6144, 2048, 1), (8192, 768, 1)],
+)
+def test_shared_parts_split_only_whole_halves(hidden, inter, parts):
+    """The chip's cores split the expert only where each half is whole
+    gate_up chunks and combine column ranges; elsewhere the fit is still
+    answered (each core runs it all)."""
+    from vllm_torchtpu.kernels import routing_moe_replicated as rmr
+
+    assert rmr._shared_parts(hidden, inter) == parts
+    assert isinstance(rmr.shared_expert_fits(64, hidden, inter, 32, 20), bool)
+
+
 def test_combine_admits_whole_rank_blocks():
     from vllm_torchtpu.kernels import routing_moe_replicated as rmr
 
@@ -190,12 +204,14 @@ def test_combine_admits_whole_rank_blocks():
     ]
 
 
-@pytest.mark.parametrize("mode", ["side", "norm_side"])
+@pytest.mark.parametrize("mode", ["side", "norm_side", "side_one_part"])
 def test_side_combine_interpret(mode):
     """The routing MoE op's shared-expert Side beside the staged gather (32 CPU
     devices, interpret mode): every rank's output is the gathered routed rows,
-    in mesh order, + the gated expert; with the next layer's input norm
-    ("norm_side"), the residual + that sum and its RMS norm."""
+    in mesh order, + the gated expert, whether a chip's two cores split the
+    expert (default) or each runs all of it ("side_one_part"); with the next
+    layer's input norm ("norm_side"), the residual + that sum and its RMS
+    norm."""
     flags = [
         f
         for f in os.environ.get("XLA_FLAGS", "").split()
@@ -217,7 +233,7 @@ def test_side_combine_interpret(mode):
     assert "SIDE_OK" in out.stdout, out.stdout[-2000:]
 
 
-def _check_side_in_process(next_norm: bool = False) -> None:
+def _check_side_in_process(next_norm: bool = False, parts: int | None = None) -> None:
     from jax.experimental import pallas as pl
     from jax.sharding import Mesh
     from jax.sharding import PartitionSpec as P
@@ -225,6 +241,8 @@ def _check_side_in_process(next_norm: bool = False) -> None:
     from vllm_torchtpu.kernels import routing_moe_replicated as rmr
     from vllm_torchtpu.kernels.collectives import staged_tp32
 
+    if parts is not None:
+        rmr._SHARED_PARTS = parts
     rows, hidden, inter = 64, 4096, 512
     x, gate, w13, w13_scale, w2 = _inputs(rows, hidden, inter, seed=5)
     shared = _tail(_gate_up_jnp(x, w13, w13_scale), gate, w2)
@@ -313,6 +331,9 @@ def _check_side_in_process(next_norm: bool = False) -> None:
             for got, ref in ((res_out[m], res_ref), (normed[m], normed_ref)):
                 err = np.linalg.norm(got - ref) / np.linalg.norm(ref)
                 assert err < 5e-3, (m, err)
+            # Every rank (both cores of each chip) holds the same values.
+            assert np.array_equal(res_out[m], res_out[0]), m
+            assert np.array_equal(normed[m], normed[0]), m
         # Fault: the norm weight without its +1 is caught.
         bad = res_ref / np.sqrt(var + eps) * (w - 1.0)
         assert np.linalg.norm(normed[0] - bad) / np.linalg.norm(normed[0]) > 5e-2
@@ -322,6 +343,7 @@ def _check_side_in_process(next_norm: bool = False) -> None:
     for m in range(32):
         err = np.linalg.norm(out[m] - want) / np.linalg.norm(want)
         assert err < 5e-3, (m, err)
+        assert np.array_equal(out[m], out[0]), m
     # Fault: the routed rows in q order (what the gather holds) are caught.
     q_order = np.asarray(routed, np.float32).reshape(32, 2, hidden)[np.argsort(qs)]
     bad = np.asarray(shared.astype(jnp.float32)) + q_order.reshape(rows, hidden)
@@ -334,3 +356,5 @@ if __name__ == "__main__":
         _check_side_in_process()
     elif sys.argv[1:] == ["norm_side"]:
         _check_side_in_process(next_norm=True)
+    elif sys.argv[1:] == ["side_one_part"]:
+        _check_side_in_process(parts=1)
