@@ -279,6 +279,91 @@ def test_moe_gmm_uses_selected_ragged_gather_reduce(
         np.testing.assert_array_equal(args[3], valid)
 
 
+def test_combine_part_slots_take_each_groups_slice():
+    # 2 groups (ranks) x 4 tokens x topk 2: part p is tokens [2p, 2p + 2) of
+    # each group, in group order.
+    slots = jnp.arange(16, dtype=jnp.int32)
+    parts = [
+        fused_moe_gmm.combine_part_slots(slots, groups=2, parts=2, part=p)
+        for p in range(2)
+    ]
+    np.testing.assert_array_equal(parts[0], [0, 1, 2, 3, 8, 9, 10, 11])
+    np.testing.assert_array_equal(parts[1], [4, 5, 6, 7, 12, 13, 14, 15])
+    np.testing.assert_array_equal(
+        fused_moe_gmm.combine_part_slots(slots, groups=2, parts=1, part=0), slots
+    )
+
+
+def _moe_gmm_with_fake_combine(monkeypatch, *, combine_parts, use_ep=True):
+    """moe_gmm over 2 groups of 4 tokens (topk 2) with a combine that records
+    its slots and returns its first index per token."""
+    topk, num_tokens, hidden = 2, 8, 4
+    routes = num_tokens * topk
+    monkeypatch.setattr(
+        fused_moe_gmm.pltpu,
+        "get_tpu_info",
+        lambda: types.SimpleNamespace(
+            chip_version=pltpu.ChipVersion.TPU_7X,
+            sparse_core=types.SimpleNamespace(
+                num_lanes=16, num_cores=2, num_subcores=16
+            ),
+            num_lanes=128,
+            vmem_capacity_bytes=64 << 20,
+        ),
+    )
+    monkeypatch.setattr(fused_moe_gmm, "get_packing_factor", lambda *a, **k: 1)
+    monkeypatch.setattr(
+        fused_moe_gmm, "gmm_wrapper", lambda *a, **k: jnp.ones((routes, 4))
+    )
+    calls = []
+
+    def fake_combine(x, indices, weights, valid, *, reduce_group_size):
+        calls.append((indices, weights, valid))
+        first = indices.reshape(-1, reduce_group_size)[:, 0]
+        return jnp.broadcast_to(first[:, None], (first.size, hidden)).astype(x.dtype)
+
+    monkeypatch.setattr(fused_moe_gmm, "ragged_gather_reduce", fake_combine)
+    indices = jnp.arange(routes, dtype=jnp.int32)
+    out = fused_moe_gmm.moe_gmm(
+        x=jnp.ones((routes, 4)),
+        w1=jnp.ones((1, 4, 4)),
+        w1_scale=None,
+        w1_bias=None,
+        w2=jnp.ones((1, 4, hidden)),
+        w2_scale=None,
+        w2_bias=None,
+        group_sizes=jnp.array([routes], dtype=jnp.int32),
+        argsort_revert_indices=indices,
+        topk_weights_flat=jnp.full((routes,), 0.5),
+        valid_mask_flat=jnp.ones((routes,), dtype=jnp.bool_),
+        token_indices_sorted=indices // topk,
+        activation="silu",
+        num_tokens=num_tokens,
+        topk=topk,
+        use_ep=use_ep,
+        use_sparse_core=True,
+        combine_parts=combine_parts,
+        combine_groups=2,
+    )
+    return out, calls
+
+
+def test_moe_gmm_combines_each_part_on_its_own_slots(monkeypatch):
+    out, calls = _moe_gmm_with_fake_combine(monkeypatch, combine_parts=2)
+    assert len(calls) == 2
+    # Part p: tokens [2p, 2p + 2) of each group of 4, i.e. slots 2 per token.
+    np.testing.assert_array_equal(calls[0][0], [0, 1, 2, 3, 8, 9, 10, 11])
+    np.testing.assert_array_equal(calls[1][0], [4, 5, 6, 7, 12, 13, 14, 15])
+    assert all(c[1].shape == c[2].shape == (8,) for c in calls)
+    np.testing.assert_array_equal(np.asarray(out[0])[:, 0], [0, 2, 8, 10])
+    np.testing.assert_array_equal(np.asarray(out[1])[:, 0], [4, 6, 12, 14])
+
+
+def test_moe_gmm_combine_parts_need_the_ep_sparse_core_combine(monkeypatch):
+    with pytest.raises(ValueError, match="EP SparseCore combine"):
+        _moe_gmm_with_fake_combine(monkeypatch, combine_parts=2, use_ep=False)
+
+
 def _require_tpu() -> None:
     try:
         backend = jax.default_backend()
@@ -1976,3 +2061,49 @@ def test_fused_moe_fp8_rows_match_dequantized_rows(num_tokens, hidden):
     else:
         scale_out = np.abs(expected).max()
         np.testing.assert_allclose(actual / scale_out, expected / scale_out, atol=0.05)
+
+
+@pytest.mark.tpu_test
+def test_fused_moe_combine_parts_match_one_output():
+    """Each combine part holds its slice of every group's tokens, bit for bit
+    the single combine's rows."""
+    _require_tpu()
+    groups, parts, per_group = 4, 2, 256
+    num_tokens = groups * per_group
+    hidden, intermediate, num_experts, topk = 2048, 512, 16, 8
+    keys = jax.random.split(jax.random.key(0), 4)
+    hidden_states = jax.random.normal(keys[0], (num_tokens, hidden)).astype(
+        jnp.bfloat16
+    )
+    w1 = (
+        jax.random.normal(keys[1], (num_experts, hidden, 2 * intermediate)) / 10
+    ).astype(jnp.bfloat16)
+    w2 = (jax.random.normal(keys[2], (num_experts, intermediate, hidden)) / 10).astype(
+        jnp.bfloat16
+    )
+    # Global expert ids over 4 ranks of 16; rank 0's experts are local.
+    topk_ids = jax.random.randint(keys[3], (num_tokens, topk), 0, 4 * num_experts)
+    topk_weights = jnp.full((num_tokens, topk), 1 / topk, dtype=jnp.bfloat16)
+    kwargs = dict(
+        hidden_states=hidden_states,
+        w1=w1,
+        w2=w2,
+        w1_scale=None,
+        w2_scale=None,
+        w1_bias=None,
+        w2_bias=None,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids.astype(jnp.int32),
+        experts_start=jnp.int32(0),
+        topk=topk,
+        activation="silu",
+        use_ep=True,
+    )
+    whole = fused_moe_func(**kwargs)
+    split = fused_moe_func(**kwargs, combine_parts=parts, combine_groups=groups)
+    blocks = np.asarray(whole).reshape(groups, parts, per_group // parts, hidden)
+    assert len(split) == parts
+    for p in range(parts):
+        np.testing.assert_array_equal(
+            np.asarray(split[p]), blocks[:, p].reshape(-1, hidden)
+        )

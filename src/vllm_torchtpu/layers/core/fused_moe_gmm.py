@@ -647,6 +647,22 @@ def prepare_routed_gmm_inputs(
     )
 
 
+def combine_part_slots(
+    slots: jax.Array, *, groups: int, parts: int, part: int
+) -> jax.Array:
+    """The routing slots (token-major, ``topk`` per token) of one combine part.
+
+    The tokens form ``groups`` equal blocks (the reduce-scatter's ranks, in
+    order); part ``part`` holds the ``part``-th of ``parts`` equal slices of
+    each block. A reduce-scatter of that part's output then gives each rank
+    its own slice of tokens, so the parts' combines and reduce-scatters can
+    overlap one another.
+    """
+    if parts == 1:
+        return slots
+    return slots.reshape(groups, parts, -1)[:, part].reshape(-1)
+
+
 def moe_gmm(
     x: jax.Array,
     w1: jax.Array,
@@ -670,7 +686,9 @@ def moe_gmm(
     rhs_quant_dtype: jnp.dtype | None = None,
     lhs_scale: jax.Array | None = None,
     act_dtype: jnp.dtype | None = None,
-) -> jax.Array:
+    combine_parts: int = 1,
+    combine_groups: int = 1,
+) -> jax.Array | tuple[jax.Array, ...]:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
     The valid-mask gating below is a no-op for non-EP runs without
@@ -681,8 +699,21 @@ def moe_gmm(
 
     With ``lhs_scale`` (gmm_v2's lane-broadcast row scales), ``x`` holds the
     routed rows pre-quantized to fp8 and the result is in ``act_dtype``.
+
+    With ``combine_parts`` > 1 (EP SparseCore combine only), the result is one
+    output per part, from its own combine call: see ``combine_part_slots``.
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
+    ragged_ep_combine = (
+        use_ep
+        and use_sparse_core
+        and argsort_revert_indices.size > onehot_moe_permute_threshold
+    )
+    if combine_parts > 1 and not ragged_ep_combine:
+        raise ValueError(
+            f"combine_parts={combine_parts} needs the EP SparseCore combine (use_ep, "
+            "use_sparse_core and more routes than the one-hot permute threshold)"
+        )
     if act_dtype is None:
         act_dtype = x.dtype
 
@@ -706,18 +737,15 @@ def moe_gmm(
     valid_mask = valid_mask_flat.reshape((num_tokens, topk))
 
     pair_period = None
-    if (
-        use_ep
-        and use_sparse_core
-        and argsort_revert_indices.size > onehot_moe_permute_threshold
-    ):
+    if ragged_ep_combine:
         pair_period = _combine_column_pair_period(
             gmm1_res,
             w2,
             w2_scale,
             w2_bias,
             group_sizes,
-            num_routes=argsort_revert_indices.size,
+            # Each part's combine gathers its own routes.
+            num_routes=argsort_revert_indices.size // combine_parts,
             topk=topk,
             act_dtype=act_dtype,
             rhs_quant_dtype=rhs_quant_dtype,
@@ -734,14 +762,27 @@ def moe_gmm(
         rhs_quant_dtype=rhs_quant_dtype,
         out_column_pair_period=pair_period,
     )
-    if pair_period is not None:
-        return ragged_gather_reduce_v2_column_packed(
-            gmm2_res,
-            argsort_revert_indices,
-            topk_weights_flat,
-            valid_mask_flat,
-            reduce_group_size=topk,
-        ).astype(act_dtype)
+    if ragged_ep_combine and (pair_period is not None or combine_parts > 1):
+        reduce = (
+            ragged_gather_reduce
+            if pair_period is None
+            else ragged_gather_reduce_v2_column_packed
+        )
+        slots = (argsort_revert_indices, topk_weights_flat, valid_mask_flat)
+        outs = tuple(
+            reduce(
+                gmm2_res,
+                *(
+                    combine_part_slots(
+                        a, groups=combine_groups, parts=combine_parts, part=part
+                    )
+                    for a in slots
+                ),
+                reduce_group_size=topk,
+            ).astype(act_dtype)
+            for part in range(combine_parts)
+        )
+        return outs if combine_parts > 1 else outs[0]
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
     use_local_ragged_combine = (
@@ -922,6 +963,8 @@ def moe_gmm_rows(
         "topk_weights_float32",
         "return_rows",
         "act_dtype",
+        "combine_parts",
+        "combine_groups",
     ),
 )
 def fused_moe_func(
@@ -947,6 +990,8 @@ def fused_moe_func(
     topk_weights_float32: bool = False,
     return_rows: bool = False,
     act_dtype: jnp.dtype | None = None,
+    combine_parts: int = 1,
+    combine_groups: int = 1,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -975,7 +1020,22 @@ def fused_moe_func(
     ``quantize_pack_fp8_lhs`` and ``lhs_scale`` their [num_tokens] scales; the
     result is in ``act_dtype``. The routed grouped GEMM takes those fp8 rows as
     they are; the paths that need the activations dequantize them first.
+
+    With ``combine_parts`` > 1, the result is ``combine_parts`` outputs of
+    ``num_tokens // combine_parts`` rows, part p holding the p-th slice of each
+    of ``combine_groups`` equal token blocks (``combine_part_slots``). Only the
+    routed EP SparseCore path serves it. The annotation stays ``jax.Array``:
+    jax_op builds the op from it and refuses a union, so the parts op gets its
+    tuple annotation from ``fused_moe._returning_parts``.
     """
+    if combine_parts > 1 and (
+        return_rows or hidden_states.shape[0] % (combine_groups * combine_parts)
+    ):
+        raise ValueError(
+            f"combine_parts={combine_parts} needs weighted sums (no return_rows) of "
+            f"a token count divisible by {combine_groups} x {combine_parts}; got "
+            f"{hidden_states.shape[0]} tokens, return_rows={return_rows}"
+        )
 
     # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
     # expected by gmm_v2.
@@ -1051,6 +1111,7 @@ def fused_moe_func(
     if (
         row_info is None
         and not return_rows
+        and combine_parts == 1
         and 0 < num_tokens <= _DENSE_EXPERT_THRESHOLD
         and can_use_dense_expert(
             hidden_states,
@@ -1135,5 +1196,10 @@ def fused_moe_func(
         rhs_quant_dtype=rhs_quant_dtype,
         lhs_scale=x_scale,
         act_dtype=act_dtype,
+        combine_parts=combine_parts,
+        combine_groups=combine_groups,
     )
+    if combine_parts > 1:
+        part_tokens = num_tokens // combine_parts
+        return tuple(part[:part_tokens, :hidden_size] for part in x)
     return x[:num_tokens, :hidden_size]
