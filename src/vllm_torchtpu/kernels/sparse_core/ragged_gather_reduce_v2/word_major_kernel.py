@@ -15,12 +15,13 @@
 
 An output word row (a row of the output's 32-bit view) packs two tokens, so
 its source slots are one 16-slot vector. Each subcore owns a run of output
-tile groups (8 word rows) and a column range. It compacts the run's valid
-rows into a row list, padded so that the rows of one output word row never
-straddle a 16-row sub-chunk, then, one column chunk at a time, gathers the
-rows a sub-chunk at a time and reduces each word row with a loop specialized
-to its row counts. Finished tile groups leave as one contiguous copy, empty
-ones as a copy of a zero tile.
+tile groups (8 word rows) and a column range. A first call
+(call_plan_pipeline), which needs only the routing, compacts the run's valid
+rows into an HBM row list, padded so that the rows of one output word row
+never straddle a 16-row sub-chunk. The combine call (call_planned_pipeline)
+then, one column chunk at a time, gathers the rows a sub-chunk at a time and
+reduces each word row with a loop specialized to its row counts. Finished
+tile groups leave as one contiguous copy, empty ones as a copy of a zero tile.
 
 A column-packed source (``WordMajorConfig.column_packed``) holds a row's
 bfloat16 columns in pairs per 32-bit word, so a gathered row brings only its
@@ -67,7 +68,7 @@ class _State:
     REGION = 7  # this subcore's offset in the row list arrays
     COL = 8  # first output column of the current column chunk
     TILE_COPIES = 9  # output tile copies started (stage and zero)
-    RESIDENT = 10  # the whole row list stayed in VMEM (no HBM round trip)
+    RESIDENT = 10  # the whole row list is in the VMEM window for every chunk
     PENDING = 11  # [11 + slot]: that slot's copy has not been waited on
 
 
@@ -90,13 +91,13 @@ def _gather_unroll(cfg: wm_config.WordMajorConfig, shape=None) -> int:
     return _UNROLL // 2
 
 
-def call_kernel_pipeline(
+def _run_bounds(
     core_id: jax.Array,
     row_partition_id: jax.Array,
     refs: wm_refs.KernelRefs,
-    col_start: jax.Array,
     cfg: wm_config.WordMajorConfig,
-):
+) -> tuple[jax.Array, jax.Array]:
+    """This subcore's run of tile groups [first, end); sets its row list region."""
     num_simd_lanes = cfg.sc_info.num_lanes
     first_group = _select_partition(
         refs.scratch.partitions_vmem[pl.ds(0, num_simd_lanes)], row_partition_id, cfg
@@ -106,8 +107,96 @@ def call_kernel_pipeline(
         row_partition_id,
         cfg,
     )
+    refs.scratch.state_smem[_State.REGION] = core_id * cfg.row_list_region_size
+    return first_group, end_group
+
+
+def call_plan_pipeline(
+    core_id: jax.Array,
+    row_partition_id: jax.Array,
+    refs: wm_refs.KernelRefs,
+    counts_hbm_ref: jax.Ref,
+    cfg: wm_config.WordMajorConfig,
+):
+    """Compacts this subcore's rows to its HBM row list and writes their count
+    to the first lane of its vector of counts_hbm_ref (call_planned_pipeline
+    reads both)."""
+    num_simd_lanes = cfg.sc_info.num_lanes
+    first_group, end_group = _run_bounds(core_id, row_partition_id, refs, cfg)
+    num_entries = _compact_rows(first_group, end_group, refs, cfg)
+    # The count takes the partition table's first lanes, read above.
+    count = refs.scratch.partitions_vmem.at[pl.ds(0, num_simd_lanes)]
+    count[...] = jnp.full((num_simd_lanes,), num_entries, jnp.int32)
+    copy = pltpu.make_async_copy(
+        count,
+        counts_hbm_ref.at[pl.ds(core_id * num_simd_lanes, num_simd_lanes)],
+        refs.scratch.sem.at[0],
+    )
+    copy.start()
+    copy.wait()
+
+
+def call_planned_pipeline(
+    core_id: jax.Array,
+    row_partition_id: jax.Array,
+    refs: wm_refs.KernelRefs,
+    counts_hbm_ref: jax.Ref,
+    col_start: jax.Array,
+    cfg: wm_config.WordMajorConfig,
+):
+    """Gathers and reduces the rows call_plan_pipeline compacted."""
+    num_simd_lanes = cfg.sc_info.num_lanes
+    scratch = refs.scratch
+    first_group, end_group = _run_bounds(core_id, row_partition_id, refs, cfg)
+    # The count takes the partition table's first lanes, read just above.
+    count = scratch.partitions_vmem.at[pl.ds(0, num_simd_lanes)]
+    copy = pltpu.make_async_copy(
+        counts_hbm_ref.at[pl.ds(core_id * num_simd_lanes, num_simd_lanes)],
+        count,
+        scratch.sem.at[0],
+    )
+    copy.start()
+    copy.wait()
+    num_entries = count[...][0]
+    resident = num_entries <= cfg.window_size
+    scratch.state_smem[_State.RESIDENT] = resident.astype(jnp.int32)
+
+    # A row list within one window is loaded once, for every column chunk.
+    @pl.when(resident)
+    def _():
+        start = scratch.state_smem[_State.REGION]
+        copies = [
+            pltpu.make_async_copy(
+                hbm.at[pl.ds(start, cfg.window_size)],
+                vmem.at[pl.ds(0, cfg.window_size)],
+                scratch.sem.at[0],
+            )
+            for vmem, hbm in (
+                (scratch.slots_vmem, refs.data.row_slots),
+                (scratch.sources_vmem, refs.data.row_sources),
+                (scratch.weights_vmem, refs.data.row_weights),
+            )
+        ]
+        for c in copies:
+            c.start()
+        for c in copies:
+            c.wait()
+
+    _reduce_columns(first_group, end_group, num_entries, refs, col_start, cfg)
+
+
+def _reduce_columns(
+    first_group: jax.Array,
+    end_group: jax.Array,
+    num_entries: jax.Array,
+    refs: wm_refs.KernelRefs,
+    col_start: jax.Array,
+    cfg: wm_config.WordMajorConfig,
+):
+    """Gathers and reduces the row list, one column chunk at a time, and
+    copies every tile group of the run out."""
+    num_simd_lanes = cfg.sc_info.num_lanes
     state = refs.scratch.state_smem
-    state[_State.REGION] = core_id * cfg.row_list_region_size
     state[_State.SLOT] = _SLOTS - 1
     for slot in range(_SLOTS):
         state[_State.PENDING + slot] = 0
@@ -120,8 +209,6 @@ def call_kernel_pipeline(
         @plsc.parallel_loop(0, cfg.col_chunk_size, step=num_simd_lanes, unroll=_UNROLL)
         def _(c, r=r):
             refs.scratch.zero_tile_vmem[r, pl.ds(c, num_simd_lanes)] = zero
-
-    num_entries = _compact_rows(first_group, end_group, refs, cfg)
 
     @pl.loop(0, cfg.num_col_chunks)
     def _(c):
@@ -175,8 +262,7 @@ def _compact_rows(
 
     Each 16-slot vector's rows go to one sub-chunk (a vector holds whole
     word rows), padded before it with entries of slot -1, distinct source rows
-    and weight 0. The list stays in the VMEM window when it fits it
-    (state RESIDENT, read by _run_window), else it goes to the HBM row list.
+    and weight 0, staged in the VMEM window and copied to the HBM row list.
     Returns the row list's length, a sub-chunk multiple.
     """
     num_simd_lanes = cfg.sc_info.num_lanes
@@ -240,8 +326,8 @@ def _compact_rows(
         )
 
     num_chunks = pl.cdiv(end_slot - first_slot, in_chunk)
-    # Flushing to the HBM row list starts only once a round could overflow
-    # the staging; a row list that fits stays resident for the gathers.
+    # Staged entries go to the HBM row list once a round could overflow the
+    # staging, and the rest at the end.
     flush_above = cfg.window_size - 2 * (in_chunk + num_simd_lanes)
     state[_State.STAGED] = 0
     state[_State.WRITTEN] = 0
@@ -344,12 +430,7 @@ def _compact_rows(
     n = state[_State.STAGED]
     pad_at(n)
     n = config.align_to(n, num_simd_lanes)
-    resident = state[_State.WRITTEN] == 0
-    state[_State.RESIDENT] = resident.astype(jnp.int32)
-
-    @pl.when(jnp.logical_not(resident))
-    def _():
-        flush(pl.cdiv(n, out_chunk))
+    flush(pl.cdiv(n, out_chunk))
 
     return state[_State.WRITTEN] + n
 

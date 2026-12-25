@@ -200,24 +200,61 @@ def _preprocess_word_major(
     )
 
 
-def word_major_main_kernel(
+def word_major_plan_kernel(
     scalar_ref: word_major_refs.IndexRef,
-    in_hbm_ref: jax.Ref,
     topk_weights_hbm_ref: jax.Ref,
-    out_hbm_ref: jax.Ref,
     row_slots_hbm_ref: jax.Ref,
     row_sources_hbm_ref: jax.Ref,
     row_weights_hbm_ref: jax.Ref,
+    counts_hbm_ref: jax.Ref,
     scratch_ref: word_major_refs.ScratchRef,
     *,
     cfg: word_major_config.WordMajorConfig,
 ):
+    """Each subcore compacts its run's rows to its HBM row list."""
+    core_id = jax.lax.axis_index((cfg.core_axis_name, cfg.subcore_axis_name))
+    refs = word_major_refs.KernelRefs(
+        index=scalar_ref,
+        data=word_major_refs.DataRef(
+            source=None,
+            topk_weights=topk_weights_hbm_ref,
+            out=None,
+            row_slots=row_slots_hbm_ref,
+            row_sources=row_sources_hbm_ref,
+            row_weights=row_weights_hbm_ref,
+        ),
+        scratch=scratch_ref,
+    )
+    _stage_partitions(refs)
+    word_major_kernel.call_plan_pipeline(
+        core_id=core_id,
+        row_partition_id=core_id // cfg.num_column_partitions,
+        refs=refs,
+        counts_hbm_ref=counts_hbm_ref,
+        cfg=cfg,
+    )
+
+
+def word_major_planned_kernel(
+    scalar_ref: word_major_refs.IndexRef,
+    in_hbm_ref: jax.Ref,
+    row_slots_hbm_ref: jax.Ref,
+    row_sources_hbm_ref: jax.Ref,
+    row_weights_hbm_ref: jax.Ref,
+    counts_hbm_ref: jax.Ref,
+    out_hbm_ref: jax.Ref,
+    scratch_ref: word_major_refs.ScratchRef,
+    *,
+    cfg: word_major_config.WordMajorConfig,
+):
+    """Each subcore gathers and reduces the row list word_major_plan_kernel
+    wrote for it."""
     core_id = jax.lax.axis_index((cfg.core_axis_name, cfg.subcore_axis_name))
     refs = word_major_refs.KernelRefs(
         index=scalar_ref,
         data=word_major_refs.DataRef(
             source=in_hbm_ref,
-            topk_weights=topk_weights_hbm_ref,
+            topk_weights=None,
             out=out_hbm_ref,
             row_slots=row_slots_hbm_ref,
             row_sources=row_sources_hbm_ref,
@@ -225,21 +262,25 @@ def word_major_main_kernel(
         ),
         scratch=scratch_ref,
     )
-    partitions_dma = pltpu.make_async_copy(
+    _stage_partitions(refs)
+    word_major_kernel.call_planned_pipeline(
+        core_id=core_id,
+        row_partition_id=core_id // cfg.num_column_partitions,
+        refs=refs,
+        counts_hbm_ref=counts_hbm_ref,
+        col_start=(core_id % cfg.num_column_partitions) * cfg.col_size,
+        cfg=cfg,
+    )
+
+
+def _stage_partitions(refs: word_major_refs.KernelRefs):
+    copy = pltpu.make_async_copy(
         refs.index.group_partitions,
         refs.scratch.partitions_vmem,
         refs.scratch.sem.at[0],
     )
-    partitions_dma.start()
-    partitions_dma.wait()
-
-    word_major_kernel.call_kernel_pipeline(
-        core_id=core_id,
-        row_partition_id=core_id // cfg.num_column_partitions,
-        refs=refs,
-        col_start=(core_id % cfg.num_column_partitions) * cfg.col_size,
-        cfg=cfg,
-    )
+    copy.start()
+    copy.wait()
 
 
 def _ragged_gather_reduce_word_major(
@@ -265,20 +306,8 @@ def _ragged_gather_reduce_word_major(
         subcore_axis_name=cfg.subcore_axis_name,
     )
     row_list = cfg.num_tot_cores * cfg.row_list_region_size
-    out, *_ = core_map_helper.kernel(
-        functools.partial(word_major_main_kernel, cfg=cfg),
-        out_type=(
-            jax.ShapeDtypeStruct(
-                (
-                    cfg.padded_input_size // cfg.reduce_group_size,
-                    cfg.aligned_hidden_size,
-                ),
-                cfg.in_dtype,
-            ),
-            jax.ShapeDtypeStruct((row_list,), jnp.int32),
-            jax.ShapeDtypeStruct((row_list,), jnp.int32),
-            jax.ShapeDtypeStruct((row_list,), jnp.float32),
-        ),
+    kernel_call = functools.partial(
+        core_map_helper.kernel,
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=True,
             disable_bounds_checks=True,
@@ -286,8 +315,30 @@ def _ragged_gather_reduce_word_major(
         ),
         scratch_types=(word_major_refs.ScratchRef.create_scratch_types(cfg),),
         mesh=vector_mesh,
+    )
+    # The rows are compacted by a call of their own, which needs only the
+    # routing: it runs on the SparseCore while the TensorCore still computes
+    # x, and the combine call starts at its gathers.
+    row_lists = kernel_call(
+        functools.partial(word_major_plan_kernel, cfg=cfg),
+        out_type=(
+            jax.ShapeDtypeStruct((row_list,), jnp.int32),
+            jax.ShapeDtypeStruct((row_list,), jnp.int32),
+            jax.ShapeDtypeStruct((row_list,), jnp.float32),
+            jax.ShapeDtypeStruct(
+                (cfg.num_tot_cores * cfg.sc_info.num_lanes,), jnp.int32
+            ),
+        ),
+        name="sc_ragged_gather_reduce_v2_plan",
+    )(scalar, topk_weights_f32)
+    out = kernel_call(
+        functools.partial(word_major_planned_kernel, cfg=cfg),
+        out_type=jax.ShapeDtypeStruct(
+            (cfg.padded_input_size // cfg.reduce_group_size, cfg.aligned_hidden_size),
+            cfg.in_dtype,
+        ),
         name="sc_ragged_gather_reduce_v2",
-    )(scalar, x, topk_weights_f32)
+    )(scalar, x, *row_lists)
     return out[: cfg.output_size, : cfg.hidden_size]
 
 
