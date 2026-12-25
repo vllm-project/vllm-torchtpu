@@ -49,6 +49,7 @@ one pass.
 """
 
 import functools
+import math
 from typing import Any, cast
 
 import jax
@@ -83,10 +84,13 @@ NUM_SUBCORES = 16
 ROWS_PER_PASS = NUM_CORES * NUM_SUBCORES
 NUM_LEVELS = 1 + len(REFINEMENT_LEVELS)
 # Survivors a streamed part may keep under `compact` (module docstring, 4), at
-# most; `_compact_cap` gives what tile memory leaves room for.
+# most: room for a 480K-context part's level-1 survivors (~9K of 242K keys on
+# the region bench), half a SEG_WORDS segment. `_compact_cap` gives what tile
+# memory leaves room for.
 COMPACT_CAP = 16384
-# Tile-memory words `_compact_cap` leaves to the compiler, and the fewest
-# survivors worth the two buffers.
+# Tile-memory words `_compact_cap` leaves unallocated as a margin (the dcp16
+# build compiles at 122,864 of 131,072 words), and the fewest survivors worth
+# two buffers: below that the later levels' reads of a part are short anyway.
 TILE_RESERVE_WORDS = 8 * 1024
 MIN_COMPACT_CAP = 2048
 
@@ -1224,6 +1228,13 @@ def sparsecore_topk_dcp(
         scratch_types["help_smem"] = pallas_core.CoreMemorySpace(
             pltpu.MemorySpace.SMEM, vmesh
         )((MAX_ROWS * NF,), jnp.int32)
+    vmem_words = sum(
+        math.prod(v.shape)
+        for name, v in scratch_types.items()
+        if name.endswith("_vmem")
+    )
+    if vmem_words != _scratch_words(b, k, dcp_size):
+        raise AssertionError("_scratch_words no longer matches the scratch")
     if compact is None:
         compact = envs.TPU_SC_TOPK_DCP_COMPACT
     cap = _compact_cap(b, n, k, dcp_size, sc.vmem_capacity_bytes // 4) if compact else 0

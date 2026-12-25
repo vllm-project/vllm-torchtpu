@@ -2470,7 +2470,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SC_TOPK_SPREAD_PICK": env_bool("TPU_SC_TOPK_SPREAD_PICK", default=False),
     # sparsecore_topk_dcp: a row part streamed from HBM is read whole only
     # until its keys in or above the current window fit a survivor buffer;
-    # the later levels and the emit read those alone. Same columns, same order.
+    # the later levels and the emit read those alone. Same columns, same order;
+    # calls whose parts never stream skip it (measured on DCP2 prefill chunks
+    # at 61K-480K context: indexer region 12-28% faster).
     "TPU_SC_TOPK_DCP_COMPACT": env_bool("TPU_SC_TOPK_DCP_COMPACT", default=True),
     # streamindex_topk with the DCP SparseCore top-k: the scoring kernel writes
     # order-preserving int32 keys of the f32 scores (sparsecore_topk_dcp.
