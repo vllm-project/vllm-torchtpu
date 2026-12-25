@@ -15,6 +15,11 @@
 /docker/ @QiliangCui @theminghuang @yiw-wang @yunyao-gg
 /requirements/ @QiliangCui @theminghuang @yiw-wang @yunyao-gg
 
+# Evaluation CI: performance pipeline, golden baseline freeze, uBench trigger
+/.buildkite/pipeline_perf.yml @QiliangCui @theminghuang @yiw-wang @yunyao-gg @Nanfang-Li @joeywan-google
+/.github/workflows/baseline-freeze.yml @QiliangCui @theminghuang @yiw-wang @yunyao-gg @Nanfang-Li @joeywan-google
+/.github/workflows/ubench-eval.yml @QiliangCui @theminghuang @yiw-wang @yunyao-gg @Nanfang-Li @joeywan-google
+
 # CODEOWNERS Governance
 /.github/CODEOWNERS @QiliangCui @qizzzh @Nanfang-Li @kyuyeunk @caojx-google
 
@@ -259,9 +264,23 @@
 /src/vllm_torchtpu/tools/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
 /tools/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
 /scripts/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
+/scripts/vllm/benchmarking/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
 /scripts/vllm/benchmarking/agentic_benchmark/ @wenxindongwork @pv97 @sierraisland @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
 /tests/tools/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
 /tests/scripts/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
+# Per-file rules for benchmarking and uBench eval tests under /tests/scripts/
+# (keeps release-tooling tests in /tests/scripts/ under existing owners).
+/tests/scripts/data/ @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_agentx_points.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_benchmark_dataset.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_check_baseline_updates.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_check_regression.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_eval_json_schema.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_publish_perf_dashboard.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_run_eval_flow_cli.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_structured_decoding_configs.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_ubench_eval_workflow.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
+/tests/scripts/test_upload_results.py @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li @joeywan-google
 /.pre-commit-config.yaml @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
 /.pyrefly-baseline*.json @theminghuang @yunyao-gg @yiw-wang @maxwillzq @QiliangCui @Nanfang-Li
 
