@@ -42,6 +42,9 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels import typed_ldst
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def _pool_geometry(pool):
@@ -510,10 +513,58 @@ def copy_blocks(pool, src_indices, dst_indices):
     )
 
 
+# Baseline 1 MiB SMEM capacity (TPU v5e/v5p/v6e/v7x), used only when tracing
+# without a recognized TPU device active (for example, CPU-only lowering).
+_DEFAULT_SMEM_CAPACITY_BYTES = 1024 * 1024
+
+
+def _copy_blocks_max_smem_pairs(num_arrays: int) -> int:
+    """Max index pairs per Pallas launch so scalar-prefetched int32 arrays
+    fit within half of the chip's SMEM (rounded down to a power of 2)."""
+    if pltpu.is_tpu_device():
+        smem_bytes = pltpu.get_tpu_info().smem_capacity_bytes
+    else:
+        logger.warning_once(
+            "No recognized TPU device is active. Using default %d-byte SMEM "
+            "capacity for copy_blocks chunking.",
+            _DEFAULT_SMEM_CAPACITY_BYTES,
+        )
+        smem_bytes = _DEFAULT_SMEM_CAPACITY_BYTES
+    raw = max(1, (smem_bytes // 2) // (num_arrays * 4))
+    return 1 << (raw.bit_length() - 1)
+
+
 def _copy_blocks_unchecked(pool, src_indices, dst_indices, in_pool=None):
     """The copy kernel of `copy_blocks`. It does no bounds checks: every index
     must be inside the pool. With `in_pool`, each grid step also runs
     `pl.debug_check` on its pair's entry."""
+    na = src_indices.shape[0]
+    num_arrays = 2 if in_pool is None else 3
+    chunk = _copy_blocks_max_smem_pairs(num_arrays)
+    if na <= chunk:
+        return _copy_blocks_chunk(pool, src_indices, dst_indices, in_pool)
+
+    num_chunks, remainder = divmod(na, chunk)
+
+    def _body(i, p):
+        start = i * chunk
+        src_c = lax.dynamic_slice_in_dim(src_indices, start, chunk)
+        dst_c = lax.dynamic_slice_in_dim(dst_indices, start, chunk)
+        ok_c = (
+            None if in_pool is None else lax.dynamic_slice_in_dim(in_pool, start, chunk)
+        )
+        return _copy_blocks_chunk(p, src_c, dst_c, ok_c)
+
+    pool = lax.fori_loop(0, num_chunks, _body, pool)
+    if remainder:
+        tail = num_chunks * chunk
+        ok_tail = None if in_pool is None else in_pool[tail:]
+        pool = _copy_blocks_chunk(pool, src_indices[tail:], dst_indices[tail:], ok_tail)
+    return pool
+
+
+def _copy_blocks_chunk(pool, src_indices, dst_indices, in_pool=None):
+    """Single Pallas launch of `_copy_blocks_unchecked` with bounded SMEM."""
     na = src_indices.shape[0]
     block_shape = (1,) + pool.shape[1:]
     pad = (0,) * (pool.ndim - 1)
