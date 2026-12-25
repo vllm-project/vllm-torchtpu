@@ -101,10 +101,10 @@ up to ~85% of a layer's tokens, and the checkpoint's contiguous blocks of 16
 experts give one rank up to 2.7x the mean routed rows of an 8192-token step.
 Every rank then waits for the busiest one in the TP all-reduce that closes the
 layer. The table moves experts between ranks (a permutation, 16 per rank) to
-balance the routed rows of large steps and the experts each rank reads in
-32-row decode steps, fitted on the routing of 24 random-token prompts (seed 1)
-with sampled continuations: it is tuned to that benchmark traffic, and real
-text routes differently. Placement moves experts between ranks; tokens select
+balance the routed rows of 8192-token steps (decode steps read the TP copy
+above, whose work does not depend on placement), fitted on the routing of 48
+random-token prompts (seeds 1 and 2): it is tuned to that benchmark traffic,
+and real text routes differently. Placement moves experts between ranks; tokens select
 the same experts except on exact top-k ties, and the routed outputs are summed
 in another order, so outputs are not bit-identical to the unplaced model.
 
