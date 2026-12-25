@@ -529,6 +529,33 @@ def _lookup_per_pair(table, expert_blocks, bins):
     )
 
 
+def run_slot_order(source, ep):
+    """[ep, ep] bool: `before[d', d]`, whether shard `source`'s run for dest d'
+    sits ahead of its run for dest d inside an expert slab.
+
+    A source lays its runs out from the dest after itself round to itself,
+    so its own-dest run (no fabric) comes last and the dest its last remote
+    rows go to differs from source to source. In dest order 0..ep-1 every
+    source computed the rows of the highest-index owners last, so the
+    arrivals still on the wire when the kernel's compute ends all converged
+    on those owners' links. `source` may be traced."""
+    d = jnp.arange(ep, dtype=jnp.int32)
+    key = lax.rem(d - source - 1 + 2 * ep, jnp.int32(ep))
+    return key[:, None] < key[None, :]
+
+
+def run_starts(run_rows, *, ep):
+    """[E, ep]: where each (expert, dest) run starts inside its expert's
+    slab, in each expert's source order (`run_slot_order`); run_rows [E, ep].
+    Experts shard contiguously, as both plan builders lay them out: expert e's
+    home shard is e // g_local."""
+    e_total = run_rows.shape[0]
+    g_local = e_total // ep
+    source = jnp.arange(e_total, dtype=jnp.int32) // g_local
+    before = jax.vmap(run_slot_order, in_axes=(0, None))(source, ep)  # [E, d', d]
+    return jnp.sum(jnp.where(before, run_rows[:, :, None], 0), axis=1)
+
+
 def _refuse_bad_plan_args(T, K, *, e_total, ep, t_local, block, tile_m):
     """Argument checks shared by the replicated and sharded plan builders."""
     n = T * K
@@ -577,7 +604,8 @@ def build_routing_tables(
 ):
     """Assign every routed (token, expert) pair the slab row it computes on."""
     # topk_idx [T, K] i32 expert ids, all-gathered. Rows order by expert then
-    # by owning shard, each run padded to ROWBLK.
+    # by owning shard in the expert's source order (`run_starts`), each run
+    # padded to ROWBLK.
     T, K = topk_idx.shape
     n = T * K
     g_local = e_total // ep
@@ -609,8 +637,12 @@ def build_routing_tables(
     # Rounding up to a whole block: one add and one mask, where the
     # negate-divide-negate spelling owed a signed division's fixup.
     run_rows_aligned = (run_rows + (ROWBLK - 1)) & jnp.int32(-ROWBLK)
-    run_start_aligned = jnp.cumsum(run_rows_aligned, axis=1) - run_rows_aligned
-    slot_shift = run_start_aligned - run_start  # slot = pair_rank + shift
+    run_start_aligned = run_starts(run_rows_aligned, ep=ep)
+    # pair_rank counts in dest order; a run's rows sit in source order, so
+    # the move between the two rides the expert base below and the packed
+    # word keeps only the alignment padding, as small as it was.
+    run_start_slot = run_starts(run_rows, ep=ep)
+    slot_shift = run_start_aligned - run_start_slot  # slot = pair_rank + shift
 
     # Ragged expert slabs: shard s owns rows [s*stride, (s+1)*stride).
     expert_rows_aligned = run_rows_aligned.sum(axis=1)  # [E] 8-aligned
@@ -643,8 +675,9 @@ def build_routing_tables(
     packed = pos_shift * ALIGNMENT_SLOT_FIELD + slot_shift
     packed_blocks = jnp.take(packed.T, dest_of_block, axis=0)  # [n_blocks, E]
     packed_sel = _lookup_per_pair(packed_blocks, expert_blocks, bins).reshape(-1)
+    base_shift = expert_base[:, None] + run_start_slot - run_start  # [E, ep]
     base_of_pair = _lookup_per_pair(
-        jnp.broadcast_to(expert_base[None, :], (n_blocks, e_total)), expert_blocks, bins
+        jnp.take(base_shift.T, dest_of_block, axis=0), expert_blocks, bins
     ).reshape(-1)
     # Unpacking the two fields of the packed word: the position is the
     # high part and the slot is the low part, which is a shift and a mask.
@@ -964,7 +997,7 @@ def build_routing_tables_sharded(
 
     run_rows = rows_by_dest.T
     run_rows_aligned = (run_rows + (ROWBLK - 1)) & jnp.int32(-ROWBLK)
-    run_start_aligned = jnp.cumsum(run_rows_aligned, axis=1) - run_rows_aligned
+    run_start_aligned = run_starts(run_rows_aligned, ep=ep)
     expert_rows_aligned = run_rows_aligned.sum(axis=1)
     rows_by_shard = expert_rows_aligned.reshape(ep, g_local)
     local_base = jnp.cumsum(rows_by_shard, axis=1) - rows_by_shard
@@ -1411,9 +1444,10 @@ def shard_absorb_list(
         jnp.repeat(rebase.T, blocks_per_dest, axis=0), local, g
     )
     words = row_a | jnp.left_shift(contrib_row, 16)
-    # List position: absorbers in visit order, then by run (dest), then in
-    # pair order inside a run -- the order their slab rows have -- which is
-    # the slab plan's rank pass keyed by the absorber's expert.
+    # List position: absorbers in visit order, then by run in the slab's run
+    # order (`run_slot_order`), then in pair order inside a run -- the order
+    # their slab rows have -- which is the slab plan's rank pass keyed by
+    # the absorber's expert.
     window = rank_window(block, blocks_per_dest * block)
     my_experts = first + g
     key = jnp.where(partner, local_a + first, -1)
@@ -1421,7 +1455,9 @@ def shard_absorb_list(
     by_source = _over_sub_blocks(win_hist).reshape(ep, blocks_per_dest, g_local)
     off_in_source = jnp.cumsum(by_source, axis=1) - by_source
     per_run = by_source.sum(axis=1)  # [dest, G]
-    run_off = jnp.cumsum(per_run, axis=0) - per_run
+    run_off = jnp.sum(
+        jnp.where(run_slot_order(me, ep)[:, :, None], per_run[:, None, :], 0), axis=0
+    )
     visit_key = g - expert_rows.astype(jnp.int32) * g_local
     before = visit_key[None, :] < visit_key[:, None]  # [g, g']: g' runs first
     expert_off = jnp.sum(jnp.where(before, per_run.sum(axis=0)[None, :], 0), axis=1)
