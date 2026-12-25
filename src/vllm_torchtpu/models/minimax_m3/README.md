@@ -21,6 +21,14 @@ Self-contained TPU model directory for
   configuration.
 - `validation/`: serving configs, golden checks, and accuracy/performance
   baselines.
+- `experimental/`: hill-climbing code, not in the support matrix.
+  `experimental/kernels/dcp_draft_attention.py` and
+  `experimental/ops/dcp_draft_attention.py` hold the DCP-sharded
+  sliding-window attention of the DSpark drafter. Caller: the drafter's
+  `MiniMaxDraftDcpAttention` (#3136). They are removed if #3136 drops the
+  DCP-sharded draft KV. Sizing: with `kv_head_replicas == 1` each rank stores
+  all `dcp` KV heads of its group for `1/dcp` of the tokens, as many K/V
+  pairs as an unsharded cache of its own head.
 
 The compile cache key covers the paths in `_RUNTIME_CACHE_KEY_PATHS` plus
 every `kernels/`, `ops/` and `adapter/` directory under `vllm_torchtpu/models/`, so keep
