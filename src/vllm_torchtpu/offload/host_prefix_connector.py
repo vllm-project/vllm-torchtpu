@@ -75,6 +75,7 @@ tests only.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import os
 import time
@@ -103,6 +104,7 @@ from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadWorkerMetadata,
 )
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -110,20 +112,11 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-_CHECKSUM = os.environ.get("VLLM_TPU_HOST_KV_CHECKSUM", "0") == "1"
-# When set, checksum mode is on only while this file exists, so a test can
-# switch it off before a timed phase without restarting the server.
-_CHECKSUM_FILE = os.environ.get("VLLM_TPU_HOST_KV_CHECKSUM_FILE", "")
-
 
 def _checksum_on() -> bool:
-    if _CHECKSUM_FILE:
-        return os.path.exists(_CHECKSUM_FILE)
-    return _CHECKSUM
-
-
-# Seconds between `HOSTKV stats` log lines of one worker.
-_STATS_EVERY_S = float(os.environ.get("VLLM_TPU_HOST_KV_STATS_S", "60"))
+    if envs.VLLM_TPU_HOST_KV_CHECKSUM_FILE:
+        return os.path.exists(envs.VLLM_TPU_HOST_KV_CHECKSUM_FILE)
+    return envs.VLLM_TPU_HOST_KV_CHECKSUM
 
 
 # ---------------------------------------------------------------------------
@@ -750,7 +743,7 @@ class TPUHostPrefixWorker:
 
 
 class _Stats:
-    """Transfer counters of one worker, logged every `_STATS_EVERY_S` seconds."""
+    """Transfer counters of one worker, logged every VLLM_TPU_HOST_KV_STATS_S s."""
 
     def __init__(self) -> None:
         self._last = time.monotonic()
@@ -776,7 +769,9 @@ class _Stats:
 
     def maybe_log(self) -> None:
         now = time.monotonic()
-        if now - self._last < _STATS_EVERY_S or not (self.n[True] or self.n[False]):
+        if now - self._last < envs.VLLM_TPU_HOST_KV_STATS_S or not (
+            self.n[True] or self.n[False]
+        ):
             return
         parts = []
         for is_store, name in ((True, "store"), (False, "load")):
@@ -879,18 +874,14 @@ def with_host_prefix_tier(kv_transfer_config: Any, bytes_per_rank: int) -> Any:
     the second is TPUHostPrefixConnector in lazy mode, which stores a cached
     block to host only as it nears eviction from HBM.
     """
-    from vllm.config import KVTransferConfig
-
+    # Every field of the configured connector carries over (failure policy,
+    # permutation, ...); the child takes the outer engine_id.
     first = {
-        "kv_connector": kv_transfer_config.kv_connector,
-        "kv_connector_module_path": kv_transfer_config.kv_connector_module_path,
-        "kv_role": kv_transfer_config.kv_role,
-        "kv_port": kv_transfer_config.kv_port,
-        "kv_buffer_device": kv_transfer_config.kv_buffer_device,
-        "kv_connector_extra_config": dict(
-            kv_transfer_config.kv_connector_extra_config or {}
-        ),
+        f.name: getattr(kv_transfer_config, f.name)
+        for f in dataclasses.fields(kv_transfer_config)
+        if f.init and f.name != "engine_id"
     }
+    first["kv_connector_extra_config"] = dict(first["kv_connector_extra_config"] or {})
     tier = {
         "kv_connector": "TPUHostPrefixConnector",
         "kv_connector_module_path": "vllm_torchtpu.offload.host_prefix_connector",
@@ -901,14 +892,11 @@ def with_host_prefix_tier(kv_transfer_config: Any, bytes_per_rank: int) -> Any:
             "lazy_offload": True,
         },
     }
-    return KVTransferConfig(
+    return dataclasses.replace(
+        kv_transfer_config,
         kv_connector="TPUMultiConnector",
         kv_connector_module_path=(
             "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector"
         ),
-        kv_role=kv_transfer_config.kv_role,
-        kv_port=kv_transfer_config.kv_port,
-        kv_buffer_device=kv_transfer_config.kv_buffer_device,
-        engine_id=kv_transfer_config.engine_id,
         kv_connector_extra_config={"connectors": [first, tier]},
     )

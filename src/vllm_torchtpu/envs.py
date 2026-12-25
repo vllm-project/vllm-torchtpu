@@ -270,6 +270,9 @@ if TYPE_CHECKING:
     VLLM_TPU_DP_PROMPT_BACKLOG: bool = False
     VLLM_TPU_ASYNC_LOAD_ADMISSION: bool = False
     VLLM_TPU_HOST_PREFIX_TIER_BYTES: int = 0
+    VLLM_TPU_HOST_KV_CHECKSUM: bool = False
+    VLLM_TPU_HOST_KV_CHECKSUM_FILE: str = ""
+    VLLM_TPU_HOST_KV_STATS_S: float = 60.0
     VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN: float = 1.0
     VLLM_TPU_DP_PREFIX_AFFINITY: bool = False
     VLLM_TPU_DP_PREFIX_AFFINITY_CHUNK_TOKENS: int = 4096
@@ -1838,6 +1841,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_HOST_PREFIX_TIER_BYTES": env_nonnegative_int(
         "VLLM_TPU_HOST_PREFIX_TIER_BYTES", 0
     ),
+    # Host prefix tier test mode: digest every stored and loaded block and
+    # check it end to end (log lines `HOSTKV checksum`); one device read per
+    # block. With _FILE set, the mode is on only while that path exists, so a
+    # test can switch it off before a timed phase.
+    "VLLM_TPU_HOST_KV_CHECKSUM": env_bool("VLLM_TPU_HOST_KV_CHECKSUM", default=False),
+    "VLLM_TPU_HOST_KV_CHECKSUM_FILE": env_str("VLLM_TPU_HOST_KV_CHECKSUM_FILE", ""),
+    # Seconds between the host prefix tier's `HOSTKV stats` log lines.
+    "VLLM_TPU_HOST_KV_STATS_S": env_nonnegative_float("VLLM_TPU_HOST_KV_STATS_S", 60.0),
     # Data-parallel engine choice (core/dp_prompt_backlog.py): engines
     # publish their pending prompt tokens, and the front end moves a request
     # off vLLM's choice when that engine's pending prompt tokens exceed the
