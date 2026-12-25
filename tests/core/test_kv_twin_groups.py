@@ -106,7 +106,7 @@ class _FakeManager:
 
     def get_num_blocks_to_allocate(self, request_id, num_tokens, new_computed_blocks):
         self._call_log[self.kv_cache_group_id].append("get_num_blocks_to_allocate")
-        have = len(self.req_to_blocks.get(request_id, ()))
+        have = len(self.req_to_blocks.get(request_id, ())) + len(new_computed_blocks)
         need = (num_tokens + self.kv_cache_spec.block_size - 1) // (
             self.kv_cache_spec.block_size
         )
@@ -138,8 +138,8 @@ class _FakeCoordinator:
 
     def get_num_blocks_to_allocate(self, request_id, num_tokens, new_computed_blocks):
         return sum(
-            m.get_num_blocks_to_allocate(request_id, num_tokens, new_computed_blocks)
-            for m in self.single_type_managers
+            m.get_num_blocks_to_allocate(request_id, num_tokens, new_computed_blocks[i])
+            for i, m in enumerate(self.single_type_managers)
         )
 
     def allocate_new_blocks(self, request_id, num_tokens):
@@ -438,3 +438,99 @@ def test_kv_twin_groups_additional_config_flag():
     assert kv_twin_groups.enabled(_make_vllm_config(True)) is True
     with pytest.raises(ValueError, match="must be a bool"):
         kv_twin_groups.enabled(_make_vllm_config("true"))
+
+
+def test_kv_twin_groups_prefix_hit_runs_original_loop():
+    pool = _FakePool()
+    call_log: dict[int, list[str]] = {i: [] for i in range(4)}
+    managers = [_FakeManager(i, pool, call_log) for i in range(4)]
+    coord = _FakeCoordinator(managers)
+
+    # Non-empty per-group prefix hits with distinct lengths across groups.
+    hits = ([1, 2], [1], [], [1, 2, 3])
+    expected = coord.get_num_blocks_to_allocate("r1", 48, hits)
+    assert expected == (3 - 2) + (3 - 1) + (3 - 0) + (3 - 3)
+    for log in call_log.values():
+        log.clear()
+
+    tc = kv_twin_groups.install(coord, allowed_types=(_FakeManager,))
+    assert tc is not None
+    actual = coord.get_num_blocks_to_allocate("r1", 48, hits)
+    assert actual == expected
+    assert all(call_log[i] == ["get_num_blocks_to_allocate"] for i in range(4))
+
+
+def test_kv_twin_groups_container_mutation_tracking_and_idempotent_writes():
+    from collections import defaultdict
+
+    class _ContainerManager(_FakeManager):
+        def __init__(self, gid: int, pool: _FakePool, call_log: dict[int, list[str]]):
+            super().__init__(gid, pool, call_log)
+            self.meta: dict[str, int] = {"a": 1}
+            self.counts: defaultdict[str, int] = defaultdict(int, {"a": 1})
+            self.tags: set[str] = {"x"}
+            self.pending: list[int] = []
+            self.action = "noop"
+
+        def remove_skipped_blocks(self, request_id, num_computed_tokens):
+            super().remove_skipped_blocks(request_id, num_computed_tokens)
+            act = self.action
+            if act == "dict_same":
+                self.meta["a"] = 1
+            elif act == "dict_pop_absent":
+                self.meta.pop("missing", None)
+            elif act == "set_add_present":
+                self.tags.add("x")
+            elif act == "set_discard_absent":
+                self.tags.discard("missing")
+            elif act == "dict_write":
+                self.meta["b"] = 2
+            elif act == "defaultdict_write":
+                self.counts["b"] = 3
+            elif act == "set_add_new":
+                self.tags.add("y")
+            elif act == "set_discard_present":
+                self.tags.discard("y")
+            elif act == "list_append":
+                self.pending.append(1)
+
+    pool = _FakePool()
+    call_log: dict[int, list[str]] = {0: [], 1: []}
+    managers = [
+        _ContainerManager(0, pool, call_log),
+        _ContainerManager(1, pool, call_log),
+    ]
+    coord = _FakeCoordinator(managers)
+    tc = kv_twin_groups.install(coord, allowed_types=(_ContainerManager,))
+    assert tc is not None
+
+    # Idempotent container writes must NOT trigger twins.
+    for action in (
+        "dict_same",
+        "dict_pop_absent",
+        "set_add_present",
+        "set_discard_absent",
+    ):
+        for m in managers:
+            m.action = action
+        prev_skipped = tc.skipped
+        prev_twin_calls = len(call_log[1])
+        coord.remove_skipped_blocks("r1", 16)
+        assert tc.skipped == prev_skipped + 1
+        assert len(call_log[1]) == prev_twin_calls
+
+    # Real container writes (without pool mutations) MUST trigger twins.
+    for action in (
+        "dict_write",
+        "defaultdict_write",
+        "set_add_new",
+        "set_discard_present",
+        "list_append",
+    ):
+        for m in managers:
+            m.action = action
+        prev_ran = tc.ran
+        prev_twin_calls = len(call_log[1])
+        coord.remove_skipped_blocks("r1", 16)
+        assert tc.ran == prev_ran + 1
+        assert len(call_log[1]) == prev_twin_calls + 1
