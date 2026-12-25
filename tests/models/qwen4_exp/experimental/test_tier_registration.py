@@ -29,6 +29,7 @@ from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 import vllm_torchtpu.models.qwen4_exp.experimental as pkg
 from tests.models.test_model_directories import _check_import_free
 from vllm_torchtpu import model_features, models
+from vllm_torchtpu.gdn_pool_layout import POOLED_GDN_ARCHITECTURES
 from vllm_torchtpu.models.qwen4_exp.experimental import plan
 from vllm_torchtpu.models.qwen4_exp.experimental.profiles import (
     DEFAULT_PROFILE,
@@ -135,6 +136,8 @@ def test_tier_architecture_serves_the_tiers_model():
     )
 
     assert ModelRegistry.models[_ARCH].load_model_cls() is Qwen4ExpForCausalLM
+    # Block size, the unified pool and PCP read the GDN layout by name.
+    assert _ARCH in POOLED_GDN_ARCHITECTURES
 
 
 @pytest.mark.usefixtures("_registries")
@@ -224,6 +227,8 @@ def checkpoint(tmp_path):
             "moe_intermediate_size": 32,
             "shared_expert_intermediate_size": 32,
             "mtp_num_hidden_layers": 1,
+            "ple_layer_ids": [2],
+            "eos_token_id": 1,
         },
         architectures=["Qwen4ExpForConditionalGeneration"],
     ).save_pretrained(tmp_path)
@@ -263,6 +268,23 @@ def test_get_model_cls_gives_each_architecture_its_class_in_one_process(checkpoi
     with mock.patch.dict(loader_utils._MODEL_ARCH_BY_HASH, clear=True):
         for tier, want in ((False, Core), (True, Tier), (False, Core)):
             assert loader_utils.get_model_cls(_model_config(checkpoint, tier)) is want
+
+
+@pytest.mark.usefixtures("_registries")
+def test_the_tier_builds_its_vllm_config(checkpoint):
+    """Prefix caching stays on, so the platform's GDN pool layout check runs
+    for the tier. vLLM keys engram_config on the architecture name, so the
+    tier's stays None, as for core's Qwen4-MoE names; no code in
+    vllm_torchtpu reads it."""
+    from vllm.config import DeviceConfig, VllmConfig
+
+    with mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config"):
+        config = VllmConfig(
+            model_config=_model_config(checkpoint, True),
+            device_config=DeviceConfig(device="cpu"),
+            additional_config=_WITH_PLAN,
+        )
+    assert config.engram_config is None
 
 
 def test_shared_features_is_empty_for_other_models():
