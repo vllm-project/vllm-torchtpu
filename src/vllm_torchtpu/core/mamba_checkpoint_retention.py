@@ -70,7 +70,8 @@ class RetainedCheckpointMambaManager(MambaManager):
     def __init__(self, kv_cache_spec: MambaSpec, block_pool, **kwargs) -> None:
         super().__init__(kv_cache_spec, block_pool, **kwargs)
         assert self.mamba_cache_mode == "align", self.mamba_cache_mode
-        self._pin_hit = mode() == OWN_AND_HIT
+        self._retention_mode = mode()
+        self._pin_hit = self._retention_mode == OWN_AND_HIT
         # Set from the coordinator's retention interval on the first cache.
         self._pins_checkpoints = False
         # Request id -> {block id: block} it published itself.
@@ -87,6 +88,14 @@ class RetainedCheckpointMambaManager(MambaManager):
         replay_boundaries: Sequence[int],
     ) -> None:
         self._pins_checkpoints = retention_interval == 0
+        if not self._pins_checkpoints:
+            logger.warning_once(
+                "mamba_checkpoint_retention=%r requires "
+                "prefix_cache_retention_interval=0; got %r, so checkpoint "
+                "pinning is disabled.",
+                self._retention_mode,
+                retention_interval,
+            )
         request_id = request.request_id
         before = self.num_cached_block.get(request_id, 0)
         super().cache_blocks(

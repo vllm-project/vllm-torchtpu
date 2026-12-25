@@ -201,6 +201,8 @@ def test_prompt_checkpoint_stays_pinned_through_decode(own, chunk):
 @pytest.mark.parametrize("retention", [None, 2 * B])
 def test_nonzero_retention_interval_pins_nothing(monkeypatch, mode, retention):
     _enable(monkeypatch, mode)
+    warn = MagicMock(wraps=mcr.logger.warning_once)
+    monkeypatch.setattr(mcr.logger, "warning_once", warn)
     geometry = Geometry(
         block=B,
         hash_block=B,
@@ -215,6 +217,8 @@ def test_nonzero_retention_interval_pins_nothing(monkeypatch, mode, retention):
     assert not _state(manager)._pinned_checkpoints
     checkpoint = _cached_state_block(manager, request, BOUNDARY)
     assert checkpoint is None or checkpoint.ref_cnt == 0
+    warn.assert_called()
+    assert warn.call_args.args[1:] == (mode, retention)
 
 
 def test_pop_for_free_matches_free_order(own):
