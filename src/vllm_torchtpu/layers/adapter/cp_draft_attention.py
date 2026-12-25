@@ -151,6 +151,36 @@ def _quantize(x: jax.Array, dtype, scale: float | None) -> jax.Array:
     return x.astype(dtype)
 
 
+def _write_targets(
+    cache_shape,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    cu_q_lens: jax.Array,
+    num_tokens: int,
+    *,
+    dcp: int,
+    head_ranks: int,
+    rank: jax.Array,
+):
+    """`write_kv`'s per-token page (``num_pages`` = not this rank's) and slot,
+    the page's halves per word and the run bound: the same for every layer
+    of one metadata."""
+    from vllm_torchtpu.models.minimax_m3.kernels.msa_write import max_write_runs
+
+    num_pages, page_size = cache_shape[:2]
+    max_seqs = seq_lens.shape[0]
+    tables = block_tables.reshape(max_seqs, -1)
+    seq, pos, valid = _token_layout(seq_lens, cu_q_lens, num_tokens)
+    holder, slot = _page_slot(pos, page_size=page_size, dcp=dcp, head_ranks=head_ranks)
+    mine = valid & (holder == rank % head_ranks)
+    col = pos // page_size // dcp
+    page = jnp.where(mine, _token_pages(tables, seq, col), num_pages)
+    halves = _halves(cache_shape[1:], dcp // head_ranks)
+    # A request's tokens on this rank break at each of its blocks, so into at
+    # most q // page_size + 2 runs, the bound `max_write_runs` takes.
+    return page, slot, halves, max_write_runs(num_tokens, max_seqs, page_size)
+
+
 def write_kv(
     kv_cache: jax.Array,
     key: jax.Array,
@@ -168,27 +198,24 @@ def write_kv(
 ) -> jax.Array:
     """Write this step's K/V of this rank's KV head (``[T, 1, D]``) at the
     tokens' positions, keeping only the tokens of blocks this rank holds."""
-    from vllm_torchtpu.models.minimax_m3.kernels.msa_write import max_write_runs
-
     num_tokens = key.shape[0]
     num_pages, page_size, words, packing, width = kv_cache.shape
-    max_seqs = seq_lens.shape[0]
-    tables = block_tables.reshape(max_seqs, -1)
-    seq, pos, valid = _token_layout(seq_lens, cu_q_lens, num_tokens)
-    holder, slot = _page_slot(pos, page_size=page_size, dcp=dcp, head_ranks=head_ranks)
-    mine = valid & (holder == rank % head_ranks)
-    col = pos // page_size // dcp
-    page = jnp.where(mine, _token_pages(tables, seq, col), num_pages)
-    halves = _halves(kv_cache.shape[1:], dcp // head_ranks)
+    page, slot, halves, max_runs = _write_targets(
+        kv_cache.shape,
+        seq_lens,
+        block_tables,
+        cu_q_lens,
+        num_tokens,
+        dcp=dcp,
+        head_ranks=head_ranks,
+        rank=rank,
+    )
     rows = token_head_rows(
         _quantize(key, kv_cache.dtype, k_scale),
         _quantize(value, kv_cache.dtype, v_scale),
         halves,
         kv_cache.shape[1:],
     )
-    # A request's tokens on this rank break at each of its blocks, so into at
-    # most q // page_size + 2 runs, the bound `max_write_runs` takes.
-    max_runs = max_write_runs(num_tokens, max_seqs, page_size)
     if halves == 2:
         word_rows = kv_cache.reshape(num_pages, page_size * words, packing, width)
         written = write_pairs(
@@ -226,32 +253,53 @@ def write_runs_batched(
 ) -> jax.Array:
     """`write_runs` from a single grid step: every run's power-of-two DMA
     pieces are started back to back, then all are waited for."""
+    return write_runs_batched_layers(
+        (kv_cache,), rows[None], pages, slots, max_runs=max_runs, interpret=interpret
+    )[0]
+
+
+def write_runs_batched_layers(
+    caches: tuple[jax.Array, ...],
+    rows: jax.Array,
+    pages: jax.Array,
+    slots: jax.Array,
+    *,
+    max_runs: int,
+    interpret: bool = False,
+) -> tuple[jax.Array, ...]:
+    """`write_runs_batched` of every cache in ``caches`` (one shape and
+    dtype) from its rows ``rows[i]`` at the same pages and slots, in one call:
+    every layer's copies of a run are started together, then all are waited
+    for (one call's fixed cost, ~1.2 us on tpu7x, instead of one per layer)."""
     from vllm_torchtpu.models.minimax_m3.kernels.msa_write import token_runs
 
-    num_pages, page_size = kv_cache.shape[:2]
+    num_layers = len(caches)
+    assert rows.shape[0] == num_layers, (rows.shape, num_layers)
+    shape, dtype = caches[0].shape, caches[0].dtype
+    assert all(c.shape == shape and c.dtype == dtype for c in caches)
+    num_pages, page_size = shape[:2]
     # A run fits a page and the rows.
-    longest = min(page_size, rows.shape[0])
+    longest = min(page_size, rows.shape[1])
     pieces = [1 << b for b in reversed(range(longest.bit_length()))]
     num_runs, run_page, run_lo, run_hi, run_tok0 = token_runs(
         pages.astype(jnp.int32), slots.astype(jnp.int32), num_pages, max_runs
     )
 
-    def kernel(
-        n_ref, page_ref, lo_ref, hi_ref, tok0_ref, rows_hbm, cache_in, cache_out, sem
-    ):
-        del cache_in
+    def kernel(n_ref, page_ref, lo_ref, hi_ref, tok0_ref, rows_hbm, *refs):
+        cache_out, sem = refs[num_layers : 2 * num_layers], refs[-1]
 
         def run_copies(r):
             count = hi_ref[r] - lo_ref[r]
             copies = []
             for size in pieces:
                 off = count & ~(2 * size - 1)  # after the larger pieces
-                copy = pltpu.make_async_copy(
-                    rows_hbm.at[pl.ds(tok0_ref[r] + off, size)],
-                    cache_out.at[page_ref[r], pl.ds(lo_ref[r] + off, size)],
-                    sem.at[0],
-                )
-                copies.append(((count & size) != 0, copy))
+                for layer, out in enumerate(cache_out):
+                    copy = pltpu.make_async_copy(
+                        rows_hbm.at[layer, pl.ds(tok0_ref[r] + off, size)],
+                        out.at[page_ref[r], pl.ds(lo_ref[r] + off, size)],
+                        sem.at[0],
+                    )
+                    copies.append(((count & size) != 0, copy))
             return copies
 
         def start(r, carry):
@@ -268,21 +316,22 @@ def write_runs_batched(
         jax.lax.fori_loop(0, n_ref[0], wait, 0)
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    return pl.pallas_call(
+    out = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=5,
             grid=(1,),
-            in_specs=[hbm, hbm],
-            out_specs=hbm,
+            in_specs=[hbm] * (1 + num_layers),
+            out_specs=[hbm] * num_layers,
             scratch_shapes=[pltpu.SemaphoreType.DMA((1,))],
         ),
-        out_shape=jax.ShapeDtypeStruct(kv_cache.shape, kv_cache.dtype),
-        # Operand 6 = the cache (after 5 scalar-prefetch operands and the rows).
-        input_output_aliases={6: 0},
+        out_shape=[jax.ShapeDtypeStruct(shape, dtype)] * num_layers,
+        # Operands 6.. = the caches (after 5 scalar-prefetch operands and the rows).
+        input_output_aliases={6 + i: i for i in range(num_layers)},
         interpret=interpret,
         name="dcp_draft_write_runs_batched",
-    )(num_runs[None], run_page, run_lo, run_hi, run_tok0, rows, kv_cache)
+    )(num_runs[None], run_page, run_lo, run_hi, run_tok0, rows, *caches)
+    return tuple(out)
 
 
 def write_runs(
@@ -1753,7 +1802,45 @@ def write_layers(
     interpret: bool = False,
 ) -> tuple[jax.Array, ...]:
     """`write_kv` of every layer (``keys [L, T, 1, D]``) in one trace, so
-    XLA computes the shared token layout, slots and runs once."""
+    XLA computes the shared token layout, slots and runs once; layers that
+    take `write_runs_batched` share one call of it."""
+    num_tokens = keys.shape[1]
+    shape, dtype = caches[0].shape, caches[0].dtype
+    page, slot, halves, max_runs = _write_targets(
+        shape,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        num_tokens,
+        dcp=dcp,
+        head_ranks=head_ranks,
+        rank=rank,
+    )
+    if (
+        len(caches) > 1
+        and halves == 1
+        and num_tokens < _RUN_WRITE_MIN_TOKENS
+        and all(c.shape == shape and c.dtype == dtype for c in caches)
+    ):
+        num_pages, page_size, words, packing, width = shape
+        rows = jnp.stack(
+            [
+                token_head_rows(
+                    _quantize(keys[i], dtype, k_scale),
+                    _quantize(values[i], dtype, v_scale),
+                    halves,
+                    shape[1:],
+                ).reshape(num_tokens, 1, packing, width)
+                for i in range(len(caches))
+            ]
+        )
+        word_rows = tuple(
+            c.reshape(num_pages, page_size * words, 1, packing, width) for c in caches
+        )
+        written = write_runs_batched_layers(
+            word_rows, rows, page, slot, max_runs=max_runs, interpret=interpret
+        )
+        return tuple(w.reshape(shape) for w in written)
     return tuple(
         write_kv(
             cache,

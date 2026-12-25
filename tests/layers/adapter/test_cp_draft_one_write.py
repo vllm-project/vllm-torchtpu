@@ -71,6 +71,70 @@ def test_write_layers_equals_per_layer(dcp):
             )
 
 
+@pytest.mark.parametrize("num_tokens", [5, 40, 200])
+def test_write_runs_batched_layers_equals_write_runs(num_tokens):
+    """One call for every layer writes each layer's rows where the per-layer
+    grid kernel (`write_runs`) does: runs across page ends, dropped tokens
+    (page == num_pages) and a single-token run included."""
+    rng = np.random.default_rng(num_tokens)
+    num_pages, page, packing = 7, 16, 4
+    pages = rng.integers(0, num_pages + 1, num_tokens)
+    slots = np.zeros(num_tokens, np.int64)
+    pos = int(rng.integers(0, page))
+    for t in range(num_tokens):  # consecutive slots, breaking at page ends
+        if rng.random() < 0.15 or pos == page:
+            pos = int(rng.integers(0, page))
+        if t and rng.random() > 0.2:
+            pages[t] = pages[t - 1]
+        slots[t] = pos
+        pos += 1
+    caches = tuple(
+        jnp.asarray(
+            rng.standard_normal((num_pages, page, 1, packing, HEAD_DIM)),
+            jnp.bfloat16,
+        )
+        for _ in range(3)
+    )
+    rows = jnp.asarray(
+        rng.standard_normal((3, num_tokens, 1, packing, HEAD_DIM)), jnp.bfloat16
+    )
+    max_runs = num_tokens
+    got = cda.write_runs_batched_layers(
+        caches,
+        rows,
+        jnp.asarray(pages, jnp.int32),
+        jnp.asarray(slots, jnp.int32),
+        max_runs=max_runs,
+        interpret=True,
+    )
+    for i in range(3):
+        want = cda.write_runs(
+            caches[i],
+            rows[i],
+            jnp.asarray(pages, jnp.int32),
+            jnp.asarray(slots, jnp.int32),
+            max_runs=max_runs,
+            interpret=True,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(got[i].astype(jnp.float32)),
+            np.asarray(want.astype(jnp.float32)),
+        )
+    # A layer's rows written into another layer's cache must show.
+    swapped = cda.write_runs_batched_layers(
+        caches,
+        rows[::-1],
+        jnp.asarray(pages, jnp.int32),
+        jnp.asarray(slots, jnp.int32),
+        max_runs=max_runs,
+        interpret=True,
+    )
+    assert not np.array_equal(
+        np.asarray(swapped[0].astype(jnp.float32)),
+        np.asarray(got[0].astype(jnp.float32)),
+    )
+
+
 def _model(dspark, layers, hidden, seen):
     class _Norm(torch.nn.Module):
         def forward(self, x):
