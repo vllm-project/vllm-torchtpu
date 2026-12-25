@@ -76,3 +76,35 @@ def test_mixed_row_handles_and_tensors_concatenate_in_order():
     loose = torch.full((2, 4), 7.0)
     got = concat_embeds([a, loose, c], torch.clone)
     assert torch.equal(got, torch.cat([FIRST[:3], loose, SECOND]))
+
+
+def test_encoder_embeds_supports_cache_contract_and_nested_concat():
+    """Chunked videos stored as `EncoderEmbeds` satisfy vLLM's
+    `sanity_check_mm_encoder_outputs` (`ndim == 2`, `.shape`) and
+    `set_mm_embedding_modality`, flatten via `concat_embeds` alongside
+    `EncoderRows`, and materialize via `.tensor()` on mixed fallback."""
+    a, b, c, d = _items()
+    video = EncoderEmbeds([c, d])
+    assert video.ndim == 2
+    assert video.shape == (5, 4)
+    assert len(video) == 5
+    video.modality = "video"
+    assert video.modality == "video"
+
+    # Empty slice guard: shape returns (0, 0) without IndexError.
+    empty = video[0:0]
+    assert empty.ndim == 2 and empty.shape == (0, 0) and len(empty) == 0
+
+    # Flatten chunked video + unchunked image row handles without torch.cat.
+    combined = concat_embeds([a, video, b], torch.clone)
+    assert isinstance(combined, EncoderEmbeds)
+    assert len(combined.parts) == 4
+    gathered = combined.gather(12, max_rows=16, upload=torch.clone)
+    want = torch.cat([FIRST[:3], SECOND, THIRD, FIRST[3:5]], dim=0)
+    assert torch.equal(gathered[: len(want)], want)
+
+    # Mixed EncoderEmbeds + plain tensor fallback materializes bit-identically.
+    loose = torch.full((2, 4), 9.0)
+    mixed = concat_embeds([video, loose], torch.clone)
+    assert isinstance(mixed, torch.Tensor)
+    assert torch.equal(mixed, torch.cat([SECOND, THIRD, loose], dim=0))

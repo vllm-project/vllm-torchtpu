@@ -64,6 +64,8 @@ class HostRowSlices:
 
     def joined(self) -> torch.Tensor:
         """The rows as one host tensor, as upstream's item selection joins them."""
+        if len(self.parts) == 1:
+            return self.parts[0]
         return concat_rows(self.parts)
 
 
@@ -707,21 +709,29 @@ class MMEncoderManager(EncoderCudaGraphManager):
             )
             if max_patches > 0:
 
-                def execute_chunk(**chunk: Any) -> list[torch.Tensor]:
+                def execute_chunk(**chunk: Any) -> list[Any]:
                     # A host chunk's budget graph uploads its rows alone
                     # (`rows_to_device`); one past the largest budget (an item
                     # no chunk fits) runs eagerly.
-                    if self.host_batches and max_budget < sum(
+                    chunk_tokens = sum(
                         spec.output_tokens for spec in self._get_item_specs(chunk)
-                    ):
-                        chunk = self._eager_inputs(chunk)
+                    )
+                    if max_budget < chunk_tokens:
+                        if self.host_batches:
+                            chunk = self._eager_inputs(chunk)
+                        return super(MMEncoderManager, self)._execute_local(chunk)
+                    if self.row_handles:
+                        return self._execute_rows(chunk)
                     return super(MMEncoderManager, self)._execute_local(chunk)
 
                 # The chunker slices the pixels as one tensor, on the host for
                 # a host batch.
                 return list(
                     embed_multimodal_chunked(
-                        execute_chunk, _joined(mm_kwargs), max_patches
+                        execute_chunk,
+                        _joined(mm_kwargs),
+                        max_patches,
+                        upload=self.upload,
                     )
                 )
             mm_kwargs = self._eager_inputs(mm_kwargs)
