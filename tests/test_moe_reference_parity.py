@@ -38,8 +38,20 @@ def _config(**additional_config):
             MoEReferenceParity(topk_weights_float32=True),
         ),
         (
-            _config(tpu_moe_silu_bf16=True, tpu_moe_topk_weights_float32=True),
-            MoEReferenceParity(silu_bf16=True, topk_weights_float32=True),
+            _config(tpu_moe_router_fp32_accum=True),
+            MoEReferenceParity(router_fp32_accum=True),
+        ),
+        (
+            _config(
+                tpu_moe_silu_bf16=True,
+                tpu_moe_topk_weights_float32=True,
+                tpu_moe_router_fp32_accum=True,
+            ),
+            MoEReferenceParity(
+                silu_bf16=True,
+                topk_weights_float32=True,
+                router_fp32_accum=True,
+            ),
         ),
     ],
 )
@@ -47,7 +59,14 @@ def test_get_moe_reference_parity(vllm_config, expected):
     assert get_moe_reference_parity(vllm_config) == expected
 
 
-@pytest.mark.parametrize("key", ["tpu_moe_silu_bf16", "tpu_moe_topk_weights_float32"])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "tpu_moe_silu_bf16",
+        "tpu_moe_topk_weights_float32",
+        "tpu_moe_router_fp32_accum",
+    ],
+)
 @pytest.mark.parametrize("value", ["true", 1, None])
 def test_non_bool_value_raises(key, value):
     with pytest.raises(ValueError, match=key):

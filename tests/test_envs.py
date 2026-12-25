@@ -100,6 +100,7 @@ def test_startup_rejects_use_tpu_pcp_manager_env(monkeypatch, vllm_config, value
     [
         "tpu_moe_silu_bf16",
         "tpu_moe_topk_weights_float32",
+        "tpu_moe_router_fp32_accum",
         "tpu_rope_in_graph",
         "tpu_dense_sequence_parallel",
         "tpu_defer_kv_connector_init",
