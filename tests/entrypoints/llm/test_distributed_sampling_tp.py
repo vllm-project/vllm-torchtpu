@@ -59,13 +59,24 @@ def _install_distributed_sampling_counters(worker):
     runner.greedy_fast_steps = 0
 
     def counted_dist(
-        sample_hidden_states, mode, cur_start_idx, cur_end_idx, sampling_generator
+        sample_hidden_states,
+        mode,
+        cur_start_idx,
+        cur_end_idx,
+        sampling_generator,
+        *,
+        rows=None,
     ):
         runner.dist_mode_counts[mode.value] = (
             runner.dist_mode_counts.get(mode.value, 0) + 1
         )
         return orig_dist(
-            sample_hidden_states, mode, cur_start_idx, cur_end_idx, sampling_generator
+            sample_hidden_states,
+            mode,
+            cur_start_idx,
+            cur_end_idx,
+            sampling_generator,
+            rows=rows,
         )
 
     def counted_greedy():

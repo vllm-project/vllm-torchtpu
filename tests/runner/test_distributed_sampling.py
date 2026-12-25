@@ -921,7 +921,8 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
 
         return fn
 
-    def record_pure_temp(hidden, temps, counter):
+    def record_pure_temp(hidden, rows, temps, counter):
+        assert rows is None
         seen[Mode.PURE_TEMP] = (temps, (int(counter),))
         tokens = torch.full((hidden.shape[0], 1), 22, dtype=torch.int64)
         return tokens, counter + 1
@@ -952,6 +953,38 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
             temps[:2, 0], torch.tensor([0.7, 0.3], dtype=torch.float32), rtol=0, atol=0
         )
         assert drawn == (topk_u_shape if mode is Mode.TOPK_TOPP else (5,))
+
+
+def test_pure_temp_chunk_samples_its_rows_inside_the_sampler():
+    ib, _ = _make_batch(
+        SamplingParams(temperature=0.7), SamplingParams(temperature=0.3)
+    )
+    ib.req_ids = ["r0", "r1", None]
+    runner = object.__new__(TPUModelRunner)
+    runner._distributed_sampling_owner = object()
+    runner.input_batch = ib
+    runner._pure_temp_temperatures = None
+    runner._pure_temp_counter = torch.tensor(3, dtype=torch.int32)
+    calls = []
+
+    def pure_temp(hidden, rows, temps, counter):
+        calls.append((hidden.shape, rows, temps))
+        return torch.full((rows.shape[0], 1), 5, dtype=torch.int64), counter + 1
+
+    runner.sample_distributed_pure_temp = pure_temp
+    hidden = torch.zeros((16, 8), dtype=torch.bfloat16)
+    rows = torch.tensor([0, 1, 1, 1], dtype=torch.int32)
+    out = runner._sample_distributed(hidden, Mode.PURE_TEMP, 0, 2, None, rows=rows)
+
+    assert out.shape == (4, 1)
+    ((shape, got_rows, temps),) = calls
+    assert shape == (16, 8) and got_rows is rows
+    torch.testing.assert_close(
+        temps[:, 0], torch.tensor([0.7, 0.3, 1.0, 1.0]), rtol=0, atol=0
+    )
+    assert int(runner._pure_temp_counter) == 4
+    with pytest.raises(AssertionError):
+        runner._sample_distributed(hidden, Mode.TOPK_TOPP, 0, 2, None, rows=rows)
 
 
 def test_pure_temp_temperatures_upload_once_while_the_rows_repeat():
@@ -1105,7 +1138,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         compute_logits_from_hidden_states=lambda h: (
             full_from_hidden_calls.append(h.shape[0]) or torch.zeros((h.shape[0], 128))
         ),
-        _sample_distributed=lambda h, mode, s, e, _g: (
+        _sample_distributed=lambda h, mode, s, e, _g, **_kw: (
             dist_sample_calls.append((mode, s, e))
             or torch.full((h.shape[0], 1), 7, dtype=torch.int64)
         ),
@@ -1219,6 +1252,7 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
     seen_temp_dtypes: list[torch.dtype] = []
     mixed_calls: list[int] = []
     seen_counters: list[torch.Tensor] = []
+    pure_shapes: list[tuple[int, int | None]] = []
     counter = torch.tensor(7, dtype=torch.int32)
 
     def _rec_select(h: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
@@ -1230,10 +1264,12 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         seen_u.append(u)
         return torch.zeros((u.shape[0], 1), dtype=torch.int64)
 
-    def _rec_pure_temp(h: torch.Tensor, temps: torch.Tensor, c: torch.Tensor):
+    def _rec_pure_temp(h, rows, temps: torch.Tensor, c: torch.Tensor):
         seen_temp_dtypes.append(temps.dtype)
         seen_counters.append(c)
-        return torch.zeros((h.shape[0], 1), dtype=torch.int64), c + 1
+        pure_shapes.append((h.shape[0], None if rows is None else rows.shape[0]))
+        n = h.shape[0] if rows is None else rows.shape[0]
+        return torch.zeros((n, 1), dtype=torch.int64), c + 1
 
     @contextlib.contextmanager
     def _timed(_name: str):
@@ -1262,11 +1298,14 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
     )
     TPUModelRunner._precompile_distributed_sampling(runner)
     assert select_grad_modes and not any(select_grad_modes)
-    assert seen_temp_dtypes == [torch.float32] * 4
+    assert seen_temp_dtypes == [torch.float32] * 8
     assert len(seen_u) == 2
     assert len({id(t) for t in seen_u}) == 2
+    # PURE_TEMP warms its selected-rows graphs (MIXED, planner-selected rows)
+    # and one graph per (tokens, rows) for the rows it selects itself.
+    assert pure_shapes == [(4, None), (8, None), (8, 4), (8, 8), (16, 4), (16, 8)]
     # Warmup draws PURE_TEMP from the stream's counter without advancing it.
-    assert len(seen_counters) == 2
+    assert len(seen_counters) == 6
     assert all(c is counter for c in seen_counters)
     assert not hasattr(runner, "_pure_temp_counter")
     assert mixed_calls == [4, 8]

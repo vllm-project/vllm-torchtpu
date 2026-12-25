@@ -307,6 +307,9 @@ class ExecuteModelState:
     distributed_sampling_modes: list[
         distributed_sampling_ops.DistributedSamplingMode | None
     ] = field(default_factory=list)
+    # Per chunk, the rows a PURE_TEMP chunk samples when logits_list[i] holds
+    # its full hidden states (its sampler selects them in-graph), else None.
+    distributed_sampling_rows: list[torch.Tensor | None] = field(default_factory=list)
     kv_save_nan_check: KVSaveNanCheck | None = None
     prompt_logprobs_chunks: list[prompt_logprobs.PromptLogprobsChunk] = field(
         default_factory=list
@@ -4894,6 +4897,7 @@ class TPUModelRunner(GPUModelRunner):
         distributed_sampling_modes: list[
             distributed_sampling_ops.DistributedSamplingMode | None
         ] = []
+        distributed_sampling_rows: list[torch.Tensor | None] = []
 
         # NOTE: setup current batch's metadata for kv connector.
         # Verified with TPURaidenConnector, TPUConnector, OffloadingConnector
@@ -5150,6 +5154,7 @@ class TPUModelRunner(GPUModelRunner):
             chunk_dist_mode: distributed_sampling_ops.DistributedSamplingMode | None = (
                 None
             )
+            chunk_dist_rows: torch.Tensor | None = None
             if self.is_pooling_model:
                 hidden_states = self._finalize_hidden_states(hidden_states, layout_plan)
                 logits = torch.empty((0,), device=self.device)
@@ -5181,6 +5186,13 @@ class TPUModelRunner(GPUModelRunner):
                         logits = self.compute_selected_top_tokens(
                             hidden_states, logits_indices
                         )
+                    elif (
+                        chunk_dist_mode
+                        is distributed_sampling_ops.DistributedSamplingMode.PURE_TEMP
+                    ):
+                        # Its sampler selects the rows in its own program.
+                        logits = hidden_states
+                        chunk_dist_rows = logits_indices
                     elif chunk_dist_mode is not None:
                         logits = self.select_sample_hidden_states(
                             hidden_states, logits_indices
@@ -5227,6 +5239,7 @@ class TPUModelRunner(GPUModelRunner):
 
             logits_list.append(logits)
             distributed_sampling_modes.append(chunk_dist_mode)
+            distributed_sampling_rows.append(chunk_dist_rows)
             num_reqs_list.append(num_reqs)
             spec_decode_metadata_list.append(spec_decode_metadata)
             ctx = self._attn_metadata_builder_ctx
@@ -5296,6 +5309,7 @@ class TPUModelRunner(GPUModelRunner):
             mamba_boundary_plans=mamba_boundary_plans,
             top_tokens=top_tokens,
             distributed_sampling_modes=distributed_sampling_modes,
+            distributed_sampling_rows=distributed_sampling_rows,
             kv_save_nan_check=nan_check,
             prompt_logprobs_chunks=[chunk for chunk, _ in prompt_logprobs_chunks],
         )
@@ -5872,6 +5886,7 @@ class TPUModelRunner(GPUModelRunner):
         distributed_mode: (
             distributed_sampling_ops.DistributedSamplingMode | None
         ) = None,
+        distributed_rows: torch.Tensor | None = None,
         all_greedy: bool,
         sampling_generator: torch.Generator | None,
         grammar_output: "GrammarOutput | None",
@@ -5887,7 +5902,8 @@ class TPUModelRunner(GPUModelRunner):
         whose grammar rows follow ``scheduled_spec_decode_tokens``. With
         ``top_tokens``, ``logits`` holds each row's greedy token instead; with
         ``distributed_mode``, ``logits`` holds the selected hidden states
-        ``[rows, hidden_size]``.
+        ``[rows, hidden_size]``, or, when ``distributed_rows`` (a PURE_TEMP
+        chunk's logits indices) is given, the chunk's full hidden states.
         ``rep_pen`` is ``RepetitionPenaltyTracker.begin_step`` for this step.
         ``processors`` run after the ``min_tokens`` mask and the repetition
         penalty, in order
@@ -5914,6 +5930,7 @@ class TPUModelRunner(GPUModelRunner):
                     cur_start_idx,
                     cur_end_idx,
                     sampling_generator,
+                    rows=distributed_rows,
                 )
             return selected, logits
         if grammar_output is not None:
@@ -6428,8 +6445,15 @@ class TPUModelRunner(GPUModelRunner):
         else:
             cur_start_idx = 0
             all_greedy = self.input_batch.all_greedy
-            for logits, num_reqs, mamba_indices, dist_mode in zip(
-                state.logits_list, state.num_reqs_list, mamba_idx_list, dist_modes
+            dist_rows = state.distributed_sampling_rows or [None] * len(
+                state.logits_list
+            )
+            for logits, num_reqs, mamba_indices, dist_mode, dist_row_ids in zip(
+                state.logits_list,
+                state.num_reqs_list,
+                mamba_idx_list,
+                dist_modes,
+                dist_rows,
             ):
                 cur_end_idx = cur_start_idx + num_reqs
                 # Non-spec step (prefill / plain decode): reset the mamba
@@ -6448,6 +6472,7 @@ class TPUModelRunner(GPUModelRunner):
                     cur_end_idx=cur_end_idx,
                     top_tokens=state.top_tokens,
                     distributed_mode=dist_mode,
+                    distributed_rows=dist_row_ids,
                     all_greedy=all_greedy,
                     sampling_generator=sampling_generator,
                     grammar_output=grammar_output,
@@ -8073,7 +8098,10 @@ class TPUModelRunner(GPUModelRunner):
                 synchronize_tensors(out_topk)
                 # Warmup leaves the served draw stream where it was.
                 out_pure, _ = self.sample_distributed_pure_temp(
-                    dummy_hidden, dummy_temperatures, self._pure_temp_rng_counter()
+                    dummy_hidden,
+                    None,
+                    dummy_temperatures,
+                    self._pure_temp_rng_counter(),
                 )
                 synchronize_tensors(out_pure)
                 out_mix = self.select_mixed_distributed_tokens(
@@ -8081,6 +8109,28 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 synchronize_tensors(out_mix)
                 logger.info("  -- num_seqs: %d", num_reqs)
+            if self.get_pcp_planner().uses_selected_logits_hidden_states:
+                return
+            # A PURE_TEMP chunk's sampler selects its rows from the chunk's
+            # hidden states (execute_model): one graph per (tokens, rows).
+            for num_tokens in self.num_tokens_paddings:
+                dummy_hidden = torch.zeros(
+                    (num_tokens, hsize),
+                    dtype=self._hidden_states_dtype,
+                    device=self.device,
+                )
+                for num_reqs in self.num_reqs_paddings:
+                    out_pure, _ = self.sample_distributed_pure_temp(
+                        dummy_hidden,
+                        torch.zeros(num_reqs, dtype=torch.int32, device=self.device),
+                        torch.ones(
+                            (num_reqs, 1), dtype=torch.float32, device=self.device
+                        ),
+                        self._pure_temp_rng_counter(),
+                    )
+                    synchronize_tensors(out_pure)
+                    if num_reqs >= min(num_tokens, self.max_num_reqs):
+                        break
 
     def _precompile_structured_decoding(self) -> None:
         with self._precompile_timed("structured_decoding"):
@@ -10722,13 +10772,17 @@ class TPUModelRunner(GPUModelRunner):
     def sample_distributed_pure_temp(
         self,
         hidden_states: torch.Tensor,
+        rows: torch.Tensor | None,
         temperatures: torch.Tensor,
         counter: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Samples ``PURE_TEMP`` rows with uniforms drawn in-graph for ``counter``.
 
+        ``rows`` selects the sampled rows of ``hidden_states`` (None: all).
         Returns the token IDs and the counter of the next draw.
         """
+        if rows is not None:
+            hidden_states = torch.index_select(hidden_states, 0, rows)
         if self._distributed_sampling_owner is None:
             raise RuntimeError(
                 "distributed sampling path requires a resolved head owner"
@@ -10791,24 +10845,36 @@ class TPUModelRunner(GPUModelRunner):
         cur_start_idx: int,
         cur_end_idx: int,
         sampling_generator: torch.Generator | None,
+        *,
+        rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Samples a chunk from its selected hidden states, or for PURE_TEMP
+        from its full hidden states and the ``rows`` to sample."""
         assert self._distributed_sampling_owner is not None
-        distributed_sampling.log_step_path(mode, self.input_batch.req_ids)
-        rows = sample_hidden_states.shape[0]
         modes = distributed_sampling_ops.DistributedSamplingMode
+        assert rows is None or mode is modes.PURE_TEMP
+        distributed_sampling.log_step_path(mode, self.input_batch.req_ids)
 
-        def _pure_temp(temperatures: torch.Tensor) -> torch.Tensor:
+        def _pure_temp(
+            temperatures: torch.Tensor, row_ids: torch.Tensor | None
+        ) -> torch.Tensor:
             tokens, self._pure_temp_counter = self.sample_distributed_pure_temp(
-                sample_hidden_states, temperatures, self._pure_temp_rng_counter()
+                sample_hidden_states,
+                row_ids,
+                temperatures,
+                self._pure_temp_rng_counter(),
             )
             return tokens
 
         if mode is modes.PURE_TEMP:
+            padded = (rows if rows is not None else sample_hidden_states).shape[0]
             return _pure_temp(
                 self._padded_pure_temp_temperatures(
-                    cur_start_idx, cur_end_idx, rows, sample_hidden_states.device
-                )
+                    cur_start_idx, cur_end_idx, padded, sample_hidden_states.device
+                ),
+                rows,
             )
+        rows_padded = sample_hidden_states.shape[0]
         temperatures, top_k, top_p = self._build_padded_sampling_params(
             cur_start_idx,
             cur_end_idx,
@@ -10825,7 +10891,7 @@ class TPUModelRunner(GPUModelRunner):
                 modes.TOPK_TOPP, tp_size, shard_vocab
             )
             u = torch.rand(
-                (rows, width),
+                (rows_padded, width),
                 dtype=torch.float32,
                 device=device,
                 generator=sampling_generator,
@@ -10838,7 +10904,7 @@ class TPUModelRunner(GPUModelRunner):
             return _topk_topp()
         topk_tokens = _topk_topp()
         return self.select_mixed_distributed_tokens(
-            top_k, topk_tokens, _pure_temp(temperatures)
+            top_k, topk_tokens, _pure_temp(temperatures, None)
         )
 
     def _greedy_top_tokens_this_step(self) -> bool:
