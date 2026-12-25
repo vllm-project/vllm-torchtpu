@@ -27,7 +27,7 @@ import queue
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
@@ -66,6 +66,10 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.request import Request
+
+    from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
+        PoolSpanRegistration,
+    )
 
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
@@ -501,6 +505,21 @@ class _Stage3ParkedSends:
         register(self.metadata)
         for req_id in sorted(self.finished_req_ids):
             arm_finished(req_id)
+
+
+@dataclass(frozen=True)
+class _Stage3LoweredSend:
+    """Per-request span lowering output shared by the registration path."""
+
+    registered_ids: tuple[int, ...]
+    pool_spans: tuple["PoolSpanRegistration", ...]
+    event_name: str
+    log_fields: Mapping[str, Any]
+    cancelled_label: str = "request"
+    pipeline_registers_ahead: bool = False
+    # Deferred (lowering_rank, lowering_parallelism) for FA+GDN state spans so
+    # duplicate/terminal replays skip state lowering and keep replay errors.
+    state_lowering: tuple[int, int] | None = None
 
 
 def _get_extra_config(vllm_config: VllmConfig) -> dict[str, Any]:
@@ -3530,7 +3549,7 @@ class TPURaidenConnectorWorker:
                 # of that step under the sampled-token copy (sample_tokens),
                 # which the consumer's pull is gated on.
                 synchronize_tensors(self._flattened_kv_cache_tensors(), wait=True)
-            self._register_stage3_producer_sends(metadata)
+            self._register_stage3_request_blocks(metadata)
             return
 
         # Inline mode waits for the loads below, so the coordination RPCs
@@ -3563,14 +3582,6 @@ class TPURaidenConnectorWorker:
             and req_id not in self._failed_recving
         )
 
-    def _register_stage3_producer_sends(self, metadata: TPUConnectorMetadata) -> None:
-        if _use_raiden_dsv4_admission():
-            self._register_stage3_request_blocks_dsv4(metadata)
-        elif _use_raiden_glm_admission() or _uses_tp_stage3_source(self.vllm_config):
-            self._register_stage3_request_row_spans(metadata)
-        else:
-            self._register_stage3_request_blocks(metadata)
-
     def _process_send_load_parked(self, metadata: TPUConnectorMetadata) -> None:
         """Producer send path with event-gated parked registration."""
         # process_send_load registers the previous parked step before parking
@@ -3578,7 +3589,7 @@ class TPURaidenConnectorWorker:
         parked = self._stage3_parked_sends
         if parked is not None:
             parked.register(
-                self._register_stage3_producer_sends, self._stage3_arm_send_finish
+                self._register_stage3_request_blocks, self._stage3_arm_send_finish
             )
             self._stage3_parked_sends = None
         if any(
@@ -3588,7 +3599,7 @@ class TPURaidenConnectorWorker:
             # same step's get_finished() cannot arm stale entries for probing
             # or block a replacement send.
             if metadata.reqs_to_release:
-                self._register_stage3_producer_sends(
+                self._register_stage3_request_blocks(
                     TPUConnectorMetadata(reqs_to_release=dict(metadata.reqs_to_release))
                 )
             # Enqueue the blocking path's materialization set without waiting;
@@ -3599,7 +3610,7 @@ class TPURaidenConnectorWorker:
                 record_fence_event(),
             )
             return
-        self._register_stage3_producer_sends(metadata)
+        self._register_stage3_request_blocks(metadata)
 
     def _stage3_arm_send_finish(self, req_id: str, now: float | None = None) -> None:
         """Start the TTL and status probe of a send registered before its
@@ -3646,46 +3657,11 @@ class TPURaidenConnectorWorker:
             )
             time.sleep(delay_s)
 
-    def _register_stage3_request_blocks(self, metadata: TPUConnectorMetadata) -> None:
-        """Registers only this PCP rank's interleaved physical source blocks."""
-        facade, _ = self._require_stage3_controller()
-        if self._raiden_work_unit is None:
-            raise RuntimeError("Stage-3 producer work unit is not registered")
-        parallelism = self._raiden_transfer_parallelism()
-        transfer_rank = self._local_raiden_transfer_rank()
-        if transfer_rank < 0 or transfer_rank >= parallelism:
-            raise ValueError(
-                "Stage-3 producer transfer rank is outside parallelism: "
-                f"rank={transfer_rank}, parallelism={parallelism}"
-            )
-        self._maybe_delay_stage3_registration_for_test(metadata)
-        # A pipeline stage holds every token of its own layers: its byte
-        # spans are lowered over the stage's PCP ranks alone (one contiguous
-        # owner without PCP), and the layer subset is expressed through
-        # per-layer pool tags instead.
-        pipeline = _engine_is_pipeline(self.vllm_config)
-        if pipeline:
-            lowering_parallelism = _pipeline_stage_pcp_size(self.vllm_config)
-            lowering_rank = transfer_rank % lowering_parallelism
-        else:
-            lowering_parallelism = parallelism // self.tp_size
-            lowering_rank = transfer_rank // self.tp_size
-
-        now = time.time()
-        expired_terminal_req_ids = [
-            req_id
-            for req_id, registration in self._stage3_terminal_sends.items()
-            if registration.expiration_time <= now
-        ]
-        for req_id in expired_terminal_req_ids:
-            self._stage3_terminal_sends.pop(req_id, None)
-            self._stage3_reported_sends.discard(req_id)
-            self._stage3_prune_state_send_tracking(req_id)
-
-        # Retires this stage's registration of a uuid the scheduler published
-        # ahead of the finish and did not hand to a consumer; no
-        # finished_sending is reported for it.
-        for req_id, uuid in metadata.reqs_to_release.items():
+    def _release_stage3_registered_sends(
+        self, facade: Any, reqs_to_release: dict[ReqId, int], transfer_rank: int
+    ) -> None:
+        """Retires ahead registrations the scheduler did not hand to a consumer."""
+        for req_id, uuid in reqs_to_release.items():
             registration = self._stage3_registered_sends.get(req_id)
             if registration is None or registration.uuid != int(uuid):
                 continue
@@ -3707,263 +3683,172 @@ class TPURaidenConnectorWorker:
                 ),
             )
 
-        for req_id, req_meta in metadata.reqs_to_send.items():
-            uuid = int(req_meta.uuid)
-            num_tokens = int(req_meta.num_tokens or 0)
-            expiration_time = float(req_meta.expiration_time)
-            if num_tokens <= 0:
-                raise ValueError("Stage-3 producer send metadata requires num_tokens")
-            if expiration_time <= 0:
-                raise ValueError(
-                    "Stage-3 producer send metadata requires a positive expiration_time"
-                )
-            page_tokens = int(self.vllm_config.cache_config.block_size)
-            interleave_tokens = self._raiden_interleave_tokens(
-                page_tokens, lowering_parallelism
+    def _lower_stage3_send_spans(
+        self,
+        req_meta: SendMeta,
+        num_tokens: int,
+        *,
+        transfer_rank: int,
+        parallelism: int,
+        pipeline: bool,
+    ) -> _Stage3LoweredSend:
+        """Lowers one producer send into registered block IDs and byte spans."""
+        if _use_raiden_dsv4_admission():
+            return self._lower_stage3_dsv4_spans(
+                req_meta,
+                num_tokens,
+                transfer_rank=transfer_rank,
+                parallelism=parallelism,
             )
-            scheduler_block_tokens = page_tokens * lowering_parallelism
-            expected_scheduler_blocks = (
-                num_tokens + scheduler_block_tokens - 1
-            ) // scheduler_block_tokens
-            scheduler_ids = tuple(
-                int(block_id) for block_id in req_meta.local_block_ids
+        if _use_raiden_glm_admission() or _uses_tp_stage3_source(self.vllm_config):
+            return self._lower_stage3_row_spans(
+                req_meta,
+                num_tokens,
+                transfer_rank=transfer_rank,
+                parallelism=parallelism,
+                pipeline=pipeline,
             )
-            if len(scheduler_ids) != expected_scheduler_blocks:
-                raise ValueError(
-                    "Stage-3 producer scheduler block count is inconsistent "
-                    f"with PCP geometry: blocks={len(scheduler_ids)}, "
-                    f"expected={expected_scheduler_blocks}, "
-                    f"num_tokens={num_tokens}, page_tokens={page_tokens}, "
-                    f"interleave_tokens={interleave_tokens}, "
-                    f"parallelism={parallelism}"
-                )
-            # This rank's declared source map, lowered from the kernel's own
-            # layout package to the byte-span IR: owned interleave slices
-            # packed dense rank-major over this rank's blocks (a prefix of
-            # the shared scheduler BlockTable ids), split at destination
-            # page boundaries, scaled to bytes. The producer-side semantic
-            # checks live in this construction and Raiden's byte-level
-            # registration/planning validation.
-            from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (  # noqa: E501
-                lower_fa_spans,
-                owned_token_ranges,
-            )
+        return self._lower_stage3_fa_spans(
+            req_meta,
+            num_tokens,
+            transfer_rank=transfer_rank,
+            parallelism=parallelism,
+            pipeline=pipeline,
+        )
 
-            owned_tokens = sum(
-                end - start
-                for start, end in owned_token_ranges(
-                    num_tokens=num_tokens,
-                    transfer_rank=lowering_rank,
-                    parallelism=lowering_parallelism,
-                    interleave_tokens=interleave_tokens,
-                )
-            )
-            owned_blocks = (owned_tokens + page_tokens - 1) // page_tokens
-            local_ids = scheduler_ids[:owned_blocks]
-            fa_pool_spans = []
-            dst_shards = _raiden_dst_shards()
-            if _raiden_seq_on_lane_layout():
-                from vllm_torchtpu.distributed.kv_transfer.raiden.seq_on_lane import (  # noqa: E501
-                    lower_fa_spans_sol,
-                    sol_fa_geometry_from_manifest,
-                )
+    def _lower_stage3_fa_spans(
+        self,
+        req_meta: SendMeta,
+        num_tokens: int,
+        *,
+        transfer_rank: int,
+        parallelism: int,
+        pipeline: bool,
+    ) -> _Stage3LoweredSend:
+        """Lowers this PCP/TP/pipeline rank's FA spans.
 
-                assert self._raiden_manifest is not None
-                fa_registration = lower_fa_spans_sol(
-                    num_tokens=num_tokens,
-                    transfer_rank=lowering_rank,
-                    parallelism=lowering_parallelism,
-                    interleave_tokens=interleave_tokens,
-                    page_tokens=page_tokens,
-                    geometry=sol_fa_geometry_from_manifest(self._raiden_manifest),
-                    dst_shards=dst_shards,
-                    block_ids=list(local_ids),
-                    producer_tp_size=self.tp_size,
-                    producer_tp_rank=self.tp_rank,
-                    total_kv_heads=self._model_config_int("num_key_value_heads", 0),
-                    dst_dcp_size=_raiden_dst_dcp_size(self.vllm_config),
-                )
-            else:
-                if dst_shards != 1 or self.tp_size != 1:
-                    raise ValueError(
-                        "TPU_RAIDEN_DST_SHARDS > 1 requires the seq-along-lane "
-                        "FA layout (head shards are not placement-exact on "
-                        "the token-major layout)"
-                    )
-                token_bytes = self._stage3_fa_token_bytes(page_tokens)
-                fa_registration = lower_fa_spans(
-                    num_tokens=num_tokens,
-                    transfer_rank=lowering_rank,
-                    parallelism=lowering_parallelism,
-                    interleave_tokens=interleave_tokens,
-                    page_tokens=page_tokens,
-                    token_bytes=token_bytes,
-                    block_ids=list(local_ids),
-                )
-            if fa_registration.spans:
-                # One identical declaration per FA tag this rank holds
-                # (one per FA layer under per-layer tags).
-                fa_pool_spans = [
-                    dataclasses.replace(fa_registration, tag=tag)
-                    for tag in self._stage3_fa_registration_tags()
-                ]
-            terminal = self._stage3_terminal_sends.get(req_id)
-            if terminal is not None:
-                if (
-                    terminal.uuid != uuid
-                    or terminal.local_block_ids != local_ids
-                    or terminal.num_tokens != num_tokens
-                ):
-                    raise ValueError(
-                        "Conflicting replay after terminal Stage-3 producer "
-                        f"registration for req_id={req_id}"
-                    )
-                continue
-            existing = self._stage3_registered_sends.get(req_id)
-            if existing is not None:
-                if (
-                    existing.uuid != uuid
-                    or existing.local_block_ids != local_ids
-                    or existing.num_tokens != num_tokens
-                ):
-                    raise ValueError(
-                        "Conflicting duplicate Stage-3 producer registration "
-                        f"for req_id={req_id}"
-                    )
-                continue
-            try:
-                # T3.1 sibling collapse: one registration carries the FA
-                # spans plus every GDN state class's spans under the SAME
-                # req_id/uuid — one D5 row per rank, one claim lifecycle.
-                # The controller filters registrations per requested tag at
-                # plan build.
-                pool_spans = list(fa_pool_spans)
-                pool_spans.extend(
-                    self._stage3_state_pool_spans(
-                        req_meta.mamba_state_block_ids,
-                        lowering_rank,
-                        lowering_parallelism,
-                    )
-                )
-                with TraceAnnotation(
-                    "KV_Cache_Prefill_Register_Blocks",
-                    uuid=uuid,
-                    request_id=str(req_id),
-                    num_tokens=num_tokens,
-                    num_blocks=len(local_ids),
-                ):
-                    facade.register_request_blocks(
-                        req_id=req_id,
-                        uuid=uuid,
-                        unit=self._raiden_work_unit,
-                        block_ids=list(local_ids),
-                        pool_spans=pool_spans,
-                    )
-            except (RuntimeError, ValueError) as exc:
-                if _STAGE3_REGISTRATION_CANCELLED_ERROR not in str(exc):
-                    raise
-                # Another rank won the expiry race and atomically sealed this
-                # request generation before this slow rank reached D5. There
-                # is no local registration to complete or release. Retain a
-                # fresh local tombstone so metadata replay is idempotent, and
-                # contribute this rank's terminal vote to PCP aggregation.
-                tombstone_deadline = time.time() + float(
-                    dist_utils.get_p2p_wait_pull_timeout()
-                )
-                self._stage3_terminal_sends[req_id] = _Stage3RegisteredSend(
-                    uuid=uuid,
-                    local_block_ids=local_ids,
-                    num_tokens=num_tokens,
-                    expiration_time=tombstone_deadline,
-                )
-                self._done_sending.add(req_id)
-                logger.warning(
-                    "TPURaidenConnectorWorker rank%d --> Stage-3 request "
-                    "registration was already cancelled req_id=%s uuid=%d",
-                    self.tp_rank,
-                    req_id,
-                    uuid,
-                )
-                continue
-            # Registered ahead of the scheduler's finish (every pipeline
-            # stage; a PCP, TP or DP rank for a send published in the
-            # prompt-completing step): no TTL and no status probe until
-            # finished_req_ids names the request.
-            registered_ahead = pipeline or req_meta.registered_ahead is True
-            self._stage3_registered_sends[req_id] = _Stage3RegisteredSend(
-                uuid=uuid,
-                local_block_ids=local_ids,
+        GDN state spans are deferred via ``state_lowering``.
+        """
+        # A pipeline stage holds every token of its own layers: its byte
+        # spans are lowered over the stage's PCP ranks alone (one contiguous
+        # owner without PCP), and the layer subset is expressed through
+        # per-layer pool tags instead.
+        if pipeline:
+            lowering_parallelism = _pipeline_stage_pcp_size(self.vllm_config)
+            lowering_rank = transfer_rank % lowering_parallelism
+        else:
+            lowering_parallelism = parallelism // self.tp_size
+            lowering_rank = transfer_rank // self.tp_size
+        page_tokens = int(self.vllm_config.cache_config.block_size)
+        interleave_tokens = self._raiden_interleave_tokens(
+            page_tokens, lowering_parallelism
+        )
+        scheduler_block_tokens = page_tokens * lowering_parallelism
+        expected_scheduler_blocks = (
+            num_tokens + scheduler_block_tokens - 1
+        ) // scheduler_block_tokens
+        scheduler_ids = tuple(int(block_id) for block_id in req_meta.local_block_ids)
+        if len(scheduler_ids) != expected_scheduler_blocks:
+            raise ValueError(
+                "Stage-3 producer scheduler block count is inconsistent "
+                f"with PCP geometry: blocks={len(scheduler_ids)}, "
+                f"expected={expected_scheduler_blocks}, "
+                f"num_tokens={num_tokens}, page_tokens={page_tokens}, "
+                f"interleave_tokens={interleave_tokens}, "
+                f"parallelism={parallelism}"
+            )
+        # Lower this rank's owned interleave slices (packed dense rank-major
+        # over a prefix of the shared scheduler BlockTable ids) to source-page
+        # byte spans; the controller splits at destination page boundaries.
+        from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
+            lower_fa_spans,
+            owned_token_ranges,
+        )
+
+        owned_tokens = sum(
+            end - start
+            for start, end in owned_token_ranges(
                 num_tokens=num_tokens,
-                expiration_time=(float("inf") if registered_ahead else expiration_time),
-                finish_pending=registered_ahead,
+                transfer_rank=lowering_rank,
+                parallelism=lowering_parallelism,
+                interleave_tokens=interleave_tokens,
             )
-            if not any(reg.spans for reg in pool_spans):
-                # This PCP rank owns no physical page for the request. It has
-                # nevertheless published an empty D5 entry so controller
-                # lookup sees the complete source unit set, and is terminal
-                # immediately: there is no native transfer to wait for.
-                self._stage3_send_outcomes.setdefault(req_id, "done")
-            logger.info(
-                "%s",
-                json.dumps(
-                    {
-                        "event": ("raiden_stage3_request_blocks_registered"),
-                        "req_id": req_id,
-                        "uuid": uuid,
-                        "num_tokens": num_tokens,
-                        "transfer_rank": transfer_rank,
-                        "parallelism": parallelism,
-                        "page_tokens": page_tokens,
-                        "interleave_tokens": interleave_tokens,
-                        "scheduler_blocks": expected_scheduler_blocks,
-                        "owned_blocks": len(local_ids),
-                        "owned_tokens": owned_tokens,
-                        "declared_spans": (
-                            len(fa_pool_spans[0].spans) if fa_pool_spans else 0
-                        ),
-                    },
-                    sort_keys=True,
-                ),
-            )
-            logger.debug(
-                "TPURaidenConnectorWorker rank%d --> registered Stage-3 "
-                "send req_id=%s uuid=%d transfer_rank=%d/%d blocks=%s",
-                self.tp_rank,
-                req_id,
-                uuid,
-                transfer_rank,
-                parallelism,
-                list(local_ids),
+        )
+        owned_blocks = (owned_tokens + page_tokens - 1) // page_tokens
+        local_ids = scheduler_ids[:owned_blocks]
+        fa_pool_spans: list[PoolSpanRegistration] = []
+        dst_shards = _raiden_dst_shards()
+        if _raiden_seq_on_lane_layout():
+            from vllm_torchtpu.distributed.kv_transfer.raiden.seq_on_lane import (
+                lower_fa_spans_sol,
+                sol_fa_geometry_from_manifest,
             )
 
-    @staticmethod
-    def _measure_glm_tag_geometry(manifest: Any) -> dict[str, tuple[int, int]]:
-        """Per-tag (live_bytes_per_block, row_bytes) of an admitted GLM
-        manifest."""
-        geometry = manifest.geometry_by_tag()
-        result: dict[str, tuple[int, int]] = {}
-        for tag in _STAGE3_GLM_TRANSFER_POOL_TAGS:
-            geo = geometry.get(tag)
-            if not geo:
-                # Pipeline stage whose layers all reuse an earlier layer's top-k
-                # holds no indexer cache.
-                if tag == "dsa.idx" and _use_per_layer_pool_tags():
-                    continue
-                raise RuntimeError(f"Stage-3 GLM manifest is missing tag {tag!r}")
-            # One entry per exact pool tag: the class tag, or one per layer
-            # under per-layer tags.
-            for pool in manifest.pools_of_class(tag):
-                (region,) = pool.regions
-                result.setdefault(
-                    pool.tag,
-                    (int(geo["live_bytes_per_block"]), int(region.unit_bytes)),
+            assert self._raiden_manifest is not None
+            fa_registration = lower_fa_spans_sol(
+                num_tokens=num_tokens,
+                transfer_rank=lowering_rank,
+                parallelism=lowering_parallelism,
+                interleave_tokens=interleave_tokens,
+                page_tokens=page_tokens,
+                geometry=sol_fa_geometry_from_manifest(self._raiden_manifest),
+                dst_shards=dst_shards,
+                block_ids=list(local_ids),
+                producer_tp_size=self.tp_size,
+                producer_tp_rank=self.tp_rank,
+                total_kv_heads=self._model_config_int("num_key_value_heads", 0),
+                dst_dcp_size=_raiden_dst_dcp_size(self.vllm_config),
+            )
+        else:
+            if dst_shards != 1 or self.tp_size != 1:
+                raise ValueError(
+                    "TPU_RAIDEN_DST_SHARDS > 1 requires the seq-along-lane "
+                    "FA layout (head shards are not placement-exact on "
+                    "the token-major layout)"
                 )
-        return result
+            token_bytes = self._stage3_fa_token_bytes(page_tokens)
+            fa_registration = lower_fa_spans(
+                num_tokens=num_tokens,
+                transfer_rank=lowering_rank,
+                parallelism=lowering_parallelism,
+                interleave_tokens=interleave_tokens,
+                page_tokens=page_tokens,
+                token_bytes=token_bytes,
+                block_ids=list(local_ids),
+            )
+        if fa_registration.spans:
+            # One identical declaration per FA tag this rank holds
+            # (one per FA layer under per-layer tags).
+            fa_pool_spans = [
+                dataclasses.replace(fa_registration, tag=tag)
+                for tag in self._stage3_fa_registration_tags()
+            ]
+        return _Stage3LoweredSend(
+            registered_ids=local_ids,
+            pool_spans=tuple(fa_pool_spans),
+            event_name="raiden_stage3_request_blocks_registered",
+            log_fields={
+                "page_tokens": page_tokens,
+                "interleave_tokens": interleave_tokens,
+                "scheduler_blocks": expected_scheduler_blocks,
+                "owned_blocks": len(local_ids),
+                "owned_tokens": owned_tokens,
+                "declared_spans": len(fa_pool_spans[0].spans) if fa_pool_spans else 0,
+            },
+            pipeline_registers_ahead=True,
+            state_lowering=(lowering_rank, lowering_parallelism),
+        )
 
-    def _register_stage3_request_row_spans(
-        self, metadata: TPUConnectorMetadata
-    ) -> None:
-        """Register this producer rank's row-granular span stripe.
+    def _lower_stage3_row_spans(
+        self,
+        req_meta: SendMeta,
+        num_tokens: int,
+        *,
+        transfer_rank: int,
+        parallelism: int,
+        pipeline: bool,
+    ) -> _Stage3LoweredSend:
+        """Lowers this producer rank's row-granular span stripe.
 
         Kimi reuses the GLM lowering for its replicated MLA cache and adds
         one complete source fragment for each KDA state group.
@@ -3974,29 +3859,10 @@ class TPURaidenConnectorWorker:
             lower_glm_row_spans,
         )
 
-        facade, _ = self._require_stage3_controller()
-        if self._raiden_work_unit is None:
-            raise RuntimeError("Stage-3 producer work unit is not registered")
-        parallelism = self._raiden_transfer_parallelism()
-        transfer_rank = self._local_raiden_transfer_rank()
-        self._maybe_delay_stage3_registration_for_test(metadata)
-
-        now = time.time()
-        expired_terminal_req_ids = [
-            req_id
-            for req_id, registration in self._stage3_terminal_sends.items()
-            if registration.expiration_time <= now
-        ]
-        for req_id in expired_terminal_req_ids:
-            self._stage3_terminal_sends.pop(req_id, None)
-            self._stage3_reported_sends.discard(req_id)
-            self._stage3_prune_state_send_tracking(req_id)
-
         tag_geometry = self._stage3_row_geometry
         page_tokens = int(self.vllm_config.cache_config.block_size)
         # A pipeline stage holds every token of its own layers: it owns every
         # page, and per-layer pool tags express its layer subset.
-        pipeline = _engine_is_pipeline(self.vllm_config)
         lowering_parallelism = 1 if pipeline else parallelism
         lowering_rank = 0 if pipeline else transfer_rank
         # A DCP destination (admitted for pipeline and DCP producers) shards
@@ -4014,6 +3880,165 @@ class TPURaidenConnectorWorker:
             self.vllm_config.parallel_config.decode_context_parallel_size
         )
         dcp_source = _use_raiden_glm_admission() and src_dcp_size > 1
+        scheduler_ids = tuple(int(block_id) for block_id in req_meta.local_block_ids)
+        transfer_tags = ("fa",) if self._stage3_kimi else list(tag_geometry)
+        if dcp_source:
+            pool_spans = [
+                lower_glm_dcp_identity_spans(
+                    tag=tag,
+                    num_tokens=num_tokens,
+                    page_tokens=page_tokens,
+                    dcp_size=src_dcp_size,
+                    dcp_rank=transfer_rank,
+                    live_bytes_per_block=tag_geometry[tag][0],
+                    block_ids=list(scheduler_ids),
+                )
+                for tag in transfer_tags
+            ]
+        elif dst_dcp_size > 1:
+            pool_spans = [
+                lower_glm_dcp_row_spans(
+                    tag=tag,
+                    num_tokens=num_tokens,
+                    page_tokens=page_tokens,
+                    live_bytes_per_block=tag_geometry[tag][0],
+                    row_bytes=tag_geometry[tag][1],
+                    block_ids=list(scheduler_ids),
+                    dst_dcp_size=dst_dcp_size,
+                    interleave_tokens=dst_interleave_tokens,
+                )
+                for tag in transfer_tags
+            ]
+        else:
+            pool_spans = [
+                lower_glm_row_spans(
+                    tag=tag,
+                    num_tokens=num_tokens,
+                    transfer_rank=lowering_rank,
+                    parallelism=lowering_parallelism,
+                    page_tokens=page_tokens,
+                    live_bytes_per_block=tag_geometry[tag][0],
+                    row_bytes=tag_geometry[tag][1],
+                    block_ids=list(scheduler_ids),
+                )
+                for tag in transfer_tags
+            ]
+        if self._stage3_kimi:
+            pool_spans.extend(
+                self._stage3_state_pool_spans(
+                    req_meta.mamba_state_block_ids,
+                    transfer_rank,
+                    parallelism,
+                )
+            )
+        # Every tag stripes identically, so one tag's span count is this
+        # rank's page count. A pipeline stage feeding DCP owns every page.
+        owned_pages = (
+            len(scheduler_ids) if dst_dcp_size > 1 else len(pool_spans[0].spans)
+        )
+        if not any(registration.spans for registration in pool_spans):
+            # Ranks owning no page publish a fully empty registration
+            # (only empty block_ids may complete before the claim) and
+            # self-complete below.
+            pool_spans = []
+            registered_ids: tuple[int, ...] = ()
+        else:
+            registered_ids = scheduler_ids
+        return _Stage3LoweredSend(
+            registered_ids=registered_ids,
+            pool_spans=tuple(pool_spans),
+            event_name="raiden_stage3_request_blocks_registered",
+            log_fields={
+                "page_tokens": page_tokens,
+                "request_pages": len(scheduler_ids),
+                "owned_pages": owned_pages,
+                "declared_bytes": {reg.tag: reg.declared_bytes for reg in pool_spans},
+            },
+            cancelled_label="row-span",
+        )
+
+    def _lower_stage3_dsv4_spans(
+        self,
+        req_meta: SendMeta,
+        num_tokens: int,
+        *,
+        transfer_rank: int,
+        parallelism: int,
+    ) -> _Stage3LoweredSend:
+        """Lowers DSv4 per-group spans, one registration per pool tag.
+
+        Under DP attention this rank owns every page it prefilled, so the
+        striping degenerates to `parallelism=1`. Unlike GLM, the tags no longer
+        share a block table: each is lowered against its own group's pages.
+        """
+        from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
+            lower_dsv4_row_spans,
+        )
+
+        if not self._stage3_dsv4_plan:
+            raise RuntimeError("DSv4 pool plan is missing; admission did not complete")
+        group_blocks = self._stage3_dsv4_group_blocks(req_meta, num_tokens)
+        pool_spans = [
+            lower_dsv4_row_spans(
+                tag=pool.tag,
+                num_tokens=group_blocks[pool.plan_position].num_tokens,
+                transfer_rank=transfer_rank,
+                parallelism=parallelism,
+                page_tokens=pool.page_tokens,
+                live_bytes_per_block=pool.live_bytes_per_block,
+                row_bytes=pool.row_bytes,
+                block_ids=group_blocks[pool.plan_position].pages,
+            )
+            for pool in self._stage3_dsv4_plan
+        ]
+        owned_spans = sum(len(reg.spans) for reg in pool_spans)
+        # The controller keys D5 on one block list per request, so the
+        # per-tag pages ride in the span registrations and this list is
+        # the primary group's.
+        registered_ids = tuple(group_blocks[0].pages) if owned_spans else ()
+        if not owned_spans:
+            pool_spans = []
+        return _Stage3LoweredSend(
+            registered_ids=registered_ids,
+            pool_spans=tuple(pool_spans),
+            event_name="raiden_stage3_dsv4_request_blocks_registered",
+            log_fields={
+                "group_pages": [len(group.pages) for group in group_blocks],
+                "declared_bytes": {reg.tag: reg.declared_bytes for reg in pool_spans},
+            },
+            cancelled_label="DSv4",
+        )
+
+    def _register_stage3_request_blocks(self, metadata: TPUConnectorMetadata) -> None:
+        """Registers this rank's source byte spans for every Stage-3 mode."""
+        facade, _ = self._require_stage3_controller()
+        if self._raiden_work_unit is None:
+            raise RuntimeError("Stage-3 producer work unit is not registered")
+        parallelism = self._raiden_transfer_parallelism()
+        transfer_rank = self._local_raiden_transfer_rank()
+        if transfer_rank < 0 or transfer_rank >= parallelism:
+            raise ValueError(
+                "Stage-3 producer transfer rank is outside parallelism: "
+                f"rank={transfer_rank}, parallelism={parallelism}"
+            )
+        self._maybe_delay_stage3_registration_for_test(metadata)
+        pipeline = _engine_is_pipeline(self.vllm_config)
+
+        now = time.time()
+        expired_terminal_req_ids = [
+            req_id
+            for req_id, registration in self._stage3_terminal_sends.items()
+            if registration.expiration_time <= now
+        ]
+        for req_id in expired_terminal_req_ids:
+            self._stage3_terminal_sends.pop(req_id, None)
+            self._stage3_reported_sends.discard(req_id)
+            self._stage3_prune_state_send_tracking(req_id)
+
+        self._release_stage3_registered_sends(
+            facade, metadata.reqs_to_release, transfer_rank
+        )
+
         for req_id, req_meta in metadata.reqs_to_send.items():
             uuid = int(req_meta.uuid)
             num_tokens = int(req_meta.num_tokens or 0)
@@ -4024,73 +4049,14 @@ class TPURaidenConnectorWorker:
                 raise ValueError(
                     "Stage-3 producer send metadata requires a positive expiration_time"
                 )
-            scheduler_ids = tuple(
-                int(block_id) for block_id in req_meta.local_block_ids
+            lowered = self._lower_stage3_send_spans(
+                req_meta,
+                num_tokens,
+                transfer_rank=transfer_rank,
+                parallelism=parallelism,
+                pipeline=pipeline,
             )
-            transfer_tags = ("fa",) if self._stage3_kimi else list(tag_geometry)
-            if dcp_source:
-                pool_spans = [
-                    lower_glm_dcp_identity_spans(
-                        tag=tag,
-                        num_tokens=num_tokens,
-                        page_tokens=page_tokens,
-                        dcp_size=src_dcp_size,
-                        dcp_rank=transfer_rank,
-                        live_bytes_per_block=tag_geometry[tag][0],
-                        block_ids=list(scheduler_ids),
-                    )
-                    for tag in transfer_tags
-                ]
-            elif dst_dcp_size > 1:
-                pool_spans = [
-                    lower_glm_dcp_row_spans(
-                        tag=tag,
-                        num_tokens=num_tokens,
-                        page_tokens=page_tokens,
-                        live_bytes_per_block=tag_geometry[tag][0],
-                        row_bytes=tag_geometry[tag][1],
-                        block_ids=list(scheduler_ids),
-                        dst_dcp_size=dst_dcp_size,
-                        interleave_tokens=dst_interleave_tokens,
-                    )
-                    for tag in transfer_tags
-                ]
-            else:
-                pool_spans = [
-                    lower_glm_row_spans(
-                        tag=tag,
-                        num_tokens=num_tokens,
-                        transfer_rank=lowering_rank,
-                        parallelism=lowering_parallelism,
-                        page_tokens=page_tokens,
-                        live_bytes_per_block=tag_geometry[tag][0],
-                        row_bytes=tag_geometry[tag][1],
-                        block_ids=list(scheduler_ids),
-                    )
-                    for tag in transfer_tags
-                ]
-            if self._stage3_kimi:
-                pool_spans.extend(
-                    self._stage3_state_pool_spans(
-                        req_meta.mamba_state_block_ids,
-                        transfer_rank,
-                        parallelism,
-                    )
-                )
-            # Every tag stripes identically, so one tag's span count is this
-            # rank's page count. A pipeline stage feeding DCP owns every page.
-            owned_pages = (
-                len(scheduler_ids) if dst_dcp_size > 1 else len(pool_spans[0].spans)
-            )
-            has_work = any(registration.spans for registration in pool_spans)
-            if not has_work:
-                # Ranks owning no page publish a fully empty registration
-                # (only empty block_ids may complete before the claim) and
-                # self-complete below.
-                pool_spans = []
-                registered_ids: tuple[int, ...] = ()
-            else:
-                registered_ids = scheduler_ids
+            registered_ids = lowered.registered_ids
             terminal = self._stage3_terminal_sends.get(req_id)
             if terminal is not None:
                 if (
@@ -4116,6 +4082,19 @@ class TPURaidenConnectorWorker:
                     )
                 continue
             try:
+                # T3.1 sibling collapse: one registration carries FA plus every
+                # GDN state class under the same req_id/uuid — one D5 row per
+                # rank, one claim lifecycle.
+                pool_spans = list(lowered.pool_spans)
+                if lowered.state_lowering is not None:
+                    state_rank, state_parallelism = lowered.state_lowering
+                    pool_spans.extend(
+                        self._stage3_state_pool_spans(
+                            req_meta.mamba_state_block_ids,
+                            state_rank,
+                            state_parallelism,
+                        )
+                    )
                 with TraceAnnotation(
                     "KV_Cache_Prefill_Register_Blocks",
                     uuid=uuid,
@@ -4133,6 +4112,10 @@ class TPURaidenConnectorWorker:
             except (RuntimeError, ValueError) as exc:
                 if _STAGE3_REGISTRATION_CANCELLED_ERROR not in str(exc):
                     raise
+                # Another rank won the expiry race and atomically sealed this
+                # request generation before this slow rank reached D5. Retain a
+                # local tombstone so metadata replay is idempotent, and
+                # contribute this rank's terminal vote to aggregation.
                 tombstone_deadline = time.time() + float(
                     dist_utils.get_p2p_wait_pull_timeout()
                 )
@@ -4144,35 +4127,81 @@ class TPURaidenConnectorWorker:
                 )
                 self._done_sending.add(req_id)
                 logger.warning(
-                    "TPURaidenConnectorWorker rank%d --> Stage-3 row-span "
+                    "TPURaidenConnectorWorker rank%d --> Stage-3 %s "
                     "registration was already cancelled req_id=%s uuid=%d",
                     self.tp_rank,
+                    lowered.cancelled_label,
                     req_id,
                     uuid,
                 )
                 continue
+            # Registered ahead of the scheduler's finish (or a pipeline stage
+            # whose mode registers ahead): no TTL and no status probe until
+            # finished_req_ids names the request.
+            finish_pending = req_meta.registered_ahead is True or (
+                pipeline and lowered.pipeline_registers_ahead
+            )
             self._stage3_registered_sends[req_id] = _Stage3RegisteredSend(
                 uuid=uuid,
                 local_block_ids=registered_ids,
                 num_tokens=num_tokens,
-                expiration_time=expiration_time,
+                expiration_time=(float("inf") if finish_pending else expiration_time),
+                finish_pending=finish_pending,
             )
-            if not has_work:
-                # No pages owned: terminal immediately, no transfer.
+            if not any(reg.spans for reg in pool_spans):
+                # Ranks owning no bytes still publish an empty D5 entry so
+                # controller lookup sees the complete source unit set, and are
+                # terminal immediately with no native transfer to wait for.
                 self._stage3_send_outcomes.setdefault(req_id, "done")
-            event = {
-                "event": "raiden_stage3_request_blocks_registered",
-                "req_id": req_id,
-                "uuid": uuid,
-                "num_tokens": num_tokens,
-                "transfer_rank": transfer_rank,
-                "parallelism": parallelism,
-                "page_tokens": page_tokens,
-                "request_pages": len(scheduler_ids),
-                "owned_pages": owned_pages,
-                "declared_bytes": {reg.tag: reg.declared_bytes for reg in pool_spans},
-            }
-            logger.info("%s", json.dumps(event, sort_keys=True))
+            logger.info(
+                "%s",
+                json.dumps(
+                    {
+                        "event": lowered.event_name,
+                        "req_id": req_id,
+                        "uuid": uuid,
+                        "num_tokens": num_tokens,
+                        "transfer_rank": transfer_rank,
+                        "parallelism": parallelism,
+                        **lowered.log_fields,
+                    },
+                    sort_keys=True,
+                ),
+            )
+            logger.debug(
+                "TPURaidenConnectorWorker rank%d --> registered Stage-3 "
+                "send req_id=%s uuid=%d transfer_rank=%d/%d blocks=%s",
+                self.tp_rank,
+                req_id,
+                uuid,
+                transfer_rank,
+                parallelism,
+                list(registered_ids),
+            )
+
+    @staticmethod
+    def _measure_glm_tag_geometry(manifest: Any) -> dict[str, tuple[int, int]]:
+        """Per-tag (live_bytes_per_block, row_bytes) of an admitted GLM
+        manifest."""
+        geometry = manifest.geometry_by_tag()
+        result: dict[str, tuple[int, int]] = {}
+        for tag in _STAGE3_GLM_TRANSFER_POOL_TAGS:
+            geo = geometry.get(tag)
+            if not geo:
+                # Pipeline stage whose layers all reuse an earlier layer's top-k
+                # holds no indexer cache.
+                if tag == "dsa.idx" and _use_per_layer_pool_tags():
+                    continue
+                raise RuntimeError(f"Stage-3 GLM manifest is missing tag {tag!r}")
+            # One entry per exact pool tag: the class tag, or one per layer
+            # under per-layer tags.
+            for pool in manifest.pools_of_class(tag):
+                (region,) = pool.regions
+                result.setdefault(
+                    pool.tag,
+                    (int(geo["live_bytes_per_block"]), int(region.unit_bytes)),
+                )
+        return result
 
     def _stage3_dsv4_group_blocks(
         self, req_meta: Any, num_tokens: int
@@ -4216,150 +4245,6 @@ class TPURaidenConnectorWorker:
                 )
             )
         return trimmed
-
-    def _register_stage3_request_blocks_dsv4(
-        self, metadata: TPUConnectorMetadata
-    ) -> None:
-        """Registers this producer's span set, one registration per pool tag.
-
-        Under DP attention this rank owns every page it prefilled, so the
-        striping degenerates to `parallelism=1`. Unlike GLM, the tags no longer
-        share a block table: each is lowered against its own group's pages.
-        """
-        from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
-            lower_dsv4_row_spans,
-        )
-
-        facade, _ = self._require_stage3_controller()
-        if self._raiden_work_unit is None:
-            raise RuntimeError("Stage-3 producer work unit is not registered")
-        if not self._stage3_dsv4_plan:
-            raise RuntimeError("DSv4 pool plan is missing; admission did not complete")
-        parallelism = self._raiden_transfer_parallelism()
-        transfer_rank = self._local_raiden_transfer_rank()
-
-        now = time.time()
-        for req_id in [
-            req_id
-            for req_id, registration in self._stage3_terminal_sends.items()
-            if registration.expiration_time <= now
-        ]:
-            self._stage3_terminal_sends.pop(req_id, None)
-            self._stage3_reported_sends.discard(req_id)
-            self._stage3_prune_state_send_tracking(req_id)
-
-        for req_id, req_meta in metadata.reqs_to_send.items():
-            uuid = int(req_meta.uuid)
-            num_tokens = int(req_meta.num_tokens or 0)
-            expiration_time = float(req_meta.expiration_time)
-            if num_tokens <= 0:
-                raise ValueError("Stage-3 producer send metadata requires num_tokens")
-            if expiration_time <= 0:
-                raise ValueError(
-                    "Stage-3 producer send metadata requires a positive expiration_time"
-                )
-            group_blocks = self._stage3_dsv4_group_blocks(req_meta, num_tokens)
-            pool_spans = []
-            for pool in self._stage3_dsv4_plan:
-                group = group_blocks[pool.plan_position]
-                pool_spans.append(
-                    lower_dsv4_row_spans(
-                        tag=pool.tag,
-                        num_tokens=group.num_tokens,
-                        transfer_rank=transfer_rank,
-                        parallelism=parallelism,
-                        page_tokens=pool.page_tokens,
-                        live_bytes_per_block=pool.live_bytes_per_block,
-                        row_bytes=pool.row_bytes,
-                        block_ids=group.pages,
-                    )
-                )
-            owned_spans = sum(len(reg.spans) for reg in pool_spans)
-            # The controller keys D5 on one block list per request, so the
-            # per-tag pages ride in the span registrations and this list is
-            # the primary group's.
-            registered_ids = tuple(group_blocks[0].pages) if owned_spans else ()
-            if not owned_spans:
-                pool_spans = []
-            terminal = self._stage3_terminal_sends.get(req_id)
-            if terminal is not None:
-                if (
-                    terminal.uuid != uuid
-                    or terminal.local_block_ids != registered_ids
-                    or terminal.num_tokens != num_tokens
-                ):
-                    raise ValueError(
-                        "Conflicting replay after terminal Stage-3 producer "
-                        f"registration for req_id={req_id}"
-                    )
-                continue
-            existing = self._stage3_registered_sends.get(req_id)
-            if existing is not None:
-                if (
-                    existing.uuid != uuid
-                    or existing.local_block_ids != registered_ids
-                    or existing.num_tokens != num_tokens
-                ):
-                    raise ValueError(
-                        "Conflicting duplicate Stage-3 producer registration "
-                        f"for req_id={req_id}"
-                    )
-                continue
-            try:
-                facade.register_request_blocks(
-                    req_id=req_id,
-                    uuid=uuid,
-                    unit=self._raiden_work_unit,
-                    block_ids=list(registered_ids),
-                    pool_spans=pool_spans,
-                )
-            except (RuntimeError, ValueError) as exc:
-                if _STAGE3_REGISTRATION_CANCELLED_ERROR not in str(exc):
-                    raise
-                tombstone_deadline = time.time() + float(
-                    dist_utils.get_p2p_wait_pull_timeout()
-                )
-                self._stage3_terminal_sends[req_id] = _Stage3RegisteredSend(
-                    uuid=uuid,
-                    local_block_ids=registered_ids,
-                    num_tokens=num_tokens,
-                    expiration_time=tombstone_deadline,
-                )
-                self._done_sending.add(req_id)
-                logger.warning(
-                    "TPURaidenConnectorWorker rank%d --> Stage-3 DSv4 "
-                    "registration was already cancelled req_id=%s uuid=%d",
-                    self.tp_rank,
-                    req_id,
-                    uuid,
-                )
-                continue
-            self._stage3_registered_sends[req_id] = _Stage3RegisteredSend(
-                uuid=uuid,
-                local_block_ids=registered_ids,
-                num_tokens=num_tokens,
-                expiration_time=expiration_time,
-            )
-            if not owned_spans:
-                self._stage3_send_outcomes.setdefault(req_id, "done")
-            logger.info(
-                "%s",
-                json.dumps(
-                    {
-                        "event": "raiden_stage3_dsv4_request_blocks_registered",
-                        "req_id": req_id,
-                        "uuid": uuid,
-                        "num_tokens": num_tokens,
-                        "transfer_rank": transfer_rank,
-                        "parallelism": parallelism,
-                        "group_pages": [len(group.pages) for group in group_blocks],
-                        "declared_bytes": {
-                            reg.tag: reg.declared_bytes for reg in pool_spans
-                        },
-                    },
-                    sort_keys=True,
-                ),
-            )
 
     @staticmethod
     def _raiden_hbm_memory_type() -> Any:
