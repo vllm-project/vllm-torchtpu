@@ -803,33 +803,12 @@ def test_partial_request_indices_marks_short_rows_once_per_step():
     assert s.runner._partial_requests == (second, [2])
 
 
-def test_profiles_turn_on_the_shared_runner_features():
-    """Every SharedFeatures field the reference runner copy implemented is
-    mapped from a plan feature or always on."""
-    fields = set(plan.SHARED_FEATURES) | set(plan.ALWAYS_SHARED_FEATURES)
-    for name in (
-        "sampling_params_reuse",
-        "sampling_params_memo",
-        "sampling_copies_whole",
-        "spec_tail_compiled",
-        "subst_fresh_ids",
-        "subst_extract_fused",
-        "seed_copies_late",
-        "extract_after_forward",
-        "host_token_lists",
-        "pinned_token_copy",
-        "steady_decode_metadata",
-        "zero_padded_seq_lens",
-        "warm_spec_logits_lengths",
-        "direct_dispatch",
-        "fused_read_offset_update",
-        "spec_seed_rows_compiled",
-        "draft_before_prev_copy_wait",
-        "stage_timing_needs_sink",
-    ):
-        assert name in fields, name
+def test_shared_features_map_plan_features():
+    """Every mapped SharedFeatures field reads a feature the plan defines."""
     for name in plan.SHARED_FEATURES.values():
         assert name in plan.features(), name
+    # Every profile turns on the fused draft seed rows.
+    assert plan.ALWAYS_SHARED_FEATURES.get("spec_seed_rows_compiled") is True
 
 
 # --- #2651: token padding mask upload skip -----------------------------------

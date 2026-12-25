@@ -15,8 +15,10 @@
 """Named experimental Qwen3.8-Flash recipes: profile -> {slot: variants by preference}.
 
 Every profile pins every slot of `variants.VARIANTS`. ``agentx-c<N>`` is the
-served agentx mixed 256K point at client concurrency N, with exactly the
-feature values that point serves. `DEFAULT_PROFILE` (c32) applies when the
+served agentx mixed 256K point at client concurrency N, with the feature
+values that point serves except for the departures `variants.py` lists: the
+Mamba tail fold off at c1-c32, and at c32 the microbatch overlap pinned off,
+which keeps the served decision. `DEFAULT_PROFILE` (c32) applies when the
 config names none. Pick another with
 ``--additional-config '{"model_plan": {"profile": "<name>"}}'``.
 """
