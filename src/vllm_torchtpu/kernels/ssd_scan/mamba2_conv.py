@@ -26,7 +26,10 @@ written to its cache slot in place (the cache is aliased).
 
 from __future__ import annotations
 
+import dataclasses
 import functools
+from collections.abc import Callable
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -92,14 +95,49 @@ def ragged_conv1d_block_tokens(
     return None
 
 
+@dataclasses.dataclass(frozen=True)
+class ConvBlockRefs:
+    """The refs one grid step of the ragged conv reads and writes, wherever the
+    step runs (``_conv_kernel``, or a kernel that consumes the rows in VMEM)."""
+
+    start_ref: Any  # SMEM i32[S + 1] clipped query start locations
+    slot_ref: Any  # SMEM i32[S] cache slot per sequence (clipped)
+    flag_ref: Any  # SMEM i32[S] bit 0: read the carried window, bit 1: write it
+    total_ref: Any  # SMEM i32[1] tokens walked
+    range_ref: Any  # SMEM i32[4, n_blocks] per block: sequences [lo, hi) with
+    # head rows in it, then those whose last row is in it
+    x_refs: tuple[Any, ...]  # VMEM bf16[128, bt] each: x transposed
+    w_ref: Any  # VMEM f32[K, D]
+    b_ref: Any  # VMEM f32[1, D]
+    state_ref: Any  # HBM f32[K - 1, slots, D], aliased with state_out_ref
+    state_out_ref: Any
+    ext_ref: Any  # VMEM f32[C, _CARRY + bt, 128]: the inputs as rows, the
+    # previous block's last rows above
+    acc_ref: Any  # VMEM f32[C, bt, 128]: the outputs
+    win_ref: Any  # VMEM f32[S, _CARRY, D]: the carried windows
+    new_ref: Any  # VMEM f32[S, _CARRY, D]: the outgoing windows
+    sem: Any  # DMA[1]
+
+
+def conv_scratch_shapes(block_tokens: int, dim: int, num_seqs: int) -> list:
+    """Scratch of ``ConvBlockRefs``: ``ext_ref`` through ``sem``."""
+    num_chunks = dim // _LANES
+    return [
+        pltpu.VMEM((num_chunks, _CARRY + block_tokens, _LANES), jnp.float32),
+        pltpu.VMEM((num_chunks, block_tokens, _LANES), jnp.float32),
+        pltpu.VMEM((num_seqs, _CARRY, dim), jnp.float32),
+        pltpu.VMEM((num_seqs, _CARRY, dim), jnp.float32),
+        pltpu.SemaphoreType.DMA((1,)),
+    ]
+
+
 def _conv_kernel(
-    # Scalar prefetch (SMEM, int32).
-    start_ref,  # [S + 1] clipped query start locations
-    slot_ref,  # [S] cache slot per sequence (clipped)
-    flag_ref,  # [S] bit 0: read the carried window, bit 1: write it back
-    total_ref,  # [1] tokens walked
-    range_ref,  # [4, n_blocks] per block: sequences [lo, hi) with head rows in
-    # it, then those whose last row is in it
+    # Scalar prefetch (SMEM, int32): ConvBlockRefs' start_ref ... range_ref.
+    start_ref,
+    slot_ref,
+    flag_ref,
+    total_ref,
+    range_ref,
     # Inputs.
     *refs,
     num_chunks: int,
@@ -108,17 +146,78 @@ def _conv_kernel(
     silu: bool,
     has_bias: bool,
 ):
-    x_refs = refs[:num_chunks]  # VMEM bf16[128, bt] each: x transposed
+    x_refs = refs[:num_chunks]
     w_ref, b_ref, state_ref, out_ref, state_out_ref = refs[num_chunks : num_chunks + 5]
+    # out_ref bf16[bt, D].
     ext_ref, acc_ref, win_ref, new_ref, sem = refs[num_chunks + 5 :]
-    # w_ref f32[K, D], b_ref f32[1, D]; state HBM f32[K - 1, slots, D] (aliased
-    # with state_out_ref); out_ref bf16[bt, D]; ext_ref f32[C, _CARRY + bt, 128]:
-    # the inputs as rows, the previous block's last rows above; acc_ref
-    # f32[C, bt, 128]: the outputs; win_ref / new_ref f32[S, _CARRY, D]: the
-    # carried and the outgoing windows.
+    r = ConvBlockRefs(
+        start_ref,
+        slot_ref,
+        flag_ref,
+        total_ref,
+        range_ref,
+        x_refs,
+        w_ref,
+        b_ref,
+        state_ref,
+        state_out_ref,
+        ext_ref,
+        acc_ref,
+        win_ref,
+        new_ref,
+        sem,
+    )
+
+    def write_out(c, rows):
+        out_ref[:, c * _LANES : (c + 1) * _LANES] = rows.astype(out_ref.dtype)
+
+    conv_block(
+        r,
+        write_out,
+        num_seqs=num_seqs,
+        history=history,
+        silu=silu,
+        has_bias=has_bias,
+    )
+
+
+def conv_block(
+    r: ConvBlockRefs,
+    write_out: Callable[[int, jax.Array], None],
+    *,
+    num_seqs: int,
+    history: int,
+    silu: bool,
+    has_bias: bool,
+) -> None:
+    """One grid step of the ragged conv: ``write_out(c, rows)`` takes the step's
+    output lanes ``[128 c, 128 (c + 1))``, ``rows`` float32 ``(bt, 128)``. The
+    grid walks the token blocks in order (the carried rows and windows)."""
+    start_ref, slot_ref, flag_ref, total_ref, range_ref = (
+        r.start_ref,
+        r.slot_ref,
+        r.flag_ref,
+        r.total_ref,
+        r.range_ref,
+    )
+    x_refs, w_ref, b_ref, state_ref, state_out_ref = (
+        r.x_refs,
+        r.w_ref,
+        r.b_ref,
+        r.state_ref,
+        r.state_out_ref,
+    )
+    ext_ref, acc_ref, win_ref, new_ref, sem = (
+        r.ext_ref,
+        r.acc_ref,
+        r.win_ref,
+        r.new_ref,
+        r.sem,
+    )
+    num_chunks = len(x_refs)
     blk = pl.program_id(0)
     n_blocks = pl.num_programs(0)
-    bt = out_ref.shape[0]
+    bt = acc_ref.shape[1]
     base = blk * bt
     total = total_ref[0]
     kernel_size = history + 1
@@ -203,7 +302,7 @@ def _conv_kernel(
     jax.lax.fori_loop(range_ref[blk], range_ref[n_blocks + blk], head_rows, 0)
 
     for c in range(num_chunks):
-        out_ref[:, lanes(c)] = acc_ref[c].astype(out_ref.dtype)
+        write_out(c, acc_ref[c])
 
     # The outgoing window: the sequence's last `history` inputs, keeping the
     # newest carried rows when it has fewer; built in the block of its last row.
@@ -253,6 +352,67 @@ def _conv_kernel(
             def _(*, s=s):
                 for h in range(history):
                     window_copy(s, h, state_out_ref, new_ref, read=False).wait()
+
+
+@dataclasses.dataclass(frozen=True)
+class RaggedConvInput:
+    """The operands of a ragged causal conv1d (+ SiLU), as
+    ``ragged_conv1d_pallas`` takes them: ``projected_t`` ``(W, T)``
+    bfloat16 holds the conv input transposed at rows ``[x_offset, x_offset +
+    dim)``, ``conv_state`` ``(K - 1, num_slots, dim)`` float32 tap-major
+    windows (updated and returned), ``weight`` ``(K, dim)``, ``bias``
+    ``(dim,)`` or None, per sequence ``state_slots``, ``read_window`` and
+    ``write_window``, and ``total_tokens`` (rows past it are zero)."""
+
+    projected_t: jax.Array
+    conv_state: jax.Array
+    weight: jax.Array
+    bias: jax.Array | None
+    state_slots: jax.Array
+    read_window: jax.Array
+    write_window: jax.Array
+    total_tokens: jax.Array
+    x_offset: int
+    silu: bool
+
+
+def conv_block_scalars(
+    query_start_loc: jax.Array,
+    state_slots: jax.Array,
+    read_window: jax.Array,
+    write_window: jax.Array,
+    total_tokens: jax.Array,
+    *,
+    num_slots: int,
+    num_tokens: int,
+    block_tokens: int,
+    history: int,
+) -> tuple[jax.Array, ...]:
+    """``ConvBlockRefs``' scalar-prefetch operands, ``start_ref`` through
+    ``range_ref``, for grid steps of ``block_tokens``; arguments as for
+    ``ragged_conv1d_pallas``."""
+    bt = block_tokens
+    n_blocks = num_tokens // bt
+    starts = query_start_loc.astype(jnp.int32)
+    block_start = jnp.arange(n_blocks, dtype=jnp.int32)[:, None] * bt
+    # Sequences sort by start: count those before each block's bound. Head rows
+    # of a block start in [base - (K - 2), base + bt); last rows in (base, base + bt].
+    seq_ranges = jnp.concatenate(
+        [
+            jnp.sum(starts[None, :-1] < block_start - (history - 1), axis=1),
+            jnp.sum(starts[None, :-1] < block_start + bt, axis=1),
+            jnp.sum(starts[None, 1:] <= block_start, axis=1),
+            jnp.sum(starts[None, 1:] <= block_start + bt, axis=1),
+        ]
+    ).astype(jnp.int32)
+    flags = read_window.astype(jnp.int32) | (write_window.astype(jnp.int32) << 1)
+    return (
+        starts,
+        jnp.clip(state_slots, 0, num_slots - 1).astype(jnp.int32),
+        flags,
+        jnp.reshape(total_tokens, (1,)).astype(jnp.int32),
+        seq_ranges,
+    )
 
 
 def ragged_conv1d_pallas(
@@ -314,20 +474,6 @@ def ragged_conv1d_pallas(
     if num_tokens % bt or (bt % _LANES and bt != num_tokens):
         raise ValueError(f"{num_tokens} tokens are not blocks of {bt}.")
     num_chunks = dim // _LANES
-    n_blocks = num_tokens // bt
-    starts = query_start_loc.astype(jnp.int32)
-    block_start = jnp.arange(n_blocks, dtype=jnp.int32)[:, None] * bt
-    # Sequences sort by start: count those before each block's bound. Head rows
-    # of a block start in [base - (K - 2), base + bt); last rows in (base, base + bt].
-    seq_ranges = jnp.concatenate(
-        [
-            jnp.sum(starts[None, :-1] < block_start - (history - 1), axis=1),
-            jnp.sum(starts[None, :-1] < block_start + bt, axis=1),
-            jnp.sum(starts[None, 1:] <= block_start, axis=1),
-            jnp.sum(starts[None, 1:] <= block_start + bt, axis=1),
-        ]
-    ).astype(jnp.int32)
-    flags = read_window.astype(jnp.int32) | (write_window.astype(jnp.int32) << 1)
     has_bias = bias is not None
     bias = jnp.zeros((dim,), jnp.float32) if bias is None else bias
     kernel = functools.partial(
@@ -364,13 +510,7 @@ def ragged_conv1d_pallas(
                 pl.BlockSpec((bt, dim), lambda i, *_: (i, 0)),
                 pl.BlockSpec(memory_space=pl.ANY),
             ),
-            scratch_shapes=[
-                pltpu.VMEM((num_chunks, _CARRY + bt, _LANES), jnp.float32),
-                pltpu.VMEM((num_chunks, bt, _LANES), jnp.float32),
-                pltpu.VMEM((num_seqs, _CARRY, dim), jnp.float32),
-                pltpu.VMEM((num_seqs, _CARRY, dim), jnp.float32),
-                pltpu.SemaphoreType.DMA((1,)),
-            ],
+            scratch_shapes=conv_scratch_shapes(bt, dim, num_seqs),
         ),
         input_output_aliases={5 + num_chunks + 2: 1},
         compiler_params=pltpu.CompilerParams(
@@ -380,11 +520,17 @@ def ragged_conv1d_pallas(
         interpret=interpret,
         name="mamba2_conv_pallas",
     )(
-        starts,
-        jnp.clip(state_slots, 0, num_slots - 1).astype(jnp.int32),
-        flags,
-        jnp.reshape(total_tokens, (1,)).astype(jnp.int32),
-        seq_ranges,
+        *conv_block_scalars(
+            query_start_loc,
+            state_slots,
+            read_window,
+            write_window,
+            total_tokens,
+            num_slots=num_slots,
+            num_tokens=num_tokens,
+            block_tokens=bt,
+            history=history,
+        ),
         *([projected_t] * num_chunks),
         weight.astype(jnp.float32),
         bias.astype(jnp.float32).reshape(1, dim),

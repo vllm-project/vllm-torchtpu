@@ -23,6 +23,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.ssd_scan import (
     RAGGED_SSD_CHUNK_SIZE,
+    RaggedConvInput,
     mamba2_decode_fits_vmem,
     mamba2_decode_state_fits_resident,
     mamba2_decode_step,
@@ -355,23 +356,38 @@ def run_jax_mamba_mixer_local(
         else None
     )
 
+    def _conv_input() -> RaggedConvInput:
+        total_tokens = jnp.minimum(meta.effective_query_start_loc[-1], num_tokens)
+        return RaggedConvInput(
+            projected_t=j_projected_states.T,
+            conv_state=_tap_major(conv_state),
+            weight=jnp.swapaxes(j_conv_weight[:, 0, :], 0, 1),
+            bias=j_conv_bias,
+            state_slots=state_indices,
+            read_window=meta.valid_state_slot & meta.has_initial_state,
+            write_window=meta.valid_state_slot
+            & (meta.effective_query_start_loc[1:] <= total_tokens),
+            total_tokens=total_tokens,
+            x_offset=tped_intermediate_size,
+            silu=has_silu_activation,
+        )
+
     def _conv() -> tuple[jax.Array, jax.Array]:
         if conv_block_tokens is not None:
-            total_tokens = jnp.minimum(meta.effective_query_start_loc[-1], num_tokens)
+            c = _conv_input()
             out_conv, tap_major_state = ragged_conv1d_pallas(
-                j_projected_states.T,
-                _tap_major(conv_state),
-                jnp.swapaxes(j_conv_weight[:, 0, :], 0, 1),
-                j_conv_bias,
+                c.projected_t,
+                c.conv_state,
+                c.weight,
+                c.bias,
                 meta.effective_query_start_loc,
-                state_indices,
-                meta.valid_state_slot & meta.has_initial_state,
-                meta.valid_state_slot
-                & (meta.effective_query_start_loc[1:] <= total_tokens),
-                total_tokens,
-                x_offset=tped_intermediate_size,
+                c.state_slots,
+                c.read_window,
+                c.write_window,
+                c.total_tokens,
+                x_offset=c.x_offset,
                 dim=tped_conv_size,
-                silu=has_silu_activation,
+                silu=c.silu,
                 block_tokens=conv_block_tokens,
                 interpret=interpret,
             )

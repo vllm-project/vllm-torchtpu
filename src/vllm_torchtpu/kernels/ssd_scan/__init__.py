@@ -14,6 +14,7 @@
 """Pallas TPU kernels for Mamba-2 and Mamba-3 Selective State Space (SSD) scan."""
 
 from vllm_torchtpu.kernels.ssd_scan.mamba2_conv import (
+    RaggedConvInput,
     ragged_conv1d_block_tokens,
     ragged_conv1d_pallas,
     ragged_conv1d_supported,
@@ -40,6 +41,7 @@ from vllm_torchtpu.kernels.ssd_scan.ssd_scan import (
 
 __all__ = [
     "RAGGED_SSD_CHUNK_SIZE",
+    "RaggedConvInput",
     "ragged_ssd_block_rows",
     "chunk_recurrence_pallas",
     "chunk_scan_pallas",
