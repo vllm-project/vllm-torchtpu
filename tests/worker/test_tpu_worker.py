@@ -180,22 +180,23 @@ def _init_device_patches():
         yield init_distributed_environment
 
 
-def _init_device(pc, *, rank=0, local_rank=0):
+def _init_device(pc, *, rank=0, local_rank=0, init_method="tcp://127.0.0.1:29500"):
     """Run TPUWorker.init_device for `pc` with the distributed setup and the
-    model runner stubbed out."""
+    model runner stubbed out; returns the mocked init_distributed_environment."""
     worker = TPUWorker.__new__(TPUWorker)
     worker.vllm_config = MagicMock()
     worker.parallel_config = pc
     worker.rank = rank
     worker.local_rank = local_rank
-    worker.distributed_init_method = "tcp://127.0.0.1:29500"
+    worker.distributed_init_method = init_method
     worker.devices = [torch.device("cpu")]
     worker.is_driver_worker = True
     # Newer vLLM-TorchTPU builds the runner via `model_runner_cls`; stub both.
     worker.model_runner_cls = MagicMock()
 
-    with _init_device_patches():
+    with _init_device_patches() as init_distributed_environment:
         worker.init_device()
+    return init_distributed_environment
 
 
 @pytest.mark.parametrize(
@@ -497,6 +498,41 @@ def test_init_device_preserves_ray_subhost_tpu_visible_chips(monkeypatch):
     assert os.environ["LOCAL_WORLD_SIZE"] == "8"
     assert os.environ["TPU_VISIBLE_CHIPS"] == "5"
     assert os.environ["TPU_VISIBLE_DEVICES"] == "5"
+
+
+def test_init_device_accepts_env_init_method(monkeypatch):
+    """vLLM's external_launcher executor hands each worker env://: rank 3 of
+    a TP=8 engine joins with it, at the MASTER_ADDR and MASTER_PORT the
+    launcher exported."""
+    _unset_init_device_env(monkeypatch)
+    monkeypatch.setenv("MASTER_ADDR", "10.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", "29511")
+
+    init_distributed_environment = _init_device(
+        ParallelConfig(tensor_parallel_size=8, numa_bind=False),
+        rank=3,
+        local_rank=3,
+        init_method="env://",
+    )
+
+    kwargs = init_distributed_environment.call_args.kwargs
+    assert kwargs["distributed_init_method"] == "env://"
+    assert (kwargs["rank"], kwargs["world_size"]) == (3, 8)
+    assert (os.environ["MASTER_ADDR"], os.environ["MASTER_PORT"]) == (
+        "10.0.0.1",
+        "29511",
+    )
+
+
+def test_init_device_rejects_unknown_init_method(monkeypatch):
+    _unset_init_device_env(monkeypatch)
+    with pytest.raises(ValueError, match="env://"):
+        _init_device(
+            ParallelConfig(tensor_parallel_size=8, numa_bind=False),
+            rank=3,
+            local_rank=3,
+            init_method="ftp://10.0.0.1:21",
+        )
 
 
 def test_configure_tpu_process_env_sets_world_size_only_for_multiple_ranks(monkeypatch):

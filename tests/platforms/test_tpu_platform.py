@@ -1034,6 +1034,194 @@ class TestTpuPlatform:
         TpuPlatform.check_and_update_config(vllm_config)
 
     @pytest.mark.parametrize(
+        "requested,tp_size,expected",
+        [
+            # The launcher already started one process per rank.
+            ("external_launcher", 8, "external_launcher"),
+            # One rank: nothing to launch externally.
+            ("external_launcher", 1, "uni"),
+            ("mp", 8, "TpuMultiprocExecutor"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_single_host_executor_backend(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+        requested,
+        tp_size,
+        expected,
+    ):
+        monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        vllm_config.parallel_config.distributed_executor_backend = requested
+        vllm_config.parallel_config.tensor_parallel_size = tp_size
+        vllm_config.parallel_config.world_size = tp_size
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        backend = vllm_config.parallel_config.distributed_executor_backend
+        assert getattr(backend, "__name__", backend) == expected
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_external_launcher_rejects_data_parallelism(
+        self, mock_prepare_env, mock_apply_patches, vllm_config, monkeypatch
+    ):
+        monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+        vllm_config.parallel_config.distributed_executor_backend = "external_launcher"
+        vllm_config.parallel_config.data_parallel_size = 2
+        vllm_config.parallel_config.data_parallel_size_local = 2
+
+        with pytest.raises(NotImplementedError, match="data_parallel_size=1"):
+            TpuPlatform.check_and_update_config(vllm_config)
+        assert "TORCH_TPU_DP_SIZE" not in os.environ
+
+    @pytest.mark.parametrize(
+        "master_port,num_sb_addresses,error",
+        [
+            # torchrun exports MASTER_PORT; the slicebuilder list is exported
+            # for all eight ranks.
+            ("29500", 8, None),
+            (None, 8, "MASTER_PORT"),
+            ("29500", 0, "TORCH_TPU_SLICEBUILDER_ADDRESSES.*found 0"),
+            ("29500", 4, "TORCH_TPU_SLICEBUILDER_ADDRESSES.*found 4"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._get_tpu_topology",
+        return_value="2,4,1",
+    )
+    def test_external_launcher_takes_the_bootstrap_ports_from_the_launcher(
+        self,
+        mock_get_topology,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+        master_port,
+        num_sb_addresses,
+        error,
+    ):
+        """Every launched rank runs check_and_update_config in its own process,
+        so a port it picked would differ from rank to rank: it raises instead
+        of picking MASTER_PORT or the slicebuilder ports."""
+        monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        # Unset what the bootstrap reads and writes; monkeypatch restores each.
+        for key in (
+            "MASTER_ADDR",
+            "MASTER_PORT",
+            "TORCH_TPU_DP_SIZE",
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+            "TORCH_TPU_TOPOLOGY",
+            "TORCH_TPU_XPROF_SESSION_ID",
+            "WORLD_SIZE",
+        ):
+            monkeypatch.setenv(key, os.environ.get(key, ""))
+            monkeypatch.delenv(key)
+        if master_port is not None:
+            monkeypatch.setenv("MASTER_PORT", master_port)
+        sb_addresses = ",".join(
+            f"localhost:{8470 + i}" for i in range(num_sb_addresses)
+        )
+        if sb_addresses:
+            monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", sb_addresses)
+        parallel_config = vllm_config.parallel_config
+        parallel_config.distributed_executor_backend = "external_launcher"
+        parallel_config.tensor_parallel_size = 8
+        parallel_config.world_size = 8
+
+        if error is None:
+            TpuPlatform.check_and_update_config(vllm_config)
+            assert parallel_config.distributed_executor_backend == "external_launcher"
+        else:
+            with pytest.raises(ValueError, match=error):
+                TpuPlatform.check_and_update_config(vllm_config)
+        # The launcher's values, unchanged; nothing picked in this process.
+        assert os.environ.get("MASTER_PORT") == master_port
+        assert os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES", "") == sb_addresses
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    # The engine patches a pipeline installs for the whole process.
+    @patch("vllm_torchtpu.core.pp_chunk_scheduler.patch_engine_core_for_pp_chunks")
+    @patch("vllm_torchtpu.distributed.pp_engine.patch_executor_for_pp_buffered")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_external_launcher_rejects_pipeline_parallelism(
+        self,
+        mock_prepare_env,
+        mock_patch_executor,
+        mock_patch_engine_core,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+    ):
+        monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        parallel_config = vllm_config.parallel_config
+        parallel_config.distributed_executor_backend = "external_launcher"
+        parallel_config.pipeline_parallel_size = 2
+        parallel_config.world_size = 2
+        parallel_config.world_size_across_dp = 2
+        # What the pipeline checks read; set in ModelConfig.__post_init__.
+        vllm_config.model_config.hf_text_config = SimpleNamespace(
+            layer_types=None, index_topk=None
+        )
+
+        with pytest.raises(NotImplementedError, match="pipeline_parallel_size > 1"):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_prepare_env.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "tp_size,num_gpu_blocks_override,expected",
+        [
+            # Each rank would size the KV cache from its own free HBM.
+            (8, None, NotImplementedError),
+            (8, 4096, "external_launcher"),
+            # One rank: nothing to agree on.
+            (1, None, "uni"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_external_launcher_needs_a_pinned_block_count_for_hybrid_models(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+        tp_size,
+        num_gpu_blocks_override,
+        expected,
+    ):
+        monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+        vllm_config.model_config.is_hybrid = True
+        vllm_config.cache_config.num_gpu_blocks_override = num_gpu_blocks_override
+        parallel_config = vllm_config.parallel_config
+        parallel_config.distributed_executor_backend = "external_launcher"
+        parallel_config.tensor_parallel_size = tp_size
+        parallel_config.world_size = tp_size
+
+        if expected is NotImplementedError:
+            with pytest.raises(
+                NotImplementedError, match="hybrid model needs num_gpu_blocks_override"
+            ):
+                TpuPlatform.check_and_update_config(vllm_config)
+            mock_prepare_env.assert_not_called()
+        else:
+            TpuPlatform.check_and_update_config(vllm_config)
+            assert parallel_config.distributed_executor_backend == expected
+
+    @pytest.mark.parametrize(
         "connector_name",
         [
             "DecodeBenchConnector",

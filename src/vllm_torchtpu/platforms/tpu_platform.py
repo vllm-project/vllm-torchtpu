@@ -746,6 +746,59 @@ def _validate_routing_counts_config(vllm_config: "VllmConfig") -> None:
         )
 
 
+def _validate_external_launcher_config(vllm_config: "VllmConfig") -> None:
+    """Rejects what distributed_executor_backend="external_launcher" does not
+    run yet on a single TPU host.
+
+    The launcher (torchrun, an RL framework) starts one process per rank, and
+    each process runs its own engine, executor and scheduler. They stay in
+    step only while every rank derives the same schedule from the same config.
+    """
+    parallel_config = vllm_config.parallel_config
+    if parallel_config.data_parallel_size > 1:
+        # TODO: support data parallelism under external_launcher. The DP
+        # bootstrap would pick rendezvous ports in each launched process
+        # independently.
+        raise NotImplementedError(
+            "distributed_executor_backend='external_launcher' with "
+            "data_parallel_size > 1 is not supported on TPU. Launch "
+            "each data-parallel replica as its own engine with "
+            "data_parallel_size=1."
+        )
+    if parallel_config.pipeline_parallel_size > 1:
+        # Only the last stage samples, and the TPU runner does not broadcast
+        # the sampled tokens to the other stages, whose schedulers need them.
+        # The pipeline's engine side (pp_engine.py) is also installed on
+        # MultiprocExecutor only, and vLLM's ExecutorWithExternalLauncher is a
+        # UniProcExecutor.
+        raise NotImplementedError(
+            "distributed_executor_backend='external_launcher' with "
+            "pipeline_parallel_size > 1 is not supported on TPU. Use "
+            "pipeline_parallel_size=1, or let vLLM start the workers "
+            "(distributed_executor_backend='mp')."
+        )
+    model_config = vllm_config.model_config
+    if (
+        model_config is not None
+        and model_config.is_hybrid
+        and parallel_config.world_size > 1
+        and vllm_config.cache_config.num_gpu_blocks_override is None
+    ):
+        # Each worker sizes a hybrid model's KV cache from its own free HBM
+        # and sets num_gpu_blocks_override on its config, which here is its
+        # own rank's engine config, so each rank's scheduler would plan its
+        # own block count. TpuMultiprocExecutor reconciles the workers'
+        # counts and pins the smallest (kv_block_override.py).
+        # TODO: agree the count across the launched ranks instead.
+        raise NotImplementedError(
+            "distributed_executor_backend='external_launcher' with a hybrid "
+            "model needs num_gpu_blocks_override on TPU "
+            "(--num-gpu-blocks-override): without it, each launched rank sizes "
+            "its KV cache from its own free HBM and schedules with its own "
+            "block count."
+        )
+
+
 def _register_tpu_kv_connectors() -> None:
     """Register TPU-specific KV connectors in vLLM's factory name registry.
 
@@ -1005,13 +1058,22 @@ class TpuPlatform(Platform):
         return cls.dist_backend
 
     @classmethod
-    def _prepare_singlehost_tpu_env(cls, world_size: int) -> None:
+    def _prepare_singlehost_tpu_env(
+        cls, world_size: int, *, external_launcher: bool = False
+    ) -> None:
         """Set TORCH_TPU_* env vars needed by PjRt initialization.
 
         For world_size > 1, topology is looked up via PCI scan using
         world_size (not auto-detected chip count) so slicebuilder and topology
         match the actual number of workers. A single TPU does not need the
         distributed PjRt bootstrap.
+
+        Under external_launcher every launched rank runs this in its own
+        process, where a port picked here would differ from rank to rank.
+        The launcher must then export MASTER_PORT, and
+        TORCH_TPU_SLICEBUILDER_ADDRESSES with one entry per rank; otherwise
+        this raises ValueError. TORCH_TPU_XPROF_SESSION_ID, when the
+        launcher has not exported it, is still picked per rank.
         """
         os.environ.setdefault("TORCH_TPU_XPROF_SESSION_ID", str(time.time_ns()))
 
@@ -1024,11 +1086,27 @@ class TpuPlatform(Platform):
         # alongside the shared slice topology, so every rank inherits it.
         os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
         if "MASTER_PORT" not in os.environ:
+            if external_launcher:
+                raise ValueError(
+                    "distributed_executor_backend='external_launcher' on TPU "
+                    "needs MASTER_PORT from the launcher: export the same port "
+                    "to every rank, as torchrun does."
+                )
             os.environ["MASTER_PORT"] = str(portpicker.pick_unused_port())
 
         sb_addresses = os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES")
         sb_count = len(sb_addresses.split(",")) if sb_addresses else 0
         if sb_count != world_size:
+            if external_launcher:
+                raise ValueError(
+                    "distributed_executor_backend='external_launcher' on TPU "
+                    "needs TORCH_TPU_SLICEBUILDER_ADDRESSES from the launcher: "
+                    f"one host:port per rank ({world_size} entries, such as "
+                    "localhost:<port>), the same list in every rank; found "
+                    f"{sb_count}. Export it before the launcher starts the "
+                    "ranks (torch.tpu.distributed.set_tpu_launch_env() sets it "
+                    "in the parent process)."
+                )
             sb_ports = [portpicker.pick_unused_port() for _ in range(world_size)]
             os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = ",".join(
                 f"localhost:{p}" for p in sb_ports
@@ -1664,6 +1742,14 @@ class TpuPlatform(Platform):
             # host owns only a slice of data_parallel_size via
             # --data-parallel-size-local / --data-parallel-start-rank).
             dp_size = parallel_config.data_parallel_size
+            # The caller (torchrun, an RL framework) already started one
+            # process per rank, so vLLM must not spawn workers.
+            external_launcher = (
+                parallel_config.distributed_executor_backend == "external_launcher"
+            )
+            if external_launcher:
+                # Before the DP bootstrap below.
+                _validate_external_launcher_config(vllm_config)
             if dp_size > 1:
                 # vLLM may pass per-engine ParallelConfig objects to workers
                 # with data_parallel_size collapsed to 1. Preserve the original
@@ -1720,7 +1806,9 @@ class TpuPlatform(Platform):
                         "multiprocess world_size=%d.",
                         torch_tpu_world_size,
                     )
-                cls._prepare_singlehost_tpu_env(torch_tpu_world_size)
+                cls._prepare_singlehost_tpu_env(
+                    torch_tpu_world_size, external_launcher=external_launcher
+                )
             if (
                 pcp_size <= 1
                 and parallel_config.data_parallel_size == 1
@@ -1732,6 +1820,11 @@ class TpuPlatform(Platform):
                     "single host without tensor/pipeline parallelism."
                 )
                 parallel_config.distributed_executor_backend = "uni"
+            elif external_launcher:
+                logger.info(
+                    "Keeping the requested external_launcher executor for a "
+                    "multi-rank TPU engine on a single host."
+                )
             else:
                 logger.info(
                     "Force using TpuMultiprocExecutor for TPU on single host "
