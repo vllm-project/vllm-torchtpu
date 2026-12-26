@@ -102,3 +102,11 @@ QUANTIZE_ON_LOAD_PREFIXES="experts" MOE_REQUANTIZE_WEIGHT_DTYPE=fp4 \
 
 > [!NOTE]
 > For `Qwen4Exp` FP8 checkpoints that keep the QSA `qkv_proj` / `o_proj` in BF16, `tpu_online_fp8` is enabled automatically for those projections on chips where `tpu_info.is_matmul_supported(tpu_type, "float8_e4m3fn", "float8_e4m3fn")` is true (currently TPU 7, TPU 7x, TPU 8i, and TPU 8t). It is not applied over an explicit `tpu_online_fp8` setting or when `QUANTIZE_ON_LOAD_PREFIXES` already selects those projections. To keep them in BF16, pass `--additional-config '{"tpu_online_fp8": {"enabled": false}}'`.
+
+## 5. 4-bit TurboQuant KV Cache
+
+Pass `--kv-cache-dtype turboquant_4bit_nc` to enable orthogonal Hadamard-rotated 4-bit KV cache compression on Cloud TPU (`v7x`).
+
+| Family | Stored format and bytes/token | Backend and layout | Limitations |
+| :--- | :--- | :--- | :--- |
+| **Sparse (DSA) MLA** (e.g. GLM-5.2) | 512-dim rotated NoPE latent packed to 4-bit codes (`256 B/tok`, 2 tokens per 128-word SparseCore row) plus 64 B fp8 `k_pe` and 2 B norm-corrected `bf16` L2 norm in the RoPE row (`384 B/tok` total, `0.5x` FP8 NoPE). `H_512` is folded into `W_UK_T` and `W_UV` at load time. SWAR unpack `(sign << 7) \| (3 * mag + 2)` yields exact `float8_e4m3fn` levels `+/-[2, 5, 8, 11, 14, 18, 24, 30] / 512`; `MLA_TQ_FP8_SCALE = 2.009064` scales quantizer decision thresholds to minimize MSE on the D=512 unit sphere. | Sparse MLA (`TPU_SPARSE_MLA_NOPE_LAYOUT=sparsecore`, `TPU_SPARSE_MLA_ROPE_LAYOUT=sparsecore`) | Requires `index_topk` and `kv_lora_rank == 512`, `block_size % 32 == 0`; no PCP, DCP, user `kv_cache_dtype_skip_layers`, `kv_transfer_config`, or `kv_offloading_size`. |

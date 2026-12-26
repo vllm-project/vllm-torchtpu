@@ -1312,6 +1312,16 @@ class TpuPlatform(Platform):
                 "Pathways is not supported by vllm-torchtpu. "
                 "Unset VLLM_TPU_USING_PATHWAYS."
             )
+        cache_dtype = vllm_config.cache_config.cache_dtype
+        if isinstance(cache_dtype, str) and cache_dtype.lower().strip().startswith(
+            "turboquant_"
+        ):
+            from vllm_torchtpu.layers.adapter.turboquant_config import (
+                check_turboquant_sparse_mla_config,
+            )
+
+            check_turboquant_sparse_mla_config(vllm_config)
+
         parallel_config = vllm_config.parallel_config
         scheduler_config = vllm_config.scheduler_config
         # TPU's page geometry and block-size selection depend on layout while
