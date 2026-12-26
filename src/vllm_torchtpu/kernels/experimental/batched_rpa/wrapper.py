@@ -410,7 +410,7 @@ def calculate_block_sizes(
             raise ValueError("Cannot find batch size that fits within VMEM limit.")
 
         # Page-aligned tile may not fit VMEM at batch_size=1: set bq to mxu^2 / bkv.
-        # HEAD_ALONG_SUBLANE only (SEQ_ALONG_LANE's stitch needs bq > 128); v7x only,
+        # HEAD_ALONG_SUBLANE only (SEQ_ALONG_LANE needs bq > num_lanes); v7x only,
         # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/5158).
         if (
             fixed_bq_sz is None
