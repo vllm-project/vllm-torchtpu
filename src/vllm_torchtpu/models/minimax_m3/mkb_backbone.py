@@ -1012,8 +1012,9 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
             out.append("TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES is not an integer")
         if _on(env, "TPU_HOST_PARAMS_AS_GRAPH_ATTRS"):
             out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_HOST_PARAMS_AS_GRAPH_ATTRS off (vLLM piecewise get_attr)")
-        if _on(env, "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK"):
-            out.append("ATTN_KIND=dcp4 reads per-layer caches: TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK off")
+        if _on(env, "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK") and (env.get("TPU_MINIMAX_M3_MK_BACKBONE_MODE", "") or
+                                                                  "").strip() != "ws":
+            out.append("ATTN_KIND=dcp4 MODE=full reads per-layer caches: TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK off")
         if env.get("TPU_MINIMAX_M3_MK_BACKBONE_PLANS", ""):
             out.append("ATTN_KIND=dcp4: no extra plans (TPU_MINIMAX_M3_MK_BACKBONE_PLANS)")
         return out

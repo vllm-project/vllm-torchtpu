@@ -1150,7 +1150,9 @@ def aot_stage(model, vllm_config, a: dict, blocks: int, buckets=None) -> int:
                 with open(os.path.join(d_, f"{short}_T{t}.hlo.txt"), "w") as fh:
                     fh.write(comp.as_text())
             mem = comp.memory_analysis()
-            info = f"temp {mem.temp_size_in_bytes / 2**20:.1f} MiB" if mem is not None else "no memory analysis"
+            info = (f"temp {mem.temp_size_in_bytes / 2**20:.1f} MiB code "
+                    f"{getattr(mem, 'generated_code_size_in_bytes', 0) / 2**20:.1f} MiB") if mem is not None else \
+                "no memory analysis"
             AOT_RESULTS.append((short, t, "COMPILE_OK", info))
             print(f"[arm_fixture] aot {short} T{t} COMPILE_OK {info} ({time.perf_counter() - t0:.0f} s)", flush=True)
         except Exception as e:  # noqa: BLE001

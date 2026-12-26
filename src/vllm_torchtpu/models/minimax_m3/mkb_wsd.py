@@ -14,8 +14,10 @@ one DMA issue per candidate layer at every DMA site); the code grows with the ca
 4 candidates +8% LLO bundles over the stacked form, 8 candidates +40%).
 
 Operands:
-  KV / index / scale  the served per-layer caches (KV_STACK is refused for the DCP 4 head-parallel ops): lists per call
-                      (scale: one per layer pair), chosen per DMA in the program (mkb/refswitch)
+  KV / index / scale  TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: the layer-major stacks (kv / index row = decoder id, scale
+                      row = id // 2), read at the layer's row (no per-DMA switch; default 2 calls of 28 layers).
+                      Otherwise the served per-layer caches: lists per call (scale: one per layer pair), chosen per
+                      DMA in the program (mkb/refswitch; default calls of 4 layers)
   o_proj              the served per-layer weight (the replicated [blocks, Hl D, H] form at block 0, as mkb_c48) and
                       f32 scale, lists per call (refswitch; an XLA stack copy of the replicated weight is ~2.8 GiB)
   q/k tables, norms   norm_hoist stacks (TPU_MINIMAX_M3_NORM_STACK)
@@ -88,6 +90,12 @@ PRO_META = ("seq_lens", "block_tables", "query_start_loc", "request_distribution
 META = ("seq_lens", "block_tables", "query_start_loc", "request_distribution", "dcp_rank", "is_padding", "tp_rank")
 # per-layer operands read in place (refswitch): caches, o_proj, shared expert, the next layer's qkv
 LISTS = ("kv", "idx", "sc", "o_w", "o_s", "w1s", "s1", "w2s", "s2", "wq", "sq")
+CACHES = ("kv", "idx", "sc")
+
+
+def lists_of(c) -> tuple:
+    """The per-layer list operands of a call (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: the caches are stacks instead)."""
+    return tuple(n for n in LISTS if not (c.kvs and n in CACHES))
 STACKS = ("qkt", "norms", "bias", "gate", "w13", "s13", "w2", "s2e")
 
 
@@ -100,7 +108,12 @@ def call_layers() -> int:
     the program's code in the step executable (a step of 14 calls of 4 layers: 14 x 12.8 MiB at T96, the served
     program sizes 183-320 MiB that thrashed HBM at GMU 0.95), while the per-DMA layer switch (refswitch) grows the
     code per candidate layer: per T, 4 calls of 14 layers ~4 x 27 MiB (AOT T128 / T256)."""
-    return max(2, int(os.environ.get(LAYERS_ENV, "14") or 14))
+    from vllm_torchtpu import envs as _envs
+    # layer-major KV stacks: no per-DMA cache switch, so few long calls (c32 lesson: 2 calls of 28 layers);
+    # per-layer caches: every candidate layer costs code at each cache DMA site (served 14-layer calls ran ~2x
+    # slower than 4-layer ones: imem overlay loads), so short calls
+    default = "28" if _envs.TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK else "4"
+    return max(2, int(os.environ.get(LAYERS_ENV, default) or default))
 
 
 def period_nl() -> int:
@@ -164,10 +177,12 @@ class WsdCfg:
     decode_rows: int = 8
     h: int = 6144
     interpret: bool = False
+    kvs: bool = False    # TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: kv / idx [L, ...] by decoder id, scale [L / 2, ...]
 
 
 def arg_names(c: WsdCfg) -> tuple:
-    return META + ("plan", "base", "qkv", "res") + LISTS + STACKS + (("moves",) if c.num_moves else ())
+    return (META + ("plan", "base", "qkv", "res") + lists_of(c) + (CACHES if c.kvs else ()) + STACKS
+            + (("moves",) if c.num_moves else ()))
 
 
 def _plan_meta(o, t, cos_sin):
@@ -193,7 +208,10 @@ def prologue_body(c: "WsdCfg"):
     def body(*args):
         o = dict(zip(PRO_META, args))
         t = c.t
-        plan = pro.prologue(_plan_meta(o, t, o["cos_sin_cache"][:t]), T=t, cfg=_plan_cfg(c, o["kv0"], o["idx0"]))
+        kv0, idx0 = o["kv0"], o["idx0"]
+        if kv0.ndim == 5:  # layer-major stacks: one layer's value for the statics (shapes only; the slice is dead)
+            kv0, idx0 = kv0[0], idx0[0]
+        plan = pro.prologue(_plan_meta(o, t, o["cos_sin_cache"][:t]), T=t, cfg=_plan_cfg(c, kv0, idx0))
         return tuple(x.reshape(1) if x.ndim == 0 else x for x in jax.tree_util.tree_leaves(plan))
 
     return body
@@ -230,7 +248,10 @@ def call_body(c: WsdCfg, tab=None):
         if t != c.t:
             raise ValueError(f"mkb ws_dcp4 op of T{c.t} traced at T={t}")
         f = c.form
-        kv, idx, sc = list(o["kv"]), list(o["idx"]), list(o["sc"])
+        if c.kvs:  # layer-major stacks, read at the layer's row (scale: row // 2)
+            kv, idx, sc = o["kv"], o["idx"], o["sc"]
+        else:
+            kv, idx, sc = list(o["kv"]), list(o["idx"]), list(o["sc"])
         o_w, o_s = list(o["o_w"]), list(o["o_s"])
         me = (lax.axis_index(c.axis) if c.interpret else o["tp_rank"]).reshape(1).astype(I32)
         dcp_rank = o["dcp_rank"].reshape(-1)[:1].astype(I32)
@@ -316,7 +337,7 @@ def build_op(mesh, c: WsdCfg, tab, name: str):
 
     spec = P(c.axis)
     return mb._jax_op(name, mesh, call_body(c, tab), names, tuple(spec for _ in names), (spec, spec, P(None, c.axis)),
-                      fake, list_names=("plan",) + LISTS, over={})
+                      fake, list_names=("plan",) + lists_of(c), over={})
 
 
 # ------------------------------------------------------------------------------------------------------ arming
@@ -330,8 +351,8 @@ def layer_refusal(layer: Any, n: int) -> str | None:
     attn = layer.self_attn
     if getattr(attn, "scale_cache", None) is None or attn.dcp_size != 4 or attn.dcp_kv_heads != 2:
         return "needs the int4 KV caches with DCP 4 (2 KV heads per DCP group)"
-    if getattr(attn, "kv_stack_layer", None) is not None:
-        return "layer-major KV stacks (the program reads the per-layer caches)"
+    if (getattr(attn, "kv_stack_layer", None) is not None) != bool(envs.TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK):
+        return "KV caches not in the TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK layout"
     cfg = tuple(attn.msa_config)
     if abs(float(cfg[0]) - 128 ** -0.5) > 1e-9 or tuple(int(x) for x in cfg[1:]) != (16, 0, 1):
         return f"MSA config {cfg} != (128^-0.5, top-16, init 0, local 1)"
@@ -468,7 +489,8 @@ def arm(inner: Any, layers: list, armed: Any, world: int, t0: float):
     plan = mb.Plan(first=f0, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=world, mode="ws",
                    stack=(), aux=tuple(sorted(aux_all)), attn_kind=KIND)
     plan.tp_rank = rank_t
-    base = dict(axis=plan.axis, n=world, layers=per, nl=nl, rows0=rows0, offs=tuple(offs), num_experts=e_,
+    kvs = bool(envs.TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK)
+    base = dict(kvs=kvs, axis=plan.axis, n=world, layers=per, nl=nl, rows0=rows0, offs=tuple(offs), num_experts=e_,
                 local=local, groups=groups, num_moves=num_moves, refine=int(moe_redundant.MOVES_REFINE),
                 skip_padded=bool(envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS),
                 chunk=int(spec[0]) if spec else 1536, routed_scale=float(routed[0].routed_scaling_factor),
@@ -481,7 +503,7 @@ def arm(inner: Any, layers: list, armed: Any, world: int, t0: float):
         pro_ops[b] = build_prologue_op(plan.mesh, cb, plan_leaf_count(cb),
                                                              f"pallas::minimax_m3_mkb_wsd_prologue_t{b}")
     plan.ws_cfg = {"first": f0, "layers": total, "spans": tuple(spans), "aux": aux, "moe": "ep", "kind": KIND,
-                   "num_moves": num_moves, "prologue_ops": pro_ops}
+                   "num_moves": num_moves, "prologue_ops": pro_ops, "kvs": kvs}
     logger.warning("[mkb] MODE=ws ATTN_KIND=dcp4: layers %d..%d in %d calls of %d (periods of %d, one program) per "
                    "T %s, aux "
                    "after %s, EP %d experts / %d local / %d slots, %d moves, forms %s; armed in %.1f s", f0,
@@ -524,7 +546,18 @@ def stack_operands(inner: Any, plan: Any) -> list:
             *moves]
 
 
-def cache_lists(inner: Any, span: tuple) -> tuple:
+def call_operands(inner: Any, plan: Any, span: tuple) -> list:
+    """A call's per-layer operands in arg order: lists_of(cfg) (per layer of the span), then under KV_STACK the kv /
+    index / scale stacks (one tensor each, every layer's row)."""
+    d = dict(zip(LISTS, cache_lists(inner, span, stacks=plan.ws_cfg.get("kvs", False))))
+    if not plan.ws_cfg.get("kvs", False):
+        return [d[n] for n in LISTS]
+    a0 = inner.layers[span[0]].self_attn
+    return ([d[n] for n in LISTS if n not in CACHES]
+            + [a0.kv_cache.kv_cache, a0.index_cache.kv_cache, a0.scale_cache.kv_cache])
+
+
+def cache_lists(inner: Any, span: tuple, stacks: bool = False) -> tuple:
     """The LISTS operands of a call's layers: kv, idx, scale page (the pair owners, layers span[0] + 2 i), o_proj
     weight / f32 scale, shared expert gate_up / down weight and scale, and the next layer's qkv weight / scale (the
     model's last layer: its own, the stand-in the program's last qkv is)."""
@@ -532,7 +565,7 @@ def cache_lists(inner: Any, span: tuple) -> tuple:
 
     ats = [inner.layers[i].self_attn for i in span]
     sc = []
-    for k in range(0, len(ats), 2):
+    for k in range(0, 0 if stacks else len(ats), 2):
         a, b = ats[k].scale_cache.kv_cache, ats[k + 1].scale_cache.kv_cache
         if a is not b and (a.data_ptr() != b.data_ptr() if a.device.type != "meta" else False):
             raise RuntimeError(f"MODE=ws ATTN_KIND=dcp4: layers {span[k]} / {span[k + 1]} do not share a scale page "
@@ -580,7 +613,7 @@ def forward(inner: Any, plan: Any, positions: torch.Tensor, hidden_states: torch
     rows = plan.ws_cfg["aux"]
     for span in plan.ws_cfg["spans"]:
         base = torch.full((1,), span[0], dtype=torch.int32, device=qkv.device)
-        qkv, res, aux = op(*meta, base, qkv, res, *cache_lists(inner, span), *stacks)
+        qkv, res, aux = op(*meta, base, qkv, res, *call_operands(inner, plan, span), *stacks)
         for j, r in enumerate(rows):  # this call's aux rows (the other rows of its aux output are unwritten)
             if r in span:
                 aux_hidden_states.append(aux[j])
@@ -592,8 +625,8 @@ def operands_of(inner: Any, plan: Any) -> list:
     """Every module-state tensor the call ops read (anchor-coverage check, after the KV caches are bound)."""
     out = list(stack_operands(inner, plan))
     for span in plan.ws_cfg["spans"]:
-        for lst in cache_lists(inner, span):
-            out += lst
+        for x in call_operands(inner, plan, span):
+            out += x if isinstance(x, list) else [x]
     return out
 
 

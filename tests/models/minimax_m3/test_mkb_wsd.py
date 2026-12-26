@@ -34,7 +34,9 @@ PER = ("qk_tab", "kv", "idx", "sc", "o_w", "o_s", "norm_w", "gate_w", "bias", "s
 
 
 @functools.lru_cache(maxsize=None)
-def _run(t, pad=16, seed=0):
+def _run(t, pad=16, seed=0, kvs=False):
+    """kvs: the program reads layer-major cache stacks (TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: kv / idx row = decoder
+    id, scale row = id // 2) instead of per-layer lists."""
     from vllm_torchtpu.models.minimax_m3 import mkb_c48, mkb_wsd
 
     L = NDEC - FIRST
@@ -115,20 +117,26 @@ def _run(t, pad=16, seed=0):
                                aux_rows=(FIRST,),
                                form=mkb_wsd.WsdForm(pre="nobar+q", ows=0, slots=3, rc=0, ka=T.KA, scope=T.SC,
                                                     ar="flat"),
-                               groups=LOCAL, num_moves=0, refine=0, skip_padded=True, **kw)
+                               groups=LOCAL, num_moves=0, refine=0, skip_padded=True, kvs=kvs, **kw)
             body_ws = mkb_wsd.call_body(c)
             # the shared step prologue op (once per step): its plan leaves feed both calls
-            leaves = mkb_wsd.prologue_body(c)(sl, bt, cu, dist, dr, meta_ws[6], is_padding, Wl("kv", 0), Wl("idx", 0))
+            kv_stk = jnp.stack([Wl("kv", max(i - FIRST, 0)) for i in range(NDEC)])
+            idx_stk = jnp.stack([Wl("idx", max(i - FIRST, 0)) for i in range(NDEC)])
+            sc_stk = jnp.stack([d[f"sc_{max(r - FIRST // 2, 0)}"] for r in range(NDEC // 2)])
+            leaves = mkb_wsd.prologue_body(c)(sl, bt, cu, dist, dr, meta_ws[6], is_padding,
+                                              kv_stk if kvs else Wl("kv", 0), idx_stk if kvs else Wl("idx", 0))
             meta_call = (sl, bt, cu, dist, dr, is_padding, me.reshape(1, 1), list(leaves))
             for k in range(2):
                 span = (FIRST + 2 * k, FIRST + 2 * k + 1)
                 ls = [s - FIRST for s in span]
                 nx = [src(min(FIRST + l + 1, NDEC - 1)) for l in ls]  # the next decoder's qkv (the last: its own)
-                args = (*meta_call, jnp.full((1,), span[0], I32), got_q, got_r, [Wl("kv", l) for l in ls],
-                        [Wl("idx", l) for l in ls], [d[f"sc_{ls[0] // 2}"]], [Wl("o_w", l) for l in ls],
-                        [Wl("o_s", l) for l in ls], [Wl("sh_w1", l) for l in ls], [Wl("sh_s1", l)[0] for l in ls],
-                        [Wl("sh_w2", l) for l in ls], [Wl("sh_s2", l)[0] for l in ls],
-                        [Wl("wq", j) for j in nx], [Wl("sq", j)[0] for j in nx], qkt, norms, bias, gate, *ep)
+                caches = ([Wl("kv", l) for l in ls], [Wl("idx", l) for l in ls], [d[f"sc_{ls[0] // 2}"]])
+                rest = ([Wl("o_w", l) for l in ls], [Wl("o_s", l) for l in ls], [Wl("sh_w1", l) for l in ls],
+                        [Wl("sh_s1", l)[0] for l in ls], [Wl("sh_w2", l) for l in ls],
+                        [Wl("sh_s2", l)[0] for l in ls], [Wl("wq", j) for j in nx], [Wl("sq", j)[0] for j in nx])
+                lists = (*rest, kv_stk, idx_stk, sc_stk) if kvs else (*caches, *rest)
+                args = (*meta_call, jnp.full((1,), span[0], I32), got_q, got_r, *lists, qkt, norms, bias, gate,
+                        *ep)
                 got_q, got_r, aux = body_ws(*args)
                 if k == 0:
                     got_aux = aux
@@ -142,8 +150,9 @@ def _run(t, pad=16, seed=0):
     return [np.asarray(x) for x in a], [np.asarray(x) for x in b]
 
 
-def test_wsd_call_ops_match_per_layer_mk():
-    a, b = _run(96)
+@pytest.mark.parametrize("kvs", [False, True])
+def test_wsd_call_ops_match_per_layer_mk(kvs):
+    a, b = _run(96, kvs=kvs)
     assert np.isfinite(a[1].astype(np.float32)).all() and np.abs(a[1].astype(np.float32)).max() > 0
     bad = {n: int((T._bits(x) != T._bits(y)).sum()) for n, x, y in zip(("qkv", "res", "aux"), a, b)
            if x.shape != y.shape or (T._bits(x) != T._bits(y)).any()}

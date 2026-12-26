@@ -151,7 +151,6 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
     n_kv, n_sc = (len(kv), len(sc)) if listed else (1, 1)
     aux_rows = tuple(int(r) for r in aux_rows)
     dyn_base = base is not None
-    assert not dyn_base or listed, "base: per-layer (listed) caches only"
     assert dyn_base or all(P.base <= r < P.base + P.layers for r in aux_rows), (aux_rows, P)
     page = msa.page_size(kv1)
     topk = g.topk
