@@ -961,8 +961,14 @@ def test_fp4_prefill_trimmed_block512_tracks_dense_reference(
         scales_in = tuple(scales)
 
     x, gating = _make_inputs(mesh, 45, tokens=tokens, hidden=hidden, e_total=e_total)
-    # Bias half of the experts to light load so short tail height rungs (<128) run too.
-    gating = gating.at[:, : e_total // 2].add(-2.0)
+    # Spread the load over the experts so that every tail height rung runs. An
+    # expert's rows are its run from each shard, padded to whole ROWBLKs.
+    gating = gating + jnp.linspace(-2.0, 0.0, e_total)
+    ids = np.asarray(lax.top_k(gating, topk)[1]).reshape(ep, -1)
+    runs = np.stack([np.bincount(i, minlength=e_total) for i in ids])
+    expert_rows = (-(-runs // host.ROWBLK) * host.ROWBLK).sum(axis=0)
+    tails = (expert_rows - 1) % CAPACITY + 1
+    assert set(-(-tails // 32) * 32) == {32, 64, 96, 128}
     common = dict(
         topk=topk,
         renormalize=True,
