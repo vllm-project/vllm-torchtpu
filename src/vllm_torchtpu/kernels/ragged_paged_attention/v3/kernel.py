@@ -485,6 +485,13 @@ def _ragged_paged_attention_kernel_loop(
         l_ref[...] = l_curr
         return p, v, exp_m_diff
 
+    def transposed_k(k):
+        # K^T from the XLU, for the second row of a decode pair so it overlaps the
+        # first row's MXU transposed load; the round trip through VMEM keeps Mosaic
+        # from folding this transpose back into the dot.
+        kt_ref[...] = pltpu.einshape("mn->nm", k)
+        return kt_ref[...]
+
     def qk_softmax(
         q,  # [actual_bq_csz * num_q_heads_per_kv_head, head_dim]
         k,  # [bkv_csz, head_dim]
@@ -497,8 +504,12 @@ def _ragged_paged_attention_kernel_loop(
         effective_kv_len,
         mask_v=True,
         transpose_k=False,
+        scores=None,
     ):
-        """One flash attention step on values: (p, v, exp_m_diff, m, l)."""
+        """One flash attention step on values: (p, v, exp_m_diff, m, l).
+
+        `scores`: q.K^T (float32) computed by the caller, used in place of q and k's
+        dot (q and k still give the shapes); not with q_scale, which scales q first."""
         assert len(q.shape) == 2
         assert q.shape[0] % num_q_heads_per_kv_head == 0
         assert q.shape[1] == head_dim
@@ -519,12 +530,11 @@ def _ragged_paged_attention_kernel_loop(
                 q = jnp.clip(q, min=minval, max=maxval)
             q = q.astype(k.dtype)
 
-        if transpose_k:
-            # K^T from the XLU, for the second row of a decode pair so it overlaps the
-            # first row's MXU transposed load; the round trip through VMEM keeps
-            # Mosaic from folding this transpose back into the dot.
-            kt_ref[...] = pltpu.einshape("mn->nm", k)
-            s = jnp.matmul(q, kt_ref[...], preferred_element_type=jnp.float32)
+        if scores is not None:
+            assert q_scale is None
+            s = scores
+        elif transpose_k:
+            s = jnp.matmul(q, transposed_k(k), preferred_element_type=jnp.float32)
         else:
             s = jnp.matmul(q, k.T, preferred_element_type=jnp.float32)
         s = s.astype(out_dtype)
@@ -1566,6 +1576,43 @@ def _ragged_paged_attention_kernel_loop(
             outs.append(normalize(acc, row_sum))
         return jnp.stack(outs)
 
+    def attend_stacked_pair(rows, bufs):
+        # attend_one_block for both rows of a pair, bit for bit, on their queries
+        # stacked in one [2 * n, head_dim] tile: each row's QK^T and PV dots run on
+        # all 2n query rows and keep its own n, so the softmax runs once on full
+        # tiles instead of twice on half-empty ones.
+        n = num_q_heads_per_kv_head
+        q = load_bq(0, 0, rows[0] - start_seq_idx, len(rows))
+        (k0, v0), (k1, v1) = (load_bkv(buf, 0, 0, bkv_csz) for buf in bufs)
+        first = lax.broadcasted_iota(jnp.int32, (2 * n, bkv_csz), 0) < n
+        scores = jnp.where(
+            first,
+            jnp.matmul(q, k0.T, preferred_element_type=jnp.float32),
+            jnp.matmul(q, transposed_k(k1), preferred_element_type=jnp.float32),
+        )
+        kv_len = jnp.where(first, kv_lens_ref[rows[0]], kv_lens_ref[rows[1]])
+        p, _, exp_m_diff, _, row_sum = qk_softmax(
+            q,
+            k0,
+            v0,
+            jnp.full((2 * n, 128), -jnp.inf, out_dtype),
+            jnp.zeros((2 * n, 128), out_dtype),
+            # qk_softmax adds each query row's index // n: the second row's start.
+            processed_q_len=kv_len - jnp.where(first, 1, 2),
+            processed_kv_len=jnp.int32(0),
+            effective_kv_len=kv_len,
+            mask_v=False,
+            scores=scores,
+        )
+        o_prev = jnp.zeros((2 * n, head_dim), out_dtype)
+        acc = jnp.where(
+            lax.broadcasted_iota(jnp.int32, o_prev.shape, 0) < n,
+            pv_update(p, v0, exp_m_diff, o_prev),
+            pv_update(p, v1, exp_m_diff, o_prev),
+        )
+        out = normalize(acc, row_sum)
+        return [out[None, :n], out[None, n:]]
+
     def process_decode_pair_one_block(rows):
         bkv_sem_idx = sem_ids_ref[1]
         bufs = [(bkv_sem_idx + i) % num_bkv_bufs for i in range(len(rows))]
@@ -1589,10 +1636,13 @@ def _ragged_paged_attention_kernel_loop(
 
         # The first row's K is transposed by the MXU, the second's by the XLU, so the
         # two units' transposes run side by side.
-        outs = [
-            attend_one_block(s, buf, xlu_transpose=i > 0)
-            for i, (s, buf) in enumerate(zip(rows, bufs))
-        ]
+        if sliding_window is None and q_scale is None:
+            outs = attend_stacked_pair(rows, bufs)
+        else:
+            outs = [
+                attend_one_block(s, buf, xlu_transpose=i > 0)
+                for i, (s, buf) in enumerate(zip(rows, bufs))
+            ]
         for s, out in zip(rows, outs):
             store_decode_row(s, out)
 
