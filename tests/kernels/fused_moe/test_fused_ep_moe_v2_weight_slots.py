@@ -537,13 +537,13 @@ def test_staging_slots_get_the_unplaced_density_choices(logical, slots, tokens):
 def test_the_unplaced_slab_decides_at_the_one_tile_bound():
     """At 8 x 48 x 128 = 49,152 rows the unplaced slab sits on the bound and
     the placed one (49,280) just past it: occupied slots alone would flip
-    `push_from_vmem`; the unplaced slab keeps the unplaced build's choice."""
+    both choices; the unplaced slab keeps the unplaced build's."""
     plain = kernel.density_choices(DENSITY_TILE_M, 49152, 48, DENSITY_EP)
     assert plain == ((32, 64, 96, 128), True)
     occupied_only = kernel.density_choices(
         DENSITY_TILE_M, 49280, 56, DENSITY_EP, occupied_slots=48
     )
-    assert occupied_only == ((32, 64, 96, 128), False)
+    assert occupied_only == ((128,), False)
     both = kernel.density_choices(
         DENSITY_TILE_M,
         49280,
@@ -717,8 +717,8 @@ def test_kernels_make_their_density_choices_from_the_density_inputs(
 ):
     """The 1024-token bucket at EP8, 48 logical experts in 56 slots: counting
     the staging slots puts the placed slab (49,792 rows) under the one-tile
-    bound, which flips `push_from_vmem` to VMEM; the density inputs keep the
-    unplaced build's HBM-slab choice (height rungs stay enabled either way)."""
+    bound, which takes the full height ladder and ships from VMEM; the density
+    inputs keep the unplaced build's choices, full tiles and the HBM slab."""
     info = module.pltpu.get_tpu_info_for_chip(module.pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(module.pltpu, "get_tpu_info", lambda: info)
     placed, unplaced = _slab(8192, 56), _slab(8192, 48)
@@ -741,8 +741,8 @@ def test_kernels_make_their_density_choices_from_the_density_inputs(
         density_rows_alloc=unplaced,
         **extra,
     )
-    assert calls == [((128, placed, 56, 8, 48, unplaced), ((32, 64, 96, 128), False))]
-    assert kernel.density_choices(128, unplaced, 48, 8) == ((32, 64, 96, 128), False)
+    assert calls == [((128, placed, 56, 8, 48, unplaced), ((128,), False))]
+    assert kernel.density_choices(128, unplaced, 48, 8) == ((128,), False)
     assert kernel.density_choices(128, placed, 56, 8) == ((32, 64, 96, 128), True)
 
 
@@ -835,6 +835,41 @@ def test_fused_epilogue_vmem_estimate_fits_nbuf3_on_tpu7x():
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "weight_format,rhs_qb,laddered",
+    [(host.WeightFormat.FP4, 64, True), (host.WeightFormat.FP8, None, False)],
+    ids=["fp4", "fp8"],
+)
+def test_only_dense_fp4_builds_take_the_height_ladder(
+    monkeypatch, weight_format, rhs_qb, laddered
+):
+    """A dense bucket keeps one tile height unless it is an FP4 prefill build."""
+    info = kernel.pltpu.get_tpu_info_for_chip(kernel.pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(kernel.pltpu, "get_tpu_info", lambda: info)
+    ladders = []
+    real = kernel._height_ladder
+
+    def spy(tile_m):
+        ladders.append(real(tile_m))
+        return ladders[-1]
+
+    monkeypatch.setattr(kernel, "_height_ladder", spy)
+    assert kernel.density_choices(128, 512, 2, 1) == ((128,), False)
+    assert ladders == []
+    kernel._build_fused_ep_moe_kernel(
+        g_local=2,
+        capacity=128,
+        hidden=1024,
+        inter=256,
+        ep=1,
+        weight_format=weight_format,
+        **({} if rhs_qb is None else {"rhs_qb": rhs_qb}),
+        ragged_rows_alloc=512,
+    )
+    assert ladders == ([(32, 64, 96, 128)] if laddered else [])
+
+
+@pytest.mark.cpu_test
 def test_to_slots_pallas_threshold_and_routing_window():
     """Pairs >= threshold use moe_v2_to_slots; smaller batches stay vectorized."""
     import jax
@@ -854,6 +889,8 @@ def test_to_slots_pallas_threshold_and_routing_window():
     assert "moe_v2_to_slots" not in _ir(1023, topk=4)  # 4092 < 4096
     assert "moe_v2_to_slots" in _ir(1024, topk=4)  # 4096 >= 4096
     assert "moe_v2_to_slots" in _ir(2048, topk=6)
+
+
 @pytest.mark.parametrize(
     "hidden,inter,phase",
     [
