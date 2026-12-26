@@ -198,7 +198,7 @@ Modes:
 
 Additional options:
 
-- `engine` (`"off"`, `"reserved"`, `"reserved:<node>"`): requires `mode: "slice"` and a multiprocess executor (unsupported with `uni`); pins EngineCore (after worker warmup) and API-server processes (at lifespan startup) to the cores left free by worker slices.
+- `engine` (`"off"`, `"reserved"`, `"reserved:<node>"`): requires `mode: "slice"` and a multiprocess executor (unsupported with `uni` or `external_launcher`); pins EngineCore (after worker warmup) and API-server processes (at lifespan startup) to the cores left free by worker slices.
 - `migrate` (`bool`, default `false`): moves each pinned worker's private pages to its chip's NUMA node via `libnuma` (`numa_migrate_pages`) and sets `numa_set_preferred` for the step thread's new allocations.
 
 With pinning on, each worker changes thread affinity after warmup so warmup compiles still use every CPU of the host, and logs one line:
