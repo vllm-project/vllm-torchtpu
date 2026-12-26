@@ -171,6 +171,20 @@ _TURN_WORDS = _TURN * PAIR_BLOCK
 _PAD_TILE = _TILE_PAIRS
 # A token word fits these bits of an expanding list word (`_plan_expand`).
 _WORD_BITS = 15
+# TPU_MINIMAX_M3_MSA_PREFILL_PLAN_HBM_LIST: a plan's token list larger than
+# this is an HBM output, written tile by tile through _STAGE VMEM slots as the
+# plan builds it; prefill_pairs copies it a window at a time from either
+# memory. A VMEM list that size is copied to HBM after the plan by XLA anyway
+# (c32 x8k: s32[17920, 128], an exposed 4.8 us copy-done a layer).
+_HBM_LIST_BYTES = 3 << 19
+_STAGE = 4
+
+
+def _list_in_hbm(words: int) -> bool:
+    """Whether a plan's token list of `words` words goes to HBM."""
+    from vllm_torchtpu import envs
+
+    return envs.TPU_MINIMAX_M3_MSA_PREFILL_PLAN_HBM_LIST and words * 4 > _HBM_LIST_BYTES
 
 
 def _padded_words(chunk: int, topk: int, key_bound: int) -> int:
@@ -201,7 +215,8 @@ def _plan(
     chunk's last turn), ``page_keys [N * (C * K + _COPY_WORDS)]`` (each page
     segment's page key, a page's local pairs a segment of their own),
     ``blocks`` (the kernel's block list, `_plan_blocks`) of the same shape,
-    chunk after chunk, and ``meta [N * _META]``. One kernel (`_plan_kernel`)."""
+    chunk after chunk, and ``meta [N * _META]``. One kernel (`_plan_kernel`).
+    A large token list is written to HBM (`_list_in_hbm`)."""
     n, c, k = keys.shape
     bits = _tok_bits(c)
     key_bits = max(1, (key_bound - 1).bit_length())
@@ -224,6 +239,13 @@ def _plan(
     out_rows = (width + _COPY_WORDS) // _TILE
     out = jax.ShapeDtypeStruct((n, out_rows, _TILE), jnp.int32)
     padded_words = _padded_words(c, k, key_bound)
+    tokens_shape = (n * padded_words // _TILE, _TILE)
+    if to_hbm := _list_in_hbm(n * padded_words):
+        tokens_out = pltpu.HBM(tokens_shape, jnp.int32)
+        tokens_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+    else:
+        tokens_out = jax.ShapeDtypeStruct(tokens_shape, jnp.int32)
+        tokens_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     flat_rows = tiles * _TILE + _WINDOW_ROWS
     tokens, page_keys, blocks, meta = pl.pallas_call(
@@ -235,11 +257,12 @@ def _plan(
             heads=heads,
             tiles=tiles,
             padded_words=padded_words,
+            to_hbm=to_hbm,
         ),
         in_specs=[vmem, vmem],
-        out_specs=[vmem, vmem, vmem, pl.BlockSpec(memory_space=pltpu.SMEM)],
+        out_specs=[tokens_spec, vmem, vmem, pl.BlockSpec(memory_space=pltpu.SMEM)],
         out_shape=[
-            jax.ShapeDtypeStruct((n * padded_words // _TILE, _TILE), jnp.int32),
+            tokens_out,
             out,
             out,
             jax.ShapeDtypeStruct((_META * n,), jnp.int32),
@@ -249,6 +272,9 @@ def _plan(
             pltpu.VMEM((3, n, tiles, _TILE, _TILE), jnp.int32),
             pltpu.VMEM((_long_rows(tiles), _TILE), jnp.int32),
             pltpu.VMEM((_long_rows(tiles), _TILE), jnp.int32),
+            pltpu.VMEM((_STAGE if to_hbm else 1, _TILE, _TILE), jnp.int32),
+            pltpu.SemaphoreType.DMA((_STAGE if to_hbm else 1,)),
+            pltpu.SMEM((1,), jnp.int32),
             pltpu.VMEM((flat_rows, _TILE), jnp.int32),
             pltpu.VMEM((flat_rows, _TILE), jnp.int32),
         ],
@@ -262,7 +288,7 @@ def _plan(
 def _plan_kernel(
     keys_ref,  # [N, C, K] page keys (-1 none), K a multiple of 8, C of 128
     local_ref,  # [N, 1, C] each token's own page
-    tokens_ref,  # [N * padded_words / 128, 128] (`_plan`)
+    tokens_ref,  # [N * padded_words / 128, 128] (`_plan`; HBM when to_hbm)
     page_keys_ref,  # [N, C * K / 128 + 8, 128]
     blocks_ref,
     meta_ref,  # [N * _META]
@@ -270,6 +296,9 @@ def _plan_kernel(
     chunk_ref,  # [3, N, G, 128, 128]
     long_key_ref,  # [_long_rows(G), 128] (`_plan_moves_long`)
     long_dist_ref,
+    stage_ref,  # [_STAGE, 128, 128] token tiles on their way to HBM (to_hbm)
+    stage_sems,
+    count_ref,  # [1] SMEM: token tiles started (to_hbm)
     *expand_scratch,  # `_plan_expand`'s
     chunk: int,
     width: int,
@@ -277,6 +306,7 @@ def _plan_kernel(
     heads: int,
     tiles: int,
     padded_words: int,
+    to_hbm: bool,
 ):
     """The plan of every chunk at once. The pairs are words ``(local << key
     bits | key) << token bits | token`` in [128, 128] tiles; flat index ``i``
@@ -284,6 +314,28 @@ def _plan_kernel(
     * 128 + lane`` (layout B, the outputs' order), so that every compare and
     every move is between sublanes or between vregs, never across lanes."""
     n, c, k = keys_ref.shape
+    if to_hbm:
+        count_ref[0] = 0
+
+    def copy(slot, row=0):
+        return pltpu.make_async_copy(
+            stage_ref.at[slot], tokens_ref.at[pl.ds(row, _TILE)], stage_sems.at[slot]
+        )
+
+    def emit(row, w):
+        # Token tile `row` of the list to its rows.
+        if not to_hbm:
+            tokens_ref[pl.ds(row, _TILE)] = w
+            return
+        # Through a ring of _STAGE slots, each slot's copy waited before the
+        # slot takes the next tile.
+        i = count_ref[0]
+        slot = i % _STAGE
+        pl.when(i >= _STAGE)(lambda: copy(slot).wait())
+        stage_ref[slot] = w
+        copy(slot, row).start()
+        count_ref[0] = i + 1
+
     bits = _tok_bits(chunk)
     lanes = jax.lax.broadcasted_iota(jnp.int32, (8, _TILE), 1)
     # Each 128 tokens' keys transposed here (slots on sublanes, tokens on
@@ -397,7 +449,7 @@ def _plan_kernel(
         page_keys_ref[i, out_rows:] = jnp.zeros(tail, jnp.int32)
         word = chunk_ref[2, i]
         _plan_expand(
-            tokens_ref,
+            emit,
             meta_ref,
             blocks_ref.at[i],
             *expand_scratch,
@@ -412,6 +464,9 @@ def _plan_kernel(
         return carry
 
     jax.lax.fori_loop(0, n, one, 0)
+    if to_hbm:
+        for slot in range(_STAGE):  # the copies still in flight
+            pl.when(slot < count_ref[0])(lambda slot=slot: copy(slot).wait())
 
 
 # Rows past a chunk's pairs in `_plan_expand`'s flat lists: a window of a tile
@@ -420,7 +475,7 @@ _WINDOW_ROWS = _TILE + 8
 
 
 def _plan_expand(
-    tokens_ref,  # [N * padded_words / 128, 128] (VMEM: stores, no DMA)
+    emit,  # emit(row, tile): a token tile to its rows of the list (`_plan_kernel`)
     meta_ref,
     blocks_ref,  # [rows, 128] the chunk's block list (`_plan_blocks`)
     at_ref,  # [G * 128 + _WINDOW_ROWS, 128] flat
@@ -434,7 +489,7 @@ def _plan_expand(
     dummy,
     padded_words,
 ):
-    """The chunk's block-major token list (`_plan`) into ``tokens_ref``, up
+    """The chunk's block-major token list (`_plan`) through ``emit``, up
     to its last turn. Pair i goes to word ``PAIR_BLOCK * block + i % ...``
     of its block (the block list's order: a segment's pairs from its first
     block, the local blocks from the padded end of the full ones). Its
@@ -507,7 +562,7 @@ def _plan_expand(
 
             def store(t=t, w=w):
                 row = pl.multiple_of(row0 + t * (_PAD_TILE // _TILE), _TILE)
-                tokens_ref[pl.ds(row, _TILE)] = w
+                emit(row, w)
 
             if k == 0:
                 store()
@@ -2071,7 +2126,10 @@ def msa_sparse_attention_lse_pairs(
     )(
         *prefetch,
         *((q, q_peer) if split else (q.reshape(-1, head_dim) if direct else q,)),
-        tokens,
+        # Copied a window at a time from where the plan wrote it.
+        pltpu.with_memory_space_constraint(tokens, pltpu.HBM)
+        if _list_in_hbm(tokens.size)
+        else tokens,
         page_keys,
         blocks,
         limits,

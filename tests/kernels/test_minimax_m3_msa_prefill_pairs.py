@@ -540,6 +540,54 @@ def test_pair_plan_matches_reference(chunks, tokens, topk, key_bound):
         )
 
 
+def _plan_case(chunks, tokens, topk, key_bound, seed):
+    rng = np.random.default_rng(seed)
+    keys = rng.integers(0, key_bound, size=(chunks, tokens, topk)).astype(np.int32)
+    keys = np.sort(keys, axis=-1)
+    keys[..., 1:][keys[..., 1:] == keys[..., :-1]] = -1
+    local = np.where(rng.random((chunks, tokens)) < 0.8, keys[..., 0], -1)
+    keys[:, : tokens // 7, topk // 2 :] = -1
+    return jnp.asarray(keys), jnp.asarray(local)
+
+
+@pytest.mark.parametrize(
+    "chunks,tokens,topk,key_bound",
+    [(2, 1024, 16, 1 << 17), (1, 1024, 40, 1 << 17), (3, 384, 16, 1 << 12)],
+)
+def test_pair_plan_hbm_list_bit_for_bit(monkeypatch, chunks, tokens, topk, key_bound):
+    """TPU_MINIMAX_M3_MSA_PREFILL_PLAN_HBM_LIST: the token list written to HBM
+    through the DMA ring is the VMEM list word for word (every list counts as
+    large here), and the other outputs are unchanged."""
+    keys, local = _plan_case(chunks, tokens, topk, key_bound, seed=tokens + topk)
+    plan = functools.partial(
+        msa_prefill_pairs._plan, keys, local, key_bound=key_bound, heads=HG,
+        interpret=True,
+    )  # fmt: skip
+    monkeypatch.setattr(msa_prefill_pairs, "_HBM_LIST_BYTES", 0)
+    monkeypatch.delenv("TPU_MINIMAX_M3_MSA_PREFILL_PLAN_HBM_LIST", raising=False)
+    assert not msa_prefill_pairs._list_in_hbm(1 << 20)
+    ref = plan()
+    monkeypatch.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PLAN_HBM_LIST", "1")
+    assert msa_prefill_pairs._list_in_hbm(1)
+    got = plan()
+    for r, g in zip(ref, got, strict=True):
+        np.testing.assert_array_equal(np.asarray(g), np.asarray(r))
+
+
+def test_pairs_hbm_list_bit_for_bit(prefill_config):
+    """The pairs kernel reads the plan's HBM token list: the same outputs."""
+    x = _inputs(1, 300, seed=5)
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "1")
+    jax.clear_caches()
+    ref_out, ref_lse = _attend(x, True)
+    prefill_config.setattr(msa_prefill_pairs, "_HBM_LIST_BYTES", 0)
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PLAN_HBM_LIST", "1")
+    jax.clear_caches()
+    out, lse = _attend(x, True)
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(ref_out))
+    np.testing.assert_array_equal(np.asarray(lse), np.asarray(ref_lse))
+
+
 @pytest.mark.parametrize("heads", [12, 16])
 def test_pairs_planned_ahead(prefill_config, heads):
     """A plan made ahead (`plan_pairs`, as `pairs_or_tiles` makes it before its
