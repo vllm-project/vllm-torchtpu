@@ -2820,6 +2820,11 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         the decode (VLLM_TPU_PD_FORWARD_PROMPT_IDS, pd_prompt_ids.py)."""
         if not tpu_envs.VLLM_TPU_PD_FORWARD_PROMPT_IDS:
             return dict(params)
+        encoded = getattr(request, pd_prompt_ids.ENCODED_ATTR, None)
+        if encoded is not None:
+            # Encoded in the input thread (pd_prompt_ids.install_engine_core_encode).
+            return {**params, pd_prompt_ids.KEY: encoded}
+        # Below: a request the input thread did not encode (resumable, no list).
         ids = request.prompt_token_ids
         if ids is None:
             # A prompt_embeds request has no ids: the decode renders it.

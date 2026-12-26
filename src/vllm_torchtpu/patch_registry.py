@@ -130,6 +130,9 @@ PATCHES = (
         "vllm_torchtpu.executors.prompt_packing:install_prompt_prepack",
         ("engine_core",),
     ),
+    # P/D producer: encode the prompt ids the decode reuses in the input thread
+    # (VLLM_TPU_PD_FORWARD_PROMPT_IDS); after the prompt prepack it wraps.
+    Patch("vllm_torchtpu.pd_prompt_ids:install_engine_core_encode", ("engine_core",)),
     # Inert until an executor that releases them enables it
     # (VLLM_TPU_RELEASE_FINISHED_AFTER_SEND).
     Patch(

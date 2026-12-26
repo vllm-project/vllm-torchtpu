@@ -39,6 +39,8 @@ from __future__ import annotations
 import base64
 import binascii
 import sys
+import threading
+import time
 from array import array
 from collections.abc import Sequence
 from typing import Any
@@ -51,7 +53,15 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 KEY = "prompt_token_ids_le32"
+# The producer's string for a request, encoded in the engine core's input
+# thread (install_engine_core_encode) so request_finished, on the engine loop,
+# only attaches it.
+ENCODED_ATTR = "_tpu_pd_prompt_ids"
 _PATCH_FLAG = "_tpu_pd_forward_prompt_ids"
+# base64 of whole 3-byte groups concatenates exactly; 12 KiB-multiples also
+# keep int32 ids whole.
+_SLICE_BYTES = 12 * 16384
+_MAIN = threading.main_thread()
 
 
 def encode(token_ids: Sequence[int] | array) -> str:
@@ -62,6 +72,66 @@ def encode(token_ids: Sequence[int] | array) -> str:
         packed = array("i", packed)
         packed.byteswap()
     return base64.b64encode(packed).decode("ascii")
+
+
+def encode_sliced(packed: array) -> str:
+    """``encode(packed)`` a slice at a time; off the main thread the GIL is
+    released between slices, as prompt_packing.pack_tokens does, so the engine
+    loop is not held behind the input thread."""
+    if sys.byteorder != "little":
+        return encode(packed)
+    raw = memoryview(packed).cast("B")
+    release = threading.current_thread() is not _MAIN
+    parts = []
+    for start in range(0, len(raw), _SLICE_BYTES):
+        if release and start:
+            time.sleep(0)
+        parts.append(base64.b64encode(raw[start : start + _SLICE_BYTES]))
+    return b"".join(parts).decode("ascii")
+
+
+def install_engine_core_encode() -> None:
+    """Producer engine core: encode each new request's whole prompt in the
+    input thread, ahead of the engine loop, for request_finished to attach.
+
+    Encoding at request_finished put the work on the engine loop, where every
+    data-parallel rank of the prefill waits for it: ~4 ms per 138k-token prompt
+    when the handoff has already truncated the prompt (the packed copy no
+    longer matches). In the input thread it is done before the request is
+    scheduled, from the copy prompt_packing packed there, before any
+    truncation, so the string holds the whole prompt the decode renders. The
+    string (~5.3 bytes per token, beside prompt_packing's 4-byte copy) stays on
+    the Request until it is freed.
+    """
+    if not envs.VLLM_TPU_PD_FORWARD_PROMPT_IDS:
+        return
+    from vllm.v1.engine.core import EngineCore
+
+    from vllm_torchtpu.executors import prompt_packing
+
+    original = EngineCore.preprocess_add_request
+    if getattr(original, _PATCH_FLAG, False):
+        return
+
+    def preprocess_add_request(self, request):
+        req, wave = original(self, request)
+        kv_config = self.vllm_config.kv_transfer_config
+        ids = req.prompt_token_ids
+        if (
+            kv_config is not None
+            and kv_config.is_kv_producer
+            and isinstance(ids, list)
+            and ids
+            and not req.resumable
+        ):
+            packed = getattr(req, "_tpu_packed_prompt", None)
+            if packed is None or len(packed) != len(ids):
+                packed = prompt_packing.pack_tokens(ids, release_gil=True)
+            setattr(req, ENCODED_ATTR, encode_sliced(packed))
+        return req, wave
+
+    setattr(preprocess_add_request, _PATCH_FLAG, True)
+    EngineCore.preprocess_add_request = preprocess_add_request
 
 
 def decode(packed: Any) -> np.ndarray:
