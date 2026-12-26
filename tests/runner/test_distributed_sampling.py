@@ -428,6 +428,15 @@ def test_two_stage_extraction_exact_when_all_top_k_cluster_in_one_lane():
     assert {i + 1000 for i in contig_ids}.issubset(set(ids[1].tolist()))
 
 
+def test_take_columns_matches_gather():
+    gen = torch.Generator().manual_seed(0)
+    table = torch.randint(0, 243, (64, 128), generator=gen)
+    cols = torch.randint(0, 128, (64, 128), generator=gen)
+    got = distributed_sampling_ops._take_columns(table, cols)
+    assert got.dtype == table.dtype
+    assert torch.equal(got, torch.gather(table, 1, cols))
+
+
 def _one_hot_gather(src: torch.Tensor, dim: int, index: torch.Tensor) -> torch.Tensor:
     """torch.gather as TPU computes it for a float operand: a -inf anywhere in
     the gathered row turns the row's outputs into NaN (0 x -inf)."""

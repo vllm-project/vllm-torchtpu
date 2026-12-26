@@ -134,6 +134,17 @@ def _pad_to_blocks(
     return logits.reshape(rows, -1, block_size)
 
 
+def _take_columns(table: torch.Tensor, cols: torch.Tensor) -> torch.Tensor:
+    """``torch.gather(table, 1, cols)`` for a small integer ``table`` as a
+    one-hot select-sum: on TPU an HLO gather here is offloaded to the
+    SparseCore, several times slower than this select at [64, 128] x 128."""
+    ids = torch.arange(table.shape[1], dtype=cols.dtype, device=cols.device)
+    picked = torch.where(
+        cols.unsqueeze(-1) == ids, table.unsqueeze(1), torch.zeros_like(table)[:, None]
+    )
+    return picked.sum(dim=-1, dtype=table.dtype)
+
+
 def _extract_candidates(
     logits: torch.Tensor, vocab_start: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -166,7 +177,7 @@ def _extract_candidates(
         blocks, 1, top_blocks.unsqueeze(-1).expand(-1, -1, _STAGE1_BLOCK)
     ).reshape(rows, CANDIDATES_PER_SHARD * _STAGE1_BLOCK)
     vals, local_idx = torch.topk(gathered, CANDIDATES_PER_SHARD, dim=-1, sorted=False)
-    orig_block = torch.gather(top_blocks, 1, local_idx // _STAGE1_BLOCK)
+    orig_block = _take_columns(top_blocks, local_idx // _STAGE1_BLOCK)
     global_ids = (orig_block * _STAGE1_BLOCK + (local_idx % _STAGE1_BLOCK)).to(
         torch.int32
     ) + vocab_start
