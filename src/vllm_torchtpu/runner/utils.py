@@ -81,6 +81,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         VOCAB_PARALLEL_SAMPLING_KEY,
         TPU_ARTIFACT_STORE_KEY,
         cpu_pinning.KEY,
+        cpu_pinning.SERVING_CORE_KEY,
     }
 )
 

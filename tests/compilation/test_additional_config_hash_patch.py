@@ -216,6 +216,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         SAMPLING_KEY,
         STORE_KEY,
         cpu_pinning.KEY,
+        cpu_pinning.SERVING_CORE_KEY,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({RUNAI_MEM_KEY: 5 << 30})

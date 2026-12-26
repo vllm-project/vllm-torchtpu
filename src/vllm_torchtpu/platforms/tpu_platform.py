@@ -1143,6 +1143,7 @@ class TpuPlatform(Platform):
         )
         # Likewise for a non-bool CPU pinning value.
         cpu_pinning.enabled(vllm_config)
+        cpu_pinning.serving_core_enabled(vllm_config)
         patch_registry.apply(
             "platform_activation",
             model_config=vllm_config.model_config,

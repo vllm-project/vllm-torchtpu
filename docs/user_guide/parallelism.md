@@ -162,4 +162,12 @@ CPU pin: rank 0 local_rank 0 node 0 cpus [0, 1, ...] (N threads)
 
 When the node cannot be found or does not overlap the allowed CPUs, the worker logs `CPU pin skipped: ...` and stays unpinned.
 
+Inside the node a worker's threads float, so another busy thread can share the serving thread's physical core (its SMT sibling) for seconds at a time and slow every step of that worker. `--additional-config '{"tpu_serving_core": true}'` (default `false`; it does nothing unless `tpu_cpu_pinning` is on) also sets aside the last whole cores of the node, one per TPU worker of the host: each worker's serving thread takes one of them and every other thread of the worker runs on the rest of the node. Each worker then logs a second line:
+
+```text
+CPU pin: rank 0 serving thread on cpus [48, 160]
+```
+
+When the node has too few cores or the CPU topology cannot be read, it logs `Serving core skipped: ...` and keeps the plain pinning. It also skips (and logs why) with pipeline parallelism, a KV connector or several data-parallel engines.
+
 With vLLM's `--numa-bind`, the worker logs `CPU pin skipped: --numa-bind is set` and keeps the binding that `numactl` gave it at launch. On TPU, `--numa-bind` also needs `--numa-bind-nodes`, because vLLM cannot detect the node of each TPU device.

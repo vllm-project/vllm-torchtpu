@@ -640,6 +640,28 @@ def test_compile_or_warm_up_drops_traced_modules_before_freezing_the_heap():
     assert calls == ["drop", "freeze"]
 
 
+@pytest.mark.parametrize(
+    ("serving_core", "pp", "kv", "dp", "expected"),
+    [
+        (False, 1, None, 1, None),
+        (True, 1, None, 1, (3, 8)),
+        (True, 2, None, 1, None),
+        (True, 1, object(), 1, None),
+        (True, 1, None, 2, None),
+    ],
+)
+def test_serving_core_slot(serving_core, pp, kv, dp, expected):
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.vllm_config = SimpleNamespace(
+        additional_config={cpu_pinning.SERVING_CORE_KEY: serving_core},
+        kv_transfer_config=kv,
+    )
+    worker.parallel_config = SimpleNamespace(pipeline_parallel_size=pp)
+    worker._dp_size = dp
+    worker._host_worker_slot = (3, 8)
+    assert worker._serving_core() == expected
+
+
 def test_reset_encoder_cache_delegates_to_model_runner():
     worker = TPUWorker.__new__(TPUWorker)
     worker.model_runner = MagicMock()
@@ -1040,6 +1062,7 @@ def test_warmup_pins_cpus_only_when_the_config_turns_it_on(monkeypatch):
             parallel_config=SimpleNamespace(numa_bind=numa_bind),
             rank=3,
             local_rank=1,
+            _serving_core=lambda: (1, 8),
         )
 
     with (
@@ -1052,7 +1075,7 @@ def test_warmup_pins_cpus_only_when_the_config_turns_it_on(monkeypatch):
         TPUWorker.compile_or_warm_up_model(worker(True, True))
         assert applied == []
         TPUWorker.compile_or_warm_up_model(worker(True))
-    assert applied == [(3, 1)]
+    assert applied == [(3, 1, (1, 8))]
 
 
 @pytest.mark.parametrize("managed_by_vllm, runtime_threads", [(True, 1), (False, 2)])
