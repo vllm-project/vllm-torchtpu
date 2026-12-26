@@ -519,9 +519,9 @@ def _ragged_paged_attention_kernel_loop(
             q = q.astype(k.dtype)
 
         if transpose_k:
-            # The MXU takes K^T as weights faster than it transposes K itself; the
-            # round trip through VMEM keeps Mosaic from folding this transpose back
-            # into the dot.
+            # K^T from the XLU, for the second row of a decode pair so it overlaps the
+            # first row's MXU transposed load; the round trip through VMEM keeps
+            # Mosaic from folding this transpose back into the dot.
             kt_ref[...] = pltpu.einshape("mn->nm", k)
             s = jnp.matmul(q, kt_ref[...], preferred_element_type=jnp.float32)
         else:
@@ -1509,9 +1509,10 @@ def _ragged_paged_attention_kernel_loop(
         decode_batched_qo and bkv_csz == bkv_sz and kv_lookahead % 2 == 0
     )
 
-    def attend_one_block(s, bkv_sem_idx):
+    def attend_one_block(s, bkv_sem_idx, *, xlu_transpose):
         # process_decode's arithmetic, bit for bit, for a row of one block: l, m and
-        # acc start at their initial values and stay in registers.
+        # acc start at their initial values and stay in registers. K^T comes from
+        # the XLU (through kt_ref) or from the MXU's transposed weight load.
         kv_len = kv_lens_ref[s]
         n = num_q_heads_per_kv_head
         outs = []
@@ -1528,7 +1529,7 @@ def _ragged_paged_attention_kernel_loop(
                 processed_kv_len=jnp.int32(decode_first_page(s) * page_size),
                 effective_kv_len=kv_len,
                 mask_v=False,
-                transpose_k=True,
+                transpose_k=xlu_transpose,
             )
             acc = pv_update(p, v, exp_m_diff, jnp.zeros((n, head_dim), out_dtype))
             outs.append(normalize(acc, row_sum))
@@ -1564,7 +1565,12 @@ def _ragged_paged_attention_kernel_loop(
             def _(s=s, buf=buf, offset=offset, update_sz=update_sz, first_p=first_p):
                 start_update_kv_cache(s, buf, offset, update_sz, first_p)
 
-        outs = [attend_one_block(s, buf) for s, buf in zip(rows, bufs)]
+        # The first row's K is transposed by the MXU, the second's by the XLU, so the
+        # two units' transposes run side by side.
+        outs = [
+            attend_one_block(s, buf, xlu_transpose=i > 0)
+            for i, (s, buf) in enumerate(zip(rows, bufs))
+        ]
         for s, out in zip(rows, outs):
             store_decode_row(s, out)
 
