@@ -163,7 +163,7 @@ steps:
             --use-tpu -q --junitxml=perf_eval_results/dsv41-draft-compile.xml;
             env JAX_PLATFORMS=cpu python -m pytest
             tests/models/vllm/test_dsv41_v2_attention.py
-            -k test_dsv41_attention_init_buffers_and_flags_bfloat16
+            -k "test_dsv41_attention_init_buffers_and_flags_bfloat16 or router or project_indexer_weights"
             -q --junitxml=perf_eval_results/dsv41-swa-config.xml'
 
   - group: "DeepSeek-V4.1 CPU checks"
@@ -223,6 +223,7 @@ steps:
             tests/kernels/experimental/push_fused_moe/test_host.py
             tests/kernels/fused_moe/test_fused_ep_moe_v2_weight_slots.py
             tests/test_expert_relayout.py
+            tests/test_expert_placement_static.py
             tests/kernels/test_decode_preparation.py
             tests/kernels/test_decode_bridge.py
             tests/models/vllm/test_csa2_chunk_cache.py

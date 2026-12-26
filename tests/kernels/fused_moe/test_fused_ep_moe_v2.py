@@ -37,6 +37,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax import lax
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
@@ -47,6 +48,7 @@ from vllm_torchtpu.kernels.fused_moe.v2 import (
     host,
     kernel,
     layer,
+    tuned_block_sizes,
 )
 
 pytestmark = pytest.mark.multichip
@@ -878,6 +880,88 @@ def test_fp4_block512_tracks_dense_reference_and_routing_plan():
     assert _relative_l2(out, wrong) > ROTATED_CONTROL_FACTOR * error
 
 
+@pytest.mark.parametrize("pad_scale_rows", [False, True], ids=["scale_3d", "scale_2d"])
+def test_fp4_prefill_trimmed_block512_tracks_dense_reference(
+    monkeypatch, pad_scale_rows
+):
+    """Prefill FP4 (push_from_vmem=False) with trimmed inter and paired tail K-block."""
+    mesh = _mesh()
+    ep = mesh.shape[AXIS]
+    e_total, hidden, inter, logical_inter, rhs_qb = 32, 1024, 1024, 768, 512
+    tokens, topk = 1536, 4
+    # Confirm this bucket takes the HBM-slab prefill_fp4 path (push_from_vmem=False).
+    g_local = e_total // ep
+    rows_alloc = host.ragged_stride_bound(tokens, topk, e_total, CAPACITY)
+    _, push_from_vmem = kernel.density_choices(CAPACITY, rows_alloc, g_local, ep)
+    assert not push_from_vmem
+
+    weights, scales, decoded = _make_fp4_weights(
+        mesh, 44, hidden=hidden, inter=inter, e_total=e_total, rhs_qb=rhs_qb
+    )
+    # The columns and rows past logical_inter stay random. The reference slices
+    # them off, so a build that reads them fails the comparison.
+    if pad_scale_rows:
+        scales_in = (
+            _row_padded_flat(mesh, scales[0], hidden, rhs_qb),
+            _row_padded_flat(mesh, scales[1], inter, rhs_qb),
+        )
+    else:
+        scales_in = tuple(scales)
+
+    x, gating = _make_inputs(mesh, 45, tokens=tokens, hidden=hidden, e_total=e_total)
+    # Spread the load over the experts so that every tail height rung runs. An
+    # expert's rows are its run from each shard, padded to whole ROWBLKs.
+    gating = gating + jnp.linspace(-2.0, 0.0, e_total)
+    ids = np.asarray(lax.top_k(gating, topk)[1]).reshape(ep, -1)
+    runs = np.stack([np.bincount(i, minlength=e_total) for i in ids])
+    expert_rows = (-(-runs // host.ROWBLK) * host.ROWBLK).sum(axis=0)
+    tails = (expert_rows - 1) % CAPACITY + 1
+    assert set(-(-tails // 32) * 32) == {32, 64, 96, 128}
+    common = dict(
+        topk=topk,
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP4,
+        rhs_qb=rhs_qb,
+        logical_intermediate_size=logical_inter,
+    )
+    # This shape is not in the timed set, so add it: the served DeepSeek-V4.1
+    # shape takes the ladder, and its short rungs need a value check.
+    key = (pltpu.get_tpu_info().chip_version, CAPACITY, hidden, inter, rhs_qb)
+    monkeypatch.setattr(tuned_block_sizes, "DENSE_HEIGHT_LADDER", frozenset({key}))
+    # Build afresh, and record that the build took the fused epilogue per rung.
+    fused_calls = []
+    real_fused = kernel.expert_ffn_blockscale_fused
+
+    def spy(*args, **kwargs):
+        fused_calls.append((args[0].shape[0], kwargs.get("logical_intermediate_size")))
+        return real_fused(*args, **kwargs)
+
+    # The cache keys do not include the ladder, so keep this build out of the
+    # process-wide caches.
+    monkeypatch.setattr(kernel, "_BUILD_CACHE", {})
+    monkeypatch.setattr(layer, "_LAYER_SM_CACHE", {})
+    monkeypatch.setattr(kernel, "expert_ffn_blockscale_fused", spy)
+    out = fused_ep_moe_v2(x, *weights, *scales_in, gating, sharded_plan=True, **common)
+    assert set(fused_calls) == {(rows, logical_inter) for rows in (32, 64, 96, 128)}
+    decoded_w1 = jnp.concatenate(
+        [
+            decoded[0][:, :, :logical_inter],
+            decoded[0][:, :, inter : inter + logical_inter],
+        ],
+        axis=-1,
+    )
+    decoded_w2 = decoded[1][:, :logical_inter, :]
+    ref = _dense_reference(
+        mesh, x, decoded_w1, decoded_w2, None, None, gating, topk=topk
+    )
+    error = _relative_l2(out, ref)
+    worst = _worst_token_relative_l2(out, ref)
+    assert error < FP8_RELATIVE_BOUND
+    assert worst < FP8_TOKEN_BOUND
+
+
 # --------------------------------------------------------------------------- #
 # The weight-DMA schedule.
 #
@@ -1255,6 +1339,32 @@ def test_replica_rows_split_evenly_between_the_copies():
         for k in (2, 3):
             held = table[ids[:, k]]
             assert np.all((slots[:, k] == held[:, 0]) | (slots[:, k] == held[:, 1]))
+
+
+def test_to_slots_pallas_matches_numpy_reference_at_production_layout():
+    """moe_v2_to_slots matches NumPy at (384, 4), mixed replicas, partial tile."""
+    rng = np.random.default_rng(73)
+    experts, max_replicas = 384, 4
+    # Mixed replica counts 1..4 across >128 experts and >128 flat slots.
+    n_rep = np.array([(e % max_replicas) + 1 for e in range(experts)], dtype=np.int32)
+    table = np.full((experts, max_replicas), -1, dtype=np.int32)
+    next_slot = 0
+    for e in range(experts):
+        for r in range(n_rep[e]):
+            table[e, r] = next_slot
+            next_slot += 1
+    # 1030 * 6 = 6180 pairs (>= 4096 Pallas threshold, not a multiple of 2048 tile).
+    rows, topk, row_base = 1030, 6, 13
+    ids = rng.integers(0, experts, size=(rows, topk), dtype=np.int32)
+    got = np.asarray(
+        jax.jit(layer._to_slots)(
+            jnp.asarray(ids), jnp.asarray(table), jnp.int32(row_base)
+        )
+    )
+    tok = row_base + np.arange(rows, dtype=np.int32)[:, None]
+    rep = np.remainder(tok, n_rep[ids])
+    expected = table[ids, rep]
+    np.testing.assert_array_equal(got, expected)
 
 
 def test_expert_load_counts_the_rows_per_physical_slot():
