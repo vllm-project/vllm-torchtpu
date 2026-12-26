@@ -38,6 +38,9 @@ from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import (
     moe,
 )
 from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels import (
+    ragged_gather_reduce_v2 as rgr_v2,
+)
+from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels import (
     tp_decode_moe as tp_decode_moe_kernel,
 )
 
@@ -1023,7 +1026,8 @@ def test_routing_moves_into_the_norm_op_only_for_a_one_pass_gate(bf16x3):
 def test_the_split_experts_op_on_row_pairs_matches_the_ep_layer(monkeypatch, hot):
     """`_moe_rows` on the ranks' packed rows (`split_dense.pack_routing`, the
     up projection zero-padded to the packed width) computes one EP shard's
-    routed partial as `_moe` does from the plain rows."""
+    routed partial as `_moe` does from the plain rows, scaled as the layer's
+    partial (`rgr_v2.scale_bf16`)."""
     from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import (
         split_dense,
     )
@@ -1060,8 +1064,11 @@ def test_the_split_experts_op_on_row_pairs_matches_the_ep_layer(monkeypatch, hot
         "topk_weights_float32": False,
         "hot": decode_experts.Hot(slots=hot),
     }
+    scale = 2.5
     want = jax.jit(
-        lambda *a: decode_experts._moe(*a, decode_in_layer_op=True, **statics)
+        lambda *a: rgr_v2.scale_bf16(
+            decode_experts._moe(*a, decode_in_layer_op=True, **statics), scale
+        )
     )(x, up, down, copy_up, copy_down, weights, ids, start)
 
     n = 8
@@ -1079,7 +1086,9 @@ def test_the_split_experts_op_on_row_pairs_matches_the_ep_layer(monkeypatch, hot
     width = split_dense.packed_width(hidden, topk)
     up_padded = jnp.pad(up, ((0, 0), (0, width - hidden), (0, 0)))
     got = jax.jit(
-        lambda *a: decode_experts._moe_rows(*a, n=n, hidden=hidden, **statics)
+        lambda *a: decode_experts._moe_rows(
+            *a, n=n, hidden=hidden, scale=scale, **statics
+        )
     )(
         split_dense.as_token_rows(packed),
         up_padded,

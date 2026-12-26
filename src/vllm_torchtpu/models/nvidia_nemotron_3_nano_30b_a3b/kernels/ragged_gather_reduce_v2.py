@@ -33,6 +33,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
@@ -315,3 +316,71 @@ def ragged_gather_reduce_v2(
     mask = jnp.pad(mask[: cfg.output_size], (0, out.shape[0] - cfg.output_size))
     out = jnp.where(mask[:, None], out, jnp.zeros_like(out)).astype(x.dtype)
     return out[: cfg.output_size, : cfg.hidden_size]
+
+
+def scale_bf16(out: jax.Array, scale: float) -> jax.Array:
+    """bf16(scale * out) of a bfloat16 ``out``: a bfloat16 MoE output's
+    ``routed * scale`` joined to a zero shared partial, as XLA compiles
+    `adapter.split_dense.combine` with a zero shared partial (``0 + x`` folds
+    to ``x``)."""
+    scaled = lax.reduce_precision(
+        out.astype(jnp.float32) * scale, exponent_bits=8, mantissa_bits=7
+    )
+    return scaled.astype(out.dtype)
+
+
+@jax.jit(static_argnames=("reduce_group_size", "scale", "hidden_size"))
+def ragged_gather_reduce_v2_scaled(
+    x: jax.Array,
+    indices: jax.Array,
+    topk_weights: jax.Array,
+    valid_rows_mask: jax.Array,
+    reduce_group_size: int,
+    *,
+    scale: float,
+    hidden_size: int,
+) -> jax.Array:
+    """``scale_bf16(ragged_gather_reduce_v2(...)[:, :hidden_size], scale)``
+    of a bfloat16 ``x`` (``hidden_size`` <= its width), bit for bit as one
+    jitted program computes it: XLA fuses that pass and rounds the float32
+    sums to bfloat16 once, after the scale.
+
+    On the pipelined body the SparseCore kernel writes this bfloat16 output
+    itself (`pipeline.PackedOut`), so the float32 sums never reach HBM and no
+    TensorCore pass masks, slices and scales them. Other shapes take
+    `ragged_gather_reduce_v2` and that pass.
+    """
+    cfg = _config(x, indices, reduce_group_size)
+    packed = (
+        not cfg.should_fallback
+        and cfg.pipelined
+        and x.dtype == jnp.bfloat16
+        and hidden_size <= x.shape[-1]
+        and (cfg.row_partition_size // reduce_group_size) % 2 == 0
+        and all(
+            pipeline.PackedOut(scale, hidden_size).partition_width(cfg, p) > 0
+            for p in range(cfg.num_column_partitions)
+        )
+        and pipeline.window_rows_capacity(cfg, packed=True) >= cfg.window_size
+    )
+    if not packed:
+        out = ragged_gather_reduce_v2(
+            x, indices, topk_weights, valid_rows_mask, reduce_group_size
+        )
+        return scale_bf16(out[:, :hidden_size], scale)
+
+    operands, _ = _kernel_inputs(x, indices, topk_weights, valid_rows_mask, cfg)
+    out_rows = cfg.padded_input_size // reduce_group_size
+    out = core_map_helper.kernel(
+        functools.partial(
+            pipeline.main_kernel,
+            cfg=cfg,
+            packed=pipeline.PackedOut(scale=scale, width=hidden_size),
+        ),
+        out_type=jax.ShapeDtypeStruct((out_rows, hidden_size), jnp.bfloat16),
+        compiler_params=_COMPILER_PARAMS,
+        scratch_types=(pipeline.Scratch.create_scratch_types(cfg, packed=True),),
+        mesh=_vector_mesh(cfg),
+        name="sc_ragged_gather_reduce_v2_scaled",
+    )(*operands)
+    return out[: cfg.output_size]

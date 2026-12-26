@@ -13,6 +13,7 @@
 # limitations under the License.
 """The directory's ragged_gather_reduce_v2 copy (`kernels/`): config and kernel."""
 
+import functools
 from types import SimpleNamespace
 
 import jax
@@ -222,3 +223,80 @@ def test_sc_ragged_gather_reduce_v2_pipelined_body_equals_the_shared_body(
     np.testing.assert_array_equal(
         np.asarray(pipelined, np.float32), np.asarray(shared, np.float32)
     )
+
+
+@functools.partial(jax.jit, static_argnums=(4, 5))
+def _scaled_reference(x, indices, topk_weights, valid_rows_mask, rgs, hidden):
+    """The pass the packed body replaces, compiled as one program as serving
+    compiles it: XLA fuses the combine's mask/convert/slice with the scale,
+    and the fusion rounds once, after the scale."""
+    out = rgr_v2.ragged_gather_reduce_v2(x, indices, topk_weights, valid_rows_mask, rgs)
+    return rgr_v2.scale_bf16(out[:, :hidden], 2.5)
+
+
+def _as_bits(a):
+    return np.asarray(jax.lax.bitcast_convert_type(a, jnp.uint16))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("routing", ["uniform", "skewed", "sparse"])
+def test_sc_ragged_gather_reduce_v2_scaled_writes_the_scaled_bf16_output(routing):
+    """The packed body writes scale_bf16 of the combine's hidden columns bit
+    for bit from the down projection's 2816-wide output (NaN past hidden):
+    every word row once, a token's value beside its row partner's, zeros for
+    tokens with no valid row (many under sparse routing, whole word rows
+    and runs of them included)."""
+    out_size, hidden, width, rgs = 49152, 2688, 2816, 6
+    if get_sparse_core_info(pltpu.get_tpu_info()) is None:
+        pytest.skip("no SparseCore on this TPU")
+    key = jax.random.key(4)
+    x = jax.random.normal(key, (out_size, hidden), jnp.float32).astype(jnp.bfloat16)
+    x = jnp.pad(x, ((0, 0), (0, width - hidden)), constant_values=jnp.nan)
+    indices = jax.random.permutation(key, out_size)
+    topk_weights = jax.random.uniform(key, (out_size,), jnp.bfloat16, -1.0, 1.0)
+    route = jnp.arange(out_size)
+    valid_rows_mask = {
+        "uniform": indices % 8 == 0,
+        "skewed": jnp.where(route < out_size // 3, indices % 3 != 0, indices % 13 == 0),
+        "sparse": indices % 40 == 0,
+    }[routing]
+    # Zero products of either sign: a zero sum keeps the sign the served
+    # pass gives it.
+    x = x.at[: out_size // 16].multiply(0.0)
+
+    expected = _scaled_reference(x, indices, topk_weights, valid_rows_mask, rgs, hidden)
+    actual = rgr_v2.ragged_gather_reduce_v2_scaled(
+        x, indices, topk_weights, valid_rows_mask, rgs, scale=2.5, hidden_size=hidden
+    )
+
+    assert actual.shape == expected.shape == (out_size // rgs, hidden)
+    np.testing.assert_array_equal(_as_bits(actual), _as_bits(expected))
+
+
+@pytest.mark.tpu_test
+def test_sc_ragged_gather_reduce_v2_scaled_in_several_windows(monkeypatch):
+    """Two-block windows: a token's row partner and a group that go on into
+    the next window give the single-window result bit for bit."""
+    out_size, hidden, rgs = 49152, 2688, 6
+    if get_sparse_core_info(pltpu.get_tpu_info()) is None:
+        pytest.skip("no SparseCore on this TPU")
+    key = jax.random.key(5)
+    x = jax.random.normal(key, (out_size, hidden), jnp.float32).astype(jnp.bfloat16)
+    indices = jax.random.permutation(key, out_size)
+    topk_weights = jax.random.normal(key, (out_size,), jnp.bfloat16)
+    route = jnp.arange(out_size)
+    valid_rows_mask = jnp.where(
+        route < out_size // 4, indices % 4 != 0, indices % 9 == 0
+    )
+    expected = _scaled_reference(x, indices, topk_weights, valid_rows_mask, rgs, hidden)
+
+    monkeypatch.setattr(rgr_v2.Config, "max_window", property(lambda self: 2))
+    small_windows = jax.jit(
+        rgr_v2.ragged_gather_reduce_v2_scaled.__wrapped__,
+        static_argnames=("reduce_group_size", "scale", "hidden_size"),
+    )
+    actual = small_windows(
+        x, indices, topk_weights, valid_rows_mask, rgs, scale=2.5, hidden_size=hidden
+    )
+
+    np.testing.assert_array_equal(_as_bits(actual), _as_bits(expected))

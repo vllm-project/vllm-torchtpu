@@ -62,6 +62,7 @@ from torch.tpu import pallas
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, ep_rank_order, get_ep_group
 from vllm_torchtpu.layers.adapter import moe_routing
+from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     moe_gmm,
@@ -76,6 +77,9 @@ from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import (
 from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter.split_dense import (
     combine,
     hot_weights,
+)
+from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels import (
+    ragged_gather_reduce_v2 as rgr_v2,
 )
 from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels.tp_decode_moe import (
     can_use_tp_decode_moe,
@@ -444,6 +448,7 @@ def _moe_rows(
     *,
     n: int,
     hidden: int,
+    scale: float,
     topk: int,
     activation: str,
     use_sparse_core: bool,
@@ -456,7 +461,9 @@ def _moe_rows(
     `split_dense.as_token_rows`): the SparseCore gather reads them whole as
     they are (`ragged_gather_v2_row_pairs`), routing columns included, which
     meet `w1`'s zero rows past `hidden` (`arm_split_dense`); the bf16 rows
-    give only shapes. Returns the routed partial's `hidden` columns."""
+    give only shapes. Returns this rank's partial of the layer, its dense
+    experts being in the residual already: the routed partial's `hidden`
+    columns as `combine` scales them, bf16(scale * routed)."""
     pairs = split_dense.from_token_rows(rows)
     half = rows.shape[0] // (2 * n)  # each rank packed its own rows
     hidden_states = split_dense.from_pairs(pairs, half)
@@ -487,6 +494,16 @@ def _moe_rows(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         row_pairs=(pairs, half) if ragged else None,
     )
+    if ragged and fused_moe_gmm.ragged_gather_reduce is rgr_v2.ragged_gather_reduce_v2:
+        return _scaled_routed_experts(
+            *routed,
+            w1,
+            w2,
+            activation=activation,
+            topk=topk,
+            scale=scale,
+            hidden=hidden,
+        )
     out = moe_gmm(
         routed[0],
         w1,
@@ -503,13 +520,59 @@ def _moe_rows(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
     )
-    return out[:num_tokens, :hidden]
+    return rgr_v2.scale_bf16(out[:num_tokens, :hidden], scale)
+
+
+def _scaled_routed_experts(
+    x,
+    group_sizes,
+    argsort_revert_indices,
+    topk_weights_flat,
+    valid_mask_flat,
+    token_indices_sorted,
+    w1,
+    w2,
+    *,
+    activation: str,
+    topk: int,
+    scale: float,
+    hidden: int,
+):
+    """`moe_gmm`'s EP SparseCore path for unquantized experts (no scales,
+    biases or packed weights: `_moe_rows`' operands), then
+    `rgr_v2.scale_bf16` of its `hidden` columns, with the combine writing that
+    bf16 output itself (`rgr_v2.ragged_gather_reduce_v2_scaled`): no float32
+    sums in HBM and no TensorCore pass over them before the reduce-scatter."""
+    del token_indices_sorted  # the combine reads the revert indices
+    group_offset = jnp.array([0], dtype=jnp.int32)
+    up = fused_moe_gmm.gmm_wrapper(
+        x, w1, None, None, group_sizes, group_offset, fuse_act=activation
+    )
+    down = fused_moe_gmm.gmm_wrapper(
+        up[:, : w2.shape[1]],
+        w2,
+        None,
+        None,
+        group_sizes,
+        group_offset,
+        preferred_element_type=x.dtype,
+    )
+    return rgr_v2.ragged_gather_reduce_v2_scaled(
+        down,
+        argsort_revert_indices,
+        topk_weights_flat,
+        valid_mask_flat,
+        reduce_group_size=topk,
+        scale=scale,
+        hidden_size=hidden,
+    )
 
 
 def _get_rows_op(
     *,
     n: int,
     hidden: int,
+    scale: float,
     topk: int,
     activation: str,
     topk_weights_float32: bool,
@@ -519,6 +582,7 @@ def _get_rows_op(
     static = {
         "n": n,
         "hidden": hidden,
+        "scale": scale,
         "topk": topk,
         "activation": activation,
         "use_sparse_core": envs.USE_MOE_SPARSE_CORE,
@@ -830,23 +894,6 @@ def _layer_op(
     return op
 
 
-def _scaled_routed_op(scale: float):
-    """torch op: the routed partial [T, H] of a layer whose dense experts ran
-    in its norm op (`split_dense`), as this rank's partial of the layer:
-    bf16(scale * routed), rounded as `combine`."""
-    key = ("scaled", scale)
-    op = _OPS.get(key)
-    if op is not None:
-        return op
-
-    def fn(routed: jax.Array) -> jax.Array:
-        return combine(jnp.zeros((), routed.dtype), routed, scale)
-
-    op = _OPS[key] = pallas.jax_op(f"pallas::nemotron_h_scaled_routed_{len(_OPS)}", fn)
-    op.register_fake(lambda routed: torch.empty_like(routed))
-    return op
-
-
 def _full_weights_op(mesh, slots: tuple[int, ...]):
     """torch op: `split_dense.full_weights_body` over `mesh`, at load."""
     key = ("full", mesh, slots)
@@ -942,7 +989,6 @@ class LayerForward:
     def __init__(self, layer_op, ep_op, rank: torch.Tensor) -> None:
         self.layer_op = layer_op
         self.partial_op = None
-        self.split_op = None
         self.split_ep_op = None
         self.ep_op = ep_op
         self.rank = rank
@@ -976,7 +1022,7 @@ class LayerForward:
         """The layer's partial on a split-stream bucket whose routing and
         dense experts its norm op computed (`split_forward`)."""
         layer = runner.routed_experts
-        routed = self.split_ep_op(
+        partial = self.split_ep_op(
             rows,
             layer.w13_weight,
             layer.w2_weight,
@@ -986,7 +1032,7 @@ class LayerForward:
             topk_ids,
             layer._experts_start,
         )
-        return runner._maybe_add_zero_expert_output(self.split_op(routed))
+        return runner._maybe_add_zero_expert_output(partial)
 
     def __call__(self, runner, hidden_states, router_logits):
         layer = runner.routed_experts
@@ -1269,11 +1315,11 @@ def arm_split_dense(model, decode_all_reduce) -> tuple[dict[Any, dict], int]:
         )
         forward = getattr(runner, RUNNER_FORWARD_ATTR)
         scale = float(runner.routed_scaling_factor)
-        forward.split_op = _scaled_routed_op(scale)
         statics = getattr(layer, _STATICS_ATTR)
         forward.split_ep_op = _get_rows_op(
             n=ar.n,
             hidden=layer.hidden_size,
+            scale=scale,
             topk=statics["topk"],
             activation=statics["activation"],
             topk_weights_float32=statics["topk_weights_float32"],
