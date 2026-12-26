@@ -3,11 +3,11 @@
 """Upstream V4.1 model assembly with TPU device operations."""
 
 import contextlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from itertools import islice
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch.utils._pytree import tree_leaves
@@ -622,7 +622,7 @@ class DeepseekV41EncoderTailDecoderStage(_StageBase):
                 encoder_carry=(encoder_residual, encoder_post_mix, encoder_res_mix),
                 stage="encoder_tail",
             )
-            return self.owner._forward_stage(
+            output = self.owner._forward_stage(
                 input_ids,
                 positions,
                 None,
@@ -630,6 +630,8 @@ class DeepseekV41EncoderTailDecoderStage(_StageBase):
                 encoder_pre_mix=pre_mix,
                 stage="decoder",
             )
+        self.owner._write_draft_context_kv(output, positions)
+        return output
 
 
 @support_torch_compile(
@@ -707,6 +709,7 @@ class DeepseekV41EncoderTailDecoderHeadStage(_StageBase):
                 encoder_pre_mix=pre_mix,
                 stage="decoder",
             )
+        self.owner._write_draft_context_kv(output, positions)
         final = output[0] if isinstance(output, (list, tuple)) else output
         assert self.target_heads is not None
         # Every rank's rows fill the bucket: nothing to pad.
@@ -791,6 +794,12 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
     # What the last forward's fused target head sampled and verified from the
     # runner's inputs (`take_fused_target_samples`).
     _fused_target_samples: tuple[torch.Tensor, ...] | None = None
+    # The drafter's context-KV write and its KV layer names, run by the fused
+    # decode programs (`set_draft_context_kv`), or None.
+    _draft_context_kv: tuple[Callable[..., Any], tuple[str, ...]] | None = None
+    # Whether the last forward's fused program wrote the draft context KV
+    # (`take_draft_context_kv_written`).
+    _draft_context_kv_written: bool = False
 
     @cached_property
     def _zero_target_head_inputs(self) -> dict[int, tuple[torch.Tensor, ...]]:
@@ -1283,6 +1292,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         lookback_token_ids=None,
     ):
         self._fused_target_samples = None
+        self._draft_context_kv_written = False
         if (
             inputs_embeds is None
             and input_ids is not None
@@ -1834,6 +1844,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                     assert head_stage is not None  # _fused_target_head_inputs
                     output, *samples = head_stage(*tail_inputs, pre_mix, *head)
                     self._fused_target_samples = tuple(samples)
+            self._draft_context_kv_written = self._draft_context_kv is not None
             self._record_engram_consumers(split, self.end_layer, output)
             return output
         output = self.encoder_tail_stage(*tail_inputs, pre_mix)
@@ -1925,6 +1936,56 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             )
             self._zero_target_head_inputs[num_tokens] = zeros
         return zeros
+
+    def set_draft_context_kv(
+        self, write: Callable[..., Any], layer_names: Sequence[str]
+    ) -> bool:
+        """Have the fused decode programs write the drafter's context KV.
+
+        ``write(aux_hidden_states, positions, metadata)`` is the drafter's
+        context-KV write; ``metadata`` holds this step's attention metadata of
+        ``layer_names`` (the draft's KV layers), in order. It reads only the
+        fused program's own aux hidden states, its positions and the step's
+        metadata, so every rank's program, idle ranks' included, writes it
+        and the drafter runs no program of its own for it on those steps
+        (`take_draft_context_kv_written`). Call it before the fused stages
+        trace. Returns whether it was taken."""
+        if (
+            not self._fused_decode_sizes
+            or not envs.TPU_DEEPSEEK_V41_FUSED_DRAFT_CONTEXT_KV
+            or not all(layer_names)
+        ):
+            return False
+        if upstream.get_tensor_model_parallel_world_size() != 1:
+            # Sequence-parallel stages hand the decoder sharded positions.
+            return False
+        self._draft_context_kv = (write, tuple(layer_names))
+        logger.info("The fused decode program writes the draft context KV")
+        return True
+
+    def _write_draft_context_kv(self, output, positions: torch.Tensor) -> None:
+        """Run the drafter's context-KV write on this program's aux hidden
+        states (`set_draft_context_kv`); traced inside the fused stages."""
+        if self._draft_context_kv is None:
+            return
+        write, layer_names = self._draft_context_kv
+        assert isinstance(output, (list, tuple)) and len(output) == 2, (
+            "the fused decode program returns no aux hidden states"
+        )
+        metadata = upstream.get_forward_context().attn_metadata
+        missing = [n for n in layer_names if n not in metadata]
+        if missing:
+            raise RuntimeError(
+                f"No attention metadata for draft KV layers {missing}; the draft "
+                "layers must own a KV cache group of their own."
+            )
+        write(output[1], positions, tuple(metadata[n] for n in layer_names))
+
+    def take_draft_context_kv_written(self) -> bool:
+        """Whether the last forward's fused program wrote the draft context
+        KV (`set_draft_context_kv`), once."""
+        written, self._draft_context_kv_written = self._draft_context_kv_written, False
+        return written
 
     def take_fused_target_samples(self) -> tuple[torch.Tensor, ...] | None:
         """The last forward's fused target-head (tokens, next draw state,

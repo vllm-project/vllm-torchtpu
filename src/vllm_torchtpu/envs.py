@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_CED_FUSED_DECODE_MAX_TOKENS: int = 64
     TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD: bool = True
     TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD_MAX_BUSY_RANKS: int = 3
+    TPU_DEEPSEEK_V41_FUSED_DRAFT_CONTEXT_KV: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_FUSED_HASH: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_MASKS_IN_HASH: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_INT32_SLOT_WRITE: bool = True
@@ -524,6 +525,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the decode period at 1-3 busy ranks; at 4-8 it bought nothing.
     "TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD_MAX_BUSY_RANKS": env_int(
         "TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD_MAX_BUSY_RANKS", 3
+    ),
+    # The fused encoder-tail + decoder program also writes the DSpark draft's
+    # context KV from its aux hidden states, on every rank, so a steady decode
+    # step runs no separate draft context-KV program. Same values written.
+    "TPU_DEEPSEEK_V41_FUSED_DRAFT_CONTEXT_KV": env_bool(
+        "TPU_DEEPSEEK_V41_FUSED_DRAFT_CONTEXT_KV", default=True
     ),
     # Engram n-gram hash on device as one fused program with exact 64-bit
     # arithmetic on uint32 pairs (kernels/engram_hash.py), instead of the

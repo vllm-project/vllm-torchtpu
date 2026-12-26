@@ -245,17 +245,22 @@ def populate_draft_embed_from_target(
     )
 
 
+def target_language_model(target_model: torch.nn.Module) -> torch.nn.Module:
+    """The target's language model: a multimodal wrapper's, or the target."""
+    return (
+        target_model.get_language_model()
+        if hasattr(target_model, "get_language_model")
+        else target_model
+    )
+
+
 def maybe_share_embeddings(
     draft_model: torch.nn.Module,
     target_model: torch.nn.Module,
     tp_layout_matches: bool,
     force_share: bool = False,
 ) -> None:
-    target_lm = (
-        target_model.get_language_model()
-        if hasattr(target_model, "get_language_model")
-        else target_model
-    )
+    target_lm = target_language_model(target_model)
     target_lm_model = getattr(target_lm, "model", None)
     target_embed = (
         getattr(target_lm_model, "embed_tokens", None)
@@ -378,11 +383,7 @@ def maybe_share_lm_head(
     force_share: bool = False,
     materialize_if_mismatched: bool = True,
 ) -> None:
-    target_lm = (
-        target_model.get_language_model()
-        if hasattr(target_model, "get_language_model")
-        else target_model
-    )
+    target_lm = target_language_model(target_model)
     target_lm_head = getattr(target_lm, "lm_head", None)
 
     if target_lm_head is None:

@@ -35,6 +35,7 @@ from vllm_torchtpu.spec_decode.utils import (
     maybe_share_embeddings,
     maybe_share_lm_head,
     normalize_draft_config,
+    target_language_model,
 )
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -56,6 +57,12 @@ def _draft_has_moe_layers(draft_model: torch.nn.Module) -> bool:
     if is_mixture_of_experts(draft_model):
         return True
     return any(isinstance(m, MoERunner) for m in draft_model.modules())
+
+
+def _target_decoder(target_model: torch.nn.Module) -> torch.nn.Module:
+    """The target's decoder model: its language model's ``model``."""
+    lm = target_language_model(target_model)
+    return getattr(lm, "model", lm)
 
 
 def _clone(t: torch.Tensor | None) -> torch.Tensor | None:
@@ -135,6 +142,9 @@ class DFlashProposer:
         # While the runner's spec-decode warmup runs: each distinct chunk shape
         # `propose` built inputs for (`warm_input_builders`), else None.
         self._builder_warmup_calls: dict[tuple, tuple] | None = None
+        # The target model whose fused decode programs write this draft's
+        # context KV (`_fuse_context_kv`), or None.
+        self._context_kv_owner = None
 
     @property
     def block_size(self) -> int:
@@ -263,6 +273,49 @@ class DFlashProposer:
                     attn_impl.layer_idx = i
                     attn_impl.use_causal_mask = layer_causal_list[i]
                     attn_impl.initialize_kernel(attn_obj)
+
+        self._context_kv_owner = self._fuse_context_kv(target_model)
+
+    def _fuse_context_kv(self, target_model):
+        """Hand the context-KV write to the target's fused decode programs
+        when the target takes it (`set_draft_context_kv`); returns the model
+        that took it, else None."""
+        owner = _target_decoder(target_model)
+        take = getattr(owner, "set_draft_context_kv", None)
+        draft = self.draft_model
+        if (
+            take is None
+            or not getattr(type(draft), "owns_context_kv", False)
+            or callable(getattr(draft, "tpu_precompute_and_store_context_kv", None))
+        ):
+            return None
+        return (
+            owner
+            if take(self._write_context_kv, self._draft_kv_layer_names())
+            else None
+        )
+
+    def _write_context_kv(
+        self,
+        aux_hidden_states: list[torch.Tensor],
+        positions: torch.Tensor,
+        metadata: tuple[AttentionMetadata, ...],
+    ) -> None:
+        """`_tpu_precompute_and_update_kv_cache`'s write for a draft that owns
+        its context KV, traced inside the target's fused decode program."""
+        assert self.draft_model is not None
+        hidden = (
+            aux_hidden_states[0]
+            if len(aux_hidden_states) == 1
+            else torch.cat(aux_hidden_states, dim=-1)
+        )
+        self.draft_model.precompute_and_store_context_kv(hidden, positions, metadata)
+
+    def _context_kv_written(self) -> bool:
+        """Whether this step's target forward already wrote the draft context
+        KV (`_fuse_context_kv`). Read once per step."""
+        owner = self._context_kv_owner
+        return owner is not None and owner.take_draft_context_kv_written()
 
     def _load_draft_model(self) -> None:
         logger.info("Loading DFlash draft model...")
@@ -576,6 +629,16 @@ class DFlashProposer:
             self._zero_draft_lengths_cache[padded_num_reqs] = zeros
         return zeros
 
+    def _draft_kv_layer_names(self) -> list[str | None]:
+        """The draft layers' KV-cache layer names, in layer order."""
+        if hasattr(self.draft_model, "get_draft_kv_cache_layer_names"):
+            return self.draft_model.get_draft_kv_cache_layer_names()
+        assert self.draft_model is not None
+        return [
+            getattr(layer.self_attn.attn, "layer_name", None)
+            for layer in self.draft_model.model.layers
+        ]
+
     def _build_draft_layer_metadata(
         self,
         attn_metadata: dict[str, AttentionMetadata],
@@ -589,16 +652,8 @@ class DFlashProposer:
         the draft's KV through it would corrupt the cache silently instead of
         failing.
         """
-        if hasattr(self.draft_model, "get_draft_kv_cache_layer_names"):
-            layer_names = self.draft_model.get_draft_kv_cache_layer_names()
-        else:
-            assert self.draft_model is not None
-            layer_names = [
-                getattr(layer.self_attn.attn, "layer_name", None)
-                for layer in self.draft_model.model.layers
-            ]
         draft_md_list = []
-        for layer_name in layer_names:
+        for layer_name in self._draft_kv_layer_names():
             md = attn_metadata.get(layer_name) if layer_name else None
             if md is None:
                 raise RuntimeError(
@@ -646,6 +701,18 @@ class DFlashProposer:
         extra_chunks = 0
         if self._dp_lockstep_sharded():
             extra_chunks = max(0, self.runner._dp_step_num_chunks - len(chunks))
+        if self._context_kv_written():
+            # A steady decode step's fused target program wrote it for the
+            # step's one chunk (`_init_num_reqs_caps` lets one chunk hold every
+            # scheduled request). Refuse anything else rather than write
+            # separately: idle ranks skipped theirs, so collectives would not
+            # pair.
+            if len(chunks) != 1 or extra_chunks:
+                raise RuntimeError(
+                    f"the fused program wrote the context KV of one chunk; this "
+                    f"step has {len(chunks)} + {extra_chunks} padding chunks"
+                )
+            return extra_chunks
         for chunk in chunks:
             self._update_draft_kv_cache_from_target(chunk)
         for _ in range(extra_chunks):
@@ -1038,6 +1105,13 @@ class DFlashProposer:
         if num_chunks <= 0 or self.draft_model is None:
             return
         if not self._dp_lockstep_sharded():
+            return
+        if self._context_kv_written():
+            # The fused program of this step's padding forward wrote it.
+            if num_chunks != 1:
+                raise RuntimeError(
+                    f"the fused program wrote one chunk's context KV, not {num_chunks}"
+                )
             return
         for _ in range(num_chunks):
             self._dp_dummy_kv_update()

@@ -928,6 +928,134 @@ def test_context_only_prefill_updates_real_and_padding_chunks_without_proposals(
     proposer._dp_dummy_forward.assert_not_called()
 
 
+class _ContextKVOwner:
+    """A target model that takes the context-KV write (`set_draft_context_kv`)."""
+
+    def __init__(self, takes: bool = True):
+        self.takes = takes
+        self.taken = None
+        self.written = False
+
+    def set_draft_context_kv(self, write, layer_names):
+        if self.takes:
+            self.taken = (write, list(layer_names))
+        return self.takes
+
+    def take_draft_context_kv_written(self):
+        written, self.written = self.written, False
+        return written
+
+
+class _OwnsContextKV(torch.nn.Module):
+    owns_context_kv = True
+
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+
+    def get_draft_kv_cache_layer_names(self):
+        return ["draft.0.swa", "draft.1.swa"]
+
+    def precompute_and_store_context_kv(self, hidden, positions, metadata):
+        self.calls.append((hidden, positions, metadata))
+        return hidden
+
+
+def _fused_context_proposer(owner):
+    proposer = _make_proposer(draft_tp=8, target_tp=8)
+    proposer.draft_model = _OwnsContextKV()
+    proposer._context_kv_owner = proposer._fuse_context_kv(SimpleNamespace(model=owner))
+    return proposer
+
+
+def test_fused_program_takes_the_context_kv_write_of_a_draft_that_owns_it():
+    owner = _ContextKVOwner()
+    proposer = _fused_context_proposer(owner)
+    assert proposer._context_kv_owner is owner
+    write, names = owner.taken
+    assert names == ["draft.0.swa", "draft.1.swa"]
+    aux = [torch.ones(4, 2), 2 * torch.ones(4, 2)]
+    positions = torch.arange(4)
+    write(aux, positions, ("md0", "md1"))
+    ((hidden, got_positions, metadata),) = proposer.draft_model.calls
+    # As `_tpu_precompute_and_update_kv_cache` combines the aux states.
+    assert torch.equal(hidden, torch.cat(aux, dim=-1))
+    assert got_positions is positions
+    assert metadata == ("md0", "md1")
+    write(aux[:1], positions, ("md0", "md1"))
+    assert proposer.draft_model.calls[-1][0] is aux[0]
+
+
+def test_fused_context_kv_reaches_a_multimodal_targets_decoder():
+    owner = _ContextKVOwner()
+    proposer = _make_proposer(draft_tp=8, target_tp=8)
+    proposer.draft_model = _OwnsContextKV()
+    wrapper = SimpleNamespace(
+        model="vision tower",
+        get_language_model=lambda: SimpleNamespace(model=owner),
+    )
+    assert proposer._fuse_context_kv(wrapper) is owner
+    assert owner.taken is not None
+
+
+def test_no_fused_context_kv_when_the_target_declines_or_the_draft_has_a_hook():
+    assert (
+        _fused_context_proposer(_ContextKVOwner(takes=False))._context_kv_owner is None
+    )
+    proposer = _make_proposer(draft_tp=8, target_tp=8)
+    proposer.draft_model = _OwnsContextKV()
+    proposer.draft_model.tpu_precompute_and_store_context_kv = lambda *a: None
+    owner = _ContextKVOwner()
+    assert proposer._fuse_context_kv(SimpleNamespace(model=owner)) is None
+    assert owner.taken is None
+
+
+def _context_step_proposer(owner, num_chunks):
+    proposer = _fused_context_proposer(owner)
+    proposer.runner = SimpleNamespace(
+        _dp_lockstep_enabled=lambda: True, _dp_step_num_chunks=num_chunks
+    )
+    proposer._update_draft_kv_cache_from_target = mock.Mock()
+    proposer._dp_dummy_kv_update = mock.Mock()
+    return proposer
+
+
+def test_context_update_skips_a_chunk_the_fused_program_wrote():
+    owner = _ContextKVOwner()
+    proposer = _context_step_proposer(owner, num_chunks=1)
+    chunk = SimpleNamespace(aux_hidden_states=[torch.ones(1)])
+    owner.written = True
+    assert proposer._update_context_kv([chunk]) == 0
+    proposer._update_draft_kv_cache_from_target.assert_not_called()
+    # Read once: the next step's separate update runs again.
+    assert proposer._update_context_kv([chunk]) == 0
+    proposer._update_draft_kv_cache_from_target.assert_called_once_with(chunk)
+
+
+def test_context_update_refuses_padding_chunks_after_a_fused_write():
+    owner = _ContextKVOwner()
+    proposer = _context_step_proposer(owner, num_chunks=2)
+    owner.written = True
+    with pytest.raises(RuntimeError, match="padding chunks"):
+        proposer._update_context_kv([SimpleNamespace(aux_hidden_states=None)])
+
+
+def test_idle_rank_skips_its_dummy_context_update_after_a_fused_write():
+    owner = _ContextKVOwner()
+    proposer = _context_step_proposer(owner, num_chunks=1)
+    proposer._dp_lockstep_sharded = lambda: True
+    proposer._dp_dummy_forward = mock.Mock()
+    owner.written = True
+    proposer.run_dp_dummy_draft(1)
+    proposer._dp_dummy_kv_update.assert_not_called()
+    proposer._dp_dummy_forward.assert_called_once_with()
+    proposer.run_dp_dummy_draft(1)
+    proposer._dp_dummy_kv_update.assert_called_once_with()
+    owner.written = True
+    with pytest.raises(RuntimeError, match="not 2"):
+        proposer.run_dp_dummy_context(2)
+
+
 @pytest.mark.parametrize("buckets", [[2048], [128, 2048]])
 def test_single_request_draft_bucket_is_separate_from_prefill_token_budget(
     buckets,

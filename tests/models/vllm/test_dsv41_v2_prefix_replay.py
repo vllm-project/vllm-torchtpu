@@ -529,7 +529,10 @@ def test_fused_head_program_traces_one_graph_for_every_bucket():
         return embeds * 2
 
     stage = SimpleNamespace(
-        owner=SimpleNamespace(_forward_stage=forward_stage),
+        owner=SimpleNamespace(
+            _forward_stage=forward_stage,
+            _write_draft_context_kv=lambda output, positions: None,
+        ),
         target_heads=heads,
         verify_draft_tokens=5,
     )
@@ -561,3 +564,84 @@ def test_fused_head_program_traces_one_graph_for_every_bucket():
         # Row i samples hidden row n-1-i: (2 * (4 * (n-1-i) + 1)).
         assert tokens.tolist() == [8 * (n - 1 - i) + 2 for i in range(n)]
     assert len(graphs) == 1
+
+
+def _context_kv_owner(fused_sizes=frozenset({16, 32})):
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.model import DeepseekV41Model
+
+    owner = SimpleNamespace(
+        _fused_decode_sizes=fused_sizes,
+        _draft_context_kv=None,
+        _draft_context_kv_written=False,
+    )
+    for name in (
+        "set_draft_context_kv",
+        "_write_draft_context_kv",
+        "take_draft_context_kv_written",
+    ):
+        setattr(owner, name, getattr(DeepseekV41Model, name).__get__(owner))
+    return owner
+
+
+def test_fused_program_writes_the_draft_context_kv_from_its_aux_states(monkeypatch):
+    """The fused stages hand the drafter's write their aux hidden states, their
+    positions and the step's metadata of the draft KV layers, in order."""
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import model as v2_model
+
+    monkeypatch.setattr(
+        v2_model.upstream, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    owner = _context_kv_owner()
+    calls = []
+    assert owner.set_draft_context_kv(
+        lambda *args: calls.append(args), ["draft.1", "draft.0"]
+    )
+    metadata = {"draft.0": "md0", "draft.1": "md1", "target.0": "mdt"}
+    monkeypatch.setattr(
+        v2_model.upstream,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata=metadata),
+    )
+    aux = [torch.ones(16, 2)]
+    positions = torch.arange(16)
+    owner._write_draft_context_kv((torch.zeros(16, 4), aux), positions)
+    assert calls == [(aux, positions, ("md1", "md0"))]
+    with pytest.raises(AssertionError, match="aux hidden states"):
+        owner._write_draft_context_kv(torch.zeros(16, 4), positions)
+    del metadata["draft.0"]
+    with pytest.raises(RuntimeError, match="draft.0"):
+        owner._write_draft_context_kv((torch.zeros(16, 4), aux), positions)
+    # The flag is read once.
+    owner._draft_context_kv_written = True
+    assert owner.take_draft_context_kv_written()
+    assert not owner.take_draft_context_kv_written()
+
+
+def test_fused_program_declines_the_context_kv_without_a_plain_tp1_fused_stage(
+    monkeypatch,
+):
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import model as v2_model
+
+    monkeypatch.setattr(
+        v2_model.upstream, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    owner = _context_kv_owner(fused_sizes=frozenset())
+    assert not owner.set_draft_context_kv(lambda *a: None, ["d"])
+    owner = _context_kv_owner()
+    monkeypatch.setattr(
+        envs, "TPU_DEEPSEEK_V41_FUSED_DRAFT_CONTEXT_KV", False, raising=False
+    )
+    assert not owner.set_draft_context_kv(lambda *a: None, ["d"])
+    monkeypatch.setattr(
+        envs, "TPU_DEEPSEEK_V41_FUSED_DRAFT_CONTEXT_KV", True, raising=False
+    )
+    monkeypatch.setattr(
+        v2_model.upstream, "get_tensor_model_parallel_world_size", lambda: 2
+    )
+    assert not owner.set_draft_context_kv(lambda *a: None, ["d"])
+    monkeypatch.setattr(
+        v2_model.upstream, "get_tensor_model_parallel_world_size", lambda: 1
+    )
+    assert not owner.set_draft_context_kv(lambda *a: None, ["d", None])
+    assert owner._draft_context_kv is None
+    owner._write_draft_context_kv((None, []), torch.zeros(1))  # no write: no-op
