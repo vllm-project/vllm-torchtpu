@@ -323,11 +323,14 @@ def setup(models) -> None:
         groups, masks = routing_moe.swap_groups(_layers[0].layer)
         per = _layers[0].layer.global_num_experts // groups
         trades = [(0, mask * per) for mask in masks]
-        _permute_counts([(_layers[0], _apply(_layers[0], trades))])
-        _permute_counts([(_layers[0], _apply(_layers[0], trades[::-1]))])
-        # Each model's buffer has its own shape: compile every renumbering too.
-        firsts = {e.model: e for e in reversed(_layers)}.values()
-        _permute_counts([(e, np.arange(e.layer.global_num_experts)) for e in firsts])
+        with _issued_one_by_one():
+            _permute_counts([(_layers[0], _apply(_layers[0], trades))])
+            _permute_counts([(_layers[0], _apply(_layers[0], trades[::-1]))])
+            # Each model's buffer has its own shape: compile every renumbering.
+            firsts = {e.model: e for e in reversed(_layers)}.values()
+            _permute_counts(
+                [(e, np.arange(e.layer.global_num_experts)) for e in firsts]
+            )
         logger.info(
             "Routing MoE expert balancing: %d layers, after %d steps then at "
             "doubling intervals, up to %d swaps per layer",
@@ -335,6 +338,18 @@ def setup(models) -> None:
             envs.TPU_ROUTING_MOE_EPLB_STEPS,
             envs.TPU_ROUTING_MOE_EPLB_SWAPS,
         )
+
+
+def _issued_one_by_one():
+    """Run a rebalance's eager ops as they are issued (DEFER_NEVER). Fused
+    (the serving default, DEFER_AND_FUSE), a layer's swap rounds and router
+    renumbering form one program whose make-up depends on which pairings the
+    plan uses, compiled in the middle of serving the first time it occurs;
+    one by one, every program is a single op of a fixed shape, compiled in
+    `setup`."""
+    from torch.tpu import EagerMode, set_eager_mode
+
+    return set_eager_mode(EagerMode.DEFER_NEVER)
 
 
 def _share_counts() -> None:
@@ -391,9 +406,8 @@ def _apply(entry: _Layer, swaps) -> np.ndarray:
     entry.last_counts = entry.last_counts[:, order]
     index = torch.tensor(order, dtype=torch.int32, device=entry.gate.weight.device)
     permute_router(entry.gate, entry.gate_axis, index)
-    # Eager ops are deferred until materialized: run this layer's swaps now,
-    # in the same place on every rank, so their collectives cannot interleave
-    # with a later graph's.
+    # Wait for this layer's swaps here, in the same place on every rank, so
+    # their collectives cannot interleave with a later program's.
     synchronize_tensors(
         [
             layer.w13_weight,
@@ -449,17 +463,18 @@ def step() -> None:
     # Nothing of the steps before may still run beside the swaps' collectives.
     synchronize_device()
     renumbered = []
-    for entry, counts in zip(_layers, _read_counts()):
-        # Exact across the int32 wrap of the device counts.
-        delta = (counts - entry.last_counts) % (1 << 32)
-        entry.last_counts = counts
-        entry.load = _DECAY * entry.load + delta
-        groups, _ = routing_moe.swap_groups(entry.layer)
-        swaps = swap_plan(entry.load, groups, envs.TPU_ROUTING_MOE_EPLB_SWAPS)
-        if swaps:
-            renumbered.append((entry, _apply(entry, swaps)))
-            moved += len(swaps)
-    _permute_counts(renumbered)
+    with _issued_one_by_one():
+        for entry, counts in zip(_layers, _read_counts()):
+            # Exact across the int32 wrap of the device counts.
+            delta = (counts - entry.last_counts) % (1 << 32)
+            entry.last_counts = counts
+            entry.load = _DECAY * entry.load + delta
+            groups, _ = routing_moe.swap_groups(entry.layer)
+            swaps = swap_plan(entry.load, groups, envs.TPU_ROUTING_MOE_EPLB_SWAPS)
+            if swaps:
+                renumbered.append((entry, _apply(entry, swaps)))
+                moved += len(swaps)
+        _permute_counts(renumbered)
     synchronize_device()
     logger.info(
         "Routing MoE expert balancing at step %d: %d swaps in %.2f s",
