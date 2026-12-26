@@ -10,7 +10,8 @@ MKB_L_KA, MKB_L_SCOPE, MKB_L_SLOTS, MKB_L_AR, MKB_L_RC; served c48 env + S0 flag
 Same Pool arrays: the ws case's [L, ...] stacks are built from the per-layer operands of the seq case, so both see the
 same bits (checksums of qkv / residual comparable). Kernel A's phase layout in ws drops "o" (the parent holds the o_proj
 partial and the residual in VMEM; same bits).
-Env: WSD_L (layers, default 8), WSD_NL (ws period, default 2), WSD_NLC (seq layers per call, default 4).
+Env: WSD_L (layers, default 8), WSD_NL (ws period, default 2), WSD_NLC (seq layers per call, default 4), WSD_KA (ws
+Kernel A phase layout, default a+y).
 
   python -m vllm_torchtpu.kernels.experimental.mkb.tools.mb --env c48 --tokens 96,128,192 \\
      --arms vllm_torchtpu.kernels.experimental.mkb.tools.cases_wsdcp4:mkb_ws_dcp4 ...
@@ -29,6 +30,7 @@ from vllm_torchtpu.kernels.experimental.mkb.tools import cases as C
 from vllm_torchtpu.kernels.experimental.mkb.tools import cases_dcp4 as K
 
 F32, BF16, I32 = jnp.float32, jnp.bfloat16, jnp.int32
+WS_KA = "a+y"
 SHARED = ("qkv", "cos_sin", "res", "seq_lens", "block_tables", "cu_q_lens", "distribution", "dcp_rank")
 # per-layer families: name in mkb_layer_dcp4 -> family stem
 FAMS = {"qkt_00": "qkt", "kv_00": "kv", "idx_00": "idx", "wo_00": "wo", "so_00": "so", "norm_w": "norm_w",
@@ -145,6 +147,9 @@ def mkb_ws_dcp4(t, cfg):
     ops.append(C.Operand("scale_stk", (len(scs), *scs[0].shape), scs[0].dtype, scs[0].sharded, None, stacked=True,
                          stack=scs, donate=True))
     k = _ep_cfg(case)
+    # Kernel A's phase layout in ws: "a" (AR1 landing buffers + routing table in the phase-A scope, freed before the
+    # routed experts) + "y"; "o" is ep_moe only. Same bits for every set. WSD_KA overrides ("<T>=<knobs>;*=<knobs>").
+    k["ka"] = K._per_t(os.environ.get("WSD_KA", ""), t, WS_KA)
     n = cfg.n
 
     def fn(o):
