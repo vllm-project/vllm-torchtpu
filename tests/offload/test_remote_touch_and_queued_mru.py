@@ -629,3 +629,80 @@ def test_both_schedulers_promote_all_waiting_and_init_reads_env(monkeypatch):
     assert inst._queued_mru_interval_s == 60.0
     assert inst._queued_mru_max_per_step == 6
     assert inst._queued_mru_toucher is p_conn
+
+
+def test_queued_mru_local_false_skips_local_touch_keeps_remote_and_compile_cache(
+    monkeypatch,
+):
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    monkeypatch.delenv("VLLM_TPU_QUEUED_MRU_LOCAL", raising=False)
+    assert envs.VLLM_TPU_QUEUED_MRU_LOCAL is True
+    assert "VLLM_TPU_QUEUED_MRU_LOCAL" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+    assert "VLLM_TPU_QUEUED_MRU_LOCAL" not in tpu_compiler._tpu_compile_env_factors()
+
+    monkeypatch.setenv("VLLM_TPU_QUEUED_MRU_LOCAL", "0")
+    assert envs.VLLM_TPU_QUEUED_MRU_LOCAL is False
+
+    sched = TPURaidenOffloadingScheduler.__new__(TPURaidenOffloadingScheduler)
+    sched.config = SimpleNamespace(
+        kv_group_configs=[
+            SimpleNamespace(
+                group_idx=0,
+                is_eagle_group=False,
+                tokens_per_chunk=1024,
+                hashes_per_chunk=8,
+                sliding_window_size_in_chunks=None,
+            )
+        ]
+    )
+    sched._store_chunk_min = 48
+    sched._store_chunk_max = None
+    sched._queued_mru_local = False
+
+    real_mgr = RaidenOffloadingManager.__new__(RaidenOffloadingManager)
+    local_calls: list[list[bytes]] = []
+    remote_calls: list[list[bytes]] = []
+    real_mgr.touch_local_resident = lambda ks: local_calls.append(list(ks)) or len(ks)
+    real_mgr.send_remote_touch = lambda ks: remote_calls.append(list(ks)) or len(ks)
+    real_mgr._remote_touch = object()
+    sched._raiden_manager = real_mgr
+
+    req = SimpleNamespace(
+        skip_reading_prefix_cache=False,
+        block_hashes=[f"h{i}".encode() for i in range(60 * 8)],
+    )
+    _, all_keys = sched._prefix_offload_keys(req, 0)
+    local_n, remote_n = sched.touch_queued_prefix(req, 50 * 1024)
+    assert local_n == 0
+    assert local_calls == []
+    assert remote_n == 48
+    assert remote_calls == [all_keys[:48]]
+
+    # When both local touch and remote touch are disabled, skip key building.
+    real_mgr._remote_touch = None
+    sched._prefix_offload_keys = lambda *_a, **_k: (_ for _ in ()).throw(
+        AssertionError("should short-circuit without building keys")
+    )
+    assert sched.touch_queued_prefix(req, 0) == (0, 0)
+
+    # Verify TPURaidenOffloadingScheduler.__init__ wires VLLM_TPU_QUEUED_MRU_LOCAL.
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+        OffloadingConnectorScheduler,
+    )
+
+    def _stub_super_init(self, spec, vllm_config, kv_cache_config):
+        self.manager = real_mgr
+
+    with patch.object(OffloadingConnectorScheduler, "__init__", _stub_super_init):
+        spec = SimpleNamespace(extra_config={})
+        inst_off = TPURaidenOffloadingScheduler(
+            spec, SimpleNamespace(), SimpleNamespace()
+        )
+        assert inst_off._queued_mru_local is False
+        monkeypatch.setenv("VLLM_TPU_QUEUED_MRU_LOCAL", "1")
+        inst_on = TPURaidenOffloadingScheduler(
+            spec, SimpleNamespace(), SimpleNamespace()
+        )
+        assert inst_on._queued_mru_local is True

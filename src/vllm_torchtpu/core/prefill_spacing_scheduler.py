@@ -302,6 +302,9 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
     """Shared SRPT and prefill-spacing policy for sync and async schedulers."""
 
     _srpt_aging_floor: int = DEFAULT_PAW_SRPT_AGING_FLOOR
+    _unfinished_running_key: float = math.inf
+    _step_reserve_key: dict[str, float] | None = None
+    _blocked_behind_running: int = 0
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -374,6 +377,12 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         self._reserve: dict[str, int] = {}
         self._running_tokens = 0
         self._in_schedule = False
+        # Minimum rank key of any running prefill chunk cut this step and still
+        # unfinished; prevents reserve triggers from admitting longer cold
+        # waiting prompts into RUNNING for leftover tokens.
+        self._unfinished_running_key = math.inf
+        self._step_reserve_key = {}
+        self._blocked_behind_running = 0
         # Running prefill request id -> consecutive steps without a KV block of
         # progress, counted on steps that did not defer prefill.
         self._starved: dict[str, int] = {}
@@ -500,6 +509,10 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         scored = sorted(
             ((self._rank_and_warmth(r), r) for r in window), key=lambda t: t[0][0]
         )
+        if self._step_reserve_key is None:
+            self._step_reserve_key = {}
+        for (rank, _), r in scored:
+            self._step_reserve_key[r.request_id] = self._reserve_key(rank, r)
         ordered = [r for _, r in scored]
         if ordered != window:
             queue.remove_requests(window)
@@ -558,6 +571,7 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         self._window_cold = []
         self._window_key = []
         self._window_is_async = []
+        self._step_reserve_key = {}
         queues = self._waiting_queues()
         if self.policy != SchedulingPolicy.FCFS or not queues:
             return
@@ -579,9 +593,14 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         window_cold: list[int] = []
         window_key: list[Any] = []
         window_is_async: list[bool] = []
+        step_keys = self._step_reserve_key
         for rank, warmth, r, is_async_ext in admissible:
             window_cold.append(0 if is_async_ext else max(r.num_tokens - warmth, 1))
-            window_key.append(self._reserve_key(rank, r))
+            window_key.append(
+                step_keys[r.request_id]
+                if step_keys is not None and r.request_id in step_keys
+                else self._reserve_key(rank, r)
+            )
             window_is_async.append(is_async_ext)
         self._window_cold = window_cold
         self._window_key = window_key
@@ -634,11 +653,13 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             # Scheduler.schedule() defers prefill only while not capacity-bound.
             self.prefill_capacity_bound = False
         self._running_tokens = 0
+        self._unfinished_running_key = math.inf
         self._in_schedule = True
         try:
             output = super().schedule(defer)
         finally:
             self._in_schedule = False
+            self._unfinished_running_key = math.inf
             if spacing:
                 self.prefill_capacity_bound = capacity_bound
         if not defer:
@@ -828,6 +849,52 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
                 reserve[r.request_id] = tokens
         return reserve
 
+    def _is_start_guard_exempt(self, request: Request) -> bool:
+        head = self._paw_head_deferred
+        return (
+            request.request_id == self._rescue_id
+            or (head is not None and head[0] == request.request_id)
+            or self._is_aged(request)
+        )
+
+    def _may_start_async_external_load(self, request: Request) -> bool:
+        probe = self._paw_probe
+        return (
+            isinstance(probe, AsyncExternalPrefixProbe)
+            and probe.external_loads_are_async
+            and self._would_start_external_load(request)
+        )
+
+    def _blocked_by_unfinished_running(self, request: Request) -> bool:
+        """Whether ``request`` must not consume leftover reserve budget behind
+        an unfinished reserve-cut running prefill chunk.
+
+        O(1) for both in-window and out-of-window requests (never probes the
+        queue tail outside ``self.WINDOW``). Consistent with ``_plan_reserve``
+        and ``PrefixAwareScheduler``'s in-flight load cap, only window entries
+        recognized as async external loads bypass this fast-path gate.
+        """
+        if not self._in_schedule or self._unfinished_running_key >= math.inf:
+            return False
+        if self._is_start_guard_exempt(request):
+            return False
+        keys = self._step_reserve_key
+        if keys is None or request.request_id not in keys:
+            return True
+        req_key = keys[request.request_id]
+        if req_key == -math.inf or req_key < self._unfinished_running_key:
+            return False
+        return not self._may_start_async_external_load(request)
+
+    def _handle_blocked_waiting_request(self, request: Request) -> bool:
+        if self._blocked_by_unfinished_running(request):
+            if self._paw_in_schedule:
+                self._settle_pending_charge()
+            if not self._is_waiting_blocked(request):
+                self._blocked_behind_running += 1
+            return False
+        return super()._handle_blocked_waiting_request(request)
+
     def _reserve_prefill_lookahead(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
     ) -> int:
@@ -837,13 +904,39 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         # The cut goes first so the base rule keeping a chunk end out of the
         # prefill lookahead still holds for the cut chunk.
         running = self._in_schedule and request.status == RequestStatus.RUNNING
+        requested = num_new_tokens
         reserve = self._reserve.get(request.request_id, 0) if running else 0
         if reserve:
             left = self.max_num_scheduled_tokens - self._running_tokens - reserve
             num_new_tokens = max(min(num_new_tokens, left), 0)
+        # Only track actual reserve cuts, not pure lookahead or threshold caps.
+        reserve_cut = bool(reserve) and num_new_tokens < requested
         num_new_tokens = super()._reserve_prefill_lookahead(
             request, num_computed_tokens, num_new_tokens
         )
+        if (
+            self._in_schedule
+            and not running
+            and self._unfinished_running_key < math.inf
+            and num_computed_tokens < request.num_tokens
+            and not self._is_start_guard_exempt(request)
+        ):
+            # Backstop when probe-cap or stale external warmth let an in-window
+            # request past _handle_blocked_waiting_request, but live lookup
+            # found no async external load and it now needs compute.
+            keys = self._step_reserve_key
+            req_key = keys.get(request.request_id) if keys is not None else None
+            if req_key is None:
+                self._blocked_behind_running += 1
+                return 0
+            if req_key > -math.inf:
+                actual_cold = float(max(request.num_tokens - num_computed_tokens, 1))
+                actual_key = (
+                    self._aged_key(actual_cold, request) if self.srpt else actual_cold
+                )
+                if max(req_key, actual_key) >= self._unfinished_running_key:
+                    self._blocked_behind_running += 1
+                    return 0
         if (
             self._in_schedule
             and self._fit_cap is not None
@@ -856,6 +949,20 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             self._fit_used += num_new_tokens
         if running:
             self._running_tokens += num_new_tokens
+            if (
+                reserve_cut
+                and self._fit_cap is None
+                and request.is_prefill_chunk
+                and num_computed_tokens + num_new_tokens < request.num_tokens
+            ):
+                run_key = (
+                    self._srpt_key(request)
+                    if self.srpt
+                    else float(self._remaining(request))
+                )
+                self._unfinished_running_key = min(
+                    self._unfinished_running_key, run_key
+                )
         return num_new_tokens
 
     def _update_starved(
@@ -922,11 +1029,12 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         if self._steps % _LOG_EVERY == 0:
             logger.info(
                 "PrefillSpacingScheduler: steps=%d long=%d spacing=%d fit=%d "
-                "step_s=%s bin_s=%s",
+                "blocked_behind_running=%d step_s=%s bin_s=%s",
                 self._steps,
                 self._long_steps,
                 self._spacing_steps,
                 self._fit_steps,
+                self._blocked_behind_running,
                 {k: round(v, 4) for k, v in self._step_s.items()},
                 {k: round(v, 4) for k, v in self._bin_s.items()},
             )

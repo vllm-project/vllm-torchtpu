@@ -466,6 +466,7 @@ if TYPE_CHECKING:
     VLLM_TPU_ARRIVAL_TOUCH: bool = False
     VLLM_TPU_QUEUED_MRU_REFRESH_INTERVAL_S: float = 0.0
     VLLM_TPU_QUEUED_MRU_MAX_REQS_PER_STEP: int = 4
+    VLLM_TPU_QUEUED_MRU_LOCAL: bool = True
     VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PORT: int = 0
     VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PEERS: str = ""
     TPU_MINIMAX_M3_DCP_MERGE_A2A_MAX_TOKENS: int = 0
@@ -3460,6 +3461,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_QUEUED_MRU_MAX_REQS_PER_STEP": env_nonnegative_int(
         "VLLM_TPU_QUEUED_MRU_MAX_REQS_PER_STEP", 4
     ),
+    # Whether periodic queued MRU refresh also touches local host DRAM chunks
+    # (default True). Set 0 to send remote-touch UDP hints to peer legs only
+    # without perturbing local DRAM LRU order.
+    "VLLM_TPU_QUEUED_MRU_LOCAL": env_bool("VLLM_TPU_QUEUED_MRU_LOCAL", True),
     # Base UDP port for non-blocking cross-instance DRAM MRU touch hints
     # (offset by local DP rank). For auto-discovery via global_registry_address,
     # both Prefill and Decode legs must use the same base port (DP=1); multi-DP

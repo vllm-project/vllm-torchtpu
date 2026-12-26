@@ -658,6 +658,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     # Optional [min, max) chunk-index partition for P/D peer DRAM deduplication.
     _store_chunk_min: int = 0
     _store_chunk_max: int | None = None
+    _queued_mru_local: bool = True
     # True when RaidenOffloadingManager accepted demote/evict exclusive restore.
     _exclusive_restore_active = False
     _RECENT_ERASE_S = 2.0
@@ -691,6 +692,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._store_chunk_min, self._store_chunk_max = parse_store_chunk_index_range(
             extra_config
         )
+        self._queued_mru_local = tpu_envs.VLLM_TPU_QUEUED_MRU_LOCAL
         if self._has_store_chunk_range():
             logger.info(
                 "TPURaidenOffloadingConnector: store_chunk_index_range=[%d, %s)",
@@ -2652,17 +2654,25 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             return 0, 0
         if not isinstance(self._raiden_manager, RaidenOffloadingManager):
             return 0, 0
+        do_remote = (
+            self._has_store_chunk_range() and self._raiden_manager.remote_touch_enabled
+        )
+        if not self._queued_mru_local and not do_remote:
+            return 0, 0
         found = self._prefix_offload_keys(request, 0)
         if found is None or not found[1]:
             return 0, 0
         tokens_per_chunk, all_keys = found
-        local_start = max(num_local_tokens // tokens_per_chunk, self._store_chunk_min)
-        local_keys = all_keys[local_start : self._store_chunk_max]
-        local_touched = (
-            self._raiden_manager.touch_local_resident(local_keys) if local_keys else 0
-        )
+        local_touched = 0
+        if self._queued_mru_local:
+            local_start = max(
+                num_local_tokens // tokens_per_chunk, self._store_chunk_min
+            )
+            local_keys = all_keys[local_start : self._store_chunk_max]
+            if local_keys:
+                local_touched = self._raiden_manager.touch_local_resident(local_keys)
         remote_sent = 0
-        if self._has_store_chunk_range() and self._raiden_manager.remote_touch_enabled:
+        if do_remote:
             remote_keys = list(all_keys[: self._store_chunk_min])
             if self._store_chunk_max is not None:
                 remote_keys.extend(all_keys[self._store_chunk_max :])
