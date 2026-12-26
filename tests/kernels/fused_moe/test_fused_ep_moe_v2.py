@@ -932,8 +932,10 @@ def test_fp4_prefill_trimmed_block512_tracks_dense_reference(
         fused_calls.append((args[0].shape[0], kwargs.get("logical_intermediate_size")))
         return real_fused(*args, **kwargs)
 
-    kernel._BUILD_CACHE.clear()
-    layer._LAYER_SM_CACHE.clear()
+    # The cache keys do not include the ladder, so keep this build out of the
+    # process-wide caches.
+    monkeypatch.setattr(kernel, "_BUILD_CACHE", {})
+    monkeypatch.setattr(layer, "_LAYER_SM_CACHE", {})
     monkeypatch.setattr(kernel, "expert_ffn_blockscale_fused", spy)
     out = fused_ep_moe_v2(x, *weights, *scales_in, gating, sharded_plan=True, **common)
     assert set(fused_calls) == {(rows, logical_inter) for rows in (32, 64, 96, 128)}
