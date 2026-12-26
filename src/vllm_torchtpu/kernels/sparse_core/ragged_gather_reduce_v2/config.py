@@ -97,6 +97,10 @@ class Config:
         # plain TC gather-reduce beats routing through SparseCore and HBM.
         if get_sparse_core_info(self.tpu_info) is None:
             return True
+        # No column split leaves at most one row partition per SIMD lane (a
+        # hidden size such as 2816 = 128 x 22 splits into only 2 columns).
+        if self.num_tot_cores // self.num_column_partitions > self.sc_info.num_lanes:
+            return True
         vmem_capacity_threshold = self.tpu_info.vmem_capacity_bytes * 0.6
         source_size = self.source_rows * self.hidden_size * self.in_dtype_bytes
         # TODO: Improve fallback calculation logic.
