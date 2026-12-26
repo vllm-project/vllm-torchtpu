@@ -584,15 +584,37 @@ def test_color_input_hbm_emits_tpu_coloring_hint():
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("rows,expect_hint", [(2048, True), (128, False), (288, False)])
-def test_pin_router_inputs_emits_hints_only_for_prefill(rows, expect_hint):
-    """Router memory coloring hints fire on prefill and stay a no-op on decode."""
+@pytest.mark.parametrize(
+    "rows,h_space,w_space,expected",
+    [
+        (2048, -1, -1, []),
+        (2048, 0, -1, ["x_hbm"]),
+        (2048, 1, -1, ["x_vmem"]),
+        (2048, -1, 0, ["w_hbm"]),
+        (2048, -1, 1, ["w_vmem"]),
+        (2048, 0, 1, ["x_hbm", "w_vmem"]),
+        (128, 0, 1, []),
+        (288, 0, 1, []),
+    ],
+)
+def test_pin_router_inputs_hints_each_input_only_for_prefill(
+    monkeypatch, rows, h_space, w_space, expected
+):
+    """Each input gets the hint its own space asks for; decode gets none."""
     from jax import export
     from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
 
-    from vllm_torchtpu.models.vllm.deepseek_v41.v2.sparse_mqa_indexer import (
-        _pin_router_inputs,
-    )
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import sparse_mqa_indexer as smi
+
+    hinted = []
+    for space in ("hbm", "vmem"):
+        real = getattr(smi, f"_color_input_{space}")
+
+        def spy(a, real=real, space=space):
+            hinted.append(("w_" if a.shape[0] == 384 else "x_") + space)
+            return real(a)
+
+        monkeypatch.setattr(smi, f"_color_input_{space}", spy)
 
     mesh = AbstractMesh(
         (1,),
@@ -602,14 +624,15 @@ def test_pin_router_inputs_emits_hints_only_for_prefill(rows, expect_hint):
     )
     with use_abstract_mesh(mesh):
         exported = export.export(
-            jax.jit(lambda x, w: _pin_router_inputs(x, w, 0, 1, 2048)),
+            jax.jit(lambda x, w: smi._pin_router_inputs(x, w, h_space, w_space, 2048)),
             platforms=("tpu",),
         )(
             jax.ShapeDtypeStruct((rows, 5120), jnp.bfloat16),
             jax.ShapeDtypeStruct((384, 5120), jnp.bfloat16),
         )
+    assert hinted == expected
     mlir = exported.mlir_module()
-    assert ('xla_coloring_hint = "true"' in mlir) is expect_hint
+    assert mlir.count('xla_coloring_hint = "true"') == len(expected)
 
 
 @pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU coloring hint")

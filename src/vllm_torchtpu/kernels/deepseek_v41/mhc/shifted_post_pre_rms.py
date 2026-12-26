@@ -129,6 +129,7 @@ def shifted_post_pre_rms(
         assert row_start >= 0 and row_start + t <= t_total
         assert x.ndim == 2 and x.shape[0] == t
     else:
+        assert row_start == 0, "row_start needs row_count"
         assert x.ndim == 2 and x.shape[0] >= t
     if return_fp8:
         assert norm_weight is not None and t % 128 == 0
@@ -595,6 +596,8 @@ def shifted_post_pre_rms(
         pltpu.VMEM((*g.shape[:-1], t), g.dtype) for g in gate_args
     )
     out_in = () if out_buffers_in is None else tuple(out_buffers_in)
+    assert len(out_in) in (0, 5), "out_buffers_in takes all five carry buffers"
+    assert out_buffers_in is None or out_in
     gate_pad_shapes = tuple(
         pltpu.VMEM((*g.shape[:-1], gate_tokens), g.dtype) for g in gate_args
     )

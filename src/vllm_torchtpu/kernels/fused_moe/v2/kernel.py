@@ -163,20 +163,13 @@ def input_slots_for(input_key, rows_alloc):
     return slots if rows_alloc >= min_rows else OUT_PARITIES
 
 
-def tile_height_rungs(tile_m, rows_alloc=None, g_local=None, ep=None):
-    """The ascending static tile heights a build emits, ending at tile_m.
+def _height_ladder(tile_m):
+    """Equally spaced static tile heights ending at tile_m.
 
-    Equally spaced so that a tail tile's rounding-up waste is bounded by one
-    step. A tile height must be a whole number of ROWBLK -- it is the unit
-    every commit offset is in -- so a tile_m that does not divide into whole
-    ROWBLK steps keeps the single full height it had.
-
-    The height ladder is enabled for every build whose tile_m divides cleanly
-    into ROWBLK steps (prefill and decode alike) so short tail tiles avoid
-    wasted compute. `rows_alloc`, `g_local`, and `ep` are retained as optional
-    parameters for compatibility with existing callers and tests.
+    A tile height must be a whole number of ROWBLK -- it is the unit every
+    commit offset is in -- so a tile_m that does not divide into whole ROWBLK
+    steps keeps the single full height.
     """
-    del rows_alloc, g_local, ep
     rungs = envs.MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE or HEIGHT_RUNGS
     step = tile_m // rungs
     if rungs < 2 or step % ROWBLK or step * rungs != tile_m:
@@ -184,24 +177,44 @@ def tile_height_rungs(tile_m, rows_alloc=None, g_local=None, ep=None):
     return tuple(range(step, tile_m + 1, step))
 
 
+def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
+    """The ascending static tile heights a build emits, ending at tile_m.
+
+    Equally spaced so that a tail tile's rounding-up waste is bounded by one
+    step. A tile height must be a whole number of ROWBLK -- it is the unit
+    every commit offset is in -- so a tile_m that does not divide into whole
+    ROWBLK steps keeps the single full height it had.
+
+    Only a TAIL tile is short, so the rungs pay in proportion to the share of
+    tiles that are tails, while their cost -- a copy of the FFN body in the
+    program text per rung -- is paid by every tile. A build gets them only
+    where a routed expert is expected to fit inside one tile, which is where
+    every tile is the tail: `rows_alloc` bounds the shard slab for the case
+    of every routed row landing on one shard, so `ep` shards' worth of it is
+    what a shard's `g_local` experts actually expect to hold.
+
+    """
+    if rows_alloc > ep * g_local * tile_m:
+        return (tile_m,)
+    return _height_ladder(tile_m)
+
+
 def density_choices(
     tile_m, rows_alloc, g_local, ep, occupied_slots=None, density_rows_alloc=None
 ):
     """(tile height rungs, push_from_vmem) for a build.
 
-    The tile height ladder is always enabled when `tile_m` divides cleanly
-    into `ROWBLK` steps; only `push_from_vmem` depends on density, assuming a
-    shard's rows spread over the slots that can hold them (`occupied_slots`
-    when given, since an expert layout's staging slots never hold rows, else
-    all `g_local`). Counting empty slots would make experts look sparser than
-    they are and pick the VMEM push for loads whose hot experts carry several
-    tiles.
+    Both assume a shard's rows spread over the slots that can hold them:
+    `occupied_slots` when given (an expert layout's staging slots never hold
+    rows), else all `g_local`. Counting empty slots would make experts look
+    sparser than they are and pick the full height ladder and the VMEM push
+    for loads whose hot experts carry several tiles.
 
     `density_rows_alloc` is the slab the same token bucket gets without the
     layout's extra slots. The real slab carries alignment padding for every
-    physical slot, and at a bucket whose routed rows sit on the one-tile-per-
-    expert bound that padding alone would flip `push_from_vmem`; with both
-    given, a placed build makes the same push choice as the unplaced build.
+    physical slot, and at a bucket whose routed rows sit exactly on the
+    one-tile-per-expert bound that padding alone would flip the ladder; with
+    both given, a placed build makes the choices the unplaced build makes.
     """
     g_rows = g_local if occupied_slots is None else min(occupied_slots, g_local)
     rows = (
@@ -533,8 +546,8 @@ def expert_ffn_blockscale_fused(
     reduces cross-lane max reductions to two per tile, and optionally pairs
     a partial tail K-block across two adjacent down output chunks.
 
-    Returns `(wire_rows, wire_scales)` matching `wire_row_and_scale` (where
-    `wire_scales` is None when `wire_dtype` is not FP8). When `w1s_tile` /
+    Returns `(wire_rows, wire_scales)` matching `wire_row_and_scale`: a wire
+    that is not FP8 gets a `[rows, 1]` float32 scale of ones. When `w1s_tile` /
     `w2s_tile` are supplied in place of `w1s_blocks` / `w2s_blocks`, each
     reader `fn(b0, sz, n0, n1)` must return a `[sz, n1 - n0]` scale slice
     starting at block `b0`, and the `*_override` dimensions are required.
@@ -1060,6 +1073,11 @@ def _build_fused_ep_moe_kernel(
     prefill_fp4 = (
         rhs_packed4 and not push_from_vmem and inter % host.HIDDEN_LANE_BLOCK == 0
     )
+    # This path also takes the height ladder on dense buckets, where its short
+    # tail tiles save more than the extra program text costs. That was timed on
+    # DeepSeek-V4.1 prefill only, so every other dense build keeps one height.
+    if prefill_fp4:
+        height_rungs = _height_ladder(tile_m)
     trim_w1_cols = (
         w1_last_valid_column if (prefill_fp4 and trim_gate_up_padding) else None
     )

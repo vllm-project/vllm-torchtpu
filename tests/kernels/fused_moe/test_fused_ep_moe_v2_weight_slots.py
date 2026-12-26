@@ -537,13 +537,13 @@ def test_staging_slots_get_the_unplaced_density_choices(logical, slots, tokens):
 def test_the_unplaced_slab_decides_at_the_one_tile_bound():
     """At 8 x 48 x 128 = 49,152 rows the unplaced slab sits on the bound and
     the placed one (49,280) just past it: occupied slots alone would flip
-    `push_from_vmem`; the unplaced slab keeps the unplaced build's choice."""
+    both choices; the unplaced slab keeps the unplaced build's."""
     plain = kernel.density_choices(DENSITY_TILE_M, 49152, 48, DENSITY_EP)
     assert plain == ((32, 64, 96, 128), True)
     occupied_only = kernel.density_choices(
         DENSITY_TILE_M, 49280, 56, DENSITY_EP, occupied_slots=48
     )
-    assert occupied_only == ((32, 64, 96, 128), False)
+    assert occupied_only == ((128,), False)
     both = kernel.density_choices(
         DENSITY_TILE_M,
         49280,
@@ -717,8 +717,8 @@ def test_kernels_make_their_density_choices_from_the_density_inputs(
 ):
     """The 1024-token bucket at EP8, 48 logical experts in 56 slots: counting
     the staging slots puts the placed slab (49,792 rows) under the one-tile
-    bound, which flips `push_from_vmem` to VMEM; the density inputs keep the
-    unplaced build's HBM-slab choice (height rungs stay enabled either way)."""
+    bound, which takes the full height ladder and ships from VMEM; the density
+    inputs keep the unplaced build's choices, full tiles and the HBM slab."""
     info = module.pltpu.get_tpu_info_for_chip(module.pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(module.pltpu, "get_tpu_info", lambda: info)
     placed, unplaced = _slab(8192, 56), _slab(8192, 48)
@@ -741,8 +741,8 @@ def test_kernels_make_their_density_choices_from_the_density_inputs(
         density_rows_alloc=unplaced,
         **extra,
     )
-    assert calls == [((128, placed, 56, 8, 48, unplaced), ((32, 64, 96, 128), False))]
-    assert kernel.density_choices(128, unplaced, 48, 8) == ((32, 64, 96, 128), False)
+    assert calls == [((128, placed, 56, 8, 48, unplaced), ((128,), False))]
+    assert kernel.density_choices(128, unplaced, 48, 8) == ((128,), False)
     assert kernel.density_choices(128, placed, 56, 8) == ((32, 64, 96, 128), True)
 
 
@@ -835,6 +835,84 @@ def test_fused_epilogue_vmem_estimate_fits_nbuf3_on_tpu7x():
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "weight_format,rhs_qb,laddered",
+    [(host.WeightFormat.FP4, 64, True), (host.WeightFormat.FP8, None, False)],
+    ids=["fp4", "fp8"],
+)
+def test_only_dense_fp4_builds_take_the_height_ladder(
+    monkeypatch, weight_format, rhs_qb, laddered
+):
+    """A dense bucket keeps one tile height unless it is an FP4 prefill build."""
+    info = kernel.pltpu.get_tpu_info_for_chip(kernel.pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(kernel.pltpu, "get_tpu_info", lambda: info)
+    ladders = []
+    real = kernel._height_ladder
+
+    def spy(tile_m):
+        ladders.append(real(tile_m))
+        return ladders[-1]
+
+    monkeypatch.setattr(kernel, "_height_ladder", spy)
+    assert kernel.density_choices(128, 512, 2, 1) == ((128,), False)
+    assert ladders == []
+    kernel._build_fused_ep_moe_kernel(
+        g_local=2,
+        capacity=128,
+        hidden=1024,
+        inter=256,
+        ep=1,
+        weight_format=weight_format,
+        **({} if rhs_qb is None else {"rhs_qb": rhs_qb}),
+        ragged_rows_alloc=512,
+    )
+    assert ladders == ([(32, 64, 96, 128)] if laddered else [])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "weight_format,groups,error,message",
+    [
+        (host.WeightFormat.BF16, None, ValueError, "quantized-activation"),
+        (host.WeightFormat.FP8, ((0, 1),), NotImplementedError, "multi-rank"),
+    ],
+    ids=["bf16", "replica_groups"],
+)
+def test_split_routed_compute_refuses_what_it_cannot_run(
+    weight_format, groups, error, message
+):
+    """A two-slab `routed` needs quantized activations and one-rank groups."""
+    import jax
+
+    ep, tokens, hidden, inter, experts = 2, 256, 256, 128, 4
+    mesh = types.SimpleNamespace(axis_names=("ep",), shape={"ep": ep})
+    dtype = host.weight_form(weight_format).weight_dtype
+    scales = (None, None)
+    if weight_format == host.WeightFormat.FP8:
+        scales = (
+            jax.ShapeDtypeStruct((experts, 2 * inter), jnp.float32),
+            jax.ShapeDtypeStruct((experts, hidden), jnp.float32),
+        )
+    with pytest.raises(error, match=message):
+        v2_layer.fused_ep_moe_v2(
+            jax.ShapeDtypeStruct((tokens, hidden), jnp.bfloat16),
+            jax.ShapeDtypeStruct((experts, hidden, 2 * inter), dtype),
+            jax.ShapeDtypeStruct((experts, inter, hidden), dtype),
+            *scales,
+            jax.ShapeDtypeStruct((tokens, experts), jnp.float32),
+            topk=2,
+            renormalize=True,
+            mesh=mesh,
+            capacity=128,
+            weight_format=weight_format,
+            sharded_plan=True,
+            token_replica_groups=groups,
+            stage="compute",
+            routed=(None,) * 4,
+        )
+
+
+@pytest.mark.cpu_test
 def test_to_slots_pallas_threshold_and_routing_window():
     """Pairs >= threshold use moe_v2_to_slots; smaller batches stay vectorized."""
     import jax
@@ -854,3 +932,72 @@ def test_to_slots_pallas_threshold_and_routing_window():
     assert "moe_v2_to_slots" not in _ir(1023, topk=4)  # 4092 < 4096
     assert "moe_v2_to_slots" in _ir(1024, topk=4)  # 4096 >= 4096
     assert "moe_v2_to_slots" in _ir(2048, topk=6)
+
+
+@pytest.mark.parametrize(
+    "hidden,inter,phase",
+    [
+        # DeepSeek-V4.1: the down phase is the larger one.
+        (
+            5120,
+            2560,
+            [
+                ("down_bf16", (128, 5120), jnp.bfloat16),
+                ("wire_rows", (128, 5120), host.FP8),
+            ],
+        ),
+        # A wide `inter`: the gate/up chunks outweigh the down projection.
+        (2048, 6144, [("mid_chunks", (128, 6144), jnp.bfloat16)]),
+    ],
+    ids=["down", "gate_up"],
+)
+def test_fused_epilogue_vmem_estimate_counts_the_larger_phase(hidden, inter, phase):
+    """An undercount still fits nbuf=3, so pin the list itself."""
+    chunk = kernel.FP4_OUTPUT_CHUNK
+    arrays = host.vmem_tile_body_arrays(
+        128,
+        hidden,
+        inter,
+        weight_format=host.WeightFormat.FP4,
+        rhs_qb=512,
+        fused_epilogue=True,
+        fp4_output_chunk=chunk,
+    )
+    assert arrays == [
+        ("mid_q", (128, inter), host.FP8),
+        ("acc_chunks", (4, 128, chunk), jnp.float32),
+        ("widened_weight_block", (host.WIDENED_BLOCK_BUFFERS, 512, chunk), host.FP8),
+        *phase,
+    ]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("inter,fused", [(192, False), (256, True)])
+def test_builder_fuses_the_epilogue_only_for_lane_aligned_inter(
+    monkeypatch, inter, fused
+):
+    """rhs_qb=64 admits an `inter` that is not a multiple of 128; that HBM-slab
+    build has to keep the unfused epilogue."""
+    info = kernel.pltpu.get_tpu_info_for_chip(kernel.pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(kernel.pltpu, "get_tpu_info", lambda: info)
+    seen = []
+    real = host.fit_weight_slots
+
+    def fit(*args, **kwargs):
+        seen.append(kwargs["fused_epilogue"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(host, "fit_weight_slots", fit)
+    g_local, rows_alloc = 2, 512
+    assert not kernel.density_choices(128, rows_alloc, g_local, 1)[1]
+    kernel._build_fused_ep_moe_kernel(
+        g_local=g_local,
+        capacity=128,
+        hidden=1024,
+        inter=inter,
+        ep=1,
+        weight_format=host.WeightFormat.FP4,
+        rhs_qb=64,
+        ragged_rows_alloc=rows_alloc,
+    )
+    assert seen and set(seen) == {fused}
