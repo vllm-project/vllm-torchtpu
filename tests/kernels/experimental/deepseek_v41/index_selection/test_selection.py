@@ -356,6 +356,7 @@ def test_select_topk_blocks_publishing(monkeypatch, mode):
         200,
         from_scores=lambda *a, **kw: pytest.fail("should use stream_select"),
         blocks=blocks,
+        scheduling_group_slot=7,
     )
     if blocks is None:
         assert isinstance(result, jax.Array)
@@ -368,10 +369,14 @@ def test_select_topk_blocks_publishing(monkeypatch, mode):
     expected_lengths[-1] = 0
 
     if mode == "streaming_blocks":
+        from vllm_torchtpu.kernels import scheduling_groups
+
         assert fused_calls == []
         assert len(score_calls) == 2
         assert len(publish_calls) == 2
-        assert publish_calls[0]["group"] is not None
+        assert publish_calls[0]["group"] == scheduling_groups.slot_scheduling_group_ids(
+            7, 1
+        )
         assert streaming_calls[0] == publish_calls[0]["group"]
         assert publish_calls[1]["group"] is None
         for call in publish_calls:
@@ -400,6 +405,7 @@ def test_select_topk_blocks_publishing(monkeypatch, mode):
         assert call["topk"] == 4
         assert call["width"] == 200
         assert call["query_size"] == 6
+        assert call["scheduling_group_slot"] == 7
         expected_tokens = np.column_stack(
             (
                 np.arange(tokens),

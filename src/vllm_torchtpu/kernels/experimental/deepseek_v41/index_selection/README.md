@@ -39,7 +39,8 @@ records to BF16 via `fp8_wire.dequantize_to_bf16`.
 | `blocks is None`, `narrow_prefill=True`, `unordered=True`, TPU, `can_tile_prefill`, no trailing padding, `lengths.max() <= tile_width` | Narrowed prefill tile | Calls `select_width(tile_width, chunk)` so single-tile contexts score only one K tile. |
 | `stream_select` (`unordered=True`, `topk <= width`, `streaming_topk.is_supported(capacity, topk, ...)`) and `fused_score_topk.is_supported(...)` | Persistent TC+SC `fused_score_topk` | Co-schedules TC scoring and SC block top-k/publication over a bounded `<= 512 MiB` combined `scores_ring` + `maxima_ring` HBM ring. Skips `finalize` when `can_skip_short_rows` is true. |
 | `stream_select` true, outside `fused_score_topk` envelope, `use_pipeline` true (`chunk_rows <= rows`, `tokens % chunk_rows == 0`, aligned or `blocks` set) | Pipelined `dense_logits_v2` + `streaming_topk` (+ `blocks.publish`) | Unwraps `fp8_paged_mqa_logits` inside `pipeline_score_topk` with shared `_scheduling_group_id` tags, optional longest-wave-first `tile_order` for 2-3 decode tiles, and `finalize`. |
-| All other shapes (`unordered=False`, `topk > width`, `streaming_topk` unsupported, or `use_pipeline=False`) | Serial `dense_logits_v2` + `from_scores` | Runs `pipeline_score_topk(..., bounded=False, serial=True)` over padded score tiles, then slices outputs back to `[:tokens]`. |
+| `stream_select` true, outside `fused_score_topk` envelope, `use_pipeline` false (e.g., `chunk_rows > rows`, `tokens % chunk_rows != 0`, or `blocks is None` with serial padding and `chunk_rows % query_tile != 0`) | Serial `dense_logits_v2` + `streaming_topk` (+ `blocks.publish`) | Runs `pipeline_score_topk(..., bounded=False, serial=True)` over padded score tiles, slices outputs back to `[:tokens]`, and does not call `finalize`. |
+| `not stream_select` (`unordered=False`, `topk > width`, or `streaming_topk` unsupported) | Serial `dense_logits_v2` + `from_scores` | Runs `pipeline_score_topk(..., bounded=False, serial=True)` over padded score tiles, slices outputs back to `[:tokens]`, and does not call `finalize`. |
 
 ## Callback Contracts
 
@@ -51,12 +52,12 @@ records to BF16 via `fp8_wire.dequantize_to_bf16`.
   - Returns `(indices, published)` where `indices` has shape `[tile_rows, min(topk, width)]` (`int32`, `-1` for padding) and `published` has shape `[tile_rows, blocks.count]` (`int32`, `-1` for padding) when `blocks is not None`, or `None` otherwise. `select_topk_indices` does not run `finalize` on this path, so `from_scores` owns short-row and invalid-row handling.
 
 - `blocks: TileBlocks(count, block_size, publish)` and `blocks.publish(scores, row_lengths, count, block_size, unordered, *, scheduling_group_id=None) -> jax.Array`
-  - Called only on the pipelined `streaming_topk` fallback path; the fused TC+SC path publishes candidate blocks inside SparseCore without invoking `blocks.publish`.
+  - Called on both the pipelined and serial `streaming_topk` fallback paths (whenever `stream_select` is true outside `fused_score_topk`); the fused TC+SC path publishes candidate blocks inside SparseCore without invoking `blocks.publish`.
   - `scores`: `float32[tile_rows, capacity]` (`visible_only=True`).
   - `row_lengths`: `int32[tile_rows]` clipped to `[0, width]`, `0` for invalid requests.
   - `count`, `block_size`, `unordered`: `blocks.count`, `blocks.block_size`, and the caller's `unordered` flag.
   - `scheduling_group_id`: optional group ID shared with the tile's `streaming_topk` call and the next tile's score call so XLA overlaps TC and SC.
-  - Returns `int32[tile_rows, count]` of logical block IDs (`-1` padding); `select_topk_indices` masks invalid-request rows to `-1` in `finalize`.
+  - Returns `int32[tile_rows, count]` of logical block IDs (`-1` padding). On the pipelined path, `select_topk_indices` masks invalid-request rows to `-1` in `finalize`; on the serial `stream_select` path, `finalize` is skipped, so `blocks.publish` must emit `-1` for zero-length/invalid rows.
 
 ## Coexistence & Legacy `indexer/` Removal
 

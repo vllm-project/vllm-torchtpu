@@ -131,6 +131,9 @@ def test_selection_and_ring_plan_bounds_combined_ring_hbm_and_matches_dense_plan
         256, 524288, 512, 8, 2048, 6, layout
     )
     assert plan_512k is not None and plan_512k.wrap and plan_512k.ring_rows == 224
+    assert plan_512k.sp == fused_score_topk._sc_plan(
+        info, 256, plan_512k.capacity, 512, plan_512k.sel_block, 8, 2048, 2048, True
+    )
     # 144 rows @ 1M wraps to 96 rows (432 MiB combined instead of 576 MiB).
     plan_1m = fused_score_topk._selection_and_ring_plan(
         144, 1048576, 512, 8, 2048, 6, layout

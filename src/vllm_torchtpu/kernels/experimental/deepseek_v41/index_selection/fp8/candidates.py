@@ -623,6 +623,13 @@ def gather_candidate_keys(
             f"physical_block_ids width {physical_block_ids.shape[1]} must be a "
             f"multiple of {per_page} for block={block}"
         )
+    max_bank_rows = max((bank.shape[0] for bank in banks), default=0)
+    if max_bank_rows * per_page >= 1 << 31:
+        raise ValueError(
+            f"Candidate gather bank rows {max_bank_rows} exceed int32 index "
+            f"limit for block={block} (per_page={per_page}, "
+            f"max_rows={(1 << 31) // per_page - 1})"
+        )
     info = plsc.get_sparse_core_info()
     lanes, units = info.num_lanes, info.num_cores * info.num_subcores
     config = PAGED_MQA_FRAGMENT_GATHER_CONFIG.get((block, layout.page_size, len(banks)))

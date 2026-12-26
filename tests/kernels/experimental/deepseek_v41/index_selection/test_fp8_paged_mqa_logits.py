@@ -121,6 +121,36 @@ def test_native_write_and_read_fp8_records_round_trip(page_size):
     )
 
 
+def test_native_write_and_read_fp8_records_high_row_offset():
+    """Global row base >= 2**24 avoids int32 base * PAGE_RECORDS overflow."""
+    rng = np.random.default_rng(23)
+    page_offset = 1 << 24
+    layout = PackedFP8Layout(1, page_offset=page_offset, page_size=128)
+    records = jnp.asarray([-1, 128, 0, 17, 127], jnp.int32)
+    keys = jnp.asarray(rng.standard_normal((records.size, 128)), jnp.bfloat16)
+    bank1_init = jnp.zeros((PAGE_ROWS, PAGE_RECORDS), jnp.int32)
+
+    @jax.jit
+    def run(bank1, recs, k):
+        bank0 = jnp.broadcast_to(jnp.int32(0), (page_offset, PAGE_RECORDS))
+        updated = cache._write_fp8_records_native((bank0, bank1), recs, k, layout)
+        # Reuse the broadcast zero bank0 for read so XLA eliminates the 8 GiB
+        # bank0 without materializing the dead scatter on bank0.
+        decoded = cache.read_fp8_records((bank0, updated[1]), recs, layout)
+        return updated[1], decoded
+
+    actual_bank1, actual_read = run(bank1_init, records, keys)
+    ref_layout = PackedFP8Layout(1, page_offset=0, page_size=128)
+    (ref_bank,) = cache._write_fp8_records_native(
+        (bank1_init,), records, keys, ref_layout
+    )
+    ref_read = cache.read_fp8_records((ref_bank,), records, ref_layout)
+    np.testing.assert_array_equal(actual_bank1, ref_bank)
+    np.testing.assert_array_equal(actual_read, ref_read)
+    np.testing.assert_array_equal(actual_read[:2], 0)
+    assert np.any(np.asarray(actual_read[2:], np.float32) != 0)
+
+
 @pytest.mark.parametrize(
     "qsl,lengths,q_tile,expected",
     [
@@ -647,6 +677,62 @@ def test_gathered_pair_logits_across_banks(page_size, block):
         visible = physical[begin : int(lengths[row])]
         expected[row, : len(visible)] = np.asarray(decoded[visible, 0])
     np.testing.assert_array_equal(scores, expected)
+
+
+@pytest.mark.tpu_test
+def test_gather_candidate_keys_multi_pair_prefetch_wraparound():
+    """Exercise gather prefetch and write(future - buffers, wait=True) slot reuse."""
+    _require_tpu_v7()
+    block, page_size, num_pairs = 8, 128, 4
+    per_query = 16384 // block
+    width = 2 * per_query * block
+    layout = PackedFP8Layout(width // page_size, page_size=page_size)
+    rng = np.random.default_rng(101)
+    tables = np.stack(
+        [rng.permutation(layout.pages).astype(np.int32) for _ in range(num_pairs)]
+    )
+    values = jnp.asarray(rng.uniform(0.25, 2, (width, 128)), jnp.bfloat16)
+    pool, _ = _pack(values, layout)
+    banks = tuple(jnp.split(jnp.asarray(pool), 2))
+    ids = jnp.arange(per_query, dtype=jnp.int32)
+    starts = [per_query - 15 - 3 * pair for pair in range(num_pairs)]
+    pair_candidates = jnp.stack([row for start in starts for row in (ids, ids + start)])
+    requests = jnp.repeat(jnp.arange(num_pairs, dtype=jnp.int32), 2)
+    # 4 live pairs * 4096 blocks / (32 * 64) = 8 active_steps > buffers = 4.
+    keys, logical, offsets, valid, spans = candidates.prepare_candidate_keys(
+        banks,
+        jnp.asarray(tables),
+        pair_candidates,
+        requests,
+        (layout.pages, layout.page_stride, 0, page_size),
+        block,
+        width,
+    )
+    np.testing.assert_array_equal(valid, np.ones(2 * num_pairs, dtype=bool))
+    np.testing.assert_array_equal(
+        offsets,
+        [*range(0, 2 * num_pairs + 1, 2), *([2 * num_pairs] * num_pairs)],
+    )
+    np.testing.assert_array_equal(logical, pair_candidates)
+    expected_spans = [
+        span for start in starts for span in ([0, start], [start, per_query - start])
+    ]
+    np.testing.assert_array_equal(spans, expected_spans)
+    src = (
+        pool.reshape(-1, PAGE_ROWS, page_size)
+        .transpose(0, 2, 1)
+        .reshape(width, PAGE_ROWS)
+    )
+    rows_per_group = width // PAGE_RECORDS * PAGE_ROWS
+    for pair, start in enumerate(starts):
+        end = (start + per_query) * block
+        tokens = np.arange(end)
+        physical = tables[pair, tokens // page_size] * page_size + tokens % page_size
+        packed = keys[pair * rows_per_group : (pair + 1) * rows_per_group].reshape(
+            -1, PAGE_ROWS, PAGE_RECORDS
+        )
+        fields = packed.transpose(0, 2, 1).reshape(width, PAGE_ROWS)
+        np.testing.assert_array_equal(fields[:end], src[physical])
 
 
 @pytest.mark.parametrize("resident", [True, False])

@@ -191,6 +191,34 @@ def test_gather_rejects_invalid_geometry(block, width, error):
 
 
 @pytest.mark.parametrize(
+    "block,bank_rows",
+    [(8, 1 << 27), (16, 1 << 28)],
+)
+def test_gather_rejects_bank_rows_overflowing_int32(block, bank_rows):
+    """Banks where bank_rows * per_page >= 2**31 fail fast before int32 wrap."""
+    small = jax.ShapeDtypeStruct((33, 128), jnp.int32)
+    large = jax.ShapeDtypeStruct((bank_rows, 128), jnp.int32)
+    ids = jax.ShapeDtypeStruct((1, 128 // block), jnp.int32)
+    offsets = jax.ShapeDtypeStruct((2,), jnp.int32)
+    layout = PackedFP8Layout(1, page_size=256)
+
+    with pytest.raises(ValueError, match=f"bank rows {bank_rows}"):
+        jax.eval_shape(
+            lambda b0, b1, phys, offs: candidates.gather_candidate_keys(
+                (b0, b1),
+                phys,
+                offs,
+                block=block,
+                layout=layout,
+            ),
+            small,
+            large,
+            ids,
+            offsets,
+        )
+
+
+@pytest.mark.parametrize(
     "vmem_bytes,match",
     [
         (200_000, "Candidate gather buffer does not fit SparseCore VMEM"),
