@@ -1332,6 +1332,8 @@ def sparse_mla_attention_dcp(
     interleave_size: int,
     dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
     sparsecore_gather_ring: bool = True,
+    tq_tables: tq.TQTables | None = None,
+    tq_prerotated: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Sparse MLA attention over a DCP position-sharded latent cache.
 
@@ -1414,11 +1416,12 @@ def sparse_mla_attention_dcp(
         P(dcp_axis_name, None),  # partial lse
     )
     dequant_scale = float(k_scale) if k_scale is not None else 1.0
-    if (
-        nope_spec.token_bytes
-        != kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES
-    ):
-        raise NotImplementedError("TurboQuant sparse MLA does not support DCP yet.")
+    use_tq = tq_tables is not None
+    if use_tq != (nope_spec.token_bytes == tq.MLA_TQ_NOPE_BYTES):
+        raise ValueError(
+            "TurboQuant sparse_mla_attention_dcp requires matching tq_tables "
+            "and narrow NoPE cache spec."
+        )
     # One cache_layout below governs both caches, so they must agree.
     if nope_spec.layout is not rope_spec.layout:
         raise ValueError(
@@ -1442,6 +1445,10 @@ def sparse_mla_attention_dcp(
         query_start_loc_,
         request_distribution_,
     ):
+        if tq_tables is not None:
+            kv_c_normed, k_pe = _tq_pack_sparse_mla_latent(kv_c_normed, k_pe, tq_tables)
+            if not tq_prerotated:
+                ql_nope = _tq_rotate(ql_nope, tq_tables)
         kv_cache_nope, kv_cache_rope = sparse_mla_write_kv_shard(
             kv_cache_nope,
             kv_cache_rope,
@@ -1506,13 +1513,17 @@ def sparse_mla_attention_dcp(
             # Ranks own ~topk/dcp of each row: a static top-k width with an
             # exact in-kernel overflow pass for the rows that need more.
             topk_cap=topk_cap,
+            turboquant=use_tq,
             **chunk_kwargs,
             **gather_kwargs,
             **split_kwargs,
         )
         lse = jnp.where(owns[:, None], lse, -jnp.inf)
         # Drop the rope tail: only the nope part is the MLA value (P @ latent).
-        return (kv_cache_nope, kv_cache_rope, output[..., : ql_nope.shape[-1]], lse)
+        output = output[..., : ql_nope.shape[-1]]
+        if tq_tables is not None and not tq_prerotated:
+            output = _tq_rotate(output, tq_tables)
+        return (kv_cache_nope, kv_cache_rope, output, lse)
 
     return jax.jit(
         shard_map.shard_map(

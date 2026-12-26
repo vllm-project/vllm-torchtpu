@@ -112,18 +112,29 @@ def check_turboquant_sparse_mla_config(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     if parallel.prefill_context_parallel_size > 1:
         raise NotImplementedError("TurboQuant KV cache does not support PCP.")
-    if parallel.decode_context_parallel_size > 1:
-        raise NotImplementedError("TurboQuant KV cache does not support DCP.")
     _clear_boundary_skip_layers(cache_config, model_config)
     if cache_config.kv_cache_dtype_skip_layers:
         raise NotImplementedError(
             "TurboQuant on TPU does not support kv_cache_dtype_skip_layers."
         )
-    if (
-        vllm_config.kv_transfer_config is not None
-        or getattr(cache_config, "kv_offloading_size", None) is not None
-    ):
+    if getattr(cache_config, "kv_offloading_size", None) is not None:
         raise NotImplementedError(
-            "TurboQuant sparse MLA does not support kv_transfer_config / "
-            "kv_offloading_size / Raiden yet."
+            "TurboQuant sparse MLA does not support kv_offloading_size yet."
         )
+    kv_transfer = vllm_config.kv_transfer_config
+    if kv_transfer is not None:
+        from vllm_torchtpu.distributed.kv_transfer.connector_names import (
+            RAIDEN_PD_CONNECTOR_NAMES,
+            kv_connector_names,
+        )
+
+        unsupported = [
+            name
+            for name in kv_connector_names(kv_transfer)
+            if name not in RAIDEN_PD_CONNECTOR_NAMES
+        ]
+        if unsupported:
+            raise NotImplementedError(
+                "TurboQuant sparse MLA only supports Raiden P/D KV transfer "
+                f"({RAIDEN_PD_CONNECTOR_NAMES}); got {unsupported}."
+            )

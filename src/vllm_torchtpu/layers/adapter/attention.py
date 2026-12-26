@@ -2594,16 +2594,10 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
 
         return mla_impl
 
-    def _build_sparse_mla_op(self, layer: Any):
-        from vllm_torchtpu.layers.core.attention_interface import sparse_mla_attention
-
-        vllm_context = get_vllm_model_wrapper_context()
-        gather_ring = sparse_mla_sc_gather_ring(
-            cast("VllmConfig | None", vllm_context.vllm_config)
-        )
-
-        # Per-tensor fp8 dequant scale for the packed nope cache -- the
-        # same checkpoint k_scale the dense path uses.
+    def _sparse_mla_tq_params(
+        self, layer: Any
+    ) -> tuple[float | None, turboquant.TQTables | None]:
+        """Return `(k_scale, tq_tables)` shared by unsharded and DCP sparse MLA ops."""
         k_scale = None
         if layer.kv_cache_quantized_dtype is not None or self._is_turboquant(layer):
             _, k_scale, _ = self._get_kv_scales(layer)
@@ -2612,6 +2606,16 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         tq_tables = (
             turboquant.make_mla_latent_tables() if self._is_turboquant(layer) else None
         )
+        return k_scale, tq_tables
+
+    def _build_sparse_mla_op(self, layer: Any):
+        from vllm_torchtpu.layers.core.attention_interface import sparse_mla_attention
+
+        vllm_context = get_vllm_model_wrapper_context()
+        gather_ring = sparse_mla_sc_gather_ring(
+            cast("VllmConfig | None", vllm_context.vllm_config)
+        )
+        k_scale, tq_tables = self._sparse_mla_tq_params(layer)
 
         def sparse_mla_attention_core_tpu(
             kv_cache_nope: jax.Array,
@@ -2735,9 +2739,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             cast("VllmConfig | None", get_vllm_model_wrapper_context().vllm_config)
         )
 
-        k_scale = None
-        if layer.kv_cache_quantized_dtype is not None:
-            _, k_scale, _ = self._get_kv_scales(layer)
+        k_scale, tq_tables = self._sparse_mla_tq_params(layer)
 
         def sparse_mla_attention_core_tpu_dcp(
             kv_cache_nope: jax.Array,
@@ -2753,6 +2755,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
             request_distribution: jax.Array,
         ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
             nope_spec, rope_spec = layer.mla_kv_spec
+            tq_prerotated = getattr(layer, "_tq_weights_rotated", False) is True
             return sparse_mla_attention_dcp(
                 ql_nope,
                 q_pe,
@@ -2773,6 +2776,8 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 dcp_size=dcp_size,
                 interleave_size=interleave_size,
                 sparsecore_gather_ring=gather_ring,
+                tq_tables=tq_tables,
+                tq_prerotated=tq_prerotated,
             )
 
         op_name = (
