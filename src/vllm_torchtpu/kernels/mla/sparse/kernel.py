@@ -24,7 +24,11 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.mla import kv_cache_utils
-from vllm_torchtpu.kernels.mla.sparse import dsa_gather, native_sc_gather
+from vllm_torchtpu.kernels.mla.sparse import (
+    dsa_gather,
+    native_sc_gather,
+    tuned_block_sizes,
+)
 
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 TENSORCORE_CACHE_LAYOUT = "tensorcore"
@@ -509,8 +513,20 @@ def _attention_kernel(
     )
 
     prefix_rows = bkv_sz if fast_rows is None else fast_rows
-
+    # In split-Q MLA only NOPE contributes to the stored value. Each packed
+    # SparseCore NOPE row belongs to exactly one token, unlike packed ROPE.
+    mask_packed_nope = (
+        split_q and sparsecore_layout and o_dim == nope_dim and capped_windows is None
+    )
     q_dtype = q_hbm_ref.dtype
+    independent_qk = mask_packed_nope and tuned_block_sizes.supports_independent_qk(
+        batch_size=batch_size,
+        topk=bkv_sz,
+        num_q_heads=num_q_heads,
+        head_dim=head_dim,
+        q_bytes=q_dtype.itemsize,
+    )
+
     q_packing = get_dtype_packing(q_dtype)
     # Validate against the KV dtype.
     assert o_hbm_ref.dtype == q_dtype
@@ -567,7 +583,7 @@ def _attention_kernel(
     ):
         # The split path returns only latent values. Keep the padded width
         # for the interleave dependency, outside the value dot.
-        latent = split_q and prefix_rows < bkv_sz
+        latent = mask_packed_nope or (split_q and prefix_rows < bkv_sz)
         values = kv[:, :o_dim] if latent else kv
         pv = jnp.einsum("nm,md->nd", p, values, preferred_element_type=jnp.float32)
 
@@ -802,6 +818,11 @@ def _attention_kernel(
             )
             bkv_rope_ref = bkv_rope_ref.at[pl.ds(0, rows // rope_pack)]
         bkv_nope = bkv_nope_ref[...]
+        if mask_packed_nope:
+            # Clear invalid values before unpacking. A zero probability alone
+            # cannot suppress a NaN in the PV dot.
+            row = lax.broadcasted_iota(jnp.int32, bkv_nope.shape, 0)
+            bkv_nope = jnp.where(row < get_kv_len(), bkv_nope, 0)
         if sparsecore_layout:
             # Native SC returns one uint32[128] row per token. Bitcasting
             # expands the packed byte lanes before folding them into the
@@ -833,6 +854,9 @@ def _attention_kernel(
         # no-ops in the einsums since q's padded dims are also zero.
         if bkv.shape[-1] < head_dim:
             bkv = jnp.pad(bkv, ((0, 0), (0, head_dim - bkv.shape[-1])))
+        if mask_packed_nope:
+            # ROPE is key-only here. QK masks invalid scores before the max.
+            return bkv
 
         # Zero keys beyond kv_len: the "-1" tail is gathered from scattered
         # pages and can decode to fp8 NaN; score masking zeroes the weights,
@@ -1008,7 +1032,7 @@ def _attention_kernel(
                 bkv = load_bkv(bi_sem_idx, batch_idx, rows)
                 bq = load_bq(bi_sem_idx, batch_idx)
 
-                if prev_out is not None:
+                if prev_out is not None and not independent_qk:
                     # Artificial dependency to force MXU/VPU interleaving by limiting
                     # LLO's QK runahead
                     # Use jnp.where to preserve this dependency.
