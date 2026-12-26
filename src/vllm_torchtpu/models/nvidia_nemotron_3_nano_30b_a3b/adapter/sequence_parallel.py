@@ -147,8 +147,8 @@ def _split_norm_body(
 ):
     """`_norm_body` (with a residual) in front of an MoE layer whose routing
     and dense experts run on this rank's rows (`split_dense`), inside
-    shard_map: every rank's normed rows (as `split_dense.pack_routing`'s row
-    pairs, shaped by `split_dense.as_token_rows`), this rank's new residual rows
+    shard_map: every rank's normed rows (as `split_dense.pack_routing`'s
+    column pairs), this rank's new residual rows
     with the dense experts' output for them added (as [T, H / n]), and every
     rank's routing ([T, topk] weights and ids), which travels in the
     all-gather beside the rows. The dense experts read only this rank's rows,
@@ -176,11 +176,10 @@ def _split_norm_body(
     )
     rows = (rows.astype(jnp.float32) + dense.astype(jnp.float32)).astype(rows.dtype)
     packed, rows = lax.optimization_barrier((packed, rows))
-    half = rows.shape[0] // 2
-    topk_weights, topk_ids = split_dense.unpack_routing(packed, x.shape[1], topk, half)
+    topk_weights, topk_ids = split_dense.unpack_routing(packed, x.shape[1], topk)
     tokens = x.shape[0]
     return (
-        split_dense.as_token_rows(packed),
+        packed,
         rows.reshape(tokens, -1),
         topk_weights,
         topk_ids,

@@ -595,9 +595,7 @@ def test_split_norm_body_routes_and_adds_the_dense_experts_to_its_rows(hot):
             jnp.float32
         )
         packed = split_dense.pack_routing(*own)
-        packed = split_dense.as_token_rows(
-            jax.lax.all_gather(packed, "ep", axis=0, tiled=True)
-        )
+        packed = jax.lax.all_gather(packed, "ep", axis=0, tiled=True)
         return packed, new_rows.astype(x.dtype).reshape(tokens, -1), tw, ti
 
     want = run(want_body)

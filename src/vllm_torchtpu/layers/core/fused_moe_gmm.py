@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+from collections.abc import Callable
 
 import jax
 from jax import numpy as jnp
@@ -44,10 +45,7 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
     token_block_alignment,
 )
-from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import (
-    ragged_gather_v2,
-    ragged_gather_v2_row_pairs,
-)
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 from vllm_torchtpu.logger import init_logger
 
@@ -396,15 +394,14 @@ def prepare_routed_gmm_inputs(
     onehot_moe_permute_threshold: int = 0,
     skip_padded_tokens: bool = False,
     row_info: jax.Array | None = None,
-    row_pairs: tuple[jax.Array, int] | None = None,
+    gather_rows: Callable[[jax.Array, jax.Array, jax.Array], jax.Array] | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Prepare the local-only routing layout using already-local expert ids.
 
-    With ``row_pairs`` (EP on the SparseCore only: an int32 row-pair packing
-    of a 16-bit ``hidden_states_local`` and its pair block size, as
-    ``ragged_gather_v2_row_pairs`` takes them), the ragged gather reads the
-    rows from it instead; then ``hidden_states_local`` gives only shapes and
-    the dtype.
+    With ``gather_rows`` (EP on the SparseCore only), the ragged gather of
+    the rows is ``gather_rows(indices, start, end)``, ``ragged_gather_v2``'s
+    contract, for a caller that holds the rows in another layout; then
+    ``hidden_states_local`` gives only shapes and the dtype.
 
     With ``skip_padded_tokens=True`` the valid mask also drops the padded rows'
     routes. With ``row_info`` (BF16 MoE: a 1-element int32 array holding the
@@ -517,8 +514,8 @@ def prepare_routed_gmm_inputs(
         else:
             token_indices_sorted = token_indices_flat[sorted_indices]
 
-    if row_pairs is not None and not ragged_permute:
-        raise ValueError("row_pairs feed only the SparseCore ragged gather")
+    if gather_rows is not None and not ragged_permute:
+        raise ValueError("gather_rows serves only the SparseCore ragged gather")
     if use_ep and use_sparse_core:
         if token_indices_sorted.shape[0] <= onehot_moe_permute_threshold:
             # Use one-hot matmul for permutation, which can be faster for small
@@ -553,17 +550,10 @@ def prepare_routed_gmm_inputs(
                 jnp.array([0], dtype=jnp.int32),
                 valid_count[None],
             )
-            if row_pairs is None:
+            if gather_rows is None:
                 x = ragged_gather_v2(hidden_states_local, *ragged_args)
             else:
-                pairs, half = row_pairs
-                x = ragged_gather_v2_row_pairs(
-                    pairs,
-                    *ragged_args,
-                    dtype=hidden_states_local.dtype,
-                    half=half,
-                    hidden_size=hidden_states_local.shape[-1],
-                )
+                x = gather_rows(*ragged_args)
     else:
         x = hidden_states_local[token_indices_sorted]
     return (

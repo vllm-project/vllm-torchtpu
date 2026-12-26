@@ -1023,7 +1023,7 @@ def test_routing_moves_into_the_norm_op_only_for_a_one_pass_gate(bf16x3):
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("hot", [(), (5, 9, 2)])
-def test_the_split_experts_op_on_row_pairs_matches_the_ep_layer(monkeypatch, hot):
+def test_the_split_experts_op_on_column_pairs_matches_the_ep_layer(monkeypatch, hot):
     """`_moe_rows` on the ranks' packed rows (`split_dense.pack_routing`, the
     up projection zero-padded to the packed width) computes one EP shard's
     routed partial as `_moe` does from the plain rows, scaled as the layer's
@@ -1071,7 +1071,7 @@ def test_the_split_experts_op_on_row_pairs_matches_the_ep_layer(monkeypatch, hot
         )
     )(x, up, down, copy_up, copy_down, weights, ids, start)
 
-    n = 8
+    n = 8  # ranks, each packing its own rows
     m = tokens // n
     packed = jnp.concatenate(
         [
@@ -1086,11 +1086,9 @@ def test_the_split_experts_op_on_row_pairs_matches_the_ep_layer(monkeypatch, hot
     width = split_dense.packed_width(hidden, topk)
     up_padded = jnp.pad(up, ((0, 0), (0, width - hidden), (0, 0)))
     got = jax.jit(
-        lambda *a: decode_experts._moe_rows(
-            *a, n=n, hidden=hidden, scale=scale, **statics
-        )
+        lambda *a: decode_experts._moe_rows(*a, hidden=hidden, scale=scale, **statics)
     )(
-        split_dense.as_token_rows(packed),
+        packed,
         up_padded,
         down,
         copy_up,

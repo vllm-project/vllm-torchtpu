@@ -79,6 +79,9 @@ from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter.split_dense imp
     hot_weights,
 )
 from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels import (
+    ragged_gather_col_pairs as col_pairs,
+)
+from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels import (
     ragged_gather_reduce_v2 as rgr_v2,
 )
 from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels.tp_decode_moe import (
@@ -446,7 +449,6 @@ def _moe_rows(
     topk_ids: jax.Array,
     experts_start: jax.Array,
     *,
-    n: int,
     hidden: int,
     scale: float,
     topk: int,
@@ -456,17 +458,14 @@ def _moe_rows(
     topk_weights_float32: bool,
     hot: Hot = Hot(),
 ) -> jax.Array:
-    """The EP path of `_moe` for a split-stream bucket of `n` ranks whose rows arrive as
-    `split_dense.pack_routing`'s row pairs (shaped by
-    `split_dense.as_token_rows`): the SparseCore gather reads them whole as
-    they are (`ragged_gather_v2_row_pairs`), routing columns included, which
-    meet `w1`'s zero rows past `hidden` (`arm_split_dense`); the bf16 rows
-    give only shapes. Returns this rank's partial of the layer, its dense
+    """The EP path of `_moe` for a split-stream bucket whose rows arrive as
+    `split_dense.pack_routing`'s column pairs: the SparseCore gather reads
+    them as they are (`ragged_gather_col_pairs`), routing columns included,
+    which meet `w1`'s zero rows past `hidden` (`arm_split_dense`); the bf16
+    rows give only shapes. Returns this rank's partial of the layer, its dense
     experts being in the residual already: the routed partial's `hidden`
     columns as `combine` scales them, bf16(scale * routed)."""
-    pairs = split_dense.from_token_rows(rows)
-    half = rows.shape[0] // (2 * n)  # each rank packed its own rows
-    hidden_states = split_dense.from_pairs(pairs, half)
+    hidden_states = split_dense.from_pairs(rows)
     num_tokens = hidden_states.shape[0]
     # The SparseCore gather reads the pairs; other permutes read the rows.
     ragged = use_sparse_core and num_tokens * topk > onehot_moe_permute_threshold
@@ -475,7 +474,7 @@ def _moe_rows(
         ids = hot_ids(hot, topk_ids, num_experts)
         topk_ids = drop_experts(topk_ids, ids, num_experts)
     # `fused_moe_func`'s EP path for unquantized experts, with the gather
-    # reading the row pairs (its torch op takes no such operand).
+    # reading the column pairs (its torch op takes no such operand).
     topk_weights = topk_weights.astype(
         jnp.float32 if topk_weights_float32 else hidden_states.dtype
     )
@@ -492,7 +491,13 @@ def _moe_rows(
         use_ep=True,
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
-        row_pairs=(pairs, half) if ragged else None,
+        gather_rows=(
+            functools.partial(
+                col_pairs.ragged_gather_col_pairs, rows, dtype=hidden_states.dtype
+            )
+            if ragged
+            else None
+        ),
     )
     if ragged and fused_moe_gmm.ragged_gather_reduce is rgr_v2.ragged_gather_reduce_v2:
         return _scaled_routed_experts(
@@ -570,7 +575,6 @@ def _scaled_routed_experts(
 
 def _get_rows_op(
     *,
-    n: int,
     hidden: int,
     scale: float,
     topk: int,
@@ -580,7 +584,6 @@ def _get_rows_op(
 ):
     """`_moe_rows` as a torch op."""
     static = {
-        "n": n,
         "hidden": hidden,
         "scale": scale,
         "topk": topk,
@@ -965,7 +968,7 @@ def split_operands(mixer, owner) -> tuple[torch.Tensor, ...]:
 def split_forward(mixer, rows, topk_weights, topk_ids):
     """vLLM's `NemotronHMoE.forward` (no latent projections, no
     sequence-parallel MoE) for a layer `arm_split_dense` armed, its rows as
-    `split_dense.pack_routing`'s row pairs, its routing given and its dense
+    `split_dense.pack_routing`'s column pairs, its routing given and its dense
     experts already in the residual (`split_dense`)."""
     runner = mixer.experts
     split = getattr(runner, SPLIT_FORWARD_ATTR)
@@ -1317,7 +1320,6 @@ def arm_split_dense(model, decode_all_reduce) -> tuple[dict[Any, dict], int]:
         scale = float(runner.routed_scaling_factor)
         statics = getattr(layer, _STATICS_ATTR)
         forward.split_ep_op = _get_rows_op(
-            n=ar.n,
             hidden=layer.hidden_size,
             scale=scale,
             topk=statics["topk"],
