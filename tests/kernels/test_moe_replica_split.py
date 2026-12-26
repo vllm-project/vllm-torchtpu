@@ -221,7 +221,7 @@ def test_split_rows_walks_blocks_by_links(tokens, seed, interpret):
                     jnp.asarray(ids[rank * t : (rank + 1) * t]),
                     jnp.asarray([[rank]], jnp.int32),
                     jnp.asarray(moves),
-                    jnp.asarray(hops),
+                    walk=(tuple(moves.tolist()), tuple(map(tuple, hops.tolist()))),
                     **kw,
                 )
             )

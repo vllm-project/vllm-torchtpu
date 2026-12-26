@@ -54,8 +54,10 @@ rank's time follows its routed rows, and ``replica_split`` instead moves a
 tail of each replicated expert's tokens to its copy to even the ranks' rows.
 
 The placement (which experts are replicated, which rank holds each copy) is
-identical on all ranks and reaches the compiled graph only as buffers, so a
-placement change never needs a recompile and never desyncs ranks.
+identical on all ranks and reaches the compiled graph as buffers, so a
+placement change never desyncs ranks; only the expert-parallel split's
+link walk is traced from the load-time move table (`install`), and would
+need a retrace to follow a placement change.
 """
 
 from __future__ import annotations
@@ -635,7 +637,13 @@ def install(layer: Any) -> None:
     # a constant of its op, not a buffer: every bucket's trace must read the
     # same module tensors, and the split runs on the large ones only.
     walks = bool(SPLIT_MIN_TOKENS) and use_ep and device.type == "tpu"
-    layer._rx_walk = walks and _ep_wire_hops() is not None
+    hops = _ep_wire_hops() if walks else None
+    layer._rx_walk = -1
+    if hops is not None:
+        # The walk is traced from the layer's load-time move table
+        # (`split_walk`): a placement change would need a retrace.
+        _walks.append((tuple(moves_tensor(plan).tolist()), hops))
+        layer._rx_walk = len(_walks) - 1
     if device.type == "tpu":
         # Register outside tracing: Dynamo cannot trace the registration.
         _get_assign_op()
@@ -645,7 +653,7 @@ def install(layer: Any) -> None:
             _get_moves_op()
         if SPLIT_MIN_TOKENS:
             _get_split_op()
-            _get_split_rows_op(walk=layer._rx_walk)
+            _get_split_rows_op(walk=layer._rx_walk >= 0)
     layer._rx_num_physical = plan.num_physical
     per_slot = sum(
         int(p[0].numel()) * p.element_size()
@@ -900,11 +908,13 @@ def split_rows(
     known (`_ep_wire_hops`), each copy takes the routes of the tokens it
     returns over the fewest links first."""
     plan: LayerPlacement = layer._rx_plan
-    return _get_split_rows_op(walk=getattr(layer, "_rx_walk", False))(
+    walk = getattr(layer, "_rx_walk", -1)
+    return _get_split_rows_op(walk=walk >= 0)(
         all_ids.to(torch.int32),
         ids.to(torch.int32),
         rank,
         layer._rx_moves,
+        *((walk,) if walk >= 0 else ()),
         plan.num_logical,
         plan.ep,
         plan.local_native,
@@ -913,50 +923,78 @@ def split_rows(
 
 
 _split_rows_ops: dict[bool, Any] = {}
+# Per walking layer: (its move table, the EP mesh's links), static; a layer's
+# `_rx_walk` indexes it.
+_walks: list[tuple[tuple[int, ...], tuple[tuple[int, ...], ...]]] = []
+
+
+def _split_rows(all_ids, ids, rank, moves, num_experts, ep, local, slots, walk):
+    from vllm_torchtpu.kernels.moe_replica_assign import replica_split_rows
+
+    return replica_split_rows(
+        all_ids,
+        ids,
+        rank,
+        moves,
+        num_experts=num_experts,
+        ep=ep,
+        local=local,
+        slots=slots,
+        walk=walk,
+    )
+
+
+def _split_rows_jax(
+    all_ids: jax.Array,
+    ids: jax.Array,
+    rank: jax.Array,
+    moves: jax.Array,
+    num_experts: int,
+    ep: int,
+    local: int,
+    slots: int,
+) -> jax.Array:
+    return _split_rows(all_ids, ids, rank, moves, num_experts, ep, local, slots, None)
+
+
+def _split_rows_walk_jax(
+    all_ids: jax.Array,
+    ids: jax.Array,
+    rank: jax.Array,
+    moves: jax.Array,
+    walk: int,
+    num_experts: int,
+    ep: int,
+    local: int,
+    slots: int,
+) -> jax.Array:
+    return _split_rows(
+        all_ids, ids, rank, moves, num_experts, ep, local, slots, _walks[walk]
+    )
 
 
 def _get_split_rows_op(walk: bool = False):
-    """The split-rows op; with ``walk`` its copies walk the blocks by the EP
-    mesh's links (`_ep_wire_hops`, one table a process), the table a
-    constant of the op."""
+    """The split-rows op; the walking one takes the layer's `_walks` index,
+    whose copies walk the blocks by the EP mesh's links."""
     if walk not in _split_rows_ops:
         from torch_tpu._internal import pallas
 
-        hops = _ep_wire_hops() if walk else None
-
-        def split_rows_jax(
-            all_ids: jax.Array,
-            ids: jax.Array,
-            rank: jax.Array,
-            moves: jax.Array,
-            num_experts: int,
-            ep: int,
-            local: int,
-            slots: int,
-        ) -> jax.Array:
-            import jax.numpy as jnp
-
-            from vllm_torchtpu.kernels.moe_replica_assign import replica_split_rows
-
-            return replica_split_rows(
-                all_ids,
-                ids,
-                rank,
-                moves,
-                None if hops is None else jnp.asarray(hops, jnp.int32),
-                num_experts=num_experts,
-                ep=ep,
-                local=local,
-                slots=slots,
+        if walk:
+            op = pallas.jax_op(
+                "pallas::moe_replica_split_rows_walk", _split_rows_walk_jax
             )
-
-        name = "moe_replica_split_rows" + ("_walk" if walk else "")
-        op = pallas.jax_op(f"pallas::{name}", split_rows_jax)
-        op.register_fake(
-            lambda all_ids, ids, rank, moves, num_experts, ep, local, slots: (
-                torch.empty_like(ids, dtype=torch.int32)
+            op.register_fake(
+                lambda all_ids, ids, rank, moves, walk, num_experts, ep, local, slots: (
+                    torch.empty_like(ids, dtype=torch.int32)
+                )
             )
-        )
+        else:
+            op = pallas.jax_op("pallas::moe_replica_split_rows", _split_rows_jax)
+            op.register_fake(
+                lambda all_ids, ids, rank, moves, num_experts, ep, local, slots: (
+                    torch.empty_like(ids, dtype=torch.int32)
+                )
+            )
         _split_rows_ops[walk] = op
     return _split_rows_ops[walk]
 
