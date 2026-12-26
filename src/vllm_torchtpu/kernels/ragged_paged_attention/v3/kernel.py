@@ -579,15 +579,30 @@ def _ragged_paged_attention_kernel_loop(
 
         max_kv_len = pages_per_seq * page_size
         int_ty = jnp.int32
+        packed_int16 = get_dtype_packing(q_dtype) != 1 and get_tpu_version() >= 6
+        lim = 1 << 14
         if (
-            get_dtype_packing(q_dtype) != 1
-            and get_tpu_version() >= 6
-            and max_kv_len <= jnp.iinfo(jnp.int16).max
+            packed_int16
+            and case != RpaCase.DECODE
+            and sliding_window is None
+            and max(bq_csz, bkv_csz) < lim
         ):
+            # Positions relative to the chunk's first key, clipped where the masks
+            # stay the same, fit int16 at any kv length.
             int_ty = jnp.int16
-        processed_q_len_int = processed_q_len.astype(int_ty)
-        processed_kv_len_int = processed_kv_len.astype(int_ty)
-        effective_kv_len_int = effective_kv_len.astype(int_ty)
+            processed_q_len_int = jnp.clip(
+                processed_q_len - processed_kv_len, -lim, lim
+            ).astype(int_ty)
+            processed_kv_len_int = jnp.int16(0)
+            effective_kv_len_int = jnp.clip(
+                effective_kv_len - processed_kv_len, -lim, lim
+            ).astype(int_ty)
+        else:
+            if packed_int16 and max_kv_len <= jnp.iinfo(jnp.int16).max:
+                int_ty = jnp.int16
+            processed_q_len_int = processed_q_len.astype(int_ty)
+            processed_kv_len_int = processed_kv_len.astype(int_ty)
+            effective_kv_len_int = effective_kv_len.astype(int_ty)
         q_span = processed_q_len_int + (
             lax.broadcasted_iota(jnp.int32, s.shape, 0) // num_q_heads_per_kv_head
         ).astype(int_ty)
