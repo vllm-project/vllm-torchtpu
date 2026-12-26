@@ -22,8 +22,9 @@ from vllm.distributed.aux_output_connector.connector import (
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 
-from vllm_torchtpu import _patch_vllm_same_step_prefix_hits
+from vllm_torchtpu import _patch_vllm_same_step_prefix_hits, patch_registry
 
+_REGISTRY_TARGET = "vllm_torchtpu:_patch_vllm_same_step_prefix_hits"
 _PATCHED_METHODS = (
     (BlockPool, "_insert_block_hash"),
     (BlockPool, "get_cached_block"),
@@ -37,8 +38,16 @@ def apply_patch(monkeypatch: pytest.MonkeyPatch) -> None:
     restores the methods the process had after the test.
 
     The plugin may already have patched them in this process, and the patch
-    does nothing a second time.
+    does nothing a second time. A `VllmConfig` built in the test applies the
+    plugin's patches, so the registry leaves this one out until the test ends:
+    otherwise it would record the patch as applied while the methods go back
+    to upstream's after the test.
     """
     for owner, name in _PATCHED_METHODS:
         monkeypatch.setattr(owner, name, inspect.unwrap(getattr(owner, name)))
+    monkeypatch.setattr(
+        patch_registry,
+        "PATCHES",
+        tuple(p for p in patch_registry.PATCHES if p.target != _REGISTRY_TARGET),
+    )
     _patch_vllm_same_step_prefix_hits()

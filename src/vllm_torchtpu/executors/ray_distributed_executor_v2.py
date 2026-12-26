@@ -69,6 +69,7 @@ from vllm_torchtpu.platforms.tpu_platform import (
 )
 from vllm_torchtpu.tpu_info import configure_num_chips, get_num_chips
 from vllm_torchtpu.utils import get_dp_size
+from vllm_torchtpu.worker import cpu_pinning
 from vllm_torchtpu.worker.tpu_rank_binding import slice_binding_env
 
 
@@ -1316,6 +1317,11 @@ class RayDistributedExecutorV2(RayExecutorV2):
             return
         for p in shapes[0]:
             self.collective_rpc("prewarm_kv_offload_shape", args=(p,))
+
+    def compile_or_warm_up_model(self) -> Any:
+        result = super().compile_or_warm_up_model()
+        cpu_pinning.pin_engine_core(self.vllm_config)
+        return result
 
     def _get_bundle_assignments(
         self,

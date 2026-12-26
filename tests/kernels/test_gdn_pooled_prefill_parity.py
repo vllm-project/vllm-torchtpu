@@ -29,8 +29,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from kernels.gdn.v3.kernel_package import V3
 
-from vllm_torchtpu.kernels.gdn.v3 import wrapper
 from vllm_torchtpu.layers.core import gdn_attention
 
 pytestmark = pytest.mark.tpu_test
@@ -144,12 +144,22 @@ def _benchmark_common_args(qkv, b, a, conv_weight, conv_bias, a_log, dt_bias):
     )
 
 
-@functools.partial(jax.jit, donate_argnums=(0, 1))
+@functools.partial(jax.jit, donate_argnums=(0, 1), static_argnames=("kernel",))
 def _benchmark_dense_five(
-    conv_state, recurrent_state, qkv, b, a, conv_weight, conv_bias, a_log, dt_bias
+    conv_state,
+    recurrent_state,
+    qkv,
+    b,
+    a,
+    conv_weight,
+    conv_bias,
+    a_log,
+    dt_bias,
+    *,
+    kernel,
 ):
     def step(states, _):
-        new_states, output = wrapper.fused_conv1d_gdn(
+        new_states, output = kernel.wrapper.fused_conv1d_gdn(
             states=states,
             **_benchmark_common_args(qkv, b, a, conv_weight, conv_bias, a_log, dt_bias),
         )
@@ -163,10 +173,13 @@ def _benchmark_dense_five(
     )
 
 
-@functools.partial(jax.jit, donate_argnums=(0,))
-def _benchmark_pooled_five(pool, qkv, b, a, conv_weight, conv_bias, a_log, dt_bias):
+@functools.partial(jax.jit, donate_argnums=(0,), static_argnames=("kernel_module",))
+def _benchmark_pooled_five(
+    pool, qkv, b, a, conv_weight, conv_bias, a_log, dt_bias, *, kernel_module
+):
     def step(state_pool, _):
         state_pool, output = gdn_attention.run_jax_gdn_attention_pooled_local(
+            kernel_module=kernel_module,
             mixed_qkv=qkv,
             b=b,
             a=a,
@@ -234,6 +247,9 @@ class TestProductionShapeDenseVsUnifiedPool:
     correctness checks; the reference run had zero maximum absolute error.
     """
 
+    # The GDN v3 package under test (tests/kernels/gdn/v3/kernel_package.py).
+    kernel = V3
+
     def test_prefill_five_step_correctness_and_timing(self):
         keys = iter(jax.random.split(jax.random.key(20260728), 10))
 
@@ -277,18 +293,20 @@ class TestProductionShapeDenseVsUnifiedPool:
         )
 
         shared_args = (qkv, b, a, conv_weight, conv_bias, a_log, dt_bias)
-        _block_until_ready(
-            _benchmark_dense_five(
-                jnp.copy(dense_conv), jnp.copy(dense_recurrent), *shared_args
-            )
+        dense_five = functools.partial(_benchmark_dense_five, kernel=self.kernel)
+        pooled_five = functools.partial(
+            _benchmark_pooled_five, kernel_module=self.kernel.wrapper_module
         )
-        _block_until_ready(_benchmark_pooled_five(jnp.copy(pool), *shared_args))
+        _block_until_ready(
+            dense_five(jnp.copy(dense_conv), jnp.copy(dense_recurrent), *shared_args)
+        )
+        _block_until_ready(pooled_five(jnp.copy(pool), *shared_args))
 
         # Fresh, synchronized state keeps copies and initialization out of the
         # timed region. Each timed call executes five dependent iterations in
         # one compiled JIT.
         dense_result, dense_elapsed = _time_five_steps(
-            _benchmark_dense_five,
+            dense_five,
             lambda: (
                 jnp.copy(dense_conv).block_until_ready(),
                 jnp.copy(dense_recurrent).block_until_ready(),
@@ -296,7 +314,7 @@ class TestProductionShapeDenseVsUnifiedPool:
             ),
         )
         pooled_result, pooled_elapsed = _time_five_steps(
-            _benchmark_pooled_five,
+            pooled_five,
             lambda: (jnp.copy(pool).block_until_ready(), *shared_args),
         )
 
@@ -352,7 +370,7 @@ CKPT_POOL_SHAPE = (
 )
 
 
-def _fresh_prefill(pool, qkv, b, a, weights, *, state_block, ckpt):
+def _fresh_prefill(pool, qkv, b, a, weights, *, state_block, ckpt, kernel_module):
     conv_weight, conv_bias, a_log, dt_bias = weights
     num_tokens = qkv.shape[0]
     extra = {}
@@ -362,6 +380,7 @@ def _fresh_prefill(pool, qkv, b, a, weights, *, state_block, ckpt):
             prefill_ckpt_indices=jnp.array([CKPT_BLOCK], dtype=jnp.int32),
         )
     return gdn_attention.run_jax_gdn_attention_pooled_local(
+        kernel_module=kernel_module,
         mixed_qkv=qkv,
         b=b,
         a=a,
@@ -384,18 +403,27 @@ def _fresh_prefill(pool, qkv, b, a, weights, *, state_block, ckpt):
     )
 
 
-@functools.partial(jax.jit, donate_argnums=(0,), static_argnames=("ckpt",))
-def _checkpoint_prefill_five(pool, qkv, b, a, *weights, ckpt):
+@functools.partial(
+    jax.jit, donate_argnums=(0,), static_argnames=("ckpt", "kernel_module")
+)
+def _checkpoint_prefill_five(pool, qkv, b, a, *weights, ckpt, kernel_module):
     def step(state_pool, _):
         return _fresh_prefill(
-            state_pool, qkv, b, a, weights, state_block=CKPT_STATE_BLOCK, ckpt=ckpt
+            state_pool,
+            qkv,
+            b,
+            a,
+            weights,
+            state_block=CKPT_STATE_BLOCK,
+            ckpt=ckpt,
+            kernel_module=kernel_module,
         )
 
     return jax.lax.scan(step, pool, xs=None, length=BENCH_ITERATIONS)
 
 
-@functools.partial(jax.jit, donate_argnums=(0,))
-def _first_chunk(pool, qkv, b, a, *weights):
+@functools.partial(jax.jit, donate_argnums=(0,), static_argnames=("kernel_module",))
+def _first_chunk(pool, qkv, b, a, *weights, kernel_module):
     return _fresh_prefill(
         pool,
         qkv[:CKPT_OFFSET],
@@ -404,6 +432,7 @@ def _first_chunk(pool, qkv, b, a, *weights):
         weights,
         state_block=CKPT_BLOCK,
         ckpt=False,
+        kernel_module=kernel_module,
     )
 
 
@@ -418,6 +447,9 @@ class TestProductionShapePrefillCheckpoint:
     writes as its final state, and the outputs and every other block must
     match the same prefill without a checkpoint.
     """
+
+    # The GDN v3 package under test (tests/kernels/gdn/v3/kernel_package.py).
+    kernel = V3
 
     def test_checkpoint_matches_first_chunk(self):
         keys = iter(jax.random.split(jax.random.key(20261015), 7))
@@ -439,15 +471,23 @@ class TestProductionShapePrefillCheckpoint:
         def make_args():
             return (jnp.copy(pool).block_until_ready(), *shared_args)
 
+        kernel_module = self.kernel.wrapper_module
+
         def plain(*args):
-            return _checkpoint_prefill_five(*args, ckpt=False)
+            return _checkpoint_prefill_five(
+                *args, ckpt=False, kernel_module=kernel_module
+            )
 
         def with_ckpt(*args):
-            return _checkpoint_prefill_five(*args, ckpt=True)
+            return _checkpoint_prefill_five(
+                *args, ckpt=True, kernel_module=kernel_module
+            )
 
         pool_plain, out_plain = _block_until_ready(plain(*make_args()))
         pool_ckpt, out_ckpt = _block_until_ready(with_ckpt(*make_args()))
-        pool_split, _ = _block_until_ready(_first_chunk(*make_args()))
+        pool_split, _ = _block_until_ready(
+            _first_chunk(*make_args(), kernel_module=kernel_module)
+        )
 
         np.testing.assert_array_equal(np.asarray(out_ckpt), np.asarray(out_plain))
         for mgr in range(CKPT_NUM_MGR):

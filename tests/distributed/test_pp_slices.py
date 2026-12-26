@@ -668,6 +668,92 @@ def test_engines_in_other_namespaces_share_a_store_without_meeting(queues):
     ]
 
 
+def test_every_worker_meets_at_the_engines_barrier():
+    store = _store()
+    world = 4
+    lock = threading.Lock()
+    events: list[tuple[int, str, int]] = []
+    entered: dict[int, set[int]] = {0: set(), 1: set()}
+    first_ready = threading.Event()
+    second_ready = threading.Event()
+
+    def record(step: int, phase: str, rank: int) -> None:
+        with lock:
+            events.append((step, phase, rank))
+            if phase == "enter":
+                entered[step].add(rank)
+                if step == 0 and len(entered[0]) == world - 1:
+                    first_ready.set()
+                elif step == 1 and len(entered[1]) == world - 1:
+                    second_ready.set()
+
+    def meet(rank):
+        engine = _engine(store, rank, world, 2)
+        if rank == 0:
+            assert first_ready.wait(TIMEOUT)
+        record(0, "enter", rank)
+        engine.barrier()
+        record(0, "exit", rank)
+
+        if rank == 1:
+            assert second_ready.wait(TIMEOUT)
+        record(1, "enter", rank)
+        engine.barrier()
+        record(1, "exit", rank)
+        return rank
+
+    assert _on_every_rank(world, meet) == list(range(world))
+    for step in (0, 1):
+        enter_indices = [
+            i
+            for i, (s, phase, _) in enumerate(events)
+            if s == step and phase == "enter"
+        ]
+        exit_indices = [
+            i for i, (s, phase, _) in enumerate(events) if s == step and phase == "exit"
+        ]
+        assert len(enter_indices) == world
+        assert len(exit_indices) == world
+        assert max(enter_indices) < min(exit_indices)
+
+
+def test_engine_barrier_times_out_when_a_rank_is_missing():
+    engine = _engine(_store(), 0, 2, 1, timeout=timedelta(seconds=0.5))
+    with pytest.raises((RuntimeError, TimeoutError)):
+        engine.barrier()
+
+
+def test_engine_barrier_times_out_once_with_two_missing_ranks(monkeypatch):
+    timeout = timedelta(seconds=0.1)
+    real_prefix_store = pp_slices.PrefixStore
+    wait_calls: list[tuple[list[str], timedelta | None]] = []
+    get_calls: list[str] = []
+
+    class _RecordingPrefixStore:
+        def __init__(self, prefix, base):
+            self._inner = real_prefix_store(prefix, base)
+
+        def set(self, key, value):
+            return self._inner.set(key, value)
+
+        def get(self, key):
+            get_calls.append(key)
+            return self._inner.get(key)
+
+        def wait(self, keys, wait_timeout=None):
+            wait_calls.append((list(keys), wait_timeout))
+            if wait_timeout is None:
+                return self._inner.wait(keys)
+            return self._inner.wait(keys, wait_timeout)
+
+    monkeypatch.setattr(pp_slices, "PrefixStore", _RecordingPrefixStore)
+    engine = _engine(_store(), 0, 3, 1, timeout=timeout)
+    with pytest.raises((RuntimeError, TimeoutError)):
+        engine.barrier()
+    assert wait_calls == [(["0", "1", "2"], timeout)]
+    assert get_calls == []
+
+
 def _parameters(function):
     return [
         (p.name, p.kind, p.default)
