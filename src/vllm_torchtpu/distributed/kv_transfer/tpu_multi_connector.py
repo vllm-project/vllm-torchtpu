@@ -13,7 +13,7 @@
 # limitations under the License.
 """TPU Multi Connector wrapper for combining disagg and offloading."""
 
-from typing import Protocol, cast
+from typing import Protocol, cast, runtime_checkable
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
@@ -25,6 +25,13 @@ logger = init_logger(__name__)
 
 class _RaidenTelemetryDrainOwner(Protocol):
     owns_raiden_telemetry_drain: bool
+
+
+@runtime_checkable
+class SupportsDeferredKVLoads(Protocol):
+    """Connector supporting deferred KV-load submission after forward."""
+
+    def submit_deferred_loads(self) -> None: ...
 
 
 class TPUMultiConnector(MultiConnector):
@@ -109,6 +116,12 @@ class TPUMultiConnector(MultiConnector):
             fn = getattr(c, "register_runner", None)
             if fn is not None:
                 fn(runner)
+
+    def submit_deferred_loads(self) -> None:
+        """Forward deferred KV-load submission to children that support it."""
+        for c in self._connectors:
+            if isinstance(c, SupportsDeferredKVLoads):
+                c.submit_deferred_loads()
 
     def get_block_ids_with_load_errors_group_index(self) -> int | None:
         """Return the KV cache group shared by all children's load errors.

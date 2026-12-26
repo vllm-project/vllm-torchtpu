@@ -63,6 +63,9 @@ class _FakeRaidenChild:
     def register_runner(self, runner):
         self.runner = runner
 
+    def submit_deferred_loads(self):
+        self.deferred_submits = getattr(self, "deferred_submits", 0) + 1
+
     def get_block_ids_with_load_errors_group_index(self):
         return 2
 
@@ -196,6 +199,27 @@ class TestTPUMultiConnectorRegisterRunner:
         # forward register_runner; if this starts failing, upstream grew
         # native support and the override should be dropped.
         assert not hasattr(MultiConnector, "register_runner")
+
+
+class TestTPUMultiConnectorSubmitDeferredLoads:
+    @pytest.mark.parametrize(
+        "children",
+        [
+            ("_FakeRaidenChild", "_FakeOffloadChild"),
+            ("_FakeOffloadChild", "_FakeRaidenChild"),
+            ("_FakeRaidenChild", "_FakeRaidenChild"),
+        ],
+    )
+    def test_submit_deferred_loads_reaches_supporting_children(self, children):
+        connector = TPUMultiConnector(
+            _make_vllm_config(children=children), KVConnectorRole.WORKER, MagicMock()
+        )
+        connector.submit_deferred_loads()
+        for child in connector._connectors:
+            if isinstance(child, _FakeRaidenChild):
+                assert child.deferred_submits == 1
+            else:
+                assert not hasattr(child, "submit_deferred_loads")
 
 
 def test_failed_load_group_index_reaches_child_connector():

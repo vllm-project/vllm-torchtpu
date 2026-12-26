@@ -1613,6 +1613,19 @@ class TPUModelRunner(GPUModelRunner):
         else:
             kv_connector.start_load_kv(None)
 
+    def _submit_deferred_kv_loads(self) -> None:
+        """Submit any KV loads deferred by the active connector until after
+        the step's forward; a no-op otherwise."""
+        if not has_kv_transfer_group():
+            return
+        from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
+            SupportsDeferredKVLoads,
+        )
+
+        connector = get_kv_transfer_group()
+        if isinstance(connector, SupportsDeferredKVLoads):
+            connector.submit_deferred_loads()
+
     def maybe_wait_for_kv_save(self, nan_check: KVSaveNanCheck | None = None) -> None:
         if has_kv_transfer_group():
             connector = get_kv_transfer_group()
@@ -1625,6 +1638,7 @@ class TPUModelRunner(GPUModelRunner):
         if not has_kv_transfer_group():
             self._stage_timing.take_samples()
             return None, None, set(), None, set(), None, None
+        self._submit_deferred_kv_loads()
         kv_connector = get_kv_transfer_group()
         # get_transfer_results, not get_finished: only it carries
         # failed_recving, the per-request failure channel that multi-group
@@ -6711,6 +6725,8 @@ class TPUModelRunner(GPUModelRunner):
                 self.input_batch.num_computed_tokens_cpu[: len(req_ids)],
             )
 
+        if has_kv_transfer_group():
+            self._submit_deferred_kv_loads()
         if self.scheduler_config.async_scheduling:
             self._modify_prev_results()
 
