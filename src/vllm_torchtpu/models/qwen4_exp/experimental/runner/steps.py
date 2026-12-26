@@ -24,7 +24,7 @@ turns on (`plan.shared_features`); what stays here is model-owned:
   `verify_logits`, `sample_verify_chunk`, `precompile`);
 - the fused verify program and its read-offset scatter (`sample_verify_chunk`);
 - the megakernel driver (`on_load`, `before_capture`, `try_forward`,
-  `warmup_failure_is_fatal`) and the warmup flag (`after_warmup`);
+  `warmup_failure_is_fatal`);
 - the GDN tail-fold prefill checkpoint units (`on_kv_cache_config`);
 - the token padding mask switches (`SkipUnchangedTokenPaddingState`).
 """
@@ -229,9 +229,6 @@ class RunnerSteps(ModelHooks):
         # adapter's slot, which the runner and worker call with that
         # adapter's interface.
         self._megakernel = None
-        # Set once capture_model has warmed every program (after_warmup);
-        # read by the megakernel's check modes and self-checks.
-        self.runner.warmup_done = False
 
     # --- ModelHooks -----------------------------------------------------------
 
@@ -272,11 +269,6 @@ class RunnerSteps(ModelHooks):
         # before the stock precompile, once the token buckets are final.
         if self._megakernel is not None:
             self._megakernel.bind_and_warmup(runner)
-
-    def after_warmup(self, runner) -> None:
-        # Warmup (dummy runs, spec-decode warmup requests) is over: steps from
-        # here on serve real requests.
-        runner.warmup_done = True
 
     def try_forward(self, runner, inputs: ForwardInputs) -> tuple | None:
         megakernel = self._megakernel

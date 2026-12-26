@@ -81,18 +81,15 @@ def test_steps_override_only_hook_points():
 def test_init_sets_the_runner_state_the_tier_reads():
     s = _steps()
     assert s._megakernel is None
-    assert s.runner.warmup_done is False
     assert s._candidate_bounds is None
 
 
-def test_capture_hooks_bind_the_megakernel_then_mark_warmup_done():
+def test_before_capture_binds_the_megakernel():
     calls = []
     s = _steps()
     s._megakernel = SimpleNamespace(bind_and_warmup=calls.append)
     s.before_capture(s.runner)
-    assert calls == [s.runner] and s.runner.warmup_done is False
-    s.after_warmup(s.runner)
-    assert s.runner.warmup_done is True
+    assert calls == [s.runner]
 
 
 def test_try_forward_without_a_megakernel_keeps_the_stock_forward():

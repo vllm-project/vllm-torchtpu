@@ -244,6 +244,21 @@ _TPU_COMPILE_ENV_IGNORED = {
     # The depth of the hand-off between pipeline stages: it runs outside the
     # compiled forwards, which take the same inputs at any depth.
     "TPU_PP_HANDOFF_DEPTH",
+    # Host-only runner decode/GC/timing/staging knobs (VLLM_TPU_POSTFWD_FUSED
+    # affects compiled graphs and intentionally stays hashed).
+    "VLLM_TPU_NEWREQ_REFRESH_SKIP",
+    "VLLM_TPU_LOG_STEP_BUCKETS",
+    "VLLM_TPU_GC_WORKER",
+    "VLLM_TPU_GC_GEN2_THRESHOLD",
+    "VLLM_TPU_GC_WORKER_LOG",
+    "VLLM_TPU_HD_REQVEC",
+    "VLLM_TPU_HD_STAGE_CPU",
+    "VLLM_TPU_L6_SEED_SPEC",
+    "VLLM_TPU_STAGE_TIMING_OFF",
+    "VLLM_TPU_SERIALIZE_COPY_WAIT",
+    "VLLM_TPU_KVL_INWAIT",
+    "VLLM_TPU_SAMPLING_COPY_FULL",
+    "VLLM_TPU_L6_FENCE_SKIP",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank

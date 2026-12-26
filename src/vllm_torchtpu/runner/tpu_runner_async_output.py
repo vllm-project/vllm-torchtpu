@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -25,6 +26,8 @@ from vllm.v1.outputs import (
 )
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
+from vllm_torchtpu.runner import kvl_inwait
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
@@ -126,6 +129,12 @@ class AsyncTPUCopyState:
     logprobs_max_cols: int | None = None
     # Device sources of `logprobs`, kept alive until the copy lands.
     _logprobs_tpu: list[LogprobsTensors] | None = None
+    # VLLM_TPU_SERIALIZE_COPY_WAIT: the worker's async-output thread
+    # (get_output) and its main thread (the deferred previous-results wait)
+    # can wait on the same state at once; the lock lets only one synchronize.
+    _wait_lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False
+    )
 
     @classmethod
     def from_device_chunks(
@@ -173,6 +182,18 @@ class AsyncTPUCopyState:
     def wait(self) -> None:
         if self.completed:
             return
+        from vllm_torchtpu import envs
+
+        if not envs.VLLM_TPU_SERIALIZE_COPY_WAIT:
+            self._wait()
+            return
+        with self._wait_lock:
+            if not self.completed:
+                self._wait()
+
+    def _wait(self) -> None:
+        if kvl_inwait.ACTIVE:
+            kvl_inwait.at_copy_wait(self.copy_ready_event)
         self.copy_ready_event.synchronize()
         self.chunks_tpu = None
         self._logprobs_tpu = None
@@ -457,6 +478,81 @@ def compiled_extract_draft_token_ids(
         else extract_draft_token_ids
     )
     return fn(input_ids, logits_indices, target_logits_indices)
+
+
+def subtract_substitute_extract(
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    num_rejected: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+    input_ids: torch.Tensor,
+    cur_input_indices: torch.Tensor,
+    pre_next_tokens_indices: torch.Tensor,
+    next_tokens: torch.Tensor,
+    logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run subtract_num_rejected_tokens, async token substitution, and
+    extract_draft_token_ids as one compiled program.
+    """
+    seq_lens, positions = subtract_num_rejected_tokens(
+        seq_lens,
+        positions,
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+    )
+    mask = pre_next_tokens_indices > -1
+    safe_idx = torch.clamp_min(pre_next_tokens_indices, 0)
+    new_token_values = next_tokens.reshape(-1)[safe_idx].to(input_ids.dtype)
+    original_values = input_ids[cur_input_indices]
+    update_values = torch.where(mask, new_token_values, original_values)
+    input_ids = input_ids.scatter(0, cur_input_indices, update_values)
+    draft_token_ids = extract_draft_token_ids(
+        input_ids, logits_indices, target_logits_indices
+    )
+    return seq_lens, positions, input_ids, draft_token_ids
+
+
+_subtract_substitute_extract_tpu = tpu_compile(subtract_substitute_extract)
+_subtract_substitute_extract_tpu_owned = static_shape_args_owned(
+    _subtract_substitute_extract_tpu
+)
+
+
+def compiled_subtract_substitute_extract(
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    num_rejected: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+    input_ids: torch.Tensor,
+    cur_input_indices: torch.Tensor,
+    pre_next_tokens_indices: torch.Tensor,
+    next_tokens: torch.Tensor,
+    logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`subtract_substitute_extract`, as one compiled program on TPU."""
+    fn = (
+        _subtract_substitute_extract_tpu_owned
+        if positions.device.type == "tpu"
+        else subtract_substitute_extract
+    )
+    return fn(
+        seq_lens,
+        positions,
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+        input_ids,
+        cur_input_indices,
+        pre_next_tokens_indices,
+        next_tokens,
+        logits_indices,
+        target_logits_indices,
+    )
 
 
 def compute_num_rejected(

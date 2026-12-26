@@ -41,6 +41,7 @@ from vllm_torchtpu.core.kv_cache_compat import (
     is_uniform_type_spec,
 )
 from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 
 
 def attention_block_table_width(
@@ -413,6 +414,7 @@ def stage_h2d_upload(runner: Any, host: torch.Tensor) -> torch.Tensor:
     else:
         release_cb = _noop_release
     runner._unfenced_h2d_sources.append((host, release_cb))
+    _l6_fskip.S.n += 1
     return host.to(runner.device, non_blocking=True)
 
 
