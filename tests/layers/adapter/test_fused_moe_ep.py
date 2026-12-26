@@ -1715,3 +1715,58 @@ def test_fused_moe_ep_runs_the_split_op_only_with_a_routed_tuple(monkeypatch, ro
         assert name == "whole" and args[-1] is slot
     else:
         assert name == "split" and args[-5] is slot and args[-4:] == routed
+
+
+def test_split_routed_op_hands_both_slabs_to_the_compute_stage():
+    """The built sibling op passes FP8 slabs in order and checks their shapes."""
+    ep, s0, s1, dim = 2, 4, 4, 256
+    captured = {}
+
+    def fake_moe(x, *_args, **kwargs):
+        captured.update(kwargs)
+        return x
+
+    with (
+        patch.object(bridge, "jax_op") as jax_op,
+        patch.dict(bridge._OPS, {}, clear=True),
+        patch.object(envs, "MOE_FUSED_EP_KERNEL_IMPL", "v2", create=True),
+        patch("vllm_torchtpu.kernels.fused_moe.v2.fused_ep_moe_v2", fake_moe),
+        patch(
+            "vllm_torchtpu.compilation.moe_preprocessing.prepare_moe_preprocessing",
+            return_value=None,
+        ),
+    ):
+        jax_op.side_effect = lambda *a, **k: MagicMock(register_fake=lambda f: None)
+        bridge._build_op(
+            SimpleNamespace(shape={bridge.EP_AXIS_NAME: ep}),
+            6,
+            True,
+            "silu",
+            tuple(range(ep)),
+            True,
+            "fp4",
+            512,
+            "softmax",
+            False,
+            1.0,
+            False,
+            has_split_routed=True,
+        )
+    fn = jax_op.call_args.args[1]
+    x = jnp.ones((ep * (s0 + s1), dim), jnp.bfloat16)
+    slabs = [
+        jnp.full((ep * ep * s, dim // 128, 128), fill, jnp.uint8)
+        for s, fill in ((s0, 0x38), (s1, 0x40))
+    ]
+    scales = [jnp.full((ep * s, 1), fill) for s, fill in ((s0, 3.0), (s1, 5.0))]
+    common = (x, x, x, x, x, jnp.ones((x.shape[0], 8)), jnp.zeros((ep, 1)))
+
+    assert fn(*common, *slabs, *scales) is x
+    assert captured["stage"] == "compute"
+    g0, g1, rs0, rs1 = captured["routed"]
+    assert g0.dtype == g1.dtype == jnp.float8_e4m3fn
+    # 0x38 and 0x40 are the FP8 encodings of 1 and 2.
+    assert (float(g0[0, 0, 0]), float(g1[0, 0, 0])) == (1.0, 2.0)
+    assert rs0 is scales[0] and rs1 is scales[1]
+    with pytest.raises(ValueError, match="split routed shape mismatch"):
+        fn(*common, slabs[0][:-1], slabs[1], *scales)

@@ -433,6 +433,176 @@ def test_decoder_layer_defers_the_projection_only_on_split_buckets(
     assert split_proj_mhc.pop_routed() is None
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("early_prep", [False, True])
+def test_split_proj_mhc_op_and_its_fake_agree(monkeypatch, early_prep):
+    """The op passes its scalars to the kernels, and its fake has its shapes."""
+    from jax.sharding import Mesh
+
+    from vllm_torchtpu.layers.adapter.fused_moe_ep import EP_AXIS_NAME
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import split_proj_mhc
+
+    rows, mult, dim = 2048, 4, 5120
+    captured = {}
+
+    class Op:
+        def register_fake(self, fake):
+            captured["fake"] = fake
+
+    def fake_jax_op(name, fn, **kwargs):
+        captured.update(fn=fn, specs=kwargs)
+        return Op()
+
+    def local(out, wa, sa, wb, sb, flat, post, comb, w, sc, b, pre, nw, **kw):
+        # Same shapes as the kernels return, without running them on CPU.
+        captured["kw"] = kw
+        half = pre.shape[0] // 2
+        f32, u8 = jnp.float32, jnp.uint8
+        return (
+            flat,
+            post,
+            comb,
+            jnp.zeros((rows, dim), flat.dtype),
+            pre,
+            jnp.zeros((half, dim // 128, 128), u8),
+            jnp.zeros((half, dim // 128, 128), u8),
+            jnp.zeros((half, 1), f32),
+            jnp.zeros((half, 1), f32),
+        )
+
+    monkeypatch.setattr(split_proj_mhc, "_SPLIT_PROJ_MHC_OP", None)
+    monkeypatch.setattr(split_proj_mhc, "jax_op", fake_jax_op)
+    monkeypatch.setattr(split_proj_mhc, "_split_proj_mhc_local", local)
+    monkeypatch.setattr(
+        split_proj_mhc.envs,
+        "TPU_DEEPSEEK_V41_MHC_EARLY_PREP",
+        early_prep,
+        raising=False,
+    )
+    mesh = Mesh(np.array(jax.devices()[:1]), (EP_AXIS_NAME,))
+    op = split_proj_mhc.get_or_build_split_proj_mhc_op(mesh)
+    assert split_proj_mhc.get_split_proj_mhc_op() is op
+
+    mix = mult * (mult + 2)
+    bf16, f32, fp8 = (
+        (jnp.bfloat16, torch.bfloat16),
+        (jnp.float32, torch.float32),
+        (jnp.float8_e4m3fn, torch.float8_e4m3fn),
+    )
+    operands = [
+        ((rows, 64, 512), bf16),
+        ((4096, 8192), fp8),
+        ((1, 8192), f32),
+        ((8192, dim), fp8),
+        ((dim,), f32),
+        ((rows, mult * dim), bf16),
+        ((rows, mult, 1), f32),
+        ((rows, mult, mult), f32),
+        ((mix, mult * dim), bf16),
+        ((3,), f32),
+        ((mix,), f32),
+        ((rows, mult), f32),
+        ((dim,), bf16),
+    ]
+    scalars = (1e-20, 1e-6, 2e-6, 2.0, 20, 3e-6)
+    specs = [jax.ShapeDtypeStruct(shape, dt[0]) for shape, dt in operands]
+    got = jax.eval_shape(lambda *a: captured["fn"](*a, *scalars), *specs)
+    fake = captured["fake"](
+        *(torch.empty(shape, dtype=dt[1], device="meta") for shape, dt in operands),
+        *scalars,
+    )
+    assert [(tuple(x.shape), str(x.dtype)) for x in got] == [
+        (tuple(x.shape), str(x.dtype).removeprefix("torch.")) for x in fake
+    ]
+    assert len(captured["specs"]["input_partition_specs"]) == 13 + len(scalars)
+    assert captured["kw"] == dict(
+        rms_eps=1e-20,
+        pre_eps=1e-6,
+        sinkhorn_eps=2e-6,
+        post_multiplier=2.0,
+        repeats=20,
+        norm_eps=3e-6,
+        early_prep=early_prep,
+    )
+
+
+@pytest.mark.cpu_test
+def test_split_proj_mhc_runs_the_deferred_projection_in_shifted_post_pre(monkeypatch):
+    """A deferred projection goes to the split op, and its FP8 parts to the MoE."""
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import split_proj_mhc
+
+    rows, mult, dim = 4, 4, 8
+
+    class TpuResidual(torch.Tensor):
+        # The branch is chosen by the device type, and this test runs on CPU.
+        @property
+        def device(self):
+            return torch.device("cpu") if self.ndim != 3 else FakeTpu
+
+    class FakeTpu:
+        type = "tpu"
+
+    residual = torch.randn(rows, mult, dim).as_subclass(TpuResidual)
+    calls = []
+
+    def split_op(*args):
+        calls.append(args)
+        return ("flat", "post", "comb", "value", "next_pre", "g0", "g1", "rs0", "rs1")
+
+    class Flat:
+        def view_as(self, other):
+            assert other is residual
+            return "new_residual"
+
+    def split_op_with_flat(*args):
+        return (Flat(), *split_op(*args)[1:])
+
+    monkeypatch.setattr(mhc, "_post_pre_flat_op", object())
+    monkeypatch.setattr(
+        split_proj_mhc, "get_split_proj_mhc_op", lambda: split_op_with_flat
+    )
+    monkeypatch.setattr(
+        mhc,
+        "get_shifted_post_pre_rms_op",
+        lambda: pytest.fail("the unsplit op ran on a deferred projection"),
+    )
+    split_proj_mhc.begin_layer()
+    try:
+        x = split_proj_mhc.maybe_defer_project_out(
+            torch.empty((rows, 2, 4)), "wa", "sa", "wb", "sb"
+        )
+        out = mhc.shifted_post_pre(
+            x,
+            residual,
+            "post_mix",
+            "comb_mix",
+            "fn",
+            "scale",
+            "base",
+            1e-20,
+            1e-6,
+            2e-6,
+            2.0,
+            20,
+            pre_mix="pre_mix",
+            norm_weight="norm",
+            norm_eps=3e-6,
+            fuse_rms=True,
+        )
+        assert out[:5] == ("new_residual", "post", "comb", "value", "next_pre")
+        assert split_proj_mhc.pop_routed() == ("g0", "g1", "rs0", "rs1")
+        split_proj_mhc.end_layer(check_empty=True)
+    finally:
+        split_proj_mhc.end_layer(check_empty=False)
+    (args,) = calls
+    assert args[1:5] == ("wa", "sa", "wb", "sb")
+    assert tuple(args[5].shape) == (rows, mult * dim)
+    assert args[6:] == (
+        *("post_mix", "comb_mix", "fn", "scale", "base", "pre_mix", "norm"),
+        *(1e-20, 1e-6, 2e-6, 2.0, 20, 3e-6),
+    )
+
+
 @pytest.mark.multichip
 @pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU7x split overlap")
 @pytest.mark.parametrize("early_prep", [False, True])
