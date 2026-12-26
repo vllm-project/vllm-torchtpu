@@ -3117,23 +3117,27 @@ COMBINE_MIN_TOKENS = 256
 COMBINE_PARITIES = 4
 # Steps of row lead. A step's rows are waited at its head, so at one step of
 # lead the DMA queue drains to empty at every boundary and refills from cold;
-# more lead keeps descriptors in flight across it. Must divide the rotation:
+# more lead keeps descriptors in flight across it.
 # 0 < COMBINE_LEAD < COMBINE_PARITIES.
-COMBINE_LEAD = 2
+COMBINE_LEAD = 3
 # Slots of each token whose row is started beside the step's output relayout;
 # the rest are started beside the reduction. Any value is correct for any
-# topk (it is capped at topk); 1 was tuned on one shape -- one v7x core, bf16
-# rows of 6144, topk 4, t_local=1024: 0 / 1 / 2 / 3 slots 27.1 / 26.1 / 26.6 /
-# 27.9 us.
-COMBINE_TAIL_SLOTS = 1
+# topk (it is capped at topk). Both knobs were tuned together on one shape --
+# one v7x core, bf16 rows of 6144, topk 4, t_local=1024 (us):
+#   lead 2: 0 / 1 / 2 / 3 slots  27.1 / 26.1 / 26.6 / 27.9
+#   lead 3: 0 / 1 / 2 / 3 slots  26.4 / 25.1 / 24.4 / 24.1; side by side,
+#           3 slots is 0.35 us faster than 2 but 876 bundles larger.
+COMBINE_TAIL_SLOTS = 2
 
 
 def combine_step_tokens(t_local):
     """Tokens a combine step stages, or 0 where this path does not apply.
 
-    The step loop is unrolled by parity so that every VMEM store has a static
-    buffer index, which needs an even step count; the group width has to divide
-    the step; and the fixed cost is only worth paying above COMBINE_MIN_TOKENS.
+    The steady-state loop is unrolled over whole rotations of COMBINE_PARITIES
+    steps (static buffer indices) and the last COMBINE_LEAD steps run apart,
+    which needs steps % COMBINE_PARITIES == 0 and steps > COMBINE_LEAD; the
+    group width has to divide the step; and the fixed cost is only worth
+    paying above COMBINE_MIN_TOKENS.
     """
     if t_local < COMBINE_MIN_TOKENS:
         return 0
@@ -3245,24 +3249,31 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                 out_vm.at[parity], out_hbm.at[pl.ds(step * tb, tb)], out_sems.at[parity]
             ).start()
 
-        def step_pair(pair, carry):
-            for parity in range(COMBINE_PARITIES):
-                step = pair * COMBINE_PARITIES + parity
-                if parity < COMBINE_PARITIES - COMBINE_LEAD:
-                    one_step(step, parity, True)
-                    continue
-                # steps % COMBINE_PARITIES == 0, so only these parities hold
-                # one of the last COMBINE_LEAD steps.
-                more = step + COMBINE_LEAD < steps
-                pl.when(more)(functools.partial(one_step, step, parity, True))
-                pl.when(~more)(functools.partial(one_step, step, parity, False))
-            return carry
-
-        for p in range(COMBINE_LEAD):
+        def first(p, carry):
             for i in range(tb):
                 for k in range(topk):
                     start_row(p * tb, p, i, k)
-        lax.fori_loop(0, steps // COMBINE_PARITIES, step_pair, jnp.int32(0))
+            return carry
+
+        def rotation(r, carry):
+            for parity in range(COMBINE_PARITIES):
+                one_step(r * COMBINE_PARITIES + parity, parity, True)
+            return carry
+
+        def last(step, carry):
+            one_step(step, step % COMBINE_PARITIES, False)
+            return carry
+
+        # Every step body is traced once: whole rotations that start rows, the
+        # final rotation's steps that still do, then the last COMBINE_LEAD
+        # (steps % COMBINE_PARITIES == 0) with nothing to start, whose parity
+        # is a loop index rather than a constant -- they only reduce.
+        rotations = steps // COMBINE_PARITIES
+        lax.fori_loop(0, COMBINE_LEAD, first, jnp.int32(0))
+        lax.fori_loop(0, rotations - 1, rotation, jnp.int32(0))
+        for parity in range(COMBINE_PARITIES - COMBINE_LEAD):
+            one_step((rotations - 1) * COMBINE_PARITIES + parity, parity, True)
+        lax.fori_loop(steps - COMBINE_LEAD, steps, last, jnp.int32(0))
         for p in range(COMBINE_PARITIES):
             pltpu.make_async_copy(out_vm.at[p], out_vm.at[p], out_sems.at[p]).wait()
 
