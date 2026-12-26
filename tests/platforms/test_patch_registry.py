@@ -250,6 +250,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_scheduler",
         "patch_newreq_blkarr",
         "patch_spin_until_readable",
+        "patch_kv_cache_manager_for_twins",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_mm_host_copies",
     ]
@@ -278,6 +279,11 @@ def test_manifest_preserves_lifecycle_dependencies():
         p for p in reg.PATCHES if p.target.endswith(":patch_newreq_blkarr")
     )
     assert newreq_entry.vllm_config is True
+    twin_groups_entry = next(
+        p for p in reg.PATCHES if p.target.endswith(":patch_kv_cache_manager_for_twins")
+    )
+    assert twin_groups_entry.vllm_config is True
+    assert "patch_kv_cache_manager_for_twins" in stages["platform_activation"]
     gemma4_dp_encoder_entry = next(
         p for p in reg.PATCHES if p.target.endswith(":maybe_patch_gemma4_mm_dp_encoder")
     )

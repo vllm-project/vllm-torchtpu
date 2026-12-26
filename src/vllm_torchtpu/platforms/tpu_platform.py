@@ -1276,6 +1276,7 @@ class TpuPlatform(Platform):
             additional_config_flags.EMIT_PLACEMENT_KEY,
             additional_config_flags.STAGE3_PARK_SEND_REGISTRATION_KEY,
             additional_config_flags.NEWREQ_BLKARR_KEY,
+            additional_config_flags.KV_TWIN_GROUPS_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
         # Likewise for a non-bool CPU pinning or deferred KV connector value.

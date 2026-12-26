@@ -123,6 +123,10 @@ A model directory can turn `tpu_cpu_pinning` on by default for its architectures
 
 `--additional-config '{"tpu_newreq_blkarr": true}'` (default `false`) packs `NewRequestData.block_ids` into a single int32 buffer during pickling and unpacks per-group `array.array('i')` on workers. A non-bool value fails at startup. Host-only serialization optimization, so it is excluded from the compile cache key. Off by default as a temporary fallback until the pinned vLLM includes upstream [vllm-project/vllm#75084](https://github.com/vllm-project/vllm/pull/75084) (at which point this key is removed; before then, it becomes default-on once an end-to-end long-context high-concurrency A/B shows a net host-CPU / TTFT win with zero regressions). See [Packed NewRequestData.block_ids](../developers_guide/newreq_blkarr.md).
 
+### KV twin groups (`additional_config`)
+
+`--additional-config '{"tpu_kv_twin_groups": true}'` (default `false`) groups contiguous identical `FullAttentionManager` and `SlidingWindowManager` KV cache groups (matching exact manager class, full `kv_cache_spec`, scalar settings, and `block_pool`) so twin groups skip redundant per-request work in `remove_skipped_blocks`, `get_num_blocks_to_allocate`, `allocate_new_blocks`, and `cache_blocks` whenever their representative group made no change. Models with zero groups or no twin classes skip installation with zero overhead. A non-bool value fails at startup. Host-only scheduling optimization, so it is excluded from the compile cache key. Off by default until an end-to-end high-concurrency hybrid-model A/B shows a net host-CPU / step-time win with zero accuracy or KV-accounting regressions (or until upstream [vllm-project/vllm#77248](https://github.com/vllm-project/vllm/pull/77248) lands in the pinned vLLM). See [KV Twin Groups](../developers_guide/kv_twin_groups.md).
+
 ## 3. Mixture-of-Experts (MoE) & Quantization
 
 | Variable | Default | Description |

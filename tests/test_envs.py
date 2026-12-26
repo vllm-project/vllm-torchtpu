@@ -108,6 +108,7 @@ def test_startup_rejects_use_tpu_pcp_manager_env(monkeypatch, vllm_config, value
         "tpu_emit_placement",
         "tpu_stage3_park_send_registration",
         "tpu_newreq_blkarr",
+        "tpu_kv_twin_groups",
     ],
 )
 def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, key):
@@ -130,6 +131,10 @@ def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, ke
         (
             "tpu_newreq_blkarr",
             "vllm_torchtpu.core.newreq_blkarr:patch_newreq_blkarr",
+        ),
+        (
+            "tpu_kv_twin_groups",
+            "vllm_torchtpu.core.kv_twin_groups:patch_kv_cache_manager_for_twins",
         ),
     ],
 )
