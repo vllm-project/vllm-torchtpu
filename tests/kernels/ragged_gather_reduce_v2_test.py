@@ -85,6 +85,17 @@ def ragged_scatter_and_reduce(
     return out
 
 
+def _v3_reaches_sparse_core_kernel(x: jax.Array) -> bool:
+    """Whether ragged_gather_reduce_v3 sends x to its SparseCore kernel rather
+    than its own fallback; mirrors the entry checks of that function."""
+    if get_sparse_core_info() is None or x.dtype != jnp.bfloat16:
+        return False
+    info = pltpu.get_tpu_info()
+    if x.shape[-1] % info.num_lanes != 0:
+        return False
+    return x.size * x.dtype.itemsize * 2 >= info.vmem_capacity_bytes * 0.6
+
+
 def _time_function(fn, *args, n_repeats=100):
     # Warmup
     for _ in range(10):
@@ -163,11 +174,14 @@ class ScatterTest(jtu.JaxTestCase):
             (ragged_gather_reduce_v1, "ragged_gather_reduce_v1"),
             (ragged_gather_reduce_v2, "ragged_gather_reduce_v2"),
         ]
-        # v3 handles one token subchunk per SparseCore SIMD lane and asserts the
-        # two match, so it only runs where the lane count is the subchunk size
-        # (16 lanes; v6e has 8). v1 and v2 are still checked on every chip.
-        sc_info = get_sparse_core_info()
-        if sc_info is None or sc_info.num_lanes == V3_TOKEN_SUBCHUNK:
+        # v3's SparseCore kernel handles one token subchunk per SIMD lane and
+        # asserts the two match (16 lanes; v6e has 8), so v3 is left out only
+        # where this shape would reach that kernel on a chip with another lane
+        # count. Its own fallback, and v1 and v2, are checked on every chip.
+        if (
+            not _v3_reaches_sparse_core_kernel(x)
+            or get_sparse_core_info().num_lanes == V3_TOKEN_SUBCHUNK
+        ):
             kernels.append((ragged_gather_reduce_v3, "ragged_gather_reduce_v3"))
         for rgr, name in kernels:
             try:
@@ -209,10 +223,18 @@ class ScatterTest(jtu.JaxTestCase):
             subcore_axis_name="subcore",
             tpu_info=info,
         )
-        # Lane-aligned columns of 768 = 6 x 128 split at most in two, leaving
-        # num_tot_cores / 2 row partitions; on a SparseCore with more of those
-        # than SIMD lanes (v6e: 32 subcores, 8 lanes) no legal split exists.
-        if cfg.num_tot_cores // cfg.num_column_partitions > cfg.sc_info.num_lanes:
+        # The largest lane-aligned power-of-two column split, worked out from
+        # the chip geometry rather than read from the config under test:
+        # 768 = 6 x 128 splits at most in two, leaving num_tot_cores / 2 row
+        # partitions. On a SparseCore with more of those than SIMD lanes (v6e:
+        # 32 subcores, 8 lanes) no legal split exists.
+        max_col_parts = 1
+        while (
+            cfg.num_tot_cores % (max_col_parts * 2) == 0
+            and hidden % (info.num_lanes * max_col_parts * 2) == 0
+        ):
+            max_col_parts *= 2
+        if cfg.num_tot_cores // max_col_parts > cfg.sc_info.num_lanes:
             self.skipTest(
                 f"hidden size {hidden} has no column split that fits the "
                 f"{cfg.sc_info.num_lanes} SIMD lanes of this TPU's SparseCore"
