@@ -855,6 +855,7 @@ def _spec_step_runner(num_output, logits_list, md_list, req_ids):
         "_sample_spec_verify_chunk",
         "_gather_spec_draft_probs",
         "spec_gather_bonus_and_target_logits",
+        "spec_gather_sampling_params",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     return runner
