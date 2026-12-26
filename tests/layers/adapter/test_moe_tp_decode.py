@@ -408,3 +408,39 @@ def test_failed_selftest_raises_and_arms_nothing(harness):
         moe_tp_decode.arm(model)
     runner = model.layers[0]
     assert not _armed(runner) and runner.shared_experts is not None
+
+
+@pytest.mark.parametrize("num_rows", [16, 32])
+def test_moe_tp_decode_suspended_padding_treats_all_rows_valid(harness, num_rows):
+    """Under suspend_padding_mask(), an armed draft layer treats every row as
+    valid without reading the target mask; afterward the target mask is restored."""
+    model = harness.model({})
+    draft = harness.model({}, prefix="draft.layers")
+    assert moe_tp_decode.arm(model, draft) == 2
+
+    x = torch.randn(num_rows, H).to(torch.bfloat16)
+    with token_padding.suspend_padding_mask():
+        draft.layers[0](hidden_states=x, router_logits=x)
+    _, _, _, draft_pad_mask, *_ = harness.op_calls[-1]
+    assert draft_pad_mask.shape == (num_rows,)
+    assert draft_pad_mask.dtype == torch.bool
+    assert not draft_pad_mask.any()
+
+    x_target = _x()
+    model.layers[0](hidden_states=x_target, router_logits=x_target)
+    _, _, _, target_pad_mask, *_ = harness.op_calls[-1]
+    assert target_pad_mask is token_padding._padding_state.local_padding_mask
+    assert 16 - int(target_pad_mask[:16].sum()) == 11
+
+
+def test_moe_tp_decode_unset_padding_outside_suspend_asserts(harness, monkeypatch):
+    """An unset padding state outside suspend_padding_mask() still fails loudly."""
+    model = harness.model({})
+    assert moe_tp_decode.arm(model) == 1
+    monkeypatch.setattr(token_padding, "_padding_state", None)
+    assert not token_padding.is_padding_mask_suspended()
+    x = _x()
+    with pytest.raises(
+        AssertionError, match="moe_tp_decode needs the token-padding mask"
+    ):
+        model.layers[0](hidden_states=x, router_logits=x)

@@ -19,13 +19,15 @@ from dataclasses import dataclass
 import torch
 
 _padding_state: "TokenPaddingState | _RowSubsetPadding | None" = None
+_padding_suspended: bool = False
 
 
 # TODO(DRZDONG): move this state onto vLLM's `ForwardContext.is_padding` (the
 # runner slices that buffer before the forward and the compile marks dim 0
-# dynamic), and replace `padding_of_rows`'s save/replace/restore of the module
-# global with `override_forward_context`; done when the MoE layers read the
-# mask from the forward context.
+# dynamic), replace `padding_of_rows`'s save/replace/restore of the module
+# global with `override_forward_context`, and delete `suspend_padding_mask()`,
+# `is_padding_mask_suspended()`, and `_padding_suspended`; done when the MoE
+# layers read the mask from the forward context.
 @dataclass
 class TokenPaddingState:
     """Track token padding."""
@@ -133,12 +135,34 @@ def padding_of_rows(select: Callable[[torch.Tensor], torch.Tensor]) -> Iterator[
         _padding_state = saved
 
 
+def is_padding_mask_suspended() -> bool:
+    """Whether ``suspend_padding_mask()`` is currently active."""
+    return _padding_suspended
+
+
+@contextlib.contextmanager
+def suspend_padding_mask() -> Iterator[None]:
+    """Hide the active padding state for a forward whose rows are not covered
+    by the target step's mask (e.g. Eagle3/MTP drafts)."""
+    global _padding_state, _padding_suspended
+    saved_state = _padding_state
+    saved_suspended = _padding_suspended
+    _padding_state = None
+    _padding_suspended = True
+    try:
+        yield
+    finally:
+        _padding_state = saved_state
+        _padding_suspended = saved_suspended
+
+
 def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:
     """Describe the rows of the next forward: [num_valid_tokens,
     num_padded_tokens) are padding. A no-op when no padding state is set.
 
     The mask is shared by every forward on this rank, so a forward whose rows
-    differ from the target step's (a drafter) must call this before it runs.
+    differ from the target step's (a drafter) must either call this before it
+    runs or wrap itself in ``suspend_padding_mask()``.
     """
     if _padding_state is not None:
         _padding_state.update(num_valid_tokens, num_padded_tokens)

@@ -606,8 +606,16 @@ def moe_tp_decode_forward(
     """Forward of an armed layer: shared + routed_scaling_factor * routed,
     already all-reduced over the TP group."""
     padding = token_padding._padding_state
-    assert padding is not None, "moe_tp_decode needs the token-padding mask"
-    if not isinstance(padding, token_padding.TokenPaddingState):
+    if padding is None:
+        assert token_padding.is_padding_mask_suspended(), (
+            "moe_tp_decode needs the token-padding mask"
+        )
+        # Padding is suspended (e.g. Eagle3/MTP drafts): treat every row of
+        # this forward as valid instead of reading the target mask.
+        pad_mask = torch.zeros(x.shape[0], dtype=torch.bool, device=x.device)
+    elif isinstance(padding, token_padding.TokenPaddingState):
+        pad_mask = padding.local_padding_mask
+    else:
         # The kernel reads the mask as a valid prefix (n_valid rows), which a
         # padding_of_rows selection is not.
         raise NotImplementedError(
@@ -620,7 +628,7 @@ def moe_tp_decode_forward(
         x,
         scores,
         bias,
-        padding.local_padding_mask,
+        pad_mask,
         layer.w13_weight,
         layer.w2_weight,
         layer.w13_weight_scale_inv,

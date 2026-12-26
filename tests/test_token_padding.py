@@ -581,6 +581,108 @@ def test_padding_of_rows_under_torch_compile_fullgraph():
         token_padding.set_padding_state(None)
 
 
+def test_suspend_padding_mask_clears_and_restores_state(monkeypatch):
+    class _FakeGroup:
+        world_size = 1
+
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_dp_group", lambda: _FakeGroup()
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.distributed.pcp.get_pcp_group", lambda: _FakeGroup()
+    )
+
+    state = token_padding.TokenPaddingState.create(8, "cpu")
+    state.update(2, 8)
+    token_padding.set_padding_state(state)
+    ids = torch.zeros((4, 2), dtype=torch.int32)
+    weights = torch.full((4, 2), 0.5)
+    logits = torch.ones((4, 3))
+    try:
+        assert not token_padding.is_padding_mask_suspended()
+        with token_padding.suspend_padding_mask():
+            assert token_padding.is_padding_mask_suspended()
+            assert token_padding._padding_state is None
+            assert (
+                token_padding.get_padding_mask_for_tokens(4, is_local_tensor=True)
+                is None
+            )
+            assert (
+                token_padding.get_padding_mask_for_tokens(4, is_local_tensor=False)
+                is None
+            )
+            ids_out, w_out = token_padding.zero_routing_weights_for_padding(
+                ids, weights
+            )
+            assert ids_out is ids and w_out is weights
+            assert token_padding.mask_router_logits_for_padding(logits) is logits
+            token_padding.mark_padding(0, 4)
+
+        assert not token_padding.is_padding_mask_suspended()
+        assert token_padding._padding_state is state
+        assert state.get_local_padding_mask(4).tolist() == [False, False, True, True]
+        _, w_target = token_padding.zero_routing_weights_for_padding(ids, weights)
+        assert w_target[:2].tolist() == [[0.5, 0.5], [0.5, 0.5]]
+        assert float(w_target[2:].abs().sum()) == 0.0
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_suspend_padding_mask_restores_nested_and_on_exception():
+    state = token_padding.TokenPaddingState.create(8, "cpu")
+    state.update(5, 8)
+    token_padding.set_padding_state(state)
+    rows = torch.tensor([7, 0])
+    try:
+        with token_padding.padding_of_rows(lambda mask: mask[rows]):
+            nested = token_padding._padding_state
+            with (
+                pytest.raises(RuntimeError, match="boom"),
+                token_padding.suspend_padding_mask(),
+            ):
+                assert token_padding.is_padding_mask_suspended()
+                assert token_padding._padding_state is None
+                with token_padding.suspend_padding_mask():
+                    assert token_padding.is_padding_mask_suspended()
+                assert token_padding.is_padding_mask_suspended()
+                raise RuntimeError("boom")
+            assert not token_padding.is_padding_mask_suspended()
+            assert token_padding._padding_state is nested
+        assert token_padding._padding_state is state
+    finally:
+        token_padding.set_padding_state(None)
+
+
+def test_suspend_padding_mask_under_torch_compile_fullgraph():
+    state = token_padding.TokenPaddingState.create(8, "cpu")
+    state.update(2, 8)
+    token_padding.set_padding_state(state)
+
+    def forward(ids, weights):
+        with token_padding.suspend_padding_mask():
+            _, draft_w = token_padding.zero_routing_weights_for_padding(
+                ids, weights, is_local_tensor=True
+            )
+        _, target_w = token_padding.zero_routing_weights_for_padding(
+            ids, weights, is_local_tensor=True
+        )
+        return draft_w, target_w
+
+    try:
+        torch._dynamo.reset()
+        compiled = torch.compile(forward, backend="eager", fullgraph=True)
+        draft_w, target_w = compiled(
+            torch.zeros((4, 2), dtype=torch.int32), torch.ones((4, 2))
+        )
+        assert draft_w.sum(dim=1).tolist() == [2.0, 2.0, 2.0, 2.0]
+        assert target_w.sum(dim=1).tolist() == [2.0, 2.0, 0.0, 0.0]
+        assert not token_padding.is_padding_mask_suspended()
+        assert token_padding._padding_state is state
+    finally:
+        torch._dynamo.reset()
+        token_padding.set_padding_state(None)
+
+
 def test_get_padding_mask_for_tokens_dp_sp_gathered_matches_dp_major_ep_order(
     monkeypatch,
 ):
