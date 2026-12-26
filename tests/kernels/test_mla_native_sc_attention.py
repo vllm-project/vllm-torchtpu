@@ -322,6 +322,57 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             2e-2,
         )
 
+    @parameterized.product(real_tokens=(1, 33, 52, 64), return_lse=(False, True))
+    def test_decode_chunks_are_bit_exact(self, real_tokens, return_lse):
+        """The T=64 decode bucket with `real_tokens` live: by default it gathers
+        and attends in 32-token chunks on a 4-token grid (bounded to the live
+        rows). The real rows equal the one-chunk, 16-token-grid path's bit for
+        bit."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("SparseCore cache-layout attention requires a TPU")
+        problem = _build_problem(
+            np.random.default_rng(20261226), k_scale=0.75, query_tokens=64, topk=2048
+        )
+        cu_q_lens = jnp.array([0, real_tokens], jnp.int32)
+        distribution = (
+            jnp.array([1, 1, 1], jnp.int32)
+            if real_tokens == 1
+            else jnp.array([0, 1, 1], jnp.int32)
+        )
+
+        def run(**extra):
+            return sparse_mla.sparse_ragged_paged_attention(
+                problem["q"],
+                problem["sparsecore_nope"],
+                problem["sparsecore_rope"],
+                problem["topk"],
+                problem["page_table"],
+                cu_q_lens,
+                distribution,
+                sm_scale=0.125,
+                k_scale=0.75,
+                return_lse=return_lse,
+                cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+                **extra,
+            )
+
+        chunked, one_chunk = jax.block_until_ready((run(), run(decode_bucket_tokens=0)))
+        if return_lse:
+            (chunked, chunked_lse), (one_chunk, one_chunk_lse) = chunked, one_chunk
+            np.testing.assert_array_equal(
+                np.asarray(chunked_lse)[:real_tokens],
+                np.asarray(one_chunk_lse)[:real_tokens],
+            )
+        real = np.asarray(chunked, dtype=np.float32)[:real_tokens]
+        np.testing.assert_array_equal(
+            real, np.asarray(one_chunk, dtype=np.float32)[:real_tokens]
+        )
+        # Positive control: the comparison must be able to fail.
+        self.assertGreater(
+            np.abs(real - np.asarray(problem["q"], np.float32)[:real_tokens]).max(),
+            2e-2,
+        )
+
     @parameterized.parameters(1, 100)
     def test_mixed_step_bucket_real_rows_match_reference(self, real_tokens):
         """A DP-padded mixed step: the T=1024 bucket with `real_tokens` live.

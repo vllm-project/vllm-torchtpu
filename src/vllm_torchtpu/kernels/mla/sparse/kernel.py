@@ -41,6 +41,12 @@ DEFAULT_STAGE_MIN_TOKENS = 256
 # Calls of at least this many tokens route all-selected prefill chunks to
 # `dense_prefix` (`sparse_ragged_paged_attention`'s `dense_prefix_min_tokens`).
 DEFAULT_DENSE_PREFIX_MIN_TOKENS = 256
+# Calls of more than `small_chunk_tokens` and at most this many tokens (the
+# decode buckets) gather and attend in `DEFAULT_DECODE_CHUNK_SIZE`-token chunks
+# on a `DEFAULT_DECODE_BATCH_SIZE`-token grid.
+DEFAULT_DECODE_BUCKET_TOKENS = 64
+DEFAULT_DECODE_CHUNK_SIZE = 32
+DEFAULT_DECODE_BATCH_SIZE = 4
 # The native SparseCore gather's unit, which `topk_cap` must be a multiple of.
 GATHER_ATOM_ROWS = native_sc_gather.OCCURRENCES_PER_ATOM
 
@@ -1193,6 +1199,9 @@ def prepare_outputs(
         "live_gather_all_chunks",
         "topk_cap",
         "lse_lane_dense",
+        "decode_bucket_tokens",
+        "decode_chunk_size",
+        "decode_batch_size",
     ),
 )
 def sparse_ragged_paged_attention(
@@ -1230,6 +1239,9 @@ def sparse_ragged_paged_attention(
     topk_cap: int | None = None,
     q_pe: jax.Array | None = None,
     lse_lane_dense: bool = False,
+    decode_bucket_tokens: int = DEFAULT_DECODE_BUCKET_TOKENS,
+    decode_chunk_size: int = DEFAULT_DECODE_CHUNK_SIZE,
+    decode_batch_size: int = DEFAULT_DECODE_BATCH_SIZE,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
 
@@ -1314,6 +1326,14 @@ def sparse_ragged_paged_attention(
       lse_lane_dense: With `return_lse`, carry the log-sum-exp as f32[tokens,
         heads] through the kernel instead of f32[tokens, heads, 1] (lane-padded
         tiles). Same values.
+      decode_bucket_tokens: SparseCore layout, uncapped: calls of more than
+        `small_chunk_tokens` and at most this many tokens (decode buckets)
+        gather and attend in `decode_chunk_size`-token chunks with a
+        `decode_batch_size`-token attention grid, in place of
+        `gather_and_attention_chunk_size` and `attention_kernel_batch_size`.
+        Same output for every live row.
+      decode_chunk_size: See `decode_bucket_tokens`.
+      decode_batch_size: See `decode_bucket_tokens`.
 
     Returns:
       The output of attention, or `(output, lse)` when `return_lse` is set.
@@ -1431,6 +1451,16 @@ def sparse_ragged_paged_attention(
             f"dividing topk ({topk})"
         )
 
+    if (
+        sparsecore_layout
+        and topk_cap is None
+        and small_chunk_tokens < q.shape[0] <= decode_bucket_tokens
+    ):
+        # Each chunk's attention runs while the next chunk gathers, and the
+        # fine grid bounds both to the live rows (a ragged decode batch).
+        gather_and_attention_chunk_size = decode_chunk_size
+        attention_kernel_batch_size = decode_batch_size
+        small_chunk_tokens = 0
     num_chunks = cdiv(q.shape[0], gather_and_attention_chunk_size)
     # With the cap, translate the top-k once per call straight into the capped
     # window-major layout, live windows only (`prepare_capped_window_indices`),
