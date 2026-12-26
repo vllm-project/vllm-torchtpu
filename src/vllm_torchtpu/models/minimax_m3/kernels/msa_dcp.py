@@ -4488,15 +4488,17 @@ def attend_and_merge(
         selection == "candidates"
         and not small
         and envs.TPU_MINIMAX_M3_DCP_CANDIDATES_T
+        and dcp * topk < _KERNEL_MERGE_MIN_CANDIDATES
     ):
         # TPU_MINIMAX_M3_DCP_CANDIDATES_T: the candidates cross and merge with
         # the tokens on lanes (`merge_candidates_t`); the prefill indexer's
         # unfold kernel leaves them so. The same selection.
         cand_all = jax.lax.all_gather(candidates.T, axis, axis=0)
+        picks = merge_candidates_t(cand_all, topk)
         out, lse = msa_attend_selected_dcp(
             q_all,
             kv_cache,
-            merge_candidates_t(cand_all, topk),
+            picks,
             seq_lens,
             block_tables,
             cu_q_lens,
