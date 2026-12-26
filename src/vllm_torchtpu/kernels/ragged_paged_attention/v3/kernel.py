@@ -2836,46 +2836,52 @@ def ragged_paged_attention(
                 "decode_token_major_out takes bf16 queries, one KV head of head_dim "
                 "128 and at most one token per sequence slot"
             )
-        out, kv_cache = run_rpa_kernel(
-            qkv if decode_qkv else q,
-            kv,
-            kv_cache,
-            **_prepare_block_sizes(d_block_sizes, RpaCase.DECODE),
-            static_q_len=1,
-            case=RpaCase.DECODE,
-        )
+
+        def decode_stage(kv_cache):
+            return run_rpa_kernel(
+                qkv if decode_qkv else q,
+                kv,
+                kv_cache,
+                **_prepare_block_sizes(d_block_sizes, RpaCase.DECODE),
+                static_q_len=1,
+                case=RpaCase.DECODE,
+            )
 
         # The mixed stage has no rows here and never runs, but it stays in the
         # program with the KV cache flowing through it: without it XLA assigns the
         # decode program's memory differently (a hybrid model's Mamba caches were
-        # left in HBM, a slower step). Its attention output is never read; with
-        # decode_qkv its queries are zeros, so the projection is not an operand.
+        # left in HBM, a slower step). Its attention output is never read.
         mixed = functools.partial(
             run_rpa_kernel,
             **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
             static_q_len=None,
             case=RpaCase.MIXED,
         )
-        if decode_qkv:
 
-            def run_mixed_unused(operands):
+        def unused_mixed_stage(run_mixed, operands):
+            return lax.cond(
+                distribution[2] > distribution[1],
+                run_mixed,
+                lambda operands: operands,
+                operands,
+            )[1]
+
+        if decode_qkv:
+            # Zero queries, so the projection is not an operand; and before the
+            # decode stage: after it, XLA started the prefetches of the ops after
+            # attention (the output projection's weight) only once the cond was
+            # past, so they waited exposed after the kernel.
+            def run_mixed_zero_q(operands):
                 kv_in, kv_cache = operands
                 q_zero = jnp.zeros(q_layout.shape, q_layout.dtype)
                 return kv_in, mixed(q_zero, kv_in, kv_cache)[1]
 
-            operands = (kv, kv_cache)
-        else:
+            kv_cache = unused_mixed_stage(run_mixed_zero_q, (kv, kv_cache))
+            return decode_stage(kv_cache)
 
-            def run_mixed_unused(operands):
-                return mixed(operands[0], kv, operands[1])
-
-            operands = (q, kv_cache)
-
-        _, kv_cache = lax.cond(
-            distribution[2] > distribution[1],
-            run_mixed_unused,
-            lambda operands: operands,
-            operands,
+        out, kv_cache = decode_stage(kv_cache)
+        kv_cache = unused_mixed_stage(
+            lambda operands: mixed(operands[0], kv, operands[1]), (q, kv_cache)
         )
         return out, kv_cache
 
