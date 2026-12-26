@@ -182,9 +182,7 @@ def _extract_candidates(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
 
 def _select_column(table: torch.Tensor, col: torch.Tensor) -> torch.Tensor:
     """``table[row, col[row]]`` as ``[B, 1]`` int64, without an HLO gather."""
-    cols = torch.arange(table.shape[1], dtype=col.dtype, device=table.device)
-    picked = torch.where(cols.unsqueeze(0) == col, table, torch.zeros_like(table))
-    return picked.sum(dim=-1, keepdim=True, dtype=torch.int32).to(torch.int64)
+    return _take_columns(table.to(torch.int32), col).to(torch.int64)
 
 
 def _gather_with_greedy(
@@ -342,6 +340,8 @@ def spec_verify_topk_topp(
     width = all_logits.shape[-1]
     num_reqs = bonus_logits_indices.shape[0]
 
+    # candidates_sorted below: _keep_top_candidates sorts each row, and the
+    # samplers' division by a positive temperature keeps the order.
     bonus_token_ids = _sample_candidates(
         torch.index_select(all_logits, 0, bonus_logits_indices),
         torch.index_select(all_ids, 0, bonus_logits_indices),
