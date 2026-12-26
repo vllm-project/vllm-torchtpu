@@ -536,8 +536,9 @@ def _ragged_paged_attention_kernel_loop(
         """One flash attention step on values: (p, v, exp_m_diff, m, l).
 
         `apply_mask=False`: the caller knows every key of `k` is visible to every
-        query row of `q` (no causal, length or window mask would drop any), so none
-        is built; where they would all be true this is the same arithmetic.
+        query row of `q` (no causal or length mask would drop any), so none is
+        built; where they would all be true this is the same arithmetic. Not with a
+        sliding window.
 
         `scores`: q.K^T (float32) computed by the caller, used in place of q and k's
         dot (q and k still give the shapes); not with q_scale, which scales q first."""
@@ -550,6 +551,7 @@ def _ragged_paged_attention_kernel_loop(
         assert l_prev.shape == (actual_bq_csz * num_q_heads_per_kv_head, 128)
         assert m_prev.shape == (actual_bq_csz * num_q_heads_per_kv_head, 128)
         assert k.dtype == v.dtype
+        assert apply_mask or sliding_window is None
 
         # Follow FlashAttention-2 forward pass.
         if q_scale is not None:
