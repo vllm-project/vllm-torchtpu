@@ -124,10 +124,14 @@ ROUTING_WINDOW = 32
 # Below this many routed pairs per shard the plan's cost is its operation
 # COUNT, not its element count -- at the decode buckets it is ~35 small
 # operations with no hot spot -- so the window's extra prefix tables cost
-# more than its quadratic term saves and the block-wide pass is kept. The
-# crossover is measured: at 2560 pairs the split trades 4.9 model us for
-# five more entry operations, and at 10240 it trades 67 for five.
-ROUTING_WINDOW_MIN_PAIRS = 4096
+# more than its quadratic term saves and the block-wide pass is kept. A cost
+# model put the crossover between 2560 pairs (4.9 model us for five more
+# entry operations) and 10240 (67 for five); on device it pays from 2048 on
+# MiniMax-M3.1's SP prefill steps (the only model this value was measured
+# on): the block-wide passes take 5.2 us a layer at 2048 pairs and 29 us at
+# 3072 (three passes with the pre-sum lists), against ~1 us windowed at
+# 4096.
+ROUTING_WINDOW_MIN_PAIRS = 2048
 
 
 def pow2_shift(m, what):

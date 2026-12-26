@@ -59,6 +59,9 @@ GEOMETRIES = [
     pytest.param(8, 64, 64, 10, id="decode_t64_ep8_g64"),
     pytest.param(8, 512, 64, 10, id="prefill_t512_ep8_g64"),
     pytest.param(4, 128, 32, 8, id="ep4_g32_topk8"),
+    # MiniMax-M3.1's 4096-token SP step: 2048 pairs a shard, the windowed
+    # rank pass's lower edge (`ROUTING_WINDOW_MIN_PAIRS`).
+    pytest.param(8, 512, 18, 4, id="sp4k_t512_ep8_g18_topk4"),
 ]
 
 
