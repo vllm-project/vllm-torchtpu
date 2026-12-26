@@ -257,6 +257,15 @@ def mesh_chip_groups(mesh) -> Groups:
     return chip_groups(devices)
 
 
+def chip_pair_mesh(axis_name: str) -> tuple[Any, tuple[tuple[int, int], ...]]:
+    """``build_ep_mesh(axis_name)`` and its ``chip_pair_table``, for an op
+    whose kernel splits work between each chip's two cores."""
+    mesh = build_ep_mesh(axis_name=axis_name)
+    if mesh is None:
+        raise RuntimeError("a chip-pair split needs an expert-parallel mesh")
+    return mesh, chip_pair_table(mesh)
+
+
 def chip_pair_table(mesh) -> tuple[tuple[int, int], ...]:
     """Per mesh index of a one-axis mesh of two cores a chip: (its chip-mate's
     index, its half), for kernels that split work between the two cores."""

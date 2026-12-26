@@ -1029,6 +1029,73 @@ def project_out(
     return _ops["project_out"](output, wa, sa, wb, sb)
 
 
+# Single character: torch_tpu's local-shape helper iterates a spec entry.
+_PAIR_AXIS = "o"
+
+
+@functools.cache
+def project_out_pair() -> Any:
+    """``project_out`` over the EP mesh, taking two more operands: ``wa_head``
+    (``project_out_pair_head``) and rank [1, 1], this core's mesh index. At
+    the row counts the chip-pair kernel takes (output_projection.
+    is_pair_supported), each chip's two cores split wo_a's groups and wo_b's
+    columns; every rank must call it with the same shapes (EP-DP lockstep).
+    ``sa`` and ``sb`` are 1-D."""
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal import pallas
+
+    from vllm_torchtpu.distributed.ep_mesh import chip_pair_mesh
+
+    mesh, pairs = chip_pair_mesh(_PAIR_AXIS)
+    rows, flat = P(_PAIR_AXIS, None), P(_PAIR_AXIS)
+    specs = (P(_PAIR_AXIS, None, None), rows, flat, rows, flat, rows, rows)
+
+    def local(x, wa, sa, wb, sb, wa_head, rank):
+        if x.shape[0] and output_projection.is_pair_supported(x, wa, sa, wb, sb):
+            head = (
+                wa_head if x.shape[0] <= output_projection.PAIR_HEAD_MAX_ROWS else None
+            )
+            return output_projection.fused_output_projection_pair(
+                x, wa, sa, wb, sb, rank[0, 0], head, pairs=pairs
+            )
+        return _project_out(x, wa, sa, wb, sb)
+
+    def project_out_pair(
+        x: jax.Array,
+        wa: jax.Array,
+        sa: jax.Array,
+        wb: jax.Array,
+        sb: jax.Array,
+        wa_head: jax.Array,
+        rank: jax.Array,
+    ) -> jax.Array:
+        return jax.shard_map(
+            local, mesh=mesh, in_specs=specs, out_specs=rows, check_vma=False
+        )(x, wa, sa, wb, sb, wa_head, rank)
+
+    op = pallas.jax_op(
+        "pallas::dsv41v2_project_out_pair",
+        project_out_pair,
+        mesh=mesh,
+        input_partition_specs=cast(Any, specs),
+        output_partition_specs=rows,
+    )
+    op.register_fake(
+        lambda x, wa, sa, wb, sb, wa_head, rank: x.new_empty((x.shape[0], wb.shape[1]))
+    )
+    return op
+
+
+def project_out_pair_head(wa: torch.Tensor, index: int) -> torch.Tensor:
+    """``project_out_pair``'s ``wa_head`` on mesh index ``index``: the wo_a
+    groups of its half the kernel reads from VMEM, a copy made at load."""
+    from vllm_torchtpu.distributed.ep_mesh import chip_pair_mesh
+
+    half = chip_pair_mesh(_PAIR_AXIS)[1][index][1]
+    first, last = output_projection.pair_head_columns(half, wa.shape[1])
+    return wa[:, first:last].contiguous()
+
+
 def prepare_swa(
     table: torch.Tensor,
     starts: torch.Tensor,

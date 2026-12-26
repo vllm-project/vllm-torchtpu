@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_QB_ROPE_EXACT_ROWS: bool = True
     TPU_DEEPSEEK_V41_QB_BEFORE_SELECTION: bool = False
     TPU_DEEPSEEK_V41_QB_CHIP_SPLIT: bool = False
+    TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_CSA2_DEEP_GATHER: bool = True
     TPU_K3_SP_PREFILL: bool = False
     TPU_INCREMENTAL_BLOCK_TABLE_UPLOAD: bool = True
@@ -819,6 +820,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # runs the same token bucket, as the MoE layers' collectives already need.
     "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT": env_bool(
         "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT", default=False
+    ),
+    # Fused output projection (wo_a, wo_b) under EP-DP lockstep, on chips with
+    # two cores in the EP mesh: at the row counts
+    # output_projection.is_pair_supported takes (decode buckets), the two
+    # cores of each chip split wo_a's groups and wo_b's columns, each
+    # streaming half of them (fused_output_projection_pair; each layer keeps
+    # a copy of its half's first two wo_a groups, 8 MiB, for the kernel to
+    # read from VMEM), in a call of its own after the CSA2
+    # attention (TPU_DEEPSEEK_V41_CSA2_PROJECTION's fusion is off under it).
+    # Same values (bit-exact).
+    "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT": env_bool(
+        "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT", default=False
     ),
     # CSA2 SparseCore word/scale gather: three staging slots in flight and
     # DMA-zeroed invalid rows instead of two slots cleared by vector stores

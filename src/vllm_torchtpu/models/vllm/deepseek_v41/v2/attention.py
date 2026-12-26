@@ -577,6 +577,9 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
     _fused_preprocess = False
     # Q-B with each chip's two cores splitting the heads (QB_CHIP_SPLIT).
     _qb_pair_op: Any = None
+    # The output projection with each chip's two cores splitting wo_a and wo_b
+    # (OPROJ_CHIP_SPLIT).
+    _oproj_pair_op: Any = None
     _packed_compressor_op: Any = None
     _address_compressor_op: Any = None
     # `CompressorLayout` fields the fused compressor ops were built for, set
@@ -2221,12 +2224,36 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         self._defer_o_proj = (
             self._fused_wo_b and envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS > 1
         )
+        # Decode with each chip's two cores splitting wo_a and wo_b: a call
+        # of its own after the attention.
+        self._oproj_pair_op = (
+            csa2_adapter.project_out_pair()
+            if self._fused_wo_b
+            and not self._defer_o_proj
+            and envs.TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT
+            else None
+        )
+        if self._oproj_pair_op is not None:
+            from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index
+
+            index = cast(int, ep_mesh_index())
+            # Copies, rebuilt here whenever wo_a is (re)loaded.
+            head = csa2_adapter.project_out_pair_head(self.wo_a.weight, index)
+            if head.device.type == "tpu":
+                synchronize_tensors([head])
+            self.register_buffer("_wo_a_pair_head", head, persistent=False)
+            self.register_buffer(
+                "_ep_rank_index",
+                torch.tensor([[index]], dtype=torch.int32, device=head.device),
+                persistent=False,
+            )
         # Otherwise the CSA2 attention op returns the projection itself.
         self._csa2_projects = (
             self._fused_wo_b
             and not self._defer_o_proj
             and self.padded_heads == self.n_local_heads
             and envs.TPU_DEEPSEEK_V41_CSA2_PROJECTION
+            and self._oproj_pair_op is None
         )
 
     def _flip_compressor_weight(self):
@@ -2303,6 +2330,16 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         assert output.dtype == torch.bfloat16
         assert output.shape[1:] == (self.n_local_heads, self.head_dim)
         if self._csa2:
+            if self._oproj_pair_op is not None:
+                return self._oproj_pair_op(
+                    output,
+                    self.wo_a.weight,
+                    self.wo_a.weight_scale.reshape(-1),
+                    self.wo_b.weight,
+                    self.wo_b.weight_scale,
+                    self._wo_a_pair_head,
+                    self._ep_rank_index,
+                )
             if self._fused_wo_b:
                 return csa2_adapter.project_out(
                     output,

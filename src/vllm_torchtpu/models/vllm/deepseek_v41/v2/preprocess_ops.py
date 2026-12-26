@@ -225,12 +225,9 @@ _PAIR_AXIS = "q"
 @functools.cache
 def _qb_pair_mesh() -> tuple[Any, tuple[tuple[int, int], ...]]:
     """The EP mesh and, per mesh index, (its chip-mate's index, its half)."""
-    from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, chip_pair_table
+    from vllm_torchtpu.distributed.ep_mesh import chip_pair_mesh
 
-    mesh = build_ep_mesh(axis_name=_PAIR_AXIS)
-    if mesh is None:
-        raise RuntimeError("the chip-pair Q-B projection needs an expert-parallel mesh")
-    return mesh, chip_pair_table(mesh)
+    return chip_pair_mesh(_PAIR_AXIS)
 
 
 def qb_rope_pair_head(weight: torch.Tensor, index: int) -> torch.Tensor:
