@@ -1246,14 +1246,13 @@ def _mask_padded_rows(gating, is_padding, rank):
 _SP_TILE_M = 256
 _SP_HEIGHT_RUNGS = 1
 # Steps from which the SP op pre-sums a token's rows per expert shard
-# (`fused_ep_moe_v2`'s ``presum_rows``). On MiniMax-M3.1 prefill shapes the
-# kernel is bound by its bf16 return push at 8192 tokens (a 16.7% cut in
-# pushed bytes: -41..-91 us per call on served routing samples) and by
-# compute at 4096 and 6144 (the same cut: -1..-2 us), where the pre-sum's own
-# work would be a net cost. Those steps also pre-sum across a chip's two cores
-# (`presum_chips`, where the mesh pairs them: `_pairs_chip_cores`): the return
-# push is bound by the off-chip links.
-_SP_PRESUM_MIN_TOKENS = 8192
+# (`fused_ep_moe_v2`'s ``presum_rows``), and across a chip's two cores
+# (`presum_chips`, where the mesh pairs them: `_pairs_chip_cores`). On
+# MiniMax-M3.1 prefill shapes the kernel is bound by its bf16 return push
+# over the off-chip links at 6144 and 8192 tokens (6144: 478 -> 408 us per
+# call with both pre-sums, 8 routing samples) and by compute at 4096, where
+# the pre-sum's own work would be a net cost.
+_SP_PRESUM_MIN_TOKENS = 6144
 # Local tokens from which the SP op's slab scatters wait for its activation
 # all-gather (`fused_ep_moe_v2`'s ``agq_min_local_tokens``). Unfenced, XLA
 # enqueues the all-gather behind the scatters, so the replica split, the
