@@ -70,7 +70,8 @@ SHARD = {"kv", "idx", "sh_w1", "sh_s1", "sh_w2", "sh_s2", "wq", "sq"}
 
 
 @functools.lru_cache(maxsize=None)
-def _run(t, nl_total, nl, negctl=False, seed=0):
+def _run(t, nl_total, nl, negctl=False, seed=0, pre=""):
+    """pre: MKB_WSD_STAGE_PRE for the ws program (the caller sets the env; part of the cache key)."""
     base, per, scs, meta = _layers(t, nl_total, seed)
     sl, bt, cu, dist = meta
     rc = T.rc_for(t)
@@ -177,3 +178,17 @@ def test_ws_dcp4_negative_control():
     a, b = _run(96, 4, 2, negctl=True)
     bad = _diff(a, b)
     assert bad and ("qkv_next" in bad or "res_next" in bad), bad
+
+
+@pytest.mark.parametrize("t,L,nl,pre,ows", [(96, 4, 2, "bar+q", "0"), (96, 4, 2, "nobar+q", "1"),
+                                             (128, 4, 2, "bar", "1")])
+def test_ws_dcp4_stage_pre_matches_chain(t, L, nl, pre, ows, monkeypatch):
+    """MKB_WSD_STAGE_PRE: one lane round per layer (bar: the stage's entry round folded into the KV gather's; nobar:
+    none, persistent landing buffers), the stage's query-head copies issued after the q rotation (q), and
+    MKB_WSD_OW_SCOPED (o_w / o_s in the attention scope): the same bits as the chain."""
+    monkeypatch.setenv("MKB_WSD_STAGE_PRE", pre)
+    monkeypatch.setenv("MKB_WSD_OW_SCOPED", ows)
+    a, b = _run(t, L, nl, pre=pre + ows)
+    assert np.isfinite(a[0].astype(np.float32)).all() and np.abs(a[0].astype(np.float32)).max() > 0
+    bad = _diff(a, b)
+    assert not bad, bad

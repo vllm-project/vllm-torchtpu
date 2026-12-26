@@ -129,14 +129,38 @@ def _block(ref, block_shape, index):
     return ref.at[tuple(idx)]
 
 
+# Scratch entries (merge) a peer writes or signals: q_all, cand_all, the q / cand send / recv semaphores, the partials'
+# and LSEs' landing buffers and their semaphores. A parent that runs the stage's entry round itself (pre "bar") holds
+# them across that round (stage.Given), so they are live before any peer's copy.
+REMOTE_SCRATCH = (0, 1, 9, 10, 12, 13, 16, 17)
+PRE_KNOBS = frozenset({"bar", "q"})
+
+
+def start_q(me, q_ref, q_all, send_sem, recv_sem, *, axis, dcp, interpret, local=False):
+    """Step 1's query-head copies: this rank's rotated heads q_ref [Hl, T, D] into every peer's slot ``[me]`` of
+    q_all and its own slot (the body with pre "q" skips them; a parent issues them earlier, after the rotation, so
+    they land under the indexer). The same copies, semaphores and bytes as the body's."""
+    num_heads = q_ref.shape[0]
+    mine = pl.ds(pl.multiple_of(me * num_heads, num_heads), num_heads)
+    for k in range(1, dcp):
+        peer = me if local else jax.lax.rem(me + k, dcp)
+        msa_dcp_fused._remote(q_ref, q_all.at[mine], send_sem.at[_Q, k], recv_sem.at[_Q, k], axis, peer,
+                              interpret).start()
+    q_all[mine] = q_ref[...]
+
+
 def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
-          barrier_sem=None):
+          barrier_sem=None, pre=frozenset()):
     """The stage body (refs as `_call` hands them). `barrier_sem`: a parent
     kernel's own REGULAR semaphore for the entry barrier (MKB: barrier counts
     are fungible, so a stage must not share the call's barrier semaphore
     with another collective), None = the call's barrier semaphore. `axis`:
     a mesh axis name, or a callable DCP index -> device id
-    (`msa_dcp_fused._device`; `lane_axis` under the 1-D TP mesh)."""
+    (`msa_dcp_fused._device`; `lane_axis` under the 1-D TP mesh).
+    `pre` (MKB parents, same bits): "bar" the parent ran this stage's entry
+    round (one lane round that also covers its KV gather, with the
+    REMOTE_SCRATCH entries held across it); "q" the parent already issued
+    the query-head copies (start_q) — the body keeps their waits."""
     attn = parts.attn
     g_ = num_kv
     (rank_ref,), refs = refs[:1], refs[1:]
@@ -194,7 +218,8 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
         )
 
     # 1. Every rank is in the call; its query heads go out first.
-    if not interpret and not local:
+    assert not pre - PRE_KNOBS and ("q" not in pre or "bar" in pre), pre
+    if not interpret and not local and "bar" not in pre:
         barrier = barrier_sem if barrier_sem is not None else pltpu.get_barrier_semaphore()
         for k in peers:
             pl.semaphore_signal(
@@ -204,13 +229,15 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
             )
         pl.semaphore_wait(barrier, dcp - 1)
     mine = pl.ds(pl.multiple_of(me * num_heads, num_heads), num_heads)
-    for k in peers:
-        remote(q_ref, q_all.at[mine], _Q, k).start()
+    if "q" not in pre:
+        for k in peers:
+            remote(q_ref, q_all.at[mine], _Q, k).start()
     own_rows = pl.ds(0, num_tokens)
     for k in peers:
         remote(cand_ref, cand_all.at[me, own_rows], _CAND, k).start()
     # Under the gathers: this rank's own slots and the call's scalars.
-    q_all[mine] = q_ref[...]
+    if "q" not in pre:
+        q_all[mine] = q_ref[...]
     cand_all[me, own_rows] = cand_ref[...]
     merge_kernel, merge_rows, merge_padded = _merge_body(num_tokens)
     if merge_padded > num_tokens:
@@ -512,10 +539,10 @@ class StageParts(NamedTuple):
 
 def stage_parts(
     num_tokens, num_heads, head_dim, dtype, kv_cache, scale_cache, table, width,
-    *, axis, dcp, sm_scale, topk, merge, interpret, local=False, barrier_sem=None,
+    *, axis, dcp, sm_scale, topk, merge, interpret, local=False, barrier_sem=None, pre=frozenset(),
 ):
     """The stage's body, operand kinds, outputs and scratch for a step of
-    `num_tokens` rows. `kv_cache` / `scale_cache` (its row0 view) / `table`:
+    `num_tokens` rows. `pre`: _body's (MKB parents; same bits). `kv_cache` / `scale_cache` (its row0 view) / `table`:
     the arrays (or tracers) the call reads; only their shapes reach the
     body. `width`: the candidates' columns."""
     if dcp != DCP:
@@ -585,6 +612,7 @@ def stage_parts(
     kern = functools.partial(
         _body, axis=axis, dcp=dcp, topk=topk, num_kv=num_kv, parts=parts,
         merge=merge, interpret=interpret, local=local, barrier_sem=barrier_sem,
+        pre=frozenset(pre),
     )
 
     def nbytes(shapes):

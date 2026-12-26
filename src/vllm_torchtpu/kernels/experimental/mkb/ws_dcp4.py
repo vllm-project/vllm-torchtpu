@@ -28,6 +28,21 @@ Env (all same bits):
   MKB_WSD_BORROW          (default 1) the routed stream's gathered rows live in the o_w buffer (dead from the o_proj
                           until the next layer's o_w lands; that prefetch then starts after Kernel A)
   MKB_WSD_ATT_SCOPED      (default 1 on TPU) the attention phase's buffers in one per-layer scope
+  MKB_WSD_STAGE_PRE       (default off) "+"-joined: bar = one lane round per layer: the DCP 4 stage's entry round is
+                          folded into the KV gather's (the stage's peer-written buffers / semaphores,
+                          dcp4_stage.REMOTE_SCRATCH, live in the attention scope from that round on); nobar = no lane
+                          round at all: the gather's landing buffers and the stage's peer-written scratch persist for
+                          the call (a peer starts layer l + 1's copies only once it holds the second all-reduce of
+                          layer l, which carries every rank's contribution sent after its attention of layer l: the
+                          landing buffers are dead by then); q (with bar / nobar) = the stage's query-head copies
+                          start right after the q rotation (under the write / indexer / candidates) instead of at the
+                          stage entry (dcp4_stage.start_q). "1" = bar+q. Same copies, same bits.
+  MKB_WSD_OW_SCOPED       (default 0) the o_proj weight / scale of the layer in the attention phase's scope, DMA'd at the
+                          layer's attention entry (under rope / gather / indexer / stage, waited at the o_proj) instead
+                          of a persistent buffer prefetched a layer ahead: 6.3 MiB less VMEM in Kernel A's phase (one
+                          routed row chunk at T192). Implies MKB_WSD_BORROW 0 (that buffer is gone during Kernel A).
+  MKB_WSD_PROBE           timing only (wrong numbers): "stage_local" = the DCP 4 stage's copies go to this rank itself
+                          (dcp4_stage local: no communication, no stage round) -> the stage's exposed communication.
 """
 
 import functools
@@ -68,6 +83,16 @@ class _Row:
 
 def _on(name, default):
     return os.environ.get(name, default) == "1"
+
+
+def stage_pre_knobs(spec=None):
+    """MKB_WSD_STAGE_PRE -> knobs (frozenset of "bar", "nobar", "q")."""
+    raw = os.environ.get("MKB_WSD_STAGE_PRE", "") if spec is None else spec
+    raw = "bar+q" if raw == "1" else "" if raw == "0" else raw
+    knobs = frozenset(k for k in raw.replace(",", "+").split("+") if k)
+    assert not knobs - {"bar", "nobar", "q"} and len(knobs & {"bar", "nobar"}) <= 1, f"MKB_WSD_STAGE_PRE={raw!r}"
+    assert "q" not in knobs or knobs & {"bar", "nobar"}, f"MKB_WSD_STAGE_PRE={raw!r}: q needs bar / nobar"
+    return knobs
 
 
 def ka_scope_ws(spec, t):
@@ -114,14 +139,32 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
     zt = jnp.zeros((t,), I32)
     k0 = jnp.zeros((t, gh, d), BF16)
     axis = dcp4_stage.lane_axis("x", dcp)
+    wpre = stage_pre_knobs()
+    nobar = "nobar" in wpre
+    pre = frozenset({"bar"} | (wpre & {"q"})) if wpre else frozenset()  # the stage's knobs
+    probe = frozenset(x for x in os.environ.get("MKB_WSD_PROBE", "").split("+") if x)
+    assert probe <= {"stage_local"}, probe
+    stage_local = "stage_local" in probe and not interpret
     wps, sps = {}, {}
     for r0 in sorted(set(P.rows0)):
         wps[r0] = msa_write.write_fp4_runs(kv1, idx1, sc1, r0, k0, k0, k0[:, 0], zt, zt, max_runs=plan.max_runs,
                                            parts=True)
         sps[r0] = dcp4_stage.stage_parts(t, hl, d, BF16, kv1, msa_fp4.with_row0(sc1, r0), plan.attn_table,
                                          gh * 2 * topk, axis=axis, dcp=dcp, sm_scale=d ** -0.5, topk=topk, merge=True,
-                                         interpret=interpret)
+                                         interpret=interpret, pre=pre, local=stage_local)
     sp0 = sps[P.rows0[0]]
+    # pre "bar": the stage's peer-written scratch lives in the attention phase (allocated before the lane round)
+    hoist = dcp4_stage.REMOTE_SCRATCH if pre else ()
+    hoist_shapes = [sp0.scratch[i] for i in hoist]
+    for sp_ in sps.values():
+        assert [sp_.scratch[i] for i in hoist] == hoist_shapes, "stage scratch differs across scale rows"
+
+    def stage_scratch(sp_, held):
+        """sp_.scratch with the hoisted entries as the parent's refs (stage.Given)."""
+        if not hoist:
+            return sp_.scratch
+        it = iter(held)
+        return tuple(stage.Given(next(it)) if i in hoist else x for i, x in enumerate(sp_.scratch))
     width = -(-pages // plan.pages_per_step) * plan.pages_per_step
     cp = msa_dcp.decode_candidates_parts(nrows, width, block_size=page, topk=topk, init_blocks=0, local_blocks=1,
                                          dcp=dcp, depth=envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS)
@@ -147,6 +190,8 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
     ovl = epr.overlap_knobs(ovl, t)
     share_xa = _on("MKB_WSD_SHARE_XA", "1")
     borrow = _on("MKB_WSD_BORROW", "1")
+    ow_scoped = _on("MKB_WSD_OW_SCOPED", "0")
+    borrow = borrow and not ow_scoped
     if borrow:
         xr = -(-ep.geom.rows // 16) * 16
         borrow = o_w.dtype.itemsize == 1 and o_w.shape[1] // 2 >= xr and o_w.shape[2] == g.h
@@ -188,7 +233,9 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
         staged_v = take(n_staged)
         (qkv_v, cs_v, pa_v, fa_v, src_v, cpos_v, lp_v, ll_v, base_v, res_a, mask_v) = staged_v
         (ssem, psem, gsend, grecv, bar, osem) = take(6)
-        res_b, qt_v, ow_v, os_v, had_v = take(5)
+        res_b, qt_v, had_v = take(3)
+        ow_v, os_v = (None, None) if ow_scoped else take(2)
+        pers_att = take(len(persist_att))  # nobar: kg / vg / iqg + the stage's peer-written scratch
         stage_bufs = take(len(stage_scr))
         att_bufs = None if att_scoped else take(len(att_vmem))
         axis.me_ref = me_s
@@ -200,13 +247,18 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
         for c in cps:
             c.start()
 
-        def ow_copy(lay):
-            return [pltpu.make_async_copy(ow_h.at[P.row("o_w", lay)], ow_v, psem.at[0]),
-                    pltpu.make_async_copy(os_h.at[P.row("o_s", lay)], os_v, psem.at[1]),
+        def ow_copy(lay, ow_d=None, os_d=None):
+            """[o_w, o_s, qk_tab] row copies of layer lay (ow_scoped: o_w / o_s into the attention scope's ow_d /
+            os_d; None entries when those are not given)."""
+            ow_d = ow_v if ow_d is None else ow_d
+            os_d = os_v if os_d is None else os_d
+            return [None if ow_d is None else pltpu.make_async_copy(ow_h.at[P.row("o_w", lay)], ow_d, psem.at[0]),
+                    None if os_d is None else pltpu.make_async_copy(os_h.at[P.row("o_s", lay)], os_d, psem.at[1]),
                     pltpu.make_async_copy(qt_h.at[P.row("qkt", lay)], qt_v, psem.at[2])]
 
         for c in ow_copy(P.base):
-            c.start()
+            if c is not None:
+                c.start()
         # Program entry round on the call's barrier semaphore (collective id): after it every rank is inside this
         # program, so the per-stage REGULAR scratch rounds cannot be signalled from a peer's later program into
         # this rank's earlier one (ws_period's entry round).
@@ -234,19 +286,40 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
                 @pl.when(lay + 1 < P.base + P.layers)
                 def _():
                     for c in ow_copy(lay + 1):
-                        c.start()
+                        if c is not None:
+                            c.start()
 
             def attn_phase(*bufs):
-                (q_v, k_v, v_v, iq_v, ik_v, kg_v, vg_v, iqg_v, kw_v, vw_v, scores_v, cand_v, qrot_v, attn_v) = bufs
+                bufs = list(bufs)
+                if ow_scoped:  # this layer's o_w / o_s, under the attention stages
+                    ow_l, os_l = bufs[-2:]
+                    bufs = bufs[:-2]
+                    pfl = ow_copy(lay, ow_l, os_l)[:2]
+                    for c in pfl:
+                        c.start()
+                else:
+                    ow_l, os_l, pfl = ow_v, os_v, pf[:2]
+                if nobar:  # the gather's landing buffers and the stage's peer-written scratch persist
+                    bufs = bufs[:5] + list(pers_att[:3]) + bufs[5:]
+                    held = list(pers_att[3:])
+                else:
+                    held = bufs[14:]  # bar: the stage's peer-written scratch (REMOTE_SCRATCH order)
+                (q_v, k_v, v_v, iq_v, ik_v, kg_v, vg_v, iqg_v, kw_v, vw_v, scores_v, cand_v, qrot_v, attn_v) = bufs[:14]
                 # 1. qk_norm_rope
                 stage.run(rope, [qkv_v, cs_v, qt_v, pa_v, fa_v], [q_v, k_v, v_v, iq_v, ik_v], ())
-                # 2. K / V / index q gather over the lane (copies in flight under the q rotation)
-                dcp4_layer.lane_barrier(bar.at[0], dr_s[0], axis, dcp, interpret)
+                # 2. K / V / index q gather over the lane (copies in flight under the q rotation); with pre "bar"
+                # this round is also the DCP 4 stage's entry round (its peer-written scratch is `held`, live now)
+                if not nobar:
+                    dcp4_layer.lane_barrier(bar.at[0], dr_s[0], axis, dcp, interpret)
                 gather_wait = dcp4_layer.kv_gather(dr_s, (k_v, v_v, iq_v), (kg_v, vg_v, iqg_v), gsend, grecv, axis,
                                                    dcp=dcp, reps=g.reps, interpret=interpret)
                 # 8. q rotation (under the gather)
                 for i in range(hl):
                     qrot_v[i] = rotate_stage.rotate_rows(q_v[i], hmat)
+                if "q" in pre:  # the stage's query-head copies, now (they land under the write / indexer)
+                    q_all_h, ssem_h, rsem_h = held[0], held[2], held[3]
+                    dcp4_stage.start_q(dr_s[0], qrot_v, q_all_h, ssem_h, rsem_h, axis=axis, dcp=dcp,
+                                       interpret=interpret, local=stage_local)
                 gather_wait()
                 # 3. fp4 KV / index write (write-through)
                 for hh in range(gh):
@@ -279,18 +352,18 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
 
                 def stage_region(lse_v, bufs=None):
                     stage.run(kern, [qrot_v, cand_v, lp_v, ll_v, base_v, atab, kv_r, sc_r, had_v],
-                              [attn_v, aparts_v, lse_v], sp.scratch, lead=(dr_s,), bufs=bufs)
+                              [attn_v, aparts_v, lse_v], stage_scratch(sp, held), lead=(dr_s,), bufs=bufs)
                 if interpret:
                     stage_region(stage_bufs[0], stage_bufs[1:])
                 else:
                     pl.run_scoped(stage_region, lse_shape)
                 # 10. o_proj (o_w / o_s started one layer ahead), then the next layer's DMAs (under the MoE block)
-                pf[0].wait()
-                pf[1].wait()
+                pfl[0].wait()
+                pfl[1].wait()
                 if oform == "split_bf16":
-                    xa_r[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], scale="pow2")
+                    xa_r[...] = oproj_stage.oproj_split(attn_v[...], ow_l[...], os_l[...], scale="pow2")
                 else:
-                    e4m3_dot._widen_kernel(attn_v, ow_v, _Row(os_v), xa_r)
+                    e4m3_dot._widen_kernel(attn_v, ow_l, _Row(os_l), xa_r)
                 if not borrow:
                     next_ow()
 
@@ -353,11 +426,12 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
             pltpu.SemaphoreType.DMA((3, dcp)), pltpu.SemaphoreType.DMA((3, dcp)),  # kv gather send / recv
             pltpu.SemaphoreType.REGULAR((3,)),                 # barrier rounds: kv gather, stage, Kernel A
             pltpu.SemaphoreType.DMA((2,))]
+    ow_shapes = [pltpu.VMEM(tuple(o_w.shape[1:]), o_w.dtype),  # o_w (one layer)
+                 pltpu.VMEM(tuple(o_s_op.shape[1:]), o_s_op.dtype)]
     persist = [pltpu.VMEM((t, g.h), BF16),                     # residual ping-pong (b)
                pltpu.VMEM(tuple(qk_tab.shape[1:]), F32),       # qk_tab of the layer
-               pltpu.VMEM(tuple(o_w.shape[1:]), o_w.dtype),    # o_w (one layer)
-               pltpu.VMEM(tuple(o_s_op.shape[1:]), o_s_op.dtype),
                pltpu.VMEM((d, d), BF16)]                       # hadamard (the stage's unrotation)
+    persist += [] if ow_scoped else ow_shapes
     att_vmem = [pltpu.VMEM((hl, t, d), BF16),                  # q
                 *[pltpu.VMEM((t, d), BF16)] * 4,               # k, v, iq, ik
                 *[pltpu.VMEM((gh, t, d), BF16)] * 3,           # gathered k, v, index q
@@ -366,16 +440,25 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
                 pltpu.VMEM((t, gh * 2 * topk), F32),           # packed candidates
                 pltpu.VMEM((hl, t, d), BF16),                  # rotated q
                 pltpu.VMEM((t, hl * d), BF16)]                 # attention out
+    persist_att = []
+    if nobar:  # kg / vg / iqg and the stage's peer-written scratch for the whole call
+        persist_att = att_vmem[5:8] + hoist_shapes
+        att_vmem = att_vmem[:5] + att_vmem[8:]
+    else:
+        att_vmem += hoist_shapes  # bar: the stage's peer-written scratch (attention phase, before the lane round)
+    if ow_scoped:
+        att_vmem += ow_shapes
     lse_shape = pltpu.VMEM(tuple(sp0.out_shape[2].shape), sp0.out_shape[2].dtype)
-    stage_scr = [lse_shape, *stage.shapes([], [], sp0.scratch)] if interpret else []
+    stage_scr = ([lse_shape, *stage.shapes([], [], stage_scratch(sp0, [None] * len(hoist)))] if interpret else [])
     xa_scr = [] if share_xa else [pltpu.VMEM((t, g.h), BF16)]
-    scratch = staged_scratch + sems + persist + stage_scr + ([] if att_scoped else att_vmem) + xa_scr
+    scratch = staged_scratch + sems + persist + persist_att + stage_scr + ([] if att_scoped else att_vmem) + xa_scr
 
     # VMEM: persistent + max(attention scope + its largest inner scope, Kernel A scope)
     idx_bytes = indexer_loop.scratch_shapes(idx1.shape, idx1.dtype, plan.table.shape, plan.table.dtype,
                                             block_q=plan.block_q, pages_per_step=plan.pages_per_step,
                                             slots=plan.idx_slots, defer=v3["defer"])[1] + _bytes([idx_out, qrows_shape])
-    persist_bytes = _bytes(staged) + _bytes(persist) + _bytes(xa_scr) + _bytes([sp0.out_shape[1]])
+    persist_bytes = (_bytes(staged) + _bytes(persist) + _bytes(persist_att) + _bytes(xa_scr)
+                     + _bytes([sp0.out_shape[1]]))
     att_bytes = _bytes(att_vmem)
     ka_bytes = parts.vmem_used + ep.sparts["vmem_bytes"] - (xr * g.h * 2 if borrow else 0)
     vmem = persist_bytes + max(att_bytes + max(idx_bytes, max(s.vmem_bytes for s in sps.values()), cp["vmem_bytes"]),
@@ -387,7 +470,8 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
         print(f"WSD_VMEM t{t} L{P.layers} nl{P.nl} persist {persist_bytes / 2**20:.2f} att {att_bytes / 2**20:.2f} "
               f"idx {idx_bytes / 2**20:.2f} stage {max(s.vmem_bytes for s in sps.values()) / 2**20:.2f} "
               f"cand {cp['vmem_bytes'] / 2**20:.2f} ka {ka_bytes / 2**20:.2f} limit {vmem / 2**20:.2f} MiB "
-              f"borrow {borrow} share_xa {share_xa} oform {oform}", flush=True)
+              f"borrow {borrow} share_xa {share_xa} oform {oform} pre {'+'.join(sorted(wpre)) or '-'} "
+              f"ow_scoped {ow_scoped}", flush=True)
 
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
     t_out = [jax.ShapeDtypeStruct((t, nq), BF16), jax.ShapeDtypeStruct((t, g.h), BF16)]
