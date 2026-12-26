@@ -27,6 +27,7 @@ from typing import NamedTuple
 
 import jax
 import numpy as np
+from jax.experimental.pallas import tpu as pltpu
 import torch
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
@@ -98,7 +99,13 @@ def _make_op(mesh, n_cols: int, tab: np.ndarray):
     n = int(mesh.size)
     specs = (P(axis),) * 5
 
+    pin_rows = envs.TPU_MINIMAX_M3_SP_AG_QKV_HBM_ROWS
+
     def body(q, scales, w, w_scale, rank):
+        if pin_rows:
+            # The kernel reads the rows by DMA wherever they are; left free,
+            # XLA stages them into VMEM with a copy in front of the call.
+            q = pltpu.with_memory_space_constraint(q, pltpu.HBM)
         return agm.ag_matmul(q, scales, w, w_scale, rank.reshape(-1)[0], tab)
 
     sharded = jax.shard_map(

@@ -136,6 +136,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FFN_AG_PIECES_MIN_TOKENS: int = 8192
     TPU_MINIMAX_M3_SP_LOCAL_ROUTE: bool = False
     TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS: int = 0
+    TPU_MINIMAX_M3_SP_AG_QKV_HBM_ROWS: bool = False
     TPU_MINIMAX_M3_SP_FFN_WORDS: bool = False
     TPU_MOE_DENSE_FP4_MAX_TOKENS: int = 16
     TPU_MOE_DENSE_FP4_SPARSE_MAX_TOKENS: int = 0
@@ -1441,6 +1442,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_MINIMAX_M3_SP_QRS: its ring and mesh on a tpu7x 2x2x1). 0 = off.
     "TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS", 0
+    ),
+    # The fused all-gather qkv_proj call (sp_ag_qkv) takes this rank's e4m3
+    # rows pinned to HBM, where the SP norm wrote them: XLA otherwise copies
+    # them into VMEM in front of the call, on the step's serial path.
+    "TPU_MINIMAX_M3_SP_AG_QKV_HBM_ROWS": env_bool(
+        "TPU_MINIMAX_M3_SP_AG_QKV_HBM_ROWS", default=False
     ),
     # SP MoE steps routed on the shards (TPU_MINIMAX_M3_SP_LOCAL_ROUTE) gather
     # the FFN input's e4m3 rows as int32 words, four rows per word (the bytes
