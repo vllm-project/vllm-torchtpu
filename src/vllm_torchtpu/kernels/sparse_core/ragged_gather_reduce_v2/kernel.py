@@ -198,7 +198,6 @@ def _row_kernel(
     # uint32 row (row index >> 1); float32 is 1:1 (row index unchanged).
     in_32b_hbm_ref = refs.data.source.bitcast(jnp.uint32)
     num_simd_lanes = cfg.sc_info.num_lanes
-    window_words = cfg.window_size
     row_block_id = pl.program_id(0)
     # Absolute row-block index within the partition (for the validity mask); the
     # resident sort window is indexed window-relative.
@@ -232,6 +231,86 @@ def _row_kernel(
             jnp.broadcast_to(prev_dst, (num_simd_lanes,))
         )
 
+    _stage_scatter_rows(
+        refs,
+        cfg,
+        dst_indices_list,
+        num_rows_current_row_partition,
+        global_block_id,
+        row_block_id,
+        blocks_in_window,
+    )
+    col_pipeline = pltpu.emit_pipeline(
+        functools.partial(
+            _col_kernel,
+            refs=refs,
+            col_start=col_start,
+            cfg=cfg,
+        ),
+        grid=(cfg.num_row_subchunks, cfg.num_col_chunks),
+        in_specs=_col_gather_spec(refs.scratch.src_indices_vmem, col_start, cfg),
+    )
+    col_pipeline(in_32b_hbm_ref)
+    refs.scratch.prev_dst_row_smem[0] = dst_indices_list[-1][num_simd_lanes - 1]
+
+
+def _stage_scatter_rows(
+    refs: memory_ref.KernelRefs,
+    cfg: config.Config,
+    dst_indices_list: list[jax.Array],
+    num_rows_current_row_partition: jax.Array,
+    global_block_id: jax.Array,
+    row_block_id: jax.Array,
+    blocks_in_window: jax.Array,
+):
+    num_simd_lanes = cfg.sc_info.num_lanes
+    window_words = cfg.window_size
+    # A reduce group whose last in-block row is the block's final row may continue
+    # into the next block, which writes the group's full reduced value. Suppress
+    # this block's partial write for such a group so each output row has a single
+    # writer -- neither the pipelined row-block emit_pipeline nor the outer window
+    # loop orders the two scatters, so a double write races on the output row.
+    is_last_block_in_window = (row_block_id + 1) == blocks_in_window
+    next_block_first_row = (global_block_id + 1) * cfg.row_chunk_size
+    # The next block's first source row sits in the resident sort window, except on
+    # the window's last block, where it is the prefetched first row of the next
+    # window. Both arms of the select are evaluated, so the resident offset is
+    # clamped to stay in bounds on that last block (where its value is unused).
+    next_block_first_row_in_window = jnp.minimum(
+        (row_block_id + 1) * cfg.row_chunk_size, window_words - num_simd_lanes
+    )
+    next_block_first_idx = jnp.where(
+        is_last_block_in_window,
+        refs.scratch.next_window_first_row_vmem[...][0],
+        refs.scratch.sorted_by_validity_vmem[
+            pl.ds(next_block_first_row_in_window, num_simd_lanes)
+        ][0],
+    )
+    if cfg.use_final_row_scatter:
+        # The segmented prefix sum already holds each final value in its
+        # group's last lane. Compare with the following lane across sub-chunk,
+        # block and window boundaries so only that lane writes the group.
+        for s, dst in enumerate(dst_indices_list):
+            start = s * num_simd_lanes
+            lanes = start + jnp.arange(num_simd_lanes, dtype=jnp.int32)
+            following = plsc.load_gather(
+                refs.scratch.dst_indices_vmem,
+                [jnp.minimum(lanes + 1, cfg.row_chunk_size - 1)],
+            )
+            if s == cfg.num_row_subchunks - 1:
+                following = jnp.where(
+                    lanes == cfg.row_chunk_size - 1,
+                    next_block_first_idx // cfg.reduce_group_size,
+                    following,
+                )
+            row = global_block_id * cfg.row_chunk_size + lanes
+            valid = row < num_rows_current_row_partition
+            final = (row + 1 == num_rows_current_row_partition) | (dst != following)
+            refs.scratch.dma_dst_row_vmem[pl.ds(start, num_simd_lanes)] = jnp.where(
+                valid & final, dst, cfg.output_size
+            )
+        return
+
     # For each source row, find the VMEM row that will hold its group's fully
     # reduced value -- the last row of the group within this block. Scanning
     # backwards, a row inherits its successor's merge target when they share
@@ -257,27 +336,6 @@ def _row_kernel(
     src_row_idx_in_vmem = rev_src_row_idx_in_vmem[::-1]
     is_row_valid = rev_is_row_valid[::-1]
 
-    # A reduce group whose last in-block row is the block's final row may continue
-    # into the next block, which writes the group's full reduced value. Suppress
-    # this block's partial write for such a group so each output row has a single
-    # writer -- neither the pipelined row-block emit_pipeline nor the outer window
-    # loop orders the two scatters, so a double write races on the output row.
-    is_last_block_in_window = (row_block_id + 1) == blocks_in_window
-    next_block_first_row = (global_block_id + 1) * cfg.row_chunk_size
-    # The next block's first source row sits in the resident sort window, except on
-    # the window's last block, where it is the prefetched first row of the next
-    # window. Both arms of the select are evaluated, so the resident offset is
-    # clamped to stay in bounds on that last block (where its value is unused).
-    next_block_first_row_in_window = jnp.minimum(
-        (row_block_id + 1) * cfg.row_chunk_size, window_words - num_simd_lanes
-    )
-    next_block_first_idx = jnp.where(
-        is_last_block_in_window,
-        refs.scratch.next_window_first_row_vmem[...][0],
-        refs.scratch.sorted_by_validity_vmem[
-            pl.ds(next_block_first_row_in_window, num_simd_lanes)
-        ][0],
-    )
     group_continues = jnp.logical_and(
         next_block_first_row < num_rows_current_row_partition,
         (next_block_first_idx // cfg.reduce_group_size)
@@ -319,19 +377,6 @@ def _row_kernel(
         sub = pl.ds(s * num_simd_lanes, num_simd_lanes)
         refs.scratch.dma_src_row_vmem[sub] = _pack_scalars_to_vector(dma_src_rows[s])
         refs.scratch.dma_dst_row_vmem[sub] = _pack_scalars_to_vector(dma_dst_rows[s])
-
-    col_pipeline = pltpu.emit_pipeline(
-        functools.partial(
-            _col_kernel,
-            refs=refs,
-            col_start=col_start,
-            cfg=cfg,
-        ),
-        grid=(cfg.num_row_subchunks, cfg.num_col_chunks),
-        in_specs=_col_gather_spec(refs.scratch.src_indices_vmem, col_start, cfg),
-    )
-    col_pipeline(in_32b_hbm_ref)
-    refs.scratch.prev_dst_row_smem[0] = dst_indices_list[-1][num_simd_lanes - 1]
 
 
 def _col_kernel(
@@ -393,6 +438,25 @@ def _col_kernel(
             refs.scratch.out_vmem[row_src, col_slice] = accumulated_data
             if row_src == num_simd_lanes - 1:
                 refs.scratch.prev_iter_last_row_vmem[c, col_slice] = accumulated_data
+
+    if cfg.use_final_row_scatter:
+        # Keep the ordinary row DMAs, but only issue a transfer for a
+        # completed group. Each send has a matching wait on the same lane.
+        destinations = refs.scratch.dma_dst_row_vmem[row_slice]
+        transfers = []
+        for i in range(num_simd_lanes):
+            dst = destinations[i]
+            copy = pltpu.make_async_copy(
+                refs.scratch.out_vmem.at[i, pl.ds(0, cfg.col_chunk_size)],
+                refs.data.out.at[dst, pl.ds(col_hbm_start, cfg.col_chunk_size)],
+                send_sem,
+            )
+            enabled = dst < cfg.output_size
+            pl.when(enabled)(copy.start)
+            transfers.append((enabled, copy))
+        for enabled, copy in transfers:
+            pl.when(enabled)(copy.wait)
+        return
 
     # Scatter every source row's reduced value to its output row. Rows
     # that share a group write the same value (idempotent); rows routed to
