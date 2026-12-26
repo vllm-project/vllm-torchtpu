@@ -432,7 +432,10 @@ class Side:
     """Work a `produce_and_all_gather` kernel runs beside its gather, which
     then writes the kernel's outputs from the gathered blocks: `operands` (laid
     out by `in_specs`) and VMEM/semaphore `scratch_shapes` are its own;
-    `out_shapes` are the kernel's outputs' (in VMEM).
+    `out_shapes` are the kernel's outputs', in VMEM unless `out_specs` says
+    otherwise: outputs in HBM (`pltpu.HBM` shapes, `pl.ANY` specs) written
+    by the program's own DMAs as they are final spare the copies out of VMEM
+    that Mosaic otherwise starts, and waits for, at the end of the kernel.
 
     program(*operand_refs, *scratch_refs, *out_refs) (with `with_row`, also
     row=this rank's `layout` row) is a generator: the code
@@ -453,6 +456,8 @@ class Side:
     # Pass the program this rank's `layout` row (keyword `row`), e.g. for
     # `chip_peer` / `core_of`.
     with_row: bool = False
+    # The outputs' specs; None: every output in VMEM.
+    out_specs: tuple | None = None
 
 
 def produce_and_all_gather(
@@ -498,7 +503,7 @@ def produce_and_all_gather(
     if side is not None:
         side_operands, side_specs = tuple(side.operands), tuple(side.in_specs)
         out_shape = tuple(side.out_shapes)
-        out_specs = (out_specs,) * len(out_shape)
+        out_specs = side.out_specs or (out_specs,) * len(out_shape)
         if len(out_shape) == 1:
             out_shape, out_specs = out_shape[0], out_specs[0]
         scratch_shapes = (*scratch_shapes, *side.scratch_shapes)

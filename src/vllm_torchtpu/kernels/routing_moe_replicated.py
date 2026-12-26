@@ -826,11 +826,12 @@ def _combine_cols(prog, gate_ref, num_tokens, c, block, out_ref, ss=None):
         ss[c, rows] = jnp.sum(new * new, axis=1, keepdims=True)
 
 
-def _norm(out_ref, ss, normed, weight, eps):
+def _norm(out_ref, ss, normed, weight, eps, tile_done=None):
     """normed = out_ref's RMS norm (ss: its rows' sums of squares per combine
     column range, added in column order whatever order they were computed in)
     times (weight + 1): the next layer's input norm as
-    layers/adapter/ir_ops.fused_add_rms_norm computes it."""
+    layers/adapter/ir_ops.fused_add_rms_norm computes it. tile_done(t, rows)
+    runs once output row tile t is normalized."""
     num_tokens, hidden = out_ref.shape
     for t in range(num_tokens // _COMBINE_ROWS):
         rows = slice(t * _COMBINE_ROWS, (t + 1) * _COMBINE_ROWS)
@@ -844,6 +845,8 @@ def _norm(out_ref, ss, normed, weight, eps):
             normed[rows, cols] = (
                 out_ref[rows, cols].astype(jnp.float32) * inv * w
             ).astype(normed.dtype)
+        if tile_done is not None:
+            tile_done(t, rows)
 
 
 def _shared_expert_side(
@@ -902,6 +905,14 @@ def _shared_expert_side(
     inputs = [x, gate, *next_norm[1:]]
     scratch += [pltpu.VMEM(a.shape, a.dtype) for a in inputs]
     scratch.append(pltpu.SemaphoreType.DMA((len(inputs),)))
+    # The outputs are built in VMEM and copied to HBM as they are final: the
+    # sum a combine column range at a time, the norm an output row tile at a
+    # time (Mosaic would copy VMEM outputs out after the body, unhidden).
+    n_out = 2 if next_norm else 1
+    scratch += [pltpu.VMEM(x.shape, jnp.bfloat16)] * n_out
+    scratch.append(pltpu.SemaphoreType.DMA((x.shape[1] // _COMBINE_COLS,)))
+    if next_norm:
+        scratch.append(pltpu.SemaphoreType.DMA((x.shape[0] // _COMBINE_ROWS,)))
     rounds, g, d = [], 0, 0  # [(gate_up chunks, down strips)] per round
     for n_g, n_d in _SHARED_ROUNDS:
         g_hi = min(g + n_g, spec.chunks)
@@ -924,9 +935,11 @@ def _shared_expert_side(
         ss = None
         if next_norm:
             residual, weight_hbm, *rest = rest
-            *rest, out_ref, normed = rest
+            *rest, out_hbm, normed_hbm = rest
+            *rest, out_ref, normed, out_sems, norm_sems = rest
         else:
-            *rest, out_ref = rest
+            *rest, out_hbm = rest
+            *rest, out_ref, out_sems = rest
         *rest, in_sems = rest
         in_refs, rest = rest[len(rest) - len(inputs) :], rest[: len(rest) - len(inputs)]
         copies = [
@@ -985,6 +998,30 @@ def _shared_expert_side(
                 sends.append(swap_copy(prog.strip_cols, prog.out, 2, k))
                 sends[-1].start()
 
+        writes = []
+
+        def write_cols(c):
+            """Starts the copy of out_ref's column range c (an int or a traced
+            index) to the output."""
+            lo = c * _COMBINE_COLS
+            cols = pl.ds(
+                lo if isinstance(lo, int) else pl.multiple_of(lo, 128), _COMBINE_COLS
+            )
+            writes.append(
+                pltpu.make_async_copy(
+                    out_ref.at[:, cols], out_hbm.at[:, cols], out_sems.at[c]
+                )
+            )
+            writes[-1].start()
+
+        def write_tile(t, rows):
+            writes.append(
+                pltpu.make_async_copy(
+                    normed.at[rows], normed_hbm.at[rows], norm_sems.at[t]
+                )
+            )
+            writes[-1].start()
+
         prog.start()
         yield
         copies[0].wait()
@@ -1011,6 +1048,7 @@ def _shared_expert_side(
             _combine_cols(
                 prog, gate_ref, num_tokens, part * part_combines + i, block, out_ref, ss
             )
+            write_cols(part * part_combines + i)
             if not split:
                 continue
             for k in strips:
@@ -1025,27 +1063,31 @@ def _shared_expert_side(
                 out_ref,
                 ss,
             )
+            write_cols((1 - part) * part_combines + i)
         if next_norm:
-            _norm(out_ref, ss, normed, weight, norm_eps)
+            _norm(out_ref, ss, normed, weight, norm_eps, write_tile)
         for c in sends:
             c.wait_send()
+        for c in writes:
+            c.wait()
 
-    out = jax.ShapeDtypeStruct(x.shape, jnp.bfloat16)
+    out = pltpu.HBM(x.shape, jnp.bfloat16)
     return staged_tp32.Side(
         operands=tuple(operands),
         in_specs=tuple(in_specs),
         scratch_shapes=tuple(scratch),
-        out_shapes=(out, out) if next_norm else (out,),
+        out_shapes=(out,) * n_out,
         program=program,
         with_row=True,
+        out_specs=(pl.BlockSpec(memory_space=pl.ANY),) * n_out,
     )
 
 
 def _side_bytes(
     rows: int, hidden: int, intermediate: int, slots: tuple[int, int], next_norm=False
 ):
-    """VMEM bytes of `_shared_expert_side`: its scratch, x, its outputs and
-    (next_norm) the norm weight and the rows' sums of squares."""
+    """VMEM bytes of `_shared_expert_side`: its scratch, x, its outputs'
+    staging and (next_norm) the norm weight and the rows' sums of squares."""
     spec = shared_expert_stream.Spec(
         rows,
         hidden,
