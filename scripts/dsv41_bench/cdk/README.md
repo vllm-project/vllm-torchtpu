@@ -10,7 +10,7 @@ bash scripts/dsv41_bench/cdk/pd_run.sh base     # ~2 h: two v7x-8 workbenches, 3
 It creates P and D, runs smoke and the measured window from this checkout's HEAD on the pinned image,
 copies P's outbox to `./pd-base/`, releases both pods and prints the verdict and `pd_score.py`
 (M tok/$ against GB300). `../probes/README.md` (Baseline) has the expected numbers.
-`CLUSTER=cloud-tpu-shared-capacity` runs it on that cluster; the script header lists the other knobs.
+It runs on `cloud-tpu-shared-capacity-cdk`; the script header lists the other knobs.
 
 The submission layout is several P hosts and one v7x-16 D. It is measured directly, on all its chips:
 
@@ -33,17 +33,18 @@ Use 21: its 126 rows fill the 128-row step. 22 slots need the 192-row step, 1.9 
 Our best point per dollar feeds two D slices from three P hosts (28 scored chips):
 
 ```bash
-CLUSTER=cloud-tpu-shared-capacity-cdk K_P=3 K_D=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smoke 2' SYS_USERS=1120 SYS_SLOTS=21 \
+CLUSTER=cloud-tpu-shared-capacity-cdk K_P=3 K_D=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smoke 2' SYS_USERS=1280 SYS_SLOTS=21 \
   bash scripts/dsv41_bench/cdk/pd_run.sh sys32
 ```
 
 Users and slots are per D. Each D has its own proxy, client and half of the P ranks, and prints its
-own summary row (`d0/`, `d1/`), scored on 14 chips. Expected (3600 s): 1,274 at x 174.2 and 1,272 at
-x 172.1, errors 0.12% and 0.14%; 1,273 for the 28 chips together.
+own summary row (`d0/`, `d1/`), scored on 14 chips. Expected (3600 s): 1,395 at x 164.6 and 1,389 at
+x 165.5, errors 0.20% and 0.33%; 1,392 for the 28 chips together. The users fill the prefill hosts'
+420 GiB caches: at 360 GiB the same load gives 1,200.
 
 The first P host runs the proxy over every P host's ranks and the client; the others only serve.
 `CLIENT_POD=1` gives the proxy and client a host of their own (at 1,024 users they needed ~75 GiB,
-which a P pod at its 900 GiB limit does not have); its chips are not scored.
+which a P pod with a 420 GiB cache does not have); its chips are not scored.
 `CLUSTER=cloud-tpu-shared-capacity-cdk` holds both v7x-8 and v7x-16 slices in one cluster.
 
 ## CDK recipes

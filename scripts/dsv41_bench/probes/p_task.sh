@@ -85,6 +85,9 @@ SAMPLER=$!
 TORCH_TPU_SLICEBUILDER_ADDRESSES=$(printf 'localhost:%s,' {15500..15507})
 export TORCH_TPU_SLICEBUILDER_ADDRESSES=${TORCH_TPU_SLICEBUILDER_ADDRESSES%,}
 
+# The proxy and client share this pod and need ~60 GiB of it.
+[[ $PHASES == serve ]] || HOST_TIER_BYTES=48318382080  # 360 GiB per host
+
 start_p() {
   export KV_TRANSFER_CONFIG
   KV_TRANSFER_CONFIG="$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer","kv_port":14579},{"kv_connector":"TPUHostPrefixConnector","kv_connector_module_path":"vllm_torchtpu.offload.host_prefix_connector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":%d,"host_block_bytes":424960,"lazy_offload":true}}]}}' "$HOST_TIER_BYTES")"

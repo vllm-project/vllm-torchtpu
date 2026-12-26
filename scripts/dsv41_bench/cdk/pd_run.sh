@@ -8,8 +8,8 @@
 # Env (defaults reproduce the README baseline):
 #   RECIPE          workbench recipe as registered (README.md here)  shyhuang-dsv41-workbench
 #   IMAGE           image, pinned by digest                           the baseline digest below
-#   CLUSTER         cdk cluster; empty = cdk's default                ""
-#   MEM             pod memory; empty = the recipe's 900Gi            ""
+#   CLUSTER         cdk cluster (its nodes must allow MEM)            cloud-tpu-shared-capacity-cdk
+#   MEM             P pod memory (D keeps the recipe's 900Gi)         930Gi
 #   AGENTX_SECONDS  measured window                                   3600
 #   P_USERS         AgentX users on the one P host (see p_task.sh)    800
 #   K_P             P hosts; the first drives (proxy, client)         1
@@ -47,7 +47,7 @@ set -euo pipefail
 name=${1:?usage: pd_run.sh <name>}
 RECIPE=${RECIPE:-shyhuang-dsv41-workbench}
 IMAGE=${IMAGE:-us-central1-docker.pkg.dev/cloud-tpu-inference-test/vllm-tpu-rdna/vllm-torchtpu-dsv41-int@sha256:75b1fa611ea23893ac52124d897152ca9bb523cd2e3772b6ad70b396104d26f0}
-CLUSTER=${CLUSTER:-} MEM=${MEM:-} AGENTX_SECONDS=${AGENTX_SECONDS:-3600} P_USERS=${P_USERS:-800} CDK=${CDK:-cdk} TAGS=${TAGS:-workbench}
+CLUSTER=${CLUSTER:-cloud-tpu-shared-capacity-cdk} MEM=${MEM:-930Gi} AGENTX_SECONDS=${AGENTX_SECONDS:-3600} P_USERS=${P_USERS:-800} CDK=${CDK:-cdk} TAGS=${TAGS:-workbench}
 K_P=${K_P:-1} K_D=${K_D:-1} D_TOPO=${D_TOPO:-ep8} PHASES=${PHASES:-smoke 1a} SYS_USERS=${SYS_USERS:-570} SYS_SLOTS=${SYS_SLOTS:-11}
 case $D_TOPO in
   ep8) D_RECIPE=$RECIPE D_TASK=d_ep8.sh D_CHIPS=4 ;;
@@ -59,10 +59,10 @@ work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 git -C "$repo" archive HEAD | { mkdir -p "$work/tree"; tar -x -C "$work/tree"; }
 log() { echo "$(date -u +%FT%TZ) [pd_run $name] $*"; }
 
-create() {  # create <recipe>: a workbench job mapping this HEAD; prints its id
+create() {  # create <recipe> <pod memory>: a workbench job mapping this HEAD; prints its id
   # The task limit covers P's whole life: <= 120 min for D to get a slice and start, then the window and 90 min.
-  $CDK job create "$1" -t "$TAGS" ${CLUSTER:+--cluster "$CLUSTER"} \
-    --map-dir "$work/tree:slice:/workspace/vllm-torchtpu" IMAGE="$IMAGE" TASK_TIMEOUT_S=$(( AGENTX_SECONDS + 12600 )) ${MEM:+MEM="$MEM"} 2>&1 \
+  $CDK job create "$1" -t "$TAGS" --cluster "$CLUSTER" \
+    --map-dir "$work/tree:slice:/workspace/vllm-torchtpu" IMAGE="$IMAGE" TASK_TIMEOUT_S=$(( AGENTX_SECONDS + 12600 )) MEM="$2" 2>&1 \
     | awk '/successfully created/{print $2}'
 }
 prefix() {  # prefix <job>: output prefix of its newest ready pod (a reclaimed pod restarts under a new one)
@@ -104,12 +104,12 @@ reusable() {  # reusable <job>...: those that outlive this run, in one line
 P_JOB=$(reusable ${P_JOB:-}); read -ra peers <<< "$(reusable ${PEER_JOBS:-})"; read -ra ds <<< "$(reusable ${D_JOB:-})"
 
 created=()
-[[ -n ${P_JOB:-} ]] || { P_JOB=$(create "$RECIPE"); created+=("$P_JOB"); }
-while (( ${#ds[@]} < K_D )); do j=$(create "$D_RECIPE"); [[ -n $j ]] || break; ds+=("$j"); created+=("$j"); done
+[[ -n ${P_JOB:-} ]] || { P_JOB=$(create "$RECIPE" "$MEM"); created+=("$P_JOB"); }
+while (( ${#ds[@]} < K_D )); do j=$(create "$D_RECIPE" 900Gi); [[ -n $j ]] || break; ds+=("$j"); created+=("$j"); done
 CLIENT_POD=${CLIENT_POD:-0}; n_peers=$(( K_P - 1 + CLIENT_POD ))
-while (( ${#peers[@]} < n_peers )); do j=$(create "$RECIPE"); [[ -n $j ]] || break; peers+=("$j"); created+=("$j"); done
+while (( ${#peers[@]} < n_peers )); do j=$(create "$RECIPE" "$MEM"); [[ -n $j ]] || break; peers+=("$j"); created+=("$j"); done
 [[ -n $P_JOB && ${#ds[@]} == "$K_D" && ${#peers[@]} == "$n_peers" ]] || { log "job create failed"; exit 1; }
-log "HEAD $head, P $P_JOB ${peers[*]}, D ${ds[*]} ($D_TOPO), image ${IMAGE##*@}, cluster ${CLUSTER:-default}"
+log "HEAD $head, P $P_JOB ${peers[*]}, D ${ds[*]} ($D_TOPO), image ${IMAGE##*@}, cluster $CLUSTER"
 outbox() { echo "gs://cloud-devkit/jobs/$1/outputs/**/outbox/$2"; }  # outbox <job> <task>
 done_glob=$(outbox "$P_JOB" "$name-p")/done
 # A reused workbench keeps an earlier run's outbox under the same task names: its rc, done and
