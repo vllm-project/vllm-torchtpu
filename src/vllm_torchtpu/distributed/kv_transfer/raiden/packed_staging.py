@@ -729,6 +729,10 @@ class PackedStage3StagingController:
         yield from self._small_pending_sends
         yield from self.pending_sends
 
+    def pending_send_pages(self) -> int:
+        """Total source pages queued in ``pending_sends`` awaiting staging rows."""
+        return sum(len(meta.local_block_ids) for _, meta in self.iter_pending_sends())
+
     def _give_send_rows(self, rows: Sequence[int]) -> None:
         if self._small_rows is not None and rows and rows[0] in self._small_row_ids:
             self._small_rows.give(rows)

@@ -605,8 +605,22 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         if self.srpt:
             self._srpt_now = time.time()
-        self._promote_all_waiting()
-        queues = self._waiting_queues()
+        stage3_paused = self._update_stage3_send_backpressure()
+        if stage3_paused:
+            self._sorted_at_step = self.current_step
+            self._prepare_stage3_bp_step()
+            self._window_cold = []
+            self._window_key = []
+            self._window_is_async = []
+            self._step_reserve_key = {}
+            # Under PAUSED_NEW only kv_holding_waiting is runnable; hide
+            # paused self.waiting from coalesce/TPOT holds.
+            queues: tuple[RequestQueue, ...] = (
+                (self.kv_holding_waiting,) if self.kv_holding_waiting else ()
+            )
+        else:
+            self._promote_all_waiting()
+            queues = self._waiting_queues()
         queue = queues[0] if queues else None
         # Exclude async requests that already reached max_tokens via output
         # placeholders so prefill-only legs never treat finishing prompts as
@@ -630,6 +644,7 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             and decoding
             and not spacing
             and not throttle_prefills
+            and not stage3_paused
             and self._decode_priority_hold(queue)
         ):
             spacing = True
@@ -643,7 +658,9 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             spacing = not fit
         defer = throttle_prefills or spacing
         prefilling = [r for r in self.running if r.is_prefill_chunk]
-        self._reserve = {} if defer else self._plan_reserve(prefilling)
+        self._reserve = (
+            {} if (defer or stage3_paused) else self._plan_reserve(prefilling)
+        )
         capacity_bound = self.prefill_capacity_bound
         if spacing:
             # Scheduler.schedule() defers prefill only while not capacity-bound.
@@ -653,9 +670,11 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         self._start_blocked = []
         self._unprobed_passes = 0
         self._in_schedule = True
+        self._stage3_bp_prepared = True
         try:
             output = super().schedule(defer)
         finally:
+            self._stage3_bp_prepared = False
             self._in_schedule = False
             self._unfinished_running_key = math.inf
             if spacing:
@@ -667,7 +686,7 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             if not spacing:
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
-        if not defer:
+        if not defer and not stage3_paused:
             self._update_starved(prefilling, output)
         self._account(output, decoding, spacing)
         return output
@@ -754,7 +773,7 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         queues: tuple[RequestQueue, ...]
         if queue is None:
             queues = ()
-        elif queue is self.kv_holding_waiting:
+        elif queue is self.kv_holding_waiting and not self._stage3_bp_paused:
             queues = self._waiting_queues()
         else:
             queues = (queue,)

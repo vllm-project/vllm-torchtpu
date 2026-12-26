@@ -471,6 +471,8 @@ if TYPE_CHECKING:
     VLLM_TPU_QUEUED_MRU_REFRESH_INTERVAL_S: float = 0.0
     VLLM_TPU_QUEUED_MRU_MAX_REQS_PER_STEP: int = 4
     VLLM_TPU_QUEUED_MRU_LOCAL: bool = True
+    VLLM_TPU_STAGE3_SEND_BACKPRESSURE_PAGES: int = 0
+    VLLM_TPU_STAGE3_SEND_BACKPRESSURE_RESUME_PAGES: int = 0
     VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PORT: int = 0
     VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PEERS: str = ""
     TPU_MINIMAX_M3_DCP_MERGE_A2A_MAX_TOKENS: int = 0
@@ -3408,6 +3410,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (0: pure shortest-remaining first, no starvation bound).
     "VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S": env_nonnegative_float(
         "VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S", 256.0
+    ),
+    # PrefixAwareScheduler / PrefillSpacingScheduler: pause new WAITING
+    # admissions while worker-reported Stage-3 pending_sends (requests queued
+    # behind a full HBM staging buffer and still pinning source HBM blocks)
+    # reaches at least this many pages. Active only on unsliced packed Stage-3
+    # producers with early source release (pd_staging_rows > 0,
+    # TPU_RAIDEN_STAGE3_SLICE_PAGES=0, send_completion off); 0 (default) off.
+    "VLLM_TPU_STAGE3_SEND_BACKPRESSURE_PAGES": env_nonnegative_int(
+        "VLLM_TPU_STAGE3_SEND_BACKPRESSURE_PAGES", 0
+    ),
+    # Low-watermark hysteresis resume threshold (in pending_send pages) for
+    # VLLM_TPU_STAGE3_SEND_BACKPRESSURE_PAGES. 0 (default) auto-computes
+    # high // 2; explicit values >= high warn and clamp to high - 1.
+    "VLLM_TPU_STAGE3_SEND_BACKPRESSURE_RESUME_PAGES": env_nonnegative_int(
+        "VLLM_TPU_STAGE3_SEND_BACKPRESSURE_RESUME_PAGES", 0
     ),
     # PrefillSpacingScheduler decode-priority cadence: after a step that runs
     # prefill while requests decode, run this many decode-only steps per full

@@ -44,6 +44,9 @@ from vllm_torchtpu.core.external_prefix_probe import (
     ExternalPrefixProbe,
     TieredExternalPrefixProbe,
 )
+from vllm_torchtpu.core.stage3_send_backpressure import (
+    Stage3SendBackpressureProbe,
+)
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     TPUConnectorMetadata,
 )
@@ -181,6 +184,7 @@ class _ChildConnectorCache:
     prefix_probes: tuple[ExternalPrefixProbe, ...]
     erasure_trackers: tuple[ExternalErasureTracker, ...]
     async_probes: tuple[AsyncExternalPrefixProbe, ...]
+    stage3_backpressure_probes: tuple[Stage3SendBackpressureProbe, ...]
     has_tpu_connector: bool
 
     def matches(self, connectors: list[KVConnectorBase_V1]) -> bool:
@@ -216,6 +220,7 @@ class _ChildConnectorCache:
         prefix_probes: list[ExternalPrefixProbe] = []
         erasure_trackers: list[ExternalErasureTracker] = []
         async_probes: list[AsyncExternalPrefixProbe] = []
+        stage3_backpressure_probes: list[Stage3SendBackpressureProbe] = []
         has_tpu_connector = False
 
         for c in connectors:
@@ -252,6 +257,8 @@ class _ChildConnectorCache:
                 erasure_trackers.append(c)
             if isinstance(c, AsyncExternalPrefixProbe):
                 async_probes.append(c)
+            if isinstance(c, Stage3SendBackpressureProbe):
+                stage3_backpressure_probes.append(c)
             if isinstance(c, TPUConnector):
                 has_tpu_connector = True
 
@@ -270,6 +277,7 @@ class _ChildConnectorCache:
             prefix_probes=tuple(prefix_probes),
             erasure_trackers=tuple(erasure_trackers),
             async_probes=tuple(async_probes),
+            stage3_backpressure_probes=tuple(stage3_backpressure_probes),
             has_tpu_connector=has_tpu_connector,
         )
 
@@ -686,6 +694,21 @@ class TPUMultiConnector(MultiConnector):
         """Retire pre-forward async Stage-3 packed sends on child connectors."""
         for c in self._ensure_child_cache().packed_send_waiters:
             c.wait_for_packed_sends()
+
+    @property
+    def stage3_send_backpressure_supported(self) -> bool:
+        """True if any child connector actively reports Stage-3 send backlog."""
+        return any(
+            c.stage3_send_backpressure_supported
+            for c in self._ensure_child_cache().stage3_backpressure_probes
+        )
+
+    def stage3_pending_send_pages(self) -> int:
+        """Sum Stage-3 pending-send page backlogs across producer children."""
+        return sum(
+            int(c.stage3_pending_send_pages())
+            for c in self._ensure_child_cache().stage3_backpressure_probes
+        )
 
     def attach_block_pool(self, block_pool) -> None:
         # Forward EvictionAwareConnector binding to children that implement it

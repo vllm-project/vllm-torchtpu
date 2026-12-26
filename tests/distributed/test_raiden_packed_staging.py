@@ -3496,11 +3496,13 @@ class TestStage3PackedEarlySourceRelease:
             merged = agg.aggregate(outs, output_rank=0)
             return merged.kv_connector_output
 
-        def _publish(req_id: str, block_ids: list[int]) -> TPUConnectorMetadata:
+        def _publish(
+            req_id: str, block_ids: list[int], num_tokens: int = 512
+        ) -> TPUConnectorMetadata:
             req = SimpleNamespace(
                 request_id=req_id,
-                num_prompt_tokens=512,
-                num_computed_tokens=512,
+                num_prompt_tokens=num_tokens,
+                num_computed_tokens=num_tokens,
                 status=tc.RequestStatus.FINISHED_LENGTH_CAPPED,
                 kv_transfer_params={},
             )
@@ -3619,6 +3621,43 @@ class TestStage3PackedEarlySourceRelease:
         )
         assert len(self._json_events(caplog, "raiden_stage3_sender_complete")) == 1
 
+        # Staging overflow -> pending_send_pages propagated across TP ranks via
+        # KVOutputAggregator and TPUMultiConnector, then drops to 0 on drain.
+        meta_fill = _publish("r_fill", [30, 31, 32, 33], num_tokens=1024)
+        w0.process_send_load(meta_fill)
+        w1.process_send_load(meta_fill)
+        w0.wait_for_packed_sends()
+        w1.wait_for_packed_sends()
+        out_fill = _step_aggregate()
+        multi_sched.update_connector_output(out_fill)
+        assert multi_sched.stage3_pending_send_pages() == 0
+
+        meta_over = _publish("r_over", [40, 41, 42], num_tokens=768)
+        w0.process_send_load(meta_over)
+        w1.process_send_load(meta_over)
+        w0.wait_for_packed_sends()
+        w1.wait_for_packed_sends()
+        out_over = _step_aggregate()
+        assert out_over.kv_connector_worker_meta == MultiKVConnectorWorkerMetadata(
+            metadata=(
+                None,
+                tc._PackedStage3WirePending(live={"r_fill"}, pending_send_pages=3),
+            )
+        )
+        multi_sched.update_connector_output(out_over)
+        assert multi_sched.stage3_pending_send_pages() == 3
+
+        # Freeing r_fill drains r_over into staging -> pending_send_pages == 0.
+        eng0.poll_stats.return_value = (["r_fill"], [], [])
+        eng1.poll_stats.return_value = (["r_fill"], [], [])
+        out_drain = _step_aggregate()
+        multi_sched.update_connector_output(out_drain)
+        assert multi_sched.stage3_pending_send_pages() == 0
+        eng0.poll_stats.return_value = (["r_over"], [], [])
+        eng1.poll_stats.return_value = (["r_over"], [], [])
+        multi_sched.update_connector_output(_step_aggregate())
+        assert multi_sched.stage3_pending_send_pages() == 0
+
     def test_exclusion_gates_block_early_release(self, monkeypatch):
         """Early release stays disabled for send_completion and slice_pages > 0,
         and packed staging fails fast on unsupported register_ahead metadata."""
@@ -3695,7 +3734,9 @@ class TestStage3PackedEarlySourceRelease:
         # req1 packed & early-released; req2 queued in pending_sends (NOT reported).
         assert list(packed.pending_send_ids) == ["req2"]
         assert w.get_finished() == ({"req1"}, set())
-        assert w.take_worker_meta() == tc._PackedStage3WirePending(live={"req1"})
+        assert w.take_worker_meta() == tc._PackedStage3WirePending(
+            live={"req1"}, pending_send_pages=2
+        )
 
         # Native terminal for req1 frees rows -> drains & early-releases req2 once.
         eng.poll_stats.return_value = (["req1"], [], [])

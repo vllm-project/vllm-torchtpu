@@ -836,12 +836,16 @@ class _PackedStage3WirePending(KVConnectorWorkerMetadata):
     """
 
     live: set[str] = dataclasses.field(default_factory=set)
+    pending_send_pages: int = 0
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> "_PackedStage3WirePending":
         assert isinstance(other, _PackedStage3WirePending), (
             f"Expected _PackedStage3WirePending, got {type(other).__name__}"
         )
-        return _PackedStage3WirePending(live=self.live | other.live)
+        return _PackedStage3WirePending(
+            live=self.live | other.live,
+            pending_send_pages=max(self.pending_send_pages, other.pending_send_pages),
+        )
 
 
 def pd_draft_kv_swa_cap(vllm_config: VllmConfig) -> bool:
@@ -1414,6 +1418,19 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
             return scheduler.has_pending_push_work()
         return False
 
+    @property
+    def stage3_send_backpressure_supported(self) -> bool:
+        scheduler = self.connector_scheduler
+        if isinstance(scheduler, TPURaidenConnectorScheduler):
+            return scheduler.stage3_send_backpressure_supported
+        return False
+
+    def stage3_pending_send_pages(self) -> int:
+        scheduler = self.connector_scheduler
+        if isinstance(scheduler, TPURaidenConnectorScheduler):
+            return scheduler.stage3_pending_send_pages()
+        return 0
+
     def update_connector_output(self, connector_output: Any) -> None:
         """Retires scheduler-side Stage-3 dedup state on real completion."""
         scheduler = self.connector_scheduler
@@ -1909,6 +1926,9 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         # Early-released packed sends whose source HBM blocks are free while
         # staging rows remain live on the wire on at least one rank.
         self._stage3_draining_sends: set[str] = set()
+        # Latest worker-reported page count queued in Stage-3 pending_sends
+        # (awaiting staging rows and still pinning source HBM blocks).
+        self._stage3_pending_send_pages: int = 0
         self._stage3_fa_group_index = 0
         self._stage3_transfer_groups: tuple[_Stage3TransferGroup, ...] = ()
         self._stage3_mamba_group_indices: list[int] = []
@@ -3038,6 +3058,15 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
     def has_pending_push_work(self) -> bool:
         return bool(self._stage3_draining_sends)
 
+    @property
+    def stage3_send_backpressure_supported(self) -> bool:
+        return bool(self.is_producer and self._stage3_early_source_release)
+
+    def stage3_pending_send_pages(self) -> int:
+        if not self.stage3_send_backpressure_supported:
+            return 0
+        return self._stage3_pending_send_pages
+
     def update_connector_output(self, connector_output: Any) -> None:
         finished = set(connector_output.finished_sending or ())
         if self._stage3_early_source_release:
@@ -3047,6 +3076,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                 else None
             )
             if isinstance(worker_meta, _PackedStage3WirePending):
+                self._stage3_pending_send_pages = int(worker_meta.pending_send_pages)
                 candidates = self._stage3_draining_sends | finished
                 for req_id in candidates - worker_meta.live:
                     self._stage3_finished_sends.pop(req_id, None)
@@ -7421,7 +7451,10 @@ class TPURaidenConnectorWorker:
             and self._stage3_packed is not None
             and self._stage3_packed.slice_pages <= 0
         ):
-            return _PackedStage3WirePending(live=set(self._stage3_registered_sends))
+            return _PackedStage3WirePending(
+                live=set(self._stage3_registered_sends),
+                pending_send_pages=self._stage3_packed.pending_send_pages(),
+            )
         return None
 
     @staticmethod

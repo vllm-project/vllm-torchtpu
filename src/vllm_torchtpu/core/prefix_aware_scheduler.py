@@ -87,6 +87,7 @@ from dataclasses import dataclass
 from itertools import chain, islice
 from typing import TYPE_CHECKING, Any, cast
 
+from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -110,6 +111,9 @@ from vllm_torchtpu.core.external_prefix_probe import (
     ExternalPrefixEligibility,
     ExternalPrefixProbe,
     TieredExternalPrefixProbe,
+)
+from vllm_torchtpu.core.stage3_send_backpressure import (
+    Stage3SendBackpressureProbe,
 )
 from vllm_torchtpu.offload.draft_swa import (
     DraftSwaPrefixGuard,
@@ -207,6 +211,10 @@ DEFAULT_PAW_MAX_PROBES_PER_STEP = 0
 
 # Sibling hold: first-held time of a request whose hold ran out.
 _HOLD_EXPIRED = float("-inf")
+# Idle drain cadence throttle (seconds) when Stage-3 backpressure holds all new
+# admissions and no running requests remain (caps empty ZMQ polls to ~200 Hz).
+_STAGE3_BP_IDLE_SLEEP_S = 0.004
+_STAGE3_BP_LOG_INTERVAL_S = 60.0
 
 
 @dataclass
@@ -314,6 +322,21 @@ class _PrefixAwareMixin(_PrefixAwareBase):
     _queued_mru_local: int = 0
     _queued_mru_remote: int = 0
     _queued_mru_elapsed_s: float = 0.0
+    # Stage-3 producer pending-send backpressure
+    # (VLLM_TPU_STAGE3_SEND_BACKPRESSURE_PAGES).
+    _stage3_bp_high: int = 0
+    _stage3_bp_low: int = 0
+    _stage3_bp_paused: bool = False
+    _stage3_bp_prepared: bool = False
+    _stage3_bp_probe_src: Any = None
+    _stage3_bp_probe: Stage3SendBackpressureProbe | None = None
+    _stage3_bp_idle_sleep_s: float = _STAGE3_BP_IDLE_SLEEP_S
+    _stage3_bp_pauses: int = 0
+    _stage3_bp_steps: int = 0
+    _stage3_bp_paused_s: float = 0.0
+    _stage3_bp_pause_t0: float | None = None
+    _stage3_bp_max_pages: int = 0
+    _stage3_bp_last_log: float = 0.0
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -392,6 +415,74 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                 self._queued_mru_max_per_step,
                 self._queued_mru_toucher is not None,
             )
+        self._stage3_bp_high = envs.VLLM_TPU_STAGE3_SEND_BACKPRESSURE_PAGES
+        raw_low = envs.VLLM_TPU_STAGE3_SEND_BACKPRESSURE_RESUME_PAGES
+        if self._stage3_bp_high > 0:
+            if raw_low >= self._stage3_bp_high:
+                clamped = self._stage3_bp_high - 1
+                logger.warning(
+                    "VLLM_TPU_STAGE3_SEND_BACKPRESSURE_RESUME_PAGES=%d must be "
+                    "< VLLM_TPU_STAGE3_SEND_BACKPRESSURE_PAGES=%d; clamping to %d",
+                    raw_low,
+                    self._stage3_bp_high,
+                    clamped,
+                )
+                self._stage3_bp_low = clamped
+            elif raw_low > 0:
+                self._stage3_bp_low = raw_low
+            else:
+                self._stage3_bp_low = self._stage3_bp_high // 2
+        else:
+            self._stage3_bp_low = 0
+        self._stage3_bp_paused = False
+        self._stage3_bp_prepared = False
+        self._stage3_bp_probe_src = connector
+        self._stage3_bp_probe = (
+            connector if isinstance(connector, Stage3SendBackpressureProbe) else None
+        )
+        vllm_cfg = (
+            self.vllm_config if isinstance(self.vllm_config, VllmConfig) else None
+        )
+        dp_size = (
+            int(vllm_cfg.parallel_config.data_parallel_size or 1)
+            if vllm_cfg is not None
+            else 1
+        )
+        dp_lockstep = dp_size > 1 and (
+            vllm_cfg is not None
+            and (
+                bool(vllm_cfg.model_config.is_moe)
+                or bool(vllm_cfg.parallel_config.enable_expert_parallel)
+            )
+        )
+        self._stage3_bp_idle_sleep_s = 0.0 if dp_lockstep else _STAGE3_BP_IDLE_SLEEP_S
+        self._stage3_bp_pauses = 0
+        self._stage3_bp_steps = 0
+        self._stage3_bp_paused_s = 0.0
+        self._stage3_bp_pause_t0 = None
+        self._stage3_bp_max_pages = 0
+        self._stage3_bp_last_log = time.monotonic()
+        if self._stage3_bp_high > 0:
+            bp_supported = (
+                self._stage3_bp_probe is not None
+                and self._stage3_bp_probe.stage3_send_backpressure_supported
+            )
+            logger.info(
+                "PrefixAwareScheduler: Stage-3 send backpressure on "
+                "(high_pages=%d, low_pages=%d, connector_ready=%s, idle_sleep_ms=%.1f)",
+                self._stage3_bp_high,
+                self._stage3_bp_low,
+                bp_supported,
+                self._stage3_bp_idle_sleep_s * 1e3,
+            )
+            kv_tc = vllm_cfg.kv_transfer_config if vllm_cfg is not None else None
+            if kv_tc is not None and kv_tc.is_kv_producer and not bp_supported:
+                logger.warning_once(
+                    "VLLM_TPU_STAGE3_SEND_BACKPRESSURE_PAGES=%d is inactive: "
+                    "connector does not support unsliced packed Stage-3 early "
+                    "source release",
+                    self._stage3_bp_high,
+                )
 
         logger.info(
             "PrefixAwareScheduler ACTIVE (window=%d, max_wait=%.0fs, "
@@ -712,7 +803,9 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         gated.intersection_update(still_loading)
         return len(still_loading), len(pinned_block_ids) + fallback_blocks
 
-    def _refresh_inflight_loads(self) -> None:
+    def _refresh_inflight_loads(
+        self, *, preserve_head_without_probe: bool = False
+    ) -> None:
         self._paw_step_probes = 0
         self._paw_pending_charge = None
         self._drop_erased_external_warmth()
@@ -738,11 +831,16 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                 r is not None
                 and r.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
                 and self.pause_state == PauseState.UNPAUSED
-                and self._would_start_external_load(r)
-                and not (
-                    self._sib_hold
-                    and self._sib_max_s > 0
-                    and self._sibling_held(r, start=False)
+                and (
+                    preserve_head_without_probe
+                    or (
+                        self._would_start_external_load(r)
+                        and not (
+                            self._sib_hold
+                            and self._sib_max_s > 0
+                            and self._sibling_held(r, start=False)
+                        )
+                    )
                 )
             ):
                 self._paw_head_deferred = head
@@ -1201,14 +1299,110 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                 if remote_cache is not None:
                     remote_cache.pop(req_id, None)
 
+    def _update_stage3_send_backpressure(self) -> bool:
+        """Update hysteresis state for Stage-3 pending-send backpressure."""
+        high = self._stage3_bp_high
+        if high <= 0:
+            return False
+        connector = self.__dict__.get("connector")
+        if connector is not self._stage3_bp_probe_src:
+            self._stage3_bp_probe_src = connector
+            self._stage3_bp_probe = (
+                connector
+                if isinstance(connector, Stage3SendBackpressureProbe)
+                else None
+            )
+        probe = self._stage3_bp_probe
+        if probe is None or not probe.stage3_send_backpressure_supported:
+            self._stage3_bp_paused = False
+            self._stage3_bp_pause_t0 = None
+            return False
+        pages = int(probe.stage3_pending_send_pages())
+        if pages > self._stage3_bp_max_pages:
+            self._stage3_bp_max_pages = pages
+        now = time.monotonic()
+        if not self._stage3_bp_paused and pages >= high:
+            self._stage3_bp_paused = True
+            self._stage3_bp_pauses += 1
+            self._stage3_bp_pause_t0 = now
+        elif self._stage3_bp_paused and pages <= self._stage3_bp_low:
+            self._stage3_bp_paused = False
+            if self._stage3_bp_pause_t0 is not None:
+                self._stage3_bp_paused_s += now - self._stage3_bp_pause_t0
+                self._stage3_bp_pause_t0 = None
+        if self._stage3_bp_paused:
+            self._stage3_bp_steps += 1
+        if self._stage3_bp_last_log <= 0.0:
+            self._stage3_bp_last_log = now
+        elif now - self._stage3_bp_last_log >= _STAGE3_BP_LOG_INTERVAL_S:
+            elapsed = now - self._stage3_bp_last_log
+            paused_s = self._stage3_bp_paused_s
+            if self._stage3_bp_pause_t0 is not None:
+                paused_s += now - self._stage3_bp_pause_t0
+                self._stage3_bp_pause_t0 = now
+            if self._stage3_bp_pauses > 0 or self._stage3_bp_steps > 0:
+                logger.info(
+                    "stage3-bp (%.0fs): pauses=%d steps=%d paused_s=%.2f "
+                    "max_pending_pages=%d cur_pages=%d active=%s",
+                    elapsed,
+                    self._stage3_bp_pauses,
+                    self._stage3_bp_steps,
+                    paused_s,
+                    self._stage3_bp_max_pages,
+                    pages,
+                    self._stage3_bp_paused,
+                )
+            self._stage3_bp_last_log = now
+            self._stage3_bp_pauses = 0
+            self._stage3_bp_steps = 0
+            self._stage3_bp_paused_s = 0.0
+            self._stage3_bp_max_pages = pages
+        return self._stage3_bp_paused
+
+    def _prepare_stage3_bp_step(self) -> None:
+        """Keep in-flight load accounting and wall-clock-gated queued MRU
+        fresh while paused, without advancing `_paw_step` or probing."""
+        self._refresh_inflight_loads(preserve_head_without_probe=True)
+        queues = self._waiting_queues()
+        if queues and self.policy == SchedulingPolicy.FCFS:
+            self._refresh_queued_prefix_mru(queues)
+
     def schedule(self, throttle_prefills: bool = False):
-        self._promote_all_waiting()
+        prepared = self._stage3_bp_prepared
+        stage3_paused = (
+            self._stage3_bp_paused
+            if prepared
+            else self._update_stage3_send_backpressure()
+        )
+        if stage3_paused:
+            if not prepared:
+                self._prepare_stage3_bp_step()
+        else:
+            self._promote_all_waiting()
+        prev_pause_state = PauseState.UNPAUSED
+        prev_cap_bound = False
+        if stage3_paused:
+            prev_pause_state = self._pause_state
+            prev_cap_bound = self.prefill_capacity_bound
+            if prev_pause_state == PauseState.UNPAUSED:
+                self._pause_state = PauseState.PAUSED_NEW
         self._paw_in_schedule = True
         try:
-            return super().schedule(throttle_prefills)
+            output = super().schedule(throttle_prefills)
         finally:
             self._settle_pending_charge()
             self._paw_in_schedule = False
+            if stage3_paused:
+                self._pause_state = prev_pause_state
+                self.prefill_capacity_bound = prev_cap_bound
+        if (
+            stage3_paused
+            and not self.running
+            and output.total_num_scheduled_tokens == 0
+            and self._stage3_bp_idle_sleep_s > 0.0
+        ):
+            time.sleep(self._stage3_bp_idle_sleep_s)
+        return output
 
     def _make_cached_request_data(
         self,
