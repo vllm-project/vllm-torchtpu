@@ -108,21 +108,67 @@ def route(x, gate_weight, bias, *, topk: int, weight_scale: float):
     return weights.astype(x.dtype), ids.astype(jnp.int32)
 
 
+def packed_width(hidden: int, topk: int) -> int:
+    """Columns of `pack_routing`'s rows: hidden, then the top-k ids and
+    weights, padded to whole lane tiles."""
+    return -(-(hidden + 2 * topk) // LANES) * LANES
+
+
 def pack_routing(x, topk_weights, topk_ids):
     """Rows `x` [m, H] (bf16) with their top-k ids and weights appended as
     bf16 columns (ids below 256 are exact in bf16), padded to whole lane
-    tiles: one array for one all-gather."""
+    tiles, as int32 row pairs ([m / 2, packed_width], `to_pairs`): one array
+    for one all-gather, in the layout the EP dispatch's SparseCore gather
+    reads 16-bit rows (`ragged_gather_v2_row_pairs`), so it needs no
+    relayout copy."""
     m, hidden = x.shape
     extra = jnp.concatenate([topk_ids.astype(x.dtype), topk_weights.astype(x.dtype)], 1)
-    pad = -(hidden + extra.shape[1]) % LANES
-    return jnp.concatenate([x, extra, jnp.zeros((m, pad), x.dtype)], axis=1)
+    pad = packed_width(hidden, topk_ids.shape[1]) - hidden - extra.shape[1]
+    return to_pairs(jnp.concatenate([x, extra, jnp.zeros((m, pad), x.dtype)], axis=1))
 
 
-def unpack_routing(packed, hidden: int, topk: int):
-    """`pack_routing`'s rows, top-k weights and top-k ids (int32)."""
-    ids = packed[:, hidden : hidden + topk].astype(jnp.int32)
-    weights = packed[:, hidden + topk : hidden + 2 * topk]
-    return packed[:, :hidden], weights, ids
+def to_pairs(rows):
+    """16-bit `rows` [m, c] as int32 row pairs [m / 2, c]: word p holds row p
+    in its low half and row m / 2 + p in its high half (contiguous halves:
+    one elementwise pass, where even/odd rows cost XLA strided copies)."""
+    if rows.shape[0] % 2:
+        raise ValueError(f"row pairs need an even row count, got {rows.shape[0]}")
+    half = rows.shape[0] // 2
+
+    def bits(r):
+        return lax.bitcast_convert_type(r, jnp.uint16).astype(jnp.uint32)
+
+    pairs = bits(rows[:half]) | (bits(rows[half:]) << 16)
+    return lax.bitcast_convert_type(pairs, jnp.int32)
+
+
+def from_pairs(pairs, half: int, dtype=jnp.bfloat16):
+    """The rows of `to_pairs` blocks of `half` pairs each, [2 * pairs, c]."""
+    p, c = pairs.shape
+    halves = lax.bitcast_convert_type(pairs, dtype)  # [p, c, 2]: low, high
+    blocks = halves.reshape(p // half, half, c, 2).transpose(0, 3, 1, 2)
+    return blocks.reshape(2 * p, c)
+
+
+def unpack_routing(pairs, hidden: int, topk: int, half: int):
+    """`pack_routing`'s top-k weights and top-k ids (int32), [rows, topk], of
+    `to_pairs` blocks of `half` pairs."""
+    extra = from_pairs(pairs[:, hidden : hidden + 2 * topk], half)
+    return extra[:, topk:], extra[:, :topk].astype(jnp.int32)
+
+
+def as_token_rows(pairs):
+    """Row pairs [T / 2, c] as an int32 [T, c / 2] array, the shape torch sees
+    between the ops (every traced shape in the step's token count); XLA folds
+    it with `from_token_rows`' reshape back."""
+    p, c = pairs.shape
+    return pairs.reshape(2 * p, c // 2)
+
+
+def from_token_rows(rows):
+    """`as_token_rows`' row pairs [T / 2, c]."""
+    t, half = rows.shape
+    return rows.reshape(t // 2, 2 * half)
 
 
 def dense(

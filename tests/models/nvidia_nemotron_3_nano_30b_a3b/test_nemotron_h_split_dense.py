@@ -142,12 +142,79 @@ def test_the_routing_travels_with_the_rows_exactly():
     x = jnp.asarray(_bf16(rng, (ROWS, HIDDEN), 1.0))
     ids = jnp.asarray(rng.integers(0, 128, (ROWS, TOPK)), jnp.int32)
     weights = jnp.asarray(rng.random((ROWS, TOPK)), jnp.bfloat16)
-    packed = split_dense.pack_routing(x, weights, ids)
-    assert packed.shape[1] % split_dense.LANES == 0
-    got_x, got_w, got_ids = split_dense.unpack_routing(packed, HIDDEN, TOPK)
-    np.testing.assert_array_equal(np.asarray(got_x), np.asarray(x))
+    pairs = split_dense.pack_routing(x, weights, ids)
+    width = split_dense.packed_width(HIDDEN, TOPK)
+    assert pairs.shape == (ROWS // 2, width) and width % split_dense.LANES == 0
+    half = ROWS // 2
+    rows = split_dense.from_pairs(pairs, half)
+    np.testing.assert_array_equal(np.asarray(rows[:, :HIDDEN]), np.asarray(x))
+    # Row p is the low half of word p, row half + p the high half.
+    words = np.asarray(pairs).view(np.uint32)
+    np.testing.assert_array_equal(
+        (words & 0xFFFF)[:, :HIDDEN], np.asarray(x[:half]).view(np.uint16)
+    )
+    np.testing.assert_array_equal(
+        (words >> 16)[:, :HIDDEN], np.asarray(x[half:]).view(np.uint16)
+    )
+    got_w, got_ids = split_dense.unpack_routing(pairs, HIDDEN, TOPK, half)
     np.testing.assert_array_equal(np.asarray(got_w), np.asarray(weights))
     np.testing.assert_array_equal(np.asarray(got_ids), np.asarray(ids))
+    tokens = split_dense.as_token_rows(pairs)
+    assert tokens.shape == (ROWS, width // 2)
+    np.testing.assert_array_equal(
+        np.asarray(split_dense.from_token_rows(tokens)), np.asarray(pairs)
+    )
+
+
+@pytest.mark.tpu_test
+def test_the_sparse_core_gathers_the_packed_rows_exactly():
+    """`ragged_gather_v2_row_pairs` of `pack_routing`'s rows is the rows'
+    gather, bit for bit, over the whole packed width."""
+    from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import (
+        ragged_gather_v2_row_pairs,
+    )
+
+    if jax.default_backend() != "tpu":
+        pytest.fail(f"Expected JAX TPU backend, got {jax.default_backend()}.")
+    rng = np.random.default_rng(5)
+    rows, hidden, topk = 2048, 2688, 6
+    x = jnp.asarray(_bf16(rng, (rows, hidden), 1.0))
+    ids = jnp.asarray(rng.integers(0, 128, (rows, topk)), jnp.int32)
+    weights = jnp.asarray(rng.random((rows, topk)), jnp.bfloat16)
+    # Two ranks' packed rows one after the other, as the all-gather lays them.
+    half = rows // 4
+    pairs = jnp.concatenate(
+        [
+            split_dense.pack_routing(
+                x[r * 2 * half : (r + 1) * 2 * half],
+                weights[r * 2 * half : (r + 1) * 2 * half],
+                ids[r * 2 * half : (r + 1) * 2 * half],
+            )
+            for r in range(2)
+        ]
+    )
+    width = split_dense.packed_width(hidden, topk)
+    indices = jnp.asarray(rng.integers(0, rows, rows * 3), jnp.int32)
+    end = rows * 3 // 2
+    got = jax.jit(
+        lambda p, i: ragged_gather_v2_row_pairs(
+            p,
+            i,
+            jnp.array([0], jnp.int32),
+            jnp.array([end], jnp.int32),
+            dtype=jnp.bfloat16,
+            half=half,
+            hidden_size=width,
+        )
+    )(pairs, indices)
+    want = np.asarray(split_dense.from_pairs(pairs, half))[np.asarray(indices)[:end]]
+    np.testing.assert_array_equal(
+        np.asarray(split_dense.from_pairs(pairs, half))[:, :hidden].view(np.uint16),
+        np.asarray(x).view(np.uint16),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(got)[:end].view(np.uint16), want.view(np.uint16)
+    )
 
 
 @pytest.mark.tpu_test

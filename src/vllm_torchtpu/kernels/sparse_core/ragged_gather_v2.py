@@ -62,12 +62,12 @@ def main_kernel_v2(
     core_axis_name: str,
     subcore_axis_name: str,
     num_row_subchunks: int,
+    hidden_size: int,
 ):
     tpu_info = pltpu.get_tpu_info()
     sc_info = tpu_info.sparse_core
     assert sc_info is not None
     num_simd_lanes = sc_info.num_lanes
-    hidden_size = in_hbm_ref.shape[-1]
     dtype_bits = jax.dtypes.itemsize_bits(out_hbm_ref.dtype)
     packing = 32 // dtype_bits
     col_size = calculate_col_size(hidden_size, packing)
@@ -108,7 +108,10 @@ def main_kernel_v2(
     # SparseCore `.bitcast()` leverages hardware Row-Packing for
     # 16-bit -> 32-bit conversion.
     # The logical row count halves, while physical column dimensions remain unchanged.
-    in_hbm_i32 = in_hbm_ref.bitcast(jnp.int32)
+    # An int32 input already holds the packed rows (`ragged_gather_v2_row_pairs`).
+    in_hbm_i32 = (
+        in_hbm_ref if in_hbm_ref.dtype == jnp.int32 else in_hbm_ref.bitcast(jnp.int32)
+    )
     out_hbm_i32 = out_hbm_ref.bitcast(jnp.int32)
 
     num_phys_cols = col_size
@@ -217,6 +220,43 @@ def ragged_gather_v2(
     """Perform gather on indices within dynamic array start and end using BlockSpec."""
 
     assert x.ndim == 2, "Ragged gather only supports 2d inputs."
+    dtype = x.dtype
+    if dtype not in (jnp.bfloat16, jnp.float32, jnp.int8, jnp.int4):
+        raise ValueError(f"dtype must be f32, bf16, int8, or int4, but got {dtype}")
+
+    if get_sparse_core_info() is None:
+        return x[indices]
+    return _ragged_gather(x, indices, start, end, dtype, x.shape[-1])
+
+
+@functools.partial(jax.jit, static_argnames=("dtype", "half", "hidden_size"))
+def ragged_gather_v2_row_pairs(
+    pairs: jax.Array,
+    indices: jax.Array,
+    start: jax.Array,
+    end: jax.Array,
+    *,
+    dtype: jnp.dtype,
+    half: int,
+    hidden_size: int,
+) -> jax.Array:
+    """`ragged_gather_v2` of 16-bit `dtype` rows handed over as int32 row
+    pairs [rows / 2, hidden_size]: in each block of `half` words, word p
+    holds row 2 * half * block + p in its low half and the row `half` after it
+    in its high half. A 16-bit array reaches the kernel as such words (rows
+    2p, 2p + 1 at half = 1), so this needs no relayout of a producer that
+    already pairs its rows; `indices` (rows) are mapped to the pairs here."""
+    assert pairs.ndim == 2 and pairs.dtype == jnp.int32
+    assert pairs.shape[1] == hidden_size
+    if jax.dtypes.itemsize_bits(dtype) != 16:
+        raise ValueError(f"row pairs hold 16-bit rows, not {dtype}")
+    assert get_sparse_core_info() is not None, "needs the SparseCore"
+    block, row = indices // (2 * half), indices % (2 * half)
+    words = 2 * (block * half + row % half) + row // half
+    return _ragged_gather(pairs, words, start, end, dtype, hidden_size)
+
+
+def _ragged_gather(x, indices, start, end, dtype, hidden_size: int) -> jax.Array:
     assert indices.ndim == 1, "Ragged gather only supports 1d indices."
 
     if jnp.isscalar(start):
@@ -224,15 +264,7 @@ def ragged_gather_v2(
     if jnp.isscalar(end):
         end = end[None]
 
-    dtype = x.dtype
-    if dtype not in (jnp.bfloat16, jnp.float32, jnp.int8, jnp.int4):
-        raise ValueError(f"dtype must be f32, bf16, int8, or int4, but got {dtype}")
-
     sc_info = get_sparse_core_info()
-    if sc_info is None:
-        return x[indices]
-
-    hidden_size = x.shape[-1]
     out_size = indices.size
 
     dtype_bits = jax.dtypes.itemsize_bits(dtype)
@@ -269,6 +301,7 @@ def ragged_gather_v2(
             core_axis_name=vector_mesh.core_axis_name,
             subcore_axis_name=vector_mesh.subcore_axis_name,
             num_row_subchunks=num_row_subchunks,
+            hidden_size=hidden_size,
         ),
         out_type=jax.ShapeDtypeStruct(
             (out_size + out_pad_size, aligned_hidden_size), dtype

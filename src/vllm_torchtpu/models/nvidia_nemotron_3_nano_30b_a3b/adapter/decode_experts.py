@@ -64,6 +64,8 @@ from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, ep_rank_order, get_
 from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
+    moe_gmm,
+    prepare_routed_gmm_inputs,
     resolve_onehot_permute_threshold,
 )
 from vllm_torchtpu.logger import init_logger
@@ -428,6 +430,115 @@ def _moe_carrying(
         decode_in_layer_op=decode_in_layer_op,
         hot=hot,
     )
+
+
+def _moe_rows(
+    rows: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_decode: jax.Array,
+    w2_decode: jax.Array,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array,
+    *,
+    n: int,
+    hidden: int,
+    topk: int,
+    activation: str,
+    use_sparse_core: bool,
+    onehot_moe_permute_threshold: int,
+    topk_weights_float32: bool,
+    hot: Hot = Hot(),
+) -> jax.Array:
+    """The EP path of `_moe` for a split-stream bucket of `n` ranks whose rows arrive as
+    `split_dense.pack_routing`'s row pairs (shaped by
+    `split_dense.as_token_rows`): the SparseCore gather reads them whole as
+    they are (`ragged_gather_v2_row_pairs`), routing columns included, which
+    meet `w1`'s zero rows past `hidden` (`arm_split_dense`); the bf16 rows
+    give only shapes. Returns the routed partial's `hidden` columns."""
+    pairs = split_dense.from_token_rows(rows)
+    half = rows.shape[0] // (2 * n)  # each rank packed its own rows
+    hidden_states = split_dense.from_pairs(pairs, half)
+    num_tokens = hidden_states.shape[0]
+    # The SparseCore gather reads the pairs; other permutes read the rows.
+    ragged = use_sparse_core and num_tokens * topk > onehot_moe_permute_threshold
+    if hot:
+        num_experts = w1_decode.shape[0]
+        ids = hot_ids(hot, topk_ids, num_experts)
+        topk_ids = drop_experts(topk_ids, ids, num_experts)
+    # `fused_moe_func`'s EP path for unquantized experts, with the gather
+    # reading the row pairs (its torch op takes no such operand).
+    topk_weights = topk_weights.astype(
+        jnp.float32 if topk_weights_float32 else hidden_states.dtype
+    )
+    local_ids = topk_ids - experts_start
+    valid = (local_ids >= 0) & (local_ids < w1.shape[0])
+    topk_weights = jnp.where(valid, topk_weights, jnp.zeros_like(topk_weights))
+    topk_ids = jnp.where(valid, local_ids, jnp.full_like(local_ids, -1))
+    routed = prepare_routed_gmm_inputs(
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        local_num_experts=w1.shape[0],
+        topk=topk,
+        use_ep=True,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        row_pairs=(pairs, half) if ragged else None,
+    )
+    out = moe_gmm(
+        routed[0],
+        w1,
+        None,
+        None,
+        w2,
+        None,
+        None,
+        *routed[1:],
+        activation=activation,
+        num_tokens=num_tokens,
+        topk=topk,
+        use_ep=True,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+    )
+    return out[:num_tokens, :hidden]
+
+
+def _get_rows_op(
+    *,
+    n: int,
+    hidden: int,
+    topk: int,
+    activation: str,
+    topk_weights_float32: bool,
+    hot: Hot = Hot(),
+):
+    """`_moe_rows` as a torch op."""
+    static = {
+        "n": n,
+        "hidden": hidden,
+        "topk": topk,
+        "activation": activation,
+        "use_sparse_core": envs.USE_MOE_SPARSE_CORE,
+        "onehot_moe_permute_threshold": resolve_onehot_permute_threshold(),
+        "topk_weights_float32": topk_weights_float32,
+        "hot": hot,
+    }
+    key = ("rows", *sorted(static.items()))
+    op = _OPS.get(key)
+    if op is None:
+        op = _OPS[key] = pallas.jax_op(
+            f"pallas::nemotron_h_split_rows_moe_{len(_OPS)}",
+            functools.partial(_moe_rows, **static),
+        )
+        op.register_fake(
+            lambda rows, w1, *args, **kwargs: rows.new_empty(
+                (rows.shape[0], hidden), dtype=w1.dtype
+            )
+        )
+    return op
 
 
 def _get_op(
@@ -804,13 +915,14 @@ def split_operands(mixer, owner) -> tuple[torch.Tensor, ...]:
     )
 
 
-def split_forward(mixer, hidden_states, topk_weights, topk_ids):
+def split_forward(mixer, rows, topk_weights, topk_ids):
     """vLLM's `NemotronHMoE.forward` (no latent projections, no
-    sequence-parallel MoE) for a layer `arm_split_dense` armed, its routing
-    given and its dense experts already in the residual (`split_dense`)."""
+    sequence-parallel MoE) for a layer `arm_split_dense` armed, its rows as
+    `split_dense.pack_routing`'s row pairs, its routing given and its dense
+    experts already in the residual (`split_dense`)."""
     runner = mixer.experts
     split = getattr(runner, SPLIT_FORWARD_ATTR)
-    return split(runner, hidden_states, topk_weights, topk_ids)
+    return split(runner, rows, topk_weights, topk_ids)
 
 
 class LayerForward:
@@ -831,6 +943,7 @@ class LayerForward:
         self.layer_op = layer_op
         self.partial_op = None
         self.split_op = None
+        self.split_ep_op = None
         self.ep_op = ep_op
         self.rank = rank
 
@@ -859,10 +972,20 @@ class LayerForward:
             *carried_weights(layer),
         )
 
-    def split(self, runner, hidden_states, topk_weights, topk_ids):
+    def split(self, runner, rows, topk_weights, topk_ids):
         """The layer's partial on a split-stream bucket whose routing and
         dense experts its norm op computed (`split_forward`)."""
-        routed = self._ep(runner.routed_experts, hidden_states, topk_weights, topk_ids)
+        layer = runner.routed_experts
+        routed = self.split_ep_op(
+            rows,
+            layer.w13_weight,
+            layer.w2_weight,
+            getattr(layer, W13_ATTR),
+            getattr(layer, W2_ATTR),
+            topk_weights,
+            topk_ids,
+            layer._experts_start,
+        )
         return runner._maybe_add_zero_expert_output(self.split_op(routed))
 
     def __call__(self, runner, hidden_states, router_logits):
@@ -1138,9 +1261,24 @@ def arm_split_dense(model, decode_all_reduce) -> tuple[dict[Any, dict], int]:
             hot_up.append(weights[2])
             hot_down.append(weights[3])
         del weights
+        _pad_up_rows(
+            layer,
+            split_dense.packed_width(
+                layer.hidden_size, layer.moe_config.experts_per_token
+            ),
+        )
         forward = getattr(runner, RUNNER_FORWARD_ATTR)
         scale = float(runner.routed_scaling_factor)
         forward.split_op = _scaled_routed_op(scale)
+        statics = getattr(layer, _STATICS_ATTR)
+        forward.split_ep_op = _get_rows_op(
+            n=ar.n,
+            hidden=layer.hidden_size,
+            topk=statics["topk"],
+            activation=statics["activation"],
+            topk_weights_float32=statics["topk_weights_float32"],
+            hot=hot,
+        )
         setattr(runner, SPLIT_FORWARD_ATTR, forward.split)
         if i == 0:
             forward.ep_op = _get_op(
@@ -1179,3 +1317,15 @@ def arm_split_dense(model, decode_all_reduce) -> tuple[dict[Any, dict], int]:
         [tuple(w.shape) for w in full],
     )
     return layers, owner
+
+
+def _pad_up_rows(layer, width: int) -> None:
+    """Zero-pad routed-experts `layer`'s up projection [E, H, I] to `width`
+    rows: the split-stream EP path multiplies whole packed rows with it
+    (`_moe_rows`). After the decode copy is built, which reads its H rows."""
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+
+    w13 = layer.w13_weight
+    padded = torch.nn.functional.pad(w13.data, (0, 0, 0, width - w13.shape[1]))
+    layer.w13_weight = torch.nn.Parameter(padded, requires_grad=False)
+    setattr(layer.w13_weight, WEIGHT_FLIPPED_ATTR, True)

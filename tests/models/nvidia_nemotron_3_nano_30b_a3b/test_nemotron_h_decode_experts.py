@@ -1016,3 +1016,80 @@ def test_routing_moves_into_the_norm_op_only_for_a_one_pass_gate(bf16x3):
     )
     reason = decode_experts._split_refusal(SimpleNamespace(gate=gate), runner)
     assert (reason is not None) == bf16x3
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("hot", [(), (5, 9, 2)])
+def test_the_split_experts_op_on_row_pairs_matches_the_ep_layer(monkeypatch, hot):
+    """`_moe_rows` on the ranks' packed rows (`split_dense.pack_routing`, the
+    up projection zero-padded to the packed width) computes one EP shard's
+    routed partial as `_moe` does from the plain rows."""
+    from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import (
+        split_dense,
+    )
+
+    if jax.default_backend() != "tpu":
+        pytest.fail(f"Expected JAX TPU backend, got {jax.default_backend()}.")
+    monkeypatch.setattr(fused_moe_gmm, "gmm_wrapper", fused_moe_gmm.gmm_wrapper)
+    monkeypatch.setattr(
+        fused_moe_gmm, "ragged_gather_reduce", fused_moe_gmm.ragged_gather_reduce
+    )
+    moe.patch_gmm_combine_width()
+    moe.patch_ragged_gather_reduce_v2()
+    tokens, hidden, padded, experts, topk, e_local = 2048, 2688, 1920, 128, 6, 16
+    k_x, k_w1, k_w2, k_ids, k_w = jax.random.split(jax.random.key(4), 5)
+    x = jax.random.normal(k_x, (tokens, hidden), jnp.float32).astype(jnp.bfloat16)
+    up = (jax.random.normal(k_w1, (e_local, hidden, padded), jnp.float32) / 50).astype(
+        jnp.bfloat16
+    )
+    down = (
+        jax.random.normal(k_w2, (e_local, padded, hidden), jnp.float32) / 30
+    ).astype(jnp.bfloat16)
+    ids = jax.vmap(lambda k: jax.random.permutation(k, experts)[:topk])(
+        jax.random.split(k_ids, tokens)
+    ).astype(jnp.int32)
+    weights = jax.random.uniform(k_w, (tokens, topk), jnp.float32).astype(jnp.bfloat16)
+    copy_up = jnp.zeros((experts, hidden, 256), jnp.bfloat16)
+    copy_down = jnp.zeros((experts, 240, hidden), jnp.bfloat16)
+    start = jnp.array(0, jnp.int32)
+    statics = {
+        "topk": topk,
+        "activation": "relu2_no_mul",
+        "use_sparse_core": True,
+        "onehot_moe_permute_threshold": 511,
+        "topk_weights_float32": False,
+        "hot": decode_experts.Hot(slots=hot),
+    }
+    want = jax.jit(
+        lambda *a: decode_experts._moe(*a, decode_in_layer_op=True, **statics)
+    )(x, up, down, copy_up, copy_down, weights, ids, start)
+
+    n = 8
+    m = tokens // n
+    packed = jnp.concatenate(
+        [
+            split_dense.pack_routing(
+                x[r * m : (r + 1) * m],
+                weights[r * m : (r + 1) * m],
+                ids[r * m : (r + 1) * m],
+            )
+            for r in range(n)
+        ]
+    )
+    width = split_dense.packed_width(hidden, topk)
+    up_padded = jnp.pad(up, ((0, 0), (0, width - hidden), (0, 0)))
+    got = jax.jit(
+        lambda *a: decode_experts._moe_rows(*a, n=n, hidden=hidden, **statics)
+    )(
+        split_dense.as_token_rows(packed),
+        up_padded,
+        down,
+        copy_up,
+        copy_down,
+        weights,
+        ids,
+        start,
+    )
+    want, got = (np.asarray(a.astype(jnp.float32)) for a in (want, got))
+    assert got.shape == want.shape
+    np.testing.assert_allclose(got, want, atol=1e-2 * np.abs(want).max())

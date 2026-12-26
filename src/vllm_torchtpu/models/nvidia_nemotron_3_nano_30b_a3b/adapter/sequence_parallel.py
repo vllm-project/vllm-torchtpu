@@ -147,7 +147,8 @@ def _split_norm_body(
 ):
     """`_norm_body` (with a residual) in front of an MoE layer whose routing
     and dense experts run on this rank's rows (`split_dense`), inside
-    shard_map: every rank's normed rows [T, H], this rank's new residual rows
+    shard_map: every rank's normed rows (as `split_dense.pack_routing`'s row
+    pairs, shaped by `split_dense.as_token_rows`), this rank's new residual rows
     with the dense experts' output for them added (as [T, H / n]), and every
     rank's routing ([T, topk] weights and ids), which travels in the
     all-gather beside the rows. The dense experts read only this rank's rows,
@@ -175,10 +176,15 @@ def _split_norm_body(
     )
     rows = (rows.astype(jnp.float32) + dense.astype(jnp.float32)).astype(rows.dtype)
     packed, rows = lax.optimization_barrier((packed, rows))
-    gathered, topk_weights, topk_ids = split_dense.unpack_routing(
-        packed, x.shape[1], topk
+    half = rows.shape[0] // 2
+    topk_weights, topk_ids = split_dense.unpack_routing(packed, x.shape[1], topk, half)
+    tokens = x.shape[0]
+    return (
+        split_dense.as_token_rows(packed),
+        rows.reshape(tokens, -1),
+        topk_weights,
+        topk_ids,
     )
-    return gathered, rows.reshape(x.shape[0], -1), topk_weights, topk_ids
 
 
 def _mesh_index(axis: str, n: int):
@@ -361,8 +367,9 @@ def _get_split_op(mesh, n: int, eps: float, **statics):
 def _build_split_op(mesh, n: int, eps: float, **statics):
     """torch op (partial [T, H], residual [T, H / n], weight [H], gate weight
     [E, H], score bias [E], then `decode_experts.split_operands`' 11) ->
-    (normed [T, H], residual [T, H / n], topk weights [T, topk], topk ids
-    [T, topk]): `_split_norm_body` with `statics`."""
+    (normed rows as int32 [T, packed width / 2], residual [T, H / n], topk
+    weights [T, topk], topk ids [T, topk]): `_split_norm_body` with
+    `statics`."""
     axis = mesh.axis_names[0]
     spec = P(axis)
     # The weights the op does not read keep their layer op's specs; experts
@@ -429,8 +436,9 @@ def _build_split_op(mesh, n: int, eps: float, **statics):
 
     def fake(x, residual, weight, gate_weight, bias, *layer_weights):
         rows, hidden = x.shape
+        width = split_dense.packed_width(hidden, topk)
         return (
-            torch.empty_like(x),
+            x.new_empty((rows, width // 2), dtype=torch.int32),
             x.new_empty((rows, hidden // n)),
             x.new_empty((rows, topk)),
             x.new_empty((rows, topk), dtype=torch.int32),
@@ -641,7 +649,7 @@ def forward(
             continue
         gate = layer.mixer.gate
         owner = model.layers[_ARMED.split_owner].mixer
-        normed, residual, topk_weights, topk_ids = split_op(
+        normed_rows, residual, topk_weights, topk_ids = split_op(
             partial,
             residual,
             layer.norm.weight,
@@ -649,7 +657,7 @@ def forward(
             gate.e_score_correction_bias,
             *_ARMED.split_operands(layer.mixer, owner),
         )
-        partial = _ARMED.split_forward(layer.mixer, normed, topk_weights, topk_ids)
+        partial = _ARMED.split_forward(layer.mixer, normed_rows, topk_weights, topk_ids)
     normed, _ = norm(model.norm_f, partial, residual)
     return normed
 

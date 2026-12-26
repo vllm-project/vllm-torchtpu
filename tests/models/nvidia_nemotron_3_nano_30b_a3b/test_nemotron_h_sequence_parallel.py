@@ -525,7 +525,8 @@ def test_the_norm_op_builds_on_the_mesh(with_residual):
 @pytest.mark.parametrize("hot", [False, True])
 def test_split_norm_body_routes_and_adds_the_dense_experts_to_its_rows(hot):
     """The real collectives on an 8-device mesh: `_split_norm_body` returns
-    `_norm_body`'s normed rows, its residual rows plus `split_dense.dense` of
+    `_norm_body`'s normed rows packed with their routing, its residual rows
+    plus `split_dense.dense` of
     this rank's normed rows (with this layer's whole dense weights), and
     `split_dense.route` of every rank's normed rows."""
     if len(jax.devices()) < TP:
@@ -593,10 +594,14 @@ def test_split_norm_body_routes_and_adds_the_dense_experts_to_its_rows(hot):
         new_rows = new_rows.reshape(rows, HIDDEN).astype(jnp.float32) + dense.astype(
             jnp.float32
         )
-        return gathered, new_rows.astype(x.dtype).reshape(tokens, -1), tw, ti
+        packed = split_dense.pack_routing(*own)
+        packed = split_dense.as_token_rows(
+            jax.lax.all_gather(packed, "ep", axis=0, tiled=True)
+        )
+        return packed, new_rows.astype(x.dtype).reshape(tokens, -1), tw, ti
 
     want = run(want_body)
-    for i in (0, 2, 3):  # the normed rows and the routing: bit for bit
+    for i in (0, 2, 3):  # the packed normed rows and the routing: bit for bit
         np.testing.assert_array_equal(np.asarray(got[i]), np.asarray(want[i]))
     # XLA may fuse the dense experts' weighted sum differently in the two
     # programs: their float32 sums can round apart in the last bf16 bit.
