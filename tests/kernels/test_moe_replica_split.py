@@ -164,7 +164,8 @@ def _ring_hops():
 
 def _walk_split_oracle(ids, moves, hops):
     """replica_split_rows with ``hops`` by loops: each copy, most routes
-    first, takes `_split_take` routes or fewer from the end of its walk,
+    first, takes SPLIT_WALK_TAKE_PERCENT of its rank's deficit
+    (`_split_take`) or fewer routes from the end of its walk,
     which puts last the blocks whose owner it is fewer links from than the
     home rank, then orders by place inside the owner's range and by block."""
     T = ids.shape[0]
@@ -184,7 +185,11 @@ def _walk_split_oracle(ids, moves, hops):
         walk = sorted(
             range(nb), key=lambda b: (hops[h, owner[b]] - hops[r, owner[b]], b % per, b)
         )
-        take = int(ra._split_take(jnp.int32(load[h]), jnp.int32(load[r])))
+        take = int(
+            ra._split_take(
+                jnp.int32(load[h]), jnp.int32(load[r]), ra.SPLIT_WALK_TAKE_PERCENT
+            )
+        )
         c = next(c for c in range(nb + 1) if hist[walk[c:], i].sum() <= take)
         moved = hist[walk[c:], i].sum()
         load[h] -= moved

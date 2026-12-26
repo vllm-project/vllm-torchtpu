@@ -841,15 +841,25 @@ SPLIT_BLOCK = 128
 # Routes a copy takes, rounded to a multiple of this: a move of a few rows
 # costs the copy's grouped matmuls a group's fixed grid steps for little.
 SPLIT_ROUND = 256
+# The percent of its rank's deficit a copy takes (`_split_take`): half evens
+# the two ranks' rows. A copy that walks its blocks by links (`split_walk`)
+# takes less: the fused EP kernel it feeds ends on its return push and on the
+# busiest core's tiles, not on rows, and each moved row can open a padded tile
+# on the copy's rank. 8192 MiniMax-M3.1 tokens, served-order routes, 32
+# samples, kernel span vs the block-order split at half: walk + 25/30/33/35/
+# 40% -3.1/-5.3/-6.3/-7.5/-8.3 us.
+SPLIT_TAKE_PERCENT = 50
+SPLIT_WALK_TAKE_PERCENT = 40
 
 
-def _split_take(home_load, copy_load):
-    """Routes a copy takes: half its rank's deficit to the home rank, to the
-    nearest multiple of SPLIT_ROUND (ties up). It overshoots the half by at
-    most SPLIT_ROUND / 2 and only when the deficit is at least SPLIT_ROUND, so
-    the copy's rank never ends above the home rank's load before the move."""
-    half = jnp.maximum(home_load - copy_load, 0) // 2
-    return (half + SPLIT_ROUND // 2) // SPLIT_ROUND * SPLIT_ROUND
+def _split_take(home_load, copy_load, percent=SPLIT_TAKE_PERCENT):
+    """Routes a copy takes: ``percent`` of its rank's deficit to the home
+    rank, to the nearest multiple of SPLIT_ROUND (ties up). The take exceeds
+    the share by at most SPLIT_ROUND / 2 and is nonzero only from a share of
+    SPLIT_ROUND / 2, so at 50% or less it stays within the deficit: the
+    copy's rank never ends above the home rank's load before the move."""
+    share = jnp.maximum(home_load - copy_load, 0) * percent // 100
+    return (share + SPLIT_ROUND // 2) // SPLIT_ROUND * SPLIT_ROUND
 
 
 def splits(num_tokens: int, topk: int, min_tokens: int) -> bool:
@@ -871,6 +881,7 @@ def _split_kernel(
     slots,
     k,
     nb,
+    percent,
 ):
     # suf_ref[b * k + i]: routes of copy i's expert in token blocks b..
     # (b <= nb); rank_ref[i]: copy i's place in the take order. Out: per
@@ -884,7 +895,7 @@ def _split_kernel(
         i = order_ref[j]
         h = mv_ref[2 * i] // local
         r = mv_ref[2 * i + 1] // slots
-        take = _split_take(ld_ref[h], ld_ref[r])
+        take = _split_take(ld_ref[h], ld_ref[r], percent)
 
         # The first cut whose tail of routes is at most `take`.
         def bisect(_, lohi):
@@ -905,7 +916,7 @@ def _split_kernel(
     lax.fori_loop(0, k, take_copy, 0)
 
 
-def _split_cuts_reference(load, suf, moves, *, local, slots):
+def _split_cuts_reference(load, suf, moves, *, local, slots, percent):
     pairs = moves.reshape(-1, 2)
     cut = jnp.zeros((pairs.shape[0],), jnp.int32)
     # Heaviest expert first; ties keep table order.
@@ -913,7 +924,7 @@ def _split_cuts_reference(load, suf, moves, *, local, slots):
     for j in range(pairs.shape[0]):
         i = order[j]
         h, r = pairs[i, 0] // local, pairs[i, 1] // slots
-        take = _split_take(load[h], load[r])
+        take = _split_take(load[h], load[r], percent)
         c = jnp.argmax(suf[:, i] <= take).astype(jnp.int32)
         moved = suf[c, i]
         load = load.at[h].add(-moved).at[r].add(moved)
@@ -976,8 +987,11 @@ def _split_cuts(blocks, moves, *, ep, local, slots, interpret, walk=None):
         suf = jnp.sum(
             jnp.where(walk.T[None] >= place, hist[None], 0), axis=1, dtype=jnp.int32
         )  # [nb + 1, k]
+    percent = SPLIT_TAKE_PERCENT if walk is None else SPLIT_WALK_TAKE_PERCENT
     if jax.default_backend() != "tpu" and not interpret:
-        return _split_cuts_reference(load, suf, moves, local=local, slots=slots)
+        return _split_cuts_reference(
+            load, suf, moves, local=local, slots=slots, percent=percent
+        )
     # Take order: most routes first, ties in table order (the reference's
     # stable argsort), as each copy's rank among the copies.
     tot = suf[0]
@@ -988,7 +1002,9 @@ def _split_cuts(blocks, moves, *, ep, local, slots, interpret, walk=None):
     rank = jnp.sum(ahead, axis=1, dtype=jnp.int32)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     return pl.pallas_call(
-        functools.partial(_split_kernel, local=local, slots=slots, k=k, nb=nb),
+        functools.partial(
+            _split_kernel, local=local, slots=slots, k=k, nb=nb, percent=percent
+        ),
         out_shape=jax.ShapeDtypeStruct((k,), jnp.int32),
         in_specs=[smem, smem, smem, smem],
         out_specs=smem,
