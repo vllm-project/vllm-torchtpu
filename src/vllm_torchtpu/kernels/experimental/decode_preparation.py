@@ -37,17 +37,19 @@ class FusionMode(enum.Enum):
 # prefill-sized call and falls back silently, even under REQUIRE.
 ROUTING_TOKENS = frozenset({96, 192, 256, 288, 384})  # per-shard t_local
 PRESORT_TOKENS = ROUTING_TOKENS
-COMPACT_TOKENS = frozenset({96, 192, 240, 256, 288, 384})
+COMPACT_TOKENS = frozenset({64, 72, 80, 96, 144, 192, 240, 256, 288, 384})
 COMPRESSOR_STATE_TOKENS = frozenset({96, 192, 240, 256, 288})
 COMPRESSOR_ADDRESS_TOKENS = frozenset({288})
 INDEXER_TOKENS = frozenset({128, 256, 288, 384, 512})
 MHC_TOKENS = frozenset({288})
 CACHE_UNPACK_RECORDS = frozenset({12288, 36864})
+# Smaller buckets keep the planned pack: at 48 rows it costs what the fused one
+# does (67 vs 64 us/step) and leaves the publisher more slack (wait 15 vs 43 us).
 SWA_PACK_TOKENS = frozenset({96, 192, 288})
 # Token counts of the backbone and drafter decode buckets.
-SWA_METADATA_TOKENS = frozenset({40, 48, 80, 96, 160, 192, 288, 384})
+SWA_METADATA_TOKENS = frozenset({40, 48, 64, 72, 80, 96, 144, 160, 192, 288, 384})
 # Backbone decode buckets that gather candidate K a layer ahead of its scorer.
-CANDIDATE_PREFETCH_TOKENS = frozenset({48, 96, 192, 288, 384})
+CANDIDATE_PREFETCH_TOKENS = frozenset({48, 64, 72, 80, 96, 144, 192, 288, 384})
 # (tokens, requests): the region builds token x request matrices.
 MAIN_RECORD_BATCHES = frozenset({(96, 16), (192, 32), (288, 32), (288, 48)})
 # The main-record kernel's one-hot gather costs O(T * requests * columns);
