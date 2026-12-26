@@ -7347,6 +7347,7 @@ class TPUModelRunner(GPUModelRunner):
                 else 0
             ),
             encoder_rows=mm_encoder_rows.hbm_reserve_bytes(self),
+            spec_verify=self.spec_verify_hbm_reserve_bytes(),
             pcp_streaming=self.pcp_streaming_hbm_reserve_bytes(),
         )
 
@@ -8220,6 +8221,18 @@ class TPUModelRunner(GPUModelRunner):
             min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
         )
 
+    def spec_verify_hbm_reserve_bytes(self) -> int:
+        """HBM for the sampling verify's float32 `recover_u` at the longest
+        verify chunk. profile_run never verifies drafts, and a sampling verify
+        step builds `recover_u` under each speculative method, ngram included."""
+        if (
+            self.speculative_config is None
+            or not self._pp_is_last
+            or self._mtp_prefill_only
+        ):
+            return 0
+        return self._max_spec_verify_len() * self.vocab_size * torch.float32.itemsize
+
     @contextlib.contextmanager
     def _precompile_timed(self, name: str):
         """Times one AOT bucket precompile pass and runs it under no_grad.
@@ -8882,11 +8895,17 @@ class TPUModelRunner(GPUModelRunner):
             # changes; dtypes mirror get_spec_decode_metadata so the graph is
             # byte-identical.
             token_inputs: tuple[torch.Tensor, ...] = ()
+            # The non-greedy verify's float32 uniforms, also built once per
+            # length. The previous length's is dropped before the next is
+            # built, so no two are live at once; spec_verify_hbm_reserve_bytes
+            # reserves one.
+            warm_recover_u: torch.Tensor | None = None
             warm_q: torch.Tensor | None = None
             drafter = sampling_drafter(self.drafter)
             for num_tokens, num_reqs in pairs:
                 if not token_inputs or token_inputs[0].shape[0] != num_tokens:
                     warm_q = None
+                    warm_recover_u = None
                     token_inputs = (
                         torch.zeros(
                             (num_tokens, self.vocab_size),
@@ -8897,6 +8916,10 @@ class TPUModelRunner(GPUModelRunner):
                         torch.zeros(num_tokens, dtype=torch.int64).to(self.device),
                         torch.zeros(num_tokens, dtype=torch.int32).to(self.device),
                     )
+                    warm_recover_u = torch.zeros(
+                        (num_tokens, self.vocab_size),
+                        dtype=torch.float32,
+                    ).to(self.device)
                 (
                     dummy_logits,
                     draft_token_ids,
@@ -8943,10 +8966,6 @@ class TPUModelRunner(GPUModelRunner):
                 warm_top_p = torch.ones((num_tokens, 1), dtype=torch.float32).to(
                     self.device
                 )
-                warm_recover_u = torch.zeros(
-                    (num_tokens, self.vocab_size),
-                    dtype=torch.float32,
-                ).to(self.device)
                 # Each graph the random path picks from, as in
                 # _precompile_sample_from_logits, and each again with q
                 # (draft_probs) when the drafter samples its drafts. The

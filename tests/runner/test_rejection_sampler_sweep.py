@@ -16,6 +16,7 @@ TPU_PARALLEL_PRECOMPILE, and why rotating it is safe."""
 
 import contextlib
 import functools
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -39,7 +40,7 @@ class _Sampler:
     """Records the (num_tokens, num_reqs) of each warmup call, read off the
     tensors the sweep built for it, and the (topk_candidates,
     apply_topk_topp) of each non-greedy one, with the shape and dtype of
-    its draft_probs (None without)."""
+    its draft_probs (None without) and the size of its `recover_u`."""
 
     synthetic_mode = False
 
@@ -49,6 +50,7 @@ class _Sampler:
         self.draft_probs: list[
             tuple[int, tuple[tuple[int, ...], torch.dtype] | None]
         ] = []
+        self.recover_u_bytes: list[int] = []
 
     def __call__(self, *, draft_token_ids, num_draft_tokens, **kwargs):
         self.calls.append((draft_token_ids.shape[0], num_draft_tokens.shape[0]))
@@ -63,6 +65,8 @@ class _Sampler:
                     None if q is None else (tuple(q.shape), q.dtype),
                 )
             )
+            u = kwargs["recover_u"]
+            self.recover_u_bytes.append(u.numel() * u.element_size())
         return draft_token_ids
 
 
@@ -111,6 +115,8 @@ def _runner():
         _greedy_head_owner=None,
         _topk_candidate_blocks=lambda: 0,
         drafter=None,
+        _pp_is_last=True,
+        _mtp_prefill_only=False,
     )
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
@@ -208,6 +214,85 @@ def test_non_greedy_warmups_are_the_random_sampler_variants(
         assert runner.drafter.warmed_q_lengths == (
             list(dict.fromkeys(n for n, _ in PAIRS)) if probabilistic else []
         )
+
+
+@pytest.mark.parametrize(
+    ("max_num_reqs", "rows"),
+    [
+        # max_num_reqs * (K + 1) = 256, below the largest bucket (768).
+        (64, 256),
+        # 768 = the largest bucket.
+        (192, 768),
+    ],
+)
+def test_spec_verify_reserve_is_the_largest_warmed_recover_u(
+    monkeypatch, max_num_reqs, rows
+):
+    """profile_run never verifies, so the KV cache budget must leave room for
+    the largest `recover_u` the non-greedy verify warmup allocates."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.delenv(FLAG, raising=False)
+    runner, _ = _runner()
+    # bfloat16 logits, so a reserve sized by the logits dtype would be off.
+    runner._hidden_states_dtype = torch.bfloat16
+    runner.max_num_reqs = max_num_reqs
+    runner.num_reqs_paddings = [
+        n for n in runner.num_reqs_paddings if n <= max_num_reqs
+    ]
+    TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+    largest = max(runner.rejection_sampler.recover_u_bytes)
+    # The longest verify chunk's rows x vocab_size float32.
+    assert largest == rows * runner.vocab_size * 4
+    assert TPUModelRunner.spec_verify_hbm_reserve_bytes(runner) == largest  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("flag", [None, "1"])
+def test_verify_warmup_holds_one_recover_u_at_a_time(monkeypatch, flag):
+    """spec_verify_hbm_reserve_bytes reserves one `recover_u`, so the warmup
+    builds it once per length, not per (length, num_reqs) pair, and drops the
+    previous length's before building the next length's logits."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.setenv("LOCAL_RANK", "3")
+    if flag is None:
+        monkeypatch.delenv(FLAG, raising=False)
+    else:
+        monkeypatch.setenv(FLAG, flag)
+    runner, _ = _runner()
+    # bfloat16 logits, so only `recover_u` is a float32 [rows, vocab] tensor.
+    runner._hidden_states_dtype = torch.bfloat16
+    built: list[weakref.ref] = []
+    live_at_build: list[int] = []
+    zeros = torch.zeros
+
+    def tracking_zeros(*args, **kwargs):
+        t = zeros(*args, **kwargs)
+        if t.dim() == 2 and t.shape[1] == runner.vocab_size:
+            # A [rows, vocab] tensor: the logits or `recover_u`.
+            live_at_build.append(sum(r() is not None for r in built))
+            if t.dtype == torch.float32:
+                built.append(weakref.ref(t))
+        return t
+
+    monkeypatch.setattr(torch, "zeros", tracking_zeros)
+    TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+
+    assert len(built) == len({num_tokens for num_tokens, _ in PAIRS})
+    assert live_at_build == [0] * (2 * len(built))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"speculative_config": None},
+        {"_pp_is_last": False},
+        {"_mtp_prefill_only": True},
+    ],
+)
+def test_spec_verify_reserve_is_zero_where_no_step_verifies(change):
+    runner, _ = _runner()
+    for name, value in change.items():
+        setattr(runner, name, value)
+    assert TPUModelRunner.spec_verify_hbm_reserve_bytes(runner) == 0  # type: ignore[arg-type]
 
 
 class _DtypeSampler(_Sampler):

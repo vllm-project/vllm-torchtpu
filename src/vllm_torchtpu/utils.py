@@ -290,6 +290,9 @@ class HbmReserves(NamedTuple):
                        logits and the q a verify chunk gathers.
       encoder_rows:    what encoder outputs held by row handles take
                        beyond vLLM's per-item outputs (their padding).
+      spec_verify:     what the non-greedy spec-decode verify's float32
+                       uniforms (`recover_u`) take at the longest verify
+                       chunk.
       pcp_streaming:   peak single-layer scratch buffers for interleaved PCP
                        streamed attention and GDN kernels, which profile_run
                        skips on an empty KV cache.
@@ -303,6 +306,7 @@ class HbmReserves(NamedTuple):
     draft_step: int = 0
     draft_probs: int = 0
     encoder_rows: int = 0
+    spec_verify: int = 0
     pcp_streaming: int = 0
 
 
