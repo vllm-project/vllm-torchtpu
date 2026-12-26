@@ -878,6 +878,76 @@ def test_fp4_block512_tracks_dense_reference_and_routing_plan():
     assert _relative_l2(out, wrong) > ROTATED_CONTROL_FACTOR * error
 
 
+@pytest.mark.parametrize("pad_scale_rows", [False, True], ids=["scale_3d", "scale_2d"])
+def test_fp4_prefill_trimmed_block512_tracks_dense_reference(
+    monkeypatch, pad_scale_rows
+):
+    """Prefill FP4 (push_from_vmem=False) with trimmed inter and paired tail K-block."""
+    mesh = _mesh()
+    ep = mesh.shape[AXIS]
+    e_total, hidden, inter, logical_inter, rhs_qb = 32, 1024, 1024, 768, 512
+    tokens, topk = 1536, 4
+    # Confirm this bucket takes the HBM-slab prefill_fp4 path (push_from_vmem=False).
+    g_local = e_total // ep
+    rows_alloc = host.ragged_stride_bound(tokens, topk, e_total, CAPACITY)
+    _, push_from_vmem = kernel.density_choices(CAPACITY, rows_alloc, g_local, ep)
+    assert not push_from_vmem
+
+    weights, scales, decoded = _make_fp4_weights(
+        mesh, 44, hidden=hidden, inter=inter, e_total=e_total, rhs_qb=rhs_qb
+    )
+    # The columns and rows past logical_inter stay random. The reference slices
+    # them off, so a build that reads them fails the comparison.
+    if pad_scale_rows:
+        scales_in = (
+            _row_padded_flat(mesh, scales[0], hidden, rhs_qb),
+            _row_padded_flat(mesh, scales[1], inter, rhs_qb),
+        )
+    else:
+        scales_in = tuple(scales)
+
+    x, gating = _make_inputs(mesh, 45, tokens=tokens, hidden=hidden, e_total=e_total)
+    # Bias half of the experts to light load so short tail height rungs (<128) run too.
+    gating = gating.at[:, : e_total // 2].add(-2.0)
+    common = dict(
+        topk=topk,
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP4,
+        rhs_qb=rhs_qb,
+        logical_intermediate_size=logical_inter,
+    )
+    # Build afresh, and record that the build took the fused epilogue.
+    fused_calls = []
+    real_fused = kernel.expert_ffn_blockscale_fused
+
+    def spy(*args, **kwargs):
+        fused_calls.append(kwargs.get("logical_intermediate_size"))
+        return real_fused(*args, **kwargs)
+
+    kernel._BUILD_CACHE.clear()
+    layer._LAYER_SM_CACHE.clear()
+    monkeypatch.setattr(kernel, "expert_ffn_blockscale_fused", spy)
+    out = fused_ep_moe_v2(x, *weights, *scales_in, gating, sharded_plan=True, **common)
+    assert fused_calls and set(fused_calls) == {logical_inter}
+    decoded_w1 = jnp.concatenate(
+        [
+            decoded[0][:, :, :logical_inter],
+            decoded[0][:, :, inter : inter + logical_inter],
+        ],
+        axis=-1,
+    )
+    decoded_w2 = decoded[1][:, :logical_inter, :]
+    ref = _dense_reference(
+        mesh, x, decoded_w1, decoded_w2, None, None, gating, topk=topk
+    )
+    error = _relative_l2(out, ref)
+    worst = _worst_token_relative_l2(out, ref)
+    assert error < FP8_RELATIVE_BOUND
+    assert worst < FP8_TOKEN_BOUND
+
+
 # --------------------------------------------------------------------------- #
 # The weight-DMA schedule.
 #

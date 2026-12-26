@@ -232,3 +232,13 @@ def test_content_hash_tracks_table_bytes(tmp_path, monkeypatch):
     path.write_text(json.dumps(_table(layers={"3": [[0, 1, 2, 3], [4, 5, 6, 7]]})))
     expert_placement._read_once.cache_clear()
     assert expert_placement.content_hash() != first
+
+
+def test_prefill_r4_layout_resolves_by_name():
+    """The shipped DP8 prefill layout covers all 40 layers with 52 slots per rank."""
+    path = expert_placement.resolve("dsv41_flash_dp8_prefill_r4")
+    with open(path) as fh:
+        pl = expert_placement.parse(json.load(fh), path)
+    assert (pl.experts, pl.shards, pl.slots(0)) == (384, 8, 52)
+    assert sorted(pl.target.layers) == list(range(40))
+    assert pl.draft is None
