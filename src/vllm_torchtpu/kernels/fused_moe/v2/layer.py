@@ -380,6 +380,8 @@ def fused_ep_moe_v2(
     tail_barrier=True,
     presum_rows=False,
     presum_chips=False,
+    wire_hops=None,
+    visit_ahead=False,
     agq_min_local_tokens=AGQ_MIN_LOCAL_TOKENS,
     one_scatter=False,
     small_exchange=False,
@@ -472,6 +474,13 @@ def fused_ep_moe_v2(
     are one chip's two cores) pre-sums the two cores' rows of a token owned
     off their chip once more, so the chip pushes one row per (token, chip)
     where their visits allow (`host.presum_absorbed`).
+    wire_hops ([ep][ep] chip-link hops in mesh order, `host.mesh_wire_hops`)
+    orders each expert slab's runs farthest chip first; None keeps the
+    per-source order (`host.run_slot_order`). Mesh order: shards index the
+    mesh, as remote copies address mesh positions.
+    visit_ahead runs the kernel's visit-ahead schedule (the builder's
+    ``visit_ahead``): scale tables fetched a visit ahead, a visit's last tile
+    pushed from the next visit's first tile. Same arithmetic.
     agq_min_local_tokens: the local tokens from which the slab scatters
     wait for the activation all-gather (`AGQ_MIN_LOCAL_TOKENS`); None never
     makes them wait.
@@ -732,6 +741,7 @@ def fused_ep_moe_v2(
         **({"scale_row_axis": True} if scale_row_axis else {}),
         **({"relay_tokens": T} if presum_chips else {}),
         **({"one_buffer": True} if one_buffer else {}),
+        **({"visit_ahead": True} if visit_ahead else {}),
     )
 
     layout = _exchange_layout(
@@ -910,6 +920,7 @@ def fused_ep_moe_v2(
             block=block,
             tile_m=capacity,
             shard_stride=ragged_stride,
+            wire_hops=wire_hops,
         )
         absorbed = None
         if presum_rows:
@@ -978,6 +989,7 @@ def fused_ep_moe_v2(
                 shard_stride=ragged_stride,
                 relayed=relayed,
                 tile_m=capacity,
+                wire_hops=wire_hops,
             )
         relay_rows = T if presum_chips else 0
         if fence_scatters:
@@ -1332,6 +1344,8 @@ def fused_ep_moe_v2(
         bool(tail_barrier),
         bool(presum_rows),
         bool(presum_chips),
+        wire_hops,
+        bool(visit_ahead),
         fence_scatters,
         bool(one_scatter),
         bool(small_exchange),

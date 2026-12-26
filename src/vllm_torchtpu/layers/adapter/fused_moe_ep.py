@@ -67,6 +67,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     PACK4,
     PRESUM_MAX_STRIDE,
     U32_SUBLANE_TILE,
+    mesh_wire_hops,
     presum_smem_bytes,
     presum_supported,
     ragged_stride_bound,
@@ -1111,6 +1112,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
     # all-gather of it is a synchronous all-reduce, 22 us a layer on
     # MiniMax-M3.1 8192-token prefill steps.
     small_exchange = armed.gather_op is not None
+    wire_hops = _mesh_wire_hops(mesh)
     spec, whole = PartitionSpec(EP_AXIS_NAME), PartitionSpec()
     # A stack's expert dim is its second (`mkb_layout`).
     w_spec = PartitionSpec(None, EP_AXIS_NAME) if stacked else spec
@@ -1183,6 +1185,8 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             # `tail_barrier`); under PCP the attention's streaming kernel can
             # follow this op with neither.
             tail_barrier=_pcp_size(layer) > 1,
+            wire_hops=wire_hops,
+            visit_ahead=True,
             presum_rows=presum,
             presum_chips=presum
             and presum_chips
@@ -1617,6 +1621,15 @@ def _max_node_tokens(ep: int, pcp: int = 1) -> int:
         return 0
     pcp = max(int(pcp), 1)
     return int(cap) * max(ep // pcp, 1)
+
+
+@functools.cache
+def _mesh_wire_hops(mesh):
+    """`mesh_wire_hops` of the mesh's devices as PJRT reports them (the
+    serving mesh's own devices carry no coordinates)."""
+    from vllm_torchtpu.distributed.pallas_all_reduce import chip_cores
+
+    return mesh_wire_hops(chip_cores(mesh))
 
 
 @functools.cache

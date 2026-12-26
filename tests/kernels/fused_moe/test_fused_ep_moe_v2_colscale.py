@@ -153,3 +153,19 @@ def test_packed_scale_buffers():
     assert plain["w1s_vm"] == ((1, 48, 6144), jnp.float32)
     assert packed["w1s_vm"] == ((1, 48, 3072), jnp.int32)
     assert packed["w2s_vm"] == ((1, 24, 3072), jnp.int32)
+
+
+def test_visit_ahead_gives_the_down_scales_a_second_slot():
+    """Only a visit-ahead one-slot four-bit build double-buffers its down
+    scale table (`host.down_scale_slots`); the gate/up table stays one deep."""
+    kw = dict(weight_format=host.WeightFormat.FP4, rhs_qb=128, wire_dtype=jnp.bfloat16)
+
+    def bufs(nbuf, **extra):
+        arrays = host.vmem_scratch_arrays(20, 256, 6144, 3072, nbuf=nbuf, **kw, **extra)
+        return {n: s for n, s, _ in arrays}
+
+    ahead = bufs(1, packed_scales=True, visit_ahead=True)
+    assert ahead["w2s_vm"] == (2, 24, 3072)
+    assert ahead["w1s_vm"] == (1, 48, 3072)
+    assert bufs(2, visit_ahead=True)["w2s_vm"] == (2, 24, 6144)
+    assert bufs(1)["w2s_vm"] == (1, 24, 6144)

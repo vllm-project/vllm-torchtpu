@@ -508,8 +508,35 @@ def test_presum_refuses_a_topk_that_splits_routing_rows():
     assert not host.presum_supported(topk=3, **args)
 
 
+# Chip-link hops between the shards of the served 2x2x1 EP mesh: shards 2c and
+# 2c + 1 are one chip's cores, the four chips a ring (`host.mesh_wire_hops`).
+_RING = ((0, 0), (0, 1), (1, 1), (1, 0))
+SERVED_WIRE_HOPS = tuple(
+    tuple(
+        abs(_RING[i // 2][0] - _RING[j // 2][0])
+        + abs(_RING[i // 2][1] - _RING[j // 2][1])
+        for j in range(8)
+    )
+    for i in range(8)
+)
+
+
+def test_wire_hops_order_runs_farthest_chip_first_own_shard_last():
+    """With link distances, a source's slab runs go farthest chip first and
+    its own chip last, the sibling core ahead of itself; ties keep the dest
+    after the source first."""
+    for me in range(8):
+        before = np.asarray(host.run_slot_order(jnp.int32(me), 8, SERVED_WIRE_HOPS))
+        order = sorted(range(8), key=lambda d: before[:, d].sum())
+        hops = [SERVED_WIRE_HOPS[me][d] for d in order]
+        assert hops == sorted(hops, reverse=True), (me, order)
+        assert order[-2:] == [me ^ 1, me], (me, order)
+        assert np.asarray(host.run_slot_order(jnp.int32(me), 8)).sum(0).argmax() == me
+
+
+@pytest.mark.parametrize("wire_hops", [None, SERVED_WIRE_HOPS], ids=["rot", "hops"])
 @pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
-def test_presum_plan_moves_absorbed_rows_behind_the_pushed_ones(skew):
+def test_presum_plan_moves_absorbed_rows_behind_the_pushed_ones(skew, wire_hops):
     """Pre-summed returns: each (expert, dest) run holds its pushed rows in
     token order, then its absorbed rows; the arrival positions, counts and
     push lengths cover only pushed rows; the run layout is unchanged; and the
@@ -555,6 +582,7 @@ def test_presum_plan_moves_absorbed_rows_behind_the_pushed_ones(skew):
         block=block,
         tile_m=tile_m,
         shard_stride=stride,
+        wire_hops=wire_hops,
     )
     blocks = jnp.asarray(ids.reshape(-1, block))
     owner = np.arange(T) // t_local
@@ -641,6 +669,7 @@ def test_presum_plan_moves_absorbed_rows_behind_the_pushed_ones(skew):
             t_local=t_local,
             topk=K,
             shard_stride=stride,
+            wire_hops=wire_hops,
         )
         words, ratios = map(np.asarray, host.absorb_list_entries(slots, values, stride))
         n = np.asarray(n)

@@ -1484,3 +1484,62 @@ def test_sp_build_reads_the_one_scatter_buffer_in_place(presum):
     separate, in_place = call(False), call(True)
     assert np.isfinite(in_place).all() and np.abs(in_place).max() > 0
     np.testing.assert_array_equal(in_place, separate)
+
+
+@pytest.mark.parametrize("presum", [False, True], ids=["plain", "presum_chips"])
+def test_sp_build_visit_ahead_keeps_bits(at_prefetch_depth, presum):
+    """`visit_ahead` moves only where DMAs start and wait: the next expert's
+    scale tables a visit ahead (a second down-scale slot at depth zero, the
+    SP op's schedule) and a visit's last tile pushed, and its relays sent,
+    from the next visit's first down-slab wait. Same bits as without."""
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+
+    hidden, inter, e_total, topk, qb, capacity = 2048, 512, 32, 4, 128, 256
+    tokens = EP * kernel.COMBINE_MIN_TOKENS
+    mesh = _mesh()
+    weights, scales, _ = _make_fp4_weights(
+        mesh, 83, hidden=hidden, inter=inter, e_total=e_total, rhs_qb=qb
+    )
+    pairs = [
+        scale_pairs.pack(s.astype(jnp.bfloat16).astype(jnp.float32)[:, :, None, :])
+        for s in scales
+    ]
+    x, gating = _make_inputs(mesh, 84, tokens=tokens, hidden=hidden, e_total=e_total)
+    ids = _grouped_ids(85, tokens=tokens, topk=topk, e_total=e_total)
+    q, q_scale = kernel.rowquant_fp8(x)
+
+    def call(visit_ahead):
+        observed = at_prefetch_depth(0)
+        out = np.asarray(
+            fused_ep_moe_v2(
+                q,
+                *weights,
+                *pairs,
+                gating,
+                topk=topk,
+                renormalize=True,
+                mesh=mesh,
+                capacity=capacity,
+                height_rungs=1,
+                commit_slab=True,
+                weight_format=WeightFormat.FP4,
+                rhs_qb=qb,
+                hash_topk_ids=jax.device_put(ids, NamedSharding(mesh, P(AXIS))),
+                wire_dtype=jnp.bfloat16,
+                fp4_colscale=True,
+                packed_scales=True,
+                x_scale=q_scale,
+                sharded_plan=True,
+                tail_barrier=False,
+                presum_rows=presum,
+                presum_chips=presum,
+                one_scatter=True,
+                visit_ahead=visit_ahead,
+            )
+        ).astype(np.float32)
+        assert [s.nbuf for s in observed] == [1] * len(observed) and observed
+        return out
+
+    drained, ahead = call(False), call(True)
+    assert np.isfinite(ahead).all() and np.abs(ahead).max() > 0
+    np.testing.assert_array_equal(ahead, drained)
