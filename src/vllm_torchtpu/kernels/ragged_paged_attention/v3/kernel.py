@@ -352,9 +352,10 @@ def _ragged_paged_attention_kernel_loop(
     sem_ids_ref,  # [3] (bq_sem_idx, bkv_sem_idx, bo_sem_idx)
     # [2 * num_bq_bufs] (seq_idx of each bo buffer, then bo_idx of each)
     bo_ids_ref,
-    # [5 * num_bkv_bufs] (seq_idx, offset, size and first page of the block of each
-    #     bkv buffer's pending KV cache update, then the tokens its last decode
-    #     block holds, one field after the other)
+    # [5 * num_bkv_bufs + 2] (seq_idx, offset, size and first page of the block of
+    #     each bkv buffer's pending KV cache update, then the tokens its last decode
+    #     block holds, one field after the other; then the seq_idx and block of the
+    #     next decode block to fetch)
     bkv_update_ids_ref,
     # With decode_row_pairs: [head_dim, bkv_csz], a block's K transposed.
     *kt_scratch,
@@ -1312,6 +1313,23 @@ def _ragged_paged_attention_kernel_loop(
 
     # bkv_update_ids_ref field: the tokens a bkv buffer's last decode block holds.
     bkv_live_ids = 4 * num_bkv_bufs
+    # bkv_update_ids_ref entries: the (seq_idx, block) of the next decode block to
+    # fetch, kv_lookahead blocks ahead of the one being computed.
+    decode_cursor_ids = 5 * num_bkv_bufs
+
+    def prefetch_next_decode_block(bkv_sem_idx):
+        # Decode blocks are computed in order and each fetches the block
+        # kv_lookahead ahead of it: the cursor walks that sequence one step per
+        # block instead of each block walking kv_lookahead steps.
+        s = bkv_update_ids_ref[decode_cursor_ids]
+        b = bkv_update_ids_ref[decode_cursor_ids + 1]
+        next_s, next_b = decode_next_block(s, b)
+        bkv_update_ids_ref[decode_cursor_ids] = next_s
+        bkv_update_ids_ref[decode_cursor_ids + 1] = next_b
+
+        @pl.when(s < end_seq_idx)
+        def _():
+            start_fetch_decode_bkv(s, b, (bkv_sem_idx + kv_lookahead) % num_bkv_bufs)
 
     def clear_stale_kv(bkv_sem_idx, live):
         # Keys past kv_len in a block are masked to probability exactly 0, so V
@@ -1406,6 +1424,8 @@ def _ragged_paged_attention_kernel_loop(
                 start_fetch_decode_bkv(s, b, i)
 
             s, b = decode_next_block(s, b)
+        bkv_update_ids_ref[decode_cursor_ids] = s
+        bkv_update_ids_ref[decode_cursor_ids + 1] = b
 
         if decode_batched_qo:
             decode_qo_copy(out=False, wait=True)
@@ -1438,19 +1458,7 @@ def _ragged_paged_attention_kernel_loop(
             bkv_sem_idx = sem_ids_ref[1]
             sem_ids_ref[1] = (bkv_sem_idx + 1) % num_bkv_bufs
 
-            ahead_seq_idx, ahead_bkv_idx = seq_idx, bkv_idx
-            for _ in range(kv_lookahead):
-                ahead_seq_idx, ahead_bkv_idx = decode_next_block(
-                    ahead_seq_idx, ahead_bkv_idx
-                )
-
-            @pl.when(ahead_seq_idx < end_seq_idx)
-            def prefetch_bkv():
-                start_fetch_decode_bkv(
-                    ahead_seq_idx,
-                    ahead_bkv_idx,
-                    (bkv_sem_idx + kv_lookahead) % num_bkv_bufs,
-                )
+            prefetch_next_decode_block(bkv_sem_idx)
 
             block_p_start = first_p + bkv_idx * bkv_p
             offset, update_sz = _fetch_bkv(
@@ -1541,18 +1549,8 @@ def _ragged_paged_attention_kernel_loop(
         sem_ids_ref[1] = (bkv_sem_idx + len(rows)) % num_bkv_bufs
         # compute_with_bkv's prefetch, wait, stale-KV clear and KV cache update per
         # row, then the rows' attention together.
-        for s, buf in zip(rows, bufs):
-            ahead_seq_idx, ahead_bkv_idx = s, 0
-            for _ in range(kv_lookahead):
-                ahead_seq_idx, ahead_bkv_idx = decode_next_block(
-                    ahead_seq_idx, ahead_bkv_idx
-                )
-
-            @pl.when(ahead_seq_idx < end_seq_idx)
-            def _(ahead_seq_idx=ahead_seq_idx, ahead_bkv_idx=ahead_bkv_idx, buf=buf):
-                start_fetch_decode_bkv(
-                    ahead_seq_idx, ahead_bkv_idx, (buf + kv_lookahead) % num_bkv_bufs
-                )
+        for buf in bufs:
+            prefetch_next_decode_block(buf)
 
         for s, buf in zip(rows, bufs):
             first_p = decode_first_page(s)
@@ -2459,8 +2457,8 @@ def ragged_paged_attention(
             pltpu.SMEM((2 * num_bq_bufs,), jnp.int32),
             # (bkv_update_ids_ref) The seq, offset, size and block start page of each
             # bkv buffer's pending KV cache update, and the tokens its last decode
-            # block holds.
-            pltpu.SMEM((5 * num_bkv_bufs,), jnp.int32),
+            # block holds; then the decode prefetch cursor.
+            pltpu.SMEM((5 * num_bkv_bufs + 2,), jnp.int32),
         ]
         if decode_row_pairs:
             # (kt_scratch) A decode block's K transposed.
