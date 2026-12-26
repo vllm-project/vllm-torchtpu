@@ -531,8 +531,13 @@ def _ragged_paged_attention_kernel_loop(
         mask_v=True,
         transpose_k=False,
         scores=None,
+        apply_mask=True,
     ):
         """One flash attention step on values: (p, v, exp_m_diff, m, l).
+
+        `apply_mask=False`: the caller knows every key of `k` is visible to every
+        query row of `q` (no causal, length or window mask would drop any), so none
+        is built; where they would all be true this is the same arithmetic.
 
         `scores`: q.K^T (float32) computed by the caller, used in place of q and k's
         dot (q and k still give the shapes); not with q_scale, which scales q first."""
@@ -596,13 +601,13 @@ def _ragged_paged_attention_kernel_loop(
 
         if not skip_kv_mask:
             mask = mask_and(mask, k_span < effective_kv_len_int)
-            if mask_v:
+            if mask_v and apply_mask:
                 v = jnp.where(v_span < effective_kv_len_int, v, 0.0)
 
         if sliding_window is not None:
             mask = mask_and(mask, q_span < k_span + sliding_window)
 
-        if mask is not None:
+        if mask is not None and apply_mask:
             s = jnp.where(mask, s, cast(float, mask_value))
 
         s_rowmax = jnp.max(s, axis=1, keepdims=True)
@@ -1049,9 +1054,10 @@ def _ragged_paged_attention_kernel_loop(
         effective_kv_len,
         mask_v=True,
         bq_row=0,
+        apply_mask=True,
     ):
         """Flash attention of the current bq (from row bq_row of its buffer) over keys
-        [bkv_start, +bkv_csz)."""
+        [bkv_start, +bkv_csz). `apply_mask`: see qk_softmax."""
         prev_lm_slice = None
         prev_p = None
         prev_v = None
@@ -1091,6 +1097,7 @@ def _ragged_paged_attention_kernel_loop(
                     processed_kv_len=processed_kv_len + bkv_start,
                     effective_kv_len=effective_kv_len,
                     mask_v=mask_v,
+                    apply_mask=apply_mask,
                 )
                 if prev_lm_slice is not None:
                     flash_attention_step2_pv(
@@ -1177,6 +1184,11 @@ def _ragged_paged_attention_kernel_loop(
             num_bq = cdiv(static_q_len, actual_bq_sz)
 
         actual_bq_csz = min(bq_csz, actual_bq_sz)
+        # Only the causal mask without a window is known to be all true below the
+        # diagonal (see the chunk loops).
+        unmasked_chunks = (
+            use_causal_mask and sliding_window is None and not skip_kv_mask
+        )
 
         def get_next_bq_ids(seq_idx, bq_idx, bq_sem_idx):
             next_bq_idx = bq_idx + 1
@@ -1286,8 +1298,32 @@ def _ragged_paged_attention_kernel_loop(
                 effective_bkv_sz = jnp.maximum(effective_bkv_sz, 0)
 
                 num_loops = cdiv(effective_bkv_sz, bkv_csz)
+                # Chunks whose keys the bq's first query row already sees, all of
+                # them inside effective_kv_len, are visible to every row of the bq:
+                # they run first and build no mask. The rest (the causal diagonal,
+                # the kv tail) are masked as before.
+                num_unmasked = 0
+                if unmasked_chunks:
+                    visible_kv_len = jnp.minimum(processed_q_len + 1, effective_kv_len)
+                    num_unmasked = jnp.clip(
+                        (visible_kv_len - processed_kv_len) // bkv_csz, 0, num_loops
+                    )
 
-                @pl.loop(0, num_loops, unroll=False)
+                    @pl.loop(0, num_unmasked, unroll=False)
+                    def unmasked_attention_loop(idx):
+                        attend_chunk(
+                            bq_sem_idx,
+                            bkv_sem_idx,
+                            idx * bkv_csz,
+                            actual_bq_sz=actual_bq_sz,
+                            actual_bq_csz=actual_bq_csz,
+                            processed_q_len=processed_q_len,
+                            processed_kv_len=processed_kv_len,
+                            effective_kv_len=effective_kv_len,
+                            apply_mask=False,
+                        )
+
+                @pl.loop(num_unmasked, num_loops, unroll=False)
                 def attention_loop(idx):
                     attend_chunk(
                         bq_sem_idx,
