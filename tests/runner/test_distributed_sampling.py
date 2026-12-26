@@ -409,7 +409,6 @@ def test_two_stage_extraction_exact_when_all_top_k_cluster_in_one_lane():
     """Two-stage block-max + topk preserves all top-100 tokens even when every
     top token shares a single mod-256 lane or lies contiguously on one shard."""
     shard_vocab = 4205  # > 128 * 32 = 4096 and not divisible by 32 (exercises padding)
-    vocab_start = torch.tensor(1000, dtype=torch.int32)
     logits = torch.full((2, shard_vocab), -10.0, dtype=torch.float32)
 
     # Row 0: 16 top tokens all in the same mod-256 lane (7, 263, 519, ...).
@@ -422,10 +421,10 @@ def test_two_stage_extraction_exact_when_all_top_k_cluster_in_one_lane():
     for rank, idx in enumerate(contig_ids):
         logits[1, idx] = 20.0 - 0.05 * rank
 
-    vals, ids = distributed_sampling_ops._extract_candidates(logits, vocab_start)
+    vals, ids = distributed_sampling_ops._extract_candidates(logits)
     assert vals.shape == (2, distributed_sampling_ops.CANDIDATES_PER_SHARD)
-    assert {i + 1000 for i in same_lane_ids}.issubset(set(ids[0].tolist()))
-    assert {i + 1000 for i in contig_ids}.issubset(set(ids[1].tolist()))
+    assert set(same_lane_ids).issubset(set(ids[0].tolist()))
+    assert set(contig_ids).issubset(set(ids[1].tolist()))
 
 
 def test_take_columns_matches_gather():
@@ -463,9 +462,7 @@ def test_two_stage_extraction_keeps_inf_out_of_the_block_gather(monkeypatch):
         return float_gather(src, dim, index)
 
     monkeypatch.setattr(distributed_sampling_ops.torch, "gather", gather)
-    vals, ids = distributed_sampling_ops._extract_candidates(
-        logits, torch.tensor(0, dtype=torch.int32)
-    )
+    vals, ids = distributed_sampling_ops._extract_candidates(logits)
     k = distributed_sampling_ops.CANDIDATES_PER_SHARD
     ref_vals = torch.topk(logits.float(), k, dim=-1).values
     assert torch.isfinite(vals.float()).all()
@@ -1535,6 +1532,45 @@ def test_keep_top_candidates_merges_bf16_shards_exactly(rows):
         assert set(kept[row][above[row]].tolist()) == set(
             expected_ids[row][above[row]].tolist()
         )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("shard_vocab", [100, 4000, 4200])
+def test_gathered_candidates_carry_every_shards_candidates(
+    dtype, shard_vocab, monkeypatch
+):
+    """The all-gather payload (one word per candidate for 16-bit logits, a
+    value and an id word otherwise) delivers each shard's exact candidates
+    with global ids, in rank order, and the greedy tokens."""
+    hidden, tp_size, rows = 16, 4, 64
+    vocab = tp_size * shard_vocab - 7  # vocab padding on the last shard
+    gen = torch.Generator().manual_seed(shard_vocab)
+    weight = torch.randn((vocab, hidden), generator=gen).to(dtype)
+    shards = _shards(weight, tp_size, min_shard_rows=1)
+    owners = [_Owner(shards[r], vocab) for r in range(tp_size)]
+    hidden_states = torch.randn((rows, hidden), generator=gen).to(dtype)
+
+    outs = _run_across_ranks(
+        lambda r: distributed_sampling_ops._gathered_candidates(
+            owners[r], hidden_states
+        ),
+        tp_size,
+        monkeypatch,
+    )
+    all_logits, all_ids, greedy = outs[0]
+    expected_logits, expected_ids = [], []
+    for owner in owners:
+        logits, start, _, _ = distributed_sampling_ops._prepare_shard_logits(
+            owner, hidden_states
+        )
+        vals, ids = distributed_sampling_ops._extract_candidates(logits)
+        expected_logits.append(vals)
+        expected_ids.append(ids + start)
+    assert all_logits.dtype == dtype
+    assert torch.equal(all_logits, torch.cat(expected_logits, dim=-1))
+    assert torch.equal(all_ids, torch.cat(expected_ids, dim=-1))
+    full = (hidden_states @ weight.T).float()
+    assert torch.equal(full.gather(1, greedy).view(-1), full.max(dim=-1).values)
 
 
 def _reference_spec_verify(owner, hidden_states, bonus_rows, target_rows, c, u):

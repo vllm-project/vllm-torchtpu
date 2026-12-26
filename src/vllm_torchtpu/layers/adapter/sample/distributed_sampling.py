@@ -145,10 +145,8 @@ def _take_columns(table: torch.Tensor, cols: torch.Tensor) -> torch.Tensor:
     return picked.sum(dim=-1, dtype=table.dtype)
 
 
-def _extract_candidates(
-    logits: torch.Tensor, vocab_start: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact top-``CANDIDATES_PER_SHARD`` ``(logits, global_token_ids)`` per shard.
+def _extract_candidates(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact top-``CANDIDATES_PER_SHARD`` ``(logits, shard-local int32 ids)``.
 
     Direct ``torch.topk`` over a full shard (e.g. 131k columns) takes 7.7 ms on
     TPU v7x. Filtering first by block maxima of width ``_STAGE1_BLOCK`` shrinks
@@ -159,10 +157,10 @@ def _extract_candidates(
     rows, shard_vocab = logits.shape
     if shard_vocab <= CANDIDATES_PER_SHARD:
         ids = torch.arange(shard_vocab, dtype=torch.int32, device=logits.device)
-        return logits, ids.unsqueeze(0).expand(rows, shard_vocab) + vocab_start
+        return logits, ids.unsqueeze(0).expand(rows, shard_vocab)
     if shard_vocab <= CANDIDATES_PER_SHARD * _STAGE1_BLOCK:
         vals, idx = torch.topk(logits, CANDIDATES_PER_SHARD, dim=-1, sorted=False)
-        return vals, idx.to(torch.int32) + vocab_start
+        return vals, idx.to(torch.int32)
 
     # On TPU, torch.gather over a -inf returns NaN in nearly every gathered
     # element of its row, so masked vocab padding and the block padding enter
@@ -178,10 +176,8 @@ def _extract_candidates(
     ).reshape(rows, CANDIDATES_PER_SHARD * _STAGE1_BLOCK)
     vals, local_idx = torch.topk(gathered, CANDIDATES_PER_SHARD, dim=-1, sorted=False)
     orig_block = _take_columns(top_blocks, local_idx // _STAGE1_BLOCK)
-    global_ids = (orig_block * _STAGE1_BLOCK + (local_idx % _STAGE1_BLOCK)).to(
-        torch.int32
-    ) + vocab_start
-    return vals, global_ids
+    ids = orig_block * _STAGE1_BLOCK + (local_idx % _STAGE1_BLOCK)
+    return vals, ids.to(torch.int32)
 
 
 def _select_column(table: torch.Tensor, col: torch.Tensor) -> torch.Tensor:
@@ -221,11 +217,23 @@ def _gathered_candidates(
     logits, vocab_start, greedy_pair, tp_size = _prepare_shard_logits(
         owner, hidden_states
     )
-    cand_logits, cand_ids = _extract_candidates(logits, vocab_start)
+    cand_logits, cand_ids = _extract_candidates(logits)
     num_cands = cand_logits.shape[-1]
 
+    if logits.dtype.itemsize == 2 and logits.shape[-1] <= 1 << 16:
+        # One int32 per candidate: the 16 logit bits over the 16-bit local id.
+        words = (cand_logits.view(torch.int16).to(torch.int32) << 16) | cand_ids
+        payload = torch.cat([words, vocab_start.expand(rows, 1)], dim=-1)
+        gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size)
+        words = gathered[:, :, :num_cands]
+        bits = (words >> 16).to(torch.int16)
+        all_logits = bits.view(logits.dtype).reshape(rows, -1)
+        all_ids = (words & 0xFFFF) + gathered[:, :, num_cands : num_cands + 1]
+        return all_logits, all_ids.reshape(rows, -1), greedy
+
     payload = torch.cat(
-        [cand_logits.to(torch.float32).view(torch.int32), cand_ids], dim=-1
+        [cand_logits.to(torch.float32).view(torch.int32), cand_ids + vocab_start],
+        dim=-1,
     )
     gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size)
     all_logits = (
