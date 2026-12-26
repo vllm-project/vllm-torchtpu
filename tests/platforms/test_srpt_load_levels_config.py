@@ -6,11 +6,16 @@ from types import SimpleNamespace
 import pytest
 
 from vllm_torchtpu.core import dp_load_budget
-from vllm_torchtpu.core.experimental.srpt_prefill_scheduler import SCHEDULER_CLS
+from vllm_torchtpu.core.experimental.srpt_prefill_scheduler import (
+    PACE_INTERVAL,
+    SCHEDULER_CLS,
+)
 from vllm_torchtpu.platforms import tpu_platform
 
 
-def _config(cls=SCHEDULER_CLS, mnbt=2048, dp=8, ep=True, seqs=64, chunked=True):
+def _config(
+    cls=SCHEDULER_CLS, mnbt=2048, dp=8, ep=True, seqs=64, chunked=True, interval=1
+):
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
             data_parallel_size=dp,
@@ -25,6 +30,7 @@ def _config(cls=SCHEDULER_CLS, mnbt=2048, dp=8, ep=True, seqs=64, chunked=True):
             encoder_cache_size=mnbt,
             max_num_seqs=seqs,
             enable_chunked_prefill=chunked,
+            prefill_schedule_interval=interval,
         ),
         speculative_config=SimpleNamespace(
             num_speculative_tokens=5, max_num_new_slots_for_drafting=0
@@ -61,6 +67,7 @@ def test_untouched_without_load_levels(kwargs):
     config = _config(**kwargs)
     tpu_platform._configure_srpt_load_levels(config)
     assert config.scheduler_config.max_num_batched_tokens == 2048
+    assert config.scheduler_config.prefill_schedule_interval == 1
 
 
 def test_untouched_with_load_budget_off(monkeypatch):
@@ -68,3 +75,23 @@ def test_untouched_with_load_budget_off(monkeypatch):
     config = _config()
     tpu_platform._configure_srpt_load_levels(config)
     assert config.scheduler_config.max_num_batched_tokens == 2048
+
+
+def test_pacing_sets_the_prefill_cadence():
+    config = _config()
+    tpu_platform._configure_srpt_load_levels(config)
+    assert config.scheduler_config.prefill_schedule_interval == PACE_INTERVAL
+
+
+def test_given_prefill_cadence_is_kept():
+    config = _config(interval=4)
+    tpu_platform._configure_srpt_load_levels(config)
+    assert config.scheduler_config.prefill_schedule_interval == 4
+
+
+def test_no_cadence_with_pacing_off(monkeypatch):
+    monkeypatch.setenv("VLLM_TPU_SRPT_PACE_TOKENS", "0")
+    config = _config()
+    tpu_platform._configure_srpt_load_levels(config)
+    assert config.scheduler_config.prefill_schedule_interval == 1
+    assert config.scheduler_config.max_num_batched_tokens == dp_load_budget.BASE_TOKENS

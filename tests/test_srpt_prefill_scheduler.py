@@ -582,3 +582,129 @@ def test_load_budget_never_delays_a_decode(shared_model_config):
     # Eight decodes need eight tokens, above the 4-token level: they all run,
     # and the prompt gets nothing in this step.
     assert out.num_scheduled_tokens == {f"d{i}": 1 for i in range(8)}
+
+
+class _HeldLoad:
+    """A load board whose smoothed load the test sets."""
+
+    smoothed_load = 0.0
+
+    def publish(self, num_running, num_waiting):
+        pass
+
+    def budget(self):
+        return None
+
+
+class _PacingLoad(_HeldLoad):
+    """A load board with a set smoothed load and step budget."""
+
+    def __init__(self, load: float, tokens: int | None = None):
+        self.smoothed_load = load
+        self.tokens = tokens
+
+    def budget(self):
+        return self.tokens
+
+
+def _pacing_scheduler(model_config, hasher_seed_tokens=128, load=10.0, tokens=None):
+    """A running 128-token prompt (16-token steps) next to a decoding request,
+    with prompts of more than 32 tokens left paced from load 8."""
+    scheduler, hasher = _build_real_scheduler(
+        model_config, max_num_batched_tokens=16, num_blocks=64
+    )
+    scheduler._load_budget = _PacingLoad(load, tokens)
+    scheduler._pace_tokens = 32
+    scheduler._pace_min_load = 8.0
+    scheduler.add_request(_make_real_request("dec", 8, hasher, seed=1))
+    scheduler.schedule()
+    scheduler.add_request(
+        _make_real_request("long", hasher_seed_tokens, hasher, seed=2)
+    )
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens["long"] > 0
+    return scheduler, hasher
+
+
+def test_pacing_holds_a_long_prompt_off_the_cadence(shared_model_config):
+    scheduler, _ = _pacing_scheduler(shared_model_config)
+    long = scheduler.requests["long"]
+    off = scheduler.schedule(throttle_prefills=True)
+    # The decode runs alone; the held chunk keeps its place and KV blocks.
+    assert set(off.num_scheduled_tokens) == {"dec"}
+    assert long in scheduler.running and long.status == RequestStatus.RUNNING
+    assert scheduler.max_num_running_reqs == 8
+    assert "long" not in scheduler._stalled_steps
+    on = scheduler.schedule(throttle_prefills=False)
+    assert on.num_scheduled_tokens["long"] > 0
+
+
+def test_pacing_runs_a_prompts_last_tokens_on_every_step(shared_model_config):
+    scheduler, _ = _pacing_scheduler(shared_model_config, hasher_seed_tokens=40)
+    # 40 - 15 = 25 tokens left, not above 32: the cadence does not hold it.
+    out = scheduler.schedule(throttle_prefills=True)
+    assert out.num_scheduled_tokens.get("long", 0) > 0
+
+
+def test_pacing_never_holds_a_new_prompt(shared_model_config):
+    scheduler, hasher = _pacing_scheduler(shared_model_config)
+    scheduler.add_request(_make_real_request("new", 128, hasher, seed=3))
+    out = scheduler.schedule(throttle_prefills=True)
+    assert "long" not in out.num_scheduled_tokens
+    assert out.num_scheduled_tokens.get("new", 0) > 0
+
+
+@pytest.mark.parametrize(("load", "tokens"), [(7.9, None), (10.0, 8)])
+def test_no_pacing_below_min_load_or_under_a_load_level(
+    shared_model_config, load, tokens
+):
+    scheduler, _ = _pacing_scheduler(shared_model_config, load=load, tokens=tokens)
+    out = scheduler.schedule(throttle_prefills=True)
+    assert out.num_scheduled_tokens.get("long", 0) > 0
+
+
+def test_pace_env_vars(shared_model_config, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "vllm_torchtpu.core.dp_load_budget.block_path",
+        lambda pc: str(tmp_path / "board"),
+    )
+
+    def build():
+        dp = ParallelConfig(
+            data_parallel_size=2, data_parallel_size_local=2, data_parallel_rank_local=0
+        )
+        return _build_real_scheduler(
+            shared_model_config, parallel_config=dp, expert_parallel=True
+        )[0]
+
+    scheduler = build()
+    assert (scheduler._pace_tokens, scheduler._pace_min_load) == (16384, 10.0)
+    monkeypatch.setenv("VLLM_TPU_SRPT_PACE_TOKENS", "0")
+    monkeypatch.setenv("VLLM_TPU_SRPT_PACE_MIN_LOAD", "12")
+    scheduler = build()
+    assert (scheduler._pace_tokens, scheduler._pace_min_load) == (0, 12.0)
+    for name in ("VLLM_TPU_SRPT_PACE_TOKENS", "VLLM_TPU_SRPT_PACE_MIN_LOAD"):
+        assert name in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+
+def test_paced_chunks_keep_their_slots_for_hold_back(shared_model_config):
+    scheduler, hasher = _build_real_scheduler(
+        shared_model_config, max_num_seqs=3, max_num_batched_tokens=16, num_blocks=64
+    )
+    scheduler._load_budget = _PacingLoad(10.0)
+    scheduler._pace_tokens = 32
+    scheduler._pace_min_load = 8.0
+    scheduler.add_request(_make_real_request("dec", 8, hasher, seed=1))
+    scheduler.schedule()
+    scheduler.add_request(_make_real_request("long", 128, hasher, seed=2))
+    scheduler.schedule()
+    scheduler.add_request(_make_real_request("mid", 40, hasher, seed=3))
+    scheduler.schedule()
+    assert scheduler.requests["mid"].is_prefill_chunk
+    # Every slot is taken (the paced chunk keeps its own), so holding `mid`
+    # back cannot admit `short`.
+    scheduler.add_request(_make_real_request("short", 16, hasher, seed=4))
+    out = scheduler.schedule(throttle_prefills=True)
+    assert "long" not in out.num_scheduled_tokens
+    assert "short" not in out.num_scheduled_tokens
+    assert out.num_scheduled_tokens.get("mid", 0) > 0
