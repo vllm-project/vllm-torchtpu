@@ -207,6 +207,40 @@ class ScatterTest(jtu.JaxTestCase):
         actual = ragged_gather_reduce_v2(x, indices, topk_weights, valid_rows_mask, rgs)
         np.testing.assert_allclose(actual, desired, atol=1e-2, rtol=1e-2)
 
+    def test_sc_ragged_gather_reduce_v2_falls_back_without_a_legal_split(self):
+        """A hidden size with no column split that fits the row partitions in
+        the SIMD lanes (Gemma 4 26B-A4B, 2816 = 128 x 22) takes the TensorCore
+        fallback instead of asserting in num_row_partitions.
+        """
+        out_size, hidden, rgs = 16384, 2816, 8
+        start, end = 300, 2358
+        key = jax.random.key(0)
+        x = jax.random.normal(key, (out_size, hidden), jnp.float32)
+        x = x.astype(jnp.bfloat16)
+        indices = jax.random.permutation(key, out_size)
+        topk_weights = jax.random.normal(key, (out_size,), jnp.bfloat16)
+        valid_rows_mask = jnp.logical_and(start <= indices, indices < end)
+        cfg = rgr_v2_config.Config(
+            input_size=indices.size,
+            hidden_size=hidden,
+            source_rows=out_size,
+            reduce_group_size=rgs,
+            in_dtype=x.dtype,
+            core_axis_name="core",
+            subcore_axis_name="subcore",
+            tpu_info=pltpu.get_tpu_info(),
+        )
+        if get_sparse_core_info(cfg.tpu_info) is None:
+            self.skipTest("no SparseCore on this TPU")
+        if cfg.num_tot_cores // cfg.num_column_partitions <= cfg.sc_info.num_lanes:
+            self.skipTest("this TPU has a legal split for hidden 2816")
+        self.assertTrue(cfg.should_fallback)
+        desired = reference_ragged_gather_reduce(
+            x, indices, topk_weights, valid_rows_mask, rgs
+        )
+        actual = ragged_gather_reduce_v2(x, indices, topk_weights, valid_rows_mask, rgs)
+        np.testing.assert_allclose(actual, desired, atol=1e-2, rtol=1e-2)
+
     def test_sc_ragged_gather_reduce_v2_multiwindow(self):
         """v2 is correct when the input spans multiple resident sort-permutation
         windows: the windowed DMA and window-relative indexing, and -- at
