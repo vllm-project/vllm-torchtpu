@@ -3,7 +3,7 @@
 
 A pure-decode step at a WS bucket T (TPU_MINIMAX_M3_MK_WS_BUCKETS, inside MIN..MAX_TOKENS) runs layers 0 .. FIRST - 1
 served (the dense layers and the first MoE layer: the program needs whole even periods aligned to the scale-page
-pairs), then layers FIRST .. 59 as calls of LAYERS layers (TPU_MINIMAX_M3_MK_WSD_LAYERS, default 4) of ONE compiled
+pairs), then layers FIRST .. 59 as calls of LAYERS layers (TPU_MINIMAX_M3_MK_WSD_LAYERS, default 14) of ONE compiled
 whole-step program per T (the call's first layer is an operand), each = per layer the DCP 4 attention + o_proj +
 Kernel A / EP MoE block (+ replica moves under VLLM_TPU_MOE_REDUNDANT_EXPERTS) with the next layer's qkv, fori over
 periods of NL layers; then the final norm. Other T stay served (no per-layer MK path).
@@ -19,7 +19,8 @@ Operands:
   o_proj              the served per-layer weight (the replicated [blocks, Hl D, H] form at block 0, as mkb_c48) and
                       f32 scale, lists per call (refswitch; an XLA stack copy of the replicated weight is ~2.8 GiB)
   q/k tables, norms   norm_hoist stacks (TPU_MINIMAX_M3_NORM_STACK)
-  qkv_proj, shared    mkb_layout MKB-only copies (TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=shared+qkv under MODE=ws)
+  shared expert, the  the served per-layer weights / scales, lists per call (refswitch; no XLA_STACKS copies)
+  next qkv_proj
   router, bias,       mkb_layout copy_ep (bf16 router under MODE=ws), ep_rx_moves (rx2 only)
   replica moves
   routed experts      mkb_layout EP stacks (TPU_MINIMAX_M3_MK_BACKBONE_RESTACK=1)
@@ -82,9 +83,9 @@ DEFAULT_FORMS = {
 }
 META = ("seq_lens", "block_tables", "query_start_loc", "request_distribution", "positions", "dcp_rank",
         "cos_sin_cache", "is_padding", "tp_rank")
-LISTS = ("kv", "idx", "sc", "o_w", "o_s")
-STACKS = ("qkt", "norms", "bias", "s1", "s2", "gate", "w1s", "w2s", "w13", "s13", "w2", "s2e")
-NXT = ("wq", "sq")
+# per-layer operands read in place (refswitch): caches, o_proj, shared expert, the next layer's qkv
+LISTS = ("kv", "idx", "sc", "o_w", "o_s", "w1s", "s1", "w2s", "s2", "wq", "sq")
+STACKS = ("qkt", "norms", "bias", "gate", "w13", "s13", "w2", "s2e")
 
 
 def first() -> int:
@@ -92,10 +93,11 @@ def first() -> int:
 
 
 def call_layers() -> int:
-    """Layers per call (TPU_MINIMAX_M3_MK_WSD_LAYERS, default 4): the per-layer operands are chosen per DMA among the
-    call's layers (refswitch), so the program's code grows with it (AOT T96 nl2: 4 layers +8% LLO bundles over the
-    stacked form, 8 layers +40%); every call of a step runs the same compiled program (the base layer is an operand)."""
-    return max(2, int(os.environ.get(LAYERS_ENV, "4") or 4))
+    """Layers per call (TPU_MINIMAX_M3_MK_WSD_LAYERS, default 14 = 4 calls). Every call site carries its own copy of
+    the program's code in the step executable (a step of 14 calls of 4 layers: 14 x 12.8 MiB at T96, the served
+    program sizes 183-320 MiB that thrashed HBM at GMU 0.95), while the per-DMA layer switch (refswitch) grows the
+    code per candidate layer: per T, 4 calls of 14 layers ~4 x 27 MiB (AOT T128 / T256)."""
+    return max(2, int(os.environ.get(LAYERS_ENV, "14") or 14))
 
 
 def period_nl() -> int:
@@ -162,7 +164,7 @@ class WsdCfg:
 
 
 def arg_names(c: WsdCfg) -> tuple:
-    return META + ("base", "qkv", "res") + LISTS + STACKS + (("moves",) if c.num_moves else ()) + NXT
+    return META + ("base", "qkv", "res") + LISTS + STACKS + (("moves",) if c.num_moves else ())
 
 
 def call_body(c: WsdCfg, tab=None):
@@ -187,22 +189,27 @@ def call_body(c: WsdCfg, tab=None):
         dcp_rank = o["dcp_rank"].reshape(-1)[:1].astype(I32)
         pcfg = pro.PrologueCfg(kv_cache=kv[0], index_cache=idx[0], dcp=4, topk=c.topk, decode_rows=c.decode_rows,
                                dcp4=True, index_heads=2)
+        # cos_sin_cache: the step's rotary rows (gathered once per step outside, forward), read at rows 0..T-1: the
+        # same values as the rotary cache at `positions`, without the [max_pos, 64] cache as an operand (a 128 MiB
+        # relayout per call, 259 MiB temp)
         m = pro.StepMeta(seq_lens=o["seq_lens"], block_tables=o["block_tables"], query_start_loc=o["query_start_loc"],
-                         request_distribution=o["request_distribution"], positions=o["positions"], dcp_rank=dcp_rank,
-                         cos_sin_cache=o["cos_sin_cache"], is_padding=o["is_padding"])
+                         request_distribution=o["request_distribution"], positions=jnp.arange(t, dtype=I32),
+                         dcp_rank=dcp_rank, cos_sin_cache=o["cos_sin_cache"], is_padding=o["is_padding"])
         plan = pro.prologue(m, T=t, cfg=pcfg)
         valid = jnp.sum(jnp.logical_not(o["is_padding"].reshape(-1)[:t]).astype(I32))
-        gate, w1s, w2 = o["gate"], o["w1s"], o["w2"]
+        gate, w1s, w2 = o["gate"], list(o["w1s"]), o["w2"]
         ep = ws_dcp4.ep_stage_dcp4(
-            t, n=c.n, h=c.h, f=int(w2.shape[2]), e=int(gate.shape[1]), is2=int(w1s.shape[-1]),
+            t, n=c.n, h=c.h, f=int(w2.shape[2]), e=int(gate.shape[1]), is2=int(w1s[0].shape[-1]),
             num_experts=c.num_experts, local=c.local, nq=int(qkv.shape[1]), gate_dtype=gate.dtype,
-            sw_dtype=w1s.dtype, scale_pairs=o["s13"].dtype == I32, rank_axis=c.axis, chunk=c.chunk, slots=f.slots,
+            sw_dtype=w1s[0].dtype, scale_pairs=o["s13"].dtype == I32, rank_axis=c.axis, chunk=c.chunk, slots=f.slots,
             ar=f.ar, interpret=c.interpret, scope=f.scope, row_chunk=f.rc if 0 < f.rc < t else None, ka_scope=f.ka,
             groups=c.groups, num_moves=c.num_moves, refine=c.refine, routed_scale=c.routed_scale, eps=c.eps)
         moves = o["moves"] if c.num_moves else jnp.zeros((int(o["w13"].shape[0]), 2), I32)
-        ep_ops = dict(nw=r3_arg(o["norms"]), bias=r3_arg(o["bias"]), s1=r3_arg(o["s1"]), s2=r3_arg(o["s2"]),
-                      gate=gate, w1s=w1s, w2s=o["w2s"], w13=o["w13"], s13=o["s13"], w2=w2, s2e=o["s2e"], moves=moves)
-        nxt_ops = dict(nw2=r3_arg(o["norms"]), wq=o["wq"], sq=r3_arg(o["sq"]))
+        row = lambda xs: [x.reshape(1, -1).astype(F32) for x in xs]  # noqa: E731  (small per-layer rows, f32)
+        ep_ops = dict(nw=r3_arg(o["norms"]), bias=r3_arg(o["bias"]), s1=row(o["s1"]), s2=row(o["s2"]),
+                      gate=gate, w1s=w1s, w2s=list(o["w2s"]), w13=o["w13"], s13=o["s13"], w2=w2, s2e=o["s2e"],
+                      moves=moves)
+        nxt_ops = dict(nw2=r3_arg(o["norms"]), wq=list(o["wq"]), sq=row(o["sq"]))
         period = ws_dcp4.Period(nl=c.nl, n=c.layers // c.nl, rows0=c.rows0, base=c.base, sc_share=2, offs=c.offs)
         out = ws_dcp4.ws_dcp4_call(
             plan, (o["seq_lens"], o["block_tables"], o["query_start_loc"]), qkv, res, plan.cos_sin, o["qkt"], kv, idx,
@@ -330,20 +337,18 @@ def arm(inner: Any, layers: list, armed: Any, world: int, t0: float):
     offs.append(_rows("nw", [r for _, r in post], f0))
     own_last = _norm_row(prog[-1].input_layernorm, norm_hoist._WEIGHT)[1]
     offs.append(_rows("nw2", [r for _, r in pre_next], f0, hi=own_last))
-    xla = {x.strip() for x in envs.TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS.replace("+", ",").split(",") if x.strip()}
-    if not {"shared", "qkv"} <= xla:
-        raise RuntimeError("MODE=ws ATTN_KIND=dcp4: needs TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=shared+qkv")
-    for grp in ("qkv_w", "qkv_s", "sh_gu_w", "sh_gu_s", "sh_dn_w", "sh_dn_s", "ep_gate",
-                "ep_bias", *mkb_layout.EP_GROUPS):
+    if envs.TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS.strip():
+        raise RuntimeError("MODE=ws ATTN_KIND=dcp4 reads the per-layer linears in place: unset "
+                           "TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS (its MKB-only copies cost HBM)")
+    for grp in ("ep_gate", "ep_bias", *mkb_layout.EP_GROUPS):
         if not mkb_layout.has(grp):
-            raise RuntimeError(f"MODE=ws ATTN_KIND=dcp4: mkb_layout stack {grp} missing (RESTACK=1, XLA_STACKS)")
+            raise RuntimeError(f"MODE=ws ATTN_KIND=dcp4: mkb_layout stack {grp} missing (RESTACK=1)")
     all_row = {id(ly): i for i, ly in enumerate(layers)}
     moe_row = {id(ly): i for i, ly in enumerate(ly_ for ly_ in layers if getattr(ly_, "is_moe_layer", False))}
     dec = [all_row[id(ly)] for ly in prog]
     moe = [moe_row[id(ly)] for ly in prog]
-    offs.append(_rows("wq", dec[1:], f0, hi=dec[-1]))
-    offs.append(_rows("sq", dec[1:], f0, hi=dec[-1]))
-    for nm in ("w1s", "s1", "w2s", "s2", "gate", "bias"):
+    del dec
+    for nm in ("gate", "bias"):
         offs.append(_rows(nm, moe, f0))
     routed = [ly.block_sparse_moe.experts.routed_experts for ly in prog]
     ep_rows = [mkb_layout.ep_row(r) for r in routed]
@@ -433,14 +438,14 @@ def stack_operands(inner: Any, plan: Any) -> list:
     n_key = _norm_row(ly0.post_attention_layernorm, norm_hoist._WEIGHT)[0]
     w13, w2e, s13, s2e = mkb_layout.ep_operands(ly0.block_sparse_moe.experts.routed_experts)
     moves = [S["ep_rx_moves"]] if plan.ws_cfg["num_moves"] else []
-    return [norm_hoist._STACKS[qk_key], norm_hoist._STACKS[n_key], S["ep_bias"],
-            S["sh_gu_s"], S["sh_dn_s"], S["ep_gate"], S["sh_gu_w"], S["sh_dn_w"], w13, s13, w2e, s2e, *moves,
-            S["qkv_w"], S["qkv_s"]]
+    return [norm_hoist._STACKS[qk_key], norm_hoist._STACKS[n_key], S["ep_bias"], S["ep_gate"], w13, s13, w2e, s2e,
+            *moves]
 
 
 def cache_lists(inner: Any, span: tuple) -> tuple:
-    """(kv, idx, scale page, o_proj weight, o_proj f32 scale) lists of a call's layers (scale pages: the pair owners,
-    layers span[0] + 2 i)."""
+    """The LISTS operands of a call's layers: kv, idx, scale page (the pair owners, layers span[0] + 2 i), o_proj
+    weight / f32 scale, shared expert gate_up / down weight and scale, and the next layer's qkv weight / scale (the
+    model's last layer: its own, the stand-in the program's last qkv is)."""
     from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
 
     ats = [inner.layers[i].self_attn for i in span]
@@ -451,8 +456,14 @@ def cache_lists(inner: Any, span: tuple) -> tuple:
             raise RuntimeError(f"MODE=ws ATTN_KIND=dcp4: layers {span[k]} / {span[k + 1]} do not share a scale page "
                                "array")
         sc.append(a)
+    sh = [inner.layers[i].block_sparse_moe.shared_experts for i in span]
+    last = len(inner.layers) - 1
+    nq = [inner.layers[min(i + 1, last)].self_attn.qkv_proj for i in span]
     return ([a.kv_cache.kv_cache for a in ats], [a.index_cache.kv_cache for a in ats], sc,
-            [a.o_proj.weight for a in ats], [mb._f32(a.o_proj, "weight_scale") for a in ats])
+            [a.o_proj.weight for a in ats], [mb._f32(a.o_proj, "weight_scale") for a in ats],
+            [x.gate_up_proj.weight for x in sh], [x.gate_up_proj.weight_scale for x in sh],
+            [x.down_proj.weight for x in sh], [x.down_proj.weight_scale for x in sh],
+            [x.weight for x in nq], [x.weight_scale for x in nq])
 
 
 def forward(inner: Any, plan: Any, positions: torch.Tensor, hidden_states: torch.Tensor,
@@ -469,8 +480,11 @@ def forward(inner: Any, plan: Any, positions: torch.Tensor, hidden_states: torch
     qkv, res = mb._front(inner.layers[f0], hidden_states, residual, t)
     attn0 = inner.layers[f0].self_attn
     md = get_forward_context().attn_metadata[attn0.kv_cache.prefix]
+    # the step's rotary rows, once (the ops read rows 0..T-1; prologue's take at positions, mode clip)
+    cache = attn0.rotary_emb._match_cos_sin_cache_dtype(qkv)
+    cos_sin = cache.index_select(0, positions.reshape(-1).to(torch.int32).clamp(0, cache.shape[0] - 1))
     meta = [md.seq_lens, md.block_tables, md.query_start_loc, md.request_distribution, positions, attn0.dcp_rank,
-            attn0.rotary_emb._match_cos_sin_cache_dtype(qkv), mega_moe._padding(t, positions.device), plan.tp_rank]
+            cos_sin, mega_moe._padding(t, positions.device), plan.tp_rank]
     # the op by window (bound comparisons): plan.ws_ops[t] would hash the symbolic T and pin the token dim
     op = None
     for (lo, hi), b in zip(mb.ws_windows(), mb.ws_buckets()):
@@ -509,13 +523,9 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
                    "indexer's small class only)")
     if (env.get("TPU_MINIMAX_M3_MK_BACKBONE_RESTACK", "1") or "1").strip().lower() in ("0", "false", "off", "no"):
         out.append("MODE=ws ATTN_KIND=dcp4 needs TPU_MINIMAX_M3_MK_BACKBONE_RESTACK=1 (the EP expert stacks)")
-    xla = {x.strip() for x in env.get("TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS", "").replace("+", ",").split(",")
-           if x.strip()}
-    if not {"shared", "qkv"} <= xla:
-        out.append("MODE=ws ATTN_KIND=dcp4 needs TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS=shared+qkv")
-    if "oproj" in xla:
-        out.append("MODE=ws ATTN_KIND=dcp4 reads the per-layer o_proj weights: drop oproj from XLA_STACKS (its "
-                   "MKB-only copy of the replicated weight costs ~2.8 GiB per rank)")
+    if (env.get("TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS", "") or "").strip():
+        out.append("MODE=ws ATTN_KIND=dcp4 reads the per-layer linears in place: unset "
+                   "TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS (its MKB-only copies cost HBM)")
     if not on("TPU_SHAPE_VARIANTS_STRICT_KEY"):
         out.append("MODE=ws ATTN_KIND=dcp4 needs TPU_SHAPE_VARIANTS_STRICT_KEY=1 (each WS bucket a trace of its own)")
     if not on("TPU_MINIMAX_M3_NORM_STACK"):

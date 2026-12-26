@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """MODE=ws ATTN_KIND=dcp4 (models/minimax_m3/mkb_wsd.py): the served call ops' body (mkb_wsd.call_body: one program,
-two calls (base operand), the per-layer KV / index / scale-page caches as lists, the weights as served-layout stacks read at decoder / MoE rows
+two calls (base operand), the per-layer KV / index / scale-page caches as lists, the shared expert / next qkv
+weights as per-layer lists, the other weights as served-layout stacks read at decoder / MoE rows
 with offsets, the interleaved norm stack, the aux hidden state) against the per-layer dcp4 MK ops' body
 (mkb_c48.group_body, one layer per call, per-layer operands), bit for bit: the residual stream after the program, the
 aux hidden state after its first layer, and the last qkv.
@@ -100,18 +101,14 @@ def _run(t, pad=16, seed=0):
             src = lambda i: min(max(i - FIRST - 1, 0), L - 1)  # noqa: E731
             norms = jnp.stack([x for i in range(NDEC) for x in (Wl("nw2", src(i)), Wl("norm_w", max(i - FIRST, 0)))])
             qkt = dec_stack(lambda l: Wl("qkt", l))
-            wq = jnp.stack([Wl("wq", src(i)) for i in range(NDEC)])
-            sq = jnp.stack([Wl("sq", src(i))[0] for i in range(NDEC)])
             gate = moe_stack(lambda l: Wl("gate_w", l))
             bias = moe_stack(lambda l: Wl("bias", l))
-            s1 = moe_stack(lambda l: Wl("sh_s1", l)[0])
-            s2s = moe_stack(lambda l: Wl("sh_s2", l)[0])
-            w1s = moe_stack(lambda l: Wl("sh_w1", l))
-            w2s = moe_stack(lambda l: Wl("sh_w2", l))
             ep = [jnp.broadcast_to(x[None], (NDEC - 1, *x.shape)) for x in (w13, s13, w2, s2)]
-            offs = (("qkt", 0, 1, None), ("nw", 1, 2, None), ("nw2", 2, 2, 2 * (NDEC - 1)), ("wq", 1, 1, NDEC - 1),
-                    ("sq", 1, 1, NDEC - 1),
-                    *((nm, -1, 1, None) for nm in ("w1s", "s1", "w2s", "s2", "gate", "bias")), ("w13", -1, 1, None))
+            offs = (("qkt", 0, 1, None), ("nw", 1, 2, None), ("nw2", 2, 2, 2 * (NDEC - 1)),
+                    *((nm, -1, 1, None) for nm in ("gate", "bias")), ("w13", -1, 1, None))
+            # the served forward hands the step's rotary rows (rotary cache at positions), read at rows 0..T-1
+            meta_ws = list(meta_ops)
+            meta_ws[6] = jnp.take(d["cos_sin"], positions, axis=0, mode="clip")
             got_q, got_r, got_aux = d["qkv"], d["res"], None
             # one program (the same cfg) for both calls; the call's first layer is the base operand
             c = mkb_wsd.WsdCfg(t=t, base=FIRST, layers=2, nl=2, rows0=(row0(0), row0(1)), offs=offs,
@@ -123,10 +120,12 @@ def _run(t, pad=16, seed=0):
             for k in range(2):
                 span = (FIRST + 2 * k, FIRST + 2 * k + 1)
                 ls = [s - FIRST for s in span]
-                args = (*meta_ops, jnp.full((1,), span[0], I32), got_q, got_r, [Wl("kv", l) for l in ls],
+                nx = [src(min(FIRST + l + 1, NDEC - 1)) for l in ls]  # the next decoder's qkv (the last: its own)
+                args = (*meta_ws, jnp.full((1,), span[0], I32), got_q, got_r, [Wl("kv", l) for l in ls],
                         [Wl("idx", l) for l in ls], [d[f"sc_{ls[0] // 2}"]], [Wl("o_w", l) for l in ls],
-                        [Wl("o_s", l) for l in ls], qkt, norms,
-                        bias, s1, s2s, gate, w1s, w2s, *ep, wq, sq)
+                        [Wl("o_s", l) for l in ls], [Wl("sh_w1", l) for l in ls], [Wl("sh_s1", l)[0] for l in ls],
+                        [Wl("sh_w2", l) for l in ls], [Wl("sh_s2", l)[0] for l in ls],
+                        [Wl("wq", j) for j in nx], [Wl("sq", j)[0] for j in nx], qkt, norms, bias, gate, *ep)
                 got_q, got_r, aux = body_ws(*args)
                 if k == 0:
                     got_aux = aux
@@ -159,7 +158,6 @@ def test_forms_and_refusals():
     assert not mkb_wsd.form_refusals(fm, (96, 128, 256), num_moves=16)
     env = {"TPU_MINIMAX_M3_MK_BACKBONE": "1", "TPU_MINIMAX_M3_MK_BACKBONE_MODE": "ws",
            "TPU_MINIMAX_M3_MK_BACKBONE_ATTN_KIND": "dcp4", "TPU_MINIMAX_M3_MK_BACKBONE_ROUTE_LARGE": "1",
-           "TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS": "shared+qkv",
            "TPU_SHAPE_VARIANTS_STRICT_KEY": "1", "TPU_MINIMAX_M3_NORM_STACK": "1",
            "TPU_MINIMAX_M3_MSA_DECODE_ONE_CALL": "1", "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_KERNEL": "1",
            "TPU_MINIMAX_M3_MK_BACKBONE_MIN_TOKENS": "96", "TPU_MINIMAX_M3_MK_BACKBONE_MAX_TOKENS": "256",
@@ -167,3 +165,4 @@ def test_forms_and_refusals():
     assert mkb_wsd.env_refusals(env) == []
     assert mkb_wsd.env_refusals(dict(env, TPU_MINIMAX_M3_MK_BACKBONE_RESTACK="0"))
     assert mkb_wsd.env_refusals(dict(env, TPU_MINIMAX_M3_NORM_STACK="0"))
+    assert mkb_wsd.env_refusals(dict(env, TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS="shared+qkv"))

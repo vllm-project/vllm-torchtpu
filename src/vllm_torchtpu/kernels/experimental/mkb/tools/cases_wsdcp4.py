@@ -252,11 +252,13 @@ def mkb_ws_dcp4_srv(t, cfg):
         nxt_ops = dict(nw2=r("nw2"), wq=S("wq"), sq=r("sq"))
         tab = None if k["ar"] == "flat" else c32b_mb_tab.canonical_tab(k["ar"], n)
         period = ws_dcp4.Period(nl=nl, n=L // nl, rows0=tuple(K._row0(j) for j in range(nl)), sc_share=2)
-        q2, r2, kv, idx, sc, *ax = ws_dcp4.ws_dcp4_call(
-            plan, meta, o["qkv"], o["res"], o["cos_sin"], S("qkt"), kv, idx, sc, wo, so, me, dr, ep_ops,
-            nxt_ops, period=period, geom=dcp4_layer.Dcp4Geom(t=t, h=h), ep=ep, ar_tab=tab, ovl="a,b2,d",
-            interpret=cfg.interpret, aux_rows=aux, valid=jnp.int32(t), stage_pre=pre, ow_scoped=ows,
-            base=jnp.zeros((1,), I32))
+        q2, r2 = o["qkv"], o["res"]
+        for _call in range(int(os.environ.get("WSD_CALLS", "1"))):  # WSD_CALLS: the served step's repeated calls
+            q2, r2, kv, idx, sc, *ax = ws_dcp4.ws_dcp4_call(
+                plan, meta, q2, r2, o["cos_sin"], S("qkt"), kv, idx, sc, wo, so, me, dr, ep_ops,
+                nxt_ops, period=period, geom=dcp4_layer.Dcp4Geom(t=t, h=h), ep=ep, ar_tab=tab, ovl="a,b2,d",
+                interpret=cfg.interpret, aux_rows=aux, valid=jnp.int32(t), stage_pre=pre, ow_scoped=ows,
+                base=jnp.zeros((1,), I32))
         out = {"qkv": q2, "residual": r2, **({"aux": ax[0]} if ax else {})}
         return dict(zip(out, lax.optimization_barrier(tuple(out.values()))))
 

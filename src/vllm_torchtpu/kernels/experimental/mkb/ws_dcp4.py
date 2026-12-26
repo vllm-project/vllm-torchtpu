@@ -252,8 +252,14 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
     staged = [qkv0, cos_sin, partner, factors, plan.fold_src.reshape(-1, 1).astype(I32), plan.cand_pos,
               plan.local_page, plan.local_limit, plan.base, res0, mask]
     n_staged = len(staged)
-    ep_list = [ep_ops[k] for k in EP_NAMES]
-    nxt_list = [nxt_ops[k] for k in NXT_NAMES]
+    # EP_NAMES / NXT_NAMES entries may be per-layer lists (entry i = layer base + i, chosen per DMA like the caches;
+    # small rows [1, N]): the served per-layer weights read in place instead of stacked copies
+    w_lists = {k: list(d[k]) for d in (ep_ops, nxt_ops) for k in d if _listed(d[k])}
+    for k, v in w_lists.items():
+        assert len(v) == P.layers and k not in ("w13", "s13", "w2", "s2e", "moves"), (k, len(v), P)
+    ep_list = [x for k in EP_NAMES for x in (w_lists[k] if k in w_lists else [ep_ops[k]])]
+    nxt_list = [x for k in NXT_NAMES for x in (w_lists[k] if k in w_lists else [nxt_ops[k]])]
+    n_of = lambda k: len(w_lists[k]) if k in w_lists else 1  # noqa: E731
     caches_flat = [*kv, *idx, *sc] if listed else [kv, idx, sc]
     n_caches = len(caches_flat)
     any_ops = [*staged, plan.table, plan.attn_table, *hbm_caches(caches_flat, alias), qk_tab.astype(F32),
@@ -276,8 +282,8 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
         ow_h, os_h = take(n_ow), take(n_ow)
         if not ow_listed:
             ow_h, os_h = ow_h[0], os_h[0]
-        e = dict(zip(EP_NAMES, take(len(EP_NAMES))))
-        nx = dict(zip(NXT_NAMES, take(len(NXT_NAMES))))
+        e = {k: (take(n_of(k)) if k in w_lists else take(1)[0]) for k in EP_NAMES}
+        nx = {k: (take(n_of(k)) if k in w_lists else take(1)[0]) for k in NXT_NAMES}
         qkv_out, res_out = take(2)
         cache_r = take(n_caches) if alias else cache_in
         kv_r0, idx_r0, sc_r0 = cache_r[:n_kv], cache_r[n_kv:2 * n_kv], cache_r[2 * n_kv:]
@@ -450,9 +456,12 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
                                              x_buf=ow_v.bitcast(BF16).at[pl.ds(0, xr)] if borrow else None)
                 kern = functools.partial(parts.kern, routed=rhook)
                 vm = [xa_r, res_c[j % 2], None, None, mask_v] + [None] * 10
-                hb = [None, None, e["nw"].at[R("nw")], e["bias"].at[R("bias")], None, e["s1"].at[R("s1")],
-                      e["s2"].at[R("s2")], e["gate"].at[R("gate")], e["w1s"].at[R("w1s")], e["w2s"].at[R("w2s")],
-                      None, None, nx["nw2"].at[R("nw2")], nx["wq"].at[R("wq")], nx["sq"].at[R("sq")]]
+                def W(dct, k):  # the layer's ref: a stack row, or the layer's own array (per-layer list)
+                    if k in w_lists:
+                        return refswitch.SwitchRef(dct[k], lay - B)
+                    return dct[k].at[R(k)]
+                hb = [None, None, W(e, "nw"), W(e, "bias"), None, W(e, "s1"), W(e, "s2"), W(e, "gate"), W(e, "w1s"),
+                      W(e, "w2s"), None, None, W(nx, "nw2"), W(nx, "wq"), W(nx, "sq")]
                 ops = []
                 for i, (v, h) in enumerate(zip(vm, hb)):
                     if v is not None:

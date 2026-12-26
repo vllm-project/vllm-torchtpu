@@ -1144,6 +1144,11 @@ def aot_stage(model, vllm_config, a: dict, blocks: int, buckets=None) -> int:
             f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=tuple(in_specs), out_specs=out_specs,
                                       check_vma=False))
             comp = f.lower(*sds).compile()
+            if os.environ.get("ARM_FIXTURE_HLO_DUMP"):  # the compiled op's HLO (copy / temp hunting)
+                d_ = os.environ["ARM_FIXTURE_HLO_DUMP"]
+                os.makedirs(d_, exist_ok=True)
+                with open(os.path.join(d_, f"{short}_T{t}.hlo.txt"), "w") as fh:
+                    fh.write(comp.as_text())
             mem = comp.memory_analysis()
             info = f"temp {mem.temp_size_in_bytes / 2**20:.1f} MiB" if mem is not None else "no memory analysis"
             AOT_RESULTS.append((short, t, "COMPILE_OK", info))
