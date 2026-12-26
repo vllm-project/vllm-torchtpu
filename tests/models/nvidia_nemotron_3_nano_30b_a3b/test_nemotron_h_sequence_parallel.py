@@ -38,6 +38,8 @@ from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import (
 )
 
 TP, HIDDEN, VOCAB = 8, 64, 97
+# A vocab that splits evenly over the TP ranks, as the checkpoint's does.
+VOCAB_SHARDED = 128
 _RANK = 5
 
 
@@ -82,6 +84,11 @@ class _Model(torch.nn.Module, EagleModelMixin):
         super().__init__()
         g = torch.Generator().manual_seed(7)
         self.embed = torch.nn.Parameter(torch.randn(VOCAB, HIDDEN, generator=g))
+        # The whole table `arm` gathers from the ranks' shards.
+        self.embed_tokens = torch.nn.Module()
+        self.embed_tokens.register_buffer(
+            sequence_parallel.TABLE_ATTR, self.embed.detach(), persistent=False
+        )
         self.layers = torch.nn.ModuleList(_Layer(i) for i in range(layers))
         self.start_layer, self.end_layer = 0, layers
         self.norm_f = _Norm(99)
@@ -108,13 +115,28 @@ def _vllm_config(
     )
 
 
+def _armable_model(monkeypatch):
+    """A model whose backbone `arm` accepts: no norms to build ops for, and
+    an embedding whose table is already gathered (`_embed` stands in for the
+    embedding op)."""
+    monkeypatch.setattr(sequence_parallel, "_norms", lambda backbone: [])
+    monkeypatch.setattr(sequence_parallel, "_get_embed_op", lambda *a: "embed_op")
+    embed_tokens = SimpleNamespace(**{sequence_parallel.TABLE_ATTR: object()})
+    first = SimpleNamespace(norm=SimpleNamespace(variance_epsilon=1e-5))
+    return SimpleNamespace(
+        model=SimpleNamespace(
+            config=SimpleNamespace(hidden_size=HIDDEN),
+            layers=[first],
+            start_layer=0,
+            embed_tokens=embed_tokens,
+        )
+    )
+
+
 def _arm(monkeypatch, libtpu_args: str):
     monkeypatch.setenv("LIBTPU_INIT_ARGS", libtpu_args)
     monkeypatch.setattr(sequence_parallel.ir_ops, "tpu_rms_norm_selected", lambda: True)
-    monkeypatch.setattr(sequence_parallel, "_norms", lambda backbone: [])
-    model = SimpleNamespace(
-        model=SimpleNamespace(config=SimpleNamespace(hidden_size=HIDDEN))
-    )
+    model = _armable_model(monkeypatch)
     sequence_parallel.arm(object(), model, _vllm_config(), "mesh", TP, True)
 
 
@@ -127,10 +149,7 @@ def armed(monkeypatch):
     monkeypatch.setattr(nemotron_h, "get_pp_group", lambda: pp)
     monkeypatch.setenv("LIBTPU_INIT_ARGS", _flags())
     monkeypatch.setattr(sequence_parallel.ir_ops, "tpu_rms_norm_selected", lambda: True)
-    monkeypatch.setattr(sequence_parallel, "_norms", lambda backbone: [])
-    model = SimpleNamespace(
-        model=SimpleNamespace(config=SimpleNamespace(hidden_size=HIDDEN))
-    )
+    model = _armable_model(monkeypatch)
     sequence_parallel.arm(impl, model, _vllm_config(), "mesh", TP, True)
     yield impl
     sequence_parallel.disarm()
@@ -146,7 +165,15 @@ def _simulate_tp(monkeypatch, gathered: list):
         gathered.append(out)
         return torch.cat([out] * TP), new.reshape(partial.shape[0], -1)
 
+    def embed(ids, table, weight):
+        rows = table[ids].chunk(TP)[_RANK]
+        out = rows * torch.rsqrt(rows.pow(2).mean(-1, keepdim=True) + 1e-5) * weight
+        gathered.append(out)
+        return torch.cat([out] * TP), rows.reshape(ids.shape[0], -1)
+
     monkeypatch.setattr(sequence_parallel, "norm", norm)
+    armed = sequence_parallel._ARMED
+    monkeypatch.setattr(sequence_parallel, "_ARMED", armed._replace(embed_op=embed))
 
 
 def test_buckets_split_from_128_rows_per_rank(armed):
@@ -183,6 +210,11 @@ def test_without_both_sparse_cores_it_stays_off(monkeypatch, dropped):
         (_vllm_config(dtype=torch.float32), True, True),
         (_vllm_config(prompt_embeds=True), True, True),
         (_vllm_config(spec=object()), True, True),
+        (
+            SimpleNamespace(**vars(_vllm_config()), weight_transfer_config=object()),
+            True,
+            True,
+        ),
         (_vllm_config(), False, True),
         (_vllm_config(), True, False),
     ],
@@ -216,8 +248,9 @@ def test_only_buckets_whose_all_gather_the_sparse_cores_run_split(monkeypatch):
 
 
 def test_split_forward_matches_vllm_forward(monkeypatch, armed):
-    """Each rank holds its rows of the stock stream: layer norms on 1/TP of
-    the rows, the mixers on all of them, the final norm gathered."""
+    """Each rank holds its rows of the stock stream: its rows of the
+    embedding looked up in the whole table, layer norms on 1/TP of the rows,
+    the mixers on all of them, the final norm gathered."""
     gathered = []
     _simulate_tp(monkeypatch, gathered)
     model = _Model()
@@ -341,6 +374,140 @@ def test_norm_body_normalizes_each_ranks_rows_of_the_sum(with_residual):
         np.testing.assert_allclose(got[i], want, rtol=2e-2, atol=2e-2)
     got_rows = np.asarray(new_residual.astype(jnp.float32)).reshape(tokens, HIDDEN)
     np.testing.assert_allclose(got_rows, want_rows, rtol=3e-2, atol=0.1)
+
+
+def test_embed_body_looks_up_and_normalizes_each_ranks_rows():
+    """The real collective on an 8-device mesh: mesh index i looks up its own
+    tokens [i * T / n, (i + 1) * T / n) in the whole table, and every rank
+    ends with every rank's normed rows; the lookup is exact."""
+    if len(jax.devices()) < TP:
+        pytest.skip(f"needs {TP} devices, has {len(jax.devices())}")
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:TP]), ("ep",))
+    rows, eps = 16, 1e-5
+    tokens = rows * TP
+    rng = np.random.default_rng(0)
+    table = rng.standard_normal((VOCAB, HIDDEN)).astype(jnp.bfloat16)
+    ids = rng.integers(0, VOCAB, tokens).astype(np.int32)
+    weight = (rng.random(HIDDEN) + 0.5).astype(np.float32)
+    spec, rep = jax.sharding.PartitionSpec("ep"), jax.sharding.PartitionSpec()
+    body = jax.shard_map(
+        lambda *a: sequence_parallel._embed_body(*a, axis="ep", eps=eps, n=TP),
+        mesh=mesh,
+        in_specs=(rep, rep, rep),
+        out_specs=(spec, spec),
+        check_vma=False,
+    )
+    gathered, residual = jax.jit(body)(
+        jnp.asarray(ids), jnp.asarray(table), jnp.asarray(weight)
+    )
+
+    want_rows = np.asarray(table[ids], np.float64)
+    var = (want_rows**2).mean(-1, keepdims=True)
+    want = want_rows / np.sqrt(var + eps) * weight
+    got = np.asarray(gathered.astype(jnp.float32)).reshape(TP, tokens, HIDDEN)
+    for i in range(TP):
+        np.testing.assert_allclose(got[i], want, rtol=2e-2, atol=2e-2)
+    got_rows = np.asarray(residual.astype(jnp.float32)).reshape(tokens, HIDDEN)
+    np.testing.assert_array_equal(got_rows, want_rows)
+
+
+def _vocab_shard(rank: int, table: torch.Tensor):
+    lo, hi = rank * (VOCAB_SHARDED // TP), (rank + 1) * (VOCAB_SHARDED // TP)
+    return SimpleNamespace(
+        weight=table[lo:hi].clone(),
+        shard_indices=SimpleNamespace(org_vocab_start_index=lo, org_vocab_end_index=hi),
+        num_added_embeddings=0,
+        org_vocab_size=VOCAB_SHARDED,
+        register_buffer=lambda name, value, persistent: None,
+    )
+
+
+def test_the_whole_table_is_the_ranks_shards_in_vocab_order(monkeypatch):
+    """Whatever order the group lists its ranks in, the gathered table is
+    the shards in vocab order, and it is bf16 again after the trip as bytes."""
+    table = torch.randn(VOCAB_SHARDED, HIDDEN).to(torch.bfloat16)
+    order = [3, 0, 7, 1, 6, 2, 5, 4]  # group rank -> vocab shard
+    shards = [_vocab_shard(r, table) for r in order]
+    me = shards[1]
+
+    def gather_objects(out, obj, group):
+        for i, s in enumerate(shards):
+            lo = s.shard_indices.org_vocab_start_index
+            out[i] = (lo, s.shard_indices.org_vocab_end_index)
+
+    def gather(out, mine, group):
+        for i, s in enumerate(shards):
+            out[i].copy_(s.weight.view(torch.uint8))
+
+    kept = {}
+    me.register_buffer = lambda name, value, persistent: kept.update({name: value})
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_objects)
+    monkeypatch.setattr(torch.distributed, "all_gather", gather)
+
+    group = SimpleNamespace(world_size=TP, cpu_group=None)
+    sequence_parallel.replicate_embedding_table(me, group)
+
+    got = kept[sequence_parallel.TABLE_ATTR]
+    assert got.dtype == torch.bfloat16
+    torch.testing.assert_close(got, table, rtol=0, atol=0)
+
+
+def test_a_shard_with_padded_rows_is_not_gathered():
+    table = torch.zeros(VOCAB_SHARDED, HIDDEN, dtype=torch.bfloat16)
+    shard = _vocab_shard(0, table)
+    shard.weight = torch.zeros(VOCAB_SHARDED // TP + 4, HIDDEN, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="padded or added rows"):
+        sequence_parallel.replicate_embedding_table(shard, SimpleNamespace())
+
+
+@pytest.mark.parametrize(
+    ("padded", "quantized", "dp_vocab"),
+    [(True, False, False), (False, True, False), (False, False, True)],
+)
+def test_an_embedding_the_table_cannot_be_gathered_from_keeps_it_off(
+    monkeypatch, padded, quantized, dp_vocab
+):
+    """Every rank reads the same reason, so all of them decline before the
+    gather starts rather than some waiting in it."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
+
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", _flags())
+    monkeypatch.setattr(sequence_parallel.ir_ops, "tpu_rms_norm_selected", lambda: True)
+    model = _armable_model(monkeypatch)
+    embedding = SimpleNamespace(
+        quant_method=object() if quantized else UnquantizedEmbeddingMethod(),
+        num_embeddings_padded=VOCAB_SHARDED + (64 if padded else 0),
+        org_vocab_size=VOCAB_SHARDED,
+    )
+    if dp_vocab:
+        setattr(embedding, sequence_parallel.dp_vocab_parallel.DP_VOCAB_ATTR, True)
+    model.model.embed_tokens = embedding
+    monkeypatch.setattr(
+        sequence_parallel,
+        "replicate_embedding_table",
+        lambda *a: pytest.fail("gathered a table it cannot use"),
+    )
+
+    sequence_parallel.arm(object(), model, _vllm_config(), "mesh", TP, True)
+
+    assert not sequence_parallel.shards_rows(8192)
+
+
+def test_the_embedding_reads_the_whole_table_once_gathered(monkeypatch):
+    """Every bucket's lookup takes the whole table without a TP sum once
+    `arm` gathered it; before, vLLM's vocab-parallel embedding."""
+    monkeypatch.setattr(sequence_parallel, "_ORIGINAL_EMBED", lambda *a: "stock")
+    model = _Model()
+    ids = torch.tensor([3, 0, 96, 3])
+
+    got = sequence_parallel._embed_input_ids(model, ids)
+
+    torch.testing.assert_close(got, model.embed.detach()[ids])
+    del model.embed_tokens._buffers[sequence_parallel.TABLE_ATTR]
+    assert sequence_parallel._embed_input_ids(model, ids) == "stock"
 
 
 @pytest.mark.parametrize("with_residual", [False, True])

@@ -93,8 +93,16 @@ def _setup(monkeypatch, peers, *, max_num_seqs=MAX_SEQS, mesh_index=3):
         parallel_config=SimpleNamespace(pipeline_parallel_size=1),
         speculative_config=None,
     )
+    monkeypatch.setattr(sp, "_get_embed_op", lambda *args: "embed_op")
+    monkeypatch.setattr(sp, "_table_refusal", lambda embedding: None)
+    monkeypatch.setattr(sp, "replicate_embedding_table", lambda embedding, group: None)
     model = torch.nn.Module()
-    model.model = SimpleNamespace(config=SimpleNamespace(hidden_size=HIDDEN))
+    model.model = SimpleNamespace(
+        config=SimpleNamespace(hidden_size=HIDDEN),
+        layers=[SimpleNamespace(norm=SimpleNamespace(variance_epsilon=1e-5))],
+        start_layer=0,
+        embed_tokens=SimpleNamespace(),
+    )
     ranks = impl.setup(model, config, torch.device("cpu"))
     return impl, ranks
 
