@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TurboQuant KV-cache config helpers and sparse (DSA) MLA validation."""
+"""TurboQuant KV-cache config helpers for sparse (DSA) MLA and GQA."""
 
 from __future__ import annotations
 
@@ -19,10 +19,14 @@ from typing import Any
 
 import torch
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.dtype_utils import is_turboquant_kv_cache_dtype
 from vllm_torchtpu.layers.core import turboquant as tq
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def active_mla_turboquant_preset(
@@ -64,6 +68,64 @@ def _clear_boundary_skip_layers(cache_config: Any, model_config: Any) -> None:
             for layer in cache_config.kv_cache_dtype_skip_layers
             if layer not in boundary
         ]
+
+
+def check_turboquant_config(vllm_config: VllmConfig) -> None:
+    """Validate `--kv-cache-dtype turboquant_4bit_nc` for sparse MLA and GQA."""
+    cache_config = vllm_config.cache_config
+    preset = cache_config.cache_dtype.lower().strip()
+    model_config = vllm_config.model_config
+    if model_config is None:
+        raise NotImplementedError(
+            f"TurboQuant KV cache requires a model_config; got {preset!r}."
+        )
+    parallel = vllm_config.parallel_config
+    if parallel.prefill_context_parallel_size > 1:
+        raise NotImplementedError("TurboQuant KV cache does not support PCP.")
+    if parallel.decode_context_parallel_size > 1:
+        raise NotImplementedError("TurboQuant KV cache does not support DCP.")
+    _clear_boundary_skip_layers(cache_config, model_config)
+    if cache_config.kv_cache_dtype_skip_layers:
+        raise NotImplementedError(
+            "TurboQuant on TPU does not support kv_cache_dtype_skip_layers."
+        )
+
+    if model_config.use_mla:
+        check_turboquant_sparse_mla_config(vllm_config)
+        return
+
+    if preset not in tq.GQA_TURBOQUANT_PRESETS:
+        raise NotImplementedError(
+            f"TurboQuant on GQA models supports {tq.GQA_TURBOQUANT_PRESETS}, "
+            f"got {preset!r}."
+        )
+    if model_config.is_hybrid:
+        raise NotImplementedError(
+            "TurboQuant GQA Batched RPA does not support hybrid GDN+GQA models yet."
+        )
+    head_dims = {model_config.get_head_size()}
+    arch_config = getattr(model_config, "model_arch_config", None)
+    if arch_config is not None:
+        for i in range(arch_config.total_num_hidden_layers):
+            head_dims.add(arch_config[i].head_size)
+    bad_dims = [d for d in sorted(head_dims) if d < 128 or (d & (d - 1)) != 0]
+    if bad_dims:
+        raise NotImplementedError(
+            "TurboQuant GQA Batched RPA requires power-of-2 head_dim >= 128 "
+            f"on every attention layer, got head_dims={sorted(head_dims)}."
+        )
+    attn_backend = vllm_config.attention_config.backend
+    if attn_backend is None:
+        logger.info_once(
+            "TurboQuant on GQA models: setting --attention-backend CUSTOM "
+            "(Batched RPA)."
+        )
+        vllm_config.attention_config.backend = AttentionBackendEnum.CUSTOM
+    elif attn_backend != AttentionBackendEnum.CUSTOM:
+        raise NotImplementedError(
+            "TurboQuant on GQA models uses the CUSTOM (Batched RPA) attention "
+            f"backend; got --attention-backend {attn_backend.name}."
+        )
 
 
 def check_turboquant_sparse_mla_config(vllm_config: VllmConfig) -> None:
