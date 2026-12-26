@@ -76,13 +76,14 @@ all-reduces the sum (`tp_decode_moe_all_reduce`), its barrier round issued at
 entry beside the weight stream; the roundings and the f32 sum order of the
 routed partial and the all-reduce are those of the separate ops.
 On larger steps `LayerForward` reads the copy too, in the MoE layers
-`decode_experts.HOT_EXPERTS` lists, for the three experts the step's tokens
-pick most (`hot_experts_of`; `NEMOTRON_H_TP_HOT_EXPERTS` sets one count for
-every layer, 0 turns it off): every rank runs those experts on its slice
-densely over all tokens, beside the shared expert, and the EP path skips
-their pairs. On random-token prompts single experts take more of a layer's
-routed rows than an EP rank's mean share, which no placement of whole experts
-can spread, and the EP rank holding one sets the layer's TP all-reduce.
+`decode_experts.HOT_EXPERTS` lists, for the three experts listed there (the
+most-picked on the bench's prompts; `NEMOTRON_H_TP_HOT_EXPERTS=N` runs each
+step's N most-picked in every layer instead, 0 turns it off): every rank runs
+those experts on its slice densely over all tokens, beside the shared expert,
+and the EP path skips their pairs. On random-token prompts single experts take
+more of a layer's routed rows than an EP rank's mean share, which no placement
+of whole experts can spread, and the EP rank holding one sets the layer's TP
+all-reduce.
 
 `adapter/` and `kernels/` are hashed into the TPU compile-cache key, so an edit
 to the traced code there recompiles.

@@ -158,8 +158,17 @@ def test_ep_equal_to_tp_is_eligible(tp8):
     assert decode_experts.eligible(_layer(), WORLD) is None
 
 
+Hot = decode_experts.Hot
+
+
 @pytest.mark.parametrize(
-    ("layer", "env", "hot"), [(15, None, 3), (1, None, 0), (1, 2, 2), (15, 0, 0)]
+    ("layer", "env", "hot"),
+    [
+        (15, None, Hot(slots=(88, 26, 81))),
+        (1, None, Hot()),
+        (1, 2, Hot(pick=2)),
+        (15, 0, Hot(pick=0)),
+    ],
 )
 def test_the_hot_experts_come_from_the_table_unless_the_env_sets_them(
     monkeypatch, layer, env, hot
@@ -169,6 +178,27 @@ def test_the_hot_experts_come_from_the_table_unless_the_env_sets_them(
         layer_name=f"model.layers.{layer}.mixer.experts", global_num_experts=128
     )
     assert decode_experts.hot_experts_for(experts) == hot
+
+
+def test_the_table_experts_take_the_slots_the_placement_gave_them(monkeypatch):
+    from vllm_torchtpu.layers.adapter import expert_placement
+
+    monkeypatch.setattr(decode_experts.envs, "NEMOTRON_H_TP_HOT_EXPERTS", None)
+    experts = SimpleNamespace(
+        layer_name="model.layers.15.mixer.experts", global_num_experts=128
+    )
+    # Slot s holds expert 127 - s.
+    setattr(experts, expert_placement.EXPERT_ORDER_ATTR, tuple(range(127, -1, -1)))
+    assert decode_experts.hot_experts_for(experts) == Hot(slots=(39, 101, 46))
+
+
+def test_table_experts_past_the_layers_experts_are_refused(monkeypatch):
+    monkeypatch.setattr(decode_experts.envs, "NEMOTRON_H_TP_HOT_EXPERTS", None)
+    experts = SimpleNamespace(
+        layer_name="model.layers.15.mixer.experts", global_num_experts=64
+    )
+    with pytest.raises(ValueError, match="which has 64"):
+        decode_experts.hot_experts_for(experts)
 
 
 def test_more_hot_experts_than_the_layer_has_are_refused(monkeypatch):
@@ -364,13 +394,33 @@ def test_hot_experts_are_the_most_picked():
 def test_on_tied_counts_the_ep_op_drops_the_experts_the_copy_runs():
     # Round robin: every expert takes 12 picks, so top_k breaks the tie.
     flat = jnp.asarray(np.arange(64 * 3).reshape(64, 3) % 16, jnp.int32)
+    hot = decode_experts.hot_ids(Hot(pick=3), flat, 16)
     ids = np.asarray(decode_experts.hot_experts_of(flat, 16, 3))
-    dropped = np.asarray(decode_experts.drop_hot_experts(flat, 16, 3)) == 16
+    dropped = np.asarray(decode_experts.drop_experts(flat, hot, 16)) == 16
     np.testing.assert_array_equal(dropped, np.isin(np.asarray(flat), ids))
     assert dropped.sum() == 3 * 12
 
 
-def test_the_ep_op_skips_the_pairs_of_the_hot_experts(monkeypatch):
+def test_fixed_and_picked_ids_drop_and_weigh_the_same_pairs():
+    ids = _skewed_ids(64)
+    weights = jnp.asarray(np.random.default_rng(2).random((64, 3)), jnp.bfloat16)
+    picked = decode_experts.hot_ids(Hot(pick=2), ids, 16)
+    assert list(np.asarray(picked)) == [5, 9]
+    np.testing.assert_array_equal(
+        np.asarray(decode_experts.drop_experts(ids, (5, 9), 16)),
+        np.asarray(decode_experts.drop_experts(ids, picked, 16)),
+    )
+    got = np.asarray(decode_experts.hot_weights(weights, ids, (5, 9)))
+    want = [np.where(np.asarray(ids) == e, np.asarray(weights, np.float32), 0).sum(1)
+            for e in (5, 9)]  # fmt: skip
+    np.testing.assert_array_equal(got, np.stack(want, axis=1))
+    np.testing.assert_array_equal(
+        got, np.asarray(decode_experts.hot_weights(weights, ids, picked))
+    )
+
+
+@pytest.mark.parametrize("hot", [Hot(pick=2), Hot(slots=(9, 5))])
+def test_the_ep_op_skips_the_pairs_of_the_hot_experts(monkeypatch, hot):
     seen = {}
 
     def ep(hidden, w1, w2, *args, **kwargs):
@@ -384,12 +434,14 @@ def test_the_ep_op_skips_the_pairs_of_the_hot_experts(monkeypatch):
 
     decode_experts._moe(
         jnp.zeros((128, 4)), None, None, tp_w1, None, None, ids, None,
-        **{**STATIC, "decode_in_layer_op": True, "hot_experts": 2},
+        **{**STATIC, "decode_in_layer_op": True, "hot": hot},
     )  # fmt: skip
 
-    hot = np.isin(np.asarray(ids), [5, 9])
-    np.testing.assert_array_equal(np.asarray(seen["ids"]) == 16, hot)
-    np.testing.assert_array_equal(np.asarray(seen["ids"])[~hot], np.asarray(ids)[~hot])
+    dropped = np.isin(np.asarray(ids), [5, 9])
+    np.testing.assert_array_equal(np.asarray(seen["ids"]) == 16, dropped)
+    np.testing.assert_array_equal(
+        np.asarray(seen["ids"])[~dropped], np.asarray(ids)[~dropped]
+    )
 
 
 def test_the_ranks_partials_sum_to_the_scaled_hot_experts():
@@ -408,6 +460,7 @@ def test_the_ranks_partials_sum_to_the_scaled_hot_experts():
     shared_down = (torch.randn(WORLD, shared, hidden) * 0.1).to(bf16)
     ids = _skewed_ids(rows, experts)
     hot = jnp.asarray([5, 9], jnp.int32)
+    taken = [5, 9]
     weights = jnp.asarray(np.random.default_rng(1).random((rows, 3)), jnp.bfloat16)
 
     def j(t):
@@ -421,8 +474,8 @@ def test_the_ranks_partials_sum_to_the_scaled_hot_experts():
             j(x),
             j(shared_up[i]),
             j(shared_down[i]),
-            j(ups[i]),
-            j(downs[i]),
+            j(ups[i][taken]),
+            j(downs[i][taken]),
             weights,
             ids,
             hot,
@@ -441,30 +494,38 @@ def test_the_ranks_partials_sum_to_the_scaled_hot_experts():
     np.testing.assert_allclose(got, want, atol=2e-2 * np.abs(want).max())
 
 
-def test_the_layer_body_adds_the_hot_experts_to_the_shared_expert(monkeypatch):
+@pytest.mark.parametrize("fixed", [False, True])
+def test_the_layer_body_adds_the_hot_experts_to_the_shared_expert(monkeypatch, fixed):
     """Steps the copy's decode kernel does not take add the hot experts'
     partial (stubbed to 0.25) in place of the shared expert's (stubbed to
-    0.5), then combine and all-reduce as without them."""
+    0.5), then combine and all-reduce as without them; the fixed or picked
+    experts' slices come from the copy."""
     calls = []
     _stub_layer_kernels(monkeypatch, calls)
 
-    def hot(x, up_t, down, w1, w2, weights, topk_ids, ids, *, scale):
-        calls.append(("hot", list(np.asarray(ids)), scale))
+    def hot_fn(x, up_t, down, up, dn, weights, topk_ids, ids, *, scale):
+        calls.append(("hot", list(np.asarray(ids)), scale, up, dn))
         return jnp.full(x.shape, 0.25, x.dtype)
 
-    monkeypatch.setattr(decode_experts, "shared_and_hot_experts", hot)
+    monkeypatch.setattr(decode_experts, "shared_and_hot_experts", hot_fn)
     rows, hidden = 128, 2688
     x = jnp.zeros((rows, hidden), jnp.bfloat16)
     shared_up = jnp.zeros((hidden, 464), jnp.bfloat16)
     routed = jnp.full((rows, hidden), 2.0, jnp.bfloat16)
+    copy_up = jnp.arange(16.0).reshape(16, 1, 1)
+    copy_down = -copy_up
+    hot = Hot(slots=(5, 9)) if fixed else Hot(pick=2)
 
     out = decode_experts._layer_body(
-        x, jnp.zeros((16, 1, 1)), None, None, _skewed_ids(rows), shared_up,
-        shared_up.T, routed, None, axis="ep", n=WORLD, max_rows=32, tile=16,
-        scale=2.5, hot_experts=2,
+        x, copy_up, copy_down, None, _skewed_ids(rows), shared_up, shared_up.T,
+        routed, None, axis="ep", n=WORLD, max_rows=32, tile=16, scale=2.5,
+        hot=hot,
     )  # fmt: skip
 
-    assert calls[0] == ("hot", [5, 9], 2.5)
+    kind, ids, scale, up, dn = calls[0]
+    assert (kind, list(map(int, ids)), scale) == ("hot", [5, 9], 2.5)
+    np.testing.assert_array_equal(np.asarray(up), np.asarray(copy_up)[[5, 9]])
+    np.testing.assert_array_equal(np.asarray(dn), np.asarray(copy_down)[[5, 9]])
     np.testing.assert_array_equal(np.asarray(out, np.float32), 0.25 + 2.5 * 2.0)
     assert calls[-1][0] == "reduce"
 
@@ -529,7 +590,10 @@ class _Runner:
 
     def __init__(self, **overrides):
         layer = SimpleNamespace(
-            **{decode_experts.OP_ATTR: "op"},
+            **{
+                decode_experts.OP_ATTR: "op",
+                decode_experts.HOT_ATTR: Hot(slots=(88, 26, 81)),
+            },
             layer_name="model.layers.15.mixer.experts",
             global_num_experts=128,
         )
@@ -594,10 +658,10 @@ def test_arming_serves_layers_with_the_copy_through_the_layer_forward(monkeypatc
         "ep_op",
         "rank",
     )
-    hot = decode_experts.HOT_EXPERTS[15]
+    hot = Hot(slots=(88, 26, 81))
     # The partial op is built after every reducing one.
     assert built == [
-        ("ep", {**STATIC_ARGS, "decode_in_layer_op": True, "hot_experts": hot}),
+        ("ep", {**STATIC_ARGS, "decode_in_layer_op": True, "hot": hot}),
         ("layer", ("mesh", WORLD, 32, 16, 2.5, hot), True),
         ("layer", ("mesh", WORLD, 32, 16, 2.5, hot), False),
     ]

@@ -797,9 +797,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # costs every rank 1/n of the expert over all of the step's tokens, and
     # takes its routed rows off the EP rank that holds it: it pays when single
     # experts take more of a step's tokens than an EP rank's mean share of the
-    # routed rows, as on random-token prompts. Unset, each layer takes its
-    # entry in decode_experts.HOT_EXPERTS (fitted with the shipped placement
-    # table); a value applies to every MoE layer, 0 turns it off.
+    # routed rows, as on random-token prompts. Unset, each layer runs the
+    # experts its entry in decode_experts.HOT_EXPERTS lists (fitted with the
+    # shipped placement table); a value N runs each step's N most-picked
+    # experts in every MoE layer instead, 0 turns it off.
     "NEMOTRON_H_TP_HOT_EXPERTS": env_optional_nonnegative_int(
         "NEMOTRON_H_TP_HOT_EXPERTS"
     ),
