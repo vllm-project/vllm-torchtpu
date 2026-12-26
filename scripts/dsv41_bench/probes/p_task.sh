@@ -29,6 +29,8 @@ health() {  # health <port> <minutes>
   for _ in $(seq $(( $2 * 6 ))); do
     curl -sf "localhost:$1/health" > /dev/null && return 0
     kill -0 "$SERVER" 2>/dev/null || return 1
+    # The API servers can outlive a dead engine by 20 min.
+    grep -q "EngineCore failed to start" "$OUT/p_server.log" 2>/dev/null && return 1
     sleep 10
   done
   return 1
@@ -78,20 +80,26 @@ set -a; . "$H/p.env"; set +a
 setsid bash "$H/mem_sample.sh" "$OUT/mem.tsv" < /dev/null > /dev/null 2>&1 &
 SAMPLER=$!
 
-start_p() {  # start_p <host tier bytes per engine>
+# torch_tpu picks its rank ports in the ephemeral range long before the ranks bind them, so another
+# process can take one ("Failed to start the gRPC server"). These sit below that range.
+TORCH_TPU_SLICEBUILDER_ADDRESSES=$(printf 'localhost:%s,' {15500..15507})
+export TORCH_TPU_SLICEBUILDER_ADDRESSES=${TORCH_TPU_SLICEBUILDER_ADDRESSES%,}
+
+start_p() {
   export KV_TRANSFER_CONFIG
-  KV_TRANSFER_CONFIG="$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer","kv_port":14579},{"kv_connector":"TPUHostPrefixConnector","kv_connector_module_path":"vllm_torchtpu.offload.host_prefix_connector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":%d,"host_block_bytes":424960,"lazy_offload":true}}]}}' "$1")"
-  log "P start: host tier $(( $1 * 8 >> 30 )) GiB per host"
-  setsid bash "$P/start_1p1d_epic.sh" prefill >> "$OUT/p_server.log" 2>&1 &
+  KV_TRANSFER_CONFIG="$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer","kv_port":14579},{"kv_connector":"TPUHostPrefixConnector","kv_connector_module_path":"vllm_torchtpu.offload.host_prefix_connector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":%d,"host_block_bytes":424960,"lazy_offload":true}}]}}' "$HOST_TIER_BYTES")"
+  log "P start: host tier $(( HOST_TIER_BYTES * 8 >> 30 )) GiB per host"
+  setsid bash "$P/start_1p1d_epic.sh" prefill > "$OUT/p_server.log" 2>&1 &
   SERVER=$!
   health 8100 45
 }
 P_HOSTS=
 if [[ ${P_SERVE:-1} == 1 ]]; then
-  if ! start_p "$HOST_TIER_BYTES"; then
-    log "P failed at the full host tier; retrying at the fallback"
-    stop "$SERVER"; free_tpu
-    start_p "$HOST_TIER_FALLBACK_BYTES" || { log "P failed to start"; exit 4; }
+  # Never at a smaller host tier: that P hits less and would score a different setup (s224b: -13%).
+  if ! start_p; then
+    log "P failed to start; retrying once"
+    mv "$OUT/p_server.log" "$OUT/p_server_1.log"; stop "$SERVER"; free_tpu
+    start_p || { log "P failed to start"; exit 4; }
   fi
   put p_ready "$(date -u +%FT%TZ)"; log "P ready"; P_HOSTS=$POD_IP
 fi
