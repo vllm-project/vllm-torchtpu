@@ -109,6 +109,7 @@ from vllm.v1.core.sched.request_queue import (
     RequestQueue,
     SchedulingPolicy,
 )
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -305,6 +306,8 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
     _unfinished_running_key: float = math.inf
     _step_reserve_key: dict[str, float] | None = None
     _blocked_behind_running: int = 0
+    _start_blocked: list[Request] | None = None
+    _unprobed_passes: int = 0
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -547,14 +550,7 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
                         if not load_budget.try_admit(r.request_id, cost_blocks):
                             continue
                     if async_loads:
-                        step_cache = self._paw_step_has_ext
-                        if step_cache is not None:
-                            is_async_ext = step_cache.get(r.request_id) is True
-                        else:
-                            is_async_ext = (
-                                self._paw_max_probes_per_step <= 0
-                                or self._paw_step_probes < self._paw_max_probes_per_step
-                            )
+                        is_async_ext = True
                 elif load_budget is not None:
                     load_budget.clear_if_head(r.request_id)
             admissible.append((rank, warmth, r, is_async_ext))
@@ -654,6 +650,8 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             self.prefill_capacity_bound = False
         self._running_tokens = 0
         self._unfinished_running_key = math.inf
+        self._start_blocked = []
+        self._unprobed_passes = 0
         self._in_schedule = True
         try:
             output = super().schedule(defer)
@@ -662,6 +660,13 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             self._unfinished_running_key = math.inf
             if spacing:
                 self.prefill_capacity_bound = capacity_bound
+        if self._start_blocked:
+            # Guard-blocked rows were held for budget, not deferred: restore
+            # vLLM's capacity-bound and waiting-queue signals.
+            self.deferred_waiting.difference_update(self._start_blocked)
+            if not spacing:
+                _, num_waiting = self.get_request_counts()
+                self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
         if not defer:
             self._update_starved(prefilling, output)
         self._account(output, decoding, spacing)
@@ -837,6 +842,9 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
                 self._window_is_async[:room],
             )
         )
+        cap = self.scheduler_config.long_prefill_token_threshold
+        if cap > 0:
+            admissible = [(k, min(c, cap), a) for k, c, a in admissible]
         reserve = {}
         for r in prefilling:
             if self._starved.get(r.request_id, 0) >= self.max_starved_steps:
@@ -854,7 +862,11 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         return (
             request.request_id == self._rescue_id
             or (head is not None and head[0] == request.request_id)
-            or self._is_aged(request)
+            # Only window rows have a reserve sized for them.
+            or (
+                request.request_id in (self._step_reserve_key or {})
+                and self._is_aged(request)
+            )
         )
 
     def _may_start_async_external_load(self, request: Request) -> bool:
@@ -872,7 +884,8 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         O(1) for both in-window and out-of-window requests (never probes the
         queue tail outside ``self.WINDOW``). Consistent with ``_plan_reserve``
         and ``PrefixAwareScheduler``'s in-flight load cap, only window entries
-        recognized as async external loads bypass this fast-path gate.
+        recognized as async external loads bypass this fast-path gate (capped
+        when ``paw_max_probes_per_step > 0`` to avoid tail live-lookup storms).
         """
         if not self._in_schedule or self._unfinished_running_key >= math.inf:
             return False
@@ -884,7 +897,14 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         req_key = keys[request.request_id]
         if req_key == -math.inf or req_key < self._unfinished_running_key:
             return False
-        return not self._may_start_async_external_load(request)
+        if not self._may_start_async_external_load(request):
+            return True
+        if self._paw_max_probes_per_step <= 0 or request.request_id in (
+            self._paw_step_has_ext or {}
+        ):
+            return False
+        self._unprobed_passes += 1
+        return self._unprobed_passes > self._paw_max_probes_per_step
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         if self._blocked_by_unfinished_running(request):
@@ -892,6 +912,12 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
                 self._settle_pending_charge()
             if not self._is_waiting_blocked(request):
                 self._blocked_behind_running += 1
+                if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                    # Finalize landed KV loads so cached blocks become visible
+                    # to siblings and failed-load blocks are freed promptly.
+                    Scheduler._handle_blocked_waiting_request(self, request)
+                if self._start_blocked is not None:
+                    self._start_blocked.append(request)
             return False
         return super()._handle_blocked_waiting_request(request)
 
@@ -928,6 +954,8 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
             req_key = keys.get(request.request_id) if keys is not None else None
             if req_key is None:
                 self._blocked_behind_running += 1
+                if self._start_blocked is not None:
+                    self._start_blocked.append(request)
                 return 0
             if req_key > -math.inf:
                 actual_cold = float(max(request.num_tokens - num_computed_tokens, 1))
@@ -936,6 +964,8 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
                 )
                 if max(req_key, actual_key) >= self._unfinished_running_key:
                     self._blocked_behind_running += 1
+                    if self._start_blocked is not None:
+                        self._start_blocked.append(request)
                     return 0
         if (
             self._in_schedule
@@ -969,11 +999,19 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         self, prefilling: list[Request], output: SchedulerOutput
     ) -> None:
         progress = self.cache_config.block_size
+        stranded = bool(self._start_blocked) and (
+            self.max_num_scheduled_tokens - output.total_num_scheduled_tokens
+            >= progress
+        )
         starved = {}
         for r in prefilling:
             n = output.num_scheduled_tokens.get(r.request_id, 0)
             if r.is_prefill_chunk and n < progress:
-                starved[r.request_id] = self._starved.get(r.request_id, 0) + 1
+                starved[r.request_id] = (
+                    self.max_starved_steps
+                    if stranded and self._reserve.get(r.request_id)
+                    else self._starved.get(r.request_id, 0) + 1
+                )
         self._starved = starved
 
     def _account(self, output: SchedulerOutput, decoding: bool, spacing: bool) -> None:

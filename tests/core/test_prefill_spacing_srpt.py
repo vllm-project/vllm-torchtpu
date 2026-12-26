@@ -1676,3 +1676,273 @@ def test_start_guard_exempts_rescued_preempted_request(
     out_res = s_res.schedule()
     assert s_res._rescue_id == "pre_res"
     assert "pre_res" in out_res.num_scheduled_tokens
+
+
+def test_start_guard_finalizes_landed_remote_kv_loads_when_blocked(
+    model_config, monkeypatch, clock
+):
+    """A landed WAITING_FOR_REMOTE_KVS request blocked behind an unfinished
+    running chunk must still finalize via Scheduler._handle_blocked_waiting_request
+    so its loaded HBM blocks become cacheable (and failed loads free blocks)."""
+    s, h = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=0.0,
+        max_num_batched_tokens=64,
+        max_num_seqs=16,
+        num_blocks=256,
+        sync=False,
+        additional_config={"paw_external_weight": 0.9},
+    )
+    conn = _make_ext_connector({"landed_big": 64, "ext_trig": 160})
+    s.connector = conn  # type: ignore[assignment]
+    s._paw_probe = conn
+
+    # Launch landed_big as an async external load (64 ext tokens, 536 cold).
+    s.add_request(_req("landed_big", 600, h, 1, T0))
+    s.schedule()
+    req_landed = s.requests["landed_big"]
+    assert req_landed.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+    # Start a shorter running chunk (256 -> 192 left < 536 cold of landed_big).
+    s.add_request(_req("running_mid", 256, h, 2, T0))
+    s.schedule()
+
+    # Mark landed_big finished receiving and trigger a 1-token reserve on running_mid.
+    s.finished_recving_kv_req_ids.add("landed_big")
+    s.add_request(_req("ext_trig", 176, h, 3, T0))
+    out = s.schedule()
+    assert out.num_scheduled_tokens == {"running_mid": 63}
+    assert "landed_big" not in out.num_scheduled_tokens
+    # Finalized even though blocked: promoted to WAITING and removed from finished set.
+    assert req_landed.status == RequestStatus.WAITING
+    assert "landed_big" not in s.finished_recving_kv_req_ids
+    assert req_landed.num_computed_tokens == 64
+
+
+def test_start_guard_restores_deferred_waiting_and_capacity_bound(
+    model_config, monkeypatch, clock
+):
+    """Rows blocked by the start guard must not remain in deferred_waiting or
+    falsely clear prefill_capacity_bound."""
+    s, h = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=0.0,
+        max_num_batched_tokens=64,
+        max_num_seqs=16,
+        num_blocks=256,
+        sync=False,
+        additional_config={"paw_external_weight": 0.9},
+    )
+    conn = _make_ext_connector({"ext1": 160})
+    s.connector = conn  # type: ignore[assignment]
+    s._paw_probe = conn
+    s.add_request(_req("running_big", 256, h, 1, T0))
+    s.schedule()
+    s.add_request(_req("ext1", 176, h, 2, T0))
+    cold = _req("cold_wait", 600, h, 3, T0)
+    s.add_request(cold)
+
+    out = s.schedule()
+    assert out.num_scheduled_tokens == {"running_big": 63}
+    assert cold not in s.deferred_waiting
+    assert s.prefill_capacity_bound is True
+
+
+def test_start_guard_caps_unprobed_live_lookups_under_probe_cap(
+    model_config, monkeypatch, clock
+):
+    """With paw_max_probes_per_step > 0, unprobed window rows must reserve 1
+    token as async candidates and cap live connector lookups per step."""
+    s, h = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=0.0,
+        max_num_batched_tokens=64,
+        max_num_seqs=16,
+        num_blocks=512,
+        sync=False,
+        additional_config={
+            "paw_external_weight": 0.9,
+            "paw_max_probes_per_step": 2,
+            "paw_window": 256,
+        },
+    )
+    conn = _make_ext_connector({"ext0": 160})
+    s.connector = conn  # type: ignore[assignment]
+    s._paw_probe = conn
+    s.add_request(_req("running_big", 256, h, 1, T0))
+    s.schedule()
+    s.add_request(_req("ext0", 176, h, 2, T0))
+    for i in range(25):
+        s.add_request(_req(f"cold_{i}", 600 + i, h, 10 + i, T0))
+
+    conn.matched_reqs.clear()
+    out = s.schedule()
+    # running_big keeps 63/64 (not cut to 0) and live lookups are capped at <= 3.
+    assert out.num_scheduled_tokens == {"running_big": 63}
+    assert len(conn.matched_reqs) <= 3
+
+
+def test_start_guard_releases_starved_chunk_when_reserved_budget_is_stranded(
+    model_config, monkeypatch, clock
+):
+    """When a hidden-hit async connector returns peek=0 so _plan_reserve cuts
+    the running chunk to 0, _update_starved accelerates release on the next step."""
+    s, h = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=0.0,
+        max_num_batched_tokens=64,
+        max_num_seqs=16,
+        num_blocks=256,
+        sync=False,
+        additional_config={"paw_external_weight": 0.9},
+    )
+    # peek returns 0 (hidden hit), live lookup returns async external load!
+    conn = _make_ext_connector({}, live_ext_by_req={"hidden_ext": 64})
+    s.connector = conn  # type: ignore[assignment]
+    s._paw_probe = conn
+    s.add_request(_req("running_big", 256, h, 1, T0))
+    s.schedule()
+    s.add_request(_req("hidden_ext", 80, h, 2, T0))
+    s.add_request(_req("cold_wait", 600, h, 3, T0))
+    out1 = s.schedule()
+    assert out1.num_scheduled_tokens == {}
+    # Stranded budget accelerated starved to max_starved_steps -> step 2 runs!
+    assert s._starved.get("running_big") == s.max_starved_steps
+    out2 = s.schedule()
+    assert out2.num_scheduled_tokens == {"running_big": 64}
+
+
+def test_start_guard_caps_reserve_by_threshold_and_ignores_nonbinding_reserve(
+    model_config, monkeypatch, clock
+):
+    """_plan_reserve caps each waiting prompt's reserve at
+    long_prefill_token_threshold, and a non-binding reserve must not block a
+    longer waiting prompt from filling leftover threshold-capped budget."""
+    s, h = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=0.0,
+        max_num_batched_tokens=64,
+        long_prefill_token_threshold=16,
+        max_num_seqs=16,
+        num_blocks=256,
+        sync=True,
+    )
+    s.add_request(_req("r_big", 256, h, 1, T0))
+    assert s.schedule().num_scheduled_tokens == {"r_big": 64}  # 192 left
+    # w_mid (128 < 192) would reserve 128 without threshold cap, cutting r_big
+    # to 0; capped at 16, r_big keeps 16 (non-binding) and w_long packs too!
+    s.add_request(_req("w_mid", 128, h, 2, T0))
+    s.add_request(_req("w_long", 600, h, 3, T0))
+    out = s.schedule()
+    assert out.num_scheduled_tokens == {"r_big": 16, "w_mid": 16, "w_long": 16}
+
+
+def test_start_guard_blocks_out_of_window_aged_prompt(model_config, monkeypatch, clock):
+    """Out-of-window aged rows are not exempt (no reserve was sized for them)."""
+    from vllm_torchtpu.core import prefix_aware_scheduler as pas
+
+    monkeypatch.setattr(
+        pas, "time", SimpleNamespace(time=lambda: clock.t, monotonic=time.monotonic)
+    )
+    s, h = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=0.0,
+        max_num_batched_tokens=64,
+        max_num_seqs=16,
+        num_blocks=256,
+        sync=False,
+        additional_config={
+            "paw_external_weight": 0.9,
+            "paw_window": 2,
+            "paw_max_wait_s": 10,
+        },
+    )
+    conn = _make_ext_connector({"ext1": 160})
+    s.connector = conn  # type: ignore[assignment]
+    s._paw_probe = conn
+    s.add_request(_req("running_big", 256, h, 1, T0))
+    s.schedule()
+    s.add_request(_req("ext1", 176, h, 2, T0))
+    s.add_request(_req("in_win_cold", 600, h, 3, T0))
+    # 3rd request sits outside paw_window=2 despite being aged.
+    s.add_request(_req("out_win_aged", 600, h, 4, T0 - 20.0))
+    out = s.schedule()
+    assert out.num_scheduled_tokens == {"running_big": 63}
+    assert "out_win_aged" not in out.num_scheduled_tokens
+
+
+def test_start_guard_uses_min_key_across_multiple_cut_chunks(
+    model_config, monkeypatch, clock
+):
+    """Two cut running chunks enforce the minimum cut key (blocking a waiting
+    row whose key sits between them)."""
+    s2, h2 = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=0.0,
+        max_num_batched_tokens=64,
+        max_num_seqs=16,
+        num_blocks=256,
+        sync=False,
+        additional_config={"paw_external_weight": 0.9},
+    )
+    conn2 = _make_ext_connector({"ext2": 160})
+    s2.connector = conn2  # type: ignore[assignment]
+    s2._paw_probe = conn2
+    s2.add_request(_req("r_short", 192, h2, 1, T0))
+    s2.add_request(_req("r_long", 332, h2, 2, T0))
+    s2.schedule()  # admits r_short (64 -> 128 left)
+    r_long = s2.requests["r_long"]
+    s2.waiting.remove_request(r_long)
+    r_long.status = RequestStatus.RUNNING
+    r_long.num_computed_tokens = 32
+    r_long.is_prefill_chunk = True
+    s2.running.append(r_long)  # 300 left
+    s2.add_request(_req("ext2", 176, h2, 3, T0))
+    s2.add_request(_req("between", 200, h2, 4, T0))
+    out2 = s2.schedule()
+    assert out2.num_scheduled_tokens == {"r_short": 63}
+    assert "between" not in out2.num_scheduled_tokens
+
+
+def test_start_guard_probed_cold_short_request_keeps_full_reserve_at_probe_cap(
+    model_config, monkeypatch, clock
+):
+    """When paw_max_probes_per_step=1 is exhausted by probing a single cold
+    short prompt (without an in-flight load cap), its confirmed-miss result
+    stays cached in _paw_step_has_ext so it reserves all 48 tokens, not 1."""
+    s, h = _build(
+        model_config,
+        monkeypatch,
+        srpt=True,
+        aging=0.0,
+        max_num_batched_tokens=64,
+        max_num_seqs=16,
+        num_blocks=256,
+        sync=False,
+        additional_config={
+            "paw_external_weight": 0.9,
+            "paw_max_probes_per_step": 1,
+        },
+    )
+    conn = _make_ext_connector({})
+    s.connector = conn  # type: ignore[assignment]
+    s._paw_probe = conn
+    s.add_request(_req("running_big", 256, h, 1, T0))
+    s.schedule()
+    s.add_request(_req("short_cold", 48, h, 2, T0))
+    out = s.schedule()
+    assert out.num_scheduled_tokens == {"running_big": 16, "short_cold": 48}

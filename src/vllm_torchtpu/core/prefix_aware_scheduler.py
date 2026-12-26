@@ -505,11 +505,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
             else:
                 local_ext = 0
                 remote_ext = 0
-        if (
-            self._has_inflight_load_cap()
-            and self._paw_step_has_ext is not None
-            and not deferred
-        ):
+        if self._paw_step_has_ext is not None and not deferred:
             self._paw_step_has_ext[request.request_id] = (local_ext + remote_ext) > 0
         return local, local_ext, remote_ext
 
