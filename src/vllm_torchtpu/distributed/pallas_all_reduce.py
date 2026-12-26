@@ -724,10 +724,48 @@ def _make_group_op(mesh, stride: int, gather: bool):
     return op
 
 
+def _make_lane_op(mesh, lane: int):
+    """(local [m, wl], shared [m, ws], rank) -> (local_all [lane, m, wl],
+    shared_all [n, m, ws]) (`kernel.lane_gather`)."""
+    axis = mesh.axis_names[0]
+    n = int(mesh.size)
+    specs = (P(axis), P(axis), P(axis))
+    sharded = jax.shard_map(
+        lambda loc, sh, rank: kernel.lane_gather(loc, sh, rank, n, lane),
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=(P(axis), P(axis)),
+        check_vma=False,
+    )
+
+    def fn(loc: jax.Array, sh: jax.Array, rank: jax.Array) -> tuple[jax.Array, jax.Array]:
+        args = (loc, sh, rank)
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, sp)) for a, sp in zip(args, specs))
+        )
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        f"pallas::tp_lane_gather_l{lane}",
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=(P(axis), P(axis)),
+    )
+    op.register_fake(
+        lambda loc, sh, rank: (
+            loc.new_empty((lane, *loc.shape)),
+            sh.new_empty((n, *sh.shape)),
+        )
+    )
+    return op
+
+
 def _group_selftest(ops, rank: torch.Tensor, mesh_index: int, n: int, stride: int,
                     device) -> bool:
     """Whether the group ops move every member's distinct blocks to the right
-    rank and slot."""
+    rank and slot (and the lane gather, ``ops[2]``, every lane mate's local
+    block and every rank's shared one)."""
     g, rows = n // stride, 64
     a, b = divmod(mesh_index, stride)
     vals = np.arange(n * g * rows, dtype=np.float32).reshape(n, g, rows, 1)
@@ -740,8 +778,18 @@ def _group_selftest(ops, rank: torch.Tensor, mesh_index: int, n: int, stride: in
         gathered, exchanged = gathered.cpu().numpy(), exchanged.cpu().numpy()
         gathered16 = ops[0](vals16[mesh_index, 0].to(device), rank).float().cpu()
         exchanged16 = ops[1](vals16[mesh_index].to(device), rank).float().cpu()
+        lane16 = _bf16_selftest_values((n, 16, 3 * 128))
+        loc, sh = (
+            t.float().cpu()
+            for t in ops[2](
+                lane16[mesh_index, :, :256].contiguous().to(device),
+                lane16[mesh_index, :, 256:].contiguous().to(device),
+                rank,
+            )
+        )
     finally:
         faulthandler.cancel_dump_traceback_later()
+    mates = range(a * stride, (a + 1) * stride)
     want_gather = np.concatenate([vals[m, 0] for m in members])
     want_exchange = np.stack([vals[m, a] for m in members]).reshape(exchanged.shape)
     want_gather16 = torch.cat([vals16[m, 0] for m in members]).float()
@@ -751,6 +799,8 @@ def _group_selftest(ops, rank: torch.Tensor, mesh_index: int, n: int, stride: in
         and np.array_equal(exchanged, want_exchange)
         and torch.equal(gathered16, want_gather16)
         and torch.equal(exchanged16, want_exchange16.reshape(exchanged16.shape))
+        and torch.equal(loc, lane16[list(mates), :, :256].float())
+        and torch.equal(sh, lane16[:, :, 256:].float())
     )
 
 
@@ -1110,6 +1160,7 @@ def arm(hidden: int, device: torch.device) -> bool:
                 group_ops = (
                     _make_group_op(mesh, stride, True),
                     _make_group_op(mesh, stride, False),
+                    _make_lane_op(mesh, stride),
                 )
                 ok = _group_selftest(group_ops, rank, mesh_index, n, stride, device)
                 if not all(_gather(ok)):
@@ -1380,6 +1431,32 @@ def tp_group_exchange(
     if gather:
         return out.view(g, *x.shape)
     return out.view(x.shape)
+
+
+def tp_lane_gather(
+    local: torch.Tensor, shared: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """The armed lane gather (`kernel.lane_gather`): ``local [m, wl]`` of the
+    TP ranks of this rank's lane (the DCP group: the ``stride`` consecutive
+    ranks from ``rank // stride * stride``) as ``[stride, m, wl]`` and
+    ``shared [m, ws]`` of every TP rank as ``[n, m, ws]``, in rank order, by
+    one barrier round. None when no group op is armed or the blocks do not
+    fit it (the caller takes its all-gather)."""
+    armed = _ARMED
+    if armed is None or armed.group_ops is None or local.dtype != shared.dtype:
+        return None
+    rows, view = local.shape[0], kernel.gather_view(1, local.element_size())
+    if (
+        view is None
+        or shared.shape[0] != rows
+        or rows % view[0]
+        or local.shape[1] % view[1]
+        or shared.shape[1] % view[1]
+        or (local.numel() + shared.numel()) * local.element_size()
+        > _SMALL_GATHER_MAX_BYTES
+    ):
+        return None
+    return armed.group_ops[2](local.contiguous(), shared.contiguous(), armed.rank)
 
 
 def reduce_body(armed: _Armed):
