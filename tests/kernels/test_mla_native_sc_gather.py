@@ -182,6 +182,67 @@ class NativeScGatherTest(absltest.TestCase):
                     np.asarray(gathered_rope)[:groups], expected_rope[:groups]
                 )
 
+    def test_rope_packed_gather_fills_both_lane_halves(self):
+        """`rope_packed` writes the grouped ROPE rows of a query row's first
+        half of keys in the low 64 lanes and those of its second half in the
+        high 64 lanes, staged or not, whole or live-bounded."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("native-SC gather requires a TPU SparseCore")
+
+        pages, page_size = 64, 1024
+        cache_tokens = pages * page_size
+        query_tokens, topk = 64, 2048
+        count = query_tokens * topk
+        rng = np.random.default_rng(20261226)
+        nope_u8 = rng.integers(0, 256, (pages, page_size, 4, 128), np.uint8)
+        rope_u8 = rng.integers(0, 256, (pages, page_size, 64), np.uint8)
+        nope_i32 = jnp.asarray(native_sc_cache_layout.pack_nope(nope_u8))
+        rope_i32 = jnp.asarray(native_sc_cache_layout.pack_rope_packed(rope_u8))
+        indices = jnp.asarray(
+            rng.integers(0, cache_tokens, count, dtype=np.int32).reshape(
+                query_tokens, topk
+            )
+        )
+        live = dict(num_live_indices=jnp.int32(20 * topk), live_multiple=4 * topk)
+        rows = topk // native_sc_gather.ROPE_PACKING
+        for live_kwargs in ({}, live):
+            with self.subTest(live=bool(live_kwargs)):
+                grouped_nope, grouped = native_sc_gather.dsa_gather_native_sc(
+                    nope_i32,
+                    rope_i32,
+                    indices,
+                    out_size=count,
+                    ring_slots=4,
+                    **live_kwargs,
+                )
+                packed_nope, packed = native_sc_gather.dsa_gather_native_sc(
+                    nope_i32,
+                    rope_i32,
+                    indices,
+                    out_size=count,
+                    ring_slots=4,
+                    rope_packed=True,
+                    **live_kwargs,
+                )
+                live_rows = 20 if live_kwargs else query_tokens
+                np.testing.assert_array_equal(
+                    np.asarray(packed_nope)[: live_rows * topk],
+                    np.asarray(grouped_nope)[: live_rows * topk],
+                )
+                grouped = np.asarray(grouped).reshape(query_tokens, rows, 128)
+                packed = np.asarray(packed).reshape(query_tokens, rows // 2, 128)
+                self.assertFalse(grouped[:live_rows, :, 64:].any())
+                np.testing.assert_array_equal(
+                    packed[:live_rows],
+                    np.concatenate(
+                        [
+                            grouped[:live_rows, : rows // 2, :64],
+                            grouped[:live_rows, rows // 2 :, :64],
+                        ],
+                        axis=-1,
+                    ),
+                )
+
     def test_ring_gather_matches_the_pipeline_gather(self):
         """`ring_slots` DMA-ring serving writes the exact same live bytes as
         `emit_pipeline`, across padded (128B) and packed (64B) RoPE, ring depths

@@ -727,6 +727,7 @@ def _attention_kernel(
     capped_windows: int | None = None,
     split_q: bool = False,
     lse_lane_dense: bool = False,
+    rope_packed: bool = False,
 ):
     # Split-q mode (`split_q`): `q_hbm_ref` holds q_nope only and the rope
     # part arrives as a separate input `q_pe_hbm_ref` (first of `refs`), with
@@ -741,6 +742,11 @@ def _attention_kernel(
     # Paths with split_q and lase_lance_dense should be the default but kept
     # as False to maintain compatibility with existing code paths. Some clean up
     # work can be done later.
+    #
+    # Packed ROPE (`rope_packed`, SparseCore layout, uncapped): the gathered
+    # ROPE has no zero lanes. Row r holds keys 4 r + b (byte b) in its low 64
+    # lanes and keys bkv_sz / 2 + 4 r + b in its high 64 lanes, so the ROPE
+    # scores of each half are one einsum against q_pe placed in that half.
     #
     # Capped mode (`capped_windows` = W set, SparseCore layout only): the
     # gathered buffers hold W windows of `bkv_sz` rows per token, window-major
@@ -822,16 +828,38 @@ def _attention_kernel(
         nope_t=None,  # [nope_dim, bkv_sz] kv's NOPE columns, transposed
     ):
         assert len(q.shape) == 2
-        assert len(kv.shape) == 2
         assert q.shape[0] % num_q_heads == 0
         assert q.shape[1] == head_dim
-        assert kv.shape == (bkv_sz, head_dim)
+        if not rope_packed:
+            assert kv.shape == (bkv_sz, head_dim)
 
         # Single-block softmax: each query attends exactly one gathered kv
         # block, so no FlashAttention running-max/rescale state (GLM-5.2 DSA
         # has no SWA or sinks). The step1/step2 split only interleaves VPU
         # and MXU work across batch entries.
-        if nope_t is None:
+        if rope_packed:
+            # kv: NOPE [bkv_sz, nope_dim]; rope_kv: packed ROPE [bkv_sz / 2, 128].
+            _, rope_kv = kv
+            # q_pe in the low lanes, its zero pad in the high ones. Each half
+            # of the keys accumulates as the grouped path does.
+            q_pe = q[:, nope_dim:]
+            q_pe_high = pltpu.roll(q_pe, rope_kv.shape[-1] // 2, 1)
+            half = bkv_sz // 2
+            s = jnp.concatenate(
+                [
+                    jnp.dot(
+                        q[:, :nope_dim],
+                        nope_t[:, i * half : (i + 1) * half],
+                        preferred_element_type=jnp.float32,
+                    )
+                    + jnp.einsum(
+                        "nd,md->nm", qr, rope_kv, preferred_element_type=jnp.float32
+                    )
+                    for i, qr in enumerate((q_pe, q_pe_high))
+                ],
+                axis=1,
+            )
+        elif nope_t is None:
             s = jnp.einsum("nd,md->nm", q, kv, preferred_element_type=jnp.float32)
         else:
             # Against kv, Mosaic transposes kv inside the MXU weight push;
@@ -1059,13 +1087,25 @@ def _attention_kernel(
                 pltpu.bitcast(nope_ref[pl.ds(j * rows, rows), :], jnp.uint8)
                 for j in range(len(bands))
             ]
-        bkv = unpack_bkv(
-            nope_ref,
-            bkv_rope_x2_ref.at[bkv_sem_idx, batch_idx],
-            lambda: kv_lens_ref[batch_start_seq_idx + batch_idx],
-            mask_tail=not tails_zeroed_in_vmem,
-            nope_bands=bands,
-        )
+        if rope_packed:
+            assert bands is not None
+            bkv = (
+                pltpu.bitcast(jnp.concatenate(bands, axis=-1), jnp.float8_e4m3fn),
+                pltpu.bitcast(
+                    pltpu.bitcast(
+                        bkv_rope_x2_ref.at[bkv_sem_idx, batch_idx][...], jnp.uint8
+                    ),
+                    jnp.float8_e4m3fn,
+                ),
+            )
+        else:
+            bkv = unpack_bkv(
+                nope_ref,
+                bkv_rope_x2_ref.at[bkv_sem_idx, batch_idx],
+                lambda: kv_lens_ref[batch_start_seq_idx + batch_idx],
+                mask_tail=not tails_zeroed_in_vmem,
+                nope_bands=bands,
+            )
         if bands is None:
             return bkv, None
         nope_t = jnp.concatenate(
@@ -1091,6 +1131,9 @@ def _attention_kernel(
                 nope_ref[...] = jnp.where(rows < kv_len, nope_ref[...], 0)
                 rope_ref = bkv_rope_x2_ref.at[bkv_sem_idx, batch_idx]
                 tokens = lax.broadcasted_iota(jnp.int32, rope_ref.shape, 0) * 4
+                if rope_packed:
+                    high = lax.broadcasted_iota(jnp.int32, rope_ref.shape, 1) >= 64
+                    tokens += jnp.where(high, bkv_sz // 2, 0)
                 live_bytes = jnp.clip(kv_len - tokens, 0, 4).astype(jnp.uint32)
                 keep = jnp.where(
                     live_bytes == 4,
@@ -1266,6 +1309,10 @@ def _attention_kernel(
 
         lax.fori_loop(0, batch_size, fix_token, 0)
 
+    def value_kv(bkv):
+        """The P.V operand: packed ROPE keeps the NOPE rows apart."""
+        return bkv[0] if rope_packed else bkv
+
     def process():
         def get_next_seq_ids(seq_idx, bi_sem_idx):
             next_seq_idx = seq_idx + batch_size
@@ -1327,7 +1374,7 @@ def _attention_kernel(
             if prev_p is not None:
                 assert prev_bkv is not None
                 assert prev_l_sum is not None
-                out = attention_step2_pv(prev_p, prev_bkv, prev_l_sum)
+                out = attention_step2_pv(prev_p, value_kv(prev_bkv), prev_l_sum)
 
                 # Store output from acc to bo.
                 bo_x2_ref.at[bo_sem_idx, batch_idx - 1][...] = out[:, :o_dim]
@@ -1339,7 +1386,7 @@ def _attention_kernel(
             prev_m = m
 
         # end of pipelining loop
-        out = attention_step2_pv(prev_p, prev_bkv, prev_l_sum)
+        out = attention_step2_pv(prev_p, value_kv(prev_bkv), prev_l_sum)
         bo_x2_ref.at[bo_sem_idx, batch_size - 1][...] = out[:, :o_dim]
         write_blse(batch_size - 1, prev_m, prev_l_sum)
         if capped_windows is not None:
@@ -1482,6 +1529,7 @@ def prepare_outputs(
         "decode_bucket_tokens",
         "decode_chunk_size",
         "decode_batch_size",
+        "packed_rope",
     ),
 )
 def sparse_ragged_paged_attention(
@@ -1522,6 +1570,7 @@ def sparse_ragged_paged_attention(
     decode_bucket_tokens: int = DEFAULT_DECODE_BUCKET_TOKENS,
     decode_chunk_size: int = DEFAULT_DECODE_CHUNK_SIZE,
     decode_batch_size: int = DEFAULT_DECODE_BATCH_SIZE,
+    packed_rope: bool = True,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
 
@@ -1614,6 +1663,10 @@ def sparse_ragged_paged_attention(
         Same output for every live row.
       decode_chunk_size: See `decode_bucket_tokens`.
       decode_batch_size: See `decode_bucket_tokens`.
+      packed_rope: SparseCore layout with 16-word ROPE rows, split q, DMA-ring
+        gather, uncapped: gather the selected ROPE rows without the grouped
+        layout's zero lanes (`dsa_gather_native_sc(rope_packed=True)`), half
+        the ROPE bytes. Same output.
 
     Returns:
       The output of attention, or `(output, lse)` when `return_lse` is set.
@@ -1978,6 +2031,7 @@ def sparse_ragged_paged_attention(
             dense_chunk=None if dense_chunks is None else dense_chunks[i],
             gather_table=gather_table,
             packed_stage=packed_stage,
+            packed_rope=packed_rope,
         )
         if return_lse:
             q, lse = result
@@ -2232,6 +2286,7 @@ def sparse_attention_chunk(
     dense_chunk: jax.Array | None = None,
     gather_table: jax.Array | None = None,
     packed_stage: tuple[jax.Array, int, int] | None = None,
+    packed_rope: bool = True,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
 
@@ -2292,6 +2347,7 @@ def sparse_attention_chunk(
         head_dim = align_to(head_dim + q_pe.shape[-1], 128)
     chunk_size = end_pos - start_pos
     capped_windows = None if topk_cap is None else topk // topk_cap
+    rope_packed = False
 
     def run_mla_kernel(
         q: jax.Array,  # [max_num_tokens, num_q_heads, head_dim]
@@ -2397,6 +2453,7 @@ def sparse_attention_chunk(
             capped_windows=capped_windows,
             split_q=split_q,
             lse_lane_dense=lse_lane_dense,
+            rope_packed=rope_packed,
         )
 
         scope_name = (
@@ -2567,6 +2624,22 @@ def sparse_attention_chunk(
                 # A dense chunk gathers nothing, so it stages nothing either.
                 stage_num_pages = jnp.where(dense_chunk, 0, stage_num_pages)
             live_kwargs["stage"] = (stage_pages, stage_num_pages, stage_rows)
+        rope_words = cache_kv_rope.size // (cache_kv_nope.size // 128)
+        row_atoms = topk // GATHER_ATOM_ROWS
+        rope_packed = (
+            packed_rope
+            and split_q
+            and 2 * native_sc_gather.ROPE_PACKING * rope_words == 128
+            and topk % GATHER_ATOM_ROWS == 0
+            and row_atoms >= 2
+            and row_atoms & (row_atoms - 1) == 0
+            and native_sc_gather.serves_with_ring(
+                chunk_size * topk,
+                gather_atoms,
+                sparsecore_gather_ring_slots,
+                rope_words,
+            )
+        )
         gathered_nope_buffer, gathered_rope_buffer = (
             native_sc_gather.dsa_gather_native_sc(
                 cache_kv_nope,
@@ -2577,13 +2650,12 @@ def sparse_attention_chunk(
                 wait_mode=sparsecore_gather_wait_mode,
                 serve_pipelined=sparsecore_gather_pipelined,
                 ring_slots=sparsecore_gather_ring_slots,
+                rope_packed=rope_packed,
                 **live_kwargs,
             )
         )
         gathered_nope_buffer = gathered_nope_buffer.reshape(chunk_size, topk, 128)
-        gathered_rope_buffer = gathered_rope_buffer.reshape(
-            chunk_size, topk // native_sc_gather.ROPE_PACKING, 128
-        )
+        gathered_rope_buffer = gathered_rope_buffer.reshape(chunk_size, -1, 128)
     else:
         assert indices is not None
         gathered_nope_buffer, gathered_rope_buffer = dsa_gather.dsa_gather(

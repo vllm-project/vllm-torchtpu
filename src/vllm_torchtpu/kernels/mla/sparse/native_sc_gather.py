@@ -402,6 +402,7 @@ def _ring_kernel(
     stage_layout: StageLayout | None = None,
     stage_offset: int = 0,
     batch_offset: int = 0,
+    rope_packed_row_atoms: int = 0,
 ):
     """`_kernel` with a hand-rolled `ring_slots`-deep DMA ring.
 
@@ -512,6 +513,34 @@ def _ring_kernel(
 
     def rope_write(j):
         half = jnp.bitwise_and(j, 1)
+        if rope_packed_row_atoms:
+            # Atom a of a query row (keys [64 a, 64 a + 64)) owns the low lanes
+            # of the row's ROPE rows 16 a.. in the first half of the row's
+            # atoms, the high lanes of rows 16 (a - A / 2).. in the second.
+            atom = global_atom(j)
+            row = lax.shift_right_logical(atom, rope_packed_row_atoms.bit_length() - 1)
+            a = jnp.bitwise_and(atom, rope_packed_row_atoms - 1)
+            half_atoms = rope_packed_row_atoms // 2
+            lanes = ROPE_PACKING * rope_words
+            return pltpu.make_async_copy(
+                rope_out_buf.at[half, :, pl.ds(0, lanes)],
+                rope_out_hbm_ref.at[
+                    pl.ds(
+                        row * (half_atoms * QUADS_PER_ATOM)
+                        + jnp.bitwise_and(a, half_atoms - 1) * QUADS_PER_ATOM,
+                        QUADS_PER_ATOM,
+                    ),
+                    pl.ds(
+                        pl.multiple_of(
+                            lax.shift_right_logical(a, half_atoms.bit_length() - 1)
+                            * lanes,
+                            lanes,
+                        ),
+                        lanes,
+                    ),
+                ],
+                src_sem=rope_out_sem.at[half],
+            )
         return pltpu.make_async_copy(
             rope_out_buf.at[half],
             rope_out_hbm_ref.at[pl.ds(global_atom(j) * QUADS_PER_ATOM, QUADS_PER_ATOM)],
@@ -542,7 +571,8 @@ def _ring_kernel(
     def _run():
         first = idx_copy(jnp.int32(0))
         first.start()
-        for half in range(2):
+        # Packed ROPE writes only the filled bands.
+        for half in range(0 if rope_packed_row_atoms else 2):
             for row in range(QUADS_PER_ATOM):
                 for band in range(ROPE_PACKING, 128 // rope_words):
                     rope_out_buf[
@@ -701,6 +731,7 @@ def serves_with_ring(
         "index_offset",
         "packed_stage_offset",
         "stage_max_pages",
+        "rope_packed",
     ),
 )
 def dsa_gather_native_sc(
@@ -720,6 +751,7 @@ def dsa_gather_native_sc(
     packed_stage: jax.Array | None = None,
     packed_stage_offset: int = 0,
     stage_max_pages: int = 0,
+    rope_packed: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Gather explicit native-SC ``uint32`` NOPE and ROPE cache rows.
 
@@ -765,6 +797,13 @@ def dsa_gather_native_sc(
     ``stage_max_pages`` pages and ``out_size // indices.shape[1]`` query rows,
     starting at element ``packed_stage_offset``; at most one of ``stage`` and
     ``packed_stage`` is given.
+
+    ``rope_packed`` (DMA-ring path; ``indices`` rows a power of two of at
+    least two atoms; ``4 * rope_words == 64``) drops the grouped ROPE's zero
+    tail lanes: the first half of a query row's occurrences fill the low 64
+    lanes of its ``topk / 8`` output rows as above, the second half the high
+    lanes (occurrence ``topk / 2 + i`` of the row where the grouped layout
+    puts occurrence ``i``). Half the bytes.
     """
     if wait_mode not in ("overlap_rope", "before_rope"):
         raise ValueError(f"unknown {wait_mode=}")
@@ -805,6 +844,21 @@ def dsa_gather_native_sc(
     rope_rows_view = rope_cache.reshape(-1, rope_words)
 
     plan = _ring_plan(out_size, atoms_per_batch, ring_slots, rope_words)
+    row_atoms = indices.shape[1] // OCCURRENCES_PER_ATOM
+    if rope_packed and (
+        not plan.use_ring
+        or 2 * ROPE_PACKING * rope_words != 128
+        or indices.shape[1] % OCCURRENCES_PER_ATOM
+        or row_atoms < 2
+        or row_atoms & (row_atoms - 1)
+    ):
+        raise ValueError(
+            "rope_packed needs the DMA-ring gather, 16-word ROPE rows and a "
+            "top-k of a power of two of at least two atoms "
+            f"(use_ring={plan.use_ring}, rope_words={rope_words}, "
+            f"topk={indices.shape[1]})"
+        )
+    rope_out_per_row = 2 * ROPE_PACKING if rope_packed else ROPE_PACKING
     num_owners = plan.num_owners
     num_cores, num_subcores = plan.num_cores, plan.num_subcores
     atoms_per_batch = plan.atoms_per_batch
@@ -976,6 +1030,7 @@ def dsa_gather_native_sc(
             stage_layout=stage_layout,
             stage_offset=packed_stage_offset if stage is None else 0,
             batch_offset=batch_offset,
+            rope_packed_row_atoms=row_atoms if rope_packed else 0,
         )
     else:
         body = functools.partial(
@@ -1014,7 +1069,7 @@ def dsa_gather_native_sc(
         body,
         out_type=(
             jax.ShapeDtypeStruct((out_size, 128), jnp.uint32),
-            jax.ShapeDtypeStruct((out_size // ROPE_PACKING, 128), jnp.uint32),
+            jax.ShapeDtypeStruct((out_size // rope_out_per_row, 128), jnp.uint32),
         ),
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=False,
@@ -1026,5 +1081,6 @@ def dsa_gather_native_sc(
         name=(
             f"sc_native_sc_gather_a{atoms_per_batch}_rw{rope_words}_{mode_tag}"
             f"{'_live' if live else ''}{'_stg' if stage_layout is not None else ''}"
+            f"{'_rp' if rope_packed else ''}"
         ),
     )(*operands)

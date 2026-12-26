@@ -71,6 +71,10 @@ def _build_problem(rng, *, k_scale, query_tokens=128, topk=256, num_heads=8):
         "sparsecore_rope": jnp.asarray(
             native_sc_cache_layout.pack_rope_banded(tensorcore_rope)
         ),
+        # The 64-byte (16-word) ROPE rows the served GLM-5.2 cache holds.
+        "sparsecore_rope_64b": jnp.asarray(
+            native_sc_cache_layout.pack_rope_packed(rope_bytes)
+        ),
         "topk": jnp.asarray(logical),
         "physical_topk": jnp.asarray(physical),
         "page_table": jnp.asarray(page_table),
@@ -885,6 +889,63 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             np.testing.assert_array_equal(
                 np.asarray(lse).view(np.uint32), np.asarray(ref_lse).view(np.uint32)
             )
+
+    @parameterized.parameters(
+        {"query_tokens": 1024, "num_decode": 40},
+        {"query_tokens": 64, "num_decode": 52},
+    )
+    def test_packed_rope_is_bit_exact(self, query_tokens, num_decode):
+        """Split q over a 64-byte ROPE cache gathers the ROPE without zero
+        lanes by default (`packed_rope`); the output equals the grouped
+        layout's bit for bit, on a mixed bucket (staged prefill sequence) and
+        a decode bucket, with empty, short and overflowing top-k rows."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("Sparse MLA attention requires a TPU")
+        rng = np.random.default_rng(20261227)
+        topk = 2048
+        problem = _build_problem(
+            rng, k_scale=0.75, query_tokens=query_tokens, topk=topk, num_heads=64
+        )
+        counts = np.full(query_tokens, topk)
+        counts[:4] = (0, 1, 1000, 1500)  # tails in the low and the high half
+        live = np.arange(topk)[None, :] < counts[:, None]
+        topk_idx = jnp.where(jnp.asarray(live), problem["topk"], -1)
+        prefill = query_tokens - num_decode
+        seq_q = [1] * num_decode + ([prefill] if prefill else [])
+        num_seqs = len(seq_q)
+        page_table = jnp.tile(problem["page_table"], num_seqs)
+        cu_q_lens = jnp.asarray(np.concatenate([[0], np.cumsum(seq_q)]), jnp.int32)
+        distribution = jnp.array([num_decode, num_decode, num_seqs], jnp.int32)
+
+        def run(**extra):
+            return sparse_mla.sparse_ragged_paged_attention(
+                problem["q"][..., :NOPE_DIM],
+                problem["sparsecore_nope"],
+                problem["sparsecore_rope_64b"],
+                topk_idx,
+                page_table,
+                cu_q_lens,
+                distribution,
+                sm_scale=0.125,
+                k_scale=0.75,
+                cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+                q_pe=problem["q"][..., NOPE_DIM:],
+                dense_prefix_min_tokens=0,
+                **extra,
+            )
+
+        packed, grouped = jax.block_until_ready((run(), run(packed_rope=False)))
+        real = np.asarray(packed, np.float32)[: num_decode + prefill]
+        np.testing.assert_array_equal(
+            real, np.asarray(grouped, np.float32)[: num_decode + prefill]
+        )
+        # Positive control: the comparison must be able to fail.
+        self.assertGreater(
+            np.abs(
+                real - np.asarray(problem["q"], np.float32)[: len(real), :, :NOPE_DIM]
+            ).max(),
+            2e-2,
+        )
 
     def test_topk_cap_validation(self):
         q = jnp.zeros((16, 8, HEAD_DIM), jnp.bfloat16)
