@@ -870,6 +870,49 @@ def test_only_dense_fp4_builds_take_the_height_ladder(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "weight_format,groups,error,message",
+    [
+        (host.WeightFormat.BF16, None, ValueError, "quantized-activation"),
+        (host.WeightFormat.FP8, ((0, 1),), NotImplementedError, "multi-rank"),
+    ],
+    ids=["bf16", "replica_groups"],
+)
+def test_split_routed_compute_refuses_what_it_cannot_run(
+    weight_format, groups, error, message
+):
+    """A two-slab `routed` needs quantized activations and one-rank groups."""
+    import jax
+
+    ep, tokens, hidden, inter, experts = 2, 256, 256, 128, 4
+    mesh = types.SimpleNamespace(axis_names=("ep",), shape={"ep": ep})
+    dtype = host.weight_form(weight_format).weight_dtype
+    scales = (None, None)
+    if weight_format == host.WeightFormat.FP8:
+        scales = (
+            jax.ShapeDtypeStruct((experts, 2 * inter), jnp.float32),
+            jax.ShapeDtypeStruct((experts, hidden), jnp.float32),
+        )
+    with pytest.raises(error, match=message):
+        v2_layer.fused_ep_moe_v2(
+            jax.ShapeDtypeStruct((tokens, hidden), jnp.bfloat16),
+            jax.ShapeDtypeStruct((experts, hidden, 2 * inter), dtype),
+            jax.ShapeDtypeStruct((experts, inter, hidden), dtype),
+            *scales,
+            jax.ShapeDtypeStruct((tokens, experts), jnp.float32),
+            topk=2,
+            renormalize=True,
+            mesh=mesh,
+            capacity=128,
+            weight_format=weight_format,
+            sharded_plan=True,
+            token_replica_groups=groups,
+            stage="compute",
+            routed=(None,) * 4,
+        )
+
+
+@pytest.mark.cpu_test
 def test_to_slots_pallas_threshold_and_routing_window():
     """Pairs >= threshold use moe_v2_to_slots; smaller batches stay vectorized."""
     import jax
