@@ -98,9 +98,10 @@ def applies(rows: int, hidden: int) -> bool:
     return rows % ROW_BLOCK == 0 and rows <= MAX_GRID_ROWS
 
 
-def parse_spec(spec: str) -> dict[str, tuple[int, int]]:
+def parse_spec(spec: str) -> dict[str, tuple[tuple[int, int], ...]]:
     """TPU_MINIMAX_M3_DECODE_ADD_NORM (``name@lo-hi`` entries, "," or ";"
-    separated, ``name`` one of `NORMS`) as {norm name: (lo, hi)} token ranges.
+    separated, ``name`` one of `NORMS`, a name may repeat) as {norm name:
+    ((lo, hi), ...)} token ranges.
 
     ``lo < hi <= MAX_GRID_ROWS``: the forward compares the traced token count with
     the range, and a single-size range (``lo == hi``) would specialize the
@@ -118,7 +119,7 @@ def parse_spec(spec: str) -> dict[str, tuple[int, int]]:
                 f"TPU_MINIMAX_M3_DECODE_ADD_NORM entry {entry!r} is not name@lo-hi "
                 f"with name in {NORMS} and lo < hi <= {MAX_GRID_ROWS}"
             )
-        out[name] = (int(lo), int(hi))
+        out[name] = (*out.get(name, ()), (int(lo), int(hi)))
     return out
 
 

@@ -1295,8 +1295,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Decode steps whose residual add + Gemma RMSNorm runs as one Pallas pass
     # over VMEM rows (models/minimax_m3/kernels/decode_add_norm.py) instead of
     # XLA's fusions: "name@lo-hi" entries ("," or ";" separated), name one of
-    # the decoder layer's input_layernorm / post_attention_layernorm, lo-hi
-    # the step's token range, lo < hi <= 512 (e.g.
+    # the decoder layer's input_layernorm / post_attention_layernorm (a name
+    # may repeat), lo-hi the step's token range, lo < hi <= 512 (e.g.
     # "post_attention_layernorm@65-128": a single-size range would specialize
     # the traced token count); above 256 rows the kernel runs a grid of
     # 128-row blocks.

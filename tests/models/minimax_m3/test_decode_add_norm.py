@@ -92,8 +92,12 @@ def test_applies_only_to_whole_tiles():
 def test_parse_spec():
     spec = "post_attention_layernorm@65-128; input_layernorm@64-128,"
     assert decode_add_norm.parse_spec(spec) == {
-        "post_attention_layernorm": (65, 128),
-        "input_layernorm": (64, 128),
+        "post_attention_layernorm": ((65, 128),),
+        "input_layernorm": ((64, 128),),
+    }
+    spec = "post_attention_layernorm@16-64;post_attention_layernorm@481-512"
+    assert decode_add_norm.parse_spec(spec) == {
+        "post_attention_layernorm": ((16, 64), (481, 512)),
     }
     assert decode_add_norm.parse_spec("") == {}
     bad_specs = (

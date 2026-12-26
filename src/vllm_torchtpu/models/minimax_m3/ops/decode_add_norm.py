@@ -51,7 +51,7 @@ def get_decode_add_norm_op(
 
 
 @functools.cache
-def _ranges(spec: str) -> dict[str, tuple[int, int]]:
+def _ranges(spec: str) -> dict[str, tuple[tuple[int, int], ...]]:
     return decode_add_norm.parse_spec(spec)
 
 
@@ -66,9 +66,7 @@ def applies(norm_name: str, rows: int, hidden: int) -> bool:
     ``input_layernorm`` / ``post_attention_layernorm``) runs ``norm_name``
     through the kernel at a ``rows``-token step. Only range comparisons on the
     traced ``rows``; the kernel checks the row tiling of each bucket it gets."""
-    span = _ranges(envs.TPU_MINIMAX_M3_DECODE_ADD_NORM).get(norm_name)
-    return (
-        span is not None
-        and hidden % decode_add_norm.LANE_CHUNK == 0
-        and span[0] <= rows <= span[1]
+    spans = _ranges(envs.TPU_MINIMAX_M3_DECODE_ADD_NORM).get(norm_name, ())
+    return hidden % decode_add_norm.LANE_CHUNK == 0 and any(
+        lo <= rows <= hi for lo, hi in spans
     )
