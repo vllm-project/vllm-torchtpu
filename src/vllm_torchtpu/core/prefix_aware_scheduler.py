@@ -79,8 +79,10 @@ Enable with:
     --scheduler-cls vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler
 """
 
+import heapq
 import math
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from itertools import chain, islice
 from typing import TYPE_CHECKING, Any, cast
@@ -101,6 +103,7 @@ from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.core import reuse_aware_eviction
+from vllm_torchtpu.core.arrival_touch import QueuedPrefixToucher
 from vllm_torchtpu.core.eviction_aware_connector import EvictionAwareConnector
 from vllm_torchtpu.core.external_prefix_probe import (
     ExternalErasureTracker,
@@ -299,6 +302,18 @@ class _PrefixAwareMixin(_PrefixAwareBase):
     _sib_local: dict[str, int] | None = None
     _sib_holds: int = 0
     _sib_expired: int = 0
+    # Periodic pure-MRU refresh for queued requests
+    # (VLLM_TPU_QUEUED_MRU_REFRESH_INTERVAL_S).
+    _queued_mru_interval_s: float = 0.0
+    _queued_mru_max_per_step: int = 4
+    _queued_mru_last_ts: dict[str, float] | None = None
+    _queued_mru_toucher_src: Any = None
+    _queued_mru_toucher: QueuedPrefixToucher | None = None
+    _queued_mru_last_log: float = 0.0
+    _queued_mru_reqs: int = 0
+    _queued_mru_local: int = 0
+    _queued_mru_remote: int = 0
+    _queued_mru_elapsed_s: float = 0.0
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -360,6 +375,22 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         if self._sib_hold:
             logger.info(
                 "PrefixAwareScheduler: sibling hold on (max %.1fs)", self._sib_max_s
+            )
+        self._queued_mru_interval_s = envs.VLLM_TPU_QUEUED_MRU_REFRESH_INTERVAL_S
+        self._queued_mru_max_per_step = envs.VLLM_TPU_QUEUED_MRU_MAX_REQS_PER_STEP
+        self._queued_mru_last_ts = {}
+        self._queued_mru_toucher_src = connector
+        self._queued_mru_toucher = (
+            connector if isinstance(connector, QueuedPrefixToucher) else None
+        )
+        self._queued_mru_last_log = time.monotonic()
+        if self._queued_mru_interval_s > 0.0:
+            logger.info(
+                "PrefixAwareScheduler: queued MRU refresh on "
+                "(interval=%.1fs, max_reqs_per_step=%d, connector_ready=%s)",
+                self._queued_mru_interval_s,
+                self._queued_mru_max_per_step,
+                self._queued_mru_toucher is not None,
             )
 
         logger.info(
@@ -1025,6 +1056,95 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                 if remote_cache is not None:
                     remote_cache.pop(req_id, None)
 
+    def _refresh_queued_prefix_mru(self, queues: Iterable[RequestQueue]) -> None:
+        """Periodically refresh host DRAM MRU positions (local + peer hints)
+        for uncomputed requests sitting in the waiting queues."""
+        interval_s = self._queued_mru_interval_s
+        max_per_step = self._queued_mru_max_per_step
+        if interval_s <= 0.0 or max_per_step <= 0:
+            return
+        connector = self.__dict__.get("connector")
+        if connector is not self._queued_mru_toucher_src:
+            self._queued_mru_toucher_src = connector
+            self._queued_mru_toucher = (
+                connector if isinstance(connector, QueuedPrefixToucher) else None
+            )
+        toucher = self._queued_mru_toucher
+        if toucher is None:
+            return
+        last_ts = self._queued_mru_last_ts
+        if last_ts is None:
+            last_ts = {}
+            self._queued_mru_last_ts = last_ts
+        step_local = self._paw_step_local_hit
+        now = time.monotonic()
+        due: list[tuple[float, int, Request]] = []
+        queued: set[str] | None = set() if len(last_ts) > 1024 else None
+        for idx, r in enumerate(chain.from_iterable(queues)):
+            if queued is not None:
+                queued.add(r.request_id)
+            if (
+                r.status != RequestStatus.WAITING
+                or r.num_computed_tokens > 0
+                or r.skip_reading_prefix_cache
+                or not r.block_hashes
+            ):
+                continue
+            prev = last_ts.get(r.request_id)
+            if prev is not None and (now - prev) < interval_s:
+                continue
+            # Never-refreshed requests (-inf) go before previously refreshed
+            # ones, oldest-refreshed first so deep queue tails never starve.
+            due.append((-math.inf if prev is None else prev, idx, r))
+        if queued is not None:
+            for req_id in [k for k in last_ts if k not in queued]:
+                del last_ts[req_id]
+        if len(due) > max_per_step:
+            selected = heapq.nsmallest(max_per_step, due, key=lambda x: (x[0], x[1]))
+        else:
+            selected = due
+        for _, _, r in selected:
+            rid = r.request_id
+            t0 = time.perf_counter()
+            try:
+                if step_local is not None and rid in step_local:
+                    local_tokens = step_local[rid]
+                else:
+                    local_tokens = self._local_hit(r)
+                local_n, remote_n = toucher.touch_queued_prefix(r, local_tokens)
+            except Exception:
+                logger.exception(
+                    "queued-mru: refresh failed; disabling queued MRU refresh"
+                )
+                self._queued_mru_interval_s = 0.0
+                return
+            self._queued_mru_elapsed_s += time.perf_counter() - t0
+            self._queued_mru_reqs += 1
+            self._queued_mru_local += local_n
+            self._queued_mru_remote += remote_n
+            last_ts[rid] = now
+        if self._queued_mru_last_log <= 0.0:
+            self._queued_mru_last_log = now
+        elif now - self._queued_mru_last_log >= 60.0:
+            elapsed_log = now - self._queued_mru_last_log
+            if self._queued_mru_reqs > 0:
+                avg_us = (self._queued_mru_elapsed_s / self._queued_mru_reqs) * 1e6
+                logger.info(
+                    "queued-mru (%.0fs): reqs=%d local_touched=%d "
+                    "remote_sent=%d tracked=%d avg_us=%.1f",
+                    elapsed_log,
+                    self._queued_mru_reqs,
+                    self._queued_mru_local,
+                    self._queued_mru_remote,
+                    len(last_ts),
+                    avg_us,
+                )
+            self._queued_mru_last_log = now
+            self._queued_mru_reqs = 0
+            self._queued_mru_local = 0
+            self._queued_mru_remote = 0
+            self._queued_mru_elapsed_s = 0.0
+
     def _promote_all_waiting(self) -> None:
         """Promote the warmest request in every non-empty waiting queue.
 
@@ -1041,6 +1161,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         for q in queues:
             self._promote_warmest(q, live_ids=live)
         self._prune_external_cache(live)
+        self._refresh_queued_prefix_mru(queues)
 
     def _drop_erased_external_warmth(self) -> None:
         """Forget cached connector warmth that covers host blocks the

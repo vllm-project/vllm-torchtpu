@@ -464,6 +464,10 @@ if TYPE_CHECKING:
     VLLM_TPU_SIBLING_HOLD_MAX_S: float = 4.0
     VLLM_TPU_KV_LOAD_STARTS_PER_STEP: int = 0
     VLLM_TPU_ARRIVAL_TOUCH: bool = False
+    VLLM_TPU_QUEUED_MRU_REFRESH_INTERVAL_S: float = 0.0
+    VLLM_TPU_QUEUED_MRU_MAX_REQS_PER_STEP: int = 4
+    VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PORT: int = 0
+    VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PEERS: str = ""
     TPU_MINIMAX_M3_DCP_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS: int = 0
@@ -3444,6 +3448,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`core/arrival_touch.py`). Non-pinning, zero DMA, zero remote RPC.
     # Scheduler-side, host-only. Off (default).
     "VLLM_TPU_ARRIVAL_TOUCH": env_bool("VLLM_TPU_ARRIVAL_TOUCH"),
+    # Periodic pure-MRU refresh interval (seconds) for queued uncomputed
+    # requests in PrefixAwareScheduler / PrefillSpacingScheduler. Refreshes
+    # local host DRAM entries and (when remote-touch UDP is active) sends
+    # non-blocking touch hints for remote prefix chunks. 0 (default) = off.
+    "VLLM_TPU_QUEUED_MRU_REFRESH_INTERVAL_S": env_nonnegative_float(
+        "VLLM_TPU_QUEUED_MRU_REFRESH_INTERVAL_S", 0.0
+    ),
+    # Max queued requests refreshed per scheduler step when
+    # VLLM_TPU_QUEUED_MRU_REFRESH_INTERVAL_S > 0 (default 4).
+    "VLLM_TPU_QUEUED_MRU_MAX_REQS_PER_STEP": env_nonnegative_int(
+        "VLLM_TPU_QUEUED_MRU_MAX_REQS_PER_STEP", 4
+    ),
+    # Base UDP port for non-blocking cross-instance DRAM MRU touch hints
+    # (offset by local DP rank). For auto-discovery via global_registry_address,
+    # both Prefill and Decode legs must use the same base port (DP=1); multi-DP
+    # setups must pass explicit VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PEERS. 0 = off.
+    "VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PORT": env_nonnegative_int(
+        "VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PORT", 0
+    ),
+    # Optional comma-separated host:port peer override for remote MRU touch
+    # hints (default empty: auto-discovers peers via global_registry_address).
+    "VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PEERS": env_str(
+        "VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PEERS", ""
+    ),
     # MiniMax M3 DCP steps of at most this many tokens merge the attention
     # partials with one packed all-to-all instead of an LSE all-gather plus an
     # output reduce-scatter (`models.minimax_m3.dcp_pack`). 0 keeps the

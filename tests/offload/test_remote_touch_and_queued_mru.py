@@ -1,0 +1,631 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Unit tests for periodic queued DRAM MRU refresh and UDP remote touch."""
+
+from __future__ import annotations
+
+import socket
+import struct
+import threading
+import time
+from collections import Counter
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
+from vllm.v1.request import RequestStatus
+
+from tests.offload.test_raiden_store_offload import (
+    FakeBlockStatus,
+    FakeKVCacheStore,
+    _build_spec,
+    _Entry,
+    _group_key,
+    make_manager,
+    sub_hashes,
+)
+from vllm_torchtpu.core.arrival_touch import QueuedPrefixToucher
+from vllm_torchtpu.core.prefill_spacing_scheduler import PrefillSpacingScheduler
+from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
+from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
+    TPUMultiConnector,
+)
+from vllm_torchtpu.offload.raiden_connector import (
+    TPURaidenOffloadingConnector,
+    TPURaidenOffloadingScheduler,
+)
+from vllm_torchtpu.offload.raiden_store import RaidenOffloadingManager
+from vllm_torchtpu.offload.remote_touch import (
+    _HEADER_FMT,
+    _MAGIC,
+    _OP_HELLO,
+    _OP_TOUCH,
+    _VERSION,
+    RemoteTouchTransport,
+    decode_packet,
+    encode_hello,
+    encode_touch_packets,
+    parse_host_port,
+    parse_peer_list,
+)
+
+NS = b"\x11\x22\x33\x44\x55\x66\x77\x88" * 2
+NS_OTHER = b"\x99\xaa\xbb\xcc\xdd\xee\xff\x00" * 2
+
+
+def _wait_until(pred, timeout_s: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def _free_udp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def test_parse_host_port_and_strict_peer_list():
+    assert parse_host_port("10.0.0.1:28507") == ("10.0.0.1", 28507)
+    assert parse_host_port("[::1]:28507") == ("::1", 28507)
+    assert parse_host_port("prefill-0-0.job:28500") == ("prefill-0-0.job", 28500)
+    assert parse_host_port("") is None
+    assert parse_host_port("bad:0") is None
+    assert parse_host_port("bad:70000") is None
+    assert parse_host_port("no-port") is None
+
+    assert parse_peer_list("") == []
+    assert parse_peer_list("a:100, [::1]:200") == [("a", 100), ("::1", 200)]
+    with pytest.raises(ValueError, match="Malformed remote-touch peer"):
+        parse_peer_list("a:100, invalid")
+    with pytest.raises(ValueError, match="empty entry"):
+        parse_peer_list("a:100, , b:200")
+
+
+def test_encode_decode_multi_packet_reverse_order_and_validation():
+    keys = [_group_key(i, 0) for i in range(48)]
+    pkts = encode_touch_packets(
+        keys, instance_id=42, key_namespace=NS, max_packet_bytes=600
+    )
+    assert len(pkts) >= 2
+    assert all(len(p) <= 600 for p in pkts)
+
+    decoded_batches = [decode_packet(p, NS) for p in pkts]
+    assert all(d is not None for d in decoded_batches)
+    assert decoded_batches[-1][2][0] == keys[0]
+    assert decoded_batches[0][2][-1] == keys[-1]
+    recovered: list[bytes] = []
+    for _, _, batch in reversed(decoded_batches):
+        recovered.extend(batch)
+    assert recovered == keys
+
+    assert decode_packet(pkts[0], NS_OTHER) is None
+    assert decode_packet(b"BAD!" + pkts[0][4:], NS) is None
+    assert decode_packet(pkts[0][:-1], NS) is None
+    assert decode_packet(pkts[0] + b"\x00", NS) is None
+    bad_count = struct.pack(_HEADER_FMT, _MAGIC, _VERSION, _OP_TOUCH, 65, 1, NS)
+    assert decode_packet(bad_count, NS) is None
+    hello = encode_hello(7, NS)
+    assert decode_packet(hello, NS) == (_OP_HELLO, 7, [])
+    assert decode_packet(hello + b"\x01", NS) is None
+
+
+def test_remote_touch_loopback_hello_discovery_and_mru_drain():
+    prefill_rt = RemoteTouchTransport(
+        port=0,
+        key_namespace=NS,
+        bind_host="127.0.0.1",
+        registry_host="127.0.0.1",
+        store_server_ip="127.0.0.1",
+    )
+    decode_rt = RemoteTouchTransport(
+        port=0,
+        key_namespace=NS,
+        bind_host="127.0.0.1",
+        registry_host="127.0.0.1",
+        hello_port=prefill_rt.bound_port,
+        store_server_ip="127.0.0.2",
+        hello_interval_s=0.1,
+    )
+    try:
+        assert _wait_until(lambda: prefill_rt.snapshot_stats()["hello_recv"] >= 1)
+        keys = [b"k" * 32 + i.to_bytes(4, "big") for i in range(48)]
+        assert prefill_rt.send_keys(keys) == 48
+        assert _wait_until(lambda: decode_rt.snapshot_stats()["recv_keys"] >= 48)
+        batches = decode_rt.drain_inbox(max_batches=8)
+        assert len(batches) == 2
+        assert batches[-1][0] == keys[0]
+        assert batches[0][-1] == keys[-1]
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as raw:
+            raw.sendto(b"garbage", ("127.0.0.1", decode_rt.bound_port))
+            raw.sendto(
+                encode_touch_packets([keys[0]], instance_id=9, key_namespace=NS_OTHER)[
+                    0
+                ],
+                ("127.0.0.1", decode_rt.bound_port),
+            )
+        assert _wait_until(lambda: decode_rt.snapshot_stats()["invalid_packets"] >= 2)
+        assert decode_rt.drain_inbox(max_batches=4) == []
+    finally:
+        decode_rt.close()
+        prefill_rt.close()
+
+
+def test_remote_touch_dns_isolated_from_scheduler_and_recv_threads():
+    rx_port = _free_udp_port()
+    rx = RemoteTouchTransport(
+        port=rx_port,
+        key_namespace=NS,
+        bind_host="127.0.0.1",
+    )
+    # Static hostname resolves on background thread; send_keys never runs DNS.
+    tx = RemoteTouchTransport(
+        port=0,
+        key_namespace=NS,
+        bind_host="127.0.0.1",
+        static_peers=[("localhost", rx_port)],
+        hello_interval_s=0.1,
+    )
+    try:
+        assert _wait_until(lambda: tx.snapshot_stats()["active_peers"] == 1)
+
+        # sendto() resolves names in C, so only the address itself proves this.
+        assert tx._active_peers() == [("127.0.0.1", rx_port)]
+        assert tx.send_keys([_group_key(0, 0)]) == 1
+        assert _wait_until(lambda: rx.snapshot_stats()["recv_batches"] == 1)
+    finally:
+        tx.close()
+        rx.close()
+
+
+def test_remote_touch_unresolvable_peer_warns_once_and_spares_others():
+    # "a..b" raises UnicodeError, not OSError, inside getaddrinfo.
+    with patch("vllm_torchtpu.offload.remote_touch.logger.warning") as warn:
+        tx = RemoteTouchTransport(
+            port=0,
+            key_namespace=NS,
+            bind_host="127.0.0.1",
+            static_peers=[("a..b", 28507), ("localhost", 28508)],
+            hello_interval_s=0.1,
+        )
+        try:
+            assert _wait_until(lambda: tx._active_peers() == [("127.0.0.1", 28508)])
+            time.sleep(0.3)  # several more resolution rounds
+            assert tx._beacon_thread is not None and tx._beacon_thread.is_alive()
+            assert warn.call_count == 1
+        finally:
+            tx.close()
+
+
+def test_remote_touch_recv_not_blocked_by_stalled_hello_dns(monkeypatch):
+    dns_entered = threading.Event()
+    dns_release = threading.Event()
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def _stalled_dns(host, port, *args, **kwargs):
+        if host == "unreachable.invalid":
+            dns_entered.set()
+            dns_release.wait(timeout=3.0)
+            raise socket.gaierror("simulated dns timeout")
+        return orig_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", _stalled_dns)
+    rx = RemoteTouchTransport(
+        port=0,
+        key_namespace=NS,
+        bind_host="127.0.0.1",
+        registry_host="unreachable.invalid",
+        hello_port=28507,
+        store_server_ip="127.0.0.2",
+        hello_interval_s=0.1,
+    )
+    tx = RemoteTouchTransport(
+        port=0,
+        key_namespace=NS,
+        bind_host="127.0.0.1",
+        static_peers=[("127.0.0.1", rx.bound_port)],
+    )
+    try:
+        assert dns_entered.wait(timeout=2.0)
+        assert tx.send_keys([_group_key(1, 0)]) == 1
+        # Receive thread must process TOUCH even while beacon DNS is stalled.
+        assert _wait_until(lambda: rx.snapshot_stats()["recv_batches"] == 1)
+    finally:
+        dns_release.set()
+        tx.close()
+        rx.close()
+
+
+def test_remote_touch_port_collision_ttl_expiry_and_error_logging(caplog):
+    port = _free_udp_port()
+    first = RemoteTouchTransport(
+        port=port,
+        key_namespace=NS,
+        bind_host="127.0.0.1",
+        peer_ttl_s=1.0,
+    )
+    try:
+        # Without SO_REUSEADDR, a second bind on the same port must fail fast.
+        with pytest.raises(OSError):
+            RemoteTouchTransport(port=port, key_namespace=NS, bind_host="127.0.0.1")
+
+        # Expired discovered peer is dropped by _active_peers().
+        with first._lock:
+            first._discovered_peers[("127.0.0.1", port + 1)] = time.monotonic() - 5.0
+        assert first.send_keys([_group_key(0, 0)]) == 0
+        assert first.snapshot_stats()["active_peers"] == 0
+
+        # Total send failure still emits the periodic remote-touch stats line.
+        with first._lock:
+            first._stats["send_errors"] = 3
+        first._last_log = time.monotonic() - 120.0
+        with caplog.at_level("INFO"):
+            first._maybe_log_stats()
+        assert "send_err=3" in caplog.text
+        assert "refreshed_keys=0" in caplog.text
+    finally:
+        first.close()
+
+
+def test_remote_touch_inbox_overflow_bounded():
+    port = _free_udp_port()
+    rx = RemoteTouchTransport(
+        port=port,
+        key_namespace=NS,
+        bind_host="127.0.0.1",
+        inbox_maxlen=2,
+    )
+    tx = RemoteTouchTransport(
+        port=0,
+        key_namespace=NS,
+        bind_host="127.0.0.1",
+        static_peers=[("127.0.0.1", port)],
+    )
+    try:
+        for i in range(6):
+            assert tx.send_keys([_group_key(i, 0)]) == 1
+        assert _wait_until(lambda: rx.snapshot_stats()["recv_batches"] >= 6)
+        snap = rx.snapshot_stats()
+        assert snap["inbox_depth"] == 2
+        assert snap["dropped_overflow"] >= 4
+        assert len(rx.drain_inbox(max_batches=4)) == 2
+    finally:
+        tx.close()
+        rx.close()
+
+
+def test_manager_global_discovery_poll_drain_and_shutdown(monkeypatch):
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store_p = FakeKVCacheStore()
+    store_d = FakeKVCacheStore()
+    p_port = _free_udp_port()
+    d_port = _free_udp_port()
+
+    # Disabled when neither global registry nor static peers are set.
+    m_off = make_manager(
+        FakeKVCacheStore(),
+        device_block_size_factor=1,
+        key_namespace=NS,
+        remote_touch_port=_free_udp_port(),
+    )
+    assert not m_off.remote_touch_enabled
+    # The registry alone (auto-discovery, no static peers) must enable it.
+    m_auto = make_manager(
+        FakeKVCacheStore(),
+        device_block_size_factor=1,
+        key_namespace=NS,
+        global_registry_address="127.0.0.1:28500",
+        store_server_ip="127.0.0.1",
+        remote_touch_port=_free_udp_port(),
+    )
+    assert m_auto.remote_touch_enabled
+    m_auto.shutdown()
+
+    m_prefill = make_manager(
+        store_p,
+        device_block_size_factor=1,
+        key_namespace=NS,
+        global_registry_address="127.0.0.1:28500",
+        store_server_ip="127.0.0.1",
+        remote_touch_port=p_port,
+        remote_touch_peers=[("127.0.0.1", d_port)],
+    )
+    m_decode = make_manager(
+        store_d,
+        device_block_size_factor=1,
+        key_namespace=NS,
+        global_registry_address="127.0.0.1:28500",
+        store_server_ip="127.0.0.2",
+        remote_touch_port=d_port,
+        remote_touch_peers=[("127.0.0.1", p_port)],
+    )
+    try:
+        keys = [_group_key(i, 0) for i in range(4)]
+        for k in keys:
+            for h in [NS + sh for sh in sub_hashes(k, 1)]:
+                store_d.entries[h] = _Entry(status=FakeBlockStatus.HOST)
+        store_d.calls.clear()
+
+        assert m_prefill.remote_touch_enabled
+        assert m_prefill._remote_touch._registry_host == "127.0.0.1"
+        assert m_prefill.send_remote_touch(keys) == 4
+        assert _wait_until(
+            lambda: m_decode._remote_touch.snapshot_stats()["recv_batches"] >= 1
+        )
+        m_decode.poll_finished_jobs()
+        releases = [c.args[0] for c in store_d.calls if c.name == "release"]
+        expected = [NS + sh for k in keys for sh in sub_hashes(k, 1)][::-1]
+        assert releases == [expected]
+        assert all(e.pin_count == 0 for e in store_d.entries.values())
+        assert m_decode._remote_touch.snapshot_stats()["refreshed_keys"] == 4
+    finally:
+        m_decode.shutdown()
+        m_prefill.shutdown()
+
+    # Shutdown released UDP sockets so the port can be immediately rebound.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", p_port))
+
+
+def test_spec_get_manager_forwards_remote_touch_env_and_guards_dp(monkeypatch):
+    from vllm_torchtpu.offload import raiden_store as rs
+
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PORT", "28507")
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PEERS", "127.0.0.1:28508")
+    spec = _build_spec({}, dp_rank=3, dp_rank_local=1)
+    spec.vllm_config.parallel_config.data_parallel_size = 4
+    captured: dict[str, object] = {}
+
+    def _fake_mgr(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(**kwargs)
+
+    with patch.object(rs, "RaidenOffloadingManager", side_effect=_fake_mgr):
+        spec.get_manager()
+    assert captured["remote_touch_port"] == 28508
+    assert captured["remote_touch_peers"] == [("127.0.0.1", 28508)]
+
+    # DP > 1 without explicit peers must fail fast rather than silently miss.
+    monkeypatch.setenv("VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PEERS", "")
+    # vLLM keeps size and rank for MoE, but resets them to 1 and 0 for dense DP.
+    for dp_size, dp_rank in ((2, 1), (1, 0)):
+        spec2 = _build_spec({}, dp_rank=dp_rank, dp_rank_local=1, dp_index=1)
+        spec2.vllm_config.parallel_config.data_parallel_size = dp_size
+        with (
+            patch.object(rs, "RaidenOffloadingManager", side_effect=_fake_mgr),
+            pytest.raises(ValueError, match="supports DP=1 only"),
+        ):
+            spec2.get_manager()
+
+
+@pytest.mark.parametrize(
+    ("chunk_min", "chunk_max", "local_chunks", "exp_local_idx", "exp_remote_idx"),
+    [
+        (48, None, 50, list(range(50, 60)), list(range(0, 48))),
+        (0, 48, 10, list(range(10, 48)), list(range(48, 60))),
+        (16, 48, 8, list(range(16, 48)), list(range(0, 16)) + list(range(48, 60))),
+    ],
+)
+def test_connector_touch_queued_prefix_splits_all_chunk_ranges(
+    chunk_min, chunk_max, local_chunks, exp_local_idx, exp_remote_idx
+):
+    sched = TPURaidenOffloadingScheduler.__new__(TPURaidenOffloadingScheduler)
+    sched.config = SimpleNamespace(
+        kv_group_configs=[
+            SimpleNamespace(
+                group_idx=0,
+                is_eagle_group=False,
+                tokens_per_chunk=1024,
+                hashes_per_chunk=8,
+                sliding_window_size_in_chunks=None,
+            )
+        ]
+    )
+    sched._store_chunk_min = chunk_min
+    sched._store_chunk_max = chunk_max
+    real_mgr = RaidenOffloadingManager.__new__(RaidenOffloadingManager)
+    local_seen: list[list[bytes]] = []
+    remote_seen: list[list[bytes]] = []
+    real_mgr.touch_local_resident = lambda ks: local_seen.append(list(ks)) or len(ks)
+    real_mgr.send_remote_touch = lambda ks: remote_seen.append(list(ks)) or len(ks)
+    real_mgr._remote_touch = object()
+    sched._raiden_manager = real_mgr
+
+    req = SimpleNamespace(
+        skip_reading_prefix_cache=False,
+        block_hashes=[f"h{i}".encode() for i in range(60 * 8)],
+    )
+    _, all_keys = sched._prefix_offload_keys(req, 0)
+    local_n, remote_n = sched.touch_queued_prefix(req, local_chunks * 1024)
+    assert local_n == len(exp_local_idx)
+    assert remote_n == len(exp_remote_idx)
+    assert local_seen[0] == [all_keys[i] for i in exp_local_idx]
+    assert remote_seen[0] == [all_keys[i] for i in exp_remote_idx]
+
+    # Connector facade forwards to connector_scheduler (and no-ops when None).
+    conn = TPURaidenOffloadingConnector.__new__(TPURaidenOffloadingConnector)
+    conn.connector_scheduler = None
+    assert conn.touch_queued_prefix(req, 0) == (0, 0)
+    conn.connector_scheduler = sched
+    assert conn.touch_queued_prefix(req, local_chunks * 1024) == (local_n, remote_n)
+
+    # MultiConnector forwarding honors QueuedPrefixToucher protocol.
+    assert isinstance(conn, QueuedPrefixToucher)
+    mc = TPUMultiConnector.__new__(TPUMultiConnector)
+    mc._connectors = [conn]
+    mc._child_cache = None
+    assert mc.touch_queued_prefix(req, local_chunks * 1024) == (local_n, remote_n)
+
+
+def _make_waiting_req(req_id: str, computed: int = 0) -> SimpleNamespace:
+    return SimpleNamespace(
+        request_id=req_id,
+        status=RequestStatus.WAITING,
+        num_computed_tokens=computed,
+        skip_reading_prefix_cache=False,
+        block_hashes=[b"a", b"b"],
+    )
+
+
+def test_scheduler_deep_queue_fairness_fallback_pruning_and_containment(monkeypatch):
+    class _TouchConn:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, int]] = []
+
+        def touch_queued_prefix(
+            self, request, num_local_tokens: int
+        ) -> tuple[int, int]:
+            self.calls.append((request.request_id, num_local_tokens))
+            return 1, 48
+
+    now_box = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now_box[0])
+
+    s = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    conn = _TouchConn()
+    s.connector = conn
+    s._queued_mru_interval_s = 5.0
+    s._queued_mru_max_per_step = 4
+    s._queued_mru_last_ts = {}
+    s._queued_mru_toucher_src = None
+    s._queued_mru_toucher = None
+    s._queued_mru_last_log = now_box[0]
+    # Leave r0 out of _paw_step_local_hit to verify _local_hit fallback.
+    s._paw_step_local_hit = {"r1": 2048}
+    local_hit_calls: list[str] = []
+    s._local_hit = lambda r: local_hit_calls.append(r.request_id) or 512
+
+    q = FCFSRequestQueue()
+    for i in range(128):
+        q.add_request(_make_waiting_req(f"r{i}"))
+    q.add_request(_make_waiting_req("r_comp", computed=128))
+    loading = _make_waiting_req("r_loading")
+    loading.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    q.add_request(loading)
+
+    # Deep queue (128 reqs, 0.25s/step, 5s interval): every request must be
+    # refreshed within 32 steps (128 / 4), with zero tail starvation!
+    for _ in range(96):
+        s._refresh_queued_prefix_mru([q])
+        now_box[0] += 0.25
+    touched_ids = {rid for rid, _ in conn.calls}
+    assert touched_ids == {f"r{i}" for i in range(128)}
+    # Three full rounds: the tail keeps getting refreshed, not just once.
+    assert Counter(rid for rid, _ in conn.calls) == {f"r{i}": 3 for i in range(128)}
+    assert "r_comp" not in touched_ids
+    assert ("r0", 512) in conn.calls
+    assert ("r1", 2048) in conn.calls
+    assert "r0" in local_hit_calls
+
+    # Pruning drops finished IDs only; every queued one keeps its timestamp.
+    for i in range(1200):
+        s._queued_mru_last_ts[f"stale_{i}"] = 1.0
+    s._refresh_queued_prefix_mru([q])
+    assert set(s._queued_mru_last_ts) == {f"r{i}" for i in range(128)}
+
+    # Exception in _local_hit is contained and disables queued MRU refresh.
+    def _boom(_r):
+        raise RuntimeError("scoring broken")
+
+    s._paw_step_local_hit = {}
+    s._local_hit = _boom
+    now_box[0] += 100.0
+    s._refresh_queued_prefix_mru([q])
+    assert s._queued_mru_interval_s == 0.0
+
+
+def test_both_schedulers_promote_all_waiting_and_init_reads_env(monkeypatch):
+    monkeypatch.setenv("VLLM_TPU_QUEUED_MRU_REFRESH_INTERVAL_S", "60")
+    monkeypatch.setenv("VLLM_TPU_QUEUED_MRU_MAX_REQS_PER_STEP", "6")
+
+    class _TouchConn:
+        def __init__(self) -> None:
+            self.called: list[str] = []
+
+        def touch_queued_prefix(
+            self, request, num_local_tokens: int
+        ) -> tuple[int, int]:
+            self.called.append(request.request_id)
+            return 1, 1
+
+    # PrefixAwareScheduler real _promote_all_waiting() hook.
+    p_conn = _TouchConn()
+    ps = PrefixAwareScheduler.__new__(PrefixAwareScheduler)
+    ps.policy = SchedulingPolicy.FCFS
+    ps._paw_step = 0
+    ps._paw_external_cache = {}
+    ps._paw_external_remote_cache = {}
+    ps._queued_mru_interval_s = 60.0
+    ps._queued_mru_max_per_step = 4
+    ps._queued_mru_last_ts = {}
+    ps._queued_mru_toucher_src = None
+    ps._queued_mru_toucher = None
+    ps._queued_mru_last_log = time.monotonic()
+    ps._paw_step_local_hit = {"p0": 0}
+    ps._refresh_inflight_loads = lambda: None
+    ps._promote_warmest = lambda q, live_ids: live_ids.add("p0")
+    q_p = FCFSRequestQueue()
+    q_p.add_request(_make_waiting_req("p0"))
+    ps._waiting_queues = lambda: [q_p]
+    ps.connector = p_conn
+    ps._promote_all_waiting()
+    assert p_conn.called == ["p0"]
+
+    # PrefillSpacingScheduler real _promote_all_waiting() hook.
+    s_conn = _TouchConn()
+    ss = PrefillSpacingScheduler.__new__(PrefillSpacingScheduler)
+    ss.policy = SchedulingPolicy.FCFS
+    ss.current_step = 1
+    ss._sorted_at_step = 0
+    ss.srpt = False
+    ss._paw_step = 0
+    ss._paw_external_cache = {}
+    ss._paw_external_remote_cache = {}
+    ss._queued_mru_interval_s = 60.0
+    ss._queued_mru_max_per_step = 4
+    ss._queued_mru_last_ts = {}
+    ss._queued_mru_toucher_src = None
+    ss._queued_mru_toucher = None
+    ss._queued_mru_last_log = time.monotonic()
+    ss._paw_step_local_hit = {"s0": 0}
+    ss._refresh_inflight_loads = lambda: None
+    ss._has_inflight_load_cap = lambda: False
+    ss._sort_queue_window = lambda q, live, budget: live.add("s0") or []
+    q_s = FCFSRequestQueue()
+    q_s.add_request(_make_waiting_req("s0"))
+    ss._waiting_queues = lambda: [q_s]
+    ss.connector = s_conn
+    ss._promote_all_waiting()
+    assert s_conn.called == ["s0"]
+
+    # Verify _PrefixAwareMixin.__init__ reads env knobs.
+    from vllm_torchtpu.core import prefix_aware_scheduler as pas_mod
+
+    class _DummyBase:
+        def __init__(self, *args, **kwargs) -> None:
+            self.vllm_config = SimpleNamespace(additional_config={})
+            self.connector = p_conn
+
+    class _TestSched(pas_mod._PrefixAwareMixin, _DummyBase):
+        pass
+
+    inst = _TestSched()
+    assert inst._queued_mru_interval_s == 60.0
+    assert inst._queued_mru_max_per_step == 6
+    assert inst._queued_mru_toucher is p_conn

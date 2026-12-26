@@ -2639,6 +2639,37 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 sidecar_touched = sidecar.touch_existing_keys(tail_keys)
         return dram_touched, sidecar_touched
 
+    def touch_queued_prefix(
+        self, request: Request, num_local_tokens: int
+    ) -> tuple[int, int]:
+        """Non-blocking periodic pure-MRU refresh for a queued request.
+
+        Refreshes local-owned DRAM chunks past ``num_local_tokens`` (0 RPCs)
+        and dispatches non-blocking UDP touch hints for peer-owned prefix
+        chunks outside ``[store_chunk_min, store_chunk_max)``.
+        """
+        if request.skip_reading_prefix_cache or not request.block_hashes:
+            return 0, 0
+        if not isinstance(self._raiden_manager, RaidenOffloadingManager):
+            return 0, 0
+        found = self._prefix_offload_keys(request, 0)
+        if found is None or not found[1]:
+            return 0, 0
+        tokens_per_chunk, all_keys = found
+        local_start = max(num_local_tokens // tokens_per_chunk, self._store_chunk_min)
+        local_keys = all_keys[local_start : self._store_chunk_max]
+        local_touched = (
+            self._raiden_manager.touch_local_resident(local_keys) if local_keys else 0
+        )
+        remote_sent = 0
+        if self._has_store_chunk_range() and self._raiden_manager.remote_touch_enabled:
+            remote_keys = list(all_keys[: self._store_chunk_min])
+            if self._store_chunk_max is not None:
+                remote_keys.extend(all_keys[self._store_chunk_max :])
+            if remote_keys:
+                remote_sent = self._raiden_manager.send_remote_touch(remote_keys[:256])
+        return local_touched, remote_sent
+
     def has_probeable_external_prefix(
         self, request: Request, num_local_tokens: int
     ) -> bool:
@@ -3118,6 +3149,14 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         return self.connector_scheduler.touch_local_on_arrival(
             request, num_local_tokens
         )
+
+    def touch_queued_prefix(
+        self, request: Request, num_local_tokens: int
+    ) -> tuple[int, int]:
+        """`QueuedPrefixToucher`: non-blocking local + peer DRAM MRU refresh."""
+        if self.connector_scheduler is None:
+            return 0, 0
+        return self.connector_scheduler.touch_queued_prefix(request, num_local_tokens)
 
     @property
     def external_loads_are_async(self) -> bool:

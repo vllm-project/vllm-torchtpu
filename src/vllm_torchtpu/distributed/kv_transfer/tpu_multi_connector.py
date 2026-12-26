@@ -32,7 +32,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
-from vllm_torchtpu.core.arrival_touch import ArrivalLocalToucher
+from vllm_torchtpu.core.arrival_touch import ArrivalLocalToucher, QueuedPrefixToucher
 from vllm_torchtpu.core.eviction_aware_connector import (
     EvictionAwareConnector,
     FreeQueueReorderNotifier,
@@ -173,6 +173,7 @@ class _ChildConnectorCache:
     packed_send_waiters: tuple[SupportsWaitForPackedSends, ...]
     free_queue_notifiers: tuple[FreeQueueReorderNotifier, ...]
     arrival_touchers: tuple[ArrivalLocalToucher, ...]
+    queued_touchers: tuple[QueuedPrefixToucher, ...]
     probe_eligibility_entries: tuple[ExternalPrefixEligibility | None, ...]
     tiered_probes: tuple[
         tuple[ExternalPrefixProbe, TieredExternalPrefixProbe | None], ...
@@ -207,6 +208,7 @@ class _ChildConnectorCache:
         packed_send_waiters: list[SupportsWaitForPackedSends] = []
         free_queue_notifiers: list[FreeQueueReorderNotifier] = []
         arrival_touchers: list[ArrivalLocalToucher] = []
+        queued_touchers: list[QueuedPrefixToucher] = []
         probe_eligibility_entries: list[ExternalPrefixEligibility | None] = []
         tiered_probes: list[
             tuple[ExternalPrefixProbe, TieredExternalPrefixProbe | None]
@@ -236,6 +238,8 @@ class _ChildConnectorCache:
                 free_queue_notifiers.append(c)
             if isinstance(c, ArrivalLocalToucher):
                 arrival_touchers.append(c)
+            if isinstance(c, QueuedPrefixToucher):
+                queued_touchers.append(c)
             if isinstance(c, ExternalPrefixProbe):
                 prefix_probes.append(c)
                 probe_eligibility_entries.append(
@@ -260,6 +264,7 @@ class _ChildConnectorCache:
             packed_send_waiters=tuple(packed_send_waiters),
             free_queue_notifiers=tuple(free_queue_notifiers),
             arrival_touchers=tuple(arrival_touchers),
+            queued_touchers=tuple(queued_touchers),
             probe_eligibility_entries=tuple(probe_eligibility_entries),
             tiered_probes=tuple(tiered_probes),
             prefix_probes=tuple(prefix_probes),
@@ -704,6 +709,16 @@ class TPUMultiConnector(MultiConnector):
             dram_total += dram
             sidecar_total += sidecar
         return dram_total, sidecar_total
+
+    def touch_queued_prefix(self, request, num_local_tokens: int) -> tuple[int, int]:
+        # Forward periodic queued pure-MRU refresh (local DRAM + remote hints).
+        local_total = 0
+        remote_total = 0
+        for c in self._ensure_child_cache().queued_touchers:
+            local_n, remote_n = c.touch_queued_prefix(request, num_local_tokens)
+            local_total += local_n
+            remote_total += remote_n
+        return local_total, remote_total
 
     def has_probeable_external_prefix(self, request, num_local_tokens: int) -> bool:
         # Forward O(1) eligibility checks to offloading children; children that

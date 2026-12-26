@@ -67,6 +67,16 @@ class ArrivalLocalToucher(Protocol):
     ) -> tuple[int, int]: ...
 
 
+@runtime_checkable
+class QueuedPrefixToucher(Protocol):
+    """Non-blocking connector hook to periodically refresh local and peer host
+    DRAM LRU positions for queued requests waiting in the scheduler."""
+
+    def touch_queued_prefix(
+        self, request: Any, num_local_tokens: int
+    ) -> tuple[int, int]: ...
+
+
 @dataclass
 class _ArrivalTouchStats:
     last_log: float

@@ -572,6 +572,7 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         for q in queues:
             admissible.extend(self._sort_queue_window(q, live, load_budget))
         self._prune_external_cache(live)
+        self._refresh_queued_prefix_mru(queues)
         # Async external loads consume 0 compute tokens on the load-launching
         # step; `_plan_reserve` adds a single shared 1-token entry trigger for
         # any running chunk whose key exceeds at least one async entry.

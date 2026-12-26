@@ -727,6 +727,8 @@ class RaidenOffloadingManager(OffloadingManager):
     _remote_ttl_cache: collections.OrderedDict[bytes, tuple[float, Any]] | None = None
     _REMOTE_TTL_CACHE_CAP: int = 65536
     _lookup_match_mode_subset: Any = None
+    _remote_touch: Any = None
+    _remote_touch_max_drain: int = 4
 
     def __init__(
         self,
@@ -776,6 +778,10 @@ class RaidenOffloadingManager(OffloadingManager):
         # Positive-only TTL cache (ms) for global-registry REMOTE slices used
         # strictly for admission scoring (0: off).
         remote_lookup_ttl_ms: float = 0.0,
+        # Non-blocking UDP cross-instance DRAM MRU touch hints (0: off).
+        remote_touch_port: int = 0,
+        remote_touch_peers: Sequence[tuple[str, int]] = (),
+        remote_touch_max_drain_per_step: int = 4,
         # Test overrides: allow injecting mock store instance and type bindings.
         store: Any = None,
         store_types: Any = None,
@@ -954,6 +960,34 @@ class RaidenOffloadingManager(OffloadingManager):
             if self._remote_lookup_ttl_s > 0.0 and self._allow_remote_reads
             else None
         )
+        self._remote_touch = None
+        self._remote_touch_max_drain = max(int(remote_touch_max_drain_per_step), 1)
+        if remote_touch_port > 0 and (self._enable_global or remote_touch_peers):
+            from vllm_torchtpu.offload.remote_touch import (
+                RemoteTouchTransport,
+                parse_host_port,
+            )
+
+            parsed_reg = parse_host_port(global_registry_address)
+            reg_host = parsed_reg[0] if parsed_reg is not None else ""
+            bind_host = "::" if ":" in store_server_ip else "0.0.0.0"
+            try:
+                self._remote_touch = RemoteTouchTransport(
+                    port=int(remote_touch_port),
+                    key_namespace=key_namespace,
+                    bind_host=bind_host,
+                    registry_host=reg_host,
+                    store_server_ip=store_server_ip,
+                    static_peers=remote_touch_peers,
+                )
+            except OSError as exc:
+                logger.warning(
+                    "TPURaidenOffloadingConnector: remote-touch UDP bind on "
+                    "%s:%d failed (%s); continuing without cross-instance touch",
+                    bind_host,
+                    remote_touch_port,
+                    exc,
+                )
 
         # Eviction tracking and callback registration with host LRU cache.
         self._eviction_lock = threading.Lock()
@@ -1637,6 +1671,32 @@ class RaidenOffloadingManager(OffloadingManager):
         if not filtered:
             return 0
         return self._refresh_tail_first_keys(filtered)
+
+    @property
+    def remote_touch_enabled(self) -> bool:
+        return self._remote_touch is not None
+
+    def send_remote_touch(self, keys: Sequence[OffloadKey]) -> int:
+        """Non-blocking UDP MRU touch hint for peer-owned prefix keys."""
+        rt = self._remote_touch
+        if rt is None or not keys:
+            return 0
+        return rt.send_keys(keys)
+
+    def _drain_remote_touch_inbox(self) -> int:
+        """EngineCore main-thread drain of incoming peer MRU touch hints."""
+        rt = self._remote_touch
+        if rt is None:
+            return 0
+        batches = rt.drain_inbox(self._remote_touch_max_drain)
+        if not batches:
+            return 0
+        touched = 0
+        for batch in batches:
+            touched += self.touch_local_resident(batch)
+        if touched > 0:
+            rt.record_refreshed(touched)
+        return touched
 
     def _maybe_spill_victims_to_peer(self) -> int:
         """Proactively spill oldest eligible probation/demoted victims from
@@ -2880,6 +2940,8 @@ class RaidenOffloadingManager(OffloadingManager):
     def shutdown(self) -> None:
         # Unregister first: the callback runs on a Raiden-owned thread and
         # must not fire into a half-torn-down manager while jobs drain.
+        if self._remote_touch is not None:
+            self._remote_touch.close()
         if self._supports_eviction_callback:
             self._store.set_eviction_callback(None)
         if self._admissions or self._store_jobs:
@@ -3950,6 +4012,7 @@ class RaidenOffloadingManager(OffloadingManager):
 
     def poll_finished_jobs(self) -> list[FinishedJob]:
         """Poll raiden completion and return newly terminal jobs."""
+        self._drain_remote_touch_inbox()
         self._poll_once()
         if self._spill_to_peer:
             self._maybe_spill_victims_to_peer()
@@ -5483,6 +5546,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         dp_rank_local = vllm_config.parallel_config.data_parallel_rank_local
         if dp_rank_local is None:
             dp_rank_local = dp_rank
+        self.dp_rank_local = int(dp_rank_local)
         self.dp_rank = vllm_config.parallel_config.data_parallel_index
         base_controller_port = int(
             self.extra_config.get("raiden_controller_port", _DEFAULT_CONTROLLER_PORT)
@@ -5717,6 +5781,26 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 if evict_policy == "slru"
                 else None
             )
+            from vllm_torchtpu.offload.remote_touch import parse_peer_list
+
+            base_touch_port = envs.VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PORT
+            remote_touch_peers = parse_peer_list(
+                envs.VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PEERS
+            )
+            dp_size = int(self.vllm_config.parallel_config.data_parallel_size)
+            # vLLM resets data_parallel_size to 1 in every dense DP engine; only
+            # the rank fields still show that the engine has siblings.
+            multi_dp = dp_size > 1 or self.dp_rank > 0 or self.dp_rank_local > 0
+            if base_touch_port > 0 and multi_dp and not remote_touch_peers:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: "
+                    "VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PORT auto-discovery "
+                    f"supports DP=1 only (got data_parallel_size={dp_size}); "
+                    "configure explicit VLLM_TPU_OFFLOAD_REMOTE_TOUCH_PEERS."
+                )
+            remote_touch_port = (
+                base_touch_port + self.dp_rank_local if base_touch_port > 0 else 0
+            )
             self._manager = RaidenOffloadingManager(
                 kernel_physical_blocks_capacity=self.kernel_physical_blocks_capacity,
                 offload_logical_blocks_capacity=self.offload_logical_blocks_capacity,
@@ -5755,6 +5839,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 spill_demoted_only=self.spill_demoted_only,
                 spill_max_keys_per_s=self.spill_max_keys_per_s,
                 remote_lookup_ttl_ms=self.remote_lookup_ttl_ms,
+                remote_touch_port=remote_touch_port,
+                remote_touch_peers=remote_touch_peers,
             )
         return self._manager
 
