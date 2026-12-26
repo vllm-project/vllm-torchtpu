@@ -33,6 +33,7 @@ from typing import Any
 import torch
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.additional_config_flags import FOLD_GEMMA_RMSNORM_WEIGHT_KEY
 from vllm_torchtpu.weight_sync.weight_conversion import (
     SCHEMA_VERSION,
     TMP_KEY_PREFIX,
@@ -73,6 +74,7 @@ _NORM_CLASSES = frozenset(
     {
         "RMSNorm",
         "GemmaRMSNorm",
+        "TpuGemmaRMSNorm",
         "RMSNormGated",
         "LayerNorm",
     }
@@ -1135,6 +1137,12 @@ def generate_manifest_dict(
             rules.extend(exp_rules)
         elif cls_name in _NORM_CLASSES:
             _check_leaf(name, leaf, ("weight", "bias"))
+            if cls_name == "TpuGemmaRMSNorm" and getattr(mod, "_fold_weight", False):
+                raise NotImplementedError(
+                    f"{name!r}: weight_sync cannot update pre-folded "
+                    "TpuGemmaRMSNorm weights in place; unset "
+                    f"additional_config[{FOLD_GEMMA_RMSNORM_WEIGHT_KEY!r}]."
+                )
             rules.append(_rule([to_hf(name)], [name], [], [None] * param.ndim))
         elif leaf in _HEAD_SHARDED_1D_LEAVES and param.ndim == 1:
             mod_tp = int(getattr(mod, "tp_size", tp))

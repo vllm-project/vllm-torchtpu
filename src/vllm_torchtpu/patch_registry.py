@@ -188,6 +188,8 @@ PATCHES = (
     # Out-of-tree FP32 rotary embedding (CUDA numerics). Must be registered
     # before any RotaryEmbedding is constructed at model load.
     Patch("vllm_torchtpu.layers.adapter.rotary_embedding", _ACTIVE),
+    # Out-of-tree GemmaRMSNorm with opt-in post-load fp32 weight folding.
+    Patch("vllm_torchtpu.layers.adapter.layernorm", _ACTIVE),
     # Multimodal inputs: the API server decodes videos and runs the HF
     # processor; EngineCore and the TP workers copy the pixels.
     Patch(

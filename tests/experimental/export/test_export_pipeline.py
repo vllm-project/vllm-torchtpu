@@ -31,6 +31,7 @@ import torch
 import torch.nn as nn
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import GateLinear
+from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 
 from vllm_torchtpu.experimental.export import (
     api,
@@ -44,6 +45,10 @@ from vllm_torchtpu.experimental.export import (
     weight_mapper,
 )
 from vllm_torchtpu.layers.adapter.gate_linear import BF16X3_WEIGHT_BUFFER, TpuGateLinear
+from vllm_torchtpu.layers.adapter.layernorm import (
+    FOLDED_WEIGHT_BUFFER,
+    TpuGemmaRMSNorm,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -1409,6 +1414,43 @@ def test_a_gate_weight_split_is_laid_out_as_a_replicated_weight(
     assert math.prod(params[name].shape) > universal_adapter._MAX_CONSTANT_ELEMENTS
     assert layouts[name] == exporter._TensorLayout(
         shape=[3, 32, 256], sharding=[None, None, None], lowered_shape=(3, 32, 256)
+    )
+
+
+def test_a_folded_gemma_rmsnorm_weight_is_laid_out_as_a_replicated_weight() -> None:
+    """TpuGemmaRMSNorm's folded fp32 buffer is excluded from export constants
+    even above `_MAX_CONSTANT_ELEMENTS` and laid out as a replicated weight."""
+    hidden_size = 5120
+    with set_current_vllm_config(
+        VllmConfig(
+            device_config=DeviceConfig("cpu"),
+            additional_config={"tpu_fold_gemma_rmsnorm_weight": True},
+        )
+    ):
+        norm = GemmaRMSNorm(hidden_size).to(torch.bfloat16)
+    assert type(norm) is TpuGemmaRMSNorm
+    norm.process_weights_after_loading()
+    name = f"norm.{FOLDED_WEIGHT_BUFFER}"
+    model = nn.Module()
+    model.norm = norm
+    model.register_buffer("rank", torch.zeros(1, dtype=torch.int32))
+    cfg = api.TextOnlyLLMExportConfig(
+        model_name="tiny", vocab_size=64, num_partitions=2
+    )
+    adapter = object.__new__(universal_adapter.UniversalVllmExportableLLM)
+    adapter._export_config = cfg
+    adapter._model = model
+
+    assert adapter.constant_names() == {"rank"}
+    params = {
+        n: s for n, s in adapter.abstract_params().items() if n.startswith("norm.")
+    }
+    layouts = exporter._tensor_layouts(
+        adapter, params, frozenset(adapter.constant_names()), exporter._axis_sizes(cfg)
+    )
+    assert math.prod(params[name].shape) > universal_adapter._MAX_CONSTANT_ELEMENTS
+    assert layouts[name] == exporter._TensorLayout(
+        shape=[hidden_size], sharding=[None], lowered_shape=(hidden_size,)
     )
 
 

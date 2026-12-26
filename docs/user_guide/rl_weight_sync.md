@@ -100,6 +100,6 @@ Each rule has:
   - Expert load balancing (`enable_eplb` or `num_redundant_experts > 0`),
   - `TPU_EXPERT_PLACEMENT` or `TPU_MOE_HIERARCHICAL_EP`,
   - DP vocab parallel.
-- **Quantization & Adapters:** Unquantized dense and MoE layers only. Raises `NotImplementedError` for quantized checkpoints/layers, LoRA modules/configs, speculative decoding, active vision/MTP submodels, or any unclaimed parameter/layer type.
+- **Quantization & Adapters:** Unquantized dense and MoE layers only. Raises `NotImplementedError` for quantized checkpoints/layers, LoRA modules/configs, speculative decoding, active vision/MTP submodels, or any unclaimed parameter/layer type. Also raises `NotImplementedError` when `--additional-config '{"tpu_fold_gemma_rmsnorm_weight": true}'` pre-folds `TpuGemmaRMSNorm` weights (rejected at norm construction when `weight_transfer_config` is set, and in `get_weight_mapping_manifest()` as a backstop).
 - **Megakernels:** `apply_converted_weights()` calls `guard_weight_update(self.model_runner)` and raises `MegakernelUnsupported("weight_update")` while a megakernel is actively serving, because megakernel-packed weights would become stale.
 - **KV Connector / Offload Stores:** The Raiden offload store (`TPURaidenOffloadingConnector`) is not supported, because `TPURaidenOffloadingConnector.reset_cache()` returns `False` and cannot clear cached KV blocks computed under previous weights.
