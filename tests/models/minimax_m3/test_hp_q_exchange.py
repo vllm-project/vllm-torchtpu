@@ -14,8 +14,7 @@
 """TPU_MINIMAX_M3_HP_Q_EXCHANGE: (host devices, interpret) `q_exchange`'s
 exchanged rows and decode rows equal the rotation's, the all-to-all's and the
 row gather's bits, and the head-parallel attention over them (one round, and
-further rounds under their cond) equals the row split's (the exchange at DCP
-4 and 8, the attention at DCP 4). A fault (runs sent to the wrong head slot)
+further rounds under their cond) equals the row split's, at DCP 4 and 8. A fault (runs sent to the wrong head slot)
 is caught. TPU_MINIMAX_M3_HP_OUT_LANDED: the landed outputs' unrotation and
 decode-row merge equal the relayout + unrotation + merge."""
 
@@ -237,7 +236,7 @@ _OP = textwrap.dedent(
 
 
 @pytest.mark.parametrize(
-    "dcp,tiled,landed", [(4, 1, 0), (4, 0, 0), (4, 1, 1), (4, 0, 1)]
+    "dcp,tiled,landed", [(4, 1, 0), (8, 1, 0), (4, 0, 0), (4, 1, 1), (4, 0, 1)]
 )
 def test_q_raw_attention_op_same_bits(dcp, tiled, landed):
     r = subprocess.run(
