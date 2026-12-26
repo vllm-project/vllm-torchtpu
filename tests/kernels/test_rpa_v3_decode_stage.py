@@ -162,9 +162,14 @@ def test_decode_stage_keeps_a_non_finite_kv_in_its_row(sliding_window, num_kv_he
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("sliding_window", [None, 100])
 @pytest.mark.parametrize("num_seqs", [8, 9])
-def test_decode_row_pairs_are_bit_exact(sliding_window, num_seqs, monkeypatch):
-    """Rows computed in pairs give the outputs and cache of rows computed alone."""
+@pytest.mark.parametrize("pair_bufs", [4, 6])
+def test_decode_row_pairs_are_bit_exact(
+    sliding_window, num_seqs, pair_bufs, monkeypatch
+):
+    """Rows computed in pairs, one or two pairs ahead of their fetch, give the
+    outputs and cache of rows computed alone."""
     _require_tpu()
+    monkeypatch.setattr(K, "_DECODE_PAIR_NUM_BKV_BUFS", pair_bufs)
     rng = np.random.default_rng(2)
     dtype = jnp.bfloat16
     num_q_heads, num_kv_heads, head_dim, page_size = 4, 1, 128, 64

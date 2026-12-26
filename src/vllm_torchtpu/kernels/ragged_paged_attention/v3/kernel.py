@@ -1249,7 +1249,9 @@ def _ragged_paged_attention_kernel_loop(
     # VMEM allows (see _DECODE_NUM_BKV_BUFS) the ring is 2 blocks deep, since a
     # decode block's compute is short next to its fetch, and its two spare KV
     # buffers keep each block's KV cache write-back in flight until the buffer is
-    # refilled; otherwise it is plain double buffering. A sliding-window row
+    # refilled; otherwise it is plain double buffering. Rows computed in pairs
+    # prefetch two pairs ahead where VMEM allows (see _DECODE_PAIR_NUM_BKV_BUFS).
+    # A sliding-window row
     # starts at the page holding its first key in the window, so a block of
     # window + one page covers it in one block.
     kv_lookahead = max(1, num_bkv_bufs - 2)
@@ -1504,7 +1506,7 @@ def _ragged_paged_attention_kernel_loop(
     # other rows go one at a time through process_decode.
     # A pair's two blocks are in flight while the next pair's two are fetched.
     assert not decode_row_pairs or (
-        decode_batched_qo and bkv_csz == bkv_sz and kv_lookahead == 2
+        decode_batched_qo and bkv_csz == bkv_sz and kv_lookahead % 2 == 0
     )
 
     def attend_one_block(s, bkv_sem_idx):
@@ -2070,6 +2072,13 @@ _DECODE_FETCH_UNROLL = 8
 # Compute consecutive one-block decode rows two at a time (where the decode stage
 # allows it, see decode_row_pairs). The arithmetic is the same either way.
 _DECODE_ROW_PAIRS = True
+# With pairs, a KV ring of this many buffers, used when it takes at most half of
+# VMEM: each pair's two blocks are fetched while the two pairs before it compute,
+# so a pair whose compute ran short of its fetch does not stall the next one. On
+# a decode kernel bench (4 q heads, 1 bf16 KV head, 32 rows of 5.2k-5.6k tokens,
+# one 6144-token block each) the kernel ran 38.7 -> 36.9 us at 32 rows and
+# 21.2 -> 20.4 us at 16 rows; 8 buffers were no faster. Measured on v7 only.
+_DECODE_PAIR_NUM_BKV_BUFS = 6
 # Decode calls copy each row's page-table entries up to its kv_len to SMEM (DMAs
 # in the prologue) instead of scalar-prefetching every row's pages_per_seq entries
 # (128 KiB at 32 rows x 1024). Mosaic moves the 1-D int32 table in tiles of 512
@@ -2392,6 +2401,11 @@ def ragged_paged_attention(
             and jnp.dtype(kv_cache.dtype).itemsize == 2
             and not debug_mode
         )
+        if (
+            decode_row_pairs
+            and _DECODE_PAIR_NUM_BKV_BUFS * bkv_buf_bytes <= vmem_limit_bytes // 2
+        ):
+            num_bkv_bufs = _DECODE_PAIR_NUM_BKV_BUFS
 
         bkv_double_buf = pltpu.VMEM(
             (num_bkv_bufs, bkv_sz, bkv_stride, *kv_cache.shape[3:]),
