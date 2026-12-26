@@ -34,13 +34,20 @@ TP:
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
+import jax
 import torch
 import torch.nn.functional as F
+from torch.tpu import pallas
 from vllm.distributed import tensor_model_parallel_all_gather
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
+)
 from vllm.utils.math_utils import cdiv
 
+from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.sample import shard_sample as shard_sample_kernel
 from vllm_torchtpu.layers.adapter.sample.counter_uniform import counter_uniform_at
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
@@ -289,3 +296,125 @@ def sample_pure_temp(
     )
     sampled = _select_column(gathered[:, :, 1], winner)
     return torch.where(temperatures <= SAMPLING_EPS, greedy, sampled)
+
+
+def shard_sample_head_ineligible(owner: torch.nn.Module) -> str | None:
+    """Why ``ShardSampleKernel`` cannot sample from ``owner``'s head at any row
+    count (None: it can at the counts ``ShardSampleKernel.ineligible`` admits)."""
+    if not envs.TPU_VOCAB_PARALLEL_SAMPLE_KERNEL:
+        return "TPU_VOCAB_PARALLEL_SAMPLE_KERNEL=0"
+    processor = cast("LogitsProcessor", owner.logits_processor)
+    head = cast("VocabParallelEmbedding", owner.lm_head)
+    if processor.soft_cap is not None or processor.scale != 1.0:
+        return "the logits processor scales or soft-caps the logits"
+    head_dtype = getattr(processor, "head_dtype", None)
+    if head_dtype not in (None, torch.bfloat16):
+        return f"head_dtype {head_dtype}"
+    weight = head.weight
+    if (
+        weight.dtype != torch.bfloat16
+        or weight.dim() != 2
+        or weight.shape[0] != head.num_embeddings_per_partition
+    ):
+        return f"lm_head weight {weight.dtype} {tuple(weight.shape)}"
+    if getattr(head, "bias", None) is not None:
+        return "the lm_head has a bias"
+    quant_method = getattr(head, "quant_method", None)
+    if not isinstance(quant_method, UnquantizedEmbeddingMethod):
+        return f"lm_head quant method {type(quant_method).__name__}"
+    return None
+
+
+class ShardSampleKernel:
+    """``PURE_TEMP`` sampling through the shard_sample kernel
+    (kernels/sample/shard_sample.py) for one LM head: the head's matmul and
+    this shard's Gumbel-max and greedy picks in one call, then one int32
+    ``[4, rows]`` all-gather and the pick of the best shard per row.
+
+    The noise of (row, token) is ``counter_uniform_at(counter, row * vocab +
+    token)`` (vocab: the padded full vocabulary), so the best shard's pick is
+    an exact sample from ``softmax(logits / T)``; rows at
+    ``T <= SAMPLING_EPS`` take the full-vocabulary argmax (lowest id on ties).
+
+    Built at load, outside any traced region (it creates the torch op); check
+    ``shard_sample_head_ineligible`` first.
+    """
+
+    def __init__(self, owner: torch.nn.Module) -> None:
+        self.owner = owner
+        head = cast("VocabParallelEmbedding", owner.lm_head)
+        self.tp_size = int(head.tp_size)
+        self.v_total = self.tp_size * int(head.num_embeddings_per_partition)
+        v_total = self.v_total
+
+        # torch_tpu reads a jax_op's operand types from these annotations.
+        def sample_shard(
+            hidden_states: jax.Array,
+            weight: jax.Array,
+            temperatures: jax.Array,
+            counter: jax.Array,
+            vocab_start: jax.Array,
+            num_padding: jax.Array,
+        ) -> jax.Array:
+            return shard_sample_kernel.sample_shard(
+                hidden_states,
+                weight,
+                temperatures,
+                counter,
+                vocab_start,
+                num_padding,
+                v_total=v_total,
+            )
+
+        self._op: Any = pallas.jax_op(
+            f"pallas::vocab_parallel_shard_sample_v{v_total}", sample_shard
+        )
+        self._op.register_fake(
+            lambda hidden_states, *_args: torch.empty(
+                (shard_sample_kernel.OUT_WIDTH, hidden_states.shape[0]),
+                dtype=torch.int32,
+                device=hidden_states.device,
+            )
+        )
+
+    def ineligible(self, rows: int) -> str | None:
+        """Why the kernel cannot sample ``rows`` padded rows (None: it can)."""
+        weight = cast("VocabParallelEmbedding", self.owner.lm_head).weight
+        if not shard_sample_kernel.supported(rows, *weight.shape):
+            return f"{rows} rows over a {tuple(weight.shape)} shard"
+        return None
+
+    def sample(
+        self,
+        hidden_states: torch.Tensor,
+        temperatures: torch.Tensor,
+        counter: torch.Tensor,
+    ) -> torch.Tensor:
+        """int32 ``[rows]`` tokens of ``hidden_states`` at ``temperatures``
+        ``[rows, 1]`` for ``counter``'s draw, the same on every TP rank."""
+        head = cast("VocabParallelEmbedding", self.owner.lm_head)
+        rows = hidden_states.shape[0]
+        picks = self._op(
+            hidden_states,
+            head.weight,
+            temperatures,
+            counter,
+            cast(torch.Tensor, head.org_vocab_start_index).to(torch.int32),
+            cast(torch.Tensor, head.num_org_vocab_padding).to(torch.int32),
+        )
+        width = shard_sample_kernel.OUT_WIDTH
+        gathered = tensor_model_parallel_all_gather(picks, dim=0).view(
+            self.tp_size, width, rows
+        )
+        # Rows 0 / 2 of each shard's picks: f32 bits of the best noisy value
+        # and of the max logit; rows 1 / 3: their token ids. argmax keeps the
+        # first shard, the lowest ids, on ties.
+        values = gathered.view(torch.float32)[:, 0::2]
+        winner = torch.argmax(values, dim=0, keepdim=True)
+        shard = torch.arange(self.tp_size, device=hidden_states.device).view(
+            self.tp_size, 1, 1
+        )
+        ids = torch.where(shard == winner, gathered[:, 1::2], 0).sum(
+            dim=0, dtype=torch.int32
+        )
+        return torch.where(temperatures.view(rows) <= SAMPLING_EPS, ids[1], ids[0])

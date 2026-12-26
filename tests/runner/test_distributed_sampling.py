@@ -29,10 +29,13 @@ from vllm import logger as vllm_logger
 from vllm.lora.layers import LogitsProcessorWithLoRA
 from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
+)
 from vllm.sampling_params import StructuredOutputsParams
 
 from vllm_torchtpu.layers.adapter import dp_vocab_parallel
-from vllm_torchtpu.layers.adapter.sample import counter_uniform
+from vllm_torchtpu.layers.adapter.sample import counter_uniform, top_k_top_p
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
@@ -928,6 +931,8 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
         return tokens, counter + 1, tokens.reshape(-1).to(torch.int32)
 
     runner.sample_distributed_topk_topp = record(Mode.TOPK_TOPP, 11)
+    runner._pure_temp_samplers = {}
+    runner._shard_sample_kernel = None
     runner.sample_distributed_pure_temp = record_pure_temp
     runner.select_mixed_distributed_tokens = lambda tk, topk_t, pure_t: torch.where(
         tk > 0, topk_t, pure_t
@@ -972,6 +977,8 @@ def test_pure_temp_chunk_samples_its_rows_inside_the_sampler():
         tokens = torch.full((rows.shape[0], 1), 5, dtype=torch.int64)
         return tokens, counter + 1, tokens.reshape(-1).to(torch.int32)
 
+    runner._pure_temp_samplers = {}
+    runner._shard_sample_kernel = None
     runner.sample_distributed_pure_temp = pure_temp
     hidden = torch.zeros((16, 8), dtype=torch.bfloat16)
     rows = torch.tensor([0, 1, 1, 1], dtype=torch.int32)
@@ -1002,6 +1009,8 @@ def _sampler_copy_runner(sampled_tokens: torch.Tensor):
     def pure_temp(hidden, rows, temps, counter):
         return sampled_tokens, counter + 1, sampled_tokens.reshape(-1).to(torch.int32)
 
+    runner._pure_temp_samplers = {}
+    runner._shard_sample_kernel = None
     runner.sample_distributed_pure_temp = pure_temp
     return runner
 
@@ -1021,6 +1030,103 @@ def test_sampler_token_copy_follows_the_pure_temp_chunk_it_sampled():
     assert runner._sampler_token_copy(torch.cat([out, out]), None) is None
     runner._pure_temp_flat_tokens = None
     assert runner._sampler_token_copy(out, None) is None
+
+
+def test_shard_sample_kernel_eligibility(monkeypatch):
+    weight = torch.zeros((4096, 256), dtype=torch.bfloat16)
+    shard = _shards(weight, 2, min_shard_rows=4096)[0]
+    owner = _Owner(shard, 8192)
+    head_ineligible = distributed_sampling_ops.shard_sample_head_ineligible
+    assert "quant" in head_ineligible(owner)
+    shard.quant_method = UnquantizedEmbeddingMethod()
+    assert head_ineligible(owner) is None
+    kernel = distributed_sampling_ops.ShardSampleKernel(owner)
+    assert kernel.v_total == 8192
+    assert kernel.ineligible(32) is None
+    assert "rows" in kernel.ineligible(64)
+    shard.bias = torch.zeros(4096)
+    assert "bias" in head_ineligible(owner)
+    shard.bias = None
+    for capped in (_Owner(shard, 8192, scale=0.5), _Owner(shard, 8192, soft_cap=30.0)):
+        assert "scales" in head_ineligible(capped)
+    monkeypatch.setenv("TPU_VOCAB_PARALLEL_SAMPLE_KERNEL", "0")
+    assert "TPU_VOCAB_PARALLEL_SAMPLE_KERNEL" in head_ineligible(owner)
+
+
+@pytest.mark.parametrize("num_pad", [0, 1000])
+def test_shard_sample_kernel_picks_the_full_vocab_gumbel_max(monkeypatch, num_pad):
+    """The best shard's kernel pick (emulated per shard in torch) equals one
+    Gumbel-max over the whole vocabulary with the same counter noise; greedy
+    rows take the full-vocabulary argmax."""
+    tp_size, hidden, rows = 4, 64, 8
+    vocab = 4 * 2048 - num_pad
+    gen = torch.Generator().manual_seed(5)
+    weight = (torch.randn(vocab, hidden, generator=gen) * 0.3).to(torch.bfloat16)
+    shards = _shards(weight, tp_size, min_shard_rows=2048)
+    for shard in shards:
+        shard.quant_method = UnquantizedEmbeddingMethod()
+    kernels = [
+        distributed_sampling_ops.ShardSampleKernel(_Owner(shards[r], vocab))
+        for r in range(tp_size)
+    ]
+    h = torch.randn(rows, hidden, generator=gen).to(torch.bfloat16)
+    temps = torch.tensor([1.0, 0.0, 0.6, 1.3, 1e-6, 2.0, 0.8, 1.0]).view(rows, 1)
+    counter = torch.tensor(counter_uniform.initial_counter(11), dtype=torch.int32)
+    v_total = kernels[0].v_total
+    row_ids = torch.arange(rows, dtype=torch.int32).view(rows, 1)
+
+    def noise(cols: torch.Tensor) -> torch.Tensor:
+        u = counter_uniform.counter_uniform_at(counter, row_ids * v_total + cols)
+        return top_k_top_p.gumbel_noise_from_uniform(u)
+
+    inv_t = 1.0 / torch.where(temps <= 1e-5, 1.0, temps)
+
+    def kernel_op(x, w, t, c, start, pad):
+        logits = (x.float() @ w.float().T).to(torch.bfloat16).float()
+        cols = torch.arange(w.shape[0], dtype=torch.int32)
+        logits = torch.where(cols < w.shape[0] - pad, logits, float("-inf"))
+        noisy = logits * inv_t + noise(start + cols)
+        best, best_id = noisy.max(dim=1)
+        top, top_id = logits.max(dim=1)
+        return torch.stack(
+            [
+                best.view(torch.int32),
+                best_id.to(torch.int32) + start,
+                top.view(torch.int32),
+                top_id.to(torch.int32) + start,
+            ]
+        )
+
+    for kernel in kernels:
+        kernel._op = kernel_op
+    outs = _run_across_ranks(
+        lambda r: kernels[r].sample(h, temps, counter), tp_size, monkeypatch
+    )
+    full = (h.float() @ weight.float().T).to(torch.bfloat16).float()
+    # The padding rows sit after the vocabulary: token ids are global columns.
+    cols = torch.arange(vocab, dtype=torch.int32)
+    expect_sampled = torch.argmax(full * inv_t + noise(cols), dim=1)
+    expect_greedy = torch.argmax(full, dim=1)
+    expect = torch.where(temps.view(rows) <= 1e-5, expect_greedy, expect_sampled)
+    for out in outs:
+        assert out.dtype == torch.int32 and out.shape == (rows,)
+        assert torch.equal(out.to(torch.int64), expect)
+
+
+def test_pure_temp_sampler_takes_the_kernel_at_the_rows_it_fits():
+    runner = object.__new__(TPUModelRunner)
+    runner._pure_temp_samplers = {}
+    runner._shard_sample_kernel = SimpleNamespace(
+        ineligible=lambda rows: None if rows <= 32 else f"{rows} rows"
+    )
+    runner.sample_distributed_pure_temp = "xla"
+    runner.sample_distributed_pure_temp_in_kernel = "kernel"
+    assert runner._pure_temp_sampler(32) == "kernel"
+    assert runner._pure_temp_sampler(64) == "xla"
+    runner._shard_sample_kernel = None
+    # Decided once per row count.
+    assert runner._pure_temp_sampler(32) == "kernel"
+    assert runner._pure_temp_sampler(16) == "xla"
 
 
 def test_pure_temp_temperatures_upload_once_while_the_rows_repeat():
@@ -1327,7 +1433,7 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
         _precompile_timed=_timed,
         select_sample_hidden_states=_rec_select,
         sample_distributed_topk_topp=lambda _h, t, _k, _p, u: _rec_sample(t, u),
-        sample_distributed_pure_temp=_rec_pure_temp,
+        _pure_temp_sampler=lambda _rows: _rec_pure_temp,
         _pure_temp_rng_counter=lambda: counter,
         select_mixed_distributed_tokens=lambda tk, a, b: (
             mixed_calls.append(tk.shape[0]) or torch.where(tk > 0, a, b)

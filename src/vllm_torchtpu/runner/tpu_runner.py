@@ -1338,6 +1338,13 @@ class TPUModelRunner(GPUModelRunner):
         self._pure_temp_counter: torch.Tensor | None = None
         # The last PURE_TEMP temperature upload (`_padded_pure_temp_temperatures`).
         self._pure_temp_temperatures: _PureTempTemperatures | None = None
+        # The shard_sample kernel of the head owner, when it fits the head
+        # (`_resolve_shard_sample_kernel`), and the compiled PURE_TEMP sampler
+        # per padded row count (`_pure_temp_sampler`).
+        self._shard_sample_kernel: distributed_sampling_ops.ShardSampleKernel | None = (
+            None
+        )
+        self._pure_temp_samplers: dict[int, Callable[..., Any]] = {}
         # JAX Mesh for shard_map ops in TPU kernels. Real DP is vLLM
         # multi-engine DP, so this per-worker mesh only has a model axis.
         self.mesh = self._create_mesh_for_parallelism()
@@ -7002,6 +7009,7 @@ class TPUModelRunner(GPUModelRunner):
                         speculative=self.speculative_config is not None,
                     )
                 )
+                self._resolve_shard_sample_kernel()
 
         # If using eagle3/mtp or dflash speculative decoding, load the draft model and
         # share the target's embeddings / LM head (if the draft requires it).
@@ -8137,7 +8145,7 @@ class TPUModelRunner(GPUModelRunner):
                 )
                 synchronize_tensors(out_topk)
                 # Warmup leaves the served draw stream where it was.
-                out_pure, _, _ = self.sample_distributed_pure_temp(
+                out_pure, _, _ = self._pure_temp_sampler(num_reqs)(
                     dummy_hidden,
                     None,
                     dummy_temperatures,
@@ -8160,7 +8168,7 @@ class TPUModelRunner(GPUModelRunner):
                     device=self.device,
                 )
                 for num_reqs in self.num_reqs_paddings:
-                    out_pure, _, _ = self.sample_distributed_pure_temp(
+                    out_pure, _, _ = self._pure_temp_sampler(num_reqs)(
                         dummy_hidden,
                         torch.zeros(num_reqs, dtype=torch.int32, device=self.device),
                         torch.ones(
@@ -10844,6 +10852,70 @@ class TPUModelRunner(GPUModelRunner):
         return tokens, counter + 1, tokens.reshape(-1).to(torch.int32)
 
     @tpu_compile
+    def sample_distributed_pure_temp_in_kernel(
+        self,
+        hidden_states: torch.Tensor,
+        rows: torch.Tensor | None,
+        temperatures: torch.Tensor,
+        counter: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``sample_distributed_pure_temp`` through the shard_sample kernel
+        (``distributed_sampling_ops.ShardSampleKernel``)."""
+        if self._shard_sample_kernel is None:
+            raise RuntimeError("the shard_sample sampler requires its kernel")
+        if rows is not None:
+            hidden_states = torch.index_select(hidden_states, 0, rows)
+        flat = self._shard_sample_kernel.sample(hidden_states, temperatures, counter)
+        return flat.view(-1, 1).to(torch.int64), counter + 1, flat
+
+    def _resolve_shard_sample_kernel(self) -> None:
+        """Builds the shard_sample kernel for the vocab-parallel head owner
+        when the head fits it (outside any trace: it creates a torch op)."""
+        owner = self._distributed_sampling_owner
+        if owner is None:
+            return
+        reason = distributed_sampling_ops.shard_sample_head_ineligible(owner)
+        if reason is not None:
+            logger.info(
+                "%s: PURE_TEMP uses the XLA sampler: %s",
+                runner_utils.VOCAB_PARALLEL_SAMPLING_KEY,
+                reason,
+            )
+            return
+        self._shard_sample_kernel = distributed_sampling_ops.ShardSampleKernel(owner)
+
+    def _pure_temp_sampler(self, num_rows: int) -> Callable[..., Any]:
+        """The compiled PURE_TEMP sampler for ``num_rows`` padded rows: the
+        shard_sample kernel where it takes the row count, else the XLA
+        sampler. Decided, and logged, once per row count."""
+        sampler = self._pure_temp_samplers.get(num_rows)
+        if sampler is not None:
+            return sampler
+        kernel = self._shard_sample_kernel
+        reason = (
+            "no shard_sample kernel for this head"
+            if kernel is None
+            else kernel.ineligible(num_rows)
+        )
+        if reason is None:
+            sampler = self.sample_distributed_pure_temp_in_kernel
+            logger.info(
+                "%s: PURE_TEMP at %d rows samples in the shard_sample kernel",
+                runner_utils.VOCAB_PARALLEL_SAMPLING_KEY,
+                num_rows,
+            )
+        else:
+            sampler = self.sample_distributed_pure_temp
+            logger.info(
+                "%s: PURE_TEMP at %d rows uses the XLA sampler: %s",
+                runner_utils.VOCAB_PARALLEL_SAMPLING_KEY,
+                num_rows,
+                reason,
+            )
+        self._pure_temp_samplers[num_rows] = sampler
+        return sampler
+
+    @tpu_compile
     def select_mixed_distributed_tokens(
         self,
         top_k: torch.Tensor,
@@ -10903,7 +10975,8 @@ class TPUModelRunner(GPUModelRunner):
         def _pure_temp(
             temperatures: torch.Tensor, row_ids: torch.Tensor | None
         ) -> torch.Tensor:
-            tokens, self._pure_temp_counter, flat = self.sample_distributed_pure_temp(
+            sampler = self._pure_temp_sampler(temperatures.shape[0])
+            tokens, self._pure_temp_counter, flat = sampler(
                 sample_hidden_states,
                 row_ids,
                 temperatures,
