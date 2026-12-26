@@ -1035,6 +1035,9 @@ def _build_swap_op(mesh, split: int, masks: tuple[int, ...], param: str):
         mesh=mesh,
         input_partition_specs=(sharded, sharded, PartitionSpec(), PartitionSpec()),
         output_partition_specs=sharded,
+        # The parameter in place: undonated, every round would copy the whole
+        # parameter to move two of its slots.
+        donate_argnums=[0],
     )
 
 
@@ -1073,7 +1076,8 @@ def swap_expert_slots(layer, slots, active) -> None:
             torch.tensor(active[r : r + 1], dtype=torch.int32, device=device),
         )
         mask = (masks[r % len(masks)],)
-        # One parameter at a time: each swap returns a new copy of it.
+        # One parameter at a time; the op updates it in place (donated), and
+        # the copy_ back is aliased.
         for name in (
             "w13_weight",
             "w2_weight",

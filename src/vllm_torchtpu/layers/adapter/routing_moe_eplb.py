@@ -33,10 +33,9 @@ between the EP groups so that each group's share of both evens out:
     the score of whatever expert the kernel serves in slot k.
 
 The experts, the router scores and the picks are unchanged: only which
-device computes an expert moves. A swap returns a new copy of each expert
-parameter before it is written back, so a rebalance needs one layer's largest
-expert parameter per device as free HBM beside the KV cache (w13, 537 MB at
-Qwen3.8's EP32 slices). As with a static placement
+device computes an expert moves. The swap op takes each expert parameter
+donated, so XLA can update the moved slots in place rather than copy the
+parameter. As with a static placement
 (expert_placement.py), an exact tie between two experts' router scores can
 break the other way once they trade slots.
 """
@@ -316,7 +315,7 @@ def _apply(entry: _Layer, swaps) -> None:
     counts.copy_(counts.view(2, -1).index_select(1, index).view(counts.shape))
     # Eager ops are deferred until materialized: run this layer's swaps now,
     # in the same place on every rank, so their collectives cannot interleave
-    # with a later graph's, and one layer's copies at a time hold HBM.
+    # with a later graph's.
     synchronize_tensors(
         [
             layer.w13_weight,
