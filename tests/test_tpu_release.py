@@ -41,6 +41,18 @@ def test_ignores_a_chip_held_by_the_calling_process(monkeypatch):
     assert tpu_release.tpu_device_owners() == {}
 
 
+def test_include_self_reports_the_calling_process(monkeypatch):
+    """Reporting who holds the chips must not hide pytest itself."""
+    _fake_proc(
+        monkeypatch,
+        {f"/proc/{os.getpid()}/fd/4": "/dev/vfio/0", "/proc/123/fd/5": "/dev/vfio/1"},
+    )
+    assert tpu_release.tpu_device_owners(include_self=True) == {
+        "/dev/vfio/0": os.getpid(),
+        "/dev/vfio/1": 123,
+    }
+
+
 def test_scan_skips_the_self_symlinks():
     """`/proc/self` resolves to the caller, and its name is not a number.
 

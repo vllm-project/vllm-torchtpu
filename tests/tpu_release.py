@@ -39,18 +39,20 @@ def _fd_links() -> list[str]:
     return glob.glob("/proc/[0-9]*/fd/*")
 
 
-def tpu_device_owners() -> dict[str, int]:
-    """Device nodes held by a process other than this one.
+def tpu_device_owners(*, include_self: bool = False) -> dict[str, int]:
+    """Device nodes held by a process other than this one, or by any process
+    with `include_self=True`.
 
-    The caller is excluded because an in-process test that touched the TPU
-    runtime holds its chip for the lifetime of pytest, and no amount of
-    waiting will change that.
+    The caller is excluded by default because an in-process test that
+    touched the TPU runtime holds its chip for the lifetime of pytest, and no
+    amount of waiting will change that. `include_self=True` is for reporting
+    who holds the chips rather than waiting for them.
     """
     mine = str(os.getpid())
     owners: dict[str, int] = {}
     for link in _fd_links():
         pid = link.split("/")[2]
-        if pid == mine:
+        if pid == mine and not include_self:
             continue
         try:
             target = os.readlink(link)
