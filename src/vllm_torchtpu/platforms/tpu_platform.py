@@ -1307,7 +1307,8 @@ def _configure_srpt_load_levels(vllm_config: VllmConfig) -> None:
     (core/dp_load_budget.py) were calibrated with: a larger
     max_num_batched_tokens, given on the command line or vLLM's default, is
     lowered to it. Without chunked prefill a prompt must fit one step, so the
-    budget is left as configured."""
+    budget is left as configured. With pacing (srpt.pacing_applies) the DP
+    prefill cadence is set to srpt.PACE_INTERVAL unless one was given."""
     scheduler_config = vllm_config.scheduler_config
     cls = scheduler_config.scheduler_cls
     if not getattr(cls, "__name__", str(cls)).endswith("SrptPrefillScheduler"):
@@ -1338,6 +1339,15 @@ def _configure_srpt_load_levels(vllm_config: VllmConfig) -> None:
         scheduler_config.encoder_cache_size = base
     if (scheduler_config.max_num_scheduled_tokens or 0) > base:
         scheduler_config.max_num_scheduled_tokens = base
+    if srpt.pacing_applies(vllm_config):
+        if scheduler_config.prefill_schedule_interval == 1:
+            scheduler_config.prefill_schedule_interval = srpt.PACE_INTERVAL
+        logger.info(
+            "SrptPrefillScheduler paces prompts with more than %d tokens left "
+            "on every %d-th DP step",
+            envs.VLLM_TPU_SRPT_PACE_TOKENS,
+            scheduler_config.prefill_schedule_interval,
+        )
 
 
 def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:

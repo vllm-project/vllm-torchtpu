@@ -58,6 +58,23 @@ cached output blocks are evicted before any prompt block
 on, the cached prefix of every waiting request is kept at the most recently
 used end of the free queue (core/waiting_prefix_refresh.py).
 
+Pacing of long prompts, under the same lockstep: a long prompt's back-to-back
+chunks make every decode in the DP group run at the chunk step's pace for the
+whole prompt, which is what sets the slowest requests' inter-token latency.
+While no load level caps the step and the smoothed load is at least
+``VLLM_TPU_SRPT_PACE_MIN_LOAD``, a running prefill chunk with more than
+``VLLM_TPU_SRPT_PACE_TOKENS`` prompt tokens left runs only on the DP group's
+prefill-cadence steps (vLLM's ``prefill_schedule_interval``, which the TPU
+platform sets to ``PACE_INTERVAL`` for this scheduler, the same steps on every
+rank): on the other steps it is held like a hold-back above, so a long
+prompt adds one chunk step every PACE_INTERVAL steps instead of a run of them,
+and the paced chunks of different ranks share their steps. A
+prompt's last ``VLLM_TPU_SRPT_PACE_TOKENS`` tokens and every shorter prompt
+run on any step, so time to first token moves only for longer prompts. While
+pacing is on, the cadence holds nothing else back, whatever interval was
+given. A paced chunk keeps its KV blocks, so under KV pressure an
+off-cadence step preempts the longest chunk still running instead.
+
 Select with ``--scheduler-cls``
 ``vllm_torchtpu.core.experimental.srpt_prefill_scheduler.SrptPrefillScheduler``.
 """
@@ -100,6 +117,20 @@ def load_levels_apply(vllm_config) -> bool:
     )
 
 
+# The DP prefill cadence pacing runs on: paced chunks run every PACE_INTERVAL-th
+# lockstep step. A short interval only stretches a long prompt's run of chunk
+# steps over more decoding requests; a long one leaves it in the background of
+# the decodes. On DeepSeek-V4.1 AgentX (DP8, one 2x2x1 host) a replay of
+# client concurrency 64 put the p90 interactivity change at 2: -3 %, 4: +3 %,
+# 8: +9 %, 12: +11 %, 16: +12 %, and p90 E2E latency at +2.4 % from 16 on.
+PACE_INTERVAL = 12
+
+
+def pacing_applies(vllm_config) -> bool:
+    """Whether the scheduler paces long prompts on the DP prefill cadence."""
+    return load_levels_apply(vllm_config) and envs.VLLM_TPU_SRPT_PACE_TOKENS > 0
+
+
 def decode_rows(vllm_config) -> int:
     """Token slots one running request takes in a decode step."""
     spec = vllm_config.speculative_config
@@ -129,6 +160,16 @@ class SrptPrefillScheduler(AsyncScheduler):
             self.max_consecutive_holds,
         )
         self._load_budget = self._make_load_budget()
+        # As the platform configures it (_configure_srpt_load_levels).
+        self._pace_tokens = (
+            envs.VLLM_TPU_SRPT_PACE_TOKENS
+            if self._load_budget is not None
+            and self.scheduler_config.enable_chunked_prefill
+            else 0
+        )
+        self._pace_min_load = envs.VLLM_TPU_SRPT_PACE_MIN_LOAD
+        # Steps that held a paced chunk since the last log line.
+        self._paced_steps = 0
         self._swa_tail_max_load = (
             envs.VLLM_TPU_PREFIX_SWA_TAIL_MAX_LOAD
             if self._load_budget is not None
@@ -304,12 +345,14 @@ class SrptPrefillScheduler(AsyncScheduler):
         if self._budget_log_at:
             logger.info(
                 "SrptPrefillScheduler: step budgets %s over the last %.0f s, "
-                "server-wide load %.1f (smoothed)",
+                "server-wide load %.1f (smoothed), %d steps holding paced chunks",
                 dict(sorted(self._budget_steps.items())),
                 _BUDGET_LOG_INTERVAL_S,
                 self._load_budget.smoothed_load,
+                self._paced_steps,
             )
         self._budget_steps.clear()
+        self._paced_steps = 0
         self._budget_log_at = now + _BUDGET_LOG_INTERVAL_S
 
     def update_from_output(self, scheduler_output, model_runner_output):
@@ -340,11 +383,21 @@ class SrptPrefillScheduler(AsyncScheduler):
         self._gate_swa_tails()
         self._gate_decode_first()
         self._gate_prefix_refresh()
+        pace = False
+        if self._pace_tokens:
+            # The cadence is pacing's (pacing_applies): an off-cadence step
+            # holds paced chunks and nothing else.
+            pace = (
+                throttle_prefills
+                and budget is None
+                and self._load_budget.smoothed_load >= self._pace_min_load
+            )
+            throttle_prefills = False
         if budget is not None:
             self.max_num_scheduled_tokens = min(tokens, budget)
             self.scheduler_config.max_num_batched_tokens = min(inputs, budget)
         try:
-            output = self._schedule(throttle_prefills)
+            output = self._schedule(throttle_prefills, pace)
         finally:
             self.max_num_scheduled_tokens = tokens
             self.scheduler_config.max_num_batched_tokens = inputs
@@ -353,15 +406,26 @@ class SrptPrefillScheduler(AsyncScheduler):
         self._refresh_waiting_prefixes()
         return output
 
-    def _schedule(self, throttle_prefills: bool) -> SchedulerOutput:
+    def _schedule(self, throttle_prefills: bool, pace: bool = False) -> SchedulerOutput:
         held: list[Request] = []
         target = None
         prefilling: list[Request] = []
+        paced: list[Request] = []
         if not throttle_prefills and self.policy == SchedulingPolicy.FCFS:
             self._prune_hold_state()
             self._order_running()
             prefilling = [r for r in self.running if r.is_prefill_chunk]
-            held, target = self._select_chunks_to_hold()
+            if pace:
+                paced = [
+                    r
+                    for r in prefilling
+                    if self._remaining(r) > self._pace_tokens
+                    and not self._is_stalled(r)
+                ]
+                self.running[:] = [r for r in self.running if r not in paced]
+                self._paced_steps += bool(paced)
+            held, target = self._select_chunks_to_hold(len(paced))
+            held = paced + held
 
         decoding = [r.request_id for r in self.running if not r.is_prefill_chunk]
         held_ids = {r.request_id for r in held}
@@ -384,6 +448,8 @@ class SrptPrefillScheduler(AsyncScheduler):
             self.cache_config.block_size, self._prefill_room(scheduled, decoding)
         )
         for r in prefilling:
+            if r in paced:
+                continue
             if progress_tokens <= 0 and r.is_prefill_chunk:
                 # Decodes took the whole step: no prefill could have run.
                 continue
@@ -545,12 +611,15 @@ class SrptPrefillScheduler(AsyncScheduler):
         blocks, num_hit_tokens, _, _ = self._get_local_prefix_cache_hit(request)
         return blocks, num_hit_tokens
 
-    def _select_chunks_to_hold(self) -> tuple[list[Request], Request | None]:
-        """Return ``(chunks_to_hold, target_waiting_request)``."""
+    def _select_chunks_to_hold(
+        self, num_paced: int = 0
+    ) -> tuple[list[Request], Request | None]:
+        """Return ``(chunks_to_hold, target_waiting_request)``. ``num_paced``
+        requests are already out of RUNNING for the step and keep their slots."""
         if not any(r.is_prefill_chunk for r in self.running):
             return [], None
         if (
-            len(self.running) + self.num_waiting_for_streaming_input
+            len(self.running) + num_paced + self.num_waiting_for_streaming_input
             >= self.max_num_active_reqs
         ):
             return [], None
