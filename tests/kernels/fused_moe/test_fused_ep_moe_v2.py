@@ -37,6 +37,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax import lax
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
@@ -47,6 +48,7 @@ from vllm_torchtpu.kernels.fused_moe.v2 import (
     host,
     kernel,
     layer,
+    tuned_block_sizes,
 )
 
 pytestmark = pytest.mark.multichip
@@ -970,19 +972,23 @@ def test_fp4_prefill_trimmed_block512_tracks_dense_reference(
         rhs_qb=rhs_qb,
         logical_intermediate_size=logical_inter,
     )
-    # Build afresh, and record that the build took the fused epilogue.
+    # This shape is not in the timed set, so add it: the served DeepSeek-V4.1
+    # shape takes the ladder, and its short rungs need a value check.
+    key = (pltpu.get_tpu_info().chip_version, CAPACITY, hidden, inter, rhs_qb)
+    monkeypatch.setattr(tuned_block_sizes, "DENSE_HEIGHT_LADDER", frozenset({key}))
+    # Build afresh, and record that the build took the fused epilogue per rung.
     fused_calls = []
     real_fused = kernel.expert_ffn_blockscale_fused
 
     def spy(*args, **kwargs):
-        fused_calls.append(kwargs.get("logical_intermediate_size"))
+        fused_calls.append((args[0].shape[0], kwargs.get("logical_intermediate_size")))
         return real_fused(*args, **kwargs)
 
     kernel._BUILD_CACHE.clear()
     layer._LAYER_SM_CACHE.clear()
     monkeypatch.setattr(kernel, "expert_ffn_blockscale_fused", spy)
     out = fused_ep_moe_v2(x, *weights, *scales_in, gating, sharded_plan=True, **common)
-    assert fused_calls and set(fused_calls) == {logical_inter}
+    assert set(fused_calls) == {(rows, logical_inter) for rows in (32, 64, 96, 128)}
     decoded_w1 = jnp.concatenate(
         [
             decoded[0][:, :, :logical_inter],
