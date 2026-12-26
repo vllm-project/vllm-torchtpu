@@ -703,6 +703,7 @@ def _build_fused_ep_moe_kernel(
     presum_rows=False,
     stacked=False,
     scale_row_axis=False,
+    relay_tokens=0,
 ):
     """Build the pallas_call and the function that invokes it. ``wire_dtype``:
     `host.weight_form`'s wire override (None: the format's own wire).
@@ -741,7 +742,14 @@ def _build_fused_ep_moe_kernel(
     ``scale_row_axis`` (with ``fp4_colscale``, f32 scales): the block scales
     keep the grouped matmul's singleton row axis, [E, blocks, 1, N], as the
     bf16-pair words do; the scale copy reads row 0 of it, so the caller
-    hands the installed tables over without relaying them out per call."""
+    hands the installed tables over without relaying them out per call.
+
+    ``relay_tokens`` (the step's token count; with ``presum_rows``) pre-sums
+    across the chip as well (`host.presum_absorbed`): the rows this shard
+    relays go to the sibling core's slab, one row per token past the slab
+    (`host.relay_row_base`), from the slab once their tile has committed;
+    the sibling waits for them at the head of the visit that adds them,
+    per sibling visit (`host.shard_absorb_list`'s counts)."""
     if act_fn not in ACT_FNS:
         raise NotImplementedError(
             f"the fused EP MoE kernel fuses {ACT_FNS}; got {act_fn!r}"
@@ -989,6 +997,15 @@ def _build_fused_ep_moe_kernel(
             "presum_rows reads partner rows back from the contribution slab: "
             "it takes commit_slab"
         )
+    relays = relay_tokens > 0
+    if relays and not (presum_rows and streams_weights and ep % 2 == 0):
+        raise ValueError(
+            "relay_tokens pre-sums across a chip's two cores on top of "
+            "presum_rows, sends a tile's relays once the next tile's down-slab "
+            "wait has landed its commits (a streamed four-bit build) and pairs "
+            f"shards 2c and 2c + 1; got presum_rows={presum_rows}, "
+            f"weight_format={weight_format!r}, ep={ep}"
+        )
     # A slab build pushes tile t - 1 from the slab at tile t's down-slab wait
     # (`tile_body`), a barrier the streamed body already has, rather than at
     # tile t + 1's head: by then the commit has long landed, and the wire
@@ -996,6 +1013,8 @@ def _build_fused_ep_moe_kernel(
     pushes_mid_tile = not push_from_vmem and streams_weights
     presum_chunk = host.PRESUM_ROWS_PER_CHUNK
     presum_lmax = host.presum_list_rows(ragged_rows_alloc) if presum_rows else 0
+    relay_lmax = host.relay_list_rows(relay_tokens)
+    relay_base = host.relay_row_base(ragged_rows_alloc)
     # An unquantized wire's scale mirror only carries ones (wire_row_and_scale),
     # so such a build moves no mirror and its combine applies no row scale.
     moves_mirror = jnp.dtype(form.wire_dtype) != jnp.dtype(host.BF16)
@@ -1034,7 +1053,9 @@ def _build_fused_ep_moe_kernel(
         # This shard's expert-parallel index, as data rather than
         # `lax.axis_index` -- see N_RANK_TABLES.
         rank_sm = next(it)
-        # absorb_n_sm[0]: how many entries the pre-sum list holds.
+        # absorb_n_sm[0]: how many entries the pre-sum list holds; with relays
+        # [1] the relay list's length, then per sibling visit its end tile
+        # ([2:2 + G]) and the rows it relays here ([2 + G:]).
         absorb_n_sm = next(it) if presum_rows else None
         # layer_sm[0]: the stacks' row this layer reads (`stacked`).
         layer_sm = next(it) if stacked else None
@@ -1085,6 +1106,8 @@ def _build_fused_ep_moe_kernel(
             w1_hbm, w2_hbm = w1_hbm.at[row], w2_hbm.at[row]
             if has_scales:
                 w1s_hbm, w2s_hbm = w1s_hbm.at[row], w2s_hbm.at[row]
+        relay_words_hbm = next(it) if relays else None
+        relay_tok_hbm = next(it) if relays else None
         if rhs_packed4:
             # Packed-u32 weight stream: the four-bit [G, K, N] refs viewed as
             # [G, K//8, N] uint32, so the DMA moves half the bytes.
@@ -1148,6 +1171,14 @@ def _build_fused_ep_moe_kernel(
             n_absorb = absorb_n_sm[0]
             # The list entry the next tile's run starts at.
             cursor_sm[0] = jnp.int32(0)
+        if relays:
+            relay_words_sm, relay_tok_sm, relay_list_sem, relay_send_sem, relay_sems = (
+                next(it) for _ in range(5)
+            )
+            n_relay = absorb_n_sm[1]
+            # The next relay to send, and the next sibling visit to wait for.
+            cursor_sm[1] = jnp.int32(0)
+            cursor_sm[2] = jnp.int32(0)
         entry_sem = next(it)  # the entry barrier's second phase
 
         me = rank_sm[0, 0]
@@ -1622,6 +1653,60 @@ def _build_fused_ep_moe_kernel(
                 )
             ]
 
+        def relay_list_copies():
+            """The relay list's two HBM -> SMEM copies, whole length."""
+            return [
+                pltpu.make_async_copy(src, dst, relay_list_sem)
+                for src, dst in (
+                    (relay_words_hbm, relay_words_sm),
+                    (relay_tok_hbm, relay_tok_sm),
+                )
+            ]
+
+        def send_relays(row_lo, row_hi, visit_i):
+            """Send the relays of slab rows [row_lo, row_hi), committed and
+            landed, to the sibling core: each on the semaphore of the visit
+            it is sent from, which the sibling's head waits count."""
+
+            def in_range(j):
+                row = relay_words_sm[jnp.minimum(j, relay_lmax - 1)] & 0xFFFF
+                return jnp.logical_and(
+                    j < n_relay, jnp.logical_and(row >= row_lo, row < row_hi)
+                )
+
+            def one(j):
+                src = lax.shift_right_logical(relay_words_sm[j], 16)
+                pltpu.make_async_remote_copy(
+                    src_ref=contrib_hbm.at[pl.ds(src, 1)],
+                    dst_ref=contrib_hbm.at[pl.ds(relay_base + relay_tok_sm[j], 1)],
+                    send_sem=relay_send_sem,
+                    recv_sem=relay_sems.at[visit_i],
+                    device_id=(jnp.bitwise_xor(me, 1),),
+                    device_id_type=pl.DeviceIdType.MESH,
+                ).start()
+                return j + 1
+
+            cursor_sm[1] = lax.while_loop(in_range, one, cursor_sm[1])
+
+        def wait_relays(upto):
+            """Wait out every sibling visit that ends by tile `upto`: its
+            relays are what the visits from here on add."""
+
+            def due(u):
+                end = absorb_n_sm[2 + jnp.minimum(u, g_local - 1)]
+                return jnp.logical_and(u < g_local, end <= upto)
+
+            def one(u):
+                rows = absorb_n_sm[2 + g_local + u]
+
+                @pl.when(rows > 0)
+                def _():
+                    _rows_wait(relay_sems.at[u], contrib_hbm, rows)
+
+                return u + 1
+
+            cursor_sm[2] = lax.while_loop(due, one, cursor_sm[2])
+
         def issue_partners(start, count):
             """Stage list entries [start, start + count) 's partner rows."""
 
@@ -1707,6 +1792,11 @@ def _build_fused_ep_moe_kernel(
                 def _():
                     for copy in absorb_list_copies():
                         copy.wait()
+
+            if relays:
+                # This visit adds relays only from sibling visits that end
+                # at or before its first tile (`host.presum_absorbed`).
+                wait_relays(carry[0])
 
             # Refill the slot for the expert DISTANCE ahead: the previous
             # expert last read it, and DISTANCE < nbuf keeps it off both live
@@ -2267,6 +2357,19 @@ def _build_fused_ep_moe_kernel(
                 @pl.when(tile_count == 0)
                 def _():
                     entry_done()
+                    if relays:
+
+                        @pl.when(n_relay > 0)
+                        def _():
+                            for copy in relay_list_copies():
+                                copy.wait()
+
+                if relays:
+                    # Tile t - 1's commits landed at this tile's down-slab
+                    # wait (`push_prev`).
+                    @pl.when(t > 0)
+                    def _():
+                        send_relays(row_base - tile_m, row_base, visit_i)
 
                 if push_from_vmem:
                     rows_out, subs_out = ship_tile(
@@ -2376,6 +2479,13 @@ def _build_fused_ep_moe_kernel(
                 for copy in absorb_list_copies():
                     copy.start()
 
+        if relays:
+
+            @pl.when(n_relay > 0)
+            def _():
+                for copy in relay_list_copies():
+                    copy.start()
+
         # A one-group first visit has no boundary to issue the second visit's
         # window at (`tile_body`): the slot its second group would have used
         # takes it. (One local expert has no second visit, and visit_sm[1]
@@ -2475,6 +2585,11 @@ def _build_fused_ep_moe_kernel(
             # the mid-tile push) out of the slab (`tile_body`).
             behind = 1 if pushes_mid_tile else 2
             push_expert(e, jnp.maximum(tiles_of(e) - behind, 0) * tile_blocks)
+            if relays:
+                # The last tile's, ahead of the next visit, so every relay a
+                # sibling visit waits for has gone out by the tile it ends at.
+                last = expert_base_sm[e] + (tiles_of(e) - 1) * tile_m
+                send_relays(last, expert_base_sm[e] + expert_rows_sm[e], visit_i)
             return carry
 
         carry0 = tuple(jnp.int32(0) for _ in range(6 if push_from_vmem else 4))
@@ -2511,6 +2626,13 @@ def _build_fused_ep_moe_kernel(
             # only the mirror's hop is still owed.
             if moves_mirror:
                 _rows_wait(mehop_scl_sem, rscl_hbm, count(host.COUNT_SELF_MIRROR))
+            if relays:
+
+                @pl.when(n_relay > 0)
+                def _():
+                    _rows_wait(relay_send_sem, contrib_hbm, n_relay)
+
+                wait_relays(jnp.int32(2**30))
 
         drain_transport()
         if tail_barrier:
@@ -2590,11 +2712,22 @@ def _build_fused_ep_moe_kernel(
             [
                 pltpu.SMEM((presum_lmax,), jnp.int32),  # absorb_words_sm
                 pltpu.SMEM((presum_lmax,), jnp.float32),  # absorb_ratio_sm
-                pltpu.SMEM((1,), jnp.int32),  # cursor_sm
+                pltpu.SMEM((3,), jnp.int32),  # cursor_sm
                 pltpu.SemaphoreType.DMA,  # list_sem
                 pltpu.SemaphoreType.DMA,  # part_sem
             ]
             if presum_rows
+            else []
+        )
+        + (
+            [
+                pltpu.SMEM((relay_lmax,), jnp.int32),  # relay_words_sm
+                pltpu.SMEM((relay_lmax,), jnp.int32),  # relay_tok_sm
+                pltpu.SemaphoreType.DMA,  # relay_list_sem
+                pltpu.SemaphoreType.DMA,  # relay_send_sem
+                pltpu.SemaphoreType.DMA((g_local,)),  # relay_sems
+            ]
+            if relays
             else []
         )
         + [pltpu.SemaphoreType.REGULAR]  # entry_sem
@@ -2610,6 +2743,7 @@ def _build_fused_ep_moe_kernel(
         + int(has_w1_bias)
         + int(has_w2_bias)
         + 2 * int(presum_rows)
+        + 2 * int(relays)
     )
 
     def make_call(recv_rows):
@@ -2624,7 +2758,8 @@ def _build_fused_ep_moe_kernel(
                 f"number of {ROWBLK}-row blocks, which is the unit every "
                 "transport into it moves"
             )
-        # contrib and cscl are sized for the no-drop worst case.
+        # contrib and cscl are sized for the no-drop worst case; contrib also
+        # takes the sibling's relays past it.
         contrib_rows = ragged_rows_alloc
         wire = form.wire_dtype
         out_shape = [
@@ -2633,7 +2768,9 @@ def _build_fused_ep_moe_kernel(
                 (host.arrival_mirror_rows(recv_rows, ep * g_local, tile_m), tile_m),
                 jnp.float32,
             ),
-            jax.ShapeDtypeStruct((contrib_rows, lane_blocks, HIDDEN_LANE_BLOCK), wire),
+            jax.ShapeDtypeStruct(
+                (contrib_rows + relay_tokens, lane_blocks, HIDDEN_LANE_BLOCK), wire
+            ),
             jax.ShapeDtypeStruct(
                 (host.contrib_mirror_rows(contrib_rows, g_local, tile_m), tile_m),
                 jnp.float32,
@@ -2669,6 +2806,7 @@ def _build_fused_ep_moe_kernel(
             f"{'' if tail_barrier else '_notail'}"
             f"{'_presum' if presum_rows else ''}"
             f"{'_stacked' if stacked else ''}"
+            f"{'_chips' if relays else ''}"
             f"_g{g_local}_c{capacity}_nb{nbuf}"
         )
         return pl.pallas_call(
@@ -2713,9 +2851,10 @@ def _build_fused_ep_moe_kernel(
     ):
         """The served ragged transport form; returns arrivals and scales.
 
-        absorb = (entries, words, ratios) is `host.shard_absorb_list`'s,
-        exactly where the build pre-sums; layer (int32[1]) the stacks' row,
-        exactly where the build is `stacked`."""
+        absorb = (counts, words, ratios[, relay words, relay tokens]) is
+        `host.shard_absorb_list`'s counts and `host.absorb_list_entries`'
+        lists, exactly where the build pre-sums; layer (int32[1]) the stacks'
+        row, exactly where the build is `stacked`."""
         # tables = the block-unit transport tuple and the row-unit push
         # tuple, (rows, base) from shard_expert_slabs, act_scales the
         # activation scale slab in the dense lane-block view
