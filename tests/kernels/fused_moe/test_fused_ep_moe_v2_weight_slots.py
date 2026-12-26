@@ -854,3 +854,70 @@ def test_to_slots_pallas_threshold_and_routing_window():
     assert "moe_v2_to_slots" not in _ir(1023, topk=4)  # 4092 < 4096
     assert "moe_v2_to_slots" in _ir(1024, topk=4)  # 4096 >= 4096
     assert "moe_v2_to_slots" in _ir(2048, topk=6)
+@pytest.mark.parametrize(
+    "hidden,inter,phase",
+    [
+        # DeepSeek-V4.1: the down phase is the larger one.
+        (
+            5120,
+            2560,
+            [
+                ("down_bf16", (128, 5120), jnp.bfloat16),
+                ("wire_rows", (128, 5120), host.FP8),
+            ],
+        ),
+        # A wide `inter`: the gate/up chunks outweigh the down projection.
+        (2048, 6144, [("mid_chunks", (128, 6144), jnp.bfloat16)]),
+    ],
+    ids=["down", "gate_up"],
+)
+def test_fused_epilogue_vmem_estimate_counts_the_larger_phase(hidden, inter, phase):
+    """An undercount still fits nbuf=3, so pin the list itself."""
+    chunk = kernel.FP4_OUTPUT_CHUNK
+    arrays = host.vmem_tile_body_arrays(
+        128,
+        hidden,
+        inter,
+        weight_format=host.WeightFormat.FP4,
+        rhs_qb=512,
+        fused_epilogue=True,
+        fp4_output_chunk=chunk,
+    )
+    assert arrays == [
+        ("mid_q", (128, inter), host.FP8),
+        ("acc_chunks", (4, 128, chunk), jnp.float32),
+        ("widened_weight_block", (host.WIDENED_BLOCK_BUFFERS, 512, chunk), host.FP8),
+        *phase,
+    ]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("inter,fused", [(192, False), (256, True)])
+def test_builder_fuses_the_epilogue_only_for_lane_aligned_inter(
+    monkeypatch, inter, fused
+):
+    """rhs_qb=64 admits an `inter` that is not a multiple of 128; that HBM-slab
+    build has to keep the unfused epilogue."""
+    info = kernel.pltpu.get_tpu_info_for_chip(kernel.pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(kernel.pltpu, "get_tpu_info", lambda: info)
+    seen = []
+    real = host.fit_weight_slots
+
+    def fit(*args, **kwargs):
+        seen.append(kwargs["fused_epilogue"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(host, "fit_weight_slots", fit)
+    g_local, rows_alloc = 2, 512
+    assert not kernel.density_choices(128, rows_alloc, g_local, 1)[1]
+    kernel._build_fused_ep_moe_kernel(
+        g_local=g_local,
+        capacity=128,
+        hidden=1024,
+        inter=inter,
+        ep=1,
+        weight_format=host.WeightFormat.FP4,
+        rhs_qb=64,
+        ragged_rows_alloc=rows_alloc,
+    )
+    assert seen and set(seen) == {fused}
