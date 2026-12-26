@@ -393,8 +393,11 @@ def operands_of(plan: Any) -> list:
 
 
 def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
-    """ATTN_KIND=dcp4 env prerequisites (mkb_backbone.env_refusals' dcp4 branch)."""
+    """ATTN_KIND=dcp4 env prerequisites (mkb_backbone.env_refusals' dcp4 branch). MODE=ws: mkb_wsd's."""
     out = []
+    if (env.get("TPU_MINIMAX_M3_MK_BACKBONE_MODE", "full") or "full").strip() == "ws":
+        from vllm_torchtpu.models.minimax_m3 import mkb_wsd
+        return mkb_wsd.env_refusals(env, args)
 
     def on(name):
         return (env.get(name, "") or "0").strip().lower() not in ("0", "false", "off", "no", "")
