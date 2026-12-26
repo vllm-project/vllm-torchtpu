@@ -275,8 +275,8 @@ def test_submit_deferred_kv_loads_runs_before_modify_prev_and_poll():
     )
     runner._modify_prev_results = lambda: events.append("modify_prev")
     connector = _recording_connector(events)
-    connector.submit_deferred_loads.side_effect = lambda: events.append(
-        "submit_deferred"
+    connector.submit_deferred_loads = MagicMock(
+        side_effect=lambda: events.append("submit_deferred")
     )
 
     with (
