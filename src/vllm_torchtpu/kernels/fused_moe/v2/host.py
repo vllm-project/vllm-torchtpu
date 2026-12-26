@@ -1245,12 +1245,30 @@ def shard_slab_scatter_flat(
     before is done; behind the router glue and the shared expert the second
     and third then wait with the TensorCore idle in front of the fused
     kernel. One scatter over the concatenated destinations is one call.
-    Each table's own index goes to its section; an index past its table (a
-    pair another shard computes) goes to a distinct position past the end,
-    which the scatter drops, as each table's own scatter drops it.
-    ``relay_rows`` is `absorb_list_entries`' own.
+    `slab_scatter_operands` then `slab_scatter_buffer`, split so a caller can
+    fence the scatter alone behind another collective.
     """
     del me
+    size, operands = slab_scatter_operands(
+        routing,
+        shard_stride=shard_stride,
+        rows=rows,
+        scale_bits=scale_bits,
+        absorb=absorb,
+        relay_rows=relay_rows,
+        min_size=min_size,
+    )
+    return slab_scatter_buffer(size, operands)
+
+
+def slab_scatter_operands(
+    routing, *, shard_stride, rows, scale_bits, absorb, relay_rows=0, min_size=0
+):
+    """(buffer length, (index, update)) of `shard_slab_scatter_flat`'s one
+    scatter. Each table's own index goes to its section; an index past its
+    table (a pair another shard computes) goes to a distinct position past
+    the end, which the scatter drops, as each table's own scatter drops it.
+    No index is negative. ``relay_rows`` is `absorb_list_entries`' own."""
     scale_at, lists_at = slab_sections(shard_stride, scale_bits is not None)
     pieces = [(0, shard_stride, rows, _token_of_pair(routing))]
     if scale_bits is not None:
@@ -1269,10 +1287,28 @@ def shard_slab_scatter_flat(
         index.append(jnp.where((at >= 0) & (at < size), at + start, past))
         update.append(value)
         spill += n
-    return (
-        jnp.zeros((total,), jnp.int32)
-        .at[jnp.concatenate(index)]
-        .add(jnp.concatenate(update), mode="drop")
+    return total, (jnp.concatenate(index), jnp.concatenate(update))
+
+
+def slab_scatter_buffer(size, operands, raw_index=False):
+    """The ``size``-long buffer of `slab_scatter_operands`' scatter.
+    ``raw_index`` scatters at the index as it is: none is negative, so jnp's
+    wrap of negative indices (an elementwise pass over the index in front
+    of the scatter) changes nothing."""
+    index, update = operands
+    zeros = jnp.zeros((size,), jnp.int32)
+    if not raw_index:
+        return zeros.at[index].add(update, mode="drop")
+    return lax.scatter_add(
+        zeros,
+        index[:, None],
+        update,
+        lax.ScatterDimensionNumbers(
+            update_window_dims=(),
+            inserted_window_dims=(0,),
+            scatter_dims_to_operand_dims=(0,),
+        ),
+        mode=lax.GatherScatterMode.FILL_OR_DROP,
     )
 
 

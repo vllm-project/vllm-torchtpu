@@ -243,6 +243,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
     MOE_FUSED_EP_V2_SHARDED_PLAN: bool = False
     MOE_FUSED_EP_V2_SP_PRESUM_CHIPS: bool = False
+    TPU_MOE_FUSED_EP_SP_FENCE_OPERANDS: bool = False
     MOE_FUSED_EP_SORTED_GATHER: bool = False
     MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE: int = 0
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
@@ -2320,6 +2321,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # a chip's two cores before the return push (one off-chip row per token
     # and chip instead of two). Reassociates the sum: tolerance-tier numerics.
     "MOE_FUSED_EP_V2_SP_PRESUM_CHIPS": env_bool("MOE_FUSED_EP_V2_SP_PRESUM_CHIPS"),
+    # The fused EP SP op (fused_moe_ep `prebuild_fused_moe_ep_sp`) builds its
+    # one slab scatter's index and update ahead of the fence that holds the
+    # scatter behind the activation all-gather, so that TensorCore work runs
+    # under the gather (fused_ep_moe_v2's ``fence_operands``; same bits).
+    "TPU_MOE_FUSED_EP_SP_FENCE_OPERANDS": env_bool(
+        "TPU_MOE_FUSED_EP_SP_FENCE_OPERANDS"
+    ),
     # Keep the fused EP MoE mesh in EP-rank order and do the activation
     # all-gather outside the kernel's program, over a process group in
     # ascending device-id order, so the SparseCore gather gets its

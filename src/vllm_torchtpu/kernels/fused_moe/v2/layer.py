@@ -53,9 +53,10 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     shard_expert_slabs,
     shard_push_tables_in_rows,
     shard_slab_scatter,
-    shard_slab_scatter_flat,
     shard_token_gather,
     shard_transport_tables_in_blocks,
+    slab_scatter_buffer,
+    slab_scatter_operands,
     slab_token_gather,
     token_gather_window_rows,
     weight_form,
@@ -387,6 +388,7 @@ def fused_ep_moe_v2(
     small_exchange=False,
     layer=None,
     scale_row_axis=False,
+    fence_operands=False,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -489,6 +491,9 @@ def fused_ep_moe_v2(
     one each: the same tables in one SparseCore call. Without
     gather_positions the kernel then reads the scale slab and the lists in
     that call's buffer (the kernel builder's ``one_buffer``).
+    fence_operands (with that buffer) fences only its scatter behind the
+    activation all-gather where ``agq_min_local_tokens`` fences: its index
+    and update are built before the rows land (same bits).
     small_exchange gathers the routing payload with the Pallas small
     all-gather (`tp_all_reduce.all_gather_small`: one barrier and a direct
     copy to every peer) rather than XLA's all-gather, which TPUs run as a
@@ -992,7 +997,11 @@ def fused_ep_moe_v2(
                 wire_hops=wire_hops,
             )
         relay_rows = T if presum_chips else 0
-        if fence_scatters:
+        # fence_operands: the one scatter's index and update are built ahead
+        # of the fence, on the TensorCore under the all-gather; only the
+        # scatter itself waits for the rows (same ops, same bits).
+        fence_ops = fence_scatters and fence_operands and one_buffer
+        if fence_scatters and not fence_ops:
             slab_row, scale_bits, q_g, absorb = lax.optimization_barrier(
                 (slab_row, scale_bits, q_g, absorb)
             )
@@ -1003,9 +1012,8 @@ def fused_ep_moe_v2(
             # slab as the kernel's fixed index window can copy
             # (`token_gather_window_rows`).
             gather_rows = ragged_stride + token_gather_window_rows(capacity)
-            plan_buf = shard_slab_scatter_flat(
+            buf_size, operands = slab_scatter_operands(
                 routing,
-                me,
                 shard_stride=ragged_stride,
                 rows=slab_row,
                 scale_bits=scale_bits,
@@ -1013,6 +1021,9 @@ def fused_ep_moe_v2(
                 relay_rows=relay_rows,
                 min_size=gather_rows,
             )
+            if fence_ops:
+                operands, q_g = lax.optimization_barrier((operands, q_g))
+            plan_buf = slab_scatter_buffer(buf_size, operands, raw_index=fence_ops)
             token_gather = slab_token_gather(routing, plan_buf, gather_rows)
             # The kernel reads the scale slab and the ratios as the f32 bits
             # they are, through views of the i32 buffer it is handed.
@@ -1348,6 +1359,7 @@ def fused_ep_moe_v2(
         bool(visit_ahead),
         fence_scatters,
         bool(one_scatter),
+        bool(fence_operands),
         bool(small_exchange),
         stacked,
         bool(scale_row_axis),

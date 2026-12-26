@@ -802,6 +802,15 @@ def test_one_slab_scatter_matches_the_separate_scatters(presum, skew):
                 )
         else:
             assert entries is None
+        # The split form the fenced SP op runs, scattering at the raw index.
+        flat = host.shard_slab_scatter_flat(
+            r, me, shard_stride=stride, rows=rows, scale_bits=scale_bits, absorb=absorb
+        )
+        size, operands = host.slab_scatter_operands(
+            r, shard_stride=stride, rows=rows, scale_bits=scale_bits, absorb=absorb
+        )
+        raw = host.slab_scatter_buffer(size, operands, raw_index=True)
+        np.testing.assert_array_equal(np.asarray(raw), np.asarray(flat))
         token_only = host.shard_slab_scatter(
             r, me, shard_stride=stride, rows=rows, scale_bits=None, absorb=None
         )

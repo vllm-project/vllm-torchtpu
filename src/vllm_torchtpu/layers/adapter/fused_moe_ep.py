@@ -1198,6 +1198,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             # them one after another behind the shared expert, the second and
             # third with the TensorCore waiting in front of the kernel.
             one_scatter=True,
+            fence_operands=envs.TPU_MOE_FUSED_EP_SP_FENCE_OPERANDS,
             small_exchange=small_exchange,
             layer=layer_row,
         )
