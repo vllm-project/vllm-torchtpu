@@ -462,6 +462,7 @@ def test_precompile_rejection_sampler_vps_cand_draws(monkeypatch, flag_val):
 
     runner = NS(
         _is_async_drafter=True,
+        drafter=None,
         speculative_config=NS(num_speculative_tokens=2),
         rejection_sampler=_FakeRejectionSampler(),
         num_tokens_paddings=[8],
