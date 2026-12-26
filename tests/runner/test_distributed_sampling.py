@@ -1638,13 +1638,16 @@ def _bucket_case(rows: int, vocab: int, full: torch.Tensor, gen: torch.Generator
     )
 
 
+@pytest.mark.parametrize("candidates", [64, 128])
 @pytest.mark.parametrize("seed", range(3))
 @pytest.mark.parametrize("rows", [64, 128])
 def test_spec_verify_from_shards_matches_float32_bisection_path(
-    seed, rows, monkeypatch
+    seed, rows, candidates, monkeypatch
 ):
-    """Shards past the two-stage threshold (4,200 columns): the verify output
-    equals the float32 merge + bisection masks on the same uniforms."""
+    """Shards past the two-stage threshold (4,200 columns): the verify output,
+    at either per-shard candidate count for top_k <= 32, equals the float32
+    merge of 128 candidates per shard + bisection masks on the same
+    uniforms."""
     vocab, hidden, tp_size = 4 * 4200, 16, 4
     gen = torch.Generator().manual_seed(seed)
     weight, owners = _shard_owners(vocab, hidden, tp_size, gen)
@@ -1673,6 +1676,7 @@ def test_spec_verify_from_shards_matches_float32_bisection_path(
             c.req_top_k,
             c.req_top_p,
             u,
+            candidates,
         )  # fmt: skip
     )
     expected = run(
@@ -1682,6 +1686,19 @@ def test_spec_verify_from_shards_matches_float32_bisection_path(
     )
     assert torch.equal(got, expected)
     assert (got[: num_reqs - num_reqs // 4, 0] >= 0).all()
+
+
+def test_chunk_verify_candidates_per_shard_reads_sampled_rows_only():
+    ib, _ = _make_batch(
+        SamplingParams(temperature=0.7, top_k=32, top_p=0.95),
+        SamplingParams(temperature=0.0, top_k=-1),  # greedy, stored as vocab
+        SamplingParams(temperature=1.0, top_k=33, top_p=0.95),
+        vocab_size=512,
+    )
+    pick = distributed_sampling.chunk_verify_candidates_per_shard
+    assert pick(ib, 0, 2) == distributed_sampling_ops.SMALL_VERIFY_CANDIDATES_PER_SHARD
+    assert pick(ib, 1, 2) == distributed_sampling_ops.SMALL_VERIFY_CANDIDATES_PER_SHARD
+    assert pick(ib, 0, 3) == distributed_sampling_ops.CANDIDATES_PER_SHARD
 
 
 def test_verify_mode_supported_only_for_topk_topp_without_synthetic_rates():
@@ -1742,8 +1759,9 @@ def test_runner_verify_distributed_draws_one_uniform_table_per_chunk():
     runner.model_hooks = MagicMock()
     seen = {}
 
-    def verify(h, bonus, target, draft, lengths, seg, grp, temps, k, p, u):
+    def verify(h, bonus, target, draft, lengths, seg, grp, temps, k, p, u, cands):
         seen.update(rows=h.shape[0], temps=temps, top_k=k, u=tuple(u.shape))
+        seen["candidates"] = cands
         return torch.zeros((bonus.shape[0], 4), dtype=torch.int32)
 
     runner.verify_distributed_topk_topp = verify
@@ -1775,6 +1793,7 @@ def test_runner_verify_distributed_draws_one_uniform_table_per_chunk():
     assert seen["temps"].dtype == torch.float32
     assert seen["temps"][:2, 0].tolist() == pytest.approx([0.7, 0.0])
     assert int(seen["top_k"][0, 0]) == 20
+    assert seen["candidates"] == 64
 
 
 def test_precompiled_distributed_verify_graphs_serve_runtime_metadata():
@@ -1793,11 +1812,11 @@ def test_precompiled_distributed_verify_graphs_serve_runtime_metadata():
         return gm.forward
 
     @torch.compile(backend=backend, fullgraph=True, dynamic=False)
-    def verify(h, bonus, target, draft, lengths, seg, grp, temps, k, p, u):
+    def verify(h, bonus, target, draft, lengths, seg, grp, temps, k, p, u, cands):
         rows = bonus.shape[0]
         total = h.float().sum() + temps.sum() + k.sum() + p.sum() + u.sum()
         total = total + target.sum() + draft.sum() + seg.sum() + grp.sum()
-        return (bonus + lengths).unsqueeze(1).expand(rows, 4) + total.int()
+        return (bonus + lengths).unsqueeze(1).expand(rows, 4) + total.int() + cands
 
     runner = object.__new__(TPUModelRunner)
     runner._distributed_sampling_owner = owner
@@ -1822,17 +1841,18 @@ def test_precompiled_distributed_verify_graphs_serve_runtime_metadata():
     runner._precompile_distributed_verify()
     warmed = len(graphs)
     assert runner._spec_verify_warm_pairs() == [(16, 4), (16, 8), (32, 8)]
-    assert warmed == 3
+    assert warmed == 6  # each pair at 64 and 128 candidates per shard
 
     manager_runner = MagicMock()
     manager_runner.device = runner.device
     manager_runner.arange_np = np.arange(64, dtype=np.int32)
     manager_runner.num_tokens_paddings = runner.num_tokens_paddings
     manager_runner.input_ids_cpu = torch.arange(64, dtype=torch.int32)
-    for drafts, padded_num_reqs in (
-        ([3, 3, 3], 4),
-        ([3, 3, 2, 1, 0], 8),
-        ([3] * 6, 8),
+    for drafts, padded_num_reqs, top_k in (
+        ([3, 3, 3], 4, 20),
+        ([3, 3, 2, 1, 0], 8, 20),
+        ([3] * 6, 8, 20),
+        ([3] * 6, 8, 64),
     ):
         num_draft_tokens = np.array(drafts, dtype=np.int32)
         md = SpeculativeDecodingManager(manager_runner).get_spec_decode_metadata(
@@ -1841,7 +1861,7 @@ def test_precompiled_distributed_verify_graphs_serve_runtime_metadata():
             padded_num_reqs=padded_num_reqs,
         )
         runner.input_batch, _ = _make_batch(
-            *[SamplingParams(temperature=1.0, top_k=20, top_p=0.95)] * len(drafts),
+            *[SamplingParams(temperature=1.0, top_k=top_k, top_p=0.95)] * len(drafts),
             vocab_size=vocab,
         )
         rows = md.target_logits_indices.shape[0]

@@ -8219,8 +8219,9 @@ class TPUModelRunner(GPUModelRunner):
     def _precompile_distributed_verify(self) -> None:
         """Warm the verify chunk's hidden-row selection at every (token bucket,
         verify logits length) pair and `verify_distributed_topk_topp` at every
-        `_spec_verify_warm_pairs` shape. The verify program holds a TP
-        all-gather, so its sweep is not rotated."""
+        `_spec_verify_warm_pairs` shape, for both per-shard candidate counts.
+        The verify program holds a TP all-gather, so its sweep is not
+        rotated."""
         if (
             self._distributed_sampling_owner is None
             or not self._verify_from_shards_supported(
@@ -8259,30 +8260,39 @@ class TPUModelRunner(GPUModelRunner):
         # One tensor per argument, as SpecDecodeMetadata passes them: Dynamo
         # guards on arguments being the same tensor, so a graph warmed on a
         # shared tensor recompiles at the first verify step of its shape.
+        # Both per-shard candidate counts `_verify_distributed` may pick.
+        candidate_counts = (
+            distributed_sampling_ops.SMALL_VERIFY_CANDIDATES_PER_SHARD,
+            distributed_sampling_ops.CANDIDATES_PER_SHARD,
+        )
         with self._precompile_timed("distributed_verify"):
             for num_tokens, num_reqs in self._spec_verify_warm_pairs():
-                out = self.verify_distributed_topk_topp(
-                    torch.zeros(
-                        (num_tokens, hsize),
-                        dtype=self._hidden_states_dtype,
-                        device=device,
-                    ),
-                    zeros(num_reqs),
-                    zeros(num_tokens),
-                    zeros(num_tokens),
-                    zeros(num_reqs),
-                    zeros(num_tokens, torch.int64),
-                    zeros(num_tokens),
-                    torch.ones((num_reqs, 1), dtype=torch.float32, device=device),
-                    torch.full((num_reqs, 1), 20, dtype=torch.int32, device=device),
-                    torch.full((num_reqs, 1), 0.95, dtype=torch.float32, device=device),
-                    torch.rand(
-                        (num_reqs + num_tokens, width + 1),
-                        dtype=torch.float32,
-                        device=device,
-                    ),
-                )
-                synchronize_tensors(out)
+                for candidates_per_shard in candidate_counts:
+                    out = self.verify_distributed_topk_topp(
+                        torch.zeros(
+                            (num_tokens, hsize),
+                            dtype=self._hidden_states_dtype,
+                            device=device,
+                        ),
+                        zeros(num_reqs),
+                        zeros(num_tokens),
+                        zeros(num_tokens),
+                        zeros(num_reqs),
+                        zeros(num_tokens, torch.int64),
+                        zeros(num_tokens),
+                        torch.ones((num_reqs, 1), dtype=torch.float32, device=device),
+                        torch.full((num_reqs, 1), 20, dtype=torch.int32, device=device),
+                        torch.full(
+                            (num_reqs, 1), 0.95, dtype=torch.float32, device=device
+                        ),
+                        torch.rand(
+                            (num_reqs + num_tokens, width + 1),
+                            dtype=torch.float32,
+                            device=device,
+                        ),
+                        candidates_per_shard,
+                    )
+                    synchronize_tensors(out)
                 logger.info(
                     "  -- padded_logits_length: %d, num_seqs: %d",
                     num_tokens,
@@ -10998,6 +11008,7 @@ class TPUModelRunner(GPUModelRunner):
         top_k: torch.Tensor,
         top_p: torch.Tensor,
         u: torch.Tensor,
+        candidates_per_shard: int,
     ) -> torch.Tensor:
         if self._distributed_sampling_owner is None or self.speculative_config is None:
             raise RuntimeError(
@@ -11017,6 +11028,7 @@ class TPUModelRunner(GPUModelRunner):
             top_k,
             top_p,
             u,
+            candidates_per_shard,
         )
 
     def _verify_from_shards_supported(
@@ -11079,6 +11091,9 @@ class TPUModelRunner(GPUModelRunner):
             top_k,
             top_p,
             u,
+            distributed_sampling.chunk_verify_candidates_per_shard(
+                self.input_batch, cur_start_idx, cur_end_idx
+            ),
         )
 
     @tpu_compile

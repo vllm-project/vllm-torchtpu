@@ -32,7 +32,9 @@ TP:
 
 A speculative verify chunk in ``TOPK_TOPP`` mode (``spec_verify_topk_topp``)
 samples its bonus tokens and runs the rejection sampler on the same merged
-candidates, cut to the global top ``CANDIDATES_PER_SHARD``.
+candidates, cut to the global top ``CANDIDATES_PER_SHARD``; a chunk whose
+sampled rows all keep a small top_k extracts fewer per shard
+(``verify_candidates_per_shard``).
 """
 
 from __future__ import annotations
@@ -67,6 +69,8 @@ MAX_DISTRIBUTED_TOPK = 100
 # 128 matches the native TPU vector lane width and gives >= 29 tie slots at
 # MAX_DISTRIBUTED_TOPK=100 (65 at top_k=64), matching apply_top_k_top_p_candidates.
 CANDIDATES_PER_SHARD = CANDIDATE_BLOCK
+# Per-shard candidates of a verify chunk whose sampled rows keep top_k <= 32.
+SMALL_VERIFY_CANDIDATES_PER_SHARD = CANDIDATES_PER_SHARD // 2
 # Minimizes total two-stage top-k width (V_shard / b + M * b): optimum is
 # sqrt(V_shard / M) in [16, 32] for V_shard in [32k, 131k] and M = 128.
 _STAGE1_BLOCK = 32
@@ -145,21 +149,23 @@ def _take_columns(table: torch.Tensor, cols: torch.Tensor) -> torch.Tensor:
     return picked.sum(dim=-1, dtype=table.dtype)
 
 
-def _extract_candidates(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact top-``CANDIDATES_PER_SHARD`` ``(logits, shard-local int32 ids)``.
+def _extract_candidates(
+    logits: torch.Tensor, num_candidates: int = CANDIDATES_PER_SHARD
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact top-``num_candidates`` ``(logits, shard-local int32 ids)``.
 
     Direct ``torch.topk`` over a full shard (e.g. 131k columns) takes 7.7 ms on
     TPU v7x. Filtering first by block maxima of width ``_STAGE1_BLOCK`` shrinks
     both top-k inputs to ~4k elements (~0.34 ms on v7x) while preserving every
-    top-k token (exact unless > ``CANDIDATES_PER_SHARD - k + 1`` tokens tie at
-    the k-th logit).
+    top-k token (exact unless > ``num_candidates - k + 1`` tokens tie at the
+    k-th logit).
     """
     rows, shard_vocab = logits.shape
-    if shard_vocab <= CANDIDATES_PER_SHARD:
+    if shard_vocab <= num_candidates:
         ids = torch.arange(shard_vocab, dtype=torch.int32, device=logits.device)
         return logits, ids.unsqueeze(0).expand(rows, shard_vocab)
-    if shard_vocab <= CANDIDATES_PER_SHARD * _STAGE1_BLOCK:
-        vals, idx = torch.topk(logits, CANDIDATES_PER_SHARD, dim=-1, sorted=False)
+    if shard_vocab <= num_candidates * _STAGE1_BLOCK:
+        vals, idx = torch.topk(logits, num_candidates, dim=-1, sorted=False)
         return vals, idx.to(torch.int32)
 
     # On TPU, torch.gather over a -inf returns NaN in nearly every gathered
@@ -168,13 +174,11 @@ def _extract_candidates(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
     lowest = torch.finfo(logits.dtype).min
     blocks = _pad_to_blocks(logits.clamp_min(lowest), _STAGE1_BLOCK, lowest)
     block_max = blocks.amax(dim=-1)
-    top_blocks = torch.topk(
-        block_max, CANDIDATES_PER_SHARD, dim=-1, sorted=False
-    ).indices
+    top_blocks = torch.topk(block_max, num_candidates, dim=-1, sorted=False).indices
     gathered = torch.gather(
         blocks, 1, top_blocks.unsqueeze(-1).expand(-1, -1, _STAGE1_BLOCK)
-    ).reshape(rows, CANDIDATES_PER_SHARD * _STAGE1_BLOCK)
-    vals, local_idx = torch.topk(gathered, CANDIDATES_PER_SHARD, dim=-1, sorted=False)
+    ).reshape(rows, num_candidates * _STAGE1_BLOCK)
+    vals, local_idx = torch.topk(gathered, num_candidates, dim=-1, sorted=False)
     orig_block = _take_columns(top_blocks, local_idx // _STAGE1_BLOCK)
     ids = orig_block * _STAGE1_BLOCK + (local_idx % _STAGE1_BLOCK)
     return vals, ids.to(torch.int32)
@@ -206,16 +210,18 @@ def _safe_temperatures(temperatures: torch.Tensor) -> torch.Tensor:
 
 
 def _gathered_candidates(
-    owner: torch.nn.Module, hidden_states: torch.Tensor
+    owner: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    num_candidates: int = CANDIDATES_PER_SHARD,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Every shard's exact top ``CANDIDATES_PER_SHARD`` logits (in the shard
-    logits' dtype) and int32 global ids, ``[B, tp_size * CANDIDATES_PER_SHARD]``
-    each, and the greedy tokens ``[B, 1]``, from one all-gather across TP."""
+    """Every shard's exact top ``num_candidates`` logits (in the shard logits'
+    dtype) and int32 global ids, ``[B, tp_size * num_candidates]`` each, and
+    the greedy tokens ``[B, 1]``, from one all-gather across TP."""
     rows = hidden_states.shape[0]
     logits, vocab_start, greedy_pair, tp_size = _prepare_shard_logits(
         owner, hidden_states
     )
-    cand_logits, cand_ids = _extract_candidates(logits)
+    cand_logits, cand_ids = _extract_candidates(logits, num_candidates)
     num_cands = cand_logits.shape[-1]
 
     if logits.dtype.itemsize == 2 and logits.shape[-1] <= 1 << 16:
@@ -291,6 +297,26 @@ def verify_candidate_width(tp_size: int, shard_vocab: int) -> int:
     return min(tp_size * min(shard_vocab, CANDIDATES_PER_SHARD), CANDIDATES_PER_SHARD)
 
 
+def verify_candidates_per_shard(top_k: torch.Tensor) -> int:
+    """Candidates each shard extracts for a verify chunk whose sampled rows
+    keep these ``top_k`` (CPU): ``SMALL_VERIFY_CANDIDATES_PER_SHARD`` when
+    every one keeps 1 to half of it, else ``CANDIDATES_PER_SHARD``.
+
+    The verify width stays ``verify_candidate_width`` either way (TP >= 2).
+    Every token a row keeps is among its global top
+    ``SMALL_VERIFY_CANDIDATES_PER_SHARD`` (unless more than that minus
+    top_k + 1 tokens tie at the top_k-th logit), at the same column with
+    the same logit, and every later column is masked, so the tokens drawn
+    for the same uniforms are those of ``CANDIDATES_PER_SHARD``. Same
+    column: TPU's top-k returns value-descending order with ties at the
+    lower index, so each per-shard top 64 is a prefix of the top 128.
+    """
+    small = SMALL_VERIFY_CANDIDATES_PER_SHARD
+    if bool(((top_k >= 1) & (top_k <= small // 2)).all()):
+        return small
+    return CANDIDATES_PER_SHARD
+
+
 def _keep_top_candidates(
     logits: torch.Tensor, ids: torch.Tensor, keep: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -318,6 +344,7 @@ def spec_verify_topk_topp(
     top_k: torch.Tensor,
     top_p: torch.Tensor,
     u: torch.Tensor,
+    candidates_per_shard: int = CANDIDATES_PER_SHARD,
 ) -> torch.Tensor:
     """``TOPK_TOPP`` speculative verify from the LM head shards: the bonus
     tokens and the rejection sampler's ``[num_reqs, max_draft_tokens + 1]``
@@ -332,8 +359,11 @@ def spec_verify_topk_topp(
     ``[num_reqs, 1]``; ``u`` is ``[num_reqs + num_target_rows, width + 1]``
     uniforms (``verify_candidate_width``): the bonus rows' Gumbel noise, then
     each target row's recovery noise and, in the last column, its accept draw.
+    ``candidates_per_shard``: ``verify_candidates_per_shard`` of the rows.
     """
-    all_logits, all_ids, greedy = _gathered_candidates(owner, hidden_states)
+    all_logits, all_ids, greedy = _gathered_candidates(
+        owner, hidden_states, candidates_per_shard
+    )
     all_logits, all_ids = _keep_top_candidates(
         all_logits, all_ids, CANDIDATES_PER_SHARD
     )

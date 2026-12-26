@@ -33,6 +33,7 @@ from vllm_torchtpu.layers.adapter import dp_vocab_parallel
 from vllm_torchtpu.layers.adapter.sample.distributed_sampling import (
     MAX_DISTRIBUTED_TOPK,
     DistributedSamplingMode,
+    verify_candidates_per_shard,
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import SAMPLING_EPS
 from vllm_torchtpu.logger import init_logger
@@ -241,6 +242,17 @@ def select_chunk_mode(
         MAX_DISTRIBUTED_TOPK,
     )
     return None
+
+
+def chunk_verify_candidates_per_shard(
+    input_batch: InputBatch, start: int, end: int
+) -> int:
+    """`verify_candidates_per_shard` for the sampled (non-greedy) requests in
+    ``[start, end)``, from CPU metadata."""
+    non_greedy = input_batch.temperature_cpu_tensor[start:end] > SAMPLING_EPS
+    return verify_candidates_per_shard(
+        input_batch.top_k_cpu_tensor[start:end][non_greedy]
+    )
 
 
 def verify_mode_supported(
