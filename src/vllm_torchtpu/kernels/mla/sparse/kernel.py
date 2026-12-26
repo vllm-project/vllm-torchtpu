@@ -78,6 +78,9 @@ def _largest_divisor(x: int, cap: int) -> int:
 
 
 _GATHER_PAGE_CHUNK = 128
+# VMEM cap of `prepare_chunk_gather_tables`' page-table window (each chunk
+# row's page-table row); larger chunks or page tables keep the XLA path.
+_CHUNK_TABLES_WINDOW_BYTES = 4 * 1024 * 1024
 
 
 def _gather_page_ids_kernel(windows_ref, logical_ref, out_ref, *, num_chunks):
@@ -523,6 +526,12 @@ def _chunk_gather_tables_kernel(
             ((flag >= first - start) & (flag < end - start) & staged).astype(jnp.int32),
         ),
     )
+
+
+def _chunk_tables_window_bytes(chunk_size: int, topk: int, pages_per_seq: int) -> int:
+    """VMEM of `prepare_chunk_gather_tables`' page-table window scratch."""
+    rows = chunk_size * topk // _GATHER_PAGE_CHUNK
+    return rows * align_to(pages_per_seq, _GATHER_PAGE_CHUNK) * 4
 
 
 def prepare_chunk_gather_tables(
@@ -1754,6 +1763,11 @@ def sparse_ragged_paged_attention(
         and q.shape[0] % uniform_chunk == 0
         and topk % _GATHER_PAGE_CHUNK == 0
         and uniform_chunk * topk // _GATHER_PAGE_CHUNK % 8 == 0
+        and page_size & (page_size - 1) == 0
+        and _chunk_tables_window_bytes(
+            uniform_chunk, topk, page_indices.shape[0] // (cu_q_lens.shape[0] - 1)
+        )
+        <= _CHUNK_TABLES_WINDOW_BYTES
     )
     window_indices_all = None
     chunk_window_rows = 0  # rows of `window_indices_all` per chunk

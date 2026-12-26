@@ -717,25 +717,37 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             {"num_tokens": 1024, "decodes": 47, "prefix": 2931},
             {"num_tokens": 1024, "decodes": 47, "prefix": 0},
             {"num_tokens": 1024, "decodes": 3, "prefix": 100, "token_end": 700},
+            # Buckets below the chunk size; a page table wider than 128.
+            {"num_tokens": 16, "decodes": 13, "prefix": None},
+            {"num_tokens": 8, "decodes": 8, "prefix": None},
+            {"num_tokens": 256, "decodes": 5, "prefix": 4000, "pages_per_seq": 160},
         ),
         total_pages=(3957, 4096),
     )
     def test_chunk_gather_tables_match_reference(
-        self, num_tokens, decodes, prefix, total_pages, token_end=None
+        self,
+        num_tokens,
+        decodes,
+        prefix,
+        total_pages,
+        token_end=None,
+        pages_per_seq=72,
     ):
         """`prepare_chunk_gather_tables` == `prepare_gather_indices` rows, with
         `_chunk_sequence_stage`'s positions and `StageLayout.pack` stage
         vectors, chunk by chunk, bit for bit (incl. the `-1` scatter)."""
         if jax.devices()[0].platform != "tpu":
             self.skipTest("Mosaic kernel requires a TPU")
-        page_size, pages_per_seq, topk, chunk, max_seqs = 128, 72, 2048, 64, 64
+        page_size, topk, max_seqs = 128, 2048, 64
+        chunk = min(64, num_tokens)
         rng = np.random.default_rng(num_tokens + decodes)
         page_table = jnp.asarray(
             rng.integers(0, total_pages, size=max_seqs * pages_per_seq), jnp.int32
         )
         topk_idx = np.full((num_tokens, topk), -1, np.int32)
+        context = min(pages_per_seq * page_size, 20000)  # > 128 pages at 160
         for t in range(decodes):
-            topk_idx[t] = rng.choice(8705, topk, replace=False)
+            topk_idx[t] = rng.choice(context, topk, replace=False)
         cu = list(range(decodes + 1))
         if prefix is not None:
             for t in range(decodes, num_tokens):
