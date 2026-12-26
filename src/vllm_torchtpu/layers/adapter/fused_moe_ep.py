@@ -1148,7 +1148,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             topk=topk,
             renormalize=renormalize,
             mesh=mesh,
-            capacity=_SP_TILE_M,
+            capacity=_sp_tile_m(x.shape[0]),
             height_rungs=_SP_HEIGHT_RUNGS,
             commit_slab=True,
             weight_format=WeightFormat.FP4,
@@ -1240,7 +1240,8 @@ def _mask_padded_rows(gating, is_padding, rank):
 
 # The SP op's tile: an SP step's ~4096 routed rows per rank over 16 experts
 # fill 256-row tiles, which halve the per-row weight requantization of 128-row
-# ones. One tile height: a second (a 128-row tail) is a second copy of the FFN
+# ones. One tile height per step (`_sp_tile_m` picks it by the step's size):
+# a second (a 128-row tail) is a second copy of the FFN
 # body, and the larger program costs every call more than the short tails save
 # (13-17 us per call on served MiniMax-M3.1 routing). Its tiles ship
 # through the HBM slab (`commit_slab`): there the wire is the longer of compute
@@ -1249,6 +1250,24 @@ def _mask_padded_rows(gating, is_padding, rank):
 # kernel 783 -> 686 us, same output bits.
 _SP_TILE_M = 256
 _SP_HEIGHT_RUNGS = 1
+# Below _SP_SMALL_TILE_MAX_TOKENS an SP step's routed rows (~T / 2 per rank
+# over 16 experts) leave most experts one short visit, where the tile's FFN
+# runs whole whatever its live rows: the 128-row tile's body is ~17% shorter.
+# Measured on MiniMax-M3.1 prefill shapes (ep 8, top-4), kernel us at
+# 1024/2048/3072 tokens, same output bits: uniform routing 276/282/288 ->
+# 231/238/248; served routing counts, whose hot experts take a second tile,
+# 275/306/335 -> 254/313/335.
+_SP_SMALL_TILE_M = 128
+_SP_SMALL_TILE_MAX_TOKENS = 4096
+
+
+def _sp_tile_m(num_tokens: int) -> int:
+    """The SP op's tile height for a step of ``num_tokens`` tokens."""
+    if num_tokens < _SP_SMALL_TILE_MAX_TOKENS:
+        return _SP_SMALL_TILE_M
+    return _SP_TILE_M
+
+
 # Steps from which the SP op pre-sums a token's rows per expert shard
 # (`fused_ep_moe_v2`'s ``presum_rows``), and across a chip's two cores
 # (`presum_chips`, where the mesh pairs them: `_pairs_chip_cores`). On
