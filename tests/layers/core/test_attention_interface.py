@@ -405,6 +405,87 @@ class ShardedRaggedPagedAttentionPrefillStageTest(parameterized.TestCase):
             self._call(chunk_prefill_size=16, head_dim=64)
 
 
+class ShardedRaggedPagedAttentionTokenMajorOutTest(parameterized.TestCase):
+    """A step of at most `decode_only_tokens` tokens on one 16-bit KV head of
+    head_dim 128 asks RPA v3 for its output token-major
+    (`decode_token_major_out`); any other step gets the default output."""
+
+    num_heads, max_num_seqs, pages_per_seq = 4, 32, 4
+
+    def _call(
+        self,
+        num_tokens,
+        decode_only_tokens=32,
+        num_kv_heads=1,
+        dtype=jnp.bfloat16,
+        head_dim=128,
+        max_num_seqs=None,
+    ):
+        rng = np.random.default_rng(0)
+
+        def arr(*shape):
+            return jnp.asarray(rng.standard_normal(shape), dtype)
+
+        q = arr(num_tokens, self.num_heads, head_dim)
+        k = arr(num_tokens, num_kv_heads, head_dim)
+        v = arr(num_tokens, num_kv_heads, head_dim)
+        kv_cache = jnp.zeros((8, 16, num_kv_heads, 2, head_dim), dtype)
+        n = max_num_seqs or self.max_num_seqs
+        seen = {}
+
+        def fake_rpa(queries, keys, values, cache, *meta, **kwargs):
+            seen.update(kwargs, operands=(queries, keys, values))
+            if kwargs.get("decode_token_major_out"):
+                return queries.reshape(queries.shape[0], -1), cache
+            return queries, cache
+
+        with (
+            mock.patch.object(attention_interface, "ragged_paged_attention", fake_rpa),
+            mock.patch.object(
+                attention_interface.rpa_default, "get_tpu_version", return_value=7
+            ),
+        ):
+            out, _ = attention_interface.sharded_ragged_paged_attention(
+                None,  # mesh: unused on the local (shard=False) path
+                q,
+                k,
+                v,
+                kv_cache,
+                jnp.zeros((n,), jnp.int32),
+                jnp.zeros((n * self.pages_per_seq,), jnp.int32),
+                jnp.zeros((n + 1,), jnp.int32),
+                jnp.array([n, n, n], jnp.int32),
+                None,
+                sm_scale=1.0,
+                rpa_func=fake_rpa,
+                shard=False,
+                decode_only_tokens=decode_only_tokens,
+            )
+        return seen, (q, k, v), out
+
+    def test_decode_only_step_gets_a_token_major_output(self):
+        seen, (q, k, v), out = self._call(num_tokens=16)
+        self.assertTrue(seen["decode_token_major_out"])
+        for got, want in zip(seen["operands"], (q, k, v)):
+            np.testing.assert_array_equal(got, want)
+        # The token-major output comes back as [tokens, heads, head_dim].
+        np.testing.assert_array_equal(out, q)
+
+    @parameterized.named_parameters(
+        ("past_the_decode_only_bucket", dict(num_tokens=64)),
+        ("no_decode_only_bucket", dict(num_tokens=16, decode_only_tokens=None)),
+        ("two_kv_heads", dict(num_tokens=16, num_kv_heads=2)),
+        ("f32", dict(num_tokens=16, dtype=jnp.float32)),
+        ("head_dim_256", dict(num_tokens=16, head_dim=256)),
+        ("more_tokens_than_sequence_slots", dict(num_tokens=16, max_num_seqs=8)),
+    )
+    def test_other_steps_get_the_default_output(self, kwargs):
+        seen, (q, k, v), _ = self._call(**kwargs)
+        self.assertNotIn("decode_token_major_out", seen)
+        for got, want in zip(seen["operands"], (q, k, v)):
+            np.testing.assert_array_equal(got, want)
+
+
 class SparseMlaAttentionLayoutValidationTest(parameterized.TestCase):
     """Argument checks in `sparse_mla_attention` that fail fast, before the
     function builds the sharded kernel call."""

@@ -308,6 +308,7 @@ def _pallas_rpa_kernel_impl(
     block_major: bool = False,
     subpage_split: int = 1,
     chunk_prefill_size: int | None = None,
+    decode_only_tokens: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     pool_shape = kv_cache.shape
     # Fold the block-major pool's `(num_blocks, rows_per_block, *page)` layout so
@@ -383,6 +384,7 @@ def _pallas_rpa_kernel_impl(
         use_causal_mask=use_causal_mask,
         kv_layout=kv_layout,
         chunk_prefill_size=chunk_prefill_size,
+        decode_only_tokens=decode_only_tokens,
     )
     if len(pool_shape) == 4:
         # A 4-D pool is never block-major, so the ndim == 4 branch set this.
@@ -417,6 +419,7 @@ def _pallas_rpa_kernel_default(
     use_causal_mask: bool = True,
     block_major: bool = False,
     chunk_prefill_size: int | None = None,
+    decode_only_tokens: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Default Pallas RPA kernel entry — used by `PallasAttentionBackendImpl`.
 
@@ -445,6 +448,7 @@ def _pallas_rpa_kernel_default(
         use_causal_mask=use_causal_mask,
         block_major=block_major,
         chunk_prefill_size=chunk_prefill_size,
+        decode_only_tokens=decode_only_tokens,
     )
 
 
@@ -1138,6 +1142,14 @@ class PallasAttentionBackendImpl(AttentionImpl):
             if use_pcp_streaming
             else batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
         )
+        decode_only_tokens = None
+        if vllm_config is not None:
+            # The runner package imports torch_tpu: kept off plugin load.
+            from vllm_torchtpu.runner.decode_only_buckets import (
+                decode_only_token_bucket,
+            )
+
+            decode_only_tokens = decode_only_token_bucket(vllm_config)
         config_key = (
             self._kernel_op_prefix,
             self.sliding_window,
@@ -1155,6 +1167,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             # entry, PCP streaming (both in this key) and per-layer constants.
             self._kernel_entry,
             self.chunk_prefill_size,
+            decode_only_tokens,
         )
         existing = self._kernel_config_cache.get(config_key)
         if existing is not None:
@@ -1203,6 +1216,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             block_major,
             self._subpage_split,
             chunk_prefill_size,
+            decode_only_tokens,
         )
         existing = self._kernel_registry.get(registry_key)
         if existing is not None:
@@ -1244,6 +1258,8 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 entry_kwargs["decode_query_size"] = self.decode_query_size
             if chunk_prefill_size is not None:
                 entry_kwargs["chunk_prefill_size"] = chunk_prefill_size
+            if decode_only_tokens is not None and "decode_only_tokens" in entry_params:
+                entry_kwargs["decode_only_tokens"] = decode_only_tokens
             if block_major:
                 if "block_major" not in entry_params:
                     raise NotImplementedError(

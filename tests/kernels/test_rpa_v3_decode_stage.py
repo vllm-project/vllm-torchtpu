@@ -258,3 +258,66 @@ def test_decode_page_table_dma_is_bit_exact(
     (out_a, cache_a), (out_b, cache_b) = run(True), run(False)
     np.testing.assert_array_equal(out_a, out_b)
     np.testing.assert_array_equal(cache_a, cache_b)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("sliding_window", [None, 100])
+@pytest.mark.parametrize("num_seqs", [0, 1, 8, 9, 16])
+@pytest.mark.parametrize("d_block_pages", [None, (2, 2)])
+@pytest.mark.parametrize("num_q_heads", [4, 5])
+def test_decode_token_major_out_is_bit_exact(
+    sliding_window, num_seqs, d_block_pages, num_q_heads
+):
+    """The decode stage's token-major output (decode_token_major_out) holds the
+    rows of the default output, [tokens, heads * head_dim], with zeros in the
+    padding rows, and writes the same cache (an odd head count included)."""
+    _require_tpu()
+    if K.get_tpu_version() < 7:
+        pytest.skip("decode_token_major_out runs on v7's batched decode queries.")
+    rng = np.random.default_rng(4)
+    dtype = jnp.bfloat16
+    num_tokens, head_dim, page_size = 16, 128, 64
+    kv_lens = np.zeros(num_tokens, np.int32)
+    kv_lens[:num_seqs] = rng.integers(1, 1500, num_seqs)
+    pages_per_seq = 24
+    total_pages = num_tokens * pages_per_seq + 3
+    cache_shape = K.get_kv_cache_shape(total_pages, page_size, 1, head_dim, dtype)
+    q = jnp.asarray(rng.standard_normal((num_tokens, num_q_heads, head_dim)), dtype)
+    k = jnp.asarray(rng.standard_normal((num_tokens, 1, head_dim)), dtype)
+    v = jnp.asarray(rng.standard_normal((num_tokens, 1, head_dim)), dtype)
+    cache = jnp.asarray(rng.standard_normal(cache_shape), dtype)
+    meta = (
+        jnp.asarray(kv_lens),
+        jnp.asarray(
+            rng.permutation(total_pages)[: num_tokens * pages_per_seq], jnp.int32
+        ),
+        jnp.asarray(np.minimum(np.arange(num_tokens + 1), num_seqs), jnp.int32),
+        jnp.asarray([num_seqs] * 3, jnp.int32),
+    )
+    kwargs = dict(sm_scale=head_dim**-0.5, sliding_window=sliding_window)
+    if d_block_pages is not None:  # several blocks per row
+        bkv = d_block_pages[0] * page_size
+        kwargs["d_block_sizes"] = (1, bkv, 1, d_block_pages[1] * page_size)
+
+    def run(token_major):
+        return K.ragged_paged_attention(
+            jnp.copy(q),
+            jnp.copy(k),
+            jnp.copy(v),
+            jnp.copy(cache),
+            *meta,
+            **kwargs,
+            decode_token_major_out=token_major,
+        )
+
+    (out, new_cache), (tm_out, tm_cache) = run(False), run(True)
+    tm_out = np.asarray(tm_out, np.float32)
+    assert tm_out.shape == (num_tokens, num_q_heads * head_dim)
+    rows = np.asarray(out, np.float32)[:num_seqs]
+    np.testing.assert_array_equal(
+        tm_out[:num_seqs], rows.reshape(num_seqs, num_q_heads * head_dim)
+    )
+    np.testing.assert_array_equal(tm_out[num_seqs:], 0)
+    np.testing.assert_array_equal(
+        np.asarray(tm_cache, np.float32), np.asarray(new_cache, np.float32)
+    )

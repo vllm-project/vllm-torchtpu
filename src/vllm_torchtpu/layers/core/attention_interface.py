@@ -439,12 +439,19 @@ def sharded_ragged_paged_attention(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
+    decode_only_tokens: int | None = None,
 ):
     """Shards along KV heads.
 
     `chunk_prefill_size` enables RPA v3's fixed-length PREFILL stage for the
     requests in [distribution[0], distribution[1]); each must hold exactly that
     many query tokens. RPA v3 skips those requests when it is None.
+
+    `decode_only_tokens`: the caller runs only pure-decode steps at up to this
+    many tokens (`runner.decode_only_buckets`). Such a step, on one 16-bit KV head
+    per shard of head_dim 128 with RPA v3's default blocks and none of sinks,
+    scales, KV sharing or a KV layout override, gets RPA v3's output token-major
+    (`decode_token_major_out`): no XLA relayout of it runs after the kernel.
     """
 
     qkv_spec = P(None, "model", None)
@@ -535,7 +542,48 @@ def sharded_ragged_paged_attention(
     if chunk_prefill_size is not None:
         block_kwargs["chunk_prefill_size"] = chunk_prefill_size
 
+    shards = mesh.shape["model"] if shard else 1
+    kv_heads_per_shard = k.shape[1] // shards
+    token_major_out = (
+        decode_only_tokens is not None
+        and q.shape[0] <= decode_only_tokens
+        # The decode stage holds every row's queries in one buffer (see RPA v3's
+        # decode_batched_qo): a row slot per token, at most its byte bound.
+        and q.shape[0] <= kv_lens.shape[0]
+        and kv_lens.shape[0] * (q.shape[1] // shards + 1) * q.shape[2] * 2
+        <= rpa_default._DECODE_MAX_BATCHED_QO_BYTES
+        and func is ragged_paged_attention
+        and attention_sink is None
+        and q_scale is None
+        and k_scale is None
+        and v_scale is None
+        and not skip_kv_update
+        and not layout_kwargs
+        and not block_kwargs
+        and q.dtype == k.dtype == v.dtype == kv_cache.dtype == jnp.bfloat16
+        and q.shape[-1] == 128
+        and kv_heads_per_shard == 1
+        and rpa_default.get_tpu_version() >= 7
+    )
+
+    def _ragged_paged_attention_token_major(q, k, v, *rest):
+        num_tokens, num_q_heads, head_dim = q.shape
+        output, kv_cache = func(
+            q,
+            k,
+            v,
+            *rest,
+            sm_scale=sm_scale,
+            sliding_window=attention_chunk_size,
+            soft_cap=soft_cap,
+            use_causal_mask=use_causal_mask,
+            decode_token_major_out=True,
+        )
+        return output.reshape(num_tokens, num_q_heads, head_dim), kv_cache
+
     def _ragged_paged_attention(*args):
+        if token_major_out:
+            return _ragged_paged_attention_token_major(*args)
         return func(
             *args,
             sm_scale=sm_scale,
@@ -716,6 +764,7 @@ def attention(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
+    decode_only_tokens: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     # T: seq_len
     # N: num_heads
@@ -762,6 +811,7 @@ def attention(
         kv_block_cap=kv_block_cap,
         use_causal_mask=use_causal_mask,
         chunk_prefill_size=chunk_prefill_size,
+        decode_only_tokens=decode_only_tokens,
     )
 
     return kv_cache, output

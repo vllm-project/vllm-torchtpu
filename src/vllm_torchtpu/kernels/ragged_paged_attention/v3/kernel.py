@@ -312,6 +312,14 @@ def _ragged_paged_attention_kernel(*args, decode_page_table_dma=False, **kwargs)
             **kwargs,
         )
 
+    if kwargs.get("decode_token_major_out"):
+        # The epilogue writes the output; with no rows it never runs.
+        o_ref = args[7]
+
+        @pl.when(end_seq_idx == start_seq_idx)
+        def _():
+            o_ref[...] = jnp.zeros(o_ref.shape, o_ref.dtype)
+
 
 def _ragged_paged_attention_kernel_loop(
     seq_idx,
@@ -376,10 +384,13 @@ def _ragged_paged_attention_kernel_loop(
     bkv_csz,  # bkv compute size
     case: RpaCase = RpaCase.MIXED,
     decode_row_pairs: bool = False,
+    decode_token_major_out: bool = False,
     page_table_dma=None,
     debug_mode: bool = False,
 ):
-    assert q_hbm_ref.shape == o_hbm_ref.shape
+    # decode_token_major_out: o_hbm_ref is [max_num_tokens, num q heads * head_dim]
+    # in VMEM (see ragged_paged_attention).
+    assert decode_token_major_out or q_hbm_ref.shape == o_hbm_ref.shape
     assert len(kt_scratch) == int(decode_row_pairs)
     kt_ref = kt_scratch[0] if decode_row_pairs else None
     assert q_hbm_ref.shape[-1] == kv_cache_hbm_ref.shape[-1]
@@ -1304,6 +1315,29 @@ def _ragged_paged_attention_kernel_loop(
         src, dst = (vmem, hbm) if out else (hbm, vmem)
         _async_copy(src, dst, sems.at[2 if out else 1, 0], wait)
 
+    def pack_decode_output():
+        # bo_x2_ref's per-row outputs to the token-major o_hbm_ref; rows past the
+        # step's decode rows (padding) are zero. Each 32-bit word of bo_x2_ref packs
+        # two bf16 heads, the even one in its low half.
+        nqp = num_q_heads_per_kv_head_per_packing
+        o_ref = (
+            bo_x2_ref.bitcast(jnp.uint32)
+            .at[0, 0]
+            .reshape(bo_x2_ref.shape[2] * nqp, head_dim)
+        )
+        num_heads = o_hbm_ref.shape[1] // head_dim  # the last packed one may be padding
+        row = lax.broadcasted_iota(jnp.int32, (max_num_tokens, head_dim), 0)
+        live = row < end_seq_idx - start_seq_idx
+        for i in range(nqp):
+            word = o_ref[pl.ds(i, max_num_tokens, nqp)]
+            for j, high in enumerate((word << 16, word & jnp.uint32(0xFFFF0000))):
+                if 2 * i + j >= num_heads:
+                    continue
+                head = pltpu.bitcast(high, jnp.float32).astype(o_hbm_ref.dtype)
+                o_hbm_ref[:, pl.ds((2 * i + j) * head_dim, head_dim)] = jnp.where(
+                    live, head, 0
+                )
+
     def decode_first_page(s):
         if sliding_window is None:
             return 0
@@ -1701,7 +1735,9 @@ def _ragged_paged_attention_kernel_loop(
 
     @pl.when(seq_idx == end_seq_idx - 1)
     def epilogue():
-        if decode_batched_qo:
+        if decode_token_major_out:
+            pack_decode_output()
+        elif decode_batched_qo:
             decode_qo_copy(out=True, wait=False)
             decode_qo_copy(out=True, wait=True)
         else:
@@ -2277,6 +2313,7 @@ def get_default_block_sizes(
         "debug_mode",
         "disable_bounds_checks",
         "disable_semaphore_checks",
+        "decode_token_major_out",
     ),
     donate_argnames=("queries", "keys", "values", "kv_cache"),
 )
@@ -2318,6 +2355,7 @@ def ragged_paged_attention(
     debug_mode: bool = False,
     disable_bounds_checks: bool = True,
     disable_semaphore_checks: bool = True,
+    decode_token_major_out: bool = False,
 ):
     """Ragged paged attention that supports mixed prefill and decode.
 
@@ -2355,6 +2393,10 @@ def ragged_paged_attention(
         print debug info. Need to compile with `--xla_tpu_enable_log_recorder`.
       disable_bounds_checks: if true, disable bounds checks.
       disable_semaphore_checks: if true, disable semaphore checks.
+      decode_token_major_out: the caller runs only decode rows (one query token
+        each); the output is token-major in VMEM, [max_num_tokens, num q heads *
+        head_dim], so no XLA relayout of it runs after the kernel. Padding rows are
+        zero. Needs v7 and the decode stage's batched queries.
 
     Returns:
       The output of the attention.
@@ -2438,6 +2480,7 @@ def ragged_paged_attention(
         static_q_len=None,
         case: RpaCase = RpaCase.MIXED,
     ):
+        token_major_out = decode_token_major_out and case == RpaCase.DECODE
         in_specs = [
             pl.BlockSpec(memory_space=pltpu.HBM),
             pl.BlockSpec(memory_space=pltpu.HBM),
@@ -2445,7 +2488,7 @@ def ragged_paged_attention(
         ]
 
         out_specs = [
-            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.VMEM if token_major_out else pltpu.HBM),
             pl.BlockSpec(memory_space=pltpu.HBM),
         ]
 
@@ -2534,6 +2577,11 @@ def ragged_paged_attention(
             # block holds; then the decode prefetch cursor.
             pltpu.SMEM((5 * num_bkv_bufs + 2,), jnp.int32),
         ]
+        if token_major_out and num_bq_bufs != 1:
+            raise ValueError(
+                "decode_token_major_out needs the decode stage's batched queries (the "
+                f"v7 KV ring and at most {_DECODE_MAX_BATCHED_QO_BYTES} bytes of them)"
+            )
         if decode_row_pairs:
             # (kt_scratch) A decode block's K transposed.
             scratch_shapes.append(pltpu.VMEM((head_dim, bkv_csz), kv_cache.dtype))
@@ -2603,6 +2651,7 @@ def ragged_paged_attention(
                 bkv_csz=bkv_csz,
                 case=case,
                 decode_row_pairs=decode_row_pairs,
+                decode_token_major_out=token_major_out,
                 decode_page_table_dma=decode_page_table_dma,
                 debug_mode=debug_mode,
             ),
@@ -2626,7 +2675,11 @@ def ragged_paged_attention(
                 disable_semaphore_checks=disable_semaphore_checks,
             ),
             out_shape=[
-                pltpu.HBM(shape=q.shape, dtype=q.dtype),
+                jax.ShapeDtypeStruct(
+                    (max_num_tokens, actual_num_q_heads * actual_head_dim), q.dtype
+                )
+                if token_major_out
+                else pltpu.HBM(shape=q.shape, dtype=q.dtype),
                 pltpu.HBM(shape=kv_cache.shape, dtype=kv_cache.dtype),
             ]
             if tpu_version >= 7
@@ -2634,7 +2687,7 @@ def ragged_paged_attention(
                 jax.ShapeDtypeStruct(shape=q.shape, dtype=q.dtype),
                 jax.ShapeDtypeStruct(shape=kv_cache.shape, dtype=kv_cache.dtype),
             ],
-            input_output_aliases={4: 0, 6: 1},
+            input_output_aliases={6: 1} if token_major_out else {4: 0, 6: 1},
             name=scope_name,
         )
 
@@ -2682,6 +2735,47 @@ def ragged_paged_attention(
             "bq_csz": block_sizes[2],
             "bkv_csz": block_sizes[3],
         }
+
+    if decode_token_major_out:
+        if tpu_version < 7 or chunk_prefill_size is not None:
+            raise ValueError("decode_token_major_out runs v7's decode stage alone")
+        if (
+            actual_num_kv_heads != 1
+            or head_dim != 128
+            or q.dtype != jnp.bfloat16
+            or max_num_tokens > max_num_seqs  # one bo buffer row per token
+        ):
+            raise ValueError(
+                "decode_token_major_out takes bf16 queries, one KV head of head_dim "
+                "128 and at most one token per sequence slot"
+            )
+        out, kv_cache = run_rpa_kernel(
+            q,
+            kv_cache,
+            **_prepare_block_sizes(d_block_sizes, RpaCase.DECODE),
+            static_q_len=1,
+            case=RpaCase.DECODE,
+        )
+
+        # The mixed stage has no rows here and never runs, but it stays in the
+        # program with the KV cache flowing through it: without it XLA assigns the
+        # decode program's memory differently (a hybrid model's Mamba caches were
+        # left in HBM, a slower step).
+        def run_mixed_unused(operands):
+            return run_rpa_kernel(
+                *operands,
+                **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
+                static_q_len=None,
+                case=RpaCase.MIXED,
+            )
+
+        _, kv_cache = lax.cond(
+            distribution[2] > distribution[1],
+            run_mixed_unused,
+            lambda operands: operands,
+            (q, kv_cache),
+        )
+        return out, kv_cache
 
     # Decode-only
     q, kv_cache = run_rpa_kernel(
