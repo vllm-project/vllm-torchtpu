@@ -266,7 +266,7 @@ def _check_side_in_process(next_norm: bool = False, parts: int | None = None) ->
     def copy_in(r_ref, block):
         block[...] = r_ref[...]
 
-    def local(t, i, r, x, gate, w13, w13_scale, w2, residual, norm_w):
+    def local(t, i, r, x, gate, w13, w13_scale, w2, residual, norm_w, n):
         if next_norm:
             side = rmr._shared_expert_side(
                 x,
@@ -292,30 +292,60 @@ def _check_side_in_process(next_norm: bool = False, parts: int | None = None) ->
             t[i[0]],
             qs,
             side=side,
+            valid_rows=None if valid is None else n,
         )
 
-    f = jax.jit(
-        jax.shard_map(
-            local,
-            mesh=mesh,
-            in_specs=(P(), P("x"), P("x")) + (P(),) * 7,
-            out_specs=(P("x"), P("x")) if next_norm else P("x"),
-            check_vma=False,
+    def run(valid_rows=None):
+        nonlocal valid
+        valid = valid_rows
+        f = jax.jit(
+            jax.shard_map(
+                local,
+                mesh=mesh,
+                in_specs=(P(), P("x"), P("x")) + (P(),) * 7 + (P("x"),),
+                out_specs=(P("x"), P("x")) if next_norm else P("x"),
+                check_vma=False,
+            )
         )
-    )
-    with pltpu.force_tpu_interpret_mode():
-        out = f(
-            jnp.asarray(table),
-            jnp.arange(32, dtype=jnp.int32),
-            routed,
-            x,
-            gate,
-            w13,
-            w13_scale,
-            w2,
-            residual,
-            norm_w,
+        with pltpu.force_tpu_interpret_mode():
+            return f(
+                jnp.asarray(table),
+                jnp.arange(32, dtype=jnp.int32),
+                routed,
+                x,
+                gate,
+                w13,
+                w13_scale,
+                w2,
+                residual,
+                norm_w,
+                jnp.full((32,), valid_rows or 0, jnp.int32),
+            )
+
+    valid = None
+    out = run()
+    # 23 valid rows: their row tiles (16 rows) come out bit for bit as with
+    # every row; the tiles past them hold padding (zeros; with the next norm,
+    # the residual and a zero norm).
+    part = run(23)
+    for got, full in zip(
+        part if next_norm else (part,), out if next_norm else (out,), strict=True
+    ):
+        got = np.asarray(got.astype(jnp.float32)).reshape(32, rows, hidden)
+        full = np.asarray(full.astype(jnp.float32)).reshape(32, rows, hidden)
+        np.testing.assert_array_equal(got[:, :32], full[:, :32])
+    tail = [
+        np.asarray(o.astype(jnp.float32)).reshape(32, rows, hidden)[:, 32:]
+        for o in (part if next_norm else (part,))
+    ]
+    if next_norm:
+        np.testing.assert_array_equal(
+            tail[0],
+            np.broadcast_to(np.asarray(residual, np.float32)[32:], tail[0].shape),
         )
+        assert not tail[1].any()
+    else:
+        assert not tail[0].any()
     if next_norm:
         res_out, normed = (
             np.asarray(o.astype(jnp.float32)).reshape(32, rows, hidden) for o in out

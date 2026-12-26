@@ -715,13 +715,15 @@ def _output_reduce_all_gather(
     row: jax.Array,
     qs,
     side: staged_tp32.Side | None = None,
+    valid_rows: jax.Array | None = None,
 ):
     """`_output_reduce` all-gathered over the 32 ranks by staged_tp32 in the
     same kernel ([32, tokens, hidden]; row, qs: staged_tp32.all_gather's):
     the reduction runs while the gather's entry barrier is in flight, and
     its rows go straight to the gather's buffer. With `side` (the shared
     expert, `_shared_expert_side`), returns the side's output: the gathered
-    rows + the gated shared expert, [tokens, hidden]."""
+    rows + the gated shared expert, [tokens, hidden]; valid_rows: the side's
+    count of valid rows (`staged_tp32.produce_and_all_gather`)."""
     operands, in_specs, scratch = _output_reduce_operands(records, rows, cfg)
 
     def produce(records_hbm, rows_hbm, rows_vmem, acc_vmem, weights_smem, sems, out):
@@ -746,6 +748,7 @@ def _output_reduce_all_gather(
         name=f"staged_all_gather_output_reduce-r_{shape[0]}-h_{shape[1]}"
         + ("-shared_expert" if side is not None else ""),
         side=side,
+        valid_rows=valid_rows,
     )
 
 
@@ -797,27 +800,52 @@ SHARED_EXPERT_OPERANDS = 4
 SHARED_EXPERT_NORM_OPERANDS = 6
 
 
-def _combine_cols(prog, gate_ref, num_tokens, c, block, out_ref, ss=None):
+def _valid_tiles(n_valid, num_tokens: int):
+    """The output row tiles holding rows [0, n_valid) (n_valid: an int32 [1]
+    ref), at least one; None (every tile) without a count."""
+    if n_valid is None:
+        return None
+    tiles = num_tokens // _COMBINE_ROWS
+    return jnp.clip((n_valid[0] + _COMBINE_ROWS - 1) // _COMBINE_ROWS, 1, tiles)
+
+
+def _per_tile(num_tokens: int, tiles, body, padding_body, done=None) -> None:
+    """body(t, rows) for each output row tile t, padding_body(t, rows)
+    instead for the tiles past `tiles` (`_valid_tiles`; None: every tile is
+    valid), then done(t, rows) for either."""
+    for t in range(num_tokens // _COMBINE_ROWS):
+        rows = slice(t * _COMBINE_ROWS, (t + 1) * _COMBINE_ROWS)
+        if tiles is None or t == 0:
+            body(t, rows)
+        else:
+            pl.when(t < tiles)(functools.partial(body, t, rows))
+            pl.when(t >= tiles)(functools.partial(padding_body, t, rows))
+        if done is not None:
+            done(t, rows)
+
+
+def _combine_cols(prog, gate_ref, num_tokens, c, block, out_ref, ss=None, tiles=None):
     """out_ref[:, column range c] (c an int or a traced index) = the gathered
     routed rows (`block(m)`: mesh index m's) + the gated expert
     (`prog.output`, gate_ref [T, 1] or on every lane of [T, 128]), an output
     row tile at a time, as upstream's shared + routed add rounds them. With ss
     ([column ranges, T, 1] f32), out_ref holds the residual on entry and gets
     residual + that sum rounded to bf16, and ss[c] its rows' sum of squares
-    (`_norm`)."""
+    (`_norm`). Row tiles past `tiles` (`_valid_tiles`) hold only padding
+    tokens: zeros, or with ss the residual."""
     lo = c * _COMBINE_COLS
     cols = pl.ds(lo if isinstance(lo, int) else pl.multiple_of(lo, 128), _COMBINE_COLS)
     per_rank = num_tokens // staged_tp32.NUM_DEVICES
     ranks = _COMBINE_ROWS // per_rank  # mesh indices per output row tile
-    for t in range(num_tokens // _COMBINE_ROWS):
-        rows = slice(t * _COMBINE_ROWS, (t + 1) * _COMBINE_ROWS)
+
+    def tile(t, rows):
         routed = jnp.concatenate(
             [block(t * ranks + i)[:, cols] for i in range(ranks)], axis=0
         )
         out = prog.output(gate_ref[rows, :1], rows, cols) + routed
         if ss is None:
             out_ref[rows, cols] = out
-            continue
+            return
         new = (
             out.astype(jnp.float32) + out_ref[rows, cols].astype(jnp.float32)
         ).astype(out_ref.dtype)
@@ -825,16 +853,25 @@ def _combine_cols(prog, gate_ref, num_tokens, c, block, out_ref, ss=None):
         new = new.astype(jnp.float32)
         ss[c, rows] = jnp.sum(new * new, axis=1, keepdims=True)
 
+    def padding(t, rows):
+        if ss is None:
+            out_ref[rows, cols] = jnp.zeros(
+                (_COMBINE_ROWS, _COMBINE_COLS), out_ref.dtype
+            )
 
-def _norm(out_ref, ss, normed, weight, eps, tile_done=None):
+    _per_tile(num_tokens, tiles, tile, padding)
+
+
+def _norm(out_ref, ss, normed, weight, eps, tile_done=None, tiles=None):
     """normed = out_ref's RMS norm (ss: its rows' sums of squares per combine
     column range, added in column order whatever order they were computed in)
     times (weight + 1): the next layer's input norm as
-    layers/adapter/ir_ops.fused_add_rms_norm computes it. tile_done(t, rows)
-    runs once output row tile t is normalized."""
+    layers/adapter/ir_ops.fused_add_rms_norm computes it. Row tiles past
+    `tiles` (`_valid_tiles`) get zeros. tile_done(t, rows) runs once output
+    row tile t is written."""
     num_tokens, hidden = out_ref.shape
-    for t in range(num_tokens // _COMBINE_ROWS):
-        rows = slice(t * _COMBINE_ROWS, (t + 1) * _COMBINE_ROWS)
+
+    def tile(t, rows):
         sum_sq = ss[0, rows]
         for c in range(1, hidden // _COMBINE_COLS):
             sum_sq = sum_sq + ss[c, rows]
@@ -845,8 +882,11 @@ def _norm(out_ref, ss, normed, weight, eps, tile_done=None):
             normed[rows, cols] = (
                 out_ref[rows, cols].astype(jnp.float32) * inv * w
             ).astype(normed.dtype)
-        if tile_done is not None:
-            tile_done(t, rows)
+
+    def padding(t, rows):
+        normed[rows, :] = jnp.zeros((_COMBINE_ROWS, hidden), normed.dtype)
+
+    _per_tile(num_tokens, tiles, tile, padding, tile_done)
 
 
 def _shared_expert_side(
@@ -931,7 +971,8 @@ def _shared_expert_side(
             f"routing_moe: no shared-expert combine for {num_tokens} tokens"
         )
 
-    def program(x_hbm, w13_hbm, scale_hbm, w2_hbm, gate_hbm, *rest, row):
+    def program(x_hbm, w13_hbm, scale_hbm, w2_hbm, gate_hbm, *rest, row, n_valid=None):
+        tiles = _valid_tiles(n_valid, num_tokens)
         ss = None
         if next_norm:
             residual, weight_hbm, *rest = rest
@@ -1046,7 +1087,14 @@ def _shared_expert_side(
                 if k not in done:
                     down(k)
             _combine_cols(
-                prog, gate_ref, num_tokens, part * part_combines + i, block, out_ref, ss
+                prog,
+                gate_ref,
+                num_tokens,
+                part * part_combines + i,
+                block,
+                out_ref,
+                ss,
+                tiles,
             )
             write_cols(part * part_combines + i)
             if not split:
@@ -1062,10 +1110,11 @@ def _shared_expert_side(
                 block,
                 out_ref,
                 ss,
+                tiles,
             )
             write_cols((1 - part) * part_combines + i)
         if next_norm:
-            _norm(out_ref, ss, normed, weight, norm_eps, write_tile)
+            _norm(out_ref, ss, normed, weight, norm_eps, write_tile, tiles)
         for c in sends:
             c.wait_send()
         for c in writes:
@@ -1158,10 +1207,12 @@ def _routed_and_shared(
     gather_layout,
     shared,
     norm_eps=None,
+    valid_rows=None,
 ):
     """The routed output all-gathered with the shared expert beside the
     gather (`_replicated_moe_local`'s `shared`), summed as upstream's shared
-    + routed add rounds them."""
+    + routed add rounds them; with valid_rows (int32 [1]: rows [0, n) carry
+    tokens), the row tiles past those come out as padding (`_combine_cols`)."""
     if gather_layout is None:
         raise ValueError("routing_moe: the shared expert needs the staged gather")
     table, qs = gather_layout
@@ -1188,6 +1239,7 @@ def _routed_and_shared(
         row,
         qs,
         side=_shared_expert_side(x, shared, slots, norm_eps),
+        valid_rows=valid_rows,
     )
 
 
@@ -1661,6 +1713,10 @@ def _replicated_moe_local(
                 gather_layout,
                 shared,
                 norm_eps,
+                # b: the router's padding mask, a suffix of rows
+                valid_rows=None
+                if router is None
+                else num_tokens - jnp.sum((b != 0).astype(jnp.int32), keepdims=True),
             )
         )
     if gather_layout is not None and staged_tp32.all_gather_fits(
@@ -1712,7 +1768,9 @@ def routing_moe(
     split: see `_replicated_moe_local`; with split > 1 the spec is that of
     the slices' picks, as tk_modular.routing_moe gets them. With `router`,
     topk_weights and topk_ids are the router logits [T, E] and the padding
-    mask [T], and the dispatch kernel picks the experts (`_route`). shared:
+    mask [T] (nonzero: a padded row; with `shared`, a suffix of rows: the
+    shared expert's side counts the valid rows from it), and the dispatch
+    kernel picks the experts (`_route`). shared:
     the replicated shared expert's (gate, w13, w13_scale, w2), the same on
     every rank (`_replicated_moe_local`); with norm_eps, returns (residual,
     normed rows) of the next layer's input norm (`_shared_expert_side`).

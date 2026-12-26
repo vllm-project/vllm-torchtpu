@@ -293,13 +293,15 @@ def _all_gather_kernel(
     perm,
     lanes,
     side=None,
+    valid=False,
 ):
     """`produce` writes this rank's block (into a [r, h] ref) from the
     kernel's operands and scratch while the entry barrier's signals fly; the
     stages then gather every rank's block into o_ref ([32, r, h]). With a
     `Side`, its program runs beside them and writes the kernel's only output
     from the gathered blocks, which stay in VMEM scratch in q order (see
-    `Side`)."""
+    `Side`). With `valid`, the first ref is the side's valid-row count."""
+    n_valid, refs = (refs[0], refs[1:]) if valid else (None, refs)
     n_side_in = len(side.operands) if side is not None else 0
     n_out = len(side.out_shapes) if side is not None else 1
     operands, refs = refs[:n_operands], refs[n_operands:]
@@ -320,9 +322,10 @@ def _all_gather_kernel(
     side_prog = None
     if side is not None:
         # The side's DMAs first: a stream it waits on later starts sooner.
-        side_prog = side.program(
-            *side_in, *side_scratch, *o_refs, **({"row": row} if side.with_row else {})
-        )
+        kwargs = {"row": row} if side.with_row else {}
+        if valid:
+            kwargs["n_valid"] = n_valid
+        side_prog = side.program(*side_in, *side_scratch, *o_refs, **kwargs)
         next(side_prog)
     barrier = _signal_peers(row, npeer)
     produce(*operands, *scratch, stg.at[row[0]])
@@ -444,9 +447,10 @@ class Side:
     later step runs between the gather lanes' exchanges (yield [] after each
     step). It then yields GATHERED and is sent block(m), the [r, h] ref of
     mesh index m's gathered block, once every block has arrived; it writes
-    out_refs and returns. The gather's VMEM bytes are checked by
-    `all_gather_fits` in q order (qs = range(32): no staging copy) with the
-    side's as `extra_bytes`."""
+    out_refs and returns. Given `produce_and_all_gather`'s valid_rows, it
+    also gets n_valid=that count (an int32 [1] ref). The gather's VMEM
+    bytes are checked by `all_gather_fits` in q order (qs = range(32): no
+    staging copy) with the side's as `extra_bytes`."""
 
     operands: tuple
     in_specs: tuple
@@ -476,6 +480,7 @@ def produce_and_all_gather(
     disable_bounds_checks: bool = False,
     name: str | None = None,
     side: Side | None = None,
+    valid_rows: jax.Array | None = None,
 ):
     """`all_gather` of a block the kernel computes itself:
     produce(*operand_refs, *scratch_refs, block) writes this rank's
@@ -486,7 +491,10 @@ def produce_and_all_gather(
     `scratch_shapes` as `extra_bytes`, must pass `all_gather_fits`. With a
     `side`, returns the side's outputs (`Side`; an array when it has one),
     and the block, with the producer's and the side's VMEM bytes, must pass
-    `all_gather_fits` in q order at `SIDE_VMEM_LIMIT_BYTES`."""
+    `all_gather_fits` in q order at `SIDE_VMEM_LIMIT_BYTES`. valid_rows
+    (int32 [1], with a side only) is handed to the side's program."""
+    if valid_rows is not None and side is None:
+        raise ValueError("valid_rows is the side's: pass a side")
     perm = None if tuple(qs) == tuple(range(NUM_DEVICES)) else tuple(int(q) for q in qs)
     if side is not None and side.with_row and tuple(stages) != DEFAULT_STAGES:
         # chip_peer / core_of read the row as DEFAULT_STAGES lays it out.
@@ -516,10 +524,11 @@ def produce_and_all_gather(
             perm=perm,
             lanes=lanes,
             side=side,
+            valid=valid_rows is not None,
         ),
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1,
+            num_scalar_prefetch=1 if valid_rows is None else 2,
             in_specs=[*in_specs, *side_specs],
             out_specs=out_specs,
             scratch_shapes=scratch + list(scratch_shapes),
@@ -534,7 +543,7 @@ def produce_and_all_gather(
             disable_bounds_checks=disable_bounds_checks,
         ),
         name=name or f"staged_all_gather-r_{block_shape[0]}-h_{block_shape[1]}",
-    )(row, *operands, *side_operands)
+    )(row, *(() if valid_rows is None else (valid_rows,)), *operands, *side_operands)
 
 
 def _scatter_slots(stages, width):

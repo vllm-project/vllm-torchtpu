@@ -1642,10 +1642,20 @@ def arm_shared_expert_norm(layer, eps: float) -> None:
     setattr(layer, ROUTING_MOE_SHARED_NORM_OPS_ATTR, ops)
 
 
-def padding_mask(num_tokens: int, device) -> torch.Tensor:
+def padding_mask(num_tokens: int, device, suffix: bool = False) -> torch.Tensor:
     """The replicated tokens' bool padding mask `routing_moe_from_logits`
     passes its op: the step's padding rows with TPU_MOE_SKIP_PADDED_TOKENS,
-    else none."""
+    else none. suffix: the reader takes it for a suffix of rows (a valid-row
+    count), which the padding of a row selection
+    (`token_padding.padding_of_rows`) is not: refused."""
+    if (
+        suffix
+        and envs.TPU_MOE_SKIP_PADDED_TOKENS
+        and isinstance(token_padding._padding_state, token_padding._RowSubsetPadding)
+    ):
+        raise NotImplementedError(
+            "routing MoE: the padding of a row selection is not a suffix of rows"
+        )
     padding = (
         token_padding.local_padding_mask(num_tokens)
         if envs.TPU_MOE_SKIP_PADDED_TOKENS
@@ -1672,7 +1682,10 @@ def routing_moe_from_logits(
         raise RuntimeError(
             "routing_moe_from_logits: the layer does not route in the op"
         )
-    padding = padding_mask(hidden_states.shape[0], hidden_states.device)
+    # The shared expert's side counts its valid rows from the mask.
+    padding = padding_mask(
+        hidden_states.shape[0], hidden_states.device, suffix=shared is not None
+    )
     if shared is None:
         op, extra = getattr(layer, ROUTING_MOE_ROUTED_OP_ATTR), ()
     else:
