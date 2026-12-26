@@ -18,9 +18,12 @@ import gzip
 import hashlib
 import json
 import sys
+from argparse import Namespace
+from collections import Counter
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -327,9 +330,10 @@ def test_template():
 
 
 class Fake:
-    def __init__(self, chunks, reason="stop"):
+    def __init__(self, chunks, reason="stop", dp=2):
         self.chunks = chunks
         self.reason = reason
+        self.dp = dp
 
     def token_to_id(self, token):
         return 42 if token == "<extra_eos>" else None
@@ -344,6 +348,8 @@ class Fake:
                 5: "<|user|>",
                 6: "<think>Answer: B",
                 7: "</think>",
+                12: "[gMASK]<sop><|system|>Reasoning Effort: Low"
+                "<|user|>example<|assistant|><think>",
                 42: "" if skip_special_tokens else "<extra_eos>",
             }[t]
             for t in tokens
@@ -353,7 +359,7 @@ class Fake:
     async def post(self, url, *, json, headers):
         assert url == "/v1/completions" and json["prompt"] == [12]
         assert json["temperature"] == 0 and json["return_token_ids"]
-        assert headers["X-data-parallel-rank"] == "2"
+        assert headers["X-data-parallel-rank"] == str(self.dp)
         yield SimpleNamespace(raise_for_status=lambda: None, content=self.events())
 
     async def events(self):
@@ -422,6 +428,7 @@ def test_chat(chunks, reason, answer, unfinished):
 
 class Stream(Fake):
     def __init__(self, events):
+        super().__init__([])
         self.frames = events
 
     async def events(self):
@@ -489,3 +496,190 @@ def test_checkpoint_eos_round_trip(tmp_path):
     )
     summary, _ = audit.check_dataset("gpqa", {"gpqa": [q]}, stats, [row], [])
     assert summary["comparison"]["correct"] == 1
+
+
+@pytest.fixture
+def suite():
+    pytest.importorskip("aiohttp")
+    from scripts.glm54_bench import multi_eval
+
+    return multi_eval
+
+
+def test_low_round_rescores_saved_eos(suite, monkeypatch, tmp_path):
+    (tmp_path / "config.json").write_text('{"eos_token_id": 42}')
+    fake = Fake([[4, 42]], dp=0)
+    chat = SimpleNamespace(
+        backend_tokenizer=fake,
+        decode=fake.decode,
+        apply_chat_template=lambda *a, **kw: [12],
+    )
+    args = Namespace(
+        model=tmp_path, output=tmp_path / "results", deadline=100, sha256="test"
+    )
+    data = {"gpqa": [dict(id="a", question="example", subject="physics", gold="B")]}
+    monkeypatch.setattr(suite, "PLAN", {"gpqa": suite.PLAN["gpqa"]})
+    monkeypatch.setattr(suite, "wait_server_idle", AsyncMock())
+    monkeypatch.setattr(suite, "counters", AsyncMock(return_value={}))
+    asyncio.run(suite.run(args, cast("ClientSession", fake), chat, data))
+    stats = json.loads((args.output / "gpqa.json").read_text())
+    rows = audit.read_rows(args.output / "gpqa.jsonl")
+    assert stats["effort"] == "low" and stats["stop_markers"] == ["<extra_eos>"]
+    summary, _ = audit.check_dataset("gpqa", data, stats, rows, [])
+    assert summary["correct"] == summary["comparison"]["correct"] == 1
+
+
+def test_bad_stream_isolated_from_other_slots(suite, monkeypatch, tmp_path):
+    attempts = Counter()
+
+    @asynccontextmanager
+    async def post(url, *, json, headers):
+        key = headers["X-data-parallel-rank"]
+        attempts[key] += 1
+        usage = {"usage": {"prompt_tokens": 1}} if key == "0" else USAGE
+        frames = Stream([TOKEN, usage, "[DONE]", TOKEN])
+        yield SimpleNamespace(raise_for_status=lambda: None, content=frames.events())
+
+    sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda delay: sleep(0))
+    items = [dict(id=i, subject="s", gold="B") for i in range(2)]
+    path = tmp_path / "results.jsonl"
+    rows = asyncio.run(
+        suite.batch(
+            cast("ClientSession", SimpleNamespace(post=post)),
+            Fake([]),
+            [5],
+            "gpqa",
+            [[12]] * 2,
+            items,
+            "run",
+            path,
+        )
+    )
+    assert audit.read_rows(path) == rows
+    bad, good = sorted(rows, key=lambda row: row["id"])
+    assert attempts == {"0": 3, "1": 1}
+    assert bad["finish"] == "error" and len(bad["failures"]) == 3
+    assert good["correct"] and good["completion"] == 1
+
+
+def test_batch_retry_and_dp_cap(suite, monkeypatch, tmp_path):
+    peak = Counter()
+    active = Counter()
+    salts = set()
+
+    async def mock(session, tokenizer, prompt, stops, salt, dp, max_tokens, *, anchor):
+        assert salt not in salts
+        salts.add(salt)
+        if salt == "run-129-0":
+            raise TimeoutError("temporary")
+        active[dp] += 1
+        await asyncio.sleep(0)
+        peak[dp] = max(peak[dp], active[dp])
+        active[dp] -= 1
+        return dict(answer="Answer: A", finish="stop", completion=1, prompt=1)
+
+    monkeypatch.setattr(suite, "complete", mock)
+    p = tmp_path / "results.jsonl"
+    items = [dict(id=i, subject="s", gold="A") for i in range(130)]
+    rows = asyncio.run(
+        suite.batch(
+            cast("ClientSession", Fake([])),
+            None,
+            [],
+            "gpqa",
+            [[1]] * 130,
+            items,
+            "run",
+            p,
+        )
+    )
+    assert len(salts) == 131
+    assert sorted(r["id"] for r in rows) == list(range(130))
+    assert list(map(json.loads, p.read_text().splitlines())) == rows
+    assert peak == {i: 8 for i in range(16)}
+    assert suite.summarize("gpqa", rows, 1)["retried"] == 1
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [
+        (1499, ["aime24", "aime25"]),
+        (1500, ["aime24", "aime25", "gpqa"]),
+    ],
+)
+def test_max_rounds(suite, monkeypatch, tmp_path, seconds, expected):
+    from scripts.glm54_bench import max_eval
+
+    original = suite.PLAN.copy()
+    monkeypatch.setattr(max_eval.time, "time", lambda: 100)
+    marker = tmp_path / "aime24.jsonl"
+    marker.write_text("original")
+    args = Namespace(
+        model=tmp_path,
+        output=tmp_path,
+        hard_end=100 + seconds,
+        end=2000,
+        sha256="fixed",
+    )
+    data = {
+        k: [{"question": "example", "id": "x", "gold": "0", "subject": "test"}]
+        for k in ("aime24", "aime25", "gpqa")
+    }
+    recorded = []
+
+    def render(messages, **kw):
+        assert kw["reasoning_effort"] == "max"
+        assert messages[0]["content"].endswith("example")
+        return [12]
+
+    def decode(ids, skip_special_tokens):
+        assert ids == [12] and not skip_special_tokens
+        return (
+            "[gMASK]<sop><|system|>Reasoning Effort: Max"
+            "<|user|>example<|assistant|><think>"
+        )
+
+    async def idle(session, dp):
+        assert dp == 16
+
+    async def collect(session):
+        return {}
+
+    async def send(session, tokenizer, prompt, stops, salt, dp, max_tokens, *, anchor):
+        assert max_tokens == (24576 if salt.startswith("low-") else 65536)
+        assert prompt == [12] and not anchor
+        recorded.append(salt)
+        return dict(answer=r"\boxed{0}", finish="stop", completion=2, prompt=1)
+
+    (tmp_path / "config.json").write_text('{"eos_token_id": 42}')
+    backend = SimpleNamespace(
+        decode=lambda ids, **kw: "<extra_eos>" if ids == [42] else decode(ids, **kw),
+        token_to_id=lambda token: None,
+    )
+    chat = SimpleNamespace(
+        backend_tokenizer=backend, decode=decode, apply_chat_template=render
+    )
+    monkeypatch.setattr(suite, "wait_server_idle", idle)
+    monkeypatch.setattr(suite, "counters", collect)
+    monkeypatch.setattr(suite, "complete", send)
+    session = cast("ClientSession", Fake([]))
+    asyncio.run(max_eval.evaluate(args, session, chat, data))
+    assert marker.read_text() == "original"
+    assert len(recorded) == len(expected)
+    for key, salt in zip(expected, recorded, strict=True):
+        assert f"-{key}_max-" in salt
+        stats = json.loads((tmp_path / f"{key}_max.json").read_text())
+        assert stats["stop_token_ids"] == [42] and stats["stop_markers"] == [
+            "<extra_eos>"
+        ]
+        assert stats["effort"] == "max" and stats["max_tokens"] == 65536
+        assert stats["temperature"] == 0 and stats["instruction"] == suite.PLAN[key][1]
+        assert (tmp_path / f"{key}_max.jsonl").is_file()
+    with pytest.raises(FileExistsError):
+        asyncio.run(max_eval.evaluate(args, session, chat, data))
+    assert original == suite.PLAN
+    asyncio.run(suite.request(session, None, [12], [], "aime24", "low", 0))
+    assert max_eval.remaining(args) == seconds
+    args.end = 150
+    assert max_eval.remaining(args) == 50

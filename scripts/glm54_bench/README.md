@@ -227,6 +227,31 @@ eight four-draft requests. The host observations do not copy TPU tensors.
 `sampling-*-rank*.json` records worker sampling settings at device init
 and the resolved model owners when arming each profile capture.
 
+### Evaluate accuracy on the decode server
+
+Run from the repository root on host 0 with real weights, the matching local
+tokenizer and an idle server. Install `duckdb` for packaging, `aiohttp` and
+`transformers` for the client, and `math-verify[antlr4_13_2]==0.9.0` for scoring.
+Use the split filenames in [eval_inputs.py](eval_inputs.py). Supply a JSON
+mapping from filename to SHA-256 digest and use a fresh results directory.
+
+```bash
+bundle=$(python -m scripts.glm54_bench.eval_inputs "$SPLITS" eval.json.gz --hashes hashes.json)
+deadline=$(python -c 'import time; print(time.monotonic() + 7200)')
+python -m scripts.glm54_bench.multi_eval "$MODEL_DIR" eval.json.gz "$RESULTS" \
+    --sha256 "${bundle%% *}" --deadline "$deadline"
+```
+
+Optionally run `max_eval` with the same positional arguments and digest.
+Pass `--end` and `--hard-end` as Unix timestamps. The earlier deadline applies.
+Keep the initial and max results together. Obtain HumanEval verdicts from an
+isolated runner. Each JSONL record needs `id`, `candidate_sha256` (UTF-8 bytes
+of the prediction or empty string), `correct` and `result` (`pass` on success).
+
+```bash
+python -m scripts.glm54_bench.rescore_eval eval.json.gz "$RESULTS" verdicts.jsonl scores.json
+```
+
 ### Reference readback
 
 Multi-host measurements with an FP8 78-layer GLM-5.4 checkpoint on TPU v7x
