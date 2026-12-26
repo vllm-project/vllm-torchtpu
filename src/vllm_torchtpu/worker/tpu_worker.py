@@ -1028,9 +1028,10 @@ class TPUWorker(WorkerBase):
         if not cpu_pinning.serving_core_enabled(self.vllm_config):
             return None
         # Pipeline stages (pp_buffered) and KV connectors (stage-3 submit
-        # workers) start helper threads from the serving thread on first use,
-        # and those would inherit its core. Several data-parallel engines on a
-        # host would number their workers from 0 each.
+        # workers) start busy helper threads from the serving thread on first
+        # use; they would share its core until the guard moves them. Several
+        # data-parallel engines on a host would number their workers from 0
+        # each. Only the TP-only multiproc setup is measured.
         for skip, why in (
             (self.parallel_config.pipeline_parallel_size > 1, "pipeline parallel"),
             (self.vllm_config.kv_transfer_config is not None, "a KV connector"),

@@ -54,6 +54,7 @@ does nothing unless pinning is on.
 import glob
 import os
 import threading
+import time
 from typing import TYPE_CHECKING
 
 from vllm_torchtpu.additional_config_flags import additional_config_bool
@@ -135,13 +136,80 @@ def serving_cores(cpus: set[int], count: int) -> list[frozenset[int]]:
     return whole[-count:]
 
 
+def _num_threads() -> int:
+    # Field 20 of /proc/self/stat; the command name (field 2) may hold spaces.
+    with open("/proc/self/stat") as f:
+        return int(f.read().rsplit(")", 1)[1].split()[17])
+
+
+def _move_off_core(
+    tids: set[int], core: set[int], fallback: set[int] | None
+) -> tuple[list[int], int]:
+    """Move each thread of ``tids`` that may run on ``core`` to the rest of its
+    mask, or to ``fallback`` when its mask is all on ``core`` (left as it is
+    when ``fallback`` is None). Returns the moved thread ids and the number of
+    threads the kernel refused to move."""
+    moved, failed = [], 0
+    for tid in tids:
+        try:
+            mask = os.sched_getaffinity(tid)
+            target = (mask - core) or fallback
+            if mask & core and target:
+                os.sched_setaffinity(tid, target)
+                moved.append(tid)
+        except ProcessLookupError:  # exited after the listing
+            continue
+        except OSError:
+            failed += 1
+    return moved, failed
+
+
+def _thread_name(tid: int) -> str:
+    try:
+        return _read(f"/proc/self/task/{tid}/comm")
+    except OSError:
+        return "?"
+
+
+def _guard_serving_core(
+    known: set[int], core: set[int], rest: set[int], interval_s: float
+) -> None:
+    """Keep threads started after isolation off the serving cores (``core``,
+    every worker's): a thread inherits its creator's mask, so one the serving
+    thread starts lands on its core. Wakes every ``interval_s`` and reads the
+    thread count; lists the threads only when it changed. ``known``: the
+    threads at isolation."""
+    os.sched_setaffinity(0, rest)
+    count = len(known)
+    reports = 0
+    while True:
+        time.sleep(interval_s)
+        if _num_threads() == count:
+            continue
+        tids = {int(t) for t in os.listdir("/proc/self/task")}
+        # A thread inherits its creator's mask: the serving thread's children
+        # get its core, and move to the rest of the node.
+        moved, failed = _move_off_core(tids - known, core, rest)
+        known, count = tids, len(tids)
+        if (moved or failed) and reports < 5:
+            reports += 1
+            logger.info(
+                "Serving core: moved %d new thread(s) off cpus %s: %s "
+                "(%d could not be moved)",
+                len(moved),
+                sorted(core),
+                sorted({_thread_name(t) for t in moved}),
+                failed,
+            )
+
+
 def isolate_serving_thread(cpus: set[int], index: int, count: int) -> set[int]:
     """Give the calling thread core ``index`` of the ``count`` serving cores of
     ``cpus`` and move every other thread of the process, within its own mask,
-    to the CPUs of ``cpus`` outside all serving cores. Returns the calling
-    thread's CPUs, or an empty set when it was left as it was (too few cores,
-    or the topology cannot be read). A thread the calling thread starts later
-    inherits its core: start such threads before, or move them off."""
+    to the CPUs of ``cpus`` outside all serving cores; a daemon thread keeps
+    threads started later off the core (`_guard_serving_core`). Returns the
+    calling thread's CPUs, or an empty set when it was left as it was (too few
+    cores, or the topology cannot be read)."""
     try:
         reserved = serving_cores(cpus, count)
     except (OSError, ValueError) as err:
@@ -158,30 +226,8 @@ def isolate_serving_thread(cpus: set[int], index: int, count: int) -> set[int]:
         logger.warning("Serving core skipped: worker %d of %d", index, count)
         return set()
     mine = set(reserved[index])
-    rest = cpus - set().union(*reserved)
-    me = threading.get_native_id()
-    failed = 0
-    first_err: OSError | None = None
-    for task in os.listdir("/proc/self/task"):
-        tid = int(task)
-        if tid == me:
-            continue
-        try:
-            mask = rest & os.sched_getaffinity(tid)
-            if mask:
-                os.sched_setaffinity(tid, mask)
-        except ProcessLookupError:
-            continue
-        except OSError as err:
-            failed += 1
-            first_err = first_err or err
-    if failed:
-        logger.warning(
-            "Serving core: could not move %d thread(s) to cpus %s: %s",
-            failed,
-            sorted(rest),
-            first_err,
-        )
+    every_core = set().union(*reserved)
+    rest = cpus - every_core
     try:
         os.sched_setaffinity(0, mine)
     except OSError as err:
@@ -189,6 +235,21 @@ def isolate_serving_thread(cpus: set[int], index: int, count: int) -> set[int]:
             "Serving core skipped: cannot pin to cpus %s: %s", sorted(mine), err
         )
         return set()
+    known = {int(t) for t in os.listdir("/proc/self/task")}
+    # A thread that a library confined to serving cores keeps its mask.
+    _, failed = _move_off_core(known - {threading.get_native_id()}, every_core, None)
+    if failed:
+        logger.warning(
+            "Serving core: could not move %d thread(s) off cpus %s",
+            failed,
+            sorted(every_core),
+        )
+    threading.Thread(
+        target=_guard_serving_core,
+        args=(known, every_core, rest, SERVING_CORE_GUARD_INTERVAL_S),
+        name="serving-core-guard",
+        daemon=True,
+    ).start()
     return mine
 
 
@@ -232,6 +293,8 @@ def pin_all_threads(cpus: set[int]) -> int:
 # cache key (`HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`).
 KEY = "tpu_cpu_pinning"
 SERVING_CORE_KEY = "tpu_serving_core"
+# How often the serving-core guard checks for new threads.
+SERVING_CORE_GUARD_INTERVAL_S = 0.5
 
 
 def enabled(vllm_config: "VllmConfig") -> bool:

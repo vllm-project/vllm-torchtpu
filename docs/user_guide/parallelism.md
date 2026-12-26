@@ -168,6 +168,6 @@ Inside the node a worker's threads float, so another busy thread can share the s
 CPU pin: rank 0 serving thread on cpus [48, 160]
 ```
 
-When the node has too few cores or the CPU topology cannot be read, it logs `Serving core skipped: ...` and keeps the plain pinning. It also skips (and logs why) with pipeline parallelism, a KV connector or several data-parallel engines.
+A thread inherits the mask of the thread that starts it, so a daemon thread (`serving-core-guard`) checks the thread count every 0.5 s and moves threads started later off the serving cores. When the node has too few cores or the CPU topology cannot be read, it logs `Serving core skipped: ...` and keeps the plain pinning. It also skips (and logs why) with pipeline parallelism, a KV connector or several data-parallel engines.
 
 With vLLM's `--numa-bind`, the worker logs `CPU pin skipped: --numa-bind is set` and keeps the binding that `numactl` gave it at launch. On TPU, `--numa-bind` also needs `--numa-bind-nodes`, because vLLM cannot detect the node of each TPU device.

@@ -292,6 +292,18 @@ def _fake_threads(monkeypatch, masks, fail=()):
         calls[tid or me] = set(cpus)
 
     monkeypatch.setattr(cpu_pinning.os, "sched_setaffinity", setaffinity)
+    guards: list[tuple] = []
+
+    class _Thread:
+        def __init__(self, target, args, name, daemon):
+            assert target is cpu_pinning._guard_serving_core and daemon
+            guards.append(args)
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(cpu_pinning.threading, "Thread", _Thread)
+    calls["guards"] = guards
     return me, calls
 
 
@@ -304,7 +316,16 @@ def test_isolate_serving_thread_splits_the_cpus(monkeypatch):
     # Cores 6 and 7 serve workers 0 and 1; worker 1 is the caller.
     assert cpu_pinning.isolate_serving_thread(set(range(16)), 1, 2) == {7, 15}
     rest = set(range(16)) - {6, 7, 14, 15}
-    assert calls == {301: rest, 303: {0, 3}, me: {7, 15}}  # 302 has no CPU of rest
+    # 302 has no CPU outside the serving cores: it keeps its mask.
+    assert calls.pop("guards") == [
+        (
+            {me, 301, 302, 303},
+            {6, 7, 14, 15},
+            rest,
+            cpu_pinning.SERVING_CORE_GUARD_INTERVAL_S,
+        )
+    ]
+    assert calls == {301: rest, me: {7, 15}}  # 303 is off the serving cores already
 
 
 def test_isolate_serving_thread_warns_and_skips(monkeypatch, capture_pin_logs):
@@ -320,7 +341,7 @@ def test_isolate_serving_thread_warns_and_skips(monkeypatch, capture_pin_logs):
 
     monkeypatch.setattr(cpu_pinning, "core_of", unreadable)
     assert cpu_pinning.isolate_serving_thread(set(range(16)), 0, 2) == set()
-    assert calls == {}
+    assert calls == {"guards": []}
     assert [r.getMessage().split(":")[0] for r in capture_pin_logs] == [
         "Serving core skipped"
     ] * 3
@@ -336,8 +357,44 @@ def test_isolate_serving_thread_counts_threads_it_cannot_move(
         fail=(302,),
     )
     assert cpu_pinning.isolate_serving_thread(set(range(16)), 0, 2) == {6, 14}
-    assert set(calls) == {301, me}
+    assert set(calls) == {"guards", 301, me}
     assert "could not move 1 thread(s)" in capture_pin_logs[0].getMessage()
+
+
+def test_guard_moves_new_threads_off_the_serving_core(monkeypatch):
+    """A thread started after isolation inherits its creator's mask: the
+    serving thread's children move off its core, other new threads keep
+    theirs."""
+    masks = {1: {7, 15}, 2: {0, 1}, 3: {7, 15}, 4: {0, 1}}
+    monkeypatch.setattr(
+        cpu_pinning.os, "listdir", lambda _p: [str(t) for t in sorted(masks)]
+    )
+    monkeypatch.setattr(cpu_pinning.os, "sched_getaffinity", lambda tid: masks[tid])
+    calls: dict[int, set[int]] = {}
+    monkeypatch.setattr(
+        cpu_pinning.os,
+        "sched_setaffinity",
+        lambda tid, cpus: calls.__setitem__(tid, set(cpus)),
+    )
+    counts = iter([2, 4])  # first wake: no change; second: two new threads
+    monkeypatch.setattr(cpu_pinning, "_num_threads", lambda: next(counts))
+
+    class _Stop(Exception):
+        pass
+
+    sleeps = []
+
+    def sleep(s):
+        if len(sleeps) == 2:
+            raise _Stop
+        sleeps.append(s)
+
+    monkeypatch.setattr(cpu_pinning.time, "sleep", sleep)
+    with pytest.raises(_Stop):
+        cpu_pinning._guard_serving_core({1, 2}, {7, 15}, {0, 1, 2}, 0.5)
+    # The guard runs off the core (tid 0: itself); thread 3 moves, 4 stays.
+    assert calls == {0: {0, 1, 2}, 3: {0, 1, 2}}
+    assert sleeps == [0.5, 0.5]
 
 
 def test_apply_isolates_the_serving_thread_when_asked(monkeypatch):
