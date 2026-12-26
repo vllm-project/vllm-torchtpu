@@ -711,31 +711,25 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         self.assertFalse(np.array_equal(got(windows, total_pages + 1), want))
 
     @parameterized.product(
-        (
+        # (num_tokens, decodes, prefix, token_end, pages_per_seq)
+        case=(
             # Decode bucket; mixed step (decodes + a prefill chunk, staged).
-            {"num_tokens": 64, "decodes": 52, "prefix": None},
-            {"num_tokens": 1024, "decodes": 47, "prefix": 2931},
-            {"num_tokens": 1024, "decodes": 47, "prefix": 0},
-            {"num_tokens": 1024, "decodes": 3, "prefix": 100, "token_end": 700},
+            (64, 52, None, None, 72),
+            (1024, 47, 2931, None, 72),
+            (1024, 47, 0, None, 72),
+            (1024, 3, 100, 700, 72),
             # Buckets below the chunk size; a page table wider than 128.
-            {"num_tokens": 16, "decodes": 13, "prefix": None},
-            {"num_tokens": 8, "decodes": 8, "prefix": None},
-            {"num_tokens": 256, "decodes": 5, "prefix": 4000, "pages_per_seq": 160},
+            (16, 13, None, None, 72),
+            (8, 8, None, None, 72),
+            (256, 5, 4000, None, 160),
         ),
         total_pages=(3957, 4096),
     )
-    def test_chunk_gather_tables_match_reference(
-        self,
-        num_tokens,
-        decodes,
-        prefix,
-        total_pages,
-        token_end=None,
-        pages_per_seq=72,
-    ):
+    def test_chunk_gather_tables_match_reference(self, case, total_pages):
         """`prepare_chunk_gather_tables` == `prepare_gather_indices` rows, with
         `_chunk_sequence_stage`'s positions and `StageLayout.pack` stage
         vectors, chunk by chunk, bit for bit (incl. the `-1` scatter)."""
+        num_tokens, decodes, prefix, token_end, pages_per_seq = case
         if jax.devices()[0].platform != "tpu":
             self.skipTest("Mosaic kernel requires a TPU")
         page_size, topk, max_seqs = 128, 2048, 64
