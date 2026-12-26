@@ -397,12 +397,8 @@ def _pad_moe_weight_layout(
 ) -> torch.Tensor:
     """Lay out a `[E, out, in]` MoE weight for GMM; returns `[E, out', in']`.
 
-    Deinterleaves swigluoai w13 and zero-pads the intermediate dimension to a
-    multiple of 128: w13 rows (`out`) or w2 columns (`in`). Both act on whole
-    rows or columns, so with per-channel scales they apply to float and
-    already-quantized weights alike. A w13 per-channel scale `[E, out, 1]` can
-    take the same layout; a w2 per-channel scale needs none (its `in` dimension
-    is 1) and must not be passed, since w2 padding would widen it.
+    Deinterleaves swigluoai w13; zero-pads w13 `out` / w2 `in` to a multiple of 128.
+    Only per-channel scales may pass through it (w13 `[E, out, 1]`); never a w2 scale.
     """
     if name not in ("w13", "w2"):
         raise ValueError(f"Unknown MoE weight name {name!r}; expected 'w13' or 'w2'.")
