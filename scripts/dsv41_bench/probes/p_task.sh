@@ -108,11 +108,11 @@ if [[ ${P_SERVE:-1} == 1 ]]; then
 fi
 if [[ $PHASES == serve ]]; then  # a peer P host: serves until the driving P writes done
   put p_addr "$POD_IP"
-  for _ in $(seq 1440); do gcloud storage ls "${P_DONE_GLOB:?}" > /dev/null 2>&1 && exit 0; sleep 10; done
+  for _ in $(seq 1800); do gcloud storage ls "${P_DONE_GLOB:?}" > /dev/null 2>&1 && exit 0; sleep 10; done
   exit 1
 fi
 : "${D_ADDR_GLOB:?}"
-for g in ${P_PEER_GLOBS:-}; do  # a new or reclaimed peer can take as long as D: <= 120 min
+for g in ${P_PEER_GLOBS:-}; do  # a new or reclaimed peer waits for a slice first: <= 120 min
   for _ in $(seq 720); do
     addr="$(gcloud storage ls "$g" 2>/dev/null | tail -1)"; [[ -n $addr ]] && break; sleep 10
   done
@@ -123,9 +123,9 @@ P_HOSTS=${P_HOSTS# }
 log "P hosts: $P_HOSTS"
 
 D_ADDRS=()
-for g in $D_ADDR_GLOB; do  # D starts in ~35 min (cold compile: ~50), twice if reclaimed once
-  for _ in $(seq 720); do addr="$(gcloud storage ls "$g" 2>/dev/null | tail -1)"; [[ -n $addr ]] && break; sleep 10; done
-  [[ -n $addr ]] || { log "no D address after 120 min"; exit 5; }
+for g in $D_ADDR_GLOB; do  # D starts in ~35 min (cold compile: ~70), twice if reclaimed once
+  for _ in $(seq 1080); do addr="$(gcloud storage ls "$g" 2>/dev/null | tail -1)"; [[ -n $addr ]] && break; sleep 10; done
+  [[ -n $addr ]] || { log "no D address after 180 min"; exit 5; }
   D_ADDRS+=("$(gcloud storage cat "$addr")")
 done
 K_D=${#D_ADDRS[@]}

@@ -60,9 +60,9 @@ git -C "$repo" archive HEAD | { mkdir -p "$work/tree"; tar -x -C "$work/tree"; }
 log() { echo "$(date -u +%FT%TZ) [pd_run $name] $*"; }
 
 create() {  # create <recipe> <pod memory>: a workbench job mapping this HEAD; prints its id
-  # The task limit covers P's whole life: <= 120 min for D to get a slice and start, then the window and 90 min.
+  # The task limit covers P's whole life: <= 180 min for D to get a slice and start, then the window and 90 min.
   $CDK job create "$1" -t "$TAGS" --cluster "$CLUSTER" \
-    --map-dir "$work/tree:slice:/workspace/vllm-torchtpu" IMAGE="$IMAGE" TASK_TIMEOUT_S=$(( AGENTX_SECONDS + 12600 )) MEM="$2" 2>&1 \
+    --map-dir "$work/tree:slice:/workspace/vllm-torchtpu" IMAGE="$IMAGE" TASK_TIMEOUT_S=$(( AGENTX_SECONDS + 16200 )) MEM="$2" 2>&1 \
     | awk '/successfully created/{print $2}'
 }
 prefix() {  # prefix <job>: output prefix of its newest ready pod (a reclaimed pod restarts under a new one)
@@ -92,7 +92,7 @@ submit() {  # submit <inbox> <task> <command>: the pod runs <command> in this HE
 }
 
 # cdk kills a job 12 h after it starts (job create --active-deadline-seconds, default 43200): a
-# reused workbench must outlive D's cold start (~50 min), the window and the drain (~20 min).
+# reused workbench must outlive D's cold start (~60 min), the window and the drain (~20 min).
 lives() {  # lives <job>: created recently enough to outlive this run
   local c; c=$($CDK job list -o json | python3 -c "import json,sys; print(next((j['create_time'] for j in json.load(sys.stdin) if j['id'] == sys.argv[1]), ''))" "$1")
   [[ -n $c ]] && (( $(date -d "$c" +%s) + 43200 > $(date +%s) + AGENTX_SECONDS + 5400 ))
@@ -131,11 +131,11 @@ PP=$(ready "$P_JOB")
 submit "$PP/inbox" "$name-p" "P_TRACE_AT=${P_TRACE_AT:-} D_TRACE_AT=${D_TRACE_AT:-} API_SERVERS=${P_API_SERVERS:-8} API_TIMING=${API_TIMING:-0} AGENTX_SECONDS=$AGENTX_SECONDS P_USERS=$P_USERS PHASES='$PHASES' \
 P_SERVE=$(( 1 - CLIENT_POD )) D_LATE=${D_LATE:-1} D_AFFINITY=${D_AFFINITY:-1} BACKEND_KEEPALIVE=${BACKEND_KEEPALIVE:-0} SYS_USERS=$SYS_USERS SYS_SLOTS=$SYS_SLOTS SYS_CHIPS=${SYS_CHIPS:-$(( (4 * K_P + D_CHIPS * K_D) / K_D ))} P_RANKS='${P_RANKS:-}' P_PEER_GLOBS='$peer_globs' \
 D_ADDR_GLOB='$d_globs' bash scripts/dsv41_bench/probes/p_task.sh"
-log "queued; P startup ~6 min, D ~35 min (v7x-16 cold: ~50), then $PHASES"
-for _ in $(seq 1440); do  # <= 4 h
+log "queued; P startup ~6 min, D ~35 min (v7x-16 cold: ~70), then $PHASES"
+for _ in $(seq 1800); do  # <= 5 h
   gcloud storage cat "$PP/outbox/$name-p/rc" > /dev/null 2>&1 && break
   [[ $(prefix "$P_JOB") == "$PP" ]] || { log "P pod restarted (reclaimed); rerun"; exit 1; }
-  # D ended before P did (rc != 0): P would wait 2 h for its address. The workbenches stay up for reuse.
+  # D ended before P did (rc != 0): P would wait 3 h for its address. The workbenches stay up for reuse.
   for j in "${ds[@]}"; do
     gcloud storage cat "$(outbox "$j" "$name-d")/rc" 2>/dev/null | grep -qv '^0$' || continue
     for t in "$PP/inbox/$name-p" "${d_inbox[@]/%//$name-d}"; do echo | gcloud storage cp -q - "$t.cancel"; done

@@ -15,10 +15,18 @@ mkdir -p "$TOKENIZER_DIR" "$OUT/pd"
 gcloud storage ls "$MODEL_URI/" | grep -Ev '/$|\.(safetensors|bin|pt|pth|gguf|pdf)$' \
   | gcloud storage cp -q -I "$TOKENIZER_DIR/"
 setsid bash "$H/mem_sample.sh" "$OUT/pd/mem.tsv" < /dev/null > /dev/null 2>&1 &
+# torch_tpu executable cache on pod disk: the recipe restores and mirrors tier3 here. A cold D compiles for
+# over an hour (s230a).
+root=/tmp/dsv41-compile-cache
+mkdir -p "$root/tier2" "$root/tier3" /dev/shm/torch_tpu_cache
+ln -sfnT "$root/tier2" /dev/shm/torch_tpu_cache/dsv41-bench
+export TORCH_TPU_TIER2_COMPILATION_CACHE=dsv41-bench TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE=dsv41-bench
+export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="$root/tier3"
 set -a; . "$H/d16.env"; set +a
-# decode_dp16's server settings (server_steps/run.py), unchanged.
+# decode_dp16's server settings (server_steps/run.py), with both Engram tables in HBM: a table looked up
+# on the host holds every step for the slowest of 16 ranks' round trips (~2.9 of 21 ms, s228a trace).
 export DP_ADDRESS="$DSV41_HEAD_ADDRESS" HOST_INDEX="$DSV41_HOST_RANK" DP_SIZE=16 \
-  TPU_DEEPSEEK_V41_ENGRAM_HBM=first MOE_FUSED_EP_KERNEL_IMPL=push MOE_FUSED_EP_PUSH_SC_PREPUSH=2 \
+  TPU_DEEPSEEK_V41_ENGRAM_HBM=all MOE_FUSED_EP_KERNEL_IMPL=push MOE_FUSED_EP_PUSH_SC_PREPUSH=2 \
   MOE_FUSED_EP_PUSH_TC_EXCHANGE=1 TPU_MOE_EPLB_DYNAMIC="$DSV41_EPLB_DYNAMIC" TPU_MOE_EPLB_MODE=decode_only \
   TPU_RECLAIM_COMPILE_MEMORY=1 ENGRAM_CONFIG='{"cpu_offload":true,"dp_shared_memory":false}'
 # d16.env's BF16 head (its FP8 LM head needs it); start_1p1d_epic.sh's speculative config is d16.env's.
@@ -27,7 +35,8 @@ export DP_ADDRESS="$DSV41_HEAD_ADDRESS" HOST_INDEX="$DSV41_HOST_RANK" DP_SIZE=16
 # No 144: warmup halts every chip's sparse cores in the push MoE at 144 rows (s200q).
 # vLLM asks all 16 engine cores "any work left?" in a blocking all-reduce, by default every 16 steps;
 # every 512 takes 0.21 ms off the mean step (s201d).
-extra='--hf-overrides {"head_dtype":"bfloat16"} --dp-sync-interval 512'
+# The second table takes 11.8 GiB per rank; 0.93, the colocated recipe's share, gives most of it back to KV.
+extra='--hf-overrides {"head_dtype":"bfloat16"} --dp-sync-interval 512 --gpu-memory-utilization 0.93'
 if [[ -n ${D_TRACE_AT:-} ]]; then  # p_task.sh arms 20 coordinated live steps (server_step_worker.py)
   export PYTHONPATH="$W/scripts/dsv41_bench/server_steps"
   extra+=" --worker-extension-cls server_step_worker.ServerStepWorker --profiler-config {\"profiler\":\"torch\",\"torch_profiler_dir\":\"$OUT/profile\"}"
@@ -48,7 +57,7 @@ VLLM_HTTP_TIMEOUT_KEEP_ALIVE=330 ASYNC_SCHED=1 MAX_NUM_SEQS=48 DECODE_COMPILE_SI
 SERVER=$!
 trap 'kill -- -$SERVER 2>/dev/null; sleep 20; kill -9 -- -$SERVER 2>/dev/null' EXIT
 if (( DSV41_HOST_RANK == 0 )); then
-  for _ in $(seq 360); do
+  for _ in $(seq 600); do  # a cold cache takes over an hour
     curl -sf localhost:8200/health > /dev/null && break
     kill -0 "$SERVER" 2>/dev/null || break; sleep 10
   done
@@ -64,7 +73,7 @@ if (( DSV41_HOST_RANK == 0 )); then
       done ) &
   fi
 fi
-for _ in $(seq 1440); do  # <= 4 h
+for _ in $(seq 1800); do  # <= 5 h
   gcloud storage ls "$P_DONE_GLOB" > /dev/null 2>&1 && exit 0
   kill -0 "$SERVER" 2>/dev/null || { echo "D exited"; exit 4; }
   sleep 10

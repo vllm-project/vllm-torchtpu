@@ -19,8 +19,8 @@ CLUSTER=cloud-tpu-shared-capacity-cdk K_P=2 CLIENT_POD=1 D_TOPO=dp16 PHASES='smo
   bash scripts/dsv41_bench/cdk/pd_run.sh sys
 ```
 
-It takes ~2 h 15 min, ~50 min of it D's cold start. Expected (3600 s each, 1,280 users, 16 scored
-chips; 21 slots measured on 723467de87, 20 on badf128542, 24 on 5e8098a4b6):
+It takes ~2 h 25 min with a cold compile cache, ~60 min of it D's start; later runs restore the cache.
+Expected (3600 s each, 1,280 users, 16 scored chips; 21 slots measured on 723467de87, 20 on badf128542, 24 on 5e8098a4b6):
 
 | `SYS_SLOTS` | M tok/$ | x | TPOT p90 | errors |
 |---|---|---|---|---|
@@ -39,7 +39,9 @@ CLUSTER=cloud-tpu-shared-capacity-cdk K_P=3 K_D=2 CLIENT_POD=1 D_TOPO=dp16 PHASE
 
 Users and slots are per D. Each D has its own proxy, client and half of the P ranks, and prints its
 own summary row (`d0/`, `d1/`), scored on 14 chips. Expected (3600 s): 1,395 at x 164.6 and 1,389 at
-x 165.5, errors 0.20% and 0.33%; 1,392 for the 28 chips together. The users fill the prefill hosts'
+x 165.5, errors 0.20% and 0.33%; 1,392 for the 28 chips together (8faf673068, before D held both
+Engram tables in HBM). On one D slice and 12 P ranks (14 chips, 1500 s) that change alone takes
+1,161 at x 165.4 to 1,257 at x 181.5, so expect more here. The users fill the prefill hosts'
 420 GiB caches: at 360 GiB the same load gives 1,200.
 
 The first P host runs the proxy over every P host's ranks and the client; the others only serve.
