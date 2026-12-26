@@ -325,3 +325,232 @@ def test_remote_dma_forward_writes_new_kv_once(
 
     assert cache_writes == [writes_in_cache_pass]
     assert len(kv_writes) == (0 if writes_in_cache_pass else 1)
+
+
+@pytest.mark.parametrize("model_tag", ["backbone", "eagle_head", "backbone_rp"])
+@pytest.mark.parametrize("can_branch", [True, False])
+def test_remote_dma_dcp_follows_whether_the_trace_can_branch(
+    monkeypatch, can_branch, model_tag
+):
+    """A decode-sized step takes the remote-DMA ops in the backbone and in a
+    draft trace that can branch on the token count (an MTP draft's in its
+    warmup), never in a draft trace that serves every bucket or in another
+    module."""
+    monkeypatch.setattr(cp_attention.vllm_compilation_backends, "model_tag", model_tag)
+    monkeypatch.setattr(cp_attention.envs, "TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS", 128)
+    monkeypatch.setattr(cp_attention, "merge_supports", lambda *a: True)
+    monkeypatch.setattr(cp_attention._cp_kv_write, "supports", lambda *a: True)
+    monkeypatch.setattr(cp_attention._cp_kv_write, "page_size", lambda *a: 128)
+    monkeypatch.setattr(
+        cp_attention.shape_variants, "can_branch_on_token_count", lambda: can_branch
+    )
+
+    def use(num_tokens):
+        return cp_attention._use_remote_dma_dcp(
+            num_tokens, 16, (1, 1, 1, 1), KVLayout.SEQ_ALONG_LANE, 8
+        )
+
+    draft = model_tag == "eagle_head"
+    assert use(64) is (model_tag == "backbone" or (draft and can_branch))
+    assert use(256) is False
+
+
+@pytest.mark.parametrize("draft_knob", [True, False])
+def test_remote_dma_dcp_draft_knob_leaves_the_backbone_alone(monkeypatch, draft_knob):
+    """TPU_DCP_GQA_REMOTE_DMA_DRAFT=0 keeps a per-bucket draft trace on XLA's
+    collectives while the backbone keeps the remote-DMA ops."""
+    monkeypatch.setattr(cp_attention.envs, "TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS", 128)
+    monkeypatch.setattr(cp_attention.envs, "TPU_DCP_GQA_REMOTE_DMA_DRAFT", draft_knob)
+    monkeypatch.setattr(cp_attention, "merge_supports", lambda *a: True)
+    monkeypatch.setattr(cp_attention._cp_kv_write, "supports", lambda *a: True)
+    monkeypatch.setattr(cp_attention._cp_kv_write, "page_size", lambda *a: 128)
+    monkeypatch.setattr(
+        cp_attention.shape_variants, "can_branch_on_token_count", lambda: True
+    )
+
+    def use(model_tag):
+        monkeypatch.setattr(
+            cp_attention.vllm_compilation_backends, "model_tag", model_tag
+        )
+        return cp_attention._use_remote_dma_dcp(
+            64, 16, (1, 1, 1, 1), KVLayout.SEQ_ALONG_LANE, 8
+        )
+
+    assert use("backbone") is True
+    assert use("eagle_head") is draft_knob
+
+
+def _remote_dma_forward(monkeypatch, layout, events):
+    """forward_with_dcp on the remote-DMA path with its ops recorded in
+    `events`: a step of 3 valid tokens padded to 8."""
+
+    def build_op(_name, fn):
+        def kernel(_cache, query, *args):
+            events.append(("cache", fn.keywords["writes_new_kv"]))
+            return torch.zeros_like(query), torch.zeros(query.shape[:2])
+
+        return kernel
+
+    def gather_heads(q, rows):
+        events.append(("gather", int(rows.item())))
+        return torch.cat([q, q], dim=1)
+
+    def exchange_merge(out, lse, query, key, value, num_valid, *a):
+        events.append(("merge", int(num_valid.item())))
+        return torch.zeros_like(query)
+
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", build_op)
+    monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: object())
+    monkeypatch.setattr(cp_attention, "_use_remote_dma_dcp", lambda *a: True)
+    monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
+    ops = cp_attention.DcpRemoteDmaOps(
+        gather_heads=gather_heads,
+        exchange_merge=exchange_merge,
+        write_kv=lambda *a: events.append("write"),
+        attn=cp_attention.NewTokenAttention(sm_scale=0.0625),
+    )
+    metadata = SimpleNamespace(
+        seq_lens=torch.tensor([5, 6, 1], dtype=torch.int32),
+        block_tables=torch.zeros(3, 2, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2, 3, 3], dtype=torch.int32),
+        request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
+    )
+    query, key = torch.ones(8, 8, 256), torch.ones(8, 1, 256)
+    cp_attention.forward_with_dcp(
+        layer=SimpleNamespace(),
+        query=query,
+        key=key,
+        value=key,
+        kv_cache=torch.empty(1),
+        attn_metadata=metadata,
+        sliding_window=None,
+        sm_scale=0.0625,
+        logits_soft_cap=None,
+        kv_cache_quantized_dtype=None,
+        dcp_world_size=2,
+        dcp_rank=0,
+        kv_layout=layout,
+        decode_query_size=4,
+        remote_dma_ops=ops,
+    )
+
+
+@pytest.mark.parametrize(
+    "layout", [KVLayout.SEQ_ALONG_LANE, KVLayout.HEAD_ALONG_SUBLANE]
+)
+@pytest.mark.parametrize("model_tag", ["backbone", "eagle_head"])
+def test_remote_dma_forward_takes_the_step_token_count(monkeypatch, model_tag, layout):
+    """Every module gathers and merges the step's token count, a step input
+    (a constant bucket size would let XLA fold the gather's operands per
+    rank). A draft writes the new tokens first, which keeps the first uses of
+    the step's metadata in the XLA path's order; the backbone keeps its order
+    and SEQ_ALONG_LANE write in the cache pass."""
+    monkeypatch.setattr(cp_attention.vllm_compilation_backends, "model_tag", model_tag)
+    events = []
+    _remote_dma_forward(monkeypatch, layout, events)
+
+    if model_tag == "eagle_head":
+        expected = ["write", ("gather", 3), ("cache", False), ("merge", 3)]
+    elif layout == KVLayout.SEQ_ALONG_LANE:
+        expected = [("gather", 3), ("cache", True), ("merge", 3)]
+    else:
+        expected = [("gather", 3), ("cache", False), "write", ("merge", 3)]
+    assert events == expected
+
+
+@torch.library.custom_op("cp_attention_test::uses", mutates_args=())
+def _uses(tensors: list[torch.Tensor]) -> torch.Tensor:
+    """One graph node reading `tensors` in order, as a kernel op's call does."""
+    return torch.zeros(())
+
+
+@_uses.register_fake
+def _(tensors):
+    return tensors[0].new_empty(())
+
+
+_LAYER = SimpleNamespace()
+
+
+def _first_uses(model_tag, remote_dma, monkeypatch):
+    """The compiled DCP forward's inputs in the order their first live use
+    reaches them: the order vLLM's graph split gives a subgraph's inputs,
+    which the bucket hand-over compares across traces."""
+    monkeypatch.setattr(cp_attention.vllm_compilation_backends, "model_tag", model_tag)
+    monkeypatch.setattr(cp_attention, "_use_remote_dma_dcp", lambda *a: remote_dma)
+
+    def build_op(_name, fn):
+        def kernel(*args):
+            used = _uses([a for a in args if isinstance(a, torch.Tensor)])
+            query = args[1]
+            return query + used, torch.zeros(query.shape[:2]) + used
+
+        return kernel
+
+    group = SimpleNamespace(all_gather=lambda x, dim: torch.cat([x, x], dim=dim))
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", build_op)
+    monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: group)
+    monkeypatch.setattr(
+        cp_attention,
+        "cp_lse_ag_out_rs",
+        lambda out, lse, *a, **k: (out[:, :8], lse[:, :8]),
+    )
+    ops = cp_attention.DcpRemoteDmaOps(
+        gather_heads=lambda q, rows: torch.cat([q, q], dim=1) + _uses([q, rows]),
+        exchange_merge=lambda out, lse, query, *a: query + _uses([out, query, *a]),
+        write_kv=lambda kv_cache, *a: kv_cache.add_(_uses([kv_cache, *a])),
+        attn=cp_attention.NewTokenAttention(sm_scale=0.0625),
+    )
+    graphs = []
+
+    def backend(graph, _inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    def forward(kv_cache, query, key, metadata):
+        return cp_attention.forward_with_dcp(
+            layer=_LAYER,
+            query=2 * query,
+            key=2 * key,
+            value=3 * key,
+            kv_cache=kv_cache,
+            attn_metadata=metadata,
+            sliding_window=None,
+            sm_scale=0.0625,
+            logits_soft_cap=None,
+            kv_cache_quantized_dtype=None,
+            dcp_world_size=2,
+            dcp_rank=0,
+            kv_layout=KVLayout.SEQ_ALONG_LANE,
+            decode_query_size=4,
+            remote_dma_ops=ops,
+        )
+
+    metadata = SimpleNamespace(
+        seq_lens=torch.tensor([5, 6, 1], dtype=torch.int32),
+        block_tables=torch.zeros(6, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2, 3, 3], dtype=torch.int32),
+        request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
+    )
+    torch._dynamo.reset()
+    compiled = torch.compile(forward, backend=backend, fullgraph=True)
+    compiled(torch.zeros(4), torch.ones(8, 8, 256), torch.ones(8, 1, 256), metadata)
+    order = []
+    for node in graphs[0].graph.nodes:
+        for arg in node.all_input_nodes:
+            if arg.op == "placeholder" and arg.name not in order:
+                order.append(arg.name)
+    return order
+
+
+def test_remote_dma_forward_keeps_the_xla_input_order_in_a_draft(monkeypatch):
+    """An MTP draft's remote-DMA trace first uses the step's metadata in the
+    order its XLA-path trace does, so their buckets can be handed over; the
+    backbone's remote path, whose metadata are earlier layers' inputs anyway,
+    reads the token count first."""
+    xla = _first_uses("eagle_head", False, monkeypatch)
+
+    assert _first_uses("eagle_head", True, monkeypatch) == xla
+    assert _first_uses("backbone", True, monkeypatch) != xla

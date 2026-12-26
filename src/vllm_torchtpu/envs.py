@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 64
     TPU_DCP_RS_OUT_PRECISION: bool = True
     TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS: int = 128
+    TPU_DCP_GQA_REMOTE_DMA_DRAFT: bool = True
     TPU_MLA_SPARSE_SPLIT_Q: bool = False
     USE_TPU_PCP_MANAGER: bool = False
     TPU_PCP_KV_WORKSPACE_TOKENS: int = 1048576
@@ -506,16 +507,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Backbone MLA merge: reduce-scatter the weighted outputs in the output's
     # precision (bf16), half f32's bytes. MTP drafter stays f32; 0 = f32.
     "TPU_DCP_RS_OUT_PRECISION": env_bool("TPU_DCP_RS_OUT_PRECISION", default=True),
-    # GQA DCP attention (`cp_attention.forward_with_dcp`), backbone steps of at
-    # most this many tokens (and tokens x per-rank heads a multiple of 128,
-    # see `_use_remote_dma_dcp`): the query-head all-gather and the merge's
-    # exchange run as one-round Pallas remote DMAs within the DCP group
-    # (kernels/collectives), and the merge is local and attends the step's
-    # new tokens itself (no NEW_TOKENS_ONLY RPA pass; a small op writes them,
+    # GQA DCP attention (`cp_attention.forward_with_dcp`), steps of at most
+    # this many tokens in the backbone or a draft traced per bucket group (and
+    # tokens x per-rank heads a multiple of 128, see `_use_remote_dma_dcp`):
+    # the query-head all-gather and the merge's exchange run as one-round
+    # Pallas remote DMAs within the DCP group (kernels/collectives), and the
+    # merge is local and attends the step's new tokens itself (no
+    # NEW_TOKENS_ONLY RPA pass; the cache pass or a small op writes them,
     # batched_rpa/cp_kv_write.py). 0 = XLA's all-gather, LSE all-gather and
     # reduce-scatter, and the NEW_TOKENS_ONLY pass, at every size.
     "TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS": env_int(
         "TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS", 128
+    ),
+    # Whether an MTP draft compiled per token-bucket group also takes the
+    # remote-DMA ops of TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS (cp_attention.py
+    # _use_remote_dma_dcp); 0 keeps the draft on XLA's collectives while the
+    # backbone keeps the remote-DMA ops.
+    "TPU_DCP_GQA_REMOTE_DMA_DRAFT": env_bool(
+        "TPU_DCP_GQA_REMOTE_DMA_DRAFT", default=True
     ),
     # Sparse MLA split q (`sparse_ragged_paged_attention(q_pe=...)`): hand
     # q_nope and q_pe to the kernel as separate operands. The kernel joins

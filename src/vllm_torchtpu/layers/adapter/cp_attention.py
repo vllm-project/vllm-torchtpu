@@ -32,7 +32,7 @@ from torch.tpu import pallas
 from vllm.compilation import backends as vllm_compilation_backends
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.compilation import graph_fingerprint
+from vllm_torchtpu.compilation import graph_fingerprint, shape_variants
 from vllm_torchtpu.distributed.dcp import (
     DCP_AXIS_NAME,
     get_dcp_group,
@@ -372,7 +372,11 @@ def build_dcp_remote_dma_ops(
     Each op's program holds this rank's DCP index as a constant under a name
     every rank shares, so a graph calling one is marked rank-dependent: no
     rank may replay a peer's artifact of it (TPU_PRECOMPILE_PEER_REPLAY, the
-    artifact store), which would target the peer's DMA partners or pages."""
+    artifact store), which would target the peer's DMA partners or pages.
+    Otherwise the ranks' programs must agree in everything but the values of
+    that index: the gather's peers write its output at their own address of
+    it, so a rank whose XLA program is laid out differently receives the rows
+    elsewhere. Pass the gather a row count XLA cannot fold (`forward_with_dcp`)."""
     for op_name in (_GATHER_HEADS_OP, _EXCHANGE_MERGE_OP, _KV_WRITE_OP):
         graph_fingerprint.mark_rank_dependent(op_name)
     instance = _alloc_instance_id()
@@ -421,24 +425,36 @@ def build_dcp_remote_dma_ops(
     return DcpRemoteDmaOps(gather, merge, write_kv, attn)
 
 
+# The model tag the speculative drafters' forwards run under (spec_decode/eagle3.py).
+_DRAFT_MODEL_TAG = "eagle_head"
+
+
 def _use_remote_dma_dcp(
     num_tokens, heads: int, kv_cache_shape, kv_layout, dcp_world_size: int
 ) -> bool:
     """Whether this step takes the remote-DMA ops
     (TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS).
 
-    The token count is compared at trace time, so only the backbone, traced
-    per bucket group, may compare it; the MTP drafter is traced once for every
-    bucket and keeps the XLA collectives. `model_tag` is checked first so the
-    drafter never compares it. The merge and the new-token KV write take only
-    some shapes (`merge_supports`, `cp_kv_write.supports`); other steps keep
-    the XLA collectives and the NEW_TOKENS_ONLY pass.
+    The token count is compared at trace time, so only a module traced per
+    bucket group may compare it: the backbone, and a draft traced inside its
+    warmup (`shape_variants.can_branch_on_token_count`). A draft traced once
+    for every bucket and other modules keep the XLA collectives, and the trace
+    check comes first so they never compare it. The merge and the new-token
+    KV write take only some shapes (`merge_supports`, `cp_kv_write.supports`);
+    other steps keep the XLA collectives and the NEW_TOKENS_ONLY pass.
     """
     limit = envs.TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS
     kv_layout = _batched_rpa_configs.KVLayout(kv_layout)
     return (
         limit > 0
-        and vllm_compilation_backends.model_tag == "backbone"
+        and (
+            vllm_compilation_backends.model_tag == "backbone"
+            or (
+                envs.TPU_DCP_GQA_REMOTE_DMA_DRAFT
+                and vllm_compilation_backends.model_tag == _DRAFT_MODEL_TAG
+                and shape_variants.can_branch_on_token_count()
+            )
+        )
         and num_tokens <= limit
         and merge_supports(num_tokens, heads)
         and _cp_kv_write.supports(
@@ -483,9 +499,9 @@ def forward_with_dcp(
         full local K/V for this step), so this rank's own heads attend
             directly; no gather/combine needed.
 
-    With `remote_dma_ops` (`build_dcp_remote_dma_ops`), backbone steps of at
-    most TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS tokens take the gather and the
-    merge as one-round Pallas remote DMAs instead
+    With `remote_dma_ops` (`build_dcp_remote_dma_ops`), steps of at most
+    TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS tokens (`_use_remote_dma_dcp`) take the
+    gather and the merge as one-round Pallas remote DMAs instead
     (`kernels/collectives/dcp_merge.py`): the merge exchanges the cache-pass
     partials and attends the new tokens while they fly, in place of the
     NEW_TOKENS_ONLY pass, whose KV write the cache pass does (SEQ_ALONG_LANE)
@@ -516,10 +532,13 @@ def forward_with_dcp(
     remote_dma = remote_dma_ops is not None and _use_remote_dma_dcp(
         query.shape[0], query.shape[1], kv_cache.shape, kv_layout, dcp_world_size
     )
-    # SEQ_ALONG_LANE pages take the new tokens in the cache pass itself, while
-    # its KV DMAs fly, instead of in a launch of their own after it.
+    # A draft writes the new tokens first (see below); otherwise SEQ_ALONG_LANE
+    # pages take them in the cache pass itself, while its KV DMAs fly, instead
+    # of in a launch of their own after it.
+    draft = vllm_compilation_backends.model_tag == _DRAFT_MODEL_TAG
     cache_writes_new_kv = (
         remote_dma
+        and not draft
         and _batched_rpa_configs.KVLayout(kv_layout)
         == _batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
     )
@@ -556,25 +575,38 @@ def forward_with_dcp(
                 f"KV scales {k_scale}, {v_scale} differ from the {attn.k_scale}, "
                 f"{attn.v_scale} the DCP merge was built with"
             )
+        # In a draft this is the module's only attention layer, so its first
+        # use of the step's metadata decides the order of the trace's inputs,
+        # which the bucket hand-over between this trace and the XLA-path trace
+        # of the draft's larger buckets needs to agree
+        # (`shape_variants.BucketExecutables`): writing the new tokens first
+        # uses them in the cache pass's order, as that trace does.
+        new_kv_args = (
+            kv_cache,
+            key,
+            value,
+            attn_metadata.seq_lens,
+            attn_metadata.block_tables,
+            attn_metadata.query_start_loc,
+            attn_metadata.request_distribution,
+        )
+        if draft:
+            write_kv(*new_kv_args)
         # The step's token count (padded entries repeat the last offset): the
         # remote DMAs move only the valid rows, so the gathered query's padding
         # rows are unwritten; only the RPA passes, which read no padding row,
-        # may consume it.
+        # may consume it. It has to be a step input: a constant count (the
+        # bucket size) makes the gather's scalar operands constants that XLA
+        # folds differently on each rank, so the ranks' programs, and the
+        # address of the gather's output that peers write by remote DMA,
+        # differ (`build_dcp_remote_dma_ops`).
         num_valid = attn_metadata.query_start_loc[-1:]
         query_across_dcp = gather_heads(query.contiguous(), num_valid)
         ctx_output, ctx_lse = cache_kernel(kv_cache, query_across_dcp, *shared_args)
         # The merge attends the new tokens, so no NEW_TOKENS_ONLY pass runs:
-        # write them as it would, unless the cache pass did.
-        if not cache_writes_new_kv:
-            write_kv(
-                kv_cache,
-                key,
-                value,
-                attn_metadata.seq_lens,
-                attn_metadata.block_tables,
-                attn_metadata.query_start_loc,
-                attn_metadata.request_distribution,
-            )
+        # write them as it would, unless the cache pass or the draft did.
+        if not draft and not cache_writes_new_kv:
+            write_kv(*new_kv_args)
         output = exchange_merge(
             ctx_output,
             ctx_lse,
