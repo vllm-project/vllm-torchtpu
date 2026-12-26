@@ -779,6 +779,16 @@ def test_the_op_builds(monkeypatch):
 
 
 @pytest.mark.tpu_test
+def test_the_op_carrying_the_whole_dense_weights_builds(monkeypatch):
+    """torch_tpu builds a jax_op only from fully annotated arguments."""
+    monkeypatch.setattr(decode_experts, "_OPS", {})
+    statics = {"topk": 6, "activation": "relu2_no_mul", "topk_weights_float32": False}
+    op = decode_experts._get_op(**statics, carries=True)
+    assert op is decode_experts._get_op(**statics, carries=True)
+    assert op is not decode_experts._get_op(**statics)
+
+
+@pytest.mark.tpu_test
 @pytest.mark.parametrize("tokens", [16, 32, 64])
 def test_the_copy_matches_the_ep_layer_at_decode_rows(monkeypatch, tokens):
     """Nemotron-3-Nano's shapes: top-6 of 128 experts, hidden 2688,
@@ -972,3 +982,37 @@ def test_the_layer_kernel_equals_the_unfused_layer_bit_for_bit(tokens):
     # Every rank holds the same sum.
     per_rank = got.reshape(WORLD, tokens, hidden)
     assert all(np.array_equal(per_rank[0], r) for r in per_rank)
+
+
+@pytest.mark.parametrize("bf16x3", [False, True])
+def test_routing_moves_into_the_norm_op_only_for_a_one_pass_gate(bf16x3):
+    """`split_dense.route` runs the gate in one bf16 pass: a gate on
+    TpuGateLinear's bf16x3 tier stays on the stock path."""
+    experts, hidden = 128, 2688
+    bias = torch.zeros(experts)
+    layer = SimpleNamespace(
+        custom_routing_function=None,
+        hash_indices_table=None,
+        capture_fn=None,
+        use_grouped_topk=True,
+        num_expert_group=1,
+        topk_group=1,
+        e_score_correction_bias=bias,
+        scoring_func="sigmoid",
+        renormalize=True,
+        global_num_experts=experts,
+        hidden_size=hidden,
+        moe_config=SimpleNamespace(experts_per_token=6),
+        **{decode_experts.HOT_ATTR: decode_experts.Hot(slots=(1, 2, 3))},
+    )
+    runner = SimpleNamespace(
+        routed_experts=layer,
+        _quant_method=SimpleNamespace(_tpu_topk_weights_float32=False),
+    )
+    gate = SimpleNamespace(
+        weight=torch.zeros(experts, hidden),
+        e_score_correction_bias=bias,
+        allow_tpu_bf16x3_router_gemm=bf16x3,
+    )
+    reason = decode_experts._split_refusal(SimpleNamespace(gate=gate), runner)
+    assert (reason is not None) == bf16x3

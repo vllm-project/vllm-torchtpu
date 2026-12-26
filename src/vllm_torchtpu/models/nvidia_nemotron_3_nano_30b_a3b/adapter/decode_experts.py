@@ -69,6 +69,11 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import (
     sequence_parallel,
+    split_dense,
+)
+from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter.split_dense import (
+    combine,
+    hot_weights,
 )
 from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels.tp_decode_moe import (
     can_use_tp_decode_moe,
@@ -90,6 +95,12 @@ OP_ATTR = "_tpu_decode_moe_op"
 _STATICS_ATTR = "_tpu_decode_moe_statics"
 # The layer's `Hot` experts.
 HOT_ATTR = "_tpu_hot_experts"
+# Prefix of the buffers holding the model's whole dense expert weights
+# (`carried_weights`), and how many it holds.
+FULL_ATTR = "_tpu_split_dense_"
+FULL_COUNT_ATTR = "_tpu_split_dense_count"
+# Of a runner whose layer `arm_split_dense` armed: its `LayerForward.split`.
+SPLIT_FORWARD_ATTR = "_tpu_split_forward"
 # The slice width is rounded up to whole bf16 sublane tiles (the down slice's
 # rows) and the up slice is zero-padded to whole lane tiles (its columns), the
 # shapes `can_use_tp_decode_moe` admits. Each rank streams its padded slice of
@@ -374,6 +385,51 @@ def _moe(
     )
 
 
+def _moe_carrying(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_decode: jax.Array,
+    w2_decode: jax.Array,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array,
+    shared_up: jax.Array,
+    shared_down: jax.Array,
+    hot_up: jax.Array,
+    hot_down: jax.Array,
+    *,
+    topk: int,
+    activation: str,
+    use_sparse_core: bool,
+    onehot_moe_permute_threshold: int,
+    topk_weights_float32: bool,
+    decode_in_layer_op: bool,
+    hot: Hot = Hot(),
+) -> jax.Array:
+    """`_moe`, also handed the model's whole dense expert weights
+    (`arm_split_dense`), which it does not read: every bucket's graph then
+    takes them as inputs at the same place, as one compiled graph's buckets
+    must."""
+    return _moe(
+        hidden_states,
+        w1,
+        w2,
+        w1_decode,
+        w2_decode,
+        topk_weights,
+        topk_ids,
+        experts_start,
+        topk=topk,
+        activation=activation,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        topk_weights_float32=topk_weights_float32,
+        decode_in_layer_op=decode_in_layer_op,
+        hot=hot,
+    )
+
+
 def _get_op(
     *,
     topk: int,
@@ -381,6 +437,7 @@ def _get_op(
     topk_weights_float32: bool,
     decode_in_layer_op: bool = False,
     hot: Hot = Hot(),
+    carries: bool = False,
 ):
     static = {
         "topk": topk,
@@ -391,10 +448,10 @@ def _get_op(
         "decode_in_layer_op": decode_in_layer_op,
         "hot": hot,
     }
-    key = ("moe", *sorted(static.items()))
+    key = ("moe", carries, *sorted(static.items()))
     op = _OPS.get(key)
     if op is None:
-        fn = functools.partial(_moe, **static)
+        fn = functools.partial(_moe_carrying if carries else _moe, **static)
         op = _OPS[key] = pallas.jax_op(
             f"pallas::nemotron_h_decode_tp_moe_{len(_OPS)}", fn
         )
@@ -468,19 +525,6 @@ def drop_experts(
     return jnp.where(dropped, num_experts, topk_ids)
 
 
-def hot_weights(
-    topk_weights: jax.Array, topk_ids: jax.Array, ids: tuple[int, ...] | jax.Array
-) -> jax.Array:
-    """[T, k]: each token's routing weight for each of experts `ids`, 0 for
-    an expert it did not pick."""
-    f32 = jnp.float32
-    weights = topk_weights.astype(f32)
-    return jnp.stack(
-        [jnp.sum(jnp.where(topk_ids == e, weights, 0), axis=1) for e in ids],
-        axis=1,
-    )
-
-
 def shared_and_hot_experts(
     x, shared_up_t, shared_down, up, down, topk_weights, topk_ids, ids, *, scale
 ):
@@ -514,17 +558,6 @@ def _round_to_bf16(v):
 # ---------------------------------------------------------------------------
 # The whole MoE layer, its TP all-reduce included (`arm_layer_all_reduce`).
 # ---------------------------------------------------------------------------
-def combine(shared, routed, scale: float):
-    """bf16(shared + bf16(scale * routed)), as the served program computes
-    vLLM's `routed *= scale; shared + routed` in bf16: the product rounded to
-    bf16 explicitly, so no excess precision carries into the sum."""
-    f32 = jnp.float32
-    scaled = lax.reduce_precision(
-        routed.astype(f32) * scale, exponent_bits=8, mantissa_bits=7
-    )
-    return (shared.astype(f32) + scaled).astype(shared.dtype)
-
-
 def _layer_body(
     hidden_states,
     w1_decode,
@@ -686,6 +719,100 @@ def _layer_op(
     return op
 
 
+def _scaled_routed_op(scale: float):
+    """torch op: the routed partial [T, H] of a layer whose dense experts ran
+    in its norm op (`split_dense`), as this rank's partial of the layer:
+    bf16(scale * routed), rounded as `combine`."""
+    key = ("scaled", scale)
+    op = _OPS.get(key)
+    if op is not None:
+        return op
+
+    def fn(routed: jax.Array) -> jax.Array:
+        return combine(jnp.zeros((), routed.dtype), routed, scale)
+
+    op = _OPS[key] = pallas.jax_op(f"pallas::nemotron_h_scaled_routed_{len(_OPS)}", fn)
+    op.register_fake(lambda routed: torch.empty_like(routed))
+    return op
+
+
+def _full_weights_op(mesh, slots: tuple[int, ...]):
+    """torch op: `split_dense.full_weights_body` over `mesh`, at load."""
+    key = ("full", mesh, slots)
+    op = _OPS.get(key)
+    if op is not None:
+        return op
+    axis = mesh.axis_names[0]
+    specs = (P(axis),) * 4
+    outs = (P(axis),) * (4 if slots else 2)
+    sharded = jax.shard_map(
+        functools.partial(split_dense.full_weights_body, axis=axis, slots=slots),
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=outs,
+        check_vma=False,
+    )
+
+    # torch_tpu reads a jax_op's operand types from these annotations.
+    def fn(
+        shared_up: jax.Array,
+        shared_down: jax.Array,
+        w1_decode: jax.Array,
+        w2_decode: jax.Array,
+    ) -> tuple[jax.Array, ...]:
+        args = (shared_up, shared_down, w1_decode, w2_decode)
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
+
+    op = _OPS[key] = pallas.jax_op(
+        f"pallas::nemotron_h_split_dense_weights_{len(_OPS)}",
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=outs,
+    )
+    return op
+
+
+def carried_weights(layer) -> tuple[torch.Tensor, ...]:
+    """The model's whole dense expert weights if routed-experts `layer` holds
+    them (`arm_split_dense`), else ()."""
+    return tuple(
+        getattr(layer, f"{FULL_ATTR}{i}")
+        for i in range(getattr(layer, FULL_COUNT_ATTR, 0))
+    )
+
+
+def split_operands(mixer, owner) -> tuple[torch.Tensor, ...]:
+    """What `mixer`'s layer hands its norm op (`sequence_parallel.
+    _split_norm_body`) after the gate: its routed experts' weights in the
+    order `LayerForward` first passes them, the model's whole dense expert
+    weights (held by the layer of mixer `owner`), and its shared expert's
+    TP slices."""
+    layer = mixer.experts.routed_experts
+    shared_mlp = mixer.experts.shared_experts._layer
+    return (
+        layer.w13_weight,
+        layer.w2_weight,
+        getattr(layer, W13_ATTR),
+        getattr(layer, W2_ATTR),
+        layer._experts_start,
+        *carried_weights(owner.experts.routed_experts),
+        shared_mlp.up_proj.weight,
+        shared_mlp.down_proj.weight,
+    )
+
+
+def split_forward(mixer, hidden_states, topk_weights, topk_ids):
+    """vLLM's `NemotronHMoE.forward` (no latent projections, no
+    sequence-parallel MoE) for a layer `arm_split_dense` armed, its routing
+    given and its dense experts already in the residual (`split_dense`)."""
+    runner = mixer.experts
+    split = getattr(runner, SPLIT_FORWARD_ATTR)
+    return split(runner, hidden_states, topk_weights, topk_ids)
+
+
 class LayerForward:
     """A MoE runner's forward for a layer with the decode copy, the TP
     all-reduce included (`moe_runner.RUNNER_FORWARD_ATTR`).
@@ -703,12 +830,12 @@ class LayerForward:
     def __init__(self, layer_op, ep_op, rank: torch.Tensor) -> None:
         self.layer_op = layer_op
         self.partial_op = None
+        self.split_op = None
         self.ep_op = ep_op
         self.rank = rank
 
-    def __call__(self, runner, hidden_states, router_logits):
+    def _routed(self, runner, hidden_states, router_logits):
         layer = runner.routed_experts
-        shared_mlp = runner.shared_experts._layer
         router_logits = runner.router.prepare_monolithic_logits(router_logits)
         topk_weights, topk_ids = moe_routing.route(
             layer,
@@ -716,17 +843,35 @@ class LayerForward:
             router_logits,
             topk_weights_float32=runner._quant_method._tpu_topk_weights_float32,
         )
-        w1_decode, w2_decode = getattr(layer, W13_ATTR), getattr(layer, W2_ATTR)
-        routed = self.ep_op(
+        routed = self._ep(layer, hidden_states, topk_weights, topk_ids)
+        return routed, topk_weights, topk_ids
+
+    def _ep(self, layer, hidden_states, topk_weights, topk_ids):
+        return self.ep_op(
             hidden_states,
             layer.w13_weight,
             layer.w2_weight,
-            w1_decode,
-            w2_decode,
+            getattr(layer, W13_ATTR),
+            getattr(layer, W2_ATTR),
             topk_weights,
             topk_ids,
             layer._experts_start,
+            *carried_weights(layer),
         )
+
+    def split(self, runner, hidden_states, topk_weights, topk_ids):
+        """The layer's partial on a split-stream bucket whose routing and
+        dense experts its norm op computed (`split_forward`)."""
+        routed = self._ep(runner.routed_experts, hidden_states, topk_weights, topk_ids)
+        return runner._maybe_add_zero_expert_output(self.split_op(routed))
+
+    def __call__(self, runner, hidden_states, router_logits):
+        layer = runner.routed_experts
+        shared_mlp = runner.shared_experts._layer
+        routed, topk_weights, topk_ids = self._routed(
+            runner, hidden_states, router_logits
+        )
+        w1_decode, w2_decode = getattr(layer, W13_ATTR), getattr(layer, W2_ATTR)
         layer_op = self.layer_op
         if sequence_parallel.shards_rows(hidden_states.shape[0]):
             layer_op = self.partial_op
@@ -885,3 +1030,152 @@ def arm_layer_all_reduce(model, decode_all_reduce) -> int:
             ar.max_rows,
         )
     return len(armed)
+
+
+def _split_refusal(mixer, runner) -> str | None:
+    """None when `split_dense.route` routes as `LayerForward` does
+    (`moe_routing.route`) for `mixer`'s layer and its hot experts are fixed."""
+    from vllm_torchtpu.kernels.router_topk import supports_biased
+
+    layer = runner.routed_experts
+    if getattr(layer, HOT_ATTR).pick:
+        return "the hot experts are picked per step"
+    if envs.TPU_MOE_ROUTER_TOPK != "rowmax":
+        return "the router top-k is not the biased row-max kernel"
+    if moe_routing._SIMULATION_STRATEGY is not None:
+        return "routing is simulated"
+    if (
+        layer.custom_routing_function is not None
+        or getattr(layer, "hash_indices_table", None) is not None
+        or layer.capture_fn is not None
+    ):
+        return "a custom, hashed or captured routing"
+    groups = layer.num_expert_group
+    if layer.use_grouped_topk and groups > 1 and layer.topk_group < groups:
+        return "grouped top-k routing"
+    bias = layer.e_score_correction_bias
+    if layer.scoring_func != "sigmoid" or bias is None or not layer.renormalize:
+        return "not renormalized sigmoid scores with a score bias"
+    if bias is not mixer.gate.e_score_correction_bias:
+        return "the experts' score bias is not the gate's"
+    topk = layer.moe_config.experts_per_token
+    if not supports_biased(layer.global_num_experts, topk):
+        return "the router shape is not the biased kernel's"
+    if runner._quant_method._tpu_topk_weights_float32:
+        return "tpu_moe_topk_weights_float32 is set"
+    gate = mixer.gate
+    if gate.weight.dtype != torch.float32:
+        return f"the gate is {gate.weight.dtype}, not float32"
+    if tuple(gate.weight.shape) != (layer.global_num_experts, layer.hidden_size):
+        return f"the gate weight is laid out {tuple(gate.weight.shape)}, not [E, H]"
+    # `split_dense.route` computes the logits in one bf16 pass, as the gate
+    # does for a weight bf16 holds exactly; TpuGateLinear's bf16x3 tier for
+    # other fp32 weights would pick some experts differently.
+    if getattr(gate, "allow_tpu_bf16x3_router_gemm", False):
+        return "the gate runs the bf16x3 router GEMM"
+    return None
+
+
+def arm_split_dense(model, decode_all_reduce) -> tuple[dict[Any, dict], int]:
+    """The MoE decoder layers of `model` whose routing and dense experts can
+    run on each rank's rows (`split_dense`): those `arm_layer_all_reduce`
+    armed that `_split_refusal` admits, each -> its statics of
+    `sequence_parallel._split_norm_body`; and the index of the decoder layer
+    that holds the model's whole dense expert weights: every armed layer's
+    shared expert and hot experts, gathered here from the ranks' slices
+    (collective over the mesh: every rank must call it) and stacked over the
+    layers. Its experts' op is handed them too (`_moe_carrying`), which puts
+    them into every bucket's graph at the place the split-stream graph takes
+    them first. Called once the split residual stream is armed
+    (`sequence_parallel.arm_split`)."""
+    from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
+        RUNNER_FORWARD_ATTR,
+    )
+
+    if not envs.NEMOTRON_H_SPLIT_DENSE_EXPERTS:
+        logger.info_once(
+            "NemotronH MoE routing and dense experts stay after the "
+            "all-gather: NEMOTRON_H_SPLIT_DENSE_EXPERTS=0"
+        )
+        return {}, 0
+    ar = decode_all_reduce
+    armed = []  # (index, decoder layer, runner, hot)
+    for index, decoder_layer in enumerate(model.model.layers):
+        runner = getattr(decoder_layer.mixer, "experts", None)
+        if not isinstance(getattr(runner, RUNNER_FORWARD_ATTR, None), LayerForward):
+            continue
+        hot = getattr(runner.routed_experts, HOT_ATTR)
+        reason = _split_refusal(decoder_layer.mixer, runner)
+        if reason is None and hot.slots and armed:
+            k = next((len(h.slots) for *_, h in armed if h.slots), len(hot.slots))
+            if len(hot.slots) != k:
+                reason = "hot expert counts differ between layers"
+        if reason is not None:
+            logger.info_once(
+                "NemotronH MoE routing and dense experts stay after the all-gather: %s",
+                reason,
+            )
+            continue
+        armed.append((index, decoder_layer, runner, hot))
+    if not armed:
+        return {}, 0
+    shared_up, shared_down, hot_up, hot_down = [], [], [], []
+    layers = {}
+    for i, (_, decoder_layer, runner, hot) in enumerate(armed):
+        layer = runner.routed_experts
+        shared_mlp = runner.shared_experts._layer
+        weights = _full_weights_op(ar.mesh, hot.slots)(
+            shared_mlp.up_proj.weight,
+            shared_mlp.down_proj.weight,
+            getattr(layer, W13_ATTR),
+            getattr(layer, W2_ATTR),
+        )
+        shared_up.append(weights[0])
+        shared_down.append(weights[1])
+        hot_layer = None
+        if hot.slots:
+            hot_layer = len(hot_up)
+            hot_up.append(weights[2])
+            hot_down.append(weights[3])
+        del weights
+        forward = getattr(runner, RUNNER_FORWARD_ATTR)
+        scale = float(runner.routed_scaling_factor)
+        forward.split_op = _scaled_routed_op(scale)
+        setattr(runner, SPLIT_FORWARD_ATTR, forward.split)
+        if i == 0:
+            forward.ep_op = _get_op(
+                **getattr(layer, _STATICS_ATTR),
+                decode_in_layer_op=True,
+                hot=hot,
+                carries=True,
+            )
+        layers[decoder_layer] = {
+            "topk": layer.moe_config.experts_per_token,
+            "weight_scale": float(layer.routed_scaling_factor),
+            "scale": scale,
+            "layer": i,
+            "hot_layer": hot_layer,
+            "slots": hot.slots,
+        }
+    # New tensors from torch.stack: writing each layer into slices of
+    # preallocated buffers left torch_tpu re-materializing all of them (an
+    # as_strided program over the 2.2 GB) before every forward.
+    full = [torch.stack(shared_up), torch.stack(shared_down)]
+    if hot_up:
+        full += [torch.stack(hot_up), torch.stack(hot_down)]
+    else:  # no hot experts anywhere: nothing reads these
+        full += [shared_up[0].new_empty((0, 0, shared_up[0].shape[-1]))] * 2
+    del shared_up, shared_down, hot_up, hot_down
+    owner = armed[0][0]
+    holder = armed[0][2].routed_experts
+    for i, w in enumerate(full):
+        holder.register_buffer(f"{FULL_ATTR}{i}", w, persistent=False)
+    setattr(holder, FULL_COUNT_ATTR, len(full))
+    logger.info(
+        "NemotronH MoE: %d layers route and run their dense experts on each "
+        "rank's rows beside the norm's all-gather on split-stream buckets "
+        "(whole dense weights %s)",
+        len(layers),
+        [tuple(w.shape) for w in full],
+    )
+    return layers, owner

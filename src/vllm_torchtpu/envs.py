@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     FUSED_MOE_DECODE_KERNEL_MAX_TOKENS: int = 256
     NEMOTRON_H_DECODE_TP_EXPERTS: bool = True
     NEMOTRON_H_TP_HOT_EXPERTS: int | None = None
+    NEMOTRON_H_SPLIT_DENSE_EXPERTS: bool = True
     TPU_MOE_SINGLE_SORT: bool = True
     TPU_MOE_COUNTING_SORT: bool = True
     USE_MOE_TP_DECODE_KERNEL: bool = False
@@ -803,6 +804,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # experts in every MoE layer instead, 0 turns it off.
     "NEMOTRON_H_TP_HOT_EXPERTS": env_optional_nonnegative_int(
         "NEMOTRON_H_TP_HOT_EXPERTS"
+    ),
+    # With that copy and the split residual stream, an MoE layer of a split
+    # bucket routes its rows and runs its shared and hot experts on each
+    # rank's own rows in its norm op, beside the norm's all-gather
+    # (models/nvidia_nemotron_3_nano_30b_a3b/adapter/split_dense.py). Costs
+    # whole copies of those experts on every rank; 0 keeps them after the
+    # all-gather.
+    "NEMOTRON_H_SPLIT_DENSE_EXPERTS": env_bool(
+        "NEMOTRON_H_SPLIT_DENSE_EXPERTS", True
     ),
     # Build the MoE permutation, its inverse, and the sorted token ids from
     # one packed sort instead of three (up to 2,048 routed rows on non-ragged

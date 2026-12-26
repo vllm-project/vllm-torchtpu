@@ -246,6 +246,15 @@ class DecodeAllReduce:
             n,
             moe_layers_partial=armed == decode_experts.count_moe_layers(model),
         )
+        if armed and sequence_parallel.is_armed():
+            layers, owner = decode_experts.arm_split_dense(model, self)
+            sequence_parallel.arm_split(
+                layers,
+                owner,
+                mesh,
+                decode_experts.split_operands,
+                decode_experts.split_forward,
+            )
         return tuple(tp.ranks)
 
     def _selftest(self, spec, mesh_index: int, device) -> None:

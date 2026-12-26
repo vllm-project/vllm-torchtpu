@@ -520,3 +520,105 @@ def test_the_norm_op_builds_on_the_mesh(with_residual):
     op = sequence_parallel._get_op(mesh, TP, 1e-5, with_residual)
 
     assert op is sequence_parallel._get_op(mesh, TP, 1e-5, with_residual)
+
+
+@pytest.mark.parametrize("hot", [False, True])
+def test_split_norm_body_routes_and_adds_the_dense_experts_to_its_rows(hot):
+    """The real collectives on an 8-device mesh: `_split_norm_body` returns
+    `_norm_body`'s normed rows, its residual rows plus `split_dense.dense` of
+    this rank's normed rows (with this layer's whole dense weights), and
+    `split_dense.route` of every rank's normed rows."""
+    if len(jax.devices()) < TP:
+        pytest.skip(f"needs {TP} devices, has {len(jax.devices())}")
+    from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import (
+        split_dense,
+    )
+
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:TP]), ("ep",))
+    rows, eps, shared, k, w, experts, topk, layers = 16, 1e-5, 96, 2, 64, 16, 4, 3
+    tokens = rows * TP
+    rng = np.random.default_rng(3)
+
+    def bf(*shape):
+        return jnp.asarray(rng.standard_normal(shape) * 0.1, jnp.bfloat16)
+
+    x, residual = bf(TP * tokens, HIDDEN), bf(TP * tokens, HIDDEN // TP)
+    weight = jnp.asarray(rng.random(HIDDEN) + 0.5, jnp.float32)
+    gate = jnp.asarray(rng.standard_normal((experts, HIDDEN)), jnp.float32)
+    bias = jnp.asarray(rng.standard_normal(experts) * 0.1, jnp.float32)
+    unread = [bf(TP, 8, 8) for _ in range(4)] + [jnp.int32(0)]
+    stacked = [
+        bf(TP * layers, shared, HIDDEN),
+        bf(TP * layers, shared, HIDDEN),
+        bf(TP * layers, k * w, HIDDEN),
+        bf(TP * layers, k, w, HIDDEN),
+    ]
+    layer_slices = [bf(TP * HIDDEN, 8), bf(TP * 8, HIDDEN)]
+    spec, rep = jax.sharding.PartitionSpec("ep"), jax.sharding.PartitionSpec()
+    in_specs = (spec, spec, rep, rep, rep) + (spec,) * 4 + (rep,) + (spec,) * 6
+    slots = (3, 7) if hot else ()
+    statics = {
+        "topk": topk,
+        "weight_scale": 1.0,
+        "scale": 2.5,
+        "layer": 1,
+        "hot_layer": 2 if hot else None,
+        "slots": slots,
+    }
+
+    def run(body):
+        fn = jax.shard_map(
+            body, mesh=mesh, in_specs=in_specs, out_specs=(spec,) * 4, check_vma=False
+        )
+        args = (x, residual, weight, gate, bias, *unread, *stacked, *layer_slices)
+        return jax.jit(fn)(*args)
+
+    got = run(
+        lambda *a: sequence_parallel._split_norm_body(*a, axis="ep", eps=eps, **statics)
+    )
+
+    def want_body(x, residual, weight, gate, bias, *rest):
+        su, sd, hu, hd = rest[5:9]
+        dense_weights = [su[1], sd[1]] + ([hu[2], hd[2]] if hot else [])
+        gathered, new_rows = sequence_parallel._norm_body(
+            x, residual, weight, axis="ep", eps=eps
+        )
+        tw, ti = split_dense.route(gathered, gate, bias, topk=topk, weight_scale=1.0)
+        index = jax.lax.axis_index("ep")
+        own = [
+            jax.lax.dynamic_slice_in_dim(a, index * rows, rows)
+            for a in (gathered, tw, ti)
+        ]
+        dense = split_dense.dense(*own, *dense_weights, scale=2.5, slots=slots)
+        new_rows = new_rows.reshape(rows, HIDDEN).astype(jnp.float32) + dense.astype(
+            jnp.float32
+        )
+        return gathered, new_rows.astype(x.dtype).reshape(tokens, -1), tw, ti
+
+    want = run(want_body)
+    for i in (0, 2, 3):  # the normed rows and the routing: bit for bit
+        np.testing.assert_array_equal(np.asarray(got[i]), np.asarray(want[i]))
+    # XLA may fuse the dense experts' weighted sum differently in the two
+    # programs: their float32 sums can round apart in the last bf16 bit.
+    g, wnt = (np.asarray(a[1], np.float32) for a in (got, want))
+    np.testing.assert_allclose(g, wnt, rtol=2**-7, atol=2**-7 * np.abs(wnt).max())
+
+
+@pytest.mark.parametrize("hot", [False, True])
+def test_the_split_norm_op_builds_on_the_mesh(hot):
+    """torch_tpu accepts the op's JAX signature (`pallas.jax_op`)."""
+    if len(jax.devices()) < TP:
+        pytest.skip(f"needs {TP} devices, has {len(jax.devices())}")
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:TP]), ("ep",))
+
+    statics = {
+        "topk": 6,
+        "weight_scale": 1.0,
+        "scale": 2.5,
+        "layer": 0,
+        "hot_layer": 0 if hot else None,
+        "slots": (1, 2) if hot else (),
+    }
+    op = sequence_parallel._get_split_op(mesh, TP, 1e-5, **statics)
+
+    assert op is sequence_parallel._get_split_op(mesh, TP, 1e-5, **statics)

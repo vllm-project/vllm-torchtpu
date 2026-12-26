@@ -66,6 +66,7 @@ from vllm_torchtpu.layers.adapter import (
     ir_ops,
 )
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import split_dense
 
 logger = init_logger(__name__)
 
@@ -76,6 +77,11 @@ class _Armed(NamedTuple):
     min_tokens: int  # fewest tokens whose all-gather the SparseCores run
     ops: dict[tuple[float, bool], Any]  # (eps, adds a residual) -> norm op
     embed_op: Any  # (ids, table, weight) -> the first layer's norm of its rows
+    # For the layers that carry their norm's `_split_norm_body` op as
+    # `SPLIT_ATTR` (`arm_split`).
+    split_owner: int = 0
+    split_operands: Any = None
+    split_forward: Any = None
 
 
 # LIBTPU_INIT_ARGS the split stream needs (module docstring).
@@ -91,17 +97,18 @@ _ORIGINAL_FORWARD = None
 _ORIGINAL_EMBED = None
 # Buffer of the embedding module holding the whole [vocab, hidden] table.
 TABLE_ATTR = "_nemotron_h_full_table"
+# Of a decoder layer whose MoE dense experts run in its norm op (`arm_split`):
+# that op.
+SPLIT_ATTR = "_nemotron_h_split_norm_op"
 # Ops per (mesh, eps, residual) for the process, so a second load reuses them.
 _OPS: dict[tuple, Any] = {}
 
 
-def _norm_body(x, *rest, axis: str, eps: float):
-    """`RMSNorm(x)` or `RMSNorm(x, residual)` of the TP sum of the partials
-    `x` [T, H], on this rank's rows, inside shard_map: the normed rows of
-    every rank [T, H] and this rank's new residual rows as [T, H / n]. The
-    arithmetic is the `tpu` providers' (`ir_ops`): the residual add rounded to
-    the activation dtype, then the norm in float32."""
-    *residual, weight = rest
+def _own_rows(x, residual, weight, *, axis: str, eps: float):
+    """This rank's rows of the TP sum of the partials `x` [T, H] (plus
+    `residual`, a 0- or 1-tuple), and their `RMSNorm`. The arithmetic is the
+    `tpu` providers' (`ir_ops`): the residual add rounded to the activation
+    dtype, then the norm in float32."""
     rows = lax.psum_scatter(x, axis, scatter_dimension=0, tiled=True)
     if residual:
         added = rows.astype(jnp.float32) + residual[0].reshape(rows.shape)
@@ -109,8 +116,69 @@ def _norm_body(x, *rest, axis: str, eps: float):
     r32 = rows.astype(jnp.float32)
     variance = jnp.mean(r32 * r32, axis=-1, keepdims=True)
     normed = r32 * lax.rsqrt(variance + eps) * weight.astype(jnp.float32)
-    gathered = lax.all_gather(normed.astype(x.dtype), axis, axis=0, tiled=True)
+    return rows, normed.astype(x.dtype)
+
+
+def _norm_body(x, *rest, axis: str, eps: float):
+    """`RMSNorm(x)` or `RMSNorm(x, residual)` of the TP sum of the partials
+    `x` [T, H], on this rank's rows, inside shard_map: the normed rows of
+    every rank [T, H] and this rank's new residual rows as [T, H / n]."""
+    *residual, weight = rest
+    rows, normed = _own_rows(x, residual, weight, axis=axis, eps=eps)
+    gathered = lax.all_gather(normed, axis, axis=0, tiled=True)
     return gathered, rows.reshape(x.shape[0], -1)
+
+
+def _split_norm_body(
+    x,
+    residual,
+    weight,
+    gate_weight,
+    bias,
+    *layer_weights,
+    axis: str,
+    eps: float,
+    topk: int,
+    weight_scale: float,
+    scale: float,
+    layer: int,
+    hot_layer: int | None,
+    slots: tuple[int, ...],
+):
+    """`_norm_body` (with a residual) in front of an MoE layer whose routing
+    and dense experts run on this rank's rows (`split_dense`), inside
+    shard_map: every rank's normed rows [T, H], this rank's new residual rows
+    with the dense experts' output for them added (as [T, H / n]), and every
+    rank's routing ([T, topk] weights and ids), which travels in the
+    all-gather beside the rows. The dense experts read only this rank's rows,
+    so they run while the all-gather is in flight; they finish before
+    anything reads it, so nothing after the all-gather waits for them.
+
+    `layer_weights` are what `decode_experts.split_operands` hands over: the
+    MoE layer's own weights, which this op does not read (they put the op's
+    operands in the order every other bucket's graph first takes them), then
+    the model's whole dense expert weights stacked over the MoE layers (shared
+    up and down [L, S, H]) and the hot layers (up [Lh, k * w, H], down
+    [Lh, k, w, H]): this layer's are at `layer` and `hot_layer`."""
+    shared_up, shared_down, hot_up, hot_down = layer_weights[5:9]
+    dense_weights = [shared_up[layer], shared_down[layer]]
+    if hot_layer is not None:
+        dense_weights += [hot_up[hot_layer], hot_down[hot_layer]]
+    rows, normed = _own_rows(x, (residual,), weight, axis=axis, eps=eps)
+    topk_weights, topk_ids = split_dense.route(
+        normed, gate_weight, bias, topk=topk, weight_scale=weight_scale
+    )
+    packed = split_dense.pack_routing(normed, topk_weights, topk_ids)
+    packed = lax.all_gather(packed, axis, axis=0, tiled=True)
+    dense = split_dense.dense(
+        normed, topk_weights, topk_ids, *dense_weights, scale=scale, slots=slots
+    )
+    rows = (rows.astype(jnp.float32) + dense.astype(jnp.float32)).astype(rows.dtype)
+    packed, rows = lax.optimization_barrier((packed, rows))
+    gathered, topk_weights, topk_ids = split_dense.unpack_routing(
+        packed, x.shape[1], topk
+    )
+    return gathered, rows.reshape(x.shape[0], -1), topk_weights, topk_ids
 
 
 def _mesh_index(axis: str, n: int):
@@ -282,6 +350,96 @@ def _build_op(mesh, n: int, eps: float, with_residual: bool):
     return op
 
 
+def _get_split_op(mesh, n: int, eps: float, **statics):
+    key = ("split", mesh, n, eps, *sorted(statics.items()))
+    op = _OPS.get(key)
+    if op is None:
+        op = _OPS[key] = _build_split_op(mesh, n, eps, **statics)
+    return op
+
+
+def _build_split_op(mesh, n: int, eps: float, **statics):
+    """torch op (partial [T, H], residual [T, H / n], weight [H], gate weight
+    [E, H], score bias [E], then `decode_experts.split_operands`' 11) ->
+    (normed [T, H], residual [T, H / n], topk weights [T, topk], topk ids
+    [T, topk]): `_split_norm_body` with `statics`."""
+    axis = mesh.axis_names[0]
+    spec = P(axis)
+    # The weights the op does not read keep their layer op's specs; experts
+    # start is 0-d.
+    in_specs = (spec, spec, P(), P(), P()) + (spec,) * 4 + (P(),) + (spec,) * 6
+    out_specs = (spec,) * 4
+    sharded = jax.shard_map(
+        functools.partial(_split_norm_body, axis=axis, eps=eps, **statics),
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=out_specs,
+        check_vma=False,
+    )
+
+    # torch_tpu reads the operand types from these annotations.
+    def fn(
+        x: jax.Array,
+        residual: jax.Array,
+        weight: jax.Array,
+        gate_weight: jax.Array,
+        bias: jax.Array,
+        w13: jax.Array,
+        w2: jax.Array,
+        w13_decode: jax.Array,
+        w2_decode: jax.Array,
+        experts_start: jax.Array,
+        shared_up: jax.Array,
+        shared_down: jax.Array,
+        hot_up: jax.Array,
+        hot_down: jax.Array,
+        layer_shared_up: jax.Array,
+        layer_shared_down: jax.Array,
+    ) -> tuple[jax.Array, ...]:
+        args = (
+            x,
+            residual,
+            weight,
+            gate_weight,
+            bias,
+            w13,
+            w2,
+            w13_decode,
+            w2_decode,
+            experts_start,
+            shared_up,
+            shared_down,
+            hot_up,
+            hot_down,
+            layer_shared_up,
+            layer_shared_down,
+        )
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, in_specs))
+        )
+
+    op = pallas.jax_op(
+        f"pallas::nemotron_h_split_residual_moe_norm_{len(_OPS)}",
+        fn,
+        mesh=mesh,
+        input_partition_specs=in_specs,
+        output_partition_specs=out_specs,
+    )
+    topk = statics["topk"]
+
+    def fake(x, residual, weight, gate_weight, bias, *layer_weights):
+        rows, hidden = x.shape
+        return (
+            torch.empty_like(x),
+            x.new_empty((rows, hidden // n)),
+            x.new_empty((rows, topk)),
+            x.new_empty((rows, topk), dtype=torch.int32),
+        )
+
+    op.register_fake(fake)
+    return op
+
+
 def _norms(model) -> list[RMSNorm]:
     layers = model.layers[model.start_layer : model.end_layer]
     return [layer.norm for layer in layers] + [model.norm_f]
@@ -390,6 +548,29 @@ def arm(
     )
 
 
+def arm_split(layers, owner: int, mesh, split_operands, split_forward) -> None:
+    """Route the MoE rows and run the MoE dense experts of each decoder layer
+    in `layers` (-> its `_split_norm_body` statics) in its norm op on
+    split-stream buckets, over `mesh` (the model all-reduce's). The model's
+    whole dense expert weights are held by decoder layer `owner` (an index
+    into the backbone's layers); `split_operands(mixer, owner_mixer)` gives a
+    layer's operands of that op, and `split_forward(mixer, normed,
+    topk_weights, topk_ids)` serves the rest of the layer
+    (`decode_experts`)."""
+    global _ARMED
+    assert _ARMED is not None
+    for layer, statics in layers.items():
+        op = _get_split_op(mesh, _ARMED.n, layer.norm.variance_epsilon, **statics)
+        setattr(layer, SPLIT_ATTR, op)
+    _ARMED = _ARMED._replace(
+        split_owner=owner, split_operands=split_operands, split_forward=split_forward
+    )
+
+
+def is_armed() -> bool:
+    return _ARMED is not None
+
+
 def disarm() -> None:
     global _ARMED
     _ARMED = None
@@ -453,8 +634,22 @@ def forward(
     normed, residual = _ARMED.embed_op(input_ids, table, layers[0].norm.weight)
     partial = layers[0].mixer(normed)
     for layer in layers[1:]:
-        normed, residual = norm(layer.norm, partial, residual)
-        partial = layer.mixer(normed)
+        split_op = getattr(layer, SPLIT_ATTR, None)
+        if split_op is None:
+            normed, residual = norm(layer.norm, partial, residual)
+            partial = layer.mixer(normed)
+            continue
+        gate = layer.mixer.gate
+        owner = model.layers[_ARMED.split_owner].mixer
+        normed, residual, topk_weights, topk_ids = split_op(
+            partial,
+            residual,
+            layer.norm.weight,
+            gate.weight,
+            gate.e_score_correction_bias,
+            *_ARMED.split_operands(layer.mixer, owner),
+        )
+        partial = _ARMED.split_forward(layer.mixer, normed, topk_weights, topk_ids)
     normed, _ = norm(model.norm_f, partial, residual)
     return normed
 
