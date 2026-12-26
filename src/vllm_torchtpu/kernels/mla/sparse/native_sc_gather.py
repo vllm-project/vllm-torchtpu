@@ -719,6 +719,22 @@ def serves_with_ring(
     return _ring_plan(out_size, atoms_per_batch, ring_slots, rope_words).use_ring
 
 
+def serves_rope_packed(
+    out_size: int, atoms_per_batch: int, ring_slots: int, rope_words: int, topk: int
+) -> bool:
+    """Whether `dsa_gather_native_sc` accepts `rope_packed` for these static
+    arguments: the DMA-ring path, two keys' ROPE rows filling one 128-lane row,
+    and query rows of a power of two of at least two atoms."""
+    row_atoms = topk // OCCURRENCES_PER_ATOM
+    return (
+        2 * ROPE_PACKING * rope_words == 128
+        and topk % OCCURRENCES_PER_ATOM == 0
+        and row_atoms >= 2
+        and row_atoms & (row_atoms - 1) == 0
+        and serves_with_ring(out_size, atoms_per_batch, ring_slots, rope_words)
+    )
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -845,12 +861,8 @@ def dsa_gather_native_sc(
 
     plan = _ring_plan(out_size, atoms_per_batch, ring_slots, rope_words)
     row_atoms = indices.shape[1] // OCCURRENCES_PER_ATOM
-    if rope_packed and (
-        not plan.use_ring
-        or 2 * ROPE_PACKING * rope_words != 128
-        or indices.shape[1] % OCCURRENCES_PER_ATOM
-        or row_atoms < 2
-        or row_atoms & (row_atoms - 1)
+    if rope_packed and not serves_rope_packed(
+        out_size, atoms_per_batch, ring_slots, rope_words, indices.shape[1]
     ):
         raise ValueError(
             "rope_packed needs the DMA-ring gather, 16-word ROPE rows and a "

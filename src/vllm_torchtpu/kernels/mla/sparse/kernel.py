@@ -1132,7 +1132,10 @@ def _attention_kernel(
                 rope_ref = bkv_rope_x2_ref.at[bkv_sem_idx, batch_idx]
                 tokens = lax.broadcasted_iota(jnp.int32, rope_ref.shape, 0) * 4
                 if rope_packed:
-                    high = lax.broadcasted_iota(jnp.int32, rope_ref.shape, 1) >= 64
+                    high = (
+                        lax.broadcasted_iota(jnp.int32, rope_ref.shape, 1)
+                        >= rope_ref.shape[-1] // 2
+                    )
                     tokens += jnp.where(high, bkv_sz // 2, 0)
                 live_bytes = jnp.clip(kv_len - tokens, 0, 4).astype(jnp.uint32)
                 keep = jnp.where(
@@ -2624,20 +2627,15 @@ def sparse_attention_chunk(
                 # A dense chunk gathers nothing, so it stages nothing either.
                 stage_num_pages = jnp.where(dense_chunk, 0, stage_num_pages)
             live_kwargs["stage"] = (stage_pages, stage_num_pages, stage_rows)
-        rope_words = cache_kv_rope.size // (cache_kv_nope.size // 128)
-        row_atoms = topk // GATHER_ATOM_ROWS
         rope_packed = (
             packed_rope
             and split_q
-            and 2 * native_sc_gather.ROPE_PACKING * rope_words == 128
-            and topk % GATHER_ATOM_ROWS == 0
-            and row_atoms >= 2
-            and row_atoms & (row_atoms - 1) == 0
-            and native_sc_gather.serves_with_ring(
+            and native_sc_gather.serves_rope_packed(
                 chunk_size * topk,
                 gather_atoms,
                 sparsecore_gather_ring_slots,
-                rope_words,
+                cache_kv_rope.size // (cache_kv_nope.size // 128),
+                topk,
             )
         )
         gathered_nope_buffer, gathered_rope_buffer = (

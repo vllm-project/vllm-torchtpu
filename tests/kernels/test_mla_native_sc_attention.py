@@ -917,11 +917,11 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
         cu_q_lens = jnp.asarray(np.concatenate([[0], np.cumsum(seq_q)]), jnp.int32)
         distribution = jnp.array([num_decode, num_decode, num_seqs], jnp.int32)
 
-        def run(**extra):
+        def run(rope=problem["sparsecore_rope_64b"], **extra):
             return sparse_mla.sparse_ragged_paged_attention(
                 problem["q"][..., :NOPE_DIM],
                 problem["sparsecore_nope"],
-                problem["sparsecore_rope_64b"],
+                rope,
                 topk_idx,
                 page_table,
                 cu_q_lens,
@@ -934,18 +934,22 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
                 **extra,
             )
 
+        real_tokens = num_decode + prefill
         packed, grouped = jax.block_until_ready((run(), run(packed_rope=False)))
-        real = np.asarray(packed, np.float32)[: num_decode + prefill]
+        real = np.asarray(packed, np.float32)[:real_tokens]
         np.testing.assert_array_equal(
-            real, np.asarray(grouped, np.float32)[: num_decode + prefill]
+            real, np.asarray(grouped, np.float32)[:real_tokens]
         )
-        # Positive control: the comparison must be able to fail.
-        self.assertGreater(
-            np.abs(
-                real - np.asarray(problem["q"], np.float32)[: len(real), :, :NOPE_DIM]
-            ).max(),
-            2e-2,
+        # Positive control: zeroing the ROPE of one key in the high lane half
+        # (row 4's key 1500) must reach row 4's packed output.
+        rope_words = 16
+        token = int(problem["physical_topk"][4, 1500])
+        words = np.asarray(problem["sparsecore_rope_64b"]).reshape(-1).copy()
+        words[token * rope_words : (token + 1) * rope_words] = 0
+        changed = jax.block_until_ready(
+            run(rope=jnp.asarray(words.reshape(problem["sparsecore_rope_64b"].shape)))
         )
+        self.assertFalse(np.array_equal(np.asarray(changed, np.float32)[4], real[4]))
 
     def test_topk_cap_validation(self):
         q = jnp.zeros((16, 8, HEAD_DIM), jnp.bfloat16)
