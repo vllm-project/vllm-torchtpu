@@ -151,3 +151,85 @@ def test_split_rows_is_the_split_of_one_ranks_rows(tokens, seed, interpret):
         np.testing.assert_array_equal(
             np.asarray(got), want[rank * t : (rank + 1) * t], err_msg=f"rank {rank}"
         )
+
+
+def _ring_hops():
+    """Chip links between the ranks of 4 chips on a 2x2 grid in ring order,
+    two cores a chip (ranks 2c, 2c + 1): 0 on a chip, 1 to a neighbour, 2
+    to the diagonal chip."""
+    chip = np.arange(EP) // 2
+    d = np.abs(chip[:, None] - chip[None, :])
+    return np.where(d == 0, 0, np.where(d == 2, 2, 1)).astype(np.int32)
+
+
+def _walk_split_oracle(ids, moves, hops):
+    """replica_split_rows with ``hops`` by loops: each copy, most routes
+    first, takes `_split_take` routes or fewer from the end of its walk,
+    which puts last the blocks whose owner it is fewer links from than the
+    home rank, then orders by place inside the owner's range and by block."""
+    T = ids.shape[0]
+    nb = -(-T // ra.SPLIT_BLOCK)
+    t, per = T // EP, max(nb // EP, 1)
+    owner = [min(b * ra.SPLIT_BLOCK // t, EP - 1) for b in range(nb)]
+    pairs = moves.reshape(-1, 2)
+    blk = np.arange(T) // ra.SPLIT_BLOCK
+    hist = np.array(
+        [[(ids[blk == b] == e).sum() for e in pairs[:, 0]] for b in range(nb)]
+    )
+    load = np.bincount(ids[ids >= 0] // LOCAL, minlength=EP)
+    phys = np.where(ids >= 0, ids // LOCAL * SLOTS + ids % LOCAL, -1)
+    for i in sorted(range(len(pairs)), key=lambda i: (-hist[:, i].sum(), i)):
+        e, p = pairs[i]
+        h, r = e // LOCAL, p // SLOTS
+        walk = sorted(
+            range(nb), key=lambda b: (hops[h, owner[b]] - hops[r, owner[b]], b % per, b)
+        )
+        take = int(ra._split_take(jnp.int32(load[h]), jnp.int32(load[r])))
+        c = next(c for c in range(nb + 1) if hist[walk[c:], i].sum() <= take)
+        moved = hist[walk[c:], i].sum()
+        load[h] -= moved
+        load[r] += moved
+        taken = np.isin(blk, walk[c:])[:, None] & (ids == e)
+        phys[taken] = p
+    return phys
+
+
+@pytest.mark.parametrize("interpret", [False, True], ids=["reference", "kernel"])
+@pytest.mark.parametrize("tokens,seed", [(8192, 8), (6144, 9), (4096, 10), (3000, 11)])
+def test_split_rows_walks_blocks_by_links(tokens, seed, interpret):
+    """With chip links between the ranks, replica_split_rows cuts each
+    copy's own walk of the blocks (the loop oracle), and the walk moves
+    routes off the links: fewer link crossings than block order."""
+    rng = np.random.default_rng(seed)
+    moves = _moves(rng)
+    ids = _ids(rng, tokens, [int(moves[0]), int(moves[6]), int(moves[12]), 3, 70])
+    hops = _ring_hops()
+    want = _walk_split_oracle(ids, moves, hops)
+    kw = dict(num_experts=E, ep=EP, local=LOCAL, slots=SLOTS, interpret=interpret)
+    t = tokens // EP
+    gathered = jnp.asarray(ids.reshape(EP, t * TOPK))
+    got = np.concatenate(
+        [
+            np.asarray(
+                ra.replica_split_rows(
+                    gathered,
+                    jnp.asarray(ids[rank * t : (rank + 1) * t]),
+                    jnp.asarray([[rank]], jnp.int32),
+                    jnp.asarray(moves),
+                    jnp.asarray(hops),
+                    **kw,
+                )
+            )
+            for rank in range(EP)
+        ]
+    )
+    np.testing.assert_array_equal(got, want)
+    plain = np.asarray(ra.replica_split(jnp.asarray(ids), jnp.asarray(moves), **kw))
+    assert (got != plain).any()
+
+    def crossings(phys):
+        owner = (np.arange(tokens) // t)[:, None]
+        rank = np.where(phys >= 0, phys // SLOTS, owner)
+        return hops[rank, np.broadcast_to(owner, rank.shape)].sum()
+
+    assert crossings(got) < crossings(plain)

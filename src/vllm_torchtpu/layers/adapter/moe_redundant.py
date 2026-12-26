@@ -61,6 +61,7 @@ placement change never needs a recompile and never desyncs ranks.
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import os
 from collections.abc import Iterable
@@ -596,7 +597,7 @@ def install(layer: Any) -> None:
     plan: LayerPlacement | None = getattr(layer, "_rx_plan", None)
     if plan is None:
         return
-    _, ep, rank = _layer_ep(layer)
+    use_ep, ep, rank = _layer_ep(layer)
     w13 = layer.w13_weight
     if int(w13.shape[0]) != plan.slots_total:
         raise RuntimeError(
@@ -630,6 +631,11 @@ def install(layer: Any) -> None:
         layer.register_buffer(
             "_rx_moves", moves_tensor(plan).to(device), persistent=False
         )
+    # Only the expert-parallel split (`split_rows`) reads the links. They are
+    # a constant of its op, not a buffer: every bucket's trace must read the
+    # same module tensors, and the split runs on the large ones only.
+    walks = bool(SPLIT_MIN_TOKENS) and use_ep and device.type == "tpu"
+    layer._rx_walk = walks and _ep_wire_hops() is not None
     if device.type == "tpu":
         # Register outside tracing: Dynamo cannot trace the registration.
         _get_assign_op()
@@ -639,7 +645,7 @@ def install(layer: Any) -> None:
             _get_moves_op()
         if SPLIT_MIN_TOKENS:
             _get_split_op()
-            _get_split_rows_op()
+            _get_split_rows_op(walk=layer._rx_walk)
     layer._rx_num_physical = plan.num_physical
     per_slot = sum(
         int(p[0].numel()) * p.element_size()
@@ -890,9 +896,11 @@ def split_rows(
     every rank's ``all_ids`` [ep, t * K] (rank order) and this rank's index
     ``rank``: the same slots as this rank's rows of `to_physical` of all of
     them (`moe_replica_assign.replica_split_rows`). Routes that must count
-    no load (padding) come as -1 in both."""
+    no load (padding) come as -1 in both. Where the EP mesh's chip links are
+    known (`_ep_wire_hops`), each copy takes the routes of the tokens it
+    returns over the fewest links first."""
     plan: LayerPlacement = layer._rx_plan
-    return _get_split_rows_op()(
+    return _get_split_rows_op(walk=getattr(layer, "_rx_walk", False))(
         all_ids.to(torch.int32),
         ids.to(torch.int32),
         rank,
@@ -904,46 +912,72 @@ def split_rows(
     )
 
 
-_split_rows_op = None
+_split_rows_ops: dict[bool, Any] = {}
 
 
-def _split_rows_jax(
-    all_ids: jax.Array,
-    ids: jax.Array,
-    rank: jax.Array,
-    moves: jax.Array,
-    num_experts: int,
-    ep: int,
-    local: int,
-    slots: int,
-) -> jax.Array:
-    from vllm_torchtpu.kernels.moe_replica_assign import replica_split_rows
-
-    return replica_split_rows(
-        all_ids,
-        ids,
-        rank,
-        moves,
-        num_experts=num_experts,
-        ep=ep,
-        local=local,
-        slots=slots,
-    )
-
-
-def _get_split_rows_op():
-    global _split_rows_op
-    if _split_rows_op is None:
+def _get_split_rows_op(walk: bool = False):
+    """The split-rows op; with ``walk`` its copies walk the blocks by the EP
+    mesh's links (`_ep_wire_hops`, one table a process), the table a
+    constant of the op."""
+    if walk not in _split_rows_ops:
         from torch_tpu._internal import pallas
 
-        op = pallas.jax_op("pallas::moe_replica_split_rows", _split_rows_jax)
+        hops = _ep_wire_hops() if walk else None
+
+        def split_rows_jax(
+            all_ids: jax.Array,
+            ids: jax.Array,
+            rank: jax.Array,
+            moves: jax.Array,
+            num_experts: int,
+            ep: int,
+            local: int,
+            slots: int,
+        ) -> jax.Array:
+            import jax.numpy as jnp
+
+            from vllm_torchtpu.kernels.moe_replica_assign import replica_split_rows
+
+            return replica_split_rows(
+                all_ids,
+                ids,
+                rank,
+                moves,
+                None if hops is None else jnp.asarray(hops, jnp.int32),
+                num_experts=num_experts,
+                ep=ep,
+                local=local,
+                slots=slots,
+            )
+
+        name = "moe_replica_split_rows" + ("_walk" if walk else "")
+        op = pallas.jax_op(f"pallas::{name}", split_rows_jax)
         op.register_fake(
             lambda all_ids, ids, rank, moves, num_experts, ep, local, slots: (
                 torch.empty_like(ids, dtype=torch.int32)
             )
         )
-        _split_rows_op = op
-    return _split_rows_op
+        _split_rows_ops[walk] = op
+    return _split_rows_ops[walk]
+
+
+@functools.cache
+def _ep_wire_hops() -> tuple[tuple[int, ...], ...] | None:
+    """[ep][ep] chip links between EP ranks, in EP-rank order (the order the
+    split's ranks hold tokens and slots in), from the devices' PJRT
+    coordinates (`pallas_all_reduce.device_layout`, which assumes the tpu7x
+    id layout where a device reports none); None without an EP mesh."""
+    from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, ep_rank_order
+    from vllm_torchtpu.distributed.pallas_all_reduce import device_layout
+    from vllm_torchtpu.kernels.fused_moe.v2.host import mesh_wire_hops
+
+    mesh = build_ep_mesh()
+    hops = None if mesh is None else mesh_wire_hops(device_layout(mesh))
+    if hops is None:
+        return None
+    # Mesh index m holds EP rank ep_rank_order()[m].
+    at = sorted(range(len(hops)), key=ep_rank_order().__getitem__)
+    return tuple(tuple(hops[a][b] for b in at) for a in at)
 
 
 def moves_tensor(plan: LayerPlacement) -> torch.Tensor:
