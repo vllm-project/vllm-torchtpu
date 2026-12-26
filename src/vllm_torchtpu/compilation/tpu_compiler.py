@@ -311,6 +311,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_PACKED_PROMPT_IDS",
     # Host transport of the per-step DP scheduling all-reduces; same integers.
     "VLLM_TPU_SHM_DP_ALLREDUCE",
+    # Depth of the engine core's batch queue on a prefill server.
+    "VLLM_TPU_PREFILL_STEPS_IN_FLIGHT",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (

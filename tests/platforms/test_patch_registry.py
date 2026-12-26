@@ -226,6 +226,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "install_if_enabled",
         "install",  # packed_prompt_ids
         "install_if_enabled",  # draft_slots
+        "install_if_enabled",  # prefill_steps_in_flight
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]

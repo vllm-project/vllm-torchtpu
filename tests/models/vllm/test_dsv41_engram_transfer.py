@@ -20,6 +20,8 @@ import pytest
 import torch
 from torch.utils._pytree import tree_leaves
 
+from vllm_torchtpu import envs
+
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / "src/vllm_torchtpu/models/vllm/deepseek_v41"
 pytestmark = pytest.mark.cpu_test
@@ -365,6 +367,7 @@ def staging(transport, monkeypatch):
         __package__=package.__name__,
         torch=torch,
         cast=cast,
+        envs=envs,
         PreparedEngramUpload=module.PreparedEngramUpload,
         _INVALID_SCALE=255,
         get_current_vllm_config_or_none=lambda: None,
@@ -402,9 +405,13 @@ def staging(transport, monkeypatch):
     return layer, events, weight, scales, namespace["dequant_fp8_rows"]
 
 
-def test_prefetch_alternates_slots_preserving_current_chunk(staging):
+@pytest.mark.parametrize("steps_in_flight", [2, 3])
+def test_prefetch_rotates_slots_preserving_current_chunk(
+    staging, monkeypatch, steps_in_flight
+):
+    monkeypatch.setenv("VLLM_TPU_PREFILL_STEPS_IN_FLIGHT", str(steps_in_flight))
     layer, events, weight, scales, dequant = staging
-    slots = set()
+    slots = []
     for step in range(6):
         ids = torch.full((3, 2), step + 1)
         old = layer._active_raw.clone() if layer._active_upload is not None else None
@@ -416,14 +423,15 @@ def test_prefetch_alternates_slots_preserving_current_chunk(staging):
         result = layer._ready_rows(3)
         assert torch.equal(result, dequant(weight[ids], scales[ids], 32))
         upload.record_consumers([result])
-        slots.add(id(upload))
-    assert len(slots) == 2
+        slots.append(id(upload))
+    assert len(set(slots)) == steps_in_flight
+    assert slots[steps_in_flight:] == slots[:-steps_in_flight]
     assert events.count("upload-start") == 6
     assert (
         sum(
             isinstance(event, tuple) and event[:2] == ("sync", True) for event in events
         )
-        == 4
+        == 6 - steps_in_flight
     )
 
 

@@ -1355,15 +1355,24 @@ class Engram(upstream.Engram):
             blocks = dim // self.embed_tokens.block_size
             words = num_tokens * (cols * dim // 4 + -(-(cols * blocks) // 4))
             device = cast(torch.Tensor, self._staged_raw).device
-            slots = [PreparedEngramUpload(words, device) for _ in range(2)]
+            # One slot per step in flight: the device reads a step's slot until
+            # that step runs, and reusing it earlier waits for the step.
+            slots = [
+                PreparedEngramUpload(words, device)
+                for _ in range(max(2, envs.VLLM_TPU_PREFILL_STEPS_IN_FLIGHT))
+            ]
             uploads[num_tokens] = slots
             logger.info(
-                "[DSV41] raw_dma Engram: layer=%d tokens=%d slots=2 bytes=%d",
+                "[DSV41] raw_dma Engram: layer=%d tokens=%d slots=%d bytes=%d",
                 self.layer_hash_index,
                 num_tokens,
+                len(slots),
                 slots[0].host_buffer.size_bytes,
             )
-        return next(slot for slot in slots if slot is not self._active_upload)
+        active = next(
+            (i for i, slot in enumerate(slots) if slot is self._active_upload), -1
+        )
+        return slots[(active + 1) % len(slots)]
 
     def start_prepared_embeddings(
         self, hash_ids: torch.Tensor

@@ -167,6 +167,9 @@ PATCHES = (
     # Scheduler budget without DSpark's drafting slots
     # (VLLM_TPU_DSPARK_SLOTS_OUTSIDE_BUDGET); read by every scheduler.
     Patch("vllm_torchtpu.spec_decode.draft_slots:install_if_enabled", _ENGINE),
+    # Async scheduling depth of a prefill server (VLLM_TPU_PREFILL_STEPS_IN_FLIGHT);
+    # read by the engine core's batch queue and the KV reservation.
+    Patch("vllm_torchtpu.core.prefill_steps_in_flight:install_if_enabled", _ENGINE),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.

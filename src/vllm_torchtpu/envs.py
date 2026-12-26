@@ -256,6 +256,7 @@ if TYPE_CHECKING:
     VLLM_TPU_STAGE_FAST_CALL: bool = False
     VLLM_TPU_ENGRAM_ROUND_TRIP_TRIM: bool = False
     VLLM_TPU_SHM_DP_ALLREDUCE: bool = False
+    VLLM_TPU_PREFILL_STEPS_IN_FLIGHT: int = 2
 
 
 def env_with_choices(
@@ -1718,6 +1719,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # requests, where host CPU contention can make the waiting ranks' polling
     # cost more than gloo.
     "VLLM_TPU_SHM_DP_ALLREDUCE": env_bool("VLLM_TPU_SHM_DP_ALLREDUCE"),
+    # Prefill-only servers (P/D) with async scheduling: steps launched ahead of
+    # the oldest unfinished one, itself included
+    # (core/prefill_steps_in_flight.py). 2 is vLLM's depth. Same tokens; each
+    # further step holds 1 more token budget of sliding-window KV per request.
+    "VLLM_TPU_PREFILL_STEPS_IN_FLIGHT": env_positive_int(
+        "VLLM_TPU_PREFILL_STEPS_IN_FLIGHT", 2
+    ),
 }
 
 
