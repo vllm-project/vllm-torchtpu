@@ -806,10 +806,25 @@ def test_one_slab_scatter_matches_the_separate_scatters(presum, skew):
         assert token_only[1] is None and token_only[2] is None
 
 
+def _relay_lead_oracle(rows, ep, g_local, tile_m):
+    """`host.relay_leads` by loops: [ep] the lead a relay into each shard
+    needs, one more into the core that runs more tiles than its sibling."""
+    tiles = [
+        sum(-(-int(r) // tile_m) for r in rows[s * g_local : (s + 1) * g_local])
+        for s in range(ep)
+    ]
+    return [
+        host.RELAY_LEAD_TILES
+        + (host.RELAY_LEAD_BUSIER_TILES if tiles[s] > tiles[s ^ 1] else 0)
+        for s in range(ep)
+    ]
+
+
 def _chip_presum_oracle(ids, w, ep, g_local, t_local, tile_m):
     """`host.presum_absorbed(chip_tile_m=...)`'s chip step by loops: of a
     token's two per-shard representatives on a chip it is owned off, the one
-    whose visit ends at or before the other's starts is relayed to it."""
+    whose visit ends its adder's lead or more tiles before the other's starts
+    is relayed to it."""
     T, K = ids.shape
     e_total = ep * g_local
     owner = np.arange(T) // t_local
@@ -824,6 +839,7 @@ def _chip_presum_oracle(ids, w, ep, g_local, t_local, tile_m):
             start[e] = acc
             acc += tiles[e]
     end = start + tiles
+    leads = _relay_lead_oracle(rows, ep, g_local, tile_m)
     relayed = np.zeros((T, K), bool)
     for t in range(T):
         reps = {}
@@ -835,7 +851,7 @@ def _chip_presum_oracle(ids, w, ep, g_local, t_local, tile_m):
         for s, k in reps.items():
             q = reps.get(s ^ 1)
             off_chip = s // 2 != owner[t] // 2
-            lead = host.RELAY_LEAD_TILES
+            lead = leads[s ^ 1]
             if off_chip and q is not None and start[ids[t, q]] >= end[ids[t, k]] + lead:
                 relayed[t, k], absorber[t, k] = True, q
     return rows_by_dest, absorbed | relayed, absorber, relayed, start, end
@@ -860,6 +876,11 @@ def test_chip_presum_returns_every_pick_once(skew):
     w[9, 2] = 0.0
     rows_by_dest, want_abs, want_absorber, want_rel, start, end = _chip_presum_oracle(
         ids, w, ep, g_local, t_local, tile_m
+    )
+    aligned = ((rows_by_dest + 1) // 2 * 2).sum(axis=0)
+    leads = _relay_lead_oracle(aligned, ep, g_local, tile_m)
+    np.testing.assert_array_equal(
+        np.asarray(host.relay_leads(jnp.asarray(aligned), ep, tile_m)), leads
     )
     block = host.routing_block(t_local, K)
     blocks = jnp.asarray(ids.reshape(-1, block))
@@ -990,7 +1011,7 @@ def test_chip_presum_returns_every_pick_once(skew):
         )
         sib_experts = [e for e in sib_experts if end[e] > start[e]]
         for u, e in enumerate(sib_experts):
-            assert counts[2 + u] == end[e] + host.RELAY_LEAD_TILES
+            assert counts[2 + u] == end[e] + leads[me]
             assert counts[2 + g_local + u] == (rel & (ids == e)).sum()
         assert (counts[2 + len(sib_experts) : 2 + g_local] >= end.max()).all()
         # Every entry's absorber is on this shard, a relayed one's pick is
@@ -1001,8 +1022,7 @@ def test_chip_presum_returns_every_pick_once(skew):
             if ids[t, kb] // g_local != me:
                 continue
             if rel[t, k]:
-                lead = host.RELAY_LEAD_TILES
-                assert start[ids[t, kb]] >= end[ids[t, k]] + lead
+                assert start[ids[t, kb]] >= end[ids[t, k]] + leads[me]
         for t, k in zip(*np.nonzero(mine)):
             contrib[me, int(crow[t, k])] = (t, k)
 

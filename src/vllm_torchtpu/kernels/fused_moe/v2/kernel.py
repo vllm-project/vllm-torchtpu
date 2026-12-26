@@ -1849,8 +1849,9 @@ def _build_fused_ep_moe_kernel(
 
             if relays:
                 # This visit adds relays only from sibling visits that end
-                # `host.RELAY_LEAD_TILES` ahead of its first tile, which the
-                # wait table's tile counts include (`host.presum_absorbed`).
+                # this shard's `host.relay_leads` ahead of its first tile,
+                # which the wait table's tile counts include
+                # (`host.presum_absorbed`).
                 wait_relays(carry[0])
 
             # Refill the slot for the expert DISTANCE ahead: the previous

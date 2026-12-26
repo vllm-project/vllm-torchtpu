@@ -1369,6 +1369,24 @@ _TILE_KEY = 1 << 12
 # committing; at one the waits are gone, for a few percent of the merges
 # (8192 MiniMax-M3.1 tokens: kernel 499 -> 480 us, served-order routes).
 RELAY_LEAD_TILES = 1
+# Extra lead a relay into the core that runs more tiles than its sibling
+# needs (`relay_leads`): that core ends the chip's compute, and a wait for
+# its sibling's relays sits on its chain (4-13 us a call at 8192 MiniMax-M3.1
+# tokens); one more tile of lead takes those waits off it.
+RELAY_LEAD_BUSIER_TILES = 1
+
+
+def relay_leads(rows, ep, tile_m):
+    """[ep] i32: the tiles a relayed row's visit ends ahead of the visit that
+    adds it, per adding shard: `RELAY_LEAD_TILES`, plus
+    `RELAY_LEAD_BUSIER_TILES` into the core of a chip (shards 2c, 2c + 1)
+    that runs more tiles than its sibling. rows [E] aligned expert rows;
+    experts shard contiguously."""
+    tiles = jnp.sum(
+        ((rows.astype(jnp.int32) + (tile_m - 1)) // tile_m).reshape(ep, -1), axis=1
+    )
+    sibling = tiles.reshape(-1, 2)[:, ::-1].reshape(-1)
+    return RELAY_LEAD_TILES + jnp.where(tiles > sibling, RELAY_LEAD_BUSIER_TILES, 0)
 
 
 def _chip_tiles_fit(shard_stride, capacity, e_total):
@@ -1483,7 +1501,7 @@ def presum_absorbed(
     With ``chip_tile_m`` (the tile height) the two cores of a chip, shards
     2c and 2c + 1, pre-sum once more for a token owned off their chip: when
     one core's absorber (or lone pick) is visited in a tile range that ends
-    `RELAY_LEAD_TILES` or more tiles before the other core's starts, its row
+    its `relay_leads` or more tiles before the other core's starts, its row
     is relayed to that core
     and added there (`shard_absorb_list`), so the chip pushes one row per
     (token, chip). Overlapping visits are left alone: every wait for a
@@ -1554,14 +1572,23 @@ def presum_absorbed(
     shard = keyed % ep
     visit = keyed // ep
     v_end = visit % _TILE_KEY
+    adder = jnp.bitwise_xor(shard, 1)
+    lead = jnp.sum(
+        jnp.where(
+            adder[..., None] == jnp.arange(ep, dtype=jnp.int32),
+            relay_leads(rows, ep, chip_tile_m),
+            0,
+        ),
+        axis=-1,
+    )
     relayed = jnp.zeros(pairs.shape, jnp.bool_)
     for o in offsets:
         other = peer(keyed, o, outside)
         take = (
             lone
             & (other != outside)
-            & (other % ep == jnp.bitwise_xor(shard, 1))
-            & (other // ep // _TILE_KEY >= v_end + RELAY_LEAD_TILES)
+            & (other % ep == adder)
+            & (other // ep // _TILE_KEY >= v_end + lead)
         )
         relayed = relayed | take
         absorber = jnp.where(take, jnp.int32(o), absorber)
@@ -1673,7 +1700,7 @@ def shard_absorb_list(
     Returns (counts i32: [1] the list's length, or
     with ``relayed`` [2 + 2 G]: that, the relay list's length, then per
     sibling visit the tile count at which it is waited for -- its last tile's
-    end plus `RELAY_LEAD_TILES`, past every tile where there is no such
+    end plus this shard's `relay_leads`, past every tile where there is no such
     visit -- and the rows it relays here; slots, values).
     """
     n_blocks, block = pairs.shape
@@ -1806,7 +1833,8 @@ def _sibling_relays(routing, me, pairs, relayed, e_total, ep, tile_m):
     )
     live = jnp.sum(jnp.where(by_visit, rows[None, :], 0), axis=1) > 0
     # Waited for once the waiting core's tile count reaches it.
-    end = jnp.where(live, jnp.cumsum(tiles) + RELAY_LEAD_TILES, jnp.int32(_TILE_KEY))
+    lead = relay_leads(routing.expert_rows_aligned, ep, tile_m)[me]
+    end = jnp.where(live, jnp.cumsum(tiles) + lead, jnp.int32(_TILE_KEY))
     # Every relayed pick on the sibling's experts is relayed here.
     local = pairs - sib * g_local
     per_expert = jnp.sum(
