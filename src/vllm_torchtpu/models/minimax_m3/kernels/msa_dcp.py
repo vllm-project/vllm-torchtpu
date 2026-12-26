@@ -2460,7 +2460,7 @@ def _merge_kernel_rank_t(c_ref, o_ref, *, topk: int):
     o_ref[...] = jnp.concatenate(out, axis=0).T
 
 
-# Merges of more than this many candidates per token (DCP 8: 128) run
+# Merges of at least this many candidates per token (DCP 8: 128) run
 # `_merge_kernel`: `merge_candidates`' [rows, n, n] ranking and the relayouts
 # of the [dcp, rows, 2 * topk] candidates into rows cost ~3 ms per layer in the
 # c64 mixed step (32768 rows; j-c1444339). Narrower merges (DCP 2, as c4/c16/c48
@@ -2528,14 +2528,19 @@ def _unfold_vmem_bytes(classes, num_tokens: int, num_heads: int) -> int:
     return picks + 8 * num_heads * num_tokens * 4 + num_tokens * _LANE * 4
 
 
-def unfold_picks_ok(classes, num_tokens: int, num_heads: int) -> bool:
+def unfold_picks_ok(
+    classes, num_tokens: int, num_heads: int, lanes: bool = False
+) -> bool:
     """Whether `unfold_picks` takes these picks: both classes, whole lane
     blocks of picks, whole token tiles, every head's lists in one row, and a
-    step that fits its VMEM bound."""
+    step that fits its VMEM bound (with `lanes`, the lanes kernel's lists
+    scratch too: its bound when the lists are handed on untransposed)."""
     topk = classes[0].scores.shape[1]
+    scratch = num_heads * 2 * topk * num_tokens * 4 if lanes else 0
     return (
         len(classes) == 2
-        and _unfold_vmem_bytes(classes, num_tokens, num_heads) <= _UNFOLD_MAX_VMEM
+        and _unfold_vmem_bytes(classes, num_tokens, num_heads) + scratch
+        <= _UNFOLD_MAX_VMEM
         and all(c.scores.shape[0] % _LANE == 0 for c in classes)
         and num_heads * 2 * topk <= _LANE
         and topk % 4 == 0
@@ -2930,7 +2935,11 @@ def _class_candidates(
         classes.append(_PickClass(s, b, scored.first_tile, scored.tile_start, block_q))
         large_scale = scored.row_scale
     if envs.TPU_MINIMAX_M3_INDEXER_UNFOLD_PICKS and unfold_picks_ok(
-        classes, num_tokens, num_heads
+        classes,
+        num_tokens,
+        num_heads,
+        lanes=envs.TPU_MINIMAX_M3_INDEXER_UNFOLD_LANES
+        and not envs.TPU_MINIMAX_M3_DCP_CANDIDATES_T,
     ):
         return unfold_picks(
             classes, plan.is_large, cu_q_lens, large_scale, num_heads, num_tokens,

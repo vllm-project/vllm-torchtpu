@@ -146,4 +146,8 @@ def test_unfold_picks_vmem_bound():
         ]  # fmt: skip
 
     assert msa_dcp.unfold_picks_ok(classes(6912, 67584), 8192, 2)
+    assert msa_dcp.unfold_picks_ok(classes(6912, 67584), 8192, 2, lanes=True)
+    # The lanes kernel's [G * 2 * topk, T] scratch counts against the bound.
+    assert msa_dcp.unfold_picks_ok(classes(16384, 147456), 16384, 2)
+    assert not msa_dcp.unfold_picks_ok(classes(16384, 147456), 16384, 2, lanes=True)
     assert not msa_dcp.unfold_picks_ok(classes(27648, 270336), 32768, 2)

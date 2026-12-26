@@ -4271,7 +4271,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # candidates):
     # DCP attention over one KV head (msa_dcp.attend_and_merge, steps past
     # DCP_SMALL_BATCH_TOKENS, merges below DCP_MERGE_KERNEL_MIN_CANDIDATES:
-    # DCP 2 and 4) all-gathers and merges them tokens-on-lanes
+    # DCP 2 at top-16) all-gathers and merges them tokens-on-lanes
     # (msa_dcp.merge_candidates_t), and the head-parallel words exchange
     # builds its words in XLA instead of the send_words kernel's transposes.
     # Same selection.
