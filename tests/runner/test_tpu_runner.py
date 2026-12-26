@@ -2908,6 +2908,61 @@ class TestMambaSlotReadOffsets:
         runner._update_mamba_slot_read_offsets([], torch.tensor([[1, 2]]), 1)
         assert int(runner.mamba_slot_read_offsets.sum()) == 0
 
+    @staticmethod
+    def _eager_reference(read_offsets, indices_per_group, next_tokens, num_reqs):
+        """The eager ops the compiled update replaces."""
+        offsets = torch.zeros(indices_per_group[0].shape[0], dtype=torch.int32)
+        if next_tokens is not None:
+            num_valid = (
+                (next_tokens[:num_reqs] != INVALID_TOKEN_ID).sum(dim=1).to(torch.int32)
+            )
+            offsets[:num_reqs] = (num_valid - 1).clamp(min=0)
+        all_indices = torch.cat(indices_per_group, dim=0).long()
+        read_offsets.index_put_((all_indices,), offsets.repeat(len(indices_per_group)))
+        return offsets
+
+    @pytest.mark.parametrize("num_groups", [1, 2])
+    @pytest.mark.parametrize("verify", [True, False])
+    @pytest.mark.parametrize("num_reqs", [1, 7, 19, 93])
+    def test_update_matches_the_eager_ops(self, num_reqs, verify, num_groups):
+        """Offsets and buffer equal the eager ops' at served request counts
+        padded to request buckets, the padded tail on the null slot. A
+        non-verify update is keyed on no request count."""
+        k, width, num_blocks = 3, 96, 512
+        gen = torch.Generator().manual_seed(num_reqs)
+        slots = torch.randperm(num_blocks - 1, generator=gen)[: num_groups * width] + 1
+        groups = [
+            torch.where(torch.arange(width) < num_reqs, g, torch.zeros_like(g)).to(
+                torch.int32
+            )
+            for g in slots.view(num_groups, width)
+        ]
+        next_tokens = None
+        if verify:
+            accepted = torch.randint(0, k + 1, (width,), generator=gen)
+            next_tokens = torch.where(
+                torch.arange(k + 1) <= accepted[:, None], 7, INVALID_TOKEN_ID
+            ).to(torch.int32)
+        runner = self._make_runner(num_blocks=num_blocks)
+        runner.mamba_slot_read_offsets.copy_(
+            torch.randint(0, k + 1, (num_blocks,), generator=gen)
+        )
+        expected = runner.mamba_slot_read_offsets.clone()
+        expected_offsets = self._eager_reference(
+            expected, groups, next_tokens, num_reqs
+        )
+        with patch.object(
+            tpu_runner,
+            "_update_read_offsets_impl",
+            wraps=tpu_runner._update_read_offsets_impl,
+        ) as update:
+            offsets = runner._update_mamba_slot_read_offsets(
+                groups, next_tokens, num_reqs
+            )
+        assert torch.equal(offsets, expected_offsets)
+        assert torch.equal(runner.mamba_slot_read_offsets, expected)
+        assert update.call_args.args[3] == (num_reqs if verify else 0)
+
 
 class TestReadOffsetsClearedOnReallocation:
     """A recycled slot/block must not carry a read offset into its next owner.
