@@ -517,6 +517,31 @@ def test_configure_tpu_process_env_sets_world_size_only_for_multiple_ranks(monke
     assert os.environ["WORLD_SIZE"] == "8"
 
 
+@pytest.mark.parametrize("world_size", [1, 4])
+def test_configure_tpu_process_env_leaves_embedded_host_env_alone(
+    monkeypatch, world_size
+):
+    """An embedded engine's host owns the torchrun variables. The engine's
+    values all differ from the host's, so a write in either branch shows."""
+    monkeypatch.setenv("TPU_VLLM_EMBEDDED_ENGINE", "1")
+    host_env = {
+        "RANK": "37",
+        "LOCAL_RANK": "5",
+        "WORLD_SIZE": "128",
+        "LOCAL_WORLD_SIZE": "8",
+    }
+    for name, value in host_env.items():
+        monkeypatch.setenv(name, value)
+    before = dict(os.environ)
+
+    rank = world_size - 1
+    _configure_tpu_process_env(
+        rank=rank, local_rank=rank, world_size=world_size, local_world_size=world_size
+    )
+
+    assert dict(os.environ) == before
+
+
 def _make_vllm_config(profiler_torch_dir=None):
     """Build a minimal mock VllmConfig for TPUWorker.__init__."""
     cfg = MagicMock()
