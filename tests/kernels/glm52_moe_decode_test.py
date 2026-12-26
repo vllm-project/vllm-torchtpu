@@ -1,0 +1,96 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Check that a hot expert can feed several tiles before its bank rotates."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from vllm_torchtpu.kernels.experimental.glm52_moe.kernel import (
+    FusedMoEBlockConfig,
+    fused_ep_moe_v2,
+)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+@pytest.mark.parametrize(
+    ("rows", "tile", "block_k"), [(8, 32, None), (24, 40, None), (24, 40, 128)]
+)
+def test_hot_expert_prefetch_matches_independent_loads(rows, tile, block_k):
+    ep, experts, hidden, inter = 4, 16, 512, 2048
+    devices = jax.devices()
+    if devices[0].platform != "tpu" or len(devices) < ep:
+        pytest.skip("requires four TPU logical devices")
+    mesh = jax.sharding.Mesh(np.array(devices[:ep]), ("ep",))
+    rng = np.random.default_rng(274)
+
+    def values(shape, dtype):
+        return jnp.asarray(rng.standard_normal(shape, dtype=np.float32), dtype=dtype)
+
+    tokens = ep * rows
+    x = values((tokens, hidden), jnp.bfloat16)
+    w13 = values((experts, hidden, 2 * inter), jnp.float8_e4m3fn)
+    w2 = values((experts, inter, hidden), jnp.float8_e4m3fn)
+    # Skip the first local expert, mix full and partial tiles, and leave
+    # the last rank with no active experts. Each valid token has eight distinct IDs.
+    ids = np.tile(np.array([1, 2, 3, 4, 5, 6, 8, 9], np.int32), (tokens, 1))
+    ids[tile - 1 :, 1] = 7
+    ids[tile:, 4] = 10
+    ids[tile + 1 :, 7] = 11
+    # 23 valid rows at top-8 exercise a nonzero remainder in the gather wait.
+    ids[-1] = -1
+    weights = jax.nn.softmax(values(ids.shape, jnp.float32), axis=-1)
+    weights = weights.at[-1].set(0)
+
+    def scales(k, n):
+        # The block-scaled path expands each 128x128 scale along N.
+        groups = 1 if block_k is None else k // block_k
+        width = 1 if block_k is None else 128
+        raw = rng.uniform(0.01, 0.04, (experts, groups, 1, n // width))
+        return jnp.asarray(raw.repeat(width, axis=-1), jnp.float32)
+
+    gate_scale = scales(hidden, inter)
+    up_scale = scales(hidden, inter)
+    down_scale = scales(inter, hidden)
+    config = FusedMoEBlockConfig(bt=rows, bf=1024, bts=tile, btc=tile, bse=512)
+
+    def run(mode):
+        return fused_ep_moe_v2(
+            mesh,
+            x,
+            w13,
+            w2,
+            None,
+            weights,
+            jnp.asarray(ids),
+            8,
+            rank=jnp.arange(ep, dtype=jnp.int32)[:, None],
+            quant_block_k=block_k,
+            w1_scale=gate_scale,
+            w2_scale=down_scale,
+            w3_scale=up_scale,
+            enable_act_quant=True,
+            direct_scaled_dot=True,
+            dp_axis_name="ep",
+            block_config=config,
+            cross_expert_prefetch_mode=mode,
+        )
+
+    ref = np.asarray(run("none"))
+    actual = np.asarray(run("full"))
+    assert np.isfinite(actual).all() and np.any(actual)
+    np.testing.assert_array_equal(actual[-1], 0)
+    np.testing.assert_array_equal(actual, ref)
