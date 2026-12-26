@@ -265,11 +265,16 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
         own = (sel >= 0) & ((sel & (dcp - 1)) == me) & (base >= 0)
         selected_ref[h] = jnp.where(own, base + (sel >> shift), -1)
     tiles = num_tokens // block_q
-    for h in range(g_):
+    # With the merge, the attention runs the heads from `rot` on (`_rotation`):
+    # the work list's head block i is head (i + rot) % G's tiles.
+    rot = _rotation(me, dcp=dcp, num_kv=g_) if merge else None
+    heads_s[1] = jnp.int32(0) if rot is None else rot
+    for i in range(g_):
+        h = i if rot is None else jax.lax.rem(i + rot, g_)
         for t in range(num_tokens):
             tile, slot = divmod(t, block_q)
-            rows_ref[h * tiles + tile : h * tiles + tile + 1,
-                     slot * topk : (slot + 1) * topk] = selected_ref[h, t : t + 1, :]
+            rows_ref[i * tiles + tile : i * tiles + tile + 1,
+                     slot * topk : (slot + 1) * topk] = selected_ref[h, pl.ds(t, 1), :]
     msa_attention_lse._work_list_kernel(
         rows_ref, work_v, block_q=block_q, pages_per_step=parts.pages_per_step,
         tiles_per_step=parts.tiles_per_step, offsets=parts.offsets,
@@ -287,25 +292,36 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
     prefetch = (work_s, *(() if attn.table_rows else (table_ref,)), heads_s, offset_s)
     ins = (q_all, selected_ref, local_page_ref, local_limit_ref)
     hbm = ((table_ref,) if attn.table_rows else ()) + (kv_hbm_ref, scale_hbm_ref)
+    in_maps, out_maps, kern = attn.index_maps, attn.out_maps, attn.kern
+    if rot is not None:
+        # The q / selection / out / lse blocks' first index is the head.
+        def rotated(imap):
+            def at(b, *p):
+                idx = imap(b, *p)
+                return (jax.lax.rem(idx[0] + rot, g_), *idx[1:])
+            return at
+
+        in_maps = (rotated(in_maps[0]), rotated(in_maps[1]), *in_maps[2:])
+        out_maps = tuple(rotated(m) for m in out_maps)
+        kern = functools.partial(kern, head_rotation=g_)
 
     def step(b, carry):
         views = [
             _block(r, shape, imap(b, *prefetch))
-            for r, shape, imap in zip(ins, attn.block_shapes, attn.index_maps)
+            for r, shape, imap in zip(ins, attn.block_shapes, in_maps)
         ]
         outs = [
             _block(r, shape, imap(b, *prefetch))
-            for r, shape, imap in zip((out_ref, lse_ref), attn.out_blocks, attn.out_maps)
+            for r, shape, imap in zip((out_ref, lse_ref), attn.out_blocks, out_maps)
         ]
-        attn.kern(*prefetch, *views, *hbm, *outs, *scratch,
-                  grid_step=(b, attn.num_steps))
+        kern(*prefetch, *views, *hbm, *outs, *scratch, grid_step=(b, attn.num_steps))
         return carry
 
     if not merge:
         jax.lax.fori_loop(0, attn.num_steps, step, 0)
     else:
         _exchange_steps(
-            step, me, out_ref, lse_ref, xchg, axis=axis, dcp=dcp, num_kv=g_,
+            step, me, rot, out_ref, lse_ref, xchg, axis=axis, dcp=dcp, num_kv=g_,
             num_heads=num_heads, parts=parts, interpret=interpret, local=local,
         )
     for k in peers:
@@ -317,12 +333,28 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
                num_heads=num_heads, parts=parts, num_tokens=num_tokens)
 
 
-def _exchange_steps(step, me, out_ref, lse_ref, xchg, *, axis, dcp, num_kv,
+def _rotation(me, *, dcp, num_kv):
+    """The first KV head of rank `me`'s attention: the one after its own
+    (the head whose query heads it owns, ``me // (dcp // num_kv)``), so it
+    runs its own head last. Every head's partials go to that head's
+    ``dcp // num_kv`` owner ranks: with every rank on the same head, those
+    owners took every peer's copies while the others took none (the copies
+    queued behind the attention: 5-11 us of final wait per call at c48's
+    128-256-row steps, twin anvil-20261226-155447-750a). Rotated, each owner
+    takes the other heads' ranks' copies in turn and the last ones are its
+    own group's."""
+    group_ranks = dcp // num_kv
+    return jax.lax.rem(me // group_ranks + 1, num_kv)
+
+
+def _exchange_steps(step, me, rot, out_ref, lse_ref, xchg, *, axis, dcp, num_kv,
                     num_heads, parts, interpret, local=False):
-    """The attention steps head group by head group; after each step its
-    partial of every rank's heads (``[Hl, tps * Bq, D]``) and its LSE block go
-    to that rank's slot ``[me]`` (remote DMAs under the next steps), so only
-    the last step's copies are exposed."""
+    """The attention steps head group by head group (from head `rot` on:
+    grid steps ``[i * S, (i + 1) * S)`` run head ``(i + rot) % G``,
+    `_rotation`; None: in order); after each step its partial of every
+    rank's heads (``[Hl, tps * Bq, D]``) and its LSE block go to that rank's
+    slot ``[me]`` (remote DMAs under the next steps), so only the last step's
+    copies are exposed."""
     parts_recv, lse_recv, xsend, xrecv = xchg
     attn = parts.attn
     group = out_ref.shape[0] // num_kv  # Hg
@@ -330,10 +362,11 @@ def _exchange_steps(step, me, out_ref, lse_ref, xchg, *, axis, dcp, num_kv,
     steps = attn.num_steps // num_kv  # steps per head group
     tps = parts.tiles_per_step
     rows = tps * parts.block_q
-    for g in range(num_kv):
+    for i in range(num_kv):
 
-        def run(j, carry, g=g):
-            step(g * steps + j, carry)
+        def run(j, carry, i=i):
+            step(i * steps + j, carry)
+            g = i if rot is None else jax.lax.rem(i + rot, num_kv)
             tok = pl.ds(pl.multiple_of(j * rows, rows), rows)
             tiles = pl.ds(pl.multiple_of(j * tps, tps), tps)
             lsrc = lse_ref.at[g, tiles]
@@ -359,6 +392,8 @@ def _exchange_steps(step, me, out_ref, lse_ref, xchg, *, axis, dcp, num_kv,
                     for jj in range(per_group)
                 ]
             for dst_rank, first, slot in sends:
+                if not isinstance(first, int):
+                    first = pl.multiple_of(first, num_heads)
                 src = out_ref.at[pl.ds(first, num_heads), tok]
                 for a, b_, x in (
                     (src, parts_recv.at[slot, :, tok], 0),

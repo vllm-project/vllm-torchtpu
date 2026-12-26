@@ -747,6 +747,7 @@ def _kernel(
     issue_unroll: int = _START_UNROLL,
     pair_match: bool = False,
     kv_fp8: bool = False,
+    head_rotation: int = 0,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -781,7 +782,10 @@ def _kernel(
 
     With `tiles_per_head`, the call's tiles run over every KV head
     (`_one_call_heads`): a group's cache-row KV head is its tile //
-    `tiles_per_head`, not `head_ref[0]`.
+    `tiles_per_head`, not `head_ref[0]`. `head_rotation` (the call's KV head
+    count, with `tiles_per_head`): the tiles' heads are rotated by
+    ``head_ref[1]``, head ``(tile // tiles_per_head + head_ref[1]) %
+    head_rotation`` (`mkb.dcp4_stage` runs another rank's heads first).
 
     With `table_rows` ``(rows_ref, sems, window_ref)`` (streamed pages),
     `page_table_ref` is the table outside SMEM (a whole table in SMEM costs
@@ -1049,6 +1053,8 @@ def _kernel(
         if not tiles_per_head:
             return head_ref[0]
         tile = msa_attention._meta_tile(work_meta_ref[w], groups_per_tile)
+        if head_rotation:
+            return jax.lax.rem(tile // tiles_per_head + head_ref[1], head_rotation)
         return tile // tiles_per_head
 
     def group(
