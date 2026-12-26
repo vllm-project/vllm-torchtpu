@@ -87,3 +87,13 @@ def patch_rpa_block_sizes() -> None:
 
     _WRAPPERS.add(get_default_block_sizes)
     rpa.get_default_block_sizes = get_default_block_sizes
+
+
+def enable_decode_qkv() -> None:
+    """Let RPA v3's decode-only steps read the queries straight from the qkv
+    projection (`attention_interface.DECODE_QKV_FROM_PROJECTION`): NemotronH's
+    attention layers have no positional embedding and no q/k norm, so q, k and v
+    reach the kernel as plain slices of `qkv_proj`'s output."""
+    from vllm_torchtpu.layers.core import attention_interface
+
+    attention_interface.DECODE_QKV_FROM_PROJECTION = True

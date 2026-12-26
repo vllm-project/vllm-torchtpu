@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""NemotronH's RPA v3 block sizes (`adapter/attention.py`)."""
+"""NemotronH's RPA v3 settings (`adapter/attention.py`)."""
 
 import jax.numpy as jnp
 import pytest
@@ -63,3 +63,11 @@ def test_patch_installs_once(patched):
     wrapper = rpa.get_default_block_sizes
     attention.patch_rpa_block_sizes()
     assert rpa.get_default_block_sizes is wrapper
+
+
+def test_decode_qkv_is_enabled(monkeypatch):
+    from vllm_torchtpu.layers.core import attention_interface
+
+    monkeypatch.setattr(attention_interface, "DECODE_QKV_FROM_PROJECTION", False)
+    attention.enable_decode_qkv()
+    assert attention_interface.DECODE_QKV_FROM_PROJECTION

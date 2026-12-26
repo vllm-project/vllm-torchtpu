@@ -385,6 +385,7 @@ def _ragged_paged_attention_kernel_loop(
     case: RpaCase = RpaCase.MIXED,
     decode_row_pairs: bool = False,
     decode_token_major_out: bool = False,
+    decode_qkv: bool = False,
     page_table_dma=None,
     debug_mode: bool = False,
 ):
@@ -393,19 +394,33 @@ def _ragged_paged_attention_kernel_loop(
     assert decode_token_major_out or q_hbm_ref.shape == o_hbm_ref.shape
     assert len(kt_scratch) == int(decode_row_pairs)
     kt_ref = kt_scratch[0] if decode_row_pairs else None
-    assert q_hbm_ref.shape[-1] == kv_cache_hbm_ref.shape[-1]
 
     if case == RpaCase.DECODE:
         use_causal_mask = False
 
     out_dtype = acc_ref.dtype
-    (
-        actual_num_kv_heads,
-        max_num_tokens,
-        num_q_heads_per_kv_head_per_packing,
-        q_packing,
-        head_dim,
-    ) = q_hbm_ref.shape
+    if decode_qkv:
+        # q_hbm_ref holds the step's qkv projection [max_num_tokens, (num q heads + 2)
+        # * head_dim] in VMEM (see ragged_paged_attention's decode_qkv); the prologue
+        # unpacks its queries into bq_x2_ref.
+        assert case == RpaCase.DECODE and decode_token_major_out
+        max_num_tokens, qkv_width = q_hbm_ref.shape
+        head_dim = kv_cache_hbm_ref.shape[-1]
+        actual_num_kv_heads = 1
+        q_packing = get_dtype_packing(q_hbm_ref.dtype)
+        num_q_heads_per_kv_head_per_packing = bq_x2_ref.shape[3]
+        assert qkv_width == (num_q_heads_per_kv_head_per_packing * q_packing + 2) * (
+            head_dim
+        )
+    else:
+        assert q_hbm_ref.shape[-1] == kv_cache_hbm_ref.shape[-1]
+        (
+            actual_num_kv_heads,
+            max_num_tokens,
+            num_q_heads_per_kv_head_per_packing,
+            q_packing,
+            head_dim,
+        ) = q_hbm_ref.shape
     (
         total_num_pages,
         page_size,
@@ -1315,6 +1330,24 @@ def _ragged_paged_attention_kernel_loop(
         src, dst = (vmem, hbm) if out else (hbm, vmem)
         _async_copy(src, dst, sems.at[2 if out else 1, 0], wait)
 
+    def unpack_decode_qkv():
+        # bq_x2_ref's per-row queries from the token-major qkv projection: each
+        # 32-bit word packs two bf16 heads, the even one in its low half. Buffer
+        # row r takes token r: the decode range starts at sequence 0 and token 0
+        # (decode_qo_copy reads from cu_q_lens[start_seq_idx] for the same rows).
+        def bits(head):
+            x = q_hbm_ref[:, pl.ds(head * head_dim, head_dim)].astype(jnp.float32)
+            return pltpu.bitcast(x, jnp.uint32) >> 16
+
+        nqp = num_q_heads_per_kv_head_per_packing
+        q_ref = (
+            bq_x2_ref.bitcast(jnp.uint32)
+            .at[0, 0]
+            .reshape(bq_x2_ref.shape[2] * nqp, head_dim)
+        )
+        for i in range(nqp):
+            q_ref[pl.ds(i, max_num_tokens, nqp)] = bits(2 * i) | (bits(2 * i + 1) << 16)
+
     def pack_decode_output():
         # bo_x2_ref's per-row outputs to the token-major o_hbm_ref; rows past the
         # step's decode rows (padding) are zero. Each 32-bit word of bo_x2_ref packs
@@ -1473,9 +1506,13 @@ def _ragged_paged_attention_kernel_loop(
             head_end = jnp.minimum(start_seq_idx + kv_lookahead, end_seq_idx)
             wait_head = start_page_table_copy(start_seq_idx, head_end, 0)
             wait_rest = start_page_table_copy(head_end, end_seq_idx, 1)
+        if decode_qkv:
+            # Vector work: done while the page-table copies are in flight.
+            unpack_decode_qkv()
+        if page_table_dma is not None:
             wait_head()
 
-        if decode_batched_qo:
+        if decode_batched_qo and not decode_qkv:
             decode_qo_copy(out=False, wait=False)
         for i in range(q_lookahead):
 
@@ -1494,7 +1531,7 @@ def _ragged_paged_attention_kernel_loop(
         bkv_update_ids_ref[decode_cursor_ids] = s
         bkv_update_ids_ref[decode_cursor_ids + 1] = b
 
-        if decode_batched_qo:
+        if decode_batched_qo and not decode_qkv:
             decode_qo_copy(out=False, wait=True)
         if page_table_dma is not None:
             wait_rest()
@@ -1747,6 +1784,18 @@ def _ragged_paged_attention_kernel_loop(
             wait_update_kv_cache(bkv_sem_idx=i)
 
     ### ------- Kernel end ------- ###
+
+
+def _split_decode_qkv(qkv, head_dim):
+    """q, k and v of a qkv projection [tokens, (num q heads + 2) * head_dim] with one
+    KV head, its K then V after the queries."""
+    num_tokens = qkv.shape[0]
+    q, k, v = jnp.split(qkv, [qkv.shape[1] - 2 * head_dim, qkv.shape[1] - head_dim], 1)
+    return (
+        q.reshape(num_tokens, -1, head_dim),
+        k.reshape(num_tokens, 1, head_dim),
+        v.reshape(num_tokens, 1, head_dim),
+    )
 
 
 def has_bank_conflicts(stride, distance=24, num_banks=32):
@@ -2314,6 +2363,7 @@ def get_default_block_sizes(
         "disable_bounds_checks",
         "disable_semaphore_checks",
         "decode_token_major_out",
+        "decode_qkv",
     ),
     donate_argnames=("queries", "keys", "values", "kv_cache"),
 )
@@ -2356,6 +2406,7 @@ def ragged_paged_attention(
     disable_bounds_checks: bool = True,
     disable_semaphore_checks: bool = True,
     decode_token_major_out: bool = False,
+    decode_qkv: bool = False,
 ):
     """Ragged paged attention that supports mixed prefill and decode.
 
@@ -2397,11 +2448,28 @@ def ragged_paged_attention(
         each); the output is token-major in VMEM, [max_num_tokens, num q heads *
         head_dim], so no XLA relayout of it runs after the kernel. Padding rows are
         zero. Needs v7 and the decode stage's batched queries.
+      decode_qkv: with decode_token_major_out, queries is the step's qkv
+        projection [max_num_tokens, (num q heads + 2) * head_dim] (one KV head, its
+        K then V after the queries) and keys and values are None. The kernel reads
+        the queries from it in VMEM, so no XLA split or relayout of them runs
+        before it; the new K|V rows are merged for the cache as without it.
 
     Returns:
       The output of the attention.
     """
     q, k, v = queries, keys, values
+    qkv = None
+    if decode_qkv:
+        if keys is not None or values is not None or not decode_token_major_out:
+            raise ValueError(
+                "decode_qkv takes the qkv projection alone, with decode_token_major_out"
+            )
+        qkv = queries
+        q, k, v = jax.eval_shape(
+            functools.partial(_split_decode_qkv, head_dim=kv_cache.shape[-1]), qkv
+        )
+        if q.shape[1] % 2:
+            raise ValueError("decode_qkv takes an even number of query heads")
     tpu_version = get_tpu_version()
 
     if out_dtype is None:
@@ -2447,11 +2515,22 @@ def ragged_paged_attention(
     actual_num_kv_heads = k.shape[1]
 
     actual_num_q_heads_per_kv_head = actual_num_q_heads // actual_num_kv_heads
-    q, kv = prepare_inputs(q, k, v, fuse_non_tiling_axis_swap=False)
+    if decode_qkv:
+        # The kernel takes the queries from the projection and the new K|V rows
+        # merged as usual; only q's layout is needed, to size the decode buffers.
+        q = jax.eval_shape(
+            functools.partial(prepare_inputs, fuse_non_tiling_axis_swap=False), q, k, v
+        )[0]
+        kv = prepare_inputs(
+            *_split_decode_qkv(qkv, kv_cache.shape[-1]), fuse_non_tiling_axis_swap=False
+        )[1]
+    else:
+        q, kv = prepare_inputs(q, k, v, fuse_non_tiling_axis_swap=False)
     # Measured on v7 only (decode compute blocks of up to 8192 tokens there).
     small_call = (
         tpu_version >= 7
-        and q.size * q.dtype.itemsize + kv.size * kv.dtype.itemsize
+        and math.prod(q.shape) * q.dtype.itemsize
+        + math.prod(kv.shape) * kv.dtype.itemsize
         <= _SMALL_CALL_MAX_BYTES
     )
     (
@@ -2468,9 +2547,11 @@ def ragged_paged_attention(
     assert num_page_indices % max_num_seqs == 0
     pages_per_seq = num_page_indices // max_num_seqs
     num_q_heads_per_kv_head = num_q_heads_per_kv_head_per_q_packing * q_packing
+    q_layout = q
 
     def run_rpa_kernel(
         q,
+        kv,
         kv_cache,
         *,
         bq_sz,
@@ -2481,8 +2562,11 @@ def ragged_paged_attention(
         case: RpaCase = RpaCase.MIXED,
     ):
         token_major_out = decode_token_major_out and case == RpaCase.DECODE
+        # decode_qkv: the projection, in the q slot, in VMEM.
+        qkv_in = decode_qkv and case == RpaCase.DECODE
+        q_space = pltpu.VMEM if qkv_in else pltpu.HBM
         in_specs = [
-            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=q_space),
             pl.BlockSpec(memory_space=pltpu.HBM),
             pl.BlockSpec(memory_space=pltpu.HBM),
         ]
@@ -2514,8 +2598,8 @@ def ragged_paged_attention(
             q_bytes = (
                 max_num_seqs
                 * actual_num_kv_heads
-                * math.prod(q.shape[2:])
-                * jnp.dtype(q.dtype).itemsize
+                * math.prod(q_layout.shape[2:])
+                * jnp.dtype(q_layout.dtype).itemsize
             )
             if bq_sz == 1 and q_bytes <= _DECODE_MAX_BATCHED_QO_BYTES:
                 # Every decode row's queries and outputs in one buffer each.
@@ -2541,8 +2625,8 @@ def ragged_paged_attention(
         )
 
         bq_double_buf = pltpu.VMEM(
-            (num_bq_bufs, actual_num_kv_heads, bq_rows, *q.shape[2:]),
-            q.dtype,
+            (num_bq_bufs, actual_num_kv_heads, bq_rows, *q_layout.shape[2:]),
+            q_layout.dtype,
         )
 
         bo_double_buf = bq_double_buf
@@ -2585,6 +2669,8 @@ def ragged_paged_attention(
         if decode_row_pairs:
             # (kt_scratch) A decode block's K transposed.
             scratch_shapes.append(pltpu.VMEM((head_dim, bkv_csz), kv_cache.dtype))
+        if qkv_in and not token_major_out:
+            raise ValueError("decode_qkv runs with decode_token_major_out")
         call_vmem_limit_bytes = vmem_limit_bytes
         if small_call:
             scratch_vmem_bytes = sum(
@@ -2652,6 +2738,7 @@ def ragged_paged_attention(
                 case=case,
                 decode_row_pairs=decode_row_pairs,
                 decode_token_major_out=token_major_out,
+                decode_qkv=qkv_in,
                 decode_page_table_dma=decode_page_table_dma,
                 debug_mode=debug_mode,
             ),
@@ -2702,7 +2789,7 @@ def ragged_paged_attention(
                         if decode_page_table_dma
                         else []
                     ),
-                    pltpu.with_memory_space_constraint(q, pltpu.HBM),
+                    pltpu.with_memory_space_constraint(q, q_space),
                     pltpu.with_memory_space_constraint(kv, pltpu.HBM),
                     pltpu.with_memory_space_constraint(kv_cache, pltpu.HBM),
                 )
@@ -2750,7 +2837,8 @@ def ragged_paged_attention(
                 "128 and at most one token per sequence slot"
             )
         out, kv_cache = run_rpa_kernel(
-            q,
+            qkv if decode_qkv else q,
+            kv,
             kv_cache,
             **_prepare_block_sizes(d_block_sizes, RpaCase.DECODE),
             static_q_len=1,
@@ -2760,26 +2848,41 @@ def ragged_paged_attention(
         # The mixed stage has no rows here and never runs, but it stays in the
         # program with the KV cache flowing through it: without it XLA assigns the
         # decode program's memory differently (a hybrid model's Mamba caches were
-        # left in HBM, a slower step).
-        def run_mixed_unused(operands):
-            return run_rpa_kernel(
-                *operands,
-                **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
-                static_q_len=None,
-                case=RpaCase.MIXED,
-            )
+        # left in HBM, a slower step). Its attention output is never read; with
+        # decode_qkv its queries are zeros, so the projection is not an operand.
+        mixed = functools.partial(
+            run_rpa_kernel,
+            **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
+            static_q_len=None,
+            case=RpaCase.MIXED,
+        )
+        if decode_qkv:
+
+            def run_mixed_unused(operands):
+                kv_in, kv_cache = operands
+                q_zero = jnp.zeros(q_layout.shape, q_layout.dtype)
+                return kv_in, mixed(q_zero, kv_in, kv_cache)[1]
+
+            operands = (kv, kv_cache)
+        else:
+
+            def run_mixed_unused(operands):
+                return mixed(operands[0], kv, operands[1])
+
+            operands = (q, kv_cache)
 
         _, kv_cache = lax.cond(
             distribution[2] > distribution[1],
             run_mixed_unused,
             lambda operands: operands,
-            (q, kv_cache),
+            operands,
         )
         return out, kv_cache
 
     # Decode-only
     q, kv_cache = run_rpa_kernel(
         q,
+        kv,
         kv_cache,
         **_prepare_block_sizes(d_block_sizes, RpaCase.DECODE),
         static_q_len=1,
@@ -2789,6 +2892,7 @@ def ragged_paged_attention(
         # Prefill-only
         q, kv_cache = run_rpa_kernel(
             q,
+            kv,
             kv_cache,
             **_prepare_block_sizes(p_block_sizes, RpaCase.PREFILL),
             static_q_len=chunk_prefill_size,
@@ -2799,8 +2903,11 @@ def ragged_paged_attention(
     # that range is empty and the launch does nothing; skip it at run time, so
     # one compiled program still serves decode and mixed steps.
     def run_mixed(operands):
+        q, kv_cache = operands
         return run_rpa_kernel(
-            *operands,
+            q,
+            kv,
+            kv_cache,
             **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
             static_q_len=None,
             case=RpaCase.MIXED,

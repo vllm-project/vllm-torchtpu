@@ -58,6 +58,12 @@ logger = init_logger(__name__)
 # TODO: Adjust this based on TPU version.
 MAX_ALLOWED_PAGE_INDICES_N = 128 * 1024
 
+# Set by a model whose attention layers hand over q, k and v as unrotated
+# slices of one fused qkv projection (no positional embedding, no q/k norm), so
+# RPA v3's decode_qkv concatenation folds back into that projection; elsewhere it
+# would be a real copy.
+DECODE_QKV_FROM_PROJECTION = False
+
 # Default and experimental batched RPA kernels are loaded unconditionally.
 # Selection happens per attention layer via the `use_batched_rpa` flag plumbed
 # from `PallasAttentionBackendImpl` / `PallasBatchedRPAAttentionBackendImpl`.
@@ -451,7 +457,10 @@ def sharded_ragged_paged_attention(
     many tokens (`runner.decode_only_buckets`). Such a step, on one 16-bit KV head
     per shard of head_dim 128 with RPA v3's default blocks and none of sinks,
     scales, KV sharing or a KV layout override, gets RPA v3's output token-major
-    (`decode_token_major_out`): no XLA relayout of it runs after the kernel.
+    (`decode_token_major_out`): no XLA relayout of it runs after the kernel. With
+    an even number of query heads per shard and `DECODE_QKV_FROM_PROJECTION` set,
+    the kernel also reads the queries from the one projection q, k and v were
+    split from (`decode_qkv`), so no XLA split or relayout of them runs before it.
     """
 
     qkv_spec = P(None, "model", None)
@@ -566,8 +575,21 @@ def sharded_ragged_paged_attention(
         and rpa_default.get_tpu_version() >= 7
     )
 
+    decode_qkv = (
+        token_major_out
+        and DECODE_QKV_FROM_PROJECTION
+        and (q.shape[1] // shards) % 2 == 0
+    )
+
     def _ragged_paged_attention_token_major(q, k, v, *rest):
         num_tokens, num_q_heads, head_dim = q.shape
+        qkv_kwargs = {}
+        if decode_qkv:
+            # Slices of one projection (DECODE_QKV_FROM_PROJECTION): XLA folds this
+            # back into it.
+            q = jnp.concatenate([x.reshape(num_tokens, -1) for x in (q, k, v)], axis=1)
+            k = v = None
+            qkv_kwargs["decode_qkv"] = True
         output, kv_cache = func(
             q,
             k,
@@ -578,6 +600,7 @@ def sharded_ragged_paged_attention(
             soft_cap=soft_cap,
             use_causal_mask=use_causal_mask,
             decode_token_major_out=True,
+            **qkv_kwargs,
         )
         return output.reshape(num_tokens, num_q_heads, head_dim), kv_cache
 

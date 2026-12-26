@@ -264,13 +264,16 @@ def test_decode_page_table_dma_is_bit_exact(
 @pytest.mark.parametrize("sliding_window", [None, 100])
 @pytest.mark.parametrize("num_seqs", [0, 1, 8, 9, 16])
 @pytest.mark.parametrize("d_block_pages", [None, (2, 2)])
-@pytest.mark.parametrize("num_q_heads", [4, 5])
+@pytest.mark.parametrize(
+    "num_q_heads, decode_qkv", [(4, False), (5, False), (4, True), (6, True)]
+)
 def test_decode_token_major_out_is_bit_exact(
-    sliding_window, num_seqs, d_block_pages, num_q_heads
+    sliding_window, num_seqs, d_block_pages, num_q_heads, decode_qkv
 ):
     """The decode stage's token-major output (decode_token_major_out) holds the
     rows of the default output, [tokens, heads * head_dim], with zeros in the
-    padding rows, and writes the same cache (an odd head count included)."""
+    padding rows, and writes the same cache (an odd head count included), also
+    when it reads q, k and v from their fused projection (decode_qkv)."""
     _require_tpu()
     if K.get_tpu_version() < 7:
         pytest.skip("decode_token_major_out runs on v7's batched decode queries.")
@@ -300,6 +303,20 @@ def test_decode_token_major_out_is_bit_exact(
         kwargs["d_block_sizes"] = (1, bkv, 1, d_block_pages[1] * page_size)
 
     def run(token_major):
+        if token_major and decode_qkv:
+            qkv = jnp.concatenate(
+                [x.reshape(num_tokens, -1) for x in (q, k, v)], axis=1
+            )
+            return K.ragged_paged_attention(
+                qkv,
+                None,
+                None,
+                jnp.copy(cache),
+                *meta,
+                **kwargs,
+                decode_token_major_out=True,
+                decode_qkv=True,
+            )
         return K.ragged_paged_attention(
             jnp.copy(q),
             jnp.copy(k),

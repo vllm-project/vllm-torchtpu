@@ -408,9 +408,11 @@ class ShardedRaggedPagedAttentionPrefillStageTest(parameterized.TestCase):
 class ShardedRaggedPagedAttentionTokenMajorOutTest(parameterized.TestCase):
     """A step of at most `decode_only_tokens` tokens on one 16-bit KV head of
     head_dim 128 asks RPA v3 for its output token-major
-    (`decode_token_major_out`); any other step gets the default output."""
+    (`decode_token_major_out`), and with an even number of query heads and
+    `DECODE_QKV_FROM_PROJECTION` set hands it q, k and v as one projection
+    (`decode_qkv`); any other step gets the default output."""
 
-    num_heads, max_num_seqs, pages_per_seq = 4, 32, 4
+    max_num_seqs, pages_per_seq = 32, 4
 
     def _call(
         self,
@@ -420,13 +422,15 @@ class ShardedRaggedPagedAttentionTokenMajorOutTest(parameterized.TestCase):
         dtype=jnp.bfloat16,
         head_dim=128,
         max_num_seqs=None,
+        num_heads=4,
+        from_projection=True,
     ):
         rng = np.random.default_rng(0)
 
         def arr(*shape):
             return jnp.asarray(rng.standard_normal(shape), dtype)
 
-        q = arr(num_tokens, self.num_heads, head_dim)
+        q = arr(num_tokens, num_heads, head_dim)
         k = arr(num_tokens, num_kv_heads, head_dim)
         v = arr(num_tokens, num_kv_heads, head_dim)
         kv_cache = jnp.zeros((8, 16, num_kv_heads, 2, head_dim), dtype)
@@ -435,6 +439,8 @@ class ShardedRaggedPagedAttentionTokenMajorOutTest(parameterized.TestCase):
 
         def fake_rpa(queries, keys, values, cache, *meta, **kwargs):
             seen.update(kwargs, operands=(queries, keys, values))
+            if kwargs.get("decode_qkv"):
+                return queries[:, : -2 * head_dim], cache
             if kwargs.get("decode_token_major_out"):
                 return queries.reshape(queries.shape[0], -1), cache
             return queries, cache
@@ -443,6 +449,9 @@ class ShardedRaggedPagedAttentionTokenMajorOutTest(parameterized.TestCase):
             mock.patch.object(attention_interface, "ragged_paged_attention", fake_rpa),
             mock.patch.object(
                 attention_interface.rpa_default, "get_tpu_version", return_value=7
+            ),
+            mock.patch.object(
+                attention_interface, "DECODE_QKV_FROM_PROJECTION", from_projection
             ),
         ):
             out, _ = attention_interface.sharded_ragged_paged_attention(
@@ -466,9 +475,26 @@ class ShardedRaggedPagedAttentionTokenMajorOutTest(parameterized.TestCase):
     def test_decode_only_step_gets_a_token_major_output(self):
         seen, (q, k, v), out = self._call(num_tokens=16)
         self.assertTrue(seen["decode_token_major_out"])
+        self.assertTrue(seen["decode_qkv"])
+        qkv, keys, values = seen["operands"]
+        self.assertIsNone(keys)
+        self.assertIsNone(values)
+        np.testing.assert_array_equal(
+            qkv, jnp.concatenate([x.reshape(16, -1) for x in (q, k, v)], axis=1)
+        )
+        # The token-major output comes back as [tokens, heads, head_dim].
+        np.testing.assert_array_equal(out, q)
+
+    @parameterized.named_parameters(
+        ("odd_head_count", dict(num_heads=5)),
+        ("not_slices_of_one_projection", dict(from_projection=False)),
+    )
+    def test_token_major_output_keeps_q_k_and_v_apart(self, kwargs):
+        seen, (q, k, v), out = self._call(num_tokens=16, **kwargs)
+        self.assertTrue(seen["decode_token_major_out"])
+        self.assertNotIn("decode_qkv", seen)
         for got, want in zip(seen["operands"], (q, k, v)):
             np.testing.assert_array_equal(got, want)
-        # The token-major output comes back as [tokens, heads, head_dim].
         np.testing.assert_array_equal(out, q)
 
     @parameterized.named_parameters(
