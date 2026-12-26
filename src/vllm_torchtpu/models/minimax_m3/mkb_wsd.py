@@ -81,8 +81,11 @@ DEFAULT_FORMS = {
     256: WsdForm(pre="bar+q", ows=1, slots=2, rc=128, scope=EP_SCOPE + "+c1024"),
     288: WsdForm(pre="bar+q", ows=1, slots=2, rc=96, scope=EP_SCOPE + "+c1024"),
 }
-META = ("seq_lens", "block_tables", "query_start_loc", "request_distribution", "positions", "dcp_rank",
-        "cos_sin_cache", "is_padding", "tp_rank")
+# the step prologue op's inputs (cos_sin_cache: the step's rotary rows [T, 64], gathered once in forward)
+PRO_META = ("seq_lens", "block_tables", "query_start_loc", "request_distribution", "dcp_rank", "cos_sin_cache",
+            "is_padding", "kv0", "idx0")
+# the call ops' step inputs (the prologue's plan leaves come in as the list "plan")
+META = ("seq_lens", "block_tables", "query_start_loc", "request_distribution", "dcp_rank", "is_padding", "tp_rank")
 # per-layer operands read in place (refswitch): caches, o_proj, shared expert, the next layer's qkv
 LISTS = ("kv", "idx", "sc", "o_w", "o_s", "w1s", "s1", "w2s", "s2", "wq", "sq")
 STACKS = ("qkt", "norms", "bias", "gate", "w13", "s13", "w2", "s2e")
@@ -164,14 +167,58 @@ class WsdCfg:
 
 
 def arg_names(c: WsdCfg) -> tuple:
-    return META + ("base", "qkv", "res") + LISTS + STACKS + (("moves",) if c.num_moves else ())
+    return META + ("plan", "base", "qkv", "res") + LISTS + STACKS + (("moves",) if c.num_moves else ())
+
+
+def _plan_meta(o, t, cos_sin):
+    from vllm_torchtpu.kernels.experimental.mkb import prologue as pro
+    return pro.StepMeta(seq_lens=o["seq_lens"], block_tables=o["block_tables"], query_start_loc=o["query_start_loc"],
+                        request_distribution=o["request_distribution"], positions=jnp.arange(t, dtype=I32),
+                        dcp_rank=o["dcp_rank"].reshape(-1)[:1].astype(I32), cos_sin_cache=cos_sin,
+                        is_padding=o["is_padding"])
+
+
+def _plan_cfg(c, kv0, idx0):
+    from vllm_torchtpu.kernels.experimental.mkb import prologue as pro
+    return pro.PrologueCfg(kv_cache=kv0, index_cache=idx0, dcp=4, topk=c.topk, decode_rows=c.decode_rows,
+                           dcp4=True, index_heads=2)
+
+
+def prologue_body(c: "WsdCfg"):
+    """The step prologue op's per-rank body (once per step, shared by every call): PRO_META -> the StepPlan's leaves
+    (0-d leaves as [1]). cos_sin_cache is the step's rotary rows, read at rows 0..T-1 (positions = arange): the same
+    values as the rotary cache at the step's positions. kv0 / idx0: one layer's caches (shapes only)."""
+    from vllm_torchtpu.kernels.experimental.mkb import prologue as pro
+
+    def body(*args):
+        o = dict(zip(PRO_META, args))
+        t = c.t
+        plan = pro.prologue(_plan_meta(o, t, o["cos_sin_cache"][:t]), T=t, cfg=_plan_cfg(c, o["kv0"], o["idx0"]))
+        return tuple(x.reshape(1) if x.ndim == 0 else x for x in jax.tree_util.tree_leaves(plan))
+
+    return body
+
+
+def _plan_struct(c: "WsdCfg", o, kv0, idx0):
+    """(treedef, leaf ShapeDtypeStructs) of the step plan at T = c.t for these step inputs (no compute)."""
+    from vllm_torchtpu.kernels.experimental.mkb import prologue as pro
+    sds = lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype)  # noqa: E731
+
+    def f(sl, bt, cu, dist, dr, pad, cs, kv0_, idx0_):
+        m = dict(seq_lens=sl, block_tables=bt, query_start_loc=cu, request_distribution=dist, dcp_rank=dr,
+                 is_padding=pad)
+        return pro.prologue(_plan_meta(m, c.t, cs), T=c.t, cfg=_plan_cfg(c, kv0_, idx0_))
+    shp = jax.eval_shape(f, *(sds(o[k]) for k in ("seq_lens", "block_tables", "query_start_loc",
+                                                  "request_distribution", "dcp_rank", "is_padding")),
+                         jax.ShapeDtypeStruct((c.t, 64), BF16), sds(kv0), sds(idx0))
+    leaves, tree = jax.tree_util.tree_flatten(shp)
+    return tree, leaves
 
 
 def call_body(c: WsdCfg, tab=None):
-    """The per-rank body: META + qkv, res + the call's cache lists + the stacks -> (qkv after the call's last layer,
-    residual, aux [max(1, A), T, H])."""
+    """The per-rank body: META + the step plan's leaves (the shared prologue op's outputs) + base, qkv, res + the
+    call's per-layer lists + the stacks -> (qkv after the call's last layer, residual, aux [max(1, A), T, H])."""
     from vllm_torchtpu.kernels.experimental.mkb import dcp4_layer, ws_dcp4
-    from vllm_torchtpu.kernels.experimental.mkb import prologue as pro
     from vllm_torchtpu.models.minimax_m3.mkb_ws import r3_arg
 
     names = arg_names(c)
@@ -187,15 +234,12 @@ def call_body(c: WsdCfg, tab=None):
         o_w, o_s = list(o["o_w"]), list(o["o_s"])
         me = (lax.axis_index(c.axis) if c.interpret else o["tp_rank"]).reshape(1).astype(I32)
         dcp_rank = o["dcp_rank"].reshape(-1)[:1].astype(I32)
-        pcfg = pro.PrologueCfg(kv_cache=kv[0], index_cache=idx[0], dcp=4, topk=c.topk, decode_rows=c.decode_rows,
-                               dcp4=True, index_heads=2)
-        # cos_sin_cache: the step's rotary rows (gathered once per step outside, forward), read at rows 0..T-1: the
-        # same values as the rotary cache at `positions`, without the [max_pos, 64] cache as an operand (a 128 MiB
-        # relayout per call, 259 MiB temp)
-        m = pro.StepMeta(seq_lens=o["seq_lens"], block_tables=o["block_tables"], query_start_loc=o["query_start_loc"],
-                         request_distribution=o["request_distribution"], positions=jnp.arange(t, dtype=I32),
-                         dcp_rank=dcp_rank, cos_sin_cache=o["cos_sin_cache"], is_padding=o["is_padding"])
-        plan = pro.prologue(m, T=t, cfg=pcfg)
+        # the step plan from the shared prologue op (its leaves; 0-d ones came as [1])
+        tree, shp = _plan_struct(c, o, kv[0], idx[0])
+        got = list(o["plan"])
+        if len(got) != len(shp):
+            raise ValueError(f"mkb ws_dcp4 T{t}: {len(got)} plan leaves, expected {len(shp)}")
+        plan = jax.tree_util.tree_unflatten(tree, [g.reshape(r.shape) for g, r in zip(got, shp)])
         valid = jnp.sum(jnp.logical_not(o["is_padding"].reshape(-1)[:t]).astype(I32))
         gate, w1s, w2 = o["gate"], list(o["w1s"]), o["w2"]
         ep = ws_dcp4.ep_stage_dcp4(
@@ -223,6 +267,41 @@ def call_body(c: WsdCfg, tab=None):
     return body
 
 
+def build_prologue_op(mesh, c: WsdCfg, n_leaves: int, name: str):
+    """The step prologue op of bucket c.t (one per step; its fake gives the plan leaves' static shapes at T = c.t)."""
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
+
+    body = prologue_body(c)
+
+    def fake(*a):
+        # never read the symbolic T (cos_sin_cache rows): a size read would guard the compile range's token dim
+        tsized = {"cos_sin_cache": (c.t, 64), "is_padding": (c.t,)}  # T-sized (maybe symbolic): the bucket's T
+        shapes = [jax.ShapeDtypeStruct(tsized[n] if n in tsized else tuple(int(d) for d in x.shape),
+                                       mb._jdt(x.dtype)) for n, x in zip(PRO_META, a)]
+        res = jax.eval_shape(body, *shapes)
+        return tuple(torch.empty(r.shape, dtype=mb._tdt(r.dtype), device=a[0].device) for r in res)
+
+    spec = P(c.axis)
+    return mb._jax_op(name, mesh, body, PRO_META, tuple(spec for _ in PRO_META),
+                      tuple(spec for _ in range(n_leaves)), fake, over={})
+
+
+def plan_leaf_count(c: WsdCfg) -> int:
+    """The step plan's leaf count (static per config: the run tables, DCP 4 and folded-head fields)."""
+    from vllm_torchtpu.kernels.experimental.mkb import prologue as pro
+    i32 = lambda *s_: jax.ShapeDtypeStruct(s_, I32)  # noqa: E731
+
+    def f(sl, bt, cu, dist, dr, pad, cs, kv0, idx0):
+        return pro.prologue(_plan_meta(dict(seq_lens=sl, block_tables=bt, query_start_loc=cu,
+                                            request_distribution=dist, dcp_rank=dr, is_padding=pad), c.t, cs),
+                            T=c.t, cfg=_plan_cfg(c, kv0, idx0))
+    ns = c.t // c.decode_rows  # a pure decode step: decode_rows rows per request
+    shp = jax.eval_shape(f, i32(ns), i32(ns, 64), i32(ns + 1), i32(3), i32(1), jax.ShapeDtypeStruct((c.t,), jnp.bool_),
+                         jax.ShapeDtypeStruct((c.t, 64), BF16), jax.ShapeDtypeStruct((256, 16, 4, 512), jnp.uint8),
+                         jax.ShapeDtypeStruct((256, 17, 4, 128), jnp.uint8))
+    return len(jax.tree_util.tree_leaves(shp))
+
+
 def build_op(mesh, c: WsdCfg, tab, name: str):
     from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
 
@@ -237,7 +316,7 @@ def build_op(mesh, c: WsdCfg, tab, name: str):
 
     spec = P(c.axis)
     return mb._jax_op(name, mesh, call_body(c, tab), names, tuple(spec for _ in names), (spec, spec, P(None, c.axis)),
-                      fake, list_names=LISTS, over={})
+                      fake, list_names=("plan",) + LISTS, over={})
 
 
 # ------------------------------------------------------------------------------------------------------ arming
@@ -395,11 +474,14 @@ def arm(inner: Any, layers: list, armed: Any, world: int, t0: float):
                 chunk=int(spec[0]) if spec else 1536, routed_scale=float(routed[0].routed_scaling_factor),
                 eps=float(ly0.post_attention_layernorm.variance_epsilon), topk=int(ly0.self_attn.msa_config[1]),
                 decode_rows=int(ly0.self_attn.decode_rows), h=int(ly0.post_attention_layernorm.weight.shape[0]))
+    pro_ops = {}  # T -> the step prologue op (once per step, shared by the calls)
     for b in buckets:  # one program per T, called once per span (base operand)
-        plan.ws_ops[b] = build_op(plan.mesh, WsdCfg(t=b, base=f0, aux_rows=aux, form=fm[b], **base), tab,
-                                  f"pallas::minimax_m3_mkb_wsd_t{b}")
+        cb = WsdCfg(t=b, base=f0, aux_rows=aux, form=fm[b], **base)
+        plan.ws_ops[b] = build_op(plan.mesh, cb, tab, f"pallas::minimax_m3_mkb_wsd_t{b}")
+        pro_ops[b] = build_prologue_op(plan.mesh, cb, plan_leaf_count(cb),
+                                                             f"pallas::minimax_m3_mkb_wsd_prologue_t{b}")
     plan.ws_cfg = {"first": f0, "layers": total, "spans": tuple(spans), "aux": aux, "moe": "ep", "kind": KIND,
-                   "num_moves": num_moves}
+                   "num_moves": num_moves, "prologue_ops": pro_ops}
     logger.warning("[mkb] MODE=ws ATTN_KIND=dcp4: layers %d..%d in %d calls of %d (periods of %d, one program) per "
                    "T %s, aux "
                    "after %s, EP %d experts / %d local / %d slots, %d moves, forms %s; armed in %.1f s", f0,
@@ -483,13 +565,17 @@ def forward(inner: Any, plan: Any, positions: torch.Tensor, hidden_states: torch
     # the step's rotary rows, once (the ops read rows 0..T-1; prologue's take at positions, mode clip)
     cache = attn0.rotary_emb._match_cos_sin_cache_dtype(qkv)
     cos_sin = cache.index_select(0, positions.reshape(-1).to(torch.int32).clamp(0, cache.shape[0] - 1))
-    meta = [md.seq_lens, md.block_tables, md.query_start_loc, md.request_distribution, positions, attn0.dcp_rank,
-            cos_sin, mega_moe._padding(t, positions.device), plan.tp_rank]
-    # the op by window (bound comparisons): plan.ws_ops[t] would hash the symbolic T and pin the token dim
-    op = None
+    pad = mega_moe._padding(t, positions.device)
+    # the ops by window (bound comparisons): plan.ws_ops[t] would hash the symbolic T and pin the token dim
+    op, pro_op = None, None
     for (lo, hi), b in zip(mb.ws_windows(), mb.ws_buckets()):
         if lo < t < hi:
-            op = plan.ws_ops[b]
+            op, pro_op = plan.ws_ops[b], plan.ws_cfg["prologue_ops"][b]
+    kv0 = attn0.kv_cache.kv_cache
+    leaves = list(pro_op(md.seq_lens, md.block_tables, md.query_start_loc, md.request_distribution, attn0.dcp_rank,
+                         cos_sin, pad, kv0, attn0.index_cache.kv_cache))
+    meta = [md.seq_lens, md.block_tables, md.query_start_loc, md.request_distribution, attn0.dcp_rank, pad,
+            plan.tp_rank, leaves]
     stacks = stack_operands(inner, plan)
     rows = plan.ws_cfg["aux"]
     for span in plan.ws_cfg["spans"]:

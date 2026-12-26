@@ -117,11 +117,14 @@ def _run(t, pad=16, seed=0):
                                                     ar="flat"),
                                groups=LOCAL, num_moves=0, refine=0, skip_padded=True, **kw)
             body_ws = mkb_wsd.call_body(c)
+            # the shared step prologue op (once per step): its plan leaves feed both calls
+            leaves = mkb_wsd.prologue_body(c)(sl, bt, cu, dist, dr, meta_ws[6], is_padding, Wl("kv", 0), Wl("idx", 0))
+            meta_call = (sl, bt, cu, dist, dr, is_padding, me.reshape(1, 1), list(leaves))
             for k in range(2):
                 span = (FIRST + 2 * k, FIRST + 2 * k + 1)
                 ls = [s - FIRST for s in span]
                 nx = [src(min(FIRST + l + 1, NDEC - 1)) for l in ls]  # the next decoder's qkv (the last: its own)
-                args = (*meta_ws, jnp.full((1,), span[0], I32), got_q, got_r, [Wl("kv", l) for l in ls],
+                args = (*meta_call, jnp.full((1,), span[0], I32), got_q, got_r, [Wl("kv", l) for l in ls],
                         [Wl("idx", l) for l in ls], [d[f"sc_{ls[0] // 2}"]], [Wl("o_w", l) for l in ls],
                         [Wl("o_s", l) for l in ls], [Wl("sh_w1", l) for l in ls], [Wl("sh_s1", l)[0] for l in ls],
                         [Wl("sh_w2", l) for l in ls], [Wl("sh_s2", l)[0] for l in ls],
