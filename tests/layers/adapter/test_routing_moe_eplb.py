@@ -17,13 +17,16 @@ import numpy as np
 import pytest
 import torch
 
+from vllm_torchtpu.layers.adapter import routing_moe_eplb as eplb
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.layers.adapter.routing_moe_eplb import (
+    ROW_ATTR,
     STREAMS_ATTR,
     counted_operands,
     keep_counts,
     new_counts,
     permute_router,
+    register_counts,
     router_expert_axis,
     schedule,
     swap_plan,
@@ -135,15 +138,18 @@ def test_router_without_an_expert_axis_is_refused():
 
 @pytest.mark.parametrize("rows", [1, 2])
 def test_counts_round_trip_through_the_op(rows):
-    """A balanced layer hands its counts to the op and stores what the op
-    returns after its rows; any other layer passes nothing through."""
+    """A balanced layer hands its counts and its first row in them to the op
+    and stores what the op returns after its rows; any other layer passes
+    nothing through."""
     layer = torch.nn.Module()
+    layer.global_num_experts = 256
     assert counted_operands(layer) == ()
     out = torch.ones(3)
     assert keep_counts(layer, out) is out
-    layer.register_buffer(STREAMS_ATTR, new_counts(256, "cpu"))
-    (counts,) = counted_operands(layer)
+    register_counts(layer, new_counts(256, "cpu"), 0)
+    counts, row = counted_operands(layer)
     assert counts is getattr(layer, STREAMS_ATTR)
+    assert row.dtype == torch.int32 and row.tolist() == [0]
     results = tuple(torch.full((3,), float(i)) for i in range(rows))
     got = keep_counts(layer, (*results, counts + 1))
     assert torch.equal(
@@ -153,3 +159,68 @@ def test_counts_round_trip_through_the_op(rows):
         assert got is results[0]
     else:
         assert got == results
+
+
+def _entries(experts, models):
+    """A balanced layer of `experts` per entry of `models` (its model)."""
+    entries = []
+    for model in models:
+        layer = torch.nn.Module()
+        layer.global_num_experts = experts
+        layer.w13_weight = torch.nn.Parameter(torch.zeros(1), requires_grad=False)
+        register_counts(layer, new_counts(experts, "cpu"), 0)
+        entries.append(
+            eplb._Layer(
+                layer=layer,
+                gate=None,
+                gate_axis=0,
+                model=model,
+                row=0,
+                slot_expert=np.arange(experts),
+                load=np.zeros((2, experts)),
+                last_counts=np.zeros((2, experts), np.int64),
+            )
+        )
+    return entries
+
+
+def test_a_models_layers_share_one_counts_buffer(monkeypatch):
+    """The ops thread one buffer through a model's forward: every balanced
+    layer of a model counts in its own rows of the model's buffer."""
+    entries = _entries(256, (0, 0, 0, 1))
+    monkeypatch.setattr(eplb, "_layers", entries)
+    eplb._share_counts()
+    counts = [getattr(e.layer, STREAMS_ATTR) for e in entries]
+    assert counts[0] is counts[1] is counts[2] and counts[3] is not counts[0]
+    assert tuple(counts[0].shape) == (12, 128) and tuple(counts[3].shape) == (4, 128)
+    assert [e.row for e in entries] == [0, 4, 8, 0]
+    assert [int(getattr(e.layer, ROW_ATTR)) for e in entries] == [0, 4, 8, 0]
+
+
+def test_counts_follow_their_experts_and_read_per_layer(monkeypatch):
+    """_permute_counts renumbers only the moved layer's rows, both kinds;
+    _read_counts reads each layer's [2, experts] from its rows."""
+    experts = 256
+    entries = _entries(experts, (0, 0, 0))
+    monkeypatch.setattr(eplb, "_layers", entries)
+    monkeypatch.setattr(eplb, "synchronize_tensors", lambda *a, **k: None)
+    eplb._share_counts()
+    counts = getattr(entries[0].layer, STREAMS_ATTR)
+    counts.copy_(torch.arange(counts.numel(), dtype=torch.int32).view(counts.shape))
+    before = eplb._read_counts()
+    assert before.shape == (3, 2, experts)
+    np.testing.assert_array_equal(before.reshape(-1), np.arange(counts.numel()))
+    order = np.random.default_rng(3).permutation(experts)
+    eplb._permute_counts([(entries[1], order)])
+    after = eplb._read_counts()
+    np.testing.assert_array_equal(after[[0, 2]], before[[0, 2]])
+    np.testing.assert_array_equal(after[1], before[1][:, order])
+
+
+def test_counts_rows_past_the_buffer_are_refused():
+    layer = torch.nn.Module()
+    layer.global_num_experts = 256
+    register_counts(layer, new_counts(256, "cpu", layers=2), 4)
+    for row in (6, 2):
+        with pytest.raises(ValueError, match="buffer of 8 rows"):
+            register_counts(layer, new_counts(256, "cpu", layers=2), row)

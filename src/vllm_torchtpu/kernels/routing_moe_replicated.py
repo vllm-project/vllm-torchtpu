@@ -372,22 +372,16 @@ def _hbm_outputs_kernel(body, shard_ref, a_ref, b_ref, *refs):
         c.wait()
 
 
-def _counting_kernel(body, shard_ref, a_ref, b_ref, counts_in, *refs):
-    """`_hbm_outputs_kernel` whose last output is `counts_in` with one added
-    in its first rows, one lane per expert, for every expert with a pick.
-    A new buffer, not `counts_in` in place: an aliased input that the caller
-    does not donate costs XLA a copy of it before the kernel."""
+def _counting_kernel(body, shard_ref, a_ref, b_ref, row_ref, counts_in, *refs):
+    """`_hbm_outputs_kernel` whose last output is `counts_in` (aliased: the
+    same buffer) with one added in its rows from row_ref[0] on, one lane per
+    expert, for every expert with a pick."""
+    del counts_in  # The same buffer as the last output.
     outputs, counts_out = refs[:4], refs[4]
     vmem, counts, sems = refs[5:9], refs[9], refs[10]
-    rows = counts.shape[0]
-    fetch = pltpu.make_async_copy(counts_in.at[:rows], counts, sems.at[4])
+    mine = counts_out.at[pl.ds(row_ref[0], counts.shape[0])]
+    fetch = pltpu.make_async_copy(mine, counts, sems.at[4])
     fetch.start()
-    copies = []
-    if counts_in.shape[0] > rows:
-        copies.append(
-            pltpu.make_async_copy(counts_in.at[rows:], counts_out.at[rows:], sems.at[5])
-        )
-        copies[-1].start()
     body(shard_ref, a_ref, b_ref, *vmem)
     fetch.wait()
     # vmem[0]: the group sizes, [rows, LANES] over the experts.
@@ -396,11 +390,32 @@ def _counting_kernel(body, shard_ref, a_ref, b_ref, counts_in, *refs):
         pltpu.make_async_copy(v, o, sems.at[i])
         for i, (v, o) in enumerate(zip(vmem, outputs, strict=True))
     ]
-    out.append(pltpu.make_async_copy(counts, counts_out.at[:rows], sems.at[4]))
+    out.append(pltpu.make_async_copy(counts, mine, sems.at[4]))
     for c in out:
         c.start()
-    for c in out + copies:
+    for c in out:
         c.wait()
+
+
+def _check_counts(counts: jax.Array, num_experts: int) -> None:
+    if (
+        num_experts % LANES
+        or counts.ndim != 2
+        or counts.shape[1] != LANES
+        or counts.shape[0] < num_experts // LANES
+        or counts.dtype != jnp.int32
+    ):
+        raise ValueError(
+            f"counts {counts.dtype}{counts.shape} need {num_experts} experts "
+            "in whole int32 lane rows"
+        )
+
+
+def _counts_row(counts_row: jax.Array | None) -> jax.Array:
+    """The first counts row a call adds to, as a [1] int32 operand."""
+    if counts_row is None:
+        return jnp.zeros((1,), jnp.int32)
+    return jnp.reshape(counts_row, (1,)).astype(jnp.int32)
 
 
 def _dispatch_call(
@@ -416,6 +431,7 @@ def _dispatch_call(
     split: int,
     interpret: bool,
     counts: jax.Array | None = None,
+    counts_row: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
     """The dispatch kernel with `body`(shard_ref, a_ref, b_ref, outputs...)
     and its outputs reshaped as `dispatch_metadata` returns them, then with
@@ -453,24 +469,17 @@ def _dispatch_call(
         kernel = functools.partial(_hbm_outputs_kernel, body)
         scratch.append(pltpu.SemaphoreType.DMA((len(out_shape),)))
     else:
-        if (
-            num_experts % LANES
-            or counts.ndim != 2
-            or counts.shape[1] != LANES
-            or counts.shape[0] < num_experts // LANES
-            or counts.dtype != jnp.int32
-        ):
-            raise ValueError(
-                f"counts {counts.dtype}{counts.shape} need {num_experts} experts "
-                "in whole int32 lane rows"
-            )
+        _check_counts(counts, num_experts)
         kernel = functools.partial(_counting_kernel, body)
-        in_specs.append(pl.BlockSpec(memory_space=pl.ANY))
-        operands.append(counts)
+        in_specs += [
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pl.ANY),
+        ]
+        operands += [_counts_row(counts_row), counts]
         out_shape = (*out_shape, jax.ShapeDtypeStruct(counts.shape, jnp.int32))
         scratch += [
             pltpu.VMEM(out_shape[0].shape, jnp.int32),
-            pltpu.SemaphoreType.DMA((6,)),
+            pltpu.SemaphoreType.DMA((5,)),
         ]
     outs = pl.pallas_call(
         kernel,
@@ -478,6 +487,9 @@ def _dispatch_call(
         in_specs=in_specs,
         out_specs=[pl.BlockSpec(memory_space=pl.ANY)] * len(out_shape),
         scratch_shapes=scratch,
+        # The counts in place: no copy of them when the caller donates them,
+        # or when they come from the previous layer's call (`dispatch_metadata`).
+        input_output_aliases={} if counts is None else {4: 4},
         name="routing_moe_dispatch",
         interpret=interpret,
     )(*operands)
@@ -505,6 +517,7 @@ def dispatch_metadata(
     split: int = 1,
     interpret: bool = False,
     counts: jax.Array | None = None,
+    counts_row: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
     """The arrays tokamax's routing MoE builds before and after routing_gmm.
 
@@ -525,10 +538,12 @@ def dispatch_metadata(
 
     scatter and gather hold T*K rows, then zeros.
 
-    With `counts` int32 [R, 128], R >= E / 128 (E a multiple of 128), also
-    returns counts with one added in its first E / 128 rows, one lane per
-    expert, for each expert with a pick (routing_moe_eplb counts the experts
-    a call streams).
+    With `counts` int32 [R, 128] (E a multiple of 128), also returns counts
+    with one added in its E / 128 rows from `counts_row` (int32 [1], default
+    0) on, one lane per expert, for each expert with a pick (routing_moe_eplb
+    counts the experts a call streams). The kernel updates them in place:
+    every layer can thread one buffer through its calls, with no copy
+    between them.
 
     ``interpret`` runs the kernel on the host, for tests without a TPU.
     """
@@ -545,6 +560,7 @@ def dispatch_metadata(
         split=split,
         interpret=interpret,
         counts=counts,
+        counts_row=counts_row,
     )
 
 
@@ -576,6 +592,7 @@ def routed_dispatch_metadata(
     weights_dtype=jnp.bfloat16,
     interpret: bool = False,
     counts: jax.Array | None = None,
+    counts_row: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
     """`dispatch_metadata` of the router's picks, routed in the same kernel.
 
@@ -603,6 +620,7 @@ def routed_dispatch_metadata(
         split=split,
         interpret=interpret,
         counts=counts,
+        counts_row=counts_row,
     )
 
 
@@ -1289,14 +1307,13 @@ def _routed_front_kernel(
     instead of exchanging row counts with every peer: the staged gather that
     consumes the rows opens with its own barrier. Rows of peers that pass the
     barrier while this device routes and packs count on `recv_sem`, held for
-    the whole kernel. With `counting`, the counts input comes back as the
-    last output with one added per picked expert in its first rows
-    (`dispatch_metadata`)."""
-    counts_in = refs[0] if counting else None
-    refs = refs[1:] if counting else refs
+    the whole kernel. With `counting`, the counts ref (an input) gets one
+    added in place per picked expert in its rows from the row ref's first
+    entry on (`dispatch_metadata`)."""
+    counts_row_ref, counts_ref = refs[:2] if counting else (None, None)
+    refs = refs[2:] if counting else refs
     rows_hbm, records_hbm, x_compact_hbm = refs[:3]
-    counts_out = refs[3] if counting else None
-    refs = refs[4:] if counting else refs[3:]
+    refs = refs[3:]
     metadata_ref, logits_ref, padding_ref, dispatch_vmem, dispatch_smem = refs[:5]
     x_vmem, sems, recv_sem = refs[-3:]
     counts_vmem = refs[5] if counting else None
@@ -1308,16 +1325,8 @@ def _routed_front_kernel(
         pltpu.make_async_copy(padding_hbm, padding_ref, sems.at[1]),
     ]
     if counting:
-        rows = counts_vmem.shape[0]
-        started.append(
-            pltpu.make_async_copy(counts_in.at[:rows], counts_vmem, sems.at[2])
-        )
-        if counts_in.shape[0] > rows:
-            started.append(
-                pltpu.make_async_copy(
-                    counts_in.at[rows:], counts_out.at[rows:], sems.at[3]
-                )
-            )
+        mine = counts_ref.at[pl.ds(counts_row_ref[0], counts_vmem.shape[0])]
+        started.append(pltpu.make_async_copy(mine, counts_vmem, sems.at[2]))
     for copy in started:
         copy.start()
     # x comes in behind the router's operands, before the first expert
@@ -1345,9 +1354,7 @@ def _routed_front_kernel(
     if counting:
         # dispatch_vmem[0]: the group sizes, [rows, LANES] over the experts.
         counts_vmem[...] += (dispatch_vmem[0][...] > 0).astype(jnp.int32)
-        copies.append(
-            pltpu.make_async_copy(counts_vmem, counts_out.at[:rows], sems.at[5])
-        )
+        copies.append(pltpu.make_async_copy(counts_vmem, mine, sems.at[5]))
     for copy in copies:
         copy.start()
     for copy in copies:
@@ -1432,6 +1439,7 @@ def _routed_front(
     tokens_per_rank: int,
     split: int,
     counts: jax.Array | None,
+    counts_row: jax.Array | None = None,
 ):
     """`_routed_front_kernel` on this rank's tokens x [T, H], router logits
     [T, E] and padding mask [T]: (routing_gmm's output rows, their spec, the
@@ -1536,9 +1544,15 @@ def _routed_front(
         ),
         weights,
     ]
+    # Updated in place (`dispatch_metadata`).
     if counts is not None:
-        out_type.append(pltpu.HBM(counts.shape, counts.dtype))
-        operands.append(pltpu.with_memory_space_constraint(counts, pltpu.HBM))
+        _check_counts(counts, num_experts)
+    counts_ref = None if counts is None else jax.new_ref(counts, memory_space=pltpu.HBM)
+    if counts_ref is not None:
+        operands += [
+            pltpu.with_memory_space_constraint(_counts_row(counts_row), pltpu.SMEM),
+            counts_ref,
+        ]
     outs = pl.kernel(
         functools.partial(
             _routed_front_kernel,
@@ -1565,7 +1579,12 @@ def _routed_front(
         metadata=gmm_cfg.kernel_metadata,
     )(*operands)
     rows, records = outs[0], outs[1].reshape(-1)
-    return rows, gmm_cfg.out.spec, records, (outs[3] if counts is not None else None)
+    return (
+        rows,
+        gmm_cfg.out.spec,
+        records,
+        None if counts_ref is None else jax.freeze(counts_ref),
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1595,6 +1614,7 @@ def _replicated_moe_local(
     shared: tuple = (),
     norm_eps: float | None = None,
     counts: jax.Array | None = None,
+    counts_row: jax.Array | None = None,
     fused_front: bool = True,
 ):
     """tokamax's per-device routing MoE (modular._routing_moe_local) for
@@ -1612,10 +1632,10 @@ def _replicated_moe_local(
     the replicated shared expert's weights stream beside the staged gather,
     and the result is routed + gated shared expert; with the residual and the
     next layer's input norm weight after them and `norm_eps`, that layer's
-    input (`_shared_expert_side`). With `counts` (`dispatch_metadata`), the
-    counts the dispatch kernel updated follow the result. With `router` and
-    `fused_front`, input_pack, the dispatch and routing_gmm run as one kernel
-    where they can (`_routed_front`).
+    input (`_shared_expert_side`). With `counts` and `counts_row`
+    (`dispatch_metadata`), the counts the dispatch kernel updated follow the
+    result. With `router` and `fused_front`, input_pack, the dispatch and
+    routing_gmm run as one kernel where they can (`_routed_front`).
     """
     num_tokens = x.shape[0]
     topk = b.shape[1] if router is None else router.topk
@@ -1648,6 +1668,7 @@ def _replicated_moe_local(
             tokens_per_rank=tokens_per_rank,
             split=split,
             counts=counts,
+            counts_row=counts_row,
         )
     if front is not None:
         rows, rows_spec, records, updated_counts = front
@@ -1662,6 +1683,7 @@ def _replicated_moe_local(
                 tokens_per_rank=tokens_per_rank,
                 split=split,
                 counts=counts,
+                counts_row=counts_row,
             )
         else:
             metadata = routed_dispatch_metadata(
@@ -1673,6 +1695,7 @@ def _replicated_moe_local(
                 split=split,
                 weights_dtype=router.weights_dtype,
                 counts=counts,
+                counts_row=counts_row,
             )
         group_sizes, scatter, gather, records = metadata[:4]
         updated_counts = metadata[4] if counts is not None else None
@@ -1761,6 +1784,7 @@ def routing_moe(
     shared: tuple = (),
     norm_eps: float | None = None,
     counts: jax.Array | None = None,
+    counts_row: jax.Array | None = None,
     fused_front: bool = True,
 ):
     """tk_modular.routing_moe for replicated tokens with remote scatter, on
@@ -1775,7 +1799,8 @@ def routing_moe(
     every rank (`_replicated_moe_local`); with norm_eps, returns (residual,
     normed rows) of the next layer's input norm (`_shared_expert_side`).
     counts: int32 [R, 128], the same on every rank; returned after the result
-    with one added for each expert a token picked (`dispatch_metadata`).
+    with one added for each expert a token picked in its rows from
+    `counts_row` (int32 [1]) on (`dispatch_metadata`).
     fused_front: see `_replicated_moe_local`."""
     topk = topk_ids.shape[1] if router is None else router.topk
     moe_spec = tk_moe_spec.RoutingMoESpec.create(
@@ -1808,7 +1833,7 @@ def routing_moe(
     if plan.gmm_plan is not None and plan.gmm_plan.live_group_walk:
         raise ValueError("routing_moe_replicated does not support live_group_walk")
 
-    counted = () if counts is None else (counts,)
+    counted = () if counts is None else (counts, _counts_row(counts_row))
 
     def local(x, a, b, w1, w2, w1_scale, w2_scale, ep_shard_idx, *rest):
         return _replicated_moe_local(
@@ -1827,11 +1852,12 @@ def routing_moe(
             shared=rest[: len(shared)],
             norm_eps=norm_eps,
             counts=rest[len(shared)] if counted else None,
+            counts_row=rest[len(shared) + 1] if counted else None,
             fused_front=fused_front,
         )
 
     out_specs = (moe_spec.out_pspec,) if norm_eps is None else (moe_spec.out_pspec,) * 2
-    out_specs += (jax.sharding.PartitionSpec(),) * len(counted)
+    out_specs += (jax.sharding.PartitionSpec(),) * bool(counted)
     return jax.shard_map(
         local,
         mesh=mesh,

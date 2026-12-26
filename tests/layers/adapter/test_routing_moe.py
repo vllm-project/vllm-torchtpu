@@ -1043,8 +1043,8 @@ def _put_weights(mesh, spec, split, operands):
 @pytest.mark.parametrize("shared", [None, "shared", "shared_norm"])
 def test_counted_op_takes_and_returns_the_counts(shared):
     """torch_tpu builds the op's schema from the exported function's
-    signature: the counted op takes the counts right after ep_shard_idx and
-    returns them after the rows."""
+    signature: the counted op takes the counts and the layer's first row in
+    them right after ep_shard_idx and returns the counts after the rows."""
     from vllm_torchtpu.kernels import routing_moe_replicated
 
     mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: 2})
@@ -1059,7 +1059,10 @@ def test_counted_op_takes_and_returns_the_counts(shared):
         bridge._moe_fn(mesh, spec, True, None, count_streams=True, **kw)
     )
     names = list(plain.parameters)
-    names.insert(bridge._COUNTS_POSITION, "eplb_counts")
+    names[bridge._COUNTS_POSITION : bridge._COUNTS_POSITION] = [
+        "eplb_counts",
+        "eplb_row",
+    ]
     assert list(counted.parameters) == names
     assert names[bridge._COUNTS_POSITION - 1] == "ep_shard_idx"
     assert all(p.annotation is jax.Array for p in counted.parameters.values())
@@ -1068,13 +1071,28 @@ def test_counted_op_takes_and_returns_the_counts(shared):
     assert counted.return_annotation == tuple[(*rows, jax.Array)]
 
 
+@pytest.mark.parametrize(
+    "ep,split,local", [(32, 2, 16), (8, 2, 4), (8, 4, 2), (4, 1, 8)]
+)
+def test_first_slices_are_the_first_slots_of_each_group(ep, split, local):
+    """The token-sharded counted op reads each expert's first slice's rows as
+    a static slice of the slices' group sizes: `_slice_table` must put every
+    expert's first slice in the first split * local slots of its group's
+    block, in expert order."""
+    table = bridge._slice_table(None, local, ep, split)
+    slots = np.arange(ep * local * split)
+    first = slots.reshape(ep // split, split, -1)[:, 0].reshape(-1)
+    np.testing.assert_array_equal(first, [t[0] for t in table])
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("split", [1, 2], ids=["whole", "split2"])
 @pytest.mark.parametrize("rows", [2, 64], ids=["one_hot", "counted"])
 def test_counted_sharded_op_adds_row_tiles(two_devices, split, rows):
     """The token-sharded op with count_streams: the same rows as the op
-    without, and the counts with every rank's row tiles per whole expert
-    added in the prefill half."""
+    without, and the counts (two layers', the call's the second) with every
+    rank's row tiles per whole expert added in the second layer's prefill
+    half, the rest untouched."""
     # Counts come in whole lane rows of experts.
     ep, local, hidden, inter, topk = 2, 64, 256, 256, 2
     rng = np.random.default_rng(5)
@@ -1094,11 +1112,13 @@ def test_counted_sharded_op_adds_row_tiles(two_devices, split, rows):
         *w,
         shard_idx,
     )
-    counts = rng.integers(0, 100, (2 * ep * local // 128, 128)).astype(np.int32)
+    layer_rows = 2 * ep * local // 128
+    counts = rng.integers(0, 100, (2 * layer_rows, 128)).astype(np.int32)
+    row = np.array([layer_rows], np.int32)
     plain = jax.jit(bridge._moe_fn(mesh, spec, True, None, split=split))(*args)
     out, updated = jax.jit(
         bridge._moe_fn(mesh, spec, True, None, split=split, count_streams=True)
-    )(*args, put(counts, PartitionSpec()))
+    )(*args, put(counts, PartitionSpec()), put(row, PartitionSpec()))
     np.testing.assert_array_equal(
         np.asarray(out, np.float32), np.asarray(plain, np.float32)
     )
@@ -1112,8 +1132,8 @@ def test_counted_sharded_op_adds_row_tiles(two_devices, split, rows):
     )
     tile = plan.gmm_plan.tile_m or inter // split // 16
     rows_per_expert = np.bincount(ids.reshape(-1), minlength=ep * local)
-    want = counts.reshape(2, -1).copy()
-    want[1] += -(-rows_per_expert // tile)
+    want = counts.reshape(2, 2, -1).copy()
+    want[1, 1] += -(-rows_per_expert // tile)
     np.testing.assert_array_equal(np.asarray(updated), want.reshape(counts.shape))
 
 
@@ -1121,8 +1141,9 @@ def test_counted_sharded_op_adds_row_tiles(two_devices, split, rows):
 @pytest.mark.parametrize("split", [1, 2], ids=["whole", "split2"])
 def test_counted_routed_op_adds_picked_experts(two_devices, split):
     """The routing op with count_streams: the same rows as without, and the
-    counts with one added in the decode half per expert a real (unpadded)
-    token picked."""
+    counts (two layers', the call's the second) with one added in the second
+    layer's decode half per expert a real (unpadded) token picked, the rest
+    untouched."""
     from vllm_torchtpu.kernels import routing_moe_replicated
 
     # The dispatch kernel counts whole lane rows of experts.
@@ -1144,21 +1165,25 @@ def test_counted_routed_op_adds_picked_experts(two_devices, split):
         *w,
         shard_idx,
     )
-    counts = rng.integers(0, 100, (2 * ep * local // 128, 128)).astype(np.int32)
+    layer_rows = 2 * ep * local // 128
+    counts = rng.integers(0, 100, (2 * layer_rows, 128)).astype(np.int32)
+    row = np.array([layer_rows], np.int32)
     routed = bridge._moe_fn(mesh, spec, True, None, split=split, router=router)
     plain = jax.jit(routed)(*args)
     counted = bridge._moe_fn(
         mesh, spec, True, None, split=split, router=router, count_streams=True
     )
-    out, updated = jax.jit(counted)(*args, put(counts, PartitionSpec()))
+    out, updated = jax.jit(counted)(
+        *args, put(counts, PartitionSpec()), put(row, PartitionSpec())
+    )
     np.testing.assert_array_equal(
         np.asarray(out, np.float32), np.asarray(plain, np.float32)
     )
     _, ids = jax.jit(lambda lg, pad: bridge._route_in_op(lg, pad, router, mesh))(
         put(logits, spec.act_pspec), put(padding, spec.act_pspec)
     )
-    want = counts.reshape(2, -1).copy()
-    want[0, np.unique(np.asarray(ids)[~padding])] += 1
+    want = counts.reshape(2, 2, -1).copy()
+    want[1, 0, np.unique(np.asarray(ids)[~padding])] += 1
     np.testing.assert_array_equal(np.asarray(updated), want.reshape(counts.shape))
 
 
@@ -1226,7 +1251,9 @@ def test_fused_front_matches_the_separate_kernels_bitwise(
         intermediate_size=inter // split,
         split=split,
     )
-    counts = rng.integers(0, 100, (2 * ep * local // 128, 128)).astype(np.int32)
+    # Two layers' counts, the call's the second.
+    layer_rows = 2 * ep * local // 128
+    counts = rng.integers(0, 100, (2 * layer_rows, 128)).astype(np.int32)
     args = (
         put(x, spec.act_pspec),
         put(logits, spec.act_pspec),
@@ -1235,7 +1262,8 @@ def test_fused_front_matches_the_separate_kernels_bitwise(
         shard_idx,
     )
     if counted:
-        args += (put(counts, PartitionSpec()),)
+        row = np.array([layer_rows], np.int32)
+        args += (put(counts, PartitionSpec()), put(row, PartitionSpec()))
 
     def op(fused_front):
         def run(*a):
@@ -1248,6 +1276,7 @@ def test_fused_front_matches_the_separate_kernels_bitwise(
                 split=split,
                 router=router,
                 counts=a[8] if counted else None,
+                counts_row=a[9] if counted else None,
                 fused_front=fused_front,
             )
 
@@ -1259,7 +1288,9 @@ def test_fused_front_matches_the_separate_kernels_bitwise(
     got, want = fused(*args), separate(*args)
     if counted:
         np.testing.assert_array_equal(np.asarray(got[1]), np.asarray(want[1]))
-        assert not np.array_equal(np.asarray(got[1]), counts)
+        updated = np.asarray(got[1])
+        np.testing.assert_array_equal(updated[:layer_rows], counts[:layer_rows])
+        assert not np.array_equal(updated[layer_rows:], counts[layer_rows:])
         got, want = got[0], want[0]
     got, want = np.asarray(got, np.float32), np.asarray(want, np.float32)
     np.testing.assert_array_equal(got[padding], 0.0)

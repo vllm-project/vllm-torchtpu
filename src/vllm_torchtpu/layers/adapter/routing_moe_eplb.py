@@ -53,11 +53,16 @@ from vllm_torchtpu.utils import synchronize_device, synchronize_tensors
 
 logger = init_logger(__name__)
 
-# The buffer a balanced layer counts its load in: int32, [2, experts] viewed
-# as whole 128-lane rows (`new_counts`), entry [kind, k] the weight slices the
-# device group of kernel slot k streamed for the expert in it, over
-# replicated-token (decode) calls (kind 0) and token-sharded calls (kind 1).
+# The buffer a balanced layer counts its load in: int32 whole 128-lane rows
+# (`new_counts`), the layer's [2, experts] from its first row (ROW_ATTR) on,
+# entry [kind, k] the weight slices the device group of kernel slot k streamed
+# for the expert in it, over replicated-token (decode) calls (kind 0) and
+# token-sharded calls (kind 1). Every balanced layer of a model shares one
+# buffer (`setup`): the ops update it in place, so a forward threads it
+# through its layers and writes it back once, not once per layer.
 STREAMS_ATTR = "_routing_moe_eplb_streams"
+# int32 [1]: the layer's first row in STREAMS_ATTR.
+ROW_ATTR = "_routing_moe_eplb_row"
 # Lanes of a counts row: the dispatch kernel updates them in place, one lane
 # per expert, so the buffer needs no relayout on the way in or out.
 _LANES = 128
@@ -109,6 +114,10 @@ class _Layer:
     layer: torch.nn.Module
     gate: torch.nn.Module
     gate_axis: int
+    # The index of the layer's model among setup's models.
+    model: int
+    # The layer's first row in its counts (ROW_ATTR, kept on the host).
+    row: int
     # Entry k: the checkpoint expert in kernel slot k.
     slot_expert: np.ndarray
     load: np.ndarray
@@ -197,18 +206,44 @@ def schedule(swaps, groups: int, per_group: int, masks: tuple[int, ...]):
     return np.stack(slots), np.stack(active)
 
 
-def new_counts(experts: int, device) -> torch.Tensor:
-    """A layer's zero counts (`STREAMS_ATTR`) for `experts`, a multiple of
-    128."""
-    return torch.zeros(2 * experts // _LANES, _LANES, dtype=torch.int32, device=device)
+def layer_rows(experts: int) -> int:
+    """The counts rows of a layer of `experts`, a multiple of 128."""
+    return 2 * experts // _LANES
+
+
+def new_counts(experts: int, device, layers: int = 1) -> torch.Tensor:
+    """Zero counts (`STREAMS_ATTR`) for `layers` layers of `experts`."""
+    return torch.zeros(
+        layers * layer_rows(experts), _LANES, dtype=torch.int32, device=device
+    )
+
+
+def register_counts(layer, counts: torch.Tensor, row: int) -> None:
+    """Count the layer's load in `counts` from row `row` on."""
+    # The kernels address the rows from a traced operand: a row past the
+    # buffer would be a DMA out of it, not an error. The token-sharded op
+    # also needs whole layers' rows (routing_moe `_moe_fn`).
+    rows = layer_rows(layer.global_num_experts)
+    if row < 0 or row % rows or row + rows > counts.shape[0]:
+        raise ValueError(
+            f"counts rows {row}.. of a {layer.global_num_experts}-expert layer "
+            f"are not a whole layer's rows of a buffer of {counts.shape[0]} rows"
+        )
+    layer.register_buffer(STREAMS_ATTR, counts, persistent=False)
+    layer.register_buffer(
+        ROW_ATTR,
+        torch.tensor([row], dtype=torch.int32, device=counts.device),
+        persistent=False,
+    )
 
 
 def counted_operands(layer) -> tuple[torch.Tensor, ...]:
     """The operands a balanced layer's routing MoE op takes after
-    ep_shard_idx: its counts, which the op returns updated after its result
-    (routing_moe `_counted`); none for a layer that is not balanced."""
+    ep_shard_idx: its counts and its first row in them; the op returns the
+    counts updated after its result (routing_moe `_counted`). None for a
+    layer that is not balanced."""
     counts = getattr(layer, STREAMS_ATTR, None)
-    return () if counts is None else (counts,)
+    return () if counts is None else (counts, getattr(layer, ROW_ATTR))
 
 
 def keep_counts(layer, out):
@@ -239,7 +274,7 @@ def setup(models) -> None:
 
     seen = set()
 
-    for model in models:
+    for index, model in enumerate(models):
         if model is None:
             continue
         for runner in model.modules():
@@ -255,7 +290,8 @@ def setup(models) -> None:
                 )
             experts = layer.global_num_experts
             if _layers and experts != _layers[0].layer.global_num_experts:
-                # The counts are read as one stacked copy (`_read_counts`).
+                # A model's layers share one counts buffer, layer_rows(experts)
+                # rows each (`_share_counts`).
                 raise ValueError(
                     f"TPU_ROUTING_MOE_EPLB_STEPS: {layer.layer_name} has {experts} "
                     f"experts, {_layers[0].layer.layer_name} "
@@ -267,6 +303,8 @@ def setup(models) -> None:
                     layer=layer,
                     gate=runner.gate,
                     gate_axis=gate_axis,
+                    model=index,
+                    row=0,
                     slot_expert=np.arange(experts),
                     load=np.zeros((2, experts)),
                     last_counts=np.zeros((2, experts), np.int64),
@@ -278,14 +316,18 @@ def setup(models) -> None:
             envs.TPU_ROUTING_MOE_EPLB_STEPS,
         )
     else:
+        _share_counts()
         # Compile the swap of every group pairing and the router permutation
         # now, and run each pairing's trade of two slots there and back, so
         # every collective runs before serving.
         groups, masks = routing_moe.swap_groups(_layers[0].layer)
         per = _layers[0].layer.global_num_experts // groups
         trades = [(0, mask * per) for mask in masks]
-        _apply(_layers[0], trades)
-        _apply(_layers[0], trades[::-1])
+        _permute_counts([(_layers[0], _apply(_layers[0], trades))])
+        _permute_counts([(_layers[0], _apply(_layers[0], trades[::-1]))])
+        # Each model's buffer has its own shape: compile every renumbering too.
+        firsts = {e.model: e for e in reversed(_layers)}.values()
+        _permute_counts([(e, np.arange(e.layer.global_num_experts)) for e in firsts])
         logger.info(
             "Routing MoE expert balancing: %d layers, after %d steps then at "
             "doubling intervals, up to %d swaps per layer",
@@ -295,7 +337,45 @@ def setup(models) -> None:
         )
 
 
-def _apply(entry: _Layer, swaps) -> None:
+def _share_counts() -> None:
+    """One counts buffer per model for all its balanced layers, before the
+    forward is compiled."""
+    for model in sorted({e.model for e in _layers}):
+        entries = [e for e in _layers if e.model == model]
+        experts = entries[0].layer.global_num_experts
+        counts = new_counts(experts, entries[0].layer.w13_weight.device, len(entries))
+        for i, entry in enumerate(entries):
+            entry.row = i * layer_rows(experts)
+            register_counts(entry.layer, counts, entry.row)
+
+
+def _counts_of(entry: _Layer) -> tuple[torch.Tensor, int]:
+    """The entry's counts buffer and its first row in it."""
+    return getattr(entry.layer, STREAMS_ATTR), entry.row
+
+
+def _permute_counts(moves) -> None:
+    """Renumber the counts of each (entry, order) of `moves` as `_apply`
+    renumbered its experts: one gather per buffer."""
+    by_buffer: dict[int, tuple[torch.Tensor, np.ndarray]] = {}
+    for entry, order in moves:
+        counts, row = _counts_of(entry)
+        if id(counts) not in by_buffer:
+            by_buffer[id(counts)] = (counts, np.arange(counts.numel()))
+        index = by_buffer[id(counts)][1]
+        experts = entry.layer.global_num_experts
+        start = row * _LANES
+        segment = index[start : start + 2 * experts].reshape(2, experts)
+        segment[:] = segment[:, order]
+    for counts, index in by_buffer.values():
+        moved = torch.tensor(index, dtype=torch.int32, device=counts.device)
+        counts.copy_(counts.view(-1).index_select(0, moved).view(counts.shape))
+        synchronize_tensors([counts])
+
+
+def _apply(entry: _Layer, swaps) -> np.ndarray:
+    """Make `swaps` on the layer's experts and router; returns the slot
+    order for `_permute_counts`."""
     from vllm_torchtpu.layers.adapter import routing_moe
 
     layer = entry.layer
@@ -311,8 +391,6 @@ def _apply(entry: _Layer, swaps) -> None:
     entry.last_counts = entry.last_counts[:, order]
     index = torch.tensor(order, dtype=torch.int32, device=entry.gate.weight.device)
     permute_router(entry.gate, entry.gate_axis, index)
-    counts = getattr(layer, STREAMS_ATTR)
-    counts.copy_(counts.view(2, -1).index_select(1, index).view(counts.shape))
     # Eager ops are deferred until materialized: run this layer's swaps now,
     # in the same place on every rank, so their collectives cannot interleave
     # with a later graph's.
@@ -323,16 +401,23 @@ def _apply(entry: _Layer, swaps) -> None:
             layer.w13_weight_scale_inv,
             layer.w2_weight_scale_inv,
             entry.gate.weight,
-            counts,
         ]
     )
+    return order
 
 
 def _read_counts() -> np.ndarray:
-    """Every balanced layer's device counts [layers, 2, experts], in one copy."""
-    counts = torch.stack([getattr(e.layer, STREAMS_ATTR) for e in _layers])
-    counts = counts.cpu().numpy().view(np.uint32).astype(np.int64)
-    return counts.reshape(len(_layers), 2, -1)
+    """Every balanced layer's device counts [layers, 2, experts], one copy per
+    buffer."""
+    host = {}
+    rows = []
+    for entry in _layers:
+        counts, row = _counts_of(entry)
+        if id(counts) not in host:
+            host[id(counts)] = counts.cpu().numpy().view(np.uint32).astype(np.int64)
+        experts = entry.layer.global_num_experts
+        rows.append(host[id(counts)][row : row + layer_rows(experts)].reshape(2, -1))
+    return np.stack(rows)
 
 
 def start() -> None:
@@ -363,6 +448,7 @@ def step() -> None:
     start = time.perf_counter()
     # Nothing of the steps before may still run beside the swaps' collectives.
     synchronize_device()
+    renumbered = []
     for entry, counts in zip(_layers, _read_counts()):
         # Exact across the int32 wrap of the device counts.
         delta = (counts - entry.last_counts) % (1 << 32)
@@ -371,8 +457,9 @@ def step() -> None:
         groups, _ = routing_moe.swap_groups(entry.layer)
         swaps = swap_plan(entry.load, groups, envs.TPU_ROUTING_MOE_EPLB_SWAPS)
         if swaps:
-            _apply(entry, swaps)
+            renumbered.append((entry, _apply(entry, swaps)))
             moved += len(swaps)
+    _permute_counts(renumbered)
     synchronize_device()
     logger.info(
         "Routing MoE expert balancing at step %d: %d swaps in %.2f s",

@@ -520,9 +520,10 @@ def _moe_fn(
     and gathers on staged_tp32 (`shared_expert_in_op`); with norm_eps also
     the residual and the next layer's input norm weight, returning (residual,
     normed rows) (`SharedExpert`). count_streams: the function takes
-    routing_moe_eplb's counts after ep_shard_idx and returns them after its
-    result, with the weight slices each expert's device group streams for this
-    call added: one per picked expert in the decode half where the dispatch
+    routing_moe_eplb's counts and the layer's first row in them after
+    ep_shard_idx and returns the counts after its result, with the weight
+    slices each expert's device group streams for this call added in the
+    layer's rows: one per picked expert in the decode half where the dispatch
     kernel runs (replicated tokens), the expert's row tiles in the prefill half
     in the token-sharded op, nothing elsewhere."""
     if router is not None and (spec.use_sp or mesh_expert_order is not None):
@@ -542,6 +543,7 @@ def _moe_fn(
         ep_shard_idx,
         *shared,
         counts=None,
+        counts_row=None,
     ):
         topk = topk_ids.shape[1] if router is None else router.topk
         # With a router the op takes the router logits and the padding mask in
@@ -614,6 +616,7 @@ def _moe_fn(
                 shared=shared,
                 norm_eps=norm_eps,
                 counts=counts,
+                counts_row=counts_row,
                 fused_front=envs.TPU_ROUTING_MOE_FUSED_FRONT,
             )
         if split > 1:
@@ -660,15 +663,25 @@ def _moe_fn(
                 return out
             out, sizes = out
             if split > 1:
-                # Every slice of an expert gets the expert's rows.
-                sizes = sizes[jnp.asarray([t[0] for t in table], jnp.int32)]
+                # Every slice of an expert gets the expert's rows: its first
+                # slice's, which `_slice_table` puts in the first split *
+                # local slots of each group's block (a slice, not a gather).
+                sizes = sizes.reshape(ep // split, split, -1)[:, 0].reshape(-1)
             # Rows per tile: the plan's; for buckets where `_gmm_plan` leaves
             # the tiling to tokamax (64+ rows per expert), its floor of the
             # slice width / 16, an approximation that only weighs placement.
             tile = moe_plan.gmm_plan.tile_m or w2.shape[1] // 16
-            half = counts.shape[0] // 2
-            tiles = (sizes + tile - 1) // tile
-            return out, counts.at[half:].add(tiles.reshape(half, -1))
+            half = sizes.shape[0] // routing_moe_replicated.LANES
+            tiles = ((sizes + tile - 1) // tile).reshape(half, -1)
+            # The layer's prefill half: rows counts_row + half on, a multiple
+            # of half (register_counts). Elementwise over the whole buffer, so
+            # XLA fuses every layer's update into one op rather than updating
+            # the buffer in place once per layer.
+            rows = jax.lax.broadcasted_iota(jnp.int32, counts.shape, 0)
+            rows = rows - (counts_row.reshape(()) + half)
+            spread = jnp.tile(tiles, (counts.shape[0] // half, 1))
+            mine = (rows >= 0) & (rows < half)
+            return out, jnp.where(mine, counts + spread, counts)
         out = tk_modular.routing_moe(
             x,
             topk_weights,
@@ -786,26 +799,26 @@ _COUNTS_POSITION = 8
 
 
 def _counted(signature_fn, moe):
-    """`moe` with signature_fn's operands and the counts at _COUNTS_POSITION,
-    returning signature_fn's result and then the counts: torch_tpu builds the
-    op's schema from the signature."""
+    """`moe` with signature_fn's operands and the counts and the layer's first
+    row in them at _COUNTS_POSITION, returning signature_fn's result and then
+    the counts: torch_tpu builds the op's schema from the signature."""
     sig = inspect.signature(signature_fn)
     params = list(sig.parameters.values())
-    params.insert(
-        _COUNTS_POSITION,
+    params[_COUNTS_POSITION:_COUNTS_POSITION] = [
         inspect.Parameter(
-            "eplb_counts", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=jax.Array
-        ),
-    )
+            name, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=jax.Array
+        )
+        for name in ("eplb_counts", "eplb_row")
+    ]
     result = sig.return_annotation
     results = (
         result.__args__ if getattr(result, "__origin__", None) is tuple else (result,)
     )
 
     def counted(*args):
-        counts = args[_COUNTS_POSITION]
-        rest = args[:_COUNTS_POSITION] + args[_COUNTS_POSITION + 1 :]
-        return moe(*rest, counts=counts)
+        counts, row = args[_COUNTS_POSITION : _COUNTS_POSITION + 2]
+        rest = args[:_COUNTS_POSITION] + args[_COUNTS_POSITION + 2 :]
+        return moe(*rest, counts=counts, counts_row=row)
 
     counted.__signature__ = sig.replace(
         parameters=params, return_annotation=tuple[(*results, jax.Array)]
@@ -1184,11 +1197,14 @@ def _build_op(
             spec.w1_scale_pspec,
             spec.w2_scale_pspec,
             spec.ep_shard_idx_pspec,
-            # routing_moe_eplb's counts and the shared expert's operands, the
-            # same on every rank.
-            *(PartitionSpec(),) * (count_streams + shared_operands),
+            # routing_moe_eplb's counts and row and the shared expert's
+            # operands, the same on every rank.
+            *(PartitionSpec(),) * (2 * count_streams + shared_operands),
         ),
         output_partition_specs=outputs[0] if len(outputs) == 1 else outputs,
+        # The kernels update the counts in place; keep_counts' copy_ back is
+        # then aliased by XLA.
+        donate_argnums=[_COUNTS_POSITION] if count_streams else None,
     )
 
     # The op returns the rows it was given (with the next norm: the residual
@@ -1409,12 +1425,12 @@ def prebuild_routing_moe(
     if split > 1:
         _split_layer_experts(layer, mesh, split)
     if count_streams:
-        layer.register_buffer(
-            routing_moe_eplb.STREAMS_ATTR,
+        routing_moe_eplb.register_counts(
+            layer,
             routing_moe_eplb.new_counts(
                 layer.global_num_experts, layer.w13_weight.device
             ),
-            persistent=False,
+            0,
         )
     elif envs.TPU_ROUTING_MOE_EPLB_STEPS > 0:
         logger.info_once(
