@@ -307,6 +307,19 @@ class RpaSchedule:
 
         return jax.tree.map(wrapper, self)
 
+    def out_shapes(self):
+        """Returns a Pytree of output shapes, the arrays typed HBM.
+
+        `out_specs` only shapes the kernel's view of an output; XLA places the
+        buffer by its out_shape, and an untyped array may land in VMEM, from
+        which XLA copies it back to HBM for the RPA kernel. The one-element
+        leaves stay untyped: `in_specs` reads them through SMEM.
+        """
+
+        return jax.tree.map(
+            lambda x: x if x.size == 1 else pltpu.HBM(x.shape, x.dtype), self
+        )
+
     def out_specs(self):
         """Returns a Pytree of output BlockSpecs."""
 
@@ -1025,7 +1038,7 @@ def generate_rpa_metadata(
             cfgs=cfgs,
             computer_cls=computer_cls,
         ),
-        out_shape=schedule_hbm,
+        out_shape=schedule_hbm.out_shapes(),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=6,
             in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
