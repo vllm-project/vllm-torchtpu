@@ -5,6 +5,8 @@ takes the XLA path below 64 tokens (or off a multiple of 64) and the Pallas
 pass otherwise; the Pallas cases need TPU hardware.
 """
 
+from types import SimpleNamespace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -289,8 +291,6 @@ def test_split_proj_mhc_eligibility_and_state_lifecycle():
 @pytest.mark.cpu_test
 def test_try_arm_layer_rejects_out_of_envelope_configs(monkeypatch):
     """Unsupported head/hidden shapes or chip versions fall back instead of arming."""
-    from types import SimpleNamespace
-
     from vllm_torchtpu.kernels.deepseek_v41 import output_projection as fo
     from vllm_torchtpu.models.vllm.deepseek_v41.v2 import split_proj_mhc
 
@@ -358,8 +358,6 @@ def test_try_arm_layer_rejects_out_of_envelope_configs(monkeypatch):
 @pytest.mark.cpu_test
 def test_model_arms_split_proj_mhc_per_layer_and_logs_the_reason(monkeypatch):
     """A reason from try_arm_layer leaves that layer unsplit and is logged."""
-    from types import SimpleNamespace
-
     from vllm_torchtpu.models.vllm.deepseek_v41.v2 import model as v2_model
     from vllm_torchtpu.models.vllm.deepseek_v41.v2 import split_proj_mhc
 
@@ -507,10 +505,8 @@ def test_split_proj_mhc_op_and_its_fake_agree(monkeypatch, early_prep):
     scalars = (1e-20, 1e-6, 2e-6, 2.0, 20, 3e-6)
     specs = [jax.ShapeDtypeStruct(shape, dt[0]) for shape, dt in operands]
     got = jax.eval_shape(lambda *a: captured["fn"](*a, *scalars), *specs)
-    fake = captured["fake"](
-        *(torch.empty(shape, dtype=dt[1], device="meta") for shape, dt in operands),
-        *scalars,
-    )
+    metas = [torch.empty(shape, dtype=dt[1], device="meta") for shape, dt in operands]
+    fake = captured["fake"](*metas, *scalars)
     assert [(tuple(x.shape), str(x.dtype)) for x in got] == [
         (tuple(x.shape), str(x.dtype).removeprefix("torch.")) for x in fake
     ]
@@ -524,6 +520,17 @@ def test_split_proj_mhc_op_and_its_fake_agree(monkeypatch, early_prep):
         norm_eps=3e-6,
         early_prep=early_prep,
     )
+
+    # One device hides the gather, so check its factor on a two-rank mesh. The
+    # split-routed MoE op relies on it.
+    monkeypatch.setattr(split_proj_mhc, "_SPLIT_PROJ_MHC_OP", None)
+    split_proj_mhc.get_or_build_split_proj_mhc_op(
+        SimpleNamespace(shape={EP_AXIS_NAME: 2})
+    )
+    g0, g1, rs0, rs1 = captured["fake"](*metas, *scalars)[5:]
+    half = rows // 2
+    assert tuple(g0.shape) == tuple(g1.shape) == (2 * half, dim // 128, 128)
+    assert tuple(rs0.shape) == tuple(rs1.shape) == (half, 1)
 
 
 @pytest.mark.cpu_test
