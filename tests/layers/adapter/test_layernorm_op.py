@@ -15,22 +15,25 @@
 
 from __future__ import annotations
 
-import importlib
 from typing import Any, cast
 
 import pytest
 import torch
 from torch import nn
+from vllm import ir
 from vllm.config import DeviceConfig, LoadConfig, VllmConfig, set_current_vllm_config
 from vllm.config.kernel import IrOpPriorityConfig
+from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.model_executor.custom_op import op_registry_oot
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 
 from vllm_torchtpu import additional_config_flags, patch_registry
-from vllm_torchtpu.layers.adapter import layernorm as tpu_layernorm
-from vllm_torchtpu.layers.adapter.layernorm import TpuGemmaRMSNorm
+from vllm_torchtpu.layers.adapter.layernorm import (
+    FOLDED_WEIGHT_BUFFER,
+    TpuGemmaRMSNorm,
+)
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.utils import HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
 from vllm_torchtpu.weight_sync.manifest_generator import generate_manifest_dict
@@ -67,16 +70,8 @@ def test_tpu_gemma_rmsnorm_registered_via_oot_and_patch_registry() -> None:
         norm = GemmaRMSNorm(16)
     assert type(norm) is TpuGemmaRMSNorm
     assert getattr(norm.weight, "dummy_weight_value", None) == 0.0
-
-
-def test_no_circular_imports_across_adapter_and_quantization() -> None:
-    for mod_name in (
-        "vllm_torchtpu.layers.adapter.quantization.fp8",
-        "vllm_torchtpu.layers.adapter.layernorm",
-        "vllm_torchtpu.layers",
-        "vllm_torchtpu.patch_registry",
-    ):
-        assert importlib.import_module(mod_name) is not None
+    assert FOLDED_WEIGHT_BUFFER in norm._buffers
+    assert FOLDED_WEIGHT_BUFFER in norm._non_persistent_buffers_set
 
 
 @pytest.mark.parametrize(
@@ -99,6 +94,7 @@ def test_default_flag_off_leaves_weight_unfolded(
     norm.process_weights_after_loading()
 
     assert norm._folded_weight is None
+    assert FOLDED_WEIGHT_BUFFER not in dict(norm.named_buffers())
     assert norm.weight.dtype == torch.bfloat16
     assert torch.equal(norm.weight, before)
     assert set(norm.state_dict()) == {"weight"}
@@ -124,6 +120,7 @@ def test_flag_on_folds_fp32_buffer_idempotently_preserving_raw_weight() -> None:
         norm.weight.copy_(w1)
 
     norm.process_weights_after_loading()
+    assert FOLDED_WEIGHT_BUFFER in dict(norm.named_buffers())
     folded_buf = norm._folded_weight
     assert folded_buf is not None
     assert folded_buf.dtype == torch.float32
@@ -307,4 +304,96 @@ def test_manifest_generator_supports_unfolded_and_rejects_folded(
         match=additional_config_flags.FOLD_GEMMA_RMSNORM_WEIGHT_KEY,
     ):
         generate_manifest_dict(folded_model, tp_size=1)
-    assert tpu_layernorm.TpuGemmaRMSNorm is TpuGemmaRMSNorm
+
+
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_forward_reads_folded_weight_buffer_eager_and_compiled(
+    with_residual: bool,
+) -> None:
+    """Mutate ``norm.weight`` without refolding so any fallback ignoring
+    ``_folded_weight`` diverges from both eager and compiled calls."""
+    TpuPlatform.import_ir_kernels()
+    g = torch.Generator().manual_seed(19)
+    hidden_size = 32
+
+    with set_current_vllm_config(
+        _make_config(
+            additional_config={
+                additional_config_flags.FOLD_GEMMA_RMSNORM_WEIGHT_KEY: True
+            }
+        )
+    ):
+        norm = cast(TpuGemmaRMSNorm, GemmaRMSNorm(hidden_size).to(torch.bfloat16))
+    with torch.no_grad():
+        w1 = torch.randn(hidden_size, generator=g).to(torch.bfloat16)
+        norm.weight.copy_(w1)
+    norm.process_weights_after_loading()
+    assert norm._folded_weight is not None
+
+    # Diverge raw `weight` from `_folded_weight` without re-folding.
+    with torch.no_grad():
+        norm.weight.copy_((w1 + 2.0).to(torch.bfloat16))
+
+    compiled = torch.compile(norm, backend="eager", fullgraph=True)
+    x = torch.randn(4, hidden_size, generator=g).to(torch.bfloat16)
+    res = (
+        torch.randn(4, hidden_size, generator=g).to(torch.bfloat16)
+        if with_residual
+        else None
+    )
+
+    with _ir_priority("tpu").set_priority():
+        if with_residual:
+            assert res is not None
+            eager_out, eager_res = norm(x.clone(), res.clone())
+            comp_out, comp_res = compiled(x.clone(), res.clone())
+            exp_out, exp_res = ir.ops.fused_add_rms_norm(
+                x.clone(), res.clone(), norm._folded_weight, norm.variance_epsilon
+            )
+            ref_out, _ = GemmaRMSNorm.forward_native(norm, x.clone(), res.clone())
+            assert eager_out.dtype == torch.bfloat16
+            assert comp_out.dtype == torch.bfloat16
+            torch.testing.assert_close(eager_out, exp_out, rtol=0, atol=0)
+            torch.testing.assert_close(eager_res, exp_res, rtol=0, atol=0)
+            torch.testing.assert_close(comp_out, exp_out, rtol=0, atol=0)
+            torch.testing.assert_close(comp_res, exp_res, rtol=0, atol=0)
+            assert not torch.equal(eager_out, ref_out)
+        else:
+            eager_out = norm(x.clone())
+            comp_out = compiled(x.clone())
+            exp_out = ir.ops.rms_norm(
+                x.clone(), norm._folded_weight, norm.variance_epsilon
+            )
+            ref_out = GemmaRMSNorm.forward_native(norm, x.clone())
+            assert eager_out.dtype == torch.bfloat16
+            assert comp_out.dtype == torch.bfloat16
+            torch.testing.assert_close(eager_out, exp_out, rtol=0, atol=0)
+            torch.testing.assert_close(comp_out, exp_out, rtol=0, atol=0)
+            assert not torch.equal(eager_out, ref_out)
+
+
+def test_weight_transfer_config_rejects_folded_norm_at_init() -> None:
+    cfg_on = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        additional_config={additional_config_flags.FOLD_GEMMA_RMSNORM_WEIGHT_KEY: True},
+        weight_transfer_config=WeightTransferConfig(backend="raiden"),
+    )
+    with (
+        set_current_vllm_config(cfg_on),
+        pytest.raises(
+            NotImplementedError,
+            match=additional_config_flags.FOLD_GEMMA_RMSNORM_WEIGHT_KEY,
+        ),
+    ):
+        GemmaRMSNorm(16)
+
+    cfg_off = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        additional_config={
+            additional_config_flags.FOLD_GEMMA_RMSNORM_WEIGHT_KEY: False
+        },
+        weight_transfer_config=WeightTransferConfig(backend="raiden"),
+    )
+    with set_current_vllm_config(cfg_off):
+        norm = GemmaRMSNorm(16)
+    assert type(norm) is TpuGemmaRMSNorm

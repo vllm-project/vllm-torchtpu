@@ -42,6 +42,10 @@ from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm_torchtpu import additional_config_flags
 from vllm_torchtpu.utils import synchronize_tensors
 
+# Non-persistent fp32 buffer holding pre-folded `weight + 1.0`; AOT export lays
+# it out as a replicated weight rather than a small constant.
+FOLDED_WEIGHT_BUFFER = "_folded_weight"
+
 
 @GemmaRMSNorm.register_oot
 class TpuGemmaRMSNorm(GemmaRMSNorm):
@@ -51,13 +55,23 @@ class TpuGemmaRMSNorm(GemmaRMSNorm):
 
     def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
         super().__init__(hidden_size, eps)
+        vllm_config = get_current_vllm_config_or_none()
+        key = additional_config_flags.FOLD_GEMMA_RMSNORM_WEIGHT_KEY
         self._fold_weight = additional_config_flags.additional_config_bool(
-            get_current_vllm_config_or_none(),
-            additional_config_flags.FOLD_GEMMA_RMSNORM_WEIGHT_KEY,
+            vllm_config, key
         )
+        if (
+            self._fold_weight
+            and getattr(vllm_config, "weight_transfer_config", None) is not None
+        ):
+            raise NotImplementedError(
+                f"additional_config[{key!r}] is incompatible with "
+                "weight_transfer_config (RL weight sync): RL weight updates copy "
+                f"self.weight in place without refolding {FOLDED_WEIGHT_BUFFER}."
+            )
         # Non-persistent so checkpoint loading, state_dict(), and callers that
         # read raw `self.weight` see unchanged stock behavior.
-        self.register_buffer("_folded_weight", None, persistent=False)
+        self.register_buffer(FOLDED_WEIGHT_BUFFER, None, persistent=False)
 
     def process_weights_after_loading(self) -> None:
         """Fold ``self.weight.float() + 1.0`` once into ``_folded_weight``."""
