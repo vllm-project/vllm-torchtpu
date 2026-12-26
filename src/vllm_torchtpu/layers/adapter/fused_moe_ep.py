@@ -124,6 +124,34 @@ _RANK_BUFFER: Any = None
 # (`Fp8Config.get_quant_method`), so this is per-layer state without a registry
 # that has to be torn down between models in one process.
 FUSED_MOE_EP_OP_ATTR = "_fused_moe_ep_op"
+# Stashed build recipes keyed by id(op) for callers that explicitly opt into a
+# split-routed sibling op via arm_split_routed_op (model-agnostic: nothing
+# builds unless requested, and dynamic-EPLB / push / shared-expert / draft
+# layers never stash a recipe).
+_SPLIT_RECIPES: dict[int, tuple[Any, tuple[Any, ...], dict[str, Any]]] = {}
+_SPLIT_ROUTED_OPS: dict[int, tuple[Any, Any]] = {}
+
+
+def arm_split_routed_op(owner: Any, *, pop_routed: Any) -> Any:
+    """Explicitly build a split-routed sibling MoE op for an armed layer.
+
+    Returns the EP mesh on success, or ``None`` if this layer was not eligible
+    (for example dynamic EPLB, push kernel, shared expert, or multi-rank token
+    groups). Keeps model-specific overlap orchestration out of this module.
+    """
+    op = getattr(owner, FUSED_MOE_EP_OP_ATTR, None)
+    if op is None:
+        return None
+    recipe = _SPLIT_RECIPES.get(id(op))
+    if recipe is None:
+        return None
+    mesh, args, kwargs = recipe
+    if id(op) not in _SPLIT_ROUTED_OPS:
+        split_op = _build_op(*args, **kwargs, has_split_routed=True)
+        _SPLIT_ROUTED_OPS[id(op)] = (split_op, pop_routed)
+    return mesh
+
+
 # Set beside the op when it was built with the layer's shared expert inside
 # (MOE_FUSED_EP_PUSH_SHARED_EXPERT): the swiglu limit it closed over.
 FUSED_MOE_EP_SHARED_LIMIT_ATTR = "_fused_moe_ep_shared_limit"
@@ -206,6 +234,7 @@ def _build_op(
     row_score_bias=False,
     dspark_draft=False,
     shared_limit: float | None = None,
+    has_split_routed: bool = False,
 ):
     """The op for this closure, built once per distinct closure and reused.
 
@@ -283,7 +312,13 @@ def _build_op(
         tuple(sorted(impl_kw.items())),
         has_expert_slot,
         shared_limit,
+        has_split_routed,
     )
+    if has_split_routed and has_expert_load:
+        raise ValueError(
+            "has_split_routed is incompatible with has_expert_load "
+            "(stage='compute' does not accumulate expert_load)"
+        )
     cached = _OPS.get(key)
     if cached is not None:
         return cached
@@ -304,6 +339,30 @@ def _build_op(
         if shared_limit is not None:
             bias_kw["shared_expert"] = tuple(bias_kw.pop(n) for n in _SHARED_OPERANDS)
             bias_kw["shared_limit"] = shared_limit
+        if has_split_routed:
+            g0, g1, rs0, rs1 = (bias_kw.pop(n) for n in _SPLIT_RO_OPERANDS)
+            ep = int(mesh.shape[EP_AXIS_NAME])
+            t_loc = x.shape[0] // ep
+            s0 = rs0.shape[0] // ep
+            s1 = rs1.shape[0] // ep
+            if (
+                s0 <= 0
+                or s1 <= 0
+                or s0 + s1 != t_loc
+                or g0.shape[0] != ep * ep * s0
+                or g1.shape[0] != ep * ep * s1
+            ):
+                raise ValueError(
+                    f"split routed shape mismatch: g0={g0.shape} g1={g1.shape} "
+                    f"rs0={rs0.shape} rs1={rs1.shape} ep={ep} t_loc={t_loc}"
+                )
+            bias_kw["stage"] = "compute"
+            bias_kw["routed"] = (
+                jax.lax.bitcast_convert_type(g0, jnp.float8_e4m3fn),
+                jax.lax.bitcast_convert_type(g1, jnp.float8_e4m3fn),
+                rs0,
+                rs1,
+            )
         # The router's top-k selector writes into an f32 accumulator ref, so a
         # bf16 gate output -- which is what the model's gate matmul produces --
         # fails inside the kernel on a dtype mismatch. Widen at the boundary;
@@ -551,6 +610,7 @@ def _build_op(
         # Every rank holds the whole shared expert.
         + (PartitionSpec(),)
         * (len(_SHARED_OPERANDS) if shared_limit is not None else 0)
+        + ((spec,) * 4 if has_split_routed else ())
     )
     load_argnum = 7 + has_score_bias + has_hash_ids + has_expert_slot
     # Stock jax_op. It used to size its outputs from the export's avals, where
@@ -559,14 +619,15 @@ def _build_op(
     # JaxCallable with that one line replaced, was the way around it. Torchtpu
     # takes output_partition_specs itself now, which is the same information
     # without a copy of anyone's source.
-    if has_expert_slot or shared_limit is not None:
+    if has_expert_slot or shared_limit is not None or has_split_routed:
         fn = _operand_fn(
             call,
             ("score_bias",) * has_score_bias
             + ("hash_ids",) * has_hash_ids
             + ("expert_slot",) * has_expert_slot
             + ("expert_load",) * has_expert_load
-            + (_SHARED_OPERANDS if shared_limit is not None else ()),
+            + (_SHARED_OPERANDS if shared_limit is not None else ())
+            + (_SPLIT_RO_OPERANDS if has_split_routed else ()),
             outputs=1 + has_expert_load + (shared_limit is not None),
         )
     elif has_score_bias:
@@ -618,10 +679,12 @@ _OPERAND_DTYPES = {
     "expert_slot": None,
     "expert_load": jnp.int32,
     **dict.fromkeys(("shared_w13", "shared_s13", "shared_w2", "shared_s2")),
+    **dict.fromkeys(("split_g0", "split_g1", "split_rs0", "split_rs1")),
 }
 # Operands whose keyword in the kernel call differs from their operand name.
 _KERNEL_KWARGS = {"hash_ids": "hash_topk_ids"}
 _SHARED_OPERANDS = ("shared_w13", "shared_s13", "shared_w2", "shared_s2")
+_SPLIT_RO_OPERANDS = ("split_g0", "split_g1", "split_rs0", "split_rs1")
 
 
 def _operand_fn(call, names, outputs=1):
@@ -726,7 +789,14 @@ def fused_moe_ep(
         t for t in (score_bias, hash_ids, expert_slot, expert_load) if t is not None
     )
     extra += tuple(shared_expert or ())
-    result = op(hidden_states, w1, w2, *scales, router_logits, _RANK_BUFFER, *extra)
+    entry = _SPLIT_ROUTED_OPS.get(id(op))
+    routed = entry[1]() if entry is not None else None
+    if routed is not None and entry is not None:
+        result = entry[0](
+            hidden_states, w1, w2, *scales, router_logits, _RANK_BUFFER, *extra, *routed
+        )
+    else:
+        result = op(hidden_states, w1, w2, *scales, router_logits, _RANK_BUFFER, *extra)
     if expert_load is None:
         return result
     out, updated, *shared = result
@@ -1032,6 +1102,8 @@ def prebuild_fused_moe_ep(
     )
     scoring_fn, has_score_bias, routed_scale = _routing_config(layer)
     has_hash_ids = getattr(layer, "hash_indices_table", None) is not None
+    has_expert_load = placed is not None and expert_load_tap.enabled()
+    is_dspark_draft = bool(getattr(layer, DSPARK_DRAFT_MOE_ATTR, False))
     op = _build_op(
         mesh,
         topk,
@@ -1048,11 +1120,46 @@ def prebuild_fused_moe_ep(
         token_replica_groups=token_replica_groups,
         logical_intermediate_size=logical_intermediate_size,
         has_expert_slot=placed is not None,
-        has_expert_load=placed is not None and expert_load_tap.enabled(),
+        has_expert_load=has_expert_load,
         row_score_bias=row_score_bias,
-        dspark_draft=bool(getattr(layer, DSPARK_DRAFT_MOE_ATTR, False)),
+        dspark_draft=is_dspark_draft,
         shared_limit=shared_limit,
     )
+    if (
+        envs.MOE_FUSED_EP_KERNEL_IMPL != "push"
+        and shared_limit is None
+        and not has_expert_load
+        and weight_format == "fp4"
+        and not is_dspark_draft
+        and len(token_replica_groups) == ep
+        and all(len(g) == 1 for g in token_replica_groups)
+    ):
+        _SPLIT_RECIPES[id(op)] = (
+            mesh,
+            (
+                mesh,
+                topk,
+                renormalize,
+                activation,
+                mesh_expert_order,
+                sharded_plan,
+                weight_format,
+                rhs_qb,
+                scoring_fn,
+                has_score_bias,
+                routed_scale,
+                has_hash_ids,
+            ),
+            dict(
+                token_replica_groups=token_replica_groups,
+                logical_intermediate_size=logical_intermediate_size,
+                has_expert_slot=placed is not None,
+                has_expert_load=False,
+                row_score_bias=row_score_bias,
+                dspark_draft=False,
+                shared_limit=None,
+            ),
+        )
     logger.info_once(
         "Fused EP MoE armed | hidden=%d inter=%d local_experts=%d ep=%d "
         "pcp=%d topk=%d capacity=%d sharded_plan=%s format=%s rhs_qb=%s "

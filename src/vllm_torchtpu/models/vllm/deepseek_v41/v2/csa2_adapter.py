@@ -696,6 +696,11 @@ def project_out(
     """``wo_b(wo_a(output))``; ``wb`` is the canonical ``[k, n]`` FP8 weight
     with a per-channel ``[n]`` scale. Rows past ``output``'s are zero
     padding (`output_projection.padded_rows`)."""
+    from . import split_proj_mhc
+
+    placeholder = split_proj_mhc.maybe_defer_project_out(output, wa, sa, wb, sb)
+    if placeholder is not None:
+        return placeholder
     return _ops["project_out"](output, wa, sa, wb, sb)
 
 

@@ -547,3 +547,128 @@ def test_wide_dense_non_publishing_block_topk(tokens, actual_len):
     ).reshape(-1)
     for row in (0, tokens // 2, tokens - 1):
         np.testing.assert_array_equal(np.sort(selected[row]), expected)
+
+
+@pytest.mark.cpu_test
+def test_color_input_hbm_emits_tpu_coloring_hint():
+    """HBM coloring hint lowers cleanly to a TPU7x xla_coloring_hint custom call."""
+    from jax import export
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.sparse_mqa_indexer import (
+        _color_input_hbm,
+    )
+
+    mesh = AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=AbstractDevice("TPU7x", 2, "tpu"),
+    )
+    with use_abstract_mesh(mesh):
+        exported = export.export(
+            jax.jit(
+                lambda x, w: jnp.matmul(
+                    x, _color_input_hbm(w).T, preferred_element_type=jnp.float32
+                )
+            ),
+            platforms=("tpu",),
+        )(
+            jax.ShapeDtypeStruct((2048, 5120), jnp.bfloat16),
+            jax.ShapeDtypeStruct((32, 5120), jnp.bfloat16),
+        )
+    mlir = exported.mlir_module()
+    assert 'xla_coloring_hint = "true"' in mlir
+    assert "tpu_custom_call" in mlir
+    assert "stablehlo.dot_general" in mlir
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "rows,h_space,w_space,expected",
+    [
+        (2048, -1, -1, []),
+        (2048, 0, -1, ["x_hbm"]),
+        (2048, 1, -1, ["x_vmem"]),
+        (2048, -1, 0, ["w_hbm"]),
+        (2048, -1, 1, ["w_vmem"]),
+        (2048, 0, 1, ["x_hbm", "w_vmem"]),
+        (128, 0, 1, []),
+        (288, 0, 1, []),
+    ],
+)
+def test_pin_router_inputs_hints_each_input_only_for_prefill(
+    monkeypatch, rows, h_space, w_space, expected
+):
+    """Each input gets the hint its own space asks for; decode gets none."""
+    from jax import export
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import sparse_mqa_indexer as smi
+
+    hinted = []
+    for space in ("hbm", "vmem"):
+        real = getattr(smi, f"_color_input_{space}")
+
+        def spy(a, real=real, space=space):
+            hinted.append(("w_" if a.shape[0] == 384 else "x_") + space)
+            return real(a)
+
+        monkeypatch.setattr(smi, f"_color_input_{space}", spy)
+
+    mesh = AbstractMesh(
+        (1,),
+        ("x",),
+        axis_types=(jax.sharding.AxisType.Auto,),
+        abstract_device=AbstractDevice("TPU7x", 2, "tpu"),
+    )
+    with use_abstract_mesh(mesh):
+        exported = export.export(
+            jax.jit(lambda x, w: smi._pin_router_inputs(x, w, h_space, w_space, 2048)),
+            platforms=("tpu",),
+        )(
+            jax.ShapeDtypeStruct((rows, 5120), jnp.bfloat16),
+            jax.ShapeDtypeStruct((384, 5120), jnp.bfloat16),
+        )
+    assert hinted == expected
+    mlir = exported.mlir_module()
+    assert mlir.count('xla_coloring_hint = "true"') == len(expected)
+
+
+@pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU coloring hint")
+@pytest.mark.parametrize("h_space,w_space", [(0, 1), (1, 0), (1, 1), (-1, -1)])
+def test_pin_router_inputs_is_bit_identical_on_tpu(h_space, w_space):
+    """_pin_router_inputs preserves bits when consumed by downstream ops on TPU."""
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.sparse_mqa_indexer import (
+        _pin_router_inputs,
+    )
+
+    rng = np.random.default_rng(11)
+    # Positive finite bf16 values so adding a runtime-traced +0.0 preserves
+    # every bit while giving XLA a real downstream consumer to strip the
+    # xla_coloring_hint custom call (hints are consumer-side, not root outputs).
+    x = jnp.abs(jnp.asarray(rng.normal(size=(2048, 512)), jnp.bfloat16))
+    w = jnp.abs(jnp.asarray(rng.normal(size=(384, 512)), jnp.bfloat16))
+    zero = jnp.zeros((1, 1), jnp.bfloat16)
+
+    def run(a, b, z):
+        a_pin, b_pin = _pin_router_inputs(a, b, h_space, w_space, 2048)
+        return (
+            a_pin + z,
+            b_pin + z,
+            jnp.matmul(a_pin, b_pin.T, preferred_element_type=jnp.float32),
+        )
+
+    x_out, w_out, logits_out = jax.jit(run)(x, w, zero)
+    logits_ref = jax.jit(
+        lambda a, b: jnp.matmul(a, b.T, preferred_element_type=jnp.float32)
+    )(x, w)
+    np.testing.assert_array_equal(
+        np.asarray(x_out).view(np.uint16), np.asarray(x).view(np.uint16)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(w_out).view(np.uint16), np.asarray(w).view(np.uint16)
+    )
+    np.testing.assert_allclose(
+        np.asarray(logits_out), np.asarray(logits_ref), rtol=1e-2, atol=1e-2
+    )

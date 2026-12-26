@@ -864,25 +864,58 @@ def shifted_post_pre(
         if pre_mix is None:
             pre_mix = _default_pre_mix(residual, hc_scale.dtype)
         if fuse_rms and norm_weight is not None:
-            # The kernel reads only the residual's rows of a padded x.
-            op = get_shifted_post_pre_rms_op()
-            flat_new, post_mix, comb_mix, value, next_pre = op(
-                x,
-                residual.flatten(1),
-                post_layer_mix,
-                comb_res_mix,
-                fn,
-                hc_scale,
-                hc_base,
-                pre_mix,
-                norm_weight,
-                rms_eps,
-                hc_pre_eps,
-                hc_sinkhorn_eps,
-                hc_post_mult_value,
-                sinkhorn_repeat,
-                norm_eps,
-            )
+            from vllm_torchtpu.models.vllm.deepseek_v41.v2 import split_proj_mhc
+
+            deferred_proj = split_proj_mhc.pop_deferred_project_out(x)
+            if deferred_proj is not None:
+                (
+                    flat_new,
+                    post_mix,
+                    comb_mix,
+                    value,
+                    next_pre,
+                    g0,
+                    g1,
+                    rs0,
+                    rs1,
+                ) = split_proj_mhc.get_split_proj_mhc_op()(
+                    *deferred_proj,
+                    residual.flatten(1),
+                    post_layer_mix,
+                    comb_res_mix,
+                    fn,
+                    hc_scale,
+                    hc_base,
+                    pre_mix,
+                    norm_weight,
+                    rms_eps,
+                    hc_pre_eps,
+                    hc_sinkhorn_eps,
+                    hc_post_mult_value,
+                    sinkhorn_repeat,
+                    norm_eps,
+                )
+                split_proj_mhc.set_routed((g0, g1, rs0, rs1))
+            else:
+                # The kernel reads only the residual's rows of a padded x.
+                op = get_shifted_post_pre_rms_op()
+                flat_new, post_mix, comb_mix, value, next_pre = op(
+                    x,
+                    residual.flatten(1),
+                    post_layer_mix,
+                    comb_res_mix,
+                    fn,
+                    hc_scale,
+                    hc_base,
+                    pre_mix,
+                    norm_weight,
+                    rms_eps,
+                    hc_pre_eps,
+                    hc_sinkhorn_eps,
+                    hc_post_mult_value,
+                    sinkhorn_repeat,
+                    norm_eps,
+                )
             residual = flat_new.view_as(residual)
         else:
             residual, post_mix, comb_mix, value, next_pre = delayed_post_pre(

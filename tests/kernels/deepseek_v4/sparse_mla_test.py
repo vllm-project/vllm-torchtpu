@@ -395,6 +395,28 @@ class CorrectnessTest(parameterized.TestCase):
         print(f"Max Diff Out: {np.max(diff_out)}")
         np.testing.assert_allclose(out_base, out_agent, rtol=0.1, atol=0.1)
 
+    @parameterized.parameters(512, 515)
+    def test_gather_page_ids_single_seq_prefill_fast_path(self, num_tokens):
+        """Single-sequence prefill gather_page_ids matches NumPy across padding."""
+        if jax.default_backend() != "tpu":
+            self.skipTest("Requires TPU for gather_page_ids Pallas kernel")
+        rng = np.random.default_rng(19)
+        pages_per_seq = 197  # intentionally not a multiple of 128
+        topk = 256
+        page_indices = rng.integers(0, 10000, size=(pages_per_seq,), dtype=np.int32)
+        # Include out-of-range logical ids (-1, pages_per_seq + 5) to check clipping.
+        ids = rng.integers(
+            -2, pages_per_seq + 6, size=(num_tokens, topk), dtype=np.int32
+        )
+        zeros = jnp.zeros((num_tokens,), dtype=jnp.int32)
+        got = np.asarray(
+            jax.jit(
+                lambda p, i, s: sparse_mla.gather_page_ids(p, i, s, 1),
+            )(jnp.asarray(page_indices), jnp.asarray(ids), zeros)
+        )
+        expected = page_indices[np.clip(ids, 0, pages_per_seq - 1)]
+        np.testing.assert_array_equal(got, expected)
+
 
 if __name__ == "__main__":
     absltest.main()

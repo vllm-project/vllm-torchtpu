@@ -96,6 +96,40 @@ def gather_page_ids(
     """Gathers physical page ids for the CSA top-k tokens."""
     num_tokens, topk = seq_page_ids.shape
     pages_per_seq = page_indices.shape[0] // max_num_seqs
+    if max_num_seqs == 1 and num_tokens >= 512:
+        # Single-sequence prefill shares one page table across all tokens, so a
+        # resident broadcast window avoids a per-token page_table[seq_ids] gather.
+        fast_block_tokens = 32
+        num_chunks = cdiv(pages_per_seq, _GATHER_PAGE_CHUNK)
+        padded_pps = num_chunks * _GATHER_PAGE_CHUNK
+        row = page_indices[:pages_per_seq].reshape(1, pages_per_seq)
+        if padded_pps != pages_per_seq:
+            row = jnp.pad(row, ((0, 0), (0, padded_pps - pages_per_seq)))
+        windows = jnp.broadcast_to(row, (fast_block_tokens, padded_pps))
+        logical = jnp.clip(seq_page_ids, 0, pages_per_seq - 1)
+        padded_tokens = align_to(num_tokens, fast_block_tokens)
+        if padded_tokens != num_tokens:
+            logical = jnp.pad(logical, ((0, padded_tokens - num_tokens), (0, 0)))
+        out = pl.pallas_call(
+            functools.partial(_gather_page_ids_kernel, num_chunks=num_chunks),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=0,
+                in_specs=[
+                    pl.BlockSpec(
+                        (fast_block_tokens, padded_pps),
+                        lambda t: (0, 0),
+                        pl.Buffered(buffer_count=1),
+                    ),
+                    pl.BlockSpec((fast_block_tokens, topk), lambda t: (t, 0)),
+                ],
+                out_specs=pl.BlockSpec((fast_block_tokens, topk), lambda t: (t, 0)),
+                grid=(padded_tokens // fast_block_tokens,),
+            ),
+            out_shape=jax.ShapeDtypeStruct((padded_tokens, topk), jnp.int32),
+            compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
+            name="gather_page_ids",
+        )(windows, logical)
+        return out[:num_tokens]
     num_chunks = cdiv(pages_per_seq, _GATHER_PAGE_CHUNK)
     padded_pps = num_chunks * _GATHER_PAGE_CHUNK
 
