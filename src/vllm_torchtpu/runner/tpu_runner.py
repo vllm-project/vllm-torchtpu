@@ -3235,20 +3235,16 @@ class TPUModelRunner(GPUModelRunner):
         num_reqs: int,
         num_scheduled_tokens_per_req: np.ndarray,
         spec_decode_metadata: Any,
-        subst_indices: tuple[np.ndarray, np.ndarray] | None = None,
+        subst_indices: tuple[np.ndarray, np.ndarray],
     ) -> torch.Tensor:
         """Run deferred rejected-draft subtraction, substitution, and draft
         extraction as one compiled program; fall back to separate compiled
         calls if unwarmed during serving.
         """
+        del num_reqs, num_scheduled_tokens_per_req
         num_rejected, seq_idx, pos_idx = pending
         pre = self._pre_async_results
-        if subst_indices is None:
-            cur_np, pre_np = self._prepare_async_token_substitution_indices(
-                start_index, num_reqs, num_scheduled_tokens_per_req
-            )
-        else:
-            cur_np, pre_np = subst_indices
+        cur_np, pre_np = subst_indices
         args = None
         key = None
         warm = self.__dict__.setdefault("_postfwd_warm_keys", set())

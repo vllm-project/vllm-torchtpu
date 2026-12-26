@@ -431,7 +431,14 @@ class TestPostfwdFused:
         runner._pre_async_results = SimpleNamespace(
             next_tokens_tpu=torch.tensor([50, 60], dtype=torch.int32)
         )
-        runner._prepare_async_token_substitution_indices = lambda *a: (
+
+        def _forbid_recompute(*_args, **_kwargs):
+            raise AssertionError(
+                "_postfwd_fused_prepare must reuse passed subst_indices"
+            )
+
+        runner._prepare_async_token_substitution_indices = _forbid_recompute
+        subst_indices = (
             np.array([0, 2], dtype=np.int32),
             np.array([0, 1], dtype=np.int32),
         )
@@ -445,27 +452,39 @@ class TestPostfwdFused:
             torch.tensor([0, 1], dtype=torch.int32),
             torch.tensor([0, 0, 1, 1, -1, -1, -1, -1], dtype=torch.int32),
         )
-        return runner, seq_lens, pending, spec_meta
+        return runner, seq_lens, pending, spec_meta, subst_indices
 
     def test_postfwd_fused_prepare_falls_back_when_unwarmed_after_warmup(self):
-        runner, seq_lens, pending, spec_meta = self._make_postfwd_runner(
+        runner, seq_lens, pending, spec_meta, subst_indices = self._make_postfwd_runner(
             warmup_done=True
         )
         with torch.compiler.set_stance("force_eager"):
             out_seq = runner._postfwd_fused_prepare(
-                seq_lens, pending, 0, 2, np.array([2, 2], dtype=np.int32), spec_meta
+                seq_lens,
+                pending,
+                0,
+                2,
+                np.array([2, 2], dtype=np.int32),
+                spec_meta,
+                subst_indices=subst_indices,
             )
         assert out_seq.tolist() == [9, 18]
         assert "_postfwd_fused_out" not in runner.__dict__
         assert runner._postfwd_stats == [0, 1]
 
     def test_postfwd_fused_prepare_runs_fused_branch_during_warmup(self):
-        runner, seq_lens, pending, spec_meta = self._make_postfwd_runner(
+        runner, seq_lens, pending, spec_meta, subst_indices = self._make_postfwd_runner(
             warmup_done=False
         )
         with torch.compiler.set_stance("force_eager"):
             out_seq = runner._postfwd_fused_prepare(
-                seq_lens, pending, 0, 2, np.array([2, 2], dtype=np.int32), spec_meta
+                seq_lens,
+                pending,
+                0,
+                2,
+                np.array([2, 2], dtype=np.int32),
+                spec_meta,
+                subst_indices=subst_indices,
             )
         assert out_seq.tolist() == [9, 18]
         assert "_postfwd_fused_out" in runner.__dict__
