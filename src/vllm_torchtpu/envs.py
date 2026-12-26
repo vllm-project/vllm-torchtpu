@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS: bool = True
     TPU_DEEPSEEK_V41_DSPARK_LOGITS_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_PALLAS_LOGITS: bool = True
+    TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER: bool = True
     TPU_DEEPSEEK_V41_QB_ROPE_EXACT_ROWS: bool = True
     TPU_DEEPSEEK_V41_QB_BEFORE_SELECTION: bool = False
@@ -781,6 +782,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the logits' rounding (FP32 accumulation order).
     "TPU_DEEPSEEK_V41_PALLAS_LOGITS": env_bool(
         "TPU_DEEPSEEK_V41_PALLAS_LOGITS", default=True
+    ),
+    # Target model logits under EP-DP lockstep, on chips with two cores in the
+    # EP mesh: the two cores of each chip split the Pallas head's weight tiles
+    # (kernels/logits_head.logits_head_pair) at the token buckets it supports.
+    # Every rank then computes the step's whole bucket of rows, idle ranks
+    # included, and keeps its selected rows. Same logits where the selected row
+    # count is a TUNED_TILES shape; other counts move from the XLA dot to the
+    # Pallas head. For decode servers.
+    "TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT": env_bool(
+        "TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT", default=False
     ),
     # Gather RoPE table rows (attention preprocessing, CSA2 inverse RoPE) as
     # 256-row gathers when a step has 257..1024 rows

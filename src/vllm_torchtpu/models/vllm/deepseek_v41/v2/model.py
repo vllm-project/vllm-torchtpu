@@ -21,6 +21,9 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.direct_call import tpu_compile
 from vllm_torchtpu.kernels.experimental import decode_preparation
 from vllm_torchtpu.kernels.logits_head import (
+    is_pair_supported as is_pair_logits_head_shape,
+)
+from vllm_torchtpu.kernels.logits_head import (
     is_supported_shape as is_supported_logits_head_shape,
 )
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.deepseek_v41_mhc_op import (
@@ -64,7 +67,7 @@ from .ced import (
     start_decoder_replay_coordination,
     step_reduce_decoder_bucket,
 )
-from .dspark_sampling import initialize_logits_head
+from .dspark_sampling import initialize_logits_head, initialize_logits_head_pair
 from .engram import Engram, NgramHashState, engram_cache_slots, initialize_engram_gate
 from .host_engram import (
     HOST_ENGRAM_KEY,
@@ -1861,12 +1864,12 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
             engram.upload_hbm_table()
         return loaded
 
-    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+    def _uses_pallas_head(self, hidden_states: torch.Tensor) -> bool:
         weight = self.lm_head.weight
         processor = self.logits_processor
         # What the processor would compute: the plain BF16 head, no scale, cap,
         # or vocab padding. A TP-sharded weight is not a tuned shape.
-        if (
+        return (
             self._logits_head is not None
             and hidden_states.dtype == weight.dtype == torch.bfloat16
             and processor.head_dtype in (None, torch.bfloat16)
@@ -1877,9 +1880,34 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
             and is_supported_logits_head_shape(
                 hidden_states.shape[0], tuple(weight.shape)
             )
-        ):
-            return self._logits_head(hidden_states, weight)
+        )
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if self._uses_pallas_head(hidden_states):
+            return self._logits_head(hidden_states, self.lm_head.weight)
         return super().compute_logits(hidden_states)
+
+    @property
+    def has_lockstep_logits(self) -> bool:
+        return self._pair_logits_head is not None
+
+    def supports_lockstep_logits(self, hidden_states: torch.Tensor) -> bool:
+        return (
+            self._pair_logits_head is not None
+            and self._uses_pallas_head(hidden_states)
+            and is_pair_logits_head_shape(
+                hidden_states.shape[0], tuple(self.lm_head.weight.shape)
+            )
+        )
+
+    def compute_lockstep_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """``compute_logits`` of every row of a step's token bucket, which every
+        EP-DP rank, idle ones included, computes at once: the two cores of
+        each chip split the head (``logits_head_pair``)."""
+        assert self.supports_lockstep_logits(hidden_states)
+        return self._pair_logits_head(
+            hidden_states, self.lm_head.weight, self._ep_rank_index
+        )
 
     def forward(self, *args, **kwargs):
         # Materialize upstream's persistent history outside the compiled model.
@@ -1943,6 +1971,25 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
         self._logits_head = (
             initialize_logits_head() if envs.TPU_DEEPSEEK_V41_PALLAS_LOGITS else None
         )
+        self._pair_logits_head = None
+        if (
+            self._logits_head is not None
+            and envs.TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT
+            and parallel.data_parallel_size > 1
+        ):
+            from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index
+
+            self._pair_logits_head = initialize_logits_head_pair()
+            # Data, not a constant: every rank compiles the same program.
+            self.register_buffer(
+                "_ep_rank_index",
+                torch.tensor(
+                    [[cast(int, ep_mesh_index())]],
+                    dtype=torch.int32,
+                    device=self.lm_head.weight.device,
+                ),
+                persistent=False,
+            )
 
 
 class DeepseekV41VLForCausalLM(upstream_vl.DeepseekV41ForCausalLM):

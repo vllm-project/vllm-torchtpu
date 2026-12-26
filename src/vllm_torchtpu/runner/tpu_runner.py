@@ -841,6 +841,9 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_target_bucket: int | None = None
         self._dp_step_num_chunks: int = 0
         self._dp_step_max_reqs: int = 0
+        # Set at model load: the model whose head compute_selected_logits runs
+        # in EP-DP lockstep.
+        self._lockstep_logits_model: torch.nn.Module | None = None
         # Warm-up only (`_dp_warmup_floor_set`): (tokens, requests) the step's
         # DP-wide maxima are raised to, as if another rank ran a larger batch.
         self._dp_warmup_floor: tuple[int, int] | None = None
@@ -5915,6 +5918,25 @@ class TPUModelRunner(GPUModelRunner):
         validate_online_fp8(model, self.vllm_config.quant_config)
         self.model = model
         self._init_fused_greedy_head()
+        # Every lockstep rank reaches compute_selected_logits in each forward
+        # chunk at the same bucket, idle ranks through _dummy_run, so the
+        # model may pair ranks inside its head (compute_lockstep_logits). A
+        # multimodal wrapper computes logits with its language model's head.
+        logits_model = (
+            model.get_language_model() if supports_multimodal(model) else model
+        )
+        if getattr(logits_model, "has_lockstep_logits", False):
+            # A busy rank must reach compute_selected_logits whenever its idle
+            # chip-mate does: a PCP layout or the fused greedy head would let
+            # it skip the paired head.
+            assert (
+                self._dp_lockstep_enabled()
+                and not self._pcp_enabled
+                and envs.TPU_GREEDY_HEAD_BACKEND != "pallas"
+            ), "lockstep logits need EP-DP lockstep, no PCP and no forced greedy head"
+            self._lockstep_logits_model = logits_model
+            self._fused_greedy_head = None
+            logger.info("Target logits: computed in EP-DP lockstep (chip-pair head)")
         if self._is_deepseek_v41:
             depth = getattr(model, "token_lookback_depth", 0)
             self.lookback_token_ids = (
@@ -8626,14 +8648,37 @@ class TPUModelRunner(GPUModelRunner):
         assert self._fused_greedy_head is not None
         return self._fused_greedy_head(hidden_states)
 
-    @tpu_compile
     def compute_selected_logits(
+        self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
+    ) -> torch.Tensor:
+        model = self._lockstep_logits_model
+        if model is not None and model.supports_lockstep_logits(hidden_states):
+            # The head's chip-mates exchange data inside one program, so it is
+            # compiled on the bucket's rows alone: the same on every rank,
+            # whatever each selects from it.
+            logits = self.compute_lockstep_logits(hidden_states)
+            return self.select_logits_rows(logits, indices_do_sample)
+        return self._compute_selected_logits(hidden_states, indices_do_sample)
+
+    @tpu_compile
+    def _compute_selected_logits(
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
     ) -> torch.Tensor:
         if self.is_pooling_model:
             return torch.empty((0,), device=hidden_states.device)
         selected = torch.index_select(hidden_states, 0, indices_do_sample)
         return self.model.compute_logits(selected)
+
+    @tpu_compile
+    def compute_lockstep_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        assert self._lockstep_logits_model is not None
+        return self._lockstep_logits_model.compute_lockstep_logits(hidden_states)
+
+    @tpu_compile
+    def select_logits_rows(
+        self, logits: torch.Tensor, indices: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.index_select(logits, 0, indices)
 
     @tpu_compile
     def compute_logits_from_hidden_states(
