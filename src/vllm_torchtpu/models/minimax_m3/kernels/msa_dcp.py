@@ -2217,6 +2217,32 @@ def merge_candidates(candidates: jax.Array, topk: int) -> jax.Array:
     return jnp.max(jnp.where(place[:, :, None] == slot, b_i, -1), axis=1)
 
 
+def merge_candidates_t(candidates: jax.Array, topk: int) -> jax.Array:
+    """`merge_head_candidates` of every rank's packed candidates with the
+    tokens on lanes, ``[dcp, G * 2 * topk, T]`` -> selection ``[T, G, topk]``:
+    `merge_candidates`' ranking with the candidates on the leading axes, so
+    its [n, n, T] compares and reductions run whole vregs of tokens
+    (TPU_MINIMAX_M3_DCP_CANDIDATES_T). The same selection."""
+    dcp, width, num_tokens = candidates.shape
+    out = []
+    for g in range(width // (2 * topk)):
+        base = g * 2 * topk
+        s = candidates[:, base : base + topk].reshape(dcp * topk, num_tokens)
+        b = (
+            candidates[:, base + topk : base + 2 * topk]
+            .astype(jnp.int32)
+            .reshape(dcp * topk, num_tokens)
+        )
+        real = s > _NEG_INF
+        s_i, b_i = s[:, None], b[:, None]
+        s_j, b_j = s[None], b[None]
+        ahead = real[None] & ((s_j > s_i) | ((s_j == s_i) & (b_j < b_i)))
+        place = jnp.where(real, jnp.sum(ahead, axis=1, dtype=jnp.int32), topk)
+        slot = jnp.arange(topk, dtype=jnp.int32)[:, None, None]
+        out.append(jnp.max(jnp.where(place[None] == slot, b[None], -1), axis=1))
+    return jnp.stack(out, axis=0).transpose(2, 0, 1)  # [T, G, topk]
+
+
 def _merge_kernel(c_ref, o_ref, *, topk: int):
     """`merge_candidates` of a block of tokens, every head, in VMEM: ``topk``
     steps of (best score, lowest block among its ties) over the ``dcp *
@@ -2600,20 +2626,24 @@ def _unfold_kernel(
 
 def _unfold_kernel_lanes(
     first_ref, count_ref, start_ref, len_ref, large_ref, col_ref, row_ref,
-    s0_ref, b0_ref, s1_ref, b1_ref, f_ref, o_ref, acc_ref, *, heads, topk, scaled,
+    s0_ref, b0_ref, s1_ref, b1_ref, f_ref, o_ref, *acc, heads, topk, scaled,
 ):  # fmt: skip
     """`_unfold_kernel` with the lists built tokens-on-lanes: each tile's
     segment-head runs land in rows of ``acc_ref [G * 2 topk, T]`` (lane =
     token), and a tile is transposed once at the end, not once per segment
     and head. The first segment of every tile runs in a loop with no inner
     loop (tiles interleave), the rest (tiles a request starts in) after it.
-    The same values as `_unfold_kernel`, bit for bit."""
+    The same values as `_unfold_kernel`, bit for bit. Without the scratch
+    ``acc``, ``o_ref`` is that ``[G * 2 topk, T]`` and nothing is
+    transposed."""
+    transposed = not acc
+    acc_ref = o_ref if transposed else acc[0]
     width = 2 * topk
     lane = jax.lax.broadcasted_iota(jnp.int32, (width, _LANE), 1)
     tok_lane = jax.lax.broadcasted_iota(jnp.int32, (1, _UNFOLD_TILE), 1)
     is_score = jax.lax.broadcasted_iota(jnp.int32, (width, _LANE), 0) < topk
     classes = ((s0_ref, b0_ref), (s1_ref, b1_ref))
-    tiles = o_ref.shape[0] // _UNFOLD_TILE
+    tiles = acc_ref.shape[1] // _UNFOLD_TILE
 
     def block(s_ref, b_ref, j):
         nb = s_ref.shape[1] // _LANE
@@ -2690,7 +2720,8 @@ def _unfold_kernel_lanes(
 
     jax.lax.fori_loop(0, tiles, first, 0, unroll=_UNFOLD_UNROLL)
     jax.lax.fori_loop(0, tiles, rest, 0)
-    jax.lax.fori_loop(0, tiles, emit, 0, unroll=_UNFOLD_UNROLL)
+    if not transposed:
+        jax.lax.fori_loop(0, tiles, emit, 0, unroll=_UNFOLD_UNROLL)
 
 
 # `_unfold_kernel_lanes`: tiles a loop step of its straight-line passes.
@@ -2707,6 +2738,7 @@ def unfold_picks(
     *,
     interpret: bool = False,
     lanes: bool = False,
+    transposed: bool = False,
 ) -> jax.Array:
     """`_class_candidates`' packed candidates ``[T, G * 2 * topk]`` from the
     two classes' picks (TPU_MINIMAX_M3_INDEXER_UNFOLD_PICKS), bit for bit: a
@@ -2718,7 +2750,11 @@ def unfold_picks(
     slot. ``row_scale`` (PrefillOpt fp8hl) rescales the large class's
     unforced scores per folded row, as the gather path does. `lanes`
     (TPU_MINIMAX_M3_INDEXER_UNFOLD_LANES): `_unfold_kernel_lanes`, the same
-    bits."""
+    bits. `transposed` (with `lanes`): the kernel's tokens-minor lists, so the
+    result is the transpose of a ``[G * 2 * topk, T]`` array (for consumers
+    that read the tokens on lanes, `merge_candidates_t`)."""
+    if transposed and not lanes:
+        raise ValueError("unfold_picks: transposed lists need lanes")
     topk = classes[0].scores.shape[1]
     max_num_seqs = cu_q_lens.shape[0] - 1
     total = num_tokens
@@ -2754,9 +2790,12 @@ def unfold_picks(
         scaled=scaled,
     )
     width = num_heads * 2 * topk
-    scratch = [pltpu.VMEM((width, total), jnp.float32)] if lanes else []
+    scratch = []
+    if lanes and not transposed:
+        scratch = [pltpu.VMEM((width, total), jnp.float32)]
+    out_shape = (width, total) if transposed else (total, width)
     picks = [x.T for c in classes for x in (c.scores, c.blocks)]  # lane-dense
-    return pl.pallas_call(
+    out = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=7,
@@ -2765,11 +2804,11 @@ def unfold_picks(
             out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
             scratch_shapes=scratch,
         ),
-        out_shape=jax.ShapeDtypeStruct((total, width), jnp.float32),
+        out_shape=jax.ShapeDtypeStruct(out_shape, jnp.float32),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=_unfold_vmem_bytes(classes, total, num_heads)
-            + (width * total * 4 if lanes else 0)
+            + (width * total * 4 if scratch else 0)
             + (16 << 20),
         ),
         interpret=interpret,
@@ -2778,6 +2817,7 @@ def unfold_picks(
         first, last - first, start, length, large, col, rows0.reshape(-1), *picks,
         factor,
     )  # fmt: skip
+    return out.T if transposed else out
 
 
 def _class_candidates(
@@ -2894,7 +2934,10 @@ def _class_candidates(
     ):
         return unfold_picks(
             classes, plan.is_large, cu_q_lens, large_scale, num_heads, num_tokens,
-            interpret=interpret, lanes=envs.TPU_MINIMAX_M3_INDEXER_UNFOLD_LANES,
+            interpret=interpret,
+            lanes=envs.TPU_MINIMAX_M3_INDEXER_UNFOLD_LANES
+            or envs.TPU_MINIMAX_M3_DCP_CANDIDATES_T,
+            transposed=envs.TPU_MINIMAX_M3_DCP_CANDIDATES_T,
         )  # fmt: skip
     return _gather_picks(
         classes, plan.is_large, rows, seq_of_token, large_scale, num_heads, num_tokens
@@ -4429,6 +4472,31 @@ def attend_and_merge(
             q_all,
             kv_cache,
             candidates,
+            seq_lens,
+            block_tables,
+            cu_q_lens,
+            sm_scale=sm_scale,
+            rank=rank,
+            dcp=dcp,
+            scale_cache=scale_cache,
+            q_head_major=True,
+            interpret=interpret,
+            layer=layer,
+            scale_share=scale_share,
+        )
+    elif (
+        selection == "candidates"
+        and not small
+        and envs.TPU_MINIMAX_M3_DCP_CANDIDATES_T
+    ):
+        # TPU_MINIMAX_M3_DCP_CANDIDATES_T: the candidates cross and merge with
+        # the tokens on lanes (`merge_candidates_t`); the prefill indexer's
+        # unfold kernel leaves them so. The same selection.
+        cand_all = jax.lax.all_gather(candidates.T, axis, axis=0)
+        out, lse = msa_attend_selected_dcp(
+            q_all,
+            kv_cache,
+            merge_candidates_t(cand_all, topk),
             seq_lens,
             block_tables,
             cu_q_lens,

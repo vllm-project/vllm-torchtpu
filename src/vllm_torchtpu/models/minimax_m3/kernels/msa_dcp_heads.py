@@ -1299,7 +1299,9 @@ def _own_selection(candidates, *, dcp, replicas, topk, axis, interpret, max_bloc
         # Destination rank d = h * replicas + j gets head h's tokens of
         # share j (every share, when the tokens do not split).
         send = None
-        if split == replicas:
+        if split == replicas and not envs.TPU_MINIMAX_M3_DCP_CANDIDATES_T:
+            # (TPU_MINIMAX_M3_DCP_CANDIDATES_T: the lists are tokens-minor
+            # already, and the XLA words below are one lane-dense fusion.)
             send = msa_dcp.send_candidate_words(candidates, topk, split, interpret)
         if send is None:
             words = msa_dcp.candidate_words(lists, topk).transpose(1, 2, 0)

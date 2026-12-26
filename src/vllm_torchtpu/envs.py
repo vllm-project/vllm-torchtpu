@@ -583,6 +583,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_INDEXER_UNFOLD_PICKS: bool = False
     TPU_MINIMAX_M3_INDEXER_UNFOLD_LANES: bool = False
     TPU_MINIMAX_M3_MSA_PREFILL_PLAN_HBM_LIST: bool = False
+    TPU_MINIMAX_M3_DCP_CANDIDATES_T: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_SC: str = ""
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT: str = ""
@@ -4245,6 +4246,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Same list.
     "TPU_MINIMAX_M3_MSA_PREFILL_PLAN_HBM_LIST": env_bool(
         "TPU_MINIMAX_M3_MSA_PREFILL_PLAN_HBM_LIST", default=False
+    ),
+    # With UNFOLD_PICKS (it runs the UNFOLD_LANES kernel): a prefill step's
+    # candidates leave the unfold kernel with the tokens on lanes, and their
+    # consumers read them so (on every step they take, whatever made the
+    # candidates):
+    # DCP attention over one KV head (msa_dcp.attend_and_merge, steps past
+    # DCP_SMALL_BATCH_TOKENS) all-gathers and merges them tokens-on-lanes
+    # (msa_dcp.merge_candidates_t), and the head-parallel words exchange
+    # builds its words in XLA instead of the send_words kernel's transposes.
+    # Same selection.
+    "TPU_MINIMAX_M3_DCP_CANDIDATES_T": env_bool(
+        "TPU_MINIMAX_M3_DCP_CANDIDATES_T", default=False
     ),
     # SCALES=1: the (synchronous) page exchange also copies each live page's
     # K/V scale rows of the destination's KV head by remote DMA, in place of
