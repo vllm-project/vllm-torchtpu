@@ -48,6 +48,11 @@ ROUTING_MOE_GMM_VMEM_FRACTION_KEY = "tpu_routing_moe_gmm_vmem_fraction"
 # Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
 ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 
+# Opt-in fused Pallas gated-MLP activation + dynamic FP8 quantization ahead of
+# per-channel or per-tensor FP8 down_proj on TPU v7x (Gemma4ForCausalLM). Off by
+# default.
+FUSED_GATED_MLP_FP8_KEY = "tpu_fused_gated_mlp_fp8"
+
 # PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
 # KV connector (host offload) could load as warm. Off by default because host
 # tokens still need new HBM blocks at admission; it becomes the default (and

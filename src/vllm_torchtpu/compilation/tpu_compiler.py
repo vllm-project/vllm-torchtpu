@@ -351,6 +351,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # `stage_len` decides whether the target RPA ops are built with a PREFILL
     # stage of 1 + K queries (a static `chunk_prefill_size`).
     "vllm_torchtpu/runner/verify_prefill_stage.py",
+    "vllm_torchtpu/layers/adapter/gated_mlp_fp8.py",
     "vllm_torchtpu/layers/adapter/linear_common.py",
     "vllm_torchtpu/layers/adapter/router_topk.py",
     "vllm_torchtpu/layers/adapter/quantization",
