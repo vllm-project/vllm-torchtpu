@@ -272,9 +272,17 @@ def _plan(
             pltpu.VMEM((3, n, tiles, _TILE, _TILE), jnp.int32),
             pltpu.VMEM((_long_rows(tiles), _TILE), jnp.int32),
             pltpu.VMEM((_long_rows(tiles), _TILE), jnp.int32),
-            pltpu.VMEM((_STAGE if to_hbm else 1, _TILE, _TILE), jnp.int32),
-            pltpu.SemaphoreType.DMA((_STAGE if to_hbm else 1,)),
-            pltpu.SMEM((1,), jnp.int32),
+            # The HBM list's ring (to_hbm only): slots, their DMA semaphores
+            # and the count of tiles started.
+            *(
+                [
+                    pltpu.VMEM((_STAGE, _TILE, _TILE), jnp.int32),
+                    pltpu.SemaphoreType.DMA((_STAGE,)),
+                    pltpu.SMEM((1,), jnp.int32),
+                ]
+                if to_hbm
+                else []
+            ),
             pltpu.VMEM((flat_rows, _TILE), jnp.int32),
             pltpu.VMEM((flat_rows, _TILE), jnp.int32),
         ],
@@ -296,10 +304,7 @@ def _plan_kernel(
     chunk_ref,  # [3, N, G, 128, 128]
     long_key_ref,  # [_long_rows(G), 128] (`_plan_moves_long`)
     long_dist_ref,
-    stage_ref,  # [_STAGE, 128, 128] token tiles on their way to HBM (to_hbm)
-    stage_sems,
-    count_ref,  # [1] SMEM: token tiles started (to_hbm)
-    *expand_scratch,  # `_plan_expand`'s
+    *rest,  # to_hbm: the ring (`_plan`), then `_plan_expand`'s scratch
     chunk: int,
     width: int,
     key_bits: int,
@@ -315,7 +320,12 @@ def _plan_kernel(
     every move is between sublanes or between vregs, never across lanes."""
     n, c, k = keys_ref.shape
     if to_hbm:
+        # stage_ref [_STAGE, 128, 128]: token tiles on their way to HBM;
+        # count_ref [1] SMEM: token tiles started.
+        stage_ref, stage_sems, count_ref, *expand_scratch = rest
         count_ref[0] = 0
+    else:
+        expand_scratch = rest
 
     def copy(slot, row=0):
         return pltpu.make_async_copy(
