@@ -101,6 +101,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_FP8_GATHER: bool = False
     TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER: bool = False
     TPU_MINIMAX_M3_SP_FUSED_NORM: bool = False
+    TPU_MINIMAX_M3_SP_NORM_RING: bool = False
     TPU_MINIMAX_M3_DECODE_ADD_NORM: str = ""
     TPU_MINIMAX_M3_DECODE_ADD_NORM_RES_HBM: bool = False
     TPU_MINIMAX_M3_SP_E4M3_QKV: bool = False
@@ -1304,6 +1305,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (models/minimax_m3/kernels/sp_norm.py) instead of three XLA fusions.
     "TPU_MINIMAX_M3_SP_FUSED_NORM": env_bool(
         "TPU_MINIMAX_M3_SP_FUSED_NORM", default=False
+    ),
+    # With TPU_MINIMAX_M3_SP_FUSED_NORM, shards of 256+ rows run the fused
+    # norm through a manual copy ring (sp_norm `_pipelined`) instead of the
+    # one-block-per-step grid call: same bits.
+    "TPU_MINIMAX_M3_SP_NORM_RING": env_bool(
+        "TPU_MINIMAX_M3_SP_NORM_RING", default=False
     ),
     # Decode steps whose residual add + Gemma RMSNorm runs as one Pallas pass
     # over VMEM rows (models/minimax_m3/kernels/decode_add_norm.py) instead of

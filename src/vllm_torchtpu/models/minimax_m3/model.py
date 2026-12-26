@@ -98,14 +98,17 @@ class MiniMaxM3DecoderLayer(nn.Module):
         )
         self.tp_size = get_tensor_model_parallel_world_size()
         if self.tp_size > 1 and envs.TPU_MINIMAX_M3_SP_FUSED_NORM:
-            self._add_norm_quant = get_add_norm_quant_op(config.rms_norm_eps)
+            ring = envs.TPU_MINIMAX_M3_SP_NORM_RING
+            self._add_norm_quant = get_add_norm_quant_op(
+                config.rms_norm_eps, ring=ring
+            )
             if self.is_moe_layer and envs.TPU_MINIMAX_M3_SP_FFN_WORDS:
                 self._add_norm_quant_words = get_add_norm_quant_op(
-                    config.rms_norm_eps, words=True
+                    config.rms_norm_eps, words=True, ring=ring
                 )
             if self.is_moe_layer and envs.TPU_MINIMAX_M3_SP_EP_MOE:
                 self._add_norm_quant_ep = get_add_norm_quant_op(
-                    config.rms_norm_eps, ep_rows=True
+                    config.rms_norm_eps, ep_rows=True, ring=ring
                 )
         self._decode_add_norm = None
         if envs.TPU_MINIMAX_M3_DECODE_ADD_NORM:

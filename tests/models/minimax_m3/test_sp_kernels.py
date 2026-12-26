@@ -16,6 +16,8 @@ shard add + norm + e4m3 quantize kernel (interpret mode) against the unfused
 chain model.py runs without TPU_MINIMAX_M3_SP_FUSED_NORM, and the e4m3 matmuls
 (TPU_MINIMAX_M3_SP_E4M3_QKV, TPU_MINIMAX_M3_SP_A2A_E4M3) against f64."""
 
+import functools
+
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -26,6 +28,11 @@ from vllm_torchtpu.models.minimax_m3 import quant, sp_o_proj  # noqa: E402
 from vllm_torchtpu.models.minimax_m3.kernels import sp_norm, sp_quant_rows  # noqa: E402
 
 EPS = 1e-6
+
+
+def _bits(a):
+    a = np.asarray(a)
+    return a.view({1: np.uint8, 2: np.uint16, 4: np.uint32}[a.dtype.itemsize])
 
 
 def _rel(a, ref):
@@ -61,6 +68,30 @@ def test_add_norm_quant_matches_unfused_chain(rows):
     # x * (1 / scale) against x / scale: a rare element lands one e4m3 step off.
     assert np.mean(qf != qr) < 2e-3
     np.testing.assert_allclose(qf, qr, rtol=0.13, atol=2**-9)
+
+
+@pytest.mark.parametrize("rows", [256, 384, 1024])
+@pytest.mark.parametrize("extra", [{}, {"ep_rows": True}, {"words": True}])
+def test_add_norm_quant_ring_matches_grid(rows, extra):
+    """The copy-ring call (`ring`, 2-4 row blocks here) writes the grid
+    call's bits, every output; an eps fault is caught."""
+    rng = np.random.default_rng(rows)
+    hidden = 512
+    shard = jnp.asarray(rng.standard_normal((rows, hidden)) * 3, jnp.bfloat16)
+    update = jnp.asarray(rng.standard_normal((rows, hidden)), jnp.bfloat16)
+    weight = jnp.asarray(1.0 + 0.1 * rng.standard_normal(hidden), jnp.float32)
+    assert sp_norm.pipeline_rows(rows)
+    run = functools.partial(
+        sp_norm.add_norm_quant, shard, update, weight, interpret=True, **extra
+    )
+    ref = run(eps=EPS)
+    got = run(eps=EPS, ring=True)
+    assert len(got) == len(ref)
+    for a, b in zip(got, ref):
+        assert a.dtype == b.dtype and a.shape == b.shape
+        np.testing.assert_array_equal(_bits(a), _bits(b))
+    fault = run(eps=EPS * 1000, ring=True)
+    assert not all(np.array_equal(_bits(a), _bits(b)) for a, b in zip(fault, ref))
 
 
 def test_add_norm_quant_rejects_ragged_rows():

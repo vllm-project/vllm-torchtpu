@@ -43,21 +43,22 @@ def _fake_ep_rows(shard: torch.Tensor, update: torch.Tensor, weight: torch.Tenso
 
 @functools.cache
 def get_add_norm_quant_op(
-    eps: float, words: bool = False, ep_rows: bool = False
+    eps: float, words: bool = False, ep_rows: bool = False, ring: bool = False
 ) -> Callable[..., tuple[torch.Tensor, ...]]:
     """`sp_norm.add_norm_quant` as a torch op, built once per (eps, words,
-    ep_rows) from module ``__init__`` (as `ops.msa.get_msa_op`)."""
+    ep_rows, ring) from module ``__init__`` (as `ops.msa.get_msa_op`)."""
 
     def _jax(
         shard: jax.Array, update: jax.Array, weight: jax.Array
     ) -> tuple[jax.Array, ...]:
         return sp_norm.add_norm_quant(
-            shard, update, weight, eps=eps, words=words, ep_rows=ep_rows
+            shard, update, weight, eps=eps, words=words, ep_rows=ep_rows, ring=ring
         )
 
     name = f"pallas::minimax_m3_sp_add_norm_quant_e{eps!r}"
     name += "_words" if words else ""
     name += "_eprows" if ep_rows else ""
+    name += "_ring" if ring else ""
     op = pallas.jax_op(name.replace(".", "p").replace("-", "m"), _jax)
     op.register_fake(_fake_words if words else _fake_ep_rows if ep_rows else _fake)
     return op
