@@ -35,6 +35,9 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2.wrapper import (
     ragged_gather_reduce_v2,
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
+    _TOKEN_SUBCHUNK as V3_TOKEN_SUBCHUNK,
+)
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
     ragged_gather_reduce as ragged_gather_reduce_v3,
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_scatter import ragged_scatter
@@ -80,6 +83,17 @@ def ragged_scatter_and_reduce(
     )
     out = out.sum(axis=-2)
     return out
+
+
+def _v3_reaches_sparse_core_kernel(x: jax.Array) -> bool:
+    """Whether ragged_gather_reduce_v3 sends x to its SparseCore kernel rather
+    than its own fallback; mirrors the entry checks of that function."""
+    if get_sparse_core_info() is None or x.dtype != jnp.bfloat16:
+        return False
+    info = pltpu.get_tpu_info()
+    if x.shape[-1] % info.num_lanes != 0:
+        return False
+    return x.size * x.dtype.itemsize * 2 >= info.vmem_capacity_bytes * 0.6
 
 
 def _time_function(fn, *args, n_repeats=100):
@@ -156,11 +170,20 @@ class ScatterTest(jtu.JaxTestCase):
         desired = reference_ragged_gather_reduce(
             x, indices, topk_weights, valid_rows_mask, reduce_group_size
         )
-        for rgr, name in (
+        kernels = [
             (ragged_gather_reduce_v1, "ragged_gather_reduce_v1"),
             (ragged_gather_reduce_v2, "ragged_gather_reduce_v2"),
-            (ragged_gather_reduce_v3, "ragged_gather_reduce_v3"),
+        ]
+        # v3's SparseCore kernel handles one token subchunk per SIMD lane and
+        # asserts the two match (16 lanes; v6e has 8), so v3 is left out only
+        # where this shape would reach that kernel on a chip with another lane
+        # count. Its own fallback, and v1 and v2, are checked on every chip.
+        if (
+            not _v3_reaches_sparse_core_kernel(x)
+            or get_sparse_core_info().num_lanes == V3_TOKEN_SUBCHUNK
         ):
+            kernels.append((ragged_gather_reduce_v3, "ragged_gather_reduce_v3"))
+        for rgr, name in kernels:
             try:
                 actual = rgr(
                     x, indices, topk_weights, valid_rows_mask, reduce_group_size
@@ -177,30 +200,53 @@ class ScatterTest(jtu.JaxTestCase):
         the row partitions fit the SIMD lanes. Covers v2 only: v1 still
         asserts on this width.
         """
-        out_size, hidden, rgs = 16384, 768, 8
+        input_size, hidden, rgs = 16384, 768, 8
         start, end = 300, 2358
-        key = jax.random.key(0)
-        x = jax.random.normal(key, (out_size, hidden), jnp.float32)
-        x = x.astype(jnp.bfloat16)
-        indices = jax.random.permutation(key, out_size)
-        topk_weights = jax.random.normal(key, (out_size,), jnp.bfloat16)
-        valid_rows_mask = jnp.logical_and(start <= indices, indices < end)
+        info = pltpu.get_tpu_info()
+        if get_sparse_core_info(info) is None:
+            self.skipTest("no SparseCore on this TPU")
         # The SparseCore kernel, not the TensorCore fallback, has to serve this
-        # shape, or the test passes without reaching the column split.
+        # shape, or the test passes without reaching the column split. Twice
+        # the source the VMEM threshold asks for keeps it on the kernel
+        # whatever this TPU's VMEM capacity is (v6e's 128 MiB alone sends a
+        # 16384-row source to the fallback).
+        source_rows = max(
+            input_size, 2 * int(info.vmem_capacity_bytes * 0.6 / (2 * hidden * 2))
+        )
         cfg = rgr_v2_config.Config(
-            input_size=indices.size,
+            input_size=input_size,
             hidden_size=hidden,
-            source_rows=out_size,
+            source_rows=source_rows,
             reduce_group_size=rgs,
-            in_dtype=x.dtype,
+            in_dtype=jnp.bfloat16,
             core_axis_name="core",
             subcore_axis_name="subcore",
-            tpu_info=pltpu.get_tpu_info(),
+            tpu_info=info,
         )
-        if get_sparse_core_info(cfg.tpu_info) is None:
-            self.skipTest("no SparseCore on this TPU")
+        # The largest lane-aligned power-of-two column split, worked out from
+        # the chip geometry rather than read from the config under test:
+        # 768 = 6 x 128 splits at most in two, leaving num_tot_cores / 2 row
+        # partitions. On a SparseCore with more of those than SIMD lanes (v6e:
+        # 32 subcores, 8 lanes) no legal split exists.
+        max_col_parts = 1
+        while (
+            cfg.num_tot_cores % (max_col_parts * 2) == 0
+            and hidden % (info.num_lanes * max_col_parts * 2) == 0
+        ):
+            max_col_parts *= 2
+        if cfg.num_tot_cores // max_col_parts > cfg.sc_info.num_lanes:
+            self.skipTest(
+                f"hidden size {hidden} has no column split that fits the "
+                f"{cfg.sc_info.num_lanes} SIMD lanes of this TPU's SparseCore"
+            )
         self.assertFalse(cfg.should_fallback)
         self.assertLessEqual(cfg.num_row_partitions, cfg.sc_info.num_lanes)
+        key = jax.random.key(0)
+        x = jax.random.normal(key, (source_rows, hidden), jnp.float32)
+        x = x.astype(jnp.bfloat16)
+        indices = jax.random.permutation(key, source_rows)[:input_size]
+        topk_weights = jax.random.normal(key, (input_size,), jnp.bfloat16)
+        valid_rows_mask = jnp.logical_and(start <= indices, indices < end)
         desired = reference_ragged_gather_reduce(
             x, indices, topk_weights, valid_rows_mask, rgs
         )
