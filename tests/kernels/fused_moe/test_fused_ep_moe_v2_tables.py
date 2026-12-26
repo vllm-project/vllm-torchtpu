@@ -1004,3 +1004,17 @@ def test_chip_presum_returns_every_pick_once(skew):
                 got[t] += w[t, k] * final[t, k]
     want = np.einsum("tk,tkh->th", np.where(ids < e_total, w, 0), out)
     np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("n,repeats", [(8192, 4), (1024, 4), (80, 6), (24, 10)])
+def test_repeat_bits_matches_numpy_repeat(n, repeats):
+    """The routing scale bits' byte-matmul repeat equals np.repeat for any bit
+    pattern: sign bit, every byte, zero and all-ones words included."""
+    from vllm_torchtpu.kernels.fused_moe.v2.layer import _repeat_bits
+
+    rng = np.random.default_rng(n + repeats)
+    bits = rng.integers(-(1 << 31), 1 << 31, n, dtype=np.int64).astype(np.int32)
+    bits[:3] = (0, -1, np.int32(-(1 << 31)))
+    np.testing.assert_array_equal(
+        np.asarray(_repeat_bits(jnp.asarray(bits), repeats)), np.repeat(bits, repeats)
+    )

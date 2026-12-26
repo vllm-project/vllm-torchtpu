@@ -260,6 +260,36 @@ def _unpack_routing_exchange(exchange, layout, t_local, topk, e_total):
     return pairs, scale_bits, counts, weights
 
 
+def _repeat_bits(bits, repeats):
+    """jnp.repeat(bits, repeats) for i32 `bits` [n], as one 0/1 matmul over
+    the four bytes of each word.
+
+    XLA spells the repeat as a [n, repeats] broadcast (`repeats` live lanes
+    in each 128-lane row) and then relayouts it flat; this builds the
+    lane-dense [n / 128, 128 * repeats] result directly. Exact for any bit
+    pattern: each output is one byte (< 256, exact in bf16) times 1.0,
+    summed with zeros in f32.
+    """
+    (n_in,) = bits.shape
+    lanes = HIDDEN_LANE_BLOCK
+    n = align_up(n_in, lanes)
+    bits = jnp.pad(bits, (0, n - n_in))
+    shifts = 8 * jnp.arange(4, dtype=jnp.int32)[:, None, None]
+    planes = (
+        jnp.right_shift(bits.reshape(1, n // lanes, lanes), shifts) & 255
+    ).reshape(4 * n // lanes, lanes)
+    spread = (
+        jnp.arange(lanes * repeats, dtype=jnp.int32)[None, :] // repeats
+        == jnp.arange(lanes, dtype=jnp.int32)[:, None]
+    ).astype(jnp.bfloat16)
+    out = jnp.dot(
+        planes.astype(jnp.bfloat16), spread, preferred_element_type=jnp.float32
+    ).astype(jnp.int32)
+    out = out.reshape(4, n // lanes, lanes * repeats)
+    word = out[0] | (out[1] << 8) | (out[2] << 16) | (out[3] << 24)
+    return word.reshape(n * repeats)[: n_in * repeats]
+
+
 def _relabel_expert_ids_to_mesh_order(topk_idx, *, g_local, mesh_ep_ranks):
     """Map selected experts from EP-rank order to device-mesh order.
 
@@ -874,10 +904,10 @@ def fused_ep_moe_v2(
         # of the collective is longer than the scatters behind it. Same bits
         # either way; only the queue moves. The row scales the scale slab
         # scatters are repeated per pick before the fence: they need only the
-        # payload, and built behind it their relayout (~6.5 us at 8192
-        # tokens) would wait for the rows to land.
+        # payload, and built behind it the repeat would wait for the rows to
+        # land.
         scale_bits = (
-            jnp.repeat(cast(jax.Array, scale_bits_g), topk)
+            _repeat_bits(cast(jax.Array, scale_bits_g), topk)
             if form.quantized_activations
             else None
         )
