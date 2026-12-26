@@ -610,8 +610,8 @@ def _all_pairs_barrier(ep):
         pl.semaphore_wait(second, ep)
 
 
-def _ref_words(ref, what):
-    """``ref`` viewed as 32-bit words, for ``what``.
+def _ref_words(ref, what, dtype=jnp.uint32):
+    """``ref`` viewed as 32-bit words (``dtype``), for ``what``.
 
     The ref-level view is a PRIVATE jax method -- Pallas exports
     pltpu.bitcast for values but has no public equivalent for a ref. It
@@ -627,7 +627,7 @@ def _ref_words(ref, what):
             "Pallas equivalent for a ref-level bitcast, so this needs a port "
             "rather than a rename."
         )
-    return ref.bitcast(jnp.uint32)
+    return ref.bitcast(dtype)
 
 
 def _rows_from_words(lhs_vm, slot, height, words, stride, dtype):
@@ -702,6 +702,7 @@ def _build_fused_ep_moe_kernel(
     tail_barrier=True,
     presum_rows=False,
     relay_tokens=0,
+    one_buffer=False,
 ):
     """Build the pallas_call and the function that invokes it. ``wire_dtype``:
     `host.weight_form`'s wire override (None: the format's own wire).
@@ -735,7 +736,12 @@ def _build_fused_ep_moe_kernel(
     relays go to the sibling core's slab, one row per token past the slab
     (`host.relay_row_base`), from the slab once their tile has committed;
     the sibling waits for them at the head of the visit that adds them,
-    per sibling visit (`host.shard_absorb_list`'s counts)."""
+    per sibling visit (`host.shard_absorb_list`'s counts).
+
+    ``one_buffer``: the activation scale slab and the pre-sum lists come as
+    views of `host.shard_slab_scatter_flat`'s one buffer, each read at its
+    section (`host.slab_sections`) rather than sliced out of it in front of
+    the kernel."""
     if act_fn not in ACT_FNS:
         raise NotImplementedError(
             f"the fused EP MoE kernel fuses {ACT_FNS}; got {act_fn!r}"
@@ -997,6 +1003,15 @@ def _build_fused_ep_moe_kernel(
     presum_lmax = host.presum_list_rows(ragged_rows_alloc) if presum_rows else 0
     relay_lmax = host.relay_list_rows(relay_tokens)
     relay_base = host.relay_row_base(ragged_rows_alloc)
+    # Where each table starts in the operand that carries it: 0, or its
+    # section of the one slab-scatter buffer.
+    scale_row0 = words_at = relay_at = 0
+    if one_buffer:
+        scale_at, words_at = host.slab_sections(
+            ragged_rows_alloc, form.quantized_activations
+        )
+        scale_row0 = 0 if scale_at is None else scale_at // HIDDEN_LANE_BLOCK
+        relay_at = words_at + 2 * presum_lmax
     # An unquantized wire's scale mirror only carries ones (wire_row_and_scale),
     # so such a build moves no mirror and its combine applies no row scale.
     moves_mirror = jnp.dtype(form.wire_dtype) != jnp.dtype(host.BF16)
@@ -1079,6 +1094,11 @@ def _build_fused_ep_moe_kernel(
         w2b_hbm = next(it) if has_w2_bias else None
         absorb_words_hbm = next(it) if presum_rows else None
         absorb_ratio_hbm = next(it) if presum_rows else None
+        if one_buffer and ls_hbm is not None:
+            # The slab-scatter buffer is i32 and the scale slab f32 bits: an
+            # f32 view XLA would materialize as a copy. (The ratios stage as
+            # i32 words, `ratio_of`.)
+            ls_hbm = _ref_words(ls_hbm, "the scale slab's f32 view", jnp.float32)
         relay_words_hbm = next(it) if relays else None
         relay_tok_hbm = next(it) if relays else None
         if rhs_packed4:
@@ -1499,7 +1519,12 @@ def _build_fused_ep_moe_kernel(
                 @pl.when(active)
                 def _():
                     pltpu.make_async_copy(
-                        ls_hbm.at[pl.ds(row_base // HIDDEN_LANE_BLOCK, ls_window_rows)],
+                        ls_hbm.at[
+                            pl.ds(
+                                scale_row0 + row_base // HIDDEN_LANE_BLOCK,
+                                ls_window_rows,
+                            )
+                        ],
                         ls_vm.at[slot],
                         lhs_sems.at[slot],
                     ).start()
@@ -1616,23 +1641,32 @@ def _build_fused_ep_moe_kernel(
             carry = lax.fori_loop(0, main, step, carry)
             return lax.fori_loop(main * unroll, count, body, carry)
 
+        def ratio_of(entry):
+            """A pre-sum ratio, f32, from its list entry."""
+            return lax.bitcast_convert_type(entry, jnp.float32) if one_buffer else entry
+
+        def section(ref, at, rows):
+            """``rows`` entries of ``ref`` from ``at``; the whole ref where the
+            table is its own operand."""
+            return ref.at[pl.ds(at, rows)] if one_buffer else ref
+
         def absorb_list_copies():
             """The pre-sum list's two HBM -> SMEM copies, whole length."""
             return [
-                pltpu.make_async_copy(src, dst, list_sem)
-                for src, dst in (
-                    (absorb_words_hbm, absorb_words_sm),
-                    (absorb_ratio_hbm, absorb_ratio_sm),
+                pltpu.make_async_copy(section(src, at, presum_lmax), dst, list_sem)
+                for src, at, dst in (
+                    (absorb_words_hbm, words_at, absorb_words_sm),
+                    (absorb_ratio_hbm, words_at + presum_lmax, absorb_ratio_sm),
                 )
             ]
 
         def relay_list_copies():
             """The relay list's two HBM -> SMEM copies, whole length."""
             return [
-                pltpu.make_async_copy(src, dst, relay_list_sem)
-                for src, dst in (
-                    (relay_words_hbm, relay_words_sm),
-                    (relay_tok_hbm, relay_tok_sm),
+                pltpu.make_async_copy(section(src, at, relay_lmax), dst, relay_list_sem)
+                for src, at, dst in (
+                    (relay_words_hbm, relay_at, relay_words_sm),
+                    (relay_tok_hbm, relay_at + relay_lmax, relay_tok_sm),
                 )
             ]
 
@@ -1718,7 +1752,7 @@ def _build_fused_ep_moe_kernel(
                 row = absorber_row(j)
                 prev = absorber_row(jnp.maximum(j - 1, 0))
                 first = jnp.logical_or(j == 0, prev != row)
-                ratio = absorb_ratio_sm[start + j]
+                ratio = ratio_of(absorb_ratio_sm[start + j])
                 own_lo, own_hi = halves(out_vm[parity, row - row_base])
                 part_lo, part_hi = halves(pbuf_vm[j])
                 acc_lo = jnp.where(first, own_lo, acc[0]) + ratio * part_lo
@@ -2685,7 +2719,8 @@ def _build_fused_ep_moe_kernel(
         + (
             [
                 pltpu.SMEM((presum_lmax,), jnp.int32),  # absorb_words_sm
-                pltpu.SMEM((presum_lmax,), jnp.float32),  # absorb_ratio_sm
+                # absorb_ratio_sm: f32 bits as they come in the one buffer
+                pltpu.SMEM((presum_lmax,), jnp.int32 if one_buffer else jnp.float32),
                 pltpu.SMEM((3,), jnp.int32),  # cursor_sm
                 pltpu.SemaphoreType.DMA,  # list_sem
                 pltpu.SemaphoreType.DMA,  # part_sem
@@ -2824,7 +2859,9 @@ def _build_fused_ep_moe_kernel(
 
         absorb = (counts, words, ratios[, relay words, relay tokens]) is
         `host.shard_absorb_list`'s counts and `host.absorb_list_entries`'
-        lists, exactly where the build pre-sums."""
+        lists, exactly where the build pre-sums. A ``one_buffer`` build takes
+        `host.shard_slab_scatter_flat`'s i32 buffer for act_scales and every
+        list."""
         # tables = the block-unit transport tuple and the row-unit push
         # tuple, (rows, base) from shard_expert_slabs, act_scales the
         # activation scale slab in the dense lane-block view
@@ -2861,15 +2898,16 @@ def _build_fused_ep_moe_kernel(
                     f"{what}, and it is "
                     f"{'present' if operand is not None else 'absent'}"
                 )
-        act_scale_arg = (
-            (
+        if not has_act_scale:
+            act_scale_arg = ()
+        elif one_buffer:  # the one buffer's [rows, lanes] view, read at its section
+            act_scale_arg = (act_scales.reshape(-1, HIDDEN_LANE_BLOCK),)
+        else:
+            act_scale_arg = (
                 act_scales.reshape(
                     host.act_scale_slab_rows(ragged_rows_alloc), HIDDEN_LANE_BLOCK
                 ),
             )
-            if has_act_scale
-            else ()
-        )
         if not has_scales:
             scale_args = ()
         elif packed_scales:  # bf16-pair words, widened where they are read

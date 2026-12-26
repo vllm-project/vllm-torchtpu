@@ -53,8 +53,10 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     shard_expert_slabs,
     shard_push_tables_in_rows,
     shard_slab_scatter,
+    shard_slab_scatter_flat,
     shard_token_gather,
     shard_transport_tables_in_blocks,
+    slab_token_gather,
     token_gather_window_rows,
     weight_form,
     weight_format_of_dtype,
@@ -472,8 +474,10 @@ def fused_ep_moe_v2(
     wait for the activation all-gather (`AGQ_MIN_LOCAL_TOKENS`); None never
     makes them wait.
     one_scatter builds the token gather, the activation scale slab and the
-    pre-sum list in one scatter (`host.shard_slab_scatter`) rather than one
-    each: the same tables in one SparseCore call.
+    pre-sum list in one scatter (`host.shard_slab_scatter_flat`) rather than
+    one each: the same tables in one SparseCore call. Without
+    gather_positions the kernel then reads the scale slab and the lists in
+    that call's buffer (the kernel builder's ``one_buffer``).
     small_exchange gathers the routing payload with the Pallas small
     all-gather (`tp_all_reduce.all_gather_small`: one barrier and a direct
     copy to every peer) rather than XLA's all-gather, which TPUs run as a
@@ -670,6 +674,9 @@ def fused_ep_moe_v2(
                 "hash_topk_ids are expert ids and must be an integer dtype; "
                 f"got {jnp.dtype(hash_topk_ids.dtype).name}"
             )
+    # The kernel reads the one scatter's buffer as it is, unless the token
+    # gather is remapped to a gather order after it.
+    one_buffer = one_scatter and gather_positions is None
     kfn = build_fused_ep_moe_kernel(
         g_local=g_local,
         capacity=capacity,
@@ -691,6 +698,7 @@ def fused_ep_moe_v2(
         **({} if tail_barrier else {"tail_barrier": False}),
         **({"presum_rows": True} if presum_rows else {}),
         **({"relay_tokens": T} if presum_chips else {}),
+        **({"one_buffer": True} if one_buffer else {}),
     )
 
     layout = _exchange_layout(
@@ -942,9 +950,14 @@ def fused_ep_moe_v2(
             slab_row, scale_bits, q_g, absorb = lax.optimization_barrier(
                 (slab_row, scale_bits, q_g, absorb)
             )
-        scale_flat = None
-        if one_scatter:
-            token_gather, scale_flat, entries = shard_slab_scatter(
+        if one_buffer:
+            # The scale slab and the lists stay in the one scatter's buffer,
+            # where the kernel reads each at its section; the token gather is
+            # clamped into a table of its own that reaches as far past the
+            # slab as the kernel's fixed index window can copy
+            # (`token_gather_window_rows`).
+            gather_rows = ragged_stride + token_gather_window_rows(capacity)
+            plan_buf = shard_slab_scatter_flat(
                 routing,
                 me,
                 shard_stride=ragged_stride,
@@ -952,61 +965,82 @@ def fused_ep_moe_v2(
                 scale_bits=scale_bits,
                 absorb=None if absorb is None else absorb[1:],
                 relay_rows=relay_rows,
+                min_size=gather_rows,
             )
+            token_gather = slab_token_gather(routing, plan_buf, gather_rows)
+            # The kernel reads the scale slab and the ratios as the f32 bits
+            # they are, through views of the i32 buffer it is handed.
+            scale_slab = plan_buf if form.quantized_activations else None
             if absorb is not None:
-                absorb = (absorb[0], *cast(tuple, entries))
+                absorb = (absorb[0], *[plan_buf] * (4 if relay_rows else 2))
         else:
-            if absorb is not None:
-                absorb = (
-                    absorb[0],
-                    *absorb_list_entries(*absorb[1:], ragged_stride, relay_rows),
+            scale_flat = None
+            if one_scatter:
+                token_gather, scale_flat, entries = shard_slab_scatter(
+                    routing,
+                    me,
+                    shard_stride=ragged_stride,
+                    rows=slab_row,
+                    scale_bits=scale_bits,
+                    absorb=None if absorb is None else absorb[1:],
+                    relay_rows=relay_rows,
                 )
-            token_gather = shard_token_gather(
-                routing, me, shard_stride=ragged_stride, rows=slab_row
-            )
-        if gather_positions is not None:
-            # The rows were gathered in another order than the mesh's, so
-            # token t -- row t % t_local of shard t // t_local -- sits in the
-            # block of that shard's gather position. Only this index into
-            # q_g moves; the plan, the pushes and the combine stay in mesh
-            # order.
-            src = token_gather // t_local
-            token_gather = jnp.asarray(gather_positions, jnp.int32)[src] * t_local + (
-                token_gather - src * t_local
-            )
-        # The kernel DMA-aligns each logical expert window down by as much as
-        # 127 int32 rows and always copies a full fixed window. Pad after the
-        # scatter (rather than enlarging its destination) so the off-shard
-        # sentinel remains out of range and cannot write a live padding row.
-        token_gather = jnp.pad(token_gather, (0, token_gather_window_rows(capacity)))
-        # The activation row scale, scattered onto the slab row each routed
-        # pair computes on. It exists only where the rows were quantized.
-        #
-        # The slab is built flat and handed over in the dense lane-block
-        # view, which is the same bytes in the same order and so costs
-        # nothing. A column would cost a copy of the whole slab: [rows, 1]
-        # is padded out to a full lane block on the way to the kernel, and
-        # that copy is the largest single piece of glue above a thousand
-        # rows. The kernel rebuilds the column a tile at a time instead.
-        #
-        # The scatter runs the length of the view rather than of the slab.
-        # Those extra elements are past the slab's last row, so a pair the
-        # rebase sent past the end lands on one of them instead of being
-        # dropped; nothing reads them, and the slab's own rows are the same
-        # either way.
-        if form.quantized_activations:
-            scale_rows = act_scale_slab_rows(ragged_stride)
-            if scale_flat is None:
-                scale_flat = (
-                    jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)
-                    .at[slab_row]
-                    .add(scale_bits, mode="drop")
+                if absorb is not None:
+                    absorb = (absorb[0], *cast(tuple, entries))
+            else:
+                if absorb is not None:
+                    absorb = (
+                        absorb[0],
+                        *absorb_list_entries(*absorb[1:], ragged_stride, relay_rows),
+                    )
+                token_gather = shard_token_gather(
+                    routing, me, shard_stride=ragged_stride, rows=slab_row
                 )
-            scale_slab = lax.bitcast_convert_type(scale_flat, jnp.float32).reshape(
-                scale_rows, HIDDEN_LANE_BLOCK
+            if gather_positions is not None:
+                # The rows were gathered in another order than the mesh's, so
+                # token t -- row t % t_local of shard t // t_local -- sits in the
+                # block of that shard's gather position. Only this index into
+                # q_g moves; the plan, the pushes and the combine stay in mesh
+                # order.
+                src = token_gather // t_local
+                token_gather = jnp.asarray(gather_positions, jnp.int32)[
+                    src
+                ] * t_local + (token_gather - src * t_local)
+            # The kernel DMA-aligns each logical expert window down by as much as
+            # 127 int32 rows and always copies a full fixed window. Pad after the
+            # scatter (rather than enlarging its destination) so the off-shard
+            # sentinel remains out of range and cannot write a live padding row.
+            token_gather = jnp.pad(
+                token_gather, (0, token_gather_window_rows(capacity))
             )
-        else:
-            scale_slab = None
+            # The activation row scale, scattered onto the slab row each routed
+            # pair computes on. It exists only where the rows were quantized.
+            #
+            # The slab is built flat and handed over in the dense lane-block
+            # view, which is the same bytes in the same order and so costs
+            # nothing. A column would cost a copy of the whole slab: [rows, 1]
+            # is padded out to a full lane block on the way to the kernel, and
+            # that copy is the largest single piece of glue above a thousand
+            # rows. The kernel rebuilds the column a tile at a time instead.
+            #
+            # The scatter runs the length of the view rather than of the slab.
+            # Those extra elements are past the slab's last row, so a pair the
+            # rebase sent past the end lands on one of them instead of being
+            # dropped; nothing reads them, and the slab's own rows are the same
+            # either way.
+            if form.quantized_activations:
+                scale_rows = act_scale_slab_rows(ragged_stride)
+                if scale_flat is None:
+                    scale_flat = (
+                        jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)
+                        .at[slab_row]
+                        .add(scale_bits, mode="drop")
+                    )
+                scale_slab = lax.bitcast_convert_type(scale_flat, jnp.float32).reshape(
+                    scale_rows, HIDDEN_LANE_BLOCK
+                )
+            else:
+                scale_slab = None
         expert_rows, slab_base = shard_expert_slabs(routing, me, e_total=e_total, ep=ep)
         recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
         # The bias tables are per expert and per output channel on every

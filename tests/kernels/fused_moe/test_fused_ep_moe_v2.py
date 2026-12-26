@@ -1429,3 +1429,58 @@ def test_sp_build_presums_across_a_chips_two_cores():
     assert _relative_l2(chips[merged], per_shard[merged]) < 4e-3
     assert _worst_token_relative_l2(chips[merged], per_shard[merged]) < 1e-2
     assert (chips[merged] != per_shard[merged]).any(axis=1).mean() > 0.5
+
+
+@pytest.mark.parametrize("presum", [False, True], ids=["plain", "presum_chips"])
+def test_sp_build_reads_the_one_scatter_buffer_in_place(presum):
+    """With `one_scatter` the kernel reads the activation scale slab and the
+    pre-sum and relay lists at their sections of the one scatter's buffer
+    (`host.slab_sections`): the same bits as the build that takes each
+    table as its own operand (`one_scatter=False`)."""
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+
+    hidden, inter, e_total, topk, qb, capacity = 2048, 512, 32, 4, 128, 256
+    tokens = EP * kernel.COMBINE_MIN_TOKENS
+    mesh = _mesh()
+    weights, scales, _ = _make_fp4_weights(
+        mesh, 73, hidden=hidden, inter=inter, e_total=e_total, rhs_qb=qb
+    )
+    pairs = [
+        scale_pairs.pack(s.astype(jnp.bfloat16).astype(jnp.float32)[:, :, None, :])
+        for s in scales
+    ]
+    x, gating = _make_inputs(mesh, 74, tokens=tokens, hidden=hidden, e_total=e_total)
+    ids = _grouped_ids(75, tokens=tokens, topk=topk, e_total=e_total)
+    q, q_scale = kernel.rowquant_fp8(x)
+
+    def call(one_scatter):
+        return np.asarray(
+            fused_ep_moe_v2(
+                q,
+                *weights,
+                *pairs,
+                gating,
+                topk=topk,
+                renormalize=True,
+                mesh=mesh,
+                capacity=capacity,
+                height_rungs=1,
+                commit_slab=True,
+                weight_format=WeightFormat.FP4,
+                rhs_qb=qb,
+                hash_topk_ids=jax.device_put(ids, NamedSharding(mesh, P(AXIS))),
+                wire_dtype=jnp.bfloat16,
+                fp4_colscale=True,
+                packed_scales=True,
+                x_scale=q_scale,
+                sharded_plan=True,
+                tail_barrier=False,
+                presum_rows=presum,
+                presum_chips=presum,
+                one_scatter=one_scatter,
+            )
+        ).astype(np.float32)
+
+    separate, in_place = call(False), call(True)
+    assert np.isfinite(in_place).all() and np.abs(in_place).max() > 0
+    np.testing.assert_array_equal(in_place, separate)

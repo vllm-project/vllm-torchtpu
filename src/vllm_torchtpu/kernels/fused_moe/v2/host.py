@@ -1188,13 +1188,34 @@ def _clamp_token_gather(routing, scattered):
     return jnp.clip(scattered, jnp.int32(gather_lo), jnp.int32(gather_hi))
 
 
-def shard_slab_scatter(
-    routing, me, *, shard_stride, rows, scale_bits, absorb, relay_rows=0
+def slab_sections(shard_stride, scale):
+    """Where `shard_slab_scatter_flat` lays its tables out in its one
+    buffer: (the activation scale slab's first element, or None without
+    ``scale``; the pre-sum lists' first, in `absorb_list_entries`' layout).
+    The token gather is first, at 0; the scale slab starts on the lane block
+    after it, so its dense [rows, 128] view is a row range of the buffer's."""
+    if not scale:
+        return None, shard_stride
+    scale_at = align_up(shard_stride, HIDDEN_LANE_BLOCK)
+    return scale_at, scale_at + act_scale_slab_rows(shard_stride) * HIDDEN_LANE_BLOCK
+
+
+# `shard_slab_scatter_flat`'s buffer is a whole number of these, so its
+# dense [rows, 128] view is the same bytes in the same tiles.
+SLAB_BUFFER_ALIGNMENT = 8 * HIDDEN_LANE_BLOCK
+
+
+def shard_slab_scatter_flat(
+    routing, me, *, shard_stride, rows, scale_bits, absorb, relay_rows=0, min_size=0
 ):
     """`shard_token_gather`, the activation scale slab (`act_scale_slab_rows`
     lane blocks of row-scale bits at `rows`, i32) and `absorb_list_entries`
-    of (slots, values) from ONE scatter: (token gather, flat scale slab or
-    None, (words, ratios) or None), the same values the three scatters give.
+    of (slots, values) from ONE scatter, in one i32 buffer laid out by
+    `slab_sections`, at least ``min_size`` long: the same values the three
+    scatters give, the token gather still to clamp (`slab_token_gather`).
+    The kernel reads the scale slab and the lists in the buffer
+    (`build_fused_ep_moe_kernel`'s ``one_buffer``): sliced apart, they cost
+    one copy each in front of the kernel.
 
     XLA hands each scatter to the SparseCore as its own call and runs a
     shard's calls there one after another, each issued only once the one
@@ -1207,43 +1228,59 @@ def shard_slab_scatter(
     ``relay_rows`` is `absorb_list_entries`' own.
     """
     del me
-    pieces = [(shard_stride, rows, _token_of_pair(routing))]
+    scale_at, lists_at = slab_sections(shard_stride, scale_bits is not None)
+    pieces = [(0, shard_stride, rows, _token_of_pair(routing))]
     if scale_bits is not None:
-        pieces.append(
-            (act_scale_slab_rows(shard_stride) * HIDDEN_LANE_BLOCK, rows, scale_bits)
-        )
+        pieces.append((scale_at, lists_at - scale_at, rows, scale_bits))
+    end = lists_at
     if absorb is not None:
         slots, values = absorb
-        pieces.append(
-            (
-                _list_section_rows(shard_stride, relay_rows) + slots.shape[0],
-                slots,
-                values,
-            )
-        )
-    total = sum(size for size, _, _ in pieces)
-    index, update, start, spill = [], [], 0, total
-    for size, at, value in pieces:
+        size = _list_section_rows(shard_stride, relay_rows) + slots.shape[0]
+        pieces.append((lists_at, size, slots, values))
+        end += size
+    total = align_up(max(end, min_size), SLAB_BUFFER_ALIGNMENT)
+    index, update, spill = [], [], total
+    for start, size, at, value in pieces:
         n = at.shape[0]
         past = spill + jnp.arange(n, dtype=jnp.int32)
         index.append(jnp.where((at >= 0) & (at < size), at + start, past))
         update.append(value)
-        start += size
         spill += n
-    flat = (
+    return (
         jnp.zeros((total,), jnp.int32)
         .at[jnp.concatenate(index)]
         .add(jnp.concatenate(update), mode="drop")
     )
-    tables, start = [], 0
-    for size, _, _ in pieces:
-        tables.append(flat[start : start + size])
-        start += size
-    token_gather = _clamp_token_gather(routing, tables[0])
-    scale_slab = tables[1] if scale_bits is not None else None
+
+
+def slab_token_gather(routing, flat, rows):
+    """The token gather out of `shard_slab_scatter_flat`'s buffer, its first
+    ``rows`` entries clamped as `shard_token_gather` clamps it. Rows past
+    the slab's come from the next section: clamped, they are in bounds for
+    a reader that copies past the slab's end and uses none of them."""
+    return _clamp_token_gather(routing, flat[:rows])
+
+
+def shard_slab_scatter(
+    routing, me, *, shard_stride, rows, scale_bits, absorb, relay_rows=0
+):
+    """`shard_slab_scatter_flat`'s tables sliced apart: (token gather, flat
+    scale slab or None, (words, ratios) or None)."""
+    flat = shard_slab_scatter_flat(
+        routing,
+        me,
+        shard_stride=shard_stride,
+        rows=rows,
+        scale_bits=scale_bits,
+        absorb=absorb,
+        relay_rows=relay_rows,
+    )
+    scale_at, lists_at = slab_sections(shard_stride, scale_bits is not None)
+    token_gather = slab_token_gather(routing, flat, shard_stride)
+    scale_slab = None if scale_at is None else flat[scale_at:lists_at]
     entries = None
     if absorb is not None:
-        entries = _absorb_list_split(tables[-1], shard_stride, relay_rows)
+        entries = _absorb_list_split(flat[lists_at:], shard_stride, relay_rows)
     return token_gather, scale_slab, entries
 
 
