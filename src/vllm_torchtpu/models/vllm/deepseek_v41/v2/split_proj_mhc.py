@@ -26,7 +26,7 @@ they run the existing upstream ``project_out``, ``shifted_post_pre_rms``, and
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -41,9 +41,11 @@ from vllm_torchtpu.layers.adapter.fused_moe_ep import EP_AXIS_NAME
 logger = logging.getLogger(__name__)
 
 # Half-split fraction (8 / 16 = 50% / 50%) and bucket eligibility bounds.
-# 1536 is the smallest 256-aligned prefill bucket whose two halves are each
-# >= 768 (128-aligned for shifted_post_pre_rms slicing and >= TWO_TILE_MIN
-# for fused_output_projection's 512-row prefill tiles).
+# The alignments are kernel limits; the 1536-row minimum is not. The kernels also
+# accept the halves of 1024 and 1280 rows, but the overlap was timed at 2048 rows
+# only, so small buckets stay unsplit. The minimum has to stay below 2048, the
+# largest bucket: Dynamo traces the row count as a range, and a bound equal to its
+# maximum pins the count to one value and fails the compile.
 _SPLIT_NUM = 8
 _SPLIT_DENOM = 16
 _MIN_SPLIT_ROWS = 1536
@@ -67,7 +69,7 @@ def _split_halves(t_loc: int) -> tuple[int, int]:
 
 
 def _is_split_eligible(t_loc: int, s0: int, s1: int) -> bool:
-    """Return True when ``t_loc`` and its halves satisfy both kernel contracts."""
+    """True for a large enough bucket whose halves meet both kernels' alignment."""
     return (
         t_loc >= _MIN_SPLIT_ROWS
         and t_loc % _SPLIT_ROW_ALIGN == 0
@@ -363,71 +365,70 @@ def get_or_build_split_proj_mhc_op(mesh):
     return op
 
 
-def _layer_matches_kernel_envelope(layer: Any) -> bool:
-    """Check static v7 output_projection and shifted_post_pre_rms envelopes."""
+def _kernel_envelope_problem(layer: Any) -> str | None:
+    """Why the split kernels cannot run this layer, or None if they can.
+
+    Asks the kernels' own admission checks at the smallest split bucket, so a
+    change to either envelope reaches the arming decision too.
+    """
+    from vllm_torchtpu.kernels.deepseek_v41 import output_projection as op_mod
     from vllm_torchtpu.kernels.deepseek_v41.mhc import (
         shifted_post_pre_rms as mhc_mod,
     )
-    from vllm_torchtpu.kernels.quantized_matmul.tuned_block_sizes import (
-        get_tpu_version,
-    )
 
     if layer.use_sequence_parallel or layer.fuse_mhc_all_reduce:
-        return False
+        return "sequence parallelism or a fused mHC all-reduce is on"
     attn = layer.attn
     if not (attn._csa2 and attn._fused_wo_b):
-        return False
-    if get_tpu_version() != 7:
-        return False
-    if attn.n_local_heads != 64 or attn.head_dim != 512:
-        return False
-    if not mhc_mod.is_supported_shape(2048, layer.hc_mult, layer.hidden_size):
-        return False
-    wa: Any = getattr(attn.wo_a, "weight", None)
-    sa: Any = getattr(attn.wo_a, "weight_scale", None)
-    wb: Any = getattr(attn.wo_b, "weight", None)
-    sb: Any = getattr(attn.wo_b, "weight_scale", None)
-    if (
-        wa is None
-        or sa is None
-        or wb is None
-        or sb is None
-        or not isinstance(wa, torch.Tensor)
-        or not isinstance(sa, torch.Tensor)
-        or not isinstance(wb, torch.Tensor)
-        or not isinstance(sb, torch.Tensor)
+        return "the layer does not use the fused CSA2 output projection"
+    if not mhc_mod.is_supported_shape(
+        _MIN_SPLIT_ROWS, layer.hc_mult, layer.hidden_size
     ):
-        return False
-    return (
-        tuple(wa.shape) == (4096, 8192)
-        and sa.numel() == 8192
-        and tuple(wb.shape) == (8192, 5120)
-        and tuple(sb.shape) == (5120,)
-        and wa.dtype == torch.float8_e4m3fn
-        and wb.dtype == torch.float8_e4m3fn
-        and sa.dtype == torch.float32
-        and sb.dtype == torch.float32
+        return f"mHC shape mult={layer.hc_mult} dim={layer.hidden_size}"
+    weights: list[Any] = [
+        getattr(proj, name, None)
+        for proj in (attn.wo_a, attn.wo_b)
+        for name in ("weight", "weight_scale")
+    ]
+    if not all(isinstance(w, torch.Tensor) for w in weights):
+        return "an output projection weight or scale is missing"
+    wa, sa, wb, sb = weights
+    dtypes = {torch.float8_e4m3fn: jnp.float8_e4m3fn, torch.float32: jnp.float32}
+    if any(w.dtype not in dtypes for w in weights):
+        return "output projection weights are not FP8 with FP32 scales"
+    # The op flattens wo_a's scale before it reaches the kernel.
+    shapes = (tuple(wa.shape), (sa.numel(),), tuple(wb.shape), tuple(sb.shape))
+    x = jax.ShapeDtypeStruct(
+        (_MIN_SPLIT_ROWS, attn.n_local_heads, attn.head_dim), jnp.bfloat16
     )
+    specs: list[Any] = [
+        jax.ShapeDtypeStruct(shape, dtypes[w.dtype])
+        for shape, w in zip(shapes, weights, strict=True)
+    ]
+    if not op_mod.is_supported(cast(Any, x), *specs):
+        return "the output projection kernel does not support this chip or shape"
+    return None
 
 
-def try_arm_layer(layer: Any) -> bool:
+def try_arm_layer(layer: Any) -> str | None:
     """Arm split projection+mHC+all-gather overlap on one DSv4.1 decoder layer.
 
     Must be called outside ``torch.compile`` after weight loading completes.
-    Returns False (keeping the upstream fallback path) whenever the layer's
-    shapes, chip version, or MoE configuration (such as dynamic EPLB) fall
-    outside the split kernel envelope.
+    Returns None once armed. Otherwise returns the reason, and the layer keeps
+    the upstream path: its shapes, chip version or MoE configuration (such as
+    dynamic EPLB) fall outside the split kernels' envelope.
     """
-    if not _layer_matches_kernel_envelope(layer):
-        return False
+    problem = _kernel_envelope_problem(layer)
+    if problem is not None:
+        return problem
     ffn = getattr(layer, "ffn", None)
     experts = getattr(ffn, "experts", None)
     routed_experts = getattr(experts, "routed_experts", None)
     quant_method = getattr(routed_experts, "quant_method", None)
     if quant_method is None:
-        return False
+        return "the layer has no routed experts"
     mesh = fused_moe_ep.arm_split_routed_op(quant_method, pop_routed=pop_routed)
     if mesh is None:
-        return False
+        return "the MoE op has no split form (dynamic EPLB or another MoE kernel)"
     get_or_build_split_proj_mhc_op(mesh)
-    return True
+    return None

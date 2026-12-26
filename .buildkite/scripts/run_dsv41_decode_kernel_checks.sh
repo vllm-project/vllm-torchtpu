@@ -7,3 +7,5 @@ mkdir -p "$results"
 # releases the TPU before the next check starts.
 python -m pytest -q tests/kernels/fused_moe/test_fused_ep_moe_v2.py \
   -k "row_padded_flat_scales or prefill_trimmed or to_slots_pallas or two_slabs" --junitxml="$results/kernel-scales.xml"
+python -m pytest -q tests/models/vllm/test_dsv41_common_mhc.py \
+  -k split_proj_mhc_local --junitxml="$results/split-overlap.xml"
