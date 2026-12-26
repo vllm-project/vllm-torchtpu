@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from tests.runner.precompile_sweep_checks import ops_outside_aten as _ops_outside_aten
 from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
@@ -92,6 +93,12 @@ def _logits(dummy_logits, bonus_logits_indices, target_logits_indices):
     return bonus_logits_indices, dummy_logits
 
 
+def _params(temperatures, top_k, top_p, segment_ids):
+    """The eager body of spec_gather_sampling_params; the rotated-sweep test
+    traces the real helper_compile method instead."""
+    return temperatures[segment_ids], top_k[segment_ids], top_p[segment_ids]
+
+
 def _runner():
     runner = SimpleNamespace(
         _is_async_drafter=True,
@@ -105,6 +112,7 @@ def _runner():
         device="cpu",
         spec_bonus_and_target_logits=_logits,
         spec_gather_bonus_and_target_logits=_logits,
+        spec_gather_sampling_params=_params,
         _precompile_timed=lambda name: contextlib.nullcontext(),
         # The greedy top-token verify and top-k candidate warmups are off,
         # and the drafter is greedy (no draft-probs variants).
@@ -208,6 +216,52 @@ def test_non_greedy_warmups_are_the_random_sampler_variants(
         assert runner.drafter.warmed_q_lengths == (
             list(dict.fromkeys(n for n, _ in PAIRS)) if probabilistic else []
         )
+
+
+def test_non_greedy_warmup_gathers_params_by_segment_ids(monkeypatch):
+    """Serving gathers temperatures/top_k/top_p from [padded_num_reqs, 1]
+    params by segment_ids through spec_gather_sampling_params, one compiled
+    program per (padded_num_reqs, padded_logits_length) pair. The sweep must
+    call that helper at every pair it warms, not pass pre-expanded
+    [num_tokens, 1] tensors."""
+    gathers: list[
+        tuple[tuple[int, ...], torch.dtype, tuple[int, ...], torch.dtype]
+    ] = []
+
+    class _RecordIndex(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.index.Tensor:
+                source, index = args[0], args[1][0]
+                gathers.append(
+                    (tuple(source.shape), source.dtype, tuple(index.shape), index.dtype)
+                )
+            return func(*args, **(kwargs or {}))
+
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.delenv(FLAG, raising=False)
+    runner, _ = _runner()
+    runner._hidden_states_dtype = torch.bfloat16
+    helper_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def record_helper(temperatures, top_k, top_p, segment_ids):
+        helper_calls.append((tuple(temperatures.shape), tuple(segment_ids.shape)))
+        return _params(temperatures, top_k, top_p, segment_ids)
+
+    runner.spec_gather_sampling_params = record_helper
+    with _RecordIndex():
+        TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+    # One helper call per warmed pair, [num_reqs, 1] params by [num_tokens]
+    # segment_ids -- the shapes serving's call compiles.
+    assert helper_calls == [
+        ((num_reqs, 1), (num_tokens,)) for num_tokens, num_reqs in PAIRS
+    ]
+    # Three gathers (temperatures, top_k, top_p) per warmed pair, each from
+    # [num_reqs, 1] by a [num_tokens] segment_ids.
+    assert gathers == [
+        ((num_reqs, 1), dtype, (num_tokens,), torch.int64)
+        for num_tokens, num_reqs in PAIRS
+        for dtype in (torch.bfloat16, torch.int32, torch.float32)
+    ]
 
 
 class _DtypeSampler(_Sampler):
@@ -358,6 +412,9 @@ def test_rotated_sweep_holds_no_collective(
     )
     runner.spec_gather_bonus_and_target_logits = functools.partial(
         _recording(TPUModelRunner.spec_gather_bonus_and_target_logits, graphs), None
+    )
+    runner.spec_gather_sampling_params = functools.partial(
+        _recording(TPUModelRunner.spec_gather_sampling_params, graphs), None
     )
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner

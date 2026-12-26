@@ -5019,6 +5019,11 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
             bf16_logits,
             bf16_logits,
         ),
+        spec_gather_sampling_params=lambda temps, top_k, top_p, segment_ids: (
+            temps[segment_ids],
+            top_k[segment_ids],
+            top_p[segment_ids],
+        ),
         _build_padded_sampling_params=lambda start, end, logits: sampling_params,
         _sampler_topk_candidates=lambda start, end, grammar: 0,
         _sampler_applies_topk_topp=lambda: True,
