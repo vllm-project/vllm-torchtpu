@@ -917,6 +917,57 @@ def test_split_routed_compute_refuses_what_it_cannot_run(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "split_rows,slabs,message",
+    [
+        (64, None, "split mismatch"),
+        (0, (64, 64), "split mismatch"),
+        (64, (32, 96), "must be a 2-tuple"),
+        (64, (64, 32, 32), "must be a 2-tuple"),
+    ],
+    ids=["array_on_split", "tuple_on_unsplit", "wrong_rows", "three_slabs"],
+)
+def test_kernel_refuses_activations_that_do_not_match_its_split(
+    monkeypatch, split_rows, slabs, message
+):
+    """The kernel runs without bounds checks, so a wrong slab must not reach it."""
+    info = kernel.pltpu.get_tpu_info_for_chip(kernel.pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(kernel.pltpu, "get_tpu_info", lambda: info)
+    fn = kernel._build_fused_ep_moe_kernel(
+        g_local=2,
+        capacity=128,
+        hidden=1024,
+        inter=256,
+        ep=1,
+        weight_format=host.WeightFormat.FP8,
+        ragged_rows_alloc=512,
+        lhs_split_rows=split_rows,
+    )
+
+    def slab(rows):
+        return jnp.zeros((rows, 8, 128), jnp.float8_e4m3fn)
+
+    present = jnp.zeros((1,), jnp.float32)
+    with pytest.raises(ValueError, match=message):
+        fn(
+            tables=None,
+            token_gather=None,
+            expert_rows=None,
+            expert_base=None,
+            act_q_gathered=slab(128) if slabs is None else tuple(map(slab, slabs)),
+            act_scales=present,
+            w1=None,
+            w2=None,
+            w1s=present,
+            w2s=present,
+            recv_rows=None,
+            visit=None,
+            counts=None,
+            rank=None,
+        )
+
+
+@pytest.mark.cpu_test
 def test_to_slots_pallas_threshold_and_routing_window():
     """Pairs >= threshold use moe_v2_to_slots; smaller batches stay vectorized."""
     import jax
