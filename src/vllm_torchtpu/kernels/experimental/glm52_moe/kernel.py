@@ -344,7 +344,7 @@ def _fused_ep_moe_kernel(
     send_x2_sems,  # DMA(expert_buffer_count,) or DMA(2, expert_buffer_count)
     recv_x2_sems,  # DMA(expert_buffer_count,) or DMA(2, expert_buffer_count)
     gather_send_x2_sems,  # DMA(expert_buffer_count,)
-    a2a_gather_sem,  # DMA (num_experts,) — per-expert gather recv
+    a2a_gather_sem,  # One gather receive DMA counter per bank
     a2a_acc_sems,  # DMA(2,), one counter per gather buffer
     md_send_sems,  # (2,) — one DMA semaphore per metadata mailbox bank
     md_recv_sems,  # (2,) — one DMA semaphore per metadata mailbox bank
@@ -354,6 +354,7 @@ def _fused_ep_moe_kernel(
     scatter_local_prefix_x2_smem,  # (1, 1, 1) int32 — unused scratch
     *,
     # Static params
+    decode_prefetch: bool,
     top_k: int,
     dp_axis_name: str,
     tp_axis_name: str,
@@ -461,6 +462,8 @@ def _fused_ep_moe_kernel(
     can_full_cross_expert_prefetch = (
         can_cross_expert_prefetch and full_cross_expert_prefetch
     )
+    # Only the joint gate/up schedule keeps both halves through tail rows.
+    retain_weights = decode_prefetch and bt > 16
     can_bt_scatter_overlap = use_bt_scatter_bank
 
     se_inter_size = 0
@@ -905,6 +908,29 @@ def _fused_ep_moe_kernel(
 
     @jax.named_scope("a2a_gather_recv_wait")
     def wait_a2a_gather_recv_all(*, bt_sem_id, gather_bank_id):
+        if decode_prefetch:
+            # Local and remote copies share a byte counter. Sum the actual
+            # assignments, including partially padded batches, and drain in
+            # at most two waits. The refs only specify byte counts for wait.
+            def _count_rows(e_id, count):
+                return count + d2e_count_x2_smem[bt_sem_id, my_id, 0, e_id]
+
+            rows = lax.fori_loop(0, num_experts, _count_rows, jnp.int32(0), unroll=8)
+            whole, tail = rows // bt, rows % bt
+            sem = a2a_gather_sem_ref(gather_bank_id)
+
+            @pl.when(whole > 0)
+            def _():
+                ref = a2a_g_hbm.at[pl.ds(0, whole), :]
+                pltpu.make_async_copy(src_ref=ref, dst_ref=ref, sem=sem).wait()
+
+            @pl.when(tail > 0)
+            def _():
+                ref = a2a_g_ref(gather_bank_id, 0, 0, tail)
+                pltpu.make_async_copy(src_ref=ref, dst_ref=ref, sem=sem).wait()
+
+            return
+
         def _wait_one_gather_recv(e_id):
             sz = d2e_count_x2_smem[bt_sem_id, my_id, 0, e_id]
 
@@ -923,15 +949,16 @@ def _fused_ep_moe_kernel(
 
         lax.fori_loop(0, num_experts, _wait_one_expert, None, unroll=False)
 
-    # ===== Weight DMA (per-t_packing loop, matching v1 pattern) =====
+    # ===== Weight DMA =====
+    w13_parts, w13_width = b_w1_x2_vmem.shape[1:3]
 
     @jax.named_scope("w1_load")
     def start_fetch_w1(local_e_id, slot, bf_id, priority=1):
-        for p in range(t_packing):
+        for p in range(w13_parts):
             pltpu.make_async_copy(
                 src_ref=w1_hbm.at[
                     local_e_id,
-                    pl.ds(p * h_per_t, h_per_t),
+                    pl.ds(p * w13_width, w13_width),
                     pl.ds(bf_id * bf, bf),
                 ],
                 dst_ref=b_w1_x2_vmem.at[slot, p],
@@ -968,11 +995,11 @@ def _fused_ep_moe_kernel(
         # The Torch checkpoint stores gate and up in one output-channel axis.
         up_ref = w1_hbm if w3_hbm is None else w3_hbm
         up_start = intermediate_size if w3_hbm is None else 0
-        for p in range(t_packing):
+        for p in range(w13_parts):
             pltpu.make_async_copy(
                 src_ref=up_ref.at[
                     local_e_id,
-                    pl.ds(p * h_per_t, h_per_t),
+                    pl.ds(p * w13_width, w13_width),
                     pl.ds(up_start + bf_id * bf, bf),
                 ],
                 dst_ref=b_w3_x2_vmem.at[slot, p],
@@ -1225,8 +1252,8 @@ def _fused_ep_moe_kernel(
 
             # bts loop is OUTER (dynamic), bf loop is INNER (static unroll).
             # Tokens load once per bts tile, reused across all bf tiles.
-            # Weights re-prefetch per bts tile (redundant when num_bts_tiles=1,
-            # which is the common case — avg ~20 tokens per expert).
+            # With both bf tiles resident only the first bts tile waits on DMA.
+            # The other schedules load weights again on every bts tile.
             def bts_body(bts_id, next_bf0_prefetched):
                 tile_start = bts_id * bts
 
@@ -1261,6 +1288,7 @@ def _fused_ep_moe_kernel(
                         h_per_t - 1,
                     ][...] = jnp.zeros((bts, t_packing), jnp.float8_e4m3fn)
 
+                wait_weights = not retain_weights or bts_id == 0
                 gr_next_prefetched = jnp.bool_(False)
                 if global_rolling_wb:
                     # num_bf==1: single bf tile per expert. Expert i lives in
@@ -1283,6 +1311,13 @@ def _fused_ep_moe_kernel(
                             has_next, num_bts_tiles == jnp.int32(1)
                         ),
                     )
+                elif retain_weights:
+                    # BF0 was primed before scatter or by the preceding active
+                    # expert. Load BF1 once and reuse both slots for tail rows.
+                    @pl.when(bts_id == 0)
+                    def _load_second_half():
+                        start_fetch_w13_w2(local_e_id, 1, 1)
+
                 elif can_cross_expert_prefetch:
                     use_prefetched_bf0 = jnp.logical_and(
                         bf0_prefetched, bts_id == jnp.int32(0)
@@ -1306,7 +1341,7 @@ def _fused_ep_moe_kernel(
                         )
                 else:
                     start_fetch_w13_w2(local_e_id, 0, 0)
-                if (not global_rolling_wb) and num_bf >= 2:
+                if not retain_weights and num_bf >= 2:
                     start_fetch_w13_w2(local_e_id, 1, 1)
 
                 for bf_id in range(num_bf):
@@ -1414,8 +1449,11 @@ def _fused_ep_moe_kernel(
                         lax.fori_loop(0, num_btc_per_bts, _up_only_btc, None)
 
                     elif direct_scaled_dot and w1_scale_hbm is not None:
-                        wait_fetch_w1(slot)
-                        wait_fetch_w3(slot)
+
+                        @pl.when(wait_weights)
+                        def _wait_gate_up(slot=slot):
+                            wait_fetch_w1(slot)
+                            wait_fetch_w3(slot)
 
                         def gate_up_btc_direct(btc_id, ___, *, slot=slot):
                             if per_channel and enable_act_quant:
@@ -1433,11 +1471,14 @@ def _fused_ep_moe_kernel(
                                         p_id,
                                         pl.ds(0, ffn1_qbk),
                                     ]
+                                    part = 0 if retain_weights else p_id
+                                    k_start = p_id * h_per_t if retain_weights else 0
+                                    k_slice = pl.ds(k_start, ffn1_qbk)
                                     w1_tile = b_w1_x2_vmem[
-                                        slot, p_id, pl.ds(0, ffn1_qbk), pl.ds(0, bf)
+                                        slot, part, k_slice, pl.ds(0, bf)
                                     ]
                                     w3_tile = b_w3_x2_vmem[
-                                        slot, p_id, pl.ds(0, ffn1_qbk), pl.ds(0, bf)
+                                        slot, part, k_slice, pl.ds(0, bf)
                                     ]
                                     g_raw = g_raw + jnp.dot(
                                         x_slice,
@@ -1627,10 +1668,20 @@ def _fused_ep_moe_kernel(
                             next_bf0_prefetched, next_has_prefetch
                         )
 
+                    if retain_weights and bf_id == 0:
+                        # On the last row tile, W1/W3 can be replaced now.
+                        # W2 must stay live through the down projection.
+                        @pl.when((bts_id + 1 == num_bts_tiles) & has_next)
+                        def _prefetch_gate_up():
+                            start_fetch_w13_w2(next_local_e_id, 0, 0, include_w2=False)
+
                     # In w13 mode, next-expert W2 is intentionally not
                     # cross-prefetched here: its own prologue can start W2
                     # while W1/W3 drive gate/up.
-                    wait_fetch_w2(slot)
+                    @pl.when(wait_weights)
+                    def _wait_down(slot=slot):
+                        wait_fetch_w2(slot)
+
                     dequant_w2(slot)
 
                     # Act+down — accumulate in VMEM f32 across bf tiles
@@ -1721,7 +1772,12 @@ def _fused_ep_moe_kernel(
                     # W1/W3/W2 are fetched together after down frees the slot.
                     if next_bf_id < num_bf:
                         start_fetch_w13_w2(local_e_id, slot, next_bf_id)
-                    if (
+                    if retain_weights and bf_id == 0:
+
+                        @pl.when((bts_id + 1 == num_bts_tiles) & has_next)
+                        def _prefetch_down():
+                            start_fetch_w2(next_local_e_id, 0, 0, priority=1)
+                    elif (
                         (not global_rolling_wb)
                         and can_full_cross_expert_prefetch
                         and bf_id == num_bf - 2
@@ -1784,6 +1840,9 @@ def _fused_ep_moe_kernel(
             )
             return final_next_bf0_prefetched
 
+        if decode_prefetch:
+            # Only nonempty experts from the compact list reach this call.
+            return _run_active(None)
         return lax.cond(has_tokens, _run_active, _run_inactive, None)
 
     # ===== Output accumulation =====
@@ -1836,6 +1895,15 @@ def _fused_ep_moe_kernel(
 
             @pl.when(num_valid != 0)
             def _():
+                if decode_prefetch:
+                    # All top-k copies for this buffer use one DMA semaphore.
+                    # Only the byte count matters for wait. Padding issued no DMA.
+                    ref = a2a_g_acc_vmem.at[buf_id, :, pl.ds(0, num_valid)]
+                    pltpu.make_async_copy(
+                        src_ref=ref, dst_ref=ref, sem=a2a_acc_sems.at[buf_id]
+                    ).wait()
+                    return
+
                 def _wait_one(_, __):
                     ref = a2a_g_acc_vmem.at[buf_id, 0, pl.ds(0, 1)]
                     pltpu.make_async_copy(
@@ -2255,6 +2323,35 @@ def _fused_ep_moe_kernel(
         next_bt_sem_id = bt_bank_id(next_bt_id)
         next_bt_start = next_bt_id * bt
         next_a2a_bank_id = a2a_bank_for_bt(next_bt_id)
+
+        def _build_active(le, n):
+            e_id_b = my_id * local_num_experts + le
+            sz_b = expert_sizes_x2_smem[bt_sem_id, 0, e_id_b]
+
+            @pl.when(sz_b > 0)
+            def _():
+                active_ids_x2_smem[bt_sem_id, n] = le
+
+            return n + (sz_b > 0).astype(jnp.int32)
+
+        def compact_active_experts():
+            n_act = lax.fori_loop(
+                0, local_num_experts, _build_active, jnp.int32(0), unroll=False
+            )
+            n_active_x2_smem[bt_sem_id, 0] = n_act
+            return n_act
+
+        init_carry = jnp.bool_(False)
+        if decode_prefetch:
+            n_act = compact_active_experts()
+
+            @pl.when(n_act > 0)
+            def _():
+                first = active_ids_x2_smem[bt_sem_id, 0]
+                start_fetch_w13_w2(first, 0, 0)
+
+            init_carry = n_act > 0
+
         # === BATCH SCATTER ===
         if can_bt_scatter_overlap:
 
@@ -2290,22 +2387,8 @@ def _fused_ep_moe_kernel(
                 a2a_bank_id=a2a_bank_id,
             )
 
-        init_carry = jnp.bool_(False)
-
-        def _build_active(le, n):
-            e_id_b = my_id * local_num_experts + le
-            sz_b = expert_sizes_x2_smem[bt_sem_id, 0, e_id_b]
-
-            @pl.when(sz_b > 0)
-            def _():
-                active_ids_x2_smem[bt_sem_id, n] = le
-
-            return n + (sz_b > 0).astype(jnp.int32)
-
-        n_act = lax.fori_loop(
-            0, local_num_experts, _build_active, jnp.int32(0), unroll=False
-        )
-        n_active_x2_smem[bt_sem_id, 0] = n_act
+        if not decode_prefetch:
+            compact_active_experts()
 
         # ===== SE-first phase: compute all shared-expert blocks BEFORE the
         # routed expert loop, overlapping the scatter-recv / metadata window.
@@ -2847,6 +2930,20 @@ def fused_ep_moe_v2(
     hbm_spec = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
     wb_slots = 2
     num_bt = local_num_tokens // bt
+    # A single batch can prime BF0 during scatter. Shared experts need the
+    # same VMEM slots, and larger intermediate sizes need intra-expert rolling.
+    decode_prefetch = (
+        num_bt == 1
+        and intermediate_size == 2 * bf
+        and cross_expert_prefetch_mode == "full"
+        and w1_shared is None
+        and _per_channel
+        and direct_scaled_dot
+        and enable_act_quant
+    )
+    # The joint gate/up path uses one whole-K scale. Load each matrix and
+    # its scale once, retaining the original K slices for dot accumulation.
+    w13_parts = 1 if decode_prefetch and bt > 16 else t_packing
     use_bt_scatter_bank = enable_bt_scatter_overlap and num_bt > 1
     use_gather_bank = num_bt > 1
     use_bt_banking = use_bt_scatter_bank or use_gather_bank
@@ -2920,21 +3017,22 @@ def fused_ep_moe_v2(
             (num_bt_banks, bt, hidden_size), out_dtype
         ),  # output (K-deep, out_buf_id=%K)
         # VMEM: weight double buffers
-        pltpu.VMEM((wb_slots, t_packing, h_per_t, bf), w1.dtype),  # W1
+        pltpu.VMEM((wb_slots, w13_parts, hidden_size // w13_parts, bf), w1.dtype),  # W1
         pltpu.VMEM(
-            (wb_slots, t_packing, h_per_t, bf), w1.dtype if w3 is None else w3.dtype
+            (wb_slots, w13_parts, hidden_size // w13_parts, bf),
+            w1.dtype if w3 is None else w3.dtype,
         ),  # W3
         pltpu.VMEM((wb_slots, out_packing, bf, h_per_out), w2.dtype),  # W2
         # VMEM: scale double buffers (None when not quantized)
         (
             None
             if w1_scale is None
-            else pltpu.VMEM((wb_slots, t_packing, _n_sg, 1, bf), jnp.float32)
+            else pltpu.VMEM((wb_slots, w13_parts, _n_sg, 1, bf), jnp.float32)
         ),  # W1 scale
         (
             None
             if w3_scale is None
-            else pltpu.VMEM((wb_slots, t_packing, _n_sg, 1, bf), jnp.float32)
+            else pltpu.VMEM((wb_slots, w13_parts, _n_sg, 1, bf), jnp.float32)
         ),  # W3 scale
         (
             None
@@ -3013,6 +3111,7 @@ def fused_ep_moe_v2(
         pl.pallas_call(
             functools.partial(
                 _fused_ep_moe_kernel,
+                decode_prefetch=decode_prefetch,
                 top_k=top_k,
                 dp_axis_name=dp_axis_name,
                 tp_axis_name=tp_axis_name,
