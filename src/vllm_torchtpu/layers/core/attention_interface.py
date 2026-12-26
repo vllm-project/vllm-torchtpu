@@ -31,6 +31,7 @@ from jax.sharding import PartitionSpec as P
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched
 import vllm_torchtpu.kernels.mla.sparse.kernel as sparse_mla_kernel
+import vllm_torchtpu.kernels.mla.sparse.tuned_block_sizes as sparse_mla_tuning
 import vllm_torchtpu.kernels.mla.sparse.window_compact as sparse_mla_window_compact
 import vllm_torchtpu.kernels.mla.v2.kernel as mla_v2_kernel
 import vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel as rpa_default
@@ -1193,10 +1194,14 @@ def sparse_mla_attention_unified(
         and sparsecore_gather_ring
         and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None
         and topk_indices is not None
-        and _matches_glm52_mla_bucket(ql_nope, q_pe, topk_indices, tokens=1024)
+        and sparse_mla_kernel.supports_split_q(ql_nope, q_pe)
     ):
-        chunk_kwargs["gather_and_attention_chunk_size"] = 128
-        split_q = True
+        blocks = sparse_mla_tuning.unified_prefill_blocks(
+            ql_nope, q_pe, topk_indices.shape
+        )
+        if blocks:
+            chunk_kwargs.update(blocks)
+            split_q = True
 
     effective_sm_scale = sm_scale or 1.0
     allow_compact_swa128 = (
@@ -1829,14 +1834,14 @@ def sparse_mla_from_gathered_kv(
         tune_glm52
         and sparsecore_gather_ring
         and envs.TPU_SPARSE_MLA_CHUNK_TOKENS is None
-        and topk == 2048
-        and ql_nope.shape == (1024, 64, 512)
-        and q_pe.shape == (1024, 64, 64)
-        and ql_nope.dtype == q_pe.dtype == jnp.bfloat16
         and sparse_mla_kernel.supports_split_q(ql_nope, q_pe)
     ):
-        chunk_kwargs["gather_and_attention_chunk_size"] = 128
-        split_q = True
+        blocks = sparse_mla_tuning.unified_prefill_blocks(
+            ql_nope, q_pe, (ql_nope.shape[0], topk)
+        )
+        if blocks:
+            chunk_kwargs.update(blocks)
+            split_q = True
     effective_chunk_size = int(
         chunk_kwargs.get(
             "gather_and_attention_chunk_size",
