@@ -63,7 +63,7 @@ from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.vllm_adapter import (
     pcp_streaming_jax_op,
 )
-from vllm_torchtpu.kernels.mla import q_prep
+from vllm_torchtpu.kernels.mla import project_uv, q_prep
 from vllm_torchtpu.kernels.mla.kv_cache_utils import OOB_PAGE, _row_positions
 from vllm_torchtpu.layers.adapter import pcp_kv_gather as kvg
 from vllm_torchtpu.layers.adapter import rotary_embedding as tpu_rope
@@ -399,6 +399,22 @@ def _mla_qb_q_prep_op(rope_dim: int, scheduling_group_id: int | None):
     op = pallas.jax_op(f"pallas::mla_qb_q_prep_rope{rope_dim}{group}", core)
     op.register_fake(fake)
     return op
+
+
+def _fake_mla_uv_o_proj(
+    latent: torch.Tensor,
+    w_uv: torch.Tensor,
+    w_o: torch.Tensor,
+    w_o_scale: torch.Tensor,
+) -> torch.Tensor:
+    del w_uv, w_o_scale
+    return latent.new_empty(latent.shape[0], w_o.shape[1])
+
+
+# `project_uv.mla_uv_o_proj` as a torch op: `(latent, W_UV, w_o, w_o_scale)`.
+# Built at import: dynamo cannot trace the op's construction.
+_MLA_UV_O_PROJ_OP = pallas.jax_op("pallas::mla_uv_o_proj", project_uv.mla_uv_o_proj)
+_MLA_UV_O_PROJ_OP.register_fake(_fake_mla_uv_o_proj)
 
 
 def topk_partner_scheduling_group_id(indexer_cache_prefix: str) -> int:
@@ -1541,6 +1557,7 @@ class VllmTPUMLAAttention(MLAAttention):
             topk_indices=kwargs.get("topk_indices"),
             q_dcp_replicated=kwargs.get("q_dcp_replicated"),
             q_absorbed=kwargs.get("q_absorbed", False),
+            skip_uv=kwargs.get("skip_uv", False),
         )
 
 
@@ -1711,6 +1728,26 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         )
         return _per_channel_fp8_weights(self.q_b_proj) if supported else None
 
+    def _uv_o_proj_weights(
+        self, q_absorbed: bool, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """o_proj's `(weight, weight_scale)` when W_UV, o_proj's activation
+        quant and o_proj run as `project_uv.mla_uv_o_proj` on the latent the
+        attention returns: the sparse single-rank path, bf16 activations, a
+        bf16 W_UV and a per-channel W8A8 FP8 o_proj with no all-reduce after
+        it. Else None. Independent of the token count: the op picks its kernel
+        per bucket, so no shape guard enters the traced graph."""
+        if (
+            not q_absorbed
+            or dtype != torch.bfloat16
+            or self.g_proj is not None
+            or getattr(self.o_proj, "tp_size", 1) != 1
+            or self.mla_attn.W_UV.dtype != torch.bfloat16
+            or hasattr(self.mla_attn, "W_UV_scale")
+        ):
+            return None
+        return _per_channel_fp8_weights(self.o_proj)
+
     def _q_proj_layer(self):
         """The projection that produces `q`, whichever of the two is wired."""
         return self.q_b_proj if self.q_lora_rank is not None else self.q_proj
@@ -1853,6 +1890,13 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 local_view = q_proj_layer._local_view
                 q_nope, q_pe = local_view(q_nope), local_view(q_pe)
 
+        # W_UV, o_proj's activation quant and o_proj in one op on the latent:
+        # its bf16 [T, H * v_head_dim] rows never go through HBM.
+        uv_o_proj = (
+            self._uv_o_proj_weights(q_absorbed, q_nope.dtype)
+            if output_gate is None and prefill_group is None
+            else None
+        )
         attn_out = self.mla_attn(
             (q_nope, q_pe),
             kv_c_normed,
@@ -1861,7 +1905,10 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             topk_indices=topk_indices,
             q_dcp_replicated=q_dcp_replicated,
             q_absorbed=q_absorbed,
+            skip_uv=uv_o_proj is not None,
         )
+        if uv_o_proj is not None:
+            return _MLA_UV_O_PROJ_OP(attn_out, self.mla_attn.W_UV, *uv_o_proj)
 
         if output_gate is not None:
             attn_out *= output_gate.sigmoid()

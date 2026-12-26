@@ -3065,11 +3065,15 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         # For determine_available_memory when cache memory buffer is empty right during
         # probe (before binding, `layer.kv_cache` is the layer's default empty tensor;
         # after binding, sparse layers hold a (nope, rope) pair).
+        # `skip_uv`: return the latent `[T, H * kv_lora_rank]` for the caller
+        # to project, instead of applying W_UV here.
+        skip_uv = kwargs.get("skip_uv", False)
         if isinstance(kv_cache, torch.Tensor) and kv_cache.numel() == 0:
             if output is None:
                 # Preserve symbolic token dimensions during the memory probe.
+                head_dim = layer.kv_lora_rank if skip_uv else layer.v_head_dim
                 template = q_nope.flatten(1)[:, :1].expand(
-                    -1, layer.num_heads * layer.v_head_dim
+                    -1, layer.num_heads * head_dim
                 )
                 return torch.ones_like(template)
             output.fill_(1)
@@ -3239,6 +3243,10 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 attn_metadata.query_start_loc,
                 attn_metadata.request_distribution,
             )
+
+        if skip_uv:
+            assert output is None, "skip_uv returns the latent, not into `output`"
+            return outputs.reshape(-1, layer.num_heads * layer.kv_lora_rank)
 
         outputs_t = outputs.reshape(-1, layer.num_heads, layer.kv_lora_rank).transpose(
             0, 1

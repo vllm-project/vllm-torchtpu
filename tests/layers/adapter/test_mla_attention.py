@@ -797,6 +797,185 @@ def test_mla_forward_takes_an_absorbed_q_as_is():
     torch.testing.assert_close(got_pe, inputs["q"][1], rtol=0, atol=0)
 
 
+def test_mla_forward_skip_uv_returns_the_latent():
+    """`skip_uv`: the op's latent comes back as `[T, H * kv_lora_rank]`,
+    without the W_UV projection, for the wrapper to project."""
+    impl, layer, inputs, op_out = _make_impl_and_layer()
+    inputs["kv_cache"] = tuple(
+        torch.zeros(spec.shape, dtype=spec.torch_dtype)
+        for spec in PallasMLAttentionBackend.get_sparse_kv_cache_specs(
+            2, 8, 576, torch.float8_e4m3fn
+        )
+    )
+    out = impl.forward(
+        layer=layer,
+        **inputs,
+        topk_indices=torch.zeros((4, 8), dtype=torch.int32),
+        skip_uv=True,
+    )
+    torch.testing.assert_close(out, op_out.reshape(4, -1), rtol=0, atol=0)
+
+
+def test_mla_forward_skip_uv_probe_has_the_latent_width():
+    """The memory probe (empty cache) returns the latent's width with
+    `skip_uv`, the projected width without."""
+    impl, layer, inputs, _ = _make_impl_and_layer()
+    inputs["kv_cache"] = torch.empty((0,))
+    assert impl.forward(layer=layer, **inputs, skip_uv=True).shape == (4, 16 * 512)
+    assert impl.forward(layer=layer, **inputs).shape == (4, 16 * 128)
+
+
+def _uv_o_proj_wrapper(uv_o_proj_weights, output_gate=None):
+    """`_q_prep_wrapper` with q absorbed; `uv_o_proj_weights` is what
+    `_uv_o_proj_weights` reports."""
+    wrapper = VllmMultiHeadLatentAttentionWrapper.__new__(
+        VllmMultiHeadLatentAttentionWrapper
+    )
+    torch.nn.Module.__init__(wrapper)
+    wrapper.kimi_preprocess = None
+    wrapper.q_lora_rank = None
+    wrapper.kv_lora_rank = 4
+    wrapper.qk_nope_head_dim = 3
+    wrapper.qk_rope_head_dim = 2
+    wrapper.qk_head_dim = 5
+    wrapper.num_heads = 2
+    wrapper.v_head_dim = 2
+    wrapper._project_qkv_a = lambda hidden: (
+        None,
+        torch.ones((hidden.shape[0], 6), dtype=hidden.dtype),
+        output_gate,
+    )
+    wrapper.q_proj = lambda hidden: (
+        torch.arange(hidden.shape[0] * 10, dtype=hidden.dtype).view(-1, 10),
+        None,
+    )
+    wrapper.kv_a_layernorm = lambda value: value
+    wrapper.rotary_emb = _GptjRope()
+    wrapper.is_sparse = True
+    wrapper.indexer = None
+    wrapper.skip_topk = True
+    wrapper.topk_indices_buffer = torch.zeros((3, 8), dtype=torch.int32)
+    wrapper.dcp_q_replicate = False
+    wrapper.dcp_group_size = 1
+    wrapper.g_proj = None
+    wrapper.gate_is_fused = False
+    wrapper.mla_attn = MagicMock(return_value=torch.ones((3, 8), dtype=torch.bfloat16))
+    wrapper.mla_attn.fuses_q_prep = True
+    wrapper.mla_attn.prepare_q.return_value = (
+        torch.zeros(3, 2, 4, dtype=torch.bfloat16),
+        torch.zeros(3, 2, 2, dtype=torch.bfloat16),
+    )
+    wrapper._uv_o_proj_weights = MagicMock(return_value=uv_o_proj_weights)
+    wrapper.o_proj = MagicMock(return_value=(torch.zeros(3, 8), None))
+    uv_o_proj_op = MagicMock(return_value=torch.full((3, 8), 7.0))
+    with (
+        patch(
+            "vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op.tpu_rope."
+            "rotates_in_fp32_by_query_dtype_rows",
+            return_value=True,
+        ),
+        patch.object(mla_op_module, "_MLA_UV_O_PROJ_OP", uv_o_proj_op),
+    ):
+        out = VllmMultiHeadLatentAttentionWrapper.forward(
+            wrapper,
+            positions=torch.tensor([0, 1, 2]),
+            hidden_states=torch.ones((3, 8), dtype=torch.bfloat16),
+        )
+    return wrapper, uv_o_proj_op, out
+
+
+def test_mla_wrapper_runs_uv_and_o_proj_on_the_latent():
+    w, w_scale = torch.ones(4, 8), torch.ones(8)
+    wrapper, op, out = _uv_o_proj_wrapper((w, w_scale))
+    wrapper._uv_o_proj_weights.assert_called_once_with(True, torch.bfloat16)
+    assert wrapper.mla_attn.call_args.kwargs["skip_uv"] is True
+    wrapper.o_proj.assert_not_called()
+    latent, w_uv, got_w, got_scale = op.call_args.args
+    assert latent is wrapper.mla_attn.return_value
+    assert w_uv is wrapper.mla_attn.W_UV
+    assert got_w is w and got_scale is w_scale
+    assert out is op.return_value
+
+
+def test_mla_wrapper_keeps_o_proj_it_cannot_fuse():
+    wrapper, op, out = _uv_o_proj_wrapper(None)
+    assert wrapper.mla_attn.call_args.kwargs["skip_uv"] is False
+    op.assert_not_called()
+    wrapper.o_proj.assert_called_once_with(wrapper.mla_attn.return_value)
+    assert out is wrapper.o_proj.return_value[0]
+
+
+def test_mla_wrapper_keeps_o_proj_behind_an_output_gate():
+    wrapper, op, _ = _uv_o_proj_wrapper(
+        (torch.ones(4, 8), torch.ones(8)), output_gate=torch.zeros(3, 8)
+    )
+    wrapper._uv_o_proj_weights.assert_not_called()
+    assert wrapper.mla_attn.call_args.kwargs["skip_uv"] is False
+    op.assert_not_called()
+    wrapper.o_proj.assert_called_once()
+
+
+def _uv_o_proj_gate_wrapper(**overrides):
+    wrapper = VllmMultiHeadLatentAttentionWrapper.__new__(
+        VllmMultiHeadLatentAttentionWrapper
+    )
+    torch.nn.Module.__init__(wrapper)
+    wrapper.g_proj = None
+    wrapper.mla_attn = SimpleNamespace(
+        W_UV=torch.zeros(64, 512, 256, dtype=torch.bfloat16)
+    )
+    wrapper.o_proj = SimpleNamespace(tp_size=1)
+    for name, value in overrides.items():
+        setattr(wrapper, name, value)
+    return wrapper
+
+
+@pytest.mark.parametrize(
+    "overrides, q_absorbed, dtype, fuses",
+    [
+        ({}, True, torch.bfloat16, True),
+        ({}, False, torch.bfloat16, False),
+        ({}, True, torch.float16, False),
+        ({"g_proj": object()}, True, torch.bfloat16, False),
+        ({"o_proj": SimpleNamespace(tp_size=2)}, True, torch.bfloat16, False),
+        (
+            {"mla_attn": SimpleNamespace(W_UV=torch.zeros(64, 512, 256))},
+            True,
+            torch.bfloat16,
+            False,
+        ),
+        (
+            {
+                "mla_attn": SimpleNamespace(
+                    W_UV=torch.zeros(64, 512, 256, dtype=torch.bfloat16),
+                    W_UV_scale=torch.ones(64, 1, 256),
+                )
+            },
+            True,
+            torch.bfloat16,
+            False,
+        ),
+    ],
+)
+def test_uv_o_proj_weights(overrides, q_absorbed, dtype, fuses):
+    wrapper = _uv_o_proj_gate_wrapper(**overrides)
+    weights = (torch.ones(16384, 8), torch.ones(8))
+    with patch.object(mla_op_module, "_per_channel_fp8_weights", return_value=weights):
+        got = VllmMultiHeadLatentAttentionWrapper._uv_o_proj_weights(
+            wrapper, q_absorbed, dtype
+        )
+    assert (got is weights) is fuses
+
+
+def test_uv_o_proj_weights_refuses_an_o_proj_it_cannot_take():
+    wrapper = _uv_o_proj_gate_wrapper()
+    with patch.object(mla_op_module, "_per_channel_fp8_weights", return_value=None):
+        got = VllmMultiHeadLatentAttentionWrapper._uv_o_proj_weights(
+            wrapper, True, torch.bfloat16
+        )
+    assert got is None
+
+
 def test_mla_forward_dense_dispatch_without_topk():
     """No topk_indices: the dense op is called, the sparse op is not."""
     k_scale = 2.0
