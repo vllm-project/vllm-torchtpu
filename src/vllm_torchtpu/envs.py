@@ -471,6 +471,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_Q_GATHER_FP8: str = "1-48,128-512"
     TPU_MINIMAX_M3_DCP_GATHER_PARTNERS_MIN_BYTES: int = 524288
     TPU_MINIMAX_M3_DCP_CAND_EXCHANGE: str = "128-512"
+    TPU_MINIMAX_M3_DCP_RENDEZVOUS: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM: str = "1-512"
@@ -3542,6 +3543,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_DCP_CAND_EXCHANGE": env_str(
         "TPU_MINIMAX_M3_DCP_CAND_EXCHANGE", "128-512"
     ),
+    # MiniMax M3 DCP-attention decode steps whose token count falls in one of
+    # these `<lo>-<hi>` intervals (separated by `,` or `;`): a small call on
+    # the step's query heads (ahead of their XLA all-gather, which XLA issues
+    # early in the layer, where they take one) makes the receive buffers and
+    # semaphores of the Pallas candidates gather (the heads riding it, route
+    # `qcand`) and signals every rank, so that gather writes into its peers at
+    # once instead of opening with an entry signal round
+    # (`msa_dcp_gather.rendezvous`; the same bytes and bits). "" = off.
+    "TPU_MINIMAX_M3_DCP_RENDEZVOUS": env_str("TPU_MINIMAX_M3_DCP_RENDEZVOUS", ""),
     # MiniMax M3 DCP-attention decode steps (4-bit caches, 8 ranks of 2 head
     # blocks a KV head) whose token count falls in one of these `<lo>-<hi>`
     # intervals (separated by `,` or `;`) send each finished KV head's head

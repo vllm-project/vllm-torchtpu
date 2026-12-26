@@ -594,6 +594,7 @@ def _dcp_attend(
     pallas_q_gather=False,
     pallas_qcand_gather=False,
     cand_exchange=False,
+    rendezvous=False,
 ):
     """The DCP attention of rows ``q [R, Hl, D]`` (this rank's rotated query
     heads) with this rank's packed ``candidates [R, G * 2 * topk]``.
@@ -605,7 +606,11 @@ def _dcp_attend(
     Steps that `q_gather_fp8` gather the query heads cast to e4m3, the cast
     the attention's fp8 QK dot applies anyway.
     `cand_exchange`: steps that `cand_exchange_applies` merge their candidates
-    by `exchange_selection` (the same selection)."""
+    by `exchange_selection` (the same selection). `rendezvous`: a
+    `msa_dcp_gather.rendezvous` on the query heads makes the landing buffers
+    of the Pallas candidates gather (the heads riding it, `q_rides`), so that
+    call skips its entry signal round; on steps whose heads take XLA's
+    all-gather it runs ahead of that gather."""
     if not q_gathered and q_gather_fp8(q.shape[0]):
         q = q.astype(jnp.float8_e4m3fn)
     exchange = cand_exchange and cand_exchange_applies(
@@ -618,10 +623,19 @@ def _dcp_attend(
         and pallas_qcand_gather
         and not exchange
     )
+    landing = None
     if q_gathered:
         q_all = msa_fp4.rotate_queries_unless(q, q_rotated)
     elif q_rides:
         q_all = None  # gathered with the candidates below
+        if rendezvous:
+            q, landing = msa_dcp_gather.rendezvous(
+                q,
+                *msa_dcp_gather.landing_of((candidates, q), dcp),
+                axis=axis,
+                dcp=dcp,
+                interpret=interpret,
+            )
     elif pallas_q_gather:
         # [dcp, R, Hl, D] -> [R, dcp * Hl, D]
         parts = msa_dcp_gather.all_gather(
@@ -629,6 +643,16 @@ def _dcp_attend(
         )
         q_all = parts.transpose(1, 0, 2, 3).reshape(q.shape[0], -1, q.shape[2])
     else:
+        if rendezvous and pallas_gather and not exchange:
+            # Ahead of the query gather, which XLA starts early in the
+            # layer: the signals land long before the candidates gather.
+            q, landing = msa_dcp_gather.rendezvous(
+                q,
+                *msa_dcp_gather.landing_of((candidates,), dcp),
+                axis=axis,
+                dcp=dcp,
+                interpret=interpret,
+            )
         q_all = jax.lax.all_gather(q, axis, axis=1, tiled=True)
     attend = dict(
         sm_scale=sm_scale,
@@ -676,12 +700,22 @@ def _dcp_attend(
         if q_rides:
             # [dcp, R, Hl, D] -> [R, dcp * Hl, D], as the query gather above.
             cand_all, parts = msa_dcp_gather.all_gather_many(
-                (candidates, q), rank, axis=axis, dcp=dcp, interpret=interpret
+                (candidates, q),
+                rank,
+                axis=axis,
+                dcp=dcp,
+                interpret=interpret,
+                landing=landing,
             )
             q_all = parts.transpose(1, 0, 2, 3).reshape(rows, heads, head_dim)
         elif pallas_gather:
             cand_all = msa_dcp_gather.all_gather(
-                candidates, rank, axis=axis, dcp=dcp, interpret=interpret
+                candidates,
+                rank,
+                axis=axis,
+                dcp=dcp,
+                interpret=interpret,
+                landing=landing,
             )
         else:
             cand_all = jax.lax.all_gather(candidates, axis, axis=0)
@@ -876,6 +910,20 @@ def exchange_selection(
 
 
 Q_GATHER_FP8_ENV = "TPU_MINIMAX_M3_DCP_Q_GATHER_FP8"
+RENDEZVOUS_ENV = "TPU_MINIMAX_M3_DCP_RENDEZVOUS"
+
+
+def rendezvous_applies(num_tokens: int) -> bool:
+    """Whether a DCP-attention step of `num_tokens` rows lands its Pallas
+    candidates gather in buffers a `msa_dcp_gather.rendezvous` on its query
+    heads made (TPU_MINIMAX_M3_DCP_RENDEZVOUS token intervals, read at trace
+    time)."""
+    from vllm_torchtpu import envs
+
+    spec = envs.TPU_MINIMAX_M3_DCP_RENDEZVOUS.replace(";", ",")
+    return any(
+        lo <= num_tokens <= hi for lo, hi in _token_intervals(RENDEZVOUS_ENV, spec)
+    )
 
 
 def _token_intervals(name: str, spec: str) -> list[tuple[int, int]]:
@@ -2950,6 +2998,8 @@ def _attend_and_merge(
             pallas_q_gather=msa_dcp_gather.routes("q", num_tokens),
             pallas_qcand_gather=msa_dcp_gather.routes("qcand", num_tokens),
             cand_exchange=True,
+            # One rendezvous, one landed gather a layer: the only caller.
+            rendezvous=rendezvous_applies(num_tokens),
             **common,
         )
     # The decode requests' rows, compacted: their own cu_q_lens.

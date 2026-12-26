@@ -18,7 +18,8 @@ subprocess) returns `jax.lax.all_gather`'s bits, and its query-head form
 and the query heads of TPU_MINIMAX_M3_DCP_PALLAS_GATHER "kvq", the candidates
 and the query heads of "qcand"); both return
 the same bits through chip partners (`chip_peers`) on shuffled 4-chip x
-2-core mesh orders."""
+2-core mesh orders. The landed collectives take the buffers `rendezvous`
+makes for them (traced: interpret mode has no semaphore outputs)."""
 
 import os
 import subprocess
@@ -171,11 +172,61 @@ print("OK")
 """
 
 
+_LANDED_WORKER = r"""
+import sys
+import jax, jax.numpy as jnp, numpy as np
+from jax.sharding import Mesh, PartitionSpec as P
+from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_gather as g
+
+# argv[1] is the kernel file (`_run_worker`); this worker imports the package.
+dcp, topk, num_tokens = 8, 16, int(sys.argv[3])
+mesh = Mesh(np.array(jax.devices()[:dcp]), ("dcp",))
+spec = P("dcp")
+cands = jax.ShapeDtypeStruct((dcp * num_tokens, 4 * 2 * topk), jnp.float32)
+# The heads ride the candidates as e4m3 (`q_gather_fp8`), else gather as bf16.
+q_dtype = jnp.float8_e4m3fn if sys.argv[2] == "qcand" else jnp.bfloat16
+q = jax.ShapeDtypeStruct((dcp * num_tokens, 8, 128), q_dtype)
+rank = jax.ShapeDtypeStruct((dcp,), jnp.int32)
+
+def landed(c, q, r, wrong=False):
+    rides = sys.argv[2] == "qcand"  # the query heads ride the candidates
+    shapes, dtypes, sems = g.landing_of((c, q) if rides else (c,), dcp)
+    if wrong:
+        shapes = ((shapes[0][0] + 1, *shapes[0][1:]), *shapes[1:])
+    q, landing = g.rendezvous(q, shapes, dtypes, sems, axis="dcp", dcp=dcp)
+    if rides:
+        return g.all_gather_many((c, q), r[0], axis="dcp", dcp=dcp, landing=landing)
+    q_all = jax.lax.all_gather(q, "dcp", axis=1, tiled=True)
+    return g.all_gather(c, r[0], axis="dcp", dcp=dcp, landing=landing), q_all
+
+def trace(wrong):
+    f = jax.shard_map(
+        lambda c, q, r: landed(c, q, r, wrong),
+        mesh=mesh,
+        in_specs=(spec,) * 3,
+        out_specs=(spec, spec),
+        check_vma=False,
+    )
+    return jax.make_jaxpr(f)(cands, q, rank)
+
+text = str(trace(False))
+assert "minimax_m3_msa_dcp_rendezvous" in text, text[:2000]
+try:
+    trace(True)
+except ValueError as e:
+    assert "landing" in str(e), e
+else:
+    raise AssertionError("a landing of the wrong shape was taken")
+print("OK")
+"""
+
+
 def _run_worker(worker, *args):
     env = dict(
         os.environ,
         JAX_PLATFORMS="cpu",
         XLA_FLAGS="--xla_force_host_platform_device_count=8",
+        PYTHONPATH=os.path.join(ROOT, "src"),
     )
     return subprocess.run(
         [sys.executable, "-c", worker, KERNEL, *args],
@@ -217,6 +268,21 @@ def test_dcp_gather_many_matches_all_gathers(q_dtype, first, first_dtype):
 @pytest.mark.parametrize("seed", [0, 1])
 def test_dcp_gather_through_chip_partners(seed):
     res = _run_worker(_PARTNERS_WORKER, str(seed))
+    assert res.returncode == 0 and "OK" in res.stdout, res.stderr[-4000:]
+
+
+@pytest.mark.parametrize(
+    "collective,num_tokens",
+    [
+        ("qcand", 16),
+        ("qcand", 48),
+        ("gather", 64),
+        ("gather", 96),
+    ],
+)
+def test_landed_collectives_take_rendezvous_buffers(collective, num_tokens):
+    # Traced only: interpret mode has no semaphore-typed outputs.
+    res = _run_worker(_LANDED_WORKER, collective, str(num_tokens))
     assert res.returncode == 0 and "OK" in res.stdout, res.stderr[-4000:]
 
 

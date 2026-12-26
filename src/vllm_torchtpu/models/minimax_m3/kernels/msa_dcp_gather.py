@@ -32,6 +32,7 @@ every block to every rank straight crosses the chip links twice per block.
 """
 
 import functools
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -42,6 +43,10 @@ from jax.experimental.pallas import tpu as pltpu
 
 # The barrier semaphore of the one-shot MSA DCP collectives.
 COLLECTIVE_ID = 0
+# `rendezvous`' own barrier semaphore: only a rendezvous signals it and only the
+# collective taking its `Landing` waits on it, so the program's other barrier
+# users (collective id 0) may run between the two.
+RENDEZVOUS_COLLECTIVE_ID = 6
 
 GATHERS = ("rows", "shared", "cand", "q", "kvq", "skvq", "qcand")
 
@@ -77,6 +82,87 @@ def routes(gather: str, num_tokens) -> bool:
     return span is not None and max(1, span[0]) <= num_tokens <= span[1]
 
 
+class Landing(NamedTuple):
+    """The receive buffers (HBM) and DMA receive semaphores of a later one-shot
+    collective, made by `rendezvous`: once a rank has run its `rendezvous`,
+    its peers may write into them, so that collective skips its entry signal
+    round and waits only for the signals `rendezvous` sent ahead of it."""
+
+    bufs: tuple[jax.Array, ...]
+    sems: jax.Array
+
+
+def _device(axis: str, interpret: bool):
+    # The CPU interpreter's discharge of a remote DMA takes a bare index on a
+    # 1-D mesh; TPU takes the named axis.
+    return (lambda d: d) if interpret else (lambda d: {axis: d})
+
+
+def _signal_all(dcp: int, device) -> None:
+    """Signals this kernel's barrier semaphore on every rank of the group."""
+    barrier = pltpu.get_barrier_semaphore()
+    for d in range(dcp):
+        pl.semaphore_signal(
+            barrier,
+            inc=1,
+            device_id=device(jnp.int32(d)),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+
+@functools.cache
+def _rendezvous_call(
+    shapes: tuple[tuple[int, ...], ...],
+    dtypes: tuple,
+    num_sems: int,
+    axis: str,
+    dcp: int,
+    interpret: bool,
+):
+    def kernel(anchor_ref, *refs):
+        # The buffers stay unset: the peers' copies fill them.
+        del anchor_ref, refs
+        _signal_all(dcp, _device(axis, interpret))
+
+    return pl.pallas_call(
+        kernel,
+        in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+        out_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * len(shapes)
+        + [pl.BlockSpec(memory_space=pltpu.SEMAPHORE)],
+        out_shape=[jax.ShapeDtypeStruct(s, d) for s, d in zip(shapes, dtypes)]
+        + [pltpu.SemaphoreType.DMA((num_sems,))],
+        compiler_params=pltpu.CompilerParams(
+            collective_id=RENDEZVOUS_COLLECTIVE_ID, disable_semaphore_checks=True
+        ),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="minimax_m3_msa_dcp_rendezvous",
+    )
+
+
+def rendezvous(
+    anchor: jax.Array,
+    shapes: tuple[tuple[int, ...], ...],
+    dtypes: tuple,
+    num_sems: int,
+    *,
+    axis: str,
+    dcp: int,
+    interpret: bool = False,
+) -> tuple[jax.Array, Landing]:
+    """Allocates a later one-shot collective's `Landing` (buffers of `shapes`
+    / `dtypes`, `num_sems` DMA semaphores) and signals every rank that it is
+    live. Returns ``(anchor, landing)``, `anchor` (an operand of this layer
+    only, so that calls of different layers stay apart) tied to the call:
+    work that takes the returned `anchor` runs after it. Exactly one
+    collective takes `landing` before the next `rendezvous` of the program."""
+    call = _rendezvous_call(
+        tuple(tuple(s) for s in shapes), tuple(dtypes), num_sems, axis, dcp, interpret
+    )
+    *bufs, sems = call(anchor)
+    anchor, bufs, sems = lax.optimization_barrier((anchor, tuple(bufs), sems))
+    return anchor, Landing(bufs, sems)
+
+
 @functools.cache
 def _gather_call(
     shapes: tuple[tuple[int, ...], ...],
@@ -85,33 +171,33 @@ def _gather_call(
     dcp: int,
     interpret: bool,
     width: int = 0,
+    landed: bool = False,
 ):
     """The gather of ``len(shapes)`` operands behind one entry barrier;
     `width` > 0: through the chip partners of a `chip_peers` table of that
-    width (its rows follow the rank in the scalar-prefetch operand)."""
+    width (its rows follow the rank in the scalar-prefetch operand).
+    `landed`: into a `Landing` (its buffers, aliased to the outputs, and its
+    semaphores follow the operands), behind `rendezvous`' signals (its barrier
+    semaphore, `RENDEZVOUS_COLLECTIVE_ID`)."""
     n = len(shapes)
     # Send semaphores per operand: one per direct send, one per forward.
     sends_per = 2 * width - 1 if width else dcp
-
-    def device(d):
-        # The CPU interpreter's discharge of a remote DMA takes a bare index
-        # on a 1-D mesh; TPU takes the named axis.
-        return d if interpret else {axis: d}
+    device = _device(axis, interpret)
 
     def kernel(meta_ref, *refs):
-        x_refs, out_refs = refs[:n], refs[n : 2 * n]
-        send_sem, recv_sem, local_sem = refs[2 * n :]
+        x_refs = refs[:n]
+        if landed:
+            recv_sem = refs[2 * n]
+            out_refs = refs[2 * n + 1 : 3 * n + 1]
+            send_sem, local_sem = refs[3 * n + 1 :]
+        else:
+            out_refs = refs[n : 2 * n]
+            send_sem, recv_sem, local_sem = refs[2 * n :]
+            _signal_all(dcp, device)
         me = meta_ref[0]
-        barrier = pltpu.get_barrier_semaphore()
-        for d in range(dcp):
-            pl.semaphore_signal(
-                barrier,
-                inc=1,
-                device_id=device(jnp.int32(d)),
-                device_id_type=pl.DeviceIdType.MESH,
-            )
-        # Every rank has entered the call: its output buffers are live.
-        pl.semaphore_wait(barrier, dcp)
+        # Every rank has entered the call (or run its `rendezvous`): its
+        # output buffers are live.
+        pl.semaphore_wait(pltpu.get_barrier_semaphore(), dcp)
         sends = []
 
         def send(i, src_ref, src, slot, peer):
@@ -173,15 +259,21 @@ def _gather_call(
             copy.wait_send()
 
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
+    out_spec = pl.BlockSpec(memory_space=pltpu.HBM) if landed else any_spec
+    in_specs = [any_spec] * n
+    recv = [pltpu.SemaphoreType.DMA((n * dcp,))]
+    if landed:
+        in_specs += [out_spec] * n + [pl.BlockSpec(memory_space=pltpu.SEMAPHORE)]
+        recv = []
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[any_spec] * n,
-            out_specs=[any_spec] * n,
+            in_specs=in_specs,
+            out_specs=[out_spec] * n,
             scratch_shapes=[
                 pltpu.SemaphoreType.DMA((n * sends_per,)),
-                pltpu.SemaphoreType.DMA((n * dcp,)),
+                *recv,
                 pltpu.SemaphoreType.DMA((n,)),
             ],
         ),
@@ -189,9 +281,11 @@ def _gather_call(
             jax.ShapeDtypeStruct((dcp, *shape), dtype)
             for shape, dtype in zip(shapes, dtypes)
         ],
+        input_output_aliases={1 + n + i: i for i in range(n)} if landed else {},
         # Every copy started is waited for: no exit check of the semaphores.
         compiler_params=pltpu.CompilerParams(
-            collective_id=COLLECTIVE_ID, disable_semaphore_checks=True
+            collective_id=RENDEZVOUS_COLLECTIVE_ID if landed else COLLECTIVE_ID,
+            disable_semaphore_checks=True,
         ),
         interpret=pltpu.InterpretParams() if interpret else False,
         name="minimax_m3_msa_dcp_gather",
@@ -237,13 +331,32 @@ def all_gather(
     dcp: int,
     peers: np.ndarray | None = None,
     interpret: bool = False,
+    landing: Landing | None = None,
 ) -> jax.Array:
     """``jax.lax.all_gather(x, axis, axis=0)`` (``[dcp, *x.shape]``, rank
     order) inside a ``shard_map`` over `axis`; ``rank`` is this rank's index
     on `axis` (an int32 scalar or ``[1]``)."""
     return all_gather_many(
-        (x,), rank, axis=axis, dcp=dcp, peers=peers, interpret=interpret
+        (x,),
+        rank,
+        axis=axis,
+        dcp=dcp,
+        peers=peers,
+        interpret=interpret,
+        landing=landing,
     )[0]
+
+
+def landing_of(
+    xs: tuple[jax.Array, ...], dcp: int
+) -> tuple[tuple[tuple[int, ...], ...], tuple, int]:
+    """`rendezvous`' ``(shapes, dtypes, num_sems)`` for an `all_gather_many`
+    of ``xs``."""
+    return (
+        tuple((dcp, *x.shape) for x in xs),
+        tuple(x.dtype for x in xs),
+        len(xs) * dcp,
+    )
 
 
 def all_gather_many(
@@ -254,10 +367,12 @@ def all_gather_many(
     dcp: int,
     peers: np.ndarray | None = None,
     interpret: bool = False,
+    landing: Landing | None = None,
 ) -> tuple[jax.Array, ...]:
     """`all_gather` of each of ``xs`` in one call: one entry barrier, every
     operand's copies in flight together. `peers` (`chip_peers`): through the
-    chip partners."""
+    chip partners. `landing` (`rendezvous` of `landing_of` ``xs``): into its
+    buffers, with no entry signal round."""
     meta = jnp.asarray(rank, jnp.int32).reshape(1)
     width = 0
     if peers is not None:
@@ -272,5 +387,12 @@ def all_gather_many(
         dcp,
         interpret,
         width,
+        landing is not None,
     )
-    return tuple(call(meta, *xs))
+    if landing is None:
+        return tuple(call(meta, *xs))
+    shapes, dtypes, num_sems = landing_of(xs, dcp)
+    got = tuple((b.shape, b.dtype) for b in landing.bufs)
+    if got != tuple(zip(shapes, dtypes)) or landing.sems.shape != (num_sems,):
+        raise ValueError(f"landing {got} for a gather of {tuple(zip(shapes, dtypes))}")
+    return tuple(call(meta, *xs, *landing.bufs, landing.sems))
