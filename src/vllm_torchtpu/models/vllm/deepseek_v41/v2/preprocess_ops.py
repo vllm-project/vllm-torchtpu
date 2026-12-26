@@ -218,6 +218,98 @@ def qb_rope() -> Any:
     return _get("qb_rope", lambda: (_qb, _qb_fake))
 
 
+# Single character: torch_tpu's local-shape helper iterates a spec entry.
+_PAIR_AXIS = "q"
+
+
+@functools.cache
+def _qb_pair_mesh() -> tuple[Any, tuple[tuple[int, int], ...]]:
+    """The EP mesh and, per mesh index, (its chip-mate's index, its half)."""
+    from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, chip_pair_table
+
+    mesh = build_ep_mesh(axis_name=_PAIR_AXIS)
+    if mesh is None:
+        raise RuntimeError("the chip-pair Q-B projection needs an expert-parallel mesh")
+    return mesh, chip_pair_table(mesh)
+
+
+def qb_rope_pair_head(weight: torch.Tensor, index: int) -> torch.Tensor:
+    """``qb_rope_pair``'s ``w_head`` on mesh index ``index``: the head columns
+    of the half of the heads that index projects, a copy made at load."""
+    rank, width = weight.shape
+    columns = qb_kernel.head_columns(rank, width // _HEAD_DIM, _HEAD_DIM)
+    start = _qb_pair_mesh()[1][index][1] * width // 2
+    return weight[:, start : start + columns].contiguous()
+
+
+def qb_rope_pair() -> Any:
+    """``qb_rope`` over the EP mesh, taking one more operand: rank [1, 1],
+    this core's mesh index; ``w_head`` is ``qb_rope_pair_head(w, index)``. At
+    the row counts ``fused_qb_rope_pair`` takes, each chip's two cores split
+    the heads; every rank must call it with the same shapes (EP-DP lockstep).
+    """
+    op = _ops.get("qb_rope_pair")
+    if op is not None:
+        return op
+    mesh, pairs = _qb_pair_mesh()
+    rows = P(_PAIR_AXIS, None)
+    specs = (rows, rows, P(_PAIR_AXIS), rows, rows, rows)
+
+    def local(qr, weight, weight_scale, weight_head, rope_rows, rank):
+        tokens = qr.shape[0]
+        if not tokens:
+            return _qb(qr, weight, weight_scale, weight_head, rope_rows)
+        if qb_kernel.is_pair_supported(tokens, weight.shape[1], _HEAD_DIM):
+            return qb_kernel.fused_qb_rope_pair(
+                qr,
+                weight,
+                weight_scale,
+                rope_rows,
+                rank[0, 0],
+                pairs=pairs,
+                head=weight_head,
+            )
+        # The head holds this core's half's columns, not the first ones.
+        return qb_kernel.fused_qb_rope(
+            qr,
+            weight,
+            weight_scale,
+            rope_rows,
+            exact_rows=envs.TPU_DEEPSEEK_V41_QB_ROPE_EXACT_ROWS,
+        )
+
+    def qb_rope_pair(
+        qr: jax.Array,
+        weight: jax.Array,
+        weight_scale: jax.Array,
+        weight_head: jax.Array,
+        rope_rows: jax.Array,
+        rank: jax.Array,
+    ) -> jax.Array:
+        return jax.shard_map(
+            local,
+            mesh=mesh,
+            in_specs=specs,
+            out_specs=P(_PAIR_AXIS, None, None),
+            check_vma=False,
+        )(qr, weight, weight_scale, weight_head, rope_rows, rank)
+
+    op = pallas.jax_op(
+        "pallas::dsv41_qb_rope_pair",
+        qb_rope_pair,
+        mesh=mesh,
+        input_partition_specs=cast(Any, specs),
+        output_partition_specs=P(_PAIR_AXIS, None, None),
+    )
+    op.register_fake(
+        lambda qr, weight, weight_scale, weight_head, rope_rows, rank: _qb_fake(
+            qr, weight, weight_scale, weight_head, rope_rows
+        )
+    )
+    _ops["qb_rope_pair"] = op
+    return op
+
+
 def qb_rope_head(weight: torch.Tensor) -> torch.Tensor:
     """The ``head`` columns ``qb_rope`` reads from VMEM: a copy, made at load."""
     rank, width = weight.shape

@@ -255,3 +255,13 @@ def mesh_chip_groups(mesh) -> Groups:
         physical = {d.id: d for d in tpu_distributed.global_device_attributes()}
         devices = [physical[d.id] for d in devices]
     return chip_groups(devices)
+
+
+def chip_pair_table(mesh) -> tuple[tuple[int, int], ...]:
+    """Per mesh index of a one-axis mesh of two cores a chip: (its chip-mate's
+    index, its half), for kernels that split work between the two cores."""
+    groups = mesh_chip_groups(mesh)
+    if any(len(g) != 2 for g in groups):
+        raise ValueError(f"a chip-pair split needs two cores a chip: {groups}")
+    mates = {r: (g[1 - h], h) for g in groups for h, r in enumerate(g)}
+    return tuple(mates[r] for r in range(len(mates)))

@@ -575,6 +575,8 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
     _q_projection_rope_op: Any = None
     # TP1 FP8-KV layers run the fused Q-A/KV, Q-B and compressor kernels.
     _fused_preprocess = False
+    # Q-B with each chip's two cores splitting the heads (QB_CHIP_SPLIT).
+    _qb_pair_op: Any = None
     _packed_compressor_op: Any = None
     _address_compressor_op: Any = None
     # `CompressorLayout` fields the fused compressor ops were built for, set
@@ -1621,11 +1623,17 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             )
             q = None
             gathers = self.compress_ratio and self.indexer is not None
-            if self._qb_before_selection or not (self._csa2 and tiled and gathers):
+            if (
+                self._qb_before_selection
+                or self._qb_pair_op is not None
+                or not (self._csa2 and tiled and gathers)
+            ):
                 # A layer that gathers KV runs the projection in the gather's
                 # wait (csa2_adapter.attention), unless Q-B runs before the
-                # selection (the selection's top-k wait, below).
-                q = preprocess_ops.qb_rope()(*q_projection)
+                # selection (the selection's top-k wait, below) or is the
+                # chip-pair op (an EP-mesh op, whose head the single-core
+                # kernel there cannot read).
+                q = self._project_q(q_projection)
                 q_projection = None
         else:
             # V4.1 normalizes qr before projection; neither route renormalizes q.
@@ -2116,6 +2124,12 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
 
         VllmDeepseekV4MLAAttention._assert_o_proj_supported(self)
 
+    def _project_q(self, q_projection) -> torch.Tensor:
+        """``qb_rope`` of (qr, w, scale, w_head, rope_rows)."""
+        if self._qb_pair_op is None:
+            return preprocess_ops.qb_rope()(*q_projection)
+        return self._qb_pair_op(*q_projection, self._ep_rank_index)
+
     def process_weights_after_loading(self, act_dtype):
         from vllm_torchtpu.models.vllm.deepseek_v4.attention import (
             VllmDeepseekV4MLAAttention,
@@ -2129,7 +2143,15 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             self._flip_compressor_weight()
             self._check_fused_weights()
             # A copy: rebuilt here whenever wq_b is (re)loaded.
-            head = preprocess_ops.qb_rope_head(self.wq_b.weight)
+            pair_index = None
+            if envs.TPU_DEEPSEEK_V41_QB_CHIP_SPLIT:
+                from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index
+
+                pair_index = cast(int, ep_mesh_index())
+                self._qb_pair_op = preprocess_ops.qb_rope_pair()
+                head = preprocess_ops.qb_rope_pair_head(self.wq_b.weight, pair_index)
+            else:
+                head = preprocess_ops.qb_rope_head(self.wq_b.weight)
             if head.device.type == "tpu":
                 synchronize_tensors([head])
             self.register_buffer("_wq_b_head", head, persistent=False)
@@ -2141,6 +2163,13 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             preprocess_ops.qa_rope(True, eps)
             preprocess_ops.qa_rope(False, eps)  # DSpark context KV
             preprocess_ops.qb_rope()
+            if pair_index is not None:
+                # A buffer, so the compiled stage takes it as module state.
+                self.register_buffer(
+                    "_ep_rank_index",
+                    torch.tensor([[pair_index]], dtype=torch.int32, device=head.device),
+                    persistent=False,
+                )
             preprocess_ops.after()
             if self.compressor is not None:
                 ratio = self.compress_ratio

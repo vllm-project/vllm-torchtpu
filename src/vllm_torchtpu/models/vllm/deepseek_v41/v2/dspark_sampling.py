@@ -69,16 +69,12 @@ def initialize_logits_head_pair():
     (``logits_head_pair``), over the EP mesh. The op takes (hidden, weight,
     rank) with rank [1, 1] this core's mesh index, and every rank must call it
     with the same shapes."""
-    from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, mesh_chip_groups
+    from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, chip_pair_table
 
     mesh = build_ep_mesh(axis_name=_PAIR_AXIS)
     if mesh is None:
         raise RuntimeError("the chip-pair logits head needs an expert-parallel mesh")
-    chip_pairs = mesh_chip_groups(mesh)
-    if any(len(g) != 2 for g in chip_pairs):
-        raise ValueError(f"the chip-pair head needs two cores a chip: {chip_pairs}")
-    mates = {r: (g[1 - h], h) for g in chip_pairs for h, r in enumerate(g)}
-    ids = tuple(mates[r] for r in range(len(mates)))
+    ids = chip_pair_table(mesh)
 
     def local(hidden, weight, rank):
         return logits_head_pair(hidden, weight, jnp.asarray(ids, jnp.int32)[rank[0, 0]])

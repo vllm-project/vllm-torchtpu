@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER: bool = True
     TPU_DEEPSEEK_V41_QB_ROPE_EXACT_ROWS: bool = True
     TPU_DEEPSEEK_V41_QB_BEFORE_SELECTION: bool = False
+    TPU_DEEPSEEK_V41_QB_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_CSA2_DEEP_GATHER: bool = True
     TPU_K3_SP_PREFILL: bool = False
     TPU_INCREMENTAL_BLOCK_TABLE_UPLOAD: bool = True
@@ -799,6 +800,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefill server leaves it off.
     "TPU_DEEPSEEK_V41_QB_BEFORE_SELECTION": env_bool(
         "TPU_DEEPSEEK_V41_QB_BEFORE_SELECTION"
+    ),
+    # Fused Q-B/RoPE under EP-DP lockstep, on chips with two cores in the EP
+    # mesh: the two cores of each chip split the heads at the row counts
+    # qb_rope.is_pair_supported takes (decode buckets), each streaming half of
+    # wq_b (qb_rope.fused_qb_rope_pair). Same values (bit-exact); every rank
+    # runs the same token bucket, as the MoE layers' collectives already need.
+    "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT": env_bool(
+        "TPU_DEEPSEEK_V41_QB_CHIP_SPLIT", default=False
     ),
     # CSA2 SparseCore word/scale gather: three staging slots in flight and
     # DMA-zeroed invalid rows instead of two slots cleared by vector stores
