@@ -6342,9 +6342,9 @@ class TPUModelRunner(GPUModelRunner):
         apply_topk_topp = True
         if do_sampling:
             assert params is not None and target_logits is not None
-            temperatures = params.temperatures[md.segment_ids]
-            top_k = params.top_k[md.segment_ids]
-            top_p = params.top_p[md.segment_ids]
+            temperatures, top_k, top_p = self.spec_gather_sampling_params(
+                params.temperatures, params.top_k, params.top_p, md.segment_ids
+            )
             topk_candidates = params.topk_candidates
             apply_topk_topp = self._sampler_applies_topk_topp()
             recover_u = torch.rand_like(
@@ -8948,18 +8948,17 @@ class TPUModelRunner(GPUModelRunner):
                 _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
                     dummy_logits, bonus_logits_indices, target_logits_indices
                 )
-                # Match _sample_spec_verify_chunk by compiling all three segment_ids
-                # gathers for every (padded_num_reqs, padded_logits_length) pair.
-                warm_temps = torch.zeros(
-                    (num_reqs, 1),
-                    dtype=self._hidden_states_dtype,
-                ).to(self.device)[segment_ids]
-                warm_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
-                    self.device
-                )[segment_ids]
-                warm_top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(
-                    self.device
-                )[segment_ids]
+                # The same helper_compile gather _sample_spec_verify_chunk
+                # runs, at every (padded_num_reqs, padded_logits_length) pair.
+                warm_temps, warm_top_k, warm_top_p = self.spec_gather_sampling_params(
+                    torch.zeros(
+                        (num_reqs, 1),
+                        dtype=self._hidden_states_dtype,
+                    ).to(self.device),
+                    torch.zeros((num_reqs, 1), dtype=torch.int32).to(self.device),
+                    torch.ones((num_reqs, 1), dtype=torch.float32).to(self.device),
+                    segment_ids,
+                )
                 warm_recover_u = torch.zeros(
                     (num_tokens, self.vocab_size),
                     dtype=torch.float32,
@@ -11249,6 +11248,28 @@ class TPUModelRunner(GPUModelRunner):
         bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)
         target_logits = torch.index_select(logits, 0, target_logits_indices)
         return bonus_logits, target_logits
+
+    @helper_compile("spec_gather_sampling_params")
+    def spec_gather_sampling_params(
+        self,
+        temperatures: torch.Tensor,
+        top_k: torch.Tensor,
+        top_p: torch.Tensor,
+        segment_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # Expand the chunk's [num_reqs, 1] sampling params to one row per
+        # verify token. Serving runs this between the accept_u and recover_u
+        # noise draws with no sync, so run raw the three gathers are eager
+        # ops DEFER_AND_FUSE can fuse with those draws into a program the
+        # warmup sweep (which draws no noise) cannot reproduce. One compiled
+        # region keyed on [num_reqs, num_tokens] shapes, called from both
+        # _sample_spec_verify_chunk and _precompile_rejection_sampler, makes
+        # the warmed program the one serving runs.
+        return (
+            temperatures[segment_ids],
+            top_k[segment_ids],
+            top_p[segment_ids],
+        )
 
     def _apply_temperature(
         self, logits: torch.Tensor, temperatures: torch.Tensor

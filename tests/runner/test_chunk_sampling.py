@@ -82,6 +82,7 @@ def _runner(*, all_greedy: bool = True, spec_k: int | None = None) -> SimpleName
         TPUModelRunner.spec_bonus_and_target_logits,
         TPUModelRunner.spec_bonus_and_target_tokens,
         TPUModelRunner.spec_gather_bonus_and_target_logits,
+        TPUModelRunner.spec_gather_sampling_params,
     ):
         setattr(runner, fn.__name__, fn.__get__(runner))
     runner.sample_from_logits_func = TPUModelRunner.sample_from_logits.__get__(runner)
@@ -194,8 +195,10 @@ def test_spec_verify_chunk_accepts_drafts_and_samples_the_bonus(mode: str) -> No
     runner = _runner(all_greedy=mode != "random", spec_k=2)
     fused = MagicMock(side_effect=runner.spec_bonus_and_target_logits)
     gathered = MagicMock(side_effect=runner.spec_gather_bonus_and_target_logits)
+    params_gathered = MagicMock(side_effect=runner.spec_gather_sampling_params)
     runner.spec_bonus_and_target_logits = fused
     runner.spec_gather_bonus_and_target_logits = gathered
+    runner.spec_gather_sampling_params = params_gathered
     # The target rows prefer the drafts 30 and 31 and the bonus row 32, far above
     # every other logit, so sampling at temperature 0.7 agrees with greedy.
     logits = torch.full((4, 128), -20.0)
@@ -220,6 +223,13 @@ def test_spec_verify_chunk_accepts_drafts_and_samples_the_bonus(mode: str) -> No
     # Only an all-greedy chunk on the full logits takes the fused verify prelude.
     expected_preludes = {"greedy": (1, 0), "top_tokens": (0, 0), "random": (0, 1)}
     assert (fused.call_count, gathered.call_count) == expected_preludes[mode]
+    # The sampling-params gather the sweep warms runs only on the sampled
+    # path, expanding [num_reqs, 1] params by the chunk's segment_ids.
+    assert params_gathered.call_count == (1 if mode == "random" else 0)
+    if mode == "random":
+        temperatures, top_k, top_p, segment_ids = params_gathered.call_args.args
+        assert temperatures.shape == top_k.shape == top_p.shape == (4, 1)
+        assert segment_ids.tolist() == [0, 0, 1, 1]
 
 
 @pytest.mark.parametrize("all_greedy", [True, False], ids=["greedy", "random"])
