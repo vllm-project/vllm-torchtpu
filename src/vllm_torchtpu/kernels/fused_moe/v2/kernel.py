@@ -539,8 +539,8 @@ def expert_ffn_blockscale_fused(
     reduces cross-lane max reductions to two per tile, and optionally pairs
     a partial tail K-block across two adjacent down output chunks.
 
-    Returns `(wire_rows, wire_scales)` matching `wire_row_and_scale` (where
-    `wire_scales` is None when `wire_dtype` is not FP8). When `w1s_tile` /
+    Returns `(wire_rows, wire_scales)` matching `wire_row_and_scale`: a wire
+    that is not FP8 gets a `[rows, 1]` float32 scale of ones. When `w1s_tile` /
     `w2s_tile` are supplied in place of `w1s_blocks` / `w2s_blocks`, each
     reader `fn(b0, sz, n0, n1)` must return a `[sz, n1 - n0]` scale slice
     starting at block `b0`, and the `*_override` dimensions are required.
