@@ -323,13 +323,74 @@ def test_try_arm_layer_rejects_out_of_envelope_configs(monkeypatch):
             ),
         )
 
-    assert split_proj_mhc._kernel_envelope_problem(_make_layer(heads=32)) is not None
-    assert split_proj_mhc._kernel_envelope_problem(_make_layer(hidden=4096)) is not None
-    assert split_proj_mhc._kernel_envelope_problem(_make_layer(csa2=False)) is not None
-    assert split_proj_mhc._kernel_envelope_problem(_make_layer()) is None
+    armed, built = [], []
+    mesh = object()
+    monkeypatch.setattr(
+        split_proj_mhc.fused_moe_ep,
+        "arm_split_routed_op",
+        lambda owner, *, pop_routed: armed.append((owner, pop_routed)) or mesh,
+    )
+    monkeypatch.setattr(split_proj_mhc, "get_or_build_split_proj_mhc_op", built.append)
+
+    # Outside the envelope: a reason, and the MoE op is left alone.
+    for change in ({"heads": 32}, {"hidden": 4096}, {"csa2": False}):
+        assert split_proj_mhc.try_arm_layer(_make_layer(**change))
+    no_moe = _make_layer()
+    no_moe.ffn = SimpleNamespace()
+    assert "routed experts" in split_proj_mhc.try_arm_layer(no_moe)
+    assert armed == [] and built == []
+
+    layer = _make_layer()
+    owner = layer.ffn.experts.routed_experts.quant_method
+    assert split_proj_mhc.try_arm_layer(layer) is None
+    assert armed == [(owner, split_proj_mhc.pop_routed)] and built == [mesh]
+
+    # The MoE op has no split form, for example under dynamic EPLB.
+    mesh = None
+    assert "no split form" in split_proj_mhc.try_arm_layer(_make_layer())
+    assert len(built) == 1
 
     monkeypatch.setattr(fo, "get_tpu_version", lambda: 6)
-    assert split_proj_mhc._kernel_envelope_problem(_make_layer()) is not None
+    assert split_proj_mhc.try_arm_layer(_make_layer())
+    assert len(armed) == 2
+
+
+@pytest.mark.cpu_test
+def test_model_arms_split_proj_mhc_per_layer_and_logs_the_reason(monkeypatch):
+    """A reason from try_arm_layer leaves that layer unsplit and is logged."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import model as v2_model
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import split_proj_mhc
+
+    layers = []
+    for _ in range(4):
+        layer = v2_model.DeepseekV41DecoderLayer.__new__(
+            v2_model.DeepseekV41DecoderLayer
+        )
+        torch.nn.Module.__init__(layer)
+        layer._split_proj_mhc = False
+        layers.append(layer)
+    reasons = {id(layers[1]): None, id(layers[2]): "dynamic EPLB"}
+    monkeypatch.setattr(
+        split_proj_mhc, "try_arm_layer", lambda layer: reasons[id(layer)]
+    )
+    logged = []
+    monkeypatch.setattr(
+        v2_model,
+        "logger",
+        SimpleNamespace(
+            info=lambda *args: logged.append(args),
+            info_once=lambda *args: logged.append(args),
+        ),
+    )
+    # Layers outside [start_layer, end_layer) belong to other stages.
+    owner = SimpleNamespace(layers=layers, start_layer=1, end_layer=3)
+    v2_model.DeepseekV41Model._arm_split_proj_mhc(owner)
+
+    assert [layer._split_proj_mhc for layer in layers] == [False, True, False, False]
+    assert owner._split_proj_mhc_armed_checked
+    assert [args[1] for args in logged] == ["dynamic EPLB", 1]
 
 
 @pytest.mark.cpu_test

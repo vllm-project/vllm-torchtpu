@@ -1073,10 +1073,10 @@ def _build_fused_ep_moe_kernel(
     prefill_fp4 = (
         rhs_packed4 and not push_from_vmem and inter % host.HIDDEN_LANE_BLOCK == 0
     )
-    # This path also takes the height ladder on dense buckets, where its short
-    # tail tiles save more than the extra program text costs. That was timed on
-    # DeepSeek-V4.1 prefill only, so every other dense build keeps one height.
-    if prefill_fp4:
+    input_key = (pltpu.get_tpu_info().chip_version, tile_m, hidden, inter, rhs_qb)
+    # A dense build keeps one tile height unless its shape was timed with the
+    # ladder.
+    if prefill_fp4 and input_key in tuned_block_sizes.DENSE_HEIGHT_LADDER:
         height_rungs = _height_ladder(tile_m)
     trim_w1_cols = (
         w1_last_valid_column if (prefill_fp4 and trim_gate_up_padding) else None
@@ -1084,7 +1084,6 @@ def _build_fused_ep_moe_kernel(
     trim_w2_vmem_inter = (
         effective_inter if (prefill_fp4 and trim_gate_up_padding) else None
     )
-    input_key = (pltpu.get_tpu_info().chip_version, tile_m, hidden, inter, rhs_qb)
     interleave_inputs = (
         rhs_packed4
         and input_slots_for(input_key, ragged_rows_alloc) == 3

@@ -836,14 +836,18 @@ def test_fused_epilogue_vmem_estimate_fits_nbuf3_on_tpu7x():
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "weight_format,rhs_qb,laddered",
-    [(host.WeightFormat.FP4, 64, True), (host.WeightFormat.FP8, None, False)],
-    ids=["fp4", "fp8"],
+    "weight_format,hidden,inter,rhs_qb,laddered",
+    [
+        (host.WeightFormat.FP4, 5120, 2560, 512, True),
+        (host.WeightFormat.FP4, 1024, 256, 64, False),
+        (host.WeightFormat.FP8, 5120, 2560, None, False),
+    ],
+    ids=["dsv41_fp4", "other_fp4", "fp8"],
 )
-def test_only_dense_fp4_builds_take_the_height_ladder(
-    monkeypatch, weight_format, rhs_qb, laddered
+def test_only_timed_dense_shapes_take_the_height_ladder(
+    monkeypatch, weight_format, hidden, inter, rhs_qb, laddered
 ):
-    """A dense bucket keeps one tile height unless it is an FP4 prefill build."""
+    """A dense bucket keeps one tile height unless its shape was timed."""
     info = kernel.pltpu.get_tpu_info_for_chip(kernel.pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(kernel.pltpu, "get_tpu_info", lambda: info)
     ladders = []
@@ -859,8 +863,8 @@ def test_only_dense_fp4_builds_take_the_height_ladder(
     kernel._build_fused_ep_moe_kernel(
         g_local=2,
         capacity=128,
-        hidden=1024,
-        inter=256,
+        hidden=hidden,
+        inter=inter,
         ep=1,
         weight_format=weight_format,
         **({} if rhs_qb is None else {"rhs_qb": rhs_qb}),
@@ -909,6 +913,57 @@ def test_split_routed_compute_refuses_what_it_cannot_run(
             token_replica_groups=groups,
             stage="compute",
             routed=(None,) * 4,
+        )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "split_rows,slabs,message",
+    [
+        (64, None, "split mismatch"),
+        (0, (64, 64), "split mismatch"),
+        (64, (32, 96), "must be a 2-tuple"),
+        (64, (64, 32, 32), "must be a 2-tuple"),
+    ],
+    ids=["array_on_split", "tuple_on_unsplit", "wrong_rows", "three_slabs"],
+)
+def test_kernel_refuses_activations_that_do_not_match_its_split(
+    monkeypatch, split_rows, slabs, message
+):
+    """The kernel runs without bounds checks, so a wrong slab must not reach it."""
+    info = kernel.pltpu.get_tpu_info_for_chip(kernel.pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(kernel.pltpu, "get_tpu_info", lambda: info)
+    fn = kernel._build_fused_ep_moe_kernel(
+        g_local=2,
+        capacity=128,
+        hidden=1024,
+        inter=256,
+        ep=1,
+        weight_format=host.WeightFormat.FP8,
+        ragged_rows_alloc=512,
+        lhs_split_rows=split_rows,
+    )
+
+    def slab(rows):
+        return jnp.zeros((rows, 8, 128), jnp.float8_e4m3fn)
+
+    present = jnp.zeros((1,), jnp.float32)
+    with pytest.raises(ValueError, match=message):
+        fn(
+            tables=None,
+            token_gather=None,
+            expert_rows=None,
+            expert_base=None,
+            act_q_gathered=slab(128) if slabs is None else tuple(map(slab, slabs)),
+            act_scales=present,
+            w1=None,
+            w2=None,
+            w1s=present,
+            w2s=present,
+            recv_rows=None,
+            visit=None,
+            counts=None,
+            rank=None,
         )
 
 
