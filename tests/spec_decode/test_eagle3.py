@@ -36,6 +36,7 @@ from vllm_torchtpu.spec_decode.eagle3 import (
     DraftChunkInputs,
     _force_draft_tp1,
     _maybe_pad_dim0,
+    _stack_draft_tokens,
 )
 
 from .proposer_test_utils import make_proposer
@@ -1012,6 +1013,36 @@ def test_propose(num_speculative_tokens, chunk_sizes, return_device, device):
         assert result.cpu().tolist() == expected
     else:
         assert result == expected
+
+
+@pytest.mark.parametrize(
+    "num_reqs",
+    [(1,), (7,), (19,), (93,), (48, 19)],
+    ids=lambda n: "-".join(map(str, n)),
+)
+@pytest.mark.parametrize("k", [1, 3])
+def test_stack_draft_tokens_matches_stack_then_cut(num_reqs, k):
+    """The device proposal in one program equals the per-chunk stack, cut to
+    the real requests, then concatenated (the eager ops it replaces), with
+    each chunk's steps at its loop bucket."""
+    buckets = [16, 32, 64, 93, 128]
+    gen = torch.Generator().manual_seed(sum(num_reqs) + k)
+    tokens = tuple(
+        tuple(
+            torch.randint(
+                0, 1000, (min(b for b in buckets if b >= n),), generator=gen
+            ).to(torch.int32)
+            for _ in range(k)
+        )
+        for n in num_reqs
+    )
+    out = _stack_draft_tokens(tokens, num_reqs)
+    expected = torch.cat(
+        [torch.stack(steps, dim=1)[:n] for steps, n in zip(tokens, num_reqs)], dim=0
+    )
+    assert out.dtype == torch.int32
+    assert torch.equal(out, expected)
+    assert out._base is None
 
 
 def test_draft_combine_input_size_no_aux_hidden_state():

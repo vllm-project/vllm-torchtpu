@@ -418,6 +418,7 @@ DISPATCHED_DIRECTLY = [
     ("spec_decode.eagle3", "Eagle3Proposer._draft_gather_rows"),
     ("spec_decode.eagle3", "Eagle3Proposer._draft_propose_token"),
     ("spec_decode.eagle3", "Eagle3Proposer._draft_seed_input_ids"),
+    ("spec_decode.eagle3", "_stack_draft_tokens_compiled"),
     (
         "structured_decoding.structured_decoding_manager",
         "StructuredDecodingManager.structured_decode",

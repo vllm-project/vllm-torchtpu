@@ -205,6 +205,36 @@ class _FusedLoopMetadata(NamedTuple):
     num_rejected: torch.Tensor
 
 
+def _stack_draft_tokens_impl(
+    tokens: tuple[tuple[torch.Tensor, ...], ...], num_reqs: tuple[int, ...]
+) -> torch.Tensor:
+    """The batch's ``[sum(num_reqs), K]`` proposal from each chunk's K
+    ``[p]`` draft steps (or its one ``[p, K]`` from the fused draft loop),
+    cut to the chunk's real requests."""
+    return torch.cat(
+        [
+            (steps[0] if steps[0].ndim == 2 else torch.stack(steps, dim=1))[:n]
+            for steps, n in zip(tokens, num_reqs)
+        ]
+    )
+
+
+_stack_draft_tokens_compiled = tpu_compile(_stack_draft_tokens_impl)
+
+
+def _stack_draft_tokens(
+    tokens: tuple[tuple[torch.Tensor, ...], ...], num_reqs: tuple[int, ...]
+) -> torch.Tensor:
+    # One program on TPU: run eagerly, the stack and the cut-and-concatenate
+    # flush as two.
+    fn = (
+        _stack_draft_tokens_compiled
+        if tokens[0][0].device.type == "tpu"
+        else _stack_draft_tokens_impl
+    )
+    return fn(tokens, num_reqs)
+
+
 class _ChunkLoopInputs(NamedTuple):
     """A chunk's one-query-per-request attention inputs, shared by every loop
     step."""
@@ -1735,14 +1765,20 @@ class Eagle3Proposer:
         # to the real num_reqs at the end. Sync slices on the host (the [p, K] D2H
         # is constant-shape, so no recompile); async keeps the device slice
         # (matches prior behaviour for the substitution source).
+        if return_device:
+            return _stack_draft_tokens(
+                tuple(
+                    tuple(toks) if fused is None else (fused,)
+                    for toks, fused in zip(
+                        draft_tokens_per_chunk, fused_tokens_per_chunk
+                    )
+                ),
+                tuple(c.num_reqs for c in chunks),
+            )
         per_chunk_stacked = [
             torch.stack(toks, dim=1) if fused is None else fused
             for toks, fused in zip(draft_tokens_per_chunk, fused_tokens_per_chunk)
         ]
-        if return_device:
-            return torch.cat(
-                [s[: c.num_reqs] for s, c in zip(per_chunk_stacked, chunks)], dim=0
-            )
         result = []
         for s, c in zip(per_chunk_stacked, chunks):
             result.extend(s.cpu().tolist()[: c.num_reqs])
