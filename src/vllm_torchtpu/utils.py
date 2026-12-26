@@ -145,6 +145,40 @@ def min_across_ep_dp(parallel_config, value: int) -> int:
     return min_over_group(value, get_dp_group().cpu_group)
 
 
+def world_cpu_group() -> Any:
+    """Return the world CPU process group when multi-rank groups are ready."""
+    from vllm.distributed.parallel_state import (
+        get_world_group,
+        model_parallel_is_initialized,
+    )
+
+    dist = torch.distributed
+    if (
+        dist.is_available()
+        and dist.is_initialized()
+        and model_parallel_is_initialized()
+    ):
+        world = get_world_group()
+        if world.world_size > 1:
+            return world.cpu_group
+    return None
+
+
+def min_across_kv_cache_ranks(parallel_config, value: int) -> int:
+    """Return the minimum of `value` across ranks that must agree on KV sizing.
+
+    Under `external_launcher`, `ExecutorWithExternalLauncher` does not run
+    driver-side `adopt_worker_num_gpu_blocks_override()`, so reduce across the
+    world CPU group once (which already spans all TP and DP ranks). Otherwise,
+    reduce across EP-coupled DP engines.
+    """
+    if parallel_config.distributed_executor_backend == "external_launcher":
+        if (group := world_cpu_group()) is not None:
+            return min_over_group(value, group)
+        return value
+    return min_across_ep_dp(parallel_config, value)
+
+
 def hbm_usage_bytes(devices: Any) -> list[tuple[int, int]]:
     usage = []
     multihost_backend = envs.TPU_MULTIHOST_BACKEND

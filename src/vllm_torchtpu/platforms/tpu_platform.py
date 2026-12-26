@@ -1629,7 +1629,22 @@ class TpuPlatform(Platform):
         tpu_multiport_dp.validate(vllm_config)
 
         multihost_backend = envs.TPU_MULTIHOST_BACKEND
-        if multihost_backend != "ray" and parallel_config.nnodes > 1:
+        if (
+            parallel_config.distributed_executor_backend == "external_launcher"
+            and multihost_backend == "ray"
+        ):
+            raise NotImplementedError(
+                "distributed_executor_backend='external_launcher' does not "
+                "support TPU_MULTIHOST_BACKEND=ray."
+            )
+        if (
+            parallel_config.distributed_executor_backend == "external_launcher"
+            and parallel_config.world_size > 1
+        ):
+            # The launcher owns the cohort; mp/ray preparation can overwrite
+            # its bootstrap or wait for peers using a different rendezvous.
+            logger.info("Using the externally launched TPU worker cohort.")
+        elif multihost_backend != "ray" and parallel_config.nnodes > 1:
             # Genuine multi-host run without Ray: each host runs its own
             # `vllm serve --nnodes N --node-rank R [--headless]` process and
             # spawns its local TP-slice workers via TpuMultiprocExecutor.

@@ -86,6 +86,22 @@ def test_reconcile_tpu_visible_device_paths_clears_for_multi_rank(
     assert "TPU_VISIBLE_DEVICE_PATHS" not in os.environ
 
 
+def test_reconcile_tpu_visible_device_paths_clears_single_path_for_multi_rank(
+    monkeypatch,
+):
+    for key in (
+        "VLLM_TPU_DEVICE_ORDER",
+        "TPU_LOCAL_RANK_OFFSET",
+        "DEBUG_TPU_LOCAL_RANK_OFFSET",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("TPU_VISIBLE_DEVICE_PATHS", "/dev/vfio/0")
+    with patch.object(tpu_worker.logger, "warning_once") as warn_mock:
+        _reconcile_tpu_visible_device_paths(8, preserve_single_path=False)
+        warn_mock.assert_called_once()
+    assert "TPU_VISIBLE_DEVICE_PATHS" not in os.environ
+
+
 def test_reconcile_tpu_visible_device_paths_keeps_single_rank_single_path(monkeypatch):
     for key in (
         "VLLM_TPU_DEVICE_ORDER",
@@ -991,7 +1007,9 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
         num_gpu_blocks_override=None,
     )
     worker.parallel_config = SimpleNamespace(
-        data_parallel_size=1, enable_expert_parallel=expert_parallel
+        data_parallel_size=1,
+        enable_expert_parallel=expert_parallel,
+        distributed_executor_backend="mp",
     )
     worker.vllm_config = SimpleNamespace(kv_transfer_config=None)
     worker.devices = []
@@ -1432,10 +1450,10 @@ def _world(monkeypatch, world_size, peer_pinned=1):
     world = SimpleNamespace(world_size=world_size, cpu_group="world")
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(
-        "vllm_torchtpu.worker.tpu_worker.model_parallel_is_initialized", lambda: True
+        "vllm.distributed.parallel_state.model_parallel_is_initialized", lambda: True
     )
     monkeypatch.setattr(
-        "vllm_torchtpu.worker.tpu_worker.get_world_group", lambda: world
+        "vllm.distributed.parallel_state.get_world_group", lambda: world
     )
     reduced = []
 
@@ -1479,7 +1497,7 @@ def test_kv_cache_size_pinned_without_model_parallel_groups(monkeypatch):
     vLLM's model-parallel groups; the check then stays local."""
     reduced = _world(monkeypatch, world_size=8, peer_pinned=0)
     monkeypatch.setattr(
-        "vllm_torchtpu.worker.tpu_worker.model_parallel_is_initialized", lambda: False
+        "vllm.distributed.parallel_state.model_parallel_is_initialized", lambda: False
     )
 
     assert _pinned_worker()._kv_cache_size_pinned() is True
@@ -2853,6 +2871,177 @@ def _run_spawn_probes():
             process.join(5)
         for _, connection in connections:
             connection.close()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "external_launcher_full_host_dp",
+        "external_launcher_partial_host",
+        "external_launcher_offset_partial_host",
+    ],
+)
+def test_init_device_external_launcher_devices_per_host(monkeypatch, mode):
+    """Verify external_launcher init_device branch: conditional
+    TORCH_TPU_DEVICES_PER_HOST cleanup, data_parallel_rank_local alignment,
+    and single-path TPU_VISIBLE_DEVICE_PATHS preservation."""
+    _unset_init_device_env(monkeypatch)
+    monkeypatch.setenv("TORCH_TPU_DEVICES_PER_HOST", "8")
+    monkeypatch.setenv(
+        "VLLM_ENABLE_V1_MULTIPROCESSING",
+        os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1"),
+    )
+
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.vllm_config = MagicMock()
+    worker.devices = [torch.device("cpu")]
+    worker.is_driver_worker = True
+    worker.model_runner_cls = MagicMock()
+
+    if mode == "external_launcher_full_host_dp":
+        monkeypatch.setenv("RANK", "4")
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+        monkeypatch.setenv("TPU_VISIBLE_DEVICE_PATHS", "/dev/vfio/4")
+        pc = ParallelConfig(
+            tensor_parallel_size=4,
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            distributed_executor_backend="external_launcher",
+            numa_bind=False,
+        )
+        worker.rank = 4
+        worker.local_rank = 4
+        worker.distributed_init_method = "env://"
+        expected_env_rank, expected_env_world = "4", "8"
+        expected_init_rank, expected_init_world = 4, 8
+        expected_init_method = "env://"
+        expect_dph_kept = True
+        expect_paths = "/dev/vfio/4"
+        expected_dp_rank_local = 1
+    elif mode == "external_launcher_partial_host":
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+        monkeypatch.setenv("TPU_VISIBLE_DEVICE_PATHS", _POD_DEVICE_PATHS)
+        pc = ParallelConfig(
+            tensor_parallel_size=4,
+            data_parallel_size=1,
+            distributed_executor_backend="external_launcher",
+            numa_bind=False,
+        )
+        worker.rank = 2
+        worker.local_rank = 2
+        worker.distributed_init_method = "env://"
+        expected_env_rank, expected_env_world = "2", "4"
+        expected_init_rank, expected_init_world = 2, 4
+        expected_init_method = "env://"
+        expect_dph_kept = False
+        expect_paths = None
+        expected_dp_rank_local = None
+    elif mode == "external_launcher_offset_partial_host":
+        monkeypatch.setenv("TPU_LOCAL_RANK_OFFSET", "4")
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+        monkeypatch.setenv("TPU_VISIBLE_DEVICE_PATHS", _POD_DEVICE_PATHS)
+        pc = ParallelConfig(
+            tensor_parallel_size=4,
+            data_parallel_size=1,
+            distributed_executor_backend="external_launcher",
+            numa_bind=False,
+        )
+        worker.rank = 2
+        worker.local_rank = 2
+        worker.distributed_init_method = "env://"
+        expected_env_rank, expected_env_world = "2", "4"
+        expected_init_rank, expected_init_world = 2, 4
+        expected_init_method = "env://"
+        expect_dph_kept = False
+        expect_paths = None
+        expected_dp_rank_local = None
+    else:
+        raise AssertionError(f"Unhandled mode {mode}")
+
+    worker.parallel_config = pc
+
+    with _init_device_patches() as init_dist:
+        worker.init_device()
+
+    if expect_dph_kept:
+        assert os.environ.get("TORCH_TPU_DEVICES_PER_HOST") == "8"
+    else:
+        assert "TORCH_TPU_DEVICES_PER_HOST" not in os.environ
+    if expect_paths is not None:
+        assert os.environ.get("TPU_VISIBLE_DEVICE_PATHS") == expect_paths
+    else:
+        assert "TPU_VISIBLE_DEVICE_PATHS" not in os.environ
+    if expected_dp_rank_local is not None:
+        assert pc.data_parallel_rank_local == expected_dp_rank_local
+    assert os.environ["RANK"] == expected_env_rank
+    assert os.environ["WORLD_SIZE"] == expected_env_world
+    init_dist.assert_called_once()
+    call_kwargs = init_dist.call_args.kwargs
+    call_args = init_dist.call_args.args
+    actual_world = call_kwargs.get(
+        "world_size", call_args[0] if len(call_args) > 0 else None
+    )
+    actual_rank = call_kwargs.get("rank", call_args[1] if len(call_args) > 1 else None)
+    actual_method = call_kwargs.get(
+        "distributed_init_method", call_args[2] if len(call_args) > 2 else None
+    )
+    assert actual_world == expected_init_world
+    assert actual_rank == expected_init_rank
+    assert actual_method == expected_init_method
+
+
+def test_update_weights_external_launcher_dp_indexes_by_global_rank() -> None:
+    worker = TPUWorker.__new__(TPUWorker)
+    received = []
+    engine = SimpleNamespace(update_weights=lambda info: received.append(info))
+    worker._require_weight_transfer_engine = lambda: engine
+    worker.rank = 4
+    worker.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            distributed_executor_backend="external_launcher",
+            data_parallel_index=1,
+            world_size=8,
+        )
+    )
+    infos = [{"rank": i} for i in range(8)]
+    worker.update_weights(infos)
+    assert received == [{"rank": 4}]
+
+
+def test_determine_available_memory_external_launcher_reduces_before_compact_mamba(
+    monkeypatch,
+) -> None:
+    local, world_min = 7 * utils.GBYTES, 5 * utils.GBYTES
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=2, expert_parallel=True, local=local, peer=local
+    )
+    worker.parallel_config.distributed_executor_backend = "external_launcher"
+
+    world_group = object()
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.model_parallel_is_initialized", lambda: True
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_world_group",
+        lambda: SimpleNamespace(world_size=8, cpu_group=world_group),
+    )
+    seen_groups = []
+
+    def _fake_min_over_group(value, group):
+        seen_groups.append((value, group))
+        return min(value, world_min)
+
+    monkeypatch.setattr(utils, "min_over_group", _fake_min_over_group)
+
+    result = worker.determine_available_memory()
+    assert (local, world_group) in seen_groups
+    assert all(group is world_group for _, group in seen_groups)
+    worker.model_runner.kv_cache_manager.size_compact_mamba_kv_cache.assert_called_once_with(
+        world_min
+    )
+    assert result == world_min
 
 
 if __name__ == "__main__":

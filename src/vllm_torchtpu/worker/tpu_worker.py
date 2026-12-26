@@ -44,9 +44,7 @@ from vllm.distributed.parallel_state import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
-    get_world_group,
     init_distributed_environment,
-    model_parallel_is_initialized,
 )
 from vllm.lora.request import LoRARequest
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
@@ -101,7 +99,9 @@ def _configure_tpu_process_env(
         os.environ.pop("WORLD_SIZE", None)
 
 
-def _reconcile_tpu_visible_device_paths(local_world_size: int) -> None:
+def _reconcile_tpu_visible_device_paths(
+    local_world_size: int, *, preserve_single_path: bool = False
+) -> None:
     """Clear an inherited ``TPU_VISIBLE_DEVICE_PATHS`` when per-rank binding applies.
 
     ``libtpu`` prioritizes ``TPU_VISIBLE_DEVICE_PATHS`` over ``TPU_VISIBLE_CHIPS``
@@ -117,7 +117,7 @@ def _reconcile_tpu_visible_device_paths(local_world_size: int) -> None:
         return
     paths = [p.strip() for p in raw_paths.split(",") if p.strip()]
     reasons: list[str] = []
-    if local_world_size > 1:
+    if local_world_size > 1 and not (preserve_single_path and len(paths) == 1):
         reasons.append(f"local_world_size={local_world_size}")
     if len(paths) > 1:
         reasons.append(f"multiple device paths ({len(paths)})")
@@ -150,20 +150,6 @@ def _release_free_host_heap() -> None:
     elif hasattr(process, "malloc_trim"):
         process.malloc_trim(0)
         logger.info("Released free host heap via glibc malloc_trim.")
-
-
-def _world_cpu_group() -> Any:
-    """Return the world CPU process group when multi-rank groups are ready."""
-    dist = torch.distributed
-    if (
-        dist.is_available()
-        and dist.is_initialized()
-        and model_parallel_is_initialized()
-    ):
-        world = get_world_group()
-        if world.world_size > 1:
-            return world.cpu_group
-    return None
 
 
 def _barrier_before_kv_connector_registration() -> None:
@@ -402,7 +388,46 @@ class TPUWorker(WorkerBase):
             # The slices' ranks overlap; the engine's do not.
             self.profile_rank = self.rank
             self.profile_world_size = pc.world_size
-        if dp_size > 1:
+        if pc.distributed_executor_backend == "external_launcher":
+            if binding.dp_size > 1 and pc.data_parallel_rank_local is None:
+                per_dp_world = binding.world_size // binding.dp_size
+                pc.data_parallel_rank_local = (
+                    binding.native_local_rank // per_dp_world if per_dp_world > 0 else 0
+                )
+            init_rank = binding.init_rank
+            init_world = binding.init_world_size
+            local_rank_for_init = binding.init_local_rank
+            dist_world_size = binding.world_size
+            dist_init_method = self.distributed_init_method
+            tpu_device_local_world = binding.slice_local_world_size
+            os.environ.update(binding.as_env())
+            # Preserve TorchTPU's ppid-keyed node-local store on full-host
+            # external_launcher cohorts (1 node gather instead of per-rank), and
+            # only drop TORCH_TPU_DEVICES_PER_HOST when it mismatches this
+            # cohort's local_world_size or local_rank_offset > 0.
+            # TODO(https://github.com/google-pytorch/torch_tpu/issues/7891):
+            # Remove once TorchTPU GetNodeLocalStore no longer assumes a
+            # single ppid owns TORCH_TPU_DEVICES_PER_HOST local ranks.
+            raw_dph = os.environ.get("TORCH_TPU_DEVICES_PER_HOST")
+            if raw_dph is not None:
+                try:
+                    parsed_dph = int(raw_dph)
+                except ValueError:
+                    parsed_dph = -1
+                if (
+                    binding.local_rank_offset > 0
+                    or parsed_dph != binding.local_world_size
+                ):
+                    os.environ.pop("TORCH_TPU_DEVICES_PER_HOST", None)
+                    logger.warning_once(
+                        "Cleared mismatched TORCH_TPU_DEVICES_PER_HOST=%s for "
+                        "external_launcher worker (local_world_size=%d, "
+                        "local_rank_offset=%d).",
+                        raw_dph,
+                        binding.local_world_size,
+                        binding.local_rank_offset,
+                    )
+        elif dp_size > 1:
             per_engine_world = pc.world_size
             dp_rank = binding.dp_rank
 
@@ -644,7 +669,12 @@ class TPUWorker(WorkerBase):
                     binding.local_world_size,
                 )
 
-        _reconcile_tpu_visible_device_paths(tpu_device_local_world)
+        _reconcile_tpu_visible_device_paths(
+            tpu_device_local_world,
+            preserve_single_path=(
+                pc.distributed_executor_backend == "external_launcher"
+            ),
+        )
 
         if not self.devices:
             self.devices = [torch.device("tpu")]
@@ -752,7 +782,7 @@ class TPUWorker(WorkerBase):
         each get their own tpu_dist world (see init_device).
         """
         pinned = int(self.cache_config.num_gpu_blocks_override is not None)
-        if (cpu_group := _world_cpu_group()) is not None:
+        if (cpu_group := utils.world_cpu_group()) is not None:
             pinned = utils.min_over_group(pinned, cpu_group)
         return bool(pinned)
 
@@ -829,7 +859,9 @@ class TPUWorker(WorkerBase):
                 local_available / utils.GBYTES,
             )
             local_available = sized
-        available = utils.min_across_ep_dp(self.parallel_config, local_available)
+        available = utils.min_across_kv_cache_ranks(
+            self.parallel_config, local_available
+        )
 
         total_hbm_limit_gb = round(budget.total_limit / utils.GBYTES, 2)
         total_hbm_limit_cap_gb = round(budget.cap / utils.GBYTES, 2)
@@ -1406,9 +1438,12 @@ class TPUWorker(WorkerBase):
         engine = self._require_weight_transfer_engine()
         if isinstance(update_info, list):
             pc = self.vllm_config.parallel_config
-            local_update_info = update_info[
-                pc.data_parallel_index * pc.world_size + self.rank
-            ]
+            idx = (
+                self.rank
+                if pc.distributed_executor_backend == "external_launcher"
+                else pc.data_parallel_index * pc.world_size + self.rank
+            )
+            local_update_info = update_info[idx]
         else:
             local_update_info = update_info
         engine.update_weights(local_update_info)

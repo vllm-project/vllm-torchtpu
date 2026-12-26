@@ -1435,7 +1435,7 @@ class KVCacheManager:
             [self.runner.device],
             self.runner.cache_config.resolved_gpu_memory_utilization,
         )
-        return utils.min_across_ep_dp(
+        return utils.min_across_kv_cache_ranks(
             self.runner.vllm_config.parallel_config,
             budget.available - sum(self.runner.post_profile_hbm_reserves()),
         )

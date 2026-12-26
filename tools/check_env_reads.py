@@ -60,8 +60,10 @@ EXEMPT_PATHS = {
 #
 #   __init__.py             os.environ["LOCAL_RANK"] must raise when unset;
 #                           a worker silently becoming rank 0 is worse.
-#   tpu_worker.py           falls back to pc.world_size, a runtime value, and
-#                           os.environ["TORCH_TPU_DP_MASTER_PORT"] must raise.
+#   tpu_worker.py           falls back to pc.world_size, a runtime value,
+#                           os.environ["TORCH_TPU_DP_MASTER_PORT"] must raise,
+#                           and TORCH_TPU_DEVICES_PER_HOST is a TorchTPU C++
+#                           runtime variable checked/popped on mismatch.
 #   tpu_platform.py         os.environ.pop("TORCH_TPU_DP_SIZE") consumes the
 #                           value; the registry has no equivalent.
 #   raiden_store.py         checks whether PYTHONHASHSEED is set, not its
@@ -88,6 +90,7 @@ BOOTSTRAP_VARS = {
     "PYTHONHASHSEED",
     "RANK",
     "RUNAI_STREAMER_PROCESS_GROUP_SIZE",
+    "TORCH_TPU_DEVICES_PER_HOST",
     "TORCH_TPU_DP_MASTER_ADDR",
     "TORCH_TPU_DP_MASTER_PORT",
     "TORCH_TPU_DP_SIZE",

@@ -932,3 +932,113 @@ def test_a_rank_of_a_smaller_slice_binds_into_its_slices_world(
     assert (b.rank, b.world_size) == (slice_rank, slice_world)
     assert (b.init_rank, b.init_world_size) == (slice_rank, slice_world)
     assert (b.local_rank, b.local_world_size) == (local_rank, 4)
+
+
+def test_external_launcher_preserves_dp_global_rank_and_world(monkeypatch):
+    """ExternalLauncher passes DP-global rank/world without re-multiplying."""
+    pc = _parallel_config(
+        world_size=8,
+        prefill_context_parallel_size=1,
+        data_parallel_size=2,
+        data_parallel_index=1,
+        enable_expert_parallel=True,
+        distributed_executor_backend="external_launcher",
+    )
+    b = binding.get_tpu_worker_binding(
+        pc, rank=4, local_rank=4, env={"LOCAL_WORLD_SIZE": "8"}
+    )
+    assert b.rank == 4
+    assert b.local_rank == 4
+    assert b.world_size == 8
+    assert b.init_rank == 4
+    assert b.init_world_size == 8
+    assert b.dp_rank == 1
+    assert b.dp_size == 2
+    assert b.chip is None
+    assert not b.chip_inherited
+
+    # Multi-host cohort: LOCAL_WORLD_SIZE < world_size with rank != local_rank.
+    pc_multihost = _parallel_config(
+        world_size=16,
+        prefill_context_parallel_size=1,
+        data_parallel_size=4,
+        data_parallel_index=3,
+        enable_expert_parallel=True,
+        distributed_executor_backend="external_launcher",
+    )
+    b_mh = binding.get_tpu_worker_binding(
+        pc_multihost, rank=12, local_rank=4, env={"LOCAL_WORLD_SIZE": "8"}
+    )
+    assert b_mh.rank == 12
+    assert b_mh.local_rank == 4
+    assert b_mh.world_size == 16
+    assert b_mh.local_world_size == 8
+    assert b_mh.init_rank == 12
+    assert b_mh.init_world_size == 16
+    assert b_mh.dp_rank == 3
+    assert b_mh.dp_size == 4
+    assert b_mh.chip is None
+    with pytest.raises(ValueError, match="local_rank=8.*local_world=8"):
+        binding.get_tpu_worker_binding(
+            pc_multihost, rank=12, local_rank=8, env={"LOCAL_WORLD_SIZE": "8"}
+        )
+
+    # Unset LOCAL_WORLD_SIZE falls back to world_size // nnodes (warns on nnodes=1).
+    pc_multihost_nnodes = _parallel_config(
+        world_size=16,
+        nnodes=2,
+        prefill_context_parallel_size=1,
+        data_parallel_size=4,
+        data_parallel_index=3,
+        enable_expert_parallel=True,
+        distributed_executor_backend="external_launcher",
+    )
+    b_env_unset_mh = binding.get_tpu_worker_binding(
+        pc_multihost_nnodes, rank=12, local_rank=4, env={}
+    )
+    assert b_env_unset_mh.local_world_size == 8
+
+    warnings: list[tuple[str, tuple]] = []
+    monkeypatch.setattr(
+        binding.logger,
+        "warning_once",
+        lambda msg, *args: warnings.append((msg, args)),
+    )
+    b_env_unset_single = binding.get_tpu_worker_binding(
+        pc, rank=4, local_rank=4, env={}
+    )
+    assert b_env_unset_single.local_world_size == 8
+    assert len(warnings) == 1
+    assert "LOCAL_WORLD_SIZE" in warnings[0][0]
+
+    # Out-of-bounds rank is rejected with diagnostic details.
+    with pytest.raises(ValueError, match="rank=8.*world_size=8"):
+        binding.get_tpu_worker_binding(
+            pc, rank=8, local_rank=0, env={"LOCAL_WORLD_SIZE": "8"}
+        )
+
+    # Falls back to data_parallel_rank when data_parallel_index is None.
+    pc_no_index = _parallel_config(
+        world_size=8,
+        prefill_context_parallel_size=1,
+        data_parallel_size=2,
+        data_parallel_index=None,
+        data_parallel_rank=1,
+        enable_expert_parallel=True,
+        distributed_executor_backend="external_launcher",
+    )
+    b_fallback = binding.get_tpu_worker_binding(
+        pc_no_index, rank=4, local_rank=4, env={"LOCAL_WORLD_SIZE": "8"}
+    )
+    assert b_fallback.dp_rank == 1
+
+    # Multi-slice pp_slices layout is rejected under external_launcher.
+    layout = PipelineSlices(ranks=(4, 4), stages=8, nnodes=2)
+    with pytest.raises(NotImplementedError, match="pp_slices"):
+        binding.get_tpu_worker_binding(
+            pc,
+            rank=4,
+            local_rank=4,
+            env={"LOCAL_WORLD_SIZE": "8"},
+            layout=layout,
+        )

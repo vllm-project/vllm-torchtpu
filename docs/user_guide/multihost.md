@@ -147,13 +147,47 @@ On bare-metal or on-prem Kubernetes clusters managed by [LeaderWorkerSet (LWS)](
 - **Host order**: With `mp`, hosts are ordered by `--node-rank` (or `--data-parallel-start-rank` for multi-host DP). With `ray`, hosts are ordered by the `ray.io/tpu-worker-id` node label (when contiguous `0..N-1`); when that label is missing and `LWS_LEADER_ADDRESS` is set, by each node's `LWS_WORKER_INDEX` (when contiguous `0..N-1`); otherwise by node IP, with a warning that the order may not match the ICI topology.
 - **IPv6 slicebuilder hostnames**: Because TorchTPU currently parses `TORCH_TPU_SLICEBUILDER_ADDRESSES` on `:` (tracked in `google-pytorch/torch_tpu#7040`), each IPv6 host resolves and publishes its own colon-free, forward-resolvable, non-loopback hostname (LWS pod DNS from `LWS_LEADER_ADDRESS` + `LWS_WORKER_INDEX`, this host's `TPU_WORKER_HOSTNAMES` entry at `TPU_WORKER_ID`, local FQDN/hostname, or reverse DNS PTR). With `mp`, each peer publishes its hostname alongside its IP in the `TCPStore` rendezvous and validates all published hostnames; with `ray`, the driver probes each remote node once (failing startup if the probe fails or times out after 120 s), each probe also resolves the driver's hostname, and the driver validates all published hostnames. Validation rejects loopback or duplicate hostnames and verifies that every hostname resolves to a non-loopback address (retrying up to 30 s for DNS propagation). When `TORCH_TPU_SLICEBUILDER_ADDRESSES` is already set on the `RayDistributedExecutorV2` driver, it takes precedence over the derived list, skips driver/remote IPv6 hostname resolution and DNS validation, and checks that the comma-separated list has one non-empty entry per TPU device in the slice; if `LWS_LEADER_ADDRESS` ordering is still needed without `ray.io/tpu-worker-id`, remote probes read only `LWS_WORKER_INDEX` and skip hostname resolution.
 - **Ray rendezvous endpoint override (`additional_config`)**: When running non-DP Ray (`TPU_MULTIHOST_BACKEND=ray`, `data_parallel_size == 1`), `--additional-config '{"tpu_ray_rendezvous": {"master_addr": "<host>", "master_port": <port>}}'` overrides the derived `MASTER_ADDR` (`host_order[0]`) and `MASTER_PORT` (random open port) forwarded to every worker. Startup validation (`TpuPlatform.check_and_update_config()`) rejects non-default `tpu_ray_rendezvous` values on non-Ray backends (`TPU_MULTIHOST_BACKEND != "ray"`) or when `data_parallel_size > 1` (Ray DP derives the shared slice rendezvous from `host_order[0]` and `TORCH_TPU_DP_MASTER_PORT`), and `RayDistributedExecutorV2._init_executor()` rejects loopback `master_addr` values on a multi-host slice.
-- **Kubernetes device-plugin `TPU_VISIBLE_DEVICE_PATHS`**: `libtpu` prioritizes `TPU_VISIBLE_DEVICE_PATHS` over `TPU_VISIBLE_CHIPS` and opens every listed path in each worker process. `TPUWorker` clears `TPU_VISIBLE_DEVICE_PATHS` whenever multiple slice ranks share a host, more than one path is listed, or `VLLM_TPU_DEVICE_ORDER`, `TPU_LOCAL_RANK_OFFSET`, or `DEBUG_TPU_LOCAL_RANK_OFFSET` is set.
+- **Kubernetes device-plugin `TPU_VISIBLE_DEVICE_PATHS`**: `libtpu` prioritizes `TPU_VISIBLE_DEVICE_PATHS` over `TPU_VISIBLE_CHIPS` and opens every listed path in each worker process. `TPUWorker` clears `TPU_VISIBLE_DEVICE_PATHS` whenever multiple slice ranks share a host, more than one path is listed, or `VLLM_TPU_DEVICE_ORDER`, `TPU_LOCAL_RANK_OFFSET`, or `DEBUG_TPU_LOCAL_RANK_OFFSET` is set (under `external_launcher`, a single launcher-pinned path is preserved).
 
 ### Known Limitations
 
 - **Ray resource over-counting on privileged SR-IOV pods**: On privileged bare-metal pods where `/dev/vfio` exposes SR-IOV management functions alongside compute VFs, Ray's automatic TPU resource detection can over-report device counts (tracked in `ray-project/ray#68548`). `RayDistributedExecutorV2` fails fast when the driver's own node over-reports (other hosts are not checked); start Ray on every host with an explicit TPU count, for example `ray start --resources '{"TPU": <usable_chips_per_host>}' ...`.
-- **No sub-host partitioning via multi-path `TPU_VISIBLE_DEVICE_PATHS` with `TP > 1`**: Because `TPUWorker` clears pod-wide `TPU_VISIBLE_DEVICE_PATHS` when more than one rank shares a host or multiple paths are present, do not rely on a multi-path `TPU_VISIBLE_DEVICE_PATHS` list to partition a single host across concurrent `TP > 1` servers. Use separate pods or explicit `TPU_LOCAL_RANK_OFFSET` instead.
+- **No sub-host partitioning via multi-path `TPU_VISIBLE_DEVICE_PATHS` with `TP > 1`**: Because `TPUWorker` clears pod-wide `TPU_VISIBLE_DEVICE_PATHS` when more than one rank shares a host or multiple paths are present (under `external_launcher`, a single launcher-pinned path is preserved), do not rely on a multi-path `TPU_VISIBLE_DEVICE_PATHS` list to partition a single host across concurrent `TP > 1` servers. Use separate pods or explicit `TPU_LOCAL_RANK_OFFSET` instead.
 - **Unique forward-resolvable hostnames required on IPv6 slices**: Every host in an IPv6 slice must resolve to a distinct, non-loopback, colon-free hostname reachable by all peers; duplicate or loopback hostnames are rejected at startup.
+
+---
+
+## Option 4: External Launcher (`distributed_executor_backend="external_launcher"`)
+
+When an external launcher such as `torchrun` spawns and pins one process per TPU core (for example in offline `LLM` jobs or RL rollouts), pass `distributed_executor_backend="external_launcher"`. For `world_size == 1`, `TpuPlatform` falls back to `uni`; for `world_size > 1`, vLLM keeps `ExecutorWithExternalLauncher` with DP-global `RANK` and `WORLD_SIZE`.
+
+### Example (`torchrun` on one 8-core host, DP=2 x TP=4)
+
+```bash
+eval "$(python3 -m torch.tpu.distributed)"
+export TORCH_TPU_TOPOLOGY TORCH_TPU_SLICEBUILDER_ADDRESSES
+torchrun --standalone --nnodes=1 --nproc-per-node=8 your_script.py
+```
+
+Inside `your_script.py`, construct `LLM(..., distributed_executor_backend="external_launcher", tensor_parallel_size=4, data_parallel_size=2)`.
+
+### Required Launcher Environment Variables
+
+The launcher must export these variables into every worker process:
+
+- `RANK`, `LOCAL_RANK`, `LOCAL_WORLD_SIZE` (`WORLD_SIZE` is always set from `ParallelConfig.world_size`)
+- `MASTER_ADDR`, `MASTER_PORT`
+- `TORCH_TPU_TOPOLOGY`, `TORCH_TPU_SLICEBUILDER_ADDRESSES`
+
+### Unsupported Options
+
+The following combinations are rejected at startup with `NotImplementedError`:
+
+- Pipeline parallelism (`--pipeline-parallel-size > 1`, including `additional_config["pp_slices"]`)
+- Single-host multi-port DP (`additional_config["tpu_multiport_dp"]`)
+- Ray multihost backend (`TPU_MULTIHOST_BACKEND=ray`)
+
+Setting `additional_config["tpu_cpu_pinning"]["engine"]` to anything other than `"off"` is also rejected at startup with `SlicePinError` because the worker runs inside EngineCore.
 
 ---
 

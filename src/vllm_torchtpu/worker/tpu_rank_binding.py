@@ -292,6 +292,56 @@ def get_tpu_worker_binding(
 
     rank = int(rank)
     local_rank = int(local_rank)
+    if parallel_config.distributed_executor_backend == "external_launcher":
+        if layout is not None:
+            raise NotImplementedError(
+                "external_launcher does not support multi-slice pipeline "
+                "layouts (pp_slices)."
+            )
+        # ExternalLauncher already supplies a DP-global rank and world.
+        dp_size = parallel_config.data_parallel_size
+        dp_rank = (
+            parallel_config.data_parallel_index
+            if parallel_config.data_parallel_index is not None
+            else parallel_config.data_parallel_rank
+        )
+        raw_local_world = env.get("LOCAL_WORLD_SIZE")
+        if raw_local_world:
+            local_world = int(raw_local_world)
+        else:
+            local_world = world_size // parallel_config.nnodes
+            if world_size > 1 and parallel_config.nnodes == 1:
+                logger.warning_once(
+                    "LOCAL_WORLD_SIZE is unset under external_launcher; "
+                    "defaulting local_world to world_size=%d (multi-host "
+                    "launchers should export LOCAL_WORLD_SIZE).",
+                    local_world,
+                )
+        if (
+            not 0 <= rank < world_size
+            or not 0 < local_world <= world_size
+            or not 0 <= local_rank < local_world
+        ):
+            raise ValueError(
+                "External launcher rank is outside its worker world "
+                f"(rank={rank}, local_rank={local_rank}, "
+                f"world_size={world_size}, local_world={local_world})."
+            )
+        return TpuWorkerBinding(
+            rank=rank,
+            local_rank=local_rank_offset + local_rank,
+            world_size=world_size,
+            local_world_size=local_rank_offset + local_world,
+            init_rank=rank,
+            init_world_size=world_size,
+            init_local_rank=local_rank,
+            native_local_rank=local_rank,
+            dp_rank=dp_rank,
+            dp_size=dp_size,
+            local_rank_offset=local_rank_offset,
+            # Hand physical chip pinning to the external launcher.
+            chip=None,
+        )
     if dp_size > 1 and parallel_config.enable_expert_parallel:
         dp_rank = parallel_config.data_parallel_index
         assert dp_rank is not None, (

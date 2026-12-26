@@ -441,6 +441,7 @@ def _parallel_config(world_size, dp_index=0):
         data_parallel_rank=0,
         data_parallel_rank_local=None,
         data_parallel_index=dp_index,
+        distributed_executor_backend="mp",
     )
 
 
@@ -521,6 +522,7 @@ def _ep_parallel_config(world_size, dp_size, dp_index):
         data_parallel_rank=dp_index,
         data_parallel_rank_local=dp_index,
         data_parallel_index=dp_index,
+        distributed_executor_backend="mp",
     )
 
 

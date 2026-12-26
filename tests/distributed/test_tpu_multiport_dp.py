@@ -214,6 +214,13 @@ def test_ray_backend_is_rejected(monkeypatch):
         mpdp.validate(_vllm_config(_child_config(0), ON))
 
 
+def test_external_launcher_is_rejected():
+    pc = _child_config(0)
+    pc.distributed_executor_backend = "external_launcher"
+    with pytest.raises(NotImplementedError, match="external_launcher"):
+        mpdp.validate(_vllm_config(pc, ON))
+
+
 def test_validation_is_a_no_op_with_the_option_off(monkeypatch):
     monkeypatch.setenv("TPU_MULTIHOST_BACKEND", "ray")
     pc = _child_config(0, external_lb=False)

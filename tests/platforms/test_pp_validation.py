@@ -34,6 +34,7 @@ def _config(
     nnodes=1,
     slices=None,
     kv_offloading_size=None,
+    distributed_executor_backend="mp",
 ):
     return SimpleNamespace(
         additional_config={} if slices is None else {"pp_slices": slices},
@@ -46,6 +47,7 @@ def _config(
             enable_expert_parallel=ep,
             nnodes=nnodes,
             world_size=pp * tp * pcp,
+            distributed_executor_backend=distributed_executor_backend,
         ),
         scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
         speculative_config=speculative,
@@ -386,4 +388,29 @@ def test_a_pipeline_over_slices_rejects_speculative_decoding(mp_backend):
     ):
         validate_pipeline_parallel_config(
             _config(pp=4, nnodes=2, slices=2, speculative=MTP_K1)
+        )
+
+
+def test_a_pipeline_over_slices_rejects_external_launcher(mp_backend):
+    with pytest.raises(
+        NotImplementedError,
+        match=r"\(pp_slices\) does not support.*external_launcher",
+    ):
+        validate_pipeline_parallel_config(
+            _config(
+                pp=4,
+                nnodes=1,
+                slices=2,
+                distributed_executor_backend="external_launcher",
+            )
+        )
+
+
+def test_pipeline_parallel_rejects_external_launcher():
+    with pytest.raises(
+        NotImplementedError,
+        match=r"Pipeline parallelism on TPU does not support.*external_launcher",
+    ):
+        validate_pipeline_parallel_config(
+            _config(pp=2, tp=1, distributed_executor_backend="external_launcher")
         )
