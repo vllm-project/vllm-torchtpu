@@ -171,6 +171,9 @@ def _check_tail_in_process() -> None:
     res_f32 = np.asarray(residual.astype(jnp.float32))
     for m in range(32):
         np.testing.assert_array_equal(part[0][m, 16:], res_f32[16:])
+    # The padding lane is not normalized: its normalized rows are zero.
+    np.testing.assert_array_equal(part[1][:, 16:], 0)
+    assert all(np.all(np.isfinite(got)) for got in part)
     # Fault: the norm weight without its +1 is caught downstream.
     bad = run(norm_w - jnp.asarray(1, jnp.bfloat16))
     assert _rel(bad[1][0], want[1]) > 5e-2 and _rel(bad[2][0], want[2]) > 5e-2

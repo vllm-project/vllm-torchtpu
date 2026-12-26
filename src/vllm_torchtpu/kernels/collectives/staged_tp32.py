@@ -564,7 +564,9 @@ class Epilogue:
     the code before its first yield runs at kernel entry, beside the exchange
     (start DMAs there: the exchange moves VMEM blocks only, so HBM is idle);
     the rest runs once every lane has its sum in `summed`, which it may
-    overwrite, and returns. Outputs in HBM (`pltpu.HBM` shapes, `pl.ANY`
+    overwrite, and returns. It resumes with the count of leading rows in the
+    lanes that hold valid rows (`all_reduce`'s valid_rows; None without), the
+    other rows' sums being zero. Outputs in HBM (`pltpu.HBM` shapes, `pl.ANY`
     specs) written by the program's own DMAs spare XLA's serial copies out of
     VMEM after the kernel."""
 
@@ -604,8 +606,10 @@ def _all_reduce_kernel(row, *refs, width, stages, lanes, valid, epilogue=None):
     r = o_ref.shape[0] // lanes
     # Lanes holding valid rows; the others skip the exchange, their sum zero.
     live = [None] * lanes
+    live_rows = None
     if n_valid is not None:
         active = jnp.clip((n_valid[0] + r - 1) // r, 1, lanes)
+        live_rows = active * r
         live = [None] + [i < active for i in range(1, lanes)]
         for i in range(1, lanes):
 
@@ -634,7 +638,7 @@ def _all_reduce_kernel(row, *refs, width, stages, lanes, valid, epilogue=None):
         _when(live[i], wait_sends)
     if prog is not None:
         try:
-            next(prog)
+            prog.send(live_rows)
         except StopIteration:
             pass
         else:

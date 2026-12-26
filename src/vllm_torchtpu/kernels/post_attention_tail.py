@@ -90,9 +90,13 @@ def fits(rows: int, hidden: int, experts: int) -> bool:
     )
 
 
-def _residual_norm(res_out, normed, weight, eps: float):
+def _residual_norm(res_out, normed, weight, eps: float, strips=None):
     """res_out (the sum) + normed (the residual, until overwritten) rounded to
-    bf16 into res_out, and its RMS norm times (weight + 1) into normed."""
+    bf16 into res_out, and its RMS norm times (weight + 1) into normed. With
+    `strips` (a traced count), only the first that many row strips: the
+    others' sums are zero, so res_out gets their residual and normed zeros
+    (padding tokens: the MoE then adds zero to their residual, which stays
+    bounded across layers)."""
     rows, hidden = res_out.shape
 
     def strip(i, carry):
@@ -115,7 +119,20 @@ def _residual_norm(res_out, normed, weight, eps: float):
             )
         return carry
 
-    jax.lax.fori_loop(0, rows // _STRIP, strip, 0)
+    if strips is None:
+        jax.lax.fori_loop(0, rows // _STRIP, strip, 0)
+        return
+    jax.lax.fori_loop(0, strips, strip, 0)
+
+    def keep(i, carry):
+        r = pl.ds(pl.multiple_of(i * _STRIP, _STRIP), _STRIP)
+        for c0 in range(0, hidden, _NORM_COLS):
+            c = pl.ds(c0, _NORM_COLS)
+            res_out[r, c] = normed[r, c]
+            normed[r, c] = jnp.zeros((_STRIP, _NORM_COLS), normed.dtype)
+        return carry
+
+    jax.lax.fori_loop(strips, rows // _STRIP, keep, 0)
 
 
 def _dot(x, w, n: int):
@@ -169,7 +186,9 @@ def _program(
     copies[0].start()
     for copy in copies[1:]:
         copy.start(priority=_WEIGHT_DMA_PRIORITY)
-    yield
+    # Rows in the lanes that hold valid rows (`staged_tp32.Epilogue`): the
+    # others carry padding tokens.
+    live = yield
     # Each output goes to HBM as soon as it is final, under the work after it.
     outs = [
         pltpu.make_async_copy(src, dst, sems.at[3 + i])
@@ -183,7 +202,9 @@ def _program(
         )
     ]
     copies[0].wait()
-    _residual_norm(summed, normed, weight, eps)
+    _residual_norm(
+        summed, normed, weight, eps, None if live is None else live // _STRIP
+    )
     outs[0].start()
     outs[1].start()
     copies[1].wait()
@@ -218,7 +239,8 @@ def all_reduce_tail(
     [1, hidden] bf16 (the [hidden, 1] weight as a row). Shapes must pass
     `fits`. Call inside shard_map over the mesh axis. valid_rows: the step's
     token count (`staged_tp32.all_reduce`'s); rows outside the lanes that
-    hold its tokens add a zero sum to the residual."""
+    hold its tokens add a zero sum to the residual, and their normalized
+    rows are zero (their logits and gate those of zero rows)."""
     rows, hidden = x.shape
     experts = gate_weight.shape[1]
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
