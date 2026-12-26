@@ -47,7 +47,8 @@ logger = init_logger(__name__)
 
 class ShardRows(NamedTuple):
     """This rank's e4m3 rows [T / TP, K], not yet all-gathered, and every
-    rank's f32 row scales [T, 1] (rank order)."""
+    rank's f32 row scales [T, 1] (rank order), or only this rank's
+    [T / TP, 1] where `local_scales` (the fused call gathers them)."""
 
     q: torch.Tensor
     scales: torch.Tensor
@@ -82,6 +83,16 @@ def applies(attn: nn.Module, num_tokens: int) -> bool:
     tp = get_tp_group().world_size
     k, n = sp_o_proj.local_weight(attn.qkv_proj).shape
     return n in _OPS and num_tokens % tp == 0 and agm.applies(num_tokens // tp, k, n)
+
+
+def local_scales(shard_rows: int) -> bool:
+    """Whether a ``shard_rows``-row shard hands the fused call its own row
+    scales only (TPU_MINIMAX_M3_SP_AG_QKV_LOCAL_SCALES): the call then sends
+    them to every rank after its entry barrier, in place of the scales'
+    all-gather in front of it."""
+    return envs.TPU_MINIMAX_M3_SP_AG_QKV_LOCAL_SCALES and agm.gathers_scales(
+        shard_rows
+    )
 
 
 def ag_qkv(attn: nn.Module, rows: ShardRows) -> torch.Tensor:
@@ -144,6 +155,7 @@ def _selftest(op, rank: torch.Tensor, n: int, hidden: int, cols: int) -> bool:
     wrong scale does not."""
     me = int(rank.reshape(-1)[0].item())
     rows = 4 * agm.ROW_ALIGN  # two chunks per half shard
+    assert agm.gathers_scales(rows)
     gen = torch.Generator().manual_seed(97)
     q = torch.randint(-16, 17, (n * rows, hidden), generator=gen).float()
     s = torch.rand((n * rows, 1), generator=gen) / 448 + 1e-4
@@ -151,16 +163,23 @@ def _selftest(op, rank: torch.Tensor, n: int, hidden: int, cols: int) -> bool:
     w = w * (torch.rand((hidden, cols), generator=gen) < 0.1)
     ws = torch.exp2(torch.randint(-12, -6, (cols,), generator=gen).float())
     device = rank.device
-    out = op(
-        q[me * rows : (me + 1) * rows].to(torch.float8_e4m3fn).to(device),
-        s.to(device),
-        w.to(torch.float8_e4m3fn).to(device),
-        ws.to(device),
-        rank,
-    )
     want = ((q.double() @ w.double()).float() * s * ws).to(torch.bfloat16)
-    # Values, not bit patterns: a sum that cancels to zero may carry either sign.
-    return bool(torch.equal(out.cpu(), want))
+    scales = [s]
+    if local_scales(rows):
+        scales.append(s[me * rows : (me + 1) * rows])
+    exact = True
+    for sc in scales:
+        out = op(
+            q[me * rows : (me + 1) * rows].to(torch.float8_e4m3fn).to(device),
+            sc.to(device),
+            w.to(torch.float8_e4m3fn).to(device),
+            ws.to(device),
+            rank,
+        )
+        # Values, not bit patterns: a sum that cancels to zero may carry
+        # either sign.
+        exact = exact and bool(torch.equal(out.cpu(), want))
+    return exact
 
 
 def arm(model: nn.Module) -> int:

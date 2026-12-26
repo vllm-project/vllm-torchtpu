@@ -142,6 +142,42 @@ def test_fused_interpret_any_mesh_order(tpu7x):
     np.testing.assert_allclose(got, ref, rtol=2**-7, atol=1e-5 * np.abs(ref).max())
 
 
+def _fused_local(tab, shift=0):
+    """`_fused` handing the call this rank's scales only (``shift``: rank
+    me + shift's, a fault the comparison must catch)."""
+
+    def body(q, s, w, ws, rank):
+        r = q.shape[0]
+        me = (rank[0, 0] + shift) % 8
+        local = jax.lax.dynamic_slice_in_dim(s, me * r, r)
+        return agm.ag_matmul(
+            q, local, w, ws, rank[0], tab, interpret=pltpu.InterpretParams()
+        )
+
+    return body
+
+
+@pytest.mark.parametrize("r,k,n", [(256, 256, 256), (512, 128, 256), (1024, 128, 128)])
+def test_fused_interpret_local_scales_bitwise(tpu7x, r, k, n):
+    """Taking this rank's scales and gathering them in the call gives the
+    bits of the call on the gathered scales; another rank's scales differ."""
+    assert agm.gathers_scales(r)
+    q, s, w, ws = _inputs(r, k, n, seed=3 * r + n)
+    tab = agm.layout_table(_devices())
+    want = _run(_fused(tab), (q, s, w, ws))
+    got = _run(_fused_local(tab), (q, s, w, ws))
+    np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
+    fault = _run(_fused_local(tab, shift=1), (q, s, w, ws))
+    assert not np.array_equal(fault, want)
+
+
+def test_gathers_scales():
+    assert agm.gathers_scales(1024) and agm.gathers_scales(512)
+    assert agm.gathers_scales(256)
+    assert not agm.gathers_scales(2048)  # 256-row chunks, two tiles of scales
+    assert not agm.gathers_scales(192)
+
+
 def test_applies():
     assert agm.applies(1024, 6144, 1280)
     assert not agm.applies(1000, 6144, 1280)
@@ -152,9 +188,13 @@ def test_applies():
     "r,n",
     [(1024, 1536), (768, 1536), (512, 1536), (384, 1536), (256, 1536), (128, 1536)],
 )
-def test_compiles_for_tpu7x(r, n):
+@pytest.mark.parametrize("local", [False, True], ids=["gathered", "local_scales"])
+def test_compiles_for_tpu7x(r, n, local):
     """Mosaic lowers the fused call for 8 TensorCores (deviceless tpu7x
-    2x2x1, hidden 6144, the qkv block width)."""
+    2x2x1, hidden 6144, the qkv block width), on gathered scales and, where
+    `gathers_scales`, on this rank's."""
+    if local and not agm.gathers_scales(r):
+        pytest.skip(f"{r} rows do not gather their scales")
     from jax.experimental import topologies
     from jax.sharding import NamedSharding
 
@@ -169,7 +209,7 @@ def test_compiles_for_tpu7x(r, n):
         jax.shard_map(
             lambda q, s, w, ws, rk: agm.ag_matmul(q, s, w, ws, rk[0], tab),
             mesh=mesh,
-            in_specs=(P("x"), P(), P("x"), P("x"), P("x")),
+            in_specs=(P("x"), P("x") if local else P(), P("x"), P("x"), P("x")),
             out_specs=P("x"),
             check_vma=False,
         )
@@ -179,7 +219,7 @@ def test_compiles_for_tpu7x(r, n):
     k = 6144
     args = (
         jax.ShapeDtypeStruct((8 * r, k), jnp.float8_e4m3fn, sharding=sh),
-        jax.ShapeDtypeStruct((8 * r, 1), jnp.float32, sharding=rep),
+        jax.ShapeDtypeStruct((8 * r, 1), jnp.float32, sharding=sh if local else rep),
         jax.ShapeDtypeStruct((8 * k, n), jnp.float8_e4m3fn, sharding=sh),
         jax.ShapeDtypeStruct((8 * n,), jnp.float32, sharding=sh),
         jax.ShapeDtypeStruct((8, 1), jnp.int32, sharding=sh),

@@ -137,6 +137,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_LOCAL_ROUTE: bool = False
     TPU_MINIMAX_M3_SP_AG_QKV_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_SP_AG_QKV_HBM_ROWS: bool = False
+    TPU_MINIMAX_M3_SP_AG_QKV_LOCAL_SCALES: bool = False
     TPU_MINIMAX_M3_SP_FFN_WORDS: bool = False
     TPU_MOE_DENSE_FP4_MAX_TOKENS: int = 16
     TPU_MOE_DENSE_FP4_SPARSE_MAX_TOKENS: int = 0
@@ -1448,6 +1449,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # them into VMEM in front of the call, on the step's serial path.
     "TPU_MINIMAX_M3_SP_AG_QKV_HBM_ROWS": env_bool(
         "TPU_MINIMAX_M3_SP_AG_QKV_HBM_ROWS", default=False
+    ),
+    # The fused all-gather qkv_proj call takes this rank's row scales and
+    # sends them to every rank itself after its entry barrier
+    # (ag_matmul_e4m3 `gathers_scales` shards), in place of the scales' own
+    # all-gather (tp_all_gather_small) and relayout in front of it.
+    "TPU_MINIMAX_M3_SP_AG_QKV_LOCAL_SCALES": env_bool(
+        "TPU_MINIMAX_M3_SP_AG_QKV_LOCAL_SCALES", default=False
     ),
     # SP MoE steps routed on the shards (TPU_MINIMAX_M3_SP_LOCAL_ROUTE) gather
     # the FFN input's e4m3 rows as int32 words, four rows per word (the bytes

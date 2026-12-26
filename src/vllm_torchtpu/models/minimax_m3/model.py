@@ -333,7 +333,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
             return shard, tensor_model_parallel_all_gather(norm(shard), 0)
         shard, q, scale = self._norm_quant(norm, shard, update)
         if shard_rows:
-            return shard, sp_ag_qkv.ShardRows(q, _gather_row_scales(scale))
+            if not sp_ag_qkv.local_scales(q.shape[0]):
+                scale = _gather_row_scales(scale)
+            return shard, sp_ag_qkv.ShardRows(q, scale)
         q, scale = _gather_rows_e4m3(q, scale)
         if e4m3_out:
             return shard, (q, scale)

@@ -95,6 +95,23 @@ def _vmem_limit(r: int, k: int, n: int, ch: int) -> int:
     return max(32 << 20, -(-int(need * 1.25) // (1 << 20)) << 20)
 
 
+# Rows of one rank's lane-dense scale tile (`gathers_scales`): [8, 128] f32
+# holds the scales of up to 1024 rows.
+_SCALE_TILE_ROWS = 8
+
+
+def gathers_scales(rows: int, n_chunks: int = 4) -> bool:
+    """Whether a call on a ``rows``-row shard can take this rank's row scales
+    only and gather them itself (``ag_matmul``'s ``local_scales``): the
+    scales fit one lane-dense [8, 128] tile and every row chunk lies inside
+    one 128-row lane group of it."""
+    if rows % 128 or rows // 128 > _SCALE_TILE_ROWS or rows % ROW_ALIGN:
+        return False
+    h2 = rows // 2
+    ch = h2 // chunks(h2, n_chunks)
+    return 128 % ch == 0
+
+
 def chunks(half: int, want: int = 4) -> int:
     """Chunks per half shard: at most ``want``, in whole e4m3 (32, 128) tiles,
     each of at least 128 rows (64 for halves under 256 rows), else one."""
@@ -115,10 +132,14 @@ def _fused_call(
     comm: bool = True,
     n_chunks: int = 4,
     tn: int = 512,
+    local_scales: bool = False,
 ):
     """(rank [1], tab [6, 8], q [r, k] e4m3, scale [8 r, 1] f32, w [k, n] e4m3,
     w_scale [1, n] f32) -> (one bf16 [8 r, width] per column group of
     ``widths``, which split n in order; the gathered rows).
+    ``local_scales`` (`gathers_scales`): scale is this rank's [8, 128] tile
+    instead (row i at [i // 128, i % 128]), sent to every rank after the
+    entry barrier; a chunk's scale column is cut from the gathered tiles.
 
     Every half shard travels as ``n_chunks`` row chunks with their own
     semaphores; a chunk is forwarded and multiplied as soon as it lands, so
@@ -148,6 +169,7 @@ def _fused_call(
             sib_send,
             sib_recv,
             count,
+            *scale_refs,
         ) = refs[groups:]
         me = rank_ref[0]
         core = tab_ref[CORE, me]
@@ -164,6 +186,38 @@ def _fused_call(
         for dv in range(_N):
             pl.semaphore_signal(barrier, 1, device_id=(dv,), device_id_type=_MESH)
         pl.semaphore_wait(barrier, _N)
+
+        if local_scales:
+            # Every rank's scale tile, by rank, and one chunk's scale column.
+            s_all, s_col, sc_send, sc_recv = scale_refs
+            s_all[me] = s_ref[...]
+            scale_sends = []
+            for step in range(1, _N):
+                cp = pltpu.make_async_remote_copy(
+                    s_ref,
+                    s_all.at[me],
+                    sc_send,
+                    sc_recv,
+                    device_id=(lax.rem(me + step, _N),),
+                    device_id_type=_MESH,
+                )
+                cp.start()
+                scale_sends.append(cp)
+
+        def scale_column(dst):
+            """The f32 scales [ch, 1] of gathered rows [dst, dst + ch)."""
+            if not local_scales:
+                return s_ref[pl.ds(dst, ch), :]
+            block, row = dst // r, lax.rem(dst, r)
+            tile = s_all[block]
+            sub = lax.broadcasted_iota(jnp.int32, tile.shape, 0)
+            # Row group row // 128 of the tile: one nonzero term per lane.
+            lanes = jnp.sum(
+                jnp.where(sub == row // 128, tile, 0.0), axis=0, keepdims=True
+            )
+            # Lane i of the group -> sublane i, every lane alike.
+            s_col[...] = jnp.transpose(jnp.broadcast_to(lanes, (128, 128)))
+            return s_col[pl.ds(pl.multiple_of(lax.rem(row, 128), ch), ch), 0:1]
 
         def owner(p, c):
             return tab_ref[OWNER, lax.rem(p + 8, 4) * 2 + c]
@@ -241,7 +295,7 @@ def _fused_call(
                 cp.wait()
                 i = count[0]
                 b = lax.rem(i, 2)
-                s_t = s_ref[pl.ds(dst, ch), :]
+                s_t = scale_column(dst)
                 for j in range(n // tn):
                     acc = jnp.dot(
                         xbuf[u],
@@ -284,6 +338,10 @@ def _fused_call(
         ]
         for u in range(0, len(own), _BUFS):
             run_units(own[u : u + _BUFS])
+        if local_scales:
+            # Seven tiles of the same size land on one semaphore.
+            for cp in scale_sends:
+                cp.wait_recv()
 
         def sib_units(step, c):
             """Wait for and multiply the sibling's chunk c of ring step
@@ -339,6 +397,9 @@ def _fused_call(
             ):
                 for i in range(first, first + sends):
                     remote(ref, ref, sems[0].at[i], sems[1].at[i], me).wait_send()
+        if local_scales:
+            for cp in scale_sends:
+                cp.wait_send()
         if compute:
             last = lax.rem(count[0] - 1, 2)
             for g in range(groups):
@@ -371,7 +432,17 @@ def _fused_call(
                 pltpu.SemaphoreType.DMA((8 * nc,)),
                 pltpu.SemaphoreType.DMA((8 * nc,)),
                 pltpu.SMEM((1,), jnp.int32),
-            ],
+            ]
+            + (
+                [
+                    pltpu.VMEM((_N, _SCALE_TILE_ROWS, 128), F32),
+                    pltpu.VMEM((128, 128), F32),
+                    pltpu.SemaphoreType.DMA(()),
+                    pltpu.SemaphoreType.DMA(()),
+                ]
+                if local_scales
+                else []
+            ),
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID, vmem_limit_bytes=_vmem_limit(r, k, n, ch)
@@ -395,7 +466,8 @@ def ag_matmul(
     **tuning,
 ) -> jax.Array | tuple[jax.Array, ...]:
     """Fused call (TPU; ``interpret`` for CPU tests): q [R, K] e4m3 (this
-    rank's rows), scale [8 R, 1] f32 (all rows, rank order), w [K, N] e4m3,
+    rank's rows), scale [8 R, 1] f32 (all rows, rank order) or this rank's
+    [R, 1] (where `gathers_scales`: the call gathers them), w [K, N] e4m3,
     w_scale [N] -> bf16 [8 R, N]; with ``widths`` (column groups splitting N
     in order, each a multiple of 128) one bf16 [8 R, width] per group. Call
     under shard_map over the 1-D mesh whose order ``tab`` describes.
@@ -412,7 +484,17 @@ def ag_matmul(
         raise ValueError(f"ag_matmul_e4m3: column groups {groups} do not split {n}")
     rank = me.reshape(1).astype(jnp.int32)
     ws = w_scale.reshape(1, n).astype(F32)
-    call = _fused_call(r, k, groups, interpret, compute, comm, **tuning)
+    local = scale.shape[0] == r
+    if local:
+        if not gathers_scales(r, tuning.get("n_chunks", 4)):
+            raise ValueError(f"ag_matmul_e4m3: {r} rows cannot gather their scales")
+        tile = scale.astype(F32).reshape(r // 128, 128)
+        scale = jnp.pad(tile, ((0, _SCALE_TILE_ROWS - r // 128), (0, 0)))
+    elif scale.shape[0] != _N * r:
+        raise ValueError(f"ag_matmul_e4m3: scale {scale.shape} for {r}-row shards")
+    call = _fused_call(
+        r, k, groups, interpret, compute, comm, local_scales=local, **tuning
+    )
     outs = call(rank, jnp.asarray(tab), q, scale.astype(F32), w, ws)[:-1]
     return outs[0] if widths is None else tuple(outs)
 
