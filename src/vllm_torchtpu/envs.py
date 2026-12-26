@@ -561,6 +561,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR: int = 1
     TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT: bool = False
     TPU_MINIMAX_M3_HP_Q_EXCHANGE: bool = False
+    TPU_MINIMAX_M3_HP_OUT_LANDED: bool = False
     TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR: bool = False
     TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: str = ""
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
@@ -4077,6 +4078,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decode rows' gather. Same bits. Default off (set for c48).
     "TPU_MINIMAX_M3_HP_Q_EXCHANGE": env_bool(
         "TPU_MINIMAX_M3_HP_Q_EXCHANGE", default=False
+    ),
+    # With TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT and K29 "unrot2d": the row
+    # split's outputs stay as their all-to-all lands them, and one Pallas call
+    # unrotates them into o_proj's token-major rows straight from that layout
+    # and merges the decode rows (`msa_fp4.unrotate_landed_rows`), in place of
+    # the relayout copy, the unrotation and the merge's cond. Same bits.
+    # Default off (set for c48).
+    "TPU_MINIMAX_M3_HP_OUT_LANDED": env_bool(
+        "TPU_MINIMAX_M3_HP_OUT_LANDED", default=False
     ),
     # MiniMax M3 MSA DCP over several KV heads: gather the group's K/V/index
     # queries lane-dense ([T, 3 * D] rows) and hand the scoring op the

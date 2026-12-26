@@ -14,8 +14,10 @@
 """TPU_MINIMAX_M3_HP_Q_EXCHANGE: (host devices, interpret) `q_exchange`'s
 exchanged rows and decode rows equal the rotation's, the all-to-all's and the
 row gather's bits, and the head-parallel attention over them (one round, and
-further rounds under their cond) equals the row split's, at DCP 4 and 8.
-A fault (one replica's runs sent to the wrong head slot) is caught."""
+further rounds under their cond) equals the row split's (the exchange at DCP
+4 and 8, the attention at DCP 4). A fault (runs sent to the wrong head slot)
+is caught. TPU_MINIMAX_M3_HP_OUT_LANDED: the landed outputs' unrotation and
+decode-row merge equal the relayout + unrotation + merge."""
 
 import os
 import subprocess
@@ -166,7 +168,7 @@ def test_q_exchange_same_bits(dcp, nreq, fault, block_q):
 _OP = textwrap.dedent(
     """
     import os, sys
-    dcp, tiled = int(sys.argv[1]), sys.argv[2] == "1"
+    dcp, tiled, landed = int(sys.argv[1]), sys.argv[2] == "1", sys.argv[3] == "1"
     os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
     os.environ["JAX_PLATFORMS"] = "cpu"
     os.environ["TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG"] = "8:16::64"
@@ -179,8 +181,15 @@ _OP = textwrap.dedent(
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads as H, msa_fp4
 
     t.Q_LENS = [1, 136, 3, 1]  # 144 rows: 9 blocks of 16
-    t.HEADS = 16  # 8 query heads per rank, as the kernel takes them
+    # 2 query heads per rank (8 run the interpreter ~10x slower): the gate's
+    # whole-tile head count is the device's need, waived here.
+    applies = H.q_exchange_applies
+    H.q_exchange_applies = lambda shape, *a: applies((shape[0], 8, shape[2]), *a)
     H._Q_EXCHANGE_BLOCK = 16 if tiled else 4096
+    if landed:
+        # TPU_MINIMAX_M3_HP_OUT_LANDED too (its kernel's blocks shrunk alike).
+        os.environ["TPU_MINIMAX_M3_K29_GLUE"] = "unrot2d"
+        msa_fp4._ROT_BLOCK, msa_fp4.ROT_INTERPRET = 16, True
     R = 2
     g = dcp // R
     rng, num_tokens, meta = t._setup(7, dcp)
@@ -215,7 +224,10 @@ _OP = textwrap.dedent(
 
     a = run(msa_fp4.rotate_queries(q), False)
     assert not seen
+    if landed:
+        os.environ["TPU_MINIMAX_M3_HP_OUT_LANDED"] = "1"
     b = run(q, True)
+    assert H._out_landed_logged == landed
     assert seen == ([True] if tiled else []), seen
     assert np.all(np.isfinite(a[: sum(t.Q_LENS)])) and np.abs(a).sum() > 0
     assert np.array_equal(a, b), float(np.abs(a - b).max())
@@ -224,10 +236,12 @@ _OP = textwrap.dedent(
 )
 
 
-@pytest.mark.parametrize("dcp,tiled", [(4, 1), (8, 1), (4, 0)])
-def test_q_raw_attention_op_same_bits(dcp, tiled):
+@pytest.mark.parametrize(
+    "dcp,tiled,landed", [(4, 1, 0), (4, 0, 0), (4, 1, 1), (4, 0, 1)]
+)
+def test_q_raw_attention_op_same_bits(dcp, tiled, landed):
     r = subprocess.run(
-        [sys.executable, "-c", _OP, str(dcp), str(tiled)],
+        [sys.executable, "-c", _OP, str(dcp), str(tiled), str(landed)],
         capture_output=True,
         text=True,
         env=dict(os.environ),

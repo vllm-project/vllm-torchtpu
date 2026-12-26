@@ -1518,7 +1518,7 @@ def pairs_or_tiles(
 
 
 def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
-                      replicas, block_q, axis, dcp, q_rows=None):
+                      replicas, block_q, axis, dcp, q_rows=None, landed=False):
     """``attend`` (head-major out ``[Hl, T, D]``) with the rows split across
     the ``replicas`` ranks of this rank's KV head instead of the query
     heads: replica ``j`` takes the query tiles ``i`` with ``i % replicas ==
@@ -1537,7 +1537,9 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
     changes.
 
     `q_rows` (TPU_MINIMAX_M3_HP_Q_EXCHANGE): the queries as the all-to-all
-    delivers them (`q_exchange`); ``q`` then only gives the shape."""
+    delivers them (`q_exchange`); ``q`` then only gives the shape.
+    `landed` (TPU_MINIMAX_M3_HP_OUT_LANDED): the outputs as their
+    all-to-all lands them, ``[R, Hl, tiles, block_q, D]`` (`to_landed`)."""
     num_tokens, num_q_heads, head_dim = q.shape
     if msa_fp4.k29_glue("rs8"):
         if row_split_run(block_q, num_tokens, replicas) == 8 != block_q:
@@ -1579,8 +1581,45 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
     # out [replicas * Hl, tiles * block_q, D] -> back to the heads' owners.
     send = out.reshape(replicas, num_q_heads, tiles, block_q, head_dim)
     recv = jax.lax.all_to_all(send, axis, 0, 0, axis_index_groups=groups)
+    if landed:
+        return recv
     # recv [src replica (= tile phase), Hl, tiles, block_q, D] -> [Hl, T, D].
-    return jnp.moveaxis(recv, 0, 2).reshape(num_q_heads, num_tokens, head_dim)
+    return from_landed(recv)
+
+
+def from_landed(x):
+    """A row split's landed outputs ``[R, Hl, tiles, run, D]`` -> head-major
+    ``[Hl, T, D]``."""
+    replicas, heads, tiles, run, head_dim = x.shape
+    return jnp.moveaxis(x, 0, 2).reshape(heads, tiles * replicas * run, head_dim)
+
+
+def to_landed(x, replicas, run=8):
+    """`from_landed`'s inverse."""
+    heads, num_tokens, head_dim = x.shape
+    tiles = num_tokens // (replicas * run)
+    return jnp.moveaxis(x.reshape(heads, tiles, replicas, run, head_dim), 2, 0)
+
+
+HP_OUT_LANDED_ENV = "TPU_MINIMAX_M3_HP_OUT_LANDED"
+_out_landed_logged = False
+
+
+def hp_out_landed() -> bool:
+    """TPU_MINIMAX_M3_HP_OUT_LANDED (with the row split), read at trace time
+    through `envs`."""
+    global _out_landed_logged
+    from vllm_torchtpu import envs
+
+    on = bool(envs.TPU_MINIMAX_M3_HP_OUT_LANDED) and hp_row_split()
+    if on and not _out_landed_logged:
+        _out_landed_logged = True
+        init_logger(__name__).warning(
+            "%s=1: head-parallel row split steps unrotate their outputs where "
+            "the all-to-all lands them.",
+            HP_OUT_LANDED_ENV,
+        )
+    return on
 
 
 def row_split_run(block_q: int, num_tokens: int, replicas: int) -> int:
@@ -1850,6 +1889,7 @@ def _head_parallel_attend(
     layer=None,
     scale_share=1,
     q_rows=None,
+    landed=False,
 ):
     """Head-major ``[Hl, T, D]`` attention (rotated basis) of the rows of the
     requests in ``hp_req`` over their pages of this rank's KV head; other
@@ -1858,6 +1898,10 @@ def _head_parallel_attend(
     `q_rows` (`q_exchange`): the first round's row split call takes these
     exchanged rotated queries, and ``q`` is the unrotated queries, rotated
     only for further rounds (under their cond).
+
+    `landed`: the first round's row split call returns its outputs as the
+    all-to-all lands them (`to_landed`), and so does this function; further
+    rounds relay them out and back inside their cond.
 
     `indexer` (``(fn, args)``, with ``candidates`` None): the candidates are
     ``fn(*args)``, computed here after the first round's page copies have
@@ -1919,7 +1963,7 @@ def _head_parallel_attend(
 
     def attend_round(
         plan, acc, merge, selected, future=None, deps=(), part=part, round_q=None,
-        q_rows=None,
+        q_rows=None, landed=False,
     ):
         # The queries at call time (after any barrier that rebinds them), or
         # the further rounds' own rotated ones.
@@ -1984,8 +2028,10 @@ def _head_parallel_attend(
             )
         split = replicas > 1 and hp_row_split()
 
-        def call(q, keys, local, limit, q_rows=None):
-            if q_rows is not None or (split and q.shape[0] % (replicas * block_q) == 0):
+        def call(q, keys, local, limit, q_rows=None, landed=False):
+            if q_rows is not None or landed or (
+                split and q.shape[0] % (replicas * block_q) == 0
+            ):
                 return _attend_row_split(
                     attend,
                     q,
@@ -2000,6 +2046,7 @@ def _head_parallel_attend(
                     axis=axis,
                     dcp=dcp,
                     q_rows=q_rows,
+                    landed=landed,
                 )
             return attend(q, kv, keys, local, limit, page_table)[0]
 
@@ -2007,8 +2054,8 @@ def _head_parallel_attend(
             # One call over every row: the kernel chunks the rows and writes
             # its output in place; rows outside the round see no page and
             # come back zero (cheap empty tiles).
-            return call(rq, keys, local, limit, q_rows)
-        if q_rows is not None:
+            return call(rq, keys, local, limit, q_rows, landed)
+        if q_rows is not None or landed:
             raise ValueError("exchanged queries serve the first round only")
 
         def window_body(i, acc):
@@ -2038,7 +2085,13 @@ def _head_parallel_attend(
                     plan, s[1], merge=True, selected=selected, round_q=q_rot
                 )
 
-            return jax.lax.while_loop(lambda s: s[0] < max_num_seqs, body, state)
+            first, acc = state
+            if landed:
+                acc = from_landed(acc)
+            first, acc = jax.lax.while_loop(
+                lambda s: s[0] < max_num_seqs, body, (first, acc)
+            )
+            return first, to_landed(acc, replicas) if landed else acc
 
         _, acc = jax.lax.cond(
             first < max_num_seqs, more_rounds, lambda s: s, (first, acc)
@@ -2049,7 +2102,7 @@ def _head_parallel_attend(
     rungs = [] if exchange_async() or indexer is not None else hp_round_ladder(
         block_size, dcp, replicas, part * replicas
     )
-    if rungs and q_rows is not None:
+    if rungs and (q_rows is not None or landed):
         raise ValueError("exchanged queries take no round ladder")
     if rungs:
         # TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: a step whose prefill requests
@@ -2192,6 +2245,7 @@ def _head_parallel_attend(
         future=future,
         deps=() if future is None or extra is None else (extra,),
         q_rows=q_rows,
+        landed=landed,
     )
     acc = more_rounds_from(plan[4], acc, selected)
     return acc if between is None else (acc, extra)
@@ -2424,6 +2478,22 @@ def attend_and_merge(
             index, [attend(n) for n in (*buckets, rows)], q, candidates, q_dec
         )
 
+    # TPU_MINIMAX_M3_HP_OUT_LANDED: the row split's outputs stay as their
+    # all-to-all lands them, unrotated (and the decode rows merged) by one
+    # kernel reading that layout.
+    landed = (
+        hp_out_landed()
+        and kv_head_replicas > 1
+        and row_split_run(
+            hp_prefill_kernel_kwargs()["block_q"], num_tokens, kv_head_replicas
+        ) == 8
+        and msa_fp4.landed_rows_ok(
+            (kv_head_replicas, q.shape[1], num_tokens // (kv_head_replicas * 8), 8,
+             q.shape[2]),
+            q.dtype,
+            rows,
+        )
+    )  # fmt: skip
     tokens = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
     hp_args = (q, kv_cache, scale_cache, candidates, seq_lens, block_tables)
     hp_args += (cu_q_lens, hp_req, tokens)
@@ -2436,15 +2506,23 @@ def attend_and_merge(
             between=decode_rows_attend,
             indexer=indexer,
             q_rows=q_rows,
+            landed=landed,
             **common,
         )
     else:
-        if q_rows is not None:
-            raise ValueError("exchanged queries need the asynchronous exchange")
+        if q_rows is not None or landed:
+            raise ValueError(
+                "exchanged queries and landed outputs need the asynchronous exchange"
+            )
         dcp_out = decode_rows_attend(q, candidates)
         hp_out = _head_parallel_attend(
             *hp_args, kv_head_replicas=kv_head_replicas, **common
         )
+    if landed:
+        out = msa_fp4.unrotate_landed_rows(
+            hp_out, dcp_out.reshape(rows, -1), cu_d[-1], src_row
+        )
+        return out.reshape(num_tokens, q.shape[1], q.shape[2])
     hp_rows = msa_fp4.unrotate_head_major_rows(hp_out)
     if hp_rows is not None:
         # TPU_MINIMAX_M3_K29_GLUE "unrot2d": the decode rows go into

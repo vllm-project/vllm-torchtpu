@@ -46,6 +46,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 TOKENS_PER_WORD = 8
 INT4_MAX = 7
@@ -195,6 +196,130 @@ def unrotate_head_major_rows(x: jax.Array) -> jax.Array | None:
         name="minimax_m3_hadamard_rows_t2d",
         interpret=ROT_INTERPRET,
     )(x, h)
+
+
+def _scatter_rows(o_ref, d_ref, src_ref, count, base):
+    """Rows ``src[p]`` (``p < count``) of ``o_ref``'s rows ``[base, base +
+    rows)`` take row ``p`` of the decode rows ``d_ref``, one 16-row group at
+    a time (the row moves through its int32 bits: exact)."""
+    rows, width = o_ref.shape
+    g = 16
+
+    def body(p, carry):
+        row = src_ref[p] - base
+
+        @pl.when((row >= 0) & (row < rows))
+        def _():
+            at = pl.ds(pl.multiple_of(row // g * g, g), g)
+            src = d_ref[pl.ds(pl.multiple_of(p // g * g, g), g), :].astype(jnp.float32)
+            pick = jax.lax.broadcasted_iota(jnp.int32, (g, width), 0)
+            bits = jax.lax.bitcast_convert_type(src, jnp.int32)
+            bits = jnp.sum(jnp.where(pick == p % g, bits, 0), axis=0, keepdims=True)
+            val = jax.lax.bitcast_convert_type(
+                jnp.broadcast_to(bits, (g, width)), jnp.float32
+            )
+            o_ref[at, :] = jnp.where(
+                pick == row % g, val.astype(o_ref.dtype), o_ref[at, :]
+            )
+
+        return carry
+
+    jax.lax.fori_loop(0, count, body, 0)
+
+
+def _hadamard_landed_kernel(n_ref, src_ref, x_ref, h_ref, d_ref, o_ref):
+    """`_hadamard_t2d_kernel` of a row split's outputs as their all-to-all
+    lands them, ``x [R, Hl, rows / R, 128]`` (replica ``r`` holds runs ``r,
+    r + R, ...`` of 8 rows: one f32 vreg, so the runs interleave as whole
+    vregs before the bf16 store) -> token-major rows ``o [rows, Hl * 128]``.
+    The decode rows ``d [P, Hl * 128]`` replace rows: when ``n[0] > 0``
+    (they are the step's first rows) grid step 0's rows ``< n[0]``; else
+    rows ``src[p]`` for ``p < n[1]`` (`merge_decode_rows_flat`'s two
+    branches)."""
+    n = h_ref.shape[0]
+    replicas, heads, span, _ = x_ref.shape
+    run = 8
+    rows = o_ref.shape[0]
+    h = h_ref[...]
+    for i in range(heads):
+        runs = [
+            jnp.dot(x_ref[r, i], h, preferred_element_type=jnp.float32).reshape(
+                span // run, run, n
+            )
+            for r in range(replicas)
+        ]
+        y = jnp.stack(runs, axis=1).reshape(rows, n)
+        o_ref[:, i * n : (i + 1) * n] = (y * (1.0 / n)).astype(o_ref.dtype)
+    step = pl.program_id(0)
+
+    @pl.when((step == 0) & (n_ref[0] > 0))
+    def _():
+        d = d_ref.shape[0]
+        live = jax.lax.broadcasted_iota(jnp.int32, (d, 1), 0) < n_ref[0]
+        o_ref[:d, :] = jnp.where(live, d_ref[...], o_ref[:d, :])
+
+    @pl.when(n_ref[1] > 0)
+    def _():
+        _scatter_rows(o_ref, d_ref, src_ref, n_ref[1], step * rows)
+
+
+def landed_rows_ok(shape, dtype, decode_rows: int) -> bool:
+    """Whether `unrotate_landed_rows` takes a row split's landed outputs of
+    ``shape`` ``[R, Hl, T / (R * 8), 8, D]`` with ``decode_rows`` decode
+    rows to merge (static)."""
+    if not k29_glue("unrot2d") or len(shape) != 5:
+        return False
+    replicas, _, tiles, run, n = shape
+    rows = replicas * tiles * run
+    return (
+        dtype == jnp.bfloat16
+        and n == 128
+        and run == 8
+        and rows % _ROT_BLOCK == 0
+        and _ROT_BLOCK % (replicas * run) == 0
+        and decode_rows in range(16, _ROT_BLOCK + 1, 16)
+    )
+
+
+def unrotate_landed_rows(
+    x: jax.Array, decode: jax.Array, num_decode: jax.Array, src_row: jax.Array
+) -> jax.Array:
+    """`unrotate_head_major_rows` of a row split's outputs as their
+    all-to-all lands them, ``x [R, Hl, T / (R * 8), 8, D]`` (token ``(t * R
+    + r) * 8 + i`` at ``[r, :, t, i]``), read in that layout, with
+    `merge_decode_rows_flat` of ``decode [P, Hl * D]`` (``num_decode``
+    live rows, step rows ``src_row``) folded in: token-major rows ``[T, Hl *
+    D]``, the same bits as relayout + unrotation + merge
+    (TPU_MINIMAX_M3_HP_OUT_LANDED; needs `landed_rows_ok`)."""
+    replicas, heads, tiles, run, n = x.shape
+    rows = replicas * tiles * run
+    if not landed_rows_ok(x.shape, x.dtype, decode.shape[0]):
+        raise ValueError(f"unrotate_landed_rows: {x.shape} {x.dtype}, {decode.shape}")
+    k29_route("landed", True, x.shape)
+    view = x.reshape(replicas, heads, tiles * run, n)  # whole runs: a bitcast
+    p = jnp.arange(src_row.shape[0], dtype=jnp.int32)
+    prefix = jnp.all((p >= num_decode) | (src_row == p))
+    counts = jnp.where(
+        prefix, jnp.stack([num_decode, 0]), jnp.stack([0, num_decode])
+    ).astype(jnp.int32)
+    span, width = _ROT_BLOCK // replicas, heads * n
+    h = jnp.asarray(hadamard(n), jnp.bfloat16)
+    return pl.pallas_call(
+        _hadamard_landed_kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(rows // _ROT_BLOCK,),
+            in_specs=[
+                pl.BlockSpec((replicas, heads, span, n), lambda i, *_: (0, 0, i, 0)),
+                pl.BlockSpec((n, n), lambda i, *_: (0, 0)),
+                pl.BlockSpec((decode.shape[0], width), lambda i, *_: (0, 0)),
+            ],
+            out_specs=pl.BlockSpec((_ROT_BLOCK, width), lambda i, *_: (i, 0)),
+        ),
+        out_shape=jax.ShapeDtypeStruct((rows, width), x.dtype),
+        name="minimax_m3_hadamard_rows_landed",
+        interpret=ROT_INTERPRET,
+    )(counts, src_row.astype(jnp.int32), view, h, decode.astype(x.dtype))
 
 
 def _rot_rows_ok(x: jax.Array, rows: int) -> bool:
