@@ -228,6 +228,10 @@ class DSparkDeepseekV41Model(nn.Module):
             # Large draft batches have TensorCore work to hide the SparseCore
             # row fetch behind (`ROPE_ROWS_SPARSE_CORE_MIN`).
             layer.attn.rope_rows_on_sparse_core = True
+            # The draft program's only SparseCore work at decode buckets is
+            # its three SWA publishes: on the TensorCore it pays no SparseCore
+            # program start and drain.
+            layer.attn.small_swa_publish_on_tensorcore = True
             mark_dspark_draft_moe(layer.ffn.experts)
             # The routing exchange splits around the shared expert's gate_up,
             # as on the target's CED layers but whatever the target's
