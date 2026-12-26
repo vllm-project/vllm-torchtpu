@@ -645,6 +645,17 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
     if (env.get("TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS", "") or "").strip():
         out.append("MODE=ws ATTN_KIND=dcp4 reads the per-layer linears in place: unset "
                    "TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS (its MKB-only copies cost HBM)")
+    if on("TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK"):
+        offload = (env.get("KV_OFFLOADING", "none") or "none").strip().lower() != "none" or on("KV_OFFLOAD") or (
+            args is not None and ("kv-transfer-config" in args or "KV_OFFLOAD=true" in args))
+        if offload and not on("TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK_OFFLOAD"):
+            out.append("MODE=ws ATTN_KIND=dcp4 with KV_STACK and KV offload needs "
+                       "TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK_OFFLOAD=1")
+        if offload and int(env.get("TPU_RAIDEN_STAGING_BLOCKS", "0") or 0) <= 0:
+            out.append("MODE=ws ATTN_KIND=dcp4 with KV_STACK and KV offload needs TPU_RAIDEN_STAGING_BLOCKS > 0 "
+                       "(staging rows)")
+        if offload and not on("TPU_RAIDEN_STAGING_DMA"):
+            out.append("MODE=ws ATTN_KIND=dcp4 with KV_STACK and KV offload needs TPU_RAIDEN_STAGING_DMA=1")
     if not on("TPU_SHAPE_VARIANTS_STRICT_KEY"):
         out.append("MODE=ws ATTN_KIND=dcp4 needs TPU_SHAPE_VARIANTS_STRICT_KEY=1 (each WS bucket a trace of its own)")
     if not on("TPU_MINIMAX_M3_NORM_STACK"):
