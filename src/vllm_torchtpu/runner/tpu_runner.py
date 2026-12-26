@@ -11259,10 +11259,10 @@ class TPUModelRunner(GPUModelRunner):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Expand the chunk's [num_reqs, 1] sampling params to one row per
         # verify token. Serving runs this between the accept_u and recover_u
-        # noise draws with no sync, so run raw the three gathers are eager
-        # ops DEFER_AND_FUSE can fuse with those draws into a program the
-        # warmup sweep (which draws no noise) cannot reproduce. One compiled
-        # region keyed on [num_reqs, num_tokens] shapes, called from both
+        # noise draws with no sync. As raw eager ops, DEFER_AND_FUSE could
+        # fuse the three gathers with those draws into a program the warmup
+        # sweep (which draws no noise) cannot reproduce. One compiled region
+        # keyed on [num_reqs, num_tokens] shapes, called from both
         # _sample_spec_verify_chunk and _precompile_rejection_sampler, makes
         # the warmed program the one serving runs.
         return (
