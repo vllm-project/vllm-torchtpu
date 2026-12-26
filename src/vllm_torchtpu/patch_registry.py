@@ -94,6 +94,9 @@ PATCHES = (
     # TODO(vllm-project/vllm#70870): Remove this patch once the pinned vLLM
     # disables the guard check after a fresh aot_compile.
     Patch("vllm_torchtpu.compilation.aot_guard_skip:patch_aot_guard_skip", _ACTIVE),
+    # Per-window AOT guard-check toggle (VLLM_TPU_L6_AOT_SKIP, off by default).
+    Patch("vllm_torchtpu:_patch_vllm_l6_aotskip", _ACTIVE),
+    Patch("vllm_torchtpu.runner.l6_mk:install_worker_patches", _ACTIVE),
     # MoE routing and collectives.
     # TODO(vllm-project/vllm#76918): Remove this patch once upstream vLLM
     # exposes a platform hook for ParallelConfig.use_sequence_parallel_moe.
@@ -145,6 +148,14 @@ PATCHES = (
     # EngineCoreProc.__init__ and input_queue.get wrappers in spin_wait.py).
     Patch(
         "vllm_torchtpu.core.spin_wait:patch_spin_until_readable",
+        ("engine_core",),
+    ),
+    Patch(
+        "vllm_torchtpu.core.l6_engine_alloc:patch_kv_cache_manager_for_engine_alloc",
+        ("engine_core",),
+    ),
+    Patch(
+        "vllm_torchtpu.core.l6_engine_alloc:patch_engine_core_for_engine_alloc",
         ("engine_core",),
     ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
