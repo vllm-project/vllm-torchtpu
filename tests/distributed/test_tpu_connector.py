@@ -10247,6 +10247,7 @@ class TestStage3TransferGroupsAndRegisterAhead:
             max_tokens=1,
             resumable=False,
             kv_transfer_params=None,
+            truncate_block_hashes=MagicMock(),
         )
         producer.on_new_request(req)
         producer._stage3_early_requests["req-g"] = req
@@ -10770,6 +10771,7 @@ class TestStage3TransferGroupsAndRegisterAhead:
             max_tokens=1,
             resumable=False,
             kv_transfer_params=None,
+            truncate_block_hashes=MagicMock(),
         )
         producer.on_new_request(req)
         producer._stage3_early_requests["req-grp-sched"] = req
