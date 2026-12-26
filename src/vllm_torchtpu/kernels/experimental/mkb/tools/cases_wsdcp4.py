@@ -127,7 +127,9 @@ def mkb_seq_dcp4(t, cfg):
     outputs = ("qkv", "residual", *[f"kv_{l:02d}" for l in range(L)], *[f"idx_{l:02d}" for l in range(L)],
                *[K._scale(l) for l in range(0, L, 2)])
     meta = dict(case.meta, variant="mkb_seq_dcp4", layers=L, nlc=nlc)
-    return C.Case("mkb_seq_dcp4", t, cfg, ops, fn, outputs, {"qkv": "qkv", "residual": "res"},
+    # donated caches carry back into their operands (else the timed calls read deleted buffers)
+    carry = {"qkv": "qkv", "residual": "res", **{k: k for k in outputs[2:]}}
+    return C.Case("mkb_seq_dcp4", t, cfg, ops, fn, outputs, carry,
                   compare=("qkv", "residual"), family="dcp4_ws", meta=meta)
 
 
@@ -180,4 +182,5 @@ def mkb_ws_dcp4(t, cfg):
 
     meta = dict(case.meta, variant="mkb_ws_dcp4", layers=L, nl=nl)
     return C.Case("mkb_ws_dcp4", t, cfg, ops, fn, ("qkv", "residual", "kv_stk", "idx_stk", "scale_stk"),
-                  {"qkv": "qkv", "residual": "res"}, compare=("qkv", "residual"), family="dcp4_ws", meta=meta)
+                  {"qkv": "qkv", "residual": "res", "kv_stk": "kv_stk", "idx_stk": "idx_stk", "scale_stk": "scale_stk"},
+                  compare=("qkv", "residual"), family="dcp4_ws", meta=meta)
