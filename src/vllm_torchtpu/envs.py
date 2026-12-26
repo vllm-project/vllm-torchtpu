@@ -194,6 +194,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT: bool = True
     TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S: float = 30.0
     TPU_RAIDEN_STAGE3_REGISTRATION_PROBE: bool = False
+    TPU_RAIDEN_STAGE3_EARLY_RECV_REPORT: bool = False
     TPU_RAIDEN_TEST_REGISTRATION_DELAY_S: float = 0.0
     TPU_KV_STAGE_WAIT_TIMEOUT_SECS: float = 30.0
     TPU_KV_SHM_POOL_GB: float = 128.0
@@ -1510,6 +1511,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Off by default (per-step re-attempts); applies with deferred submits.
     "TPU_RAIDEN_STAGE3_REGISTRATION_PROBE": env_bool(
         "TPU_RAIDEN_STAGE3_REGISTRATION_PROBE", default=False
+    ),
+    # Off by default (receive completions ride the next sample step's output).
+    "TPU_RAIDEN_STAGE3_EARLY_RECV_REPORT": env_bool(
+        "TPU_RAIDEN_STAGE3_EARLY_RECV_REPORT", default=False
     ),
     # TEST-ONLY fault injection, in seconds; 0 disables it.
     "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S": env_float(

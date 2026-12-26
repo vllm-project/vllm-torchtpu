@@ -25,7 +25,7 @@ import queue
 import threading
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
@@ -1245,6 +1245,18 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
             and worker.is_producer
             and not worker.config.is_kv_consumer
         )
+
+    @property
+    def early_finished_recving(self) -> Callable[[], set[str]] | None:
+        """The worker's take_finished_recving when it reports receive
+        completions early (TPU_RAIDEN_STAGE3_EARLY_RECV_REPORT), else None."""
+        worker = self.connector_worker
+        if (
+            isinstance(worker, TPURaidenConnectorWorker)
+            and worker.reports_recving_early
+        ):
+            return worker.take_finished_recving
+        return None
 
     def fence_kv_writes(self) -> Any:
         """An event over every KV write enqueued so far, or None when the
@@ -3045,7 +3057,8 @@ class TPURaidenConnectorWorker:
         self._stage3_probe_held: dict[str, _Stage3SubmitOutcome] = {}
         self._stage3_probe_thread: threading.Thread | None = None
         self._stage3_probe_failures = 0
-        # Model-runner-thread-only submission lifecycle: deadline per
+        # Submission lifecycle, touched under _stage3_poll_lock (the
+        # model-runner thread, or take_finished_recving): deadline per
         # RPC-in-flight request, requests abandoned at that deadline (their
         # late outcomes are discarded), and native terminal records that
         # arrived while the submission RPC was still in flight (replayed once
@@ -3074,6 +3087,24 @@ class TPURaidenConnectorWorker:
         self._load_block_ids: dict[str, list[int]] = {}
         # Block ids of failed loads, drained by get_block_ids_with_load_errors().
         self._failed_block_ids: set[int] = set()
+        # Failed blocks take_finished_recving recorded: get_finished moves them
+        # to _failed_block_ids in the pass that reports their requests.
+        self._early_failed_block_ids: set[int] = set()
+        # The consumer's Stage-3 tables are polled from two threads with
+        # TPU_RAIDEN_STAGE3_EARLY_RECV_REPORT: the model-runner thread (load
+        # submission, get_finished) and the one materializing step outputs
+        # (take_finished_recving). The submit and probe threads keep to the
+        # mailbox and deadlines as documented above; get_kv_connector_stats
+        # reads queue lengths unlocked (a sample may be one poll stale).
+        self._stage3_poll_lock = threading.Lock()
+        self._stage3_early_recv_report = (
+            not self.is_producer and dist_utils.get_stage3_early_recv_report_enabled()
+        )
+        if self._stage3_early_recv_report and int(self.tp_size) > 1:
+            raise ValueError(
+                "TPU_RAIDEN_STAGE3_EARLY_RECV_REPORT supports TP1 decode workers "
+                f"only (tp_size={self.tp_size}). Unset it for this deployment."
+            )
         self.transfer_stats = TpuKVConnectorStats()
         dist_utils.configure_raiden_telemetry()
         logger.info(
@@ -4355,14 +4386,17 @@ class TPURaidenConnectorWorker:
             return
 
         if self._raiden_stage3_enabled():
-            # Inline mode waits for the loads below, so the coordination RPCs
-            # must have run before the wait loop starts polling.
-            self._submit_stage3_loads(metadata, engine, synchronous=wait_for_completion)
-            submitted_loads = set(metadata.reqs_to_load)
-            if wait_for_completion:
-                self._wait_for_recving(submitted_loads)
-                if not report_completion:
-                    self._suppress_done_recving.update(submitted_loads)
+            with self._stage3_poll_lock:
+                # Inline mode waits for the loads below, so the coordination
+                # RPCs must have run before the wait loop starts polling.
+                self._submit_stage3_loads(
+                    metadata, engine, synchronous=wait_for_completion
+                )
+                submitted_loads = set(metadata.reqs_to_load)
+                if wait_for_completion:
+                    self._wait_for_recving(submitted_loads)
+                    if not report_completion:
+                        self._suppress_done_recving.update(submitted_loads)
             return
 
         submitted_loads: set[str] = set()
@@ -6508,7 +6542,7 @@ class TPURaidenConnectorWorker:
     def _apply_stage3_submit_outcome(self, outcome: _Stage3SubmitOutcome) -> None:
         """Applies one RPC outcome to the scheduler-visible tables.
 
-        Model-runner thread only: every table it touches pairs with the
+        Under _stage3_poll_lock: every table it touches pairs with the
         get_finished/get_block_ids_with_load_errors drain of the same pass.
         """
         task = outcome.task
@@ -6938,6 +6972,56 @@ class TPURaidenConnectorWorker:
     def get_finished(
         self, finished_req_ids: set[str] | None = None
     ) -> tuple[set[str], set[str]]:
+        with self._stage3_poll_lock:
+            self._failed_block_ids |= self._early_failed_block_ids
+            self._early_failed_block_ids = set()
+            return self._get_finished(finished_req_ids)
+
+    @property
+    def reports_recving_early(self) -> bool:
+        return self._stage3_early_recv_report
+
+    def take_finished_recving(self) -> set[str]:
+        """Stage-3 loads that finished successfully since the last poll, for
+        the step output being materialized on another thread.
+
+        Under async scheduling get_finished runs as a step is dispatched and
+        its report reaches the scheduler with that step's output, after the
+        scheduler has already scheduled the next step; a load reported with
+        the output materialized now is first scheduled two steps sooner. Never
+        waits: while the model-runner thread polls, that poll reports them.
+        Failures stay for get_finished, which reports them with their blocks.
+        """
+        engine = self._raiden_transfer_engine
+        if (
+            not self._stage3_early_recv_report
+            or engine is None
+            or not self._stage3_poll_lock.acquire(blocking=False)
+        ):
+            return set()
+        try:
+            if not self._stage3_submitted_loads.keys() - self._reported_recving:
+                return set()
+            reported_blocks = self._failed_block_ids
+            self._failed_block_ids = set()
+            self._poll_finished(engine)
+            self._early_failed_block_ids |= self._failed_block_ids
+            self._failed_block_ids = reported_blocks
+            done = (
+                self._done_recving
+                - self._suppress_done_recving
+                - self._reported_recving
+                - self._stage3_finished_loads_pending_cleanup
+            )
+            self._done_recving -= done
+            self._reported_recving |= done
+            return done
+        finally:
+            self._stage3_poll_lock.release()
+
+    def _get_finished(
+        self, finished_req_ids: set[str] | None = None
+    ) -> tuple[set[str], set[str]]:
         engine = self._ensure_raiden_transfer_engine()
         # A request aborted in WAITING_FOR_REMOTE_KVS is scheduler-finished,
         # but vLLM deliberately delays freeing its blocks until this connector
@@ -7343,8 +7427,9 @@ class TPURaidenConnectorWorker:
     def get_block_ids_with_load_errors(self) -> set[int]:
         # Drain the failed-load block ids for the scheduler to recompute. Paired
         # with reporting the req as finished in get_finished() in the same pass.
-        failed = self._failed_block_ids
-        self._failed_block_ids = set()
+        with self._stage3_poll_lock:
+            failed = self._failed_block_ids
+            self._failed_block_ids = set()
         return failed
 
     def _wait_for_recving(self, req_ids: set[str]) -> None:

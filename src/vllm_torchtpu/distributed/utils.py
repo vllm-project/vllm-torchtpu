@@ -142,6 +142,14 @@ def get_stage3_registration_probe_enabled() -> bool:
     )
 
 
+def get_stage3_early_recv_report_enabled() -> bool:
+    """A decode worker also polls Stage-3 receive completions when the previous
+    step's output is materialized (AsyncTPUModelRunnerOutput.get_output), so a
+    finished load reaches the scheduler with that output instead of riding the
+    next sample step's, two scheduler steps later under async scheduling."""
+    return envs.TPU_RAIDEN_STAGE3_EARLY_RECV_REPORT
+
+
 def get_stage3_test_registration_delay_s() -> float:
     """TEST-ONLY fault injection: delay the producer's Stage-3 request-block
     registration by this many seconds to widen the out-of-band

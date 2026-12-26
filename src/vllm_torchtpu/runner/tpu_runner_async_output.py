@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -6,6 +7,7 @@ import numpy as np
 import torch
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
+    KVConnectorOutput,
     LogprobsLists,
     LogprobsTensors,
     ModelRunnerOutput,
@@ -191,12 +193,32 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
         model_runner_output: ModelRunnerOutput,
         copy_state: AsyncTPUCopyState | None,
         discard_sampled_tokens_req_indices: list[int],
+        finished_recving_poll: Callable[[], set[str]] | None = None,
     ):
         self._model_runner_output: ModelRunnerOutput = model_runner_output
         self.copy_state = copy_state
         self.discard_sampled_tokens_req_indices = discard_sampled_tokens_req_indices
+        # KV loads finished since the step was dispatched ride this output
+        # (TPURaidenConnectorWorker.take_finished_recving).
+        self._finished_recving_poll = finished_recving_poll
 
     def get_output(self) -> ModelRunnerOutput:
+        output = self._materialize()
+        if self._finished_recving_poll is not None:
+            recving = self._finished_recving_poll()
+            if recving:
+                kv_output = output.kv_connector_output
+                if kv_output is None:
+                    output.kv_connector_output = KVConnectorOutput(
+                        finished_recving=recving
+                    )
+                else:
+                    kv_output.finished_recving = (
+                        set(kv_output.finished_recving or ()) | recving
+                    )
+        return output
+
+    def _materialize(self) -> ModelRunnerOutput:
         num_reqs = len(self._model_runner_output.req_ids)
         if self.copy_state is None:
             if (

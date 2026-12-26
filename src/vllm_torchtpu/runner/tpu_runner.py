@@ -459,6 +459,23 @@ _KV_CONNECTOR_OUTPUT_SUPPORTS_INVALID_BLOCK_GROUP = (
 )
 
 
+def _early_finished_recving(async_scheduling: bool) -> Callable[[], set[str]] | None:
+    """The KV connector's early receive-completion poll
+    (TPU_RAIDEN_STAGE3_EARLY_RECV_REPORT), for an async step output to run when
+    it is materialized; None when the flag is off."""
+    if not dist_utils.get_stage3_early_recv_report_enabled():
+        return None
+    poll = None
+    if async_scheduling and has_kv_transfer_group():
+        poll = getattr(get_kv_transfer_group(), "early_finished_recving", None)
+    if poll is None:
+        logger.warning_once(
+            "TPU_RAIDEN_STAGE3_EARLY_RECV_REPORT has no effect here: it needs "
+            "async scheduling and a TPU Raiden decode (KV consumer) connector"
+        )
+    return poll
+
+
 def _build_kv_connector_output(
     *,
     finished_sending: set[str] | None,
@@ -5818,6 +5835,9 @@ class TPUModelRunner(GPUModelRunner):
                 model_runner_output=model_runner_output,
                 copy_state=copy_state,
                 discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
+                finished_recving_poll=_early_finished_recving(
+                    self.scheduler_config.async_scheduling
+                ),
             )
 
         if not self.scheduler_config.async_scheduling:
