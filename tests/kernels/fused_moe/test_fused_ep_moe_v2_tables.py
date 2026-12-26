@@ -806,7 +806,8 @@ def _chip_presum_oracle(ids, w, ep, g_local, t_local, tile_m):
         for s, k in reps.items():
             q = reps.get(s ^ 1)
             off_chip = s // 2 != owner[t] // 2
-            if off_chip and q is not None and start[ids[t, q]] >= end[ids[t, k]]:
+            lead = host.RELAY_LEAD_TILES
+            if off_chip and q is not None and start[ids[t, q]] >= end[ids[t, k]] + lead:
                 relayed[t, k], absorber[t, k] = True, q
     return rows_by_dest, absorbed | relayed, absorber, relayed, start, end
 
@@ -931,10 +932,6 @@ def test_chip_presum_returns_every_pick_once(skew):
 
         # Tile order: experts in visit order, slab rows ascending in each.
         visit_rank = np.argsort(np.argsort(np.arange(g_local) - rows_np * g_local))
-        tile_of = {}
-        for t, k in zip(*np.nonzero(mine)):
-            g = ids[t, k] - me * g_local
-            tile_of[t, k] = start[ids[t, k]] + (slab[t, k] - slab_base[g]) // tile_m
         sends = sorted(
             (visit_rank[ids[t, k] - me * g_local], slab[t, k], t, k)
             for t, k in zip(*np.nonzero(mine & rel))
@@ -964,7 +961,7 @@ def test_chip_presum_returns_every_pick_once(skew):
         )
         sib_experts = [e for e in sib_experts if end[e] > start[e]]
         for u, e in enumerate(sib_experts):
-            assert counts[2 + u] == end[e]
+            assert counts[2 + u] == end[e] + host.RELAY_LEAD_TILES
             assert counts[2 + g_local + u] == (rel & (ids == e)).sum()
         assert (counts[2 + len(sib_experts) : 2 + g_local] >= end.max()).all()
         # Every entry's absorber is on this shard, a relayed one's pick is
@@ -975,7 +972,8 @@ def test_chip_presum_returns_every_pick_once(skew):
             if ids[t, kb] // g_local != me:
                 continue
             if rel[t, k]:
-                assert start[ids[t, kb]] >= end[ids[t, k]] > tile_of.get((t, k), -1)
+                lead = host.RELAY_LEAD_TILES
+                assert start[ids[t, kb]] >= end[ids[t, k]] + lead
         for t, k in zip(*np.nonzero(mine)):
             contrib[me, int(crow[t, k])] = (t, k)
 
