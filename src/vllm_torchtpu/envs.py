@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_MHC_PAD_SMALL_T: bool = False
     TPU_DEEPSEEK_V41_ENGRAM_ASYNC_DEVICE_HASH: bool = False
     TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS: bool = True
+    TPU_DEEPSEEK_V41_DSPARK_LOGITS_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_PALLAS_LOGITS: bool = True
     TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER: bool = True
     TPU_DEEPSEEK_V41_QB_ROPE_EXACT_ROWS: bool = True
@@ -763,6 +764,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Changes only the draft logits' rounding (FP32 accumulation order).
     "TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS": env_bool(
         "TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS", default=True
+    ),
+    # DSpark decode sampler under EP-DP lockstep, on chips with two cores in the
+    # EP mesh: the two cores of each chip split the Pallas head's weight tiles
+    # (kernels/logits_head.logits_head_pair), each streaming about half of the
+    # lm_head. Same logits; every rank runs the same draft bucket, as the
+    # draft's MoE collectives already require.
+    "TPU_DEEPSEEK_V41_DSPARK_LOGITS_CHIP_SPLIT": env_bool(
+        "TPU_DEEPSEEK_V41_DSPARK_LOGITS_CHIP_SPLIT", default=False
     ),
     # Target model logits: compute the LM head with the same Pallas full-K head
     # at the row counts in its TUNED_TILES instead of the XLA dot. Changes only

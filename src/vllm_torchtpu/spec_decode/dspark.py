@@ -32,6 +32,7 @@ import numpy as np
 import torch
 from vllm.config import VllmConfig
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.direct_call import tpu_compile
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
@@ -153,10 +154,16 @@ class DSparkProposer(DFlashProposer):
         # Returning None keeps the standard DSpark sampling contract.
         prepare = getattr(self.draft_model, "prepare_tpu_draft_sampler", None)
         if prepare is not None:
+            kwargs = {}
+            if envs.TPU_DEEPSEEK_V41_DSPARK_LOGITS_CHIP_SPLIT:
+                # Idle lockstep ranks replay every draft forward, sampler
+                # included (run_dp_dummy_draft), so the chip-mates pair.
+                kwargs["chip_split"] = self._dp_lockstep_sharded()
             self._decode_samples = prepare(
                 tp_size=self.runner.mesh.size,
                 block_size=self.block_size,
                 sample_from_anchor=self.sample_from_anchor,
+                **kwargs,
             )
 
     @compile_draft_model_call

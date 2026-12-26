@@ -388,22 +388,38 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         return self.model(input_ids, positions, inputs_embeds)
 
     def prepare_tpu_draft_sampler(
-        self, *, tp_size: int, block_size: int, sample_from_anchor: bool
+        self,
+        *,
+        tp_size: int,
+        block_size: int,
+        sample_from_anchor: bool,
+        chip_split: bool = False,
     ):
         """Prepare fused sampling after the target LM weight is shared.
 
         None means the proposer retains its ordinary logits/Markov path.
         The returned sampler may also return None for an unsupported bucket.
+        ``chip_split``: every EP rank runs each draft bucket's sampler in
+        lockstep, so each chip's two cores can split the logits head.
         """
-        from vllm_torchtpu.kernels.logits_head import is_supported_shape
+        from vllm_torchtpu.kernels.logits_head import (
+            is_pair_supported,
+            is_supported_shape,
+        )
         from vllm_torchtpu.kernels.markov_sampling import slot_rows
 
-        from .dspark_sampling import initialize_logits_head, initialize_samples
+        from .dspark_sampling import (
+            initialize_logits_head,
+            initialize_logits_head_pair,
+            initialize_samples,
+        )
 
         self._decode_samples = None
         self._decode_logits = None
+        self._pair_logits = None
         self._slot_rows = slot_rows
         self._pallas_logits_shape = is_supported_shape
+        self._pair_logits_shape = is_pair_supported
         if not (tp_size == 1 and sample_from_anchor and block_size == 5):
             return None
         assert self.lm_head is not None
@@ -421,6 +437,20 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         self._decode_samples = initialize_samples()
         if envs.TPU_DEEPSEEK_V41_DSPARK_PALLAS_LOGITS:
             self._decode_logits = initialize_logits_head()
+            if chip_split:
+                from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index
+
+                self._pair_logits = initialize_logits_head_pair()
+                # A buffer, so the compiled draft call takes it as module state.
+                self.register_buffer(
+                    "_ep_rank_index",
+                    torch.tensor(
+                        [[cast(int, ep_mesh_index())]],
+                        dtype=torch.int32,
+                        device=weight.device,
+                    ),
+                    persistent=False,
+                )
         return self._sample_decode
 
     def _sample_decode(
@@ -447,8 +477,17 @@ class DSparkDeepseekV41ForCausalLM(nn.Module):
         padded_rows = block_size * slot_reqs
         slot_hidden = slot_hidden.reshape(padded_rows, width)
         assert self.lm_head is not None
-        if self._decode_logits is not None and self._pallas_logits_shape(
-            padded_rows, tuple(self.lm_head.weight.shape)
+        weight_shape = tuple(self.lm_head.weight.shape)
+        if self._pair_logits is not None and self._pair_logits_shape(
+            padded_rows, weight_shape
+        ):
+            # Every rank's draft bucket is the same: both cores of a chip
+            # take this branch together.
+            logits = self._pair_logits(
+                self.model.norm(slot_hidden), self.lm_head.weight, self._ep_rank_index
+            )
+        elif self._decode_logits is not None and self._pallas_logits_shape(
+            padded_rows, weight_shape
         ):
             logits = self._decode_logits(
                 self.model.norm(slot_hidden), self.lm_head.weight
