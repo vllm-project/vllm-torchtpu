@@ -345,6 +345,10 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGE3_REGISTER_AHEAD: bool = True
     TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S: float = 30.0
     TPU_RAIDEN_STAGE3_SLICE_PAGES: int = 0
+    TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS: int = 0
+    TPU_RAIDEN_STAGE3_LOAD_SRPT_CREDIT_PAGES: int = 0
+    TPU_RAIDEN_STAGE3_LOAD_WIRE_CAP_PAGES: int = 0
+    TPU_RAIDEN_STAGE3_LOAD_SRPT_MAX_WAIT_S: float = 0.5
     TPU_RAIDEN_TEST_REGISTRATION_DELAY_S: float = 0.0
     TPU_KV_STAGE_WAIT_TIMEOUT_SECS: float = 30.0
     TPU_KV_SHM_POOL_GB: float = 128.0
@@ -2817,6 +2821,29 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # max_request_blocks without decode recomputation.
     "TPU_RAIDEN_STAGE3_SLICE_PAGES": env_nonnegative_int(
         "TPU_RAIDEN_STAGE3_SLICE_PAGES", 0
+    ),
+    # Max destination blocks per Raiden sub-transfer window for packed Stage-3
+    # loads (0: off). On Decode, bounds single H2D landing bursts without
+    # shrinking Prefill's host staging arena; on Prefill, enables failure
+    # quarantine of send staging rows so late sibling sub-plans cannot UAF.
+    "TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS": env_nonnegative_int(
+        "TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS", 0
+    ),
+    # Decode-side Stage-3 shortest-first (SRPT) admission bypass credit in
+    # logical pages (0: off, FIFO). Oldest fresh load promotes to urgent tier
+    # once bypassed by this many pages or after LOAD_SRPT_MAX_WAIT_S.
+    "TPU_RAIDEN_STAGE3_LOAD_SRPT_CREDIT_PAGES": env_nonnegative_int(
+        "TPU_RAIDEN_STAGE3_LOAD_SRPT_CREDIT_PAGES", 0
+    ),
+    # Max wire-active (not yet unpacked/retired) Stage-3 load pages before
+    # pausing new Decode admissions (0: off, bounded only by staging rows).
+    "TPU_RAIDEN_STAGE3_LOAD_WIRE_CAP_PAGES": env_nonnegative_int(
+        "TPU_RAIDEN_STAGE3_LOAD_WIRE_CAP_PAGES", 0
+    ),
+    # Max wait time in seconds before oldest fresh load promotes to urgent tier
+    # under Stage-3 SRPT admission (prevents Prefill staging starvation).
+    "TPU_RAIDEN_STAGE3_LOAD_SRPT_MAX_WAIT_S": env_float(
+        "TPU_RAIDEN_STAGE3_LOAD_SRPT_MAX_WAIT_S", 0.5
     ),
     # TEST-ONLY fault injection, in seconds; 0 disables it.
     "TPU_RAIDEN_TEST_REGISTRATION_DELAY_S": env_float(

@@ -42,6 +42,7 @@ from vllm_torchtpu.distributed.kv_transfer.raiden.packed_staging import (
     packed_staging_hbm_reserve_from_leaves,
     parse_packed_staging_rows,
     stage3_slice_plan,
+    take_disjoint_pair,
     unpack_blocks_chunked,
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
@@ -4913,3 +4914,1083 @@ class TestStage3Wave3BFastPath:
         assert ctrl._small_draft_rows.num_free == 4
         assert ctrl.rows.num_free == 6
         assert ctrl.draft_rows is not None and ctrl.draft_rows.num_free == 6
+
+
+class TestStage3Wave5CDecodeWindowAndSrpt:
+    """Unit tests for Wave 5C Decode Stage-3 SRPT + wire cap and
+    ``dst_window_blocks`` sub-transfer windowing with disjoint draft rows
+    and consumer/producer failure quarantine."""
+
+    @staticmethod
+    def _load_meta(
+        *, num_tokens: int, skip_tokens: int = 0, has_draft: bool = True
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
+            num_tokens=num_tokens,
+            skip_tokens=skip_tokens,
+            has_draft=has_draft,
+        )
+
+    def test_staging_rows_reverse_and_take_disjoint_pair(self):
+        fwd = StagingRows(6)
+        rev = StagingRows(6)
+        # PackedStage3StagingController reverses draft_rows when dst_window_blocks > 0.
+        ctrl_rev = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=fwd,
+            draft_tag=TAG_MM3_DRAFT_PACKED,
+            draft_staging=MagicMock(pools=["d0"]),
+            draft_rows=rev,
+            draft_sliding_window=1024,
+            dst_window_blocks=4,
+        )
+        assert ctrl_rev.draft_rows is rev
+        assert fwd.take(3) == [0, 1, 2]
+        assert rev.take(3) == [5, 4, 3]
+        fwd.give([0, 1, 2])
+        rev.give([5, 4, 3])
+        assert fwd.num_free == 6 and rev.num_free == 6
+
+        # Normal disjoint allocation across full opposite-end pools.
+        res = take_disjoint_pair(fwd, 4, rev, 2)
+        assert res is not None
+        t_rows, d_rows, is_disjoint = res
+        assert is_disjoint is True
+        assert len(t_rows) == 4 and len(d_rows) == 2
+        assert set(t_rows).isdisjoint(d_rows)
+        assert fwd.num_free == 2 and rev.num_free == 4
+        fwd.give(t_rows)
+        rev.give(d_rows)
+        assert fwd.num_free == 6 and rev.num_free == 6
+
+        # Tight exact boundary: T={0,1,2} (|T|=3), D={1,2,3} (|D|=3),
+        # |T | D| = 4 == t(2) + d(2). Must pick T\D={0} first plus one shared
+        # element so D still retains two disjoint rows.
+        t_tight = StagingRows(4)
+        d_tight = StagingRows(4)
+        assert t_tight.take(4) == [0, 1, 2, 3]
+        t_tight.give([0, 1, 2])
+        assert d_tight.take(4) == [0, 1, 2, 3]
+        d_tight.give([1, 2, 3])
+        # Stack order of t_tight._free puts shared {1, 2} on top of T\D {0},
+        # so naive LIFO would grab {2, 1} and break disjointness.
+        tight_res = take_disjoint_pair(t_tight, 2, d_tight, 2)
+        assert tight_res is not None
+        t_got, d_got, tight_disjoint = tight_res
+        assert tight_disjoint is True
+        assert 0 in t_got
+        assert set(t_got).isdisjoint(d_got)
+        assert len(t_got) == 2 and len(d_got) == 2
+        assert t_tight.num_free == 1 and d_tight.num_free == 1
+
+        # Impossible disjointness: T={0,1}, D={0,1}, t=2, d=1 -> |T|D|=2 < 3.
+        # Must fall back without returning None (zero deadlock) and set False.
+        t_fb = StagingRows(2)
+        d_fb = StagingRows(2)
+        fb_res = take_disjoint_pair(t_fb, 2, d_fb, 1)
+        assert fb_res is not None
+        t_ov, d_ov, fb_disjoint = fb_res
+        assert fb_disjoint is False
+        assert len(t_ov) == 2 and len(d_ov) == 1
+        assert t_fb.num_free == 0 and d_fb.num_free == 1
+
+        # Insufficient rows returns None without mutating either pool.
+        t_low = StagingRows(3)
+        d_low = StagingRows(3)
+        assert t_low.take(2) == [0, 1]
+        assert take_disjoint_pair(t_low, 2, d_low, 1) is None
+        assert t_low.num_free == 1 and d_low.num_free == 3
+
+    def test_srpt_shortest_first_wire_cap_and_landed_exclusion(self):
+        ctrl = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(200),
+            load_srpt_credit_pages=192,
+            load_wire_cap_pages=48,
+            load_srpt_max_wait_s=5.0,
+        )
+        load_blocks = {
+            "L64": list(range(64)),
+            "S16": list(range(16)),
+            "S32": list(range(32)),
+            "S24": list(range(24)),
+        }
+        for rid in ("L64", "S16", "S32", "S24"):
+            assert ctrl.enqueue_load(
+                req_id=rid,
+                req_meta=self._load_meta(num_tokens=len(load_blocks[rid]) * 512),
+                local_blocks=load_blocks[rid],
+                synchronous=False,
+            )
+
+        dispatched_order: list[str] = []
+        ctrl.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=load_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: dispatched_order.append(rid),
+        )
+        # S16 (wire=16 < 48) and S24 (wire=40 < 48) and S32 (wire=72 >= 48)
+        # bypass L64 in exact shortest-first order, then stop at wire cap.
+        assert dispatched_order == ["S16", "S24", "S32"]
+        assert ctrl._load_bypass_pages["L64"] == 16 + 24 + 32
+        # Dispatched requests have SRPT tracking cleaned up (no memory leak).
+        for done_id in ("S16", "S24", "S32"):
+            assert done_id not in ctrl._load_enqueued_at
+            assert done_id not in ctrl._load_bypass_pages
+
+        # While wire_inflight >= 48, L64 waits.
+        dispatched_order.clear()
+        ctrl.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=load_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: dispatched_order.append(rid),
+        )
+        assert dispatched_order == []
+
+        # Mark S16 unpacked and S24/S32 rank-0 retired in rank_retirements
+        # (simulating rank-0 done while rank-1 has not yet synced retirement).
+        # Even though recv_rows still holds all 3, wire_inflight is 0 so the
+        # oversized L64 (64 > cap 48) launches immediately without starving NIC.
+        ctrl.unpacked_reqs.add("S16")
+        ctrl.rank_retirements["S24"] = {0: True}
+        ctrl.rank_retirements["S32"] = {0: True}
+
+        class _TwoRankHoldGroup:
+            world_size = 2
+
+            def broadcast_object(self, obj, src=0):
+                return obj
+
+        ctrl._all_gather = lambda _g, obj: [obj, {}]  # type: ignore[assignment]
+        ctrl.drain_pending_loads(
+            tp_group=_TwoRankHoldGroup(),
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=load_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: dispatched_order.append(rid),
+        )
+        assert dispatched_order == ["L64"]
+        assert "L64" not in ctrl._load_enqueued_at
+        assert "L64" not in ctrl._load_bypass_pages
+
+    def test_srpt_and_windowed_reqs_tp_lockstep_rank1_follows_rank0(self):
+        """Rank 1 follows rank 0's broadcast SRPT + disjoint allocation and
+        marks the exact same ``windowed_reqs`` without local row allocation."""
+        r0 = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(20),
+            draft_tag=TAG_MM3_DRAFT_PACKED,
+            draft_staging=MagicMock(pools=["d0"]),
+            draft_rows=StagingRows(20),
+            draft_sliding_window=1024,
+            dst_window_blocks=4,
+            load_srpt_credit_pages=100,
+            load_wire_cap_pages=100,
+        )
+        r1 = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p1"]),
+            rows=StagingRows(20),
+            draft_tag=TAG_MM3_DRAFT_PACKED,
+            draft_staging=MagicMock(pools=["d1"]),
+            draft_rows=StagingRows(20),
+            draft_sliding_window=1024,
+            dst_window_blocks=4,
+            load_srpt_credit_pages=100,
+            load_wire_cap_pages=100,
+        )
+        blocks = {"BIG": list(range(6)), "SMALL": list(range(3))}
+        for ctrl in (r0, r1):
+            ctrl._all_gather = lambda _g, obj: [obj, obj]  # type: ignore[assignment]
+            for rid in ("BIG", "SMALL"):
+                ctrl.enqueue_load(
+                    req_id=rid,
+                    req_meta=self._load_meta(
+                        num_tokens=len(blocks[rid]) * 512, has_draft=True
+                    ),
+                    local_blocks=blocks[rid],
+                    synchronous=False,
+                    logical_block_tokens=512,
+                )
+
+        broadcast_box: list[Any] = []
+
+        class _Rank0Group:
+            world_size = 2
+
+            def broadcast_object(self, obj, src=0):
+                broadcast_box.append(obj)
+                return obj
+
+        class _Rank1Group:
+            world_size = 2
+
+            def broadcast_object(self, obj, src=0):
+                del obj
+                return broadcast_box[-1]
+
+        r0_order: list[str] = []
+        r1_order: list[str] = []
+        r0.drain_pending_loads(
+            tp_group=_Rank0Group(),
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=blocks,
+            reclaim_delay_s=30.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: r0_order.append(rid),
+            logical_block_tokens=512,
+        )
+        r1.drain_pending_loads(
+            tp_group=_Rank1Group(),
+            tp_rank=1,
+            aborted_req_ids=set(),
+            load_block_ids=blocks,
+            reclaim_delay_s=30.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: r1_order.append(rid),
+            logical_block_tokens=512,
+        )
+        assert r0_order == ["SMALL", "BIG"]
+        assert r1_order == ["SMALL", "BIG"]
+        assert r0.recv_rows == r1.recv_rows
+        assert r0.draft_recv_rows == r1.draft_recv_rows
+        assert r0.windowed_reqs == {"BIG"}
+        assert r1.windowed_reqs == {"BIG"}
+        assert set(r1.recv_rows["BIG"]).isdisjoint(r1.draft_recv_rows["BIG"])
+
+    def test_srpt_credit_and_age_urgent_break_and_retried_exclusion(self, monkeypatch):
+        now_box = [1000.0]
+        monkeypatch.setattr(ps.time, "time", lambda: now_box[0])
+
+        # 1) Cumulative bypass credit promotes oldest fresh load and reserves
+        # staging capacity via `break` so smaller requests stop starving it.
+        ctrl = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(70),
+            load_srpt_credit_pages=40,
+            load_wire_cap_pages=0,
+            load_srpt_max_wait_s=10.0,
+        )
+        load_blocks = {
+            "BIG": list(range(50)),
+            "S1": list(range(20)),
+            "S2": list(range(20)),
+            "S3": list(range(10)),
+        }
+        for rid in ("BIG", "S1", "S2", "S3"):
+            ctrl.enqueue_load(
+                req_id=rid,
+                req_meta=self._load_meta(num_tokens=len(load_blocks[rid]) * 512),
+                local_blocks=load_blocks[rid],
+                synchronous=False,
+            )
+        # Hold 15 rows so 55 free; S3(10) -> bypass=10, free=45; S1(20) ->
+        # bypass=30, free=25; S2(20) -> bypass=50 >= 40, free=5.
+        held = ctrl.rows.take(15)
+        assert held is not None
+        order: list[str] = []
+        ctrl.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=load_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: order.append(rid),
+        )
+        assert order == ["S3", "S1", "S2"]
+        assert ctrl._load_bypass_pages["BIG"] == 50
+
+        # Enqueue another tiny S4(10) and free only 20 rows (25 free < BIG=50).
+        # Because BIG is urgent (bypass 50 >= 40), S4 MUST NOT bypass BIG!
+        load_blocks["S4"] = list(range(10))
+        ctrl.enqueue_load(
+            req_id="S4",
+            req_meta=self._load_meta(num_tokens=5120),
+            local_blocks=load_blocks["S4"],
+            synchronous=False,
+        )
+        ctrl.rows.give(held)  # 20 free total (< 50, >= 10)
+        order.clear()
+        ctrl.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=load_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: order.append(rid),
+        )
+        assert order == []
+
+        # 2) Age promotion (>= load_srpt_max_wait_s) promotes oldest fresh load
+        # even with zero bypass credit.
+        ctrl_age = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(100),
+            load_srpt_credit_pages=999,
+            load_wire_cap_pages=40,
+            load_srpt_max_wait_s=0.5,
+        )
+        age_blocks = {"OLD": list(range(50)), "TINY": list(range(10))}
+        ctrl_age.enqueue_load(
+            req_id="OLD",
+            req_meta=self._load_meta(num_tokens=50 * 512),
+            local_blocks=age_blocks["OLD"],
+            synchronous=False,
+        )
+        now_box[0] += 0.6
+        ctrl_age.enqueue_load(
+            req_id="TINY",
+            req_meta=self._load_meta(num_tokens=10 * 512),
+            local_blocks=age_blocks["TINY"],
+            synchronous=False,
+        )
+        age_order: list[str] = []
+        ctrl_age.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=age_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: age_order.append(rid),
+        )
+        assert age_order == ["OLD"]
+
+        # 3) Draft-row shortage on an urgent load MUST still `break` instead of
+        # skipping past it to let a non-draft request steal target rows.
+        ctrl_draft_urg = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(30),
+            draft_tag=TAG_MM3_DRAFT_PACKED,
+            draft_staging=MagicMock(pools=["d0"]),
+            draft_rows=StagingRows(4),
+            draft_sliding_window=1024,
+            load_srpt_credit_pages=10,
+            load_wire_cap_pages=0,
+            load_srpt_max_wait_s=0.5,
+        )
+        du_blocks = {"URG_DRAFT": list(range(10)), "NO_DRAFT": list(range(5))}
+        ctrl_draft_urg.enqueue_load(
+            req_id="URG_DRAFT",
+            req_meta=self._load_meta(num_tokens=10 * 512, has_draft=True),
+            local_blocks=du_blocks["URG_DRAFT"],
+            synchronous=False,
+            logical_block_tokens=512,
+        )
+        now_box[0] += 1.0  # URG_DRAFT is now age-urgent
+        ctrl_draft_urg.enqueue_load(
+            req_id="NO_DRAFT",
+            req_meta=self._load_meta(num_tokens=5 * 512, has_draft=False),
+            local_blocks=du_blocks["NO_DRAFT"],
+            synchronous=False,
+            logical_block_tokens=512,
+        )
+        # Hold 3/4 draft rows so only 1 draft row free (< draft_need=2), while
+        # all 30 target rows are free (>= 10).
+        assert ctrl_draft_urg.draft_rows is not None
+        assert ctrl_draft_urg.draft_rows.take(3) is not None
+        du_order: list[str] = []
+        ctrl_draft_urg.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=du_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: du_order.append(rid),
+            logical_block_tokens=512,
+        )
+        assert du_order == []
+
+        # 4) Retried loads (`_retried_loads`) are excluded from oldest_fresh
+        # and bypass-credit accrual so a deferred retry waiting on producer
+        # staging never `break`-blocks fresh loads behind it.
+        ctrl_ret = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(80),
+            load_srpt_credit_pages=40,
+            load_wire_cap_pages=0,
+            load_srpt_max_wait_s=0.5,
+        )
+        ret_blocks = {
+            "RETRY_BIG": list(range(50)),
+            "FRESH_1": list(range(20)),
+            "FRESH_2": list(range(20)),
+            "FRESH_3": list(range(10)),
+        }
+        ctrl_ret.enqueue_load(
+            req_id="RETRY_BIG",
+            req_meta=self._load_meta(num_tokens=50 * 512),
+            local_blocks=ret_blocks["RETRY_BIG"],
+            synchronous=False,
+        )
+        # Dispatch once, then requeue_unarmed_load -> enters _retried_loads.
+        ctrl_ret.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=ret_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda *_a: None,
+        )
+        ctrl_ret.requeue_unarmed_load(
+            req_id="RETRY_BIG",
+            req_meta=self._load_meta(num_tokens=50 * 512),
+            synchronous=False,
+            release_rows=True,
+        )
+        # Occupy 35 rows (45 free < RETRY_BIG=50), then enqueue FRESH_1(20)
+        # and FRESH_2(20) so cumulative bypass reaches 40 >= credit=40.
+        assert ctrl_ret.rows.take(35) is not None
+        for rid in ("FRESH_1", "FRESH_2"):
+            ctrl_ret.enqueue_load(
+                req_id=rid,
+                req_meta=self._load_meta(num_tokens=len(ret_blocks[rid]) * 512),
+                local_blocks=ret_blocks[rid],
+                synchronous=False,
+            )
+        first_wave: list[str] = []
+        ctrl_ret.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=ret_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: first_wave.append(rid),
+        )
+        assert first_wave == ["FRESH_1", "FRESH_2"]
+        # Free 10 rows (15 free < RETRY_BIG=50, >= FRESH_3=10) and enqueue
+        # FRESH_3: RETRY_BIG must NOT have accrued urgent credit or block it.
+        ctrl_ret.rows.give([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+        ctrl_ret.enqueue_load(
+            req_id="FRESH_3",
+            req_meta=self._load_meta(num_tokens=10 * 512),
+            local_blocks=ret_blocks["FRESH_3"],
+            synchronous=False,
+        )
+        ret_order: list[str] = []
+        ctrl_ret.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=ret_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: ret_order.append(rid),
+        )
+        assert ret_order == ["FRESH_3"]
+
+        # 5) Retried load that sits starved past max_wait_s (not being re-queued)
+        # MUST be rescued by age urgency so large deferred loads cannot starve
+        # to their 30s deadline.
+        now_box[0] += 0.6
+        ctrl_ret.rows.give(list(range(10, 60)))  # 55 free >= RETRY_BIG(50)
+        ret_blocks["FRESH_4"] = list(range(10))
+        ctrl_ret.enqueue_load(
+            req_id="FRESH_4",
+            req_meta=self._load_meta(num_tokens=10 * 512),
+            local_blocks=ret_blocks["FRESH_4"],
+            synchronous=False,
+        )
+        rescue_order: list[str] = []
+        ctrl_ret.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=ret_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: rescue_order.append(rid),
+        )
+        assert rescue_order[0] == "RETRY_BIG"
+
+        # 6) Stuck large load (> wire_cap) must NOT freeze all other loads for
+        # 60s: once dispatched_at exceeds wire_stale_s (2.0s), it stops
+        # blocking wire_inflight.
+        ctrl_stuck = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(400),
+            load_srpt_credit_pages=128,
+            load_wire_cap_pages=128,
+            load_srpt_max_wait_s=0.5,
+        )
+        stuck_blocks = {"STUCK": list(range(200)), "NEXT": list(range(32))}
+        ctrl_stuck.enqueue_load(
+            req_id="STUCK",
+            req_meta=self._load_meta(num_tokens=200 * 512),
+            local_blocks=stuck_blocks["STUCK"],
+            synchronous=False,
+        )
+        ctrl_stuck.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=stuck_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda *_a: None,
+        )
+        ctrl_stuck.enqueue_load(
+            req_id="NEXT",
+            req_meta=self._load_meta(num_tokens=32 * 512),
+            local_blocks=stuck_blocks["NEXT"],
+            synchronous=False,
+        )
+        # At t+0.5s (< 2.0s stale threshold), STUCK still holds wire cap.
+        now_box[0] += 0.5
+        out_early: list[str] = []
+        ctrl_stuck.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=stuck_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: out_early.append(rid),
+        )
+        assert out_early == []
+        # Past t+2.1s (>= wire_stale_s), NEXT flows instead of freezing 60s.
+        now_box[0] += 1.6
+        out_escaped: list[str] = []
+        ctrl_stuck.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=stuck_blocks,
+            reclaim_delay_s=60.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: out_escaped.append(rid),
+        )
+        assert out_escaped == ["NEXT"]
+
+    def test_consumer_windowed_failure_quarantine_and_non_disjoint_fallback(
+        self, monkeypatch
+    ):
+        now_box = [2000.0]
+        monkeypatch.setattr(ps.time, "time", lambda: now_box[0])
+
+        ctrl = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(12),
+            draft_tag=TAG_MM3_DRAFT_PACKED,
+            draft_staging=MagicMock(pools=["d0"]),
+            draft_rows=StagingRows(12),
+            draft_sliding_window=1024,
+            dst_window_blocks=4,
+        )
+        blocks = {
+            "R_WIN": list(range(6)),  # > 4 -> windowed + disjoint draft rows
+            "R_SMALL": list(range(3)),  # <= 4 -> not windowed
+        }
+        ctrl.enqueue_load(
+            req_id="R_WIN",
+            req_meta=self._load_meta(num_tokens=6 * 512, has_draft=True),
+            local_blocks=blocks["R_WIN"],
+            synchronous=False,
+            logical_block_tokens=512,
+        )
+        ctrl.enqueue_load(
+            req_id="R_SMALL",
+            req_meta=self._load_meta(num_tokens=3 * 512, has_draft=True),
+            local_blocks=blocks["R_SMALL"],
+            synchronous=False,
+            logical_block_tokens=512,
+        )
+        ctrl.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=blocks,
+            reclaim_delay_s=30.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda *_a: None,
+            logical_block_tokens=512,
+        )
+        assert "R_WIN" in ctrl.windowed_reqs
+        assert "R_SMALL" not in ctrl.windowed_reqs
+        assert set(ctrl.recv_rows["R_WIN"]).isdisjoint(ctrl.draft_recv_rows["R_WIN"])
+
+        # Native failure on both (neither is expired_uncertain):
+        # R_SMALL releases rows immediately; R_WIN MUST quarantine target+draft!
+        ctrl.handle_transfer_outcomes(
+            done_recving=[],
+            failed_recving=["R_WIN", "R_SMALL"],
+            expired_uncertain=set(),
+            finished_loads_pending_cleanup=set(),
+            load_block_ids=blocks,
+        )
+        assert ctrl.local_retired["R_SMALL"] is True
+        assert ctrl.local_retired["R_WIN"] is False
+
+        ctrl.sync_consumer_retirements(
+            tp_group=None,
+            tp_rank=0,
+            reclaim_delay_s=30.0,
+        )
+        assert "R_WIN" not in ctrl.windowed_reqs
+        assert "R_WIN" in ctrl.quarantined
+        assert "R_WIN" in ctrl.draft_quarantined
+        assert "R_SMALL" not in ctrl.quarantined
+        # 6 target rows quarantined, 6 free; 2 draft rows quarantined, 10 free.
+        assert ctrl.rows.num_free == 6
+        assert ctrl.draft_rows is not None and ctrl.draft_rows.num_free == 10
+
+        # After reclaim_delay_s elapses, quarantined rows return cleanly.
+        now_box[0] += 31.0
+        ctrl.sync_consumer_retirements(
+            tp_group=None,
+            tp_rank=0,
+            reclaim_delay_s=30.0,
+        )
+        assert not ctrl.quarantined and not ctrl.draft_quarantined
+        assert ctrl.rows.num_free == 12 and ctrl.draft_rows.num_free == 12
+
+        # Non-disjoint fallback when pools are too tight: must dispatch without
+        # deadlock and omit request from windowed_reqs.
+        ctrl_tight = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(4),
+            draft_tag=TAG_MM3_DRAFT_PACKED,
+            draft_staging=MagicMock(pools=["d0"]),
+            draft_rows=StagingRows(4),
+            draft_sliding_window=1024,
+            dst_window_blocks=2,
+        )
+        tight_blocks = {"R_TIGHT": list(range(3))}  # need=3 + draft=2 = 5 > 4
+        ctrl_tight.enqueue_load(
+            req_id="R_TIGHT",
+            req_meta=self._load_meta(num_tokens=3 * 512, has_draft=True),
+            local_blocks=tight_blocks["R_TIGHT"],
+            synchronous=False,
+            logical_block_tokens=512,
+        )
+        dispatched: list[str] = []
+        ctrl_tight.drain_pending_loads(
+            tp_group=None,
+            tp_rank=0,
+            aborted_req_ids=set(),
+            load_block_ids=tight_blocks,
+            reclaim_delay_s=30.0,
+            on_drop=lambda *_a: None,
+            on_dispatch=lambda rid, *_a: dispatched.append(rid),
+            logical_block_tokens=512,
+        )
+        assert dispatched == ["R_TIGHT"]
+        assert "R_TIGHT" not in ctrl_tight.windowed_reqs
+        assert ctrl_tight._window_disjoint_fallbacks == 1
+
+    def test_connector_dst_window_blocks_kwargs_and_capability_gate(self, monkeypatch):
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "1")
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setenv("TPU_RAIDEN_PREFIX_AWARE_LOAD", "1")
+        monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "8")
+        monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "8")
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_world_size", lambda: 8)
+
+        worker = TPURaidenConnectorWorker(minimax_m3_vllm_config(is_producer=False))
+        worker.tp_rank = 0
+        worker.tp_size = 8
+        worker._stage3_row_geometry = {
+            TAG_MM3_PACKED: (32768, 32768),
+            TAG_MM3_DRAFT_PACKED: (16384, 16384),
+        }
+        worker._stage3_state_group_count = 0
+        packed = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(16),
+            draft_tag=TAG_MM3_DRAFT_PACKED,
+            draft_staging=MagicMock(pools=["d0"]),
+            draft_rows=StagingRows(16),
+            draft_sliding_window=1024,
+            dst_window_blocks=4,
+        )
+        worker._stage3_packed = packed
+        fake_facade = MagicMock()
+        fake_facade.start_transfer.return_value = True
+        worker._stage3_source_facades["10.0.0.1:47700"] = fake_facade
+        monkeypatch.setattr(
+            worker, "_stage3_source_work_units", lambda _meta: ["src0"] * 8
+        )
+        monkeypatch.setattr(worker, "_raiden_hbm_memory_type", lambda: "HBM")
+
+        # Windowed request with draft -> [4, 0] in BOTH submit paths.
+        packed.recv_rows["dst-win"] = [0, 1, 2, 3, 4, 5]
+        packed.draft_recv_rows["dst-win"] = [15, 14]
+        packed.windowed_reqs.add("dst-win")
+        req_meta = _Stage3LoadMeta(
+            uuid=777,
+            source_req_id="src-win",
+            local_block_ids=[0, 1, 2, 3, 4, 5],
+            num_tokens=6 * 512,
+            src_controller_address="10.0.0.1:47700",
+            src_job_name="prefill",
+            src_engine_id="prefill-engine",
+            src_data_replica_idx=0,
+            src_parallelism=8,
+            has_draft=True,
+        )
+        pending = _Stage3PendingSubmit(
+            destination_req_id="dst-win",
+            source_req_id="src-win",
+            req_meta=req_meta,
+            uuid=777,
+            num_tokens=6 * 512,
+            local_blocks=[0, 1, 2, 3, 4, 5],
+            dst_controller_address="10.0.0.2:47700",
+            dst_units=["dst0"] * 8,
+            defer_deadline=None,
+            first_attempt_s=0.0,
+        )
+        task = worker._stage_stage3_submit_task(pending, synchronous=True)
+        assert task is not None
+        assert task.call_kwargs["transfer_pool_tags"] == [
+            TAG_MM3_PACKED,
+            TAG_MM3_DRAFT_PACKED,
+        ]
+        assert task.call_kwargs["dst_window_blocks"] == [4, 0]
+
+        captured: dict[str, Any] = {}
+        monkeypatch.setattr(
+            worker,
+            "_start_stage3_transfer_with_d5_retry",
+            lambda _f, **kw: captured.update(kw) or True,
+        )
+        status, _, err, _, _ = worker._submit_stage3_load_as_leader(
+            req_meta=req_meta,
+            source_req_id="src-win",
+            destination_req_id="dst-win",
+            uuid=777,
+            num_tokens=6 * 512,
+            local_blocks=[0, 1, 2, 3, 4, 5],
+            dst_controller_address="10.0.0.2:47700",
+            dst_units=["dst0"] * 8,
+        )
+        assert status == "accepted", err
+        assert captured["dst_window_blocks"] == [4, 0]
+
+        # Windowed request without draft -> [4].
+        assert worker._stage3_dst_window_blocks_kwarg(
+            "dst-win", [TAG_MM3_PACKED], [6]
+        ) == {"dst_window_blocks": [4]}
+        # Small count <= window or non-windowed req -> omitted completely.
+        assert (
+            worker._stage3_dst_window_blocks_kwarg(
+                "dst-win", [TAG_MM3_PACKED, TAG_MM3_DRAFT_PACKED], [4, 2]
+            )
+            == {}
+        )
+        assert (
+            worker._stage3_dst_window_blocks_kwarg(
+                "dst-nonwin", [TAG_MM3_PACKED, TAG_MM3_DRAFT_PACKED], [6, 2]
+            )
+            == {}
+        )
+
+    @pytest.mark.parametrize("supported", [True, False])
+    def test_consumer_admit_wires_window_srpt_and_capability_gate(
+        self, monkeypatch, supported: bool
+    ):
+        """Production ``_admit_raiden_minimax_kv_cache`` consumer path wires
+        SRPT + ``dst_window_blocks`` and clamps windowing to 0 when the
+        installed ``tpu-sync`` wheel lacks ``SUPPORTS_DST_WINDOW_BLOCKS``."""
+        from vllm.v1.kv_cache_interface import (
+            FullAttentionSpec,
+            KVCacheConfig,
+            KVCacheGroupSpec,
+            MLAAttentionSpec,
+            UniformTypeKVCacheSpecs,
+        )
+
+        from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
+            TAG_MM3_DRAFT,
+        )
+        from vllm_torchtpu.offload.raiden_staging import STAGING_LANES
+
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "1")
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "8")
+        monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "8")
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_WIRE_DMA", "0")
+        monkeypatch.setenv("TPU_RAIDEN_DRAFT_KV_SWA_CAP", "1")
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS", "64")
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_LOAD_SRPT_CREDIT_PAGES", "256")
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_LOAD_WIRE_CAP_PAGES", "512")
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_LOAD_SRPT_MAX_WAIT_S", "0.75")
+        monkeypatch.setattr(tc, "_dst_window_blocks_supported", lambda: supported)
+
+        cfg = minimax_m3_vllm_config(
+            is_producer=False, block_size=128, dcp_size=8, packed_staging_rows=128
+        )
+        cfg.kv_transfer_config.kv_connector_extra_config["draft_kv_swa_cap"] = True
+        caches = minimax_m3_named_kv_caches(
+            num_blocks=16, num_layers=1, num_draft_layers=2
+        )
+        raw_manifest = build_minimax_m3_pool_manifest(
+            named_kv_caches=caches, raw_tensors=(), block_size_tokens=128
+        )
+        target_raw_bytes = sum(
+            raw_manifest.storages[p.storage_index][0].numel()
+            * raw_manifest.storages[p.storage_index].element_size()
+            for p in raw_manifest.pools
+            if p.tag != TAG_MM3_DRAFT
+        )
+        draft_raw_bytes = sum(
+            raw_manifest.storages[p.storage_index][0].numel()
+            * raw_manifest.storages[p.storage_index].element_size()
+            for p in raw_manifest.pools
+            if p.tag == TAG_MM3_DRAFT
+        )
+        leaves_map = {
+            "model.layers.0.self_attn": MLAAttentionSpec(
+                block_size=128,
+                num_kv_heads=1,
+                head_size=target_raw_bytes // 128,
+                dtype=torch.uint8,
+            ),
+            "draft.layers.0.self_attn": FullAttentionSpec(
+                block_size=128,
+                num_kv_heads=1,
+                head_size=draft_raw_bytes // (2 * 128),
+                dtype=torch.uint8,
+                sliding_window=4096,
+            ),
+        }
+        kv_cfg = KVCacheConfig(
+            num_blocks=16,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroupSpec(
+                    list(leaves_map),
+                    UniformTypeKVCacheSpecs(block_size=128, kv_cache_specs=leaves_map),
+                )
+            ],
+        )
+        worker = tc.TPURaidenConnectorWorker.__new__(tc.TPURaidenConnectorWorker)
+        worker.vllm_config = cfg
+        worker.is_producer = False
+        worker.dp_rank = 0
+        worker._stage3_all_gather = tc.ShmObjectAllGather()
+        worker._raiden_transfer_engine = None
+        worker.named_kv_caches = caches
+
+        class _FakeStaging:
+            def __init__(
+                self, pools, *, num_blocks, rows, device, dma=False, wide=None
+            ):
+                self.row_bytes = 4096
+                self.tensor = torch.zeros(
+                    (rows, self.row_bytes // STAGING_LANES, STAGING_LANES),
+                    dtype=torch.int8,
+                )
+
+            def precompile(self, *, max_pairs=None):
+                return None
+
+        monkeypatch.setattr(
+            "vllm_torchtpu.offload.raiden_staging.StagingBuffer", _FakeStaging
+        )
+        monkeypatch.setattr(
+            "vllm_torchtpu.utils.synchronize_tensors", lambda _t, wait=True: None
+        )
+        monkeypatch.setattr(
+            "vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest."
+            "materialize_storages",
+            lambda _m: None,
+        )
+        monkeypatch.setattr(
+            tc, "_resolved_reshard_controller_address", lambda _dp: "127.0.0.1:9999"
+        )
+        worker._maybe_host_reshard_store = lambda: None
+        worker._max_request_blocks = lambda: 16
+        worker._raiden_minimax_admission_topology = lambda: "1P1D_TP8_DCP8"
+        worker._construct_raiden_transfer_engine = lambda _s, num_slots=1: MagicMock()
+        worker._register_raiden_pools = lambda *_a, **_kw: {}
+        worker._register_raiden_stage3_work_unit = lambda **_kw: {}
+
+        fake_runner = SimpleNamespace(
+            kv_cache_config=kv_cfg,
+            kv_cache_raw_tensors=(),
+            translate_draft_hbm_block_ids=lambda ids, _ctx: list(ids),
+        )
+        worker._admit_raiden_minimax_kv_cache(fake_runner)
+        admitted = worker._stage3_packed
+        assert admitted is not None
+        assert admitted.load_srpt_credit_pages == 256
+        assert admitted.load_wire_cap_pages == 512
+        assert admitted.load_srpt_max_wait_s == 0.75
+        assert admitted.dst_window_blocks == (64 if supported else 0)
+        assert admitted.draft_rows is not None
+        first_draft = admitted.draft_rows.take(1)
+        assert first_draft == ([127] if supported else [0])
+
+    def test_producer_sender_failure_quarantines_send_rows_until_ttl(self, monkeypatch):
+        now_box = [3000.0]
+        monkeypatch.setattr(ps.time, "time", lambda: now_box[0])
+        monkeypatch.setattr(tc.time, "time", lambda: now_box[0])
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "1")
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "8")
+        monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "8")
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS", "64")
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(tc, "get_tensor_model_parallel_world_size", lambda: 8)
+
+        worker = TPURaidenConnectorWorker(
+            minimax_m3_vllm_config(is_producer=True, packed_staging_rows=4)
+        )
+        worker._pd_send_results = tc.RaidenSendResults()
+        worker.tp_rank = 0
+        worker.tp_size = 8
+        worker._stage3_row_geometry = {
+            TAG_MM3_PACKED: (4096 * 16, 4096 * 16),
+            TAG_MM3_DRAFT_PACKED: (4096 * 4, 4096 * 4),
+        }
+        worker._raiden_work_unit = "unit-0"
+        worker._raiden_controller_address = "10.0.0.1:47700"
+        fake_facade = MagicMock()
+        fake_facade.get_request_block_status = None
+        worker._raiden_controller_facade = fake_facade
+        worker._raiden_transfer_engine = MagicMock()
+        worker._raiden_transfer_engine.poll_stats.return_value = ([], [], [])
+
+        packed = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(),
+            rows=StagingRows(4),
+            draft_tag=TAG_MM3_DRAFT_PACKED,
+            draft_staging=MagicMock(),
+            draft_rows=StagingRows(4),
+            draft_sliding_window=512,
+        )
+        worker._stage3_packed = packed
+        monkeypatch.setattr(packed, "sync_staging", lambda: None)
+        monkeypatch.setattr(worker, "_stage3_packed_reclaim_delay_s", lambda: 45.0)
+
+        meta = TPUConnectorMetadata()
+        meta.reqs_to_send["S_ok"] = SendMeta(
+            uuid=301, local_block_ids=[0, 1], num_tokens=1024, expiration_time=9e9
+        )
+        meta.reqs_to_send["S_fail"] = SendMeta(
+            uuid=302, local_block_ids=[2, 3], num_tokens=1024, expiration_time=9e9
+        )
+        meta.reqs_to_send["S_wait"] = SendMeta(
+            uuid=303, local_block_ids=[4, 5], num_tokens=1024, expiration_time=9e9
+        )
+        worker._register_stage3_request_row_spans(meta)
+        assert packed.rows.num_free == 0
+        assert packed.draft_rows is not None and packed.draft_rows.num_free == 2
+        assert list(packed.pending_send_ids) == ["S_wait"]
+
+        # S_fail reports native sender failure (3rd poll_stats tuple). Its rows
+        # MUST be quarantined (not freed!) so S_wait stays queued.
+        worker._raiden_transfer_engine.poll_stats.return_value = ([], [], ["S_fail"])
+        done_send, _ = worker.get_finished()
+        assert done_send == {"S_fail"}
+        assert "S_fail" in packed.send_quarantined
+        assert "S_fail" in packed.draft_send_quarantined
+        assert packed.rows.num_free == 0
+        assert packed.draft_rows.num_free == 2
+        assert list(packed.pending_send_ids) == ["S_wait"]
+
+        # S_ok succeeds cleanly -> releases its 2 rows immediately, letting
+        # S_wait drain right away while S_fail's 2 rows stay quarantined.
+        worker._raiden_transfer_engine.poll_stats.return_value = (["S_ok"], [], [])
+        done_send, _ = worker.get_finished()
+        assert done_send == {"S_ok"}
+        assert "S_ok" not in packed.send_quarantined
+        assert "S_fail" in packed.send_quarantined
+        assert not packed.pending_send_ids
+        assert "S_wait" in packed.send_rows
+        assert packed.rows.num_free == 0
+
+        # Once S_fail's quarantine TTL elapses, next poll reclaims its rows.
+        now_box[0] += 46.0
+        worker._raiden_transfer_engine.poll_stats.return_value = ([], [], [])
+        worker.get_finished()
+        assert not packed.send_quarantined
+        assert not packed.draft_send_quarantined
+        assert packed.rows.num_free == 2
+        assert packed.draft_rows.num_free == 3
+
+        # With TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS=0 (default), sender failure
+        # releases rows immediately without 180s quarantine.
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS", "0")
+        worker._raiden_transfer_engine.poll_stats.return_value = ([], [], ["S_wait"])
+        done_send, _ = worker.get_finished()
+        assert done_send == {"S_wait"}
+        assert not packed.send_quarantined
+        assert packed.rows.num_free == 4
+        assert packed.draft_rows.num_free == 4
+
+    def test_windowed_reclaim_delay_covers_raiden_chain_budget(self, monkeypatch):
+        """Windowed failure quarantine floors the pre-session hold to Raiden's
+        290s sub-plan chain dispatch bound while preserving default-off parity."""
+        monkeypatch.setenv("TPU_P2P_WAIT_PULL_TIMEOUT", "60")
+        # Default-off (0): registry_ttl(120) + pull_timeout(60) = 180s.
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS", "0")
+        prod = TPURaidenConnectorWorker.__new__(TPURaidenConnectorWorker)
+        prod.is_producer = True
+        prod._stage3_packed = None
+        assert prod._stage3_packed_reclaim_delay_s() == 180.0
+
+        cons = TPURaidenConnectorWorker.__new__(TPURaidenConnectorWorker)
+        cons.is_producer = False
+        cons._stage3_packed = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(8),
+            dst_window_blocks=0,
+        )
+        assert cons._stage3_packed_reclaim_delay_s() == 180.0
+
+        # Windowing enabled: max(120, 290) + 60 = 350s on both sides.
+        monkeypatch.setenv("TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS", "64")
+        assert prod._stage3_packed_reclaim_delay_s() == 350.0
+        cons._stage3_packed = PackedStage3StagingController(
+            tag=TAG_MM3_PACKED,
+            staging=MagicMock(pools=["p0"]),
+            rows=StagingRows(8),
+            dst_window_blocks=64,
+        )
+        assert cons._stage3_packed_reclaim_delay_s() == 350.0
+
+    def test_wave5c_env_vars_excluded_from_compile_cache(self):
+        from vllm_torchtpu.compilation import tpu_compiler
+
+        for var in (
+            "TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS",
+            "TPU_RAIDEN_STAGE3_LOAD_SRPT_CREDIT_PAGES",
+            "TPU_RAIDEN_STAGE3_LOAD_WIRE_CAP_PAGES",
+            "TPU_RAIDEN_STAGE3_LOAD_SRPT_MAX_WAIT_S",
+        ):
+            assert var in tpu_compiler._TPU_COMPILE_ENV_IGNORED

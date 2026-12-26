@@ -172,6 +172,29 @@ def get_stage3_test_registration_delay_s() -> float:
     return max(envs.TPU_RAIDEN_TEST_REGISTRATION_DELAY_S, 0.0)
 
 
+def get_stage3_dst_window_blocks() -> int:
+    """Per-sub-transfer destination block window for packed Stage-3 loads
+    (0 = disabled). Caps single H2D landing bursts on Decode."""
+    return max(int(envs.TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS), 0)
+
+
+def get_stage3_load_srpt_credit_pages() -> int:
+    """Cumulative bypass page credit for Decode Stage-3 SRPT admission
+    (0 = disabled, pure FIFO)."""
+    return max(int(envs.TPU_RAIDEN_STAGE3_LOAD_SRPT_CREDIT_PAGES), 0)
+
+
+def get_stage3_load_wire_cap_pages() -> int:
+    """Max wire-active Stage-3 load pages before pausing Decode admission
+    (0 = disabled, bounded only by staging rows)."""
+    return max(int(envs.TPU_RAIDEN_STAGE3_LOAD_WIRE_CAP_PAGES), 0)
+
+
+def get_stage3_load_srpt_max_wait_s() -> float:
+    """Age promotion bound (seconds) for the oldest fresh load under SRPT."""
+    return max(float(envs.TPU_RAIDEN_STAGE3_LOAD_SRPT_MAX_WAIT_S), 0.0)
+
+
 def get_kv_stage_wait_timeout_secs() -> float:
     """Per-entry deadline for the async-D2H ``future.wait()`` in the stage
     waiter. ``TransferFuture.wait()`` is unbounded; this caps how long a

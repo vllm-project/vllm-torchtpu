@@ -489,6 +489,50 @@ class _PackedSendSlice:
     has_draft: bool
 
 
+def take_disjoint_pair(
+    target_pool: StagingRows,
+    target_n: int,
+    draft_pool: StagingRows,
+    draft_n: int,
+) -> tuple[list[int], list[int], bool] | None:
+    """Allocate ``target_n`` target rows and ``draft_n`` draft rows, preferring
+    numerically disjoint IDs so Raiden ``dst_window_blocks`` is not bypassed.
+
+    Returns ``None`` if either pool lacks enough free rows. Otherwise returns
+    ``(target_rows, draft_rows, is_disjoint)``: achieves exact disjointness
+    whenever ``|T| >= target_n and |D| >= draft_n and |T | D| >= target_n + draft_n``
+    by drawing target rows from ``T \\ D`` before ``T & D``, and falls back to
+    standard (possibly overlapping) allocation with ``is_disjoint=False`` when
+    disjointness is impossible so callers never deadlock under quarantine.
+    """
+    assert 0 < target_n <= target_pool.num_rows, (target_n, target_pool.num_rows)
+    assert 0 < draft_n <= draft_pool.num_rows, (draft_n, draft_pool.num_rows)
+    if target_n > target_pool.num_free or draft_n > draft_pool.num_free:
+        return None
+    d_free_set = set(draft_pool._free)
+    t_only = [r for r in target_pool._free if r not in d_free_set]
+    if len(t_only) + len(draft_pool._free) >= target_n + draft_n:
+        if len(t_only) >= target_n:
+            taken_t = t_only[-target_n:][::-1]
+        else:
+            need_shared = target_n - len(t_only)
+            shared = [r for r in target_pool._free if r in d_free_set]
+            taken_t = t_only[::-1] + shared[-need_shared:][::-1]
+        taken_t_set = set(taken_t)
+        d_avail = [r for r in draft_pool._free if r not in taken_t_set]
+        taken_d = d_avail[-draft_n:][::-1]
+        taken_d_set = set(taken_d)
+        target_pool._free = [r for r in target_pool._free if r not in taken_t_set]
+        target_pool._taken.update(taken_t)
+        draft_pool._free = [r for r in draft_pool._free if r not in taken_d_set]
+        draft_pool._taken.update(taken_d)
+        return taken_t, taken_d, True
+    taken_t_fb = target_pool.take(target_n)
+    taken_d_fb = draft_pool.take(draft_n)
+    assert taken_t_fb is not None and taken_d_fb is not None
+    return taken_t_fb, taken_d_fb, False
+
+
 class PackedStage3StagingController:
     """Worker-side 1-storage packed Stage-3 staging lifecycle controller.
 
@@ -513,11 +557,27 @@ class PackedStage3StagingController:
         small_lane_rows: int = 0,
         small_lane_max_pages: int = 0,
         all_gather: ShmObjectAllGather | None = None,
+        dst_window_blocks: int = 0,
+        load_srpt_credit_pages: int = 0,
+        load_wire_cap_pages: int = 0,
+        load_srpt_max_wait_s: float = 0.5,
     ) -> None:
         if chunk_max <= 0:
             raise ValueError(f"chunk_max must be positive, got {chunk_max}")
         if slice_pages < 0:
             raise ValueError(f"slice_pages must be non-negative, got {slice_pages}")
+        if dst_window_blocks < 0:
+            raise ValueError(
+                f"dst_window_blocks must be non-negative, got {dst_window_blocks}"
+            )
+        if load_srpt_credit_pages < 0 or load_wire_cap_pages < 0:
+            raise ValueError(
+                "load_srpt_credit_pages and load_wire_cap_pages must be non-negative"
+            )
+        if load_srpt_max_wait_s < 0:
+            raise ValueError(
+                f"load_srpt_max_wait_s must be non-negative, got {load_srpt_max_wait_s}"
+            )
         if small_lane_rows < 0 or small_lane_max_pages < 0:
             raise ValueError(
                 "small_lane_rows and small_lane_max_pages must be non-negative"
@@ -616,10 +676,34 @@ class PackedStage3StagingController:
         # native terminal: req_id -> (dst_rows, reclaim_at_unix_s).
         self.quarantined: dict[str, tuple[list[int], float]] = {}
         self.draft_quarantined: dict[str, tuple[list[int], float]] = {}
-        # Rank-0 owned backoff and deadline tracking for unarmed packed loads
-        # re-queued after a pre-arm "Missing producer block registration" reply.
+        # Producer-side quarantine for failed sends whose sibling sub-plans may
+        # still be in flight: req_id -> (src_rows, reclaim_at_unix_s).
+        self.send_quarantined: dict[str, tuple[list[int], float]] = {}
+        self.draft_send_quarantined: dict[str, tuple[list[int], float]] = {}
+        # Consumer-side Raiden sub-transfer windowing & SRPT admission config.
+        self.dst_window_blocks = int(dst_window_blocks)
+        if (
+            self.dst_window_blocks > 0
+            and self.draft_rows is not None
+            and not self.draft_rows._taken
+        ):
+            # Pop draft rows from the high end so target (low) and draft (high)
+            # are naturally disjoint without modifying StagingRows itself.
+            self.draft_rows._free.reverse()
+        self.load_srpt_credit_pages = int(load_srpt_credit_pages)
+        self.load_wire_cap_pages = int(load_wire_cap_pages)
+        self.load_srpt_max_wait_s = float(load_srpt_max_wait_s)
+        # Consumer loads allocated with disjoint target/draft IDs eligible for
+        # Raiden dst_window_blocks chaining (deterministic across all TP ranks).
+        self.windowed_reqs: set[str] = set()
+        self._window_disjoint_fallbacks = 0
+        # Rank-0 owned backoff, deadline, and SRPT fairness tracking.
         self._retry_not_before: dict[str, float] = {}
         self._retry_deadlines: dict[str, float] = {}
+        self._retried_loads: set[str] = set()
+        self._load_enqueued_at: dict[str, float] = {}
+        self._load_bypass_pages: dict[str, int] = {}
+        self._load_dispatched_at: dict[str, float] = {}
 
     @property
     def has_draft_swa(self) -> bool:
@@ -687,6 +771,10 @@ class PackedStage3StagingController:
         synchronize_tensors(tensors, wait=False)
         return record_fence_event()
 
+    @property
+    def has_send_quarantine(self) -> bool:
+        return bool(self.send_quarantined or self.draft_send_quarantined)
+
     def release_send_rows(self, req_id: str) -> None:
         rows = self.send_rows.pop(req_id, None)
         if rows is not None:
@@ -694,6 +782,56 @@ class PackedStage3StagingController:
         draft_rows = self.draft_send_rows.pop(req_id, None)
         if draft_rows is not None and self.draft_rows is not None:
             self._give_draft_send_rows(draft_rows)
+
+    def quarantine_send_rows(self, req_id: str, reclaim_delay_s: float) -> None:
+        """Hold failed producer send rows until registry TTL + pull timeout
+        so any late sibling sub-plan cannot read overwritten staging data."""
+        reclaim_at = time.time() + max(float(reclaim_delay_s), 0.0)
+        rows = self.send_rows.pop(req_id, None)
+        draft_rows = self.draft_send_rows.pop(req_id, None)
+        if rows is not None:
+            self.send_quarantined[req_id] = (rows, reclaim_at)
+        if draft_rows is not None and self.draft_rows is not None:
+            self.draft_send_quarantined[req_id] = (draft_rows, reclaim_at)
+        if rows is not None or draft_rows is not None:
+            logger.warning(
+                "Quarantining %d target (+%d draft) producer Stage-3 packed "
+                "staging rows for req_id=%s for %.0fs after sender transfer failure",
+                len(rows) if rows is not None else 0,
+                len(draft_rows) if draft_rows is not None else 0,
+                req_id,
+                reclaim_delay_s,
+            )
+
+    def reclaim_expired_send_quarantine(self) -> None:
+        """Return quarantined producer send rows once their reclaim window elapses."""
+        if not self.send_quarantined and not self.draft_send_quarantined:
+            return
+        now = time.time()
+        reclaimed = 0
+        for req_id in list(self.send_quarantined):
+            rows, reclaim_at = self.send_quarantined[req_id]
+            if now < reclaim_at:
+                continue
+            del self.send_quarantined[req_id]
+            self._give_send_rows(rows)
+            reclaimed += len(rows)
+        draft_reclaimed = 0
+        if self.draft_rows is not None:
+            for req_id in list(self.draft_send_quarantined):
+                d_rows, reclaim_at = self.draft_send_quarantined[req_id]
+                if now < reclaim_at:
+                    continue
+                del self.draft_send_quarantined[req_id]
+                self._give_draft_send_rows(d_rows)
+                draft_reclaimed += len(d_rows)
+        if reclaimed or draft_reclaimed:
+            logger.info(
+                "Reclaimed %d target (+%d draft) quarantined producer Stage-3 "
+                "packed staging rows after failure hold",
+                reclaimed,
+                draft_reclaimed,
+            )
 
     def return_unregistered_send_rows(
         self, src_rows: Sequence[int], pool_spans: Sequence[PoolSpanRegistration]
@@ -1087,6 +1225,7 @@ class PackedStage3StagingController:
         registration referencing ``src_rows``; any subsequent unattempted batch
         rows are always returned to ``self.rows``.
         """
+        self.reclaim_expired_send_quarantine()
         if not self.has_pending_sends:
             return
         logical_block_tokens = page_tokens * src_dcp_size
@@ -1268,6 +1407,8 @@ class PackedStage3StagingController:
         ):
             return False
         self.pending_loads.append((req_id, req_meta, synchronous))
+        self._load_enqueued_at.setdefault(req_id, time.time())
+        self._load_bypass_pages.setdefault(req_id, 0)
         return True
 
     def mark_local_retired(self, req_id: str) -> None:
@@ -1275,9 +1416,12 @@ class PackedStage3StagingController:
             self.local_retired.setdefault(req_id, True)
 
     def clear_retry_tracking(self, req_id: str) -> None:
-        """Drop rank-0 retry backoff/deadline bookkeeping for ``req_id``."""
+        """Drop rank-0 retry backoff/deadline and SRPT bookkeeping for ``req_id``."""
         self._retry_not_before.pop(req_id, None)
         self._retry_deadlines.pop(req_id, None)
+        self._retried_loads.discard(req_id)
+        self._load_enqueued_at.pop(req_id, None)
+        self._load_bypass_pages.pop(req_id, None)
 
     def requeue_unarmed_load(
         self,
@@ -1311,11 +1455,23 @@ class PackedStage3StagingController:
         self.draft_local_offsets.pop(req_id, None)
         self.local_retired.pop(req_id, None)
         self.rank_retirements.pop(req_id, None)
+        self.windowed_reqs.discard(req_id)
+        self._load_dispatched_at.pop(req_id, None)
         if release_rows:
             self.rows.give(dst_rows)
             if draft_dst_rows is not None and self.draft_rows is not None:
                 self.draft_rows.give(draft_dst_rows)
         self.pending_loads.append((req_id, req_meta, synchronous))
+        self._retried_loads.add(req_id)
+        now = time.time()
+        # Restart the wait-age clock at each re-queue (after backoff) so
+        # repeatedly failing unregistered loads do not trip the age guard,
+        # while a retried load genuinely starved behind smaller loads ages out
+        # and is rescued before hitting its 30s deadline.
+        self._load_enqueued_at[req_id] = (
+            max(now, float(not_before)) if not_before > 0.0 else now
+        )
+        self._load_bypass_pages[req_id] = 0
         if not_before > 0.0:
             self._retry_not_before[req_id] = not_before
         else:
@@ -1423,6 +1579,8 @@ class PackedStage3StagingController:
             draft_dst_rows = self.draft_recv_rows.pop(req_id, None)
             self.draft_local_offsets.pop(req_id, None)
             self.unpacked_reqs.discard(req_id)
+            self.windowed_reqs.discard(req_id)
+            self._load_dispatched_at.pop(req_id, None)
             if dst_rows is None:
                 continue
             if all(reports.values()):
@@ -1439,7 +1597,7 @@ class PackedStage3StagingController:
                 logger.warning(
                     "Quarantining %d target (+%d draft) Stage-3 packed staging "
                     "rows for req_id=%s for %.0fs after uncertain Stage-3 "
-                    "timeout without native terminal",
+                    "timeout or windowed transfer failure",
                     len(dst_rows),
                     len(draft_dst_rows) if draft_dst_rows is not None else 0,
                     req_id,
@@ -1553,7 +1711,11 @@ class PackedStage3StagingController:
                 and req_id not in self.unpacked_reqs
                 and req_id not in self.local_retired
             ):
-                self.local_retired[req_id] = req_id not in expired_uncertain
+                # Quarantine windowed loads on any native failure so a late
+                # sibling sub-plan H2D cannot overwrite reused staging rows.
+                self.local_retired[req_id] = (
+                    req_id not in expired_uncertain and req_id not in self.windowed_reqs
+                )
 
     def drain_pending_loads(
         self,
@@ -1611,7 +1773,52 @@ class PackedStage3StagingController:
                     len(rows) for rows, _ in self.draft_quarantined.values()
                 )
                 usable_draft_capacity = self.draft_num_rows - draft_quarantined_rows
-            for req_id, req_meta, _ in self.pending_loads:
+
+            def _alloc_rows(
+                need: int, wants_draft: bool, draft_need: int, req_id: str
+            ) -> tuple[list[int], list[int] | None] | None:
+                if (
+                    wants_draft
+                    and self.dst_window_blocks > 0
+                    and need > self.dst_window_blocks
+                ):
+                    assert self.draft_rows is not None
+                    pair = take_disjoint_pair(
+                        self.rows, need, self.draft_rows, draft_need
+                    )
+                    if pair is None:
+                        return None
+                    dst_rows, draft_dst_rows, is_disjoint = pair
+                    if not is_disjoint:
+                        self._window_disjoint_fallbacks += 1
+                        if (
+                            self._window_disjoint_fallbacks
+                            & (self._window_disjoint_fallbacks - 1)
+                        ) == 0:
+                            logger.warning(
+                                "Stage-3 dst_window_blocks disjoint draft row "
+                                "fallback #%d for req_id=%s (need=%d, draft=%d); "
+                                "omitting windowing for this request",
+                                self._window_disjoint_fallbacks,
+                                req_id,
+                                need,
+                                draft_need,
+                            )
+                    return dst_rows, draft_dst_rows
+                dst_rows = self.rows.take(need)
+                if dst_rows is None:
+                    return None
+                draft_dst_rows: list[int] | None = None
+                if wants_draft:
+                    assert self.draft_rows is not None
+                    draft_dst_rows = self.draft_rows.take(draft_need)
+                    if draft_dst_rows is None:
+                        self.rows.give(dst_rows)
+                        return None
+                return dst_rows, draft_dst_rows
+
+            eligible: list[tuple[int, str, int, bool, int, int, bool]] = []
+            for fifo_idx, (req_id, req_meta, _) in enumerate(self.pending_loads):
                 if req_id in skip_set:
                     continue
                 if self._retry_not_before.get(req_id, 0.0) > now:
@@ -1646,17 +1853,106 @@ class PackedStage3StagingController:
                     # queue cannot wedge indefinitely.
                     unschedulable_list.append(req_id)
                     continue
-                dst_rows = self.rows.take(need)
-                if dst_rows is None:
-                    break
-                draft_dst_rows: list[int] | None = None
-                if wants_draft:
-                    assert self.draft_rows is not None
-                    draft_dst_rows = self.draft_rows.take(draft_need)
-                    if draft_dst_rows is None:
-                        self.rows.give(dst_rows)
+                eligible.append(
+                    (
+                        fifo_idx,
+                        req_id,
+                        need,
+                        wants_draft,
+                        draft_need,
+                        draft_offset,
+                        req_id in self._retried_loads,
+                    )
+                )
+
+            if self.load_srpt_credit_pages <= 0 and self.load_wire_cap_pages <= 0:
+                for (
+                    _,
+                    req_id,
+                    need,
+                    wants_draft,
+                    draft_need,
+                    draft_offset,
+                    _,
+                ) in eligible:
+                    alloc = _alloc_rows(need, wants_draft, draft_need, req_id)
+                    if alloc is None:
                         break
-                allocated_list.append((req_id, dst_rows, draft_dst_rows, draft_offset))
+                    dst_rows, draft_dst_rows = alloc
+                    allocated_list.append(
+                        (req_id, dst_rows, draft_dst_rows, draft_offset)
+                    )
+            else:
+                # Count only wire-active pages (excluding already landed/retired
+                # loads awaiting TP retirement sync, and stalled transfers past
+                # wire_stale_s so one stuck large load cannot freeze the cap for
+                # the entire pull timeout).
+                wire_stale_s = max(self.load_srpt_max_wait_s * 4.0, 2.0)
+                wire_inflight = sum(
+                    len(self.recv_rows[rid])
+                    for rid in self.pending_local_active_loads(tp_rank)
+                    if (now - self._load_dispatched_at.get(rid, now)) < wire_stale_s
+                )
+                while eligible:
+                    if (
+                        self.load_wire_cap_pages > 0
+                        and wire_inflight >= self.load_wire_cap_pages
+                    ):
+                        break
+                    if self.load_srpt_credit_pages > 0:
+                        urgent = next(
+                            (
+                                e
+                                for e in eligible
+                                if (
+                                    now - self._load_enqueued_at.get(e[1], now)
+                                    >= self.load_srpt_max_wait_s
+                                )
+                                or (
+                                    not e[6]
+                                    and self._load_bypass_pages.get(e[1], 0)
+                                    >= self.load_srpt_credit_pages
+                                )
+                            ),
+                            None,
+                        )
+                        is_urgent = urgent is not None
+                        if is_urgent:
+                            assert urgent is not None
+                            chosen = urgent
+                        else:
+                            chosen = min(eligible, key=lambda e: (e[2], e[0]))
+                    else:
+                        chosen = eligible[0]
+                        is_urgent = True
+                    (
+                        chosen_fifo,
+                        req_id,
+                        need,
+                        wants_draft,
+                        draft_need,
+                        draft_offset,
+                        _,
+                    ) = chosen
+                    alloc = _alloc_rows(need, wants_draft, draft_need, req_id)
+                    if alloc is None:
+                        if is_urgent or self.rows.num_free < need:
+                            break
+                        eligible.remove(chosen)
+                        continue
+                    dst_rows, draft_dst_rows = alloc
+                    allocated_list.append(
+                        (req_id, dst_rows, draft_dst_rows, draft_offset)
+                    )
+                    eligible.remove(chosen)
+                    wire_inflight += need
+                    if self.load_srpt_credit_pages > 0:
+                        for other in eligible:
+                            if not other[6] and other[0] < chosen_fifo:
+                                other_id = other[1]
+                                self._load_bypass_pages[other_id] = (
+                                    self._load_bypass_pages.get(other_id, 0) + need
+                                )
             decisions = (aborted_list, unschedulable_list, expired_list, allocated_list)
         if tp_group is not None:
             decisions = tp_group.broadcast_object(decisions, src=0)
@@ -1702,9 +1998,16 @@ class PackedStage3StagingController:
             )
             self.clear_retry_tracking(req_id)
             self.recv_rows[req_id] = list(dst_rows)
+            self._load_dispatched_at[req_id] = time.time()
             if draft_dst_rows is not None:
                 self.draft_recv_rows[req_id] = list(draft_dst_rows)
                 self.draft_local_offsets[req_id] = int(draft_offset)
+            if (
+                self.dst_window_blocks > 0
+                and len(dst_rows) > self.dst_window_blocks
+                and (draft_dst_rows is None or set(dst_rows).isdisjoint(draft_dst_rows))
+            ):
+                self.windowed_reqs.add(req_id)
             on_dispatch(req_id, req_meta, list(dst_rows), synchronous)
             dispatched.add(req_id)
         return dispatched

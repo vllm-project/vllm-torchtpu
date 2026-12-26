@@ -988,6 +988,30 @@ def _prefix_aware_load_enabled() -> bool:
     return _prefix_aware_load_requested() and _prefix_aware_load_supported()
 
 
+# Raiden ReshardCoordinator sub-plan chain dispatch upper bound:
+# kDefaultChainBudget (170s) + 2 * kWorkerRpcTimeout (2 * 60s) = 290s
+# (see third_party/tpu_raiden/tpu_sync/kv_cache/reshard/reshard_coordinator.h).
+# LookupAndClaim refreshes registration.expires_at on each chained sub-plan, so
+# windowed failure quarantine must outlast chain dispatch + pull timeout.
+_STAGE3_WINDOWED_CHAIN_MAX_DISPATCH_S = 290.0
+
+
+@lru_cache(maxsize=1)
+def _dst_window_blocks_supported() -> bool:
+    """Whether the installed reshard client supports ``dst_window_blocks``."""
+    try:
+        from tpu_sync.api.torch import reshard_client as _reshard_client
+
+        return bool(_reshard_client.SUPPORTS_DST_WINDOW_BLOCKS)
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(
+            "Could not probe tpu-sync dst_window_blocks support; Stage-3 "
+            "sub-transfer windowing disabled: %s",
+            exc,
+        )
+        return False
+
+
 def _use_raiden_connector(vllm_config: VllmConfig) -> bool:
     return _extra_uses_raiden_connector(_get_extra_config(vllm_config))
 
@@ -3204,6 +3228,7 @@ class TPURaidenConnectorWorker:
         # receiver later. Native terminals arriving first are parked here.
         self._stage3_inflight_submits: set[str] = set()
         self._stage3_deferred_native_failures: dict[str, bool] = {}
+        self._stage3_failed_send_quarantine: set[str] = set()
         self._done_sending: set[str] = set()
         self._done_recving: set[str] = set()
         self._failed_recving: set[str] = set()
@@ -4063,6 +4088,19 @@ class TPURaidenConnectorWorker:
                 # small lane halves effective capacity for normal traffic while
                 # leaving the 1,024-row large lane mostly idle.
                 small_lane_rows, small_lane_max_pages = (0, 0)
+                requested_window = (
+                    0 if self.is_producer else dist_utils.get_stage3_dst_window_blocks()
+                )
+                if requested_window > 0 and not _dst_window_blocks_supported():
+                    logger.warning(
+                        "TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS=%d requested, "
+                        "but installed tpu-sync lacks SUPPORTS_DST_WINDOW_BLOCKS; "
+                        "disabling windowing",
+                        requested_window,
+                    )
+                    effective_window = 0
+                else:
+                    effective_window = requested_window
                 self._stage3_packed = PackedStage3StagingController(
                     tag=rpm.TAG_MM3_PACKED,
                     staging=target_staging,
@@ -4080,6 +4118,18 @@ class TPURaidenConnectorWorker:
                     small_lane_rows=small_lane_rows,
                     small_lane_max_pages=small_lane_max_pages,
                     all_gather=self._stage3_all_gather,
+                    dst_window_blocks=effective_window,
+                    load_srpt_credit_pages=(
+                        0
+                        if self.is_producer
+                        else dist_utils.get_stage3_load_srpt_credit_pages()
+                    ),
+                    load_wire_cap_pages=(
+                        0
+                        if self.is_producer
+                        else dist_utils.get_stage3_load_wire_cap_pages()
+                    ),
+                    load_srpt_max_wait_s=dist_utils.get_stage3_load_srpt_max_wait_s(),
                 )
             else:
                 raw_pools = [
@@ -4129,6 +4179,19 @@ class TPURaidenConnectorWorker:
                 self._stage3_raw_manifest = raw_manifest
                 # Unified single-lane FIFO (see draft-coupled branch above).
                 small_lane_rows, small_lane_max_pages = (0, 0)
+                requested_window = (
+                    0 if self.is_producer else dist_utils.get_stage3_dst_window_blocks()
+                )
+                if requested_window > 0 and not _dst_window_blocks_supported():
+                    logger.warning(
+                        "TPU_RAIDEN_STAGE3_DST_WINDOW_BLOCKS=%d requested, "
+                        "but installed tpu-sync lacks SUPPORTS_DST_WINDOW_BLOCKS; "
+                        "disabling windowing",
+                        requested_window,
+                    )
+                    effective_window = 0
+                else:
+                    effective_window = requested_window
                 self._stage3_packed = PackedStage3StagingController(
                     tag=rpm.TAG_MM3_PACKED,
                     staging=staging,
@@ -4137,6 +4200,18 @@ class TPURaidenConnectorWorker:
                     small_lane_rows=small_lane_rows,
                     small_lane_max_pages=small_lane_max_pages,
                     all_gather=self._stage3_all_gather,
+                    dst_window_blocks=effective_window,
+                    load_srpt_credit_pages=(
+                        0
+                        if self.is_producer
+                        else dist_utils.get_stage3_load_srpt_credit_pages()
+                    ),
+                    load_wire_cap_pages=(
+                        0
+                        if self.is_producer
+                        else dist_utils.get_stage3_load_wire_cap_pages()
+                    ),
+                    load_srpt_max_wait_s=dist_utils.get_stage3_load_srpt_max_wait_s(),
                 )
         else:
             manifest = raw_manifest
@@ -6038,9 +6113,19 @@ class TPURaidenConnectorWorker:
         )
 
     def _stage3_packed_reclaim_delay_s(self) -> float:
-        return float(dist_utils.get_raiden_registry_ttl_s()) + float(
-            dist_utils.get_p2p_wait_pull_timeout()
+        registry_ttl_s = float(dist_utils.get_raiden_registry_ttl_s())
+        pull_timeout_s = float(dist_utils.get_p2p_wait_pull_timeout())
+        windowed = (
+            dist_utils.get_stage3_dst_window_blocks() > 0
+            if self.is_producer
+            else (
+                self._stage3_packed is not None
+                and self._stage3_packed.dst_window_blocks > 0
+            )
         )
+        if windowed:
+            registry_ttl_s = max(registry_ttl_s, _STAGE3_WINDOWED_CHAIN_MAX_DISPATCH_S)
+        return registry_ttl_s + pull_timeout_s
 
     def _drain_stage3_packed_pending_loads(
         self,
@@ -6658,6 +6743,30 @@ class TPURaidenConnectorWorker:
             dst_counts,
             per_tag_skips if skip_tokens > 0 else None,
         )
+
+    def _stage3_dst_window_blocks_kwarg(
+        self,
+        destination_req_id: str,
+        transfer_tags: Sequence[str],
+        dst_counts: Sequence[int],
+    ) -> dict[str, Any]:
+        """Build optional per-tag ``dst_window_blocks`` kwarg aligned 1:1 with
+        ``transfer_tags`` for packed Stage-3 consumer loads."""
+        packed = self._stage3_packed
+        if (
+            packed is None
+            or packed.dst_window_blocks <= 0
+            or destination_req_id not in packed.windowed_reqs
+        ):
+            return {}
+        window = packed.dst_window_blocks
+        windows = [
+            window if tag == packed.tag and count > window else 0
+            for tag, count in zip(transfer_tags, dst_counts)
+        ]
+        if not any(windows):
+            return {}
+        return {"dst_window_blocks": windows}
 
     def _stage3_dst_skip_bytes(
         self,
@@ -8300,6 +8409,9 @@ class TPURaidenConnectorWorker:
                 fa_skip_bytes, clip_kwargs = self._stage3_dst_skip_bytes(
                     skip_tokens, transfer_tags, fa_tag_count
                 )
+            window_kwargs = self._stage3_dst_window_blocks_kwarg(
+                destination_req_id, transfer_tags, dst_counts
+            )
             dst_mem_type = self._raiden_hbm_memory_type()
         except Exception as exc:  # pylint: disable=broad-except
             # Local staging failed before any controller contact, so no
@@ -8338,6 +8450,7 @@ class TPURaidenConnectorWorker:
                 transfer_pool_tags=transfer_tags,
                 dst_block_counts=dst_counts,
                 **clip_kwargs,
+                **window_kwargs,
             ),
             retry_inline=pending.defer_deadline is None or synchronous,
         )
@@ -8978,6 +9091,9 @@ class TPURaidenConnectorWorker:
                 fa_skip_bytes, clip_kwargs = self._stage3_dst_skip_bytes(
                     skip_tokens, transfer_tags, fa_tag_count
                 )
+            window_kwargs = self._stage3_dst_window_blocks_kwarg(
+                destination_req_id, transfer_tags, dst_counts
+            )
             dst_mem_type = self._raiden_hbm_memory_type()
             start_submit = time.perf_counter()
             controller_contacted = True
@@ -9000,6 +9116,7 @@ class TPURaidenConnectorWorker:
                 transfer_pool_tags=transfer_tags,
                 dst_block_counts=dst_counts,
                 **clip_kwargs,
+                **window_kwargs,
             )
             submit_ms = (time.perf_counter() - start_submit) * 1000
             if accepted is not True:
@@ -9467,6 +9584,8 @@ class TPURaidenConnectorWorker:
         if self.is_producer and self._raiden_stage3_enabled():
             for req_id in wire_done_sending | wire_sender_failures:
                 self._stage3_terminal_cleanup[req_id] = True
+            if dist_utils.get_stage3_dst_window_blocks() > 0:
+                self._stage3_failed_send_quarantine.update(wire_sender_failures)
             for req_id in wire_cancelled_sends:
                 self._stage3_terminal_cleanup[req_id] = False
         if (
@@ -9483,6 +9602,7 @@ class TPURaidenConnectorWorker:
                 registration = self._stage3_registered_sends.get(req_id)
                 if registration is None:
                     self._stage3_terminal_cleanup.pop(req_id, None)
+                    self._stage3_failed_send_quarantine.discard(req_id)
                     continue
                 # Do not retire D5 state on request finish/submission. Only the
                 # manager's real transfer completion may force-release it. An
@@ -9516,12 +9636,27 @@ class TPURaidenConnectorWorker:
                 self._stage3_status_probe_at.pop(req_id, None)
                 self._stage3_sibling_fast_probed.discard(req_id)
                 del self._stage3_terminal_cleanup[req_id]
+                failed_send = req_id in self._stage3_failed_send_quarantine
+                self._stage3_failed_send_quarantine.discard(req_id)
                 if self._stage3_packed is not None:
-                    self._stage3_packed.release_send_rows(req_id)
+                    if failed_send:
+                        self._stage3_packed.quarantine_send_rows(
+                            req_id, self._stage3_packed_reclaim_delay_s()
+                        )
+                    else:
+                        self._stage3_packed.release_send_rows(req_id)
             if (
                 self._stage3_packed is not None
                 and self._stage3_packed.has_pending_sends
             ):
+                self._drain_stage3_packed_pending_sends()
+        if (
+            self.is_producer
+            and self._stage3_packed is not None
+            and self._stage3_packed.has_send_quarantine
+        ):
+            self._stage3_packed.reclaim_expired_send_quarantine()
+            if self._stage3_packed.has_pending_sends:
                 self._drain_stage3_packed_pending_sends()
 
     def get_block_ids_with_load_errors(self) -> set[int]:
