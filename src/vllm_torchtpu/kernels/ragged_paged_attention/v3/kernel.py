@@ -874,6 +874,29 @@ def _ragged_paged_attention_kernel_loop(
         bkv_update_ids_ref[bkv_sem_idx + 3 * n] = block_p_start
         _update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz, block_p_start)
 
+    def start_update_decode_token(seq_idx, bkv_sem_idx, offset, block_p_start):
+        # start_update_kv_cache for a decode row's one new token: a single row of one
+        # page, so one DMA and no page loop (_update_kv_cache's one-page case, whose
+        # wait it shares).
+        n = num_bkv_bufs
+        bkv_update_ids_ref[bkv_sem_idx] = seq_idx
+        bkv_update_ids_ref[bkv_sem_idx + n] = offset
+        bkv_update_ids_ref[bkv_sem_idx + 2 * n] = 1
+        bkv_update_ids_ref[bkv_sem_idx + 3 * n] = block_p_start
+        cache_hbm_shape = updated_kv_cache_hbm_ref.shape
+        cache_hbm_ref = updated_kv_cache_hbm_ref.reshape(
+            cache_hbm_shape[0] * cache_hbm_shape[1], *cache_hbm_shape[2:]
+        )
+        page = page_indices_ref[seq_idx * pages_per_seq + offset // page_size]
+        _async_copy(
+            bkv_x2_ref.at[bkv_sem_idx, :, :num_kv_heads_x2_per_kv_packing].at[
+                pl.ds(offset - block_p_start * page_size, 1)
+            ],
+            cache_hbm_ref.at[pl.ds(page * page_size + offset % page_size, 1)],
+            sems.at[3, bkv_sem_idx],
+            wait=False,
+        )
+
     def wait_update_kv_cache(bkv_sem_idx):
         n = num_bkv_bufs
         update_sz = bkv_update_ids_ref[bkv_sem_idx + 2 * n]
@@ -1559,9 +1582,10 @@ def _ragged_paged_attention_kernel_loop(
                 buf, jnp.minimum(kv_lens_ref[s] - first_p * page_size, bkv_sz)
             )
 
-            @pl.when(update_sz > 0)
-            def _(s=s, buf=buf, offset=offset, update_sz=update_sz, first_p=first_p):
-                start_update_kv_cache(s, buf, offset, update_sz, first_p)
+            if not skip_kv_update:
+                # A decode row has one query token (see decode_qo_copy) and a row of
+                # one block holds it, so update_sz is 1.
+                start_update_decode_token(s, buf, offset, first_p)
 
         # The first row's K is transposed by the MXU, the second's by the XLU, so the
         # two units' transposes run side by side.
