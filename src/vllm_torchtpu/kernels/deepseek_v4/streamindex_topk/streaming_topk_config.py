@@ -27,7 +27,8 @@ STREAMING_TOPK_CONFIG = {
     (7, width, 512): StreamingTopKConfig(4, 8, True)
     for width in (16384, 32768, 49408, 98816)
 } | {
-    # GLM-5.2 1M-context prefill tiles: unrolling only reschedules the scan
+    # GLM-5.2/5.4 prefill tiles (64K..1M): unrolling only reschedules the scan
     # loops, so the selected IDs and their order match the default config.
-    (7, 1048576, 2048): StreamingTopKConfig(4, 4, False),
+    (7, width, 2048): StreamingTopKConfig(4, 4, False)
+    for width in (65536, 131072, 262144, 524288, 1048576)
 }
