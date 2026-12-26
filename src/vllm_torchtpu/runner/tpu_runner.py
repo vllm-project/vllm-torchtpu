@@ -1618,9 +1618,13 @@ class TPUModelRunner(GPUModelRunner):
         the step's forward; a no-op otherwise."""
         if not has_kv_transfer_group():
             return
-        submit = getattr(get_kv_transfer_group(), "submit_deferred_loads", None)
-        if submit is not None:
-            submit()
+        from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
+            SupportsDeferredKVLoads,
+        )
+
+        connector = get_kv_transfer_group()
+        if isinstance(connector, SupportsDeferredKVLoads):
+            connector.submit_deferred_loads()
 
     def maybe_wait_for_kv_save(self, nan_check: KVSaveNanCheck | None = None) -> None:
         if has_kv_transfer_group():

@@ -202,12 +202,24 @@ class TestTPUMultiConnectorRegisterRunner:
 
 
 class TestTPUMultiConnectorSubmitDeferredLoads:
-    def test_submit_deferred_loads_reaches_supporting_children(self):
-        connector = _build()
+    @pytest.mark.parametrize(
+        "children",
+        [
+            ("_FakeRaidenChild", "_FakeOffloadChild"),
+            ("_FakeOffloadChild", "_FakeRaidenChild"),
+            ("_FakeRaidenChild", "_FakeRaidenChild"),
+        ],
+    )
+    def test_submit_deferred_loads_reaches_supporting_children(self, children):
+        connector = TPUMultiConnector(
+            _make_vllm_config(children=children), KVConnectorRole.WORKER, MagicMock()
+        )
         connector.submit_deferred_loads()
-        raiden, offload = connector._connectors
-        assert raiden.deferred_submits == 1
-        assert not hasattr(offload, "submit_deferred_loads")
+        for child in connector._connectors:
+            if isinstance(child, _FakeRaidenChild):
+                assert child.deferred_submits == 1
+            else:
+                assert not hasattr(child, "submit_deferred_loads")
 
 
 def test_failed_load_group_index_reaches_child_connector():
