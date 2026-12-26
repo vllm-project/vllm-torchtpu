@@ -70,6 +70,7 @@ if TYPE_CHECKING:
 
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu import pd_prompt_ids
 from vllm_torchtpu.distributed.kv_transfer import kv_scatter
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     P_SIDE_DROPPED_TOKEN,
@@ -2740,7 +2741,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
                     uuid,
                 )
             self._stage3_finished_sends.move_to_end(request.request_id)
-            return True, dict(params)
+            return True, self._with_forwarded_prompt_ids(request, params)
 
         # Never evict an in-flight UUID merely to satisfy a memory bound: a
         # delayed duplicate callback could otherwise mint a conflicting UUID
@@ -2809,7 +2810,34 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             len(normalized_ids),
             controller_address,
         )
-        return True, params
+        return True, self._with_forwarded_prompt_ids(request, params)
+
+    @staticmethod
+    def _with_forwarded_prompt_ids(
+        request: "Request", params: dict[str, Any]
+    ) -> dict[str, Any]:
+        """A copy of ``params`` that also carries the whole prompt's ids for
+        the decode (VLLM_TPU_PD_FORWARD_PROMPT_IDS, pd_prompt_ids.py)."""
+        if not tpu_envs.VLLM_TPU_PD_FORWARD_PROMPT_IDS:
+            return dict(params)
+        ids = request.prompt_token_ids
+        if ids is None:
+            # A prompt_embeds request has no ids: the decode renders it.
+            return dict(params)
+        truncated = bool((request.kv_transfer_params or {}).get("_p_side_truncated"))
+        if truncated:
+            # The handoff dropped the last prompt token; without it on record
+            # (a client's own flag) the decode renders the prompt itself.
+            extra_args = getattr(request.sampling_params, "extra_args", None) or {}
+            dropped = extra_args.get(P_SIDE_DROPPED_TOKEN)
+            if dropped is None:
+                return dict(params)
+            ids = [*ids, dropped]
+        else:
+            packed = getattr(request, "_tpu_packed_prompt", None)
+            if packed is not None and len(packed) == len(ids):
+                ids = packed
+        return {**params, pd_prompt_ids.KEY: pd_prompt_ids.encode(ids)}
 
     def _stage3_skip_send(
         self, request: "Request", reason: str

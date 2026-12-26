@@ -161,6 +161,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE",
     "VLLM_TPU_DP_DECODE_RANK_SLACK",
     "VLLM_TPU_DETOK_PRIME_SUFFIX",
+    "VLLM_TPU_PD_FORWARD_PROMPT_IDS",
     "VLLM_TPU_STREAM_INTERVAL",
     # Engine-core admission of asynchronous KV loads and the host prefix tier's
     # connector wiring: scheduler and connector only.

@@ -249,6 +249,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SEGMENT_TOKENIZE_SHARED_BYTES: int = 1073741824
     VLLM_TPU_SEGMENT_TOKENIZE_SHARED_PREFIXES: bool = False
     VLLM_TPU_DETOK_PRIME_SUFFIX: bool = False
+    VLLM_TPU_PD_FORWARD_PROMPT_IDS: bool = False
     VLLM_TPU_API_SERVER_BALANCE: bool = False
     VLLM_TPU_WORKER_CPU_CORES: int = 0
     VLLM_TPU_WORKER_SERVING_CORE: bool = False
@@ -1721,6 +1722,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the whole prompt (detok_prime_suffix.py). Same text out. A rollout
     # switch: remove it and keep the patch on once serving runs confirm it.
     "VLLM_TPU_DETOK_PRIME_SUFFIX": env_bool("VLLM_TPU_DETOK_PRIME_SUFFIX"),
+    # P/D: the prefill forwards its prompt ids to the decode (pd_prompt_ids.py).
+    "VLLM_TPU_PD_FORWARD_PROMPT_IDS": env_bool("VLLM_TPU_PD_FORWARD_PROMPT_IDS"),
     # API servers: each listens on its own SO_REUSEPORT socket and closes
     # every connection after its response, so requests spread evenly over
     # the API server processes (api_server_balance.py).

@@ -165,6 +165,9 @@ PATCHES = (
     Patch("vllm_torchtpu.segment_tokenize:patch_renderer_segment_tokenize", _ACTIVE),
     # API-server first-token detokenization (VLLM_TPU_DETOK_PRIME_SUFFIX).
     Patch("vllm_torchtpu.detok_prime_suffix:patch_detokenizer_prime_suffix", _ACTIVE),
+    # P/D decode API server: prompt ids forwarded by the prefill
+    # (VLLM_TPU_PD_FORWARD_PROMPT_IDS).
+    Patch("vllm_torchtpu.pd_prompt_ids:patch_reused_prompt_token_ids", _ACTIVE),
     # Requests spread over the API servers (VLLM_TPU_API_SERVER_BALANCE).
     Patch("vllm_torchtpu.api_server_balance:install_if_enabled", _ACTIVE),
     # API servers: send long ADD prompts packed (VLLM_TPU_PACKED_PROMPT_WIRE).
