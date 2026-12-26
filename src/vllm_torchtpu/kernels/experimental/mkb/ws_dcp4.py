@@ -57,7 +57,7 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.mega_moe import kernel as mk
 from vllm_torchtpu.kernels.experimental.mkb import dcp4_layer, dcp4_stage, ep_layer, indexer_loop, oproj_stage
-from vllm_torchtpu.kernels.experimental.mkb import rotate_stage, stage, ws_period
+from vllm_torchtpu.kernels.experimental.mkb import refswitch, rotate_stage, stage, ws_period
 from vllm_torchtpu.kernels.experimental.mkb import ep_routed as epr
 from vllm_torchtpu.kernels.experimental.mkb.c32_layer import _bytes, hbm_caches
 from vllm_torchtpu.kernels.experimental.mkb.layer import barrier
@@ -85,6 +85,10 @@ def _on(name, default):
     return os.environ.get(name, default) == "1"
 
 
+def _listed(x):
+    return isinstance(x, (list, tuple))
+
+
 def stage_pre_knobs(spec=None):
     """MKB_WSD_STAGE_PRE -> knobs (frozenset of "bar", "nobar", "q")."""
     raw = os.environ.get("MKB_WSD_STAGE_PRE", "") if spec is None else spec
@@ -102,7 +106,8 @@ def ka_scope_ws(spec, t):
 
 
 def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, me, dcp_rank, ep_ops, nxt_ops,
-                 *, period, geom, ep, ar_tab=None, ovl=None, interpret=False, alias_caches=None, negctl=False):
+                 *, period, geom, ep, ar_tab=None, ovl=None, interpret=False, alias_caches=None, negctl=False,
+                 aux_rows=(), valid=None, stage_pre=None, ow_scoped=None, base=None):
     """period.layers c48 / c56 decode layers per rank in one call. plan = prologue.StepPlan (PrologueCfg dcp4,
     index_heads G), meta = (seq_lens, block_tables, cu_q_lens), qkv0 [T, Nq] bf16 the first layer's qkv, res0 [T, H]
     bf16 its residual, cos_sin [T, 64] bf16; qk_tab [L, 11, D] f32, kv / idx [L, ...], sc [L / sc_share, ...] the
@@ -113,7 +118,18 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
     sq [L, 1, Nq] f32); geom a dcp4_layer.Dcp4Geom; ep: ep_layer.EpMoe built with nq = Nq, num_moves 0 and a ka_scope
     without "o" (ka_scope_ws); ar_tab: its AR layout table. negctl (testing only): layer base + 1 reads the KV stack row
     of layer base (a deliberate mutation; the bitwise test must fail).
-    Returns (qkv [T, Nq] of the layer after the last, residual [T, H], kv, idx, sc)."""
+    Served (per-layer) caches: kv / idx lists of the call's layers' own arrays (entry i = layer base + i) and sc the
+    list of their scale page arrays (entry i = layers base + 2 i, base + 2 i + 1; base even): each layer's refs are
+    chosen per DMA (refswitch.SwitchRef), the caches stay where the served ops keep them.
+    aux_rows: layers (lay values) after which the residual stream (the served aux hidden state: Kernel A's qkvn hands
+    the residual) is also written out, in order, as a last output aux [len(aux_rows), T, H] bf16. valid: the step's
+    real row count (i32 scalar): Kernel A's row mask rows < valid (dcp4_layer.ep_tail's mask), None = every row.
+    stage_pre / ow_scoped: MKB_WSD_STAGE_PRE / MKB_WSD_OW_SCOPED for this call (None: the env).
+    base: the call's first layer as a traced i32 scalar (an SMEM operand) instead of the static period.base, so one
+    compiled program serves every call of a step (listed operands only: the stack rows stay static-offset maps of
+    lay; aux_rows then name candidate layers, the aux rows of a call whose layers miss them are left unwritten).
+    Returns (qkv [T, Nq] of the layer after the last, residual [T, H], kv, idx, sc[, aux]) (kv / idx / sc as given:
+    stacks or lists)."""
     g, P = geom, period
     t, d, hl, dcp, gh = g.t, g.d, g.nq_heads, g.dcp, g.g
     nrows = gh * t
@@ -122,11 +138,21 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
     assert plan.num_tokens == t, (plan.num_tokens, t)
     assert plan.fold_src is not None and plan.cand_pos is not None, "prologue: PrologueCfg(dcp4=True, index_heads=G)"
     assert plan.write_fp4 and t % 16 == 0 and t % (8 * g.reps) == 0, t
-    assert ep.geom.num_moves == 0, "ws_dcp4: no redundant experts (moves none)"
-    assert sc.shape[0] * P.sc_share >= kv.shape[0], (sc.shape, kv.shape, P.sc_share)
+    listed = _listed(kv)
+    if listed:
+        assert len(kv) == len(idx) == P.layers and len(sc) * P.sc_share == P.layers and P.base % P.sc_share == 0, (
+            len(kv), len(idx), len(sc), P)
+        kv, idx, sc = list(kv), list(idx), list(sc)
+    else:
+        assert sc.shape[0] * P.sc_share >= kv.shape[0], (sc.shape, kv.shape, P.sc_share)
     alias = interpret if alias_caches is None else alias_caches
     sl, bt, cu = meta
     kv1, idx1, sc1 = kv[0], idx[0], sc[0]
+    n_kv, n_sc = (len(kv), len(sc)) if listed else (1, 1)
+    aux_rows = tuple(int(r) for r in aux_rows)
+    dyn_base = base is not None
+    assert not dyn_base or listed, "base: per-layer (listed) caches only"
+    assert dyn_base or all(P.base <= r < P.base + P.layers for r in aux_rows), (aux_rows, P)
     page = msa.page_size(kv1)
     topk = g.topk
     pages = plan.table.shape[0] // sl.shape[0]
@@ -139,7 +165,7 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
     zt = jnp.zeros((t,), I32)
     k0 = jnp.zeros((t, gh, d), BF16)
     axis = dcp4_stage.lane_axis("x", dcp)
-    wpre = stage_pre_knobs()
+    wpre = stage_pre_knobs(stage_pre)
     nobar = "nobar" in wpre
     pre = frozenset({"bar"} | (wpre & {"q"})) if wpre else frozenset()  # the stage's knobs
     probe = frozenset(x for x in os.environ.get("MKB_WSD_PROBE", "").split("+") if x)
@@ -179,9 +205,24 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
     oform = dcp4_layer.oproj_form(t, hl * d, g.h)
     if oform not in ("split_bf16", "widen_kernel"):
         raise NotImplementedError(f"ws_dcp4: the served o_proj form {oform!r} at T{t} is not mirrored in kernel")
-    L = o_w.shape[0]
-    # [L, 1, H] (a row slice of an untiled leading dim; widen reads the bf16 row through _Row)
-    o_s_op = o_s.reshape(L, 1, -1).astype(BF16 if oform == "widen_kernel" else F32)
+    # o_w / o_s: [L, ...] stacks or per-layer lists (entry i = layer base + i, chosen per DMA); a replicated o_proj
+    # weight [blocks, Hl D, H] (TPU_MINIMAX_M3_SP_A2A_OPROJ=replicate) is read at block 0 (dcp4_layer's form)
+    ow_listed = _listed(o_w)
+    s_dt = BF16 if oform == "widen_kernel" else F32
+    if ow_listed:
+        assert len(o_w) == len(o_s) == P.layers, (len(o_w), len(o_s), P)
+        o_w = list(o_w)
+        ow1 = o_w[0]
+        o_s_op = [x.reshape(1, -1).astype(s_dt) for x in o_s]
+        os1 = o_s_op[0]
+    else:
+        ow1 = o_w[0]
+        # [L, 1, H] (a row slice of an untiled leading dim; widen reads the bf16 row through _Row)
+        o_s_op = o_s.reshape(o_w.shape[0], 1, -1).astype(s_dt)
+        os1 = o_s_op[0]
+    ow_blocks = ow1.ndim == 3
+    ow2 = tuple(ow1.shape[-2:])
+    n_ow = len(o_w) if ow_listed else 1
 
     # ---- Kernel A (EP MoE + qkvn) ----
     parts = ep.ka_parts
@@ -190,11 +231,11 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
     ovl = epr.overlap_knobs(ovl, t)
     share_xa = _on("MKB_WSD_SHARE_XA", "1")
     borrow = _on("MKB_WSD_BORROW", "1")
-    ow_scoped = _on("MKB_WSD_OW_SCOPED", "0")
+    ow_scoped = _on("MKB_WSD_OW_SCOPED", "0") if ow_scoped is None else bool(ow_scoped)
     borrow = borrow and not ow_scoped
     if borrow:
         xr = -(-ep.geom.rows // 16) * 16
-        borrow = o_w.dtype.itemsize == 1 and o_w.shape[1] // 2 >= xr and o_w.shape[2] == g.h
+        borrow = ow1.dtype.itemsize == 1 and ow2[0] // 2 >= xr and ow2[1] == g.h
     att_scoped = _on("MKB_WSD_ATT_SCOPED", "1") and not interpret
 
     # ---- operands ----
@@ -203,15 +244,20 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
                 plan.col_rows.astype(I32), plan.fold_src.astype(I32)]
     if has_tab:
         smem_ops.append(jnp.asarray(ar_tab, I32))
+    if dyn_base:
+        smem_ops.append(jnp.asarray(base, I32).reshape(1))
     n_sp = len(smem_ops)
     partner, factors = (jnp.asarray(m, BF16) for m in qnr._rope_matrices(d, g.rotary))
+    mask = jnp.ones((t, 1), F32) if valid is None else (jnp.arange(t)[:, None] < valid).astype(F32)
     staged = [qkv0, cos_sin, partner, factors, plan.fold_src.reshape(-1, 1).astype(I32), plan.cand_pos,
-              plan.local_page, plan.local_limit, plan.base, res0, jnp.ones((t, 1), F32)]
+              plan.local_page, plan.local_limit, plan.base, res0, mask]
     n_staged = len(staged)
     ep_list = [ep_ops[k] for k in EP_NAMES]
     nxt_list = [nxt_ops[k] for k in NXT_NAMES]
-    any_ops = [*staged, plan.table, plan.attn_table, *hbm_caches((kv, idx, sc), alias), qk_tab.astype(F32), o_w,
-               o_s_op, *ep_list, *nxt_list]
+    caches_flat = [*kv, *idx, *sc] if listed else [kv, idx, sc]
+    n_caches = len(caches_flat)
+    any_ops = [*staged, plan.table, plan.attn_table, *hbm_caches(caches_flat, alias), qk_tab.astype(F32),
+               *(o_w if ow_listed else [o_w]), *(o_s_op if ow_listed else [o_s_op]), *ep_list, *nxt_list]
     cache_at = n_sp + n_staged + 2
 
     def parent(*refs):
@@ -222,17 +268,28 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
         runs_s = sm[2:7]
         work_s, tinfo_s, spages_s, nwork_s, col_s, src_s = sm[7:13]
         tab_s = sm[13] if has_tab else None
+        B = sm[-1][0] if dyn_base else P.base  # the call's first layer
         staged_h = take(n_staged)
-        itab, atab, kv_in, idx_in, sc_in, qt_h, ow_h, os_h = take(8)
+        itab, atab = take(2)
+        cache_in = take(n_caches)
+        (qt_h,) = take(1)
+        ow_h, os_h = take(n_ow), take(n_ow)
+        if not ow_listed:
+            ow_h, os_h = ow_h[0], os_h[0]
         e = dict(zip(EP_NAMES, take(len(EP_NAMES))))
         nx = dict(zip(NXT_NAMES, take(len(NXT_NAMES))))
         qkv_out, res_out = take(2)
-        kv_r0, idx_r0, sc_r0 = take(3) if alias else (kv_in, idx_in, sc_in)
+        cache_r = take(n_caches) if alias else cache_in
+        kv_r0, idx_r0, sc_r0 = cache_r[:n_kv], cache_r[n_kv:2 * n_kv], cache_r[2 * n_kv:]
+        if not listed:
+            kv_r0, idx_r0, sc_r0 = kv_r0[0], idx_r0[0], sc_r0[0]
+        aux_out = take(1)[0] if aux_rows else None
         (aparts_v,) = take(1)  # the stage's attention out (a VMEM output: the served body's aligned 8-row stores)
         # scratch
         staged_v = take(n_staged)
         (qkv_v, cs_v, pa_v, fa_v, src_v, cpos_v, lp_v, ll_v, base_v, res_a, mask_v) = staged_v
         (ssem, psem, gsend, grecv, bar, osem) = take(6)
+        asem = take(1)[0] if aux_rows else None
         res_b, qt_v, had_v = take(3)
         ow_v, os_v = (None, None) if ow_scoped else take(2)
         pers_att = take(len(persist_att))  # nobar: kg / vg / iqg + the stage's peer-written scratch
@@ -252,11 +309,18 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
             os_d; None entries when those are not given)."""
             ow_d = ow_v if ow_d is None else ow_d
             os_d = os_v if os_d is None else os_d
-            return [None if ow_d is None else pltpu.make_async_copy(ow_h.at[P.row("o_w", lay)], ow_d, psem.at[0]),
-                    None if os_d is None else pltpu.make_async_copy(os_h.at[P.row("o_s", lay)], os_d, psem.at[1]),
+            if ow_listed:
+                ow_src = refswitch.SwitchRef(ow_h, lay - B)
+                os_src = refswitch.SwitchRef(os_h, lay - B)
+            else:
+                ow_src, os_src = ow_h.at[P.row("o_w", lay)], os_h.at[P.row("o_s", lay)]
+            if ow_blocks:
+                ow_src = ow_src.at[0]
+            return [None if ow_d is None else pltpu.make_async_copy(ow_src, ow_d, psem.at[0]),
+                    None if os_d is None else pltpu.make_async_copy(os_src, os_d, psem.at[1]),
                     pltpu.make_async_copy(qt_h.at[P.row("qkt", lay)], qt_v, psem.at[2])]
 
-        for c in ow_copy(P.base):
+        for c in ow_copy(B):
             if c is not None:
                 c.start()
         # Program entry round on the call's barrier semaphore (collective id): after it every rank is inside this
@@ -274,16 +338,20 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
         def layer(lay, j):
             r0 = P.rows0[j]
             wp, sp = wps[r0], sps[r0]
-            kr = P.row("kv", lay)
+            kr = (lay - B) if listed else P.row("kv", lay)
             if negctl and j == 1:  # deliberate mutation (negative control): layer base + 1 reads layer base's rows
-                kr = jnp.where(lay == P.base + 1, kr - 1, kr)
-            kv_r, idx_r, sc_r = kv_r0.at[kr], idx_r0.at[kr], sc_r0.at[kr // P.sc_share]
+                kr = jnp.where(lay == B + 1, kr - 1, kr)
+            if listed:  # the layer's own arrays, chosen per DMA
+                kv_r, idx_r = refswitch.SwitchRef(kv_r0, kr), refswitch.SwitchRef(idx_r0, kr)
+                sc_r = refswitch.SwitchRef(sc_r0, kr // P.sc_share)
+            else:
+                kv_r, idx_r, sc_r = kv_r0.at[kr], idx_r0.at[kr], sc_r0.at[kr // P.sc_share]
             pf = ow_copy(lay)
             pf[2].wait()  # qk_tab (started one layer ahead)
             xa_r = res_c[1 - j % 2] if share_xa else xa_v_p[0]
 
             def next_ow():
-                @pl.when(lay + 1 < P.base + P.layers)
+                @pl.when(lay + 1 < B + P.layers)
                 def _():
                     for c in ow_copy(lay + 1):
                         if c is not None:
@@ -406,12 +474,18 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
                 ka()
             if borrow:  # the o_w buffer held the routed rows until here
                 next_ow()
+            for k, row in enumerate(aux_rows):  # the served aux hidden state after this layer (qkvn: the residual)
+                @pl.when(lay == row)
+                def _(k=k):
+                    c = pltpu.make_async_copy(res_c[1 - j % 2], aux_out.at[k], asem.at[0])
+                    c.start()
+                    c.wait()
 
         xa_v_p = take(1) if not share_xa else None
 
         def period_body(p, carry):
             for j in range(P.nl):
-                layer(P.base + p * P.nl + j, j)
+                layer(B + p * P.nl + j, j)
             return carry
         lax.fori_loop(0, P.n, period_body, 0)
         # nl is even: the last layer's residual is in res_a
@@ -425,9 +499,9 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
     sems = [pltpu.SemaphoreType.DMA((n_staged,)), pltpu.SemaphoreType.DMA((3,)),
             pltpu.SemaphoreType.DMA((3, dcp)), pltpu.SemaphoreType.DMA((3, dcp)),  # kv gather send / recv
             pltpu.SemaphoreType.REGULAR((3,)),                 # barrier rounds: kv gather, stage, Kernel A
-            pltpu.SemaphoreType.DMA((2,))]
-    ow_shapes = [pltpu.VMEM(tuple(o_w.shape[1:]), o_w.dtype),  # o_w (one layer)
-                 pltpu.VMEM(tuple(o_s_op.shape[1:]), o_s_op.dtype)]
+            pltpu.SemaphoreType.DMA((2,))] + ([pltpu.SemaphoreType.DMA((1,))] if aux_rows else [])
+    ow_shapes = [pltpu.VMEM(ow2, ow1.dtype),  # o_w (one layer)
+                 pltpu.VMEM(tuple(os1.shape), os1.dtype)]
     persist = [pltpu.VMEM((t, g.h), BF16),                     # residual ping-pong (b)
                pltpu.VMEM(tuple(qk_tab.shape[1:]), F32),       # qk_tab of the layer
                pltpu.VMEM((d, d), BF16)]                       # hadamard (the stage's unrotation)
@@ -476,7 +550,9 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
     t_out = [jax.ShapeDtypeStruct((t, nq), BF16), jax.ShapeDtypeStruct((t, g.h), BF16)]
     if alias:
-        t_out += [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in (kv, idx, sc)]
+        t_out += [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in caches_flat]
+    if aux_rows:
+        t_out.append(jax.ShapeDtypeStruct((len(aux_rows), t, g.h), BF16))
     t_out.append(sp0.out_shape[1])
     call = pl.pallas_call(
         parent,
@@ -485,29 +561,39 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
             out_specs=[anyspec] * (len(t_out) - 1) + [pl.BlockSpec(memory_space=pltpu.VMEM)],
             scratch_shapes=scratch),
         out_shape=t_out,
-        input_output_aliases={cache_at + i: 2 + i for i in range(3)} if alias else {},
+        input_output_aliases={cache_at + i: 2 + i for i in range(n_caches)} if alias else {},
         compiler_params=pltpu.CompilerParams(collective_id=None if interpret else parts.collective_id,
                                              vmem_limit_bytes=vmem, disable_bounds_checks=True,
                                              disable_semaphore_checks=True),
         interpret=True if interpret else False,
         name=f"mkb_ws_dcp4-t{t}-l{P.layers}-nl{P.nl}",
     )
-    res = call(*smem_ops, *any_ops)
-    caches = list(res[2:5]) if alias else [kv, idx, sc]
-    return (res[0], res[1], *caches)
+    with refswitch.patched():
+        res = call(*smem_ops, *any_ops)
+    if alias:
+        outc = list(res[2:2 + n_caches])
+        caches = ([outc[:n_kv], outc[n_kv:2 * n_kv], outc[2 * n_kv:]] if listed else outc)
+    else:
+        caches = [kv, idx, sc]
+    aux = (res[2 + (n_caches if alias else 0)],) if aux_rows else ()
+    return (res[0], res[1], *caches, *aux)
 
 
 def ep_stage_dcp4(t, *, n, h, f, e, is2, num_experts, local, nq, gate_dtype, sw_dtype, scale_pairs, rank_axis="x",
                   chunk=1536, slots=3, ar=None, interpret=False, scope=None, row_chunk=None, ka_scope=None,
-                  qkvn_form=None, qkvn_late=True):
-    """The EpMoe of ws_dcp4_call: dcp4_layer.ep_tail's stage (no redundant experts, skip_padded) with Kernel A's
-    phase layout minus "o" (ka_scope_ws)."""
+                  qkvn_form=None, qkvn_late=True, groups=None, num_moves=0, refine=0, routed_scale=2.0,
+                  eps=1e-6):
+    """The EpMoe of ws_dcp4_call: dcp4_layer.ep_tail's stage (skip_padded) with Kernel A's phase layout minus "o"
+    (ka_scope_ws). Default no redundant experts (groups = local, num_moves 0); served rx2: groups = local + slots,
+    num_moves / refine of the layer's replica-moves table (ep_layer.ep_stage: one routed row chunk)."""
     if qkvn_form is None:
         qkvn_form = ep_layer.serving_qkvn_form(t, nq, h)
     form = None if ar in (None, "flat") else (ar[5:] if ar.startswith("hier_") else ar)
-    return ep_layer.ep_stage(n=n, t=t, h=h, f=f, e=e, is2=is2, num_experts=num_experts, local=local, groups=local,
-                             num_moves=0, rank_axis=rank_axis, topk=4, routed_scale=2.0, eps=1e-6, chunk=chunk,
-                             slots=slots, gate_dtype=gate_dtype, sw_dtype=sw_dtype, nq=nq, qkvn_eps=1e-6,
-                             scale_pairs=scale_pairs, refine=0, skip_padded=True, hier=form, interpret=interpret,
-                             scope=scope, qkvn_late=qkvn_late, row_chunk=row_chunk,
+    return ep_layer.ep_stage(n=n, t=t, h=h, f=f, e=e, is2=is2, num_experts=num_experts, local=local,
+                             groups=local if groups is None else groups, num_moves=num_moves, rank_axis=rank_axis,
+                             topk=4, routed_scale=routed_scale, eps=eps, chunk=chunk, slots=slots,
+                             gate_dtype=gate_dtype,
+                             sw_dtype=sw_dtype, nq=nq, qkvn_eps=1e-6, scale_pairs=scale_pairs, refine=refine,
+                             skip_padded=True, hier=form, interpret=interpret, scope=scope, qkvn_late=qkvn_late,
+                             row_chunk=row_chunk,
                              ka_scope="+".join(sorted(ka_scope_ws(ka_scope, t))), qkvn_form=qkvn_form)

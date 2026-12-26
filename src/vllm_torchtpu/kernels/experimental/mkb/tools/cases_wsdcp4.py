@@ -24,6 +24,7 @@ import functools
 import os
 
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 
 from vllm_torchtpu.kernels.experimental.mkb.tools import cases as C
@@ -184,3 +185,81 @@ def mkb_ws_dcp4(t, cfg):
     return C.Case("mkb_ws_dcp4", t, cfg, ops, fn, ("qkv", "residual", "kv_stk", "idx_stk", "scale_stk"),
                   {"qkv": "qkv", "residual": "res", "kv_stk": "kv_stk", "idx_stk": "idx_stk", "scale_stk": "scale_stk"},
                   compare=("qkv", "residual"), family="dcp4_ws", meta=meta)
+
+
+def mkb_ws_dcp4_srv(t, cfg):
+    """The served call form (W2/W3, mkb_wsd): per-layer KV / index caches, scale pages and o_proj weight / scale (lists:
+    refswitch per DMA), the other weights as served-layout stacks (mkb_layout / norm stacks), the call's first layer as
+    an operand (base), WSD_L layers per call (default 4), period WSD_NL. Per-T knobs: WSD_PRE (MKB_WSD_STAGE_PRE form, "<T>=<knobs>;*=<knobs>"), WSD_OWS (o_w in the
+    attention scope, 0 / 1), WSD_RE (redundant slots per rank: 2 = served c48 rx2, cases.ep_moves' moves table,
+    refine 1; needs one routed row chunk), WSD_AUX (aux rows, "+"-joined layer offsets; default "0"), WSD_KA, plus
+    cases_dcp4's MKB_L_SLOTS / MKB_L_RC / MKB_L_SCOPE / MKB_L_AR."""
+    L, nl, _ = _knobs()
+    assert L % nl == 0 and nl % 2 == 0, (L, nl)
+    case, by = _base(t, cfg)
+    cfg = case.cfg
+    per = _per_layer(case, by, L)
+    pre = K._per_t(os.environ.get("WSD_PRE", ""), t, "")
+    ows = int(K._per_t(os.environ.get("WSD_OWS", ""), t, "0"))
+    re_ = int(K._per_t(os.environ.get("WSD_RE", ""), t, "0"))
+    aux = tuple(int(x) for x in os.environ.get("WSD_AUX", "0").split("+") if x)
+    g_ = K.EP_LOCAL + re_
+    ops = [by[n] for n in SHARED]
+    own = ("kv", "idx", "wo", "so")
+    for l in range(L):
+        ops += [per[l][f] for f in own]
+    scs = tuple(d["scale"] for d in per if "scale" in d)
+    ops += list(scs)
+    for fam in FAMS.values():
+        if fam in own:
+            continue
+        bs = tuple(d[fam] for d in per)
+        b = bs[0]
+        if re_ and fam in ("w13", "s13", "w2", "s2"):
+            ops.append(C.Operand(f"{fam}_stk", (L, g_, *b.shape[1:]), b.dtype, b.sharded, b.init, weight=True,
+                                 stacked=True))
+        else:
+            ops.append(C.Operand(f"{fam}_stk", (L, *b.shape), b.dtype, b.sharded, None, weight=b.weight,
+                                 stacked=True, stack=bs, donate=b.donate))
+    if re_:
+        mv = C.ep_moves(cfg.n)
+        ops.append(C.Operand("moves_stk", (L, mv.shape[0]), I32, False, np.broadcast_to(mv, (L, mv.shape[0])).copy()))
+    k = _ep_cfg(case)
+    k["ka"] = K._per_t(os.environ.get("WSD_KA", ""), t, WS_KA)
+    n = cfg.n
+
+    def fn(o):
+        from vllm_torchtpu.kernels.experimental.mkb import c32b_mb_tab, dcp4_layer, ws_dcp4
+        S = lambda fam: o[f"{fam}_stk"]  # noqa: E731
+        kv = [o[per[l]["kv"].name] for l in range(L)]
+        idx = [o[per[l]["idx"].name] for l in range(L)]
+        sc = [o[s.name] for s in scs]
+        wo = [o[per[l]["wo"].name] for l in range(L)]
+        so = [o[per[l]["so"].name] for l in range(L)]
+        plan, meta, me, dr = _plan(o, cfg, t, kv[0], idx[0])
+        h = K.H_MODEL
+        gate = S("gate_w")
+        r = lambda fam: S(fam).reshape(L, 1, -1).astype(F32)  # noqa: E731
+        ep = ws_dcp4.ep_stage_dcp4(
+            t, n=n, h=h, f=K.EP_F, e=gate.shape[1], is2=S("sh_w1").shape[2], num_experts=K.EP_E, local=K.EP_LOCAL,
+            nq=K.NQ, gate_dtype=gate.dtype, sw_dtype=S("sh_w1").dtype, scale_pairs=S("s13").dtype == I32, chunk=1536,
+            slots=k["slots"], ar=k["ar"], interpret=cfg.interpret, scope=k["scope"],
+            row_chunk=k["rc"] if k["rc"] < t else None, ka_scope=k["ka"],
+            **(dict(groups=g_, num_moves=o["moves_stk"].shape[1] // 2, refine=1) if re_ else {}))
+        ep_ops = dict(nw=r("norm_w"), bias=r("bias"), s1=r("sh_s1"), s2=r("sh_s2"), gate=gate, w1s=S("sh_w1"),
+                      w2s=S("sh_w2"), w13=S("w13"), s13=S("s13"), w2=S("w2"), s2e=S("s2"),
+                      moves=o["moves_stk"] if re_ else jnp.zeros((L, 2), I32))
+        nxt_ops = dict(nw2=r("nw2"), wq=S("wq"), sq=r("sq"))
+        tab = None if k["ar"] == "flat" else c32b_mb_tab.canonical_tab(k["ar"], n)
+        period = ws_dcp4.Period(nl=nl, n=L // nl, rows0=tuple(K._row0(j) for j in range(nl)), sc_share=2)
+        q2, r2, kv, idx, sc, *ax = ws_dcp4.ws_dcp4_call(
+            plan, meta, o["qkv"], o["res"], o["cos_sin"], S("qkt"), kv, idx, sc, wo, so, me, dr, ep_ops,
+            nxt_ops, period=period, geom=dcp4_layer.Dcp4Geom(t=t, h=h), ep=ep, ar_tab=tab, ovl="a,b2,d",
+            interpret=cfg.interpret, aux_rows=aux, valid=jnp.int32(t), stage_pre=pre, ow_scoped=ows,
+            base=jnp.zeros((1,), I32))
+        out = {"qkv": q2, "residual": r2, **({"aux": ax[0]} if ax else {})}
+        return dict(zip(out, lax.optimization_barrier(tuple(out.values()))))
+
+    meta = dict(case.meta, variant="mkb_ws_dcp4_srv", layers=L, nl=nl, pre=pre, ows=ows, re=re_)
+    return C.Case("mkb_ws_dcp4_srv", t, cfg, ops, fn, ("qkv", "residual") + (("aux",) if aux else ()),
+                  {"qkv": "qkv", "residual": "res"}, compare=("qkv", "residual"), family="dcp4_ws", meta=meta)

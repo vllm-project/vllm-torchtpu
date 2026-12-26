@@ -70,8 +70,11 @@ SHARD = {"kv", "idx", "sh_w1", "sh_s1", "sh_w2", "sh_s2", "wq", "sq"}
 
 
 @functools.lru_cache(maxsize=None)
-def _run(t, nl_total, nl, negctl=False, seed=0, pre=""):
-    """pre: MKB_WSD_STAGE_PRE for the ws program (the caller sets the env; part of the cache key)."""
+def _run(t, nl_total, nl, negctl=False, seed=0, pre="", listed=False, aux=(), valid=None, kw=()):
+    """pre: MKB_WSD_STAGE_PRE for the ws program (the caller sets the env; part of the cache key). listed: the served
+    per-layer form (kv / idx / scale page lists, refswitch); aux: aux_rows (the reference residual after each of
+    those layers is appended to the outputs); valid: the real row count (Kernel A's row mask, both arms); kw: extra
+    ws_dcp4_call keywords as (name, value) pairs."""
     base, per, scs, meta = _layers(t, nl_total, seed)
     sl, bt, cu, dist = meta
     rc = T.rc_for(t)
@@ -114,18 +117,21 @@ def _run(t, nl_total, nl, negctl=False, seed=0, pre=""):
         # reference: per-layer layers_dcp4 calls (one layer each), qkv / residual / scale pages chained
         qkv, res = d["qkv"], d["res"]
         scr = [d[f"sc_{k}"] for k in range(len(scs))]
-        kvr, idxr = [], []
+        kvr, idxr, auxr = [], [], []
         with T.legacy_remote_shim():
             for l in range(L):
                 att = dict(plan=plan, meta=(sl, bt, cu), qkv=qkv, cos_sin=d["cos_sin"], qk_tab=W("qkt", l),
                            kv=W("kv", l), idx=W("idx", l), sc=scr[l // 2], o_w=W("o_w", l), o_s=W("o_s", l), me=me,
                            dcp_rank=dr, row0=(l % 2) * 2 * G,
-                           tail=dcp4_layer.ep_tail(t, res, *moe(l), jnp.zeros((), I32), nxt(l), **ekw))
+                           tail=dcp4_layer.ep_tail(t, res, *moe(l), jnp.zeros((), I32), nxt(l), valid=valid, **ekw))
                 qkv, res, kv1, idx1, sc1 = dcp4_layer.layers_dcp4([att], geom=geom, interpret=True)
                 kvr.append(kv1)
                 idxr.append(idx1)
                 scr[l // 2] = sc1
-            ref = (qkv, res, jnp.stack(kvr), jnp.stack(idxr), jnp.stack(scr))
+                if l in aux:
+                    auxr.append(res)
+            ref = (qkv, res, jnp.stack(kvr), jnp.stack(idxr), jnp.stack(scr)) + (
+                (jnp.stack(auxr),) if aux else ())
 
             # the ws program on [L, ...] stacks
             st = lambda k, f=lambda x: x: jnp.stack([f(W(k, l)) for l in range(L)])  # noqa: E731
@@ -144,20 +150,31 @@ def _run(t, nl_total, nl, negctl=False, seed=0, pre=""):
             nxt_ops = dict(nw2=st("nw2", lambda x: x.reshape(1, H).astype(F32)), wq=st("wq"),
                            sq=st("sq", lambda x: x[0].reshape(1, NQ).astype(F32)))
             period = ws_dcp4.Period(nl=nl, n=L // nl, rows0=tuple((j % 2) * 2 * G for j in range(nl)), sc_share=2)
+            if listed:  # the served form: per-layer caches / o_proj lists, the call's first layer as an operand
+                caches = ([W("kv", l) for l in range(L)], [W("idx", l) for l in range(L)],
+                          [d[f"sc_{k}"] for k in range(len(scs))])
+                oproj = ([W("o_w", l) for l in range(L)], [W("o_s", l) for l in range(L)])
+                extra = {"base": jnp.zeros((1,), I32)}
+            else:
+                caches = (st("kv"), st("idx"), jnp.stack([d[f"sc_{k}"] for k in range(len(scs))]))
+                oproj = (st("o_w"), st("o_s"))
+                extra = {}
             got = ws_dcp4.ws_dcp4_call(
-                plan, (sl, bt, cu), d["qkv"], d["res"], d["cos_sin"], st("qkt"), st("kv"), st("idx"),
-                jnp.stack([d[f"sc_{k}"] for k in range(len(scs))]), st("o_w"), st("o_s"), me, dr, ep_ops, nxt_ops,
-                period=period, geom=geom, ep=ep, ovl="a,b2,d", interpret=True, negctl=negctl)
+                plan, (sl, bt, cu), d["qkv"], d["res"], d["cos_sin"], st("qkt"), *caches, *oproj, me,
+                dr, ep_ops, nxt_ops, period=period, geom=geom, ep=ep, ovl="a,b2,d", interpret=True, negctl=negctl,
+                aux_rows=aux, valid=valid, **dict(kw), **extra)
+            if listed:
+                got = (got[0], got[1], jnp.stack(got[2]), jnp.stack(got[3]), jnp.stack(got[4]), *got[5:])
         return ref, tuple(got)
 
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
-    outs = ((P("x"), P("x"), P(None, "x"), P(None, "x"), P(None, "x")),) * 2
+    outs = ((P("x"), P("x"), P(None, "x"), P(None, "x"), P(None, "x")) + ((P(None, "x"),) if aux else ()),) * 2
     f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=tuple(specs), out_specs=outs, check_vma=False))
     a, b = f(*arrs)
     return [np.asarray(x) for x in a], [np.asarray(x) for x in b]
 
 
-NAMES = ("qkv_next", "res_next", "kv", "idx", "sc")
+NAMES = ("qkv_next", "res_next", "kv", "idx", "sc", "aux")
 
 
 def _diff(a, b):
@@ -189,6 +206,18 @@ def test_ws_dcp4_stage_pre_matches_chain(t, L, nl, pre, ows, monkeypatch):
     monkeypatch.setenv("MKB_WSD_STAGE_PRE", pre)
     monkeypatch.setenv("MKB_WSD_OW_SCOPED", ows)
     a, b = _run(t, L, nl, pre=pre + ows)
+    assert np.isfinite(a[0].astype(np.float32)).all() and np.abs(a[0].astype(np.float32)).max() > 0
+    bad = _diff(a, b)
+    assert not bad, bad
+
+
+@pytest.mark.parametrize("t,L,nl,pre,ows", [(96, 4, 2, "nobar+q", 0)])
+def test_ws_dcp4_listed_matches_chain(t, L, nl, pre, ows):
+    """The served form: per-layer kv / idx / o_proj lists and scale-page lists (refswitch per DMA), the first layer as
+    a traced operand (base), the aux hidden state after layer 1, Kernel A's row mask from the real row count, stage_pre / ow_scoped as call keywords: same bits."""
+    a, b = _run(t, L, nl, pre=pre + str(ows), listed=True, aux=(1,), valid=t - 16,
+                kw=(("stage_pre", pre), ("ow_scoped", ows)))
+    assert len(a) == len(b) == 6
     assert np.isfinite(a[0].astype(np.float32)).all() and np.abs(a[0].astype(np.float32)).max() > 0
     bad = _diff(a, b)
     assert not bad, bad
