@@ -1541,8 +1541,10 @@ def vmem_tile_body_arrays(
     streams gate/up and down chunks without materializing full `acc1` or
     `acc2`; it keeps `mid_q`, up to four float32 chunk accumulators live at
     once in tail-pairing mode (`acc_a`, `acc_b`, and the `[tile_m, 2*chunk_n]`
-    paired partial), `down_bf16`, `widened_weight_block`, and (on an eight-bit
-    wire) `wire_rows`.
+    paired partial) and `widened_weight_block`. On top come the arrays of one
+    phase, the larger: the bf16 `mid_chunks` that `mid_q` is concatenated from
+    die before the down matmul starts `down_bf16` and (on an eight-bit wire)
+    `wire_rows`.
     """
     form = weight_form(weight_format)
     tile_m = capacity
@@ -1551,16 +1553,28 @@ def vmem_tile_body_arrays(
         arrays: list[tuple[str, tuple[int, ...], Any]] = [
             ("mid_q", (tile_m, inter), FP8),
             ("acc_chunks", (4, tile_m, chunk_n), jnp.float32),
-            ("down_bf16", (tile_m, hidden), jnp.bfloat16),
             (
                 "widened_weight_block",
                 (WIDENED_BLOCK_BUFFERS, rhs_qb, chunk_n),
                 FP8,
             ),
         ]
+        gate_up: list[tuple[str, tuple[int, ...], Any]] = [
+            ("mid_chunks", (tile_m, inter), jnp.bfloat16)
+        ]
+        down: list[tuple[str, tuple[int, ...], Any]] = [
+            ("down_bf16", (tile_m, hidden), jnp.bfloat16)
+        ]
         if form.wire_dtype is FP8:
-            arrays.append(("wire_rows", (tile_m, hidden), FP8))
-        return arrays
+            down.append(("wire_rows", (tile_m, hidden), FP8))
+
+        def phase_bytes(phase):
+            return sum(
+                math.prod(shape) * jnp.dtype(dtype).itemsize
+                for _, shape, dtype in phase
+            )
+
+        return arrays + max(down, gate_up, key=phase_bytes)
     arrays = [
         ("acc1", (tile_m, 2 * inter), jnp.float32),
         ("mid_chunks", (tile_m, inter), jnp.bfloat16),

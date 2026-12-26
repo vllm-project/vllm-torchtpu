@@ -600,7 +600,7 @@ def test_install_router_input_pins_handles_split_and_unsplit(monkeypatch):
     class DummyGate(torch.nn.Module):
         pass
 
-    def _run(split):
+    def _run(split, first_split=None):
         layers = [
             SimpleNamespace(
                 attn=SimpleNamespace(_pin_indexer_weights_hbm=False),
@@ -612,11 +612,19 @@ def test_install_router_input_pins_handles_split_and_unsplit(monkeypatch):
             start_layer=0,
             end_layer=6,
             _ced_boundary=4,
-            _engram_first_split_layer=None,
+            _engram_first_split_layer=first_split,
             _engram_split_layer=split,
             layers=layers,
         )
         v2_model.DeepseekV41Model._install_router_input_pins(owner)
+        pinned_cls = v2_model._get_pinned_router_gate_cls(DummyGate)
+        for ly in layers[:4]:
+            assert type(ly.ffn.gate) is pinned_cls
+            assert ly.ffn.gate._router_pin_min_rows == v2_model._ROUTER_PIN_MIN_ROWS
+        # Decoder layers past the CED boundary keep the upstream gate.
+        for ly in layers[4:]:
+            assert type(ly.ffn.gate) is DummyGate
+            assert not hasattr(ly.ffn.gate, "_router_pin_h_space")
         return layers
 
     unsplit = _run(None)
@@ -625,6 +633,13 @@ def test_install_router_input_pins_handles_split_and_unsplit(monkeypatch):
         for g in (ly.ffn.gate for ly in unsplit[:4])
     ] == [(0, 1), (0, 1), (0, 1), (1, 0)]
     assert [ly.attn._pin_indexer_weights_hbm for ly in unsplit] == [False] * 6
+
+    # A first split at layer 1 makes layer 0 a stage of its own.
+    first = _run(2, first_split=1)
+    assert [
+        (ly.ffn.gate._router_pin_h_space, ly.ffn.gate._router_pin_w_space)
+        for ly in first[:4]
+    ] == [(1, 1), (1, 0), (0, 1), (1, 0)]
 
     split_layers = _run(2)
     assert [
