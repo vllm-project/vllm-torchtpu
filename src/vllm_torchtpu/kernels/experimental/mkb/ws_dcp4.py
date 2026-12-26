@@ -56,6 +56,16 @@ VMEM_LIMIT_ENV = "MKB_WSD_VMEM_LIMIT_MIB"
 SC_SHARE = 2  # dcp4: one scale page row per 2 layers (msa_fp4.layers_per_scale_page(2))
 
 
+class _Row:
+    """A [1, N] VMEM ref read as the [N] scale vector e4m3_dot._widen_kernel indexes (s_ref[block])."""
+
+    def __init__(self, ref):
+        self.ref = ref
+
+    def __getitem__(self, idx):
+        return self.ref[0, idx]
+
+
 def _on(name, default):
     return os.environ.get(name, default) == "1"
 
@@ -127,7 +137,8 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
     if oform not in ("split_bf16", "widen_kernel"):
         raise NotImplementedError(f"ws_dcp4: the served o_proj form {oform!r} at T{t} is not mirrored in kernel")
     L = o_w.shape[0]
-    o_s_op = o_s.reshape(L, -1).astype(BF16) if oform == "widen_kernel" else o_s.reshape(L, 1, -1).astype(F32)
+    # [L, 1, H] (a row slice of an untiled leading dim; widen reads the bf16 row through _Row)
+    o_s_op = o_s.reshape(L, 1, -1).astype(BF16 if oform == "widen_kernel" else F32)
 
     # ---- Kernel A (EP MoE + qkvn) ----
     parts = ep.ka_parts
@@ -279,7 +290,7 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
                 if oform == "split_bf16":
                     xa_r[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], scale="pow2")
                 else:
-                    e4m3_dot._widen_kernel(attn_v, ow_v, os_v, xa_r)
+                    e4m3_dot._widen_kernel(attn_v, ow_v, _Row(os_v), xa_r)
                 if not borrow:
                     next_ow()
 
