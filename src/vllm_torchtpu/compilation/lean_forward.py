@@ -244,6 +244,15 @@ def read(code: types.CodeType) -> Program:
                 raise Unsupported("slice with a step")
             start, stop = pop(2)
             stack.append(Slice(start, stop))
+        elif op == "UNPACK_SEQUENCE":
+            # Dynamo unpacks the graph call's outputs this way when the
+            # forward has no side effects; the items keep their stack order.
+            # The outputs are a tuple or list of that length, so indexing
+            # stands in for the unpack and its length check.
+            (seq,) = pop(1)
+            if not isinstance(seq, Var):
+                seq = assign(seq)
+            stack.extend(Item(seq, Const(i)) for i in reversed(range(ins.arg)))
         elif op == "BUILD_TUPLE":
             stack.append(Tuple(tuple(pop(ins.arg))))
         elif op == "BUILD_LIST":
