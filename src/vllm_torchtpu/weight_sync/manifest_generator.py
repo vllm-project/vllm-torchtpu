@@ -73,6 +73,7 @@ _NORM_CLASSES = frozenset(
     {
         "RMSNorm",
         "GemmaRMSNorm",
+        "TpuGemmaRMSNorm",
         "RMSNormGated",
         "LayerNorm",
     }
@@ -1135,6 +1136,14 @@ def generate_manifest_dict(
             rules.extend(exp_rules)
         elif cls_name in _NORM_CLASSES:
             _check_leaf(name, leaf, ("weight", "bias"))
+            if getattr(mod, "_fold_weight", False) or (
+                getattr(mod, "_folded_weight", None) is not None
+            ):
+                raise NotImplementedError(
+                    f"{name!r}: weight_sync cannot update pre-folded "
+                    "TpuGemmaRMSNorm weights in place; unset "
+                    "additional_config['tpu_fold_gemma_rmsnorm_weight']."
+                )
             rules.append(_rule([to_hf(name)], [name], [], [None] * param.ndim))
         elif leaf in _HEAD_SHARDED_1D_LEAVES and param.ndim == 1:
             mod_tp = int(getattr(mod, "tp_size", tp))

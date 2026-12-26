@@ -79,6 +79,15 @@ STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
 
+# Opt-in pre-folding of ``self.weight.float() + 1.0`` inside
+# ``TpuGemmaRMSNorm.process_weights_after_loading()``
+# (layers/adapter/layernorm.py). Off by default because TPU ``y * fl(1 + w)``
+# vs XLA ``y + (y * w)`` can differ by 1 ULP on rounding midpoints and RL
+# ``weight_sync`` updates ``weight`` in place without refolding. Changes the
+# compiled graph (drops per-step ``bf16 -> f32`` weight converts), so it is NOT
+# listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+FOLD_GEMMA_RMSNORM_WEIGHT_KEY = "tpu_fold_gemma_rmsnorm_weight"
+
 
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
     if vllm_config is None:

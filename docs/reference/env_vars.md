@@ -212,6 +212,10 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 
 The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated before the KV cache stores it. Instances that exchange KV pages (disaggregated prefill/decode, KV transfer) must therefore all use the same value; the Raiden layout fingerprint records it so mixed peers fail closed at plan time. The Raiden offload namespace is salted when it is on, so instances that share a global registry or a storage tier never load pages stored in the other mode.
 
+### Pre-folded GemmaRMSNorm weights (`additional_config`)
+
+`--additional-config '{"tpu_fold_gemma_rmsnorm_weight": true}'` (default `false`) pre-computes `self.weight.float() + 1.0` once inside `TpuGemmaRMSNorm.process_weights_after_loading()` into a non-persistent `float32` buffer `_folded_weight` instead of upcasting `bfloat16` `weight` to `float32` on every forward step (`self.weight` itself stays raw so `state_dict()` and custom readers keep stock values). A non-bool value fails at startup. Off by default because multiplying `y * fl(1 + w)` vs XLA's fused `y + (y * w)` can differ by 1 ULP on rounding midpoints, and RL `weight_sync` does not support updating `_folded_weight` in place yet (fails manifest generation with `NotImplementedError`). Changes the compiled graph, so it is part of the compile cache key.
+
 ---
 
 ## 5. Disaggregated Serving (Raiden & KV Transfer)
