@@ -3311,3 +3311,252 @@ def test_propose_marks_loop_padding_once_per_chunk_shape(monkeypatch):
         ("forward", 1),
         ("forward", 2),
     ]
+
+
+def test_propose_fused_loop_drafts_every_step_from_step0_lm_head_input(monkeypatch):
+    """With the fused loop, step 0's lm-head runs inside it: propose hands the
+    program step 0's carries (last hidden, positions, hidden) and step 1's
+    metadata after marking the loop padding, and returns its [p, K] tokens;
+    no separate lm-head or loop forward runs."""
+    device = torch.device("cpu")
+    K = 3
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.speculative_config.num_speculative_tokens = K
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=3, req_ids=["r0", "r1", "r2"]),
+        device=device,
+        requests={},
+        num_tokens_paddings=[2, 4, 8],
+        max_num_reqs=4,
+        uses_mrope=False,
+        num_reqs_max_model_len=4,
+        num_reqs_most_model_len=None,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(use_aux_hidden_state=False)
+    )
+    chunk = _make_chunk(
+        input_ids=torch.zeros(3, dtype=torch.int32, device=device),
+        position_ids=torch.arange(3, dtype=torch.int32, device=device),
+        query_start_loc_np=np.array([0, 1, 2, 3], dtype=np.int32),
+        start_index=0,
+        num_reqs=3,
+        hidden=1,
+        device=device,
+        hidden_states=torch.zeros((3, 1), device=device),
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+    )
+    proposer.draft_chunks = [chunk]
+    proposer._prepare_draft_inputs = lambda *_a, **_k: (
+        torch.zeros(3, dtype=torch.int32, device=device),
+        torch.arange(3, dtype=torch.int32, device=device) + 10,
+        torch.tensor([0, 1, 2, 2], dtype=torch.int64, device=device),
+        np.zeros(3, dtype=np.int32),
+    )
+    proposer._loop_bucket = lambda n: 4
+    proposer._mtp_fused_loop = object()
+    events = []
+    monkeypatch.setattr(
+        token_padding,
+        "mark_padding_on_device",
+        lambda valid, padded: events.append(("mark", valid, padded)),
+    )
+
+    def fake_forward(*, step_idx, **_k):
+        events.append(("forward", step_idx))
+        last_hidden = torch.arange(4.0, device=device).view(4, 1)
+        return (last_hidden, last_hidden + 100)
+
+    proposer._forward_draft = fake_forward
+    proposer._draft_gather_rows = lambda h, p, lh, gi: (h[gi], p[gi], lh[gi])
+    proposer._draft_propose_token = lambda lh: pytest.fail("no separate lm-head")
+    step1_md = {"draft.attn": SimpleNamespace(seq_lens=torch.zeros(4))}
+
+    def fake_metadata(chunk_, **kw):
+        events.append(("metadata", kw["num_rejected_np"].tolist()))
+        return step1_md
+
+    proposer._fused_loop_metadata = fake_metadata
+    drafts = torch.arange(12, dtype=torch.int32, device=device).view(4, K)
+
+    def fake_call(md, last_hidden, positions, hidden):
+        events.append(("fused", md is step1_md))
+        assert last_hidden.view(-1).tolist() == [0.0, 1.0, 2.0, 2.0]
+        assert positions.tolist() == [10, 11, 12, 12]
+        assert hidden.view(-1).tolist() == [100.0, 101.0, 102.0, 102.0]
+        return drafts
+
+    proposer._call_mtp_fused_loop = fake_call
+
+    out = proposer.propose(
+        sampled_token_ids=[[1], [2], [3]],
+        discard_sampled_tokens_req_indices=[],
+        num_rejected_tokens_np=None,
+        scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+    )
+
+    assert events == [
+        ("forward", 0),
+        ("mark", 3, 4),
+        ("metadata", [0, 0, 0]),
+        ("fused", True),
+    ]
+    assert out == drafts[:3].tolist()
+
+
+class _CountingMtp(torch.nn.Module):
+    """A draft whose forward records (input_ids, positions, seq_lens) and
+    returns hidden + 1, and whose logits pick token = int(hidden) % vocab."""
+
+    vocab = 7
+
+    def __init__(self, seq_lens):
+        super().__init__()
+        self.seq_lens = seq_lens
+        self.calls = []
+
+    def forward(self, input_ids, positions, hidden_states, *_a, spec_step_idx=0):
+        self.calls.append(
+            (
+                spec_step_idx,
+                input_ids.tolist(),
+                positions.tolist(),
+                self.seq_lens.tolist(),
+            )
+        )
+        return hidden_states[:, :1] + 1, hidden_states + 1
+
+    def compute_logits(self, hidden_states):
+        ids = hidden_states[:, 0].long() % self.vocab
+        return torch.nn.functional.one_hot(ids, self.vocab).float()
+
+
+def test_fused_loop_program_matches_the_per_step_loop():
+    """The program's tokens are step 0's lm-head pick and then each loop
+    step's, with positions advanced before every loop step and seq_lens (step
+    1's on entry) advanced between loop steps, as the per-step loop does."""
+    from vllm_torchtpu.spec_decode.mtp_fused_loop import _MtpFusedLoop
+
+    seq_lens = torch.tensor([5, 9], dtype=torch.int32)
+    mtp = _CountingMtp(seq_lens)
+    loop = _MtpFusedLoop(
+        vllm_config=None, prefix="t", mtp=mtp, num_steps=2, argmax_owner=None
+    )
+    last_hidden = torch.tensor([[3.0], [8.0]])
+    hidden = torch.tensor([[10.0], [20.0]])
+    positions = torch.tensor([4, 8], dtype=torch.int32)
+
+    tokens = loop(last_hidden, positions, hidden, seq_lens)
+
+    # Per-step reference: token_i = argmax(logits(last_hidden_i)).
+    assert tokens.dtype == torch.int32
+    assert tokens.tolist() == [[3, 11 % 7, 12 % 7], [8 % 7, 21 % 7, 22 % 7]]
+    assert mtp.calls == [
+        (1, [3, 1], [5, 9], [5, 9]),
+        (2, [4, 0], [6, 10], [6, 10]),
+    ]
+    assert positions.tolist() == [4, 8]
+
+
+def test_fused_loop_program_takes_the_vocab_parallel_argmax(monkeypatch):
+    """With a head owner, every step's token is its vocab-parallel argmax
+    (`greedy_top_tokens.top_tokens`), as `_draft_propose_token` picks it."""
+    from vllm_torchtpu.spec_decode import mtp_fused_loop
+
+    owner = torch.nn.Linear(1, 1)
+    seen = []
+
+    def fake_top_tokens(head_owner, hidden):
+        seen.append(head_owner)
+        return (hidden[:, :1].long() + 40).view(-1, 1)
+
+    monkeypatch.setattr(mtp_fused_loop.greedy_top_tokens, "top_tokens", fake_top_tokens)
+    mtp = _CountingMtp(torch.zeros(1, dtype=torch.int32))
+    loop = mtp_fused_loop._MtpFusedLoop(
+        vllm_config=None, prefix="t", mtp=mtp, num_steps=1, argmax_owner=owner
+    )
+
+    tokens = loop(
+        torch.tensor([[2.0]]),
+        torch.zeros(1, dtype=torch.int32),
+        torch.tensor([[5.0]]),
+        mtp.seq_lens,
+    )
+
+    assert tokens.tolist() == [[42, 46]]
+    assert seen == [owner, owner]
+
+
+def test_loop_compile_config_keeps_only_the_loop_buckets():
+    """The fused loop compiles only at buckets a loop step can take (one row
+    per request), with no open range past them, and on an inductor config of
+    its own without the draft backend's pre-grad pass."""
+    from vllm.config import CompilationConfig
+
+    from vllm_torchtpu.spec_decode.mtp_fused_loop import loop_compile_config
+
+    compilation_config = CompilationConfig(
+        compile_sizes=[64, 128, 256, 2048],
+        inductor_compile_config={
+            "_vllm_model_tag": "eagle_head",
+            "pre_grad_custom_pass": 1,
+        },
+    )
+    draft_config = SimpleNamespace(compilation_config=compilation_config)
+
+    config = loop_compile_config(draft_config, max_rows=128)
+
+    assert config.compilation_config.compile_sizes == [64, 128]
+    assert config.compilation_config.compile_ranges_endpoints == []
+    loop_inductor = config.compilation_config.inductor_compile_config
+    assert loop_inductor["_vllm_model_tag"] == "eagle_head"
+    assert "pre_grad_custom_pass" not in loop_inductor
+    assert loop_inductor is not compilation_config.inductor_compile_config
+    assert draft_config.compilation_config.compile_sizes == [64, 128, 256, 2048]
+    assert "pre_grad_custom_pass" in compilation_config.inductor_compile_config
+
+
+def test_precompile_mtp_fused_loop_runs_every_loop_bucket_in_one_warmup_pass(
+    monkeypatch,
+):
+    """The fused loop compiles in a shape-variants warmup over its own compile
+    sizes (the loop's buckets), ascending, each bucket running the program on
+    padding-chunk inputs with step 1's metadata at that bucket."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+
+    monkeypatch.setattr(e3, "synchronize_tensors", lambda *a, **k: None)
+    proposer = _mtp_precompile_proposer("mtp")
+    proposer._mtp_fused_loop = object()
+    proposer._mtp_fused_loop_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(compile_sizes=[32, 16])
+    )
+    passes, mds, calls = [], [], []
+
+    def fake_warmup_pass(model, vllm_config, token_paddings, run_bucket):
+        passes.append((model, vllm_config, list(token_paddings)))
+        for num_tokens in token_paddings:
+            run_bucket(num_tokens)
+
+    def fake_metadata(chunk, **kw):
+        mds.append((kw["num_tokens_padded"], int(kw["loop_query_start_loc"][-1])))
+        return {"draft.attn": SimpleNamespace(seq_lens=torch.zeros(1))}
+
+    def fake_call(md, last_hidden, positions, hidden):
+        assert last_hidden is not hidden
+        calls.append((last_hidden.shape, positions.shape, hidden.shape))
+        return torch.zeros(1)
+
+    monkeypatch.setattr(e3.shape_variants, "warmup_pass", fake_warmup_pass)
+    proposer._fused_loop_metadata = fake_metadata
+    proposer._call_mtp_fused_loop = fake_call
+
+    proposer._precompile_mtp_fused_loop()
+
+    assert passes == [
+        (proposer._mtp_fused_loop, proposer._mtp_fused_loop_config, [16, 32])
+    ]
+    assert [m[0] for m in mds] == [16, 32]
+    assert all(m[1] <= m[0] for m in mds)
+    assert calls == [((16, 8), (16,), (16, 8)), ((32, 8), (32,), (32, 8))]
+    assert proposer._mtp_fused_loop_warm
