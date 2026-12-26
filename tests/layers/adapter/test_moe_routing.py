@@ -166,8 +166,55 @@ def test_select_experts_rowmax_matches_sort(monkeypatch):
     assert torch.equal(got_i, ref_i.to(torch.int32))
 
 
+@pytest.mark.parametrize(
+    ("rows", "experts", "topk", "fused"),
+    # The last two straddle the work bound: 1024 x 512 x 8 == 2**22.
+    [(64, 256, 8, True), (1024, 512, 8, True), (1025, 512, 8, False)],
+)
+def test_biased_rowmax_reads_weights_in_the_kernel_below_the_work_bound(
+    monkeypatch, rows, experts, topk, fused
+):
+    """Same routing as sort + gather, with the kernel's weight read used only
+    while it is cheaper than a separate gather."""
+    torch = pytest.importorskip("torch")
+    torch.manual_seed(0)
+    hidden = torch.randn(rows, 8, dtype=torch.bfloat16)
+    logits = torch.randn(rows, experts)
+    layer = _routing_layer(
+        topk=topk,
+        scoring_func="sigmoid",
+        e_score_correction_bias=torch.randn(experts),
+    )
+    calls = []
+    real = moe_routing.rowmax_select_with_weights
+
+    def spy(choice, weights, k):
+        calls.append(choice.shape)
+        return real(choice, weights, k)
+
+    def run():
+        return moe_routing.select_experts(
+            hidden_states=hidden,
+            router_logits=logits,
+            topk=topk,
+            renormalize=True,
+            scoring_fn="sigmoid",
+            layer=layer,
+        )
+
+    monkeypatch.setattr(moe_routing, "rowmax_select_with_weights", spy)
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "sort")
+    ref_w, ref_i = run()
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "rowmax")
+    got_w, got_i = run()
+
+    assert calls == ([(rows, experts)] if fused else [])
+    assert torch.equal(got_w, ref_w)
+    assert torch.equal(got_i, ref_i.to(torch.int32))
+
+
 def test_router_topk_op_is_registered_at_import():
-    """The op must exist before the first call: a lazy, lock-guarded
+    """The ops must exist before the first call: a lazy, lock-guarded
     registration is untraceable by Dynamo and aborts the MoE compile."""
     import torch
 
@@ -175,6 +222,144 @@ def test_router_topk_op_is_registered_at_import():
 
     assert router_topk._op is not None
     assert hasattr(torch.ops.pallas, "moe_router_topk")
+    assert router_topk._op_with_weights is not None
+    assert hasattr(torch.ops.pallas, "moe_router_topk_with_weights")
+
+    choice = torch.empty((16, 64), dtype=torch.float32)
+    weights = torch.empty((16, 64), dtype=torch.float32)
+    fake_w, fake_i = router_topk._fake_router_topk_with_weights(choice, weights, 4)
+    assert fake_w.shape == (16, 4) and fake_w.dtype == torch.float32
+    assert fake_i.shape == (16, 4) and fake_i.dtype == torch.int32
+    assert fake_w.device == choice.device and fake_i.device == choice.device
+
+
+def test_is_tpu_7x_caches_chip_version_propagates_errors_and_compiles(monkeypatch):
+    """Real _is_tpu_7x() checks ChipVersion, caches, propagates errors, and traces."""
+    torch = pytest.importorskip("torch")
+    from jax.experimental.pallas import tpu as pltpu
+
+    calls = 0
+
+    def fake_info(chip):
+        def _get():
+            nonlocal calls
+            calls += 1
+            return pltpu.get_tpu_info_for_chip(chip, 1)
+
+        return _get
+
+    monkeypatch.setattr(moe_routing, "_IS_TPU_7X", None)
+    monkeypatch.setattr(pltpu, "get_tpu_info", fake_info(pltpu.ChipVersion.TPU_7X))
+    assert moe_routing._is_tpu_7x() is True
+    assert moe_routing._is_tpu_7x() is True
+    assert calls == 1
+
+    calls = 0
+    monkeypatch.setattr(moe_routing, "_IS_TPU_7X", None)
+    monkeypatch.setattr(pltpu, "get_tpu_info", fake_info(pltpu.ChipVersion.TPU_V6E))
+    assert moe_routing._is_tpu_7x() is False
+    assert moe_routing._is_tpu_7x() is False
+    assert calls == 1
+
+    def boom():
+        raise RuntimeError("tpu info unavailable")
+
+    monkeypatch.setattr(moe_routing, "_IS_TPU_7X", None)
+    monkeypatch.setattr(pltpu, "get_tpu_info", boom)
+    with pytest.raises(RuntimeError, match="tpu info unavailable"):
+        moe_routing._is_tpu_7x()
+
+    torch._dynamo.reset()
+    monkeypatch.setattr(moe_routing, "_IS_TPU_7X", None)
+    monkeypatch.setattr(pltpu, "get_tpu_info", fake_info(pltpu.ChipVersion.TPU_7X))
+
+    def fn(x):
+        return x + 1.0 if moe_routing._is_tpu_7x() else x - 1.0
+
+    compiled = torch.compile(fn, fullgraph=True, backend="eager", dynamic=False)
+    x = torch.zeros(4)
+    assert torch.equal(compiled(x), torch.ones(4))
+
+
+@pytest.mark.tpu_test
+def test_rowmax_select_with_weights_on_tpu_and_compile(monkeypatch):
+    """Exercises _op_with_weights, input guards, ChipVersion gate, and compile."""
+    torch = pytest.importorskip("torch")
+    from vllm_torchtpu.layers.adapter import router_topk
+
+    torch.manual_seed(0)
+    rows, experts, topk = 64, 256, 8
+    raw_cpu = torch.sigmoid(torch.randn(rows, experts))
+    bias_cpu = torch.randn(experts) * 0.5
+    choice_cpu = raw_cpu + bias_cpu
+
+    got_w, got_i = router_topk.rowmax_select_with_weights(
+        choice_cpu.to("tpu"), raw_cpu.to("tpu"), topk
+    )
+    _, ref_i = torch.topk(choice_cpu, topk, dim=-1)
+    ref_w = raw_cpu.gather(-1, ref_i)
+    assert got_w.dtype == torch.float32 and got_i.dtype == torch.int32
+    assert torch.equal(got_i.cpu(), ref_i.to(torch.int32))
+    assert torch.equal(got_w.cpu(), ref_w)
+
+    with pytest.raises(ValueError, match="matching"):
+        router_topk.rowmax_select_with_weights(
+            torch.zeros((2, 4, 8), device="tpu"),
+            torch.zeros((2, 4, 8), device="tpu"),
+            2,
+        )
+    with pytest.raises(ValueError, match="matching"):
+        router_topk.rowmax_select_with_weights(
+            torch.zeros((4, 8), device="tpu"),
+            torch.zeros((4, 16), device="tpu"),
+            2,
+        )
+
+    torch._dynamo.reset()
+    monkeypatch.setattr(moe_routing, "_ROUTER_TOPK", "rowmax")
+    layer = _routing_layer(
+        topk=topk,
+        scoring_func="sigmoid",
+        e_score_correction_bias=bias_cpu.to("tpu"),
+    )
+    hidden = torch.randn(rows, 8, dtype=torch.bfloat16).to("tpu")
+    logits = torch.randn(rows, experts).to("tpu")
+
+    def run(h, r):
+        return moe_routing.select_experts(
+            hidden_states=h,
+            router_logits=r,
+            topk=topk,
+            renormalize=True,
+            scoring_fn="sigmoid",
+            layer=layer,
+        )
+
+    # Trace with _is_tpu_7x unpatched so assume_constant_result is exercised.
+    compiled = torch.compile(run, fullgraph=True, backend="eager", dynamic=False)
+    cw, ci = compiled(hidden, logits)
+
+    monkeypatch.setattr(moe_routing, "_is_tpu_7x", lambda: True)
+    assert moe_routing._use_fused_bias_weights(logits, topk)
+
+    calls = []
+    real = moe_routing.rowmax_select_with_weights
+
+    def spy(choice, weights, k):
+        calls.append(choice.shape)
+        return real(choice, weights, k)
+
+    monkeypatch.setattr(moe_routing, "rowmax_select_with_weights", spy)
+    rw, ri = run(hidden, logits)
+    assert calls == [(rows, experts)]
+    assert torch.equal(cw.cpu(), rw.cpu()) and torch.equal(ci.cpu(), ri.cpu())
+
+    calls.clear()
+    monkeypatch.setattr(moe_routing, "_is_tpu_7x", lambda: False)
+    assert not moe_routing._use_fused_bias_weights(logits, topk)
+    off_w, off_i = run(hidden, logits)
+    assert calls == []
+    assert torch.equal(off_w.cpu(), rw.cpu()) and torch.equal(off_i.cpu(), ri.cpu())
 
 
 @pytest.mark.tpu_test
