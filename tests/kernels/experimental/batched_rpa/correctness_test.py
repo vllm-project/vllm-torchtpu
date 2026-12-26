@@ -1105,13 +1105,17 @@ class RaggedPagedAttentionKernelTest(jtu.JaxTestCase):
             distribution=jnp.array([num_seqs] * 3, dtype=jnp.int32),
         )
 
-    @parameterized.product(sliding_window=[None, 1024])
-    def test_page_size_larger_than_mxu_auto_block_sizes(self, sliding_window):
+    @parameterized.product(sliding_window=[None, 1024], heads=[(4, 2), (32, 32)])
+    def test_page_size_larger_than_mxu_auto_block_sizes(self, sliding_window, heads):
         if not jtu.is_device_tpu_at_least(version=5):
             self.skipTest("Expect TPUv5+")
+        num_q_heads, num_kv_heads = heads
+        if heads == (32, 32) and pltpu.get_tpu_info().generation != 7:
+            # The 512 x 512 tile falls back to 128 x 512 on v7x only.
+            self.skipTest("Expect TPUv7")
         rng = np.random.default_rng(5)
         page_size, dtype = 512, jnp.bfloat16
-        num_kv_heads, num_q_heads, head_dim = 2, 4, 128
+        head_dim = 128
         kv_lens = (1500, 700, 2100)
         num_seqs = len(kv_lens)
         pages_per_seq = cdiv(max(kv_lens), page_size) + 1

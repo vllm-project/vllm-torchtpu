@@ -18,7 +18,8 @@
 #   117ee5bab77204df2526aaa56447ad0a4b958b79).
 #   Owned by models/qwen4_exp from this copy on.
 #   Ported from main: #2454 (mask_invalid_v) and #3000's page-aligned
-#   default bkv_sz.
+#   default bkv_sz. Not ported: #3161's v7x prefill bq_sz fallback; the
+#   only caller, qsa_rpa._rpa_attention_batch, passes explicit tiles.
 """Wrapper for RPA kernel to match expected interface."""
 
 import dataclasses

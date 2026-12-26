@@ -310,3 +310,91 @@ def test_keys_or_values_alone_not_in_the_cache_dtype_are_refused(
             k_dtype, v_dtype, bf16, configs.KVLayout.SEQ_ALONG_LANE
         )
     assert kernel_calls.call_count == 0
+
+
+def _v7x_block_sizes(
+    kv_layout,
+    num_q_heads,
+    num_kv_heads,
+    page_size=512,
+    dtype=jnp.bfloat16,
+    generation=7,
+    chip_version="v7x",
+    mxu_column_size=256,
+):
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=128,
+        mask_value=-1e9,
+    )
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=8,
+        page_size=page_size,
+        total_q_tokens=512,
+        num_page_indices=8 * 17,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=dtype,
+        dtype_out=jnp.bfloat16,
+        kv_layout=kv_layout,
+    )
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(
+            generation, chip_version=chip_version, mxu_column_size=mxu_column_size
+        ),
+    ):
+        return wrapper.calculate_block_sizes(model_cfg, serve_cfg, 64 * 1024 * 1024)
+
+
+def test_prefill_bq_scales_down_when_page_aligned_bkv_does_not_fit():
+    """bf16, 32 Q / 32 KV heads, 512-token pages on v7x: bq_sz = bkv_sz = 512 does
+    not fit VMEM at batch_size=1, so bq_sz falls back to mxu^2 / bkv_sz = 128."""
+    _, prefill = _v7x_block_sizes(configs.KVLayout.HEAD_ALONG_SUBLANE, 32, 32)
+    assert (prefill.bq_sz, prefill.bkv_sz, prefill.batch_size) == (128, 512, 1)
+
+
+def test_prefill_bq_fallback_scales_with_page_size():
+    """bf16, 32 Q / 4 KV heads, 1024-token pages on v7x: the fallback keeps
+    bq_sz * bkv_sz at mxu^2, so bq_sz is 64 rather than a constant 128."""
+    _, prefill = _v7x_block_sizes(
+        configs.KVLayout.HEAD_ALONG_SUBLANE, 32, 4, page_size=1024
+    )
+    assert (prefill.bq_sz, prefill.bkv_sz, prefill.batch_size) == (64, 1024, 1)
+
+
+def test_prefill_bq_stays_equal_to_bkv_when_tile_fits():
+    """A config whose page-aligned tile fits keeps bq_sz == bkv_sz and still
+    grows past the 512 starting tile."""
+    _, prefill = _v7x_block_sizes(configs.KVLayout.HEAD_ALONG_SUBLANE, 6, 1)
+    assert prefill.bkv_sz > 512
+    assert prefill.bkv_sz % 512 == 0
+    assert prefill.bq_sz == prefill.bkv_sz
+
+
+def test_prefill_bq_is_not_scaled_for_seq_along_lane():
+    """SEQ_ALONG_LANE keeps bq_sz == bkv_sz: its mixed stitch needs bq > num_lanes."""
+    _, prefill = _v7x_block_sizes(configs.KVLayout.SEQ_ALONG_LANE, 32, 32)
+    assert prefill.bq_sz == prefill.bkv_sz
+
+
+def test_prefill_bq_fallback_is_gated_to_v7x():
+    """The fallback was only measured on v7x; other generations keep bq == bkv."""
+    _, prefill = _v7x_block_sizes(
+        configs.KVLayout.HEAD_ALONG_SUBLANE,
+        32,
+        32,
+        generation=6,
+        chip_version="v6e",
+        mxu_column_size=128,
+    )
+    assert prefill.bq_sz == prefill.bkv_sz
+
+
+def test_prefill_bq_fallback_fires_for_8bit_kv():
+    """e4m3, 24 Q / 24 KV heads, 512-token pages on v7x: the fallback also fires
+    for 1-byte KV, and the search returns the fallback tile."""
+    _, prefill = _v7x_block_sizes(
+        configs.KVLayout.HEAD_ALONG_SUBLANE, 24, 24, dtype=jnp.float8_e4m3fn
+    )
+    assert (prefill.bq_sz, prefill.bkv_sz, prefill.batch_size) == (128, 512, 1)
