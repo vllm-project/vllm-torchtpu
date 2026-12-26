@@ -282,6 +282,10 @@ def test_decode_token_major_out_is_bit_exact(
     num_tokens, head_dim, page_size = 16, 128, 64
     kv_lens = np.zeros(num_tokens, np.int32)
     kv_lens[:num_seqs] = rng.integers(1, 1500, num_seqs)
+    kv_lens[: min(num_seqs, 1)] = 1  # a row with no cached tokens, only its new one
+    if d_block_pages is not None and num_seqs > 1:
+        # A row whose new token starts a block (its cached tokens fill the first).
+        kv_lens[1] = d_block_pages[0] * page_size + 1
     pages_per_seq = 24
     total_pages = num_tokens * pages_per_seq + 3
     cache_shape = K.get_kv_cache_shape(total_pages, page_size, 1, head_dim, dtype)
