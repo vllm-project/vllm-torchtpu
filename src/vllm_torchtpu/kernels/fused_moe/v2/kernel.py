@@ -3090,15 +3090,12 @@ def build_fused_ep_moe_kernel(**kwargs):
 # Here each arrival row lands in VMEM as one DMA and is reduced where it lands,
 # so the combine moves the rows in and the tokens out and nothing else.
 #
-# The row DMAs are emitted BESIDE the reduction rather than in a loop of their
-# own: they are scalar-unit work against a body that runs the vector unit, so
-# in one basic block the scheduler packs them into slots the reduction leaves
-# empty, and in a block of their own they are 20480 serial descriptor issues.
-#
-# What the schedule costs is the DESCRIPTOR, not the arithmetic: the body holds
-# at ~7.8 bundles per 4 KiB row however much vector work is taken out of it, so
-# the two things worth doing to it are shortening the scalar sequence a row
-# needs and keeping both DMA queues fed.
+# A row DMA is scalar-unit work (address arithmetic and issue, ~4 bundles a
+# descriptor) and the reduction is vector work, yet in one block the
+# scheduler issues the whole descriptor chain first and the reduction's own
+# scalar inputs (its coefficients) wait behind it. The output relayout at the
+# end of a step needs no scalar work at all, so part of the next rows are
+# started there instead (COMBINE_TAIL_SLOTS).
 # --------------------------------------------------------------------------- #
 # Tokens one combine step stages: the staging buffer is this many times topk
 # arrival rows, double-buffered against the step in flight.
@@ -3123,6 +3120,12 @@ COMBINE_PARITIES = 4
 # more lead keeps descriptors in flight across it. Must divide the rotation:
 # 0 < COMBINE_LEAD < COMBINE_PARITIES.
 COMBINE_LEAD = 2
+# Slots of each token whose row is started beside the step's output relayout;
+# the rest are started beside the reduction. Any value is correct for any
+# topk (it is capped at topk); 1 was tuned on one shape -- one v7x core, bf16
+# rows of 6144, topk 4, t_local=1024: 0 / 1 / 2 / 3 slots 27.1 / 26.1 / 26.6 /
+# 27.9 us.
+COMBINE_TAIL_SLOTS = 1
 
 
 def combine_step_tokens(t_local):
@@ -3202,13 +3205,11 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                 acc = term if acc is None else acc + term
             tile_vm[i] = cast(jax.Array, acc).astype(out_dtype)
 
-        def one_step(step, parity):
-            # The step's rows were started a step ago; the next step's are
-            # started beside this one's reduction, so their descriptor issue
-            # rides in slots the vector work leaves empty. The last step
-            # re-starts its own rows rather than branching -- the copy is never
-            # read and is drained below.
-            nxt = jnp.minimum(step + COMBINE_LEAD, steps - 1) * tb
+        def one_step(step, parity, starts):
+            # The step's rows were started COMBINE_LEAD steps ago; with
+            # `starts`, the rows COMBINE_LEAD steps ahead are started during
+            # this one (the last COMBINE_LEAD steps have none to start).
+            nxt = (step + COMBINE_LEAD) * tb
             base = step * tb
             npar = (parity + COMBINE_LEAD) % COMBINE_PARITIES
             pltpu.make_async_copy(
@@ -3221,16 +3222,22 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                     out_vm.at[parity], out_vm.at[parity], out_sems.at[parity]
                 ).wait()
 
+            tail_slots = min(COMBINE_TAIL_SLOTS, topk) if starts else 0
+            chunk_slots = range(tail_slots, topk) if starts else ()
+
             def one_chunk(chunk, carry):
                 for u in range(COMBINE_CHUNK):
                     i = chunk * COMBINE_CHUNK + u
-                    for k in range(topk):
+                    for k in chunk_slots:
                         start_row(nxt, npar, i, k)
                     reduce_token(base, parity, i)
                 return carry
 
             lax.fori_loop(0, tb // COMBINE_CHUNK, one_chunk, jnp.int32(0))
             for g in range(groups):
+                for i in range(g * gt, (g + 1) * gt):
+                    for k in range(tail_slots):
+                        start_row(nxt, npar, i, k)
                 out_vm[parity, pl.ds(g * gt, gt)] = tile_vm[pl.ds(g * gt, gt)].reshape(
                     gt, hidden
                 )
@@ -3240,7 +3247,15 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
 
         def step_pair(pair, carry):
             for parity in range(COMBINE_PARITIES):
-                one_step(pair * COMBINE_PARITIES + parity, parity)
+                step = pair * COMBINE_PARITIES + parity
+                if parity < COMBINE_PARITIES - COMBINE_LEAD:
+                    one_step(step, parity, True)
+                    continue
+                # steps % COMBINE_PARITIES == 0, so only these parities hold
+                # one of the last COMBINE_LEAD steps.
+                more = step + COMBINE_LEAD < steps
+                pl.when(more)(functools.partial(one_step, step, parity, True))
+                pl.when(~more)(functools.partial(one_step, step, parity, False))
             return carry
 
         for p in range(COMBINE_LEAD):
@@ -3248,10 +3263,6 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
                 for k in range(topk):
                     start_row(p * tb, p, i, k)
         lax.fori_loop(0, steps // COMBINE_PARITIES, step_pair, jnp.int32(0))
-        # The last COMBINE_LEAD steps re-start the final step's rows into the
-        # buffers the loop no longer reads; drain them, and the stores.
-        for p in range(COMBINE_LEAD):
-            pltpu.make_async_copy(rows_vm.at[p], rows_vm.at[p], row_sems.at[p]).wait()
         for p in range(COMBINE_PARITIES):
             pltpu.make_async_copy(out_vm.at[p], out_vm.at[p], out_sems.at[p]).wait()
 
