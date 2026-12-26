@@ -83,7 +83,7 @@ def routes(gather: str, num_tokens) -> bool:
 
 
 class Landing(NamedTuple):
-    """The receive buffers (HBM) and DMA receive semaphores of a later one-shot
+    """The receive buffers (VMEM) and DMA receive semaphores of a later one-shot
     collective, made by `rendezvous`: once a rank has run its `rendezvous`,
     its peers may write into them, so that collective skips its entry signal
     round and waits only for the signals `rendezvous` sent ahead of it."""
@@ -127,9 +127,9 @@ def _rendezvous_call(
     return pl.pallas_call(
         kernel,
         in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
-        out_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * len(shapes)
+        out_specs=[pl.BlockSpec(memory_space=pl.ANY)] * len(shapes)
         + [pl.BlockSpec(memory_space=pltpu.SEMAPHORE)],
-        out_shape=[jax.ShapeDtypeStruct(s, d) for s, d in zip(shapes, dtypes)]
+        out_shape=[pltpu.VMEM(s, d) for s, d in zip(shapes, dtypes)]
         + [pltpu.SemaphoreType.DMA((num_sems,))],
         compiler_params=pltpu.CompilerParams(
             collective_id=RENDEZVOUS_COLLECTIVE_ID, disable_semaphore_checks=True
@@ -154,7 +154,13 @@ def rendezvous(
     live. Returns ``(anchor, landing)``, `anchor` (an operand of this layer
     only, so that calls of different layers stay apart) tied to the call:
     work that takes the returned `anchor` runs after it. Exactly one
-    collective takes `landing` before the next `rendezvous` of the program."""
+    collective takes `landing` before the next `rendezvous` of the program.
+    Peers write into the buffers before this rank reaches that collective: it
+    relies on every rank's buffers sitting at the same address (one SPMD
+    program) and on XLA passing them to the collective as they are, never
+    through a copy (outputs placed in VMEM, aliased into the collective's
+    outputs), so the collective's consumers read them from VMEM as the
+    unlanded gather's."""
     call = _rendezvous_call(
         tuple(tuple(s) for s in shapes), tuple(dtypes), num_sems, axis, dcp, interpret
     )
@@ -259,18 +265,17 @@ def _gather_call(
             copy.wait_send()
 
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
-    out_spec = pl.BlockSpec(memory_space=pltpu.HBM) if landed else any_spec
     in_specs = [any_spec] * n
     recv = [pltpu.SemaphoreType.DMA((n * dcp,))]
     if landed:
-        in_specs += [out_spec] * n + [pl.BlockSpec(memory_space=pltpu.SEMAPHORE)]
+        in_specs += [any_spec] * n + [pl.BlockSpec(memory_space=pltpu.SEMAPHORE)]
         recv = []
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=in_specs,
-            out_specs=[out_spec] * n,
+            out_specs=[any_spec] * n,
             scratch_shapes=[
                 pltpu.SemaphoreType.DMA((n * sends_per,)),
                 *recv,
@@ -278,7 +283,7 @@ def _gather_call(
             ],
         ),
         out_shape=[
-            jax.ShapeDtypeStruct((dcp, *shape), dtype)
+            (pltpu.VMEM if landed else jax.ShapeDtypeStruct)((dcp, *shape), dtype)
             for shape, dtype in zip(shapes, dtypes)
         ],
         input_output_aliases={1 + n + i: i for i in range(n)} if landed else {},

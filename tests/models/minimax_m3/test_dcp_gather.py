@@ -226,7 +226,9 @@ def _run_worker(worker, *args):
         os.environ,
         JAX_PLATFORMS="cpu",
         XLA_FLAGS="--xla_force_host_platform_device_count=8",
-        PYTHONPATH=os.path.join(ROOT, "src"),
+        PYTHONPATH=os.pathsep.join(
+            filter(None, (os.path.join(ROOT, "src"), os.environ.get("PYTHONPATH")))
+        ),
     )
     return subprocess.run(
         [sys.executable, "-c", worker, KERNEL, *args],
