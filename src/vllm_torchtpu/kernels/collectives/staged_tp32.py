@@ -85,6 +85,12 @@ _VMEM_LIMIT_BYTES = 48 << 20
 SIDE_VMEM_LIMIT_BYTES = 60 << 20
 # Headroom under the limit for Mosaic's own scratch.
 _VMEM_SLACK_BYTES = 8 << 20
+# Mosaic's exit check of each DMA semaphore costs four dependent bundles per
+# semaphore, serial at the end of the kernel: 152 semaphores in a 64-row
+# all-reduce tail, 108 in the decode MoE output gather. Skipped, because
+# every kernel here (and its Side or Epilogue) waits each DMA it starts, as
+# any kernel added here must.
+_DISABLE_SEMAPHORE_CHECKS = True
 
 
 def _size(stage: Sequence[str]) -> int:
@@ -516,6 +522,7 @@ def produce_and_all_gather(
         compiler_params=pltpu.CompilerParams(
             collective_id=collective_id,
             skip_device_barrier=True,
+            disable_semaphore_checks=_DISABLE_SEMAPHORE_CHECKS,
             vmem_limit_bytes=(
                 SIDE_VMEM_LIMIT_BYTES if side is not None else _VMEM_LIMIT_BYTES
             ),
@@ -768,6 +775,7 @@ def all_reduce(
         compiler_params=pltpu.CompilerParams(
             collective_id=collective_id,
             skip_device_barrier=True,
+            disable_semaphore_checks=_DISABLE_SEMAPHORE_CHECKS,
             vmem_limit_bytes=vmem_limit,
         ),
         name=name or f"staged_all_reduce-r_{x.shape[0]}-h_{x.shape[1]}",
