@@ -187,6 +187,8 @@ The following combinations are rejected at startup with `NotImplementedError`:
 - Single-host multi-port DP (`additional_config["tpu_multiport_dp"]`)
 - Ray multihost backend (`TPU_MULTIHOST_BACKEND=ray`)
 
+Setting `additional_config["tpu_cpu_pinning"]["engine"]` to anything other than `"off"` is also rejected at startup with `SlicePinError` because the worker runs inside EngineCore.
+
 ---
 
 ## EP Weight Filtering
