@@ -1172,6 +1172,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             presum_rows=presum,
             presum_chips=presum
             and presum_chips
+            and x.shape[0] >= _SP_PRESUM_CHIPS_MIN_TOKENS
             and presum_supported(
                 x.shape[0], topk, slots, _SP_TILE_M, hidden, chips=True
             ),
@@ -1252,10 +1253,12 @@ _SP_HEIGHT_RUNGS = 1
 # (`fused_ep_moe_v2`'s ``presum_rows``), and across a chip's two cores
 # (`presum_chips`, where the mesh pairs them: `_pairs_chip_cores`). On
 # MiniMax-M3.1 prefill shapes the kernel is bound by its bf16 return push
-# over the off-chip links at 6144 and 8192 tokens (6144: 478 -> 408 us per
-# call with both pre-sums, 8 routing samples) and by compute at 4096, where
-# the pre-sum's own work would be a net cost.
+# over the off-chip links at 6144 and 8192 tokens and by compute at 4096,
+# where the pre-sum's own work would be a net cost. The chip step pays off
+# from 8192: with it at 6144 as well that step measured -1.34% against -2.49%
+# with the per-shard pre-sum alone.
 _SP_PRESUM_MIN_TOKENS = 6144
+_SP_PRESUM_CHIPS_MIN_TOKENS = 8192
 # Local tokens from which the SP op's slab scatters wait for its activation
 # all-gather (`fused_ep_moe_v2`'s ``agq_min_local_tokens``). Unfenced, XLA
 # enqueues the all-gather behind the scatters, so the replica split, the
