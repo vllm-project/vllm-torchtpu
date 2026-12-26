@@ -1211,5 +1211,5 @@ def test_fused_scale_buffers_are_fresh_bases_aliased_by_the_parameters():
 
 
 def test_sp_tile_height_follows_the_step_size():
-    assert bridge._sp_tile_m(1024) == bridge._sp_tile_m(3072) == bridge._SP_SMALL_TILE_M
-    assert bridge._sp_tile_m(4096) == bridge._sp_tile_m(8192) == bridge._SP_TILE_M
+    assert bridge._sp_tile_m(1024) == bridge._sp_tile_m(2048) == bridge._SP_SMALL_TILE_M
+    assert bridge._sp_tile_m(3072) == bridge._sp_tile_m(8192) == bridge._SP_TILE_M

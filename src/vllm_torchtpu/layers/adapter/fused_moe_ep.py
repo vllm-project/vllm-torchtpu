@@ -1241,13 +1241,13 @@ def _mask_padded_rows(gating, is_padding, rank):
 # The SP op's tile: an SP step's ~4096 routed rows per rank over 16 experts
 # fill 256-row tiles, which halve the per-row weight requantization of 128-row
 # ones. One tile height per step (`_sp_tile_m` picks it by the step's size):
-# a second (a 128-row tail) is a second copy of the FFN
-# body, and the larger program costs every call more than the short tails save
-# (13-17 us per call on served MiniMax-M3.1 routing). Its tiles ship
-# through the HBM slab (`commit_slab`): there the wire is the longer of compute
-# and transport, and shipping from the staging buffer stalls the tile loop on
-# it. Measured on MiniMax-M3.1 prefill shapes (1024 rows/rank, ep 8, top-4):
-# kernel 783 -> 686 us, same output bits.
+# a second (a 128-row tail) is a second copy of the FFN body, and the larger
+# program costs every call more than the short tails save (13-17 us per call
+# on served MiniMax-M3.1 routing). Its tiles ship through the HBM slab
+# (`commit_slab`): there the wire is the longer of compute and transport, and
+# shipping from the staging buffer stalls the tile loop on it. Measured on
+# MiniMax-M3.1 prefill shapes (1024 rows/rank, ep 8, top-4): kernel 783 -> 686
+# us, same output bits.
 _SP_TILE_M = 256
 _SP_HEIGHT_RUNGS = 1
 # Below _SP_SMALL_TILE_MAX_TOKENS an SP step's routed rows (~T / 2 per rank
@@ -1256,9 +1256,11 @@ _SP_HEIGHT_RUNGS = 1
 # Measured on MiniMax-M3.1 prefill shapes (ep 8, top-4), kernel us at
 # 1024/2048/3072 tokens, same output bits: uniform routing 276/282/288 ->
 # 231/238/248; served routing counts, whose hot experts take a second tile,
-# 275/306/335 -> 254/313/335.
+# 275/306/335 -> 254/313/335. In served prefill steps (leg microbench, per-layer
+# median) 272/302/312 -> 238/291/320: from 3072 tokens the second tiles of the
+# experts over 128 rows cost more than the shorter body saves.
 _SP_SMALL_TILE_M = 128
-_SP_SMALL_TILE_MAX_TOKENS = 4096
+_SP_SMALL_TILE_MAX_TOKENS = 3072
 
 
 def _sp_tile_m(num_tokens: int) -> int:
