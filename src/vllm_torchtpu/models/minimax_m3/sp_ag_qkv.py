@@ -27,8 +27,8 @@ from typing import NamedTuple
 
 import jax
 import numpy as np
-from jax.experimental.pallas import tpu as pltpu
 import torch
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 from torch import nn

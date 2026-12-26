@@ -73,6 +73,8 @@ SITE_FAMILY: dict[tuple[str, str], str] = {
 # qar_all_reduce, qar_reduce_scatter, residual_ar, moe_tp_decode.all_reduce,
 # fused_moe.v2, adaptive_fused_moe, mega_moe, fused_moe_decode).
 DECLARED_SCOPE: dict[str, tuple[str, str]] = {
+    "kernels.fused_moe.v2.kernel": (
+        "all", "entry barrier `_signal_all` signals every i in range(ep) of the EP mesh"),
     "kernels.collectives.tp_all_reduce": (
         "all", "barrier signals every d in range(n) of the 1-D TP mesh"),
     "kernels.collectives.tp_all_reduce:group_exchange": (

@@ -266,8 +266,8 @@ def add_norm_quant(
     assert rows % tm == 0, (rows, tm)
     assert not words or tm % 32 == 0, tm
     assert not (words and ep_rows) and (not ep_rows or hidden % 128 == 0), hidden
-    if ring and (tp := pipeline_rows(rows)):
-        assert shard.dtype == update.dtype == jnp.bfloat16, (shard.dtype, update.dtype)
+    bf16 = shard.dtype == update.dtype == jnp.bfloat16
+    if ring and bf16 and (tp := pipeline_rows(rows)):
         extra = "ep" if ep_rows else "words" if words else None
         return _pipelined(
             shard, update, weight, eps=eps, tm=tp, extra=extra, interpret=interpret
