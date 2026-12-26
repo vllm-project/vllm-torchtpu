@@ -1117,6 +1117,7 @@ def _get_msa_dcp_write_op(
     head_major: bool = False,
     kv_stack: bool = False,
     scale_share: int = 1,
+    rotate_q: bool = True,
 ) -> Callable[..., Any]:
     """A Shared layer's writes of MSA index reuse (`msa_dcp.msa_write_dcp`:
     the score op's writes alone, the same bytes). With `fp4` it also takes
@@ -1125,7 +1126,9 @@ def _get_msa_dcp_write_op(
     it takes `gather_group_kv_head_major`'s ``[G, T, 3 * D]`` in place of
     ``k`` and ``v``. `kv_stack` (fp4): layer-stacked caches
     (`get_msa_dcp_op`), the layer's ``int32[1]`` operand just ahead of
-    ``q``; the stacks are returned whole."""
+    ``q``; the stacks are returned whole. ``rotate_q`` False (fp4,
+    TPU_MINIMAX_M3_HP_Q_EXCHANGE): ``q`` is returned as it came (the
+    attention op rotates it)."""
     if kv_stack and not fp4:
         _kv_stack_refuse("the 8/16-bit DCP write op")
 
@@ -1180,7 +1183,7 @@ def _get_msa_dcp_write_op(
             kv_cache,
             index_cache,
             msa_fp4.pages_of(scale_cache),
-            msa_fp4.rotate_queries(q),
+            msa_fp4.rotate_queries(q) if rotate_q else q,
         )
 
     def _write_fp4_jax(
@@ -1275,9 +1278,12 @@ def _get_msa_dcp_write_op(
             block_tables, query_start_loc, dcp_rank, q, kv_stack_layer,
         )  # fmt: skip
 
+    if not rotate_q and not (fp4 and head_major and not kv_stack):
+        raise ValueError("unrotated queries: the 4-bit head-major write op only")
     if fp4 and head_major:
         op = pallas.jax_op(
-            f"pallas::minimax_m3_msa_dcp_fp4_reuse_write_hm_{suffix}",
+            f"pallas::minimax_m3_msa_dcp_fp4_reuse_write_hm_{suffix}"
+            + ("" if rotate_q else "_qraw"),
             _write_fp4_hm_stk_jax if kv_stack else _write_fp4_hm_jax,
             donate_argnums=(2, 3, 4),
         )
@@ -1855,9 +1861,13 @@ def _get_msa_dcp_fp4_op(
     # padded [T, 3, 128] gather; the same values.
     write_hm_op = indexed_hm_op = kv4_pack_op = None
     if indexed_op is not None and msa_fp4.k29_glue("kvhm"):
+        # TPU_MINIMAX_M3_HP_Q_EXCHANGE: the attention op rotates the queries
+        # (with their exchange, `msa_dcp_heads.q_exchange`).
+        q_raw = bool(envs.TPU_MINIMAX_M3_HP_Q_EXCHANGE) and not kv_stack
         write_hm_op = _get_msa_dcp_write_op(
-            dcp, suffix, True, scale_row0=scale_row0, head_major=True
-        )
+            dcp, suffix, True, scale_row0=scale_row0, head_major=True,
+            rotate_q=not q_raw,
+        )  # fmt: skip
         # TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS: that gather's K/V as 4-bit
         # nibbles and scales (`kv4_gather_step`).
         kv4_pack_op = _get_kv4_pack_op(kv_head_replicas)
@@ -1872,6 +1882,7 @@ def _get_msa_dcp_fp4_op(
             suffix,
             scale_row0=scale_row0,
             head_major=True,
+            q_raw=q_raw,
         )
     split_max = index_split_max_tokens()
     split_score_op = split_merge_op = split_merge_mine_op = None
@@ -3016,6 +3027,7 @@ def _get_msa_dcp_heads_indexed_op(
     suffix: str,
     scale_row0: int = 0,
     head_major: bool = False,
+    q_raw: bool = False,
 ) -> Callable[..., torch.Tensor]:
     """`_get_msa_dcp_heads_op` that also runs the indexer
     (`msa_dcp_heads.attend_and_merge_indexed`,
@@ -3023,7 +3035,9 @@ def _get_msa_dcp_heads_indexed_op(
     queries and the index cache in place of the candidates, after the
     write-only scoring op. `head_major` (TPU_MINIMAX_M3_K29_GLUE "kvhm"):
     the index queries come as `gather_group_kv_head_major`'s ``[G, T, 3 *
-    D]`` (split here, where XLA fuses the split into its consumers)."""
+    D]`` (split here, where XLA fuses the split into its consumers).
+    `q_raw` (TPU_MINIMAX_M3_HP_Q_EXCHANGE): the queries come unrotated
+    (`msa_dcp_heads.attend_and_merge`'s `q_raw`)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
@@ -3077,6 +3091,7 @@ def _get_msa_dcp_heads_indexed_op(
             local_blocks=local_blocks,
             decode_rows=decode_rows,
             rs_out_precision=envs.TPU_DCP_RS_OUT_PRECISION,
+            **({"q_raw": True} if q_raw else {}),
         ),
         mesh=mesh,
         in_specs=specs,
@@ -3116,7 +3131,8 @@ def _get_msa_dcp_heads_indexed_op(
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         f"pallas::minimax_m3_msa_dcp_heads_attend_ix_{suffix}_r{decode_rows}"
-        + ("_hm" if head_major else ""),
+        + ("_hm" if head_major else "")
+        + ("_qraw" if q_raw else ""),
         _attend_jax,
         mesh=mesh,
         input_partition_specs=specs,

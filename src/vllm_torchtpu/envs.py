@@ -559,6 +559,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG: str = ""
     TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR: int = 1
     TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT: bool = False
+    TPU_MINIMAX_M3_HP_Q_EXCHANGE: bool = False
     TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR: bool = False
     TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: str = ""
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
@@ -4055,6 +4056,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # group (one chip's cores). Same outputs bit for bit.
     "TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT": env_bool(
         "TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT", default=False
+    ),
+    # With TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT and the head-parallel indexer
+    # (TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER, K29 "kvhm"): one Pallas
+    # call rotates the step's query heads and copies each 8-row run straight
+    # into its replica's attention input by DMA, and hands the decode rows'
+    # rotated heads to their DCP attention (`msa_dcp_heads.q_exchange`), in
+    # place of the rotation, its relayouts, the queries' all-to-all and the
+    # decode rows' gather. Same bits. Default off (set for c48).
+    "TPU_MINIMAX_M3_HP_Q_EXCHANGE": env_bool(
+        "TPU_MINIMAX_M3_HP_Q_EXCHANGE", default=False
     ),
     # MiniMax M3 MSA DCP over several KV heads: gather the group's K/V/index
     # queries lane-dense ([T, 3 * D] rows) and hand the scoring op the
