@@ -351,7 +351,9 @@ def test_prefill_tile_and_window_keeps_decode_unchanged():
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "row_start,row_count", [(0, 0), (0, 384), (16, 512), (64, 512)]
+    "row_start,row_count",
+    # Empty; between one and two tiles; unaligned; negative; past the end.
+    [(0, 0), (0, 384), (16, 256), (-32, 256), (64, 512)],
 )
 def test_fused_output_projection_rejects_bad_slices(monkeypatch, row_start, row_count):
     """Exact admission rejects invalid row_start/row_count before lowering."""
@@ -417,8 +419,12 @@ def test_fused_output_projection_prefill_is_bitwise_equal(tokens, pattern):
     )
 
 
-def test_fused_output_projection_slice_with_remainder_matches_full():
-    """Nonzero row_start + remainder tile matches the full call's slice bitwise."""
+@pytest.mark.parametrize("row_count,rest", [(544, 256), (416, 416), (640, 0)])
+def test_fused_output_projection_slice_matches_full(row_count, rest):
+    """A slice at a nonzero row_start matches the full call's rows bitwise.
+
+    544 rows run a 288-row tile and a 256-row remainder, 416 one static tile,
+    640 two equal tiles."""
     if ob.get_tpu_version() != 7:
         pytest.skip("Fused output projection is qualified on TPU v7")
     from vllm_torchtpu.kernels.deepseek_v41 import output_projection as fo
@@ -431,8 +437,8 @@ def test_fused_output_projection_slice_with_remainder_matches_full():
     sb = jnp.asarray(rng.uniform(0.005, 0.03, (5120,)), jnp.float32)
 
     full = fo.fused_output_projection(x, wa, sa, wb, sb)
-    # 640 = 512 + 128 exercises both a full prefill tile and a remainder tile.
-    row_start, row_count = 64, 640
+    assert fo.token_tiles(row_count, fo.PREFILL_MAX_TILE)[2] == rest
+    row_start = 64
     sliced = fo.fused_output_projection(
         x, wa, sa, wb, sb, row_start=row_start, row_count=row_count
     )[:row_count]

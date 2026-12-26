@@ -269,6 +269,7 @@ def test_split_proj_mhc_eligibility_and_state_lifecycle():
     assert not split_proj_mhc.is_eligible_tokens(128)
     assert not split_proj_mhc.is_eligible_tokens(288)
     assert not split_proj_mhc.is_eligible_tokens(1024)
+    assert split_proj_mhc.is_eligible_tokens(1536)
     assert split_proj_mhc._split_halves(2048) == (1024, 1024)
     assert split_proj_mhc.is_eligible_tokens(2048)
 
@@ -290,10 +291,10 @@ def test_try_arm_layer_rejects_out_of_envelope_configs(monkeypatch):
     """Unsupported head/hidden shapes or chip versions fall back instead of arming."""
     from types import SimpleNamespace
 
-    from vllm_torchtpu.kernels.quantized_matmul import tuned_block_sizes as tbs
+    from vllm_torchtpu.kernels.deepseek_v41 import output_projection as fo
     from vllm_torchtpu.models.vllm.deepseek_v41.v2 import split_proj_mhc
 
-    monkeypatch.setattr(tbs, "get_tpu_version", lambda: 7)
+    monkeypatch.setattr(fo, "get_tpu_version", lambda: 7)
 
     def _make_layer(*, heads=64, hidden=5120, hc_mult=4, csa2=True, fused_wo_b=True):
         return SimpleNamespace(
@@ -322,17 +323,59 @@ def test_try_arm_layer_rejects_out_of_envelope_configs(monkeypatch):
             ),
         )
 
-    assert not split_proj_mhc._layer_matches_kernel_envelope(_make_layer(heads=32))
-    assert not split_proj_mhc._layer_matches_kernel_envelope(_make_layer(hidden=4096))
-    assert not split_proj_mhc._layer_matches_kernel_envelope(_make_layer(csa2=False))
-    assert split_proj_mhc._layer_matches_kernel_envelope(_make_layer())
+    assert split_proj_mhc._kernel_envelope_problem(_make_layer(heads=32)) is not None
+    assert split_proj_mhc._kernel_envelope_problem(_make_layer(hidden=4096)) is not None
+    assert split_proj_mhc._kernel_envelope_problem(_make_layer(csa2=False)) is not None
+    assert split_proj_mhc._kernel_envelope_problem(_make_layer()) is None
 
-    monkeypatch.setattr(tbs, "get_tpu_version", lambda: 6)
-    assert not split_proj_mhc._layer_matches_kernel_envelope(_make_layer())
+    monkeypatch.setattr(fo, "get_tpu_version", lambda: 6)
+    assert split_proj_mhc._kernel_envelope_problem(_make_layer()) is not None
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("rows,split", [(2048, True), (1024, False)])
+def test_decoder_layer_defers_the_projection_only_on_split_buckets(
+    monkeypatch, rows, split
+):
+    """The layer arms deferral per bucket and refuses a routed tuple left over."""
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import model as v2_model
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import split_proj_mhc
+
+    layer = v2_model.DeepseekV41DecoderLayer.__new__(v2_model.DeepseekV41DecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer._split_proj_mhc = True
+    x = torch.empty((rows, 1))
+    deferred = []
+
+    def base(self, x):
+        out = split_proj_mhc.maybe_defer_project_out(x, 1, 2, 3, 4)
+        deferred.append(out is not None)
+        if out is not None:
+            split_proj_mhc.pop_deferred_project_out(out)
+        return x
+
+    monkeypatch.setattr(v2_model.DeepseekV41DecoderLayer, "_base_forward", base)
+    assert layer.forward(x) is x
+    assert deferred == [split]
+    if not split:
+        return
+
+    def leaves_routed(self, x):
+        split_proj_mhc.set_routed(("g0", "g1", "rs0", "rs1"))
+        return x
+
+    monkeypatch.setattr(
+        v2_model.DeepseekV41DecoderLayer, "_base_forward", leaves_routed
+    )
+    with pytest.raises(RuntimeError, match="unconsumed state"):
+        layer.forward(x)
+    assert split_proj_mhc.pop_routed() is None
+
+
+@pytest.mark.multichip
 @pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU7x split overlap")
-def test_split_proj_mhc_local_matches_unsplit_bitwise_on_tpu7x():
+@pytest.mark.parametrize("early_prep", [False, True])
+def test_split_proj_mhc_local_matches_unsplit_bitwise_on_tpu7x(early_prep):
     """Two-half split projection + mHC + FP8 gather matches unsplit bitwise on v7."""
     from jax.sharding import Mesh, PartitionSpec
 
@@ -390,7 +433,7 @@ def test_split_proj_mhc_local_matches_unsplit_bitwise_on_tpu7x():
     )
 
     def _run_split(*args):
-        return split_proj_mhc._split_proj_mhc_local(*args, early_prep=False, **kw)
+        return split_proj_mhc._split_proj_mhc_local(*args, early_prep=early_prep, **kw)
 
     def _run_ref(
         out_l,

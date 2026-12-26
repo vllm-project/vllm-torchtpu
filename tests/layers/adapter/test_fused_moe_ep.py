@@ -1615,6 +1615,9 @@ def test_fused_ep_padding_uses_stage_bounds_and_obeys_the_global_switch(
 
 def test_split_routed_op_skips_dynamic_eplb_and_rejects_expert_load(monkeypatch):
     """arm_split_routed_op skips dynamic-EPLB layers and _build_op refuses both."""
+    # Both maps are keyed by id(op), and this test's ops do not outlive it.
+    monkeypatch.setattr(bridge, "_SPLIT_RECIPES", {})
+    monkeypatch.setattr(bridge, "_SPLIT_ROUTED_OPS", {})
     built: list[dict] = []
 
     def fake_build_op(*_args, **kwargs):
@@ -1676,3 +1679,39 @@ def test_split_routed_op_skips_dynamic_eplb_and_rejects_expert_load(monkeypatch)
             has_expert_load=True,
             has_split_routed=True,
         )
+
+
+@pytest.mark.parametrize("routed", [("g0", "g1", "rs0", "rs1"), None])
+def test_fused_moe_ep_runs_the_split_op_only_with_a_routed_tuple(monkeypatch, routed):
+    """The sibling op gets the usual operands, then the routed tuple, in order."""
+    calls = []
+
+    def make(name):
+        def op(*args):
+            calls.append((name, args))
+            return args[0]
+
+        return op
+
+    op = make("whole")
+    owner = SimpleNamespace(**{bridge.FUSED_MOE_EP_OP_ATTR: op})
+    monkeypatch.setattr(
+        bridge, "_SPLIT_ROUTED_OPS", {id(op): (make("split"), lambda: routed)}
+    )
+    hidden, weights = torch.zeros(4, 8), torch.empty(0)
+    slot = torch.zeros((8, 1), dtype=torch.int32)
+    bridge.fused_moe_ep(
+        owner,
+        hidden,
+        weights,
+        weights,
+        torch.ones(1, 1),
+        torch.ones(1, 1),
+        torch.zeros(4, 8),
+        expert_slot=slot,
+    )
+    ((name, args),) = calls
+    if routed is None:
+        assert name == "whole" and args[-1] is slot
+    else:
+        assert name == "split" and args[-5] is slot and args[-4:] == routed

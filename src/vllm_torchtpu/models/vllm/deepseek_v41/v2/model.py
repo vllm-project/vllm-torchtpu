@@ -867,8 +867,11 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         for layer_idx in range(start_layer, end_layer):
             layer = layers[layer_idx]
             if isinstance(layer, DeepseekV41DecoderLayer):
-                layer._split_proj_mhc = split_proj_mhc.try_arm_layer(layer)
-                armed += int(layer._split_proj_mhc)
+                reason = split_proj_mhc.try_arm_layer(layer)
+                layer._split_proj_mhc = reason is None
+                armed += int(reason is None)
+                if reason is not None:
+                    logger.info_once("split_proj_mhc overlap not armed: %s", reason)
         if armed:
             logger.info("Armed split_proj_mhc_ag overlap on %d decoder layers", armed)
 

@@ -135,12 +135,47 @@ def test_sliced_return_fp8_exports_on_tpu7x():
     assert exported.out_avals[6].shape == (1024, 1)
 
 
+@pytest.mark.cpu_test
+def test_slice_arguments_are_admitted_exactly(monkeypatch):
+    """A row_start without row_count and a partial carry are both refused."""
+    info = mhc.pltpu.get_tpu_info_for_chip(mhc.pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(mhc.pltpu, "get_tpu_info", lambda: info)
+    t = 256
+    flat = jax.ShapeDtypeStruct((t, M * D), jnp.bfloat16)
+    pre = jax.ShapeDtypeStruct((t, M), jnp.float32)
+    specs = (
+        jax.ShapeDtypeStruct((t, D), jnp.bfloat16),
+        flat,
+        jax.ShapeDtypeStruct((t, M, 1), jnp.float32),
+        jax.ShapeDtypeStruct((t, M, M), jnp.float32),
+        jax.ShapeDtypeStruct((M * D, 128), jnp.bfloat16),
+        jax.ShapeDtypeStruct((3,), jnp.float32),
+        jax.ShapeDtypeStruct((M * (M + 2),), jnp.float32),
+        pre,
+    )
+    with pytest.raises(AssertionError, match="row_start needs row_count"):
+        jax.eval_shape(lambda *a: mhc.shifted_post_pre_rms(*a, row_start=128), *specs)
+    x_half = jax.ShapeDtypeStruct((128, D), jnp.bfloat16)
+    with pytest.raises(AssertionError, match="all five carry buffers"):
+        jax.eval_shape(
+            lambda *a: mhc.shifted_post_pre_rms(
+                *a, row_start=128, row_count=128, out_buffers_in=(a[1], a[0])
+            ),
+            x_half,
+            *specs[1:],
+        )
+
+
 @pytest.mark.skipif("jax.default_backend() != 'tpu'", reason="TPU7x mHC kernel")
-def test_sliced_return_fp8_matches_unsliced_and_rowquant_bitwise():
+@pytest.mark.parametrize("early_prep", [False, True])
+def test_sliced_return_fp8_matches_unsliced_and_rowquant_bitwise(early_prep):
     """Two-half sliced shifted_post_pre_rms + return_fp8 matches unsliced bitwise."""
     from vllm_torchtpu.kernels.fused_moe.v2.kernel import rowquant_fp8
 
     x, flat, post, comb, pre, weight, scale, base, norm = _inputs(2048)
+    # A zero row in each half takes the quantizer's no-usable-scale path.
+    zero_rows = jnp.array([0, 1024])
+    x, flat = x.at[zero_rows].set(0), flat.at[zero_rows].set(0)
 
     def _unsliced(x, flat, post, comb, weight, scale, base, pre, norm):
         return mhc.shifted_post_pre_rms(
@@ -161,6 +196,7 @@ def test_sliced_return_fp8_matches_unsliced_and_rowquant_bitwise():
             row_start=0,
             row_count=1024,
             return_fp8=True,
+            early_prep=early_prep,
             return_raw_carry=True,
         )
         *out5, q1, rs1 = mhc.shifted_post_pre_rms(
@@ -177,6 +213,7 @@ def test_sliced_return_fp8_matches_unsliced_and_rowquant_bitwise():
             row_count=1024,
             out_buffers_in=carry,
             return_fp8=True,
+            early_prep=early_prep,
         )
         return (
             *out5,
@@ -194,6 +231,7 @@ def test_sliced_return_fp8_matches_unsliced_and_rowquant_bitwise():
             np.ascontiguousarray(g).view(np.uint8),
         )
     q_ref, rs_ref = jax.jit(rowquant_fp8)(ref5[3])
+    assert not np.asarray(q_ref)[[0, 1024]].any()
     np.testing.assert_array_equal(
         np.asarray(q_got).view(np.uint8), np.asarray(q_ref).view(np.uint8)
     )

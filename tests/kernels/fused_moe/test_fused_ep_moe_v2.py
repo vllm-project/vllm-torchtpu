@@ -931,7 +931,9 @@ def test_fp4_block512_tracks_dense_reference_and_routing_plan():
 
 
 @pytest.mark.parametrize("pad_scale_rows", [False, True], ids=["scale_3d", "scale_2d"])
-def test_fp4_prefill_trimmed_block512_tracks_dense_reference(pad_scale_rows):
+def test_fp4_prefill_trimmed_block512_tracks_dense_reference(
+    monkeypatch, pad_scale_rows
+):
     """Prefill FP4 (push_from_vmem=False) with trimmed inter and paired tail K-block."""
     mesh = _mesh()
     ep = mesh.shape[AXIS]
@@ -946,18 +948,8 @@ def test_fp4_prefill_trimmed_block512_tracks_dense_reference(pad_scale_rows):
     weights, scales, decoded = _make_fp4_weights(
         mesh, 44, hidden=hidden, inter=inter, e_total=e_total, rhs_qb=rhs_qb
     )
-    # Match the loader contract certified by logical_intermediate_size:
-    # trailing gate/up columns and down rows past logical_inter are zero-padded.
-    z_w1 = jnp.zeros((), weights[0].dtype)
-    z_w2 = jnp.zeros((), weights[1].dtype)
-    weights = (
-        weights[0]
-        .at[:, :, logical_inter:inter]
-        .set(z_w1)
-        .at[:, :, inter + logical_inter :]
-        .set(z_w1),
-        weights[1].at[:, logical_inter:, :].set(z_w2),
-    )
+    # The columns and rows past logical_inter stay random. The reference slices
+    # them off, so a build that reads them fails the comparison.
     if pad_scale_rows:
         scales_in = (
             _row_padded_flat(mesh, scales[0], hidden, rhs_qb),
@@ -978,7 +970,19 @@ def test_fp4_prefill_trimmed_block512_tracks_dense_reference(pad_scale_rows):
         rhs_qb=rhs_qb,
         logical_intermediate_size=logical_inter,
     )
+    # Build afresh, and record that the build took the fused epilogue.
+    fused_calls = []
+    real_fused = kernel.expert_ffn_blockscale_fused
+
+    def spy(*args, **kwargs):
+        fused_calls.append(kwargs.get("logical_intermediate_size"))
+        return real_fused(*args, **kwargs)
+
+    kernel._BUILD_CACHE.clear()
+    layer._LAYER_SM_CACHE.clear()
+    monkeypatch.setattr(kernel, "expert_ffn_blockscale_fused", spy)
     out = fused_ep_moe_v2(x, *weights, *scales_in, gating, sharded_plan=True, **common)
+    assert fused_calls and set(fused_calls) == {logical_inter}
     decoded_w1 = jnp.concatenate(
         [
             decoded[0][:, :, :logical_inter],
