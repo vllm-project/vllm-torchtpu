@@ -42,6 +42,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     build_routing_tables_sharded,
     expert_visit_list,
     local_slab_rows,
+    mesh_wire_hops,
     pair_block_hist,
     pow2_shift,
     presum_absorbed,
@@ -380,6 +381,7 @@ def fused_ep_moe_v2(
     tail_barrier=True,
     presum_rows=False,
     presum_chips=False,
+    wire_hops=None,
     agq_min_local_tokens=AGQ_MIN_LOCAL_TOKENS,
     one_scatter=False,
     small_exchange=False,
@@ -470,6 +472,10 @@ def fused_ep_moe_v2(
     are one chip's two cores) pre-sums the two cores' rows of a token owned
     off their chip once more, so the chip pushes one row per (token, chip)
     where their visits allow (`host.presum_absorbed`).
+    wire_hops ([ep][ep] chip-link hops in mesh order, `host.mesh_wire_hops`)
+    orders each expert slab's runs farthest chip first; None reads them off
+    the mesh's devices, which the serving mesh's compile-only devices do not
+    carry.
     agq_min_local_tokens: the local tokens from which the slab scatters
     wait for the activation all-gather (`AGQ_MIN_LOCAL_TOKENS`); None never
     makes them wait.
@@ -561,6 +567,10 @@ def fused_ep_moe_v2(
                 )
     (ax,) = mesh.axis_names
     ep = mesh.shape[ax]
+    # Shards index the mesh (remote copies address mesh positions), so the
+    # slab order's link distances are read in mesh order.
+    if wire_hops is None:
+        wire_hops = mesh_wire_hops(mesh.devices.reshape(-1))
     if mesh_ep_ranks is not None:
         mesh_ep_ranks = tuple(int(rank) for rank in mesh_ep_ranks)
         if tuple(sorted(mesh_ep_ranks)) != tuple(range(ep)):
@@ -876,6 +886,7 @@ def fused_ep_moe_v2(
             block=block,
             tile_m=capacity,
             shard_stride=ragged_stride,
+            wire_hops=wire_hops,
         )
         absorbed = None
         if presum_rows:
@@ -944,6 +955,7 @@ def fused_ep_moe_v2(
                 shard_stride=ragged_stride,
                 relayed=relayed,
                 tile_m=capacity,
+                wire_hops=wire_hops,
             )
         relay_rows = T if presum_chips else 0
         if fence_scatters:
@@ -1286,6 +1298,7 @@ def fused_ep_moe_v2(
         bool(tail_barrier),
         bool(presum_rows),
         bool(presum_chips),
+        wire_hops,
         fence_scatters,
         bool(one_scatter),
         bool(small_exchange),

@@ -1015,6 +1015,16 @@ def _build_fused_ep_moe_kernel(
     # An unquantized wire's scale mirror only carries ones (wire_row_and_scale),
     # so such a build moves no mirror and its combine applies no row scale.
     moves_mirror = jnp.dtype(form.wire_dtype) != jnp.dtype(host.BF16)
+    # With mid-tile pushes a visit's last tile is pushed like any other, at
+    # the next tile's down-slab wait -- the next VISIT's first tile -- instead
+    # of a visit-end drain of its commits in front of the next visit: by
+    # then the commit has landed. The carry names the held tile's expert and
+    # slab block, and a pre-sum tile reads its partner rows (which may be in
+    # that tile) only from the same wait on. Mirror builds keep the drain.
+    defers_visit_drain = pushes_mid_tile and not moves_mirror
+    # A deferred last tile relays during the next tile: with no lead both
+    # cores could wait at one tile head for what the other sends inside it.
+    assert not (relays and defers_visit_drain) or host.RELAY_LEAD_TILES >= 1
     ls_window_rows = host.act_scale_window_rows(tile_m)
     gather_tiles = host.TOKEN_GATHER_TILES_PER_WINDOW
     gather_payload_rows = gather_tiles * tile_m
@@ -1200,6 +1210,23 @@ def _build_fused_ep_moe_kernel(
             src = w2s_hbm.at[expert, :, 0] if packed_scales else w2s_hbm.at[expert]
             return _slot_copy(src, w2s_vm, w2s_sems, slot)
 
+        def _refill_gate_up_scales(visit_i, slot, last_tile):
+            """Start the NEXT expert's gate/up scale table on a visit's last
+            tile at its down slab's wait, past the last read of this
+            expert's, so it lands under the down matmul instead of queueing
+            behind the down slab for the next visit's head. (At a barrier
+            the body already has: a DMA start among the gate/up chunks
+            orders the slot's reads around it, +10% of the tile in the
+            deviceless LLO.)"""
+            if not has_scales:
+                return
+
+            @pl.when(jnp.logical_and(last_tile, visit_i + 1 < n_visit))
+            def _():
+                w1s_copy(visit_sm[visit_i + 1], slot).start(
+                    priority=WEIGHT_DMA_PRIORITY
+                )
+
         def weight_starts(expert, slot):
             """Start every buffer slot `slot` holds for `expert`.
 
@@ -1215,7 +1242,7 @@ def _build_fused_ep_moe_kernel(
             w1_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
             w2_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
 
-        def weight_waits(expert, slot):
+        def weight_waits(expert, slot, down_scale_slot):
             """Wait for what the expert's first block needs.
 
             A streamed slab is not waited for here: the gate/up slab's wait
@@ -1229,7 +1256,7 @@ def _build_fused_ep_moe_kernel(
                 w2_copy(expert, slot).wait()
             if has_scales:
                 w1s_copy(expert, slot).wait()
-                w2s_copy(expert, slot).wait()
+                w2s_copy(expert, down_scale_slot).wait()
 
         def prologue():
             """Land the resident tables and start the first weight refills."""
@@ -1791,7 +1818,27 @@ def _build_fused_ep_moe_kernel(
                 # they have all retired by the loop's back edge, which is
                 # before this.
                 weight_starts(e, slot)
-            weight_waits(e, slot)
+            # The down scales' own slot (`host.down_scale_slots`): a streamed
+            # build alternates two by visit and starts the next expert's
+            # here, a visit ahead; the others stage them with the slab.
+            two_down_scale_slots = (
+                has_scales and host.down_scale_slots(nbuf, weight_format) != nbuf
+            )
+            # The visit end no longer starts the next down scales where a
+            # second slot starts them here (`starts_next_weights`).
+            assert two_down_scale_slots == (has_scales and starts_next_weights)
+            down_scale_slot = (
+                lax.rem(visit_i, jnp.int32(2)) if two_down_scale_slots else slot
+            )
+            weight_waits(e, slot, down_scale_slot)
+            if two_down_scale_slots:
+
+                @pl.when(visit_i + 1 < n_visit)
+                def _():
+                    w2s_copy(visit_sm[visit_i + 1], 1 - down_scale_slot).start(
+                        priority=WEIGHT_DMA_PRIORITY
+                    )
+
             if presum_rows:
                 # The first visit holds no absorber (an absorber is visited
                 # after its partners), so the list has had a visit to land.
@@ -2027,16 +2074,21 @@ def _build_fused_ep_moe_kernel(
                 other_parity = jnp.int32(1) - parity
 
                 def push_prev():
-                    """Push tile t - 1 of this visit, which the other parity
-                    holds (a visit's end zeroes the counts, so t == 0 pushes
-                    nothing), from the slab once its commits have landed."""
+                    """Push the previous tile, which the other parity holds,
+                    from the slab once its commits have landed: tile t - 1 of
+                    this visit, or (`defers_visit_drain`) the last tile of
+                    the visit before; nothing where the counts are zero (a
+                    drained visit end, the call's first tile)."""
                     prev = jnp.where(parity == 0, carried[2], carried[1])
 
                     @pl.when(prev > 0)
                     def _():
                         wait_commits(other_parity, prev)
-                        base = (t - 1) * tile_blocks
-                        push_rows(e, base, base + prev)
+                        if defers_visit_drain:
+                            held_e, base = carried[3], carried[4]
+                        else:
+                            held_e, base = e, (t - 1) * tile_blocks
+                        push_rows(held_e, base, base + prev)
 
                 has_next = t + 1 < n_tiles
                 next_t = t + 1
@@ -2154,14 +2206,19 @@ def _build_fused_ep_moe_kernel(
                     cursor_sm[0] = absorb_hi
                     first_chunk = jnp.minimum(absorb_hi - absorb_lo, presum_chunk)
 
-                    # A partner's expert ran in an earlier visit, and every
-                    # visit drains its commits (`drain_commits`) before the
-                    # next one starts, so its row is in the slab. Issued
-                    # here, never before this visit: the rows this visit's
-                    # first tile primed went out ahead of that drain.
-                    @pl.when(first_chunk > 0)
-                    def _():
-                        issue_partners(absorb_lo, first_chunk)
+                    # A partner's expert ran in an earlier visit, so its row
+                    # is in the slab once that visit's commits have landed:
+                    # drained at the visit's end (`drain_commits`), or, where
+                    # a visit's last tile is pushed by the next tile
+                    # (`defers_visit_drain`), waited at this tile's down-slab
+                    # wait, which is where the reads then issue (`at_down`).
+                    def first_partners():
+                        @pl.when(first_chunk > 0)
+                        def _():
+                            issue_partners(absorb_lo, first_chunk)
+
+                    if not defers_visit_drain:
+                        first_partners()
 
                 def compute_tile(height):
                     """Run the FFN on the tile's leading `height` rows.
@@ -2172,6 +2229,17 @@ def _build_fused_ep_moe_kernel(
                     """
                     full = height == tile_m
                     first_tile, last_tile = t == 0, t == n_tiles - 1
+
+                    def at_down():
+                        """Behind the down slab's wait, on every tile."""
+                        if pushes_mid_tile:
+                            push_prev()
+                        if presum_rows and defers_visit_drain:
+                            # Every earlier tile's commit has landed now.
+                            first_partners()
+                        if starts_next_weights:
+                            _refill_gate_up_scales(visit_i, slot, last_tile)
+
                     if rhs_packed4 and streams_weights:
                         # The gate/up slab's one wait, ahead of the row
                         # relayout: a wait is a scheduling barrier, and
@@ -2210,7 +2278,7 @@ def _build_fused_ep_moe_kernel(
                                     e,
                                     slot,
                                     first_tile,
-                                    at_down=push_prev if pushes_mid_tile else None,
+                                    at_down=at_down,
                                 )
                                 if streams_weights
                                 else None
@@ -2223,7 +2291,8 @@ def _build_fused_ep_moe_kernel(
                             widen_to=jnp.bfloat16 if fp4_colscale else FP8,
                         )
                         if fp4_colscale:
-                            w1s_slot, w2s_slot = w1s_vm.at[slot], w2s_vm.at[slot]
+                            w1s_slot = w1s_vm.at[slot]
+                            w2s_slot = w2s_vm.at[down_scale_slot]
                             if packed_scales:  # [nb, N / 2] int32 pairs
                                 w1s_slot = PackedScaleCols(w1s_slot)
                                 w2s_slot = PackedScaleCols(w2s_slot)
@@ -2244,7 +2313,7 @@ def _build_fused_ep_moe_kernel(
                                 w1_block,
                                 w2_block,
                                 w1s_vm[slot],  # [nb1, 2*inter] f32
-                                w2s_vm[slot],  # [nb2, hidden] f32
+                                w2s_vm[down_scale_slot],  # [nb2, hidden] f32
                                 qb=rhs_qb,
                                 act_fn=act_fn,
                                 w1b=w1b_row,
@@ -2372,7 +2441,19 @@ def _build_fused_ep_moe_kernel(
                             for copy in relay_list_copies():
                                 copy.wait()
 
-                if relays:
+                if relays and defers_visit_drain:
+                    # The previous tile's commits landed at this tile's
+                    # down-slab wait (`push_prev`): tile t - 1, or the last
+                    # tile of the visit before.
+                    prev = jnp.where(parity == 0, carried[2], carried[1])
+
+                    @pl.when(prev > 0)
+                    def _():
+                        lo = expert_base_sm[carried[3]] + carried[4] * ROWBLK
+                        send_relays(
+                            lo, lo + prev * ROWBLK, visit_i - jnp.where(t == 0, 1, 0)
+                        )
+                elif relays:
                     # Tile t - 1's commits landed at this tile's down-slab
                     # wait (`push_prev`).
                     @pl.when(t > 0)
@@ -2423,6 +2504,7 @@ def _build_fused_ep_moe_kernel(
                     tile_count + 1,
                     jnp.where(parity == 0, live_blocks, held[0]),
                     jnp.where(parity == 1, live_blocks, held[1]),
+                    *((e, tile_block_base) if defers_visit_drain else ()),
                     wslot,
                 )
 
@@ -2436,12 +2518,9 @@ def _build_fused_ep_moe_kernel(
                 @pl.when(visit_i + 1 < n_visit)
                 def _():
                     nxt = visit_sm[visit_i + 1]
-                    # Scales first: they are all the next visit's head waits
-                    # for, and the down slab behind them is a megabyte-scale
-                    # queue they would otherwise sit out.
-                    if has_scales:
-                        w1s_copy(nxt, slot).start(priority=WEIGHT_DMA_PRIORITY)
-                        w2s_copy(nxt, slot).start(priority=WEIGHT_DMA_PRIORITY)
+                    # Its scales went out earlier: the gate/up table at the
+                    # last tile's down wait, the down table at this visit's
+                    # head into its own slot.
                     w2_copy(nxt, slot).start(priority=WEIGHT_DMA_PRIORITY)
 
             # The next visited expert's first tile and windows went out under
@@ -2585,8 +2664,9 @@ def _build_fused_ep_moe_kernel(
             """One step of the visit list: compute, then drain and push."""
             e = visit_sm[visit_i]
             carry = expert_tiles(e, visit_i, carry)
-            if push_from_vmem:
-                # Each tile shipped itself; there is nothing left to flush.
+            if push_from_vmem or defers_visit_drain:
+                # Each tile shipped itself, or the next visit's first tile
+                # pushes this one's last: nothing to flush here.
                 return carry
             carry = drain_commits(carry)
             # The tile loop shipped every tile but the last one (two, without
@@ -2600,8 +2680,23 @@ def _build_fused_ep_moe_kernel(
                 send_relays(last, expert_base_sm[e] + expert_rows_sm[e], visit_i)
             return carry
 
-        carry0 = tuple(jnp.int32(0) for _ in range(6 if push_from_vmem else 4))
+        carry0 = tuple(
+            jnp.int32(0)
+            for _ in range(6 if push_from_vmem or defers_visit_drain else 4)
+        )
         carry_end = lax.fori_loop(0, n_visit, visit_step, carry0)
+        if defers_visit_drain:
+            # The call's last tile, which no later tile pushes.
+            tiles_done, held0, held1, held_e, held_base, _ = carry_end
+            held = held0 + held1  # the other parity's was pushed (zero)
+
+            @pl.when(held > 0)
+            def _():
+                wait_commits(lax.rem(tiles_done - 1, jnp.int32(OUT_PARITIES)), held)
+                push_rows(held_e, held_base, held_base + held)
+                if relays:
+                    lo = expert_base_sm[held_e] + held_base * ROWBLK
+                    send_relays(lo, lo + held * ROWBLK, n_visit - 1)
 
         @pl.when(n_visit == 0)
         def _():
@@ -2690,7 +2785,9 @@ def _build_fused_ep_moe_kernel(
                 # The scale tables travel with the slabs they scale, so they are
                 # slot-deep and need their own sems: a wait is per-buffer.
                 pltpu.SemaphoreType.DMA((nbuf,)),  # w1s_sems
-                pltpu.SemaphoreType.DMA((nbuf,)),  # w2s_sems
+                pltpu.SemaphoreType.DMA(
+                    (host.down_scale_slots(nbuf, weight_format),)
+                ),  # w2s_sems
             ]
             if has_scales
             else []

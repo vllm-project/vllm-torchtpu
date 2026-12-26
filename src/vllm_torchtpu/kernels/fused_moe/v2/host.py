@@ -533,7 +533,7 @@ def _lookup_per_pair(table, expert_blocks, bins):
     )
 
 
-def run_slot_order(source, ep):
+def run_slot_order(source, ep, wire_hops=None):
     """[ep, ep] bool: `before[d', d]`, whether shard `source`'s run for dest d'
     sits ahead of its run for dest d inside an expert slab.
 
@@ -542,13 +542,20 @@ def run_slot_order(source, ep):
     rows go to differs from source to source. In dest order 0..ep-1 every
     source computed the rows of the highest-index owners last, so the
     arrivals still on the wire when the kernel's compute ends all converged
-    on those owners' links. `source` may be traced."""
+    on those owners' links. `wire_hops` ([ep][ep] chip-link hops between
+    shards, static) puts the farthest dests first and the source's own chip
+    last, so the rows a visit computes last take the shortest way. `source`
+    may be traced."""
     d = jnp.arange(ep, dtype=jnp.int32)
     key = lax.rem(d - source - 1 + 2 * ep, jnp.int32(ep))
+    if wire_hops is not None:
+        hops = jnp.asarray(wire_hops, jnp.int32)[source]
+        key = key + (jnp.max(hops) - hops) * ep
+    key = jnp.where(d == source, jnp.int32(2**30), key)
     return key[:, None] < key[None, :]
 
 
-def run_starts(run_rows, *, ep):
+def run_starts(run_rows, *, ep, wire_hops=None):
     """[E, ep]: where each (expert, dest) run starts inside its expert's
     slab, in each expert's source order (`run_slot_order`); run_rows [E, ep].
     Experts shard contiguously, as both plan builders lay them out: expert e's
@@ -556,8 +563,23 @@ def run_starts(run_rows, *, ep):
     e_total = run_rows.shape[0]
     g_local = e_total // ep
     source = jnp.arange(e_total, dtype=jnp.int32) // g_local
-    before = jax.vmap(run_slot_order, in_axes=(0, None))(source, ep)  # [E, d', d]
+    before = jax.vmap(run_slot_order, in_axes=(0, None, None))(
+        source, ep, wire_hops
+    )  # [E, d', d]
     return jnp.sum(jnp.where(before, run_rows[:, :, None], 0), axis=1)
+
+
+def mesh_wire_hops(devices):
+    """[ep][ep] chip coordinate distances between the devices of an
+    expert-parallel mesh axis, in mesh order (`run_slot_order`): 0 between
+    the cores of one chip; on a torus it overstates wraparound hops.
+    None when a device reports no chip coordinates."""
+    coords = [getattr(dev, "coords", None) for dev in devices]
+    if any(c is None for c in coords):
+        return None
+    return tuple(
+        tuple(sum(abs(a - b) for a, b in zip(ci, cj)) for cj in coords) for ci in coords
+    )
 
 
 def _refuse_bad_plan_args(T, K, *, e_total, ep, t_local, block, tile_m):
@@ -604,7 +626,7 @@ def _refuse_bad_plan_args(T, K, *, e_total, ep, t_local, block, tile_m):
 
 
 def build_routing_tables(
-    topk_idx, *, e_total, ep, t_local, block, tile_m, shard_stride
+    topk_idx, *, e_total, ep, t_local, block, tile_m, shard_stride, wire_hops=None
 ):
     """Assign every routed (token, expert) pair the slab row it computes on."""
     # topk_idx [T, K] i32 expert ids, all-gathered. Rows order by expert then
@@ -641,11 +663,11 @@ def build_routing_tables(
     # Rounding up to a whole block: one add and one mask, where the
     # negate-divide-negate spelling owed a signed division's fixup.
     run_rows_aligned = (run_rows + (ROWBLK - 1)) & jnp.int32(-ROWBLK)
-    run_start_aligned = run_starts(run_rows_aligned, ep=ep)
+    run_start_aligned = run_starts(run_rows_aligned, ep=ep, wire_hops=wire_hops)
     # pair_rank counts in dest order; a run's rows sit in source order, so
     # the move between the two rides the expert base below and the packed
     # word keeps only the alignment padding, as small as it was.
-    run_start_slot = run_starts(run_rows, ep=ep)
+    run_start_slot = run_starts(run_rows, ep=ep, wire_hops=wire_hops)
     slot_shift = run_start_aligned - run_start_slot  # slot = pair_rank + shift
 
     # Ragged expert slabs: shard s owns rows [s*stride, (s+1)*stride).
@@ -930,6 +952,7 @@ def build_routing_tables_sharded(
     all_gather_rows=None,
     gathered=None,
     absorbed=None,
+    wire_hops=None,
 ):
     """Build only the routing-plan slices consumed by shard ``me``.
 
@@ -1001,7 +1024,7 @@ def build_routing_tables_sharded(
 
     run_rows = rows_by_dest.T
     run_rows_aligned = (run_rows + (ROWBLK - 1)) & jnp.int32(-ROWBLK)
-    run_start_aligned = run_starts(run_rows_aligned, ep=ep)
+    run_start_aligned = run_starts(run_rows_aligned, ep=ep, wire_hops=wire_hops)
     expert_rows_aligned = run_rows_aligned.sum(axis=1)
     rows_by_shard = expert_rows_aligned.reshape(ep, g_local)
     local_base = jnp.cumsum(rows_by_shard, axis=1) - rows_by_shard
@@ -1339,7 +1362,9 @@ PRESUM_MAX_TOPK = 4
 # Tile indices on one shard stay below this (`presum_absorbed`'s visit key).
 _TILE_KEY = 1 << 12
 # Tiles a relaying visit ends ahead of the visit that adds its rows
-# (`presum_absorbed`): the sibling core's lead over the one waiting. At none,
+# (`presum_absorbed`): the sibling core's lead over the one waiting; at least
+# one where a visit's last tile relays during the next tile (the kernel's
+# deferred visit drain), or both cores can wait on each other. At none,
 # a visit's head waited 15-28 us a call for relays its sibling was still
 # committing; at one the waits are gone, for a few percent of the merges
 # (8192 MiniMax-M3.1 tokens: kernel 499 -> 480 us, served-order routes).
@@ -1545,7 +1570,17 @@ def presum_absorbed(
 
 
 def _list_positions(
-    key, me, expert_rows, *, e_total, ep, t_local, topk, block, classes=1
+    key,
+    me,
+    expert_rows,
+    *,
+    e_total,
+    ep,
+    t_local,
+    topk,
+    block,
+    classes=1,
+    wire_hops=None,
 ):
     """Shard `me`'s list position of each pair whose `key` names one of its
     local experts (-1 elsewhere), and the list's length: by `key`'s visit
@@ -1571,7 +1606,10 @@ def _list_positions(
         per_class[:, c * g_local : (c + 1) * g_local] for c in range(classes)
     )  # [dest, G]
     run_off = jnp.sum(
-        jnp.where(run_slot_order(me, ep)[:, :, None], per_run[:, None, :], 0), axis=0
+        jnp.where(
+            run_slot_order(me, ep, wire_hops)[:, :, None], per_run[:, None, :], 0
+        ),
+        axis=0,
     )
     visit_key = g - expert_rows.astype(jnp.int32) * g_local
     before = visit_key[None, :] < visit_key[:, None]  # [g, g']: g' runs first
@@ -1610,6 +1648,7 @@ def shard_absorb_list(
     shard_stride,
     relayed=None,
     tile_m=None,
+    wire_hops=None,
 ):
     """Shard `me`'s pre-sum list, in the order its tiles run, as the
     operands of the one scatter that lays it out (`absorb_list_entries`).
@@ -1630,7 +1669,8 @@ def shard_absorb_list(
 
     pairs, absorber and ratio are `presum_absorbed`'s grids, slab_row
     [blocks * block] is `local_slab_rows`, contrib_off [G, ep] the commit
-    offsets in ROWBLK blocks. Returns (counts i32: [1] the list's length, or
+    offsets in ROWBLK blocks; wire_hops the plan builder's (`run_slot_order`).
+    Returns (counts i32: [1] the list's length, or
     with ``relayed`` [2 + 2 G]: that, the relay list's length, then per
     sibling visit the tile count at which it is waited for -- its last tile's
     end plus `RELAY_LEAD_TILES`, past every tile where there is no such
@@ -1687,7 +1727,14 @@ def shard_absorb_list(
     if relayed is not None:
         src_row = jnp.where(on_me, contrib_row, relay_row_base(shard_stride) + token)
     words = row_a | jnp.left_shift(src_row, 16)
-    lpos = dict(e_total=e_total, ep=ep, t_local=t_local, topk=topk, block=block)
+    lpos = dict(
+        e_total=e_total,
+        ep=ep,
+        t_local=t_local,
+        topk=topk,
+        block=block,
+        wire_hops=wire_hops,
+    )
     if relayed is None:
         pos, n_absorb = _list_positions(
             jnp.where(partner, local_a + first, -1), me, expert_rows, **lpos
@@ -2086,6 +2133,16 @@ def check_u32_sublane_tile(info=None):
         )
 
 
+def down_scale_slots(nbuf, weight_format):
+    """Slots of the down scale table. A streamed four-bit build with one
+    weight slot (prefetch distance zero) reads its down scales up to its
+    last tile's last down block, so the next expert's could only be started
+    behind that and waited at the next visit's head; a second slot lets them
+    go out a whole visit ahead. Every other build stages them with the slab,
+    nbuf deep."""
+    return 2 if weight_format == WeightFormat.FP4 and nbuf == 1 else nbuf
+
+
 def vmem_scratch_arrays(
     g_local,
     capacity,
@@ -2136,7 +2193,15 @@ def vmem_scratch_arrays(
             ("w2_vm", (nbuf, inter // PACK4, hidden), jnp.uint32),
             # bf16-pair words of half the columns with packed_scales.
             ("w1s_vm", (nbuf, hidden // rhs_qb, 2 * inter // pair), scale_dtype),
-            ("w2s_vm", (nbuf, inter // rhs_qb, hidden // pair), scale_dtype),
+            (
+                "w2s_vm",
+                (
+                    down_scale_slots(nbuf, weight_format),
+                    inter // rhs_qb,
+                    hidden // pair,
+                ),
+                scale_dtype,
+            ),
         ]
     else:
         weights = [
