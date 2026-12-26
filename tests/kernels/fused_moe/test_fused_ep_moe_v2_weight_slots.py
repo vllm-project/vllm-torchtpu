@@ -836,14 +836,18 @@ def test_fused_epilogue_vmem_estimate_fits_nbuf3_on_tpu7x():
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "weight_format,rhs_qb,laddered",
-    [(host.WeightFormat.FP4, 64, True), (host.WeightFormat.FP8, None, False)],
-    ids=["fp4", "fp8"],
+    "weight_format,hidden,inter,rhs_qb,laddered",
+    [
+        (host.WeightFormat.FP4, 5120, 2560, 512, True),
+        (host.WeightFormat.FP4, 1024, 256, 64, False),
+        (host.WeightFormat.FP8, 5120, 2560, None, False),
+    ],
+    ids=["dsv41_fp4", "other_fp4", "fp8"],
 )
-def test_only_dense_fp4_builds_take_the_height_ladder(
-    monkeypatch, weight_format, rhs_qb, laddered
+def test_only_timed_dense_shapes_take_the_height_ladder(
+    monkeypatch, weight_format, hidden, inter, rhs_qb, laddered
 ):
-    """A dense bucket keeps one tile height unless it is an FP4 prefill build."""
+    """A dense bucket keeps one tile height unless its shape was timed."""
     info = kernel.pltpu.get_tpu_info_for_chip(kernel.pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(kernel.pltpu, "get_tpu_info", lambda: info)
     ladders = []
@@ -859,8 +863,8 @@ def test_only_dense_fp4_builds_take_the_height_ladder(
     kernel._build_fused_ep_moe_kernel(
         g_local=2,
         capacity=128,
-        hidden=1024,
-        inter=256,
+        hidden=hidden,
+        inter=inter,
         ep=1,
         weight_format=weight_format,
         **({} if rhs_qb is None else {"rhs_qb": rhs_qb}),
