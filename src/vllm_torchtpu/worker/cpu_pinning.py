@@ -497,10 +497,10 @@ def validate_config(vllm_config: "VllmConfig") -> None:
             slice_cores(node, slots, opts.reserve, skip=skipped)
     if engine != "off":
         backend = vllm_config.parallel_config.distributed_executor_backend
-        if backend == "uni":
+        if backend in ("uni", "external_launcher"):
             raise SlicePinError(
                 f"additional_config.{KEY}.engine={opts.engine.strip()!r} "
-                "is unsupported with the 'uni' executor because the worker runs "
+                f"is unsupported with the {backend!r} executor because the worker runs "
                 "inside EngineCore"
             )
         engine_target(opts)

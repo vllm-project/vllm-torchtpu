@@ -934,7 +934,7 @@ def test_a_rank_of_a_smaller_slice_binds_into_its_slices_world(
     assert (b.local_rank, b.local_world_size) == (local_rank, 4)
 
 
-def test_external_launcher_preserves_dp_global_rank_and_world():
+def test_external_launcher_preserves_dp_global_rank_and_world(monkeypatch):
     """ExternalLauncher passes DP-global rank/world without re-multiplying."""
     pc = _parallel_config(
         world_size=8,
@@ -982,6 +982,34 @@ def test_external_launcher_preserves_dp_global_rank_and_world():
         binding.get_tpu_worker_binding(
             pc_multihost, rank=12, local_rank=8, env={"LOCAL_WORLD_SIZE": "8"}
         )
+
+    # Unset LOCAL_WORLD_SIZE falls back to world_size // nnodes (warns on nnodes=1).
+    pc_multihost_nnodes = _parallel_config(
+        world_size=16,
+        nnodes=2,
+        prefill_context_parallel_size=1,
+        data_parallel_size=4,
+        data_parallel_index=3,
+        enable_expert_parallel=True,
+        distributed_executor_backend="external_launcher",
+    )
+    b_env_unset_mh = binding.get_tpu_worker_binding(
+        pc_multihost_nnodes, rank=12, local_rank=4, env={}
+    )
+    assert b_env_unset_mh.local_world_size == 8
+
+    warnings: list[tuple[str, tuple]] = []
+    monkeypatch.setattr(
+        binding.logger,
+        "warning_once",
+        lambda msg, *args: warnings.append((msg, args)),
+    )
+    b_env_unset_single = binding.get_tpu_worker_binding(
+        pc, rank=4, local_rank=4, env={}
+    )
+    assert b_env_unset_single.local_world_size == 8
+    assert len(warnings) == 1
+    assert "LOCAL_WORLD_SIZE" in warnings[0][0]
 
     # Out-of-bounds rank is rejected with diagnostic details.
     with pytest.raises(ValueError, match="rank=8.*world_size=8"):

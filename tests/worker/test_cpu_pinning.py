@@ -750,10 +750,14 @@ def test_validate_config_rejects_uni_executor_and_bad_options(monkeypatch):
     cpu_pinning.validate_config(
         _cfg({"mode": "slice", "reserve": 2, "engine": "reserved"}, "mp")
     )
-    with pytest.raises(cpu_pinning.SlicePinError, match="uni"):
-        cpu_pinning.validate_config(
-            _cfg({"mode": "slice", "reserve": 2, "engine": "reserved"}, "uni")
-        )
+    for in_process_backend in ("uni", "external_launcher"):
+        with pytest.raises(cpu_pinning.SlicePinError, match=in_process_backend):
+            cpu_pinning.validate_config(
+                _cfg(
+                    {"mode": "slice", "reserve": 2, "engine": "reserved"},
+                    in_process_backend,
+                )
+            )
 
     # validate_config calls engine_target(): rejects bad node and empty reserve.
     with pytest.raises(cpu_pinning.SlicePinError, match="node 1 has no TPU devices"):
