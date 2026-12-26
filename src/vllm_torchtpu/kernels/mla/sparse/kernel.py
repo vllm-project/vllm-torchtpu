@@ -503,14 +503,14 @@ def _chunk_gather_tables_kernel(
     page = lane - stage_layout.pages_at
     flag = lane - stage_layout.flags_at
     pages = jnp.zeros_like(lane)
+    # The whole row at once: Mosaic cannot load a dynamic row at a nonzero
+    # lane offset ("dynamic load with unaligned indices").
+    seq_pages = pages_ref[pl.ds(stage_seq, 1), :]
     for pc in range(pages_ref.shape[1] // _GATHER_PAGE_CHUNK):
         local = page - pc * _GATHER_PAGE_CHUNK
         gathered = jnp.take_along_axis(
             jnp.broadcast_to(
-                pages_ref[
-                    pl.ds(stage_seq, 1),
-                    pl.ds(pc * _GATHER_PAGE_CHUNK, _GATHER_PAGE_CHUNK),
-                ],
+                seq_pages[:, pc * _GATHER_PAGE_CHUNK : (pc + 1) * _GATHER_PAGE_CHUNK],
                 lane.shape,
             ),
             jnp.clip(local, 0, _GATHER_PAGE_CHUNK - 1),

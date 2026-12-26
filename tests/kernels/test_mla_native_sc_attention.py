@@ -722,6 +722,7 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             (16, 13, None, None, 72),
             (8, 8, None, None, 72),
             (256, 5, 4000, None, 160),
+            (64, 52, None, None, 160),
         ),
         total_pages=(3957, 4096),
     )
