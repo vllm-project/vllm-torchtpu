@@ -84,13 +84,18 @@ On multi-chip and multi-host slices, `vllm-torchtpu` provides specialized MoE ex
 | `TPU_MOE_SEQUENCE_PARALLEL` | `0` | Keeps activations sequence-parallel entering MoE layers to replace all-reduce with reduce-scatter + all-gather. |
 | `TPU_LATENT_PROJ_INTRA_CHIP_TP` | `0` | Shards MLA latent projections across the 2 cores of each physical TPU v7x chip even when `TP=1`. |
 
-To build a `TPU_EXPERT_PLACEMENT` table from routing counts files (`routing-counts-*.npz`: per MoE layer, its table index and its routes per checkpoint expert), put them in one directory per model version and serving role (prefill, decode: each routes its own traffic and may serve its own EP size), then balance them for the EP size that will serve the table:
+To build a `TPU_EXPERT_PLACEMENT` table from your own traffic, serve representative requests for a while with `--additional-config '{"tpu_moe_routing_counts_dir": "<dir>"}'`, a local directory: each DP engine and pipeline stage writes its routes per expert to `<dir>/routing-counts-*.npz`. Copy every host's files into one directory per model version and serving role (prefill, decode: each routes its own traffic and may serve its own EP size), then balance them for the EP size that will serve the table:
 
 ```bash
 python -m vllm_torchtpu.tools.build_expert_placement <dir> -o placement.json --ep-size 32
 ```
 
 For dense tensor-parallel models, pass `--additional-config '{"tpu_dense_sequence_parallel": true}'` (default `false`) to enable sequence parallelism around dense decoder layers (currently wired for dense Gemma 4 with per-channel/per-tensor FP8 linears). On padded buckets with at least `128` tokens per TP rank (`>= 1024` at `TP=8`), row-parallel outputs are reduce-scattered along tokens, RMSNorms and dynamic FP8 quantization run on each rank's token shard, and 1-byte FP8 rows plus `float32` row scales are all-gathered into the next projection. Requires `TP > 1` and dense Gemma 4 without KV sharing, per-layer embeddings, pipeline parallelism, context parallelism (`PCP` / `DCP`), LoRA, or a draft speculative model (`ngram` is supported).
+
+To also fuse each dense sequence-parallel reduce-scatter with its post-norm, residual add, optional `layer_scalar`, and next-linear RMSNorm + FP8 quantization in VMEM, add `"tpu_dense_sp_hier_rs": "bf16"` or `"fp8"` (default `"off"`) alongside `"tpu_dense_sequence_parallel": true`:
+
+- **How it works**: reduces intra-chip across the two TensorCores of each dual-core TPU v7x chip first and then across chips in 128-row pipelined blocks, running the residual epilogue on each block while it is still in VMEM and carrying each non-final layer's un-reduced `down_proj` tail into the next layer's input RMSNorm. `"fp8"` additionally quantizes inter-chip hops to FP8 with dynamic per-column `bfloat16` scales packed behind each 64-row half-block.
+- **Limits**: supported on TPU v7x at `TP=4` (two dual-core chips) and `TP=8` (four dual-core chips), and only for hidden dimensions that fit the VMEM budget and lane alignment; unsupported configurations warn once and keep XLA reduce-scatter. Only padded token buckets whose per-rank row count is a multiple of `128` (`num_tokens % (128 * tp_size) == 0`) take the fused kernel, while smaller or unaligned buckets fall back to XLA reduce-scatter (or all-reduce below `128` rows/rank). Because `"fp8"` uses lossy inter-chip packets, a request's output under `"fp8"` can differ depending on which padded bucket its batch falls into.
 
 ---
 
@@ -180,9 +185,23 @@ Sizing:
 
 ## 6. Worker CPU Pinning After Warmup
 
-A tpu7x host has two NUMA nodes, each with half of the chips. `--additional-config '{"tpu_cpu_pinning": true}'` turns on CPU pinning (default `false`). Some model directories turn it on by default for their architectures; for those, `{"tpu_cpu_pinning": false}` turns it off. A non-bool value fails at startup.
+A tpu7x host has two NUMA nodes, each with half of the chips. CPU pinning is off by default and configured under `--additional-config '{"tpu_cpu_pinning": ...}'`:
 
-With pinning on, each worker changes the CPU affinity of its threads after warmup, so warmup compiles still use every CPU of the host. Each thread is limited to the CPUs of its chip's NUMA node that it may already use, so a `taskset`, `numactl` or cgroup CPU set is never widened. Memory placement does not change. Each worker logs one line:
+- `true` / `false`: shorthand for `{"mode": "numa"}` and `{"mode": "off"}`. Some model directories turn `tpu_cpu_pinning` on by default for their architectures; for those, `{"tpu_cpu_pinning": false}` turns it off.
+- Object form: `{"mode": "off"|"numa"|"slice"|"core", "reserve": 2, "engine": "off"|"reserved"|"reserved:<node>", "migrate": false, "skip_cpus": ""}`. Unknown keys, wrong types, or invalid values fail at startup.
+
+Modes:
+
+- `numa`: limits every thread of each worker to the CPUs of its chip's NUMA node within the process's allowed CPU set (`taskset`, `numactl`, or cgroup cpuset is never widened).
+- `slice`: partitions each node's usable physical cores (with their SMT siblings) into disjoint per-worker slices, leaving the last `reserve` cores (default `2`) free for EngineCore, the API server, and the kernel. `skip_cpus` (e.g. `"0"` or `"0-23"`) omits physical cores containing any listed CPU after cores-per-slot is fixed, shifting slices past those cores while keeping slice sizes unchanged. On multi-tenant sub-host slices sharing host CPUs without cpuset partitioning, slots are indexed across all host TPU PCI functions on the node so co-located slices choose disjoint slices.
+- `core`: isolates each worker's step thread on one physical core (first CPU only, SMT sibling idle), pins other worker threads to the node's remaining CPUs (with a background watcher for newly spawned threads), and keeps EngineCore and API-server processes off all workers' step cores.
+
+Additional options:
+
+- `engine` (`"off"`, `"reserved"`, `"reserved:<node>"`): requires `mode: "slice"` and a multiprocess executor (unsupported with `uni`); pins EngineCore (after worker warmup) and API-server processes (at lifespan startup) to the cores left free by worker slices.
+- `migrate` (`bool`, default `false`): moves each pinned worker's private pages to its chip's NUMA node via `libnuma` (`numa_migrate_pages`) and sets `numa_set_preferred` for the step thread's new allocations.
+
+With pinning on, each worker changes thread affinity after warmup so warmup compiles still use every CPU of the host, and logs one line:
 
 ```text
 CPU pin: rank 0 local_rank 0 node 0 cpus [0, 1, ...] (N threads)

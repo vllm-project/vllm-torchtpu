@@ -1344,6 +1344,31 @@ def test_shutdown_stops_the_routed_experts_connector():
     capture.close.assert_called_once_with()
 
 
+def test_shutdown_writes_the_routing_counts_even_when_that_fails(monkeypatch):
+    """Shutdown rewrites the routing counts file with the routes since its
+    last rewrite, after closing routed-experts capture; the base shutdown
+    still runs when that write raises."""
+    from vllm.v1.worker.worker_base import WorkerBase
+
+    events = []
+
+    def write(final=False):
+        events.append(("write", final))
+        raise RuntimeError("device lost")
+
+    monkeypatch.setattr(tpu_worker.moe_routing_counts, "write", write)
+    runner = SimpleNamespace(close_routed_experts=lambda: events.append("close"))
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = cast(Any, runner)
+    with (
+        patch.object(WorkerBase, "shutdown", side_effect=lambda: events.append("base")),
+        pytest.raises(RuntimeError, match="device lost"),
+    ):
+        worker.shutdown()
+
+    assert events == ["close", ("write", True), "base"]
+
+
 def test_determine_available_memory_profiles_an_unpinned_kv_cache(monkeypatch):
     worker = _ep_dp_worker(
         monkeypatch, dp_size=1, expert_parallel=False, local=utils.GBYTES, peer=0
@@ -1518,7 +1543,9 @@ def test_kv_connector_handshake_metadata_raises_while_registration_pending(
 
 def test_warmup_pins_cpus_only_when_the_config_turns_it_on(monkeypatch):
     applied = []
-    monkeypatch.setattr(cpu_pinning, "apply", lambda *args: applied.append(args))
+    monkeypatch.setattr(
+        cpu_pinning, "apply", lambda *args, **_kwargs: applied.append(args)
+    )
 
     def worker(pin, numa_bind=False):
         return _warmup_worker(
@@ -1630,6 +1657,113 @@ def test_warmup_calls_the_megakernel_on_warmup_done_after_capture_model(
     assert events == (["capture", ("done", runner)] if with_megakernel else ["capture"])
 
 
+def test_warmup_starts_the_routing_counts_file_after_capture_model(monkeypatch):
+    """The routing counts file starts after warm-up, so it leaves out the
+    routes of the warm-up forwards."""
+    events = []
+    monkeypatch.setattr(
+        tpu_worker.moe_routing_counts,
+        "start_writing",
+        lambda: events.append("start counts"),
+    )
+    worker = _warmup_worker(capture_model=lambda: events.append("capture"))
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+    assert events == ["capture", "start counts"]
+
+
+def test_pipeline_chunk_profile_is_left_out_of_the_routing_counts(monkeypatch):
+    """The engine core profiles pipeline chunks after warm-up, once the
+    routing counts file has started; the routes of the profile's forwards are
+    left out of it."""
+    events = []
+    monkeypatch.setattr(
+        tpu_worker.moe_routing_counts,
+        "leave_out_counted",
+        lambda: events.append("leave out"),
+    )
+    report = {"granularity": 256}
+
+    def profile():
+        events.append("profile")
+        return report
+
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = cast(Any, SimpleNamespace(profile_pipeline_chunks=profile))
+    assert worker.profile_pipeline_chunks() is report
+    assert events == ["profile", "leave out"]
+
+
+@pytest.mark.parametrize("read_fails", [False, True])
+def test_failed_pipeline_chunk_profile_is_left_out_of_the_routing_counts(
+    monkeypatch, read_fails
+):
+    """A pipeline chunk profile that raises after some forwards still leaves
+    their routes out of the routing counts file; the profile's error
+    propagates, also when reading the counts raises."""
+    events = []
+
+    def leave_out_counted():
+        events.append("leave out")
+        if read_fails:
+            raise RuntimeError("device lost")
+
+    monkeypatch.setattr(
+        tpu_worker.moe_routing_counts, "leave_out_counted", leave_out_counted
+    )
+
+    def profile():
+        events.append("profile")
+        raise ValueError("bucket does not fit")
+
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.model_runner = cast(Any, SimpleNamespace(profile_pipeline_chunks=profile))
+    with pytest.raises(ValueError, match="bucket does not fit"):
+        worker.profile_pipeline_chunks()
+    assert events == ["profile", "leave out"]
+
+
+@pytest.mark.parametrize(
+    "pin_config, numa_bind, expected_mode",
+    [
+        ({"mode": "slice"}, True, None),
+        ({"mode": "slice"}, False, "slice"),
+        ({"mode": "core"}, False, "core"),
+        (True, False, "numa"),
+        (False, False, None),
+        ({"mode": "off"}, False, None),
+    ],
+)
+def test_warmup_cpu_pinning_branches(pin_config, numa_bind, expected_mode):
+    from vllm_torchtpu.worker import cpu_pinning
+
+    worker = _warmup_worker(
+        additional_config={cpu_pinning.KEY: pin_config},
+        parallel_config=SimpleNamespace(numa_bind=numa_bind),
+        rank=2,
+        local_rank=1,
+    )
+    applied: list[tuple[int, int, str]] = []
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+        patch(
+            "vllm_torchtpu.worker.cpu_pinning.apply",
+            side_effect=lambda r, lr, options: applied.append((r, lr, options.mode)),
+        ),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+    if expected_mode is None:
+        assert applied == []
+    else:
+        assert applied == [(2, 1, expected_mode)]
+
+
 def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():
     """A graph traced inside _precompile_timed is reused by an idle DP step.
 
@@ -1688,13 +1822,19 @@ _original_engine_run = EngineCoreProc.run_engine_core
 _PARENT_MARKER = "parent_process_only"
 
 
-def _check_engine_patches():
+def _check_engine_patches(stage: patch_registry.Stage):
     from vllm.v1.core import kv_cache_utils
     from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.engine import core
 
     assert _PARENT_MARKER not in patch_registry._applied
-    expected = {p.target for p in patch_registry.PATCHES if "engine_core" in p.stages}
+    # Engine-core-only patches (e.g. opt-in wait-overlap hooks) do not run at
+    # worker_init; require only engine_core patches registered for this stage.
+    expected = {
+        p.target
+        for p in patch_registry.PATCHES
+        if "engine_core" in p.stages and stage in p.stages
+    }
     assert expected <= patch_registry._applied
     assert (
         core.resolve_kv_cache_block_sizes is kv_cache_utils.resolve_kv_cache_block_sizes
@@ -1708,7 +1848,7 @@ def _check_engine_patches():
 
 
 def _engine_init(self, connection, *, engine_index, vllm_config):
-    _check_engine_patches()
+    _check_engine_patches("engine_core")
     assert engine_index == 0
     connection.send(("engine_core", os.getpid()))
     connection.close()
@@ -1727,7 +1867,7 @@ def _worker_entry(connection):
     )
 
     def before_worker_base(self, **kwargs):
-        _check_engine_patches()
+        _check_engine_patches("worker_init")
         assert (
             "vllm_torchtpu:_patch_vllm_disable_compile_ranges"
             in patch_registry._applied
@@ -1786,11 +1926,12 @@ def test_compile_or_warm_up_orders_heap_release_barrier_and_kv_connector_registr
     """Deferred KV connector registration runs after capture_model(),
     post-compile heap release, and a world CPU barrier, and before
     freeze_gc_heap()."""
+    from vllm.distributed import parallel_state
+
     from vllm_torchtpu.worker import tpu_worker
 
     monkeypatch.delenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", raising=False)
     events: list[str] = []
-    cpu_group = object()
     worker = _warmup_worker(
         capture_model=lambda: events.append("capture_model"),
         register_kv_connector_caches=lambda: events.append(
@@ -1820,20 +1961,21 @@ def test_compile_or_warm_up_orders_heap_release_barrier_and_kv_connector_registr
             "vllm_torchtpu.worker.tpu_worker.has_kv_transfer_group",
             return_value=True,
         ),
+        patch.object(parallel_state, "_INNER_DP_WORLD", None),
         patch("torch.distributed.is_available", return_value=True),
         patch("torch.distributed.is_initialized", return_value=True),
-        patch(
-            "vllm_torchtpu.worker.tpu_worker.model_parallel_is_initialized",
+        patch.object(
+            parallel_state,
+            "model_parallel_is_initialized",
             return_value=True,
         ),
-        patch(
-            "vllm_torchtpu.worker.tpu_worker.get_world_group",
-            return_value=SimpleNamespace(world_size=8, cpu_group=cpu_group),
-        ),
-        patch(
-            "torch.distributed.barrier",
-            side_effect=lambda group=None: events.append(
-                f"cpu_barrier:{group is cpu_group}"
+        patch.object(
+            parallel_state,
+            "get_world_group",
+            return_value=SimpleNamespace(
+                world_size=8,
+                cpu_timeout=None,
+                barrier=lambda: events.append("cpu_barrier:True"),
             ),
         ),
         patch(

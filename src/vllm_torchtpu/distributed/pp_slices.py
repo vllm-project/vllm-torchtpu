@@ -534,6 +534,7 @@ class EngineQueues:
         self.rank = rank
         self.world_size = world_size
         self.local_world_size = local_world_size
+        self._barrier_seq = 0
 
     def _group(self, exchange: str) -> Any:
         """A StatelessProcessGroup of the engine's ranks for one exchange."""
@@ -544,6 +545,14 @@ class EngineQueues:
             world_size=self.world_size,
             store=PrefixStore(f"{self.namespace}/{exchange}", self.store),
         )
+
+    def barrier(self) -> None:
+        """Meet every rank of the engine through the rendezvous store."""
+        seq = self._barrier_seq
+        self._barrier_seq += 1
+        store = PrefixStore(f"{self.namespace}/barrier_{seq}", self.store)
+        store.set(str(self.rank), "1")
+        store.wait([str(rank) for rank in range(self.world_size)], self.timeout)
 
     def _check_rank(self, what: str, rank: int) -> None:
         if not 0 <= rank < self.world_size:

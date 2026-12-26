@@ -152,7 +152,13 @@ def backend(name: str) -> Callable[[fx.GraphModule, list[Any]], Any]:
 
         adaptor = TpuCompilerAdaptor()
         adaptor.initialize_cache(cache_dir=os.path.join(root, name))
-        return adaptor.compile_keyed(graph, example_inputs, key)
+        # Helpers compile through this cache only from
+        # TPUWorker.initialize_from_config on, after the KV cache size is final,
+        # so the post-save replay that keeps profile-run HBM equal across cold
+        # and warm starts buys nothing here.
+        return adaptor.compile_keyed(
+            graph, example_inputs, key, replay_after_save=False
+        )
 
     compile_helper.__name__ = f"tpu_helper_{name}"
     return compile_helper

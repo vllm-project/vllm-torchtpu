@@ -106,6 +106,8 @@ def test_startup_rejects_use_tpu_pcp_manager_env(monkeypatch, vllm_config, value
         "tpu_moe_remote_scatter",
         "tpu_attn_batched_rpa",
         "tpu_emit_placement",
+        "tpu_stage3_park_send_registration",
+        "tpu_newreq_blkarr",
     ],
 )
 def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, key):
@@ -118,19 +120,31 @@ def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, ke
         TpuPlatform.check_and_update_config(vllm_config)
 
 
+@pytest.mark.parametrize(
+    ("key", "target"),
+    [
+        (
+            "tpu_emit_placement",
+            "vllm_torchtpu.telemetry.placement_hook:_patch_api_server_placement_hook",
+        ),
+        (
+            "tpu_newreq_blkarr",
+            "vllm_torchtpu.core.newreq_blkarr:patch_newreq_blkarr",
+        ),
+    ],
+)
 def test_startup_rejects_non_bool_emit_placement_after_its_patch_ran(
-    monkeypatch, vllm_config
+    monkeypatch, vllm_config, key, target
 ):
-    """The registry runs the placement patch once per process; later configs skip it."""
-    target = "vllm_torchtpu.telemetry.placement_hook:_patch_api_server_placement_hook"
+    """The registry runs each patch once per process; later configs skip it."""
     assert any(entry.target == target for entry in patch_registry.PATCHES)
     monkeypatch.setattr(patch_registry, "_applied", {*patch_registry._applied, target})
     monkeypatch.delenv(REMOVED, raising=False)
     monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
     monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
-    vllm_config.additional_config = {"tpu_emit_placement": "true"}
+    vllm_config.additional_config = {key: "true"}
 
-    with pytest.raises(ValueError, match="tpu_emit_placement"):
+    with pytest.raises(ValueError, match=key):
         TpuPlatform.check_and_update_config(vllm_config)
 
 

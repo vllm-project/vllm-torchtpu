@@ -60,6 +60,7 @@ from vllm_torchtpu.compilation import compile_options, helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.distributed.pp_slices import init_slice, pipeline_slices
 from vllm_torchtpu.distributed.tpu_mp_multihost import rendezvous_store
+from vllm_torchtpu.layers.adapter import moe_routing_counts
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
@@ -173,8 +174,7 @@ def _barrier_before_kv_connector_registration() -> None:
     `ReshardStore`'s `_wait_for_address_ready` timeout while slower ranks are
     still compiling.
     """
-    if (cpu_group := _world_cpu_group()) is not None:
-        torch.distributed.barrier(group=cpu_group)
+    utils.world_barrier("KV connector registration")
 
 
 # TODO(https://github.com/pytorch/pytorch/issues/206390): Remove this constant,
@@ -973,7 +973,22 @@ class TPUWorker(WorkerBase):
         return self.model_runner.sample_tokens(grammar_output)
 
     def profile_pipeline_chunks(self) -> dict:
-        return self.model_runner.profile_pipeline_chunks()
+        # The engine core profiles after warm-up; its forwards route random
+        # tokens, which the routing counts file leaves out, also those of a
+        # profile that raises part way.
+        try:
+            report = self.model_runner.profile_pipeline_chunks()
+        except BaseException:
+            try:
+                moe_routing_counts.leave_out_counted()
+            except Exception:
+                # The profile's error propagates, not this one.
+                logger.exception(
+                    "MoE routing counts not read after a failed pipeline chunk profile"
+                )
+            raise
+        moe_routing_counts.leave_out_counted()
+        return report
 
     def pipeline_chunk_limits(self) -> dict:
         return self.model_runner.pipeline_chunk_limits()
@@ -1194,12 +1209,15 @@ class TPUWorker(WorkerBase):
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
-        if cpu_pinning.enabled(self.vllm_config):
+        pin_opts = cpu_pinning.options(self.vllm_config)
+        if pin_opts.mode != "off":
             if self.parallel_config.numa_bind:
                 # The user bound the worker with --numa-bind; keep that.
                 logger.info("CPU pin skipped: --numa-bind is set")
             else:
-                cpu_pinning.apply(self.rank, self.local_rank)
+                cpu_pinning.apply(self.rank, self.local_rank, options=pin_opts)
+        # After warm-up, whose routes the counts file leaves out.
+        moe_routing_counts.start_writing()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
@@ -1456,4 +1474,8 @@ class TPUWorker(WorkerBase):
                 if self.model_runner is not None:
                     self.model_runner.close_routed_experts()
             finally:
-                super().shutdown()
+                try:
+                    # The routing counts since their last rewrite.
+                    moe_routing_counts.write(final=True)
+                finally:
+                    super().shutdown()

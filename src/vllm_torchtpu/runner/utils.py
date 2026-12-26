@@ -31,7 +31,10 @@ from vllm_torchtpu import envs, profiler_trace, tpu_info
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
+    MOE_ROUTING_COUNTS_DIR_KEY,
+    NEWREQ_BLKARR_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
+    STAGE3_PARK_SEND_REGISTRATION_KEY,
 )
 from vllm_torchtpu.distributed import tpu_multiport_dp
 from vllm_torchtpu.executors import ray_rendezvous
@@ -96,9 +99,12 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
         VOCAB_PARALLEL_SAMPLING_KEY,
         TPU_ARTIFACT_STORE_KEY,
+        MOE_ROUTING_COUNTS_DIR_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
         EMIT_PLACEMENT_KEY,
+        NEWREQ_BLKARR_KEY,
         PAW_CONNECTOR_WARMTH_KEY,
+        STAGE3_PARK_SEND_REGISTRATION_KEY,
         cpu_pinning.KEY,
         tpu_info.TPU_NUM_CHIPS_KEY,
         RAIDEN_RL_AUTO_H2D_KEY,

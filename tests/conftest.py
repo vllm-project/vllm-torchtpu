@@ -154,6 +154,9 @@ def _reset_ep_device_placement():
         if ep_mesh is not None:
             ep_mesh._GATHERED_DEVICE_IDS.clear()
             ep_mesh._PLACEMENT_KEY_READ = False
+        tp_mesh = sys.modules.get("vllm_torchtpu.distributed.tp_mesh")
+        if tp_mesh is not None:
+            tp_mesh._MESH_CACHE.clear()
 
     reset()
     yield
@@ -587,6 +590,7 @@ def fp8_moe_runner_kit(monkeypatch):
             self.topk_group = 1
             self.custom_routing_function = None
             self.capture_fn = None
+            self._tpu_routing_counts = None
             self.routed_scaling_factor = 1.0
             self.expert_placement_strategy = "linear"
             f8 = torch.float8_e4m3fn

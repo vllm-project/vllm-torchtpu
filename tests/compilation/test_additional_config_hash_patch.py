@@ -29,7 +29,10 @@ from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics, tpu_info
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
+    MOE_ROUTING_COUNTS_DIR_KEY,
+    NEWREQ_BLKARR_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
+    STAGE3_PARK_SEND_REGISTRATION_KEY,
 )
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.distributed import tpu_multiport_dp
@@ -228,9 +231,12 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         RUNAI_MEM_KEY,
         SAMPLING_KEY,
         STORE_KEY,
+        MOE_ROUTING_COUNTS_DIR_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
         EMIT_PLACEMENT_KEY,
+        NEWREQ_BLKARR_KEY,
         PAW_CONNECTOR_WARMTH_KEY,
+        STAGE3_PARK_SEND_REGISTRATION_KEY,
         cpu_pinning.KEY,
         tpu_info.TPU_NUM_CHIPS_KEY,
         RAIDEN_RL_AUTO_H2D_KEY,
@@ -242,6 +248,9 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({RUNAI_MEM_KEY: 5 << 30})
+    )
+    assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
+        _StubVllmConfig({NEWREQ_BLKARR_KEY: True})
     )
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig(

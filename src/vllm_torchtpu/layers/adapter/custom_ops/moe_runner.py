@@ -29,7 +29,7 @@ from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.vllm_adapter import (
     adaptive_fused_moe_supported,
 )
-from vllm_torchtpu.layers.adapter import expert_placement
+from vllm_torchtpu.layers.adapter import expert_placement, moe_routing_counts
 from vllm_torchtpu.layers.adapter.fused_moe_decode import (
     RUNNER_ARMED_ATTR,
     RUNNER_MAX_TOKENS_ATTR,
@@ -71,6 +71,13 @@ def check_upstream_forward_signature(forward_fn: Callable | None = None) -> None
         )
 
 
+# The switches of the fused kernels that pick a MoE layer's experts inside the
+# kernel instead of in `route()` (`VllmMoERunner.picks_experts_in_route`).
+FUSED_ROUTING_KERNEL_SWITCHES = (
+    "USE_MOE_FUSED_EP_KERNEL, MOE_FUSED_EP_KERNEL_IMPL and USE_MOE_TP_DECODE_KERNEL"
+)
+
+
 @MoERunner.register_oot
 class VllmMoERunner(MoERunner):
     """vLLM builds every MoE layer's runner as ``MoERunner(...)`` unless a
@@ -95,6 +102,7 @@ class VllmMoERunner(MoERunner):
         # a placed layer loads its experts in slot order.
         expert_placement.apply(self)
         self.capture_fn = None
+        moe_routing_counts.declare(self.routed_experts)
 
     @property
     def capture_fn(self) -> Callable[[torch.Tensor], None] | None:

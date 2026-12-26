@@ -23,8 +23,10 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from .context import MoEEmit
-from .dedup import dedup_ecopy, dedup_local, dedup_vec
+from .dedup import dedup_ecopy, dedup_local, dedup_local_vec, dedup_vec
+from .kern_route import kern_route_list, kern_route_vec
 from .ring import fetch_e, fetch_loop
+from .rowbucket import rb_tables
 from .topk import route_topk
 
 
@@ -67,10 +69,32 @@ def route(m: MoEEmit, l_idx: Any, p8: Any) -> Any:
     MROW = E // 128
     with sc("route_topk", 3):
         route_topk(m, choice, p8, VEC, slot_ec, NCP, MROW)
-    with sc("route_dma", 3):
-        cp = pltpu.make_async_copy(scr["hitv"], scr["hits"], scr["misc_sem"])
-        cp.start()
-        cp.wait()
+        if mp.RB:
+            rb_tables(m)
+    kv = kern_route_vec(m)
+    if not kv:
+        with sc("route_dma", 3):
+            if mp.dedup_vec:  # hit list + count only (`dedup_rows_vec`)
+                cp = pltpu.make_async_copy(
+                    scr["hitv"].at[pl.ds(0, 8)],
+                    scr["hits"].at[pl.ds(0, 8)],
+                    scr["misc_sem"],
+                )
+            else:
+                cp = pltpu.make_async_copy(scr["hitv"], scr["hits"], scr["misc_sem"])
+            cp.start()
+            cp_rb = None
+            if mp.RB:
+                cp_rb = pltpu.make_async_copy(scr["rbcv"], scr["rbcs"], scr["rbc_sem"])
+                cp_rb.start()
+            cp.wait()
+            if cp_rb is not None:
+                cp_rb.wait()
+    elif mp.RB:
+        with sc("route_dma", 3):
+            cp_rb = pltpu.make_async_copy(scr["rbcv"], scr["rbcs"], scr["rbc_sem"])
+            cp_rb.start()
+            cp_rb.wait()
     # `MoEModule.prologue` / `init_buffers` zeroes `scr["seen"]` before layer 0
     # of every step, so `stamp = l_idx + 1` (`1..L`) is unique per layer.
     stamp = l_idx + 1
@@ -79,7 +103,11 @@ def route(m: MoEEmit, l_idx: Any, p8: Any) -> Any:
     n_cp: Any = jnp.int32(0)
     if VEC:
         n_tot, n_hit, n_cp = dedup_vec(m, NCP, MROW, nb_picks)
-    if ECOPY:
+    if kv:
+        n_hit = kern_route_list(m)
+    elif mp.dedup_vec:
+        n_hit = dedup_local_vec(m)
+    elif ECOPY:
         n_hit = dedup_ecopy(m, VEC, slot_ec, stamp, n_tot, n_hit, n_cp)
     else:
         n_hit = dedup_local(m, stamp)
