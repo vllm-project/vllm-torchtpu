@@ -53,6 +53,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     MASKED_LOGIT_VALUE,
     SAMPLING_EPS,
     apply_top_k_top_p,
+    apply_top_k_top_p_sorted,
     gumbel_noise_from_uniform,
 )
 
@@ -234,11 +235,16 @@ def _sample_candidates(
     top_k: torch.Tensor,
     top_p: torch.Tensor,
     u: torch.Tensor,
+    candidates_sorted: bool = False,
 ) -> torch.Tensor:
     """``[B, 1]`` tokens: Gumbel-max over each row's top-k/top-p candidates,
-    the greedy token on greedy rows."""
+    the greedy token on greedy rows. ``candidates_sorted``: every row of
+    ``all_logits`` is in descending order."""
     scaled = all_logits / _safe_temperatures(temperatures)
-    masked = apply_top_k_top_p(scaled, top_k, top_p, topk_candidates=0)
+    if candidates_sorted:
+        masked = apply_top_k_top_p_sorted(scaled, top_k, top_p)
+    else:
+        masked = apply_top_k_top_p(scaled, top_k, top_p, topk_candidates=0)
     masked = torch.where(
         masked <= MASKED_LOGIT_VALUE, torch.full_like(masked, float("-inf")), masked
     )
@@ -325,6 +331,7 @@ def spec_verify_topk_topp(
         top_k,
         top_p,
         u[:num_reqs, :width],
+        candidates_sorted=True,
     ).view(-1)
 
     request = segment_ids.clamp(min=0, max=num_reqs - 1)
@@ -343,6 +350,7 @@ def spec_verify_topk_topp(
         torch.index_select(top_p, 0, request),
         accept_u=u[num_reqs:, width],
         recover_u=u[num_reqs:, :width],
+        candidates_sorted=True,
     )
 
 

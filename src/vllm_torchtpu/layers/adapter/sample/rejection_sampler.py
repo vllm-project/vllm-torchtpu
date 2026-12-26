@@ -18,7 +18,10 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm_torchtpu.compilation.helper_cache import helper_compile
-from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
+from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
+    apply_top_k_top_p,
+    apply_top_k_top_p_sorted,
+)
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -738,6 +741,7 @@ def random_rejection_sample_from_candidates(
     top_p: torch.Tensor,
     accept_u: torch.Tensor,
     recover_u: torch.Tensor,
+    candidates_sorted: bool = False,
 ) -> torch.Tensor:
     """`_random_rejection_sample_with_segment` for greedy drafts, on each target
     row's candidate tokens instead of the whole vocabulary.
@@ -748,6 +752,8 @@ def random_rejection_sample_from_candidates(
     one: accept iff u < p(x), else recover from p with x removed. A draft that
     is not a candidate has p(x) = 0 and is rejected. ``target_argmax`` [T] is
     the full-vocabulary greedy token, for greedy rows. ``recover_u`` is [T, W].
+    ``candidates_sorted``: every row of ``candidate_logits`` is in descending
+    order (`apply_top_k_top_p_sorted` then masks it, with the same result).
     """
     draft_token_ids = draft_token_ids.to(torch.int64)
     valid_draft_token_ids = draft_token_ids >= 0
@@ -757,7 +763,8 @@ def random_rejection_sample_from_candidates(
     scaled_logits = candidate_logits / (
         temperatures.to(torch.float32) + TEMPERATURE_EPS
     )
-    target_probs = torch.softmax(apply_top_k_top_p(scaled_logits, top_k, top_p), dim=-1)
+    mask = apply_top_k_top_p_sorted if candidates_sorted else apply_top_k_top_p
+    target_probs = torch.softmax(mask(scaled_logits, top_k, top_p), dim=-1)
     is_draft = candidate_ids.to(torch.int64) == draft_token_ids.unsqueeze(-1)
     zero = torch.zeros_like(target_probs)
     target_token_probs = torch.where(is_draft, target_probs, zero).sum(dim=-1)

@@ -135,6 +135,45 @@ def test_candidate_blocks_leave_rows_without_top_k_unmasked():
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
+def _sorted_rows(rows: int, seed: int, ties: bool) -> torch.Tensor:
+    gen = torch.Generator().manual_seed(seed)
+    logits = torch.randn(rows, 128, generator=gen) * 3
+    # Whole numbers give long runs of equal values; bf16 rounding gives the
+    # ties an LM head produces.
+    logits = logits.round() if ties else logits.bfloat16().float()
+    return logits.sort(dim=-1, descending=True).values
+
+
+@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("rows", [16, 64, 128])
+@pytest.mark.parametrize("ties", [False, True])
+def test_sorted_rows_mask_matches_bisection_bitwise(seed, rows, ties):
+    logits = _sorted_rows(rows, seed, ties)
+    gen = torch.Generator().manual_seed(100 + seed)
+    k_choices = torch.tensor([20, 20, 20, 0, -1, 1, 5, 64, 100, 128, 200])
+    p_choices = torch.tensor([0.95, 0.95, 0.95, 1.0, 0.5, 0.9, 1e-6, 0.9999999])
+    top_k = k_choices[torch.randint(len(k_choices), (rows, 1), generator=gen)]
+    top_p = p_choices[torch.randint(len(p_choices), (rows, 1), generator=gen)]
+    top_k[0], top_p[0] = 20, 0.95
+    for temperature in (1.0, 0.6, 1e-9):
+        scaled = logits / temperature
+        expected = sampling.apply_top_k_top_p(scaled, top_k.int(), top_p)
+        result = sampling.apply_top_k_top_p_sorted(scaled, top_k.int(), top_p)
+        assert torch.equal(result, expected)
+
+
+def test_sorted_rows_mask_matches_bisection_on_inf_and_padding_tails():
+    logits = _sorted_rows(6, 7, ties=False)
+    logits[:, 100:] = float("-inf")
+    logits[1, 30:] = torch.finfo(torch.float32).min
+    logits[2, 1:] = float("-inf")
+    top_k = torch.tensor([[20], [100], [5], [120], [0], [128]], dtype=torch.int32)
+    top_p = torch.tensor([[0.95], [1.0], [0.9], [0.95], [0.95], [1.0]])
+    expected = sampling.apply_top_k_top_p(logits, top_k, top_p)
+    result = sampling.apply_top_k_top_p_sorted(logits, top_k, top_p)
+    assert torch.equal(result, expected)
+
+
 def test_topk_candidate_blocks_gating(monkeypatch):
     runner = TPUModelRunner.__new__(TPUModelRunner)
     runner.vocab_size = 248320

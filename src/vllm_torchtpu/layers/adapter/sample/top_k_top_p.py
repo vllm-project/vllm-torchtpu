@@ -263,6 +263,47 @@ def apply_top_k_top_p(
     return torch.where(should_apply_topp, topp_masked, masked_logits)
 
 
+def apply_top_k_top_p_sorted(
+    logits: torch.Tensor, top_k: torch.Tensor, top_p: torch.Tensor
+) -> torch.Tensor:
+    """`apply_top_k_top_p` for rows sorted in descending order, without its
+    two 32-step bisections.
+
+    On sorted rows the top-k cutoff is the k-th column, and the top-p
+    threshold is the largest probability whose kept mass reaches p; each
+    mass is the same masked sum the bisection evaluates, so the output is
+    the same, bit for bit (both clamp the top-k cutoff to the lowest finite
+    value, so -inf columns become ``MASKED_LOGIT_VALUE`` in either).
+
+    Args:
+      logits: [batch, width] float32, each row non-increasing.
+      top_k: [batch, 1] integer; rows with top_k <= 0 skip top-k.
+      top_p: [batch, 1] float; rows with top_p >= 1 skip top-p.
+
+    Returns:
+      Masked logits. [batch, width]
+    """
+    cols = torch.arange(logits.shape[-1], device=logits.device).unsqueeze(0)
+    inf = torch.full_like(logits, float("inf"))
+    kth = torch.where(cols < top_k, logits, inf).amin(dim=-1, keepdim=True)
+    cutoff = kth.clamp_min(torch.finfo(logits.dtype).min)
+    replace = torch.full_like(logits, MASKED_LOGIT_VALUE)
+    masked = torch.where((top_k > 0) & (logits < cutoff), replace, logits)
+
+    probs = torch.softmax(masked, dim=-1)
+    # mass[b, j]: the probability kept by threshold probs[b, j] (topp_mask's
+    # predicate sum at that threshold).
+    mass = torch.where(
+        probs.unsqueeze(1) >= probs.unsqueeze(2),
+        probs.unsqueeze(1),
+        torch.zeros_like(probs).unsqueeze(1),
+    ).sum(dim=-1)
+    threshold = torch.where(
+        mass >= top_p, probs, torch.full_like(probs, float("-inf"))
+    ).amax(dim=-1, keepdim=True)
+    return torch.where((top_p < 1.0) & (probs < threshold), replace, masked)
+
+
 def apply_top_k_top_p_candidates(
     logits: torch.Tensor,
     top_k: torch.Tensor,
