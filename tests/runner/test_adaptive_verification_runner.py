@@ -48,6 +48,7 @@ def _runner(device, req_ids, step_trimmed):
     runner._unfenced_h2d_sources = []
     runner._free_h2d_sources = {}
     runner._registered_h2d_sources = set()
+    runner._async_spec_source_rows = lambda: 4
     return runner
 
 
@@ -77,8 +78,9 @@ def test_trimmed_drafts_roll_back_as_rejected(device):
         drafts, [verified, sampled], state
     )
     # The scheduler advanced both by 1 + K: roll back all but the accepted.
+    # The counts come back parked at the source's request rows.
     assert rejected is not None
-    assert rejected.cpu().tolist() == [K - 1, K]
+    assert rejected.cpu().tolist() == [K - 1, K, 0, 0]
     # The runner's own placeholders count only the verified drafts.
     assert num_draft_per_req == {0: 2}
 

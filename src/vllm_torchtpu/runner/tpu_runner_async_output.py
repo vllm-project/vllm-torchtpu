@@ -25,6 +25,7 @@ from vllm.v1.outputs import (
 )
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.spec_decode.utils import fit_rows
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
@@ -472,3 +473,97 @@ def compute_num_rejected(
     num_reqs = num_draft.shape[0]
     num_valid = (next_tokens[:num_reqs] != INVALID_TOKEN_ID).sum(dim=1)
     return (num_draft - num_valid + 1).clamp(min=0).to(torch.int32)
+
+
+def park_spec_next_tokens(
+    next_tokens: tuple[torch.Tensor, ...],
+    drafts: torch.Tensor | tuple[torch.Tensor, ...],
+    num_draft: tuple[torch.Tensor | None, ...],
+    num_rejected: tuple[torch.Tensor | None, ...],
+    num_reqs: tuple[int, ...],
+    bucketed: bool,
+    source_len: int,
+    rows: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A verify step's parked async-spec source and rejected counts, for
+    every chunk at once.
+
+    Per chunk ``i``: the ``[bonus, draft_1..K]`` source
+    (`assemble_spec_next_tokens`) and the rejected counts, from
+    `compute_num_rejected` against ``num_draft[i]``, else ``num_rejected[i]``
+    as given, else zeros. The chunks are concatenated and right-padded with
+    zeros to ``source_len`` / ``rows`` (`TPUModelRunner._park_async_spec_source`).
+
+    Args:
+        next_tokens: each chunk's rejection output ``[padded_rows, K+1]``.
+        drafts: one ``[>=rows, K]`` tensor per chunk, or the batch's exact
+            ``[sum(num_reqs), K]`` proposal, split here by ``num_reqs``
+            (slicing outside would hand the compiled program view arguments).
+        num_reqs: each chunk's real request count.
+        bucketed: keep each chunk's padded rows instead of its real ones.
+    """
+    sources = []
+    rejected = []
+    offset = 0
+    for i, (nt, n) in enumerate(zip(next_tokens, num_reqs)):
+        if isinstance(drafts, torch.Tensor):
+            chunk_drafts = drafts[offset : offset + n]
+            offset += n
+        else:
+            chunk_drafts = drafts[i]
+        chunk_rows = nt.shape[0] if bucketed else n
+        chunk_drafts = fit_rows(chunk_drafts, chunk_rows)
+        sources.append(
+            assemble_spec_next_tokens(nt, chunk_drafts, None if bucketed else n)
+        )
+        if num_draft[i] is not None:
+            rejected.append(
+                compute_num_rejected(nt, fit_rows(num_draft[i], chunk_rows))
+            )
+        elif num_rejected[i] is not None:
+            rejected.append(num_rejected[i])
+        else:
+            rejected.append(
+                torch.zeros(chunk_rows, dtype=torch.int32, device=nt.device)
+            )
+    # torch.cat even for one chunk: the outputs own their buffers, where a
+    # view of the program's own intermediate would come back as one.
+    source = torch.cat(sources)
+    counts = torch.cat(rejected)
+    if source.shape[0] < source_len:
+        source = torch.nn.functional.pad(source, (0, source_len - source.shape[0]))
+    if counts.shape[0] < rows:
+        counts = torch.nn.functional.pad(counts, (0, rows - counts.shape[0]))
+    return source, counts
+
+
+_park_spec_next_tokens_tpu = tpu_compile(park_spec_next_tokens)
+
+
+def compiled_park_spec_next_tokens(
+    next_tokens: tuple[torch.Tensor, ...],
+    drafts: torch.Tensor | tuple[torch.Tensor, ...],
+    num_draft: tuple[torch.Tensor | None, ...],
+    num_rejected: tuple[torch.Tensor | None, ...],
+    num_reqs: tuple[int, ...],
+    bucketed: bool,
+    source_len: int,
+    rows: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`park_spec_next_tokens`, as one compiled program on TPU (run eagerly,
+    its concatenations and pads flush as programs of their own)."""
+    fn = (
+        _park_spec_next_tokens_tpu
+        if next_tokens[0].device.type == "tpu"
+        else park_spec_next_tokens
+    )
+    return fn(
+        next_tokens,
+        drafts,
+        num_draft,
+        num_rejected,
+        num_reqs,
+        bucketed,
+        source_len,
+        rows,
+    )

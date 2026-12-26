@@ -338,17 +338,21 @@ def substitution_runner(device, k):
     runner._last_sequence_layout_plan = None
     runner.pcp_manager = None
     runner._fast_token_substitution = False
+    runner._async_spec_source_rows = lambda: 4
     return runner
 
 
 def substitute_next_inputs(runner, ids, assembled, num_scheduled):
     """The next step's input ids once the parked device tokens replace its
-    placeholders. `assembled` is what an async assembler returned."""
-    chunks, _indices, rejected, counts = assembled
+    placeholders. `assembled` is what an async assembler returned: the
+    parked source (verify step) or its chunks (bootstrap step)."""
+    source, _indices, rejected, counts = assembled
     runner.input_batch = SimpleNamespace(req_ids=ids)
     runner._pre_async_results = AsyncPreResults(
         req_ids=ids,
-        next_tokens_tpu=torch.cat(chunks),
+        next_tokens_tpu=source
+        if isinstance(source, torch.Tensor)
+        else torch.cat(source),
         request_seq_lens=[],
         discard_sampled_tokens_req_indices=[],
         req_id_to_index_copy={rid: i for i, rid in enumerate(ids)},

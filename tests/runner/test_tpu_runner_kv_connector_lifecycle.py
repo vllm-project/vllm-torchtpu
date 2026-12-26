@@ -72,6 +72,8 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         has_structured_output_requests=False,
     )
     async_source = ([torch.tensor([7, 8])], {0: 0}, None, {"r0": 1})
+    # A verify step's assembler hands back the parked source itself.
+    spec_source = (torch.tensor([7, 8]), {0: 0}, torch.tensor([0]), {"r0": 1})
     runner = SimpleNamespace(
         _pp_handoff=None,
         _dp_step_other_decode=False,
@@ -131,7 +133,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         _update_num_xla_graphs=lambda *_args: None,
         _modify_prev_results=lambda: None,
         _sync_replicated_drafts_across_tp=lambda drafts: drafts,
-        _assemble_async_spec_substitution=lambda *_args: async_source,
+        _assemble_async_spec_substitution=lambda *_args: spec_source,
         _assemble_async_prefill_bootstrap=lambda *_args: async_source,
         _update_placeholder=lambda *_args: {"r0": 0},
         _stage_timing=MagicMock(),
