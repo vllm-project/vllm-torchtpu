@@ -285,7 +285,25 @@ def dspark_samples(
         x = jnp.transpose(x.reshape(world, slots, n, -1), (1, 0, 2, 3))
         return x.reshape(slots * world * n, -1)
 
-    every_row, scales, _ = _exchange_rows(hidden, None, world, weight_scale)
+    params = anchors.astype(jnp.int32)[:, None]
+    if temperature is not None:
+        # The rows' temperatures ride with their anchors.
+        params = jnp.concatenate(
+            [params, jax.lax.bitcast_convert_type(temperature, jnp.int32)[:, None]],
+            axis=1,
+        )
+    if weight_scale is None:
+        every_row, scales, _ = _exchange_rows(hidden, None, world, None)
+        every_param = _gather_rows(params, world).reshape(world * n, -1)
+    else:
+        # FP8 rows carry a 128-byte tail anyway: each request's params ride
+        # in its rows' tails, with no exchange of their own.
+        every_row, scales, every_param = _exchange_rows(
+            hidden, jnp.tile(params, (slots, 1)), world, weight_scale
+        )
+        # Rank-major [world, slots, n, p]: slot 0's copy of each request's.
+        every_param = every_param.reshape(world, slots, n, -1)[:, 0]
+        every_param = every_param.reshape(world * n, -1)
     every_row = slot_major(every_row)
     if scales is not None:
         scales = (slot_major(scales[0]), scales[1])
@@ -293,21 +311,12 @@ def dspark_samples(
         every_row, weight_shard, num_tiles=shard // SLICE_TILE, scales=scales
     )
     me = rank[0, 0]
+    prev = every_param[:, 0]
     every_temperature = None
-    if temperature is None:
-        prev = _gather_rows(anchors.astype(jnp.int32), world).reshape(world * n)
-    else:
-        # The rows' temperatures ride with their anchors.
-        words = jnp.stack(
-            [
-                anchors.astype(jnp.int32),
-                jax.lax.bitcast_convert_type(temperature, jnp.int32),
-            ],
-            axis=1,
+    if temperature is not None:
+        every_temperature = jax.lax.bitcast_convert_type(
+            every_param[:, 1:], jnp.float32
         )
-        every = _gather_rows(words, world).reshape(world * n, 2)
-        prev = every[:, 0]
-        every_temperature = jax.lax.bitcast_convert_type(every[:, 1:], jnp.float32)
     if temperature is None and chain_supported(world * n):
         # One kernel for the greedy chain; columns past the vocabulary or the slice
         # are not candidates (the widened -inf columns below never win).
