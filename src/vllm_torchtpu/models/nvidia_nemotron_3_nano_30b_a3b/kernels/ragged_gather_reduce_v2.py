@@ -205,6 +205,58 @@ def unpadded_input_width(hidden_size: int, input_size: int, dtype: jnp.dtype) ->
     return width
 
 
+def _config(x: jax.Array, indices: jax.Array, reduce_group_size: int) -> Config:
+    return Config(
+        input_size=indices.size,
+        hidden_size=x.shape[-1],
+        source_rows=x.shape[0],
+        reduce_group_size=reduce_group_size,
+        in_dtype=x.dtype,
+        core_axis_name="core",
+        subcore_axis_name="subcore",
+        tpu_info=pltpu.get_tpu_info(),
+    )
+
+
+def _kernel_inputs(x, indices, topk_weights, valid_rows_mask, cfg: Config):
+    """The SparseCore kernel's operands, and per output group whether any of
+    its rows is valid."""
+    # Simplify topk gather by using fp32 and ensure data is always word aligned.
+    topk_weights_f32 = topk_weights.astype(jnp.float32)
+
+    # Pad the input so each row partition holds a whole number of reduce
+    # groups; no group is then split across two physical cores.
+    valid_rows_mask = jnp.pad(
+        valid_rows_mask,
+        (0, cfg.padded_input_size - cfg.input_size),
+        constant_values=False,
+    )
+
+    scalar, mask = wrapper._preprocess_scalar_data(indices, valid_rows_mask, cfg)
+
+    # Every column partition gathers whole `col_size` columns, and the kernel
+    # runs without bounds checks: pad x's columns to the partitioned width.
+    if cfg.aligned_hidden_size != cfg.hidden_size:
+        x = jnp.pad(x, ((0, 0), (0, cfg.aligned_hidden_size - cfg.hidden_size)))
+    return (scalar, x, topk_weights_f32), mask
+
+
+def _vector_mesh(cfg: Config):
+    return plsc.VectorSubcoreMesh(
+        num_cores=cfg.sc_info.num_cores,
+        num_subcores=cfg.sc_info.num_subcores,
+        core_axis_name=cfg.core_axis_name,
+        subcore_axis_name=cfg.subcore_axis_name,
+    )
+
+
+_COMPILER_PARAMS = pltpu.CompilerParams(
+    use_tc_tiling_on_sc=True,
+    disable_bounds_checks=True,
+    needs_layout_passes=False,
+)
+
+
 @jax.jit(static_argnames=("reduce_group_size",))
 def ragged_gather_reduce_v2(
     x: jax.Array,
@@ -226,16 +278,7 @@ def ragged_gather_reduce_v2(
       Reduced output, ``(input_size // reduce_group_size, hidden_size)``.
     """
     # Step 1: Create config object.
-    cfg = Config(
-        input_size=indices.size,
-        hidden_size=x.shape[-1],
-        source_rows=x.shape[0],
-        reduce_group_size=reduce_group_size,
-        in_dtype=x.dtype,
-        core_axis_name="core",
-        subcore_axis_name="subcore",
-        tpu_info=pltpu.get_tpu_info(),
-    )
+    cfg = _config(x, indices, reduce_group_size)
 
     # Step 2: Fallback to compiler version if needed.
     if cfg.should_fallback:
@@ -244,32 +287,9 @@ def ragged_gather_reduce_v2(
         )
 
     # Step 3: Pre-process inputs (weights, padding, sort by validity).
-    # Simplify topk gather by using fp32 and ensure data is always word aligned.
-    topk_weights_f32 = topk_weights.astype(jnp.float32)
-
-    # Pad the input so each row partition holds a whole number of reduce
-    # groups; no group is then split across two physical cores.
-    valid_rows_mask = jnp.pad(
-        valid_rows_mask,
-        (0, cfg.padded_input_size - cfg.input_size),
-        constant_values=False,
-    )
-
-    scalar, mask = wrapper._preprocess_scalar_data(indices, valid_rows_mask, cfg)
-
-    # Every column partition gathers whole `col_size` columns, and the kernel
-    # runs without bounds checks: pad x's columns to the partitioned width.
-    if cfg.aligned_hidden_size != cfg.hidden_size:
-        x = jnp.pad(x, ((0, 0), (0, cfg.aligned_hidden_size - cfg.hidden_size)))
+    operands, mask = _kernel_inputs(x, indices, topk_weights, valid_rows_mask, cfg)
 
     # Step 4: Launch the SparseCore kernel.
-    vector_mesh = plsc.VectorSubcoreMesh(
-        num_cores=cfg.sc_info.num_cores,
-        num_subcores=cfg.sc_info.num_subcores,
-        core_axis_name=cfg.core_axis_name,
-        subcore_axis_name=cfg.subcore_axis_name,
-    )
-
     if cfg.pipelined:
         body = pipeline.main_kernel
         scratch = pipeline.Scratch.create_scratch_types(cfg)
@@ -282,15 +302,11 @@ def ragged_gather_reduce_v2(
     out = core_map_helper.kernel(
         functools.partial(body, cfg=cfg),
         out_type=jax.ShapeDtypeStruct((out_rows, cfg.aligned_hidden_size), jnp.float32),
-        compiler_params=pltpu.CompilerParams(
-            use_tc_tiling_on_sc=True,
-            disable_bounds_checks=True,
-            needs_layout_passes=False,
-        ),
+        compiler_params=_COMPILER_PARAMS,
         scratch_types=(scratch,),
-        mesh=vector_mesh,
+        mesh=_vector_mesh(cfg),
         name="sc_ragged_gather_reduce_v2",
-    )(scalar, x, topk_weights_f32)
+    )(*operands)
 
     # Step 5: Post-process the output (zero empty groups, cast, drop padding).
     # Rows are dropped last, so a caller that slices x's own padding columns
