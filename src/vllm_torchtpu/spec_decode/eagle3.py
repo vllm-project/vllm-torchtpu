@@ -194,6 +194,17 @@ def _async_seed_rows(
     return fn(next_tokens, num_draft, query_start_loc, overrides, num_reqs)
 
 
+class _FusedLoopMetadata(NamedTuple):
+    """Step 1's attention metadata for the fused draft loop, the seq_lens
+    tensor in it the program writes (base_seq_lens + 1 - num_rejected, then +1
+    per step), and the two operands it computes that from."""
+
+    attn_metadata: dict[str, AttentionMetadata]
+    seq_lens: torch.Tensor
+    base_seq_lens: torch.Tensor
+    num_rejected: torch.Tensor
+
+
 class _ChunkLoopInputs(NamedTuple):
     """A chunk's one-query-per-request attention inputs, shared by every loop
     step."""
@@ -675,8 +686,11 @@ class Eagle3Proposer:
             loop_compile_config,
         )
 
+        # Every bucket `_loop_bucket` can return.
+        max_loop_bucket = self._max_loop_bucket()
         self._mtp_fused_loop_config = loop_compile_config(
-            self.draft_vllm_config, self._max_loop_bucket()
+            self.draft_vllm_config,
+            [p for p in self.runner.num_tokens_paddings if p <= max_loop_bucket],
         )
         with (
             set_model_tag("eagle_head"),
@@ -716,46 +730,91 @@ class Eagle3Proposer:
         loop_query_start_loc: torch.Tensor,
         loop_request_distribution: torch.Tensor,
         num_tokens_padded: int | None = None,
-    ) -> dict[str, AttentionMetadata] | None:
+    ) -> _FusedLoopMetadata | None:
         """Step 1's attention metadata for `_mtp_fused_loop`, or None when its
-        layers do not share one seq_lens tensor (the program bumps one in
-        place between steps)."""
-        attn_metadata = self._build_draft_attn_metadata(
-            chunk=chunk,
-            step_idx=1,
-            seq_lens_delta=1,
-            num_rejected_np=num_rejected_np,
-            num_tokens_padded=num_tokens_padded,
-            num_rejected_dev=num_rejected_dev,
-            loop_query_start_loc=loop_query_start_loc,
-            loop_request_distribution=loop_request_distribution,
-        )
-        # The seq_lens tensor is fresh from the step-1 build (base + 1 -
-        # rejected), so nothing else holds it -- except the loop-step metadata
-        # cache, which only steps >= 2 read.
-        self._draft_md_cache.pop(id(chunk), None)
-        if len({id(md.seq_lens) for md in attn_metadata.values()}) != 1:
+        layers do not share one seq_lens tensor (the program writes one in
+        place before every step).
+
+        With the target's metadata at hand, the program computes step 1's
+        seq_lens (base + 1 - rejected) itself, so the metadata holds a fresh
+        buffer it writes and no eager op runs before it; the rebuilt metadata
+        of other chunks already holds those values, which the program writes
+        again."""
+        rejected = self._chunk_rejected_dev(chunk, num_rejected_np, num_rejected_dev)
+        base_seq_lens = chunk.attn_ctx.seq_lens
+        target_md = self._target_draft_attn_metadata(chunk)
+        if target_md is not None:
+            attn_metadata = _narrow_target_md(
+                target_md,
+                torch.empty_like(base_seq_lens),
+                loop_query_start_loc,
+                loop_request_distribution,
+            )
+        else:
+            attn_metadata = self._build_draft_attn_metadata(
+                chunk=chunk,
+                step_idx=1,
+                seq_lens_delta=1,
+                num_rejected_np=num_rejected_np,
+                num_tokens_padded=num_tokens_padded,
+                num_rejected_dev=rejected,
+                loop_query_start_loc=loop_query_start_loc,
+                loop_request_distribution=loop_request_distribution,
+            )
+            # Nothing else may hold the buffer the program writes; the
+            # loop-step metadata cache only serves steps >= 2.
+            self._draft_md_cache.pop(id(chunk), None)
+        seq_lens = {id(md.seq_lens): md.seq_lens for md in attn_metadata.values()}
+        if len(seq_lens) != 1:
             return None
-        return attn_metadata
+        (step_seq_lens,) = seq_lens.values()
+        return _FusedLoopMetadata(attn_metadata, step_seq_lens, base_seq_lens, rejected)
+
+    def _chunk_rejected_dev(
+        self,
+        chunk: DraftChunkInputs,
+        num_rejected_np: np.ndarray | None,
+        num_rejected_dev: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """The chunk's rejected-draft counts on device, padded to its
+        kernel_num_reqs as `_loop_step_attn_inputs` subtracts them."""
+        if num_rejected_dev is not None:
+            return num_rejected_dev
+        runner = self.runner
+        kernel_num_reqs = (
+            runner.num_reqs_max_model_len
+            if chunk.attn_ctx.use_max_model_len
+            else runner.num_reqs_most_model_len
+        )
+        assert kernel_num_reqs is not None
+        padded = np.zeros(kernel_num_reqs, dtype=np.int32)
+        if num_rejected_np is not None:
+            padded[: chunk.num_reqs] = num_rejected_np
+        return torch.from_numpy(padded).to(runner.device)
 
     def _call_mtp_fused_loop(
         self,
-        attn_metadata: dict[str, AttentionMetadata],
+        md: _FusedLoopMetadata,
         last_hidden: torch.Tensor,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        """Run `_mtp_fused_loop` under step 1's `attn_metadata`; returns the
+        """Run `_mtp_fused_loop` under step 1's metadata `md`; returns the
         [p, K] draft tokens."""
         assert self._mtp_fused_loop is not None
-        (seq_lens,) = {
-            id(md.seq_lens): md.seq_lens for md in attn_metadata.values()
-        }.values()
         num_tokens = last_hidden.shape[0]
+        args = (
+            last_hidden,
+            positions,
+            hidden_states,
+            md.seq_lens,
+            md.base_seq_lens,
+            md.num_rejected,
+        )
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
-                attn_metadata,
+                md.attn_metadata,
                 self.draft_vllm_config,
                 num_tokens=num_tokens,
                 num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
@@ -768,13 +827,11 @@ class Eagle3Proposer:
             if not self._mtp_fused_loop_warm:
                 # Not precompiled (enforce_eager): the first call traces and
                 # compiles, and its outputs can carry symbolic sizes, so run it
-                # again compiled. The repeat rewrites the same KV entries;
-                # seq_lens is put back first because the program advanced it.
-                seq_lens_step1 = seq_lens.clone()
-                self._mtp_fused_loop(last_hidden, positions, hidden_states, seq_lens)
-                seq_lens.copy_(seq_lens_step1)
+                # again compiled. The repeat rewrites the same KV entries and
+                # seq_lens.
+                self._mtp_fused_loop(*args)
                 self._mtp_fused_loop_warm = True
-            return self._mtp_fused_loop(last_hidden, positions, hidden_states, seq_lens)
+            return self._mtp_fused_loop(*args)
 
     def _max_loop_bucket(self) -> int:
         """The largest loop bucket p `_loop_bucket` can return."""
@@ -1636,16 +1693,16 @@ class Eagle3Proposer:
                 # the fused program never runs with.
                 for ci, chunk in enumerate(chunks):
                     mark_loop_padding(ci)
-                    attn_metadata = self._fused_loop_metadata(
+                    md = self._fused_loop_metadata(
                         chunk,
                         num_rejected_np=rejected_np_per_chunk[ci],
                         num_rejected_dev=rejected_dev_per_chunk[ci],
                         loop_query_start_loc=loop_qsl_per_chunk[ci],
                         loop_request_distribution=loop_reqdist_per_chunk[ci],
                     )
-                    if attn_metadata is not None:
+                    if md is not None:
                         fused_tokens_per_chunk[ci] = self._call_mtp_fused_loop(
-                            attn_metadata,
+                            md,
                             last_hidden_carry_per_chunk[ci],
                             loop_positions[ci],
                             loop_hidden[ci],
@@ -2400,7 +2457,7 @@ class Eagle3Proposer:
 
         def run_bucket(num_tokens: int) -> None:
             dummy = self._build_dp_dummy_draft(num_tokens)
-            attn_metadata = self._fused_loop_metadata(
+            md = self._fused_loop_metadata(
                 dummy.chunk,
                 num_rejected_np=None,
                 num_rejected_dev=None,
@@ -2408,7 +2465,7 @@ class Eagle3Proposer:
                 loop_request_distribution=dummy.loop_request_distribution,
                 num_tokens_padded=num_tokens,
             )
-            assert attn_metadata is not None, "draft layers share one seq_lens"
+            assert md is not None, "draft layers share one seq_lens"
             positions = torch.zeros(
                 (3, num_tokens) if runner.uses_mrope else (num_tokens,),
                 dtype=torch.int32,
@@ -2419,9 +2476,7 @@ class Eagle3Proposer:
                 torch.zeros((num_tokens, draft_hidden), dtype=dtype, device=device)
                 for _ in range(2)
             )
-            out = self._call_mtp_fused_loop(
-                attn_metadata, last_hidden, positions, hidden
-            )
+            out = self._call_mtp_fused_loop(md, last_hidden, positions, hidden)
             synchronize_tensors(out)
 
         compile_sizes = self._mtp_fused_loop_config.compilation_config.compile_sizes

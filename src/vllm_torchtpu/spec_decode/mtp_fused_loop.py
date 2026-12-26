@@ -24,9 +24,10 @@ advances both on device, so the host builds step 1's metadata once and
 dispatches once.
 
 seq_lens reaches the attention kernel through the forward context, not as an
-argument, so the program is handed the same tensor the step-1 metadata holds
-and bumps it in place between steps; the traced attention then reads the
-bumped value. The caller must pass a tensor built for this call alone.
+argument, so the program is handed the tensor the step-1 metadata holds, writes
+step 1's values into it (base + 1 - rejected) and bumps it in place between
+steps; the traced attention then reads the written value. The caller must pass
+a tensor built for this call alone.
 
 This lives outside eagle3.py because that module uses postponed annotations,
 which ``support_torch_compile`` cannot read.
@@ -89,14 +90,18 @@ class _MtpFusedLoop(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         seq_lens: torch.Tensor,
+        base_seq_lens: torch.Tensor,
+        num_rejected: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """`last_hidden`, `positions` and `hidden_states` are step 0's
-        per-request carries, `seq_lens` step 1's. Returns the draft tokens of
+        per-request carries; `seq_lens` is the step-1 metadata's buffer, which
+        takes base_seq_lens + 1 - num_rejected. Returns the draft tokens of
         steps 0..K-1, [p, K] int32."""
         input_ids = self._greedy_token(last_hidden)
         tokens = [input_ids]
+        seq_lens.copy_(base_seq_lens + 1 - num_rejected)
         for i in range(self.num_steps):
             positions = positions + 1
             if i > 0:
@@ -122,16 +127,12 @@ class _MtpFusedLoop(nn.Module):
         return torch.stack(tokens, dim=1)
 
 
-def loop_compile_config(vllm_config: VllmConfig, max_rows: int) -> VllmConfig:
-    """`vllm_config` with its compile sizes cut to the loop's buckets (at most
-    `max_rows` rows: one per request), so the program is never built at a
-    prefill-sized bucket it cannot be called with."""
+def loop_compile_config(vllm_config: VllmConfig, sizes: list[int]) -> VllmConfig:
+    """`vllm_config` compiling only at `sizes` (the loop's buckets: one row per
+    request), so the program is never built at a prefill-sized bucket it
+    cannot be called with."""
     compilation_config = copy.copy(vllm_config.compilation_config)
-    compilation_config.compile_sizes = [
-        size
-        for size in (vllm_config.compilation_config.compile_sizes or [])
-        if int(size) <= max_rows
-    ]
+    compilation_config.compile_sizes = list(sizes)
     # No open range past them either: vLLM appends max_num_batched_tokens to
     # the range endpoints otherwise.
     compilation_config.compile_ranges_endpoints = []

@@ -3371,7 +3371,7 @@ def test_propose_fused_loop_drafts_every_step_from_step0_lm_head_input(monkeypat
     proposer._forward_draft = fake_forward
     proposer._draft_gather_rows = lambda h, p, lh, gi: (h[gi], p[gi], lh[gi])
     proposer._draft_propose_token = lambda lh: pytest.fail("no separate lm-head")
-    step1_md = {"draft.attn": SimpleNamespace(seq_lens=torch.zeros(4))}
+    step1_md = object()
 
     def fake_metadata(chunk_, **kw):
         events.append(("metadata", kw["num_rejected_np"].tolist()))
@@ -3434,11 +3434,12 @@ class _CountingMtp(torch.nn.Module):
 
 def test_fused_loop_program_matches_the_per_step_loop():
     """The program's tokens are step 0's lm-head pick and then each loop
-    step's, with positions advanced before every loop step and seq_lens (step
-    1's on entry) advanced between loop steps, as the per-step loop does."""
+    step's, with positions advanced before every loop step and seq_lens
+    written to step 1's (base + 1 - rejected) and advanced between loop steps,
+    as the per-step loop's metadata builds do."""
     from vllm_torchtpu.spec_decode.mtp_fused_loop import _MtpFusedLoop
 
-    seq_lens = torch.tensor([5, 9], dtype=torch.int32)
+    seq_lens = torch.full((2,), -1, dtype=torch.int32)
     mtp = _CountingMtp(seq_lens)
     loop = _MtpFusedLoop(
         vllm_config=None, prefix="t", mtp=mtp, num_steps=2, argmax_owner=None
@@ -3446,8 +3447,10 @@ def test_fused_loop_program_matches_the_per_step_loop():
     last_hidden = torch.tensor([[3.0], [8.0]])
     hidden = torch.tensor([[10.0], [20.0]])
     positions = torch.tensor([4, 8], dtype=torch.int32)
+    base_seq_lens = torch.tensor([6, 9], dtype=torch.int32)
+    num_rejected = torch.tensor([2, 1], dtype=torch.int32)
 
-    tokens = loop(last_hidden, positions, hidden, seq_lens)
+    tokens = loop(last_hidden, positions, hidden, seq_lens, base_seq_lens, num_rejected)
 
     # Per-step reference: token_i = argmax(logits(last_hidden_i)).
     assert tokens.dtype == torch.int32
@@ -3482,6 +3485,8 @@ def test_fused_loop_program_takes_the_vocab_parallel_argmax(monkeypatch):
         torch.zeros(1, dtype=torch.int32),
         torch.tensor([[5.0]]),
         mtp.seq_lens,
+        torch.zeros(1, dtype=torch.int32),
+        torch.zeros(1, dtype=torch.int32),
     )
 
     assert tokens.tolist() == [[42, 46]]
@@ -3489,8 +3494,8 @@ def test_fused_loop_program_takes_the_vocab_parallel_argmax(monkeypatch):
 
 
 def test_loop_compile_config_keeps_only_the_loop_buckets():
-    """The fused loop compiles only at buckets a loop step can take (one row
-    per request), with no open range past them, and on an inductor config of
+    """The fused loop compiles only at the buckets it is given (those a loop
+    step can take), with no open range past them, and on an inductor config of
     its own without the draft backend's pre-grad pass."""
     from vllm.config import CompilationConfig
 
@@ -3505,7 +3510,7 @@ def test_loop_compile_config_keeps_only_the_loop_buckets():
     )
     draft_config = SimpleNamespace(compilation_config=compilation_config)
 
-    config = loop_compile_config(draft_config, max_rows=128)
+    config = loop_compile_config(draft_config, [64, 128])
 
     assert config.compilation_config.compile_sizes == [64, 128]
     assert config.compilation_config.compile_ranges_endpoints == []
@@ -3540,7 +3545,7 @@ def test_precompile_mtp_fused_loop_runs_every_loop_bucket_in_one_warmup_pass(
 
     def fake_metadata(chunk, **kw):
         mds.append((kw["num_tokens_padded"], int(kw["loop_query_start_loc"][-1])))
-        return {"draft.attn": SimpleNamespace(seq_lens=torch.zeros(1))}
+        return object()
 
     def fake_call(md, last_hidden, positions, hidden):
         assert last_hidden is not hidden
@@ -3560,3 +3565,48 @@ def test_precompile_mtp_fused_loop_runs_every_loop_bucket_in_one_warmup_pass(
     assert all(m[1] <= m[0] for m in mds)
     assert calls == [((16, 8), (16,), (16, 8)), ((32, 8), (32,), (32, 8))]
     assert proposer._mtp_fused_loop_warm
+
+
+def test_fused_loop_metadata_leaves_step1_seq_lens_to_the_program(monkeypatch):
+    """With the target's metadata, step 1's metadata holds a fresh seq_lens
+    buffer (no eager arithmetic) and hands the program the chunk's base
+    seq_lens and its rejected counts, padded to kernel_num_reqs."""
+    from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+
+    device = torch.device("cpu")
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        device=device, num_reqs_max_model_len=4, num_reqs_most_model_len=None
+    )
+    base = torch.tensor([7, 8, 9, 1], dtype=torch.int32)
+    chunk = SimpleNamespace(
+        num_reqs=3, attn_ctx=SimpleNamespace(seq_lens=base, use_max_model_len=True)
+    )
+    block_tables = torch.zeros(4, 2, dtype=torch.int32)
+    target = AttentionMetadata(
+        input_positions=None,
+        block_tables=block_tables,
+        seq_lens=base + 4,
+        query_start_loc=torch.arange(5) * 4,
+        request_distribution=torch.tensor([0, 0, 3]),
+    )
+    monkeypatch.setattr(
+        proposer, "_target_draft_attn_metadata", lambda c: {"draft.attn": target}
+    )
+    qsl, dist = torch.arange(5), torch.tensor([3, 3, 3])
+
+    md = proposer._fused_loop_metadata(
+        chunk,
+        num_rejected_np=np.array([1, 0, 2]),
+        num_rejected_dev=None,
+        loop_query_start_loc=qsl,
+        loop_request_distribution=dist,
+    )
+
+    (entry,) = md.attn_metadata.values()
+    assert entry.seq_lens is md.seq_lens
+    assert md.seq_lens is not base and md.seq_lens.shape == base.shape
+    assert entry.query_start_loc is qsl and entry.request_distribution is dist
+    assert entry.block_tables is block_tables
+    assert md.base_seq_lens is base
+    assert md.num_rejected.tolist() == [1, 0, 2, 0]
