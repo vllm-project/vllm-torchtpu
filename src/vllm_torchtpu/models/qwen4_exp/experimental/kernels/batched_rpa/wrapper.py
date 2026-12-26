@@ -17,9 +17,9 @@
 #   (reference at 33ee547ba947, Qwen3.8 changes through
 #   117ee5bab77204df2526aaa56447ad0a4b958b79).
 #   Owned by models/qwen4_exp from this copy on.
-#   Ported from main: #2454 (mask_invalid_v), #3000's page-aligned
-#   default bkv_sz, and #3161's v7x prefill bq_sz fallback when the
-#   page-aligned tile does not fit VMEM.
+#   Ported from main: #2454 (mask_invalid_v) and #3000's page-aligned
+#   default bkv_sz. Not ported: #3161's v7x prefill bq_sz fallback; the
+#   only caller, qsa_rpa._rpa_attention_batch, passes explicit tiles.
 """Wrapper for RPA kernel to match expected interface."""
 
 import dataclasses
@@ -416,21 +416,6 @@ def calculate_block_sizes(
         # zero, it will trigger infinite loop at the next while loop.
         if batch_size == 0:
             raise ValueError("Cannot find batch size that fits within VMEM limit.")
-
-        # Page alignment can raise bkv_default above the MXU width. If the smallest
-        # tile then does not fit even at batch_size=1, scale bq_sz down so that
-        # bq_sz * bkv_sz stays at mxu^2; bq has no page constraint. HEAD_ALONG_SUBLANE
-        # only: the SEQ_ALONG_LANE mixed stitch takes its decode path once
-        # bq_sz <= num_lanes. Gated to TPU v7x, the only generation this was
-        # measured on (bf16, 32 Q / 32 KV heads, 512-token pages).
-        if (
-            fixed_bq_sz is None
-            and pltpu.get_tpu_info().generation == 7
-            and serve_cfgs.kv_layout == configs.KVLayout.HEAD_ALONG_SUBLANE
-            and calculate_vmem_usage(batch_size, bq_sz, bkv_sz)
-            > capped_vmem_limit_bytes
-        ):
-            bq_sz = max(1, mxu_column_size * mxu_column_size // bkv_default)
 
         # Step 2: Increase block sizes until the kernel is unable to fit into VMEM.
         max_seq_len = serve_cfgs.pages_per_seq * serve_cfgs.page_size

@@ -409,12 +409,9 @@ def calculate_block_sizes(
         if batch_size == 0:
             raise ValueError("Cannot find batch size that fits within VMEM limit.")
 
-        # Page alignment can raise bkv_default above the MXU width. If the smallest
-        # tile then does not fit even at batch_size=1, scale bq_sz down so that
-        # bq_sz * bkv_sz stays at mxu^2; bq has no page constraint. HEAD_ALONG_SUBLANE
-        # only: the SEQ_ALONG_LANE mixed stitch takes its decode path once
-        # bq_sz <= num_lanes. Gated to TPU v7x, the only generation this was
-        # measured on (bf16, 32 Q / 32 KV heads, 512-token pages).
+        # Page-aligned tile may not fit VMEM at batch_size=1: set bq to mxu^2 / bkv.
+        # HEAD_ALONG_SUBLANE only (SEQ_ALONG_LANE's stitch needs bq > 128); v7x only,
+        # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/5158).
         if (
             fixed_bq_sz is None
             and tpu_info.generation == 7

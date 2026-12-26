@@ -13,8 +13,7 @@
 # limitations under the License.
 """CPU tests for the fixes ported from main into the model-owned batched RPA copy.
 
-Covers main's #3000 (bkv_sz is a multiple of page_size in both KV layouts),
-#3161 (v7x prefill bq_sz fallback when the page-aligned tile does not fit)
+Covers main's #3000 (bkv_sz is a multiple of page_size in both KV layouts)
 and #2454 (mask_invalid_v defaults), plus the served Qwen3.8 QSA decode
 geometry (HEAD_ALONG_SUBLANE, 4-token virtual pages, bkv_sz 256 or 512),
 which must keep passing the alignment check.
@@ -140,65 +139,3 @@ def test_mask_invalid_v_defaults_by_layout():
         _serve(128, configs.KVLayout.HEAD_ALONG_SUBLANE), mask_invalid_v=True
     )
     assert explicit.mask_invalid_v is True
-
-
-def _v7x_prefill_blocks(
-    num_q_heads: int,
-    num_kv_heads: int,
-    dtype=jnp.bfloat16,
-    generation: int = 7,
-    chip_version: str = "v7x",
-    mxu_column_size: int = 256,
-):
-    """Prefill block sizes for head_dim 128, 512-token pages, HEAD_ALONG_SUBLANE,
-    64 MiB VMEM, on the mocked TPU generation."""
-    model_cfg = configs.ModelConfigs(
-        num_q_heads=num_q_heads,
-        num_kv_heads=num_kv_heads,
-        head_dim=128,
-        mask_value=-1e9,
-    )
-    serve_cfg = configs.ServingConfigs(
-        num_seqs=8,
-        page_size=512,
-        total_q_tokens=512,
-        num_page_indices=8 * 17,
-        dtype_q=jnp.bfloat16,
-        dtype_kv=dtype,
-        dtype_out=jnp.bfloat16,
-        kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
-    )
-    with patch(
-        "jax.experimental.pallas.tpu.get_tpu_info",
-        return_value=_tpu_info(generation, chip_version, mxu_column_size),
-    ):
-        _, prefill = wrapper.calculate_block_sizes(
-            model_cfg, serve_cfg, 64 * 1024 * 1024
-        )
-    return prefill
-
-
-def test_prefill_bq_falls_back_on_v7x_when_page_aligned_tile_does_not_fit():
-    # bf16, 32 Q / 32 KV heads: bq_sz = bkv_sz = 512 does not fit at batch_size=1.
-    prefill = _v7x_prefill_blocks(32, 32)
-    assert (prefill.bq_sz, prefill.bkv_sz, prefill.batch_size) == (128, 512, 1)
-
-
-def test_prefill_bq_fallback_is_gated_to_v7x():
-    prefill = _v7x_prefill_blocks(
-        32, 32, generation=6, chip_version="v6e", mxu_column_size=128
-    )
-    assert prefill.bq_sz == prefill.bkv_sz
-
-
-def test_prefill_tile_grows_when_it_fits():
-    # 6 Q / 1 KV heads bf16: the 512 tile fits, so step 2 still grows it.
-    prefill = _v7x_prefill_blocks(6, 1)
-    assert prefill.bkv_sz > 512
-    assert prefill.bq_sz == prefill.bkv_sz
-
-
-def test_prefill_bq_fallback_fires_for_8bit_kv():
-    # e4m3, 24 Q / 24 KV heads: the fallback also fires for 1-byte KV.
-    prefill = _v7x_prefill_blocks(24, 24, dtype=jnp.float8_e4m3fn)
-    assert (prefill.bq_sz, prefill.bkv_sz, prefill.batch_size) == (128, 512, 1)

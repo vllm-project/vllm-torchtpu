@@ -354,6 +354,15 @@ def test_prefill_bq_scales_down_when_page_aligned_bkv_does_not_fit():
     assert (prefill.bq_sz, prefill.bkv_sz, prefill.batch_size) == (128, 512, 1)
 
 
+def test_prefill_bq_fallback_scales_with_page_size():
+    """bf16, 32 Q / 4 KV heads, 1024-token pages on v7x: the fallback keeps
+    bq_sz * bkv_sz at mxu^2, so bq_sz is 64 rather than a constant 128."""
+    _, prefill = _v7x_block_sizes(
+        configs.KVLayout.HEAD_ALONG_SUBLANE, 32, 4, page_size=1024
+    )
+    assert (prefill.bq_sz, prefill.bkv_sz, prefill.batch_size) == (64, 1024, 1)
+
+
 def test_prefill_bq_stays_equal_to_bkv_when_tile_fits():
     """A config whose page-aligned tile fits keeps bq_sz == bkv_sz and still
     grows past the 512 starting tile."""
