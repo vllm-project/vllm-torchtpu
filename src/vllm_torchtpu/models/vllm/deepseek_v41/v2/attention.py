@@ -585,6 +585,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
     _ced_decoder = False
     _ced_global_from_encoder = False
     _sp_sharded_input = False
+    # Publish a step's SWA rows from the TensorCore when they are few
+    # (`paged_swa.TC_PUBLISH_MAX_RECORDS`) instead of the planned SparseCore
+    # writer, for a program with no other SparseCore work to amortize the
+    # SparseCore start and drain over (the DSpark draft).
+    small_swa_publish_on_tensorcore = False
     _q_projection_rope_op: Any = None
     # TP1 FP8-KV layers run the fused Q-A/KV, Q-B and compressor kernels.
     _fused_preprocess = False
@@ -1658,7 +1663,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             kv = self._rotate(kv, positions)
         if self._csa2:
             assert csa2_write_records is not None
-            planned = csa2_write_records.shape[0] <= paged_swa.SWA_PLAN_MAX_TOKENS
+            num_records = csa2_write_records.shape[0]
+            planned = num_records <= paged_swa.SWA_PLAN_MAX_TOKENS and not (
+                self.small_swa_publish_on_tensorcore
+                and num_records <= paged_swa.TC_PUBLISH_MAX_RECORDS
+            )
             if not swa_published and planned:
                 assert swa_plan_records is not None
                 csa2_adapter.publish_swa_planned(
