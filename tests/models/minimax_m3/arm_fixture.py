@@ -1075,7 +1075,11 @@ def _tpu_topology(n: int):
 
 
 def aot_select(name: str) -> bool:
-    """The decode-serving MKB / Kernel A ops: the MKB prologue / layer / WS / C32_EP ops and mega_moe."""
+    """The decode-serving MKB / Kernel A ops: the MKB prologue / layer / WS / C32_EP ops and mega_moe; with
+    ARM_FIXTURE_AOT_MSA=1 also the served MSA DCP jax_ops (score / write per rank, head-parallel / attend+merge
+    SPMD ops): the KV_STACK shape proof of the non-MK attention path."""
+    if os.environ.get("ARM_FIXTURE_AOT_MSA", "") == "1" and "minimax_m3_msa_dcp" in name:
+        return True
     return "minimax_m3_mkb" in name or "minimax_m3_mega_moe" in name
 
 
@@ -1112,6 +1116,37 @@ def aot_stage(model, vllm_config, a: dict, blocks: int, buckets=None) -> int:
         short = name.split("::")[-1]
         t0 = time.perf_counter()
         rec = _shard_record(JAX_OP_FNS.get(name))
+        if rec is None and JAX_OP_FNS.get(name) is not None and "minimax_m3_msa_dcp" in name:
+            # A per-rank MSA op (no shard_map: torch_tpu runs it on each rank): its fn on one topology device.
+            try:
+                if any(k != "T" for k, *_ in args):
+                    raise NotImplementedError(f"non-tensor operands {[k for k, *_ in args]}")
+                # A one-device TPU mesh around it (the kernels read the device kind from the context mesh).
+                one_mesh = Mesh(devices[:1], ("x",))
+                rep_ = jax.sharding.PartitionSpec()
+                sds = [jax.ShapeDtypeStruct(*_jax_dtype_shape(x[1], x[2]), sharding=NamedSharding(one_mesh, rep_))
+                       for x in args]
+                f = jax.jit(jax.shard_map(JAX_OP_FNS[name], mesh=one_mesh, in_specs=(rep_,) * len(sds),
+                                          out_specs=rep_, check_vma=False))
+                comp = f.lower(*sds).compile()
+                if os.environ.get("ARM_FIXTURE_HLO_DUMP"):
+                    d_ = os.environ["ARM_FIXTURE_HLO_DUMP"]
+                    os.makedirs(d_, exist_ok=True)
+                    with open(os.path.join(d_, f"{short}_T{t}.hlo.txt"), "w") as fh:
+                        fh.write(comp.as_text())
+                mem = comp.memory_analysis()
+                info = f"temp {mem.temp_size_in_bytes / 2**20:.1f} MiB" if mem is not None else "no memory analysis"
+                AOT_RESULTS.append((short, t, "COMPILE_OK", info))
+                print(f"[arm_fixture] aot {short} T{t} COMPILE_OK {info} (per rank, "
+                      f"{time.perf_counter() - t0:.0f} s)", flush=True)
+            except Exception as e:  # noqa: BLE001
+                msg = str(e)
+                line = next((ln.strip() for ln in msg.splitlines() if "vmem" in ln.lower() or "memory" in ln.lower()),
+                            msg.splitlines()[0] if msg else type(e).__name__)
+                AOT_RESULTS.append((short, t, "FAIL", f"{type(e).__name__}: {line[:300]}"))
+                bad += 1
+                print(f"[arm_fixture] aot {short} T{t} FAIL {type(e).__name__}: {line[:400]} (per rank)", flush=True)
+            continue
         if rec is None:
             AOT_RESULTS.append((short, t, "FAIL", "no recorded shard_map body for this op (fixture gap)"))
             bad += 1
@@ -1121,7 +1156,12 @@ def aot_stage(model, vllm_config, a: dict, blocks: int, buckets=None) -> int:
         try:
             if any(k not in ("T", "L") for k, *_ in args):
                 raise NotImplementedError(f"non-tensor operands {[k for k, *_ in args]}")
-            mesh = Mesh(devices.reshape(cpu_mesh.devices.shape), cpu_mesh.axis_names)
+            if "minimax_m3_msa_dcp" in name and cpu_mesh.devices.size == 1 and len(cpu_mesh.axis_names) == 2:
+                # The fixture's DCP mesh is the single-device fallback (no torch.distributed): the served
+                # (lane, DCP) mesh of dcp_mod.get_or_create_dcp_mesh.
+                mesh = Mesh(devices.reshape(a["tp"] // a["dcp"], a["dcp"]), cpu_mesh.axis_names)
+            else:
+                mesh = Mesh(devices.reshape(cpu_mesh.devices.shape), cpu_mesh.axis_names)
 
             def leaf(spec_, sp):
                 shape, jdt = _jax_dtype_shape(spec_[1], spec_[2])

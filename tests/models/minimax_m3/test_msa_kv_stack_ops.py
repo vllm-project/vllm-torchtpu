@@ -463,13 +463,25 @@ def test_stacked_write_ops_construct(stub_group):
         ops._get_msa_dcp_write_op(DCP, "kvstk_w8", False, kv_stack=True)
     with pytest.raises(NotImplementedError, match="KV_STACK"):
         ops.get_msa_dcp_op(SCALE, TOPK, 0, 1, DCP, 2, fp4=False, kv_stack=True)
-    with pytest.raises(NotImplementedError, match="head-parallel"):
-        ops.get_msa_dcp_op(
-            SCALE, TOPK, 0, 1, 4, 2, fp4=True, decode_rows=8, kv_stack=True,
-            scale_share=2,
-        )  # fmt: skip
+
     with pytest.raises(NotImplementedError, match="index reuse"):
         ops.get_msa_dcp_op(
             SCALE, TOPK, 0, 1, DCP, 2, fp4=True, decode_rows=8, index_reuse=True,
             kv_stack=True, scale_share=SHARE,
         )  # fmt: skip
+
+
+def test_dcp4_stacked_refusals(stub_group, monkeypatch):
+    """DCP 4 (2 KV heads a group) takes the stacks (test_msa_kv_stack_dcp4_ops);
+    the index split and the folded heads with several KV heads are refused."""
+    monkeypatch.setenv("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS", "64")
+    with pytest.raises(NotImplementedError, match="index split"):
+        ops._get_msa_dcp_fp4_op(
+            SCALE, TOPK, 0, 1, 4, 2, 8, kv_stack=True, scale_share=2
+        )
+    monkeypatch.delenv("TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS")
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS", "64")
+    with pytest.raises(NotImplementedError, match="folded"):
+        ops._get_msa_dcp_fp4_op(
+            SCALE, TOPK, 0, 1, 4, 2, 8, kv_stack=True, scale_share=2
+        )

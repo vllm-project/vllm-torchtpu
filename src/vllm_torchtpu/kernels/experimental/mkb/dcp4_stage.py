@@ -37,6 +37,7 @@ import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import stacked as stacked_lib
 from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
     msa_attention,
@@ -420,6 +421,7 @@ def attend_partials(
 def attend_merged(
     rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables, cu_q_lens,
     *, axis, dcp, sm_scale, topk, interpret=False, q_head_major=False, local=False,
+    layer=None, scale_share=1,
 ):
     """`attend_partials` through the merge: this rank's heads' attention
     output, unrotated, ``[T, Hl, D]``, as `msa_dcp_heads._merge_partials_a2a`
@@ -428,11 +430,17 @@ def attend_merged(
     their ranks step by step under the attention. `q_head_major`: ``q`` is
     ``[Hl, T, D]`` (`msa_fp4.rotate_queries_head_major`). `local` (bench
     only, TPU): every copy goes to this rank itself (the same copies with no
-    communication; wrong outputs), for the stage's exposed communication."""
+    communication; wrong outputs), for the stage's exposed communication.
+    `layer` (int or traced int32; TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK):
+    `kv_cache` is the ``[L, ...]`` layer stack and `scale_cache` (or its
+    `msa_fp4.SharedScales` view) the ``[L / scale_share, ...]`` scale stack,
+    read in place at row `layer` (scales ``layer // scale_share``; the layer
+    is the call's last scalar prefetch, `stacked.layer_kernel`)."""
     return _call(
         rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables,
         cu_q_lens, axis=axis, dcp=dcp, sm_scale=sm_scale, topk=topk,
         merge=True, interpret=interpret, q_head_major=q_head_major, local=local,
+        layer=layer, scale_share=scale_share,
     )
 
 
@@ -642,13 +650,24 @@ def stage_parts(
 def _call(
     rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables, cu_q_lens,
     *, axis, dcp, sm_scale, topk, merge, interpret, q_head_major=False,
-    local=False,
+    local=False, layer=None, scale_share=1,
 ):
     if q_head_major:
         num_heads, num_tokens, head_dim = q.shape
     else:
         num_tokens, num_heads, head_dim = q.shape
     rank = msa_dcp.rank_array(rank)
+    kv_in, sc_in = kv_cache, msa_fp4.pages_of(scale_cache)
+    if layer is not None:
+        # Layer stacks: every shape below is a layer's; the call reads the
+        # stacks' rows in place (no XLA slice: it would copy the stack).
+        if kv_cache.ndim != 5 or sc_in is None or sc_in.ndim != 4:
+            raise ValueError(
+                "layer=: kv [L, pages, rows, 4, W] / scales [L / share, pages, R, S] "
+                f"stacks, got {kv_cache.shape} / {None if sc_in is None else sc_in.shape}"
+            )
+        kv_cache = stacked_lib.layer_view(kv_cache)
+        scale_cache = msa_fp4.like(scale_cache, stacked_lib.layer_view(sc_in))
     local_page, local_limit, base, table = step_operands(
         rank, seq_lens, block_tables, cu_q_lens, num_tokens=num_tokens,
         kv_cache=kv_cache, dcp=dcp,
@@ -660,10 +679,15 @@ def _call(
     )
     parts = sp.parts
     attn = parts.attn
+    kern, layer_sp = sp.kern, ()
+    if layer is not None:
+        # Inputs 6 / 7 (after the rank): the kv and scale stacks.
+        kern = stacked_lib.layer_kernel(kern, 1, (6, 7), {7: scale_share})
+        layer_sp = (stacked_lib.layer_index(layer),)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pl.ANY)
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=1,
+        num_scalar_prefetch=1 + len(layer_sp),
         grid=(1,),
         in_specs=[vmem if v else hbm for v in sp.in_vmem],
         out_specs=[vmem] * len(sp.out_shape),
@@ -674,7 +698,7 @@ def _call(
         q, candidates, local_page, local_limit, base, *hadamard, *sp.out_shape
     ]
     result = pl.pallas_call(
-        sp.kern,
+        kern,
         grid_spec=grid_spec,
         out_shape=list(sp.out_shape),
         compiler_params=pltpu.CompilerParams(
@@ -687,6 +711,7 @@ def _call(
         name="minimax_m3_mkb_dcp4_attend",
     )(
         rank,
+        *layer_sp,
         q if q_head_major else q.transpose(1, 0, 2),
         candidates,
         local_page[:, None],
@@ -694,9 +719,9 @@ def _call(
         base[:, None],
         # The attention's own table operand (padded to whole rows).
         stage_table(table) if attn.table_rows else table,
-        kv_cache,
+        kv_in,
         # The attention's own scale cache operand (the split scales' pages).
-        msa_fp4.pages_of(scale_cache),
+        sc_in,
         *hadamard,
     )
     if merge:

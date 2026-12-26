@@ -1011,9 +1011,9 @@ def _stacked_kwargs(layer_t: jax.Array | None, scale_share: int) -> dict:
 def _kv_stack_refuse(what: str) -> None:
     raise NotImplementedError(
         f"TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK: {what} does not take layer-stacked "
-        "MSA caches (served path only: int4 KV, DCP 2, one KV head per rank, "
-        "no index reuse / index split / early query gather / packed DCP "
-        "collectives)"
+        "MSA caches (served paths only: int4 KV, DCP 2 with one KV head a group "
+        "or DCP 4 with several; no index reuse / early query gather / packed "
+        "DCP collectives; no index split or folded heads with several KV heads)"
     )
 
 
@@ -1240,7 +1240,18 @@ def _get_msa_dcp_fp4_op(
 
     if kv_stack:
         for refused, what in (
-            (kv_heads != 1, f"a DCP group of {kv_heads} KV heads (head-parallel ops)"),
+            # Several KV heads (DCP 4, c48 / c56): the scoring, write,
+            # head-parallel and indexed ops take the stacks; the index split
+            # and the folded heads are not on that path (untested there).
+            (
+                kv_heads > 1 and index_split_max_tokens() > 0,
+                f"the MSA index split with {kv_heads} KV heads a DCP group "
+                "(TPU_MINIMAX_M3_MSA_INDEX_SPLIT_MAX_TOKENS)",
+            ),
+            (
+                kv_heads > 1 and msa_dcp_heads.heads_fold_max_tokens() > 0,
+                "the folded DCP heads (TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS)",
+            ),
             (index_reuse, "MSA index reuse (TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE)"),
             (
                 msa_dcp_heads.early_q_gather_enabled(),
@@ -1470,6 +1481,28 @@ def _get_msa_dcp_fp4_op(
             q,
         )
 
+    def _score_hm_stk_jax(
+        kvq: jax.Array,
+        index_k: jax.Array,
+        kv_cache: jax.Array,
+        index_cache: jax.Array,
+        scale_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        dcp_rank: jax.Array,
+        kv_stack_layer: jax.Array,
+        q: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        # `_score_hm_jax` on the layer-stacked caches.
+        k, v, index_q = split_head_major_kv(kvq)
+        return _score_body(
+            k, v, index_q, index_k, kv_cache, index_cache, scale_cache, seq_lens,
+            block_tables, query_start_loc, request_distribution, dcp_rank, q,
+            layer_t=kv_stack_layer,
+        )  # fmt: skip
+
     def _attend_jax(
         q: jax.Array,
         kv_cache: jax.Array,
@@ -1581,7 +1614,7 @@ def _get_msa_dcp_fp4_op(
     if kv_heads > 1 and envs.TPU_MINIMAX_M3_DCP_KV_GATHER_HEAD_MAJOR:
         score_hm_op = pallas.jax_op(
             f"pallas::minimax_m3_msa_dcp_fp4_score_hm_{suffix}",
-            _score_hm_jax,
+            _score_hm_stk_jax if kv_stack else _score_hm_jax,
             # kv_cache, index_cache, scale_cache: two inputs fewer ahead of them.
             donate_argnums=(
                 _SHARD_KV_CACHE_ARG - 2,
@@ -1678,6 +1711,7 @@ def _get_msa_dcp_fp4_op(
             decode_rows,
             suffix,
             scale_row0=scale_row0,
+            **stk,
         )
         if kv_heads > 1
         else None
@@ -1735,6 +1769,7 @@ def _get_msa_dcp_fp4_op(
             decode_rows,
             suffix,
             scale_row0=scale_row0,
+            **stk,
         )
         logger.info_once(
             "MiniMax M3 DCP: head-parallel steps run the indexer under the "
@@ -1756,7 +1791,7 @@ def _get_msa_dcp_fp4_op(
     write_hm_op = indexed_hm_op = None
     if indexed_op is not None and msa_fp4.k29_glue("kvhm"):
         write_hm_op = _get_msa_dcp_write_op(
-            dcp, suffix, True, scale_row0=scale_row0, head_major=True
+            dcp, suffix, True, scale_row0=scale_row0, head_major=True, **stk
         )
         indexed_hm_op = _get_msa_dcp_heads_indexed_op(
             sm_scale,
@@ -1769,6 +1804,7 @@ def _get_msa_dcp_fp4_op(
             suffix,
             scale_row0=scale_row0,
             head_major=True,
+            **stk,
         )
     split_max = index_split_max_tokens()
     split_score_op = split_merge_op = split_merge_mine_op = None
@@ -1930,6 +1966,7 @@ def _get_msa_dcp_fp4_op(
                 metadata.block_tables,
                 metadata.query_start_loc,
                 dcp_rank,
+                *lay,
                 q.contiguous(),
             )
             kv_cache.copy_(new_kv_cache)
@@ -1981,6 +2018,7 @@ def _get_msa_dcp_fp4_op(
                 metadata.block_tables,
                 metadata.query_start_loc,
                 dcp_rank,
+                *lay,
                 q.contiguous(),
             )
             candidates = index_reuse["candidates"]
@@ -2115,6 +2153,7 @@ def _get_msa_dcp_fp4_op(
                     metadata.block_tables,
                     metadata.query_start_loc,
                     dcp_rank,
+                    *lay,
                     q.contiguous(),
                 )
                 kv_cache.copy_(new_kv_cache)
@@ -2131,6 +2170,7 @@ def _get_msa_dcp_fp4_op(
                     metadata.block_tables,
                     metadata.query_start_loc,
                     metadata.request_distribution,
+                    *lay,
                 )
             k, v, index_q = gather_group_kv(
                 k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
@@ -2146,6 +2186,7 @@ def _get_msa_dcp_fp4_op(
                 metadata.block_tables,
                 metadata.query_start_loc,
                 dcp_rank,
+                *lay,
                 q.contiguous(),
             )
             kv_cache.copy_(new_kv_cache)
@@ -2162,6 +2203,7 @@ def _get_msa_dcp_fp4_op(
                 metadata.block_tables,
                 metadata.query_start_loc,
                 metadata.request_distribution,
+                *lay,
             )
         else:
             kvq = None
@@ -2291,6 +2333,7 @@ def _get_msa_dcp_fp4_op(
                 metadata.block_tables,
                 metadata.query_start_loc,
                 metadata.request_distribution,
+                *lay,
             )
         if attend_rot_op is None and not _packed_step(q.shape[0]):
             assert attend_merge_op is not None
@@ -2758,6 +2801,8 @@ def _get_msa_dcp_heads_op(
     q_gathered: bool = False,
     q_dec: bool = False,
     scale_row0: int = 0,
+    kv_stack: bool = False,
+    scale_share: int = 1,
 ) -> Callable[..., torch.Tensor]:
     """The attention half of the 4-bit DCP op over several KV heads, as one
     SPMD op over the DCP mesh (`msa_dcp_heads.attend_and_merge`): its
@@ -2765,7 +2810,14 @@ def _get_msa_dcp_heads_op(
     and their sizes from the step's requests. `q_gathered`: the op takes the
     group's unrotated query heads, gathered by the caller. `q_dec`: the op
     takes one more input, the gathered unrotated heads of a head-parallel
-    step's compacted decode rows."""
+    step's compacted decode rows.
+
+    ``kv_stack``: layer-stacked caches (`get_msa_dcp_op`): kv ``[L, NB,
+    ...]`` and scale ``[L / scale_share, NB, ...]`` per rank, DCP-sharded on
+    their block dim (dim 1), and the layer's ``int32[1]`` operand last
+    (replicated)."""
+    if kv_stack and (q_gathered or q_dec):
+        _kv_stack_refuse("the head-parallel DCP op with the early query gather")
     from jax.sharding import NamedSharding, PartitionSpec
 
     from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
@@ -2778,6 +2830,13 @@ def _get_msa_dcp_heads_op(
 
         def fn(*args, **kwargs):
             return msa_dcp_heads.attend_and_merge(*args[:9], q_dec=args[9], **kwargs)
+
+    if kv_stack:
+        # rank, q, kv, scale, candidates | seq_lens, block_tables, cu, dist |
+        # layer: the stacks' block dim (1) is the DCP-sharded one.
+        stacked = PartitionSpec(None, DCP_AXIS_NAME)
+        specs = (sharded, sharded, stacked, stacked, sharded) + (replicated,) * 5
+        fn = _at_stack_layer(fn, scale_share)
 
     body = jax.shard_map(
         functools.partial(
@@ -2852,12 +2911,32 @@ def _get_msa_dcp_heads_op(
             *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
         )
 
+    def _attend_stk_jax(
+        dcp_rank: jax.Array,
+        q: jax.Array,
+        kv_cache: jax.Array,
+        scale_cache: jax.Array,
+        candidates: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        kv_stack_layer: jax.Array,
+    ) -> jax.Array:
+        args = (
+            dcp_rank, q, kv_cache, scale_cache, candidates, seq_lens,
+            block_tables, query_start_loc, request_distribution, kv_stack_layer,
+        )  # fmt: skip
+        return body(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
+
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         f"pallas::minimax_m3_msa_dcp_heads_attend_{suffix}_r{decode_rows}"
         + ("_qg" if q_gathered else "")
         + ("_qd" if q_dec else ""),
-        _attend_dec_jax if q_dec else _attend_jax,
+        _attend_stk_jax if kv_stack else _attend_dec_jax if q_dec else _attend_jax,
         mesh=mesh,
         input_partition_specs=specs,
         # A sequence, one spec per output (a bare spec reads as its axes).
@@ -2888,6 +2967,8 @@ def _get_msa_dcp_heads_indexed_op(
     suffix: str,
     scale_row0: int = 0,
     head_major: bool = False,
+    kv_stack: bool = False,
+    scale_share: int = 1,
 ) -> Callable[..., torch.Tensor]:
     """`_get_msa_dcp_heads_op` that also runs the indexer
     (`msa_dcp_heads.attend_and_merge_indexed`,
@@ -2895,7 +2976,10 @@ def _get_msa_dcp_heads_indexed_op(
     queries and the index cache in place of the candidates, after the
     write-only scoring op. `head_major` (TPU_MINIMAX_M3_K29_GLUE "kvhm"):
     the index queries come as `gather_group_kv_head_major`'s ``[G, T, 3 *
-    D]`` (split here, where XLA fuses the split into its consumers)."""
+    D]`` (split here, where XLA fuses the split into its consumers).
+    ``kv_stack``: layer-stacked kv / scale / index caches (block dim 1
+    DCP-sharded) and the layer's ``int32[1]`` operand last (replicated), as
+    `_get_msa_dcp_heads_op`."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
@@ -2910,6 +2994,14 @@ def _get_msa_dcp_heads_indexed_op(
             return msa_dcp_heads.attend_and_merge_indexed(
                 rank, q, kv_cache, scale_cache, split_head_major_kv(kvq)[2], *args, **kwargs
             )
+
+    if kv_stack:
+        # rank, q, kv, scale, index_q, index_cache | seq_lens, block_tables,
+        # cu, dist | layer.
+        stacked = PartitionSpec(None, DCP_AXIS_NAME)
+        specs = (sharded, sharded, stacked, stacked, sharded, stacked)
+        specs += (replicated,) * 5
+        fn = _at_stack_layer(fn, scale_share)
 
     body = jax.shard_map(
         functools.partial(
@@ -2959,11 +3051,32 @@ def _get_msa_dcp_heads_indexed_op(
             *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
         )
 
+    def _attend_stk_jax(
+        dcp_rank: jax.Array,
+        q: jax.Array,
+        kv_cache: jax.Array,
+        scale_cache: jax.Array,
+        index_q: jax.Array,
+        index_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        kv_stack_layer: jax.Array,
+    ) -> jax.Array:
+        args = (
+            dcp_rank, q, kv_cache, scale_cache, index_q, index_cache, seq_lens,
+            block_tables, query_start_loc, request_distribution, kv_stack_layer,
+        )  # fmt: skip
+        return body(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
+
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         f"pallas::minimax_m3_msa_dcp_heads_attend_ix_{suffix}_r{decode_rows}"
         + ("_hm" if head_major else ""),
-        _attend_jax,
+        _attend_stk_jax if kv_stack else _attend_jax,
         mesh=mesh,
         input_partition_specs=specs,
         output_partition_specs=(sharded,),

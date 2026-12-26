@@ -2161,8 +2161,8 @@ def attend_and_merge(
     fold = small and heads_fold_applies(
         num_tokens, max_num_seqs, decode_rows, head_parallel_min_tokens
     )
-    # The stage reads per-layer caches only (no `layer` row of a stack).
-    stage = small and not fold and not q_gathered and layer is None
+    # With `layer`, the stage reads the stacks' rows in place.
+    stage = small and not fold and not q_gathered
     stage_limit = _stage_max_tokens() if stage else 0
     if stage_limit:
         from vllm_torchtpu.kernels.experimental.mkb import dcp4_stage
@@ -2194,6 +2194,7 @@ def attend_and_merge(
                 sm_scale=sm_scale,
                 topk=topk,
                 interpret=interpret,
+                **_stk(layer, scale_share),
             )
     if (
         small
