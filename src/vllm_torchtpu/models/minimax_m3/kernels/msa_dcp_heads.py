@@ -1540,7 +1540,7 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
     delivers them (`q_exchange`); ``q`` then only gives the shape."""
     num_tokens, num_q_heads, head_dim = q.shape
     if msa_fp4.k29_glue("rs8"):
-        if block_q < 8 and 8 % block_q == 0 and num_tokens % (replicas * 8) == 0:
+        if row_split_run(block_q, num_tokens, replicas) == 8 != block_q:
             block_q = 8
             msa_fp4.k29_route("rs8", True, q.shape)
         else:
@@ -1583,6 +1583,20 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
     return jnp.moveaxis(recv, 0, 2).reshape(num_q_heads, num_tokens, head_dim)
 
 
+def row_split_run(block_q: int, num_tokens: int, replicas: int) -> int:
+    """Rows per replica run of `_attend_row_split` for the prefill kernel's
+    ``block_q``: 8 under TPU_MINIMAX_M3_K29_GLUE "rs8" where that tiles the
+    step, else ``block_q``."""
+    if (
+        msa_fp4.k29_glue("rs8")
+        and block_q < 8
+        and 8 % block_q == 0
+        and num_tokens % (replicas * 8) == 0
+    ):
+        return 8
+    return block_q
+
+
 HP_Q_EXCHANGE_ENV = "TPU_MINIMAX_M3_HP_Q_EXCHANGE"
 # Rows per run of the exchange: `_attend_row_split`'s tiles at block_q 8.
 Q_EXCHANGE_RUN = 8
@@ -1612,13 +1626,14 @@ def hp_q_exchange() -> bool:
 
 def q_exchange_applies(q_shape, dtype, replicas: int) -> bool:
     """Whether `q_exchange` tiles a head-parallel step's queries ``q_shape``
-    ``[T, Hl, D]`` (static), with the prefill kernel's 8-row tiles."""
+    ``[T, Hl, D]`` (static), with the row split's 8-row runs."""
     num_tokens, _, head_dim = q_shape
+    block_q = hp_prefill_kernel_kwargs()["block_q"]
     return (
         replicas > 1
         and dtype == jnp.bfloat16
         and head_dim == 128
-        and hp_prefill_kernel_kwargs()["block_q"] == Q_EXCHANGE_RUN
+        and row_split_run(block_q, num_tokens, replicas) == Q_EXCHANGE_RUN
         and num_tokens % _Q_EXCHANGE_BLOCK == 0
         and _Q_EXCHANGE_BLOCK % (replicas * Q_EXCHANGE_RUN) == 0
     )

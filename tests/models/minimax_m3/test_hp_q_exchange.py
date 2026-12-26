@@ -28,9 +28,12 @@ _E2E = textwrap.dedent(
     """
     import os, sys
     dcp, nreq, fault = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3] == "1"
+    block_q = int(sys.argv[4])
     os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
     os.environ["JAX_PLATFORMS"] = "cpu"
-    os.environ["TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG"] = "8:16::64"
+    os.environ["TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG"] = f"{block_q}:16::64"
+    if block_q < 8:  # c48's 4-row tiles: the row split's 8-row runs
+        os.environ["TPU_MINIMAX_M3_K29_GLUE"] = "rs8"
     os.environ["TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT"] = "1"
     os.environ["TPU_MINIMAX_M3_HP_Q_EXCHANGE"] = "1"
     import functools, numpy as np, jax, jax.numpy as jnp
@@ -142,11 +145,12 @@ _E2E = textwrap.dedent(
 
 
 @pytest.mark.parametrize(
-    "dcp,nreq,fault", [(4, 0, 0), (8, 0, 0), (4, 0, 1), (4, 1, 0), (4, 2, 0)]
+    "dcp,nreq,fault,block_q",
+    [(4, 0, 0, 8), (8, 0, 0, 8), (4, 0, 1, 8), (4, 1, 0, 8), (4, 1, 0, 4), (4, 2, 0, 4)],
 )
-def test_q_exchange_same_bits(dcp, nreq, fault):
+def test_q_exchange_same_bits(dcp, nreq, fault, block_q):
     r = subprocess.run(
-        [sys.executable, "-c", _E2E, str(dcp), str(nreq), str(fault)],
+        [sys.executable, "-c", _E2E, str(dcp), str(nreq), str(fault), str(block_q)],
         capture_output=True,
         text=True,
         env=dict(os.environ),
@@ -235,3 +239,20 @@ def test_q_exchange_default_off(monkeypatch):
 
     monkeypatch.delenv("TPU_MINIMAX_M3_HP_Q_EXCHANGE", raising=False)
     assert envs.TPU_MINIMAX_M3_HP_Q_EXCHANGE is False
+
+
+def test_q_exchange_applies_to_rs8_runs(monkeypatch):
+    """The c48 prefill kernel's 4-row tiles (K19 "bq4") take the row split's
+    8-row runs under K29 "rs8": the exchange tiles those steps."""
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads as H
+
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG", "4:64::1024")
+    shape = (8192, 8, 128)
+    monkeypatch.setenv("TPU_MINIMAX_M3_K29_GLUE", "unrot2d+rs8+kvhm")
+    assert H.q_exchange_applies(shape, jnp.bfloat16, 2)
+    assert not H.q_exchange_applies((8200, 8, 128), jnp.bfloat16, 2)
+    assert not H.q_exchange_applies(shape, jnp.float32, 2)
+    monkeypatch.setenv("TPU_MINIMAX_M3_K29_GLUE", "unrot2d+kvhm")
+    assert not H.q_exchange_applies(shape, jnp.bfloat16, 2)
