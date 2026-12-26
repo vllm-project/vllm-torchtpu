@@ -246,6 +246,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     compiled_extract_draft_token_ids,
     compiled_subtract_num_rejected_tokens,
     compiled_subtract_rejected_packed,
+    extract_draft_token_ids,
 )
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
@@ -448,8 +449,7 @@ def _spec_logprob_row_tokens(
     return out[:num_rows, None]
 
 
-@helper_compile("substitute_placeholder_token")
-def _substitute_placeholder_token(
+def _substitute_placeholder_token_impl(
     input_ids: torch.Tensor,
     token_in_tpu_cur_input_indices: torch.Tensor,
     token_in_tpu_pre_next_tokens_indices: torch.Tensor,
@@ -497,6 +497,48 @@ def _substitute_placeholder_token(
     original_values = input_ids[token_in_tpu_cur_input_indices]
     update_values = torch.where(mask, new_token_values, original_values)
     input_ids.scatter_(0, token_in_tpu_cur_input_indices, update_values)
+    return input_ids
+
+
+_substitute_placeholder_token = helper_compile("substitute_placeholder_token")(
+    _substitute_placeholder_token_impl
+)
+
+
+@helper_compile("substitute_placeholder_token_and_extract_drafts")
+def _substitute_placeholder_token_and_extract_drafts(
+    input_ids: torch.Tensor,
+    token_in_tpu_cur_input_indices: torch.Tensor,
+    token_in_tpu_pre_next_tokens_indices: torch.Tensor,
+    next_tokens: torch.Tensor,
+    logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`_substitute_placeholder_token`, then the drafts the verify step reads
+    from the substituted ids (`extract_draft_token_ids`), as one program: an
+    async verify step's two back-to-back glue programs before its forward."""
+    input_ids = _substitute_placeholder_token_impl(
+        input_ids,
+        token_in_tpu_cur_input_indices,
+        token_in_tpu_pre_next_tokens_indices,
+        next_tokens,
+    )
+    return input_ids, extract_draft_token_ids(
+        input_ids, logits_indices, target_logits_indices
+    )
+
+
+def _extract_verify_drafts(
+    input_ids: torch.Tensor, verify_md: SpecDecodeMetadata | None
+) -> torch.Tensor:
+    """Re-source ``verify_md``'s drafts from ``input_ids`` in a program of
+    their own (`TPUModelRunner._apply_async_token_substitution`)."""
+    if verify_md is not None:
+        verify_md.draft_token_ids = compiled_extract_draft_token_ids(
+            input_ids,
+            verify_md.final_logits_indices,
+            verify_md.target_logits_indices,
+        )
     return input_ids
 
 
@@ -2988,16 +3030,23 @@ class TPUModelRunner(GPUModelRunner):
         input_ids: torch.Tensor,
         token_in_tpu_cur_input_indices: np.ndarray,
         token_in_tpu_pre_next_tokens_indices: np.ndarray,
+        verify_md: SpecDecodeMetadata | None = None,
     ) -> torch.Tensor:
-        """Apply async token substitution if needed."""
+        """Apply async token substitution if needed.
+
+        With ``verify_md``, also re-source its ``draft_token_ids`` from the
+        substituted ids (an async verify step's drafts live only on device),
+        in the substitution's program when the substitution kernel runs.
+        """
         if len(token_in_tpu_cur_input_indices) == 0:
+            assert verify_md is None, "nothing substituted, so no drafts to read"
             return input_ids
 
         if (
             self._pre_async_results is None
             or self._pre_async_results.next_tokens_tpu is None
         ):
-            return input_ids
+            return _extract_verify_drafts(input_ids, verify_md)
 
         if getattr(self, "_fast_token_substitution", False):
             # Fast path 1: Direct device token slicing for 1:1 steady-state decode
@@ -3018,7 +3067,7 @@ class TPUModelRunner(GPUModelRunner):
                     input_ids.dtype
                 )
                 if len(next_tpu) >= len(input_ids):
-                    return next_tpu[: len(input_ids)]
+                    return _extract_verify_drafts(next_tpu[: len(input_ids)], verify_md)
 
             # Fast path 2: Cache persistent device indices to eliminate per-step
             # H2D uploads
@@ -3084,12 +3133,24 @@ class TPUModelRunner(GPUModelRunner):
                 padded_token_in_tpu_pre_next_tokens_indices
             ).to(self.device, non_blocking=True)
 
-        return _substitute_placeholder_token(
-            input_ids,
-            cur_input_indices,
-            pre_next_tokens_indices,
-            self._pre_async_results.next_tokens_tpu,
+        if verify_md is None:
+            return _substitute_placeholder_token(
+                input_ids,
+                cur_input_indices,
+                pre_next_tokens_indices,
+                self._pre_async_results.next_tokens_tpu,
+            )
+        input_ids, verify_md.draft_token_ids = (
+            _substitute_placeholder_token_and_extract_drafts(
+                input_ids,
+                cur_input_indices,
+                pre_next_tokens_indices,
+                self._pre_async_results.next_tokens_tpu,
+                verify_md.final_logits_indices,
+                verify_md.target_logits_indices,
+            )
         )
+        return input_ids
 
     def _unmap_disjoint_async_results(self) -> None:
         """Unmap the previous step's results when no request of this step
@@ -4926,24 +4987,23 @@ class TPUModelRunner(GPUModelRunner):
             # offset; clear it before this chunk's forward gathers it.
             self._reset_read_offsets_for_new_requests(start_index, num_reqs)
 
-            input_ids = self._apply_async_token_substitution(
-                self.input_ids, cur_input_indices, pre_next_tokens_indices
-            )
             # Async spec: the drafts the target verifies live in the substituted
             # input_ids (host input_ids_cpu holds placeholders), so re-source the
             # rejection sampler's draft_token_ids from the device.
-            if (
+            resource_drafts = (
                 self.scheduler_config.async_scheduling
                 and spec_decode_metadata is not None
                 and len(cur_input_indices) > 0
-            ):
-                spec_decode_metadata.draft_token_ids = compiled_extract_draft_token_ids(
-                    input_ids,
-                    spec_decode_metadata.final_logits_indices,
-                    spec_decode_metadata.target_logits_indices,
-                )
-            elif (
-                spec_decode_metadata is not None
+            )
+            input_ids = self._apply_async_token_substitution(
+                self.input_ids,
+                cur_input_indices,
+                pre_next_tokens_indices,
+                spec_decode_metadata if resource_drafts else None,
+            )
+            if (
+                not resource_drafts
+                and spec_decode_metadata is not None
                 and spec_decode_metadata.draft_token_ids is None
             ):
                 # Nothing substituted this chunk, so the host drafts are real.
@@ -8475,12 +8535,13 @@ class TPUModelRunner(GPUModelRunner):
 
     @torch.no_grad()
     def _precompile_async_spec_glue(self) -> None:
-        """Warm `compiled_subtract_num_rejected_tokens` and
-        `compiled_extract_draft_token_ids` at every shape in
-        `_async_spec_glue_shapes`. Neither holds a collective, so both sweeps
+        """Warm `compiled_subtract_num_rejected_tokens`,
+        `compiled_extract_draft_token_ids` and
+        `_substitute_placeholder_token_and_extract_drafts` at every shape in
+        `_async_spec_glue_shapes`. None holds a collective, so the sweeps
         rotate per local rank (`_rotate_precompile_sweep`).
 
-        Both read the step's token axis next to a request-side shape. The
+        All read the step's token axis next to a request-side shape. The
         real spec-decode warmup only pairs large token buckets with a single
         request, so a step that brings a long prefill chunk next to a batch
         of verify requests would compile them mid-serving, and each such
@@ -8517,6 +8578,13 @@ class TPUModelRunner(GPUModelRunner):
                         zeros(num_tokens),
                     )
                 synchronize_tensors(list(out))
+            # The parked source: a verify step's int32 rejection output, a
+            # prefill step's int64 draft tokens.
+            span = rows * (1 + self.speculative_config.num_speculative_tokens)
+            sources = [
+                torch.zeros(span, dtype=dtype).to(device)
+                for dtype in (torch.int32, torch.int64)
+            ]
             for num_tokens, logits_len in _rotate_precompile_sweep(
                 extract, "async_spec_extract"
             ):
@@ -8524,6 +8592,18 @@ class TPUModelRunner(GPUModelRunner):
                     zeros(num_tokens), zeros(logits_len), zeros(logits_len)
                 )
                 synchronize_tensors(out)
+                # A verify step substitutes and extracts in one program; -1
+                # marks every slot as padding, as at runtime.
+                for source in sources:
+                    out = _substitute_placeholder_token_and_extract_drafts(
+                        zeros(num_tokens),
+                        zeros(num_tokens),
+                        torch.full((num_tokens,), -1, dtype=torch.int32).to(device),
+                        source,
+                        zeros(logits_len),
+                        zeros(logits_len),
+                    )
+                    synchronize_tensors(list(out))
             logger.info(
                 "  -- subtract shapes: %d, extract shapes: %d",
                 len(subtract),

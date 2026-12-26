@@ -5500,10 +5500,11 @@ def _shapes(*tensors: torch.Tensor) -> tuple[tuple[tuple[int, ...], torch.dtype]
     return tuple((tuple(t.shape), t.dtype) for t in tensors)
 
 
-def _record_glue(monkeypatch) -> tuple[set, set]:
+def _record_glue(monkeypatch) -> tuple[set, set, set]:
     """Record the inputs the precompile hands the compiled glue."""
     warmed_subtract: set = set()
     warmed_extract: set = set()
+    warmed_substitute_extract: set = set()
 
     def record_subtract(*args):
         warmed_subtract.add(_shapes(*args))
@@ -5518,24 +5519,36 @@ def _record_glue(monkeypatch) -> tuple[set, set]:
         warmed_extract.add(_shapes(*args))
         return args[1]
 
+    def record_substitute_extract(*args):
+        warmed_substitute_extract.add(_shapes(*args))
+        return args[0], args[4]
+
     monkeypatch.setattr(
         tpu_runner, "compiled_subtract_num_rejected_tokens", record_subtract
     )
     monkeypatch.setattr(tpu_runner, "compiled_subtract_rejected_packed", record_packed)
     monkeypatch.setattr(tpu_runner, "compiled_extract_draft_token_ids", record_extract)
-    return warmed_subtract, warmed_extract
+    monkeypatch.setattr(
+        tpu_runner,
+        "_substitute_placeholder_token_and_extract_drafts",
+        record_substitute_extract,
+    )
+    return warmed_subtract, warmed_extract, warmed_substitute_extract
 
 
 def test_async_spec_glue_precompile_covers_every_step(monkeypatch):
     """Every step a served batch can take -- any verify request count next to
-    a prefill chunk landing in any token bucket -- hands the subtract and
-    extract glue a shape the precompile warmed. The real spec-decode warmup
-    pairs large token buckets with one request only (a serving run compiled
-    tt_jit_sub / tt_jit_index mid-serving)."""
+    a prefill chunk landing in any token bucket -- hands the subtract,
+    extract and substitute-and-extract glue a shape the precompile warmed,
+    the latter for the parked source of a verify and of a prefill step. The
+    real spec-decode warmup pairs large token buckets with one request only
+    (a serving run compiled tt_jit_sub / tt_jit_index mid-serving)."""
     runner = _glue_runner()
     K = runner.speculative_config.num_speculative_tokens
     pads = runner.num_tokens_paddings
-    warmed_subtract, warmed_extract = _record_glue(monkeypatch)
+    warmed_subtract, warmed_extract, warmed_substitute_extract = _record_glue(
+        monkeypatch
+    )
     TPUModelRunner._precompile_async_spec_glue(runner)
 
     manager_runner = MagicMock()
@@ -5578,6 +5591,15 @@ def test_async_spec_glue_precompile_covers_every_step(monkeypatch):
                 num_verify,
                 total,
             )
+            # The source a step parks (`_park_async_spec_source`).
+            for dtype in (torch.int32, torch.int64):
+                assert (
+                    input_ids,
+                    input_ids,
+                    input_ids,
+                    ((rows * (1 + K),), dtype),
+                    *_shapes(final, target),
+                ) in warmed_substitute_extract, (num_verify, total, dtype)
             int32 = torch.int32
             # `_stage_seq_lens_positions`: seq_lens then positions.
             assert (
@@ -5601,9 +5623,10 @@ def test_async_spec_glue_precompile_skips_single_logits_row(monkeypatch):
     verify = set(runner._verify_logits_paddings())
     assert {length for _, length in extract} == verify - {1}
     assert any(t == 1 for t, _ in runner._async_spec_glue_shapes()[0])
-    _, warmed_extract = _record_glue(monkeypatch)
+    _, warmed_extract, warmed_substitute_extract = _record_glue(monkeypatch)
     TPUModelRunner._precompile_async_spec_glue(runner)
     assert all(shapes[1][0][0] >= 2 for shapes in warmed_extract)
+    assert all(shapes[4][0][0] >= 2 for shapes in warmed_substitute_extract)
 
 
 @pytest.mark.parametrize("chunk_reqs", [48, 33, 20, 9])

@@ -109,3 +109,95 @@ def test_substitute_placeholder_token_rejects_mismatched_lengths():
             torch.zeros(4, dtype=torch.int32),
             torch.zeros(2, dtype=torch.int32),
         )
+
+
+def _verify_step(num_reqs, k, rows, dtype):
+    """A decode verify step of `num_reqs` requests, each scheduled 1+K
+    placeholder tokens, against a parked source of `rows` requests: the
+    placeholder ids, the runner's substitution indices, and the verify
+    logits indices (`SpecDecodeMetadata`), padded to token buckets."""
+    buckets = [16, 32, 64, 128, 256, 512]
+    stride = 1 + k
+    num_tokens = min(b for b in buckets if b >= num_reqs * stride)
+    gen = torch.Generator().manual_seed(num_reqs)
+    source = torch.randint(0, 1000, (rows * stride,), generator=gen).to(dtype)
+    input_ids = torch.full((num_tokens,), -1, dtype=torch.int32)
+    cur = np.arange(num_reqs * stride, dtype=np.int32)
+    pre = np.arange(num_reqs * stride, dtype=np.int32)
+    final = torch.zeros(num_tokens, dtype=torch.int32)
+    final[: num_reqs * stride] = torch.arange(num_reqs * stride)
+    target = torch.zeros(num_tokens, dtype=torch.int32)
+    target[: num_reqs * k] = torch.tensor(
+        [r * stride + j for r in range(num_reqs) for j in range(k)], dtype=torch.int32
+    )
+    md = SimpleNamespace(
+        final_logits_indices=final, target_logits_indices=target, draft_token_ids=None
+    )
+    return source, input_ids, cur, pre, md
+
+
+@pytest.mark.parametrize("fast", [False, True])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("num_reqs", [1, 7, 19, 93])
+def test_substitution_extracts_verify_drafts_as_separate_programs_did(
+    num_reqs, dtype, fast
+):
+    """With the verify metadata, the substituted ids and the re-sourced drafts
+    equal the substitution followed by the separate draft extraction, on the
+    kernel path (one program) and the fast slice path."""
+    from vllm_torchtpu.runner.tpu_runner_async_output import extract_draft_token_ids
+
+    k, rows = 3, 96
+    source, input_ids, cur, pre, md = _verify_step(num_reqs, k, rows, dtype)
+    runner = SimpleNamespace(
+        _fast_token_substitution=fast,
+        device=torch.device("cpu"),
+        _pre_async_results=SimpleNamespace(next_tokens_tpu=source),
+    )
+    with torch.compiler.set_stance("force_eager"):
+        expected_ids = TPUModelRunner._apply_async_token_substitution(
+            runner, input_ids.clone(), cur, pre
+        )
+        expected_drafts = extract_draft_token_ids(
+            expected_ids, md.final_logits_indices, md.target_logits_indices
+        )
+        ids = TPUModelRunner._apply_async_token_substitution(
+            runner, input_ids.clone(), cur, pre, md
+        )
+    assert torch.equal(ids, expected_ids)
+    assert torch.equal(md.draft_token_ids, expected_drafts)
+    # Each request's drafts follow its bonus in the parked source.
+    assert torch.equal(
+        md.draft_token_ids[: num_reqs * k],
+        source.view(rows, 1 + k)[:num_reqs, 1:].reshape(-1).to(torch.int32),
+    )
+
+
+def test_substitution_runs_one_program_for_a_verify_step():
+    """The kernel path hands the substitution and the extraction to the one
+    combined program, and neither separate one runs."""
+    k, rows = 3, 96
+    source, input_ids, cur, pre, md = _verify_step(7, k, rows, torch.int32)
+    runner = SimpleNamespace(
+        _fast_token_substitution=False,
+        device=torch.device("cpu"),
+        _pre_async_results=SimpleNamespace(next_tokens_tpu=source),
+    )
+    drafts = torch.zeros(input_ids.shape[0], dtype=torch.int32)
+    with (
+        patch(
+            "vllm_torchtpu.runner.tpu_runner._substitute_placeholder_token"
+        ) as substitute,
+        patch(
+            "vllm_torchtpu.runner.tpu_runner.compiled_extract_draft_token_ids"
+        ) as extract,
+        patch(
+            "vllm_torchtpu.runner.tpu_runner._substitute_placeholder_token_and_extract_drafts",
+            return_value=(input_ids, drafts),
+        ) as combined,
+    ):
+        out = TPUModelRunner._apply_async_token_substitution(
+            runner, input_ids, cur, pre, md
+        )
+    assert combined.call_count == 1 and not substitute.called and not extract.called
+    assert out is input_ids and md.draft_token_ids is drafts
