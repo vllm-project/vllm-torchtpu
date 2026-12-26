@@ -33,6 +33,7 @@ from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
 from vllm_torchtpu.layers.adapter.quantization.fp8 import (
     VllmFp8Config,
     VllmFp8LinearMethodTPU,
+    _pad_moe_weight_layout,
 )
 
 
@@ -1400,6 +1401,76 @@ class TestFp8WeightTranspose:
         # First half should be w1 scales (1.0), second half w3 scales (2.0)
         assert torch.all(w13_scale_deinterleaved[:, :inter, :] == 1.0)
         assert torch.all(w13_scale_deinterleaved[:, inter:, :] == 2.0)
+
+
+class TestPadMoeWeightLayout:
+    """`_pad_moe_weight_layout` output layout, checked value by value on CPU."""
+
+    E, INTER, H = 2, 96, 8  # INTER is not a multiple of 128; it pads to 128.
+
+    def _interleaved_w13(self, cols: int) -> tuple[torch.Tensor, ...]:
+        """Build a swigluoai w13 whose rows alternate gate, up, gate, up, ...
+
+        Every element is a distinct non-zero value: gate row i of expert e holds
+        10000 * e + 10 * i + h + 1 in column h, and up row i holds its negative.
+        """
+        e = torch.arange(self.E).view(-1, 1, 1)
+        i = torch.arange(self.INTER).view(1, -1, 1)
+        h = torch.arange(cols).view(1, 1, -1)
+        gate = (10000 * e + 10 * i + h + 1).to(torch.float32)
+        up = -gate
+        w13 = torch.empty(self.E, 2 * self.INTER, cols)
+        for row in range(self.INTER):
+            w13[:, 2 * row] = gate[:, row]
+            w13[:, 2 * row + 1] = up[:, row]
+        return w13, gate, up
+
+    def _check_w13_layout(self, out, gate, up, cols):
+        assert out.shape == (self.E, 2 * 128, cols)
+        assert out.is_contiguous()
+        # First half: gate rows 0..95 in order, then 32 zero rows.
+        assert torch.equal(out[:, : self.INTER], gate)
+        assert torch.all(out[:, self.INTER : 128] == 0)
+        # Second half starts at 128: up rows 0..95 in order, then 32 zero rows.
+        assert torch.equal(out[:, 128 : 128 + self.INTER], up)
+        assert torch.all(out[:, 128 + self.INTER :] == 0)
+
+    def test_swigluoai_w13_deinterleaves_and_pads(self):
+        w13, gate, up = self._interleaved_w13(self.H)
+        out = _pad_moe_weight_layout(w13, name="w13", activation="swigluoai")
+
+        self._check_w13_layout(out, gate, up, self.H)
+        # Spot checks against the input rows: input row 2 (gate 1) lands at
+        # row 1, input row 1 (up 0) at row 128, input row 191 (up 95) at 223.
+        assert torch.equal(out[1, 1], w13[1, 2])
+        assert torch.equal(out[1, 128], w13[1, 1])
+        assert torch.equal(out[1, 223], w13[1, 191])
+        assert out[0, 1, 0].item() == 11.0
+        assert out[0, 128, 0].item() == -1.0
+
+    def test_swigluoai_w13_per_channel_scale(self):
+        """A `[E, out, 1]` w13 scale takes the same layout as its weight."""
+        scale, gate, up = self._interleaved_w13(1)
+        out = _pad_moe_weight_layout(scale, name="w13", activation="swigluoai")
+
+        self._check_w13_layout(out, gate, up, 1)
+
+    def test_w2_pads_in_dim(self):
+        w2 = torch.arange(1, self.E * self.H * self.INTER + 1, dtype=torch.float32)
+        w2 = w2.view(self.E, self.H, self.INTER)
+        # The activation only applies to w13; w2 must not be deinterleaved.
+        out = _pad_moe_weight_layout(w2, name="w2", activation="swigluoai")
+
+        assert out.shape == (self.E, self.H, 128)
+        assert out.is_contiguous()
+        assert torch.equal(out[..., : self.INTER], w2)
+        assert torch.all(out[..., self.INTER :] == 0)
+        assert out[1, self.H - 1, self.INTER - 1].item() == w2.numel()
+
+    def test_unknown_name_raises(self):
+        w = torch.zeros(self.E, 2 * self.INTER, self.H)
+        with pytest.raises(ValueError, match="Unknown MoE weight name 'w1'"):
+            _pad_moe_weight_layout(w, name="w1")  # type: ignore[arg-type]
 
 
 @pytest.mark.tpu_test
