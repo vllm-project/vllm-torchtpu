@@ -15,6 +15,7 @@
 
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from vllm_torchtpu.kernels.gdn.v3 import config, metadata
 
@@ -40,12 +41,21 @@ def _cfg(batch_size: int, tile_size: int = 64) -> config.GDNConfig:
     )
 
 
-def test_tile_metadata_is_sized_by_tiles_not_tokens():
+@pytest.mark.parametrize(
+    "batch_size, max_num_seqs, lengths, num_entries",
+    [
+        (8192, 8, [100, 64, 4000, 1], 8192 // 64 + 2 * 8),
+        # A small batch with many slots: never more entries than tokens.
+        (64, 64, [10, 1, 40], 64),
+    ],
+)
+def test_tile_metadata_is_sized_by_tiles_not_tokens(
+    batch_size, max_num_seqs, lengths, num_entries
+):
     # The kernel copies these arrays to SMEM on every call: one entry per tile
     # the batch can hold (full tiles plus two partial tiles per sequence).
-    max_num_seqs, tile = 8, 64
-    lengths = np.array([100, 64, 4000, 1], np.int32)
-    batch_size = 8192
+    tile = 64
+    lengths = np.array(lengths, np.int32)
     query_start = np.zeros(max_num_seqs + 1, np.int32)
     query_start[1 : lengths.size + 1] = np.cumsum(lengths)
     query_start[lengths.size + 1 :] = query_start[lengths.size]
@@ -61,7 +71,7 @@ def test_tile_metadata_is_sized_by_tiles_not_tokens():
         end_seq=jnp.int32(lengths.size),
     )
 
-    assert meta.p_id_to_s_idx.data.shape == (batch_size // tile + 2 * max_num_seqs,)
+    assert meta.p_id_to_s_idx.data.shape == (num_entries,)
     tiles = -(-lengths // tile)
     num_tiles = int(meta.num_tiles)
     assert num_tiles == tiles.sum()
