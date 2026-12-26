@@ -19,12 +19,17 @@ import functools
 from typing import Any, cast
 
 import torch
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
     extract_mamba_step_metadata,
     get_shared_mamba_jax_op,
+)
+from vllm_torchtpu.layers.adapter.linear_common import (
+    KEEP_VLLM_LAYOUT_ATTR,
+    WEIGHT_FLIPPED_ATTR,
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.mamba.adapter.mamba_op_utils import (
@@ -38,6 +43,7 @@ from vllm_torchtpu.models.mamba.adapter.mamba_op_utils import (
 from vllm_torchtpu.models.mamba.ops.mamba_mixer2 import (
     mamba2_recurrent_state_shape,
     run_jax_mamba_mixer,
+    run_jax_mamba_mixer_decode_in_proj,
 )
 from vllm_torchtpu.models.mamba.ops.mamba_utils import TPU_SSD_BLOCK_LEN
 from vllm_torchtpu.utils import fresh_buffer
@@ -60,6 +66,13 @@ class VllmMambaMixer2(MambaMixer2):
             )
         self._apply_py_norm = False
         self.mamba_op = self._build_mamba_op()
+        # Built before the weights load; `in_proj_decode_weight` says whether
+        # the layer runs it (`process_weights_after_loading`).
+        self.decode_in_proj_op = (
+            self._build_mamba_op(decode_in_proj=True)
+            if self._may_keep_decode_in_proj()
+            else None
+        )
 
     def get_state_dtype(self) -> tuple[torch.dtype, torch.dtype]:
         # `ragged_causal_conv1d` keeps `conv_state` in fp32 on TPU to avoid
@@ -93,11 +106,60 @@ class VllmMambaMixer2(MambaMixer2):
             params.append(self.norm.weight)
         for param in params:
             param.data = param.data.to(torch.float32)
+        if self.decode_in_proj_op is not None and self._in_proj_is_misaligned_bf16():
+            # Decode-only programs project with this copy, its out dim padded
+            # to whole 128-lane tiles (`run_jax_mamba_mixer_decode_in_proj`).
+            # XLA lays an [in, out] weight out out-dim-major when that dim is
+            # not a lane multiple, and the matmul is then slower at decode
+            # batch sizes (NemotronH TP8, 32 rows: 1.82 -> 1.15 us a layer).
+            # Mixed programs keep the in_proj.
+            weight = self.in_proj.weight.data
+            self.register_buffer(
+                "in_proj_decode_weight",
+                torch.nn.functional.pad(weight, (0, -weight.shape[1] % 128)),
+                persistent=False,
+            )
+
+    def _may_keep_decode_in_proj(self) -> bool:
+        """Whether decode-only programs may project with a copy of the in_proj
+        weight: the runner keeps such programs, the gate stays in the Mamba op
+        (no PyTorch norm reads the in_proj output), no LoRA adapter adds to
+        the in_proj, and no in-place weight update would leave the copy, made
+        once at load, stale (`install_converted_weights` does not refresh it
+        either)."""
+        if compiled_decode_only_bucket() is None or self._apply_py_norm:
+            return False
+        vllm_config = get_current_vllm_config_or_none()
+        assert vllm_config is not None  # it set the decode-only bucket
+        return (
+            vllm_config.lora_config is None
+            and vllm_config.weight_transfer_config is None
+        )
+
+    def _in_proj_is_misaligned_bf16(self) -> bool:
+        """Whether the in_proj is a bias-free 2-D bf16 weight that
+        VllmUnquantizedLinearMethod flipped to [in, out] at load (it computes
+        `torch.matmul(x, weight)`), its out dim not a lane multiple."""
+        from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+            VllmUnquantizedLinearMethod,
+        )
+
+        in_proj = self.in_proj
+        weight = in_proj.weight
+        return (
+            isinstance(in_proj.quant_method, VllmUnquantizedLinearMethod)
+            and weight.dim() == 2
+            and weight.dtype == torch.bfloat16
+            and weight.shape[1] % 128 != 0
+            and getattr(in_proj, WEIGHT_FLIPPED_ATTR, False)
+            and not getattr(in_proj, KEEP_VLLM_LAYOUT_ATTR, False)
+            and getattr(in_proj, "bias", None) is None
+        )
 
     def _use_fused_jax_rms_norm(self) -> bool:
         return use_fused_jax_rms_norm(self.norm, self.tp_size)
 
-    def _build_mamba_op(self, *, interpret: bool = False):
+    def _build_mamba_op(self, *, interpret: bool = False, decode_in_proj: bool = False):
         mesh = resolve_tpu_mamba_mesh_and_validate(
             "MambaMixer2",
             cache_config=self.cache_config,
@@ -132,7 +194,9 @@ class VllmMambaMixer2(MambaMixer2):
             interpret,
         )
         wrapped_fn = functools.partial(
-            run_jax_mamba_mixer,
+            run_jax_mamba_mixer_decode_in_proj
+            if decode_in_proj
+            else run_jax_mamba_mixer,
             mesh=mesh,
             tped_intermediate_size=self.tped_intermediate_size,
             tped_conv_size=self.tped_conv_size,
@@ -151,7 +215,7 @@ class VllmMambaMixer2(MambaMixer2):
             interpret=interpret,
         )
         return get_shared_mamba_jax_op(
-            "mamba_mixer2",
+            "mamba_mixer2_decode_in_proj" if decode_in_proj else "mamba_mixer2",
             op_key,
             wrapped_fn,
             out_dim,
@@ -187,10 +251,18 @@ class VllmMambaMixer2(MambaMixer2):
             )
             apply_py_norm = self._apply_py_norm
             norm_weight = cast(torch.Tensor | None, self.norm.weight)
-            ssm_output = self.mamba_op(
+            decode_in_proj = ()
+            mamba_op = self.mamba_op
+            if mup_vector is None and hasattr(self, "in_proj_decode_weight"):
+                # Every program passes these, and decode-only ones use them in
+                # place of `projected_states`, whose matmul XLA then drops.
+                decode_in_proj = (hidden_states, self.in_proj_decode_weight)
+                mamba_op = self.decode_in_proj_op
+            ssm_output = mamba_op(
                 projected_states,
                 conv_state,
                 recurrent_state,
+                *decode_in_proj,
                 cast(torch.Tensor, self.conv1d.weight),
                 cast(torch.Tensor | None, self.conv1d.bias),
                 self.A,

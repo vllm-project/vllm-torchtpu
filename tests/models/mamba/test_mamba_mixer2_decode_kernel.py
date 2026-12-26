@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -62,30 +64,34 @@ def _decode_batch(num_tokens, n, n_groups, *, with_bias, seed):
     )
 
 
-def _jit(n_groups, token_buckets=(), decode_only_bucket=None):
+def _jit(n_groups, token_buckets=(), decode_only_bucket=None, decode_in_proj=False):
     hp = N_HEADS * HEAD_DIM
-    return jax.jit(
-        lambda *a: mamba_mixer2.run_jax_mamba_mixer_local(
-            *a,
-            tped_intermediate_size=hp,
-            tped_conv_size=hp + 2 * n_groups * D_STATE,
-            tped_dt_size=N_HEADS,
-            num_heads=N_HEADS,
-            head_dim=HEAD_DIM,
-            n_groups=n_groups,
-            d_state=D_STATE,
-            kernel_size=KERNEL,
-            chunk_size=64,
-            rms_norm_eps=1e-5,
-            token_buckets=token_buckets,
-            decode_only_bucket=decode_only_bucket,
-            interpret=True,
-        )
+    statics = dict(
+        tped_intermediate_size=hp,
+        tped_conv_size=hp + 2 * n_groups * D_STATE,
+        tped_dt_size=N_HEADS,
+        num_heads=N_HEADS,
+        head_dim=HEAD_DIM,
+        n_groups=n_groups,
+        d_state=D_STATE,
+        kernel_size=KERNEL,
+        chunk_size=64,
+        rms_norm_eps=1e-5,
+        token_buckets=token_buckets,
+        decode_only_bucket=decode_only_bucket,
+        interpret=True,
     )
+    if decode_in_proj:
+        return jax.jit(
+            lambda proj, hidden, weight, *a: mamba_mixer2.run_jax_mamba_mixer_local(
+                proj, *a, decode_in_proj=(hidden, weight), **statics
+            )
+        )
+    return jax.jit(lambda *a: mamba_mixer2.run_jax_mamba_mixer_local(*a, **statics))
 
 
-def _run(args, n_groups, token_buckets=(), decode_only_bucket=None):
-    fn = _jit(n_groups, token_buckets, decode_only_bucket)
+def _run(args, n_groups, token_buckets=(), decode_only_bucket=None, **kwargs):
+    fn = _jit(n_groups, token_buckets, decode_only_bucket, **kwargs)
     return [np.asarray(out, np.float32) for out in fn(*args)]
 
 
@@ -189,6 +195,65 @@ def test_decode_only_program_matches_the_conditional_one(
         assert not decode_only_conds
     # A program past the decode-only bucket keeps the conditional.
     assert len(_conds(args, n_groups, decode_only_bucket=num_tokens // 2)) == 1
+
+
+@pytest.mark.parametrize(
+    ("kernel", "num_tokens", "n"),
+    [("resident", 32, 32), ("resident", 32, 21), ("ring", 16, 5), ("xla", 16, 5)],
+)
+def test_decode_in_proj_matches_the_in_proj_output(monkeypatch, kernel, num_tokens, n):
+    # Decode-only programs may project the hidden states themselves with a copy
+    # of the in_proj weight padded past its width: the padding columns are never
+    # read and every other output element is the same matmul. Small integer
+    # operands (scaled by a power of two) sum exactly in any order, so the
+    # outputs match bit for bit whatever the backend's dot tiling.
+    n_groups, hidden = 1, 2688  # NemotronH's hidden size
+    args = _decode_batch(num_tokens, n, n_groups, with_bias=True, seed=n)
+    width = args[0].shape[1]
+    rng = np.random.default_rng(n)
+    h = jnp.asarray(rng.integers(-2, 3, (num_tokens, hidden)), jnp.bfloat16)
+    w = jnp.asarray(rng.integers(-2, 3, (hidden, width)) / 128, jnp.bfloat16)
+    padded = jnp.pad(w, ((0, 0), (0, -width % 128)), constant_values=jnp.nan)
+    if kernel == "xla":
+        monkeypatch.setattr(mamba_mixer2, "_use_decode_kernel", lambda **_: False)
+    else:
+        resident = kernel == "resident"
+        monkeypatch.setattr(
+            mamba_mixer2, "_decode_state_resident", lambda **_: resident
+        )
+    projected = jnp.matmul(h, w)
+    ref = _run((projected, *args[1:]), n_groups, decode_only_bucket=32)
+    # The in_proj output the program is handed is not read.
+    unread = jnp.full_like(projected, jnp.nan)
+    out = _run(
+        (unread, h, padded, *args[1:]),
+        n_groups,
+        decode_only_bucket=32,
+        decode_in_proj=True,
+    )
+    for got, want in zip(out, ref, strict=True):
+        np.testing.assert_array_equal(got, want)
+    # Programs past the decode-only bucket read the in_proj output.
+    bucket = num_tokens // 2
+    ref = _run((projected, *args[1:]), n_groups, decode_only_bucket=bucket)
+    out = _run(
+        (projected, h, padded * jnp.nan, *args[1:]),
+        n_groups,
+        decode_only_bucket=bucket,
+        decode_in_proj=True,
+    )
+    for got, want in zip(out, ref, strict=True):
+        np.testing.assert_array_equal(got, want)
+
+
+def test_mixer_entry_points_annotate_every_argument():
+    # TorchTPU's pallas.jax_op refuses a function with an unannotated argument.
+    for fn in (
+        mamba_mixer2.run_jax_mamba_mixer,
+        mamba_mixer2.run_jax_mamba_mixer_decode_in_proj,
+    ):
+        params = inspect.signature(fn).parameters.values()
+        assert all(p.annotation is not inspect.Parameter.empty for p in params)
 
 
 @pytest.mark.parametrize(

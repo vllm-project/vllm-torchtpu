@@ -36,6 +36,13 @@ from tests.models.mamba.mamba_test_utils import (
     passthrough_jax_op,
     setup_cpu_platform_for_dist,
 )
+from vllm_torchtpu.layers.adapter.linear_common import (
+    KEEP_VLLM_LAYOUT_ATTR,
+    WEIGHT_FLIPPED_ATTR,
+)
+from vllm_torchtpu.layers.adapter.quantization.unquantized import (
+    VllmUnquantizedLinearMethod,
+)
 from vllm_torchtpu.models.mamba.adapter.mamba_mixer2_op import (
     VllmMambaMixer2,
 )
@@ -92,6 +99,7 @@ def _granite_mamba_layer(
     layer.tped_dt_size = layer.num_heads // layer.tp_size
     layer.kv_cache = (torch.tensor([]), torch.tensor([]))
     layer._apply_py_norm = False
+    layer.decode_in_proj_op = None
 
     layer.conv1d = SimpleNamespace(
         weight=torch.randn(layer.tped_conv_size, 1, layer.conv_kernel_size),
@@ -660,6 +668,130 @@ class TestVllmMambaMixer2:
         assert torch.allclose(conv_state, new_conv)
         assert torch.allclose(rec_state, new_rec)
         assert torch.allclose(out, torch.ones(num_tokens, 512) * 7.0)
+
+    @pytest.mark.parametrize(
+        ("decode_only_bucket", "weight_transfer", "lora", "py_norm", "builds"),
+        [
+            (32, None, None, False, True),
+            (None, None, None, False, False),
+            # An in-place update would leave the copy stale.
+            (32, object(), None, False, False),
+            (32, None, object(), False, False),  # LoRA adds to the in_proj
+            (32, None, None, True, False),  # the PyTorch norm reads its output
+        ],
+    )
+    def test_init_builds_the_decode_in_proj_op_only_where_it_may_run(
+        self, decode_only_bucket, weight_transfer, lora, py_norm, builds
+    ):
+        def _super_init(self_obj, *args, **kwargs):
+            _fake_mamba_super_init(self_obj)
+
+        def _build(self_obj, **kwargs):
+            self_obj._apply_py_norm = py_norm
+            return MagicMock(name=str(kwargs))
+
+        adapter = "vllm_torchtpu.models.mamba.adapter.mamba_mixer2_op"
+        with (
+            patch(
+                f"{adapter}.MambaMixer2.__init__",
+                side_effect=_super_init,
+                autospec=True,
+            ),
+            patch(f"{adapter}.is_conv_state_dim_first", return_value=False),
+            patch(
+                f"{adapter}.compiled_decode_only_bucket",
+                return_value=decode_only_bucket,
+            ),
+            patch(
+                f"{adapter}.get_current_vllm_config_or_none",
+                return_value=SimpleNamespace(
+                    weight_transfer_config=weight_transfer, lora_config=lora
+                ),
+            ),
+            patch.object(
+                VllmMambaMixer2, "_build_mamba_op", autospec=True, side_effect=_build
+            ) as build,
+        ):
+            layer = VllmMambaMixer2(**_MAMBA_INIT_KWARGS)
+
+        assert (layer.decode_in_proj_op is not None) is builds
+        assert build.call_count == 1 + builds
+
+    @pytest.mark.parametrize("width_pad", [8, 0])
+    def test_decode_in_proj_copy_only_for_a_misaligned_in_proj(self, width_pad):
+        layer = _granite_mamba_layer()
+        layer.decode_in_proj_op = MagicMock()
+        weight = torch.randn(256, 1280 + width_pad, dtype=torch.bfloat16)
+        layer.in_proj = MagicMock(
+            weight=weight, bias=None, quant_method=VllmUnquantizedLinearMethod()
+        )
+        setattr(layer.in_proj, WEIGHT_FLIPPED_ATTR, True)
+        setattr(layer.in_proj, KEEP_VLLM_LAYOUT_ATTR, False)
+        layer.conv1d.weight = torch.randn(
+            layer.tped_conv_size, 1, layer.conv_kernel_size
+        )
+        layer.process_weights_after_loading()
+        # An out dim of whole lane tiles already gets the fast layout.
+        assert hasattr(layer, "in_proj_decode_weight") is bool(width_pad)
+
+    @pytest.mark.parametrize("mup", [False, True])
+    @patch("vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils.get_forward_context")
+    def test_decode_in_proj_weight_and_operands(self, mock_get_forward_context, mup):
+        layer = _granite_mamba_layer()
+        layer.decode_in_proj_op = MagicMock()
+        hidden = 256
+        width = layer.tped_intermediate_size + layer.tped_conv_size + layer.tped_dt_size
+        weight = torch.randn(hidden, width, dtype=torch.bfloat16)
+        layer.in_proj = MagicMock(
+            weight=weight,
+            bias=None,
+            quant_method=VllmUnquantizedLinearMethod(),
+            side_effect=lambda x: (x @ weight, None),
+        )
+        setattr(layer.in_proj, WEIGHT_FLIPPED_ATTR, True)
+        setattr(layer.in_proj, KEEP_VLLM_LAYOUT_ATTR, False)
+        layer.conv1d.weight = torch.randn(
+            layer.tped_conv_size, 1, layer.conv_kernel_size
+        )
+        layer.process_weights_after_loading()
+        padded = layer.in_proj_decode_weight
+        assert padded.shape == (hidden, -(-width // 128) * 128)
+        assert torch.equal(padded[:, :width], weight)
+        assert not padded[:, width:].any()
+
+        conv_state = torch.zeros((4, layer.conv_kernel_size - 1, layer.tped_conv_size))
+        rec_state = torch.zeros((4, layer.ssm_state_size, layer.tped_intermediate_size))
+        layer.kv_cache = (conv_state, rec_state)
+        num_tokens = 8
+        ssm_out = torch.ones((num_tokens, layer.tped_intermediate_size))
+        layer.decode_in_proj_op.return_value = ssm_out
+        layer.mamba_op = MagicMock(return_value=ssm_out)
+        layer.out_proj = MagicMock(side_effect=lambda x: (x * 2, None))
+        mock_get_forward_context.return_value = make_forward_context(
+            [layer.prefix],
+            make_mamba_attn_metadata(
+                mamba_state_indices=torch.tensor([0, 1], dtype=torch.int32),
+                query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+                request_distribution=torch.tensor([0, 2, 2], dtype=torch.int32),
+                seq_lens=torch.tensor([4, 4], dtype=torch.int32),
+            ),
+        )
+        hidden_states = torch.randn(num_tokens, hidden, dtype=torch.bfloat16)
+        mup_vector = torch.ones(width, dtype=torch.bfloat16) if mup else None
+
+        out = layer.forward(hidden_states, mup_vector)
+
+        assert torch.equal(out, ssm_out * 2)
+        if mup:  # the decode copy would skip the scaling
+            layer.decode_in_proj_op.assert_not_called()
+            assert len(layer.mamba_op.call_args.args) == 13
+        else:
+            layer.mamba_op.assert_not_called()
+            args = layer.decode_in_proj_op.call_args.args
+            assert torch.equal(args[0], hidden_states @ weight)
+            assert args[3] is hidden_states
+            assert args[4] is padded
+            assert len(args) == 15
 
     def test_run_jax_mamba_mixer_e2e_pipeline(self):
         devices = np.asarray(jax.devices()[:1]).reshape((1,))
@@ -1631,3 +1763,153 @@ def test_vllm_mamba_mixer2_torch_compile_tpu(dist_ctx, monkeypatch):
     assert res_compiled.shape == (8, 64) and not torch.isnan(out_compiled).any()
     torch.testing.assert_close(out_compiled, out_eager, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(res_compiled, res_eager, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.tpu_test
+def test_decode_in_proj_matches_the_in_proj_on_tpu(dist_ctx, monkeypatch):
+    """A decode-only program that projects with the lane-padded in_proj copy
+    matches the in_proj path at NemotronH's per-rank TP8 shapes (in_proj
+    [2688, 1288]) and 32 decode rows. The two weights get different layouts,
+    and the matmul may sum the contraction in another order under each: the
+    projection may then differ by one bf16 ulp."""
+    del dist_ctx
+    from transformers import Mamba2Config
+    from vllm.config import (
+        CacheConfig,
+        CompilationMode,
+        DeviceConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
+
+    adapter = "vllm_torchtpu.models.mamba.adapter.mamba_mixer2_op"
+    monkeypatch.setattr(f"{adapter}.compiled_decode_only_bucket", lambda: 32)
+    monkeypatch.setattr(f"{adapter}.compiled_token_buckets", lambda: (16, 32, 64))
+    torch.manual_seed(0)
+    tpu_dev = torch.device("tpu")
+    tpu_mesh = Mesh(np.asarray(jax.devices()[:1]).reshape((1,)), axis_names=("model",))
+    hf_cfg = Mamba2Config(
+        vocab_size=128,
+        hidden_size=64,
+        state_size=16,
+        num_hidden_layers=1,
+        head_dim=16,
+        num_heads=8,
+        n_groups=2,
+        expand=2,
+        conv_kernel=4,
+        chunk_size=16,
+    )
+    vllm_cfg = VllmConfig(
+        device_config=DeviceConfig(device="tpu"),
+        cache_config=CacheConfig(enable_prefix_caching=False),
+    )
+    vllm_cfg.compilation_config.mode = CompilationMode.NONE
+    vllm_cfg.model_config = SimpleNamespace(
+        hf_config=hf_cfg,
+        hf_text_config=hf_cfg,
+        architecture="Mamba2ForCausalLM",
+        dtype=torch.bfloat16,
+        head_dtype=None,
+        max_model_len=128,
+    )
+    vllm_cfg.cache_config.mamba_cache_mode = "none"
+    vllm_cfg.cache_config.mamba_block_size = 128
+
+    with (
+        torch.device(tpu_dev),
+        set_current_vllm_config(vllm_cfg),
+        set_vllm_model_wrapper_context(mesh=tpu_mesh, vllm_config=vllm_cfg),
+    ):
+        # One NemotronH TP8 rank's mixer: 8 heads of 64, one group of 128.
+        mixer = MambaMixer2(
+            hidden_size=2688,
+            ssm_state_size=128,
+            conv_kernel_size=4,
+            intermediate_size=512,
+            use_conv_bias=True,
+            use_bias=False,
+            n_groups=1,
+            num_heads=8,
+            head_dim=64,
+            model_config=vllm_cfg.model_config,
+            cache_config=vllm_cfg.cache_config,
+            prefix="backbone.layers.0.mixer",
+        ).to(device=tpu_dev, dtype=torch.bfloat16)
+        with torch.no_grad():
+            for name, p in mixer.named_parameters():
+                if name.endswith(".A"):
+                    p.copy_(-torch.rand_like(p) - 0.5)
+                elif "norm" in name:
+                    p.fill_(1.0)
+                else:
+                    torch.nn.init.normal_(p, mean=0.0, std=0.05)
+        # The [in, out] in_proj the TPU linear method serves.
+        mixer.in_proj.quant_method = VllmUnquantizedLinearMethod()
+        mixer.in_proj.quant_method.process_weights_after_loading(mixer.in_proj)
+        mixer.process_weights_after_loading()
+    assert mixer.in_proj.weight.shape == (2688, 1288)
+    assert mixer.in_proj_decode_weight.shape == (2688, 1408)
+
+    rows, slots = 32, 33
+    meta = make_mamba_attn_metadata(
+        mamba_state_indices=torch.arange(1, slots, device=tpu_dev, dtype=torch.int32),
+        query_start_loc=torch.arange(rows + 1, device=tpu_dev, dtype=torch.int32),
+        request_distribution=torch.tensor(
+            [rows, rows, rows], device=tpu_dev, dtype=torch.int32
+        ),
+        seq_lens=torch.full((rows,), 50, device=tpu_dev, dtype=torch.int32),
+    )
+    fc = make_forward_context([mixer.prefix], meta)
+    monkeypatch.setattr(
+        "vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils.get_forward_context",
+        lambda: fc,
+    )
+    conv_shape, ssm_shape = mixer.get_state_shape()
+    # On the host: each run uploads fresh caches for the op to donate.
+    conv0 = torch.randn((slots, *conv_shape))
+    ssm0 = torch.randn((slots, *ssm_shape)) * 0.1
+    x = torch.randn(rows, 2688, device=tpu_dev, dtype=torch.bfloat16)
+    mixer.eval()
+    mixer.requires_grad_(False)
+
+    def run():
+        mixer.kv_cache = (conv0.to(tpu_dev), ssm0.to(tpu_dev))
+        torch._dynamo.reset()
+        with torch.no_grad():
+            out = torch.compile(mixer, backend="tpu", fullgraph=True)(x)
+        return [t.cpu() for t in (out, *mixer.kv_cache)]
+
+    (out, conv, ssm) = run()
+    padded = mixer.in_proj_decode_weight
+    del mixer.in_proj_decode_weight  # back to the in_proj output
+    (ref_out, ref_conv, ref_ssm) = run()
+    # The two projections alone, per column group (z | xBC | dt).
+    torch._dynamo.reset()
+    matmul = torch.compile(torch.matmul, backend="tpu", fullgraph=True)
+    width = mixer.in_proj.weight.shape[1]
+    with torch.no_grad():
+        proj = matmul(x, padded)[:, :width].float().cpu()
+        ref_proj = matmul(x, mixer.in_proj.weight).float().cpu()
+    proj_ulps = (proj.view(torch.int32) - ref_proj.view(torch.int32)).abs() >> 16
+    assert torch.isfinite(out).all()
+    # Each live slot's newest conv tap is its row's xBC projection, bf16.
+    xbc, ref_xbc = conv[1:, -1], ref_conv[1:, -1]
+    ulps = (xbc.view(torch.int32) - ref_xbc.view(torch.int32)).abs() >> 16
+    stats = {
+        "xbc_differing": float((ulps > 0).float().mean()),
+        "xbc_max_ulp": int(ulps.max()),
+        "out_max_abs": float((out.float() - ref_out.float()).abs().max()),
+        "ssm_max_abs": float((ssm - ref_ssm).abs().max()),
+    }
+    for name, cols in (("z", slice(0, 512)), ("xbc", slice(512, 1280))):
+        stats[f"proj_{name}_max_ulp"] = int(proj_ulps[:, cols].max())
+    stats["proj_dt_max_ulp"] = int(proj_ulps[:, 1280:].max())
+    stats["proj_differing"] = float((proj_ulps > 0).float().mean())
+    assert stats["xbc_max_ulp"] <= 1 and stats["xbc_differing"] < 0.05, stats
+    # Measured on tpu7x: 2 of 41216 elements one ulp apart (z and dt columns).
+    assert int(proj_ulps.max()) <= 1 and stats["proj_differing"] < 1e-3, stats
+    torch.testing.assert_close(conv[:, :-1], ref_conv[:, :-1], rtol=0, atol=0)
+    torch.testing.assert_close(out, ref_out, rtol=2e-2, atol=1e-2)
+    torch.testing.assert_close(ssm, ref_ssm, rtol=1e-2, atol=1e-3)

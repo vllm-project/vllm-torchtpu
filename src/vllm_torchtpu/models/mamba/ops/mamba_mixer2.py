@@ -293,6 +293,7 @@ def run_jax_mamba_mixer_local(
     token_buckets: tuple[int, ...] = (),
     decode_only_bucket: int | None = None,
     interpret: bool = False,
+    decode_in_proj: tuple[jax.Array, jax.Array] | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Run local per-rank Mamba-2 mixer over a ragged batch.
 
@@ -302,6 +303,10 @@ def run_jax_mamba_mixer_local(
     the prefill path alone. Programs of at most ``decode_only_bucket`` tokens,
     which the runner keeps for pure-decode batches
     (``vllm_torchtpu.runner.decode_only_buckets``), run the decode path alone.
+
+    With ``decode_in_proj`` ``(hidden_states, weight)``, decode-only programs
+    project ``hidden_states`` with ``weight`` (the in_proj weight, columns
+    padded past its width) in place of ``j_projected_states``.
     """
     expected_state = mamba2_recurrent_state_shape(num_heads, head_dim, d_state)
     if recurrent_state.shape[1:] != expected_state:
@@ -312,6 +317,17 @@ def run_jax_mamba_mixer_local(
     num_tokens = j_projected_states.shape[0]
     max_reqs = seq_lens.shape[0]
     num_slots = recurrent_state.shape[0]
+
+    prefill_only = _runs_no_pure_decode(num_tokens, max_reqs, token_buckets)
+    decode_only = (
+        not prefill_only
+        and decode_only_bucket is not None
+        and num_tokens <= decode_only_bucket
+    )
+    if decode_only and decode_in_proj is not None:
+        # The barrier keeps the projection a bf16 array, as the in_proj's
+        # output is: XLA may otherwise feed the norm's gate the f32 product.
+        j_projected_states = jax.lax.optimization_barrier(jnp.matmul(*decode_in_proj))
 
     X_MLP_local = j_projected_states[..., :tped_intermediate_size]
     hidden_states_B_C = j_projected_states[
@@ -332,13 +348,6 @@ def run_jax_mamba_mixer_local(
         state_indices,
         num_tokens=num_tokens,
         num_slots=num_slots,
-    )
-
-    prefill_only = _runs_no_pure_decode(num_tokens, max_reqs, token_buckets)
-    decode_only = (
-        not prefill_only
-        and decode_only_bucket is not None
-        and num_tokens <= decode_only_bucket
     )
 
     # Decode-bucket programs keep the XLA conv in their (never taken in
@@ -818,6 +827,90 @@ def run_jax_mamba_mixer(
         j_projected_states,
         conv_state,
         recurrent_state,
+        j_conv_weight,
+        j_conv_bias,
+        j_A,
+        j_D,
+        j_dt_bias,
+        j_norm_weight,
+        state_indices,
+        query_start_loc,
+        distribution,
+        seq_lens,
+    )
+
+
+def run_jax_mamba_mixer_decode_in_proj(
+    j_projected_states: jax.Array,
+    conv_state: jax.Array,
+    recurrent_state: jax.Array,
+    j_hidden_states: jax.Array,
+    j_in_proj_weight: jax.Array,
+    j_conv_weight: jax.Array,
+    j_conv_bias: jax.Array | None,
+    j_A: jax.Array,
+    j_D: jax.Array,
+    j_dt_bias: jax.Array,
+    j_norm_weight: jax.Array | None,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    distribution: jax.Array,
+    seq_lens: jax.Array,
+    *,
+    mesh: jax.sharding.Mesh,
+    tped_intermediate_size: int,
+    tped_conv_size: int,
+    tped_dt_size: int,
+    num_heads: int,
+    head_dim: int,
+    n_groups: int,
+    d_state: int,
+    kernel_size: int,
+    chunk_size: int = TPU_SSD_BLOCK_LEN,
+    rms_norm_eps: float = 1e-5,
+    apply_rms_norm: bool = True,
+    has_silu_activation: bool = True,
+    token_buckets: tuple[int, ...] = (),
+    decode_only_bucket: int | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``run_jax_mamba_mixer`` whose decode-only programs project
+    ``j_hidden_states`` with ``j_in_proj_weight`` themselves
+    (``run_jax_mamba_mixer_local``'s ``decode_in_proj``). Every program takes
+    the same operands, as vLLM's one trace of the model needs."""
+
+    def local_fn(projected, conv, recurrent, hidden, in_proj_weight, *rest):
+        return run_jax_mamba_mixer_local(
+            projected,
+            conv,
+            recurrent,
+            *rest,
+            tped_intermediate_size=tped_intermediate_size,
+            tped_conv_size=tped_conv_size,
+            tped_dt_size=tped_dt_size,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            n_groups=n_groups,
+            d_state=d_state,
+            kernel_size=kernel_size,
+            chunk_size=chunk_size,
+            rms_norm_eps=rms_norm_eps,
+            apply_rms_norm=apply_rms_norm,
+            has_silu_activation=has_silu_activation,
+            token_buckets=token_buckets,
+            decode_only_bucket=decode_only_bucket,
+            interpret=interpret,
+            decode_in_proj=(hidden, in_proj_weight),
+        )
+
+    return run_replicated_shard_map(
+        local_fn,
+        mesh,
+        j_projected_states,
+        conv_state,
+        recurrent_state,
+        j_hidden_states,
+        j_in_proj_weight,
         j_conv_weight,
         j_conv_bias,
         j_A,
