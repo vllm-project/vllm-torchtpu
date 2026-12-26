@@ -787,8 +787,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Target model logits under EP-DP lockstep, on chips with two cores in the
     # EP mesh: the two cores of each chip split the Pallas head's weight tiles
     # (kernels/logits_head.logits_head_pair) at the token buckets it supports.
-    # Every rank then computes the step's whole bucket of rows, idle ranks
-    # included, and keeps its selected rows. Same logits where the selected row
+    # Every rank, idle ones included, then runs the head on its selected rows
+    # padded to the bucket's row count. Same logits where the selected row
     # count is a TUNED_TILES shape; other counts move from the XLA dot to the
     # Pallas head. For decode servers.
     "TPU_DEEPSEEK_V41_LOGITS_CHIP_SPLIT": env_bool(

@@ -1901,9 +1901,9 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
         )
 
     def compute_lockstep_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """``compute_logits`` of every row of a step's token bucket, which every
-        EP-DP rank, idle ones included, computes at once: the two cores of
-        each chip split the head (``logits_head_pair``)."""
+        """``compute_logits`` of a block of rows the size of the step's token
+        bucket, which every EP-DP rank, idle ones included, computes at once:
+        the two cores of each chip split the head (``logits_head_pair``)."""
         assert self.supports_lockstep_logits(hidden_states)
         return self._pair_logits_head(
             hidden_states, self.lm_head.weight, self._ep_rank_index

@@ -622,8 +622,9 @@ def _find_topk_indices_buffer(model: torch.nn.Module) -> torch.Tensor | None:
 # Recompilation-avoidance contract:
 #   1. Input prep happens on CPU; H2D via `cpu_tensor.to(xla_device)`.
 #   2. Forward is split into 4 `@torch.compile(backend="tpu")` subgraphs
-#      (backbone, compute_selected_logits, sample_from_logits/structured_decode,
-#      gather_logprobs) so _dummy_run and execute_model trace identically.
+#      (backbone, the logits head behind compute_selected_logits,
+#      sample_from_logits/structured_decode, gather_logprobs) so _dummy_run
+#      and execute_model trace identically.
 #   3. `_dummy_run` exercises every padding bucket so all shapes are AOT-
 #      compiled before the first real request.
 class TPUModelRunner(GPUModelRunner):
@@ -8654,10 +8655,17 @@ class TPUModelRunner(GPUModelRunner):
         model = self._lockstep_logits_model
         if model is not None and model.supports_lockstep_logits(hidden_states):
             # The head's chip-mates exchange data inside one program, so it is
-            # compiled on the bucket's rows alone: the same on every rank,
-            # whatever each selects from it.
-            logits = self.compute_lockstep_logits(hidden_states)
-            return self.select_logits_rows(logits, indices_do_sample)
+            # compiled on the bucket's row count alone: the same on every rank,
+            # whatever rows each selects.
+            rows, num = hidden_states.shape[0], indices_do_sample.shape[0]
+            if num > rows:
+                # A padded request count above the bucket (idle ranks at the
+                # smallest bucket): every row's logits, then the selection.
+                logits = self.compute_lockstep_logits(hidden_states)
+                return self.select_logits_rows(logits, indices_do_sample)
+            selected = self.select_bucket_rows(hidden_states, indices_do_sample)
+            logits = self.compute_lockstep_logits(selected)
+            return logits if num == rows else self.first_logits_rows(logits, num)
         return self._compute_selected_logits(hidden_states, indices_do_sample)
 
     @tpu_compile
@@ -8673,6 +8681,22 @@ class TPUModelRunner(GPUModelRunner):
     def compute_lockstep_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         assert self._lockstep_logits_model is not None
         return self._lockstep_logits_model.compute_lockstep_logits(hidden_states)
+
+    @tpu_compile
+    def select_bucket_rows(
+        self, hidden_states: torch.Tensor, indices: torch.Tensor
+    ) -> torch.Tensor:
+        """The selected rows, padded with row 0 to the bucket's row count."""
+        padding = hidden_states.shape[0] - indices.shape[0]
+        return torch.index_select(
+            hidden_states, 0, torch.nn.functional.pad(indices, (0, padding))
+        )
+
+    # A compiled region, not an eager slice: the warm-up compiles every shape
+    # a serving step slices.
+    @tpu_compile
+    def first_logits_rows(self, logits: torch.Tensor, num: int) -> torch.Tensor:
+        return logits[:num]
 
     @tpu_compile
     def select_logits_rows(
