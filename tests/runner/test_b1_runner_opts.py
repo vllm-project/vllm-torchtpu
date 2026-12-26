@@ -463,8 +463,6 @@ class TestPostfwdFused:
                 seq_lens,
                 pending,
                 0,
-                2,
-                np.array([2, 2], dtype=np.int32),
                 spec_meta,
                 subst_indices=subst_indices,
             )
@@ -481,8 +479,6 @@ class TestPostfwdFused:
                 seq_lens,
                 pending,
                 0,
-                2,
-                np.array([2, 2], dtype=np.int32),
                 spec_meta,
                 subst_indices=subst_indices,
             )

@@ -3232,8 +3232,6 @@ class TPUModelRunner(GPUModelRunner):
         seq_lens: torch.Tensor,
         pending: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         start_index: int,
-        num_reqs: int,
-        num_scheduled_tokens_per_req: np.ndarray,
         spec_decode_metadata: Any,
         subst_indices: tuple[np.ndarray, np.ndarray],
     ) -> torch.Tensor:
@@ -3241,7 +3239,6 @@ class TPUModelRunner(GPUModelRunner):
         extraction as one compiled program; fall back to separate compiled
         calls if unwarmed during serving.
         """
-        del num_reqs, num_scheduled_tokens_per_req
         num_rejected, seq_idx, pos_idx = pending
         pre = self._pre_async_results
         cur_np, pre_np = subst_indices
@@ -4597,8 +4594,6 @@ class TPUModelRunner(GPUModelRunner):
                 seq_lens,
                 postfwd_pending,
                 start_index,
-                num_reqs,
-                num_scheduled_tokens_per_req,
                 spec_decode_metadata,
                 subst_indices=(cur_input_indices, pre_next_tokens_indices),
             )
