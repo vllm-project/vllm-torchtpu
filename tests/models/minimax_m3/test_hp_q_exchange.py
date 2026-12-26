@@ -14,9 +14,10 @@
 """TPU_MINIMAX_M3_HP_Q_EXCHANGE: (host devices, interpret) `q_exchange`'s
 exchanged rows and decode rows equal the rotation's, the all-to-all's and the
 row gather's bits, and the head-parallel attention over them (one round, and
-further rounds under their cond) equals the row split's, at DCP 4 and 8. A fault (runs sent to the wrong head slot)
-is caught. TPU_MINIMAX_M3_HP_OUT_LANDED: the landed outputs' unrotation and
-decode-row merge equal the relayout + unrotation + merge."""
+further rounds under their cond) equals the row split's, at DCP 4 and 8.
+A fault (runs sent to the wrong head slot) is caught.
+TPU_MINIMAX_M3_HP_OUT_LANDED: the landed outputs' unrotation and decode-row
+merge equal the relayout + unrotation + merge."""
 
 import os
 import subprocess
