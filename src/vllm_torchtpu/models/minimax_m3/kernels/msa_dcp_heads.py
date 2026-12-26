@@ -896,6 +896,13 @@ def exchange_direct(replicas: int) -> bool:
 
 
 EXCHANGE_SC_ENV = "TPU_MINIMAX_M3_DCP_EXCHANGE_SC"
+# The SparseCore addresses at most this much HBM per operand tensor (XLA: "SparseCore only supports 16 GiB of HBM per
+# tensor"): a larger cache operand (a KV_STACK layer-major stack) takes the TensorCore exchange.
+SC_MAX_TENSOR_BYTES = 16 << 30
+
+
+def _nbytes(x) -> int:
+    return 0 if x is None else int(x.size) * jnp.dtype(x.dtype).itemsize
 _exchange_sc_logged = False
 
 
@@ -2005,6 +2012,10 @@ def _head_parallel_attend(
         and kv_cache.size * kv_cache.dtype.itemsize >= _ASYNC_MIN_CACHE_BYTES
     )
     sc_cores = exchange_sc(replicas, exchange_direct(replicas)) if asynchronous else 0
+    if sc_cores and max(_nbytes(kv_cache), _nbytes(msa_fp4.split_scales(scale_cache)[0])) > SC_MAX_TENSOR_BYTES:
+        # a layer-major stack past the SparseCore's per-tensor HBM limit (served c48 KV_STACK: 39 GB): the
+        # TensorCore start / wait pair moves the same pages (same bytes)
+        sc_cores = 0
     if sc_cores:
         # The SparseCore issues the copies, as an asynchronous SparseCore
         # call that XLA retires at the first use of its buffers.
