@@ -2092,6 +2092,13 @@ _PAGE_TABLE_DMA_UNIT = 128
 # attention layer. Larger calls keep the default.
 _SMALL_CALL_MAX_BYTES = 1024 * 1024
 _SMALL_CALL_VMEM_HEADROOM_BYTES = 16 * 1024 * 1024
+# The headroom of a decode call that computes rows in pairs (one 16-bit KV head)
+# with at most 4 q heads, head_dim 128 and blocks of at most
+# _DECODE_PAIRS_HEADROOM_MAX_BLOCK tokens, the shapes measured to compile and run
+# with none at 1-32 rows. VMEM it does not reserve stays with XLA's prefetches
+# across the attention layer.
+_DECODE_PAIRS_VMEM_HEADROOM_BYTES = 2 * 1024 * 1024
+_DECODE_PAIRS_HEADROOM_MAX_BLOCK = 6144
 
 
 def get_default_block_sizes(
@@ -2459,9 +2466,15 @@ def ragged_paged_attention(
                 for buf in scratch_shapes
                 if getattr(buf, "memory_space", None) == pltpu.VMEM
             )
-            call_vmem_limit_bytes = min(
-                vmem_limit_bytes, scratch_vmem_bytes + _SMALL_CALL_VMEM_HEADROOM_BYTES
+            headroom = (
+                _DECODE_PAIRS_VMEM_HEADROOM_BYTES
+                if decode_row_pairs
+                and num_q_heads_per_kv_head <= 4
+                and head_dim == 128
+                and bkv_csz <= _DECODE_PAIRS_HEADROOM_MAX_BLOCK
+                else _SMALL_CALL_VMEM_HEADROOM_BYTES
             )
+            call_vmem_limit_bytes = min(vmem_limit_bytes, scratch_vmem_bytes + headroom)
 
         # Measured on v7 only.
         decode_page_table_dma = (
