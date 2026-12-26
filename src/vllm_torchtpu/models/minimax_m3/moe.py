@@ -755,27 +755,36 @@ def _split_slot_routing(
     """`_slot_routing` with the served replica split (`moe_redundant.splits`):
     the step's picks are gathered (16 KiB a rank at 1024 rows), every rank
     runs the same split of the hot experts' routes over their copies on all
-    of them (`moe_redundant.to_physical`) and keeps its own rows. A replica
+    of them and remaps its own rows (`moe_redundant.split_rows`). A replica
     slot's gating column is its expert's logit, so the kernel's weights at
     the picks are the native ones."""
     ranks = get_tp_group().ranks
     t, k = ids.shape
+    mine = pallas_all_reduce.armed_rank(ranks)
+    own_ids = ids.to(torch.int32)
+    # A padded row's routes count no load, as the served path's zero weights
+    # make them (fused_moe_ep_sp's padding mask makes them route nowhere in
+    # the kernel): -1 before the gather, in every rank's copy alike.
+    if envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        is_padding = token_padding.local_padding_mask(t * len(ranks))
+        if is_padding is not None:
+            is_padding = (
+                is_padding.view(-1, t)
+                .to(torch.int32)
+                .index_select(0, mine.view(-1).long())
+                .view(t, 1)
+            )
+            no_route = torch.full_like(own_ids, -1)
+            own_ids = torch.where(is_padding != 0, no_route, own_ids)
+    # One row of t * k picks a rank: the gather lands [ep, t * k], with no
+    # [T, k] layout (k live lanes in each 128-lane row) on either side.
+    row = own_ids.view(1, t * k)
     all_ids = None
     if envs.TPU_TP_PALLAS_SMALL_ALL_GATHER:
-        all_ids = pallas_all_reduce.all_gather_small(ranks, ids.to(torch.int32))
+        all_ids = pallas_all_reduce.all_gather_small(ranks, row)
     if all_ids is None:
-        all_ids = tensor_model_parallel_all_gather(ids.to(torch.int32), 0)
-    # to_physical counts a zero-weight route as no load, as the served path
-    # does for padded rows (fused_moe_ep_sp's padding mask makes them route
-    # nowhere in the kernel).
-    all_weights = torch.ones(all_ids.shape, dtype=torch.float32, device=ids.device)
-    if envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
-        all_ids, all_weights = token_padding.zero_routing_weights_for_padding(
-            all_ids, all_weights, is_local_tensor=True
-        )
-    physical = moe_redundant.to_physical(routed, all_ids, all_weights)
-    mine = pallas_all_reduce.armed_rank(ranks).view(-1).long()
-    physical = physical.view(-1, t, k).index_select(0, mine).view(t, k)
+        all_ids = tensor_model_parallel_all_gather(row, 0)
+    physical = moe_redundant.split_rows(routed, all_ids, own_ids, mine)
     # A padded row's -1 keeps its native slot, in range for the kernel.
     _, native_ids = _slot_routing(routed, router_logits, ids)
     slot_ids = torch.where(physical >= 0, physical.to(torch.int32), native_ids)

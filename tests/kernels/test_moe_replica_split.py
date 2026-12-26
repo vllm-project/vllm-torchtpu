@@ -124,3 +124,30 @@ def test_split_take_rounds_to_nearest_round(shift, moves_any):
         assert 0 < moved <= ra.SPLIT_ROUND
     else:
         assert (got == native).all()
+
+
+@pytest.mark.parametrize("interpret", [False, True], ids=["reference", "kernel"])
+@pytest.mark.parametrize("tokens,seed", [(8192, 5), (6144, 6), (4096, 7)])
+def test_split_rows_is_the_split_of_one_ranks_rows(tokens, seed, interpret):
+    """replica_split_rows, from every rank's routes in their gathered [ep,
+    t * K] form and one rank's own [t, K], gives that rank's rows of
+    replica_split: same cuts, same remap."""
+    rng = np.random.default_rng(seed)
+    moves = _moves(rng)
+    ids = _ids(rng, tokens, [int(moves[0]), int(moves[6]), 3, 70])
+    kw = dict(num_experts=E, ep=EP, local=LOCAL, slots=SLOTS, interpret=interpret)
+    want = np.asarray(ra.replica_split(jnp.asarray(ids), jnp.asarray(moves), **kw))
+    assert (want != np.where(ids >= 0, ids // LOCAL * SLOTS + ids % LOCAL, -1)).any()
+    t = tokens // EP
+    gathered = jnp.asarray(ids.reshape(EP, t * TOPK))
+    for rank in range(EP):
+        got = ra.replica_split_rows(
+            gathered,
+            jnp.asarray(ids[rank * t : (rank + 1) * t]),
+            jnp.asarray([[rank]], jnp.int32),
+            jnp.asarray(moves),
+            **kw,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(got), want[rank * t : (rank + 1) * t], err_msg=f"rank {rank}"
+        )

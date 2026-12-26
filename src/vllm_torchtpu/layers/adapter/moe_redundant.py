@@ -639,6 +639,7 @@ def install(layer: Any) -> None:
             _get_moves_op()
         if SPLIT_MIN_TOKENS:
             _get_split_op()
+            _get_split_rows_op()
     layer._rx_num_physical = plan.num_physical
     per_slot = sum(
         int(p[0].numel()) * p.element_size()
@@ -879,6 +880,70 @@ def _get_split_op():
         )
         _split_op = op
     return _split_op
+
+
+def split_rows(
+    layer: Any, all_ids: torch.Tensor, ids: torch.Tensor, rank: torch.Tensor
+) -> torch.Tensor:
+    """`to_physical` of a splitting batch (`splits`) whose tokens the ranks
+    hold in equal blocks, for this rank's routes ``ids`` [t, K] only, from
+    every rank's ``all_ids`` [ep, t * K] (rank order) and this rank's index
+    ``rank``: the same slots as this rank's rows of `to_physical` of all of
+    them (`moe_replica_assign.replica_split_rows`). Routes that must count
+    no load (padding) come as -1 in both."""
+    plan: LayerPlacement = layer._rx_plan
+    return _get_split_rows_op()(
+        all_ids.to(torch.int32),
+        ids.to(torch.int32),
+        rank,
+        layer._rx_moves,
+        plan.num_logical,
+        plan.ep,
+        plan.local_native,
+        plan.slots_total,
+    )
+
+
+_split_rows_op = None
+
+
+def _split_rows_jax(
+    all_ids: jax.Array,
+    ids: jax.Array,
+    rank: jax.Array,
+    moves: jax.Array,
+    num_experts: int,
+    ep: int,
+    local: int,
+    slots: int,
+) -> jax.Array:
+    from vllm_torchtpu.kernels.moe_replica_assign import replica_split_rows
+
+    return replica_split_rows(
+        all_ids,
+        ids,
+        rank,
+        moves,
+        num_experts=num_experts,
+        ep=ep,
+        local=local,
+        slots=slots,
+    )
+
+
+def _get_split_rows_op():
+    global _split_rows_op
+    if _split_rows_op is None:
+        from torch_tpu._internal import pallas
+
+        op = pallas.jax_op("pallas::moe_replica_split_rows", _split_rows_jax)
+        op.register_fake(
+            lambda all_ids, ids, rank, moves, num_experts, ep, local, slots: (
+                torch.empty_like(ids, dtype=torch.int32)
+            )
+        )
+        _split_rows_op = op
+    return _split_rows_op
 
 
 def moves_tensor(plan: LayerPlacement) -> torch.Tensor:
