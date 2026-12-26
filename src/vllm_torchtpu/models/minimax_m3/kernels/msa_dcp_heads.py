@@ -2353,8 +2353,10 @@ def attend_and_merge(
             xla_q_min = envs.TPU_MINIMAX_M3_DCP4_STAGE_XLA_Q_MIN_TOKENS
             xla_q = 0 < xla_q_min <= num_tokens
             if xla_q:
-                # This rank's rotated heads, gathered as `_dcp_attend` does.
-                q = jax.lax.all_gather(q, axis, axis=1, tiled=True)
+                # This rank's rotated heads, gathered as `_dcp_attend` does,
+                # head-major: the stage's layout, so the gather's output is
+                # its operand as it is.
+                q = jax.lax.all_gather(q.transpose(1, 0, 2), axis, axis=0, tiled=True)
             msa_attention_lse._proof(
                 f"DCP4_STAGE_MAX_TOKENS@T{num_tokens}{'+xla_q' if xla_q else ''}",
                 "MSA DCP-4 decode gathers + attention + merge in one call "
@@ -2375,6 +2377,7 @@ def attend_and_merge(
                 topk=topk,
                 interpret=interpret,
                 q_gathered=xla_q,
+                q_head_major=xla_q,
             )
     if (
         small

@@ -57,9 +57,6 @@ MAX_TOKENS = 512
 # 7 axis_all_gather.)
 _COLLECTIVE_ID = 11
 _Q, _CAND = range(2)
-# The smallest bf16 VMEM buffer: the q_all scratch of a call whose input
-# already holds the group's query heads (never read).
-_MIN_TILE = (1, 16, 128)
 
 
 STAGE_ENV = "TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS"
@@ -163,7 +160,7 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
         xchg = had_ref = merged_ref = None
     (
         q_ref,  # [Hl, T, D] this rank's rotated query heads, head-major
-        # (`q_gathered`: [dcp Hl, T, D], the group's, and q_all is unused)
+        # (`q_gathered`: [dcp Hl, T, D], the group's, in HBM)
         cand_ref,  # [T, G * 2 * topk] f32 packed candidates
         local_page_ref,  # [T, 1]
         local_limit_ref,  # [T, 1]
@@ -184,12 +181,16 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
         offset_s,  # SMEM [1]
         send_sem,  # DMA [2, dcp]
         recv_sem,  # DMA [2, dcp]
-        local_sem,  # DMA [1]
+        local_sem,  # DMA [2]: the work list, the gathered query heads
     ), scratch = refs[:22], refs[22:]
     num_tokens = q_ref.shape[1]
     num_heads = q_ref.shape[0] // (dcp if q_gathered else 1)  # Hl
+    q_copy = None
     if q_gathered:
-        q_all = q_ref
+        # Into VMEM under the barrier and the selection; the attention is the
+        # first reader. Taken from VMEM, XLA copied it in ahead of the call.
+        q_copy = pltpu.make_async_copy(q_ref, q_all, local_sem.at[1])
+        q_copy.start()
     block_q = parts.block_q
     me = rank_ref[0]
     shift = dcp.bit_length() - 1
@@ -275,7 +276,9 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
     )
     copy = pltpu.make_async_copy(work_v.at[0], work_s, local_sem.at[0])
     copy.start()
-    if not q_gathered:
+    if q_gathered:
+        q_copy.wait()
+    else:
         for k in peers:
             msa_dcp_fused._wait(q_all.at[pl.ds(0, num_heads)], recv_sem.at[_Q, k])
     copy.wait()
@@ -449,9 +452,9 @@ def attend_merged(
     only, TPU): every copy goes to this rank itself (the same copies with no
     communication; wrong outputs), for the stage's exposed communication.
     `q_gathered`: ``q`` is the group's rotated query heads ``[T, dcp * Hl,
-    D]``, gathered by the caller ahead of the call
-    (TPU_MINIMAX_M3_DCP4_STAGE_XLA_Q_MIN_TOKENS), so the call sends no query
-    heads."""
+    D]`` (with `q_head_major`, ``[dcp * Hl, T, D]``), gathered by the caller
+    ahead of the call (TPU_MINIMAX_M3_DCP4_STAGE_XLA_Q_MIN_TOKENS), so the
+    call sends no query heads; it reads them from HBM."""
     return _call(
         rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables,
         cu_q_lens, axis=axis, dcp=dcp, sm_scale=sm_scale, topk=topk,
@@ -493,8 +496,6 @@ def _call(
         raise ValueError(f"the DCP-4 stage takes dcp={DCP}, got {dcp}")
     if scale_cache is None:
         raise ValueError("the DCP-4 stage takes 4-bit caches")
-    if q_gathered and q_head_major:
-        raise ValueError("q_gathered takes token-major query heads")
     if q_head_major:
         num_heads, num_tokens, head_dim = q.shape
     else:
@@ -559,9 +560,7 @@ def _call(
         pltpu.SemaphoreType.DMA((2,)),
     ] if merge else []
     scratch_shapes = [
-        # q_all (`q_gathered`: the input holds it; one row stands in).
-        pltpu.VMEM(_MIN_TILE if q_gathered else (group_heads, num_tokens, head_dim),
-                   q.dtype),
+        pltpu.VMEM((group_heads, num_tokens, head_dim), q.dtype),  # q_all
         pltpu.VMEM((dcp, cand_rows, cand_pieces * width), jnp.float32),
         pltpu.VMEM((merge_padded, num_kv * topk), jnp.int32),
         pltpu.VMEM((num_kv, num_tokens, topk), jnp.int32),
@@ -572,14 +571,17 @@ def _call(
         pltpu.SMEM((1,), jnp.int32),
         pltpu.SemaphoreType.DMA((2, dcp)),
         pltpu.SemaphoreType.DMA((2, dcp)),
-        pltpu.SemaphoreType.DMA((1,)),
+        pltpu.SemaphoreType.DMA((2,)),
         *xchg,
         *attn.scratch,
     ]
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=1,
         grid=(1,),
-        in_specs=[vmem] * 5 + [hbm, hbm, hbm] + ([vmem] if merge else []),
+        in_specs=[hbm if q_gathered else vmem]
+        + [vmem] * 4
+        + [hbm, hbm, hbm]
+        + ([vmem] if merge else []),
         out_specs=[vmem] * (3 if merge else 2),
         scratch_shapes=scratch_shapes,
     )
@@ -589,7 +591,11 @@ def _call(
         + list(attn.out_shape)
     )
     hadamard = (jnp.asarray(msa_fp4.hadamard(head_dim), jnp.bfloat16),) if merge else ()
-    vmem_operands = [q, candidates, local_page, local_limit, base, *hadamard, *out_shape]
+    q_hm_in = q if q_head_major else q.transpose(1, 0, 2)
+    vmem_operands = [
+        *(() if q_gathered else (q,)), candidates, local_page, local_limit, base,
+        *hadamard, *out_shape,
+    ]
     result = pl.pallas_call(
         functools.partial(
             _body, axis=axis, dcp=dcp, topk=topk, num_kv=num_kv, parts=parts,
@@ -607,7 +613,11 @@ def _call(
         name="minimax_m3_mkb_dcp4_attend",
     )(
         rank,
-        q if q_head_major else q.transpose(1, 0, 2),
+        # In HBM: left to XLA, the gathered heads were copied into VMEM before
+        # the call (exposed, ~1.4 us at 192 rows) instead of the call's DMA.
+        pltpu.with_memory_space_constraint(q_hm_in, pltpu.HBM)
+        if q_gathered and not interpret
+        else q_hm_in,
         candidates,
         local_page[:, None],
         local_limit[:, None],
