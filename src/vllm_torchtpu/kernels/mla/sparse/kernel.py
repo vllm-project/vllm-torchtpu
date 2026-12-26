@@ -364,6 +364,277 @@ def prepare_capped_window_indices(
     )(jnp.reshape(live_windows, (1,)).astype(jnp.int32), windows, topk_indices)
 
 
+def _chunk_gather_tables_kernel(
+    seq_ids_ref,  # SMEM i32[num_tokens], non-decreasing
+    token_end_ref,  # SMEM i32[1]
+    topk_ref,  # i32[chunk_size * rows_per_token, 128]: the chunk's top-k
+    pages_ref,  # i32[max_num_seqs, padded_pps]: page table, zero-padded
+    table_ref,  # out, like topk_ref: the chunk's gather indices
+    kv_lens_ref,  # out i32[num_chunks, chunk_size], resident
+    *refs,  # [out i32[stage_rows, 128]: the chunk's stage vector], windows
+    chunk_size: int,
+    topk: int,
+    page_size: int,
+    pages_per_seq: int,
+    total_num_pages: int,
+    stage_layout: native_sc_gather.StageLayout | None,
+):
+    """One chunk of `prepare_chunk_gather_tables`; see there."""
+    *stage_refs, windows_ref = refs  # windows: i32[chunk rows, padded_pps]
+    rows_per_token = topk // _GATHER_PAGE_CHUNK
+    chunk = pl.program_id(0)
+    start = chunk * chunk_size
+    token_end = token_end_ref[0]
+    idx = topk_ref[...]
+    row = lax.broadcasted_iota(jnp.int32, idx.shape, 0)
+
+    # kv_lens on the MXU, lane-dense: per-row live counts (rows on lanes), then
+    # per-token sums of `rows_per_token` rows. Exact: 0/1 bf16 terms, f32 sums.
+    row_counts = lax.dot_general(
+        jnp.ones((8, _GATHER_PAGE_CHUNK), jnp.bfloat16),
+        (idx != -1).astype(jnp.bfloat16),
+        (((1,), (1,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    token_of_row = lax.broadcasted_iota(jnp.int32, (idx.shape[0], chunk_size), 0)
+    tokens = lax.broadcasted_iota(jnp.int32, (idx.shape[0], chunk_size), 1)
+    counts = jnp.dot(
+        row_counts.astype(jnp.bfloat16),
+        (token_of_row // rows_per_token == tokens).astype(jnp.bfloat16),
+        preferred_element_type=jnp.float32,
+    )
+    kv_lens_ref[pl.ds(chunk, 1), :] = counts[:1].astype(jnp.int32)
+
+    def physical():
+        """`prepare_gather_indices`' cache rows of the chunk."""
+
+        def window(t, carry):
+            rows = pl.ds(
+                pl.multiple_of(t * rows_per_token, rows_per_token), rows_per_token
+            )
+            windows_ref[rows, :] = jnp.broadcast_to(
+                pages_ref[pl.ds(seq_ids_ref[start + t], 1), :],
+                (rows_per_token, windows_ref.shape[1]),
+            )
+            return carry
+
+        lax.fori_loop(0, chunk_size, window, 0, unroll=8)
+        seq_page, token_offset = _floor_divmod_const(idx, page_size)
+        logical = jnp.clip(seq_page, 0, pages_per_seq - 1)
+        page = jnp.zeros_like(logical)
+        for pc in range(windows_ref.shape[1] // _GATHER_PAGE_CHUNK):
+            local = logical - pc * _GATHER_PAGE_CHUNK
+            gathered = jnp.take_along_axis(
+                windows_ref[:, pl.ds(pc * _GATHER_PAGE_CHUNK, _GATHER_PAGE_CHUNK)],
+                jnp.clip(local, 0, _GATHER_PAGE_CHUNK - 1),
+                axis=1,
+            )
+            page = jnp.where(
+                (local >= 0) & (local < _GATHER_PAGE_CHUNK), gathered, page
+            )
+        # "-1" slots hash to pseudo-random rows, as there; row r of the chunk
+        # is token `start + r // rows_per_token`'s slots `(r % rows_per_token) *
+        # 128 + lane`.
+        flat_element_index = (
+            start * topk
+            + row * _GATHER_PAGE_CHUNK
+            + lax.broadcasted_iota(jnp.int32, idx.shape, 1)
+        )
+        _, scattered_page = _floor_divmod_const(
+            flat_element_index * 104729, total_num_pages
+        )
+        _, scattered_offset = _floor_divmod_const(
+            flat_element_index * 15485863, page_size
+        )
+        is_padding = idx == -1
+        page = jnp.where(is_padding, scattered_page, page)
+        token_offset = jnp.where(is_padding, scattered_offset, token_offset)
+        return page * page_size + token_offset
+
+    if stage_layout is None:
+        table_ref[...] = physical()
+        return
+
+    # As `_chunk_sequence_stage`: stage the sequence of the chunk's last live
+    # row when its rows' picks are at least twice the positions it must copy.
+    # Sequence ids do not decrease, so that sequence's live rows are the
+    # chunk's last `count` live rows, `[end - count, end)`.
+    (stage_ref,) = stage_refs
+    end = jnp.minimum(token_end, start + chunk_size)
+    stage_seq = seq_ids_ref[jnp.clip(end - 1, start, start + chunk_size - 1)]
+
+    def mine(t, count):
+        tok = start + t
+        return count + ((tok < token_end) & (seq_ids_ref[tok] == stage_seq)).astype(
+            jnp.int32
+        )
+
+    count = lax.fori_loop(0, chunk_size, mine, jnp.int32(0), unroll=8)
+    first = end - count
+    mine_rows = (row >= (first - start) * rows_per_token) & (
+        row < (end - start) * rows_per_token
+    )
+    needed = jnp.max(jnp.where(mine_rows, idx, -1)) + 1
+    num_pages = lax.shift_right_logical(
+        needed + page_size - 1, jnp.int32(page_size.bit_length() - 1)
+    )
+    staged = (
+        (needed > 0)
+        & (num_pages <= stage_layout.max_pages)
+        & (count * topk >= 2 * needed)
+    )
+
+    @pl.when(staged & (count == chunk_size))
+    def _():
+        table_ref[...] = jnp.maximum(idx, 0)
+
+    @pl.when(jnp.logical_not(staged & (count == chunk_size)))
+    def _():
+        table_ref[...] = jnp.where(staged & mine_rows, jnp.maximum(idx, 0), physical())
+
+    # The stage vector (`StageLayout`): page count, the sequence's pages, and
+    # each row's staged flag.
+    lane = lax.broadcasted_iota(
+        jnp.int32, stage_ref.shape, 0
+    ) * _GATHER_PAGE_CHUNK + lax.broadcasted_iota(jnp.int32, stage_ref.shape, 1)
+    page = lane - stage_layout.pages_at
+    flag = lane - stage_layout.flags_at
+    pages = jnp.zeros_like(lane)
+    for pc in range(pages_ref.shape[1] // _GATHER_PAGE_CHUNK):
+        local = page - pc * _GATHER_PAGE_CHUNK
+        gathered = jnp.take_along_axis(
+            jnp.broadcast_to(
+                pages_ref[
+                    pl.ds(stage_seq, 1),
+                    pl.ds(pc * _GATHER_PAGE_CHUNK, _GATHER_PAGE_CHUNK),
+                ],
+                lane.shape,
+            ),
+            jnp.clip(local, 0, _GATHER_PAGE_CHUNK - 1),
+            axis=1,
+        )
+        pages = jnp.where((local >= 0) & (local < _GATHER_PAGE_CHUNK), gathered, pages)
+    stage_ref[...] = jnp.where(
+        lane < stage_layout.pages_at,
+        jnp.where(staged, num_pages, 0),
+        jnp.where(
+            page < stage_layout.max_pages,
+            pages,
+            ((flag >= first - start) & (flag < end - start) & staged).astype(jnp.int32),
+        ),
+    )
+
+
+def prepare_chunk_gather_tables(
+    topk_rows: jax.Array,  # i32[num_tokens * topk // 128, 128]
+    page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
+    seq_ids: jax.Array,  # i32[num_tokens]
+    token_end: jax.Array,  # i32[]
+    *,
+    chunk_size: int,
+    topk: int,
+    page_size: int,
+    total_num_pages: int,
+    pages_per_seq: int,
+    stage: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+    """Every chunk's SparseCore gather indices (and stage vectors), in one pass.
+
+    `topk_rows` is the top-k token-major, 128 positions to a row: in the
+    (8, 128)-tiled layout that is the linear order of both the SparseCore
+    top-k's output and the SparseCore gather's index operand, so neither side
+    needs a relayout. Returns `(table, kv_lens, stages)`: `table`, shaped like
+    `topk_rows`, holds `prepare_gather_indices`' cache rows, except that with
+    `stage` the rows `_chunk_sequence_stage` stages keep their positions
+    (clamped at 0); `kv_lens` (i32[num_tokens]) is `prepare_gather_indices`'
+    too. `stages` (None without `stage`) is i32[num_chunks * stride], chunk
+    `c`'s `native_sc_gather.StageLayout` vector starting at `c * stride`,
+    `stride = stages.size // num_chunks`.
+    """
+    num_tokens = seq_ids.shape[0]
+    rows_per_token = topk // _GATHER_PAGE_CHUNK
+    chunk_rows = chunk_size * rows_per_token
+    if (
+        topk % _GATHER_PAGE_CHUNK
+        or num_tokens % chunk_size
+        or chunk_rows % 8
+        or topk_rows.shape != (num_tokens * rows_per_token, _GATHER_PAGE_CHUNK)
+        or page_size & (page_size - 1)
+    ):
+        raise ValueError(
+            f"chunk gather tables need a power-of-two page size ({page_size}), "
+            f"top-k rows {topk_rows.shape} of {num_tokens} tokens x {topk} "
+            f"(a multiple of {_GATHER_PAGE_CHUNK}) and whole (8, 128) chunks of "
+            f"{chunk_size} tokens"
+        )
+    num_chunks = num_tokens // chunk_size
+    max_num_seqs = page_indices.shape[0] // pages_per_seq
+    padded_pps = align_to(pages_per_seq, _GATHER_PAGE_CHUNK)
+    page_table = jnp.pad(
+        page_indices.reshape(max_num_seqs, pages_per_seq),
+        ((0, 0), (0, padded_pps - pages_per_seq)),
+    )
+    stage_layout = None
+    out_specs = [
+        pl.BlockSpec((chunk_rows, _GATHER_PAGE_CHUNK), lambda c, *_: (c, 0)),
+        pl.BlockSpec((num_chunks, chunk_size), lambda c, *_: (0, 0)),
+    ]
+    out_shape = [
+        jax.ShapeDtypeStruct(topk_rows.shape, jnp.int32),
+        jax.ShapeDtypeStruct((num_chunks, chunk_size), jnp.int32),
+    ]
+    if stage:
+        stage_layout = native_sc_gather.StageLayout(
+            max_pages=pages_per_seq,
+            page_rows=page_size,
+            num_rows=chunk_size,
+            log_atoms_per_row=0,  # unused here: the gather derives it
+        )
+        stage_rows = align_to(cdiv(stage_layout.size, _GATHER_PAGE_CHUNK), 8)
+        out_specs.append(
+            pl.BlockSpec((stage_rows, _GATHER_PAGE_CHUNK), lambda c, *_: (c, 0))
+        )
+        out_shape.append(
+            jax.ShapeDtypeStruct(
+                (num_chunks * stage_rows, _GATHER_PAGE_CHUNK), jnp.int32
+            )
+        )
+    outs = pl.pallas_call(
+        functools.partial(
+            _chunk_gather_tables_kernel,
+            chunk_size=chunk_size,
+            topk=topk,
+            page_size=page_size,
+            pages_per_seq=pages_per_seq,
+            total_num_pages=total_num_pages,
+            stage_layout=stage_layout,
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            in_specs=[
+                pl.BlockSpec((chunk_rows, _GATHER_PAGE_CHUNK), lambda c, *_: (c, 0)),
+                pl.BlockSpec(page_table.shape, lambda c, *_: (0, 0)),
+            ],
+            out_specs=out_specs,
+            grid=(num_chunks,),
+            scratch_shapes=[pltpu.VMEM((chunk_rows, padded_pps), jnp.int32)],
+        ),
+        out_shape=out_shape,
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            disable_bounds_checks=True,
+        ),
+        name="chunk_gather_tables",
+    )(
+        seq_ids.astype(jnp.int32),
+        jnp.reshape(token_end, (1,)).astype(jnp.int32),
+        topk_rows,
+        page_table,
+    )
+    stages = None if stage_layout is None else outs[2].reshape(-1)
+    return outs[0], outs[1].reshape(-1), stages
+
+
 def capped_live_windows(
     kv_lens: jax.Array,  # i32[num_tokens]
     token_end: jax.Array,  # i32[]
@@ -1472,6 +1743,18 @@ def sparse_ragged_paged_attention(
         and page_indices is not None
         and q.shape[0] % uniform_chunk == 0
     )
+    # Uncapped SparseCore gathers read one call-wide table that
+    # `prepare_chunk_gather_tables` builds; otherwise each chunk slices the
+    # `prepare_gather_indices` rows.
+    chunk_tables = (
+        sparsecore_layout
+        and not window_prep
+        and topk_cap is None
+        and page_indices is not None
+        and q.shape[0] % uniform_chunk == 0
+        and topk % _GATHER_PAGE_CHUNK == 0
+        and uniform_chunk * topk // _GATHER_PAGE_CHUNK % 8 == 0
+    )
     window_indices_all = None
     chunk_window_rows = 0  # rows of `window_indices_all` per chunk
     if window_prep:
@@ -1503,6 +1786,9 @@ def sparse_ragged_paged_attention(
             page_size=page_size,
             total_num_pages=cache_kv_nope.shape[0],
         )
+    elif chunk_tables:
+        # Built below, with `kv_lens`.
+        physical_indices = None
     else:
         kv_lens, physical_indices = prepare_gather_indices(
             topk_indices,
@@ -1545,9 +1831,45 @@ def sparse_ragged_paged_attention(
     )
     seq_ids = (
         _token_seq_ids(cu_q_lens, q.shape[0])
-        if stage_pages_per_seq or use_dense_prefix
+        if stage_pages_per_seq or use_dense_prefix or chunk_tables
         else None
     )
+
+    def stages_chunk(chunk_size: int) -> bool:
+        return bool(stage_pages_per_seq) and native_sc_gather.serves_with_ring(
+            chunk_size * topk,
+            _chunk_gather_atoms(
+                chunk_size,
+                attention_kernel_batch_size,
+                small_chunk_tokens,
+                small_chunk_batch_size,
+                small_chunk_live_gather,
+                small_chunk_gather_atoms,
+                sparsecore_atoms_per_batch,
+            ),
+            sparsecore_gather_ring_slots,
+            rope_words,
+        )
+
+    gather_table = stage_vectors = None
+    if chunk_tables:
+        assert seq_ids is not None and page_indices is not None
+        # 128 positions a row, token-major: the flat top-k's linear order, so
+        # nothing relayouts it into [num_tokens, topk] tiles.
+        table_rows, kv_lens, stage_vectors = prepare_chunk_gather_tables(
+            topk_indices.reshape(-1, _GATHER_PAGE_CHUNK),
+            page_indices,
+            seq_ids,
+            cu_q_lens[distribution[2]],
+            chunk_size=uniform_chunk,
+            topk=topk,
+            page_size=page_size,
+            total_num_pages=cache_kv_nope.shape[0],
+            pages_per_seq=page_indices.shape[0] // (cu_q_lens.shape[0] - 1),
+            stage=stages_chunk(uniform_chunk),
+        )
+        gather_table = table_rows.reshape(q.shape[0], topk)
+
     dense_chunks = None
     if use_dense_prefix:
         assert seq_ids is not None and page_indices is not None and q_pe is not None
@@ -1559,8 +1881,9 @@ def sparse_ragged_paged_attention(
         )
         pages_per_seq = page_indices.shape[0] // (cu_q_lens.shape[0] - 1)
         dense_chunks, dense_info, dense_meta = _dense_prefix_plan(
-            topk_indices,
+            kv_lens,
             seq_ids,
+            topk=topk,
             token_end=cu_q_lens[distribution[2]],
             chunk_size=gather_and_attention_chunk_size,
             batch_size=dense_batch,
@@ -1584,21 +1907,11 @@ def sparse_ragged_paged_attention(
     for i in range(num_chunks):
         start_pos = i * gather_and_attention_chunk_size
         end_pos = min(start_pos + gather_and_attention_chunk_size, q.shape[0])
-        stage = None
-        if stage_pages_per_seq and native_sc_gather.serves_with_ring(
-            (end_pos - start_pos) * topk,
-            _chunk_gather_atoms(
-                end_pos - start_pos,
-                attention_kernel_batch_size,
-                small_chunk_tokens,
-                small_chunk_batch_size,
-                small_chunk_live_gather,
-                small_chunk_gather_atoms,
-                sparsecore_atoms_per_batch,
-            ),
-            sparsecore_gather_ring_slots,
-            rope_words,
-        ):
+        stage = packed_stage = None
+        if stage_vectors is not None:
+            stride = stage_vectors.size // num_chunks
+            packed_stage = (stage_vectors, i * stride, stage_pages_per_seq)
+        elif not chunk_tables and stages_chunk(end_pos - start_pos):
             assert physical_indices is not None and page_indices is not None
             assert seq_ids is not None
             stage = _chunk_sequence_stage(
@@ -1649,6 +1962,8 @@ def sparse_ragged_paged_attention(
             lse_lane_dense=lse_lane_dense,
             gather_stage=stage,
             dense_chunk=None if dense_chunks is None else dense_chunks[i],
+            gather_table=gather_table,
+            packed_stage=packed_stage,
         )
         if return_lse:
             q, lse = result
@@ -1769,9 +2084,10 @@ def _chunk_sequence_stage(
 
 
 def _dense_prefix_plan(
-    topk_indices: jax.Array,  # i32[num_tokens, topk], positions in the seq
+    kv_lens: jax.Array,  # i32[num_tokens]
     seq_ids: jax.Array,  # i32[num_tokens]
     *,
+    topk: int,
     token_end: jax.Array,
     chunk_size: int,
     batch_size: int,
@@ -1783,15 +2099,17 @@ def _dense_prefix_plan(
     -1 (a tail) only when it has fewer causal candidates than topk, having
     picked them all: positions `[0, kv_len)`, as masked_dense's analytic route
     assumes. A row at position topk - 1 picked them all too but is not
-    detected; its chunk stays sparse. The test reads each row's first and last
-    index only: every chunk's gather waits on it, and a pass over all indices
-    (an exact test) cost +3.5% on whole-layer calls with no dense chunk.
+    detected; its chunk stays sparse. The test reads each row's live count
+    only (with the "-1" tail, `0 < kv_len < topk` means its first index is
+    live and its last a tail): every chunk's gather waits on it, and a pass
+    over all indices (an exact test) cost +3.5% on whole-layer calls with no
+    dense chunk.
     dense: bool[num_chunks]. chunks and meta: the kernel's operands.
     """
-    num_tokens, topk = topk_indices.shape
+    num_tokens = seq_ids.shape[0]
     num_chunks = num_tokens // chunk_size
     rows = jnp.arange(num_tokens, dtype=jnp.int32)
-    all_selected = (topk_indices[:, 0] >= 0) & (topk_indices[:, topk - 1] < 0)
+    all_selected = (kv_lens > 0) & (kv_lens < topk)
     seq = seq_ids.reshape(num_chunks, chunk_size)
     live = (rows < token_end).reshape(num_chunks, chunk_size)
     ok = ~live | ((seq == seq[:, :1]) & all_selected.reshape(num_chunks, chunk_size))
@@ -1898,6 +2216,8 @@ def sparse_attention_chunk(
     gather_stage: tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]
     | None = None,
     dense_chunk: jax.Array | None = None,
+    gather_table: jax.Array | None = None,
+    packed_stage: tuple[jax.Array, int, int] | None = None,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
 
@@ -1925,6 +2245,12 @@ def sparse_attention_chunk(
     chunk's rows are attended by `dense_prefix.dense_prefix_attention`
     instead, so its gather and sparse attention do nothing (zero live rows,
     an empty grid) and its rows keep their values.
+    `gather_table` (SparseCore layout, uncapped; i32[max_num_tokens, topk],
+    from `prepare_chunk_gather_tables`): the call's gather indices, of which
+    the chunk gathers rows `[start_pos, end_pos)`; `physical_indices` is then
+    unused. `packed_stage` = `(vectors, offset, max_pages)`: with it, the
+    chunk's `StageLayout` stage vector is `vectors[offset:]` (see
+    `native_sc_gather.dsa_gather_native_sc`'s `packed_stage`).
     """
     return_lse = lse is not None
     if topk_override is not None:
@@ -1942,6 +2268,8 @@ def sparse_attention_chunk(
             f"topk_cap ({topk_cap}) must be a multiple of {GATHER_ATOM_ROWS} "
             f"dividing topk ({topk})"
         )
+    if gather_table is not None and (not sparsecore_layout or topk_cap is not None):
+        raise ValueError("gather_table requires the uncapped sparsecore cache layout")
     if preserve_suffix and (return_lse or sparsecore_layout):
         raise ValueError("Prefix stores require TensorCore caches without LSE")
     _, num_q_heads, head_dim = q.shape
@@ -2210,6 +2538,15 @@ def sparse_attention_chunk(
                 num_live_indices=num_valid_indices,
                 live_multiple=kernel_batch_size * topk,
             )
+        if gather_table is not None:
+            indices = gather_table
+            live_kwargs["index_offset"] = start_pos * topk
+        if packed_stage is not None:
+            (
+                live_kwargs["packed_stage"],
+                live_kwargs["packed_stage_offset"],
+                live_kwargs["stage_max_pages"],
+            ) = packed_stage
         if gather_stage is not None:
             indices, (stage_pages, stage_num_pages, stage_rows) = gather_stage
             if dense_chunk is not None:

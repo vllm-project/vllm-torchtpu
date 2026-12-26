@@ -20,7 +20,7 @@ import pytest
 from absl.testing import absltest, parameterized
 
 from vllm_torchtpu.kernels.mla.sparse import kernel as sparse_mla
-from vllm_torchtpu.kernels.mla.sparse import native_sc_cache_layout
+from vllm_torchtpu.kernels.mla.sparse import native_sc_cache_layout, native_sc_gather
 
 pytestmark = pytest.mark.tpu_test
 
@@ -709,6 +709,97 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             np.testing.assert_array_equal(got(lw)[:, :lw], want[:, :lw])
         # Positive control: a different scatter modulus moves the padding rows.
         self.assertFalse(np.array_equal(got(windows, total_pages + 1), want))
+
+    @parameterized.product(
+        (
+            # Decode bucket; mixed step (decodes + a prefill chunk, staged).
+            {"num_tokens": 64, "decodes": 52, "prefix": None},
+            {"num_tokens": 1024, "decodes": 47, "prefix": 2931},
+            {"num_tokens": 1024, "decodes": 47, "prefix": 0},
+            {"num_tokens": 1024, "decodes": 3, "prefix": 100, "token_end": 700},
+        ),
+        total_pages=(3957, 4096),
+    )
+    def test_chunk_gather_tables_match_reference(
+        self, num_tokens, decodes, prefix, total_pages, token_end=None
+    ):
+        """`prepare_chunk_gather_tables` == `prepare_gather_indices` rows, with
+        `_chunk_sequence_stage`'s positions and `StageLayout.pack` stage
+        vectors, chunk by chunk, bit for bit (incl. the `-1` scatter)."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("Mosaic kernel requires a TPU")
+        page_size, pages_per_seq, topk, chunk, max_seqs = 128, 72, 2048, 64, 64
+        rng = np.random.default_rng(num_tokens + decodes)
+        page_table = jnp.asarray(
+            rng.integers(0, total_pages, size=max_seqs * pages_per_seq), jnp.int32
+        )
+        topk_idx = np.full((num_tokens, topk), -1, np.int32)
+        for t in range(decodes):
+            topk_idx[t] = rng.choice(8705, topk, replace=False)
+        cu = list(range(decodes + 1))
+        if prefix is not None:
+            for t in range(decodes, num_tokens):
+                pos = prefix + t - decodes
+                n = min(pos + 1, topk)
+                topk_idx[t, :n] = rng.choice(pos + 1, n, replace=False)
+            cu.append(token_end or num_tokens)
+        cu_q_lens = jnp.asarray(cu + [cu[-1]] * (max_seqs + 1 - len(cu)), jnp.int32)
+        end = cu_q_lens[len(cu) - 1]
+        topk_idx = jnp.asarray(topk_idx)
+        stage = prefix is not None
+        seq_ids = sparse_mla._token_seq_ids(cu_q_lens, num_tokens)
+        kv_lens, phys = sparse_mla.prepare_gather_indices(
+            topk_idx,
+            page_table,
+            cu_q_lens,
+            page_size=page_size,
+            total_num_pages=total_pages,
+        )
+        table, got_kv_lens, stages = sparse_mla.prepare_chunk_gather_tables(
+            topk_idx.reshape(-1, 128),
+            page_table,
+            seq_ids,
+            end,
+            chunk_size=chunk,
+            topk=topk,
+            page_size=page_size,
+            total_num_pages=total_pages,
+            pages_per_seq=pages_per_seq,
+            stage=stage,
+        )
+        np.testing.assert_array_equal(np.asarray(got_kv_lens), np.asarray(kv_lens))
+        table = np.asarray(table).reshape(num_tokens, topk)
+        layout = native_sc_gather.StageLayout(
+            max_pages=pages_per_seq,
+            page_rows=page_size,
+            num_rows=chunk,
+            log_atoms_per_row=0,
+        )
+        num_chunks = num_tokens // chunk
+        for c in range(num_chunks):
+            rows = slice(c * chunk, (c + 1) * chunk)
+            if not stage:
+                np.testing.assert_array_equal(table[rows], np.asarray(phys)[rows])
+                continue
+            want, (pages, num_pages, staged) = sparse_mla._chunk_sequence_stage(
+                topk_idx,
+                phys,
+                seq_ids,
+                page_table,
+                start_pos=c * chunk,
+                end_pos=(c + 1) * chunk,
+                token_end=end,
+                page_size=page_size,
+                pages_per_seq=pages_per_seq,
+            )
+            np.testing.assert_array_equal(table[rows], np.asarray(want))
+            stride = stages.size // num_chunks
+            np.testing.assert_array_equal(
+                np.asarray(stages)[c * stride : c * stride + layout.size],
+                np.asarray(layout.pack(pages, num_pages, staged)),
+            )
+        # Positive control: the page table must reach the physical rows.
+        self.assertFalse(np.array_equal(table[:decodes], topk_idx[:decodes]))
 
     @parameterized.product(
         (

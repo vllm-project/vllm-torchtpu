@@ -48,8 +48,9 @@ def _mixed_step(rng, *, num_tokens, num_decode, prefill_start, decode_ctx=8705):
 class DensePrefixPlanTest(absltest.TestCase):
     def _plan(self, topk, seq_ids, token_end):
         dense, chunks, meta = sparse_mla._dense_prefix_plan(
-            jnp.asarray(topk),
+            jnp.asarray(np.sum(topk != -1, axis=1, dtype=np.int32)),
             jnp.asarray(seq_ids),
+            topk=topk.shape[1],
             token_end=jnp.int32(token_end),
             chunk_size=CHUNK,
             batch_size=BATCH,
