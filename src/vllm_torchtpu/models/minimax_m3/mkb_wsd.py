@@ -358,8 +358,8 @@ def arm(inner: Any, layers: list, armed: Any, world: int, t0: float):
         num_moves = int(mkb_layout.stack("ep_rx_moves").shape[1]) // 2
     tp_rank = int(get_tp_group().rank_in_group)
     start = getattr(routed[0], "_experts_start", None)
-    if start is not None and int(start) != tp_rank * local:
-        raise RuntimeError(f"MODE=ws ATTN_KIND=dcp4: experts_start {int(start)} != rank {tp_rank} x {local}")
+    if start is not None and int(start) != tp_rank * groups:  # kernel start_s = rank * slots (groups = local + replicas)
+        raise RuntimeError(f"MODE=ws ATTN_KIND=dcp4: experts_start {int(start)} != rank {tp_rank} x {groups} slots")
     rank_t = pallas_all_reduce.armed_rank(get_tp_group().ranks)
     if rank_t is None:
         raise RuntimeError("MODE=ws ATTN_KIND=dcp4: the Pallas TP all-reduce is not armed on a rank-ordered mesh")
