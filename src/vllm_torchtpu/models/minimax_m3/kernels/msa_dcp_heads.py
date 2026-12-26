@@ -1627,12 +1627,13 @@ def hp_q_exchange() -> bool:
 def q_exchange_applies(q_shape, dtype, replicas: int) -> bool:
     """Whether `q_exchange` tiles a head-parallel step's queries ``q_shape``
     ``[T, Hl, D]`` (static), with the row split's 8-row runs."""
-    num_tokens, _, head_dim = q_shape
+    num_tokens, heads, head_dim = q_shape
     block_q = hp_prefill_kernel_kwargs()["block_q"]
     return (
         replicas > 1
         and dtype == jnp.bfloat16
         and head_dim == 128
+        and heads % 8 == 0  # a token's heads fill whole f32 sublane tiles
         and row_split_run(block_q, num_tokens, replicas) == Q_EXCHANGE_RUN
         and num_tokens % _Q_EXCHANGE_BLOCK == 0
         and _Q_EXCHANGE_BLOCK % (replicas * Q_EXCHANGE_RUN) == 0
@@ -1917,8 +1918,12 @@ def _head_parallel_attend(
         return jnp.where(logical < total, block_tables_2d[q_of, j], 0)
 
     def attend_round(
-        plan, acc, merge, selected, future=None, deps=(), part=part, q=q, q_rows=None
+        plan, acc, merge, selected, future=None, deps=(), part=part, round_q=None,
+        q_rows=None,
     ):
+        # The queries at call time (after any barrier that rebinds them), or
+        # the further rounds' own rotated ones.
+        rq = q if round_q is None else round_q
         csum, in_round, base, total, _ = plan
         num_pages = part * replicas
         pages = round_pages(plan, part)
@@ -2002,7 +2007,7 @@ def _head_parallel_attend(
             # One call over every row: the kernel chunks the rows and writes
             # its output in place; rows outside the round see no page and
             # come back zero (cheap empty tiles).
-            return call(q, keys, local, limit, q_rows)
+            return call(rq, keys, local, limit, q_rows)
         if q_rows is not None:
             raise ValueError("exchanged queries serve the first round only")
 
@@ -2012,7 +2017,7 @@ def _head_parallel_attend(
             def sl(x):
                 return jax.lax.dynamic_slice_in_dim(x, start, window, 0)
 
-            out = call(sl(q), sl(keys), sl(local), sl(limit))
+            out = call(sl(rq), sl(keys), sl(local), sl(limit))
             old = jax.lax.dynamic_slice_in_dim(acc, start, window, 1)
             out = jnp.where(sl(mine)[None, :, None], out, old)  # earlier rounds
             return jax.lax.dynamic_update_slice_in_dim(acc, out, start, 1)
@@ -2025,12 +2030,12 @@ def _head_parallel_attend(
         # c64).
         def more_rounds(state):
             # Exchanged queries: these rounds rotate their own (rare path).
-            q_rot = q if q_rows is None else msa_fp4.rotate_queries(q)
+            q_rot = None if q_rows is None else msa_fp4.rotate_queries(q)
 
             def body(s):
                 plan = plan_round(s[0])
                 return plan[4], attend_round(
-                    plan, s[1], merge=True, selected=selected, q=q_rot
+                    plan, s[1], merge=True, selected=selected, round_q=q_rot
                 )
 
             return jax.lax.while_loop(lambda s: s[0] < max_num_seqs, body, state)
@@ -2262,7 +2267,7 @@ def attend_and_merge(
     exchange_q = (
         q_raw
         and not small
-        and hp_row_split()
+        and hp_q_exchange()
         and q_exchange_applies(q.shape, q.dtype, kv_head_replicas)
     )
     if q_raw:

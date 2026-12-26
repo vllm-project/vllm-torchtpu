@@ -158,6 +158,7 @@ def test_q_exchange_same_bits(dcp, nreq, fault, block_q):
     )
     assert r.returncode == 0 and "OK" in r.stdout, r.stdout[-2000:] + r.stderr[-4000:]
 
+
 # The attention op (`attend_and_merge_indexed`) with unrotated queries
 # (`q_raw`) vs rotated ones: a step `q_exchange` tiles (its block shrunk to
 # the test's 144 rows; decode rows before and after the prefill request:
@@ -178,6 +179,7 @@ _OP = textwrap.dedent(
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads as H, msa_fp4
 
     t.Q_LENS = [1, 136, 3, 1]  # 144 rows: 9 blocks of 16
+    t.HEADS = 16  # 8 query heads per rank, as the kernel takes them
     H._Q_EXCHANGE_BLOCK = 16 if tiled else 4096
     R = 2
     g = dcp // R
@@ -254,5 +256,6 @@ def test_q_exchange_applies_to_rs8_runs(monkeypatch):
     assert H.q_exchange_applies(shape, jnp.bfloat16, 2)
     assert not H.q_exchange_applies((8200, 8, 128), jnp.bfloat16, 2)
     assert not H.q_exchange_applies(shape, jnp.float32, 2)
+    assert not H.q_exchange_applies((8192, 4, 128), jnp.bfloat16, 2)
     monkeypatch.setenv("TPU_MINIMAX_M3_K29_GLUE", "unrot2d+kvhm")
     assert not H.q_exchange_applies(shape, jnp.bfloat16, 2)
