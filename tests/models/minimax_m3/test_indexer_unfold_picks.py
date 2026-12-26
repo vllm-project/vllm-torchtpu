@@ -54,12 +54,14 @@ def _case(rng, t, heads, q_lens, pad, n_small, n_large, block_q=(32, 128), clip=
     return classes, is_large, jnp.asarray(seq_lens), jnp.asarray(cu)
 
 
-def _both(classes, is_large, seq_lens, cu, t, heads, scale):
+def _both(classes, is_large, seq_lens, cu, t, heads, scale, lanes=False):
     rows, _ = msa._fold_layout(t, heads, seq_lens, cu)
     seq_id, _, _ = msa.token_positions(t, seq_lens, cu)
     seq_of_token = jnp.minimum(seq_id, seq_lens.shape[0] - 1)
     ref = msa_dcp._gather_picks(classes, is_large, rows, seq_of_token, scale, heads, t)
-    got = msa_dcp.unfold_picks(classes, is_large, cu, scale, heads, t, interpret=True)
+    got = msa_dcp.unfold_picks(
+        classes, is_large, cu, scale, heads, t, interpret=True, lanes=lanes
+    )
     return np.asarray(ref), np.asarray(got)
 
 
@@ -72,9 +74,10 @@ CASES = [
 ]
 
 
+@pytest.mark.parametrize("lanes", [False, True])
 @pytest.mark.parametrize("scaled", [False, True])
 @pytest.mark.parametrize("case", range(len(CASES)))
-def test_unfold_picks_bitwise(case, scaled):
+def test_unfold_picks_bitwise(case, scaled, lanes):
     t, heads, q_lens, pad, n_small, n_large, clip = CASES[case]
     rng = np.random.default_rng(case * 2 + scaled)
     classes, is_large, seq_lens, cu = _case(
@@ -84,20 +87,21 @@ def test_unfold_picks_bitwise(case, scaled):
     if scaled:
         scale = jnp.asarray(np.exp(rng.uniform(-3, 3, heads * t)).astype(np.float32))
     assert msa_dcp.unfold_picks_ok(classes, t, heads)
-    ref, got = _both(classes, is_large, seq_lens, cu, t, heads, scale)
+    ref, got = _both(classes, is_large, seq_lens, cu, t, heads, scale, lanes)
     assert ref.shape == got.shape == (t, heads * 2 * TOPK)
     np.testing.assert_array_equal(got.view(np.uint32), ref.view(np.uint32))
 
 
-def test_unfold_picks_fault_caught():
+@pytest.mark.parametrize("lanes", [False, True])
+def test_unfold_picks_fault_caught(lanes):
     """Swapped classes (a run read from the other class's picks) are caught."""
     t, heads, q_lens, pad, n_small, n_large, clip = CASES[0]
     rng = np.random.default_rng(9)
     classes, is_large, seq_lens, cu = _case(
         rng, t, heads, q_lens, pad, n_small, n_large
     )
-    _, got = _both(classes, ~is_large, seq_lens, cu, t, heads, None)
-    ref, _ = _both(classes, is_large, seq_lens, cu, t, heads, None)
+    _, got = _both(classes, ~is_large, seq_lens, cu, t, heads, None, lanes)
+    ref, _ = _both(classes, is_large, seq_lens, cu, t, heads, None, lanes)
     assert not np.array_equal(got.view(np.uint32), ref.view(np.uint32))
 
 

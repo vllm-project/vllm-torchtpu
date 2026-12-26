@@ -581,6 +581,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_HP_CANDIDATE_WORDS: bool = False
     TPU_MINIMAX_M3_HP_FOLD_HEAD_MAJOR: bool = False
     TPU_MINIMAX_M3_INDEXER_UNFOLD_PICKS: bool = False
+    TPU_MINIMAX_M3_INDEXER_UNFOLD_LANES: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_SC: str = ""
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT: str = ""
@@ -4230,6 +4231,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # classes' padded picks and gathering every row. Same candidates.
     "TPU_MINIMAX_M3_INDEXER_UNFOLD_PICKS": env_bool(
         "TPU_MINIMAX_M3_INDEXER_UNFOLD_PICKS", default=False
+    ),
+    # With UNFOLD_PICKS: the unfold kernel builds each token tile's lists with
+    # the tokens on lanes and transposes a tile once, not once per request and
+    # head crossing it (msa_dcp._unfold_kernel_lanes). Same candidates.
+    "TPU_MINIMAX_M3_INDEXER_UNFOLD_LANES": env_bool(
+        "TPU_MINIMAX_M3_INDEXER_UNFOLD_LANES", default=False
     ),
     # SCALES=1: the (synchronous) page exchange also copies each live page's
     # K/V scale rows of the destination's KV head by remote DMA, in place of
