@@ -107,11 +107,15 @@ _OPS: dict[tuple, Any] = {}
 # prompts single experts take a large share of a step's routed rows (served
 # captures, all 8 TensorCores, layer by layer with and without them). The ids
 # are each layer's three most-picked experts over 400 8192-token windows of
-# those prompts (CPU reference routing): the same three carry >= 96% of the
-# rows the step's own three most-picked would. Fitted together with
+# those prompts (CPU reference routing): the same three carry >= 89% (most
+# layers >= 95%) of the rows the step's own three most-picked would. Layers 1,
+# 3 and 13 measured slower with them. Fitted together with
 # expert_placement_tp8_ep8.json, which balances the rows these layers leave on
 # the EP path; the layers still take it when that table is not loaded.
 HOT_EXPERTS: dict[int, tuple[int, ...]] = {
+    6: (44, 68, 2),
+    8: (73, 54, 86),
+    10: (32, 60, 85),
     15: (88, 26, 81),
     17: (10, 111, 14),
     20: (54, 16, 51),
@@ -122,8 +126,13 @@ HOT_EXPERTS: dict[int, tuple[int, ...]] = {
     31: (1, 19, 28),
     34: (23, 4, 40),
     36: (70, 40, 65),
+    38: (94, 88, 64),
+    40: (100, 15, 81),
+    43: (125, 103, 51),
+    45: (88, 38, 41),
     47: (73, 100, 35),
     49: (90, 19, 109),
+    51: (71, 92, 100),
 }
 
 
