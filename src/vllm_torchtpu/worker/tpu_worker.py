@@ -367,6 +367,9 @@ class TPUWorker(WorkerBase):
         # takes these at construction time.
         self.profile_rank = binding.rank
         self.profile_world_size = binding.world_size
+        # The worker's index and count on this host, for one data-parallel
+        # engine (`_serving_core` leaves out DP > 1).
+        self._host_worker_slot = (binding.local_rank, binding.local_world_size)
         self._dp_rank = int(binding.dp_rank)
         self._dp_size = int(binding.dp_size)
         if layout is not None:
@@ -1104,8 +1107,26 @@ class TPUWorker(WorkerBase):
                 # The user bound the worker with --numa-bind; keep that.
                 logger.info("CPU pin skipped: --numa-bind is set")
             else:
-                cpu_pinning.apply(self.rank, self.local_rank)
+                cpu_pinning.apply(self.rank, self.local_rank, self._serving_core())
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
+
+    def _serving_core(self) -> tuple[int, int] | None:
+        """`cpu_pinning.apply`'s ``serving_core``, None to leave it out."""
+        if not cpu_pinning.serving_core_enabled(self.vllm_config):
+            return None
+        # Pipeline stages (pp_buffered) and KV connectors (stage-3 submit
+        # workers) start helper threads from the serving thread on first use,
+        # and those would inherit its core. Several data-parallel engines on a
+        # host would number their workers from 0 each.
+        for skip, why in (
+            (self.parallel_config.pipeline_parallel_size > 1, "pipeline parallel"),
+            (self.vllm_config.kv_transfer_config is not None, "a KV connector"),
+            (self._dp_size > 1, "data parallel"),
+        ):
+            if skip:
+                logger.info("Serving core skipped: %s", why)
+                return None
+        return self._host_worker_slot
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
         """Kernel-iteration hot-reload: re-import the reloadable kernel

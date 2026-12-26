@@ -1207,8 +1207,9 @@ class TpuPlatform(Platform):
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
-        # Likewise for a non-bool CPU pinning value.
+        # Likewise for non-bool CPU pinning values.
         cpu_pinning.enabled(vllm_config)
+        cpu_pinning.serving_core_enabled(vllm_config)
         # Validate RL Raiden additional_config keys before any worker starts
         # (deferred import keeps weight_sync out of early platform load).
         from vllm_torchtpu.weight_sync.raiden_worker_sync import (

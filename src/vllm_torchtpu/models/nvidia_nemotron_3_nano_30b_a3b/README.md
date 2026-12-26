@@ -14,8 +14,10 @@ and registers `config.py`'s config hook, which runs vLLM's NemotronH hook and
 then turns on the host-side `tpu_compile` dispatch options
 (`fast_compiled_call`, `lean_aot_forward`, `direct_split_call`; see
 `docs/user_guide/compilation_cache.md`), `tpu_cpu_pinning` (each worker
-pinned to its chip's NUMA node after warmup) and vocabulary-parallel sampling
-(`tpu_vocab_parallel_sampling: "all"`, `runner/distributed_sampling.py`) and
+pinned to its chip's NUMA node after warmup), `tpu_serving_core` (each
+worker's serving thread on a whole core of its own) and vocabulary-parallel
+sampling (`tpu_vocab_parallel_sampling: "all"`,
+`runner/distributed_sampling.py`) and
 decode-only token buckets (`tpu_decode_only_buckets`,
 `runner/decode_only_buckets.py`: the 16- and 32-token programs run pure-decode
 steps only, so the Mamba-2 mixers run their decode kernel without the

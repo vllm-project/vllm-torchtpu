@@ -25,6 +25,7 @@ def test_defaults_turn_on_pinning_and_dispatch_shortcuts():
     vllm_config = SimpleNamespace(additional_config={})
     apply_defaults(vllm_config)
     assert cpu_pinning.enabled(vllm_config)
+    assert cpu_pinning.serving_core_enabled(vllm_config)
     assert vllm_config.additional_config[compile_options.SECTION] == {
         "fast_compiled_call": True,
         "lean_aot_forward": True,
@@ -37,6 +38,7 @@ def test_user_values_win():
     vllm_config = SimpleNamespace(
         additional_config={
             cpu_pinning.KEY: False,
+            cpu_pinning.SERVING_CORE_KEY: False,
             compile_options.SECTION: {"fast_compiled_call": False},
             decode_only_buckets.KEY: False,
         }
@@ -44,6 +46,7 @@ def test_user_values_win():
     apply_defaults(vllm_config)
     assert vllm_config.additional_config[decode_only_buckets.KEY] is False
     assert not cpu_pinning.enabled(vllm_config)
+    assert not cpu_pinning.serving_core_enabled(vllm_config)
     assert (
         vllm_config.additional_config[compile_options.SECTION]["fast_compiled_call"]
         is False

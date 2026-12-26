@@ -41,12 +41,22 @@ so the warmup's many parallel compiles keep every CPU of the host, and it
 leaves memory placement alone. When ``--numa-bind`` is set, the worker skips
 this pinning so the two never fight; setting the key to false also turns it
 off.
+
+Within the node a worker's threads float, so another busy thread can share
+the serving thread's physical core (its SMT sibling) for seconds at a time.
+With `SERVING_CORE_KEY` on as well, the last whole cores of the CPU set are
+set aside, one per TPU worker of the host: each worker's serving thread (the
+one that runs warmup and every step) takes the core of its index among the
+host's workers and every other thread of the worker runs on the rest. The key
+does nothing unless pinning is on.
 """
 
 import glob
 import os
-from typing import TYPE_CHECKING, Any, cast
+import threading
+from typing import TYPE_CHECKING
 
+from vllm_torchtpu.additional_config_flags import additional_config_bool
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -104,6 +114,84 @@ def node_cpus(node: int) -> set[int]:
     return set(parse_id_list(_read(f"/sys/devices/system/node/node{node}/cpulist")))
 
 
+def core_of(cpu: int) -> frozenset[int]:
+    """The CPUs of ``cpu``'s physical core: ``cpu`` and its SMT siblings."""
+    from vllm.utils.cpu_resource_utils import parse_id_list
+
+    path = f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+    return frozenset(parse_id_list(_read(path)))
+
+
+def serving_cores(cpus: set[int], count: int) -> list[frozenset[int]]:
+    """The last ``count`` whole cores of ``cpus``, in order (empty when ``cpus``
+    has too few cores to leave any for the other threads).
+
+    Every worker sets aside one core per TPU worker of the host, also those
+    whose chip is on the other node: a worker cannot see where the others
+    are, and a core per worker is a small share of a node."""
+    whole = sorted({core for core in map(core_of, cpus) if core <= cpus}, key=min)
+    if len(whole) <= count:
+        return []
+    return whole[-count:]
+
+
+def isolate_serving_thread(cpus: set[int], index: int, count: int) -> set[int]:
+    """Give the calling thread core ``index`` of the ``count`` serving cores of
+    ``cpus`` and move every other thread of the process, within its own mask,
+    to the CPUs of ``cpus`` outside all serving cores. Returns the calling
+    thread's CPUs, or an empty set when it was left as it was (too few cores,
+    or the topology cannot be read). A thread the calling thread starts later
+    inherits its core: start such threads before, or move them off."""
+    try:
+        reserved = serving_cores(cpus, count)
+    except (OSError, ValueError) as err:
+        logger.warning("Serving core skipped: cannot read the CPU topology: %s", err)
+        return set()
+    if not reserved:
+        logger.warning(
+            "Serving core skipped: cpus %s have no more than %d whole cores",
+            sorted(cpus),
+            count,
+        )
+        return set()
+    if not 0 <= index < count:
+        logger.warning("Serving core skipped: worker %d of %d", index, count)
+        return set()
+    mine = set(reserved[index])
+    rest = cpus - set().union(*reserved)
+    me = threading.get_native_id()
+    failed = 0
+    first_err: OSError | None = None
+    for task in os.listdir("/proc/self/task"):
+        tid = int(task)
+        if tid == me:
+            continue
+        try:
+            mask = rest & os.sched_getaffinity(tid)
+            if mask:
+                os.sched_setaffinity(tid, mask)
+        except ProcessLookupError:
+            continue
+        except OSError as err:
+            failed += 1
+            first_err = first_err or err
+    if failed:
+        logger.warning(
+            "Serving core: could not move %d thread(s) to cpus %s: %s",
+            failed,
+            sorted(rest),
+            first_err,
+        )
+    try:
+        os.sched_setaffinity(0, mine)
+    except OSError as err:
+        logger.warning(
+            "Serving core skipped: cannot pin to cpus %s: %s", sorted(mine), err
+        )
+        return set()
+    return mine
+
+
 def pin_all_threads(cpus: set[int]) -> int:
     """Limit every existing thread to ``cpus``; new ones inherit the mask.
 
@@ -138,23 +226,32 @@ def pin_all_threads(cpus: set[int]) -> int:
     return pinned
 
 
-# `--additional-config` key: pin each worker near its chip after warmup.
-# Pinning does not change any compiled graph, so the key is left out of the
-# compile cache key (`HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`).
+# `--additional-config` keys: pin each worker near its chip after warmup, and
+# (with it) give each worker's serving thread a core of its own. Pinning does
+# not change any compiled graph, so both keys are left out of the compile
+# cache key (`HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`).
 KEY = "tpu_cpu_pinning"
+SERVING_CORE_KEY = "tpu_serving_core"
 
 
 def enabled(vllm_config: "VllmConfig") -> bool:
     """The `KEY` setting (default False); a non-bool value raises."""
-    additional_config = cast("dict[str, Any]", vllm_config.additional_config)
-    value = additional_config.get(KEY, False)
-    if not isinstance(value, bool):
-        raise ValueError(f"additional_config[{KEY!r}] must be a bool, got {value!r}")
-    return value
+    return additional_config_bool(vllm_config, KEY)
 
 
-def apply(rank: int, local_rank: int) -> None:
-    """Pin this worker's threads to its chip's node; warns and skips when it cannot."""
+def serving_core_enabled(vllm_config: "VllmConfig") -> bool:
+    """The `SERVING_CORE_KEY` setting (default False; only read with `KEY` on);
+    a non-bool value raises."""
+    return additional_config_bool(vllm_config, SERVING_CORE_KEY)
+
+
+def apply(
+    rank: int, local_rank: int, serving_core: tuple[int, int] | None = None
+) -> None:
+    """Pin this worker's threads to its chip's node; warns and skips when it
+    cannot. With ``serving_core`` = (this worker's index among the host's TPU
+    workers, their count), also isolate the calling (serving) thread on a
+    core of its own (`isolate_serving_thread`)."""
     mine = my_chip_devices()
     nodes = {node for node, _ in mine}
     if not mine:
@@ -200,3 +297,8 @@ def apply(rank: int, local_rank: int) -> None:
         sorted(cpus),
         n,
     )
+    if serving_core is None:
+        return
+    mine = isolate_serving_thread(cpus, *serving_core)
+    if mine:
+        logger.info("CPU pin: rank %d serving thread on cpus %s", rank, sorted(mine))

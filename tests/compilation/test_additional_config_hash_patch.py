@@ -222,6 +222,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         SAMPLING_KEY,
         STORE_KEY,
         cpu_pinning.KEY,
+        cpu_pinning.SERVING_CORE_KEY,
         RAIDEN_RL_AUTO_H2D_KEY,
         RAIDEN_RL_PARALLELISM_KEY,
         RAIDEN_RL_BIND_IP_KEY,

@@ -58,6 +58,11 @@ def apply_defaults(vllm_config: VllmConfig) -> None:
     # Every TP worker's host loop sits on the decode step's dispatch chain, and
     # an unpinned worker can drive its chip from the far NUMA node.
     additional.setdefault(cpu_pinning.KEY, True)
+    # Each of the 8 TP workers' serving threads takes a whole core of its own:
+    # floating over the node, one shared its core with another busy thread for
+    # seconds at a time and ran its step ~10% slower, and every step waits for
+    # the slowest worker.
+    additional.setdefault(cpu_pinning.SERVING_CORE_KEY, True)
     # Each TP rank samples its own vocabulary shard and only per-row
     # candidates cross TP, instead of every rank gathering and sampling the
     # full [rows, vocab] logits (runner/distributed_sampling.py).

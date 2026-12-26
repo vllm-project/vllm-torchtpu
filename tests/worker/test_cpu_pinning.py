@@ -246,6 +246,114 @@ def test_apply_skips_with_warning_on_ambiguous_or_negative_node(
     assert any("CPU pin skipped" in r.getMessage() for r in capture_pin_logs)
 
 
+def test_serving_core_key_is_off_by_default_and_validated():
+    assert not cpu_pinning.serving_core_enabled(_config())
+    assert cpu_pinning.serving_core_enabled(
+        _config(**{cpu_pinning.SERVING_CORE_KEY: True})
+    )
+    with pytest.raises(ValueError, match=cpu_pinning.SERVING_CORE_KEY):
+        cpu_pinning.serving_core_enabled(_config(**{cpu_pinning.SERVING_CORE_KEY: 1}))
+
+
+def _two_way_smt(monkeypatch, ncores: int) -> None:
+    """CPUs c and c + ncores are the two SMT siblings of core c."""
+
+    def core_of(cpu: int) -> frozenset[int]:
+        return frozenset({cpu % ncores, cpu % ncores + ncores})
+
+    monkeypatch.setattr(cpu_pinning, "core_of", core_of)
+
+
+def test_serving_cores_are_the_last_whole_cores(monkeypatch):
+    _two_way_smt(monkeypatch, ncores=8)
+    cpus = set(range(4)) | set(range(8, 12)) | {6}  # 4 whole cores and half of core 6
+    assert cpu_pinning.serving_cores(cpus, 2) == [
+        frozenset({2, 10}),
+        frozenset({3, 11}),
+    ]
+    # No whole core would be left for the other threads.
+    assert cpu_pinning.serving_cores(cpus, 4) == []
+
+
+def _fake_threads(monkeypatch, masks, fail=()):
+    me = cpu_pinning.threading.get_native_id()
+    masks = {me if tid is None else tid: m for tid, m in masks.items()}
+    monkeypatch.setattr(
+        cpu_pinning.os, "listdir", lambda _p: [str(t) for t in sorted(masks)]
+    )
+    monkeypatch.setattr(
+        cpu_pinning.os, "sched_getaffinity", lambda tid: masks[tid or me]
+    )
+    calls: dict[int, set[int]] = {}
+
+    def setaffinity(tid, cpus):
+        if tid in fail:
+            raise OSError(errno.EINVAL, "Invalid argument")
+        calls[tid or me] = set(cpus)
+
+    monkeypatch.setattr(cpu_pinning.os, "sched_setaffinity", setaffinity)
+    return me, calls
+
+
+def test_isolate_serving_thread_splits_the_cpus(monkeypatch):
+    _two_way_smt(monkeypatch, ncores=8)
+    me, calls = _fake_threads(
+        monkeypatch,
+        {None: set(range(16)), 301: set(range(16)), 302: {7, 15}, 303: {0, 3}},
+    )
+    # Cores 6 and 7 serve workers 0 and 1; worker 1 is the caller.
+    assert cpu_pinning.isolate_serving_thread(set(range(16)), 1, 2) == {7, 15}
+    rest = set(range(16)) - {6, 7, 14, 15}
+    assert calls == {301: rest, 303: {0, 3}, me: {7, 15}}  # 302 has no CPU of rest
+
+
+def test_isolate_serving_thread_warns_and_skips(monkeypatch, capture_pin_logs):
+    _two_way_smt(monkeypatch, ncores=8)
+    _me, calls = _fake_threads(monkeypatch, {None: set(range(16)), 301: set(range(16))})
+    # Too few whole cores to leave any for the other threads.
+    assert cpu_pinning.isolate_serving_thread({0, 8, 1, 9}, 0, 2) == set()
+    # A worker index outside the host's worker count.
+    assert cpu_pinning.isolate_serving_thread(set(range(16)), 2, 2) == set()
+
+    def unreadable(cpu):
+        raise OSError(errno.ENOENT, "No such file")
+
+    monkeypatch.setattr(cpu_pinning, "core_of", unreadable)
+    assert cpu_pinning.isolate_serving_thread(set(range(16)), 0, 2) == set()
+    assert calls == {}
+    assert [r.getMessage().split(":")[0] for r in capture_pin_logs] == [
+        "Serving core skipped"
+    ] * 3
+
+
+def test_isolate_serving_thread_counts_threads_it_cannot_move(
+    monkeypatch, capture_pin_logs
+):
+    _two_way_smt(monkeypatch, ncores=8)
+    me, calls = _fake_threads(
+        monkeypatch,
+        {None: set(range(16)), 301: set(range(16)), 302: set(range(16))},
+        fail=(302,),
+    )
+    assert cpu_pinning.isolate_serving_thread(set(range(16)), 0, 2) == {6, 14}
+    assert set(calls) == {301, me}
+    assert "could not move 1 thread(s)" in capture_pin_logs[0].getMessage()
+
+
+def test_apply_isolates_the_serving_thread_when_asked(monkeypatch):
+    _pin_on_node0(monkeypatch, allowed=set(range(16)))
+    isolated: list[tuple[set[int], int, int]] = []
+    monkeypatch.setattr(
+        cpu_pinning,
+        "isolate_serving_thread",
+        lambda cpus, i, n: isolated.append((set(cpus), i, n)) or {7},
+    )
+    cpu_pinning.apply(rank=5, local_rank=1)
+    assert isolated == []
+    cpu_pinning.apply(rank=5, local_rank=1, serving_core=(3, 4))
+    assert isolated == [(set(range(8)), 3, 4)]
+
+
 def _thread_masks() -> dict[int, set[int]]:
     masks = {}
     for task in os.listdir("/proc/self/task"):
