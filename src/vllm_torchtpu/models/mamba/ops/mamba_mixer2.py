@@ -31,6 +31,7 @@ from vllm_torchtpu.kernels.ssd_scan import (
     ragged_conv1d_block_tokens,
     ragged_conv1d_pallas,
     ragged_conv1d_supported,
+    ragged_conv_ssd_supported,
     ragged_ssd_block_rows,
     ragged_ssd_pallas,
     ragged_ssd_supported,
@@ -501,8 +502,34 @@ def run_jax_mamba_mixer_local(
         interpret=interpret,
     )
 
-    def _ragged_prefill_ssm(out_conv: jax.Array) -> tuple[jax.Array, jax.Array]:
-        y_final, final_states = ragged_ssd_pallas(
+    use_ragged_ssd = _use_ragged_ssd(**ragged_ssd_shapes)
+    ssd_block_rows = _ragged_ssd_block_rows(**ragged_ssd_shapes)
+    # Past the decode bucket the conv runs in the scan's grid steps, its rows
+    # staying in VMEM, when the ragged scan and the conv kernel both run.
+    fuse_conv = (
+        conv_block_tokens is not None
+        and use_ragged_ssd
+        and ragged_conv_ssd_supported(
+            num_heads,
+            head_dim,
+            n_groups,
+            d_state,
+            RAGGED_SSD_CHUNK_SIZE,
+            ssd_block_rows,
+            num_tokens,
+            state_indices.shape[0],
+            1 << 62  # CPU tests: no TPU VMEM to fit
+            if interpret
+            else pltpu.get_tpu_info().vmem_capacity_bytes,
+        )
+    )
+
+    def _ragged_prefill_ssm(
+        out_conv: jax.Array | None,
+    ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+        """The ragged scan on the conv's rows, or with ``out_conv`` None on
+        rows the fused conv computes; with the fused conv's new state."""
+        outs = ragged_ssd_pallas(
             out_conv,
             dt,
             j_A,
@@ -518,13 +545,16 @@ def run_jax_mamba_mixer_local(
             d_state=d_state,
             num_out_states=k_cap,
             chunk_size=RAGGED_SSD_CHUNK_SIZE,
-            block_rows=_ragged_ssd_block_rows(**ragged_ssd_shapes),
+            block_rows=ssd_block_rows,
             # y meets the in_proj output's gate in the fused gated norm;
             # written token-minor like it, it needs no relayout copy.
             y_transposed=prefill_only and apply_rms_norm,
+            conv=None if out_conv is not None else _conv_input(),
             interpret=interpret,
         )
-        return final_states, y_final.astype(j_projected_states.dtype)
+        y_final, final_states = outs[:2]
+        new_conv_state = None if out_conv is not None else outs[2]
+        return final_states, y_final.astype(j_projected_states.dtype), new_conv_state
 
     def _chunked_prefill_ssm(out_conv: jax.Array) -> tuple[jax.Array, jax.Array]:
         X, B_grouped, C_grouped = _split(out_conv)
@@ -589,23 +619,30 @@ def run_jax_mamba_mixer_local(
         ).astype(j_projected_states.dtype)
         return _states_from_hpn(new_recurrent_states), y_final
 
-    _prefill_ssm = (
-        _ragged_prefill_ssm
-        if _use_ragged_ssd(**ragged_ssd_shapes)
-        else _chunked_prefill_ssm
-    )
+    def _ragged_prefill_ssm_only(out_conv: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return _ragged_prefill_ssm(out_conv)[:2]
 
-    def _xla_step(ssm_fn) -> tuple[jax.Array, jax.Array, jax.Array]:
-        new_conv_state, out_conv = _conv()
-        new_states_compact, Y_final = ssm_fn(out_conv)
-        updated_recurrent_state = scatter_mamba_states(
+    _prefill_ssm = _ragged_prefill_ssm_only if use_ragged_ssd else _chunked_prefill_ssm
+
+    def _scatter_states(new_states_compact: jax.Array) -> jax.Array:
+        return scatter_mamba_states(
             _sublane_tiles(recurrent_state),
             compact_slots,
             compact_valid_slot,
             _sublane_tiles(new_states_compact),
             num_active=meta.num_nonempty_seqs,
         ).reshape(recurrent_state.shape)
-        return new_conv_state, updated_recurrent_state, Y_final
+
+    def _fused_conv_prefill_step() -> tuple[jax.Array, jax.Array, jax.Array]:
+        new_states_compact, Y_final, tap_major_state = _ragged_prefill_ssm(None)
+        # Back to slot-major: the inverse of `_tap_major`, also a bitcast.
+        new_conv_state = jnp.swapaxes(tap_major_state, 0, 1)
+        return new_conv_state, _scatter_states(new_states_compact), Y_final
+
+    def _xla_step(ssm_fn) -> tuple[jax.Array, jax.Array, jax.Array]:
+        new_conv_state, out_conv = _conv()
+        new_states_compact, Y_final = ssm_fn(out_conv)
+        return new_conv_state, _scatter_states(new_states_compact), Y_final
 
     # In a pure-decode step request k owns token row k (k < k_cap). The
     # kernel takes whole 8-row blocks; padded rows are past n, so idle.
@@ -676,7 +713,9 @@ def run_jax_mamba_mixer_local(
     # Without the lax.cond, the batch-only metadata is shared by every layer
     # of the step instead of rebuilt inside each layer's branch, and XLA may
     # overlap copies with it.
-    if prefill_only:
+    if prefill_only and fuse_conv:
+        new_conv_state, updated_recurrent_state, Y_final = _fused_conv_prefill_step()
+    elif prefill_only:
         new_conv_state, updated_recurrent_state, Y_final = _xla_step(_prefill_ssm)
     elif decode_only and use_decode_kernel and state_resident:
         # XLA prefetches the caches into VMEM for a kernel inside a cond, as in

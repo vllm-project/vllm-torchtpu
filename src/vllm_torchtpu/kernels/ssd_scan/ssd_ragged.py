@@ -49,6 +49,19 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.ssd_scan.mamba2_conv import (
+    CONV_LANES as _CONV_LANES,
+)
+from vllm_torchtpu.kernels.ssd_scan.mamba2_conv import (
+    ConvBlockRefs,
+    RaggedConvInput,
+    conv_block,
+    conv_block_scalars,
+    conv_scratch_shapes,
+    conv_vmem_bytes,
+    ragged_conv1d_supported,
+)
+
 # Rows per grid step (whole chunks), at most: the carry-free work of the
 # step's chunks overlaps. Short batches take one step of whole chunks.
 _BLOCK_ROWS = 1024
@@ -476,6 +489,132 @@ def _ragged_ssd_kernel(
             wait_write(o)
 
 
+def _ragged_conv_ssd_kernel(
+    *refs,
+    num_chunks: int,
+    history: int,
+    silu: bool,
+    has_bias: bool,
+    **ssd_statics,
+):
+    """``_ragged_ssd_kernel`` on rows that one step of the ragged conv
+    (``conv_block``) writes into VMEM just before. Its operands, after
+    ``_ragged_ssd_kernel``'s six scalar-prefetch ones: the conv's slot, flag,
+    total and range scalars (``ConvBlockRefs``; its start_ref is the scan's),
+    then the conv's ``num_chunks`` input tiles, weight and bias in place of
+    ``xbc_ref``; the conv cache (HBM) after ``cache_ref``, and aliased with it
+    an output after ``final_ref``; then the conv's scratch and the rows,
+    VMEM bf16[block_rows, H * P + 2 * G * N], after the scan's scratch."""
+    ssd_scalars, refs = refs[:6], refs[6:]
+    (slot_ref, flag_ref, total_ref, range_ref), refs = refs[:4], refs[4:]
+    x_refs, refs = refs[:num_chunks], refs[num_chunks:]
+    (w_ref, b_ref), refs = refs[:2], refs[2:]
+    ssd_inputs, refs = refs[:6], refs[6:]  # dt_ref ... cache_ref
+    conv_state_ref, y_ref, final_ref, conv_state_out_ref, *refs = refs
+    *ssd_scratch, ext_ref, acc_ref, win_ref, new_ref, sem, rows_ref = refs
+    conv = ConvBlockRefs(
+        ssd_scalars[0],
+        slot_ref,
+        flag_ref,
+        total_ref,
+        range_ref,
+        tuple(x_refs),
+        w_ref,
+        b_ref,
+        conv_state_ref,
+        conv_state_out_ref,
+        ext_ref,
+        acc_ref,
+        win_ref,
+        new_ref,
+        sem,
+    )
+
+    def write_rows(c, rows):
+        rows_ref[:, c * _CONV_LANES : (c + 1) * _CONV_LANES] = rows.astype(
+            rows_ref.dtype
+        )
+
+    conv_block(
+        conv,
+        write_rows,
+        num_seqs=ssd_statics["num_seqs"],
+        history=history,
+        silu=silu,
+        has_bias=has_bias,
+    )
+    _ragged_ssd_kernel(
+        *ssd_scalars,
+        rows_ref,
+        *ssd_inputs,
+        y_ref,
+        final_ref,
+        *ssd_scratch,
+        **ssd_statics,
+    )
+
+
+def _step_rows(num_tokens: int, chunk_size: int, block_rows: int) -> int:
+    """Rows per grid step of ``ragged_ssd_pallas``: short batches take fewer."""
+    return min(block_rows, max(1, pl.cdiv(num_tokens, chunk_size)) * chunk_size)
+
+
+def _conv_runs_in_steps(width: int, step: int, num_tokens: int) -> bool:
+    """Whether the conv of ``width`` channels runs in grid steps of ``step``
+    rows over ``num_tokens``: whole input tiles, whole steps."""
+    return (
+        width % _CONV_LANES == 0 and step % _CONV_LANES == 0 and num_tokens % step == 0
+    )
+
+
+def _conv_ssd_vmem_bytes(
+    n_heads: int,
+    head_dim: int,
+    n_groups: int,
+    d_state: int,
+    chunk_size: int,
+    step: int,
+    num_seqs: int,
+) -> int:
+    """VMEM of a ``ragged_ssd_pallas`` call running the conv, ``step`` rows
+    per grid step: the scan's, less its double-buffered row blocks (the conv's
+    input tiles replace them), and the conv's. An overcount here is not free:
+    on NemotronH (TP8) a 3 MiB larger limit made XLA stop prefetching the
+    in_proj weight into VMEM, +4 us per Mamba layer."""
+    width = n_heads * head_dim + 2 * n_groups * d_state
+    row_blocks = 2 * max(chunk_size, step) * 2 * width
+    return (
+        ragged_ssd_vmem_bytes(n_heads, head_dim, n_groups, d_state, chunk_size, step)
+        - row_blocks
+        + conv_vmem_bytes(step, width, num_seqs)
+    )
+
+
+def ragged_conv_ssd_supported(
+    n_heads: int,
+    head_dim: int,
+    n_groups: int,
+    d_state: int,
+    chunk_size: int,
+    block_rows: int,
+    num_tokens: int,
+    num_seqs: int,
+    vmem_capacity_bytes: int,
+) -> bool:
+    """Whether ``ragged_ssd_pallas`` with ``chunk_size`` and ``block_rows``
+    (``ragged_ssd_block_rows``) can run the conv in its grid steps over a
+    bucket of ``num_tokens`` rows and ``num_seqs`` sequences, on a core with
+    this VMEM."""
+    width = n_heads * head_dim + 2 * n_groups * d_state
+    step = _step_rows(num_tokens, chunk_size, block_rows)
+    return _conv_runs_in_steps(width, step, num_tokens) and ragged_ssd_fits_vmem(
+        _conv_ssd_vmem_bytes(
+            n_heads, head_dim, n_groups, d_state, chunk_size, step, num_seqs
+        ),
+        vmem_capacity_bytes,
+    )
+
+
 def ragged_ssd_supported(
     n_heads: int,
     head_dim: int,
@@ -568,7 +707,7 @@ def ragged_ssd_block_rows(
 
 
 def ragged_ssd_pallas(
-    xbc: jax.Array,
+    xbc: jax.Array | None,
     dt: jax.Array,
     A: jax.Array,
     D: jax.Array,
@@ -586,8 +725,9 @@ def ragged_ssd_pallas(
     chunk_size: int = 64,
     block_rows: int = _BLOCK_ROWS,
     y_transposed: bool = False,
+    conv: RaggedConvInput | None = None,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array]:
+) -> tuple[jax.Array, ...]:
     """Chunked Mamba-2 SSD over a ragged batch, ``D`` skip included.
 
     For each sequence ``s`` with rows ``[q_s, q_{s+1})`` and incoming state
@@ -596,7 +736,8 @@ def ragged_ssd_pallas(
     per head, with ``dt_t x_t`` rounded to ``x.dtype`` as the scan input.
 
     Args:
-      xbc: ``(T, H * P + 2 * G * N)`` bfloat16 conv output rows ``x | B | C``.
+      xbc: ``(T, H * P + 2 * G * N)`` bfloat16 conv output rows ``x | B | C``,
+        or None with ``conv``.
       dt: ``(T, H)`` float32 discretization step (after softplus).
       A: ``(H,)`` float32 (negative) state decay rate.
       D: ``(H,)`` skip weight.
@@ -617,24 +758,36 @@ def ragged_ssd_pallas(
       y_transposed: write ``y`` as ``(H * P, T)`` and return its transpose:
         a bitcast when XLA lays ``y`` out token-minor, as it does when ``y``
         meets a token-minor projection (the gate of the gated norm).
+      conv: compute the rows ``x | B | C`` in each grid step, from the conv
+        input (``RaggedConvInput``), where ``xbc`` would be read: they stay
+        in VMEM. Needs ``ragged_conv_ssd_supported``.
 
     Returns:
-      ``(y, final_states)``: ``y`` ``(T, H * P)`` in ``xbc.dtype`` and
+      ``(y, final_states)``: ``y`` ``(T, H * P)`` bfloat16 and
       ``final_states`` ``(num_out_states, N, H * P)`` float32 (rows past the
-      non-empty sequences are unwritten).
+      non-empty sequences are unwritten); with ``conv``, then its updated
+      ``conv_state``.
     """
-    num_tokens = xbc.shape[0]
     hp = n_heads * head_dim
+    width = hp + 2 * n_groups * d_state
+    if (xbc is None) == (conv is None):
+        raise ValueError("Pass xbc or conv, not both.")
+    if conv is None:
+        num_tokens, dtype = xbc.shape[0], xbc.dtype
+        if xbc.shape[1] != width:
+            raise ValueError(f"Unexpected xbc shape {xbc.shape}.")
+    else:
+        num_tokens, dtype = conv.projected_t.shape[1], conv.projected_t.dtype
+        if conv.conv_state.shape[2] != width:
+            raise ValueError(f"Unexpected conv_state shape {conv.conv_state.shape}.")
     num_seqs = query_start_loc.shape[0] - 1
     num_slots = state_cache.shape[0]
-    if xbc.shape[1] != hp + 2 * n_groups * d_state:
-        raise ValueError(f"Unexpected xbc shape {xbc.shape}.")
     if not ragged_ssd_supported(
-        n_heads, head_dim, n_groups, d_state, chunk_size, xbc.dtype, state_cache.dtype
+        n_heads, head_dim, n_groups, d_state, chunk_size, dtype, state_cache.dtype
     ):
         raise ValueError(
             f"Unsupported: {n_heads} heads x {head_dim} in {n_groups} groups, "
-            f"d_state {d_state}, chunk_size {chunk_size}, {xbc.dtype} activations, "
+            f"d_state {d_state}, chunk_size {chunk_size}, {dtype} activations, "
             f"{state_cache.dtype} states."
         )
     if state_cache.shape[1:] != (d_state, hp):
@@ -644,7 +797,28 @@ def ragged_ssd_pallas(
             f"block_rows {block_rows} is not whole chunks of {chunk_size}."
         )
 
-    block_rows = min(block_rows, max(1, pl.cdiv(num_tokens, chunk_size)) * chunk_size)
+    block_rows = _step_rows(num_tokens, chunk_size, block_rows)
+    if conv is not None:
+        history = conv.conv_state.shape[0]
+        if not ragged_conv1d_supported(
+            conv.projected_t.shape[0],
+            num_tokens,
+            conv.x_offset,
+            width,
+            history + 1,
+            dtype,
+            conv.conv_state.dtype,
+        ) or conv.weight.shape != (history + 1, width):
+            raise ValueError(
+                f"Unsupported conv: {conv.projected_t.shape} {dtype} rows from "
+                f"{conv.x_offset} x {width}, {conv.weight.shape} taps, "
+                f"{conv.conv_state.dtype} state."
+            )
+        if not _conv_runs_in_steps(width, block_rows, num_tokens):
+            raise ValueError(
+                f"The conv of {width} channels does not run in steps of "
+                f"{block_rows} of {num_tokens} rows."
+            )
     chunks = block_rows // chunk_size
     padded = pl.cdiv(num_tokens, block_rows) * block_rows
     if block_rows < padded and block_rows % _MIN_BLOCK_ROWS:
@@ -673,7 +847,6 @@ def ragged_ssd_pallas(
     )
     # dt transposed: tokens run along lanes.
     dt_t = jnp.pad(dt.astype(jnp.float32), ((0, pad), (0, 0))).T
-    xbc_p = jnp.pad(xbc, ((0, pad), (0, 0)))
     chunk_base = jnp.arange(n_chunks, dtype=jnp.int32) * chunk_size
     # Sequences [lo, hi) are the ones whose rows can meet the chunk.
     chunk_lo = jnp.sum(starts[None, 1:] <= chunk_base[:, None], axis=1).astype(
@@ -687,9 +860,7 @@ def ragged_ssd_pallas(
         jnp.arange(hp, dtype=jnp.int32)[None, :] // head_dim
         == jnp.arange(3 * n_heads, dtype=jnp.int32)[:, None] % n_heads
     ).astype(jnp.bfloat16)
-    width = xbc.shape[1]
-    kernel = functools.partial(
-        _ragged_ssd_kernel,
+    statics = dict(
         n_heads=n_heads,
         head_dim=head_dim,
         n_groups=n_groups,
@@ -699,31 +870,93 @@ def ragged_ssd_pallas(
         y_transposed=y_transposed,
     )
     state_shape = (d_state, hp)
-    y, final = pl.pallas_call(
+    vmem_bytes = (
+        ragged_ssd_vmem_bytes(
+            n_heads, head_dim, n_groups, d_state, chunk_size, block_rows
+        )
+        if conv is None
+        else _conv_ssd_vmem_bytes(
+            n_heads, head_dim, n_groups, d_state, chunk_size, block_rows, num_seqs
+        )
+    )
+    scalars = [starts, seq_dma.astype(jnp.int32), seq_out, chunk_lo, chunk_hi, dma_slot]
+    if conv is None:
+        kernel = functools.partial(_ragged_ssd_kernel, **statics)
+        row_specs = [pl.BlockSpec((block_rows, width), lambda i, *_: (i, 0))]
+        row_args = [jnp.pad(xbc, ((0, pad), (0, 0)))]
+        conv_specs, conv_args, conv_out = [], [], []
+        conv_scratch, aliases = [], {}
+    else:
+        num_chunks = width // _CONV_LANES
+        kernel = functools.partial(
+            _ragged_conv_ssd_kernel,
+            num_chunks=num_chunks,
+            history=history,
+            silu=conv.silu,
+            has_bias=conv.bias is not None,
+            **statics,
+        )
+        scalars += conv_block_scalars(
+            query_start_loc,
+            conv.state_slots,
+            conv.read_window,
+            conv.write_window,
+            conv.total_tokens,
+            num_slots=conv.conv_state.shape[1],
+            num_tokens=num_tokens,
+            block_tokens=block_rows,
+            history=history,
+        )[1:]
+        x_block = conv.x_offset // _CONV_LANES
+        bias = jnp.zeros((width,), jnp.float32) if conv.bias is None else conv.bias
+        row_specs = [
+            pl.BlockSpec(
+                (_CONV_LANES, block_rows),
+                functools.partial(lambda c, i, *_: (c, i), x_block + c),
+            )
+            for c in range(num_chunks)
+        ] + [
+            pl.BlockSpec((history + 1, width), lambda i, *_: (0, 0)),
+            pl.BlockSpec((1, width), lambda i, *_: (0, 0)),
+        ]
+        row_args = [conv.projected_t] * num_chunks + [
+            conv.weight.astype(jnp.float32),
+            bias.astype(jnp.float32).reshape(1, width),
+        ]
+        conv_specs = [pl.BlockSpec(memory_space=pl.ANY)]
+        conv_args = [conv.conv_state]
+        conv_out = [jax.ShapeDtypeStruct(conv.conv_state.shape, conv.conv_state.dtype)]
+        conv_scratch = conv_scratch_shapes(block_rows, width, num_seqs) + [
+            pltpu.VMEM((block_rows, width), dtype)
+        ]
+        # The conv cache, the last input, is updated in place.
+        aliases = {len(scalars) + len(row_args) + 6: 2}
+    outs = pl.pallas_call(
         kernel,
         out_shape=(
-            jax.ShapeDtypeStruct(
-                (hp, padded) if y_transposed else (padded, hp), xbc.dtype
-            ),
+            jax.ShapeDtypeStruct((hp, padded) if y_transposed else (padded, hp), dtype),
             jax.ShapeDtypeStruct((num_out_states, *state_shape), jnp.float32),
+            *conv_out,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=6,
+            num_scalar_prefetch=len(scalars),
             grid=(padded // block_rows,),
             in_specs=[
-                pl.BlockSpec((block_rows, width), lambda i, *_: (i, 0)),
+                *row_specs,
                 pl.BlockSpec((n_heads, block_rows), lambda i, *_: (0, i)),
                 pl.BlockSpec((n_heads, 1), lambda i, *_: (0, 0)),
                 pl.BlockSpec((1, 3 * n_heads), lambda i, *_: (0, 0)),
                 pl.BlockSpec((1, hp), lambda i, *_: (0, 0)),
                 pl.BlockSpec((3 * n_heads, hp), lambda i, *_: (0, 0)),
                 pl.BlockSpec(memory_space=pl.ANY),
+                *conv_specs,
             ],
             out_specs=(
                 pl.BlockSpec((hp, block_rows), lambda i, *_: (0, i))
                 if y_transposed
                 else pl.BlockSpec((block_rows, hp), lambda i, *_: (i, 0)),
                 pl.BlockSpec(memory_space=pl.ANY),
+                *conv_specs,
             ),
             scratch_shapes=[
                 pltpu.VMEM((n_groups, d_state, hp // n_groups), jnp.float32),
@@ -738,30 +971,26 @@ def ragged_ssd_pallas(
                 pltpu.VMEM((_OUT_RING, *state_shape), jnp.float32),
                 pltpu.SemaphoreType.DMA((_OUT_RING,)),
                 pltpu.SMEM((1,), jnp.int32),
+                *conv_scratch,
             ],
         ),
+        input_output_aliases=aliases,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
-            vmem_limit_bytes=ragged_ssd_vmem_bytes(
-                n_heads, head_dim, n_groups, d_state, chunk_size, block_rows
-            )
-            + _VMEM_HEADROOM_BYTES,
+            vmem_limit_bytes=vmem_bytes + _VMEM_HEADROOM_BYTES,
         ),
         interpret=interpret,
         name="ssd_ragged_pallas",
     )(
-        starts,
-        seq_dma.astype(jnp.int32),
-        seq_out,
-        chunk_lo,
-        chunk_hi,
-        dma_slot,
-        xbc_p,
+        *scalars,
+        *row_args,
         dt_t,
         A.astype(jnp.float32).reshape(n_heads, 1),
         jnp.tile(A.astype(jnp.float32), 3).reshape(1, 3 * n_heads),
         jnp.repeat(D.astype(jnp.float32), head_dim)[None, :],
         expand,
         state_cache,
+        *conv_args,
     )
-    return (y[:, :num_tokens].T if y_transposed else y[:num_tokens]), final
+    y = outs[0][:, :num_tokens].T if y_transposed else outs[0][:num_tokens]
+    return (y, *outs[1:])

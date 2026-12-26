@@ -22,6 +22,9 @@ import pytest
 
 from vllm_torchtpu.kernels.ssd_scan import (
     RAGGED_SSD_CHUNK_SIZE,
+    RaggedConvInput,
+    ragged_conv1d_pallas,
+    ragged_conv_ssd_supported,
     ragged_ssd_block_rows,
     ragged_ssd_fits_vmem,
     ragged_ssd_pallas,
@@ -253,3 +256,126 @@ def test_ragged_ssd_block_rows_shrinks_to_fit():
         ragged_ssd_vmem_bytes(32, 64, 4, 128, chunk, rows), 64 << 20
     )
     assert ragged_ssd_block_rows(128, 64, 8, 128, chunk, 64 << 20) is None
+
+
+@pytest.mark.parametrize(
+    "lens,num_tokens,chunk_size,block_rows,groups,bias,silu",
+    [
+        # decode rows, sequences crossing grid steps (the conv's carried rows),
+        # one shorter than the conv's window, padding rows after the last one
+        ([1, 1, 2, 150, 1, 200, 60], 512, 64, 128, 1, True, True),
+        # two groups' B and C, no bias, no activation
+        ([1, 2, 150, 1, 200, 60], 512, 64, 128, 2, False, False),
+        # the layers' chunk and steps
+        ([1, 1, 1, 700, 1500, 300], 4096, RAGGED_SSD_CHUNK_SIZE, 1024, 1, True, True),
+    ],
+)
+def test_ragged_ssd_runs_the_conv_bit_exactly(
+    lens, num_tokens, chunk_size, block_rows, groups, bias, silu
+):
+    """The scan with the conv in its grid steps against the conv kernel's rows
+    scanned: every output and the conv cache bit for bit."""
+    n_heads, head_dim, d_state, kernel_size = 8, 64, 128, 4
+    hp = n_heads * head_dim
+    width = hp + 2 * groups * d_state
+    x_offset = hp
+    c = _case(
+        len(lens) + num_tokens, lens, num_tokens, n_heads=n_heads, n_groups=groups
+    )
+    max_seqs = c["qsl"].shape[0] - 1
+    num_slots = max_seqs + 1
+    rng = np.random.default_rng(len(lens))
+    projected_t = jnp.asarray(
+        rng.standard_normal((x_offset + width + n_heads, num_tokens)), jnp.bfloat16
+    )
+    conv_state = jnp.asarray(
+        rng.standard_normal((kernel_size - 1, num_slots, width)), jnp.float32
+    )
+    weight = jnp.asarray(rng.standard_normal((kernel_size, width)) * 0.5, jnp.float32)
+    bias = jnp.asarray(rng.standard_normal(width) * 0.1, jnp.bfloat16) if bias else None
+    qsl = jnp.asarray(c["qsl"])
+    slots = jnp.asarray(c["slots"])
+    read = jnp.asarray(c["read_init"])
+    total = jnp.minimum(qsl[-1], num_tokens)
+    write = jnp.asarray(np.arange(max_seqs) < len(lens)) & (qsl[1:] <= total)
+    assert ragged_conv_ssd_supported(
+        n_heads,
+        head_dim,
+        groups,
+        d_state,
+        chunk_size,
+        block_rows,
+        num_tokens,
+        max_seqs,
+        1 << 62,
+    )
+    # A core too small for the scan and the conv together keeps them apart.
+    assert not ragged_conv_ssd_supported(
+        n_heads,
+        head_dim,
+        groups,
+        d_state,
+        chunk_size,
+        block_rows,
+        num_tokens,
+        max_seqs,
+        ragged_ssd_vmem_bytes(
+            n_heads, head_dim, groups, d_state, chunk_size, block_rows
+        )
+        + (4 << 20),
+    )
+    conv = RaggedConvInput(
+        projected_t=projected_t,
+        conv_state=conv_state,
+        weight=weight,
+        bias=bias,
+        state_slots=slots,
+        read_window=read,
+        write_window=write,
+        total_tokens=total,
+        x_offset=x_offset,
+        silu=silu,
+    )
+    xbc, ref_state = ragged_conv1d_pallas(
+        projected_t,
+        conv_state,
+        weight,
+        bias,
+        qsl,
+        slots,
+        read,
+        write,
+        total,
+        x_offset=x_offset,
+        dim=width,
+        silu=silu,
+        # Its own blocking (the mixer's conv steps are larger than the scan's).
+        block_tokens=min(2 * block_rows, num_tokens),
+        interpret=True,
+    )
+    args = (
+        jnp.asarray(c["dt"]),
+        jnp.asarray(c["A"]),
+        jnp.asarray(c["D"]),
+        jnp.asarray(_transposed(c["cache"])),
+        qsl,
+        jnp.asarray(c["num_valid"], jnp.int32),
+        slots,
+        read,
+    )
+    kw = dict(
+        n_heads=n_heads,
+        head_dim=head_dim,
+        n_groups=groups,
+        d_state=d_state,
+        num_out_states=max_seqs,
+        chunk_size=chunk_size,
+        block_rows=block_rows,
+        interpret=True,
+    )
+    ref_y, ref_finals = ragged_ssd_pallas(xbc, *args, **kw)
+    y, finals, state = ragged_ssd_pallas(None, *args, conv=conv, **kw)
+    np.testing.assert_array_equal(np.asarray(y), np.asarray(ref_y))
+    k = sum(1 for n in lens if n)  # final states written
+    np.testing.assert_array_equal(np.asarray(finals)[:k], np.asarray(ref_finals)[:k])
+    np.testing.assert_array_equal(np.asarray(state), np.asarray(ref_state))

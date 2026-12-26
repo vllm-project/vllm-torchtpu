@@ -37,6 +37,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 _LANES = 128
+# Channels per input tile of the conv: its width is whole tiles.
+CONV_LANES = _LANES
 # Rows of carried inputs above a block: one f32 sublane tile holds the
 # previous block's last K - 1 rows.
 _CARRY = 8
@@ -75,6 +77,12 @@ def _vmem_bytes(block_tokens: int, dim: int, num_seqs: int) -> int:
     rows = dim * (2 * block_tokens + _CARRY) * 4
     windows = 2 * num_seqs * _CARRY * dim * 4
     return io + rows + windows
+
+
+def conv_vmem_bytes(block_tokens: int, dim: int, num_seqs: int) -> int:
+    """VMEM of ``conv_block`` in a kernel that keeps its rows: the
+    double-buffered input blocks, the scratch and a bf16 copy of the rows."""
+    return _vmem_bytes(block_tokens, dim, num_seqs) - block_tokens * dim * 2
 
 
 def ragged_conv1d_block_tokens(
