@@ -2483,7 +2483,9 @@ def attend_and_merge(
     # kernel reading that layout.
     landed = (
         hp_out_landed()
+        and (exchange_async() or indexer is not None)  # the branch that takes it
         and kv_head_replicas > 1
+        and num_tokens % (kv_head_replicas * 8) == 0
         and row_split_run(
             hp_prefill_kernel_kwargs()["block_q"], num_tokens, kv_head_replicas
         ) == 8
