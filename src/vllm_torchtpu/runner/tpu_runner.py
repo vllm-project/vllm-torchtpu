@@ -3235,6 +3235,7 @@ class TPUModelRunner(GPUModelRunner):
         num_reqs: int,
         num_scheduled_tokens_per_req: np.ndarray,
         spec_decode_metadata: Any,
+        subst_indices: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> torch.Tensor:
         """Run deferred rejected-draft subtraction, substitution, and draft
         extraction as one compiled program; fall back to separate compiled
@@ -3242,9 +3243,12 @@ class TPUModelRunner(GPUModelRunner):
         """
         num_rejected, seq_idx, pos_idx = pending
         pre = self._pre_async_results
-        cur_np, pre_np = self._prepare_async_token_substitution_indices(
-            start_index, num_reqs, num_scheduled_tokens_per_req
-        )
+        if subst_indices is None:
+            cur_np, pre_np = self._prepare_async_token_substitution_indices(
+                start_index, num_reqs, num_scheduled_tokens_per_req
+            )
+        else:
+            cur_np, pre_np = subst_indices
         args = None
         key = None
         warm = self.__dict__.setdefault("_postfwd_warm_keys", set())
@@ -4584,6 +4588,14 @@ class TPUModelRunner(GPUModelRunner):
             request_distribution = combined_device[0:3]
             mamba_request_distribution = combined_device[3:6]
         assert request_distribution is not None
+        # Prepare token substitution indices once per chunk so fused
+        # post-forward prep and the returned tuple share them without
+        # redundant host work or double-counting hostdiet stats.
+        cur_input_indices, pre_next_tokens_indices = (
+            self._prepare_async_token_substitution_indices(
+                start_index, num_reqs, num_scheduled_tokens_per_req
+            )
+        )
         if postfwd_pending is not None:
             seq_lens = self._postfwd_fused_prepare(
                 seq_lens,
@@ -4592,6 +4604,7 @@ class TPUModelRunner(GPUModelRunner):
                 num_reqs,
                 num_scheduled_tokens_per_req,
                 spec_decode_metadata,
+                subst_indices=(cur_input_indices, pre_next_tokens_indices),
             )
 
         prefill_ckpt_offsets = None
@@ -4688,13 +4701,6 @@ class TPUModelRunner(GPUModelRunner):
                 tuple(token_mapping.tolist()),
                 set(self.input_batch.lora_id_to_lora_request.values()),
             )
-
-        # Prepare token substitution indices
-        cur_input_indices, pre_next_tokens_indices = (
-            self._prepare_async_token_substitution_indices(
-                start_index, num_reqs, num_scheduled_tokens_per_req
-            )
-        )
 
         self._collect_mamba_state_seed_copies(scheduler_output, start_index, num_reqs)
 

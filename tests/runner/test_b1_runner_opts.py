@@ -111,6 +111,7 @@ class TestGcWorker:
             assert gc_worker._W.scheduled == 1
         finally:
             gc_worker._reset_for_tests()
+            gc.unfreeze()
             gc.set_threshold(*saved_thresh)
 
     def test_sync_scheduling_leaves_gc_policy_off(self, monkeypatch):
@@ -137,6 +138,7 @@ class TestGcWorker:
             assert gc_worker._W.started is False
         finally:
             gc_worker._reset_for_tests()
+            gc.unfreeze()
             gc.set_threshold(*saved_thresh)
 
 

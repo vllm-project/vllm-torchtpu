@@ -26,10 +26,12 @@ the next collective. With ``VLLM_TPU_GC_WORKER=<N>`` enabled:
 * Untracks pure-int ``output_token_ids`` and ``prompt_token_ids`` lists of
   newly admitted requests from CPython's cyclic GC so large token buffers are
   not traversed on every scan.
-* Runs one lockstep ``gc.collect(2)`` every ``N`` steps from
-  ``TPUModelRunner.execute_model``'s ``async_scheduling`` branch (just before
-  ``_modify_prev_results()``) on the main thread so all ranks collect on the
-  exact same step and their pauses overlap.
+* Runs one lockstep ``gc.collect(2)`` every ``N`` steps on the main thread so
+  all ranks collect on the exact same step and their pauses overlap. Call sites
+  are ``TPUModelRunner.sample_tokens()`` (right before
+  ``_modify_prev_results()``),
+  ``TPUModelRunner._sample_tokens_pp_intermediate_stage()``, and
+  ``TPUWorker.execute_dummy_batch()``.
 
 Requires ``scheduler_config.async_scheduling``; under synchronous scheduling,
 ``start()`` logs a warning and returns ``None`` without installing callbacks or

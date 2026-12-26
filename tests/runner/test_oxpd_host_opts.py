@@ -77,6 +77,38 @@ def test_sampling_copy_full_1d_and_2d_fallback(monkeypatch):
     assert l6_fskip.S.n == 2
 
 
+def test_sampling_copy_full_install_is_idempotent(monkeypatch):
+    from vllm_torchtpu.runner.vllm_v1.worker import gpu_input_batch
+
+    orig_vendored = gpu_input_batch.copy_slice
+    monkeypatch.setattr(gpu_input_batch, "copy_slice", orig_vendored)
+    try:
+        from vllm.v1.worker import gpu_input_batch as upstream_gpu_input_batch
+
+        monkeypatch.setattr(
+            upstream_gpu_input_batch, "copy_slice", upstream_gpu_input_batch.copy_slice
+        )
+    except ImportError:
+        upstream_gpu_input_batch = None
+
+    monkeypatch.setenv("VLLM_TPU_SAMPLING_COPY_FULL", "1")
+    assert sampling_copy_full.install() is True
+    patched_once = gpu_input_batch.copy_slice
+    assert patched_once is not orig_vendored
+    assert getattr(patched_once, sampling_copy_full._MARK, False) is True
+
+    # Calling install() a second time must not double-wrap.
+    assert sampling_copy_full.install() is True
+    assert gpu_input_batch.copy_slice is patched_once
+    if upstream_gpu_input_batch is not None:
+        assert (
+            getattr(
+                upstream_gpu_input_batch.copy_slice, sampling_copy_full._MARK, False
+            )
+            is True
+        )
+
+
 def test_l6_fence_skip_off_and_on(monkeypatch):
     # Default OFF: never skips, still resets S.n.
     monkeypatch.delenv("VLLM_TPU_L6_FENCE_SKIP", raising=False)
