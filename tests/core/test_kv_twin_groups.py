@@ -29,6 +29,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+    MambaSpec,
     SlidingWindowSpec,
 )
 from vllm.v1.request import Request
@@ -537,12 +538,13 @@ def test_kv_twin_groups_container_mutation_tracking_and_idempotent_writes():
 
 
 def test_kv_twin_groups_partial_tail_block_caching(monkeypatch):
-    """Partial-tail block caching (block_size = 2 * hash_block_size, prompt
-    ending mid-block) must register entries for all twin groups so a subsequent
-    request gets the same prefix hit as with twins off."""
+    """Partial-tail block caching (block_size = 2 * hash_block_size under
+    DCP + Mamba align, prompt ending mid-block) must register entries for all
+    twin groups so a subsequent request gets the same prefix hit and events as
+    with twins off."""
     init_none_hash(sha256)
     hash_block_size = 16
-    block_size = 32
+    dcp_world_size = 2
 
     def _run_partial_tail(enable_twins: bool):
         orig_init = KVCacheManager.__init__
@@ -553,29 +555,42 @@ def test_kv_twin_groups_partial_tail_block_caching(monkeypatch):
                 kv_twin_groups.patch_kv_cache_manager_for_twins(_make_vllm_config(True))
                 is True
             )
+        attn_spec = FullAttentionSpec(
+            block_size=hash_block_size,
+            num_kv_heads=2,
+            head_size=64,
+            dtype=torch.bfloat16,
+            dcp_sharded=True,
+        )
+        mamba_spec = MambaSpec(
+            block_size=hash_block_size,
+            shapes=((1, 64),),
+            dtypes=(torch.float32,),
+            mamba_cache_mode="align",
+            page_size_padded=attn_spec.page_size_bytes,
+        )
         config = KVCacheConfig(
             num_blocks=64,
             kv_cache_tensors=[],
             kv_cache_groups=[
-                KVCacheGroupSpec(
-                    [f"full_{i}"],
-                    FullAttentionSpec(
-                        block_size=block_size,
-                        num_kv_heads=2,
-                        head_size=64,
-                        dtype=torch.bfloat16,
-                    ),
-                )
-                for i in range(3)
-            ],
+                KVCacheGroupSpec([f"full_{i}"], attn_spec) for i in range(3)
+            ]
+            + [KVCacheGroupSpec(["mamba_0"], mamba_spec)],
         )
         mgr = KVCacheManager(
             kv_cache_config=config,
             max_model_len=256,
-            scheduler_block_size=block_size,
+            scheduler_block_size=dcp_world_size * hash_block_size,
             hash_block_size=hash_block_size,
             enable_caching=True,
+            enable_kv_cache_events=True,
+            dcp_world_size=dcp_world_size,
         )
+        assert mgr.coordinator.enable_partial_hash_hits
+        assert mgr.coordinator.single_type_managers[0].block_size == (
+            dcp_world_size * hash_block_size
+        )
+
         hasher = get_request_block_hasher(hash_block_size, sha256)
         prompt = list(range(20))  # Ends mid-block (16 < 20 < 32).
 
@@ -589,8 +604,16 @@ def test_kv_twin_groups_partial_tail_block_caching(monkeypatch):
         )
         computed1, num_hit1 = mgr.get_computed_blocks(r1)[:2]
         assert num_hit1 == 0
-        assert mgr.allocate_slots(r1, len(prompt), num_hit1, computed1) is not None
+        # Prefill stopping at hash_block_size (16) then the remaining 4 tokens
+        # so the Mamba align group checkpoints at 16 and the FullAttention twin
+        # groups register their partial tail entry at 16 without changing
+        # num_cached_block.
+        assert mgr.allocate_slots(r1, hash_block_size, num_hit1, computed1) is not None
+        r1.num_computed_tokens = hash_block_size
+        mgr.new_step_starts()
+        assert mgr.allocate_slots(r1, len(prompt) - hash_block_size) is not None
         r1.num_computed_tokens = len(prompt)
+        events = mgr.take_events()
 
         mgr.new_step_starts()
         r2 = Request(
@@ -602,11 +625,12 @@ def test_kv_twin_groups_partial_tail_block_caching(monkeypatch):
         )
         computed2, num_hit2 = mgr.get_computed_blocks(r2)[:2]
         mgr.free(r1)
-        return num_hit2, getattr(mgr.coordinator, "_tpu_twins", None)
+        return num_hit2, events, getattr(mgr.coordinator, "_tpu_twins", None)
 
-    off_hit, off_tc = _run_partial_tail(False)
-    on_hit, on_tc = _run_partial_tail(True)
+    off_hit, off_events, off_tc = _run_partial_tail(False)
+    on_hit, on_events, on_tc = _run_partial_tail(True)
     assert off_tc is None
     assert on_tc is not None
     assert off_hit == hash_block_size
     assert on_hit == off_hit
+    assert on_events == off_events
