@@ -202,9 +202,9 @@ def _safe_temperatures(temperatures: torch.Tensor) -> torch.Tensor:
 def _gathered_candidates(
     owner: torch.nn.Module, hidden_states: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Every shard's exact top ``CANDIDATES_PER_SHARD`` as float32 logits and
-    int32 global ids, ``[B, tp_size * CANDIDATES_PER_SHARD]`` each, and the
-    greedy tokens ``[B, 1]``, from one all-gather across TP."""
+    """Every shard's exact top ``CANDIDATES_PER_SHARD`` logits (in the shard
+    logits' dtype) and int32 global ids, ``[B, tp_size * CANDIDATES_PER_SHARD]``
+    each, and the greedy tokens ``[B, 1]``, from one all-gather across TP."""
     rows = hidden_states.shape[0]
     logits, vocab_start, greedy_pair, tp_size = _prepare_shard_logits(
         owner, hidden_states
@@ -216,7 +216,12 @@ def _gathered_candidates(
         [cand_logits.to(torch.float32).view(torch.int32), cand_ids], dim=-1
     )
     gathered, greedy = _gather_with_greedy(payload, greedy_pair, tp_size)
-    all_logits = gathered[:, :, :num_cands].reshape(rows, -1).view(torch.float32)
+    all_logits = (
+        gathered[:, :, :num_cands]
+        .reshape(rows, -1)
+        .view(torch.float32)
+        .to(logits.dtype)
+    )
     all_ids = gathered[:, :, num_cands : 2 * num_cands].reshape(rows, -1)
     return all_logits, all_ids, greedy
 
@@ -253,7 +258,7 @@ def sample_topk_topp(
     """``TOPK_TOPP`` mode: sample from merged exact per-shard top candidates."""
     all_logits, all_ids, greedy = _gathered_candidates(owner, hidden_states)
     return _sample_candidates(
-        all_logits, all_ids, greedy, temperatures, top_k, top_p, u
+        all_logits.to(torch.float32), all_ids, greedy, temperatures, top_k, top_p, u
     )
 
 
@@ -266,11 +271,14 @@ def verify_candidate_width(tp_size: int, shard_vocab: int) -> int:
 def _keep_top_candidates(
     logits: torch.Tensor, ids: torch.Tensor, keep: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Each row's ``keep`` largest candidates (all of them if fewer)."""
-    if logits.shape[-1] <= keep:
-        return logits, ids
-    values, cols = torch.topk(logits, keep, dim=-1, sorted=False)
-    return values, torch.gather(ids, -1, cols)
+    """Each row's ``keep`` largest candidates (all of them if fewer), sorted
+    in descending order (ties: lower column first), as float32 logits.
+
+    ``logits`` stay in the shard logits' dtype: on TPU a bfloat16 top-k sorts
+    one packed (value, column) key, 2.6x faster than a float32 one.
+    """
+    values, cols = torch.topk(logits, min(keep, logits.shape[-1]), dim=-1)
+    return values.to(torch.float32), torch.gather(ids, -1, cols)
 
 
 def spec_verify_topk_topp(

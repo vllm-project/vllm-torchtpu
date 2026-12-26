@@ -1506,6 +1506,139 @@ def test_spec_verify_from_shards_samples_bonus_and_recovery_from_p(monkeypatch):
         assert tv < 0.06, float(tv)
 
 
+@pytest.mark.parametrize("rows", [64, 128])
+def test_keep_top_candidates_merges_bf16_shards_exactly(rows):
+    """The merge keeps the shard logits' dtype and returns the float32
+    merge's candidates, sorted descending. CPU's topk may order and cut bf16
+    ties differently from TPU, so ids are compared as a set, above the
+    128th value."""
+    gen = torch.Generator().manual_seed(rows)
+    logits = (torch.randn((rows, 32 * 128), generator=gen) * 2 + 12).bfloat16()
+    ids = torch.randperm(248320, generator=gen)[: 32 * 128].int().expand(rows, -1)
+    values, kept = distributed_sampling_ops._keep_top_candidates(logits, ids, 128)
+    cols = torch.sort(logits.float(), dim=-1, descending=True, stable=True).indices
+    expected_values = torch.gather(logits.float(), -1, cols[:, :128])
+    assert values.dtype == torch.float32
+    assert torch.equal(values, expected_values)
+    above = values > values[:, -1:]
+    expected_ids = torch.gather(ids, -1, cols[:, :128])
+    for row in range(rows):
+        assert set(kept[row][above[row]].tolist()) == set(
+            expected_ids[row][above[row]].tolist()
+        )
+
+
+def _reference_spec_verify(owner, hidden_states, bonus_rows, target_rows, c, u):
+    """`spec_verify_topk_topp` as float32 candidates in XLA TopK's order
+    (value descending, ties lower column first) masked by the bisection."""
+    from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
+
+    all_logits, all_ids, greedy = distributed_sampling_ops._gathered_candidates(
+        owner, hidden_states
+    )
+    all_logits = all_logits.float()
+    cols = torch.sort(all_logits, dim=-1, descending=True, stable=True).indices
+    cols = cols[:, : distributed_sampling_ops.CANDIDATES_PER_SHARD]
+    all_logits = torch.gather(all_logits, -1, cols)
+    all_ids = torch.gather(all_ids, -1, cols)
+    num_reqs, width = bonus_rows.shape[0], all_logits.shape[-1]
+    bonus = distributed_sampling_ops._sample_candidates(
+        all_logits[bonus_rows], all_ids[bonus_rows], greedy[bonus_rows],
+        c.req_temps, c.req_top_k, c.req_top_p, u[:num_reqs, :width],
+    ).view(-1)  # fmt: skip
+    request = c.segment_ids.clamp(min=0, max=num_reqs - 1)
+    return rs.random_rejection_sample_from_candidates(
+        c.draft, all_logits[target_rows], all_ids[target_rows],
+        greedy[target_rows].view(-1), c.num_draft, bonus, c.segment_ids,
+        c.group_indices, 3, c.req_temps[request], c.req_top_k[request],
+        c.req_top_p[request], u[num_reqs:, width], u[num_reqs:, :width],
+    )  # fmt: skip
+
+
+def _bucket_case(rows: int, vocab: int, full: torch.Tensor, gen: torch.Generator):
+    """A ``rows``-row verify bucket: rows // 4 request slots of 3 drafts and
+    a bonus row each, the last quarter of them padding (no drafts)."""
+    num_reqs = rows // 4
+    live = num_reqs - num_reqs // 4
+    num_draft = torch.tensor([3] * live + [0] * (num_reqs - live), dtype=torch.int32)
+    segment_ids = torch.full((rows,), num_reqs, dtype=torch.int64)
+    segment_ids[: 3 * live] = torch.arange(live).repeat_interleave(3)
+    group_indices = torch.zeros(rows, dtype=torch.int32)
+    group_indices[: 3 * live] = torch.arange(3).repeat(live).to(torch.int32)
+    target_rows = torch.zeros(rows, dtype=torch.int32)
+    target_rows[: 3 * live] = (
+        4 * torch.arange(live).repeat_interleave(3) + torch.arange(3).repeat(live)
+    ).to(torch.int32)
+    bonus_rows = (4 * torch.arange(num_reqs) + 3).to(torch.int32)
+    ranked = torch.argsort(full[target_rows.long()], dim=-1, descending=True)
+    draft = torch.randint(0, vocab, (rows,), generator=gen, dtype=torch.int32)
+    pick = torch.randint(0, 4, (rows,), generator=gen)
+    draft = torch.where(pick == 0, ranked[:, 0].to(torch.int32), draft)
+    draft = torch.where(pick == 1, ranked[:, 1].to(torch.int32), draft)
+    draft = torch.where(pick == 2, ranked[:, 2].to(torch.int32), draft)
+    draft[3 * live :] = -1
+    req_temps = torch.tensor([1.0, 1.0, 0.0, 0.7] * num_reqs)[:num_reqs, None]
+    req_top_k = torch.tensor([20, 20, 0, 5] * num_reqs, dtype=torch.int32)
+    req_top_p = torch.tensor([0.95, 0.95, 1.0, 1.0] * num_reqs)
+    return SimpleNamespace(
+        num_draft=num_draft,
+        segment_ids=segment_ids,
+        group_indices=group_indices,
+        draft=draft,
+        target_rows=target_rows,
+        bonus_rows=bonus_rows,
+        req_temps=req_temps,
+        req_top_k=req_top_k[:num_reqs, None],
+        req_top_p=req_top_p[:num_reqs, None],
+    )
+
+
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("rows", [64, 128])
+def test_spec_verify_from_shards_matches_float32_bisection_path(
+    seed, rows, monkeypatch
+):
+    """Shards past the two-stage threshold (4,200 columns): the verify output
+    equals the float32 merge + bisection masks on the same uniforms."""
+    vocab, hidden, tp_size = 4 * 4200, 16, 4
+    gen = torch.Generator().manual_seed(seed)
+    weight, owners = _shard_owners(vocab, hidden, tp_size, gen)
+    hidden_states = torch.randn((rows, hidden), generator=gen)
+    full = hidden_states @ weight.T
+    c = _bucket_case(rows, vocab, full, gen)
+    width = distributed_sampling_ops.verify_candidate_width(tp_size, vocab // tp_size)
+    num_reqs = c.bonus_rows.shape[0]
+    u = torch.rand((num_reqs + rows, width + 1), generator=gen)
+
+    def run(fn):
+        return _run_across_ranks(lambda r: fn(owners[r]), tp_size, monkeypatch)[0]
+
+    got = run(
+        lambda owner: distributed_sampling_ops.spec_verify_topk_topp(
+            owner,
+            hidden_states,
+            c.bonus_rows,
+            c.target_rows,
+            c.draft,
+            c.num_draft,
+            c.segment_ids,
+            c.group_indices,
+            3,
+            c.req_temps,
+            c.req_top_k,
+            c.req_top_p,
+            u,
+        )  # fmt: skip
+    )
+    expected = run(
+        lambda owner: _reference_spec_verify(
+            owner, hidden_states, c.bonus_rows, c.target_rows, c, u
+        )
+    )
+    assert torch.equal(got, expected)
+    assert (got[: num_reqs - num_reqs // 4, 0] >= 0).all()
+
+
 def test_verify_mode_supported_only_for_topk_topp_without_synthetic_rates():
     plain = SimpleNamespace(synthetic_mode=False)
     synthetic = SimpleNamespace(synthetic_mode=True)
