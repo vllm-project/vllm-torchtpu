@@ -158,6 +158,93 @@ def _mean_hc_streams(hidden_states: torch.Tensor) -> torch.Tensor:
     return (acc * (1.0 / len(streams))).to(hidden_states.dtype)
 
 
+_PINNED_ROUTER_GATE_CLASSES: dict[type, type] = {}
+_ROUTER_PIN_MIN_ROWS = 2048
+
+
+def _router_pin_spaces(
+    layer_idx: int,
+    *,
+    first_split: int | None,
+    split: int | None,
+    ced_boundary: int,
+) -> tuple[int, int]:
+    """Return baseline ``(h_space, w_space)`` in ``{-1, 0 (HBM), 1 (VMEM)}``.
+
+    Derived from the encoder stage boundaries rather than hard-coded layer
+    indices: head-final uses ``(VMEM, VMEM)``, interior encoder layers use
+    ``(HBM, VMEM)``, and middle/tail final layers use ``(VMEM, HBM)``.
+    """
+    if layer_idx >= ced_boundary:
+        return (-1, -1)
+    is_head_final = first_split is not None and layer_idx == first_split - 1
+    is_stage_final = (
+        split is not None and layer_idx == split - 1
+    ) or layer_idx == ced_boundary - 1
+    if is_head_final:
+        return (1, 1)
+    if is_stage_final:
+        return (1, 0)
+    return (0, 1)
+
+
+def _get_pinned_router_gate_cls(base_cls: type) -> type:
+    pinned = _PINNED_ROUTER_GATE_CLASSES.get(base_cls)
+    if pinned is not None:
+        return pinned
+
+    class _PinnedRouterGate(base_cls):  # type: ignore[valid-type, misc]
+        # Mirrors upstream vllm GateLinear.forward (unquantized path: input
+        # cast to weight dtype when out_dtype is set, linear/matmul, cast to
+        # out_dtype, return (output, None) when return_bias is True) while
+        # attaching numbering-independent XLA memory coloring hints on prefill.
+        def forward(self, x: torch.Tensor):
+            w = getattr(self, "weight", None)
+            if (
+                getattr(self, "bias", None) is None
+                and w is not None
+                and isinstance(w, torch.Tensor)
+                and w.ndim == 2
+                and w.shape[0] % 8 == 0
+                and w.shape[1] % 128 == 0
+                and x.ndim == 2
+            ):
+                x_in = (
+                    x.to(w.dtype)
+                    if (
+                        getattr(self, "out_dtype", None) is not None
+                        and getattr(self, "is_unquantized", True)
+                        and x.dtype != w.dtype
+                    )
+                    else x
+                )
+                x_pin, w_pin = torch.ops.pallas.dsv41_packed_fp8_pin_router_inputs(
+                    x_in,
+                    w,
+                    self._router_pin_h_space,
+                    self._router_pin_w_space,
+                    self._router_pin_min_rows,
+                )
+                if w_pin.shape[1] == x_pin.shape[-1]:
+                    output = torch.nn.functional.linear(x_pin, w_pin)
+                elif w_pin.shape[0] == x_pin.shape[-1]:
+                    output = torch.matmul(x_pin, w_pin)
+                else:
+                    return super().forward(x)
+                out_dtype = getattr(self, "out_dtype", None)
+                if out_dtype is not None and output.dtype != out_dtype:
+                    output = output.to(out_dtype)
+                return (
+                    output if not getattr(self, "return_bias", True) else (output, None)
+                )
+            return super().forward(x)
+
+    _PinnedRouterGate.__name__ = f"_PinnedRouter{base_cls.__name__}"
+    _PinnedRouterGate.__qualname__ = _PinnedRouterGate.__name__
+    _PINNED_ROUTER_GATE_CLASSES[base_cls] = _PinnedRouterGate
+    return _PinnedRouterGate
+
+
 class DeepseekV41DecoderLayer(upstream.DeepseekV4DecoderLayer):
     def __init__(self, vllm_config, prefix: str = "", **kwargs) -> None:
         layer_idx = upstream.extract_layer_index(prefix)
@@ -1587,12 +1674,55 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 self.end_layer - self._ced_boundary,
                 self._ced_window,
             )
+            self._install_router_input_pins()
         else:
             self.full_stage = DeepseekV41FullStage(
                 owner=self,
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.full_stage",
             )
+
+    def _install_router_input_pins(self) -> None:
+        """Install numbering-independent coloring hints on encoder layers."""
+        from vllm_torchtpu.models.vllm import vllm_model_wrapper_context
+
+        from .sparse_mqa_indexer import register_indexer_ops
+
+        if vllm_model_wrapper_context._vllm_model_wrapper_context is not None:
+            register_indexer_ops()
+        pinned = 0
+        split = self._engram_split_layer
+        for layer_idx in range(
+            self.start_layer, min(self._ced_boundary, self.end_layer)
+        ):
+            layer = self.layers[layer_idx]
+            attn = getattr(layer, "attn", None)
+            if attn is not None:
+                attn._pin_indexer_weights_hbm = split is not None and layer_idx < split
+            ffn = getattr(layer, "ffn", None)
+            gate = getattr(ffn, "gate", None)
+            if gate is None or not isinstance(gate, torch.nn.Module):
+                continue
+            h_space, w_space = _router_pin_spaces(
+                layer_idx,
+                first_split=self._engram_first_split_layer,
+                split=split,
+                ced_boundary=self._ced_boundary,
+            )
+            gate._router_pin_h_space = h_space
+            gate._router_pin_w_space = w_space
+            gate._router_pin_min_rows = _ROUTER_PIN_MIN_ROWS
+            gate.__class__ = _get_pinned_router_gate_cls(type(gate))
+            pinned += 1
+        logger.info(
+            "Encoder MoE router coloring hints installed on %d gates "
+            "(min_rows=%d, first_split=%s, split=%s, ced_boundary=%d)",
+            pinned,
+            _ROUTER_PIN_MIN_ROWS,
+            self._engram_first_split_layer,
+            self._engram_split_layer,
+            self._ced_boundary,
+        )
 
 
 class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
