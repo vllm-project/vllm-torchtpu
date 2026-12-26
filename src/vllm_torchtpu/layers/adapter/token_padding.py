@@ -24,9 +24,10 @@ _padding_suspended: bool = False
 
 # TODO(DRZDONG): move this state onto vLLM's `ForwardContext.is_padding` (the
 # runner slices that buffer before the forward and the compile marks dim 0
-# dynamic), and replace `padding_of_rows`'s save/replace/restore of the module
-# global with `override_forward_context`; done when the MoE layers read the
-# mask from the forward context.
+# dynamic), replace `padding_of_rows`'s save/replace/restore of the module
+# global with `override_forward_context`, and delete `suspend_padding_mask()`,
+# `is_padding_mask_suspended()`, and `_padding_suspended`; done when the MoE
+# layers read the mask from the forward context.
 @dataclass
 class TokenPaddingState:
     """Track token padding."""

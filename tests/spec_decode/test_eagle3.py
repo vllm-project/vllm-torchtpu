@@ -3457,16 +3457,6 @@ def test_forward_draft_suspends_target_padding_mask(
     state.update(valid, padded)
     token_padding.set_padding_state(state)
 
-    class _FakeDpGroup:
-        world_size = 1
-
-    monkeypatch.setattr(
-        "vllm.distributed.parallel_state.get_dp_group", lambda: _FakeDpGroup()
-    )
-    monkeypatch.setattr(
-        "vllm_torchtpu.distributed.pcp.get_pcp_group", lambda: _FakeDpGroup()
-    )
-
     local_rows = padded // tp_size
     weights = torch.full((local_rows, 2), 0.5, dtype=torch.float32)
     ids = torch.zeros((local_rows, 2), dtype=torch.int32)
@@ -3566,11 +3556,9 @@ def test_forward_draft_suspends_target_padding_mask(
 def test_run_mtp_fused_loop_suspends_target_padding_mask(monkeypatch):
     """_run_mtp_fused_loop suspends the active target TokenPaddingState and
     restores it afterward, including when the fused program raises."""
-    import vllm_torchtpu.envs as envs
     import vllm_torchtpu.spec_decode.eagle3 as e3
     from vllm_torchtpu.layers.adapter import token_padding
 
-    monkeypatch.setitem(vars(envs), "TPU_MOE_SKIP_PADDED_TOKENS", True)
     state = token_padding.TokenPaddingState.create(4, torch.device("cpu"))
     state.update(1, 4)
     token_padding.set_padding_state(state)
