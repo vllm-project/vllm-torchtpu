@@ -874,6 +874,11 @@ def _kernel(
     # A first-page shift may sit above a row's max: l can be below 1.
     mshift_t = mdot_t or msub_t
     mxu_mask_on = max_free and "mxumask" in precision
+    # Max-free 4-bit bodies of a ring-8 pair loop (`_pair_defers`): p @ v as
+    # one dot a page, chained, which the MXU sums in its result buffer (a w8
+    # pair pops 304 result vregs, not 528, and adds none). A default, not a
+    # precision lever: the same bits as one dot, checked on tpu7x only.
+    pv_pages = max_free and fp4 and pair and _pair_defers(ring)
     # K1 levers (`k1_levers`) of 4-bit max-free calls.
     k1_split = next(
         (int(x[5:]) for x in precision if x.startswith("split")), 0
@@ -1844,12 +1849,24 @@ def _kernel(
                     p = jnp.exp2(s - m_new)
                 l_cur = jnp.sum(p, axis=1, keepdims=True)
                 p_v = p * v_scale if fp4 else p
-                pv = jax.lax.dot_general(
-                    p_cast(p_v, v),
-                    v,
-                    (((1,), (0,)), ((), ())),
-                    preferred_element_type=jnp.float32,
-                )
+                if pv_pages:
+                    pv_in = p_cast(p_v, values[0])
+                    pv = None
+                    for j in range(width):
+                        pv_j = jax.lax.dot_general(
+                            pv_in[:, j * page_size : (j + 1) * page_size],
+                            values[j],
+                            (((1,), (0,)), ((), ())),
+                            preferred_element_type=jnp.float32,
+                        )
+                        pv = pv_j if pv is None else pv + pv_j
+                else:
+                    pv = jax.lax.dot_general(
+                        p_cast(p_v, v),
+                        v,
+                        (((1,), (0,)), ((), ())),
+                        preferred_element_type=jnp.float32,
+                    )
                 if k16_one:
                     k16_epilogue(single, l_cur, pv, part, rows_at)
                     continue
