@@ -729,6 +729,36 @@ def _dcp_attend(
     exchange = cand_exchange and cand_exchange_applies(
         candidates, block_tables, seq_lens, topk=topk, dcp=dcp
     )
+    num_tokens, head_dim = q.shape[0], q.shape[2]
+    num_q_heads = q.shape[1] if q_gathered else dcp * q.shape[1]
+    num_kv_heads = candidates.shape[1] // (2 * topk)
+    merge_to = None
+    if (
+        fused_merge
+        and not fold
+        and not merge_a2a
+        and fused_merge_applies(num_tokens, num_kv_heads, dcp, num_q_heads, scale_cache)
+    ):
+        merge_to = (axis, dcp // num_kv_heads)
+    # dcp_send_merge: the attention call sends the head blocks itself; not
+    # with the fused merge (dcp_fused_comms), which takes the step first.
+    send = (
+        merge_to is None
+        and not fold
+        and not merge_a2a
+        and scale_cache is not None
+        and msa_dcp_send_merge.applies(
+            num_tokens, num_q_heads, num_kv_heads, head_dim, dcp
+        )
+    )
+    # Sending calls of merged selections run whole tile sets a KV head; the
+    # padded rows hold no token and are dropped after the merge. The query
+    # rows are padded ahead of their gather, which then lands them padded.
+    rows = num_tokens
+    if send and exchange:
+        rows = _whole_set_rows(num_tokens, num_q_heads, num_kv_heads, head_dim, dcp)
+        if rows != num_tokens:
+            q = jnp.pad(q, ((0, rows - num_tokens), (0, 0), (0, 0)))
     cand_all = None
     if q_gathered:
         q_all = msa_fp4.rotate_queries_unless(q, q_rotated)
@@ -748,17 +778,6 @@ def _dcp_attend(
         q_all = parts.transpose(1, 0, 2, 3).reshape(q.shape[0], -1, q.shape[2])
     else:
         q_all = jax.lax.all_gather(q, axis, axis=1, tiled=True)
-    num_kv_heads = candidates.shape[1] // (2 * topk)
-    merge_to = None
-    if (
-        fused_merge
-        and not fold
-        and not merge_a2a
-        and fused_merge_applies(
-            q_all.shape[0], num_kv_heads, dcp, q_all.shape[1], scale_cache
-        )
-    ):
-        merge_to = (axis, dcp // num_kv_heads)
     attend = dict(
         sm_scale=sm_scale,
         rank=rank,
@@ -767,26 +786,6 @@ def _dcp_attend(
         interpret=interpret,
         merge_to=merge_to,
     )
-    # dcp_send_merge: the attention call sends the head blocks itself; not
-    # with the fused merge (dcp_fused_comms), which takes the step first.
-    send = (
-        merge_to is None
-        and not fold
-        and not merge_a2a
-        and scale_cache is not None
-        and msa_dcp_send_merge.applies(
-            q_all.shape[0], q_all.shape[1], num_kv_heads, q_all.shape[2], dcp
-        )
-    )
-    num_tokens = q_all.shape[0]
-    # Sending calls of merged selections run whole tile sets a KV head; the
-    # padded rows hold no token and are dropped after the merge.
-    if send and exchange:
-        rows = _whole_set_rows(
-            num_tokens, q_all.shape[1], num_kv_heads, q_all.shape[2], dcp
-        )
-        if rows != num_tokens:
-            q_all = jnp.pad(q_all, ((0, rows - num_tokens), (0, 0), (0, 0)))
     pairs = (
         send
         and msa_dcp_send_merge.pairs_apply(q_all.shape[0])
@@ -806,9 +805,9 @@ def _dcp_attend(
         selected = exchange_selection(
             candidates, rank, axis=axis, dcp=dcp, topk=topk, interpret=interpret
         )
-        if q_all.shape[0] != num_tokens:  # `_whole_set_rows`
+        if rows != num_tokens:
             selected = jnp.pad(
-                selected, ((0, q_all.shape[0] - num_tokens), (0, 0), (0, 0)),
+                selected, ((0, rows - num_tokens), (0, 0), (0, 0)),
                 constant_values=-1,
             )
         out, lse, *sent = msa_dcp.msa_attend_selected_dcp(
