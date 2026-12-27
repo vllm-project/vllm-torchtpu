@@ -963,6 +963,8 @@ PAIR_HEAD_GROUPS = 2
 # time (v7, 8 cores, us per call without -> with head: T48 15.05 -> 13.43,
 # T40 14.96 -> 13.26; T80 17.11 -> 20.07, T96 19.35 -> 22.40).
 PAIR_HEAD_MAX_ROWS = 48
+# Output slot rows up to which the pair's output is pinned to VMEM (decode).
+PAIR_VMEM_OUT_MAX_ROWS = 192
 
 
 def pair_head_columns(half: int, features: int = 8192, groups: int = 8):
@@ -1338,9 +1340,16 @@ def fused_output_projection_pair(
     group_depth = min(DEPTHS.group, groups - head_groups)
     head_args = (wa_head,) if staged else ()
     scratch = _pair_scratch(x, wa, wb, groups, group_depth, rows)
+    # At decode sizes the output stays in VMEM, where the next mHC seam reads
+    # it in place; left to XLA, it went to HBM and was copied back in first.
+    out_shape = (
+        pltpu.VMEM((slot, n), x.dtype)
+        if slot <= PAIR_VMEM_OUT_MAX_ROWS
+        else jax.ShapeDtypeStruct((slot, n), x.dtype)
+    )
     return pl.pallas_call(
         functools.partial(_pair_kernel, staged=staged, pairs=pairs),
-        out_shape=jax.ShapeDtypeStruct((slot, n), x.dtype),
+        out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=[pl.BlockSpec(memory_space=hbm)]
