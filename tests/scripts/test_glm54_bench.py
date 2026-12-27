@@ -22,16 +22,22 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-import aiohttp
 import numpy as np
 import pytest
-from aiohttp import web
 
-from scripts.glm54_bench import bench, million, steady
+from scripts.glm54_bench import million, steady
+
+
+@pytest.fixture
+def bench():
+    pytest.importorskip("aiohttp")
+    from scripts.glm54_bench import bench
+
+    return bench
 
 
 @pytest.mark.parametrize("mode", ["prefill", "decode"])
-def test_phase_order_and_counts(mode, tmp_path, monkeypatch):
+def test_phase_order_and_counts(bench, mode, tmp_path, monkeypatch):
     events = []
     calls = []
     prefill = mode == "prefill"
@@ -84,7 +90,7 @@ def test_phase_order_and_counts(mode, tmp_path, monkeypatch):
     assert "client_tok_s_chip" not in report["trials"][-1]["hot"]
 
 
-def test_prefill_output_len_override(tmp_path, monkeypatch):
+def test_prefill_output_len_override(bench, tmp_path, monkeypatch):
     seen_output_lens = []
 
     async def wave(session, rows, dp, phase, trial, output_len, hit):
@@ -106,7 +112,7 @@ def test_prefill_output_len_override(tmp_path, monkeypatch):
     assert seen_output_lens == [16, 16]
 
 
-def test_wait_for_all_engines():
+def test_wait_for_all_engines(bench):
     metrics = "\n".join(
         f'vllm:num_requests_{name}{{model_name="glm54",engine="{rank}"}} 0.0'
         for rank in range(4)
@@ -118,7 +124,10 @@ def test_wait_for_all_engines():
         bench.idle(metrics, 16)
 
 
-def test_token_stream_and_cache_guard():
+def test_token_stream_and_cache_guard(bench):
+    import aiohttp
+    from aiohttp import web
+
     sent = []
 
     async def handle(req):
