@@ -50,55 +50,43 @@ from typing import Any, cast
 
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.core.external_prefix_probe import ExternalPrefixProbe
+from vllm_torchtpu.additional_config_flags import (
+    PAW_CONNECTOR_WARMTH_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.core.pp_chunks import StepCostModel, chunk_pairs, step_limit
-from vllm_torchtpu.core.prefix_aware_scheduler import local_prefix_warmth
+from vllm_torchtpu.core.prefix_aware_scheduler import (
+    find_external_prefix_probe,
+    local_prefix_warmth,
+    probe_external_prefix_warmth,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
 SCHEDULER_CLS = "vllm_torchtpu.core.pp_chunk_scheduler.TpuPipelineChunkScheduler"
 
-# TPU_PP_WARM_FIRST: requests at the head of the waiting queue that are
-# ordered each step; a request's uncached prompt tokens are looked up again
-# once the last lookup is this old, so an eviction while it waits is seen.
-_WARM_FIRST_WINDOW = 128
+# Warm-first cache-aware admission: re-probe a request's uncached prompt tokens
+# once its cached lookup is this old, so evictions while waiting are observed.
 _WARM_FIRST_LOOKUP_TTL_S = 10.0
 _WARM_FIRST_LOG_INTERVAL_S = 60.0
 
 
 def uses_dynamic_chunks(vllm_config: Any) -> bool:
-    """Whether this configuration sizes pipeline chunks; the platform
-    installs the scheduler class only when it does."""
+    """Whether this configuration dynamically sizes pipeline chunks."""
     return (
         vllm_config is not None
         and vllm_config.parallel_config.pipeline_parallel_size > 1
         and vllm_config.scheduler_config.scheduler_cls == SCHEDULER_CLS
+        and bool(envs.TPU_PP_LONE_PROMPT_CHUNKS or envs.TPU_PP_EQUAL_COST_CHUNKS)
     )
 
 
 def _prefill_end(request: Any) -> int:
     return max(request.num_prompt_tokens, request.num_tokens - 1)
-
-
-def _host_tier(connector: Any) -> ExternalPrefixProbe | None:
-    """The scheduler-side connector that reports host-tier hits: the
-    connector itself or a member of a multi-connector; None without one."""
-    if connector is None:
-        return None
-    members = getattr(connector, "sub_connectors", None)
-    for member in [connector] if members is None else members:
-        if isinstance(member, ExternalPrefixProbe):
-            return member
-    return None
-
-
-def _started(request: Any) -> bool:
-    """Whether a waiting request resumes work: it holds computed tokens or
-    was preempted."""
-    return request.num_computed_tokens > 0 or request.num_preemptions > 0
 
 
 class TpuPipelineChunkScheduler(Scheduler):
@@ -119,11 +107,12 @@ class TpuPipelineChunkScheduler(Scheduler):
         super().__init__(*args, **kwargs)
         self._lone_prompt = envs.TPU_PP_LONE_PROMPT_CHUNKS
         self._equal_cost = envs.TPU_PP_EQUAL_COST_CHUNKS
+        connector_warmth = additional_config_bool(
+            self.vllm_config, PAW_CONNECTOR_WARMTH_KEY
+        )
         self._init_warm_first(
-            envs.TPU_PP_WARM_FIRST,
             float(envs.TPU_PP_WARM_FIRST_AGING),
-            envs.TPU_PP_WARM_FIRST_TIER,
-            int(envs.TPU_PP_WARM_FIRST_WINDOW),
+            connector_warmth,
         )
         self._cost: StepCostModel | None = None
         self._granularity: int | None = None
@@ -176,30 +165,23 @@ class TpuPipelineChunkScheduler(Scheduler):
 
     def _init_warm_first(
         self,
-        enabled: bool,
         aging: float,
-        tier: bool = False,
-        window: int = _WARM_FIRST_WINDOW,
+        connector_warmth: bool = False,
     ) -> None:
         if not math.isfinite(aging) or aging < 0:
             raise ValueError(
                 f"TPU_PP_WARM_FIRST_AGING must be finite and >= 0, got {aging}"
             )
-        if window == 0 or window < -1:
-            raise ValueError(
-                "TPU_PP_WARM_FIRST_WINDOW must be > 0 or -1 for unbounded, "
-                f"got {window}"
-            )
-        self._warm_first = enabled
         self._warm_first_aging = aging
-        self._warm_first_window: int | None = None if window == -1 else window
-        # The connector whose host pool counts as cached (TPU_PP_WARM_FIRST_TIER).
-        self._tier = _host_tier(self.connector) if enabled and tier else None
-        if enabled and tier and self._tier is None:
+        window = int(getattr(self, "cache_aware_window", 0) or 0)
+        self._tier = (
+            find_external_prefix_probe(self.connector) if connector_warmth else None
+        )
+        if window > 0 and connector_warmth and self._tier is None:
             logger.warning(
-                "Pipeline chunk scheduler: TPU_PP_WARM_FIRST_TIER is set but no "
-                "KV connector reports host-tier hits; only the local prefix "
-                "cache counts as cached."
+                "Pipeline chunk scheduler: %s is set but no KV connector "
+                "reports host-tier hits; only the local prefix cache counts.",
+                PAW_CONNECTOR_WARMTH_KEY,
             )
         self._wf_tier_hits = 0
         # Request id -> (uncached prompt tokens, monotonic time of the lookup).
@@ -209,47 +191,32 @@ class TpuPipelineChunkScheduler(Scheduler):
         self._wf_reorders = 0
         self._wf_lookups = 0
         self._wf_log_t = time.monotonic()
-        if enabled:
-            window_desc = (
-                "all"
-                if self._warm_first_window is None
-                else str(self._warm_first_window)
-            )
+        if window > 0:
             logger.info(
-                "Pipeline chunk scheduler: warm-first waiting order "
-                "(window %s, aging %g tokens/s, host tier %s)",
-                window_desc,
+                "Pipeline chunk scheduler: warm-first admission "
+                "(window %d, threshold %g, aging %g tokens/s, host tier %s)",
+                window,
+                float(getattr(self, "cache_aware_threshold", 0.0)),
                 aging,
                 "counted" if self._tier is not None else "not counted",
             )
 
-    def _tier_tokens(self, request: Any, local: int) -> int:
-        """Prompt tokens past the local hit that the host tier holds; 0, and
-        the tier no longer asked, once a lookup has failed."""
-        tier = self._tier
-        assert tier is not None
-        try:
-            return int(tier.peek_external_prefix_tokens(request, local))
-        except Exception:
-            logger.exception(
-                "Pipeline chunk scheduler: host-tier lookup failed; only the "
-                "local prefix cache counts as cached from now on."
-            )
-            self._tier = None
-            return 0
-
     def _uncached_tokens(self, request: Any, now: float) -> int:
-        """Prompt tokens of a fresh waiting request that miss the local
-        prefix cache (and, with TPU_PP_WARM_FIRST_TIER, the host tier), from a
-        lookup at most _WARM_FIRST_LOOKUP_TTL_S old."""
+        """Uncached prompt tokens for a waiting request, cached for TTL."""
         cached = self._uncached.get(request.request_id)
         if cached is not None and now - cached[1] < _WARM_FIRST_LOOKUP_TTL_S:
             return cached[0]
         warmth = self._prefix_warmth(request)
-        if self._tier is not None and not request.skip_reading_external_kv:
-            tier = self._tier_tokens(request, warmth)
-            tier = max(0, min(tier, request.get_max_cache_hit_length() - warmth))
-            if tier > 0:
+        if self._tier is not None:
+            tier, ok = probe_external_prefix_warmth(
+                self._tier,
+                request,
+                warmth,
+                log_prefix="Pipeline chunk scheduler",
+            )
+            if not ok:
+                self._tier = None
+            elif tier > 0:
                 self._wf_tier_hits += 1
                 warmth += tier
         uncached = max(request.num_tokens - warmth, 0)
@@ -257,50 +224,67 @@ class TpuPipelineChunkScheduler(Scheduler):
         self._wf_lookups += 1
         return uncached
 
-    def _order_waiting(self, now: float, now_mono: float | None = None) -> None:
-        """Orders the first TPU_PP_WARM_FIRST_WINDOW waiting requests warm first
-        (default 128; -1 scans the full waiting queue).
+    def _reorder_waiting_by_cached_prefix(self) -> None:
+        """Order plain waiting requests in the window by aged uncached tokens."""
+        self._order_waiting(time.time(), time.monotonic())
 
-        Requests that resume work (``_started``) stay at the head in their
-        order. The fresh ones follow, by uncached prompt tokens less
-        TPU_PP_WARM_FIRST_AGING tokens per second waited, then by arrival.
-        The aged key orders requests as arrival + uncached / rate does, so a
-        request with U uncached tokens is passed only by requests that arrive
-        less than U / rate seconds after it. ``running`` and
-        ``kv_holding_waiting``, which the base scheduler drains first, are
-        not touched; neither is the queue past the window.
-        """
+    def _order_waiting(self, now: float, now_mono: float | None = None) -> None:
+        """Reorder plain waiting slots in ``cache_aware_window`` by aged warmth."""
         queue = self.waiting
-        if self.policy != SchedulingPolicy.FCFS or len(queue) < 2:
+        window_size = int(getattr(self, "cache_aware_window", 0) or 0)
+        if (
+            window_size <= 0
+            or self.policy != SchedulingPolicy.FCFS
+            or len(queue) < 2
+            or self.kv_cache_manager.usage < self.cache_aware_threshold
+        ):
             return
         ttl_now = now if now_mono is None else now_mono
-        window = list(islice(queue, self._warm_first_window))
-        started = [r for r in window if _started(r)]
-        fresh = [r for r in window if not _started(r)]
+        head = list(islice(queue, window_size))
+        slots = [
+            i
+            for i, req in enumerate(head)
+            if req.status == RequestStatus.WAITING
+            and not req.num_computed_tokens
+            and not req.num_preemptions
+        ]
+        if len(slots) < 2:
+            self._uncached.clear()
+            return
         rate = self._warm_first_aging
         keys = {
-            r.request_id: (
-                self._uncached_tokens(r, ttl_now)
-                - rate * max(now - r.arrival_time, 0.0),
-                r.arrival_time,
+            i: (
+                self._uncached_tokens(head[i], ttl_now)
+                - rate * max(now - head[i].arrival_time, 0.0),
+                head[i].arrival_time,
+                i,
             )
-            for r in fresh
+            for i in slots
         }
-        # Keep the lookups of the requests still in the window only.
-        self._uncached = {req_id: self._uncached[req_id] for req_id in keys}
-        fresh.sort(key=lambda r: keys[r.request_id])
-        order = started + fresh
+        live_ids = {head[i].request_id for i in slots}
+        self._uncached = {
+            req_id: entry
+            for req_id, entry in self._uncached.items()
+            if req_id in live_ids
+        }
+        order = sorted(slots, key=lambda i: keys[i])
         self._wf_sorts += 1
-        if any(a is not b for a, b in zip(order, window)):
+        if order != slots:
             self._wf_reorders += 1
-            for _ in window:
+            reordered = list(head)
+            for slot, source in zip(slots, order):
+                reordered[slot] = head[source]
+            for _ in head:
                 queue.pop_request()
             # FCFSRequestQueue.prepend_requests reverses its argument.
-            queue.prepend_requests(reversed(order))
+            queue.prepend_requests(reversed(reordered))
+            head_req = reordered[0]
+        else:
+            head_req = head[0]
         now_m = time.monotonic() if now_mono is None else now_mono
         if now_m - self._wf_log_t >= _WARM_FIRST_LOG_INTERVAL_S:
             self._wf_log_t = now_m
-            head = order[0]
+            head_uncached = self._uncached.get(head_req.request_id)
             logger.info(
                 "Pipeline chunk scheduler warm-first: sorts=%d reordered=%d "
                 "lookups=%d tier_hits=%d waiting=%d head_uncached=%s",
@@ -309,12 +293,10 @@ class TpuPipelineChunkScheduler(Scheduler):
                 self._wf_lookups,
                 self._wf_tier_hits,
                 len(queue),
-                self._uncached[head.request_id][0] if not _started(head) else "started",
+                head_uncached[0] if head_uncached is not None else "started",
             )
 
     def schedule(self, throttle_prefills: bool = False):
-        if self._warm_first:
-            self._order_waiting(time.time(), time.monotonic())
         self._step_tokens = 0
         self._step_pairs = 0.0
         self._step_squares = 0.0

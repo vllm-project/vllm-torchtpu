@@ -11,21 +11,46 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU_PP_WARM_FIRST: the pipeline chunk scheduler's waiting order."""
+"""Warm-first cache-aware waiting order in TpuPipelineChunkScheduler."""
 
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import torch
+from vllm.config import (
+    CacheConfig,
+    DeviceConfig,
+    ModelConfig,
+    ParallelConfig,
+    SchedulerConfig,
+    VllmConfig,
+)
+from vllm.sampling_params import SamplingParams
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import (
+    get_request_block_hasher,
+    init_none_hash,
+)
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
-from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+)
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import Request, RequestStatus
+from vllm.v1.structured_output import StructuredOutputManager
 
 from vllm_torchtpu.core import pp_chunk_scheduler
 from vllm_torchtpu.core.pp_chunk_scheduler import TpuPipelineChunkScheduler
 
 # Prompt tokens a second an 8-stage pipeline prefill clears.
 PREFILL_RATE = 97_000.0
-_EMPTY_STEP = SimpleNamespace(total_num_scheduled_tokens=0)
+_DEFAULT_WINDOW = 128
+_MODEL = "facebook/opt-125m"
+_BLOCK_SIZE = 16
 
 
 class _Cache:
@@ -50,9 +75,11 @@ def _request(
     skip_cache: bool = False,
     skip_external: bool = False,
     hit_limit: int | None = None,
+    status: RequestStatus = RequestStatus.WAITING,
 ):
     request = SimpleNamespace(
         request_id=req_id,
+        status=status,
         num_tokens=num_tokens,
         num_prompt_tokens=num_tokens,
         num_computed_tokens=computed,
@@ -77,16 +104,19 @@ def _scheduler(
     requests=(),
     warmth=None,
     aging=0.0,
-    enabled=True,
+    window=_DEFAULT_WINDOW,
+    threshold=0.0,
+    usage=0.0,
     enable_caching=True,
     policy=SchedulingPolicy.FCFS,
     connector=None,
-    tier=False,
-    window=pp_chunk_scheduler._WARM_FIRST_WINDOW,
+    connector_warmth=False,
 ):
     scheduler = TpuPipelineChunkScheduler.__new__(TpuPipelineChunkScheduler)
     scheduler.connector = connector
-    scheduler._init_warm_first(enabled, aging, tier, window)
+    scheduler.cache_aware_window = window
+    scheduler.cache_aware_threshold = threshold
+    scheduler._init_warm_first(aging, connector_warmth)
     scheduler.policy = policy
     scheduler.waiting = FCFSRequestQueue()
     for request in requests:
@@ -95,7 +125,7 @@ def _scheduler(
     scheduler.running = []
     cache = _Cache(warmth or {})
     scheduler.kv_cache_manager = SimpleNamespace(
-        enable_caching=enable_caching, coordinator=cache
+        enable_caching=enable_caching, coordinator=cache, usage=usage
     )
     # schedule() state the warm-first order does not read.
     scheduler._lone_prompt = False
@@ -168,10 +198,7 @@ def test_a_cold_request_is_passed_only_by_requests_arriving_within_its_bound():
 
 def _drain(aging: float, horizon_s: float = 60.0, warm_per_s: int = 33):
     """Serves the queue head one request at a time at PREFILL_RATE, ordering
-    the waiting queue before each admission. A 100,000-token cold prompt
-    arrives at t=0 into a stream of 3,000-token warm requests at warm_per_s
-    (99,000 tokens/s, just above the prefill's rate) for horizon_s. Returns
-    the cold prompt's wait in seconds."""
+    the waiting queue before each admission."""
     arrivals = [(0.0, "cold", 100_000)]
     step = 1.0 / warm_per_s
     arrivals += [(i * step, f"w{i}", 3_000) for i in range(int(horizon_s * warm_per_s))]
@@ -194,20 +221,19 @@ def _drain(aging: float, horizon_s: float = 60.0, warm_per_s: int = 33):
 
 
 def test_aging_bounds_the_wait_of_a_cold_prompt_at_the_measured_prefill_rate():
-    # Warm first without aging starves the cold prompt while warm work keeps
-    # arriving; at 10,000 tokens/s it waits about its 10 s bound (9.7 s for
-    # the warm requests that may pass it, plus the backlog left at 97,000
-    # tokens/s).
     starved = _drain(aging=0.0)
     bounded = _drain(aging=10_000.0)
     assert starved > 55.0
     assert 9.0 < bounded <= 100_000 / 10_000 + 1.0
 
 
-def test_started_requests_keep_the_head_in_their_order():
+def test_non_plain_waiting_requests_keep_their_slots():
     resumed = _request("resumed", 60_000, 5.0, computed=6_400)
     preempted = _request("preempted", 80_000, 4.0, preemptions=1)
-    requests = [_request("cold", 100_000, 0.0), resumed, preempted]
+    blocked = _request(
+        "blocked", 70_000, 3.0, status=RequestStatus.WAITING_FOR_REMOTE_KVS
+    )
+    requests = [_request("cold", 100_000, 0.0), resumed, preempted, blocked]
     requests.append(_request("warm", 100_000, 6.0))
     scheduler, cache = _scheduler(requests, {"warm": 99_000})
     running = [_request("run_a", 100_000, 0.0, computed=3_200)]
@@ -216,9 +242,13 @@ def test_started_requests_keep_the_head_in_their_order():
     holding = _request("holding", 100_000, 0.0, computed=90_000)
     scheduler.kv_holding_waiting.add_request(holding)
     scheduler._order_waiting(now=7.0)
-    assert _ids(scheduler.waiting) == ["resumed", "preempted", "warm", "cold"]
-    # Running requests and kv_holding_waiting are untouched, and requests
-    # that resume work need no lookup.
+    assert _ids(scheduler.waiting) == [
+        "warm",
+        "resumed",
+        "preempted",
+        "blocked",
+        "cold",
+    ]
     assert [r.request_id for r in scheduler.running] == ["run_a", "run_b"]
     assert all(a is b for a, b in zip(scheduler.running, running))
     assert _ids(scheduler.kv_holding_waiting) == ["holding"]
@@ -226,17 +256,28 @@ def test_started_requests_keep_the_head_in_their_order():
 
 
 def test_only_the_window_is_ordered():
-    window = pp_chunk_scheduler._WARM_FIRST_WINDOW
-    # The window holds prompts from large to small; two tiny prompts sit
-    # past it.
+    window = _DEFAULT_WINDOW
     requests = [_request(f"r{i}", 200_000 - i * 100, float(i)) for i in range(window)]
     requests += [_request("tiny_a", 10, 1000.0), _request("tiny_b", 20, 1001.0)]
-    scheduler, cache = _scheduler(requests)
+    scheduler, cache = _scheduler(requests, window=window)
     scheduler._order_waiting(now=2000.0)
     ids = _ids(scheduler.waiting)
     assert ids[:window] == [f"r{i}" for i in reversed(range(window))]
     assert ids[window:] == ["tiny_a", "tiny_b"]
     assert cache.lookups == window
+
+
+def test_threshold_gates_reordering_by_kv_usage():
+    requests = [_request("cold", 100_000, 0.0), _request("warm", 100_000, 1.0)]
+    scheduler, cache = _scheduler(requests, {"warm": 99_000}, threshold=0.5, usage=0.4)
+    scheduler._order_waiting(now=2.0)
+    assert _ids(scheduler.waiting) == ["cold", "warm"]
+    assert cache.lookups == 0
+
+    scheduler.kv_cache_manager.usage = 0.5
+    scheduler._order_waiting(now=2.0)
+    assert _ids(scheduler.waiting) == ["warm", "cold"]
+    assert cache.lookups == 2
 
 
 def test_a_window_longer_than_the_queue_adds_and_drops_nothing():
@@ -247,21 +288,25 @@ def test_a_window_longer_than_the_queue_adds_and_drops_nothing():
     assert len(scheduler.waiting) == 2
 
 
-def test_empty_and_single_request_queues_are_left_alone():
+def test_empty_single_and_zero_window_queues_are_left_alone():
     scheduler, cache = _scheduler([])
     scheduler._order_waiting(now=1.0)
     assert len(scheduler.waiting) == 0
+
     scheduler, cache = _scheduler([_request("only", 100_000, 0.0)])
     scheduler._order_waiting(now=1.0)
     assert _ids(scheduler.waiting) == ["only"]
     assert cache.lookups == 0
     assert scheduler._wf_sorts == 0
 
+    requests = [_request("cold", 100_000, 0.0), _request("warm", 100_000, 1.0)]
+    scheduler, cache = _scheduler(requests, {"warm": 99_000}, window=0)
+    scheduler._order_waiting(now=2.0)
+    assert _ids(scheduler.waiting) == ["cold", "warm"]
+    assert cache.lookups == 0
+
 
 def test_cache_bypass_and_full_hits_count_as_the_base_scheduler_counts_them():
-    # A full hit leaves the last prompt token to compute; a request that skips
-    # the prefix cache is cold whatever the cache holds; caching off makes
-    # every prompt cold, so shorter prompts go first.
     requests = [
         _request("skip", 50_000, 0.0, skip_cache=True),
         _request("full", 50_000, 1.0),
@@ -286,7 +331,6 @@ def test_a_lookup_is_reused_until_it_is_stale():
     scheduler._order_waiting(now=1.0)
     assert _ids(scheduler.waiting) == ["a", "b"]
     assert cache.lookups == 2
-    # "a" loses its prefix and "b" gains one; within the TTL the order holds.
     cache.warmth = {"a": 0, "b": 99_000}
     scheduler._order_waiting(now=5.0)
     assert cache.lookups == 2
@@ -318,75 +362,15 @@ def test_a_priority_queue_is_left_alone():
     assert cache.lookups == 0
 
 
-def test_schedule_orders_the_queue_before_the_base_scan():
-    requests = [_request("cold", 100_000, 0.0), _request("warm", 100_000, 1.0)]
-    scheduler, _ = _scheduler(requests, {"warm": 99_000})
-    seen = []
-
-    def base_schedule(self, throttle_prefills=False):
-        seen.append(_ids(self.waiting))
-        return _EMPTY_STEP
-
-    with patch.object(Scheduler, "schedule", base_schedule):
-        scheduler.schedule()
-    assert seen == [["warm", "cold"]]
-
-
-def test_off_by_default_keeps_first_come_first_served(monkeypatch):
-    monkeypatch.delenv("TPU_PP_WARM_FIRST", raising=False)
-    assert pp_chunk_scheduler.envs.TPU_PP_WARM_FIRST is False
-    requests = [_request("cold", 100_000, 0.0), _request("warm", 100_000, 1.0)]
-    scheduler, cache = _scheduler(requests, {"warm": 99_000}, enabled=False)
-    with patch.object(Scheduler, "schedule", return_value=_EMPTY_STEP):
-        scheduler.schedule()
-    assert _ids(scheduler.waiting) == ["cold", "warm"]
-    assert cache.lookups == 0
-
-
 @pytest.mark.parametrize("bad_aging", [-1.0, float("nan"), float("inf")])
 def test_invalid_aging_rate_is_refused(monkeypatch, bad_aging):
     scheduler = TpuPipelineChunkScheduler.__new__(TpuPipelineChunkScheduler)
     scheduler.connector = None
     with pytest.raises(ValueError, match="TPU_PP_WARM_FIRST_AGING"):
-        scheduler._init_warm_first(True, bad_aging)
+        scheduler._init_warm_first(bad_aging)
     monkeypatch.setenv("TPU_PP_WARM_FIRST_AGING", str(bad_aging))
     with pytest.raises(ValueError, match="TPU_PP_WARM_FIRST_AGING"):
         _ = pp_chunk_scheduler.envs.TPU_PP_WARM_FIRST_AGING
-
-
-def test_warm_first_window_default_positive_unbounded_and_validation(monkeypatch):
-    monkeypatch.delenv("TPU_PP_WARM_FIRST_WINDOW", raising=False)
-    assert (
-        pp_chunk_scheduler.envs.TPU_PP_WARM_FIRST_WINDOW
-        == pp_chunk_scheduler._WARM_FIRST_WINDOW
-    )
-
-    reqs = [_request(f"c{i}", 100_000, float(i)) for i in range(150)]
-    reqs.append(_request("warm_tail", 100_000, 151.0))
-    warmth = {"warm_tail": 98_000}
-
-    s_def, _ = _scheduler(reqs, warmth)
-    assert s_def._warm_first_window == pp_chunk_scheduler._WARM_FIRST_WINDOW
-    s_def._order_waiting(now=200.0)
-    assert _ids(s_def.waiting)[-1] == "warm_tail"
-
-    s_256, _ = _scheduler(reqs, warmth, window=256)
-    s_256._order_waiting(now=200.0)
-    assert _ids(s_256.waiting)[0] == "warm_tail"
-
-    big = [_request(f"c{i}", 100_000, float(i)) for i in range(300)]
-    big.append(_request("late_warm", 100_000, 301.0))
-    s_all, _ = _scheduler(big, {"late_warm": 99_000}, window=-1)
-    assert s_all._warm_first_window is None
-    s_all._order_waiting(now=310.0)
-    assert _ids(s_all.waiting)[0] == "late_warm"
-    assert len(s_all.waiting) == 301
-
-    bad = TpuPipelineChunkScheduler.__new__(TpuPipelineChunkScheduler)
-    bad.connector = None
-    for invalid_window in (0, -2):
-        with pytest.raises(ValueError, match="TPU_PP_WARM_FIRST_WINDOW"):
-            bad._init_warm_first(True, 0.0, False, invalid_window)
 
 
 def test_hbm_warm_tier_held_and_cold_prompts_arriving_together():
@@ -400,7 +384,6 @@ def test_hbm_warm_tier_held_and_cold_prompts_arriving_together():
             return tier_hits.get(request.request_id, 0)
 
     facade = _TierConnector()
-    # A multi-connector whose first member (the P/D connector) has no host tier.
     multi = SimpleNamespace(sub_connectors=[SimpleNamespace(), facade])
 
     def requests():
@@ -415,14 +398,17 @@ def test_hbm_warm_tier_held_and_cold_prompts_arriving_together():
             )
         ]
 
-    on, _ = _scheduler(requests(), {"hbm": 64_000}, connector=multi, tier=True)
+    on, _ = _scheduler(
+        requests(), {"hbm": 64_000}, connector=multi, connector_warmth=True
+    )
     on._order_waiting(now=1.0)
-    off, _ = _scheduler(requests(), {"hbm": 64_000}, connector=multi, tier=False)
+    off, _ = _scheduler(
+        requests(), {"hbm": 64_000}, connector=multi, connector_warmth=False
+    )
     off._order_waiting(now=1.0)
 
     assert on._tier is facade
     assert ("hbm", 64_000) in probed
-    # Uncached: hbm 4,000 (64,000 HBM + 32,000 tier), tier 7,200, rest 100,000.
     assert _ids(on.waiting) == ["hbm", "tier", "cold", "stateless", "pending"]
     assert {rid: on._uncached[rid][0] for rid in on._uncached} == {
         "cold": 100_000,
@@ -432,7 +418,6 @@ def test_hbm_warm_tier_held_and_cold_prompts_arriving_together():
         "hbm": 4_000,
     }
     assert on._wf_tier_hits == 2
-    # Without the tier only the HBM hit counts: tier sorts with the cold ones.
     assert _ids(off.waiting) == ["hbm", "cold", "stateless", "tier", "pending"]
     assert off._uncached["hbm"][0] == 36_000
 
@@ -444,7 +429,7 @@ def test_tier_lookup_failure_latches_off_gracefully():
 
     reqs = [_request("cold", 100_000, 0.0), _request("warm", 100_000, 0.1)]
     scheduler, _ = _scheduler(
-        reqs, {"warm": 90_000}, connector=_BrokenTier(), tier=True
+        reqs, {"warm": 90_000}, connector=_BrokenTier(), connector_warmth=True
     )
     scheduler._order_waiting(now=1.0)
     assert scheduler._tier is None
@@ -464,7 +449,7 @@ def test_tier_respects_skip_external_kv_and_clamps_to_max_hit_length():
         _request("capped", 100_000, 0.1, hit_limit=70_000),
     ]
     scheduler, _ = _scheduler(
-        reqs, {"capped": 20_000}, connector=_TierConnector(), tier=True
+        reqs, {"capped": 20_000}, connector=_TierConnector(), connector_warmth=True
     )
     scheduler._order_waiting(now=1.0)
     assert probed == ["capped"]
@@ -475,7 +460,7 @@ def test_tier_respects_skip_external_kv_and_clamps_to_max_hit_length():
 def test_tier_flag_without_capable_connector_falls_back_to_local_cache():
     reqs = [_request("cold", 100_000, 0.0), _request("warm", 100_000, 0.1)]
     scheduler, _ = _scheduler(
-        reqs, {"warm": 90_000}, connector=SimpleNamespace(), tier=True
+        reqs, {"warm": 90_000}, connector=SimpleNamespace(), connector_warmth=True
     )
     assert scheduler._tier is None
     scheduler._order_waiting(now=1.0)
@@ -498,3 +483,137 @@ def test_prefix_warmth_lookup_failure_treats_requests_as_cold():
         "first": 100_000,
         "second": 100_000,
     }
+
+
+@pytest.fixture(scope="module")
+def _real_model_config():
+    return ModelConfig(model=_MODEL, dtype="float16", seed=42, max_model_len=2048)
+
+
+def _build_real_scheduler(
+    model_config: ModelConfig,
+    *,
+    num_blocks: int = 32,
+    max_num_seqs: int = 1,
+    max_num_batched_tokens: int = 128,
+    cache_aware_admission_window: int = 16,
+    cache_aware_admission_threshold: float = 0.0,
+    additional_config: dict | None = None,
+):
+    vllm_config = VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=max_num_batched_tokens,
+            max_model_len=2048,
+            enable_chunked_prefill=True,
+            is_encoder_decoder=False,
+            watermark=0.0,
+            async_scheduling=False,
+            policy="fcfs",
+            cache_aware_admission_window=cache_aware_admission_window,
+            cache_aware_admission_threshold=cache_aware_admission_threshold,
+        ),
+        model_config=model_config,
+        cache_config=CacheConfig(
+            block_size=_BLOCK_SIZE,
+            gpu_memory_utilization=0.9,
+            cache_dtype="auto",
+            enable_prefix_caching=True,
+        ),
+        parallel_config=ParallelConfig(),
+        device_config=DeviceConfig(device="cpu"),
+        additional_config=additional_config or {},
+    )
+    groups = [
+        KVCacheGroupSpec(
+            ["layer0"],
+            FullAttentionSpec(
+                block_size=_BLOCK_SIZE,
+                num_kv_heads=1,
+                head_size=64,
+                dtype=torch.float16,
+            ),
+        )
+    ]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+    )
+    vllm_config.cache_config.num_gpu_blocks = num_blocks
+    register_all_kvcache_specs(vllm_config)
+    scheduler = TpuPipelineChunkScheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+        block_size=_BLOCK_SIZE,
+    )
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(_BLOCK_SIZE, sha256)
+    return scheduler, hasher
+
+
+def _make_real_request(
+    req_id: str, prompt: list[int], hasher, *, arrival_time: float
+) -> Request:
+    params = SamplingParams(max_tokens=1, ignore_eos=True)
+    params.update_from_generation_config({}, 2)
+    req = Request(
+        req_id,
+        prompt,
+        params,
+        None,
+        block_hasher=hasher,
+        arrival_time=arrival_time,
+    )
+    return req
+
+
+def test_real_scheduler_uses_aged_override_once_with_cache_aware_window(
+    _real_model_config, monkeypatch
+):
+    monkeypatch.setenv("TPU_PP_WARM_FIRST_AGING", "10.0")
+    scheduler, hasher = _build_real_scheduler(
+        _real_model_config,
+        max_num_seqs=1,
+        max_num_batched_tokens=128,
+        cache_aware_admission_window=16,
+        cache_aware_admission_threshold=0.0,
+    )
+    # Seed the prefix cache with a 48-token prompt and finish it so its blocks
+    # remain cached in the local prefix cache.
+    shared_prompt = list(range(100, 148))
+    seed = _make_real_request("seed", shared_prompt, hasher, arrival_time=0.0)
+    scheduler.add_request(seed)
+    out = scheduler.schedule()
+    assert list(out.num_scheduled_tokens) == ["seed"]
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=["seed"],
+            sampled_token_ids=[[2]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[None],
+        ),
+    )
+
+    # An aged cold request (48 uncached tokens, arrived at t=0) vs a freshly
+    # arrived cached request (1 uncached token, arrived at t=100). At aging=10
+    # tokens/s the cold request's bound is 4.8s, so it must stay ahead of the
+    # cached request (a base _reorder_waiting_by_cached_prefix pass would have
+    # wrongly promoted the cached request ahead of it).
+    cold = _make_real_request(
+        "cold_aged", list(range(500, 548)), hasher, arrival_time=0.0
+    )
+    warm = _make_real_request("warm_new", shared_prompt, hasher, arrival_time=100.0)
+    scheduler.add_request(cold)
+    scheduler.add_request(warm)
+
+    with (
+        patch.object(pp_chunk_scheduler.time, "time", return_value=100.0),
+        patch.object(pp_chunk_scheduler.time, "monotonic", return_value=100.0),
+    ):
+        step = scheduler.schedule()
+    assert list(step.num_scheduled_tokens) == ["cold_aged"]
+    assert scheduler._wf_sorts == 1

@@ -46,12 +46,7 @@ _FULL_ATTENTION_LAYER_TYPES = [
 # KV transfer connectors that register each stage's own layers: the
 # disaggregation connector with the stage's peer, the offloading connector
 # with the offload controller.
-_RAIDEN_CONNECTORS = (
-    *RAIDEN_PD_CONNECTOR_NAMES,
-    "TPURaidenOffloadingConnector",
-    # Qwen4Exp's model-owned subclass of TPURaidenConnector.
-    "Qwen4ExpRaidenConnector",
-)
+_RAIDEN_CONNECTORS = (*RAIDEN_PD_CONNECTOR_NAMES, "TPURaidenOffloadingConnector")
 
 
 def _non_raiden_connectors(kv_transfer_config: Any) -> list[str]:

@@ -398,3 +398,18 @@ def test_connector_probe_failure_disables_probe():
     s._paw_probe = _Broken()
     assert s._prefix_warmth(r1) == 100
     assert s._paw_probe is None
+
+
+def test_init_finds_probe_inside_multi_connector():
+    probe = _Probe({})
+    multi = SimpleNamespace(sub_connectors=[object(), probe])
+
+    def base_init(self, *args, **kwargs):
+        self.connector = multi
+        self.vllm_config = SimpleNamespace(
+            additional_config={"paw_connector_warmth": True}
+        )
+
+    with patch.object(AsyncScheduler, "__init__", base_init):
+        s = PrefixAwareScheduler()
+    assert s._paw_probe is probe

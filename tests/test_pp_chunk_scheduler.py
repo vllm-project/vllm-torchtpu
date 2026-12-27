@@ -61,7 +61,7 @@ def _scheduler(
     scheduler = TpuPipelineChunkScheduler.__new__(TpuPipelineChunkScheduler)
     scheduler._lone_prompt = lone_prompt
     scheduler._equal_cost = equal_cost
-    scheduler._init_warm_first(False, 0.0)
+    scheduler._init_warm_first(0.0)
     scheduler._cost = cost
     scheduler._granularity = cost.granularity if cost is not None else granularity
     scheduler._schedule = cost.schedule if cost is not None else schedule
@@ -400,12 +400,17 @@ def _config(pp=8, cls=SCHEDULER_CLS):
     )
 
 
-def test_uses_dynamic_chunks_follows_the_installed_scheduler_class():
+def test_uses_dynamic_chunks_follows_the_installed_scheduler_class(monkeypatch):
+    monkeypatch.setattr(pp_chunk_scheduler.envs, "TPU_PP_LONE_PROMPT_CHUNKS", True)
+    monkeypatch.setattr(pp_chunk_scheduler.envs, "TPU_PP_EQUAL_COST_CHUNKS", True)
     assert uses_dynamic_chunks(_config())
     assert not uses_dynamic_chunks(_config(pp=1))
     assert not uses_dynamic_chunks(_config(cls=None))
     assert not uses_dynamic_chunks(_config(cls="other.Scheduler"))
     assert not uses_dynamic_chunks(None)
+    monkeypatch.setattr(pp_chunk_scheduler.envs, "TPU_PP_LONE_PROMPT_CHUNKS", False)
+    monkeypatch.setattr(pp_chunk_scheduler.envs, "TPU_PP_EQUAL_COST_CHUNKS", False)
+    assert not uses_dynamic_chunks(_config())
 
 
 class _Executor:
