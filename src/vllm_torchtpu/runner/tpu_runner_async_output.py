@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -126,6 +127,12 @@ class AsyncTPUCopyState:
     logprobs_max_cols: int | None = None
     # Device sources of `logprobs`, kept alive until the copy lands.
     _logprobs_tpu: list[LogprobsTensors] | None = None
+    # When enabled via additional_config["tpu_serialize_copy_wait"], only one
+    # thread (main thread or async-output thread) synchronizes the copy event.
+    serialize_wait: bool = False
+    _wait_lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False
+    )
 
     @classmethod
     def from_device_chunks(
@@ -134,6 +141,7 @@ class AsyncTPUCopyState:
         chunk_real_lens: list[int],
         logprobs: list[LogprobsChunk] | None = None,
         logprobs_max_cols: int | None = None,
+        serialize_wait: bool = False,
     ) -> "AsyncTPUCopyState":
         assert len(chunks_tpu) == len(chunk_real_lens) and len(chunks_tpu) > 0
         chunks_cpu = [t.to("cpu", non_blocking=True) for t in chunks_tpu]
@@ -159,6 +167,7 @@ class AsyncTPUCopyState:
             logprobs=logprobs or None,
             logprobs_max_cols=logprobs_max_cols if logprobs else None,
             _logprobs_tpu=logprobs_tpu,
+            serialize_wait=serialize_wait,
         )
 
     def fence_pending_device_work(self) -> None:
@@ -173,6 +182,14 @@ class AsyncTPUCopyState:
     def wait(self) -> None:
         if self.completed:
             return
+        if not self.serialize_wait:
+            self._wait()
+            return
+        with self._wait_lock:
+            if not self.completed:
+                self._wait()
+
+    def _wait(self) -> None:
         self.copy_ready_event.synchronize()
         self.chunks_tpu = None
         self._logprobs_tpu = None

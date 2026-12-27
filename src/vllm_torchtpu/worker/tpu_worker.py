@@ -63,6 +63,7 @@ from vllm_torchtpu.distributed.tpu_mp_multihost import rendezvous_store
 from vllm_torchtpu.layers.adapter import moe_routing_counts
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import gc_worker
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.tpu_info import pci_ordered_device
@@ -1011,10 +1012,11 @@ class TPUWorker(WorkerBase):
                 runner.max_num_blocks_per_req,
                 use_max_model_len=True,
             )
-            return
-        # Single DP-EP pairing entry: all target dummy forwards, then all draft
-        # dummy forwards, in the runner that owns the state.
-        runner._run_dp_idle_pairing(bucket, target_num_chunks)
+        else:
+            # Single DP-EP pairing entry: all target dummy forwards, then all draft
+            # dummy forwards, in the runner that owns the state.
+            runner._run_dp_idle_pairing(bucket, target_num_chunks)
+        gc_worker.step_wait()
 
     def profile(
         self,
@@ -1207,6 +1209,7 @@ class TPUWorker(WorkerBase):
         # executables, KV bookkeeping); freezing it keeps a gen-2 collection
         # from scanning those objects mid-step.
         freeze_gc_heap()
+        gc_worker.start(self)
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
         pin_opts = cpu_pinning.options(self.vllm_config)

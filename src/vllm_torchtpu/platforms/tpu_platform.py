@@ -1284,10 +1284,13 @@ class TpuPlatform(Platform):
             additional_config_flags.MOE_PACKED_DISPATCH_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
             additional_config_flags.EMIT_PLACEMENT_KEY,
+            additional_config_flags.GC_WORKER_KEY,
+            additional_config_flags.SERIALIZE_COPY_WAIT_KEY,
             additional_config_flags.STAGE3_PARK_SEND_REGISTRATION_KEY,
             additional_config_flags.NEWREQ_BLKARR_KEY,
         ):
             additional_config_flags.additional_config_bool(vllm_config, key)
+        additional_config_flags.stage_timing_mode(vllm_config)
         # Likewise for a non-bool CPU pinning or deferred KV connector value.
         cpu_pinning.enabled(vllm_config)
         additional_config_flags.defer_kv_connector_init_enabled(vllm_config)
