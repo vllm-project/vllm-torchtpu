@@ -78,6 +78,10 @@ class _Armed:
     # Row reduce-scatter op (TPU_MINIMAX_M3_SP_QRS, TPU_MINIMAX_M3_SP_HIER_RS
     # or TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES), or None.
     rs_op: Any = None
+    # When rs_op is qar_reduce_scatter: its layout table and minimum rows
+    # (kernels that fold that reduce-scatter in, `qrs_armed_for`).
+    qrs_tab: np.ndarray | None = None
+    qrs_min_rows: int = 0
     # Small 32- or 16-bit all-gather op (TPU_TP_PALLAS_SMALL_ALL_GATHER), or None.
     gather_op: Any = None
     # Its group forms over the DCP groups' lanes (`tp_group_exchange`): the
@@ -170,11 +174,12 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
 
     def _route(x, rank, no_f4=False):
         rows, hidden = x.shape
+        mode = rh_rows_mode(rows, rh_mode)
         rh_min = rh_min_rows if rh_tab is not None else 0
         # Static per bucket: decided at trace time inside the op. Buckets the
         # int8 RH modes take above the byte cap (rh_max_rows) go before qar.
         if (qar_tab is not None and 0 < qar_min_rows <= rows
-                and not rh_extended(rows, hidden, n, rh_min, rh_max_rows, rh_mode)):
+                and not rh_extended(rows, hidden, n, rh_min, rh_max_rows, mode)):
             if rows not in _QAR_TRACED:
                 # JAX trace time (once per bucket), not the torch forward.
                 _QAR_TRACED.add(rows)
@@ -184,26 +189,25 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
         qdq = 0 < qdq_min_rows <= rows
         if qdq:
             x = _qdq(x)
-        padded = rh_pad_rows(rows, hidden, n, rh_min, rh_max_rows, rh_mode) if rh_pad_q else 0
+        padded = rh_pad_rows(rows, hidden, n, rh_min, rh_max_rows, mode) if rh_pad_q else 0
         if padded:
             if rows not in _RH_PAD_TRACED:
                 _RH_PAD_TRACED.add(rows)
                 logger.warning("tp_all_reduce: tp_all_reduce_rh %s on [%d, %d] padded to %d rows"
-                               " (TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q)", rh_mode, rows, hidden, padded)
+                               " (TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q)", mode, rows, hidden, padded)
             xp = jnp.pad(x, ((0, padded - rows), (0, 0)))
-            out = rh_ar.all_reduce(xp, rank, rh_tab, rh_mode, rh_parts)[:rows]
-        elif rh_applies(rows, hidden, n, rh_min, rh_max_rows, rh_mode):
+            out = rh_ar.all_reduce(xp, rank, rh_tab, mode, rh_parts)[:rows]
+        elif rh_applies(rows, hidden, n, rh_min, rh_max_rows, mode):
             if (rows not in _RH_EXT_TRACED
                     and (rows * hidden * 2 > kernel.MAX_VIEW_BYTES
                          or (qar_tab is not None and 0 < qar_min_rows <= rows))
-                    and rh_extended(rows, hidden, n, rh_min, rh_max_rows, rh_mode)):
+                    and rh_extended(rows, hidden, n, rh_min, rh_max_rows, mode)):
                 _RH_EXT_TRACED.add(rows)
                 logger.warning("tp_all_reduce: tp_all_reduce_rh %s lowered for [%d, %d]"
                                " (qar or byte-cap range, TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS)",
-                               rh_mode, rows, hidden)
+                               mode, rows, hidden)
             # Its own range (up to the kernel's VMEM cap), independent of the
             # flat kernel's byte cap.
-            mode = rh_mode
             if not no_f4 and 0 < f4_min_rows <= rows and rh_ar.f4_supported(rows):
                 mode = f4_codec
                 if rows not in _RH_F4_TRACED:
@@ -227,6 +231,31 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
         return _qdq(out) if qdq else out
 
     return body
+
+
+def _parse_mode_rows(spec: str) -> tuple[tuple[str, int, int], ...]:
+    out = []
+    for item in filter(None, (t.strip() for t in spec.split(";"))):
+        mode, _, span = item.partition("@")
+        lo, _, hi = span.partition("-")
+        if (mode not in rh_ar.Q_MODES or not lo.isdigit() or not hi.isdigit()
+                or int(lo) > int(hi)):
+            raise ValueError(f"TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS: bad item {item!r}"
+                             f" (want <{'|'.join(rh_ar.Q_MODES)}>@<lo>-<hi>)")
+        out.append((mode, int(lo), int(hi)))
+    return tuple(out)
+
+
+def rh_rows_mode(rows: int, rh_mode: str) -> str:
+    """The RH mode an all-reduce of `rows` rows takes: an int8 op's
+    TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS range holding rows names another
+    int8 mode; else (and for non-int8 ops, such as the draft's) rh_mode."""
+    if rh_mode not in rh_ar.Q_MODES:
+        return rh_mode
+    for mode, lo, hi in _parse_mode_rows(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS):
+        if lo <= rows <= hi:
+            return mode
+    return rh_mode
 
 
 def rh_applies(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: int = 0,
@@ -385,6 +414,12 @@ def _qar_devices(mesh) -> list[_ChipCore]:
         [(d.id, d.coords[:2], d.core_on_chip) for d in out],
     )
     return out
+
+
+def chip_cores(mesh) -> list[_ChipCore]:
+    """`_qar_devices`, for kernels outside this module that lay out their
+    transfers over the armed op's mesh."""
+    return _qar_devices(mesh)
 
 
 def _hier_table(mesh, n: int, hidden: int) -> np.ndarray | None:
@@ -759,10 +794,48 @@ def _make_group_op(mesh, stride: int, gather: bool):
     return op
 
 
+def _make_lane_op(mesh, lane: int):
+    """(local [m, wl], shared [m, ws], rank) -> (local_all [lane, m, wl],
+    shared_all [n, m, ws]) (`kernel.lane_gather`)."""
+    axis = mesh.axis_names[0]
+    n = int(mesh.size)
+    specs = (P(axis), P(axis), P(axis))
+    sharded = jax.shard_map(
+        lambda loc, sh, rank: kernel.lane_gather(loc, sh, rank, n, lane),
+        mesh=mesh,
+        in_specs=specs,
+        out_specs=(P(axis), P(axis)),
+        check_vma=False,
+    )
+
+    def fn(loc: jax.Array, sh: jax.Array, rank: jax.Array) -> tuple[jax.Array, jax.Array]:
+        args = (loc, sh, rank)
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, sp)) for a, sp in zip(args, specs))
+        )
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        f"pallas::tp_lane_gather_l{lane}",
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=(P(axis), P(axis)),
+    )
+    op.register_fake(
+        lambda loc, sh, rank: (
+            loc.new_empty((lane, *loc.shape)),
+            sh.new_empty((n, *sh.shape)),
+        )
+    )
+    return op
+
+
 def _group_selftest(ops, rank: torch.Tensor, mesh_index: int, n: int, stride: int,
                     device) -> bool:
     """Whether the group ops move every member's distinct blocks to the right
-    rank and slot."""
+    rank and slot (and the lane gather, ``ops[2]``, every lane mate's local
+    block and every rank's shared one)."""
     g, rows = n // stride, 64
     a, b = divmod(mesh_index, stride)
     vals = np.arange(n * g * rows, dtype=np.float32).reshape(n, g, rows, 1)
@@ -775,8 +848,18 @@ def _group_selftest(ops, rank: torch.Tensor, mesh_index: int, n: int, stride: in
         gathered, exchanged = gathered.cpu().numpy(), exchanged.cpu().numpy()
         gathered16 = ops[0](vals16[mesh_index, 0].to(device), rank).float().cpu()
         exchanged16 = ops[1](vals16[mesh_index].to(device), rank).float().cpu()
+        lane16 = _bf16_selftest_values((n, 16, 3 * 128))
+        loc, sh = (
+            t.float().cpu()
+            for t in ops[2](
+                lane16[mesh_index, :, :256].contiguous().to(device),
+                lane16[mesh_index, :, 256:].contiguous().to(device),
+                rank,
+            )
+        )
     finally:
         faulthandler.cancel_dump_traceback_later()
+    mates = range(a * stride, (a + 1) * stride)
     want_gather = np.concatenate([vals[m, 0] for m in members])
     want_exchange = np.stack([vals[m, a] for m in members]).reshape(exchanged.shape)
     want_gather16 = torch.cat([vals16[m, 0] for m in members]).float()
@@ -786,6 +869,8 @@ def _group_selftest(ops, rank: torch.Tensor, mesh_index: int, n: int, stride: in
         and np.array_equal(exchanged, want_exchange)
         and torch.equal(gathered16, want_gather16)
         and torch.equal(exchanged16, want_exchange16.reshape(exchanged16.shape))
+        and torch.equal(loc, lane16[list(mates), :, :256].float())
+        and torch.equal(sh, lane16[:, :, 256:].float())
     )
 
 
@@ -897,6 +982,28 @@ def collective_flags(libtpu_args: str) -> dict[str, str]:
     return found
 
 
+def _rh_mode_rows_selftest(op, rank, n: int, hidden: int, device):
+    """Self-test the first row count each TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS
+    range sends to its mode, routed as `_body` routes it (with an int8
+    RH_MODE this also parses the spec at arm time)."""
+    rh_min = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0)
+    rh_max = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0)
+    for mode, lo, hi in _parse_mode_rows(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS):
+        rows = next((r for r in range(-(-lo // 8) * 8, hi + 1, 8)
+                     if rh_applies(r, hidden, n, rh_min, rh_max, mode)
+                     and rh_ar.q_supported(r, mode)), None)
+        if rows is None:
+            logger.warning("tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS %s@%d-%d"
+                           " unused: no RH row count there takes mode %s", mode, lo, hi, mode)
+            continue
+        seen = _gather(_qar_selftest(op, rank, n, hidden, device, rows))
+        if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= 0.03:
+            raise RuntimeError(f"tp_all_reduce_rh: {mode}@{lo}-{hi} self-test failed: {seen}")
+        logger.info("tp_all_reduce_rh: mode %s on %d..%d rows (TPU_TP_PALLAS_ALL_REDUCE_RH_"
+                    "MODE_ROWS); self-test at %d rows passed: rel %s", mode, lo, hi, rows,
+                    [round(r["rel"], 5) for r in seen])
+
+
 def arm(hidden: int, device: torch.device) -> bool:
     """Route the TP group's small bf16 all-reduces through the kernel; returns
     whether it armed. Collective over the TP group."""
@@ -974,11 +1081,19 @@ def arm(hidden: int, device: torch.device) -> bool:
             logger.info(
                 "tp_all_reduce: recursive-halving kernel (mode %s, %d parts) on Pallas"
                 " all-reduces of >= %d rows (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, up to"
-                " %d B); self-test at %d rows passed: rel %s",
+                " %d B); self-test at %d rows (mode %s there) passed: rel %s",
                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE, envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS,
                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, kernel.MAX_VIEW_BYTES, rh_rows,
+                rh_rows_mode(rh_rows, envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE),
                 [round(r["rel"], 5) for r in seen],
             )
+            if quantized:
+                _rh_mode_rows_selftest(op, rank, n, hidden, device)
+            elif envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS:
+                logger.warning("tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS=%r unused:"
+                               " RH_MODE %s is not an int8 mode",
+                               envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS,
+                               envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE)
             ext = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS
             if envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE == "bf16":
                 ext = min(ext, RH_EXT_BF16_MAX_ROWS) // 8 * 8
@@ -1048,6 +1163,7 @@ def arm(hidden: int, device: torch.device) -> bool:
             qdq_min_rows,
         )
     rs_op = None
+    qrs_tab, qrs_min_rows = None, 0
     if envs.TPU_MINIMAX_M3_SP_QRS:
         rs_min = envs.TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS
         test_rows = max(-(-rs_min // 8) * 8, 8 * qrs.TILE)
@@ -1062,6 +1178,7 @@ def arm(hidden: int, device: torch.device) -> bool:
             seen = _gather(_qrs_selftest(rs_op, rank, n, hidden, device, test_rows))
             if max(r["rel"] for r in seen) >= 0.03:
                 raise RuntimeError(f"qar_reduce_scatter: self-test failed: {seen}")
+            qrs_tab, qrs_min_rows = qrs.layout_table(_qar_devices(mesh)), rs_min
             logger.info(
                 "tp_reduce_scatter: qar_reduce_scatter (int8 ICI payload) on SP row"
                 " reduce-scatters of >= %d rows (TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS);"
@@ -1134,6 +1251,7 @@ def arm(hidden: int, device: torch.device) -> bool:
                 group_ops = (
                     _make_group_op(mesh, stride, True),
                     _make_group_op(mesh, stride, False),
+                    _make_lane_op(mesh, stride),
                 )
                 ok = _group_selftest(group_ops, rank, mesh_index, n, stride, device)
                 if not all(_gather(ok)):
@@ -1176,6 +1294,8 @@ def arm(hidden: int, device: torch.device) -> bool:
         rank=rank,
         rank_ordered=rank_ordered,
         rs_op=rs_op,
+        qrs_tab=qrs_tab,
+        qrs_min_rows=qrs_min_rows,
         gather_op=gather_op,
         group_stride=group_stride,
         group_ops=group_ops,
@@ -1369,9 +1489,9 @@ def flat_sums(op_args: tuple, rows: int, hidden: int) -> bool:
     mesh, max_bytes, direct_rows, qdq_min_rows, qar_min_rows, hier_tab, rh_tab = (
         op_args[:7]
     )
-    rh_mode = (op_args[7] if len(op_args) > 7 else None) or (
+    rh_mode = rh_rows_mode(rows, (op_args[7] if len(op_args) > 7 else None) or (
         envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
-    )
+    ))
     n = int(mesh.size)
     rh_min = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0) if rh_tab is not None else 0
     rh_max = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0)
@@ -1422,11 +1542,50 @@ def tp_group_exchange(
     return out.view(x.shape)
 
 
+def tp_lane_gather(
+    local: torch.Tensor, shared: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """The armed lane gather (`kernel.lane_gather`): ``local [m, wl]`` of the
+    TP ranks of this rank's lane (the DCP group: the ``stride`` consecutive
+    ranks from ``rank // stride * stride``) as ``[stride, m, wl]`` and
+    ``shared [m, ws]`` of every TP rank as ``[n, m, ws]``, in rank order, by
+    one barrier round. None when no group op is armed or the blocks do not
+    fit it (the caller takes its all-gather)."""
+    armed = _ARMED
+    if armed is None or armed.group_ops is None or local.dtype != shared.dtype:
+        return None
+    rows, view = local.shape[0], kernel.gather_view(1, local.element_size())
+    if (
+        view is None
+        or shared.shape[0] != rows
+        or rows % view[0]
+        or local.shape[1] % view[1]
+        or shared.shape[1] % view[1]
+        or (local.numel() + shared.numel()) * local.element_size()
+        > _SMALL_GATHER_MAX_BYTES
+    ):
+        return None
+    return armed.group_ops[2](local.contiguous(), shared.contiguous(), armed.rank)
+
+
 def reduce_body(armed: _Armed):
     """The armed op's per-device all-reduce of (x, rank), for use under
     shard_map over `armed.mesh`: for kernels that fold this all-reduce in
     (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR)."""
     return _op_body(*armed.op_args)
+
+
+def qrs_armed_for(ranks, rows: int, hidden: int) -> _Armed | None:
+    """The armed op's record when its row reduce-scatter op is
+    qar_reduce_scatter for the group of `ranks` and takes a [rows, hidden]
+    reduce-scatter (`qrs_applies`), else None: for kernels that fold that
+    reduce-scatter in and must give the same rows."""
+    armed = armed_for(ranks)
+    if armed is None or armed.qrs_tab is None:
+        return None
+    if not qrs_applies(rows, hidden, armed.qrs_min_rows):
+        return None
+    return armed
 
 
 def armed_for(ranks) -> _Armed | None:

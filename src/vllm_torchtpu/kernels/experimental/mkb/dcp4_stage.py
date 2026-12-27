@@ -11,9 +11,10 @@ head, `TPU_MINIMAX_M3_MSA_DECODE_ONE_CALL`), then the bf16 reduce-scatter of
 the partials. This call runs the steps between the indexer and the
 reduce-scatter:
 
-1. barrier with the peers; remote DMAs of this rank's query heads and packed
-   candidates into every peer's slot ``[rank]`` start at once (the query heads
-   first: they do not depend on the indexer);
+1. barrier with the peers; remote DMAs of this rank's packed candidates and
+   query heads into every peer's slot ``[rank]`` start at once (the
+   candidates first: the selection waits for them, the query heads only the
+   attention);
 2. the merge kernel's body over the gathered candidates, each KV head's page
    keys of the selection this rank holds (`msa_dcp._attend_selected`'s
    integer arithmetic) and the work list kernel's body (`_work_list_kernel`);
@@ -105,14 +106,28 @@ def eligible(
 
 
 def _merge_body(num_tokens: int):
-    """The candidate merge kernel `msa_dcp.merge_head_candidates` runs on
-    `num_tokens` rows, its row block and the rows padded to whole blocks
-    (zeros, as there)."""
-    block_t = min(msa_dcp._MERGE_BLOCK_TOKENS, -(-num_tokens // 8) * 8)
-    padded = -(-num_tokens // block_t) * block_t
-    if block_t % msa_dcp._TRANSPOSED_ROWS == 0:
-        return msa_dcp._merge_kernel_t, block_t, padded
-    return msa_dcp._merge_kernel, block_t, padded
+    """The candidate merge's row block and the rows padded to whole blocks
+    (zeros; their picks are never read) for `num_tokens` rows. Always the
+    transposed body (`msa_dcp._merge_ranks_t`) on whole 128-row tiles: the
+    lane-reduction body (`msa_dcp._merge_kernel`, which
+    `merge_head_candidates` takes below 128 rows and at 192) compiles to
+    ~7.4k-9.2k bundles at 16-192 rows against 1.3k / 1.9k for the transposed
+    one at 128 / 256 rows (tpu7x), and both pick the same blocks."""
+    rows = -(-num_tokens // msa_dcp._TRANSPOSED_ROWS) * msa_dcp._TRANSPOSED_ROWS
+    block_t = min(msa_dcp._MERGE_BLOCK_TOKENS, rows)
+    padded = -(-rows // block_t) * block_t
+    return block_t, padded
+
+
+def _cand_pack(num_tokens: int, width: int) -> tuple[int, int]:
+    """How the stage packs its ``[T, width]`` f32 candidates for the
+    exchange: ``(pieces, rows)``, the rows ``[j * rows, (j + 1) * rows)`` side
+    by side as lane block ``j`` of a ``[rows, pieces * width]`` buffer.
+    ``width`` 64 (2 KV heads, topk 16) fills half of each 128-lane tile row,
+    so sent as is half of the copied bytes are tile padding."""
+    pieces = 128 // width if width < 128 and 128 % width == 0 else 1
+    rows = -(-num_tokens // pieces)
+    return pieces, -(-rows // 8) * 8
 
 
 def _block(ref, block_shape, index):
@@ -130,7 +145,7 @@ def _block(ref, block_shape, index):
 
 
 def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
-          barrier_sem=None):
+          barrier_sem=None, q_gathered=False):
     """The stage body (refs as `_call` hands them). `barrier_sem`: a parent
     kernel's own REGULAR semaphore for the entry barrier (MKB: barrier counts
     are fungible, so a stage must not share the call's barrier semaphore
@@ -147,12 +162,13 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
         ins_, (had_ref, merged_ref), refs = refs[:8], refs[8:10], refs[10:]
         (out_ref, lse_ref), refs = refs[:2], refs[2:]
         common, refs = refs[:12], refs[12:]
-        xchg, scratch = refs[:6], refs[6:]
+        xchg, scratch = refs[:4], refs[4:]
         refs = (*ins_, out_ref, lse_ref, *common, *scratch)
     else:
         xchg = had_ref = merged_ref = None
     (
         q_ref,  # [Hl, T, D] this rank's rotated query heads, head-major
+        # (`q_gathered`: [dcp Hl, T, D], the group's, in HBM)
         cand_ref,  # [T, G * 2 * topk] f32 packed candidates
         local_page_ref,  # [T, 1]
         local_limit_ref,  # [T, 1]
@@ -163,7 +179,7 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
         out_ref,  # [G * Hg, T, D]
         lse_ref,  # [G, tiles, 1, Hg * Bq]
         q_all,  # [dcp Hl, T, D]
-        cand_all,  # [dcp, T, G * 2 * topk]
+        cand_all,  # [dcp, rows, pieces * G * 2 * topk] packed (`_cand_pack`)
         sel_ref,  # [T, G * topk] i32
         selected_ref,  # [G, T, topk] i32 this rank's page keys
         rows_ref,  # [G * tiles, Bq * topk] i32
@@ -173,10 +189,16 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
         offset_s,  # SMEM [1]
         send_sem,  # DMA [2, dcp]
         recv_sem,  # DMA [2, dcp]
-        local_sem,  # DMA [1]
+        local_sem,  # DMA [2]: the work list, the gathered query heads
     ), scratch = refs[:22], refs[22:]
     num_tokens = q_ref.shape[1]
-    num_heads = q_ref.shape[0]  # Hl
+    num_heads = q_ref.shape[0] // (dcp if q_gathered else 1)  # Hl
+    q_copy = None
+    if q_gathered:
+        # Into VMEM under the barrier and the selection; the attention is the
+        # first reader. Taken from VMEM, XLA copied it in ahead of the call.
+        q_copy = pltpu.make_async_copy(q_ref, q_all, local_sem.at[1])
+        q_copy.start()
     block_q = parts.block_q
     me = rank_ref[0]
     shift = dcp.bit_length() - 1
@@ -193,7 +215,7 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
             interpret,
         )
 
-    # 1. Every rank is in the call; its query heads go out first.
+    # 1. Every rank is in the call; its candidates go out first.
     if not interpret and not local:
         barrier = barrier_sem if barrier_sem is not None else pltpu.get_barrier_semaphore()
         for k in peers:
@@ -203,101 +225,157 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
                 device_id_type=pl.DeviceIdType.MESH,
             )
         pl.semaphore_wait(barrier, dcp - 1)
+    # This rank's candidates packed (`_cand_pack`) into its own slot, which
+    # goes out to every peer's slot ``[me]``; they go out before the query
+    # heads, which the attention needs only after the selection.
+    width = cand_ref.shape[1]
+    pieces, pk_rows = _cand_pack(num_tokens, width)
+    if pieces * pk_rows > num_tokens:
+        cand_all[me] = jnp.zeros(cand_all.shape[1:], cand_all.dtype)
+    for j in range(pieces):
+        n = min(pk_rows, num_tokens - j * pk_rows)
+        if n > 0:
+            cand_all[me, :n, j * width : (j + 1) * width] = cand_ref[
+                j * pk_rows : j * pk_rows + n
+            ]
+    for k in peers:
+        remote(cand_all.at[me], cand_all.at[me], _CAND, k).start()
     mine = pl.ds(pl.multiple_of(me * num_heads, num_heads), num_heads)
-    for k in peers:
-        remote(q_ref, q_all.at[mine], _Q, k).start()
-    own_rows = pl.ds(0, num_tokens)
-    for k in peers:
-        remote(cand_ref, cand_all.at[me, own_rows], _CAND, k).start()
-    # Under the gathers: this rank's own slots and the call's scalars.
-    q_all[mine] = q_ref[...]
-    cand_all[me, own_rows] = cand_ref[...]
-    merge_kernel, merge_rows, merge_padded = _merge_body(num_tokens)
-    if merge_padded > num_tokens:
-        cand_all[:, num_tokens:] = jnp.zeros(
-            (dcp, merge_padded - num_tokens, cand_all.shape[2]), cand_all.dtype
-        )
+    if not q_gathered:
+        for k in peers:
+            remote(q_ref, q_all.at[mine], _Q, k).start()
+    # Under the gathers: this rank's own slot and the call's scalars.
+    if not q_gathered:
+        q_all[mine] = q_ref[...]
+    merge_rows, merge_padded = _merge_body(num_tokens)
     heads_s[0] = jnp.int32(0)
     heads_s[1] = jnp.int32(0)
     offset_s[0] = jnp.int32(0)
     for k in peers:
-        msa_dcp_fused._wait(cand_all.at[0, own_rows], recv_sem.at[_CAND, k])
+        msa_dcp_fused._wait(cand_all.at[0], recv_sem.at[_CAND, k])
 
     # 2. The selection, this rank's page keys of it, the work list.
+    ranks = []
+    for r in range(dcp):
+        packed = cand_all[r].T  # [pieces * width, pk_rows]
+        cols = [packed[j * width : (j + 1) * width] for j in range(pieces)]
+        if pieces * pk_rows < merge_padded:
+            cols.append(
+                jnp.zeros((width, merge_padded - pieces * pk_rows), jnp.float32)
+            )
+        ranks.append(jnp.concatenate(cols, axis=1) if len(cols) > 1 else cols[0])
     for i in range(merge_padded // merge_rows):
-        blk = pl.ds(i * merge_rows, merge_rows)
-        merge_kernel(cand_all.at[:, blk], sel_ref.at[blk], topk=topk)
+        blk = slice(i * merge_rows, (i + 1) * merge_rows)
+        picks = msa_dcp._merge_ranks_t([c[:, blk] for c in ranks], topk=topk)
+        sel_ref[blk] = picks.T
     base = base_ref[...]
     for h in range(g_):
         sel = sel_ref[:num_tokens, h * topk : (h + 1) * topk]
         own = (sel >= 0) & ((sel & (dcp - 1)) == me) & (base >= 0)
         selected_ref[h] = jnp.where(own, base + (sel >> shift), -1)
     tiles = num_tokens // block_q
-    for h in range(g_):
+    # With the merge, the attention runs the heads from `rot` on (`_rotation`):
+    # the work list's head block i is head (i + rot) % G's tiles.
+    rot = _rotation(me, dcp=dcp, num_kv=g_) if merge else None
+    heads_s[1] = jnp.int32(0) if rot is None else rot
+    for i in range(g_):
+        h = i if rot is None else jax.lax.rem(i + rot, g_)
         for t in range(num_tokens):
             tile, slot = divmod(t, block_q)
-            rows_ref[h * tiles + tile : h * tiles + tile + 1,
-                     slot * topk : (slot + 1) * topk] = selected_ref[h, t : t + 1, :]
+            rows_ref[i * tiles + tile : i * tiles + tile + 1,
+                     slot * topk : (slot + 1) * topk] = selected_ref[h, pl.ds(t, 1), :]
     msa_attention_lse._work_list_kernel(
         rows_ref, work_v, block_q=block_q, pages_per_step=parts.pages_per_step,
         tiles_per_step=parts.tiles_per_step, offsets=parts.offsets,
     )
     copy = pltpu.make_async_copy(work_v.at[0], work_s, local_sem.at[0])
     copy.start()
-    for k in peers:
-        msa_dcp_fused._wait(q_all.at[pl.ds(0, num_heads)], recv_sem.at[_Q, k])
+    if q_gathered:
+        q_copy.wait()
+    else:
+        for k in peers:
+            msa_dcp_fused._wait(q_all.at[pl.ds(0, num_heads)], recv_sem.at[_Q, k])
     copy.wait()
 
     # 3. The served attention body, step by step of its grid.
     prefetch = (work_s, *(() if attn.table_rows else (table_ref,)), heads_s, offset_s)
     ins = (q_all, selected_ref, local_page_ref, local_limit_ref)
     hbm = ((table_ref,) if attn.table_rows else ()) + (kv_hbm_ref, scale_hbm_ref)
+    in_maps, out_maps, kern = attn.index_maps, attn.out_maps, attn.kern
+    if rot is not None:
+        # The q / selection / out / lse blocks' first index is the head.
+        def rotated(imap):
+            def at(b, *p):
+                idx = imap(b, *p)
+                return (jax.lax.rem(idx[0] + rot, g_), *idx[1:])
+            return at
+
+        in_maps = (rotated(in_maps[0]), rotated(in_maps[1]), *in_maps[2:])
+        out_maps = tuple(rotated(m) for m in out_maps)
+        kern = functools.partial(kern, head_rotation=g_)
 
     def step(b, carry):
         views = [
             _block(r, shape, imap(b, *prefetch))
-            for r, shape, imap in zip(ins, attn.block_shapes, attn.index_maps)
+            for r, shape, imap in zip(ins, attn.block_shapes, in_maps)
         ]
         outs = [
             _block(r, shape, imap(b, *prefetch))
-            for r, shape, imap in zip((out_ref, lse_ref), attn.out_blocks, attn.out_maps)
+            for r, shape, imap in zip((out_ref, lse_ref), attn.out_blocks, out_maps)
         ]
-        attn.kern(*prefetch, *views, *hbm, *outs, *scratch,
-                  grid_step=(b, attn.num_steps))
+        kern(*prefetch, *views, *hbm, *outs, *scratch, grid_step=(b, attn.num_steps))
         return carry
 
     if not merge:
         jax.lax.fori_loop(0, attn.num_steps, step, 0)
     else:
         _exchange_steps(
-            step, me, out_ref, lse_ref, xchg, axis=axis, dcp=dcp, num_kv=g_,
+            step, me, rot, out_ref, lse_ref, xchg, axis=axis, dcp=dcp, num_kv=g_,
             num_heads=num_heads, parts=parts, interpret=interpret, local=local,
         )
     for k in peers:
-        msa_dcp_fused._wait(q_ref, send_sem.at[_Q, k])
-        msa_dcp_fused._wait(cand_ref, send_sem.at[_CAND, k])
+        if not q_gathered:
+            msa_dcp_fused._wait(q_ref, send_sem.at[_Q, k])
+        msa_dcp_fused._wait(cand_all.at[0], send_sem.at[_CAND, k])
     if merge:
         _merge(me, xchg, had_ref, merged_ref, dcp=dcp, num_kv=g_,
                num_heads=num_heads, parts=parts, num_tokens=num_tokens)
 
 
-def _exchange_steps(step, me, out_ref, lse_ref, xchg, *, axis, dcp, num_kv,
+def _rotation(me, *, dcp, num_kv):
+    """The first KV head of rank `me`'s attention: the one after its own
+    (the head whose query heads it owns, ``me // (dcp // num_kv)``), so it
+    runs its own head last. Every head's partials go to that head's
+    ``dcp // num_kv`` owner ranks: with every rank on the same head, those
+    owners took every peer's copies while the others took none (the copies
+    queued behind the attention: 5-11 us of final wait per call at c48's
+    128-256-row steps, twin anvil-20261226-155447-750a). Rotated, each owner
+    takes the other heads' ranks' copies in turn and the last ones are its
+    own group's."""
+    group_ranks = dcp // num_kv
+    return jax.lax.rem(me // group_ranks + 1, num_kv)
+
+
+def _exchange_steps(step, me, rot, out_ref, lse_ref, xchg, *, axis, dcp, num_kv,
                     num_heads, parts, interpret, local=False):
-    """The attention steps head group by head group; after each step its
-    partial of every rank's heads (``[Hl, tps * Bq, D]``) and its LSE block go
-    to that rank's slot ``[me]`` (remote DMAs under the next steps), so only
-    the last step's copies are exposed."""
-    parts_recv, lse_recv, _, _, xsend, xrecv = xchg
+    """The attention steps head group by head group (from head `rot` on:
+    grid steps ``[i * S, (i + 1) * S)`` run head ``(i + rot) % G``,
+    `_rotation`; None: in order); after each step its partial of every
+    rank's heads (``[Hl, tps * Bq, D]``) and its LSE block go to that rank's
+    slot ``[me]`` (remote DMAs under the next steps), so only the last step's
+    copies are exposed."""
+    parts_recv, lse_recv, xsend, xrecv = xchg
     attn = parts.attn
     group = out_ref.shape[0] // num_kv  # Hg
     per_group = group // num_heads  # ranks per head group
     steps = attn.num_steps // num_kv  # steps per head group
     tps = parts.tiles_per_step
     rows = tps * parts.block_q
-    for g in range(num_kv):
+    for i in range(num_kv):
 
-        def run(j, carry, g=g):
-            step(g * steps + j, carry)
+        def run(j, carry, i=i):
+            step(i * steps + j, carry)
+            g = i if rot is None else jax.lax.rem(i + rot, num_kv)
             tok = pl.ds(pl.multiple_of(j * rows, rows), rows)
             tiles = pl.ds(pl.multiple_of(j * tps, tps), tps)
             lsrc = lse_ref.at[g, tiles]
@@ -323,6 +401,8 @@ def _exchange_steps(step, me, out_ref, lse_ref, xchg, *, axis, dcp, num_kv,
                     for jj in range(per_group)
                 ]
             for dst_rank, first, slot in sends:
+                if not isinstance(first, int):
+                    first = pl.multiple_of(first, num_heads)
                 src = out_ref.at[pl.ds(first, num_heads), tok]
                 for a, b_, x in (
                     (src, parts_recv.at[slot, :, tok], 0),
@@ -348,29 +428,41 @@ def _exchange_steps(step, me, out_ref, lse_ref, xchg, *, axis, dcp, num_kv,
 
 def _merge(me, xchg, had_ref, merged_ref, *, dcp, num_kv, num_heads, parts,
            num_tokens):
-    """`msa_dcp_heads._merge_partials_a2a` after its all-to-all: every rank's
-    LSE of this rank's heads token-major, then `msa_dcp.merge_partials`'
-    body (f32 weights and sum, unrotate) into ``[T, Hl * D]``."""
-    parts_recv, lse_recv, lse_h, lse_t, _, _ = xchg
+    """`msa_dcp_heads._merge_partials_a2a` after its all-to-all: the f32
+    weights and sum and the unrotate of `msa_dcp._merge_partials_kernel`
+    (its `_lse_weights` and `_store_merged`) into ``[T, Hl * D]``. The LSEs
+    stay in the layout the attention wrote them: each rank's block of this
+    rank's heads, ``[tiles, Hl * Bq]``, transposed once to ``[Hl * Bq,
+    tiles]``, so the weights of head ``h`` in tile ``t`` are rows ``h * Bq``
+    onward of lane ``t``: no per-tile, per-head relayout to token-major."""
+    parts_recv, lse_recv, _, _ = xchg
     block_q = parts.block_q
     tiles = num_tokens // block_q
     group = lse_recv.shape[-1] // block_q  # Hg
     per_group = group // num_heads
     slot = jax.lax.rem(me, per_group)  # this rank's head block in its group
-    lse_h[...] = jnp.zeros(lse_h.shape, jnp.float32)
-    for t in range(tiles):
-        blk = lse_recv[:dcp, t, 0, :]  # [dcp, Hg * Bq]
-        for h in range(num_heads):
-            val = None
-            for jj in range(per_group):
-                c = (jj * num_heads + h) * block_q
-                v = blk[:, c : c + block_q]
-                val = v if val is None else jnp.where(slot == jj, v, val)
-            lse_h[:, h, t * block_q : (t + 1) * block_q] = val
+    width = num_heads * block_q
+    lse = []
     for r in range(dcp):
-        lse_t[r] = lse_h[r].T[:num_tokens]
-    msa_dcp._merge_partials_kernel(
-        lse_t, parts_recv.at[pl.ds(0, dcp)], had_ref, merged_ref, rotated=True
+        blk = lse_recv[r, :, 0, :]  # [tiles, Hg * Bq]
+        mine = None
+        for jj in range(per_group):
+            v = blk[:, jj * width : (jj + 1) * width]
+            mine = v if mine is None else jnp.where(slot == jj, v, mine)
+        lse.append(mine.T)  # [Hl * Bq, tiles]
+    weight = msa_dcp._lse_weights(jnp.stack(lse))
+    head_dim = parts_recv.shape[-1]
+
+    def weight_of(r, h):
+        rows = weight[r, h * block_q : (h + 1) * block_q]  # [Bq, tiles]
+        return jnp.concatenate(
+            [jnp.broadcast_to(rows[:, t : t + 1], (block_q, head_dim))
+             for t in range(tiles)],
+            axis=0,
+        )
+
+    msa_dcp._store_merged(
+        weight_of, parts_recv.at[pl.ds(0, dcp)], had_ref, merged_ref
     )
 
 
@@ -393,6 +485,7 @@ def attend_partials(
 def attend_merged(
     rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables, cu_q_lens,
     *, axis, dcp, sm_scale, topk, interpret=False, q_head_major=False, local=False,
+    q_gathered=False,
 ):
     """`attend_partials` through the merge: this rank's heads' attention
     output, unrotated, ``[T, Hl, D]``, as `msa_dcp_heads._merge_partials_a2a`
@@ -401,11 +494,16 @@ def attend_merged(
     their ranks step by step under the attention. `q_head_major`: ``q`` is
     ``[Hl, T, D]`` (`msa_fp4.rotate_queries_head_major`). `local` (bench
     only, TPU): every copy goes to this rank itself (the same copies with no
-    communication; wrong outputs), for the stage's exposed communication."""
+    communication; wrong outputs), for the stage's exposed communication.
+    `q_gathered`: ``q`` is the group's rotated query heads ``[T, dcp * Hl,
+    D]`` (with `q_head_major`, ``[dcp * Hl, T, D]``), gathered by the caller
+    ahead of the call (TPU_MINIMAX_M3_DCP4_STAGE_XLA_Q_MIN_TOKENS), so the
+    call sends no query heads; it reads them from HBM."""
     return _call(
         rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables,
         cu_q_lens, axis=axis, dcp=dcp, sm_scale=sm_scale, topk=topk,
         merge=True, interpret=interpret, q_head_major=q_head_major, local=local,
+        q_gathered=q_gathered,
     )
 
 
@@ -513,6 +611,7 @@ class StageParts(NamedTuple):
 def stage_parts(
     num_tokens, num_heads, head_dim, dtype, kv_cache, scale_cache, table, width,
     *, axis, dcp, sm_scale, topk, merge, interpret, local=False, barrier_sem=None,
+    q_gathered=False,
 ):
     """The stage's body, operand kinds, outputs and scratch for a step of
     `num_tokens` rows. `kv_cache` / `scale_cache` (its row0 view) / `table`:
@@ -548,23 +647,21 @@ def stage_parts(
         interpret=interpret,
     )
     tiles = num_tokens // parts.block_q
-    merge_padded = _merge_body(num_tokens)[2]
+    merge_padded = _merge_body(num_tokens)[1]
+    cand_pieces, cand_rows = _cand_pack(num_tokens, width)
     group = group_heads // num_kv  # Hg
     if merge and group % num_heads:
         raise ValueError(f"{group} heads per KV head, {num_heads} per rank")
-    padded = -(-num_tokens // 128) * 128
     xchg = [
         # Slot ``dcp``: the interpreter's junk slot (`_exchange_steps`).
         pltpu.VMEM((dcp + interpret, num_heads, num_tokens, head_dim), dtype),
         pltpu.VMEM((dcp + interpret, tiles, 1, group * parts.block_q), jnp.float32),
-        pltpu.VMEM((dcp, num_heads, padded), jnp.float32),
-        pltpu.VMEM((dcp, num_tokens, num_heads), jnp.float32),
         pltpu.SemaphoreType.DMA((2,)),
         pltpu.SemaphoreType.DMA((2,)),
     ] if merge else []
     scratch = (
-        pltpu.VMEM((group_heads, num_tokens, head_dim), dtype),
-        pltpu.VMEM((dcp, merge_padded, width), jnp.float32),
+        pltpu.VMEM((group_heads, num_tokens, head_dim), dtype),  # q_all
+        pltpu.VMEM((dcp, cand_rows, cand_pieces * width), jnp.float32),
         pltpu.VMEM((merge_padded, num_kv * topk), jnp.int32),
         pltpu.VMEM((num_kv, num_tokens, topk), jnp.int32),
         pltpu.VMEM((num_kv * tiles, parts.block_q * topk), jnp.int32),
@@ -574,7 +671,7 @@ def stage_parts(
         pltpu.SMEM((1,), jnp.int32),
         pltpu.SemaphoreType.DMA((2, dcp)),
         pltpu.SemaphoreType.DMA((2, dcp)),
-        pltpu.SemaphoreType.DMA((1,)),
+        pltpu.SemaphoreType.DMA((2,)),
         *xchg,
         *parts.attn.scratch,
     )
@@ -585,6 +682,7 @@ def stage_parts(
     kern = functools.partial(
         _body, axis=axis, dcp=dcp, topk=topk, num_kv=num_kv, parts=parts,
         merge=merge, interpret=interpret, local=local, barrier_sem=barrier_sem,
+        q_gathered=q_gathered,
     )
 
     def nbytes(shapes):
@@ -602,7 +700,7 @@ def stage_parts(
     vmem = nbytes(scratch) + nbytes(out_shape)
     return StageParts(
         kern=kern,
-        in_vmem=(True,) * 5 + (False,) * 3 + ((True,) if merge else ()),
+        in_vmem=(not q_gathered,) + (True,) * 4 + (False,) * 3 + ((True,) if merge else ()),
         out_shape=tuple(out_shape),
         scratch=scratch,
         parts=parts,
@@ -614,12 +712,14 @@ def stage_parts(
 def _call(
     rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables, cu_q_lens,
     *, axis, dcp, sm_scale, topk, merge, interpret, q_head_major=False,
-    local=False,
+    local=False, q_gathered=False,
 ):
     if q_head_major:
         num_heads, num_tokens, head_dim = q.shape
     else:
         num_tokens, num_heads, head_dim = q.shape
+    if q_gathered:
+        num_heads //= dcp
     rank = msa_dcp.rank_array(rank)
     local_page, local_limit, base, table = step_operands(
         rank, seq_lens, block_tables, cu_q_lens, num_tokens=num_tokens,
@@ -628,7 +728,7 @@ def _call(
     sp = stage_parts(
         num_tokens, num_heads, head_dim, q.dtype, kv_cache, scale_cache, table,
         candidates.shape[1], axis=axis, dcp=dcp, sm_scale=sm_scale, topk=topk,
-        merge=merge, interpret=interpret, local=local,
+        merge=merge, interpret=interpret, local=local, q_gathered=q_gathered,
     )
     parts = sp.parts
     attn = parts.attn
@@ -642,8 +742,10 @@ def _call(
         scratch_shapes=list(sp.scratch),
     )
     hadamard = (jnp.asarray(msa_fp4.hadamard(head_dim), jnp.bfloat16),) if merge else ()
+    q_hm_in = q if q_head_major else q.transpose(1, 0, 2)
     vmem_operands = [
-        q, candidates, local_page, local_limit, base, *hadamard, *sp.out_shape
+        *(() if q_gathered else (q,)), candidates, local_page, local_limit, base,
+        *hadamard, *sp.out_shape,
     ]
     result = pl.pallas_call(
         sp.kern,
@@ -659,7 +761,11 @@ def _call(
         name="minimax_m3_mkb_dcp4_attend",
     )(
         rank,
-        q if q_head_major else q.transpose(1, 0, 2),
+        # In HBM: left to XLA, the gathered heads were copied into VMEM before
+        # the call (exposed, ~1.4 us at 192 rows) instead of the call's DMA.
+        pltpu.with_memory_space_constraint(q_hm_in, pltpu.HBM)
+        if q_gathered and not interpret
+        else q_hm_in,
         candidates,
         local_page[:, None],
         local_limit[:, None],

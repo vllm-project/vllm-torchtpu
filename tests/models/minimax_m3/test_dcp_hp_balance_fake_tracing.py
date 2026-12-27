@@ -83,9 +83,9 @@ def test_head_major_score_op_symbolic(name, build, monkeypatch):
     calls = []
     real_hm = msa_ops.gather_group_kv_head_major
 
-    def spy(*args):
+    def spy(*args, **kwargs):
         calls.append(args[0].shape[0])
-        return real_hm(*args)
+        return real_hm(*args, **kwargs)
 
     mode, seed = ft._mode()
     with mode:

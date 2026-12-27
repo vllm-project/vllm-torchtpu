@@ -59,6 +59,9 @@ GEOMETRIES = [
     pytest.param(8, 64, 64, 10, id="decode_t64_ep8_g64"),
     pytest.param(8, 512, 64, 10, id="prefill_t512_ep8_g64"),
     pytest.param(4, 128, 32, 8, id="ep4_g32_topk8"),
+    # MiniMax-M3.1's 4096-token SP step: 2048 pairs a shard, the windowed
+    # rank pass's lower edge (`ROUTING_WINDOW_MIN_PAIRS`).
+    pytest.param(8, 512, 18, 4, id="sp4k_t512_ep8_g18_topk4"),
 ]
 
 
@@ -233,6 +236,50 @@ def test_transport_tables_the_kernel_derives(ep, t_local, g_local, topk, skew, s
 
 @pytest.mark.parametrize("ep,t_local,g_local,topk", GEOMETRIES)
 @pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
+def test_expert_slab_runs_start_after_their_own_shard(ep, t_local, g_local, topk, skew):
+    """An expert's runs tile its slab from the dest after its home shard round
+    to the home shard itself, every plan alike, and each row sits inside its
+    own (expert, dest) run."""
+    idx, kwargs = _routing_inputs(ep, t_local, g_local, topk, skew=skew, seed=3)
+    e_total = kwargs["e_total"]
+    whole = host.build_routing_tables(idx, **kwargs)
+    rows = np.asarray(whole.run_rows_aligned)
+    start = np.asarray(whole.run_start_aligned)
+    for e in range(e_total):
+        order = [(e // g_local + 1 + k) % ep for k in range(ep)]
+        np.testing.assert_array_equal(
+            start[e, order], np.concatenate([[0], np.cumsum(rows[e, order])[:-1]])
+        )
+    flat = np.asarray(idx).reshape(-1)
+    owner = np.arange(flat.size) // (t_local * topk)
+    base = np.asarray(whole.expert_base)
+    slab = np.asarray(whole.slab_row)
+    for i in np.nonzero(flat < e_total)[0]:
+        e, d = flat[i], owner[i]
+        lo = base[e] + start[e, d]
+        assert lo <= slab[i] < lo + rows[e, d], (i, e, d)
+    for me in range(ep):
+        shard = host.build_routing_tables_sharded(
+            idx,
+            jnp.int32(me),
+            all_gather_rows=lambda row: jnp.asarray(
+                np.stack(
+                    [
+                        np.bincount(
+                            flat[d * t_local * topk : (d + 1) * t_local * topk],
+                            minlength=e_total,
+                        )
+                        for d in range(ep)
+                    ]
+                ).astype(np.int32)
+            ),
+            **kwargs,
+        )
+        np.testing.assert_array_equal(np.asarray(shard.run_start_aligned), start)
+
+
+@pytest.mark.parametrize("ep,t_local,g_local,topk", GEOMETRIES)
+@pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
 def test_receive_offsets_are_block_aligned(ep, t_local, g_local, topk, skew):
     """The premise of the derivation, stated on its own.
 
@@ -355,8 +402,10 @@ def test_padded_tokens_are_dropped_from_routing_tables(
             assert int(np.asarray(whole_visit[1]).item()) == 0
 
 
-def test_combine_arrivals_isolates_nan_on_unrouted_padded_tokens():
-    """NaN arrival rows stay isolated to padded rows and zero out via row_routes."""
+@pytest.mark.parametrize("wire", [np.float32, jnp.bfloat16], ids=["mirror", "bf16"])
+def test_combine_arrivals_isolates_nan_on_unrouted_padded_tokens(wire):
+    """NaN arrival rows (and NaN mirror lanes) read by rows that route
+    nowhere combine to exact zeros; routed rows are untouched."""
     from vllm_torchtpu.kernels.fused_moe.v2.layer import _combine_arrivals
 
     # Use t_local=8 so combine_step_tokens(t_local) is 0 and the XLA epilogue runs
@@ -381,17 +430,17 @@ def test_combine_arrivals_isolates_nan_on_unrouted_padded_tokens():
     pos[4:] = sentinel_ranks
     mirror_pos[4:] = sentinel_ranks
     topk_weights[4:] = 0.0
-    row_routes = jnp.asarray([[True]] * 4 + [[False]] * 4)
 
-    combined = _combine_arrivals(
-        jnp.asarray(arrivals),
-        jnp.asarray(arrival_scales),
-        jnp.asarray(pos),
-        jnp.asarray(mirror_pos),
-        jnp.asarray(topk_weights),
-        jnp.bfloat16,
+    out = np.asarray(
+        _combine_arrivals(
+            jnp.asarray(arrivals, dtype=wire),
+            jnp.asarray(arrival_scales),
+            jnp.asarray(pos),
+            jnp.asarray(mirror_pos),
+            jnp.asarray(topk_weights),
+            jnp.bfloat16,
+        )
     )
-    out = np.asarray(jnp.where(row_routes, combined, jnp.zeros_like(combined)))
     assert np.isfinite(out).all()
     np.testing.assert_allclose(out[:4].astype(np.float32), 1.0)
     np.testing.assert_array_equal(
@@ -416,3 +465,597 @@ def test_row_routes_rejects_nan_and_neg_inf_across_all_scoring_fns(scoring_fn):
     scores = _apply_scoring_fn(gate_l, scoring_fn)
     routes = np.asarray(_row_routes(scores, gate_l))
     np.testing.assert_array_equal(routes, np.array([[True], [False], [False], [True]]))
+
+
+def _presum_oracle(ids, w, ep, g_local, t_local):
+    """`host.presum_absorbed` by loops: the pick a remote shard visits last
+    (`expert_visit_list`'s key) absorbs the token's other picks there."""
+    T, K = ids.shape
+    e_total = ep * g_local
+    owner = np.arange(T) // t_local
+    live = (ids >= 0) & (ids < e_total)
+    rows_by_dest = np.stack(
+        [
+            np.bincount(ids[owner == d][live[owner == d]], minlength=e_total)
+            for d in range(ep)
+        ]
+    )
+    rows = ((rows_by_dest + 1) // 2 * 2).sum(axis=0)
+    key = np.arange(e_total) % g_local - rows * g_local
+    absorbed = np.zeros((T, K), bool)
+    absorber = np.tile(np.arange(K), (T, 1))
+    for t in range(T):
+        group = [
+            k
+            for k in range(K)
+            if live[t, k] and w[t, k] != 0 and ids[t, k] // g_local != owner[t]
+        ]
+        for k in group:
+            same = [
+                j
+                for j in group
+                if j != k and ids[t, j] // g_local == ids[t, k] // g_local
+            ]
+            if same and max(key[ids[t, j]] for j in same) > key[ids[t, k]]:
+                absorbed[t, k] = True
+                absorber[t, k] = max(same, key=lambda j: key[ids[t, j]])
+    return rows_by_dest.astype(np.int32), absorbed, absorber
+
+
+def test_presum_refuses_a_topk_that_splits_routing_rows():
+    """Pre-summing reads a token's picks along one routing-block row, so a
+    topk that does not divide the (power-of-two) block is refused."""
+    args = dict(num_tokens=8192, e_total=128 + 32, capacity=128, hidden=6144)
+    assert host.presum_supported(topk=4, **args)
+    assert host.presum_supported(topk=2, **args)
+    assert not host.presum_supported(topk=3, **args)
+
+
+# Chip-link hops between the shards of the served 2x2x1 EP mesh: shards 2c and
+# 2c + 1 are one chip's cores, the four chips a ring (`host.mesh_wire_hops`).
+_RING = ((0, 0), (0, 1), (1, 1), (1, 0))
+SERVED_WIRE_HOPS = tuple(
+    tuple(
+        abs(_RING[i // 2][0] - _RING[j // 2][0])
+        + abs(_RING[i // 2][1] - _RING[j // 2][1])
+        for j in range(8)
+    )
+    for i in range(8)
+)
+
+
+def test_wire_hops_order_runs_farthest_chip_first_own_shard_last():
+    """With link distances, a source's slab runs go farthest chip first and
+    its own chip last, the sibling core ahead of itself; ties keep the dest
+    after the source first."""
+    for me in range(8):
+        before = np.asarray(host.run_slot_order(jnp.int32(me), 8, SERVED_WIRE_HOPS))
+        order = sorted(range(8), key=lambda d: before[:, d].sum())
+        hops = [SERVED_WIRE_HOPS[me][d] for d in order]
+        assert hops == sorted(hops, reverse=True), (me, order)
+        assert order[-2:] == [me ^ 1, me], (me, order)
+        assert np.asarray(host.run_slot_order(jnp.int32(me), 8)).sum(0).argmax() == me
+
+
+@pytest.mark.parametrize("wire_hops", [None, SERVED_WIRE_HOPS], ids=["rot", "hops"])
+@pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
+def test_presum_plan_moves_absorbed_rows_behind_the_pushed_ones(skew, wire_hops):
+    """Pre-summed returns: each (expert, dest) run holds its pushed rows in
+    token order, then its absorbed rows; the arrival positions, counts and
+    push lengths cover only pushed rows; the run layout is unchanged; and the
+    list names each absorbed row's slab row and its absorber's tile row, in
+    the order the shard computes its tiles."""
+    ep, g_local, t_local, K, tile_m = 8, 4, 64, 4, 128
+    e_total, T = ep * g_local, ep * t_local
+    rng = np.random.default_rng(7 + skew)
+    p = rng.permutation(1.0 / np.arange(1, e_total + 1) ** (1.5 if skew else 0.0))
+    ids = np.stack(
+        [rng.choice(e_total, K, replace=False, p=p / p.sum()) for _ in range(T)]
+    ).astype(np.int32)
+    w = rng.uniform(0.1, 1.0, (T, K)).astype(np.float32)
+    ids[3], w[3] = e_total, 0.0  # a row that routes nowhere
+    w[9, 2] = 0.0  # a pick with no weight joins no group
+    rows_by_dest, want_abs, want_absorber = _presum_oracle(ids, w, ep, g_local, t_local)
+    block = host.routing_block(t_local, K)
+    absorbed, offset, ratio, _ = host.presum_absorbed(
+        jnp.asarray(ids.reshape(-1, block)),
+        jnp.asarray(w.reshape(-1, block)),
+        jnp.asarray(rows_by_dest),
+        e_total=e_total,
+        ep=ep,
+        t_local=t_local,
+        topk=K,
+    )
+    absorbed = np.asarray(absorbed).reshape(T, K)
+    absorber = np.arange(K)[None, :] + np.asarray(offset).reshape(T, K)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        want_ratio = np.where(absorbed, w / np.take_along_axis(w, absorber, 1), 0)
+    np.testing.assert_array_equal(
+        np.asarray(ratio).reshape(T, K), want_ratio.astype(np.float32)
+    )
+    np.testing.assert_array_equal(absorbed, want_abs)
+    np.testing.assert_array_equal(absorber[absorbed], want_absorber[absorbed])
+    assert absorbed.sum() > 0
+
+    stride = host.ragged_stride_bound(T, K, e_total, tile_m)
+    kw = dict(
+        e_total=e_total,
+        ep=ep,
+        t_local=t_local,
+        block=block,
+        tile_m=tile_m,
+        shard_stride=stride,
+        wire_hops=wire_hops,
+    )
+    blocks = jnp.asarray(ids.reshape(-1, block))
+    owner = np.arange(T) // t_local
+    for me in range(ep):
+        local = blocks[me * t_local * K // block : (me + 1) * t_local * K // block]
+        gathered = host.GatheredPairs(
+            expert_blocks=blocks,
+            local_blocks=local,
+            block_hist=host.pair_block_hist(local, e_total),
+            rows_by_dest=jnp.asarray(rows_by_dest),
+            n_tokens=T,
+            topk=K,
+        )
+        plain = host.build_routing_tables_sharded(None, me, gathered=gathered, **kw)
+        r = host.build_routing_tables_sharded(
+            None,
+            me,
+            gathered=gathered,
+            absorbed=jnp.asarray(absorbed.reshape(-1, block)),
+            **kw,
+        )
+        for f in ("run_rows_aligned", "run_start_aligned", "recv_base", "expert_base"):
+            np.testing.assert_array_equal(
+                np.asarray(getattr(r, f)), np.asarray(getattr(plain, f))
+            )
+        slab = np.asarray(host.local_slab_rows(r, me, shard_stride=stride)).reshape(
+            T, K
+        )
+        base = np.asarray(r.expert_base) - me * stride
+        start = np.asarray(r.run_start_aligned)
+        pushed = np.zeros((g_local, ep), int)
+        for e in range(me * g_local, (me + 1) * g_local):
+            for d in range(ep):
+                tt, kk = np.nonzero((ids == e) & (owner[:, None] == d))
+                a = absorbed[tt, kk]
+                order = np.r_[np.nonzero(~a)[0], np.nonzero(a)[0]]
+                np.testing.assert_array_equal(
+                    slab[tt[order], kk[order]],
+                    base[e] + start[e, d] + np.arange(len(tt)),
+                )
+                pushed[e - me * g_local, d] = (~a).sum()
+        np.testing.assert_array_equal(np.asarray(r.run_rows_pushed), pushed)
+        np.testing.assert_array_equal(
+            np.asarray(
+                host.shard_push_tables_in_rows(r, me, e_total=e_total, ep=ep)[0]
+            ),
+            pushed,
+        )
+        mine = slice(me * t_local, (me + 1) * t_local)
+        pos, recv_base = np.asarray(r.pos), np.asarray(r.recv_base)
+        for e in range(e_total):
+            tt, kk = np.nonzero((ids[mine] == e) & ~absorbed[mine])
+            np.testing.assert_array_equal(
+                pos[tt, kk],
+                recv_base[me, e // g_local, e % g_local] + np.arange(len(tt)),
+            )
+        counts = np.asarray(
+            host.shard_count_vector(
+                r,
+                r.expert_rows_aligned[me * g_local : (me + 1) * g_local],
+                me,
+                e_total=e_total,
+                ep=ep,
+            )
+        ).sum(axis=1)
+        assert counts[host.COUNT_SEND_ROWS] == np.delete(pushed, me, axis=1).sum()
+        remote_mine = (ids[mine] // g_local != me) & (ids[mine] < e_total)
+        assert counts[host.COUNT_RECV_ROWS] == (remote_mine & ~absorbed[mine]).sum()
+
+        transport = host.shard_transport_tables_in_blocks(r, me, e_total=e_total, ep=ep)
+        rows, slab_base = host.shard_expert_slabs(r, me, e_total=e_total, ep=ep)
+        n, slots, values = host.shard_absorb_list(
+            r,
+            me,
+            blocks,
+            offset,
+            ratio,
+            host.local_slab_rows(r, me, shard_stride=stride),
+            rows,
+            slab_base,
+            transport[2],
+            e_total=e_total,
+            ep=ep,
+            t_local=t_local,
+            topk=K,
+            shard_stride=stride,
+            wire_hops=wire_hops,
+        )
+        words, ratios = map(np.asarray, host.absorb_list_entries(slots, values, stride))
+        n = np.asarray(n)
+        rows, slab_base, contrib_off = map(np.asarray, (rows, slab_base, transport[2]))
+        # The tile order: experts in visit order, slab rows ascending in each.
+        visit_rank = np.argsort(np.argsort(np.arange(g_local) - rows * g_local))
+        entries = []
+        for t, k in zip(*np.nonzero(absorbed & (ids // g_local == me))):
+            kb = absorber[t, k]
+            ga, gp = ids[t, kb] - me * g_local, ids[t, k] - me * g_local
+            contrib_row = contrib_off[gp, owner[t]] * host.ROWBLK + (
+                slab[t, k] - slab_base[gp] - start[me * g_local + gp, owner[t]]
+            )
+            entries.append(
+                (
+                    visit_rank[ga],
+                    slab[t, kb],
+                    k,
+                    slab[t, kb] | (contrib_row << 16),
+                    np.float32(w[t, k] / w[t, kb]),
+                )
+            )
+        entries.sort()
+        assert n[0] == len(entries)
+        for i, (_, _, _, word, ratio_i) in enumerate(entries):
+            assert words.view(np.uint32)[i] == word and ratios[i] == ratio_i, (me, i)
+
+
+@pytest.mark.parametrize("presum", [False, True], ids=["plain", "presum"])
+@pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
+def test_one_slab_scatter_matches_the_separate_scatters(presum, skew):
+    """`shard_slab_scatter` gives every shard the token gather, the scale slab
+    and the pre-sum list its three scatters give, bit for bit; and drops what
+    lands past a table (an off-shard pair) rather than writing the next."""
+    ep, g_local, t_local, K, tile_m = 8, 4, 64, 4, 128
+    e_total, T = ep * g_local, ep * t_local
+    rng = np.random.default_rng(11 + skew)
+    p = rng.permutation(1.0 / np.arange(1, e_total + 1) ** (1.5 if skew else 0.0))
+    ids = np.stack(
+        [rng.choice(e_total, K, replace=False, p=p / p.sum()) for _ in range(T)]
+    ).astype(np.int32)
+    w = rng.uniform(0.1, 1.0, (T, K)).astype(np.float32)
+    ids[3], w[3] = e_total, 0.0  # a row that routes nowhere
+    block = host.routing_block(t_local, K)
+    blocks = jnp.asarray(ids.reshape(-1, block))
+    rows_by_dest = _presum_oracle(ids, w, ep, g_local, t_local)[0]
+    absorbed, offset, ratio, _ = host.presum_absorbed(
+        blocks,
+        jnp.asarray(w.reshape(-1, block)),
+        jnp.asarray(rows_by_dest),
+        e_total=e_total,
+        ep=ep,
+        t_local=t_local,
+        topk=K,
+    )
+    stride = host.ragged_stride_bound(T, K, e_total, tile_m)
+    scale_bits = jnp.asarray(rng.integers(1, 1 << 30, T * K).astype(np.int32))
+    scale_len = host.act_scale_slab_rows(stride) * host.HIDDEN_LANE_BLOCK
+    for me in range(ep):
+        local = blocks[me * t_local * K // block : (me + 1) * t_local * K // block]
+        gathered = host.GatheredPairs(
+            expert_blocks=blocks,
+            local_blocks=local,
+            block_hist=host.pair_block_hist(local, e_total),
+            rows_by_dest=jnp.asarray(rows_by_dest),
+            n_tokens=T,
+            topk=K,
+        )
+        r = host.build_routing_tables_sharded(
+            None,
+            me,
+            gathered=gathered,
+            absorbed=absorbed if presum else None,
+            e_total=e_total,
+            ep=ep,
+            t_local=t_local,
+            block=block,
+            tile_m=tile_m,
+            shard_stride=stride,
+        )
+        rows = host.local_slab_rows(r, me, shard_stride=stride)
+        absorb = None
+        if presum:
+            transport = host.shard_transport_tables_in_blocks(
+                r, me, e_total=e_total, ep=ep
+            )
+            expert_rows, slab_base = host.shard_expert_slabs(
+                r, me, e_total=e_total, ep=ep
+            )
+            _, slots, values = host.shard_absorb_list(
+                r,
+                me,
+                blocks,
+                offset,
+                ratio,
+                rows,
+                expert_rows,
+                slab_base,
+                transport[2],
+                e_total=e_total,
+                ep=ep,
+                t_local=t_local,
+                topk=K,
+                shard_stride=stride,
+            )
+            absorb = (slots, values)
+        token, scale, entries = host.shard_slab_scatter(
+            r, me, shard_stride=stride, rows=rows, scale_bits=scale_bits, absorb=absorb
+        )
+        assert int(np.asarray(rows).max()) >= scale_len  # off-shard pairs to drop
+        np.testing.assert_array_equal(
+            np.asarray(token),
+            np.asarray(host.shard_token_gather(r, me, shard_stride=stride, rows=rows)),
+            err_msg=f"shard {me}, token gather",
+        )
+        np.testing.assert_array_equal(
+            np.asarray(scale),
+            np.asarray(
+                jnp.zeros((scale_len,), jnp.int32).at[rows].add(scale_bits, mode="drop")
+            ),
+            err_msg=f"shard {me}, scale slab",
+        )
+        if presum:
+            for got, want in zip(entries, host.absorb_list_entries(*absorb, stride)):
+                np.testing.assert_array_equal(
+                    np.asarray(got), np.asarray(want), err_msg=f"shard {me}, list"
+                )
+        else:
+            assert entries is None
+        # The split form the fenced SP op runs, scattering at the raw index.
+        flat = host.shard_slab_scatter_flat(
+            r, me, shard_stride=stride, rows=rows, scale_bits=scale_bits, absorb=absorb
+        )
+        size, operands = host.slab_scatter_operands(
+            r, shard_stride=stride, rows=rows, scale_bits=scale_bits, absorb=absorb
+        )
+        raw = host.slab_scatter_buffer(size, operands, raw_index=True)
+        np.testing.assert_array_equal(np.asarray(raw), np.asarray(flat))
+        token_only = host.shard_slab_scatter(
+            r, me, shard_stride=stride, rows=rows, scale_bits=None, absorb=None
+        )
+        np.testing.assert_array_equal(np.asarray(token_only[0]), np.asarray(token))
+        assert token_only[1] is None and token_only[2] is None
+
+
+def _chip_presum_oracle(ids, w, ep, g_local, t_local, tile_m):
+    """`host.presum_absorbed(chip_tile_m=...)`'s chip step by loops: of a
+    token's two per-shard representatives on a chip it is owned off, the one
+    whose visit ends at or before the other's starts is relayed to it."""
+    T, K = ids.shape
+    e_total = ep * g_local
+    owner = np.arange(T) // t_local
+    rows_by_dest, absorbed, absorber = _presum_oracle(ids, w, ep, g_local, t_local)
+    rows = ((rows_by_dest + 1) // 2 * 2).sum(axis=0)
+    tiles = -(-rows // tile_m)
+    key = np.arange(e_total) % g_local - rows * g_local
+    start = np.zeros(e_total, int)
+    for s in range(ep):
+        acc = 0
+        for e in sorted(range(s * g_local, (s + 1) * g_local), key=lambda e: key[e]):
+            start[e] = acc
+            acc += tiles[e]
+    end = start + tiles
+    relayed = np.zeros((T, K), bool)
+    for t in range(T):
+        reps = {}
+        for k in range(K):
+            e = ids[t, k]
+            live = 0 <= e < e_total and w[t, k] != 0
+            if live and e // g_local != owner[t] and not absorbed[t, k]:
+                reps[e // g_local] = k
+        for s, k in reps.items():
+            q = reps.get(s ^ 1)
+            off_chip = s // 2 != owner[t] // 2
+            lead = host.RELAY_LEAD_TILES
+            if off_chip and q is not None and start[ids[t, q]] >= end[ids[t, k]] + lead:
+                relayed[t, k], absorber[t, k] = True, q
+    return rows_by_dest, absorbed | relayed, absorber, relayed, start, end
+
+
+@pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
+def test_chip_presum_returns_every_pick_once(skew):
+    """Pre-summed across a chip's two cores: the flags match the loop oracle;
+    replaying the lists (local adds, relays to the sibling, sibling adds,
+    pushes, the owner's combine) returns every token's weighted sum of its
+    picks' rows; every relayed row is waited for at a tile index past the
+    one it is sent from; and the per-visit relay counts are what is sent."""
+    ep, g_local, t_local, K, tile_m = 8, 4, 64, 4, 32
+    e_total, T = ep * g_local, ep * t_local
+    rng = np.random.default_rng(23 + skew)
+    p = rng.permutation(1.0 / np.arange(1, e_total + 1) ** (1.5 if skew else 0.0))
+    ids = np.stack(
+        [rng.choice(e_total, K, replace=False, p=p / p.sum()) for _ in range(T)]
+    ).astype(np.int32)
+    w = rng.uniform(0.1, 1.0, (T, K)).astype(np.float64)
+    ids[3], w[3] = e_total, 0.0
+    w[9, 2] = 0.0
+    rows_by_dest, want_abs, want_absorber, want_rel, start, end = _chip_presum_oracle(
+        ids, w, ep, g_local, t_local, tile_m
+    )
+    block = host.routing_block(t_local, K)
+    blocks = jnp.asarray(ids.reshape(-1, block))
+    absorbed, offset, ratio, relayed = host.presum_absorbed(
+        blocks,
+        jnp.asarray(w.reshape(-1, block), jnp.float32),
+        jnp.asarray(rows_by_dest),
+        e_total=e_total,
+        ep=ep,
+        t_local=t_local,
+        topk=K,
+        chip_tile_m=tile_m,
+    )
+    absorbed = np.asarray(absorbed).reshape(T, K)
+    rel = np.asarray(relayed).reshape(T, K)
+    absorber = np.arange(K)[None, :] + np.asarray(offset).reshape(T, K)
+    np.testing.assert_array_equal(absorbed, want_abs)
+    np.testing.assert_array_equal(rel, want_rel)
+    np.testing.assert_array_equal(absorber[absorbed], want_absorber[absorbed])
+    assert rel.sum() > 0 and (absorbed & ~rel).sum() > 0
+
+    stride = host.ragged_stride_bound(T, K, e_total, tile_m)
+    relay_base = host.relay_row_base(stride)
+    owner = np.arange(T) // t_local
+    H = 8
+    out = rng.standard_normal((T, K, H))  # each pick's FFN row
+    contrib = {}  # (shard, contrib row) -> the pick committed there
+    lists, slabs, sent_by_visit, waits = {}, {}, {}, {}
+    for me in range(ep):
+        local = blocks[me * t_local * K // block : (me + 1) * t_local * K // block]
+        gathered = host.GatheredPairs(
+            expert_blocks=blocks,
+            local_blocks=local,
+            block_hist=host.pair_block_hist(local, e_total),
+            rows_by_dest=jnp.asarray(rows_by_dest),
+            n_tokens=T,
+            topk=K,
+        )
+        r = host.build_routing_tables_sharded(
+            None,
+            me,
+            gathered=gathered,
+            absorbed=jnp.asarray(absorbed.reshape(-1, block)),
+            e_total=e_total,
+            ep=ep,
+            t_local=t_local,
+            block=block,
+            tile_m=tile_m,
+            shard_stride=stride,
+        )
+        transport = host.shard_transport_tables_in_blocks(r, me, e_total=e_total, ep=ep)
+        rows, slab_base = host.shard_expert_slabs(r, me, e_total=e_total, ep=ep)
+        slab_rows = host.local_slab_rows(r, me, shard_stride=stride)
+        counts, slots, values = host.shard_absorb_list(
+            r,
+            me,
+            blocks,
+            offset,
+            ratio,
+            slab_rows,
+            rows,
+            slab_base,
+            transport[2],
+            e_total=e_total,
+            ep=ep,
+            t_local=t_local,
+            topk=K,
+            shard_stride=stride,
+            relayed=relayed,
+            tile_m=tile_m,
+        )
+        tables = host.absorb_list_entries(slots, values, stride, relay_rows=T)
+        _, _, scattered = host.shard_slab_scatter(
+            r,
+            me,
+            shard_stride=stride,
+            rows=slab_rows,
+            scale_bits=None,
+            absorb=(slots, values),
+            relay_rows=T,
+        )
+        for got, want in zip(scattered, tables):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+        words, ratios, rwords, rtok = map(np.asarray, tables)
+        counts = np.asarray(counts)
+        slab = slabs[me] = np.asarray(slab_rows).reshape(T, K)
+        rows_np, slab_base, contrib_off = map(
+            np.asarray, (rows, slab_base, transport[2])
+        )
+        run_start = np.asarray(r.run_start_aligned)
+        mine = (ids // g_local == me) & (ids < e_total)
+
+        # Each pick's row in this shard's contribution slab (its own picks).
+        g_of = np.clip(ids - me * g_local, 0, g_local - 1)
+        e_of = np.clip(ids, 0, e_total - 1)
+        crow = contrib_off[g_of, owner[:, None]] * host.ROWBLK + (
+            slab - slab_base[g_of] - run_start[e_of, owner[:, None]]
+        )
+
+        # Tile order: experts in visit order, slab rows ascending in each.
+        visit_rank = np.argsort(np.argsort(np.arange(g_local) - rows_np * g_local))
+        sends = sorted(
+            (visit_rank[ids[t, k] - me * g_local], slab[t, k], t, k)
+            for t, k in zip(*np.nonzero(mine & rel))
+        )
+        assert counts[1] == len(sends)
+        # Each relay goes out on the semaphore of the visit whose slab rows
+        # hold it: what the sibling waits for per visit (checked below).
+        r_rows = rwords.view(np.uint32)[: counts[1]] & 0xFFFF
+        r_expert = np.searchsorted(slab_base, r_rows, side="right") - 1
+        assert (r_rows < slab_base[r_expert] + rows_np[r_expert]).all()
+        sent_by_visit[me] = np.bincount(visit_rank[r_expert], minlength=g_local)
+        waits[me] = counts[2 + g_local :]
+        for i, (_, row, t, k) in enumerate(sends):
+            assert rwords.view(np.uint32)[i] == row | (crow[t, k] << 16)
+            assert rtok[i] == t
+        lists[me] = (words.view(np.uint32)[: counts[0]], ratios[: counts[0]])
+        # The list runs in tile order: absorbers by visit, then slab row.
+        a_rows = lists[me][0] & 0xFFFF
+        a_expert = np.searchsorted(slab_base, a_rows, side="right") - 1
+        order = visit_rank[a_expert] * (1 << 16) + a_rows
+        assert (np.diff(order) >= 0).all()
+        # The sibling's visits, in its visit order: where each ends and what
+        # it relays here.
+        sib = me ^ 1
+        sib_experts = sorted(
+            range(sib * g_local, (sib + 1) * g_local), key=lambda e: start[e]
+        )
+        sib_experts = [e for e in sib_experts if end[e] > start[e]]
+        for u, e in enumerate(sib_experts):
+            assert counts[2 + u] == end[e] + host.RELAY_LEAD_TILES
+            assert counts[2 + g_local + u] == (rel & (ids == e)).sum()
+        assert (counts[2 + len(sib_experts) : 2 + g_local] >= end.max()).all()
+        # Every entry's absorber is on this shard, a relayed one's pick is
+        # waited for at its absorber's visit head, past the tile it is sent
+        # from.
+        for t, k in zip(*np.nonzero(absorbed)):
+            kb = absorber[t, k]
+            if ids[t, kb] // g_local != me:
+                continue
+            if rel[t, k]:
+                lead = host.RELAY_LEAD_TILES
+                assert start[ids[t, kb]] >= end[ids[t, k]] + lead
+        for t, k in zip(*np.nonzero(mine)):
+            contrib[me, int(crow[t, k])] = (t, k)
+
+    for me in range(ep):
+        np.testing.assert_array_equal(sent_by_visit[me], waits[me ^ 1])
+    # Replay: local adds, then relays, then the sibling's adds; push the rest.
+    final = out.copy()
+    for stage in ("local", "relay"):
+        for me in range(ep):
+            words, ratios = lists[me]
+            for word, rt in zip(words, ratios):
+                a_row, src = word & 0xFFFF, word >> 16
+                if (src >= relay_base) != (stage == "relay"):
+                    continue
+                if src >= relay_base:
+                    t = src - relay_base
+                    (k,) = np.nonzero(rel[t] & (ids[t] // g_local == me ^ 1))[0]
+                else:
+                    t, k = contrib[me, int(src)]
+                kb = absorber[t, k]
+                assert slabs[me][t, kb] == a_row
+                np.testing.assert_allclose(rt, w[t, k] / w[t, kb], rtol=1e-6)
+                final[t, kb] += rt * final[t, k]
+    got = np.zeros((T, H))
+    for t in range(T):
+        for k in range(K):
+            if 0 <= ids[t, k] < e_total and not absorbed[t, k]:
+                got[t] += w[t, k] * final[t, k]
+    want = np.einsum("tk,tkh->th", np.where(ids < e_total, w, 0), out)
+    np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("n,repeats", [(8192, 4), (1024, 4), (80, 6), (24, 10)])
+def test_repeat_bits_matches_numpy_repeat(n, repeats):
+    """The routing scale bits' byte-matmul repeat equals np.repeat for any bit
+    pattern: sign bit, every byte, zero and all-ones words included."""
+    from vllm_torchtpu.kernels.fused_moe.v2.layer import _repeat_bits
+
+    rng = np.random.default_rng(n + repeats)
+    bits = rng.integers(-(1 << 31), 1 << 31, n, dtype=np.int64).astype(np.int32)
+    bits[:3] = (0, -1, np.int32(-(1 << 31)))
+    np.testing.assert_array_equal(
+        np.asarray(_repeat_bits(jnp.asarray(bits), repeats)), np.repeat(bits, repeats)
+    )

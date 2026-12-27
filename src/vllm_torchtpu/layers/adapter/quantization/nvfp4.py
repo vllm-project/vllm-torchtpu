@@ -92,6 +92,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     load_kmajor_fp4,
     prebuild_fused_moe_kernel,
     prebuild_fused_moe_shared_kernel,
+    prebuild_fused_moe_shared_rs_kernel,
     requant_load_kmajor_fp4,
 )
 from vllm_torchtpu.layers.adapter.linear_common import quantized_matmul_fp4
@@ -721,6 +722,15 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """(weights, physical slot ids, logical expert ids); the logical ids
         feed the TP-dense decode experts (TPU_MOE_TP_DENSE_FP4_MAX_TOKENS)."""
+        return self.route_physical(layer, *self.route_select(layer, x, router_logits))
+
+    def route_select(
+        self, layer: TpuRoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """The routing decision of x's rows: (weights, logical expert ids,
+        whether the padded rows' weights are already zero). Row-local, so a
+        caller may route a row shard and join the shards' results before
+        `route_physical`."""
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE
         # methods so the routing-simulation hook lives in exactly one place.
@@ -745,9 +755,20 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         topk_weights, topk_ids = moe_routing.route(
             layer, x, router_logits, padding_mask=padding_mask
         )
+        return topk_weights, topk_ids, padding_done or not skip_padded
+
+    def route_physical(
+        self,
+        layer: TpuRoutedExperts,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        padding_done: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`route_select`'s decision over the step's rows as (weights,
+        physical slot ids, logical expert ids)."""
         if moe_route_trace.ENABLED:
             moe_route_trace.record(layer, topk_ids)
-        if skip_padded and not padding_done:
+        if not padding_done:
             # Padded rows get zero weights, so the grouped matmul skips them
             # (skip_padded_tokens) instead of reading their experts' weights.
             topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
@@ -774,15 +795,65 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             or enable_pipelined_collective_and_compute()
         )
 
+    def prebuild_shared_rs(self, layer: RoutedExperts, armed, parts: int) -> None:
+        """Build the ops `apply_monolithic_shared` takes with ``reduce_scatter``
+        (the armed qar_reduce_scatter record ``armed``), outside a traced
+        forward: the layer's current layout (stacked under the MK backbone),
+        on bf16 rows and, where its op is built, on e4m3 rows."""
+        layer = cast("TpuRoutedExperts", layer)
+        assert self._tpu_activation_str is not None
+        statics = dict(
+            topk=layer.moe_config.experts_per_token,
+            activation=self._tpu_activation_str,
+            tp_dense=moe_tp_dense.active(layer),
+            native_experts=moe_redundant.native_experts(layer),
+            stacked=mkb_layout.ep_row(layer) is not None,
+        )
+        e4m3 = [False]
+        if fused_moe_shared_e4m3_ready(use_ep=True, **statics):
+            e4m3.append(True)
+        for e4m3_rows in e4m3:
+            prebuild_fused_moe_shared_rs_kernel(
+                armed, parts=parts, e4m3_rows=e4m3_rows, **statics
+            )
+
+    def e4m3_rows_ready(self, layer: RoutedExperts, hidden_size: int) -> bool:
+        """Whether `apply_monolithic_shared` hands e4m3 rows (or their int32
+        words, TPU_MINIMAX_M3_SP_FFN_WORDS) as they are to the routed experts
+        on a step `fused_moe_gmm.e4m3_lhs_step` admits: the e4m3-rows op
+        prebuilt, expert parallelism, and `fused_moe_gmm._e4m3_lhs_applies`'
+        layer conditions (native fp4 weights over unpadded hidden rows; this
+        method has no biases and no rhs_quant_dtype). Reads dtypes and
+        shapes only (a trace's graph inputs follow first use)."""
+        layer = cast("TpuRoutedExperts", layer)
+        activation_str = self._tpu_activation_str
+        if activation_str is None or layer._experts_start is None:
+            return False
+        if not fused_moe_shared_e4m3_ready(
+            topk=layer.moe_config.experts_per_token,
+            activation=activation_str,
+            use_ep=True,
+            tp_dense=moe_tp_dense.active(layer),
+            native_experts=moe_redundant.native_experts(layer),
+            stacked=mkb_layout.ep_row(layer) is not None,
+        ):
+            return False
+        w13, w2 = mkb_layout.ep_operands(layer)[:2]
+        fp4 = torch.float4_e2m1fn_x2
+        # K-major [..., K, N]: the contracting (hidden) dim is the second last.
+        return w13.dtype == fp4 and w2.dtype == fp4 and w13.shape[-2] == hidden_size
+
     def apply_monolithic_shared(
         self,
         layer: RoutedExperts,
         x: torch.Tensor,
-        router_logits: torch.Tensor,
+        router_logits: torch.Tensor | None,
         shared_act: torch.Tensor,
         shared_w: torch.Tensor,
         shared_scale: torch.Tensor,
         rows: tuple[torch.Tensor, torch.Tensor] | None = None,
+        routing: tuple[torch.Tensor, torch.Tensor, bool] | None = None,
+        reduce_scatter=None,
     ) -> torch.Tensor:
         """apply_monolithic's GMM path plus the shared expert's down
         projection, added inside the TensorCore combine where it runs
@@ -790,11 +861,22 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
 
         ``rows``: ``x``'s e4m3 rows and per-row f32 scales (an SP step's e4m3
         all-gather, TPU_MOE_SP_E4M3_LHS); the routed experts then take them
-        instead of ``x`` (routing still reads ``x``)."""
+        instead of ``x`` (routing still reads ``x``). The rows may come as
+        int32 words (TPU_MINIMAX_M3_SP_FFN_WORDS, with ``routing``: ``x``
+        is then unread).
+
+        ``routing``: `route_select`'s decision for x's rows, made elsewhere
+        (TPU_MINIMAX_M3_SP_LOCAL_ROUTE); ``router_logits`` is then None.
+
+        ``reduce_scatter``: as `fused_moe_gmm_shared`'s (TPU_MINIMAX_M3_COMBINE_RS,
+        its op built by `prebuild_shared_rs`)."""
         layer = cast("TpuRoutedExperts", layer)
         activation_str = self._tpu_activation_str
         assert activation_str is not None
-        topk_weights, topk_ids = self._gmm_route(layer, x, router_logits)
+        if routing is None:
+            topk_weights, topk_ids = self._gmm_route(layer, x, router_logits)
+        else:
+            topk_weights, topk_ids, _ = self.route_physical(layer, *routing)
         tp_dense = moe_tp_dense.active(layer)
         native = moe_redundant.native_experts(layer)
         mkb_row = mkb_layout.ep_row(layer)
@@ -806,6 +888,11 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             native_experts=native,
             stacked=mkb_row is not None,
         ):
+            if rows[0].dtype == torch.int32:
+                # Row words (TPU_MINIMAX_M3_SP_FFN_WORDS) have no bf16 x.
+                raise RuntimeError(
+                    "TPU_MINIMAX_M3_SP_FFN_WORDS: the e4m3-rows MoE op was not prebuilt"
+                )
             logger.warning_once(
                 "TPU_MOE_SP_E4M3_LHS: the e4m3-rows MoE op was not prebuilt; "
                 "the routed experts take the bf16 rows"
@@ -834,6 +921,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 tp_dense=(moe_tp_dense.operands(layer) if tp_dense else None),
                 native_experts=native,
                 layer=mkb_layer,
+                reduce_scatter=reduce_scatter,
                 **row_kw,
             )
         return fused_moe_gmm_shared(
@@ -853,6 +941,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             # Same subgraph inputs as apply_monolithic's TP-dense op.
             tp_dense=(moe_tp_dense.operands(layer) if tp_dense else None),
             native_experts=native,
+            reduce_scatter=reduce_scatter,
             **row_kw,
         )
 

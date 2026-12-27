@@ -25,9 +25,11 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 E4M3_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
-# Vocabulary rows per weight tile (multiple of 128): 11 MiB of e4m3 at a
-# 6144 hidden size, double-buffered.
-BLOCK_V = 1792
+# Vocabulary rows per weight tile: a multiple of `lm_head_stream.CHUNK_ROWS`
+# gives the bits of its fused e4m3 all-to-all (measured on tpu7x only; 1792
+# or 256 do not; TPU_LM_HEAD_STREAM_A2A's arm-time self-test checks it).
+# 15 MiB of e4m3 at a 6144 hidden size, double-buffered.
+BLOCK_V = 2560
 # Activation rows per step; more rows split into row tiles.
 BLOCK_M = 512
 

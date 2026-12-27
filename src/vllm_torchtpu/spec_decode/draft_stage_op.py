@@ -52,6 +52,26 @@ def ar_mode(rows: int) -> str | None:
     return "flat"
 
 
+# The largest draft bucket the stage compiles for within its 62 MiB VMEM limit (ring depth 6: 60 MiB at 96 rows,
+# deviceless tpu7x at the c32 draft geometry).
+MAX_ROWS = 96
+
+
+def stage_ar_mode(rows: int) -> str | None:
+    """The all-reduce form the stage runs at `rows`: the served form (`ar_mode`), or the two-level full form where
+    the served one is the recursive-halving kernel's with bf16 partial sums (the draft's at 64-96 rows at c32: draft
+    all-reduces never take the int8 modes, which run bf16 there) and the two-level kernel is armed in full mode. Its
+    in-kernel body takes any row count that is a multiple of 8 (TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS bounds only the
+    standalone call). Both round bf16 partial sums; the stage is not bitwise to the served step either way. None: no
+    form."""
+    mode = ar_mode(rows)
+    if (mode is None and envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE != "f32"
+            and envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE == "full"
+            and envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS > 0):
+        return "hier_full"
+    return mode
+
+
 @dataclasses.dataclass
 class DraftStage:
     op: object
@@ -68,13 +88,15 @@ class DraftStage:
     kn: torch.Tensor            # [L, d] f32
     attns: list                 # the draft layers' Attention modules (caches, metadata key)
     rotary: object
+    laid_out: bool = False      # logits in the fast Markov kernel's layout (full_call blocks_out)
     ref: dict = dataclasses.field(default_factory=dict)  # f32 reference inputs (CHECK=f32): ws, lm_head, geometry
 
     def serves(self, rows: int) -> bool:
         return rows in self.buckets
 
     def logits(self, emb: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        """[t, vs] bf16 draft logits shard of every row (the caller slices the request rows)."""
+        """bf16 draft logits shard: [t, vs] for every row (the caller slices the request rows), or with `laid_out`
+        the request rows as [block, padded_rows(t // block), padded_vocab(vs)] (`markov_draft_laid_out`'s input)."""
         from vllm.forward_context import get_forward_context
 
         md = get_forward_context().attn_metadata
@@ -177,7 +199,7 @@ def _make_op(mesh, cfg: dict):
     def body(emb, cs, seq_lens, block_tables, qsl, dcp_rank, meta, rank, wt, nw_in, nw_post, qn, kn, caches):
         t, h = emb.shape
         mp = -(-t // 16) * 16
-        mode = ar_mode(t)
+        mode = stage_ar_mode(t)
         d, rd = cfg["d"], cfg["rd"]
         half = rd // 2
         csf = cs.astype(jnp.float32)
@@ -193,12 +215,17 @@ def _make_op(mesh, cfg: dict):
                          meta=meta.reshape(2), scalars=scal, num_cols=ncol, window=cfg["window"],
                          sm_scale=cfg["sm_scale"], rank=rank.reshape(1), tab=tab, block=cfg["block"],
                          emb_reduced=True, attend_opt=cfg["opt"], dcp=cfg["dcp"], head_ranks=cfg["head_ranks"],
-                         k_scale=cfg["k_scale"], v_scale=cfg["v_scale"])
-        return y[:t]
+                         k_scale=cfg["k_scale"], v_scale=cfg["v_scale"],
+                         **({"blocks_out": t // cfg["block"]} if cfg["laid_out"] else {}))
+        return y if cfg["laid_out"] else y[:t]
 
     specs = tuple(P(axis) for _ in NAMES)
 
     def fake(emb, *args):
+        if cfg["laid_out"]:
+            from vllm_torchtpu.kernels.collectives import markov_argmax
+            return emb.new_empty((cfg["block"], markov_argmax.padded_rows(emb.shape[0] // cfg["block"]),
+                                  markov_argmax.padded_vocab(cfg["vs"])))
         return emb.new_empty((emb.shape[0], cfg["vs"]))
 
     return mkbb._jax_op("pallas::dspark_draft_stage", mesh, body, NAMES, specs, P(axis), fake,
@@ -219,7 +246,7 @@ def arm(draft_model, block_size: int):
     from vllm_torchtpu.kernels.experimental.mkb import draft_stage as DS
     from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mkbb
     from vllm_torchtpu.models.minimax_m3 import norm_hoist
-    from vllm_torchtpu.models.minimax_m3.dspark import _flipped_weight
+    from vllm_torchtpu.models.minimax_m3.dspark import matrix_weight
 
     buckets = parse_buckets(envs.TPU_DSPARK_DRAFT_STAGE)
     tp = parallel_state.get_tp_group()
@@ -229,9 +256,13 @@ def arm(draft_model, block_size: int):
     armed = par.armed_for(tuple(int(r) for r in tp.ranks))
     if armed is None or not armed.rank_ordered:
         refusal = "the Pallas all-reduce is not armed rank-ordered over the TP group"
-    bad = [b for b in buckets if ar_mode(b) is None or b % 8]
+    bad = [b for b in buckets if stage_ar_mode(b) is None or b % 8 or b > MAX_ROWS]
     if refusal is None and bad:
-        refusal = f"buckets {bad}: no in-kernel all-reduce form (RH) or not a multiple of 8"
+        refusal = (f"buckets {bad}: no in-kernel all-reduce form (an f32 RH, or no two-level kernel in full mode), "
+                   f"not a multiple of 8, or past {MAX_ROWS} rows")
+    if (refusal is None and any(stage_ar_mode(b) != "flat" for b in buckets)
+            and not mkbb._ar_tab(armed, 5)):
+        refusal = "a two-level bucket, but the two-level all-reduce's layout table is not built"
     attns = [layer.self_attn.attn for layer in layers]
     impls = [a.impl for a in attns]
     if refusal is None and any(getattr(i, "sharded_draft_dcp", None) is None for i in impls):
@@ -247,12 +278,12 @@ def arm(draft_model, block_size: int):
     ws = []
     if refusal is None:
         for layer in layers:
-            row = [_flipped_weight(layer.self_attn.qkv_proj, torch.bfloat16),
-                   _flipped_weight(layer.self_attn.o_proj, torch.bfloat16),
-                   _flipped_weight(layer.mlp.gate_up_proj, torch.bfloat16),
-                   _flipped_weight(layer.mlp.down_proj, torch.bfloat16)]
+            row = [matrix_weight(layer.self_attn.qkv_proj, torch.bfloat16),
+                   matrix_weight(layer.self_attn.o_proj, torch.bfloat16),
+                   matrix_weight(layer.mlp.gate_up_proj, torch.bfloat16),
+                   matrix_weight(layer.mlp.down_proj, torch.bfloat16)]
             if any(w is None for w in row):
-                refusal = "a draft weight is not a plain flipped bf16 matrix"
+                refusal = "a draft weight is not a bf16 matrix (plain or column blocks)"
                 break
             ws.append(row)
         if refusal is None and draft_model.lm_head.weight.dtype != torch.bfloat16:
@@ -292,7 +323,8 @@ def arm(draft_model, block_size: int):
                rd=int(a0.rotary_emb.rotary_dim), ff=ws[0][3].shape[0], vs=draft_model.lm_head.weight.shape[0],
                layers=len(layers), eps=float(layers[0].input_layernorm.variance_epsilon),
                swiglu=(act.swiglu_limit, act.alpha, act.beta), sm_scale=float(impl.scale),
-               opt=frozenset(cda.attend_opt()), k_scale=sd["k_scale"], v_scale=sd["v_scale"])
+               opt=frozenset(cda.attend_opt()), k_scale=sd["k_scale"], v_scale=sd["v_scale"],
+               laid_out=bool(envs.TPU_DSPARK_MARKOV_KERNEL_FAST))
     f32 = lambda x: x.detach().to(torch.float32)
     nw_in = torch.stack([f32(norm_hoist.gemma_weight(lyr.input_layernorm)) for lyr in layers]
                         + [f32(norm_hoist.gemma_weight(model.norm))]).contiguous()
@@ -303,13 +335,13 @@ def arm(draft_model, block_size: int):
     stage = DraftStage(op=op, buckets=buckets, block=block_size, vs=cfg["vs"], rank=armed.rank,
                        meta=attns[0].draft_pair_meta.reshape(1, 2).to(torch.int32),
                        dcp_rank=attns[0].draft_dcp_rank.reshape(1).to(torch.int32), wt=wt, nw_in=nw_in,
-                       nw_post=nw_post, qn=qn, kn=kn, attns=attns, rotary=a0.rotary_emb)
+                       nw_post=nw_post, qn=qn, kn=kn, attns=attns, rotary=a0.rotary_emb, laid_out=cfg["laid_out"])
     if envs.TPU_DSPARK_DRAFT_STAGE_CHECK == "f32":
         stage.ref = dict(ws=ws, lm_head=draft_model.lm_head.weight, eps=cfg["eps"], rd=cfg["rd"], hq=hq,
                          d=cfg["d"], swiglu=cfg["swiglu"])
     logger.info("TPU_DSPARK_DRAFT_STAGE: draft stage armed for draft buckets %s (mesh index %d, %d layers, stream "
                 "%d tiles = %.0f MiB, AR %s)", buckets, me, len(layers), wt.shape[0],
-                wt.numel() * 2 / 2**20, [ar_mode(b) for b in buckets])
+                wt.numel() * 2 / 2**20, [stage_ar_mode(b) for b in buckets])
     return stage
 
 

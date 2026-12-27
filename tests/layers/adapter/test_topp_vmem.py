@@ -120,10 +120,12 @@ def test_kernel_matches_model_search(rows, seed):
     for probs in _cases(rng, rows):
         p = _ps(rng, probs)
         want = _model_threshold(probs, p, win)
-        for depth, f32, skip in ((1, False, False), (2, True, True), (3, False, True)):
+        variants = ((1, False, False, False), (2, True, True, False),
+                    (3, False, True, False), (3, False, False, True))
+        for depth, f32, skip, packed in variants:
             got = tv.vmem_threshold(
                 jnp.asarray(probs), jnp.asarray(p), depth=depth, f32=f32, skip=skip,
-                interpret=True,
+                packed=packed, interpret=True,
             )
             np.testing.assert_array_equal(
                 np.asarray(got).view(np.int32), np.asarray(want).view(np.int32)
@@ -187,3 +189,119 @@ def test_spec_search_equals_search_any_predicate(depth):
     want = tv.search((8, 128), lt)
     got = tv.spec_search((8, 128), lambda thrs: [lt(t) for t in thrs], depth)
     np.testing.assert_array_equal(np.asarray(got).view(np.int32), np.asarray(want).view(np.int32))
+
+
+# --------------------------------------------------------------------------
+# One row (XLA's one-row order) and two rows (window 782)
+# --------------------------------------------------------------------------
+
+
+def _cpu_lane_sum(lanes):
+    """The kernel's lane sum as interpret mode runs it (CPU XLA's order)."""
+    v = jnp.broadcast_to(jnp.asarray(lanes, jnp.float32), (8, tv.VOCAB_TILE))
+    return np.asarray(jnp.sum(v, axis=1, keepdims=True))[0, 0]
+
+
+def _model_threshold_1row(probs, p):
+    x32 = np.asarray(probs.astype(np.float32))[0]
+
+    def mass_lt_p(thr):
+        w = np.where(x32 >= np.asarray(thr)[0], x32, np.float32(0))
+        m = tv.model_mass_1row_np(w, _cpu_lane_sum)
+        return jnp.asarray(np.asarray([m]) < p)
+
+    return tv.search((1,), mass_lt_p)
+
+
+def test_xla_order_known():
+    assert tv.xla_order_known(1, V) and tv.xla_order_known(2, V)
+    assert not tv.xla_order_known(1, V - 128) and not tv.xla_order_known(3, V)
+    assert set(tv.SERVE_ROWS) >= {1, 2}
+
+
+@pytest.mark.parametrize("native,packed", [(False, False), (True, False), (True, True)])
+def test_one_row_mass_kernel_matches_model(native, packed):
+    rng = np.random.default_rng(5)
+    rows = list(_cancel_rows(rng, 2)) + [c[0] for c in _cases(rng, 1)]
+    for x in rows:
+        x32 = x.astype(np.float32)
+        for t in (np.float32(-3e38), np.float32(4.0), np.float32(1.0 / V)):
+            want = tv.model_mass_1row_np(np.where(x32 >= t, x32, 0), _cpu_lane_sum)
+            got = tv.vmem_mass(
+                jnp.asarray(x)[None], jnp.asarray([t]), native=native, packed=packed,
+                interpret=True,
+            )
+            np.testing.assert_array_equal(
+                np.asarray(got).view(np.int32), np.asarray([want]).view(np.int32)
+            )
+
+
+def test_one_row_model_mutants_differ():
+    """Negative control: the order model is not order-blind on cancelling rows
+    (tiles swapped in pairs, another sublane pairing)."""
+    rng = np.random.default_rng(6)
+    x = _cancel_rows(rng, 8).astype(np.float32)
+    good = [tv.model_mass_1row_np(r) for r in x]
+    swapped = []
+    for r in x:
+        t = np.zeros(196 * tv.ROW_TILE, np.float32)
+        t[:V] = r
+        t = t.reshape(98, 2, tv.ROW_TILE)[:, ::-1].reshape(-1)[:V]
+        swapped.append(tv.model_mass_1row_np(t))
+    assert sum(g != s for g, s in zip(good, swapped)) >= 4
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_one_row_kernel_matches_model_search(seed):
+    rng = np.random.default_rng(seed)
+    for probs in _cases(rng, 1):
+        p = _ps(rng, probs)
+        want = _model_threshold_1row(probs, p)
+        variants = ((1, False, False), (2, True, False), (3, True, True))
+        for depth, native, packed in variants:
+            got = tv.vmem_threshold(jnp.asarray(probs), jnp.asarray(p), depth=depth,
+                                    native=native, packed=packed, interpret=True)
+            np.testing.assert_array_equal(
+                np.asarray(got).view(np.int32), np.asarray(want).view(np.int32)
+            )
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_two_row_kernel_matches_model_search(seed):
+    rng = np.random.default_rng(seed)
+    win = tv.window_tiles(2, V)
+    for probs in _cases(rng, 2):
+        p = _ps(rng, probs)
+        want = _model_threshold(probs, p, win)
+        got = tv.vmem_threshold(jnp.asarray(probs), jnp.asarray(p), interpret=True)
+        np.testing.assert_array_equal(
+            np.asarray(got).view(np.int32), np.asarray(want).view(np.int32)
+        )
+
+
+@pytest.mark.parametrize("rows", [2, 8])
+def test_packed_mass_kernel_matches_model(rows):
+    rng = np.random.default_rng(rows + 40)
+    x = _cancel_rows(rng, rows)
+    win = tv.window_tiles(rows, V)
+    x32 = x.astype(np.float32)
+    for thr in (np.full(rows, -3e38, np.float32), np.full(rows, 4.0, np.float32)):
+        w = np.where(x32 >= thr[:, None], x32, 0)
+        want = tv._rb_np(tv.model_mass_np(w, win))
+        x_, thr_ = jnp.asarray(x), jnp.asarray(thr)
+        got = tv.vmem_mass(x_, thr_, block_rows=rows, packed=True, interpret=True)
+        np.testing.assert_array_equal(
+            np.asarray(got).view(np.int32), want.view(np.int32)
+        )
+
+
+def test_bf16_ceil_bits():
+    """The smallest bf16 >= t: ``f32(x) >= t`` iff ``x >= ceil`` for every bf16
+    x, on bf16-exact, between-bf16, negative, zero and edge thresholds."""
+    t = [0.0, -0.0, 1.0, 1.0 + 2.0**-20, -(1.0 + 2.0**-20), 3.4e38, 1e-40, -1e-40]
+    t = np.array(t + [2.0**-127, 0.95, -3e38], np.float32)
+    c = np.asarray(tv._bf16_ceil_bits(jnp.asarray(t))).view(np.float32)
+    xs = np.unique((np.arange(1 << 16, dtype=np.uint32) << 16).view(np.float32))
+    xs = xs[np.isfinite(xs) | np.isinf(xs)]
+    for ti, ci in zip(t, c):
+        np.testing.assert_array_equal(xs >= ti, xs >= ci)

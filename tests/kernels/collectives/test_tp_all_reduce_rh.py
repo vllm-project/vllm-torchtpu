@@ -482,6 +482,15 @@ def test_rh_int8_large_rows_bits(interpret, rows):
         np.testing.assert_array_equal(got[i], want)
 
 
+def test_rh_barrier_weights_identify_the_partner():
+    """Each staged entry-barrier wait passes only once its own partner signalled:
+    no subset of the lighter partners' signals reaches a heavier partner's weight
+    (the waits' placement is guarded by test_no_races)."""
+    heavy_first = (rh._SIB_SIGNAL, rh._P2_SIGNAL, rh._P3_SIGNAL)
+    for i, w in enumerate(heavy_first):
+        assert sum(heavy_first[i + 1:]) < w
+
+
 def test_rh_kernel_cap():
     par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
     assert par.rh_applies(336, H, N, 64)  # 4128768 B
@@ -794,6 +803,38 @@ def test_rh_i8q1_routing(monkeypatch):
             assert key == (rows, H, 2, g) and nrows == rh._TAB_ROWS + 1
         else:
             assert key[2] == "bf16" and nrows == rh._TAB_ROWS
+
+
+def test_rh_mode_rows(monkeypatch):
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS: an int8 op's rows in a listed
+    range take that int8 mode, in `_body` too; other rows, and ops of a
+    non-int8 mode (the draft's bf16), keep their own."""
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    env = "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE_ROWS"
+    monkeypatch.delenv(env, raising=False)
+    assert par.rh_rows_mode(96, "i8") == "i8"
+    monkeypatch.setenv(env, "i8q1@64-96; i8rs@200-210")
+    want = {32: "i8", 64: "i8q1", 96: "i8q1", 128: "i8", 208: "i8rs", 256: "i8"}
+    assert {r: par.rh_rows_mode(r, "i8") for r in want} == want
+    assert par.rh_rows_mode(96, "bf16") == "bf16"
+    for bad in ("bf16@64-96", "i8q1@64", "i8q1", "i8q1@96-64"):
+        monkeypatch.setenv(env, bad)
+        with pytest.raises(ValueError):
+            par.rh_rows_mode(96, "i8")
+    monkeypatch.setenv(env, "i8q1@64-96")
+    seen = []
+
+    def rec(x, rank, tab, mode, parts):
+        seen.append((x.shape[0], mode))
+        return x
+
+    monkeypatch.setattr(par.rh_ar, "all_reduce", rec)
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    body = par._body(N, 589824, "x", rh_tab=tab, rh_min_rows=64, rh_mode="i8",
+                     rh_parts=2, rh_max_rows=512)
+    for rows in (64, 96, 128, 192):
+        body(jnp.zeros((rows, H), jnp.bfloat16), jnp.zeros((1,), jnp.int32))
+    assert seen == [(64, "i8q1"), (96, "i8q1"), (128, "i8"), (192, "i8")]
 
 
 def test_rh_i8q1_default_off_and_draft(monkeypatch):

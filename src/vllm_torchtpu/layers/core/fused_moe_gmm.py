@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+import re
 from typing import NamedTuple
 
 import jax
@@ -21,6 +22,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels import moe_replica_assign
+from vllm_torchtpu.kernels.collectives import combine_reduce_scatter as combine_rs
 from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     can_use_dense_expert,
     dense_expert_moe,
@@ -184,6 +186,16 @@ _COUNTING_SORT_BLOCK = 512
 # Ragged permute keeps the packed sort so SparseCore gather overlap is
 # unchanged, and past one block the scatter costs more than that sort.
 _COUNTING_SORT_SCATTER_MAX_ROWS = _COUNTING_SORT_BLOCK
+
+
+def onehot_permute_threshold_bound() -> int:
+    """An upper bound of `resolve_onehot_permute_threshold` that reads no
+    device info (so a traced forward can call it): the explicit value, else
+    the auto cap."""
+    explicit = envs.ONEHOT_MOE_PERMUTE_THRESHOLD
+    if explicit is not None and explicit >= 0:
+        return explicit
+    return _ONEHOT_AUTO_CAP
 
 
 def resolve_onehot_permute_threshold() -> int:
@@ -541,8 +553,13 @@ def prepare_routed_gmm_inputs(
     with_valid_count: bool = False,
     defer_bounded_permute: bool = False,
     hidden_row_scale: jax.Array | None = None,
+    rows_dtype: jnp.dtype | None = None,
 ) -> tuple[jax.Array, ...]:
     """Prepare the local-only routing layout using already-local expert ids.
+
+    ``rows_dtype`` (with `hidden_row_scale`): `hidden_states_local` are int32
+    words holding the e4m3 rows (`ragged_gather_v2`'s); only the SparseCore
+    ragged permute takes them.
 
     With `hidden_row_scale` (f32 ``[T, 1]``, TPU_MOE_SP_E4M3_LHS) the hidden
     states are e4m3 rows: they are gathered as they are and a last value holds
@@ -564,7 +581,7 @@ def prepare_routed_gmm_inputs(
     the mask filters out. Always running the masked branch keeps a single
     code path.
     """
-    num_tokens_local = hidden_states_local.shape[0]
+    num_tokens_local = topk_indices_local.shape[0]
     row_scale_sorted = None
     topk_indices_flat = topk_indices_local.flatten()
     topk_weights_flat = topk_weights_local.flatten()
@@ -710,6 +727,7 @@ def prepare_routed_gmm_inputs(
                 token_indices_sorted,
                 jnp.array([0], dtype=jnp.int32),
                 valid_count,
+                **({} if rows_dtype is None else {"rows_dtype": rows_dtype}),
             )
             if hidden_row_scale is not None:
                 # The row scales ride the same SparseCore gather, lane-broadcast
@@ -724,6 +742,8 @@ def prepare_routed_gmm_inputs(
                     valid_count,
                 )
     else:
+        if rows_dtype is not None:
+            raise ValueError("int32 row words need the SparseCore ragged permute")
         x = hidden_states_local[token_indices_sorted]
     out = (
         x,
@@ -867,8 +887,14 @@ def moe_gmm(
     combine_matrix: jax.Array | None = None,
     layer: jax.Array | None = None,
     lhs_row_scale: jax.Array | None = None,
+    reduce_scatter: tuple | None = None,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
+
+    ``reduce_scatter`` (rank, ``combine_reduce_scatter.RowScatter``), with
+    ``shared``: the TensorCore combine and the TP row reduce-scatter of its
+    output run as one kernel, and the result is this rank's
+    [num_tokens / 8, H] rows of the sum over ranks; any other path raises.
 
     ``layer`` (TPU_MINIMAX_M3_MK_BACKBONE): w1/w2 and scales are [L, ...]
     stacks read at this row (fp4 gmm_v2_mlp path only).
@@ -1171,6 +1197,30 @@ def moe_gmm(
             envs.TPU_MOE_TC_COMBINE and tc_combine_mod.supported(num_tokens, *tc_args)
         ):
             pieces = _combine_pieces(num_tokens, tc_args)
+            if reduce_scatter is not None:
+                if shared is None or pieces != 1:
+                    raise ValueError(
+                        "the fused combine reduce-scatter needs one "
+                        "shared-in-combine TensorCore combine call"
+                    )
+                rank, spec = reduce_scatter
+                act, ws, wscale, routed_scale, *row = shared
+                return combine_rs.combine_reduce_scatter(
+                    gmm2_res,
+                    argsort_revert_indices,
+                    topk_weights_flat,
+                    valid_mask_flat,
+                    combine_sizes,
+                    act,
+                    ws,
+                    wscale,
+                    rank,
+                    spec.tab(),
+                    topk=topk,
+                    routed_scale=routed_scale,
+                    parts=spec.parts,
+                    layer=row[0] if row else None,
+                ).astype(x_dtype)
             per = num_tokens // pieces
             out = []
             for i in range(pieces):
@@ -1314,6 +1364,43 @@ def _tc_shared_applies(
     )
 
 
+def combine_rs_applies(
+    num_tokens: int,
+    hidden: int,
+    topk: int,
+    local_experts: int,
+    native_experts: int | None,
+    shared_k: int,
+    shared_w_dtype,
+    parts: int,
+) -> bool:
+    """Whether an EP shared-in-combine ``fused_moe_func`` step reaches
+    moe_gmm's TensorCore combine in one call and the fused combine
+    reduce-scatter takes it (``reduce_scatter=``): past the dense-expert caps
+    and the one-hot threshold, on the groups the combine plans for
+    (``combine_experts``), without TPU_MOE_TC_COMBINE_PIECES pieces. A dual
+    layout or a padded hidden size is not checked here: fused_moe_func
+    raises on them."""
+    if not envs.USE_MOE_SPARSE_CORE:
+        return False
+    onehot = resolve_onehot_permute_threshold()
+    dense_cap = max(
+        _DENSE_EXPERT_THRESHOLD, _DENSE_FP4_MAX_TOKENS, _DENSE_FP4_SPARSE_MAX_TOKENS
+    )
+    if num_tokens <= dense_cap or num_tokens * topk <= onehot:
+        return False
+    above_cap = num_tokens * topk > moe_replica_assign.MAX_ROUTES
+    experts = (
+        native_experts if native_experts is not None and above_cap else local_experts
+    )
+    args = (num_tokens, hidden, topk, experts, jnp.bfloat16, shared_k, shared_w_dtype)
+    if _combine_pieces(num_tokens, (hidden, topk, experts, jnp.bfloat16)) != 1:
+        return False
+    return _tc_shared_applies(
+        *args, use_ep=True, use_sparse_core=True, onehot_moe_permute_threshold=onehot
+    ) and combine_rs.supported(*args, parts=parts)
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -1326,6 +1413,7 @@ def _tc_shared_applies(
         "skip_padded_tokens",
         "shared_routed_scale",
         "native_experts",
+        "reduce_scatter",
     ),
 )
 def fused_moe_func(
@@ -1354,8 +1442,16 @@ def fused_moe_func(
     tp_experts: "TpSlicedExperts | None" = None,
     layer: jax.Array | None = None,
     hidden_row_scale: jax.Array | None = None,
+    reduce_scatter: "combine_rs.RowScatter | None" = None,
+    rs_rank: jax.Array | None = None,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
+
+    ``reduce_scatter`` (static) with ``rs_rank`` (this rank's mesh index):
+    the shared-in-combine TensorCore combine runs fused with the TP row
+    reduce-scatter of its output (``combine_reduce_scatter``) and the result
+    is this rank's [T / 8, H] rows of the sum over ranks; a step that would
+    take another path raises.
 
     ``layer`` (int32 [1], TPU_MINIMAX_M3_MK_BACKBONE): w1, w2 and their scales
     are ``[L, ...]`` stacks (layers/adapter/mkb_layout.py) read in place at
@@ -1367,6 +1463,9 @@ def fused_moe_func(
     is e4m3 rows with these per-row scales. The SparseCore-gathered fp4
     expert path (`_e4m3_lhs_applies`) moves and contracts them as they are;
     every other path takes them dequantized to bf16. The result is bf16.
+    The e4m3 rows may come as int32 words [T / 4, H]
+    (TPU_MINIMAX_M3_SP_FFN_WORDS, `ragged_gather_v2`'s ``rows_dtype``),
+    which only that path takes: any other raises.
 
     ``tp_experts`` is the dual layout of EP weights (TPU_MOE_DUAL_LAYOUT_MAX_TOKENS,
     layers/adapter/dense_fp4_dual.py): this rank's TP slice of every routed
@@ -1432,12 +1531,26 @@ def fused_moe_func(
         w2_scale = jnp.expand_dims(w2_scale, 2)
 
     num_tokens, hidden_size = hidden_states.shape
+    rows_dtype = None
+    if hidden_states.dtype == jnp.int32:
+        if hidden_row_scale is None:
+            raise ValueError("int32 hidden states are e4m3 row words with scales")
+        rows_dtype = jnp.dtype(jnp.float8_e4m3fn)
+        num_tokens = hidden_row_scale.shape[0]
     if hidden_row_scale is not None and not _e4m3_lhs_applies(
-        hidden_states, w1v, w2v, w1_bias, w2_bias,
+        jax.ShapeDtypeStruct((num_tokens, hidden_size), rows_dtype)
+        if rows_dtype is not None
+        else hidden_states,
+        w1v, w2v, w1_bias, w2_bias,
         topk=topk, use_ep=use_ep, use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype, dual=tp_experts is not None,
     ):
+        if rows_dtype is not None:
+            raise ValueError(
+                "TPU_MINIMAX_M3_SP_FFN_WORDS: this step does not take the "
+                "SparseCore e4m3 permute, the only reader of row words"
+            )
         hidden_states = dequantize_rows_fp8(hidden_states, hidden_row_scale)
         hidden_row_scale = None
     # The hidden rows' logical dtype (bf16 for e4m3 rows).
@@ -1711,6 +1824,7 @@ def fused_moe_func(
         with_valid_count=_VALID_COUNT_FROM_SORT,
         defer_bounded_permute=fold is not None,
         **({} if hidden_row_scale is None else {"hidden_row_scale": hidden_row_scale}),
+        **({} if rows_dtype is None else {"rows_dtype": rows_dtype}),
     )
     x_row_scale = None
     if hidden_row_scale is not None:
@@ -1756,6 +1870,11 @@ def fused_moe_func(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
     ) and padded_hidden_size == hidden_size
+    if reduce_scatter is not None and not tc_shared:
+        raise ValueError(
+            "the fused combine reduce-scatter needs the shared-in-combine "
+            "TensorCore combine"
+        )
     x = moe_gmm(
         x,
         w1,
@@ -1781,9 +1900,32 @@ def fused_moe_func(
         combine_experts=combine_experts,
         layer=layer,
         **({} if x_row_scale is None else {"lhs_row_scale": x_row_scale}),
+        reduce_scatter=None if reduce_scatter is None else (rs_rank, reduce_scatter),
     )
+    if reduce_scatter is not None:
+        return x
     x = x[:num_tokens, :hidden_size]
     return x if tc_shared else _with_shared(x, shared)
+
+
+def e4m3_lhs_step(
+    num_tokens: int, topk: int, *, use_sparse_core: bool,
+    onehot_moe_permute_threshold: int, dual: bool,
+) -> bool:
+    """`_e4m3_lhs_applies`' conditions on the step alone (no weights): an EP
+    step of ``num_tokens`` would take the SparseCore ragged gather (no
+    one-hot, dense or decode path)."""
+    decode_cap = max(
+        _DUAL_LAYOUT_MAX_TOKENS if dual else 0,
+        _DENSE_EXPERT_THRESHOLD,
+        _DENSE_FP4_MAX_TOKENS,
+        _DENSE_FP4_SPARSE_MAX_TOKENS,
+    )
+    return (
+        use_sparse_core
+        and num_tokens * topk > onehot_moe_permute_threshold
+        and num_tokens > decode_cap
+    )
 
 
 def _e4m3_lhs_applies(
@@ -1795,18 +1937,13 @@ def _e4m3_lhs_applies(
     `moe_gmm`'s fp4 expert MLP (no dense, decode, one-hot, fold or route-prep
     path, which all take bf16 rows) with unpadded hidden rows."""
     num_tokens, hidden_size = hidden_states.shape
-    decode_cap = max(
-        _DUAL_LAYOUT_MAX_TOKENS if dual else 0,
-        _DENSE_EXPERT_THRESHOLD,
-        _DENSE_FP4_MAX_TOKENS,
-        _DENSE_FP4_SPARSE_MAX_TOKENS,
-    )
     return (
         hidden_states.dtype == jnp.float8_e4m3fn
         and use_ep
-        and use_sparse_core
-        and num_tokens * topk > onehot_moe_permute_threshold
-        and num_tokens > decode_cap
+        and e4m3_lhs_step(
+            num_tokens, topk, use_sparse_core=use_sparse_core,
+            onehot_moe_permute_threshold=onehot_moe_permute_threshold, dual=dual,
+        )
         and rhs_quant_dtype is None
         and w1_bias is None
         and w2_bias is None
@@ -2092,10 +2229,10 @@ def _stream_fold_plan(
         _fold_logged.add((num_tokens, rcap))
         logger.info(
             "TPU_MOE_DECODE_STREAM_FOLD_COMBINE=%s on: T=%d routed rows %d, "
-            "rows in VMEM %d (%s), stream %d:%d, overlap %r",
+            "rows in VMEM %d (%s), stream %d:%d, overlap %r, compact %d",
             envs.TPU_MOE_DECODE_STREAM_FOLD_COMBINE, num_tokens, rows, rcap,
             "all" if rcap >= rows else "more take the unfolded path", chunk, slots,
-            _fold_overlap(num_tokens),
+            _fold_overlap(num_tokens), _fold_compact(num_tokens),
         )
     return chunk, slots, rcap
 
@@ -2115,6 +2252,28 @@ def _fold_overlap(num_tokens: int) -> str:
     if bad:
         raise ValueError(f"TPU_MOE_DECODE_STREAM_FOLD_OVERLAP={raw!r}: unknown {sorted(bad)}")
     return "+".join(items)
+
+
+def _fold_compact(num_tokens: int) -> int:
+    """gmm_decode_stream_fold's compact level for this bucket from
+    TPU_MOE_DECODE_STREAM_FOLD_COMPACT: ``<lo>-<hi>[:<level>]`` token ranges
+    (level 1 or 2, default 2) separated by ``;`` or ``,``; 0 outside them."""
+    raw = (envs.TPU_MOE_DECODE_STREAM_FOLD_COMPACT or "").strip()
+    spans = []
+    for span in filter(None, (x.strip() for x in raw.replace(",", ";").split(";"))):
+        m = re.fullmatch(r"(\d+)\s*-\s*(\d+)(?:\s*:\s*([12]))?", span)
+        if m is None or int(m.group(1)) > int(m.group(2)):
+            raise ValueError(
+                f"TPU_MOE_DECODE_STREAM_FOLD_COMPACT={raw!r}: "
+                "want <lo>-<hi>[:<level 1|2>][;...] with lo <= hi"
+            )
+        lo, hi = int(m.group(1)), int(m.group(2))
+        if any(lo <= s_hi and s_lo <= hi for s_lo, s_hi, _ in spans):
+            raise ValueError(
+                f"TPU_MOE_DECODE_STREAM_FOLD_COMPACT={raw!r}: {span!r} overlaps"
+            )
+        spans.append((lo, hi, int(m.group(3) or 2)))
+    return next((lvl for lo, hi, lvl in spans if lo <= num_tokens <= hi), 0)
 
 
 def _stream_fold_moe(
@@ -2146,6 +2305,7 @@ def _stream_fold_moe(
             overlap=_fold_overlap(num_tokens),
             combine_cols=envs.TPU_MOE_DECODE_STREAM_FOLD_COMBINE_COLS,
             layer=layer,
+            compact=_fold_compact(num_tokens),
         )
 
     def unfolded():

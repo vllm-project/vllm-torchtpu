@@ -26,7 +26,10 @@ bits, so decode outputs change slightly as well.
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import torch
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
 from torch import nn
 from torch.distributed import _functional_collectives as funcol
 from torch_tpu._internal import pallas
@@ -35,6 +38,7 @@ from vllm.model_executor.utils import replace_parameter
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.distributed import pallas_all_reduce
+from vllm_torchtpu.kernels.collectives import a2a_matmul_e4m3 as a2am
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4, sp_quant_rows
@@ -252,14 +256,9 @@ def _quantize_rows_pow2(x: jax.Array) -> tuple[jax.Array, jax.Array]:
 
 def _quantize_rows_pow2_xla(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     """e4m3 rows of bf16 ``x`` and their f32 scales, each the least power of
-    two >= amax / 448, derived from amax's f32 bits."""
-    amax = jnp.max(jnp.abs(x.astype(jnp.float32)), axis=-1, keepdims=True)
-    bits = jax.lax.bitcast_convert_type(jnp.maximum(amax, 1e-30), jnp.uint32)
-    # 448 = 1.75 * 2**8: amax's exponent less 8, plus one above a 1.75 mantissa.
-    e = (bits >> 23) - 8 + ((bits & 0x7FFFFF) > 0x600000)
-    scale = jax.lax.bitcast_convert_type(e << 23, jnp.float32)
-    inv = jax.lax.bitcast_convert_type((254 - e) << 23, jnp.float32)
-    return (x.astype(jnp.float32) * inv).astype(jnp.float8_e4m3fn), scale
+    two >= amax / 448, derived from amax's f32 bits (the fused exchange +
+    o_proj kernel quantizes to the same bits)."""
+    return a2am.quantize_rows_pow2(x)
 
 
 def _scale_rows(rows: int, k: int) -> int:
@@ -387,6 +386,10 @@ def sp_o_proj(o_proj: nn.Module, attn: torch.Tensor, pieces: int = 1) -> torch.T
     # A replicated weight starts at this rank's block: rotate the heads alike.
     order = _rotate_blocks if _replicated(o_proj, tp) else (lambda x: x)
     if envs.TPU_MINIMAX_M3_SP_A2A_E4M3:
+        fused = _fused_op(o_proj, tp, rows, k) if pieces == 1 else None
+        if fused is not None:
+            x = attn.contiguous().view(tp, rows // tp, k)
+            return fused(x, w, o_proj.weight_scale, _rank())
         a2a = (
             pallas_all_reduce.rows_all_to_all_op(get_tp_group().ranks)
             if envs.TPU_MINIMAX_M3_SP_A2A_PALLAS and pieces == 1
@@ -420,3 +423,164 @@ def sp_o_proj(o_proj: nn.Module, attn: torch.Tensor, pieces: int = 1) -> torch.T
     heads = order(all_to_all_rows(attn).view(tp, rows // tp, k))
     weight = w.to(torch.bfloat16) * o_proj.weight_scale.to(torch.bfloat16)
     return torch.einsum("eti,eio->to", heads, weight)
+
+
+# TPU_MINIMAX_M3_SP_OPROJ_FUSED: weight rotated (a replicated weight) -> op,
+# built by `arm_fused` over the Pallas TP all-reduce's mesh.
+_FUSED_OPS: dict[bool, object] = {}
+# The kernel's tiling (1536-column weight tiles, 256-row products) and send
+# rounds in flight.
+_FUSED_TILES = dict(tn=1536, rc=256, nbuf=2)
+_FUSED_DEPTH = 7
+# Rows per rank of the arm-time self-test call.
+_SELFTEST_ROWS = 256
+
+
+def _fused_fits(rows: int, k: int, cols: int) -> bool:
+    return a2am.applies(rows, k, cols, quant=True, **_FUSED_TILES)
+
+
+def _fused_op(o_proj: nn.Module, tp: int, rows: int, k: int):
+    """The armed fused exchange + o_proj op for this weight order, when it
+    tiles this step's rows per rank (else None: the all-to-all path)."""
+    op = _FUSED_OPS.get(_replicated(o_proj, tp))
+    if op is None or rows % tp:
+        return None
+    return op if _fused_fits(rows // tp, k, o_proj.weight.shape[-1]) else None
+
+
+def _make_fused_op(mesh, order: np.ndarray, rotated: bool):
+    axis = mesh.axis_names[0]
+    specs = (P(axis),) * 4
+
+    def body(x, w, w_scale, rank):
+        return a2am.a2a_quant_matmul(
+            x,
+            w,
+            w_scale,
+            rank.reshape(-1)[0],
+            order,
+            rotated,
+            depth=_FUSED_DEPTH,
+            **_FUSED_TILES,
+        )
+
+    sharded = jax.shard_map(
+        body, mesh=mesh, in_specs=specs, out_specs=P(axis), check_vma=False
+    )
+    # torch_tpu reads a jax_op's operand types from its annotations.
+    A = jax.Array
+
+    def fn(x: A, w: A, w_scale: A, rank: A) -> A:
+        args = (x, w, w_scale, rank)
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, sp)) for a, sp in zip(args, specs))
+        )
+
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        f"pallas::minimax_m3_sp_a2a_o_proj_{'rot' if rotated else 'gather'}",
+        fn,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=P(axis),
+    )
+    op.register_fake(
+        lambda x, w, w_scale, rank: x.new_empty(
+            (x.shape[1], w.shape[-1]), dtype=torch.bfloat16
+        )
+    )
+    return op
+
+
+def _fused_selftest(
+    op, rank: torch.Tensor, tp: int, k: int, cols: int, rotated: bool
+) -> bool:
+    """Whether one fused call on known blocks (every rank's, from one seed)
+    gives the host's bits: rows of integers in [-16, 16] times a power of two
+    (bf16, quantized to e4m3 without loss) times a sparse ternary e4m3
+    weight, with power-of-two channel scales, sum exactly in f32 in any
+    order, so the output must equal bf16 of the exact sum; a block paired with
+    the wrong weight block, a misplaced row or a wrong scale does not."""
+    me = int(rank.reshape(-1)[0].item())
+    rows = _SELFTEST_ROWS
+    gen = torch.Generator().manual_seed(131)
+    # [source, destination, rows, k]: what each rank sends each rank.
+    q = torch.randint(-16, 17, (tp, tp, rows, k), generator=gen).float()
+    s = torch.exp2(torch.randint(-4, 1, (tp, tp, rows), generator=gen).float())
+    w = torch.randint(-1, 2, (tp, k, cols), generator=gen).float()
+    w = w * (torch.rand((tp, k, cols), generator=gen) < 0.1)
+    ws = torch.exp2(torch.randint(-12, -6, (cols,), generator=gen).float())
+    mine = torch.roll(w, -me, dims=0) if rotated else w
+    device = rank.device
+    out = op(
+        (q[me] * s[me, :, :, None]).to(torch.bfloat16).to(device),
+        mine.to(torch.float8_e4m3fn).to(device),
+        ws.to(device),
+        rank,
+    )
+    acc = sum(
+        (q[t, me].double() * s[t, me, :, None].double()) @ w[t].double()
+        for t in range(tp)
+    )
+    want = (acc * ws.double()).float().to(torch.bfloat16)
+    # Values, not bit patterns: a sum that cancels to zero may carry either sign.
+    return bool(torch.equal(out.cpu(), want))
+
+
+def arm_fused(model: nn.Module) -> int:
+    """Build the fused exchange + o_proj op (TPU_MINIMAX_M3_SP_OPROJ_FUSED)
+    for the weight order of the model's prepared o_proj layers, after
+    `pallas_all_reduce.arm`; returns how many layers can take it. Steps take
+    it when their rows per rank tile (`a2a_matmul_e4m3.applies`), which the
+    log line states."""
+    if not (
+        envs.TPU_MINIMAX_M3_SP_OPROJ_FUSED
+        and envs.TPU_MINIMAX_M3_SP_A2A_E4M3
+        and mode() != "off"
+    ):
+        return 0
+    tp = get_tp_group()
+    armed = pallas_all_reduce.armed_for(tp.ranks)
+    layers = [m for m in model.modules() if getattr(m, PREPARED_ATTR, False)]
+    if not layers or armed is None or not armed.rank_ordered or tp.world_size != 8:
+        logger.warning(
+            "TPU_MINIMAX_M3_SP_OPROJ_FUSED not armed: needs prepared e4m3 o_proj "
+            "layers and the Pallas TP all-reduce armed on a rank-ordered 8-core mesh"
+        )
+        return 0
+    order = a2am.order_table(pallas_all_reduce.chip_cores(armed.mesh))
+    for o_proj in layers:
+        rotated = _replicated(o_proj, tp.world_size)
+        if rotated in _FUSED_OPS:
+            continue
+        k, cols = local_weight(o_proj).shape
+        if not _fused_fits(_SELFTEST_ROWS, k, cols):
+            logger.warning(
+                "TPU_MINIMAX_M3_SP_OPROJ_FUSED not armed: o_proj [%d, %d] is not "
+                "tiled by the kernel",
+                k,
+                cols,
+            )
+            return 0
+        op = _make_fused_op(armed.mesh, order, rotated)
+        exact = _fused_selftest(op, armed.rank, tp.world_size, k, cols, rotated)
+        seen = [None] * tp.world_size
+        torch.distributed.all_gather_object(seen, exact, group=tp.cpu_group)
+        if not all(seen):
+            raise RuntimeError(
+                f"a2a_matmul_e4m3 [{k}, {cols}]: self-test not bit-exact on ranks "
+                f"{[r for r, ok in enumerate(seen) if not ok]}"
+            )
+        _FUSED_OPS[rotated] = op
+    k, cols = local_weight(layers[0]).shape
+    logger.info(
+        "TPU_MINIMAX_M3_SP_OPROJ_FUSED: SP o_proj exchange fused with the "
+        "projection on %d layers (weight %s, %s), for steps of rows per rank "
+        "%s; self-test bit-exact",
+        len(layers),
+        "replicated" if True in _FUSED_OPS else "gathered",
+        (k, cols),
+        [r for r in range(128, 8193, 128) if _fused_fits(r, k, cols)],
+    )
+    return len(layers)

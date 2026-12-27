@@ -158,7 +158,7 @@ def c32_split_ep_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, 
                            num_experts=num_experts, local=local, groups=groups, num_moves=moves.shape[-1] // 2,
                            rank_axis=rank_axis, topk=topk, routed_scale=routed_scale, eps=eps, chunk=chunk, slots=slots, gate_dtype=gate_w.dtype, sw_dtype=sh_w1.dtype,
                            scale_pairs=s13.dtype == I32, refine=refine, skip_padded=skip_padded,
-                           hier=form, interpret=interpret)
+                           hier=form, interpret=interpret, overlap=overlap)
     if reuse_ow is None:  # T96: the scoped gathered-rows buffer would not fit (AOT 2.2 MiB over)
         reuse_ow = t >= 96
     tail = ep_tail(ep, res, norm_w, bias, sh_s1, sh_s2, gate_w, sh_w1, sh_w2, w13, s13, w2, s2, moves, valid=valid,

@@ -54,11 +54,12 @@ from vllm_torchtpu.models.minimax_m3 import (
     norm_hoist,
     quant,
     residual_ar,
+    sp_ag_qkv,
     sp_o_proj,
 )
 from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, sp_norm
-from vllm_torchtpu.models.minimax_m3.moe import MiniMaxM3MLP, MiniMaxM3MoE
+from vllm_torchtpu.models.minimax_m3.moe import MiniMaxM3MLP, MiniMaxM3MoE, Routing
 from vllm_torchtpu.models.minimax_m3.ops import decode_add_norm
 from vllm_torchtpu.models.minimax_m3.ops.sp_norm import get_add_norm_quant_op
 from vllm_torchtpu.models.minimax_m3.quant import CT_TO_MODELOPT_EXPERT_SUFFIX
@@ -97,7 +98,18 @@ class MiniMaxM3DecoderLayer(nn.Module):
         )
         self.tp_size = get_tensor_model_parallel_world_size()
         if self.tp_size > 1 and envs.TPU_MINIMAX_M3_SP_FUSED_NORM:
-            self._add_norm_quant = get_add_norm_quant_op(config.rms_norm_eps)
+            ring = envs.TPU_MINIMAX_M3_SP_NORM_RING
+            self._add_norm_quant = get_add_norm_quant_op(
+                config.rms_norm_eps, ring=ring
+            )
+            if self.is_moe_layer and envs.TPU_MINIMAX_M3_SP_FFN_WORDS:
+                self._add_norm_quant_words = get_add_norm_quant_op(
+                    config.rms_norm_eps, words=True, ring=ring
+                )
+            if self.is_moe_layer and envs.TPU_MINIMAX_M3_SP_EP_MOE:
+                self._add_norm_quant_ep = get_add_norm_quant_op(
+                    config.rms_norm_eps, ep_rows=True, ring=ring
+                )
         self._decode_add_norm = None
         if envs.TPU_MINIMAX_M3_DECODE_ADD_NORM:
             decode_add_norm.validate_spec()
@@ -305,25 +317,111 @@ class MiniMaxM3DecoderLayer(nn.Module):
         update: torch.Tensor | None,
         fp8: bool,
         e4m3_out: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor]]:
+        shard_rows: bool = False,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | tuple[torch.Tensor, torch.Tensor] | sp_ag_qkv.ShardRows,
+    ]:
         """(shard + update, all-gathered norm(shard + update)): one fused pass
         over the shard when it feeds an e4m3 gather and an update is pending.
-        ``e4m3_out`` returns the gathered e4m3 rows and their scales."""
-        fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM and _fits_sp_norm(shard)
-        if update is not None and fp8 and fused:
-            weight = norm_hoist.gemma_weight(norm)
-            shard, q, scale = self._add_norm_quant(shard, update, weight)
-        else:
+        ``e4m3_out`` returns the gathered e4m3 rows and their scales;
+        ``shard_rows`` (with ``fp8``) leaves the rows un-gathered
+        (`sp_ag_qkv.ShardRows`), for a consumer that gathers them itself."""
+        if not fp8:
             if update is not None:
                 shard = shard + update
-            normed = norm(shard)
-            if not fp8:
-                return shard, tensor_model_parallel_all_gather(normed, 0)
-            q, scale = _quantize_rows(normed)
+            return shard, tensor_model_parallel_all_gather(norm(shard), 0)
+        shard, q, scale = self._norm_quant(norm, shard, update)
+        if shard_rows:
+            if not sp_ag_qkv.local_scales(q.shape[0]):
+                scale = _gather_row_scales(scale)
+            return shard, sp_ag_qkv.ShardRows(q, scale)
         q, scale = _gather_rows_e4m3(q, scale)
         if e4m3_out:
             return shard, (q, scale)
         return shard, (q.float() * scale).to(shard.dtype)
+
+    def _attn_norm_gather(
+        self, shard: torch.Tensor, update: torch.Tensor | None
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | tuple[torch.Tensor, torch.Tensor] | sp_ag_qkv.ShardRows,
+    ]:
+        """`_norm_gather` of the attention input; its e4m3 rows stay
+        un-gathered where qkv_proj gathers them itself (`sp_ag_qkv`)."""
+        return self._norm_gather(
+            self.input_layernorm,
+            shard,
+            update,
+            envs.TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER,
+            envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
+            shard_rows=sp_ag_qkv.applies(self.self_attn, shard.shape[0] * self.tp_size),
+        )
+
+    def _norm_quant(
+        self, norm: GemmaRMSNorm, shard: torch.Tensor, update: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(shard + update, e4m3 rows of norm(shard + update), their per-row
+        f32 scales): one fused pass over the shard when an update is pending."""
+        fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM and _fits_sp_norm(shard)
+        if update is not None and fused:
+            return self._add_norm_quant(shard, update, norm_hoist.gemma_weight(norm))
+        if update is not None:
+            shard = shard + update
+        q, scale = _quantize_rows(norm(shard))
+        return shard, q, scale
+
+    def _ffn_words(self, shard: torch.Tensor, update: torch.Tensor | None) -> bool:
+        """Whether this SP MoE step gathers the FFN input's e4m3 rows as int32
+        words (`MiniMaxM3MoE.gathers_words`): the fused norm writes them, so
+        it needs that kernel and an update pending."""
+        return bool(
+            update is not None
+            and envs.TPU_MINIMAX_M3_SP_FUSED_NORM
+            and _fits_sp_norm(shard)
+            and self.block_sparse_moe.gathers_words(shard.shape[0] * self.tp_size)
+        )
+
+    def _norm_gather_route(
+        self, shard: torch.Tensor, update: torch.Tensor | None, words: bool = False
+    ) -> tuple[
+        torch.Tensor,
+        tuple[torch.Tensor, torch.Tensor],
+        Callable[[], Routing],
+    ]:
+        """`_norm_gather` of the FFN input as e4m3 rows, plus the MoE's routing
+        of the gathered rows (TPU_MINIMAX_M3_SP_LOCAL_ROUTE): this rank routes
+        its own rows before they leave and the routing is all-gathered beside
+        them, so the router runs while the rows' gather is in flight. The
+        routing comes as the call that finishes it (`MiniMaxM3MoE.route_rows`):
+        only the order the trace reads parameters in depends on when it runs.
+        ``words`` (`MiniMaxM3MoE.gathers_words`; the fused norm with an update
+        pending): the rows are gathered as the norm kernel's int32 words
+        [T / 4, H], the same bytes; the routing still reads this rank's e4m3
+        rows."""
+        moe = self.block_sparse_moe
+        if words:
+            weight = norm_hoist.gemma_weight(self.post_attention_layernorm)
+            shard, q, scale, q_words = self._add_norm_quant_words(shard, update, weight)
+            gathered = _gather_rows_e4m3(q_words, scale)
+        else:
+            shard, q, scale = self._norm_quant(
+                self.post_attention_layernorm, shard, update
+            )
+            gathered = _gather_rows_e4m3(q, scale)
+        tokens = shard.shape[0] * self.tp_size
+        decide = moe.route_rows((q, scale))
+
+        def routing() -> Routing:
+            with token_padding.padding_of_rows(
+                lambda mask: sp_o_proj.local_rows(mask[:tokens])
+            ):
+                weights, ids, padding_done = decide()
+            weights = pallas_all_reduce.tp_all_gather(weights, 0)
+            ids = pallas_all_reduce.tp_all_gather(ids, 0)
+            return weights, ids, padding_done
+
+        return shard, gathered, routing
 
     def _forward_sp(
         self,
@@ -345,14 +443,16 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 shard = _reduce_scatter_rows(attn + hidden_states / self.tp_size)
         else:
             attn_pieces = envs.TPU_MINIMAX_M3_SP_ATTN_PIECES or _ag_pieces_on()
-            gather = self._norm_gather_pieces if attn_pieces else self._norm_gather
-            shard, normed = gather(
-                self.input_layernorm,
-                shard,
-                update,
-                envs.TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER,
-                envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
-            )
+            if attn_pieces:
+                shard, normed = self._norm_gather_pieces(
+                    self.input_layernorm,
+                    shard,
+                    update,
+                    envs.TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER,
+                    envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
+                )
+            else:
+                shard, normed = self._attn_norm_gather(shard, update)
             layer_input = shard
             if sp_o_proj.applies(o_proj):
                 attn = self.self_attn(positions, normed, project=False)
@@ -375,11 +475,33 @@ class MiniMaxM3DecoderLayer(nn.Module):
         piece-major order and its output is reduce-scattered per piece."""
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
         tp = self.tp_size
+        if self.is_moe_layer and ffn.sp_ep_applies(shard.shape[0] * tp, shard.shape[0]):
+            # Each rank's own e4m3 rows in, its own rows' output back: the
+            # fused EP kernel moves the rows (`MiniMaxM3MoE.sp_ep`).
+            shard, q, scale, ep_rows = self._norm_rows(shard, update)
+            return ffn.sp_ep(q, scale, shard, ep_rows)
         n = (
             _ffn_pieces(shard.shape[0], tp)
             if envs.TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES or _ag_pieces_on()
             else 1
         )
+        if (
+            n == 1
+            and self.is_moe_layer
+            and envs.TPU_MINIMAX_M3_SP_FP8_GATHER
+            and envs.TPU_MINIMAX_M3_SP_E4M3_QKV
+            and ffn.local_route_applies(shard.shape[0] * tp)
+        ):
+            shard, gathered, routing = self._norm_gather_route(
+                shard, update, self._ffn_words(shard, update)
+            )
+            rows, scales = gathered
+            armed = ffn.combine_rs_armed(
+                scales.shape[0], rows.shape[1], get_tp_group().ranks
+            )
+            if armed is not None:  # combine and reduce-scatter as one kernel
+                return shard, ffn(gathered, routing=routing, reduce_scatter=armed)
+            return shard, _reduce_scatter_rows(ffn(gathered, routing=routing))
         gather = self._norm_gather_pieces if n > 1 else self._norm_gather
         shard, gathered = gather(
             self.post_attention_layernorm,
@@ -389,6 +511,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
             envs.TPU_MINIMAX_M3_SP_E4M3_QKV,
         )
         if n == 1:
+            if self.is_moe_layer:
+                rows = gathered[0] if isinstance(gathered, tuple) else gathered
+                armed = ffn.combine_rs_armed(*rows.shape, get_tp_group().ranks)
+                if armed is not None:  # combine and reduce-scatter as one kernel
+                    return shard, ffn(gathered, reduce_scatter=armed)
             return shard, _reduce_scatter_rows(ffn(gathered))
         # The MoE's padding mask is indexed by row: give it piece-major rows.
         tokens = shard.shape[0] * tp
@@ -409,6 +536,23 @@ class MiniMaxM3DecoderLayer(nn.Module):
         with token_padding.padding_of_rows(rows):
             out = ffn(gathered)
         return shard, torch.cat([_reduce_scatter_rows(o) for o in out.chunk(n)])
+
+    def _norm_rows(
+        self, shard: torch.Tensor, update: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(shard + update, the post-attention norm's e4m3 rows of it, their
+        f32 scales, the rows again in `sp_norm.ep_rows_shape` for the fused
+        EP kernel's all-gather), un-gathered: one fused pass writes all four
+        where `_norm_quant` would fuse."""
+        norm = self.post_attention_layernorm
+        if (
+            update is not None
+            and envs.TPU_MINIMAX_M3_SP_FUSED_NORM
+            and _fits_sp_norm(shard)
+        ):
+            return self._add_norm_quant_ep(shard, update, norm_hoist.gemma_weight(norm))
+        shard, q, scale = self._norm_quant(norm, shard, update)
+        return shard, q, scale, q.view(sp_norm.ep_rows_shape(*q.shape))
 
     def _norm_gather_pieces(
         self,
@@ -568,9 +712,7 @@ def _quantize_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return (x.float() / scale).to(torch.float8_e4m3fn), scale
 
 
-def _gather_rows_e4m3(
-    q: torch.Tensor, scale: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _gather_row_scales(scale: torch.Tensor) -> torch.Tensor:
     # TPU_TP_PALLAS_SMALL_ALL_GATHER: the f32 row scales (a few KiB) in one
     # Pallas call (None when it is not armed: XLA's all-gather as before).
     scales = None
@@ -578,6 +720,13 @@ def _gather_rows_e4m3(
         scales = pallas_all_reduce.all_gather_small(get_tp_group().ranks, scale)
     if scales is None:
         scales = tensor_model_parallel_all_gather(scale, 0)
+    return scales
+
+
+def _gather_rows_e4m3(
+    q: torch.Tensor, scale: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    scales = _gather_row_scales(scale)
     return tensor_model_parallel_all_gather(q, 0), scales
 
 
@@ -659,6 +808,24 @@ class MiniMaxM3Model(nn.Module):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def stacked_aux_hidden_states(self, num_tokens: int) -> int:
+        """How many trailing aux hidden states a decode step of
+        ``num_tokens`` tokens returns as views into one ``[A, T, H]`` output
+        (the MODE=ws whole-step program's, `mkb_ws.forward`), 0 when each is
+        its own tensor. Host side: warm-ups that take the aux states shape
+        their dummies alike, since a compiled call guards on their storage
+        offsets."""
+        if envs.TPU_MINIMAX_M3_MK_WS_AUX_COPY:
+            return 0
+        plan = mkb_backbone.pick(self, num_tokens)
+        if (
+            plan is None
+            or not mkb_backbone.ws_step(plan, num_tokens)
+            or mkb_backbone.ws_pad_target(plan, num_tokens) is not None
+        ):
+            return 0
+        return len(plan.ws_cfg["aux"])
 
     def forward(
         self,
@@ -888,6 +1055,9 @@ class MiniMaxM3Model(nn.Module):
 class MiniMaxM3SparseForCausalLM(nn.Module):
     """Text-only MiniMax M3; also serves the vision-language architecture."""
 
+    # Few-row logits calls (spec-decode verify, the DSpark draft that shares
+    # this head) stream the vocab shard (layers/adapter/lm_head_stream.py).
+    stream_lm_head = True
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj", "index_q_proj", "index_k_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -959,6 +1129,9 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         quant finalize): TPU_MINIMAX_M3_NORM_WEIGHT_HOIST."""
         if envs.TPU_MINIMAX_M3_NORM_WEIGHT_HOIST:
             norm_hoist.hoist(self.model)
+
+    def stacked_aux_hidden_states(self, num_tokens: int) -> int:
+        return self.model.stacked_aux_hidden_states(num_tokens)
 
     def compute_logits_shard(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This rank's vocab shard of ``compute_logits`` (pad columns

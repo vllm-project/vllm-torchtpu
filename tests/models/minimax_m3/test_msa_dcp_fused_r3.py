@@ -26,6 +26,7 @@ max-free + MXU mask, rows+mt+pk+rp+et, with and without ``cs``):
   (`msa_dcp_fused._MUTATE_KR`) are caught by the same oracle;
 - deviceless tpu7x compiles at every c16 decode bucket (T <= 48)."""
 
+import functools
 import os
 
 import jax
@@ -76,6 +77,15 @@ def test_rank_merge_matches_sequential(rows, ties, missing):
     want = _merge(msa_dcp._merge_kernel_t, c)
     np.testing.assert_array_equal(_merge(msa_dcp._merge_kernel_rank_t, c), want)
     np.testing.assert_array_equal(np.asarray(msa_dcp.merge_candidates(c, TOPK)), want)
+
+
+@pytest.mark.parametrize("rows", [8, 32, 96])
+@pytest.mark.parametrize("ties,missing", [(True, 0.0), (True, 0.3), (False, 1.0)])
+def test_merge_f32_blocks_matches(rows, ties, missing):
+    """`_merge_kernel_t` f32_blocks (the c32 split layer's) picks its int32 picks."""
+    c = _candidates(np.random.default_rng(rows + 7 * int(ties) + int(missing * 10)), 2, rows, TOPK, ties, missing)
+    f32 = functools.partial(msa_dcp._merge_kernel_t, f32_blocks=True)
+    np.testing.assert_array_equal(_merge(f32, c), _merge(msa_dcp._merge_kernel_t, c))
 
 
 def test_rank_merge_mutation_detected(monkeypatch):

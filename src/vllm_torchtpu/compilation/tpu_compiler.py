@@ -21,6 +21,7 @@ pipeline. Each shape bucket gets its own compiled executable.
 import contextlib
 import copy
 import dataclasses
+import functools
 import glob
 import hashlib
 import importlib.util
@@ -209,9 +210,17 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_PREFILL_DECODE_CADENCE",
     "VLLM_TPU_PREFILL_CADENCE_REF_DECODERS",
     "VLLM_TPU_PREFILL_CADENCE_REF_POWER",
+    "VLLM_TPU_PREFILL_CADENCE_OUTPUT_TOKENS",
+    "VLLM_TPU_PREFILL_CADENCE_OUTPUT_MIN_WEIGHT",
+    "VLLM_TPU_PREFILL_CADENCE_OUTPUT_MAX_WEIGHT",
     "VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S",
     "VLLM_TPU_PREFILL_COALESCE_TOKENS",
     "VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S",
+    "VLLM_TPU_PREFILL_SHORT_MAX_WAIT_S",
+    "VLLM_TPU_PREFILL_LONG_LANE_TOKENS",
+    "VLLM_TPU_PREFILL_LONG_LANE_CADENCE",
+    "VLLM_TPU_PREFILL_TPOT_LONG_HOLD_MIN_DECODERS",
+    "VLLM_TPU_PREFILL_TPOT_LONG_HOLD_TOKENS",
     "VLLM_TPU_PREFILL_TAIL_TARGET_S",
     "VLLM_TPU_PREFILL_TAIL_LO",
     "VLLM_TPU_PREFILL_TAIL_HI",
@@ -242,6 +251,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_HOST_LOG_GRAPH_INPUTS",
     "TPU_HOST_PREP_REUSE_VERSION",
     "TPU_HOST_DRAFT_REUSE_TARGET_BT",
+    # Engine-core host knobs (request transport, GIL switch interval).
+    "TPU_COMPACT_PROMPT_WIRE",
+    "VLLM_TPU_ENGINE_SWITCH_INTERVAL_US",
     "RAY_USAGE_STATS_ENABLED",
     "TPU_NAME",
     "USE_PHASED_PROFILER",
@@ -370,8 +382,15 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/core",
     "vllm_torchtpu/layers/adapter/attention.py",
     "vllm_torchtpu/layers/adapter/cp_attention.py",
+    "vllm_torchtpu/layers/adapter/cp_draft_attention.py",
     "vllm_torchtpu/layers/adapter/custom_ops",
     "vllm_torchtpu/layers/adapter/fused_moe.py",
+    # Builds and selects the streaming LM head's Pallas ops.
+    "vllm_torchtpu/layers/adapter/lm_head_stream.py",
+    # The sampler's Pallas bodies behind torch custom ops
+    # (TPU_SAMPLER_TOPP_VMEM_KERNEL, TPU_SAMPLER_BONUS_VMEM_KERNEL).
+    "vllm_torchtpu/layers/adapter/sample/topp_vmem.py",
+    "vllm_torchtpu/layers/adapter/sample/bonus_vmem.py",
     # The fused EP MoE op and the helper that registers it. Both sit behind a
     # torch custom-op boundary Dynamo cannot see through, and the kernel they
     # export is chosen from their source, so an edit here has to invalidate
@@ -411,6 +430,11 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # The decode add + norm op's torch entry (TPU_MINIMAX_M3_DECODE_ADD_NORM).
     "vllm_torchtpu/models/minimax_m3/ops/decode_add_norm.py",
     "vllm_torchtpu/models/minimax_m3/sp_o_proj.py",
+    # The fused attention input gather + qkv_proj op's JAX body.
+    "vllm_torchtpu/models/minimax_m3/sp_ag_qkv.py",
+    # The SP local shared expert's ops (TPU_MINIMAX_M3_SP_LOCAL_SHARED).
+    "vllm_torchtpu/models/minimax_m3/ops/shared_gate_up.py",
+    "vllm_torchtpu/models/minimax_m3/sp_local_shared.py",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion
@@ -613,6 +637,116 @@ def _single_size(compile_range: Range) -> int | None:
     return compile_range.start if compile_range.is_single_size() else None
 
 
+@functools.cache
+def _bucket_table(
+    env_name: str, spec: str, value_re: str
+) -> tuple[tuple[int, int, str], ...]:
+    """(lo, hi, value) entries of a per-bucket spec: `LO-HI:VALUE` or
+    `S:VALUE` entries joined by ';', each VALUE matching `value_re`."""
+    table = []
+    for entry in spec.split(";"):
+        m = re.fullmatch(rf"\s*(\d+)(?:-(\d+))?:({value_re})\s*", entry)
+        if m is None:
+            raise ValueError(
+                f"{env_name}: want LO-HI:VALUE or S:VALUE entries joined"
+                f" by ';', got {entry!r} in {spec!r}"
+            )
+        lo, hi = int(m.group(1)), int(m.group(2) or m.group(1))
+        if lo > hi:
+            raise ValueError(f"{env_name}: LO > HI in {entry!r}")
+        if any(lo <= t_hi and t_lo <= hi for t_lo, t_hi, _ in table):
+            raise ValueError(f"{env_name}: {entry!r} overlaps")
+        table.append((lo, hi, m.group(3)))
+    return tuple(table)
+
+
+def _bucket_value(env_name: str, spec: str, value_re: str, size: int) -> str | None:
+    """The value a per-bucket spec gives bucket `size`; None for an unset
+    spec or a bucket no entry names."""
+    if not spec.strip():
+        return None
+    for lo, hi, value in _bucket_table(env_name, spec.strip(), value_re):
+        if lo <= size <= hi:
+            return value
+    return None
+
+
+# One XLA option `name=value`; options joined by '+' (',' separates the
+# entries of the recipes' *_EXTRA_SERVER_ENV lists).
+_XLA_OPTION_RE = r"[a-z][a-z0-9_]*=[^;+=\s]+"
+
+
+def xla_compile_options(size: int | None) -> dict[str, str]:
+    """XLA compiler options for the program of token bucket `size`
+    (TPU_XLA_DEDUP_MIN_BUNDLES, TPU_XLA_BUCKET_OPTIONS); {} keeps the
+    compiler's defaults.
+
+    An HLO that appears more than once becomes one shared copy whose code
+    each call loads on entry. In decode profiles that load is exposed when
+    the call before it is short (the epilogue fusion ahead of each
+    all-reduce); inlining small HLOs removes those calls at the price of more
+    inline code, and the threshold that pays differs per bucket. Each bucket
+    is its own program, so the other code-placement options are per bucket
+    too."""
+    if size is None:
+        return {}
+    options = {}
+    bundles = _bucket_value(
+        "TPU_XLA_DEDUP_MIN_BUNDLES", envs.TPU_XLA_DEDUP_MIN_BUNDLES, r"\d+", size
+    )
+    if bundles is not None:
+        options["xla_tpu_deduplicated_hlo_min_bundle_count"] = str(int(bundles))
+    _add_bucket_options(
+        "TPU_XLA_BUCKET_OPTIONS", envs.TPU_XLA_BUCKET_OPTIONS, size, options
+    )
+    return options
+
+
+def fused_post_xla_options(tokens: int) -> dict[str, str]:
+    """XLA compiler options for the fused post-backbone program of a decode
+    step of `tokens` tokens (TPU_SPEC_FUSED_POST_XLA_OPTIONS); {} keeps the
+    compiler's defaults."""
+    options: dict[str, str] = {}
+    _add_bucket_options(
+        "TPU_SPEC_FUSED_POST_XLA_OPTIONS",
+        envs.TPU_SPEC_FUSED_POST_XLA_OPTIONS,
+        tokens,
+        options,
+    )
+    return options
+
+
+def _add_bucket_options(
+    env_name: str, spec: str, size: int, options: dict[str, str]
+) -> None:
+    """Add the `name=value+...` options `spec` gives bucket `size` to
+    `options`; an option set twice for one bucket is refused."""
+    extra = _bucket_value(
+        env_name, spec, rf"{_XLA_OPTION_RE}(?:\+{_XLA_OPTION_RE})*", size
+    )
+    for option in extra.split("+") if extra is not None else ():
+        name, value = option.split("=")
+        if name in options:
+            raise ValueError(f"{env_name}: {name} for bucket {size} is set twice")
+        options[name] = value
+
+
+def xla_options_context(options: dict[str, str]):
+    """The context that compiles the programs built inside it with the XLA
+    `options`; a no-op for {}."""
+    if not options:
+        return contextlib.nullcontext()
+    return _custom_compiler_options(options)
+
+
+def _custom_compiler_options(options: dict[str, str]):
+    """torch_tpu's context for XLA options on the compiles inside it; imported
+    only when a bucket has options, so an unset env needs nothing new."""
+    from torch_tpu._internal.compiler_options import custom_compiler_options
+
+    return custom_compiler_options(options)
+
+
 class TpuCompilerAdaptor(CompilerInterface):
     """CompilerInterface implementation for TPU.
 
@@ -653,6 +787,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         self,
         graph: fx.GraphModule,
         example_inputs: list[Any],
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], Any | None]:
         """Compile `graph` with TpuBackend, and grab its serializable entry.
 
@@ -691,7 +826,14 @@ class TpuCompilerAdaptor(CompilerInterface):
         from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import config
 
         config.reset_scheduling_group_ids()
-        with torch._guards.tracing(tracing_ctx):
+        options = xla_compile_options(size)
+        options_ctx = contextlib.nullcontext()
+        if options:
+            logger.info(
+                "[TpuCompilerAdaptor] XLA options for bucket %d: %s", size, options
+            )
+            options_ctx = _custom_compiler_options(options)
+        with torch._guards.tracing(tracing_ctx), options_ctx:
             compiled_fn = _tpu_backend(graph, example_inputs)
 
         # Read `serialize` off the object TpuBackend returned, before any
@@ -1033,7 +1175,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 shape_variants.remember(self.cache_dir, key, graph, compiled_fn)
             return compiled_fn, handle
 
-        compiled_fn, entry = self._run_backend(graph, example_inputs)
+        compiled_fn, entry = self._run_backend(graph, example_inputs, size)
 
         if was_wrapped:
             # Undo _ensure_tuple_output on the result side, so callers see the
@@ -1142,7 +1284,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             fingerprint = (
                 _graph_fingerprint(graph) if envs.TPU_PRECOMPILE_PEER_REPLAY else None
             )
-            compiled_fn, entry = self._run_backend(graph, example_inputs)
+            compiled_fn, entry = self._run_backend(graph, example_inputs, size)
             # Self-heal: overwrite the artifact vLLM will hand us again next
             # run. Without this a single stale entry recompiles forever.
             if (

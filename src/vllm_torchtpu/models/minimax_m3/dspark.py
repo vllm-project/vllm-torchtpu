@@ -217,10 +217,27 @@ def _flipped_weight(linear: nn.Module, dtype: torch.dtype) -> torch.Tensor | Non
         return None
     if not getattr(linear, WEIGHT_FLIPPED_ATTR, False):
         return None
+    # TPU_DSPARK_DRAFT_MLP_BLOCK_PARAMS keeps no single weight.
+    weight = getattr(linear, "weight", None)
     # A quantized weight keeps a separate scale (e.g. the fp8 method).
-    if hasattr(linear, "weight_scale") or linear.weight.dtype != dtype:
+    if weight is None or hasattr(linear, "weight_scale") or weight.dtype != dtype:
         return None
-    return linear.weight
+    return weight
+
+
+def matrix_weight(linear: nn.Module, dtype: torch.dtype) -> torch.Tensor | None:
+    """The ``[n_in, n_out]`` matrix a bias-free linear applies as ``x @ w``:
+    `_flipped_weight`, or the column blocks of TPU_DSPARK_DRAFT_MLP_COL_CHUNKS
+    joined into a new tensor. None when the linear is neither."""
+    if not isinstance(getattr(linear, "quant_method", None), _ColumnBlockMethod):
+        weight = _flipped_weight(linear, dtype)
+        return weight if weight is not None and weight.dim() == 2 else None
+    blocks = getattr(linear, "weight_blocks", None)
+    if blocks is None:
+        blocks = list(linear.weight)
+    if any(b.dtype != dtype or b.dim() != 2 for b in blocks):
+        return None
+    return torch.cat(list(blocks), dim=1)
 
 
 def _column_parallel(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
@@ -261,21 +278,27 @@ class _ColumnBlockMethod:
         self.inner = inner
 
     def apply(self, layer, x, bias=None):
-        blocks = layer.weight
         assert bias is None
-        return torch.cat(
-            [torch.matmul(x, blocks[i]) for i in range(blocks.shape[0])], dim=-1
-        )
+        blocks = getattr(layer, "weight_blocks", None)
+        if blocks is None:
+            blocks = [layer.weight[i] for i in range(layer.weight.shape[0])]
+        return torch.cat([torch.matmul(x, block) for block in blocks], dim=-1)
 
     def __getattr__(self, name):
         return getattr(self.inner, name)
 
 
-def _split_columns(linear: nn.Module, chunks: int) -> bool:
+def _split_columns(linear: nn.Module, chunks: int, separate: bool = False) -> bool:
     """Re-store ``linear``'s plain ``[n_in, n_out]`` bf16 weight as ``chunks``
     contiguous column blocks and route its apply through them. In place: the
     weight's bytes are not duplicated. False (unchanged) when the weight is not
-    a plain matrix or its columns do not split into 128-lane blocks."""
+    a plain matrix or its columns do not split into 128-lane blocks.
+
+    ``separate`` (TPU_DSPARK_DRAFT_MLP_BLOCK_PARAMS): each block is its own
+    parameter (``weight_blocks``) instead of a slice of one ``[n, n_in, n_out
+    / n]`` weight, so XLA can prefetch a block into VMEM ahead of its matmul.
+    Not bit-identical on TPU: a dot reading a VMEM-resident block is tiled
+    differently from one streaming it from HBM."""
     from vllm.model_executor.utils import replace_parameter
 
     weight = _flipped_weight(linear, torch.bfloat16)
@@ -284,10 +307,21 @@ def _split_columns(linear: nn.Module, chunks: int) -> bool:
     n_in, n_out = weight.shape
     if n_out % (chunks * 128):
         return False
-    blocks = weight.view(n_in, chunks, n_out // chunks).permute(1, 0, 2).contiguous()
-    replace_parameter(
-        linear, "weight", torch.nn.Parameter(blocks, requires_grad=False)
-    )
+    if separate:
+        cols = n_out // chunks
+        blocks = nn.ParameterList(
+            nn.Parameter(weight[:, i * cols : (i + 1) * cols].contiguous(), False)
+            for i in range(chunks)
+        )
+        del linear.weight
+        linear.weight_blocks = blocks
+    else:
+        blocks = weight.view(n_in, chunks, n_out // chunks).permute(1, 0, 2)
+        replace_parameter(
+            linear,
+            "weight",
+            torch.nn.Parameter(blocks.contiguous(), requires_grad=False),
+        )
     linear.quant_method = _ColumnBlockMethod(linear.quant_method)
     return True
 
@@ -334,15 +368,17 @@ class MiniMaxM3DSparkModel(Qwen3DSparkModel):
         before any draft program compiles. Returns the linears split."""
         if chunks <= 1:
             return 0
+        separate = envs.TPU_DSPARK_DRAFT_MLP_BLOCK_PARAMS
         done = 0
         for layer in self.layers:
             for linear in (layer.mlp.gate_up_proj, layer.mlp.down_proj):
-                done += _split_columns(linear, chunks)
+                done += _split_columns(linear, chunks, separate)
         logger.info(
-            "MiniMax DSpark: %d draft MLP linears stored as %d column blocks "
+            "MiniMax DSpark: %d draft MLP linears stored as %d column blocks%s "
             "(TPU_DSPARK_DRAFT_MLP_COL_CHUNKS).",
             done,
             chunks,
+            ", one parameter each" if separate else "",
         )
         return done
 
@@ -489,6 +525,10 @@ class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
     # Under DCP the draft's sliding-window KV is sharded over the group like
     # the target's (`layers/adapter/cp_draft_attention`), not whole per rank.
     shards_draft_kv_over_dcp = True
+    # Its own LM head module (the target's bf16 one when the target reads an
+    # e4m3 copy, TPU_LM_HEAD_TARGET_FP8) streams as the target's does
+    # (layers/adapter/lm_head_stream.py).
+    stream_lm_head = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         nn.Module.__init__(self)
@@ -637,6 +677,18 @@ class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         and each row's anchor id, equal to k steps of markov_argmax_shard."""
         assert self._fused_markov is not None
         return self._fused_markov.draft(logits_3d, prev)
+
+    @property
+    def markov_laid_out_ready(self) -> bool:
+        return self._fused_markov is not None and self._fused_markov.laid_op is not None
+
+    def markov_draft_laid_out(
+        self, logits: torch.Tensor, prev: torch.Tensor
+    ) -> torch.Tensor:
+        """`markov_draft_fused` from the logits shard in the fast kernel's
+        layout ``[k, padded_rows(rows), padded_vocab(vs)]``."""
+        assert self.markov_laid_out_ready
+        return self._fused_markov.draft_laid_out(logits, prev)
 
     def compute_draft_logits_shard(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This rank's vocab shard of ``compute_draft_logits`` (pad columns

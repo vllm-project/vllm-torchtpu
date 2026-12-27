@@ -38,6 +38,8 @@ BF16, F32, I32 = jnp.bfloat16, jnp.float32, jnp.int32
 COMBINE = os.environ.get("MKB_EP_COMBINE", "dot")
 PAD_ROWS = 0  # 128 did not change the T16 seed-0 one-token diff (WS5 ledger); kept as a knob
 _LANE = 128
+# knob c: output-column passes of the stream's down projections (each pass's all-reduce hides under the next)
+COL_PASSES = 2
 
 
 @dataclasses.dataclass(frozen=True)
@@ -62,6 +64,8 @@ class EpGeom:
     # MKB_EP_SCOPE knobs (scope_knobs): VMEM layout of the routed region, same bits for every set
     scope: frozenset = frozenset()
     max_bucket: int | None = None  # the stream's largest entry bucket (gmm_decode_stream.plan); None: from T
+    col_passes: int = 1  # knob c: the stream's down projections in this many output-column passes (COL_PASSES)
+    in_place: bool = False  # knob r: the stream's gate_up reads the gathered rows in place (spare rows, no row DMAs)
 
     @property
     def rows(self):
@@ -78,7 +82,8 @@ def stream_parts(g: EpGeom, interpret=False):
         sd((m, g.h), BF16), sd((g.groups, g.h, 2 * g.f), fp4), sd((g.groups, g.f, g.h), fp4),
         sd((g.groups,), I32), scale_shape(g, g.h, 2 * g.f), scale_shape(g, g.f, g.h),
         sd((1,), I32), fuse_act="swigluoai", out_dtype=BF16, chunk_rows=g.chunk, slots=g.slots,
-        max_group_size=g.t, max_bucket=g.max_bucket, row_mask=True, parts=True, interpret=interpret, acc_share="a" in g.scope)
+        max_group_size=g.t, max_bucket=g.max_bucket, row_mask=True, parts=True, interpret=interpret,
+        acc_share="a" in g.scope, col_passes=g.col_passes, x_in_place=g.in_place and g.col_passes == 1)
 
 
 def scale_shape(g: EpGeom, k, n):
@@ -86,6 +91,14 @@ def scale_shape(g: EpGeom, k, n):
     if g.scale_pairs:
         return jax.ShapeDtypeStruct((g.groups, k // 128, 1, n // 2), I32)
     return jax.ShapeDtypeStruct((g.groups, k // 128, 1, n), F32)
+
+
+def x_rows(g: EpGeom):
+    """Rows of the gathered-rows buffer (the stream's lhs): with col passes the stream reads a bucket of rows from
+    each entry's slab start in place, so a bucket more."""
+    m = pl.cdiv(g.rows, 16) * 16
+    extra = gds.plan(m, g.t, g.max_bucket)[0][-1] if g.col_passes > 1 or g.in_place else 0
+    return m + PAD_ROWS + extra
 
 
 def scratch_shapes(g: EpGeom, sparts):
@@ -106,7 +119,7 @@ def scratch_shapes(g: EpGeom, sparts):
         pltpu.SMEM((1,), I32),                 # group offset (0)
         pltpu.VMEM((mp, 1), I32),              # route prep key scratch
         pltpu.VMEM((mp, 1), F32),              # route prep weight scratch
-        pltpu.VMEM((m + PAD_ROWS, g.h), BF16),  # gathered rows (stream lhs) + zero rows its row DMAs may read past m
+        pltpu.VMEM((x_rows(g), g.h), BF16),  # gathered rows (stream lhs) + zero rows its row DMAs may read past m
         # stream out (+ rows its slab DMAs may write past m); scope x: the gathered rows' buffer (a stand-in here)
         pltpu.VMEM((16, 128) if "x" in g.scope else (m + PAD_ROWS, g.h), BF16),
         pltpu.VMEM((m, 1), I32),               # row mask
@@ -175,12 +188,21 @@ def overlap_knobs(spec=None, t=None):
       d   no row-mask pass before the combine: the stream out buffer is zeroed in the stream prologue (under the
           weight DMAs, needs a; else ahead of the stream) so rows past the prefix are 0 as the mask would make them;
           the combine adds into the shared part directly (bf16(shared + bf16(comb @ out)), no routed buffer pass).
-      e   (W0 early list) the first 2 gate_up chunks of local slot 0 (the stream's entry 0 whenever slot 0 has a
-          route) start at the routed region's entry, before replica moves / route prep / the entry scan; the stream
-          keeps them on a hit, else waits for them and issues its own (gmm_decode_stream spec): a prefetch, same bits.
-          Not with scope p (the ring must exist at the region entry).
-      s   the same copies at Kernel A's entry (under its barrier / AR1 / norm / router), into a weight ring the parent
-          opens around Kernel A (ep_layer._parent, ws_period): needs the parent's support; implies e's behaviour.
+      e   the stream's first `slots` weight-chunk DMAs (one per ring slot) start right after the hit counts, ahead
+          of the replica moves / route prep / entry scan, when the routes alone fix the stream's first entry
+          (first_native); with h the shared expert runs under them too.
+      h   the shared expert (the parent's pre) and d's zeroing run right after the hit counts, ahead of the replica
+          moves and the route prep, which use neither: their vector / MXU work and the moves' scalar chain share one
+          basic block, so the scheduler can put them in the same bundles instead of one after the other.
+      c   (needs d) the stream's down projections in COL_PASSES passes over column blocks of the output, after every
+          entry's gate_up (gmm_decode_stream col_passes; routed(first_block=) is the first pass's block): each
+          pass's columns are combined into add_to as soon as they are final, and the parent's per-pass hook
+          (routed(on_pass=)) sends them on under the passes that follow (Kernel A: the part of the second
+          all-reduce's first stage that needs only them).
+      r   the stream's gate_up reads the gathered rows in place (gmm_decode_stream x_in_place: no per-entry row
+          DMAs; the buffer has a bucket of spare rows).
+      s   speculative copies of local slot 0's first chunks at Kernel A's entry (under its barrier / AR1 / norm /
+          router), into a weight ring the parent opens around Kernel A (ep_layer._parent, ws_period).
     Per bucket: "<T>=<knobs>;<T>=<knobs>;*=<knobs>" (knobs "+"-joined; "*" = the other buckets; t = this call's T),
     e.g. "8=a+d;*=a+b2+d".
     """
@@ -193,13 +215,14 @@ def overlap_knobs(spec=None, t=None):
         assert not bad_t, f"MKB_EP_OVERLAP={raw!r}"
         raw = table.get(str(t), table.get("*", "")) if t is not None else table.get("*", "")
     knobs = frozenset(k.strip() for k in raw.replace("+", ",").split(",") if k.strip())
-    bad = knobs - {"a", "b", "b2", "d", "e", "s"}
-    assert not bad and not {"b", "b2"} <= knobs, f"MKB_EP_OVERLAP={raw!r}"
+    bad = knobs - {"a", "b", "b2", "c", "d", "e", "h", "r", "s"}
+    shared_at = knobs & {"b", "b2", "h"}  # where the shared expert runs (else a's prologue / Kernel A)
+    assert not bad and len(shared_at) <= 1 and ("c" not in knobs or "d" in knobs), f"MKB_EP_OVERLAP={raw!r}"
     return knobs
 
 
 def spec_chunks(g: EpGeom):
-    """How many first-entry chunks the speculative prefetch (knobs e / s) issues: 2, within the ring's slots - 1."""
+    """How many first-entry chunks the speculative prefetch (knob s) issues: 2, within the ring's slots - 1."""
     return max(0, min(2, g.slots - 1, g.h // g.chunk))
 
 
@@ -218,34 +241,79 @@ def spec_start(g: EpGeom, w1, s1, w_ref, s_ref, wsem):
 RING_AT = (4, 5, 8)
 
 
+def first_native(hit_s, mv_s, start_s, g: EpGeom):
+    """(known, group): known when this rank's stream's first entry is fixed before the replica moves run: the lowest
+    native group whose logical expert is hit has no copy in the moves table (only copied experts move, and then
+    whole: moe_replica_assign._moves_kernel), so it keeps its routes, every lower native group has none, and the
+    redundant groups come after the natives. hit_s SMEM [1, E] (hit counts), mv_s SMEM [2 * num_moves], start_s
+    SMEM [1] (rank * groups)."""
+    e0 = start_s[0] // g.groups * g.local
+    grp = jnp.int32(g.local)
+    for j in reversed(range(g.local)):
+        grp = jnp.where(hit_s[0, e0 + j] > 0, j, grp)
+    copied = jnp.bool_(False)
+    for i in range(g.num_moves):
+        copied = jnp.logical_or(copied, mv_s[2 * i] == e0 + grp)
+    return jnp.logical_and(grp < g.local, jnp.logical_not(copied)), grp
+
+
+def first_copies(g: EpGeom, w1, s1, ring, grp):
+    """The stream's DMAs of group grp's first `slots` gate_up chunks, one per ring slot (its prologue and step 0
+    start them; gmm_decode_stream issued=); ring = gmm_decode_stream.ring_refs of the stream's scratch."""
+    if g.slots * g.chunk > g.h:
+        raise ValueError(f"MKB_EP_OVERLAP knob e starts one gate_up chunk per ring slot: {g.slots} slots of "
+                         f"{g.chunk} rows exceed the {g.h} gate_up rows")
+    w_ref, s_ref, wsem = ring
+    kbc = g.chunk // (w1.shape[1] // s1.shape[1])
+    return [cp for i in range(g.slots)
+            for cp in gds.weight_chunk_copies(w1, s1, w_ref, s_ref, wsem, grp, i, i, g.chunk, kbc)]
+
+
 def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, g: EpGeom, skern,
-           ovl=frozenset(), pre=None, under=(), add_to=None, sshapes=None, spec=0):
+           ovl=frozenset(), pre=None, under=(), add_to=None, sshapes=None, spec=0,
+           on_pass=None, first_block=None):
     """ids_v VMEM [rows, 1] i32 logical ids (token-major, -1 = none); w_v VMEM [rows, 1] f32 (bf16 values);
     h_v VMEM [T, H] bf16; mv_s SMEM [2 * num_moves] i32; start_s SMEM [1] i32 (rank * groups); w1 / s1 / w2 / s2
     this layer's expert weights (HBM refs, e.g. stack.at[l]); out_v VMEM [T, H] bf16 <- routed rows.
     scr = scratch_shapes(...) refs, sscr = the stream body's scratch refs (None: allocated in a scope of the stream
     step from sshapes = sparts["scratch"], scope p).
-    ovl: overlap_knobs(); pre: a parent callable run under the stream's first weight DMAs (knob a; else ahead of
-    the stream); under: parent callables for the stream's steps (gmm_decode_stream._stream); add_to (knob d): a
-    VMEM [T, H] bf16 ref that gets bf16(add_to + routed) instead of out_v <- routed."""
+    ovl: overlap_knobs(); pre: a parent callable run under the stream's first weight DMAs (knob a; with h right after
+    the hit counts; else ahead of the stream); under: parent callables for the stream's steps (gmm_decode_stream._stream); add_to (knob d): a
+    VMEM [T, H] bf16 ref that gets bf16(add_to + routed) instead of out_v <- routed. Knob c: on_pass(p) is a parent
+    callable run once add_to's column pass p (of COL_PASSES) holds its final sum, for p < COL_PASSES - 1;
+    first_block (a traced int, default 0) the column block the first pass covers."""
     (hit_v, hit_s, load_v, load_s, ld_s, phys_v, perm_v, comb_v, sz_v, sz_s, go_s, key_sc, wsc, x_v, o_v, mask_v,
      sem), refine_scr = scr[:17], tuple(scr[17:])
-    if {"e", "s"} & ovl and not spec and sscr is not None:
-        # knob e (W0 early list): slot 0's first chunks go out now, so moves / route prep / the entry scan run under
-        # them (the ring is region scratch here; scope p's stream scope opens too late for it)
+    if "s" in ovl and not spec and sscr is not None:
+        # knob s: slot 0's first chunks go out now, so moves / route prep / the entry scan run under them
         spec = spec_start(g, w1, s1, *(sscr[i] for i in RING_AT))
     if g.skip_padded:  # served moe_redundant: torch.where(topk_weights != 0, topk_ids, -1)
         ids_v[...] = jnp.where(w_v[...] != 0, ids_v[...], -1)
+    alias = "x" in g.scope
+    zero_d = "d" in ovl
+    issued = None
     if g.num_moves == 0:  # no redundant experts (RE=0): the logical ids are the physical slots (served: no moves)
         phys_v[...] = ids_v[...]
+        if "h" in ovl:
+            if pre is not None:
+                pre()
+                pre = None
+            if zero_d:
+                if not alias:
+                    o_v[...] = jnp.zeros(o_v.shape, o_v.dtype)
+                zero_d = False
     else:
-        _moves(ids_v, phys_v, hit_v, hit_s, load_v, load_s, ld_s, mv_s, sem, refine_scr, g)
+        issued, pre, zero_d = _moves(
+            ids_v, phys_v, hit_v, hit_s, load_v, load_s, ld_s, mv_s, sem, refine_scr, g,
+            ovl=ovl, start_s=start_s, w1=w1, s1=s1, sscr=sscr, o_v=o_v, pre=pre, zero_d=zero_d, alias=alias,
+        )
     _after_moves(start_s, phys_v, w_v, h_v, w1, s1, w2, s2, out_v, perm_v, comb_v, sz_v, sz_s, go_s, key_sc, wsc,
                  x_v, o_v, mask_v, sem, sscr, g=g, skern=skern, ovl=ovl, pre=pre, under=under, add_to=add_to,
-                 sshapes=sshapes, spec=spec)
+                 sshapes=sshapes, spec=spec, issued=issued, zero_d=zero_d, on_pass=on_pass, first_block=first_block)
 
 
-def _moves(ids_v, phys_v, hit_v, hit_s, load_v, load_s, ld_s, mv_s, sem, refine_scr, g):
+def _moves(ids_v, phys_v, hit_v, hit_s, load_v, load_s, ld_s, mv_s, sem, refine_scr, g, *,
+           ovl, start_s, w1, s1, sscr, o_v, pre, zero_d, alias):
     e, rows = g.num_experts, g.rows
     # 1. hit / load counts (served: one XLA fusion), to SMEM.
     ids = ids_v[...]
@@ -260,13 +328,31 @@ def _moves(ids_v, phys_v, hit_v, hit_s, load_v, load_s, ld_s, mv_s, sem, refine_
     c0 = pltpu.make_async_copy(hit_v, hit_s, sem.at[0])
     c1 = pltpu.make_async_copy(load_v, load_s, sem.at[1])
     c0.start(); c1.start(); c0.wait(); c1.wait()
+    issued = None
+    if "e" in ovl and sscr is not None:  # the first entry's first chunks, as the stream's prologue and step 0 would start them
+        issued, grp = first_native(hit_s, mv_s, start_s, g)
+
+        @pl.when(issued)
+        def _():
+            for cp in first_copies(g, w1, s1, gds.ring_refs(sscr), grp):
+                cp.start()
+    if "h" in ovl:  # the shared expert and d's zeroing ahead of the moves / route prep (no dependence on them)
+        if pre is not None:
+            pre()
+            pre = None
+        if zero_d:
+            if not alias:
+                o_v[...] = jnp.zeros(o_v.shape, o_v.dtype)
+            zero_d = False
     # 2. replica moves (served body).
     rxa._moves_kernel(hit_s.at[0], load_s.at[0], mv_s, ids_v, phys_v, ld_s, *refine_scr, num_experts=e, ep=g.ep,
                       local=g.local, slots=g.groups, k=g.num_moves, refine=g.refine)
+    return issued, pre, zero_d
 
 
 def _after_moves(start_s, phys_v, w_v, h_v, w1, s1, w2, s2, out_v, perm_v, comb_v, sz_v, sz_s, go_s, key_sc, wsc,
-                 x_v, o_v, mask_v, sem, sscr, *, g, skern, ovl, pre, under, add_to, sshapes, spec=0):
+                 x_v, o_v, mask_v, sem, sscr, *, g, skern, ovl, pre, under, add_to, sshapes, spec=0,
+                 issued=None, zero_d=False, on_pass=None, first_block=None):
     rows = g.rows
     # 3. route prep (served body).
     mrp._kernel(start_s, phys_v, w_v, perm_v, comb_v, sz_v, key_sc, wsc, topk=g.topk, groups=g.groups)
@@ -294,19 +380,43 @@ def _after_moves(start_s, phys_v, w_v, h_v, w1, s1, w2, s2, out_v, perm_v, comb_
     def zero_out():  # knob d: rows past the stream's prefix read as 0 (what the row mask gives)
         if not alias:  # scope x: o_v holds the gathered rows; the combine masks instead
             o_v[...] = jnp.zeros(o_v.shape, o_v.dtype)
-
     def prologue():  # knob a: under the stream's first weight DMAs
         if pre is not None:
             pre()
         gather()
-        if "d" in ovl:
+        if zero_d:
             zero_out()
 
     probe_ns = os.environ.get("MKB_EP_PROBE") == "no_stream"
+    assert not (probe_ns and issued is not None), "MKB_EP_PROBE=no_stream: no knob e"
+    cols = "c" in ovl and not probe_ns
+    assert not cols or COMBINE != "seq", "knob c: dot combine only"
+    assert ("c" in ovl) == (g.col_passes > 1), ("knob c needs a stream built for it (EpGeom.col_passes)", ovl, g)
+    assert ("r" in ovl) == g.in_place, ("knob r needs spare gathered rows (EpGeom.in_place)", ovl, g)
+    npc = g.h // COL_PASSES
+
+    assert not cols or COL_PASSES == 2, COL_PASSES
+    first = jnp.int32(0) if first_block is None else first_block
+
+    def block_of(p):  # the column block pass p covers
+        return first if p == 0 else 1 - first
+
+    def combine_pass(p):  # the combine (+ add_to) on pass p's columns: each column is its own contraction
+        c_ = pl.ds(pl.multiple_of(block_of(p) * npc, npc), npc)
+        r = jnp.dot(comb_v[...], o_v[pl.ds(0, rows), c_], preferred_element_type=F32).astype(BF16)
+        if add_to is None:
+            out_v[:, c_] = r
+        else:
+            add_to[:, c_] = (add_to[:, c_].astype(F32) + r.astype(F32)).astype(BF16)
+
+    def pass_hook(p):
+        combine_pass(p)
+        if on_pass is not None:
+            on_pass(p)
     if "a" in ovl and not probe_ns:
         c2.wait()
         # With no local route the stream skips its prologue: o_v stays unwritten (masked / zeroed below).
-        if "d" in ovl:
+        if zero_d:
             ns = jnp.sum(sz_v[...])
             pl.when(ns == 0)(zero_out)
         if pre is not None:
@@ -316,7 +426,7 @@ def _after_moves(start_s, phys_v, w_v, h_v, w1, s1, w2, s2, out_v, perm_v, comb_
         if pre is not None:
             pre()
         gather()
-        if "d" in ovl:
+        if zero_d:
             zero_out()
         c2.wait()
         stream_pre = None
@@ -335,12 +445,21 @@ def _after_moves(start_s, phys_v, w_v, h_v, w1, s1, w2, s2, out_v, perm_v, comb_
             hooks["under"] = tuple(under)
         if spec:
             hooks["spec"] = spec
+        if issued is not None:
+            hooks["issued"] = issued
+        if cols:
+            hooks.update(col_passes=COL_PASSES, on_pass=pass_hook, pass_block=block_of)
+        elif "r" in ovl:
+            hooks["x_in_place"] = True
         def stream(*ss):
             skern(sz_s.at[0], go_s, x_v, w1, s1, w2, s2, o_v, mask_v, *ss, **hooks)
         if sscr is None:  # scope p: the stream's buffers in their own scope (not next to route prep's temporaries)
             pl.run_scoped(stream, *sshapes)
         else:
             stream(*sscr)
+    if cols:
+        combine_pass(COL_PASSES - 1)
+        return
     # 6. row mask + combine (served: where(row_mask != 0, out, 0); bf16(comb @ out)).
     masked = "d" not in ovl or probe_ns or alias
     if add_to is not None or cn < g.h:
@@ -382,6 +501,10 @@ def routed_call(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g: EpG
                 debug=False, ovl=frozenset()):
     """routed() as its own pallas_call: ids [T, K] i32 logical, weights [T, K] bf16, h [T, H] bf16, moves
     [2 * num_moves] i32, experts_start i32 scalar, per-layer expert weights. Returns routed [T, H] bf16."""
+    if "c" in overlap_knobs(ovl):
+        g = dataclasses.replace(g, col_passes=COL_PASSES)
+    if "r" in overlap_knobs(ovl):
+        g = dataclasses.replace(g, in_place=True)
     sp = stream_parts(g, interpret)
     own = scratch_shapes(g, sp)
     n_own = len(own)

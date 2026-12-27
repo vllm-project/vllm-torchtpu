@@ -104,7 +104,10 @@ def main_kernel_v2(
     # SparseCore `.bitcast()` leverages hardware Row-Packing for
     # 16-bit -> 32-bit conversion.
     # The logical row count halves, while physical column dimensions remain unchanged.
-    in_hbm_i32 = in_hbm_ref.bitcast(jnp.int32)
+    # int32 input: rows already packed as words (`ragged_gather_v2`'s rows_dtype).
+    in_hbm_i32 = (
+        in_hbm_ref if in_hbm_ref.dtype == jnp.int32 else in_hbm_ref.bitcast(jnp.int32)
+    )
     out_hbm_i32 = out_hbm_ref.bitcast(jnp.int32)
     shift_amount = packing.bit_length() - 1
 
@@ -174,14 +177,38 @@ def main_kernel_v2(
         )(in_hbm_i32, out_hbm_i32)
 
 
-@jax.jit
+def words_to_rows(words: jax.Array, rows_dtype: jnp.dtype) -> jax.Array:
+    """The ``[N, H]`` rows of ``rows_dtype`` that int32 ``words [N / p, H]``
+    hold, ``p = 32 / bits``: word row i holds rows ``p i .. p i + p - 1``,
+    row ``p i + j`` in bits ``[j bits, (j + 1) bits)`` (`pltpu.bitcast`'s
+    packing of a narrow array's TensorCore tiles)."""
+    bits = jax.dtypes.itemsize_bits(rows_dtype)
+    per = 32 // bits
+    w = jax.lax.bitcast_convert_type(words, jnp.uint32)
+    shifts = jnp.arange(per, dtype=jnp.uint32) * bits
+    parts = (w[:, None, :] >> shifts[None, :, None]) & ((1 << bits) - 1)
+    rows = parts.astype(jnp.dtype(f"uint{bits}")).reshape(-1, words.shape[1])
+    return jax.lax.bitcast_convert_type(rows, rows_dtype)
+
+
+@functools.partial(jax.jit, static_argnames=("rows_dtype",))
 def ragged_gather_v2(
-    x: jax.Array, indices: jax.Array, start: jax.Array, end: jax.Array
+    x: jax.Array,
+    indices: jax.Array,
+    start: jax.Array,
+    end: jax.Array,
+    *,
+    rows_dtype: jnp.dtype | None = None,
 ) -> jax.Array:
     """Row ``i`` of the result is ``x[indices[i]]`` for ``i`` in ``[start, end)``.
 
     Rows outside ``[start, end)``, rounded out to multiples of the SparseCore
     lane count, are not written.
+
+    ``rows_dtype``: ``x`` is int32 words that hold rows of this narrower
+    dtype (`words_to_rows`); indices and the result are rows of it. The
+    kernel reads an 8-bit array as such words anyway, so 32-bit words reach
+    it without the relayout XLA gives an 8-bit array from the TensorCore.
     """
     assert x.ndim == 2, "Ragged gather only supports 2d inputs."
     assert indices.ndim == 1, "Ragged gather only supports 1d indices."
@@ -192,6 +219,10 @@ def ragged_gather_v2(
         end = end[None]
 
     dtype = x.dtype
+    if rows_dtype is not None:
+        if dtype != jnp.int32:
+            raise ValueError(f"rows_dtype needs int32 words, got {dtype}")
+        dtype = jnp.dtype(rows_dtype)
     # The kernel moves 32-bit words, so any dtype of these widths works; e4m3
     # rows go as they are (no XLA bitcast_convert to int8, which copies).
     if dtype not in (jnp.bfloat16, jnp.float32, jnp.int8, jnp.int4, jnp.float8_e4m3fn):
@@ -201,6 +232,8 @@ def ragged_gather_v2(
 
     sc_info = get_sparse_core_info()
     if sc_info is None:
+        if rows_dtype is not None:
+            x = words_to_rows(x, dtype)
         return x[indices]
 
     hidden_size = x.shape[-1]

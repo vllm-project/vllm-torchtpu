@@ -34,6 +34,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_dcp_heads,
     msa_fp4,
     msa_indexer,
+    msa_write,
 )
 
 _KV_CACHE_ARG = 5
@@ -601,6 +602,39 @@ def _gather_group_rows(
     return tuple(per_head[:, :, i].contiguous() for i in range(n))
 
 
+def kv4_gather_step(k: torch.Tensor, kv_head_replicas: int) -> bool:
+    """Whether a head-parallel step's group KV all-gather of ``k [T, 1, D]``
+    (and its ``v`` / ``index_q``) sends its K/V in the 4-bit cache form
+    (``TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS``, `msa_write.kv4_pack_ok`).
+    Compared while tracing."""
+    num_tokens, _, head_dim = k.shape
+    first = envs.TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS
+    return (
+        0 < first <= num_tokens
+        and k.dtype == torch.bfloat16
+        and msa_write.kv4_pack_ok(num_tokens, kv_head_replicas, head_dim)
+    )
+
+
+@functools.cache
+def _get_kv4_pack_op(replicas: int) -> Callable[..., torch.Tensor]:
+    """`msa_write.pack_kv4_rows` of this rank's replica part as a torch op
+    (built with the DCP op, not in its traced forward: `get_msa_dcp_op`)."""
+
+    def _pack_jax(
+        k: jax.Array, v: jax.Array, index_q: jax.Array, dcp_rank: jax.Array
+    ) -> jax.Array:
+        return msa_write.pack_kv4_rows(k, v, index_q, dcp_rank, replicas)
+
+    op = pallas.jax_op(f"pallas::minimax_m3_msa_kv4_pack_r{replicas}", _pack_jax)
+    op.register_fake(
+        lambda k, v, index_q, dcp_rank: k.new_empty(
+            (msa_write.kv4_packed_rows(k.shape[0] // replicas), k.shape[1])
+        )
+    )
+    return op
+
+
 def gather_group_kv_head_major(
     k: torch.Tensor,
     v: torch.Tensor,
@@ -609,6 +643,8 @@ def gather_group_kv_head_major(
     dcp: int,
     kv_head_replicas: int,
     dcp_rank: torch.Tensor,
+    *,
+    kv4_pack_op: Callable[..., torch.Tensor] | None = None,
 ) -> torch.Tensor | None:
     """`gather_group_kv` as one head-major tensor ``[dcp // kv_head_replicas,
     T, 3 * D]`` (``[k | v | index_q]`` per row), or None when the tokens do
@@ -617,7 +653,13 @@ def gather_group_kv_head_major(
     layout (rank ``h * replicas + j`` sent part ``j`` of KV head ``h``), so
     nothing is relaid out before the scoring op (`gather_group_kv` returns
     three token-major ``[T, G, D]`` copies of a ``[.., 3, 128]``-padded
-    gather). Same values bit for bit."""
+    gather). Same values bit for bit.
+
+    With `kv4_pack_op` (`_get_kv4_pack_op`), on a `kv4_gather_step` each
+    rank sends its part in the 4-bit form instead (`msa_write.pack_kv4_rows`:
+    K/V as the cache's nibbles and scales): ``[dcp, kv4_packed_rows(T /
+    replicas), D]``, whose width (not a multiple of 3) tells its readers
+    (`msa_write.is_kv4_packed`)."""
     num_tokens, _, head_dim = k.shape
     reps = kv_head_replicas
     if num_tokens % reps:
@@ -628,10 +670,99 @@ def gather_group_kv_head_major(
     # "kvhm"; tests/utils/placeholder_signature.py). The split check is a
     # guard only and adds no input.
     rows = torch.cat((k, v, index_q), dim=-1)  # [T, 1, 3D], lane-dense
+    # The step check after the cat: its token-count arithmetic is traced, and
+    # before the cat it made the count the region's first input.
+    if kv4_pack_op is not None and kv4_gather_step(k, reps):
+        # The pack reads k / v / index_q as they are; the cat above is then
+        # unused and only fixes the inputs' order (test_k29_placeholders).
+        flat = [x.view(num_tokens, head_dim) for x in (k, v, index_q)]
+        mine = kv4_pack_op(*flat, dcp_rank)
+        return group.all_gather(mine.unsqueeze(0), dim=0)
     part = num_tokens // reps
     mine = torch.index_select(rows.view(reps, part, 3 * head_dim), 0, dcp_rank % reps)
     parts = group.all_gather(mine.contiguous(), dim=0)  # [dcp, part, 3D]
     return parts.view(dcp // reps, num_tokens, 3 * head_dim)
+
+
+def gather_tp_kv_head_major(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    index_q: torch.Tensor,
+    kv_head_replicas: int,
+    dcp_rank: torch.Tensor,
+) -> torch.Tensor | None:
+    """``[k | v | index_q]`` of every KV head over the TP group, head-major
+    ``[tp // kv_head_replicas, T, 3 * D]``, by one armed Pallas all-gather
+    (`pallas_all_reduce.all_gather_small`), or None when the tokens do not
+    split over the replicas or the rows do not fit it. TP rank
+    ``h * kv_head_replicas + j`` holds KV head ``h`` and sends part ``j`` of
+    its tokens, as in `gather_group_kv_head_major` (DCP rank ``i`` is TP rank
+    ``i`` mod dcp, a multiple of the replicas). The index split reads every
+    head's index queries and its DCP group's K/V (`lane_group_kv`): the same
+    bits as the TP gather of the index queries plus `gather_group_kv`."""
+    num_tokens, _, head_dim = k.shape
+    reps = kv_head_replicas
+    if num_tokens % reps:
+        return None
+    rows = torch.cat((k, v, index_q), dim=-1)  # [T, 1, 3D]
+    part = num_tokens // reps
+    mine = torch.index_select(rows.view(reps, part, 3 * head_dim), 0, dcp_rank % reps)
+    gathered = pallas_all_reduce.all_gather_small(get_tp_group().ranks, mine)
+    if gathered is None:
+        return None
+    return gathered.view(-1, num_tokens, 3 * head_dim)
+
+
+def gather_tp_kv_lane(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    index_q: torch.Tensor,
+    kv_head_replicas: int,
+    dcp_rank: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """`gather_tp_kv_head_major` followed by `lane_group_kv` and the index
+    queries' split, by the armed lane gather (`pallas_all_reduce.tp_lane_gather`):
+    each rank's ``[k | v]`` part goes only to its DCP group (the lane, whose
+    ranks hold its KV heads) and its ``index_q`` part to every TP rank, where
+    the gather of ``[k | v | index_q]`` sent all three everywhere (5/8 of the
+    bytes at DCP 4 over TP 8). Returns ``k, v [T, G, D]`` of this rank's
+    DCP group and ``index_q [T, heads, D]``, the same values; None when the
+    tokens do not split over the replicas or the gather is not armed for them."""
+    num_tokens, _, head_dim = k.shape
+    reps = kv_head_replicas
+    if num_tokens % reps:
+        return None
+    part = num_tokens // reps
+    j = dcp_rank % reps
+    kv = torch.cat((k, v), dim=-1).view(reps, part, 2 * head_dim)
+    iq = index_q.view(reps, part, head_dim)
+    mine_kv = torch.index_select(kv, 0, j).view(part, 2 * head_dim)
+    mine_iq = torch.index_select(iq, 0, j).view(part, head_dim)
+    gathered = pallas_all_reduce.tp_lane_gather(mine_kv, mine_iq)
+    if gathered is None:
+        return None
+    kv_lane, iq_all = gathered  # [dcp, part, 2D], [tp, part, D]
+    # Lane rank h * reps + j sent part j of the lane's KV head h.
+    kv_lane = kv_lane.view(-1, num_tokens, 2 * head_dim).transpose(0, 1)
+    index_q = iq_all.view(-1, num_tokens, head_dim).transpose(0, 1).contiguous()
+    return (
+        kv_lane[..., :head_dim].contiguous(),
+        kv_lane[..., head_dim:].contiguous(),
+        index_q,
+    )
+
+
+def lane_group_kv(
+    kvq_all: torch.Tensor, dcp_lane: torch.Tensor, kv_heads: int, head_dim: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``k``, ``v [T, kv_heads, D]`` of this rank's DCP group (TP ranks
+    ``lane * dcp ..``, KV heads ``lane * kv_heads ..``) from
+    `gather_tp_kv_head_major`'s ``[heads, T, 3 * D]``."""
+    first = dcp_lane.reshape(1).to(torch.int32) * kv_heads
+    idx = first + torch.arange(kv_heads, dtype=torch.int32, device=kvq_all.device)
+    mine = torch.index_select(kvq_all, 0, idx).transpose(0, 1)  # [T, G, 3D]
+    k = mine[..., :head_dim].contiguous()
+    return k, mine[..., head_dim : 2 * head_dim].contiguous()
 
 
 def split_head_major_kv(kvq: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -1025,6 +1156,7 @@ def _get_msa_dcp_write_op(
     head_major: bool = False,
     kv_stack: bool = False,
     scale_share: int = 1,
+    rotate_q: bool = True,
 ) -> Callable[..., Any]:
     """A Shared layer's writes of MSA index reuse (`msa_dcp.msa_write_dcp`:
     the score op's writes alone, the same bytes). With `fp4` it also takes
@@ -1033,7 +1165,9 @@ def _get_msa_dcp_write_op(
     it takes `gather_group_kv_head_major`'s ``[G, T, 3 * D]`` in place of
     ``k`` and ``v``. `kv_stack` (fp4): layer-stacked caches
     (`get_msa_dcp_op`), the layer's ``int32[1]`` operand just ahead of
-    ``q``; the stacks are returned whole."""
+    ``q``; the stacks are returned whole. ``rotate_q`` False (fp4,
+    TPU_MINIMAX_M3_HP_Q_EXCHANGE): ``q`` is returned as it came (the
+    attention op rotates it)."""
     if kv_stack and not fp4:
         _kv_stack_refuse("the 8/16-bit DCP write op")
 
@@ -1063,7 +1197,7 @@ def _get_msa_dcp_write_op(
 
     def _write_fp4_body(
         k, v, index_k, kv_cache, index_cache, scale_cache, seq_lens,
-        block_tables, query_start_loc, dcp_rank, q, layer_t,
+        block_tables, query_start_loc, dcp_rank, q, layer_t, kv_packed=None,
     ):  # fmt: skip
         if not head_major and msa_fp4.k29_glue("kvhm"):
             msa_fp4.k29_route(
@@ -1082,12 +1216,13 @@ def _get_msa_dcp_write_op(
             dcp=dcp,
             scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
             **_stacked_kwargs(layer_t, scale_share),
+            kv_packed=kv_packed,
         )
         return (
             kv_cache,
             index_cache,
             msa_fp4.pages_of(scale_cache),
-            msa_fp4.rotate_queries(q),
+            msa_fp4.rotate_queries(q) if rotate_q else q,
         )
 
     def _write_fp4_jax(
@@ -1139,6 +1274,13 @@ def _get_msa_dcp_write_op(
         dcp_rank: jax.Array,
         q: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        if msa_write.is_kv4_packed(kvq):
+            msa_fp4.k29_route("kvhm-kv4", True, kvq.shape)
+            return _write_fp4_body(
+                None, None, index_k, kv_cache, index_cache, scale_cache,
+                seq_lens, block_tables, query_start_loc, dcp_rank, q, None,
+                kv_packed=kvq,
+            )  # fmt: skip
         msa_fp4.k29_route("kvhm", True, kvq.shape)
         k, v, _ = split_head_major_kv(kvq)
         return _write_fp4_jax(
@@ -1175,9 +1317,12 @@ def _get_msa_dcp_write_op(
             block_tables, query_start_loc, dcp_rank, q, kv_stack_layer,
         )  # fmt: skip
 
+    if not rotate_q and not (fp4 and head_major and not kv_stack):
+        raise ValueError("unrotated queries: the 4-bit head-major write op only")
     if fp4 and head_major:
         op = pallas.jax_op(
-            f"pallas::minimax_m3_msa_dcp_fp4_reuse_write_hm_{suffix}",
+            f"pallas::minimax_m3_msa_dcp_fp4_reuse_write_hm_{suffix}"
+            + ("" if rotate_q else "_qraw"),
             _write_fp4_hm_stk_jax if kv_stack else _write_fp4_hm_jax,
             donate_argnums=(2, 3, 4),
         )
@@ -1753,11 +1898,18 @@ def _get_msa_dcp_fp4_op(
     # queries cross one lane-dense head-major all-gather
     # (`gather_group_kv_head_major`) instead of three token-major copies of a
     # padded [T, 3, 128] gather; the same values.
-    write_hm_op = indexed_hm_op = None
+    write_hm_op = indexed_hm_op = kv4_pack_op = None
     if indexed_op is not None and msa_fp4.k29_glue("kvhm"):
+        # TPU_MINIMAX_M3_HP_Q_EXCHANGE: the attention op rotates the queries
+        # (with their exchange, `msa_dcp_heads.q_exchange`).
+        q_raw = bool(envs.TPU_MINIMAX_M3_HP_Q_EXCHANGE) and not kv_stack
         write_hm_op = _get_msa_dcp_write_op(
-            dcp, suffix, True, scale_row0=scale_row0, head_major=True
-        )
+            dcp, suffix, True, scale_row0=scale_row0, head_major=True,
+            rotate_q=not q_raw,
+        )  # fmt: skip
+        # TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS: that gather's K/V as 4-bit
+        # nibbles and scales (`kv4_gather_step`).
+        kv4_pack_op = _get_kv4_pack_op(kv_head_replicas)
         indexed_hm_op = _get_msa_dcp_heads_indexed_op(
             sm_scale,
             topk,
@@ -1769,6 +1921,7 @@ def _get_msa_dcp_fp4_op(
             suffix,
             scale_row0=scale_row0,
             head_major=True,
+            q_raw=q_raw,
         )
     split_max = index_split_max_tokens()
     split_score_op = split_merge_op = split_merge_mine_op = None
@@ -2005,7 +2158,9 @@ def _get_msa_dcp_fp4_op(
             # lanes when armed (`tp_group_exchange`; each lane's members hold
             # the same index head), else the small all-gather (`tp_all_gather`).
             # Both fit their 256 KiB cap at every bucket of the split window
-            # (<= 512 tokens), so the window's traces all take the same path.
+            # (<= 512 tokens), so the window's traces all take the same path;
+            # the combined gather below (several KV heads per DCP group) is
+            # taken where its 3x larger part fits, else the two gathers.
             # Under the exchange's gate (one head per rank, replicated over the
             # DCP group) the index heads are the lanes.
             tp_size = get_tp_group().world_size
@@ -2020,7 +2175,23 @@ def _get_msa_dcp_fp4_op(
                 heads = pallas_all_reduce.tp_group_exchange(
                     index_q.contiguous(), stride, gather=True
                 )
-            if index_q_lanes is not None:
+            # Several KV heads per DCP group: one TP gather of the replica-split
+            # [k | v | index_q] rows in place of the index queries' TP gather and
+            # the group K/V gather (two latency-bound exchanges back to back).
+            kvq_all = lane_kvq = None
+            if heads is None and kv_heads > 1:
+                lane_kvq = gather_tp_kv_lane(k, v, index_q, kv_head_replicas, dcp_rank)
+                if lane_kvq is None:
+                    kvq_all = gather_tp_kv_head_major(
+                        k, v, index_q, kv_head_replicas, dcp_rank
+                    )
+            if lane_kvq is not None:
+                k, v, index_q = lane_kvq
+            elif kvq_all is not None:
+                d = k.shape[-1]
+                index_q = kvq_all[:, :, 2 * d :].transpose(0, 1).contiguous()
+                k, v = lane_group_kv(kvq_all, dcp_lane, kv_heads, d)
+            elif index_q_lanes is not None:
                 index_q = index_q_lanes.contiguous()
             elif heads is not None:
                 index_q = heads.squeeze(2).transpose(0, 1).contiguous()
@@ -2028,7 +2199,7 @@ def _get_msa_dcp_fp4_op(
                 index_q = pallas_all_reduce.tp_all_gather(index_q.contiguous(), dim=1)[
                     :, ::kv_head_replicas
                 ].contiguous()
-            if kv_heads > 1:
+            if kv_heads > 1 and kvq_all is None and lane_kvq is None:
                 k, v = _gather_group_rows(
                     (k, v), group, dcp, kv_head_replicas, dcp_rank
                 )
@@ -2054,6 +2225,16 @@ def _get_msa_dcp_fp4_op(
                 by_lane = parts.reshape(heads_total, -1, *parts.shape[1:])
                 mine = pallas_all_reduce.tp_group_exchange(
                     by_lane, stride, gather=False
+                )
+            elif kv_heads > 1:
+                # Several index heads per lane (DCP 4 over TP 8: two lanes of
+                # two heads): the index queries took the TP all-gather, but
+                # the parts only need this DCP rank's member in each lane,
+                # each sent the lists of its lane's heads (the heads are
+                # lane-major), by the group exchange over stride dcp.
+                by_lane = parts.reshape(tp_size // dcp, -1, *parts.shape[1:])
+                mine = pallas_all_reduce.tp_group_exchange(
+                    by_lane, dcp, gather=False
                 )
             # A Full layer's fused attention call merges the lanes' lists itself
             # (`msa_dcp_fused`: in the call, ahead of its barrier).
@@ -2102,8 +2283,9 @@ def _get_msa_dcp_fp4_op(
             kvq = None
             if write_hm_op is not None:
                 kvq = gather_group_kv_head_major(
-                    k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
-                )
+                    k, v, index_q, group, dcp, kv_head_replicas, dcp_rank,
+                    kv4_pack_op=kv4_pack_op,
+                )  # fmt: skip
             if kvq is not None:
                 new_kv_cache, new_index_cache, new_scale_cache, q = write_hm_op(
                     kvq,
@@ -2888,6 +3070,7 @@ def _get_msa_dcp_heads_indexed_op(
     suffix: str,
     scale_row0: int = 0,
     head_major: bool = False,
+    q_raw: bool = False,
 ) -> Callable[..., torch.Tensor]:
     """`_get_msa_dcp_heads_op` that also runs the indexer
     (`msa_dcp_heads.attend_and_merge_indexed`,
@@ -2895,7 +3078,9 @@ def _get_msa_dcp_heads_indexed_op(
     queries and the index cache in place of the candidates, after the
     write-only scoring op. `head_major` (TPU_MINIMAX_M3_K29_GLUE "kvhm"):
     the index queries come as `gather_group_kv_head_major`'s ``[G, T, 3 *
-    D]`` (split here, where XLA fuses the split into its consumers)."""
+    D]`` (split here, where XLA fuses the split into its consumers).
+    `q_raw` (TPU_MINIMAX_M3_HP_Q_EXCHANGE): the queries come unrotated
+    (`msa_dcp_heads.attend_and_merge`'s `q_raw`)."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
@@ -2907,8 +3092,34 @@ def _get_msa_dcp_heads_indexed_op(
     if head_major:
 
         def fn(rank, q, kv_cache, scale_cache, kvq, *args, **kwargs):
+            # TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS: the 4-bit gather.
+            packed = msa_write.is_kv4_packed(kvq)
+            head_dim = kvq.shape[2] if packed else kvq.shape[2] // 3
+            if envs.TPU_MINIMAX_M3_HP_FOLD_HEAD_MAJOR and head_dim == 128:
+                # The indexer folds the index queries straight from the
+                # gather's head-major rows (no token-major copy).
+                blocks, block_rows, width = kvq.shape
+                reps, num_tokens = 1, block_rows  # bf16 [G, T, 3D]
+                if packed:
+                    reps = kv_head_replicas
+                    num_tokens = msa_write.kv4_packed_part(block_rows) * reps
+                index_q = msa.HeadMajorQueries(
+                    kvq.reshape(blocks * block_rows, width),
+                    num_tokens=num_tokens,
+                    num_heads=blocks // reps,
+                    reps=reps,
+                    block_rows=block_rows,
+                    lane0=0 if packed else 2 * (width // 3),
+                )
+            elif packed:
+                num_tokens = msa_write.kv4_packed_part(kvq.shape[1]) * kv_head_replicas
+                index_q = msa_fp4.packed_head_major_queries(
+                    kvq, kv_head_replicas, num_tokens
+                ).transpose(1, 0, 2)
+            else:
+                index_q = split_head_major_kv(kvq)[2]
             return msa_dcp_heads.attend_and_merge_indexed(
-                rank, q, kv_cache, scale_cache, split_head_major_kv(kvq)[2], *args, **kwargs
+                rank, q, kv_cache, scale_cache, index_q, *args, **kwargs
             )
 
     body = jax.shard_map(
@@ -2923,6 +3134,7 @@ def _get_msa_dcp_heads_indexed_op(
             local_blocks=local_blocks,
             decode_rows=decode_rows,
             rs_out_precision=envs.TPU_DCP_RS_OUT_PRECISION,
+            **({"q_raw": True} if q_raw else {}),
         ),
         mesh=mesh,
         in_specs=specs,
@@ -2962,7 +3174,8 @@ def _get_msa_dcp_heads_indexed_op(
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         f"pallas::minimax_m3_msa_dcp_heads_attend_ix_{suffix}_r{decode_rows}"
-        + ("_hm" if head_major else ""),
+        + ("_hm" if head_major else "")
+        + ("_qraw" if q_raw else ""),
         _attend_jax,
         mesh=mesh,
         input_partition_specs=specs,

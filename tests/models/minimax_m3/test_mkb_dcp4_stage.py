@@ -56,6 +56,16 @@ def test_route_t32():
     assert "DCP4_STAGE_MAX_TOKENS@T32" in out
 
 
+@pytest.mark.parametrize("reqs,pad", [(4, 0), (22, 16)])
+def test_route_xla_q(reqs, pad):
+    """TPU_MINIMAX_M3_DCP4_STAGE_XLA_Q_MIN_TOKENS: the stage on query heads XLA
+    gathered ahead of it (T32, and T192 with padding rows), bitwise to the
+    flag-off path."""
+    ctx = "5000,3000,700,4000" if reqs == 4 else _ctx(reqs)
+    out = _run(ctx, str(pad), "route_xq", timeout=6000)
+    assert "+xla_q" in out and "OK route_xq" in out
+
+
 @pytest.mark.parametrize("reqs,pad", [(11, 8), (16, 0), (22, 16), (32, 0), (34, 16)])
 def test_served_buckets(reqs, pad):
     """T96 / 128 / 192 / 256 / 288 (padding rows at 96, 192, 288)."""

@@ -21,7 +21,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-
 import torch
 
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner

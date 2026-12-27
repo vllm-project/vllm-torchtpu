@@ -147,6 +147,32 @@ def r3_arg(x):
     return x.reshape(x.shape[0], 1, -1).astype(F32)
 
 
+# TPU_MINIMAX_M3_MK_WS_PRESHAPE: the bf16 per-row scale stacks ws_body widens to f32 [R, 1, N] (`r3`), built once
+# at arm time as mkb_layout groups "ws_f32_<operand>" (with TPU_MINIMAX_M3_MK_WS_PRESHAPE_F32 also the f32 norm and
+# routing-bias stacks, built on the host: `_preshape_f32`). Each is a relayout ([R, N] T(8,128) -> [R, 1, N]
+# T(1,128)) the program otherwise runs on every step, and [R, 1, N] f32 is the device's default layout for that
+# shape, so the program takes these as they are.
+PRESHAPE_GROUP = "ws_f32_{}"
+
+
+def _preshape(t: torch.Tensor) -> torch.Tensor:
+    """`r3` of ws_body, run once outside the program: a bf16 [R, N] stack -> f32 [R, 1, N], same values. Only for
+    narrower stacks: the widening writes a new buffer, while a reshape or same-dtype copy of an f32 stack stays a
+    view on torch_tpu that a separate program relays out on every step (served xprof: execute_as_strided)."""
+    if t.dtype == torch.float32:
+        raise ValueError("an f32 stack takes _preshape_f32 (a device-side preshaped copy would be a view)")
+    return t.reshape(t.shape[0], 1, -1).to(torch.float32)
+
+
+def _preshape_f32(t: torch.Tensor) -> torch.Tensor:
+    """`r3` of ws_body for an f32 [R, N] stack (TPU_MINIMAX_M3_MK_WS_PRESHAPE_F32): f32 [R, 1, N], same bits, built
+    on the host and uploaded, so it is a new device buffer in [R, 1, N]'s default layout and no device program runs
+    at arm time (on the device an f32 reshape or copy stays a view of the stack, see `_preshape`)."""
+    if t.dtype != torch.float32:
+        raise ValueError(f"_preshape_f32 takes an f32 stack, got {t.dtype}")
+    return t.detach().cpu().reshape(t.shape[0], 1, -1).clone().to(t.device)
+
+
 @dataclasses.dataclass(frozen=True)
 class WsCfg:
     t: int
@@ -371,6 +397,26 @@ def arm_ws(plan: Any, layers: list, armed: Any, n: int) -> int:
         plan.ws_cfg["ep_standin"] = True
     if c4_buckets:  # flag off: no key (the old ws_cfg)
         plan.ws_cfg["c4_programs"] = tuple(b for b in c4_buckets if b in plan.ws_ops)
+    if envs.TPU_MINIMAX_M3_MK_WS_PRESHAPE:
+        S = mkb_layout._STACKS
+        # the narrower (bf16) scale stacks; the f32 ones (routing bias, norms) only with PRESHAPE_F32, else they keep
+        # the in-program reshape
+        for nm, src in (("o_s", S["oproj_s"]), ("s1", S["sh_gu_s"]), ("s2", S["sh_dn_s"]), ("sq", S["qkv_s"])):
+            if src.dtype != torch.float32:
+                mkb_layout.add_derived(PRESHAPE_GROUP.format(nm), _preshape(src))
+        if envs.TPU_MINIMAX_M3_MK_WS_PRESHAPE_F32:
+            (n_key,) = nkeys
+            for nm, src in (("norms", norm_hoist._STACKS[n_key]), ("bias", S["ep_bias"])):
+                pre = _preshape_f32 if src.dtype == torch.float32 else _preshape
+                mkb_layout.add_derived(PRESHAPE_GROUP.format(nm), pre(src))
+        prefix = PRESHAPE_GROUP.format("")
+        pre_bytes = sum(g["bytes"] for k, g in mkb_layout.stats()["groups"].items() if k.startswith(prefix))
+        logger.warning("[mkb] MODE=ws: f32 [R, 1, N] stacks built once (TPU_MINIMAX_M3_MK_WS_PRESHAPE, _F32=%d): %s, "
+                       "%.1f MiB", envs.TPU_MINIMAX_M3_MK_WS_PRESHAPE_F32,
+                       sorted(k for k in mkb_layout.stats()["groups"] if k.startswith(prefix)), pre_bytes / 2**20)
+    elif envs.TPU_MINIMAX_M3_MK_WS_PRESHAPE_F32:
+        logger.warning("[mkb] MODE=ws: TPU_MINIMAX_M3_MK_WS_PRESHAPE_F32 has no effect without "
+                       "TPU_MINIMAX_M3_MK_WS_PRESHAPE")
     plan.ws_pad_ops = build_pad_ops(plan.mesh, plan.axis, sorted(set(mb.ws_pad_map().values())))
     # The served layer before the program (WS_FIRST - 1) must hand it the served stream: when its Kernel A (with qkvn
     # into the first program layer) also runs at a WS bucket (TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS >= that bucket, e.g.
@@ -454,9 +500,11 @@ def program_c4(t: int, c4_buckets, c4_from: tuple, c4_over: dict) -> dict:
     return dict(c4=tuple(c4_from), c4_env=tuple(sorted(c4_over.items())))
 
 
-# EP tail gmm_decode_stream slots per T (a DMA pipeline depth: same bits): T96 needs 2 next to the program (AOT 12-16)
-EP_SLOTS = {}  # 3 everywhere (T96 fits: see ws_period SCORES_SCOPED / SHARE_XA, bf16 gate)
-# MKB_WS_EP_SLOTS="128:4" (or ";"-joined): per-T override (AOT 12-17: 4 slots fit T128 only with MKB_EP_SCOPE c768, which mb j-b0dccc0b measured ~+20 us/layer slower; prefer 3 slots + x+a+g+r+p+k)
+# EP tail gmm_decode_stream slots per T (a DMA pipeline depth: same bits); 3 elsewhere (T16). 4 weight chunks in
+# flight at T32-T96 (the 4th slot fits next to the program: deviceless AOT): with MKB_EP_OVERLAP knob e they all stream
+# under the shared expert / replica moves / route prep; 5-6 slots measured slower at T48 / T64.
+EP_SLOTS = {32: 4, 48: 4, 64: 4, 80: 4, 96: 4}
+# MKB_WS_EP_SLOTS="128:4" (or ";"-joined): per-T override
 EP_SLOTS.update({int(a): int(b) for a, b in (kv.split(":") for kv in
                                              os.environ.get("MKB_WS_EP_SLOTS", "").replace(";", ",").split(",") if kv)})
 
@@ -467,9 +515,9 @@ def envs_kv_stack() -> bool:
 
 
 def _ar_forms() -> dict:
-    """Kernel A AR form per WS bucket: MKB_WS_AR="32:hier_full,64:rh_i8q1@2,96:rh_bf16@2" (default: the c32 served
-    forms, c32b_mb.ka_form's table)."""
-    spec = os.environ.get("MKB_WS_AR", "32:hier_full,48:hier_full,64:rh_i8q1@2,96:rh_bf16@2")
+    """Kernel A AR form per WS bucket: MKB_WS_AR="32:hier_full,64:rh_i8q1@2,96:rh_bf16@2". Default: hier full at
+    32 / 48, then the RH i8q1 all-reduce the per-op path runs at these rows (RH bf16: T80 / T96 4-8% slower)."""
+    spec = os.environ.get("MKB_WS_AR", "32:hier_full,48:hier_full,64:rh_i8q1@2,80:rh_i8q1@2,96:rh_i8q1@2")
     # ";" separates too: EXTRA_SERVER_ENV is comma-joined, so a served arm writes "32:hier_full;96:hier_full"
     return {int(a): b for a, b in (kv.split(":", 1) for kv in spec.replace(";", ",").split(",") if kv)}
 
@@ -672,17 +720,23 @@ def operands(inner: Any, plan: Any, step: dict, qkv0: torch.Tensor, res0: torch.
         experts = list(mkb_layout.tp_operands(routed0))
     p = step["p"]
     ka = [S["ka_tw"], S["ka_ts"]] if ka else []
+
+    def pre(nm: str, t: torch.Tensor) -> torch.Tensor:
+        return S.get(PRESHAPE_GROUP.format(nm), t)
+
     return [*[p[nm] for nm in mb.C32_PLAN_OUT], qkv0, res0, md.seq_lens, md.block_tables, md.query_start_loc,
             attn.kv_cache.kv_cache, attn.index_cache.kv_cache, attn.scale_cache.kv_cache, norm_hoist._STACKS[qk_key],
-            S["oproj_w"], r3_sub(S["oproj_s"]), r3_sub(norm_hoist._STACKS[n_key]), r3_sub(S["ep_bias"]),
-            r3_sub(S["sh_gu_s"]), r3_sub(S["sh_dn_s"]), S["ep_gate"], S["sh_gu_w"], S["sh_dn_w"], *experts, S["qkv_w"],
-            r3_sub(S["qkv_s"]), *ka, *([md.request_distribution] if c4 else [])]
+            S["oproj_w"], pre("o_s", r3_sub(S["oproj_s"])), pre("norms", r3_sub(norm_hoist._STACKS[n_key])),
+            pre("bias", r3_sub(S["ep_bias"])), pre("s1", r3_sub(S["sh_gu_s"])), pre("s2", r3_sub(S["sh_dn_s"])),
+            S["ep_gate"], S["sh_gu_w"], S["sh_dn_w"], *experts, S["qkv_w"],
+            pre("sq", r3_sub(S["qkv_s"])), *ka, *([md.request_distribution] if c4 else [])]
 
 
 def forward(inner: Any, plan: Any, step: dict, hidden_states: torch.Tensor, residual: torch.Tensor,
             aux_hidden_states: list) -> torch.Tensor:
     """Layers first..59 of a WS step: the served front of layer `first` (input norm + residual add + qkv), the program,
     the aux hidden states, the final norm."""
+    from vllm_torchtpu import envs
     from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb
 
     first = plan.ws_cfg["first"]
@@ -696,7 +750,8 @@ def forward(inner: Any, plan: Any, step: dict, hidden_states: torch.Tensor, resi
             op = plan.ws_ops[prog]
     _, resid, aux = op(*operands(inner, plan, step, qkv0, res0, ka=prog in plan.ws_cfg.get("ka_programs", ()),
                                  c4=prog in plan.ws_cfg.get("c4_programs", ())))
+    copy = envs.TPU_MINIMAX_M3_MK_WS_AUX_COPY
     for k, _ in enumerate(plan.ws_cfg["aux"]):
-        aux_hidden_states.append(aux[k])
+        aux_hidden_states.append(aux[k].clone() if copy else aux[k])
     # the last layer's qkv is a stand-in; the stream is the residual (the served final norm adds nothing)
     return inner.norm(resid)

@@ -1363,23 +1363,50 @@ def _exchange_pages(
     return recv, recv_sc
 
 
-def _own_selection(candidates, *, dcp, replicas, topk, axis, interpret):
+def _own_selection(candidates, *, dcp, replicas, topk, axis, interpret, max_blocks):
     """The selection ``[T, topk]`` of this rank's KV head, from every rank's
     packed ``candidates [T, G * 2 * topk]``. Each replica of the head merges
     the candidates of a ``1 / replicas`` share of the tokens (an all-to-all
     of that share) and the replicas all-gather the merged selections, which
-    are 1/8 the candidates' bytes."""
+    are 1/8 the candidates' bytes. `max_blocks`: a bound on the block ids
+    (a max-length request's blocks)."""
+    from vllm_torchtpu import envs
+
     num_tokens = candidates.shape[0]
     heads = dcp // replicas
     split = replicas if num_tokens % replicas == 0 else 1
     part = num_tokens // split
-    per_head = candidates.reshape(num_tokens, heads, 2 * topk).transpose(1, 0, 2)
-    # Destination rank d = h * replicas + j gets head h's tokens of share j
-    # (every share, when the tokens do not split).
-    send = per_head.reshape(heads, split, part, 2 * topk)
-    send = jnp.repeat(send, replicas // split, axis=1).reshape(dcp, part, 2 * topk)
-    own = jax.lax.all_to_all(send, axis, 0, 0, tiled=True)  # [dcp, T / split, 2K]
-    selected = msa_dcp.merge_head_candidates(own, topk, interpret)[:, 0]
+    lists = candidates.reshape(num_tokens, heads, 2 * topk)
+    if (
+        envs.TPU_MINIMAX_M3_HP_CANDIDATE_WORDS
+        and topk % 2 == 0
+        and max_blocks <= msa_dcp.CANDIDATE_WORD_MAX_BLOCKS
+    ):
+        # The lists travel as candidate words (3/4 of the bytes), slot-major
+        # with the tokens on lanes, as XLA lays out the all-to-all: the
+        # merge kernel reads the received blocks as they are, where
+        # token-major lists take a relayout on either side of it.
+        # Destination rank d = h * replicas + j gets head h's tokens of
+        # share j (every share, when the tokens do not split).
+        send = None
+        if split == replicas and not envs.TPU_MINIMAX_M3_DCP_CANDIDATES_T:
+            # (TPU_MINIMAX_M3_DCP_CANDIDATES_T: the lists are tokens-minor
+            # already, and the XLA words below are one lane-dense fusion.)
+            send = msa_dcp.send_candidate_words(candidates, topk, split, interpret)
+        if send is None:
+            words = msa_dcp.candidate_words(lists, topk).transpose(1, 2, 0)
+            width = words.shape[1]
+            send = words.reshape(heads, width, split, part).transpose(0, 2, 1, 3)
+            send = jnp.repeat(send, replicas // split, axis=1)
+            send = send.reshape(dcp, width, part)
+        own = jax.lax.all_to_all(send, axis, 0, 0, tiled=True)  # [dcp, W, T / split]
+        selected = msa_dcp.merge_candidate_words(own, topk, interpret)
+    else:
+        # Destination rank d = h * replicas + j as above.
+        send = lists.transpose(1, 0, 2).reshape(heads, split, part, 2 * topk)
+        send = jnp.repeat(send, replicas // split, axis=1).reshape(dcp, part, 2 * topk)
+        own = jax.lax.all_to_all(send, axis, 0, 0, tiled=True)  # [dcp, T / split, 2K]
+        selected = msa_dcp.merge_head_candidates(own, topk, interpret)[:, 0]
     if split > 1:
         groups = [list(range(h * replicas, (h + 1) * replicas)) for h in range(heads)]
         selected = jax.lax.all_gather(
@@ -1690,7 +1717,7 @@ def pairs_or_tiles(
 
 
 def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
-                      replicas, block_q, axis, dcp):
+                      replicas, block_q, axis, dcp, q_rows=None, landed=False):
     """``attend`` (head-major out ``[Hl, T, D]``) with the rows split across
     the ``replicas`` ranks of this rank's KV head instead of the query
     heads: replica ``j`` takes the query tiles ``i`` with ``i % replicas ==
@@ -1706,10 +1733,15 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
     the (8, 128)-tiled outputs (4-row runs relaid out every output before
     its all-to-all: bf16[2, 8, 1024, 4, 128], 25 us a layer at 8K tokens).
     The same tiles, each over its own pages; which replica runs a tile
-    changes."""
+    changes.
+
+    `q_rows` (TPU_MINIMAX_M3_HP_Q_EXCHANGE): the queries as the all-to-all
+    delivers them (`q_exchange`); ``q`` then only gives the shape.
+    `landed` (TPU_MINIMAX_M3_HP_OUT_LANDED): the outputs as their
+    all-to-all lands them, ``[R, Hl, tiles, block_q, D]`` (`to_landed`)."""
     num_tokens, num_q_heads, head_dim = q.shape
     if msa_fp4.k29_glue("rs8"):
-        if block_q < 8 and 8 % block_q == 0 and num_tokens % (replicas * 8) == 0:
+        if row_split_run(block_q, num_tokens, replicas) == 8 != block_q:
             block_q = 8
             msa_fp4.k29_route("rs8", True, q.shape)
         else:
@@ -1728,20 +1760,309 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
         x = jax.lax.dynamic_index_in_dim(x, j, axis=1, keepdims=False)
         return x.reshape(tiles * block_q, *x.shape[2:])
 
-    # [dst replica, tiles, block_q, Hl, D] -> [src replica, ...].
-    send = q.reshape(tiles, replicas, block_q, num_q_heads, head_dim)
-    send = jnp.moveaxis(send, 1, 0)
-    recv = jax.lax.all_to_all(send, axis, 0, 0, axis_index_groups=groups)
-    # Query heads replica-major: [tiles * block_q, replicas * Hl, D].
-    q_rows = jnp.moveaxis(recv, 0, 2).reshape(
+    if q_rows is None:
+        # [dst replica, tiles, block_q, Hl, D] -> [src replica, ...].
+        send = q.reshape(tiles, replicas, block_q, num_q_heads, head_dim)
+        send = jnp.moveaxis(send, 1, 0)
+        recv = jax.lax.all_to_all(send, axis, 0, 0, axis_index_groups=groups)
+        # Query heads replica-major: [tiles * block_q, replicas * Hl, D].
+        q_rows = jnp.moveaxis(recv, 0, 2).reshape(
+            tiles * block_q, replicas * num_q_heads, head_dim
+        )
+    elif block_q != Q_EXCHANGE_RUN or q_rows.shape != (
         tiles * block_q, replicas * num_q_heads, head_dim
-    )
+    ):
+        raise ValueError(
+            f"exchanged queries {q_rows.shape} need {Q_EXCHANGE_RUN}-row tiles, "
+            f"got block_q {block_q} for {q.shape}"
+        )
     out, _ = attend(q_rows, kv, mine(keys), mine(local), mine(limit), page_table)
     # out [replicas * Hl, tiles * block_q, D] -> back to the heads' owners.
     send = out.reshape(replicas, num_q_heads, tiles, block_q, head_dim)
     recv = jax.lax.all_to_all(send, axis, 0, 0, axis_index_groups=groups)
+    if landed:
+        return recv
     # recv [src replica (= tile phase), Hl, tiles, block_q, D] -> [Hl, T, D].
-    return jnp.moveaxis(recv, 0, 2).reshape(num_q_heads, num_tokens, head_dim)
+    return from_landed(recv)
+
+
+def from_landed(x):
+    """A row split's landed outputs ``[R, Hl, tiles, run, D]`` -> head-major
+    ``[Hl, T, D]``."""
+    replicas, heads, tiles, run, head_dim = x.shape
+    return jnp.moveaxis(x, 0, 2).reshape(heads, tiles * replicas * run, head_dim)
+
+
+def to_landed(x, replicas, run=8):
+    """`from_landed`'s inverse."""
+    heads, num_tokens, head_dim = x.shape
+    tiles = num_tokens // (replicas * run)
+    return jnp.moveaxis(x.reshape(heads, tiles, replicas, run, head_dim), 2, 0)
+
+
+HP_OUT_LANDED_ENV = "TPU_MINIMAX_M3_HP_OUT_LANDED"
+_out_landed_logged = False
+
+
+def hp_out_landed() -> bool:
+    """TPU_MINIMAX_M3_HP_OUT_LANDED (with the row split), read at trace time
+    through `envs`."""
+    global _out_landed_logged
+    from vllm_torchtpu import envs
+
+    on = bool(envs.TPU_MINIMAX_M3_HP_OUT_LANDED) and hp_row_split()
+    if on and not _out_landed_logged:
+        _out_landed_logged = True
+        init_logger(__name__).warning(
+            "%s=1: head-parallel row split steps unrotate their outputs where "
+            "the all-to-all lands them.",
+            HP_OUT_LANDED_ENV,
+        )
+    return on
+
+
+def row_split_run(block_q: int, num_tokens: int, replicas: int) -> int:
+    """Rows per replica run of `_attend_row_split` for the prefill kernel's
+    ``block_q``: 8 under TPU_MINIMAX_M3_K29_GLUE "rs8" where that tiles the
+    step, else ``block_q``."""
+    if (
+        msa_fp4.k29_glue("rs8")
+        and block_q < 8
+        and 8 % block_q == 0
+        and num_tokens % (replicas * 8) == 0
+    ):
+        return 8
+    return block_q
+
+
+HP_Q_EXCHANGE_ENV = "TPU_MINIMAX_M3_HP_Q_EXCHANGE"
+# Rows per run of the exchange: `_attend_row_split`'s tiles at block_q 8.
+Q_EXCHANGE_RUN = 8
+# Rows per grid step of `q_exchange`.
+_Q_EXCHANGE_BLOCK = 1024
+# Its own barrier: no other kernel of the step shares it.
+_Q_EXCHANGE_COLLECTIVE_ID = 9
+_q_exchange_logged = False
+
+
+def hp_q_exchange() -> bool:
+    """TPU_MINIMAX_M3_HP_Q_EXCHANGE (with the row split), read at trace time
+    through `envs`."""
+    global _q_exchange_logged
+    from vllm_torchtpu import envs
+
+    on = bool(envs.TPU_MINIMAX_M3_HP_Q_EXCHANGE) and hp_row_split()
+    if on and not _q_exchange_logged:
+        _q_exchange_logged = True
+        init_logger(__name__).warning(
+            "%s=1: head-parallel row split steps rotate and exchange their query "
+            "heads in one Pallas call.",
+            HP_Q_EXCHANGE_ENV,
+        )
+    return on
+
+
+def q_exchange_applies(q_shape, dtype, replicas: int) -> bool:
+    """Whether `q_exchange` tiles a head-parallel step's queries ``q_shape``
+    ``[T, Hl, D]`` (static), with the row split's 8-row runs."""
+    num_tokens, heads, head_dim = q_shape
+    block_q = hp_prefill_kernel_kwargs()["block_q"]
+    return (
+        replicas > 1
+        and dtype == jnp.bfloat16
+        and head_dim == 128
+        and heads % 8 == 0  # a token's heads fill whole f32 sublane tiles
+        and row_split_run(block_q, num_tokens, replicas) == Q_EXCHANGE_RUN
+        and num_tokens % _Q_EXCHANGE_BLOCK == 0
+        and _Q_EXCHANGE_BLOCK % (replicas * Q_EXCHANGE_RUN) == 0
+    )
+
+
+def _q_exchange_kernel(
+    rank_ref, src_ref, bounds_ref, x_ref, h_ref, out_hbm, dec_ref,
+    buf, y_ref, local_sem, send_sem, recv_sem, *, axis, dcp,
+):  # fmt: skip
+    """One block of ``x [rows, Hl * 128]`` (token-major query rows): each
+    row's heads ``(x @ H) / 128`` (`msa_fp4._hadamard_kernel`'s bits),
+    interleaved token-major through the f32 rows ``y`` (32-bit strided
+    stores), then run ``k`` of the block's 8-row runs copied to replica ``k %
+    R``'s ``out_hbm [T / (R * 8), 8, R, Hl, D]`` at this replica's head slot,
+    by local or remote DMA (``buf [2, runs / R, R, 8, Hl, D]`` double
+    buffers them: a block's copies retire two blocks later, the received
+    ones at the last block). The decode rows ``p`` in ``[bounds[step],
+    bounds[step + 1])`` take token ``src[p]``'s rotated heads into ``dec
+    [P * Hl, D]`` (f32, resident; first filled with token 0's, as a gather
+    of the padding rows' ``src`` 0)."""
+    step, steps = pl.program_id(0), pl.num_programs(0)
+    me = rank_ref[0]
+    _, per_block, replicas, run, heads, n = buf.shape
+    rows = x_ref.shape[0]
+    mine = me % replicas
+
+    def dst(block):
+        return out_hbm.at[pl.ds(block * per_block, per_block), :, mine]
+
+    def remote(slot, block, k):
+        peer = (mine + k) % replicas
+        return pltpu.make_async_remote_copy(
+            buf.at[slot, :, peer],
+            dst(block),
+            send_sem.at[slot],
+            recv_sem,
+            device_id={axis: me - mine + peer},
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    def copies(slot, block):
+        local = pltpu.make_async_copy(
+            buf.at[slot, :, mine], dst(block), local_sem.at[slot]
+        )
+        return local, [remote(slot, block, k) for k in range(1, replicas)]
+
+    def retire(slot, block):
+        local, sends = copies(slot, block)
+        local.wait()
+        for c in sends:
+            c.wait_send()
+
+    @pl.when(step == 0)
+    def _():
+        barrier = pltpu.get_barrier_semaphore()
+        for d in range(dcp):
+            pl.semaphore_signal(
+                barrier,
+                inc=1,
+                device_id={axis: jnp.int32(d)},
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+        # Every rank has entered the call: the replicas' outputs are live.
+        pl.semaphore_wait(barrier, dcp)
+
+    slot = step % 2
+    pl.when(step >= 2)(lambda: retire(slot, step - 2))
+    h = h_ref[...]
+    for i in range(heads):
+        y = jnp.dot(
+            x_ref[:, i * n : (i + 1) * n], h, preferred_element_type=jnp.float32
+        )
+        y_ref[pl.ds(i, rows, stride=heads), :] = y * (1.0 / n)
+    buf[slot] = y_ref[...].reshape(per_block, replicas, run, heads, n).astype(buf.dtype)
+    local, sends = copies(slot, step)
+    local.start()
+    for c in sends:
+        c.start()
+
+    @pl.when(step == 0)
+    def _():
+        first = y_ref[pl.ds(0, heads), :]
+        dec_ref[...] = jnp.broadcast_to(
+            first[None], (dec_ref.shape[0] // heads, heads, n)
+        ).reshape(dec_ref.shape)
+
+    def pick(p, carry):
+        t = src_ref[p] - step * rows
+        dec_ref[pl.ds(pl.multiple_of(p * heads, heads), heads), :] = y_ref[
+            pl.ds(pl.multiple_of(t * heads, heads), heads), :
+        ]
+        return carry
+
+    jax.lax.fori_loop(bounds_ref[step], bounds_ref[step + 1], pick, 0)
+
+    @pl.when(step == steps - 1)
+    def _():
+        pl.when(step >= 1)(lambda: retire(1 - slot, step - 1))
+        retire(slot, step)
+
+        def wait(_, carry):
+            # Every block's copies are the same size.
+            remote(slot, step, 1).wait_recv()
+            return carry
+
+        jax.lax.fori_loop(0, steps * (replicas - 1), wait, 0)
+
+
+def q_exchange(
+    q: jax.Array,
+    rank: jax.Array,
+    src_row: jax.Array,
+    num_decode: jax.Array,
+    *,
+    axis: str,
+    replicas: int,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Inside a ``shard_map`` over `axis` (TPU_MINIMAX_M3_HP_Q_EXCHANGE):
+    from this rank's (``rank``, ``int32[1]``) unrotated token-major queries
+    ``q [T, Hl, 128]``, ``(rows, dec)``:
+
+    - ``rows [T / R, R * Hl, D]``: `msa_fp4.rotate_queries` of every
+      replica's heads of this replica's 8-row runs, as
+      `_attend_row_split`'s query all-to-all delivers them;
+    - ``dec [P, Hl, D]``: this rank's rotated heads of rows ``src_row`` (the
+      `decode_row_plan` rows: its live ones, ``p < num_decode``, ascending),
+      as ``rotate_queries(q)[src_row]``.
+
+    One pass over ``q`` in its own [T, Hl * D] layout, in place of the
+    rotation's relayout, the rotation, the send relayout, the all-to-all,
+    the receive relayout and the decode rows' row gather."""
+    num_tokens, heads, n = q.shape
+    if not q_exchange_applies(q.shape, q.dtype, replicas):
+        raise ValueError(f"q_exchange: {q.shape} {q.dtype}, {replicas} replicas")
+    block, run = _Q_EXCHANGE_BLOCK, Q_EXCHANGE_RUN
+    steps, per_block = num_tokens // block, block // (replicas * run)
+    num_rows = src_row.shape[0]
+    live = jnp.arange(num_rows, dtype=jnp.int32) < num_decode
+    starts = jnp.arange(steps + 1, dtype=jnp.int32) * block
+    # Decode rows of each block (live rows ascend in src_row).
+    bounds = jnp.sum(
+        live[None, :] & (src_row[None, :] < starts[:, None]), axis=1, dtype=jnp.int32
+    )
+    h = jnp.asarray(msa_fp4.hadamard(n), jnp.bfloat16)
+    rows, dec = pl.pallas_call(
+        functools.partial(_q_exchange_kernel, axis=axis, dcp=jax.lax.axis_size(axis)),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=3,
+            grid=(steps,),
+            in_specs=[
+                pl.BlockSpec((block, heads * n), lambda i, *_: (i, 0)),
+                pl.BlockSpec((n, n), lambda i, *_: (0, 0)),
+            ],
+            out_specs=[
+                pl.BlockSpec(memory_space=pl.ANY),
+                pl.BlockSpec((num_rows * heads, n), lambda i, *_: (0, 0)),
+            ],
+            scratch_shapes=[
+                pltpu.VMEM((2, per_block, replicas, run, heads, n), q.dtype),
+                pltpu.VMEM((block * heads, n), jnp.float32),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA(()),
+            ],
+        ),
+        out_shape=[
+            jax.ShapeDtypeStruct(
+                (num_tokens // (replicas * run), run, replicas, heads, n), q.dtype
+            ),
+            jax.ShapeDtypeStruct((num_rows * heads, n), jnp.float32),
+        ],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            collective_id=_Q_EXCHANGE_COLLECTIVE_ID,
+            vmem_limit_bytes=40 << 20,
+        ),
+        interpret=pltpu.InterpretParams() if interpret else False,
+        name="minimax_m3_msa_dcp_q_exchange",
+    )(
+        jnp.reshape(rank, (1,)).astype(jnp.int32),
+        src_row.astype(jnp.int32),
+        bounds,
+        q.reshape(num_tokens, heads * n),
+        h,
+    )
+    return (
+        rows.reshape(num_tokens // replicas, replicas * heads, n),
+        dec.astype(q.dtype).reshape(num_rows, heads, n),
+    )
 
 
 def _head_parallel_attend(
@@ -1766,10 +2087,20 @@ def _head_parallel_attend(
     indexer=None,
     layer=None,
     scale_share=1,
+    q_rows=None,
+    landed=False,
 ):
     """Head-major ``[Hl, T, D]`` attention (rotated basis) of the rows of the
     requests in ``hp_req`` over their pages of this rank's KV head; other
     rows are zero. ``tokens`` is `msa.token_positions` of the step.
+
+    `q_rows` (`q_exchange`): the first round's row split call takes these
+    exchanged rotated queries, and ``q`` is the unrotated queries, rotated
+    only for further rounds (under their cond).
+
+    `landed`: the first round's row split call returns its outputs as the
+    all-to-all lands them (`to_landed`), and so does this function; further
+    rounds relay them out and back inside their cond.
 
     `indexer` (``(fn, args)``, with ``candidates`` None): the candidates are
     ``fn(*args)``, computed here after the first round's page copies have
@@ -1829,7 +2160,13 @@ def _head_parallel_attend(
         j = jnp.clip(logical - base[q_of], 0, width - 1)
         return jnp.where(logical < total, block_tables_2d[q_of, j], 0)
 
-    def attend_round(plan, acc, merge, selected, future=None, deps=(), part=part):
+    def attend_round(
+        plan, acc, merge, selected, future=None, deps=(), part=part, round_q=None,
+        q_rows=None, landed=False,
+    ):
+        # The queries at call time (after any barrier that rebinds them), or
+        # the further rounds' own rotated ones.
+        rq = q if round_q is None else round_q
         csum, in_round, base, total, _ = plan
         num_pages = part * replicas
         pages = round_pages(plan, part)
@@ -1896,8 +2233,10 @@ def _head_parallel_attend(
             )
         split = replicas > 1 and hp_row_split()
 
-        def call(q, keys, local, limit):
-            if split and q.shape[0] % (replicas * block_q) == 0:
+        def call(q, keys, local, limit, q_rows=None, landed=False):
+            if q_rows is not None or landed or (
+                split and q.shape[0] % (replicas * block_q) == 0
+            ):
                 return _attend_row_split(
                     attend,
                     q,
@@ -1911,6 +2250,8 @@ def _head_parallel_attend(
                     block_q=block_q,
                     axis=axis,
                     dcp=dcp,
+                    q_rows=q_rows,
+                    landed=landed,
                 )
             return attend(q, kv, keys, local, limit, page_table)[0]
 
@@ -1918,7 +2259,9 @@ def _head_parallel_attend(
             # One call over every row: the kernel chunks the rows and writes
             # its output in place; rows outside the round see no page and
             # come back zero (cheap empty tiles).
-            return call(q, keys, local, limit)
+            return call(rq, keys, local, limit, q_rows, landed)
+        if q_rows is not None or landed:
+            raise ValueError("exchanged queries serve the first round only")
 
         def window_body(i, acc):
             start = jnp.minimum(lo + i * window, num_tokens - window)
@@ -1926,7 +2269,7 @@ def _head_parallel_attend(
             def sl(x):
                 return jax.lax.dynamic_slice_in_dim(x, start, window, 0)
 
-            out = call(sl(q), sl(keys), sl(local), sl(limit))
+            out = call(sl(rq), sl(keys), sl(local), sl(limit))
             old = jax.lax.dynamic_slice_in_dim(acc, start, window, 1)
             out = jnp.where(sl(mine)[None, :, None], out, old)  # earlier rounds
             return jax.lax.dynamic_update_slice_in_dim(acc, out, start, 1)
@@ -1938,11 +2281,22 @@ def _head_parallel_attend(
         # makes XLA copy the whole cache ahead of it (0.45 ms per layer at
         # c64).
         def more_rounds(state):
+            # Exchanged queries: these rounds rotate their own (rare path).
+            q_rot = None if q_rows is None else msa_fp4.rotate_queries(q)
+
             def body(s):
                 plan = plan_round(s[0])
-                return plan[4], attend_round(plan, s[1], merge=True, selected=selected)
+                return plan[4], attend_round(
+                    plan, s[1], merge=True, selected=selected, round_q=q_rot
+                )
 
-            return jax.lax.while_loop(lambda s: s[0] < max_num_seqs, body, state)
+            first, acc = state
+            if landed:
+                acc = from_landed(acc)
+            first, acc = jax.lax.while_loop(
+                lambda s: s[0] < max_num_seqs, body, (first, acc)
+            )
+            return first, to_landed(acc, replicas) if landed else acc
 
         _, acc = jax.lax.cond(
             first < max_num_seqs, more_rounds, lambda s: s, (first, acc)
@@ -1953,6 +2307,8 @@ def _head_parallel_attend(
     rungs = [] if exchange_async() or indexer is not None else hp_round_ladder(
         block_size, dcp, replicas, part * replicas
     )
+    if rungs and (q_rows is not None or landed):
+        raise ValueError("exchanged queries take no round ladder")
     if rungs:
         # TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: a step whose prefill requests
         # all fit the smallest rung that holds them attends in one round of
@@ -1971,6 +2327,7 @@ def _head_parallel_attend(
             topk=topk,
             axis=axis,
             interpret=interpret,
+            max_blocks=width * dcp,
         )
         need = jnp.sum(blocks)
         branch = sum((need > r).astype(jnp.int32) for r in rungs)
@@ -2083,6 +2440,7 @@ def _head_parallel_attend(
         topk=topk,
         axis=axis,
         interpret=interpret,
+        max_blocks=width * dcp,
     )
     acc = attend_round(
         plan,
@@ -2091,6 +2449,8 @@ def _head_parallel_attend(
         selected=selected,
         future=future,
         deps=() if future is None or extra is None else (extra,),
+        q_rows=q_rows,
+        landed=landed,
     )
     acc = more_rounds_from(plan[4], acc, selected)
     return acc if between is None else (acc, extra)
@@ -2121,6 +2481,7 @@ def attend_and_merge(
     indexer=None,
     layer: jax.Array | int | None = None,
     scale_share: int = 1,
+    q_raw: bool = False,
 ) -> jax.Array:
     """This rank's (``rank``, ``int32[1]``) attention output ``[T, Hl, D]``
     (unrotated) for its rotated query heads ``q [T, Hl, D]`` and its packed
@@ -2138,7 +2499,11 @@ def attend_and_merge(
 
     `layer` (int or traced int32): the caches are ``[L, ...]`` layer stacks
     read at row `layer`, the scale pages ``[L / scale_share, ...]`` at
-    ``layer // scale_share`` (`msa_dcp.msa_write_dcp`)."""
+    ``layer // scale_share`` (`msa_dcp.msa_write_dcp`).
+
+    `q_raw` (TPU_MINIMAX_M3_HP_Q_EXCHANGE): ``q`` is unrotated; a
+    head-parallel step `q_exchange` tiles rotates and exchanges it in one
+    call, any other step rotates it first (`msa_fp4.rotate_queries`)."""
     num_tokens = q.shape[0]
     # The rank is an input: torch_tpu's SPMD partitioner refuses the
     # partition-id that `lax.axis_index` lowers to.
@@ -2158,6 +2523,19 @@ def attend_and_merge(
         )
     if indexer is not None and small:
         candidates, indexer = indexer[0](*indexer[1]), None
+    exchange_q = (
+        q_raw
+        and not small
+        and hp_q_exchange()
+        and q_exchange_applies(q.shape, q.dtype, kv_head_replicas)
+    )
+    if q_raw:
+        msa_fp4.k29_route(
+            "qx", exchange_q, q.shape,
+            "" if exchange_q else "not a head-parallel row split step q_exchange tiles",
+        )  # fmt: skip
+        if not exchange_q:
+            q = msa_fp4.rotate_queries(q)
     fold = small and heads_fold_applies(
         num_tokens, max_num_seqs, decode_rows, head_parallel_min_tokens
     )
@@ -2175,8 +2553,17 @@ def attend_and_merge(
             num_kv=candidates.shape[1] // (2 * topk),
             num_heads=q.shape[1],
         ):
+            from vllm_torchtpu import envs
+
+            xla_q_min = envs.TPU_MINIMAX_M3_DCP4_STAGE_XLA_Q_MIN_TOKENS
+            xla_q = 0 < xla_q_min <= num_tokens
+            if xla_q:
+                # This rank's rotated heads, gathered as `_dcp_attend` does,
+                # head-major: the stage's layout, so the gather's output is
+                # its operand as it is.
+                q = jax.lax.all_gather(q.transpose(1, 0, 2), axis, axis=0, tiled=True)
             msa_attention_lse._proof(
-                f"DCP4_STAGE_MAX_TOKENS@T{num_tokens}",
+                f"DCP4_STAGE_MAX_TOKENS@T{num_tokens}{'+xla_q' if xla_q else ''}",
                 "MSA DCP-4 decode gathers + attention + merge in one call "
                 "(mkb.dcp4_stage)",
             )
@@ -2194,6 +2581,8 @@ def attend_and_merge(
                 sm_scale=sm_scale,
                 topk=topk,
                 interpret=interpret,
+                q_gathered=xla_q,
+                q_head_major=xla_q,
             )
     if (
         small
@@ -2246,16 +2635,31 @@ def attend_and_merge(
         cu_q_lens, distribution, max_num_seqs, decode_rows
     )
     p = jnp.arange(rows, dtype=jnp.int32)
+    q_rows = q_dec_rot = None
+    if exchange_q:
+        q_rows, q_dec_rot = q_exchange(
+            q, rank, src_row, cu_d[-1], axis=axis, replicas=kv_head_replicas,
+            interpret=interpret,
+        )  # fmt: skip
 
     buckets = hp_decode_buckets(rows)
 
     def decode_rows_attend(q, candidates, q_dec=q_dec):
+        if q_dec_rot is not None:
+            q = q_dec_rot  # the decode rows' rotated heads, src_row order
+
         def attend(n):
             # The compacted decode rows are the first cu_d[-1] of `rows`: the
             # first `n` hold them all when cu_d[-1] <= n.
             def fn(q, candidates, q_dec):
+                if q_dec is not None:
+                    rows_q = q_dec[:n]
+                elif q_dec_rot is not None:
+                    rows_q = q[:n]
+                else:
+                    rows_q = q[src_row[:n]]
                 out = _dcp_attend(
-                    q[src_row[:n]] if q_dec is None else q_dec[:n],
+                    rows_q,
                     kv_cache,
                     scale_cache,
                     candidates[src_row[:n]],
@@ -2282,6 +2686,24 @@ def attend_and_merge(
             index, [attend(n) for n in (*buckets, rows)], q, candidates, q_dec
         )
 
+    # TPU_MINIMAX_M3_HP_OUT_LANDED: the row split's outputs stay as their
+    # all-to-all lands them, unrotated (and the decode rows merged) by one
+    # kernel reading that layout.
+    landed = (
+        hp_out_landed()
+        and (exchange_async() or indexer is not None)  # the branch that takes it
+        and kv_head_replicas > 1
+        and num_tokens % (kv_head_replicas * 8) == 0
+        and row_split_run(
+            hp_prefill_kernel_kwargs()["block_q"], num_tokens, kv_head_replicas
+        ) == 8
+        and msa_fp4.landed_rows_ok(
+            (kv_head_replicas, q.shape[1], num_tokens // (kv_head_replicas * 8), 8,
+             q.shape[2]),
+            q.dtype,
+            rows,
+        )
+    )  # fmt: skip
     tokens = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
     hp_args = (q, kv_cache, scale_cache, candidates, seq_lens, block_tables)
     hp_args += (cu_q_lens, hp_req, tokens)
@@ -2293,13 +2715,24 @@ def attend_and_merge(
             kv_head_replicas=kv_head_replicas,
             between=decode_rows_attend,
             indexer=indexer,
+            q_rows=q_rows,
+            landed=landed,
             **common,
         )
     else:
+        if q_rows is not None or landed:
+            raise ValueError(
+                "exchanged queries and landed outputs need the asynchronous exchange"
+            )
         dcp_out = decode_rows_attend(q, candidates)
         hp_out = _head_parallel_attend(
             *hp_args, kv_head_replicas=kv_head_replicas, **common
         )
+    if landed:
+        out = msa_fp4.unrotate_landed_rows(
+            hp_out, dcp_out.reshape(rows, -1), cu_d[-1], src_row
+        )
+        return out.reshape(num_tokens, q.shape[1], q.shape[2])
     hp_rows = msa_fp4.unrotate_head_major_rows(hp_out)
     if hp_rows is not None:
         # TPU_MINIMAX_M3_K29_GLUE "unrot2d": the decode rows go into

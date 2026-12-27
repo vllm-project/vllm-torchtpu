@@ -17,7 +17,7 @@ are the c16 MKB in-kernel forms; see c32_split_layer for what overlaps what):
   5 q rows               per lane slab: rotate_stage.rotate_rows (bf16 rounded), then the served K25 fold as a
                          one-hot matmul by the prologue's fold_src (exact), f32, zero pad rows
   6 indexer              indexer_loop.block_scores_loop_body (served _kernel_v3 per work item), resident scores;
-                         its prologue split around 4 / 5 (table runs before 4, first page groups between 4 and 5)
+                         its prologue split before 4 (table runs, then the first page groups under the gather finish)
   7 row gather           scores[i] = out[col_rows[i]] for the H * T folded rows
   8 candidates           msa_dcp.decode_candidates_parts body (vrank of vdcp 8)
   9 a2a.start            group_parts(all-to-all) start of the [4, T, 32] parts
@@ -189,7 +189,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     fp = msa_dcp_fused.fused_attend_and_merge(
         plan.fsp[0], jnp.zeros((hl, t, d), BF16), kv, jnp.zeros((lanes, t, 2 * topk), F32), sl, bt, cu,
         msa_fp4.with_row0(sc, row0), plan.hadamard, axis=axis, dcp=g.dcp, sm_scale=d ** -0.5, topk=topk,
-        interpret=interpret, parts=True, no_pair=t < FUSED_PAIR_MIN_TOKENS)
+        interpret=interpret, parts=True, no_pair=t < FUSED_PAIR_MIN_TOKENS, lean_select=True)
     assert fp.num_sp == 3 and len(fp.operands) == 12, (fp.num_sp, len(fp.operands))
     # From T64 (CANDIDATES_LOOP_MIN_ROWS folded rows) the 128-row blocks run in a loop: their unrolled pair bodies
     # were 4.2k of the call's 26.4k bundles at T96, code the program loads at every call.
@@ -197,7 +197,8 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
                                          local_blocks=1, dcp=g.dcp * lanes,
                                          depth=envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS,
                                          loop_blocks=nrows >= CANDIDATES_LOOP_MIN_ROWS
-                                         and nrows % msa_dcp._SLOT_ROWS == 0)
+                                         and nrows % msa_dcp._SLOT_ROWS == 0,
+                                         sentinel=True, scores_in_vmem=nrows % msa_dcp._SLOT_ROWS == 0)
     assert cp["pos_lanes"] == plan.cand_pos.shape[1], (cp["pos_lanes"], plan.cand_pos.shape)
     idx_scratch, idx_scr_bytes = indexer_loop.scratch_shapes(
         idx.shape, idx.dtype, plan.itable.shape, plan.itable.dtype, block_q=plan.block_q,
@@ -214,7 +215,9 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     # for the whole call instead of a scoped region whose memory an earlier stage's scoped scratch shares.
     entry = bool(envs.TPU_MINIMAX_M3_MK_C32_ENTRY_BARRIER) and not interpret
     fused_bufs = stage.shapes([], [], fp.scratch) if interpret or entry else []
-    v3 = plan.v3_kwargs()
+    # The first page groups' copies (prologue part b) in a loop: unrolled, they were ~1.0k of the call's bundles,
+    # code reloaded at every call, for copies issued under the index q gather's wait (stage 4).
+    v3 = dict(plan.v3_kwargs(), loop_prologue=True)
     oproj_at = g.oproj_at
     assert oproj_at in ("entry", "idx", "late"), oproj_at
     # the served o_proj form of this bucket: in the parent (a split form, its served row scale) or after it
@@ -349,12 +352,12 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         idx_ops = (work_s, tinfo_s, spages_s, nwork_s, qrows_v, idx_r, itab)
 
         def gather_qrows(idx_bufs):
-            # 4.
+            # 4. the indexer's first page groups (they read the index cache: after the write), issued while the index q
+            # gather is still in flight (in the 60-layer program the gather finish waits ~3 us after the write)
             sc.enter("mk_s04_gather_finish")
+            indexer_loop.block_scores_prologue("b", *idx_ops, *idx_bufs, block_q=plan.block_q, **v3)
             if "nogather" not in _PROBE:
                 gpart.finish(me_s, gat_v, grecv, gsends)
-            # the indexer's first page groups (they read the index cache: after the write), under the q rows
-            indexer_loop.block_scores_prologue("b", *idx_ops, *idx_bufs, block_q=plan.block_q, **v3)
             # 5. indexer q rows: lane slab a = index head a; rotate (bf16, as msa_fp4.rotate_queries), fold by the
             # served K25 one-hot (one product per row: exact), f32, zero padding rows.
             sc.enter("mk_s05_qrows")
@@ -365,8 +368,8 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
             qrows_v[pl.ds(nrows, plan.q_pad), :] = jnp.zeros((plan.q_pad, d), F32)
 
         # 6. + 7. indexer (resident scores, scoped) and the folded rows' score-row gather. Steps 4 and 5 run inside its
-        # scope, between the two halves of its prologue (ws_period's WS_IDX_EARLY): the table-run copies start before
-        # the gather finish, the first page groups after it.
+        # scope, after both halves of its prologue: the table-run copies, then the first page groups, both issued
+        # before the gather finish.
         def idx_region(out_v, *scr):
             sc.enter("mk_s03b_idx_runs")
             indexer_loop.block_scores_prologue("a", *idx_ops, out_v, *scr, block_q=plan.block_q, **v3)
@@ -435,23 +438,30 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
                 c.start()
         for c in pf:
             c.wait()
+        cps = []
         if in_kernel:
+            def copy_out(cols):  # each o_proj column chunk goes out under the next chunk's dot
+                return pltpu.make_async_copy(xa_v.at[:, cols], xa_out.at[:, cols], osem.at[0])
+
             oproj_stage.oproj_split_cols(attn_v[...], ow_v, os_v, tab_v[...], xa_v, scale=oscale,
-                                         chunks=OPROJ_CHUNKS)
+                                         chunks=OPROJ_CHUNKS,
+                                         on_chunk=None if tail is not None else lambda c: copy_out(c).start())
             if tail is not None:  # 14. the tail stage (EP MoE block) writes its own outputs
                 sc.enter("mk_s14_tail")
                 tail.run(xa_v, tail_in, tail_out, tail_scr, tail_st, spare=ow_v)  # o_w buffer: dead now
                 sc.close()
                 return
-            outs = [(xa_v, xa_out)]
+            cw = g.h // OPROJ_CHUNKS
+            cps = [copy_out(pl.ds(j * cw, cw)) for j in range(OPROJ_CHUNKS)]  # waits only (osem.at[0])
+            outs = []
         else:  # the o_proj runs after the call (served "widen"): the data output is the attention output
             outs = [(attn_v, xa_out)]
-        outs += list(zip((qrows_v, a2a_out, attn_v), dbg_out))
         sc.enter("mk_s15_out")
-        cps = [pltpu.make_async_copy(src, dst, osem.at[i]) for i, (src, dst) in enumerate(outs)]
-        for c in cps:
+        outs += list(zip((qrows_v, a2a_out, attn_v), dbg_out))
+        started = [pltpu.make_async_copy(src, dst, osem.at[i + 1]) for i, (src, dst) in enumerate(outs)]
+        for c in started:
             c.start()
-        for c in cps:
+        for c in cps + started:
             c.wait()
         sc.close()
 
@@ -475,7 +485,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         pltpu.SemaphoreType.DMA((3,)),
         *gpart.scratch, *apart.scratch,
         pltpu.SemaphoreType.REGULAR((3,)),                 # barrier rounds: gather, all-to-all, fused
-        pltpu.SemaphoreType.DMA((1 + (len(DEBUG_OUTPUTS) if debug else 0),)),
+        pltpu.SemaphoreType.DMA((2 + (len(DEBUG_OUTPUTS) if debug else 0),)),
         *([pltpu.VMEM((tw, d), BF16)] * 3 if tw != t else []),  # the write's 16-row-padded k, v, ik
     ]
     scratch = staged_scratch + persist + list(fused_bufs) + t_scr + late_scratch

@@ -165,6 +165,20 @@ def _user_has_flag(flag_name: str, args_string: str | None = None) -> bool:
     )
 
 
+def libtpu_flag_value(flag_name: str) -> str | None:
+    """The value ``LIBTPU_INIT_ARGS`` gives ``<flag_name>`` (``--name``), the
+    last one where it repeats, as libtpu reads it: "true" for the bare flag,
+    "false" for ``--no<name>``; None when it is absent."""
+    value = None
+    for token in os.environ.get("LIBTPU_INIT_ARGS", "").split():
+        name, eq, given = token.partition("=")
+        if name == flag_name:
+            value = given if eq else "true"
+        elif name == "--no" + flag_name.lstrip("-") and not eq:
+            value = "false"
+    return value
+
+
 def set_libtpu_flag_default(flag_name: str, value: str) -> None:
     """Append ``<flag_name>=<value>`` to ``LIBTPU_INIT_ARGS`` unless already set.
 

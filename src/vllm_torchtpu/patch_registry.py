@@ -147,6 +147,16 @@ PATCHES = (
         "vllm_torchtpu.core.compact_prompt_tokens:install_compact_prompt_tokens",
         _ENGINE,
     ),
+    # No-op unless TPU_COMPACT_PROMPT_WIRE.
+    Patch(
+        "vllm_torchtpu.core.compact_prompt_tokens:install_compact_prompt_wire",
+        _ENGINE,
+    ),
+    # No-op unless VLLM_TPU_ENGINE_SWITCH_INTERVAL_US.
+    Patch(
+        "vllm_torchtpu.core.engine_switch_interval:set_engine_switch_interval",
+        ("engine_core",),
+    ),
     # No-op unless TPU_COMPACT_SCHED_OUTPUT.
     Patch(
         "vllm_torchtpu.core.compact_sched_output:install_compact_sched_output",

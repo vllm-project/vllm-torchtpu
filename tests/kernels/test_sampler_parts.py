@@ -197,7 +197,7 @@ def _parent_threshold(cfg, probs, p, *, explicit_scratch, bias):
         ),
         scratch_shapes=[pltpu.VMEM((rows, 128), jnp.float32), *scratch],
         interpret=True,
-    )(p, probs, bias)
+    )(p, tv.pack_rows(probs) if cfg.packed else probs, bias)
     return out, own
 
 
@@ -206,7 +206,9 @@ def _parent_threshold(cfg, probs, p, *, explicit_scratch, bias):
 def test_threshold_in_parent_matches_vmem_threshold(rows, variant):
     rng = np.random.default_rng(rows)
     probs, p = _probs(rng, rows), _p(rng, rows)
-    kw = dict(f32=True, skip=True, depth=3) if variant == "f32skip" else {}
+    kw = {}
+    if variant == "f32skip":
+        kw = dict(f32=True, skip=True, depth=3, packed=False)
     cfg = tv.threshold_config(rows, V, **kw)
     if variant == "served":
         assert tv.threshold_scratch(cfg) == []

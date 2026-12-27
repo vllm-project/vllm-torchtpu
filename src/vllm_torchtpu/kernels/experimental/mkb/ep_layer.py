@@ -85,7 +85,7 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
              eps=1e-6, act="swigluoai", chunk=1536, slots=3, nq=0, qkvn_eps=1e-6, gate_dtype=F32,
              sw_dtype=jnp.float8_e4m3fn, moe_offset=0, scale_pairs=False, refine=0, skip_padded=False,
              hier=None, interpret=False, router_prec="bf16", qkvn_late=None, scope=None, row_chunk=None,
-             ka_scope=None, qkvn_form="ka", max_bucket=None):
+             ka_scope=None, qkvn_form="ka", max_bucket=None, overlap=None):
     """Build the EP MoE stage (nq > 0: with the next layer's add + norm + qkv in the second all-reduce, qkvn).
     router_prec "bf16" (default): the router dot on bf16 rows x bf16(gate) with f32 accumulation, the bits of the
     served EP router (GateLinear F.linear(x.float(), W_f32) at torch_tpu's default precision = one bf16 pass;
@@ -100,7 +100,8 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
     qkvn_form (nq > 0): the next layer's norm + qkv arithmetic, mega_moe QKVN_FORMS: "ka" Kernel A's own,
     "split_bf16" / "widen" the served c48 / c56 decode forms (serving_qkvn_form gives the bucket's).
     num_moves 0: no redundant experts (no replica-moves table; the logical ids are the slots, groups == local).
-    max_bucket: the routed stream's largest entry bucket (EpGeom.max_bucket)."""
+    max_bucket: the routed stream's largest entry bucket (EpGeom.max_bucket). overlap: the routed hook's
+    ep_routed.overlap_knobs spec (None = MKB_EP_OVERLAP), for the stream knob c builds."""
     assert router_prec in ("bf16", "f32"), router_prec
     assert hier is None or hier in ("full", "ag") or mk.rh_form(hier), hier  # the parent passes ar_tab
     mp = mk.padded_rows(t)
@@ -118,7 +119,9 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
     geom = epr.EpGeom(t=tc, topk=topk, h=h, f=f, num_experts=num_experts, ep=n, local=local, groups=groups,
                       num_moves=num_moves, chunk=chunk, slots=slots, scale_pairs=bool(scale_pairs),
                       refine=int(refine), skip_padded=bool(skip_padded),
-                      scope=frozenset(k for k in sk if k[0] != "c"), max_bucket=max_bucket)
+                      scope=frozenset(k for k in sk if k[0] != "c"), max_bucket=max_bucket,
+                      col_passes=epr.COL_PASSES if "c" in epr.overlap_knobs(overlap, tc) else 1,
+                      in_place="r" in epr.overlap_knobs(overlap, tc))
     sparts = epr.stream_parts(geom, interpret)
     # scope k: the router weight in Kernel A's part + output rows (mega_moe gate_borrow); needs the bf16 gate copy
     # (router_prec bf16 reads bf16(gate) either way: same bits) and E <= 2 T; otherwise k is a no-op
@@ -207,7 +210,7 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, o
     probe = os.environ.get("MKB_EP_PROBE", "")  # localization only: "routed_off" skips the routed experts
     ovl = epr.overlap_knobs(ovl, t)
 
-    def hook(ids_col, w_col, xn_v, part, shared=None):
+    def hook(ids_col, w_col, xn_v, part, shared=None, on_pass=None, first_block=None):
         if probe == "routed_off":
             if shared is not None:
                 shared()
@@ -218,7 +221,7 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, o
                 under = (shared,)
             elif "b2" in ovl:
                 under = (functools.partial(shared, "gu"), functools.partial(shared, "down"))
-            else:  # a: under the stream's first weight DMAs
+            else:  # a: under the stream's first weight DMAs; h: right after the hit counts
                 pre = shared
 
         def region(ids_v, w_v, start_s, mv_s, msem, rout_v, *scr):
@@ -243,7 +246,9 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, o
                            sscr, g=g, skern=ep.sparts["kern"], ovl=ovl if k == 0 else ovl - {"e", "s"},
                            pre=pre if k == 0 else None, under=under if k == 0 else (), add_to=add_to,
                            sshapes=ep.sparts["scratch"] if sscope else None,
-                           spec=ring[3] if ring is not None and k == 0 else 0)
+                           spec=ring[3] if ring is not None and k == 0 else 0,
+                           on_pass=on_pass if k == 0 else None,
+                           first_block=first_block if k == 0 else None)
                 if add_to is None:
                     part[rows_k, :] = (part[rows_k, :].astype(F32) + rout_v[...].astype(F32)).astype(BF16)
         if scratch is not None:  # the parent's (persistent) buffers (hook_scratch_shapes without scope p)
@@ -255,7 +260,9 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, o
             pl.run_scoped(lambda *r: region(*r[:_X_AT], x_buf, *r[_X_AT:]), *shapes)
         else:
             pl.run_scoped(region, *hook_scratch_shapes(ep, ovl, ring is not None))
-    hook.takes_shared = bool(ovl & {"a", "b", "b2"})
+    hook.takes_shared = bool(ovl & {"a", "b", "b2", "h"})
+    # knob c: Kernel A all-reduces the stream's output column passes as they finish (hook(on_pass=))
+    hook.col_passes = epr.COL_PASSES if "c" in ovl and probe not in ("routed_off", "no_stream") else 1
     return hook
 
 
@@ -333,7 +340,7 @@ def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, 
                   gate_dtype=gate_w.dtype, sw_dtype=sh_w1.dtype, nq=0 if qkv_next is None else qkv_next[1].shape[1], qkvn_eps=qkvn_eps,
                   scale_pairs=s13.dtype == I32, refine=refine, skip_padded=skip_padded,
                   hier=form, interpret=interpret, scope=scope, qkvn_late=qkvn_late, row_chunk=row_chunk,
-                  ka_scope=ka_scope, qkvn_form=qkvn_form)
+                  ka_scope=ka_scope, qkvn_form=qkvn_form, overlap=overlap)
     if moves.shape[1] == 0:
         moves = jnp.zeros((w13.shape[0], 2), I32)
     # valid: rows [valid, T) are padding (Kernel A zeroes their router weights; with skip_padded they take no slot)

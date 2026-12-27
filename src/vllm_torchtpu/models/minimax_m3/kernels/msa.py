@@ -20,11 +20,14 @@ blocks) into the selection, and keeps the ``topk`` best blocks. Attention then
 runs over the selected blocks only (`msa_attention.msa_sparse_attention`).
 """
 
+import dataclasses
 import functools
 from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.kernels import (
@@ -179,20 +182,44 @@ def write_fp4(
     interpret: bool = False,
     layer: jax.Array | int | None = None,
     scale_share: int = 1,
+    kv_packed: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Rotate, quantize and write one step's K/V (``[T, G, D]``) and index keys
     (``[T, D]``) into 4-bit caches and their scale page (`msa_fp4`), in one
-    `write_caches` call.
+    `write_caches` call. `kv_packed`: the group KV all-gather in its 4-bit
+    form (`msa_write.pack_kv4_rows`; K/V already rotated and quantized), in
+    place of `k` / `v` (None); not with `layer`.
 
     Scale-page rows ``2h`` / ``2h + 1`` hold the K / V scales of head ``h``;
     the index-key scales are folded into the index pages' last word row
     (`msa_fp4.scales_in_page`). A `msa_fp4.SharedScales` view writes rows
     ``row0 + 2h`` / ``row0 + 2h + 1`` and comes back as a view.
     """
-    num_tokens, num_heads, _ = k.shape
     scale_pages, row0 = msa_fp4.split_scales(scale_cache)
     view = (lambda c: c) if layer is None else (lambda c: jax.ShapeDtypeStruct(c.shape[1:], c.dtype))
     block_size = page_size(view(kv_cache))
+    if kv_packed is not None:
+        if layer is not None:
+            raise NotImplementedError("kv_packed writes per-layer caches only")
+        num_tokens = index_k.shape[0]
+        kv_cache, index_cache, scale_cache = msa_write.write_fp4_packed_runs(
+            kv_cache,
+            index_cache,
+            scale_pages,
+            row0,
+            kv_packed,
+            index_k,
+            pages,
+            pos % block_size,
+            max_runs=msa_write.max_write_runs(
+                num_tokens,
+                num_tokens if max_num_seqs is None else max_num_seqs,
+                block_size,
+            ),
+            interpret=interpret,
+        )
+        return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0)
+    num_tokens, num_heads, _ = k.shape
     if _runs_in_kernel(num_tokens) and msa_write.fp4_fits(
         view(kv_cache), view(scale_pages), row0, k, v, index_k
     ):  # rotate and quantize in the write kernel
@@ -554,13 +581,11 @@ def write_index_shard(
     )
 
 
-def fold_index_heads(
-    index_q: jax.Array, seq_lens: jax.Array, cu_q_lens: jax.Array
-) -> tuple[jax.Array, jax.Array]:
-    """``index_q [T, H, D]`` folded into query rows ``[H * T, D]`` (request
-    ``s`` owns rows ``[H * cu[s], H * cu[s + 1])`` in (head, token) order),
-    and each head's and token's row ``[H, T]``."""
-    num_tokens, num_heads, head_dim = index_q.shape
+def _fold_layout(
+    num_tokens: int, num_heads: int, seq_lens: jax.Array, cu_q_lens: jax.Array
+):
+    """`fold_index_heads`' layout: each head's and token's folded row ``[H,
+    T]``, and the cu table reader (`_fold_sources` inverts the rows)."""
     seq_id, _, valid = token_positions(num_tokens, seq_lens, cu_q_lens)
     tok = jnp.arange(num_tokens, dtype=jnp.int32)
     # ``lookup``: per-row reads of the small cu table by a one-hot sum. A
@@ -581,24 +606,43 @@ def fold_index_heads(
         # Padding tokens after the last request, one unique row each.
         num_heads * num_real + head * (num_tokens - num_real) + (tok - num_real)[None],
     )
+    return rows, cu
+
+
+def _fold_sources(num_tokens: int, num_heads: int, cu_q_lens: jax.Array, cu):
+    """Folded row ``r``'s (token, head) ``[H * T]`` each, inverted from
+    `_fold_layout`'s rows."""
+    num_real = cu_q_lens[-1]
+    r = jnp.arange(num_heads * num_tokens, dtype=jnp.int32)
+    req = jnp.minimum(
+        jnp.searchsorted(
+            num_heads * cu_q_lens[1:], r, side="right", method="compare_all"
+        ).astype(jnp.int32),
+        cu_q_lens.shape[0] - 2,
+    )
+    cu_req = cu(req)
+    off = r - num_heads * cu_req
+    r_len = jnp.maximum(cu(req + 1) - cu_req, 1)
+    pad = r >= num_heads * num_real
+    pad_off = r - num_heads * num_real
+    pad_len = jnp.maximum(num_tokens - num_real, 1)
+    src_head = jnp.where(pad, pad_off // pad_len, off // r_len)
+    src_tok = jnp.where(pad, num_real + pad_off % pad_len, cu_req + off % r_len)
+    return src_tok, src_head
+
+
+def fold_index_heads(
+    index_q: jax.Array, seq_lens: jax.Array, cu_q_lens: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """``index_q [T, H, D]`` folded into query rows ``[H * T, D]`` (request
+    ``s`` owns rows ``[H * cu[s], H * cu[s + 1])`` in (head, token) order),
+    and each head's and token's row ``[H, T]``."""
+    num_tokens, num_heads, head_dim = index_q.shape
+    rows, cu = _fold_layout(num_tokens, num_heads, seq_lens, cu_q_lens)
     if "gather" in index_fold_opt():
         # The same rows by a gather: row r's (head, token), inverted from the
         # layout above (a scatter of the rows cost ~4 us per layer at c64).
-        r = jnp.arange(num_heads * num_tokens, dtype=jnp.int32)
-        req = jnp.minimum(
-            jnp.searchsorted(
-                num_heads * cu_q_lens[1:], r, side="right", method="compare_all"
-            ).astype(jnp.int32),
-            cu_q_lens.shape[0] - 2,
-        )
-        cu_req = cu(req)
-        off = r - num_heads * cu_req
-        r_len = jnp.maximum(cu(req + 1) - cu_req, 1)
-        pad = r >= num_heads * num_real
-        pad_off = r - num_heads * num_real
-        pad_len = jnp.maximum(num_tokens - num_real, 1)
-        src_head = jnp.where(pad, pad_off // pad_len, off // r_len)
-        src_tok = jnp.where(pad, num_real + pad_off % pad_len, cu_req + off % r_len)
+        src_tok, src_head = _fold_sources(num_tokens, num_heads, cu_q_lens, cu)
         src = src_tok * num_heads + src_head
         flat = index_q.reshape(num_tokens * num_heads, head_dim)
         if "fold" in decode_glue_k25() and num_heads * num_tokens <= _K25_FOLD_MAX_ROWS:
@@ -619,6 +663,213 @@ def fold_index_heads(
         .at[rows.reshape(-1)]
         .set(index_q.transpose(1, 0, 2).reshape(-1, head_dim))
     )
+    return folded, rows
+
+
+@functools.partial(
+    jax.tree_util.register_dataclass,
+    data_fields=["rows"],
+    meta_fields=["num_tokens", "num_heads", "reps", "block_rows", "lane0", "rotate"],
+)
+@dataclasses.dataclass(frozen=True)
+class HeadMajorQueries:
+    """Index queries ``[T, H, 128]`` left head-major in a group gather's rows
+    (TPU_MINIMAX_M3_HP_FOLD_HEAD_MAJOR): head ``h``'s token ``t`` is row
+    ``(h * reps + t // (T / reps)) * block_rows + t % (T / reps)`` of
+    ``rows [N, W]``, lanes ``[lane0, lane0 + 128)``. `fold_head_major` folds
+    them straight from there, and with `rotate` applies `rotate_queries`."""
+
+    rows: jax.Array
+    num_tokens: int
+    num_heads: int
+    reps: int
+    block_rows: int
+    lane0: int
+    rotate: bool = False
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        return (self.num_tokens, self.num_heads, 128)
+
+    def source_rows(self, tok: jax.Array, head: jax.Array) -> jax.Array:
+        part = self.num_tokens // self.reps
+        return (head * self.reps + tok // part) * self.block_rows + tok % part
+
+    def token_major(self) -> jax.Array:
+        """The queries ``[T, H, 128]`` (rotated with `rotate`)."""
+        tok = jnp.arange(self.num_tokens, dtype=jnp.int32)[:, None]
+        head = jnp.arange(self.num_heads, dtype=jnp.int32)[None, :]
+        x = self.lanes()[self.source_rows(tok, head)]
+        return msa_fp4.rotate_queries(x) if self.rotate else x
+
+    def lanes(self) -> jax.Array:
+        """The query lanes of every gather row ``[N, 128]``."""
+        return self.rows[:, self.lane0 : self.lane0 + 128]
+
+
+# `_fold_segments`: folded rows per inner tile (32 f32 vregs a tile), and
+# the most VMEM its one grid step may hold (staging, output, f32 copy).
+_FOLD_TILE = 256
+_FOLD_MAX_VMEM = 32 << 20
+
+
+def _fold_segments_kernel(
+    first_ref, count_ref, dst_ref, src_ref, len_ref, x_hbm, o_ref,
+    x_bf16, x_f32, sem, *, parts, part, block_rows, lane0,
+):  # fmt: skip
+    """`_fold_segments`: copy the head-major query rows into VMEM (as f32,
+    `_FOLD_TILE` rows of margin each side, so any shifted tile load stays in
+    the buffer), then fill each folded tile from the segments that cross it
+    by one dynamic-offset load each."""
+    width = x_bf16.shape[1]
+    copies = [
+        pltpu.make_async_copy(
+            x_hbm.at[pl.ds(b * block_rows, part), pl.ds(lane0, width)],
+            x_bf16.at[pl.ds(b * part, part)],
+            sem.at[0],
+        )
+        for b in range(parts)
+    ]
+    for c in copies:
+        c.start()
+    for c in copies:
+        c.wait()
+    chunk = _FOLD_TILE * 4
+    for c in range(x_bf16.shape[0] // chunk):
+        rows = pl.ds(_FOLD_TILE + c * chunk, chunk)
+        x_f32[rows] = x_bf16[pl.ds(c * chunk, chunk)].astype(jnp.float32)
+    row = jax.lax.broadcasted_iota(jnp.int32, (_FOLD_TILE, 1), 0)
+
+    def tile(i, carry):
+        tile0 = i * _FOLD_TILE
+
+        def segment(k, acc):
+            dst, length = dst_ref[k], len_ref[k]
+            start = src_ref[k] + tile0 - dst + _FOLD_TILE
+            y = x_f32[pl.ds(start, _FOLD_TILE)]
+            take = (row + tile0 >= dst) & (row + tile0 < dst + length)
+            return jnp.where(take, y, acc)
+
+        first = first_ref[i]
+        acc = jax.lax.fori_loop(
+            first,
+            first + count_ref[i],
+            segment,
+            jnp.zeros((_FOLD_TILE, width), jnp.float32),
+        )
+        o_ref[pl.ds(pl.multiple_of(tile0, _FOLD_TILE), _FOLD_TILE)] = acc.astype(
+            o_ref.dtype
+        )
+        return carry
+
+    jax.lax.fori_loop(0, o_ref.shape[0] // _FOLD_TILE, tile, 0)
+
+
+def _fold_segments(
+    queries: HeadMajorQueries, cu_q_lens: jax.Array, interpret: bool = False
+) -> jax.Array:
+    """`fold_index_heads`' rows of `HeadMajorQueries` by segment copies: a
+    request's tokens of one head are consecutive both head-major (row ``h *
+    T + t`` once the replica parts are packed together) and folded (from row
+    ``H * cu[s] + h * q_len``), so the fold is ``2 * H * (seqs + 1)``
+    segment copies (the padding tokens after the last request one more
+    request), not a gather of every row."""
+    num_tokens, num_heads, head_dim = queries.shape
+    real = cu_q_lens[-1:]
+    start = jnp.concatenate([cu_q_lens[:-1], real])
+    length = jnp.concatenate([cu_q_lens[1:] - cu_q_lens[:-1], num_tokens - real])
+    head = jnp.arange(num_heads, dtype=jnp.int32)[None, :]
+    dst = (num_heads * start[:, None] + head * length[:, None]).reshape(-1)
+    src = (head * num_tokens + start[:, None]).reshape(-1)
+    seg_len = jnp.broadcast_to(length[:, None], (start.shape[0], num_heads)).reshape(-1)
+    # Tile i's segments: those ending after its first row, starting before
+    # its end (dst is ascending).
+    tiles = num_heads * num_tokens // _FOLD_TILE
+    tile0 = jnp.arange(tiles, dtype=jnp.int32) * _FOLD_TILE
+    count = functools.partial(jnp.searchsorted, method="compare_all")
+    first = count(dst + seg_len, tile0, side="right").astype(jnp.int32)
+    last = count(dst, tile0 + _FOLD_TILE, side="left").astype(jnp.int32)
+    parts = num_heads * queries.reps
+    part = num_tokens // queries.reps
+    rows = num_heads * num_tokens
+    kernel = functools.partial(
+        _fold_segments_kernel,
+        parts=parts,
+        part=part,
+        block_rows=queries.block_rows,
+        lane0=queries.lane0,
+    )
+    x = queries.rows
+    if not interpret:
+        # The kernel copies a lane window of a few of its rows: in VMEM XLA
+        # copies the whole gather in ahead of it.
+        x = pltpu.with_memory_space_constraint(x, pltpu.HBM)
+    vmem = _fold_vmem_bytes(rows)
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=5,
+            grid=(1,),
+            in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+            out_specs=pl.BlockSpec((rows, head_dim), lambda i, *_: (0, 0)),
+            scratch_shapes=[
+                pltpu.VMEM((rows, head_dim), queries.rows.dtype),
+                pltpu.VMEM((rows + 2 * _FOLD_TILE, head_dim), jnp.float32),
+                pltpu.SemaphoreType.DMA((1,)),
+            ],
+        ),
+        out_shape=jax.ShapeDtypeStruct((rows, head_dim), queries.rows.dtype),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=vmem + (16 << 20),
+        ),
+        interpret=interpret,
+        name="minimax_m3_msa_fold_segments",
+    )(first, last - first, dst, src, seg_len, x)
+
+
+def _fold_vmem_bytes(rows: int) -> int:
+    """`_fold_segments`' VMEM: bf16 staging, two output buffers, the f32
+    copy with its margins."""
+    return rows * 128 * 2 * 3 + (rows + 2 * _FOLD_TILE) * 128 * 4
+
+
+def fold_segments_ok(queries: HeadMajorQueries) -> bool:
+    """Whether `_fold_segments` takes these queries: whole tiles of folded
+    rows, whole conversion chunks, 128-lane aligned query lanes, and a fold
+    that fits its VMEM bound."""
+    num_tokens, num_heads, _ = queries.shape
+    return (
+        queries.rows.dtype == jnp.bfloat16
+        and _fold_vmem_bytes(num_heads * num_tokens) <= _FOLD_MAX_VMEM
+        and queries.lane0 + 128 <= queries.rows.shape[1]
+        and (num_heads * num_tokens) % (4 * _FOLD_TILE) == 0
+        and num_tokens % queries.reps == 0
+        and (num_tokens // queries.reps) % 16 == 0
+        and queries.block_rows % 16 == 0
+        and queries.lane0 % 128 == 0
+    )
+
+
+def fold_head_major(
+    queries: HeadMajorQueries,
+    seq_lens: jax.Array,
+    cu_q_lens: jax.Array,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """`fold_index_heads` of `HeadMajorQueries`, the same rows: segment
+    copies from the gather's rows (`_fold_segments`; a gather where its
+    tiling does not fit), no token-major copy first, then the rotation
+    `rotate_queries` would apply to the token-major queries."""
+    num_tokens, num_heads, _ = queries.shape
+    rows, cu = _fold_layout(num_tokens, num_heads, seq_lens, cu_q_lens)
+    if fold_segments_ok(queries):
+        folded = _fold_segments(queries, cu_q_lens, interpret)
+    else:
+        src_tok, src_head = _fold_sources(num_tokens, num_heads, cu_q_lens, cu)
+        folded = queries.lanes()[queries.source_rows(src_tok, src_head)]
+    if queries.rotate:
+        folded = msa_fp4.rotate_query_rows(folded, queries.shape)
     return folded, rows
 
 

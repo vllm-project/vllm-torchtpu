@@ -388,6 +388,81 @@ def group_exchange(
     return out.reshape(g * rows, *tail) if gather else out.reshape(g, rows, *tail)
 
 
+@functools.cache
+def _lane_gather_call(n: int, lane: int, m: int, wl: int, ws: int, dtype):
+    """`lane_gather`'s kernel: one barrier among the n ranks, then this rank's
+    shared rows to every peer and its local rows to the peers of its lane."""
+
+    def kernel(rank_ref, loc_ref, sh_ref, loc_out, sh_out, sh_send, sh_recv, loc_send,
+               loc_recv):
+        me = rank_ref[0]
+        first, mine = me // lane * lane, lax.rem(me, lane)
+        barrier = pltpu.get_barrier_semaphore()
+        for d in range(n):
+            pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
+        pl.semaphore_wait(barrier, n)
+        sends = []
+        for step in range(1, n):
+            copy = pltpu.make_async_remote_copy(
+                sh_ref, sh_out.at[me], sh_send.at[step], sh_recv.at[me],
+                device_id=(lax.rem(me + step, n),), device_id_type=_MESH,
+            )
+            copy.start()
+            sends.append(copy)
+        for step in range(1, lane):
+            copy = pltpu.make_async_remote_copy(
+                loc_ref, loc_out.at[mine], loc_send.at[step], loc_recv.at[mine],
+                device_id=(first + lax.rem(mine + step, lane),), device_id_type=_MESH,
+            )
+            copy.start()
+            sends.append(copy)
+        sh_out[me] = sh_ref[...]
+        loc_out[mine] = loc_ref[...]
+        for step in range(1, n):
+            t = lax.rem(me + n - step, n)
+            pltpu.make_async_copy(sh_out.at[t], sh_out.at[t], sh_recv.at[t]).wait_recv()
+        for step in range(1, lane):
+            t = lax.rem(mine + lane - step, lane)
+            pltpu.make_async_copy(loc_out.at[t], loc_out.at[t], loc_recv.at[t]).wait_recv()
+        for copy in sends:
+            copy.wait_send()
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    return pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((lane, m, wl), dtype),
+            jax.ShapeDtypeStruct((n, m, ws), dtype),
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[vmem, vmem],
+            out_specs=(vmem, vmem),
+            scratch_shapes=[pltpu.SemaphoreType.DMA((k,)) for k in (n, n, lane, lane)],
+        ),
+        compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID),
+        name=f"tp_lane_gather-m_{m}-wl_{wl}-ws_{ws}-n_{n}-l_{lane}",
+    )
+
+
+def lane_gather(
+    local: jax.Array, shared: jax.Array, rank: jax.Array, n: int, lane: int
+) -> tuple[jax.Array, jax.Array]:
+    """`all_gather_small` of ``shared [m, ws]`` over the n ranks and of ``local
+    [m, wl]`` over this rank's lane (the `lane` consecutive ranks ``rank //
+    lane * lane ..``), in one barrier round: ``(local_all [lane, m, wl],
+    shared_all [n, m, ws])`` in rank order. A rank receives ``n - 1`` shared
+    blocks and ``lane - 1`` local ones where gathering both everywhere moves
+    ``n - 1`` of each. Rows ``m`` a whole number of sublane tiles, widths of
+    lane tiles. Call under shard_map."""
+    m, wl = local.shape
+    if shared.shape[0] != m or local.dtype != shared.dtype:
+        raise ValueError(f"lane_gather: local {local.shape}, shared {shared.shape}")
+    return _lane_gather_call(n, lane, m, wl, shared.shape[1], local.dtype)(
+        rank.reshape(1).astype(jnp.int32), local, shared
+    )
+
+
 def direct_ok(rows: int, hidden: int, n: int, direct_rows: int) -> bool:
     """Whether `all_reduce` runs on x's own [rows, hidden] layout: direct_rows
     > 0 divides rows and every rank's column chunk is whole lane tiles."""
