@@ -888,7 +888,7 @@ def fused_ep_moe_v2(
             shard_stride=ragged_stride,
             wire_hops=wire_hops,
         )
-        absorbed = None
+        absorbed = relayed = None
         if presum_rows:
             weights_g = cast(jax.Array, weights_g).reshape(gathered.expert_blocks.shape)
             absorbed, absorber, ratio, relayed = presum_absorbed(
@@ -903,7 +903,12 @@ def fused_ep_moe_v2(
             )
         if sharded_plan:
             routing = build_routing_tables_sharded(
-                None, me, gathered=gathered, absorbed=absorbed, **plan_kw
+                None,
+                me,
+                gathered=gathered,
+                absorbed=absorbed,
+                relayed=relayed,
+                **plan_kw,
             )
         else:
             routing = build_routing_tables(pairs_g.reshape(T, topk), **plan_kw)

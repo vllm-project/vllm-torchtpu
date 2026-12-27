@@ -955,6 +955,7 @@ def build_routing_tables_sharded(
     all_gather_rows=None,
     gathered=None,
     absorbed=None,
+    relayed=None,
     wire_hops=None,
 ):
     """Build only the routing-plan slices consumed by shard ``me``.
@@ -975,7 +976,13 @@ def build_routing_tables_sharded(
     absorbed pairs behind its pushed ones and takes them out of the arrival
     positions: they come back inside their absorber's row. Run lengths, run
     starts and every arrival region keep their aligned sizes.
+
+    ``relayed`` [T, K] (`presum_absorbed`'s, a subset of ``absorbed``) puts
+    the pairs the sibling core adds behind the run's other absorbed pairs, so
+    each run's relays are one contiguous stretch of its slab rows.
     """
+    if relayed is not None and absorbed is None:
+        raise ValueError("relayed pairs are a subset of the absorbed ones")
     if (gathered is None) == (all_gather_rows is None):
         raise ValueError("pass exactly one of all_gather_rows and gathered")
     T, K = topk_idx.shape if gathered is None else (gathered.n_tokens, gathered.topk)
@@ -1084,12 +1091,14 @@ def build_routing_tables_sharded(
         keys, key_bins = expert_blocks, my_experts
     else:
         # Absorbed pairs rank as their own class of each expert, placed
-        # behind the run's pushed rows.
+        # behind the run's pushed rows; relayed ones as a third, behind those.
         valid = (expert_blocks >= 0) & (expert_blocks < e_total)
-        keys = jnp.where(
-            valid, expert_blocks + absorbed_blocks.astype(jnp.int32) * e_total, -1
-        )
-        key_bins = jnp.concatenate([my_experts, my_experts + e_total])
+        cls = absorbed_blocks.astype(jnp.int32)
+        if relayed is not None:
+            cls = cls + relayed.reshape(n_blocks, block).astype(jnp.int32)
+        n_cls = 2 if relayed is None else 3
+        keys = jnp.where(valid, expert_blocks + cls * e_total, -1)
+        key_bins = jnp.concatenate([my_experts + c * e_total for c in range(n_cls)])
     win_hist = _window_hist(keys, key_bins, window)
     hist_mine = _over_sub_blocks(win_hist)
     by_source = hist_mine.reshape(ep, blocks_per_dest, key_bins.shape[0])
@@ -1099,9 +1108,12 @@ def build_routing_tables_sharded(
         + lax.dynamic_slice(run_start_aligned, (first, 0), (g_local, ep)).T
     )
     if absorbed is not None:
-        pushed = by_source[:, :, :g_local].sum(axis=1)  # [dest, G]
-        run_rows_pushed = pushed.T
-        run_base = jnp.concatenate([run_base, run_base + pushed], axis=1)
+        per_class = by_source.sum(axis=1)  # [dest, classes * G]
+        run_rows_pushed = per_class[:, :g_local].T
+        bases = [run_base]
+        for c in range(1, key_bins.shape[0] // g_local):
+            bases.append(bases[-1] + per_class[:, (c - 1) * g_local : c * g_local])
+        run_base = jnp.concatenate(bases, axis=1)
     row_table = _window_table(
         (off_in_source + run_base[:, None, :]).reshape(n_blocks, key_bins.shape[0]),
         win_hist,
@@ -1419,7 +1431,7 @@ def presum_supported(num_tokens, topk, e_total, capacity, hidden, chips=False):
     routing-block row (`_token_peers` shifts within a row; `routing_block` is
     a power of two), and a bf16 wire staged as word rows, which the kernel
     adds partner rows in. ``chips``: also across a chip's two cores, whose
-    relayed rows land past the slab, one row per token (`relay_row_base`)."""
+    relayed rows land past the slab, at most one a token (`relay_row_base`)."""
     stride = ragged_stride_bound(num_tokens, topk, e_total, capacity)
     return (
         topk <= PRESUM_MAX_TOPK
@@ -1446,8 +1458,8 @@ def relay_list_rows(num_tokens):
 
 
 def relay_row_base(shard_stride):
-    """The contribution slab row a token's relayed row lands at, past the
-    slab: `relay_row_base + token`."""
+    """The contribution slab row the sibling's relay list lands at, past the
+    slab: entry j at `relay_row_base + j`."""
     return shard_stride
 
 
@@ -1599,6 +1611,24 @@ def presum_absorbed(
     return absorbed | relayed, absorber, ratio, relayed
 
 
+def _run_bases(per_run, shard, expert_rows, ep, wire_hops):
+    """[dest, G]: the list position at which shard `shard`'s (expert, dest)
+    run starts, for per_run [dest, G] entries a run: visit order
+    (`expert_visit_list`), then the slab's run order (`run_slot_order`)."""
+    g_local = per_run.shape[1]
+    g = jnp.arange(g_local, dtype=jnp.int32)
+    run_off = jnp.sum(
+        jnp.where(
+            run_slot_order(shard, ep, wire_hops)[:, :, None], per_run[:, None, :], 0
+        ),
+        axis=0,
+    )
+    visit_key = g - expert_rows.astype(jnp.int32) * g_local
+    before = visit_key[None, :] < visit_key[:, None]  # [g, g']: g' runs first
+    expert_off = jnp.sum(jnp.where(before, per_run.sum(axis=0)[None, :], 0), axis=1)
+    return expert_off[None, :] + run_off
+
+
 def _list_positions(
     key,
     me,
@@ -1635,17 +1665,7 @@ def _list_positions(
     per_run = sum(
         per_class[:, c * g_local : (c + 1) * g_local] for c in range(classes)
     )  # [dest, G]
-    run_off = jnp.sum(
-        jnp.where(
-            run_slot_order(me, ep, wire_hops)[:, :, None], per_run[:, None, :], 0
-        ),
-        axis=0,
-    )
-    visit_key = g - expert_rows.astype(jnp.int32) * g_local
-    before = visit_key[None, :] < visit_key[:, None]  # [g, g']: g' runs first
-    expert_off = jnp.sum(jnp.where(before, per_run.sum(axis=0)[None, :], 0), axis=1)
-    base = expert_off[None, :] + run_off
-    bases = [base]
+    bases = [_run_bases(per_run, me, expert_rows, ep, wire_hops)]
     for c in range(1, classes):
         bases.append(bases[-1] + per_class[:, (c - 1) * g_local : c * g_local])
     table = _window_table(
@@ -1658,6 +1678,44 @@ def _list_positions(
         key, window
     )
     return pos, per_run.sum()
+
+
+def _chip_relay_positions(
+    key, me, expert_rows, sib_rows, *, e_total, ep, t_local, topk, block, wire_hops
+):
+    """`_list_positions` over the experts of both cores of shard `me`'s chip
+    in one pass: each pair `key` names gets its place in its own core's list
+    -- this shard's or its sibling's -- and the place its run's entries end
+    at there; with this shard's list length."""
+    n_blocks = key.shape[0]
+    g_local = e_total // ep
+    blocks_per_dest = (t_local * topk) // block
+    window = rank_window(block, blocks_per_dest * block)
+    g = jnp.arange(g_local, dtype=jnp.int32)
+    sib = jnp.bitwise_xor(me, 1)
+    bins = jnp.concatenate([me * g_local + g, sib * g_local + g])
+    win_hist = _window_hist(key, bins, window)
+    by_source = _over_sub_blocks(win_hist).reshape(ep, blocks_per_dest, 2 * g_local)
+    off_in_source = jnp.cumsum(by_source, axis=1) - by_source
+    per_run = by_source.sum(axis=1)  # [dest, 2 G]
+    base = jnp.concatenate(
+        [
+            _run_bases(per_run[:, :g_local], me, expert_rows, ep, wire_hops),
+            _run_bases(per_run[:, g_local:], sib, sib_rows, ep, wire_hops),
+        ],
+        axis=1,
+    )
+    # A list holds fewer than 2**16 entries: a run's end rides in the high
+    # half of its place, so one lookup reads both.
+    table = _window_table(
+        (
+            off_in_source + (base + jnp.left_shift(base + per_run, 16))[:, None, :]
+        ).reshape(n_blocks, 2 * g_local),
+        win_hist,
+    )
+    both = _lookup_per_sub_pair(table, key, bins, window)
+    pos = (both & 0xFFFF) + _rank_within_window(key, window)
+    return pos, lax.shift_right_logical(both, 16), per_run[:, :g_local].sum()
 
 
 def shard_absorb_list(
@@ -1687,14 +1745,18 @@ def shard_absorb_list(
     absorber's slab row in the low 16 bits and, in the high 16 (unsigned),
     the pick's own row in the contribution slab -- where its expert's
     earlier visit committed it, or, for a pick the sibling core relays
-    (`presum_absorbed`), where that core sends it (`relay_row_base`);
+    (`presum_absorbed`), where that core sends it (`relay_row_base` plus
+    the pick's place in the sibling's relay list);
     word 1 its `presum_absorbed` ratio. Entries run in the order the
     absorbers' rows are computed: visit order, then slab row. Index
     arithmetic on the plan's own select-sum passes over the flat pair grid.
 
     With ``relayed`` (and ``tile_m``) the shard's own relayed picks make a
     second list in slab order -- word 0 the slab row in the low 16 bits and
-    the contribution slab row in the high 16, word 1 the token -- and the
+    the contribution slab row in the high 16, word 1 how many of the run's
+    relays run from this one to the run's end: they sit together at the end
+    of the run (`build_routing_tables_sharded`'s ``relayed``) and take
+    adjacent places in the list, so they go as one DMA -- and the
     sibling's relays it waits for are counted per sibling visit.
 
     pairs, absorber and ratio are `presum_absorbed`'s grids, slab_row
@@ -1749,14 +1811,6 @@ def shard_absorb_list(
     contrib_row = srow + _lookup_per_pair(
         jnp.repeat(rebase.T, blocks_per_dest, axis=0), local, g
     )
-    token = (
-        jnp.arange(n_blocks, dtype=jnp.int32)[:, None] * block
-        + jnp.arange(block, dtype=jnp.int32)[None, :]
-    ) // topk
-    src_row = contrib_row
-    if relayed is not None:
-        src_row = jnp.where(on_me, contrib_row, relay_row_base(shard_stride) + token)
-    words = row_a | jnp.left_shift(src_row, 16)
     lpos = dict(
         e_total=e_total,
         ep=ep,
@@ -1765,6 +1819,20 @@ def shard_absorb_list(
         block=block,
         wire_hops=wire_hops,
     )
+    src_row = contrib_row
+    if relayed is not None:
+        # Both cores' relay lists in one pass: this shard's own, and the
+        # sibling's, which sends each run's relays as one block to
+        # `relay_row_base` + their places in its list.
+        sib_rows = lax.dynamic_slice(
+            routing.expert_rows_aligned, (jnp.bitwise_xor(me, 1) * g_local,), (g_local,)
+        )
+        relay_pos, relay_end, n_relay = _chip_relay_positions(
+            jnp.where(relayed, pairs, -1), me, expert_rows, sib_rows, **lpos
+        )
+        relay_row = relay_row_base(shard_stride) + relay_pos
+        src_row = jnp.where(on_me, contrib_row, relay_row)
+    words = row_a | jnp.left_shift(src_row, 16)
     if relayed is None:
         pos, n_absorb = _list_positions(
             jnp.where(partner, local_a + first, -1), me, expert_rows, **lpos
@@ -1795,15 +1863,14 @@ def shard_absorb_list(
         )
     else:
         rmax = relay_list_rows(n // topk)
-        sends = relayed & on_me
-        rpos, n_relay = _list_positions(
-            jnp.where(sends, pairs, -1), me, expert_rows, **lpos
-        )
-        sends, rpos = sends.reshape(-1), rpos.reshape(-1)
+        sends = (relayed & on_me).reshape(-1)
+        rpos = relay_pos.reshape(-1)
         words_i = jnp.where(
             sends, (srow | jnp.left_shift(contrib_row, 16)).reshape(-1), words_i
         )
-        second = jnp.where(sends, token.reshape(-1), second)
+        # Each entry's count of its run's relays from it on: the stretch one
+        # DMA can send.
+        second = jnp.where(sends, (relay_end - relay_pos).reshape(-1), second)
         spare = 2 * (lmax + rmax) + jnp.arange(2 * n, dtype=jnp.int32)
         slots_w = jnp.where(partner, pos, jnp.where(sends, 2 * lmax + rpos, spare[:n]))
         slots_s = jnp.where(
@@ -1853,7 +1920,8 @@ def _sibling_relays(routing, me, pairs, relayed, e_total, ep, tile_m):
 def absorb_list_entries(slots, values, shard_stride, relay_rows=0):
     """`shard_absorb_list`'s scatter: (words [presum_list_rows] i32, ratios
     [presum_list_rows] f32), then with ``relay_rows`` (the step's tokens:
-    a chip pre-sum) the relay list (words, tokens) [relay_list_rows] i32.
+    a chip pre-sum) the relay list (words, stretch lengths) [relay_list_rows]
+    i32.
     One one-dimensional scatter, the form XLA hands the SparseCore, over
     distinct slots: with the pairs that are no entry sent to one slot, or
     dropped past the end, its updates collide and it runs 4.5x as long."""

@@ -735,8 +735,9 @@ def _build_fused_ep_moe_kernel(
 
     ``relay_tokens`` (the step's token count; with ``presum_rows``) pre-sums
     across the chip as well (`host.presum_absorbed`): the rows this shard
-    relays go to the sibling core's slab, one row per token past the slab
-    (`host.relay_row_base`), from the slab once their tile has committed;
+    relays go to the sibling core's slab past its own rows, at their places
+    in this shard's relay list (`host.relay_row_base`), from the slab once
+    their tile has committed;
     the sibling waits for them at the head of the visit that adds them,
     per sibling visit (`host.shard_absorb_list`'s counts).
 
@@ -1112,7 +1113,7 @@ def _build_fused_ep_moe_kernel(
             # i32 words, `ratio_of`.)
             ls_hbm = _ref_words(ls_hbm, "the scale slab's f32 view", jnp.float32)
         relay_words_hbm = next(it) if relays else None
-        relay_tok_hbm = next(it) if relays else None
+        relay_len_hbm = next(it) if relays else None
         if rhs_packed4:
             # Packed-u32 weight stream: the four-bit [G, K, N] refs viewed as
             # [G, K//8, N] uint32, so the DMA moves half the bytes.
@@ -1177,7 +1178,7 @@ def _build_fused_ep_moe_kernel(
             # The list entry the next tile's run starts at.
             cursor_sm[0] = jnp.int32(0)
         if relays:
-            relay_words_sm, relay_tok_sm, relay_list_sem, relay_send_sem, relay_sems = (
+            relay_words_sm, relay_len_sm, relay_list_sem, relay_send_sem, relay_sems = (
                 next(it) for _ in range(5)
             )
             n_relay = absorb_n_sm[1]
@@ -1695,14 +1696,18 @@ def _build_fused_ep_moe_kernel(
                 pltpu.make_async_copy(section(src, at, relay_lmax), dst, relay_list_sem)
                 for src, at, dst in (
                     (relay_words_hbm, relay_at, relay_words_sm),
-                    (relay_tok_hbm, relay_at + relay_lmax, relay_tok_sm),
+                    (relay_len_hbm, relay_at + relay_lmax, relay_len_sm),
                 )
             ]
 
         def send_relays(row_lo, row_hi, visit_i):
             """Send the relays of slab rows [row_lo, row_hi), committed and
-            landed, to the sibling core: each on the semaphore of the visit
-            it is sent from, which the sibling's head waits count."""
+            landed, to the sibling core, list entry j to its row
+            `relay_base + j`: each on the semaphore of the visit it is sent
+            from, which the sibling's head waits count. A run's relays are
+            adjacent in the list and in the slab, up to the run's end
+            (`host.shard_absorb_list`), so each run's share of the tile goes
+            as one DMA."""
 
             def in_range(j):
                 row = relay_words_sm[jnp.minimum(j, relay_lmax - 1)] & 0xFFFF
@@ -1711,16 +1716,18 @@ def _build_fused_ep_moe_kernel(
                 )
 
             def one(j):
-                src = lax.shift_right_logical(relay_words_sm[j], 16)
+                word = relay_words_sm[j]
+                src = lax.shift_right_logical(word, 16)
+                rows = jnp.minimum(relay_len_sm[j], row_hi - (word & 0xFFFF))
                 pltpu.make_async_remote_copy(
-                    src_ref=contrib_hbm.at[pl.ds(src, 1)],
-                    dst_ref=contrib_hbm.at[pl.ds(relay_base + relay_tok_sm[j], 1)],
+                    src_ref=contrib_hbm.at[pl.ds(src, rows)],
+                    dst_ref=contrib_hbm.at[pl.ds(relay_base + j, rows)],
                     send_sem=relay_send_sem,
                     recv_sem=relay_sems.at[visit_i],
                     device_id=(jnp.bitwise_xor(me, 1),),
                     device_id_type=pl.DeviceIdType.MESH,
                 ).start()
-                return j + 1
+                return j + rows
 
             cursor_sm[1] = lax.while_loop(in_range, one, cursor_sm[1])
 
@@ -2831,7 +2838,7 @@ def _build_fused_ep_moe_kernel(
         + (
             [
                 pltpu.SMEM((relay_lmax,), jnp.int32),  # relay_words_sm
-                pltpu.SMEM((relay_lmax,), jnp.int32),  # relay_tok_sm
+                pltpu.SMEM((relay_lmax,), jnp.int32),  # relay_len_sm
                 pltpu.SemaphoreType.DMA,  # relay_list_sem
                 pltpu.SemaphoreType.DMA,  # relay_send_sem
                 pltpu.SemaphoreType.DMA((g_local,)),  # relay_sems
@@ -2957,7 +2964,7 @@ def _build_fused_ep_moe_kernel(
     ):
         """The served ragged transport form; returns arrivals and scales.
 
-        absorb = (counts, words, ratios[, relay words, relay tokens]) is
+        absorb = (counts, words, ratios[, relay words, relay lengths]) is
         `host.shard_absorb_list`'s counts and `host.absorb_list_entries`'
         lists, exactly where the build pre-sums. A ``one_buffer`` build takes
         `host.shard_slab_scatter_flat`'s i32 buffer for act_scales and every
