@@ -412,12 +412,13 @@ def write_pairs(
     interpret: bool = False,
 ) -> tuple[jax.Array, ...]:
     """Write token ``t``'s half-word ``rows[t]`` (``[p / 2, D]``) at half
-    ``slots[t]`` of page ``pages[t]`` (dropped out of range) of a cache of
-    two-half words (``[pages, W, p, D]`` of 8-bit entries), by DMA from one
-    grid step, run by run (consecutive tokens taking consecutive halves of one
-    page) in whole words. Every layer's ``layer_rows[i]`` goes to its
-    ``caches[i]`` (same shapes, pages and slots) from the one call, each phase
-    issuing every layer's copies before waiting on them.
+    ``slots[t]`` of page ``pages[t]`` (dropped out of range; a slot must lie
+    within its page, unchecked) of a cache of two-half words (``[pages, W, p,
+    D]`` of 8-bit entries), by DMA from one grid step, run by run (consecutive
+    tokens taking consecutive halves of one page) in whole words. Every
+    layer's ``layer_rows[i]`` goes to its ``caches[i]`` (same shapes, pages
+    and slots) from the one call: each phase is one loop over the runs issuing
+    every layer's copies, and its waits pass on the copies' total bytes.
 
     A run starting at an odd half keeps its first word's first half from the
     cache (read and merged in VMEM); a run ending at an odd half fills its
@@ -454,104 +455,105 @@ def write_pairs(
     pieces = [1 << b for b in reversed(range(longest.bit_length()))]
     run_src = (first_row % 2) * view_words + (first_row + 1) // 2
 
+    # The writes are waited by their total: page-sized pieces, then its bits.
+    chunk = 1 << (page_words.bit_length() - 1)
+    rest = [1 << b for b in reversed(range(chunk.bit_length() - 1))]
+
     def kernel(n_ref, page_ref, lo_ref, hi_ref, src_ref, *refs):
         views_hbm = refs[:layers]
         cache_out = refs[2 * layers : 3 * layers]
-        old = refs[3 * layers : 4 * layers]
-        new = refs[4 * layers : 5 * layers]
-        (sem,) = refs[5 * layers :]
-        # One semaphore counts every copy's bytes, so a phase's waits pass
-        # only once all its copies (every layer's) have landed.
-        for phase in ("edge_start", "edge_wait", "merge", "run_start", "run_wait"):
-            for i in range(layers):
-                layer_phase(
-                    phase, n_ref, page_ref, lo_ref, hi_ref, src_ref,
-                    views_hbm[i], cache_out[i], old[i], new[i], sem,
-                )
+        edge, sem = refs[3 * layers :]
+        # One semaphore counts every copy's bytes (every layer's), so a wait
+        # of N bytes passes once N bytes of the waited copies have landed. A
+        # word counts the same from VMEM or HBM (both are 16 32-byte granules
+        # in the compiled copies and waits).
+        sem = sem.at[0]
 
-    def layer_phase(
-        phase, n_ref, page_ref, lo_ref, hi_ref, src_ref, views_hbm, cache_out, old,
-        new, sem,
-    ):
-        def edge_copies(r):
-            word = (page_ref[r], pl.ds(lo_ref[r] // 2, 1))
-            return [
-                pltpu.make_async_copy(
-                    cache_out.at[word], old.at[pl.ds(r, 1)], sem.at[0]
-                ),
-                pltpu.make_async_copy(
-                    views_hbm.at[pl.ds(src_ref[r], 1)], new.at[pl.ds(r, 1)], sem.at[0]
-                ),
-            ]
+        def run(r):
+            lo = lo_ref[r]
+            odd, word = lo % 2, lo // 2
+            count = (hi_ref[r] + 1) // 2 - word - odd
+            return page_ref[r], word, odd, src_ref[r], count
 
-        def run_copies(r):
-            odd = lo_ref[r] % 2
-            first = lo_ref[r] // 2 + odd
-            count = (hi_ref[r] + 1) // 2 - first
-            copies = [
-                (
-                    odd == 1,
+        # A run starting at an odd half: its first word, old (edge[r, i]) and
+        # new (edge[r, layers + i]) for each layer i.
+        def read_edges(r, num_odd):
+            page, word, odd, src, _ = run(r)
+
+            @pl.when(odd == 1)
+            def _():
+                for i in range(layers):
                     pltpu.make_async_copy(
-                        new.at[pl.ds(r, 1)],
-                        cache_out.at[page_ref[r], pl.ds(lo_ref[r] // 2, 1)],
-                        sem.at[0],
-                    ),
-                )
-            ]
+                        cache_out[i].at[page, pl.ds(word, 1)],
+                        edge.at[r, pl.ds(i, 1)],
+                        sem,
+                    ).start()
+                    pltpu.make_async_copy(
+                        views_hbm[i].at[pl.ds(src, 1)],
+                        edge.at[r, pl.ds(layers + i, 1)],
+                        sem,
+                    ).start()
+
+            return num_odd + odd
+
+        def wait_edges(_, carry):
+            pltpu.make_async_copy(
+                cache_out[0].at[0, pl.ds(0, 2 * layers)], edge.at[0], sem
+            ).wait()
+            return carry
+
+        num_odd = jax.lax.fori_loop(0, n_ref[0], read_edges, 0)
+        jax.lax.fori_loop(0, num_odd, wait_edges, 0)
+        words = edge.bitcast(jnp.uint32)
+        low = jnp.uint32(0xFFFF)
+
+        def copy_words(page, src, dst, size):
+            for i in range(layers):
+                pltpu.make_async_copy(
+                    views_hbm[i].at[pl.ds(src, size)],
+                    cache_out[i].at[page, pl.ds(dst, size)],
+                    sem,
+                ).start()
+
+        def write(r, written):
+            page, word, odd, src, count = run(r)
+
+            @pl.when(odd == 1)
+            def _():
+                # Entries fill a word from its lowest bits: half 0 is bits 0-15.
+                both = words[r]
+                words[r, layers:] = (both[:layers] & low) | (both[layers:] & ~low)
+                for i in range(layers):
+                    pltpu.make_async_copy(
+                        edge.at[r, pl.ds(layers + i, 1)],
+                        cache_out[i].at[page, pl.ds(word, 1)],
+                        sem,
+                    ).start()
+
             for size in pieces:
                 off = count & ~(2 * size - 1)  # after the larger pieces
-                copy = pltpu.make_async_copy(
-                    views_hbm.at[pl.ds(src_ref[r] + odd + off, size)],
-                    cache_out.at[page_ref[r], pl.ds(first + off, size)],
-                    sem.at[0],
+                pl.when((count & size) != 0)(
+                    functools.partial(
+                        copy_words, page, src + odd + off, word + odd + off, size
+                    )
                 )
-                copies.append(((count & size) != 0, copy))
-            return copies
+            return written + odd + count
 
-        def each_edge(method):
-            def body(r, carry):
-                @pl.when(lo_ref[r] % 2 == 1)
-                def _():
-                    for copy in edge_copies(r):
-                        getattr(copy, method)()
+        written = layers * jax.lax.fori_loop(0, n_ref[0], write, 0)
 
-                return carry
+        def wait_words(size):
+            ref = cache_out[0].at[0, pl.ds(0, size)]
+            pltpu.make_async_copy(ref, ref, sem).wait()
 
-            jax.lax.fori_loop(0, n_ref[0], body, 0)
+        def wait_chunk(_, carry):
+            wait_words(chunk)
+            return carry
 
-        def each_run(method):
-            def body(r, carry):
-                for todo, copy in run_copies(r):
-                    pl.when(todo)(getattr(copy, method))
-                return carry
-
-            jax.lax.fori_loop(0, n_ref[0], body, 0)
-
-        if phase == "edge_start":
-            each_edge("start")
-        elif phase == "edge_wait":
-            each_edge("wait")
-        elif phase == "merge":
-            old_words = old.bitcast(jnp.uint32)
-            new_words = new.bitcast(jnp.uint32)
-            low = jnp.uint32(0xFFFF)
-
-            def merge(r, carry):
-                # Entries fill a word from its lowest bits: half 0 is bits 0-15.
-                @pl.when(lo_ref[r] % 2 == 1)
-                def _():
-                    new_words[r] = (old_words[r] & low) | (new_words[r] & ~low)
-
-                return carry
-
-            jax.lax.fori_loop(0, n_ref[0], merge, 0)
-        elif phase == "run_start":
-            each_run("start")
-        else:
-            each_run("wait")
+        jax.lax.fori_loop(0, written // chunk, wait_chunk, 0)
+        for size in rest:
+            pl.when((written & size) != 0)(functools.partial(wait_words, size))
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    edge = pltpu.VMEM((max_runs, packing, width), cache.dtype)
     shape = jax.ShapeDtypeStruct(cache.shape, cache.dtype)
     out = pl.pallas_call(
         kernel,
@@ -560,12 +562,18 @@ def write_pairs(
             grid=(1,),
             in_specs=[hbm] * (2 * layers),
             out_specs=[hbm] * layers,
-            scratch_shapes=[edge] * (2 * layers) + [pltpu.SemaphoreType.DMA((1,))],
+            scratch_shapes=[
+                pltpu.VMEM((max_runs, 2 * layers, packing, width), cache.dtype),
+                pltpu.SemaphoreType.DMA((1,)),
+            ],
         ),
         out_shape=[shape] * layers,
         # Operand 5 + layers + i = cache i (after 5 scalar-prefetch operands
         # and the layers' row views).
         input_output_aliases={5 + layers + i: i for i in range(layers)},
+        # Every copy is in bounds by construction (`token_runs`' pages and
+        # slots); the checks cost ~13 bundles per copy, most of the call.
+        compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
         interpret=interpret,
         name="dcp_draft_write_pairs",
     )(num_runs[None], run_page, run_lo, run_hi, run_src, *views, *caches)
