@@ -13,8 +13,10 @@
 # limitations under the License.
 
 # Copied from vLLM v0.33.0 vllm/v1/worker/gpu_input_batch.py, unchanged apart
-# from imports and the dropped thinking-budget state holder: TPU enforces
-# thinking_token_budget with runner/thinking_budget_tracker.py. See
+# from imports, the dropped thinking-budget state holder (TPU enforces
+# thinking_token_budget with runner/thinking_budget_tracker.py), and skipping
+# the unread `self.sampling_metadata` rebuild in `InputBatch.refresh_metadata`
+# for non-pooling models (TPU sampling reads host tensors directly). See
 # vllm_torchtpu/runner/vllm_v1/__init__.py.
 
 # Datastructures defining a GPU input batch

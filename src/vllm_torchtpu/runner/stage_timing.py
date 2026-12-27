@@ -23,6 +23,7 @@ from dataclasses import dataclass
 
 from torch_tpu._internal.stream.streams import TpuEvent
 
+from vllm_torchtpu.additional_config_flags import STAGE_TIMING_MODE_VALUES
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -46,7 +47,7 @@ class RunnerStageTiming:
         self._cpu_samples: list[tuple[str, str, float]] = []
         # Includes active stages; saturation keeps CPU samples only.
         self._pending: deque[_PendingTiming] = deque()
-        if mode not in ("full", "cpu", "off"):
+        if mode not in STAGE_TIMING_MODE_VALUES:
             raise ValueError(f"Unsupported stage timing mode: {mode!r}")
         self._mode = mode
         if mode != "full":
