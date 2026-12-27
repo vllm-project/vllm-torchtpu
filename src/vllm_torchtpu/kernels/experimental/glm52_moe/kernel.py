@@ -1005,13 +1005,23 @@ def _fused_ep_moe_kernel(
                 dst_ref=b_w3_x2_vmem.at[slot, p],
                 sem=local_sems.at[slot, 5],
             ).start(priority=priority)
-            if w3_scale_hbm is not None:
+            w3_scale_ref = (
+                w1_scale_hbm
+                if (w3_scale_hbm is None and w1_scale_hbm is not None and per_channel)
+                else w3_scale_hbm
+            )
+            w3_scale_up_start = (
+                intermediate_size
+                if (w3_scale_hbm is None and w1_scale_hbm is not None and per_channel)
+                else 0
+            )
+            if w3_scale_ref is not None:
                 pltpu.make_async_copy(
-                    src_ref=w3_scale_hbm.at[
+                    src_ref=w3_scale_ref.at[
                         local_e_id,
                         pl.ds(0 if per_channel else p * n_sg, n_sg),
                         pl.ds(0, 1),
-                        pl.ds(bf_id * bf, bf),
+                        pl.ds(w3_scale_up_start + bf_id * bf, bf),
                     ],
                     dst_ref=b_w3_scale_x2_vmem.at[slot, p],
                     sem=local_sems.at[slot, 5],
@@ -1024,7 +1034,7 @@ def _fused_ep_moe_kernel(
             dst_ref=b_w3_x2_vmem.at[slot],
             sem=local_sems.at[slot, 5],
         ).wait()
-        if w3_scale_hbm is not None:
+        if w3_scale_hbm is not None or (w1_scale_hbm is not None and per_channel):
             pltpu.make_async_copy(
                 src_ref=b_w3_scale_x2_vmem.at[slot],
                 dst_ref=b_w3_scale_x2_vmem.at[slot],
@@ -1684,8 +1694,59 @@ def _fused_ep_moe_kernel(
 
                     dequant_w2(slot)
 
-                    # Act+down — accumulate in VMEM f32 across bf tiles
+                    # Act+down — on per-channel direct_scaled_dot, hoist
+                    # activation out of out_packing, vectorize channel scaling,
+                    # and fold w2_scale across bf tiles directly into bf16 staging.
                     def act_down_btc(btc_id, ___, *, bf_id=bf_id, slot=slot):
+                        direct_per_channel_w2 = (
+                            direct_scaled_dot
+                            and w2_scale_hbm is not None
+                            and per_channel
+                        )
+                        if direct_per_channel_w2:
+                            gate = b_gate_acc_vmem[
+                                pl.ds(btc_id * btc, btc), pl.ds(0, bf)
+                            ]
+                            up_val = b_up_acc_vmem[
+                                pl.ds(btc_id * btc, btc), pl.ds(0, bf)
+                            ]
+                            with jax.named_scope("activation"):
+                                act = activation_fn(gate, up_val, act_fn, swiglu_limit)
+                            with jax.named_scope("ffn2_down"):
+                                for p_id in range(out_packing):
+                                    w2_tile = b_w2_x2_vmem[
+                                        slot, p_id, pl.ds(0, bf), pl.ds(0, h_per_out)
+                                    ]
+                                    d = jnp.dot(
+                                        act, w2_tile, preferred_element_type=jnp.float32
+                                    )
+                                    acc_ref = b_y_acc_vmem.at[
+                                        pl.ds(btc_id * btc, btc),
+                                        p_id,
+                                        pl.ds(0, h_per_out),
+                                    ]
+                                    if bf_id == num_bf - 1:
+                                        s = b_w2_scale_x2_vmem[
+                                            slot,
+                                            p_id,
+                                            0,
+                                            0,
+                                            pl.ds(0, h_per_out),
+                                        ].reshape(1, h_per_out)
+                                        stage_ref = b_y_stage_vmem.at[
+                                            pl.ds(btc_id * btc, btc),
+                                            p_id,
+                                            pl.ds(0, h_per_out),
+                                        ]
+                                        acc_sum = (
+                                            d if bf_id == 0 else (acc_ref[...] + d)
+                                        )
+                                        stage_ref[...] = (acc_sum * s).astype(out_dtype)
+                                    elif bf_id == 0:
+                                        acc_ref[...] = d
+                                    else:
+                                        acc_ref[...] = acc_ref[...] + d
+                            return None
                         use_direct_w2 = direct_scaled_dot and w2_scale_hbm is not None
                         act = None
                         if not use_direct_w2:
@@ -1733,10 +1794,8 @@ def _fused_ep_moe_kernel(
                                             pl.ds(sg_id, 1),
                                             0,
                                             pl.ds(0, h_per_out),
-                                        ].reshape(h_per_out)
-                                        return partial_acc + jnp.stack(
-                                            [d[i] * s for i in range(btc)], axis=0
-                                        )
+                                        ].reshape(1, h_per_out)
+                                        return partial_acc + d * s
 
                                     partial = lax.fori_loop(
                                         0,
@@ -1803,19 +1862,26 @@ def _fused_ep_moe_kernel(
                         )
 
                 with jax.named_scope("expert_store"):
-                    with jax.named_scope("expert_stage_writeback"):
-                        # Final writeback: f32 -> bf16 staging, once per bts tile.
-                        def writeback_btc(btc_id, ___):
-                            for p_id in range(out_packing):
-                                acc_slice = b_y_acc_vmem[
-                                    pl.ds(btc_id * btc, btc), p_id, pl.ds(0, h_per_out)
-                                ]
-                                b_y_stage_vmem.at[
-                                    pl.ds(btc_id * btc, btc), p_id, pl.ds(0, h_per_out)
-                                ][...] = acc_slice.astype(out_dtype)
-                            return None
+                    if not (
+                        direct_scaled_dot and w2_scale_hbm is not None and per_channel
+                    ):
+                        with jax.named_scope("expert_stage_writeback"):
+                            # Final writeback: f32 -> bf16 staging, once per bts tile.
+                            def writeback_btc(btc_id, ___):
+                                for p_id in range(out_packing):
+                                    acc_slice = b_y_acc_vmem[
+                                        pl.ds(btc_id * btc, btc),
+                                        p_id,
+                                        pl.ds(0, h_per_out),
+                                    ]
+                                    b_y_stage_vmem.at[
+                                        pl.ds(btc_id * btc, btc),
+                                        p_id,
+                                        pl.ds(0, h_per_out),
+                                    ][...] = acc_slice.astype(out_dtype)
+                                return None
 
-                        lax.fori_loop(0, num_btc_per_bts, writeback_btc, None)
+                            lax.fori_loop(0, num_btc_per_bts, writeback_btc, None)
 
                     with jax.named_scope("expert_store_dma"):
                         pltpu.make_async_copy(
@@ -2236,20 +2302,36 @@ def _fused_ep_moe_kernel(
         if not use_per_bt_prequant:
             return
         bt_start = bt_id * bt
-        pltpu.make_async_copy(
-            src_ref=tokens_hbm.at[pl.ds(bt_start, bt)],
-            dst_ref=b_y_stage_vmem.at[pl.ds(0, bt)],
-            sem=x_stage_sem.at[0],
-        ).start()
-        pltpu.make_async_copy(
-            src_ref=b_y_stage_vmem.at[pl.ds(0, bt)],
-            dst_ref=b_y_stage_vmem.at[pl.ds(0, bt)],
-            sem=x_stage_sem.at[0],
-        ).wait()
+        if len(tokens_hbm.shape) == 2:
+            # Single-bt decode avoids the HBM 2-D -> 3-D reshape by staging
+            # directly into b_output_x2_vmem[0], unused until acc_and_store_output.
+            pltpu.make_async_copy(
+                src_ref=tokens_hbm.at[pl.ds(bt_start, bt)],
+                dst_ref=b_output_x2_vmem.at[0, pl.ds(0, bt)],
+                sem=x_stage_sem.at[0],
+            ).start()
+            pltpu.make_async_copy(
+                src_ref=b_output_x2_vmem.at[0, pl.ds(0, bt)],
+                dst_ref=b_output_x2_vmem.at[0, pl.ds(0, bt)],
+                sem=x_stage_sem.at[0],
+            ).wait()
+        else:
+            pltpu.make_async_copy(
+                src_ref=tokens_hbm.at[pl.ds(bt_start, bt)],
+                dst_ref=b_y_stage_vmem.at[pl.ds(0, bt)],
+                sem=x_stage_sem.at[0],
+            ).start()
+            pltpu.make_async_copy(
+                src_ref=b_y_stage_vmem.at[pl.ds(0, bt)],
+                dst_ref=b_y_stage_vmem.at[pl.ds(0, bt)],
+                sem=x_stage_sem.at[0],
+            ).wait()
         for c in range(num_pbt_chunks):
             off = c * pbt_chunk
             chunk_f32 = (
-                b_y_stage_vmem[pl.ds(off, pbt_chunk)]
+                b_output_x2_vmem[0, pl.ds(off, pbt_chunk)].astype(jnp.float32)
+                if len(tokens_hbm.shape) == 2
+                else b_y_stage_vmem[pl.ds(off, pbt_chunk)]
                 .reshape(pbt_chunk, hidden_size)
                 .astype(jnp.float32)
             )
@@ -2824,7 +2906,12 @@ def fused_ep_moe_v2(
                 raise ValueError(
                     "per-channel quantization requires direct_scaled_dot=True."
                 )
-            expected_w1_scale = (num_experts, 1, 1, intermediate_size)
+            expected_w1_scale = (
+                num_experts,
+                1,
+                1,
+                2 * intermediate_size if w3_scale is None else intermediate_size,
+            )
             expected_w2_scale = (num_experts, 1, 1, hidden_size)
             expected_w3_scale = (num_experts, 1, 1, intermediate_size)
             if w1_scale.shape != expected_w1_scale:
@@ -2908,8 +2995,16 @@ def fused_ep_moe_v2(
     a2a_max_tokens = align_to(bt * num_devices, bts)
 
     expert_buffer_count = local_num_experts
-
-    if tokens.ndim == 2:
+    num_bt = local_num_tokens // bt
+    use_2d_tokens = (
+        tokens.ndim == 2
+        and enable_act_quant
+        and num_bt == 1
+        and bt <= bts
+        and w1_shared is None
+        and not envs.SGLJAX_SKIP_PREQUANT
+    )
+    if tokens.ndim == 2 and not use_2d_tokens:
         tokens = tokens.reshape(-1, in_packing, h_per_in)
 
     if padded_top_k > top_k:
@@ -2929,7 +3024,6 @@ def fused_ep_moe_v2(
     acc_bt = math.gcd(bt, 16)
     hbm_spec = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
     wb_slots = 2
-    num_bt = local_num_tokens // bt
     # A single batch can prime BF0 during scatter. Shared experts need the
     # same VMEM slots, and larger intermediate sizes need intra-expert rolling.
     decode_prefetch = (
@@ -3031,7 +3125,7 @@ def fused_ep_moe_v2(
         ),  # W1 scale
         (
             None
-            if w3_scale is None
+            if w3_scale is None and not (_per_channel and w1_scale is not None)
             else pltpu.VMEM((wb_slots, w13_parts, _n_sg, 1, bf), jnp.float32)
         ),  # W3 scale
         (
@@ -3220,7 +3314,12 @@ def fused_ep_moe_v2(
         w2_shared_scale=None,
     ):
         if pad_local > 0:
-            tokens = jnp.pad(tokens, ((0, pad_local), (0, 0), (0, 0)))
+            tokens = jnp.pad(
+                tokens,
+                ((0, pad_local), (0, 0))
+                if tokens.ndim == 2
+                else ((0, pad_local), (0, 0), (0, 0)),
+            )
             topk_weights = jnp.pad(
                 topk_weights, ((0, pad_local), (0, 0)), constant_values=0.0
             )
