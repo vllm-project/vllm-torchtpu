@@ -49,7 +49,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from vllm_torchtpu import envs as tpu_envs
@@ -86,9 +86,16 @@ from .tags import (
     class_tag,
     dsv4_group_tag,
     layer_tag,
+    owner_draft_tag,
+)
+from .tags import (
+    TAG_MM3_DRAFT_PACKED as TAG_MM3_DRAFT_PACKED,
 )
 from .tags import (
     TAG_MM3_PACKED as TAG_MM3_PACKED,
+)
+from .tags import (
+    TAG_MM3_PACKED_DRAFT as TAG_MM3_PACKED_DRAFT,
 )
 
 if TYPE_CHECKING:
@@ -1773,6 +1780,189 @@ _MM3_TAG_ORDER = {
 }
 
 
+def request_owned_draft_slabs(
+    manifest: PoolManifest,
+    parts: int,
+    *,
+    consumer: bool,
+    slab_bases: Mapping[str, Any] | None = None,
+    flat: bool = False,
+    landing: Mapping[str, Any] | None = None,
+) -> tuple[PoolManifest, list[Any]]:
+    """MiniMax M3 DSpark draft pools of a request-owned transfer
+    (kv_rank_partitions = ``parts``) as one pool per owner rank.
+
+    The decode keeps the draft tensor parallel over every engine block (each
+    rank its head / token slice of every request), so a draft cache holds
+    ``parts`` times the target's per-rank blocks ``bpr``; engine block ``b``
+    is local page ``j = b % bpr`` of owner ``o = b // bpr``. The native
+    engine wraps a storage only as a full view of its buffer, at one major
+    dimension over every wrapped storage (``bpr``), so the decode allocates
+    each draft cache as a base ``[bpr, parts, *page]`` whose row ``j`` holds
+    page ``j`` of every owner (`KVCacheManager._allocate_draft_slab`,
+    ``slab_bases``: layer name -> base) and the model addresses it through a
+    ``[parts * bpr, *page]`` view with remapped block ids
+    (`attention.owner_slab_rows`). This wraps the bases unchanged and
+    registers ``parts`` pools per draft pool, owner ``o``'s at byte
+    ``o * page`` with the base's row as its block stride and ``bpr`` blocks,
+    tagged ``owner_draft_tag(tag, o)``: owner-local block ``j`` is base
+    ``[j, o]``. A load of a request owned by ``o`` pulls only that tag, at the
+    owner-local block ids of its target pages, so the producer's spans need
+    no owner. The producer aliases each draft pool under the same ``parts``
+    tags (same storage, base and blocks): the spans it registers per tag are
+    identical.
+
+    ``flat`` (decode only): every owner's pool instead spans the whole base
+    at its page stride from offset 0 (``parts * bpr`` blocks, block ``r`` =
+    view row ``r``), so a load addresses its pages by view row
+    (`attention.owner_slab_rows`) and no pool carries a base offset. Owner
+    0's addresses are unchanged. The owner-offset pools landed only owner 0's
+    bytes on a staged (host mirror) decode.
+
+    ``landing`` (decode only; layer name -> ``[bpr, *page]`` buffer): the
+    native engine wraps each draft layer's landing buffer instead of its
+    slab base, and every owner's pool spans it from offset 0 at its page
+    stride (``bpr`` blocks, block ``k`` = landing row ``k``). The engine moves
+    whole major-dimension slices only, so a pool block that is one of the
+    ``parts`` pages of a slab base row cannot be its unit; a landing row is
+    exactly one slice. The connector lands a load's draft pages in landing
+    rows and copies them to the slab view rows on device.
+
+    Returns the new manifest (same storages) and the storage list to wrap in
+    the native engine (the decode's draft storages replaced by their bases,
+    or by their landing buffers)."""
+    if parts <= 1:
+        raise ManifestError(f"request-owned draft slabs need parts > 1, got {parts}")
+    draft = manifest.pools_of_class(TAG_MM3_DRAFT)
+    storages = list(manifest.storages)
+    if not draft:
+        return manifest, storages
+    bpr = 0
+    if consumer:
+        target = {
+            int(pool.num_blocks)
+            for pool in manifest.pools
+            if class_tag(pool.tag) != TAG_MM3_DRAFT
+        }
+        if len(target) != 1:
+            raise ManifestError(
+                f"request-owned decode target pools disagree on num_blocks: {target}"
+            )
+        bpr = target.pop()
+        draft_storages = {pool.storage_index for pool in draft}
+        for pool in manifest.pools:
+            if pool.storage_index in draft_storages and (
+                class_tag(pool.tag) != TAG_MM3_DRAFT
+            ):
+                raise ManifestError(
+                    f"draft storage {pool.storage_index} also holds {pool.tag}"
+                )
+        bases = dict(slab_bases or {})
+        for pool in draft:
+            index = pool.storage_index
+            tensor = storages[index]
+            if int(tensor.shape[0]) != bpr * parts:
+                raise ManifestError(
+                    f"draft storage {index} holds {int(tensor.shape[0])} blocks, "
+                    f"not {parts} x {bpr} (one slab per kv_rank_partitions owner)"
+                )
+            base = bases.get(pool.layer_name)
+            if base is None:
+                raise ManifestError(
+                    f"draft layer {pool.layer_name} has no owner slab base "
+                    "(runner.kv_rank_draft_slabs)"
+                )
+            if tuple(int(d) for d in base.shape[:2]) != (bpr, parts) or (
+                tuple(int(d) for d in base.shape[2:])
+                != tuple(int(d) for d in tensor.shape[1:])
+            ):
+                raise ManifestError(
+                    f"draft layer {pool.layer_name} base {tuple(base.shape)} is "
+                    f"not [{bpr}, {parts}, *page] of {tuple(tensor.shape)}"
+                )
+            if _storage_ptr(base) != _storage_ptr(tensor) or (
+                _storage_offset_bytes(base) != _storage_offset_bytes(tensor)
+            ):
+                raise ManifestError(
+                    f"draft layer {pool.layer_name} cache is not a view of its base"
+                )
+            if hasattr(base, "is_contiguous") and not base.is_contiguous():
+                raise ManifestError(f"draft layer {pool.layer_name} base is not contiguous")
+            storages[index] = base
+            if landing is not None:
+                buf = landing.get(pool.layer_name)
+                if buf is None:
+                    raise ManifestError(
+                        f"draft layer {pool.layer_name} has no landing buffer"
+                    )
+                if tuple(int(d) for d in buf.shape) != (
+                    bpr,
+                    *(int(d) for d in tensor.shape[1:]),
+                ):
+                    raise ManifestError(
+                        f"draft layer {pool.layer_name} landing {tuple(buf.shape)} "
+                        f"is not [{bpr}, *page] of {tuple(tensor.shape)}"
+                    )
+                storages[index] = buf
+    pools: list[PoolEntry] = []
+    for pool in manifest.pools:
+        if class_tag(pool.tag) != TAG_MM3_DRAFT:
+            pools.append(pool)
+            continue
+        if consumer and int(pool.num_blocks) != bpr * parts:
+            raise ManifestError(
+                f"draft pool {pool.layer_name} holds {pool.num_blocks} blocks, "
+                f"not {parts} x {bpr}"
+            )
+        page = int(pool.block_stride_bytes)
+        for owner in range(parts):
+            if not consumer:
+                pools.append(
+                    dataclasses.replace(pool, tag=owner_draft_tag(pool.tag, owner))
+                )
+            elif landing is not None:
+                pools.append(
+                    dataclasses.replace(
+                        pool,
+                        tag=owner_draft_tag(pool.tag, owner),
+                        base_offset_bytes=0,
+                        block_stride_bytes=page,
+                        num_blocks=bpr,
+                    )
+                )
+            elif flat:
+                pools.append(
+                    dataclasses.replace(
+                        pool,
+                        tag=owner_draft_tag(pool.tag, owner),
+                        block_stride_bytes=page,
+                        num_blocks=bpr * parts,
+                    )
+                )
+            else:
+                pools.append(
+                    dataclasses.replace(
+                        pool,
+                        tag=owner_draft_tag(pool.tag, owner),
+                        base_offset_bytes=pool.base_offset_bytes + owner * page,
+                        block_stride_bytes=parts * page,
+                        num_blocks=bpr,
+                    )
+                )
+    return PoolManifest(binding=manifest.binding, storages=manifest.storages, pools=pools), storages
+
+
+def without_minimax_m3_draft(named_kv_caches: Mapping[str, Any]) -> dict[str, Any]:
+    """``named_kv_caches`` minus the DSpark draft caches (5-D, see
+    `_classify_minimax_m3_layer`)."""
+    return {
+        name: cache
+        for name, cache in named_kv_caches.items()
+        if isinstance(cache, (list, tuple))
+        or _classify_minimax_m3_layer(name, cache) != TAG_MM3_DRAFT
+    }
+
+
 def _classify_minimax_m3_layer(layer_name: str, tensor: Any) -> str:
     shape = tuple(int(dim) for dim in tensor.shape)
     if layer_name.endswith(".index_cache"):
@@ -1855,18 +2045,113 @@ def _validate_minimax_m3_cache_shape(
     return num_blocks, stride
 
 
+@dataclasses.dataclass(frozen=True)
+class PackedRowEntry:
+    """One MiniMax M3 cache array's page in a packed Stage-3 staging row."""
+
+    tag: str
+    layer_name: str
+    page_bytes: int
+    offset_bytes: int
+
+
+def minimax_m3_layer_stage(
+    layer_idx: int | None, layer_partition: Sequence[int] | None
+) -> int:
+    """The pipeline stage holding layer ``layer_idx`` under
+    ``layer_partition`` (layers per stage, VLLM_PP_LAYER_PARTITION order):
+    0 without a partition; a layer past the last target layer (the DSpark
+    draft) or without an index belongs to the last stage."""
+    if not layer_partition:
+        return 0
+    if layer_idx is not None and layer_idx >= 0:
+        end = 0
+        for stage, count in enumerate(layer_partition):
+            end += int(count)
+            if layer_idx < end:
+                return stage
+    return len(layer_partition) - 1
+
+
+def minimax_m3_packed_row(
+    pools: Sequence[tuple[str, str, int]],
+    *,
+    layer_partition: Sequence[int] | None = None,
+) -> tuple[tuple[PackedRowEntry, ...], int, int]:
+    """The packed staging row of a MiniMax M3 engine holding ``pools``
+    (``(class tag, layer name, page bytes)``, any order): pages back to back
+    in manifest order (`build_minimax_m3_pool_manifest`), the row padded to
+    whole staging tiles (`raiden_staging.StagingLayout`).
+
+    A pipeline stage gathers every stage's pools to place its own pages in
+    the row of a destination holding every layer. ``layer_partition``
+    (stage-major row): pages are grouped by pipeline stage first, so each
+    stage's pages form one run of the row. Returns ``(entries,
+    payload_bytes, row_bytes)``.
+    """
+    from vllm_torchtpu.offload.raiden_staging import padded_row_bytes
+
+    if not pools:
+        raise ManifestError("a packed MiniMax M3 row needs at least one pool")
+    keyed = []
+    for tag, layer_name, page_bytes in pools:
+        if tag not in _MM3_TAG_ORDER:
+            raise ManifestError(f"Unsupported MiniMax M3 pool tag {tag!r}")
+        if int(page_bytes) <= 0:
+            raise ManifestError(f"{layer_name!r} has page_bytes={page_bytes}")
+        layer_idx = layer_index_from_name(layer_name)
+        keyed.append(
+            (
+                (
+                    minimax_m3_layer_stage(layer_idx, layer_partition),
+                    _MM3_TAG_ORDER[tag],
+                    -1 if layer_idx is None else layer_idx,
+                    layer_name,
+                ),
+                tag,
+                str(layer_name),
+                int(page_bytes),
+            )
+        )
+    keyed.sort(key=lambda item: item[0])
+    names = [item[2] for item in keyed]
+    if len(set(names)) != len(names):
+        raise ManifestError("packed MiniMax M3 row lists a layer twice")
+    entries, offset = [], 0
+    for _, tag, layer_name, page_bytes in keyed:
+        entries.append(PackedRowEntry(tag, layer_name, page_bytes, offset))
+        offset += page_bytes
+    return tuple(entries), offset, padded_row_bytes(offset)
+
+
 def build_minimax_m3_pool_manifest(
     *,
     named_kv_caches: Mapping[str, Any],
     raw_tensors: Sequence[Any],
     block_size_tokens: int,
+    per_layer_tags: bool = False,
+    layer_partition: Sequence[int] | None = None,
+    slot_layers: Collection[str] = (),
 ) -> PoolManifest:
     """Build a Stage-3 ``PoolManifest`` covering every MiniMax M3 KV array.
+
+    ``slot_layers``: pp_draft_kv_window side caches (`core.draft_window`),
+    which hold side slots, not ``num_blocks`` blocks; they ship only through
+    packed staging rows.
 
     Pools are ordered deterministically by ``(tag_order, layer_index, name)``
     so producer and consumer register identical tag sequences and intra-tag
     layer ordering. Shared backing storages (such as shared 4-bit scale caches
     aliased across layers) are deduplicated and registered once.
+
+    ``per_layer_tags`` suffixes every tag with the layer index
+    (``mm3.kv.l12``): a pipeline stage registers its own layers' pools, and
+    the peer pairs them by tag. Storage shared across layers cannot be
+    tagged per layer and is refused.
+
+    ``layer_partition`` orders the pools by pipeline stage first
+    (`minimax_m3_packed_row`): a destination's packed row is then
+    stage-major, one run per stage of its pipeline producer.
     """
     if block_size_tokens <= 0:
         raise ManifestError("block_size_tokens must be positive")
@@ -1895,7 +2180,16 @@ def build_minimax_m3_pool_manifest(
                 tensor,
             )
         )
-    classified.sort(key=lambda item: (item[0], item[1], item[2]))
+    classified.sort(
+        key=lambda item: (
+            minimax_m3_layer_stage(
+                None if item[1] < 0 else item[1], layer_partition
+            ),
+            item[0],
+            item[1],
+            item[2],
+        )
+    )
 
     if not any(tag == TAG_MM3_KV for _, _, _, tag, _ in classified):
         raise ManifestError("MiniMax M3 admission found no MSA kv_cache tensors")
@@ -1939,6 +2233,12 @@ def build_minimax_m3_pool_manifest(
         prior = seen_storage.get(storage_index)
         if prior is not None:
             prior_tag, prior_stride, prior_layer = prior
+            if per_layer_tags:
+                raise ManifestError(
+                    f"MiniMax M3 layers {prior_layer!r} and {layer_name!r} share "
+                    "one storage, which per-layer pool tags cannot express "
+                    "(turn kv4_shared_scales off)"
+                )
             if prior_tag != tag or prior_stride != block_stride:
                 raise ManifestError(
                     f"MiniMax M3 layers {prior_layer!r} ({prior_tag}, "
@@ -1947,10 +2247,19 @@ def build_minimax_m3_pool_manifest(
                 )
             continue
         seen_storage[storage_index] = (tag, block_stride, layer_name)
+        pool_tag = tag
+        if per_layer_tags:
+            layer_idx = layer_index_from_name(layer_name)
+            if layer_idx is None:
+                raise ManifestError(
+                    f"MiniMax M3 cache {layer_name!r} has no layer index for a "
+                    "per-layer pool tag"
+                )
+            pool_tag = layer_tag(tag, layer_idx)
 
         pools.append(
             PoolEntry(
-                tag=tag,
+                tag=pool_tag,
                 layer_name=layer_name,
                 storage_index=storage_index,
                 base_offset_bytes=0,
@@ -1971,11 +2280,35 @@ def build_minimax_m3_pool_manifest(
         )
 
     manifest = PoolManifest(binding=binding, storages=storages.storages, pools=pools)
-    block_counts = {pool.num_blocks for pool in manifest.pools}
-    if len(block_counts) != 1:
+    # Target pools (kv/idx/scale) share one block-id space. Under decode DP
+    # attention (kv_rank_partitions = P) they hold num_blocks // P owner-local
+    # pages while the DSpark draft pool keeps every engine block id, so a
+    # draft pool may hold a whole multiple of the target count.
+    # pp_draft_kv_window side caches (`slot_layers`) hold side slots and
+    # are left out of both counts.
+    block_counts = {
+        pool.num_blocks
+        for pool in manifest.pools
+        if not pool.tag.startswith(TAG_MM3_DRAFT) and pool.layer_name not in slot_layers
+    }
+    draft_counts = {
+        pool.num_blocks
+        for pool in manifest.pools
+        if pool.tag.startswith(TAG_MM3_DRAFT) and pool.layer_name not in slot_layers
+    }
+    if len(block_counts) > 1 or (not block_counts and len(draft_counts) != 1):
         raise ManifestError(
-            f"MiniMax M3 pools disagree on num_blocks: {sorted(block_counts)}"
+            f"MiniMax M3 pools disagree on num_blocks: "
+            f"{sorted(block_counts | draft_counts)}"
         )
+    if block_counts:
+        (target,) = block_counts
+        bad = sorted(n for n in draft_counts if n % target != 0)
+        if bad:
+            raise ManifestError(
+                f"MiniMax M3 draft pools num_blocks {bad} are not a multiple "
+                f"of the target pools' {target}"
+            )
     manifest.geometry_by_tag()
     return manifest
 
@@ -1987,12 +2320,26 @@ def build_packed_pool_manifest(
     staging_tensor: Any,
     staging_rows: int,
     row_bytes: int,
+    layer_pools: Sequence[tuple[str, Sequence[tuple[int, int]]]] = (),
+    extra_slots: Sequence[
+        tuple[Any | None, Sequence[tuple[str, Sequence[tuple[int, int]]]]]
+    ] = (),
 ) -> PoolManifest:
     """Build a 1-storage, 1-pool Stage-3 ``PoolManifest`` for packed staging.
 
     Each row of ``staging_tensor`` holds every cache array's page for one
     logical block back-to-back in ``int8`` block-major layout, so Raiden moves
     one contiguous DMA per page instead of one per layer array.
+
+    ``layer_pools`` (``(tag, ((offset, size), ...))`` per layer) replaces
+    the single whole-row pool by one pool per layer over the same storage,
+    whose live regions are that layer's pages in the row
+    (`tags.packed_layer_tag`).
+
+    ``extra_slots`` (``(tensor, layer_pools)`` per further staging slot,
+    `tags.packed_slot_tag`) adds that slot's pools: over its own storage, a
+    tensor shaped like ``staging_tensor``, or with ``None`` as aliases of
+    storage 0 (a destination receiving every slot into one buffer).
     """
     from vllm_torchtpu.offload.raiden_staging import (
         STAGING_LANES,
@@ -2025,27 +2372,74 @@ def build_packed_pool_manifest(
             f"Packed staging nbytes {nbytes} != "
             f"staging_rows * row_bytes ({staging_rows * row_bytes})"
         )
-    pool = PoolEntry(
-        tag=tag,
-        layer_name=layer_name,
-        storage_index=0,
-        base_offset_bytes=0,
-        block_stride_bytes=row_bytes,
-        num_blocks=staging_rows,
-        regions=(
-            RegionSpec(
-                name="page",
-                offset_bytes=0,
-                stride_bytes=row_bytes,
-                unit_bytes=row_bytes,
-                num_units=1,
-                units_per_stride=1,
-            ),
-        ),
-        dtype_tag=_dtype_tag(staging_tensor),
-    )
+    whole_row = ((0, row_bytes),)
+    storages = [staging_tensor]
+    specs: list[tuple[str, Any, int, int]] = [
+        (spec_tag, spans, 0, staging_rows)
+        for spec_tag, spans in (list(layer_pools) if layer_pools else [(tag, whole_row)])
+    ]
+    for slot_tensor, slot_pools in extra_slots:
+        storage_index, slot_rows = 0, staging_rows
+        if slot_tensor is not None:
+            slot_shape = tuple(int(dim) for dim in slot_tensor.shape)
+            if (
+                len(slot_shape) != 3
+                or slot_shape[0] <= 0
+                or slot_shape[1:] != expected_shape[1:]
+                or _element_size(slot_tensor) != 1
+            ):
+                raise ManifestError(
+                    f"Packed staging slot tensor shape {slot_shape} is not "
+                    f"int8 (rows, {expected_shape[1]}, {expected_shape[2]})"
+                )
+            storage_index, slot_rows = len(storages), slot_shape[0]
+            storages.append(slot_tensor)
+        if not slot_pools:
+            raise ManifestError("a packed staging slot needs its layer pools")
+        specs.extend(
+            (spec_tag, spans, storage_index, slot_rows)
+            for spec_tag, spans in slot_pools
+        )
+    tags = [spec_tag for spec_tag, _, _, _ in specs]
+    if len(set(tags)) != len(tags):
+        raise ManifestError(f"packed pool tags repeat: {tags}")
+    pools = []
+    for pool_tag, spans, storage_index, pool_rows in specs:
+        ordered = sorted((int(off), int(size)) for off, size in spans)
+        if not ordered:
+            raise ManifestError(f"packed pool {pool_tag!r} has no live region")
+        end = 0
+        for off, size in ordered:
+            if size <= 0 or off < end or off + size > row_bytes:
+                raise ManifestError(
+                    f"packed pool {pool_tag!r} region ({off}, {size}) overlaps "
+                    f"or leaves a {row_bytes}-byte row"
+                )
+            end = off + size
+        pools.append(
+            PoolEntry(
+                tag=pool_tag,
+                layer_name=layer_name,
+                storage_index=storage_index,
+                base_offset_bytes=0,
+                block_stride_bytes=row_bytes,
+                num_blocks=pool_rows,
+                regions=tuple(
+                    RegionSpec(
+                        name="page" if len(ordered) == 1 else f"page{i}",
+                        offset_bytes=off,
+                        stride_bytes=row_bytes,
+                        unit_bytes=size,
+                        num_units=1,
+                        units_per_stride=1,
+                    )
+                    for i, (off, size) in enumerate(ordered)
+                ),
+                dtype_tag=_dtype_tag(staging_tensor),
+            )
+        )
     return PoolManifest(
         binding=BINDING_PRIVATE_TYPED,
-        storages=[staging_tensor],
-        pools=[pool],
+        storages=storages,
+        pools=pools,
     )

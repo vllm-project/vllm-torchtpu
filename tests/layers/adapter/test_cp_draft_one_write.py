@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """One-op context K/V write of every DSpark draft layer under DCP
-(`cp_draft_attention.write_layers_op`, TPU_MINIMAX_M3_DSPARK_ONE_KV_WRITE)."""
+(`cp_draft_attention.write_layers_op`, dspark_one_kv_write)."""
 
 from types import SimpleNamespace
 
@@ -22,6 +22,7 @@ import pytest
 import torch
 
 from vllm_torchtpu.layers.adapter import cp_draft_attention as cda
+from vllm_torchtpu.models.minimax_m3.experimental import plan as model_plan
 
 PAGE = 128
 HEAD_DIM = 128
@@ -96,6 +97,7 @@ def _model(dspark, layers, hidden, seen):
             num_kv_heads=1,
             head_size=HEAD_DIM,
             write_sharded_draft_kv=write,
+            kernel_block_tables=lambda md: None,
         )
         attn.attn = SimpleNamespace(
             impl=impl,
@@ -125,12 +127,9 @@ def _model(dspark, layers, hidden, seen):
 def test_model_one_write_matches_per_layer(monkeypatch, enabled):
     """`store_context_kv` with the all-layer op hands the op each layer's K/V
     exactly as the per-layer path writes it; env off keeps the per-layer path."""
-    from vllm_torchtpu import envs
-    from vllm_torchtpu.models.minimax_m3 import dspark
+    from vllm_torchtpu.models.minimax_m3.experimental import dspark
 
-    monkeypatch.setattr(
-        envs, "TPU_MINIMAX_M3_DSPARK_ONE_KV_WRITE", enabled, raising=False
-    )
+    model_plan.pin_value("dspark_one_kv_write", enabled, monkeypatch)
     monkeypatch.setattr(dspark, "get_tensor_model_parallel_world_size", lambda: 1)
     torch.manual_seed(0)
     hidden, num_tokens, layers = 64, 9, 3
@@ -140,7 +139,9 @@ def test_model_one_write_matches_per_layer(monkeypatch, enabled):
         dspark.cp_draft_attention, "write_layers_op", lambda *cfg: ("op", cfg)
     )
 
-    def fake_write_layers(*, keys, values, kv_caches, attn_metadata, dcp_rank, op):
+    def fake_write_layers(
+        *, keys, values, kv_caches, attn_metadata, dcp_rank, op, block_tables=None
+    ):
         seen["op"] = (op, keys.clone(), values.clone())
 
     monkeypatch.setattr(
@@ -217,14 +218,13 @@ def test_write_layers_op_fake_symbolic(dcp, layers):
 
 
 def test_context_kv_cat_matches_per_layer(monkeypatch):
-    """TPU_MINIMAX_M3_DSPARK_CONTEXT_KV_CAT: one matmul against the layers'
+    """dspark_context_kv_cat: one matmul against the layers'
     concatenated K/V columns gives each layer's context K/V exactly."""
-    from vllm_torchtpu import envs
     from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
-    from vllm_torchtpu.models.minimax_m3 import dspark
+    from vllm_torchtpu.models.minimax_m3.experimental import dspark
 
-    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DSPARK_ONE_KV_WRITE", True, raising=False)
-    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DSPARK_CONTEXT_KV_CAT", True, raising=False)
+    model_plan.pin_value("dspark_one_kv_write", True, monkeypatch)
+    model_plan.pin_value("dspark_context_kv_cat", True, monkeypatch)
     monkeypatch.setattr(
         dspark.cp_draft_attention, "write_layers_op", lambda *cfg: ("op", cfg)
     )

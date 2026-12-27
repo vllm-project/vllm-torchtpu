@@ -33,44 +33,46 @@ import os
 import sys
 import tempfile
 
+from minimax_knob_env import environ  # noqa: E402  (scripts/)
+
 PRESETS = {
     # c16 reference (cmd_c16.txt) + launch_1120 _PFPORT + _GAP's MSA levers.
     "c16": {
         "TPU_TIGHT_VMEM": "1",
-        "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_KERNEL": "1",
-        "TPU_MINIMAX_M3_INDEXER_LARGE_PAGES_PER_STEP": "64",
-        "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": "noclamp+defer",
-        "TPU_MINIMAX_M3_INDEX_FOLD_OPT": "gather+compose",
-        "TPU_MINIMAX_M3_MSA_PREFILL_BLOCK_Q": "32",
-        "TPU_MINIMAX_M3_MSA_PREFILL_PAGES_PER_STEP": "32",
-        "TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE": "512",
-        "TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE_TILE_PAGES": "64",
-        "TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT": "packed",
-        "TPU_MINIMAX_M3_MSA_PREFILL_WIDTHS": "2/4/6/8/12/16/20/24",
-        "TPU_MINIMAX_M3_MSA_MAX_FREE": "1",
-        "TPU_MINIMAX_M3_MSA_MXU_MASK": "1",
+        "msa_decode_work_list_kernel": "1",
+        "indexer_large_pages_per_step": "64",
+        "indexer_decode_opt": "noclamp+defer",
+        "index_fold_opt": "gather+compose",
+        "msa_prefill_block_q": "32",
+        "msa_prefill_pages_per_step": "32",
+        "msa_prefill_page_cache": "512",
+        "msa_prefill_page_cache_tile_pages": "64",
+        "msa_page_cache_sort": "packed",
+        "msa_prefill_widths": "2/4/6/8/12/16/20/24",
+        "msa_max_free": "1",
+        "msa_mxu_mask": "1",
     },
     # c64 reference (cmd_c64.txt) without its lossy qk8 (bench_kv4_msa's env).
     "c64": {
         "TPU_TIGHT_VMEM": "1",
-        "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_KERNEL": "1",
-        "TPU_MINIMAX_M3_MSA_DECODE_ONE_CALL": "1",
-        "TPU_MINIMAX_M3_INDEXER_LARGE_PAGES_PER_STEP": "64",
-        "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": "noclamp+defer",
-        "TPU_MINIMAX_M3_INDEX_FOLD_OPT": "gather+compose",
-        "TPU_MINIMAX_M3_MSA_PREFILL_BLOCK_Q": "32",
-        "TPU_MINIMAX_M3_MSA_PREFILL_PAGES_PER_STEP": "16",
-        "TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE": "512",
-        "TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE_TILE_PAGES": "192",
-        "TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT": "packed",
-        "TPU_MINIMAX_M3_MSA_PREFILL_WIDTHS": "2/4/6/8/12",
+        "msa_decode_work_list_kernel": "1",
+        "msa_decode_one_call": "1",
+        "indexer_large_pages_per_step": "64",
+        "indexer_decode_opt": "noclamp+defer",
+        "index_fold_opt": "gather+compose",
+        "msa_prefill_block_q": "32",
+        "msa_prefill_pages_per_step": "16",
+        "msa_prefill_page_cache": "512",
+        "msa_prefill_page_cache_tile_pages": "192",
+        "msa_page_cache_sort": "packed",
+        "msa_prefill_widths": "2/4/6/8/12",
     },
 }
 # The c16 int4 config of launch_1120 --kv4 (c48's 4-bit prefill tiles).
 PRESETS["c16kv4"] = dict(
     PRESETS["c16"],
-    TPU_MINIMAX_M3_MSA_PREFILL_BLOCK_Q="16",
-    TPU_MINIMAX_M3_MSA_PREFILL_ADAPTIVE="30:8:64:48:2.4.6.8.12.16.20.24.32.40",
+    msa_prefill_block_q="16",
+    msa_prefill_adaptive="30:8:64:48:2.4.6.8.12.16.20.24.32.40",
 )
 
 
@@ -90,7 +92,7 @@ def _parse():
     p.add_argument("--xprof", default="", help="trace dir (per-op sums)")
     p.add_argument(
         "--fix-env",
-        default="TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q=1024",
+        default="kv4_indexer_large_block_q=1024",
         help="env of --kv int4fix (int4's caches, set while tracing)",
     )
     p.add_argument("--smoke", action="store_true")
@@ -99,10 +101,10 @@ def _parse():
 
 ARGS = _parse()
 for _k, _v in PRESETS[ARGS.preset].items():
-    os.environ[_k] = _v
+    environ[_k] = _v
 for _item in filter(None, ARGS.env.split(",")):
     _k, _v = _item.split("=", 1)
-    os.environ[_k] = _v
+    environ[_k] = _v
 
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
@@ -111,7 +113,7 @@ import numpy as np  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench_kv4_msa as base  # noqa: E402
 
-from vllm_torchtpu.models.minimax_m3.kernels import (  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import (  # noqa: E402
     msa_attention_lse,
     msa_dcp,
     msa_fp4,
@@ -171,10 +173,10 @@ def main():
     interpret = args.smoke
     if args.large_bq:
         msa_indexer.DEFAULT_LARGE_BLOCK_Q = args.large_bq
-    if os.environ.get("TPU_MINIMAX_M3_MSA_MAX_FREE") == "1":
+    if environ.get("msa_max_free") == "1":
         # Random q / k: every score is far below the bound.
         msa_attention_lse.configure_max_free(
-            10.0, mxu_mask=os.environ.get("TPU_MINIMAX_M3_MSA_MXU_MASK") == "1"
+            10.0, mxu_mask=environ.get("msa_mxu_mask") == "1"
         )
     label = args.label or args.preset
     ctx = tuple(int(x) for x in args.ctx.split(":"))
@@ -200,9 +202,9 @@ def main():
                 for item in filter(None, args.fix_env.split(",")):
                     key, val = item.split("=", 1)
                     if fix:
-                        os.environ[key] = val
+                        environ[key] = val
                     else:
-                        os.environ.pop(key, None)
+                        environ.pop(key, None)
                 caches = base.build_caches(kv, num_pages, g, np.random.default_rng(7 + T))
                 qq = msa_fp4.rotate_queries(q) if kv != "fp8" else q
                 res = {}

@@ -40,7 +40,7 @@ def _act(g, fs, act):
 
 
 def _kernel(hit_ref, nhit_ref, x_ref, gw_hbm, w1_hbm, s1_hbm, w2_hbm, s2_hbm, out_ref,
-            w1v, s1v, w2v, s2v, gwv, acc, sem, *, slots, fs, act):
+            w1v, s1v, w2v, s2v, gwv, acc, sem, *, slots, fs, act, gw_ones=False, rt=None):
     k = x_ref.shape[1]
     n = w2_hbm.shape[2]
     nh = nhit_ref[0]
@@ -49,11 +49,13 @@ def _kernel(hit_ref, nhit_ref, x_ref, gw_hbm, w1_hbm, s1_hbm, w2_hbm, s2_hbm, ou
     def copies(t):
         slot = t % slots
         e = hit_ref[t]
-        return (pltpu.make_async_copy(w1_hbm.at[e], w1v.at[slot], sem.at[slot, 0]),
-                pltpu.make_async_copy(s1_hbm.at[e], s1v.at[slot], sem.at[slot, 1]),
-                pltpu.make_async_copy(w2_hbm.at[e], w2v.at[slot], sem.at[slot, 2]),
-                pltpu.make_async_copy(s2_hbm.at[e], s2v.at[slot], sem.at[slot, 3]),
-                pltpu.make_async_copy(gw_hbm.at[e], gwv.at[slot], sem.at[slot, 4]))
+        weights = (pltpu.make_async_copy(w1_hbm.at[e], w1v.at[slot], sem.at[slot, 0]),
+                   pltpu.make_async_copy(s1_hbm.at[e], s1v.at[slot], sem.at[slot, 1]),
+                   pltpu.make_async_copy(w2_hbm.at[e], w2v.at[slot], sem.at[slot, 2]),
+                   pltpu.make_async_copy(s2_hbm.at[e], s2v.at[slot], sem.at[slot, 3]))
+        if gw_ones:
+            return weights
+        return (*weights, pltpu.make_async_copy(gw_hbm.at[e], gwv.at[slot], sem.at[slot, 4]))
 
     for i in range(slots - 1):
         @pl.when(i < nh)
@@ -61,7 +63,7 @@ def _kernel(hit_ref, nhit_ref, x_ref, gw_hbm, w1_hbm, s1_hbm, w2_hbm, s2_hbm, ou
             for c in copies(i):
                 c.start()
 
-    x = x_ref[...]
+    x = x_ref[...] if rt is None else None  # the row-tiled path reads x_ref per tile
 
     def body(t, carry):
         @pl.when(t + slots - 1 < nh)
@@ -71,6 +73,10 @@ def _kernel(hit_ref, nhit_ref, x_ref, gw_hbm, w1_hbm, s1_hbm, w2_hbm, s2_hbm, ou
         for c in copies(t):
             c.wait()
         slot = t % slots
+        if rt is not None:
+            _rows_tiled(x_ref, w1v.at[slot], s1v.at[slot], w2v.at[slot], s2v.at[slot], acc, k=k, fs=fs, act=act,
+                        rt=rt)
+            return carry
         w1 = w1v.at[slot]
         s1 = s1v.at[slot]
         g = jnp.zeros((x.shape[0], 2 * fs), jnp.float32)
@@ -79,7 +85,10 @@ def _kernel(hit_ref, nhit_ref, x_ref, gw_hbm, w1_hbm, s1_hbm, w2_hbm, s2_hbm, ou
                              preferred_element_type=jnp.float32)
             g = g + blk * s1[kb:kb + 1, :]
         h = _act(g, fs, act)
-        h = (h * gwv[slot][:, 0:1]).astype(x.dtype)
+        if gw_ones:
+            h = h.astype(x.dtype)
+        else:
+            h = (h * gwv[slot][:, 0:1]).astype(x.dtype)
         w2 = w2v.at[slot]
         s2 = s2v.at[slot]
         for kb in range(fs // QB):
@@ -89,19 +98,58 @@ def _kernel(hit_ref, nhit_ref, x_ref, gw_hbm, w1_hbm, s1_hbm, w2_hbm, s2_hbm, ou
         return carry
 
     lax.fori_loop(0, nh, body, 0)
-    out_ref[...] = acc[...].astype(out_ref.dtype)
+    if rt is None:
+        out_ref[...] = acc[...].astype(out_ref.dtype)
+        return
+
+    def store(r, c):
+        r0 = pl.multiple_of(r * rt, rt)
+        out_ref[pl.ds(r0, rt), :] = acc[pl.ds(r0, rt), :].astype(out_ref.dtype)
+        return c
+
+    lax.fori_loop(0, x_ref.shape[0] // rt, store, 0)
 
 
-def tp_dense_moe(x, gw, w1, s1, w2, s2, hit, nhit, *, slots=3, act="silu", interpret=False):
+def _rows_tiled(x_ref, w1, s1, w2, s2, acc, *, k, fs, act, rt):
+    """gw_ones, one slot, rt rows at a time: acc[rows] += act(x[rows] @ w1) @ w2. The weights stay in their VMEM
+    slot (streamed once); only the f32 temporaries shrink from [Mp, *] to [rt, *]. Rows are independent, so each
+    row's products and accumulation order are the untiled ones."""
+
+    def rows(r, c):
+        r0 = pl.multiple_of(r * rt, rt)
+        x = x_ref[pl.ds(r0, rt), :]
+        g = jnp.zeros((rt, 2 * fs), jnp.float32)
+        for kb in range(k // QB):
+            blk = jnp.matmul(x[:, kb * QB:(kb + 1) * QB], w1[kb * QB:(kb + 1) * QB, :].astype(jnp.float8_e4m3fn),
+                             preferred_element_type=jnp.float32)
+            g = g + blk * s1[kb:kb + 1, :]
+        h = _act(g, fs, act).astype(x.dtype)
+        for kb in range(fs // QB):
+            blk = jnp.matmul(h[:, kb * QB:(kb + 1) * QB], w2[kb * QB:(kb + 1) * QB, :].astype(jnp.float8_e4m3fn),
+                             preferred_element_type=jnp.float32)
+            acc[pl.ds(r0, rt), :] += blk * s2[kb:kb + 1, :]
+        return c
+
+    lax.fori_loop(0, x_ref.shape[0] // rt, rows, 0)
+
+
+def tp_dense_moe(x, gw, w1, s1, w2, s2, hit, nhit, *, slots=3, act="silu", gw_ones=False, row_tile=None,
+                 interpret=False):
     """x [Mp,K] bf16; gw [E,Mp,128] f32 (lane-replicated); w1 [E,K,2Fs] fp4; s1 [E,K/128,2Fs] f32;
-    w2 [E,Fs,N] fp4; s2 [E,Fs/128,N] f32; hit int32[E] (first nhit valid); nhit int32[1]."""
+    w2 [E,Fs,N] fp4; s2 [E,Fs/128,N] f32; hit int32[E] (first nhit valid); nhit int32[1].
+    gw_ones: every routing weight is 1 (a dense MLP split into F-slices, `dense_mlp`): gw is not read (pass any
+    [*, Mp, 128] f32 array) and h is not scaled; the same bits as gw = ones.
+    row_tile (gw_ones only): compute rt rows at a time against the resident weight slot, so the f32 temporaries are
+    [rt, *] instead of [Mp, *] (large Mp); None or >= Mp = untiled."""
     mp, k = x.shape
+    rt = row_tile if (gw_ones and row_tile and row_tile < mp) else None
+    assert rt is None or mp % rt == 0, (mp, rt)
     e, _, f2 = w1.shape
     fs = f2 // 2
     n = w2.shape[2]
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vm = pl.BlockSpec(memory_space=pltpu.VMEM)
-    kern = functools.partial(_kernel, slots=slots, fs=fs, act=act)
+    kern = functools.partial(_kernel, slots=slots, fs=fs, act=act, gw_ones=gw_ones, rt=rt)
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     return pl.pallas_call(
         kern, **extra,
@@ -115,12 +163,12 @@ def tp_dense_moe(x, gw, w1, s1, w2, s2, hit, nhit, *, slots=3, act="silu", inter
                 pltpu.VMEM((slots, k // QB, f2), jnp.float32),
                 pltpu.VMEM((slots, fs, n), w2.dtype),
                 pltpu.VMEM((slots, fs // QB, n), jnp.float32),
-                pltpu.VMEM((slots, mp, 128), jnp.float32),
+                pltpu.VMEM((slots, 8 if gw_ones else mp, 128), jnp.float32),
                 pltpu.VMEM((mp, n), jnp.float32),
                 pltpu.SemaphoreType.DMA((slots, 5)),
             ]),
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=48 << 20),
-        name=f"tp_dense_moe-e{e}-m{mp}-fs{fs}",
+        name=f"tp_dense_moe{'_ones' if gw_ones else ''}-e{e}-m{mp}-fs{fs}{f'-rt{rt}' if rt else ''}",
     )(hit, nhit, x, gw, w1, s1, w2, s2)
 
 

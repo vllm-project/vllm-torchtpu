@@ -463,6 +463,18 @@ def _patch_vllm_compile_all_ranges() -> None:
             return None
         if nodes <= 0 or world_size % nodes:
             return None
+        # Pipeline stages trace different layers, so no rank of another
+        # stage ever saves an artifact this rank can replay: splitting with
+        # them makes every range this rank does not own wait the whole
+        # TPU_PRECOMPILE_PEER_WAIT_S and then compile it anyway.
+        try:
+            from vllm.distributed.parallel_state import get_pp_group
+
+            pp_size = get_pp_group().world_size
+        except Exception:
+            pp_size = 1
+        if pp_size > 1:
+            return None
         count = world_size // nodes
         if count <= 1 or not 0 <= slot < count:
             return None
@@ -607,6 +619,10 @@ def _patch_vllm_compile_all_ranges() -> None:
 
         to_compile, to_hand_over = [], []
         for backend in backends:
+            # TPU_HOST_PIECEWISE_SHAPE_CACHE: drop dispatch caches filled by
+            # the trace-only warmup forwards, so no placeholder runnable is
+            # dispatched to once serving starts.
+            _clear_piecewise_dispatch_cache(backend)
             for range_entry in backend.range_entries.values():
                 mode = getattr(range_entry, "_tpu_deferred", None)
                 if mode is None:
@@ -749,6 +765,15 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
     patch_executor_for_pp_handoff(kwargs.get("vllm_config"))
     patch_engine_core_for_pp_chunks(kwargs.get("vllm_config"))
     patch_engine_core_for_lazy_push(kwargs.get("vllm_config"))
+    # No-op unless additional_config["host_trace"]; wraps whatever step
+    # methods the patches above installed.
+    from vllm_torchtpu.tracing.host_trace_hooks import install_engine_core
+
+    install_engine_core(kwargs.get("vllm_config"), kwargs.get("dp_rank", 0))
+    # No-op unless additional_config["engine_gc"].
+    from vllm_torchtpu.core.engine_gc import install as install_engine_gc
+
+    install_engine_gc(kwargs.get("vllm_config"))
 
     from vllm.v1.engine.core import EngineCoreProc
 
@@ -1623,6 +1648,18 @@ def _patch_vllm_piecewise_backend() -> None:
     if getattr(original_call, "_tpu_piecewise_backend_patch", False):
         return
 
+    from vllm_torchtpu import envs
+
+    if envs.TPU_HOST_PIECEWISE_SHAPE_CACHE:
+        cached_call = _piecewise_cached_call(torch)
+        cached_call._tpu_piecewise_backend_patch = True
+        PiecewiseBackend.__call__ = cached_call
+        logger.info(
+            "Applied TPU patch: piecewise backend dispatch with a per-shape "
+            "range cache (TPU_HOST_PIECEWISE_SHAPE_CACHE)."
+        )
+        return
+
     def patched_call(self, *args, **kwargs):
         if self.sym_shape_indices:
             runtime_shape = args[self.sym_shape_indices[0]]
@@ -1670,6 +1707,91 @@ def _patch_vllm_piecewise_backend() -> None:
     patched_call._tpu_piecewise_backend_patch = True
     PiecewiseBackend.__call__ = patched_call
     logger.info("Applied TPU patch: PiecewiseBackend tensor-dim-0 bucket dispatch.")
+
+
+def _clear_piecewise_dispatch_cache(backend) -> None:
+    """Forget `_piecewise_cached_call`'s cached range entries of `backend`."""
+    for attr in ("_tpu_shape_cache", "_tpu_static_entry"):
+        if attr in backend.__dict__:
+            delattr(backend, attr)
+
+
+def _piecewise_cached_call(torch):
+    """`_patch_vllm_piecewise_backend`'s dispatch with its range lookups
+    cached (TPU_HOST_PIECEWISE_SHAPE_CACHE): per runtime token count, the
+    range entry it resolved to, and the position of the first tensor
+    argument. Only compiled entries that are not deferred
+    (TPU_PRECOMPILE_TRACE_FIRST placeholders) are cached, and compile_deferred
+    clears the caches (`_clear_piecewise_dispatch_cache`)."""
+
+    def usable(entry) -> bool:
+        return (
+            entry is not None
+            and entry.compiled
+            and entry.runnable is not None
+            and getattr(entry, "_tpu_deferred", None) is None
+        )
+
+    def checked(entry):
+        assert entry.compiled, (
+            "All ranges should be compiled or loaded up front in "
+            "PiecewiseBackend.__init__. "
+            f"range_entry={entry.compile_range}"
+        )
+        return entry
+
+    def by_shape(self, runtime_shape):
+        cache = self.__dict__.get("_tpu_shape_cache")
+        if cache is None:
+            cache = self._tpu_shape_cache = {}
+        entry = cache.get(runtime_shape)
+        if usable(entry):
+            return entry
+        entry = self._find_range_for_shape(runtime_shape)
+        assert entry is not None, (
+            f"Shape: {runtime_shape} out of considered ranges: {self.compile_ranges}"
+        )
+        checked(entry)
+        if usable(entry):
+            cache[runtime_shape] = entry
+        return entry
+
+    def static(self):
+        entry = self.__dict__.get("_tpu_static_entry")
+        if usable(entry):
+            return entry
+        compiled_entries = [re for re in self.range_entries.values() if re.compiled]
+        assert len(compiled_entries) == 1, (
+            f"Expected exactly one compiled range_entry for static shape "
+            f"compilation, but found {len(compiled_entries)}"
+        )
+        entry = checked(compiled_entries[0])
+        if usable(entry):
+            self._tpu_static_entry = entry
+        return entry
+
+    def first_tensor_index(self, args):
+        idx = self.__dict__.get("_tpu_first_tensor_arg_idx")
+        if idx is not None and idx < len(args) and isinstance(args[idx], torch.Tensor):
+            return idx
+        idx = next((i for i, x in enumerate(args) if isinstance(x, torch.Tensor)), None)
+        if idx is not None:
+            self._tpu_first_tensor_arg_idx = idx
+        return idx
+
+    def cached_call(self, *args, **kwargs):
+        if self.sym_shape_indices:
+            entry = by_shape(self, args[self.sym_shape_indices[0]])
+        elif len(self.range_entries) > 1 or (
+            self.compile_sizes and len(self.compile_sizes) > 1
+        ):
+            idx = first_tensor_index(self, args)
+            entry = static(self) if idx is None else by_shape(self, args[idx].shape[0])
+        else:
+            entry = static(self)
+        return entry.runnable(*args, **kwargs)
+
+    return cached_call
 
 
 def _patch_vllm_compile_prefix_isolation() -> None:
@@ -2113,12 +2235,9 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
         # TPU_VOCAB_EMBED_REPLICATED (layers/adapter/replicated_embedding.py).
         full = self._buffers.get("tpu_replicated_weight")
         if full is not None:
-            # Ids outside the table (padding sentinels) give a zero row, as
-            # the masked vocab-parallel lookup below does.
-            vocab = full.shape[0]
-            outside = (input_ < 0) | (input_ >= vocab)
-            rows = torch.nn.functional.embedding(input_.clamp(0, vocab - 1), full)
-            return rows.masked_fill_(outside.unsqueeze(-1), 0)
+            from vllm_torchtpu.layers.adapter import replicated_embedding
+
+            return replicated_embedding.lookup(full, input_)
         input_mask = None
         if self.tp_size > 1:
             masked_input, input_mask = vpe.get_masked_input_and_mask(
@@ -2147,6 +2266,14 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
                     self.shard_indices.added_vocab_end_index,
                 ),
             )
+            # Out-of-shard ids would all look up local row 0, and a gather that
+            # repeats one row runs several times slower than one over distinct
+            # rows. Point each at its own position's row instead: the rows are
+            # zeroed below either way.
+            spread = torch.arange(
+                input_.numel(), dtype=masked_input.dtype, device=input_.device
+            ).view_as(input_) % self.num_embeddings_per_partition
+            masked_input = torch.where(input_mask, spread, masked_input)
         else:
             masked_input = input_
         output_parallel = self.quant_method.embedding(self, masked_input)

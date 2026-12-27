@@ -48,3 +48,29 @@ def test_embedding_matches_index_select(rows, reqs, dtype):
         assert a.dtype == b.dtype and a.shape == b.shape
         # Value-exact (NaN payloads may change in this CPU float32 detour).
         torch.testing.assert_close(a, b, rtol=0, atol=0, equal_nan=True)
+
+
+def test_prebuilt_op_traces_under_dynamo():
+    """The traced verify reads the op built in `load_model`
+    (`_SPEC_ROW_GATHER_OP`): Dynamo fullgraph on meta tensors, no jax_op built
+    inside the trace (served boot j-a19c1241 died building it there)."""
+    pytest.importorskip("torch_tpu")
+    import torch
+
+    from vllm_torchtpu.runner import tpu_runner as R
+
+    op = R._spec_row_gather_op()
+    R._SPEC_ROW_GATHER_OP = op
+    try:
+        def fn(logits, b, t):
+            bonus, target = R._SPEC_ROW_GATHER_OP(logits, b, t)
+            return bonus + 1, target + 1
+
+        torch._dynamo.reset()
+        logits = torch.empty((24, 4096), dtype=torch.bfloat16, device="meta")
+        b = torch.zeros((3,), dtype=torch.int32, device="meta")
+        t = torch.zeros((21,), dtype=torch.int32, device="meta")
+        bonus, target = torch.compile(fn, backend="eager", fullgraph=True)(logits, b, t)
+        assert bonus.shape == (3, 4096) and target.shape == (21, 4096)
+    finally:
+        R._SPEC_ROW_GATHER_OP = None

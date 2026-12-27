@@ -96,7 +96,7 @@ def test_index_split_exchange_matches_gather(interpret, dcp):
     candidates give what the all-gathers and their selections gave. The path
     takes them with one index head per rank replicated over its DCP group,
     hence one KV head per rank."""
-    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+    from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_dcp
 
     T, D, topk, lanes, kv_heads = 24, 128, 4, N // dcp, 1
     rng = np.random.default_rng(dcp)

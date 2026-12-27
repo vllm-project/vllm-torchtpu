@@ -40,25 +40,26 @@ import argparse
 import functools
 import hashlib
 import json
-import os
 import statistics
 import time
+
+from minimax_knob_env import environ  # noqa: E402  (scripts/)
 
 SERVED_ENV = {
     # Both concs (reference commands + the gap round's max-free softmax).
     "common": {
-        "TPU_MINIMAX_M3_INDEXER_LARGE_PAGES_PER_STEP": "64",
-        "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": "noclamp+defer",
-        "TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT": "packed",
-        "TPU_MINIMAX_M3_MSA_MAX_FREE": "1",
-        "TPU_MINIMAX_M3_MSA_MXU_MASK": "1",
+        "indexer_large_pages_per_step": "64",
+        "indexer_decode_opt": "noclamp+defer",
+        "msa_page_cache_sort": "packed",
+        "msa_max_free": "1",
+        "msa_mxu_mask": "1",
     },
     48: {},
     64: {
         "TPU_TIGHT_VMEM": "1",
-        "TPU_MINIMAX_M3_MSA_DECODE_ONE_CALL": "1",
-        "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_KERNEL": "1",
-        "TPU_MINIMAX_M3_INDEX_FOLD_OPT": "gather+compose",
+        "msa_decode_one_call": "1",
+        "msa_decode_work_list_kernel": "1",
+        "index_fold_opt": "gather+compose",
     },
 }
 
@@ -105,10 +106,10 @@ def _parse():
 
 ARGS = _parse()
 for _k, _v in {**SERVED_ENV["common"], **SERVED_ENV[ARGS.conc]}.items():
-    os.environ.setdefault(_k, _v)
+    environ.setdefault(_k, _v)
 for _item in filter(None, ARGS.env.split(",")):
     _k, _v = _item.split("=", 1)
-    os.environ[_k] = _v
+    environ[_k] = _v
 
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
@@ -116,7 +117,7 @@ import numpy as np  # noqa: E402
 from jax.sharding import Mesh, NamedSharding  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
-from vllm_torchtpu.models.minimax_m3.kernels import (  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import (  # noqa: E402
     msa,
     msa_dcp,
     msa_dcp_fused,
@@ -649,15 +650,15 @@ def comp_main(args, dcp, g, ctx, interpret):
         }
         row = dict(conc=args.conc, tokens=T, keys_per_rank=keys,
                    idx_floor_us=keys * (D // 2 + 4) / HBM * 1e6)  # fmt: skip
-        for wflag in ("TPU_MINIMAX_M3_MSA_FUSED_WRITE_MAX_TOKENS",
-                      "TPU_MINIMAX_M3_MSA_WRITE_RUNS_IN_KERNEL_MAX_TOKENS"):  # fmt: skip
-            if os.environ.get(wflag, "0") == "0":
+        for wflag in ("msa_fused_write_max_tokens",
+                      "msa_write_runs_in_kernel_max_tokens"):  # fmt: skip
+            if environ.get(wflag, "0") == "0":
                 continue
             # Bitwise check of the write path with the flag against without.
-            flag = os.environ[wflag]
+            flag = environ[wflag]
             outs_w = []
             for val in ("0", flag):
-                os.environ[wflag] = val
+                environ[wflag] = val
                 fw = jax.jit(lambda kv, idx, sc: msa_dcp.msa_write_dcp(
                     kk, kk * 0.5, ik, kv, idx, sl, tb, cu, rank=rank, dcp=dcp,
                     scale_cache=sc, interpret=interpret))  # fmt: skip
@@ -724,7 +725,7 @@ def main():
     mesh = Mesh(np.asarray(_group(dcp)), (AXIS,))
     print(f"conc {args.conc} dcp {dcp} g {g} devices {list(mesh.devices)}", flush=True)
     print(
-        "env", {k: v for k, v in os.environ.items() if k.startswith("TPU_")}, flush=True
+        "env", {k: v for k, v in environ.items() if k.startswith("TPU_")}, flush=True
     )
     sh, rep = NamedSharding(mesh, P(AXIS)), NamedSharding(mesh, P())
     results = []

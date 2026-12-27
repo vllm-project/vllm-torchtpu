@@ -791,3 +791,50 @@ def test_the_hand_off_always_carries_hidden_states_and_residual(monkeypatch):
         )
     with pytest.raises(ValueError, match="depth of at least 1"):
         pp_ring.PPRing(torch.device("cpu"), MAX_ROWS, _template(False), depth=0)
+
+
+def test_the_hbm_reserve_counts_only_the_buffers_each_stage_holds():
+    row = HIDDEN * torch.float32.itemsize
+    side_row = SIDE_WIDTH * torch.int32.itemsize
+    zero_rows = sum(BUCKETS)
+    template = _template(True)
+    outgoing = (3 + 1) * MAX_ROWS * (row + side_row)
+    landing = 7 * MAX_ROWS * row
+    zero = zero_rows * row
+
+    def reserve(**place):
+        return pp_ring.hbm_reserve_bytes(MAX_ROWS, template, 3, zero_rows, **place)
+
+    # a middle stage receives and sends
+    assert reserve() == outgoing + landing + zero
+    # the first stage posts no receives and builds no zero residual
+    assert reserve(first=True) == outgoing
+    # the last stage sends nothing
+    assert reserve(last=True) == landing + zero
+    # a stage that is both (no pipeline) holds nothing
+    assert reserve(first=True, last=True) == 0
+
+
+def test_the_first_stage_receives_nothing_and_the_last_sends_nothing(monkeypatch):
+    _, rings = _build(monkeypatch, stages=3)
+    first, last = rings[0, 0], rings[2, 0]
+    first.begin_step([8])
+    assert first.start_forward(8) is None
+    # no landing buffer and no zero residual on the first stage
+    assert first.posted_through == 0 and not first._posted
+    assert not first._zero_residuals
+    # the last stage queues its fence alone, holding no outgoing tensors
+    queued = []
+    real_queue = last._queue_send
+    monkeypatch.setattr(
+        last,
+        "_queue_send",
+        lambda transfer, outgoing, fence: (
+            queued.append(outgoing),
+            real_queue(transfer, outgoing, fence),
+        ),
+    )
+    last.start_forward(8)
+    last.end_forward(None, 8)
+    assert queued == [()]
+    last.close()

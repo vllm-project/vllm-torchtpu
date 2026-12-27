@@ -200,7 +200,7 @@ def _write_kv_layers(
     """`write_kv` of caches of one shape (``keys [L, T, 1, D]``): the token
     layout once, and with two token-heads a word one `write_pairs` call for
     every layer."""
-    from vllm_torchtpu.models.minimax_m3.kernels.msa_write import max_write_runs
+    from vllm_torchtpu.kernels.paged_write_runs import max_write_runs
 
     kv_cache = kv_caches[0]
     num_tokens = keys.shape[1]
@@ -276,7 +276,7 @@ def write_runs_batched(
 ) -> jax.Array:
     """`write_runs` from a single grid step: every run's power-of-two DMA
     pieces are started back to back, then all are waited for."""
-    from vllm_torchtpu.models.minimax_m3.kernels.msa_write import token_runs
+    from vllm_torchtpu.kernels.paged_write_runs import token_runs
 
     num_pages, page_size = kv_cache.shape[:2]
     # A run fits a page and the rows.
@@ -347,7 +347,7 @@ def write_runs(
     """``kv_cache.at[pages, slots].set(rows, mode="drop")`` by DMA: one grid
     step per token run (consecutive tokens taking consecutive slots of one
     page), copying the run's rows from HBM in power-of-two pieces."""
-    from vllm_torchtpu.models.minimax_m3.kernels.msa_write import token_runs
+    from vllm_torchtpu.kernels.paged_write_runs import token_runs
 
     num_pages, page_size = kv_cache.shape[:2]
     # A run fits a page and the rows.
@@ -419,7 +419,7 @@ def write_pairs(
     the run, past what its request has written: cache positions are written in
     order, so no earlier write holds data there.
     """
-    from vllm_torchtpu.models.minimax_m3.kernels.msa_write import token_runs
+    from vllm_torchtpu.kernels.paged_write_runs import token_runs
 
     layers = len(caches)
     cache, rows = caches[0], layer_rows[0]
@@ -1633,16 +1633,21 @@ def write_layers_with_dcp(
     attn_metadata: Any,
     dcp_rank: torch.Tensor,
     op: Any,
+    block_tables: torch.Tensor | None = None,
 ) -> None:
     """`write_with_dcp` of every draft layer (``keys`` ``[L, T, 1, D]``) at
-    once, for layers sharing one attention metadata (`write_layers_op`)."""
+    once, for layers sharing one attention metadata (`write_layers_op`).
+    ``block_tables``: the cache rows of the metadata's block ids
+    (`PallasAttentionBackendImpl.kernel_block_tables`), default as-is."""
     assert keys.shape[2] == 1, keys.shape
+    if block_tables is None:
+        block_tables = attn_metadata.block_tables
     new_caches = op(
         *kv_caches,
         keys,
         values,
         attn_metadata.seq_lens,
-        attn_metadata.block_tables,
+        block_tables,
         attn_metadata.query_start_loc,
         dcp_rank,
     )
@@ -1660,16 +1665,20 @@ def write_with_dcp(
     attn_metadata: Any,
     dcp_rank: torch.Tensor,
     ops: dict[str, Any],
+    block_tables: torch.Tensor | None = None,
 ) -> None:
     """Write the drafter's context K/V (``[T, 1, D]``, own KV head) into the
-    DCP-sharded cache: each rank keeps the tokens of the blocks it holds."""
+    DCP-sharded cache: each rank keeps the tokens of the blocks it holds.
+    ``block_tables``: as `write_layers_with_dcp`."""
     assert key.shape[1] == 1, key.shape
+    if block_tables is None:
+        block_tables = attn_metadata.block_tables
     new_cache = ops["write"](
         kv_cache,
         key,
         value,
         attn_metadata.seq_lens,
-        attn_metadata.block_tables,
+        block_tables,
         attn_metadata.query_start_loc,
         dcp_rank,
     )
@@ -1691,6 +1700,7 @@ def forward_with_dcp(
     v_scale: float | None,
     ops: dict[str, Any],
     pair_meta: torch.Tensor | None = None,
+    block_tables: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """The drafter's attention of its query block (``query [T, H, D]``, own
     heads; ``key``/``value [T, 1, D]``, own KV head) over the window of a
@@ -1698,8 +1708,12 @@ def forward_with_dcp(
     ``pair_meta``: set by `arm_pair_merge`, the partials merge through
     ``ops["pair_merge"]`` (one exchange with the head's other rank), or with
     ``ops["pair_merge_block"]`` the exchange, the block's own attention and
-    the final merge run in one op."""
+    the final merge run in one op. ``block_tables``: as
+    `write_layers_with_dcp`."""
     from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
+
+    if block_tables is None:
+        block_tables = attn_metadata.block_tables
 
     del dcp, kv_head_replicas  # shared layer args (the cache spec uses them)
     # The window's K/V of this rank's KV head are split over `head_group`
@@ -1712,7 +1726,7 @@ def forward_with_dcp(
         q_all,
         kv_cache,
         attn_metadata.seq_lens,
-        attn_metadata.block_tables,
+        block_tables,
         attn_metadata.query_start_loc,
         dcp_rank,
     )

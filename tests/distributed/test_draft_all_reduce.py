@@ -37,7 +37,7 @@ def _route(monkeypatch, body, rows):
     monkeypatch.setattr(par.qar, "all_reduce_v2",
                         lambda x, r, t: calls.append(("qar",)) or x)
     monkeypatch.setattr(par.rh_ar, "all_reduce",
-                        lambda x, r, t, mode, parts, e=False, g=None:
+                        lambda x, r, t, mode, parts, e=False, g=None, xchg=False:
                         calls.append(("rh", mode)) or x)
     monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append(("psum",)) or x)
     monkeypatch.setattr(par, "_qdq", lambda x: calls.append(("qdq",)) or x)
@@ -58,7 +58,7 @@ def _bodies(rh_mode, qar_min=QAR_MIN, qdq_min=0):
     return target, draft
 
 
-@pytest.mark.parametrize("rh_mode", ["i8", "i8rs"])
+@pytest.mark.parametrize("rh_mode", ["i8", "i8rs", "e4m3", "e4m3rs"])
 @pytest.mark.parametrize("rows", ROWS)
 def test_draft_never_takes_int8(monkeypatch, rh_mode, rows):
     _, draft = _bodies(rh_mode)
@@ -99,6 +99,10 @@ def test_quantized_detection():
     assert not par.target_ar_quantized((None, 0, 0, 0, 0, None, tab), "bf16")
     assert par.draft_rh_mode("i8") == "bf16" and par.draft_rh_mode("i8rs") == "bf16"
     assert par.draft_rh_mode("f32") == "f32" and par.draft_rh_mode("bf16") == "bf16"
+    # The fp8 wire (model_plan tp_ar_rh_wire) counts as quantized: the draft
+    # keeps bf16.
+    assert par.target_ar_quantized((None, 0, 0, 0, 0, None, tab), "e4m3")
+    assert par.draft_rh_mode("e4m3") == "bf16" and par.draft_rh_mode("e4m3rs") == "bf16"
 
 
 @pytest.fixture
@@ -130,7 +134,7 @@ def test_dspark_forward_scope_under_dynamo(armed, monkeypatch):
     """MiniMaxM3DSparkModel.forward (the real wrapper) compiled fullgraph:
     its all-reduces take the draft op, a target program compiled beside it
     keeps the target op, and the scope is restored after each call."""
-    dspark = pytest.importorskip("vllm_torchtpu.models.minimax_m3.dspark")
+    dspark = pytest.importorskip("vllm_torchtpu.models.minimax_m3.experimental.dspark")
     base = dspark.MiniMaxM3DSparkModel.__mro__[1]
 
     def backbone(self, input_ids, positions):
@@ -160,7 +164,7 @@ def test_dspark_forward_scope_under_dynamo(armed, monkeypatch):
 
 
 def test_dspark_forward_restores_scope_on_error(armed, monkeypatch):
-    dspark = pytest.importorskip("vllm_torchtpu.models.minimax_m3.dspark")
+    dspark = pytest.importorskip("vllm_torchtpu.models.minimax_m3.experimental.dspark")
     base = dspark.MiniMaxM3DSparkModel.__mro__[1]
 
     def boom(self, *a, **k):

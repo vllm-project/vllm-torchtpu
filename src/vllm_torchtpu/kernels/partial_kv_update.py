@@ -52,6 +52,10 @@ unfamiliar shape check the buffer assignment: the parameter's layout and the
 kernel's should match, and a ``copy`` at pool size means they did not.
 """
 
+import functools
+from collections.abc import Sequence
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 import torch
@@ -233,3 +237,99 @@ def pallas_index_copy_(
     new_cache, _ = _pallas_scatter_torch_op(cache, indices.to(torch.int32), updates)
     cache.copy_(new_cache)
     return cache
+
+
+@functools.cache
+def _packed_draft_unpack_program(
+    layers: int,
+    pieces: int,
+    piece_rows: int,
+    word_shape: tuple[int, int],
+    page_shape: tuple[int, ...],
+):
+    """Compiled single-module unpack of a packed draft landing chunk across
+    all ``layers`` draft KV pools.
+
+    Replaces ``1 index_select + L vals.contiguous() + L pallas_index_copy_``
+    (11 XLA launches and 6 H2D index transfers for MiniMax M3's 5 draft
+    layers) with ONE H2D ``pairs`` transfer ``(2, n)`` and ONE compiled XLA
+    module that donates all ``L`` draft pools in place.
+    """
+    sig = (
+        f"l{layers}_p{pieces}_r{piece_rows}"
+        f"_w{'x'.join(str(d) for d in word_shape)}"
+        f"_pg{'x'.join(str(d) for d in page_shape)}"
+    )
+
+    def _jax_unpack_packed_draft(
+        pools: list[jax.Array],
+        buf: jax.Array,
+        pairs: jax.Array,
+    ) -> tuple[list[jax.Array], jax.Array]:
+        src = pairs[0]
+        dst = pairs[1]
+        rows = jnp.take(buf, src, axis=0)
+        n = rows.shape[0]
+        unpacked = rows.reshape(n, pieces, layers, piece_rows, *word_shape)
+        out_pools = [
+            pallas_scatter_slots(
+                pool,
+                dst,
+                unpacked[:, :, layer].reshape(n, *page_shape),
+            )
+            for layer, pool in enumerate(pools)
+        ]
+        return out_pools, dst[0]
+
+    unpack_op = torch_pallas.jax_op(
+        f"pallas::kv_pool_packed_draft_unpack_{sig}",
+        _jax_unpack_packed_draft,
+        donate_argnums=(0,),
+    )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _run(
+        pools: list[torch.Tensor],
+        buf: torch.Tensor,
+        pairs: torch.Tensor,
+    ) -> torch.Tensor:
+        new_pools, marker = unpack_op(pools, buf, pairs)
+        for pool, new_pool in zip(pools, new_pools):
+            pool.copy_(new_pool)
+        return marker
+
+    return _run
+
+
+def pallas_unpack_packed_draft_landing_(
+    views: Sequence[torch.Tensor],
+    buf: torch.Tensor,
+    pairs: torch.Tensor,
+    layout: Any,
+) -> list[torch.Tensor]:
+    """Fused in-place unpack of ``pairs[0]`` rows from packed draft landing
+    buffer ``buf`` into ``pairs[1]`` slots of all draft ``views`` in one
+    compiled TPU module."""
+    pools = list(views)
+    if len(pools) != int(layout.layers):
+        raise ValueError(
+            f"packed draft unpack: {len(pools)} views != layout.layers={layout.layers}"
+        )
+    if not pools:
+        return pools
+    page_shape = tuple(int(d) for d in pools[0].shape[1:])
+    for idx, view in enumerate(pools[1:], start=1):
+        if tuple(int(d) for d in view.shape[1:]) != page_shape:
+            raise ValueError(
+                f"packed draft unpack: view[{idx}] page shape "
+                f"{tuple(view.shape[1:])} != {page_shape}"
+            )
+    prog = _packed_draft_unpack_program(
+        int(layout.layers),
+        int(layout.pieces),
+        int(layout.piece_rows),
+        tuple(int(d) for d in layout.word_shape),
+        page_shape,
+    )
+    prog(pools, buf, pairs.to(torch.int32))
+    return pools

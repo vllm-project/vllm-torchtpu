@@ -27,7 +27,9 @@
    acks, failures give back rows and pins, a flushed store is never drained.
 """
 
+import dataclasses
 import unittest
+from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -570,6 +572,37 @@ class TestStagingBuffer(unittest.TestCase):
                         b[blk * split : (blk + 1) * split].view(torch.uint8),
                     )
                 )
+
+    def test_min_row_bytes_pads_rows_and_keeps_pages(self):
+        """A larger row (a pipeline stage registering the largest stage row)
+        keeps every page at its offset and zero-fills the extra tail."""
+        src = self._pools(0)
+        plain = rs.StagingBuffer(
+            src, num_blocks=NUM_BLOCKS, rows=4, device=torch.device("cpu"),
+            programs=_torch_programs,
+        )
+        wide_row = plain.layout.row_bytes + 3 * rs.STAGING_ROW_ALIGN_BYTES + 1
+        buf = rs.StagingBuffer(
+            src, num_blocks=NUM_BLOCKS, rows=4, device=torch.device("cpu"),
+            programs=_torch_programs, min_row_bytes=wide_row,
+        )
+        self.assertEqual(buf.layout.row_bytes, rs.padded_row_bytes(wide_row))
+        self.assertEqual(buf.layout.offsets, plain.layout.offsets)
+        self.assertEqual(buf.tensor.shape, buf.layout.staging_shape)
+        self.assertNotEqual(buf.layout.signature(), plain.layout.signature())
+        buf.tensor.fill_(7)
+        plain.pack([3], [0])
+        buf.pack([3], [0])
+        flat = buf.tensor[0].reshape(-1)
+        payload = plain.layout.payload_bytes
+        self.assertTrue(torch.equal(flat[:payload], plain.tensor[0].reshape(-1)[:payload]))
+        self.assertTrue(bool((flat[payload:] == 0).all()))
+        # A minimum below the natural row changes nothing.
+        same = rs.StagingBuffer(
+            src, num_blocks=NUM_BLOCKS, rows=4, device=torch.device("cpu"),
+            programs=_torch_programs, min_row_bytes=1,
+        )
+        self.assertEqual(same.layout, plain.layout)
 
     def test_precompile_changes_nothing(self):
         pools = self._pools(0)
@@ -1631,6 +1664,62 @@ def test_periodic_stats_log():
         assert len(log.info.call_args_list) == 1
 
 
+def test_load_stats_detail_line():
+    now = [0.0]
+    store, manager, _ = _staged(rows=4)
+    staged = rs.StagedTransferScheduler(
+        manager,
+        4,
+        2,
+        row_bytes=1 << 20,
+        clock=lambda: now[0],
+        load_stats_interval_s=10.0,
+    )
+    keys = [_key(i) for i in range(2)]
+    for k in keys:
+        seed_host_entries(store, k, 1)
+    manager.prepare_load(keys, SimpleNamespace(req_id="r"))
+    now[0] = 1.0
+    staged.add_load_job(1, keys, [30, 31], "r")
+    with patch("vllm_torchtpu.offload.raiden_staging.logger") as log:
+        now[0] = 1.25  # queued 250 ms before the step that launches it
+        out = _step(staged)
+        (load,) = store.calls_named("load")
+        now[0] = 1.75
+        store.complete_load(load.args[0])
+        out = _step(staged)  # sees it land: 500 ms launch-to-landed
+        (part_id,) = out.unpacks
+        now[0] = 2.0
+        staged.on_unpacked({part_id: 2})  # 250 ms unpack
+        now[0] = 11.5
+        _step(staged)
+        calls = [c for c in log.info.call_args_list if "Raiden load stats" in c.args[0]]
+        (call,) = calls
+        a = call.args[1:]
+        assert a[0] == 11.5
+        assert a[1] == 2.0  # MiB/rank landed
+        assert abs(a[2] - 2 * (1 << 20) / 11.5 / 1e9) < 1e-12
+        # busy: in flight over the step interval 1.25 -> 1.75
+        assert abs(a[3] - 2 * (1 << 20) / 0.5 / 1e9) < 1e-12
+        assert (a[5], a[7], a[8]) == (500.0, 500.0, 1)
+        assert (a[9], a[11]) == (250.0, 250.0)
+        assert a[13] == 3  # steps
+    # A second, empty interval logs nothing and leaves the lists empty.
+    with patch("vllm_torchtpu.offload.raiden_staging.logger") as log:
+        now[0] = 30.0
+        _step(staged)
+        log.info.assert_not_called()
+
+
+def test_load_stats_interval_parse():
+    assert rs.parse_load_stats_interval({}) == 0.0
+    assert rs.parse_load_stats_interval({"load_stats_interval_s": "5"}) == 5.0
+    assert rs.parse_load_stats_interval({"load_stats_interval_s": 2.5}) == 2.5
+    for bad in (True, "x", -1, float("inf"), float("nan")):
+        with pytest.raises(ValueError):
+            rs.parse_load_stats_interval({"load_stats_interval_s": bad})
+
+
 def test_connector_staged_256_init_and_multipart_steps_stay_within_128():
     from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 
@@ -1735,3 +1824,749 @@ def test_connector_staged_256_init_and_multipart_steps_stay_within_128():
     ]
     assert conn._fenced_jobs == {1: 1, 2: 1, 5: 1, 6: 1}
     assert conn._unpacked_jobs == {3: 1, 4: 1}
+
+
+def _c64_dma_geometries() -> list[tuple[tuple[int, ...], str]]:
+    """Per-rank arrays of the served c64 MiniMax-M3 staging (one block per
+    page): MSA K/V int4 G=4, index keys, shared scales on every other layer;
+    5 layers so that every placement kind (full lanes, 4-to-a-region quarter
+    lanes, leftover one-unit rows of both views) occurs."""
+    out = []
+    for layer in range(5):
+        out.append(((NUM_BLOCKS, 16, 4, 512), "uint8"))
+        out.append(((NUM_BLOCKS, 17, 4, 128), "uint8"))
+        if layer % 2 == 0:
+            out.append(((NUM_BLOCKS, 8, 128), "float32"))
+    return out
+
+
+def _c32_dma_geometries() -> list[tuple[tuple[int, ...], str]]:
+    """Per-rank arrays of the served c32 staging: K/V pages are half-lane
+    ([16, 4, 256]) and shared scales sit on every fourth layer; 5 layers so
+    that half-lane regions, quarter-lane regions and leftovers of both widths
+    occur."""
+    out = []
+    for layer in range(5):
+        out.append(((NUM_BLOCKS, 16, 4, 256), "uint8"))
+        out.append(((NUM_BLOCKS, 17, 4, 128), "uint8"))
+        if layer % 4 == 0:
+            out.append(((NUM_BLOCKS, 8, 128), "float32"))
+    return out
+
+
+class _DmaStagedPath(_StagedPath):
+    """`_StagedPath` through the TPU_RAIDEN_STAGING_DMA kernels (interpret)."""
+
+    def __init__(self, pools: list[np.ndarray], rows: int):
+        geoms = tuple(
+            rs.PoolGeometry(shape=p.shape, dtype=str(p.dtype), itemsize=p.itemsize)
+            for p in pools
+        )
+        self.layout = rs.StagingLayout(
+            num_blocks=NUM_BLOCKS, rows=rows, pools=geoms, dma=True
+        )
+        assert self.layout.dma_plan is not None
+        pack, unpack = rs.make_dma_programs(self.layout, interpret=True)
+        self.pack = jax.jit(pack)
+        self.unpack = jax.jit(unpack)
+        self.staging = jnp.zeros(self.layout.staging_shape, jnp.int8)
+        self.host = {}
+
+
+class TestStagingDma(unittest.TestCase):
+    def _pools(self, seed):
+        rng = np.random.default_rng(seed)
+        return [_random_pool(s, d, rng) for s, d in _c64_dma_geometries()]
+
+    def test_plan_fits_served_c64_row(self):
+        geoms = []
+        for layer in range(60):
+            geoms.append(rs.PoolGeometry((20998, 16, 4, 512), "uint8", 1))
+            geoms.append(rs.PoolGeometry((20998, 17, 4, 128), "uint8", 1))
+            if layer % 2 == 0:
+                geoms.append(rs.PoolGeometry((20998, 8, 128), "float32", 4))
+        dma = rs.StagingLayout(num_blocks=20998, rows=128, pools=tuple(geoms), dma=True)
+        xla = rs.StagingLayout(num_blocks=20998, rows=128, pools=tuple(geoms))
+        plan = dma.dma_plan
+        self.assertIsNotNone(plan)
+        # Same row bytes as the XLA layout, so the same HBM reserve and host pool.
+        self.assertEqual(dma.row_bytes, xla.row_bytes)
+        self.assertEqual(dma.staging_shape, (128, xla.row_bytes // 2048, 4, 512))
+        self.assertNotEqual(dma.signature(), xla.signature())
+        # Every page's bytes are placed exactly once, without overlap.
+        cells = set()
+        placed = Counter()
+        for c in plan:
+            q = c.width // 128
+            for u in range(c.unit, c.unit + c.units):
+                for lane in range(c.lane // 128, c.lane // 128 + q):
+                    self.assertNotIn((u, lane), cells)
+                    cells.add((u, lane))
+            placed[c.pool] += c.units * (c.width // 128) * 512
+        for i, g in enumerate(geoms):
+            self.assertEqual(placed[i], g.page_bytes(20998))
+
+    def test_round_trip_equals_legacy(self):
+        pools, dst = self._pools(0), self._pools(1)
+        src_blocks, dst_blocks = [3, 0, 11, 5, 7], [9, 2, 4, 10, 1]
+        slots = [100 + i for i in range(len(src_blocks))]
+        legacy = _LegacyPath(pools)
+        legacy.save(src_blocks, slots)
+        want = legacy.load(dst, slots, dst_blocks)
+        staged = _DmaStagedPath(pools, 8)
+        staged.save(pools, src_blocks, slots, [4, 3, 2, 1, 0])
+        got = staged.load(dst, slots, dst_blocks, [7, 6, 5, 4, 3])
+        for g, w in zip(got, want):
+            self.assertEqual(g.tobytes(), w.tobytes())
+
+    def test_fault_corrupted_host_row_is_caught(self):
+        pools, dst = self._pools(0), self._pools(1)
+        staged = _DmaStagedPath(pools, 8)
+        staged.save(pools, [3], [100], [0])
+        row = bytearray(staged.host[100])
+        row[len(row) // 2] ^= 0xFF
+        staged.host[100] = bytes(row)
+        got = staged.load(dst, [100], [9], [1])
+        self.assertTrue(
+            any(_block_bytes(g, 9) != _block_bytes(p, 3) for g, p in zip(got, pools))
+        )
+
+    def test_no_placement_falls_back_to_xla(self):
+        tensors = [
+            torch.zeros(s, dtype=getattr(torch, d))
+            for s, d in _multi_shape_geometries(128)
+            if d != "float8_e4m3fn"
+        ]
+        layout = rs.layout_from_tensors(tensors, NUM_BLOCKS, 8, dma=True)
+        self.assertFalse(layout.dma)
+        self.assertEqual(len(layout.staging_shape), 3)
+
+
+class TestStagingDmaHalfLane(unittest.TestCase):
+    """c32 geometry: half-lane K/V pages (two to a region)."""
+
+    def test_plan_fits_served_c32_row(self):
+        geoms = []
+        for layer in range(60):
+            geoms.append(rs.PoolGeometry((31318, 16, 4, 256), "uint8", 1))
+            geoms.append(rs.PoolGeometry((31318, 17, 4, 128), "uint8", 1))
+            if layer % 4 == 0:
+                geoms.append(rs.PoolGeometry((31318, 8, 128), "float32", 4))
+        dma = rs.StagingLayout(num_blocks=31318, rows=128, pools=tuple(geoms), dma=True)
+        xla = rs.StagingLayout(num_blocks=31318, rows=128, pools=tuple(geoms))
+        plan = dma.dma_plan
+        self.assertIsNotNone(plan)
+        self.assertEqual(dma.row_bytes, xla.row_bytes)
+        self.assertEqual(xla.row_bytes, 1568768)  # served c32 log: 128 rows x 1568768 bytes
+        cells = set()
+        placed = Counter()
+        for c in plan:
+            for u in range(c.unit, c.unit + c.units):
+                for lane in range(c.lane // 128, c.lane // 128 + c.width // 128):
+                    self.assertNotIn((u, lane), cells)
+                    cells.add((u, lane))
+            placed[c.pool] += c.units * (c.width // 128) * 512
+        for i, g in enumerate(geoms):
+            self.assertEqual(placed[i], g.page_bytes(31318))
+
+    def test_round_trip_equals_legacy(self):
+        rng = np.random.default_rng(0)
+        pools = [_random_pool(s, d, rng) for s, d in _c32_dma_geometries()]
+        dst = [_random_pool(s, d, rng) for s, d in _c32_dma_geometries()]
+        src_blocks, dst_blocks = [3, 0, 11, 5, 7], [9, 2, 4, 10, 1]
+        slots = [100 + i for i in range(len(src_blocks))]
+        legacy = _LegacyPath(pools)
+        legacy.save(src_blocks, slots)
+        want = legacy.load(dst, slots, dst_blocks)
+        staged = _DmaStagedPath(pools, 8)
+        staged.save(pools, src_blocks, slots, [4, 3, 2, 1, 0])
+        got = staged.load(dst, slots, dst_blocks, [7, 6, 5, 4, 3])
+        for g, w in zip(got, want):
+            self.assertEqual(g.tobytes(), w.tobytes())
+
+
+class TestStagingPathLog(unittest.TestCase):
+    """layout_from_tensors logs the chosen path once (DMA / XLA / loud fallback)."""
+
+    def _pools(self, kv):
+        import torch
+
+        out = []
+        for layer in range(4):
+            out.append(torch.zeros(NUM_BLOCKS, 16, 4, kv, dtype=torch.uint8))
+            out.append(torch.zeros(NUM_BLOCKS, 17, 4, 128, dtype=torch.uint8))
+            if layer % 4 == 0:
+                out.append(torch.zeros(NUM_BLOCKS, 8, 128))
+        return out
+
+    def test_path_lines(self):
+        cases = ((512, True, "info", "DMA (TPU_RAIDEN_STAGING_DMA=1)"),
+                 (256, True, "info", "DMA (TPU_RAIDEN_STAGING_DMA=1)"),
+                 (192, True, "warning", "XLA FALLBACK"),
+                 (256, False, "info", "XLA (TPU_RAIDEN_STAGING_DMA off)"))
+        for kv, dma, level, text in cases:
+            with patch.object(rs, "logger") as log:
+                lay = rs.layout_from_tensors(self._pools(kv), NUM_BLOCKS, 8, dma=dma)
+            calls = getattr(log, level).call_args_list
+            self.assertEqual(len(calls), 1, (kv, dma))
+            self.assertIn(text, calls[0].args[0] % calls[0].args[1:])
+            self.assertEqual(lay.dma, dma and kv != 192)
+
+
+def test_staging_buffer_dma_override(monkeypatch):
+    """`StagingBuffer(dma=False)` keeps the XLA row form under
+    TPU_RAIDEN_STAGING_DMA (the packed Stage-3 rows the P/D layout
+    fingerprint checks); dma=None follows the flag."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "TPU_RAIDEN_STAGING_DMA", True)
+    pools = [
+        torch.zeros(shape, dtype=torch.uint8 if dtype == "uint8" else torch.float32)
+        for shape, dtype in _c64_dma_geometries()
+    ]
+
+    def programs(layout):
+        return (lambda *a: None), (lambda *a: None)
+
+    kw = dict(num_blocks=NUM_BLOCKS, rows=4, device=torch.device("cpu"), programs=programs)
+    on = rs.StagingBuffer(pools, **kw)
+    off = rs.StagingBuffer(pools, dma=False, **kw)
+    assert on.layout.dma and on.tensor.ndim == 4
+    assert not off.layout.dma and tuple(off.tensor.shape) == (
+        4,
+        off.row_bytes // rs.STAGING_LANES,
+        rs.STAGING_LANES,
+    )
+    assert on.row_bytes == off.row_bytes
+
+
+def _wide_dma_geometries() -> list[tuple[tuple[int, ...], str]]:
+    """Per-rank arrays with the [16, 4, 1024] 1-byte K/V pages (wider than a
+    512-lane row unit) next to quarter-lane index pages and f32 scales; 5
+    layers so every placement kind occurs."""
+    out = []
+    for layer in range(5):
+        out.append(((NUM_BLOCKS, 16, 4, 1024), "uint8"))
+        out.append(((NUM_BLOCKS, 17, 4, 128), "uint8"))
+        if layer % 2 == 0:
+            out.append(((NUM_BLOCKS, 8, 128), "float32"))
+    return out
+
+
+class _WideDmaStagedPath(_StagedPath):
+    """`_StagedPath` through the DMA kernels with wide pages (interpret)."""
+
+    def __init__(self, pools: list[np.ndarray], rows: int):
+        geoms = tuple(
+            rs.PoolGeometry(shape=p.shape, dtype=str(p.dtype), itemsize=p.itemsize)
+            for p in pools
+        )
+        self.layout = rs.StagingLayout(
+            num_blocks=NUM_BLOCKS, rows=rows, pools=geoms, dma=True, wide_pages=True
+        )
+        assert self.layout.dma_plan is not None
+        pack, unpack = rs.make_dma_programs(self.layout, interpret=True)
+        self.pack = jax.jit(pack)
+        self.unpack = jax.jit(unpack)
+        self.staging = jnp.zeros(self.layout.staging_shape, jnp.int8)
+        self.host = {}
+
+
+class TestStagingDmaWidePages(unittest.TestCase):
+    """raiden_wide_page_dma: [A, 4, 1024] pages as two 512-lane windows."""
+
+    def _geoms(self, num_blocks=20998, layers=60):
+        geoms = []
+        for layer in range(layers):
+            geoms.append(rs.PoolGeometry((num_blocks, 16, 4, 1024), "uint8", 1))
+            geoms.append(rs.PoolGeometry((num_blocks, 17, 4, 128), "uint8", 1))
+            if layer % 2 == 0:
+                geoms.append(rs.PoolGeometry((num_blocks, 8, 128), "float32", 4))
+        return tuple(geoms)
+
+    def test_off_by_default_falls_back(self):
+        geoms = self._geoms()
+        self.assertIsNone(
+            rs.StagingLayout(num_blocks=20998, rows=128, pools=geoms, dma=True).dma_plan
+        )
+
+    def test_plan_places_every_byte_once(self):
+        geoms = self._geoms()
+        dma = rs.StagingLayout(
+            num_blocks=20998, rows=128, pools=geoms, dma=True, wide_pages=True
+        )
+        xla = rs.StagingLayout(num_blocks=20998, rows=128, pools=geoms)
+        plan = dma.dma_plan
+        self.assertIsNotNone(plan)
+        self.assertEqual(dma.row_bytes, xla.row_bytes)
+        self.assertNotEqual(
+            dma.signature(),
+            rs.StagingLayout(num_blocks=20998, rows=128, pools=geoms, dma=True).signature(),
+        )
+        cells, placed, windows = set(), Counter(), set()
+        for c in plan:
+            for u in range(c.unit, c.unit + c.units):
+                for lane in range(c.lane // 128, c.lane // 128 + c.width // 128):
+                    self.assertNotIn((u, lane), cells)
+                    cells.add((u, lane))
+            placed[c.pool] += c.units * (c.width // 128) * 512
+            # Source windows of a page never overlap either.
+            for r in range(c.src_row, c.src_row + c.units):
+                for lane in range(c.src_lane // 128, (c.src_lane + c.width) // 128):
+                    self.assertNotIn((c.pool, r, lane), windows)
+                    windows.add((c.pool, r, lane))
+        for i, g in enumerate(geoms):
+            self.assertEqual(placed[i], g.page_bytes(20998))
+        self.assertEqual(
+            sorted({c.src_lane for c in plan if c.pool == 0}), [0, 512]
+        )
+
+    def test_round_trip_equals_legacy(self):
+        rng = np.random.default_rng(0)
+        pools = [_random_pool(s, d, rng) for s, d in _wide_dma_geometries()]
+        dst = [_random_pool(s, d, rng) for s, d in _wide_dma_geometries()]
+        src_blocks, dst_blocks = [3, 0, 11, 5, 7], [9, 2, 4, 10, 1]
+        slots = [100 + i for i in range(len(src_blocks))]
+        legacy = _LegacyPath(pools)
+        legacy.save(src_blocks, slots)
+        want = legacy.load(dst, slots, dst_blocks)
+        staged = _WideDmaStagedPath(pools, 8)
+        staged.save(pools, src_blocks, slots, [4, 3, 2, 1, 0])
+        got = staged.load(dst, slots, dst_blocks, [7, 6, 5, 4, 3])
+        for g, w in zip(got, want):
+            self.assertEqual(g.tobytes(), w.tobytes())
+
+    def test_fault_swapped_halves_is_caught(self):
+        """Fault control: a plan that swaps a wide page's two windows on
+        unpack lands different bytes."""
+        rng = np.random.default_rng(1)
+        pools = [_random_pool(s, d, rng) for s, d in _wide_dma_geometries()]
+        dst = [_random_pool(s, d, rng) for s, d in _wide_dma_geometries()]
+        staged = _WideDmaStagedPath(pools, 8)
+        staged.save(pools, [3], [100], [0])
+        plan = staged.layout.dma_plan
+        swapped = tuple(
+            dataclasses.replace(c, src_lane=512 - c.src_lane)
+            if c.pool == 0 and c.width == 512 and pools[0].shape[-1] == 1024
+            else c
+            for c in plan
+        )
+        bad_layout = rs.StagingLayout(
+            num_blocks=NUM_BLOCKS, rows=8, pools=staged.layout.pools, dma=True,
+            wide_pages=True,
+        )
+        bad_layout.__dict__["dma_plan"] = swapped
+        _, unpack = rs.make_dma_programs(bad_layout, interpret=True)
+        staged.unpack = jax.jit(unpack)
+        got = staged.load(dst, [100], [9], [1])
+        self.assertNotEqual(_block_bytes(got[0], 9), _block_bytes(pools[0], 3))
+
+    def test_layout_from_tensors_follows_opt_in(self):
+        tensors = [
+            torch.zeros(s, dtype=getattr(torch, d)) for s, d in _wide_dma_geometries()
+        ]
+        with patch.object(rs, "_WIDE_PAGE_DMA", False):
+            off = rs.layout_from_tensors(tensors, NUM_BLOCKS, 8, dma=True)
+        self.assertFalse(off.dma)
+        with patch.object(rs, "_WIDE_PAGE_DMA", False):
+            rs.enable_wide_page_dma()
+            on = rs.layout_from_tensors(tensors, NUM_BLOCKS, 8, dma=True)
+            self.assertTrue(rs._WIDE_PAGE_DMA)
+        self.assertTrue(on.dma and on.wide_pages)
+        self.assertEqual(len(on.staging_shape), 4)
+        # Explicit argument wins over the opt-in.
+        self.assertFalse(
+            rs.layout_from_tensors(tensors, NUM_BLOCKS, 8, dma=True, wide=False).dma
+        )
+
+
+# -- load_rows / eager_load_refill ---------------------------------------------
+
+
+def _seeded_load(store, manager, keys, req_id="r"):
+    for k in keys:
+        seed_host_entries(store, k, 1)
+    manager.prepare_load(keys, SimpleNamespace(req_id=req_id))
+
+
+def test_load_rows_and_eager_refill_parse_and_validate():
+    assert rs.parse_load_rows({}) == 0
+    assert rs.parse_load_rows({"load_rows": "8"}) == 8
+    assert rs.parse_load_rows({"load_rows": 64}) == 64
+    for bad in (True, -1, "x", 1.5, "1.5", float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            rs.parse_load_rows({"load_rows": bad})
+    rs.validate_load_rows(0, 0)
+    rs.validate_load_rows(64, 128)
+    with pytest.raises(ValueError, match="needs staging_blocks"):
+        rs.validate_load_rows(4, 0)
+    for too_many in (128, 129):
+        with pytest.raises(ValueError, match="stores need at least one row"):
+            rs.validate_load_rows(too_many, 128)
+    _, manager, _ = _staged()
+    with pytest.raises(ValueError):
+        rs.StagedTransferScheduler(manager, 4, 2, load_rows=4)
+
+    assert rs.parse_eager_load_refill({}) is False
+    for on in (True, 1, "true", "True", "1"):
+        assert rs.parse_eager_load_refill({"eager_load_refill": on}) is True
+    for off in (False, 0, "false", "0", ""):
+        assert rs.parse_eager_load_refill({"eager_load_refill": off}) is False
+    for bad in (2, -1, 1.0, float("nan"), "yes", [True]):
+        with pytest.raises(ValueError):
+            rs.parse_eager_load_refill({"eager_load_refill": bad})
+
+
+def test_spec_load_knobs_off_by_default_and_need_staging():
+    spec = base._build_spec({})
+    assert (spec.load_rows, spec.eager_load_refill) == (0, False)
+    with pytest.raises(ValueError, match="needs staging_blocks"):
+        base._build_spec({"load_rows": 4})
+    with pytest.raises(ValueError, match="needs staging_blocks"):
+        base._build_spec({"eager_load_refill": True})
+    with pytest.raises(ValueError):
+        base._build_spec({"load_rows": -2})
+
+
+def test_load_rows_caps_parts_to_fit_reservation_and_store_share():
+    _, manager, _ = _staged()
+
+    def cap(rows, load_rows):
+        return rs.StagedTransferScheduler(
+            manager, rows, 2, load_rows=load_rows
+        ).max_part_rows
+
+    assert cap(128, 0) == 64  # off: half the rows, as before
+    assert cap(128, 64) == 64
+    assert cap(128, 32) == 32  # a load part fits the reservation
+    assert cap(128, 96) == 32  # a store part fits the other 32 rows
+    assert cap(4, 1) == 1
+    assert cap(2, 1) == 1
+    # store_reserve composes: still clamped so a full load part can start.
+    s = rs.StagedTransferScheduler(manager, 8, 2, load_rows=2, store_reserve=9)
+    assert (s.max_part_rows, s.store_reserve) == (2, 6)
+
+
+def _store_pressure(load_rows):
+    """Stores queued for every row, then a load arrives."""
+    store, manager, _ = _staged()
+    staged = rs.StagedTransferScheduler(manager, 4, 2, load_rows=load_rows)
+    skeys = [_key(100 + i) for i in range(8)]
+    manager.prepare_store(skeys, SimpleNamespace(req_id="w"))
+    staged.add_store_job(5, skeys, list(range(40, 48)))
+    first = _step(staged)
+    lkeys = [_key(1), _key(2)]
+    _seeded_load(store, manager, lkeys)
+    staged.add_load_job(6, lkeys, [50, 51], "r")
+    second = _step(staged)
+    return store, manager, staged, first, second
+
+
+def test_load_rows_reserved_under_store_pressure():
+    store, manager, staged, first, second = _store_pressure(load_rows=2)
+    # Stores hold only the 2 shared rows; the 2 reserved rows stay free.
+    assert sum(len(r) for _, r in first.packs.values()) == 2
+    assert staged.rows.num_free == 0
+    (load,) = store.calls_named("load")
+    assert len(load.args[1]) == 2
+    assert second.packs == {}
+    assert staged.stats["load_row_blocked"] == 0
+    # An urgent store cannot take reserved rows either: once the load
+    # returns them, the reservation is free but stores have no room.
+    store.complete_load(load.args[0])
+    out = _step(staged)
+    (pid,) = out.unpacks
+    staged.on_unpacked({pid: 2})
+    assert staged.rows.num_free == 2
+    manager.prepare_store([_key(200)], SimpleNamespace(req_id="u"))
+    out = rs.StagedStepOutput()
+    assert not staged.add_urgent_store_job(9, [_key(200)], [60], out)
+    assert staged.stats["store_urgent_no_rows"] == 1
+    # The queued stores still wait for the shared rows, not the reserved.
+    assert _step(staged).packs == {}
+    assert staged.rows.num_free == 2
+
+
+def test_load_rows_off_stores_starve_loads_as_before():
+    store, manager, staged, first, second = _store_pressure(load_rows=0)
+    assert sum(len(r) for _, r in first.packs.values()) == 4
+    assert store.calls_named("load") == []
+    assert staged.stats["load_row_blocked"] > 0
+
+
+def test_load_rows_loads_also_use_shared_rows():
+    store, manager, _ = _staged()
+    staged = rs.StagedTransferScheduler(manager, 8, 2, load_rows=2)  # parts of 2
+    keys = [_key(i) for i in range(8)]
+    _seeded_load(store, manager, keys)
+    staged.add_load_job(1, keys, list(range(30, 38)), "r")
+    _step(staged)
+    assert [len(c.args[0]) for c in store.calls_named("load")] == [2, 2, 2, 2]
+    assert staged.rows.num_free == 0
+
+
+def _eager(rows=2, eager=True, **kw):
+    store, manager, _ = _staged()
+    staged = rs.StagedTransferScheduler(manager, rows, 2, eager_load_refill=eager, **kw)
+    keys = [_key(i) for i in range(4)]
+    _seeded_load(store, manager, keys)
+    staged.add_load_job(1, keys, [10, 11, 12, 13], "r")  # 4 parts of 1
+    _step(staged)
+    assert len(store.calls_named("load")) == 2
+    return store, manager, staged
+
+
+def test_eager_refill_launches_without_waiting_for_next_step():
+    store, manager, staged = _eager()
+    first = store.calls_named("load")[0]
+    store.complete_load(first.args[0])
+    out = _step(staged)
+    (pid,) = out.unpacks
+    staged.on_unpacked({pid: 2})
+    # The ack gave a row back: refill launches the next part at once.
+    staged.refill()
+    assert len(store.calls_named("load")) == 3
+    assert staged.stats["eager_load_parts"] == 1
+    # A part that lands between steps is collected by refill; its unpack
+    # ships with the next step's output.
+    second = store.calls_named("load")[1]
+    store.complete_load(second.args[0])
+    staged.refill()
+    assert staged.has_pending_work()
+    out = _step(staged)
+    ((pid2, (_, blocks)),) = out.unpacks.items()
+    assert blocks == [11]
+    staged.on_unpacked({pid2: 2})
+    staged.refill()
+    assert len(store.calls_named("load")) == 4
+    for c in store.calls_named("load")[2:]:
+        store.complete_load(c.args[0])
+    staged.refill()
+    out = _step(staged)
+    assert out.finished_load_jobs == {1: "r"}
+    for p in out.unpacks:
+        staged.on_unpacked({p: 2})
+    assert staged.rows.num_free == 2
+    assert not staged.has_pending_work()
+
+
+def test_eager_refill_off_is_a_noop():
+    store, manager, staged = _eager(eager=False)
+    store.complete_load(store.calls_named("load")[0].args[0])
+    out = _step(staged)
+    (pid,) = out.unpacks
+    staged.on_unpacked({pid: 2})
+    with patch.object(manager, "poll_finished_jobs") as poll:
+        staged.refill()
+    poll.assert_not_called()
+    assert len(store.calls_named("load")) == 2  # waits for the next step
+    _step(staged)
+    assert len(store.calls_named("load")) == 3
+    assert not any(k.startswith("eager") for k in staged.stats)
+
+
+def test_eager_refill_never_packs_stores():
+    store, manager, staged = _eager(rows=4)  # parts of 2: both launched
+    manager.prepare_store([_key(300)], SimpleNamespace(req_id="w"))
+    staged.add_store_job(7, [_key(300)], [70])
+    for c in store.calls_named("load"):
+        store.complete_load(c.args[0])
+    staged.refill()  # loads landed: rows still held until unpacked
+    out = _step(staged)
+    assert len(out.unpacks) == 2
+    for p in out.unpacks:
+        staged.on_unpacked({p: 2})
+    staged.refill()
+    # Rows are free, but the store waits for a step to ship its pack.
+    assert staged._carry.packs == {} and staged.rows.num_free == 4
+    out = _step(staged)
+    assert len(out.packs) == 1
+
+
+def test_load_stats_detail_reports_reservation_and_eager():
+    now = [0.0]
+    store, manager, _ = _staged()
+    staged = rs.StagedTransferScheduler(
+        manager,
+        4,
+        2,
+        row_bytes=1 << 20,
+        clock=lambda: now[0],
+        load_stats_interval_s=10.0,
+        load_rows=2,
+        eager_load_refill=True,
+    )
+    keys = [_key(i) for i in range(2)]
+    _seeded_load(store, manager, keys)
+    staged.add_load_job(1, keys, [30, 31], "r")
+    with patch("vllm_torchtpu.offload.raiden_staging.logger") as log:
+        _step(staged)
+        staged.refill()
+        now[0] = 11.0
+        _step(staged)
+        (call,) = [
+            c for c in log.info.call_args_list if "Raiden load stats" in c.args[0]
+        ]
+        # Loads hold 2 rows, stores none; reservation 2, min free 0;
+        # 1 refill, nothing launched by it.
+        assert call.args[-7:] == (2, 0, 2, 0, 1, 0, 0)
+
+
+def test_connector_update_output_refills_loads():
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+    )
+
+    from vllm_torchtpu.offload.raiden_connector import (
+        RaidenOffloadingWorkerMetadata,
+    )
+
+    store, manager, _ = _staged()
+    sched = base.TestSchedulerFenceFlow._make_scheduler(None, manager)
+    sched._staged = rs.StagedTransferScheduler(manager, 2, 2, eager_load_refill=True)
+    keys = [_key(i) for i in range(3)]
+    _seeded_load(store, manager, keys)
+    sched._staged.add_load_job(1, keys, [10, 11, 12], "r")
+    _step(sched._staged)
+    store.complete_load(store.calls_named("load")[0].args[0])
+    (pid,) = _step(sched._staged).unpacks
+    out = SimpleNamespace(
+        kv_connector_worker_meta=RaidenOffloadingWorkerMetadata(unpacked_jobs={pid: 2})
+    )
+    with patch.object(OffloadingConnectorScheduler, "update_connector_output"):
+        sched.update_connector_output(out)
+    assert len(store.calls_named("load")) == 3
+
+
+class TestStagedWorkerEarlyUnpack(TestStagedWorkerConnector):
+    def _run(self, early):
+        conn = self._conn()
+        conn._early_unpack = early
+        order = []
+        conn._staging.unpack.side_effect = lambda r, b: order.append(("unpack", b))
+        conn._staging.pack.side_effect = lambda b, r: order.append(("pack", b))
+        conn._connector_metadata = self._meta(
+            fence_job_ids={9},
+            staging_urgent_packs={9: ([40], [1])},
+            staging_unpacks={8: ([0], [50])},
+            finished_load_jobs={2: "r"},
+        )
+        with (
+            patch("vllm_torchtpu.offload.raiden_connector._enqueue_pool_writes"),
+            patch(
+                "vllm_torchtpu.offload.raiden_connector._record_fence_event",
+                side_effect=lambda: (order.append("record"), "ev")[1],
+            ),
+            patch(
+                "vllm_torchtpu.offload.raiden_connector._event_is_retired",
+                return_value=True,
+            ),
+        ):
+            conn.start_load_kv(None)
+            order.append("forward")
+            results = conn.get_transfer_results(set())
+        self.assertEqual(results.finished_recving, {"r"})
+        self.assertEqual(conn._unpacked_jobs, {8: 1})
+        return order
+
+    def test_early_unpack_before_forward_after_urgent_pack_once(self):
+        self.assertEqual(
+            self._run(early=True),
+            [("pack", [40]), ("unpack", [50]), "record", "forward", "record"],
+        )
+
+    def test_off_unpacks_after_forward_as_before(self):
+        self.assertEqual(
+            self._run(early=False),
+            [("pack", [40]), "forward", ("unpack", [50]), "record", "record"],
+        )
+
+
+def test_urgent_borrow_load_rows_parse_and_validate():
+    assert rs.parse_urgent_borrow_load_rows({}) == 0
+    assert rs.parse_urgent_borrow_load_rows({"staging_urgent_borrow_load_rows": ""}) == 0
+    assert rs.parse_urgent_borrow_load_rows({"staging_urgent_borrow_load_rows": 8}) == 8
+    assert rs.parse_urgent_borrow_load_rows({"staging_urgent_borrow_load_rows": "8"}) == 8
+    for bad in (True, -1, "x", 1.5, "1.5"):
+        with pytest.raises(ValueError):
+            rs.parse_urgent_borrow_load_rows({"staging_urgent_borrow_load_rows": bad})
+    rs.validate_urgent_borrow_load_rows(0, 0)
+    rs.validate_urgent_borrow_load_rows(2, 2)
+    with pytest.raises(ValueError, match="needs load_rows"):
+        rs.validate_urgent_borrow_load_rows(1, 0)
+    with pytest.raises(ValueError, match="at most load_rows"):
+        rs.validate_urgent_borrow_load_rows(3, 2)
+    _, manager, _ = _staged()
+    with pytest.raises(ValueError):
+        rs.StagedTransferScheduler(manager, 4, 2, load_rows=1, urgent_borrow_load_rows=2)
+
+
+def test_spec_urgent_borrow_load_rows_off_by_default_and_needs_load_rows():
+    assert base._build_spec({}).urgent_borrow_load_rows == 0
+    with pytest.raises(ValueError, match="needs load_rows"):
+        base._build_spec({"staging_urgent_borrow_load_rows": 1})
+
+
+def _full_store_share(borrow, rescue_split=False):
+    """8 rows, 2 reserved for loads; stores hold the 6 shared rows."""
+    store, manager, _ = _staged()
+    staged = rs.StagedTransferScheduler(
+        manager,
+        8,
+        2,
+        load_rows=2,
+        rescue_split=rescue_split,
+        urgent_borrow_load_rows=borrow,
+    )
+    skeys = [_key(100 + i) for i in range(6)]
+    manager.prepare_store(skeys, SimpleNamespace(req_id="w"))
+    staged.add_store_job(5, skeys, list(range(40, 46)))
+    first = _step(staged)
+    assert sum(len(r) for _, r in first.packs.values()) == 6
+    assert staged.rows.num_free == 2
+    return store, manager, staged
+
+
+def test_urgent_store_borrows_load_rows_when_store_share_full():
+    _, manager, staged = _full_store_share(borrow=1)
+    ukeys = [_key(200), _key(201)]
+    manager.prepare_store(ukeys, SimpleNamespace(req_id="u"))
+    out = rs.StagedStepOutput()
+    # Two rows needed, one may be borrowed: too big, cancelled whole.
+    assert not staged.add_urgent_store_job(9, ukeys, [60, 61], out)
+    assert staged.stats["store_urgent_no_rows"] == 1
+    out = rs.StagedStepOutput()
+    assert staged.add_urgent_store_job(10, [_key(202)], [62], out)
+    ((_, (blocks, rows)),) = out.urgent_packs.items()
+    assert blocks == [62] and len(rows) == 1
+    assert staged.stats["store_urgent_borrowed_rows"] == 1
+    assert staged.rows.num_free == 1
+    # The borrowed row is not shared with normal stores.
+    assert staged._store_room() == 0
+    assert staged._store_room(urgent=True) == 0
+
+
+def test_urgent_store_without_borrow_still_cancelled():
+    _, manager, staged = _full_store_share(borrow=0)
+    manager.prepare_store([_key(202)], SimpleNamespace(req_id="u"))
+    out = rs.StagedStepOutput()
+    assert not staged.add_urgent_store_job(10, [_key(202)], [62], out)
+    assert staged.stats["store_urgent_no_rows"] == 1
+    assert staged.stats["store_urgent_borrowed_rows"] == 0
+
+
+def test_rescue_split_borrows_load_rows_for_reallocated_blocks():
+    _, manager, staged = _full_store_share(borrow=2, rescue_split=True)
+    keys = [_key(i) for i in range(4)]
+    manager.prepare_store(keys, SimpleNamespace(req_id="r"))
+    staged.add_store_job(7, keys, [50, 51, 52, 53])
+    out = rs.StagedStepOutput()
+    staged.flush({7}, out, reallocated={51, 53})
+    # Parts of 2 (the load reservation caps them): one urgent pack each.
+    blocks = sorted(b for bs, _ in out.urgent_packs.values() for b in bs)
+    assert blocks == [51, 53]
+    assert staged.stats["store_cancelled_queued_blocks"] == 0
+    assert staged.stats["store_urgent_borrowed_rows"] == 2
+    for k in keys:
+        assert k in manager._inflight_store_keys
+    assert staged.rows.num_free == 0

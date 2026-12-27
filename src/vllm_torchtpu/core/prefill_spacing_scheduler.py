@@ -97,12 +97,14 @@ Select with ``--scheduler-cls``
 ``vllm_torchtpu.core.prefill_spacing_scheduler.PrefillSpacingScheduler``.
 """
 
+import dataclasses
 import json
 import math
 import time
 from itertools import chain, islice
 from typing import TYPE_CHECKING, Any
 
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import (
     FCFSRequestQueue,
@@ -114,6 +116,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.core import prefill_async
 from vllm_torchtpu.core.prefix_aware_scheduler import (
     _TIER_AGED,
     _TIER_NORMAL,
@@ -380,6 +383,7 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         self._steps = 0
         self._spacing_steps = 0
         self._long_steps = 0
+        self._init_prefill_async()
         logger.info(
             "PrefillSpacingScheduler active (spacing_frac=%.2f, "
             "long_prompt_tokens=%d, max_starved_steps=%d, tpot_target_ms=%.1f, "
@@ -401,6 +405,73 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
                 self.coalesce_max_wait_s,
                 self.cadence_max_wait_s,
             )
+
+    def _init_prefill_async(self) -> None:
+        """additional_config prefill_async: the lookahead admission gate and
+        its KV block reserve (async scheduler only)."""
+        self._pasync_gate = False
+        self._pasync_reserve_blocks = 0
+        self._pasync_load_skips = 0
+        cfg = prefill_async.config(self.vllm_config)
+        if cfg is None:
+            return
+        if not isinstance(self, AsyncScheduler):
+            logger.warning(
+                "additional_config prefill_async is set on the synchronous "
+                "scheduler %s; it acts only under --async-scheduling with "
+                "PrefillSpacingScheduler, ignored here.",
+                type(self).__name__,
+            )
+            return
+        self._pasync_gate = cfg.lookahead
+        tokens = prefill_async.reserve_tokens(self.vllm_config)
+        self._pasync_reserve_blocks = self._blocks_for_tokens(tokens)
+        logger.info(
+            "PrefillSpacingScheduler prefill_async: lookahead gate=%s, reserve "
+            "%d tokens = %d blocks",
+            self._pasync_gate,
+            tokens,
+            self._pasync_reserve_blocks,
+        )
+
+    def _blocks_for_tokens(self, tokens: int) -> int:
+        """KV blocks ``tokens`` new tokens take, summed over the cache groups
+        of the (shared) block pool."""
+        if tokens <= 0:
+            return 0
+        coordinator = getattr(self.kv_cache_manager, "coordinator", None)
+        managers = getattr(coordinator, "single_type_managers", None) or ()
+        sizes = [int(m.block_size) for m in managers if int(m.block_size) > 0]
+        if not sizes:
+            sizes = [int(self.block_size)]
+        return sum(math.ceil(tokens / size) for size in sizes)
+
+    def _load_fits_reserve(self, request: Request) -> bool:
+        """Whether starting ``request``'s external KV load leaves the reserve
+        and the in-flight prefills' blocks free. Its allocation covers the
+        loaded prefix (an upper bound: the external tokens)."""
+        _, external = self._prefix_warmth_parts(request)
+        needed = self._blocks_for_tokens(external)
+        inflight = getattr(self, "_inflight_prefill_reserved_blocks", None)
+        held = int(inflight()) if callable(inflight) else 0
+        free = self.kv_cache_manager.block_pool.get_num_free_blocks()
+        return needed + held + self._pasync_reserve_blocks <= free
+
+    def _handle_blocked_waiting_request(self, request: Request) -> bool:
+        # prefill_async lookahead admission: the next step is scheduled while
+        # the current one runs, before its output frees blocks. A load that
+        # does not fit with the reserve would end the waiting pass at its
+        # failed allocation (upstream breaks there) and leave the step without
+        # the compute-ready requests behind it: skip it for this step instead
+        # (before the in-flight load cap counts it).
+        if (
+            self._pasync_gate
+            and self._would_start_external_load(request)
+            and not self._load_fits_reserve(request)
+        ):
+            self._pasync_load_skips += 1
+            return False
+        return super()._handle_blocked_waiting_request(request)
 
     def _age_tokens(self, request: Request) -> float:
         """SRPT credit of ``request``: aging rate times seconds since arrival."""
@@ -506,8 +577,12 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
         # them cannot admit them on this step.
         admissible: list[tuple[tuple[int, float, float], int, Request]] = []
         for (rank, warmth), r in scored:
-            if self._is_waiting_blocked(r) or (
-                self._sib_hold and self._sib_max_s > 0 and self._sibling_held(r)
+            if (
+                self._is_waiting_blocked(r)
+                or (self._sib_hold and self._sib_max_s > 0 and self._sibling_held(r))
+                # The prefix-aware base's long-prompt cap (this mixin sits
+                # before it in the MRO, so no default is defined here).
+                or self._held_from_reserve(r)
             ):
                 continue
             if load_slots is not None and self._would_start_external_load(r):
@@ -885,6 +960,47 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
                     self._coalesce_steps,
                     self._bound_steps,
                 )
+
+    _dropped_kv_finishes: int = 0
+
+    def _update_from_kv_xfer_finished(self, kv_connector_output) -> None:
+        """Crash guard for KV send / receive finishes of requests the
+        scheduler no longer holds (e.g. a finish arriving after the request
+        was aborted and freed). The connector still gets the full output, so
+        it releases whatever it holds per finished request; only the
+        scheduler's request lookup / block free skips the unknown ids
+        (warning + counter). Finishes of known requests pass unchanged."""
+        known = self.requests
+        sending = kv_connector_output.finished_sending
+        recving = kv_connector_output.finished_recving
+        stale = [r for r in chain(sending or (), recving or ()) if r not in known]
+        if stale:
+            self._dropped_kv_finishes += len(stale)
+            logger.warning(
+                "Dropping %d KV transfer finish(es) of unknown requests "
+                "(aborted and freed before the finish arrived): %s; total %d",
+                len(stale),
+                stale[:8],
+                self._dropped_kv_finishes,
+            )
+            if self.connector is not None:
+                self.connector.update_connector_output(kv_connector_output)
+            filtered = dataclasses.replace(
+                kv_connector_output,
+                finished_sending=(
+                    None if sending is None else {r for r in sending if r in known}
+                ),
+                finished_recving=(
+                    None if recving is None else {r for r in recving if r in known}
+                ),
+            )
+            connector, self.connector = self.connector, None
+            try:
+                super()._update_from_kv_xfer_finished(filtered)
+            finally:
+                self.connector = connector
+            return
+        super()._update_from_kv_xfer_finished(kv_connector_output)
 
     def update_from_output(
         self,

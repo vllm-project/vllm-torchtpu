@@ -83,8 +83,48 @@ def _full(x: jax.Array, op) -> jax.Array:
     return op(op(x, axis=first, keepdims=True), axis=1 - first, keepdims=True)
 
 
-def _slab_token(r, params_ref, draft_ref, logits_ref, u_ref, *, ids, valid, keyed):
-    """Row ``r``'s token ``[1, 1]``: the row is a dense ``[G, W]`` slab."""
+# bf16 logits in order as 16-bit keys: key(b) = b + 0x8000 for b >= 0,
+# 0xFFFF - b for b < 0 (bit patterns b); -inf and +inf are keys 0x7F and
+# 0xFF80, the NaN codes beyond them are clamped onto them.
+_KEY_NEG_INF, _KEY_POS_INF, _KEY_BITS = 0x7F, 0xFF80, 16
+_DRAFT_BLOCK = 16
+
+
+def _logit_of_key(key: jax.Array) -> jax.Array:
+    """f32 value of the bf16 logit with ordered key ``key`` (int32)."""
+    key = jnp.clip(key, _KEY_NEG_INF, _KEY_POS_INF)
+    bits = jnp.where(key >= 0x8000, key - 0x8000, 0xFFFF - key)
+    return lax.bitcast_convert_type(lax.shift_left(bits, 16), jnp.float32)
+
+
+def _slab_token(
+    r,
+    params_ref,
+    draft_ref,
+    logits_ref,
+    u_ref,
+    *,
+    ids,
+    valid,
+    keyed,
+    full=False,
+    logit_search=False,
+    gather_draft=False,
+):
+    """Row ``r``'s token ``[1, 1]``: the row is a dense ``[G, W]`` slab.
+
+    With ``full`` (TPU_SPEC_FULL_VERIFY_KERNEL) also the row's argmax and the
+    accept test's p(draft) under the top-p distribution (draft -1 reads id 0,
+    as the XLA path's clamped gather does): ``(token, argmax, p_draft)``.
+
+    ``logit_search`` (bf16 logits): search the top-p threshold among the 2^16
+    bf16 logit values instead of the 2^30 float32 probabilities. p = f(x) is one
+    elementwise function of the logit, non-decreasing as compiled on tpu7x (the
+    exactness rests on that; checked on device), so each candidate f(tau)
+    selects a set {p >= f(tau)} the float search also tests (the same sums),
+    and the search ends on a threshold that keeps the same elements: 16 passes
+    instead of 30. ``gather_draft``: p(draft) from
+    the draft's own slab row instead of a masked pass (a sum of one nonzero)."""
     temperature, top_p, draft = params_ref[0, r], params_ref[1, r], draft_ref[r]
     x = logits_ref[r].astype(jnp.float32)
     if valid is not None:
@@ -92,20 +132,40 @@ def _slab_token(r, params_ref, draft_ref, logits_ref, u_ref, *, ids, valid, keye
     x_max = _full(x, jnp.max)
     argmax = _full(jnp.where(x == x_max, ids, _BIG), jnp.min)
     denom = temperature + TEMPERATURE_EPS
-    e = jnp.exp(x / denom - x_max / denom)
-    p = e / _full(e, jnp.sum)
-    # The largest float32 threshold whose mass at or above stays >= top_p.
-    bits = jnp.zeros((1, 1), jnp.int32)
-    for bit in reversed(range(_THRESHOLD_BITS)):
-        mid = bits | (1 << bit)
-        t = lax.bitcast_convert_type(mid, jnp.float32)
-        mass = _full(jnp.where(p >= t, p, 0.0), jnp.sum)
-        bits = jnp.where(mass < top_p, bits, mid)
-    threshold = jnp.where(
-        top_p < 1.0, lax.bitcast_convert_type(bits, jnp.float32), -1.0
-    )
+
+    def prob(logit):
+        return jnp.exp(logit / denom - x_max / denom)
+
+    e = prob(x)
+    e_sum = _full(e, jnp.sum)
+    p = e / e_sum
+    if logit_search:
+
+        def threshold_of(key):
+            tau = _logit_of_key(jnp.broadcast_to(key, (8, 128)))
+            return (prob(tau) / e_sum)[0:1, 0:1]
+
+        # The largest logit key whose threshold's mass stays >= top_p.
+        key = jnp.zeros((1, 1), jnp.int32)
+        for bit in reversed(range(_KEY_BITS)):
+            mid = key | (1 << bit)
+            mass = _full(jnp.where(p >= threshold_of(mid), p, 0.0), jnp.sum)
+            key = jnp.where(mass < top_p, key, mid)
+        threshold = jnp.where(top_p < 1.0, threshold_of(key), -1.0)
+    else:
+        # The largest float32 threshold whose mass at or above stays >= top_p.
+        bits = jnp.zeros((1, 1), jnp.int32)
+        for bit in reversed(range(_THRESHOLD_BITS)):
+            mid = bits | (1 << bit)
+            t = lax.bitcast_convert_type(mid, jnp.float32)
+            mass = _full(jnp.where(p >= t, p, 0.0), jnp.sum)
+            bits = jnp.where(mass < top_p, bits, mid)
+        threshold = jnp.where(
+            top_p < 1.0, lax.bitcast_convert_type(bits, jnp.float32), -1.0
+        )
     kept = jnp.where(p >= threshold, e, 0.0)
-    q = jnp.where(ids == draft, 0.0, kept / _full(kept, jnp.sum))
+    kept_sum = _full(kept, jnp.sum)
+    q = jnp.where(ids == draft, 0.0, kept / kept_sum)
     u = uniform_from_key(ids, u_ref[r]) if keyed else u_ref[r]
     u = jnp.clip(u, _TINY, 1.0 - _EPS)
     score = q / (-jnp.log(u) + _TINY)
@@ -113,7 +173,44 @@ def _slab_token(r, params_ref, draft_ref, logits_ref, u_ref, *, ids, valid, keye
         score = jnp.where(valid, score, 0.0)  # whatever the padding's u
     token = _full(jnp.where(score == _full(score, jnp.max), ids, _BIG), jnp.min)
     sampled = (temperature != 0.0) & (_full(q, jnp.max) > 0.0)
-    return jnp.where(sampled, token, argmax)
+    result = jnp.where(sampled, token, argmax)
+    if not full:
+        return result
+    safe = jnp.maximum(draft, 0)
+    if gather_draft:  # dense rows (`top_p_rows` checks)
+        width = ids.shape[1]
+        g, lane = safe // width, safe % width
+        # The block of rows holding the draft: an aligned block, or past the
+        # last whole one the slab's (static) last _DRAFT_BLOCK rows.
+        groups = ids.shape[0]
+        n = min(_DRAFT_BLOCK, groups)
+        whole = groups // n * n
+        lo = pl.multiple_of(jnp.minimum(g, whole - 1) // n * n, n)
+        block = logits_ref[r, pl.ds(lo, n), :]
+        if whole < groups:
+            tail = logits_ref[r, pl.ds(groups - n, n), :]
+            lo = jnp.where(g < whole, lo, groups - n)
+            block = jnp.where(g < whole, block, tail)
+        e_d = prob(block.astype(jnp.float32))
+        kept_d = jnp.where(e_d / e_sum >= threshold, e_d, 0.0)
+        shape = (n, width)
+        hit = (lax.broadcasted_iota(jnp.int32, shape, 0) == g - lo) & (
+            lax.broadcasted_iota(jnp.int32, shape, 1) == lane
+        )
+        kept_draft = _full(jnp.where(hit, kept_d, 0.0), jnp.max)
+        p_draft = kept_draft / kept_sum
+    else:
+        p_draft = _full(jnp.where(ids == safe, kept, 0.0), jnp.sum) / kept_sum
+    return result, argmax, p_draft
+
+
+def _full_lanes(result) -> jax.Array:
+    """``[1, 128]`` int32 of a ``full`` row result: lane 0 the token, lane 1
+    the argmax, lane 2 p(draft)'s float32 bits."""
+    token, argmax, p_draft = result
+    lane = lax.broadcasted_iota(jnp.int32, (1, 128), 1)
+    p_bits = lax.bitcast_convert_type(p_draft, jnp.int32)
+    return jnp.where(lane == 0, token, jnp.where(lane == 1, argmax, p_bits))
 
 
 def _kernel(
@@ -129,9 +226,15 @@ def _kernel(
     vocab,
     keyed,
     skip_pad=False,
+    full=False,
+    row0=0,
+    logit_search=False,
+    gather_draft=False,
 ):
     """``u_ref``: the uniforms ``[rows, G, W]`` in VMEM, or with ``keyed``
     each row's stream key in SMEM (`uniform_from_key` of the vocab ids).
+    ``row0`` (static): the first input row read (params / draft / logits /
+    u row ``row0 + r`` goes to out sublane ``r``); 0 in the served call.
 
     With ``skip_pad`` (TPU_SAMPLER_TOP_P_SKIP_PAD) a row whose top_p is
     `PAD_TOP_P` runs nothing and keeps token 0; the other rows run the very
@@ -154,26 +257,141 @@ def _kernel(
         ids=ids,
         valid=valid,
         keyed=keyed,
+        full=full,
+        logit_search=logit_search,
+        gather_draft=gather_draft,
     )
+
+    def lanes(r):
+        result = token(row0 + r)
+        return _full_lanes(result) if full else jnp.broadcast_to(result, (1, 128))
+
     if skip_pad:
         out_ref[...] = jnp.zeros((ROWS, 128), jnp.int32)
         for r in range(rows):
 
-            @pl.when(params_ref[1, r] < _PAD_TEST)
+            @pl.when(params_ref[1, row0 + r] < _PAD_TEST)
             def _(r=r):
-                out_ref[pl.ds(r, 1), :] = jnp.broadcast_to(token(r), (1, 128))
+                out_ref[pl.ds(r, 1), :] = lanes(r)
 
         return
     sublane = lax.broadcasted_iota(jnp.int32, (ROWS, 128), 0)
     out = jnp.zeros((ROWS, 128), jnp.int32)
     for r in range(rows):
-        result = token(r)
-        out = jnp.where(sublane == r, jnp.broadcast_to(result, (ROWS, 128)), out)
+        out = jnp.where(sublane == r, jnp.broadcast_to(lanes(r), (ROWS, 128)), out)
     out_ref[...] = out
 
 
 def supports(rows: int, vocab: int) -> bool:
     return 0 < rows <= ROWS and vocab % 128 == 0
+
+
+# ---------------------------------------------------------------------------
+# In-parent parts: `top_p_rows`' body for a parent Pallas kernel.
+# ---------------------------------------------------------------------------
+
+
+def rows_scratch() -> list:
+    """`rows_body`'s scratch: none (every value lives in vregs / the operands)."""
+    return []
+
+
+def rows_operand_spaces(keyed: bool) -> tuple:
+    """Memory spaces of `rows_body`'s operands (params, draft, logits, u, out):
+    params f32 [2, >= row0 + rows] SMEM, draft int32 [>= row0 + rows] SMEM,
+    logits [>= row0 + rows, G, W] VMEM, u int32 keys SMEM (``keyed``) or f32
+    uniforms [>= row0 + rows, G, W] VMEM, out int32 [8, 128] VMEM."""
+    return (
+        pltpu.SMEM,
+        pltpu.SMEM,
+        pltpu.VMEM,
+        pltpu.SMEM if keyed else pltpu.VMEM,
+        pltpu.VMEM,
+    )
+
+
+def rows_body(
+    params_ref,
+    draft_ref,
+    logits_ref,
+    u_ref,
+    out_ref,
+    *scratch,
+    rows: int,
+    groups: int,
+    lanes: int,
+    keyed: bool,
+    row_width: int | None = None,
+    vocab: int | None = None,
+    skip_pad: bool = False,
+    full: bool = False,
+    row0: int = 0,
+):
+    """`top_p_rows`' kernel inside a parent kernel (same ops, same bits):
+    rows ``row0 .. row0 + rows - 1`` (rows <= 8, all static) of the operands
+    (`rows_operand_spaces`) into ``out_ref`` [8, 128] int32 (row r's word in
+    sublane r: the token, or with ``full`` token / argmax / p(draft) bits in
+    lanes 0 / 1 / 2; sublanes past ``rows`` 0). ``groups`` x ``lanes`` = G x W,
+    each logits row's slab; ``row_width`` / ``vocab`` / ``skip_pad`` / ``full``
+    as `top_p_rows`. ``scratch``: `rows_scratch()` (empty). A parent with T > 8
+    rows calls it per 8 rows, out_ref.at[pl.ds(lo, 8)] and row0=lo (or uses
+    `rows_in_parent`)."""
+    assert not scratch, "top_p_rows takes no scratch"
+    if lanes % 128 or not supports(rows, groups * lanes):
+        raise ValueError(f"top_p_rows does not take logits {(rows, groups, lanes)}")
+    width = lanes if row_width is None else row_width
+    _kernel(
+        params_ref,
+        draft_ref,
+        logits_ref,
+        u_ref,
+        out_ref,
+        rows=rows,
+        shape=(groups, lanes),
+        width=width,
+        vocab=groups * width if vocab is None else vocab,
+        keyed=keyed,
+        skip_pad=skip_pad,
+        full=full,
+        row0=row0,
+    )
+
+
+def rows_in_parent(
+    params_ref,
+    draft_ref,
+    logits_ref,
+    u_ref,
+    out_ref,
+    *,
+    rows: int,
+    groups: int,
+    lanes: int,
+    keyed: bool,
+    row_width: int | None = None,
+    vocab: int | None = None,
+    skip_pad: bool = False,
+    full: bool = False,
+):
+    """`rows_body` over any row count, 8 rows per call (the served
+    ``verify_rows`` split): out_ref int32 [round_up(rows, 8), 128]."""
+    for lo in range(0, rows, ROWS):
+        rows_body(
+            params_ref,
+            draft_ref,
+            logits_ref,
+            u_ref,
+            out_ref.at[pl.ds(lo, ROWS)],
+            rows=min(ROWS, rows - lo),
+            groups=groups,
+            lanes=lanes,
+            keyed=keyed,
+            row_width=row_width,
+            vocab=vocab,
+            skip_pad=skip_pad,
+            full=full,
+            row0=lo,
+        )
 
 
 def top_p_rows(
@@ -185,6 +403,9 @@ def top_p_rows(
     row_width: int | None = None,
     vocab: int | None = None,
     skip_pad: bool = False,
+    full: bool = False,
+    logit_search: bool = False,
+    gather_draft: bool = False,
 ) -> jax.Array:
     """Token per row of ``logits`` ``[rows, G, W]`` (rows <= 8, W a multiple
     of 128), sampling with uniforms ``recover_u`` f32 ``[rows, G, W]``, or
@@ -197,14 +418,26 @@ def top_p_rows(
     ``[2, rows]``: temperature (0: greedy) and top_p (>= 1: no top-p;
     `PAD_TOP_P` with ``skip_pad``: a padding row, not computed, token 0);
     ``draft`` int32 ``[rows]``: the rejected draft to exclude (-1: none).
-    Returns int32 ``[8, 128]``, row r's token in sublane r."""
+    Returns int32 ``[8, 128]``, row r's token in sublane r. With ``full``
+    (TPU_SPEC_FULL_VERIFY_KERNEL) row r's sublane holds the token in lane 0,
+    the argmax in lane 1 and p(draft)'s float32 bits in lane 2.
+    ``logit_search`` (bf16 logits) and ``gather_draft`` (``full``, dense rows):
+    the same outputs bit for bit, fewer passes (`_slab_token`)
+    (TPU_SAMPLER_TOPP_LOGIT_SEARCH)."""
     rows, groups, lanes = logits.shape
     if lanes % 128 or not supports(rows, groups * lanes):
         raise ValueError(f"top_p_rows does not take logits {logits.shape}")
     width = lanes if row_width is None else row_width
+    if logit_search and logits.dtype != jnp.bfloat16:
+        raise ValueError(f"logit_search searches bf16 logits, not {logits.dtype}")
+    dense = width == lanes and (vocab is None or vocab == groups * lanes)
+    if gather_draft and not (full and dense):
+        raise ValueError("gather_draft reads p(draft) of a full, dense-row call")
     keyed = recover_u.ndim == 1
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    # The kernel is `rows_body`'s `_kernel` itself (rows_body only validates
+    # and forwards), so the served Mosaic module keeps its name.
     return pl.pallas_call(
         functools.partial(
             _kernel,
@@ -214,10 +447,14 @@ def top_p_rows(
             vocab=groups * width if vocab is None else vocab,
             keyed=keyed,
             skip_pad=skip_pad,
+            full=full,
+            logit_search=logit_search,
+            gather_draft=gather_draft,
         ),
         in_specs=[smem, smem, vmem, smem if keyed else vmem],
         out_specs=vmem,
         out_shape=jax.ShapeDtypeStruct((ROWS, 128), jnp.int32),
+        scratch_shapes=rows_scratch(),
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=48 << 20),
         interpret=interpret,
     )(params, draft, logits, recover_u)

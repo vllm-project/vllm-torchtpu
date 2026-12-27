@@ -1,0 +1,655 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""MiniMax M3 feed-forward blocks."""
+
+from typing import NamedTuple
+
+import jax.numpy as jnp
+import torch
+from torch import nn
+from transformers import PreTrainedConfig
+from vllm.model_executor.layers.activation import SiluAndMulWithClamp
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    RowParallelLinear,
+)
+from vllm.model_executor.layers.quantization import QuantizationConfig
+
+import vllm_torchtpu.envs as envs  # experimental-env-read: shared lever (envs.py)
+from vllm_torchtpu.distributed import pallas_all_reduce
+from vllm_torchtpu.kernels.collectives import combine_reduce_scatter as combine_rs
+from vllm_torchtpu.kernels.megablox import tc_combine
+from vllm_torchtpu.layers.adapter import moe_permute, moe_route_select, moe_routing
+from vllm_torchtpu.layers.core import fused_moe_gmm
+from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    combine_col_blocks,
+    tc_combine_min_tokens,
+)
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.models.minimax_m3.experimental import nvfp4_dense, sp_ag_qkv
+from vllm_torchtpu.models.minimax_m3.experimental import plan as model_plan
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import shared_gate_up
+from vllm_torchtpu.models.minimax_m3.experimental.ops.shared_gate_up import (
+    get_words_gate_up_act_op,
+)
+from vllm_torchtpu.models.minimax_m3.experimental.quant import (
+    MiniMaxM3Mxfp8LinearMethod,
+)
+
+logger = init_logger(__name__)
+
+# A bf16 copy of the router weight, registered on the gate by
+# models/minimax_m3/experimental/mega_moe.py (mega_moe_opts=gate_bf16) on the
+# layers Kernel A runs on, so both of the layer's decode subgraphs read the same
+# tensor.
+ROUTER_BF16 = "_router_w_bf16"
+
+# The checkpoint config may omit swiglu_beta; SwiGLU-OAI's up-bias is 1.
+_DEFAULT_SWIGLU_BETA = 1.0
+
+# An SP step's gathered rows: bf16, or e4m3 with per-row f32 scales [T, 1]. The
+# e4m3 rows of a step routed before its gather may come as int32 words
+# [T, H / 4] (`MiniMaxM3MoE.gathers_words`).
+Rows = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+
+
+def cat_rows(pieces: "Rows | list[Rows]") -> Rows:
+    """One row block from an SP step's gathered row pieces
+    (sp_ffn_pieces); a single block passes through."""
+    if not isinstance(pieces, list):
+        return pieces
+    if isinstance(pieces[0], tuple):
+        return (torch.cat([p[0] for p in pieces]), torch.cat([p[1] for p in pieces]))
+    return torch.cat(pieces)
+
+
+class GatherRoute(NamedTuple):
+    """`MiniMaxM3MoE.route_before_gather`'s routing of an SP step's rows: the
+    picks (`moe_routing.route`'s weights [T, k] and ids [T, k]) and views of
+    the shared expert's e4m3 gate_up and down_proj (weight, scale), read
+    before the routing bias as the gathered-rows path reads them."""
+
+    weights: torch.Tensor
+    ids: torch.Tensor
+    shared_gate_up: tuple[torch.Tensor, torch.Tensor]
+    shared_down: tuple[torch.Tensor, torch.Tensor]
+
+
+def _dequant(x: Rows) -> torch.Tensor:
+    return (x[0].float() * x[1]).to(torch.bfloat16) if isinstance(x, tuple) else x
+
+
+def swiglu_params(config: PreTrainedConfig) -> tuple[float, float, float]:
+    """``(limit, alpha, beta)`` of the SwiGLU-OAI activation."""
+    if config.hidden_act != "swigluoai":
+        raise ValueError(f"Unsupported activation {config.hidden_act!r}")
+    return (
+        config.swiglu_limit,
+        config.swiglu_alpha,
+        getattr(config, "swiglu_beta", _DEFAULT_SWIGLU_BETA),
+    )
+
+
+class MiniMaxM3MLP(nn.Module):
+    """Dense SwiGLU-OAI MLP: ``g * sigmoid(alpha * g) * (u + beta)``."""
+
+    def __init__(
+        self,
+        config: PreTrainedConfig,
+        intermediate_size: int,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+        reduce_results: bool = True,
+    ) -> None:
+        super().__init__()
+        self.gate_up_proj = MergedColumnParallelLinear(
+            config.hidden_size,
+            [intermediate_size] * 2,
+            bias=False,
+            quant_config=quant_config,
+            prefix=f"{prefix}.gate_up_proj",
+        )
+        self.down_proj = RowParallelLinear(
+            intermediate_size,
+            config.hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            reduce_results=reduce_results,
+            prefix=f"{prefix}.down_proj",
+        )
+        limit, alpha, beta = swiglu_params(config)
+        self.act_fn = SiluAndMulWithClamp(swiglu_limit=limit, alpha=alpha, beta=beta)
+        # `words_activation`'s op: torch_tpu builds jax ops outside a trace.
+        self._words_gate_up_act = get_words_gate_up_act_op(limit, alpha, beta)
+
+    def forward(self, x: Rows | list[Rows] | sp_ag_qkv.ShardRows) -> torch.Tensor:
+        """``x`` may come as e4m3 rows with per-row f32 scales (an SP step's
+        e4m3 all-gather), which gate_up_proj contracts as e4m3, as a list
+        of such gathered row pieces, joined in order, or as this rank's
+        un-gathered e4m3 rows (`sp_ag_qkv.mlp_applies`), gathered inside the
+        gate_up matmul."""
+        # nvfp4_dense: gate_up + activation + down in one fp4 kernel.
+        out = nvfp4_dense.mlp_forward(self, x)
+        if out is not None:
+            return out
+        x, _ = self.down_proj(self.activation(x))
+        return x
+
+    def e4m3_gate_up(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """`activation`'s e4m3 gate_up weight and scale as views (quant
+        `e4m3_weights`), or None when it does not contract e4m3 rows as e4m3."""
+        proj = self.gate_up_proj
+        qm = proj.quant_method
+        if (
+            not isinstance(qm, MiniMaxM3Mxfp8LinearMethod)
+            or proj.weight.dtype != torch.float8_e4m3fn
+        ):
+            return None
+        return qm.e4m3_weights(proj)
+
+    def words_activation_supported(self, num_tokens: int) -> bool:
+        """Whether `words_activation` tiles ``num_tokens`` rows. Reads no
+        tensor (a trace's graph inputs follow first use): the e4m3 weight
+        itself is `e4m3_gate_up`'s check."""
+        proj = self.gate_up_proj
+        return shared_gate_up.supported(
+            num_tokens, proj.input_size, proj.output_size_per_partition
+        )
+
+    def words_activation(
+        self,
+        rows: tuple[torch.Tensor, torch.Tensor],
+        gate_up_w: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        """`activation` of e4m3 rows given as int32 words [T, K / 4] with
+        their f32 scales [T, 1] (`MiniMaxM3MoE.gathers_words`), as one kernel
+        (`shared_gate_up`); ``gate_up_w``: `e4m3_gate_up`'s views."""
+        return self._words_gate_up_act(*rows, *gate_up_w)
+
+    def activation(
+        self,
+        x: Rows | list[Rows] | sp_ag_qkv.ShardRows,
+        gate_up_w: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """``act_fn(gate_up_proj(x))``: the down projection's input.
+        ``gate_up_w``: `e4m3_gate_up`'s views, for e4m3 rows."""
+        if isinstance(x, sp_ag_qkv.ShardRows):
+            return self.act_fn(sp_ag_qkv.ag_gate_up(self, x))
+        x = cat_rows(x)
+        if gate_up_w is not None:
+            assert isinstance(x, tuple)
+            gate_up = self.gate_up_proj.quant_method.apply_e4m3_rows(
+                self.gate_up_proj, *x, weights=gate_up_w
+            )
+        elif isinstance(x, tuple):
+            qm = self.gate_up_proj.quant_method
+            if not isinstance(qm, MiniMaxM3Mxfp8LinearMethod):
+                gate_up, _ = self.gate_up_proj((x[0].float() * x[1]).to(torch.bfloat16))
+            else:
+                # gate_up_proj is bias-free and keeps the linear's forward = apply.
+                gate_up = qm.apply_e4m3_rows(self.gate_up_proj, *x)
+        else:
+            rows = self.__dict__.get("_e4m3_rows")
+            if rows is not None and rows[0].shape[0] == x.shape[0]:
+                # Shared expert of an SP step (sp_e4m3_shared):
+                # x is the bf16 dequantization of these e4m3 rows.
+                return self.activation(rows)
+            gate_up, _ = self.gate_up_proj(x)
+        return self.act_fn(gate_up)
+
+
+class MiniMaxM3MoE(nn.Module):
+    """Sigmoid-routed experts plus one always-on shared expert.
+
+    The routing bias only picks the experts; the picked sigmoid scores are
+    renormalized and scaled by ``routed_scaling_factor``.
+    """
+
+    def __init__(
+        self,
+        config: PreTrainedConfig,
+        quant_config: QuantizationConfig | None,
+        prefix: str,
+    ) -> None:
+        super().__init__()
+        num_experts = config.num_local_experts
+        self.gate = GateLinear(
+            config.hidden_size,
+            num_experts,
+            bias=False,
+            params_dtype=torch.float32,
+            out_dtype=torch.float32,
+            prefix=f"{prefix}.gate",
+        )
+        self.e_score_correction_bias = nn.Parameter(
+            torch.empty(num_experts, dtype=torch.float32), requires_grad=False
+        )
+        self.shared_experts = MiniMaxM3MLP(
+            config,
+            config.shared_intermediate_size * config.n_shared_experts,
+            quant_config,
+            prefix=f"{prefix}.shared_experts",
+            reduce_results=False,
+        )
+        limit, alpha, beta = swiglu_params(config)
+        self.experts = FusedMoEFactory(
+            num_experts=num_experts,
+            top_k=config.num_experts_per_tok,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.intermediate_size,
+            scoring_func=config.scoring_func,
+            e_score_correction_bias=self.e_score_correction_bias,
+            renormalize=True,
+            # w13 is [all gates; all ups], not gpt-oss's interleaved layout.
+            activation="swigluoai_uninterleave",
+            swiglu_limit=limit,
+            swiglu_alpha=alpha,
+            swiglu_beta=beta,
+            routed_scaling_factor=config.routed_scaling_factor,
+            router_logits_dtype=torch.float32,
+            shared_experts=self.shared_experts,
+            quant_config=quant_config,
+            prefix=f"{prefix}.experts",
+        )
+        # shared_in_combine: the nvfp4 experts method prebuilds the
+        # shared-expert-in-combine kernel at load (shared hook, default off).
+        self.experts.routed_experts.prebuild_shared_in_combine = model_plan.value(
+            "shared_in_combine"
+        )
+        # moe_route_plan / moe_fold_partial_tiles / moe_fold_windows: levers
+        # of the shared MoE path, read when fused_moe_func traces (shared
+        # hook, default off).
+        fused_moe_gmm.set_model_levers(
+            route_plan=model_plan.value("moe_route_plan"),
+            fold_partial_tiles=model_plan.value("moe_fold_partial_tiles"),
+            fold_windows=model_plan.value("moe_fold_windows"),
+            fold_untiled_all=model_plan.value("moe_fold_untiled_all"),
+            fold_small_buckets=model_plan.value("moe_fold_small_buckets"),
+            fold_dense_permute=model_plan.value("moe_fold_dense_permute"),
+        )
+        # VLLM_TPU_MOE_EXPERT_PERMUTATION: the router emits physical expert ids.
+        moe_permute.permute_router(
+            self.experts,
+            gate_weight=self.gate.weight,
+            e_score_correction_bias=self.e_score_correction_bias,
+        )
+        # Set by `arm_combine_rs` once this layer's fused combine
+        # reduce-scatter op is built: the fewest tokens its steps take it at.
+        self._combine_rs_min_tokens: int | None = None
+
+    def router_logits(self, x: torch.Tensor) -> torch.Tensor:
+        """f32 router logits of bf16 rows ``x``. A bf16 gate weight
+        (`store_router_weight_bf16`) is widened in the dot. The dot runs at
+        XLA's default precision, one bf16 MXU pass on TPU, which rounds an
+        f32 weight to bf16 anyway: same logits as the f32 weight, from half
+        the weight bytes. A higher default matmul precision would break that
+        equality; revisit router_weight_bf16 with it.
+        With the bf16 router copy (ROUTER_BF16, mega_moe_opts=gate_bf16) the
+        f32 matmul reads it widened to f32: the bits of the f32 weight's
+        GateLinear (tier 6: x in f32, F.linear)."""
+        w16 = self.gate._buffers.get(ROUTER_BF16)
+        if w16 is not None:
+            return torch.nn.functional.linear(
+                x.to(torch.float32), w16.to(torch.float32)
+            )
+        weight = self.gate._parameters.get("weight")
+        if weight is None or weight.dtype != torch.bfloat16:
+            return self.gate(x)[0]
+        return nn.functional.linear(x.float(), weight.float())
+
+    _router_logits = router_logits
+
+    def store_router_weight_bf16(self) -> None:
+        """Keep the gate weight in bf16 (router_weight_bf16):
+        each step then copies 1.5 MiB of it per layer instead of 3 MiB."""
+        weight = self.gate.weight
+        if weight.dtype != torch.float32:
+            return
+        # A fresh bf16 buffer (replace_parameter would keep the f32 storage);
+        # the loader stays, so a reload still permutes the rows.
+        bf16 = nn.Parameter(weight.data.to(torch.bfloat16), requires_grad=False)
+        loader = weight.__dict__.get("weight_loader")
+        if loader is not None:
+            bf16.weight_loader = loader
+        self.gate.weight = bf16
+        # The decode routing kernel can then compute the router matmul from
+        # this weight itself (TPU_MOE_ROUTE_SELECT_ROUTER_MAX_TOKENS).
+        moe_route_select.attach_gate(self.experts.routed_experts, bf16)
+
+    def forward(
+        self,
+        hidden_states: Rows | list[Rows],
+        route: GatherRoute | None = None,
+        reduce_scatter=None,
+        row_pieces: tuple[int, int] | None = None,
+    ) -> torch.Tensor:
+        """``hidden_states`` may come as e4m3 rows with per-row f32 scales (an
+        SP step's e4m3 all-gather): the router and the experts (shared expert
+        included) take them dequantized to bf16, except with ``route``, where
+        the shared expert and the routed experts take them as e4m3. An SP step
+        with row pieces (sp_ffn_pieces) hands the gathered
+        pieces as a list (`_join_pieces`). ``route``: the gathered rows' routing from
+        `route_before_gather`, which replaces the router here.
+        ``reduce_scatter``: `combine_rs_armed`'s record, with ``route``: the
+        output is then this rank's TP reduce-scattered rows of the sum.
+        ``row_pieces`` (tp, n), with ``route``: the output rows in n pieces,
+        piece i every one of the tp row blocks' i-th part, combined piece by
+        piece (`fused_moe_func`'s ``row_pieces``)."""
+        if route is not None:
+            if not model_plan.value("route_before_gather"):
+                # sp_route_before_gather: the routed experts take the rows
+                # dequantized to bf16.
+                q8, row_scale = hidden_states
+                x = (q8.float() * row_scale).to(torch.bfloat16)
+                return self._forward_shared_in_combine(x, None, hidden_states, route)
+            return self._forward_shared_in_combine(
+                None, None, hidden_states, route, reduce_scatter, row_pieces
+            )
+        if reduce_scatter is not None or row_pieces is not None:
+            raise ValueError("the fused combine reduce-scatter takes routed rows")
+        rows = None
+        router_logits = None
+        if isinstance(hidden_states, list):
+            hidden_states, rows, router_logits = self._join_pieces(hidden_states)
+        elif isinstance(hidden_states, tuple):
+            q8, row_scale = hidden_states
+            hidden_states = (q8.float() * row_scale).to(torch.bfloat16)
+            if model_plan.value("sp_e4m3_shared") or model_plan.value("local_e4m3_rows"):
+                rows = (q8, row_scale)
+        if router_logits is None:
+            router_logits = self.router_logits(hidden_states)
+        if self._shared_in_combine(hidden_states.shape[0]):
+            return self._forward_shared_in_combine(hidden_states, router_logits, rows)
+        if rows is None:
+            return self.experts(hidden_states=hidden_states, router_logits=router_logits)
+        # The shared expert runs inside the MoE runner on hidden_states; hand
+        # it the e4m3 rows for the duration of this call.
+        self.shared_experts.__dict__["_e4m3_rows"] = rows
+        try:
+            return self.experts(hidden_states=hidden_states, router_logits=router_logits)
+        finally:
+            self.shared_experts.__dict__.pop("_e4m3_rows", None)
+
+    def _join_pieces(
+        self, pieces: list[Rows]
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor]:
+        """An SP step's gathered row pieces (piece-major rows; the layer sets
+        their padding mask, model.py `_ffn_sp`) as (bf16 rows, the e4m3 rows
+        for sp_e4m3_shared or None, router logits). Each piece
+        is dequantized and routed on its own, so that work can start on a
+        piece while the next one lands; every step is row-local (same bits
+        as one block). This is the hook where the whole MoE sees the pieces:
+        an op that wants them separately can take ``pieces`` here."""
+        rows_bf16 = [_dequant(p) for p in pieces]
+        router_logits = torch.cat([self.router_logits(x) for x in rows_bf16])
+        hidden_states = torch.cat(rows_bf16)
+        rows = None
+        if model_plan.value("sp_e4m3_shared") and isinstance(pieces[0], tuple):
+            rows = cat_rows(pieces)
+        return hidden_states, rows, router_logits
+
+    def route_before_gather(
+        self, q8: torch.Tensor, row_scale: torch.Tensor, tp_size: int
+    ) -> GatherRoute | None:
+        """The routing of this rank's rows of an SP step (e4m3 ``q8`` with
+        per-row scales, before the FFN all-gather): the picks `forward`
+        would make for them from the gathered rows, row-local math on 1 /
+        ``tp_size`` of the rows (route_before_gather, or sp_route_before_gather
+        with the routed experts on bf16 rows; r5 e14ffbfcdb). The
+        caller gathers the picks with the rows and passes them to `forward`.
+        None where `forward` routes the gathered rows itself.
+
+        Module tensors are read in the order `forward`'s shared-in-combine
+        path reads them (gate weight, the `_shared_in_combine` checks, shared
+        gate_up, shared down_proj, then the routing bias), so this trace
+        takes its graph inputs in the order of the traces without it."""
+        num_tokens = q8.shape[0] * tp_size
+        if not (
+            (
+                model_plan.value("route_before_gather")
+                or model_plan.value("sp_route_before_gather")
+            )
+            and model_plan.value("sp_e4m3_shared")
+            and num_tokens >= model_plan.value("shared_in_combine_min_tokens")
+        ):
+            return None
+        x = (q8.float() * row_scale).to(torch.bfloat16)
+        router_logits = self.router_logits(x)
+        if not self._shared_in_combine(num_tokens):
+            return None
+        gate_up = self.shared_experts.e4m3_gate_up()
+        if gate_up is None:
+            return None
+        down = self.shared_experts.down_proj
+        shared_down = (
+            down.weight.view(down.weight.shape),
+            down.weight_scale.view(down.weight_scale.shape),
+        )
+        routed = self.experts.routed_experts
+        weights, ids = moe_routing.route(routed, x, router_logits)
+        return GatherRoute(weights, ids, gate_up, shared_down)
+
+    def gathers_words(self, num_tokens: int) -> bool:
+        """Whether an SP step of ``num_tokens`` that `route_before_gather`
+        routes gathers its e4m3 rows as int32 words [T, H / 4]
+        (`sp_norm.col_words`, `sp_norm.add_norm_quant`'s ``words``;
+        sp_gather_words): the routed experts' SparseCore
+        permute and the shared expert's `words_activation` read them as they
+        land, where an e4m3 array costs the permute a relayout of every row.
+        Reads no tensor (a trace's graph inputs follow first use); a step
+        `route_before_gather` declines keeps the e4m3 array."""
+        return (
+            model_plan.value("sp_gather_words")
+            # The routed experts read words only into fp8 x fp8 gate_up
+            # (fused_moe_func `_e4m3_rows_apply`); others would relay them out.
+            and envs.TPU_GMM_FP8_W8A8  # experimental-env-read: shared lever (envs.py)
+            and model_plan.value("route_before_gather")
+            and model_plan.value("sp_e4m3_shared")
+            and num_tokens >= model_plan.value("shared_in_combine_min_tokens")
+            and num_tokens % tc_combine.TOKEN_BLOCK == 0
+            and self.shared_experts.words_activation_supported(num_tokens)
+        )
+
+    def arm_combine_rs(self, armed) -> bool:
+        """Build this layer's fused combine reduce-scatter op over the armed
+        qar_reduce_scatter record ``armed`` (`pallas_all_reduce.arm`) when the
+        layer runs the shared-in-combine TensorCore combine with expert
+        parallelism; returns whether it did."""
+        routed = self.experts.routed_experts
+        if not self._shared_in_combine_layer() or routed._experts_start is None:
+            return False
+        min_tokens = tc_combine_min_tokens(routed.moe_config.experts_per_token)
+        if min_tokens is None:
+            return False
+        routed.quant_method.prebuild_shared_rs(
+            routed, armed, model_plan.value("combine_rs_parts")
+        )
+        self._combine_rs_min_tokens = min_tokens
+        return True
+
+    def combine_rs_armed(self, rows: Rows, route: GatherRoute, tp_ranks):
+        """The armed qar_reduce_scatter record (`pallas_all_reduce`) when this
+        layer's routed SP step (gathered e4m3 ``rows`` with
+        `route_before_gather`'s ``route``) can run its combine fused with
+        the TP row reduce-scatter of its output (`arm_combine_rs`,
+        `combine_reduce_scatter.supported`), so `forward` returns reduced
+        rows; else None."""
+        num_tokens, hidden = rows[1].shape[0], rows[0].shape[1]
+        if rows[0].dtype == torch.int32:  # `sp_norm.col_words`
+            hidden *= 4
+        min_tokens = self._combine_rs_min_tokens
+        if min_tokens is None or num_tokens < min_tokens:
+            return None
+        routed = self.experts.routed_experts
+        armed = pallas_all_reduce.qrs_armed_for(tp_ranks, num_tokens, hidden)
+        if armed is None:
+            return None
+        shared_w = route.shared_down[0]
+        w_dtype = (
+            jnp.float8_e4m3fn if shared_w.dtype == torch.float8_e4m3fn else jnp.bfloat16
+        )
+        if not combine_rs.supported(
+            num_tokens,
+            hidden,
+            routed.moe_config.experts_per_token,
+            routed.w13_weight.shape[0],
+            jnp.bfloat16,
+            shared_w.shape[0],
+            w_dtype,
+            parts=model_plan.value("combine_rs_parts"),
+        ):
+            return None
+        return armed
+
+    def output_col_blocks(self, num_tokens: int, hidden: int) -> int:
+        """Hidden-column blocks in which the shared-in-combine combine writes
+        this step's output (`combine_col_blocks`), each of which the caller
+        may reduce-scatter as soon as it is written; 1 on any other path."""
+        if not self._shared_in_combine(num_tokens):
+            return 1
+        return combine_col_blocks(num_tokens, hidden)
+
+    def _shared_in_combine(self, num_tokens: int) -> bool:
+        """shared_in_combine on a step whose layer reduces the
+        MoE output itself (SP steps: the runner would return shared + routed
+        unreduced), with the plain GMM path, routing weights carrying the
+        routed scale, an e4m3 per-channel shared down_proj, and a token count
+        the TensorCore combine tiles (other steps keep the runner's graph)."""
+        if (
+            num_tokens % tc_combine.TOKEN_BLOCK
+            or num_tokens < model_plan.value("shared_in_combine_min_tokens")
+        ):
+            return False
+        return (
+            self.experts.moe_config.skip_final_all_reduce
+            and self._shared_in_combine_layer()
+        )
+
+    def _shared_in_combine_layer(self) -> bool:
+        """`_shared_in_combine`'s conditions that hold for the layer's life
+        (skip_final_all_reduce is set only while an SP step traces)."""
+        if (
+            not model_plan.value("shared_in_combine")
+            or not envs.TPU_MOE_TC_COMBINE  # experimental-env-read: shared lever (envs.py)
+        ):
+            return False
+        runner = self.experts
+        down = self.shared_experts.down_proj
+        qm = runner.routed_experts.quant_method
+        return (
+            getattr(qm, "shared_in_combine_supported", None) is not None
+            and qm.shared_in_combine_supported()
+            and runner.routed_scaling_factor == 1.0
+            and down.weight.dtype == torch.float8_e4m3fn
+            and getattr(down, "weight_scale", None) is not None
+            and down.weight_scale.dim() == 1
+            and getattr(down, "bias", None) is None
+        )
+
+    def _forward_shared_in_combine(
+        self,
+        hidden_states: torch.Tensor | None,
+        router_logits: torch.Tensor | None,
+        rows: tuple[torch.Tensor, torch.Tensor] | None = None,
+        route: GatherRoute | None = None,
+        reduce_scatter=None,
+        row_pieces: tuple[int, int] | None = None,
+    ) -> torch.Tensor:
+        """The runner's unreduced shared + routed sum, with the shared
+        down_proj run inside the TensorCore combine (same roundings).
+        ``rows``: the e4m3 rows of sp_e4m3_shared, which the
+        shared gate_up contracts as the runner's shared expert would.
+        ``route``: `route_before_gather`'s, in place of ``router_logits``; the
+        routed experts then take the e4m3 ``rows`` as well (``hidden_states``
+        None; `fused_moe_func`'s ``hidden_scale``), or with sp_route_before_gather
+        alone the bf16 ``hidden_states``."""
+        routed = self.experts.routed_experts
+        if route is not None:
+            if rows[0].dtype == torch.int32:
+                act = self.shared_experts.words_activation(rows, route.shared_gate_up)
+            else:
+                act = self.shared_experts.activation(rows, route.shared_gate_up)
+            if hidden_states is not None:
+                # sp_route_before_gather: the routed experts take the rows
+                # dequantized to bf16.
+                return routed.quant_method.apply_monolithic_shared(
+                    routed,
+                    hidden_states,
+                    None,
+                    act,
+                    *route.shared_down,
+                    picks=(route.weights, route.ids),
+                )
+            q8, row_scale = rows
+            return routed.quant_method.apply_monolithic_shared(
+                routed,
+                q8,
+                None,
+                act,
+                *route.shared_down,
+                picks=(route.weights, route.ids),
+                reduce_scatter=reduce_scatter,
+                x_scale=row_scale,
+                row_pieces=row_pieces,
+            )
+        down = self.shared_experts.down_proj
+        act = self.shared_experts.activation(hidden_states if rows is None else rows)
+        # Consume the shared down_proj weight and scale here, right after the
+        # shared gate_up, as the runner's shared expert does. vLLM's
+        # split_graph orders a subgraph's inputs by first use; left to the
+        # combine op, these two would come after the routed experts' weights,
+        # and the warmup's shape-variant traces (this path only exists in the
+        # >= SHARED_IN_COMBINE_MIN_TOKENS trace) would take their inputs in a
+        # different order than the small-bucket trace, which refuses the
+        # bucket hand-over (ShapeSpecializationError at startup). The views
+        # are free.
+        shared_w = down.weight.view(down.weight.shape)
+        shared_scale = down.weight_scale.view(down.weight_scale.shape)
+        return routed.quant_method.apply_monolithic_shared(
+            routed,
+            hidden_states,
+            router_logits,
+            act,
+            shared_w,
+            shared_scale,
+        )
+
+
+def arm_combine_rs(model: nn.Module) -> int:
+    """combine_rs: build every qualifying MoE layer's fused
+    combine reduce-scatter op (`MiniMaxM3MoE.arm_combine_rs`); returns the
+    count. Needs qar_reduce_scatter armed on the TP group
+    (`pallas_all_reduce.arm`, sp_qrs)."""
+    from vllm.distributed import get_tp_group
+
+    layers = [m for m in model.modules() if isinstance(m, MiniMaxM3MoE)]
+    if not layers:
+        return 0
+    armed = pallas_all_reduce.armed_for(get_tp_group().ranks)
+    if armed is None or armed.qrs_tab is None:
+        logger.info(
+            "combine_rs not armed: qar_reduce_scatter is not armed "
+            "on the TP group (sp_qrs)"
+        )
+        return 0
+    count = sum(layer.arm_combine_rs(armed) for layer in layers)
+    logger.info(
+        "combine_rs: fused combine reduce-scatter armed on %d of %d "
+        "MoE layers",
+        count,
+        len(layers),
+    )
+    return count

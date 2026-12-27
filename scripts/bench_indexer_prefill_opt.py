@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Microbench: MSA indexer prefill block scores, TPU_MINIMAX_M3_INDEXER_PREFILL_OPT
+"""Microbench: MSA indexer prefill block scores, indexer_prefill_opt
 and the indexer tile knobs.
 
 One DCP rank's `msa_write_and_candidates_dcp` (writes + block scores + local
@@ -37,14 +37,20 @@ import time
 import jax
 import jax.numpy as jnp
 import numpy as np
+from minimax_knob_env import environ  # noqa: E402  (scripts/)
 
-from vllm_torchtpu.models.minimax_m3.kernels import msa, msa_dcp, msa_fp4, msa_indexer
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
+    msa,
+    msa_dcp,
+    msa_fp4,
+    msa_indexer,
+)
 
 PAGE, D = 128, 128
-OPT = "TPU_MINIMAX_M3_INDEXER_PREFILL_OPT"
-BQ = "TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q"
-K17 = "TPU_MINIMAX_M3_INDEXER_K17"
-K20 = "TPU_MINIMAX_M3_INDEXER_K20"
+OPT = "indexer_prefill_opt"
+BQ = "kv4_indexer_large_block_q"
+K17 = "indexer_k17"
+K20 = "indexer_k20"
 
 
 def _parse():
@@ -236,18 +242,18 @@ def apply_arm(kv, base_env, base_pps):
     # env at trace time: drop their cached traces between arms.
     jax.clear_caches()
     for k in _SET | {OPT, BQ, K17, K20}:
-        os.environ.pop(k, None)
+        environ.pop(k, None)
         if k in base_env:
-            os.environ[k] = base_env[k]
+            environ[k] = base_env[k]
     _SET.clear()
     msa_indexer.DEFAULT_PAGES_PER_STEP = base_pps
     for k, v in kv.items():
         if k == "PPS":
             msa_indexer.DEFAULT_PAGES_PER_STEP = int(v)
         else:
-            base_env.setdefault(k, os.environ[k]) if k in os.environ else None
+            base_env.setdefault(k, environ[k]) if k in environ else None
             _SET.add(k)
-            os.environ[k] = v
+            environ[k] = v
 
 
 def main():
@@ -257,7 +263,7 @@ def main():
         args.layers, args.iters, args.max_len, args.max_seqs = 2, 1, 1 << 15, 4
         args.cases = "1x1024@3000"
     g = max(1, args.dcp // 2)
-    base_env = {k: os.environ[k] for k in (OPT, BQ) if k in os.environ}
+    base_env = {k: environ[k] for k in (OPT, BQ) if k in environ}
     base_pps = msa_indexer.DEFAULT_PAGES_PER_STEP
     arms = parse_arms(args.arms)
     print(f"devices {jax.devices()[:1]}; dcp {args.dcp} g {g} topk {args.topk} "
@@ -321,7 +327,7 @@ def run_arm(args, interpret, case, name, kv, base_env, base_pps, make_args, iq,
                               f"us/layer", flush=True)  # fmt: skip
                         for n_, t in top[:9]:
                             print(f"OPS   {t:8.1f}  {n_[:100]}", flush=True)
-                        if os.environ.get("K17_OPSTATS"):
+                        if environ.get("K17_OPSTATS"):
                             for n_, st_ in op_stats(d).items():
                                 print(f"STATS {case} {name} {n_[:60]}: {st_}", flush=True)
             scores, nt, bq = large_scores(interpret)(

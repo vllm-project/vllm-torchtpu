@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Microbench: one DCP rank's MSA work per layer for fp8 vs 4-bit caches,
-and 4-bit with a shared scale page (TPU_MINIMAX_M3_KV4_SHARED_SCALES).
+and 4-bit with a shared scale page (kv4_shared_scales).
 
 Two halves per layer, on one TensorCore, as `msa_dcp` runs them:
 "score" = `msa_write_and_candidates_dcp` (KV / index-key writes, the
@@ -32,32 +32,36 @@ bytes of each cache layout.
 
 import argparse
 import json
-import os
 import statistics
 import time
+
+from minimax_knob_env import environ  # noqa: E402  (scripts/)
 
 # Served c48 / c64 MSA settings (the reference commands' env).
 for _k, _v in {
     "TPU_TIGHT_VMEM": "1",
-    "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_KERNEL": "1",
-    "TPU_MINIMAX_M3_MSA_DECODE_ONE_CALL": "1",
-    "TPU_MINIMAX_M3_INDEXER_LARGE_PAGES_PER_STEP": "64",
-    "TPU_MINIMAX_M3_INDEXER_DECODE_OPT": "noclamp+defer",
-    "TPU_MINIMAX_M3_INDEX_FOLD_OPT": "gather+compose",
-    "TPU_MINIMAX_M3_MSA_PREFILL_BLOCK_Q": "32",
-    "TPU_MINIMAX_M3_MSA_PREFILL_PAGES_PER_STEP": "16",
-    "TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE": "512",
-    "TPU_MINIMAX_M3_MSA_PREFILL_PAGE_CACHE_TILE_PAGES": "192",
-    "TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT": "packed",
-    "TPU_MINIMAX_M3_MSA_PREFILL_WIDTHS": "2/4/6/8/12",
+    "msa_decode_work_list_kernel": "1",
+    "msa_decode_one_call": "1",
+    "indexer_large_pages_per_step": "64",
+    "indexer_decode_opt": "noclamp+defer",
+    "index_fold_opt": "gather+compose",
+    "msa_prefill_block_q": "32",
+    "msa_prefill_pages_per_step": "16",
+    "msa_prefill_page_cache": "512",
+    "msa_prefill_page_cache_tile_pages": "192",
+    "msa_page_cache_sort": "packed",
+    "msa_prefill_widths": "2/4/6/8/12",
 }.items():
-    os.environ.setdefault(_k, _v)
+    environ.setdefault(_k, _v)
 
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 
-from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp, msa_fp4  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import (  # noqa: E402
+    msa_dcp,
+    msa_fp4,
+)
 
 PAGE, D, TOPK, HG = 128, 128, 16, 8  # HG query heads per KV head (TP 8)
 ROWS = 8  # verify rows per decode request

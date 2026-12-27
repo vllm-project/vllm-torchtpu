@@ -64,6 +64,36 @@ def _get_skip_pad_op():
     return op
 
 
+def _get_full_op(skip_pad: bool, fast: bool | None = None):
+    """`top_p_rows` with ``full`` (TPU_SPEC_FULL_VERIFY_KERNEL): the token,
+    the argmax and p(draft) per row; with ``fast`` (TPU_SAMPLER_TOPP_LOGIT_SEARCH
+    on bf16 logits) the kernel's 16-pass logit search and draft-row read."""
+    if fast is None:
+        fast = envs.TPU_SAMPLER_TOPP_LOGIT_SEARCH
+    key = ("full", skip_pad, fast)
+    op = _variant_ops.get(key)
+    if op is None:
+        import functools
+
+        from torch_tpu._internal import pallas
+
+        op = pallas.jax_op(
+            "pallas::top_p_rows_full"
+            + ("_skip_pad" if skip_pad else "")
+            + ("_logit_search" if fast else ""),
+            functools.partial(
+                kernel.top_p_rows,
+                skip_pad=skip_pad,
+                full=True,
+                logit_search=fast,
+                gather_draft=fast,
+            ),
+        )
+        op.register_fake(_fake)
+        _variant_ops[key] = op
+    return op
+
+
 def _get_shards_op(row_width: int, vocab: int):
     """`top_p_rows_shards` for one head geometry (TPU_SAMPLER_SHARD_LAYOUT)."""
     key = ("shards", row_width, vocab)
@@ -95,7 +125,25 @@ def arm(shard_geometry: tuple[int, int] | None = None) -> bool:
         _get_skip_pad_op()
     if envs.TPU_SAMPLER_SHARD_LAYOUT and shard_geometry is not None:
         _get_shards_op(*shard_geometry)
+    if envs.TPU_SPEC_FULL_VERIFY_KERNEL:
+        _get_full_op(envs.TPU_SAMPLER_TOP_P_SKIP_PAD, fast=False)
+        if envs.TPU_SAMPLER_TOPP_LOGIT_SEARCH:
+            _get_full_op(envs.TPU_SAMPLER_TOP_P_SKIP_PAD, fast=True)
     return True
+
+
+def full_armed() -> bool:
+    """Whether the full-verify variant (TPU_SPEC_FULL_VERIFY_KERNEL) is
+    registered."""
+    return (
+        envs.TPU_SPEC_FULL_VERIFY_KERNEL
+        and (
+            "full",
+            envs.TPU_SAMPLER_TOP_P_SKIP_PAD,
+            envs.TPU_SAMPLER_TOPP_LOGIT_SEARCH,
+        )
+        in _variant_ops
+    )
 
 
 def shards_armed(row_width: int, vocab: int) -> bool:
@@ -178,3 +226,44 @@ def recover_shards(
     params = torch.stack([temperatures, top_p])
     draft = draft_token_ids.to(torch.int32).view(rows)
     return op(logits, recover_u, params, draft)[:rows, 0]
+
+
+def recover_full(
+    logits: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_p: torch.Tensor | None,
+    recover_u: torch.Tensor,
+    top_p_marks: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`recover` plus the rest of a verify row's work
+    (TPU_SPEC_FULL_VERIFY_KERNEL): int32 ``[rows]`` tokens, int32 ``[rows]``
+    argmax of the logits and f32 ``[rows]`` p(draft) under the
+    temperature/top-p distribution (`rejection_sampler._target_probs`
+    gathered at the clamped draft)."""
+    skip_pad = envs.TPU_SAMPLER_TOP_P_SKIP_PAD
+    fast = bool(
+        envs.TPU_SAMPLER_TOPP_LOGIT_SEARCH and logits.dtype == torch.bfloat16
+    )
+    op = _get_full_op(skip_pad, fast=fast)
+    rows, vocab = logits.shape
+    shape = (rows, vocab // 128, 128)
+    logits = logits.view(shape)
+    if recover_u.dim() == 2:
+        recover_u = recover_u.view(shape)
+    temperatures = temperatures.float().view(rows)
+    if top_p is None and not (skip_pad and top_p_marks is not None):
+        top_p = torch.ones_like(temperatures)
+    elif top_p is None:
+        top_p = top_p_marks.float().view(rows)
+    else:
+        top_p = top_p.float().view(rows)
+    draft = draft_token_ids.to(torch.int32).view(rows)
+    outs = []
+    for lo in range(0, rows, kernel.ROWS):
+        hi = min(lo + kernel.ROWS, rows)
+        params = torch.stack([temperatures[lo:hi], top_p[lo:hi]])
+        out = op(logits[lo:hi], recover_u[lo:hi], params, draft[lo:hi])
+        outs.append(out[: hi - lo, :3])
+    out = outs[0] if len(outs) == 1 else torch.cat(outs)
+    return out[:, 0], out[:, 1], out[:, 2].contiguous().view(torch.float32)

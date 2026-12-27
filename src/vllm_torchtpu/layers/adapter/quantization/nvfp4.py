@@ -47,6 +47,7 @@ import torch
 import vllm.model_executor.kernels.linear as linear_kernels
 import vllm.model_executor.layers.quantization.modelopt as modelopt_module
 from vllm.config.quantization import QuantSpec
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, RoutedExperts
 from vllm.model_executor.layers.linear import (
@@ -573,14 +574,25 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                     native_experts=moe_redundant.native_experts(layer),
                     with_plan=True,
                 )
-            if envs.TPU_MINIMAX_M3_SHARED_IN_COMBINE:
-                prebuild_fused_moe_shared_kernel(
+            # A model whose MoE adds its shared expert inside the combine sets
+            # this on the experts layer (default off).
+            if getattr(layer, "prebuild_shared_in_combine", False):
+                shared_kw = dict(
                     topk=layer.moe_config.experts_per_token,
                     activation=activation_str,
                     use_ep=layer.moe_config.moe_parallel_config.use_ep,
                     tp_dense=moe_tp_dense.active(layer),
                     native_experts=moe_redundant.native_experts(layer),
                 )
+                prebuild_fused_moe_shared_kernel(**shared_kw)
+                # The SP layers' row-piece combine: a model sets its pieces on
+                # the experts layer (minimax_m3: moe_rs_pieces) and passes (its
+                # layer's tp_size, pieces) at the call, which must match.
+                rs_pieces = int(getattr(layer, "prebuild_shared_rs_pieces", 1))
+                if rs_pieces > 1:
+                    tp = get_tensor_model_parallel_world_size()
+                    pieces = (tp, rs_pieces)
+                    prebuild_fused_moe_shared_kernel(**shared_kw, row_pieces=pieces)
 
         if self._use_adaptive_fused_moe:
             self._adaptive_fused_moe_op = op
@@ -714,13 +726,26 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 layer, x, router_logits, want_plan
             )
             return topk_weights, topk_ids, None, plan
+        skip_padded = envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS
+        padding_done = False
         if picks is None:
-            topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
+            padding_mask = None
+            if skip_padded and moe_routing.route_glue_taken(
+                layer, router_logits, moe_routing._get_topk_weights_dtype(x.dtype)
+            ):
+                # TPU_MOE_ROUTE_GLUE_KERNEL: the routing kernel zeroes the
+                # padded rows' weights (no [T, top_k] XLA select after it).
+                padding_mask, padding_done = token_padding.routing_padding_mask(
+                    router_logits.shape[0]
+                )
+            topk_weights, topk_ids = moe_routing.route(
+                layer, x, router_logits, padding_mask=padding_mask
+            )
         else:
             topk_weights, topk_ids = picks
         if moe_route_trace.ENABLED:
             moe_route_trace.record(layer, topk_ids)
-        if envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        if skip_padded and not padding_done:
             # Padded rows get zero weights, so the grouped matmul skips them
             # (skip_padded_tokens) instead of reading their experts' weights.
             topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
@@ -773,14 +798,15 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         picks: tuple[torch.Tensor, torch.Tensor] | None = None,
         reduce_scatter=None,
         x_scale: torch.Tensor | None = None,
+        row_pieces: tuple[int, int] | None = None,
     ) -> torch.Tensor:
         """apply_monolithic's GMM path plus the shared expert's down
         projection, added inside the TensorCore combine where it runs
-        (TPU_MINIMAX_M3_SHARED_IN_COMBINE). ``picks`` as `_gmm_route_ids`;
+        (MiniMax M3 shared_in_combine). ``picks`` as `_gmm_route_ids`;
         ``reduce_scatter`` as `fused_moe_gmm_shared`'s (its op built by
         `prebuild_shared_rs`). ``x_scale``: f32 [T, 1] row scales when ``x``
         holds e4m3 rows (only with ``picks``: the router never reads ``x``
-        then)."""
+        then). ``row_pieces``: as `fused_moe_func`'s."""
         layer = cast("TpuRoutedExperts", layer)
         activation_str = self._tpu_activation_str
         assert activation_str is not None
@@ -807,6 +833,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             native_experts=moe_redundant.native_experts(layer),
             reduce_scatter=reduce_scatter,
             hidden_scale=x_scale,
+            row_pieces=row_pieces,
         )
 
 

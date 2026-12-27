@@ -18,6 +18,7 @@ import pytest
 
 pytest.importorskip("jax")
 
+import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 
 from vllm_torchtpu.kernels.megablox import moe_route_plan as mrp  # noqa: E402
@@ -156,3 +157,76 @@ def test_fold_plan_fault_is_caught():
 )
 def test_fold_supported(t, ok):
     assert mrp.fold_supported(t, TOPK, SLOTS) is ok
+
+
+def _u16(x):
+    return np.asarray(jax.lax.bitcast_convert_type(x, jnp.uint16))
+
+
+def _fused(monkeypatch, mode, t, start, skip_padded=False):
+    """fused_moe_func on an EP one-hot decode step (fake GMM; CPU) with
+    mode "off" (dense one-hot XLA path), "plan" (route_plan lever) or
+    "prep" (TPU_MOE_ROUTE_PREP). Returns (out, route_plan ran)."""
+    import functools
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.core import fused_moe_gmm as F
+
+    jax.clear_caches()  # the levers are read at trace time
+    k, g, ep, h = 4, 18, 8, 256
+    rng = np.random.default_rng(100 + t)
+    ids = np.stack([rng.choice(g * ep, k, replace=False) for _ in range(t)])
+    ids = np.where(rng.random(ids.shape) < 0.05, -1, ids).astype(np.int32)
+    w = rng.uniform(0.01, 1.0, ids.shape).astype(np.float32)
+    w[0, 0], w[-1, -1] = np.nan, np.inf
+    if skip_padded:
+        w[-t // 4 :] = 0
+    hidden = jax.random.normal(jax.random.key(t), (t, h), jnp.float32).astype(jnp.bfloat16)
+    hidden = hidden.at[1, 3].set(jnp.nan)
+    w1 = jnp.zeros((g, h, 2 * h), jnp.float4_e2m1fn)
+    w2 = jnp.zeros((g, h, h), jnp.float4_e2m1fn)
+    monkeypatch.setattr(envs, "TPU_MOE_ROUTE_PREP", mode == "prep")
+    monkeypatch.setitem(F._MODEL_LEVERS, "route_plan", mode == "plan")
+    monkeypatch.setattr(F, "decode_stream_applies", lambda *a, **kw: True)
+
+    def fake_mlp(x, w1, w2, gs, **kw):
+        # Depends on every row and on the group sizes; rows past the prefix
+        # are garbage (NaN) like unwritten kernel output.
+        rows = jnp.arange(x.shape[0])[:, None]
+        tot = gs.sum()
+        out = (x.astype(jnp.float32) * 1.5 + jnp.cumsum(gs)[rows % gs.shape[0]]).astype(x.dtype)
+        out = jnp.where(rows < tot, out, jnp.nan).astype(x.dtype)
+        if kw.get("row_mask"):
+            return out, (rows < tot).astype(jnp.int32)
+        return out
+
+    monkeypatch.setattr(F, "gmm_v2_mlp", fake_mlp)
+    called = []
+    plan = functools.partial(mrp.route_plan, interpret=True)
+    monkeypatch.setattr(
+        mrp, "route_plan", lambda *a, **kw: called.append(1) or plan(*a, **kw)
+    )
+    monkeypatch.setattr(F, "_DENSE_FP4_MAX_TOKENS", 0)
+    out = F.fused_moe_func(
+        hidden, w1, w2, None, None, None, None, jnp.asarray(w, jnp.bfloat16),
+        jnp.asarray(ids), experts_start=jnp.int32(start), topk=k,
+        activation="silu", use_ep=True, use_sparse_core=True,
+        onehot_moe_permute_threshold=t * k, skip_padded_tokens=skip_padded,
+    )
+    return out, bool(called)
+
+
+@pytest.mark.parametrize("t,start", [(16, 36), (48, 0), (32, 126)])
+@pytest.mark.parametrize("skip_padded", [False, True])
+def test_fused_moe_route_plan_bitwise(monkeypatch, t, start, skip_padded):
+    """The route_plan lever gives fused_moe_func's bits with it off (and
+    with TPU_MOE_ROUTE_PREP when that applies), NaN weights and hidden
+    values included."""
+    ref, used_ref = _fused(monkeypatch, "off", t, start, skip_padded)
+    new, used = _fused(monkeypatch, "plan", t, start, skip_padded)
+    assert not used_ref and used, "route_plan did not take the step"
+    assert new.shape == ref.shape == (t, 256)
+    np.testing.assert_array_equal(_u16(new), _u16(ref))
+    if not skip_padded:
+        prep, _ = _fused(monkeypatch, "prep", t, start)
+        np.testing.assert_array_equal(_u16(new), _u16(prep))

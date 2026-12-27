@@ -16,15 +16,17 @@
 in with a true ``stream_lm_head`` class attribute.
 
 The weight and its values are unchanged: only the matmul that reads it is
-replaced, for calls of at most ``kernel.MAX_ROWS`` rows whose weight tile fits
-VMEM (rows are static per compiled bucket, so each bucket takes one path).
+replaced, for calls whose rows fit the kernel (`kernel.fits`; rows are static
+per compiled bucket, so each bucket takes one path).
 
 `arm_all_to_all` (TPU_LM_HEAD_STREAM_A2A) adds the kernel with the split
-verify head's row-block all-to-all fused in (`logit_rows_all_to_all`)."""
+verify head's row-block all-to-all fused in (`verify_rows_all_to_all`), and
+its all-gather form for the gathered logits (`selected_logits_all_gather`)."""
 
 import dataclasses
 import faulthandler
 import math
+from typing import Any
 
 import jax
 import numpy as np
@@ -42,37 +44,27 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 
-def _make_logits_op(bv: int):
-    """The streaming kernel at weight tile ``bv`` as a torch op: a jax_op
-    takes array arguments only, so each tile size is its own op."""
-
-    def logits(x: jax.Array, w: jax.Array) -> jax.Array:
-        return kernel.lm_head_logits(x, w, bv)
-
-    op = pallas.jax_op(f"pallas::lm_head_stream_{bv}", logits)
-    op.register_fake(
-        lambda x, w: torch.empty(
-            (x.shape[0], w.shape[0]), dtype=x.dtype, device=x.device
-        )
-    )
-    return op
+def _logits(x: jax.Array, w: jax.Array) -> jax.Array:
+    return kernel.lm_head_logits(x, w)
 
 
 # Registered at import: Dynamo cannot trace a registration inside a forward.
-_LOGITS_OPS = {bv: _make_logits_op(bv) for bv in kernel.BLOCKS_V}
+_LOGITS_OP = pallas.jax_op("pallas::lm_head_stream", _logits)
+_LOGITS_OP.register_fake(
+    lambda x, w: torch.empty((x.shape[0], w.shape[0]), dtype=x.dtype, device=x.device)
+)
 
 
-def _make_a2a_op(mesh, bv: int):
-    """`kernel.lm_head_logits_all_to_all` at weight tile ``bv`` as a torch op
-    over ``mesh`` (x, the weight shard and the mesh index sharded over it)."""
-    from vllm_torchtpu.kernels.collectives import tp_all_reduce
-
+def _make_a2a_op(mesh, gather: bool):
+    """`kernel.lm_head_logits_all_to_all` (``gather``: its all-gather form)
+    as a torch op over ``mesh`` (the rows, the weight shard and the mesh index
+    sharded over it)."""
     axis = mesh.axis_names[0]
     n = int(mesh.size)
     specs = (P(axis),) * 3
     sharded = jax.shard_map(
         lambda x, w, rank: kernel.lm_head_logits_all_to_all(
-            x, w, rank.reshape(1), bv, n=n, collective_id=tp_all_reduce.COLLECTIVE_ID
+            x, w, rank.reshape(1), n, gather=gather
         ),
         mesh=mesh,
         in_specs=specs,
@@ -89,52 +81,61 @@ def _make_a2a_op(mesh, bv: int):
 
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
-        f"pallas::lm_head_stream_a2a_{bv}",
+        f"pallas::lm_head_stream_{'ag' if gather else 'a2a'}",
         fn,
         mesh=mesh,
         input_partition_specs=specs,
         output_partition_specs=P(axis),
     )
+    blocks = 1 if gather else n
     op.register_fake(
         lambda x, w, rank: x.new_empty(
-            (n, x.shape[0] // n, kernel.a2a_padded_vocab(w.shape[0], bv))
+            (n, x.shape[0] // blocks, kernel.padded_vocab(w.shape[0]))
         )
     )
     return op
 
 
-def logit_rows_all_to_all(
-    head: torch.nn.Module, x: torch.Tensor, pad_lanes: bool = False
-) -> torch.Tensor | None:
-    """``[n, rows / n, shard]``: block ``s`` is TP rank ``s``'s LM head shard
-    logits of this rank's row block of ``x [rows, hidden]``, as the head and
-    then an all-to-all of its ``[n, rows / n, shard]`` output give them, from
-    the fused kernel (`arm_all_to_all`); `pad_lanes`: the shard padded to a
-    multiple of 128 columns with 0. None when it is not armed or the call
-    does not fit it (a static shape test: the caller takes that path)."""
-    method = head.__dict__.get("quant_method")
-    if not isinstance(method, StreamLMHeadMethod):
-        return None
-    a2a = method.a2a
-    rows = x.shape[0]
-    if a2a is None or rows % a2a.n:
-        return None
-    bv = method.block(rows, x, head.weight, kernel.a2a_out_rows(rows))
-    if bv is None:
-        return None
-    out = a2a.ops[bv](x.contiguous(), head.weight, a2a.rank)
-    vocab = head.weight.shape[0]
-    return out[..., : -(-vocab // 128) * 128 if pad_lanes else vocab]
-
-
 @dataclasses.dataclass(frozen=True)
 class _AllToAll:
-    """The fused LM head + all-to-all ops (`_make_a2a_op`), one per weight
-    tile, over the Pallas all-reduce's mesh."""
+    """The fused LM head + all-to-all and + all-gather ops over the Pallas
+    all-reduce's mesh (None: that form is not armed)."""
 
-    ops: dict
-    rank: torch.Tensor  # this rank's mesh index, int32 [1, 1]
+    op: Any
+    gather_op: Any
+    rank: torch.Tensor  # this rank's mesh index (= its TP rank), int32 [1, 1]
     n: int
+
+
+def selected_logits_all_gather(
+    head: torch.nn.Module, x: torch.Tensor
+) -> torch.Tensor | None:
+    """``[n, rows, padded shard]``: block ``s`` is TP rank ``s``'s LM head
+    shard logits of every row of ``x [rows, hidden]`` (columns past the
+    shard are 0), from the fused kernel's all-gather form (`arm_all_to_all`):
+    what the head and an all-gather of its output give. None when it is not
+    armed or the call does not fit it (a static shape test: the caller keeps
+    the unfused head and gather)."""
+    method = getattr(head, "quant_method", None)
+    a2a = getattr(method, "a2a", None)
+    if (
+        a2a is None
+        or a2a.gather_op is None
+        or not method.fuses(a2a.n * x.shape[0], x.shape[0], x, head.weight)
+    ):
+        return None
+    return a2a.gather_op(x.contiguous(), head.weight, a2a.rank)
+
+
+def _language_model(model: torch.nn.Module) -> torch.nn.Module:
+    return model.get_language_model() if hasattr(model, "get_language_model") else model
+
+
+def _class_flag(obj: object, name: str) -> bool:
+    for cls in type(obj).__mro__:
+        if name in cls.__dict__:
+            return bool(cls.__dict__[name])
+    return bool(getattr(obj, name, False))
 
 
 class StreamLMHeadMethod(UnquantizedEmbeddingMethod):
@@ -145,6 +146,22 @@ class StreamLMHeadMethod(UnquantizedEmbeddingMethod):
         self.vmem_budget = vmem_budget
         self.a2a: _AllToAll | None = None
 
+    def streams(self, rows: int, x: torch.Tensor, weight: torch.Tensor) -> bool:
+        """Whether a ``rows``-row call takes the ring kernel (else the XLA
+        matmul: too many rows, not bf16, or its buffers do not fit VMEM)."""
+        return x.dtype == weight.dtype == torch.bfloat16 and kernel.fits(
+            rows, weight.shape[1], weight.shape[0], self.vmem_budget
+        )
+
+    def fuses(
+        self, rows_out: int, rows: int, x: torch.Tensor, weight: torch.Tensor
+    ) -> bool:
+        """Whether a ``rows``-row call delivering ``rows_out`` rows per rank
+        takes the fused all-to-all / all-gather kernel."""
+        return x.dtype == weight.dtype == torch.bfloat16 and kernel.fits_all_to_all(
+            rows_out, rows, weight.shape[1], weight.shape[0], self.vmem_budget
+        )
+
     def block(
         self,
         rows: int,
@@ -152,10 +169,10 @@ class StreamLMHeadMethod(UnquantizedEmbeddingMethod):
         weight: torch.Tensor,
         out_rows: int | None = None,
     ) -> int | None:
-        """The weight tile of a ``rows``-row call, or None when the call keeps
-        the XLA matmul (too many rows, not bf16, or no tile fits VMEM)."""
+        """Weight tile for `lm_head_logits_slots` (DSpark Markov layout), or
+        None when the call does not fit."""
         if not (
-            0 < rows <= kernel.MAX_ROWS
+            0 < rows <= kernel.SLOTS_MAX_ROWS
             and x.dtype == weight.dtype == torch.bfloat16
         ):
             return None
@@ -168,37 +185,21 @@ class StreamLMHeadMethod(UnquantizedEmbeddingMethod):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         rows = math.prod(x.shape[:-1])
-        bv = self.block(rows, x, layer.weight)
-        if bv is None:
+        if not self.streams(rows, x, layer.weight):
             return super().apply(layer, x, bias)
-        out = _LOGITS_OPS[bv](x.reshape(rows, x.shape[-1]), layer.weight)
+        out = _LOGITS_OP(x.reshape(rows, x.shape[-1]), layer.weight)
         out = out.reshape(*x.shape[:-1], layer.weight.shape[0])
         return out if bias is None else out + bias
 
 
-def _language_model(model: torch.nn.Module) -> torch.nn.Module:
-    from vllm.model_executor.models.interfaces import SupportsMultiModal
-
-    if isinstance(model, SupportsMultiModal):
-        return model.get_language_model()
-    return model
-
-
-def _class_flag(obj: object, name: str) -> bool:
-    for cls in type(obj).__mro__:
-        if name in cls.__dict__:
-            return bool(cls.__dict__[name])
-    return bool(obj.__dict__.get(name, False))
-
-
 def arm(model: torch.nn.Module) -> bool:
-    """Put the target's LM head (the draft shares the module) on the
-    streaming method. Returns whether it was armed."""
+    """Put the target's LM head (a draft that shares the module with it
+    included) on the streaming method. Returns whether it was armed."""
     lm = _language_model(model)
     if not _class_flag(lm, "stream_lm_head"):
         return False
-    head = lm._modules.get("lm_head")
-    method = None if head is None else head.__dict__.get("quant_method")
+    head = getattr(lm, "lm_head", None)
+    method = getattr(head, "quant_method", None)
     if type(method) is not UnquantizedEmbeddingMethod:
         logger.info(
             "TPU_LM_HEAD_STREAM: not armed, the LM head uses %s",
@@ -217,80 +218,137 @@ def arm(model: torch.nn.Module) -> bool:
     return True
 
 
-# The verify head's row counts the self-test runs (c32 and c128 buckets).
-_A2A_SELFTEST_ROWS = (8, 16, 32, 64, 128)
-# A wrong rank or mesh hangs the kernel's barrier: dump every stack and exit.
-_A2A_SELFTEST_TIMEOUT_S = 300
+def verify_rows_all_to_all(
+    head: torch.nn.Module, x: torch.Tensor
+) -> torch.Tensor | None:
+    """``[n, rows / n, padded shard]``: block ``s`` is TP rank ``s``'s LM
+    head shard logits of this rank's row block of ``x [rows, hidden]``
+    (block ``d`` goes to TP rank ``d``; columns past the shard are 0), from
+    the fused kernel (`arm_all_to_all`): what the head and an all-to-all of
+    its ``[n, rows / n, shard]`` output give.
+    None when it is not armed or the call does not fit it (a static shape
+    test: the caller keeps the unfused head and all-to-all)."""
+    method = getattr(head, "quant_method", None)
+    a2a = getattr(method, "a2a", None)
+    rows = x.shape[0]
+    if (
+        a2a is None
+        or a2a.op is None
+        or rows % a2a.n
+        or not method.fuses(rows, rows, x, head.weight)
+    ):
+        return None
+    return a2a.op(x.contiguous(), head.weight, a2a.rank)
+
+
+def logit_rows_all_to_all(
+    head: torch.nn.Module, x: torch.Tensor, pad_lanes: bool = False
+) -> torch.Tensor | None:
+    """`verify_rows_all_to_all` sliced to ``vocab`` (or 128-lane padded when
+    ``pad_lanes`` is True), for callers expecting exact shard/lane widths."""
+    out = verify_rows_all_to_all(head, x)
+    if out is None:
+        return None
+    vocab = head.weight.shape[0]
+    return out[..., : -(-vocab // 128) * 128 if pad_lanes else vocab]
 
 
 def _a2a_refusal(model: torch.nn.Module, armed) -> str | None:
     lm = _language_model(model)
-    head = lm._modules.get("lm_head")
-    proc = lm._modules.get("logits_processor")
-    if head is None or not isinstance(
-        head.__dict__.get("quant_method"), StreamLMHeadMethod
-    ):
+    head = getattr(lm, "lm_head", None)
+    proc = getattr(lm, "logits_processor", None)
+    if not isinstance(getattr(head, "quant_method", None), StreamLMHeadMethod):
         return "the LM head is not streamed (TPU_LM_HEAD_STREAM)"
-    if armed is None or armed.a2a_op is None:
-        return "the Pallas TP all-to-all is not armed (TPU_TP_PALLAS_SMALL_ALL_GATHER)"
-    if not any("compute_logits_shard" in c.__dict__ for c in type(model).__mro__):
+    if armed is None:
+        return "the Pallas TP all-reduce is not armed for the TP group"
+    if not armed.rank_ordered:
+        return "the Pallas mesh order is not the TP rank order"
+    if not hasattr(model, "compute_logits_shard"):
         return "the model has no compute_logits_shard"
     if head.bias is not None:
         return "the LM head has a bias"
     if proc is None or proc.soft_cap is not None or proc.scale != 1.0:
         return "the logits processor transforms the head's output"
-    if proc.logits_as_input:
+    if getattr(proc, "logits_as_input", False):
         return "the logits processor takes logits as input"
     # LogitsProcessor._apply_head calls quant_method.apply only when
     # head_dtype is unset or equals the activation (= weight) dtype.
-    head_dtype = proc.__dict__.get("head_dtype")
-    if head_dtype not in (None, head.weight.dtype):
-        return f"the logits processor sets head_dtype {head_dtype}"
+    if getattr(proc, "head_dtype", None) not in (None, head.weight.dtype):
+        return f"the logits processor sets head_dtype {proc.head_dtype}"
     return None
 
 
-def _a2a_selftest(model, head, tp, device) -> bool:
-    """The fused op against `compute_logits_shard` and an all-to-all of its
-    row blocks, bit for bit, on random rows and the real weight shard."""
+# Rows a rank sends per peer in the self-test: the served split verify head's
+# blocks (target + bonus rows per rank at buckets 32 / 48 / 64 / 96).
+_A2A_SELFTEST_BLOCKS = (5, 7, 9, 14)
+# Rows the all-gather form's self-test runs (the unsplit verify head at the
+# 16-token bucket; a bonus-row count).
+_AG_SELFTEST_ROWS = (16, 8)
+# A wrong rank or mesh hangs the kernel's barrier: dump every stack and exit.
+_A2A_SELFTEST_TIMEOUT_S = 300
+
+
+def _bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return bool(
+        np.array_equal(
+            a.cpu().view(torch.int16).numpy(), b.cpu().view(torch.int16).numpy()
+        )
+    )
+
+
+def _a2a_selftest(model, head, tp, device) -> tuple[bool, dict[bool, int]]:
+    """Both fused ops against `compute_logits_shard` of the same rows inside
+    a larger call (so a row's logits must not depend on the call's other
+    rows, as the unfused head computes every row at once) and an all-to-all
+    of the row blocks or an all-gather, bit for bit, on random rows and the
+    real weight. Returns (all equal, cases compared per form, keyed by
+    ``gather``): a case whose reference call would not stream (XLA's matmul,
+    other bits) is not compared."""
     from torch.distributed import _functional_collectives as funcol
 
     n, (vocab, hidden) = tp.world_size, head.weight.shape
     rng = np.random.default_rng(1234 + tp.rank_in_group)
-    ok = True
+    cases = [(n * rpr, rpr, False) for rpr in _A2A_SELFTEST_BLOCKS]
+    cases += [(rows, rows, True) for rows in _AG_SELFTEST_ROWS]
+    ok, checked = True, {False: 0, True: 0}
     faulthandler.dump_traceback_later(_A2A_SELFTEST_TIMEOUT_S, exit=True)
     try:
-        for rows in _A2A_SELFTEST_ROWS:
-            x = torch.from_numpy(rng.standard_normal((rows, hidden), np.float32))
-            x = x.to(torch.bfloat16).to(device)
-            got = logit_rows_all_to_all(head, x, pad_lanes=True)
+        for rows, rpr, gather in cases:
+            both = torch.from_numpy(rng.standard_normal((2 * rows, hidden), np.float32))
+            both = both.to(torch.bfloat16).to(device)
+            if not head.quant_method.streams(2 * rows, both, head.weight):
+                continue
+            x = both[rows:]
+            fused = selected_logits_all_gather if gather else verify_rows_all_to_all
+            got = fused(head, x)
             if got is None:  # this row count keeps the unfused path
                 continue
-            shard = model.compute_logits_shard(x)
-            ref = funcol.all_to_all_single(
-                shard.reshape(n, rows // n, vocab).contiguous(),
-                None,
-                None,
-                tp.device_group,
-            )
+            shard = model.compute_logits_shard(both)[rows:].contiguous()
+            if gather:
+                ref = funcol.all_gather_tensor(shard, 0, tp.device_group)
+            else:
+                ref = funcol.all_to_all_single(
+                    shard.view(n, rpr, vocab), None, None, tp.device_group
+                )
             if isinstance(ref, funcol.AsyncCollectiveTensor):
                 ref = funcol.wait_tensor(ref)
-            got = got.cpu().view(torch.int16).numpy()
-            ref = ref.cpu().view(torch.int16).numpy()
             ok = (
                 ok
-                and np.array_equal(got[..., :vocab], ref)
-                and not got[..., vocab:].any()
+                and _bitwise_equal(got[..., :vocab], ref.view(n, rpr, vocab))
+                and not got[..., vocab:].any().item()
             )
+            checked[gather] += 1
     finally:
         faulthandler.cancel_dump_traceback_later()
-    return bool(ok)
+    return ok, checked
 
 
 def arm_all_to_all(model: torch.nn.Module, device: torch.device) -> bool:
     """TPU_LM_HEAD_STREAM_A2A: give the streamed LM head the fused head +
-    all-to-all ops over the Pallas all-reduce's mesh (run after
-    `pallas_all_reduce.arm`). Collective over the TP group: every rank arms
-    or none does (a refusal is logged); raises when the self-test fails."""
+    all-to-all and head + all-gather ops over the Pallas all-reduce's mesh
+    (run after `pallas_all_reduce.arm`). Collective over the TP group: every
+    rank arms or none does (a refusal is logged); raises when the self-test
+    fails."""
     from vllm.distributed import get_tp_group
 
     from vllm_torchtpu.distributed import pallas_all_reduce
@@ -306,22 +364,42 @@ def arm_all_to_all(model: torch.nn.Module, device: torch.device) -> bool:
     if any(refusals):
         logger.info("TPU_LM_HEAD_STREAM_A2A: not armed: %s", refusals)
         return False
-    lm = _language_model(model)
-    head = lm.lm_head
-    head.quant_method.a2a = _AllToAll(
-        {bv: _make_a2a_op(armed.mesh, bv) for bv in kernel.BLOCKS_V},
+    head = _language_model(model).lm_head
+    method = head.quant_method
+    method.a2a = _AllToAll(
+        _make_a2a_op(armed.mesh, gather=False),
+        _make_a2a_op(armed.mesh, gather=True),
         armed.rank,
         int(armed.mesh.size),
     )
-    ok = [None] * tp.world_size
+    results = [None] * tp.world_size
     torch.distributed.all_gather_object(
-        ok, _a2a_selftest(model, head, tp, device), group=tp.cpu_group
+        results, _a2a_selftest(model, head, tp, device), group=tp.cpu_group
     )
-    if not all(ok):
-        raise RuntimeError(f"lm_head_stream_a2a: self-test failed: {ok}")
+    if not all(ok for ok, _ in results):
+        raise RuntimeError(f"TPU_LM_HEAD_STREAM_A2A: self-test failed: {results}")
+    # A form no case checked on some rank stays unarmed (its calls keep the
+    # unfused path).
+    tested = {g: all(checked[g] for _, checked in results) for g in (False, True)}
+    if not any(tested.values()):
+        method.a2a = None
+        logger.info(
+            "TPU_LM_HEAD_STREAM_A2A: not armed: no self-test case streams at "
+            "this shard (%s)",
+            results,
+        )
+        return False
+    method.a2a = dataclasses.replace(
+        method.a2a,
+        op=method.a2a.op if tested[False] else None,
+        gather_op=method.a2a.gather_op if tested[True] else None,
+    )
     logger.info(
-        "TPU_LM_HEAD_STREAM_A2A=1: the verify head's LM head and row-block "
-        "all-to-all run as one kernel; self-test at %s rows passed",
-        _A2A_SELFTEST_ROWS,
+        "TPU_LM_HEAD_STREAM_A2A=1: inside the streamed LM head over %d ranks: "
+        "the split verify head's all-to-all %s, the selected logits' "
+        "all-gather %s",
+        int(armed.mesh.size),
+        "armed" if tested[False] else "not armed (untested)",
+        "armed" if tested[True] else "not armed (untested)",
     )
     return True

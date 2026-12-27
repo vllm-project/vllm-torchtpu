@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""kernels/collectives/residual_ar.py (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR and
+"""kernels/collectives/residual_ar.py (fused_residual_ar and
 its _QKV / _FOLD variants): the fused calls in interpret mode over 8 CPU
 devices against the unfused reference math, and a deviceless tpu7x 2x2x1
 compile at the MiniMax-M3 TP8 decode shapes."""

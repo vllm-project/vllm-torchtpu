@@ -100,8 +100,12 @@ def install(block_pool: Any, scan_factor: int = 3, max_scan: int = 1024) -> None
     if scan_factor <= 1 or getattr(block_pool, "_tpu_contiguous_alloc", False):
         return
     queue = block_pool.free_block_queue
+    # A request-owned pool (`partitioned_block_pool`) keeps one queue per
+    # partition and allocates from the current request's.
+    queues = getattr(queue, "queues", None)
+    probe = queues[0] if queues else queue
     needed = ("fake_free_list_head", "fake_free_list_tail", "remove", "prepend_n")
-    if not all(hasattr(queue, name) for name in needed):
+    if not all(hasattr(probe, name) for name in needed):
         logger.warning(
             "contiguous_alloc: vLLM's free block queue lacks %s; leaving the "
             "block pool's allocation order alone",
@@ -112,6 +116,12 @@ def install(block_pool: Any, scan_factor: int = 3, max_scan: int = 1024) -> None
 
     def get_new_blocks(num_blocks: int) -> list:
         live_queue = block_pool.free_block_queue
+        parts = getattr(live_queue, "queues", None)
+        if parts:
+            current = getattr(block_pool, "current", None)
+            if current is None:
+                return pool_get_new_blocks(num_blocks)
+            live_queue = parts[current]
         if 1 < num_blocks <= block_pool.get_num_free_blocks():
             scan = min(scan_factor * num_blocks, max(num_blocks, max_scan))
             chosen = oldest_runs(live_queue, num_blocks, scan)

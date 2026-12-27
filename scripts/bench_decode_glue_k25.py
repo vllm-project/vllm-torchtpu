@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Microbench (K25): MiniMax M3 decode glue at the served c64 layout, flag
-`TPU_MINIMAX_M3_DECODE_GLUE_K25` off vs on, per layer.
+`decode_glue_k25` off vs on, per layer.
 
 Parts (fori chains, slope between `--layers / 4` and `--layers`):
 - ``merge``: `msa_dcp_heads.merge_partials` (reduce-scatter path, bf16 RS
@@ -46,8 +46,9 @@ import jax.numpy as jnp
 import numpy as np
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
+from minimax_knob_env import environ  # noqa: E402  (scripts/)
 
-ENV = "TPU_MINIMAX_M3_DECODE_GLUE_K25"
+ENV = "decode_glue_k25"
 ROWS, HEADS, D, HIDDEN, EXPERTS, LOCAL, TOPK = 8, 32, 128, 6144, 128, 16, 4
 
 
@@ -103,9 +104,9 @@ def chain(fn, n, *xs):
 
 def make_parts(T, A, rng):
     """{part: (fn(n) -> chain value, fn() -> outputs for the bitwise check)}."""
-    from vllm_torchtpu.layers.core import fused_moe_gmm as fmg
     from vllm_torchtpu.kernels.megablox.moe_onehot_bounded import bounded_onehot_combine
-    from vllm_torchtpu.models.minimax_m3.kernels import msa, msa_dcp_heads
+    from vllm_torchtpu.layers.core import fused_moe_gmm as fmg
+    from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa, msa_dcp_heads
 
     parts = {}
     devs = jax.devices()
@@ -204,7 +205,7 @@ def main():
         rng = np.random.default_rng(T)
         ref, base_us = {}, {}
         for name, val in arms:
-            os.environ[ENV] = val
+            environ[ENV] = val
             jax.clear_caches()
             try:
                 parts = make_parts(T, A, np.random.default_rng(T))

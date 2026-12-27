@@ -99,14 +99,14 @@ class FusedMarkov:
         return ids.to(torch.int64)
 
 
-def _make_op(mesh, vs: int, lanes: bool = False):
+def _make_op(mesh, vs: int, lanes: bool = False, fast: bool = False):
     axis = mesh.axis_names[0]
     n = int(mesh.size)
     specs = (P(axis),) * 6
 
     def body(logits, prev0, w1, w2t, rank, start):
         return kernel.markov_argmax(
-            logits, prev0, w1, w2t, rank, start, n, vs, lanes=lanes
+            logits, prev0, w1, w2t, rank, start, n, vs, lanes=lanes, fast=fast
         )
 
     sharded = jax.shard_map(
@@ -129,7 +129,8 @@ def _make_op(mesh, vs: int, lanes: bool = False):
 
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
-        "pallas::dspark_markov_argmax" + ("_lanes" if lanes else ""),
+        "pallas::dspark_markov_argmax"
+        + ("_fast" if fast else "_lanes" if lanes else ""),
         fn,
         mesh=mesh,
         input_partition_specs=specs,
@@ -143,8 +144,10 @@ def _make_op(mesh, vs: int, lanes: bool = False):
     return op
 
 
-def _make_head_op(mesh, vs: int, k: int, vmem_budget: int):
-    """`_make_op` (lanes) with the draft LM head in front of the chain:
+def _make_head_op(
+    mesh, vs: int, k: int, vmem_budget: int, fast: bool = False
+):
+    """`_make_op` (lanes / fast) with the draft LM head in front of the chain:
     `lm_head_stream.lm_head_logits_slots` writes the slot-major, -inf padded
     logits the kernel reads, in place of the request-major logits and their
     transpose and pads."""
@@ -161,7 +164,7 @@ def _make_head_op(mesh, vs: int, k: int, vmem_budget: int):
             hidden, head_w, k, rp, w2t.shape[1], bv
         )
         return kernel.markov_argmax_slots(
-            logits, prev0, w1, w2t, rank, start, n, vs, lanes=True
+            logits, prev0, w1, w2t, rank, start, n, vs, lanes=True, fast=fast
         )
 
     sharded = jax.shard_map(
@@ -185,7 +188,7 @@ def _make_head_op(mesh, vs: int, k: int, vmem_budget: int):
 
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
-        "pallas::dspark_markov_argmax_head",
+        "pallas::dspark_markov_argmax_head" + ("_fast" if fast else ""),
         fn,
         mesh=mesh,
         input_partition_specs=specs,
@@ -304,9 +307,12 @@ def arm(
     vocab, rank_dim = w1.shape
     vp = kernel.padded_vocab(vs)
     # Lane-accumulated scoring (same ids); pad columns stay -inf because the
-    # w2t pad columns below are zeros.
-    lanes = bool(envs.TPU_DSPARK_MARKOV_KERNEL_LANES)
-    op = _make_op(mesh, vs, lanes)
+    # w2t pad columns below are zeros. TPU_DSPARK_MARKOV_KERNEL_FAST uses the
+    # same lane-accumulated scoring with semaphore key / single-row pair
+    # exchange and unrolled tile loop.
+    fast = bool(envs.TPU_DSPARK_MARKOV_KERNEL_FAST)
+    lanes = bool(envs.TPU_DSPARK_MARKOV_KERNEL_LANES) or fast
+    op = _make_op(mesh, vs, lanes=lanes, fast=fast)
     rank_t = torch.tensor([[mesh_index]], dtype=torch.int32, device=device)
     tp_rank = tp.rank_in_group
 
@@ -331,10 +337,10 @@ def arm(
         torch.from_numpy(p0).to(device),
     ).cpu().numpy()
     ok = bool(np.array_equal(got, expected))
-    # The fused LM head writes -inf pad columns, the lanes kernel's layout.
+    # The fused LM head writes -inf pad columns, the lanes/fast kernel's layout.
     budget = lm_head_stream.vmem_budget()
     stream = lanes and envs.TPU_LM_HEAD_STREAM
-    head_op = _make_head_op(mesh, vs, k, budget) if stream else None
+    head_op = _make_head_op(mesh, vs, k, budget, fast=fast) if stream else None
     head_ok = head_op is not None and _head_selftest(
         dataclasses.replace(test, head_op=head_op, head_vmem_budget=budget),
         lg[tp_rank],
@@ -373,7 +379,7 @@ def arm(
     logger.info(
         "TPU_DSPARK_MARKOV_KERNEL=1: fused DSpark Markov kernel armed over %d "
         "ranks (mesh index %d, vocab start %d, shard %d -> %d cols, k=%d, "
-        "w1 %s, lanes %s); self-test passed",
+        "w1 %s, lanes %s, fast %s); self-test passed",
         n,
         mesh_index,
         vocab_start,
@@ -382,5 +388,6 @@ def arm(
         k,
         w1_dtype,
         lanes,
+        fast,
     )
     return fused

@@ -11,28 +11,28 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS: on 8 simulated TP ranks, each rank's
-`compute_verify_logit_rows` returns exactly its blocks of the gathered target
-and bonus rows of `compute_selected_logits` +
-`spec_gather_bonus_and_target_logits`, and the keyed verify on those blocks
-gives the unsplit tokens bit for bit (CPU, uncompiled bodies)."""
+"""model_plan spec_verify_row_scoped_logits (the model's
+`verify_row_scoped_logits` opt-in) on the keyed row-split verify
+(TPU_SAMPLER_KEYED_RNG + TPU_SAMPLER_KEYED_ROW_SPLIT): on simulated TP ranks
+each rank's head (`_verify_logit_rows_from_shards` with ``split_bonus``)
+returns exactly its blocks of the gathered verify and bonus rows, and the
+keyed verify on those blocks (``rows_scoped``) gives the unsplit keyed
+verify's tokens and counter bit for bit (CPU, uncompiled bodies). Also the
+runner's opt-in and step gating."""
 
 import types
+from unittest import mock
 
 import pytest
 import torch
-import vllm.distributed
 
 from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
-TP = 8
-
-
-def _body(fn):
-    return getattr(fn, "_torchdynamo_orig_callable", fn)
+VOCAB = 3 * 128
+K = 7
 
 
 def _verify_indices(num_reqs, padded_reqs, k, padded_len):
@@ -45,236 +45,357 @@ def _verify_indices(num_reqs, padded_reqs, k, padded_len):
     return target, bonus
 
 
-def _scoped_heads(monkeypatch, hs, w, logits_indices, target, bonus, fault=None):
-    """Every rank's (target block, bonus rows), the all-to-all emulated in two
-    passes (record each rank's send buffer, then hand rank d block d of every
-    rank's buffer, in rank order)."""
-    vocab = w.shape[1]
-    width = vocab // TP
+def _scoped_heads(logits, target, bonus, tp, fault=None):
+    """Every rank's (bonus block, target block) from its vocab shard, the
+    all-to-all emulated in two passes (record each rank's send buffer, then
+    hand rank d block d of every rank's buffer, in rank order)."""
+    vocab = logits.shape[1]
+    width = vocab // tp
     sent = {}
     current = {}
 
     def all_to_all(x):
         sent[current["rank"]] = x.clone()
-        if len(sent) < TP:
+        if len(sent) < tp:
             return torch.zeros_like(x)
         d = current["rank"]
-        src = [(s + 1) % TP if fault == "src" else s for s in range(TP)]
+        src = [(s + 1) % tp if fault == "src" else s for s in range(tp)]
         return torch.stack([sent[s][d] for s in src])
 
-    monkeypatch.setattr(tpu_runner, "_tp_all_to_all", all_to_all)
-    monkeypatch.setattr(
-        tpu_runner, "_ROW_GATHER_OP", lambda x, idx: x.index_select(0, idx)
-    )
-    monkeypatch.setattr(
-        vllm.distributed, "get_tp_group", lambda: types.SimpleNamespace(world_size=TP)
-    )
-    head = _body(TPUModelRunner.compute_verify_logit_rows)
+    def all_gather(x):
+        raise AssertionError("the row-scoped head all-gathers nothing")
+
     outs = []
     for _ in range(2):
         outs = []
-        for r in range(TP):
+        for r in range(tp):
             current["rank"] = r
-            model = types.SimpleNamespace(
-                compute_logits_shard=lambda h, r=r: (h @ w)[
-                    :, r * width : (r + 1) * width
-                ],
-                logits_processor=types.SimpleNamespace(org_vocab_size=vocab),
-            )
+            shard = logits[:, r * width : (r + 1) * width]
             outs.append(
-                head(
-                    types.SimpleNamespace(model=model),
-                    hs,
-                    logits_indices,
-                    target,
-                    bonus,
+                tpu_runner._verify_logit_rows_from_shards(
+                    shard, bonus, target, vocab, tp, all_gather, all_to_all, True
                 )
             )
     return outs
 
 
+@pytest.mark.parametrize("tp", [2, 8])
 @pytest.mark.parametrize(
-    "num_reqs,padded_reqs,padded_len", [(4, 8, 32), (11, 16, 96), (16, 16, 128)]
+    "num_reqs,padded_reqs,padded_len", [(4, 8, 64), (11, 16, 128), (16, 16, 128)]
 )
-def test_head_rows_match_gathered_rows(monkeypatch, num_reqs, padded_reqs, padded_len):
-    k, hidden, vocab = 7, 64, 1024
-    g = torch.Generator().manual_seed(padded_len)
-    w = torch.randn(hidden, vocab, generator=g).to(torch.bfloat16)
-    hs = torch.randn(padded_len + 5, hidden, generator=g).to(torch.bfloat16)
-    logits_indices = torch.randperm(padded_len + 5, generator=g)[:padded_len].to(
-        torch.int32
-    )
-    target, bonus = _verify_indices(num_reqs, padded_reqs, k, padded_len)
-    logits = hs.index_select(0, logits_indices) @ w
+def test_head_blocks_match_gathered_rows(tp, num_reqs, padded_reqs, padded_len):
+    g = torch.Generator().manual_seed(padded_len + tp)
+    logits = torch.randn(padded_len, 1024, generator=g).to(torch.bfloat16)
+    target, bonus = _verify_indices(num_reqs, padded_reqs, K, padded_len)
     target_ref = logits.index_select(0, target)
     bonus_ref = logits.index_select(0, bonus)
-    per_rank = padded_len // TP
-    bonus_per_rank = padded_reqs // TP
-    for r, (block, bonus_block) in enumerate(
-        _scoped_heads(monkeypatch, hs, w, logits_indices, target, bonus)
-    ):
+    per_rank, bonus_per_rank = padded_len // tp, padded_reqs // tp
+    for r, (bonus_block, block) in enumerate(_scoped_heads(logits, target, bonus, tp)):
         assert torch.equal(block, target_ref[r * per_rank : (r + 1) * per_rank])
         assert torch.equal(
             bonus_block, bonus_ref[r * bonus_per_rank : (r + 1) * bonus_per_rank]
         )
 
 
-def test_head_fault_is_caught(monkeypatch):
+def test_head_fault_is_caught():
     """A rank that takes its vocab shards from the wrong source ranks gets
     other logits."""
-    k, hidden, vocab = 7, 64, 1024
     g = torch.Generator().manual_seed(0)
-    w = torch.randn(hidden, vocab, generator=g).to(torch.bfloat16)
-    hs = torch.randn(32, hidden, generator=g).to(torch.bfloat16)
-    logits_indices = torch.arange(32, dtype=torch.int32)
-    target, bonus = _verify_indices(4, 8, k, 32)
-    ref = (hs @ w).index_select(0, bonus)[:1]
-    outs = _scoped_heads(monkeypatch, hs, w, logits_indices, target, bonus, fault="src")
-    assert not torch.equal(outs[0][1], ref)
+    logits = torch.randn(64, 1024, generator=g).to(torch.bfloat16)
+    target, bonus = _verify_indices(4, 8, K, 64)
+    ref = logits.index_select(0, bonus)[:1]
+    outs = _scoped_heads(logits, target, bonus, 8, fault="src")
+    assert not torch.equal(outs[0][0], ref)
 
 
-def test_head_traces_fullgraph_with_the_armed_gather(monkeypatch):
-    """The head's row gather is the op `_arm_row_gather` built eagerly: Dynamo
-    traces the body in one graph (it cannot build a jax_op while tracing)."""
-    pytest.importorskip("torch_tpu")
-    tpu_runner._arm_row_gather()
-    monkeypatch.setattr(tpu_runner, "_tp_all_to_all", lambda x: x)
-    group = types.SimpleNamespace(world_size=TP)
-    monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: group)
-    graphs = []
-
-    def capture(gm, inputs):
-        graphs.append(gm)
-        return lambda *args: (torch.zeros(4, 128), torch.zeros(1, 128))
-
-    w = torch.randn(64, 128)
-    model = types.SimpleNamespace(
-        compute_logits_shard=lambda h: (h @ w)[:, :16],
-        logits_processor=types.SimpleNamespace(org_vocab_size=128),
-    )
-    target, bonus = _verify_indices(4, 8, 7, 32)
-    head = torch.compile(
-        _body(TPUModelRunner.compute_verify_logit_rows), backend=capture, fullgraph=True
-    )
-    head(
-        types.SimpleNamespace(model=model),
-        torch.randn(32, 64),
-        torch.arange(32, dtype=torch.int32),
-        target,
-        bonus,
-    )
-    ops = [n.target for n in graphs[0].graph.nodes if n.op == "call_function"]
-    assert torch.ops.pallas.row_gather_in_bounds.default in ops
-
-
-def _keyed_batch(seed, vocab=384):
+def _keyed_batch(seed, num_reqs=16, synthetic=True):
     g = torch.Generator().manual_seed(seed)
-    # 32 verify rows (4 per rank at tp 8), 16 requests (2 bonus rows per rank)
-    counts = [2, 2, 3, 1, 2, 2, 2, 2, 2, 2, 2, 3, 1, 2, 2, 2]
-    segment_ids, group_indices = [], []
-    for seq, n in enumerate(counts):
-        segment_ids += [seq] * n
-        group_indices += list(range(n))
-    total, reqs = sum(counts), len(counts)
+    rows = num_reqs * K
+    target = torch.randn(rows, VOCAB, generator=g) * 3
+    lengths = torch.tensor(
+        [(i * 3) % (K + 1) for i in range(num_reqs)], dtype=torch.int32
+    )
+    segment_ids = torch.arange(num_reqs).repeat_interleave(K)
+    group_indices = torch.arange(K).repeat(num_reqs).to(torch.int32)
+    draft = torch.where(
+        torch.rand(rows, generator=g) < 0.7,
+        target.argmax(-1),
+        torch.randint(0, VOCAB, (rows,), generator=g),
+    )
+    draft = torch.where(group_indices < lengths[segment_ids], draft, -1)
+    temps = torch.tensor([0.0, 1.0, 0.7, 1.3] * (num_reqs // 4)).view(-1, 1)
+    top_k = torch.tensor([0, 0, 5, 0] * (num_reqs // 4), dtype=torch.int32).view(-1, 1)
+    top_p = torch.tensor([1.0, 1.0, 1.0, 0.95] * (num_reqs // 4)).view(-1, 1)
     return dict(
-        draft_token_ids=torch.randint(
-            0, vocab, (total,), generator=g, dtype=torch.int32
+        draft_token_ids=draft,
+        target_logits=target.to(torch.bfloat16),
+        bonus_logits=(torch.randn(num_reqs, VOCAB, generator=g) * 3).to(
+            torch.bfloat16
         ),
-        target_logits=(torch.randn(total, vocab, generator=g) * 3).to(torch.bfloat16),
-        bonus_logits=(torch.randn(reqs, vocab, generator=g) * 3).to(torch.bfloat16),
-        num_draft_tokens=torch.tensor(counts, dtype=torch.int32),
-        segment_ids=torch.tensor(segment_ids, dtype=torch.int64),
-        group_indices=torch.tensor(group_indices, dtype=torch.int32),
-        max_draft_tokens=max(counts),
-        req_temperatures=torch.linspace(0.5, 1.3, reqs).view(-1, 1).to(torch.bfloat16),
-        req_top_k=torch.zeros((reqs, 1), dtype=torch.int32),
-        req_top_p=torch.linspace(0.8, 1.0, reqs).view(-1, 1),
+        num_draft_tokens=lengths,
+        segment_ids=segment_ids,
+        group_indices=group_indices,
+        max_draft_tokens=K,
+        req_temperatures=temps.to(torch.bfloat16),
+        req_top_k=top_k,
+        req_top_p=top_p,
         rng_counter=torch.tensor(seed * 7919 + 3, dtype=torch.int32),
-        # Mostly rejecting, so some requests take their bonus token and some
-        # a recovered one.
-        synthetic_conditional_rates=torch.tensor([0.9, 0.5, 0.3]),
-        synthetic_mode=True,
+        synthetic_conditional_rates=(
+            torch.tensor([0.9, 0.5, 0.3, 0.3, 0.3, 0.3, 0.3]) if synthetic else None
+        ),
+        synthetic_mode=synthetic,
     )
 
 
-def _scoped_verify(monkeypatch, batch, fault=None):
+def _scoped_verify(batch, tp, fault=None, variant=(0, True, True)):
     """Every rank's keyed verify on its verify and bonus row blocks, the
     all-gather emulated in two passes."""
-    per_rank = batch["draft_token_ids"].shape[0] // TP
-    bonus_per_rank = batch["bonus_logits"].shape[0] // TP
+    per_rank = batch["draft_token_ids"].shape[0] // tp
+    bonus_per_rank = batch["bonus_logits"].shape[0] // tp
     words = {}
     current = {}
 
     def record(x, dim=0):
         words[current["rank"]] = x.clone()
-        return torch.cat([x] * TP, dim=dim)
+        return torch.cat([x] * tp, dim=dim)
 
     def gather(x, dim=0):
-        return torch.cat([words[r] for r in range(TP)], dim=dim)
+        return torch.cat([words[r] for r in range(tp)], dim=dim)
 
     outs = []
     for stub in (record, gather):
-        monkeypatch.setattr(pallas_all_reduce, "tp_all_gather", stub)
         outs = []
-        for r in range(TP):
-            current["rank"] = r
-            b = (r + 1) % TP if fault == "bonus" else r
-            block = dict(batch)
-            block["target_logits"] = batch["target_logits"][
-                r * per_rank : (r + 1) * per_rank
-            ]
-            block["bonus_logits"] = batch["bonus_logits"][
-                b * bonus_per_rank : (b + 1) * bonus_per_rank
-            ]
-            outs.append(
-                rs._random_rejection_sample_keyed_impl(
-                    **block,
-                    row_split_rank=torch.tensor([r], dtype=torch.int32),
-                    row_split_tp=TP,
-                    rows_scoped=True,
+        with mock.patch.object(pallas_all_reduce, "tp_all_gather", stub):
+            for r in range(tp):
+                current["rank"] = r
+                b = (r + 1) % tp if fault == "bonus" else r
+                block = dict(batch)
+                block["target_logits"] = batch["target_logits"][
+                    r * per_rank : (r + 1) * per_rank
+                ]
+                block["bonus_logits"] = batch["bonus_logits"][
+                    b * bonus_per_rank : (b + 1) * bonus_per_rank
+                ]
+                outs.append(
+                    rs._random_rejection_sample_keyed_impl(
+                        **block,
+                        topk_candidates=variant[0],
+                        apply_topk_topp=variant[1],
+                        apply_top_k=variant[2],
+                        row_split_rank=torch.tensor([r], dtype=torch.int32),
+                        row_split_tp=tp,
+                        bonus_rows_split=True,
+                        rows_scoped=True,
+                    )
                 )
-            )
     return outs
 
 
-@pytest.mark.parametrize("seed", [0, 1, 2])
-def test_keyed_verify_on_row_blocks_matches_unsplit(monkeypatch, seed):
+@pytest.fixture(autouse=True)
+def _env(monkeypatch):
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+
+
+@pytest.mark.parametrize(
+    "variant", [(0, True, True), (0, False, True), (0, True, False)]
+)
+@pytest.mark.parametrize("synthetic", [True, False], ids=["synthetic", "real"])
+@pytest.mark.parametrize("tp", [2, 4, 8])
+def test_keyed_verify_on_row_blocks_matches_unsplit(tp, synthetic, variant):
     """The keyed verify on this rank's verify and bonus row blocks gives the
     unsplit keyed verify's tokens and counter."""
-    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
-    batch = _keyed_batch(seed)
-    expected, counter = rs._random_rejection_sample_keyed_impl(**batch)
-    for out, out_counter in _scoped_verify(monkeypatch, batch):
+    batch = _keyed_batch(tp, synthetic=synthetic)
+    expected, counter = rs._random_rejection_sample_keyed_impl(
+        **batch,
+        topk_candidates=variant[0],
+        apply_topk_topp=variant[1],
+        apply_top_k=variant[2],
+    )
+    for out, out_counter in _scoped_verify(batch, tp, variant=variant):
         assert torch.equal(out, expected)
         assert torch.equal(out_counter, counter)
 
 
-def test_keyed_verify_bonus_block_fault_is_caught(monkeypatch):
+def test_keyed_verify_bonus_block_fault_is_caught():
     """A rank sampling another rank's bonus rows changes the tokens."""
-    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
     caught = False
     for seed in range(3):
         batch = _keyed_batch(seed)
         expected, _ = rs._random_rejection_sample_keyed_impl(**batch)
-        outs = _scoped_verify(monkeypatch, batch, fault="bonus")
+        outs = _scoped_verify(batch, 8, fault="bonus")
         caught |= any(not torch.equal(o, expected) for o, _ in outs)
     assert caught
 
 
+def test_rows_scoped_needs_the_bonus_split():
+    batch = _keyed_batch(0)
+    with pytest.raises(ValueError, match="rows_scoped"):
+        rs._random_rejection_sample_keyed_impl(
+            **batch,
+            row_split_rank=torch.tensor([0], dtype=torch.int32),
+            row_split_tp=8,
+            rows_scoped=True,
+        )
+    batch["bonus_logits"] = batch["bonus_logits"][:4]  # not one block of 2 rows
+    with pytest.raises(ValueError, match="block"):
+        rs._random_rejection_sample_keyed_impl(
+            **batch,
+            row_split_rank=torch.tensor([0], dtype=torch.int32),
+            row_split_tp=8,
+            bonus_rows_split=True,
+            rows_scoped=True,
+        )
+
+
 def test_keyed_verify_on_row_blocks_traces_fullgraph(monkeypatch):
     """The rows_scoped keyed verify traces in one graph and runs as eager."""
-    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    tp = 8
     monkeypatch.setattr(
-        pallas_all_reduce, "tp_all_gather", lambda x, dim=0: torch.cat([x] * TP, dim)
+        pallas_all_reduce, "tp_all_gather", lambda x, dim=0: torch.cat([x] * tp, dim)
     )
     batch = _keyed_batch(0)
-    batch["target_logits"] = batch["target_logits"][:4]
+    batch["target_logits"] = batch["target_logits"][: K * 2]
     batch["bonus_logits"] = batch["bonus_logits"][:2]
     args = dict(
-        batch, row_split_rank=torch.tensor([0], dtype=torch.int32), row_split_tp=TP
+        batch,
+        row_split_rank=torch.tensor([0], dtype=torch.int32),
+        row_split_tp=tp,
+        bonus_rows_split=True,
+        rows_scoped=True,
     )
-    eager = rs._random_rejection_sample_keyed_impl(**args, rows_scoped=True)
+    eager = rs._random_rejection_sample_keyed_impl(**args)
+    torch._dynamo.reset()
     compiled = torch.compile(
         rs._random_rejection_sample_keyed_impl, backend="eager", fullgraph=True
-    )(**args, rows_scoped=True)
+    )(**args)
     assert all(torch.equal(a, b) for a, b in zip(eager, compiled))
+
+
+# Runner gating.
+
+
+def _runner(opt_in=True, split=(torch.tensor([0]), 8), keyed=True, shard=True):
+    model = types.SimpleNamespace(verify_row_scoped_logits=lambda: opt_in)
+    if shard:
+        model.compute_logits_shard = lambda h: h
+    runner = types.SimpleNamespace(
+        model=model,
+        rejection_sampler=types.SimpleNamespace(
+            verify_row_split=split,
+            _row_split_args=lambda logits, q: (
+                split if split and logits.shape[0] >= 32 else ()
+            ),
+        ),
+        _keyed_real_verify=lambda: keyed,
+    )
+    return runner
+
+
+@pytest.mark.parametrize(
+    "kwargs,env,want",
+    [
+        ({}, "1", True),
+        ({"opt_in": False}, "1", False),
+        ({}, "0", False),  # TPU_SAMPLER_KEYED_ROW_SPLIT off
+        ({"keyed": False}, "1", False),
+        ({"split": None}, "1", False),
+        ({"shard": False}, "1", False),
+    ],
+)
+def test_opt_in(monkeypatch, kwargs, env, want):
+    monkeypatch.setenv("TPU_SAMPLER_KEYED_ROW_SPLIT", env)
+    runner = _runner(**kwargs)
+    assert TPUModelRunner._verify_row_scoped_opt_in(runner) is want
+
+
+def test_model_without_the_hook_stays_off(monkeypatch):
+    monkeypatch.setenv("TPU_SAMPLER_KEYED_ROW_SPLIT", "1")
+    runner = _runner()
+    runner.model = types.SimpleNamespace(compute_logits_shard=lambda h: h)
+    assert TPUModelRunner._verify_row_scoped_opt_in(runner) is False
+
+
+@pytest.mark.parametrize(
+    "on,greedy,structured,logprobs,min_tokens,want",
+    [
+        (True, False, False, None, False, True),
+        (False, False, False, None, False, False),
+        (True, True, False, None, False, False),
+        (True, False, True, None, False, False),
+        (True, False, False, 5, False, False),
+        (True, False, False, None, True, False),
+    ],
+)
+def test_this_step(on, greedy, structured, logprobs, min_tokens, want):
+    runner = types.SimpleNamespace(
+        _verify_row_scoped_on=on,
+        input_batch=types.SimpleNamespace(
+            all_greedy=greedy, max_num_logprobs=logprobs, req_id_to_index={}
+        ),
+        _min_tokens=types.SimpleNamespace(any_in=lambda ids: min_tokens),
+    )
+    so = types.SimpleNamespace(has_structured_output_requests=structured)
+    assert bool(TPUModelRunner._verify_row_scoped_this_step(runner, so)) is want
+
+
+def test_keyed_row_scoped_args():
+    split = (torch.tensor([3]), 8)
+    runner = _runner(split=split)
+    rank, tp, bonus_split, rows_scoped = TPUModelRunner._keyed_row_scoped_args(
+        runner, 64
+    )
+    assert rank is split[0] and tp == 8 and bonus_split and rows_scoped
+    with pytest.raises(AssertionError):
+        TPUModelRunner._keyed_row_scoped_args(runner, 16)
+
+
+def test_sample_keyed_rows_scoped_passes_blocks(monkeypatch):
+    """`_sample_real_verify_keyed(rows_scoped=True)` hands the program the
+    blocks as they are, per-request params of every bonus row, and the row
+    split with bonus_rows_split and rows_scoped."""
+    seen = {}
+
+    def fake(*args):
+        seen["args"] = args
+        return torch.zeros(1), torch.zeros((), dtype=torch.int32)
+
+    monkeypatch.setattr(tpu_runner, "random_rejection_sample_keyed", fake)
+    params = {}
+
+    def padded(start, end, num, dtype, device):
+        params["num"] = num
+        return (torch.ones(num, 1), torch.zeros(num, 1), torch.ones(num, 1))
+
+    split = (torch.tensor([1]), 8)
+    runner = _runner(split=split)
+    runner.speculative_config = types.SimpleNamespace(num_speculative_tokens=K)
+    runner.rejection_sampler.synthetic_conditional_rates = None
+    runner.rejection_sampler.synthetic_mode = False
+    runner._log_spec_glue_once = lambda msg: None
+    runner._padded_sampling_params = padded
+    runner._build_padded_sampling_params = None  # not taken
+    runner._keyed_row_split_args = None  # not taken
+    runner._keyed_row_scoped_args = types.MethodType(
+        TPUModelRunner._keyed_row_scoped_args, runner
+    )
+    runner._sampler_topk_candidates = lambda s, e, g: 0
+    runner._sampler_applies_topk_topp = lambda: True
+    runner._sampler_applies_top_k = lambda: True
+    runner._note_real_verify_variant = lambda *a: None
+    runner._get_synthetic_rng_counter = lambda: torch.zeros((), dtype=torch.int32)
+    md = types.SimpleNamespace(
+        draft_token_ids=torch.zeros(16 * K, dtype=torch.int32),
+        bonus_logits_indices=torch.zeros(16, dtype=torch.int32),
+        draft_lengths=torch.zeros(16, dtype=torch.int32),
+        segment_ids=None,
+        group_indices=None,
+    )
+    target_block = torch.zeros(2 * K, VOCAB)
+    bonus_block = torch.zeros(2, VOCAB)
+    TPUModelRunner._sample_real_verify_keyed(
+        runner, bonus_block, target_block, md, None, 0, 16, rows_scoped=True
+    )
+    args = seen["args"]
+    assert args[1] is target_block and args[2] is bonus_block
+    assert params["num"] == 16
+    assert args[-4] is split[0] and args[-3:] == (8, True, True)

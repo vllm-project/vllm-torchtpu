@@ -96,10 +96,36 @@ def test_parse_table_rejects_bad_tables():
         mp.parse_table({"moe0": [0, 1]})
 
 
-def test_builtin_minimax_table_is_a_permutation_per_moe_layer():
-    data = mp._read("builtin:minimax_m31_agentx_perm_r5")
+@pytest.mark.parametrize(
+    "name",
+    [
+        "minimax_m31_agentx_perm_r5",
+        "minimax_m31_agentx_perm_r6",
+        "minimax_m31_agentx_perm_r7",
+    ],
+)
+def test_builtin_minimax_table_is_a_permutation_per_moe_layer(name):
+    data = mp._read(f"builtin:{name}")
     table = mp.parse_table(data)
     assert sorted(table) == list(range(3, 60))
     for perm in table.values():
         assert len(perm) == 128
         assert np.bincount(np.asarray(perm) // 16, minlength=8).tolist() == [16] * 8
+
+
+@pytest.mark.parametrize(
+    "name,redundant",
+    [
+        ("minimax_m31_agentx_perm_r5_rx2", 2),
+        ("minimax_m31_agentx_perm_r6_rx2", 2),
+        ("minimax_m31_agentx_perm_r5_rx3", 3),
+        ("minimax_m31_agentx_perm_r5_rx4", 4),
+    ],
+)
+def test_builtin_minimax_redundant_table_is_valid_per_moe_layer(name, redundant):
+    from vllm_torchtpu.layers.adapter import moe_redundant as mr
+
+    data = mr._load_source(f"builtin:{name}")
+    assert sorted(int(k[1:]) for k in data) == list(range(3, 60))
+    for entry in data.values():
+        mr.explicit_placement(128, 8, redundant, entry["rep"])

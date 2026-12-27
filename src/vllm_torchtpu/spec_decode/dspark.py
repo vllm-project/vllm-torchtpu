@@ -27,8 +27,11 @@ FIRST prediction position and every slot predicts the NEXT token — versus
 DFlash's 1 + K (anchor is bonus only). Speculators-format checkpoints set
 ``sample_from_anchor=False`` and keep the DFlash layout.
 
-PoC scope: greedy draft sampling only (argmax + d2t remap); probabilistic
-Gumbel-coupled sampling is not implemented.
+Drafting is greedy (argmax + d2t remap) by default. With
+``draft_sample_method="probabilistic"`` each Markov step samples from the
+temperature-scaled draft distribution q (Gumbel-max on in-graph counter
+uniforms) and keeps q's logits, so the verifier can run the probabilistic
+ratio test / block verification against it (`take_draft_probs`).
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.utils import DraftChunkInputs
+from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
 
@@ -72,8 +76,14 @@ class DSparkProposer(DFlashProposer):
         # vLLM 0.29 drafting options this proposer does not implement yet. They
         # are ignored, not rejected: drafting stays greedy over a fixed block.
         spec = self.speculative_config
+        # Probabilistic drafting (as upstream DSparkSpeculator): sample each
+        # Markov step from q = softmax((logits + bias) / T) and keep q for the
+        # verifier. Needs the gathered full-vocab logits (no shard argmax).
+        self.probabilistic = spec.draft_sample_method == "probabilistic"
+        self._draft_q: list[tuple[torch.Tensor, int, list[str]]] = []
+        self._draft_rng_step = 0
         if (
-            spec.draft_sample_method != "greedy"
+            spec.draft_sample_method not in ("greedy", "probabilistic")
             or spec.enable_adaptive_verification
             or spec.dspark_draft_topk is not None
         ):
@@ -96,6 +106,9 @@ class DSparkProposer(DFlashProposer):
         # Whether the vocab-parallel Markov chain runs as one fused kernel
         # (TPU_DSPARK_MARKOV_KERNEL); set by load_model, traced like the above.
         self._fused_markov = False
+        # Probabilistic drafting on the vocab shards: whether q's shards are
+        # kept for real verification (`load_model`).
+        self._keep_q = False
         # The query block follows K, not the block length the checkpoint was
         # trained at; upstream vLLM likewise only enforces K == block for
         # Qwen3-Omni DSpark. The checkpoint's block is a query-block length in
@@ -132,6 +145,9 @@ class DSparkProposer(DFlashProposer):
 
     def load_model(self, target_model) -> None:
         super().load_model(target_model)
+        split = getattr(self.draft_model.model, "split_mlp_columns", None)
+        if envs.TPU_DSPARK_DRAFT_MLP_COL_CHUNKS > 1 and callable(split):
+            split(envs.TPU_DSPARK_DRAFT_MLP_COL_CHUNKS)
         for attr in (
             "compute_draft_logits",
             "markov_embed",
@@ -179,10 +195,195 @@ class DSparkProposer(DFlashProposer):
                 # drafts (two compiled variants; host syncs every step).
                 self._markov_check = [0, 0, 0]
                 self._dflash_forward_and_sample = self._checked_draft_step
+        if self.probabilistic:
+            if getattr(self.draft_model, "draft_id_to_target_id", None) is not None:
+                raise NotImplementedError(
+                    "DSpark probabilistic drafting needs the draft vocab to be "
+                    "the target vocab (no d2t remap)."
+                )
+            # q is read by real verification and by synthetic acceptance on
+            # the full verify (TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY=0, whose
+            # sampler recovers every row from max(0, p - q) as real serving
+            # does); the synthetic one-row verify never reads it (a
+            # full-verify fallback step finds no q and verifies the drafts as
+            # one-hot, still exact). Without q the draws stay on the vocab
+            # shards: per-rank Gumbel-max and one (max, id) pair per rank and
+            # row, no full-vocab gather. With q they stay there only when the
+            # draft opts in (`vocab_parallel_q()`, a model_plan knob): q stays
+            # on the shards and the runner moves each verify row's shards to
+            # the rank that verifies it (`take_draft_probs`, an all-to-all
+            # under TPU_SPEC_VERIFY_ROW_SPLIT). Else they keep the gathered
+            # logits. Same draws either way.
+            needs_q = not (
+                self.speculative_config.rejection_sample_method == "synthetic"
+                and envs.TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY
+            )
+            opt_in = getattr(self.draft_model, "vocab_parallel_q", None)
+            vp_q = callable(opt_in) and bool(opt_in())
+            self._vocab_parallel_markov = (
+                self._vocab_parallel_markov
+                and callable(getattr(self.draft_model, "markov_bias_shard", None))
+                and (vp_q or not needs_q)
+            )
+            self._keep_q = self._vocab_parallel_markov and needs_q
+            self._fused_markov = False
+            logger.info(
+                "DSpark: probabilistic drafting (Gumbel-max over %s).",
+                (
+                    "each rank's vocab shard; "
+                    + ("q kept on the shards" if self._keep_q else "q not kept")
+                )
+                if self._vocab_parallel_markov
+                else "the gathered full-vocab draft logits; q kept for the verifier",
+            )
+
+    def _fold_applies(self, chunk: DraftChunkInputs) -> bool:
+        # The folded program traces the greedy step body only.
+        return not self.probabilistic and super()._fold_applies(chunk)
+
+    def _draft_sample_kwargs(
+        self, chunk: DraftChunkInputs, padded_num_reqs: int
+    ) -> dict[str, torch.Tensor]:
+        """Probabilistic drafting: the rows' temperatures (verify semantics:
+        0 = greedy) and this proposal's RNG counter."""
+        if not self.probabilistic:
+            return {}
+        runner = self.runner
+        device = runner.device
+        temps, _, _ = runner._padded_sampling_params(
+            chunk.start_index,
+            chunk.start_index + chunk.num_reqs,
+            padded_num_reqs,
+            torch.float32,
+            device,
+        )
+        self._draft_rng_step = (self._draft_rng_step + 1) & 0x3FFFFFFF
+        counter = torch.tensor(self._draft_rng_step, dtype=torch.int32).to(device)
+        return {"temps": temps.reshape(-1), "rng_counter": counter}
+
+    def _dummy_draft_sample_kwargs(self, padded_num_reqs: int) -> dict[str, torch.Tensor]:
+        if not self.probabilistic:
+            return {}
+        device = self.runner.device
+        return {
+            "temps": torch.ones(padded_num_reqs, dtype=torch.float32).to(device),
+            "rng_counter": torch.tensor(1, dtype=torch.int32).to(device),
+        }
+
+    def take_draft_probs(
+        self,
+        req_ids: list[str],
+        draft_lengths: list[int],
+        num_rows: int,
+        split_tp: int = 0,
+    ) -> torch.Tensor | None:
+        """q for the draft rows the verifier sees, request-major
+        (``draft_lengths`` per request in ``req_ids`` order, padded to
+        ``num_rows``), from the last proposal. None when not probabilistic or
+        a request's q is missing; the verifier then treats the drafts as
+        one-hot, which is still exact for the target distribution.
+
+        With q on the vocab shards: ``split_tp`` > 0 (the verify rows are
+        split over the TP ranks) returns this rank's row block ``[num_rows /
+        split_tp, V]`` through one all-to-all; else the full rows through an
+        all-gather of the selected shard rows."""
+        if not self.probabilistic or not self._draft_q:
+            return None
+        # q chunks are [rows, steps, V]; a request maps to its chunk row only
+        # when that row exists (a draft bucket can hold fewer rows than the
+        # chunk's requests) and it verifies at most `steps` drafts.
+        where: dict[str, int] = {}
+        offset = 0
+        steps = int(self._draft_q[0][0].shape[1])
+        for q, _, chunk_req_ids in self._draft_q:
+            for r, rid in enumerate(chunk_req_ids[: q.shape[0]]):
+                where[rid] = offset + r
+            offset += q.shape[0]
+        idx = []
+        for rid, n in zip(req_ids, draft_lengths):
+            if n == 0:
+                continue
+            row = where.get(rid)
+            if row is None or n > steps:
+                logger.warning_once(
+                    "DSpark probabilistic: no draft q for a verified request; "
+                    "verifying that step's drafts as one-hot."
+                )
+                return None
+            idx.extend(row * steps + g for g in range(n))
+        if len(idx) > num_rows:
+            return None
+        idx.extend([0] * (num_rows - len(idx)))
+        qs = [q for q, _, _ in self._draft_q]
+        q_all = qs[0] if len(qs) == 1 else torch.cat(qs, dim=0)
+        q_all = q_all.reshape(-1, q_all.shape[-1])
+        # Host-side bound: never expected after the mapping above (the
+        # in-graph gather would clamp an out-of-range row silently).
+        if idx and max(idx) >= q_all.shape[0]:
+            logger.warning_once(
+                "DSpark probabilistic: q row out of range; verifying as one-hot."
+            )
+            return None
+        index = torch.tensor(idx, dtype=torch.int32).to(q_all.device)
+        if not getattr(self, "_vocab_parallel_markov", False):
+            return _draft_probs_from_logits(q_all, index)
+        vocab = int(self.draft_model.lm_head.org_vocab_size)
+        if split_tp > 0:
+            return _draft_probs_rows_a2a(q_all, index, split_tp, vocab)
+        return _draft_probs_rows_gathered(q_all, index, vocab)
+
+    def precompile_draft_probs(
+        self, num_rows: int, min_reqs: int, max_reqs: int
+    ) -> int:
+        """Warm `take_draft_probs`'s gather + softmax for a verify bucket of
+        ``num_rows`` rows whose step drafts ``min_reqs``..``max_reqs``
+        requests in one chunk: one program per draft bucket those request
+        counts pad to (q holds that bucket's rows). Only when q is kept as the
+        gathered logits. Returns how many programs it warmed."""
+        if (
+            not self.probabilistic
+            or self._vocab_parallel_markov
+            or self.draft_model is None
+        ):
+            return 0
+        warmed = getattr(self, "_warmed_q_shapes", None)
+        if warmed is None:
+            warmed = self._warmed_q_shapes = set()
+        block = self.block_size
+        steps = block - (0 if self.sample_from_anchor else 1)
+        vocab = int(self.draft_model.lm_head.org_vocab_size)
+        device = self.runner.device
+        top = min(max_reqs, self._max_chunk_reqs())
+        count = 0
+        for reqs in range(max(min_reqs, 1), top + 1):
+            q_rows = self._get_padded_len(reqs * block) // block * steps
+            if (q_rows, num_rows) in warmed:
+                continue
+            warmed.add((q_rows, num_rows))
+            q = torch.zeros((q_rows, vocab), dtype=torch.bfloat16).to(device)
+            index = torch.zeros(num_rows, dtype=torch.int32).to(device)
+            synchronize_tensors(_draft_probs_from_logits(q, index))
+            count += 1
+        return count
 
     def _observe_draft_aux(
         self, aux: torch.Tensor, chunk_index: int, chunk: DraftChunkInputs
     ) -> None:
+        if self.probabilistic:
+            # aux is q's logits [rows, K, V] (bf16) for this chunk, or None
+            # when the draws stayed on the vocab shards (no q kept).
+            if chunk_index == 0:
+                self._draft_q = []
+            if aux is None:
+                self._draft_q = []
+                return
+            req_ids = list(
+                self.runner.input_batch.req_ids[
+                    chunk.start_index : chunk.start_index + chunk.num_reqs
+                ]
+            )
+            self._draft_q.append((aux, chunk.start_index, req_ids))
+            return
         if not self.use_confidence_head:
             return
         if chunk_index == 0:
@@ -253,6 +454,8 @@ class DSparkProposer(DFlashProposer):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         block_size: int,
+        temps: torch.Tensor | None = None,
+        rng_counter: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Backbone forward + sequential greedy Markov sampling, in-graph.
 
@@ -289,6 +492,30 @@ class DSparkProposer(DFlashProposer):
             padded_num_reqs, block_size
         )
         prev = ids_3d[:, 0]
+        if temps is not None:
+            assert rng_counter is not None
+            if vocab_parallel:
+                return _probabilistic_markov_shard(
+                    self.draft_model,
+                    valid_hidden,
+                    prev,
+                    padded_num_reqs,
+                    block_size,
+                    sample_start,
+                    temps,
+                    rng_counter,
+                    keep_q=self._keep_q,
+                )
+            return _probabilistic_markov(
+                self.draft_model,
+                valid_hidden,
+                prev,
+                padded_num_reqs,
+                block_size,
+                sample_start,
+                temps,
+                rng_counter,
+            )
         if (
             vocab_parallel
             and self._fused_markov
@@ -301,12 +528,10 @@ class DSparkProposer(DFlashProposer):
                 :, sample_start:
             ].reshape((block_size - sample_start) * padded_num_reqs, -1)
             # Drafts that can fuse their LM head into the chain op do.
-            from vllm_torchtpu.models.minimax_m3.dspark import MiniMaxM3DSparkModel
-
-            if isinstance(self.draft_model, MiniMaxM3DSparkModel):
-                draft_tokens_chunk = self.draft_model.markov_draft_fused_hidden(
-                    req_hidden, prev
-                )
+            # (Shared code does not import model packages: probe the method.)
+            fused_hidden = getattr(self.draft_model, "markov_draft_fused_hidden", None)
+            if callable(fused_hidden):
+                draft_tokens_chunk = fused_hidden(req_hidden, prev)
                 if draft_tokens_chunk is not None:
                     return draft_tokens_chunk, hidden
             req_logits = self.draft_model.compute_draft_logits_shard(
@@ -356,3 +581,184 @@ class DSparkProposer(DFlashProposer):
             torch.stack(markov_embeds, dim=1).flatten(0, 1),
         )
         return draft_tokens_chunk, confidence.view(padded_num_reqs, -1)
+
+
+def _probabilistic_markov(
+    draft_model,
+    valid_hidden: torch.Tensor,
+    prev: torch.Tensor,
+    padded_num_reqs: int,
+    block_size: int,
+    sample_start: int,
+    temps: torch.Tensor,
+    rng_counter: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sequential Markov sampling from q = softmax((logits + bias) / T).
+
+    Returns the drafts ``[rows, K]`` and q's logits ``[rows, K, V]`` in
+    bf16. The draw is a Gumbel-max over exactly those bf16 logits, so
+    softmax of the returned logits is the distribution each draft was drawn
+    from. Rows with T == 0 take the argmax (greedy rows are verified by
+    argmax match and never read q)."""
+    from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+        counter_uniform,
+    )
+
+    num_steps = block_size - sample_start
+    slot_hidden = (
+        valid_hidden.view(padded_num_reqs, block_size, -1)[:, sample_start:]
+        .transpose(0, 1)
+        .reshape(num_steps * padded_num_reqs, -1)
+    )
+    logits = draft_model.compute_draft_logits(slot_hidden)
+    vocab = logits.shape[-1]
+    slot_logits = logits.view(num_steps, padded_num_reqs, vocab)
+    greedy = (temps <= 0).unsqueeze(-1)
+    inv_t = (1.0 / torch.where(temps > 0, temps, 1.0)).to(torch.float32).unsqueeze(-1)
+    u = counter_uniform((num_steps, padded_num_reqs, vocab), rng_counter)
+    tiny = torch.finfo(torch.float32).tiny
+    drafts, q_logits = [], []
+    for i in range(num_steps):
+        bias = draft_model.markov_bias(draft_model.markov_embed(prev))
+        raw = slot_logits[i].to(torch.float32) + bias.to(torch.float32)
+        scaled = (raw * inv_t).to(torch.bfloat16)
+        gumbel = -torch.log(-torch.log(torch.clamp(u[i], min=tiny, max=1.0 - 1e-7)))
+        sampled = torch.argmax(scaled.to(torch.float32) + gumbel, dim=-1)
+        ids = torch.where(greedy.squeeze(-1), torch.argmax(raw, dim=-1), sampled)
+        step = draft_model.map_draft_to_target(ids)
+        drafts.append(step)
+        q_logits.append(scaled)
+        prev = step
+    return torch.stack(drafts, dim=1), torch.stack(q_logits, dim=1)
+
+
+def _probabilistic_markov_shard(
+    draft_model,
+    valid_hidden: torch.Tensor,
+    prev: torch.Tensor,
+    padded_num_reqs: int,
+    block_size: int,
+    sample_start: int,
+    temps: torch.Tensor,
+    rng_counter: torch.Tensor,
+    keep_q: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """`_probabilistic_markov`'s drafts ``[rows, K]`` drawn on each rank's
+    vocab shard. Gumbel-max is an argmax, so each rank argmaxes its shard of
+    the same perturbed scores (the uniform of global id v is the gathered
+    path's, `counter_uniform` over ``[steps, rows, vocab]``) and the ranks
+    exchange one (max, id) pair per row: the same draw as the gathered path,
+    reading 1/tp of the vocabulary per rank and gathering no logits. With
+    ``keep_q`` also returns this rank's shard of q's logits ``[rows, K,
+    width]`` (bf16, pad columns -inf), else None."""
+    from vllm.distributed import tensor_model_parallel_all_gather
+
+    from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+        counter_uniform_index,
+    )
+    from vllm_torchtpu.spec_decode.vocab_parallel_argmax import (
+        reduce_shard_argmax_pairs,
+        shard_argmax_pair,
+    )
+
+    num_steps = block_size - sample_start
+    slot_hidden = (
+        valid_hidden.view(padded_num_reqs, block_size, -1)[:, sample_start:]
+        .transpose(0, 1)
+        .reshape(num_steps * padded_num_reqs, -1)
+    )
+    logits = draft_model.compute_draft_logits_shard(slot_hidden)
+    width = logits.shape[-1]
+    vocab = int(draft_model.lm_head.org_vocab_size)
+    tp = int(draft_model.lm_head.tp_size)
+    slot_logits = logits.view(num_steps, padded_num_reqs, width)
+    start = draft_model.vocab_shard_start
+    pad_mask = draft_model.vocab_shard_pad_mask
+    # Global linear index of (step, row, id) in the gathered [steps, rows,
+    # vocab] uniforms; pad columns get an index nobody reads (masked below).
+    gid = start.to(torch.int32) + torch.arange(
+        width, dtype=torch.int32, device=logits.device
+    )
+    step_row = torch.arange(
+        num_steps * padded_num_reqs, dtype=torch.int32, device=logits.device
+    ).view(num_steps, padded_num_reqs, 1)
+    u = counter_uniform_index(step_row * vocab + gid.view(1, 1, width), rng_counter)
+    greedy = temps <= 0
+    inv_t = (1.0 / torch.where(temps > 0, temps, 1.0)).to(torch.float32).unsqueeze(-1)
+    tiny = torch.finfo(torch.float32).tiny
+    drafts, q_shards = [], []
+    for i in range(num_steps):
+        bias = draft_model.markov_bias_shard(draft_model.markov_embed(prev))
+        raw = slot_logits[i].to(torch.float32) + bias.to(torch.float32)
+        if pad_mask is not None:
+            raw = raw.masked_fill(pad_mask, float("-inf"))
+        scaled = (raw * inv_t).to(torch.bfloat16)
+        gumbel = -torch.log(-torch.log(torch.clamp(u[i], min=tiny, max=1.0 - 1e-7)))
+        score = torch.where(
+            greedy.unsqueeze(-1), raw, scaled.to(torch.float32) + gumbel
+        )
+        pair = shard_argmax_pair(score, start)
+        ids = reduce_shard_argmax_pairs(
+            tensor_model_parallel_all_gather(pair, dim=-1), tp
+        )
+        step = draft_model.map_draft_to_target(ids)
+        drafts.append(step)
+        if keep_q:
+            q_shards.append(scaled)
+        prev = step
+    q = torch.stack(q_shards, dim=1) if keep_q else None
+    return torch.stack(drafts, dim=1), q
+
+
+@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+def _draft_probs_from_logits(q_logits: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """float32 q rows for the verifier: the gather and softmax in one compiled
+    program (an eager index_select runs on the SparseCore, which halted in
+    the spec-decode warm-up)."""
+    return torch.softmax(q_logits.index_select(0, index).to(torch.float32), dim=-1)
+
+
+@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+def _draft_probs_rows_a2a(
+    q_shard: torch.Tensor, index: torch.Tensor, tp: int, vocab: int
+) -> torch.Tensor:
+    """This rank's block of the verify rows' q (float32 ``[rows / tp,
+    vocab]``) from every rank's vocab shard of q's logits: select the rows,
+    send row block d to rank d (one all-to-all, 1/tp of an all-gather's
+    bytes), concatenate the received shards in rank order, softmax."""
+    from torch.distributed import _functional_collectives as funcol
+    from vllm.distributed import get_tp_group
+
+    sel = q_shard.index_select(0, index)  # [rows, width]
+    rows, width = sel.shape
+    recv = funcol.all_to_all_single(
+        sel.reshape(tp, rows // tp, width).contiguous(),
+        None,
+        None,
+        get_tp_group().device_group,
+    )
+    if isinstance(recv, funcol.AsyncCollectiveTensor):
+        recv = funcol.wait_tensor(recv)
+    logits = recv.permute(1, 0, 2).reshape(rows // tp, tp * width)[:, :vocab]
+    return torch.softmax(logits.to(torch.float32), dim=-1)
+
+
+@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+def _draft_probs_rows_gathered(
+    q_shard: torch.Tensor, index: torch.Tensor, vocab: int
+) -> torch.Tensor:
+    """Every verify row's q (float32 ``[rows, vocab]``) from the vocab
+    shards: select the rows, all-gather along the vocabulary, softmax."""
+    from vllm.distributed import tensor_model_parallel_all_gather
+
+    sel = q_shard.index_select(0, index)
+    logits = tensor_model_parallel_all_gather(sel, dim=-1)[:, :vocab]
+    return torch.softmax(logits.to(torch.float32), dim=-1)
+
+
+@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+def draft_probs_softmax(q_rows: torch.Tensor) -> torch.Tensor:
+    """float32 q rows for the verifier: softmax of the gathered bf16 logits.
+    Shaped like the verify bucket's target logits; the runner warms it with
+    the rejection sampler."""
+    return torch.softmax(q_rows.to(torch.float32), dim=-1)

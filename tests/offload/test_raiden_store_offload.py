@@ -828,6 +828,59 @@ class TestStoreJobLifecycle(unittest.TestCase):
         self.assertEqual(out.keys_to_store, [_key(0)])
 
 
+class TestExclusiveVictimCycle(unittest.TestCase):
+    """The manager side of the exclusive host tier (write-back store_policy
+    exclusive): what the host holds across one load / evict cycle of a chain.
+
+    The connector offers a chunk only when HBM reallocates its block. A chain
+    served from the host keeps its host copy (the native store has no demote
+    or remove), so the HBM eviction that follows must re-offer it as a refresh,
+    never as a second save; a chunk HBM evicts for the first time is saved and
+    answers HIT_PENDING until the save lands, so a lookup in between waits for
+    it instead of missing."""
+
+    def setUp(self):
+        self.store = FakeKVCacheStore()
+        self.manager = make_manager(self.store)
+        self.manager._lru_refresh_on_store = True
+        seed_host_entries(self.store, _key(0))
+        seed_host_entries(self.store, _key(1))
+
+    def test_loaded_chain_evicted_again_is_refreshed_not_saved_twice(self):
+        chain = [_key(0), _key(1)]
+        self.manager.prepare_load(chain, _ctx("r1"))
+        self.manager.submit_load_job(3, chain, [10, 11], "r1")
+        batch = sub_hashes(_key(0)) + sub_hashes(_key(1))
+        self.store.complete_load(batch)
+        (job,) = self.manager.poll_finished_jobs()
+        self.assertTrue(job.success)
+        # The host copy stays resident and unpinned (inclusive for this chain).
+        self.assertEqual(set(self.store.entries), set(batch))
+        self.assertEqual(self.store.pinned_hashes(), {})
+        # HBM evicts the chain plus one chunk it computed (_key(2)).
+        self.store.calls.clear()
+        out = self.manager.prepare_store(chain + [_key(2)], _ctx("r1"))
+        self.assertEqual(out.keys_to_store, [_key(2)])
+        # One refresh of the resident chain, head released last; no insert.
+        (rel,) = self.store.calls_named("release")
+        self.assertEqual(rel.args[0], batch[::-1])
+        self.assertEqual(self.store.calls_named("insert"), [])
+        self.manager.submit_store_job(8, [_key(2)], [12])
+        self.assertEqual(len(self.store.calls_named("insert")), 1)
+        # Between the eviction and the landed save the chunk is not lost.
+        self.assertEqual(
+            self.manager.lookup(_key(2), _ctx("r2")), LookupResult.HIT_PENDING
+        )
+        self.store.complete_save(sub_hashes(_key(2)))
+        (job,) = self.manager.poll_finished_jobs()
+        self.assertTrue(job.success)
+        self.assertEqual(self.manager.lookup(_key(2), _ctx("r2")), LookupResult.HIT)
+        # One host entry per sub-hash: no duplicate of any chunk.
+        self.assertEqual(
+            set(self.store.entries), set(batch) | set(sub_hashes(_key(2)))
+        )
+
+
 class TestLoadJobLifecycle(unittest.TestCase):
     def setUp(self):
         self.store = FakeKVCacheStore()

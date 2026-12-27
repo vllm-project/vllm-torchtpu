@@ -22,7 +22,7 @@ the top-k, ``kernel`` = the fold + the small class's kernel only. With
 `--xprof` each arm's chain is traced and its device ops summed by name.
 
 Each arm is ``name=ENV:VAL;ENV:VAL`` (``OPT`` = DECODE_OPT, ``K21`` =
-TPU_MINIMAX_M3_INDEXER_DECODE_K21, ``PPS`` = small pages per step). Every
+indexer_decode_k21, ``PPS`` = small pages per step). Every
 arm's candidates and live scores are compared bit for bit with the first
 arm's.
 
@@ -35,9 +35,9 @@ audit of every Pallas call in the chain and in the decode attention
 
 import argparse
 import functools
-import resource
 import glob
 import os
+import resource
 import statistics
 import tempfile
 import time
@@ -45,14 +45,20 @@ import time
 import jax
 import jax.numpy as jnp
 import numpy as np
+from minimax_knob_env import environ  # noqa: E402  (scripts/)
 
-from vllm_torchtpu.models.minimax_m3.kernels import msa, msa_dcp, msa_fp4, msa_indexer
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
+    msa,
+    msa_dcp,
+    msa_fp4,
+    msa_indexer,
+)
 
 PAGE, D, ROWS = 128, 128, 8
 ALIAS = {
-    "OPT": "TPU_MINIMAX_M3_INDEXER_DECODE_OPT",
-    "K21": "TPU_MINIMAX_M3_INDEXER_DECODE_K21",
-    "FOLD": "TPU_MINIMAX_M3_INDEX_FOLD_OPT",
+    "OPT": "indexer_decode_opt",
+    "K21": "indexer_decode_k21",
+    "FOLD": "index_fold_opt",
 }
 
 
@@ -113,7 +119,7 @@ def op_sums(trace_dir, n):
                 for ev in line.events:
                     raw = plane.event_metadata[ev.metadata_id].name
                     name = raw.split(" = ")[0].lstrip("%").split(".")[0]
-                    if os.environ.get("K24_RAW_OPS"):
+                    if environ.get("K24_RAW_OPS"):
                         name = raw.lstrip("%")[:150]
                     sums[name] = sums.get(name, 0.0) + ev.duration_ps / 1e6 / n
     return sorted(sums.items(), key=lambda kv: -kv[1])
@@ -157,15 +163,15 @@ def apply_arm(kv, base_env, base_pps):
     jax.clear_caches()
     for k, v in base_env.items():
         if v is None:
-            os.environ.pop(k, None)
+            environ.pop(k, None)
         else:
-            os.environ[k] = v
+            environ[k] = v
     msa_indexer.DEFAULT_SMALL_PAGES_PER_STEP = base_pps
     for k, v in kv.items():
         if k == "PPS":
             msa_indexer.DEFAULT_SMALL_PAGES_PER_STEP = int(v)
         else:
-            os.environ[k] = v
+            environ[k] = v
 
 
 def main():
@@ -179,7 +185,7 @@ def main():
     for _, kv in arms:
         keys |= set(kv)
     keys.discard("PPS")
-    base_env = {k: os.environ.get(k) for k in keys}
+    base_env = {k: environ.get(k) for k in keys}
     base_pps = msa_indexer.DEFAULT_SMALL_PAGES_PER_STEP
     print(f"devices {jax.devices()[:1]} dcp {A.dcp} g {g} mns {A.mns} max_len {A.max_len} "
           f"env {base_env} pps {base_pps} arms {arms}", flush=True)  # fmt: skip
@@ -307,7 +313,7 @@ def main():
                         top = op_sums(d, nhi)
                         total = sum(t for _, t in top)
                         print(f"OPS {case} {name}: device {total:.1f} us/layer", flush=True)
-                        for n_, t in top[: 16 if os.environ.get("K24_RAW_OPS") else 10]:
+                        for n_, t in top[: 16 if environ.get("K24_RAW_OPS") else 10]:
                             print(f"OPS   {t:8.2f}  {n_[:110]}", flush=True)
                 print(f"RES {case:16s} {name:12s} " + " | ".join(out)
                       + f" | cands_bitwise {same_c} scores_bitwise {same_s}", flush=True)  # fmt: skip

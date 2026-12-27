@@ -83,6 +83,14 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_piecewise_backend", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_reset_compile_wrapper", _ACTIVE),
     Patch("vllm_torchtpu.runner.host_path:install_keep_input_mutations", _ACTIVE),
+    Patch("vllm_torchtpu.runner.aot_fast_path:install_lean_epilogue", _ACTIVE),
+    Patch("vllm_torchtpu.runner.aot_fast_path:install_split_direct_call", _ACTIVE),
+    Patch("vllm_torchtpu.runner.aot_fast_path:install_params_as_graph_attrs", _ACTIVE),
+    Patch("vllm_torchtpu.runner.fwd_direct:install_fwd_direct", _ACTIVE),
+    Patch(
+        "vllm_torchtpu.runner.kernel_block_table:install_block_table_versions",
+        _ACTIVE,
+    ),
     # MoE routing and collectives.
     Patch("vllm_torchtpu:_patch_sequence_parallel_moe_admission", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),
@@ -151,7 +159,12 @@ PATCHES = (
         "vllm_torchtpu.core.compact_sched_output:install_compact_sched_output",
         _ENGINE,
     ),
-    # No-op unless VLLM_TPU_KV_LOAD_STARTS_PER_STEP.
+    # No-op unless VLLM_TPU_ENGINE_SWITCH_INTERVAL_US.
+    Patch(
+        "vllm_torchtpu.core.engine_switch_interval:set_engine_switch_interval",
+        ("engine_core",),
+    ),
+    # Pass-through unless VLLM_TPU_KV_LOAD_STARTS_PER_STEP or kv_max_remote_pulls.
     Patch(
         "vllm_torchtpu.core.kv_load_pacing:apply_engine_core_pacing",
         ("engine_core",),

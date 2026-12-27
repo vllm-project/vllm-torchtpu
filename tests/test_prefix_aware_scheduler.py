@@ -530,3 +530,221 @@ def test_max_inflight_loads_caps_external_starts_and_allows_hbm_and_finished():
         assert s._handle_blocked_waiting_request(r_preempt_ext) is False
         # HBM-only request still proceeds immediately.
         assert s._handle_blocked_waiting_request(r_hbm) is True
+
+
+def test_warmth_is_scoped_to_the_owner_partition():
+    """Request-owned KV: a prefix cached on another partition is not warmth."""
+    from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+
+    from vllm_torchtpu.core import partitioned_block_pool as pbp
+
+    pool = pbp.PartitionedBlockPool(64, True, 16, partitions=4)
+
+    class Coord:
+        def find_longest_cache_hit(self, hashes, max_len):
+            n = 0
+            for h in hashes:
+                if (n + 1) * 16 > max_len or pool.get_cached_block(h, [0]) is None:
+                    break
+                n += 1
+            return (), n * 16, 0
+
+    kvm = SimpleNamespace(block_pool=pool, enable_caching=True, coordinator=Coord())
+    pbp._attach_prefix_lookup(pool, kvm, kvm.coordinator)
+    hashes = [bytes([i]) * 32 for i in range(4)]
+    with pool._scope(2):
+        for h, blk in zip(hashes[:3], pool.get_new_blocks(3)):
+            pool.cached_block_hash_to_block.insert(make_block_hash_with_group_id(h, 0), blk)
+
+    req = _make_request("t", num_tokens=70)
+    req.block_hashes = hashes
+    s = _make_scheduler([req], {})
+    s.kv_cache_manager = kvm
+    # Unscoped the lookup sees partition 2's blocks.
+    assert Coord().find_longest_cache_hit(hashes, 69)[1] == 48
+    # Least-loaded owner (no affinity) would be partition 1: no warmth.
+    pool.affinity_slack = pbp.AFFINITY_OFF
+    assert s._prefix_warmth_parts(req) == (0, 0)
+    # With affinity the would-be owner is partition 2: its hit counts.
+    pool.affinity_slack = 2
+    assert s._prefix_warmth_parts(req) == (48, 0)
+    assert "t" not in pool.owner  # scoring assigns nothing
+    # An owner already bound elsewhere sees none of it.
+    pool.owner["t"] = 3
+    pool.requests[3] += 1
+    assert s._prefix_warmth_parts(req) == (0, 0)
+
+
+def _remote(request_id: str, arrival_time: float, *, uuid: int = 7):
+    r = _make_request(request_id, arrival_time=arrival_time)
+    r.status = RequestStatus.WAITING
+    r.kv_transfer_params = {"uuid": uuid, "num_tokens": 1000}
+    return r
+
+
+def test_remote_fifo_knob():
+    from vllm_torchtpu.core.prefix_aware_scheduler import _remote_fifo_from_config
+    from vllm_torchtpu.runner.utils import PAW_REMOTE_FIFO_KEY
+
+    assert PAW_REMOTE_FIFO_KEY in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+    assert _remote_fifo_from_config(SimpleNamespace(additional_config={})) is False
+    on = SimpleNamespace(additional_config={PAW_REMOTE_FIFO_KEY: True})
+    assert _remote_fifo_from_config(on) is True
+    with pytest.raises(ValueError):
+        _remote_fifo_from_config(
+            SimpleNamespace(additional_config={PAW_REMOTE_FIFO_KEY: "yes"})
+        )
+
+
+@pytest.mark.parametrize("fifo", [False, True])
+def test_remote_fifo_never_passes_over_an_older_remote_request(fifo):
+    # old's owner partition is full this step (any skip after this gate);
+    # young came later from the same prefill.
+    old, young = _remote("old", 1.0), _remote("young", 2.0)
+    local = _make_request("local", arrival_time=3.0)
+    local.status = RequestStatus.WAITING
+    local.kv_transfer_params = None
+    s = _make_scheduler([old, young, local], {})
+    s._fifo_on = fifo
+    s._paw_max_inflight_loads = 0
+    with patch.object(
+        AsyncScheduler, "_handle_blocked_waiting_request", return_value=True
+    ):
+        if fifo:
+            s._fifo_begin_step()
+        assert s._handle_blocked_waiting_request(old) is True
+        # The scheduler skips old later (e.g. no room on its partition): it
+        # stays WAITING, so young must wait too; a local request does not.
+        assert s._handle_blocked_waiting_request(young) is (not fifo)
+        assert s._handle_blocked_waiting_request(local) is True
+        # old admitted (it left WAITING): young is next.
+        old.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert s._handle_blocked_waiting_request(young) is True
+
+
+def test_remote_fifo_follows_arrival_not_queue_order():
+    old, young = _remote("old", 1.0), _remote("young", 2.0)
+    # Warmest-first promoted young to the queue front.
+    s = _make_scheduler([young, old], {})
+    s._fifo_on = True
+    s._paw_max_inflight_loads = 0
+    with patch.object(
+        AsyncScheduler, "_handle_blocked_waiting_request", return_value=True
+    ):
+        s._fifo_begin_step()
+        assert s._handle_blocked_waiting_request(young) is False
+        assert s._handle_blocked_waiting_request(old) is True
+        # A request that arrived after the step began is not held back by
+        # requests that already left.
+        old.status = RequestStatus.RUNNING
+        late = _remote("late", 3.0)
+        assert s._handle_blocked_waiting_request(young) is True
+        young.num_computed_tokens = 1000
+        assert s._handle_blocked_waiting_request(late) is True
+
+
+def test_remote_fifo_does_not_burn_kv_load_pacing_tokens_or_livelock():
+    """Regression test: paw_remote_fifo + VLLM_TPU_KV_LOAD_STARTS_PER_STEP must
+    not burn pacing tokens on younger skipped requests or let warmest-first
+    reorder younger remote requests ahead of the oldest remote request."""
+    from vllm_torchtpu.core import kv_load_pacing
+
+    old = _remote("old", 1.0)
+    old.num_tokens = 120_000
+    youngs = []
+    for i in range(6):
+        y = _remote(f"young_{i}", 2.0 + i)
+        y.num_tokens = 4000 + i * 500
+        youngs.append(y)
+
+    # Put 6 younger requests ahead of old (simulating out-of-order queue).
+    s = _make_scheduler([*youngs, old], {})
+    s._fifo_on = True
+    s._paw_max_inflight_loads = 0
+    # Simulate kv_load_pacing state [cap=4, used=0] checked by base Scheduler.
+    pacing = [4, 0]
+    s.__dict__[kv_load_pacing._STATE] = pacing
+
+    def paced_super(request):
+        if pacing[1] >= pacing[0]:
+            return False
+        pacing[1] += 1
+        return True
+
+    with patch.object(
+        AsyncScheduler,
+        "_handle_blocked_waiting_request",
+        side_effect=paced_super,
+        create=True,
+    ):
+        # _promote_all_waiting must not reorder waiting when _fifo_on is True,
+        # and _fifo_begin_step restores arrival order for fresh remote requests.
+        s._promote_all_waiting()
+        s._fifo_begin_step()
+        assert [r.request_id for r in s.waiting][:2] == ["old", "young_0"]
+
+        # Even if younger requests are queried first directly, they must not
+        # consume any kv_load_pacing tokens before old is evaluated.
+        for y in youngs:
+            assert s._handle_blocked_waiting_request(y) is False
+        assert pacing[1] == 0
+
+        # Old is admitted and consumes exactly 1 pacing token; up to cap=4
+        # oldest remote requests admit in a single step.
+        assert s._handle_blocked_waiting_request(old) is True
+        assert pacing[1] == 1
+        old.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        for idx in range(3):
+            assert s._handle_blocked_waiting_request(youngs[idx]) is True
+            youngs[idx].status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert pacing[1] == 4
+        # 5th request hits the cap cleanly.
+        assert s._handle_blocked_waiting_request(youngs[3]) is False
+
+
+def test_guard2_inflight_reserve_with_max_inflight_14():
+    """dw1024v24: with max_inflight=14, Guard 2 reserves 4 slots (1 drain) and
+    6 slots (2 drains) while still permitting 10 / 8 active loads to saturate
+    12-chunk TargetLanding."""
+    from vllm_torchtpu.core import kv_load_pacing
+    from vllm_torchtpu.core.partitioned_block_pool import PartitionedBlockPool
+
+    old = _remote("old", 1.0)
+    young = _remote("young", 2.0)
+    s = _make_scheduler([old, young], {})
+    s._fifo_on = True
+    s._paw_max_inflight_loads = 0
+    s.num_spec_tokens = 0
+    pool = PartitionedBlockPool(128, False, 16, partitions=8, max_requests_per_partition=16)
+    s.kv_cache_manager.block_pool = pool
+    pool._drain_targets["old"] = 0
+    pool._drain_reserved[0] = "old"
+    s._fifo_begin_step()
+    s._fifo_step_skipped.add("old")
+
+    # 1 drain target -> reserve = max(4, 2*1+2) = 4 -> allowed up to 14-4 = 10.
+    s.__dict__[kv_load_pacing._STATE] = [4, 0, 14, 9]
+    with patch.object(
+        AsyncScheduler, "_handle_blocked_waiting_request", return_value=True, create=True
+    ):
+        assert s._handle_blocked_waiting_request(young) is True
+    s.__dict__[kv_load_pacing._STATE] = [4, 0, 14, 10]
+    with patch.object(
+        AsyncScheduler, "_handle_blocked_waiting_request", return_value=True, create=True
+    ):
+        assert s._handle_blocked_waiting_request(young) is False
+
+    # 2 drain targets -> reserve = max(4, 2*2+2) = 6 -> allowed up to 14-6 = 8.
+    pool._drain_targets["old2"] = 1
+    pool._drain_reserved[1] = "old2"
+    s.__dict__[kv_load_pacing._STATE] = [4, 0, 14, 7]
+    with patch.object(
+        AsyncScheduler, "_handle_blocked_waiting_request", return_value=True, create=True
+    ):
+        assert s._handle_blocked_waiting_request(young) is True
+    s.__dict__[kv_load_pacing._STATE] = [4, 0, 14, 8]
+    with patch.object(
+        AsyncScheduler, "_handle_blocked_waiting_request", return_value=True, create=True
+    ):
+        assert s._handle_blocked_waiting_request(young) is False
+

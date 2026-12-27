@@ -43,6 +43,14 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 SCHEDULER_CLS = "vllm_torchtpu.core.pp_chunk_scheduler.TpuPipelineChunkScheduler"
+# Schedulers built on TpuPipelineChunkScheduler: SCHEDULER_CLS, and SRPT /
+# sibling hold stacked on it (`pp_prefill_spacing_scheduler`, selected only
+# by name).
+PIPELINE_CHUNK_SCHEDULERS = (
+    SCHEDULER_CLS,
+    "vllm_torchtpu.core.pp_prefill_spacing_scheduler."
+    "SyncPrefillSpacingPipelineChunkScheduler",
+)
 
 
 def uses_dynamic_chunks(vllm_config: Any) -> bool:
@@ -51,7 +59,7 @@ def uses_dynamic_chunks(vllm_config: Any) -> bool:
     return (
         vllm_config is not None
         and vllm_config.parallel_config.pipeline_parallel_size > 1
-        and vllm_config.scheduler_config.scheduler_cls == SCHEDULER_CLS
+        and vllm_config.scheduler_config.scheduler_cls in PIPELINE_CHUNK_SCHEDULERS
     )
 
 
@@ -82,7 +90,9 @@ class TpuPipelineChunkScheduler(Scheduler):
         self._pp_size = self.vllm_config.parallel_config.pipeline_parallel_size
         logger.info("Pipeline chunk scheduler: %s", model.describe())
 
-    def _account(self, tokens: int, prefix: int) -> None:
+    def _account_step(self, tokens: int, prefix: int) -> None:
+        # Not `_account`: the prefill spacing mixin stacked on this class
+        # (`pp_prefill_spacing_scheduler`) has its own.
         self._step_tokens += tokens
         self._step_pairs += float(tokens) * prefix
         self._step_squares += float(tokens) * tokens
@@ -102,7 +112,7 @@ class TpuPipelineChunkScheduler(Scheduler):
         for request in self.running:
             computed = request.num_computed_tokens
             if computed >= _prefill_end(request) and request.num_tokens > computed:
-                self._account(1, computed)
+                self._account_step(1, computed)
                 self._seeded.add(request.request_id)
         return super().schedule(throttle_prefills)
 
@@ -175,7 +185,7 @@ class TpuPipelineChunkScheduler(Scheduler):
         )
         if start >= _prefill_end(request):
             if request.request_id not in self._seeded:
-                self._account(num_new_tokens, start)
+                self._account_step(num_new_tokens, start)
             return num_new_tokens
         if self._cost is not None and num_new_tokens > 0:
             cap = self._cost.chunk(
@@ -211,7 +221,7 @@ class TpuPipelineChunkScheduler(Scheduler):
                 num_new_local_computed_tokens,
                 num_external_computed_tokens,
             )
-        self._account(num_new_tokens, start)
+        self._account_step(num_new_tokens, start)
         self._step_prefill_tokens += num_new_tokens
         if self._cost is not None:
             self._step_schedule += self._cost.pairs(num_new_tokens, start)

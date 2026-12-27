@@ -226,7 +226,12 @@ def wave_state(executor: Any) -> _WaveState:
     return state
 
 
-def ring_extra_steps(stages: int) -> int:
+# Extra steps a model's plan set for this process; None until a config is
+# seen, 0 for the default count.
+_configured_extra_steps: int | None = None
+
+
+def ring_extra_steps(stages: int, vllm_config: Any = None) -> int:
     """Steps the engine keeps in flight beyond the stage count under the
     ring.
 
@@ -237,7 +242,21 @@ def ring_extra_steps(stages: int) -> int:
     one more forward on stage 0's device, so that time overlaps a forward.
     Half the stage count reached the floor on an eight-stage prefill
     engine; one extra step recovered half of the gain.
+
+    A model may set the count from its plan
+    (`pp_validation.register_pp_ring_extra_steps`): a step waits behind
+    every other step in flight, so fewer extra steps trade some of stage
+    0's idle time for a shorter wait. The first call with a ``vllm_config``
+    fixes the count for the process (the engine's steps in flight are
+    installed once per process too); later calls without one return it.
     """
+    global _configured_extra_steps
+    if vllm_config is not None and _configured_extra_steps is None:
+        from vllm_torchtpu.platforms.pp_validation import pp_ring_extra_steps
+
+        _configured_extra_steps = int(pp_ring_extra_steps(vllm_config))
+    if _configured_extra_steps:
+        return _configured_extra_steps
     return max(1, stages // 2)
 
 
@@ -294,7 +313,7 @@ def widen_message_rings(vllm_config: Any) -> None:
         return
     stages = int(vllm_config.parallel_config.pipeline_parallel_size)
     if stages > 1:
-        extra = ring_extra_steps(stages) if ring_handoff() else 0
+        extra = ring_extra_steps(stages, vllm_config) if ring_handoff() else 0
         _widen_rpc_ring(stages, extra)
         if extra:
             _raise_steps_in_flight(extra)
@@ -398,7 +417,7 @@ def patch_executor_for_pp_ring(vllm_config: Any) -> None:
     stages = int(vllm_config.parallel_config.pipeline_parallel_size)
     if stages <= 1:
         return
-    extra = ring_extra_steps(stages)
+    extra = ring_extra_steps(stages, vllm_config)
     _widen_rpc_ring(stages, extra)
     _raise_steps_in_flight(extra)
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor

@@ -20,8 +20,8 @@ TensorCore, per variant:
              K1=1, K16=1)
   nop        K16 "nop" probe: page copies, no attention work (wrong output)
   nopd       K16 "nopd" probe: no copies, no attention work (wrong output)
-  pair       TPU_MINIMAX_M3_MSA_DECODE_OPT=pair (table scalar-prefetched)
-  pairrows   TPU_MINIMAX_M3_MSA_DECODE_OPT=pair+rows
+  pair       msa_decode_opt=pair (table scalar-prefetched)
+  pairrows   msa_decode_opt=pair+rows
 
 L chained layers in one program (each layer's selection depends on the
 previous output through a zero add); per-layer cost = (t_L - t_1) / (L - 1)
@@ -34,24 +34,25 @@ sequences x 2048 pages (s32[131072], as served). Prints one JSON line per
 
 import argparse
 import json
-import os
 import statistics
 import time
 
+from minimax_knob_env import environ  # noqa: E402  (scripts/)
+
 for _k, _v in (
-    ("TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_KERNEL", "1"),
-    ("TPU_MINIMAX_M3_MSA_DECODE_ONE_CALL", "1"),
+    ("msa_decode_work_list_kernel", "1"),
+    ("msa_decode_one_call", "1"),
     ("TPU_TIGHT_VMEM", "1"),
-    ("TPU_MINIMAX_M3_MSA_PREFILL_K1", "1"),
-    ("TPU_MINIMAX_M3_KV4_SHARED_SCALES", "1"),
+    ("msa_prefill_k1", "1"),
+    ("kv4_shared_scales", "1"),
 ):
-    os.environ.setdefault(_k, _v)
+    environ.setdefault(_k, _v)
 
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 
-from vllm_torchtpu.models.minimax_m3.kernels import (  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import (  # noqa: E402
     msa_attention_lse,
     msa_dcp,
     msa_fp4,
@@ -169,11 +170,11 @@ def time_it(fn, ops, iters):
 
 def run_variant(name, ops, args):
     v = VARIANTS[name]
-    os.environ[msa_attention_lse.K16_ENV] = v["K16"]
+    environ[msa_attention_lse.K16_SLOT] = v["K16"]
     if v["OPT"]:
-        os.environ[msa_attention_lse.DECODE_OPT_ENV] = v["OPT"]
+        environ[msa_attention_lse.DECODE_OPT_SLOT] = v["OPT"]
     else:
-        os.environ.pop(msa_attention_lse.DECODE_OPT_ENV, None)
+        environ.pop(msa_attention_lse.DECODE_OPT_SLOT, None)
     jax.clear_caches()
     L = args.layers
     f1, fl = program(1, args.smoke), program(L, args.smoke)

@@ -1224,6 +1224,8 @@ class TpuPlatform(Platform):
                     scheduler_config.scheduler_cls,
                 )
 
+        _configure_request_owned_scheduler(vllm_config)
+
         kv_transfer_config = vllm_config.kv_transfer_config
         if kv_transfer_config is not None:
             _TPU_SUPPORTED_KV_CONNECTORS = {
@@ -1368,7 +1370,7 @@ class TpuPlatform(Platform):
     ) -> bool:
         supported = {"auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2"}
         if kv_cache_dtype == "int4_per_token_head":
-            # 4-bit MSA caches (`models/minimax_m3/kernels/msa_fp4`).
+            # 4-bit MSA caches (`models/minimax_m3/experimental/kernels/msa_fp4`).
             architectures = getattr(_model_config, "architectures", None) or []
             # The target (MiniMaxM3*) and its DSpark draft (DSparkMiniMaxDraftModel).
             return any("MiniMax" in a for a in architectures)
@@ -1449,12 +1451,49 @@ def _get_linear_token_paddings(max_token_size: int, longest_pass: int) -> list[i
     return paddings
 
 
+def _configure_request_owned_scheduler(vllm_config: VllmConfig) -> None:
+    """Request-owned KV (``additional_config["kv_rank_partitions"] = P > 1``)
+    needs the partitioned block pool, which only the prefix-aware scheduler
+    family installs. Without it a request's blocks span several partitions
+    and every Stage-3 load is rejected. Pick that scheduler when none is
+    configured; reject a scheduler that would not install the pool."""
+    from vllm_torchtpu.core import partitioned_block_pool
+
+    if partitioned_block_pool.partitions_from_config(vllm_config) <= 1:
+        return
+    scheduler_config = vllm_config.scheduler_config
+    cls = scheduler_config.scheduler_cls
+    if cls is None:
+        scheduler_config.scheduler_cls = (
+            "vllm_torchtpu.core.prefix_aware_scheduler.PrefixAwareScheduler"
+            if getattr(scheduler_config, "async_scheduling", False)
+            else "vllm_torchtpu.core.prefix_aware_scheduler.SyncPrefixAwareScheduler"
+        )
+        logger.info(
+            "kv_rank_partitions: scheduler %s (installs the partitioned block pool).",
+            scheduler_config.scheduler_cls,
+        )
+        return
+    if isinstance(cls, str):
+        from vllm.utils.import_utils import resolve_obj_by_qualname
+
+        cls = resolve_obj_by_qualname(cls)
+    from vllm_torchtpu.core.prefix_aware_scheduler import _PrefixAwareMixin
+
+    if not (isinstance(cls, type) and issubclass(cls, _PrefixAwareMixin)):
+        raise ValueError(
+            "kv_rank_partitions needs a prefix-aware scheduler (it installs "
+            f"the partitioned block pool); got {scheduler_config.scheduler_cls}."
+        )
+
+
 def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
     """Install the time-budget scheduler for a pipeline and the engine-core
     hook that times the stages. Off when the env disables it, when the DP
     scheduler or another scheduler is configured, or when chunked prefill is
     disabled."""
     from vllm_torchtpu.core.pp_chunk_scheduler import (
+        PIPELINE_CHUNK_SCHEDULERS,
         SCHEDULER_CLS,
         patch_engine_core_for_pp_chunks,
     )
@@ -1462,7 +1501,7 @@ def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
     scheduler_config = vllm_config.scheduler_config
     if not envs.TPU_PP_DYNAMIC_CHUNKS:
         return
-    if scheduler_config.scheduler_cls not in (None, SCHEDULER_CLS):
+    if scheduler_config.scheduler_cls not in (None, *PIPELINE_CHUNK_SCHEDULERS):
         logger.warning(
             "Pipeline chunk sizing is off: scheduler %s is configured.",
             scheduler_config.scheduler_cls,
@@ -1478,7 +1517,8 @@ def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
         raise ValueError(
             f"TPU_PP_CHUNK_SLACK must not be negative: {envs.TPU_PP_CHUNK_SLACK}"
         )
-    scheduler_config.scheduler_cls = SCHEDULER_CLS
+    if scheduler_config.scheduler_cls is None:
+        scheduler_config.scheduler_cls = SCHEDULER_CLS
     patch_engine_core_for_pp_chunks(vllm_config)
 
 

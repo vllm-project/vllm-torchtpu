@@ -38,6 +38,7 @@ from vllm_torchtpu.runner.utils import (
     PAW_WINDOW_KEY,
     PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY,
     PHASED_PROFILER_PREFILL_ONLY_KV_LEN_THRESHOLD_KEY,
+    PREFILL_ASYNC_KEY,
 )
 
 KEY = PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY
@@ -229,4 +230,9 @@ def test_ignored_keys_match_the_keys_the_runner_reads():
         PAW_RESCUE_WAIT_S_KEY,
         PAW_RESCUE_PERMILLE_KEY,
         HELPER_COMPILE_CACHE_KEY,
+        # Logging only (tracing/host_trace.py) and host-wait placement only.
+        "host_trace",
+        # EngineCore Python GC control (core/engine_gc.py).
+        "engine_gc",
+        PREFILL_ASYNC_KEY,
     } == HASH_IGNORED_ADDITIONAL_CONFIG_KEYS

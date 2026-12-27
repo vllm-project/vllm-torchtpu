@@ -1459,3 +1459,22 @@ def test_requant_unpack_kmajor_bf16_scale_pairs():
         return float(jnp.sqrt(jnp.mean((deq - exact) ** 2)))
 
     assert rms_error(wb, s16) <= 1.01 * rms_error(w32, s32)
+
+
+def test_piece_major_row_pieces_order():
+    """`row_pieces` (cmp7548f47b comparison run): piece i holds the i-th part
+    of each of the `blocks` equal blocks, in block order; routes keep their
+    topk rows together."""
+    from vllm_torchtpu.layers.core.fused_moe_gmm import _piece_major
+
+    blocks, pieces, per = 4, 2, 3
+    x = jnp.arange(blocks * pieces * per)
+    got = np.asarray(_piece_major(x, blocks, pieces))
+    want = np.concatenate([
+        np.arange(b * pieces * per + i * per, b * pieces * per + (i + 1) * per)
+        for i in range(pieces) for b in range(blocks)
+    ])
+    np.testing.assert_array_equal(got, want)
+    routes = jnp.arange(blocks * pieces * per * 2).reshape(-1, 2)
+    got2 = np.asarray(_piece_major(routes.reshape(-1), blocks, pieces)).reshape(-1, 2)
+    np.testing.assert_array_equal(got2[:, 0] // 2, want)

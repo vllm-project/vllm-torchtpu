@@ -32,9 +32,11 @@ import os
 import statistics
 import time
 
+from minimax_knob_env import environ  # noqa: E402  (scripts/)
+
 # The served c4 / c16 decode settings of the unfused path.
-os.environ.setdefault("TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_KERNEL", "1")
-os.environ.setdefault("TPU_TIGHT_VMEM", "1")
+environ.setdefault("msa_decode_work_list_kernel", "1")
+environ.setdefault("TPU_TIGHT_VMEM", "1")
 
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
@@ -42,7 +44,7 @@ import numpy as np  # noqa: E402
 from jax.sharding import Mesh, NamedSharding  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
-from vllm_torchtpu.models.minimax_m3.kernels import (  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import (  # noqa: E402
     msa_dcp,
     msa_dcp_fused,
     msa_fp4,
@@ -72,7 +74,7 @@ def _parse():
     p.add_argument(
         "--opts",
         default="",
-        help="extra fused variants: TPU_MINIMAX_M3_DCP_FUSED_DECODE_OPT values "
+        help="extra fused variants: dcp_fused_decode_opt values "
         "(comma separated, e.g. rows,pair,pair+rows); bitwise vs the default fused",
     )
     p.add_argument(
@@ -224,7 +226,9 @@ def program(mesh, num_layers, fused, interpret, fp4):
 def main():
     args = _parse()
     if args.maxfree:
-        from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse
+        from vllm_torchtpu.models.minimax_m3.experimental.kernels import (
+            msa_attention_lse,
+        )
 
         msa_attention_lse.MAX_FREE = True
         msa_attention_lse.MXU_MASK = True
@@ -247,9 +251,9 @@ def main():
         ]
         for name, fused, opt in variants:
             if opt:
-                os.environ[msa_dcp_fused.FUSED_OPT_ENV] = opt
+                environ[msa_dcp_fused.FUSED_OPT_SLOT] = opt
             else:
-                os.environ.pop(msa_dcp_fused.FUSED_OPT_ENV, None)
+                environ.pop(msa_dcp_fused.FUSED_OPT_SLOT, None)
             jax.clear_caches()
             p1 = program(mesh, 1, fused, args.smoke, fp4)
             pl_ = program(mesh, args.layers, fused, args.smoke, fp4)

@@ -107,6 +107,7 @@ from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
 )
+from vllm_torchtpu.page_table_entries import page_table_entry_bytes
 from vllm_torchtpu.tpu_info import get_chip_version
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -150,7 +151,7 @@ TPU_STR_DTYPE_TO_TORCH_DTYPE = {
     "fp8_ds_mla": torch.uint8,
     "int8": torch.int8,
     "uint8": torch.uint8,
-    # MiniMax-M3 only: its MSA caches are 4-bit (`models/minimax_m3/kernels/
+    # MiniMax-M3 only: its MSA caches are 4-bit (`models/minimax_m3/experimental/kernels/
     # msa_fp4`); every other attention cache of the model (the DSpark draft's)
     # stores fp8.
     "int4_per_token_head": torch.float8_e4m3fn,
@@ -197,30 +198,64 @@ KV_LAYOUT_BY_VLLM_LAYOUT: dict[VllmKVCacheLayout, batched_rpa_configs.KVLayout] 
 }
 
 
-def page_table_entry_bytes(vllm_config: VllmConfig) -> int:
-    """SMEM bytes per block-table entry: 2 for MiniMax M3 with
-    TPU_MINIMAX_M3_PT16 (its MSA kernels read 16-bit page ids,
-    `models/minimax_m3/kernels/page_table.py`), else 4."""
-    if not envs.TPU_MINIMAX_M3_PT16:
-        return 4
-    from vllm_torchtpu.models.minimax_m3 import _ARCHITECTURES
-
-    architectures = vllm_config.model_config.architectures or ()
-    return 2 if any(arch in _ARCHITECTURES for arch in architectures) else 4
+# Half of the 1 MiB SMEM, the generic page-table budget.
+DEFAULT_PAGE_TABLE_SMEM_BYTES = 1024 * 1024 // 2
 
 
+def page_table_smem_budget(vllm_config: VllmConfig, entry_bytes: int) -> int:
+    """SMEM bytes the per-step page table may take. An architecture may register
+    a larger budget for int32 tables (`page_table_entries.
+    register_page_table_smem_bytes`; MiniMax M3: 768 KiB, under DCP 1 a 1M
+    request owns a full 16 KiB table, so the half-SMEM budget would split a
+    40-request decode step into two forwards). Anything else keeps half."""
+    from vllm_torchtpu.page_table_entries import page_table_smem_bytes
+
+    if entry_bytes != 4:
+        return DEFAULT_PAGE_TABLE_SMEM_BYTES
+    # Configs without a model (unit-test stubs) keep the generic budget.
+    budget = page_table_smem_bytes(vllm_config)
+    return DEFAULT_PAGE_TABLE_SMEM_BYTES if budget is None else budget
+
+
+def owner_slab_rows(
+    block_ids: torch.Tensor, pages_per_rank: int, parts: int
+) -> torch.Tensor:
+    """Engine block ids -> rows of a request-owned DSpark draft cache stored
+    owner-minor (`TPUModelRunner.kv_rank_draft_slabs`).
+
+    Under kv_rank_partitions = ``parts`` engine block ``b`` belongs to owner
+    ``b // pages_per_rank`` as its local page ``b % pages_per_rank``. The draft
+    keeps every engine block on every rank, in a base ``[pages_per_rank,
+    parts, *page]`` whose row ``j`` holds local page ``j`` of every owner (the
+    native transfer engine wraps it at the target's major dimension), and the
+    model reads it as ``[pages_per_rank * parts, *page]``: block ``b`` is row
+    ``(b % pages_per_rank) * parts + b // pages_per_rank``. The null block 0
+    stays row 0."""
+    owner = torch.div(block_ids, pages_per_rank, rounding_mode="floor")
+    return (block_ids - owner * pages_per_rank) * parts + owner
 def get_tpu_min_page_size(vllm_config: VllmConfig) -> int:
     parallel = vllm_config.parallel_config
     if parallel.prefill_context_parallel_size > 1:
         # PCP streaming loads one request's page table into VMEM. The SMEM
         # bound below applies to the non-PCP batched attention page table.
         return 1
+    max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+    # Request-owned KV (kv_rank_partitions = P): a rank's page table holds
+    # only its own requests, at most the partitioned pool's per-rank cap.
+    from vllm_torchtpu.core import partitioned_block_pool
+
+    partitions = partitioned_block_pool.partitions_from_config(vllm_config)
+    if partitions > 1:
+        max_num_seqs = min(
+            max_num_seqs,
+            partitioned_block_pool.max_requests_per_partition(max_num_seqs, partitions),
+        )
+    # The table must fit the SMEM the runner budgets for it
+    # (`page_table_smem_budget`: half the SMEM, or an architecture's larger
+    # int32 budget, e.g. MiniMax M3 768 KiB with 16-bit ids off).
+    entry_bytes = page_table_entry_bytes(vllm_config)
     max_num_page_per_req = (
-        1024
-        * 1024
-        // 2
-        // vllm_config.scheduler_config.max_num_seqs
-        // page_table_entry_bytes(vllm_config)
+        page_table_smem_budget(vllm_config, entry_bytes) // max_num_seqs // entry_bytes
     )
     # DCP partitions KV pages across ranks. Keep the SMEM page-table bound
     # using the maximum rank-local context length, rounded up for a tail.
@@ -712,12 +747,17 @@ class PallasAttentionBackend(AttentionBackend):
         return PallasAttentionBackend.get_max_num_seqs_for_pages(num_page_per_req)
 
     @staticmethod
-    def get_max_num_seqs_for_pages(pages_per_req: int, entry_bytes: int = 4) -> int:
+    def get_max_num_seqs_for_pages(
+        pages_per_req: int,
+        entry_bytes: int = 4,
+        budget_bytes: int = DEFAULT_PAGE_TABLE_SMEM_BYTES,
+    ) -> int:
         """Budget the page table actually prefetched into SMEM, of
-        `entry_bytes` per entry (`page_table_entry_bytes`)."""
+        `entry_bytes` per entry (`page_table_entry_bytes`), within
+        `budget_bytes` (`page_table_smem_budget`)."""
         if pages_per_req <= 0:
             raise ValueError("pages_per_req must be positive")
-        return 1024 * 1024 // 2 // pages_per_req // entry_bytes
+        return budget_bytes // pages_per_req // entry_bytes
 
     # TPU has limited SREGs (scalar registers), if page_size is too small, we
     # can spill SREGs easily which leads to bad performance. The strategy we
@@ -944,6 +984,35 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # `(pool_index, layout)` identifying this layer's region in the merged
         # block-major unified pool; populated by `set_block_major_pool()`.
         self._bm_region: tuple[int, BlockMajorPoolLayout] | None = None
+        # `(pages_per_rank, parts)` of a request-owned DSpark draft cache
+        # stored owner-minor; populated by `set_owner_slab()`.
+        self._owner_slab: tuple[int, int] | None = None
+
+    def set_owner_slab(self, pages_per_rank: int, parts: int) -> None:
+        """Address this (draft) layer's cache owner-minor: engine block ids
+        map to rows through `owner_slab_rows` before every kernel."""
+        if self._bm_kernel:
+            raise NotImplementedError(
+                "request-owned draft slabs do not support VLLM_TPU_BLOCK_MAJOR_KV=1"
+            )
+        if pages_per_rank <= 0 or parts <= 1:
+            raise ValueError(f"bad owner slab {pages_per_rank} x {parts}")
+        self._owner_slab = (int(pages_per_rank), int(parts))
+
+    def kernel_block_tables(self, attn_metadata: AttentionMetadata) -> Any:
+        """``attn_metadata.block_tables`` as rows of this layer's cache."""
+        block_tables = attn_metadata.block_tables
+        if self._owner_slab is None:
+            return block_tables
+        block_tables = cast(torch.Tensor, block_tables)
+        pages_per_rank, parts = self._owner_slab
+        if block_tables.dtype == torch.int16 and pages_per_rank * parts >= 1 << 15:
+            # int16 ids wrap past 32767: the floor division would name the
+            # wrong owner.
+            raise ValueError(
+                f"owner slab {pages_per_rank} x {parts} blocks overflows int16 block tables"
+            )
+        return owner_slab_rows(block_tables, pages_per_rank, parts)
 
     def set_block_major_pool(
         self, pool_index: int, layout: BlockMajorPoolLayout
@@ -1191,11 +1260,16 @@ class PallasAttentionBackendImpl(AttentionImpl):
         kv_head_replicas: int,
         max_query_len: int,
         uniform_blocks: bool = False,
+        rank_group: Any | None = None,
     ) -> None:
         """Keep this (drafter, sliding-window) layer's KV DCP-sharded like the
         target's (`cp_draft_attention`) instead of whole on every rank.
         ``uniform_blocks``: every forward holds ``max_query_len`` query rows
         per request (`cp_draft_attention.attend_cached`).
+        ``rank_group``: the group whose consecutive ranks hold one KV head
+        (default the DCP group). At DCP 1 under kv_rank_partitions it is the
+        TP group and ``dcp`` a split of the engine block
+        (`spec_decode.dflash.draft_kv_tp_split`).
 
         The rank is a buffer of `layer`, so every rank traces one program.
         """
@@ -1214,7 +1288,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self.sharded_draft_dcp = dict(
             dcp=dcp,
             kv_head_replicas=kv_head_replicas,
-            head_group=get_dcp_kv_head_group(head_ranks),
+            head_group=get_dcp_kv_head_group(head_ranks, rank_group),
             k_scale=k_scale,
             v_scale=v_scale,
             # Built here, outside any compiled forward (see `build_ops`).
@@ -1257,6 +1331,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             attn_metadata=attn_metadata,
             dcp_rank=args["dcp_rank"],
             ops=args["ops"],
+            block_tables=self.kernel_block_tables(attn_metadata),
         )
 
     def _run_dcp_forward(
@@ -1638,6 +1713,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 value=value,
                 kv_cache=kv_cache,
                 attn_metadata=attn_metadata,
+                block_tables=self.kernel_block_tables(attn_metadata),
                 **self._sharded_draft_dcp_args(layer),
             )
             if query_dim == 2:
@@ -1662,10 +1738,12 @@ class PallasAttentionBackendImpl(AttentionImpl):
         parallel_config = None if vllm_config is None else vllm_config.parallel_config
 
         if self.dcp_world_size > 1:
-            if sink is not None or ctx.kv_cache_bundle is not None:
+            if sink is not None or ctx.kv_cache_bundle is not None or (
+                self._owner_slab is not None
+            ):
                 raise NotImplementedError(
-                    "DCP attention does not support attention sinks or "
-                    "the bundled KV cache path."
+                    "DCP attention does not support attention sinks, "
+                    "the bundled KV cache path or draft slabs."
                 )
             outputs = self._run_dcp_forward(
                 layer, query, key, value, kv_cache, attn_metadata
@@ -1715,10 +1793,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # updates to the full bundle. During profile_run, `ctx.kv_cache_bundle` is None;
         # Dynamo guards on this check trigger retracing once the bundle is initialized.
         if ctx.kv_cache_bundle is not None:
-            if use_pcp_streaming or skip_kv_update:
+            if use_pcp_streaming or skip_kv_update or self._owner_slab is not None:
                 raise NotImplementedError(
                     "VLLM_TPU_BLOCK_MAJOR_KV=1: the bundled RPA path does "
-                    "not support PCP streaming or KV sharing"
+                    "not support PCP streaming, KV sharing or draft slabs"
                 )
             assert self.rpa_kernel_bundled is not None
             outputs = self.rpa_kernel_bundled(
@@ -1734,7 +1812,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 sink,
             )
         else:
-            block_tables = cast(torch.Tensor, attn_metadata.block_tables)
+            block_tables = cast(torch.Tensor, self.kernel_block_tables(attn_metadata))
             if self._bm_kernel:
                 assert self._bm_region is not None
                 pool_index, layout = self._bm_region

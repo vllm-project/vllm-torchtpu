@@ -115,7 +115,9 @@ _LIBTPU_REQUIREMENT = (
 _MAX_RECEIVES = 7
 
 
-def ring_receives_posted(stages: int, depth: int, carried: int = 1) -> int:
+def ring_receives_posted(
+    stages: int, depth: int, carried: int = 1, extra: int | None = None
+) -> int:
     """The most receive calls a device of a ``stages``-stage ring of
     ``depth`` can have posted whose data has not landed, with one forward
     per step and ``carried`` tensors per forward.
@@ -134,14 +136,18 @@ def ring_receives_posted(stages: int, depth: int, carried: int = 1) -> int:
     """
     if stages < 2:
         return 0
-    held = 1 if stages == 2 else min(stages + ring_extra_steps(stages), depth + 1)
+    if extra is None:
+        extra = ring_extra_steps(stages)
+    held = 1 if stages == 2 else min(stages + extra, depth + 1)
     return carried * held
 
 
-def check_ring_receives(stages: int, depth: int, carried: int = 1) -> None:
+def check_ring_receives(
+    stages: int, depth: int, carried: int = 1, extra: int | None = None
+) -> None:
     """Raises ValueError when a device could have more receives posted than
     the ring allows."""
-    posted = ring_receives_posted(stages, depth, carried)
+    posted = ring_receives_posted(stages, depth, carried, extra)
     if posted > _MAX_RECEIVES:
         raise ValueError(
             f"TPU_PP_RING_DEPTH={depth} lets a device of a {stages}-stage "
@@ -156,6 +162,9 @@ def hbm_reserve_bytes(
     template: dict[str, tuple[tuple[int, ...], torch.dtype]],
     depth: int,
     zero_residual_rows: int,
+    *,
+    first: bool = False,
+    last: bool = False,
 ) -> int:
     """An upper bound on the device memory a stage's ring holds beyond the
     model and the KV cache. Outgoing: up to ``depth`` forwards queued for
@@ -163,19 +172,30 @@ def hbm_reserve_bytes(
     the tensors the ring carries at ``max_rows`` rows. Landing: up to
     _MAX_RECEIVES posted receives, each one carried tensor at ``max_rows``
     rows. Zero residuals: one per padded row count the runner can hand a
-    forward, ``zero_residual_rows`` rows in all. The first stage posts no
-    receives and the last sends nothing, so they hold less."""
+    forward, ``zero_residual_rows`` rows in all.
+
+    The ``first`` stage posts no receives and builds no zero residual
+    (begin_step and start_forward return before either), so it holds no
+    landing buffers or zero residuals. The ``last`` stage sends nothing
+    (end_forward queues its fence alone), so it holds no outgoing tensors."""
 
     def row_bytes(key: str) -> int:
         shape, dtype = template[key]
         return math.prod(shape) * dtype.itemsize
 
     carried = [key for key in template if key != RESIDUAL]
-    outgoing = (depth + 1) * max_rows * sum(row_bytes(key) for key in carried)
-    landing = (
-        _MAX_RECEIVES * max_rows * max((row_bytes(key) for key in carried), default=0)
-    )
-    zero = zero_residual_rows * row_bytes(RESIDUAL) if RESIDUAL in template else 0
+    outgoing = 0
+    if not last:
+        outgoing = (depth + 1) * max_rows * sum(row_bytes(key) for key in carried)
+    landing = zero = 0
+    if not first:
+        landing = (
+            _MAX_RECEIVES
+            * max_rows
+            * max((row_bytes(key) for key in carried), default=0)
+        )
+        if RESIDUAL in template:
+            zero = zero_residual_rows * row_bytes(RESIDUAL)
     return outgoing + landing + zero
 
 
@@ -305,6 +325,9 @@ class PPRing:
                 f"PP ring rank {self.rank}: posting transfer {transfer} after "
                 f"{self.posted_through}"
             )
+        from vllm_torchtpu.distributed import pp_timing
+
+        pp_timing.span_now(f"post/{transfer}")
         received = []
         for index, key in enumerate(self.carried):
             shape, dtype = self.template[key]
@@ -597,18 +620,27 @@ class PPRing:
         the transfer's forward completed, its receives count as landed."""
         import torch.distributed as dist
 
+        from vllm_torchtpu.distributed import pp_timing
+
         with TraceAnnotation("PP:Send"):
-            fence.synchronize()
+            with pp_timing.host_span(f"sfen/{transfer}"):
+                fence.synchronize()
             with self._cv:
                 self.landed_through = transfer
                 self._cv.notify_all()
-            works = [
-                dist.isend(x, dst=self.next, tag=self._tag(transfer, i))
-                for i, x in enumerate(outgoing)
-            ]
-            for work in works:
-                assert work is not None
-                work.wait()
+            if not outgoing:
+                return
+            # isend returns once the next stage posted the receive (the
+            # credit); the waits end once the data has landed there.
+            with pp_timing.host_span(f"scrd/{transfer}"):
+                works = [
+                    dist.isend(x, dst=self.next, tag=self._tag(transfer, i))
+                    for i, x in enumerate(outgoing)
+                ]
+            with pp_timing.host_span(f"scpy/{transfer}"):
+                for work in works:
+                    assert work is not None
+                    work.wait()
 
     def _send_loop(self) -> None:
         while True:

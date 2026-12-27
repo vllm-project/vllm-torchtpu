@@ -204,11 +204,13 @@ def assert_flag_keeps_placeholders(
     *,
     values: tuple[Any, Any] = (False, True),
     splitting_ops: Sequence[str] = (),
+    set_flag: Callable[[Any], None] | None = None,
 ) -> list[TracedPlaceholders]:
     """:func:`assert_same_placeholders` of ``fn`` with ``flag`` off and on.
 
     The flag is set on ``vllm_torchtpu.envs`` (where the code reads it) and
-    in the environment, through pytest's ``monkeypatch``. A flag read once at
+    in the environment, through pytest's ``monkeypatch``, or by ``set_flag``
+    when given (e.g. a model plan knob; ``flag`` then only labels). A flag read once at
     import or construction time is not reached by this: build both variants
     yourself and call :func:`assert_same_placeholders`.
     """
@@ -219,8 +221,11 @@ def assert_flag_keeps_placeholders(
 
     traces = []
     for value in values:
-        monkeypatch.setattr(envs, flag, value, raising=False)
-        monkeypatch.setenv(flag, as_env(value))
+        if set_flag is not None:
+            set_flag(value)
+        else:
+            monkeypatch.setattr(envs, flag, value, raising=False)
+            monkeypatch.setenv(flag, as_env(value))
         traces += trace_placeholders(
             fn,
             make_args,

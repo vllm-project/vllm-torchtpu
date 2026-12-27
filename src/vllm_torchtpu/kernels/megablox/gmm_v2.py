@@ -509,6 +509,56 @@ def quantize_rows_fp8(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     return (x * inv).astype(fp8), row_scale
 
 
+def _quantize_rows_fp8_kernel(x_ref, q_ref, s_ref):
+    """One-pass Pallas form of `quantize_rows_fp8` on HBM 2D rows."""
+    q, s = quantize_rows_fp8(x_ref[...])
+    q_ref[...] = q
+    s_ref[...] = s
+
+
+_QUANT_ROWS_MAX_TILE_ELEMS = 2 * 1024 * 1024
+
+
+def _quant_rows_block_m(rows: int, width: int) -> int | None:
+    if width % 128 != 0 or rows < 8:
+        return None
+    for tm in (512, 256, 128, 64, 32, 16, 8):
+        if rows % tm == 0 and tm * width <= _QUANT_ROWS_MAX_TILE_ELEMS:
+            return tm
+    return None
+
+
+@functools.partial(jax.jit, static_argnames=("interpret",))
+def quantize_rows_fp8_pallas(
+    x: jax.Array, *, interpret: bool = False
+) -> tuple[jax.Array, jax.Array]:
+    """One-pass Pallas per-row e4m3 quantization matching `quantize_rows_fp8`
+    for HBM 2D inputs (falls back to `quantize_rows_fp8` when untiled)."""
+    rows, k = x.shape
+    tm = _quant_rows_block_m(rows, k)
+    if tm is None:
+        return quantize_rows_fp8(x)
+    vmem = min(32 << 20, max(8 << 20, tm * k * 10 + (4 << 20)))
+    return pl.pallas_call(
+        _quantize_rows_fp8_kernel,
+        grid=(rows // tm,),
+        in_specs=[pl.BlockSpec((tm, k), lambda i: (i, 0))],
+        out_specs=[
+            pl.BlockSpec((tm, k), lambda i: (i, 0)),
+            pl.BlockSpec((tm, 1), lambda i: (i, 0)),
+        ],
+        out_shape=[
+            jax.ShapeDtypeStruct((rows, k), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((rows, 1), jnp.float32),
+        ],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",), vmem_limit_bytes=vmem
+        ),
+        interpret=interpret,
+        name="megablox_gmm_v2_quantize_rows_fp8",
+    )(x)
+
+
 @dataclasses.dataclass(frozen=True)
 class GmmConfigs:
     tiles: TileSizes
@@ -712,6 +762,8 @@ def inner_kernel(
     acc_ref: jax.Array,  # [tile_m, tile_n]
     metadata_ref: MetadataRef,
     scale_buf_ref: jax.Array | None = None,  # [num_quant_blocks, 1, rhs tile_n]
+    rhs8_ref: jax.Array | None = None,  # e4m3 [tile_k, rhs_n] (w8a8_rhs_cache)
+    col_scale_ref: jax.Array | None = None,  # f32 [1, rhs_n]
     *,
     cfgs: GmmConfigs,
 ):
@@ -1001,7 +1053,12 @@ def inner_kernel(
 
         # Step 1: Input pre-processing.
         tiled_lhs = tiled_lhs_ref.reshape(-1, cfgs.tiles.tile_k)[:bucket_m]
-        tiled_rhs = tiled_rhs_ref.get_weight() if rhs_pre is None else rhs_pre
+        if rhs_pre is not None:
+            tiled_rhs = rhs_pre
+        elif rhs8_ref is not None:
+            tiled_rhs = rhs8_ref
+        else:
+            tiled_rhs = tiled_rhs_ref.get_weight()
 
         # This should only be taken in the case where we don't requantize
         # the scales and thus we need to dequantize inside VMEM to avoid small
@@ -1013,6 +1070,17 @@ def inner_kernel(
         col_scale = row_scale = None
         if rhs_pre is not None:
             # Already dequantized once for every bucket (k1 body "hoist").
+            rhs_qbs = cfgs.tiles.tile_k
+        elif rhs8_ref is not None:
+            # w8a8_rhs_cache: the step's requantized tile (same math as below),
+            # read per MXU column slice from the cache below.
+            tiled_rhs = rhs8_ref
+            col_scale = col_scale_ref[...]
+            if tiled_lhs_scale_ref is not None:
+                # e4m3 rows already: their scales stand for the row quant.
+                row_scale = tiled_lhs_scale_ref.reshape(-1, 1)[:bucket_m]
+            else:
+                tiled_lhs, row_scale = quantize_rows_fp8(tiled_lhs)
             rhs_qbs = cfgs.tiles.tile_k
         elif fp8_rhs is None and cfgs.uses_fp8_w8a8(bucket_m):
             # Prefill m: the MXU lhs stream binds; fp8 x fp8 halves it.
@@ -1234,6 +1302,66 @@ def inner_kernel(
             acc_ref[:acc_m] = acc
 
     bucket_sizes = cfgs.tiles.bucket_sizes
+    if rhs8_ref is not None:
+        # w8a8_rhs_cache: requantize only when this step's group (so its rhs
+        # block) differs from the previous step's. A new n tile restarts at
+        # gm 0, which always requantizes.
+        group = metadata_ref.gm_id_to_group_id[gm_id]
+        prev = metadata_ref.gm_id_to_group_id[jnp.maximum(gm_id - 1, 0)]
+
+        @pl.when(jnp.logical_or(gm_id == 0, group != prev))
+        def _requantize():
+            # One lane chunk of the (interleaved) tile at a time, written
+            # straight into the cache: requantize_fp8_colscale is per column,
+            # so this equals requantizing the whole tile at once.
+            lanes = pltpu.get_tpu_info().num_lanes
+            fused = isinstance(tiled_rhs_ref, FusedWeightsRef)
+            width = 2 * lanes if fused else lanes
+            num_chunks = rhs8_ref.shape[1] // width
+
+            def chunk(c, carry):
+                src = pl.multiple_of(c * lanes, lanes)
+                dst = pl.multiple_of(c * width, width)
+                if fused:
+                    g, u = tiled_rhs_ref.gate, tiled_rhs_ref.up
+                    w = jnp.concatenate(
+                        [g.weight[:, pl.ds(src, lanes)], u.weight[:, pl.ds(src, lanes)]],
+                        axis=-1,
+                    )
+                    sc = jnp.concatenate(
+                        [g.scale[:, :, pl.ds(src, lanes)], u.scale[:, :, pl.ds(src, lanes)]],
+                        axis=-1,
+                    )
+                else:
+                    w = tiled_rhs_ref.weight[:, pl.ds(src, lanes)]
+                    sc = tiled_rhs_ref.scale[:, :, pl.ds(src, lanes)]
+                w8, cs = requantize_fp8_colscale(
+                    w, sc, cfgs.rhs_cfgs.quant_block_size, cfgs.work_dtype
+                )
+                rhs8_ref[:, pl.ds(dst, width)] = w8
+                col_scale_ref[:, pl.ds(dst, width)] = cs
+                return carry
+
+            lax.fori_loop(0, num_chunks, chunk, 0)
+
+        cache_branches = [
+            functools.partial(
+                _matmul, is_first_k_step=True, is_last_k_step=True, bucket_m=b
+            )
+            for b in bucket_sizes
+        ]
+        if len(cache_branches) == 1:
+            cache_branches[0]()
+            return
+        if cfgs.tiles.buckets:
+            cache_idx = sum(
+                (m_end_local > b).astype(jnp.int32) for b in bucket_sizes[:-1]
+            )
+        else:
+            cache_idx = (m_end_local - 1) // cfgs.tiles.bucket_base
+        lax.switch(cache_idx, cache_branches)
+        return
+
     k1_mode = _k1_body_mode(cfgs)
 
     if k1_mode is not None:
@@ -1381,6 +1509,31 @@ def _w8a8_buckets(cfgs: "GmmConfigs") -> tuple[int, ...]:
     if not envs.TPU_GMM_FP8_W8A8:
         return ()
     return tuple(b for b in cfgs.tiles.bucket_sizes if cfgs.uses_fp8_w8a8(b))
+
+
+def w8a8_rhs_cache(cfgs: "GmmConfigs") -> bool:
+    """TPU_GMM_V2_W8A8_RHS_CACHE applies to this call: one k tile covering all
+    of size_k, and every bucket fp8 x fp8 (TPU_GMM_FP8_W8A8 prefill). The
+    requantized rhs tile then depends only on (n tile, group), so consecutive
+    grid steps of one group can reuse it."""
+    return bool(
+        envs.TPU_GMM_V2_W8A8_RHS_CACHE
+        and cfgs.dims.size_k == cfgs.tiles.tile_k
+        and not cfgs.rhs_cfgs.has_bias
+        # bf16-pair scales are widened through scale_buf_ref, not cached.
+        and not cfgs.rhs_cfgs.packed_scale
+        and cfgs.tiles.bucket_sizes
+        and all(cfgs.uses_fp8_w8a8(b) for b in cfgs.tiles.bucket_sizes)
+    )
+
+
+def rhs_cache_scratch_shapes(cfgs: "GmmConfigs") -> list:
+    """VMEM for w8a8_rhs_cache: the e4m3 tile and its f32 column scale."""
+    rhs_n = cfgs.tiles.tile_n * (2 if cfgs.fuse_act is not None else 1)
+    return [
+        pltpu.VMEM((cfgs.tiles.tile_k, rhs_n), jnp.float8_e4m3fn),
+        pltpu.VMEM((1, rhs_n), jnp.float32),
+    ]
 
 
 def _k1_body_mode(cfgs: "GmmConfigs") -> str | None:
@@ -1745,6 +1898,38 @@ def run_gmm_pipeline(
     scratches = [partial_out_ref, acc_ref, metadata_ref]
     grid = (num_n, num_gm, num_k)
     body = functools.partial(inner_kernel, cfgs=cfgs)
+    if w8a8_rhs_cache(cfgs):
+        _log_once(
+            ("w8a8_rhs_cache", cfgs.dims.size_k, cfgs.dims.size_n),
+            "gmm_v2 TPU_GMM_V2_W8A8_RHS_CACHE on (size_m=%d k=%d n=%d tiles %s)",
+            cfgs.dims.size_m, cfgs.dims.size_k, cfgs.dims.size_n, cfgs.tiles,
+        )
+
+        def with_cache(rhs8_ref, col_scale_ref):
+            # By keyword: inner_kernel's positional scratch slot after
+            # metadata_ref is scale_buf_ref.
+            _run_gmm_emit(
+                lhs_in, rhs_ref, out_in, lhs_spec, rhs_spec, out_spec,
+                scratches, grid,
+                functools.partial(
+                    body, rhs8_ref=rhs8_ref, col_scale_ref=col_scale_ref
+                ),
+                rhs_weight_window, last_step_hook, cfgs,
+            )
+
+        pl.run_scoped(with_cache, *rhs_cache_scratch_shapes(cfgs))
+        return
+    _run_gmm_emit(
+        lhs_in, rhs_ref, out_in, lhs_spec, rhs_spec, out_spec, scratches, grid,
+        body, rhs_weight_window, last_step_hook, cfgs,
+    )
+
+
+def _run_gmm_emit(
+    lhs_in, rhs_ref, out_in, lhs_spec, rhs_spec, out_spec, scratches, grid, body,
+    rhs_weight_window, last_step_hook, cfgs,
+):
+    """run_gmm_pipeline's emit_pipeline (scratches may carry the rhs cache)."""
     if last_step_hook is not None:
         inner_body = body
 
@@ -1757,7 +1942,7 @@ def run_gmm_pipeline(
             inner_body(*refs)
 
     if cfgs.rhs_cfgs.packed_scale or (
-        _w8a8_buckets(cfgs) and rhs_weight_window is None
+        _w8a8_buckets(cfgs) and rhs_weight_window is None and not w8a8_rhs_cache(cfgs)
     ):
         # kernel_mlp reads f32 scales; unfused calls unpack (gmm_v2). The
         # buffer holds the widened scales and/or the fp8 x fp8 requant ratios
@@ -2432,7 +2617,7 @@ def make_gmm_configs(
     else:
         tiles = tile_info(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act)
 
-    return GmmConfigs(
+    cfgs = GmmConfigs(
         dims=dims,
         tiles=tiles,
         lhs_cfgs=lhs_cfgs,
@@ -2443,6 +2628,17 @@ def make_gmm_configs(
         fuse_act=fuse_act,
         lhs_row_scale=lhs_row_scale,
     )
+    if (
+        not isinstance(tile_info, TileSizes)
+        and cfgs.tiles.rhs_buffer_count > 2
+        and w8a8_rhs_cache(cfgs)
+    ):
+        # The rhs cache takes one e4m3 tile of VMEM; a group's steps reuse
+        # it, so a 2-deep weight pipeline is enough to hide the next block.
+        cfgs = dataclasses.replace(
+            cfgs, tiles=dataclasses.replace(cfgs.tiles, rhs_buffer_count=2)
+        )
+    return cfgs
 
 
 def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
@@ -2809,7 +3005,13 @@ def _mlp_fusable(cfgs1: GmmConfigs, cfgs2: GmmConfigs, vmem_limit_bytes: int) ->
 
     def vmem(cfgs):
         t = cfgs.tiles
-        return gmm_vmem_estimate(
+        cache = 0
+        if w8a8_rhs_cache(cfgs):  # run_gmm_pipeline's scoped rhs cache
+            cache = sum(
+                math.prod(x.shape) * jnp.dtype(x.dtype).itemsize
+                for x in rhs_cache_scratch_shapes(cfgs)
+            )
+        return cache + gmm_vmem_estimate(
             t.tile_m,
             t.tile_n,
             t.tile_k,
@@ -2862,11 +3064,13 @@ def _mlp_fusable(cfgs1: GmmConfigs, cfgs2: GmmConfigs, vmem_limit_bytes: int) ->
 _stream_logged: set[int] = set()
 
 
-def _decode_stream_spec() -> tuple[int, int, int] | None:
+def _decode_stream_spec(size_m: int | None = None) -> tuple[int, int, int] | None:
     from vllm_torchtpu import envs
     from vllm_torchtpu.kernels.megablox import gmm_decode_stream
 
-    return gmm_decode_stream.parse_spec(envs.TPU_GMM_V2_DECODE_STREAM)
+    if size_m is None:
+        return gmm_decode_stream.parse_spec(envs.TPU_GMM_V2_DECODE_STREAM)
+    return gmm_decode_stream.select_spec(envs.TPU_GMM_V2_DECODE_STREAM, size_m)
 
 
 def _log_stream_once(size_m: int, chunk: int, slots: int, max_m: int) -> None:
@@ -2888,9 +3092,29 @@ def _log_stream_once(size_m: int, chunk: int, slots: int, max_m: int) -> None:
         logging.getLogger(__name__).info(*args)
 
 
+def decode_stream_applies(lhs, rhs1, rhs2, rhs1_scale, rhs2_scale, fuse_act) -> bool:
+    """Whether gmm_v2_mlp runs these operands as gmm_decode_stream (static)."""
+    size_m = lhs.shape[0]
+    padded = align_to(size_m, _get_lhs_sublane_size(lhs.dtype, size_m))
+    stream = _decode_stream_spec(padded)
+    if stream is None:
+        return False
+    from vllm_torchtpu.kernels.megablox import gmm_decode_stream
+
+    chunk, _, max_m = stream
+    lhs = jax.ShapeDtypeStruct((padded, lhs.shape[1]), lhs.dtype)
+    return (
+        gmm_decode_stream.eligible(
+            lhs, rhs1, rhs2, rhs1_scale, rhs2_scale, fuse_act, chunk, max_m
+        )
+        is None
+    )
+
+
 @jax.jit(
     static_argnames=[
-        "fuse_act", "preferred_element_type", "maybe_quantize_lhs", "max_group_size"
+        "fuse_act", "preferred_element_type", "maybe_quantize_lhs", "max_group_size",
+        "zero_tail", "row_mask",
     ]
 )
 def gmm_v2_mlp(
@@ -2906,8 +3130,10 @@ def gmm_v2_mlp(
     preferred_element_type: jnp.dtype | None = None,
     maybe_quantize_lhs: bool = True,
     max_group_size: int | None = None,
+    zero_tail: bool = False,
+    row_mask: bool = False,
     lhs_scale: jax.Array | None = None,
-) -> jax.Array:
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """gmm_v2(gmm_v2(lhs, rhs1, fuse_act), rhs2) for an MoE expert MLP.
 
     For decode-sized tiles the two run in one kernel (kernel_mlp), which loads
@@ -2915,8 +3141,12 @@ def gmm_v2_mlp(
     calls, each exposes its first block's DMA. Otherwise it is two gmm_v2 calls.
     With TPU_GMM_V2_DECODE_STREAM, decode-sized fp4 calls run
     gmm_decode_stream instead. max_group_size bounds the rows of one group
-    (the token count of a top-k routing); None means size_m. lhs_scale: the
-    first gmm's (gmm_v2's), which then always runs as its own call.
+    (the token count of a top-k routing); None means size_m. zero_tail is
+    passed to gmm_decode_stream (`decode_stream_applies` says whether it
+    runs); the other kernels ignore it. row_mask (only where
+    `decode_stream_applies`): also returns gmm_decode_stream's int32
+    [size_m, 1] row mask. lhs_scale: the first gmm's (gmm_v2's, for e4m3
+    rows), which then always runs as its own call.
     """
 
     def two_calls():
@@ -2951,10 +3181,11 @@ def gmm_v2_mlp(
     elif jnp.isscalar(group_offset):
         group_offset = group_offset[None]
     if lhs_scale is not None:
+        assert not row_mask
         if padded_size_m != size_m:
             lhs_scale = jnp.pad(lhs_scale, ((0, padded_size_m - size_m), (0, 0)))
         return two_calls()[:size_m]
-    stream = _decode_stream_spec()
+    stream = _decode_stream_spec(padded_size_m)
     if stream is not None:
         from vllm_torchtpu.kernels.megablox import gmm_decode_stream
 
@@ -2966,7 +3197,7 @@ def gmm_v2_mlp(
             is None
         ):
             _log_stream_once(padded_size_m, chunk, slots, max_m)
-            return gmm_decode_stream.gmm_decode_stream_mlp(
+            out = gmm_decode_stream.gmm_decode_stream_mlp(
                 lhs,
                 rhs1,
                 rhs2,
@@ -2979,7 +3210,14 @@ def gmm_v2_mlp(
                 chunk_rows=chunk,
                 slots=slots,
                 max_group_size=max_group_size,
-            )[:size_m]
+                zero_tail=zero_tail,
+                row_mask=row_mask,
+            )
+            if row_mask:
+                return out[0][:size_m], out[1][:size_m]
+            return out[:size_m]
+    if row_mask:
+        raise ValueError("row_mask needs the gmm_decode_stream path")
     vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
 
     # kernel_mlp reads the scales as f32; two_calls lets gmm_v2 decide.

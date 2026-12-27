@@ -749,6 +749,48 @@ class TestTpuPlatform:
         ladder = [16, 32, 64, 128, 256, 512, 1024, 2048]
         assert vllm_config.compilation_config.compile_sizes == sorted(ladder + added)
 
+    @pytest.mark.parametrize(
+        ("kv_role", "key", "expected"),
+        [
+            ("kv_producer", None, [8, 16, 32, 48, 64, 128, 256, 512, 1024, 2048]),
+            ("kv_producer", True, [128, 256, 512, 1024, 2048]),
+            ("kv_both", True, [8, 16, 32, 48, 64, 128, 256, 512, 1024, 2048]),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_prefill_only_buckets(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+        kv_role,
+        key,
+        expected,
+    ):
+        monkeypatch.setenv("TPU_TOKEN_BUCKET_LINEAR", "0")
+        monkeypatch.setenv("TPU_TOKEN_BUCKET_EXTRA", "8,48")
+        vllm_config.compilation_config.compile_sizes = None
+        vllm_config.scheduler_config.max_num_batched_tokens = 2048
+        vllm_config.additional_config = (
+            {} if key is None else {"prefill_only_buckets": key}
+        )
+        vllm_config.kv_transfer_config = KVTransferConfig(
+            kv_connector="TPUConnector",
+            kv_role=kv_role,
+            kv_connector_module_path=(
+                "vllm_torchtpu.distributed.kv_transfer.tpu_connector"
+            ),
+        )
+        vllm_config.cache_config.block_size = 16
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        assert vllm_config.compilation_config.compile_sizes == expected
+
     def test_linear_token_step_at_the_served_budget(self):
         paddings = tpu_platform._get_linear_token_paddings(16384, 262144 + 8)
 

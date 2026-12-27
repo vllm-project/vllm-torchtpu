@@ -1170,12 +1170,6 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             # Armed layer: the runner no longer runs the shared expert or the
             # all-reduce, so this returns the reduced shared + routed sum.
             return moe_tp_decode_forward(self, layer, x, router_logits)
-        # Step 1: Routing
-        # Quantization-independent routing decision (simulation override ->
-        # custom_routing_function -> select_experts); shared across all TPU MoE
-        # methods so the routing-simulation hook lives in exactly one place.
-        topk_weights, topk_ids = moe_routing.route(layer, x, router_logits)
-
         # Either reason to take the collectives from vLLM leaves the routing
         # tensors local here, still holding this rank's own tokens. (The third
         # reason, the fused EP kernel, returned above.)
@@ -1183,7 +1177,26 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             enable_pipelined_collective_and_compute() or envs.TPU_MOE_FP8_ALL_GATHER
         )
 
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        # Step 1: Routing
+        # Quantization-independent routing decision (simulation override ->
+        # custom_routing_function -> select_experts); shared across all TPU MoE
+        # methods so the routing-simulation hook lives in exactly one place.
+        padding_mask, padding_done = None, False
+        if (
+            envs.TPU_MOE_SKIP_PADDED_TOKENS
+            and not owns_collectives
+            and moe_routing.route_glue_taken(
+                layer, router_logits, moe_routing._get_topk_weights_dtype(x.dtype)
+            )
+        ):
+            padding_mask, padding_done = token_padding.routing_padding_mask(
+                router_logits.shape[0]
+            )
+        topk_weights, topk_ids = moe_routing.route(
+            layer, x, router_logits, padding_mask=padding_mask
+        )
+
+        if envs.TPU_MOE_SKIP_PADDED_TOKENS and not padding_done:
             topk_ids, topk_weights = token_padding.zero_routing_weights_for_padding(
                 topk_ids,
                 topk_weights,

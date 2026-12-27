@@ -48,8 +48,8 @@ DEFAULT_MIN_TOKENS = 128
 
 def is_kv_producer_only(vllm_config: Any) -> bool:
     """Whether the server only produces KV (kv_role "kv_producer")."""
-    transfer = vllm_config.kv_transfer_config
-    return transfer is not None and transfer.kv_role == "kv_producer"
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    return transfer is not None and getattr(transfer, "kv_role", None) == "kv_producer"
 
 
 def parse(value: Any) -> tuple[int, frozenset[int]] | None:
@@ -79,7 +79,7 @@ def parse(value: Any) -> tuple[int, frozenset[int]] | None:
 
 def config(vllm_config: Any) -> tuple[int, frozenset[int]] | None:
     """The parsed key when it applies to this server (a kv_producer)."""
-    additional = vllm_config.additional_config
+    additional = getattr(vllm_config, "additional_config", None)
     if not isinstance(additional, dict):
         return None
     parsed = parse(additional.get(KEY))

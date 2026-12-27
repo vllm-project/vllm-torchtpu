@@ -63,6 +63,19 @@ class TPUMultiKVConnectorMetadata(MultiKVConnectorMetadata):
     extra_async_recvs: dict[str, int] | None = None
 
 
+def _refuse_composed_sched_finish(offload_child: Any) -> None:
+    """A composed consumer load finishes only once both children did (the
+    workers' extra_async_recvs barrier); the offload child's scheduler-side
+    finish (staging_sched_finish) would skip that barrier."""
+    offload_sched = getattr(offload_child, "connector_scheduler", None)
+    if getattr(offload_sched, "_sched_finish", False):
+        raise ValueError(
+            "staging_sched_finish is not supported on a consumer that "
+            "composes offload and Stage-3 loads (TPUMultiConnector composed "
+            "consumer loads)"
+        )
+
+
 class TPUMultiConnector(MultiConnector):
     """MultiConnector combining TPURaidenConnector (disaggregation) with
     TPURaidenOffloadingConnector (offloading).
@@ -139,6 +152,7 @@ class TPUMultiConnector(MultiConnector):
         ):
             pd_child = self._connectors[pd_indices[0]]
             assert isinstance(pd_child, SuffixComposableConnector)
+            _refuse_composed_sched_finish(self._connectors[offload_indices[0]])
             self._composed_pair = (offload_indices[0], pd_indices[0])
             self._composed_logical_block_tokens = int(pd_child.suffix_alignment_tokens)
             logger.info(
@@ -249,6 +263,12 @@ class TPUMultiConnector(MultiConnector):
         req_id = request.request_id
         plan = self._composed_loads.pop(req_id, None)
         if plan is None or self._composed_pair is None:
+            if (
+                num_external_tokens
+                and self._composed_pair is not None
+                and self._requests_to_connector.get(req_id) == self._composed_pair[1]
+            ):
+                self._count_p_tokens(req_id, num_external_tokens)
             super().update_state_after_alloc(request, blocks, num_external_tokens)
             return
 
@@ -267,6 +287,7 @@ class TPUMultiConnector(MultiConnector):
             )
 
         self._composed_hit_sources[req_id] = (offload_toks, pd_toks)
+        self._count_p_tokens(req_id, pd_toks)
         for i, c in enumerate(self._connectors):
             if i == offload_idx:
                 c.update_state_after_alloc(request, blocks, offload_toks)
@@ -395,7 +416,26 @@ class TPUMultiConnector(MultiConnector):
             if fn is not None:
                 fn(runner)
 
+    def register_kv_rank_draft_slabs(self, slabs) -> None:
+        # torchtpu extension: the request-owned DSpark draft bases, forwarded
+        # to the children that address owner rows (partitioned offload).
+        for c in self._connectors:
+            fn = getattr(c, "register_kv_rank_draft_slabs", None)
+            if fn is not None:
+                fn(slabs)
+
+    def _count_p_tokens(self, req_id: str, tokens: int) -> None:
+        """Request-owned KV: count the tokens P sends on the owner's
+        partition line (`PartitionedBlockPool.count_external`)."""
+        count = getattr(getattr(self, "_partitioned_pool", None), "count_external", None)
+        if count is not None and tokens > 0:
+            count(req_id, "P", tokens)
+
     def attach_block_pool(self, block_pool) -> None:
+        from vllm_torchtpu.core.partitioned_block_pool import PartitionedBlockPool
+
+        if isinstance(block_pool, PartitionedBlockPool):
+            self._partitioned_pool = block_pool
         # Forward EvictionAwareConnector binding to children that implement it
         # (e.g. TPURaidenOffloadingConnector under PrefixAwareScheduler).
         for c in self._connectors:
@@ -413,6 +453,21 @@ class TPUMultiConnector(MultiConnector):
                     int(c.peek_external_prefix_tokens(request, num_local_tokens)),
                 )
         return best
+
+    def stage3_pending_send_pressure(
+        self, *, count_blocks: bool = False
+    ) -> tuple[int, int]:
+        """Aggregate ``(pending_sends, pinned_blocks)`` across child connectors."""
+        total_sends = 0
+        total_blocks = 0
+        for c in self._connectors:
+            fn = getattr(c, "stage3_pending_send_pressure", None)
+            if fn is None:
+                continue
+            sends, blocks = fn(count_blocks=count_blocks)
+            total_sends += int(sends)
+            total_blocks += int(blocks)
+        return total_sends, total_blocks
 
     def get_block_ids_with_load_errors_group_index(self) -> int | None:
         """Return the KV cache group shared by all children's load errors.

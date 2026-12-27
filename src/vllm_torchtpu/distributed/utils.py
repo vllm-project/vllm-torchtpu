@@ -143,6 +143,18 @@ def get_stage3_deferred_submit_enabled() -> bool:
     return envs.TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT
 
 
+def get_stage3_overlap_load_drain_enabled() -> bool:
+    """Whether a packed Stage-3 decode consumer drains its pending loads
+    once per forward step, after the forward is dispatched and before the
+    runner waits on the device (default off). The drain holds TP
+    collectives, so it stays on the model-runner thread; this only moves
+    it to where the device is still busy. Inline-load mode keeps the
+    in-step drain it needs to block on."""
+    if get_raiden_inline_load():
+        return False
+    return bool(envs.TPU_RAIDEN_STAGE3_OVERLAP_LOAD_DRAIN)
+
+
 def get_stage3_registration_wait_s() -> float:
     """Total budget for deferred Stage-3 submit re-attempts, bounded by the
     overall pull timeout. The producer's registration rides a later producer

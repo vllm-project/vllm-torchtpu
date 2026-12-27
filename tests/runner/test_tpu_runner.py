@@ -243,6 +243,73 @@ def test_smem_caps_follow_widest_attention_group():
     assert runner.num_reqs_max_model_len == 32
 
 
+def _ddp_smem_runner(partitions):
+    """MiniMax M3 decode at 1M, page 128, DCP 1, max_num_seqs 40 (DDP3 D leg)."""
+    spec = FullAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        model_config=SimpleNamespace(architectures=["MiniMaxM3SparseForCausalLM"]),
+        additional_config={"kv_rank_partitions": partitions} if partitions else {},
+    )
+    pages = spec.max_num_blocks_per_req(config, 1048576)
+    table = SimpleNamespace(
+        block_size=128,
+        max_num_blocks_per_req=pages,
+        blocks_per_kv_block=1,
+        get_cpu_tensor=lambda: torch.zeros((40, pages), dtype=torch.int32),
+    )
+    runner = SimpleNamespace(
+        max_model_len=1048576,
+        max_num_reqs=40,
+        max_num_tokens=512,
+        block_size=128,
+        max_num_blocks_per_req=pages,
+        most_model_len=None,
+        input_batch=SimpleNamespace(block_table=_BlockTables([table])),
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        ),
+        vllm_config=config,
+        scheduler_config=SimpleNamespace(max_num_seqs=40),
+        _attention_capacity={},
+        _decode_device_cache_key=None,
+        _attention_kernel_block_size=128,
+        _attention_kv_cache_group_id=0,
+    )
+    runner._refresh_smem_request_caps = (
+        TPUModelRunner._refresh_smem_request_caps.__get__(runner)
+    )
+    return runner
+
+
+@pytest.mark.parametrize(
+    "pt16, partitions, expected_cap",
+    [
+        # Batch-wide table: 8192 pages/request -> 512 KiB / 16 KiB (PT16) or
+        # 768 KiB / 32 KiB (int32).
+        (True, 0, 32),
+        (False, 0, 24),
+        # Request-owned KV: the kernels read the owner's 40 // 8 + 2 = 7 rows,
+        # which fit either budget, so the step runs as one 40-request forward.
+        (True, 8, 40),
+        (False, 8, 40),
+    ],
+)
+def test_smem_caps_request_owned_kv(monkeypatch, pt16, partitions, expected_cap):
+    from vllm_torchtpu.models import minimax_m3
+
+    minimax_m3.register()  # the int32 page-table SMEM budget
+    # MiniMax M3 plan knob pt16: 2-byte block-table entries.
+    monkeypatch.setattr(
+        tpu_runner, "page_table_entry_bytes", lambda _: 2 if pt16 else 4
+    )
+    runner = _ddp_smem_runner(partitions)
+    runner._refresh_smem_request_caps()
+    assert runner.num_reqs_max_model_len == expected_cap
+
+
 def test_smem_caps_refresh_after_placeholder_table_rebuild(monkeypatch):
     runner = _smem_runner(most_model_len=None)
     final_table = runner.input_batch.block_table[0]

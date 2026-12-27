@@ -15,7 +15,6 @@
 the per-row quantization, the jax_op's fake under a symbolic row count and
 under Dynamo, and the method's apply/guards."""
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -28,6 +27,7 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 
 from vllm_torchtpu.kernels import fp8_lm_head as kernel
+from vllm_torchtpu.models.minimax_m3.experimental import plan as model_plan
 
 HIDDEN, VOCAB = 256, 4096
 
@@ -158,6 +158,6 @@ def test_env_default_off(monkeypatch):
     from vllm_torchtpu import envs
 
     monkeypatch.delenv("TPU_FP8_LM_HEAD", raising=False)
-    monkeypatch.delenv("TPU_MINIMAX_M3_FP8_DRAFT_LINEARS", raising=False)
+    model_plan.pin_value("fp8_draft_linears", None, monkeypatch)
     assert envs.TPU_FP8_LM_HEAD is False
-    assert envs.TPU_MINIMAX_M3_FP8_DRAFT_LINEARS is False
+    assert model_plan.value("fp8_draft_linears") is False

@@ -100,15 +100,19 @@ def dma_page_form(
 
 def plan_dma_copies(
     pools: Sequence[_PoolGeometryLike],
-    num_blocks: int,
+    num_blocks: int | Sequence[int],
     row_bytes: int,
     wide: bool = False,
 ) -> tuple[DmaCopy, ...] | None:
     """Places every array's page in a row: full-lane pages first, then the
     narrower pages (half-lane: two to a region, quarter-lane: four to a
     region; same view, height and width), then the leftovers of each width
-    (fewer than a full region) as one-unit rows, 512 // width to a unit."""
-    forms = [dma_page_form(g, num_blocks, wide) for g in pools]
+    (fewer than a full region) as one-unit rows, 512 // width to a unit.
+    `num_blocks`: one count for every array, or one per array."""
+    counts = (
+        [num_blocks] * len(pools) if isinstance(num_blocks, int) else list(num_blocks)
+    )
+    forms = [dma_page_form(g, n, wide) for g, n in zip(pools, counts, strict=True)]
     if any(f is None for f in forms):
         return None
     copies: list[DmaCopy] = []
@@ -149,23 +153,35 @@ def plan_dma_copies(
     return tuple(copies)
 
 
-def _dma_windows(plan, pool_refs, staging_ref, block, row):
+def _dma_windows(
+    plan, pool_refs, staging_ref, block, row, slot=None, slot_pools=(), offsets=None
+):
     """(page window, row window) ref pairs of one block / row; `row` None:
-    `staging_ref` is one row image `[units, 4, 512]`."""
+    `staging_ref` is one row image `[units, 4, 512]`. Arrays in
+    `slot_pools` take page `slot` instead of `block`. `offsets[i]` = (o, s):
+    array i's page of `block` is its page `block * s + o` (partitioned
+    offload; a request-owned draft cache stored owner-minor has s = parts);
+    None: no offsets."""
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
 
     out = []
     stg_f32 = None
+    base_block = block
     for c in plan:
+        block = base_block
+        if offsets and offsets[c.pool] != (0, 1):
+            off, stride = offsets[c.pool]
+            block = (base_block * stride if stride != 1 else base_block) + off
         pool = pool_refs[c.pool]
+        page = slot if c.pool in slot_pools else block
         if c.view == "b1":
             if pool.dtype != jnp.int8:
                 pool = pool.bitcast(jnp.int8)
             if pool.ndim != 3:
                 pool = pool.reshape(-1, 4, pool.shape[-1])
             page_rows = math.prod(pool_refs[c.pool].shape[1:-2])
-            rows_win = pl.ds(block * page_rows + c.src_row, c.units)
+            rows_win = pl.ds(page * page_rows + c.src_row, c.units)
             if pool.shape[-1] > c.width:
                 src = pool.at[rows_win, slice(None), pl.ds(c.src_lane, c.width)]
             else:
@@ -177,7 +193,7 @@ def _dma_windows(plan, pool_refs, staging_ref, block, row):
                 pool = pool.bitcast(jnp.float32)
             if stg_f32 is None:
                 stg_f32 = staging_ref.bitcast(jnp.float32)
-            src = pool.at[block, pl.ds(c.src_row, c.units)]
+            src = pool.at[page, pl.ds(c.src_row, c.units)]
             idx = (pl.ds(c.unit, c.units), 0, pl.ds(c.lane, c.width))
             dst = stg_f32.at[idx if row is None else (row, *idx)]
         out.append((src, dst))
@@ -201,10 +217,25 @@ def make_dma_programs(
     plan = layout.dma_plan
     assert plan is not None, "no DMA placement for this staging layout"
     num_pools = len(layout.pools)
+    offsets = tuple(
+        (
+            int(getattr(p, "block_offset", 0) or 0),
+            int(getattr(p, "block_stride", 0) or 0) or 1,
+        )
+        for p in layout.pools
+    )
+    if all(o == (0, 1) for o in offsets):
+        offsets = None
     units = layout.row_bytes // DMA_UNIT_BYTES
+    # pp_draft_kv_window: slot-indexed arrays take a third index operand.
+    slot_pools = tuple(getattr(layout, "slot_pools", ()))
+    num_prefetch = 3 if slot_pools else 2
 
     def body(pack: bool):
         def kernel(blocks_ref, rows_ref, *refs):
+            slots_ref = None
+            if slot_pools:
+                slots_ref, refs = refs[0], refs[1:]
             if pack:
                 pools, staging = refs[:num_pools], refs[num_pools + 1]
             else:
@@ -215,7 +246,16 @@ def make_dma_programs(
 
             def pages(j):
                 slot = j % 2
-                pairs = _dma_windows(plan, pools, image.at[slot], blocks_ref[j], None)
+                pairs = _dma_windows(
+                    plan,
+                    pools,
+                    image.at[slot],
+                    blocks_ref[j],
+                    None,
+                    slot=None if slots_ref is None else slots_ref[j],
+                    slot_pools=slot_pools,
+                    offsets=offsets,
+                )
                 sem = sem_a.at[slot] if pack else sem_b.at[slot]
                 return [
                     pltpu.make_async_copy(*((s, d) if pack else (d, s)), sem)
@@ -274,40 +314,47 @@ def make_dma_programs(
         pltpu.SemaphoreType.DMA((2,)),
     ]
 
-    def pack(staging, pools, blocks, rows):
+    def _slot_operand(slots):
+        if not slot_pools:
+            assert slots is None, "slots given to a layout without slot arrays"
+            return ()
+        assert slots is not None, "slot-indexed arrays need slots"
+        return (slots,)
+
+    def pack(staging, pools, blocks, rows, slots=None):
         n = blocks.shape[0]
         return pl.pallas_call(
             body(True),
             out_shape=jax.ShapeDtypeStruct(staging.shape, staging.dtype),
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=2,
+                num_scalar_prefetch=num_prefetch,
                 grid=(n,),
                 in_specs=[any_spec] * (num_pools + 1),
                 out_specs=any_spec,
                 scratch_shapes=scratch,
             ),
-            input_output_aliases={2 + num_pools: 0},
+            input_output_aliases={num_prefetch + num_pools: 0},
             compiler_params=params,
             interpret=interpret,
-        )(blocks, rows, *pools, staging)
+        )(blocks, rows, *_slot_operand(slots), *pools, staging)
 
-    def unpack(pools, staging, rows, blocks):
+    def unpack(pools, staging, rows, blocks, slots=None):
         n = rows.shape[0]
         return list(
             pl.pallas_call(
                 body(False),
                 out_shape=[jax.ShapeDtypeStruct(p.shape, p.dtype) for p in pools],
                 grid_spec=pltpu.PrefetchScalarGridSpec(
-                    num_scalar_prefetch=2,
+                    num_scalar_prefetch=num_prefetch,
                     grid=(n,),
                     in_specs=[any_spec] * (num_pools + 1),
                     out_specs=[any_spec] * num_pools,
                     scratch_shapes=scratch,
                 ),
-                input_output_aliases={3 + k: k for k in range(num_pools)},
+                input_output_aliases={num_prefetch + 1 + k: k for k in range(num_pools)},
                 compiler_params=params,
                 interpret=interpret,
-            )(blocks, rows, staging, *pools)
+            )(blocks, rows, *_slot_operand(slots), staging, *pools)
         )
 
     return pack, unpack

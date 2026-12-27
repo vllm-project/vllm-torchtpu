@@ -27,10 +27,11 @@ XLA lowers as it lowers the usual all-reduce. The kernel's output bits can
 differ from XLA's all-reduce: it sums in f32 in rank order and rounds once;
 every rank gets the same bits.
 
-With TPU_MINIMAX_M3_SP_QRS (and a rank-ordered mesh), `arm` also builds a row
-reduce-scatter op for the sequence-parallel steps (`reduce_scatter`): steps of
->= TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS rows run qar_reduce_scatter (int8 ICI
-payload), smaller ones XLA's reduce-scatter (psum_scatter) over the same mesh.
+When a model asks for it (`configure_row_reduce_scatter`, before `arm`; and a
+rank-ordered mesh), `arm` also builds a row reduce-scatter op for the
+sequence-parallel steps (`reduce_scatter`): steps of >= `qrs_min_tokens` rows
+run qar_reduce_scatter (ICI payload `qrs_payload`: int8 or e4m3), smaller ones
+XLA's reduce-scatter (psum_scatter) over the same mesh.
 """
 
 import dataclasses
@@ -74,16 +75,16 @@ class _Armed:
     # Every rank's mesh index equals its group rank (decided once, from all
     # ranks' indices, so the answer is the same on every rank).
     rank_ordered: bool = False
-    # Row reduce-scatter op (TPU_MINIMAX_M3_SP_QRS, TPU_MINIMAX_M3_SP_HIER_RS
-    # or TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES), or None.
+    # Row reduce-scatter op (`RowReduceScatter` qrs or hier_rs, or
+    # TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES), or None.
     rs_op: Any = None
     # When rs_op is qar_reduce_scatter: its layout table and minimum rows
     # (kernels that fold that reduce-scatter in, `qrs_armed_for`).
     qrs_tab: np.ndarray | None = None
     qrs_min_rows: int = 0
-    # The chip-pairs-first reduce-scatter (bf16) for the MoE output's last
-    # column blocks (TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS), or None.
-    pair_rs_op: Any = None
+    # Its ring payload ("int8" or "e4m3", `RowReduceScatter.qrs_payload`). Kernels
+    # that fold the reduce-scatter in implement only int8 (`qrs_armed_for`).
+    qrs_payload: str = "int8"
     # Small 32- or 16-bit all-gather op (TPU_TP_PALLAS_SMALL_ALL_GATHER), or None.
     gather_op: Any = None
     # Its group forms over the DCP groups' lanes (`tp_group_exchange`): the
@@ -111,6 +112,34 @@ _ARMED: _Armed | None = None
 _DRAFT_SCOPE = False
 _QAR_TRACED: set[int] = set()
 _QRS_TRACED: set[int] = set()
+
+
+@dataclasses.dataclass(frozen=True)
+class RowReduceScatter:
+    """A model's choice of row reduce-scatter for its sequence-parallel steps
+    (default: none). qrs: rows >= qrs_min_tokens run qar_reduce_scatter
+    (int8 ICI payload, `qrs_parts` parts); hier_rs: rows >= hier_rs_min_tokens
+    run the hierarchical TensorCore reduce-scatter. Exclusive. qrs_payload:
+    the qar_reduce_scatter ring wire format, "int8" or "e4m3" (float8)."""
+
+    qrs: bool = False
+    qrs_min_tokens: int = 2048
+    qrs_parts: int = 2
+    qrs_payload: str = "int8"
+    hier_rs: bool = False
+    hier_rs_min_tokens: int = 8192
+    # The model folds the qrs reduce-scatter into its combine (int8 only);
+    # checked against qrs_payload by `sp_qrs_payload`.
+    combine_rs: bool = False
+
+
+_ROW_RS = RowReduceScatter()
+
+
+def configure_row_reduce_scatter(config: RowReduceScatter) -> None:
+    """Set the row reduce-scatter `arm` builds (call before `arm`)."""
+    global _ROW_RS
+    _ROW_RS = config
 _RH_EXT_TRACED: set[int] = set()
 
 
@@ -129,12 +158,28 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
           hier_tab: np.ndarray | None = None, hier_mode: str = "ag",
           hier_min_rows: int = 0, rh_tab: np.ndarray | None = None,
           rh_min_rows: int = 0, rh_mode: str = "f32", rh_parts: int = 2,
-          rh_max_rows: int = 0, estimate: bool = False):
+          rh_max_rows: int = 0, estimate: bool = False, rh_estimate: bool = False,
+          small_tab: np.ndarray | None = None, small_mode: str | None = None,
+          oneshot: tuple[int, int] | None = None):
     """``estimate``: the flat and RH kernel calls state their duration to XLA
-    (`kernel.cost_estimate`; the two-level kernel always does)."""
+    (`kernel.cost_estimate`; the two-level kernel always does).
+    ``rh_estimate``: the RH kernel calls only, in every RH mode
+    (TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE).
+    ``small_tab`` / ``small_mode``: the small path (`small_ar_mode`).
+    The RH kernel's transport and parts per bucket: `rh_transport`.
+    ``oneshot``: row range of the one-shot kernel (`oneshot_rows`); it takes
+    precedence over every other path for the buckets in it."""
 
     def body(x, rank):
         rows, hidden = x.shape
+        if oneshot_takes(rows, hidden, n, oneshot):
+            return kernel.all_reduce_oneshot(x, rank, n, estimate)
+        if (small_tab is not None and small_mode is not None
+                and rows <= SMALL_AR_MAX_ROWS and hier_ar.supported(rows, hidden)
+                and not (0 < qdq_min_rows <= rows) and not (0 < qar_min_rows <= rows)):
+            # The small path (`set_small_ar_path`): the latency-bound buckets on
+            # the two-level kernel.
+            return hier_ar.all_reduce(x, rank, small_tab, 8, small_mode)
         rh_min = rh_min_rows if rh_tab is not None else 0
         # Static per bucket: decided at trace time inside the op. Buckets the
         # int8 RH modes take above the byte cap (rh_max_rows) go before qar.
@@ -162,18 +207,65 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
                                rh_mode, rows, hidden)
             # Its own range (up to the kernel's VMEM cap), independent of the
             # flat kernel's byte cap.
-            out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts, estimate,
-                                   RH_Q_GROUP_MIN_ROWS)
+            xchg, parts = rh_transport(rows, hidden, rh_parts, rh_mode)
+            # xchg only when planned, so the call stays the int18w one otherwise.
+            xchg = {"xchg": True} if xchg else {}
+            out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, parts,
+                                   estimate or rh_estimate, RH_Q_GROUP_MIN_ROWS, **xchg)
         elif 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
             if hier:
                 out = hier_ar.all_reduce(x, rank, hier_tab, direct_rows, hier_mode)
             else:
-                out = kernel.all_reduce(x, rank, n, direct_rows, estimate)
+                # TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS: the estimate on
+                # flat calls of at least that many rows too.
+                cost_min_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS, 0)
+                out = kernel.all_reduce(x, rank, n, direct_rows,
+                                        estimate or 0 < cost_min_rows <= rows)
         else:
             out = lax.psum(x, axis)
         return _qdq(out) if qdq else out
 
     return body
+
+
+def parse_rh_plan(spec: str) -> tuple[tuple[int, int, bool, int], ...]:
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN: comma-separated LO-HI:TRANSPORT:PARTS
+    entries, TRANSPORT rh or xchg (e.g. "96-192:xchg:3,224-512:xchg:2"), in
+    `tp_all_reduce_rh.PLANS`' form; "none" is the empty plan."""
+    plan = []
+    for entry in filter(None, (e.strip() for e in spec.split(","))):
+        if entry == "none":
+            continue
+        try:
+            span, transport, parts = entry.split(":")
+            lo, hi = (int(v) for v in span.split("-"))
+            parts = int(parts)
+        except ValueError as e:
+            raise ValueError(f"TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN entry {entry!r}: "
+                             "want LO-HI:TRANSPORT:PARTS") from e
+        if transport not in ("rh", "xchg") or not 0 < lo <= hi or parts < 1:
+            raise ValueError(f"TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN entry {entry!r}: "
+                             "TRANSPORT rh or xchg, 0 < LO <= HI, PARTS >= 1")
+        plan.append((lo, hi, transport == "xchg", parts))
+    return tuple(plan)
+
+
+def rh_plan(hidden: int) -> tuple[tuple[int, int, bool, int], ...]:
+    """The RH kernel's bf16 / f32 plan for this hidden size:
+    TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN when set, else `tp_all_reduce_rh.PLANS`."""
+    spec = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN
+    return parse_rh_plan(spec) if spec else rh_ar.PLANS.get(hidden, ())
+
+
+def rh_transport(rows: int, hidden: int, parts: int,
+                 mode: str = "bf16") -> tuple[bool, int]:
+    """(xchg, parts) of the RH kernel's call of [rows, hidden] in ``mode``: the
+    plan's (`rh_plan`) for a bf16 / f32 call; rows outside it, and the int8
+    and e4m3 payload modes, run the default transport with ``parts``
+    (TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS)."""
+    if mode in rh_ar.PAYLOAD_MODES:
+        return False, parts
+    return rh_ar.planned(rows, rh_plan(hidden)) or (False, parts)
 
 
 def rh_applies(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: int = 0,
@@ -193,8 +285,191 @@ def rh_applies(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: in
 # Scoped VMEM the RH kernel may ask for above the byte cap (a tpu7x
 # TensorCore has 64 MiB).
 RH_EXT_VMEM_BYTES = 48 << 20
-# Mode bf16 takes TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS up to this many rows.
+# Mode bf16 takes TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS up to this many rows
+# (the largest decode bucket at mnbt 512; VMEM 22.5 MiB there;
+# TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS or `extend_rh_bf16_rows` raises it,
+# `_rh_bf16_cap`).
 RH_EXT_BF16_MAX_ROWS = 512
+# `extend_rh_bf16_rows`: a model's opt-in to take bf16 RH up to this many rows
+# (0: off), above RH_EXT_BF16_MAX_ROWS and TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS.
+_RH_BF16_ROWS = 0
+
+
+def extend_rh_bf16_rows(rows: int) -> None:
+    """Model opt-in (MiniMax M3 model_plan `tp_ar_rh_bf16_rows`, call before
+    `arm`): bf16 all-reduces of up to ``rows`` rows (a multiple of 8) take the
+    recursive-halving kernel instead of the psum fallback, still within the
+    kernel's VMEM bound (RH_EXT_VMEM_BYTES). Still a bf16 all-reduce; only
+    the summation order differs from psum, as on the buckets RH takes today."""
+    global _RH_BF16_ROWS
+    _RH_BF16_ROWS = max(int(rows), 0) // 8 * 8
+
+
+def _rh_bf16_rows() -> int:
+    """The bf16 RH row opt-in in whole 8-row tiles (0: off): the larger of
+    TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS and `extend_rh_bf16_rows`."""
+    return max(max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS, 0) // 8 * 8, _RH_BF16_ROWS)
+
+
+def _rh_bf16_cap() -> int:
+    """The most rows mode bf16 takes above the byte cap: RH_EXT_BF16_MAX_ROWS,
+    or TPU_TP_PALLAS_ALL_REDUCE_RH_BF16_ROWS above it."""
+    return max(RH_EXT_BF16_MAX_ROWS, _rh_bf16_rows())
+
+
+# `set_small_ar_path` (MiniMax M3 model_plan `tp_ar_small_path`): the
+# two-level kernel (tp_all_reduce_hier) on the latency-bound buckets of at
+# most SMALL_AR_MAX_ROWS rows.
+SMALL_AR_PATHS = ("off", "hier")
+_SMALL_AR_PATH = "off"
+SMALL_AR_MAX_ROWS = 64
+# Set by `arm` once the base op passed its self-tests; ops built after it
+# (the serving op, the draft op) take the small path.
+_SMALL_AR_ARMED = False
+
+
+def set_small_ar_path(path: str) -> None:
+    """Model opt-in (call before `arm`): the small all-reduce path, one of
+    SMALL_AR_PATHS ("" reads as "off")."""
+    global _SMALL_AR_PATH
+    path = path or "off"
+    if path not in SMALL_AR_PATHS:
+        raise ValueError(f"small all-reduce path {path!r} not in {SMALL_AR_PATHS}")
+    _SMALL_AR_PATH = path
+
+
+def small_ar_path() -> str:
+    """The small all-reduce path (`set_small_ar_path`; default "off")."""
+    return _SMALL_AR_PATH
+
+
+# Model opt-in (`set_cost_estimate`): flat / RH calls state their duration
+# without TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE.
+_COST_ESTIMATE_OPT = False
+
+
+def set_cost_estimate(on: bool) -> None:
+    """Model opt-in (call before `arm`): as TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE=1;
+    False leaves the env var in effect."""
+    global _COST_ESTIMATE_OPT
+    _COST_ESTIMATE_OPT = bool(on)
+
+
+def cost_estimate_on() -> bool:
+    """`set_cost_estimate` or TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE."""
+    return _COST_ESTIMATE_OPT or bool(envs.TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE)
+
+
+# Row range [lo, hi] of the one-shot kernel (`set_oneshot_rows`), or None.
+_ONESHOT_ROWS: tuple[int, int] | None = None
+_ONESHOT_SET = False
+
+
+def parse_oneshot_rows(spec: str) -> tuple[int, int] | None:
+    """"lo-hi" (or "N" for 1-N) -> (lo, hi); "" / "off" / "0" -> None."""
+    spec = (spec or "").strip()
+    if spec in ("", "off", "0"):
+        return None
+    lo, sep, hi = spec.partition("-")
+    lo_i, hi_i = (int(lo), int(hi)) if sep else (1, int(lo))
+    if not 0 < lo_i <= hi_i:
+        raise ValueError(f"one-shot all-reduce rows {spec!r}: want lo-hi with 0 < lo <= hi")
+    return lo_i, hi_i
+
+
+def set_oneshot_rows(spec: str) -> None:
+    """Model opt-in (call before `arm`): all-reduces whose row count is in
+    the range "lo-hi" run the one-shot kernel (`kernel.all_reduce_oneshot`);
+    "" / "off" leaves TPU_TP_PALLAS_ALL_REDUCE_ONESHOT_ROWS (rows <= N) as the
+    fallback."""
+    global _ONESHOT_ROWS, _ONESHOT_SET
+    _ONESHOT_ROWS = parse_oneshot_rows(spec)
+    _ONESHOT_SET = _ONESHOT_ROWS is not None
+
+
+def oneshot_rows() -> tuple[int, int] | None:
+    """The one-shot row range: `set_oneshot_rows`, else
+    TPU_TP_PALLAS_ALL_REDUCE_ONESHOT_ROWS=N as 1-N, else None."""
+    if _ONESHOT_SET:
+        return _ONESHOT_ROWS
+    n = envs.TPU_TP_PALLAS_ALL_REDUCE_ONESHOT_ROWS
+    return (1, n) if n > 0 else None
+
+
+def oneshot_takes(rows: int, hidden: int, n: int,
+                  span: tuple[int, int] | None) -> bool:
+    """Whether an all-reduce of [rows, hidden] runs the one-shot kernel: rows
+    in span and `kernel.oneshot_ok`."""
+    return (span is not None and span[0] <= rows <= span[1]
+            and kernel.oneshot_ok(rows, hidden, n))
+
+
+def small_ar_mode(rh_mode: str) -> str | None:
+    """tp_all_reduce_hier mode of the small path for an op whose RH mode is
+    rh_mode, or None (off). "hier": mode full (bf16 pair sums) on every op."""
+    del rh_mode  # every op takes mode full
+    return None if small_ar_path() == "off" else "full"
+
+
+def _small_table(mesh) -> np.ndarray | None:
+    """tp_all_reduce_hier's layout table for the small path once armed, else None."""
+    if not _SMALL_AR_ARMED or small_ar_path() == "off" or int(mesh.size) != 8:
+        return None
+    try:
+        return hier_ar.layout_table(_qar_devices(mesh))
+    except ValueError as e:
+        logger.warning("small all-reduce path: not armed: %s", e)
+        return None
+
+
+def _rh_max_rows(rh_mode: str) -> int:
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS; in mode bf16 (and the e4m3 wire
+    that replaces it, `target_rh_mode`) raised to
+    the bf16 RH row opt-in (`_rh_bf16_rows`; the int8 modes keep the env
+    value)."""
+    env_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0)
+    if rh_mode == "bf16" or rh_mode in rh_ar.F8_MODES:
+        return max(env_rows, _rh_bf16_rows())
+    return env_rows
+
+
+# `set_rh_wire`: a model's opt-in to an fp8 payload on the RH kernel's
+# chip-to-chip legs in place of mode bf16 ("bf16": off).
+_RH_WIRE = "bf16"
+
+
+def set_rh_wire(wire: str) -> None:
+    """Model opt-in (MiniMax M3 model_plan `tp_ar_rh_wire`, call before `arm`):
+    with TPU_TP_PALLAS_ALL_REDUCE_RH_MODE=bf16, the target all-reduce's RH
+    kernel runs mode `wire` instead: "e4m3" (fp8 reduce-scatter and
+    all-gather legs) or "e4m3rs" (fp8 reduce-scatter legs only), f32 partial
+    sums, bf16 output. Rows the fp8 modes do not tile stay bf16. The draft's
+    all-reduce stays bf16 (`_make_draft_op`). "bf16": off."""
+    global _RH_WIRE
+    if wire != "bf16" and wire not in rh_ar.F8_MODES:
+        raise ValueError(f"tp_all_reduce_rh wire {wire!r} not in bf16, {rh_ar.F8_MODES}")
+    _RH_WIRE = wire
+
+
+def target_rh_mode() -> str:
+    """The target op's RH mode: TPU_TP_PALLAS_ALL_REDUCE_RH_MODE, or the
+    e4m3 wire in place of mode bf16: the model's (`set_rh_wire`), else
+    TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE."""
+    mode = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
+    wire = _RH_WIRE if _RH_WIRE != "bf16" else envs.TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE
+    return wire if mode == "bf16" and wire in rh_ar.F8_MODES else mode
+
+
+def rh_selftest_bound(rh_mode: str) -> float:
+    """rel L2 bound of the RH arming self-test (`_qar_selftest`, 8 N(0, 1)
+    bf16 partials): bf16 / f32 0.01, the int8 modes 0.03 (qar's), the e4m3
+    modes 0.05 (3 mantissa bits: three roundings per element in e4m3, ~3.5%
+    on the host model)."""
+    if rh_mode in rh_ar.F8_MODES:
+        return 0.05
+    return 0.03 if rh_mode in rh_ar.Q_MODES else 0.01
+
+
 # The int8 modes also take the decode buckets that are multiples of 32 but not
 # 64 rows from this many rows (288, 352, 480: 32-row scale groups), which ran
 # mode bf16 or qar_all_reduce; smaller ones (96) keep mode bf16.
@@ -205,16 +480,20 @@ def rh_extended(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: i
                 rh_mode: str) -> bool:
     """Whether [rows, hidden] is within TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS:
     modes i8 / i8rs (rows a multiple of 64, or of 32 from RH_Q_GROUP_MIN_ROWS)
-    and bf16 (at most RH_EXT_BF16_MAX_ROWS rows), VMEM within RH_EXT_VMEM_BYTES;
+    and bf16 (at most `_rh_bf16_cap` rows), VMEM within RH_EXT_VMEM_BYTES;
     it may be above the byte cap. Such buckets take the RH kernel before qar
-    (TPU_TP_QAR_MIN_TOKENS)."""
-    if rh_mode in rh_ar.Q_MODES:
+    (TPU_TP_QAR_MIN_TOKENS). The e4m3 modes run mode bf16 on rows they do
+    not tile (`rh_ar.all_reduce`), so those rows take bf16's range."""
+    if rh_mode in rh_ar.F8_MODES and not rh_ar.q_supported(rows, RH_Q_GROUP_MIN_ROWS):
+        rh_mode = "bf16"
+    if rh_mode in rh_ar.PAYLOAD_MODES:
         ok = rh_ar.q_supported(rows, RH_Q_GROUP_MIN_ROWS)
-        vmem = rh_ar.q_vmem_bytes(rows, hidden, rh_mode == "i8")
+        vmem = rh_ar.q_vmem_bytes(rows, hidden, rh_mode in ("i8", "e4m3"))
     elif rh_mode == "bf16":
-        rh_max_rows = min(rh_max_rows, RH_EXT_BF16_MAX_ROWS)
+        rh_max_rows = min(rh_max_rows, _rh_bf16_cap())
         ok = True
-        vmem = rh_ar.vmem_bytes(rows, hidden, rh_mode, False)
+        xchg, _ = rh_transport(rows, hidden, 1)
+        vmem = rh_ar.vmem_bytes(rows, hidden, rh_mode, False, xchg)
     else:
         return False
     return (ok and 0 < rh_min_rows <= rows <= rh_max_rows and n == 8
@@ -340,7 +619,9 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
              rh_tab: np.ndarray | None = None,
              rh_mode: str | None = None, estimate: bool = False):
     """The op's per-device body over (x, rank) (`_make_op`'s arguments).
-    `rh_mode` overrides TPU_TP_PALLAS_ALL_REDUCE_RH_MODE (the draft op)."""
+    `rh_mode` overrides `target_rh_mode` (the draft op). Its
+    RH calls state their duration with TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE
+    (`_rh_estimate`)."""
     axis = mesh.axis_names[0]
     qar_tab = qar.layout_table(_qar_devices(mesh)) if qar_min_rows else None
     hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
@@ -349,9 +630,17 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
                  envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE,
                  envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS, rh_tab,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0),
-                 rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
+                 rh_mode or target_rh_mode(),
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
-                 max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0), estimate)
+                 _rh_max_rows(rh_mode or target_rh_mode()),
+                 estimate, _rh_estimate(rh_tab),
+                 _small_table(mesh), small_ar_mode(rh_mode or target_rh_mode()),
+                 oneshot_rows())
+
+
+def _rh_estimate(rh_tab: np.ndarray | None) -> bool:
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE with the RH kernel armed."""
+    return bool(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_COST_ESTIMATE) and rh_tab is not None
 
 
 def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
@@ -360,7 +649,7 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
              rh_tab: np.ndarray | None = None,
              rh_mode: str | None = None, tag: str = "", estimate: bool = False):
     axis = mesh.axis_names[0]
-    rh_mode = rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
+    rh_mode = rh_mode or target_rh_mode()
     hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
     specs = (P(axis), P(axis))
     sharded = jax.shard_map(
@@ -389,6 +678,9 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
         + (f"_hier_{envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE}" if hier_rows else "")
         + (f"_rh_{rh_mode}" if rh_tab is not None else "")
         + ("_est" if estimate else "")
+        + ("_rhest" if _rh_estimate(rh_tab) and not estimate else "")
+        + (f"_small_{small_ar_mode(rh_mode)}" if _small_table(mesh) is not None else "")
+        + ("_os{}_{}".format(*oneshot_rows()) if oneshot_rows() is not None else "")
         + tag,
         fn,
         mesh=mesh,
@@ -399,21 +691,47 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
     return op
 
 
+# Self-test bound on the max rel L2 per payload: int8 hops ~0.8%, e4m3 hops
+# ~2.9% on random partials.
+QRS_SELFTEST_TOL = {"int8": 0.03, "e4m3": 0.05}
+
+
+def sp_qrs_payload() -> str:
+    """The qar_reduce_scatter ring payload of the model's row reduce-scatter
+    (`RowReduceScatter.qrs_payload`), fail-closed: with qrs on it must name
+    one of qrs.PAYLOADS. The fused combine reduce-scatter
+    (`RowReduceScatter.combine_rs`) is int8 only, so it must be off with
+    e4m3. With qrs off: "int8" (unused)."""
+    if not _ROW_RS.qrs:
+        return "int8"
+    payload = (_ROW_RS.qrs_payload or "").strip()
+    if payload not in qrs.PAYLOADS:
+        raise ValueError(
+            f"RowReduceScatter qrs needs qrs_payload set to one of {qrs.PAYLOADS}"
+            f" (got {payload!r})")
+    if payload != "int8" and _ROW_RS.combine_rs:
+        raise ValueError(
+            f"RowReduceScatter qrs_payload={payload} needs combine_rs off"
+            " (the fused combine reduce-scatter sends int8)")
+    return payload
+
+
 def qrs_applies(rows: int, hidden: int, min_rows: int) -> bool:
     """Whether a [rows, hidden] row reduce-scatter runs qar_reduce_scatter."""
     return 0 < min_rows <= rows and rows % 8 == 0 and hidden % 512 == 0
 
 
-def _rs_body(axis: str, min_rows: int, tab: np.ndarray):
+def _rs_body(axis: str, min_rows: int, tab: np.ndarray, payload: str = "int8"):
     def body(x, rank):
         rows, hidden = x.shape
         # Static per bucket: decided at trace time inside the op.
         if qrs_applies(rows, hidden, min_rows):
             if rows not in _QRS_TRACED:
                 _QRS_TRACED.add(rows)
-                logger.warning("tp_reduce_scatter: qar_reduce_scatter lowered for [%d, %d]",
-                               rows, hidden)
-            return qrs.reduce_scatter(x, rank, tab, parts=envs.TPU_MINIMAX_M3_SP_QRS_PARTS)
+                logger.warning("tp_reduce_scatter: qar_reduce_scatter lowered for [%d, %d]"
+                               " payload=%s", rows, hidden, payload)
+            return qrs.reduce_scatter(x, rank, tab, parts=_ROW_RS.qrs_parts,
+                                      payload=payload)
         return lax.psum_scatter(x, axis, scatter_dimension=0, tiled=True)
 
     return body
@@ -467,9 +785,7 @@ def _hier_rs_body(axis: str, min_rows: int, chip_perm):
     return body
 
 
-def _pair_rs_body(
-    n: int, min_bytes: int, axis: str, table, wire: str, estimate: bool = False
-):
+def _pair_rs_body(n: int, min_bytes: int, axis: str, table, wire: str):
     """TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES: the chip-pairs-first kernel (its
     `wire`) from min_bytes of x where it takes the shape, else psum_scatter."""
 
@@ -482,38 +798,29 @@ def _pair_rs_body(
                 _QRS_TRACED.add(rows)
                 logger.warning("tp_reduce_scatter: pair_reduce_scatter (%s) lowered for"
                                " [%d, %d]", wire, rows, hidden)
-            return pair_reduce_scatter.reduce_scatter(
-                x, rank, table, chunk, wire, estimate=estimate
-            )
+            return pair_reduce_scatter.reduce_scatter(x, rank, table, chunk, wire)
         return lax.psum_scatter(x, axis, scatter_dimension=0, tiled=True)
 
     return body
 
 
-def _make_rs_op(
-    mesh,
-    min_rows: int,
-    hier: bool = False,
-    pair_wire: str | None = None,
-    tag: str = "",
-    estimate: bool = False,
-):
-    """The row reduce-scatter op: qar_reduce_scatter, hierrs_tc (`hier`), or
-    with `pair_wire` the chip-pairs-first kernel from `min_rows` bytes
-    (`estimate`: with its cost estimate). `tag` keeps the op's name apart from
-    another op of the same kernel."""
+def _make_rs_op(mesh, min_rows: int, hier: bool = False, pair_wire: str | None = None,
+                payload: str = "int8"):
+    """The row reduce-scatter op: qar_reduce_scatter (ring `payload`, int8 or
+    e4m3), hierrs_tc (`hier`), or with `pair_wire` the chip-pairs-first kernel
+    from `min_rows` bytes."""
     axis = mesh.axis_names[0]
     n = int(mesh.size)
     if pair_wire is not None:
         table = pair_reduce_scatter.topology_table(d.id for d in mesh.devices.flat)
-        body = _pair_rs_body(n, min_rows, axis, table, pair_wire, estimate)
-        name = f"pallas::tp_pair_reduce_scatter_{pair_wire}{tag}"
+        body = _pair_rs_body(n, min_rows, axis, table, pair_wire)
+        name = f"pallas::tp_pair_reduce_scatter_{pair_wire}"
     elif hier:
         body = _hier_rs_body(axis, min_rows, _chip_perm(_qar_devices(mesh)))
         name = "pallas::tp_hier_reduce_scatter"
     else:
-        body = _rs_body(axis, min_rows, qrs.layout_table(_qar_devices(mesh)))
-        name = "pallas::tp_qar_reduce_scatter"
+        body = _rs_body(axis, min_rows, qrs.layout_table(_qar_devices(mesh)), payload)
+        name = "pallas::tp_qar_reduce_scatter" + ("" if payload == "int8" else f"_{payload}")
     specs = (P(axis), P(axis))
     sharded = jax.shard_map(
         body,
@@ -700,13 +1007,22 @@ def _selftest_inputs(n: int, rows: int, hidden: int) -> np.ndarray:
     return (((d + 1) * 3 + r * 5 + c * 7) % 11 - 5).astype(np.float32)
 
 
+def _oneshot_selftest_rows() -> tuple[int, ...]:
+    """The one-shot range's lowest and highest whole-tile buckets (exact sums)."""
+    span = oneshot_rows()
+    if span is None:
+        return ()
+    lo, hi = -(-span[0] // 8) * 8, span[1] // 8 * 8
+    return tuple(sorted({lo, hi} - set(_SELFTEST_ROWS))) if lo <= hi else ()
+
+
 def _selftest(
     op, rank: torch.Tensor, mesh_index: int, n: int, hidden: int, device
 ) -> list:
     failures = []
     faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
     try:
-        for rows in _SELFTEST_ROWS:
+        for rows in _SELFTEST_ROWS + _oneshot_selftest_rows():
             x = _selftest_inputs(n, rows, hidden)
             mine = torch.from_numpy(x[mesh_index]).to(torch.bfloat16).to(device)
             got = op(mine, rank).to(torch.float32).cpu().numpy()
@@ -788,10 +1104,10 @@ def collective_flags(libtpu_args: str) -> dict[str, str]:
 def arm(hidden: int, device: torch.device) -> bool:
     """Route the TP group's small bf16 all-reduces through the kernel; returns
     whether it armed. Collective over the TP group."""
-    global _ARMED
+    global _ARMED, _SMALL_AR_ARMED
+    _SMALL_AR_ARMED = False
     max_bytes = min(envs.TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES, kernel.MAX_VIEW_BYTES)
     tp = parallel_state.get_tp_group()
-    moe_pair_rs = envs.TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS > 0
     if max_bytes <= 0 or tp.world_size == 1:
         return False
     refusal = _refusal()
@@ -799,11 +1115,6 @@ def arm(hidden: int, device: torch.device) -> bool:
     mesh_index = -1 if mesh is None else ep_mesh_index()
     seen = _gather(dict(refusal=refusal, mesh_index=mesh_index))
     if any(s["refusal"] for s in seen):
-        if moe_pair_rs:
-            raise RuntimeError(
-                "TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS: the Pallas TP collectives refuse"
-                f" this group: {[s['refusal'] for s in seen]}"
-            )
         logger.warning("tp_all_reduce: not armed: %s", [s["refusal"] for s in seen])
         return False
     if sorted(s["mesh_index"] for s in seen) != list(range(tp.world_size)):
@@ -812,16 +1123,30 @@ def arm(hidden: int, device: torch.device) -> bool:
     rank_ordered = all(s["mesh_index"] == i for i, s in enumerate(seen))
     n = int(mesh.size)
     direct_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS, 0)
+    cost_min_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS, 0)
+    if cost_min_rows > 0:
+        logger.info(
+            "tp_all_reduce: TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS=%d: cost model ON"
+            " for flat Pallas all-reduces of >= %d rows within byte cap",
+            cost_min_rows, cost_min_rows,
+        )
     hier_tab = _hier_table(mesh, n, hidden)
     rh_tab = _rh_table(mesh, n)
     op_args = (mesh, max_bytes, direct_rows, 0, 0, hier_tab, rh_tab)
-    op = _make_op(*op_args)
+    op = _make_op(*op_args, estimate=cost_estimate_on())
     rank = torch.tensor([[mesh_index]], dtype=torch.int32, device=device)
     failures = _gather(_selftest(op, rank, mesh_index, n, hidden, device))
     if any(failures):
         raise RuntimeError(
             f"tp_all_reduce: self-test failed (rows per rank): {failures}"
         )
+    if oneshot_rows() is not None:
+        logger.warning("tp_all_reduce: one-shot kernel on all-reduces of %d-%d rows"
+                       " (tp_ar_oneshot_rows / TPU_TP_PALLAS_ALL_REDUCE_ONESHOT_ROWS);"
+                       " self-test passed", *oneshot_rows())
+    if cost_estimate_on():
+        logger.info("tp_all_reduce: flat / RH calls state their duration"
+                    " (TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE)")
     if hier_tab is not None:
         hier_test_rows = max(min(32, envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS) // 8 * 8, 8,
                              -(-envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS // 8) * 8)
@@ -835,13 +1160,15 @@ def arm(hidden: int, device: torch.device) -> bool:
             [round(r["rel"], 5) for r in seen],
         )
     if rh_tab is not None:
+        rh_mode = target_rh_mode()
         rh_rows = max(-(-envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS // 8) * 8, 8)
         hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
         # Test the RH kernel on the first rows `_body` gives it, past the
-        # two-level kernel's range where the two overlap.
+        # one-shot and two-level kernels' ranges where they overlap.
         rh_min = rh_rows
-        while hier_takes(rh_rows, hidden, n, max_bytes, direct_rows, hier_tab, hier_rows,
-                         envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS):
+        while (oneshot_takes(rh_rows, hidden, n, oneshot_rows())
+               or hier_takes(rh_rows, hidden, n, max_bytes, direct_rows, hier_tab,
+                             hier_rows, envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS)):
             rh_rows += 8
         if not rh_applies(rh_rows, hidden, n, rh_min):
             logger.warning(
@@ -850,19 +1177,30 @@ def arm(hidden: int, device: torch.device) -> bool:
                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, rh_rows, hidden,
                 kernel.MAX_VIEW_BYTES)
         else:
-            # The int8 modes are not exact on integers (qar's 0.03 bound).
-            quantized = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE in rh_ar.Q_MODES
-            if not quantized:
-                ints = _selftest_inputs(n, rh_rows, hidden)
-                got = op(torch.from_numpy(ints[mesh_index]).to(torch.bfloat16).to(device), rank)
-                seen = _gather(dict(rank=mesh_index, exact=bool(np.array_equal(
-                    got.to(torch.float32).cpu().numpy(), ints.sum(0)))))
+            # The payload modes are not exact on integers (`rh_selftest_bound`).
+            quantized = rh_mode in rh_ar.PAYLOAD_MODES
+            # A malformed TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN raises here.
+            plan = rh_plan(hidden)
+            # The first planned bucket too: the plan's transport and parts.
+            exact_rows = [rh_rows] + [
+                lo for lo, *_ in plan[:1] if lo != rh_rows
+                and rh_applies(lo, hidden, n, rh_min)
+                and not oneshot_takes(lo, hidden, n, oneshot_rows())
+                and not hier_takes(lo, hidden, n, max_bytes, direct_rows, hier_tab,
+                                   hier_rows, envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS)]
+            for rows in exact_rows if not quantized else ():
+                ints = _selftest_inputs(n, rows, hidden)
+                mine = torch.from_numpy(ints[mesh_index]).to(torch.bfloat16)
+                got = op(mine.to(device), rank).to(torch.float32).cpu().numpy()
+                seen = _gather(dict(rank=mesh_index, rows=rows,
+                                    exact=bool(np.array_equal(got, ints.sum(0)))))
                 if not all(r["exact"] for r in seen):
-                    raise RuntimeError(f"tp_all_reduce_rh: self-test failed (exact): {seen}")
+                    raise RuntimeError(
+                        f"tp_all_reduce_rh: self-test failed (exact): {seen}")
             if quantized:  # a row count the int8 path takes
                 rh_rows = -(-rh_rows // (8 * rh_ar.QSCALE_ROWS)) * 8 * rh_ar.QSCALE_ROWS
             seen = _gather(_qar_selftest(op, rank, n, hidden, device, rh_rows))
-            bound = 0.03 if quantized else 0.01
+            bound = rh_selftest_bound(rh_mode)
             if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= bound:
                 raise RuntimeError(f"tp_all_reduce_rh: self-test failed: {seen}")
             # The smallest 32-row-group row count the int8 gate admits (160 rows,
@@ -875,53 +1213,71 @@ def arm(hidden: int, device: torch.device) -> bool:
                     raise RuntimeError(
                         f"tp_all_reduce_rh: 32-row-group self-test failed: {seen}")
             logger.info(
-                "tp_all_reduce: recursive-halving kernel (mode %s, %d parts) on Pallas"
-                " all-reduces of >= %d rows (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, up to"
-                " %d B); self-test at %d rows passed: rel %s",
-                envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE, envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS,
-                envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, kernel.MAX_VIEW_BYTES, rh_rows,
-                [round(r["rel"], 5) for r in seen],
+                "tp_all_reduce: recursive-halving kernel (mode %s, %d parts, plan %s)"
+                " on Pallas all-reduces of >= %d rows"
+                " (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, up to %d B); self-test at %d"
+                " rows passed: rel %s",
+                rh_mode, envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, plan,
+                envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, kernel.MAX_VIEW_BYTES,
+                rh_rows, [round(r["rel"], 5) for r in seen],
             )
-            ext = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS
-            if envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE == "bf16":
-                ext = min(ext, RH_EXT_BF16_MAX_ROWS) // 8 * 8
+            ext = _rh_max_rows(rh_mode)
+            if rh_mode == "bf16":
+                ext = min(ext, _rh_bf16_cap()) // 8 * 8
             else:
                 ext = ext // 64 * 64
             if ext > 0 and not rh_extended(ext, hidden, n, rh_rows, ext,
-                                           envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE):
+                                           rh_mode):
                 logger.warning(
                     "tp_all_reduce_rh: TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS=%d unused (needs"
-                    " mode i8/i8rs on multiples of 64 (of 32 from %d) or bf16 up to %d"
+                    " mode i8/i8rs/e4m3 on multiples of 64 (of 32 from %d) or bf16 up to %d"
                     " rows, VMEM <= %d B)",
                     envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, RH_Q_GROUP_MIN_ROWS,
-                    RH_EXT_BF16_MAX_ROWS, RH_EXT_VMEM_BYTES)
+                    _rh_bf16_cap(), RH_EXT_VMEM_BYTES)
             elif ext > 0:
                 seen = _gather(_qar_selftest(op, rank, n, hidden, device, ext))
-                ext_bound = 0.03 if quantized else 0.01
+                ext_bound = rh_selftest_bound(rh_mode)
                 if (len({r["digest"] for r in seen}) != 1
                         or max(r["rel"] for r in seen) >= ext_bound):
                     raise RuntimeError(f"tp_all_reduce_rh: extended self-test failed: {seen}")
                 logger.warning(
                     "tp_all_reduce_rh: mode %s on buckets up to %d rows (TPU_TP_PALLAS_ALL_REDUCE_"
                     "RH_MAX_ROWS, above the byte cap too), ahead of qar; self-test"
-                    " at %d rows passed: rel %s", envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE, ext,
+                    " at %d rows passed: rel %s", rh_mode, ext,
                     ext, [round(r["rel"], 5) for r in seen])
                 # The top 32-row-group bucket the dispatcher admits (e.g. 480).
-                q32 = (envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS - 32) // 64 * 64 + 32
+                q32 = (_rh_max_rows(rh_mode) - 32) // 64 * 64 + 32
                 if quantized and q32 >= RH_Q_GROUP_MIN_ROWS and rh_extended(
-                        q32, hidden, n, rh_rows,
-                        envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS,
-                        envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE):
+                        q32, hidden, n, rh_rows, _rh_max_rows(rh_mode),
+                        rh_mode):
                     seen = _gather(_qar_selftest(op, rank, n, hidden, device, q32))
                     if (len({r["digest"] for r in seen}) != 1
                             or max(r["rel"] for r in seen) >= ext_bound):
                         raise RuntimeError(
                             f"tp_all_reduce_rh: 32-row-group self-test failed: {seen}")
+    if small_ar_path() != "off":
+        _SMALL_AR_ARMED = True
+        if _small_table(mesh) is None:
+            _SMALL_AR_ARMED = False
+        else:
+            op = _make_op(*op_args, estimate=cost_estimate_on())
+            for test_rows in (8, SMALL_AR_MAX_ROWS):
+                seen = _gather(_qar_selftest(op, rank, n, hidden, device, test_rows))
+                if (len({r["digest"] for r in seen}) != 1
+                        or max(r["rel"] for r in seen) >= 0.01):
+                    raise RuntimeError(
+                        f"small all-reduce path: self-test failed: {seen}")
+            logger.warning(
+                "tp_all_reduce: small path (tp_all_reduce_hier mode %s) on"
+                " all-reduces of <= %d rows (tp_ar_small_path=%s);"
+                " self-test passed: rel %s",
+                small_ar_mode(target_rh_mode()), SMALL_AR_MAX_ROWS, small_ar_path(),
+                [round(r["rel"], 5) for r in seen])
     qar_min_rows = envs.TPU_TP_QAR_MIN_TOKENS
     if qar_min_rows > 0:
         op_args = (mesh, max_bytes, direct_rows, _qdq_min_rows(), qar_min_rows,
                    hier_tab, rh_tab)
-        op = _make_op(*op_args)
+        op = _make_op(*op_args, estimate=cost_estimate_on())
         seen = _gather(_qar_selftest(op, rank, n, hidden, device, qar_min_rows))
         if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= 0.03:
             raise RuntimeError(f"qar_all_reduce: self-test failed: {seen}")
@@ -935,7 +1291,7 @@ def arm(hidden: int, device: torch.device) -> bool:
         # The self-test checks exact sums; the emulation rounds, so it runs on
         # the plain op above and serving gets the rounding one.
         op_args = (mesh, max_bytes, direct_rows, qdq_min_rows, 0, hier_tab, rh_tab)
-        op = _make_op(*op_args)
+        op = _make_op(*op_args, estimate=cost_estimate_on())
         logger.info(
             "tp_all_reduce: int8 payload emulation ON (TPU_TP_AR_QDQ_ROWS=%d) on"
             " all-reduces of >= %d rows",
@@ -944,8 +1300,9 @@ def arm(hidden: int, device: torch.device) -> bool:
         )
     rs_op = None
     qrs_tab, qrs_min_rows = None, 0
-    if envs.TPU_MINIMAX_M3_SP_QRS:
-        rs_min = envs.TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS
+    qrs_payload = sp_qrs_payload()
+    if _ROW_RS.qrs:
+        rs_min = _ROW_RS.qrs_min_tokens
         test_rows = max(-(-rs_min // 8) * 8, 8 * qrs.TILE)
         if not rank_ordered:
             logger.warning("tp_reduce_scatter: qar_reduce_scatter not armed: mesh index"
@@ -954,21 +1311,23 @@ def arm(hidden: int, device: torch.device) -> bool:
             logger.warning("tp_reduce_scatter: qar_reduce_scatter not armed: %d ranks,"
                            " hidden %d, min rows %d", n, hidden, rs_min)
         else:
-            rs_op = _make_rs_op(mesh, rs_min)
+            rs_op = _make_rs_op(mesh, rs_min, payload=qrs_payload)
             seen = _gather(_qrs_selftest(rs_op, rank, n, hidden, device, test_rows))
-            if max(r["rel"] for r in seen) >= 0.03:
-                raise RuntimeError(f"qar_reduce_scatter: self-test failed: {seen}")
+            if max(r["rel"] for r in seen) >= QRS_SELFTEST_TOL[qrs_payload]:
+                raise RuntimeError(
+                    f"qar_reduce_scatter payload={qrs_payload}: self-test failed: {seen}")
             qrs_tab, qrs_min_rows = qrs.layout_table(_qar_devices(mesh)), rs_min
             logger.info(
-                "tp_reduce_scatter: qar_reduce_scatter (int8 ICI payload) on SP row"
-                " reduce-scatters of >= %d rows (TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS);"
-                " self-test passed: %s", rs_min, [round(r["rel"], 4) for r in seen],
+                "tp_reduce_scatter: qar_reduce_scatter payload=%s (%s ICI payload) on SP"
+                " row reduce-scatters of >= %d rows (qrs_min_tokens);"
+                " self-test passed: %s", qrs_payload, qrs_payload, rs_min,
+                [round(r["rel"], 4) for r in seen],
             )
-    if envs.TPU_MINIMAX_M3_SP_HIER_RS:
-        rs_min = envs.TPU_MINIMAX_M3_SP_HIER_RS_MIN_TOKENS
+    if _ROW_RS.hier_rs:
+        rs_min = _ROW_RS.hier_rs_min_tokens
         test_rows = max(-(-rs_min // 1024) * 1024, 1024)
         if rs_op is not None:
-            raise ValueError("TPU_MINIMAX_M3_SP_HIER_RS and TPU_MINIMAX_M3_SP_QRS are exclusive")
+            raise ValueError("RowReduceScatter qrs and hier_rs are exclusive")
         if not rank_ordered:
             logger.warning("tp_reduce_scatter: hierrs_tc not armed: mesh index != TP rank"
                            " on some rank")
@@ -982,14 +1341,14 @@ def arm(hidden: int, device: torch.device) -> bool:
                 raise RuntimeError(f"hierrs_tc reduce-scatter: self-test failed: {seen}")
             logger.info(
                 "tp_reduce_scatter: hierrs_tc (hierarchical TensorCore, bf16) on SP row"
-                " reduce-scatters of >= %d rows (TPU_MINIMAX_M3_SP_HIER_RS_MIN_TOKENS);"
+                " reduce-scatters of >= %d rows (hier_rs_min_tokens);"
                 " self-test passed: %s", rs_min, [round(r["rel"], 5) for r in seen],
             )
     rs_min_bytes = envs.TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES
     if rs_min_bytes > 0:
         if rs_op is not None:
             raise ValueError("TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES is exclusive with"
-                             " TPU_MINIMAX_M3_SP_QRS and TPU_MINIMAX_M3_SP_HIER_RS")
+                             " a model's RowReduceScatter (qrs, hier_rs)")
         # The kernel gives mesh index i rows block i; the group's
         # reduce-scatter gives it to group rank i.
         if not rank_ordered:
@@ -1011,11 +1370,6 @@ def arm(hidden: int, device: torch.device) -> bool:
             "tp_reduce_scatter: pair_reduce_scatter (wire %s) on TP reduce-scatters of"
             " >= %d B (TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES); self-test at %d rows passed",
             wire, rs_min_bytes, test_rows,
-        )
-    pair_rs_op = None
-    if moe_pair_rs:
-        pair_rs_op = _arm_moe_pair_rs(
-            mesh, rank, mesh_index, n, hidden, device, rank_ordered
         )
     gather_op = a2a_op = None
     group_stride, group_ops = 0, None
@@ -1059,7 +1413,7 @@ def arm(hidden: int, device: torch.device) -> bool:
         rs_op=rs_op,
         qrs_tab=qrs_tab,
         qrs_min_rows=qrs_min_rows,
-        pair_rs_op=pair_rs_op,
+        qrs_payload=qrs_payload if qrs_tab is not None else "int8",
         gather_op=gather_op,
         group_stride=group_stride,
         group_ops=group_ops,
@@ -1089,53 +1443,10 @@ def arm(hidden: int, device: torch.device) -> bool:
     return True
 
 
-def _arm_moe_pair_rs(
-    mesh, rank, mesh_index: int, n: int, hidden: int, device, rank_ordered: bool
-):
-    """TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS: the bf16 chip-pairs-first reduce-scatter
-    op for the MoE output's column blocks (hidden / TPU_MOE_COMBINE_COL_BLOCKS
-    columns), self-tested at that width. Raises where it cannot run: the knob
-    asks for it."""
-    if not rank_ordered:
-        raise RuntimeError(
-            "TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS needs a rank-ordered mesh"
-            " (mesh index == TP rank)"
-        )
-    if envs.TPU_MOE_COMBINE_COL_BLOCKS <= 1:
-        raise RuntimeError(
-            "TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS needs the MoE output in column blocks"
-            " (TPU_MOE_COMBINE_COL_BLOCKS > 1)"
-        )
-    width = hidden // envs.TPU_MOE_COMBINE_COL_BLOCKS
-    test_rows = n * pair_reduce_scatter.CHUNK_ROWS
-    if pair_reduce_scatter.chunk_rows(test_rows, width, n, "bf16") is None:
-        raise RuntimeError(
-            "TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS: pair_reduce_scatter does not take"
-            f" [{test_rows}, {width}] over {n} ranks"
-        )
-    # Raises on a mesh that is not a tpu7x 2x2x1.
-    # The cost estimate keeps the earlier blocks' SparseCore reduce-scatters in
-    # flight across the call: without it XLA schedules the call as free.
-    op = _make_rs_op(mesh, 1, pair_wire="bf16", tag="_moe", estimate=True)
-    ok = _pair_rs_selftest(op, rank, mesh_index, n, test_rows, width, device, 0.0)
-    if not all(_gather(ok)):
-        raise RuntimeError(
-            f"moe pair reduce-scatter: self-test failed at [{test_rows}, {width}]"
-        )
-    logger.info(
-        "moe reduce-scatter: the last %d column blocks of the SP MoE output take"
-        " pair_reduce_scatter (bf16; TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS); self-test"
-        " at [%d, %d] passed",
-        envs.TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS,
-        test_rows,
-        width,
-    )
-    return op
-
-
 def draft_rh_mode(rh_mode: str) -> str:
-    """The RH kernel mode of the draft op: bf16 in place of the int8 modes."""
-    return "bf16" if rh_mode in rh_ar.Q_MODES else rh_mode
+    """The RH kernel mode of the draft op: bf16 in place of the payload modes
+    (int8 and the e4m3 wire)."""
+    return "bf16" if rh_mode in rh_ar.PAYLOAD_MODES else rh_mode
 
 
 def draft_op_args(op_args: tuple) -> tuple:
@@ -1146,22 +1457,22 @@ def draft_op_args(op_args: tuple) -> tuple:
 
 
 def target_ar_quantized(op_args: tuple, rh_mode: str) -> bool:
-    """Whether the target op takes an int8 payload at some size: qdq, qar, or
-    an int8 RH mode with the RH kernel armed."""
+    """Whether the target op takes a quantized payload at some size: qdq, qar,
+    or an int8 / e4m3 RH mode with the RH kernel armed."""
     _mesh, _bytes, _direct, qdq_min_rows, qar_min_rows, _hier, rh_tab = op_args
     return bool(qdq_min_rows or qar_min_rows
-                or (rh_tab is not None and rh_mode in rh_ar.Q_MODES))
+                or (rh_tab is not None and rh_mode in rh_ar.PAYLOAD_MODES))
 
 
 def _make_draft_op(op, op_args: tuple, rank, mesh_index: int, n: int, hidden: int, device):
     """The draft model's all-reduce (`draft_scope`). InferenceX serves the
     draft at the precision it ships in, so it never takes the int8 payload
     modes the target may use (TPU_TP_QAR_MIN_TOKENS, TPU_TP_AR_QDQ_ROWS,
-    TPU_TP_PALLAS_ALL_REDUCE_RH_MODE=i8/i8rs): the same op with those off and
-    the RH kernel in bf16. With TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE
+    TPU_TP_PALLAS_ALL_REDUCE_RH_MODE=i8/i8rs, TPU_TP_PALLAS_ALL_REDUCE_RH_WIRE):
+    the same op with those off and the RH kernel in bf16. With TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE
     its kernel calls also state their duration (`_body` ``estimate``). The
     target op is unchanged."""
-    rh_mode = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
+    rh_mode = target_rh_mode()
     estimate = envs.TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE
     if not (estimate or target_ar_quantized(op_args, rh_mode)):
         logger.info("draft AR: %s (the target all-reduce has no int8 payload mode;"
@@ -1232,25 +1543,6 @@ def reduce_scatter(ranks, x: torch.Tensor) -> torch.Tensor | None:
     return armed.rs_op(x, armed.rank)
 
 
-def moe_pair_reduce_scatter(ranks, x: torch.Tensor) -> torch.Tensor:
-    """Row reduce-scatter of bf16 x over the group of `ranks` with the armed
-    chip-pairs-first op (TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS; rank r gets rows
-    [r T/n, (r + 1) T/n) of the sum). Shapes the kernel does not take run a
-    psum_scatter inside the op. Raises when the op is not armed for this group."""
-    armed = _ARMED
-    if armed is None or armed.pair_rs_op is None or tuple(ranks) != armed.ranks:
-        raise RuntimeError(
-            "TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS: the pair reduce-scatter is not armed"
-            " for this group (needs TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES > 0)"
-        )
-    if x.dtype != torch.bfloat16 or x.dim() != 2:
-        raise ValueError(
-            "pair reduce-scatter takes bf16 [rows, cols],"
-            f" got {x.dtype} {tuple(x.shape)}"
-        )
-    return armed.pair_rs_op(x.contiguous(), armed.rank)
-
-
 def armed_rank(ranks) -> torch.Tensor | None:
     """This rank's index in the group of `ranks` as an int32 [1, 1] tensor:
     the armed op's mesh index, when the op is armed for that group and every
@@ -1305,6 +1597,44 @@ def tp_all_gather(x: torch.Tensor, dim: int = 0) -> torch.Tensor:
     blocks = gathered.view(-1, *x.shape)  # [n, *x.shape]
     dim = dim % x.dim()
     return torch.cat(blocks.unbind(0), dim=dim) if dim else blocks.flatten(0, 1)
+
+
+def flat_sums(op_args: tuple, rows: int, hidden: int) -> bool:
+    """Whether the op built from `op_args` (`_make_op`'s arguments) all-reduces
+    [rows, hidden] with the flat kernel's bits: `_body`'s choice for that
+    shape is the flat kernel, or the two-level one in mode "ag" (whose
+    reduce-scatter is the flat kernel's). False for qar, qdq, RH, the
+    two-level mode "full" and psum, which sum in other orders."""
+    mesh, max_bytes, direct_rows, qdq_min_rows, qar_min_rows, hier_tab, rh_tab = (
+        op_args[:7]
+    )
+    rh_mode = (op_args[7] if len(op_args) > 7 else None) or target_rh_mode()
+    n = int(mesh.size)
+    if oneshot_takes(rows, hidden, n, oneshot_rows()):
+        return True
+    rh_min = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0) if rh_tab is not None else 0
+    rh_max = _rh_max_rows(rh_mode)
+    if 0 < qar_min_rows <= rows and not rh_extended(
+        rows, hidden, n, rh_min, rh_max, rh_mode
+    ):
+        return False
+    if 0 < qdq_min_rows <= rows:
+        return False
+    if (_SMALL_AR_ARMED and small_ar_mode(rh_mode) is not None and int(mesh.size) == 8
+            and rows <= SMALL_AR_MAX_ROWS and hier_ar.supported(rows, hidden)
+            and not 0 < qar_min_rows <= rows):
+        return False  # the small path's two-level mode "full"
+    if rh_applies(rows, hidden, n, rh_min, rh_max, rh_mode):
+        return False
+    if not 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
+        return False
+    hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
+    return not (
+        hier_tab is not None
+        and rows >= envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS
+        and hier_applies_ar(rows, hidden, n, hier_rows, direct_rows)
+        and envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE != "ag"
+    )
 
 
 def tp_group_exchange(
@@ -1364,7 +1694,7 @@ def tp_all_to_all(x: torch.Tensor) -> torch.Tensor | None:
 def reduce_body(armed: _Armed):
     """The armed op's per-device all-reduce of (x, rank), for use under
     shard_map over `armed.mesh`: for kernels that fold this all-reduce in
-    (TPU_MINIMAX_M3_FUSED_RESIDUAL_AR)."""
+    (MiniMax M3 fused_residual_ar)."""
     return _op_body(*armed.op_args)
 
 
@@ -1376,6 +1706,10 @@ def qrs_armed_for(ranks, rows: int, hidden: int) -> _Armed | None:
     armed = armed_for(ranks)
     if armed is None or armed.qrs_tab is None:
         return None
+    if armed.qrs_payload != "int8":
+        # The folding kernels (combine_reduce_scatter) send int8 only: an
+        # e4m3 reduce-scatter keeps them off rather than mixing payloads.
+        return None
     if not qrs_applies(rows, hidden, armed.qrs_min_rows):
         return None
     return armed
@@ -1383,7 +1717,7 @@ def qrs_armed_for(ranks, rows: int, hidden: int) -> _Armed | None:
 
 def ring_layout_table(armed: _Armed) -> np.ndarray | None:
     """The 8-core 2x2x1 ring layout table (`qar_reduce_scatter.layout_table`)
-    over `armed.mesh`, independent of whether TPU_MINIMAX_M3_SP_QRS is on, for
+    over `armed.mesh`, independent of whether the model's qrs is on, for
     collectives that reuse that ring (models/minimax_m3/sp_ag_qkv.py)."""
     if armed.mesh is None or not armed.rank_ordered or len(armed.ranks) != 8:
         return None
@@ -1401,7 +1735,7 @@ def draft_reduce_body(armed: _Armed):
     modes, the RH kernel in `draft_rh_mode`, cost estimates as the draft op
     states them. The target op's body when the target has no int8 mode."""
     return _op_body(*draft_op_args(armed.op_args),
-                    rh_mode=draft_rh_mode(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE),
+                    rh_mode=draft_rh_mode(target_rh_mode()),
                     estimate=envs.TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE)
 
 
@@ -1409,19 +1743,33 @@ def rh_args(armed: _Armed, rows: int, hidden: int) -> dict | None:
     """The RH kernel's arguments (tab, mode, parts, q_group_min_rows) when the
     armed op's body reduces [rows, hidden] with it (`_body`'s routing: not
     qar, not qdq), else None: for kernels that run that same all-reduce with
-    an epilogue (models/minimax_m3/ar_norm.py). The int8 modes take only
-    `rh_ar.q_supported` rows; other rows run mode bf16 (`rh_ar.all_reduce`)."""
+    an epilogue (models/minimax_m3/ar_norm.py). The payload modes (i8 / i8rs /
+    e4m3 / e4m3rs) take only `rh_ar.q_supported` rows; other rows run mode bf16
+    (`rh_ar.all_reduce`). With the e4m3 wire the mode is e4m3 / e4m3rs: both
+    models/minimax_m3/ar_norm.py and residual_ar.py's RH epilogue
+    (fused_residual_ar_rh_epilogue) take it."""
     mesh, max_bytes, direct, qdq_min_rows, qar_min_rows, hier_tab, rh_tab = armed.op_args
-    mode = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
+    mode = target_rh_mode()
     if rh_tab is None or 0 < qdq_min_rows <= rows:
         return None
     n = int(mesh.size)
+    if oneshot_takes(rows, hidden, n, oneshot_rows()):
+        return None
+    if (
+        _SMALL_AR_ARMED
+        and small_ar_mode(mode) is not None
+        and n == 8
+        and rows <= SMALL_AR_MAX_ROWS
+        and hier_ar.supported(rows, hidden)
+        and not (0 < qar_min_rows <= rows)
+    ):
+        return None
     hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
     if hier_takes(rows, hidden, n, max_bytes, direct, hier_tab, hier_rows,
                   envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS):
         return None
     rh_min = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 0)
-    rh_max = max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0)
+    rh_max = _rh_max_rows(mode)
     if 0 < qar_min_rows <= rows and not rh_extended(rows, hidden, n, rh_min, rh_max, mode):
         return None
     if not rh_applies(rows, hidden, n, rh_min, rh_max, mode):

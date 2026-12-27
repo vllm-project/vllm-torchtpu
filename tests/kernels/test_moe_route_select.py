@@ -31,7 +31,7 @@ SLOTS = LOCAL + REDUNDANT
 KW = dict(topk=TOPK, scale=SCALE, ep=EP, local=LOCAL, slots=SLOTS)
 
 
-def _chain(logits, bias, padding, moves):
+def _chain(logits, bias, padding, moves, cost=False):
     scores = jax.nn.sigmoid(logits)
     w, ids = select_values(scores + bias[None, :], scores, TOPK, interpret=True)
     # IEEE f32 in numpy, with the row sum in the order XLA's 4-wide reduce
@@ -50,6 +50,7 @@ def _chain(logits, bias, padding, moves):
         ep=EP,
         local=LOCAL,
         slots=SLOTS,
+        cost=cost,
         interpret=True,
     )
     return w, phys
@@ -198,3 +199,83 @@ def test_router_in_kernel(t):
         **KW,
     )
     _assert_plan(want, got)
+
+
+def _rank_costs(phys, t):
+    """Each rank's summed `move_costs` of the experts it computes."""
+    p = np.asarray(phys).reshape(-1)
+    p = p[p >= 0]
+    slots_, rows = np.unique(p, return_counts=True)
+    w = np.asarray(mra.move_costs(jnp.asarray(rows), t))
+    out = np.zeros(EP, np.int64)
+    np.add.at(out, slots_ // SLOTS, w)
+    return out
+
+
+@pytest.mark.parametrize("t", [16, 128, 192, 512])
+def test_cost_walk_matches_chain(t):
+    """TPU_MOE_REPLICA_ASSIGN_COST: the kernel's row-weighted walk is the
+    chain's (replica_moves with cost)."""
+    args = _inputs(t, 7 * t, hot=3.0, pad_rows=min(5, t // 4))
+    w0, p0 = _chain(*args, cost=True)
+    w1, p1 = mrs.route_select(*args, cost=True, interpret=True, **KW)
+    _assert_same(w0, p0, w1, p1)
+    start = jnp.int32(3 * SLOTS)
+    got = mrs.route_select(
+        *args, experts_start=start, groups=SLOTS, cost=True, interpret=True, **KW
+    )
+    _assert_plan(_fold(w0, p0, start), got)
+
+
+def test_cost_walk_no_busier_than_count_walk_below_17_rows():
+    """With every expert under 17 rows each weighs the same; over these steps
+    the row-weighted walk's extra (tie, second-pass) moves leave the busiest
+    ranks no busier than the count walk's."""
+    busiest = np.zeros(2, np.int64)
+    for seed in range(8):
+        args = _inputs(16, seed, hot=3.0)
+        for j, cost in enumerate((False, True)):
+            busiest[j] += _rank_costs(_chain(*args, cost=cost)[1], 16).max()
+    assert busiest[1] <= busiest[0]
+
+
+def test_cost_walk_moves_heavy_experts():
+    """With many-row hot experts the row-weighted walk moves other experts
+    than the count walk and leaves the busiest rank less to compute."""
+    t = 512
+    args = _inputs(t, 9, hot=4.0)
+    _, p0 = _chain(*args)
+    _, p1 = _chain(*args, cost=True)
+    p0, p1 = np.asarray(p0), np.asarray(p1)
+    assert (p0 != p1).any()
+    assert _rank_costs(p1, t).max() < _rank_costs(p0, t).max()
+    _, q1 = mrs.route_select(*args, cost=True, interpret=True, **KW)
+    np.testing.assert_array_equal(np.asarray(q1), p1)
+
+
+def test_move_costs_table():
+    rows = jnp.asarray([0, 1, 16, 17, 32, 33, 48, 49, 64, 65, 200])
+    np.testing.assert_array_equal(
+        np.asarray(mra.move_costs(rows, 512)), [0, 8, 8, 9, 9, 12, 12, 16, 16, 16, 32]
+    )
+    np.testing.assert_array_equal(
+        np.asarray(mra.move_costs(rows, 128)), [0, 8, 8, 9, 9, 17, 17, 17, 17, 29, 58]
+    )
+    np.testing.assert_array_equal(
+        np.asarray(mra.move_costs(rows.astype(jnp.float32), 512)),
+        [0, 8, 8, 9, 9, 12, 12, 16, 16, 16, 32],
+    )
+    assert mra.max_move_cost(512) == 64 and mra.max_move_cost(128) == 29
+
+
+@pytest.mark.parametrize("t", [128, 512])
+def test_cost_walk_reference_matches_kernel(t):
+    """replica_moves' CPU reference and its scalar kernel make the same
+    row-weighted moves."""
+    logits, bias, padding, moves = _inputs(t, 3 * t, hot=4.0)
+    scores = jax.nn.sigmoid(logits)
+    _, ids = select_values(scores + bias[None, :], scores, TOPK, interpret=True)
+    kw = dict(num_experts=EP * LOCAL, ep=EP, local=LOCAL, slots=SLOTS, cost=True)
+    ref = mra.replica_moves(ids, moves, **kw)
+    got = mra.replica_moves(ids, moves, interpret=True, **kw)
+    np.testing.assert_array_equal(np.asarray(ref), np.asarray(got))

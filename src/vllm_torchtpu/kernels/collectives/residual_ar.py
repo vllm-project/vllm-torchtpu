@@ -193,7 +193,16 @@ def _row(v_ref) -> jax.Array:
     return v_ref[...].astype(F32).reshape(1, -1)
 
 
-def _add_norm_store(x32, res_v, nw_v, eps, outs, res_out, sem):
+def _norm_weight(nw_v, weight_hoisted: bool) -> jax.Array:
+    """Norm scale as an f32 [1, h] row: `nw_v` itself when already hoisted
+    (1 + w, `norm_hoist.gemma_weight`), else GemmaRMSNorm's (1 + nw_v)."""
+    row = _row(nw_v)
+    return row if weight_hoisted else _gemma(row)
+
+
+def _add_norm_store(
+    x32, res_v, nw_v, eps, outs, res_out, sem, *, weight_hoisted: bool = False
+):
     """fused_add_rms_norm of x32: the new residual into res_out = (VMEM,
     result), its store (to HBM, the slower one) started before the norm is
     computed; the normed rows into outs: one (VMEM, result) pair for bf16,
@@ -204,7 +213,9 @@ def _add_norm_store(x32, res_v, nw_v, eps, outs, res_out, sem):
     copies[0].start()
     rf = r.astype(F32)
     var = jnp.mean(rf * rf, axis=1, keepdims=True)
-    normed = (rf * lax.rsqrt(var + eps) * _gemma(_row(nw_v))).astype(BF16)
+    normed = (rf * lax.rsqrt(var + eps) * _norm_weight(nw_v, weight_hoisted)).astype(
+        BF16
+    )
     if len(outs) == 1:
         outs[0][0][...] = normed
     else:
@@ -216,7 +227,7 @@ def _add_norm_store(x32, res_v, nw_v, eps, outs, res_out, sem):
         copy.wait()
 
 
-def _ar_add_norm_kernel(meta_ref, *refs, spec, eps, quant):
+def _ar_add_norm_kernel(meta_ref, *refs, spec, eps, quant, weight_hoisted=False):
     n_out = 3 if quant else 2
     x_hbm, res_hbm, nw_hbm = refs[:3]
     outs_hbm = refs[3 : 3 + n_out]
@@ -240,6 +251,7 @@ def _ar_add_norm_kernel(meta_ref, *refs, spec, eps, quant):
         pairs[:-1],
         pairs[-1],
         io_sem,
+        weight_hoisted=weight_hoisted,
     )
 
 
@@ -275,6 +287,7 @@ def _matmul_ar_norm_kernel(
     n,
     k_chunks,
     eps,
+    weight_hoisted=False,
 ):
     """o_proj by output-column slices, each the all-reduce's column chunk of
     one rank: a slice is sent to its owner as soon as it is contracted, so
@@ -389,6 +402,7 @@ def _matmul_ar_norm_kernel(
         [(o_v, o_hbm)],
         (r_v, r_hbm),
         io_sem,
+        weight_hoisted=weight_hoisted,
     )
 
 
@@ -416,6 +430,7 @@ def _ar_add_norm_matmul_kernel(
     chunks,
     eps,
     quant,
+    weight_hoisted=False,
 ):
     m, h = x_v.shape
     ar.prologue(spec)
@@ -436,7 +451,9 @@ def _ar_add_norm_matmul_kernel(
     r_out.start()
     rf = r.astype(F32)
     var = jnp.mean(rf * rf, axis=1, keepdims=True)
-    normed = (rf * lax.rsqrt(var + eps) * _gemma(_row(nw_v))).astype(BF16)
+    normed = (rf * lax.rsqrt(var + eps) * _norm_weight(nw_v, weight_hoisted)).astype(
+        BF16
+    )
     lhs = _pad_rows(normed, acc.shape[0])
     if quant:
         q, row_scale = _quantize(lhs)
@@ -477,6 +494,7 @@ def _ar_add_norm_matmul_fold_kernel(
     spec,
     chunks,
     eps,
+    weight_hoisted=False,
 ):
     """`_ar_add_norm_matmul_kernel` on bf16 rows with qkv_proj folded into
     the all-gather: each gathered column block is added to the residual and
@@ -518,7 +536,7 @@ def _ar_add_norm_matmul_fold_kernel(
     # the reduce-scatter flies.
     xh = spec.h
     res_x = _to_exchange(res_v[...], h)
-    gw = _gemma(_row(nw_v))
+    gw = _norm_weight(nw_v, weight_hoisted)
     nw_x = jnp.concatenate(
         [
             jnp.broadcast_to(gw[:, j * xh : (j + 1) * xh], (m, xh))
@@ -659,13 +677,22 @@ def _in_hbm(a: jax.Array) -> jax.Array:
 
 
 def ar_add_norm(
-    x, residual, norm_w, rank, n: int, eps: float, quant=False, interpret=False
+    x,
+    residual,
+    norm_w,
+    rank,
+    n: int,
+    eps: float,
+    quant=False,
+    interpret=False,
+    weight_hoisted: bool = False,
 ):
     """All-reduce of bf16 x [m, h] over the n ranks of the 1-D mesh this runs
     under (shard_map; rank int32 [1, 1] this device's mesh index), then
     ``r = bf16(x + residual)`` and its GemmaRMSNorm, norm_w the norm's stored
-    weight w (it scales by 1 + w), [h]. Returns (norm(r), r), or with
-    `quant` (e4m3 rows, f32 [m, 1] scales, r)."""
+    weight w (it scales by 1 + w, or by norm_w itself with `weight_hoisted`),
+    [h]. Returns (norm(r), r), or with `quant` (e4m3 rows, f32 [m, 1] scales,
+    r)."""
     m, h = x.shape
     info = pltpu.get_tpu_info()
     spec = ar.make_spec(n, *_exchange_shape(m, h))
@@ -677,7 +704,13 @@ def ar_add_norm(
     )
     out_shape = (*normed, _residual_result((m, h), interpret))
     return pl.pallas_call(
-        functools.partial(_ar_add_norm_kernel, spec=spec, eps=eps, quant=quant),
+        functools.partial(
+            _ar_add_norm_kernel,
+            spec=spec,
+            eps=eps,
+            quant=quant,
+            weight_hoisted=weight_hoisted,
+        ),
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
@@ -772,7 +805,16 @@ def oproj_supported(m: int, h: int, n: int, max_rows: int, weight) -> bool:
 
 
 def matmul_ar_norm(
-    a, w, s, residual, norm_w, rank, n: int, eps: float, interpret=False
+    a,
+    w,
+    s,
+    residual,
+    norm_w,
+    rank,
+    n: int,
+    eps: float,
+    interpret=False,
+    weight_hoisted: bool = False,
 ):
     """``p = bf16(bf16(a @ w) * s)`` of bf16 a [m, K] on e4m3 w [K, h] with
     channel scale s [h], all-reduced over the n ranks (as `ar_add_norm`),
@@ -793,7 +835,13 @@ def matmul_ar_norm(
     dtypes = (a.dtype, norm_w.dtype, s.dtype)
     limit = _oproj_vmem_bytes(m, h, n, k, info, dtypes) + _VMEM_HEADROOM
     return pl.pallas_call(
-        functools.partial(_matmul_ar_norm_kernel, n=n, k_chunks=k_chunks, eps=eps),
+        functools.partial(
+            _matmul_ar_norm_kernel,
+            n=n,
+            k_chunks=k_chunks,
+            eps=eps,
+            weight_hoisted=weight_hoisted,
+        ),
         # The normed rows go to XLA ops, which read them fastest where XLA
         # puts them.
         out_shape=(
@@ -864,7 +912,9 @@ def fold_supported(m: int, h: int, n: int, max_rows: int, weight) -> bool:
     return need <= info.vmem_capacity_bytes * ar.VMEM_FRACTION
 
 
-def _fold_call(x, residual, norm_w, w, s, rank, n, eps, interpret):
+def _fold_call(
+    x, residual, norm_w, w, s, rank, n, eps, interpret, weight_hoisted: bool = False
+):
     """`ar_add_norm_matmul` (bf16 rows) by `_ar_add_norm_matmul_fold_kernel`:
     the weight lands whole in exchange-block chunks during the all-reduce."""
     m, h = x.shape
@@ -880,7 +930,11 @@ def _fold_call(x, residual, norm_w, w, s, rank, n, eps, interpret):
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(
         functools.partial(
-            _ar_add_norm_matmul_fold_kernel, spec=spec, chunks=chunks, eps=eps
+            _ar_add_norm_matmul_fold_kernel,
+            spec=spec,
+            chunks=chunks,
+            eps=eps,
+            weight_hoisted=weight_hoisted,
         ),
         out_shape=(
             jax.ShapeDtypeStruct((m, nout), BF16),
@@ -932,6 +986,7 @@ def ar_add_norm_matmul(
     quant=False,
     fold=False,
     interpret=False,
+    weight_hoisted: bool = False,
 ):
     """`ar_add_norm` followed by the projection of its normalized rows on
     e4m3 w [h, nout] with channel scale s [nout], in one call: the weight
@@ -941,7 +996,9 @@ def ar_add_norm_matmul(
     over K can differ from XLA's. `fold` (bf16 rows only) contracts each
     all-gathered block as it lands (`_ar_add_norm_matmul_fold_kernel`)."""
     if fold and not quant:
-        return _fold_call(x, residual, norm_w, w, s, rank, n, eps, interpret)
+        return _fold_call(
+            x, residual, norm_w, w, s, rank, n, eps, interpret, weight_hoisted
+        )
     m, h = x.shape
     k, nout = w.shape
     info = pltpu.get_tpu_info()
@@ -965,7 +1022,12 @@ def ar_add_norm_matmul(
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(
         functools.partial(
-            _ar_add_norm_matmul_kernel, spec=spec, chunks=chunks, eps=eps, quant=quant
+            _ar_add_norm_matmul_kernel,
+            spec=spec,
+            chunks=chunks,
+            eps=eps,
+            quant=quant,
+            weight_hoisted=weight_hoisted,
         ),
         # The projection is written in VMEM for the small XLA ops reading it
         # (written to HBM, each read cost ~0.7 us, j-183ba7cf).
@@ -1019,6 +1081,15 @@ def reference_add_norm(x_reduced, residual, norm_w, eps: float):
     )
 
 
+def reference_norm(r, norm_w, eps: float):
+    """`reference_add_norm`'s normalized rows from its new residual r (bf16):
+    the same expression on the same r, for an all-reduce whose epilogue made
+    r (kernels/collectives/tp_all_reduce_rh.py `all_reduce_add_stats`)."""
+    rf = r.astype(F32)
+    var = jnp.mean(rf * rf, axis=1, keepdims=True)
+    return (rf * lax.rsqrt(var + eps) * _gemma(norm_w.reshape(1, -1))).astype(BF16)
+
+
 def quantize_rows(v):
     """`ar_add_norm`'s e4m3 rows and scales, in XLA."""
     return _quantize(v)
@@ -1026,7 +1097,7 @@ def quantize_rows(v):
 
 def e4m3_rows_matmul(q, row_scale, w, s):
     """``q * row_scale`` (e4m3 rows, f32 scales) times e4m3 w with channel
-    scale s, e4m3 x e4m3 with f32 accumulation (models/minimax_m3/quant.py
+    scale s, e4m3 x e4m3 with f32 accumulation (models/minimax_m3/experimental/quant.py
     `_e4m3_rows_matmul`): bf16. At decode rows XLA runs it on the fp8 MXU
     path, 1.7-3.5 us faster than converting the weight to bf16 inside the
     dot's fusion (probe j-86f817ac)."""

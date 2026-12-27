@@ -29,6 +29,83 @@ import vllm_torchtpu.envs as envs
 INVALID_TOKEN_ID = -1
 
 
+class SpecTokensPerStepStats:
+    """Debug: emitted tokens per verify row (accepted drafts + 1), bucketed by
+    the step's live row count and by the row's position in the batch, logged
+    every ``every`` steps (additional-config ``spec_al_debug_every``; 0 = off).
+    Acceptance must not depend on either; a trend is a correctness bug."""
+
+    every = 0
+    _BUCKETS = (8, 16, 32, 48, 64, 96, 128, 256, 1 << 30)
+
+    _POS_BUCKETS = (16, 64, 256, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 1 << 30)
+
+    def __init__(self) -> None:
+        self.steps = 0
+        self.by_rows: dict[int, list[float]] = {}
+        self.by_pos: dict[int, list[float]] = {}
+        # By the request's decoded tokens so far and by its context length.
+        self.by_out: dict[int, list[float]] = {}
+        self.by_ctx: dict[int, list[float]] = {}
+        # By distance from the last live row (0 = next to the padding rows).
+        self.by_tail: dict[int, list[float]] = {}
+
+    @classmethod
+    def _bucket(cls, n: int) -> int:
+        return next(b for b in cls._BUCKETS if n <= b)
+
+    @staticmethod
+    def _add(d: dict[int, list[float]], key: int, n: int) -> None:
+        e = d.setdefault(key, [0.0, 0])
+        e[0] += n
+        e[1] += 1
+
+    def observe(
+        self,
+        gen_lens: list[int],
+        discarded: list[int],
+        out_pos=None,
+        ctx_len=None,
+    ) -> None:
+        skip = set(discarded)
+        live = [(i, n) for i, n in enumerate(gen_lens) if i not in skip and n > 0]
+        if not live:
+            return
+        rb = self._bucket(len(live))
+        pb = lambda x: next(b for b in self._POS_BUCKETS if x <= b)  # noqa: E731
+        for pos, (i, n) in enumerate(live):
+            self._add(self.by_rows, rb, n)
+            self._add(self.by_pos, self._bucket(i + 1), n)
+            self._add(self.by_tail, self._bucket(len(gen_lens) - i), n)
+            if out_pos is not None and i < len(out_pos):
+                self._add(self.by_out, pb(int(out_pos[i])), n)
+            if ctx_len is not None and i < len(ctx_len):
+                self._add(self.by_ctx, pb(int(ctx_len[i])), n)
+        self.steps += 1
+        if self.steps % self.every == 0:
+            from vllm_torchtpu.logger import init_logger
+
+            fmt = lambda d: " ".join(  # noqa: E731
+                f"<={k}:{v[0] / v[1]:.3f}(n={v[1]})" for k, v in sorted(d.items())
+            )
+            # Cumulative since start: the last line covers the whole run, so a
+            # truncated log tail still holds it.
+            init_logger(__name__).warning(
+                "SPEC_AL_DEBUG steps=%d tokens/row by live rows: %s | by row position: %s"
+                " | by decoded tokens: %s | by context: %s"
+                " | by rows from the batch end (1 = last batch row): %s",
+                self.steps,
+                fmt(self.by_rows),
+                fmt(self.by_pos),
+                fmt(self.by_out),
+                fmt(self.by_ctx),
+                fmt(self.by_tail),
+            )
+
+
+SPEC_AL_STATS = SpecTokensPerStepStats()
+
+
 @dataclass
 class SpecLogprobsChunk:
     """One chunk's logprobs in a spec-decode step, one row per logits row.
@@ -156,6 +233,10 @@ class AsyncTPUCopyState:
     # that lets get_output() leave the wait to the runner thread.
     handoff: TokenCopyHandoff | None = None
     step: int = 0
+    # TPU_HOST_ASYNC_PARSE_ONCE: (valid rows, gen lens) of the sampled ids,
+    # parsed once after wait() and shared by get_output() and
+    # _modify_prev_results().
+    _parsed_valid_tokens: tuple[list[list[int]], list[int]] | None = None
 
     @classmethod
     def from_device_chunks(
@@ -221,6 +302,37 @@ class AsyncTPUCopyState:
                 self._sampled_token_ids_cpu = torch.cat(trimmed, dim=0)
         return self._sampled_token_ids_cpu
 
+    def parse_valid_token_ids(
+        self, limit: int | None = None
+    ) -> tuple[list[list[int]], list[int]]:
+        """(valid token rows, gen lens) of `sampled_token_ids_cpu`, cached
+        (TPU_HOST_ASYNC_PARSE_ONCE). The same lists as the torch path: a
+        single tolist() and list comprehension instead of ne/sum/index/split/
+        tolist run twice. Returns fresh row lists (callers clear discarded
+        rows)."""
+        parsed = self._parsed_valid_tokens
+        if parsed is None:
+            selected = self.sampled_token_ids_cpu
+            if selected.numel() == 0:
+                parsed = ([], [])
+            else:
+                if selected.dim() == 1:
+                    selected = selected.unsqueeze(-1)
+                raw_rows = selected.tolist()
+                if selected.shape[-1] == 1:
+                    rows = raw_rows
+                    gen_lens = [1] * len(rows)
+                else:
+                    invalid = INVALID_TOKEN_ID
+                    rows = [[t for t in row if t != invalid] for row in raw_rows]
+                    gen_lens = [len(r) for r in rows]
+                parsed = (rows, gen_lens)
+            self._parsed_valid_tokens = parsed
+        rows, gen_lens = parsed
+        if limit is not None and limit < len(rows):
+            rows, gen_lens = rows[:limit], gen_lens[:limit]
+        return [list(r) for r in rows], list(gen_lens)
+
 
 @dataclass
 class AsyncPreResults:
@@ -277,7 +389,22 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
             selected_token_ids = selected_token_ids.unsqueeze(-1)
 
         max_gen_len = selected_token_ids.shape[-1]
-        if max_gen_len == 1:
+        if envs.TPU_HOST_ASYNC_PARSE_ONCE:
+            valid_sampled_token_ids, gen_lens = self.copy_state.parse_valid_token_ids()
+            if max_gen_len > 1 and self.copy_state.spec_logprobs:
+                self._model_runner_output.logprobs = spec_logprobs_lists(
+                    self.copy_state.spec_logprobs, gen_lens
+                )
+            for i in self.discard_sampled_tokens_req_indices:
+                valid_sampled_token_ids[i].clear()
+            if max_gen_len > 1 and SpecTokensPerStepStats.every > 0:
+                SPEC_AL_STATS.observe(
+                    gen_lens,
+                    self.discard_sampled_tokens_req_indices,
+                    getattr(self, "al_debug_out_pos", None),
+                    getattr(self, "al_debug_ctx_len", None),
+                )
+        elif max_gen_len == 1:
             valid_sampled_token_ids = selected_token_ids.tolist()
             for i in self.discard_sampled_tokens_req_indices:
                 valid_sampled_token_ids[i].clear()
@@ -293,6 +420,13 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
                 )
             for i in self.discard_sampled_tokens_req_indices:
                 valid_sampled_token_ids[i].clear()
+            if SpecTokensPerStepStats.every > 0:
+                SPEC_AL_STATS.observe(
+                    gen_lens,
+                    self.discard_sampled_tokens_req_indices,
+                    getattr(self, "al_debug_out_pos", None),
+                    getattr(self, "al_debug_ctx_len", None),
+                )
 
         self._model_runner_output.sampled_token_ids = valid_sampled_token_ids
         return self._model_runner_output
@@ -556,3 +690,27 @@ def compute_num_rejected(
     num_reqs = num_draft.shape[0]
     num_valid = (next_tokens[:num_reqs] != INVALID_TOKEN_ID).sum(dim=1)
     return (num_draft - num_valid + 1).clamp(min=0).to(torch.int32)
+
+
+def _subtract_packed_impl(
+    packed: torch.Tensor, num_rejected: torch.Tensor, num_tokens: int, num_reqs: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """TPU_HOST_PACK_PREP_UPLOAD: split ``packed`` = [input_ids (T) | positions
+    (T) | seq_lens (R) | seq_lens subtract indices (R) | positions subtract
+    indices (T)] and apply `subtract_num_rejected_tokens`. Returns
+    (input_ids, seq_lens, positions)."""
+    t, r = num_tokens, num_reqs
+    input_ids = packed[:t].clone()
+    positions = packed[t : 2 * t]
+    seq_lens = packed[2 * t : 2 * t + r]
+    seq_idx = packed[2 * t + r : 2 * t + 2 * r]
+    pos_idx = packed[2 * t + 2 * r : 3 * t + 2 * r]
+    seq_lens, positions = subtract_num_rejected_tokens(
+        seq_lens, positions, num_rejected, seq_idx, pos_idx
+    )
+    return input_ids, seq_lens, positions
+
+
+subtract_packed = torch.compile(backend="tpu", fullgraph=True, dynamic=False)(
+    _subtract_packed_impl
+)

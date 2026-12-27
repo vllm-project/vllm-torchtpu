@@ -406,3 +406,22 @@ def test_deferred_falls_back_when_cache_disabled_or_host_unknown(
     calls_nocache, _, _ = _compile_deferred(monkeypatch, 1, disable_cache=True)
     assert all(wait == 0.0 for _, wait in calls_nocache[:9])
     assert sorted(end for end, _ in calls_nocache[:9]) == SIZES
+
+
+def test_pipeline_stages_compile_alone(compile_all_ranges, monkeypatch):
+    """PP8 x TP1 on one host: each stage traces its own layers, so no stage
+    replays another's artifact. Splitting the ranges across the stages made
+    every range a rank did not own wait TPU_PRECOMPILE_PEER_WAIT_S (600 s per
+    range, past the 3 h health deadline) before compiling it anyway."""
+    monkeypatch.setattr(
+        parallel_state, "get_pp_group", lambda: SimpleNamespace(world_size=8)
+    )
+    _assert_opted_out(compile_all_ranges, monkeypatch, range(8), ranks_per_host=8)
+
+
+def test_pipeline_size_one_still_splits(compile_all_ranges, monkeypatch):
+    monkeypatch.setattr(
+        parallel_state, "get_pp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    calls = _compile(compile_all_ranges, monkeypatch, 0)
+    assert _owned(calls) == [4096]

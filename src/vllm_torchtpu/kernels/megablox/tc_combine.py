@@ -65,7 +65,11 @@ def max_tiles(token_block: int, topk: int, num_experts: int) -> int:
     return -(-tiles // _TILES_PER_CHUNK) * _TILES_PER_CHUNK
 
 
-def supported(num_tokens: int, hidden: int, topk: int, num_experts: int, dtype) -> bool:
+def shapes_supported(
+    num_tokens: int, hidden: int, topk: int, num_experts: int, dtype
+) -> bool:
+    """`supported` without its VMEM budget (kernels that hold other blocks
+    of the same tiles price their own)."""
     if dtype != jnp.bfloat16 or hidden % 128 or num_tokens % TOKEN_BLOCK:
         return False
     # Lane-dense route blocks of >= 8 tokens per 128 lanes (top-1..16 dividing
@@ -73,8 +77,13 @@ def supported(num_tokens: int, hidden: int, topk: int, num_experts: int, dtype) 
     if topk > 16 or 128 % topk or TOKEN_BLOCK * topk % 128:
         return False
     tiles = max_tiles(TOKEN_BLOCK, topk, num_experts)
-    if tiles * TILE_ROWS >= 2**14:  # buffer rows pass the MXU as 2 x 7 bits
+    return tiles * TILE_ROWS < 2**14  # buffer rows pass the MXU as 2 x 7 bits
+
+
+def supported(num_tokens: int, hidden: int, topk: int, num_experts: int, dtype) -> bool:
+    if not shapes_supported(num_tokens, hidden, topk, num_experts, dtype):
         return False
+    tiles = max_tiles(TOKEN_BLOCK, topk, num_experts)
     vmem = (
         2 * tiles * TILE_ROWS * hidden * 2  # double-buffered tiles
         + TOKEN_BLOCK * hidden * 4  # f32 accumulator
@@ -492,7 +501,9 @@ def _kernel(
         output_pass(lambda cols: acc[:, cols])
 
 
-@functools.partial(jax.jit, static_argnames=("topk", "fallback", "interpret"))
+@functools.partial(
+    jax.jit, static_argnames=("topk", "fallback", "col_block", "interpret")
+)
 def tc_combine(
     x: jax.Array,
     pos: jax.Array,
@@ -502,6 +513,7 @@ def tc_combine(
     *,
     topk: int,
     fallback: bool = True,
+    col_block: tuple[int, int] = (0, 1),
     interpret=False,
 ) -> jax.Array:
     """out[t] = sum_j where(valid, weights * x[pos], 0) over j < topk, f32
@@ -515,9 +527,10 @@ def tc_combine(
     ``fallback=False`` drops the gather fallback for rows out of token order
     (a caller whose routes come from a stable sort by expert never takes
     it): the plain kernel call lets XLA overlap an async collective with it,
-    which it does not across the conditional."""
+    which it does not across the conditional. ``col_block`` as
+    `tc_combine_shared`'s."""
     return _tc_combine(
-        x, pos, weights, valid, group_sizes, None, topk, interpret, fallback
+        x, pos, weights, valid, group_sizes, None, topk, interpret, fallback, col_block
     )
 
 

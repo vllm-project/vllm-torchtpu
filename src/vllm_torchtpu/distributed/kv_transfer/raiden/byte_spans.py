@@ -597,6 +597,84 @@ def lower_glm_dcp_row_spans(
     )
 
 
+def lower_head_major_dcp_spans(
+    *,
+    tag: str,
+    num_tokens: int,
+    page_tokens: int,
+    live_bytes_per_block: int,
+    num_heads: int,
+    block_ids: Sequence[int],
+    dst_dcp_size: int,
+    dst_head_ranks: int,
+) -> PoolSpanRegistration:
+    """Lower a head-major cache holding every token and all ``num_heads``
+    heads (page ``b``: head ``h``'s tokens of block ``b`` at chunk ``h``) to
+    a destination sharding heads and tokens over DCP (`cp_draft_attention`):
+    head ``h`` on ranks ``h * dst_head_ranks ..``, global block ``b`` on its
+    rank ``b % dst_head_ranks`` at block slot ``(b % dcp) // dst_head_ranks``
+    of the page of logical block ``b // dcp``. A destination page holds
+    ``dcp // dst_head_ranks == num_heads`` block chunks of one head, the
+    bytes of a source page, so every chunk is one span into the destination
+    rank's request-global byte space (``dst_space_version=1``). As in
+    `lower_glm_dcp_row_spans` every rank receives whole logical blocks: past
+    the last source page the last page repeats into slots past the tokens.
+    """
+    if not tag:
+        raise ValueError("pool tag must not be empty")
+    if num_tokens <= 0 or page_tokens <= 0:
+        raise ValueError("num_tokens and page_tokens must be positive")
+    if num_heads <= 0 or live_bytes_per_block % num_heads:
+        raise ValueError(
+            f"{num_heads} heads do not split a {live_bytes_per_block}-byte page"
+        )
+    if dst_head_ranks <= 0 or dst_dcp_size % dst_head_ranks:
+        raise ValueError(
+            f"dst_head_ranks={dst_head_ranks} must divide dst_dcp={dst_dcp_size}"
+        )
+    if dst_dcp_size // dst_head_ranks != num_heads:
+        raise ValueError(
+            "a destination page must hold one block per source head: "
+            f"dcp={dst_dcp_size} // head_ranks={dst_head_ranks} != "
+            f"heads={num_heads}"
+        )
+    num_pages = (num_tokens + page_tokens - 1) // page_tokens
+    if len(block_ids) != num_pages:
+        raise ValueError(
+            "block_ids must cover the complete request page set: "
+            f"got {len(block_ids)}, expected {num_pages} for "
+            f"{num_tokens} tokens at {page_tokens} per page"
+        )
+    chunk_bytes = live_bytes_per_block // num_heads
+    logical_blocks = (num_pages + dst_dcp_size - 1) // dst_dcp_size
+    spans = []
+    for block in range(logical_blocks * dst_dcp_size):
+        src_page = min(block, num_pages - 1)
+        slot = (
+            block // dst_dcp_size * num_heads
+            + block % dst_dcp_size // dst_head_ranks
+        )
+        for head in range(num_heads):
+            unit = head * dst_head_ranks + block % dst_head_ranks
+            spans.append(
+                PoolByteSpan(
+                    src_block_ordinal=src_page,
+                    src_offset_bytes=head * chunk_bytes,
+                    dst_block_index=0,
+                    dst_offset_bytes=slot * chunk_bytes,
+                    size_bytes=chunk_bytes,
+                    dst_unit_ordinal=unit if dst_dcp_size > 1 else None,
+                )
+            )
+    return PoolSpanRegistration(
+        tag=tag,
+        block_ids=tuple(int(block_id) for block_id in block_ids),
+        spans=tuple(spans),
+        declared_bytes=len(spans) * chunk_bytes,
+        dst_space_version=1,
+    )
+
+
 def lower_symmetric_identity_spans(
     *,
     tag: str,
@@ -655,6 +733,343 @@ def lower_symmetric_identity_spans(
         declared_bytes=num_pages * live_bytes_per_block,
         dst_space_version=1,
     )
+
+
+def lower_request_owned_spans(
+    *,
+    tag: str,
+    num_tokens: int,
+    page_tokens: int,
+    dcp_size: int,
+    transfer_rank: int,
+    owner_unit: int,
+    live_bytes_per_block: int,
+    block_ids: Sequence[int],
+) -> PoolSpanRegistration:
+    """Lower one DCP producer rank's whole pages to a request-owned destination.
+
+    The producer runs DCP ``dcp_size``: its rank ``transfer_rank`` holds the
+    request's 128-token pages ``c`` with ``c % dcp_size == transfer_rank``, its
+    local page ``j`` being page ``c = j * dcp_size + transfer_rank``. The
+    destination keeps every page of the request on one unit, ``owner_unit``
+    (MiniMax-M3 decode_dp_attention: one scheduler block per page), so page
+    ``c`` lands at offset ``c * live_bytes_per_block`` of the owner's
+    request-global byte space (``dst_space_version=1``); the other units get
+    no span of this request.
+    """
+    if not tag:
+        raise ValueError("pool tag must not be empty")
+    if num_tokens <= 0 or page_tokens <= 0 or live_bytes_per_block <= 0:
+        raise ValueError("num_tokens, page_tokens, live_bytes_per_block must be positive")
+    if dcp_size <= 0 or not 0 <= transfer_rank < dcp_size:
+        raise ValueError(f"transfer_rank={transfer_rank} outside dcp_size={dcp_size}")
+    if owner_unit < 0:
+        raise ValueError(f"owner_unit must be >= 0, got {owner_unit}")
+    pages = (num_tokens + page_tokens - 1) // page_tokens
+    local_pages = (pages - transfer_rank + dcp_size - 1) // dcp_size
+    scheduler_blocks = (num_tokens + page_tokens * dcp_size - 1) // (page_tokens * dcp_size)
+    if len(block_ids) != scheduler_blocks:
+        raise ValueError(
+            "block_ids must cover the producer's scheduler blocks: got "
+            f"{len(block_ids)}, expected {scheduler_blocks}"
+        )
+    spans = tuple(
+        PoolByteSpan(
+            src_block_ordinal=j,
+            src_offset_bytes=0,
+            dst_block_index=0,
+            dst_offset_bytes=(j * dcp_size + transfer_rank) * live_bytes_per_block,
+            size_bytes=live_bytes_per_block,
+            dst_unit_ordinal=owner_unit,
+        )
+        for j in range(local_pages)
+    )
+    return PoolSpanRegistration(
+        tag=tag,
+        block_ids=tuple(int(b) for b in block_ids),
+        spans=spans,
+        declared_bytes=local_pages * live_bytes_per_block,
+        dst_space_version=1,
+    )
+
+
+def lower_request_owned_draft_spans(
+    *,
+    tag: str,
+    num_tokens: int,
+    page_tokens: int,
+    src_dcp_size: int,
+    transfer_rank: int,
+    head_ranks: int,
+    split: int,
+    live_bytes_per_block: int,
+    block_ids: Sequence[int],
+    unit_base: int,
+) -> PoolSpanRegistration:
+    """Lower a DCP producer rank's DSpark draft pages (`cp_draft_attention`)
+    to a request-owned decode's tensor-parallel split draft KV.
+
+    Producer: DCP ``src_dcp_size``, ``head_ranks`` ranks per draft KV head;
+    rank ``h * head_ranks + j`` holds head ``h`` of the 128-token blocks
+    ``b`` with ``b % head_ranks == j``, block ``b`` at slot
+    ``(b % dcp) // head_ranks`` of the page of scheduler block ``b // dcp``
+    (each slot one block of one head, token-heads in position order).
+
+    Decode (`dflash.draft_kv_tp_split`, DCP 1): every rank keeps every engine
+    block id; engine block ``b`` is ``split`` sub-blocks of
+    ``page_tokens // split`` tokens, sub-block ``k`` of head ``h`` on rank
+    ``h * head_ranks + k % head_ranks`` at slot ``k // head_ranks`` of that
+    rank's page ``b``. So each source block slot ships as ``split`` chunks
+    to absolute head units ``unit_base + h * head_ranks + k % head_ranks``
+    at offset ``b * dst_page + (k // head_ranks) * chunk`` of the unit's
+    request-global byte space (``dst_space_version=1``; the destination
+    pages are the engine block ids, ``dst_page = chunk * split //
+    head_ranks``). As elsewhere, slots past the last token ship whole.
+    """
+    if not tag:
+        raise ValueError("pool tag must not be empty")
+    if num_tokens <= 0 or page_tokens <= 0 or live_bytes_per_block <= 0:
+        raise ValueError("num_tokens, page_tokens, live_bytes_per_block must be positive")
+    if head_ranks <= 0 or src_dcp_size % head_ranks:
+        raise ValueError(
+            f"head_ranks={head_ranks} must divide src_dcp_size={src_dcp_size}"
+        )
+    if not 0 <= transfer_rank < src_dcp_size:
+        raise ValueError(
+            f"transfer_rank={transfer_rank} outside src_dcp_size={src_dcp_size}"
+        )
+    if split <= 0 or split % head_ranks or page_tokens % split:
+        raise ValueError(
+            f"split={split} must be a multiple of head_ranks={head_ranks} "
+            f"dividing page_tokens={page_tokens}"
+        )
+    if unit_base < 0:
+        raise ValueError(f"unit_base must be >= 0, got {unit_base}")
+    slots = src_dcp_size // head_ranks
+    if live_bytes_per_block % (slots * split):
+        raise ValueError(
+            f"a {live_bytes_per_block}-byte draft page is not {slots} slots of "
+            f"{split} chunks"
+        )
+    slot_bytes = live_bytes_per_block // slots
+    chunk = slot_bytes // split
+    dst_page = chunk * (split // head_ranks)
+    pages = (num_tokens + page_tokens - 1) // page_tokens
+    scheduler_blocks = (num_tokens + page_tokens * src_dcp_size - 1) // (
+        page_tokens * src_dcp_size
+    )
+    if len(block_ids) != scheduler_blocks:
+        raise ValueError(
+            "block_ids must cover the producer's scheduler blocks: got "
+            f"{len(block_ids)}, expected {scheduler_blocks}"
+        )
+    head, parity = divmod(transfer_rank, head_ranks)
+    spans = []
+    for ordinal in range(scheduler_blocks):
+        for slot in range(slots):
+            block = ordinal * src_dcp_size + slot * head_ranks + parity
+            if block >= pages:
+                continue
+            for k in range(split):
+                spans.append(
+                    PoolByteSpan(
+                        src_block_ordinal=ordinal,
+                        src_offset_bytes=slot * slot_bytes + k * chunk,
+                        dst_block_index=0,
+                        dst_offset_bytes=block * dst_page + k // head_ranks * chunk,
+                        size_bytes=chunk,
+                        dst_unit_ordinal=unit_base + head * head_ranks + k % head_ranks,
+                    )
+                )
+    return PoolSpanRegistration(
+        tag=tag,
+        block_ids=tuple(int(b) for b in block_ids),
+        spans=tuple(spans),
+        declared_bytes=len(spans) * chunk,
+        dst_space_version=1,
+    )
+
+
+def lower_request_owned_head_major_draft_spans(
+    *,
+    tag: str,
+    num_tokens: int,
+    page_tokens: int,
+    num_heads: int,
+    head_ranks: int,
+    split: int,
+    live_bytes_per_block: int,
+    block_ids: Sequence[int],
+    unit_base: int,
+) -> PoolSpanRegistration:
+    """Lower a pipeline stage's head-major DSpark draft pages
+    (pp_draft_kv_head_major) to a request-owned decode's tensor-parallel
+    split draft KV.
+
+    Producer: one stage holding every token and all ``num_heads`` draft KV
+    heads, page ``b`` (one 128-token block, one scheduler block) holding
+    head ``h``'s tokens at chunk ``h`` -- the bytes of a
+    `cp_draft_attention` slot (one block of one head), as
+    `lower_head_major_dcp_spans` ships them.
+
+    Decode: as `lower_request_owned_draft_spans`: engine block ``b`` is
+    ``split`` sub-blocks; sub-block ``k`` of head ``h`` goes to absolute
+    head unit ``unit_base + h * head_ranks + k % head_ranks`` at offset
+    ``b * dst_page + (k // head_ranks) * chunk`` of the unit's
+    request-global byte space (``dst_space_version=1``), ``chunk`` being
+    the sub-block's bytes and ``dst_page = chunk * split // head_ranks``.
+    """
+    if not tag:
+        raise ValueError("pool tag must not be empty")
+    if num_tokens <= 0 or page_tokens <= 0 or live_bytes_per_block <= 0:
+        raise ValueError("num_tokens, page_tokens, live_bytes_per_block must be positive")
+    if num_heads <= 0 or head_ranks <= 0:
+        raise ValueError(
+            f"num_heads={num_heads} and head_ranks={head_ranks} must be positive"
+        )
+    if split <= 0 or split % head_ranks or page_tokens % split:
+        raise ValueError(
+            f"split={split} must be a multiple of head_ranks={head_ranks} "
+            f"dividing page_tokens={page_tokens}"
+        )
+    if unit_base < 0:
+        raise ValueError(f"unit_base must be >= 0, got {unit_base}")
+    if live_bytes_per_block % (num_heads * split):
+        raise ValueError(
+            f"a {live_bytes_per_block}-byte draft page is not {num_heads} heads "
+            f"of {split} chunks"
+        )
+    head_bytes = live_bytes_per_block // num_heads
+    chunk = head_bytes // split
+    dst_page = chunk * (split // head_ranks)
+    pages = (num_tokens + page_tokens - 1) // page_tokens
+    if len(block_ids) != pages:
+        raise ValueError(
+            "block_ids must cover the complete request page set: got "
+            f"{len(block_ids)}, expected {pages}"
+        )
+    spans = [
+        PoolByteSpan(
+            src_block_ordinal=block,
+            src_offset_bytes=head * head_bytes + k * chunk,
+            dst_block_index=0,
+            dst_offset_bytes=block * dst_page + k // head_ranks * chunk,
+            size_bytes=chunk,
+            dst_unit_ordinal=unit_base + head * head_ranks + k % head_ranks,
+        )
+        for block in range(pages)
+        for head in range(num_heads)
+        for k in range(split)
+    ]
+    return PoolSpanRegistration(
+        tag=tag,
+        block_ids=tuple(int(b) for b in block_ids),
+        spans=tuple(spans),
+        declared_bytes=len(spans) * chunk,
+        dst_space_version=1,
+    )
+
+
+def lower_request_owned_packed_draft_spans(
+    *,
+    tag: str,
+    num_tokens: int,
+    page_tokens: int,
+    num_heads: int,
+    head_ranks: int,
+    split: int,
+    layers: int,
+    live_bytes_per_block: int,
+    block_ids: Sequence[int],
+    unit_base: int,
+) -> PoolSpanRegistration:
+    """`lower_request_owned_head_major_draft_spans` for every draft layer at
+    once (stage3_draft_packed, `raiden.draft_packed`).
+
+    Producer: a packed row per page of ``layers`` head-major draft pages,
+    ``live_bytes_per_block`` bytes in all, piece ``head * split + k`` of
+    layer ``l`` at piece slot ``(head * split + k) * layers + l``: the
+    ``layers`` pieces of one (head, sub-block) are one range of ``layers *
+    chunk`` bytes. Decode: a packed row of ``layers`` of the rank's draft
+    pages (``dst_page = layers * chunk * split // head_ranks``), its piece
+    ``j`` of layer ``l`` at piece slot ``j * layers + l``. Each (page, head,
+    k) ships as one span to absolute head unit ``unit_base + head *
+    head_ranks + k % head_ranks`` at offset ``b * dst_page + (k //
+    head_ranks) * layers * chunk`` of the unit's request-global byte space
+    (``dst_space_version=1``): ``layers`` times fewer spans, and destination
+    pages, than one registration per layer."""
+    if not tag:
+        raise ValueError("pool tag must not be empty")
+    if num_tokens <= 0 or page_tokens <= 0 or live_bytes_per_block <= 0:
+        raise ValueError("num_tokens, page_tokens, live_bytes_per_block must be positive")
+    if num_heads <= 0 or head_ranks <= 0 or layers <= 0:
+        raise ValueError(
+            f"num_heads={num_heads}, head_ranks={head_ranks} and layers={layers} "
+            "must be positive"
+        )
+    if split <= 0 or split % head_ranks or page_tokens % split:
+        raise ValueError(
+            f"split={split} must be a multiple of head_ranks={head_ranks} "
+            f"dividing page_tokens={page_tokens}"
+        )
+    if unit_base < 0:
+        raise ValueError(f"unit_base must be >= 0, got {unit_base}")
+    if live_bytes_per_block % (layers * num_heads * split):
+        raise ValueError(
+            f"a {live_bytes_per_block}-byte packed draft row is not {layers} "
+            f"layers of {num_heads} heads of {split} chunks"
+        )
+    chunk = live_bytes_per_block // (layers * num_heads * split)
+    piece = layers * chunk
+    dst_page = piece * (split // head_ranks)
+    pages = (num_tokens + page_tokens - 1) // page_tokens
+    if len(block_ids) != pages:
+        raise ValueError(
+            "block_ids must cover the complete request page set: got "
+            f"{len(block_ids)}, expected {pages}"
+        )
+    spans = [
+        PoolByteSpan(
+            src_block_ordinal=block,
+            src_offset_bytes=(head * split + k) * piece,
+            dst_block_index=0,
+            dst_offset_bytes=block * dst_page + k // head_ranks * piece,
+            size_bytes=piece,
+            dst_unit_ordinal=unit_base + head * head_ranks + k % head_ranks,
+        )
+        for block in range(pages)
+        for head in range(num_heads)
+        for k in range(split)
+    ]
+    return PoolSpanRegistration(
+        tag=tag,
+        block_ids=tuple(int(b) for b in block_ids),
+        spans=tuple(spans),
+        declared_bytes=len(spans) * piece,
+        dst_space_version=1,
+    )
+
+
+def request_owned_destination(
+    block_ids: Sequence[int], pages_per_rank: int
+) -> tuple[int, list[int]]:
+    """Owner unit and owner-local page ids of a request-owned destination's
+    blocks (`kv_rank_partitions`, core/partitioned_block_pool.py): engine
+    block ``b`` lives on rank ``b // pages_per_rank`` at local page
+    ``b % pages_per_rank``, and every block of a request is on one rank."""
+    if pages_per_rank <= 0:
+        raise ValueError(f"pages_per_rank must be positive, got {pages_per_rank}")
+    if not block_ids:
+        raise ValueError("a request-owned load needs at least one block")
+    owner = int(block_ids[0]) // pages_per_rank
+    base = owner * pages_per_rank
+    local = [int(b) - base for b in block_ids]
+    if any(not 0 <= page < pages_per_rank for page in local):
+        raise ValueError(
+            f"request blocks span several kv_rank_partitions (owner {owner}, "
+            f"{pages_per_rank} pages per rank): {list(block_ids)}"
+        )
+    return owner, local
 
 
 def tag_page_skip_bytes(
@@ -785,6 +1200,128 @@ def lower_dsv4_row_spans(
         tag=tag,
         block_ids=tuple(int(block_id) for block_id in block_ids),
         spans=spans,
+        declared_bytes=sum(span.size_bytes for span in spans),
+        dst_space_version=1,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class PackedRowSegment:
+    """``size_bytes`` of a source packed row at ``src_offset_bytes`` landing
+    at ``dst_offset_bytes`` of the destination packed row."""
+
+    src_offset_bytes: int
+    dst_offset_bytes: int
+    size_bytes: int
+
+
+def lower_packed_pipeline_spans(
+    *,
+    tag: str,
+    num_tokens: int,
+    page_tokens: int,
+    block_ids: Sequence[int],
+    dst_dcp_size: int,
+    dst_row_bytes: int,
+    segments: Sequence[PackedRowSegment],
+    draft_pages: Sequence[PackedRowSegment] = (),
+    draft_heads: int = 1,
+    draft_head_ranks: int = 1,
+) -> PoolSpanRegistration:
+    """Lower a pipeline stage's packed rows (one per 128-token page, its own
+    layers only) into a DCP destination's packed rows (every layer).
+
+    Page ``b`` lands on destination rank ``b % dst_dcp`` in packed row
+    ``b // dst_dcp`` (`lower_glm_dcp_row_spans` with whole-page interleave),
+    each ``segments`` entry one span. A head-major draft page in
+    ``draft_pages`` splits by head as in `lower_head_major_dcp_spans`: head
+    ``h`` of block ``b`` goes to rank ``h * head_ranks + b % head_ranks`` at
+    chunk ``(b % dcp) // head_ranks`` of that rank's draft page. Destination
+    offsets are request-global (``dst_space_version=1``), so a destination
+    prefix skip clips whole packed rows. As there, every rank receives whole
+    logical blocks: past the last page the last page repeats.
+    """
+    if not tag:
+        raise ValueError("pool tag must not be empty")
+    if num_tokens <= 0 or page_tokens <= 0:
+        raise ValueError("num_tokens and page_tokens must be positive")
+    if dst_dcp_size <= 0 or dst_row_bytes <= 0:
+        raise ValueError("dst_dcp_size and dst_row_bytes must be positive")
+    if not segments and not draft_pages:
+        raise ValueError("a packed pipeline stage needs at least one segment")
+    for seg in segments:
+        if (
+            seg.size_bytes <= 0
+            or seg.src_offset_bytes < 0
+            or seg.dst_offset_bytes < 0
+            or seg.dst_offset_bytes + seg.size_bytes > dst_row_bytes
+        ):
+            raise ValueError(f"segment {seg} outside a {dst_row_bytes}-byte row")
+    if draft_pages:
+        if draft_head_ranks <= 0 or dst_dcp_size % draft_head_ranks:
+            raise ValueError(
+                f"draft_head_ranks={draft_head_ranks} must divide "
+                f"dst_dcp={dst_dcp_size}"
+            )
+        if dst_dcp_size // draft_head_ranks != draft_heads:
+            raise ValueError(
+                "a destination draft page must hold one block per source head: "
+                f"dcp={dst_dcp_size} // head_ranks={draft_head_ranks} != "
+                f"heads={draft_heads}"
+            )
+        for page in draft_pages:
+            if page.size_bytes <= 0 or page.size_bytes % draft_heads:
+                raise ValueError(f"{draft_heads} heads do not split draft page {page}")
+            if page.dst_offset_bytes + page.size_bytes > dst_row_bytes:
+                raise ValueError(
+                    f"draft page {page} outside a {dst_row_bytes}-byte row"
+                )
+    num_pages = (num_tokens + page_tokens - 1) // page_tokens
+    if len(block_ids) != num_pages:
+        raise ValueError(
+            "block_ids must cover the complete request page set: "
+            f"got {len(block_ids)}, expected {num_pages} for "
+            f"{num_tokens} tokens at {page_tokens} per page"
+        )
+    logical_blocks = (num_pages + dst_dcp_size - 1) // dst_dcp_size
+    multi = dst_dcp_size > 1
+    spans: list[PoolByteSpan] = []
+    for block in range(logical_blocks * dst_dcp_size):
+        src_page = min(block, num_pages - 1)
+        row_base = block // dst_dcp_size * dst_row_bytes
+        unit = block % dst_dcp_size
+        for seg in segments:
+            spans.append(
+                PoolByteSpan(
+                    src_block_ordinal=src_page,
+                    src_offset_bytes=seg.src_offset_bytes,
+                    dst_block_index=0,
+                    dst_offset_bytes=row_base + seg.dst_offset_bytes,
+                    size_bytes=seg.size_bytes,
+                    dst_unit_ordinal=unit if multi else None,
+                )
+            )
+        chunk_slot = block % dst_dcp_size // draft_head_ranks
+        for page in draft_pages:
+            chunk = page.size_bytes // draft_heads
+            for head in range(draft_heads):
+                head_unit = head * draft_head_ranks + block % draft_head_ranks
+                spans.append(
+                    PoolByteSpan(
+                        src_block_ordinal=src_page,
+                        src_offset_bytes=page.src_offset_bytes + head * chunk,
+                        dst_block_index=0,
+                        dst_offset_bytes=(
+                            row_base + page.dst_offset_bytes + chunk_slot * chunk
+                        ),
+                        size_bytes=chunk,
+                        dst_unit_ordinal=head_unit if multi else None,
+                    )
+                )
+    return PoolSpanRegistration(
+        tag=tag,
+        block_ids=tuple(int(block_id) for block_id in block_ids),
+        spans=tuple(spans),
         declared_bytes=sum(span.size_bytes for span in spans),
         dst_space_version=1,
     )

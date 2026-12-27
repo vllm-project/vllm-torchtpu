@@ -236,17 +236,20 @@ def _verify_runner(step, synthetic, vocab):
         _sampler_applies_topk_topp=lambda: True,
         _sampler_applies_top_k=lambda: True,
         _note_sampler_variant=lambda *a: None,
+        _note_real_verify_variant=lambda *a: None,
     )
     for name in (
         "_build_padded_sampling_params",
         "_padded_sampling_params",
         "_greedy_sample",
         "_plan_synthetic_verify",
+        "_verify_draft_probs",
         "_sample_synthetic_verify",
         "_get_synthetic_rng_counter",
         "_log_spec_glue_once",
         "spec_gather_bonus_and_target_logits",
         "spec_bonus_and_target_logits",
+        "_verify_draft_probs",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     return runner
@@ -423,6 +426,7 @@ def test_uniform_draw_matches_off_path_stream():
 
 class _Sampler:
     synthetic_mode = False
+    verify_row_split = None
 
     def __init__(self):
         self.calls: list[tuple[int, int]] = []
@@ -449,7 +453,9 @@ def _sweep_runner(conc, coarse):
         sample_from_logits_func=lambda *a, **k: torch.zeros((a[0].shape[0], 1)),
     )
     for name in ("_spec_verify_bucket_reachable", "_build_padded_sampling_params",
-                 "_padded_sampling_params", "_greedy_sample"):  # fmt: skip
+                 "_padded_sampling_params", "_greedy_sample",
+                 "_warm_sampler_variant_names", "_warm_sampler_variants",
+                 "_keyed_real_verify", "_real_verify_variants"):  # fmt: skip
         if hasattr(TPUModelRunner, name):
             setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     return runner

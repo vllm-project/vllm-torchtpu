@@ -15,7 +15,7 @@
 
 A decode-step stand-in with the MiniMax cache-write pattern: `layers` layers,
 each writing a kv cache and an index cache through a functional op followed by
-`cache.copy_(new)` (as models/minimax_m3/ops/msa.py does), compiled with
+`cache.copy_(new)` (as models/minimax_m3/experimental/ops/msa.py does), compiled with
 torch.compile(backend="tpu"). For one mode (0 = torch_tpu default, 1 = keep
 mutations in graph, 2 = keep + donate the written placeholders) it reports:
   - correct: caches and outputs after `steps` calls bitwise equal to eager TPU;

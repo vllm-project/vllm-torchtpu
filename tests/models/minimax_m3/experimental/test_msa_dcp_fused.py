@@ -1,0 +1,297 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""The fused DCP-2 decode attention call (`msa_dcp_fused`,
+dcp_fused_decode_max_tokens) against the unfused
+`msa_dcp.attend_and_merge`, in Pallas interpret mode on a 2-device CPU
+platform (a subprocess: the device count is fixed at JAX start-up): bit for
+bit at 8/16/32/128 decode rows (8 verify rows per request, contexts past the
+top-k so the selection is exercised, a short request, padding rows), for fp8
+caches (c4 / c16) and 4-bit caches; a positive control (the partner's
+candidates matter); the eligibility rule; and deviceless tpu7x compiles at
+the served shapes."""
+
+import os
+import subprocess
+import sys
+
+import pytest
+
+from vllm_torchtpu.models.minimax_m3.experimental import plan as model_plan
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import msa_dcp_fused
+
+ROOT = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+)
+
+_WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dcp_fused_spmd.py")
+
+
+def _run(*argv, devices=2, timeout=3000):
+    env = dict(
+        os.environ,
+        JAX_PLATFORMS="cpu",
+        XLA_FLAGS=f"--xla_force_host_platform_device_count={devices}",
+        PYTHONPATH=f"{ROOT}:{ROOT}/src",
+    )
+    res = subprocess.run(
+        [sys.executable, _WORKER, *argv],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    assert res.returncode == 0 and "OK" in res.stdout, res.stderr[-4000:]
+
+
+@pytest.mark.parametrize(
+    "kind,ctx,pad,control",
+    [
+        ("fp8", "5000", 0, "1"),  # T 8 (c4: one request)
+        ("fp8", "6000,2600", 0, "0"),  # T 16 (c16: two requests)
+        ("fp8", "5000,3000,700", 8, "0"),  # T 32: a short request, a padding tile
+        ("fp4", "6000,2600", 0, "1"),  # 4-bit caches (c48 layout), T 16
+        ("fp4", "5000,3000,700", 8, "0"),
+    ],
+)
+def test_fused_matches_unfused_bitwise(kind, ctx, pad, control):
+    _run(kind, ctx, str(pad), control)
+
+
+@pytest.mark.parametrize("kind", ["fp8", "fp4"])
+def test_fused_matches_unfused_bitwise_max_free(kind):
+    """With the max-free softmax (msa_max_free) the fused call
+    still matches the unfused one bit for bit (both run the same body)."""
+    _run(kind, "5000,3000,700", "8", "0", "maxfree")
+
+
+def test_fused_matches_unfused_bitwise_shared_scale_page():
+    """kv4_shared_scales: with the layer's K/V scales at rows
+    6 / 7 of a scale page shared with three layers, the fused call matches
+    the unfused one over the layer's own page bit for bit."""
+    _run("fp4", "5000,3000,700", "8", "0", "shared")
+
+
+def test_fused_matches_unfused_bitwise_128_rows():
+    """16 requests (the c16 128-row bucket): 16 tiles, the work list's
+    bitonic unions (the unfused call's XLA work list)."""
+    ctx = ",".join(str(1500 + 300 * i) for i in range(16))
+    _run("fp8", ctx, "0", "0")
+
+
+def test_fused_matches_unfused_bitwise_wide_groups():
+    """17 requests, 4-bit (c48 decode past 128 rows): the unfused call's
+    32-page groups, attended in the same groups by the fused call."""
+    ctx = ",".join(str(1500 + 250 * i) for i in range(17))
+    _run("fp4", ctx, "0", "0")
+
+
+def test_fused_matches_unfused_bitwise_wide_groups_shared_max_free():
+    """The c48 combination: 17 requests past 128 rows on 4-bit caches, the
+    layer's scales on a shared scale page (kv4_shared_scales)
+    and the max-free softmax: the fused call matches the unfused one."""
+    ctx = ",".join(str(1500 + 250 * i) for i in range(17))
+    _run("fp4", ctx, "0", "0", "shared,maxfree")
+
+
+@pytest.mark.parametrize("kind,ctx", [("fp4", "5000,3000,700"), ("fp8", "6000,2600")])
+def test_fused_matches_unfused_bitwise_index_reuse(kind, ctx):
+    """dcp_fused_decode_reuse: selection "return" (Full layer:
+    output and merged selection) and "given" (Shared layer) match the
+    unfused attend+merge bit for bit."""
+    _run(kind, ctx, "8", "0", "reuse,maxfree")
+
+
+def test_fused_takes_index_split_parts():
+    """The index-split path's per-lane candidate lists (`msa_dcp.split_merge`'s
+    parts) merged in the fused "return" call: the same output, selection and
+    work list as the call over the merged candidates, bit for bit (11
+    requests and a padding tile: the 96-row step the split serves)."""
+    ctx = ",".join(str(1500 + 300 * i) for i in range(11))
+    _run("fp4", ctx, "8", "0", "reuse,maxfree,pps128,opt=rows+mt+rls+one,parts")
+
+
+def test_eligible():
+    e = msa_dcp_fused.eligible
+    assert e(8, 32, dcp=2, kv_heads=1)
+    assert e(32, 32, dcp=2, kv_heads=1)
+    assert not e(40, 32, dcp=2, kv_heads=1)  # over the switch
+    assert not e(12, 32, dcp=2, kv_heads=1)  # not whole 8-row tiles
+    assert not e(8, 0, dcp=2, kv_heads=1)  # off
+    assert not e(8, 32, dcp=4, kv_heads=1)
+    assert not e(8, 32, dcp=8, kv_heads=4)
+    assert not e(264, 512, dcp=2, kv_heads=1)  # past MAX_TOKENS
+    assert e(128, 512, dcp=2, kv_heads=1)
+    assert e(256, 512, dcp=2, kv_heads=1)  # c48 decode: 32-page groups
+
+
+def test_eligible_wide_groups_need_default_options(monkeypatch):
+    model_plan.pin_value("msa_decode_opt", "pps=16", monkeypatch)
+    assert msa_dcp_fused.eligible(128, 256, dcp=2, kv_heads=1)
+    assert not msa_dcp_fused.eligible(136, 256, dcp=2, kv_heads=1)
+
+
+@pytest.mark.parametrize(
+    "opt,ctx",
+    [
+        ("rows", "5000,3000,700"),  # T 32 with a padding tile: table rows streamed
+        ("pair", "6000,2600,4100,900"),  # T 32: two pairs
+        ("pair+rows", "6000,2600,4100,900"),
+        ("pair+rows", "5000"),  # T 8: one tile (singles path)
+        ("pair+rows", ",".join(str(1500 + 250 * i) for i in range(17))),  # 32-page groups
+        ("mt", "5000,3000,700"),  # transposed candidate merge, T 32 + padding tile
+        ("rows+mt", "5000,3000,700"),
+        ("pair+rows+mt", "6000,2600,4100,900"),
+        ("pair+rows+mt", "5000"),  # T 8
+        ("pair+rows+mt", ",".join(str(1500 + 250 * i) for i in range(17))),
+    ],
+)
+def test_fused_opt_matches_unfused_bitwise(opt, ctx):
+    """dcp_fused_decode_opt (rows / pair / pair+rows / mt) on the
+    c4 / c16 / c32 combination (4-bit, shared scale page, max-free + MXU
+    mask): bit for bit the unfused call's (so the default fused call's)."""
+    _run("fp4", ctx, "8" if "700" in ctx else "0", "0", "shared,maxfree,opt=" + opt)
+
+
+# Contexts whose tiles' rank unions hold 25-38 pages: tiles of two groups.
+_WIDE_UNIONS = "12000,9000,15000,7000"
+
+
+@pytest.mark.parametrize("ctx", ["6000,2600,4100,900", _WIDE_UNIONS])
+@pytest.mark.parametrize("pair", ["pair+", ""])
+def test_fused_opt_k16_levers_match_unfused_bitwise(ctx, pair):
+    """dcp_fused_decode_opt "rls" + "one" (the attention body's
+    u32 page read and one body per width, so the last group of a tile of
+    several runs at its own width), with and without "pair": still bit for
+    bit the unfused call's."""
+    _run("fp4", ctx, "0", "0", f"shared,maxfree,opt={pair}rows+mt+rls+one")
+
+
+@pytest.mark.parametrize(
+    "ctx,pad,opt",
+    [
+        (_WIDE_UNIONS, "0", "pair+rows+mt+rls+one+g32"),
+        ("12000,9000,15000", "8", "pair+rows+mt+rls+one+g32"),
+        ("12000,9000,15000", "8", "rows+mt+rls+one+pv1+g32"),  # served, no pairs
+    ],
+)
+def test_fused_opt_g32_close_to_unfused(ctx, pad, opt):
+    """"g32" (32-page groups): tiles of 25-32 pages run one group instead of
+    two, so the sums round differently; within bf16 rounding of the unfused
+    call, padding rows zero."""
+    _run("fp4", ctx, pad, "0", f"maxfree,close,opt={opt}")
+
+
+def test_fused_opt_pv1_close_to_unfused():
+    """"pv1" (p @ v one dot a page, chained in the MXU): f32 rounding apart,
+    within bf16 rounding of the unfused call."""
+    _run(
+        "fp4", _WIDE_UNIONS, "0", "0", "maxfree,close,opt=pair+rows+mt+rls+one+pv1+g32"
+    )
+
+
+def test_fused_opt_g32_bitwise_below_24_pages():
+    """With every union under 25 pages "g32" runs the same groups and widths:
+    bit for bit."""
+    _run("fp4", "5000,3000,4100,900", "0", "0", "shared,maxfree,opt=pair+rows+mt+g32")
+
+
+@pytest.mark.parametrize(
+    "ctx,modes",
+    [
+        ("6000,2600,4100,900", "shared,maxfree,pps128,opt=rows+mt+rls+one"),
+        (_WIDE_UNIONS, "shared,maxfree,pps128,opt=rows+mt+rls+one"),
+        # tiles of two requests: the page ids are not usable, table rows instead
+        ("6000,2600,4100,900", "shared,maxfree,pps128,rows=4/12/8/8,opt=rows+mt"),
+        ("5000,3000,700", "reuse,maxfree,pps128,opt=rows+mt+rls+one"),
+    ],
+)
+def test_fused_page_ids_match_unfused_bitwise(ctx, modes):
+    """With table rows a multiple of 128 entries (served: 4096) the fused
+    call looks up its pages from each tile's table row; still bit for bit
+    the unfused call's, and so is its table-row fallback."""
+    _run("fp4", ctx, "8" if "700" in ctx else "0", "0", modes)
+
+
+def test_fused_opt_rows_mutation_detected():
+    """A wrong page through the table-row ring changes the fused output: the
+    "rows" call really reads its pages through the ring."""
+    _run("fp4", "6000,2600,4100,900", "0", "0", "shared,maxfree,opt=pair+rows,mutrows")
+
+
+def test_fused_opt_parse():
+    assert msa_dcp_fused.fused_opt("") == frozenset()
+    assert msa_dcp_fused.fused_opt("pair+rows") == {"pair", "rows"}
+    assert msa_dcp_fused.fused_opt("pair+rows+mt") == {"pair", "rows", "mt"}
+    assert msa_dcp_fused.fused_opt("pair+rls+one+pv1+g32") == {
+        "pair", "rls", "one", "pv1", "g32"
+    }
+    with pytest.raises(ValueError):
+        msa_dcp_fused.fused_opt("bogus")
+
+
+@pytest.mark.parametrize("kind", ["fp8", "fp4"])
+@pytest.mark.parametrize("tokens", [8, 16, 32, 128, 160, 256])
+def test_compiles_for_tpu7x(kind, tokens):
+    """Mosaic lowers the fused call at the served shapes (TP 8: 8 query heads
+    per rank, top-16, 128-token blocks) within its 32 MiB VMEM limit."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    try:
+        topo = topologies.get_topology_desc("tpu7x:2x2x1", "tpu")
+    except Exception as e:  # no libtpu
+        pytest.skip(f"no deviceless tpu7x topology: {e}")
+    mesh = Mesh(np.array(topo.devices[:2]), ("dcp",))
+    hl, d, topk, pages, seqs, pps = 8, 128, 16, 4096, 32, 1024
+    sh, rep = P("dcp"), P()
+
+    def s(shape, dt, spec):
+        return jax.ShapeDtypeStruct(shape, dt, sharding=NamedSharding(mesh, spec))
+
+    fp4 = kind == "fp4"
+    kv = (
+        s((2 * pages, 16, 4, 2 * d), jnp.uint8, sh)
+        if fp4
+        else s((2 * pages, 32, 4, 2 * d), jnp.float8_e4m3fn, sh)
+    )
+    args = [
+        s((2,), jnp.int32, sh),
+        s((2 * hl, tokens, d), jnp.bfloat16, sh),
+        kv,
+        s((2 * tokens, 2 * topk), jnp.float32, sh),
+        s((seqs,), jnp.int32, rep),
+        s((seqs * pps,), jnp.int32, rep),
+        s((seqs + 1,), jnp.int32, rep),
+    ]
+    specs = (sh,) * 4 + (rep,) * 3
+    if fp4:
+        args += [s((2 * pages, 8, 128), jnp.float32, sh), s((d, d), jnp.bfloat16, rep)]
+        specs += (sh, rep)
+    f = jax.jit(
+        jax.shard_map(
+            lambda *a: msa_dcp_fused.fused_attend_and_merge(
+                *a, axis="dcp", dcp=2, sm_scale=d**-0.5, topk=topk
+            ),
+            mesh=mesh,
+            in_specs=specs,
+            out_specs=sh,
+            check_vma=False,
+        )
+    )
+    assert "minimax_m3_msa_dcp_fused_decode" in f.lower(*args).compile().as_text()

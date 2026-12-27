@@ -92,7 +92,15 @@ def _get_op(
     op = _ops.get(key)
     if op is not None:
         return op
-    kw = dict(topk=topk, scale=scale, ep=ep, local=local, slots=slots, groups=groups)
+    kw = dict(
+        topk=topk,
+        scale=scale,
+        ep=ep,
+        local=local,
+        slots=slots,
+        groups=groups,
+        cost=moe_redundant.assign_cost(),
+    )
 
     def fold(start: jax.Array) -> dict:
         return dict(experts_start=start) if groups else {}

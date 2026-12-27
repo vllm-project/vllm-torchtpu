@@ -28,6 +28,69 @@ def _dynamo_graph_count() -> int:
     return int(counters["stats"]["unique_graphs"])
 
 
+# The message Dynamo raises on a cache miss under skip_guard_eval_unsafe.
+SKIP_GUARD_MISS = "Recompilation triggered with skip_guard_eval_unsafe stance"
+
+# Process-local reference to the most recently armed GuardEvalSkipper so
+# compiled callers outside TPUModelRunner (e.g. raiden_staging pack/unpack)
+# can disarm cleanly on a rare post-reset cache miss instead of crashing.
+_ACTIVE_SKIPPER: GuardEvalSkipper | None = None
+
+
+def _get_logger():
+    try:
+        from vllm_torchtpu.logger import init_logger
+
+        return init_logger(__name__)
+    except Exception:
+        return logger
+
+
+def describe_call(args) -> str:
+    """What Dynamo guards on in a call: each tensor argument's shape, stride
+    and dtype, each other argument's value, and the global state (grad and
+    inference mode, intra-op threads, calling thread)."""
+    import threading
+
+    parts = []
+    for a in args:
+        if isinstance(a, torch.Tensor):
+            parts.append(f"T{tuple(a.shape)}/{a.stride()}/{a.dtype}")
+        elif isinstance(a, (bool, int, float, str, type(None))):
+            parts.append(repr(a))
+        else:
+            parts.append(type(a).__name__)
+    return (
+        f"args=[{', '.join(parts)}] grad={torch.is_grad_enabled()} "
+        f"inference_mode={torch.is_inference_mode_enabled()} "
+        f"threads={torch.get_num_threads()} "
+        f"thread={threading.current_thread().name}"
+    )
+
+
+def call_with_skip_guard_fallback(name: str, fn, *args):
+    """Run ``fn(*args)``; if Dynamo raises ``SKIP_GUARD_MISS`` under an armed
+    ``skip_guard_eval_unsafe`` stance, disarm the stance, log the miss, and
+    retry ``fn(*args)`` once so the missing graph compiles cleanly."""
+    try:
+        return fn(*args)
+    except RuntimeError as e:
+        if SKIP_GUARD_MISS not in str(e):
+            raise
+        _get_logger().warning(
+            "TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS: %s missed every cache "
+            "entry under the armed stance; disarming and compiling it. "
+            "Call: %s",
+            name,
+            describe_call(args),
+        )
+        if _ACTIVE_SKIPPER is not None:
+            _ACTIVE_SKIPPER.disarm()
+        else:
+            torch.compiler.set_stance("default", skip_guard_eval_unsafe=False)
+        return fn(*args)
+
+
 class GuardEvalSkipper:
     """Arms Dynamo's `skip_guard_eval_unsafe` stance once the runner is warm.
 
@@ -52,6 +115,7 @@ class GuardEvalSkipper:
 
     def step(self) -> bool:
         """Count one runner step; returns True on the step that arms."""
+        global _ACTIVE_SKIPPER
         if not self.pending:
             return False
         graphs = _dynamo_graph_count()
@@ -64,7 +128,8 @@ class GuardEvalSkipper:
             return False
         torch.compiler.set_stance("default", skip_guard_eval_unsafe=True)
         self.armed = True
-        logger.info(
+        _ACTIVE_SKIPPER = self
+        _get_logger().info(
             "TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS=%d: no new Dynamo graph for "
             "%d steps (%d graphs); skip_guard_eval_unsafe stance armed.",
             self.quiet_steps,
@@ -74,10 +139,31 @@ class GuardEvalSkipper:
         return True
 
     def disarm(self) -> None:
+        global _ACTIVE_SKIPPER
         if self.armed:
             torch.compiler.set_stance("default", skip_guard_eval_unsafe=False)
             self.armed = False
             self._quiet = 0
+        if _ACTIVE_SKIPPER is self:
+            _ACTIVE_SKIPPER = None
+
+    def call(self, name: str, fn, *args):
+        """``fn(*args)`` for a compiled call that has no side effect before
+        Dynamo's cache lookup. Disarms and retries on ``SKIP_GUARD_MISS``."""
+        try:
+            return fn(*args)
+        except RuntimeError as e:
+            if not self.armed or SKIP_GUARD_MISS not in str(e):
+                raise
+            _get_logger().warning(
+                "TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS: %s missed every cache "
+                "entry under the armed stance; disarming and compiling it. "
+                "Call: %s",
+                name,
+                describe_call(args),
+            )
+            self.disarm()
+            return fn(*args)
 
 
 # --- TPU_HOST_KEEP_INPUT_MUTATIONS ------------------------------------------

@@ -21,6 +21,7 @@ pipeline. Each shape bucket gets its own compiled executable.
 import contextlib
 import copy
 import dataclasses
+import functools
 import gc
 import glob
 import hashlib
@@ -42,6 +43,7 @@ import torch._guards
 import torch.fx as fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch_tpu._internal.compile._backend import TpuBackend
+from torch_tpu._internal.compiler_options import custom_compiler_options
 from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
 from vllm.config.utils import Range
@@ -207,17 +209,35 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_STEP_MIX_TAIL_TOKENS",
     "PYTHON_TRACER_LEVEL",
     # Decode-loop host switches (runner bookkeeping and Dynamo stance only;
-    # TPU_HOST_KEEP_INPUT_MUTATIONS does change the graphs and stays keyed).
+    # TPU_HOST_KEEP_INPUT_MUTATIONS and TPU_HOST_PACK_PREP_UPLOAD /
+    # TPU_HOST_PARAMS_AS_GRAPH_ATTRS do change the graphs and stay keyed).
     "TPU_HOST_STAGE_TIMING_HOST_ONLY",
     "TPU_HOST_TOKEN_PADDING_REUSE",
     "TPU_HOST_SAMPLING_PARAMS_REUSE",
     "TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS",
+    "TPU_HOST_AOT_LEAN_EPILOGUE",
+    "TPU_HOST_SPLIT_DIRECT_CALL",
+    "TPU_HOST_FWD_DIRECT",
+    "TPU_HOST_FWD_DIRECT_RECHECK",
+    "TPU_HOST_DYNAMO_DIRECT",
+    "TPU_HOST_PREP_REUSE",
+    "TPU_HOST_PREP_REUSE_VERSION",
+    "TPU_HOST_DEFER_PREV_RESULTS",
+    "TPU_HOST_ASYNC_PARSE_ONCE",
+    "TPU_HOST_ENVS_FREEZE",
+    "TPU_HOST_PIECEWISE_SHAPE_CACHE",
+    # Engine-core host knobs (GIL switch interval).
+    "VLLM_TPU_ENGINE_SWITCH_INTERVAL_US",
     "RAY_USAGE_STATS_ENABLED",
     "TPU_NAME",
     "USE_PHASED_PROFILER",
     # Raiden KV-transfer orchestration/identity only; consumed at serving time
     # by the KV connector and never affect the compiled graph.
+    # The pod IP (set per pod by the recipe): keyed, it made every new pod
+    # miss the compile cache. The port bases are wiring like the ports below.
     "TPU_RAIDEN_ADVERTISE_HOST",
+    "TPU_RAIDEN_RESHARD_PORT_BASE",
+    "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE",
     "TPU_RAIDEN_CONTROLLER_ADDRESS",
     "TPU_RAIDEN_ENGINE_ID",
     "TPU_RAIDEN_JOB_NAME",
@@ -257,9 +277,17 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_LOSS_TRACE",
     "TPU_RAIDEN_LRU_REFRESH",
     "TPU_RAIDEN_OFFLOAD_STATS",
+    "TPU_ASYNC_DRAFT_BEFORE_CONNECTOR_DRAIN",
+    "TPU_REUSE_UNCHANGED_BLOCK_TABLES",
+    "TPU_SKIP_DEVICE_SAMPLING_METADATA",
     "TPU_RAIDEN_POOL_STAGING_LEASES",
+    "TPU_RAIDEN_STAGE3_CHUNK_MAX_INFLIGHT",
     "TPU_RAIDEN_STAGE3_DEFERRED_SUBMIT",
+    "TPU_RAIDEN_STAGE3_FAST_LANE_MAX_BYPASS",
+    "TPU_RAIDEN_STAGE3_OVERLAP_LOAD_DRAIN",
+    "TPU_RAIDEN_STAGE3_PULL_INFLIGHT_MIB",
     "TPU_RAIDEN_STAGE3_REGISTRATION_WAIT_S",
+    "TPU_RAIDEN_STAGE3_SHORT_TAIL_FAST_LANE_MIB",
     "TPU_RAIDEN_STAGE3_STATUS_PROBE_S",
     "TPU_RAIDEN_STAGE3_WIRE_DMA",
     "TPU_RAIDEN_STAGED_RESCUE",
@@ -291,6 +319,18 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS",
     "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS",
     "VLLM_TPU_DETOK_PRIME_SUFFIX",
+    # Host-only eviction / offload pacing knobs (never change compiled TPU graphs).
+    "VLLM_TPU_EVICT_DECODE_FIRST",
+    "VLLM_TPU_EVICT_DLF_PROMOTE_HITS",
+    "VLLM_TPU_EVICT_DLF_PROMOTE_WINDOW_S",
+    "VLLM_TPU_EVICT_DRAM_LOADED_COHERENT",
+    "VLLM_TPU_EVICT_DRAM_LOADED_FIRST",
+    "VLLM_TPU_EVICT_PROTECTED_FRAC",
+    "VLLM_TPU_EVICT_PROTECT_HITS",
+    "VLLM_TPU_KV_MAX_INFLIGHT_LOADS",
+    "VLLM_TPU_SELECTIVE_EXCLUSIVE_RESTORE",
+    "VLLM_TPU_STAGED_URGENT_PARTIAL_HEAD_FIRST",
+    "VLLM_TPU_WB_STAGING_MIN_STORE_ROWS",
     # Startup and host-side knobs: ports, an IPC secret, two raiden startup
     # checks, the raiden offload storage tier, offload retry and drain
     # limits, a weight-load sync cadence, a debug log switch, and the
@@ -317,6 +357,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_HOST_HEAP_USAGE_AFTER_S",
     "TPU_SPEC_PRECOMPILE_SYNTHETIC_VERIFY_ONLY",
     "TPU_SPEC_WARMUP_FULL_GRID",
+    "TPU_SPEC_PRECOMPILE_REAL_VERIFY_VARIANTS",
     "VLLM_TORCHTPU_IPC_KEY",
     "VLLM_TPU_DEBUG_PCP_LAYOUT",
     "VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_MIB",
@@ -412,25 +453,33 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # K3 custom-op registration, sharding, and Attention Residual bridges.
     "vllm_torchtpu/models/vllm/kimi_k3/collective_ops.py",
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
-    # MiniMax-M3 MSA kernels and custom-op wrappers (models/minimax_m3/ops:
-    # msa.py, qk_norm_rope.py, sp_norm.py), plus SP o_proj and qkv JAX bodies.
-    "vllm_torchtpu/models/minimax_m3/kernels",
-    "vllm_torchtpu/models/minimax_m3/ops",
-    "vllm_torchtpu/models/minimax_m3/sp_ag_qkv.py",
-    "vllm_torchtpu/models/minimax_m3/sp_o_proj.py",
+    # MiniMax-M3 MSA kernels and their custom-op wrappers, whose JAX bodies
+    # Dynamo never traces (models/minimax_m3/experimental/ops: msa.py,
+    # qk_norm_rope.py, sp_norm.py), plus the SP o_proj and qkv JAX bodies.
+    "vllm_torchtpu/models/minimax_m3/experimental/kernels",
+    "vllm_torchtpu/models/minimax_m3/experimental/ops",
+    "vllm_torchtpu/models/minimax_m3/experimental/sp_ag_qkv.py",
+    "vllm_torchtpu/models/minimax_m3/experimental/sp_o_proj.py",
     # The RH all-reduce + norm ops' JAX bodies (kernel or fallback by static
     # rows) and the widening ops' bodies they share.
-    "vllm_torchtpu/models/minimax_m3/ar_norm.py",
-    "vllm_torchtpu/models/minimax_m3/fp8_split.py",
-    "vllm_torchtpu/models/minimax_m3/mega_moe.py",
-    "vllm_torchtpu/models/minimax_m3/quant.py",
-    "vllm_torchtpu/models/minimax_m3/residual_ar.py",
+    "vllm_torchtpu/models/minimax_m3/experimental/ar_norm.py",
+    "vllm_torchtpu/models/minimax_m3/experimental/fp8_split.py",
+    "vllm_torchtpu/models/minimax_m3/experimental/mega_moe.py",
+    "vllm_torchtpu/models/minimax_m3/experimental/nvfp4_dense.py",
+    "vllm_torchtpu/models/minimax_m3/experimental/quant.py",
+    "vllm_torchtpu/models/minimax_m3/experimental/residual_ar.py",
     # The DSpark draft all-reduce + norm + MLP and + qkv ops' routing and XLA
     # bodies, and the DSpark context fc's RH gather op and its row gate.
-    "vllm_torchtpu/models/minimax_m3/dspark_ar_mlp.py",
-    "vllm_torchtpu/models/minimax_m3/dspark_context_gather.py",
+    "vllm_torchtpu/models/minimax_m3/experimental/dspark_ar_mlp.py",
+    "vllm_torchtpu/models/minimax_m3/experimental/dspark_context_gather.py",
+    # MiniMax-M3 model plan: knob defaults and profile values select kernel
+    # paths at trace time (the profile name is in additional_config).
+    "vllm_torchtpu/models/minimax_m3/experimental/profiles.py",
+    "vllm_torchtpu/models/minimax_m3/experimental/variants.py",
     # Staged KV offload pack/unpack custom ops (`TPU_RAIDEN_STAGING_DMA`).
     "vllm_torchtpu/offload/raiden_staging.py",
+    # Gathered draft KV gather/place/take custom ops (partitioned offload).
+    "vllm_torchtpu/offload/gathered_draft.py",
 )
 
 # vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion
@@ -636,6 +685,152 @@ def _single_size(compile_range: Range) -> int | None:
     return compile_range.start if compile_range.is_single_size() else None
 
 
+@functools.cache
+def _bucket_table(
+    env_name: str, spec: str, value_re: str
+) -> tuple[tuple[int, int, str], ...]:
+    """(lo, hi, value) entries of a per-bucket spec: `LO-HI:VALUE` or
+    `S:VALUE` entries joined by ';', each VALUE matching `value_re`."""
+    table = []
+    for entry in spec.split(";"):
+        m = re.fullmatch(rf"\s*(\d+)(?:-(\d+))?:({value_re})\s*", entry)
+        if m is None:
+            raise ValueError(
+                f"{env_name}: want LO-HI:VALUE or S:VALUE entries joined"
+                f" by ';', got {entry!r} in {spec!r}"
+            )
+        lo, hi = int(m.group(1)), int(m.group(2) or m.group(1))
+        if lo > hi:
+            raise ValueError(f"{env_name}: LO > HI in {entry!r}")
+        if any(lo <= t_hi and t_lo <= hi for t_lo, t_hi, _ in table):
+            raise ValueError(f"{env_name}: {entry!r} overlaps")
+        table.append((lo, hi, m.group(3)))
+    return tuple(table)
+
+
+def _bucket_value(env_name: str, spec: str, value_re: str, size: int) -> str | None:
+    """The value a per-bucket spec gives bucket `size`; None for an unset
+    spec or a bucket no entry names."""
+    if not spec.strip():
+        return None
+    for lo, hi, value in _bucket_table(env_name, spec.strip(), value_re):
+        if lo <= size <= hi:
+            return value
+    return None
+
+
+# One XLA option `name=value`; options joined by '+' (',' separates the
+# entries of the recipes' *_EXTRA_SERVER_ENV lists).
+_XLA_OPTION_RE = r"[a-z][a-z0-9_]*=[^;+=\s]+"
+
+
+# Model opt-in (`set_bucket_options`): per-bucket specs that take the place of
+# TPU_XLA_DEDUP_MIN_BUNDLES / TPU_XLA_BUCKET_OPTIONS; "" leaves the env var.
+_DEDUP_MIN_BUNDLES = ""
+_BUCKET_OPTIONS = ""
+
+
+def set_bucket_options(dedup_min_bundles: str = "", bucket_options: str = "") -> None:
+    """Model opt-in (call before the first compile): the per-bucket specs of
+    TPU_XLA_DEDUP_MIN_BUNDLES and TPU_XLA_BUCKET_OPTIONS, same syntax; an
+    empty value leaves that env var in effect."""
+    global _DEDUP_MIN_BUNDLES, _BUCKET_OPTIONS
+    if dedup_min_bundles.strip():
+        _bucket_table("xla_dedup_min_bundles", dedup_min_bundles.strip(), r"\d+")
+    if bucket_options.strip():
+        _bucket_table(
+            "xla_bucket_options",
+            bucket_options.strip(),
+            rf"{_XLA_OPTION_RE}(?:\+{_XLA_OPTION_RE})*",
+        )
+    _DEDUP_MIN_BUNDLES = dedup_min_bundles.strip()
+    _BUCKET_OPTIONS = bucket_options.strip()
+
+
+def xla_compile_options(size: int | None) -> dict[str, str]:
+    """XLA compiler options for the program of token bucket `size`
+    (TPU_XLA_DEDUP_MIN_BUNDLES, TPU_XLA_BUCKET_OPTIONS); {} keeps the
+    compiler's defaults.
+
+    An HLO that appears more than once becomes one shared copy whose code
+    each call loads on entry. In decode profiles that load is exposed when
+    the call before it is short (the epilogue fusion ahead of each
+    all-reduce); inlining small HLOs removes those calls at the price of more
+    inline code, and the threshold that pays differs per bucket. Each bucket
+    is its own program, so the other code-placement options are per bucket
+    too."""
+    if size is None:
+        return {}
+    options = {}
+    bundles = _bucket_value(
+        "TPU_XLA_DEDUP_MIN_BUNDLES",
+        _DEDUP_MIN_BUNDLES or envs.TPU_XLA_DEDUP_MIN_BUNDLES,
+        r"\d+",
+        size,
+    )
+    if bundles is not None:
+        options["xla_tpu_deduplicated_hlo_min_bundle_count"] = str(int(bundles))
+    extra = _bucket_value(
+        "TPU_XLA_BUCKET_OPTIONS",
+        _BUCKET_OPTIONS or envs.TPU_XLA_BUCKET_OPTIONS,
+        rf"{_XLA_OPTION_RE}(?:\+{_XLA_OPTION_RE})*",
+        size,
+    )
+    for option in extra.split("+") if extra is not None else ():
+        name, value = option.split("=")
+        if name in options:
+            raise ValueError(
+                f"TPU_XLA_BUCKET_OPTIONS: {name} for bucket {size} is set twice"
+            )
+        options[name] = value
+    return options
+
+
+def _add_bucket_options(
+    env_name: str, spec: str, size: int, options: dict[str, str]
+) -> None:
+    """Add the `name=value+...` options `spec` gives bucket `size` to
+    `options`; an option set twice for one bucket is refused."""
+    extra = _bucket_value(
+        env_name, spec, rf"{_XLA_OPTION_RE}(?:\+{_XLA_OPTION_RE})*", size
+    )
+    for option in extra.split("+") if extra is not None else ():
+        name, value = option.split("=")
+        if name in options:
+            raise ValueError(f"{env_name}: {name} for bucket {size} is set twice")
+        options[name] = value
+
+
+def fused_post_xla_options(tokens: int) -> dict[str, str]:
+    """XLA compiler options for the fused post-backbone program of a decode
+    step of `tokens` tokens (TPU_SPEC_FUSED_POST_XLA_OPTIONS); {} keeps the
+    compiler's defaults."""
+    options: dict[str, str] = {}
+    _add_bucket_options(
+        "TPU_SPEC_FUSED_POST_XLA_OPTIONS",
+        envs.TPU_SPEC_FUSED_POST_XLA_OPTIONS,
+        tokens,
+        options,
+    )
+    return options
+
+
+def xla_options_context(options: dict[str, str]):
+    """The context that compiles the programs built inside it with the XLA
+    `options`; a no-op for {}."""
+    if not options:
+        return contextlib.nullcontext()
+    return _custom_compiler_options(options)
+
+
+def _custom_compiler_options(options: dict[str, str]):
+    """torch_tpu's context for XLA options on the compiles inside it; imported
+    only when a bucket has options, so an unset env needs nothing new."""
+    from torch_tpu._internal.compiler_options import custom_compiler_options
+
+    return custom_compiler_options(options)
+
+
 class TpuCompilerAdaptor(CompilerInterface):
     """CompilerInterface implementation for TPU.
 
@@ -676,6 +871,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         self,
         graph: fx.GraphModule,
         example_inputs: list[Any],
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], Any | None]:
         """Compile `graph` with TpuBackend, and grab its serializable entry.
 
@@ -714,7 +910,14 @@ class TpuCompilerAdaptor(CompilerInterface):
         from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import config
 
         config.reset_scheduling_group_ids()
-        with torch._guards.tracing(tracing_ctx):
+        options = xla_compile_options(size)
+        options_ctx = contextlib.nullcontext()
+        if options:
+            logger.info(
+                "[TpuCompilerAdaptor] XLA options for bucket %d: %s", size, options
+            )
+            options_ctx = custom_compiler_options(options)
+        with torch._guards.tracing(tracing_ctx), options_ctx:
             compiled_fn = _tpu_backend(graph, example_inputs)
 
         # Read `serialize` off the object TpuBackend returned, before any
@@ -965,6 +1168,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         was_wrapped: bool,
         fingerprint: str | None,
         reload_after_save: bool = True,
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], bool, bool]:
         """Compile `graph`, persist its bundled entry, and optionally replay.
 
@@ -972,7 +1176,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         in-process CompileAndLoad result alive when `reload_after_save` replays
         the saved artifact from disk. Returns `(compiled_fn, saved, had_entry)`.
         """
-        compiled_fn, entry = self._run_backend(graph, example_inputs)
+        compiled_fn, entry = self._run_backend(graph, example_inputs, size)
         had_entry = entry is not None
         saved = False
         if save_path is not None and entry is not None:
@@ -1125,6 +1329,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             example_inputs=example_inputs,
             was_wrapped=was_wrapped,
             fingerprint=fingerprint,
+            size=size,
         )
         if was_wrapped:
             # Undo _ensure_tuple_output on the result side, so callers see the
@@ -1226,6 +1431,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 example_inputs=example_inputs,
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                size=size,
             )
 
         if was_wrapped:

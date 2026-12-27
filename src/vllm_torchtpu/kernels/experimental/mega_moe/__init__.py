@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Kernel A: the post-attention MoE block of a MiniMax-M3 decode layer in one Pallas call per rank
-(TPU_MINIMAX_M3_MEGA_MOE_MAX_TOKENS)."""
+(MiniMax M3 mega_moe_max_tokens)."""
 from vllm_torchtpu.kernels.experimental.mega_moe.kernel import MAX_ROWS, mega_moe, supported, vmem_bytes
 
 __all__ = ["MAX_ROWS", "mega_moe", "supported", "vmem_bytes"]

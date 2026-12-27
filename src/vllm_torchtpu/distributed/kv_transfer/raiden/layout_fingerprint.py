@@ -38,6 +38,7 @@ from .pool_manifest import (
     TAG_MLA_NOPE,
     TAG_MLA_ROPE,
     TAG_MM3_DRAFT,
+    TAG_MM3_DRAFT_PACKED,
     TAG_MM3_IDX,
     TAG_MM3_KV,
     TAG_MM3_SCALE,
@@ -69,6 +70,9 @@ KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA = "kimi-k3-row-layout-fingerprint-v1"
 DSV4_LAYOUT_FINGERPRINT_SCHEMA = "dsv4-raw-layout-fingerprint-v1"
 MINIMAX_M3_LAYOUT_FINGERPRINT_SCHEMA = "minimax-m3-raw-layout-fingerprint-v1"
 MINIMAX_M3_PACKED_LAYOUT_FINGERPRINT_SCHEMA = "minimax-m3-packed-layout-fingerprint-v1"
+MINIMAX_M3_PIPELINE_PACKED_LAYOUT_FINGERPRINT_SCHEMA = (
+    "minimax-m3-pipeline-packed-layout-fingerprint-v1"
+)
 
 
 def canonical_layout_fingerprint(value: str | Mapping[str, Any]) -> str:
@@ -355,6 +359,7 @@ def _measure_packed_row_layouts(
     page_tokens: int | None,
     layout_getter: Callable[[Any], Any] | None,
     include_page_shape: bool,
+    view_bases: Mapping[int, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate live packed-row storage for the model-specific fingerprints.
 
@@ -367,6 +372,13 @@ def _measure_packed_row_layouts(
     Pass ``page_tokens`` when every tag shares one page, which GLM and Kimi do
     and DSv4 does not. DSv4's CSA arrays are rank-3 int32 word rows instead,
     checked as packing-1 rows under one full-width tile level.
+
+    A storage with no materialized layout of its own that is a
+    ``[a * b, *page]`` view of a materialized ``[a, b, *page]`` base (the
+    request-owned DSpark draft slabs, `KVCacheManager._allocate_draft_slab`)
+    is measured through the base: ``view_bases`` (storage index -> base, the
+    storage the native engine wraps), else the view's ``_base``
+    (`_merged_view_layout`).
     """
     if not isinstance(manifest, PoolManifest):
         raise TypeError("manifest must be a PoolManifest")
@@ -395,9 +407,14 @@ def _measure_packed_row_layouts(
             )
         layout = getter(tensor)
         if layout is None:
-            raise RuntimeError(
-                f"admitted {pool.tag} storage has no materialized TPU layout"
-            )
+            base = (view_bases or {}).get(pool.storage_index)
+            if base is None:
+                base = getattr(tensor, "_base", None)
+            if base is None:
+                raise RuntimeError(
+                    f"admitted {pool.tag} storage has no materialized TPU layout"
+                )
+            layout = _merged_view_layout(pool.tag, tensor, base, getter)
         raw_minor_to_major, raw_tiles, _ = layout
         minor_to_major = tuple(int(dim) for dim in raw_minor_to_major)
         tiles = tuple(tuple(int(dim) for dim in tile) for tile in raw_tiles)
@@ -459,6 +476,63 @@ def _measure_packed_row_layouts(
     return per_tag
 
 
+def _merged_view_layout(
+    tag: str, view: Any, base: Any, getter: Callable[[Any], Any]
+) -> tuple[tuple[int, ...], tuple[tuple[int, ...], ...], Any]:
+    """Physical layout of ``view``, a full ``[a * b, *page]`` view of the
+    materialized ``[a, b, *page]`` ``base``, derived from the base's layout.
+
+    The view merges the base's two leading dims, so its layout is the base's
+    with them merged: valid only when they are the two most-major physical
+    dims (``b`` directly minor to ``a``) and no tile reaches them (tiles span
+    page dims only, so neither is padded). Then the view's layout equals that
+    of a plain ``[a * b, *page]`` storage of the same page. Raises otherwise.
+    """
+    view_shape = tuple(int(dim) for dim in view.shape)
+    base_shape = tuple(int(dim) for dim in base.shape)
+    if (
+        len(base_shape) != len(view_shape) + 1
+        or base_shape[2:] != view_shape[1:]
+        or base_shape[0] * base_shape[1] != view_shape[0]
+        or int(view.element_size()) != int(base.element_size())
+    ):
+        raise RuntimeError(
+            f"admitted {tag} storage {view_shape} has no materialized TPU layout "
+            f"and is not a [a * b, *page] view of its base {base_shape}"
+        )
+    for tensor in (view, base):
+        if hasattr(tensor, "is_contiguous") and not tensor.is_contiguous():
+            raise RuntimeError(f"admitted {tag} view or base is not contiguous")
+    if (
+        hasattr(view, "storage_offset")
+        and hasattr(base, "storage_offset")
+        and int(view.storage_offset()) != int(base.storage_offset())
+    ):
+        raise RuntimeError(f"admitted {tag} view does not start at its base")
+    layout = getter(base)
+    if layout is None:
+        raise RuntimeError(
+            f"admitted {tag} storage is a view whose base {base_shape} has no "
+            "materialized TPU layout"
+        )
+    raw_minor_to_major, raw_tiles, element_bits = layout
+    base_order = tuple(int(dim) for dim in raw_minor_to_major)
+    tiles = tuple(tuple(int(dim) for dim in tile) for tile in raw_tiles)
+    page_rank = len(base_shape) - 2
+    if (
+        sorted(base_order) != list(range(len(base_shape)))
+        or base_order[-2:] != (1, 0)
+        or any(len(tile) > page_rank for tile in tiles)
+    ):
+        raise RuntimeError(
+            f"admitted {tag} view cannot take its base's layout: the base's "
+            f"leading dims must be its two most-major untiled dims, got "
+            f"minor_to_major={base_order}, tiles={tiles}, shape={base_shape}"
+        )
+    view_order = tuple(dim - 1 for dim in base_order[:-2]) + (0,)
+    return view_order, tiles, element_bits
+
+
 def _word_row_tiles_valid(
     tiles: tuple[tuple[int, ...], ...], rows: int, width: int
 ) -> bool:
@@ -484,12 +558,51 @@ def measured_minimax_m3_layout_fingerprint(
     interleave_size: int,
     layout_getter: Callable[[Any], Any] | None = None,
     package_version: Callable[[str], str] | None = None,
+    request_owned: bool = False,
+    draft_page_token_heads: int = 0,
+    layer_subset: bool = False,
+    view_bases: Mapping[int, Any] | None = None,
+    draft_packed: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """Measure every MiniMax M3 pool's physical TPU layout and hash it.
 
     Fails closed if any pool has unexpected physical tiling, padding, or
     dimension order, or if producer and consumer differ in TP/DCP/interleave,
     cache dtype, shared-scale grouping, or DSpark presence.
+
+    ``request_owned`` (destination ``kv_rank_partitions``): a TP / DCP
+    producer feeding a DCP 1 decode whose ranks each hold whole requests
+    (MiniMax-M3 decode_dp_attention). Both hold every KV head per page, so
+    each class's per-page layout must match while TP / DCP / interleave
+    differ: the hash keeps the layouts (and pool counts: both hold every
+    layer), leaves out the parallel geometry (validated by the admission
+    topology) and marks the mode, so a peer outside it refuses to pair.
+    The DSpark draft class differs in page shape (the producer's DCP page
+    holds ``dcp // head_ranks`` 128-token blocks of a head, the decode's
+    split page ``page_tokens // head_ranks`` token-heads), so its entry
+    keeps the dtype, the pool count and the bytes per token-head, the page
+    stride over ``draft_page_token_heads`` (token-heads per draft page).
+    ``layer_subset`` (per-layer pool tags): a pipeline producer's stage holds
+    a subset of the layers (the DSpark draft only on the last stage) at TP 1,
+    yet must fingerprint identically to a TP / DCP destination holding every
+    layer. The hash then keeps each class's per-page layout, stride and dtype
+    and leaves out the parallel geometry (validated by the producer's
+    admission topology instead), the per-class pool counts and the draft class
+    (every pool is still validated).
+    Both (a pipeline producer for a request-owned decode, per-layer tags on
+    both peers): the ``request_owned`` target layouts without pool counts
+    and without the draft class, marked with both modes.
+
+    ``view_bases``: storage index -> the materialized base the native engine
+    wraps for a storage that is a view of it (the decode's request-owned
+    draft slabs, `pool_manifest.request_owned_draft_slabs`), measured in its
+    place (`_measure_packed_row_layouts`).
+
+    ``draft_packed`` (stage3_draft_packed, both peers): the payload gains
+    ``draft_packed: true`` so a peer without it refuses to pair. The packed
+    draft pool (`TAG_MM3_DRAFT_PACKED`, a rank-4 word-row array) is measured
+    like every pool and left out of the hash, as the draft class is under
+    ``layer_subset`` (one stage holds it).
     """
     if not isinstance(manifest, PoolManifest):
         raise TypeError("manifest must be a PoolManifest")
@@ -506,6 +619,7 @@ def measured_minimax_m3_layout_fingerprint(
         TAG_MM3_KV: 4,
         TAG_MM3_IDX: 4,
         TAG_MM3_DRAFT: 5,
+        TAG_MM3_DRAFT_PACKED: 4,
     }
     pool_counts: dict[str, int] = {}
     pool_meta: dict[str, tuple[int, str]] = {}
@@ -525,7 +639,10 @@ def measured_minimax_m3_layout_fingerprint(
                 f"element_size={int(tensor.element_size())}"
             )
         pool_counts[tag] = pool_counts.get(tag, 0) + 1
-        meta = (pool.block_stride_bytes, pool.dtype_tag)
+        # A page's bytes: the block stride of every pool but the request-owned
+        # draft slab pools, whose blocks stride over every owner's page
+        # (`pool_manifest.request_owned_draft_slabs`).
+        meta = (pool.live_bytes_per_block, pool.dtype_tag)
         known_meta = pool_meta.setdefault(tag, meta)
         if known_meta != meta:
             raise RuntimeError(
@@ -538,14 +655,85 @@ def measured_minimax_m3_layout_fingerprint(
         page_tokens=None,
         layout_getter=layout_getter,
         include_page_shape=True,
+        view_bases=view_bases,
     )
     for tag, count in pool_counts.items():
         block_stride_bytes, dtype_tag = pool_meta[tag]
         per_tag[tag]["block_stride_bytes"] = block_stride_bytes
         per_tag[tag]["dtype_tag"] = dtype_tag
         per_tag[tag]["pool_count"] = count
+    per_tag.pop(TAG_MM3_DRAFT_PACKED, None)
 
     version = package_version or importlib.metadata.version
+    if request_owned and layer_subset:
+        # A pipeline producer's stage (per-layer tags, a layer subset, the
+        # draft only on the last stage) feeding a request-owned decode: the
+        # target classes' per-page layouts as in ``request_owned``, without
+        # pool counts, and no draft class (a stage without the draft must
+        # pair too); the draft's page is still checked against its
+        # token-heads where present.
+        draft = per_tag.pop(TAG_MM3_DRAFT, None)
+        if draft is not None:
+            stride = int(draft["block_stride_bytes"])
+            if draft_page_token_heads <= 0 or stride % draft_page_token_heads:
+                raise ValueError(
+                    f"draft page of {stride} bytes is not "
+                    f"{draft_page_token_heads} token-heads"
+                )
+        for layout in per_tag.values():
+            layout.pop("pool_count", None)
+        owned_subset_payload: dict[str, Any] = {
+            "schema": MINIMAX_M3_LAYOUT_FINGERPRINT_SCHEMA,
+            "torch_tpu": version("torch_tpu"),
+            "libtpu": libtpu_key(package_version),
+            "page_tokens": page_tokens,
+            "request_owned": True,
+            "layer_subset": True,
+            "layouts": per_tag,
+        }
+        if draft_packed:
+            owned_subset_payload["draft_packed"] = True
+        return canonical_layout_fingerprint(owned_subset_payload), owned_subset_payload
+    if request_owned:
+        draft = per_tag.get(TAG_MM3_DRAFT)
+        if draft is not None:
+            stride = int(draft["block_stride_bytes"])
+            if draft_page_token_heads <= 0 or stride % draft_page_token_heads:
+                raise ValueError(
+                    f"draft page of {stride} bytes is not "
+                    f"{draft_page_token_heads} token-heads"
+                )
+            per_tag[TAG_MM3_DRAFT] = {
+                "dtype_tag": draft["dtype_tag"],
+                "pool_count": draft["pool_count"],
+                "token_head_bytes": stride // draft_page_token_heads,
+            }
+        owned_payload: dict[str, Any] = {
+            "schema": MINIMAX_M3_LAYOUT_FINGERPRINT_SCHEMA,
+            "torch_tpu": version("torch_tpu"),
+            "libtpu": libtpu_key(package_version),
+            "page_tokens": page_tokens,
+            "request_owned": True,
+            "layouts": per_tag,
+        }
+        if draft_packed:
+            owned_payload["draft_packed"] = True
+        return canonical_layout_fingerprint(owned_payload), owned_payload
+    if layer_subset:
+        per_tag.pop(TAG_MM3_DRAFT, None)
+        for layout in per_tag.values():
+            layout.pop("pool_count", None)
+        subset_payload: dict[str, Any] = {
+            "schema": MINIMAX_M3_LAYOUT_FINGERPRINT_SCHEMA,
+            "torch_tpu": version("torch_tpu"),
+            "libtpu": libtpu_key(package_version),
+            "page_tokens": page_tokens,
+            "layer_subset": True,
+            "layouts": per_tag,
+        }
+        if draft_packed:
+            subset_payload["draft_packed"] = True
+        return canonical_layout_fingerprint(subset_payload), subset_payload
     payload: dict[str, Any] = {
         "schema": MINIMAX_M3_LAYOUT_FINGERPRINT_SCHEMA,
         "torch_tpu": version("torch_tpu"),
@@ -556,6 +744,8 @@ def measured_minimax_m3_layout_fingerprint(
         "interleave_size": interleave_size if dcp_size > 1 else 0,
         "layouts": per_tag,
     }
+    if draft_packed:
+        payload["draft_packed"] = True
     return canonical_layout_fingerprint(payload), payload
 
 
@@ -814,4 +1004,57 @@ def _measured_dma_packed_staging_fingerprint(
         "packed_entries": packed_entries,
         "dma_plan": [dataclasses.asdict(copy) for copy in plan],
     }
+    return canonical_layout_fingerprint(payload), payload
+
+
+def pipeline_packed_layout_fingerprint(
+    *,
+    local_payload: Mapping[str, Any],
+    raw_subset_fingerprint: str,
+    row_entries: Any,
+    payload_bytes: int,
+    row_bytes: int,
+    page_tokens: int,
+    draft_tag_split: int | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Fingerprint of the packed row a pipeline producer's stages fill and a
+    destination holding every layer receives (per-layer pool tags).
+
+    Both peers hash the full-model row (every array's tag, layer, page bytes
+    and offset, from `pool_manifest.minimax_m3_packed_row`): the destination
+    from its own pools, each stage from the pools gathered over its pipeline
+    group. ``local_payload`` is this rank's own packed staging measurement
+    (`measured_packed_staging_layout_fingerprint`), which already checked the
+    staging buffer's physical layout; its row-size dependent tiling is left
+    out, as is the parallel geometry (``raw_subset_fingerprint``: the
+    ``layer_subset`` raw measurement, per-class page layouts).
+
+    ``draft_tag_split`` (pp_packed_draft_tag, `packed_staging.
+    pipeline_draft_tag_split`): the row splits into two pool tags there, so
+    a peer without the knob, or with another split, fails the match. None
+    leaves the payload as without the knob.
+    """
+    payload: dict[str, Any] = {
+        "schema": MINIMAX_M3_PIPELINE_PACKED_LAYOUT_FINGERPRINT_SCHEMA,
+        "torch_tpu": local_payload["torch_tpu"],
+        "libtpu": local_payload["libtpu"],
+        "raw_subset_fingerprint": raw_subset_fingerprint,
+        "page_tokens": int(page_tokens),
+        "payload_bytes": int(payload_bytes),
+        "row_bytes": int(row_bytes),
+        "staging_page_lanes": int(local_payload["staging_page_shape"][-1]),
+        "staging_dtype_tag": local_payload["staging_dtype_tag"],
+        "staging_minor_to_major": list(local_payload["staging_minor_to_major"]),
+        "row": [
+            [
+                entry.tag,
+                entry.layer_name,
+                int(entry.page_bytes),
+                int(entry.offset_bytes),
+            ]
+            for entry in row_entries
+        ],
+    }
+    if draft_tag_split is not None:
+        payload["packed_draft_tag_split"] = int(draft_tag_split)
     return canonical_layout_fingerprint(payload), payload

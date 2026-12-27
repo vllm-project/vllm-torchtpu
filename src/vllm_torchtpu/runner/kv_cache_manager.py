@@ -22,7 +22,7 @@ import copy
 import dataclasses
 import math
 from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import torch
 from vllm.config import get_layers_from_vllm_config, set_current_vllm_config
@@ -166,6 +166,14 @@ def dcp_replicated_page_tokens(
     """
     dcp = vllm_config.parallel_config.decode_context_parallel_size
     impl = getattr(attn_module, "impl", None)
+    sharded_draft = getattr(impl, "sharded_draft_dcp", None)
+    if sharded_draft is not None:
+        # A DCP-sharded draft (`cp_draft_attention`): the logical block
+        # (block_size * dcp tokens) is split into its ``dcp`` blocks of one
+        # page each, block_size tokens under DCP. At DCP 1 with
+        # kv_rank_partitions the split is of the engine block itself
+        # (`spec_decode.dflash.draft_kv_tp_split`), pages of fewer tokens.
+        return block_size * dcp // int(sharded_draft["dcp"])
     if (
         dcp > 1
         and getattr(impl, "kv_replicated_over_dcp", False)
@@ -212,10 +220,15 @@ def check_kv_caches_cover_block_ids(
     kv_cache_tensors: Iterable[KVCacheTensor],
     num_blocks: int,
     spec_for_layer: Callable[[str], KVCacheSpec],
+    skip: Iterable[str] = (),
 ) -> None:
-    """Check block coverage for dense caches in scheduler-page layout."""
+    """Check block coverage for dense caches in scheduler-page layout;
+    `skip`: side caches indexed by slot, not block id (pp_draft_kv_window)."""
+    skipped = set(skip)
     for kv_cache_tensor in kv_cache_tensors:
         for layer_name in kv_cache_tensor.layers:
+            if layer_name in skipped:
+                continue
             spec = spec_for_layer(layer_name)
             if not isinstance(spec, AttentionSpec) or isinstance(
                 spec, MLAAttentionSpec
@@ -403,19 +416,34 @@ class KVCacheManager:
                         kv_heads = max(
                             1, sharded_draft["dcp"] // sharded_draft["kv_head_replicas"]
                         )
+                        # block_size tokens under DCP; a fraction of the
+                        # block at DCP 1 (kv_rank_partitions,
+                        # `dflash.draft_kv_tp_split`), where the spec's
+                        # per-(head, token) content is set so its unpadded
+                        # bytes equal the page's.
+                        page_tokens = dcp_replicated_page_tokens(
+                            attn_module, block_size, self.runner.vllm_config
+                        )
+                        page_bytes = cast(
+                            "type[_TpuKVCacheBackend]", backend_cls
+                        ).get_kv_cache_page_size_bytes(
+                            page_tokens,
+                            kv_heads,
+                            attn_module.head_size,
+                            self.runner.kv_cache_dtype,
+                        )
+                        split = {}
+                        if page_tokens != block_size:
+                            split["state_content_bytes"] = page_bytes // (
+                                kv_heads * block_size
+                            )
                         kv_cache_spec[layer_name] = FullAttentionSpec(
                             block_size=block_size,
                             num_kv_heads=kv_heads,
                             head_size=attn_module.head_size,
                             dtype=self.runner.kv_cache_dtype,
-                            page_size_padded=cast(
-                                "type[_TpuKVCacheBackend]", backend_cls
-                            ).get_kv_cache_page_size_bytes(
-                                block_size,
-                                kv_heads,
-                                attn_module.head_size,
-                                self.runner.kv_cache_dtype,
-                            ),
+                            page_size_padded=page_bytes,
+                            **split,
                             sliding_window=attn_module.sliding_window,
                         )
                         dcp_replicated_layers.add(layer_name)
@@ -1427,6 +1455,7 @@ class KVCacheManager:
 
         if has_kv_transfer_group():
             kv_connector = get_kv_transfer_group()
+            self._register_kv_rank_draft_slabs(kv_connector)
             kv_connector.register_kv_caches(kv_caches)
             if hasattr(kv_connector, "set_host_xfer_buffer_ops"):
                 kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
@@ -1508,6 +1537,89 @@ class KVCacheManager:
                     "the block-major unified pool"
                 )
 
+    def _register_kv_rank_draft_slabs(self, kv_connector: Any) -> None:
+        """Hands the request-owned DSpark draft bases to a connector that
+        addresses owner rows (partitioned offload), before it registers the
+        caches."""
+        register = getattr(kv_connector, "register_kv_rank_draft_slabs", None)
+        if register is not None:
+            register(getattr(self.runner, "kv_rank_draft_slabs", None) or {})
+
+    def _allocate_draft_slab(
+        self,
+        layer_name: str,
+        kv_cache_shape: tuple[int, ...],
+        pages_per_rank: int,
+        allocate: Callable[[tuple[int, ...]], torch.Tensor],
+    ) -> torch.Tensor:
+        """The cache of a request-owned DSpark draft layer (kv_rank_partitions
+        = P, `TPUWorker._kv_rank_full_layers`): every engine block,
+        ``kv_cache_shape[0]`` = P x ``pages_per_rank``.
+
+        The native transfer engine wraps a storage only as a full view of its
+        buffer at one major dimension shared by every storage (the target's
+        ``pages_per_rank``), so the base is allocated ``[pages_per_rank, P,
+        *page]`` (the same bytes) with row ``j`` holding local page ``j`` of
+        every owner, and kept in ``runner.kv_rank_draft_slabs`` for the
+        connector (`pool_manifest.request_owned_draft_slabs`). The model gets
+        the view ``[P * pages_per_rank, *page]``; the layer maps engine block
+        ids to its rows (`attention.owner_slab_rows`)."""
+        full = int(kv_cache_shape[0])
+        if pages_per_rank <= 0 or full % pages_per_rank:
+            raise ValueError(
+                f"draft layer {layer_name}: {full} blocks are not a multiple "
+                f"of {pages_per_rank} pages per rank"
+            )
+        parts = full // pages_per_rank
+        if parts <= 1:
+            return allocate(kv_cache_shape)
+        module = self.runner.vllm_config.compilation_config.static_forward_context.get(
+            layer_name
+        )
+        impl = getattr(module, "impl", None)
+        if not hasattr(impl, "set_owner_slab"):
+            raise NotImplementedError(
+                f"request-owned draft layer {layer_name} "
+                f"({type(impl).__name__}) cannot address an owner slab cache"
+            )
+        base = allocate((pages_per_rank, parts, *kv_cache_shape[1:]))
+        if base.device.type == "tpu":
+            # Materialize the buffer in the base's shape now. A deferred
+            # buffer takes the shape of its first consumer: when that is the
+            # model's [P * pages_per_rank] view (partitioned offload's draft
+            # gather runs in register_kv_caches, before the Stage-3 admission),
+            # the transfer engine later refuses the base ("leading (block)
+            # dimension does not match its base storage buffer").
+            from vllm_torchtpu.utils import synchronize_tensors
+
+            synchronize_tensors([base])
+        impl.set_owner_slab(pages_per_rank, parts)
+        self.runner.kv_rank_draft_slabs[layer_name] = base
+        return base.view(kv_cache_shape)
+
+    def _draft_window_setup(self, kv_cache_config: KVCacheConfig):
+        """pp_draft_kv_window on the draft stage: the process's
+        `WorkerDraftWindow` (its draft layers get side caches), else None."""
+        from vllm_torchtpu.core import draft_window
+
+        draft_window.set_worker(None)
+        found = draft_window.runner_geometry(self.runner)
+        if found is None:
+            return None
+        geom, names = found
+        names &= {n for g in kv_cache_config.kv_cache_groups for n in g.layer_names}
+        if not names:
+            return None
+        window = draft_window.WorkerDraftWindow(
+            geom, kv_cache_config.num_blocks, names, device=self.runner.device
+        )
+        draft_window.set_worker(window)
+        specs = self.runner.get_kv_cache_spec()
+        draft_window.log_sizing(
+            geom, sum(int(specs[n].page_size_bytes) for n in names if n in specs)
+        )
+        return window
+
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         """
         Initialize KV cache based on `kv_cache_config`.
@@ -1523,6 +1635,18 @@ class KVCacheManager:
         # _update_states -> _may_reorder_batch which reads kv_cache_config.
         self.runner.kv_cache_config = kv_cache_config
         self._maybe_add_kv_sharing_layers_to_kv_cache_groups(kv_cache_config)
+        # A pipeline producer's packed Stage-3 staging slots take HBM before
+        # the KV caches do (pp_packed_staging_slots > 1): the large slot
+        # then never has to fit the heap the KV caches leave.
+        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+            preallocate_pd_staging_slots,
+        )
+
+        self.runner.pd_staging_preallocated = preallocate_pd_staging_slots(
+            self.runner.vllm_config,
+            self.runner.get_kv_cache_spec,
+            self.runner.device,
+        )
 
         # Dummy slot mapping, not used anywhere in the TPU code flow. But needed
         #  for upstream `_build_attention_metadata` call.
@@ -1530,7 +1654,12 @@ class KVCacheManager:
             gid: torch.empty(0, device=self.runner.device)
             for gid in range(len(self.runner.kv_cache_config.kv_cache_groups))
         }
+        draft_window = self._draft_window_setup(kv_cache_config)
         if self.runner._unified_kv_layout:
+            if draft_window is not None:
+                raise NotImplementedError(
+                    "pp_draft_kv_window needs the per-layer KV cache layout"
+                )
             self._initialize_unified_kv_cache(kv_cache_config)
             return
         backend_cls = cast(
@@ -1773,6 +1902,11 @@ class KVCacheManager:
                     math.prod(shape) * dtype.itemsize for shape, dtype in geometry
                 )
                 budget = kv_cache_config.num_blocks * region[1]
+                if getattr(self.runner, "kv_rank_full_blocks", None):
+                    # kv_rank_partitions: a region's layers hold different
+                    # block counts (1/P of them or all); the worker budgeted
+                    # the real bytes (`TPUWorker.determine_available_memory`).
+                    budget = allocated_bytes + required_bytes
                 assert allocated_bytes + required_bytes <= budget, (
                     "Native TPU attention arrays exceed the padded region "
                     f"budget: region={region}, allocated={allocated_bytes}, "
@@ -1839,12 +1973,17 @@ class KVCacheManager:
                 )
             device_caches.extend(shared_attention_caches.values())
 
+        # Request-owned DSpark draft bases (`_allocate_draft_slab`).
+        self.runner.kv_rank_draft_slabs = {}
         for kv_cache_tensor in [] if _is_ds_v4 else kv_cache_config.kv_cache_tensors:
             # Each descriptor names layers within the whole backing allocation;
             # its size is not a per-layer budget. TPU's separate typed caches
             # use the scheduler's block count and the normalized page geometry.
-            num_blocks = kv_cache_config.num_blocks
+            full_blocks = getattr(self.runner, "kv_rank_full_blocks", None) or {}
             for layer_index, layer_name in enumerate(kv_cache_tensor.layers):
+                # kv_rank_partitions: the draft layers keep every block id
+                # (`TPUWorker._kv_rank_full_layers`).
+                num_blocks = full_blocks.get(layer_name, kv_cache_config.num_blocks)
                 kv_cache_spec = _per_layer_spec(layer_name)
                 region = (
                     kv_cache_tensor.offset + layer_index * kv_cache_tensor.layer_stride,
@@ -1950,7 +2089,10 @@ class KVCacheManager:
                     else:
                         assert backend_cls is not None
                         kv_cache_shape = backend_cls.get_kv_cache_shape(
-                            num_blocks,
+                            # pp_draft_kv_window: a draft layer's side cache.
+                            draft_window.pages(layer_name, num_blocks)
+                            if draft_window is not None
+                            else num_blocks,
                             dcp_replicated_page_tokens(
                                 self.runner.vllm_config.compilation_config.static_forward_context.get(  # noqa: E501
                                     layer_name
@@ -1963,9 +2105,21 @@ class KVCacheManager:
                             kv_cache_spec.dtype,
                         )
                         dtype = kv_cache_spec.dtype
-                        kv_caches[layer_name] = allocate_attention_region(
-                            region, [(tuple(kv_cache_shape), dtype)]
-                        )[0]
+                        if layer_name in full_blocks:
+                            kv_caches[layer_name] = self._allocate_draft_slab(
+                                layer_name,
+                                tuple(kv_cache_shape),
+                                kv_cache_config.num_blocks,
+                                lambda shape, dtype=dtype, region=region: (
+                                    allocate_attention_region(
+                                        region, [(shape, dtype)]
+                                    )[0]
+                                ),
+                            )
+                        else:
+                            kv_caches[layer_name] = allocate_attention_region(
+                                region, [(tuple(kv_cache_shape), dtype)]
+                            )[0]
                 else:
                     raise NotImplementedError
 
@@ -1986,12 +2140,22 @@ class KVCacheManager:
         # Reset kv_caches list (tpu_bind_kv_cache expects empty list)
         self.runner.kv_caches = []
 
+        if draft_window is not None:
+            for name in sorted(draft_window.layer_names):
+                cache = kv_caches[name]
+                if cache.shape[0] != draft_window.geom.num_pages:
+                    raise ValueError(
+                        f"pp_draft_kv_window: {name} holds {cache.shape[0]} "
+                        f"pages, not {draft_window.geom.num_pages}"
+                    )
+                draft_window.register_tensor(cache)
         if not use_block_major and not _is_ds_v4:
             check_kv_caches_cover_block_ids(
                 kv_caches,
                 kv_cache_config.kv_cache_tensors,
                 kv_cache_config.num_blocks,
                 _per_layer_spec,
+                skip=draft_window.layer_names if draft_window is not None else (),
             )
 
         # Use tpu_bind_kv_cache to bind KV caches to attention layers using layer names
@@ -2045,6 +2209,7 @@ class KVCacheManager:
             # Register KV caches with connector. TPURaidenOffloadingConnector
             # deduplicates strided views by underlying storage, registering only the
             # single canonical bundle.
+            self._register_kv_rank_draft_slabs(kv_connector)
             kv_connector.register_kv_caches(kv_caches)
             # TPUConnector reads runner.kv_caches lazily and doesn't need
             # set_host_xfer_buffer_ops; only call it on connectors that

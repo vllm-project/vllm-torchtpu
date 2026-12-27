@@ -39,6 +39,9 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutDescriptor,
     SequenceLayoutKind,
 )
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def attention_block_table_width(
@@ -300,26 +303,160 @@ def _recycle_h2d_source(runner: Any, host: torch.Tensor) -> None:
 
 
 def _stage_unless_unchanged(
-    runner: Any, walk: tuple, host: torch.Tensor
+    runner: Any,
+    walk: tuple,
+    host: torch.Tensor,
+    active_spans: tuple[tuple[int, int, int, int, int], ...] | None = None,
 ) -> torch.Tensor:
     """TPU_REUSE_UNCHANGED_BLOCK_TABLES: `stage_h2d_upload(runner, host)`,
     reusing ``walk``'s previous upload while its packed block tables repeat
     (they change only when a request gains or loses a block). The device
-    tables are only read downstream."""
+    tables are only read downstream.
+
+    When ``active_spans`` is given as ``(offset, rows_padded, cols, active_r,
+    active_c)`` per packed entry, compares and snapshots only the active
+    non-zero prefix rectangles via ``torch.equal`` (no multi-MiB ``tobytes()``
+    allocation per step, and instant early-exit on miss).
+    """
     if not envs.TPU_REUSE_UNCHANGED_BLOCK_TABLES:
         return stage_h2d_upload(runner, host)
     reuse = getattr(runner, "_staged_block_tables_reuse", None)
     if reuse is None:
         reuse = runner._staged_block_tables_reuse = {}
-    key = (host.dtype, host.numpy().tobytes())
+    if active_spans is not None:
+        sig = (host.dtype, host.numel(), active_spans)
+        prev = reuse.get(walk)
+        if prev is not None and prev[0] == sig:
+            matched = True
+            for (off, nr, nc, ar, ac), prev_rect in zip(active_spans, prev[1]):
+                if ar > 0 and ac > 0:
+                    cur_rect = host[off : off + nr * nc].view(nr, nc)[:ar, :ac]
+                    if not torch.equal(cur_rect, prev_rect):
+                        matched = False
+                        break
+            if matched:
+                if id(host) in runner._registered_h2d_sources:
+                    _recycle_h2d_source(runner, host)
+                return prev[2]
+        dev = stage_h2d_upload(runner, host)
+        # Snapshot only the active rectangles; reuse existing buffers if same shape.
+        prev_rects = prev[1] if (prev is not None and prev[0] == sig) else None
+        saved_rects: list[torch.Tensor | None] = []
+        for idx, (off, nr, nc, ar, ac) in enumerate(active_spans):
+            if ar > 0 and ac > 0:
+                cur_rect = host[off : off + nr * nc].view(nr, nc)[:ar, :ac]
+                if prev_rects is not None and prev_rects[idx] is not None:
+                    prev_rects[idx].copy_(cur_rect)
+                    saved_rects.append(prev_rects[idx])
+                else:
+                    saved_rects.append(cur_rect.contiguous().clone())
+            else:
+                saved_rects.append(None)
+        reuse[walk] = (sig, tuple(saved_rects), dev)
+        return dev
+
+    sig_flat = (host.dtype, host.numel())
     prev = reuse.get(walk)
-    if prev is not None and prev[0] == key:
+    if prev is not None and prev[0] == sig_flat and torch.equal(host, prev[1]):
         if id(host) in runner._registered_h2d_sources:
             _recycle_h2d_source(runner, host)
-        return prev[1]
+        return prev[2]
     dev = stage_h2d_upload(runner, host)
-    reuse[walk] = (key, dev)
+    if prev is not None and prev[0] == sig_flat:
+        prev[1].copy_(host)
+        saved_flat = prev[1]
+    else:
+        saved_flat = host.clone()
+    reuse[walk] = (sig_flat, saved_flat, dev)
     return dev
+
+
+def _fast_reuse_lookup(
+    runner: Any, ctx: Any, entries: list, num_reqs_padded: int
+) -> torch.Tensor | tuple | None:
+    """TPU_HOST_PREP_REUSE (with TPU_REUSE_UNCHANGED_BLOCK_TABLES): the walk's
+    previous upload when its staged buffer would repeat, decided before the
+    buffer is built. The padded buffer is a function of the layout
+    (num_reqs_padded, each group's width), the live row count and the live
+    rows of each group's CPU table (padding rows stay zero; a dummy run is all
+    zeros), so those make the key: a hit skips zeroing, packing and comparing
+    the full staged buffer, and returns the same device tensor that path would.
+    Returns the cached tensor on a hit, ("miss", key) on a miss (the caller
+    uploads and records it), None when off."""
+    if not (envs.TPU_HOST_PREP_REUSE and envs.TPU_REUSE_UNCHANGED_BLOCK_TABLES):
+        return None
+    from vllm_torchtpu.runner.kernel_block_table import block_table_version
+
+    dummy = ctx.position_ids_override is not None
+    parts: list = [num_reqs_padded, -1 if dummy else ctx.num_reqs]
+    for gid, block_table_obj, target_num_blocks in entries:
+        parts.append((gid, target_num_blocks))
+        if not dummy:
+            version = (
+                block_table_version(block_table_obj)
+                if envs.TPU_HOST_PREP_REUSE_VERSION
+                else None
+            )
+            if version is not None:
+                # TPU_HOST_PREP_REUSE_VERSION: the rows changed iff a mutator ran.
+                parts.append((id(block_table_obj), version, ctx.start_index))
+                continue
+            source = block_table_obj.get_cpu_tensor()
+            live = source[
+                ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
+            ]
+            parts.append((source.dtype, live.numpy().tobytes()))
+    key = tuple(parts)
+    cache = getattr(runner, "_staged_block_tables_fast", None)
+    if cache is None:
+        cache = runner._staged_block_tables_fast = {}
+    prev = cache.get(tuple(e[0] for e in entries))
+    if prev is not None and prev[0] == key:
+        logger.warning_once(
+            "TPU_HOST_PREP_REUSE=1 on: staged block-table upload reused by the live-row key."
+        )
+        return prev[1]
+    return ("miss", key)
+
+
+def _acquire_h2d_source(
+    runner: Any,
+    numel: int,
+    dtype: torch.dtype = torch.int32,
+    max_buffers: int = _DEFAULT_MAX_H2D_BUFFERS,
+) -> tuple[torch.Tensor, Any]:
+    """Like `zeros_h2d_source`, but returns ``(buf, dirty_meta)`` without
+    unconditionally zeroing a recycled buffer so callers that overwrite most
+    of the buffer can zero only the shrinking delta region.
+
+    ``dirty_meta`` is ``()`` for a freshly zero-allocated buffer, ``None`` if
+    unknown (must be zeroed before use), or the caller's saved metadata tag.
+    """
+    dirty_map = getattr(runner, "_h2d_dirty_bounds", None)
+    if dirty_map is None:
+        dirty_map = runner._h2d_dirty_bounds = {}
+    free = runner._free_h2d_sources.get((numel, dtype))
+    if free:
+        buf = free.pop()
+        if id(buf) in runner._registered_h2d_sources:
+            return buf, dirty_map.get(id(buf))
+        buf.zero_()
+        dirty_meta: Any = ()
+    else:
+        buf = torch.zeros((numel,), dtype=dtype, device="cpu", pin_memory=PIN_MEMORY)
+        dirty_meta = ()
+    if len(runner._registered_h2d_sources) >= max_buffers:
+        for old_key, old_free in list(runner._free_h2d_sources.items()):
+            if old_free:
+                evicted = old_free.pop(0)
+                if not old_free:
+                    del runner._free_h2d_sources[old_key]
+                runner._registered_h2d_sources.discard(id(evicted))
+                dirty_map.pop(id(evicted), None)
+                break
+    if len(runner._registered_h2d_sources) < max_buffers:
+        runner._registered_h2d_sources.add(id(buf))
+    return buf, dirty_meta
 
 
 def zeros_h2d_source(
@@ -338,9 +475,12 @@ def zeros_h2d_source(
     registering the new buffer, bounding both `_registered_h2d_sources` and
     `_free_h2d_sources`.
     """
+    dirty_map = getattr(runner, "_h2d_dirty_bounds", None)
     free = runner._free_h2d_sources.get((numel, dtype))
     if free:
         buf = free.pop().zero_()
+        if dirty_map is not None:
+            dirty_map[id(buf)] = None
         if id(buf) in runner._registered_h2d_sources:
             return buf
     else:
@@ -352,9 +492,13 @@ def zeros_h2d_source(
                 if not old_free:
                     del runner._free_h2d_sources[old_key]
                 runner._registered_h2d_sources.discard(id(evicted))
+                if dirty_map is not None:
+                    dirty_map.pop(id(evicted), None)
                 break
     if len(runner._registered_h2d_sources) < max_buffers:
         runner._registered_h2d_sources.add(id(buf))
+    if dirty_map is not None:
+        dirty_map[id(buf)] = None
     return buf
 
 
@@ -624,26 +768,89 @@ def stage_block_table_uploads(
     if not entries:
         return
 
-    total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
-    # Per-walk buffer: TorchTPU reads the CPU source until the async H2D
-    # drains, so a later chunk or draft walk must not refill a shared scratch
-    # (see `stage_h2d_upload`).
-    flat = zeros_h2d_source(runner, total)
+    walk_gids = tuple(e[0] for e in entries)
+    staged_dev = _fast_reuse_lookup(runner, ctx, entries, num_reqs_padded)
+    fast_key = None
+    if isinstance(staged_dev, tuple):
+        fast_key, staged_dev = staged_dev[1], None
+    if staged_dev is None:
+        total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
+        # Per-walk buffer: TorchTPU reads the CPU source until the async H2D
+        # drains, so a later chunk or draft walk must not refill a shared scratch
+        # (see `stage_h2d_upload`). Track dirty (rows, cols) per recycled buffer
+        # to skip multi-MiB full-buffer zero_() and copy only active block cols.
+        flat, prev_dirty = _acquire_h2d_source(runner, total)
+        geom_sig = tuple((num_reqs_padded, tnb) for _, _, tnb in entries)
+        if prev_dirty == ():
+            prev_bounds = [(0, 0)] * len(entries)
+        elif (
+            isinstance(prev_dirty, tuple)
+            and len(prev_dirty) == 2
+            and prev_dirty[0] == geom_sig
+        ):
+            prev_bounds = list(prev_dirty[1])
+        else:
+            flat.zero_()
+            prev_bounds = [(0, 0)] * len(entries)
 
-    if ctx.position_ids_override is None:
+        new_bounds: list[tuple[int, int]] = []
+        active_spans: list[tuple[int, int, int, int, int]] = []
         offset = 0
-        for _, block_table_obj, target_num_blocks in entries:
+        for idx, (_, block_table_obj, target_num_blocks) in enumerate(entries):
             rows = flat[offset : offset + num_reqs_padded * target_num_blocks].view(
                 num_reqs_padded, target_num_blocks
             )
-            source = block_table_obj.get_cpu_tensor()
-            rows[: ctx.num_reqs] = source[
-                ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
-            ]
+            prev_r, prev_c = prev_bounds[idx]
+            if ctx.position_ids_override is None and ctx.num_reqs > 0:
+                active_r = ctx.num_reqs
+                source = block_table_obj.get_cpu_tensor()
+                nbr = getattr(block_table_obj, "num_blocks_per_row", None)
+                if nbr is not None and len(nbr) >= ctx.start_index + active_r:
+                    max_nbr = int(
+                        nbr[ctx.start_index : ctx.start_index + active_r].max()
+                    )
+                    if max_nbr > 0:
+                        active_c = min(target_num_blocks, max_nbr)
+                    elif bool(
+                        source[
+                            ctx.start_index : ctx.start_index + active_r, 0
+                        ].any()
+                    ):
+                        active_c = target_num_blocks
+                    else:
+                        active_c = 0
+                else:
+                    active_c = target_num_blocks
+                if active_c > 0:
+                    rows[:active_r, :active_c] = source[
+                        ctx.start_index : ctx.start_index + active_r, :active_c
+                    ]
+                if prev_c > active_c:
+                    rows[:active_r, active_c:prev_c] = 0
+                if prev_r > active_r and prev_c > 0:
+                    rows[active_r:prev_r, :prev_c] = 0
+            else:
+                # Dummy runs (or 0-req batches) keep the zeroed buffer: null blocks.
+                active_r = 0
+                active_c = 0
+                if prev_r > 0 and prev_c > 0:
+                    rows[:prev_r, :prev_c] = 0
+            new_bounds.append((active_r, active_c))
+            active_spans.append(
+                (offset, num_reqs_padded, target_num_blocks, active_r, active_c)
+            )
             offset += num_reqs_padded * target_num_blocks
-    # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
 
-    staged_dev = _stage_unless_unchanged(runner, tuple(e[0] for e in entries), flat)
+        runner._h2d_dirty_bounds[id(flat)] = (geom_sig, tuple(new_bounds))
+
+        staged_dev = _stage_unless_unchanged(
+            runner,
+            walk_gids,
+            flat,
+            active_spans=tuple(active_spans),
+        )
+        if fast_key is not None:
+            runner._staged_block_tables_fast[walk_gids] = (fast_key, staged_dev)
 
     # One compiled program splits the staged tensor into per-group tables
     # and derives every unified-pool mamba group's state/checkpoint indices

@@ -916,3 +916,62 @@ def test_max_inflight_loads_caps_real_async_loads_end_to_end(
     ]
     assert len(inflight_3) == 2
     assert len(conn.alloc_reqs) == 3
+
+
+def test_rescue_wait_rescues_oldest_cold_within_token_budget(
+    model_config, monkeypatch, clock
+):
+    """paw_rescue_wait_s: a floored cold prompt that waited past the wait runs
+    ahead of hot turns until its prefill ends; the next rescue waits until
+    rescued tokens fall back within paw_rescue_permille of all prefill tokens;
+    off by default (floored cold stays behind hot)."""
+    cfg = {"paw_srpt_aging_floor": 48}
+    s_off, h0 = _build(
+        model_config, monkeypatch, srpt=True, aging=10.0,
+        max_num_batched_tokens=32, sync=True, additional_config=cfg,
+    )
+    assert s_off._rescue_wait_s == 0.0
+    s_off.add_request(_req("cold", 96, h0, 1, T0 - 100))
+    s_off.add_request(_req("hot", 32, h0, 2, T0))
+    assert s_off.schedule().num_scheduled_tokens == {"hot": 32}
+
+    s, h = _build(
+        model_config, monkeypatch, srpt=True, aging=10.0,
+        max_num_batched_tokens=32, sync=True,
+        additional_config={**cfg, "paw_rescue_wait_s": 60, "paw_rescue_permille": 250},
+    )
+    assert s._rescue_frac == 0.25
+    s.add_request(_req("cold_new", 96, h, 1, T0 - 10))  # not waited long enough
+    s.add_request(_req("cold_old", 64, h, 2, T0 - 100))
+    s.add_request(_req("cold_old2", 64, h, 3, T0 - 90))
+    s.add_request(_req("hot", 32, h, 4, T0))
+    # Rescue starts at once (0 <= 0.25 * 0) with the oldest cold prompt.
+    assert s.schedule().num_scheduled_tokens == {"cold_old": 32}
+    s.add_request(_req("hot2", 32, h, 5, T0))
+    # The rescued chunk keeps top rank until its prefill ends.
+    assert s.schedule().num_scheduled_tokens == {"cold_old": 32}
+    assert s._rescue_tok == 64 and s._rescues == 1
+    # Rescue ended; 64 > 0.25 * 64, so hot turns run and no new rescue starts.
+    assert s.schedule().num_scheduled_tokens == {"hot": 32}
+    assert s._rescue_id is None and s._rescues == 1
+    for _ in range(5):
+        s.add_request(_req(f"h{_}", 32, h, 10 + _, T0))
+    seen = []
+    for _ in range(6):
+        seen.append(dict(s.schedule().num_scheduled_tokens))
+    # After hot turns bring rescued share back to <= 25% (64 <= 0.25 * 256),
+    # cold_old2 is rescued; cold_new (waited 10 s) is never rescued.
+    assert any("cold_old2" in x for x in seen)
+    assert s._rescues == 2
+    first = next(i for i, x in enumerate(seen) if "cold_old2" in x)
+    assert sum(sum(x.values()) for x in seen[:first]) + 64 >= 4 * 64 - 32
+
+
+def test_rescue_config_validation():
+    from vllm_torchtpu.core.prefill_spacing_scheduler import _rescue_from_config
+
+    assert _rescue_from_config(None) == (0.0, 0.1)
+    ok = SimpleNamespace(additional_config={"paw_rescue_wait_s": 300, "paw_rescue_permille": 50})
+    assert _rescue_from_config(ok) == (300.0, 0.05)
+    with pytest.raises(ValueError, match="paw_rescue_wait_s"):
+        _rescue_from_config(SimpleNamespace(additional_config={"paw_rescue_wait_s": -1}))

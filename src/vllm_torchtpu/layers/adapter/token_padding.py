@@ -118,7 +118,7 @@ def padding_of_rows(select: Callable[[torch.Tensor], torch.Tensor]) -> Iterator[
     """Inside, a forward over a reordering or subset of the step's rows sees
     those rows' padding: ``select`` maps the step's per-row mask to the rows'
     mask, in their order (traced, so it may index the device mask). Used by
-    the MiniMax-M3 SP row pieces (TPU_MINIMAX_M3_SP_FFN_PIECES), whose FFN
+    the MiniMax-M3 SP row pieces (MiniMax M3 sp_ffn_pieces), whose FFN
     sees the gathered rows piece-major."""
     global _padding_state
     saved = _padding_state
@@ -197,6 +197,27 @@ def zero_routing_weights_for_padding(
         is_padding[:, None], torch.zeros_like(topk_weights), topk_weights
     )
     return topk_ids, topk_weights
+
+
+def routing_padding_mask(num_tokens: int) -> tuple[torch.Tensor | None, bool]:
+    """``(is_padding, covered)`` for a kernel that zeroes the padded rows'
+    routing weights itself (TPU_MOE_ROUTE_GLUE_KERNEL): the local bool mask
+    ``[num_tokens]`` and whether applying it replaces
+    `zero_routing_weights_for_padding` (True with no padding state: nothing
+    to zero; False under DP/PCP, whose mask is all-gathered there)."""
+    if _padding_state is None:
+        return None, True
+    from vllm.distributed.parallel_state import get_dp_group
+
+    from vllm_torchtpu.distributed.pcp import get_pcp_group
+
+    dp_group = get_dp_group()
+    pcp_group = get_pcp_group()
+    dp_size = int(dp_group.world_size) if dp_group is not None else 1
+    pcp_size = int(pcp_group.world_size) if pcp_group is not None else 1
+    if dp_size > 1 or pcp_size > 1:
+        return None, False
+    return _padding_state.get_local_padding_mask(num_tokens), True
 
 
 def mask_router_logits_for_padding(router_logits: torch.Tensor) -> torch.Tensor:

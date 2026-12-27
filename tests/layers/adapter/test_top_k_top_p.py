@@ -180,3 +180,56 @@ def test_rejection_sampler_topk_candidates_cpu_parity():
     expected = sampling.apply_top_k_top_p(logits, top_k, top_p, topk_candidates=0)
     result = sampling.apply_top_k_top_p(logits, top_k, top_p, topk_candidates=64)
     torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "chunk,rows,want",
+    [
+        (0, 64, [64]),
+        (48, 48, [48]),
+        (48, 32, [32]),
+        (48, 64, [32, 32]),
+        (48, 96, [48, 48]),
+        (48, 100, [48, 48, 4]),
+        (32, 64, [32, 32]),
+    ],
+)
+def test_mask_row_pieces(monkeypatch, chunk, rows, want):
+    monkeypatch.setattr(sampling, "_MASK_ROW_CHUNK", chunk)
+    assert sampling._mask_row_pieces(rows) == want
+
+
+@pytest.mark.parametrize("rows,chunk", [(64, 48), (100, 48), (48, 48)])
+@pytest.mark.parametrize("apply_top_k", [True, False])
+def test_apply_top_k_top_p_row_pieces_match_whole(monkeypatch, rows, chunk, apply_top_k):
+    """sampler_mask_row_chunk: the masks in row pieces equal the whole-matrix
+    masks bit for bit (each row's bisections read only that row)."""
+    g = torch.Generator().manual_seed(rows + chunk)
+    logits = torch.randn(rows, 1000, generator=g) * 4
+    logits[:, :5] = 7.0  # ties at the top
+    top_k = torch.randint(-1, 40, (rows, 1), generator=g)
+    top_p = torch.rand(rows, 1, generator=g) * 0.6 + 0.45
+    top_p[::3] = 1.0
+    if not apply_top_k:
+        top_k = torch.zeros_like(top_k)
+    want = sampling.apply_top_k_top_p(logits, top_k, top_p, apply_top_k=apply_top_k)
+    monkeypatch.setattr(sampling, "_MASK_ROW_CHUNK", chunk)
+    calls = []
+    whole = sampling._apply_top_k_top_p_whole
+    monkeypatch.setattr(
+        sampling,
+        "_apply_top_k_top_p_whole",
+        lambda x, *a: calls.append(x.shape[0]) or whole(x, *a),
+    )
+    got = sampling.apply_top_k_top_p(logits, top_k, top_p, apply_top_k=apply_top_k)
+    assert calls == sampling._mask_row_pieces(rows)
+    assert torch.equal(got, want)
+
+
+def test_arm_mask_row_chunk(monkeypatch):
+    monkeypatch.setattr(sampling, "_MASK_ROW_CHUNK", 0)
+    monkeypatch.setattr(sampling, "_PIECE_BARRIER", [None])
+    sampling.arm_mask_row_chunk(48)
+    assert sampling._MASK_ROW_CHUNK == 48
+    sampling.arm_mask_row_chunk(0)
+    assert sampling._mask_row_pieces(64) == [64]

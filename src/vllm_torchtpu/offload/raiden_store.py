@@ -76,13 +76,16 @@ See `raiden_connector.py` for connector wiring, device fencing, and echo channel
 
 from __future__ import annotations
 
+import atexit
 import collections
 import enum
 import hashlib
 import itertools
 import math
 import os
+import shutil
 import socket
+import subprocess
 import threading
 import time
 from collections import defaultdict, deque
@@ -128,11 +131,20 @@ from vllm_torchtpu.offload.block_major_layout import (
 from vllm_torchtpu.offload.raiden_staging import (
     STAGING_BLOCKS_KEY,
     parse_eager_load_refill,
+    parse_gate_last_use,
     parse_load_rows,
     parse_load_stats_interval,
+    parse_same_step_ack,
+    parse_sched_finish,
+    parse_side_channel,
     parse_staging_blocks,
+    parse_store_reserve_rows,
+    parse_urgent_borrow_load_rows,
+    validate_urgent_borrow_load_rows,
     validate_load_rows,
+    validate_store_reserve_rows,
 )
+from vllm_torchtpu.platforms.pp_validation import staging_sched_finish
 
 if TYPE_CHECKING:
     import torch
@@ -169,6 +181,177 @@ def _bracket_ipv6(host: str) -> str:
 def _host_port(host: str, port: int) -> str:
     """`host:port` for dialing; IPv6 literals get brackets (`[::1]:27800`)."""
     return f"{_bracket_ipv6(host)}:{port}"
+
+
+_AUTO_GLOBAL_REGISTRY_PREFIX = "auto"
+_DEFAULT_AUTO_REGISTRY_PORT = 48600
+_AUTO_REGISTRY_PROCS: dict[int, subprocess.Popen[Any]] = {}
+
+
+def _parse_auto_registry_port(addr: str) -> int | None:
+    """Return TCP port when ``addr`` is ``"auto"`` or ``"auto:<port>"``, else None."""
+    s = addr.strip()
+    if s == _AUTO_GLOBAL_REGISTRY_PREFIX:
+        return _DEFAULT_AUTO_REGISTRY_PORT
+    if s.startswith(f"{_AUTO_GLOBAL_REGISTRY_PREFIX}:"):
+        raw_port = s.split(":", 1)[1].strip()
+        try:
+            port = int(raw_port)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid auto global_registry_address {addr!r}: port must be an integer"
+            ) from exc
+        if not (1 <= port <= 65535):
+            raise ValueError(
+                f"Invalid auto global_registry_address {addr!r}: port {port} out of 1..65535"
+            )
+        return port
+    return None
+
+
+def _tcp_port_open(host: str, port: int, timeout_s: float = 0.2) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
+def _find_global_registry_binary() -> str:
+    # Prefer the binary bundled with the installed tpu_sync wheel so an
+    # upgraded wheel never pairs with a stale /usr/local/bin binary from the
+    # base image. Fall back to PATH only if the wheel does not ship one.
+    try:
+        import tpu_sync  # type: ignore[import-not-found]
+
+        pkg_dirs: list[str] = []
+        pkg_file = getattr(tpu_sync, "__file__", None)
+        if pkg_file:
+            pkg_dirs.append(os.path.dirname(pkg_file))
+        for p in getattr(tpu_sync, "__path__", ()) or ():
+            if p and p not in pkg_dirs:
+                pkg_dirs.append(str(p))
+        for pkg_dir in pkg_dirs:
+            for rel in (
+                ("kv_cache_offload", "global_registry", "global_registry_server"),
+                ("kv_cache", "global_registry", "global_registry_server"),
+            ):
+                candidate = os.path.join(pkg_dir, *rel)
+                if os.path.isfile(candidate):
+                    if not os.access(candidate, os.X_OK):
+                        try:
+                            os.chmod(candidate, os.stat(candidate).st_mode | 0o111)
+                        except OSError:
+                            pass
+                    if os.access(candidate, os.X_OK):
+                        return candidate
+    except Exception:
+        pass
+    found = shutil.which("global_registry_server")
+    if found:
+        return found
+    raise RuntimeError(
+        "TPURaidenOffloadingConnector: cannot find global_registry_server "
+        "inside tpu_sync/{kv_cache_offload,kv_cache}/global_registry/ or on PATH"
+    )
+
+
+def _terminate_auto_registries() -> None:
+    for proc in list(_AUTO_REGISTRY_PROCS.values()):
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+    _AUTO_REGISTRY_PROCS.clear()
+
+
+atexit.register(_terminate_auto_registries)
+
+
+def _ensure_local_global_registry(
+    addr: str,
+    *,
+    host: str = "127.0.0.1",
+    ready_timeout_s: float = 10.0,
+    binary: str | None = None,
+) -> str:
+    """Resolve ``"auto"`` / ``"auto:<port>"`` by ensuring a local
+    ``global_registry_server`` listens on ``port`` and returning ``<host>:<port>``.
+
+    Idempotent: if ``127.0.0.1:<port>`` is already accepting connections, reuses it
+    without spawning a duplicate process.
+    """
+    port = _parse_auto_registry_port(addr)
+    if port is None:
+        return addr
+    target_host = host.strip() or "127.0.0.1"
+    if _tcp_port_open("127.0.0.1", port):
+        resolved = _host_port(target_host, port)
+        logger.info(
+            "TPURaidenOffloadingConnector: reusing running local global_registry_server at %s",
+            resolved,
+        )
+        return resolved
+
+    reg_bin = binary or _find_global_registry_binary()
+    log_dir = os.environ.get("CDK_OUTPUT_DIR") or "/tmp"
+    log_path = os.path.join(log_dir, f"xpart_global_registry_{port}.log")
+    try:
+        log_fh = open(log_path, "ab")
+    except OSError:
+        log_path = f"/tmp/xpart_global_registry_{port}.log"
+        log_fh = open(log_path, "ab")
+    try:
+        proc = subprocess.Popen(
+            [reg_bin, f"--port={port}"],
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    finally:
+        log_fh.close()
+    _AUTO_REGISTRY_PROCS[port] = proc
+
+    deadline = time.monotonic() + ready_timeout_s
+    while time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            _AUTO_REGISTRY_PROCS.pop(port, None)
+            tail = ""
+            try:
+                with open(log_path, "rb") as rf:
+                    tail = rf.read()[-1024:].decode("utf-8", errors="replace")
+            except OSError:
+                pass
+            raise RuntimeError(
+                f"TPURaidenOffloadingConnector: local global_registry_server ({reg_bin} --port={port}) "
+                f"exited early with rc={rc}; log ({log_path}): {tail!r}"
+            )
+        if _tcp_port_open("127.0.0.1", port):
+            resolved = _host_port(target_host, port)
+            logger.info(
+                "TPURaidenOffloadingConnector: started local global_registry_server "
+                "(pid=%d, bin=%s, log=%s) at %s",
+                proc.pid,
+                reg_bin,
+                log_path,
+                resolved,
+            )
+            return resolved
+        time.sleep(0.05)
+
+    if proc.poll() is None:
+        proc.terminate()
+    _AUTO_REGISTRY_PROCS.pop(port, None)
+    raise RuntimeError(
+        f"TPURaidenOffloadingConnector: local global_registry_server ({reg_bin} --port={port}) "
+        f"did not listen within {ready_timeout_s:.1f}s (log: {log_path})"
+    )
 
 
 def _store_server_ip(store_server_ip: str) -> str:
@@ -208,6 +391,8 @@ def _get_ephemeral_port_range(
 # built (see ``_patch_vllm_offload_all_ranks_kv_bytes``). None until recorded.
 _all_ranks_kv_bytes_per_block: int | None = None
 _all_ranks_draft_kv_bytes_per_block: int | None = None
+_max_rank_kv_bytes_per_block: int | None = None
+_max_rank_non_draft_kv_bytes_per_block: int | None = None
 
 
 def _worker_kv_bytes_per_block(kv_cache_config: Any) -> int:
@@ -348,10 +533,16 @@ def record_all_ranks_kv_bytes_per_block(kv_cache_configs: Sequence[Any]) -> int:
     size cannot give.
     """
     global _all_ranks_kv_bytes_per_block, _all_ranks_draft_kv_bytes_per_block
-    total = sum(_worker_kv_bytes_per_block(cfg) for cfg in kv_cache_configs)
+    global _max_rank_kv_bytes_per_block, _max_rank_non_draft_kv_bytes_per_block
+    per_rank_all = [_worker_kv_bytes_per_block(cfg) for cfg in kv_cache_configs]
+    per_rank_draft = [_worker_draft_kv_bytes_per_block(cfg) for cfg in kv_cache_configs]
+    total = sum(per_rank_all)
     _all_ranks_kv_bytes_per_block = total
-    _all_ranks_draft_kv_bytes_per_block = sum(
-        _worker_draft_kv_bytes_per_block(cfg) for cfg in kv_cache_configs
+    _all_ranks_draft_kv_bytes_per_block = sum(per_rank_draft)
+    _max_rank_kv_bytes_per_block = max(per_rank_all, default=0)
+    _max_rank_non_draft_kv_bytes_per_block = max(
+        (max(0, a - d) for a, d in zip(per_rank_all, per_rank_draft)),
+        default=0,
     )
     return total
 
@@ -409,12 +600,16 @@ class RaidenLoadStoreSpec(LoadStoreSpec):
         keys: list[OffloadKey],
         pinned: bool = True,
         host_block_ids: list[int] | None = None,
+        remote_keys: int = 0,
     ):
         self.keys = keys
         self.pinned = pinned
         # Loads only: the host block of each sub-hash of `keys` (expanded, in
         # order), -1 for one not in the local host pool; None if unknown.
         self.host_block_ids = host_block_ids
+        # Loads only: how many of `keys` read at least one sub-hash from a
+        # peer or the storage tier (read_remote) rather than this store.
+        self.remote_keys = remote_keys
 
     def __repr__(self) -> str:
         return (
@@ -781,6 +976,14 @@ class RaidenOffloadingManager(OffloadingManager):
                 "evictions will not be reported as KV cache events."
             )
 
+        # Exclusive restore (connector key `exclusive_restore`): once a staged
+        # load's base job finished, evict the local host entries it read, so
+        # the host tier holds no copy of a chunk HBM holds. Off by default.
+        self._excl = False
+        self._excl_deferred: dict[int, list[bytes]] = {}
+        self._excl_counts = {"calls": 0, "asked": 0, "evicted": 0, "abandoned": 0}
+        self._excl_kept_dlf = 0
+
         # The connector's only cache-state bookkeeping, and it is
         # load-bearing: it bars a second admission of a key whose store job is
         # in flight (fence-parked or launched), covering the window between
@@ -1140,25 +1343,24 @@ class RaidenOffloadingManager(OffloadingManager):
             if held:
                 self._store.release(held)
 
-    def refresh_resident(self, keys: Sequence[OffloadKey]) -> int:
-        """Move the host-resident leading run of `keys` to the LRU's MRU end.
+    def _is_key_host_resident(
+        self, sub_hashes: list[bytes], key_idx: int, factor: int
+    ) -> bool:
+        lo = key_idx * factor
+        hi = lo + factor
+        matched = self._probe(sub_hashes[lo:hi])
+        if len(matched) < factor:
+            return False
+        host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+        return all(block.status in host for _, block in matched)
 
-        One pinned lookup over the chain's sub-hashes (it stops at the first
-        one that is not resident, which is also where a prefix lookup would
-        stop), then one release in reverse, so the chain head is released
-        last and is the last of the chain to be evicted: without it the head,
-        stored first and then served from HBM where the host is never asked,
-        ages out first and strands the rest of the chain behind a miss.
-        Entries a store or load holds keep their pins (the lookup's pin is
-        handed straight back); storage-tier and peer entries hold no pin and
-        are not released, as in `touch`. Returns the entries refreshed.
-        """
-        if not keys:
-            return 0
+    def _pin_host_run(
+        self, sub_hashes: list[bytes], start_sub_idx: int
+    ) -> list[bytes]:
         host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
         held: list[bytes] = []
         stop = False
-        for sub_hash, block in self._store.lookup(self._expand_keys(list(keys))):
+        for sub_hash, block in self._store.lookup(sub_hashes[start_sub_idx:]):
             # The lookup pinned every local hit; give back the ones past the
             # host run (an in-flight save's HBM entry) right away, unrefreshed.
             if stop or block.status not in host:
@@ -1170,16 +1372,111 @@ class RaidenOffloadingManager(OffloadingManager):
                     self._store.release([sub_hash])
                 continue
             held.append(sub_hash)
-        if held:
-            self._store.release(held[::-1])
-            if self._key_refreshed is not None:
-                now = time.monotonic()
-                for key in list(keys)[: len(held) // max(self._device_block_size_factor, 1)]:
+        return held
+
+    def _find_first_host_key(
+        self, sub_hashes: list[bytes], start_key_idx: int, n_keys: int, factor: int
+    ) -> int | None:
+        """Locate the first host-resident key in `[start_key_idx, n_keys)` using
+        bounded unpinned (`pin_found=False`) probes (coarse stride + binary
+        backtrack, <= ~21 tiny probes even on 100k+ token prompts)."""
+        if start_key_idx >= n_keys:
+            return None
+        remaining = n_keys - start_key_idx
+        stride = max(1, remaining // 16)
+        prev_miss = start_key_idx - 1
+        hit_idx: int | None = None
+        probe_indices = list(range(start_key_idx, n_keys, stride))
+        if probe_indices[-1] != n_keys - 1:
+            probe_indices.append(n_keys - 1)
+        for p in probe_indices:
+            if self._is_key_host_resident(sub_hashes, p, factor):
+                hit_idx = p
+                break
+            prev_miss = p
+        if hit_idx is None:
+            return None
+        lo = prev_miss + 1
+        hi = hit_idx
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if self._is_key_host_resident(sub_hashes, mid, factor):
+                hi = mid
+            else:
+                lo = mid + 1
+        return lo
+
+    def refresh_resident(
+        self,
+        keys: Sequence[OffloadKey],
+        skip_leading_absent: bool = False,
+        host_start_idx: int = 0,
+    ) -> int:
+        """Move the host-resident leading run of `keys` to the LRU's MRU end.
+
+        One pinned lookup over the chain's sub-hashes (it stops at the first
+        one that is not resident, which is also where a prefix lookup would
+        stop), then one release in reverse, so the chain head is released
+        last and is the last of the chain to be evicted: without it the head,
+        stored first and then served from HBM where the host is never asked,
+        ages out first and strands the rest of the chain behind a miss.
+        Entries a store or load holds keep their pins (the lookup's pin is
+        handed straight back); storage-tier and peer entries hold no pin and
+        are not released, as in `touch`.
+
+        With `skip_leading_absent=True` (used under `exclusive_host_tier`),
+        leading keys that live exclusively in HBM (`NOT_FOUND` in the host
+        store) do not abort the refresh: after refreshing any prefix starting
+        at index 0, we jump directly to `host_start_idx` (the request's HBM
+        prefix boundary) or locate the first host-resident suffix run via
+        bounded unpinned probes, then release suffix-first and head-last so
+        earlier blocks always end up freshest in LRU. Returns entries refreshed.
+        """
+        if not keys:
+            return 0
+        key_list = list(keys)
+        factor = max(self._device_block_size_factor, 1)
+        sub_hashes = self._expand_keys(key_list)
+        head_held = self._pin_host_run(sub_hashes, 0)
+        tail_held: list[bytes] = []
+        tail_start_key = 0
+        if skip_leading_absent:
+            n_keys = len(key_list)
+            head_keys = len(head_held) // factor
+            if head_keys < n_keys:
+                hint = max(0, int(host_start_idx))
+                if head_keys < hint < n_keys:
+                    tail_held = self._pin_host_run(sub_hashes, hint * factor)
+                    if tail_held:
+                        tail_start_key = hint
+                if not head_held and not tail_held:
+                    found_key = self._find_first_host_key(
+                        sub_hashes, 1, n_keys, factor
+                    )
+                    if found_key is not None:
+                        tail_held = self._pin_host_run(sub_hashes, found_key * factor)
+                        if tail_held:
+                            tail_start_key = found_key
+        # Release tail run first, then head run last so earlier blocks (chain
+        # head / host-run head) land at the MRU end and are evicted last.
+        if tail_held:
+            self._store.release(tail_held[::-1])
+        if head_held:
+            self._store.release(head_held[::-1])
+        total_refreshed = len(head_held) + len(tail_held)
+        if total_refreshed and self._key_refreshed is not None:
+            now = time.monotonic()
+            if tail_held:
+                tail_n = len(tail_held) // factor
+                for key in key_list[tail_start_key : tail_start_key + tail_n]:
+                    self._key_refreshed[key] = now
+            if head_held:
+                for key in key_list[: len(head_held) // factor]:
                     self._key_refreshed[key] = now
         stats = self._stats
         if stats is not None:
-            stats["refreshed_entries"] += len(held)
-        return len(held)
+            stats["refreshed_entries"] += total_refreshed
+        return total_refreshed
 
     def prepare_load(self, keys, req_context: ReqContext) -> LoadStoreSpec:
         keys = list(keys)
@@ -1271,10 +1568,25 @@ class RaidenOffloadingManager(OffloadingManager):
                 return RaidenLoadStoreSpec(keys, pinned=False)
             idx = resolved_to
         self._pending_remote_slices.update(remote_slices)
+        factor = self._device_block_size_factor
         return RaidenLoadStoreSpec(
             keys,
             host_block_ids=[host_block_of.get(sub_hash, -1) for sub_hash in sub_hashes],
+            remote_keys=sum(
+                any(h in remote_slices for h in sub_hashes[i * factor : (i + 1) * factor])
+                for i in range(len(keys))
+            )
+            if remote_slices
+            else 0,
         )
+
+    # Also poll the load status while any read_remote is in flight: tpu_sync
+    # reports ~20-30% of read_remote() completions on poll_load_status()
+    # instead of poll_remote_read_status() for both cross-partition and
+    # Prefill L3 reads (confirmed on W6_C128 j-aa6b51a9, where skipping
+    # poll_load_status once has_loads dropped to False deadlocked 6541/8192
+    # staging rows permanently).
+    _poll_loads_with_remote: bool = True
 
     _KEY_TRACE_CAP = 4_000_000
 
@@ -1897,6 +2209,13 @@ class RaidenOffloadingManager(OffloadingManager):
         else:
             if admission.failed:
                 self._mark_unloadable(admission)
+            elif success and self._excl:
+                # The bytes reached the staging rows; the base job's verdict
+                # (`excl_resolve`) decides whether the host copy goes. Peer and
+                # storage reads left no local entry to evict.
+                self._excl_deferred[admission.job_id] = [
+                    h for h in admission.sub_hashes if h not in admission.remote_sub_hashes
+                ]
             self._finished.append(
                 FinishedJob(
                     job_id=admission.job_id,
@@ -1908,6 +2227,58 @@ class RaidenOffloadingManager(OffloadingManager):
                     ),
                 )
             )
+
+    # -- exclusive restore --------------------------------------------------
+
+    def set_exclusive_restore(self, on: bool) -> None:
+        """Evict a landed load's local host entries once its base job resolves
+        (`excl_resolve`). Refuses a store without `evict`."""
+        if on and not hasattr(self._store, "evict"):
+            raise ValueError(
+                "TPURaidenOffloadingConnector: exclusive_restore needs a Raiden "
+                "build whose KVCacheStore has evict(); this one does not"
+            )
+        self._excl = bool(on)
+
+    def excl_resolve(self, job_id: int, success: bool) -> None:
+        """A load part's base job ended: evict its host entries on success; on
+        failure keep them, so the retry reloads the prefix."""
+        local = self._excl_deferred.pop(job_id, None)
+        if local is None:
+            return
+        if success:
+            self._excl_evict(local)
+        else:
+            self._excl_counts["abandoned"] += len(local)
+
+    def excl_keep(self, job_id: int) -> None:
+        """Selective exclusive restore: a DLF-marked load succeeded; keep its
+        host entries resident in DRAM instead of evicting them, eliminating
+        immediate DRAM->HBM->evict->urgent-writeback ping-pong."""
+        local = self._excl_deferred.pop(job_id, None)
+        if local is None:
+            return
+        self._excl_kept_dlf += len(local)
+
+    def excl_kept_dlf(self) -> int:
+        """Host entries kept in DRAM for DLF-marked loads (selective restore)."""
+        return self._excl_kept_dlf
+
+    def _excl_evict(self, sub_hashes: list[bytes]) -> None:
+        if not sub_hashes:
+            return
+        # Not under _eviction_lock: the store fires the eviction callback,
+        # which takes it, before evict returns. A pinned entry (another
+        # request's prepare_load) is skipped by the store: asked - evicted.
+        evicted = int(self._store.evict(list(sub_hashes)))
+        c = self._excl_counts
+        c["calls"] += 1
+        c["asked"] += len(sub_hashes)
+        c["evicted"] += evicted
+
+    def excl_stats(self) -> dict[str, int]:
+        """Exclusive-restore counters and the loads awaiting their verdict."""
+        return dict(self._excl_counts, pending=len(self._excl_deferred))
 
     def _mark_unloadable(self, admission: Admission) -> None:
         """Stop offering this load's failed keys to the request that owns it.
@@ -1995,7 +2366,7 @@ class RaidenOffloadingManager(OffloadingManager):
             )
             for admission in self._admissions.values()
         )
-        results: list[tuple[list[bytes], list[bytes]]] = []
+        results: list[tuple[str, list[bytes], list[bytes]]] = []
         if has_stores:
             # Save polls carry two extra lists that annotate why a REMOTE save
             # failed; a hash in either is already in `failed`, and both are
@@ -2003,45 +2374,59 @@ class RaidenOffloadingManager(OffloadingManager):
             done, failed, _pending, _existing, _unregistered = (
                 self._store.poll_save_status()
             )
-            results.append((done, failed))
-        if has_loads:
+            results.append(("store", done, failed))
+        if has_loads or (has_remote and self._poll_loads_with_remote):
+            # A read_remote completion may be reported on the load poll
+            # instead of the remote-read poll (about 20-30% of them, confirmed
+            # on both cross-partition probe j-7eaba5f6 and Prefill L3 W6_C128
+            # j-aa6b51a9): poll both whenever a remote read is out, so a pure
+            # remote job cannot wait forever on the poll that never names it.
+            # A hash is resolved by whichever poll reports it first.
             done, failed, _pending = self._store.poll_load_status()
             self._inflight_loads.difference_update(done)
             self._inflight_loads.difference_update(failed)
             if self._inflight_run_starts:
                 self._inflight_run_starts.difference_update(done)
                 self._inflight_run_starts.difference_update(failed)
-            results.append((done, failed))
+            results.append(("load", done, failed))
         if has_remote:
             done, failed, _pending = self._store.poll_remote_read_status()
-            results.append((done, failed))
-            self._l3_count("read_remote_done_sub", len(done))
-            self._l3_count("read_remote_failed_sub", len(failed))
-        self._maybe_log_l3()
+            results.append(("remote", done, failed))
         # Keyed by job_id: a mixed batch whose last hashes resolve in the
         # same poll (some done, some failed) must finalize exactly once.
         newly_terminal: dict[int, Admission] = {}
-        for done, failed in results:
+        for poll_src, done, failed in results:
             for sub_hash in failed:
                 admission = self._hash_to_admission.get(sub_hash)
                 if admission is None:
                     continue
+                was_pending = sub_hash in admission.pending
                 admission.failed = True
                 admission.failed_sub_hashes.append(sub_hash)
                 admission.pending.discard(sub_hash)
+                if was_pending and sub_hash in admission.remote_sub_hashes:
+                    self._l3_count("read_remote_failed_sub", 1)
+                    if poll_src == "load":
+                        self._l3_count("read_remote_via_load_poll_sub", 1)
                 if not admission.pending:
                     newly_terminal[admission.job_id] = admission
             for sub_hash in done:
                 admission = self._hash_to_admission.get(sub_hash)
                 if admission is None:
                     continue
+                was_pending = sub_hash in admission.pending
                 if sub_hash not in admission.remote_sub_hashes:
                     # A save or a local load that landed spends the pin the
                     # job was holding for that sub-hash.
                     admission.consumed_sub_hashes.add(sub_hash)
+                elif was_pending:
+                    self._l3_count("read_remote_done_sub", 1)
+                    if poll_src == "load":
+                        self._l3_count("read_remote_via_load_poll_sub", 1)
                 admission.pending.discard(sub_hash)
                 if not admission.pending:
                     newly_terminal[admission.job_id] = admission
+        self._maybe_log_l3()
         for admission in newly_terminal.values():
             if self._maybe_retry_save(admission):
                 continue
@@ -2237,6 +2622,9 @@ def derive_offload_namespace(
     offloaded_group_ids: tuple[int, ...] | None = None,
     skip_draft_kv: bool = False,
     staged_rows: bool = False,
+    partitioned: int = 0,
+    gathered_draft: bool = False,
+    ranks_per_partition: int = 1,
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.
@@ -2314,6 +2702,22 @@ def derive_offload_namespace(
             material_fields += ("tpu-raiden-offload-ns6-staged-dma",)
             if envs.TPU_RAIDEN_STAGING_WIDE_PAGE_DMA:
                 material_fields += ("tpu-raiden-offload-ns6-wide-dma",)
+    if partitioned:
+        # Partitioned offload (one store per kv_rank_partitions owner): a
+        # host block is one rank's whole page, not one of world_size shards.
+        # No partition index: the pages are rank-independent.
+        material_fields += ("tpu-raiden-offload-ns8-partitioned",)
+        if gathered_draft:
+            # Each row also holds every rank's share of the block's draft
+            # pages (`gathered_draft`), a second array of the store.
+            material_fields += ("tpu-raiden-offload-ns10-gathered-draft",)
+        if ranks_per_partition > 1:
+            # R ranks per partition: a host block is R nodes' head shares
+            # (and R halves of the gathered draft row), not one rank's page.
+            material_fields += (
+                "tpu-raiden-offload-ns11-ranks-per-partition",
+                ranks_per_partition,
+            )
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
@@ -2580,12 +2984,17 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
         # backend, which is right only when the store has no storage tier:
         # with one, every save needs every worker to write its shard.
         backend_configs: Sequence[object] = (),
+        # The store's node id for this worker (and its worker id
+        # `shard_<node_id>`); None: `rank`. Partitioned offload: 0, the
+        # only worker of its partition's store.
+        node_id: int | None = None,
     ):
         import numpy as np
         import torch
 
         # Set before either branch below starts the registration thread.
         self._backend_configs = list(backend_configs)
+        self._node_id = node_id
 
         (kernel_block_size, per_block_shape, kv_dtype, device_block_size) = (
             resolve_kernel_geometry(vllm_config, kv_cache_config)
@@ -2743,6 +3152,7 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
     # Class defaults cover instances built without __init__ (tests).
     _host_blocks_resolver: Callable[[], int | None] | None = None
     _pool_wait_started: float | None = None
+    _node_id: int | None = None
 
     def _resolve_host_blocks(self) -> bool | None:
         """True when the host block count is known; False to wait; None to
@@ -2823,8 +3233,8 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
                         host_blocks_to_allocate=self._host_blocks_to_allocate,
                         raiden_worker_port=0,
                         raiden_controller_address=self._controller_address,
-                        worker_id=f"shard_{self._rank}",
-                        node_id=self._rank,
+                        worker_id=f"shard_{self._registered_node_id()}",
+                        node_id=self._registered_node_id(),
                         **storage_kwargs,
                     )
                     logger.info(
@@ -2879,6 +3289,9 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
                 next_note = time.monotonic() + 30.0
             self._stop_registration.wait(delay)
             delay = min(delay * 2, 5.0)
+
+    def _registered_node_id(self) -> int:
+        return self._rank if self._node_id is None else self._node_id
 
     def submit_store(self, job_id, src_spec, dst_spec) -> bool:
         raise AssertionError(
@@ -3304,8 +3717,11 @@ def build_worker_storage_backend_config(
 
 
 def _engine_nnodes(parallel_config: Any) -> int:
-    """Nodes one engine's workers span."""
-    return max(int(parallel_config.nnodes_within_dp), 1)
+    """Nodes one engine's workers span (1 when it cannot be told)."""
+    try:
+        return max(int(parallel_config.nnodes_within_dp), 1)
+    except Exception:
+        return 1
 
 
 class TPURaidenStoreOffloadingSpec(OffloadingSpec):
@@ -3340,6 +3756,41 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # Count all ranks in the distributed execution group (TP * PP * PCP)
         # for registration barriers, save fanout, and total host capacity sizing.
         self.world_size = parallel.world_size
+        # Partitioned offload (additional_config kv_offload_partitioned with
+        # kv_rank_partitions = N): one store per partition; 0 = one store.
+        from vllm_torchtpu.offload.partitioned_manager import (
+            cross_partition_enabled,
+            gathered_draft_enabled,
+            offload_partitions,
+            ranks_per_partition,
+        )
+
+        self.partitions = offload_partitions(vllm_config)
+        # Ranks per partition (`ranks_per_partition`): 1 = one rank per
+        # owner; R > 1 = R ranks split each owner's KV by heads and share
+        # its store (world R).
+        self.ranks_per_partition = 1
+        # Cross-partition REMOTE hits (kv_offload_cross_partition): every
+        # partition store joins this engine's global registry, so an owner
+        # that misses in its own store reads another partition's copy.
+        self.cross_partition = cross_partition_enabled(vllm_config)
+        # With a drafter, each store's rows also hold every rank's share of
+        # its blocks' draft pages (`gathered_draft`): still one store per
+        # partition, one worker each.
+        self.gathered_draft = gathered_draft_enabled(vllm_config)
+        if self.partitions:
+            if parallel.pp_size > 1 or parallel.pcp_size > 1 or parallel.dcp_size > 1:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: partitioned offload needs "
+                    f"PP = PCP = DCP = 1, got pp={parallel.pp_size}, "
+                    f"pcp={parallel.pcp_size}, dcp={parallel.dcp_size}"
+                )
+            try:
+                self.ranks_per_partition = ranks_per_partition(
+                    self.world_size, self.partitions
+                )
+            except ValueError as e:
+                raise ValueError(f"TPURaidenOffloadingConnector: {e}") from None
 
         # Ensure model-level hybrid flag and KV cache group specs agree before
         # resolving attention kernel geometry.
@@ -3432,6 +3883,12 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             default=False,
             what="kv_connector_extra_config.skip_draft_kv",
         )
+        if self.skip_draft_kv and self.gathered_draft:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: partitioned offload restores the "
+                "draft KV (gathered draft rows); skip_draft_kv would leave stale "
+                "draft rows after a host load"
+            )
         if self.skip_draft_kv:
             if vllm_config.speculative_config is None:
                 raise ValueError(
@@ -3447,6 +3904,43 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     "by --disable-hybrid-kv-cache-manager next to MLA caches)"
                 )
             bytes_per_block_all_ranks -= draft_bytes
+        elif self.gathered_draft and self.partitions > 1:
+            # Partitioned offload gathers every rank's draft share onto each
+            # owner partition's host store, so across all `partitions` stores
+            # the host pool pins `partitions` full copies of `draft_bytes` per
+            # logical block instead of 1. Add the extra `(partitions - 1)`
+            # copies so `cpu_bytes_to_use="auto"` and fit checks do not
+            # under-size host RAM and OOM-kill workers during registration.
+            draft_bytes = all_ranks_draft_kv_bytes_per_block()
+            if draft_bytes:
+                bytes_per_block_all_ranks += draft_bytes * (self.partitions - 1)
+        if parse_staging_blocks(self.extra_config) > 0:
+            uniform_pp_l3 = (
+                int(getattr(parallel, "pp_size", 1) or 1) > 1
+                and bool(str(self.extra_config.get("global_registry_address", "")).strip())
+            )
+            max_rank = (
+                _max_rank_non_draft_kv_bytes_per_block
+                if self.skip_draft_kv
+                else _max_rank_kv_bytes_per_block
+            )
+            if uniform_pp_l3 and max_rank:
+                from vllm_torchtpu.offload.raiden_staging import padded_row_bytes
+
+                bytes_per_block_all_ranks = self.world_size * padded_row_bytes(max_rank)
+                logger.info(
+                    "TPURaidenOffloadingConnector: uniform PP%d+L3 host block sizing: "
+                    "%d ranks x %d B = %d B/block (skip_draft_kv=%s)",
+                    parallel.pp_size,
+                    self.world_size,
+                    padded_row_bytes(max_rank),
+                    bytes_per_block_all_ranks,
+                    self.skip_draft_kv,
+                )
+            else:
+                # Staged offload pads each rank's target row up to 4 KiB alignment
+                # (`padded_row_bytes`), adding up to 4 KiB per worker per block.
+                bytes_per_block_all_ranks += self.world_size * 4096
         assert bytes_per_block_all_ranks > 0
         # What one worker moves per sub-block of a load.
         self._sub_block_bytes = bytes_per_block_all_ranks // (
@@ -3492,7 +3986,34 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         self.global_registry_address = str(
             self.extra_config.get("global_registry_address", "")
         )
-        self.store_server_ip = str(self.extra_config.get("store_server_ip", ""))
+        if self.partitions and self.global_registry_address and not self.cross_partition:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: partitioned offload is owner-only; "
+                "global_registry_address (cross-partition REMOTE hits) needs "
+                "additional_config kv_offload_cross_partition = true"
+            )
+        if self.cross_partition and not self.global_registry_address:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: kv_offload_cross_partition needs "
+                "global_registry_address (this engine's registry) in "
+                "kv_connector_extra_config"
+            )
+        if self.partitions and self.block_major_contract is not None:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: partitioned offload does not "
+                "support the block-major KV layout"
+            )
+        self.store_server_ip = str(self.extra_config.get("store_server_ip", "")).strip()
+        if (
+            self.cross_partition
+            and _parse_auto_registry_port(self.global_registry_address) is not None
+            and not self.store_server_ip
+        ):
+            # Deterministic across EngineCore and all worker processes on the same pod;
+            # never spawns the registry daemon here because workers also construct the spec.
+            self.store_server_ip = (
+                os.environ.get("TPU_RAIDEN_ADVERTISE_HOST", "").strip() or "127.0.0.1"
+            )
         # KV pool group this store's KVTransferSpec is published under; the
         # store nodes absorbing this pool's evictions name the same group.
         # Empty falls back to the raiden job name, which the DP suffix below
@@ -3507,9 +4028,53 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # Staged only: rows reserved for loads, and eager load refill.
         self.load_rows = parse_load_rows(self.extra_config)
         validate_load_rows(self.load_rows, self.staging_blocks)
+        # Staged only: rows loads leave free for stores.
+        self.store_reserve_rows = parse_store_reserve_rows(self.extra_config)
+        validate_store_reserve_rows(self.store_reserve_rows, self.staging_blocks)
+        # Staged only: load rows a data-losing store may borrow.
+        self.urgent_borrow_load_rows = parse_urgent_borrow_load_rows(self.extra_config)
+        validate_urgent_borrow_load_rows(self.urgent_borrow_load_rows, self.load_rows)
         self.eager_load_refill = parse_eager_load_refill(self.extra_config)
         if self.eager_load_refill and not self.staging_blocks:
             raise ValueError(f"eager_load_refill needs {STAGING_BLOCKS_KEY} > 0")
+        # Staged + eager only: ack a landed load's unpack in the output of the
+        # step whose forward it precedes (`_run_staging` in raiden_connector).
+        self.same_step_ack = parse_same_step_ack(self.extra_config)
+        if self.same_step_ack:
+            if not self.eager_load_refill:
+                raise ValueError(
+                    "staging_same_step_ack needs eager_load_refill (the unpack "
+                    "must run before the step's forward)"
+                )
+            sched_cfg = getattr(vllm_config, "scheduler_config", None)
+            if getattr(sched_cfg, "async_scheduling", False):
+                raise ValueError(
+                    "staging_same_step_ack needs synchronous scheduling: a "
+                    "step's output must only exist once its forward finished"
+                )
+        # Staged only: unpacks and their acks over a host shared-memory ring
+        # (`staging_channel.StagingSideChannel`). Works with or without
+        # eager_load_refill and staging_same_step_ack (which then applies
+        # only to unpacks the ring had no room for).
+        self.side_channel = parse_side_channel(self.extra_config)
+        if self.side_channel and not self.staging_blocks:
+            raise ValueError(f"staging_side_channel needs {STAGING_BLOCKS_KEY} > 0")
+        # Side channel only: records carry the latest step that used their
+        # destination blocks (`staging_channel`, early_gate).
+        self.gate_last_use = parse_gate_last_use(self.extra_config)
+        if self.gate_last_use and not self.side_channel:
+            raise ValueError(
+                "staging_gate_last_use needs staging_side_channel (the early "
+                "gate rides the side channel's records)"
+            )
+        # Staged only: the scheduler reports finished host loads itself
+        # (`TPURaidenOffloadingScheduler._sf_report`); the extra config key or
+        # the model's plan knob of the same name.
+        self.sched_finish = parse_sched_finish(self.extra_config) or bool(
+            staging_sched_finish(vllm_config)
+        )
+        if self.sched_finish and not self.staging_blocks:
+            raise ValueError(f"staging_sched_finish needs {STAGING_BLOCKS_KEY} > 0")
         if self.staging_blocks:
             if not is_multi_shapes_geometry(per_block_shape):
                 raise ValueError(
@@ -3536,6 +4101,9 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             offloaded_group_ids=tuple(group.group_id for group in config.groups),
             skip_draft_kv=self.skip_draft_kv,
             staged_rows=self.staging_blocks > 0,
+            partitioned=self.partitions,
+            gathered_draft=self.gathered_draft,
+            ranks_per_partition=self.ranks_per_partition,
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.
@@ -3557,6 +4125,11 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             model_name=vllm_config.model_config.model,
             pp_size=parallel.pp_size,
         )
+        if self.partitions and self.storage_config is not None:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: partitioned offload does not "
+                "support the storage tier"
+            )
 
         # Offset controller port by local data parallel (DP) rank so multiple
         # DP replicas colocated on the same host bind unique control ports.
@@ -3569,6 +4142,11 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             self.extra_config.get("raiden_controller_port", _DEFAULT_CONTROLLER_PORT)
         )
         self.raiden_controller_port = dp_rank_local + base_controller_port
+        if self.partitions:
+            # Partition p's store listens on raiden_controller_port + p.
+            self.raiden_controller_port = (
+                base_controller_port + dp_rank_local * self.partitions
+            )
         if isinstance(self.raiden_controller_port, int):
             ephemeral_low, ephemeral_high = _get_ephemeral_port_range()
             if ephemeral_low <= self.raiden_controller_port <= ephemeral_high:
@@ -3599,6 +4177,21 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         self._manager: RaidenOffloadingManager | None = None
         self._worker: RaidenStoreOffloadingWorker | None = None
 
+    def cross_partition_pool_group(self) -> str:
+        """The pool group every partition store joins under cross-partition
+        REMOTE. Defaults to the raiden job name, which is per engine (DP
+        suffix)."""
+        return self.kv_pool_group or f"{self.raiden_job_name}-xpart"
+
+    def partition_port(self, partition: int) -> int:
+        """Controller port of partition ``partition``'s store."""
+        return int(self.raiden_controller_port) + partition
+
+    def partition_job_name(self, partition: int) -> str:
+        """Raiden job name of partition ``partition``'s store (distinct
+        `RaidenId` per store)."""
+        return f"{self.raiden_job_name}-p{partition}"
+
     def _set_capacity(self, offload_logical_blocks: int) -> None:
         self.offload_logical_blocks_capacity = int(offload_logical_blocks)
         assert self.offload_logical_blocks_capacity > 0, (
@@ -3615,7 +4208,12 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         )
 
     def _engines_on_host(self) -> int:
-        return max(int(self.vllm_config.parallel_config.data_parallel_size_local), 1)
+        try:
+            return max(
+                int(self.vllm_config.parallel_config.data_parallel_size_local), 1
+            )
+        except Exception:
+            return 1
 
     def _size_host_pool(self) -> None:
         """Scheduler side, after warm-up and right before the controller
@@ -3758,6 +4356,9 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     ),
                     dict(storage.properties) or "none",
                 )
+            if self.partitions:
+                self._manager = self._partitioned_manager()
+                return self._manager
             self._manager = RaidenOffloadingManager(
                 kernel_physical_blocks_capacity=self.kernel_physical_blocks_capacity,
                 offload_logical_blocks_capacity=self.offload_logical_blocks_capacity,
@@ -3780,6 +4381,125 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 max_inflight_load_runs=envs.VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS,
             )
         return self._manager
+
+    def _partitioned_manager(self) -> OffloadingManager:
+        """One store per partition, each with one worker (rank p, node id 0)
+        on its own port and job name. A key costs one rank's page, so with the
+        capacity of the single store (pool bytes over the all-ranks bytes per
+        block) each store pins 1/N of the pool, on its rank's host, as the
+        single store's workers do; N times as many distinct keys fit. With a
+        drafter the worker's rows also carry the gathered draft page
+        (`gathered_draft`); the stores do not change.
+
+        With R ranks per partition (`ranks_per_partition`) store p has world
+        R: ranks R * p + h register as node h, each its own head share at the
+        same row ids. Every worker still pins `capacity` rows of its own
+        bytes, so the stores together pin the same pool."""
+        from vllm_torchtpu.offload.partitioned_manager import (
+            PartitionedRaidenManager,
+        )
+
+        assert self.kernel_physical_blocks_capacity is not None
+        assert self.offload_logical_blocks_capacity is not None
+
+        # Cross-partition REMOTE: each store joins the engine's registry in
+        # one pool group. When global_registry_address is "auto" or "auto:<port>",
+        # spawn/reuse a local loopback global_registry_server here on EngineCore.
+        cross: dict[str, Any] = {}
+        if self.cross_partition:
+            if _parse_auto_registry_port(self.global_registry_address) is not None:
+                self.global_registry_address = _ensure_local_global_registry(
+                    self.global_registry_address,
+                    host=self.store_server_ip or "127.0.0.1",
+                )
+            cross = dict(
+                global_registry_address=self.global_registry_address,
+                kv_pool_group=self.cross_partition_pool_group(),
+            )
+
+        def store_kwargs(port: int, job_name: str) -> dict[str, Any]:
+            kwargs: dict[str, Any] = dict(
+                kv_pool_group=self.kv_pool_group, key_namespace=self.key_namespace
+            )
+            kwargs.update(cross)
+            return dict(
+                kernel_physical_blocks_capacity=self.kernel_physical_blocks_capacity,
+                offload_logical_blocks_capacity=self.offload_logical_blocks_capacity,
+                device_block_size_factor=self.device_block_size_factor,
+                world_size=self.ranks_per_partition,
+                raiden_controller_port=port,
+                raiden_job_name=job_name,
+                store_server_ip=self.store_server_ip,
+                **kwargs,
+                dp_rank=self.dp_rank,
+                max_inflight_load_sub_blocks=self._sub_blocks(
+                    envs.VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_MIB
+                ),
+                max_inflight_store_sub_blocks=self._sub_blocks(
+                    envs.VLLM_TPU_OFFLOAD_MAX_INFLIGHT_STORE_MIB
+                ),
+                max_inflight_load_runs=envs.VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS,
+            )
+
+        all_kwargs = [
+            store_kwargs(self.partition_port(p), self.partition_job_name(p))
+            for p in range(self.partitions)
+        ]
+        attrs = {"_poll_loads_with_remote": True}
+        if envs.TPU_RAIDEN_STORE_SERVERS:
+            # One KVCacheStore per OS process (native): each store runs in
+            # its own store-server process behind an RPC proxy.
+            from vllm_torchtpu.offload.store_server import (
+                StoreServerConfig,
+                start_store_servers,
+            )
+
+            managers: list[Any] = start_store_servers(
+                [
+                    StoreServerConfig(
+                        name=kw["raiden_job_name"], kwargs=kw, attrs=dict(attrs)
+                    )
+                    for kw in all_kwargs
+                ]
+            )
+        else:
+            managers = []
+            for kw in all_kwargs:
+                manager = RaidenOffloadingManager(**kw)
+                for attr, value in attrs.items():
+                    setattr(manager, attr, value)
+                managers.append(manager)
+        logger.info(
+            "TPURaidenOffloadingConnector: partitioned offload: %d stores "
+            "(world %d each) on ports %d..%d, %d host blocks each%s%s",
+            self.partitions,
+            self.ranks_per_partition,
+            self.partition_port(0),
+            self.partition_port(self.partitions - 1),
+            self.offload_logical_blocks_capacity,
+            (
+                ", one store-server process per store"
+                if envs.TPU_RAIDEN_STORE_SERVERS
+                else ", in-process"
+            ),
+            (
+                "; rows carry the gathered draft page (every rank's share)"
+                if self.gathered_draft
+                else ""
+            ),
+        )
+        if self.cross_partition:
+            logger.info(
+                "TPURaidenOffloadingConnector: partitioned offload: cross-partition "
+                "REMOTE hits on (registry %s, pool group %s, store server %s): "
+                "an owner's miss reads another partition's copy before P",
+                self.global_registry_address,
+                self.cross_partition_pool_group(),
+                self.store_server_ip,
+            )
+        return PartitionedRaidenManager(
+            managers, self.kv_cache_config.num_blocks // self.partitions
+        )
 
     def _sub_blocks(self, mib: int) -> int:
         """`mib` MiB of one worker's offloaded KV in sub-blocks (0 stays 0)."""
@@ -3807,11 +4527,18 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 f"PP={self.pp_size}"
             )
             rank = coords.engine_rank
+            # Partitioned offload: rank r is node r % R of partition
+            # r // R's store (R ranks per partition; R = 1: the only worker,
+            # node 0, of store r).
+            rpp = self.ranks_per_partition
+            port = (
+                self.partition_port(rank // rpp)
+                if self.partitions
+                else self.raiden_controller_port
+            )
             # Direct workers to dial the controller on store_server_ip when configured
             # (bind-and-advertise), falling back to loopback (127.0.0.1) for local runs.
-            controller_address = _host_port(
-                self.store_server_ip or "127.0.0.1", self.raiden_controller_port
-            )
+            controller_address = _host_port(self.store_server_ip or "127.0.0.1", port)
             backend_configs: list[object] = []
             if self.storage_config is not None:
                 from tpu_sync.api.torch.kv_cache_manager import _torch_impl
@@ -3844,5 +4571,6 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 rank=rank,
                 block_major_contract=self.block_major_contract,
                 backend_configs=backend_configs,
+                **({"node_id": rank % rpp} if self.partitions else {}),
             )
         return self._worker

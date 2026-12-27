@@ -36,13 +36,15 @@ import os
 import statistics
 import time
 
+from minimax_knob_env import environ  # noqa: E402  (scripts/)
+
 # The served c48 / c64 (DCP 4) decode settings of the unfused path.
 for _k, _v in (
-    ("TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_KERNEL", "1"),
-    ("TPU_MINIMAX_M3_MSA_DECODE_ONE_CALL", "1"),
+    ("msa_decode_work_list_kernel", "1"),
+    ("msa_decode_one_call", "1"),
     ("TPU_TIGHT_VMEM", "1"),
 ):
-    os.environ.setdefault(_k, _v)
+    environ.setdefault(_k, _v)
 
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
@@ -50,7 +52,7 @@ import numpy as np  # noqa: E402
 from jax.sharding import Mesh, NamedSharding  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
-from vllm_torchtpu.models.minimax_m3.kernels import (  # noqa: E402
+from vllm_torchtpu.models.minimax_m3.experimental.kernels import (  # noqa: E402
     msa_attention_lse,
     msa_dcp_fused4,
     msa_dcp_heads,

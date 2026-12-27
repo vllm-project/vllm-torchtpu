@@ -70,6 +70,18 @@ def _multi(*children):
     )
 
 
+_SETTING_GAPS = pp_validation.pipeline_producer_setting_gaps
+
+
+@pytest.fixture(autouse=True)
+def _complete_producer_settings(monkeypatch):
+    """The feature checks below run with the producer setting bundle
+    complete; the bundle's own tests call `_SETTING_GAPS`."""
+    monkeypatch.setattr(
+        pp_validation, "pipeline_producer_setting_gaps", lambda config: []
+    )
+
+
 # Qwen3.5-0.8B: 24 layers, full attention on every fourth.
 HYBRID_24 = ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(24)]
 
@@ -314,3 +326,85 @@ def test_a_model_with_a_top_k_table_hands_on_two_tensors_per_forward(monkeypatch
         validate_pipeline_parallel_config(_config(pp=4, index_topk=2048))
     monkeypatch.setenv("TPU_PP_RING_DEPTH", "2")
     validate_pipeline_parallel_config(_config(pp=4, index_topk=2048))
+
+
+def _producer(
+    pp=8,
+    rows=0,
+    max_model_len=1048576,
+    connector="TPURaidenConnector",
+    architecture="MiniMaxM3SparseForConditionalGeneration",
+):
+    extra = {"packed_staging_rows": rows} if rows else {}
+    config = _config(
+        pp=pp,
+        kv_transfer=SimpleNamespace(
+            kv_connector=connector,
+            is_kv_producer=True,
+            kv_connector_extra_config=extra,
+        ),
+    )
+    config.parallel_config.decode_context_parallel_size = 1
+    config.cache_config = SimpleNamespace(block_size=128)
+    config.model_config.max_model_len = max_model_len
+    config.model_config.architecture = architecture
+    return config
+
+
+@pytest.fixture
+def producer_env(monkeypatch):
+    monkeypatch.setenv("TPU_RAIDEN_POOL_TAGS_PER_LAYER", "1")
+    monkeypatch.setenv("TPU_PP_HANDOFF", "ring")
+
+
+def test_producer_bundle_complete(producer_env, monkeypatch):
+    monkeypatch.setattr(pp_validation, "pp_stage3_packed_slots", lambda c: 2)
+    assert _SETTING_GAPS(_producer(rows=16384)) == []
+    # packed staging off: no rows to check
+    assert _SETTING_GAPS(_producer()) == []
+
+
+def test_producer_bundle_names_each_missing_setting(monkeypatch):
+    monkeypatch.delenv("TPU_RAIDEN_POOL_TAGS_PER_LAYER", raising=False)
+    monkeypatch.setenv("TPU_PP_HANDOFF", "wave")
+    monkeypatch.setattr(pp_validation, "pp_stage3_packed_slots", lambda c: 4)
+    # packed staging off: neither per-layer tags nor a whole-row tag
+    gaps = _SETTING_GAPS(_producer())
+    assert len(gaps) == 2
+    assert gaps[0].startswith("TPU_RAIDEN_POOL_TAGS_PER_LAYER=1")
+    assert gaps[1].startswith("TPU_PP_HANDOFF=ring")
+    gaps = _SETTING_GAPS(_producer(rows=16384))
+    assert len(gaps) == 2
+    assert gaps[0].startswith("TPU_PP_HANDOFF=ring")
+    assert "packed_staging_rows >= 32768" in gaps[1]
+    assert "got 16384" in gaps[1]
+
+
+def test_producer_bundle_packed_rows_need_no_per_layer_tags(monkeypatch):
+    # packed rows ship under one whole-row tag without per-layer tags
+    monkeypatch.delenv("TPU_RAIDEN_POOL_TAGS_PER_LAYER", raising=False)
+    monkeypatch.setenv("TPU_PP_HANDOFF", "ring")
+    monkeypatch.setattr(pp_validation, "pp_stage3_packed_slots", lambda c: 4)
+    assert _SETTING_GAPS(_producer(rows=32768)) == []
+    # the whole-row tag is MiniMax M3 only
+    gaps = _SETTING_GAPS(_producer(rows=32768, architecture="Qwen3ForCausalLM"))
+    assert len(gaps) == 1 and gaps[0].startswith("TPU_RAIDEN_POOL_TAGS_PER_LAYER=1")
+
+
+def test_producer_bundle_skips_other_engines(monkeypatch):
+    monkeypatch.delenv("TPU_RAIDEN_POOL_TAGS_PER_LAYER", raising=False)
+    assert _SETTING_GAPS(_producer(pp=1)) == []
+    assert _SETTING_GAPS(_config(pp=8, kv_transfer=RAIDEN_CONSUMER)) == []
+    assert _SETTING_GAPS(_config(pp=8, kv_transfer=OFFLOAD)) == []
+    assert _SETTING_GAPS(_config(pp=8)) == []
+
+
+def test_validation_fails_with_the_missing_settings(monkeypatch):
+    monkeypatch.setattr(pp_validation, "pipeline_producer_setting_gaps", _SETTING_GAPS)
+    monkeypatch.delenv("TPU_RAIDEN_POOL_TAGS_PER_LAYER", raising=False)
+    monkeypatch.setenv("TPU_PP_HANDOFF", "wave")
+    with pytest.raises(
+        ValueError,
+        match="missing required settings: TPU_RAIDEN_POOL_TAGS_PER_LAYER=1.*TPU_PP_HANDOFF=ring",
+    ):
+        validate_pipeline_parallel_config(_producer())

@@ -50,6 +50,12 @@ class SendMeta:
     # the worker registration starts finish_pending (no TTL, no status
     # probe) until finished_req_ids names the request.
     registered_ahead: bool = False
+    # Packed staging slot a pipeline producer packs this send into (plan
+    # knob pp_packed_staging_slots); the consumer pulls that slot's tags.
+    packed_slot: int = 0
+    # Request-owned shadow copy-out (owned_shadow_slots): the send's base
+    # shadow slot; its pull chunk k rides slot (base + k) % slots.
+    shadow_slot: int = 0
 
 
 @dataclass
@@ -78,3 +84,14 @@ class TPUConnectorMetadata(KVConnectorMetadata):
     # Producer request id -> transfer uuid whose ahead-of-finish request-block
     # registration every pipeline stage retires.
     reqs_to_release: dict[ReqId, int] = field(default_factory=dict)
+    # pp_draft_kv_window: (pool block, side slot or -1) map updates of this
+    # step for the draft stage (`core.draft_window`); None with the knob off.
+    draft_window_updates: list[tuple[int, int]] | None = None
+    # owned_shadow_lockstep: producer request id -> finish rank the
+    # scheduler gave it this step; every pipeline stage orders its shadow
+    # slots by it, and the decode by the same rank (`owned_finish_seq`).
+    stage3_finish_seqs: dict[ReqId, int] | None = None
+    # owned_shadow_lockstep (non-flat per-slot buffers): producer request id ->
+    # deterministic per-group base shadow slot assigned at finish, matching the
+    # `owned_shadow_slot` transfer parameter sent to decode.
+    stage3_finish_slots: dict[ReqId, int] | None = None

@@ -263,6 +263,92 @@ def strict_signature(graph: fx.GraphModule) -> tuple:
     return tuple(placeholder_entries(graph))
 
 
+def _source_name(node: fx.Node) -> str | None:
+    """The Dynamo source a placeholder was read from (``L['positions']``,
+    a buffer's attribute path, a size), or None."""
+    source = getattr(node.meta.get("grapharg"), "source", None)
+    try:
+        return None if source is None else source.name()
+    except Exception:  # pragma: no cover - defensive
+        return None
+
+
+def input_keys(graph: fx.GraphModule) -> list[tuple] | None:
+    """One key per placeholder naming what it is: ``(identity or source,
+    kind, dtype, dims)``, a parameter by object (:func:`_identity`), any
+    other input by its Dynamo source (or the placeholder name Dynamo derived
+    from it), a symbolic size by its order among the sizes. None when some
+    placeholder has no example value."""
+    keys: list[tuple] = []
+    for node in graph.graph.nodes:
+        if node.op != "placeholder":
+            break
+        value = _placeholder_value(node)
+        identity = _identity(node)
+        # Dynamo names a placeholder after its source (``l_x_``,
+        # ``l_self_buffers_bias_``) where the source is gone; a symbolic size
+        # is named per trace (``s72``), so the sizes match by their order.
+        name = identity if identity != "~" else (_source_name(node) or node.target)
+        if isinstance(value, torch.SymInt):
+            name = f"symint{sum(k[1] == 'SymInt' for k in keys)}"
+        if value is None:
+            return None
+        if isinstance(value, torch.Tensor):
+            dims = tuple(
+                "?" if isinstance(d, torch.SymInt) else int(d) for d in value.shape
+            )
+            keys.append((name, "Tensor", str(value.dtype), dims))
+        else:
+            keys.append((name, type(value).__name__, None, None))
+    return keys
+
+
+def input_permutation(
+    theirs_sig: Sequence[tuple],
+    theirs: Sequence[tuple] | None,
+    mine_sig: Sequence[tuple],
+    mine: Sequence[tuple] | None,
+) -> list[int] | None:
+    """``perm``: this trace's input ``perm[i]`` is the earlier trace's input
+    i. Where the strict entries agree (:func:`placeholder_entries`), the
+    input stays where it is, as the strict check takes it today (the same
+    weight may be reached by another attribute path, so another name, in
+    each trace). The inputs where they differ must be the same inputs by
+    name (:func:`input_keys`), each once, in another order. None otherwise."""
+    n = len(theirs_sig)
+    if (
+        theirs is None
+        or mine is None
+        or not (len(mine_sig) == len(theirs) == len(mine) == n)
+    ):
+        return None
+    moved = [i for i in range(n) if theirs_sig[i] != mine_sig[i]]
+    where = {mine[j]: j for j in moved}
+    if len(where) != len(moved) or len({theirs[i] for i in moved}) != len(moved):
+        return None
+    perm = list(range(n))
+    for i in moved:
+        if theirs[i] not in where:
+            return None
+        perm[i] = where[theirs[i]]
+    return perm
+
+
+def _moved(
+    theirs: Sequence[tuple],
+    mine: Sequence[tuple],
+    theirs_sig: Sequence[tuple],
+    mine_sig: Sequence[tuple],
+) -> str:
+    """By name, the inputs at which two traces' strict entries differ."""
+    lines = [
+        f"  [{i}] earlier {a} | this {b}"
+        for i, (a, b, x, y) in enumerate(zip(theirs, mine, theirs_sig, mine_sig))
+        if x != y
+    ]
+    return "\n".join(lines[:64]) or "  (none)"
+
+
 def first_difference(theirs: Sequence[tuple], mine: Sequence[tuple]) -> str:
     """The first placeholder at which two strict signatures differ, in words."""
     fields = ("position", "identity", "kind", "dtype", "shape", "alias")
@@ -309,6 +395,8 @@ class BucketExecutables:
         self._variants: dict[
             tuple[str | None, str], list[tuple[tuple, Callable[..., Any], int]]
         ] = {}
+        # Each variant's input_keys, in the same order as ``_variants``.
+        self._variant_keys: dict[tuple[str | None, str], list[list | None]] = {}
 
     def get(
         self, cache_dir: str | None, key: str, graph: fx.GraphModule
@@ -340,6 +428,9 @@ class BucketExecutables:
             variants = self._variants.setdefault((cache_dir, key), [])
             if all(theirs != signature for theirs, _, _ in variants):
                 variants.append((signature, runnable, self.traces))
+                self._variant_keys.setdefault((cache_dir, key), []).append(
+                    input_keys(graph)
+                )
 
     def get_strict(
         self, cache_dir: str | None, key: str, graph: fx.GraphModule
@@ -363,6 +454,38 @@ class BucketExecutables:
             f"{first_difference(theirs, mine)}; built by trace {trace}, "
             f"this is trace {self.traces}; cache dir {cache_dir}"
         )
+
+    def get_permuted(
+        self, cache_dir: str | None, key: str, graph: fx.GraphModule
+    ) -> tuple[Callable[..., Any] | None, str]:
+        """An earlier variant of the bucket whose inputs are this graph's in
+        another order (matched by name, :func:`input_keys`), wrapped to take
+        them in this graph's order; else None. Also the moved inputs, in
+        words (or why none matched)."""
+        variants = self._variants.get((cache_dir, key), [])
+        all_keys = self._variant_keys.get((cache_dir, key), [])
+        mine = input_keys(graph)
+        if mine is None:
+            return None, "this trace's inputs are not all named"
+        mine_sig = strict_signature(graph)
+        why = "no earlier variant names the same inputs"
+        for (theirs_sig, runnable, trace), theirs in zip(variants, all_keys):
+            perm = input_permutation(theirs_sig, theirs, mine_sig, mine)
+            if perm is None:
+                if theirs is not None:
+                    why = (
+                        f"trace {trace} differs:\n"
+                        f"{_moved(theirs, mine, theirs_sig, mine_sig)}"
+                    )
+                continue
+
+            def permuted(*args: Any, _run=runnable, _perm=perm) -> Any:
+                return _run(*[args[i] for i in _perm])
+
+            assert theirs is not None
+            moved = _moved(theirs, mine, theirs_sig, mine_sig)
+            return permuted, f"trace {trace}, moved:\n{moved}"
+        return None, why
 
     def variant_tag(
         self, cache_dir: str | None, key: str, graph: fx.GraphModule
@@ -424,6 +547,8 @@ def runnable_for(
     Refusing here leaves the bucket to the trace that owns it, which is the
     only one that can rebuild a wrapper matching the executable.
     """
+    if _session is not None:
+        _dump(cache_dir, key, graph)
     if _session is not None and strict_enabled():
         return _strict_runnable_for(cache_dir, key, graph, size)
     ready = _session.get(cache_dir, key, graph) if _session else None
@@ -457,6 +582,27 @@ def runnable_for(
     return refuse
 
 
+def _dump(cache_dir: str | None, key: str, graph: fx.GraphModule) -> None:
+    """TPU_SHAPE_VARIANTS_DUMP: this trace's input list for the bucket, on
+    rank 0 (its cache dir) only."""
+    from vllm_torchtpu import envs
+
+    if not envs.TPU_SHAPE_VARIANTS_DUMP or "rank_0_" not in str(cache_dir):
+        return
+    assert _session is not None
+    nodes = [n for n in graph.graph.nodes if n.op == "placeholder"]
+    named = {i: _source_name(n) for i, n in enumerate(nodes)}
+    for i, entry in enumerate(placeholder_entries(graph)):
+        logger.warning(
+            "[shape-variants] dump trace%d %s [%d] %s %s",
+            _session.traces,
+            key,
+            i,
+            entry[2:5],
+            named.get(i),
+        )
+
+
 def _strict_runnable_for(
     cache_dir: str | None, key: str, graph: fx.GraphModule, size: int | None
 ) -> Callable[..., Any] | None:
@@ -485,6 +631,19 @@ def _strict_runnable_for(
                 difference,
             )
             return None
+        permuted, moved = _session.get_permuted(cache_dir, key, graph)
+        if permuted is not None:
+            # The same inputs in another order: the earlier trace's executable
+            # runs on this trace's inputs, reordered (by name, so never two
+            # same-shaped inputs swapped).
+            logger.warning(
+                "[shape-variants] %s handed over by an earlier trace with its "
+                "inputs reordered (%s); %s",
+                key,
+                difference,
+                moved,
+            )
+            return permuted
         raise ShapeSpecializationError(
             f"{key}: this trace cannot compile the bucket ({reason}) and "
             "cannot take over the executable an earlier trace built, because "
@@ -492,7 +651,8 @@ def _strict_runnable_for(
             "follows first use, so a buffer read in a different place, a "
             "different number of inputs, or two buffers that alias on one "
             "trace only moves it; make both traces read their inputs the same "
-            "way (tests/utils/placeholder_signature.py checks this on CPU)."
+            "way (tests/utils/placeholder_signature.py checks this on CPU). "
+            f"By name: {moved}"
         )
     if reason is None:
         return None
@@ -734,6 +894,16 @@ def _placeholder_runnable(
 
     def for_size(size: int | None) -> Callable[..., Any]:
         def run(*args: Any) -> Any:
+            from vllm_torchtpu import envs
+
+            if envs.TPU_HOST_PIECEWISE_SHAPE_CACHE and not deferring():
+                # A cached dispatch must never reach a placeholder: its
+                # output is shapes only (zeros), not the model's.
+                raise ShapeSpecializationError(
+                    f"deferred placeholder runnable for bucket {size} was "
+                    "invoked outside shape_variants.trace_only(); a stale "
+                    "runnable reference survived deferred compilation"
+                )
             tokens = int(args[sym_shape_indices[0]]) if sym_shape_indices else size
             substitution = {symbol: tokens for symbol in symbols}
             device = next(

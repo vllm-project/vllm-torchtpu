@@ -15,7 +15,11 @@
 import argparse
 import asyncio
 import codecs
+import collections
+import hashlib
 import itertools
+import json
+import re
 import logging
 import os
 import threading
@@ -80,6 +84,123 @@ def _proxy_latency_interval() -> float:
 _PROXY_LATENCY = _ProxyLatencyTracker(_proxy_latency_interval())
 
 
+def affinity_key(req_data: dict, nchars: int) -> str | None:
+    """Conversation key for prefix-affinity routing: a hash of the first
+    `nchars` characters of the request's messages (chat) or prompt. Requests
+    of one conversation (and subagents sharing its opening) map to one key."""
+    body = req_data.get("messages")
+    if body is None:
+        body = req_data.get("prompt")
+    if body is None:
+        return None
+    return hashlib.sha1(
+        _sorted_json_prefix(body, nchars).encode("utf-8", "replace")
+    ).hexdigest()
+
+
+def _sorted_json_prefix(body: Any, nchars: int) -> str:
+    """``json.dumps(body, sort_keys=True)[:nchars]`` without serializing the
+    whole body. A list body (chat messages) is serialized one element at a
+    time and stops once ``nchars`` characters exist; json.dumps joins list
+    items with ", " inside "[...]", so the prefix is identical. Multi-MB
+    agentic prompts made the full dump a per-request event-loop stall."""
+    if isinstance(body, str):
+        return body[:nchars]
+    if not isinstance(body, list):
+        return json.dumps(body, sort_keys=True)[:nchars]
+    parts = ["["]
+    size = 1
+    for i, item in enumerate(body):
+        if size >= nchars:
+            break
+        piece = (", " if i else "") + json.dumps(item, sort_keys=True)
+        parts.append(piece)
+        size += len(piece)
+    else:
+        parts.append("]")
+    return "".join(parts)[:nchars]
+
+
+class _StickyMap:
+    """Key -> instance index, LRU-bounded."""
+
+    def __init__(self, capacity: int = 65536):
+        self._map: collections.OrderedDict[str, int] = collections.OrderedDict()
+        self._capacity = capacity
+
+    def get(self, key: str) -> int | None:
+        idx = self._map.get(key)
+        if idx is not None:
+            self._map.move_to_end(key)
+        return idx
+
+    def put(self, key: str, idx: int) -> None:
+        self._map[key] = idx
+        self._map.move_to_end(key)
+        while len(self._map) > self._capacity:
+            self._map.popitem(last=False)
+
+
+class _PrefillRouter:
+    """Picks a prefill instance. round_robin cycles; affinity keeps a
+    conversation on the P that computed (and caches) its prefix, re-homing it
+    to the least-loaded P when the sticky one has more than `slack` requests
+    in flight above the least-loaded one."""
+
+    def __init__(self, num: int, policy: str, slack: int = 8):
+        self.policy = policy
+        self.slack = slack
+        self.inflight = [0] * num
+        self.dispatched = [0] * num
+        self.rehomed = 0
+        self._cycle = itertools.cycle(range(num))
+        self._sticky = _StickyMap()
+
+    def _least_loaded(self) -> int:
+        low = min(self.inflight)
+        for _ in range(len(self.inflight)):
+            idx = next(self._cycle)
+            if self.inflight[idx] == low:
+                return idx
+        return 0
+
+    def acquire(self, key: str | None = None) -> int:
+        if self.policy == "affinity" and len(self.inflight) > 1:
+            idx = self._sticky.get(key) if key is not None else None
+            if idx is None or self.inflight[idx] > min(self.inflight) + self.slack:
+                if idx is not None:
+                    self.rehomed += 1
+                idx = self._least_loaded()
+                if key is not None:
+                    self._sticky.put(key, idx)
+        else:
+            idx = next(self._cycle)
+        self.inflight[idx] += 1
+        self.dispatched[idx] += 1
+        return idx
+
+    def release(self, idx: int) -> None:
+        self.inflight[idx] -= 1
+
+
+_METRIC_RE = re.compile(
+    r"^(vllm:kv_cache_usage_perc|vllm:num_requests_running|vllm:num_requests_waiting)"
+    r"(?:\{[^}]*\})?\s+([0-9.eE+-]+)$"
+)
+
+
+def parse_engine_metrics(text: str) -> dict[str, float]:
+    """kv_cache_usage_perc / num_requests_running / num_requests_waiting from
+    a vLLM /metrics page (summed over label sets)."""
+    out: dict[str, float] = {}
+    for line in text.splitlines():
+        m = _METRIC_RE.match(line.strip())
+        if m:
+            name = m.group(1).split(":", 1)[1]
+            out[name] = out.get(name, 0.0) + float(m.group(2))
+    return out
+
+
 class _DecodeRouter:
     """Picks a decode instance once a request's prefill returns.
 
@@ -88,16 +209,65 @@ class _DecodeRouter:
     counts change only on the event loop, so no lock is needed.
     """
 
-    def __init__(self, num_decodes: int, policy: str, log_interval_s: float):
+    def __init__(
+        self,
+        num_decodes: int,
+        policy: str,
+        log_interval_s: float,
+        max_num_seqs: int = 64,
+        slack: float = 0.15,
+        kv_high: float = 0.92,
+    ):
         self.policy = policy
         self.inflight = [0] * num_decodes
         self.dispatched = [0] * num_decodes
         self._cycle = itertools.cycle(range(num_decodes))
         self._log_interval_s = log_interval_s
         self._next_log = time.monotonic() + log_interval_s
+        # affinity_kv: polled engine metrics per instance and sticky keys.
+        self.metrics: list[dict[str, float]] = [{} for _ in range(num_decodes)]
+        self.max_num_seqs = max(max_num_seqs, 1)
+        self.slack = slack
+        self.kv_high = kv_high
+        self.rehomed = 0
+        self._sticky = _StickyMap()
 
-    def acquire(self) -> int:
-        if self.policy == "least_loaded":
+    def score(self, idx: int) -> float:
+        """Load of a decode instance: KV usage + running and waiting shares of
+        max_num_seqs; proxy inflight stands in until metrics arrive."""
+        m = self.metrics[idx]
+        n = float(self.max_num_seqs)
+        if not m:
+            return self.inflight[idx] / n
+        return (
+            m.get("kv_cache_usage_perc", 0.0)
+            + max(m.get("num_requests_running", 0.0), self.inflight[idx]) / n
+            + 2.0 * m.get("num_requests_waiting", 0.0) / n
+        )
+
+    def _best(self) -> int:
+        scores = [self.score(i) for i in range(len(self.inflight))]
+        low = min(scores)
+        for _ in range(len(scores)):
+            idx = next(self._cycle)
+            if scores[idx] == low:
+                return idx
+        return 0
+
+    def acquire(self, key: str | None = None) -> int:
+        if self.policy == "affinity_kv" and len(self.inflight) > 1:
+            idx = self._sticky.get(key) if key is not None else None
+            if idx is not None:
+                best = self._best()
+                kv = self.metrics[idx].get("kv_cache_usage_perc", 0.0)
+                if kv > self.kv_high or self.score(idx) > self.score(best) + self.slack:
+                    self.rehomed += 1
+                    idx = best
+            else:
+                idx = self._best()
+            if key is not None:
+                self._sticky.put(key, idx)
+        elif self.policy == "least_loaded":
             low = min(self.inflight)
             # Some index holds the minimum, so this stops within one lap.
             for _ in range(len(self.inflight)):
@@ -120,11 +290,29 @@ class _DecodeRouter:
         now = time.monotonic()
         if now >= self._next_log:
             self._next_log = now + self._log_interval_s
+            s3_state = getattr(self, "stage3_state", None)
+            s3_str = ""
+            if s3_state is not None and getattr(s3_state, "stage3_limit", 0) > 0:
+                s3_str = (
+                    f" stage3_inflight={s3_state.stage3_inflight}"
+                    f"/{s3_state.stage3_limit}"
+                )
             print(
                 f"PERF PROXY decode_routing policy={self.policy} "
-                f"dispatched={self.dispatched} inflight={self.inflight}",
+                f"dispatched={self.dispatched} inflight={self.inflight}"
+                f" rehomed={self.rehomed} scores="
+                f"{[round(self.score(i), 3) for i in range(len(self.inflight))]}"
+                f"{s3_str}",
                 flush=True,
             )
+            prefill = getattr(self, "prefill_router", None)
+            if prefill is not None:
+                print(
+                    f"PERF PROXY prefill_routing policy={prefill.policy} "
+                    f"dispatched={prefill.dispatched} inflight={prefill.inflight} "
+                    f"rehomed={prefill.rehomed}",
+                    flush=True,
+                )
 
 
 def _env_int(name: str, default: int) -> int:
@@ -139,6 +327,161 @@ def _env_float(name: str, default: float) -> float:
         return float(os.getenv(name, str(default)))
     except ValueError:
         return default
+
+
+def _keepalive_listen_socket(host: str, port: int, keepidle_s: int):
+    """A bound TCP listening socket with server-side keepalive probes:
+    first probe after `keepidle_s` idle seconds, then every
+    PROXY_TCP_KEEPINTVL_S (default 30) seconds, giving up after
+    PROXY_TCP_KEEPCNT (default 8) unanswered probes."""
+    import socket
+
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, keepidle_s)
+    sock.setsockopt(
+        socket.IPPROTO_TCP,
+        socket.TCP_KEEPINTVL,
+        max(1, _env_int("PROXY_TCP_KEEPINTVL_S", 30)),
+    )
+    sock.setsockopt(
+        socket.IPPROTO_TCP, socket.TCP_KEEPCNT, max(1, _env_int("PROXY_TCP_KEEPCNT", 8))
+    )
+    sock.bind((host, port))
+    return sock
+
+
+# Large request bodies (agentic prompts reach 0.5-0.7M tokens, several MB of
+# JSON) are parsed and re-serialized in a worker thread: done inline, every
+# request stalls the event loop for tens of ms, and at c256 those stalls add
+# up to seconds in which the proxy neither reads client bodies nor answers
+# them, which shows up client-side as broken pipes / connection timeouts.
+_BODY_OFFLOOP_MIN_BYTES = _env_int("PROXY_BODY_OFFLOOP_MIN_BYTES", 262144)
+
+
+def _json_dumps_bytes(obj: Any) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+async def _loads_maybe_offloop(body: bytes) -> Any:
+    if _BODY_OFFLOOP_MIN_BYTES > 0 and len(body) >= _BODY_OFFLOOP_MIN_BYTES:
+        return await asyncio.to_thread(json.loads, body)
+    return json.loads(body)
+
+
+async def _dumps_maybe_offloop(obj: Any, size_hint: int) -> bytes:
+    if _BODY_OFFLOOP_MIN_BYTES > 0 and size_hint >= _BODY_OFFLOOP_MIN_BYTES:
+        return await asyncio.to_thread(_json_dumps_bytes, obj)
+    return _json_dumps_bytes(obj)
+
+
+class _LoopLagMonitor:
+    """Measures event-loop lag: a task sleeps ``tick_s`` and records how late
+    it wakes. Logs a PERF PROXY loop_lag line when one wake is later than
+    PROXY_LOOP_LAG_LOG_MS (0 disables logging); the max is also kept for
+    the latency summary."""
+
+    def __init__(self, tick_s: float = 0.05, log_ms: float | None = None):
+        self.tick_s = tick_s
+        self.log_ms = (
+            _env_float("PROXY_LOOP_LAG_LOG_MS", 1000.0) if log_ms is None else log_ms
+        )
+        self.max_ms = 0.0
+        self.samples = 0
+
+    async def run(self) -> None:
+        loop = asyncio.get_running_loop()
+        while True:
+            t0 = loop.time()
+            await asyncio.sleep(self.tick_s)
+            lag_ms = max(0.0, (loop.time() - t0 - self.tick_s) * 1000.0)
+            self.samples += 1
+            self.max_ms = max(self.max_ms, lag_ms)
+            if self.log_ms > 0 and lag_ms >= self.log_ms:
+                print(f"PERF PROXY loop_lag ms={lag_ms:.1f}", flush=True)
+
+
+# Kernel TCP counters that tell why a client connect can go unanswered under a
+# connection burst (listen-queue overflow, SYN drops, PAWS / TIME_WAIT rejects).
+_TCP_STAT_KEYS = (
+    "ListenOverflows",
+    "ListenDrops",
+    "TCPReqQFullDrop",
+    "TCPReqQFullDoCookies",
+    "SyncookiesSent",
+    "SyncookiesFailed",
+    "PAWSActive",
+    "PAWSEstab",
+    "TCPTimeWaitOverflow",
+    "TW",
+    "TWRecycled",
+    "TWKilled",
+    "TCPAbortOnData",
+)
+
+
+def _read_tcp_stats(path: str = "/proc/net/netstat") -> dict[str, int]:
+    """TcpExt counters in `_TCP_STAT_KEYS` (empty if unreadable)."""
+    try:
+        lines = open(path).read().splitlines()
+    except OSError:
+        return {}
+    out: dict[str, int] = {}
+    for names, values in zip(lines[::2], lines[1::2]):
+        n, v = names.split(), values.split()
+        if not n or n[0] != "TcpExt:" or len(n) != len(v):
+            continue
+        for key, value in zip(n[1:], v[1:]):
+            if key in _TCP_STAT_KEYS:
+                out[key] = int(value)
+    return out
+
+
+def _read_int(path: str) -> int | None:
+    try:
+        return int(open(path).read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+class _TcpStatsMonitor:
+    """Every PROXY_TCP_STATS_S seconds (0 disables) logs a PERF PROXY tcp_stats
+    line with the counters that changed since the last line, so a lost client
+    connect can be matched to listen overflow, SYN drops or PAWS rejects."""
+
+    def __init__(self, interval_s: float | None = None, path: str = "/proc/net/netstat"):
+        self.interval_s = (
+            _env_float("PROXY_TCP_STATS_S", 10.0) if interval_s is None else interval_s
+        )
+        self.path = path
+        self.last = _read_tcp_stats(path)
+
+    def delta_line(self) -> str | None:
+        now = _read_tcp_stats(self.path)
+        diff = {k: now[k] - self.last.get(k, 0) for k in now if now[k] != self.last.get(k, 0)}
+        self.last = now
+        if not diff:
+            return None
+        return "PERF PROXY tcp_stats " + " ".join(f"{k}=+{v}" for k, v in sorted(diff.items()))
+
+    async def run(self) -> None:
+        if self.interval_s <= 0:
+            return
+        print(
+            "PERF PROXY tcp_stats start somaxconn="
+            f"{_read_int('/proc/sys/net/core/somaxconn')} syn_backlog="
+            f"{_read_int('/proc/sys/net/ipv4/tcp_max_syn_backlog')} syn_retries="
+            f"{_read_int('/proc/sys/net/ipv4/tcp_syn_retries')} "
+            + " ".join(f"{k}={v}" for k, v in sorted(self.last.items())),
+            flush=True,
+        )
+        while True:
+            await asyncio.sleep(self.interval_s)
+            line = self.delta_line()
+            if line:
+                print(line, flush=True)
 
 
 # Retries here are deliberately limited to failures that provably occur before
@@ -200,6 +543,21 @@ async def _backoff_before_retry(
     await asyncio.sleep(delay)
 
 
+# Prefill hop only: a transport error *before any response byte* (the pooled
+# connection was reaped, "Server disconnected without sending a response")
+# is retried once under a fresh X-Request-Id. A fresh id cannot collide with
+# the first attempt inside vLLM (see above); if the first attempt was in fact
+# admitted, the P computes it once more and its parked KV ages out with the
+# producer lease. The decode hop never retries: its id is bound to the KV
+# uuid that prefill minted. PROXY_PREFILL_SAFE_RETRY=0 turns this off.
+_PREFILL_SAFE_RETRY = _env_int("PROXY_PREFILL_SAFE_RETRY", 1) > 0
+_PRE_RESPONSE_ERRORS = (
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+    httpx.WriteError,
+)
+
+
 async def _post_with_retries(
     client_info: dict,
     endpoint: str,
@@ -207,26 +565,62 @@ async def _post_with_retries(
     headers: dict,
     request_id: str,
     phase: str,
+    body: bytes | None = None,
 ):
-    """POST to a backend, retrying only connection-establishment failures."""
-    for attempt in range(_MAX_ATTEMPTS):
+    """POST to a backend. Connection-establishment failures are retried as
+    is; on the prefill hop a failure before the first response byte is
+    retried once under a fresh request id (``_PREFILL_SAFE_RETRY``)."""
+    if body is None:
+        body = _json_dumps_bytes(req_data)
+    headers = {**headers, "Content-Type": "application/json"}
+    client = client_info["client"]
+    safe_retry_left = 1 if (phase == "PREFILL" and _PREFILL_SAFE_RETRY) else 0
+    attempt = 0
+    while True:
         try:
-            response = await client_info["client"].post(
-                endpoint, json=req_data, headers=headers
-            )
-            response.raise_for_status()
-            return response
+            request = client.build_request("POST", endpoint, content=body, headers=headers)
+            response = await client.send(request, stream=True)
         except _PRE_SEND_ERRORS as e:
-            if attempt == _MAX_ATTEMPTS - 1:
+            if attempt >= _MAX_ATTEMPTS - 1:
                 raise
             await _backoff_before_retry(attempt, phase, request_id, e)
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code >= 500:
-                _log_unsafe_transport_failure(phase, request_id, e)
+            attempt += 1
+            continue
+        except _PRE_RESPONSE_ERRORS as e:
+            # No status line came back, so nothing of a response was seen.
+            if safe_retry_left > 0:
+                safe_retry_left -= 1
+                new_id = str(uuid.uuid4())
+                msg = (
+                    f"[RETRY-{phase}-FRESH-ID] req_id={request_id} failed before "
+                    f"any response byte: {e!r}; retrying once as X-Request-Id={new_id}"
+                )
+                print(msg, flush=True)
+                logger.warning(msg)
+                headers = {**headers, "X-Request-Id": new_id}
+                continue
+            _log_unsafe_transport_failure(phase, request_id, e)
             raise
         except httpx.TransportError as e:
             _log_unsafe_transport_failure(phase, request_id, e)
             raise
+        # A response has started: from here on nothing is retried.
+        try:
+            await response.aread()
+        except httpx.TransportError as e:
+            _log_unsafe_transport_failure(
+                phase, request_id, e, "Failed after the response had started."
+            )
+            raise
+        finally:
+            await response.aclose()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code >= 500:
+                _log_unsafe_transport_failure(phase, request_id, e)
+            raise
+        return response
 
 
 def _render_endpoint_for_api(api: str) -> str | None:
@@ -293,6 +687,21 @@ class _AsciiSafeStreamEncoder:
         return _json_escape_non_ascii(text)
 
 
+async def _poll_decode_metrics(clients: list, router: "_DecodeRouter") -> None:
+    """affinity_kv: refresh each decode instance's KV usage / running / waiting
+    from its /metrics every PROXY_METRICS_INTERVAL_S (default 1 s)."""
+    interval = _env_float("PROXY_METRICS_INTERVAL_S", 1.0)
+    while True:
+        for info in clients:
+            try:
+                resp = await info["client"].get("/metrics", timeout=2.0)
+                if resp.status_code == 200:
+                    router.metrics[info["id"]] = parse_engine_metrics(resp.text)
+            except Exception:
+                pass
+        await asyncio.sleep(interval)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
@@ -347,11 +756,33 @@ async def lifespan(app: FastAPI):
 
     # Initialize round-robin iterators
     app.state.prefill_iterator = itertools.cycle(range(len(app.state.prefill_clients)))
+    app.state.prefill_router = _PrefillRouter(
+        len(app.state.prefill_clients),
+        global_args.prefill_routing,
+        slack=global_args.prefill_affinity_slack,
+    )
     app.state.decode_router = _DecodeRouter(
         len(app.state.decode_clients),
         global_args.decode_routing,
         _proxy_latency_interval(),
+        max_num_seqs=global_args.decode_max_num_seqs,
+        slack=global_args.decode_affinity_slack,
+        kv_high=global_args.decode_affinity_kv_high,
     )
+    app.state.decode_router.prefill_router = app.state.prefill_router
+    max_s3 = max(0, int(global_args.max_stage3_inflight))
+    app.state.stage3_sem = asyncio.Semaphore(max_s3) if max_s3 > 0 else None
+    app.state.stage3_limit = max_s3
+    app.state.stage3_inflight = 0
+    app.state.decode_router.stage3_state = app.state
+    app.state.loop_lag = _LoopLagMonitor()
+    lag_task = asyncio.create_task(app.state.loop_lag.run())
+    tcp_task = asyncio.create_task(_TcpStatsMonitor().run())
+    poller = None
+    if global_args.decode_routing == "affinity_kv" and len(app.state.decode_clients) > 1:
+        poller = asyncio.create_task(
+            _poll_decode_metrics(app.state.decode_clients, app.state.decode_router)
+        )
 
     print(
         f"Initialized {len(app.state.prefill_clients)} prefill clients "
@@ -360,6 +791,10 @@ async def lifespan(app: FastAPI):
     )
 
     yield
+    lag_task.cancel()
+    tcp_task.cancel()
+    if poller is not None:
+        poller.cancel()
 
     # Shutdown: Close all clients
     for client_info in app.state.prefill_clients:
@@ -400,10 +835,54 @@ def parse_args():
     )
     parser.add_argument(
         "--decode-routing",
-        choices=["round_robin", "least_loaded"],
+        choices=["round_robin", "least_loaded", "affinity_kv"],
         default=os.getenv("PROXY_DECODE_ROUTING", "round_robin"),
         help="How a request picks its decode instance once prefill returns: "
         "round_robin, or least_loaded (fewest requests in flight here).",
+    )
+    parser.add_argument(
+        "--prefill-routing",
+        choices=["round_robin", "affinity"],
+        default=os.getenv("PROXY_PREFILL_ROUTING", "round_robin"),
+        help="round_robin, or affinity: keep a conversation on the prefill "
+        "instance that caches its prefix (re-home when overloaded).",
+    )
+    parser.add_argument(
+        "--prefill-affinity-slack",
+        type=int,
+        default=_env_int("PROXY_PREFILL_AFFINITY_SLACK", 8),
+    )
+    parser.add_argument(
+        "--affinity-chars",
+        type=int,
+        default=_env_int("PROXY_AFFINITY_CHARS", 4096),
+        help="Characters of the messages/prompt hashed into the affinity key.",
+    )
+    parser.add_argument(
+        "--decode-max-num-seqs",
+        type=int,
+        default=_env_int("PROXY_DECODE_MAX_NUM_SEQS", 64),
+        help="affinity_kv: decode max_num_seqs, to normalize running/waiting.",
+    )
+    parser.add_argument(
+        "--decode-affinity-slack",
+        type=float,
+        default=_env_float("PROXY_DECODE_AFFINITY_SLACK", 0.15),
+        help="affinity_kv: score margin before rehoming a sticky session to another decode.",
+    )
+    parser.add_argument(
+        "--decode-affinity-kv-high",
+        type=float,
+        default=_env_float("PROXY_DECODE_AFFINITY_KV_HIGH", 0.92),
+        help="affinity_kv: decode KV usage threshold that forces rehoming.",
+    )
+    parser.add_argument(
+        "--max-stage3-inflight",
+        type=int,
+        default=_env_int("PROXY_MAX_STAGE3_INFLIGHT", 0),
+        help="Backpressure cap on requests concurrently between prefill_send "
+        "and decode first_chunk (prevents Decode Deferred queue from pinning "
+        "98%+ of Prefill HBM); 0 disables.",
     )
 
     args = parser.parse_args()
@@ -448,6 +927,7 @@ async def send_request_to_prefill(
     req_data: dict,
     request_id: str,
     forwarded: dict | None = None,
+    size_hint: int = 0,
 ):
     """
     Send a request to a service using a client from the pool.
@@ -467,8 +947,10 @@ async def send_request_to_prefill(
         **(forwarded or {}),
     }
 
+    body = await _dumps_maybe_offloop(req_data, size_hint)
     return await _post_with_retries(
-        client_info, endpoint, req_data, headers, request_id, phase="PREFILL"
+        client_info, endpoint, req_data, headers, request_id, phase="PREFILL",
+        body=body,
     )
 
 
@@ -501,6 +983,7 @@ async def stream_from_decode(
     req_data: dict,
     request_id: str,
     forwarded: dict | None = None,
+    size_hint: int = 0,
 ):
     """
     Asynchronously stream response from a service using a client from the pool.
@@ -511,12 +994,13 @@ async def stream_from_decode(
         "X-Request-Id": request_id,
         **(forwarded or {}),
     }
+    body = await _dumps_maybe_offloop(req_data, size_hint)
 
     for attempt in range(_MAX_ATTEMPTS):
         yielded_any = False
         try:
             async with client_info["client"].stream(
-                "POST", endpoint, json=req_data, headers=headers
+                "POST", endpoint, content=body, headers=headers
             ) as response:
                 if response.status_code >= 400:
                     # Streaming responses are not read on entry, so pull the
@@ -560,7 +1044,10 @@ async def stream_from_decode(
 async def _handle_completions(api: str, request: Request):
     try:
         t_request_recv_perf = time.perf_counter()
-        req_data = await request.json()
+        raw_body = await request.body()
+        req_data = await _loads_maybe_offloop(raw_body)
+        size_hint = len(raw_body)
+        del raw_body
         request_id = str(uuid.uuid4())
         # vLLM sends a request carrying X-data-parallel-rank to that DP rank of
         # the engine. Passed to both hops, so that a client can hold a request
@@ -573,59 +1060,90 @@ async def _handle_completions(api: str, request: Request):
             flush=True,
         )
 
-        # Get the next prefill client in round-robin fashion
-        prefill_client_info = get_next_client(request.app, "prefill")
-        render_endpoint = _render_endpoint_for_api(api)
-        if render_endpoint is not None:
-            render_response = await render_completion_prompt(
-                prefill_client_info, render_endpoint, req_data, request_id, forwarded
+        # Pick the prefill instance: round robin, or prefix affinity.
+        akey = affinity_key(req_data, global_args.affinity_chars)
+        stage3_sem = getattr(request.app.state, "stage3_sem", None)
+        stage3_released = True
+        if stage3_sem is not None:
+            await stage3_sem.acquire()
+            request.app.state.stage3_inflight += 1
+            stage3_released = False
+
+        def release_stage3() -> None:
+            nonlocal stage3_released
+            if not stage3_released:
+                stage3_released = True
+                request.app.state.stage3_inflight -= 1
+                stage3_sem.release()
+
+        try:
+            prefill_router = request.app.state.prefill_router
+            prefill_idx = prefill_router.acquire(akey)
+            prefill_client_info = request.app.state.prefill_clients[prefill_idx]
+            render_endpoint = _render_endpoint_for_api(api)
+            if render_endpoint is not None:
+                try:
+                    render_response = await render_completion_prompt(
+                        prefill_client_info, render_endpoint, req_data, request_id, forwarded
+                    )
+                except BaseException:
+                    prefill_router.release(prefill_idx)
+                    raise
+                req_data = _replace_prompt_with_rendered_token_ids(
+                    req_data, render_response.json()
+                )
+
+            # Send request to prefill service
+            t_prefill_send = time.time()
+            t_prefill_send_perf = time.perf_counter()
+            print(
+                f"PERF PROXY prefill_send req_id={request_id} ts={t_prefill_send:.6f}",
+                flush=True,
             )
-            req_data = _replace_prompt_with_rendered_token_ids(
-                req_data, render_response.json()
+            try:
+                response = await send_request_to_prefill(
+                    prefill_client_info, api, req_data, request_id, forwarded,
+                    size_hint=size_hint,
+                )
+            finally:
+                prefill_router.release(prefill_idx)
+            t_prefill_recv = time.time()
+            t_prefill_recv_perf = time.perf_counter()
+            prefill_ms = (t_prefill_recv_perf - t_prefill_send_perf) * 1000.0
+            _PROXY_LATENCY.record("prefill", prefill_ms)
+            _PROXY_LATENCY.record(
+                "prefill_from_req", (t_prefill_recv_perf - t_request_recv_perf) * 1000.0
             )
 
-        # Send request to prefill service
-        t_prefill_send = time.time()
-        t_prefill_send_perf = time.perf_counter()
-        print(
-            f"PERF PROXY prefill_send req_id={request_id} ts={t_prefill_send:.6f}",
-            flush=True,
-        )
-        response = await send_request_to_prefill(
-            prefill_client_info, api, req_data, request_id, forwarded
-        )
-        t_prefill_recv = time.time()
-        t_prefill_recv_perf = time.perf_counter()
-        prefill_ms = (t_prefill_recv_perf - t_prefill_send_perf) * 1000.0
-        _PROXY_LATENCY.record("prefill", prefill_ms)
-        _PROXY_LATENCY.record(
-            "prefill_from_req", (t_prefill_recv_perf - t_request_recv_perf) * 1000.0
-        )
+            # Extract the needed fields
+            response_json = response.json()
+            kv_transfer_params = response_json.get("kv_transfer_params", {})
+            kv_uuid = kv_transfer_params.get("uuid") if kv_transfer_params else None
+            kv_uuid_log = f" kv_uuid={kv_uuid}" if kv_uuid is not None else ""
+            print(
+                f"PERF PROXY prefill_recv req_id={request_id} ts={t_prefill_recv:.6f} "
+                f"dur_ms={prefill_ms:.2f}{kv_uuid_log}",
+                flush=True,
+            )
 
-        # Extract the needed fields
-        response_json = response.json()
-        kv_transfer_params = response_json.get("kv_transfer_params", {})
-        kv_uuid = kv_transfer_params.get("uuid") if kv_transfer_params else None
-        kv_uuid_log = f" kv_uuid={kv_uuid}" if kv_uuid is not None else ""
-        print(
-            f"PERF PROXY prefill_recv req_id={request_id} ts={t_prefill_recv:.6f} "
-            f"dur_ms={prefill_ms:.2f}{kv_uuid_log}",
-            flush=True,
-        )
+            if kv_transfer_params:
+                req_data["kv_transfer_params"] = kv_transfer_params
 
-        if kv_transfer_params:
-            req_data["kv_transfer_params"] = kv_transfer_params
+            # Pick the decode instance: the next in turn, or the least loaded.
+            router = request.app.state.decode_router
+            decode_idx = router.acquire(akey)
+            decode_client_info = request.app.state.decode_clients[decode_idx]
+        except BaseException:
+            release_stage3()
+            raise
 
-        # Pick the decode instance: the next in turn, or the least loaded.
-        router = request.app.state.decode_router
-        decode_idx = router.acquire()
-        decode_client_info = request.app.state.decode_clients[decode_idx]
         released = False
 
         def release_decode() -> None:
             # Called from the stream's finally and again as the response's
             # background task, which also covers a stream that never started.
             nonlocal released
+            release_stage3()
             if not released:
                 released = True
                 router.release(decode_idx)
@@ -644,9 +1162,11 @@ async def _handle_completions(api: str, request: Request):
                 )
                 first = True
                 async for chunk in stream_from_decode(
-                    decode_client_info, api, req_data, request_id, forwarded
+                    decode_client_info, api, req_data, request_id, forwarded,
+                    size_hint=size_hint,
                 ):
                     if first:
+                        release_stage3()
                         t_first = time.time()
                         t_first_perf = time.perf_counter()
                         decode_first_ms = (t_first_perf - t_decode_send_perf) * 1000.0
@@ -726,6 +1246,7 @@ async def healthcheck():
         "decode_routing": router.policy,
         "decode_inflight": router.inflight,
         "decode_dispatched": router.dispatched,
+        "loop_lag_max_ms": round(app.state.loop_lag.max_ms, 1),
     }
 
 
@@ -735,9 +1256,30 @@ if __name__ == "__main__":
 
     import uvicorn
 
-    uvicorn.run(
-        app,
-        host=global_args.host,
-        port=global_args.port,
+    uvicorn_kwargs: dict[str, Any] = dict(
         timeout_keep_alive=_env_int("PROXY_TIMEOUT_KEEP_ALIVE_S", 60),
+        # Listen backlog for client connection bursts (the kernel caps it at
+        # net.core.somaxconn); uvicorn's default is 2048.
+        backlog=_env_int("PROXY_BACKLOG", 2048),
     )
+    keepidle_s = _env_int("PROXY_TCP_KEEPIDLE_S", 0)
+    if keepidle_s > 0:
+        # Queued requests can sit on a client socket with no bytes either way
+        # for many minutes before the first token; a network path that
+        # expires idle flows then drops the socket (client sees ETIMEDOUT).
+        # Kernel keepalive probes from the server side keep the flow alive.
+        # Linux copies these options from the listening socket to every
+        # accepted socket, so they are set once on a socket bound here.
+        listen_sock = _keepalive_listen_socket(
+            global_args.host, global_args.port, keepidle_s
+        )
+        print(
+            f"PERF PROXY tcp_keepalive idle_s={keepidle_s} "
+            f"intvl_s={_env_int('PROXY_TCP_KEEPINTVL_S', 30)} "
+            f"cnt={_env_int('PROXY_TCP_KEEPCNT', 8)}",
+            flush=True,
+        )
+        # asyncio's create_server(sock=...) calls listen(backlog) on it.
+        uvicorn.Server(uvicorn.Config(app, **uvicorn_kwargs)).run(sockets=[listen_sock])
+    else:
+        uvicorn.run(app, host=global_args.host, port=global_args.port, **uvicorn_kwargs)

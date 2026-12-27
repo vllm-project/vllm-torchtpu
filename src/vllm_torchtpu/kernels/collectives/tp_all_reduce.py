@@ -155,8 +155,11 @@ def _call(n: int, m: int, h: int, estimate: bool = False):
                 *[pltpu.SemaphoreType.DMA((n,)) for _ in range(4)],
             ],
         ),
+        # Every DMA is waited before the kernel ends and its offsets are
+        # in range by construction: no Mosaic bounds or exit-semaphore checks.
         compiler_params=pltpu.CompilerParams(
-            collective_id=COLLECTIVE_ID, vmem_limit_bytes=4 * view + (1 << 20)
+            collective_id=COLLECTIVE_ID, vmem_limit_bytes=4 * view + (1 << 20),
+            disable_bounds_checks=True, disable_semaphore_checks=True,
         ),
         cost_estimate=cost_estimate(view) if estimate else None,
         name=f"tp_all_reduce-m_{m}-h_{h}-n_{n}",
@@ -321,6 +324,206 @@ def group_exchange(
     return out.reshape(g * rows, *tail) if gather else out.reshape(g, rows, *tail)
 
 
+# VMEM cap of the one-shot kernel: n receive slots + in/out + headroom.
+ONESHOT_MAX_VMEM_BYTES = 24 << 20
+
+
+def oneshot_ok(rows: int, hidden: int, n: int) -> bool:
+    """Whether `all_reduce_oneshot` takes x [rows, hidden]: whole sublane
+    tiles and its n + 3 copies within ONESHOT_MAX_VMEM_BYTES."""
+    view = rows * hidden * jnp.dtype(BF16).itemsize
+    return rows > 0 and rows % 8 == 0 and (n + 3) * view + (1 << 20) <= ONESHOT_MAX_VMEM_BYTES
+
+
+@functools.cache
+def _call_oneshot(n: int, m: int, h: int, estimate: bool = False):
+    """One-shot form: every rank pushes its whole [m, h] to every peer's slot,
+    then sums the n slots in rank order (f32, rounded to bf16), so each rank
+    computes the full sum itself. One exchange round after the barrier
+    instead of two (reduce-scatter, then all-gather); n - 1 times the bytes
+    of each copy. Each element is summed in rank order in f32 like `_call`."""
+
+    def kernel(rank_ref, x_ref, out_ref, recv, send_sem, recv_sem):
+        me = rank_ref[0]
+        barrier = pltpu.get_barrier_semaphore()
+        for d in range(n):
+            pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
+        pl.semaphore_wait(barrier, n)
+        sends = []
+        for step in range(1, n):
+            t = lax.rem(me + step, n)
+            copy = pltpu.make_async_remote_copy(
+                x_ref,
+                recv.at[me],
+                send_sem.at[step],
+                recv_sem.at[me],
+                device_id=(t,),
+                device_id_type=_MESH,
+            )
+            copy.start()
+            sends.append(copy)
+        recv[me] = x_ref[...]
+        for step in range(1, n):
+            t = lax.rem(me + n - step, n)
+            pltpu.make_async_copy(recv.at[t], recv.at[t], recv_sem.at[t]).wait_recv()
+        acc = recv[0].astype(F32)
+        for s in range(1, n):
+            acc = acc + recv[s].astype(F32)
+        out_ref[...] = acc.astype(BF16)
+        for copy in sends:
+            copy.wait_send()
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    view = m * h * jnp.dtype(BF16).itemsize
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((m, h), BF16),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[vmem],
+            out_specs=vmem,
+            scratch_shapes=[
+                pltpu.VMEM((n, m, h), BF16),
+                pltpu.SemaphoreType.DMA((n,)),
+                pltpu.SemaphoreType.DMA((n,)),
+            ],
+        ),
+        # Every DMA is waited before the kernel ends and its offsets are in
+        # range by construction (as `_call` and `tp_all_reduce_hier._call`).
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=(n + 3) * view + (1 << 20),
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
+        ),
+        cost_estimate=cost_estimate(view) if estimate else None,
+        name=f"tp_all_reduce_oneshot-m_{m}-h_{h}-n_{n}",
+    )
+
+
+def all_reduce_oneshot(
+    x: jax.Array, rank: jax.Array, n: int, estimate: bool = False
+) -> jax.Array:
+    """Sum of bf16 x [rows, hidden] over the n ranks by the one-shot kernel
+    (`_call_oneshot`); requires `oneshot_ok`. Call under shard_map."""
+    rows, hidden = x.shape
+    return _call_oneshot(n, rows, hidden, estimate)(
+        rank.reshape(1).astype(jnp.int32), x
+    )
+
+
+def oneshot_add_norm_vmem_bytes(rows: int, hidden: int, n: int) -> int:
+    """VMEM budget of `_call_oneshot_add_norm`: n receive slots, x, res,
+    normed, r, norm weight (8 sublanes), and f32 add/norm temporaries."""
+    view = rows * hidden * jnp.dtype(BF16).itemsize
+    return (n + 8) * view + 8 * hidden * 4 + (2 << 20)
+
+
+def oneshot_add_norm_ok(rows: int, hidden: int, n: int) -> bool:
+    """Whether `all_reduce_oneshot_add_norm` takes x [rows, hidden]: whole
+    sublane tiles and its VMEM within ONESHOT_MAX_VMEM_BYTES."""
+    return (
+        rows > 0
+        and rows % 8 == 0
+        and hidden % _LANES == 0
+        and oneshot_add_norm_vmem_bytes(rows, hidden, n) <= ONESHOT_MAX_VMEM_BYTES
+    )
+
+
+@functools.cache
+def _call_oneshot_add_norm(
+    n: int, m: int, h: int, eps: float, estimate: bool = False
+):
+    """`_call_oneshot` with the decoder's residual add + RMSNorm fused into
+    the epilogue in VMEM while the peer sends drain: r = bf16(y + res) (bit
+    for bit `all_reduce_oneshot` followed by the add), normed = bf16(f32(r) *
+    rsqrt(mean(f32(r)^2) + eps) * w), where w [1, h] is the f32 norm weight."""
+
+    def kernel(
+        rank_ref, x_ref, res_ref, w_ref, n_out, r_out, recv, send_sem, recv_sem
+    ):
+        me = rank_ref[0]
+        barrier = pltpu.get_barrier_semaphore()
+        for d in range(n):
+            pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
+        pl.semaphore_wait(barrier, n)
+        sends = []
+        for step in range(1, n):
+            t = lax.rem(me + step, n)
+            copy = pltpu.make_async_remote_copy(
+                x_ref,
+                recv.at[me],
+                send_sem.at[step],
+                recv_sem.at[me],
+                device_id=(t,),
+                device_id_type=_MESH,
+            )
+            copy.start()
+            sends.append(copy)
+        recv[me] = x_ref[...]
+        for step in range(1, n):
+            t = lax.rem(me + n - step, n)
+            pltpu.make_async_copy(recv.at[t], recv.at[t], recv_sem.at[t]).wait_recv()
+        acc = recv[0].astype(F32)
+        for s in range(1, n):
+            acc = acc + recv[s].astype(F32)
+        y = acc.astype(BF16)
+        r = (y.astype(F32) + res_ref[...].astype(F32)).astype(BF16)
+        r_out[...] = r
+        rf = r.astype(F32)
+        inv = lax.rsqrt(jnp.mean(rf * rf, axis=-1, keepdims=True) + F32(eps))
+        n_out[...] = (rf * inv * w_ref[0:1, :]).astype(BF16)
+        for copy in sends:
+            copy.wait_send()
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    view = m * h * jnp.dtype(BF16).itemsize
+    out_shape = jax.ShapeDtypeStruct((m, h), BF16)
+    return pl.pallas_call(
+        kernel,
+        out_shape=(out_shape, out_shape),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[vmem, vmem, vmem],
+            out_specs=(vmem, vmem),
+            scratch_shapes=[
+                pltpu.VMEM((n, m, h), BF16),
+                pltpu.SemaphoreType.DMA((n,)),
+                pltpu.SemaphoreType.DMA((n,)),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=oneshot_add_norm_vmem_bytes(m, h, n),
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
+        ),
+        cost_estimate=cost_estimate(view) if estimate else None,
+        name=f"tp_all_reduce_oneshot_norm-m_{m}-h_{h}-n_{n}",
+    )
+
+
+def all_reduce_oneshot_add_norm(
+    x: jax.Array,
+    res: jax.Array,
+    w: jax.Array,
+    rank: jax.Array,
+    n: int,
+    eps: float,
+    estimate: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """(normed, r): `all_reduce_oneshot` of bf16 x [rows, hidden] fused with
+    ``r = bf16(y + res)`` and RMSNorm with f32 weight ``w [hidden]`` in VMEM.
+    Requires `oneshot_add_norm_ok`. Call under shard_map."""
+    rows, hidden = x.shape
+    return _call_oneshot_add_norm(n, rows, hidden, float(eps), estimate)(
+        rank.reshape(1).astype(jnp.int32),
+        x,
+        res.astype(BF16),
+        w.reshape(1, hidden).astype(F32),
+    )
+
+
 def direct_ok(rows: int, hidden: int, n: int, direct_rows: int) -> bool:
     """Whether `all_reduce` runs on x's own [rows, hidden] layout: direct_rows
     > 0 divides rows and every rank's column chunk is whole lane tiles."""
@@ -334,6 +537,8 @@ def direct_ok(rows: int, hidden: int, n: int, direct_rows: int) -> bool:
 
 def all_reduce(
     x: jax.Array, rank: jax.Array, n: int, direct_rows: int = 0,
+    cost_min_rows: int = 0,
+    *,
     estimate: bool = False,
 ) -> jax.Array:
     """Sum of bf16 x [rows, hidden] over the n ranks; call under shard_map over
@@ -342,8 +547,13 @@ def all_reduce(
     direct_rows > 0: when it divides rows, the kernel runs on x itself
     (column chunks [rows, hidden / n]) and skips the copies into and out of
     the [16, w] view. Each element is still summed in rank order, so the bits
-    are the same as the view's. estimate: give the call `cost_estimate`."""
+    are the same as the view's.
+
+    cost_min_rows > 0: calls of at least that many rows carry `cost_estimate`
+    (a scheduling hint only; same kernel, same bits). estimate: every call
+    carries it (a positional bool in the cost_min_rows slot acts the same)."""
     rows, hidden = x.shape
+    estimate = estimate or 0 < cost_min_rows <= rows
     if direct_ok(rows, hidden, n, direct_rows):
         return _call(n, rows, hidden, estimate)(rank.reshape(1).astype(jnp.int32), x)
     padded, m, w = view_shape(rows, hidden, n)

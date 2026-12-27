@@ -62,6 +62,12 @@ PAW_MAX_INFLIGHT_LOADS_KEY = "paw_max_inflight_loads"
 PAW_SRPT_AGING_FLOOR_KEY = "paw_srpt_aging_floor"
 PAW_RESCUE_WAIT_S_KEY = "paw_rescue_wait_s"
 PAW_RESCUE_PERMILLE_KEY = "paw_rescue_permille"
+PAW_REMOTE_FIFO_KEY = "paw_remote_fifo"
+# Consumer (D) cap on remote KV loads in flight; blocks are allocated only
+# when a load starts (core.kv_load_pacing).
+KV_MAX_REMOTE_PULLS_KEY = "kv_max_remote_pulls"
+# additional_config["prefill_async"] (vllm_torchtpu.core.prefill_async.KEY).
+PREFILL_ASYNC_KEY = "prefill_async"
 
 # Persistent compile cache for the runner's helper graphs
 # (vllm_torchtpu.compilation.helper_cache).
@@ -82,7 +88,27 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         PAW_SRPT_AGING_FLOOR_KEY,
         PAW_RESCUE_WAIT_S_KEY,
         PAW_RESCUE_PERMILLE_KEY,
+        PAW_REMOTE_FIFO_KEY,
+        KV_MAX_REMOTE_PULLS_KEY,
+        # Host trace spans (tracing/host_trace.py): logging only.
+        "host_trace",
+        # EngineCore Python GC control (core/engine_gc.py): host only.
+        "engine_gc",
+        # Scheduling / host-wait placement only; no compiled program changes.
+        PREFILL_ASYNC_KEY,
         HELPER_COMPILE_CACHE_KEY,
+        # Host-only Stage-3 chunk pacing & request-owned partition owner choice;
+        # no compiled program or tensor layout changes.
+        "stage3_owned_chunk_inflight",
+        "kv_rank_prefix_affinity_slack",
+        "kv_rank_prefix_affinity_min_tokens",
+        "kv_rank_round_robin_tiebreak",
+        "kv_rank_balance_kv_slack",
+        "kv_rank_no_bucket_bump",
+        "kv_rank_no_bucket_bump_override_tokens",
+        "kv_rank_oversize_policy",
+        "kv_offload_partitioned",
+        "kv_offload_tier_assign",
     }
 )
 

@@ -234,6 +234,8 @@ class TestHandOffConstruction:
             vllm_config=None,
             device=torch.device("cpu"),
             enforce_eager=True,
+            _pp_is_first=False,
+            _pp_is_last=False,
         )
 
         def intermediate_tensors(num_tokens, zeros):
@@ -304,6 +306,24 @@ class TestHandOffConstruction:
         monkeypatch.setenv("TPU_PP_HANDOFF", "ring")
         runner.parallel_config.pipeline_parallel_size = 1
         assert TPUModelRunner.pp_handoff_hbm_reserve_bytes(runner) == 0
+
+    def test_the_ring_reserve_follows_the_stage_place(self, monkeypatch):
+        monkeypatch.setenv("TPU_PP_HANDOFF", "ring")
+        monkeypatch.setenv("TPU_PP_RING_DEPTH", "3")
+        runner = self._runner()
+        zero_rows = 8 + 16 + 32 + 64
+        middle = TPUModelRunner.pp_handoff_hbm_reserve_bytes(runner)
+        runner._pp_is_first = True
+        first = TPUModelRunner.pp_handoff_hbm_reserve_bytes(runner)
+        runner._pp_is_first, runner._pp_is_last = False, True
+        last = TPUModelRunner.pp_handoff_hbm_reserve_bytes(runner)
+
+        assert middle == hbm_reserve_bytes(64, TEMPLATE, 3, zero_rows)
+        assert first == hbm_reserve_bytes(64, TEMPLATE, 3, zero_rows, first=True)
+        assert last == hbm_reserve_bytes(64, TEMPLATE, 3, zero_rows, last=True)
+        # the first holds no landing buffers or zero residuals, the last no
+        # outgoing tensors
+        assert 0 < first < middle and 0 < last < middle
 
 
 class TestRingForwardRows:

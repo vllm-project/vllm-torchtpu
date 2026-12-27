@@ -8664,6 +8664,68 @@ class TestMiniMaxConnectorIntegration:
         )
         assert worker._raiden_staging_blocks_per_pool(packed_manifest, [group]) == [512]
 
+    @pytest.mark.parametrize("is_producer", [False, True])
+    def test_owned_draft_slab_storages_stay_on_full_mirror(
+        self, monkeypatch, is_producer
+    ):
+        import dataclasses
+
+        from tests.distributed.raiden_test_utils import (
+            minimax_m3_named_kv_caches,
+            minimax_m3_vllm_config,
+        )
+        from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import (
+            build_minimax_m3_pool_manifest,
+        )
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
+            is_draft_tag,
+            owner_draft_tag,
+        )
+
+        monkeypatch.setenv("TPU_USE_RAIDEN_KV_CACHE_MANAGER", "1")
+        monkeypatch.setenv("TPU_RAIDEN_MINIMAX_ADMISSION", "1")
+        monkeypatch.setenv("TPU_KV_RESHARD_TRANSPORT", "raiden")
+        monkeypatch.setattr(f"{_MOD}.get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(f"{_MOD}.get_tensor_model_parallel_world_size", lambda: 8)
+
+        config = minimax_m3_vllm_config(is_producer=is_producer, max_model_len=262144)
+        worker = TPURaidenConnectorWorker(config)
+        caches = minimax_m3_named_kv_caches(
+            num_blocks=64, num_layers=2, num_draft_layers=1
+        )
+        manifest = build_minimax_m3_pool_manifest(
+            named_kv_caches=caches, raw_tensors=(), block_size_tokens=128
+        )
+        # Per-owner draft slab tags as rpm.request_owned_draft_slabs makes them.
+        pools = []
+        for pool in manifest.pools:
+            if is_draft_tag(str(pool.tag)):
+                pools += [
+                    dataclasses.replace(pool, tag=owner_draft_tag(pool.tag, o))
+                    for o in range(8)
+                ]
+            else:
+                pools.append(pool)
+        manifest = dataclasses.replace(manifest, pools=tuple(pools))
+        draft = [is_draft_tag(str(p.tag)) for p in manifest.pools]
+        assert any(draft) and not all(draft)
+        group = SimpleNamespace(layer_names=list(caches.keys()))
+
+        bounded = worker._raiden_staging_blocks_per_pool(manifest, [group])
+        assert all(h > 0 for h in bounded)
+        worker._stage3_owned_slabs = 8
+        # Default off: owned slabs alone stay bounded.
+        assert worker._raiden_staging_blocks_per_pool(manifest, [group]) == bounded
+        config.additional_config = {
+            **(config.additional_config or {}),
+            "kv_rank_draft_slab_full_mirror": True,
+        }
+        hints = worker._raiden_staging_blocks_per_pool(manifest, [group])
+        if is_producer:
+            assert hints == bounded
+        else:
+            assert hints == [0 if d else h for d, h in zip(draft, bounded)]
+
     def test_admit_guards_packed_rows_config_and_hbm_budget(self, monkeypatch):
         from tests.distributed.raiden_test_utils import (
             minimax_m3_named_kv_caches,

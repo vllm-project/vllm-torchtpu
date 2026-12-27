@@ -51,8 +51,6 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.collectives import tp_all_reduce
-
 BF16, F32, I8 = jnp.bfloat16, jnp.float32, jnp.int8
 COLLECTIVE_ID = 0
 N_DEVICES = 8
@@ -173,34 +171,8 @@ def chunk_rows(rows: int, hidden: int, n: int, wire: str) -> int | None:
     return CHUNK_ROWS if supported(rows, hidden, n, CHUNK_ROWS, wire) else None
 
 
-# A bf16 call's duration, fitted on [T, 1536] (T = 2048..8192 per rank, anvil
-# tpu7x 2x2x1, four calls in a row): 35.2 / 61.6 / 87.9 / 115 us.
-EST_FIXED_US = 8.6
-EST_US_PER_MIB = 4.4
-
-
-def cost_estimate(rows: int, hidden: int) -> pl.CostEstimate:
-    """The call's expected duration, stated as flops: XLA's scheduler times a
-    custom call by its flops alone, so without it the call looks free and the
-    scheduler need not keep async collectives in flight across it."""
-    nbytes = rows * hidden * jnp.dtype(BF16).itemsize
-    us = EST_FIXED_US + EST_US_PER_MIB * nbytes / (1 << 20)
-    return pl.CostEstimate(
-        flops=int(us * tp_all_reduce.PEAK_FLOPS_PER_US),
-        transcendentals=0,
-        bytes_accessed=nbytes + nbytes // N_DEVICES,
-    )
-
-
 @functools.cache
-def _call(
-    rows: int,
-    hidden: int,
-    chunk: int,
-    wire: str,
-    interpret: bool,
-    estimate: bool = False,
-):
+def _call(rows: int, hidden: int, chunk: int, wire: str, interpret: bool):
     if wire not in WIRES:
         raise ValueError(f"wire {wire!r} not in {WIRES}")
     block = rows // N_DEVICES
@@ -457,7 +429,6 @@ def _call(
         ),
         name=f"pair_reduce_scatter_{wire}-m_{rows}-h_{hidden}",
         interpret=interpret,
-        cost_estimate=cost_estimate(rows, hidden) if estimate else None,
     )
 
 
@@ -468,15 +439,13 @@ def reduce_scatter(
     chunk: int,
     wire: str,
     interpret=False,
-    estimate: bool = False,
 ) -> jax.Array:
     """Reduce-scatter of bf16 x [rows, hidden] (`supported`) over the 8 ranks
     of the 1-D mesh this runs under (shard_map): mesh index i gets the sum of
     rows block i, [rows / 8, hidden]. rank: this device's mesh index, int32;
-    table: `topology_table` of the mesh's devices; wire: see the module;
-    estimate: give the call `cost_estimate`."""
+    table: `topology_table` of the mesh's devices; wire: see the module."""
     rows, hidden = x.shape
-    out = _call(rows, hidden, chunk, wire, interpret, estimate)(
+    out = _call(rows, hidden, chunk, wire, interpret)(
         jnp.reshape(rank, (1,)).astype(jnp.int32), jnp.asarray(table, jnp.int32), x
     )
     return out[0]
