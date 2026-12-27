@@ -1439,7 +1439,7 @@ def test_glm52_sgl_decode_dispatch_shapes(
 
 @pytest.mark.parametrize(
     ("local_rows", "expected_bt", "expected_tile"),
-    [(8, 8, 32), (16, 16, 56), (24, 24, 40)],
+    [(8, 8, 32), (16, 16, 64), (24, 24, 64)],
 )
 def test_glm52_decode_block_config_validates_all_decode_buckets(
     local_rows, expected_bt, expected_tile
