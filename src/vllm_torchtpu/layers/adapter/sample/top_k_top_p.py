@@ -123,6 +123,21 @@ def _kth_largest_key(keys: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     return quaternary_search(keys.dtype, keys.device, count_passing)
 
 
+def _kth_largest_key_sorted(keys: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+    """Largest ``theta`` per row with ``count(keys >= theta) >= k`` via ``torch.topk``.
+
+    Faster than ``_kth_largest_key`` on small candidate sets (e.g. merged TP
+    candidates) and bitwise identical on every boundary (``k <= 0``, ``k > w``).
+    """
+    w = keys.shape[-1]
+    desc = torch.topk(keys.to(torch.int32), w, dim=-1, largest=True, sorted=True).values
+    idx = (k.to(torch.int64) - 1).clamp(min=0, max=w - 1).unsqueeze(-1)
+    v = torch.gather(desc, -1, idx).squeeze(-1).to(keys.dtype)
+    hi = torch.iinfo(keys.dtype).max
+    lo = torch.iinfo(keys.dtype).min
+    return torch.where(k <= 0, hi, torch.where(k > w, lo, v))
+
+
 def _nucleus_threshold(probs: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
     """Largest ``theta`` per row with ``sum(probs[probs >= theta]) >= p``.
 
@@ -156,7 +171,11 @@ def _nucleus_threshold(probs: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
 
 
 def topk_mask(
-    logits: torch.Tensor, k: torch.Tensor, replace_val: float = MASKED_LOGIT_VALUE
+    logits: torch.Tensor,
+    k: torch.Tensor,
+    replace_val: float = MASKED_LOGIT_VALUE,
+    *,
+    sorted_cutoff: bool = False,
 ) -> torch.Tensor:
     """Sets everything to replace_val, except the top k values per batch element.
 
@@ -169,6 +188,9 @@ def topk_mask(
       k: Number of values to keep per batch element. In presence of ties, more
         than k values might be returned. [batch..., 1]
       replace_val: For the masked values of logits, what to overwrite them with.
+      sorted_cutoff: When True, compute the k-th key via a single descending
+        ``torch.topk`` instead of quaternary search (faster on small candidate
+        sets, bitwise identical).
 
     Returns:
       masked version of logits. [batch..., vocab_size]
@@ -177,7 +199,11 @@ def topk_mask(
     # -inf and NaN never count towards k and are always masked.
     valid = logits > float("-inf")
     keys = torch.where(valid, keys, torch.iinfo(keys.dtype).min)
-    theta = _kth_largest_key(keys, k.squeeze(-1).to(torch.int32)).unsqueeze(-1)
+    k_i32 = k.squeeze(-1).to(torch.int32)
+    if sorted_cutoff:
+        theta = _kth_largest_key_sorted(keys, k_i32).unsqueeze(-1)
+    else:
+        theta = _kth_largest_key(keys, k_i32).unsqueeze(-1)
     replace_tensor = torch.full(
         (), replace_val, dtype=logits.dtype, device=logits.device
     )
@@ -217,11 +243,15 @@ def apply_top_k_top_p(
     top_k: torch.Tensor,
     top_p: torch.Tensor,
     topk_candidates: int = 0,
+    *,
+    sorted_cutoff: bool = False,
 ) -> torch.Tensor:
     if topk_candidates > 0:
         return apply_top_k_top_p_candidates(logits, top_k, top_p, topk_candidates)
     should_apply_topk = (top_k > 0).expand(-1, logits.shape[-1])
-    topk_masked = topk_mask(logits, top_k, MASKED_LOGIT_VALUE)
+    topk_masked = topk_mask(
+        logits, top_k, MASKED_LOGIT_VALUE, sorted_cutoff=sorted_cutoff
+    )
     masked_logits = torch.where(should_apply_topk, topk_masked, logits)
 
     should_apply_topp = (top_p < 1.0).expand(-1, masked_logits.shape[-1])
@@ -346,38 +376,3 @@ def gumbel_noise_from_uniform(u: torch.Tensor) -> torch.Tensor:
     finfo = torch.finfo(u.dtype)
     u_clamped = torch.clamp(u, min=finfo.tiny, max=1.0 - finfo.eps)
     return -torch.log(-torch.log(u_clamped))
-
-
-_F32_MAX = 3.4028234663852886e38  # torch.finfo(torch.float32).max
-
-
-def topk_mask_cutoff(
-    logits: torch.Tensor,
-    k: torch.Tensor,
-    replace_val: float = MASKED_LOGIT_VALUE,
-) -> torch.Tensor:
-    """Bitwise-identical top-k mask using a single descending top-k cutoff."""
-    w = logits.shape[-1]
-    kk = k.to(torch.int64)
-    x = torch.where(torch.isnan(logits), torch.full_like(logits, float("-inf")), logits)
-    vals = torch.topk(x, w, dim=-1, largest=True, sorted=True).values
-    v = torch.gather(vals, -1, (kk - 1).clamp(min=0, max=w - 1)).to(torch.float32)
-    v = torch.clamp(v, min=-_F32_MAX)
-    keep = (kk > 0) & (logits >= v)
-    replace_tensor = torch.full_like(logits, replace_val)
-    return torch.where(keep, logits, replace_tensor)
-
-
-def apply_top_k_top_p_cutoff(
-    logits: torch.Tensor,
-    top_k: torch.Tensor,
-    top_p: torch.Tensor,
-) -> torch.Tensor:
-    """Apply top-k (via ``topk_mask_cutoff``) and top-p masking on candidate sets."""
-    should_apply_topk = (top_k > 0).expand(-1, logits.shape[-1])
-    topk_masked = topk_mask_cutoff(logits, top_k, MASKED_LOGIT_VALUE)
-    masked_logits = torch.where(should_apply_topk, topk_masked, logits)
-
-    should_apply_topp = (top_p < 1.0).expand(-1, masked_logits.shape[-1])
-    topp_masked = topp_mask(masked_logits, top_p, MASKED_LOGIT_VALUE)
-    return torch.where(should_apply_topp, topp_masked, masked_logits)
