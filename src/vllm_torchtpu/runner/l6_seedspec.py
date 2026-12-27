@@ -26,10 +26,11 @@ import time
 from typing import Any
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
 
 logger = init_logger(__name__)
 
-_INVALID = -1  # tpu_runner_async_output.INVALID_TOKEN_ID
+STATS_EVERY = 2000
 _LOGGED = [False]
 
 STATS: dict[str, int] = {
@@ -42,6 +43,24 @@ STATS: dict[str, int] = {
     "drop": 0,
     "late": 0,
 }
+
+
+def rejected_drafts(sampled: Any, row: int, drafts: int) -> int:
+    """Count rejected drafts from a host sampling row padded with INVALID_TOKEN_ID."""
+    accepted = int((sampled[row] != INVALID_TOKEN_ID).sum().item())
+    return max(0, drafts + 1 - accepted)
+
+
+def log_stats() -> str:
+    """Log current speculative seed-copy counters and return the summary line."""
+    line = (
+        f"L6 SEEDSPEC stats: spec={STATS['spec']} cross={STATS['cross']} "
+        f"stay={STATS['stay']} rwait={STATS['rwait']} "
+        f"rwait_us={STATS['rwait_us']} rsync={STATS['rsync']} "
+        f"drop={STATS['drop']} late={STATS['late']}"
+    )
+    logger.info("%s", line)
+    return line
 
 
 class _Pending:
@@ -66,13 +85,6 @@ class _Pending:
         self.stride = stride
 
 
-def _pending(runner: Any) -> dict[str, _Pending]:
-    p = runner.__dict__.get("_seedspec_pending")
-    if p is None:
-        p = runner._seedspec_pending = {}
-    return p
-
-
 def edge(
     runner: Any,
     req_id: str,
@@ -84,7 +96,7 @@ def edge(
 ) -> bool:
     """Return True to stage a canonical block-edge seed speculatively without
     waiting on ``previous.wait_for_copy()``, or False for the stock wait."""
-    if not getattr(runner, "_l6_seed_spec", False):
+    if not runner._l6_seed_spec:
         return False
     if previous is None or previous.copy_state is None:
         return False
@@ -100,7 +112,7 @@ def edge(
         return False
     if runner._mamba_state_pos.get(req_id) != low:
         return False
-    pend = _pending(runner)
+    pend = runner._seedspec_pending
     if req_id in pend:
         return False
     pend[req_id] = _Pending(
@@ -123,6 +135,8 @@ def edge(
             high,
             col_stride,
         )
+    elif STATS["spec"] % STATS_EVERY == 0:
+        log_stats()
     return True
 
 
@@ -134,8 +148,7 @@ def _resolve_one(runner: Any, req_id: str, p: _Pending) -> None:
     if waited:
         STATS["rwait"] += 1
         STATS["rwait_us"] += (time.perf_counter_ns() - t0) // 1000
-    accepted = int((sampled[p.row] != _INVALID).sum().item())
-    rejected = max(0, p.drafts + 1 - accepted)
+    rejected = rejected_drafts(sampled, p.row, p.drafts)
     col = (p.end - rejected) // p.stride
     runner._mamba_state_pos[req_id] = col
     STATS["cross" if col == p.high else "stay"] += 1
@@ -143,7 +156,7 @@ def _resolve_one(runner: Any, req_id: str, p: _Pending) -> None:
 
 def resolve(runner: Any, previous: Any) -> None:
     """Resolve pending requests whose results belong to an earlier step."""
-    pend = runner.__dict__.get("_seedspec_pending")
+    pend = runner._seedspec_pending
     if not pend:
         return
     live = runner.requests
@@ -160,7 +173,7 @@ def resolve(runner: Any, previous: Any) -> None:
 
 def settle(runner: Any, req_id: str, previous: Any) -> None:
     """Settle a pending entry left in place for ``req_id`` by waiting on its copy."""
-    pend = runner.__dict__.get("_seedspec_pending")
+    pend = runner._seedspec_pending
     if not pend or req_id not in pend:
         return
     p = pend.pop(req_id)

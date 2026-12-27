@@ -87,6 +87,8 @@ def make_runner(device, monkeypatch, k):
     runner._pre_async_results = None
     runner._mamba_state_pos = {}
     runner._mamba_offset_seeded = set()
+    runner._l6_seed_spec = False
+    runner._seedspec_pending = {}
     runner._read_offset_scratch = {}
     runner.pcp_manager = None
     runner._fast_token_substitution = False

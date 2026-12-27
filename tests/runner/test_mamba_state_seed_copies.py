@@ -131,6 +131,8 @@ def _make_self(
         _pending_mamba_state_copies=[],
         _unfenced_h2d_sources=[],
         _registered_h2d_sources=set(),
+        _l6_seed_spec=False,
+        _seedspec_pending={},
         input_batch=input_batch,
     )
     # Padding/expansion/source-selection helpers the collector calls on

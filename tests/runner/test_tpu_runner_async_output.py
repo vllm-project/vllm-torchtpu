@@ -34,10 +34,12 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     assemble_spec_next_tokens,
     compiled_extract_draft_token_ids,
     compiled_subtract_num_rejected_tokens,
+    compiled_subtract_substitute_extract,
     compute_num_rejected,
     extract_draft_token_ids,
     logprobs_lists,
     subtract_num_rejected_tokens,
+    subtract_substitute_extract,
 )
 
 
@@ -155,6 +157,49 @@ def test_extract_draft_token_ids(device, extract_draft_token_ids):
     # (target + 1) -> [12, 13, 16].
     expected = torch.tensor([12, 13, 16], dtype=torch.int32, device=device)
     assert torch.equal(out, expected)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "fn",
+    [subtract_substitute_extract, compiled_subtract_substitute_extract],
+    ids=["eager", "compiled"],
+)
+def test_subtract_substitute_extract(device, fn):
+    # 2 reqs, 4 tokens total: req0 (slots 0..2) rejected 1 draft, req1 (slot 3)
+    # rejected 0. Slots 1 and 2 are placeholders replaced from next_tokens[0, 1];
+    # slots 0 and 3 carry -1 padding sentinels and must keep their original ids.
+    seq_lens = torch.tensor([10, 20], dtype=torch.int32, device=device)
+    positions = torch.tensor([5, 6, 7, 15], dtype=torch.int32, device=device)
+    num_rejected = torch.tensor([1, 0], dtype=torch.int32, device=device)
+    seq_idx = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    pos_idx = torch.tensor([0, 0, 0, 1], dtype=torch.int32, device=device)
+    input_ids = torch.tensor([10, -1, -1, 40], dtype=torch.int32, device=device)
+    cur_idx = torch.tensor([1, 2, 0, 3], dtype=torch.int32, device=device)
+    pre_idx = torch.tensor([0, 1, -1, -1], dtype=torch.int32, device=device)
+    next_tokens = torch.tensor([100, 101, 102, 103], dtype=torch.int32, device=device)
+    logits_indices = torch.tensor([0, 1, 2, 3], dtype=torch.int32, device=device)
+    target_logits_indices = torch.tensor([0, 1], dtype=torch.int32, device=device)
+
+    out_seq, out_pos, out_ids, out_drafts = fn(
+        seq_lens,
+        positions,
+        num_rejected,
+        seq_idx,
+        pos_idx,
+        input_ids,
+        cur_idx,
+        pre_idx,
+        next_tokens,
+        logits_indices,
+        target_logits_indices,
+    )
+
+    assert out_seq.tolist() == [9, 20]
+    assert out_pos.tolist() == [4, 5, 6, 15]
+    assert out_ids.tolist() == [10, 100, 101, 40]
+    # input_ids[logits_indices] = [10, 100, 101, 40]; target + 1 = [1, 2] -> [100, 101].
+    assert out_drafts.tolist() == [100, 101]
 
 
 @pytest.mark.tpu_test
