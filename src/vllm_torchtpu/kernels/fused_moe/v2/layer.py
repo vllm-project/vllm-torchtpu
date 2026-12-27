@@ -66,6 +66,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     weight_format_of_dtype,
 )
 from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
+    COMBINE_WINDOW_ALIGNMENT,
     SCALE_SLAB_WINDOW,
     SLAB_RUN_COPY_MIN_PAIRS_PER_EXPERT,
     build_act_scale_slab,
@@ -144,8 +145,8 @@ def _combine_arrivals(
     and the weighted sum are one Mosaic call: XLA answers `arrivals[rows]`
     with a SparseCore gather whose output is in HBM at any size, so the rows
     are written out and read straight back before the sum sees them.
-    Everywhere else -- below the minimum token threshold or when the
-    scalar-prefetched `pos` and `coef` tables exceed the SMEM budget -- the
+    Everywhere else -- below the minimum token threshold, or where the `pos`
+    and `coef` tables neither fit SMEM nor stream through SMEM windows -- the
     fused XLA epilogue below stays.
 
     Both paths fold the arrival row's scale and the router weight into one
@@ -174,17 +175,18 @@ def _combine_arrivals(
             out_dtype=out_dtype,
         )
         return combine(arrivals, coef, rows)
-    # TODO(#3893): Stream pos and coef in SMEM windows so large steps stay on
-    # the combine kernel.
     if combine_step_tokens(t_local):
         logger.info_once(
-            "fused_ep_moe_v2: combine kernel scalar prefetch (%d bytes for "
-            "t_local=%d, topk=%d) exceeds %d-byte SMEM budget; using XLA "
-            "combine epilogue",
+            "fused_ep_moe_v2: combine pos and coef tables (%d bytes for "
+            "t_local=%d, topk=%d) exceed the %d-byte SMEM budget, and a "
+            "step's %d entries cannot stream through SMEM windows (they "
+            "must be a multiple of %d); using XLA combine epilogue",
             combine_prefetch_bytes(t_local, topk),
             t_local,
             topk,
             smem_budget(),
+            combine_step_tokens(t_local) * topk,
+            COMBINE_WINDOW_ALIGNMENT,
         )
     rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
     coef_k = coef.T.reshape(-1)  # k-major [K*t_local]

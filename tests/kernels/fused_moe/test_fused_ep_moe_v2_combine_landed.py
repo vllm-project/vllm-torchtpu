@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """The combine kernel's landed variant (build arg ``landed=True``) gives the
-default per-row DMA path's output bit for bit; ``landed`` defaults off.
+default per-row DMA path's output bit for bit; ``landed`` defaults off. So
+does the default path with its tables streamed through SMEM windows, which
+it takes where they do not fit SMEM whole.
 
 Runs the Pallas kernels in TPU interpret mode on CPU.
 """
 
+import dataclasses
 import inspect
 
 import jax
@@ -26,7 +29,7 @@ import pytest
 from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.fused_moe.v2 import kernel
+from vllm_torchtpu.kernels.fused_moe.v2 import host, kernel
 
 
 def test_landed_defaults_off():
@@ -76,6 +79,10 @@ def _landed(names):
     return [n for n in names if n.startswith("moe_v2_combine_landed_")]
 
 
+def _windowed(names):
+    return [n for n in names if n.startswith("moe_v2_combine_windowed_")]
+
+
 # 256 tokens is one pass of the step loop; 512 runs past COMBINE_PARITIES
 # steps, so the out-buffer wait and the reuse of an output parity run too.
 @pytest.mark.parametrize("t_local", [256, 512])
@@ -120,4 +127,38 @@ def test_landed_falls_back_to_the_row_dma_path_when_it_does_not_fit(monkeypatch)
     assert any(n.startswith("moe_v2_combine_t") for n in names)
     np.testing.assert_array_equal(
         np.asarray(landed, dtype=np.float32), np.asarray(default, dtype=np.float32)
+    )
+
+
+# 512 tokens are the fewest whose tables outgrow four steps of windows, and
+# run the window rotation twice; at topk 2 a window is one 128-entry HBM tile.
+@pytest.mark.parametrize("landed", [False, True])
+def test_windowed_tables_match_the_prefetch_path(monkeypatch, landed):
+    t_local, topk = 512, 2
+    _tpu7x(monkeypatch)
+    args, arrivals, coef, pos = _inputs(topk, t_local=t_local)
+    names = _record_pallas_names(monkeypatch)
+    with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)):
+        prefetch = kernel._build_combine_kernel(**args, landed=landed)
+        prefetch = jax.block_until_ready(prefetch(arrivals, coef, pos))
+        assert not _windowed(names)
+        landed_builds = len(_landed(names))
+        # SMEM one byte short of the whole tables.
+        info = dataclasses.replace(
+            pltpu.get_tpu_info(),
+            smem_capacity_bytes=host.SMEM_HEADROOM_BYTES
+            + kernel.combine_prefetch_bytes(t_local, topk)
+            - 1,
+        )
+        monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+        windowed = kernel._build_combine_kernel(**args, landed=landed)
+        windowed = jax.block_until_ready(windowed(arrivals, coef, pos))
+    # A window read before its DMA wait shows up as a race in interpret mode.
+    assert ipc.races is not None and not ipc.races.races_found
+    assert _windowed(names)
+    # The landed kernel takes its tables by scalar prefetch, so a windowed
+    # build never builds it.
+    assert len(_landed(names)) == landed_builds
+    np.testing.assert_array_equal(
+        np.asarray(windowed, dtype=np.float32), np.asarray(prefetch, dtype=np.float32)
     )

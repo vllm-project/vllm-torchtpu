@@ -62,6 +62,7 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.token_parallel import
 )
 from vllm_torchtpu.kernels.fused_moe.v2.host import smem_budget
 from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
+    COMBINE_WINDOW_ALIGNMENT,
     build_combine_kernel,
     combine_prefetch_bytes,
     combine_step_tokens,
@@ -90,8 +91,8 @@ def _combine_arrivals(
     `arrivals[rows]` with a SparseCore gather whose output is in HBM at any
     size, so the rows are written out and read straight back before the sum
     sees them.
-    Everywhere else -- below the minimum token threshold or when the
-    scalar-prefetched `pos` and `coef` tables exceed the SMEM budget -- the
+    Everywhere else -- below the minimum token threshold, or where the `pos`
+    and `coef` tables neither fit SMEM nor stream through SMEM windows -- the
     fused XLA epilogue below stays.
 
     Both paths fold the arrival row's scale and the router weight into one
@@ -122,13 +123,16 @@ def _combine_arrivals(
         return combine(arrivals, coef, rows)
     if combine_step_tokens(t_local):
         logger.info_once(
-            "adaptive_fused_moe: combine kernel scalar prefetch (%d bytes "
-            "for t_local=%d, topk=%d) exceeds %d-byte SMEM budget; using XLA "
-            "combine epilogue",
+            "adaptive_fused_moe: combine pos and coef tables (%d bytes for "
+            "t_local=%d, topk=%d) exceed the %d-byte SMEM budget, and a "
+            "step's %d entries cannot stream through SMEM windows (they "
+            "must be a multiple of %d); using XLA combine epilogue",
             combine_prefetch_bytes(t_local, topk),
             t_local,
             topk,
             smem_budget(),
+            combine_step_tokens(t_local) * topk,
+            COMBINE_WINDOW_ALIGNMENT,
         )
     rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
     coef_k = coef.T.reshape(-1)  # k-major [K*t_local]

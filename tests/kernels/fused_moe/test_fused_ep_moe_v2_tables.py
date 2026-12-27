@@ -747,28 +747,62 @@ def test_mirror_rows_per_tile_refuses_a_partial_lane_row():
 
 
 @pytest.mark.parametrize(
-    "smem,t_local,topk,fits",
+    "smem,t_local,topk,fits,uses",
     [
-        (None, 8192, 10, True),  # 640 KiB <= 992 KiB on TPU v7x (1 MiB SMEM)
-        (None, 12288, 10, True),  # 960 KiB <= 992 KiB
-        (None, 12697, 10, True),  # 1,015,760 B <= 1,015,808 B upper boundary
-        (None, 12698, 10, False),  # 1,015,840 B > 1,015,808 B
-        (None, 16384, 8, False),  # 1,024 KiB > 992 KiB (no headroom left)
-        (None, 16384, 10, False),  # 1,280 KiB > 1 MiB (Qwen3.5 1P1D prefill)
-        (512 * 1024, 4096, 10, True),  # 320 KiB <= 480 KiB on 512 KiB SMEM
-        (512 * 1024, 8192, 10, False),  # 640 KiB > 480 KiB on 512 KiB SMEM
-        (2 * 1024 * 1024, 16384, 10, True),  # 1,280 KiB <= 2,016 KiB on 2 MiB
+        (None, 8192, 10, True, True),  # 640 KiB <= 992 KiB on v7x (1 MiB SMEM)
+        (None, 12288, 10, True, True),  # 960 KiB <= 992 KiB
+        # 1,015,760 B <= 1,015,808 B upper boundary, but no aligned step.
+        (None, 12697, 10, True, False),
+        (None, 12698, 10, False, False),  # 1,015,840 B > 1,015,808 B
+        # Over the budget, the tables stream through 4 x 64 x topk windows.
+        (None, 16384, 8, False, True),  # 1,024 KiB > 992 KiB
+        (None, 16384, 10, False, True),  # 1,280 KiB > 1 MiB (1P1D prefill)
+        (None, 32768, 10, False, True),  # 2,560 KiB
+        # 64 x 9 = 576 entries is not whole 128-entry HBM tiles: XLA.
+        (None, 16384, 9, False, False),
+        (512 * 1024, 4096, 10, True, True),  # 320 KiB <= 480 KiB on 512 KiB
+        (512 * 1024, 8192, 10, False, True),  # 640 KiB > 480 KiB on 512 KiB
+        (2 * 1024 * 1024, 16384, 10, True, True),  # 1,280 KiB <= 2,016 KiB
     ],
 )
-def test_combine_tables_budget_follows_the_chips_smem(smem, t_local, topk, fits):
-    """Combine scalar-prefetch tables fit the chip's SMEM less the headroom."""
+def test_combine_tables_budget_follows_the_chips_smem(smem, t_local, topk, fits, uses):
+    """Combine scalar-prefetch tables fit the chip's SMEM less the headroom;
+    over it, the kernel still applies where the tables can stream."""
     if smem is None:
         info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     else:
         info = types.SimpleNamespace(smem_capacity_bytes=smem)
     assert kernel.combine_tables_fit(t_local, topk, info) is fits
-    expected_use = bool(kernel.combine_step_tokens(t_local)) and fits
-    assert kernel.combine_uses_kernel(t_local, topk, info) is expected_use
+    assert kernel.combine_uses_kernel(t_local, topk, info) is uses
+
+
+@pytest.mark.parametrize(
+    "t_local,topk,entries",
+    [
+        (16384, 10, 640),
+        (32768, 10, 640),
+        (16384, 8, 512),
+        (16384, 2, 128),
+        (16384, 9, 0),  # 576 is not a multiple of 128
+        (16384, 1, 0),  # 64
+        (8, 10, 0),  # no combine step at all
+    ],
+)
+def test_combine_window_covers_one_step_in_whole_hbm_tiles(t_local, topk, entries):
+    assert kernel.combine_window_entries(t_local, topk) == entries
+
+
+def test_combine_windows_fit_counts_one_window_per_parity():
+    """16384 x 10 streams 4 parities of 640 int32 pos and 640 f32 coef."""
+    need = kernel.COMBINE_PARITIES * 640 * 8
+    assert need == 20480
+    smem = host.SMEM_HEADROOM_BYTES + need
+    fits = types.SimpleNamespace(smem_capacity_bytes=smem)
+    short = types.SimpleNamespace(smem_capacity_bytes=smem - 1)
+    assert kernel.combine_windows_fit(16384, 10, fits)
+    assert kernel.combine_uses_kernel(16384, 10, fits)
+    assert not kernel.combine_windows_fit(16384, 10, short)
+    assert not kernel.combine_uses_kernel(16384, 10, short)
 
 
 def test_combine_uses_kernel_skips_device_lookup_below_min_tokens(monkeypatch):
@@ -782,7 +816,8 @@ def test_combine_uses_kernel_skips_device_lookup_below_min_tokens(monkeypatch):
 
 
 def test_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
-    """_combine_arrivals falls back to XLA when pos+coef exceed SMEM, else kernel."""
+    """_combine_arrivals falls back to XLA when neither pos+coef nor their
+    windows fit SMEM, else kernel."""
     from vllm_torchtpu.kernels.fused_moe.v2 import layer
 
     t_local = kernel.COMBINE_MIN_TOKENS
@@ -818,8 +853,9 @@ def test_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
         jnp.bfloat16,
     )
 
-    # Small SMEM (48 KiB -> 16 KiB budget < 20 KiB tables): must skip kernel
-    # and match the weighted sum via the XLA gather epilogue.
+    # Small SMEM (48 KiB -> 16 KiB budget < 20 KiB tables, and < 20 KiB of
+    # windows at four steps): must skip kernel and match the weighted sum via
+    # the XLA gather epilogue.
     monkeypatch.setattr(
         pltpu,
         "get_tpu_info",
@@ -873,10 +909,12 @@ def test_build_combine_kernel_rejects_oversized_smem_and_unaligned_tokens(monkey
         "get_tpu_info",
         lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
     )
-    with pytest.raises(ValueError, match=r"1310720 bytes.*1015808-byte SMEM budget"):
+    with pytest.raises(
+        ValueError, match=r"1179648 bytes.*1015808-byte SMEM budget.*576 entries"
+    ):
         kernel._build_combine_kernel(
             t_local=16384,
-            topk=10,
+            topk=9,
             hidden=256,
             lane_blocks=2,
             wire_dtype=jnp.bfloat16,

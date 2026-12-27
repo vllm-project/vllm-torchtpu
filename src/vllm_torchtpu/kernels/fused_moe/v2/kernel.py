@@ -2436,6 +2436,15 @@ COMBINE_LEAD = 2
 # where it fits in this share of VMEM.
 COMBINE_LAND_CHUNKS = 8
 COMBINE_LAND_VMEM_FRACTION = 0.85
+# Where the tables exceed SMEM they stay in HBM and each step's entries are
+# streamed into a window per parity. A window DMA starts at a multiple of the
+# window, and HBM keeps a 32-bit vector in tiles of this many entries.
+COMBINE_WINDOW_ALIGNMENT = host.HIDDEN_LANE_BLOCK
+
+
+def _table_bytes(entries: int) -> int:
+    """SMEM bytes of `entries` int32 `pos` plus as many float32 `coef`."""
+    return entries * (jnp.dtype(jnp.int32).itemsize + jnp.dtype(jnp.float32).itemsize)
 
 
 def combine_prefetch_bytes(t_local: int, topk: int) -> int:
@@ -2444,30 +2453,47 @@ def combine_prefetch_bytes(t_local: int, topk: int) -> int:
     `pos` is int32[t_local * topk] and `coef` is float32[t_local * topk];
     both ride PrefetchScalarGridSpec(num_scalar_prefetch=2) into SMEM.
     """
-    return (
-        t_local
-        * topk
-        * (jnp.dtype(jnp.int32).itemsize + jnp.dtype(jnp.float32).itemsize)
-    )
+    return _table_bytes(t_local * topk)
+
+
+def combine_window_entries(t_local: int, topk: int) -> int:
+    """Entries of `pos` (and of `coef`) one combine step reads, or 0 where
+    the tables cannot be streamed: no aligned step, or a step whose entries
+    are not whole HBM tiles."""
+    entries = combine_step_tokens(t_local) * topk
+    return 0 if entries % COMBINE_WINDOW_ALIGNMENT else entries
 
 
 def combine_tables_fit(t_local: int, topk: int, info=None) -> bool:
     """Whether the combine kernel's scalar-prefetched tables fit SMEM.
 
-    Where the tables exceed `host.smem_budget`, the layer keeps the fused
-    XLA gather epilogue instead of failing Mosaic SMEM allocation.
+    Where they do not, the kernel streams them through SMEM windows instead
+    (combine_windows_fit).
     """
     return combine_prefetch_bytes(t_local, topk) <= host.smem_budget(info)
+
+
+def combine_windows_fit(t_local: int, topk: int, info=None) -> bool:
+    """Whether the streamed tables' windows, one per parity, fit SMEM."""
+    entries = combine_window_entries(t_local, topk)
+    return bool(entries) and _table_bytes(
+        COMBINE_PARITIES * entries
+    ) <= host.smem_budget(info)
 
 
 def combine_uses_kernel(t_local: int, topk: int, info=None) -> bool:
     """Whether combine dispatches to the Pallas kernel instead of XLA.
 
-    Requires both an aligned token step (`combine_step_tokens(t_local) > 0`)
-    and scalar-prefetch tables within `host.smem_budget`. Checks the token
-    count first so below-threshold shapes never query the device.
+    Requires an aligned token step (`combine_step_tokens(t_local) > 0`) and
+    tables that either fit SMEM whole or stream through windows that do.
+    Checks the token count first so below-threshold shapes never query the
+    device.
     """
-    return bool(combine_step_tokens(t_local)) and combine_tables_fit(
+    if not combine_step_tokens(t_local):
+        return False
+    if info is None:
+        info = pltpu.get_tpu_info()
+    return combine_tables_fit(t_local, topk, info=info) or combine_windows_fit(
         t_local, topk, info=info
     )
 
@@ -2507,6 +2533,10 @@ def _build_combine_kernel(
     scalar splat. The result is [t_local, hidden] in the layer's own output
     layout.
 
+    Where the two tables exceed the SMEM budget they stay in HBM, and each
+    step's entries are streamed into the SMEM window of the step's parity,
+    like its rows (combine_windows_fit); same output.
+
     An arrival row is [lane blocks, 128] -- one register -- while the output
     is [tokens, hidden], which is that layout transposed: a token's hidden
     axis lies along sublanes in the row and along lanes in the output. The sum
@@ -2523,24 +2553,73 @@ def _build_combine_kernel(
             f"combine kernel requires t_local >= {COMBINE_MIN_TOKENS} with an "
             f"aligned step count, got t_local={t_local}"
         )
+    win = tb * topk
     info = pltpu.get_tpu_info()
-    if not combine_tables_fit(t_local, topk, info=info):
+    windowed = not combine_tables_fit(t_local, topk, info=info)
+    if windowed and not combine_windows_fit(t_local, topk, info=info):
         need = combine_prefetch_bytes(t_local, topk)
         budget = host.smem_budget(info)
         raise ValueError(
             f"combine kernel scalar prefetch for t_local={t_local}, "
             f"topk={topk} needs {need} bytes, exceeding the {budget}-byte "
             f"SMEM budget ({info.smem_capacity_bytes} bytes less "
-            f"{host.SMEM_HEADROOM_BYTES} of headroom)"
+            f"{host.SMEM_HEADROOM_BYTES} of headroom), and a step's "
+            f"{win} entries cannot stream through SMEM windows: they "
+            f"must be a multiple of {COMBINE_WINDOW_ALIGNMENT} and fit the "
+            f"budget {COMBINE_PARITIES} times over"
         )
     steps = t_local // tb
     gt = COMBINE_GROUP
     groups = tb // gt
     lanes = HIDDEN_LANE_BLOCK
+    # A window is refilled COMBINE_LEAD + 1 steps ahead, into the parity whose
+    # coef the previous step read.
+    assert COMBINE_LEAD + 1 < COMBINE_PARITIES
 
     def kernel(
-        pos_sm, coef_sm, arr_hbm, out_hbm, rows_vm, tile_vm, out_vm, row_sems, out_sems
+        pos_ref,
+        coef_ref,
+        arr_hbm,
+        out_hbm,
+        rows_vm,
+        tile_vm,
+        out_vm,
+        row_sems,
+        out_sems,
+        *windows,
     ):
+        # Scalar-prefetched, pos_ref and coef_ref are the whole tables in
+        # SMEM. Streamed, they stay in HBM and step s's entries are read from
+        # the windows of parity s % COMBINE_PARITIES.
+        pos_tab, coef_tab = pos_ref, coef_ref
+        if windowed:
+            win_sems = windows[0]
+            pos_tab = windows[1 : 1 + COMBINE_PARITIES]
+            coef_tab = windows[1 + COMBINE_PARITIES :]
+
+        def entry(table, base, parity, i, k):
+            if windowed:
+                return table[parity][i * topk + k]
+            return table[(base + i) * topk + k]
+
+        def window_copies(step, parity):
+            # Past the last step a window re-fetches the last step's entries,
+            # as the row lead re-starts the last step's rows.
+            src = pl.ds(
+                pl.multiple_of(
+                    jnp.minimum(step, steps - 1) * win, COMBINE_WINDOW_ALIGNMENT
+                ),
+                win,
+            )
+            return (
+                pltpu.make_async_copy(
+                    pos_ref.at[src], pos_tab[parity], win_sems.at[parity]
+                ),
+                pltpu.make_async_copy(
+                    coef_ref.at[src], coef_tab[parity], win_sems.at[parity]
+                ),
+            )
+
         def start_row(base, parity, i, k):
             # Alternate queues by slot: this kernel is one 4 KiB descriptor per
             # arrival row and an in-order queue retires descriptors at a fixed
@@ -2548,7 +2627,7 @@ def _build_combine_kernel(
             # bytes. Both queues signal the one semaphore the step waits on,
             # which counts bytes and not descriptors.
             pltpu.make_async_copy(
-                arr_hbm.at[pos_sm[(base + i) * topk + k]],
+                arr_hbm.at[entry(pos_tab, base, parity, i, k)],
                 rows_vm.at[parity, k * tb + i],
                 row_sems.at[parity],
             ).start(priority=k % 2)
@@ -2557,9 +2636,8 @@ def _build_combine_kernel(
             """One token's weighted sum, in the arrival rows' own layout."""
             acc = None
             for k in range(topk):
-                term = (
-                    rows_vm[parity, k * tb + i].astype(jnp.float32)
-                    * coef_sm[(base + i) * topk + k]
+                term = rows_vm[parity, k * tb + i].astype(jnp.float32) * entry(
+                    coef_tab, base, parity, i, k
                 )
                 acc = term if acc is None else acc + term
             tile_vm[i] = cast(jax.Array, acc).astype(out_dtype)
@@ -2573,6 +2651,17 @@ def _build_combine_kernel(
             nxt = jnp.minimum(step + COMBINE_LEAD, steps - 1) * tb
             base = step * tb
             npar = (parity + COMBINE_LEAD) % COMBINE_PARITIES
+            if windowed:
+                # The window after next refills the parity the previous step
+                # finished reading; the next step's must land before the chunk
+                # loop reads its pos to start that step's rows.
+                for c in window_copies(
+                    step + COMBINE_LEAD + 1,
+                    (parity + COMBINE_LEAD + 1) % COMBINE_PARITIES,
+                ):
+                    c.start()
+                for c in window_copies(step + COMBINE_LEAD, npar):
+                    c.wait()
             pltpu.make_async_copy(
                 rows_vm.at[parity], rows_vm.at[parity], row_sems.at[parity]
             ).wait()
@@ -2605,6 +2694,13 @@ def _build_combine_kernel(
                 one_step(pair * COMBINE_PARITIES + parity, parity)
             return carry
 
+        if windowed:
+            for p in range(COMBINE_LEAD + 1):
+                for c in window_copies(p, p):
+                    c.start()
+            for p in range(COMBINE_LEAD):
+                for c in window_copies(p, p):
+                    c.wait()
         for p in range(COMBINE_LEAD):
             for i in range(tb):
                 for k in range(topk):
@@ -2616,13 +2712,25 @@ def _build_combine_kernel(
             pltpu.make_async_copy(rows_vm.at[p], rows_vm.at[p], row_sems.at[p]).wait()
         for p in range(COMBINE_PARITIES):
             pltpu.make_async_copy(out_vm.at[p], out_vm.at[p], out_sems.at[p]).wait()
+        if windowed:
+            # The last step started the window after the end, which nothing
+            # read; steps is a multiple of the rotation, so it is in this one.
+            for c in window_copies(steps + COMBINE_LEAD, COMBINE_LEAD):
+                c.wait()
 
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
+    windows = ()
+    if windowed:
+        windows = (
+            pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
+            *[pltpu.SMEM((win,), jnp.int32)] * COMBINE_PARITIES,
+            *[pltpu.SMEM((win,), jnp.float32)] * COMBINE_PARITIES,
+        )
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
-            in_specs=[hbm],
+            num_scalar_prefetch=0 if windowed else 2,
+            in_specs=[hbm] * (3 if windowed else 1),
             out_specs=hbm,
             scratch_shapes=(
                 pltpu.VMEM(
@@ -2632,6 +2740,7 @@ def _build_combine_kernel(
                 pltpu.VMEM((COMBINE_PARITIES, tb, hidden), out_dtype),
                 pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
                 pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
+                *windows,
             ),
             grid=(),
         ),
@@ -2639,7 +2748,8 @@ def _build_combine_kernel(
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=host.vmem_limit(info), disable_bounds_checks=True
         ),
-        name=f"moe_v2_combine_t{t_local}_k{topk}_b{tb}",
+        name=f"moe_v2_combine{'_windowed' if windowed else ''}"
+        f"_t{t_local}_k{topk}_b{tb}",
     )
     landed_calls = {}
 
@@ -2781,7 +2891,8 @@ def _build_combine_kernel(
                 f"{pos.shape} and coef {coef.shape}"
             )
         use = call
-        if landed:
+        # The landed kernel reads its tables by scalar prefetch.
+        if landed and not windowed:
             use = landed_call(arrivals.shape[0]) or call
         return use(pos.astype(jnp.int32).reshape(-1), coef.reshape(-1), arrivals)
 
