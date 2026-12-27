@@ -147,6 +147,36 @@ def _hadamard_fold_kernel(x_ref, h_ref, o_ref, y_ref):
     o_ref[...] = y_ref[...].astype(o_ref.dtype)
 
 
+def store_rotated_head_pairs(
+    x_ref, h: jax.Array, o_ref, interpret: bool = False
+) -> None:
+    """In-kernel `_hadamard_fold_kernel` of head-major rows ``x_ref [Hl, rows,
+    128]`` (``Hl`` even) into token-major rows ``o_ref [rows * Hl, 128]``, the
+    same bits. A 32-bit row of a bf16 ref holds its row pair (the even row in
+    the low half), so a token's heads ``2p`` / ``2p + 1`` go out as one
+    32-bit row, at a stride of ``Hl / 2`` rows: no f32 interleave scratch."""
+    heads, rows, n = x_ref.shape
+    pairs = heads // 2
+    words = o_ref.bitcast(jnp.uint32)
+    for p in range(pairs):
+        ys = [
+            jnp.dot(x_ref[i], h, preferred_element_type=jnp.float32) * (1.0 / n)
+            for i in (2 * p, 2 * p + 1)
+        ]
+        if interpret:  # pack_elementwise has no CPU lowering: the same bits
+            lo, hi = (
+                pltpu.bitcast(y.astype(jnp.bfloat16).astype(jnp.float32), jnp.uint32)
+                for y in ys
+            )
+            pair = (hi & jnp.uint32(0xFFFF0000)) | (lo >> jnp.uint32(16))
+        else:  # rounded as `astype` rounds, the first in the low half
+            pair = pltpu.pack_elementwise(ys, packed_dtype=jnp.bfloat16)
+        if pairs == 1:
+            words[...] = pair
+        else:
+            words[pl.ds(p, rows, stride=pairs)] = pair
+
+
 def rotate_head_major_queries(x: jax.Array, lane_block: int = 0) -> jax.Array | None:
     """`rotate_queries` of the head-major queries in lanes ``[128 lane_block,
     128 (lane_block + 1))`` of ``x [Hl, T, k * 128]``, token-major out ``[T,

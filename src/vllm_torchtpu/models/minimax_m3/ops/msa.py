@@ -1365,6 +1365,7 @@ def _get_msa_dcp_write_op(
     head_major: bool = False,
     queries_prerotated: bool = False,
     q_sent: bool = False,
+    fold_queries: bool = False,
 ) -> Callable[..., Any]:
     """A Shared layer's writes of MSA index reuse (`msa_dcp.msa_write_dcp`:
     the score op's writes alone, the same bytes). With `fp4` it also takes
@@ -1373,7 +1374,11 @@ def _get_msa_dcp_write_op(
     it takes `gather_group_kv_head_major`'s ``[G, T, 3 * D]`` in place of
     ``k`` and ``v``. `queries_prerotated`: as `get_msa_dcp_op`'s. `q_sent`
     (fp4, `head_major`): the queries come rotated and exchanged
-    (`msa_dcp_heads.rotate_queries_exchange`) and pass through unchanged."""
+    (`msa_dcp_heads.rotate_queries_exchange`) and pass through unchanged.
+    `fold_queries` (fp4, `head_major`; only for a 4-bit gather that
+    `msa_write.fold_queries_ok`): the write kernel also folds the gather's
+    index queries, rotated, into token-major rows ``[T * G, D]``, returned
+    last, for the attention op (`_get_msa_dcp_heads_indexed_op`)."""
 
     def _write_jax(
         k: jax.Array,
@@ -1447,7 +1452,7 @@ def _get_msa_dcp_write_op(
     ):
         """The token-major and head-major write ops' shared body
         (`kv_head_major` / `kv_packed` as `msa.write_fp4`)."""
-        kv_cache, index_cache, scale_cache = msa_dcp.msa_write_dcp(
+        kv_cache, index_cache, scale_cache, *folded = msa_dcp.msa_write_dcp(
             k,
             v,
             index_k,
@@ -1461,6 +1466,7 @@ def _get_msa_dcp_write_op(
             scale_cache=msa_fp4.with_row0(scale_cache, scale_row0),
             kv_head_major=kv_head_major,
             kv_packed=kv_packed,
+            fold_queries=fold_queries,
         )
         rotated = q_sent or msa_fp4.queries_prerotated(queries_prerotated, q.shape[0])
         return (
@@ -1468,6 +1474,7 @@ def _get_msa_dcp_write_op(
             index_cache,
             msa_fp4.pages_of(scale_cache),
             msa_fp4.rotate_queries_unless(q, rotated),
+            *folded,
         )
 
     def _write_fp4_hm_jax(
@@ -1481,9 +1488,13 @@ def _get_msa_dcp_write_op(
         query_start_loc: jax.Array,
         dcp_rank: jax.Array,
         q: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, ...]:
+        if fold_queries and not msa_write.is_kv4_packed(kvq):
+            raise ValueError(f"fold_queries takes a 4-bit gather, got {kvq.shape}")
         if msa_write.is_kv4_packed(kvq):
-            msa_fp4.k29_route("kvhm-kv4", True, kvq.shape)
+            msa_fp4.k29_route(
+                "kvhm-kv4" + ("-fold" if fold_queries else ""), True, kvq.shape
+            )
             return _write_fp4(
                 None,
                 None,
@@ -1518,18 +1529,25 @@ def _get_msa_dcp_write_op(
     if fp4 and head_major:
         op = pallas.jax_op(
             f"pallas::minimax_m3_msa_dcp_fp4_reuse_write_hm_{suffix}"
-            + ("_qs" if q_sent else ""),
+            + ("_qs" if q_sent else "")
+            + ("_fq" if fold_queries else ""),
             _write_fp4_hm_jax,
             donate_argnums=(2, 3, 4),
         )
-        op.register_fake(
-            lambda kvq, index_k, kv_cache, index_cache, scale_cache, *args: (
+
+        def _fake_hm(kvq, index_k, kv_cache, index_cache, scale_cache, *args):
+            out = (
                 torch.empty_like(kv_cache),
                 torch.empty_like(index_cache),
                 torch.empty_like(scale_cache),
                 torch.empty_like(args[-1]),
             )
-        )
+            if fold_queries:  # [T * G, D]: G = dcp / replicas heads
+                rows = msa_write.kv4_packed_part(kvq.shape[1]) * kvq.shape[0]
+                out += (kvq.new_empty((rows, kvq.shape[2])),)
+            return out
+
+        op.register_fake(_fake_hm)
     elif fp4:
         op = pallas.jax_op(
             f"pallas::minimax_m3_msa_dcp_fp4_reuse_write_{suffix}",
@@ -2033,6 +2051,9 @@ def _get_msa_dcp_fp4_op(
     # (`gather_group_kv_head_major`) instead of three token-major copies of a
     # padded [T, 3, 128] gather; the same values.
     write_hm_op = write_hm_qs_op = q_send_op = query_fence = None
+    # 4-bit gather steps: the same writes, also folding the index queries
+    # for the attention op (`fold_queries`), by q_sent.
+    write_fold_ops = {}
     kv4_pack_op = None
     if indexed_hm_op is not None:
         # TPU_MINIMAX_M3_KV4_GATHER_MIN_TOKENS: that gather's K/V as 4-bit
@@ -2047,15 +2068,28 @@ def _get_msa_dcp_fp4_op(
         write_hm_op = _get_msa_dcp_write_op(
             dcp, suffix, True, scale_row0=scale_row0, head_major=True, **qr
         )
+        write_fold_ops[False] = _get_msa_dcp_write_op(
+            dcp,
+            suffix,
+            True,
+            scale_row0=scale_row0,
+            head_major=True,
+            fold_queries=True,
+            **qr,
+        )
         if indexed_hm_qs_op is not None and query_fence is not None:
-            write_hm_qs_op = _get_msa_dcp_write_op(
-                dcp,
-                suffix,
-                True,
-                scale_row0=scale_row0,
-                head_major=True,
-                q_sent=True,
-                **qr,
+            write_hm_qs_op, write_fold_ops[True] = (
+                _get_msa_dcp_write_op(
+                    dcp,
+                    suffix,
+                    True,
+                    scale_row0=scale_row0,
+                    head_major=True,
+                    q_sent=True,
+                    fold_queries=fold,
+                    **qr,
+                )
+                for fold in (False, True)
             )
             q_send_op = _get_q_rotate_exchange_op(dcp, kv_head_replicas)
     # Under the SparseCore page exchange, each layer's own indexer ops
@@ -2521,6 +2555,7 @@ def _get_msa_dcp_fp4_op(
                 return out[:2] if row_amax else out[0]
 
             kvq = None
+            kv4 = write_hm_op is not None and kv4_gather_step(k, kv_head_replicas)
             if write_hm_op is not None:
                 kvq = gather_group_kv_head_major(
                     k,
@@ -2530,9 +2565,7 @@ def _get_msa_dcp_fp4_op(
                     dcp,
                     kv_head_replicas,
                     dcp_rank,
-                    kv4_pack_op=(
-                        kv4_pack_op if kv4_gather_step(k, kv_head_replicas) else None
-                    ),
+                    kv4_pack_op=kv4_pack_op if kv4 else None,
                 )
             kv_first = query_fence is not None and kv_first_step(k.shape[0])
             q_sent = (
@@ -2555,7 +2588,20 @@ def _get_msa_dcp_fp4_op(
                 q, kvq = query_fence(q.contiguous(), kvq)
             if kvq is not None:
                 write = write_hm_qs_op if q_sent else write_hm_op
-                new_kv_cache, new_index_cache, new_scale_cache, q = write(
+                # A 4-bit gather's index queries folded by the write kernel
+                # while its runs' copies are in flight, instead of by the
+                # attention op.
+                fold = (
+                    kv4
+                    and msa_write.is_kv4_packed(kvq)  # not this rank's own rows
+                    and q_sent in write_fold_ops
+                    and msa_write.fold_queries_ok(
+                        k.shape[0], kv_head_replicas, kv_heads
+                    )
+                )
+                if fold:
+                    write = write_fold_ops[q_sent]
+                new_kv_cache, new_index_cache, new_scale_cache, q, *folded = write(
                     kvq,
                     index_k,
                     kv_cache,
@@ -2575,7 +2621,7 @@ def _get_msa_dcp_fp4_op(
                     q,
                     kv_cache,
                     scale_cache,
-                    kvq,
+                    folded[0] if fold else kvq,
                     index_cache,
                     metadata.seq_lens,
                     metadata.block_tables,
@@ -3472,7 +3518,19 @@ def _get_msa_dcp_heads_indexed_op(
             # The index queries rotated straight from their head-major lanes
             # (or a 4-bit gather's index-query rows) into the token-major rows
             # the indexer folds (no relayout copy of the transposed view),
-            # where that kernel applies.
+            # where that kernel applies. Rows ``[T * G, D]`` (2-D): the write
+            # op folded and rotated them already (its `fold_queries`).
+            if kvq.ndim == 2:
+                return msa_dcp_heads.attend_and_merge_indexed(
+                    rank,
+                    q,
+                    kv_cache,
+                    scale_cache,
+                    kvq.reshape(-1, dcp // kv_head_replicas, kvq.shape[1]),
+                    *args,
+                    index_q_rotated=True,
+                    **kwargs,
+                )
             packed = msa_write.is_kv4_packed(kvq)
             if packed:
                 head_dim = kvq.shape[2]

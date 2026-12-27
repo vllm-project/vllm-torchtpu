@@ -180,15 +180,18 @@ def write_fp4(
     max_num_seqs: int | None = None,
     kv_head_major: jax.Array | None = None,
     kv_packed: jax.Array | None = None,
+    fold_queries: bool = False,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+) -> tuple[jax.Array, ...]:
     """Rotate, quantize and write one step's K/V (``[T, G, D]``) and index keys
     (``[T, D]``) into 4-bit caches and their scale page (`msa_fp4`), in one
     `write_caches` call. `kv_head_major`: the same K/V as lanes ``[0, D)`` /
     ``[D, 2D)`` of a head-major ``[G, T, C]`` array (the group gather), which a
     prefill-sized write reads in place. `kv_packed`: the group gather in its
     4-bit form (`msa_write.pack_kv4_rows`; K/V already rotated and
-    quantized), in place of `k` / `v` (None).
+    quantized), in place of `k` / `v` (None); with `fold_queries`, its
+    index queries rotated into token-major rows come back last
+    (`msa_write.write_fp4_packed_runs`).
 
     Scale-page rows ``2h`` / ``2h + 1`` hold the K / V scales of head ``h``;
     the index-key scales are folded into the index pages' last word row
@@ -199,7 +202,7 @@ def write_fp4(
     block_size = page_size(kv_cache)
     if kv_packed is not None:
         num_tokens = index_k.shape[0]
-        kv_cache, index_cache, scale_cache = msa_write.write_fp4_packed_runs(
+        kv_cache, index_cache, scale_cache, *folded = msa_write.write_fp4_packed_runs(
             kv_cache,
             index_cache,
             scale_pages,
@@ -213,9 +216,10 @@ def write_fp4(
                 num_tokens if max_num_seqs is None else max_num_seqs,
                 block_size,
             ),
+            fold_queries=fold_queries,
             interpret=interpret,
         )
-        return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0)
+        return kv_cache, index_cache, msa_fp4.with_row0(scale_cache, row0), *folded
     num_tokens, num_heads, _ = k.shape
     if _runs_in_kernel(num_tokens) and msa_write.fp4_fits(
         kv_cache, scale_pages, row0, k, v, index_k

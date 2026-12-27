@@ -117,3 +117,48 @@ def test_packed_query_rotation(monkeypatch, heads, replicas, num_tokens):
     got = msa_fp4.rotate_packed_head_major_queries(packed, replicas, num_tokens)
     assert ref is not None and got is not None
     np.testing.assert_array_equal(np.asarray(ref), np.asarray(got))
+
+
+FOLD_CASES = [
+    (4, 2, [1024], [0], 0),  # part 512: one fold step per part
+    (4, 2, [300, 500, 224], [5000, 77, 1300], 0),  # runs that are not steps
+    (2, 2, [3072], [129], 4),  # part 1536: fold steps of 512
+    (4, 2, [4096], [64], 0),  # 1024-token steps, two per part
+]
+
+
+@pytest.mark.parametrize("heads,replicas,q_lens,starts,row0", FOLD_CASES)
+def test_packed_write_folds_queries(heads, replicas, q_lens, starts, row0):
+    """`fold_queries`: the same caches, and the gather's index queries rotated
+    into token-major rows, the bits of the XLA rotation of the transposed
+    queries the attention op otherwise takes."""
+    rng = np.random.default_rng(heads + sum(q_lens))
+    caches, (k, v, ik), pages, pos = _case(rng, heads, q_lens, starts, pages_total=64)
+    caches = (*caches[:2], msa_fp4.with_row0(caches[2], row0))
+    iq = jnp.asarray(rng.standard_normal(k.shape), jnp.bfloat16)
+    kvq = jnp.concatenate([k, v, iq], axis=-1).transpose(1, 0, 2)
+    packed = _gather(kvq, replicas)
+    num_tokens = k.shape[0]
+    assert msa_write.fold_queries_ok(num_tokens, replicas, heads)
+    kw = dict(max_num_seqs=len(q_lens) + 1, kv_packed=packed, interpret=True)
+    ref = msa.write_fp4(*caches, None, None, ik, pages, pos, **kw)
+    *got, folded = msa.write_fp4(*caches, None, None, ik, pages, pos,
+                                 fold_queries=True, **kw)  # fmt: skip
+    _assert_same(ref, got)
+    want = msa_fp4.rotate_queries(
+        msa_fp4.packed_head_major_queries(packed, replicas, num_tokens).transpose(
+            1, 0, 2
+        )
+    )
+    assert folded.shape == (num_tokens * heads, D)
+    np.testing.assert_array_equal(
+        np.asarray(folded).view(np.uint16),
+        np.asarray(want.reshape(-1, D)).view(np.uint16),
+    )
+
+
+def test_fold_queries_ok_bounds():
+    assert msa_write.fold_queries_ok(8192, 2, 4)
+    assert msa_write.fold_queries_ok(1024, 2, 4)  # one 512-token step per part
+    assert msa_write.fold_queries_ok(3072, 2, 4)  # parts of 1536: 512-token steps
+    assert not msa_write.fold_queries_ok(8192, 2, 1)  # no head pairs
