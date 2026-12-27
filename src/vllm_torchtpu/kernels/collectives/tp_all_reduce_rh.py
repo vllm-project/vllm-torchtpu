@@ -928,8 +928,8 @@ def q_vmem_bytes(m: int, h: int, q_ag: bool, epi: str | None = None,
     total += 4 * qb + 2 * m * w * 4  # s2 src/in, s2 keep (f32)
     total += 2 * qb + m * w * 4  # s3 src/in, s3 keep
     total += (5 * qb) if q_ag else m * w * 2  # red (+ 4 all-gather slots)
-    if epi is not None:
-        total += 2 * m * h * 2 + 2 * m * _LANES * 4  # res, r, row sums, inverse RMS
+    if epi is not None:  # r (res lands in it from HBM), row sums, inverse RMS
+        total += m * h * 2 + 2 * m * _LANES * 4
         if epi == "norm":
             total += m * h * 2 + 8 * h * 4  # normed, norm weight
     return total
@@ -968,7 +968,10 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     of the reduced y, once final on this core, gives r = bf16(res + y) and
     its rows' f32 sums of squares, so the add runs under the all-gather of
     the chunks still in flight; "stats" returns (r, inverse RMS [m, 1]),
-    "norm" (normed, r) with normed = bf16(f32(r) * inv * w).
+    "norm" (normed, r) with normed = bf16(f32(r) * inv * w). res stays in
+    HBM (`_res_hbm`) and is DMAd chunk by chunk into r's buffer under the
+    reduce-scatter, so the kernel neither copies it in before its body nor
+    holds a VMEM window for it.
 
     ``k_in`` (with "norm" or "stats"): x is [m, k_in] bf16 rows whose projection
     bf16(x @ bf16(wo)) * so (e4m3 wo [k_in, h], bf16 column scales so) is
@@ -1004,7 +1007,9 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     nb = 16  # norm pass row block (full rows)
 
     def kernel(rank_ref, tab_ref, x_ref, *refs):
-        res_ref = w_ref = n_out = r_out = inv_out = acc = None
+        res_ref = w_ref = n_out = r_out = inv_out = acc = res_sem = None
+        if epi is not None:
+            *refs, res_sem = refs
         if k_in and epi == "norm":
             (wo_ref, so_ref, res_ref, w_ref, n_out, r_out, xp_ref, y_ref, acc,
              *refs) = refs
@@ -1079,13 +1084,21 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
         def get_q(qref, sref, p):
             return dequantize(part(qref, p)[...], part(sref, p)[...])
 
+        def res_copy(k):
+            """Chunk k of res (HBM) into r_out, where `fin` adds y in place."""
+            c = pl.ds(pl.multiple_of(k * w, w), w)
+            return pltpu.make_async_copy(res_ref.at[:, c], r_out.at[:, c],
+                                         res_sem.at[k])
+
         def fin(k, p):
             """r and the row sums of squares of column part p of chunk k."""
             c = pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)
+            if p == 0:
+                res_copy(k).wait()
 
             def block(b, carry):
                 rows = pl.ds(pl.multiple_of(b * rb, rb), rb)
-                r = (res_ref[rows, c].astype(F32) + y_ref[rows, c].astype(F32)).astype(BF16)
+                r = (r_out[rows, c].astype(F32) + y_ref[rows, c].astype(F32)).astype(BF16)
                 r_out[rows, c] = r
                 sq = jnp.square(r.astype(F32))
                 s = sq[:, :_LANES]
@@ -1139,6 +1152,10 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                 sends.append(remote(col(xs_ref, k, p), part(s1_in.at[lax.rem(k, 4)], p),
                                     s1_send.at[i, p], s1_recv.at[lax.rem(k, 4), p], sib))
         if epi is not None:
+            # This core's half, then the sibling's, behind the stage-1 sends.
+            for order in (ORDER, SIBORDER):
+                for i in range(4):
+                    res_copy(tab_ref[order + i, me]).start()
             acc[...] = jnp.zeros(acc.shape, F32)
         if q_cols:
             qacc[...] = jnp.zeros(qacc.shape, F32)
@@ -1282,6 +1299,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             c.wait_send()
 
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     I8 = FP8 if wire == "e4m3" else jnp.int8  # the payload dtype
     scratch = [
         pltpu.VMEM((4, m, w), BF16),  # s1_in
@@ -1310,10 +1328,10 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     ]
     out = jax.ShapeDtypeStruct((m, h), BF16)
     if epi == "stats":
-        in_specs, out_specs = [vmem, vmem], (vmem, vmem)
+        in_specs, out_specs = [vmem, hbm], (vmem, vmem)
         out_shapes = (out, jax.ShapeDtypeStruct((m, 1), F32))
     elif epi == "norm":
-        in_specs, out_specs = [vmem, vmem, vmem], (vmem, vmem)
+        in_specs, out_specs = [vmem, hbm, vmem], (vmem, vmem)
         out_shapes = (out, out)
     else:
         in_specs, out_specs, out_shapes = [vmem], vmem, out
@@ -1322,14 +1340,16 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     if k_in:
         in_specs = in_specs[:1] + [vmem, vmem] + in_specs[1:]  # x, wo, so, ...
         scratch = [pltpu.VMEM((m, h), BF16)] + scratch  # xp
-    if q_cols:  # x, res, g, wq (HBM), sq -> r, q; qacc, wq, its DMA after y, acc
-        in_specs = [vmem, vmem, vmem, pl.BlockSpec(memory_space=pl.ANY), vmem]
+    if q_cols:  # x, res (HBM), g, wq (HBM), sq -> r, q; qacc, wq, its DMA after y, acc
+        in_specs = [vmem, hbm, vmem, pl.BlockSpec(memory_space=pl.ANY), vmem]
         out_shapes = (out, jax.ShapeDtypeStruct((m, q_cols), BF16))
         scratch = scratch[:2] + [
             pltpu.VMEM((m, q_cols), F32),
             pltpu.VMEM((h, q_cols), jnp.float8_e4m3fn),
             pltpu.SemaphoreType.DMA(()),
         ] + scratch[2:]
+    if epi is not None:  # res chunk DMAs (into the r output)
+        scratch += [pltpu.SemaphoreType.DMA((_N,))]
     return pl.pallas_call(
         kernel,
         out_shape=out_shapes,
@@ -1370,6 +1390,13 @@ PLANS: dict[int, tuple[tuple[int, int, bool, int], ...]] = {
 def planned(rows: int, plan) -> tuple[bool, int] | None:
     """(xchg, parts) of the first plan entry whose row range holds rows."""
     return next(((x, p) for lo, hi, x, p in plan if lo <= rows <= hi), None)
+
+
+def _res_hbm(res: jax.Array) -> jax.Array:
+    """The residual of `_call_q`'s epilogues, kept in HBM: the kernel DMAs it
+    in under the reduce-scatter (a VMEM operand an HBM-placed residual would
+    be copied in before the kernel's body)."""
+    return pltpu.with_memory_space_constraint(res.astype(BF16), pltpu.HBM)
 
 
 def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32",
@@ -1416,7 +1443,7 @@ def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Ar
         if q_supported(rows, q_group_min_rows):
             return _call_q(rows, hidden, parts, _q_ag(mode), "norm", float(eps), estimate,
                            wire=_wire(mode))(
-                rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16),
+                rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, _res_hbm(res),
                 w.reshape(1, hidden).astype(F32))
         mode = "bf16"
     return _call(rows, hidden, mode, parts, True, float(eps), estimate)(
@@ -1453,7 +1480,7 @@ def all_reduce_proj_add_norm(a: jax.Array, wo: jax.Array, so: jax.Array, res: ja
                    k_in, wire=_wire(mode))
     return call(
         rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), a.astype(BF16), wo,
-        so.reshape(1, hidden).astype(BF16), res.astype(BF16),
+        so.reshape(1, hidden).astype(BF16), _res_hbm(res),
         w.reshape(1, hidden).astype(F32))
 
 
@@ -1473,7 +1500,7 @@ def all_reduce_proj_add_stats(a: jax.Array, wo: jax.Array, so: jax.Array, res: j
     call = _call_q(rows, hidden, parts, _q_ag(mode), "stats", float(eps), estimate,
                    k_in, wire=_wire(mode))
     r, inv = call(rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), a.astype(BF16), wo,
-                  so.reshape(1, hidden).astype(BF16), res.astype(BF16))
+                  so.reshape(1, hidden).astype(BF16), _res_hbm(res))
     return r, inv.reshape(rows)
 
 
@@ -1506,7 +1533,7 @@ def all_reduce_add_norm_proj(x: jax.Array, res: jax.Array, g: jax.Array,
     call = _call_q(rows, hidden, parts, _q_ag(mode), "stats", float(eps), estimate,
                    q_cols=n_out, wire=_wire(mode))
     r, q = call(rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x,
-                res.astype(BF16), g.reshape(1, hidden).astype(F32), wq,
+                _res_hbm(res), g.reshape(1, hidden).astype(F32), wq,
                 sq.reshape(1, n_out).astype(BF16))
     return q, r
 
@@ -1525,7 +1552,7 @@ def all_reduce_add_stats(x: jax.Array, res: jax.Array, rank: jax.Array, tab: np.
         raise ValueError(f"tp_all_reduce_rh add_stats: mode {mode!r}, shape {x.shape}")
     r, inv = _call_q(rows, hidden, parts, _q_ag(mode), "stats", float(eps), estimate,
                      wire=_wire(mode))(
-        rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16))
+        rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, _res_hbm(res))
     return r, inv.reshape(rows)
 
 
