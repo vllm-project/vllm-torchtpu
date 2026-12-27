@@ -25,6 +25,7 @@ verify head's row-block all-to-all fused in (`logit_rows_all_to_all`)."""
 import dataclasses
 import faulthandler
 import math
+from collections.abc import Callable
 
 import jax
 import numpy as np
@@ -104,24 +105,38 @@ def _make_a2a_op(mesh, bv: int):
 
 
 def logit_rows_all_to_all(
-    head: torch.nn.Module, x: torch.Tensor, pad_lanes: bool = False
+    head: torch.nn.Module,
+    x: torch.Tensor,
+    pad_lanes: bool = False,
+    picks: torch.Tensor | None = None,
+    gather: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor | None:
     """``[n, rows / n, shard]``: block ``s`` is TP rank ``s``'s LM head shard
     logits of this rank's row block of ``x [rows, hidden]``, as the head and
     then an all-to-all of its ``[n, rows / n, shard]`` output give them, from
     the fused kernel (`arm_all_to_all`); `pad_lanes`: the shard padded to a
-    multiple of 128 columns with 0. None when it is not armed or the call
-    does not fit it (a static shape test: the caller takes that path)."""
+    multiple of 128 columns with 0. With ``picks`` (``[rows]`` row indices of
+    ``x``) and ``gather`` (``x[idx]``), the rows are ``x[picks]``, gathered only
+    when the call fits. None when it is not armed or the call does not fit it
+    (a static shape test: the caller takes that path)."""
     method = head.__dict__.get("quant_method")
     if not isinstance(method, StreamLMHeadMethod):
         return None
     a2a = method.a2a
-    rows = x.shape[0]
+    rows = x.shape[0] if picks is None else picks.shape[0]
     if a2a is None or rows % a2a.n:
         return None
-    bv = method.block(rows, x, head.weight, kernel.a2a_out_rows(rows))
+    if picks is not None and x.shape[0] > kernel.MAX_ROWS:
+        return None  # the unfused head of those rows is XLA's matmul
+    # Picks may outnumber their hidden rows: the unfused head still streams
+    # those (the self-test's reference).
+    max_rows = kernel.MAX_ROWS if picks is None else kernel.A2A_MAX_ROWS
+    bv = method.block(rows, x, head.weight, kernel.a2a_out_rows(rows), max_rows)
     if bv is None:
         return None
+    if picks is not None:
+        assert gather is not None, "picks need a gather"
+        x = gather(x, picks)
     out = a2a.ops[bv](x.contiguous(), head.weight, a2a.rank)
     vocab = head.weight.shape[0]
     return out[..., : -(-vocab // 128) * 128 if pad_lanes else vocab]
@@ -151,13 +166,12 @@ class StreamLMHeadMethod(UnquantizedEmbeddingMethod):
         x: torch.Tensor,
         weight: torch.Tensor,
         out_rows: int | None = None,
+        max_rows: int = kernel.MAX_ROWS,
     ) -> int | None:
         """The weight tile of a ``rows``-row call, or None when the call keeps
-        the XLA matmul (too many rows, not bf16, or no tile fits VMEM)."""
-        if not (
-            0 < rows <= kernel.MAX_ROWS
-            and x.dtype == weight.dtype == torch.bfloat16
-        ):
+        the XLA matmul (more than ``max_rows`` rows, not bf16, or no tile fits
+        VMEM)."""
+        if not (0 < rows <= max_rows and x.dtype == weight.dtype == torch.bfloat16):
             return None
         return kernel.block_v(rows, weight.shape[1], self.vmem_budget, out_rows)
 
@@ -219,8 +233,32 @@ def arm(model: torch.nn.Module) -> bool:
 
 # The verify head's row counts the self-test runs (c32 and c128 buckets).
 _A2A_SELFTEST_ROWS = (8, 16, 32, 64, 128)
+# The split verify head's (hidden rows, rows picked per rank) the self-test
+# runs: the verify rows of 16..512-token buckets and each rank's block of them
+# and of the bonus rows (8..64 padded requests), the fused head on the picked
+# hidden rows against the unfused head's picked logits rows. Other pick counts
+# are assumed to match as these do.
+_A2A_PICKS_SELFTEST = (
+    (16, 3),
+    (32, 5),
+    (64, 9),
+    (96, 14),
+    (128, 18),
+    (160, 24),
+    (224, 32),
+    (256, 36),
+    (512, 72),
+)
 # A wrong rank or mesh hangs the kernel's barrier: dump every stack and exit.
 _A2A_SELFTEST_TIMEOUT_S = 300
+
+
+def _picks_selftest_shapes() -> tuple[tuple[int, int], ...]:
+    """`_A2A_PICKS_SELFTEST` where the split verify head picks rows
+    (TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS), else none."""
+    from vllm_torchtpu import envs
+
+    return _A2A_PICKS_SELFTEST if envs.TPU_SPEC_VERIFY_ROW_SCOPED_LOGITS else ()
 
 
 def _a2a_refusal(model: torch.nn.Module, armed) -> str | None:
@@ -251,36 +289,51 @@ def _a2a_refusal(model: torch.nn.Module, armed) -> str | None:
 
 def _a2a_selftest(model, head, tp, device) -> bool:
     """The fused op against `compute_logits_shard` and an all-to-all of its
-    row blocks, bit for bit, on random rows and the real weight shard."""
+    row blocks, bit for bit, on random rows and the real weight shard; with
+    picks, the fused op on picked hidden rows against the picked rows of
+    `compute_logits_shard` of all of them."""
     from torch.distributed import _functional_collectives as funcol
 
     n, (vocab, hidden) = tp.world_size, head.weight.shape
     rng = np.random.default_rng(1234 + tp.rank_in_group)
+
+    def rand_rows(rows: int) -> torch.Tensor:
+        x = torch.from_numpy(rng.standard_normal((rows, hidden), np.float32))
+        return x.to(torch.bfloat16).to(device)
+
+    def all_to_all(x: torch.Tensor) -> torch.Tensor:
+        out = funcol.all_to_all_single(x.contiguous(), None, None, tp.device_group)
+        if isinstance(out, funcol.AsyncCollectiveTensor):
+            out = funcol.wait_tensor(out)
+        return out
+
+    def same(got: torch.Tensor, ref: torch.Tensor) -> bool:
+        got = got.cpu().view(torch.int16).numpy()
+        ref = ref.cpu().view(torch.int16).numpy()
+        return np.array_equal(got[..., :vocab], ref) and not got[..., vocab:].any()
+
     ok = True
     faulthandler.dump_traceback_later(_A2A_SELFTEST_TIMEOUT_S, exit=True)
     try:
         for rows in _A2A_SELFTEST_ROWS:
-            x = torch.from_numpy(rng.standard_normal((rows, hidden), np.float32))
-            x = x.to(torch.bfloat16).to(device)
+            x = rand_rows(rows)
             got = logit_rows_all_to_all(head, x, pad_lanes=True)
             if got is None:  # this row count keeps the unfused path
                 continue
             shard = model.compute_logits_shard(x)
-            ref = funcol.all_to_all_single(
-                shard.reshape(n, rows // n, vocab).contiguous(),
-                None,
-                None,
-                tp.device_group,
-            )
-            if isinstance(ref, funcol.AsyncCollectiveTensor):
-                ref = funcol.wait_tensor(ref)
-            got = got.cpu().view(torch.int16).numpy()
-            ref = ref.cpu().view(torch.int16).numpy()
-            ok = (
-                ok
-                and np.array_equal(got[..., :vocab], ref)
-                and not got[..., vocab:].any()
-            )
+            ref = all_to_all(shard.reshape(n, rows // n, vocab))
+            ok = ok and same(got, ref)
+        for rows, per_rank in _picks_selftest_shapes():
+            x = rand_rows(rows)
+            picks = torch.from_numpy(
+                rng.integers(0, rows, n * per_rank, dtype=np.int32)
+            ).to(device)
+            got = logit_rows_all_to_all(head, x, True, picks, lambda x, idx: x[idx])
+            if got is None:
+                continue
+            shard = model.compute_logits_shard(x)
+            ref = all_to_all(shard[picks].reshape(n, per_rank, vocab))
+            ok = ok and same(got, ref)
     finally:
         faulthandler.cancel_dump_traceback_later()
     return bool(ok)
@@ -321,7 +374,9 @@ def arm_all_to_all(model: torch.nn.Module, device: torch.device) -> bool:
         raise RuntimeError(f"lm_head_stream_a2a: self-test failed: {ok}")
     logger.info(
         "TPU_LM_HEAD_STREAM_A2A=1: the verify head's LM head and row-block "
-        "all-to-all run as one kernel; self-test at %s rows passed",
+        "all-to-all run as one kernel; self-test at %s rows and at %s "
+        "(rows, picked rows per rank) passed",
         _A2A_SELFTEST_ROWS,
+        _picks_selftest_shapes(),
     )
     return True

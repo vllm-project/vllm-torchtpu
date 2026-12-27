@@ -44,6 +44,11 @@ BLOCKS_V = (1792, 896)
 # (448 rows: 178 -> 137 us at a 6144 hidden size, tpu7x); past it the matmul
 # turns MXU-bound and XLA's tiling is the better one.
 MAX_ROWS = 512
+# The most rows `lm_head_logits_all_to_all` streams when they are picked from
+# at most MAX_ROWS rows (the split verify head picks up to
+# max_num_batched_tokens + max_num_seqs rows): its sends still hide under the
+# weight stream, which XLA's matmul followed by a separate all-to-all cannot do.
+A2A_MAX_ROWS = 1024
 # VMEM left to the compiler beside a call's buffers.
 VMEM_HEADROOM = 8 << 20
 
