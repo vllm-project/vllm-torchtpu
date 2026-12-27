@@ -418,6 +418,8 @@ def test_prepare_draft_inputs_pcp_mtp_seeds_request_major_then_localizes(
         requests={},
         num_tokens_paddings=[16, 32],
         _dp_lockstep_enabled=lambda: False,
+        num_reqs_most_model_len=8,
+        num_reqs_max_model_len=8,
     )
     plan = _rank0_pcp_plan()
     request_major = torch.tensor(
@@ -432,7 +434,8 @@ def test_prepare_draft_inputs_pcp_mtp_seeds_request_major_then_localizes(
         num_reqs=2,
         device=device,
         attn_ctx=SimpleNamespace(
-            query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32, device=device)
+            use_max_model_len=False,
+            query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32, device=device),
         ),
         sequence_layout_plan=plan,
     )
@@ -471,7 +474,8 @@ def test_prepare_draft_inputs_pcp_mtp_seeds_request_major_then_localizes(
     assert local_gather_indices.cpu()[:2].tolist() == [-1, 2]
     assert local_gather_indices.cpu()[2:].eq(-1).all()
     if isinstance(rejected, torch.Tensor):
-        assert rejected.cpu().tolist() == [0, 0]
+        # Async: at the chunk's kernel_num_reqs.
+        assert rejected.cpu().tolist() == [0] * 8
     else:
         assert np.array_equal(rejected, np.zeros(2, dtype=np.int32))
 
@@ -612,6 +616,8 @@ def test_draft_seed_ops_ignore_request_count_and_partial_prefill(seed_source):
         },
         num_tokens_paddings=[16, 32],
         _dp_lockstep_enabled=lambda: False,
+        num_reqs_most_model_len=8,
+        num_reqs_max_model_len=8,
     )
     proposer._draft_seed_input_ids = lambda input_ids, *_: input_ids
 
@@ -629,7 +635,10 @@ def test_draft_seed_ops_ignore_request_count_and_partial_prefill(seed_source):
             # Padded to the sampler width + 1 by repeating the last end, as
             # the runner uploads it.
             attn_ctx=SimpleNamespace(
-                query_start_loc=torch.from_numpy(np.pad(qsl, (0, 8 - num_reqs), "edge"))
+                use_max_model_len=False,
+                query_start_loc=torch.from_numpy(
+                    np.pad(qsl, (0, 8 - num_reqs), "edge")
+                ),
             ),
         )
         kwargs = (
@@ -750,6 +759,8 @@ def test_prepare_draft_inputs_async_device(device):
         requests={},
         num_tokens_paddings=[16, 32, 64, 128],
         _dp_lockstep_enabled=lambda: False,
+        num_reqs_most_model_len=8,
+        num_reqs_max_model_len=8,
     )
     scheduler_output = SimpleNamespace(num_scheduled_tokens={})
 
@@ -767,9 +778,10 @@ def test_prepare_draft_inputs_async_device(device):
             device=device,
             draft_lengths=torch.tensor([3, 3], dtype=torch.int32, device=device),
             attn_ctx=SimpleNamespace(
+                use_max_model_len=False,
                 query_start_loc=torch.tensor(
                     [0, 4, 8], dtype=torch.int32, device=device
-                )
+                ),
             ),
         )
 
@@ -802,7 +814,9 @@ def test_prepare_draft_inputs_async_device(device):
     # differs by pad convention (async zero-pads, sync repeats the last entry)
     # and is sliced off by propose(), so compare only [:num_reqs].
     assert torch.equal(dev_last.cpu()[:2], host_last.cpu()[:2])
-    assert dev_rej.cpu().tolist() == host_rej.tolist() == [1, 3]
+    # Async: at the chunk's kernel_num_reqs, zeros past the real requests.
+    assert dev_rej.cpu().tolist() == [1, 3] + [0] * 6
+    assert host_rej.tolist() == [1, 3]
 
 
 @pytest.mark.tpu_test
@@ -822,6 +836,8 @@ def test_prepare_draft_inputs_async_device_keeps_padded_width(device, discard):
         },
         num_tokens_paddings=[16, 32, 64, 128],
         _dp_lockstep_enabled=lambda: False,
+        num_reqs_most_model_len=8,
+        num_reqs_max_model_len=8,
     )
     scheduler_output = SimpleNamespace(num_scheduled_tokens={"r1": 4})
 
@@ -837,9 +853,10 @@ def test_prepare_draft_inputs_async_device_keeps_padded_width(device, discard):
             device=device,
             draft_lengths=torch.tensor([3, 3, 3, 3], dtype=torch.int32, device=device),
             attn_ctx=SimpleNamespace(
+                use_max_model_len=False,
                 query_start_loc=torch.tensor(
                     [0, 4, 8, 8, 8], dtype=torch.int32, device=device
-                )
+                ),
             ),
         )
 
@@ -869,8 +886,7 @@ def test_prepare_draft_inputs_async_device_keeps_padded_width(device, discard):
     assert torch.equal(dev_ids, host_ids)
     assert torch.equal(dev_last.cpu()[:2], host_last.cpu()[:2])
     assert dev_last.shape[0] == 16
-    assert dev_rej.shape[0] == 4
-    assert dev_rej.cpu().tolist() == [1, 3, 0, 0]
+    assert dev_rej.cpu().tolist() == [1, 3] + [0] * 6
     assert host_rej.tolist() == [1, 3]
 
 

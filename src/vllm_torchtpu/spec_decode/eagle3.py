@@ -131,15 +131,37 @@ def _step0_gather_indices(
     return last_token_indices.ge(0), last_token_indices.clamp_min(0)
 
 
+def _cut_or_pad(t: torch.Tensor, rows: int) -> torch.Tensor:
+    """`_maybe_pad_dim0(t[:rows], rows)` of a 1-D `t`."""
+    return _maybe_pad_dim0(t[:rows], rows)
+
+
+class _AsyncSeedRows(NamedTuple):
+    """`_async_seed_rows`'s outputs: per row of the sampler's padded output,
+    and the two of them the loop takes at its own widths."""
+
+    last_token_indices: torch.Tensor
+    next_token_ids: torch.Tensor
+    num_rejected: torch.Tensor
+    # last_token_indices cut or zero-padded to the loop bucket p.
+    gather_indices: torch.Tensor
+    # num_rejected cut or zero-padded to the chunk's kernel_num_reqs.
+    loop_num_rejected: torch.Tensor
+
+
 def _async_seed_rows_impl(
     next_tokens: torch.Tensor,
     num_draft: torch.Tensor,
     query_start_loc: torch.Tensor,
     overrides: torch.Tensor,
     num_reqs: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    gather_rows: int,
+    loop_rows: int,
+) -> tuple[torch.Tensor, ...]:
     """`(last_token_indices, next_token_ids, num_rejected)` of the draft first
-    pass, per row of the rejection sampler's padded output `next_tokens`.
+    pass, per row of the rejection sampler's padded output `next_tokens`, and
+    the step-0 gather index and loop rejected counts cut or padded to
+    `gather_rows` and `loop_rows` (the fields of `_AsyncSeedRows`).
 
     The seed token is each row's last accepted token, unless `overrides`
     names a host seed (INVALID_TOKEN_ID elsewhere); the seed position is the
@@ -149,22 +171,28 @@ def _async_seed_rows_impl(
     programs per step.
     """
     width = next_tokens.shape[0]
-    num_valid = (next_tokens != INVALID_TOKEN_ID).sum(dim=1).clamp(min=1)
-    seed = next_tokens.gather(1, (num_valid - 1).unsqueeze(1)).squeeze(1)
-    next_token_ids = seed.to(torch.int32)
-    num_draft = num_draft[:width].to(torch.int64)
+    # Every count and index here fits int32; TPU emulates int64 arithmetic
+    # with several ops each, so only the returned indices widen.
+    num_valid = (
+        (next_tokens != INVALID_TOKEN_ID).sum(dim=1, dtype=torch.int32).clamp(min=1)
+    )
+    seed = next_tokens.gather(1, (num_valid - 1).unsqueeze(1).to(torch.int64))
+    next_token_ids = seed.squeeze(1).to(torch.int32)
+    num_draft = num_draft[:width].to(torch.int32)
     accepted_drafts = torch.minimum((num_valid - 1).clamp(min=0), num_draft)
-    num_rejected = (num_draft - accepted_drafts).to(torch.int32)
+    num_rejected = num_draft - accepted_drafts
     # The query ends are sized by the chunk's request cap, which can sit
     # below the padded width; the rows past it take the last end.
-    qsl_end = query_start_loc[1 : width + 1].to(torch.int64)
+    qsl_end = query_start_loc[1 : width + 1].to(torch.int32)
     if qsl_end.shape[0] < width:
         qsl_end = torch.cat([qsl_end, qsl_end[-1:].expand(width - qsl_end.shape[0])])
-    last_token_indices = qsl_end - 1 - num_rejected.to(torch.int64)
+    last_token_indices = qsl_end - 1 - num_rejected
     next_token_ids = torch.where(
         overrides != INVALID_TOKEN_ID, overrides, next_token_ids
     )
-    valid = torch.arange(width, device=next_tokens.device) < num_reqs
+    valid = (
+        torch.arange(width, dtype=num_reqs.dtype, device=next_tokens.device) < num_reqs
+    )
     last = (num_reqs - 1).view(1)
     last_token_indices = torch.where(
         valid, last_token_indices, last_token_indices.index_select(0, last)
@@ -173,7 +201,14 @@ def _async_seed_rows_impl(
         valid, next_token_ids, next_token_ids.index_select(0, last)
     )
     num_rejected = torch.where(valid, num_rejected, torch.zeros_like(num_rejected))
-    return last_token_indices, next_token_ids, num_rejected
+    last_token_indices = last_token_indices.to(torch.int64)
+    return (
+        last_token_indices,
+        next_token_ids,
+        num_rejected,
+        _cut_or_pad(last_token_indices, gather_rows),
+        _cut_or_pad(num_rejected, loop_rows),
+    )
 
 
 _async_seed_rows_compiled = tpu_compile(_async_seed_rows_impl)
@@ -185,13 +220,25 @@ def _async_seed_rows(
     query_start_loc: torch.Tensor,
     overrides: torch.Tensor,
     num_reqs: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    gather_rows: int,
+    loop_rows: int,
+) -> _AsyncSeedRows:
     fn = (
         _async_seed_rows_compiled
         if next_tokens.device.type == "tpu"
         else _async_seed_rows_impl
     )
-    return fn(next_tokens, num_draft, query_start_loc, overrides, num_reqs)
+    return _AsyncSeedRows(
+        *fn(
+            next_tokens,
+            num_draft,
+            query_start_loc,
+            overrides,
+            num_reqs,
+            gather_rows,
+            loop_rows,
+        )
+    )
 
 
 class _FusedLoopMetadata(NamedTuple):
@@ -800,6 +847,18 @@ class Eagle3Proposer:
         (step_seq_lens,) = seq_lens.values()
         return _FusedLoopMetadata(attn_metadata, step_seq_lens, base_seq_lens, rejected)
 
+    def _kernel_num_reqs(self, chunk: DraftChunkInputs) -> int:
+        """The request width of the chunk's attention kernels, which the loop
+        steps' per-request metadata is padded to."""
+        runner = self.runner
+        knr = (
+            runner.num_reqs_max_model_len
+            if chunk.attn_ctx.use_max_model_len
+            else runner.num_reqs_most_model_len
+        )
+        assert knr is not None
+        return knr
+
     def _chunk_rejected_dev(
         self,
         chunk: DraftChunkInputs,
@@ -811,13 +870,7 @@ class Eagle3Proposer:
         if num_rejected_dev is not None:
             return num_rejected_dev
         runner = self.runner
-        kernel_num_reqs = (
-            runner.num_reqs_max_model_len
-            if chunk.attn_ctx.use_max_model_len
-            else runner.num_reqs_most_model_len
-        )
-        assert kernel_num_reqs is not None
-        padded = np.zeros(kernel_num_reqs, dtype=np.int32)
+        padded = np.zeros(self._kernel_num_reqs(chunk), dtype=np.int32)
         if num_rejected_np is not None:
             padded[: chunk.num_reqs] = num_rejected_np
         return torch.from_numpy(padded).to(runner.device)
@@ -884,18 +937,17 @@ class Eagle3Proposer:
         request_distribution depend only on num_reqs, not the step.
         """
         runner = self.runner
-        knr = (
-            runner.num_reqs_max_model_len
-            if chunk.attn_ctx.use_max_model_len
-            else runner.num_reqs_most_model_len
-        )
-        assert knr is not None
+        knr = self._kernel_num_reqs(chunk)
         rejected_dev = None
         if isinstance(num_rejected, torch.Tensor):
-            # Async: the count is at the sampler's request-padding width, which
-            # can sit above the chunk's kernel_num_reqs; the rows past the
+            # Async: `_prepare_draft_inputs` sizes it to knr (cutting or
+            # padding here would be a program of its own); the rows past the
             # chunk's requests are zeros either way.
-            rejected_dev = _maybe_pad_dim0(num_rejected[:knr], knr)
+            rejected_dev = (
+                num_rejected
+                if num_rejected.shape[0] == knr
+                else _maybe_pad_dim0(num_rejected[:knr], knr)
+            )
         elif num_rejected is not None and np.any(num_rejected):
             padded_nr = np.zeros(knr, dtype=np.int32)
             padded_nr[: chunk.num_reqs] = num_rejected.astype(np.int32, copy=False)
@@ -1845,7 +1897,9 @@ class Eagle3Proposer:
                 first num_reqs entries hold the end of each request's accepted
                 prefix, the padded tail holds filler indices (sliced off in
                 propose()).
-            num_rejected_np: [num_reqs] clamped per-request rejection count
+            num_rejected: [num_reqs] clamped per-request rejection count on
+                the host; async, on device at the chunk's kernel_num_reqs
+                (zeros past num_reqs)
         """
         runner = self.runner
         num_reqs = chunk.num_reqs
@@ -1894,6 +1948,7 @@ class Eagle3Proposer:
 
         discard_set = set(discard_sampled_tokens_req_indices)
         req_ids = runner.input_batch.req_ids[start : start + num_reqs]
+        seed_rows: _AsyncSeedRows | None = None
         if next_tokens_device is not None:
             # Async path: derive the seed token, the seed *position*
             # (last_token_indices) and the rejected count from the on-device
@@ -1924,13 +1979,21 @@ class Eagle3Proposer:
             )
             # qsl_end already lives on-device in the chunk's attn context (the
             # same tensor _build_draft_attn_metadata reads at step_idx=0).
-            last_token_indices, next_token_ids, num_rejected_out = _async_seed_rows(
+            # The step-0 gather index and the loop's rejected counts come out
+            # at their own widths too: padding them here would be one more
+            # program before the draft forward.
+            seed_rows = _async_seed_rows(
                 next_tokens_device,
                 num_draft_dev,
                 chunk.attn_ctx.query_start_loc,
                 overrides,
-                torch.tensor(num_reqs, dtype=torch.int64, device=runner.device),
+                torch.tensor(num_reqs, dtype=torch.int32, device=runner.device),
+                gather_rows=p,
+                loop_rows=self._kernel_num_reqs(chunk),
             )
+            last_token_indices = seed_rows.last_token_indices
+            next_token_ids = seed_rows.next_token_ids
+            num_rejected_out = seed_rows.loop_num_rejected
         elif device_seed is not None:
             # On-device prefill bootstrap: seed from the device sampled tokens
             # (no D2H). num_rejected stays 0 (num_rejected_tokens_np is None ->
@@ -1994,8 +2057,8 @@ class Eagle3Proposer:
             draft_input_ids = self._draft_seed_input_ids(
                 chunk.input_ids, last_token_indices, next_token_ids
             )
-            if next_tokens_device is not None:
-                gather_indices = _maybe_pad_dim0(last_token_indices[:p], p)
+            if seed_rows is not None:
+                gather_indices = seed_rows.gather_indices
             else:
                 gather_indices = last_token_indices
 
