@@ -6654,6 +6654,43 @@ class TPUModelRunner(GPUModelRunner):
                 bonus_token_ids, target_logits = self.spec_bonus_and_target_logits(
                     logits, md.bonus_logits_indices, md.target_logits_indices
                 )
+            elif not all_greedy and grammar_output is None and not processors:
+                # Fused full-vocab non-greedy bonus + target verification directly
+                # on raw verify logits[R, V] without copying bonus/target rows.
+                row_temps, row_top_k, row_top_p = self._build_spec_row_sampling_params(
+                    cur_start_idx, cur_end_idx, md, logits.shape[0], logits.device
+                )
+                apply_top_k, apply_top_p = self._sampler_top_k_top_p_flags()
+                topk_candidates = self._sampler_topk_candidates(
+                    cur_start_idx, cur_end_idx, grammar_output
+                )
+                accept_u = torch.rand(
+                    draft_token_ids.shape,
+                    dtype=torch.float32,
+                    device=logits.device,
+                    generator=sampling_generator,
+                )
+                recover_u = torch.rand_like(
+                    logits, dtype=torch.float32, generator=sampling_generator
+                )
+                return self.rejection_sampler.forward_fused_logits(
+                    logits=logits,
+                    bonus_logits_indices=md.bonus_logits_indices,
+                    target_logits_indices=md.target_logits_indices,
+                    draft_token_ids=draft_token_ids,
+                    num_draft_tokens=md.draft_lengths,
+                    segment_ids=md.segment_ids,
+                    group_indices=md.group_indices,
+                    max_draft_tokens=max_draft_tokens,
+                    row_temperatures=row_temps.unsqueeze(1),
+                    row_top_k=row_top_k.unsqueeze(1),
+                    row_top_p=row_top_p.unsqueeze(1),
+                    accept_u=accept_u,
+                    recover_u=recover_u,
+                    topk_candidates=topk_candidates,
+                    apply_top_k=apply_top_k,
+                    apply_top_p=apply_top_p,
+                )
             else:
                 bonus_logits, target_logits = self.spec_gather_bonus_and_target_logits(
                     logits, md.bonus_logits_indices, md.target_logits_indices
@@ -9605,6 +9642,28 @@ class TPUModelRunner(GPUModelRunner):
                         apply_top_p=apply_top_p,
                     )
                     synchronize_tensors(out)
+                    # Also warm the fused raw-logits verify path (used when no
+                    # grammar or processors apply).
+                    if hasattr(self.rejection_sampler, "forward_fused_logits"):
+                        out_fused = self.rejection_sampler.forward_fused_logits(
+                            logits=dummy_logits,
+                            bonus_logits_indices=bonus_logits_indices,
+                            target_logits_indices=target_logits_indices,
+                            draft_token_ids=draft_token_ids,
+                            num_draft_tokens=draft_lengths,
+                            segment_ids=segment_ids,
+                            group_indices=group_indices,
+                            max_draft_tokens=k,
+                            row_temperatures=warm_temps.to(torch.float32),
+                            row_top_k=warm_top_k,
+                            row_top_p=warm_top_p,
+                            accept_u=warm_accept_u,
+                            recover_u=warm_recover_u,
+                            topk_candidates=topk_candidates,
+                            apply_top_k=apply_top_k,
+                            apply_top_p=apply_top_p,
+                        )
+                        synchronize_tensors(out_fused)
                 logger.info(
                     "  -- padded_logits_length: %d, num_seqs: %d",
                     num_tokens,
@@ -11630,6 +11689,45 @@ class TPUModelRunner(GPUModelRunner):
     def _sampler_top_k_top_p_flags(self) -> tuple[bool, bool]:
         """`(apply_top_k, apply_top_p)` for the running requests."""
         return top_k_top_p_flags(self.input_batch.no_top_k, self.input_batch.no_top_p)
+
+    def _build_spec_row_sampling_params(
+        self,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        md: SpecDecodeMetadata,
+        target_rows: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Per-logits-row ``(temps, top_k, top_p)`` of shape ``[target_rows]``
+        for a spec-verify chunk, repeating each request's params across its
+        ``draft_length + 1`` rows and padding the tail with greedy neutral
+        ``(0.0, 0, 1.0)``."""
+        num_active = cur_end_idx - cur_start_idx
+        temps_cpu = torch.zeros(target_rows, dtype=torch.float32)
+        top_k_cpu = torch.zeros(target_rows, dtype=torch.int32)
+        top_p_cpu = torch.ones(target_rows, dtype=torch.float32)
+        if num_active > 0:
+            counts = md.draft_lengths_cpu[:num_active] + 1
+            total_active = int(counts.sum())
+            if total_active > 0:
+                req_temps = self.input_batch.temperature_cpu[cur_start_idx:cur_end_idx]
+                req_k = self.input_batch.top_k_cpu[cur_start_idx:cur_end_idx]
+                req_k = np.where(req_k >= self.vocab_size, 0, req_k)
+                req_p = self.input_batch.top_p_cpu[cur_start_idx:cur_end_idx]
+                temps_cpu[:total_active].copy_(
+                    torch.from_numpy(np.repeat(req_temps, counts))
+                )
+                top_k_cpu[:total_active].copy_(
+                    torch.from_numpy(np.repeat(req_k, counts).astype(np.int32))
+                )
+                top_p_cpu[:total_active].copy_(
+                    torch.from_numpy(np.repeat(req_p, counts))
+                )
+        return (
+            temps_cpu.to(device, non_blocking=True),
+            top_k_cpu.to(device, non_blocking=True),
+            top_p_cpu.to(device, non_blocking=True),
+        )
 
     def _sampler_topk_candidates(
         self,

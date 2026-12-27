@@ -152,6 +152,16 @@ def _nucleus_threshold(probs: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
     ).view(float_dtype)
 
 
+def _topk_kept_mask(logits: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+    """Boolean mask of logits retained by top-k (including ties at the cutoff)."""
+    keys = monotonic_int_keys(logits)
+    # -inf and NaN never count towards k and are always masked.
+    valid = logits > float("-inf")
+    keys = torch.where(valid, keys, torch.iinfo(keys.dtype).min)
+    theta = _kth_largest_key(keys, k.squeeze(-1).to(torch.int32)).unsqueeze(-1)
+    return valid & (keys >= theta)
+
+
 def topk_mask(
     logits: torch.Tensor, k: torch.Tensor, replace_val: float = MASKED_LOGIT_VALUE
 ) -> torch.Tensor:
@@ -170,15 +180,10 @@ def topk_mask(
     Returns:
       masked version of logits. [batch..., vocab_size]
     """
-    keys = monotonic_int_keys(logits)
-    # -inf and NaN never count towards k and are always masked.
-    valid = logits > float("-inf")
-    keys = torch.where(valid, keys, torch.iinfo(keys.dtype).min)
-    theta = _kth_largest_key(keys, k.squeeze(-1).to(torch.int32)).unsqueeze(-1)
     replace_tensor = torch.full(
         (), replace_val, dtype=logits.dtype, device=logits.device
     )
-    return torch.where(valid & (keys >= theta), logits, replace_tensor)
+    return torch.where(_topk_kept_mask(logits, k), logits, replace_tensor)
 
 
 def topp_mask(
@@ -235,6 +240,85 @@ def apply_top_k_top_p(
         topp_masked = topp_mask(masked_logits, top_p, MASKED_LOGIT_VALUE)
         masked_logits = torch.where(should_apply_topp, topp_masked, masked_logits)
     return masked_logits
+
+
+def apply_top_k_top_p_probs_and_mask(
+    logits: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    topk_candidates: int = 0,
+    *,
+    apply_top_k: bool = True,
+    apply_top_p: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Computes normalized probabilities and exact kept mask in one softmax.
+
+    Avoids the redundant second full-vocab ``softmax`` that ``topp_mask`` +
+    ``softmax(masked_logits)`` would otherwise execute on the rejection path,
+    and returns the boolean kept mask so callers can sample in log-space
+    without float32 FTZ underflow on peaked distributions.
+    """
+    if topk_candidates > 0 and (apply_top_k or apply_top_p):
+        masked = apply_top_k_top_p_candidates(
+            logits, top_k, top_p, topk_candidates, apply_top_p=apply_top_p
+        )
+        kept = (masked > MASKED_LOGIT_VALUE) & torch.isfinite(masked)
+        any_kept = kept.any(dim=-1, keepdim=True)
+        safe_masked = torch.where(any_kept, masked, torch.zeros_like(masked))
+        probs = torch.where(
+            any_kept, torch.softmax(safe_masked, dim=-1), torch.zeros_like(masked)
+        )
+        return probs, kept
+
+    kept = torch.isfinite(logits)
+    masked_logits = logits
+    if apply_top_k:
+        should_apply_topk = (top_k > 0).expand(-1, logits.shape[-1])
+        topk_kept = _topk_kept_mask(logits, top_k)
+        kept = torch.where(should_apply_topk, kept & topk_kept, kept)
+        masked_logits = torch.where(
+            should_apply_topk & ~topk_kept,
+            torch.full_like(logits, MASKED_LOGIT_VALUE),
+            logits,
+        )
+
+    any_kept = kept.any(dim=-1, keepdim=True)
+    safe_logits = torch.where(any_kept, masked_logits, torch.zeros_like(masked_logits))
+    probs = torch.where(
+        any_kept, torch.softmax(safe_logits, dim=-1), torch.zeros_like(masked_logits)
+    )
+    if not apply_top_p:
+        return probs, kept
+
+    threshold = _nucleus_threshold(probs, top_p.squeeze(-1)).unsqueeze(-1)
+    topp_kept = (probs >= threshold) | (top_p >= 1.0)
+    kept = kept & topp_kept
+    kept_probs = torch.where(kept, probs, torch.zeros_like(probs))
+    denom = kept_probs.sum(dim=-1, keepdim=True)
+    tiny = torch.finfo(probs.dtype).tiny
+    norm_probs = torch.where(denom > 0, kept_probs / denom.clamp(min=tiny), probs)
+    return norm_probs, kept
+
+
+def apply_top_k_top_p_probs(
+    logits: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    topk_candidates: int = 0,
+    *,
+    apply_top_k: bool = True,
+    apply_top_p: bool = True,
+) -> torch.Tensor:
+    """Computes normalized probabilities after top-k / top-p in one softmax."""
+    probs, _ = apply_top_k_top_p_probs_and_mask(
+        logits,
+        top_k,
+        top_p,
+        topk_candidates,
+        apply_top_k=apply_top_k,
+        apply_top_p=apply_top_p,
+    )
+    return probs
 
 
 def apply_top_k_top_p_candidates(

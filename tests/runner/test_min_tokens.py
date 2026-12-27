@@ -961,6 +961,11 @@ def _verify(
         torch.zeros((2, 1), dtype=torch.int32),
         torch.ones((2, 1)),
     )
+    runner._build_spec_row_sampling_params = lambda _s, _e, _md, rows, dev: (
+        torch.full((rows,), 0.01, device=dev),
+        torch.zeros((rows,), dtype=torch.int32, device=dev),
+        torch.ones((rows,), device=dev),
+    )
     runner._sampler_topk_candidates = lambda *_args: 0
     fused = MagicMock(wraps=runner.spec_bonus_and_target_logits)
     runner.spec_bonus_and_target_logits = fused
