@@ -73,9 +73,28 @@ _GATHER_PAGE_GROUP = 8
 # Page chunks per conditional step: straight-line work between the branches
 # that stop a block's scan at its largest logical page.
 _GATHER_PAGE_STEP = 2
-# Calls with at most this many tokens (decode batches) scan every chunk, in
-# blocks of 8 tokens; the bounded scan pays off on prefill chunks.
-_GATHER_PAGE_FULL_SCAN_MAX_TOKENS = 512
+# Calls above this many tokens (prefill chunks) take blocks of 64 tokens.
+_GATHER_PAGE_SMALL_CALL_MAX_TOKENS = 512
+_GATHER_PAGE_MAX_BLOCK = 64
+
+
+def _gather_page_block_tokens(num_tokens: int) -> int:
+    """Tokens per grid step: 64 above 512 tokens; below, the largest multiple
+    of 8 up to 64 that splits the 8-aligned rows into at least two blocks
+    without padding (48 -> 24, 96 -> 48, 192 -> 64), or 8 when none does."""
+    if num_tokens > _GATHER_PAGE_SMALL_CALL_MAX_TOKENS:
+        return _GATHER_PAGE_MAX_BLOCK
+    rows = align_to(num_tokens, _GATHER_PAGE_GROUP)
+    return max(
+        (
+            b
+            for b in range(
+                2 * _GATHER_PAGE_GROUP, _GATHER_PAGE_MAX_BLOCK + 1, _GATHER_PAGE_GROUP
+            )
+            if rows % b == 0 and rows // b >= 2
+        ),
+        default=_GATHER_PAGE_GROUP,
+    )
 
 
 def _gather_page_ids_kernel(windows_ref, logical_ref, out_ref, *, num_chunks):
@@ -131,10 +150,13 @@ def gather_page_ids(
 ) -> jax.Array:
     """Gathers physical page ids for the CSA top-k tokens.
 
-    Above `_GATHER_PAGE_FULL_SCAN_MAX_TOKENS` tokens, each block of 64 tokens
-    scans the 128-page chunks of its windows only up to its largest logical
-    page, so the cost follows the context length rather than the page-table
-    width. Both scans read the same window entry for every selection.
+    Each block of tokens (`_gather_page_block_tokens`) scans the 128-page
+    chunks of its windows only up to its largest logical page, so the cost
+    follows the context length rather than the page-table width. Calls left
+    with 8-token blocks (at most 16 tokens, or row counts no larger block
+    divides) scan every chunk: per block, the scalar-prefetched bound costs
+    them more than it saves. Both scans read the same window entry for every
+    selection.
     """
     num_tokens, topk = seq_page_ids.shape
     if num_tokens == 0:
@@ -150,15 +172,14 @@ def gather_page_ids(
     windows = page_table[seq_ids_segment]  # i32[num_tokens, padded_pps]
     logical = jnp.clip(seq_page_ids, 0, pages_per_seq - 1)
 
-    bounded = num_tokens > _GATHER_PAGE_FULL_SCAN_MAX_TOKENS
-    block_tokens = 64 if bounded else _GATHER_PAGE_GROUP
+    block_tokens = _gather_page_block_tokens(num_tokens)
     padded_tokens = align_to(num_tokens, block_tokens)
     if padded_tokens != num_tokens:
         pad = padded_tokens - num_tokens
         windows = jnp.pad(windows, ((0, pad), (0, 0)))
         logical = jnp.pad(logical, ((0, pad), (0, 0)))
 
-    if bounded:
+    if block_tokens > _GATHER_PAGE_GROUP:
         block_max = logical.reshape(-1, block_tokens * topk).max(axis=1)
         prefetch = ((block_max // _GATHER_PAGE_CHUNK + 1).astype(jnp.int32),)
         kernel = _gather_page_ids_bounded_kernel
