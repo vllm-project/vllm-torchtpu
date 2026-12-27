@@ -1280,9 +1280,11 @@ def _fold_block(part: int) -> int:
 
 
 def fold_queries_ok(num_tokens: int, replicas: int, heads: int) -> bool:
-    """Whether `write_fp4_packed_runs` can fold a `kv4_pack_ok` step's index
-    queries (`fold_queries`): head pairs, and steps of whole bf16 row tiles."""
-    return heads % 2 == 0 and _fold_block(num_tokens // replicas) % 16 == 0
+    """Whether `write_fp4_packed_runs` can fold a step's index queries
+    (`fold_queries`): head pairs, and parts of whole `_PACK_BLOCK`s (every
+    `kv4_pack_ok` step), whose `_fold_block` steps are whole bf16 row tiles.
+    Dynamo traces it on symbolic token counts: plain arithmetic only."""
+    return heads % 2 == 0 and num_tokens % (replicas * _PACK_BLOCK) == 0
 
 
 def _fp4_packed_kernel(
