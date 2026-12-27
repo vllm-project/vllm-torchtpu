@@ -345,6 +345,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # Likewise traced only by the sequence-parallel side of a token-count
     # branch, after the TP side's trace pinned cache_dir.
     "vllm_torchtpu/distributed/sequence_parallel.py",
+    # Registers the EP-sharded non-greedy candidate sampling op via `jax_op`.
+    "vllm_torchtpu/layers/adapter/dp_vocab_parallel.py",
     "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
     # `prefill_checkpoint_enabled` decides whether the GDN op traces with
     # prefill checkpoint operands or with constant None inputs.

@@ -671,6 +671,204 @@ def test_glm_loop_packed_top_tokens_opt_out(field, value):
         assert draft_processor._glm_loop_packed_rows is None
 
 
+def test_dp_vocab_sample_cpu_matches_unsharded_and_tp_parity():
+    dp, tp, rows = 4, 2, 6
+    torch.manual_seed(17)
+    table = torch.randn(VOCAB, HIDDEN)
+    ranks = _layout(dp, tp)
+    heads = _build(ParallelLMHead, ranks, table)
+    processor = dp_vocab_parallel.TpuLogitsProcessor(VOCAB)
+    hidden = [torch.randn(rows, HIDDEN) for _ in range(dp)]
+    temps = [torch.tensor([0.0, 1.0, 0.7, 1.0, 0.0, 1.2]) for _ in range(dp)]
+    top_k = [torch.tensor([0, 0, 20, 0, 0, 50], dtype=torch.int32) for _ in range(dp)]
+    top_p = [torch.tensor([1.0, 0.95, 0.9, 1.0, 1.0, 0.95]) for _ in range(dp)]
+    drafts = [
+        torch.tensor([3, 10, 25, -1, 7, 100], dtype=torch.int32) for _ in range(dp)
+    ]
+    seeds = [torch.tensor([100 + d, 200 + d], dtype=torch.int32) for d in range(dp)]
+    owners = [
+        SimpleNamespace(lm_head=heads[i], logits_processor=processor)
+        for i in range(len(ranks))
+    ]
+    out = _run_ranks(
+        ranks,
+        lambda r: dp_vocab_parallel.dp_vocab_sample(
+            owners[ranks.index(r)],
+            hidden[r.dp_rank],
+            temps[r.dp_rank],
+            top_k[r.dp_rank],
+            top_p[r.dp_rank],
+            drafts[r.dp_rank],
+            seeds[r.dp_rank],
+        ),
+    )
+    for d in range(dp):
+        o0, o1 = out[d * tp], out[d * tp + 1]
+        torch.testing.assert_close(o0.sampled_tokens, o1.sampled_tokens)
+        torch.testing.assert_close(o0.draft_probs, o1.draft_probs)
+        torch.testing.assert_close(o0.recovered_tokens, o1.recovered_tokens)
+        torch.testing.assert_close(o0.greedy_tokens, o1.greedy_tokens)
+        ref_greedy = (hidden[d] @ table.T).argmax(dim=-1).to(torch.int32)
+        torch.testing.assert_close(o0.greedy_tokens, ref_greedy)
+        assert int(o0.sampled_tokens[0]) == int(ref_greedy[0])
+        assert float(o0.draft_probs[3]) == 0.0
+
+
+def test_resolve_dp_vocab_sample_owner_uniform_across_ep_ranks_with_added_vocab():
+    """P0-3 regression: when a model has small added_vocab such that only a
+    subset of EP ranks have shard_indices.num_added_elements > 0, every EP rank
+    must uniformly reject (never split-admit and deadlock precompile)."""
+    ranks = _layout(4, 2)
+
+    class _Model(torch.nn.Module):
+        def __init__(self, head, processor):
+            super().__init__()
+            self.lm_head = head
+            self.logits_processor = processor
+
+    # 1. No added vocab: every EP rank uniformly admits.
+    heads_clean = _build(ParallelLMHead, ranks, torch.randn(VOCAB, HIDDEN))
+    proc_clean = dp_vocab_parallel.TpuLogitsProcessor(VOCAB)
+    admitted = [
+        dp_vocab_parallel.resolve_dp_vocab_sample_owner(_Model(h, proc_clean))
+        is not None
+        for h in heads_clean
+    ]
+    assert admitted == [True] * len(ranks)
+
+    # 2. Small added_vocab (4 tokens, padded to 64 across 8 EP ranks -> only
+    #    a subset of ranks see rank-local num_added_elements > 0).
+    total_vocab = VOCAB + 4
+    heads_added = []
+    for r in ranks:
+        with (
+            patch.dict(os.environ, {"TPU_DP_VOCAB_PARALLEL": "1"}),
+            patch.object(dp_vocab_parallel, "group_for_new_layer", return_value=r.ep),
+        ):
+            head = ParallelLMHead(
+                total_vocab,
+                HIDDEN,
+                org_num_embeddings=VOCAB,
+                params_dtype=torch.float32,
+            )
+        heads_added.append(head)
+    per_rank_added = [h.shard_indices.num_added_elements for h in heads_added]
+    # Confirm the scenario actually splits rank-local num_added_elements.
+    assert any(n > 0 for n in per_rank_added) and any(n == 0 for n in per_rank_added)
+    proc_added = dp_vocab_parallel.TpuLogitsProcessor(total_vocab, org_vocab_size=VOCAB)
+    admitted_added = [
+        dp_vocab_parallel.resolve_dp_vocab_sample_owner(_Model(h, proc_added))
+        is not None
+        for h in heads_added
+    ]
+    assert admitted_added == [False] * len(ranks)
+
+    # Even if processor.vocab_size == org_vocab_size, head mismatch still rejects
+    # uniformly across all EP ranks.
+    admitted_head_only = [
+        dp_vocab_parallel.resolve_dp_vocab_sample_owner(_Model(h, proc_clean))
+        is not None
+        for h in heads_added
+    ]
+    assert admitted_head_only == [False] * len(ranks)
+
+
+def test_dp_vocab_sample_armed_op_validated_by_shape_signature():
+    """P2-2 regression: armed jax_op is bound to the lm_head instance and
+    re-checked against (dp_size, tp_size, vocab_size, shard_vocab, kc)."""
+    dp = SimpleNamespace(world_size=1, all_gather=lambda x, dim=0: x)
+    tp = SimpleNamespace(world_size=1)
+    group = SimpleNamespace(world_size=1)
+    processor = dp_vocab_parallel.TpuLogitsProcessor(VOCAB)
+
+    head = ParallelLMHead(VOCAB, HIDDEN, params_dtype=torch.float32, disable_tp=True)
+    setattr(head, dp_vocab_parallel.DP_VOCAB_ATTR, True)
+    head.parallel_group = group
+    head.register_buffer("org_vocab_start_index", torch.tensor(0, dtype=torch.int32))
+    head.register_buffer("org_vocab_end_index", torch.tensor(VOCAB, dtype=torch.int32))
+    owner = SimpleNamespace(lm_head=head, logits_processor=processor)
+
+    # Pre-arm with a STALE signature (shard_vocab=999) and verify dp_vocab_sample
+    # ignores the stale op and builds a fresh one matching local.shape[-1].
+    stale_calls = []
+    fresh_calls = []
+
+    def fake_op(name):
+        def _run(*args):
+            (stale_calls if name == "stale" else fresh_calls).append(args)
+            rows = args[4].shape[1]
+            return (
+                torch.zeros((1, rows), dtype=torch.int32),
+                torch.zeros((1, rows), dtype=torch.float32),
+                torch.zeros((1, rows), dtype=torch.int32),
+                torch.zeros((1, rows), dtype=torch.int32),
+                torch.ones((1,), dtype=torch.int32),
+            )
+
+        return _run
+
+    setattr(
+        head,
+        dp_vocab_parallel._DP_VOCAB_SAMPLE_OP_ATTR,
+        ((1, 1, VOCAB, 999, 16), fake_op("stale")),
+    )
+
+    class _TpuLikeTensor:
+        """Minimal wrapper returning device.type == 'tpu' for local logits."""
+
+        def __init__(self, t: torch.Tensor):
+            self._t = t
+            self.device = SimpleNamespace(type="tpu")
+            self.shape = t.shape
+
+        def reshape(self, *s):
+            return self._t.reshape(*s)
+
+    local = _TpuLikeTensor(torch.zeros((2, 32), dtype=torch.float32))
+    with (
+        patch.object(dp_vocab_parallel, "_groups", return_value=(dp, tp)),
+        patch.object(processor, "_apply_head", return_value=local),
+        patch.object(
+            dp_vocab_parallel, "_dp_vocab_sample_jax_op", return_value=fake_op("fresh")
+        ) as build_op,
+    ):
+        dp_vocab_parallel.dp_vocab_sample(
+            owner,
+            torch.zeros((2, HIDDEN)),
+            torch.ones(2),
+            torch.zeros(2, dtype=torch.int32),
+            torch.ones(2),
+            torch.full((2,), -1, dtype=torch.int32),
+            torch.zeros(2, dtype=torch.int32),
+        )
+    assert len(stale_calls) == 0
+    assert len(fresh_calls) == 1
+    build_op.assert_called_once_with(1, 1, VOCAB, 32, 32)
+
+    # Now arm with matching signature and confirm cached op is reused directly.
+    setattr(
+        head,
+        dp_vocab_parallel._DP_VOCAB_SAMPLE_OP_ATTR,
+        ((1, 1, VOCAB, 32, 32), fake_op("stale")),
+    )
+    with (
+        patch.object(dp_vocab_parallel, "_groups", return_value=(dp, tp)),
+        patch.object(processor, "_apply_head", return_value=local),
+        patch.object(dp_vocab_parallel, "_dp_vocab_sample_jax_op") as build_op2,
+    ):
+        dp_vocab_parallel.dp_vocab_sample(
+            owner,
+            torch.zeros((2, HIDDEN)),
+            torch.ones(2),
+            torch.zeros(2, dtype=torch.int32),
+            torch.ones(2),
+            torch.full((2,), -1, dtype=torch.int32),
+            torch.zeros(2, dtype=torch.int32),
+        )
+    assert len(stale_calls) == 1
+    build_op2.assert_not_called()
+
+
 @pytest.mark.parametrize("dp", [4, 16])
 @pytest.mark.parametrize("draft,rows", [(False, 48), (True, 16), (True, 32)])
 def test_glm_loop_packed_top_tokens_dispatch(dp, draft, rows):
