@@ -91,7 +91,10 @@ def main() -> None:
 
     mode = "pp4" if prefill else "mtp5"
     base = serve._serve_args(
-        model, mode, gpu_memory_utilization=args.gpu_memory_utilization
+        model,
+        mode,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        retain_full_kv=args.retain_full_kv,
     )
     # Reuse the single-host compute settings, including the exact MTP buckets.
     # Each DP replica stays on one host. Only the leader runs an API process.

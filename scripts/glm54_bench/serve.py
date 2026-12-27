@@ -117,6 +117,7 @@ def _serve_args(
     *,
     enforce_eager: bool = False,
     gpu_memory_utilization: float = 0.90,
+    retain_full_kv: bool = False,
 ) -> list[str]:
     pp = 4 if mode == "pp4" else 1
     tp = 1 if mode in ("pp1", "pp4") else 2
@@ -152,6 +153,11 @@ def _serve_args(
         f"--data-parallel-size-local={dp}",
         f"--decode-context-parallel-size={dcp}",
     ]
+    if not retain_full_kv:
+        # vLLM >= 0.34 defaults prefix_cache_retention_interval to 0, which
+        # drops intermediate SWA blocks and breaks long-prefix extend hits.
+        # 2048 aligns with both PP4 (1024) and Decode DCP2 (2048) schedules.
+        args.append("--prefix-cache-retention-interval=2048")
     if enforce_eager:
         args.append("--enforce-eager")
     else:
@@ -236,6 +242,7 @@ def main() -> None:
         args.mode,
         enforce_eager=args.enforce_eager,
         gpu_memory_utilization=args.gpu_memory_utilization,
+        retain_full_kv=args.retain_full_kv,
     )
     if args.num_gpu_blocks_override is not None:
         if args.num_gpu_blocks_override <= 0:
