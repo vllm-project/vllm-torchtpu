@@ -122,6 +122,7 @@ def shifted_post_pre_rms(
     output_buffers = min(2, num_tiles)
     # Early stores shorten the drain for batches that fit in the input buffers.
     early_output = num_tiles <= input_buffers
+    decode = t <= IN_PLACE_MAX_TOKENS
     m = pre.shape[-1]
     width = m * d
     parts = 3
@@ -394,10 +395,16 @@ def shifted_post_pre_rms(
             if early_output:
                 output_copy(tile_index, 0).start()
                 output_copy(tile_index, 1).start()
-            prepare(
-                jnp.minimum(tile_index + 1, num_tiles - 1),
-                (tile_index + 1) % 2,
-            )
+            if not decode:
+                prepare(
+                    jnp.minimum(tile_index + 1, num_tiles - 1),
+                    (tile_index + 1) % 2,
+                )
+            elif num_tiles > 1:
+                # The last tile has no next tile to prepare.
+                @pl.when(tile_index + 1 < num_tiles)
+                def prepare_next():
+                    prepare(tile_index + 1, (tile_index + 1) % 2)
 
             @pl.when(tile_index == 0)
             def wait_weight():
@@ -406,7 +413,13 @@ def shifted_post_pre_rms(
             projection_buf[...] = jax.lax.dot(
                 yr[...], wr[...], preferred_element_type=jnp.float32
             )
-            store_projection(previous_projected, jnp.maximum(tile_index - 1, 0))
+            if not decode:
+                store_projection(previous_projected, jnp.maximum(tile_index - 1, 0))
+            elif num_tiles > 1:
+                # Tile 0 has no previous projection (the loop stores the last).
+                @pl.when(tile_index > 0)
+                def store_previous():
+                    store_projection(previous_projected, tile_index - 1)
             store_vector(sbuf[...].T, sh, tile_index * tile)
 
         for index in range(input_buffers):
