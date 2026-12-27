@@ -94,6 +94,18 @@ PATCHES = (
     # TODO(vllm-project/vllm#70870): Remove this patch once the pinned vLLM
     # disables the guard check after a fresh aot_compile.
     Patch("vllm_torchtpu.compilation.aot_guard_skip:patch_aot_guard_skip", _ACTIVE),
+    # TODO(vllm-project/vllm): Remove this patch once upstream
+    # `vllm.compilation.caching.get_code_factors` omits synthetic `<...>`
+    # virtual filenames from its returned code factors.
+    Patch(
+        "vllm_torchtpu.compilation.code_factors_patch:"
+        "patch_vllm_filter_virtual_code_factors",
+        _ACTIVE,
+        refresh=(
+            "vllm_torchtpu.compilation.code_factors_patch:"
+            "patch_vllm_filter_virtual_code_factors"
+        ),
+    ),
     # MoE routing and collectives.
     # TODO(vllm-project/vllm#76918): Remove this patch once upstream vLLM
     # exposes a platform hook for ParallelConfig.use_sequence_parallel_moe.
