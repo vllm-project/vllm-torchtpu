@@ -463,6 +463,10 @@ def _requantize_expert_chunks(
     scale: torch.Tensor | None,
     dequantize: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor],
     zero_padding: Callable[[torch.Tensor], None] | None,
+    *,
+    values_per_element: int = 1,
+    quantize: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
+    unpack_fp4: bool | None = None,
     **format_kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Dequantize, requantize and format ``weight`` a few experts at a time.
@@ -476,10 +480,13 @@ def _requantize_expert_chunks(
     preallocated tensor: on TPU an in-place slice write is a program that
     rewrites the whole tensor, once per chunk.
     An FP4 target quantizes every chunk to packed uint8 and converts the
-    joined weight to `float4_e2m1fn_x2` once, whatever the chunk count.
+    joined weight to `float4_e2m1fn_x2` once, whatever the chunk count,
+    unless ``unpack_fp4=False`` leaves it packed. Set ``values_per_element``
+    when each input element holds multiple logical values (e.g. 2 for packed
+    FP4).
     """
     num_experts = weight.shape[0]
-    per_expert = weight[0].numel() * 4
+    per_expert = weight[0].numel() * values_per_element * torch.float32.itemsize
     per_chunk = max(1, envs.TPU_MOE_REQUANT_CHUNK_BYTES // per_expert)
     weights, scales = [], []
     for start in range(0, num_experts, per_chunk):
@@ -489,7 +496,11 @@ def _requantize_expert_chunks(
         )
         if zero_padding is not None:
             zero_padding(fp32)
-        w, w_scale = _quantize_and_format_single_moe_weight(fp32, **format_kwargs)
+        w, w_scale = (
+            _quantize_and_format_single_moe_weight(fp32, **format_kwargs)
+            if quantize is None
+            else quantize(fp32)
+        )
         del fp32
         if per_chunk < num_experts and w.device.type == "tpu":
             synchronize_tensors([w] if w_scale is None else [w, w_scale])
@@ -500,7 +511,12 @@ def _requantize_expert_chunks(
     else:
         w = torch.cat(weights, dim=0)
         w_scale = None if scales[0] is None else torch.cat(scales, dim=0)
-    if fp4_moe_requant.is_fp4(format_kwargs["quant_dtype"]):
+    should_unpack = (
+        fp4_moe_requant.is_fp4(format_kwargs["quant_dtype"])
+        if unpack_fp4 is None
+        else unpack_fp4
+    )
+    if should_unpack:
         w = unpack_packed_fp4_kmajor_torch(w)
     return w, w_scale
 
