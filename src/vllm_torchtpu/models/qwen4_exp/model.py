@@ -56,10 +56,7 @@ from vllm.model_executor.models.utils import (
     extract_layer_index,
     maybe_prefix,
 )
-from vllm.models.qwen4_exp.common.hyperconnection import (
-    GatedResidual,
-    HyperConnectionConfig,
-)
+from vllm.models.qwen4_exp.common.hyperconnection import HyperConnectionConfig
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_planning import (
     create_kv_cache_group_specs,
@@ -88,6 +85,10 @@ from vllm_torchtpu.models.qwen4_exp.distributed.sequence_parallel import (
     tp_rank_buffer,
 )
 from vllm_torchtpu.models.qwen4_exp.layers.attention import Qwen4ExpAttention
+from vllm_torchtpu.models.qwen4_exp.layers.gated_residual import (
+    TpuGatedResidual,
+    finalize_gated_residuals,
+)
 from vllm_torchtpu.models.qwen4_exp.layers.moe import Qwen4ExpSparseMoeBlock
 from vllm_torchtpu.models.qwen4_exp.layers.ple import (
     PLEStateCache,
@@ -235,8 +236,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
             sequence_parallel=self.sequence_parallel,
         )
         hc = hc_config(vllm_config)
-        self.attn_hyper_connection = GatedResidual(hc)
-        self.mlp_hyper_connection = GatedResidual(hc)
+        self.attn_hyper_connection = TpuGatedResidual(hc)
+        self.mlp_hyper_connection = TpuGatedResidual(hc)
 
     def forward(
         self,
@@ -351,7 +352,7 @@ class Qwen4ExpModel(nn.Module):
         )
         # Reduces the hc_count streams to the single stream fed to lm_head.
         # It only mixes, so it has no block_inject_weight.
-        self.hyper_connection_mixer = GatedResidual(
+        self.hyper_connection_mixer = TpuGatedResidual(
             hc_config(vllm_config), use_combine=False
         )
 
@@ -598,6 +599,9 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsKVCacheGro
         _check_qsa_caches_share_a_group(groups)
         return groups
 
+    def process_weights_after_loading(self) -> None:
+        finalize_gated_residuals(self)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = self.hf_to_vllm_mapper | drop_unused_indexer_mapper(self)
         if not any(isinstance(module, Qwen4ExpPLELayer) for module in self.modules()):
@@ -608,4 +612,5 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsKVCacheGro
         for module in self.modules():
             if isinstance(module, Qwen4ExpPLETable):
                 module.finalize_weights()
+        finalize_gated_residuals(self)
         return loaded

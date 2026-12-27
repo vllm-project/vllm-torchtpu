@@ -311,14 +311,16 @@ def test_qwen4_exp_import_hierarchy_is_strictly_top_down_and_independent() -> No
         "distributed.sequence_parallel",
         "ops.token_padding",
     }
+    assert local("layers/gated_residual.py") <= {"adapter.gated_residual"}
     assert local("layers/attention/__init__.py") <= {"layers.attention.attention"}
     assert local("model.py") <= {
         "layers.attention",
+        "layers.gated_residual",
         "layers.moe",
         "layers.ple",
         "distributed.sequence_parallel",
     }
-    assert local("mtp.py") <= {"model"}
+    assert local("mtp.py") <= {"layers.gated_residual", "model"}
 
 
 # ── Real Qwen4ExpAttention / AttentionDesc / Qwen4ExpQSA CPU tests ─────────

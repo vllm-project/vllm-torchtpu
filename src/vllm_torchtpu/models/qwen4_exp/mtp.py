@@ -36,8 +36,11 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     maybe_prefix,
 )
-from vllm.models.qwen4_exp.common.hyperconnection import GatedResidual
 
+from vllm_torchtpu.models.qwen4_exp.layers.gated_residual import (
+    TpuGatedResidual,
+    finalize_gated_residuals,
+)
 from vllm_torchtpu.models.qwen4_exp.model import (
     Qwen4ExpDecoderLayer,
     Qwen4ExpForCausalLM,
@@ -130,7 +133,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 )
             ]
         )
-        self.hyper_connection_mixer = GatedResidual(
+        self.hyper_connection_mixer = TpuGatedResidual(
             hc_config(vllm_config), use_combine=False
         )
 
@@ -252,6 +255,9 @@ class Qwen4ExpMTP(nn.Module):
         """Lets the loader skip the target's tensors without reading them."""
         return _mtp_parameter_name(name) is None
 
+    def process_weights_after_loading(self) -> None:
+        finalize_gated_residuals(self)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = (
             Qwen3_5Model.hf_to_vllm_mapper
@@ -295,4 +301,5 @@ class Qwen4ExpMTP(nn.Module):
         )
         if missing:
             raise ValueError(f"Missing Qwen4ExpMTP checkpoint parameters: {missing}.")
+        finalize_gated_residuals(self)
         return loaded
