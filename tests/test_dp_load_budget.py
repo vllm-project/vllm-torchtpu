@@ -155,3 +155,26 @@ def test_block_path_names_the_dp_master():
         data_parallel_master_port = 29501
 
     assert dp_load_budget.block_path(PC()).endswith("_10.0.0.1_29501")
+
+
+def test_prefill_marks_are_shared_and_go_stale(tmp_path):
+    now = [100.0]
+    path = str(tmp_path / "board")
+    a = LoadBudget(0, 3, path, clock=lambda: now[0])
+    b = LoadBudget(1, 3, path, clock=lambda: now[0])
+    LoadBudget(2, 3, path, clock=lambda: now[0])
+    assert not a.others_prefilling() and not b.others_prefilling()
+    a.publish_prefill(True)
+    # A rank's own mark does not count for it.
+    assert b.others_prefilling() and not a.others_prefilling()
+    now[0] += dp_load_budget.PREFILL_MARK_S
+    assert b.others_prefilling()
+    now[0] += 0.01
+    assert not b.others_prefilling()
+    a.publish_prefill(True)
+    a.publish_prefill(False)
+    assert not b.others_prefilling()
+    # The marks leave the load and its level alone.
+    a.publish(3, 1)
+    b.publish_prefill(True)
+    assert a.budget() is None and a.smoothed_load == 4.0

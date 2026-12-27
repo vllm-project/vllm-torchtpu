@@ -217,6 +217,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SRPT_LOAD_BUDGET: bool = True
     VLLM_TPU_SRPT_PACE_TOKENS: int = 16384
     VLLM_TPU_SRPT_PACE_MIN_LOAD: float = 10.0
+    VLLM_TPU_SRPT_PACE_JOIN: bool = True
     VLLM_TPU_DP_PROMPT_BACKLOG: bool = False
     VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN: float = 1.0
     VLLM_TPU_DP_PREFIX_AFFINITY: bool = False
@@ -1399,6 +1400,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_SRPT_PACE_MIN_LOAD": env_nonnegative_float(
         "VLLM_TPU_SRPT_PACE_MIN_LOAD", 10.0
     ),
+    # With VLLM_TPU_SRPT_PACE_TOKENS: an off-cadence step that carries another
+    # prompt's chunk anyway (on this rank, or on another rank by the load
+    # board) runs the paced chunks too, instead of holding them for the next
+    # cadence step. 0 holds them on every off-cadence step.
+    "VLLM_TPU_SRPT_PACE_JOIN": env_bool("VLLM_TPU_SRPT_PACE_JOIN", default=True),
     # Data-parallel engine choice (core/dp_prompt_backlog.py): engines
     # publish their pending prompt tokens, and the front end moves a request
     # off vLLM's choice when that engine's pending prompt tokens exceed the

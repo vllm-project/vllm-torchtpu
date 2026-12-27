@@ -67,6 +67,10 @@ run on any step, so time to first token moves only for longer prompts. While
 pacing is on, the cadence holds nothing else back, whatever interval was
 given. A paced chunk keeps its KV blocks, so under KV pressure an
 off-cadence step preempts the longest chunk still running instead.
+With ``VLLM_TPU_SRPT_PACE_JOIN``, an off-cadence step that carries another
+prompt's chunk anyway, on this rank or (by the load board) on another one,
+runs the paced chunks too: that step is a chunk step for every decode
+already, and a paced chunk adds far less to it than a step of its own.
 
 Select with ``--scheduler-cls``
 ``vllm_torchtpu.core.experimental.srpt_prefill_scheduler.SrptPrefillScheduler``.
@@ -156,8 +160,11 @@ class SrptPrefillScheduler(AsyncScheduler):
             else 0
         )
         self._pace_min_load = envs.VLLM_TPU_SRPT_PACE_MIN_LOAD
-        # Steps that held a paced chunk since the last log line.
+        self._pace_join = envs.VLLM_TPU_SRPT_PACE_JOIN
+        # Steps that held a paced chunk, and off-cadence steps that ran one
+        # beside another prompt's chunk, since the last log line.
         self._paced_steps = 0
+        self._joined_steps = 0
         # Steps per token budget since the last log line.
         self._budget_steps: Counter[int] = Counter()
         self._budget_log_at = 0.0
@@ -215,14 +222,17 @@ class SrptPrefillScheduler(AsyncScheduler):
         if self._budget_log_at:
             logger.info(
                 "SrptPrefillScheduler: step budgets %s over the last %.0f s, "
-                "server-wide load %.1f (smoothed), %d steps holding paced chunks",
+                "server-wide load %.1f (smoothed), %d steps holding paced chunks, "
+                "%d running them beside another prompt's chunk",
                 dict(sorted(self._budget_steps.items())),
                 _BUDGET_LOG_INTERVAL_S,
                 self._load_budget.smoothed_load,
                 self._paced_steps,
+                self._joined_steps,
             )
         self._budget_steps.clear()
         self._paced_steps = 0
+        self._joined_steps = 0
         self._budget_log_at = now + _BUDGET_LOG_INTERVAL_S
 
     def update_from_output(self, scheduler_output, model_runner_output):
@@ -254,12 +264,15 @@ class SrptPrefillScheduler(AsyncScheduler):
             self.max_num_scheduled_tokens = min(tokens, budget)
             self.scheduler_config.max_num_batched_tokens = min(inputs, budget)
         try:
-            return self._schedule(throttle_prefills, pace)
+            output = self._schedule(throttle_prefills, pace)
         finally:
             self.max_num_scheduled_tokens = tokens
             self.scheduler_config.max_num_batched_tokens = inputs
             if self._load_budget is not None:
                 self._log_budget(min(inputs, budget) if budget is not None else inputs)
+        if self._pace_tokens and self._pace_join:
+            self._publish_prefill(output)
+        return output
 
     def _schedule(self, throttle_prefills: bool, pace: bool = False) -> SchedulerOutput:
         held: list[Request] = []
@@ -277,6 +290,9 @@ class SrptPrefillScheduler(AsyncScheduler):
                     if self._remaining(r) > self._pace_tokens
                     and not self._is_stalled(r)
                 ]
+                if paced and self._step_carries_prefill(prefilling, paced):
+                    self._joined_steps += 1
+                    paced = []
                 self.running[:] = [r for r in self.running if r not in paced]
                 self._paced_steps += bool(paced)
             held, target = self._select_chunks_to_hold(len(paced))
@@ -312,6 +328,32 @@ class SrptPrefillScheduler(AsyncScheduler):
         if target is not None:
             self._record_hold_outcome(target)
         return output
+
+    def _step_carries_prefill(
+        self, prefilling: list[Request], paced: list[Request]
+    ) -> bool:
+        """Whether an off-cadence step carries another prompt's chunk anyway:
+        one running on this rank, or (load board) on another rank."""
+        if not self._pace_join:
+            return False
+        return len(prefilling) > len(paced) or self._load_budget.others_prefilling()
+
+    def _publish_prefill(self, output: SchedulerOutput) -> None:
+        """Mark on the load board whether this step carries an unpaced prompt
+        chunk whose prompt has more to come (so the next step carries one
+        too). Paced prompts' chunks do not count: two ranks' paced chunks
+        would otherwise keep each other running on every step."""
+        prefilling = False
+        for rid, n in output.num_scheduled_tokens.items():
+            r = self.requests.get(rid)
+            if (
+                r is not None
+                and r.is_prefill_chunk
+                and self._remaining(r) + n <= self._pace_tokens
+            ):
+                prefilling = True
+                break
+        self._load_budget.publish_prefill(prefilling)
 
     @staticmethod
     def _remaining(request: Request) -> int:
