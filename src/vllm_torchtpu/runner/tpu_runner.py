@@ -11427,6 +11427,9 @@ class TPUModelRunner(GPUModelRunner):
         # keyed on [num_reqs, num_tokens] shapes, called from both
         # _sample_spec_verify_chunk and _precompile_rejection_sampler, makes
         # the warmed program the one serving runs.
+        # Padding rows may hold the request count. Clamp before indexing
+        # because a full bucket has no spare row. Padding results are discarded.
+        segment_ids = segment_ids.clamp(max=temperatures.shape[0] - 1)
         return (
             temperatures[segment_ids],
             top_k[segment_ids],

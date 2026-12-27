@@ -97,6 +97,20 @@ def _below_min_tokens(stop_token: int) -> min_tokens.MinTokensState:
     return tracker.batch_state({"r0": 0}, lambda _req_id: 0)
 
 
+def test_spec_gather_sampling_params_clamps_full_bucket_padding() -> None:
+    temperatures = torch.tensor([[0.5], [0.8]])
+    top_k = torch.tensor([[2], [5]], dtype=torch.int32)
+    top_p = torch.tensor([[0.9], [0.7]])
+    segment_ids = torch.tensor([0, 0, 1, 2, 2])
+
+    gathered = _runner().spec_gather_sampling_params(
+        temperatures, top_k, top_p, segment_ids
+    )
+
+    for actual, params in zip(gathered, (temperatures, top_k, top_p), strict=True):
+        torch.testing.assert_close(actual, params[[0, 0, 1, 1, 1]])
+
+
 @pytest.mark.parametrize("all_greedy", [True, False], ids=["greedy", "sampled"])
 @pytest.mark.parametrize("is_spec_step", [False, True], ids=["plain", "spec_step"])
 def test_plain_chunk_masks_then_samples(is_spec_step: bool, all_greedy: bool) -> None:
