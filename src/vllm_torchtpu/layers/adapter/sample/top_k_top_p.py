@@ -247,6 +247,88 @@ def _probability_threshold(
     return cur.view(torch.float32)
 
 
+# The bfloat16 total order as int32 keys u in [0, 2**16): u < 2**15 are the
+# negative patterns (u = 0 is the most negative NaN, 2**15 - 1 is -0.0), the
+# rest the positive ones. Keys outside [-inf, +inf] are clamped to it.
+_BF16_KEYS_NEG_INF = 0x007F
+_BF16_KEYS_POS_INF = 0xFF80
+
+
+def _bf16_key_value(u: torch.Tensor) -> torch.Tensor:
+    """The bfloat16 value of order key ``u`` (int32), as float32."""
+    u = u.clamp(_BF16_KEYS_NEG_INF, _BF16_KEYS_POS_INF)
+    negative = u < (1 << 15)
+    magnitude = torch.where(negative, (1 << 15) - 1 - u, u - (1 << 15))
+    value = (magnitude << 16).view(torch.float32)
+    return torch.where(negative, -value, value)
+
+
+def _logit_threshold(
+    probs: torch.Tensor,
+    order: torch.Tensor,
+    mass_below_p: Callable[[torch.Tensor], torch.Tensor],
+    p: torch.Tensor,
+    probes: int,
+) -> torch.Tensor:
+    """A threshold whose `topp_mask` mask ``probs >= t`` is the one of
+    `_float32_bsearch(probs.shape[:-1], mass_below_p)`, searched over the 2**16
+    bfloat16 values of ``order`` instead of the float32 bits of ``probs``
+    (TPU_SAMPLER_TOPP_LOGIT_SEARCH).
+
+    ``probs`` must be one non-decreasing function of ``order`` per row (the
+    softmax of bfloat16 logits scaled by a positive temperature, with or
+    without top-k's masking of the smallest), and ``mass_below_p(mask)`` is
+    `topp_mask`'s predicate on the kept set ``mask``: the mass of ``probs``
+    where it holds is below ``p``. Every kept set ``{probs >= t}`` the
+    bisection tests is then a set ``{order >= v}`` for a bfloat16 ``v``, and
+    the reduction is the same one over the same values, so the search finds
+    the largest such ``v`` whose mass is not below ``p`` in 16 steps instead
+    of 30. The bisection's threshold is the smallest probability it keeps,
+    which keeps every element of that probability, also those under ``v``:
+    the result is that minimum over ``{order >= v}`` (one more pass, a min,
+    whatever its order). Rows below ``p`` at every ``v`` get the minimum of
+    the row and keep all of it, as the bisection's -inf does; rows with
+    ``p <= 0`` or NaN get float32 max, as the bisection does.
+    ``probes=3`` decides two bits per pass on at most `_THREE_PROBE_MAX_ROWS`
+    rows (`_probability_threshold`).
+    """
+    if probes not in (1, 3):
+        raise ValueError(f"probes must be 1 or 3, got {probes}")
+    if order.dtype != torch.bfloat16:
+        raise ValueError(f"the order must be bfloat16, got {order.dtype}")
+    rows = probs.shape[:-1]
+    three = probes == 3 and math.prod(rows) <= _THREE_PROBE_MAX_ROWS
+
+    def kept(u: torch.Tensor) -> torch.Tensor:
+        return order >= _bf16_key_value(u).to(order.dtype).unsqueeze(-1)
+
+    def pred(u: torch.Tensor) -> torch.Tensor:
+        return mass_below_p(kept(u))
+
+    cur = torch.zeros(rows, dtype=torch.int32, device=probs.device)
+    zero = torch.zeros_like(cur)
+    bit = 15
+    while bit >= 0:
+        if three and bit > 0:
+            hi = torch.full_like(cur, 1 << bit)
+            lo = torch.full_like(cur, 1 << (bit - 1))
+            false_count = (
+                (~pred(cur | lo)).to(torch.int32)
+                + (~pred(cur | hi)).to(torch.int32)
+                + (~pred(cur | hi | lo)).to(torch.int32)
+            )
+            cur = cur | (false_count << (bit - 1))
+            bit -= 2
+        else:
+            step = torch.full_like(cur, 1 << bit)
+            cur = cur | torch.where(pred(cur | step), zero, step)
+            bit -= 1
+    inf = torch.full_like(probs, float("inf"))
+    smallest_kept = torch.where(kept(cur), probs, inf).amin(dim=-1)
+    f32_max = torch.full_like(smallest_kept, torch.finfo(torch.float32).max)
+    return torch.where(p > 0, smallest_kept, f32_max)
+
+
 def topk_mask(
     logits: torch.Tensor, k: torch.Tensor, replace_val: float = MASKED_LOGIT_VALUE
 ) -> torch.Tensor:
@@ -286,7 +368,10 @@ def topk_mask(
 
 
 def topp_mask(
-    logits: torch.Tensor, p: torch.Tensor, replace_val: float = MASKED_LOGIT_VALUE
+    logits: torch.Tensor,
+    p: torch.Tensor,
+    replace_val: float = MASKED_LOGIT_VALUE,
+    order: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Applies top-p masking to logits.
 
@@ -308,6 +393,8 @@ def topp_mask(
       logits: Logits before masking. [batch..., vocab_size]
       p: Minimum probability mass requested. [batch..., 1]
       replace_val: For the masked values of logits, what to overwrite them with.
+      order: Optional bfloat16 values of which logits are a non-decreasing
+        function per row (`_logit_threshold`). [batch..., vocab_size]
 
     Returns:
       masked version of logits. [batch..., vocab_size]
@@ -315,12 +402,15 @@ def topp_mask(
     p = p.squeeze(-1)
     probs = torch.softmax(logits, dim=-1)
     replace_tensor = torch.full_like(logits, replace_val)
-    threshold = _topp_threshold(logits, probs, p).unsqueeze(-1)
+    threshold = _topp_threshold(logits, probs, p, order).unsqueeze(-1)
     return torch.where(probs >= threshold, logits, replace_tensor)
 
 
 def _topp_threshold(
-    logits: torch.Tensor, probs: torch.Tensor, p: torch.Tensor
+    logits: torch.Tensor,
+    probs: torch.Tensor,
+    p: torch.Tensor,
+    order: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """`topp_mask`'s threshold per row of ``probs = softmax(logits)``.
 
@@ -358,9 +448,11 @@ def _topp_threshold(
                 # stays in the graph (torch.cat consumes it).
                 thresholds[-1], src = _row_chunk_fence(thresholds[-1], logits)
             block = torch.softmax(src[lo : lo + chunk], dim=-1)
+            # No order: beside a block's f32 probabilities it moves the search
+            # out of VMEM (two 32-row blocks of 200064: 407 -> 555 us).
             thresholds.append(_rows_threshold(block, p[lo : lo + chunk]))
         return torch.cat(thresholds)
-    return _rows_threshold(probs, p)
+    return _rows_threshold(probs, p, order)
 
 
 _row_chunk_fence = None
@@ -378,22 +470,25 @@ def arm_topp_row_chunks() -> None:
         _row_chunk_fence = optimization_barrier_pair_op()
 
 
-def _rows_threshold(probs: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+def _rows_threshold(
+    probs: torch.Tensor, p: torch.Tensor, order: torch.Tensor | None = None
+) -> torch.Tensor:
     from vllm_torchtpu import envs
 
     zero_val = torch.zeros_like(probs)
 
-    def predicate(threshold: torch.Tensor) -> torch.Tensor:
-        threshold = threshold.unsqueeze(-1)
-        probability_mass = torch.sum(
-            torch.where(probs >= threshold, probs, zero_val),
-            dim=-1,
-        )
+    def mass_below_p(kept: torch.Tensor) -> torch.Tensor:
+        probability_mass = torch.sum(torch.where(kept, probs, zero_val), dim=-1)
         return probability_mass < p
+
+    def predicate(threshold: torch.Tensor) -> torch.Tensor:
+        return mass_below_p(probs >= threshold.unsqueeze(-1))
 
     probes = envs.TPU_SAMPLER_TOPP_SEARCH_PROBES
     if _topp_kernel_applies(probs):
         return _topp_kernel_threshold(probs, p)
+    if order is not None and envs.TPU_SAMPLER_TOPP_LOGIT_SEARCH:
+        return _logit_threshold(probs, order, mass_below_p, p, probes or 1)
     if probes:
         return _probability_threshold(probs, predicate, p, probes)
     return _float32_bsearch(probs.shape[:-1], predicate, probs.device)
@@ -473,13 +568,16 @@ def apply_top_k_top_p(
     top_p: torch.Tensor,
     topk_candidates: int = 0,
     apply_top_k: bool = True,
+    order: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Masks logits to the top-k values, then to the top-p mass.
 
     Rows with top_k <= 0 skip top-k and rows with top_p >= 1 skip top-p.
     `apply_top_k=False` drops the top-k bisection (32 reductions over the
     vocabulary) from the graph; the caller passes it only when every row has
-    top_k <= 0, where the bisection's result is discarded anyway.
+    top_k <= 0, where the bisection's result is discarded anyway. `order`:
+    see `topp_mask` (top-k keeps a top set of logits, so the masked logits
+    stay a non-decreasing function of it).
     """
     if topk_candidates > 0:
         return apply_top_k_top_p_candidates(logits, top_k, top_p, topk_candidates)
@@ -491,7 +589,7 @@ def apply_top_k_top_p(
         masked_logits = logits
 
     should_apply_topp = (top_p < 1.0).expand(-1, masked_logits.shape[-1])
-    topp_masked = topp_mask(masked_logits, top_p, MASKED_LOGIT_VALUE)
+    topp_masked = topp_mask(masked_logits, top_p, MASKED_LOGIT_VALUE, order)
     return torch.where(should_apply_topp, topp_masked, masked_logits)
 
 

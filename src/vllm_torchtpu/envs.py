@@ -439,6 +439,7 @@ if TYPE_CHECKING:
     TPU_SAMPLER_TOPP_CANDIDATES: str = ""
     TPU_SAMPLER_TOPP_SEARCH_PROBES: int = 0
     TPU_SAMPLER_TOPP_ROW_CHUNK: int = 0
+    TPU_SAMPLER_TOPP_LOGIT_SEARCH: bool = False
     TPU_LM_HEAD_E4M3: bool = False
     TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS: int = 0
     TPU_LM_HEAD_E4M3_DUMP: int = 0
@@ -3320,6 +3321,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # reductions keep their order at the block's row count (checked on TPU
     # for 32-row blocks of 64 rows). 0 (default): all rows at once.
     "TPU_SAMPLER_TOPP_ROW_CHUNK": env_nonnegative_int("TPU_SAMPLER_TOPP_ROW_CHUNK", 0),
+    # Top-p's threshold search over the 2**16 bfloat16 values of the logits
+    # instead of the float32 bits of the probabilities, where the caller
+    # passes the bfloat16 logits the probabilities are a non-decreasing
+    # function of (the f32 verify rows, `top_k_top_p._logit_threshold`): 16
+    # reductions over the vocabulary and a min instead of 31 (8 and a min
+    # with TPU_SAMPLER_TOPP_SEARCH_PROBES=3 on <= 8 rows). Same kept tokens.
+    # TPU_SAMPLER_TOPP_ROW_CHUNK's row blocks keep the bisection.
+    "TPU_SAMPLER_TOPP_LOGIT_SEARCH": env_bool(
+        "TPU_SAMPLER_TOPP_LOGIT_SEARCH", default=False
+    ),
     # Store the LM head (shared with the draft) as e4m3 with a per-row scale,
     # halving the bytes every logits call reads (`layers.adapter.lm_head_e4m3`).
     # Not exact: logits carry the e4m3 rounding of the weight.

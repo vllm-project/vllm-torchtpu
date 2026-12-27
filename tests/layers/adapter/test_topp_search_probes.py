@@ -238,9 +238,9 @@ def test_row_chunks_only_on_float32(monkeypatch):
     calls = []
     real = sampling._rows_threshold
 
-    def spy(probs, p):
+    def spy(probs, p, order=None):
         calls.append(probs.shape[0])
-        return real(probs, p)
+        return real(probs, p, order)
 
     monkeypatch.setattr(sampling, "_rows_threshold", spy)
     monkeypatch.setattr(envs, "TPU_SAMPLER_TOPP_ROW_CHUNK", 4)
