@@ -77,6 +77,7 @@ def test_multihost_plan(
             "--load-format=auto",
             "--gpu-memory-utilization=0.9",
             "--kv-cache-dtype=fp8",
+            "--prefix-cache-retention-interval=2048",
             "--enable-expert-parallel",
             "--enable-ep-weight-filter",
             "--safetensors-load-strategy=prefetch",
@@ -209,6 +210,9 @@ def test_prefill_retain_full_kv(model, monkeypatch, capsys):
         assert json.loads(command[command.index("--additional-config") + 1]) == {
             "loop_kv_cache_swa": False
         }
+        assert not any(
+            arg.startswith("--prefix-cache-retention-interval") for arg in command
+        )
         assert (model / "config.json").read_bytes() == before
     monkeypatch.setattr(sys, "argv", _argv(model, "decode") + flags)
     with pytest.raises(SystemExit):

@@ -487,3 +487,107 @@ def test_resolve_attention_regions_tight_cycle_and_impossible_single_region() ->
     )
     noop = _resolve_attention_regions([tensors[0]], ctx, specs.__getitem__, {})
     assert [noop[f"full.{i}"][0] // stride for i in range(3)] == [0, 1, 2]
+
+
+@pytest.mark.parametrize(
+    ("retention_interval", "expected_hit"),
+    [(0, 0), (2048, 1_036_288)],
+)
+def test_glm_loop_swa128_1m_extend_prefix_cache_retention(
+    retention_interval: int, expected_hit: int
+) -> None:
+    """SWA-128 1M extend prefix reuse requires non-zero retention_interval.
+
+    Under vLLM's default ``prefix_cache_retention_interval=0``, SWA retains
+    only the cold prompt's replay boundary so a 1,036,288-token shared prefix
+    inside a 1,048,544-token cold prompt hits 0 tokens. Periodic 2048-token
+    retention fits within PP4's 1,661-block pool (1,024 full + 513 SWA) and
+    restores the exact 1,036,288-token prefix cache hit.
+    """
+    from vllm import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core import kv_cache_manager
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec
+    from vllm.v1.request import Request
+
+    cfg = _vllm_config(swa=True, layout=KVCacheLayout.BLNHC)
+    cfg.cache_config.num_gpu_blocks_override = 1661
+    cfg.cache_config.prefix_cache_retention_interval = retention_interval
+    merged_swa = {}
+    for rank in range(4):
+        merged_swa.update(_stage_specs(rank, count=106, swa=True))
+    register_all_kvcache_specs(cfg)
+    with patch(
+        "vllm.v1.core.kv_cache_planning.get_hisparse_kv_cache_groups",
+        return_value=None,
+    ):
+        groups = GlmLoopForCausalLM.get_kv_cache_groups(cfg, merged_swa)
+    sched_groups = [
+        KVCacheGroupSpec(
+            g.layer_names,
+            next(iter(g.kv_cache_spec.kv_cache_specs.values()))
+            if isinstance(g.kv_cache_spec, UniformTypeKVCacheSpecs)
+            else g.kv_cache_spec,
+        )
+        for g in groups
+    ]
+    kv_config = KVCacheConfig(
+        num_blocks=1661,
+        kv_cache_tensors=[],
+        kv_cache_groups=sched_groups,
+        prefix_cache_retention_interval=retention_interval,
+    )
+    kvm = kv_cache_manager.KVCacheManager(
+        kv_cache_config=kv_config,
+        max_model_len=1_048_576,
+        enable_caching=True,
+        log_stats=False,
+        enable_kv_cache_events=False,
+        scheduler_block_size=1024,
+        hash_block_size=1024,
+    )
+    length, shared = 1_048_544, 1_036_288
+    cold_tokens = [((i * 131) % 30000) + 32 for i in range(length)]
+    hot_tokens = list(cold_tokens)
+    hot_tokens[shared] = cold_tokens[shared] + 1
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(1024, sha256)
+    req_cold = Request(
+        request_id="cold",
+        prompt_token_ids=cold_tokens,
+        sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+        pooling_params=None,
+        block_hasher=hasher,
+        cache_salt="s1",
+    )
+    comp, computed, _ = kvm.get_computed_blocks(req_cold)
+    step = 0
+    while computed < length:
+        kvm.new_step_starts()
+        n_new = min(1024, length - computed)
+        assert (
+            kvm.allocate_slots(
+                req_cold, n_new, new_computed_blocks=comp if step == 0 else None
+            )
+            is not None
+        )
+        computed += n_new
+        req_cold.num_computed_tokens = computed
+        kvm.coordinator.remove_skipped_blocks(
+            req_cold.request_id, computed, num_prompt_tokens=length
+        )
+        step += 1
+    kvm.free(req_cold)
+    kvm.new_step_starts()
+    req_hot = Request(
+        request_id="extend",
+        prompt_token_ids=hot_tokens,
+        sampling_params=SamplingParams(max_tokens=1, temperature=0.0),
+        pooling_params=None,
+        block_hasher=hasher,
+        cache_salt="s1",
+    )
+    _, hit_tokens, _ = kvm.get_computed_blocks(req_hot)
+    assert hit_tokens == expected_hit
