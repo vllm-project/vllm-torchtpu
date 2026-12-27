@@ -26,7 +26,9 @@ counts into its row of a small shared-memory block. Whichever rank schedules
 folds their sum into one exponentially weighted moving average of the
 server-wide load, kept in the block with the budget level it selects, so
 every rank reads the same level. Rank 0 unlinks the block's file once every
-rank has attached; the mappings keep it alive.
+rank has attached; the mappings keep it alive. A rank also marks in its row
+when it last scheduled a step that carries a prompt chunk with more to come,
+so the others know the group's next step will carry prefill anyway.
 
 Levels are (load, tokens) pairs: from a smoothed load of ``load`` requests
 the step budget is ``tokens``; loads ascend, tokens need not. A level is left
@@ -71,8 +73,13 @@ LEVELS = (Level(24.0, 256), Level(32.0, 128), Level(128.0, 256), Level(192.0, 51
 TAU_S = 20.0
 HYSTERESIS = 0.75
 
-# State words of the block, after the per-rank rows.
+# Per-rank row words, then the state words of the block after the rows.
+_ATTACHED, _RUNNING, _WAITING, _PREFILL_AT = range(4)
+_ROW = 4
 _T_LAST, _EMA, _LOAD_LAST, _LEVEL = range(4)
+# A rank's prefill mark counts for this long: a rank with a chunk to come
+# schedules again within a step, so an older mark is from a rank that stopped.
+PREFILL_MARK_S = 0.5
 
 
 def smooth(ema: float, held_load: float, dt: float, tau_s: float) -> float:
@@ -112,8 +119,7 @@ class LoadBudget:
         self._clock = clock
         self._fd = None
         self._path = path
-        # Per rank: attached, running, waiting.
-        nwords = 3 * world + 4
+        nwords = _ROW * world + 4
         if path is None:
             self._words = np.zeros(nwords, dtype=np.float64)
         else:
@@ -124,10 +130,10 @@ class LoadBudget:
                     os.ftruncate(self._fd, nbytes)
             self._mmap = mmap.mmap(self._fd, nbytes)
             self._words = np.ndarray(nwords, dtype=np.float64, buffer=self._mmap)
-        self._rows = self._words[: 3 * world].reshape(world, 3)
-        self._state = self._words[3 * world :]
+        self._rows = self._words[: _ROW * world].reshape(world, _ROW)
+        self._state = self._words[_ROW * world :]
         with self._locked():
-            self._rows[rank] = (1.0, 0.0, 0.0)
+            self._rows[rank] = (1.0, 0.0, 0.0, -math.inf)
             stale = not self.now() - self._state[_T_LAST] <= 10 * tau_s
             if rank == 0 or stale:
                 self._state[:] = (-math.inf, 0.0, 0.0, -1.0)
@@ -139,16 +145,31 @@ class LoadBudget:
         return _Flock(self._fd)
 
     def publish(self, num_running: int, num_waiting: int) -> None:
-        self._rows[self.rank, 1:] = (num_running, num_waiting)
+        self._rows[self.rank, _RUNNING : _WAITING + 1] = (num_running, num_waiting)
+
+    def publish_prefill(self, prefilling: bool) -> None:
+        """Whether the step this rank just scheduled carries a prompt chunk
+        whose prompt has more chunks to come."""
+        self._rows[self.rank, _PREFILL_AT] = self.now() if prefilling else -math.inf
+
+    def others_prefilling(self) -> bool:
+        """Whether another rank's latest step carries a prompt chunk with more
+        to come, i.e. the group's next step carries prefill anyway."""
+        marks = np.delete(self._rows[:, _PREFILL_AT], self.rank)
+        return bool((marks >= self.now() - PREFILL_MARK_S).any())
 
     def budget(self) -> int | None:
         """The step token budget now, or None below the first level."""
         with self._locked():
-            if self._path is not None and self.rank == 0 and self._rows[:, 0].all():
+            if (
+                self._path is not None
+                and self.rank == 0
+                and self._rows[:, _ATTACHED].all()
+            ):
                 os.unlink(self._path)
                 self._path = None
             now = self.now()
-            load = float(self._rows[:, 1:].sum())
+            load = float(self._rows[:, _RUNNING : _WAITING + 1].sum())
             t_last, ema, load_last, level = self._state
             if not math.isfinite(t_last):
                 ema = load

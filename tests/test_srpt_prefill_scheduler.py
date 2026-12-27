@@ -815,14 +815,23 @@ def test_prefix_refresh_min_load_env_var(shared_model_config, monkeypatch, tmp_p
 
 
 class _PacingLoad(_HeldLoad):
-    """A load board with a set smoothed load and step budget."""
+    """A load board with a set smoothed load, step budget and other ranks'
+    prefill mark; it records this rank's marks."""
 
-    def __init__(self, load: float, tokens: int | None = None):
+    def __init__(self, load: float, tokens: int | None = None, others: bool = False):
         self.smoothed_load = load
         self.tokens = tokens
+        self.others = others
+        self.marks: list[bool] = []
 
     def budget(self):
         return self.tokens
+
+    def publish_prefill(self, prefilling):
+        self.marks.append(prefilling)
+
+    def others_prefilling(self):
+        return self.others
 
 
 def _pacing_scheduler(model_config, hasher_seed_tokens=128, load=10.0, tokens=None):
@@ -855,6 +864,56 @@ def test_pacing_holds_a_long_prompt_off_the_cadence(shared_model_config):
     assert "long" not in scheduler._stalled_steps
     on = scheduler.schedule(throttle_prefills=False)
     assert on.num_scheduled_tokens["long"] > 0
+
+
+def test_pacing_joins_a_step_another_rank_prefills(shared_model_config):
+    scheduler, _ = _pacing_scheduler(shared_model_config)
+    scheduler._load_budget.others = True
+    off = scheduler.schedule(throttle_prefills=True)
+    assert off.num_scheduled_tokens.get("long", 0) > 0
+    assert scheduler._joined_steps == 1 and scheduler._paced_steps == 0
+
+
+def test_pacing_joins_a_step_this_rank_prefills(shared_model_config):
+    scheduler, hasher = _pacing_scheduler(shared_model_config)
+    scheduler.add_request(_make_real_request("mid", 24, hasher, seed=3))
+    on = scheduler.schedule(throttle_prefills=False)
+    assert scheduler.requests["mid"].is_prefill_chunk
+    assert on.num_scheduled_tokens.get("mid", 0) > 0
+    # `mid` runs its last chunk off the cadence; `long` takes the rest of it.
+    off = scheduler.schedule(throttle_prefills=True)
+    assert off.num_scheduled_tokens.get("mid", 0) > 0
+    assert off.num_scheduled_tokens.get("long", 0) > 0
+    assert scheduler._joined_steps == 1
+
+
+def test_pacing_without_join_holds_beside_another_ranks_prefill(shared_model_config):
+    scheduler, _ = _pacing_scheduler(shared_model_config)
+    scheduler._load_budget.others = True
+    scheduler._pace_join = False
+    scheduler._load_budget.marks.clear()
+    off = scheduler.schedule(throttle_prefills=True)
+    assert "long" not in off.num_scheduled_tokens
+    assert scheduler._load_budget.marks == []
+
+
+def test_only_unpaced_chunks_with_more_to_come_mark_the_board(shared_model_config):
+    scheduler, hasher = _pacing_scheduler(shared_model_config)
+    # The paced prompt's own chunks (before and on the cadence) never mark it.
+    scheduler.schedule(throttle_prefills=False)
+    assert not any(scheduler._load_budget.marks)
+    # A prompt longer than the pacing threshold does not mark it either.
+    scheduler.add_request(_make_real_request("big", 40, hasher, seed=4))
+    scheduler._load_budget.marks.clear()
+    scheduler.schedule(throttle_prefills=True)
+    assert scheduler._load_budget.marks == [False]
+    scheduler.finish_requests("big", RequestStatus.FINISHED_ABORTED)
+    scheduler.add_request(_make_real_request("mid", 30, hasher, seed=3))
+    scheduler._load_budget.marks.clear()
+    for _ in range(3):
+        scheduler.schedule(throttle_prefills=True)
+    # 30 tokens in two chunks: more to come after the first one only.
+    assert scheduler._load_budget.marks == [True, False, False]
 
 
 def test_pacing_runs_a_prompts_last_tokens_on_every_step(shared_model_config):
@@ -896,12 +955,25 @@ def test_pace_env_vars(shared_model_config, monkeypatch, tmp_path):
         )[0]
 
     scheduler = build()
-    assert (scheduler._pace_tokens, scheduler._pace_min_load) == (16384, 10.0)
+    assert (
+        scheduler._pace_tokens,
+        scheduler._pace_min_load,
+        scheduler._pace_join,
+    ) == (16384, 10.0, True)
     monkeypatch.setenv("VLLM_TPU_SRPT_PACE_TOKENS", "0")
     monkeypatch.setenv("VLLM_TPU_SRPT_PACE_MIN_LOAD", "12")
+    monkeypatch.setenv("VLLM_TPU_SRPT_PACE_JOIN", "0")
     scheduler = build()
-    assert (scheduler._pace_tokens, scheduler._pace_min_load) == (0, 12.0)
-    for name in ("VLLM_TPU_SRPT_PACE_TOKENS", "VLLM_TPU_SRPT_PACE_MIN_LOAD"):
+    assert (
+        scheduler._pace_tokens,
+        scheduler._pace_min_load,
+        scheduler._pace_join,
+    ) == (0, 12.0, False)
+    for name in (
+        "VLLM_TPU_SRPT_PACE_TOKENS",
+        "VLLM_TPU_SRPT_PACE_MIN_LOAD",
+        "VLLM_TPU_SRPT_PACE_JOIN",
+    ):
         assert name in tpu_compiler._TPU_COMPILE_ENV_IGNORED
 
 
