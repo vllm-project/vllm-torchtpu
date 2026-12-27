@@ -79,6 +79,9 @@ _ROW = 4
 _T_LAST, _EMA, _LOAD_LAST, _LEVEL = range(4)
 # A rank's prefill mark counts for this long: a rank with a chunk to come
 # schedules again within a step, so an older mark is from a rank that stopped.
+# A step longer than this (not seen on DeepSeek-V4.1, ~25 ms with a 1024-token
+# chunk) only makes the other ranks hold paced chunks as without the mark; a
+# rank that stops with a fresh mark lets them run unpaced for at most this.
 PREFILL_MARK_S = 0.5
 
 
@@ -155,8 +158,8 @@ class LoadBudget:
     def others_prefilling(self) -> bool:
         """Whether another rank's latest step carries a prompt chunk with more
         to come, i.e. the group's next step carries prefill anyway."""
-        marks = np.delete(self._rows[:, _PREFILL_AT], self.rank)
-        return bool((marks >= self.now() - PREFILL_MARK_S).any())
+        fresh = self._rows[:, _PREFILL_AT] >= self.now() - PREFILL_MARK_S
+        return bool(fresh.sum() > fresh[self.rank])
 
     def budget(self) -> int | None:
         """The step token budget now, or None below the first level."""
