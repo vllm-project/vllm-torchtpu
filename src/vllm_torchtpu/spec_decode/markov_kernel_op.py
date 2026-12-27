@@ -20,7 +20,8 @@ runs the kernel once on integer-valued inputs whose answer every rank can
 compute exactly. A rank that disagrees fails the self-test and nothing arms.
 `FusedMarkov.draft` then replaces the K-step loop of
 `markov_argmax_shard` calls in the compiled draft step. With
-TPU_DSPARK_MARKOV_KERNEL_FAST the fast kernel replaces the lanes one only if
+TPU_DSPARK_MARKOV_KERNEL_FAST, `arm_fast` (once the KV cache is allocated, so
+its self-test leaves the KV pool's size alone) swaps in the fast kernel only if
 its drafts equal the lanes kernel's, bit for bit, on every rank.
 """
 
@@ -65,6 +66,8 @@ class FusedMarkov:
     # VMEM budget its weight tiles are sized against.
     head_op: object = None
     head_vmem_budget: int = 0
+    # The EP mesh the ops run over (`arm_fast` builds its ops on it).
+    mesh: object = None
 
     def head_block(self, hidden: torch.Tensor) -> int | None:
         """The fused LM head's weight tile for ``hidden [rows * k, h]``
@@ -349,13 +352,6 @@ def arm(
     # Lane-accumulated scoring (same ids); pad columns stay -inf because the
     # w2t pad columns below are zeros.
     lanes = bool(envs.TPU_DSPARK_MARKOV_KERNEL_LANES)
-    # The fast kernel reads the lanes kernel's layout and replaces it.
-    fast = lanes and bool(envs.TPU_DSPARK_MARKOV_KERNEL_FAST)
-    if envs.TPU_DSPARK_MARKOV_KERNEL_FAST and not lanes:
-        logger.warning(
-            "TPU_DSPARK_MARKOV_KERNEL_FAST=1 ignored: it needs "
-            "TPU_DSPARK_MARKOV_KERNEL_LANES=1"
-        )
     op = _make_op(mesh, vs, lanes)
     rank_t = torch.tensor([[mesh_index]], dtype=torch.int32, device=device)
     tp_rank = tp.rank_in_group
@@ -403,25 +399,6 @@ def arm(
             [i for i, r in enumerate(results) if not r[1]],
         )
         head_op = None
-    if fast:
-        # Against the ops that serve otherwise; every rank runs both.
-        test = dataclasses.replace(test, head_op=head_op)
-        fast_test = dataclasses.replace(
-            test,
-            op=_make_op(mesh, vs, fast=True),
-            head_op=head_op and _make_head_op(mesh, vs, k, budget, fast=True),
-        )
-        fast_results = _gather(_fast_selftest(test, fast_test, tp_rank, n, k))
-        if all(fast_results):
-            op, head_op = fast_test.op, fast_test.head_op
-        else:
-            logger.warning(
-                "TPU_DSPARK_MARKOV_KERNEL_FAST=1 not armed: its drafts differ "
-                "from the lanes kernel's on ranks %s",
-                [i for i, r in enumerate(fast_results) if not r],
-            )
-            fast = False
-        del fast_test
     del test
 
     w2t = torch.zeros((rank_dim, vp), dtype=torch.bfloat16, device=device)
@@ -436,11 +413,12 @@ def arm(
         k,
         head_op,
         budget,
+        mesh,
     )
     logger.info(
         "TPU_DSPARK_MARKOV_KERNEL=1: fused DSpark Markov kernel armed over %d "
         "ranks (mesh index %d, vocab start %d, shard %d -> %d cols, k=%d, "
-        "w1 %s, lanes %s, fast %s); self-test passed",
+        "w1 %s, lanes %s); self-test passed",
         n,
         mesh_index,
         vocab_start,
@@ -449,6 +427,53 @@ def arm(
         k,
         w1_dtype,
         lanes,
-        fast,
     )
     return fused
+
+
+def arm_fast(fused: FusedMarkov) -> FusedMarkov:
+    """TPU_DSPARK_MARKOV_KERNEL_FAST: ``fused`` with the fast kernel's ops if
+    their drafts equal the lanes ops' on every rank, else ``fused`` unchanged.
+    Call after the KV cache is allocated, so the test's buffers and programs
+    are not counted against the KV pool. Collective over the TP group."""
+    if not envs.TPU_DSPARK_MARKOV_KERNEL_LANES:
+        logger.warning(
+            "TPU_DSPARK_MARKOV_KERNEL_FAST=1 ignored: it needs "
+            "TPU_DSPARK_MARKOV_KERNEL_LANES=1"
+        )
+        return fused
+    mesh, vs, k = fused.mesh, fused.vs, fused.k
+    n = int(mesh.size)
+    tp_rank = parallel_state.get_tp_group().rank_in_group
+    device = fused.w2t.device
+    vocab, rank_dim = fused.w1.shape
+    _, tw1, tw2, _, _ = selftest_inputs(n, vs, vocab, rank_dim, k)
+    t_w2 = torch.zeros((rank_dim, fused.w2t.shape[1]), dtype=torch.bfloat16)
+    t_w2[:, :vs] = torch.from_numpy(tw2[tp_rank * vs : (tp_rank + 1) * vs]).T
+    # Against the ops that serve otherwise; every rank runs both.
+    test = dataclasses.replace(
+        fused,
+        start=torch.tensor([[tp_rank * vs]], dtype=torch.int32, device=device),
+        w1=torch.from_numpy(tw1).to(fused.w1.dtype).to(device),
+        w2t=t_w2.to(device),
+    )
+    fast_test = dataclasses.replace(
+        test,
+        op=_make_op(mesh, vs, fast=True),
+        head_op=fused.head_op
+        and _make_head_op(mesh, vs, k, fused.head_vmem_budget, fast=True),
+    )
+    results = _gather(_fast_selftest(test, fast_test, tp_rank, n, k))
+    if not all(results):
+        logger.warning(
+            "TPU_DSPARK_MARKOV_KERNEL_FAST=1 not armed: its drafts differ "
+            "from the lanes kernel's on ranks %s",
+            [i for i, r in enumerate(results) if not r],
+        )
+        return fused
+    logger.info(
+        "TPU_DSPARK_MARKOV_KERNEL_FAST=1: fast DSpark Markov kernel armed "
+        "(head fused: %s); self-test passed",
+        fast_test.head_op is not None,
+    )
+    return dataclasses.replace(fused, op=fast_test.op, head_op=fast_test.head_op)

@@ -693,6 +693,15 @@ class MiniMaxM3DSparkForCausalLM(Qwen3DSparkForCausalLM):
         )
         return self._fused_markov is not None
 
+    def arm_fast_markov(self) -> None:
+        """TPU_DSPARK_MARKOV_KERNEL_FAST (`markov_kernel_op.arm_fast`), after
+        the KV cache is allocated. Collective over the TP group."""
+        if self._fused_markov is None:
+            return
+        from vllm_torchtpu.spec_decode import markov_kernel_op
+
+        self._fused_markov = markov_kernel_op.arm_fast(self._fused_markov)
+
     @property
     def fused_markov_max_rows(self) -> int:
         from vllm_torchtpu.kernels.collectives.markov_argmax import MAX_ROWS
