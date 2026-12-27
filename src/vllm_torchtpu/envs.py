@@ -504,8 +504,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # faster. Only the backbone uses the all-to-all; the MTP drafter, traced
     # once for every bucket, always takes the reduce-scatter.
     "TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS": env_int("TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS", 64),
-    # Backbone MLA merge: reduce-scatter the weighted outputs in the output's
-    # precision (bf16), half f32's bytes. MTP drafter stays f32; 0 = f32.
+    # Backbone DCP merges (MLA, and GQA steps on XLA's collectives): reduce-scatter
+    # the weighted outputs in the output's precision (bf16), half f32's bytes.
+    # MTP drafter stays f32; 0 = f32.
     "TPU_DCP_RS_OUT_PRECISION": env_bool("TPU_DCP_RS_OUT_PRECISION", default=True),
     # GQA DCP attention (`cp_attention.forward_with_dcp`), steps of at most
     # this many tokens in the backbone or a draft traced per bucket group (and

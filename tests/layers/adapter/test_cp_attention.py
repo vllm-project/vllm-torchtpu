@@ -331,6 +331,77 @@ def test_remote_dma_forward_writes_new_kv_once(
     assert len(kv_writes) == (0 if writes_in_cache_pass else 1)
 
 
+def _xla_forward(monkeypatch, model_tag, events):
+    """forward_with_dcp on XLA's collectives, its passes, gather and merge
+    recorded in `events` (the merge as the dtype its reduce-scatter takes)."""
+
+    def build_op(_name, fn, raw_lse=False):
+        def kernel(_cache, query, *args):
+            scope = fn.keywords["attention_scope"]
+            events.append("cache" if scope == AttentionScope.CACHE_ONLY else "new")
+            return _pass_outputs(query, raw_lse)
+
+        return kernel
+
+    def all_gather(x, dim):
+        events.append("gather")
+        return torch.cat([x, x], dim=dim)
+
+    def merge(out, lse, group, return_lse=False, rs_dtype=None):
+        events.append(("merge", rs_dtype))
+        return out[:, :8], lse[:, :8]
+
+    monkeypatch.setattr(cp_attention.vllm_compilation_backends, "model_tag", model_tag)
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", build_op)
+    monkeypatch.setattr(
+        cp_attention, "get_dcp_group", lambda: SimpleNamespace(all_gather=all_gather)
+    )
+    monkeypatch.setattr(cp_attention, "cp_lse_ag_out_rs", merge)
+    monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
+    metadata = SimpleNamespace(
+        seq_lens=torch.tensor([5, 6], dtype=torch.int32),
+        block_tables=torch.zeros(2, 2, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+        request_distribution=torch.tensor([0, 0, 2], dtype=torch.int32),
+    )
+    query = torch.ones(8, 8, 256, dtype=torch.bfloat16)
+    key = torch.ones(8, 1, 256, dtype=torch.bfloat16)
+    return cp_attention.forward_with_dcp(
+        layer=SimpleNamespace(),
+        query=query,
+        key=key,
+        value=key,
+        kv_cache=torch.empty(1),
+        attn_metadata=metadata,
+        sliding_window=None,
+        sm_scale=0.0625,
+        logits_soft_cap=None,
+        kv_cache_quantized_dtype=None,
+        dcp_world_size=2,
+        dcp_rank=0,
+        kv_layout=KVLayout.SEQ_ALONG_LANE,
+        decode_query_size=4,
+    )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("model_tag", ["backbone", "eagle_head"])
+def test_xla_merge_reduce_scatters_the_backbone_in_its_output_dtype(
+    monkeypatch, model_tag, enabled
+):
+    """TPU_DCP_RS_OUT_PRECISION rounds the backbone's weighted partials to the
+    output dtype before the reduce-scatter; a draft and the flag off keep f32."""
+    monkeypatch.setattr(envs, "TPU_DCP_RS_OUT_PRECISION", enabled, raising=False)
+    events = []
+    output = _xla_forward(monkeypatch, model_tag, events)
+
+    bf16 = enabled and model_tag == "backbone"
+    merges = [e for e in events if isinstance(e, tuple)]
+    assert merges == [("merge", torch.bfloat16 if bf16 else None)]
+    assert output.dtype == torch.bfloat16
+
+
 @pytest.mark.parametrize("model_tag", ["backbone", "eagle_head", "backbone_rp"])
 @pytest.mark.parametrize("can_branch", [True, False])
 def test_remote_dma_dcp_follows_whether_the_trace_can_branch(
