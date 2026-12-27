@@ -520,6 +520,7 @@ def check_layers_sharded_over_dp(model: torch.nn.Module) -> bool:
 
 
 _DP_VOCAB_SAMPLE_OP_ATTR = "_tpu_dp_vocab_sample_op"
+_EP_RANK_BUFFER_ATTR = "_tpu_dp_vocab_ep_rank"
 
 
 class DpVocabSampleOutput(NamedTuple):
@@ -536,7 +537,7 @@ def resolve_dp_vocab_sample_owner(
     model: torch.nn.Module,
 ) -> torch.nn.Module | None:
     """Resolves the passthrough LM-head owner eligible for EP-sharded
-    non-greedy candidate sampling, or ``None`` if ineligible.
+    non-greedy distributed sampling, or ``None`` if ineligible.
 
     Called once during ``load_model()`` so ``build_ep_mesh()`` records the EP
     device placement before compilation cache keys are computed. Every check
@@ -599,26 +600,29 @@ def resolve_dp_vocab_sample_owner(
             build_ep_mesh,
             ep_rank_order,
         )
-        from vllm_torchtpu.layers.core.dp_vocab_sampling import (
-            default_candidates_per_shard,
-        )
 
         mesh = build_ep_mesh(axis_name=EP_AXIS_NAME)
         if mesh is None or ep_rank_order() is None:
             return None
         dp, tp = _groups()
         shard_vocab = int(head.num_embeddings_per_partition)
-        ep_size = int(head.parallel_group.world_size)
-        kc = default_candidates_per_shard(ep_size, shard_vocab)
         sig = (
             dp.world_size,
             tp.world_size,
             processor.org_vocab_size,
             shard_vocab,
-            kc,
         )
         op = _dp_vocab_sample_jax_op(*sig)
         setattr(head, _DP_VOCAB_SAMPLE_OP_ATTR, (sig, op))
+    head.register_buffer(
+        _EP_RANK_BUFFER_ATTR,
+        torch.tensor(
+            head.parallel_group.rank_in_group,
+            dtype=torch.int32,
+            device=head.org_vocab_start_index.device,
+        ),
+        persistent=False,
+    )
     return owner
 
 
@@ -628,9 +632,8 @@ def _dp_vocab_sample_jax_op(
     tp_size: int,
     vocab_size: int,
     shard_vocab: int,
-    kc: int,
 ) -> Any:
-    """Builds and caches the ``pallas.jax_op`` for EP candidate sampling."""
+    """Builds and caches the ``pallas.jax_op`` for EP-sharded sampling."""
     import jax
     from jax.sharding import PartitionSpec as P
     from torch.tpu import pallas
@@ -640,74 +643,53 @@ def _dp_vocab_sample_jax_op(
         build_ep_mesh,
         ep_rank_order,
     )
-    from vllm_torchtpu.layers.core.dp_vocab_sampling import ep_candidate_sample
+    from vllm_torchtpu.layers.core.dp_vocab_sampling import ep_vocab_sample
 
     mesh = build_ep_mesh(axis_name=EP_AXIS_NAME)
     order = ep_rank_order()
-    assert mesh is not None, "EP-sharded candidate sampling requires an EP mesh"
+    assert mesh is not None, "EP-sharded sampling requires an EP mesh"
     run = functools.partial(
-        ep_candidate_sample,
+        ep_vocab_sample,
         mesh=mesh,
         axis_name=EP_AXIS_NAME,
         dp_size=dp_size,
         tp_size=tp_size,
-        vocab_size=vocab_size,
-        kc=kc,
         ep_order=order,
     )
 
     # torch_tpu infers static argnums from annotations: every operand is jax.Array.
     def fn(
         local_logits: jax.Array,
-        all_temps: jax.Array,
+        all_meta: jax.Array,
         vocab_start: jax.Array,
         vocab_end: jax.Array,
-        temperatures: jax.Array,
-        top_k: jax.Array,
-        top_p: jax.Array,
-        row_draft_ids: jax.Array,
-        rng_seed: jax.Array,
+        ep_rank: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-        return run(
-            local_logits,
-            all_temps,
-            vocab_start,
-            vocab_end,
-            temperatures,
-            top_k,
-            top_p,
-            row_draft_ids,
-            rng_seed,
-        )
+        return run(local_logits, all_meta, vocab_start, vocab_end, ep_rank)
 
     spec = P(EP_AXIS_NAME)
     op_name = (
-        f"pallas::dp_vocab_sample_dp{dp_size}_tp{tp_size}"
-        f"_v{vocab_size}_vs{shard_vocab}_k{kc}"
+        f"pallas::dp_vocab_sample_dp{dp_size}_tp{tp_size}_v{vocab_size}_vs{shard_vocab}"
     )
     op = pallas.jax_op(
         op_name,
         fn,
         mesh=mesh,
-        input_partition_specs=(spec,) * 9,
+        input_partition_specs=(spec,) * 5,
         output_partition_specs=(spec,) * 5,
     )
 
     def _fake(
         local_logits: torch.Tensor,
-        all_temps: torch.Tensor,
+        all_meta: torch.Tensor,
         vocab_start: torch.Tensor,
         vocab_end: torch.Tensor,
-        temperatures: torch.Tensor,
-        top_k: torch.Tensor,
-        top_p: torch.Tensor,
-        row_draft_ids: torch.Tensor,
-        rng_seed: torch.Tensor,
+        ep_rank: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        rows = temperatures.shape[1]
-        i32_rows = temperatures.new_empty((1, rows), dtype=torch.int32)
-        f32_rows = temperatures.new_empty((1, rows), dtype=torch.float32)
-        i32_scalar = temperatures.new_empty((1,), dtype=torch.int32)
+        rows = all_meta.shape[1] // dp_size
+        i32_rows = all_meta.new_empty((1, rows), dtype=torch.int32)
+        f32_rows = all_meta.new_empty((1, rows), dtype=torch.float32)
+        i32_scalar = all_meta.new_empty((1,), dtype=torch.int32)
         return (
             i32_rows,
             f32_rows,
@@ -719,14 +701,12 @@ def _dp_vocab_sample_jax_op(
     op.register_fake(_fake)
     logger.info_once(
         "EP-sharded non-greedy sampling armed | dp=%d tp=%d ep=%d vocab=%d "
-        "shard_vocab=%d kc=%d merged_width=%d",
+        "shard_vocab=%d",
         dp_size,
         tp_size,
         dp_size * tp_size,
         vocab_size,
         shard_vocab,
-        kc,
-        dp_size * tp_size * kc,
     )
     return op
 
@@ -810,7 +790,7 @@ def dp_vocab_sample(
     rng_seed: torch.Tensor,
 ) -> DpVocabSampleOutput:
     """Samples tokens and spec-verify probabilities directly from an EP-sharded
-    LM head without gathering full-vocab logits on the fast path."""
+    LM head without gathering full-vocab logits."""
     processor = cast(TpuLogitsProcessor, owner.logits_processor)
     lm_head = cast("VocabParallelEmbedding", owner.lm_head)
     embedding_bias = getattr(lm_head, "bias", None)
@@ -822,18 +802,20 @@ def dp_vocab_sample(
         dp.all_gather(hidden_states, dim=0) if dp.world_size > 1 else hidden_states
     )
     temps_f32 = temperatures.to(torch.float32)
-    all_temps = dp.all_gather(temps_f32, dim=0) if dp.world_size > 1 else temps_f32
+    top_k_i32 = top_k.to(torch.int32)
+    top_p_f32 = top_p.to(torch.float32)
+    drafts_i32 = row_draft_ids.to(torch.int32)
+    seed_i32 = (
+        rng_seed.contiguous().view(torch.int32)
+        if rng_seed.dtype == torch.float32
+        else rng_seed.to(torch.int32)
+    )
     local = processor._apply_head(lm_head, gathered, embedding_bias)
     if processor.soft_cap is not None:
         local = torch.tanh(local / processor.soft_cap) * processor.soft_cap
     if processor.scale != 1.0:
         local = local * processor.scale
 
-    seed_i32 = (
-        rng_seed.view(torch.int32)
-        if rng_seed.dtype == torch.float32
-        else rng_seed.to(torch.int32)
-    )
     if local.device.type != "tpu":
         return _dp_vocab_sample_cpu(
             local,
@@ -842,24 +824,34 @@ def dp_vocab_sample(
             tp.world_size,
             processor.org_vocab_size,
             temps_f32,
-            top_k.to(torch.int32),
-            top_p.to(torch.float32),
-            row_draft_ids.to(torch.int32),
+            top_k_i32,
+            top_p_f32,
+            drafts_i32,
             seed_i32,
         )
 
-    from vllm_torchtpu.layers.core.dp_vocab_sampling import (
-        default_candidates_per_shard,
+    # Pack per-row params and the 2-word DP seed into one [R, 6] int32 gather
+    # so every EP rank receives all DP engines' metadata in one collective.
+    rows = temps_f32.shape[0]
+    meta = torch.stack(
+        [
+            temps_f32.contiguous().view(torch.int32),
+            top_k_i32,
+            top_p_f32.contiguous().view(torch.int32),
+            drafts_i32,
+            seed_i32[0].expand(rows),
+            seed_i32[1].expand(rows),
+        ],
+        dim=-1,
     )
+    all_meta = dp.all_gather(meta, dim=0) if dp.world_size > 1 else meta
 
     shard_vocab = int(local.shape[-1])
-    kc = default_candidates_per_shard(group.world_size, shard_vocab)
     sig = (
         dp.world_size,
         tp.world_size,
         processor.org_vocab_size,
         shard_vocab,
-        kc,
     )
     armed = getattr(lm_head, _DP_VOCAB_SAMPLE_OP_ATTR, None)
     if armed is not None and armed[0] == sig:
@@ -868,17 +860,14 @@ def dp_vocab_sample(
         op = _dp_vocab_sample_jax_op(*sig)
     vocab_start = lm_head.org_vocab_start_index.to(torch.int32)
     vocab_end = lm_head.org_vocab_end_index.to(torch.int32)
-    operands = (
-        local,
-        all_temps,
-        vocab_start,
-        vocab_end,
-        temps_f32,
-        top_k.to(torch.int32),
-        top_p.to(torch.float32),
-        row_draft_ids.to(torch.int32),
-        seed_i32,
-    )
+    ep_rank_buf: Any = getattr(lm_head, _EP_RANK_BUFFER_ATTR, None)
+    if not isinstance(ep_rank_buf, torch.Tensor):
+        raise RuntimeError(
+            "dp_vocab_sample requires lm_head to be armed via "
+            "resolve_dp_vocab_sample_owner() so logical ep_rank is registered."
+        )
+    ep_rank = ep_rank_buf.to(torch.int32)
+    operands = (local, all_meta, vocab_start, vocab_end, ep_rank)
     outs = op(*(t.reshape(1, *t.shape) for t in operands))
     return DpVocabSampleOutput(
         sampled_tokens=outs[0][0],
