@@ -97,7 +97,26 @@ def _logit_of_key(key: jax.Array) -> jax.Array:
     return lax.bitcast_convert_type(lax.shift_left(bits, 16), jnp.float32)
 
 
-def _slab_token(
+def _run_steps(rows: list) -> list:
+    """Advance `_slab_token_steps` generators in lockstep, one stage of every
+    row at a time (each row's ops are unchanged; only their program order
+    interleaves the rows' independent reduction chains), and return their
+    results in order."""
+    results = [None] * len(rows)
+    live = list(enumerate(rows))
+    while live:
+        nxt = []
+        for i, gen in live:
+            try:
+                next(gen)
+                nxt.append((i, gen))
+            except StopIteration as stop:
+                results[i] = stop.value
+        live = nxt
+    return results
+
+
+def _slab_token_steps(
     r,
     params_ref,
     draft_ref,
@@ -111,7 +130,8 @@ def _slab_token(
     logit_search=False,
     gather_draft=False,
 ):
-    """Row ``r``'s token ``[1, 1]``: the row is a dense ``[G, W]`` slab.
+    """Row ``r``'s token ``[1, 1]``: the row is a dense ``[G, W]`` slab. A
+    generator that yields after each full-slab reduction (`_run_steps`).
 
     With ``full`` (TPU_SPEC_FULL_VERIFY_KERNEL) also the row's argmax and the
     accept test's p(draft) under the top-p distribution (draft -1 reads id 0,
@@ -131,6 +151,7 @@ def _slab_token(
         x = jnp.where(valid, x, -jnp.inf)
     x_max = _full(x, jnp.max)
     argmax = _full(jnp.where(x == x_max, ids, _BIG), jnp.min)
+    yield
     denom = temperature + TEMPERATURE_EPS
 
     def prob(logit):
@@ -138,6 +159,7 @@ def _slab_token(
 
     e = prob(x)
     e_sum = _full(e, jnp.sum)
+    yield
     p = e / e_sum
     if logit_search:
 
@@ -151,6 +173,7 @@ def _slab_token(
             mid = key | (1 << bit)
             mass = _full(jnp.where(p >= threshold_of(mid), p, 0.0), jnp.sum)
             key = jnp.where(mass < top_p, key, mid)
+            yield
         threshold = jnp.where(top_p < 1.0, threshold_of(key), -1.0)
     else:
         # The largest float32 threshold whose mass at or above stays >= top_p.
@@ -160,11 +183,13 @@ def _slab_token(
             t = lax.bitcast_convert_type(mid, jnp.float32)
             mass = _full(jnp.where(p >= t, p, 0.0), jnp.sum)
             bits = jnp.where(mass < top_p, bits, mid)
+            yield
         threshold = jnp.where(
             top_p < 1.0, lax.bitcast_convert_type(bits, jnp.float32), -1.0
         )
     kept = jnp.where(p >= threshold, e, 0.0)
     kept_sum = _full(kept, jnp.sum)
+    yield
     q = jnp.where(ids == draft, 0.0, kept / kept_sum)
     u = uniform_from_key(ids, u_ref[r]) if keyed else u_ref[r]
     u = jnp.clip(u, _TINY, 1.0 - _EPS)
@@ -174,6 +199,7 @@ def _slab_token(
     token = _full(jnp.where(score == _full(score, jnp.max), ids, _BIG), jnp.min)
     sampled = (temperature != 0.0) & (_full(q, jnp.max) > 0.0)
     result = jnp.where(sampled, token, argmax)
+    yield
     if not full:
         return result
     safe = jnp.maximum(draft, 0)
@@ -237,8 +263,9 @@ def _kernel(
     u row ``row0 + r`` goes to out sublane ``r``); 0 in the served call.
 
     With ``skip_pad`` (TPU_SAMPLER_TOP_P_SKIP_PAD) a row whose top_p is
-    `PAD_TOP_P` runs nothing and keeps token 0; the other rows run the very
-    ops of the default path and store their token to their own sublane."""
+    `PAD_TOP_P` keeps token 0 (a call of such rows only runs nothing); the
+    other rows run the very ops of the default path and store their token to
+    their own sublane."""
     sub = lax.broadcasted_iota(jnp.int32, shape, 0)
     col = lax.broadcasted_iota(jnp.int32, shape, 1)
     ids = sub * width + col
@@ -248,8 +275,8 @@ def _kernel(
     valid = None
     if width != shape[1] or vocab != shape[0] * width:
         valid = (col < width) & (ids < vocab)
-    token = functools.partial(
-        _slab_token,
+    steps = functools.partial(
+        _slab_token_steps,
         params_ref=params_ref,
         draft_ref=draft_ref,
         logits_ref=logits_ref,
@@ -262,24 +289,31 @@ def _kernel(
         gather_draft=gather_draft,
     )
 
-    def lanes(r):
-        result = token(row0 + r)
+    def lanes(result):
         return _full_lanes(result) if full else jnp.broadcast_to(result, (1, 128))
 
-    if skip_pad:
-        out_ref[...] = jnp.zeros((ROWS, 128), jnp.int32)
-        for r in range(rows):
+    def run():
+        # Every row's ops are its own; running the rows in lockstep (one
+        # program region, their stages interleaved) overlaps their serial
+        # full-slab reductions.
+        results = _run_steps([steps(row0 + r) for r in range(rows)])
+        sublane = lax.broadcasted_iota(jnp.int32, (ROWS, 128), 0)
+        out = jnp.zeros((ROWS, 128), jnp.int32)
+        for r, result in enumerate(results):
+            keep = sublane == r
+            if skip_pad:
+                keep = keep & (params_ref[1, row0 + r] < _PAD_TEST)
+            out = jnp.where(keep, jnp.broadcast_to(lanes(result), (ROWS, 128)), out)
+        out_ref[...] = out
 
-            @pl.when(params_ref[1, row0 + r] < _PAD_TEST)
-            def _(r=r):
-                out_ref[pl.ds(r, 1), :] = lanes(r)
-
+    if not skip_pad:
+        run()
         return
-    sublane = lax.broadcasted_iota(jnp.int32, (ROWS, 128), 0)
-    out = jnp.zeros((ROWS, 128), jnp.int32)
-    for r in range(rows):
-        out = jnp.where(sublane == r, jnp.broadcast_to(lanes(r), (ROWS, 128)), out)
-    out_ref[...] = out
+    # A call of padding rows only runs nothing; a padding row in a live call
+    # runs with the others and keeps token 0.
+    out_ref[...] = jnp.zeros((ROWS, 128), jnp.int32)
+    live = [params_ref[1, row0 + r] < _PAD_TEST for r in range(rows)]
+    pl.when(functools.reduce(jnp.logical_or, live))(run)
 
 
 def supports(rows: int, vocab: int) -> bool:
@@ -416,13 +450,14 @@ def top_p_rows(
     for the shards side by side, columns past it padding; ids at or past
     ``vocab`` (default ``G * row_width``) are padding too. ``params`` f32
     ``[2, rows]``: temperature (0: greedy) and top_p (>= 1: no top-p;
-    `PAD_TOP_P` with ``skip_pad``: a padding row, not computed, token 0);
+    `PAD_TOP_P` with ``skip_pad``: a padding row, token 0; a call of such
+    rows only computes nothing);
     ``draft`` int32 ``[rows]``: the rejected draft to exclude (-1: none).
     Returns int32 ``[8, 128]``, row r's token in sublane r. With ``full``
     (TPU_SPEC_FULL_VERIFY_KERNEL) row r's sublane holds the token in lane 0,
     the argmax in lane 1 and p(draft)'s float32 bits in lane 2.
     ``logit_search`` (bf16 logits) and ``gather_draft`` (``full``, dense rows):
-    the same outputs bit for bit, fewer passes (`_slab_token`)
+    the same outputs bit for bit, fewer passes (`_slab_token_steps`)
     (TPU_SAMPLER_TOPP_LOGIT_SEARCH)."""
     rows, groups, lanes = logits.shape
     if lanes % 128 or not supports(rows, groups * lanes):

@@ -1993,8 +1993,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_DRAFT_KV_WRITE_PAGE_IN_BOUNDS", default=False
     ),
     # TPU_SAMPLER_TOP_P_KERNEL: padding request rows (top_p PAD_TOP_P = 2.0,
-    # set only for padding) skip the kernel's per-row work; their tokens
-    # are never read. Real rows unchanged bit for bit.
+    # set only for padding) keep token 0, and a kernel call of padding rows
+    # only skips its work; their tokens are never read. Real rows unchanged
+    # bit for bit.
     "TPU_SAMPLER_TOP_P_SKIP_PAD": env_bool(
         "TPU_SAMPLER_TOP_P_SKIP_PAD", default=False
     ),
