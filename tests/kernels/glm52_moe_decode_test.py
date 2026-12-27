@@ -22,16 +22,24 @@ from vllm_torchtpu.kernels.experimental.glm52_moe.decode import decode
 from vllm_torchtpu.kernels.experimental.glm52_moe.kernel import (
     FusedMoEBlockConfig,
     fused_ep_moe_v2,
+    ref_moe,
 )
 
 
 @pytest.mark.tpu_test
 @pytest.mark.multichip
 @pytest.mark.parametrize(
-    ("rows", "tile", "block_k"),
-    [(8, 32, None), (16, 56, None), (24, 40, None), (24, 40, 128)],
+    ("rows", "tile", "block_k", "packed_w13_scale"),
+    [
+        (8, 32, None, False),
+        (16, 64, None, True),
+        (24, 64, None, True),
+        (24, 40, 128, False),
+    ],
 )
-def test_hot_expert_prefetch_matches_independent_loads(rows, tile, block_k):
+def test_hot_expert_prefetch_matches_independent_loads(
+    rows, tile, block_k, packed_w13_scale
+):
     ep, experts, hidden, inter = 4, 16, 512, 2048
     devices = jax.devices()
     if devices[0].platform != "tpu" or len(devices) < ep:
@@ -67,6 +75,12 @@ def test_hot_expert_prefetch_matches_independent_loads(rows, tile, block_k):
     gate_scale = scales(hidden, inter)
     up_scale = scales(hidden, inter)
     down_scale = scales(inter, hidden)
+    w1_scale = (
+        jnp.concatenate([gate_scale, up_scale], axis=-1)
+        if packed_w13_scale
+        else gate_scale
+    )
+    w3_scale = None if packed_w13_scale else up_scale
     config = FusedMoEBlockConfig(bt=rows, bf=1024, bts=tile, btc=tile, bse=512)
 
     def run(mode):
@@ -81,9 +95,9 @@ def test_hot_expert_prefetch_matches_independent_loads(rows, tile, block_k):
             8,
             rank=jnp.arange(ep, dtype=jnp.int32)[:, None],
             quant_block_k=block_k,
-            w1_scale=gate_scale,
+            w1_scale=w1_scale,
             w2_scale=down_scale,
-            w3_scale=up_scale,
+            w3_scale=w3_scale,
             enable_act_quant=True,
             direct_scaled_dot=True,
             dp_axis_name="ep",
@@ -96,6 +110,57 @@ def test_hot_expert_prefetch_matches_independent_loads(rows, tile, block_k):
     assert np.isfinite(actual).all() and np.any(actual)
     np.testing.assert_array_equal(actual[-1], 0)
     np.testing.assert_array_equal(actual, ref)
+
+    if block_k is None:
+        if packed_w13_scale:
+            # Packed w13_scale (w3_scale=None) and 2-D tokens must match split
+            # gate/up scales and 3-D packed tokens bit-for-bit.
+            split_out = np.asarray(
+                fused_ep_moe_v2(
+                    mesh,
+                    x.reshape(-1, 2, hidden // 2),
+                    w13,
+                    w2,
+                    None,
+                    weights,
+                    jnp.asarray(ids),
+                    8,
+                    rank=jnp.arange(ep, dtype=jnp.int32)[:, None],
+                    quant_block_k=None,
+                    w1_scale=gate_scale,
+                    w2_scale=down_scale,
+                    w3_scale=up_scale,
+                    enable_act_quant=True,
+                    direct_scaled_dot=True,
+                    dp_axis_name="ep",
+                    block_config=config,
+                    cross_expert_prefetch_mode="full",
+                )
+            )
+            np.testing.assert_array_equal(actual, split_out)
+        ref_fp32 = np.asarray(
+            ref_moe(
+                x,
+                w13[:, :, :inter],
+                w2,
+                w13[:, :, inter:],
+                weights,
+                jnp.asarray(ids),
+                8,
+                w1_scale=gate_scale,
+                w2_scale=down_scale,
+                w3_scale=up_scale,
+            ),
+            dtype=np.float32,
+        )
+        act_f32 = actual.astype(np.float32)
+        cos = float(
+            np.dot(act_f32.ravel(), ref_fp32.ravel())
+            / (np.linalg.norm(act_f32) * np.linalg.norm(ref_fp32) + 1e-12)
+        )
+        # At H=512, enable_act_quant=True embeds the per-token f32 scale into
+        # the last 4 FP8 columns (~0.8% of H) plus FP8 rounding => cos ~ 0.991+.
+        assert cos > 0.985, f"cosine vs FP32 ref_moe too low: {cos}"
 
 
 @pytest.mark.tpu_test
