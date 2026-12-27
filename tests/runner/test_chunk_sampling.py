@@ -64,6 +64,11 @@ def _runner(*, all_greedy: bool = True, spec_k: int | None = None) -> SimpleName
             torch.full((logits.shape[0], 1), 2, dtype=torch.int32),
             torch.ones((logits.shape[0], 1)),
         ),
+        _build_spec_row_sampling_params=lambda _start, _end, _md, rows, device: (
+            torch.full((rows,), 0.7, device=device),
+            torch.full((rows,), 2, dtype=torch.int32, device=device),
+            torch.ones((rows,), device=device),
+        ),
     )
     for fn in (
         TPUModelRunner._sample_chunk_logits,
@@ -211,8 +216,10 @@ def test_spec_verify_chunk_accepts_drafts_and_samples_the_bonus(mode: str) -> No
     )
 
     assert out[0].tolist() == [30, 31, 32]
-    # Only an all-greedy chunk on the full logits takes the fused verify prelude.
-    expected_preludes = {"greedy": (1, 0), "top_tokens": (0, 0), "random": (0, 1)}
+    # An all-greedy chunk on full logits takes the fused greedy prelude; a
+    # plain random verify chunk without grammar/min_tokens/processors takes
+    # RejectionSampler.forward_fused_logits directly on raw logits (no gather).
+    expected_preludes = {"greedy": (1, 0), "top_tokens": (0, 0), "random": (0, 0)}
     assert (fused.call_count, gathered.call_count) == expected_preludes[mode]
 
 

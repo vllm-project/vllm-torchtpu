@@ -254,6 +254,7 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
         "_greedy_rejection_sample_with_segment",
         "_greedy_rejection_sample_from_argmax",
         "_random_rejection_sample_with_segment",
+        "_random_rejection_sample_fused_logits",
     ):
         sampler_graphs[name] = []
         monkeypatch.setattr(
@@ -344,6 +345,10 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
     expected_variants = len(random_sampler_variants(2 if optional_paths else 0))
     assert (
         len(sampler_graphs["_random_rejection_sample_with_segment"])
+        == shapes * expected_variants
+    )
+    assert (
+        len(sampler_graphs["_random_rejection_sample_fused_logits"])
         == shapes * expected_variants
     )
     # The optional paths ran only when enabled.
