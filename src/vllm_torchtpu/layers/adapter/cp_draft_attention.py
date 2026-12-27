@@ -853,11 +853,18 @@ def _attend_step(
     sem,
     q_sem,
     o_sem,
+    *,
+    in_vmem: bool = False,
+    phase: str = "step",
 ):
     """Grid step ``g`` of `attend_pages`' kernel: requests ``g * group`` on,
     their LSE rows at ``lse_ref[lse_base:]``. The served kernel runs it as its
     grid (``g = program_id``, its LSE block); `attend_in_parent` in a loop of
-    another kernel, ``q_hbm`` / ``o_hbm`` then possibly that kernel's VMEM."""
+    another kernel. ``in_vmem``: ``q_hbm`` / ``o_hbm`` are VMEM and every
+    request has ``q_block`` rows, so the step reads its query rows and writes
+    its output rows in place (no row copies, ``q_buf`` / ``o_buf`` unused).
+    ``phase``: "step"; "prologue" only starts step 0's fetches; "steps"
+    leaves them out (a "prologue" ran)."""
     num_heads, head_dim, num_reqs, num_cols = (
         geo.num_heads,
         geo.head_dim,
@@ -932,6 +939,8 @@ def _attend_step(
             )
             for c in range(num_cols)
         ]
+        if in_vmem:
+            return [(live, pages)]
         # A full block is one copy; a shorter request copies its rows one
         # by one (rows past its tokens stay stale and are masked).
         full = qlen_ref[req] == q_block
@@ -965,10 +974,15 @@ def _attend_step(
     def fetch(req):
         run(copies(req, islot(req)), "start")
 
-    @pl.when(g == 0)
-    def _():
+    def prologue():
         for req in range(min(nbuf - 1, num_steps) * group):
             fetch(req)
+
+    if phase == "prologue":
+        prologue()
+        return
+    if phase == "step":
+        pl.when(g == 0)(prologue)
 
     @pl.when(g + nbuf - 1 < num_steps)
     def _():
@@ -979,6 +993,8 @@ def _attend_step(
         run(copies(req, islot(req)), "wait")
 
     def rows_out(req, src):
+        if in_vmem:
+            return []
         valid = req < num_reqs
         req = jnp.minimum(req, num_reqs - 1)
         full = qlen_ref[req] == q_block
@@ -1002,6 +1018,19 @@ def _attend_step(
     def _():
         for req in step_reqs:
             run(rows_out(req - 2 * group, oslot(req)), "wait")
+
+    def put_rows(req, out):
+        """Request ``req``'s output rows: into its slot of ``o_buf`` (copied
+        out by `rows_out`), or in place."""
+        if not in_vmem:
+            o_buf[oslot(req)] = out.astype(o_buf.dtype)
+            return
+
+        # A step past the last request has no rows.
+        @pl.when(req < num_reqs)
+        def _():
+            start = qstart_ref[jnp.minimum(req, num_reqs - 1)]
+            o_hbm[pl.ds(start, q_block)] = out.astype(o_hbm.dtype)
 
     # Per half, a page row's position past its page's first block start
     # (`page_key_positions`): the same for every page.
@@ -1075,7 +1104,8 @@ def _attend_step(
         # (token-head h's K and V at 2h, 2h + 1), lowest bits first.
         kv_u32 = buf.at[islot(r)].bitcast(jnp.uint32).reshape(keys, width)[...]
         # [Q, H, D] -> [Q * H, D]: row q * H + h is token q, head h.
-        qv = q_buf[islot(r)].reshape(rows, head_dim).astype(mxu_dtype)
+        qv = q_hbm[pl.ds(qstart_ref[r], q_block)] if in_vmem else q_buf[islot(r)]
+        qv = qv.reshape(rows, head_dim).astype(mxu_dtype)
 
         def key_positions(index, half):
             """Global position of half `half` of each word row ``index``."""
@@ -1173,7 +1203,7 @@ def _attend_step(
         )
         out = out * (v_mult / safe)
         out = out.reshape(q_block, num_heads, head_dim)
-        o_buf[oslot(r)] = out.astype(o_buf.dtype)
+        put_rows(r, out)
         lse = jnp.where(denom > 0, m_safe + jnp.log(safe), _NEG_INF)
         # Moves the [rows, 1] column to a [1, rows] row (sublanes to lanes).
         diag = jax.lax.broadcasted_iota(
@@ -1187,7 +1217,7 @@ def _attend_step(
             )
 
     def no_attend(j):
-        o_buf[oslot(step_reqs[j])] = jnp.zeros(o_buf.shape[1:], o_buf.dtype)
+        put_rows(step_reqs[j], jnp.zeros(o_buf.shape[1:], o_buf.dtype))
 
     work = no_attend if "x_noattend" in opt else attend
 
@@ -1205,7 +1235,7 @@ def _attend_step(
             every = every & tail_only(jnp.minimum(req, num_reqs - 1))
 
     def idle(j):
-        o_buf[oslot(step_reqs[j])] = jnp.zeros(o_buf.shape[1:], o_buf.dtype)
+        put_rows(step_reqs[j], jnp.zeros(o_buf.shape[1:], o_buf.dtype))
         lse_ref[lse_base + j] = jnp.full(lse_ref.shape[1:], _NEG_INF, lse_ref.dtype)
 
     def attend_live(j):
@@ -1244,17 +1274,33 @@ def _attend_step(
             run(rows_out(req, oslot(req)), "wait")
 
 
-def attend_in_parent(geo: AttendGeom, scalars, q_ref, kv_hbm, o_ref, lse_ref, scratch):
+def attend_in_parent(
+    geo: AttendGeom,
+    scalars,
+    q_ref,
+    kv_hbm,
+    o_ref,
+    lse_ref,
+    scratch,
+    *,
+    in_vmem: bool = False,
+    phase: str = "step",
+):
     """`attend_pages` inside another kernel: its grid steps as a loop. The
     five ``scalars`` refs as `attend_pages` takes them (SMEM); ``q_ref`` /
     ``o_ref [T, H, D]`` and ``lse_ref`` f32 ``[num_steps * group, 1, Q * H]``
     (request r's LSEs at row r, `attend_pages` ``native_lse``) may be VMEM;
-    ``scratch`` = `attend_scratch`. The same arithmetic per request."""
+    ``scratch`` = `attend_scratch`. The same arithmetic per request.
+    ``in_vmem`` / ``phase`` as `_attend_step`: "prologue" starts the first
+    fetches (so they fly while the caller does other work), "steps" the
+    loop after it."""
+    args = (*scalars, q_ref, kv_hbm, o_ref, lse_ref, *scratch)
+    if phase == "prologue":
+        _attend_step(geo, 0, 0, *args, in_vmem=in_vmem, phase=phase)
+        return
 
     def step(g, carry):
-        _attend_step(
-            geo, g, g * geo.group, *scalars, q_ref, kv_hbm, o_ref, lse_ref, *scratch
-        )
+        _attend_step(geo, g, g * geo.group, *args, in_vmem=in_vmem, phase=phase)
         return carry
 
     jax.lax.fori_loop(0, geo.num_steps, step, 0)
@@ -1494,6 +1540,7 @@ def attend_merge_block(
         v_scale,
         cache_dtype,
         barrier=False,
+        send_rows=True,
     )
     att_scratch = attend_scratch(geo)
     gather = q_all is None
@@ -1507,6 +1554,19 @@ def attend_merge_block(
         o_ref, out_v, lse_v, qall_v, sem = rest[:5]
         scratch = rest[5:]
         peer, rank = meta_ref[0], meta_ref[1]
+        # The first pages fly while the queries cross (in_vmem copies no
+        # query rows).
+        attend_in_parent(
+            geo,
+            scalars,
+            qall_v if gather else qall_in,
+            kv_hbm,
+            out_v,
+            lse_v,
+            scratch[: len(att_scratch)],
+            in_vmem=True,
+            phase="prologue",
+        )
         # The peer is in this call: its scratch is live for the remote copies.
         barrier = pltpu.get_barrier_semaphore()
         pl.semaphore_signal(barrier, inc=1, device_id=(peer,), device_id_type=_MESH)
@@ -1537,6 +1597,8 @@ def attend_merge_block(
             out_v,
             lse_v,
             scratch[: len(att_scratch)],
+            in_vmem=True,
+            phase="steps",
         )
         if gather:
             remote.wait_send()
@@ -2232,11 +2294,7 @@ def forward_with_dcp(
     from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
 
     del dcp, kv_head_replicas  # shared layer args (the cache spec uses them)
-    if (
-        pair_meta is not None
-        and "attend_merge" in ops
-        and _attend_merge_fits(query)
-    ):
+    if pair_meta is not None and "attend_merge" in ops and _attend_merge_fits(query):
         return ops["attend_merge"](
             query.contiguous(),
             kv_cache,
@@ -2874,20 +2932,23 @@ def arm_attend_merge(model: torch.nn.Module) -> int:
     try:
         for (key, akey), layer in sorted(configs.items(), key=lambda kv: repr(kv[0])):
             op = _attend_merge_op(armed.mesh, key, akey)
-            passed = all(
-                _selftest_attend_merge(op, layer, meta, head_group, gen, reqs)
-                for reqs in (2, (max_rows - 2) // q_block)
-            )
+            try:
+                passed = all(
+                    _selftest_attend_merge(op, layer, meta, head_group, gen, reqs)
+                    for reqs in (2, (max_rows - 2) // q_block)
+                )
+            except Exception as e:  # noqa: BLE001 - every rank raises below
+                passed = repr(e)
             results.append(passed)
             built[(key, akey)] = op
     finally:
         faulthandler.cancel_dump_traceback_later()
     seen = [None] * tp.world_size
     torch.distributed.all_gather_object(seen, results, group=tp.cpu_group)
-    if not all(r for rank in seen for r in rank):
+    if not all(r is True for rank in seen for r in rank):
         raise RuntimeError(
-            "TPU_DRAFT_ATTEND_MERGE: the fused draft attention differs from the "
-            f"ops it replaces (self-test per configuration and rank: {seen})"
+            "TPU_DRAFT_ATTEND_MERGE: the fused draft attention failed or differs "
+            f"from the ops it replaces (self-test per configuration and rank: {seen})"
         )
     for layer in layers:
         op = built[(_block_key(layer), _attend_merge_key(layer))]
