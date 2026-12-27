@@ -319,6 +319,8 @@ def test_sp_sharded_attention_input_projections_match_tp(monkeypatch, has_source
             q_lora_rank=q_lora,
             _sp_sharded_input=sp_sharded,
             _fused_preprocess=False,
+            _csa2=False,
+            _pin_indexer_weights_hbm=False,
             _ced_global_from_encoder=False,
             _all_indices_fit=False,
             compressor=(
@@ -340,6 +342,9 @@ def test_sp_sharded_attention_input_projections_match_tp(monkeypatch, has_source
             _prepare_and_attn_fn=fake_prepare,
             _o_proj=lambda o, pos: o.reshape(pos.shape[0], -1),
             captured=captured,
+        )
+        attn._project_indexer_weights = (
+            v2_attn.DeepseekV41Attention._project_indexer_weights.__get__(attn)
         )
         attn._run_parallel_input_projections = (
             v2_attn.DeepseekV41Attention._run_parallel_input_projections.__get__(attn)
