@@ -12792,8 +12792,59 @@ class TPURaidenConnectorWorker:
             for source_req_id, uuid in keys:
                 pool.submit(_release_one, source_req_id, uuid)
             return
+        if self._stage3_release_lane():
+            # Explicit stage3_release_lane (Wave 8 Decode): release-only
+            # cancels ride a dedicated thread instead of queuing ahead of
+            # claims on the submit workers.
+            self._stage3_release_queue_put(_release)
+            return
         self._stage3_submit_queue.put(_release)
         self._ensure_stage3_submit_workers()
+
+    def _stage3_release_lane(self) -> bool:
+        """Whether release-only cancels ride a release thread of their own
+        (explicit stage3_release_lane) instead of the submit workers that run
+        claims."""
+        lane = self.__dict__.get("_stage3_release_lane_on")
+        if lane is None:
+            config = getattr(self, "vllm_config", None)
+            extra = (
+                raiden_connector_extra_config(config) if config is not None else None
+            )
+            explicit = bool(extra) and extra.get("stage3_release_lane") is True
+            lane = config is not None and explicit
+            self._stage3_release_lane_on = lane
+        return lane
+
+    def _stage3_release_queue_put(self, task: Any) -> None:
+        release_queue = self.__dict__.get("_stage3_release_queue")
+        if release_queue is None:
+            release_queue = queue.Queue()
+            self._stage3_release_queue = release_queue
+        release_queue.put(task)
+        self._ensure_stage3_release_worker()
+
+    def _ensure_stage3_release_worker(self) -> None:
+        if self.__dict__.get("_stage3_release_thread") is not None:
+            return
+        thread = threading.Thread(
+            target=self._stage3_release_worker_loop,
+            name=f"raiden-stage3-release-r{self.tp_rank}",
+            daemon=True,
+        )
+        thread.start()
+        self._stage3_release_thread = thread
+
+    def _stage3_release_worker_loop(self) -> None:
+        release_queue = self._stage3_release_queue
+        while True:
+            task = release_queue.get()
+            try:
+                task()
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.warning("Stage-3 release-only task failed: %s", exc)
+            finally:
+                release_queue.task_done()
 
     def _stage3_cancel_executor(self) -> Any:
         pool = getattr(self, "_stage3_cancel_pool", None)

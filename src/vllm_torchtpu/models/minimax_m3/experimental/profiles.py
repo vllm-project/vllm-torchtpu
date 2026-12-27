@@ -2255,6 +2255,14 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w3"] = _derive(
         "pt16": "off",
     },
 )
+# Wave 8 Decode profile (built on GSM8K-certified 96.66%/0-garbles s18c2-v12-w3):
+#   - staging_fused_unpack=on: bit-exact Pallas fused Stage-3 packed-row unpack.
+PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
+    "agentx-disagg-decode-s18c2-v12-w3",
+    {
+        "staging_fused_unpack": "on",
+    },
+)
 PROFILES["agentx-disagg-decode-s18c2-dk-lc"] = _derive(
     "agentx-disagg-decode-s18c2-dk",
     {"dcp_fused_comms": "1-512", "nvfp4_dense": "on", "nvfp4_dense_max_rows": "256"},
@@ -2466,6 +2474,16 @@ PROFILES["agentx-disagg-prefill-r25c-spnorm"] = {
 PROFILES["agentx-disagg-prefill-r25d-spquant"] = {
     **PROFILES["agentx-disagg-prefill-r24b-fp8idx-dw1024-rw8"],
     "sp_quant_pallas": ("2k",),
+}
+# Wave 8 PP8 Prefill profile (built on GSM8K-certified 96.66%/0-garbles r25d-spquant):
+#   - msa_prefill_pairs_unpack_hoist=on: bit-exact hoisting of int4 K^T / V bf16
+#     unpack from per-block to per-page in #1 PP8 operator msa_prefill_pairs.
+#   - pp_stage3_pull_chunk_tokens=8192: halves Stage-3 chunk count and Decode
+#     submit-queue RPCs per request (4096 -> 8192 tokens/chunk).
+PROFILES["agentx-disagg-prefill-r25e-pp8-opt"] = {
+    **PROFILES["agentx-disagg-prefill-r25d-spquant"],
+    "msa_prefill_pairs_unpack_hoist": ("on",),
+    "pp_stage3_pull_chunk_tokens": ("8192",),
 }
 PROFILES["agentx-disagg-decode-ddp3-opt-r23c-fast"] = {
     **PROFILES["agentx-disagg-decode-ddp3-opt-r23b-qkvogated48"],
