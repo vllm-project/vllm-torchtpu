@@ -214,16 +214,27 @@ def apply_top_k_top_p(
     top_k: torch.Tensor,
     top_p: torch.Tensor,
     topk_candidates: int = 0,
+    *,
+    apply_top_k: bool = True,
+    apply_top_p: bool = True,
 ) -> torch.Tensor:
+    if not apply_top_k and not apply_top_p:
+        return logits
     if topk_candidates > 0:
-        return apply_top_k_top_p_candidates(logits, top_k, top_p, topk_candidates)
-    should_apply_topk = (top_k > 0).expand(-1, logits.shape[-1])
-    topk_masked = topk_mask(logits, top_k, MASKED_LOGIT_VALUE)
-    masked_logits = torch.where(should_apply_topk, topk_masked, logits)
+        return apply_top_k_top_p_candidates(
+            logits, top_k, top_p, topk_candidates, apply_top_p=apply_top_p
+        )
+    masked_logits = logits
+    if apply_top_k:
+        should_apply_topk = (top_k > 0).expand(-1, logits.shape[-1])
+        topk_masked = topk_mask(logits, top_k, MASKED_LOGIT_VALUE)
+        masked_logits = torch.where(should_apply_topk, topk_masked, logits)
 
-    should_apply_topp = (top_p < 1.0).expand(-1, masked_logits.shape[-1])
-    topp_masked = topp_mask(masked_logits, top_p, MASKED_LOGIT_VALUE)
-    return torch.where(should_apply_topp, topp_masked, masked_logits)
+    if apply_top_p:
+        should_apply_topp = (top_p < 1.0).expand(-1, masked_logits.shape[-1])
+        topp_masked = topp_mask(masked_logits, top_p, MASKED_LOGIT_VALUE)
+        masked_logits = torch.where(should_apply_topp, topp_masked, masked_logits)
+    return masked_logits
 
 
 def apply_top_k_top_p_candidates(
@@ -231,6 +242,8 @@ def apply_top_k_top_p_candidates(
     top_k: torch.Tensor,
     top_p: torch.Tensor,
     num_blocks: int,
+    *,
+    apply_top_p: bool = True,
 ) -> torch.Tensor:
     """Applies top-k then top-p using only the blocks with the largest maxima.
 
@@ -248,6 +261,7 @@ def apply_top_k_top_p_candidates(
       top_k: [batch, 1] integer.
       top_p: [batch, 1] float.
       num_blocks: Candidate blocks, at most vocab_size // CANDIDATE_BLOCK.
+      apply_top_p: Whether any request sets top_p < 1.0.
 
     Returns:
       Masked logits. [batch, vocab_size]
@@ -276,7 +290,10 @@ def apply_top_k_top_p_candidates(
     candidates = torch.where(
         candidates != floor, candidates, torch.full_like(candidates, float("-inf"))
     )
-    kept = apply_top_k_top_p(candidates, top_k, top_p) > MASKED_LOGIT_VALUE
+    kept = (
+        apply_top_k_top_p(candidates, top_k, top_p, apply_top_p=apply_top_p)
+        > MASKED_LOGIT_VALUE
+    )
     inf = torch.full_like(candidates, float("inf"))
     cutoff = torch.where(kept, candidates, inf).amin(dim=-1, keepdim=True)
     masked = torch.where(
@@ -314,27 +331,38 @@ def select_topk_candidates(
     return num_blocks
 
 
-def should_apply_top_k_top_p(no_top_k: bool, no_top_p: bool) -> bool:
-    """False when no request sets top-k or top-p.
+def top_k_top_p_flags(no_top_k: bool, no_top_p: bool) -> tuple[bool, bool]:
+    """Returns ``(apply_top_k, apply_top_p)`` for the running requests.
 
-    Skipping `apply_top_k_top_p` is then bit-exact: every row reaches the
-    sampler with top_k == 0 and top_p == 1.0, where its `torch.where` calls
-    return the unmasked logits unchanged.
+    Splitting the two switches lets top-p-only steps (``top_k=-1, top_p<1``)
+    skip ``topk_mask``'s 32 full-vocab reductions, and top-k-only steps skip
+    ``topp_mask``, while keeping bit-exact output.
     """
+    return (not no_top_k, not no_top_p)
+
+
+def should_apply_top_k_top_p(no_top_k: bool, no_top_p: bool) -> bool:
+    """False when no request sets top-k or top-p."""
     return not (no_top_k and no_top_p)
 
 
-def random_sampler_variants(num_blocks: int) -> list[tuple[int, bool]]:
-    """The (topk_candidates, apply_topk_topp) graphs of the random sampling
-    path, for `num_blocks` from `topk_candidate_blocks`.
+def random_sampler_variants(num_blocks: int) -> list[tuple[int, bool, bool]]:
+    """The ``(topk_candidates, apply_top_k, apply_top_p)`` graphs of the random
+    sampling path, for ``num_blocks`` from ``topk_candidate_blocks``.
 
-    `select_topk_candidates` and `should_apply_top_k_top_p` pick one of them
-    per step, and the runner's precompiles warm each one. Candidates need
-    top-k on every row, so they never run without top-k/top-p.
+    ``select_topk_candidates`` and ``top_k_top_p_flags`` pick one of them per
+    step, and the runner's precompiles warm each one. Candidates require
+    ``top_k`` on every row, so they only run with ``apply_top_k=True``.
     """
-    variants = [(0, True), (0, False)]
+    variants = [
+        (0, True, True),
+        (0, False, True),
+        (0, True, False),
+        (0, False, False),
+    ]
     if num_blocks:
-        variants.append((num_blocks, True))
+        variants.append((num_blocks, True, True))
+        variants.append((num_blocks, True, False))
     return variants
 
 

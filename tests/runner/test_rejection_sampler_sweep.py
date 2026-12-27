@@ -37,15 +37,15 @@ K = 3
 
 class _Sampler:
     """Records the (num_tokens, num_reqs) of each warmup call, read off the
-    tensors the sweep built for it, and the (topk_candidates,
-    apply_topk_topp) of each non-greedy one, with the shape and dtype of
+    tensors the sweep built for it, and the (topk_candidates, apply_top_k,
+    apply_top_p) of each non-greedy one, with the shape and dtype of
     its draft_probs (None without)."""
 
     synthetic_mode = False
 
     def __init__(self):
         self.calls: list[tuple[int, int]] = []
-        self.variants: list[tuple[int, bool]] = []
+        self.variants: list[tuple[int, bool, bool]] = []
         self.draft_probs: list[
             tuple[int, tuple[tuple[int, ...], torch.dtype] | None]
         ] = []
@@ -54,7 +54,11 @@ class _Sampler:
         self.calls.append((draft_token_ids.shape[0], num_draft_tokens.shape[0]))
         if kwargs.get("do_sampling"):
             self.variants.append(
-                (kwargs.get("topk_candidates", 0), kwargs.get("apply_topk_topp", True))
+                (
+                    kwargs.get("topk_candidates", 0),
+                    kwargs.get("apply_top_k", True),
+                    kwargs.get("apply_top_p", True),
+                )
             )
             q = kwargs.get("draft_probs")
             self.draft_probs.append(
@@ -133,10 +137,12 @@ def _sweep(monkeypatch, flag, rank=3):
         monkeypatch.setenv(FLAG, flag)
     runner, calls = _runner()
     TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
-    # Each warmup shape runs the greedy verify path and the non-greedy one with
-    # and without top-k/top-p.
-    assert calls[::3] == calls[1::3] == calls[2::3]
-    return calls[::3]
+    # Each warmup shape runs the greedy verify path plus all 4 non-greedy
+    # (apply_top_k, apply_top_p) variants.
+    stride = 1 + len(random_sampler_variants(0))
+    for offset in range(1, stride):
+        assert calls[::stride] == calls[offset::stride]
+    return calls[::stride]
 
 
 # The reachable (padded_logits_length, padded_num_reqs) pairs for these
@@ -401,15 +407,16 @@ def test_rotated_sweep_holds_no_collective(
         # Drop the recording backend's entries so later tests compile afresh.
         torch._dynamo.reset()
 
-    # Each shape compiles the random path with and without top-k/top-p, plus
-    # the top-k candidate variant when that path is on; each again with q
-    # under a probabilistic drafter.
+    # Each shape compiles the random path across all (apply_top_k, apply_top_p)
+    # combinations, plus the top-k candidate variants when that path is on;
+    # each again with q under a probabilistic drafter.
     shapes = len(sampler_graphs["_greedy_rejection_sample_with_segment"])
     assert shapes > 0
-    variants = 3 if optional_paths else 2
+    expected_variants = len(random_sampler_variants(2 if optional_paths else 0))
     passes = 2 if probabilistic else 1
-    assert len(sampler_graphs["_random_rejection_sample_with_segment"]) == (
-        shapes * variants * passes
+    assert (
+        len(sampler_graphs["_random_rejection_sample_with_segment"])
+        == shapes * expected_variants * passes
     )
     # The optional paths ran only when enabled.
     assert bool(token_graphs) == optional_paths

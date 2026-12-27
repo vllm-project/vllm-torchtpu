@@ -653,10 +653,22 @@ def test_glm_loop_packed_top_tokens_opt_out(field, value):
         setattr(config.parallel_config, field, value)
     else:
         setattr(config.speculative_config, field, value)
-    processor = _TPU(154880)
+    target_processor = _TPU(154880)
+    draft_processor = _TPU(154880)
     with patch.multiple(dp_vocab_parallel.envs, **settings):
-        dp_vocab_parallel.configure_glm_loop_top_tokens(processor, config, draft=True)
-    assert processor._glm_loop_packed_rows is None
+        dp_vocab_parallel.configure_glm_loop_top_tokens(
+            target_processor, config, draft=False
+        )
+        dp_vocab_parallel.configure_glm_loop_top_tokens(
+            draft_processor, config, draft=True
+        )
+    assert target_processor._glm_loop_packed_rows is None
+    if field == "TPU_GREEDY_TOP_TOKENS" and value is False:
+        # Draft greedy argmax stays on _packed_bf16_max even without
+        # TPU_GREEDY_TOP_TOKENS (non-greedy target serving).
+        assert draft_processor._glm_loop_packed_rows == 16
+    else:
+        assert draft_processor._glm_loop_packed_rows is None
 
 
 @pytest.mark.parametrize("dp", [4, 16])
