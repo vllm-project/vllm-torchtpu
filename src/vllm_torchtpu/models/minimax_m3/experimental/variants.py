@@ -722,6 +722,9 @@ KNOBS: dict[str, Knob] = {
             # The 12-22 decode kernel set (agentx-disagg-decode-s18c2-v12).
             "noclamp+defer+lanes+ds+spread+pages256+even+oneclass+vout+half+flat8"
             "+flatmin64+flat4max192",
+            # -s18c2-v12-w8: 16 chunks per flat step from 512 rows.
+            "noclamp+defer+lanes+ds+spread+pages256+even+oneclass+vout+half+flat8"
+            "+flatmin64+flat4max192+flat16min512",
         ),
     ),
     # MSA indexer prefill (token-major-reduced kernel v3 tiles, e.g. the

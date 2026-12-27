@@ -214,7 +214,7 @@ def test_decode_opt_half_same_bits(monkeypatch):
 FLAT_BASE = "noclamp,defer,lanes,ds,spread,pages256,even,oneclass,vout,half"
 
 
-@pytest.mark.parametrize("flat", ["flat8", "flat4"])
+@pytest.mark.parametrize("flat", ["flat8", "flat4", "flat16"])
 @pytest.mark.parametrize(
     "ctx",
     [
@@ -263,6 +263,19 @@ def test_decode_opt_flat4_max_rows(monkeypatch):
     assert _run(monkeypatch, below, args, lower=True) == flat8
 
 
+def test_decode_opt_flat16_min_rows(monkeypatch):
+    # Classes of at least flat16min<N> query rows walk 16 chunks per step
+    # under flat8: the flat16 program; smaller classes keep flat8's.
+    args, _ = _case(7, CTX, 6, 512)
+    rows = int(args[0].shape[0])
+    flat16 = _run(monkeypatch, f"{FLAT_BASE},flat16", args, lower=True)
+    flat8 = _run(monkeypatch, f"{FLAT_BASE},flat8", args, lower=True)
+    spec = f"{FLAT_BASE},flat8,flat16min{rows}"
+    assert _run(monkeypatch, spec, args, lower=True) == flat16
+    above = f"{FLAT_BASE},flat8,flat16min{rows + 1}"
+    assert _run(monkeypatch, above, args, lower=True) == flat8
+
+
 def test_decode_opt_pages_keep_score_width(monkeypatch):
     # 471-page rows: no 256-page grid, the default groups stay.
     args, _ = _case(3, CTX, 6, 471)
@@ -308,6 +321,11 @@ def test_decode_opt_parse(monkeypatch):
     model_plan.pin_value("indexer_decode_opt", "flat8+flat4max64", monkeypatch)
     o = msa_indexer.decode_opt()
     assert (o.flat, o.flat4_max_rows) == (8, 64)
+    model_plan.pin_value("indexer_decode_opt", "flat16+flatmin512", monkeypatch)
+    assert msa_indexer.decode_opt().flat == 16
+    model_plan.pin_value("indexer_decode_opt", "flat8+flat16min512", monkeypatch)
+    o = msa_indexer.decode_opt()
+    assert (o.flat, o.flat16_min_rows) == (8, 512)
     for bad in ("tail5", "pages192", "pp0", "pmin", "flat6"):
         model_plan.pin_value("indexer_decode_opt", bad, monkeypatch)
         with pytest.raises(ValueError):
