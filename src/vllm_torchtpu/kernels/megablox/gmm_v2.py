@@ -189,6 +189,49 @@ def get_packing_factor(storage_dtype: jnp.dtype, quant_dtype: jnp.dtype | None) 
     return packing_factor
 
 
+def quantize_lhs_block(
+    block_lhs: jax.Array, q_dtype: jnp.dtype
+) -> tuple[jax.Array, jax.Array]:
+    """Quantizes one lhs quant block per row: returns (block_lhs_q, block_scale)."""
+    if jnp.issubdtype(q_dtype, jnp.floating):
+        dtype_max = float(jnp.finfo(q_dtype).max)
+    else:
+        dtype_max = float(jnp.iinfo(q_dtype).max)
+    block_abs_max = jnp.max(jnp.abs(block_lhs), axis=1, keepdims=True)
+    block_scale = block_abs_max / dtype_max
+    # A zero block_scale would make 1 / block_scale inf or NaN, which then
+    # breaks the downcast to the quantized dtype, so it maps to 0 instead.
+    block_scale_inv = jnp.where(block_scale == 0, 0, 1 / block_scale)
+    return (block_lhs * block_scale_inv).astype(q_dtype), block_scale
+
+
+def quantized_block_product(
+    block_lhs_q: jax.Array,
+    block_scale: jax.Array,
+    block_rhs: jax.Array,
+    acc_dtype: jnp.dtype,
+) -> jax.Array:
+    """One quant block's product in acc_dtype, rescaled by the lhs block scale.
+
+    The caller applies the rhs block scale (`block_acc *= rhs_scale`) next.
+    """
+    q_dtype = block_lhs_q.dtype
+    if jnp.issubdtype(q_dtype, jnp.floating):
+        preferred_element_type = jnp.float32
+    else:
+        preferred_element_type = jnp.int32
+    # Unlike the unquantized path, the compiler may not convert types
+    # implicitly here (numeric concerns), and an unsupported pair fails to
+    # lower, so the conversion is explicit.
+    if not pltpu.get_tpu_info().is_matmul_supported(q_dtype, block_rhs.dtype):
+        block_rhs = block_rhs.astype(q_dtype)
+    block_acc = jnp.matmul(
+        block_lhs_q, block_rhs, preferred_element_type=preferred_element_type
+    ).astype(acc_dtype)
+    block_acc *= block_scale.astype(acc_dtype)
+    return block_acc
+
+
 # Define data classes.
 
 
@@ -573,13 +616,6 @@ def inner_kernel(
             lhs_q_dtype = cast(jnp.dtype, cfgs.lhs_cfgs.quant_dtype)
             q_block_size = cfgs.lhs_cfgs.quant_block_size
 
-            if jnp.issubdtype(lhs_q_dtype, jnp.floating):
-                dtype_max = float(jnp.finfo(lhs_q_dtype).max)
-                preferred_element_type = jnp.float32
-            else:
-                dtype_max = float(jnp.iinfo(lhs_q_dtype).max)
-                preferred_element_type = jnp.int32
-
             # Without n outer loop, result of quantized matmul becomes available only
             # at the last iteration of the loop. This means [tile_m, tile_n] value
             # needs to be stored until the last iteration. By adding n outer loop,
@@ -597,32 +633,14 @@ def inner_kernel(
                     block_lhs = tiled_lhs[:, start_k:end_k]
                     block_rhs = tiled_rhs[start_k:end_k, start_n:end_n]
 
-                    # Perform lhs quantization. Note that for every block_lhs,
-                    # same computation will be performed tiles_n//mxu_size times.
-                    # But we can let compiler perform CSE and avoid recomputation.
-                    block_abs_max = jnp.max(jnp.abs(block_lhs), axis=1, keepdims=True)
-                    block_scale = block_abs_max / dtype_max
+                    # Same computation for every start_n: the compiler CSEs it.
+                    block_lhs_q, block_scale = quantize_lhs_block(
+                        block_lhs, lhs_q_dtype
+                    )
 
-                    # If block_scale=0, it will cause division by zero and return either
-                    # NaN or Inf. Since this can cause numeric issue when downcasting to
-                    # quantized value, we convert them into 0.
-                    block_scale_inv = jnp.where(block_scale == 0, 0, 1 / block_scale)
-                    # Convert lhs into quantized dtype.
-                    block_lhs_q = (block_lhs * block_scale_inv).astype(lhs_q_dtype)
-
-                    # Unlike unquantized path, compiler may not perform implicit type
-                    # conversion due to numeric concerns. As this can cause unsupported
-                    # matmul error, explicit type conversion is performed.
-                    if not tpu_info.is_matmul_supported(lhs_q_dtype, block_rhs.dtype):
-                        block_rhs = block_rhs.astype(lhs_q_dtype)
-
-                    block_acc = jnp.matmul(
-                        block_lhs_q,
-                        block_rhs,
-                        preferred_element_type=preferred_element_type,
-                    ).astype(acc_ref.dtype)
-
-                    block_acc *= block_scale.astype(acc_ref.dtype)
+                    block_acc = quantized_block_product(
+                        block_lhs_q, block_scale, block_rhs, acc_ref.dtype
+                    )
 
                     # Apply rhs subchannel scale per quant block.
                     if cfgs.rhs_cfgs.should_dequantize_after_matmul:
