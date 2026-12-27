@@ -30,7 +30,7 @@ Each call computes the step's tables itself (mkb.prologue, DCP 4) from the step 
 
 Per-T form TPU_MINIMAX_M3_MK_WSD_FORM "<T>=<field>:<field>...;..." over DEFAULT_FORMS, fields: pre=<bar|nobar[+q]|->
 (ws_dcp4 stage_pre), ows=<0|1> (o_w in the attention scope), s<slots>, rc<rows> (routed row chunk, 0 = one chunk),
-ka=<knobs> (Kernel A phase layout), sc=<EP scope>, ar=<AR form>. Same bits for every choice (the knobs move buffers
+ka=<knobs> (Kernel A phase layout), sc=<EP scope>, ar=<AR form>, ovl=<routed schedule knobs, "+"-joined>. Same bits for every choice (the knobs move buffers
 and copies only); the numerics are the per-layer dcp4 MK chain's (mkb.dcp4_layer.layers_dcp4: tests compare bitwise).
 """
 
@@ -71,6 +71,7 @@ class WsdForm:
     ka: str = "a+y"        # Kernel A phase layout (ws: without "o")
     scope: str = EP_SCOPE  # EP routed scope (MKB_EP_SCOPE form; "+c<rows>" = stream chunk)
     ar: str = AR           # Kernel A AR form
+    ovl: str = OVERLAP     # the routed region's schedule knobs (ep_routed.overlap_knobs; same bits for every set)
 
 
 # W1 TPU (exos j-2c535444, L8, ctx 40-200k): T96 / T128 nobar+q (WSN) 288 / 308 us per layer; T192 one routed chunk +
@@ -141,6 +142,8 @@ def forms(spec: str | None = None) -> dict:
                 kw["scope"] = fld[3:]
             elif fld.startswith("ar="):
                 kw["ar"] = fld[3:]
+            elif fld.startswith("ovl="):
+                kw["ovl"] = fld[4:].replace("+", ",")
             elif fld.startswith("rc") and fld[2:].isdigit():
                 kw["rc"] = int(fld[2:])
             elif fld.startswith("s") and fld[1:].isdigit():
@@ -279,7 +282,7 @@ def call_body(c: WsdCfg, tab=None):
         out = ws_dcp4.ws_dcp4_call(
             plan, (o["seq_lens"], o["block_tables"], o["query_start_loc"]), qkv, res, plan.cos_sin, o["qkt"], kv, idx,
             sc, o_w, o_s, me, dcp_rank, ep_ops, nxt_ops, period=period,
-            geom=dcp4_layer.Dcp4Geom(t=t, h=c.h), ep=ep, ar_tab=None if f.ar == "flat" else tab, ovl=OVERLAP,
+            geom=dcp4_layer.Dcp4Geom(t=t, h=c.h), ep=ep, ar_tab=None if f.ar == "flat" else tab, ovl=f.ovl,
             interpret=c.interpret, alias_caches=c.interpret, aux_rows=c.aux_rows, valid=valid, stage_pre=f.pre,
             ow_scoped=f.ows, base=o["base"].reshape(-1)[:1])
         aux = out[5] if c.aux_rows else jnp.zeros((1, t, c.h), BF16)
