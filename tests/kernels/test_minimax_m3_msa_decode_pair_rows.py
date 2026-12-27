@@ -144,6 +144,31 @@ def test_decode_q_manual_same_bits(served):
     _same(ref, _run(args, 16, served, "pair+rows"))
 
 
+def test_decode_q_in_hbm_same_bits(served):
+    """A 96-token call reading q from HBM (TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM)
+    gives the bits of the call that takes q in VMEM."""
+    args = _inputs(np.random.default_rng(11), 2, 4, 12, 512, 12)
+    served.setenv(msa_attention_lse.DECODE_Q_IN_HBM_ENV, "")
+    ref = _run(args, 16, served, "pair+rows")
+    served.setenv(msa_attention_lse.DECODE_Q_IN_HBM_ENV, "96-96")
+    _same(ref, _run(args, 16, served, "pair+rows"))
+
+
+def test_decode_q_in_hbm_intervals(monkeypatch):
+    """TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM names the token counts whose decode
+    calls read q from HBM: by default 128 tokens and up."""
+    env = msa_attention_lse.DECODE_Q_IN_HBM_ENV
+    in_hbm = msa_attention_lse.decode_q_in_hbm
+    monkeypatch.delenv(env, raising=False)
+    assert [in_hbm(t) for t in (64, 96, 128, 512)] == [False, False, True, True]
+    monkeypatch.setenv(env, "64-64;96-512")
+    got = [in_hbm(t) for t in (32, 48, 64, 96, 128)]
+    assert got == [False, False, True, True, True]
+    monkeypatch.setenv(env, "16-x")
+    with pytest.raises(ValueError):
+        in_hbm(16)
+
+
 @pytest.mark.parametrize("reqs", [2, 16, 24])
 def test_decode_lse_heads_same_bits(served, reqs):
     """Paired one-call calls of 16-head KV groups write their lse head-major in
@@ -436,14 +461,17 @@ def test_heads_per_step_needs_sorted_work_list(served):
     _same(ref, got)
 
 
-@pytest.mark.parametrize("lean", [False, True])
+@pytest.mark.parametrize(
+    "lean,two", [(False, False), (True, False), (False, True), (True, True)]
+)
 @pytest.mark.parametrize("reqs", [6, 8, 12, 16])
-def test_small_sets_same_bits(served, reqs, lean):
+def test_small_sets_same_bits(served, reqs, lean, two):
     """TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS: paired one-call calls of 48 / 64 /
     96 / 128 tokens run 4-tile sets without lean sets on the narrow widths (2
     KV heads a grid step at 48; at 128 the whole table and several-set heads),
-    or with lean sets (TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN): the bits of
-    the default 8-tile lean call on the wide widths."""
+    or with lean sets (TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN), or 2-tile
+    sets (TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_TWO): the bits of the default
+    8-tile lean call on the wide widths."""
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
 
     rows = 512
@@ -463,6 +491,9 @@ def test_small_sets_same_bits(served, reqs, lean):
         served.setenv(
             msa_attention_lse.DECODE_SMALL_SETS_LEAN_ENV, small if lean else ""
         )
+        served.setenv(
+            msa_attention_lse.DECODE_SMALL_SETS_TWO_ENV, small if two else ""
+        )
         served.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair+rows")
         jax.clear_caches()
         q, kv, sel, local, limit, table, sc = args
@@ -480,7 +511,49 @@ def test_small_sets_same_bits(served, reqs, lean):
     assert msa_attention_lse.decode_small_sets(tokens)
     assert msa_attention_lse.decode_lean(tokens) is lean
     assert not msa_attention_lse.decode_wide_widths(tokens)
-    assert sets == [8, 4], sets
+    assert sets == [8, 2 if two else 4], sets
+    _same(ref, got)
+
+
+@pytest.mark.parametrize("small", [False, True])
+@pytest.mark.parametrize("reqs", [6, 16])
+def test_lean_full_width_same_bits(served, reqs, small):
+    """TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH: lean paired one-call calls
+    (default or small + lean sets) run the groups they take one by one (the
+    `wide` requests' several-group tiles) at the full width only: same bits."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    rows = 512
+    tokens = reqs * 8
+    rng = np.random.default_rng(reqs * 23)
+    args = _inputs(rng, 4, 16, reqs, rows, 12, wide=(1, reqs - 2))
+    sel = np.asarray(args[2])
+    for r in (1, reqs - 2):  # the wide requests' tiles hold more than one group
+        assert len(np.unique(sel[r * 8 : r * 8 + 8, 0])) > 16
+    span = f"{tokens}-{tokens}"
+    served.setenv(msa_attention_lse.DECODE_SMALL_SETS_ENV, span if small else "")
+    served.setenv(msa_attention_lse.DECODE_SMALL_SETS_LEAN_ENV, span if small else "")
+    served.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair+rows")
+    widths = msa_dcp.DECODE_PAIR_STEP_WIDTHS
+    if not small:
+        widths = msa_dcp.DECODE_PAIR_STEP_WIDTHS_LARGE
+
+    def run(full_width):
+        served.setenv(msa_attention_lse.DECODE_LEAN_FULL_WIDTH_ENV, full_width)
+        jax.clear_caches()
+        q, kv, sel, local, limit, table, sc = args
+        return msa_attention_lse.msa_sparse_attention_lse_heads(
+            q, kv, sel, local, limit, table, sm_scale=D**-0.5, block_q=8,
+            scale_cache=sc, interpret=True, head_major=True, pages_per_step=16,
+            step_widths=widths, token_base=jnp.asarray(
+                (np.arange(tokens) // 8) * rows, jnp.int32
+            ), row_words=rows,
+        )  # fmt: skip
+
+    ref = run("")
+    assert not msa_attention_lse.decode_lean_full_width(tokens)
+    got = run(span)
+    assert msa_attention_lse.decode_lean_full_width(tokens)
     _same(ref, got)
 
 

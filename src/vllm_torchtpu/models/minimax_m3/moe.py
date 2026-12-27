@@ -13,6 +13,7 @@
 # limitations under the License.
 """MiniMax M3 feed-forward blocks."""
 
+from collections.abc import Callable
 from typing import NamedTuple
 
 import jax.numpy as jnp
@@ -87,13 +88,29 @@ class GatherRoute(NamedTuple):
     TPU_MINIMAX_M3_SP_LOCAL_SHARED, ``residual``: this rank's residual rows
     with the shared expert's output for them already added, which replace
     the caller's (the views are then None and the MoE runs the routed
-    experts alone)."""
+    experts alone). ``local_shared`` computes that residual once the caller
+    has gathered the picks and the rows (`with_local_shared`)."""
 
     weights: torch.Tensor
     ids: torch.Tensor
     shared_gate_up: tuple[torch.Tensor, torch.Tensor] | None
     shared_down: tuple[torch.Tensor, torch.Tensor] | None
     residual: torch.Tensor | None = None
+    local_shared: (
+        Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+        | None
+    ) = None
+
+    def with_local_shared(
+        self, rows: torch.Tensor
+    ) -> tuple["GatherRoute", torch.Tensor]:
+        """This route (its picks gathered) with ``residual`` computed by
+        ``local_shared``, and the gathered ``rows`` the routed experts must
+        read in its place; both unchanged without one."""
+        if self.local_shared is None:
+            return self, rows
+        residual, rows = self.local_shared(self.ids, rows)
+        return self._replace(residual=residual, local_shared=None), rows
 
 
 def swiglu_params(config: PreTrainedConfig) -> tuple[float, float, float]:
@@ -389,7 +406,8 @@ class MiniMaxM3MoE(nn.Module):
         None where `forward` routes the gathered rows itself. With the
         rows' ``residual`` and TPU_MINIMAX_M3_SP_LOCAL_SHARED on a step of
         at least TPU_MINIMAX_M3_SP_LOCAL_SHARED_MIN_TOKENS tokens, the shared
-        expert runs here on these rows (`GatherRoute.residual`).
+        expert runs on these rows once the caller has gathered the picks
+        and the rows (`GatherRoute.with_local_shared`).
 
         Module tensors are read in the order `forward`'s shared-in-combine
         path reads them (gate weight, the `_shared_in_combine` checks, shared
@@ -417,16 +435,27 @@ class MiniMaxM3MoE(nn.Module):
             # Every rank's blocks, for this rank's own rows: runs while the
             # rows are in flight, and the combine (expert parallel: the
             # routed-only e4m3-rows op) takes no shared expert.
-            residual = sp_local_shared.shared_residual(
-                self.shared_experts, q8, row_scale, residual
-            )
+            shared_w = sp_local_shared.weight_views(self.shared_experts)
             weights, ids = moe_routing.route(routed, x, router_logits)
-            # The picks' gather lands inside the rows' all-gather: tying the
-            # shared expert to them keeps it there too. Left to its consumer
-            # (the next layer's residual add), XLA schedules it after the
-            # last combine block, exposed at the layer's end.
-            residual, weights = self._shared_fence(residual, weights)
-            return GatherRoute(weights, ids, None, None, residual)
+            fence = self._shared_fence
+
+            def local_shared(
+                gathered_ids: torch.Tensor, gathered_rows: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                # After the picks' gather, before anything reads the gathered
+                # rows (the routed rows' SparseCore gather too). The picks
+                # gather and their sort no longer wait for the shared expert,
+                # which starts and ends inside the rows' all-gather, so the
+                # routed rows' gather starts as the rows land. Left to its
+                # consumer (the next layer's residual add), XLA schedules it
+                # after the last combine block, exposed at the layer's end.
+                scale, _ = fence(row_scale, gathered_ids)
+                out = sp_local_shared.shared_residual(
+                    self.shared_experts, q8, scale, residual, shared_w
+                )
+                return fence(out, gathered_rows)
+
+            return GatherRoute(weights, ids, None, None, local_shared=local_shared)
         gate_up = self.shared_experts.e4m3_gate_up()
         if gate_up is None:
             return None
@@ -548,11 +577,17 @@ class MiniMaxM3MoE(nn.Module):
         )
 
     def sp_ep(
-        self, q8: torch.Tensor, row_scale: torch.Tensor, residual: torch.Tensor
+        self,
+        q8: torch.Tensor,
+        row_scale: torch.Tensor,
+        residual: torch.Tensor,
+        ep_rows: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """(``residual`` plus the shared expert's output, the routed experts'
         sum) for this rank's own rows of an SP step, from its e4m3 rows
-        ``q8`` [T / TP, H] and their f32 scales [T / TP, 1]: the shared
+        ``q8`` [T / TP, H], their f32 scales [T / TP, 1] and the same rows
+        as the fused EP kernel gathers them, ``ep_rows`` [T / TP, H / 128,
+        128] (`sp_norm.ep_rows_shape`): the shared
         expert runs on these rows as `route_before_gather` runs it under
         TPU_MINIMAX_M3_SP_LOCAL_SHARED, and the fused EP kernel computes the
         routed sum where the experts live and returns each row to its owner,
@@ -576,7 +611,7 @@ class MiniMaxM3MoE(nn.Module):
         else:
             gating, slot_ids = _slot_routing(routed, router_logits, ids)
         return residual, fused_moe_ep.fused_moe_ep_sp(
-            self._sp_ep_op, routed, q8, row_scale, gating, slot_ids
+            self._sp_ep_op, routed, ep_rows, row_scale, gating, slot_ids
         )
 
     def output_col_blocks(self, num_tokens: int, hidden: int) -> int:
@@ -637,6 +672,9 @@ class MiniMaxM3MoE(nn.Module):
         routed experts then take the e4m3 ``rows`` as well (``hidden_states``
         None; `fused_moe_func`'s ``hidden_scale``)."""
         routed = self.experts.routed_experts
+        assert route is None or route.local_shared is None, (
+            "gather the picks and run GatherRoute.with_local_shared first"
+        )
         if route is not None and route.residual is not None:
             # TPU_MINIMAX_M3_SP_LOCAL_SHARED: the routed experts alone.
             q8, row_scale = rows
@@ -717,27 +755,36 @@ def _split_slot_routing(
     """`_slot_routing` with the served replica split (`moe_redundant.splits`):
     the step's picks are gathered (16 KiB a rank at 1024 rows), every rank
     runs the same split of the hot experts' routes over their copies on all
-    of them (`moe_redundant.to_physical`) and keeps its own rows. A replica
+    of them and remaps its own rows (`moe_redundant.split_rows`). A replica
     slot's gating column is its expert's logit, so the kernel's weights at
     the picks are the native ones."""
     ranks = get_tp_group().ranks
     t, k = ids.shape
+    mine = pallas_all_reduce.armed_rank(ranks)
+    own_ids = ids.to(torch.int32)
+    # A padded row's routes count no load, as the served path's zero weights
+    # make them (fused_moe_ep_sp's padding mask makes them route nowhere in
+    # the kernel): -1 before the gather, in every rank's copy alike.
+    if envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        is_padding = token_padding.local_padding_mask(t * len(ranks))
+        if is_padding is not None:
+            is_padding = (
+                is_padding.view(-1, t)
+                .to(torch.int32)
+                .index_select(0, mine.view(-1).long())
+                .view(t, 1)
+            )
+            no_route = torch.full_like(own_ids, -1)
+            own_ids = torch.where(is_padding != 0, no_route, own_ids)
+    # One row of t * k picks a rank: the gather lands [ep, t * k], with no
+    # [T, k] layout (k live lanes in each 128-lane row) on either side.
+    row = own_ids.view(1, t * k)
     all_ids = None
     if envs.TPU_TP_PALLAS_SMALL_ALL_GATHER:
-        all_ids = pallas_all_reduce.all_gather_small(ranks, ids.to(torch.int32))
+        all_ids = pallas_all_reduce.all_gather_small(ranks, row)
     if all_ids is None:
-        all_ids = tensor_model_parallel_all_gather(ids.to(torch.int32), 0)
-    # to_physical counts a zero-weight route as no load, as the served path
-    # does for padded rows (fused_moe_ep_sp's padding mask makes them route
-    # nowhere in the kernel).
-    all_weights = torch.ones(all_ids.shape, dtype=torch.float32, device=ids.device)
-    if envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
-        all_ids, all_weights = token_padding.zero_routing_weights_for_padding(
-            all_ids, all_weights, is_local_tensor=True
-        )
-    physical = moe_redundant.to_physical(routed, all_ids, all_weights)
-    mine = pallas_all_reduce.armed_rank(ranks).view(-1).long()
-    physical = physical.view(-1, t, k).index_select(0, mine).view(t, k)
+        all_ids = tensor_model_parallel_all_gather(row, 0)
+    physical = moe_redundant.split_rows(routed, all_ids, own_ids, mine)
     # A padded row's -1 keeps its native slot, in range for the kernel.
     _, native_ids = _slot_routing(routed, router_logits, ids)
     slot_ids = torch.where(physical >= 0, physical.to(torch.int32), native_ids)

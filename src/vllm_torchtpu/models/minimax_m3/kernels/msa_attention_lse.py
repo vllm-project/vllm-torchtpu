@@ -732,6 +732,8 @@ def _kernel(
     first_copies: str = "",
     packed_ids: bool = False,
     lean: bool = False,
+    lean_full_width: bool = False,
+    qk_ahead: int = 1,
     q_ready=None,
     lse_heads: bool = False,
     heads_per_step: int = 1,
@@ -1964,7 +1966,9 @@ def _kernel(
         # costs per score column, filled or not (~2.3 us at 16 pages, ~1.1 us
         # at 4, twin standalone j-952e8a64), plus ~0.7 us whatever its width
         # (j-aec3278d).
-        def run_widths(count=count, first=first, last=last):
+        def run_widths(count=count, first=first, last=last, full_only=False):
+            """The group at the narrowest step width holding its pages; with
+            `full_only`, at the full width (fewer bodies)."""
             single = first & last
             if k16_nop:  # timing probe: no attention work, zero outputs
                 pl.when(count > 0)(empty)
@@ -1976,6 +1980,8 @@ def _kernel(
                 )
                 return
             widths = [n for n in step_widths if n < pages_per_step] + [pages_per_step]
+            if full_only:
+                widths = [pages_per_step]
             for i, width in enumerate(widths):
                 fits = count > (widths[i - 1] if i else 0)
                 if width < pages_per_step:
@@ -2094,6 +2100,8 @@ def _kernel(
         packed_ids=packed_ids,
         steps_per_head=tiles_per_head // tiles_per_step if tiles_per_head else 0,
         lean=lean,
+        full_width=lean_full_width,
+        qk_ahead=qk_ahead,
         q_ready=q_ready,
         rows=(
             None
@@ -2109,6 +2117,8 @@ def _pair_loop(
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
     group_head, o_ref, n_par=2, rows=None, sorted_sets=False, packed_ids=False,
     steps_per_head=0, lean=False, q_ready=None, cache_head=lambda h: h,
+    full_width=False,
+    qk_ahead=1,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them `n_par` at a time (the
@@ -2279,7 +2289,12 @@ def _pair_loop(
         start_if(w + n_par)
         wait(w)
         g = group(w, mode="setup")
-        g.run_widths()
+        # `full_width` (`decode_lean_full_width`): every group taken one by
+        # one (several-group tiles, rare at DCP 8, `msa_dcp`
+        # DECODE_PAIR_PAGES_PER_STEP; unpaired steps) runs at the full width
+        # only, without the narrow one-tile bodies (~4.8k bundles every call
+        # loads). Same values (slots past a group's pages masked).
+        g.run_widths(full_only=full_width)
         pl.when(g.count == 0)(g.empty)
         return carry
 
@@ -2380,13 +2395,13 @@ def _pair_loop(
                 if lean:
                     for j in range(n):
                         wait(w + j, width)
-                # Each tile's QK dot is issued `_DECODE_QK_AHEAD` tiles ahead
+                # Each tile's QK dot is issued `qk_ahead` tiles ahead
                 # of its softmax and p @ v, so the MXUs have the next tiles'
                 # scores to compute while the VPU runs a tile's softmax (lean
                 # sets only: the 32-token calls' plain 4-tile sets measured
                 # +1.6..3.7% a step with it in the decode microbenchmark).
                 steps = [g.attend_steps(width, True) for g in gs]
-                ahead = min(_DECODE_QK_AHEAD, n) if lean else 0
+                ahead = min(qk_ahead, n) if lean else 0
                 for j in range(n + ahead):
                     if j < n:
                         next(steps[j], None)
@@ -2496,6 +2511,12 @@ def _store_unaligned_rows(o_ref, start, rows, packed, out):
     )
 
 
+# Head chunks of a `DcpSend.pairs` step's exchange with the sibling core: a
+# chunk is merged (and leaves for its owner) while the next ones land
+# (`DcpSend.chunks`'s default).
+DCP_PAIR_CHUNKS = 4
+
+
 class DcpSend(NamedTuple):
     """A one-call decode call that also sends each finished head block of
     its partial (and LSE) to the block's owner in a DCP group of `dcp` ranks
@@ -2510,6 +2531,26 @@ class DcpSend(NamedTuple):
     pairs: bool = False
     # TPU_TIGHT_VMEM picks the call's limit (`msa_dcp_send_merge.tight_vmem_applies`).
     tight_vmem: bool = True
+    # `pairs`: merge a non-own step's blocks at the next step's end
+    # (`_dcp_pair_step`; `msa_dcp_send_merge.pair_defer_applies`).
+    defer: bool = False
+    # `defer`: the first step (the diagonal chip's head, `order_table`) still
+    # merges and sends at its own end, so its two-hop sends leave a step
+    # earlier (`msa_dcp_send_merge.pair_send_first_applies`).
+    send_first: bool = False
+    # `defer`: the last non-own step starts its copies to the sibling before
+    # it merges the step before it, and each non-own step's merged block has
+    # a buffer of its own, so no merge waits for an earlier step's merged
+    # sends (`_dcp_pair_step`; `msa_dcp_send_merge.pair_early_applies`).
+    early: bool = False
+    # Raw sends (not `pairs`): each step's blocks are copied to a buffer of
+    # their own and sent from it, so no step waits for the sends of the step
+    # whose output buffer it reuses; the drain retires them all
+    # (`_dcp_send_blocks`; `msa_dcp_send_merge.stage_applies`).
+    stage: bool = False
+    # `pairs`: head chunks of a step's exchange with the sibling core
+    # (`msa_dcp_send_merge.pair_chunks`).
+    chunks: int = DCP_PAIR_CHUNKS
 
 
 # The barrier semaphore of `dcp_send` calls (the DCP merges' and the TP
@@ -2518,9 +2559,6 @@ class DcpSend(NamedTuple):
 DCP_SEND_COLLECTIVE_ID = 0
 # The DMA queue of `dcp_send`'s head-block copies.
 DCP_SEND_PRIORITY = 0
-# Head chunks of a `DcpSend.pairs` step's exchange with the sibling core: a
-# chunk is merged (and leaves for its owner) while the next ones land.
-DCP_PAIR_CHUNKS = 4
 
 
 def _attention_call(
@@ -2646,15 +2684,20 @@ def _attention_call(
         send = None
         if dcp_send is not None:
             pair = None
-            if dcp_send.pairs:  # `_dcp_pair_scratch`'s 7 buffers
-                refs, pair = refs[:-7], refs[-7:]
+            if dcp_send.pairs:  # `_dcp_pair_scratch`'s 7 buffers (9: `defer`)
+                n_pair = 9 if dcp_send.defer else 7
+                refs, pair = refs[:-n_pair], refs[-n_pair:]
+            stage = None
+            if dcp_send.stage:  # the staged blocks and their lse rows
+                refs, stage = refs[:-2], refs[-2:]
             *refs, recv_sem, recv_lse_sem, send_sem = refs
             at = num_inputs - 1  # the outputs, after every operand but `packed`
             head_ref = refs[0 if table_any else 1]
             send = (head_ref, refs[at], refs[at + 1], *refs[at + 2 : at + 4],
                     recv_sem, recv_lse_sem)
             refs = (*refs[:at + 2], *refs[at + 4:])
-            _dcp_send_begin(*send, dcp_send, interpret, send_sem, pair=pair, **send_kw)
+            _dcp_send_begin(*send, dcp_send, interpret, send_sem, pair=pair,
+                            staged=stage is not None, **send_kw)
         if q_manual:
             *refs, q_buf, q_sem = refs
         if table_rows:
@@ -2714,7 +2757,7 @@ def _attention_call(
         if send is not None:
             _dcp_send_blocks(
                 *send, send_sem, dcp_send, interpret, num_steps=num_steps, pair=pair,
-                **send_kw,
+                stage=stage, **send_kw,
             )
 
     steps_per_head = tiles_per_head // tiles_per_step if tiles_per_head else 0
@@ -2858,8 +2901,9 @@ def _attention_call(
             num_q_heads, num_heads, dcp_send)
         assert not dcp_send.pairs or (
             num_heads == 2 * local and num_q_heads // num_heads * 2 == dcp_send.dcp
-            and local % DCP_PAIR_CHUNKS == 0
+            and local % dcp_send.chunks == 0
         ), "dcp_send pairs: two head blocks a KV head, a KV head a chip, whole chunks"
+        assert not (dcp_send.pairs and dcp_send.stage), "dcp_send stage: raw sends"
     q_manual = bool(
         _DECODE_Q_MANUAL and pair and q_in_hbm
         and (steps_per_head or heads_per_step > 1)
@@ -2953,6 +2997,16 @@ def _attention_call(
                 else ()
             ),
             *(
+                (
+                    pltpu.VMEM(
+                        (num_steps, step_heads, step_rows, head_dim), jnp.bfloat16
+                    ),
+                    pltpu.VMEM((num_steps, step_heads, lse_cols), jnp.float32),
+                )
+                if dcp_send is not None and dcp_send.stage
+                else ()
+            ),
+            *(
                 _dcp_pair_scratch(dcp_send, num_q_heads, num_tokens, head_dim, lse_cols,
                                   heads_per_step)
                 if dcp_send is not None and dcp_send.pairs
@@ -2990,6 +3044,8 @@ def _attention_call(
             sorted_sets=bool(pair) and pair_sorted,
             packed_ids=pair_ids,
             lean=bool(pair) and decode_lean(num_tokens),
+            lean_full_width=bool(pair) and decode_lean_full_width(num_tokens),
+            qk_ahead=decode_qk_ahead(num_tokens),
             lse_heads=lse_heads,
             heads_per_step=heads_per_step,
             head_order=dcp_send is not None,
@@ -3129,19 +3185,32 @@ def _dcp_pair_scratch(
 ):
     """`DcpSend.pairs` scratch: the sibling's raw blocks, the merged blocks
     to send (by step parity, head of the step), the merge's weight rows and
-    the copies' semaphores."""
+    the copies' semaphores; with `DcpSend.defer`, this rank's kept blocks."""
     local = num_q_heads // spec.dcp
     block = (2, heads_per_step, local)
+    keep = (
+        pltpu.VMEM(block + (num_tokens, head_dim), jnp.bfloat16),
+        pltpu.VMEM(block + (lse_cols,), jnp.float32),
+    ) if spec.defer else ()
+    merged = (_dcp_merged_slots(spec), heads_per_step, local)
     return (
         pltpu.VMEM(block + (num_tokens, head_dim), jnp.bfloat16),  # sibling's block
         pltpu.VMEM(block + (lse_cols,), jnp.float32),
-        pltpu.VMEM(block + (num_tokens, head_dim), jnp.bfloat16),  # merged, to send
-        pltpu.VMEM(block + (lse_cols,), jnp.float32),
+        pltpu.VMEM(merged + (num_tokens, head_dim), jnp.bfloat16),  # merged, to send
+        pltpu.VMEM(merged + (lse_cols,), jnp.float32),
         pltpu.VMEM((2 * local, pl.cdiv(num_tokens, _LANES) * _LANES), jnp.float32),
         pltpu.SemaphoreType.DMA((2, heads_per_step, 2)),  # sibling copy sent
         # Sibling copy received: its lse, then each head chunk of its o.
-        pltpu.SemaphoreType.DMA((2, heads_per_step, 1 + DCP_PAIR_CHUNKS)),
+        pltpu.SemaphoreType.DMA((2, heads_per_step, 1 + spec.chunks)),
+        *keep,
     )
+
+
+def _dcp_merged_slots(spec):
+    """Buffers of a `DcpSend.pairs` call's merged blocks: by step parity, or
+    (`DcpSend.early`) one per non-own step (the call's 4 KV heads, one a
+    step, the own last)."""
+    return 3 if spec.defer and spec.early else 2
 
 
 def _dcp_pair_weights(la, lb, out_lse, fac_ref, num_tokens):
@@ -3178,18 +3247,37 @@ def _dcp_pair_heads(va, vb, out, fac, heads, num_tokens):
 
 def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
                    recv_lse_sem, send_sem, spec, interpret, pair, *, heads_per_step,
-                   q_per_head, num_kv_heads, mode):
+                   q_per_head, num_kv_heads, mode, num_steps=None):
     """`DcpSend.pairs`: grid step `step`'s copies. ``mode="send"``: per head
     of the step, the own chip's head sends the sibling its raw block; another
     chip's head sends the sibling its raw block bound for the sibling's
     same-index owner, waits for the sibling's, merges the pair and sends the
     merged block to this rank's same-index owner on that chip.
-    ``mode="retire"``: ``op`` on the step's sends to peers (to wait)."""
-    sib_o, sib_l, mrg_o, mrg_l, fac_ref, sib_send, sib_recv = pair
+    ``mode="retire"``: ``op`` on the step's sends to peers (to wait);
+    ``"retire_raw"`` / ``"retire_merged"``: its raw / merged sends only.
+
+    With `DcpSend.defer` (`pair` holds the keep buffers) each non-own step
+    keeps its own block, and one followed by another non-own step merges it
+    at the next step's end, when the sibling's block has landed under that
+    step's body: the sibling's lateness and the block's transfer leave the
+    step's tail. That merge runs before the step starts its own raw copies,
+    so the sibling cannot overwrite the landed block (its next copy into it
+    follows its merge of this rank's next block). A merged block's sends
+    are then waited when its buffer is next written (the merge two steps
+    later), not at the start of the second step after it.
+
+    With `DcpSend.early` the last non-own step waits for the sibling's lse of
+    the step before (which the sibling sends after merging the block this
+    step's copies overwrite), starts its copies, and only then merges the
+    step before, so the sibling's wait for them does not include that merge;
+    each non-own step's merged block has its own buffer (`_dcp_merged_slots`),
+    so the merges wait for no earlier sends and the drain retires them all."""
+    sib_o, sib_l, mrg_o, mrg_l, fac_ref, sib_send, sib_recv, *keep = pair
+    keep_o, keep_l = keep if keep else (None, None)
     me = head_ref[1]
     local = recv.shape[1]
-    n_chunk = local // DCP_PAIR_CHUNKS
-    chunks = [pl.ds(c * n_chunk, n_chunk) for c in range(DCP_PAIR_CHUNKS)]
+    n_chunk = local // spec.chunks
+    chunks = [pl.ds(c * n_chunk, n_chunk) for c in range(spec.chunks)]
     chip, core = jax.lax.div(me, 2), jax.lax.rem(me, 2)
     sib = me + 1 - 2 * core
     parity = jax.lax.rem(step, 2)
@@ -3202,6 +3290,64 @@ def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
             src, dst, ssem, rsem, device_id=device(d),
             device_id_type=pl.DeviceIdType.MESH,
         )
+
+    slots = _dcp_merged_slots(spec)
+
+    def to_owner(i, head, at, at_parity=None):
+        """The merged block of grid step `at` (of `at_parity`, if known) to
+        this rank's same-index owner on the head's chip: its lse, then its o
+        by head chunk."""
+        owner = head * 2 + core
+        if at_parity is None:
+            at_parity = jax.lax.rem(at, 2)
+        slot = at_parity if slots == 2 else jax.lax.rem(at, slots)
+        sem = send_sem.at[at_parity]
+        return [remote(mrg_l.at[slot, i], recv_lse.at[me], sem.at[1],
+                       recv_lse_sem, owner)] + [
+            remote(mrg_o.at[slot, i, heads], recv.at[me, heads], sem.at[0],
+                   recv_sem, owner)
+            for heads in chunks
+        ]
+
+    def sib_lse_wait(i, at):
+        """The wait for the sibling's lse of grid step `at`'s head `i`."""
+        rsem = sib_recv.at[jax.lax.rem(at, 2), i]
+        lse = sib_l.at[jax.lax.rem(at, 2), i]
+        pltpu.make_async_copy(lse, lse, rsem.at[0]).wait()
+
+    def merge_send(i, at, mine_o, mine_l, lse_waited=False):
+        """Grid step `at`'s pair merge of its head `i` (this rank's block
+        `mine_o` / `mine_l`): the sibling's block for my owner, merged a head
+        chunk at a time as its chunks land; each merged chunk leaves at
+        once. `lse_waited`: the sibling's lse is in (`sib_lse_wait`)."""
+        at_parity = jax.lax.rem(at, 2)
+        slot = at_parity if slots == 2 else jax.lax.rem(at, slots)
+        if keep:
+
+            @pl.when(at >= slots)
+            def _retire_merged():
+                for c in to_owner(i, head_ref[2 + (at - slots) * heads_per_step + i],
+                                  at - slots, at_parity if slots == 2 else None):
+                    c.wait_send()
+
+        rsem = sib_recv.at[at_parity, i]
+        sib_lse, sib_out = sib_l.at[at_parity, i], sib_o.at[at_parity, i]
+        lse_wait = pltpu.make_async_copy(sib_lse, sib_lse, rsem.at[0]).wait
+        if lse_waited is False:
+            lse_wait()
+        else:
+            pl.when(jnp.logical_not(lse_waited))(lse_wait)
+        fac = _dcp_pair_weights(mine_l, sib_lse, mrg_l.at[slot, i], fac_ref,
+                                o_ref.shape[1])
+        sends = to_owner(i, head_ref[2 + at * heads_per_step + i], at, at_parity)
+        sends[0].start()
+        for c, heads in enumerate(chunks):
+            part = sib_out.at[heads]
+            pltpu.make_async_copy(part, part, rsem.at[1 + c]).wait()
+            _dcp_pair_heads(mine_o, sib_out, mrg_o.at[slot, i], fac,
+                            range(heads.start, heads.start + n_chunk),
+                            o_ref.shape[1])
+            sends[1 + c].start()
 
     for i in range(heads_per_step):
         head = head_ref[2 + step * heads_per_step + i]
@@ -3229,30 +3375,103 @@ def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
                                   rsem.at[1 + c], sib))
             return out
 
-        def to_owner(i=i, head=head):
-            """The merged block to this rank's same-index owner on the head's
-            chip: its lse, then its o by head chunk."""
-            owner = head * 2 + core
-            return [remote(mrg_l.at[parity, i], recv_lse.at[me], send_sem.at[parity, 1],
-                           recv_lse_sem, owner)] + [
-                remote(mrg_o.at[parity, i, heads], recv.at[me, heads],
-                       send_sem.at[parity, 0], recv_sem, owner)
-                for heads in chunks
-            ]
+        if mode in ("retire", "retire_raw", "retire_merged"):
+            if mode != "retire_merged":
 
-        if mode == "retire":
-
-            @pl.when(own)
-            def _own_sent(raw_to_sib=raw_to_sib):
-                for c in raw_to_sib(recv.at[me], recv_lse.at[me], send_sem.at[parity],
-                                    (recv_sem, recv_lse_sem)):
-                    op(c)
+                @pl.when(own)
+                def _own_sent(raw_to_sib=raw_to_sib):
+                    for c in raw_to_sib(recv.at[me], recv_lse.at[me],
+                                        send_sem.at[parity], (recv_sem, recv_lse_sem)):
+                        op(c)
 
             @pl.when(jnp.logical_not(own))
-            def _merged_sent(to_owner=to_owner, chunks_to_sib=chunks_to_sib):
-                for c in to_owner() + chunks_to_sib():
+            def _merged_sent(i=i, head=head, chunks_to_sib=chunks_to_sib):
+                sent = {
+                    "retire": lambda: (
+                        to_owner(i, head, step, parity) + chunks_to_sib()
+                    ),
+                    "retire_raw": chunks_to_sib,
+                    "retire_merged": lambda: to_owner(i, head, step, parity),
+                }[mode]()
+                for c in sent:
                     op(c)
 
+            continue
+
+        if keep:
+            # Steps whose merge waits a step: every step before the last two
+            # (the last is the own head's, the one before it merges at once),
+            # but the first with `DcpSend.send_first`.
+            # Relies on one KV head a step and the own head last
+            # (`_attention_call`'s assert, `msa_dcp_send_merge.order_table`).
+            assert num_steps is not None, "defer: num_steps"
+
+            # `DcpSend.early`: the last non-own step's copies start at k = 0,
+            # before the kept merge of the step before.
+            # (Four steps: with `send_first` a three-step call's step 1 would
+            # wait for a sibling lse that step 0's own merge took.)
+            early = spec.early and num_steps >= 4
+            starts = jnp.where(step == num_steps - 2, 0, 1) if early else 1
+
+            def merge_or_start(
+                k,
+                carry,
+                i=i,
+                own=own,
+                mine=mine,
+                raw_to_sib=raw_to_sib,
+                chunks_to_sib=chunks_to_sib,
+                early=early,
+                starts=starts,
+            ):
+                """k = 0: the kept merge of step - 1 (when deferred); k = 1: this
+                step's copies, then its merge unless deferred. One loop body,
+                so the merge's code is in the call once."""
+
+                @pl.when((k == starts) & own)
+                def _own():
+                    for c in raw_to_sib(recv.at[me], recv_lse.at[me],
+                                        send_sem.at[parity], (recv_sem, recv_lse_sem)):
+                        c.start()
+
+                @pl.when((k == starts) & jnp.logical_not(own))
+                def _start():
+                    if early:
+                        # The sibling sends this lse after its kept merge of
+                        # the block these copies overwrite.
+                        pl.when(starts == 0)(
+                            functools.partial(sib_lse_wait, i, step - 1)
+                        )
+                    for c in chunks_to_sib():
+                        c.start()
+                    # Every non-own step keeps its block (the undeferred one
+                    # too, so both merges read the keep buffer: one merge site).
+                    for h in range(local):
+                        keep_o[parity, i, h] = o_ref[mine.start + h]
+                    keep_l[parity, i] = lse_ref[mine]
+
+                at = step - 1 + k
+                # `send_first`: step 0 merges at its own end, not at step 1's.
+                first = 1 + spec.send_first
+                now = step >= num_steps - 2
+                if spec.send_first:
+                    now = now | (step == 0)
+                go = jnp.where(
+                    k == 0,
+                    (step >= first) & (step - 1 < num_steps - 2),
+                    jnp.logical_not(own) & now,
+                )
+
+                @pl.when(go)
+                def _merge():
+                    slot = jax.lax.rem(at, 2)
+                    waited = ((k == 0) & (starts == 0)) if early else False
+                    merge_send(i, at, keep_o.at[slot, i], keep_l.at[slot, i],
+                               lse_waited=waited)
+
+                return carry
+
+            jax.lax.fori_loop(0, 2, merge_or_start, 0)
             continue
 
         @pl.when(own)
@@ -3262,35 +3481,21 @@ def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
                 c.start()
 
         @pl.when(jnp.logical_not(own))
-        def _pair(i=i, mine=mine, chunks_to_sib=chunks_to_sib, to_owner=to_owner):
-            raws = chunks_to_sib()
-            for c in raws:
+        def _pair(i=i, mine=mine, chunks_to_sib=chunks_to_sib):
+            for c in chunks_to_sib():
                 c.start()
-            # The sibling's block for my owner, merged a head chunk at a time
-            # as its chunks land; each merged chunk leaves at once.
-            rsem = sib_recv.at[parity, i]
-            sib_lse, sib_out = sib_l.at[parity, i], sib_o.at[parity, i]
-            pltpu.make_async_copy(sib_lse, sib_lse, rsem.at[0]).wait()
-            fac = _dcp_pair_weights(lse_ref.at[mine], sib_lse, mrg_l.at[parity, i],
-                                    fac_ref, o_ref.shape[1])
-            sends = to_owner()
-            sends[0].start()
-            for c, heads in enumerate(chunks):
-                part = sib_out.at[heads]
-                pltpu.make_async_copy(part, part, rsem.at[1 + c]).wait()
-                _dcp_pair_heads(o_ref.at[mine], sib_out, mrg_o.at[parity, i], fac,
-                                range(heads.start, heads.start + n_chunk),
-                                o_ref.shape[1])
-                sends[1 + c].start()
+            merge_send(i, step, o_ref.at[mine], lse_ref.at[mine])
             # The raw copies (their source is this step's output block) are
             # waited with the merged ones, before that block is written again.
 
 
 def _dcp_send_begin(head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem, recv_lse_sem,
-                    spec, interpret, send_sem, pair=None, **kw):
+                    spec, interpret, send_sem, pair=None, staged=False, **kw):
     """Before a `dcp_send` grid step's body: the call's barrier signals
     (step 0), and the wait for the sends of two steps back, whose source
-    buffer this step writes."""
+    buffer this step writes (not when they send from `DcpSend.stage`'s
+    buffers)."""
+    defer = pair is not None and spec.defer
     b = pl.program_id(0)
     refs = (head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem, recv_lse_sem,
             send_sem, spec, interpret)
@@ -3306,39 +3511,66 @@ def _dcp_send_begin(head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem, recv_lse
                 device_id_type=pl.DeviceIdType.MESH,
             )
 
+    if staged:
+        return
+
     @pl.when(b >= 2)
     def _retire():
-        _dcp_sends(b - 2, lambda c: c.wait_send(), refs, pair, kw, mode="retire")
+        # `DcpSend.defer`: the merged sends wait for their buffer's next merge.
+        mode = "retire_raw" if defer else "retire"
+        _dcp_sends(b - 2, lambda c: c.wait_send(), refs, pair, kw, mode=mode)
 
 
-def _dcp_sends(step, op, refs, pair, kw, mode):
+def _dcp_sends(step, op, refs, pair, kw, mode, num_steps=None):
     if pair is None:
         _dcp_send_each(step, op, *refs, **kw)
     else:
-        _dcp_pair_step(step, op, *refs, pair, **kw, mode=mode)
+        _dcp_pair_step(step, op, *refs, pair, **kw, mode=mode, num_steps=num_steps)
 
 
 def _dcp_send_blocks(head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem, recv_lse_sem,
-                     send_sem, spec, interpret, *, num_steps, pair=None, **kw):
+                     send_sem, spec, interpret, *, num_steps, pair=None, stage=None,
+                     **kw):
     """After a `dcp_send` grid step's body: its head blocks to their owners
     (once every peer has entered the call: their receive buffers are live);
     the last step waits for every send still running (its source buffers end
-    with the call) and for the peers' blocks of this rank's heads."""
+    with the call) and for the peers' blocks of this rank's heads.
+    `stage` (`DcpSend.stage`): each step's blocks go out from a copy of their
+    own, and the drain waits for every step's sends."""
     b = pl.program_id(0)
-    refs = (head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem, recv_lse_sem,
-            send_sem, spec, interpret)
+
+    def refs_of(step):
+        src_o, src_l = (o_ref, lse_ref) if stage is None else (
+            stage[0].at[step], stage[1].at[step])
+        return (head_ref, src_o, src_l, recv, recv_lse, recv_sem, recv_lse_sem,
+                send_sem, spec, interpret)
+
+    refs = refs_of(b)
 
     @pl.when(b == 0)
     def _barrier():
         pl.semaphore_wait(pltpu.get_barrier_semaphore(), spec.dcp - 1)
 
+    if stage is not None:
+        stage[0][b] = o_ref[...]
+        stage[1][b] = lse_ref[...]
     _dcp_sends(b, lambda c: c.start(priority=DCP_SEND_PRIORITY), refs, pair, kw,
-               mode="send")
+               mode="send", num_steps=num_steps)
 
     @pl.when(b == num_steps - 1)
     def _drain():
-        for step in ([b - 1] if num_steps > 1 else []) + [b]:
-            _dcp_sends(step, lambda c: c.wait_send(), refs, pair, kw, mode="retire")
+        steps = range(num_steps) if stage is not None else (
+            ([b - 1] if num_steps > 1 else []) + [b])
+        for step in steps:
+            _dcp_sends(step, lambda c: c.wait_send(), refs_of(step), pair, kw,
+                       mode="retire")
+        if pair is not None and spec.defer and num_steps > 2:
+            # The merged sends of step b - 2 (deferred), and with `DcpSend.early`
+            # of each step whose buffer no merge reused, wait here.
+            for back in range(2, _dcp_merged_slots(spec) + 1):
+                if num_steps - 1 - back >= 0:
+                    _dcp_sends(b - back, lambda c: c.wait_send(), refs, pair, kw,
+                               mode="retire_merged")
         # One block of each peer, or (pairs) of the sibling and of each other
         # chip's same-index core.
         arrivals = spec.dcp - 1 if pair is None else kw["num_kv_heads"]
@@ -4937,9 +5169,7 @@ WORK_LIST_KERNEL_ENV = "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_KERNEL"
 ONE_CALL_ENV = "TPU_MINIMAX_M3_MSA_DECODE_ONE_CALL"
 # Decode batches: at most this many tokens per KV head (64 requests x 8).
 _DECODE_MAX_TOKENS = 512
-# Decode calls of at least this many rows read q from HBM (`_attention_call`
-# `q_in_hbm`).
-_Q_IN_HBM_MIN_TOKENS = 128
+DECODE_Q_IN_HBM_ENV = "TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM"
 # `pair` decode calls run their one-group tiles up to this many at a time
 # (`_pair_loop`): the tiles' dependency chains interleave in one body, whose
 # serial chain a set pays once (kernel bench at DCP 8, against four a body:
@@ -4968,12 +5198,14 @@ _LEAN_MIN_TOKENS = 48
 # intervals run sets of this many tiles (`decode_small_sets`).
 DECODE_SMALL_SETS_ENV = "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS"
 DECODE_SMALL_SETS_LEAN_ENV = "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN"
+DECODE_SMALL_SETS_TWO_ENV = "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_TWO"
+DECODE_LEAN_FULL_WIDTH_ENV = "TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH"
 _SMALL_SET_TILES = 4
 # `pair` decode calls whose work list comes from `_packed_work_kernel` order
 # each grid step's one-group tiles by page count (`_sorted_step_groups`), so a
 # set of tiles runs at the width of similar tiles.
 _DECODE_SORT_SETS = True
-# `pair` decode calls with q in HBM (`_Q_IN_HBM_MIN_TOKENS`) copy their query
+# `pair` decode calls with q in HBM (`decode_q_in_hbm`) copy their query
 # blocks themselves (`_attention_call` `q_manual`).
 _DECODE_Q_MANUAL = True
 # Paired one-call decode calls write their lse head-major (`_attention_call`
@@ -5034,6 +5266,23 @@ def decode_qk8_min_tokens() -> int:
     return envs.TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS
 
 
+def decode_q_in_hbm(num_tokens: int) -> bool:
+    """Whether a decode call of `num_tokens` tokens reads q from HBM
+    (`_attention_call` `q_in_hbm`: copied by the call itself where `q_manual`
+    holds, else streamed by its q BlockSpec; TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM
+    token intervals, read when the program is traced). A decode call's q has just
+    crossed the DCP query all-gather: an XLA copy of it into VMEM waits on
+    the gather and holds up the call (measured faster at 128..512 rows; at
+    16 / 32 rows the copy is cheap and the VMEM q faster)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_send_merge
+
+    spans = msa_dcp_send_merge._intervals(
+        DECODE_Q_IN_HBM_ENV, envs.TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM
+    )
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
+
+
 def decode_small_sets(num_tokens: int) -> bool:
     """Whether a paired decode call of `num_tokens` tokens runs the 32-token
     call's code (TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS token intervals, read
@@ -5075,12 +5324,81 @@ def decode_small_sets_lean(num_tokens: int) -> bool:
     return hit
 
 
+def decode_small_set_tiles(num_tokens: int) -> int:
+    """Tiles a set of a small-set decode call of `num_tokens` tokens holds:
+    2 at the TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_TWO token intervals (read
+    when the program is traced), else `_SMALL_SET_TILES`. Same bits. A
+    48-token sending call (6 tiles a grid step) compiles 9.9K final bundles
+    with 2-tile sets against 19.9K with a 4-tile set and its closing 2-tile
+    set (deviceless compile)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_send_merge
+
+    spans = msa_dcp_send_merge._intervals(
+        DECODE_SMALL_SETS_TWO_ENV, envs.TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_TWO
+    )
+    if any(lo <= num_tokens <= hi for lo, hi in spans):
+        _proof(
+            DECODE_SMALL_SETS_TWO_ENV,
+            f"MSA decode small sets run 2-tile sets at {num_tokens} tokens",
+        )
+        return 2
+    return _SMALL_SET_TILES
+
+
 def decode_lean(num_tokens: int) -> bool:
     """Whether a paired decode call of `num_tokens` tokens runs `lean` sets
     (`_LEAN_MIN_TOKENS`, `decode_small_sets`, `decode_small_sets_lean`)."""
     return num_tokens >= _LEAN_MIN_TOKENS and (
         not decode_small_sets(num_tokens) or decode_small_sets_lean(num_tokens)
     )
+
+
+def decode_lean_full_width(num_tokens: int) -> bool:
+    """Whether a lean paired decode call of `num_tokens` tokens runs the
+    groups it takes one by one at the full step width only
+    (TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH token intervals, read when the
+    program is traced). Same bits, 2.0-2.6k fewer final bundles (25510 ->
+    22906 at 96 tokens, 15647 -> 13628 small + lean at 160; deviceless
+    compile), for the full width's compute on the rare steps that would take a
+    narrow body: a smaller call loads sooner where its entry load is exposed."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_send_merge
+
+    spans = msa_dcp_send_merge._intervals(
+        DECODE_LEAN_FULL_WIDTH_ENV, envs.TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH
+    )
+    hit = decode_lean(num_tokens) and any(lo <= num_tokens <= hi for lo, hi in spans)
+    if hit:
+        _proof(
+            DECODE_LEAN_FULL_WIDTH_ENV,
+            f"MSA lean decode one-by-one groups at full width at {num_tokens} tokens",
+        )
+    return hit
+
+
+def decode_qk_ahead(num_tokens: int) -> int:
+    """Tiles of a lean paired set whose QK dots run ahead in a decode call of
+    `num_tokens` tokens (TPU_MINIMAX_M3_MSA_DECODE_QK_AHEAD ``<lo>-<hi>:<n>``
+    items, read when traced; else `_DECODE_QK_AHEAD`). Same values: only the
+    order of the set's dots and softmaxes changes."""
+    from vllm_torchtpu import envs
+
+    spec = envs.TPU_MINIMAX_M3_MSA_DECODE_QK_AHEAD.replace(";", ",")
+    for item in filter(None, (x.strip() for x in spec.split(","))):
+        span, sep, n = item.partition(":")
+        lo, _, hi = span.partition("-")
+        if not (sep and n.isdigit() and lo.isdigit() and hi.isdigit()):
+            raise ValueError(
+                f"TPU_MINIMAX_M3_MSA_DECODE_QK_AHEAD={item!r}: want <lo>-<hi>:<n>"
+            )
+        if int(lo) <= num_tokens <= int(hi):
+            _proof(
+                "TPU_MINIMAX_M3_MSA_DECODE_QK_AHEAD",
+                f"MSA lean decode sets: QK dots {n} tiles ahead at {num_tokens} tokens",
+            )
+            return int(n)
+    return _DECODE_QK_AHEAD
 
 
 def decode_wide_widths(num_tokens: int) -> bool:
@@ -5094,12 +5412,12 @@ def decode_tiles_per_body(num_tokens: int) -> int:
     """Tiles a set of a paired decode call of `num_tokens` tokens runs at most
     (`_pair_loop`)."""
     if decode_small_sets(num_tokens):
+        tiles = decode_small_set_tiles(num_tokens)
         _proof(
             DECODE_SMALL_SETS_ENV,
-            f"MSA decode tiles run up to {_SMALL_SET_TILES} at a time at "
-            f"{num_tokens} tokens",
+            f"MSA decode tiles run up to {tiles} at a time at {num_tokens} tokens",
         )
-        return _SMALL_SET_TILES
+        return tiles
     return _DECODE_TILES_PER_BODY
 
 
@@ -5249,11 +5567,7 @@ def _chunked_call(
     most = DECODE_TILES_PER_STEP if decode and decode_pair() else TILES_PER_STEP
     tiles_per_step = _tiles_per_step(num_tiles, block_q, align, most)
     if decode:
-        # A decode call's q has just crossed the DCP query all-gather: an XLA
-        # copy of it into VMEM would wait on the gather and hold up the call
-        # (measured faster at 128..512 rows; at 16 / 32 rows the copy is cheap
-        # and the VMEM q faster).
-        q_in_hbm = num_tokens >= _Q_IN_HBM_MIN_TOKENS
+        q_in_hbm = decode_q_in_hbm(num_tokens)
         qk8 = frozenset({"qk8"} if decode_qk8(num_tokens) else ())
         if qk8:
             _proof(

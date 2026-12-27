@@ -155,8 +155,6 @@ def split_dot_streamed(x: jax.Array, s: jax.Array, w: jax.Array) -> jax.Array:
 # lanes (TP8 qkv_proj with TPU_MINIMAX_M3_DCP_GROUP_KV_PROJ: 1920 columns).
 _WIDEN_COLS = 256
 _LANES = 128
-# `widen_matmul`'s head room over the buffers it counts.
-_WIDEN_MARGIN = 2 << 20
 # `widen_norm_matmul` normalizes this many rows at a time (bounding its f32
 # temporaries).
 _NORM_ROWS = 32
@@ -174,18 +172,11 @@ def _widen_est_flops(rows: int, k: int, n: int) -> int:
 
 
 def widen_matmul_vmem_bytes(rows: int, k: int, n: int) -> int:
-    """VMEM footprint of `widen_matmul`: the bf16 rows, the weight, the column
-    scales, the bf16 result, and two column blocks' widened weight and f32
-    result."""
-    cols = min(_WIDEN_COLS, n)
-    return (
-        rows * k * 2
-        + k * n
-        + n * 2 * 16
-        + rows * n * 2
-        + 2 * (k * cols * 2 + rows * cols * 4)
-        + _WIDEN_MARGIN
-    )
+    """VMEM footprint of `widen_matmul`: the bf16 rows, the weight and the
+    column scales, plus its scoped limit (the bf16 result, two column blocks'
+    f32 result and the margin). The widened column blocks need no VMEM beyond
+    that: the call compiles within it (test_scoped_limits_compile_for_tpu7x)."""
+    return rows * k * 2 + k * n + n * 2 * 16 + widen_matmul_scoped_bytes(rows, k, n)
 
 
 def widen_matmul_scoped_bytes(rows: int, k: int, n: int) -> int:
@@ -250,9 +241,15 @@ def widen_matmul(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
 def widen_norm_matmul_vmem_bytes(rows: int, k: int, n: int) -> int:
     """VMEM footprint of `widen_norm_matmul`: `widen_matmul`'s, plus the
     residual rows, their (lane-padded) inverse RMS, the norm weight and one
-    normalization step's f32 temporaries."""
+    normalization step's f32 temporaries, plus two widened column blocks of
+    head room: with less, the TP8 group-KV qkv_proj takes this call at 224
+    and 256 rows, whose larger VMEM need left the weight's prefetch exposed
+    there (+6.3 us/layer copy-done, T224 step +5.6%, leg microbench XProf
+    j-26cc87fc)."""
+    cols = min(_WIDEN_COLS, n)
     return (
         widen_matmul_vmem_bytes(rows, k, n)
+        + 2 * k * cols * 2
         + rows * k * 2
         + rows * 128 * 4
         + 8 * k * 4

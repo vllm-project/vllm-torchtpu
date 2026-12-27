@@ -71,7 +71,7 @@ def _sum_norm_quant(eps, shard, parts, weight):
     return r, nf, amax, q, scale
 
 
-def _kernel(eps, res, rows, out, blocks, interpret, shard_ref, *refs):
+def _kernel(eps, res, rows, ep_rows, out, blocks, interpret, shard_ref, *refs):
     refs = list(refs)
     parts = [refs.pop(0)[...] for _ in range(blocks)]
     w_ref = refs.pop(0)
@@ -82,6 +82,8 @@ def _kernel(eps, res, rows, out, blocks, interpret, shard_ref, *refs):
         normed_ref, scale_ref = refs.pop(0), refs.pop(0)
         normed_ref[...] = q
         scale_ref[...] = scale
+    if ep_rows:
+        refs.pop(0)[...] = q.reshape(ep_rows_shape(*q.shape))
     if out == "words":
         (words_ref,) = refs
         words_ref[...] = col_words(q, interpret=interpret)
@@ -91,7 +93,7 @@ def _kernel(eps, res, rows, out, blocks, interpret, shard_ref, *refs):
 
 
 def _pipelined_kernel(eps, n, tm, outs, blocks, interpret, shard_hbm, *refs):
-    """``outs``: the HBM outputs written, of ("res", "rows", "words"); the
+    """``outs``: the HBM outputs written, of ("res", "rows", "ep", "words"); the
     scales go to a whole-shard VMEM output. Input blocks ride a ring of
     PIPELINE_DEPTH buffers, output blocks a double buffer. A block moves and
     computes as two halves: the first half computes while the second lands,
@@ -159,6 +161,8 @@ def _pipelined_kernel(eps, n, tm, outs, blocks, interpret, shard_hbm, *refs):
                 eps, shard_buf[slot, rows], parts, w_ref[...]
             )
             values = {"res": r, "rows": q}
+            if "ep" in outs:
+                values["ep"] = q.reshape(ep_rows_shape(*q.shape))
             if "words" in outs:
                 values["words"] = col_words(q, interpret=interpret)
             for name in outs:
@@ -186,14 +190,29 @@ def _pipeline_rows(rows: int) -> int | None:
     return tm if rows >= 2 * tm and rows % tm == 0 else None
 
 
-def _pipelined(shard, blocks, weight, *, eps, tm, res, rows, words, interpret):
+def _pipelined(shard, blocks, weight, *, eps, tm, res, rows, ep_rows, words, interpret):
     n, hidden = shard.shape
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    outs = [name for name, on in (("res", res), ("rows", rows), ("words", words)) if on]
-    dtypes = {"res": jnp.bfloat16, "rows": FP8, "words": jnp.int32}
-    widths = {"res": hidden, "rows": hidden, "words": hidden // 4}
+    outs = [
+        name
+        for name, on in (
+            ("res", res),
+            ("rows", rows),
+            ("ep", ep_rows),
+            ("words", words),
+        )
+        if on
+    ]
+    dtypes = {"res": jnp.bfloat16, "rows": FP8, "ep": FP8, "words": jnp.int32}
+    # A row's shape in each output.
+    widths = {
+        "res": (hidden,),
+        "rows": (hidden,),
+        "ep": ep_rows_shape(1, hidden)[1:],
+        "words": (hidden // 4,),
+    }
     out_specs = [hbm] * len(outs)
-    out_shape = [pltpu.HBM((n, widths[o]), dtypes[o]) for o in outs]
+    out_shape = [pltpu.HBM((n, *widths[o]), dtypes[o]) for o in outs]
     if rows:
         out_specs.append(pl.BlockSpec(memory_space=pltpu.VMEM))
         out_shape.append(jax.ShapeDtypeStruct((n, 1), jnp.float32))
@@ -201,7 +220,7 @@ def _pipelined(shard, blocks, weight, *, eps, tm, res, rows, words, interpret):
         pltpu.VMEM((PIPELINE_DEPTH, tm, b.shape[1]), jnp.bfloat16)
         for b in (shard, *blocks)
     ]
-    scratch += [pltpu.VMEM((2, tm, widths[o]), dtypes[o]) for o in outs]
+    scratch += [pltpu.VMEM((2, tm, *widths[o]), dtypes[o]) for o in outs]
     scratch += [
         # One per half: a half's wait must count only its own copies' bytes.
         pltpu.SemaphoreType.DMA((PIPELINE_DEPTH, 2)),
@@ -222,11 +241,16 @@ def _pipelined(shard, blocks, weight, *, eps, tm, res, rows, words, interpret):
         *(pltpu.with_memory_space_constraint(x, pltpu.HBM) for x in (shard, *blocks)),
         weight.reshape(1, hidden).astype(jnp.float32),
     )
-    if rows:  # the call's order: e4m3 rows, scales, words
+    if rows:  # the call's order: e4m3 rows, scales, ep rows, words
         result = list(result)
         scales = result.pop()
         result.insert(outs.index("rows") + 1, scales)
     return tuple(result)
+
+
+def ep_rows_shape(rows: int, hidden: int) -> tuple[int, int, int]:
+    """`add_norm_quant`'s ``ep_rows`` shape: each row as its lane blocks."""
+    return rows, hidden // 128, 128
 
 
 def col_words(q: jax.Array, *, interpret: bool = False) -> jax.Array:
@@ -248,7 +272,16 @@ def col_words(q: jax.Array, *, interpret: bool = False) -> jax.Array:
 
 @functools.partial(
     jax.jit,
-    static_argnames=("eps", "block_rows", "interpret", "words", "fp4", "res", "rows"),
+    static_argnames=(
+        "eps",
+        "block_rows",
+        "interpret",
+        "words",
+        "fp4",
+        "res",
+        "rows",
+        "ep_rows",
+    ),
 )
 def add_norm_quant(
     shard: jax.Array,
@@ -262,6 +295,7 @@ def add_norm_quant(
     fp4: bool = False,
     res: bool = True,
     rows: bool = True,
+    ep_rows: bool = False,
 ) -> tuple[jax.Array, ...]:
     """(shard + update, e4m3 rows of rms_norm(shard + update) * weight, their
     f32 scales [S, 1]). ``weight`` is the f32 Gemma weight (1 + w), ``[H]``.
@@ -271,6 +305,10 @@ def add_norm_quant(
     takes there. ``fp4`` adds instead the rows in `fp4_rows`' packed 4-bit
     format and their f32 row scales [S, 1] (TPU_MINIMAX_M3_SP_FP4_GATHER);
     the e4m3 rows and scales stay those of the router.
+    ``ep_rows`` adds the e4m3 rows again as [S, H / 128, 128] (after the
+    scales): each row's bytes contiguous, the shape `fused_ep_moe_v2`
+    all-gathers rows in, so the gather sends them without relaying the
+    [S, H] rows out twice first (two copies, ~9 us at 1024 rows of 6144).
     ``res`` / ``rows`` False leave out the sum / the e4m3 rows and scales: a
     call that writes only what an all-gather sends ends sooner, and the rest
     can come from a second call while the gather runs (same bits).
@@ -287,7 +325,8 @@ def add_norm_quant(
     assert not (words and fp4)
     assert not words or hidden % 512 == 0, hidden
     assert not fp4 or fp4_rows.supported(tm, hidden), (tm, hidden)
-    assert res or rows or words or fp4
+    assert res or rows or ep_rows or words or fp4
+    assert not ep_rows or (hidden % 128 == 0 and not fp4), hidden
     widths = [b.shape[1] for b in blocks]
     assert sum(widths) == hidden and all(b.shape[0] == n for b in blocks), widths
     assert all(x.dtype == jnp.bfloat16 for x in (shard, *blocks))
@@ -305,6 +344,9 @@ def add_norm_quant(
             jax.ShapeDtypeStruct((n, hidden), FP8),
             jax.ShapeDtypeStruct((n, 1), jnp.float32),
         ]
+    if ep_rows:
+        out_specs.append(pl.BlockSpec(ep_rows_shape(tm, hidden), lambda i: (i, 0, 0)))
+        out_shape.append(jax.ShapeDtypeStruct(ep_rows_shape(n, hidden), FP8))
     if words:
         out_specs.append(pl.BlockSpec((tm, hidden // 4), lambda i: (i, 0)))
         out_shape.append(jax.ShapeDtypeStruct((n, hidden // 4), jnp.int32))
@@ -325,12 +367,15 @@ def add_norm_quant(
             tm=tp,
             res=res,
             rows=rows,
+            ep_rows=ep_rows,
             words=words,
             interpret=interpret,
         )
     out = "words" if words else "fp4" if fp4 else None
     return tight_vmem.pallas_call(
-        functools.partial(_kernel, eps, res, rows, out, len(blocks), interpret),
+        functools.partial(
+            _kernel, eps, res, rows, ep_rows, out, len(blocks), interpret
+        ),
         grid=(n // tm,),
         in_specs=[
             row,

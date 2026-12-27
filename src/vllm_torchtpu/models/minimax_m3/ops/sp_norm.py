@@ -30,6 +30,7 @@ def _fake(
     fp4: bool,
     res: bool,
     rows: bool,
+    ep_rows: bool,
 ) -> tuple[torch.Tensor, ...]:
     n, hidden = shard.shape
     out = []
@@ -38,6 +39,10 @@ def _fake(
     if rows:
         out.append(shard.new_empty(shard.shape, dtype=torch.float8_e4m3fn))
         out.append(shard.new_empty((n, 1), dtype=torch.float32))
+    if ep_rows:
+        out.append(
+            shard.new_empty(sp_norm.ep_rows_shape(n, hidden), dtype=torch.float8_e4m3fn)
+        )
     if words:
         out.append(shard.new_empty((n, hidden // 4), dtype=torch.int32))
     if fp4:
@@ -56,12 +61,13 @@ def get_add_norm_quant_op(
     res: bool = True,
     rows: bool = True,
     blocks: bool = False,
+    ep_rows: bool = False,
 ) -> Callable[..., tuple[torch.Tensor, ...]]:
     """`sp_norm.add_norm_quant` as a torch op, built once per (eps, outputs)
     from module ``__init__`` (as `ops.msa.get_msa_op`); its outputs come as
     a tuple, a single one too (the op's schema returns a tensor list).
     ``blocks``: the op takes the update as a list of column blocks."""
-    outputs = dict(words=words, fp4=fp4, res=res, rows=rows)
+    outputs = dict(words=words, fp4=fp4, res=res, rows=rows, ep_rows=ep_rows)
 
     def _jax(
         shard: jax.Array, update: jax.Array, weight: jax.Array
@@ -78,6 +84,7 @@ def get_add_norm_quant_op(
     name += "_fp4" if fp4 else ""
     name += "" if res else "_nores"
     name += "" if rows else "_norows"
+    name += "_eprows" if ep_rows else ""
     name += "_blocks" if blocks else ""
     op = pallas.jax_op(
         name.replace(".", "p").replace("-", "m"), _jax_blocks if blocks else _jax

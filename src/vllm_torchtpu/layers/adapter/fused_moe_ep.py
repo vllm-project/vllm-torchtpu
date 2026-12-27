@@ -42,6 +42,8 @@ even at decode. The 35B proxy predicts the opposite (TPOT +3.9%), which is the
 usual story for anything that scales with hidden size.
 """
 
+import functools
+import math
 from typing import Any
 
 import jax
@@ -63,7 +65,14 @@ from vllm_torchtpu.distributed.ep_mesh import (
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     HIDDEN_LANE_BLOCK,
     PACK4,
+    PRESUM_MAX_STRIDE,
     U32_SUBLANE_TILE,
+    mesh_wire_hops,
+    presum_smem_bytes,
+    presum_supported,
+    ragged_stride_bound,
+    relay_smem_bytes,
+    relay_tokens_bound,
     token_gather_smem_bytes,
 )
 from vllm_torchtpu.layers.adapter import token_padding
@@ -1043,15 +1052,32 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             "the Pallas TP all-reduce armed on a rank-ordered mesh"
         )
         return None
+    mesh = armed.mesh
+    hidden = layer.w13_weight.shape[1]
+    inter = layer.w2_weight.shape[1]
+    topk = layer.moe_config.experts_per_token
+    slots = layer.w13_weight.shape[0] * mesh.shape[EP_AXIS_NAME]
     needed_smem = _SMEM_OVERHEAD_BYTES + token_gather_smem_bytes(_SP_TILE_M)
+    # The largest step that pre-sums sizes its list: the scheduler's cap
+    # (unknown: 0), within the stride presum_supported accepts.
+    cap = _max_node_tokens(1)
+    # The chip pre-sum runs on a mesh that pairs each chip's two cores; its
+    # relay list is sized by the cap, within the largest step it takes.
+    presum_chips = False
+    if envs.MOE_FUSED_EP_V2_SHARDED_PLAN and (cap == 0 or cap >= _SP_PRESUM_MIN_TOKENS):
+        stride = PRESUM_MAX_STRIDE
+        if cap:
+            stride = min(stride, ragged_stride_bound(cap, topk, slots, _SP_TILE_M))
+        needed_smem += presum_smem_bytes(stride)
+        presum_chips = _pairs_chip_cores(mesh)
+        if presum_chips:
+            bound = relay_tokens_bound(topk, slots, _SP_TILE_M)
+            needed_smem += relay_smem_bytes(min(cap, bound) if cap else bound)
     if needed_smem > _smem_capacity_bytes():
         logger.warning_once(
             "Fused EP SP MoE not engaged: %d B of SMEM needed", needed_smem
         )
         return None
-    mesh = armed.mesh
-    hidden = layer.w13_weight.shape[1]
-    inter = layer.w2_weight.shape[1]
     rhs_qb = hidden // layer.w13_weight_scale.shape[1]
     # The kernel rescores the picks from the logits, which equals the
     # caller's weights only for a plain top-k router.
@@ -1066,9 +1092,14 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         logger.warning_once("Fused EP SP MoE not engaged: %s", reason)
         return None
     scoring_fn, _, routed_scale = _routing_config(layer)
-    topk = layer.moe_config.experts_per_token
     renormalize = layer.renormalize
     sharded_plan = envs.MOE_FUSED_EP_V2_SHARDED_PLAN
+    # The routing payload (a few tens of KiB a rank) goes through the armed
+    # Pallas gather where TPU_TP_PALLAS_SMALL_ALL_GATHER armed one: XLA's
+    # all-gather of it is a synchronous all-reduce, 22 us a layer on
+    # MiniMax-M3.1 8192-token prefill steps.
+    small_exchange = armed.gather_op is not None
+    wire_hops = _mesh_wire_hops(mesh)
     spec, whole = PartitionSpec(EP_AXIS_NAME), PartitionSpec()
 
     # Operands in the order the shared-in-combine SP path first reads the
@@ -1090,6 +1121,10 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         rank: jax.Array,
     ) -> jax.Array:
         del rx_table, experts_start
+        # Rows may come as [T, H / 128, 128] (`fused_moe_ep_sp`): the kernel's
+        # own view of them, which this reshape and its inverse in the layer
+        # cancel out of.
+        x = x.reshape(x.shape[0], -1)
         gating = jax.shard_map(
             _mask_padded_rows,
             mesh=mesh,
@@ -1098,6 +1133,11 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             check_vma=False,
         )(gating, is_padding, rank)
         w1_scale, w2_scale, packed = _sp_block_scales(w1_scale, w2_scale)
+        presum = (
+            sharded_plan
+            and x.shape[0] >= _SP_PRESUM_MIN_TOKENS
+            and presum_supported(x.shape[0], topk, slots, _SP_TILE_M, hidden)
+        )
         return fused_ep_moe_v2(
             x,
             w1,
@@ -1108,7 +1148,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             topk=topk,
             renormalize=renormalize,
             mesh=mesh,
-            capacity=_SP_TILE_M,
+            capacity=_sp_tile_m(x.shape[0]),
             height_rungs=_SP_HEIGHT_RUNGS,
             commit_slab=True,
             weight_format=WeightFormat.FP4,
@@ -1123,6 +1163,25 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             packed_scales=packed,
             sharded_plan=sharded_plan,
             x_scale=x_scale,
+            # Safe off only while the next remote-DMA kernel opens with a
+            # barrier or sits behind a collective (the builder's
+            # `tail_barrier`); under PCP the attention's streaming kernel can
+            # follow this op with neither.
+            tail_barrier=_pcp_size(layer) > 1,
+            wire_hops=wire_hops,
+            presum_rows=presum,
+            presum_chips=presum
+            and presum_chips
+            and x.shape[0] >= _SP_PRESUM_CHIPS_MIN_TOKENS
+            and presum_supported(
+                x.shape[0], topk, slots, _SP_TILE_M, hidden, chips=True
+            ),
+            agq_min_local_tokens=_sp_agq_min_local_tokens(),
+            # One SparseCore call for the slab tables: as one each, XLA issues
+            # them one after another behind the shared expert, the second and
+            # third with the TensorCore waiting in front of the kernel.
+            one_scatter=True,
+            small_exchange=small_exchange,
         )
 
     key = (
@@ -1147,13 +1206,15 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         )
         op.register_fake(
             lambda x, *_args, **_kwargs: torch.empty(
-                x.shape, dtype=torch.bfloat16, device=x.device
+                (x.shape[0], math.prod(x.shape[1:])),
+                dtype=torch.bfloat16,
+                device=x.device,
             )
         )
         _SP_OPS[key] = op
     logger.info_once(
         "Fused EP SP MoE armed | hidden=%d slots=%d topk=%d rhs_qb=%d act=%s "
-        "scoring=%s routed_scale=%s sharded_plan=%s",
+        "scoring=%s routed_scale=%s sharded_plan=%s presum_chips=%s",
         hidden,
         layer.w13_weight.shape[0] * mesh.shape[EP_AXIS_NAME],
         topk,
@@ -1162,6 +1223,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         scoring_fn,
         routed_scale,
         sharded_plan,
+        presum_chips,
     )
     return op
 
@@ -1178,13 +1240,75 @@ def _mask_padded_rows(gating, is_padding, rank):
 
 # The SP op's tile: an SP step's ~4096 routed rows per rank over 16 experts
 # fill 256-row tiles, which halve the per-row weight requantization of 128-row
-# ones; two height rungs keep a short tail tile at 128 rows. Its tiles ship
-# through the HBM slab (`commit_slab`): there the wire is the longer of compute
-# and transport, and shipping from the staging buffer stalls the tile loop on
-# it. Measured on MiniMax-M3.1 prefill shapes (1024 rows/rank, ep 8, top-4):
-# kernel 783 -> 686 us, same output bits.
+# ones. One tile height per step (`_sp_tile_m` picks it by the step's size):
+# a second (a 128-row tail) is a second copy of the FFN body, and the larger
+# program costs every call more than the short tails save (13-17 us per call
+# on served MiniMax-M3.1 routing). Its tiles ship through the HBM slab
+# (`commit_slab`): there the wire is the longer of compute and transport, and
+# shipping from the staging buffer stalls the tile loop on it. Measured on
+# MiniMax-M3.1 prefill shapes (1024 rows/rank, ep 8, top-4): kernel 783 -> 686
+# us, same output bits.
 _SP_TILE_M = 256
-_SP_HEIGHT_RUNGS = 2
+_SP_HEIGHT_RUNGS = 1
+# Below _SP_SMALL_TILE_MAX_TOKENS an SP step's routed rows (~T / 2 per rank
+# over 16 experts) leave most experts one short visit, where the tile's FFN
+# runs whole whatever its live rows: the 128-row tile's body is ~17% shorter.
+# Measured on MiniMax-M3.1 prefill shapes (ep 8, top-4), kernel us at
+# 1024/2048/3072 tokens, same output bits: uniform routing 276/282/288 ->
+# 231/238/248; served routing counts, whose hot experts take a second tile,
+# 275/306/335 -> 254/313/335. In served prefill steps (leg microbench, per-layer
+# median) 272/302/312 -> 238/291/320: from 3072 tokens the second tiles of the
+# experts over 128 rows cost more than the shorter body saves.
+_SP_SMALL_TILE_M = 128
+_SP_SMALL_TILE_MAX_TOKENS = 3072
+
+
+def _sp_tile_m(num_tokens: int) -> int:
+    """The SP op's tile height for a step of ``num_tokens`` tokens."""
+    if num_tokens < _SP_SMALL_TILE_MAX_TOKENS:
+        return _SP_SMALL_TILE_M
+    return _SP_TILE_M
+
+
+# Steps from which the SP op pre-sums a token's rows per expert shard
+# (`fused_ep_moe_v2`'s ``presum_rows``), and across a chip's two cores
+# (`presum_chips`, where the mesh pairs them: `_pairs_chip_cores`). On
+# MiniMax-M3.1 prefill shapes the kernel is bound by its bf16 return push
+# over the off-chip links at 6144 and 8192 tokens and by compute at 4096,
+# where the pre-sum's own work would be a net cost. The chip step pays off
+# from 8192: with it at 6144 as well that step measured -1.34% against -2.49%
+# with the per-shard pre-sum alone.
+_SP_PRESUM_MIN_TOKENS = 6144
+_SP_PRESUM_CHIPS_MIN_TOKENS = 8192
+# Local tokens from which the SP op's slab scatters wait for its activation
+# all-gather (`fused_ep_moe_v2`'s ``agq_min_local_tokens``). Unfenced, XLA
+# enqueues the all-gather behind the scatters, so the replica split, the
+# routing exchange and the routing plan all run in front of it: on
+# MiniMax-M3.1 prefill steps of 4096 and 6144 tokens (512 / 768 rows per rank)
+# 67 / 85 us per layer ahead of a 109 / 160 us collective. Fenced from 512,
+# those steps measure -0.9 / -3.0% step time.
+_SP_AGQ_MIN_LOCAL_TOKENS = 512
+
+
+def _sp_agq_min_local_tokens() -> int | None:
+    """`_SP_AGQ_MIN_LOCAL_TOKENS`, or None (no fence) where libtpu's
+    scheduler does not model the SparseCore offload queues
+    (--xla_tpu_enable_sparse_core_offload_queuing_in_lhs=false). It then
+    enqueues the unfenced scatters behind the all-gather rather than in front
+    of it, and they run on the other SparseCore while it lands instead of
+    after it: on MiniMax-M3.1 8192-token prefill steps, 28 -> 21 us per layer
+    between the all-gather's end and the kernel. With the queues modeled,
+    unfenced scatters put the all-gather behind the routing plan again. The
+    flag comes from the deployment's libtpu arguments (MiniMax-M3.1's prefill
+    leg sets it with --xla_tpu_sparse_core_all_gather_latency_multiplier=2);
+    nothing in this tree sets it."""
+    from vllm_torchtpu.env_override import libtpu_flag_value
+
+    queuing = libtpu_flag_value("--xla_tpu_enable_sparse_core_offload_queuing_in_lhs")
+    if queuing is not None and queuing.lower() in ("false", "0"):
+        return None
+    return _SP_AGQ_MIN_LOCAL_TOKENS
+
 
 # `prebuild_fused_moe_ep_sp`'s ops, keyed by what they close over.
 _SP_OPS: dict[tuple, Any] = {}
@@ -1199,7 +1323,9 @@ def fused_moe_ep_sp(
     slot_ids: torch.Tensor,
 ) -> torch.Tensor:
     """`prebuild_fused_moe_ep_sp`'s op on this rank's own e4m3 rows [T, H]
-    and their f32 scales [T, 1], which the kernel sends as they are: the
+    (or [T, H / 128, 128], the view the kernel's all-gather sends, which
+    spares it relaying [T, H] rows out) and their f32 scales [T, 1], which
+    the kernel sends as they are: the
     routed sum for those rows, bf16. ``gating`` [T, slots] f32 holds each slot's
     router logit (-inf where nothing routes) and ``slot_ids`` [T, topk] the
     picked slots; the weights are the renormalized, scaled sigmoid scores at
@@ -1428,6 +1554,27 @@ def _max_node_tokens(ep: int, pcp: int = 1) -> int:
         return 0
     pcp = max(int(pcp), 1)
     return int(cap) * max(ep // pcp, 1)
+
+
+@functools.cache
+def _mesh_wire_hops(mesh):
+    """`mesh_wire_hops` of the mesh's devices as PJRT reports them (the
+    serving mesh's own devices carry no coordinates)."""
+    from vllm_torchtpu.distributed.pallas_all_reduce import device_layout
+
+    return mesh_wire_hops(device_layout(mesh))
+
+
+@functools.cache
+def _pairs_chip_cores(mesh) -> bool:
+    """Whether mesh positions 2c and 2c + 1 are the two cores of one chip."""
+    from vllm_torchtpu.distributed.pallas_all_reduce import device_layout
+
+    devs = device_layout(mesh)
+    return len(devs) % 2 == 0 and all(
+        a.coords == b.coords and a.core_on_chip != b.core_on_chip
+        for a, b in zip(devs[::2], devs[1::2])
+    )
 
 
 def _smem_capacity_bytes() -> int:

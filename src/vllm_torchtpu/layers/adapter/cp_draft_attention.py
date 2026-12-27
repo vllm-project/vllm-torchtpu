@@ -690,21 +690,26 @@ def _pad_rows(x: jax.Array, num_rows: int, value: float) -> jax.Array:
     return jnp.pad(x, pad, constant_values=value)
 
 
-def _page_valid_rows(block, cache_len, half, *, page_size, page_blocks, halves, head_ranks):
-    """Rows of a page (first slot's global block ``block``) whose half
-    ``half`` holds a cached key (position < ``cache_len``). Positions grow
-    with the slot (block ``block + j * head_ranks`` for slots ``j * page_size``
-    on), so the cached slots are a prefix; scalar math."""
-    cached = 0
-    for j in range(page_blocks):
-        start = (block + j * head_ranks) * page_size
-        cached = cached + jnp.clip(cache_len - start, 0, page_size)
-    return (cached - half + halves - 1) // halves
+def _valid_rows(block, cache_len, half, *, page_size, num_blocks, halves, head_ranks):
+    """Word rows of ``num_blocks`` blocks of a rank (global blocks ``block +
+    k * head_ranks``, ``halves`` slots a row) whose half ``half`` holds a
+    cached key (position < ``cache_len``): a page's blocks, or a window's
+    (`_window_pages`: a page's blocks continue its predecessor's). Positions
+    grow with the slot, so the cached slots are a prefix: the full blocks,
+    then at most one partial; scalar math."""
+    past = cache_len - block * page_size
+    step = head_ranks * page_size
+    full = jnp.clip((past - page_size) // step + 1, 0, num_blocks)
+    part = jnp.where(full < num_blocks, jnp.clip(past - full * step, 0, page_size), 0)
+    return (full * page_size + part - half + halves - 1) // halves
 
 
 # Requests per grid step of `attend_pages`: 2 measured -9% at 14 live
 # requests (T=128) and -5% at 4, bit-identical; 3 regressed 4 requests.
 _ATTEND_GROUP = 2
+# With `pagemask`, 3 per step from this many requests on: -2% to -5% more
+# at 13 to 73 (draft rows 96 to 512); +8% at 4, +2% at 9.
+_ATTEND_GROUP3_MIN_REQS = 12
 
 
 def attend_pages(
@@ -745,11 +750,13 @@ def attend_pages(
     and several full-window copies per request and layer).
 
     ``opt`` (TPU_DRAFT_ATTEND_OPT, `attend_opt`), bit-identical outputs:
-    ``pagemask`` builds the key positions and the value mask page by page:
-    a page's positions grow with its rows, so the cached keys are a prefix
-    of its rows whose length is a scalar (`_page_valid_rows`), and the
-    ``[keys, 1]`` value mask is one compare per page row instead of the
-    per-column position select chain over every key row. ``pf3`` / ``pf4``
+    ``pagemask`` builds the key positions page by page and masks the values
+    of the uncached keys in the window's last rows only: its positions grow
+    with its rows, so its cached keys are a prefix of its rows of a scalar
+    length (`_valid_rows`), which past a window of context ends in those
+    rows (a request whose uncached keys start earlier has its values zeroed
+    in the page buffer first); from `_ATTEND_GROUP3_MIN_REQS` requests on, 3
+    per step. ``pf3`` / ``pf4``
     fetch the pages and query rows two / three grid steps ahead (three / four
     buffers per request of a step) instead of one. Options starting
     with ``x_`` drop work for microbench attribution only (wrong results).
@@ -765,11 +772,15 @@ def attend_pages(
     keys = num_cols * page_rows
     bits = jax.dtypes.itemsize_bits(kv_cache.dtype)
     # 8- and 16-bit caches (`_halves`) hold bf16-exact values: QK^T takes them
-    # as bf16 with the scales applied to the f32 products; PV stays f32 (P is
-    # not bf16-exact, and the kernel is VPU-bound, not MXU-bound).
+    # as bf16 with the scales applied to the f32 products (pagemask passes V
+    # through bf16 too); PV stays f32 (P is not bf16-exact, and the kernel is
+    # VPU-bound, not MXU-bound).
     mxu_dtype = jnp.bfloat16
     nbuf = 4 if "pf4" in opt else 3 if "pf3" in opt else 2
-    group = max(min(_ATTEND_GROUP, num_reqs), 1)
+    group = _ATTEND_GROUP
+    if "pagemask" in opt and num_reqs >= _ATTEND_GROUP3_MIN_REQS:
+        group = max(group, 3)
+    group = max(min(group, num_reqs), 1)
     num_steps = -(-num_reqs // group)
     # The call reserves its VMEM limit: size it to the buffers plus each
     # request's live arrays in a step (f32 scores and probabilities, the
@@ -790,6 +801,20 @@ def attend_pages(
         # The narrowing conversion keeps the low bits: no mask needed.
         part = raw >> (bits * slot) if slot else raw
         return pltpu.bitcast(part.astype(jnp.dtype(f"uint{bits}")), kv_cache.dtype)
+
+    def unpack_slots(raw):
+        """Every packing slot of the words ``raw``, as the cache dtype."""
+        if bits != 8 or packing != 4:
+            return [unpack(raw, slot) for slot in range(packing)]
+        # One 32 -> 16-bit narrowing serves two slots: the low byte of each
+        # 16-bit half is one, and the same 16-bit rows seen as 32-bit words
+        # shifted by 8 put the other in every half's low byte.
+        slots = []
+        for pair in (raw.astype(jnp.uint16), (raw >> 16).astype(jnp.uint16)):
+            high = pltpu.bitcast(pltpu.bitcast(pair, jnp.uint32) >> 8, jnp.uint16)
+            for b in (pair, high):
+                slots.append(pltpu.bitcast(b.astype(jnp.uint8), kv_cache.dtype))
+        return slots
 
     def kernel(
         pages_ref,
@@ -918,6 +943,59 @@ def attend_pages(
         # Per half, a page row's position past its page's first block start
         # (`page_key_positions`): the same for every page.
         page_lane = jax.lax.broadcasted_iota(jnp.int32, (1, page_rows), 1)
+        # pagemask: the rows holding the window's uncached keys, a suffix
+        # (`cached_rows`), are masked in registers when they are within the
+        # last `tail` (with a window of context: at most 2 pages and 1 row
+        # at the served geometry), else first in the page buffer
+        # (`mask_values`). The rows before it are a multiple of 32: 8-bit
+        # tiles.
+        tail = keys - max(keys - 2 * page_rows - 1, 0) // 32 * 32
+
+        def cached_rows(r):
+            """Per half, the window's first rows holding cached keys."""
+            return [
+                _valid_rows(
+                    blocks_ref[r * num_cols],
+                    cache_ref[r],
+                    half,
+                    page_size=page_size,
+                    num_blocks=num_cols * words * halves,
+                    halves=halves,
+                    head_ranks=head_ranks,
+                )
+                for half in range(halves)
+            ]
+
+        def tail_only(r):
+            return functools.reduce(jnp.minimum, cached_rows(r)) >= keys - tail
+
+        def mask_values(j):
+            """Zeroes the value entries of the uncached keys of request ``j``
+            in its page buffer, unless they are all in the last rows."""
+            r = step_reqs[j]
+            cached = cached_rows(r)
+
+            def page(c, carry):
+                words_ref = buf.at[islot(r), c].bitcast(jnp.uint32)
+                words_ref = words_ref.reshape(page_rows, width)
+                row = jax.lax.broadcasted_iota(jnp.int32, (page_rows, 1), 0)
+                row = row + c * page_rows
+                for half, count in enumerate(cached):
+                    value_bits = ((1 << bits) - 1) << (bits * (2 * half + 1))
+                    keep = jnp.where(
+                        row < count,
+                        jnp.uint32(0xFFFFFFFF),
+                        jnp.uint32(0xFFFFFFFF ^ value_bits),
+                    )
+                    words_ref[...] = words_ref[...] & keep
+                return carry
+
+            # A loop, so that the compiler branches around it rather than
+            # predicating it into the attention.
+            @pl.when(jnp.logical_not(tail_only(r)))
+            def _():
+                jax.lax.fori_loop(0, num_cols, page, 0)
+
         lane_pos = [
             (page_lane * halves + half) // page_size * head_ranks * page_size
             + (page_lane * halves + half) % page_size
@@ -961,22 +1039,6 @@ def attend_pages(
                 ]
                 return jnp.concatenate(parts, axis=1) if num_cols > 1 else parts[0]
 
-            def page_masked_values(v, half):
-                """``v`` with the rows `key_positions` puts at or past the
-                cached length zeroed, one scalar bound per page."""
-                local = jax.lax.broadcasted_iota(jnp.int32, (page_rows, 1), 0)
-                parts = []
-                for c in range(num_cols):
-                    bound = _page_valid_rows(
-                        blocks_ref[r * num_cols + c], cache_len, half,
-                        page_size=page_size, page_blocks=words * halves,
-                        halves=halves, head_ranks=head_ranks,
-                    )
-                    parts.append(
-                        jnp.where(local < bound, v[c * page_rows:(c + 1) * page_rows], 0.0)
-                    )
-                return jnp.concatenate(parts, axis=0) if num_cols > 1 else parts[0]
-
             # Token t sees positions p with cache_len + t - (window - 1) <= p
             # < cache_len (none past q_len): with d = p - first_seen,
             # t <= d < window - 1. The column bound folds into d (-1 past it)
@@ -991,6 +1053,7 @@ def attend_pages(
                 return d >= tok_bound
 
             scores, values = [], []
+            slots = unpack_slots(kv_u32)
             for half in range(halves):
                 if "pagemask" in opt:
                     d = page_key_positions(half, first_seen)
@@ -999,13 +1062,24 @@ def attend_pages(
                 visible = visible_keys(d)
                 if "x_nobias" in opt:
                     visible = True
-                k = unpack(kv_u32, 2 * half)[:, :head_dim].astype(mxu_dtype)
-                v = unpack(kv_u32, 2 * half + 1)[:, :head_dim].astype(jnp.float32)
+                k = slots[2 * half][:, :head_dim].astype(mxu_dtype)
+                v = slots[2 * half + 1][:, :head_dim]
                 if "x_novmask" in opt:
-                    values.append(v)
+                    values.append(v.astype(jnp.float32))
                 elif "pagemask" in opt:
-                    values.append(page_masked_values(v, half))
+                    # The rows before the tail as bf16 then f32, so the
+                    # compiler takes them to the MXU as they are; the tail's
+                    # select folds into its masked weight push.
+                    row = jax.lax.broadcasted_iota(jnp.int32, (tail, 1), 0)
+                    row = row + (keys - tail)
+                    last = v[keys - tail :].astype(jnp.float32)
+                    last = jnp.where(row < cached_rows(r)[half], last, 0.0)
+                    if tail < keys:
+                        head = v[: keys - tail].astype(mxu_dtype).astype(jnp.float32)
+                        last = jnp.concatenate([head, last])
+                    values.append(last)
                 else:
+                    v = v.astype(jnp.float32)
                     values.append(jnp.where(key_positions(row_k, half) < cache_len, v, 0.0))
                 s = jax.lax.dot_general(
                     qv, k, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
@@ -1058,10 +1132,19 @@ def attend_pages(
         every = functools.reduce(jnp.logical_and, live)
         if group > 1:
             every = every & (g > 0)
+        if "pagemask" in opt:
+            # ... and their uncached keys within the last rows.
+            for req in step_reqs:
+                every = every & tail_only(jnp.minimum(req, num_reqs - 1))
 
         def idle(j):
             o_buf[oslot(step_reqs[j])] = jnp.zeros(o_buf.shape[1:], o_buf.dtype)
             lse_ref[j] = jnp.full(lse_ref.shape[1:], _NEG_INF, lse_ref.dtype)
+
+        def attend_live(j):
+            if "pagemask" in opt:
+                mask_values(j)
+            work(j)
 
         @pl.when(every)
         def _():
@@ -1074,8 +1157,8 @@ def attend_pages(
         def _():
             for j, req in enumerate(step_reqs):
                 wait(req)
-                if group > 1:
-                    pl.when(live[j])(functools.partial(work, j))
+                if group > 1 or "pagemask" in opt:
+                    pl.when(live[j])(functools.partial(attend_live, j))
                 pl.when(jnp.logical_not(live[j]))(functools.partial(idle, j))
 
         # The rows go out while the next steps compute; a slot's copies are

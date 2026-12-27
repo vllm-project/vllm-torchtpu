@@ -59,6 +59,7 @@ from vllm_torchtpu.models.minimax_m3 import (
 from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, sp_norm
 from vllm_torchtpu.models.minimax_m3.moe import GatherRoute, MiniMaxM3MLP, MiniMaxM3MoE
+from vllm_torchtpu.models.minimax_m3.ops import decode_add_norm
 from vllm_torchtpu.models.minimax_m3.ops.sp_norm import (
     get_add_norm_quant_op,
     get_fp4_words_op,
@@ -129,11 +130,19 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 )
             if self.is_moe_layer:
                 self._add_norm_quant_words = get_add_norm_quant_op(eps, words=True)
+                if envs.TPU_MINIMAX_M3_SP_EP_MOE:
+                    self._add_norm_quant_ep = get_add_norm_quant_op(eps, ep_rows=True)
                 if envs.TPU_MINIMAX_M3_SP_FP4_GATHER:
                     self._add_norm_fp4 = get_add_norm_quant_op(
                         eps, fp4=True, res=False, rows=False
                     )
                     self._fp4_words = get_fp4_words_op()
+        self._decode_add_norm = None
+        if envs.TPU_MINIMAX_M3_DECODE_ADD_NORM:
+            decode_add_norm.validate_spec()
+            self._decode_add_norm = decode_add_norm.get_decode_add_norm_op(
+                config.rms_norm_eps
+            )
 
     @contextlib.contextmanager
     def _layer_owned_reductions(self) -> Iterator[None]:
@@ -192,7 +201,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 hidden_states, residual, self.input_layernorm
             )
         else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+            hidden_states, residual = self._add_norm(
+                "input_layernorm", hidden_states, residual
+            )
         if attn_rs:
             with self._layer_owned_reductions():
                 return self._attn_rs(positions, hidden_states, residual)
@@ -204,9 +215,29 @@ class MiniMaxM3DecoderLayer(nn.Module):
             hidden_states = self.self_attn(positions, hidden_states)
         else:
             hidden_states = self.self_attn(positions, hidden_states, index_reuse)
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        hidden_states, residual = self._add_norm(
+            "post_attention_layernorm", hidden_states, residual
+        )
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
         return ffn(hidden_states), residual
+
+    def _add_norm(
+        self, name: str, x: torch.Tensor, residual: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``getattr(self, name)(x, residual)``, as one Pallas pass where
+        TPU_MINIMAX_M3_DECODE_ADD_NORM picks this norm at this step's size.
+        Like `_sp_step`, only inside a warmup trace, where shape_variants gives
+        each side of the token-count branch its own trace."""
+        norm = getattr(self, name)
+        if (
+            self._decode_add_norm is not None
+            and x.dtype == torch.bfloat16
+            and torch.compiler.is_compiling()
+            and shape_variants.aot_cache_tag()
+            and decode_add_norm.applies(name, x.shape[0], x.shape[-1])
+        ):
+            return self._decode_add_norm(x, residual, norm_hoist.gemma_weight(norm))
+        return norm(x, residual)
 
     def forward_ar_norm(
         self,
@@ -403,14 +434,16 @@ class MiniMaxM3DecoderLayer(nn.Module):
             local = route(q, scale, residual=shard)
             if local is None:  # declined on the layer's weights: e4m3 rows
                 return shard, _gather_rows_e4m3(q, scale)
-            if local.residual is not None:
-                shard = local.residual
             payload, row_scale, (weights, ids) = _gather_rows_e4m3_with(
                 payload, row_scale, (local.weights, local.ids)
             )
             if fp4:
                 payload = self._fp4_words(payload)
-            gathered = local._replace(weights=weights, ids=ids)
+            gathered, payload = local._replace(
+                weights=weights, ids=ids
+            ).with_local_shared(payload)
+            if gathered.residual is not None:
+                shard = gathered.residual
             return shard, _RoutedRows((payload, row_scale), gathered)
         if update is not None and fp8 and fused:
             weight = norm_hoist.gemma_weight(norm)
@@ -434,12 +467,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
             route(q, scale, residual=shard) if route is not None and e4m3_out else None
         )
         if local is not None:
-            if local.residual is not None:
-                shard = local.residual
             q, scale, (weights, ids) = _gather_rows_e4m3_with(
                 q, scale, (local.weights, local.ids)
             )
-            gathered = local._replace(weights=weights, ids=ids)
+            gathered, q = local._replace(weights=weights, ids=ids).with_local_shared(q)
+            if gathered.residual is not None:
+                shard = gathered.residual
             return shard, _RoutedRows((q, scale), gathered)
         q, scale = _gather_rows_e4m3(q, scale)
         if e4m3_out:
@@ -523,8 +556,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         ):
             # Each rank's own e4m3 rows in, its own rows' output back: the
             # fused EP kernel moves the rows (`MiniMaxM3MoE.sp_ep`).
-            shard, q, scale = self._norm_rows(shard, update)
-            return ffn.sp_ep(q, scale, shard)
+            shard, q, scale, ep_rows = self._norm_rows(shard, update)
+            return ffn.sp_ep(q, scale, shard, ep_rows)
         if n > 1:
             gather = self._norm_gather_pieces
         elif self.is_moe_layer:
@@ -587,11 +620,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
 
     def _norm_rows(
         self, shard: torch.Tensor, update: _Update | None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """(shard + update, the post-attention norm's e4m3 rows of it and
-        their f32 scales), un-gathered. One fused pass writes all three: no
-        all-gather waits on the rows, so `_norm_gather`'s split rows-first
-        calls buy nothing here."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(shard + update, the post-attention norm's e4m3 rows of it, their
+        f32 scales, the rows again in `sp_norm.ep_rows_shape` for the fused
+        EP kernel's all-gather), un-gathered. One fused pass writes all four."""
         if isinstance(update, tuple):
             update = _joined(update)
         if (
@@ -600,11 +632,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
             and _fits_sp_norm(shard)
         ):
             weight = norm_hoist.gemma_weight(self.post_attention_layernorm)
-            return self._add_norm_quant(shard, update, weight)
+            return self._add_norm_quant_ep(shard, update, weight)
         shard, rows = self._norm_gather(
             self.post_attention_layernorm, shard, update, True, shard_rows=True
         )
-        return shard, rows.q, rows.scale
+        n, hidden = rows.q.shape
+        return shard, rows.q, rows.scale, rows.q.view(sp_norm.ep_rows_shape(n, hidden))
 
     def _norm_gather_pieces(
         self,

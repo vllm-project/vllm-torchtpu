@@ -452,6 +452,37 @@ def test_rh_add_norm_mlp(interpret, rows, mode):
     _close(y, ref, 2.0**-5)
 
 
+@pytest.mark.parametrize("rows,mode,nparts", [(16, "f32", 2), (96, "bf16", 3)])
+def test_rh_fused_xchg_same_bits(interpret, rows, mode, nparts):
+    """The MLP and linear kernels give the same bits with the all-reduce's
+    third-level exchange as without it."""
+    eps, i2, n = 1e-6, 3072, 1280
+    act = (7.0, 1.702, 1.0)
+    tab = rh.layout_table(_devices(ORDERS[1]))
+    rng, x, res, w = _streamed_epilogue_case(rows, seed=19)
+    w_gu = jnp.asarray(rng.standard_normal((H, i2)) / np.sqrt(H), jnp.bfloat16)
+    w_dn = jnp.asarray(rng.standard_normal((i2 // 2, H)) / np.sqrt(i2), jnp.bfloat16)
+    w_lin = jnp.asarray(rng.standard_normal((H, n)) / np.sqrt(H), jnp.bfloat16)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+
+    def fn(x_, r, res_, w_, gu_w, dn_w, lin_w):
+        outs = []
+        for xchg in (False, True):
+            outs += rh.all_reduce_add_norm_mlp(x_, res_, w_, gu_w, dn_w, r, tab, eps,
+                                               act, mode, nparts, xchg=xchg)
+            outs += rh.all_reduce_add_norm_linear(x_, res_, w_, lin_w, r, tab, eps,
+                                                  mode, nparts, xchg=xchg)
+        return tuple(outs)
+
+    f = jax.jit(jax.shard_map(fn, mesh=mesh,
+                              in_specs=(P("x"), P("x"), P(), P(), P(), P(), P()),
+                              out_specs=(P("x"),) * 8, check_vma=False))
+    outs = [np.asarray(a.astype(jnp.float32))
+            for a in f(x, _ranks(), res, w, w_gu, w_dn, w_lin)]
+    for plain, xchg in zip(outs[:4], outs[4:]):
+        np.testing.assert_array_equal(xchg, plain)
+
+
 def _add_norm_linear_case(rows, mode, n, shuffle_chunks=False):
     """(out, r, out_ref, r_ref) of `all_reduce_add_norm_linear` against the add
     epilogue and an XLA full-K f32 dot of its normed rows. `shuffle_chunks`

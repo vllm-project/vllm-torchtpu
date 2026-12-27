@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_AR_NORM_QKV_MAX_ROWS: int = 320
     TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS: str = ""
+    TPU_MINIMAX_M3_FP8_SPLIT_SKIP_LINEARS: str = ""
     TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: str = "qkv_proj@97-448;o_proj@97-448"
     TPU_MINIMAX_M3_INDEXER_COL_LOOKUP: bool = False
     TPU_MINIMAX_M3_SP_MODE: str = "off"
@@ -112,6 +113,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER: bool = False
     TPU_MINIMAX_M3_SP_FUSED_NORM: bool = False
     TPU_MINIMAX_M3_MOE_RS_COL_PIECES: bool = False
+    TPU_MINIMAX_M3_DECODE_ADD_NORM: str = ""
+    TPU_MINIMAX_M3_DECODE_ADD_NORM_RES_HBM: bool = False
     TPU_MINIMAX_M3_SP_E4M3_QKV: bool = False
     TPU_MINIMAX_M3_SP_E4M3_SHARED: bool = False
     TPU_MINIMAX_M3_SP_A2A_OPROJ: str = "off"
@@ -193,6 +196,8 @@ if TYPE_CHECKING:
     TPU_MOE_TC_COMBINE_PIECES: int = 1
     TPU_MOE_COMBINE_COL_BLOCKS: int = 4
     TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS: int = 2048
+    TPU_MOE_COMBINE_COL_BLOCKS_SMALL: int = 1
+    TPU_MOE_COMBINE_COL_BLOCKS_SMALL_MIN_TOKENS: int = 1024
     TPU_MOE_COMBINE_COL_BLOCKS_DOWN: bool = True
     RAGGED_GATHER_REDUCE_VERSION: str = "v2"
     TPU_MOE_TC_COMBINE_MIN_TOKENS: int = 0
@@ -468,14 +473,22 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_HP_ROUND_LADDER: str = ""
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_PALLAS_GATHER: str = (
-        "rows=1-512,shared=1-512,cand=1-512,q=1-48,kvq=1-48,skvq=1-96"
+        "rows=1-512,shared=1-512,cand=1-512,q=1-48,kvq=1-48,skvq=1-96,qcand=1-48"
     )
     TPU_MINIMAX_M3_DCP_Q_GATHER_FP8: str = "1-48,128-512"
     TPU_MINIMAX_M3_DCP_GATHER_PARTNERS_MIN_BYTES: int = 524288
     TPU_MINIMAX_M3_DCP_CAND_EXCHANGE: str = "128-512"
+    TPU_MINIMAX_M3_DCP_RENDEZVOUS: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM: str = "1-512"
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER: str = ""
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST: str = ""
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY: str = ""
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE: str = ""
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS: str = ""
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT: str = ""
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_FINISH_IN_PLACE: str = ""
     TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE: str = "64-512"
     TPU_MINIMAX_M3_DCP_Q_AFTER_KV: bool = True
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
@@ -505,6 +518,10 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS: str = ""
     TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN: str = ""
+    TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_TWO: str = ""
+    TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH: str = ""
+    TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM: str = "128-512"
+    TPU_MINIMAX_M3_MSA_DECODE_QK_AHEAD: str = ""
     TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_FP8_OPT: str = ""
     TPU_MINIMAX_M3_MSA_MAX_FREE: bool = False
@@ -1098,9 +1115,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Sharded DCP draft attention kernel options (`cp_draft_attention.
     # attend_pages`), "+"-separated, bit-identical outputs; "" = today's
-    # kernel. "pagemask": key positions and the value mask built per page
-    # from scalar bounds instead of per-key-row select chains; "pf3"/"pf4":
-    # pages prefetched two/three grid steps (of `_ATTEND_GROUP` requests) ahead.
+    # kernel. "pagemask": key positions built per page, the values of the
+    # uncached keys masked in the window's last rows only (from a scalar
+    # bound), 3 requests a grid step from `_ATTEND_GROUP3_MIN_REQS` on;
+    # "pf3"/"pf4": pages prefetched two/three grid steps ahead.
     "TPU_DRAFT_ATTEND_OPT": lambda: os.getenv("TPU_DRAFT_ATTEND_OPT", ""),
     # MiniMax-M3 e4m3 linears: token buckets of at most this many rows split
     # the bf16 activations into two e4m3 terms (x ~ s * (hi + lo / 16), one
@@ -1219,6 +1237,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS": env_str(
         "TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS", ""
     ),
+    # Linears that take, inside TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS' split
+    # buckets, the path they take above them (the bf16 ``x @ bf16(w) * scale``
+    # dot unless TPU_MINIMAX_M3_FP8_CAST_MIN_ROWS or a widening plan covers
+    # the bucket): the same
+    # "name[@lo-hi],..." list as TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS (only
+    # the hull of a linear's ranges is compared with the row count). For a
+    # small weight the split's per-row scale and term fusions cost more than
+    # the dot they feed. "" (default) splits every linear.
+    "TPU_MINIMAX_M3_FP8_SPLIT_SKIP_LINEARS": env_str(
+        "TPU_MINIMAX_M3_FP8_SPLIT_SKIP_LINEARS", ""
+    ),
     # MiniMax-M3 e4m3 linears on the bf16 path (token buckets outside
     # TPU_MINIMAX_M3_FP8_SPLIT_MAX_ROWS' split and below the materialized
     # bf16 weight copy) as a Pallas matmul over a VMEM-resident weight that
@@ -1278,6 +1307,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # concatenated into one buffer first (same bits).
     "TPU_MINIMAX_M3_MOE_RS_COL_PIECES": env_bool(
         "TPU_MINIMAX_M3_MOE_RS_COL_PIECES", default=False
+    ),
+    # Decode steps whose residual add + Gemma RMSNorm runs as one Pallas pass
+    # over VMEM rows (models/minimax_m3/kernels/decode_add_norm.py) instead of
+    # XLA's fusions: "name@lo-hi" entries ("," or ";" separated), name one of
+    # the decoder layer's input_layernorm / post_attention_layernorm (a name
+    # may repeat), lo-hi the step's token range, lo < hi <= 512 (e.g.
+    # "post_attention_layernorm@65-128": a single-size range would specialize
+    # the traced token count); above 256 rows the kernel runs a grid of
+    # 128-row blocks.
+    "TPU_MINIMAX_M3_DECODE_ADD_NORM": env_str("TPU_MINIMAX_M3_DECODE_ADD_NORM", ""),
+    # With TPU_MINIMAX_M3_DECODE_ADD_NORM: the kernel writes the new residual
+    # to HBM itself, block by block under its own compute, instead of handing
+    # XLA a VMEM buffer to evict.
+    "TPU_MINIMAX_M3_DECODE_ADD_NORM_RES_HBM": env_bool(
+        "TPU_MINIMAX_M3_DECODE_ADD_NORM_RES_HBM", default=False
     ),
     # "full" SP with the e4m3 gathers: qkv_proj and a dense layer's MLP gate_up
     # contract the gathered e4m3 rows against their e4m3 weight (e4m3 x e4m3,
@@ -1860,6 +1904,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_COMBINE_COL_BLOCKS": env_nonnegative_int("TPU_MOE_COMBINE_COL_BLOCKS", 4),
     "TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS": env_nonnegative_int(
         "TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS", 2048
+    ),
+    # Column blocks for the steps of at least
+    # TPU_MOE_COMBINE_COL_BLOCKS_SMALL_MIN_TOKENS and fewer than
+    # TPU_MOE_COMBINE_COL_BLOCKS_MIN_TOKENS tokens, whose reduce-scatter of
+    # the whole output would otherwise run after the one combine call
+    # (1 = one call).
+    "TPU_MOE_COMBINE_COL_BLOCKS_SMALL": env_nonnegative_int(
+        "TPU_MOE_COMBINE_COL_BLOCKS_SMALL", 1
+    ),
+    "TPU_MOE_COMBINE_COL_BLOCKS_SMALL_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MOE_COMBINE_COL_BLOCKS_SMALL_MIN_TOKENS", 1024
     ),
     # With those column blocks, the routed experts' down projection (native
     # fp4 gmm_v2 on e4m3 rows) runs per column block too, so a block's
@@ -3483,10 +3538,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # heads), `kvq` (the query heads ride the K/V rows' Pallas call: one entry
     # barrier instead of two, on DCP-attention steps whose rows take it),
     # `skvq` (as `kvq`, Shared layers only, their heads as e4m3 wherever the
-    # attention takes e4m3 queries). The default routes every decode-sized
+    # attention takes e4m3 queries), `qcand` (on DCP-attention steps whose
+    # `q` and `cand` both take it, the query heads ride the candidates' call
+    # instead of a call of their own: one entry barrier, not two, where no
+    # K/V rows' call carries them). The default routes every decode-sized
     # step's rows and candidates, the query heads up to 48 tokens (where the
     # gathered heads stay under 1 MiB, libtpu's SparseCore all-gather offload
-    # size on the decode leg of a 2x2x1 / DCP 8) in the K/V rows' call, and a
+    # size on the decode leg of a 2x2x1 / DCP 8) in the K/V rows' call, or,
+    # where no K/V rows' call runs, in the candidates' call, and a
     # Shared layer's up to 96 tokens, where its prologue would otherwise wait
     # for the SparseCore query gather (c32 twin with chip-partner gathers and
     # decode qk8, so e4m3 heads: j-512ee240 vs j-1bec627d, 1.0018x, 96-token
@@ -3497,7 +3556,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tokens: c32 1.0308x more, j-772ab3a7 / j-33d2d87a). "" = off.
     "TPU_MINIMAX_M3_DCP_PALLAS_GATHER": env_str(
         "TPU_MINIMAX_M3_DCP_PALLAS_GATHER",
-        "rows=1-512,shared=1-512,cand=1-512,q=1-48,kvq=1-48,skvq=1-96",
+        "rows=1-512,shared=1-512,cand=1-512,q=1-48,kvq=1-48,skvq=1-96,qcand=1-48",
     ),
     # MiniMax M3 DCP over several KV heads at DCP 8 on a 2x2x1 (4 chips x 2
     # cores): the K/V rows' one-shot Pallas gathers (`rows`, `shared`, and the
@@ -3535,6 +3594,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_DCP_CAND_EXCHANGE": env_str(
         "TPU_MINIMAX_M3_DCP_CAND_EXCHANGE", "128-512"
     ),
+    # MiniMax M3 DCP-attention decode steps whose token count falls in one of
+    # these `<lo>-<hi>` intervals (separated by `,` or `;`): a small call on
+    # the step's query heads (ahead of their XLA all-gather, which XLA issues
+    # early in the layer, where they take one) makes the receive buffers and
+    # semaphores of the Pallas candidates gather (the heads riding it, route
+    # `qcand`) and signals every rank, so that gather writes into its peers at
+    # once instead of opening with an entry signal round
+    # (`msa_dcp_gather.rendezvous`; the same bytes and bits). "" = off.
+    "TPU_MINIMAX_M3_DCP_RENDEZVOUS": env_str("TPU_MINIMAX_M3_DCP_RENDEZVOUS", ""),
     # MiniMax M3 DCP-attention decode steps (4-bit caches, 8 ranks of 2 head
     # blocks a KV head) whose token count falls in one of these `<lo>-<hi>`
     # intervals (separated by `,` or `;`) send each finished KV head's head
@@ -3562,6 +3630,52 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # buckets whose compiled step is faster with it. "" = none.
     "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM": env_str(
         "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM", "1-512"
+    ),
+    # Token intervals (as TPU_MINIMAX_M3_DCP_SEND_MERGE) whose pairs sends
+    # merge a step's blocks at the next step's end when that step is also
+    # another chip's (same bits). "" = off.
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER": env_str(
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER", ""
+    ),
+    # Token intervals (as TPU_MINIMAX_M3_DCP_SEND_MERGE) whose deferring pairs
+    # sends (TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER) still merge and send
+    # the first step's blocks (the diagonal chip's, the longest route) at that
+    # step's end (same bits). "" = off.
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST": env_str(
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST", ""
+    ),
+    # Token intervals (as TPU_MINIMAX_M3_DCP_SEND_MERGE) whose deferring pairs
+    # sends start the last non-own step's copies to the sibling before merging
+    # the step before, and keep each step's merged block in a buffer of its
+    # own (same bits). "" = off.
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY": env_str(
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY", ""
+    ),
+    # Token intervals (as TPU_MINIMAX_M3_DCP_SEND_MERGE) whose raw sends go out
+    # from a copy of each grid step's blocks, so no step waits for the sends
+    # of the step whose output buffer it reuses (same bits; the copies take
+    # 4 steps x 16 heads x T x 128 bf16 of VMEM: meant for small T). "" = off.
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE": env_str(
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE", ""
+    ),
+    # `<lo>-<hi>:<n>` items (`,` or `;`): pairs sends of a token count in an
+    # interval exchange a step's blocks with the sibling core in n head chunks
+    # (each merged and sent on as it lands) instead of 4 (same bits).
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS": env_str(
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS", ""
+    ),
+    # `<lo>-<hi>` token intervals (`,` or `;`): sending steps put their
+    # selections in the call's head order by a one-hot select over the KV
+    # heads instead of a gather (same values). "" = off.
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT": env_str(
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT", ""
+    ),
+    # `<lo>-<hi>` token intervals (`,` or `;`): the send-merge finish of
+    # these token counts reads the partials where the attention left them
+    # (VMEM operands) instead of copying them into its scratch (same bits).
+    # "" = off.
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE_FINISH_IN_PLACE": env_str(
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_FINISH_IN_PLACE", ""
     ),
     # MiniMax M3 DCP over several KV heads: decode steps (4-bit caches, fp8
     # decode QK, TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS) whose token count
@@ -3798,6 +3912,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # +0.9k bundles of the ~12k, about half the small sets' extra time.
     "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN": env_str(
         "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN", ""
+    ),
+    # Token intervals (as TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS) whose small-set
+    # calls run 2-tile sets: same bits, one set body instead of a 4-tile body
+    # plus a closing 2-tile one where a grid step holds 4n + 2 tiles. "" = none.
+    "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_TWO": env_str(
+        "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_TWO", ""
+    ),
+    # Token intervals (as TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS) whose lean
+    # paired decode calls run the groups they take one by one at the full step
+    # width only: same bits, ~2-2.6k fewer bundles. "" = off.
+    "TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH": env_str(
+        "TPU_MINIMAX_M3_MSA_DECODE_LEAN_FULL_WIDTH", ""
+    ),
+    # MiniMax M3 MSA decode attention: calls whose token count falls in one of
+    # these `<lo>-<hi>` intervals (`,` or `;`) read their query heads from
+    # HBM (`msa_attention_lse.decode_q_in_hbm`), copied or streamed by the
+    # call, instead of an XLA copy into VMEM ahead of the call. Same values.
+    "TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM": env_str(
+        "TPU_MINIMAX_M3_MSA_DECODE_Q_IN_HBM", "128-512"
+    ),
+    # `<lo>-<hi>:<n>` items (separated by "," or ";"): lean paired decode calls
+    # of those token counts issue the QK dots of n tiles of a set ahead of the
+    # earlier tiles' softmax (same values). "" = the kernel's default (1).
+    "TPU_MINIMAX_M3_MSA_DECODE_QK_AHEAD": env_str(
+        "TPU_MINIMAX_M3_MSA_DECODE_QK_AHEAD", ""
     ),
     # MiniMax M3 MSA sparse attention softmax with no running max: at load the
     # model bounds |q . k| * head_dim**-0.5 from its q / k RMS-norm weights

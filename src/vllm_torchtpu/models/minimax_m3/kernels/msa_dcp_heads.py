@@ -599,21 +599,50 @@ def _dcp_attend(
     rh_table=None,
     pallas_gather=False,
     pallas_q_gather=False,
+    pallas_qcand_gather=False,
     cand_exchange=False,
+    rendezvous=False,
 ):
     """The DCP attention of rows ``q [R, Hl, D]`` (this rank's rotated query
     heads) with this rank's packed ``candidates [R, G * 2 * topk]``.
     `q_gathered`: ``q`` is already the group's heads ``[R, dcp * Hl, D]``,
     unrotated unless `q_rotated`. `pallas_gather` / `pallas_q_gather`: the
     candidates / query heads take `msa_dcp_gather` instead of XLA's
-    all-gather (the same values). Steps that `q_gather_fp8` gather the query
-    heads cast to e4m3, the cast the attention's fp8 QK dot applies anyway.
+    all-gather (the same values). `pallas_qcand_gather` (with both): the
+    query heads ride the candidates' call, one entry barrier for the two.
+    Steps that `q_gather_fp8` gather the query heads cast to e4m3, the cast
+    the attention's fp8 QK dot applies anyway.
     `cand_exchange`: steps that `cand_exchange_applies` merge their candidates
-    by `exchange_selection` (the same selection)."""
+    by `exchange_selection` (the same selection). `rendezvous`: a
+    `msa_dcp_gather.rendezvous` on the query heads makes the landing buffers
+    of the Pallas candidates gather (the heads riding it, `q_rides`), so that
+    call skips its entry signal round; on steps whose heads take XLA's
+    all-gather it runs ahead of that gather."""
     if not q_gathered and q_gather_fp8(q.shape[0]):
         q = q.astype(jnp.float8_e4m3fn)
+    exchange = cand_exchange and cand_exchange_applies(
+        candidates, block_tables, seq_lens, topk=topk, dcp=dcp
+    )
+    q_rides = (
+        not q_gathered
+        and pallas_q_gather
+        and pallas_gather
+        and pallas_qcand_gather
+        and not exchange
+    )
+    landing = None
     if q_gathered:
         q_all = msa_fp4.rotate_queries_unless(q, q_rotated)
+    elif q_rides:
+        q_all = None  # gathered with the candidates below
+        if rendezvous:
+            q, landing = msa_dcp_gather.rendezvous(
+                q,
+                *msa_dcp_gather.landing_of((candidates, q), dcp),
+                axis=axis,
+                dcp=dcp,
+                interpret=interpret,
+            )
     elif pallas_q_gather:
         # [dcp, R, Hl, D] -> [R, dcp * Hl, D]
         parts = msa_dcp_gather.all_gather(
@@ -621,6 +650,16 @@ def _dcp_attend(
         )
         q_all = parts.transpose(1, 0, 2, 3).reshape(q.shape[0], -1, q.shape[2])
     else:
+        if rendezvous and pallas_gather and not exchange:
+            # Ahead of the query gather, which XLA starts early in the
+            # layer: the signals land long before the candidates gather.
+            q, landing = msa_dcp_gather.rendezvous(
+                q,
+                *msa_dcp_gather.landing_of((candidates,), dcp),
+                axis=axis,
+                dcp=dcp,
+                interpret=interpret,
+            )
         q_all = jax.lax.all_gather(q, axis, axis=1, tiled=True)
     attend = dict(
         sm_scale=sm_scale,
@@ -630,32 +669,34 @@ def _dcp_attend(
         interpret=interpret,
     )
     num_kv_heads = candidates.shape[1] // (2 * topk)
+    rows, heads, head_dim = (
+        (q.shape[0], dcp * q.shape[1], q.shape[2]) if q_rides else q_all.shape
+    )
     send = (
         not fold
         and not merge_a2a
         and scale_cache is not None
-        and msa_dcp_send_merge.applies(
-            q_all.shape[0], q_all.shape[1], num_kv_heads, q_all.shape[2], dcp
-        )
+        and msa_dcp_send_merge.applies(rows, heads, num_kv_heads, head_dim, dcp)
     )
     pairs = (
         send
-        and msa_dcp_send_merge.pairs_apply(q_all.shape[0])
+        and msa_dcp_send_merge.pairs_apply(rows)
         and msa_dcp_send_merge.pairs_ok(rh_table)
     )
     if send:
         attend["dcp_send"] = (
             msa_dcp_send_merge.spec(
                 axis, dcp, pairs,
-                tight_vmem=msa_dcp_send_merge.tight_vmem_applies(q_all.shape[0]),
+                tight_vmem=msa_dcp_send_merge.tight_vmem_applies(rows),
+                defer=msa_dcp_send_merge.pair_defer_applies(rows),
+                send_first=msa_dcp_send_merge.pair_send_first_applies(rows),
+                early=msa_dcp_send_merge.pair_early_applies(rows),
+                stage=msa_dcp_send_merge.stage_applies(rows),
+                chunks=msa_dcp_send_merge.pair_chunks(rows),
             ),
-            msa_dcp_send_merge.head_order(
-                rank, rh_table, q_all.shape[1], num_kv_heads, dcp
-            ),
+            msa_dcp_send_merge.head_order(rank, rh_table, heads, num_kv_heads, dcp),
         )
-    if cand_exchange and cand_exchange_applies(
-        candidates, block_tables, seq_lens, topk=topk, dcp=dcp
-    ):
+    if exchange:
         selected = exchange_selection(
             candidates, rank, axis=axis, dcp=dcp, topk=topk, interpret=interpret
         )
@@ -663,9 +704,25 @@ def _dcp_attend(
             q_all, kv_cache, selected, seq_lens, block_tables, cu, **attend
         )
     else:
-        if pallas_gather:
+        if q_rides:
+            # [dcp, R, Hl, D] -> [R, dcp * Hl, D], as the query gather above.
+            cand_all, parts = msa_dcp_gather.all_gather_many(
+                (candidates, q),
+                rank,
+                axis=axis,
+                dcp=dcp,
+                interpret=interpret,
+                landing=landing,
+            )
+            q_all = parts.transpose(1, 0, 2, 3).reshape(rows, heads, head_dim)
+        elif pallas_gather:
             cand_all = msa_dcp_gather.all_gather(
-                candidates, rank, axis=axis, dcp=dcp, interpret=interpret
+                candidates,
+                rank,
+                axis=axis,
+                dcp=dcp,
+                interpret=interpret,
+                landing=landing,
             )
         else:
             cand_all = jax.lax.all_gather(candidates, axis, axis=0)
@@ -860,6 +917,20 @@ def exchange_selection(
 
 
 Q_GATHER_FP8_ENV = "TPU_MINIMAX_M3_DCP_Q_GATHER_FP8"
+RENDEZVOUS_ENV = "TPU_MINIMAX_M3_DCP_RENDEZVOUS"
+
+
+def rendezvous_applies(num_tokens: int) -> bool:
+    """Whether a DCP-attention step of `num_tokens` rows lands its Pallas
+    candidates gather in buffers a `msa_dcp_gather.rendezvous` on its query
+    heads made (TPU_MINIMAX_M3_DCP_RENDEZVOUS token intervals, read at trace
+    time)."""
+    from vllm_torchtpu import envs
+
+    spec = envs.TPU_MINIMAX_M3_DCP_RENDEZVOUS.replace(";", ",")
+    return any(
+        lo <= num_tokens <= hi for lo, hi in _token_intervals(RENDEZVOUS_ENV, spec)
+    )
 
 
 def _token_intervals(name: str, spec: str) -> list[tuple[int, int]]:
@@ -1985,6 +2056,9 @@ def pairs_or_tiles(
     interpret,
     identity_table=False,
     group=None,
+    send=None,
+    rank=None,
+    rows=False,
 ):
     """``attend`` (`msa_attention_lse.msa_sparse_attention_lse`, head-major
     results) of token-major ``q``, or the page-major kernel when the
@@ -1992,8 +2066,12 @@ def pairs_or_tiles(
     times the pages their tokens select (as `msa_dcp._attend_selected`).
     ``identity_table``: ``page_table`` maps every key to itself. `group` (an
     XLA scheduling group id, with every call page-major): the page-major
-    kernel joins it."""
+    kernel joins it. `send` / ``rank`` / `rows` (with every call page-major):
+    the page-major kernel's `msa_sparse_attention_lse_pairs` ``send`` /
+    ``rank`` / ``rows``."""
     threshold = msa_prefill_pairs.threshold()
+    if send is not None and not msa_prefill_pairs.always(threshold):
+        raise ValueError("sent outputs need every call page-major")
     msa_attention_lse._proof(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS",
         "head-parallel MSA prefill attention page-major in calls whose 16-token "
@@ -2015,6 +2093,9 @@ def pairs_or_tiles(
             interpret=interpret,
             plan=ops[-1],
             scheduling_group=group,
+            send=send,
+            rank=rank,
+            rows=rows,
         )
 
     ops = (q, kv, keys, local, limit, page_table, plan)
@@ -2032,8 +2113,53 @@ def pairs_or_tiles(
     )
 
 
+def rows_run(num_tokens: int, replicas: int) -> bool:
+    """TPU_MINIMAX_M3_K29_GLUE "orows" (with "osend"): the row split of a step
+    of ``num_tokens`` rows takes runs of `msa_prefill_pairs.ROWS_RUN` rows
+    (queries exchanged in them too, `q_send_run`), so that its page-major
+    kernel lands its outputs as unrotated token rows (`_attend_row_split`'s
+    `out_rows`). Pure, so torch code can call it while Dynamo traces."""
+    return (
+        msa_fp4.k29_glue("orows")
+        and msa_fp4.k29_glue("osend")
+        and replicas == 2
+        and num_tokens % (replicas * 512) == 0
+    )
+
+
+def _outputs_sent(interpret: bool) -> bool:
+    """TPU_MINIMAX_M3_K29_GLUE "osend" with every call page-major: the row
+    split's kernel sends its outputs (`_attend_row_split`'s `out_sent`). Not
+    under interpret: the interpreter cannot model the kernel's sends."""
+    return (
+        msa_fp4.k29_glue("osend")
+        and msa_prefill_pairs.always(msa_prefill_pairs.threshold())
+        and not interpret
+    )
+
+
+def _rows_first_round(q_shape, replicas, topk, num_keys, interpret) -> bool:
+    """Whether a head-parallel step's first round, a row split call of
+    token-major queries ``q_shape`` over ``num_keys`` page keys, lands its
+    outputs as rows (`_attend_row_split`'s `out_rows`)."""
+    num_tokens, heads, head_dim = q_shape
+    if not (rows_run(num_tokens, replicas) and hp_row_split()):
+        return False
+    local = (num_tokens // replicas, replicas * heads, head_dim)
+    take = _outputs_sent(interpret) and msa_prefill_pairs.rows_take(
+        local, topk, num_keys
+    )
+    msa_fp4.k29_route(
+        "orows", take, q_shape, "" if take else "outputs not sent, or a partial chunk"
+    )
+    return take
+
+
 def _row_split_run(block_q: int, num_tokens: int, replicas: int) -> int:
-    """Rows per replica turn of `_attend_row_split` (rs8: runs of 8)."""
+    """Rows per replica turn of `_attend_row_split` (rs8: runs of 8; `rows_run`:
+    runs of `msa_prefill_pairs.ROWS_RUN`)."""
+    if rows_run(num_tokens, replicas):
+        return msa_prefill_pairs.ROWS_RUN
     if (
         msa_fp4.k29_glue("rs8")
         and block_q < 8
@@ -2046,7 +2172,7 @@ def _row_split_run(block_q: int, num_tokens: int, replicas: int) -> int:
 
 def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
                       replicas, block_q, axis, dcp, q_sent=False, keys_split=False,
-                      out_split=False):
+                      out_split=False, out_sent=False, out_rows=False):
     """``attend`` (head-major out ``[Hl, T, D]``) with the rows split across
     the ``replicas`` ranks of this rank's KV head instead of the query
     heads: replica ``j`` takes the query tiles ``i`` with ``i % replicas ==
@@ -2066,15 +2192,27 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
 
     `q_sent`: ``q`` holds the queries as the all-to-all would deliver them,
     rotated and exchanged ahead of the step's KV all-gather
-    (`rotate_queries_exchange`, runs of `Q_SEND_RUN` rows).
+    (`rotate_queries_exchange`, runs of `q_send_run` rows).
 
     `keys_split`: ``keys`` holds this replica's rows only (`replica_rows`).
 
     `out_split`: return the outputs as their all-to-all lands them,
     ``[replicas, Hl, tiles, block_q, D]`` (`split_head_major` relays them out
-    head-major)."""
+    head-major).
+
+    `out_sent` (``attend`` a `pairs_or_tiles` that is always page-major;
+    TPU_MINIMAX_M3_K29_GLUE "osend"): the kernel copies each finished output
+    tile to its heads' owner itself, under its later tiles and the next
+    chunk's blocks, in place of the all-to-all after it.
+
+    `out_rows` (with `out_sent`, `rows_run`): returns ``(rows, amax)``, the
+    unrotated token rows ``[T, Hl * D]`` of this rank's heads and their max
+    |row| (`sp_quant_rows.amax_shape`), as the kernel lands them
+    (`msa_prefill_pairs.msa_sparse_attention_lse_pairs`' ``rows``)."""
     num_tokens, num_q_heads, head_dim = q.shape
-    if msa_fp4.k29_glue("rs8"):
+    if rows_run(num_tokens, replicas):
+        block_q = msa_prefill_pairs.ROWS_RUN
+    elif msa_fp4.k29_glue("rs8"):
         if _row_split_run(block_q, num_tokens, replicas) != block_q:
             block_q = 8
             msa_fp4.k29_route("rs8", True, q.shape)
@@ -2083,11 +2221,14 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
                 "rs8", False, q.shape,
                 f"block_q {block_q} / rows not a multiple of {replicas} x 8",
             )  # fmt: skip
-    if q_sent and (block_q != Q_SEND_RUN or num_tokens % (replicas * block_q)):
+    run = q_send_run(num_tokens, replicas)
+    if q_sent and (block_q != run or num_tokens % (replicas * block_q)):
         raise ValueError(
-            f"queries sent in runs of {Q_SEND_RUN} rows, row split block {block_q}, "
+            f"queries sent in runs of {run} rows, row split block {block_q}, "
             f"{num_tokens} rows over {replicas} replicas"
         )
+    if out_rows and not (out_sent and rows_run(num_tokens, replicas)):
+        raise ValueError(f"outputs as rows need sent outputs in runs of {block_q}")
     tiles = num_tokens // (replicas * block_q)
     groups = [list(range(h * replicas, (h + 1) * replicas))
               for h in range(dcp // replicas)]
@@ -2116,6 +2257,26 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
     # Query heads replica-major: [tiles * block_q, replicas * Hl, D].
     q_rows = recv.reshape(tiles * block_q, replicas * num_q_heads, head_dim)
     keys = keys if keys_split else mine(keys)
+    if out_sent and (replicas * num_q_heads) % 16:
+        msa_fp4.k29_route(
+            "osend", False, q.shape, f"{replicas} x {num_q_heads} heads not 16-aligned"
+        )
+        out_sent = False
+    elif out_sent:
+        msa_fp4.k29_route("osend", True, q.shape)
+    if out_rows:
+        rows, amax, _ = attend(
+            q_rows, kv, keys, mine(local), mine(limit), page_table,
+            send=(axis, dcp, replicas, _EXCHANGE_COLLECTIVE_ID), rank=rank, rows=True,
+        )  # fmt: skip
+        return rows, amax
+    if out_sent:
+        out, _ = attend(
+            q_rows, kv, keys, mine(local), mine(limit), page_table,
+            send=(axis, dcp, replicas, _EXCHANGE_COLLECTIVE_ID), rank=rank,
+        )  # fmt: skip
+        recv = out.reshape(replicas, num_q_heads, tiles, block_q, head_dim)
+        return recv if out_split else split_head_major(recv)
     out, _ = attend(q_rows, kv, keys, mine(local), mine(limit), page_table)
     # out [replicas * Hl, tiles * block_q, D] -> back to the heads' owners.
     send = out.reshape(replicas, num_q_heads, tiles, block_q, head_dim)
@@ -2139,7 +2300,11 @@ def split_landed(x, shape):
     return jnp.moveaxis(x.reshape(heads, tiles, replicas, run, head_dim), 2, 0)
 
 
-Q_SEND_RUN = 8  # rows per run of `rotate_queries_exchange`'s replicas
+def q_send_run(num_tokens: int, replicas: int) -> int:
+    """Rows per run of `rotate_queries_exchange`'s replicas: the row split's
+    (`rows_run`), else 8. Pure, so torch code can call it while Dynamo
+    traces."""
+    return msa_prefill_pairs.ROWS_RUN if rows_run(num_tokens, replicas) else 8
 
 
 # Rows per grid step of `rotate_queries_exchange`.
@@ -2264,7 +2429,7 @@ def rotate_queries_exchange(
     """Inside a ``shard_map`` over `axis`: `msa_fp4.rotate_queries` of this
     rank's (``rank``, ``int32[1]``) token-major queries ``q [T, Hl, 128]``,
     as `_attend_row_split`'s query all-to-all delivers them (runs of
-    `Q_SEND_RUN` rows to replica ``k % R`` in turn): this replica's tiles
+    `q_send_run` rows to replica ``k % R`` in turn): this replica's tiles
     with every replica's heads, returned as ``[T, Hl, D]``
     (TPU_MINIMAX_M3_K29_GLUE "qsend"): ``[T / (R * run), run, R, Hl, D]``
     with `q_exchange_token_major`, else ``[R, Hl, T / (R * run), run, D]``.
@@ -2275,7 +2440,7 @@ def rotate_queries_exchange(
     at 8K tokens. Needs `msa_fp4.rotate_send_enabled` and
     `msa_fp4.rotate_send_rows_ok`."""
     rows, heads, n = q.shape
-    run = Q_SEND_RUN
+    run = q_send_run(rows, replicas)
     if not (
         q.dtype == jnp.bfloat16
         and n == 128
@@ -2340,7 +2505,8 @@ def q_exchanged_token_major(q, replicas, axis, dcp):
     row, token-major ``[T, Hl, D]`` (an all-to-all inside the replica
     group): for steps' rare paths that attend rows outside the row split."""
     rows, heads, n = q.shape
-    tiles, run = rows // (replicas * Q_SEND_RUN), Q_SEND_RUN
+    run = q_send_run(rows, replicas)
+    tiles = rows // (replicas * run)
     groups = [
         list(range(g * replicas, (g + 1) * replicas)) for g in range(dcp // replicas)
     ]
@@ -2413,14 +2579,19 @@ def _head_parallel_attend(
     back inside their cond, so the common branch passes it through as it
     is.
 
-    `epilogue` (``(applies, fn)``, with `landed`): where ``applies(out)``
-    holds for the landed outputs, ``fn(out, x)`` (``x`` `between`'s result,
-    or None) is returned in place of the outputs: on the first round's
-    outputs ahead of the further rounds' cond, which passes it through, and
-    on its own outputs in the further rounds' branch. The landed outputs
-    are never a cond result: XLA moves a 16 MiB cond result that stays in
-    VMEM out to HBM and back before its consumer, while the cond's operand
-    is read where the all-to-all wrote it.
+    `epilogue` (``(applies, fn, rows)``, with `landed`): where
+    ``applies(out)`` holds for the landed outputs, ``fn(out, x)`` (``x``
+    `between`'s result, or None) is returned in place of the outputs: on the
+    first round's outputs ahead of the further rounds' cond, which passes it
+    through, and on its own outputs in the further rounds' branch. The
+    landed outputs are never a cond result: XLA moves a 16 MiB cond result
+    that stays in VMEM out to HBM and back before its consumer, while the
+    cond's operand is read where the all-to-all wrote it. ``rows`` (``(live,
+    merge)``): where the first round's kernel lands unrotated rows
+    (`rows_run`, `_attend_row_split`'s `out_rows`), ``(rows, amax)`` are
+    returned as it lands them unless ``live`` (decode rows to merge) or
+    further rounds hold: the cond's branch then attends every round again
+    (head-major) and returns ``merge(rows, x)``.
 
     `ahead` (``(pct, kv_cache, scale_cache)``, the next layer's caches, on
     a SparseCore exchange with a page list): the first round's exchange of
@@ -2485,7 +2656,8 @@ def _head_parallel_attend(
         return jnp.where(keep | (logical >= total), pages, -1)
 
     def attend_round(plan, acc, merge, selected, future=None, deps=(), part=part,
-                     rows_q=None, words=None, out_split=False, group=None):
+                     rows_q=None, words=None, out_split=False, out_rows=False,
+                     group=None):
         # `rows_q`: token-major queries for this round in place of `q` (as
         # the step left it, e.g. after the exchange's barrier).
         # `words` (``(merge, run)``, with ``selected`` None): the row split
@@ -2565,6 +2737,7 @@ def _head_parallel_attend(
         elif group is not None:
             raise ValueError("a scheduling group needs the page-major kernel")
         split = replicas > 1 and hp_row_split()
+        out_sent = _outputs_sent(interpret)
 
         def call(q, keys, local, limit, sent=False):
             if split and q.shape[0] % (replicas * block_q) == 0:
@@ -2584,6 +2757,8 @@ def _head_parallel_attend(
                     q_sent=sent,
                     keys_split=words is not None,
                     out_split=out_split,
+                    out_sent=out_sent,
+                    out_rows=out_rows,
                 )
             if sent or words is not None:
                 raise ValueError(
@@ -2612,32 +2787,35 @@ def _head_parallel_attend(
 
         return jax.lax.fori_loop(0, -(-(hi - lo) // window), window_body, acc)
 
+    def more_rounds(state, selection):
+        # The rounds from request `first` on (`selection()` gives every
+        # token's selection). Landed outputs (5-D) are relaid out head-major
+        # and back.
+        first, acc = state
+        shape = acc.shape
+        if acc.ndim == 5:
+            acc = split_head_major(acc)
+        q_rows = q_exchanged_token_major(q, replicas, axis, dcp) if q_sent else q
+        selected = selection()
+
+        def body(s):
+            plan = plan_round(s[0])
+            return plan[4], attend_round(
+                plan, s[1], merge=True, selected=selected, rows_q=q_rows
+            )
+
+        first, acc = jax.lax.while_loop(
+            lambda s: s[0] < max_num_seqs, body, (first, acc)
+        )
+        if len(shape) == 5:
+            acc = split_landed(acc, shape)
+        return first, acc
+
     def more_rounds_from(first, acc, selection, finish=None):
         # Further rounds sit under a cond: a while loop that reads the cache
         # makes XLA copy the whole cache ahead of it (0.45 ms per layer at
-        # c64). `selection()` gives every token's selection, inside the cond.
-        # Landed outputs (5-D) are relaid out head-major and back inside the
-        # rounds' branch only.
-        def more_rounds(state):
-            first, acc = state
-            shape = acc.shape
-            if acc.ndim == 5:
-                acc = split_head_major(acc)
-            q_rows = q_exchanged_token_major(q, replicas, axis, dcp) if q_sent else q
-            selected = selection()
-
-            def body(s):
-                plan = plan_round(s[0])
-                return plan[4], attend_round(
-                    plan, s[1], merge=True, selected=selected, rows_q=q_rows
-                )
-
-            first, acc = jax.lax.while_loop(
-                lambda s: s[0] < max_num_seqs, body, (first, acc)
-            )
-            if len(shape) == 5:
-                acc = split_landed(acc, shape)
-            return first, acc
+        # c64), and landed outputs are relaid out inside its branch only.
+        more = functools.partial(more_rounds, selection=selection)
 
         if finish is not None:
             # The epilogue's kernel runs ahead of the cond, so its program
@@ -2647,13 +2825,11 @@ def _head_parallel_attend(
             done = finish(acc)
             return jax.lax.cond(
                 first < max_num_seqs,
-                lambda s: finish(more_rounds(s[:2])[1]),
+                lambda s: finish(more(s[:2])[1]),
                 lambda s: s[2],
                 (first, acc, done),
             )
-        _, acc = jax.lax.cond(
-            first < max_num_seqs, more_rounds, lambda s: s, (first, acc)
-        )
+        _, acc = jax.lax.cond(first < max_num_seqs, more, lambda s: s, (first, acc))
         return acc
 
     first = jnp.min(jnp.where(hp_req, seq_idx, max_num_seqs))
@@ -2917,6 +3093,9 @@ def _head_parallel_attend(
             _run_split_selection, own, dcp=dcp, replicas=replicas, topk=topk,
             axis=axis, interpret=interpret, run=words[1],
         )  # fmt: skip
+    out_rows = epilogue is not None and _rows_first_round(
+        q.shape, replicas, topk, dcp * part * replicas, interpret
+    )
     acc = attend_round(
         plan,
         None,
@@ -2926,12 +3105,39 @@ def _head_parallel_attend(
         deps=() if future is None or extra is None else (extra,),
         words=words,
         out_split=landed,
+        out_rows=out_rows,
         group=ahead_group,
     )
-    finish = None
-    if epilogue is not None and epilogue[0](acc):
-        finish = functools.partial(epilogue[1], x=extra)
-    acc = more_rounds_from(plan[4], acc, selection, finish)
+    if out_rows:
+        live, merge_rows = epilogue[2]
+
+        def again(state):
+            # Every round from the first, head-major, as the rows' rounds
+            # would accumulate them (rare: decode rows or a step over the
+            # buffer's capacity).
+            nxt, rows_out, _ = state
+
+            def rounds(_):
+                zeros = jnp.zeros((num_q_heads, num_tokens, head_dim), q.dtype)
+                out = more_rounds((first, zeros), selection)[1]
+                rows_out = msa_fp4.unrotate_head_major_rows(out)
+                if rows_out is None:
+                    rows_out = msa_fp4.unrotate_head_major(out).reshape(num_tokens, -1)
+                return rows_out
+
+            rows_out = jax.lax.cond(
+                nxt < max_num_seqs, rounds, lambda _: rows_out, None
+            )
+            return merge_rows(rows_out, extra)
+
+        acc = jax.lax.cond(
+            live | (plan[4] < max_num_seqs), again, lambda s: s[1:], (plan[4], *acc)
+        )
+    else:
+        finish = None
+        if epilogue is not None and epilogue[0](acc):
+            finish = functools.partial(epilogue[1], x=extra)
+        acc = more_rounds_from(plan[4], acc, selection, finish)
     result = acc if between is None else (acc, extra)
     return result if ahead is None else (result, ahead)
 
@@ -3096,7 +3302,10 @@ def _attend_and_merge(
             rh_table=rh_table,
             pallas_gather=msa_dcp_gather.routes("cand", num_tokens),
             pallas_q_gather=msa_dcp_gather.routes("q", num_tokens),
+            pallas_qcand_gather=msa_dcp_gather.routes("qcand", num_tokens),
             cand_exchange=True,
+            # One rendezvous, one landed gather a layer: the only caller.
+            rendezvous=rendezvous_applies(num_tokens),
             **common,
         )
     # The decode requests' rows, compacted: their own cu_q_lens.
@@ -3184,7 +3393,14 @@ def _attend_and_merge(
                 msa_fp4.split_rows_skip(out.shape)
             return ok
 
-        return (applies, unrotate) if landed else None
+        def merge_rows(out, x):
+            # Kernel-landed rows (`_attend_row_split`'s `out_rows`) with the
+            # decode rows merged, as `merge_decode_rows_landed` merges them.
+            d = (dcp_out if x is None else x).reshape(rows, -1).astype(out.dtype)
+            out = merge_decode_rows_flat(out, d, src_row, cu_d[-1])
+            return _with_row_amax(out, True)
+
+        return (applies, unrotate, (cu_d[-1] > 0, merge_rows)) if landed else None
 
     if exchange_async() or indexer is not None:
         # The page exchange overlaps the decode rows' attention (and the
@@ -3219,7 +3435,9 @@ def _attend_and_merge(
         return out if ahead is None else (out, ahead)
 
     if isinstance(hp_out, tuple) or hp_out.ndim == 2:  # the epilogue's rows
-        rows_out, amax = hp_out if row_amax else (hp_out, None)
+        # (the kernel-landed rows come with their amax, asked for or not)
+        rows_out, amax = hp_out if isinstance(hp_out, tuple) else (hp_out, None)
+        amax = amax if row_amax else None
         out = rows_out.reshape(num_tokens, -1, q.shape[-1])
         return with_buffers(out if amax is None else (out, amax))
     num_decode = cu_d[-1]

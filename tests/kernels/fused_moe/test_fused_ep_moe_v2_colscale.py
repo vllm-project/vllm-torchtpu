@@ -42,13 +42,20 @@ def test_bf16_wire_buffers():
         )
     )
     assert "wire_rows" in body and "wire_rows" not in body16
-    scratch = dict(
-        (n, d)
-        for n, _, d in host.vmem_scratch_arrays(
+    scratch = {
+        n: (s, d)
+        for n, s, d in host.vmem_scratch_arrays(
             18, 128, 6144, 3072, nbuf=1, wire_dtype=jnp.bfloat16, **kw
         )
-    )
-    assert scratch["out_vm"] is host.BF16
+    }
+    # bf16 wire rows staged as word rows: two lane blocks per 32-bit word.
+    assert scratch["out_vm"] == ((2, 128, 24, 128), jnp.uint32)
+    # e4m3 token rows staged as word rows (12 per token), a sublane tile apart.
+    assert scratch["lhs_vm"] == ((2, 128 * 16, 128), jnp.uint32)
+    assert host.lhs_word_rows(6144, host.FP8) == (12, 16)
+    assert host.lhs_word_rows(6144, host.BF16) is None
+    assert host.out_word_rows(6144, host.BF16) == 24
+    assert host.out_word_rows(6144, host.FP8) is None
 
 
 @pytest.mark.parametrize("n_start", [0, 256])

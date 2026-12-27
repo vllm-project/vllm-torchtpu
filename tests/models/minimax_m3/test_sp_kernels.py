@@ -148,6 +148,28 @@ def test_add_norm_quant_pipelined_matches_grid(monkeypatch, rows, call):
         np.testing.assert_array_equal(_bits(a), _bits(b))
 
 
+@pytest.mark.parametrize("rows", [128, 1024])
+def test_add_norm_quant_ep_rows_are_the_rows(rows):
+    """``ep_rows`` is the e4m3 rows output again, row for row, as [S, H/128,
+    128], on the grid call (128 rows) and the copy ring (1024); the other
+    outputs keep their bits."""
+    rng = np.random.default_rng(rows + 1)
+    hidden = 1024
+    shard = jnp.asarray(rng.standard_normal((rows, hidden)) * 3, jnp.bfloat16)
+    update = jnp.asarray(rng.standard_normal((rows, hidden)), jnp.bfloat16)
+    weight = jnp.asarray(1.0 + 0.1 * rng.standard_normal(hidden), jnp.float32)
+    call = functools.partial(
+        sp_norm.add_norm_quant, shard, update, weight, eps=EPS, interpret=True
+    )
+    assert bool(sp_norm._pipeline_rows(rows)) == (rows == 1024)
+    ref = call()
+    res, q, scale, q3 = call(ep_rows=True)
+    assert q3.shape == (rows, hidden // 128, 128) and q3.dtype == jnp.float8_e4m3fn
+    for a, b in zip((res, q, scale), ref):
+        np.testing.assert_array_equal(_bits(a), _bits(b))
+    np.testing.assert_array_equal(_bits(q3), _bits(q.reshape(q3.shape)))
+
+
 def test_add_norm_quant_rejects_bad_blocks():
     x = jnp.zeros((128, 512), jnp.bfloat16)
     w = jnp.ones(512)

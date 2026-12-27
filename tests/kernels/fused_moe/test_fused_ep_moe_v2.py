@@ -465,6 +465,62 @@ def test_hash_routing_serves_the_ids_it_was_given():
     assert _relative_l2(selected, want) > ROTATED_CONTROL_FACTOR * error
 
 
+def test_slab_ships_a_long_visit_tile_by_tile():
+    """A slab build ships a visit's tiles as they land in the slab, not at
+    the visit's end: one expert takes every token here (six 128-row tiles on
+    its shard), so most of its rows go out from inside the tile loop and the
+    rest after it. The rows and their arrival positions do not depend on
+    when they ship, so the slab build gives the bits of the build that ships
+    each tile from its staging buffer, and both track the dense reference."""
+    mesh = _mesh()
+    hidden, inter, e_total, topk, tokens = 512, 256, 32, 4, 768
+    # Small enough that the build without commit_slab ships from the staging
+    # buffer (the kernel's push_from_vmem), the path this one is held to.
+    assert host.ragged_stride_bound(tokens, topk, e_total, CAPACITY) <= (
+        e_total * CAPACITY
+    )
+    w1, w2, w1_scale, w2_scale = _make_weights(
+        mesh,
+        50,
+        hidden=hidden,
+        inter=inter,
+        e_total=e_total,
+        weight_format=WeightFormat.FP8,
+    )
+    x, gating = _make_inputs(mesh, 51, tokens=tokens, hidden=hidden, e_total=e_total)
+    rng = np.random.default_rng(52)
+    ids = np.stack(
+        [
+            np.concatenate([[0], 1 + rng.choice(e_total - 1, topk - 1, replace=False)])
+            for _ in range(tokens)
+        ]
+    ).astype(np.int32)
+    hash_ids = jax.device_put(ids, NamedSharding(mesh, P(AXIS)))
+    common = dict(
+        topk=topk,
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP8,
+        hash_topk_ids=hash_ids,
+    )
+    slab = np.asarray(
+        fused_ep_moe_v2(
+            x, w1, w2, w1_scale, w2_scale, gating, commit_slab=True, **common
+        )
+    )
+    staged = np.asarray(
+        fused_ep_moe_v2(x, w1, w2, w1_scale, w2_scale, gating, **common)
+    )
+    np.testing.assert_array_equal(slab, staged)
+    want = _dense_reference(
+        mesh, x, w1, w2, w1_scale, w2_scale, gating, topk=topk, hash_ids=hash_ids
+    )
+    error = _relative_l2(slab, want)
+    assert error < FP8_RELATIVE_BOUND, f"relative L2 {error:.4f} past the band"
+    assert _worst_token_relative_l2(slab, want) < FP8_TOKEN_BOUND
+
+
 def test_sharded_routing_plan_is_bit_exact_with_the_replicated_plan():
     """Plan decomposition changes only how the kernel operands are built."""
     mesh = _mesh()
@@ -1005,6 +1061,110 @@ def test_fp4_agrees_across_every_weight_schedule(at_prefetch_depth):
         )
 
 
+def test_sp_build_without_tail_barrier_keeps_bits():
+    """The MiniMax-M3 SP op builds the kernel without its tail all-pairs
+    barrier outside PCP (`fused_moe_ep.prebuild_fused_moe_ep_sp`): calls
+    queued back to back on the device with no host sync between them, a fast
+    shard entering the next call while a slow one finishes, give the
+    barrier build's bits."""
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+
+    hidden, inter, e_total, topk, qb = 1024, 512, 32, 4, 128
+    tokens = EP * kernel.COMBINE_MIN_TOKENS
+    mesh = _mesh()
+    weights, scales, _ = _make_fp4_weights(
+        mesh, 48, hidden=hidden, inter=inter, e_total=e_total, rhs_qb=qb
+    )
+    pairs = [
+        scale_pairs.pack(s.astype(jnp.bfloat16).astype(jnp.float32)[:, :, None, :])
+        for s in scales
+    ]
+    x, gating = _make_inputs(mesh, 49, tokens=tokens, hidden=hidden, e_total=e_total)
+    _, ids = lax.top_k(gating, topk)
+    q, q_scale = kernel.rowquant_fp8(x)
+
+    def call(tail_barrier):
+        return fused_ep_moe_v2(
+            q,
+            *weights,
+            *pairs,
+            gating,
+            topk=topk,
+            renormalize=True,
+            mesh=mesh,
+            capacity=256,
+            height_rungs=1,
+            commit_slab=True,
+            weight_format=WeightFormat.FP4,
+            rhs_qb=qb,
+            hash_topk_ids=ids.astype(jnp.int32),
+            wire_dtype=jnp.bfloat16,
+            fp4_colscale=True,
+            packed_scales=True,
+            x_scale=q_scale,
+            sharded_plan=True,
+            tail_barrier=tail_barrier,
+        )
+
+    ref = np.asarray(call(True))
+    assert np.isfinite(ref.astype(np.float32)).all()
+    queued = [call(False) for _ in range(3)]
+    for out in queued:
+        np.testing.assert_array_equal(np.asarray(out), ref)
+
+
+def test_sp_build_scatter_fence_keeps_bits():
+    """Fencing the slab scatters behind the activation all-gather
+    (``agq_min_local_tokens``: 512 local tokens or None in the MiniMax-M3 SP
+    op, `fused_moe_ep.prebuild_fused_moe_ep_sp`) only orders ops: the fenced
+    and unfenced builds give the same bits."""
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+
+    hidden, inter, e_total, topk, qb = 1024, 512, 32, 4, 128
+    tokens = EP * kernel.COMBINE_MIN_TOKENS
+    mesh = _mesh()
+    weights, scales, _ = _make_fp4_weights(
+        mesh, 50, hidden=hidden, inter=inter, e_total=e_total, rhs_qb=qb
+    )
+    pairs = [
+        scale_pairs.pack(s.astype(jnp.bfloat16).astype(jnp.float32)[:, :, None, :])
+        for s in scales
+    ]
+    x, gating = _make_inputs(mesh, 51, tokens=tokens, hidden=hidden, e_total=e_total)
+    _, ids = lax.top_k(gating, topk)
+    q, q_scale = kernel.rowquant_fp8(x)
+
+    def call(agq_min_local_tokens):
+        return np.asarray(
+            fused_ep_moe_v2(
+                q,
+                *weights,
+                *pairs,
+                gating,
+                topk=topk,
+                renormalize=True,
+                mesh=mesh,
+                capacity=256,
+                height_rungs=1,
+                commit_slab=True,
+                weight_format=WeightFormat.FP4,
+                rhs_qb=qb,
+                hash_topk_ids=ids.astype(jnp.int32),
+                wire_dtype=jnp.bfloat16,
+                fp4_colscale=True,
+                packed_scales=True,
+                x_scale=q_scale,
+                sharded_plan=True,
+                agq_min_local_tokens=agq_min_local_tokens,
+            )
+        )
+
+    unfenced = call(None)
+    assert np.isfinite(unfenced.astype(np.float32)).all()
+    np.testing.assert_array_equal(call(tokens), unfenced)
+    np.testing.assert_array_equal(call(1), unfenced)
+
+
 def test_sp_build_options_match_the_plain_build():
     """The MiniMax-M3 SP op's build (bf16 wire, per-column e4m3 weights,
     256-row slab tiles, caller's picks) with its two input forms: the
@@ -1043,7 +1203,7 @@ def test_sp_build_options_match_the_plain_build():
         renormalize=True,
         mesh=mesh,
         capacity=256,
-        height_rungs=2,
+        height_rungs=1,  # the SP op's (fused_moe_ep._SP_HEIGHT_RUNGS)
         commit_slab=True,
         weight_format=WeightFormat.FP4,
         rhs_qb=qb,
@@ -1091,3 +1251,236 @@ def test_sp_build_options_match_the_plain_build():
         )
     )
     assert _relative_l2(sp[live], wrong[live]) > ROTATED_CONTROL_FACTOR * error
+
+
+def _grouped_ids(seed, *, tokens, topk, e_total):
+    """Picks that group a token's rows on remote shards: each token takes two
+    experts of one remote shard, and every eighth token all four of one (a
+    four-row group), so the later-visited experts' tiles carry more absorbed
+    partners than one pre-sum chunk."""
+    rng = np.random.default_rng(seed)
+    g_local = e_total // EP
+    ids = np.empty((tokens, topk), np.int32)
+    for t in range(tokens):
+        owner = t // (tokens // EP)
+        shard = (owner + 1 + rng.integers(EP - 1)) % EP
+        if t % 8 == 0:
+            ids[t] = shard * g_local + rng.permutation(g_local)[:topk]
+            continue
+        pair = shard * g_local + rng.choice(g_local, 2, replace=False)
+        rest = rng.choice(
+            np.setdiff1d(np.arange(e_total), pair), topk - 2, replace=False
+        )
+        ids[t] = np.concatenate([pair, rest])
+    return ids
+
+
+def test_sp_build_presums_a_tokens_rows_per_expert_shard():
+    """`presum_rows` returns one row per (token, remote expert shard): the
+    shard adds the token's other picks' rows, scaled by their weight ratio,
+    into the row of the pick it computes last. A token with no two picks on
+    one remote shard comes back with the plain build's bits; a grouped token
+    differs only by the one bf16 rounding of its partial sum."""
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+
+    # The smallest hidden the bf16 word-row wire takes (`host.out_word_rows`).
+    hidden, inter, e_total, topk, qb = 2048, 512, 32, 4, 128
+    tokens = EP * kernel.COMBINE_MIN_TOKENS
+    mesh = _mesh()
+    weights, scales, _ = _make_fp4_weights(
+        mesh, 53, hidden=hidden, inter=inter, e_total=e_total, rhs_qb=qb
+    )
+    pairs = [
+        scale_pairs.pack(s.astype(jnp.bfloat16).astype(jnp.float32)[:, :, None, :])
+        for s in scales
+    ]
+    x, gating = _make_inputs(mesh, 54, tokens=tokens, hidden=hidden, e_total=e_total)
+    ids = _grouped_ids(55, tokens=tokens, topk=topk, e_total=e_total)
+    # Plain top-k picks on the last shard's tokens: mostly ungrouped rows.
+    _, top = lax.top_k(gating, topk)
+    last = slice(tokens - tokens // EP, tokens)
+    ids[last] = np.asarray(top)[last]
+    q, q_scale = kernel.rowquant_fp8(x)
+
+    def call(presum_rows):
+        return np.asarray(
+            fused_ep_moe_v2(
+                q,
+                *weights,
+                *pairs,
+                gating,
+                topk=topk,
+                renormalize=True,
+                mesh=mesh,
+                capacity=256,
+                height_rungs=1,
+                commit_slab=True,
+                weight_format=WeightFormat.FP4,
+                rhs_qb=qb,
+                hash_topk_ids=jax.device_put(ids, NamedSharding(mesh, P(AXIS))),
+                wire_dtype=jnp.bfloat16,
+                fp4_colscale=True,
+                packed_scales=True,
+                x_scale=q_scale,
+                sharded_plan=True,
+                tail_barrier=False,
+                presum_rows=presum_rows,
+            )
+        ).astype(np.float32)
+
+    plain, presum = call(False), call(True)
+    assert np.isfinite(presum).all()
+    g_local = e_total // EP
+    owner = np.arange(tokens)[:, None] // (tokens // EP)
+    shard = ids // g_local
+    remote = shard != owner
+    grouped = np.array(
+        [
+            any(
+                remote[t, i] and remote[t, j] and shard[t, i] == shard[t, j]
+                for i in range(topk)
+                for j in range(i)
+            )
+            for t in range(tokens)
+        ]
+    )
+    assert grouped.sum() > tokens // 2 and (~grouped).sum() > 0
+    np.testing.assert_array_equal(presum[~grouped], plain[~grouped])
+    assert _relative_l2(presum[grouped], plain[grouped]) < 4e-3
+    assert _worst_token_relative_l2(presum[grouped], plain[grouped]) < 1e-2
+    # The pre-sum ran: a grouped row is rounded once more than the plain one.
+    assert (presum[grouped] != plain[grouped]).any(axis=1).mean() > 0.5
+
+
+def test_sp_build_presums_across_a_chips_two_cores():
+    """`presum_chips` relays a core's row of a token owned off its chip to
+    the sibling core, which adds it before the push: a relayed token differs
+    from the per-shard pre-sum only by the bf16 rounding of one more partial
+    sum; the rest keep its bits, but for groups that a moved pre-sum chunk
+    boundary now rounds once more or once less (`add_partners`)."""
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+
+    hidden, inter, e_total, topk, qb, capacity = 2048, 512, 32, 4, 128, 256
+    tokens = EP * kernel.COMBINE_MIN_TOKENS
+    mesh = _mesh()
+    weights, scales, _ = _make_fp4_weights(
+        mesh, 63, hidden=hidden, inter=inter, e_total=e_total, rhs_qb=qb
+    )
+    pairs = [
+        scale_pairs.pack(s.astype(jnp.bfloat16).astype(jnp.float32)[:, :, None, :])
+        for s in scales
+    ]
+    x, gating = _make_inputs(mesh, 64, tokens=tokens, hidden=hidden, e_total=e_total)
+    ids = _grouped_ids(65, tokens=tokens, topk=topk, e_total=e_total)
+    q, q_scale = kernel.rowquant_fp8(x)
+
+    def call(presum_chips):
+        return np.asarray(
+            fused_ep_moe_v2(
+                q,
+                *weights,
+                *pairs,
+                gating,
+                topk=topk,
+                renormalize=True,
+                mesh=mesh,
+                capacity=capacity,
+                height_rungs=1,
+                commit_slab=True,
+                weight_format=WeightFormat.FP4,
+                rhs_qb=qb,
+                hash_topk_ids=jax.device_put(ids, NamedSharding(mesh, P(AXIS))),
+                wire_dtype=jnp.bfloat16,
+                fp4_colscale=True,
+                packed_scales=True,
+                x_scale=q_scale,
+                sharded_plan=True,
+                tail_barrier=False,
+                presum_rows=True,
+                presum_chips=presum_chips,
+            )
+        ).astype(np.float32)
+
+    per_shard, chips = call(False), call(True)
+    assert np.isfinite(chips).all()
+    t_local = tokens // EP
+    rows_by_dest = np.stack(
+        [
+            np.bincount(ids[d * t_local : (d + 1) * t_local].ravel(), minlength=e_total)
+            for d in range(EP)
+        ]
+    ).astype(np.int32)
+    block = host.routing_block(t_local, topk)
+    *_, relayed = host.presum_absorbed(
+        jnp.asarray(ids.reshape(-1, block)),
+        jnp.ones((tokens * topk // block, block), jnp.float32),
+        jnp.asarray(rows_by_dest),
+        e_total=e_total,
+        ep=EP,
+        t_local=t_local,
+        topk=topk,
+        chip_tile_m=capacity,
+    )
+    merged = np.asarray(relayed).reshape(tokens, topk).any(axis=1)
+    assert merged.sum() > tokens // 8 and (~merged).sum() > 0
+    same = (chips == per_shard).all(axis=1)
+    assert same[~merged].mean() > 0.95
+    assert _worst_token_relative_l2(chips[~merged], per_shard[~merged]) < 1e-2
+    assert _relative_l2(chips[merged], per_shard[merged]) < 4e-3
+    assert _worst_token_relative_l2(chips[merged], per_shard[merged]) < 1e-2
+    assert (chips[merged] != per_shard[merged]).any(axis=1).mean() > 0.5
+
+
+@pytest.mark.parametrize("presum", [False, True], ids=["plain", "presum_chips"])
+def test_sp_build_reads_the_one_scatter_buffer_in_place(presum):
+    """With `one_scatter` the kernel reads the activation scale slab and the
+    pre-sum and relay lists at their sections of the one scatter's buffer
+    (`host.slab_sections`): the same bits as the build that takes each
+    table as its own operand (`one_scatter=False`)."""
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+
+    hidden, inter, e_total, topk, qb, capacity = 2048, 512, 32, 4, 128, 256
+    tokens = EP * kernel.COMBINE_MIN_TOKENS
+    mesh = _mesh()
+    weights, scales, _ = _make_fp4_weights(
+        mesh, 73, hidden=hidden, inter=inter, e_total=e_total, rhs_qb=qb
+    )
+    pairs = [
+        scale_pairs.pack(s.astype(jnp.bfloat16).astype(jnp.float32)[:, :, None, :])
+        for s in scales
+    ]
+    x, gating = _make_inputs(mesh, 74, tokens=tokens, hidden=hidden, e_total=e_total)
+    ids = _grouped_ids(75, tokens=tokens, topk=topk, e_total=e_total)
+    q, q_scale = kernel.rowquant_fp8(x)
+
+    def call(one_scatter):
+        return np.asarray(
+            fused_ep_moe_v2(
+                q,
+                *weights,
+                *pairs,
+                gating,
+                topk=topk,
+                renormalize=True,
+                mesh=mesh,
+                capacity=capacity,
+                height_rungs=1,
+                commit_slab=True,
+                weight_format=WeightFormat.FP4,
+                rhs_qb=qb,
+                hash_topk_ids=jax.device_put(ids, NamedSharding(mesh, P(AXIS))),
+                wire_dtype=jnp.bfloat16,
+                fp4_colscale=True,
+                packed_scales=True,
+                x_scale=q_scale,
+                sharded_plan=True,
+                tail_barrier=False,
+                presum_rows=presum,
+                presum_chips=presum,
+                one_scatter=one_scatter,
+            )
+        ).astype(np.float32)
+
+    separate, in_place = call(False), call(True)
+    assert np.isfinite(in_place).all() and np.abs(in_place).max() > 0
+    np.testing.assert_array_equal(in_place, separate)

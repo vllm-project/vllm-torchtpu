@@ -630,7 +630,7 @@ def rotate_send_rows_ok(num_tokens: int, replicas: int, run: int) -> bool:
     kernel). Pure, so torch code can call it while Dynamo traces."""
     return (
         replicas > 1
-        and run == 8
+        and run in (8, 16)
         and num_tokens >= _ROT_MIN_ROWS
         and num_tokens % _ROT_BLOCK == 0
         and _ROT_BLOCK % (replicas * run) == 0

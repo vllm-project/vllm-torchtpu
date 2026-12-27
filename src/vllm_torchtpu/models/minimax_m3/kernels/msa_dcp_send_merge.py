@@ -55,6 +55,13 @@ BF16, F32 = jnp.bfloat16, jnp.float32
 ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE"
 PAIRS_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS"
 TIGHT_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM"
+DEFER_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER"
+SEND_FIRST_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST"
+EARLY_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY"
+STAGE_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE"
+CHUNKS_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS"
+ORDER_SELECT_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT"
+IN_PLACE_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_FINISH_IN_PLACE"
 DCP = 8
 _LANES = 128
 
@@ -108,6 +115,71 @@ def pairs_apply(num_tokens: int) -> bool:
     return any(lo <= num_tokens <= hi for lo, hi in spans)
 
 
+def pair_defer_applies(num_tokens: int) -> bool:
+    """Whether a pairs step merges a non-own step's blocks at the next
+    step's end (`msa_attention_lse.DcpSend.defer`;
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER token intervals, read at trace
+    time)."""
+    from vllm_torchtpu import envs
+
+    spans = _intervals(DEFER_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER)
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
+
+
+def pair_send_first_applies(num_tokens: int) -> bool:
+    """Whether a deferring pairs step still merges and sends its first
+    step's blocks at that step's end (`msa_attention_lse.DcpSend.send_first`;
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST token intervals, read at
+    trace time)."""
+    from vllm_torchtpu import envs
+
+    spans = _intervals(
+        SEND_FIRST_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_SEND_FIRST
+    )
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
+
+
+def pair_early_applies(num_tokens: int) -> bool:
+    """Whether a deferring pairs step starts its last non-own step's copies
+    before merging the step before, with a merged-block buffer per step
+    (`msa_attention_lse.DcpSend.early`, same bits;
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY token intervals, read at trace
+    time)."""
+    from vllm_torchtpu import envs
+
+    spans = _intervals(EARLY_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_EARLY)
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
+
+
+def stage_applies(num_tokens: int) -> bool:
+    """Whether a raw-send step sends each grid step's blocks from a copy of
+    their own and retires them all at the call's end
+    (`msa_attention_lse.DcpSend.stage`, same bits;
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE token intervals, read at trace time)."""
+    from vllm_torchtpu import envs
+
+    spans = _intervals(STAGE_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_STAGE)
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
+
+
+def pair_chunks(num_tokens: int) -> int:
+    """Head chunks of a pairs step's exchange with the sibling core at
+    `num_tokens` (`msa_attention_lse.DcpSend.chunks`, same bits;
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS ``<lo>-<hi>:<n>`` items, read
+    at trace time; else `msa_attention_lse.DCP_PAIR_CHUNKS`)."""
+    from vllm_torchtpu import envs
+
+    spec = envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_CHUNKS.replace(";", ",")
+    for item in filter(None, (x.strip() for x in spec.split(","))):
+        span, sep, n = item.partition(":")
+        lo, _, hi = span.partition("-")
+        if not (sep and n.isdigit() and lo.isdigit() and hi.isdigit()):
+            raise ValueError(f"{CHUNKS_ENV}={item!r}: want <lo>-<hi>:<n>")
+        if int(lo) <= num_tokens <= int(hi):
+            return int(n)
+    return msa_attention_lse.DCP_PAIR_CHUNKS
+
+
 def order_table(table, num_q_heads: int, num_kv_heads: int, dcp: int) -> np.ndarray:
     """int32 ``[dcp, G]``: the order in which each rank attends the KV heads,
     ending with its own (rank ``r``'s head blocks are KV head ``r // blocks``'s).
@@ -159,6 +231,39 @@ def head_order(
     return order[jnp.asarray(rank, jnp.int32)]
 
 
+def finish_in_place_applies(num_tokens: int) -> bool:
+    """Whether `finish` reads the partials in place, from VMEM operands,
+    instead of copying them into its scratch (same bits;
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_FINISH_IN_PLACE token intervals, read at
+    trace time). The attention leaves its outputs in VMEM at small token
+    counts; above them XLA would copy them back into VMEM itself."""
+    from vllm_torchtpu import envs
+
+    spans = _intervals(IN_PLACE_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_FINISH_IN_PLACE)
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
+
+
+def order_heads(selected: jax.Array, order: jax.Array) -> jax.Array:
+    """``selected [T, G, K]`` in a call's head order (`head_order`):
+    ``selected[:, order]``. At token counts in
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT (intervals, read at trace
+    time) by a one-hot select over the G heads, a loop fusion, instead of
+    the gather `jnp.take` lowers to (same values: one term of each sum is
+    nonzero)."""
+    from vllm_torchtpu import envs
+
+    spans = _intervals(
+        ORDER_SELECT_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_ORDER_SELECT
+    )
+    if not any(lo <= selected.shape[0] <= hi for lo, hi in spans):
+        return jnp.take(selected, order, axis=1)
+    heads = selected.shape[1]
+    pick = order[:, None] == jnp.arange(heads, dtype=order.dtype)[None, :]
+    return jnp.sum(
+        jnp.where(pick[None, :, :, None], selected[:, None], 0), axis=2
+    ).astype(selected.dtype)
+
+
 def tight_vmem_applies(num_tokens: int) -> bool:
     """Whether TPU_TIGHT_VMEM picks the VMEM limit of a sending attention call
     of `num_tokens` (TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM token intervals,
@@ -170,10 +275,15 @@ def tight_vmem_applies(num_tokens: int) -> bool:
 
 
 def spec(
-    axis: str, dcp: int, pairs: bool = False, tight_vmem: bool = True
+    axis: str, dcp: int, pairs: bool = False, tight_vmem: bool = True,
+    defer: bool = False, send_first: bool = False, early: bool = False,
+    stage: bool = False, chunks: int | None = None,
 ) -> msa_attention_lse.DcpSend:
     return msa_attention_lse.DcpSend(
-        dcp=dcp, axis=axis, pairs=pairs, tight_vmem=tight_vmem
+        dcp=dcp, axis=axis, pairs=pairs, tight_vmem=tight_vmem,
+        defer=pairs and defer, send_first=pairs and defer and send_first,
+        early=pairs and defer and early, stage=not pairs and stage,
+        chunks=msa_attention_lse.DCP_PAIR_CHUNKS if chunks is None else chunks,
     )
 
 
@@ -187,6 +297,7 @@ def _call(
     dcp: int,
     pairs: bool,
     interpret: bool,
+    in_place: bool = False,
 ):
     local = num_q_heads // dcp
     q_per_head = num_q_heads // num_kv_heads
@@ -201,18 +312,12 @@ def _call(
     rows = num_parts * local  # weight rows: partial p's head h at p * local + h
 
     def kernel(
-        rank_ref,
-        o_hbm,
-        lse_hbm,
-        recv_hbm,
-        recv_lse_hbm,
-        had_ref,
-        y_ref,
-        part_o,
-        part_l,
-        fac_ref,
-        sems,
+        rank_ref, o_hbm, lse_hbm, recv_hbm, recv_lse_hbm, had_ref, y_ref, *scratch
     ):
+        if in_place:
+            (fac_ref,) = scratch
+        else:
+            parts_o, parts_l, fac_ref, sems = scratch
         me = rank_ref[0]
         if pairs:
             sib = me + 1 - 2 * jax.lax.rem(me, 2)
@@ -226,24 +331,55 @@ def _call(
         mine = pl.ds(
             pl.multiple_of(own_base + jax.lax.rem(me, blocks) * local, local), local
         )
-        copies = [
-            pltpu.make_async_copy(o_hbm.at[mine], part_o.at[own], sems.at[0, 0]),
-            pltpu.make_async_copy(lse_hbm.at[mine], part_l.at[own], sems.at[0, 1]),
-        ]
-        for c in copies:
-            c.start()
-        for p, d in zip(slots, srcs):
-            for n, (src, dst) in enumerate(
-                ((recv_hbm.at[d], part_o.at[p]), (recv_lse_hbm.at[d], part_l.at[p]))
-            ):
-                c = pltpu.make_async_copy(src, dst, sems.at[1, n])
+        if in_place:
+            # The partials stay where the attention left them (VMEM; the refs
+            # keep the copying form's names): partial p is this rank's own
+            # block or a peer's received one.
+            if pairs:
+                peer = dict(zip(slots, srcs))
+
+                def part_o(p, h):
+                    return o_hbm[mine.start + h] if p == own else recv_hbm[peer[p], h]
+
+                lse = jnp.stack([lse_hbm[mine]] + [recv_lse_hbm[d] for d in srcs])
+            else:
+
+                def part_o(p, h):
+                    return jnp.where(me == p, o_hbm[mine.start + h], recv_hbm[p, h])
+
+                lse = jnp.stack(
+                    [
+                        jnp.where(me == p, lse_hbm[mine], recv_lse_hbm[p])
+                        for p in range(dcp)
+                    ]
+                )
+        else:
+            copies = [
+                pltpu.make_async_copy(o_hbm.at[mine], parts_o.at[own], sems.at[0, 0]),
+                pltpu.make_async_copy(lse_hbm.at[mine], parts_l.at[own], sems.at[0, 1]),
+            ]
+            for c in copies:
                 c.start()
-                copies.append(c)
-        for c in copies:
-            c.wait()
+            for p, d in zip(slots, srcs):
+                for n, (src, dst) in enumerate(
+                    (
+                        (recv_hbm.at[d], parts_o.at[p]),
+                        (recv_lse_hbm.at[d], parts_l.at[p]),
+                    )
+                ):
+                    c = pltpu.make_async_copy(src, dst, sems.at[1, n])
+                    c.start()
+                    copies.append(c)
+            for c in copies:
+                c.wait()
+
+            def part_o(p, h):
+                return parts_o[p, h]
+
+            lse = parts_l[...]
 
         # `msa_dcp_merge_rh._call_direct`'s arithmetic (keep the two in step).
-        lse = part_l[...][:, :, :T]  # [parts, local, T]
+        lse = lse[:, :, :T]  # [parts, local, T]
         peak = jnp.max(lse, axis=0)
         peak = jnp.where(jnp.isinf(peak), 0.0, peak)
         total = peak + jnp.log(jnp.sum(jnp.exp(lse - peak[None]), axis=0))
@@ -256,7 +392,7 @@ def _call(
             merged = None
             for r in range(num_parts):
                 col = r * local + h
-                term = part_o[r, h].astype(F32) * fac[:T, col : col + 1]
+                term = part_o(r, h).astype(F32) * fac[:T, col : col + 1]
                 merged = term if merged is None else merged + term
             o = jnp.dot(merged.astype(BF16), hadamard, preferred_element_type=F32)
             y_ref[:, h * D : (h + 1) * D] = (o * (1.0 / D)).astype(BF16)
@@ -264,8 +400,21 @@ def _call(
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    in_specs = [vmem] * 5 if in_place else [any_spec, any_spec, hbm, hbm, vmem]
+    fac = pltpu.VMEM((rows, tp), F32)  # fac_ref: weight rows
+    if in_place:
+        scratch_shapes = [fac]
+    else:
+        scratch_shapes = [
+            pltpu.VMEM((num_parts, local, T, D), BF16),  # the partials of my heads
+            pltpu.VMEM((num_parts, local, lse_cols), F32),  # and their LSEs
+            fac,
+            pltpu.SemaphoreType.DMA((2, 2)),  # own / peers' loads, o / lse
+        ]
+    # Partials: the copies in scratch, or (in place) the whole operands.
+    held = (num_q_heads + dcp * local) if in_place else num_parts * local
     vmem_bytes = (
-        num_parts * local * (T * D * 2 + lse_cols * 4)
+        held * (T * D * 2 + lse_cols * 4)
         + rows * tp * 4
         + tp * rows * 4
         + T * local * D * 2
@@ -276,14 +425,9 @@ def _call(
         out_shape=jax.ShapeDtypeStruct((T, local * D), BF16),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[any_spec, any_spec, hbm, hbm, vmem],
+            in_specs=in_specs,
             out_specs=vmem,
-            scratch_shapes=[
-                pltpu.VMEM((num_parts, local, T, D), BF16),  # the partials of my heads
-                pltpu.VMEM((num_parts, local, lse_cols), F32),  # and their LSEs
-                pltpu.VMEM((rows, tp), F32),  # fac_ref: weight rows
-                pltpu.SemaphoreType.DMA((2, 2)),  # own / peers' loads, o / lse
-            ],
+            scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=2 * vmem_bytes + (4 << 20)
@@ -309,7 +453,9 @@ def finish(
     partial ``out [H, T, D]``, ``lse [H, >= T]`` (in the call's head order,
     `order_table`) and the peers' head blocks in ``recv [dcp, H / dcp, T,
     D]``, ``recv_lse [dcp, H / dcp, >= T]``; `pairs` as the call's
-    (`msa_attention_lse.DcpSend`)."""
+    (`msa_attention_lse.DcpSend`). At `finish_in_place_applies` token counts
+    the partials are read where they are (VMEM) instead of copied into the
+    call's scratch first (same bits)."""
     num_q_heads, num_tokens, head_dim = out.shape
     dcp = recv.shape[0]
     lse_cols = recv_lse.shape[2]
@@ -318,6 +464,14 @@ def finish(
     hadamard = jnp.asarray(msa_fp4.hadamard(head_dim).T, BF16)
     rank = jnp.asarray(rank, jnp.int32).reshape(1)
     y = _call(
-        num_q_heads, num_kv_heads, num_tokens, lse_cols, head_dim, dcp, pairs, interpret
+        num_q_heads,
+        num_kv_heads,
+        num_tokens,
+        lse_cols,
+        head_dim,
+        dcp,
+        pairs,
+        interpret,
+        finish_in_place_applies(num_tokens),
     )(rank, out, lse, recv, recv_lse, hadamard)
     return y.reshape(num_tokens, num_q_heads // dcp, head_dim)

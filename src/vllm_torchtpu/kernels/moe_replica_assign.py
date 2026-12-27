@@ -36,6 +36,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -844,15 +845,25 @@ SPLIT_BLOCK = 128
 # Routes a copy takes, rounded to a multiple of this: a move of a few rows
 # costs the copy's grouped matmuls a group's fixed grid steps for little.
 SPLIT_ROUND = 256
+# The percent of its rank's deficit a copy takes (`_split_take`): half evens
+# the two ranks' rows. A copy that walks its blocks by links (`split_walk`)
+# takes less: the fused EP kernel it feeds ends on its return push and on the
+# busiest core's tiles, not on rows, and each moved row can open a padded tile
+# on the copy's rank. 8192 MiniMax-M3.1 tokens, served-order routes, 32
+# samples, kernel span vs the block-order split at half: walk + 25/30/33/35/
+# 40% -3.1/-5.3/-6.3/-7.5/-8.3 us.
+SPLIT_TAKE_PERCENT = 50
+SPLIT_WALK_TAKE_PERCENT = 40
 
 
-def _split_take(home_load, copy_load):
-    """Routes a copy takes: half its rank's deficit to the home rank, to the
-    nearest multiple of SPLIT_ROUND (ties up). It overshoots the half by at
-    most SPLIT_ROUND / 2 and only when the deficit is at least SPLIT_ROUND, so
-    the copy's rank never ends above the home rank's load before the move."""
-    half = jnp.maximum(home_load - copy_load, 0) // 2
-    return (half + SPLIT_ROUND // 2) // SPLIT_ROUND * SPLIT_ROUND
+def _split_take(home_load, copy_load, percent=SPLIT_TAKE_PERCENT):
+    """Routes a copy takes: ``percent`` of its rank's deficit to the home
+    rank, to the nearest multiple of SPLIT_ROUND (ties up). The take exceeds
+    the share by at most SPLIT_ROUND / 2 and is nonzero only from a share of
+    SPLIT_ROUND / 2, so at 50% or less it stays within the deficit: the
+    copy's rank never ends above the home rank's load before the move."""
+    share = jnp.maximum(home_load - copy_load, 0) * percent // 100
+    return (share + SPLIT_ROUND // 2) // SPLIT_ROUND * SPLIT_ROUND
 
 
 def splits(num_tokens: int, topk: int, min_tokens: int) -> bool:
@@ -874,6 +885,7 @@ def _split_kernel(
     slots,
     k,
     nb,
+    percent,
 ):
     # suf_ref[b * k + i]: routes of copy i's expert in token blocks b..
     # (b <= nb); rank_ref[i]: copy i's place in the take order. Out: per
@@ -887,7 +899,7 @@ def _split_kernel(
         i = order_ref[j]
         h = mv_ref[2 * i] // local
         r = mv_ref[2 * i + 1] // slots
-        take = _split_take(ld_ref[h], ld_ref[r])
+        take = _split_take(ld_ref[h], ld_ref[r], percent)
 
         # The first cut whose tail of routes is at most `take`.
         def bisect(_, lohi):
@@ -908,7 +920,7 @@ def _split_kernel(
     lax.fori_loop(0, k, take_copy, 0)
 
 
-def _split_cuts_reference(load, suf, moves, *, local, slots):
+def _split_cuts_reference(load, suf, moves, *, local, slots, percent):
     pairs = moves.reshape(-1, 2)
     cut = jnp.zeros((pairs.shape[0],), jnp.int32)
     # Heaviest expert first; ties keep table order.
@@ -916,12 +928,134 @@ def _split_cuts_reference(load, suf, moves, *, local, slots):
     for j in range(pairs.shape[0]):
         i = order[j]
         h, r = pairs[i, 0] // local, pairs[i, 1] // slots
-        take = _split_take(load[h], load[r])
+        take = _split_take(load[h], load[r], percent)
         c = jnp.argmax(suf[:, i] <= take).astype(jnp.int32)
         moved = suf[c, i]
         load = load.at[h].add(-moved).at[r].add(moved)
         cut = cut.at[i].set(c)
     return cut
+
+
+def split_walk(moves, hops, *, num_tokens, ep, local, slots):
+    """[k, nb] numpy: each copy's place in its walk of the batch's token
+    blocks; a copy takes the blocks from a cut on in this order. Computed
+    when the split is traced, from the layer's static ``moves`` and the
+    mesh's chip links ``hops`` [ep, ep], so the walk costs the routing glue
+    no work.
+
+    The ranks return a token's row to its owner (rank i holds tokens
+    [i t, (i + 1) t)). A copy walks last -- takes first -- the blocks whose
+    rows it returns over fewer links than the expert's home rank would, so
+    the rows it moves come off the links; within a class, by `b % per` (a
+    block's place inside its owner's range when owners hold whole blocks),
+    then the block, which spreads a partial take over the owners."""
+    moves, hops = np.asarray(moves), np.asarray(hops)
+    nb = -(-num_tokens // SPLIT_BLOCK)
+    t = max(num_tokens // ep, 1)
+    per = max(nb // ep, 1)
+    b = np.arange(nb)
+    owner = np.minimum(b * SPLIT_BLOCK // t, ep - 1)
+    saved = hops[moves[0::2] // local][:, owner] - hops[moves[1::2] // slots][:, owner]
+    key = (saved * per + b % per) * nb + b
+    return np.argsort(np.argsort(key, axis=1, kind="stable"), axis=1).astype(np.int32)
+
+
+def _split_cuts(blocks, moves, *, ep, local, slots, interpret, walk=None):
+    """`replica_split`'s cut of every copy in ``moves``, [k] places in its
+    walk of the token blocks (`split_walk`; block order without one), from
+    the batch's routed ids in token blocks ``blocks`` [nb, SPLIT_BLOCK * K]
+    (padding routes -1)."""
+    rep_e = moves[0::2]
+    k = rep_e.shape[0]
+    nb = blocks.shape[0]
+    # Each rank's routes (negative ids match no rank) and, per token block,
+    # each copy's expert's routes: one-hots over the ranks and the copies.
+    home = jnp.where(blocks >= 0, blocks // local, -1)
+    load = jnp.sum(home[..., None] == jnp.arange(ep), axis=(0, 1), dtype=jnp.int32)
+    hist = jnp.sum(blocks[..., None] == rep_e, axis=1, dtype=jnp.int32)  # [nb, k]
+    if walk is None:
+        suf = jnp.concatenate(
+            [jnp.cumsum(hist[::-1], axis=0)[::-1], jnp.zeros((1, k), jnp.int32)]
+        )  # [nb + 1, k]
+    else:
+        # walk is static: the suffix sums are one batched matmul with a 0/1
+        # matrix built from it (a [k, nb] constant, not a [k, nb + 1, nb]
+        # one), exact at full f32 precision.
+        place = jnp.arange(nb + 1, dtype=jnp.int32)[None, :, None]
+        tail = (jnp.asarray(walk)[:, None, :] >= place).astype(jnp.float32)
+        suf = jnp.einsum(
+            "icb,bi->ci",
+            tail,
+            hist.astype(jnp.float32),
+            precision=lax.Precision.HIGHEST,
+        )
+        suf = jnp.round(suf).astype(jnp.int32)  # [nb + 1, k]
+    percent = SPLIT_TAKE_PERCENT if walk is None else SPLIT_WALK_TAKE_PERCENT
+    if jax.default_backend() != "tpu" and not interpret:
+        return _split_cuts_reference(
+            load, suf, moves, local=local, slots=slots, percent=percent
+        )
+    # Take order: most routes first, ties in table order (the reference's
+    # stable argsort), as each copy's rank among the copies.
+    tot = suf[0]
+    idx = jnp.arange(k, dtype=jnp.int32)
+    ahead = (tot[None, :] > tot[:, None]) | (
+        (tot[None, :] == tot[:, None]) & (idx[None, :] < idx[:, None])
+    )
+    rank = jnp.sum(ahead, axis=1, dtype=jnp.int32)
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    return pl.pallas_call(
+        functools.partial(
+            _split_kernel, local=local, slots=slots, k=k, nb=nb, percent=percent
+        ),
+        out_shape=jax.ShapeDtypeStruct((k,), jnp.int32),
+        in_specs=[smem, smem, smem, smem],
+        out_specs=smem,
+        scratch_shapes=[pltpu.SMEM((ep,), jnp.int32), pltpu.SMEM((k,), jnp.int32)],
+        interpret=interpret,
+        name="moe_replica_split",
+    )(load, suf.reshape(-1), moves, rank)
+
+
+def _split_routes(ids, first_token, cut, moves, *, local, slots, walk=None):
+    """Physical slot ids of the routes ``ids`` [t, K] of tokens
+    ``first_token`` + [0, t) under the copies' cuts ``cut`` (places in
+    ``walk``, as `_split_cuts`)."""
+    rep_e, rep_p = moves[0::2], moves[1::2]
+    t = ids.shape[0]
+    token = first_token + jnp.arange(t, dtype=jnp.int32)
+    block = token // SPLIT_BLOCK
+    if walk is None:
+        taken = block[:, None] >= cut  # [t, k]: the copy takes the token's routes
+    elif t % SPLIT_BLOCK == 0:
+        # The rows' blocks are a contiguous run (first_token is a multiple
+        # of t): a slice, not a per-token gather.
+        run = lax.dynamic_slice(
+            jnp.asarray(walk) >= cut[:, None],
+            (0, first_token // SPLIT_BLOCK),
+            (cut.shape[0], t // SPLIT_BLOCK),
+        )
+        taken = jnp.repeat(run, SPLIT_BLOCK, axis=1).T
+    else:
+        one_hot = block[:, None] == jnp.arange(walk.shape[1], dtype=jnp.int32)
+        hits = jnp.dot(
+            one_hot.astype(jnp.float32),
+            (jnp.asarray(walk) >= cut[:, None]).T.astype(jnp.float32),
+        )
+        taken = hits > 0.5
+    # Per route, its expert's copy (at most one copy per expert).
+    hot = ids[..., None] == rep_e
+    take = jnp.any(hot & taken[:, None, :], axis=-1)
+    rep_r = jnp.sum(jnp.where(hot, rep_p + 1, 0), axis=-1) - 1
+    return jnp.where(take, rep_r, _native(ids, local=local, slots=slots))
+
+
+def _token_blocks(ids_flat, num_tokens, topk):
+    """Routed ids in token order [num_tokens * topk] as [nb, SPLIT_BLOCK *
+    topk] token blocks, the last padded with -1."""
+    nb = -(-num_tokens // SPLIT_BLOCK)
+    pad = (nb * SPLIT_BLOCK - num_tokens) * topk
+    return jnp.pad(ids_flat, (0, pad), constant_values=-1).reshape(nb, -1)
 
 
 @functools.partial(
@@ -956,45 +1090,51 @@ def replica_split(
     num_tokens, topk = ids.shape
     ids = ids.astype(jnp.int32)
     moves = moves.astype(jnp.int32)
-    rep_e, rep_p = moves[0::2], moves[1::2]
-    k = rep_e.shape[0]
-    nb = -(-num_tokens // SPLIT_BLOCK)
-    pad = nb * SPLIT_BLOCK - num_tokens
-    blocks = jnp.pad(ids, ((0, pad), (0, 0)), constant_values=-1).reshape(nb, -1)
-    # Each rank's routes (negative ids match no rank) and, per token block,
-    # each copy's expert's routes: one-hots over the ranks and the copies.
-    home = jnp.where(blocks >= 0, blocks // local, -1)
-    load = jnp.sum(home[..., None] == jnp.arange(ep), axis=(0, 1), dtype=jnp.int32)
-    hist = jnp.sum(blocks[..., None] == rep_e, axis=1, dtype=jnp.int32)  # [nb, k]
-    suf = jnp.concatenate(
-        [jnp.cumsum(hist[::-1], axis=0)[::-1], jnp.zeros((1, k), jnp.int32)]
-    )  # [nb + 1, k]
-    if jax.default_backend() != "tpu" and not interpret:
-        cut = _split_cuts_reference(load, suf, moves, local=local, slots=slots)
-    else:
-        # Take order: most routes first, ties in table order (the reference's
-        # stable argsort), as each copy's rank among the copies.
-        tot = suf[0]
-        idx = jnp.arange(k, dtype=jnp.int32)
-        ahead = (tot[None, :] > tot[:, None]) | (
-            (tot[None, :] == tot[:, None]) & (idx[None, :] < idx[:, None])
-        )
-        rank = jnp.sum(ahead, axis=1, dtype=jnp.int32)
-        smem = pl.BlockSpec(memory_space=pltpu.SMEM)
-        cut = pl.pallas_call(
-            functools.partial(_split_kernel, local=local, slots=slots, k=k, nb=nb),
-            out_shape=jax.ShapeDtypeStruct((k,), jnp.int32),
-            in_specs=[smem, smem, smem, smem],
-            out_specs=smem,
-            scratch_shapes=[pltpu.SMEM((ep,), jnp.int32), pltpu.SMEM((k,), jnp.int32)],
-            interpret=interpret,
-            name="moe_replica_split",
-        )(load, suf.reshape(-1), moves, rank)
-    # Per route, its expert's copy and cut (at most one copy per expert).
-    hot = ids[..., None] == rep_e
-    cut_r = jnp.sum(jnp.where(hot, cut, 0), axis=-1)
-    rep_r = jnp.sum(jnp.where(hot, rep_p + 1, 0), axis=-1) - 1
-    block = (jnp.arange(num_tokens, dtype=jnp.int32) // SPLIT_BLOCK)[:, None]
-    take = (rep_r >= 0) & (block >= cut_r)
-    phys = jnp.where(take, rep_r, _native(ids, local=local, slots=slots))
-    return phys
+    blocks = _token_blocks(ids.reshape(-1), num_tokens, topk)
+    cut = _split_cuts(
+        blocks, moves, ep=ep, local=local, slots=slots, interpret=interpret
+    )
+    return _split_routes(ids, 0, cut, moves, local=local, slots=slots)
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=("num_experts", "ep", "local", "slots", "interpret", "walk"),
+)
+def replica_split_rows(
+    all_ids: jax.Array,
+    ids: jax.Array,
+    rank: jax.Array,
+    moves: jax.Array,
+    *,
+    num_experts: int,
+    ep: int,
+    local: int,
+    slots: int,
+    interpret: bool = False,
+    walk: tuple | None = None,
+) -> jax.Array:
+    """`replica_split` of a batch split over ranks in equal token blocks,
+    for one rank's routes: ``ids`` [t, K] are the routes of tokens ``rank``
+    * t + [0, t), and ``all_ids`` every rank's, in rank order and token
+    order, in any shape -- [ep, t * K] as a gather of each rank's [1, t * K]
+    gives them, so no [T, K] layout (K live lanes in each 128-lane row) is
+    built. The cuts take the whole batch; the per-route remap only these
+    t * K routes. Returns their physical slot ids [t, K]. With ``walk`` =
+    (the move table, [ep][ep] chip links between ranks) as static tuples --
+    ``moves`` must hold that table -- each copy cuts its own walk of the
+    blocks (`split_walk`) and takes SPLIT_WALK_TAKE_PERCENT of the gap."""
+    del num_experts
+    t, topk = ids.shape
+    moves = moves.astype(jnp.int32)
+    num_tokens = all_ids.size // topk
+    blocks = _token_blocks(all_ids.astype(jnp.int32).reshape(-1), num_tokens, topk)
+    if walk is not None:
+        walk = split_walk(*walk, num_tokens=num_tokens, ep=ep, local=local, slots=slots)
+    cut = _split_cuts(
+        blocks, moves, ep=ep, local=local, slots=slots, interpret=interpret, walk=walk
+    )
+    first = rank.reshape(()).astype(jnp.int32) * t
+    return _split_routes(
+        ids.astype(jnp.int32), first, cut, moves, local=local, slots=slots, walk=walk
+    )
