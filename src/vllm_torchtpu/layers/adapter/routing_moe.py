@@ -882,6 +882,14 @@ def _gmm_plan(
     )
 
 
+# Fewest tokens per rank whose rows tokamax all-gathers in FP8 (its quantized
+# gather: input_pack quantizes each rank's rows as routing_gmm would after the
+# gather, so routing_gmm takes the same FP8 rows; tokamax's default is 256).
+# Tuned for the TP 32, 8192-wide serve config: 16 rows of 8704 FP8 bytes (with
+# their scales) per rank still gather >= 4 MiB, its SparseCore offload size.
+_QUANT_GATHER_MIN_LOCAL_TOKENS = 16
+
+
 def _moe_plan(
     remote_scatter: bool,
     *,
@@ -891,9 +899,10 @@ def _moe_plan(
     intermediate_size: int,
     split: int = 1,
 ):
-    """The kernel's plan: remote scatter when asked for, and routing_gmm's
-    row tiling (`_gmm_plan`)."""
+    """The kernel's plan: remote scatter when asked for, routing_gmm's row
+    tiling (`_gmm_plan`), and the FP8 token gather from 16 rows per rank."""
     return tk_plan.RoutingMoEPlan(
+        quant_gather_min_local_tokens=_QUANT_GATHER_MIN_LOCAL_TOKENS,
         remote_scatter=True if remote_scatter else None,
         gmm_plan=_gmm_plan(
             num_tokens, topk, num_experts, intermediate_size, remote_scatter, split

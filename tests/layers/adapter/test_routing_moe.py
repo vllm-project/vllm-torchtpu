@@ -549,6 +549,18 @@ def test_gmm_plan_carries_the_vmem_fraction():
         assert _plan(64).vmem_usage_fraction is None
 
 
+def test_moe_plan_gathers_fp8_tokens_from_16_rows_per_rank():
+    plan = bridge._moe_plan(
+        True,
+        num_tokens=2048,
+        topk=20,
+        num_experts=1024,
+        intermediate_size=1024,
+        split=2,
+    )
+    assert plan.quant_gather_min_local_tokens == 16
+
+
 @pytest.mark.parametrize(
     "split, inter, want",
     [
