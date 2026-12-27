@@ -93,33 +93,27 @@ def _kernel(valid_ref, x_ref, w_hbm, *refs, n, tiles, nbuf, with_logits):
     m = x_ref.shape[0]
     valid = valid_ref[0]
 
-    def copy(j):
-        s, c = tiles[j]
+    def copy(j, s, c):
         return pltpu.make_async_copy(
             w_hbm.at[:, pl.ds(s, c)],
             wbuf.at[j % nbuf, :, pl.ds(0, c)],
             sem.at[j % nbuf],
         )
 
-    for j in range(min(nbuf, len(tiles))):
-        copy(j).start()
-    best = jnp.full((m, 1), -jnp.inf, jnp.float32)
-    best_col = jnp.zeros((m, 1), jnp.int32)
-    for j, (s, c) in enumerate(tiles):
-        copy(j).wait()
+    def tile(j, s, c, carry, w):
+        """Tile j (columns s:s+c, waited for) folded into the running top-1;
+        its first w columns are logits, the rest stored lane padding."""
+        best, best_col = carry
         y = jax.lax.dot_general(
             x_ref[...],
-            wbuf[j % nbuf, :, 0:c],
+            wbuf[j % nbuf, :, pl.ds(0, c)],
             _NN,
             preferred_element_type=jnp.float32,
         )
-        if j + nbuf < len(tiles):
-            copy(j + nbuf).start()
         col = jax.lax.broadcasted_iota(jnp.int32, (m, c), 1) + s
         y = jnp.where(col < valid, y.astype(jnp.bfloat16), -jnp.inf)
-        if logits_ref is not None and s < n:
-            # The stored lane padding past n is not part of the logits.
-            logits_ref[:, s : min(s + c, n)] = y[:, : min(c, n - s)]
+        if logits_ref is not None and w > 0:
+            logits_ref[:, pl.ds(s, w)] = y[:, :w]
         y = y.astype(jnp.float32)
         tile_max = jnp.max(y, axis=1, keepdims=True)
         tile_col = jnp.min(
@@ -128,10 +122,37 @@ def _kernel(valid_ref, x_ref, w_hbm, *refs, n, tiles, nbuf, with_logits):
         # Strictly greater: on a tie the earlier tile, which holds the lower
         # column, keeps the row.
         better = tile_max > best
-        best = jnp.where(better, tile_max, best)
-        best_col = jnp.where(better, tile_col, best_col)
-    max_ref[...] = best
-    arg_ref[...] = best_col
+        return jnp.where(better, tile_max, best), jnp.where(better, tile_col, best_col)
+
+    for j in range(min(nbuf, len(tiles))):
+        copy(j, *tiles[j]).start()
+    carry = (
+        jnp.full((m, 1), -jnp.inf, jnp.float32),
+        jnp.zeros((m, 1), jnp.int32),
+    )
+    # A loop, not unrolled code: program size, which the program's start pays
+    # for, stays flat in the shard width. Its tiles are full and wholly inside
+    # the logits, and each refills its slot with another loop tile.
+    looped = max(0, min(n // TILE, len(tiles)) - nbuf)
+
+    def body(j, carry):
+        s = pl.multiple_of(j * TILE, TILE)
+        copy(j, s, TILE).wait()
+        carry = tile(j, s, TILE, carry, TILE)
+        refill = pl.multiple_of(s + nbuf * TILE, TILE)
+        copy(j + nbuf, refill, TILE).start()
+        return carry
+
+    carry = jax.lax.fori_loop(0, looped, body, carry)
+    # The last tiles, straight-line: the remainder tile and any tile reaching
+    # into the stored lane padding take static shapes.
+    for j in range(looped, len(tiles)):
+        s, c = tiles[j]
+        copy(j, s, c).wait()
+        carry = tile(j, s, c, carry, max(0, min(c, n - s)))
+        if j + nbuf < len(tiles):
+            copy(j + nbuf, *tiles[j + nbuf]).start()
+    max_ref[...], arg_ref[...] = carry
 
 
 @functools.cache
@@ -149,7 +170,11 @@ def _build(m: int, k: int, n: int, with_logits: bool, interpret: bool):
     else:
         out_shape, out_specs = top1_shape, top1_specs
     kernel = functools.partial(
-        _kernel, n=n, tiles=tiles, nbuf=nbuf, with_logits=with_logits
+        _kernel,
+        n=n,
+        tiles=tiles,
+        nbuf=nbuf,
+        with_logits=with_logits,
     )
     return pl.pallas_call(
         kernel,

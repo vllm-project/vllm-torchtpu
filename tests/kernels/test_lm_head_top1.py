@@ -66,7 +66,15 @@ def _inputs(m, kdim, n, seed=0):
 @pytest.mark.parametrize("with_logits", [True, False])
 @pytest.mark.parametrize(
     "m,n,pad",
-    [(4, 7760, 0), (64, 7760, 0), (16, 1040, 0), (16, 1040, 30), (1, 512, 0)],
+    [
+        (4, 7760, 0),
+        (64, 7760, 0),
+        (8, 7760, 2000),  # the padding mask reaches into the looped tiles
+        (16, 31040, 0),
+        (16, 1040, 0),
+        (16, 1040, 30),
+        (1, 512, 0),
+    ],
 )  # 7760 and 1040 end in a remainder tile with stored lane padding
 def test_matches_reference(m, n, pad, with_logits):
     x, w = _inputs(m, 256, n)
