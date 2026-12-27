@@ -1086,8 +1086,63 @@ def _gather_engram_rows(rows, dim):
     return result[..., :width].contiguous() if padding else result
 
 
+# Single character: torch_tpu's local-shape helper iterates a spec entry.
+_KV_PAIR_AXIS = "e"
+
+
+@functools.cache
+def _kv_pair_op():
+    """The wkv projection (``quantized_matmul``) over the EP mesh, taking one
+    more operand: rank [1, 1], this core's mesh index. At the shapes
+    shared_expert.fp8_matmul_pair takes, each chip's two cores split the
+    columns; every rank must call it with the same shapes (EP-DP lockstep)."""
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal import pallas
+
+    from vllm_torchtpu.distributed.ep_mesh import chip_pair_mesh
+    from vllm_torchtpu.kernels.quantized_matmul import shared_expert
+    from vllm_torchtpu.kernels.quantized_matmul.buffered import (
+        is_supported as is_buffered_matmul_supported,
+    )
+    from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
+
+    mesh, pairs = chip_pair_mesh(_KV_PAIR_AXIS)
+    rows = P(_KV_PAIR_AXIS, None)
+    specs = (rows, rows, P(_KV_PAIR_AXIS), rows)
+
+    def local(x, w, s, rank):
+        # The pair reproduces xla_quantized_matmul, the per-channel path
+        # _quantized_matmul_jax takes when the buffered kernel does not.
+        if shared_expert.is_matmul_pair_supported(
+            x, w, s
+        ) and not is_buffered_matmul_supported(x, w, s):
+            return shared_expert.fp8_matmul_pair(x, w, s, rank[0, 0], pairs=pairs)
+        return _quantized_matmul_jax(x, w, s)
+
+    def wkv_pair(
+        x: jax.Array, w: jax.Array, s: jax.Array, rank: jax.Array
+    ) -> jax.Array:
+        return jax.shard_map(
+            local, mesh=mesh, in_specs=specs, out_specs=rows, check_vma=False
+        )(x, w, s, rank)
+
+    op = pallas.jax_op(
+        "pallas::dsv41_engram_wkv_pair",
+        wkv_pair,
+        mesh=mesh,
+        input_partition_specs=cast(Any, specs),
+        output_partition_specs=rows,
+    )
+    op.register_fake(lambda x, w, s, rank: x.new_empty((x.shape[0], w.shape[-1])))
+    return op
+
+
 class Engram(upstream.Engram):
     """Inherit projections, staging and collective head gather from upstream."""
+
+    # The wkv projection with each chip's two cores splitting its columns
+    # (TPU_DEEPSEEK_V41_ENGRAM_KV_CHIP_SPLIT; prepare_kv_chip_split).
+    _kv_pair: Any = None
 
     # Upstream's embed with the TPU row gather; ``embed`` adds the HBM path.
     _device_embed = bind_device_ops(
@@ -1454,6 +1509,42 @@ class Engram(upstream.Engram):
         local = gathered[:, rank * chunk : (rank + 1) * chunk]
         return local.transpose(0, 1).flatten(1, 2)[:, :cols]
 
+    def prepare_kv_chip_split(self) -> None:
+        """Build the chip-pair wkv op and this rank's index buffer; at load,
+        before the forward is captured."""
+        from vllm_torchtpu.distributed.ep_mesh import ep_mesh_index
+
+        # _project_kv passes wkv's weight and scale straight to the matmul,
+        # which is wkv's forward only for a whole (not TP-sharded) FP8 weight.
+        if getattr(self.wkv, "tp_size", 1) != 1 or not hasattr(
+            self.wkv, "weight_scale"
+        ):
+            raise ValueError("the chip-pair wkv needs an unsharded FP8 wkv")
+        self._kv_pair = _kv_pair_op()
+        self.register_buffer(
+            "_kv_rank_index",
+            torch.tensor(
+                [[cast(int, ep_mesh_index())]],
+                dtype=torch.int32,
+                device=self.wkv.weight.device,
+            ),
+            persistent=False,
+        )
+
+    def _project_kv(self, x: torch.Tensor) -> torch.Tensor:
+        if self._kv_pair is None:
+            return self.wkv(x)
+        from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
+
+        # The weights and layout wkv's FP8 linear method passes to
+        # quantized_matmul.
+        weight = self.wkv.weight
+        if getattr(self.wkv, KEEP_VLLM_LAYOUT_ATTR, False):
+            weight = weight.transpose(0, 1)
+        x_2d = x.reshape(-1, x.shape[-1])
+        out = self._kv_pair(x_2d, weight, self.wkv.weight_scale, self._kv_rank_index)
+        return out.reshape(*x.shape[:-1], weight.shape[-1])
+
     def forward(self, hidden_states, hash_ids, token_mask=None):
         if self.use_sequence_parallel:
             tp = self.embed_tokens.tp_size
@@ -1468,7 +1559,7 @@ class Engram(upstream.Engram):
             embedded = self._sp_embed(hash_ids)
         else:
             embedded = self.embed(hash_ids)
-        kv = self.wkv(embedded.flatten(-2))
+        kv = self._project_kv(embedded.flatten(-2))
         if (
             envs.TPU_DEEPSEEK_V41_ENGRAM_PALLAS_GATE
             and _GATE_OPS

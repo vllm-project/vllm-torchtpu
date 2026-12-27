@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_QB_BEFORE_SELECTION: bool = False
     TPU_DEEPSEEK_V41_QB_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT: bool = False
+    TPU_DEEPSEEK_V41_ENGRAM_KV_CHIP_SPLIT: bool = False
     TPU_DEEPSEEK_V41_CSA2_DEEP_GATHER: bool = True
     TPU_K3_SP_PREFILL: bool = False
     TPU_INCREMENTAL_BLOCK_TABLE_UPLOAD: bool = True
@@ -833,6 +834,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Same values (bit-exact).
     "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT": env_bool(
         "TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT", default=False
+    ),
+    # Engram wkv projection under EP-DP lockstep, on chips with two cores in
+    # the EP mesh: at the shapes shared_expert.is_matmul_pair_supported takes
+    # (decode buckets of up to 96 rows), the two cores of each chip split its
+    # columns, each streaming half of the weight (fp8_matmul_pair). Same
+    # values (bit-exact).
+    "TPU_DEEPSEEK_V41_ENGRAM_KV_CHIP_SPLIT": env_bool(
+        "TPU_DEEPSEEK_V41_ENGRAM_KV_CHIP_SPLIT", default=False
     ),
     # CSA2 SparseCore word/scale gather: three staging slots in flight and
     # DMA-zeroed invalid rows instead of two slots cleared by vector stores

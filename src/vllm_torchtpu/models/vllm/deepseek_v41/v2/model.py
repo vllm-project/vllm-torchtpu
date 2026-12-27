@@ -1862,6 +1862,12 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
         # before the KV cache is sized from what remains.
         for engram in self.model._hbm_engrams():
             engram.upload_hbm_table()
+        if envs.TPU_DEEPSEEK_V41_ENGRAM_KV_CHIP_SPLIT:
+            for layer in islice(
+                self.model.layers, self.model.start_layer, self.model.end_layer
+            ):
+                if isinstance(getattr(layer, "engram", None), Engram):
+                    layer.engram.prepare_kv_chip_split()
         return loaded
 
     def _uses_pallas_head(self, hidden_states: torch.Tensor) -> bool:

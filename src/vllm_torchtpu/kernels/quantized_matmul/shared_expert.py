@@ -616,9 +616,10 @@ def _quantized_matmul_pair(x, w, s, rank, pairs, width=PAIR_WIDTH):
     )(jnp.asarray(rank, jnp.int32).reshape(1), x_q, x_scale, w, s)
 
 
-# Window widths of fp8_matmul_pair that reproduce xla_quantized_matmul's bits,
-# by (k, n): v7, 8 cores, bitwise at 48 and 96 rows a core (640 is not).
-MATMUL_PAIR_WIDTHS = {(6144, 25600): 512}
+# fp8_matmul_pair's window width per (k, n), with the rows a core at which it
+# was checked to reproduce xla_quantized_matmul's bits (v7, 8 cores; 640 is
+# not bitwise at (6144, 25600)).
+MATMUL_PAIR_WIDTHS = {(6144, 25600): (512, (48, 96))}
 
 
 def is_matmul_pair_supported(x: jax.Array, w: jax.Array, s: jax.Array) -> bool:
@@ -626,11 +627,12 @@ def is_matmul_pair_supported(x: jax.Array, w: jax.Array, s: jax.Array) -> bool:
     if x.ndim != 2 or w.ndim != 2 or s.ndim != 1:
         return False
     tokens, k = x.shape
-    width = MATMUL_PAIR_WIDTHS.get(tuple(w.shape))
+    width, rows = MATMUL_PAIR_WIDTHS.get(tuple(w.shape), (None, ()))
     return (
         width is not None
+        and tokens in rows
         and tokens % _PAIR_ROW_TILE == 0
-        and 0 < tokens <= PAIR_MAX_ROWS
+        and tokens <= PAIR_MAX_ROWS
         and w.shape[0] == k
         and w.shape[1] % (2 * width) == 0
         and k % (PAIR_K_SPLIT * _FP8_ROW_TILE) == 0
@@ -653,7 +655,7 @@ def fp8_matmul_pair(
     between this core and its chip-mate, which runs the same call on its own
     rows (``rank``, ``pairs`` and the call site as fp8_swiglu_gate_up_pair;
     is_matmul_pair_supported)."""
-    width = MATMUL_PAIR_WIDTHS[tuple(w.shape)]
+    width, _ = MATMUL_PAIR_WIDTHS[tuple(w.shape)]
     return _quantized_matmul_pair(x, w, s, rank, tuple(pairs), width)
 
 
