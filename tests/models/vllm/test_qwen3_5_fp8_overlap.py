@@ -368,7 +368,7 @@ def test_patched_model_init_marks_backbone_layers_and_logs_threshold(
 def test_first_layer_token_check_runs_only_when_sharded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Layer-0 token-count check fires on sharded layers at any token count."""
+    """Layer-0 token-count check fires only when the FP8 sharded path is active."""
     monkeypatch.setattr(qwen3_5_patch, "tensor_model_parallel_all_reduce", lambda x: x)
     hidden_size = 16
     layer = _make_decoder_layer(
@@ -394,12 +394,15 @@ def test_first_layer_token_check_runs_only_when_sharded(
     assert residual_out is not None
 
     layer.uses_sharded_residual = True
-    # The check must not depend on the token count, or the backbone traces on
-    # either side of the threshold build subgraphs with different inputs.
-    for min_tokens in (0, pos.shape[-1] + 1):
-        layer.fp8_overlap_min_tokens = min_tokens
-        with pytest.raises(RuntimeError, match="token counts must match"):
-            _overlap_forward(layer, x, None, pos)
+    # Below the FP8 threshold the check is skipped: the warmup hand-over
+    # matches SymInt inputs by source, so it may differ between traces.
+    layer.fp8_overlap_min_tokens = pos.shape[-1] + 1
+    out, residual_out = _overlap_forward(layer, x, None, pos)
+    assert out.shape == (10, hidden_size)
+
+    layer.fp8_overlap_min_tokens = 0
+    with pytest.raises(RuntimeError, match="token counts must match"):
+        _overlap_forward(layer, x, None, pos)
 
 
 _BF16_FINFO = torch.finfo(torch.bfloat16)
@@ -1237,9 +1240,10 @@ def test_overlap_model_forward_shape_variants_handover_across_traces(
 
     # Compiled as serving compiles it, forward with (3, N) positions. Dynamo
     # names each token symbol after its argument, and the names decide which
-    # symbol survives unification. Serving keeps the positions symbol, which
-    # the traces first use at different layers unless both run the layer-0
-    # check.
+    # symbol survives unification. Serving keeps the positions symbol. Only
+    # the trace above the threshold runs the layer-0 check, so the two traces
+    # first use that symbol at different layers and the hand-over has to
+    # match it by source (#4420).
     compiled = torch.compile(
         model.forward, backend=custom_backend, fullgraph=True, dynamic=False
     )
@@ -1279,6 +1283,15 @@ def test_overlap_model_forward_shape_variants_handover_across_traces(
 
         _, _, outputs2 = captured[-1]
         assert outputs2
+        # The layer-0 check moves the token SymInt within a subgraph's inputs.
+        signatures1 = {
+            item.submod_name: shape_variants.graph_signature(item.graph)
+            for item in outputs1
+        }
+        assert any(
+            signatures1[item.submod_name] != shape_variants.graph_signature(item.graph)
+            for item in outputs2
+        )
         for item in outputs2:
             assert (
                 shape_variants.unsupported_reason(

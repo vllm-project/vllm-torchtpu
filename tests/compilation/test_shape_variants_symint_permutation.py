@@ -222,6 +222,40 @@ def test_two_symints_swapped_order_matches_by_source():
     assert torch.equal(adopted(x, 7, 3), first(x, 3, 7))
 
 
+def test_symints_equated_by_a_guard_pair_up_in_order():
+    # Qwen3.5 (#4420): a guard equated the input_ids and positions sizes, so
+    # both SymInt placeholders resolve to the input_ids source, and the two
+    # traces first use them at different points.
+    def graph(order: tuple[str, ...]) -> fx.GraphModule:
+        env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=env)
+        root = env.create_symbol(4, _size_source("input_ids"))
+        other = env.create_symbol(4, _size_source("positions"))
+        env._set_replacement(other, root, "guard equated the two sizes")
+        meta = {
+            "x": mode.from_tensor(torch.zeros(4, 8)),
+            "y": mode.from_tensor(torch.zeros(4, 8)),
+            "n": env.create_symintnode(root, hint=4),
+            "m": env.create_symintnode(other, hint=4),
+        }
+        g = fx.Graph()
+        nodes = {}
+        for name in order:
+            nodes[name] = g.placeholder(name)
+            nodes[name].meta["example_value"] = meta[name]
+        xn = g.call_function(torch.mul, (nodes["x"], nodes["n"]))
+        ym = g.call_function(torch.mul, (nodes["y"], nodes["m"]))
+        g.output(g.call_function(torch.add, (xn, ym)))
+        return fx.GraphModule(torch.nn.Module(), g)
+
+    first = graph(("x", "n", "y", "m"))
+    second = graph(("m", "x", "y", "n"))
+    adopted = _handed(first, second)
+    assert adopted is not None
+    x, y = torch.randn(4, 8), torch.randn(4, 8)
+    assert torch.equal(adopted(5, x, y, 5), second(5, x, y, 5))
+
+
 def test_dropping_unsourced_symint_refuses_even_with_bucket_size():
     env = ShapeEnv()
     mode = FakeTensorMode(shape_env=env)

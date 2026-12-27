@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import contextlib
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -216,20 +217,21 @@ def symint_permutation(
     old_ints = [i for i, v in enumerate(old_sig) if v == "SymInt"]
     new_ints = [i for i, v in enumerate(new_sig) if v == "SymInt"]
     keys = [old_srcs[i] for i in old_ints]
-    new_by_key = {new_srcs[i]: i for i in new_ints}
-    if (
-        any(key is None for key in keys)
-        or None in new_by_key
-        or len(set(keys)) != len(keys)
-        or len(new_by_key) != len(new_ints)
-        or set(keys) != set(new_by_key)
-    ):
+    new_keys = [new_srcs[i] for i in new_ints]
+    if None in keys or None in new_keys or Counter(keys) != Counter(new_keys):
         return None
+    # A key can repeat: a guard that equates two sizes (Qwen3.5's layer-0
+    # token check, or rotary) replaces one symbol by the other, and both
+    # placeholders then resolve to the same source and expression. Such
+    # placeholders carry the same value, so they pair up in order.
+    new_by_key: dict[Any, list[int]] = {}
+    for n in new_ints:
+        new_by_key.setdefault(new_srcs[n], []).append(n)
     perm = [0] * len(old_sig)
     for o, n in zip(old_rest, new_rest):
         perm[o] = n
     for o in old_ints:
-        perm[o] = new_by_key[old_srcs[o]]
+        perm[o] = new_by_key[old_srcs[o]].pop(0)
     return perm
 
 
