@@ -408,10 +408,11 @@ Pass one `--results-dir` per run of `run_eval_flow.sh --eval`. It exits `2` and
 writes no file when a rule is broken:
 
 - Every run has a `gate_result.json` for the same engine, chip and load without
-  an `ERROR` verdict, and its recorded parameters equal the load file. A run
-  without a golden (`MISSING_GOLDEN`) counts.
-- Every run has every cell or task, with finite values and the same
-  `num_prompts`, and passes the gate against the new golden.
+  an `ERROR` verdict or `SKIP` check status, and its recorded parameters equal
+  the load file. A run without a golden (`MISSING_GOLDEN`) counts.
+- Every run has every cell or task, with finite values, `max_concurrency`
+  matching the load, the same `num_prompts`, at least 95% completed requests,
+  and passes the gate against the new golden.
 - A cell that the golden already has keeps its set of gated metrics. A new cell
   needs `--gate-ttft-max-concurrency`, which says up to which concurrency TTFT
   is gated. An accuracy golden keeps its rows.
@@ -421,10 +422,10 @@ writes no file when a rule is broken:
   their results do not record their parameters. `json_schema` checks and checks
   with `gate: off` are skipped.
 
-The command writes `_meta`, keeps `_policy`, and drops `_source`. To calibrate a
-frozen golden, first put the owner's new approval into the file (see below). The
-command compares the file with the merge base of `origin/main` and `HEAD`, as the
-freeze check does.
+The command writes `_meta`, keeps `_policy`, and drops every other `_` key
+(such as `_source`). To calibrate a frozen golden, first put the owner's new
+approval into the file (see below). The command compares the file with the
+merge base of `origin/main` and `HEAD`, as the freeze check does.
 
 ### Baseline freeze policy (`--mode update`)
 

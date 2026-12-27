@@ -20,7 +20,8 @@ Usage:
     check_regression.py --mode perf --results-dir <dir> --roofline-targets <targets.json> --config-name <config> [--chips <N>] [--min-roofline-ratio 0.04]
     check_regression.py --mode perf --results-dir <dir> --agentx-gpu-reference <gpu.json> --chips <N> [--min-gpu-ratio 0.8]
     check_regression.py --mode <perf|eval> --calibrate --results-dir <dir> [<dir2> ...]
-    check_regression.py --calibrate --eval <manifest.yaml> [--load <load>] --results-dir <dir> [--results-dir <dir2> ...]
+    check_regression.py --calibrate --eval <manifest.yaml> [--load <load>]
+        [--gate-ttft-max-concurrency <N>] --results-dir <dir> [--results-dir <dir2> ...]
     check_regression.py --mode update [--baseline <new.json>] [--previous-baseline <old.json>]
 """  # noqa: E501
 
@@ -640,25 +641,7 @@ def calibrate_eval(
     """
     collected: dict[str, dict[str, list[float]]] = {}
     for d in results_dirs:
-        raw_run = _load_raw_eval_results(d)
-        for task, metrics in raw_run.items():
-            if task_filter is not None and task not in task_filter:
-                continue
-            if not isinstance(metrics, dict):
-                continue
-            for k in ACC_KEYS:
-                raw_val = metrics.get(k)
-                if isinstance(raw_val, float) and not math.isfinite(raw_val):
-                    raise ValueError(
-                        f"non-finite accuracy metric: {task} {k} is not finite"
-                    )
-                err_k = stderr_key(k)
-                raw_err = metrics.get(err_k)
-                if isinstance(raw_err, float) and not math.isfinite(raw_err):
-                    raise ValueError(
-                        f"non-finite accuracy stderr: {task} {err_k} is not finite"
-                    )
-        run = _filter_eval_results(raw_run)
+        run = load_eval_results(d)
         selected = False
         for task, metrics in run.items():
             if task_filter is not None and task not in task_filter:
@@ -1510,7 +1493,7 @@ def _calibrate_perf_load(
         for cell, expected_conc in cell_specs:
             if cell not in run:
                 raise ValueError(f"{run_dir}: no result for cell {cell}")
-            for field in (*fields, "completed", "num_prompts", "max_concurrency"):
+            for field in fields:
                 baseline_policy.positive_number(
                     run[cell].get(field), f"{run_dir}: {cell}.{field}"
                 )
@@ -1560,20 +1543,27 @@ def _calibrate_accuracy_load(
 ) -> dict[str, dict]:
     """Return the median of the golden's rows, or of the suite's for a new golden."""
     suite = load_spec.suite
-    golden = calibrate_eval(
-        results_dirs,
-        set(old)
-        or {suite, *(t for t in DEFAULT_TASK_FILTER if t.startswith(f"{suite}_"))},
-    )
+    selected_tasks = set(old) or {
+        suite,
+        *(t for t in DEFAULT_TASK_FILTER if t.startswith(f"{suite}_")),
+    }
+    for run_dir in results_dirs:
+        raw_run = _load_raw_eval_results(run_dir)
+        for task, metrics in raw_run.items():
+            if task not in selected_tasks or not isinstance(metrics, dict):
+                continue
+            for k in ACC_KEYS:
+                raw_val = metrics.get(k)
+                if isinstance(raw_val, float) and not math.isfinite(raw_val):
+                    raise ValueError(f"{run_dir}: {task} {k} is not finite")
+                err_k = stderr_key(k)
+                raw_err = metrics.get(err_k)
+                if isinstance(raw_err, float) and not math.isfinite(raw_err):
+                    raise ValueError(f"{run_dir}: {task} {err_k} is not finite")
+    golden = calibrate_eval(results_dirs, selected_tasks)
     missing = sorted((set(old) or {suite}) - set(golden))
     if missing:
         raise ValueError(f"no run has a result for: {', '.join(missing)}")
-    for run_dir in results_dirs:
-        run = load_eval_results(run_dir)
-        for task in golden:
-            for name, value in run[task].items():
-                if baseline_policy.finite_number(value) is None:
-                    raise ValueError(f"{run_dir}: {task} {name} is not finite")
     return golden
 
 
@@ -1609,8 +1599,8 @@ def _check_golden_is_not_shared(
                 )
 
 
-def _merged_golden(repo_root: Path, golden_path: Path) -> dict[str, Any]:
-    """Return the golden before this branch, which is what CI compares it with."""
+def _merged_golden(repo_root: Path, golden_path: Path) -> dict[str, Any] | None:
+    """Return the golden before this branch, or None if absent at the merge base."""
 
     def git(*args: str) -> str:
         return subprocess.run(
@@ -1622,7 +1612,10 @@ def _merged_golden(repo_root: Path, golden_path: Path) -> dict[str, Any]:
 
     try:
         base = git("merge-base", "origin/main", "HEAD").strip()
-        return json.loads(git("show", f"{base}:{golden_path.relative_to(repo_root)}"))
+        rel = golden_path.relative_to(repo_root).as_posix()
+        if not git("ls-tree", "--name-only", base, "--", rel).strip():
+            return None
+        return json.loads(git("show", f"{base}:{rel}"))
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         detail = getattr(exc, "stderr", None) or exc
         raise ValueError(

@@ -1498,15 +1498,6 @@ def _write_calibration_run(
         run_dir / "isl1024_osl1024_c64.json",
         lambda d: d.update(output_throughput=throughput),
     )
-    (run_dir / "config.json").write_text(
-        json.dumps(
-            {
-                "isl_osl_configs": "1024:1024",
-                "concurrency_options": "64",
-                "random_range_ratio": 0.8,
-            }
-        )
-    )
     gate = check_regression.evaluate_eval_manifest(
         "demo-model", run_dir, repo_root=repo, accelerator="v7x"
     )
@@ -1606,9 +1597,64 @@ def test_calibrate_eval_creates_the_first_goldens(tmp_path):
     _calibrate(repo, runs, gate_ttft_max_concurrency=32)
     assert validate_evals.validate_repo(repo) == []
     accuracy, perf = (json.loads(text or "") for text in _goldens(repo))
-    # Subtasks of the suite are reported, not gated.
+    # New accuracy goldens gate the suite plus any DEFAULT_TASK_FILTER subtasks
+    # starting with `<suite>_` (none for mmlu_pro).
     assert sorted(accuracy) == ["_meta", "mmlu_pro"]
     assert "median_ttft_ms" not in perf["isl1024_osl1024_c64"]
+
+    # For mmlu_llama, DEFAULT_TASK_FILTER subtasks (`mmlu_llama_*`) are gated,
+    # while non-default subtasks are excluded.
+    bench = repo / "scripts/vllm/benchmarking"
+    llama_golden = (
+        "scripts/vllm/benchmarking/baselines/eval/demo-model.mmlu_llama.baseline.json"
+    )
+    (bench / "loads" / "mmlu_llama.yaml").write_text(
+        "schema_version: 1\n"
+        "id: mmlu_llama\n"
+        "kind: accuracy\n"
+        "runner: lm_eval\n"
+        "suite: mmlu_llama\n"
+        "params:\n"
+        "  task: mmlu_llama\n"
+        "  limit: 100\n"
+    )
+    (bench / "evals" / "demo-model.llama.yaml").write_text(
+        "schema_version: 1\n"
+        "id: demo-model.llama\n"
+        "engine: demo-model\n"
+        "accelerator: v7x\n"
+        "checks:\n"
+        "  - load: mmlu_llama\n"
+        f"    golden: {llama_golden}\n"
+        "    gate: required\n"
+        "    tolerance: 0.02\n"
+    )
+    llama_runs = []
+    for i in range(2):
+        run_dir = tmp_path / f"llama_{i}"
+        run_dir.mkdir()
+        (run_dir / "results_mmlu_llama.json").write_text(
+            json.dumps(
+                {
+                    "config": {"limit": 100.0},
+                    "results": {
+                        "mmlu_llama": {"exact_match,strict_match": 0.80},
+                        "mmlu_llama_stem": {"exact_match,strict_match": 0.75},
+                        "mmlu_llama_extra": {"exact_match,strict_match": 0.50},
+                    },
+                }
+            )
+        )
+        gate = check_regression.evaluate_eval_manifest(
+            "demo-model.llama", run_dir, repo_root=repo, accelerator="v7x"
+        )
+        (run_dir / "gate_result.json").write_text(json.dumps(gate))
+        llama_runs.append(run_dir)
+    check_regression.calibrate_eval_manifest(
+        "demo-model.llama", llama_runs, repo_root=repo
+    )
+    llama_written = json.loads((repo / llama_golden).read_text())
+    assert sorted(llama_written) == ["_meta", "mmlu_llama", "mmlu_llama_stem"]
 
 
 def _drop(key):
@@ -1645,6 +1691,13 @@ _ACC = "results_mmlu_pro.json"
             ),
             "is not finite",
         ),
+        (
+            _ACC,
+            lambda d: d["results"]["mmlu_pro"].update(
+                {"exact_match_stderr,custom-extract": float("nan")}
+            ),
+            "is not finite",
+        ),
         (_CELL, None, "no result for cell isl1024_osl1024_c64"),
         (_CELL, _drop("median_tpot_ms"), "median_tpot_ms must be a positive finite"),
         (_CELL, _drop("completed"), "completed must be a positive finite"),
@@ -1652,6 +1705,13 @@ _ACC = "results_mmlu_pro.json"
         (_CELL, lambda d: d.update(num_prompts=640), "num_prompts 640, expected 320"),
         # One run far from the median, so the gate would fail that run.
         (_CELL, lambda d: d.update(output_throughput=4000.0), "does not pass"),
+        (
+            _ACC,
+            lambda d: d["results"]["mmlu_pro"].update(
+                {"exact_match,custom-extract": 0.60}
+            ),
+            "does not pass",
+        ),
     ],
 )
 def test_calibrate_eval_writes_nothing_when_one_run_is_unusable(
@@ -1682,13 +1742,13 @@ def test_calibrate_eval_rejects_one_directory_given_twice(tmp_path):
 def test_calibrate_eval_keeps_every_accuracy_row(tmp_path):
     repo = _make_mini_repo(tmp_path)
     run = _write_calibration_run(repo, tmp_path / "r")
-    row = {"exact_match,custom-extract": 0.5}
-    _edit_json(repo / _DEMO_EVAL_GOLDEN, lambda d: d.update(mmlu_pro_law=row))
+    old_row = {"exact_match,custom-extract": 0.42}
+    _edit_json(repo / _DEMO_EVAL_GOLDEN, lambda d: d.update(mmlu_pro_law=old_row))
     _calibrate(repo, [run], load_id="mmlu_pro")
     golden = json.loads((repo / _DEMO_EVAL_GOLDEN).read_text())
-    assert golden["mmlu_pro_law"] == row
+    assert golden["mmlu_pro_law"] == {"exact_match,custom-extract": 0.5}
 
-    _edit_json(repo / _DEMO_EVAL_GOLDEN, lambda d: d.update(mmlu_pro_math=row))
+    _edit_json(repo / _DEMO_EVAL_GOLDEN, lambda d: d.update(mmlu_pro_math=old_row))
     with pytest.raises(ValueError, match="no run has a result for: mmlu_pro_math"):
         _calibrate(repo, [run], load_id="mmlu_pro")
 
@@ -1699,10 +1759,12 @@ def test_calibrate_eval_selects_checks(tmp_path):
     run = _write_calibration_run(repo, tmp_path / "r", throughput=5100.0, score=0.77)
     eval_before, perf_before = _goldens(repo)
 
-    _calibrate(repo, [run], load_id="bench_serve")
+    # Existing cell gates TTFT (60.0), so gate_ttft_max_concurrency=0 must keep it.
+    _calibrate(repo, [run], load_id="bench_serve", gate_ttft_max_concurrency=0)
     eval_after, perf_after = _goldens(repo)
     assert eval_after == eval_before
     assert perf_after != perf_before
+    assert json.loads(perf_after or "")["isl1024_osl1024_c64"]["median_ttft_ms"] == 59.0
 
     for load, runner, suite in (
         ("agentx_replay", "agentx", "agentx"),
@@ -1759,6 +1821,22 @@ def test_calibrate_eval_rejects_a_golden_another_eval_uses_differently(
     assert not (repo / _DEMO_PERF_GOLDEN).exists()
 
 
+def test_calibrate_eval_allows_accuracy_golden_shared_across_chips(tmp_path):
+    """Evals on different chips may share an accuracy golden."""
+    repo = _make_mini_repo(tmp_path)
+    run = _write_calibration_run(repo, tmp_path / "r")
+    (repo / _DEMO_EVAL_GOLDEN).unlink()
+    evals = repo / "scripts/vllm/benchmarking/evals"
+    text = (evals / "demo-model.yaml").read_text()
+    (evals / "demo-model.v6e.yaml").write_text(
+        text.replace("id: demo-model\n", "id: demo-model.v6e\n").replace(
+            "accelerator: v7x\n", "accelerator: v6e\n"
+        )
+    )
+    _calibrate(repo, [run], load_id="mmlu_pro")
+    assert (repo / _DEMO_EVAL_GOLDEN).exists()
+
+
 def test_calibrate_eval_follows_the_freeze_policy(tmp_path):
     repo = _make_mini_repo(tmp_path)
     run = _write_calibration_run(repo, tmp_path / "r", throughput=5100.0)
@@ -1775,21 +1853,41 @@ def test_calibrate_eval_follows_the_freeze_policy(tmp_path):
     git("commit", "-q", "-m", "base")
     with pytest.raises(ValueError, match="cannot read frozen golden"):
         _calibrate(repo, [run], load_id="bench_serve")
+
+    # A frozen golden newly added on this branch (absent at origin/main) is
+    # allowed without an approval record, matching check_baseline_updates.py.
+    saved = golden_path.read_text()
+    golden_path.unlink()
+    git("commit", "-q", "-a", "-m", "without-golden")
     git("update-ref", "refs/remotes/origin/main", "HEAD")
+    golden_path.write_text(saved)
+    git("add", str(golden_path))
+    git("commit", "-q", "-m", "add-frozen-golden")
+    _calibrate(repo, [run], load_id="bench_serve")
+    assert (
+        json.loads(golden_path.read_text())["isl1024_osl1024_c64"][
+            "output_token_throughput"
+        ]
+        == 5100.0
+    )
+
+    # Once the frozen golden is on origin/main, editing it needs owner approval.
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    run2 = _write_calibration_run(repo, tmp_path / "r2", throughput=5200.0)
 
     before = golden_path.read_text()
     with pytest.raises(ValueError, match="changed without a new _policy.approval"):
-        _calibrate(repo, [run], load_id="bench_serve")
+        _calibrate(repo, [run2], load_id="bench_serve")
     assert golden_path.read_text() == before
 
     # The approval may already be committed on the branch.
     policy["approval"] = {"approver": "owner", "reference": "https://example.com/1"}
     _edit_json(golden_path, lambda d: d.update(_policy=policy))
     git("commit", "-q", "-a", "-m", "approve")
-    _calibrate(repo, [run], load_id="bench_serve")
+    _calibrate(repo, [run2], load_id="bench_serve")
     golden = json.loads(golden_path.read_text())
     assert golden["_policy"] == policy
-    assert golden["isl1024_osl1024_c64"]["output_token_throughput"] == 5100.0
+    assert golden["isl1024_osl1024_c64"]["output_token_throughput"] == 5200.0
 
 
 @pytest.mark.parametrize("missing", ["model_args", "torch_seed"])
@@ -1918,6 +2016,17 @@ def test_calibrate_eval_requires_raw_num_prompts_and_max_concurrency_to_match_lo
         _calibrate(repo, [run], load_id="bench_serve")
     _edit_json(run / _CELL, lambda d: d.update(num_prompts=64, completed=62))
     _calibrate(repo, [run], load_id="bench_serve")
+    written = json.loads((repo / _DEMO_PERF_GOLDEN).read_text())
+    assert written["isl1024_osl1024_c64"]["num_prompts"] == 64
+    assert written["isl1024_osl1024_c64"]["completed"] == 62
+
+    # When the load omits num_prompts, two runs recording different num_prompts
+    # in both config.json and the cell JSON are rejected.
+    run_320 = _write_calibration_run(repo, tmp_path / "r_320", throughput=5100.0)
+    _edit_json(run_320 / "config.json", lambda d: d.update(num_prompts=320))
+    _edit_json(run_320 / _CELL, lambda d: d.update(num_prompts=320, completed=320))
+    with pytest.raises(ValueError, match="another run has"):
+        _calibrate(repo, [run, run_320], load_id="bench_serve")
 
 
 def test_calibrate_eval_rejects_skip_check_status(tmp_path):
@@ -1931,7 +2040,7 @@ def test_calibrate_eval_rejects_skip_check_status(tmp_path):
         _calibrate(repo, [run], load_id="bench_serve")
 
 
-def test_calibrate_eval_missing_chip_error_has_no_none_not_none(tmp_path):
+def test_calibrate_eval_missing_chip_error_omits_expected_chip_hint(tmp_path):
     repo = _make_mini_repo(tmp_path)
     bench = repo / "scripts" / "vllm" / "benchmarking"
     (bench / "evals" / "demo-model.yaml").write_text(
