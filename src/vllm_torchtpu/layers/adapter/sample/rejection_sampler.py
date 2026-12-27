@@ -18,7 +18,9 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.v1.spec_decode.utils import unconditional_to_conditional_rates
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.direct_call import tpu_compile
+from vllm_torchtpu.layers.adapter.row_gather import gather_rows
 from vllm_torchtpu.layers.adapter.sample.gumbel_sample import gumbel_sample
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
 from vllm_torchtpu.layers.core import table_lookup
@@ -226,6 +228,7 @@ class RejectionSampler:
             recover_u,
             self.synthetic_conditional_rates,
             self.synthetic_mode,
+            envs.TPU_SPEC_VERIFY_DMA_ROW_GATHER,
         )
 
     def greedy_from_token_ids(
@@ -534,6 +537,7 @@ def _random_verify_from_logits(
     recover_u: torch.Tensor,
     synthetic_conditional_rates: torch.Tensor | None,
     synthetic_mode: bool,
+    dma_row_gather: bool = False,
 ) -> torch.Tensor:
     bonus_token_ids = gumbel_sample(
         torch.index_select(logits, 0, bonus_logits_indices),
@@ -558,6 +562,7 @@ def _random_verify_from_logits(
         synthetic_conditional_rates,
         synthetic_mode,
         target_logits_indices=target_logits_indices,
+        dma_row_gather=dma_row_gather,
     )
 
 
@@ -580,6 +585,7 @@ def _random_rejection_sample_with_segment(
     draft_logits: torch.Tensor | None = None,
     draft_valid: torch.Tensor | None = None,
     target_logits_indices: torch.Tensor | None = None,
+    dma_row_gather: bool = False,
 ) -> torch.Tensor:
     """Vectorized non-greedy speculative decoding validation in Torch.
 
@@ -590,6 +596,7 @@ def _random_rejection_sample_with_segment(
 
     With `target_logits_indices`, `target_logits` holds the chunk's verify
     logits and a draft slot's target row is `target_logits_indices` of it.
+    `dma_row_gather` takes the recovery rows of `recover_u` with `gather_rows`.
     """
     total_tokens = draft_token_ids.shape[0]
     batch_size = num_draft_tokens.shape[0]
@@ -703,7 +710,7 @@ def _random_rejection_sample_with_segment(
             rows_probs = target_probs[rows]
         recovered_token_ids = _recover_tokens(
             rows_probs,
-            recover_u[rows],
+            gather_rows(recover_u, rows) if dma_row_gather else recover_u[rows],
             safe_draft_token_ids[rows],
             valid_draft_token_ids[rows],
             None if draft_probs is None else draft_probs[rows],

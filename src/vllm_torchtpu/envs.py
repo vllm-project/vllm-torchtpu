@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     TPU_K3_SP_PREFILL: bool = False
     TPU_INCREMENTAL_BLOCK_TABLE_UPLOAD: bool = True
     TPU_ONEHOT_TABLE_LOOKUP: bool = True
+    TPU_SPEC_VERIFY_DMA_ROW_GATHER: bool = False
     TPU_INLINE_DEDUPLICATED_CALLS: bool = True
     TPU_SORT_ON_SPARSECORE: bool = True
     TPU_ASYNC_ALL_TO_ALL: bool = True
@@ -861,6 +862,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # starts) by token as a one-hot sum instead of a gather or a bucketize
     # (`layers/core/table_lookup.py`). Integer-exact.
     "TPU_ONEHOT_TABLE_LOOKUP": env_bool("TPU_ONEHOT_TABLE_LOOKUP", default=True),
+    # Non-greedy synthetic spec verify (`RejectionSampler.random_from_logits`):
+    # take the recovery rows of the [tokens, vocab] uniform noise with a DMA
+    # row gather (`kernels/row_gather.py`) instead of XLA's gather, which
+    # copies the whole operand first. Data movement only.
+    "TPU_SPEC_VERIFY_DMA_ROW_GATHER": env_bool(
+        "TPU_SPEC_VERIFY_DMA_ROW_GATHER", default=False
+    ),
     # Compile without libtpu's deduplicated calls (--xla_tpu_enable_deduplicated_calls=
     # false). With them, a program of many identical layers calls shared functions
     # from every layer; when one layer's functions exceed the instruction region,
