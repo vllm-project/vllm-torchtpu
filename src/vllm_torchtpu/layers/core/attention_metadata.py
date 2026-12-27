@@ -335,15 +335,21 @@ def _staged_walk_products(
             off, n, _ = table_geom[ti]
             tbl = staged_dev[off : off + n * t].view(n, t)
             state_offsets = torch.clamp((seq_lens - 1) // bs, min=0, max=t - 1)
-            gathered = _take_along_rows(tbl, state_offsets.unsqueeze(1)).squeeze(1)
-            states.append(torch.where(active, gathered, torch.zeros_like(gathered)))
             if ckpt_window > 1:
                 ckpt_offsets = state_offsets.unsqueeze(1) + torch.arange(
                     ckpt_window, device=seq_lens.device, dtype=state_offsets.dtype
                 ).unsqueeze(0)
                 in_row = (ckpt_offsets < t) & active.unsqueeze(1)
                 safe = torch.where(in_row, ckpt_offsets, torch.zeros_like(ckpt_offsets))
-                ckpts.append(_take_along_rows(tbl, safe) * in_row)
+                ckpt = _take_along_rows(tbl, safe) * in_row
+                ckpts.append(ckpt)
+                # Column 0 sits at state_offsets (< t), so it is the state
+                # slot of an active row and 0 otherwise: the state ids
+                # exactly. A copy, so the output owns its buffer.
+                states.append(ckpt[:, 0].clone())
+            else:
+                gathered = _take_along_rows(tbl, state_offsets.unsqueeze(1)).squeeze(1)
+                states.append(torch.where(active, gathered, torch.zeros_like(gathered)))
             if (
                 prefill_ckpt_offsets is not None
                 and prefill_ckpt_spec_blocks is not None
