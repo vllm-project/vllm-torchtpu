@@ -205,6 +205,11 @@ fi
 # =============================================================================
 # CONFIG_SOURCE is the shell code that sets the config's variables: a source of
 # configs/<name>.sh, or the assignments rendered from engines/<name>.yaml.
+if [ "$SERVE_ONLY" = "1" ] && [ -n "$EVAL_REF" ]; then
+    echo "ERROR: --serve-only cannot be combined with --eval"
+    exit 1
+fi
+
 CONFIG_FILE="$SCRIPT_DIR/configs/${CONFIG_NAME}.sh"
 if [ -f "$SCRIPT_DIR/engines/${CONFIG_NAME}.yaml" ]; then
     RENDER_ARGS=(--engine "$CONFIG_NAME")
@@ -222,17 +227,20 @@ elif [ -f "$CONFIG_FILE" ]; then
 else
     echo "ERROR: Config file not found: $CONFIG_FILE"
     echo "Available configs:"
-    find "$SCRIPT_DIR/engines/" -name '*.yaml' -print0 2>/dev/null | xargs -0 -I{} basename {} .yaml
-    find "$SCRIPT_DIR/configs/" -name '*.sh' -print0 2>/dev/null | xargs -0 -I{} basename {} .sh
+    if [ -d "$SCRIPT_DIR/engines" ]; then
+        find "$SCRIPT_DIR/engines/" -name '*.yaml' -print0 2>/dev/null | xargs -0 -r -I{} basename {} .yaml || true
+    fi
+    if [ -d "$SCRIPT_DIR/configs" ]; then
+        find "$SCRIPT_DIR/configs/" -name '*.sh' -print0 2>/dev/null | xargs -0 -r -I{} basename {} .sh || true
+    fi
     exit 1
 fi
 
 if [ -n "$EVAL_REF" ]; then
-    # Under --eval, ignore ambient caller benchmark/eval overrides so the
-    # declared load owns the protocol; BENCHMARK_WARMUP_RUNS remains allowed.
-    unset DATASET_NAME DATASET_PATH BENCHMARK_TEMPERATURE EXTRA_BENCH_ARGS \
-        BENCHMARK_EXTRA_BODY EXTRA_LM_EVAL_MODEL_ARGS LM_EVAL_GEN_KWARGS \
-        BENCHMARK_MODE MM_EVAL_LIMIT MM_EVAL_BATCH_SIZE
+    # shellcheck source=scripts/vllm/benchmarking/eval_env.sh
+    # shellcheck disable=SC1091
+    source "$SCRIPT_DIR/eval_env.sh"
+    unset_eval_protocol_overrides
 fi
 
 # Defaults (config can override)

@@ -27,7 +27,8 @@ Enforces the evaluation contract declared in `.eval-contract.yaml`:
 Usage:
     validate_evals.py [--repo-root <dir>] [--require-jsonschema]
     validate_evals.py resolve --eval <eval_id_or_path> [--repo-root <dir>]
-    validate_evals.py render-engine --engine <id> [--eval <eval_id_or_path>]
+    validate_evals.py render-engine --engine <id>
+        [--eval <eval_id_or_path> | --serve-only] [--repo-root <dir>]
 """
 
 from __future__ import annotations
@@ -799,7 +800,13 @@ def render_engine(
         raise ValueError("render-engine: --serve-only cannot be combined with --eval")
     contract = load_contract(repo_root)
     engine_path = contract.engines_dir / f"{engine_id}.yaml"
-    _require_engine(contract, engine_id, label="render-engine")
+    _require_engine(contract, engine_id, label=str(engine_path))
+    if not engine_path.is_file():
+        legacy_path = contract.legacy_configs_dir / f"{engine_id}.sh"
+        raise ValueError(
+            f"{engine_path}: engine {engine_id!r} uses legacy shell config "
+            f"{legacy_path}, not a YAML engine"
+        )
     engine = engine_config.parse_engine(
         load_yaml_mapping(engine_path),
         engine_path,

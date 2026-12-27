@@ -44,6 +44,7 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _BENCHMARKING_SRC = _REPO_ROOT / "scripts" / "vllm" / "benchmarking"
 _COPIED_FILES = (
     "endpoint_url.py",
+    "eval_env.sh",
     "eval_json_schema.py",
     "run_eval_flow.sh",
     "run_benchmarks.sh",
@@ -3220,6 +3221,35 @@ def test_eval_manifest_clears_stale_gate_on_early_errors_and_default_dir(flow):
     assert proc_bad.returncode == 1
     assert not stale_bad.exists()
 
+    # 2c. Evaluation whose id differs from its engine clears $ARTIFACTS_DIR/<eval_id>.
+    split_id = _split_eval(flow, "accuracy")
+    split_default_dir = artifacts_dir / split_id
+    split_default_dir.mkdir(parents=True)
+    stale_split = split_default_dir / "gate_result.json"
+    stale_split.write_text(json.dumps({"verdict": "PASS"}))
+    proc_split = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_eval_flow.sh"),
+            "--eval",
+            split_id,
+            "--base-url",
+            "",
+            "--skip-db-upload",
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env(
+            {"ARTIFACTS_DIR": str(artifacts_dir), "TPU_ACCELERATOR_TYPE": "tpu7x"}
+        ),
+        capture_output=True,
+        text=True,
+    )
+    assert proc_split.returncode == 1
+    assert stale_split.exists()
+    split_payload = json.loads(stale_split.read_text())
+    assert split_payload["verdict"] == "ERROR"
+    assert "--base-url cannot be empty" in split_payload["message"]
+
     # 3. Legacy --config run leaves any existing gate_result.json alone on error.
     legacy_dir = flow._tmp_path / "legacy_results"
     legacy_dir.mkdir()
@@ -3528,7 +3558,32 @@ def test_run_benchmarks_serve_only_boots_yaml_engine_without_default_eval(flow):
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "vllm serve Qwen/Qwen3.5-35B-A3B-FP8" in proc.stdout
+    # --serve-only must stay in serving mode rather than switching to spec_bench.
     assert "SPEC_K_LIST" not in proc.stdout
+
+
+def test_run_benchmarks_rejects_serve_only_with_eval(flow):
+    """Combining --serve-only with --eval fails instead of dropping --eval."""
+    proc = subprocess.run(
+        [
+            "bash",
+            str(flow._bench_dir / "run_benchmarks.sh"),
+            "--config",
+            _YAML_ENGINE,
+            "--serve-only",
+            "--eval",
+            "no-such-eval",
+            "--results-dir",
+            str(flow.results_dir),
+        ],
+        cwd=str(flow._repo),
+        env=flow._base_env(),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 1
+    assert "--serve-only cannot be combined with --eval" in proc.stdout
+    assert flow.argv("vllm") == []
 
 
 def test_run_benchmarks_eval_unsets_ambient_bench_env_vars(flow):
@@ -3564,14 +3619,14 @@ def test_run_benchmarks_eval_unsets_ambient_bench_env_vars(flow):
             _YAML_ENGINE,
             "--eval",
             f"{_YAML_ENGINE}.8k1k",
-            "--dry-run",
             "--results-dir",
             str(flow.results_dir),
+            *flow.host_args,
         ],
         cwd=str(flow._repo),
         env=flow._base_env(
             {
-                "NUM_PROMPTS": "7",
+                "BENCHMARK_MODE": "spec_bench",
                 "BENCHMARK_TEMPERATURE": "0.9",
                 "EXTRA_BENCH_ARGS": "--num-prompts 3",
                 "DATASET_NAME": "sharegpt",
@@ -3590,7 +3645,46 @@ def test_run_benchmarks_eval_unsets_ambient_bench_env_vars(flow):
     assert cfg["num_prompts"] == 320
     assert cfg["benchmark_extra_body"] is None
     assert cfg["benchmark_warmup_runs"] == 1
-    assert "--num-prompts 3" not in proc.stdout
+    vllm_argv = flow.argv("vllm")
+    assert "bench" in vllm_argv
+    assert flow.option("vllm", "--num-prompts") == {"320"}
+    assert "3" not in flow.option("vllm", "--num-prompts")
+    assert "/tmp/leaked.json" not in vllm_argv
+
+
+def test_run_eval_flow_forwards_secondary_eval_traffic_to_run_benchmarks(flow):
+    """run_eval_flow.sh --eval forwards secondary eval ID so 8k1k traffic runs."""
+    flow.stub_python_script("upload_results")
+    _stub_passing_check_regression(flow)
+    load_path = flow._bench_dir / "loads" / "bench_serve_8k1k_c16.yaml"
+    load_path.write_text(
+        "schema_version: 1\n"
+        "id: bench_serve_8k1k_c16\n"
+        "kind: perf\n"
+        "runner: bench_serve\n"
+        "suite: bench_serve\n"
+        "params:\n"
+        "  isl_osl: ['8192:1024']\n"
+        "  concurrency: [16]\n"
+        "  random_range_ratio: 0.8\n"
+    )
+    eval_path = flow._bench_dir / "evals" / f"{_YAML_ENGINE}.8k1k.yaml"
+    eval_path.write_text(
+        "schema_version: 1\n"
+        f"id: {_YAML_ENGINE}.8k1k\n"
+        f"engine: {_YAML_ENGINE}\n"
+        "accelerator: v7x\n"
+        "checks:\n"
+        "  - load: bench_serve_8k1k_c16\n"
+        "    golden: null\n"
+        "    gate: required\n"
+    )
+    proc = _run_eval_manifest(
+        flow, f"{_YAML_ENGINE}.8k1k", env={"TPU_ACCELERATOR_TYPE": "tpu7x"}
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert flow.option("vllm", "--random-input-len") == {"8192"}
+    assert flow.option("vllm", "--max-concurrency") == {"16"}
 
 
 def test_config_on_yaml_engine_keeps_legacy_suites_and_uses_default_eval_load_params(

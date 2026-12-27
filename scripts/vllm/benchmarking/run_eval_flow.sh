@@ -271,6 +271,10 @@ if [ "$PERF_SUITES_CLI_SET" = "1" ] && [ -z "${PERF_SUITES_CLI// /}" ]; then
     exit 1
 fi
 
+extract_eval_load_params_json() {
+    python3 -c 'import json, sys; print(json.dumps(json.loads(sys.argv[1]).get("load_params") or {}, sort_keys=True))' "$1"
+}
+
 if [ -n "$EVAL_MANIFEST_CLI" ]; then
     if [ -n "$CONFIG_NAME" ]; then
         echo "ERROR: --eval cannot be combined with --config"
@@ -321,18 +325,19 @@ print("EVAL_MANIFEST_ACCELERATOR=" + shlex.quote(data.get("accelerator") or ""))
 print("EVAL_HAS_ACTIVE_PERF_CHECK=" + ("1" if data.get("has_active_perf_check") else "0"))
 print("EVAL_RESOLVED_EVAL_SUITES=" + shlex.quote(data["eval_suites"]))
 print("EVAL_RESOLVED_PERF_SUITES=" + shlex.quote(data["perf_suites"]))
-print("EVAL_LOAD_PARAMS_JSON=" + shlex.quote(json.dumps(data.get("load_params") or {}, sort_keys=True)))
 ' "$_resolved_eval_json") || exit 1
     eval "$_eval_vars"
+    EVAL_LOAD_PARAMS_JSON=$(extract_eval_load_params_json "$_resolved_eval_json") || exit 1
     EVAL_SUITES_CLI="$EVAL_RESOLVED_EVAL_SUITES"
     EVAL_SUITES_CLI_SET=1
     PERF_SUITES_CLI="$EVAL_RESOLVED_PERF_SUITES"
     PERF_SUITES_CLI_SET=1
     # Prevent ambient caller environment variables from hijacking the declared
     # benchmark or eval protocol. Assignments inside legacy configs/<id>.sh still apply.
-    unset DATASET_NAME DATASET_PATH BENCHMARK_TEMPERATURE EXTRA_BENCH_ARGS \
-        BENCHMARK_EXTRA_BODY EXTRA_LM_EVAL_MODEL_ARGS LM_EVAL_GEN_KWARGS \
-        BENCHMARK_MODE MM_EVAL_LIMIT MM_EVAL_BATCH_SIZE
+    # shellcheck source=scripts/vllm/benchmarking/eval_env.sh
+    # shellcheck disable=SC1091
+    source "$SCRIPT_DIR/eval_env.sh"
+    unset_eval_protocol_overrides
 fi
 
 if [ -z "$CONFIG_NAME" ]; then
@@ -737,7 +742,7 @@ if [ -f "$SCRIPT_DIR/engines/${CONFIG_NAME}.yaml" ]; then
         # taking load parameters for suites named in the default evaluation so
         # both entry points send the same parameters for shared goldens.
         _default_eval_json=$(python3 "$SCRIPT_DIR/validate_evals.py" resolve --eval "$CONFIG_NAME") || exit 1
-        EVAL_LOAD_PARAMS_JSON=$(python3 -c 'import json, sys; print(json.dumps(json.loads(sys.argv[1]).get("load_params") or {}, sort_keys=True))' "$_default_eval_json") || exit 1
+        EVAL_LOAD_PARAMS_JSON=$(extract_eval_load_params_json "$_default_eval_json") || exit 1
     fi
     CONFIG_SOURCE=$(python3 "$SCRIPT_DIR/validate_evals.py" render-engine --engine "$CONFIG_NAME" "${ENGINE_EVAL_ARGS[@]}") || exit 1
 elif [ -f "$CONFIG_FILE" ]; then

@@ -1979,7 +1979,9 @@ def test_load_eval_results_rejects_booleans_and_preserves_nan_rejection(
 
 
 @pytest.mark.parametrize("omitted", ["isl_osl", "concurrency", "random_range_ratio"])
-def test_load_schema_requires_bench_serve_traffic_params(tmp_path, omitted):
+def test_load_schema_requires_bench_serve_traffic_params(
+    tmp_path, monkeypatch, omitted
+):
     repo = _make_mini_repo(tmp_path)
     params = {
         "isl_osl": ["1024:1024"],
@@ -1996,8 +1998,15 @@ def test_load_schema_requires_bench_serve_traffic_params(tmp_path, omitted):
         "suite: bench_serve\n"
         f"params: {json.dumps(params)}\n"
     )
-    errors = validate_evals.validate_repo(repo, require_jsonschema=True)
-    assert any(omitted in err for err in errors), errors
+    # Verify built-in check catches missing params even without jsonschema installed.
+    with monkeypatch.context() as mp:
+        mp.setattr(validate_evals, "jsonschema", None)
+        builtin_errors = validate_evals.validate_repo(repo, require_jsonschema=False)
+    assert any(f"requires param(s) {omitted}" in err for err in builtin_errors), (
+        builtin_errors
+    )
+
+    # Draft 2020-12 load.schema.json ALSO rejects it directly.
     data = validate_evals.load_yaml_mapping(bad_load)
     with pytest.raises(ValueError, match="schema violation"):
         validate_evals._validate_with_jsonschema(

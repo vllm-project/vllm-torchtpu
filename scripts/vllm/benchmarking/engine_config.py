@@ -34,6 +34,28 @@ if TYPE_CHECKING:
 _SCHEMA_METADATA_KEYS = ("$schema", "$id", "title")
 # check_regression.py's default for an accuracy check without a tolerance.
 _DEFAULT_ACCURACY_TOLERANCE = 0.015
+# Shell variables rendered by render_shell(); engine env entries must not
+# collide with them, since `export` lines appear after these assignments.
+_RESERVED_RENDERED_VARS = frozenset(
+    {
+        "MODEL",
+        "TENSOR_PARALLELISM",
+        "DATA_PARALLELISM",
+        "ENABLE_EP",
+        "MMLU_PRO_DISABLE_MULTITURN_ARGS",
+        "QUANTIZATION",
+        "MAX_NUM_SEQS",
+        "GPU_MEMORY_UTILIZATION",
+        "ISL_OSL_CONFIGS",
+        "CONCURRENCY_OPTIONS",
+        "RANDOM_RANGE_RATIO",
+        "EVAL_TOLERANCE",
+        "NUM_PROMPTS",
+        "BENCHMARK_TEMPERATURE",
+        "PERF_TOLERANCE",
+        "EXTRA_SERVE_ARGS",
+    }
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -66,7 +88,11 @@ def parse_engine(data: dict[str, Any], path: Path, schema_path: Path) -> EngineS
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     for key in _SCHEMA_METADATA_KEYS:
         schema.pop(key, None)
-    mismatch = SchemaValidator(schema).check(json.dumps(data), None)
+    try:
+        serialized = json.dumps(data)
+    except TypeError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+    mismatch = SchemaValidator(schema).check(serialized, None)
     if mismatch is not None:
         raise ValueError(f"{path}: {mismatch}")
     if data["id"] != path.stem:
@@ -77,6 +103,11 @@ def parse_engine(data: dict[str, Any], path: Path, schema_path: Path) -> EngineS
     names = [name for name, _ in env]
     if len(set(names)) != len(names):
         raise ValueError(f"{path}: env sets a variable more than once")
+    reserved = sorted(set(names) & _RESERVED_RENDERED_VARS)
+    if reserved:
+        raise ValueError(
+            f"{path}: env cannot set rendered setting(s) {', '.join(reserved)}"
+        )
     topology = data["topology"]
     serving = data["serving"]
     return EngineSpec(
