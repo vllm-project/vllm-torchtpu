@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import contextlib
+import dataclasses
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -107,8 +109,6 @@ def test_execute_model_pcp_mtp_prefill_only_strips_placeholder_padding(
         seen.append(sched)
         raise ForwardBoundaryReached
 
-    import dataclasses
-
     @dataclasses.dataclass
     class _FakeSchedulerOutput:
         total_num_scheduled_tokens: int
@@ -122,9 +122,11 @@ def test_execute_model_pcp_mtp_prefill_only_strips_placeholder_padding(
     sched = _FakeSchedulerOutput(
         total_num_scheduled_tokens=sum(scheduled_tokens),
         num_scheduled_tokens={"req0": 4, "req1": 2},
-        scheduled_new_reqs=[],
+        scheduled_new_reqs=[
+            SimpleNamespace(req_id="req1", num_computed_tokens=7, prompt_len=8)
+        ],
         scheduled_cached_reqs=SimpleNamespace(
-            req_ids=["req0", "req1"], num_computed_tokens=[0, 7]
+            req_ids=["req0"], num_computed_tokens=[0]
         ),
         scheduled_spec_decode_tokens={"req1": [-1]},
         scheduled_encoder_inputs={},
@@ -133,6 +135,165 @@ def test_execute_model_pcp_mtp_prefill_only_strips_placeholder_padding(
         TPUModelRunner.execute_model(runner, sched)
     assert seen[0].num_scheduled_tokens["req1"] == 1
     assert seen[0].scheduled_spec_decode_tokens == {}
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_strip_prefill_only_padding_real_scheduler_rollback(
+    tmp_path, async_scheduling
+):
+    """Strip a real padded step emitted by `Scheduler` / `AsyncScheduler` and
+    verify `update_from_output` rolls `num_computed_tokens` back to the prompt
+    length and clears `num_output_placeholders`."""
+    from vllm.config import (
+        CacheConfig,
+        DeviceConfig,
+        ModelConfig,
+        ParallelConfig,
+        SchedulerConfig,
+        SpeculativeConfig,
+        VllmConfig,
+    )
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+    )
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.request import Request
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    from vllm_torchtpu.runner.prefill_only_padding import strip_prefill_only_padding
+
+    block_size = 16
+    num_blocks = 16
+    num_spec_tokens = 2
+    model_dir = tmp_path / "opt_config"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["OPTForCausalLM"],
+                "model_type": "opt",
+                "hidden_size": 64,
+                "num_attention_heads": 2,
+                "num_hidden_layers": 2,
+                "ffn_dim": 128,
+                "max_position_embeddings": 2048,
+                "vocab_size": 1000,
+            }
+        )
+    )
+    model_config = ModelConfig(
+        model=str(model_dir),
+        tokenizer=str(model_dir),
+        skip_tokenizer_init=True,
+        dtype="float16",
+        seed=42,
+        max_model_len=2048,
+    )
+    vllm_config = VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=8,
+            max_num_batched_tokens=64,
+            max_model_len=2048,
+            enable_chunked_prefill=True,
+            is_encoder_decoder=False,
+            watermark=0.0,
+            async_scheduling=async_scheduling,
+        ),
+        model_config=model_config,
+        cache_config=CacheConfig(
+            block_size=block_size,
+            gpu_memory_utilization=0.9,
+            cache_dtype="auto",
+            enable_prefix_caching=True,
+        ),
+        parallel_config=ParallelConfig(),
+        device_config=DeviceConfig(device="cpu"),
+        speculative_config=SpeculativeConfig(
+            method="ngram",
+            num_speculative_tokens=num_spec_tokens,
+            prompt_lookup_max=4,
+        ),
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["layer0"],
+                FullAttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=32,
+                    dtype=torch.float16,
+                ),
+            )
+        ],
+    )
+    vllm_config.cache_config.num_gpu_blocks = num_blocks
+    register_all_kvcache_specs(vllm_config)
+    scheduler_cls = AsyncScheduler if async_scheduling else Scheduler
+    scheduler = scheduler_cls(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+        block_size=block_size,
+    )
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(block_size, sha256)
+
+    prompt = list(range(1, block_size + 2))
+    seed_params = SamplingParams(max_tokens=1, ignore_eos=True, detokenize=False)
+    seed_req = Request("req_seed", prompt, seed_params, None, block_hasher=hasher)
+    scheduler.add_request(seed_req)
+    seed_out = scheduler.schedule()
+    scheduler.update_from_output(
+        seed_out,
+        ModelRunnerOutput(
+            req_ids=["req_seed"],
+            sampled_token_ids=[[42]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[None],
+        ),
+    )
+
+    params = SamplingParams(max_tokens=4, ignore_eos=True, detokenize=False)
+    req = Request("req1", prompt, params, None, block_hasher=hasher)
+    scheduler.add_request(req)
+    sched_out = scheduler.schedule()
+    assert [nrd.req_id for nrd in sched_out.scheduled_new_reqs] == ["req1"]
+    assert sched_out.scheduled_spec_decode_tokens == {"req1": [-1] * num_spec_tokens}
+    assert sched_out.num_scheduled_tokens["req1"] == 1 + num_spec_tokens
+
+    trimmed = strip_prefill_only_padding(sched_out)
+    assert trimmed is not sched_out
+    assert trimmed.num_scheduled_tokens["req1"] == 1
+    assert trimmed.total_num_scheduled_tokens == 1
+    assert trimmed.scheduled_spec_decode_tokens == {}
+    assert sched_out.num_scheduled_tokens["req1"] == 1 + num_spec_tokens
+    assert sched_out.scheduled_spec_decode_tokens == {"req1": [-1] * num_spec_tokens}
+
+    scheduler.update_from_output(
+        sched_out,
+        ModelRunnerOutput(
+            req_ids=["req1"],
+            sampled_token_ids=[[99]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[None],
+        ),
+    )
+    assert req.num_computed_tokens == len(prompt)
+    assert req.num_output_placeholders == 0
+    assert req.output_token_ids == [99]
 
 
 @pytest.mark.parametrize("bucket", [1, 4])

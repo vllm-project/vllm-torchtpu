@@ -12,19 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Strip all-`-1` draft-placeholder rows padded onto a final prompt token on
-prefill-only MTP producers."""
+prefill-only MTP producers.
+
+vLLM's ``pad_spec_decode`` rule pads a waiting request that has one prompt
+token left with ``-1`` draft placeholders so it matches a decode verify step.
+
+TODO(https://github.com/vllm-project/vllm/pull/72572): delete this module and
+its ``execute_model`` call when the vLLM pin exposes
+``SchedulerConfig.spec_decode_padding`` and the platform turns it off.
+"""
 
 from __future__ import annotations
 
-import dataclasses
 from typing import TYPE_CHECKING
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.spec_decode.adaptive_verification import trim_scheduled_drafts
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
-
-    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 logger = init_logger(__name__)
 
@@ -38,49 +44,28 @@ def _prefill_only_strip_log_due(requests: int) -> bool:
 
 
 def strip_prefill_only_padding(
-    runner: TPUModelRunner, scheduler_output: SchedulerOutput
+    scheduler_output: SchedulerOutput,
 ) -> SchedulerOutput:
     """Drop all-`-1` draft-placeholder rows crossing a prompt boundary,
     returning a shallow copy so the caller's SchedulerOutput is not mutated."""
     spec = scheduler_output.scheduled_spec_decode_tokens
     if not spec:
         return scheduler_output
-    info: dict[str, tuple[int, int | None]] = {}
-    for nrd in scheduler_output.scheduled_new_reqs:
-        prompt_ids = nrd.prompt_token_ids
-        info[nrd.req_id] = (
-            int(nrd.num_computed_tokens),
-            len(prompt_ids) if prompt_ids is not None else None,
-        )
-    cached = scheduler_output.scheduled_cached_reqs
-    for req_id, computed in zip(cached.req_ids, cached.num_computed_tokens):
-        idx = runner.input_batch.req_id_to_index.get(req_id)
-        if idx is not None:
-            prompt: int | None = int(runner.input_batch.num_prompt_tokens[idx])
-        else:
-            req_state = runner.requests.get(req_id)
-            prompt = (
-                int(req_state.num_prompt_tokens) if req_state is not None else None
-            )
-        info[req_id] = (int(computed), prompt)
-    num_scheduled: dict[str, int] | None = None
-    new_spec: dict[str, list[int]] | None = None
-    total = scheduler_output.total_num_scheduled_tokens
+    new_req_bounds: dict[str, tuple[int, int]] = {
+        nrd.req_id: (int(nrd.num_computed_tokens), int(nrd.prompt_len))
+        for nrd in scheduler_output.scheduled_new_reqs
+    }
+    stripped: list[str] = []
     for req_id, drafts in spec.items():
         if not drafts or any(int(t) != -1 for t in drafts):
             continue
         n = scheduler_output.num_scheduled_tokens.get(req_id)
-        computed, prompt = info.get(req_id, (None, None))
-        if n is None or computed is None or prompt is None or n <= len(drafts):
+        bounds = new_req_bounds.get(req_id)
+        if n is None or bounds is None or n <= len(drafts):
             continue
+        computed, prompt = bounds
         if computed + n > prompt and computed + n - len(drafts) <= prompt:
-            if num_scheduled is None:
-                num_scheduled = dict(scheduler_output.num_scheduled_tokens)
-                new_spec = dict(spec)
-            assert new_spec is not None
-            num_scheduled[req_id] = n - len(drafts)
-            total -= len(drafts)
-            del new_spec[req_id]
+            stripped.append(req_id)
             logger.warning_once(
                 "Prefill-only MTP: dropped draft-placeholder rows padded "
                 "onto a final prompt token."
@@ -94,12 +79,6 @@ def strip_prefill_only_padding(
                     _PREFILL_ONLY_STRIP["requests"],
                     _PREFILL_ONLY_STRIP["rows"],
                 )
-    if num_scheduled is None:
+    if not stripped:
         return scheduler_output
-    assert new_spec is not None
-    return dataclasses.replace(
-        scheduler_output,
-        num_scheduled_tokens=num_scheduled,
-        total_num_scheduled_tokens=total,
-        scheduled_spec_decode_tokens=new_spec,
-    )
+    return trim_scheduled_drafts(scheduler_output, dict.fromkeys(stripped, 0))

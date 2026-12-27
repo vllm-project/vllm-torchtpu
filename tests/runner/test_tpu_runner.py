@@ -14,6 +14,7 @@
 
 import contextlib
 import copy
+import dataclasses
 import inspect
 import weakref
 from collections import defaultdict
@@ -4570,6 +4571,7 @@ def test_zero_token_step_settles_async_results(has_kv_transfer):
     runner = SimpleNamespace(
         execute_model_state=None,
         _adaptive_verification=None,
+        _mtp_prefill_only=False,
         _update_states=lambda _so: None,
         _routed_experts=None,
         scheduler_config=SimpleNamespace(async_scheduling=True),
@@ -6257,11 +6259,10 @@ def test_load_model_checks_the_draft_replays_dp_embedding_lookups(
 
 def test_strip_prefill_only_padding_returns_shallow_copy_without_mutating():
     """`strip_prefill_only_padding` trims all-`-1` placeholder rows crossing a
-    prompt boundary across `scheduled_new_reqs`, `input_batch`, and
-    `self.requests`, leaving non-`-1` drafts, decode/verify steps, intermediate
-    prefill chunks, and the original SchedulerOutput untouched."""
-    import dataclasses
-
+    prompt boundary for `scheduled_new_reqs` (including `prompt_embeds` with
+    `prompt_token_ids=None`), leaving cached requests, non-`-1` drafts,
+    decode/verify steps, intermediate/exact-end prefill chunks, and the
+    original SchedulerOutput untouched."""
     from vllm_torchtpu.runner.prefill_only_padding import strip_prefill_only_padding
 
     @dataclasses.dataclass
@@ -6272,87 +6273,124 @@ def test_strip_prefill_only_padding_returns_shallow_copy_without_mutating():
         total_num_scheduled_tokens: int
         scheduled_spec_decode_tokens: dict[str, list[int]]
 
-    runner = object.__new__(TPUModelRunner)
-    runner.input_batch = SimpleNamespace(
-        req_id_to_index={
-            "r_trim": 0,
-            "r_skip": 1,
-            "r_real_draft": 2,
-            "r_decode": 3,
-            "r_mid_prefill": 4,
-        },
-        num_prompt_tokens=[10, 10, 10, 10, 10],
-    )
-    runner.requests = {
-        "r_unbatched": SimpleNamespace(num_prompt_tokens=8),
-    }
-    new_req = SimpleNamespace(
-        req_id="r_new", num_computed_tokens=0, prompt_token_ids=[1, 2, 3, 4]
-    )
+    new_reqs = [
+        SimpleNamespace(
+            req_id="r_new",
+            num_computed_tokens=0,
+            prompt_len=4,
+            prompt_token_ids=[1, 2, 3, 4],
+        ),
+        SimpleNamespace(
+            req_id="r_embeds",
+            num_computed_tokens=7,
+            prompt_len=8,
+            prompt_token_ids=None,
+        ),
+        SimpleNamespace(
+            req_id="r_resumed",
+            num_computed_tokens=9,
+            prompt_len=10,
+            prompt_token_ids=list(range(10)),
+        ),
+        SimpleNamespace(
+            req_id="r_skip",
+            num_computed_tokens=10,
+            prompt_len=10,
+            prompt_token_ids=list(range(10)),
+        ),
+        SimpleNamespace(
+            req_id="r_real_draft",
+            num_computed_tokens=9,
+            prompt_len=10,
+            prompt_token_ids=list(range(10)),
+        ),
+        SimpleNamespace(
+            req_id="r_decode",
+            num_computed_tokens=10,
+            prompt_len=10,
+            prompt_token_ids=list(range(10)),
+        ),
+        SimpleNamespace(
+            req_id="r_mid_prefill",
+            num_computed_tokens=0,
+            prompt_len=10,
+            prompt_token_ids=list(range(10)),
+        ),
+        SimpleNamespace(
+            req_id="r_exact_end",
+            num_computed_tokens=6,
+            prompt_len=10,
+            prompt_token_ids=list(range(10)),
+        ),
+    ]
     cached = SimpleNamespace(
-        req_ids=[
-            "r_trim",
-            "r_skip",
-            "r_real_draft",
-            "r_decode",
-            "r_mid_prefill",
-            "r_unbatched",
-        ],
-        num_computed_tokens=[9, 10, 9, 10, 0, 7],
+        req_ids=["r_cached"],
+        num_computed_tokens=[9],
     )
     orig_num = {
         "r_new": 6,
-        "r_trim": 4,
+        "r_embeds": 3,
+        "r_resumed": 4,
         "r_skip": 3,
         "r_real_draft": 4,
         "r_decode": 4,
         "r_mid_prefill": 4,
-        "r_unbatched": 3,
+        "r_exact_end": 4,
+        "r_cached": 4,
     }
     orig_spec = {
         "r_new": [-1, -1],
-        "r_trim": [-1, -1, -1],
+        "r_embeds": [-1, -1],
+        "r_resumed": [-1, -1, -1],
         "r_skip": [-1, -1, -1],
         "r_real_draft": [42, -1, -1],
         "r_decode": [-1, -1, -1],
         "r_mid_prefill": [-1],
-        "r_unbatched": [-1, -1],
+        "r_exact_end": [-1],
+        "r_cached": [-1, -1, -1],
     }
     sched = _FakeSchedulerOutput(
-        scheduled_new_reqs=[new_req],
+        scheduled_new_reqs=new_reqs,
         scheduled_cached_reqs=cached,
         num_scheduled_tokens=orig_num,
-        total_num_scheduled_tokens=28,
+        total_num_scheduled_tokens=36,
         scheduled_spec_decode_tokens=orig_spec,
     )
 
-    out = strip_prefill_only_padding(runner, sched)
+    out = strip_prefill_only_padding(sched)
     assert out is not sched
     # Original SchedulerOutput is untouched.
     assert sched.num_scheduled_tokens == orig_num
-    assert sched.total_num_scheduled_tokens == 28
-    assert "r_trim" in sched.scheduled_spec_decode_tokens
-    # r_new (0+6>4, 0+6-2<=4), r_trim (9+4>10, 9+4-3<=10), and r_unbatched
-    # (7+3>8, 7+3-2<=8 via self.requests) were trimmed.
+    assert sched.total_num_scheduled_tokens == 36
+    assert "r_embeds" in sched.scheduled_spec_decode_tokens
+    # Trimmed: r_new (0+6>4, 0+6-2<=4), r_embeds (7+3>8, 7+3-2<=8 with
+    # prompt_token_ids=None), and r_resumed (9+4>10, 9+4-3<=10).
     # Kept: r_skip (n == len(drafts)), r_real_draft (non--1 draft),
-    # r_decode (10+4-3=11 > 10), and r_mid_prefill (0+4=4 <= 10).
+    # r_decode (10+4-3=11 > 10), r_mid_prefill (0+4=4 <= 10),
+    # r_exact_end (6+4==10), and r_cached (not in scheduled_new_reqs).
     assert out.num_scheduled_tokens == {
         "r_new": 4,
-        "r_trim": 1,
+        "r_embeds": 1,
+        "r_resumed": 1,
         "r_skip": 3,
         "r_real_draft": 4,
         "r_decode": 4,
         "r_mid_prefill": 4,
-        "r_unbatched": 1,
+        "r_exact_end": 4,
+        "r_cached": 4,
     }
-    assert out.total_num_scheduled_tokens == 21
+    assert out.total_num_scheduled_tokens == 29
     assert set(out.scheduled_spec_decode_tokens) == {
         "r_skip",
         "r_real_draft",
         "r_decode",
         "r_mid_prefill",
+        "r_exact_end",
+        "r_cached",
     }
     assert out.scheduled_spec_decode_tokens["r_skip"] == [-1, -1, -1]
     assert out.scheduled_spec_decode_tokens["r_real_draft"] == [42, -1, -1]
     assert out.scheduled_spec_decode_tokens["r_decode"] == [-1, -1, -1]
     assert out.scheduled_spec_decode_tokens["r_mid_prefill"] == [-1]
+    assert out.scheduled_spec_decode_tokens["r_exact_end"] == [-1]
+    assert out.scheduled_spec_decode_tokens["r_cached"] == [-1, -1, -1]

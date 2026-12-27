@@ -227,8 +227,9 @@ class TpuPipelineChunkScheduler(Scheduler):
         # SchedulerConfig.spec_decode_padding: the platform's config check then
         # turns it off for prefill-only MTP engines, whatever the scheduler
         # class. Kept alongside `runner/prefill_only_padding.py`
-        # (`strip_prefill_only_padding`) because PPChunkScheduler accounts step
-        # token budgets and cost estimates before `execute_model` runs.
+        # (`strip_prefill_only_padding`) because TpuPipelineChunkScheduler
+        # accounts step token budgets and cost estimates before
+        # `execute_model` runs.
         num_new_tokens = min(num_new_tokens, request.num_tokens - start)
         granularity = self._granularity
         if granularity is not None and num_new_tokens > 0:

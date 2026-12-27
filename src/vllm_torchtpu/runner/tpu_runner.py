@@ -4838,7 +4838,7 @@ class TPUModelRunner(GPUModelRunner):
             scheduler_output = self._adaptive_verification.trim(scheduler_output)
         if self._mtp_prefill_only:
             scheduler_output = prefill_only_padding.strip_prefill_only_padding(
-                self, scheduler_output
+                scheduler_output
             )
         # Update cached state
         self._update_states(scheduler_output)
