@@ -223,7 +223,7 @@ def test_two_symints_swapped_order_matches_by_source():
 
 
 def test_symints_equated_by_a_guard_pair_up_in_order():
-    # Qwen3.5 (#4420): a guard equated the input_ids and positions sizes, so
+    # As in Qwen3.5: a guard equated the input_ids and positions sizes, so
     # both SymInt placeholders resolve to the input_ids source, and the two
     # traces first use them at different points.
     def graph(order: tuple[str, ...]) -> fx.GraphModule:
@@ -243,17 +243,34 @@ def test_symints_equated_by_a_guard_pair_up_in_order():
         for name in order:
             nodes[name] = g.placeholder(name)
             nodes[name].meta["example_value"] = meta[name]
-        xn = g.call_function(torch.mul, (nodes["x"], nodes["n"]))
+        # x / n is not symmetric in its operands, so passing a SymInt where
+        # x belongs changes the result.
+        xn = g.call_function(torch.div, (nodes["x"], nodes["n"]))
         ym = g.call_function(torch.mul, (nodes["y"], nodes["m"]))
         g.output(g.call_function(torch.add, (xn, ym)))
         return fx.GraphModule(torch.nn.Module(), g)
 
+    def keys(g: fx.GraphModule) -> tuple[tuple, tuple]:
+        return shape_variants._signature(g), shape_variants._symint_sources(g)
+
     first = graph(("x", "n", "y", "m"))
     second = graph(("m", "x", "y", "n"))
+    # Tensors keep their order; the two SymInts pair up in order.
+    assert shape_variants.symint_permutation(keys(first), keys(second)) == [1, 0, 2, 3]
     adopted = _handed(first, second)
     assert adopted is not None
     x, y = torch.randn(4, 8), torch.randn(4, 8)
     assert torch.equal(adopted(5, x, y, 5), second(5, x, y, 5))
+
+
+def test_repeated_keys_with_different_counts_refuse():
+    # Same set of sources, different multiplicities: no pairing exists.
+    sig = (("torch.float32", (4, 8)), "SymInt", "SymInt", "SymInt")
+    a = ("L['input_ids'].size()[0]", "root")
+    b = ("L['positions'].size()[1]", "root")
+    old = (sig, (None, a, a, b))
+    new = (sig, (None, a, b, b))
+    assert shape_variants.symint_permutation(old, new) is None
 
 
 def test_dropping_unsourced_symint_refuses_even_with_bucket_size():

@@ -365,7 +365,7 @@ def test_patched_model_init_marks_backbone_layers_and_logs_threshold(
     assert f"{expected_min_tokens} tokens at {dtype_label}, TP{tp_size}" in logged[0]
 
 
-def test_first_layer_token_check_runs_only_when_sharded(
+def test_first_layer_token_check_runs_only_on_the_fp8_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Layer-0 token-count check fires only when the FP8 sharded path is active."""
@@ -1243,7 +1243,7 @@ def test_overlap_model_forward_shape_variants_handover_across_traces(
     # symbol survives unification. Serving keeps the positions symbol. Only
     # the trace above the threshold runs the layer-0 check, so the two traces
     # first use that symbol at different layers and the hand-over has to
-    # match it by source (#4420).
+    # match it by source.
     compiled = torch.compile(
         model.forward, backend=custom_backend, fullgraph=True, dynamic=False
     )
@@ -1299,11 +1299,13 @@ def test_overlap_model_forward_shape_variants_handover_across_traces(
                 )
                 is not None
             )
+            # Without a bucket size only a match or a SymInt permutation can
+            # hand the bucket over, not the fixed-bucket binding.
             runnable = shape_variants.runnable_for(
                 cache_dir,
                 f"{item.submod_name}_{small_tokens}",
                 item.graph,
-                size=small_tokens,
+                size=None,
             )
             assert runnable is not None
 
