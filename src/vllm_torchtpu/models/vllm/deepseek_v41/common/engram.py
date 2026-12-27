@@ -1516,8 +1516,11 @@ class Engram(upstream.Engram):
 
         # _project_kv passes wkv's weight and scale straight to the matmul,
         # which is wkv's forward only for a whole (not TP-sharded) FP8 weight.
-        if getattr(self.wkv, "tp_size", 1) != 1 or not hasattr(
-            self.wkv, "weight_scale"
+        if (
+            getattr(self.wkv, "tp_size", 1) != 1
+            or not hasattr(self.wkv, "weight_scale")
+            or getattr(getattr(self.wkv, "weight", None), "dtype", None)
+            != torch.float8_e4m3fn
         ):
             raise ValueError("the chip-pair wkv needs an unsharded FP8 wkv")
         self._kv_pair = _kv_pair_op()
