@@ -299,3 +299,66 @@ def test_decode_bucket_zeroes_padding_rows(benchmark, requests):
         expected = benchmark.reference(host, range(real))
         np.testing.assert_allclose(actual[:real], expected, atol=3e-3, rtol=3e-2)
     np.testing.assert_array_equal(actual[real:], 0)
+
+
+@pytest.mark.parametrize("half", [0, 1])
+@pytest.mark.parametrize("swa_only", [False, True])
+def test_stage_copies_columns_and_leaves_attention_unchanged(benchmark, half, swa_only):
+    """``stage``: the requested columns come back bit for bit (every row chunk
+    lands, NaN byte patterns included) and the attention is the unstaged
+    call's, at the served decode bucket (16 rows, 64 request slots)."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Async MXU operations require TPU")
+    tokens, slots, requests = 16, 64, 2
+    host = benchmark.make_inputs(requests, 6, 64)
+    real = 6 * requests
+    for key in ("q", "main_kv", "main_kv_scale", "positions", "rope_cache"):
+        value = host[key][:real]
+        host[key] = np.concatenate(
+            (value, np.zeros((tokens - real, *value.shape[1:]), value.dtype))
+        )
+    host["main_lengths"] = np.where(np.arange(tokens) < real, 512, 0).astype(np.int32)
+    starts = np.full(slots + 1, real, np.int32)
+    starts[: requests + 1] = np.arange(requests + 1) * 6
+    metadata = np.zeros((slots, host["swa_metadata"].shape[1]), np.int32)
+    metadata[:requests] = host["swa_metadata"][:requests]
+    host.update(starts=starts, swa_metadata=metadata)
+    if swa_only:
+        host = dict(host, main_kv=None, main_kv_scale=None)
+        del host["main_lengths"]
+    rng = np.random.default_rng(7)
+    # wo_a's shape: a core's half starts at column half * 4096.
+    source = rng.integers(0, 256, size=(4096, 8192), dtype=np.uint8)
+    width, offset = 4096, half * 4096
+    inputs = jax.device_put(host)
+    plain = csa2(**inputs, bq=6)
+    output, staged = csa2(
+        **inputs,
+        bq=6,
+        stage=jnp.asarray(source).view(jnp.float8_e4m3fn),
+        stage_offset=jnp.asarray([offset], jnp.int32),
+        stage_width=width,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(staged).view(np.uint8), source[:, offset : offset + width]
+    )
+    np.testing.assert_array_equal(
+        np.asarray(output).view(np.uint16), np.asarray(plain).view(np.uint16)
+    )
+
+
+def test_stage_rejects_bad_shapes(benchmark):
+    host = benchmark.make_inputs(2, 6, 64)
+    inputs = jax.tree.map(lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype), host)
+    stage = jax.ShapeDtypeStruct((4096, 8192), jnp.float8_e4m3fn)
+    offset = jax.ShapeDtypeStruct((1,), jnp.int32)
+    for width in (0, 100, 8320):
+        with pytest.raises(ValueError, match="stage"):
+            jax.eval_shape(
+                lambda data, s, o, w=width: csa2(
+                    **data, bq=6, stage=s, stage_offset=o, stage_width=w
+                ),
+                inputs,
+                stage,
+                offset,
+            )

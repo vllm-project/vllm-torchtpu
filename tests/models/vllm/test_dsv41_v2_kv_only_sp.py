@@ -129,7 +129,9 @@ class TestSpAllGatherRoutingKvOnly:
             attn, "_prepare_and_attn_fn", fake_prepare_and_attn, raising=False
         )
         monkeypatch.setattr(
-            attn, "_o_proj", lambda o, p: torch.zeros(tokens_global, 4, 128)
+            attn,
+            "_o_proj",
+            lambda o, p, wa_head=None: torch.zeros(tokens_global, 4, 128),
         )
 
         v2_attn.DeepseekV41Attention.forward(

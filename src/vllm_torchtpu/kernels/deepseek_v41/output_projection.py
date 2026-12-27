@@ -622,19 +622,40 @@ PAIR_COLLECTIVE_ID = 3
 PAIR_HEAD_GROUPS = 2
 
 
-def pair_head_columns(half: int, features: int = 8192, groups: int = 8):
+# wo_a groups of a core's half that the decode attention kernel copies into
+# VMEM while it runs (``csa2(stage=...)``), as ``wa_head``: its copies run at
+# several descriptors' rate, where XLA's copy of PAIR_HEAD_GROUPS runs at one's.
+# v7 40-layer decode twin, 16 rows, csa2 + this kernel per layer: XLA's 2
+# groups 5.03 + 11.63 us; 3 groups 5.72 + 10.41; 4 groups 7.01 + 10.32 (the
+# attention waits for the copy, and without a wo_a stream this kernel is bound
+# by its wo_b stream).
+PAIR_STAGED_GROUPS = 3
+
+
+def pair_head_columns(
+    half: int,
+    features: int = 8192,
+    groups: int = 8,
+    head_groups: int = PAIR_HEAD_GROUPS,
+):
     """(first, last) wo_a columns of ``fused_output_projection_pair``'s
-    ``wa_head`` for the core of ``half``: its first PAIR_HEAD_GROUPS groups."""
+    ``wa_head`` for the core of ``half``: its first ``head_groups`` groups."""
     width = features // groups
     first = half * (groups // 2) * width
-    return first, first + PAIR_HEAD_GROUPS * width
+    return first, first + head_groups * width
+
+
+def pairs_rows(tokens: int) -> bool:
+    """Whether a decode step of ``tokens`` rows a core takes the paired kernel
+    (with ``is_supported``'s shapes): where a producer stages ``wa_head``."""
+    return 0 < tokens <= PAIR_MAX_ROWS
 
 
 def is_pair_supported(
     x: jax.Array, wa: jax.Array, sa: jax.Array, wb: jax.Array, sb: jax.Array
 ) -> bool:
     """Whether ``fused_output_projection_pair`` takes these per-core inputs."""
-    return x.shape[0] <= PAIR_MAX_ROWS and is_supported(x, wa, sa, wb, sb)
+    return pairs_rows(x.shape[0]) and is_supported(x, wa, sa, wb, sb)
 
 
 def _pair_kernel(rank, x, *refs, staged, pairs):
@@ -683,8 +704,10 @@ def _pair_body(
     rows_p = y.shape[0]
     span = rows_p // 2  # rows per core slot
     chunks = rows_p // QUANT_ROWS
-    groups, group_depth = xb.shape[0], wab.shape[0]
-    width = wab.shape[2]
+    groups = xb.shape[0]
+    # With every wo_a group in ``wa_head`` there is no streamed-group ring.
+    group_depth = 0 if wab is None else wab.shape[0]
+    width = wa.shape[1] // (2 * groups)
     windows, window = wbb.shape[0], wbb.shape[2]
     mate, half = ids[0], ids[1]
     mine = pl.multiple_of(half * span, STORE_ROWS)
@@ -778,7 +801,7 @@ def _pair_body(
             (lambda k, c: wa_head[k, pl.ds(j * width + c.start, c.size)])
             if j < head_groups
             else (lambda k, c: wab[wslot, k, c]),
-            wab.shape[1] // MXU_TILE,
+            wa.shape[0] // MXU_TILE,
             epilogue,
             quant,
         )
@@ -833,7 +856,7 @@ def _pair_body(
     with jax.named_scope("op_a_first"):
         if wa_head is None:
             wa_copy(0, 0).wait()
-        project_a(0, 0, 0)
+        project_a(0, 0 if wa_head is None else None, 0)
         y_send(0).start()
         wait_rows(1)
         quantize_a(1, 1)
@@ -844,7 +867,7 @@ def _pair_body(
     # Step j quantizes group j + 1 between the K-tile pairs of group j's
     # matmul, as _tile's steps do.
     for j in range(1, groups - 1):
-        slot, cur = j % 2, j % group_depth
+        slot, cur = j % 2, (j % group_depth if j >= head_groups else None)
         with jax.named_scope("op_a_group"):
             wait_rows(j + 1)
             if j >= head_groups:
@@ -865,8 +888,11 @@ def _pair_body(
     with jax.named_scope("op_a_last"):
         last = groups - 1
         issue_b(last)
-        wa_copy(last, last % group_depth).wait()
-        project_a(last, last % group_depth, last % 2)
+        lslot = None
+        if last >= head_groups:
+            lslot = last % group_depth
+            wa_copy(last, lslot).wait()
+        project_a(last, lslot, last % 2)
         y_send(last).start()
 
     block_pairs = window // (2 * MXU_TILE)
@@ -979,11 +1005,12 @@ def fused_output_projection_pair(
     head_groups = wa_head.shape[1] // width if staged else 0
     assert not staged or (
         wa_head.shape == (reduction, head_groups * width)
-        and 0 < head_groups < groups
+        and 0 < head_groups <= groups
         and wa_head.dtype == wa.dtype
     ), "wa_head must be pair_head_columns of this half"
     # Only the streamed groups take ring slots.
     group_depth = min(GROUP_DEPTH, groups - head_groups)
+    ring = group_depth > 0
     head_args = (wa_head,) if staged else ()
     return pl.pallas_call(
         functools.partial(_pair_kernel, staged=staged, pairs=pairs),
@@ -996,7 +1023,7 @@ def fused_output_projection_pair(
             out_specs=pl.BlockSpec(memory_space=hbm),
             scratch_shapes=(
                 pltpu.VMEM((groups, rows, HEADS_PER_GROUP, head_dim), x.dtype),
-                pltpu.VMEM((group_depth, reduction, width), fp8),
+                pltpu.VMEM((group_depth, reduction, width), fp8) if ring else None,
                 pltpu.VMEM((2, rows, reduction), fp8),
                 pltpu.VMEM((2, rows, 1), f32),
                 pltpu.VMEM((rows, features), x.dtype),
@@ -1008,7 +1035,7 @@ def fused_output_projection_pair(
                 pltpu.VMEM((n,), f32),
                 pltpu.VMEM((windows, rows, PAIR_WINDOW), x.dtype),
                 dma((groups,)),
-                dma((group_depth,)),
+                dma((group_depth,)) if ring else None,
                 dma((windows, PAIR_WINDOW_CHUNKS)),
                 dma,
                 dma((2,)),

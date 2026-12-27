@@ -166,3 +166,81 @@ def test_chunk_cache_reuse_and_stage_invalidation(monkeypatch, tokens):
         attention(records)
         assert len(gathered) == 3
     assert attention_kernels._active_gathered_kv is None
+
+
+@pytest.mark.cpu_test
+def test_staged_attention_returns_the_projection_head(monkeypatch):
+    """With ``stage``, the gathering and the cached calls take the staged ops,
+    (wo_a, offset) right after their arrays, and return (attention, head)."""
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2 import (
+        attention_kernels,
+        csa2_adapter,
+    )
+
+    tokens, calls = 16, []
+    wa = torch.zeros((8, 16), dtype=torch.uint8)
+    offset = torch.tensor([8], dtype=torch.int32)
+
+    def gather(*args):
+        calls.append(("gather", args[16], args[17], args[18:]))
+        query = args[0]
+        return (
+            query * 2,
+            query.new_empty((tokens, 512, 128)),
+            query.new_empty((tokens, 512)),
+            torch.ones(tokens, dtype=torch.int32),
+            args[16] + 1,
+        )
+
+    def attend(*args):
+        calls.append(("attend", args[12], args[13], args[14:]))
+        return args[0] * 3, args[12] + 2
+
+    monkeypatch.setattr(
+        csa2_adapter,
+        "_ops",
+        {"gather_attend_staged": gather, "attend_staged": attend},
+    )
+    raw = torch.zeros((128, 128), dtype=torch.int32)
+    main = PagedCacheRows(
+        raw, ((4, 32, 512), torch.uint8, 32 * 512, 0), scale=torch.ones(128)
+    )
+    swa = PagedCacheRows(
+        torch.zeros((2 * 32 * 2, 128), dtype=torch.int32),
+        ((2, 32, 512), torch.bfloat16, 32 * 1024, 0),
+    )
+    q = torch.ones((tokens, 8, 512), dtype=torch.bfloat16)
+    records = torch.zeros((tokens, 512), dtype=torch.int32)
+    starts = torch.tensor([0, 6, 12], dtype=torch.int32)
+
+    def attention():
+        return csa2_adapter.attention(
+            q,
+            swa,
+            main,
+            records,
+            None,
+            None,
+            starts,
+            torch.arange(tokens),
+            torch.zeros(8),
+            torch.empty((tokens, 64)),
+            torch.empty((2, 4)),
+            torch.empty((2, 2)),
+            2,
+            512**-0.5,
+            False,
+            (wa, offset),
+        )
+
+    with attention_kernels.gathered_kv_cache_scope():
+        output, head = attention()
+        torch.testing.assert_close(output, q * 2)
+        assert torch.equal(head, wa + 1)
+        output, head = attention()
+        torch.testing.assert_close(output, q * 3)
+        assert torch.equal(head, wa + 2)
+    assert [c[0] for c in calls] == ["gather", "attend"]
+    for _, got_wa, got_offset, statics in calls:
+        assert got_wa is wa and got_offset is offset
+        assert not any(isinstance(s, torch.Tensor) for s in statics)

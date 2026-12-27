@@ -18,6 +18,14 @@ from vllm_torchtpu.kernels.deepseek_v41.cost_estimates import latency_cost_estim
 # The decode-step call's measured time and the row counts it covers.
 _DECODE_CALL_US = 4.4
 _DECODE_MAX_TOKENS = 64
+# ``stage``: concurrent row-chunk copies (one large descriptor moves ~2 TB/s,
+# a few in flight ~3 TB/s), each yielding to the attention's own copies.
+STAGE_CHUNKS = 8
+STAGE_PRIORITY = 1
+# A decode call's scratch is ~14 MiB (bq 6). At the default scoped VMEM a
+# 16 MiB staged head no longer fits beside the call: XLA evicts it to HBM and
+# copies it back (deviceless tpu7x compile, 16 rows).
+STAGE_VMEM_LIMIT_BYTES = 24 * 1024**2
 
 
 class _UniformTiles:
@@ -940,6 +948,7 @@ def _csa2_kernel(
     non_causal: bool,
     query_offset: int,
     owners: str,
+    stage_copies=(),
 ) -> None:
     """Use the uniform tile pipeline only after checking every request boundary."""
     refs, scalars = _load_scalars(
@@ -950,6 +959,10 @@ def _csa2_kernel(
         query_offset=query_offset,
         owners=owners,
     )
+    # Behind tile 0's first copies; at STAGE_PRIORITY they yield to every
+    # later copy of the attention itself.
+    for copy in stage_copies:
+        copy.start(priority=STAGE_PRIORITY)
     plan_ref, positions_ref, lengths_ref, pages_ref, bounds_ref = scalars
     q_buf = refs[_scratch_start(owners)]
     bq, heads = q_buf.shape[1], q_hbm.shape[1]
@@ -990,15 +1003,40 @@ def _csa2_kernel(
 
     if tokens != batch * bq:
         run(False)
-        return
+    else:
 
-    def check_boundary(request, uniform):
-        return uniform & (plan_ref[request] == request * bq)
+        def check_boundary(request, uniform):
+            return uniform & (plan_ref[request] == request * bq)
 
-    uniform = jnp.bool_(True)
-    for request in range(batch + 1):
-        uniform = check_boundary(request, uniform)
-    lax.cond(uniform, lambda: run(True), lambda: run(False))
+        uniform = jnp.bool_(True)
+        for request in range(batch + 1):
+            uniform = check_boundary(request, uniform)
+        lax.cond(uniform, lambda: run(True), lambda: run(False))
+    for copy in stage_copies:
+        copy.wait()
+
+
+def _csa2_staging_kernel(offset_ref, *refs, stage_chunks: int, **params) -> None:
+    """``_csa2_kernel`` that also copies ``stage`` columns [offset, offset +
+    width) into a VMEM output while it attends (``csa2(stage=...)``)."""
+    # Five scalars and six inputs, the source, the two outputs, then scratch.
+    scalars_inputs, (source, out_hbm, staged), scratch = (
+        refs[:11],
+        refs[11:14],
+        refs[14:],
+    )
+    *scratch, sems = scratch
+    offset = pl.multiple_of(offset_ref[0], 128)
+    rows = staged.shape[0] // stage_chunks
+    copies = tuple(
+        pltpu.make_async_copy(
+            source.at[pl.ds(c * rows, rows), pl.ds(offset, staged.shape[1])],
+            staged.at[pl.ds(c * rows, rows)],
+            sems.at[c],
+        )
+        for c in range(stage_chunks)
+    )
+    _csa2_kernel(*scalars_inputs, out_hbm, *scratch, stage_copies=copies, **params)
 
 
 @functools.partial(
@@ -1010,6 +1048,7 @@ def _csa2_kernel(
         "query_offset",
         "new_owners",
         "stream_metadata",
+        "stage_width",
     ),
 )
 def csa2(
@@ -1033,6 +1072,9 @@ def csa2(
     kv_out: jax.Array | None = None,
     new_owners: bool = False,
     stream_metadata: bool = False,
+    stage: jax.Array | None = None,
+    stage_offset: jax.Array | None = None,
+    stage_width: int = 0,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Ragged CSA2 attention with FP32 scales and independent SWA visibility.
 
@@ -1061,6 +1103,13 @@ def csa2(
     the tile's KV instead of staging them whole in VMEM before the call: for
     scales a SparseCore gather has just written, XLA can only start that
     staging copy once the gather is done, so it is exposed.
+
+    ``stage`` (an HBM array [R, C]) with ``stage_offset`` (one i32, a
+    multiple of 128) also returns ``(output, staged)``: columns
+    [offset, offset + ``stage_width``) of ``stage`` copied into a VMEM array
+    while the call attends, the next kernel's VMEM input (the output
+    projection's weight head). A decode call leaves HBM mostly idle, and an
+    XLA copy of the same bytes beside it runs at a single descriptor's rate.
     """
     has_main = main_kv is not None
     if has_main != (main_kv_scale is not None):
@@ -1074,6 +1123,20 @@ def csa2(
     if not has_main and (destinations or new_owners):
         raise ValueError("SWA-only CSA2 has no main KV owner to return")
     owners = "aliased" if destinations else "new" if new_owners else "none"
+    staging = stage is not None
+    if staging and (
+        owners != "none"
+        or stage_offset is None
+        or stage_offset.size != 1
+        or stage.ndim != 2
+        or stage.shape[0] % STAGE_CHUNKS
+        or stage_width % 128
+        or not 0 < stage_width <= stage.shape[1]
+    ):
+        raise ValueError(
+            "CSA2 stage is a 2-D array with rows divisible by STAGE_CHUNKS, "
+            "a 128-multiple width and a one-word offset, without owners"
+        )
     if q.ndim != 3 or q.shape[2] != 512:
         raise ValueError("CSA2 q must be [T,H,512]")
     tokens, heads = positions.shape[0], q.shape[1]
@@ -1155,6 +1218,8 @@ def csa2(
         swa_bounds.shape != (batch, 2) or swa_bounds.dtype != jnp.int32
     ):
         raise ValueError("SWA bounds must be INT32 [B,2]")
+    if not tokens and staging:
+        raise ValueError("CSA2 stage needs query rows")
     if not tokens:
         if new_owners:
             return jnp.zeros_like(q), jnp.zeros((q.shape[0], 512, 128), jnp.int32)
@@ -1218,21 +1283,33 @@ def csa2(
         # Operand indices count the five scalar operands.
         first = len(scalars) + len(jax.tree.leaves(inputs)) - 2
         aliases = {first: 0, first + 1: 1}
+    stage_scratch = ()
+    if staging:
+        spaces += (pltpu.HBM,)
+        inputs += (stage,)
+        # VMEM-placed by type, whoever consumes it; outside the scoped VMEM.
+        out_shape = (out_shape, pltpu.VMEM((stage.shape[0], stage_width), stage.dtype))
+        out_specs = (out_specs, pl.BlockSpec(memory_space=pltpu.VMEM))
+        stage_scratch = (pltpu.SemaphoreType.DMA((STAGE_CHUNKS,)),)
     # BlockSpec alone does not prevent an upstream whole-owner memory-space copy.
     inputs = jax.tree.map(pltpu.with_memory_space_constraint, inputs, spaces)
+    params = dict(
+        scale=scale, non_causal=non_causal, query_offset=query_offset, owners=owners
+    )
+    kernel = (
+        functools.partial(_csa2_staging_kernel, stage_chunks=STAGE_CHUNKS, **params)
+        if staging
+        else functools.partial(_csa2_kernel, **params)
+    )
+    # The offset is passed by value (a program input: no copy before the body).
+    offset_args = (jnp.asarray(stage_offset, jnp.int32).reshape(1),) if staging else ()
 
     return pl.pallas_call(
-        functools.partial(
-            _csa2_kernel,
-            scale=scale,
-            non_causal=non_causal,
-            query_offset=query_offset,
-            owners=owners,
-        ),
+        kernel,
         out_shape=out_shape,
         input_output_aliases=aliases,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=0,
+            num_scalar_prefetch=len(offset_args),
             grid=(),
             # The kernel copies the scalars to SMEM itself, beside tile 0's
             # first copies, instead of before it starts (scalar prefetch).
@@ -1277,11 +1354,15 @@ def csa2(
                 pltpu.SemaphoreType.DMA((1,)),
                 *(pltpu.SMEM(scalar.shape, jnp.int32) for scalar in scalars),
                 pltpu.SemaphoreType.DMA((len(scalars),)),
+                *stage_scratch,
             ),
         ),
         compiler_params=pltpu.CompilerParams(
             disable_bounds_checks=True,
             disable_semaphore_checks=True,
+            # Beside a staged head XLA must keep in VMEM across the call, ask
+            # for what the call needs, not the default scoped VMEM.
+            **(dict(vmem_limit_bytes=STAGE_VMEM_LIMIT_BYTES) if staging else {}),
         ),
         # A decode step's call (<= 64 query rows a rank) runs ~4.4 us with
         # little HBM traffic (v7, DSv4.1, 16 rows); see cost_estimates.
@@ -1292,6 +1373,7 @@ def csa2(
         ),
         name="csa2",
     )(
+        *offset_args,
         *scalars,
         *inputs,
     )

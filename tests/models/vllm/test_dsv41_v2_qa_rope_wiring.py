@@ -58,7 +58,7 @@ def _attn(monkeypatch):
 def test_forward_runs_one_fused_qa_kv_op(monkeypatch):
     attn, calls = _attn(monkeypatch)
     attn._prepare_and_attn_fn = MagicMock()
-    attn._o_proj = lambda o, pos: o
+    attn._o_proj = lambda o, pos, wa_head=None: o
     x = torch.randn(3, 16, dtype=torch.bfloat16)
     positions = torch.tensor([0, 1, 2], dtype=torch.int32)
     v2_attn.DeepseekV41Attention.forward(attn, positions, x)
@@ -75,10 +75,24 @@ def test_csa2_layers_take_kv_as_publisher_words(monkeypatch):
     attn, calls = _attn(monkeypatch)
     attn._csa2 = True
     attn._prepare_and_attn_fn = MagicMock()
-    attn._o_proj = lambda o, pos: o
+    attn._o_proj = lambda o, pos, wa_head=None: o
     x = torch.randn(3, 16, dtype=torch.bfloat16)
     v2_attn.DeepseekV41Attention.forward(attn, torch.arange(3, dtype=torch.int32), x)
     assert calls.kv_words == [True]
+
+
+def test_attention_head_reaches_the_output_projection(monkeypatch):
+    """The paired output projection's ``wa_head`` the attention returns (when
+    its kernel copied it) is what the projection reads."""
+    attn, _ = _attn(monkeypatch)
+    attn._csa2 = True
+    head = torch.ones(2, 2)
+    attn._prepare_and_attn_fn = MagicMock(return_value=head)
+    heads = []
+    attn._o_proj = lambda o, pos, wa_head=None: heads.append(wa_head) or o
+    x = torch.randn(3, 16, dtype=torch.bfloat16)
+    v2_attn.DeepseekV41Attention.forward(attn, torch.arange(3, dtype=torch.int32), x)
+    assert heads == [head]
 
 
 def test_rope_rows_gathered_once_per_stage(monkeypatch):

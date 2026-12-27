@@ -119,7 +119,7 @@ def _create_mock_attention():
     attn._sp_sharded_input = False
     attn._ced_global_from_encoder = False
     attn._prepare_and_attn_fn = MagicMock()
-    attn._o_proj = MagicMock(side_effect=lambda o, pos: o)
+    attn._o_proj = MagicMock(side_effect=lambda o, pos, wa_head=None: o)
     attn.compressor = SimpleNamespace(project=lambda x: x[..., :64])
     attn.indexer = SimpleNamespace(
         n_head=64,

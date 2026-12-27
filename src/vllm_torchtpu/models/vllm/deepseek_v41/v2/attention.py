@@ -865,9 +865,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             positions,
             o_padded,
         )
-        self._prepare_and_attn_fn(*args)
+        # The paired output projection's weight head, when the attention
+        # kernel copied it (`_oproj_head_stage`).
+        wa_head = self._prepare_and_attn_fn(*args)
         o = o_padded[:, : self.n_local_heads, :]
-        return self._o_proj(o, positions)
+        return self._o_proj(o, positions, wa_head)
 
     def _run_parallel_input_projections(self, hidden_states):
         qr_kv = self._fused_wqa_wkv_gemm(hidden_states)
@@ -1353,7 +1355,8 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         positions,
         output,
     ):
-        """Attend into ``output``.
+        """Attend into ``output``; return the paired output projection's
+        ``wa_head`` if the attention kernel copied it, else None.
 
         With ``_fused_preprocess``, ``kv`` already carries its SWA RoPE."""
         metadata = get_forward_context().attn_metadata
@@ -1987,6 +1990,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             if self._csa2:
                 assert q is not None and csa2_metadata is not None
                 assert csa2_bounds is not None
+                stage = self._oproj_head_stage()
                 result = csa2_adapter.attention(
                     q,
                     swa_cache,
@@ -2007,9 +2011,13 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     self.compress_ratio,
                     self.scale,
                     non_causal,
+                    stage,
                 )
+                wa_head = None
+                if stage is not None:
+                    result, wa_head = result
                 output.copy_(result)
-                return None
+                return wa_head
             assert records is not None and q is not None
             # The op zeroes the invalid rows itself (in the shared DSpark
             # draft kernel's write-back).
@@ -2506,8 +2514,24 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         self.register_buffer(
             "_oproj_pair_rank", self._chip_pair_rank(self.wo_a.weight), persistent=False
         )
+        first, _ = output_projection.pair_head_columns(
+            csa2_adapter.chip_pair_ids()[1], self.wo_a.weight.shape[1]
+        )
+        self.register_buffer(
+            "_oproj_head_offset",
+            torch.tensor([first], dtype=torch.int32, device=self.wo_a.weight.device),
+            persistent=False,
+        )
         self._oproj_pairs_op = csa2_adapter.build_project_out_pairs()
         self._stage_oproj_head()
+
+    def _oproj_head_stage(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """(wo_a, this core's half's first column) for ``csa2_adapter.attention``
+        to copy the paired output projection's ``wa_head`` while it attends;
+        None without the paired projection."""
+        if self._oproj_pairs_op is None:
+            return None
+        return self.wo_a.weight, self._oproj_head_offset
 
     @staticmethod
     def _chip_pair_rank(weight: torch.Tensor) -> torch.Tensor:
@@ -2633,7 +2657,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 "(TP1, FP8 KV) " + "; ".join(problems)
             )
 
-    def _o_proj(self, output, positions):
+    def _o_proj(self, output, positions, wa_head=None):
         assert output.dtype == torch.bfloat16
         assert output.shape[1:] == (self.n_local_heads, self.head_dim)
         if self._csa2:
@@ -2645,7 +2669,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     self.wo_b.weight,
                     self.wo_b.weight_scale.reshape(1, -1),
                     self._oproj_pair_rank,
-                    self._wo_a_head,
+                    self._wo_a_head if wa_head is None else wa_head,
                 )
             if self._fused_wo_b:
                 return csa2_adapter.project_out(

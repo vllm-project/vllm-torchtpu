@@ -338,7 +338,7 @@ def test_sp_sharded_attention_input_projections_match_tp(monkeypatch, has_source
             q_norm=lambda x: x * 2.0,
             kv_norm=lambda x: x * 3.0,
             _prepare_and_attn_fn=fake_prepare,
-            _o_proj=lambda o, pos: o.reshape(pos.shape[0], -1),
+            _o_proj=lambda o, pos, wa_head=None: o.reshape(pos.shape[0], -1),
             captured=captured,
         )
         attn._run_parallel_input_projections = (

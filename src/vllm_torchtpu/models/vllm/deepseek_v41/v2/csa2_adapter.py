@@ -201,7 +201,7 @@ def _inverse_rope(rope_rows: jax.Array) -> jax.Array:
     return jnp.stack((cos, sin), axis=1)
 
 
-def _attend(
+def _attend_impl(
     q: jax.Array,
     words: jax.Array,
     scales: jax.Array,
@@ -219,6 +219,7 @@ def _attend(
     scale: float,
     non_causal: bool,
     bq: int,
+    stage: dict,
 ) -> jax.Array:
     return csa2(
         q,
@@ -235,10 +236,11 @@ def _attend(
         compress_ratio=ratio,
         scale=scale,
         bq=bq,
+        **stage,
     )
 
 
-def _attend_swa(
+def _attend_swa_impl(
     q: jax.Array,
     raw: jax.Array,
     high: jax.Array | None,
@@ -252,6 +254,7 @@ def _attend_swa(
     scale: float,
     non_causal: bool,
     bq: int,
+    stage: dict,
 ) -> jax.Array:
     """Attention over the SWA window alone: the layers whose compress ratio is 0."""
     return csa2(
@@ -267,10 +270,11 @@ def _attend_swa(
         swa_bounds=bounds if non_causal else None,
         scale=scale,
         bq=bq,
+        **stage,
     )
 
 
-def _gather_attend(
+def _gather_attend_impl(
     q: jax.Array,
     raw: jax.Array,
     high: jax.Array | None,
@@ -293,7 +297,8 @@ def _gather_attend(
     scale: float,
     non_causal: bool,
     bq: int,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    stage: dict,
+) -> tuple[jax.Array, ...]:
     records, counts = prepare_main_records(
         selected,
         pages,
@@ -319,6 +324,7 @@ def _gather_attend(
         scale=scale,
         compress_ratio=ratio,
         deep_gather=envs.TPU_DEEPSEEK_V41_CSA2_DEEP_GATHER,
+        **stage,
     )
     return output, words, scales, counts
 
@@ -781,6 +787,320 @@ def _project_out_pairs(
     return _project_out(output, wa, sa, wb, sb)
 
 
+def _staged_head_shape(wa) -> tuple[int, int]:
+    """[4096, width]: the wo_a columns ``csa2(stage=...)`` copies for the
+    paired output projection's ``wa_head``."""
+    first, last = output_projection.pair_head_columns(
+        0, wa.shape[1], head_groups=output_projection.PAIR_STAGED_GROUPS
+    )
+    return wa.shape[0], last - first
+
+
+def _staged(run, rows: int, wa: jax.Array, offset: jax.Array) -> tuple:
+    """``run(stage)``'s results and the paired output projection's ``wa_head``:
+    copied by the attention kernel at the paired projection's row counts,
+    else zeros the projection does not read (dead, so XLA drops them)."""
+    shape = _staged_head_shape(wa)
+    # Shapes are static only here: the model traces one graph for every
+    # token bucket.
+    if output_projection.pairs_rows(rows):
+        result = run(dict(stage=wa, stage_offset=offset, stage_width=shape[1]))
+        # csa2's output is (attention, head); a gathering op also returns its
+        # gathered KV after the attention.
+        if isinstance(result[0], tuple):
+            (output, head), *rest = result
+            return (output, *rest, head)
+        return result
+    result = run({})
+    head = jnp.zeros(shape, wa.dtype)
+    return (*result, head) if isinstance(result, tuple) else (result, head)
+
+
+def _attend(
+    q: jax.Array,
+    words: jax.Array,
+    scales: jax.Array,
+    raw: jax.Array,
+    high: jax.Array | None,
+    starts: jax.Array,
+    positions: jax.Array,
+    sink: jax.Array,
+    rope_rows: jax.Array,
+    metadata: jax.Array,
+    bounds: jax.Array,
+    counts: jax.Array,
+    page_size: int,
+    ratio: int,
+    scale: float,
+    non_causal: bool,
+    bq: int,
+) -> jax.Array:
+    return _attend_impl(
+        q,
+        words,
+        scales,
+        raw,
+        high,
+        starts,
+        positions,
+        sink,
+        rope_rows,
+        metadata,
+        bounds,
+        counts,
+        page_size,
+        ratio,
+        scale,
+        non_causal,
+        bq,
+        {},
+    )
+
+
+def _attend_staged(
+    q: jax.Array,
+    words: jax.Array,
+    scales: jax.Array,
+    raw: jax.Array,
+    high: jax.Array | None,
+    starts: jax.Array,
+    positions: jax.Array,
+    sink: jax.Array,
+    rope_rows: jax.Array,
+    metadata: jax.Array,
+    bounds: jax.Array,
+    counts: jax.Array,
+    wa: jax.Array,
+    offset: jax.Array,
+    page_size: int,
+    ratio: int,
+    scale: float,
+    non_causal: bool,
+    bq: int,
+) -> tuple[jax.Array, jax.Array]:
+    """``_attend`` that also returns the paired output projection's head."""
+    return _staged(
+        lambda stage: _attend_impl(
+            q,
+            words,
+            scales,
+            raw,
+            high,
+            starts,
+            positions,
+            sink,
+            rope_rows,
+            metadata,
+            bounds,
+            counts,
+            page_size,
+            ratio,
+            scale,
+            non_causal,
+            bq,
+            stage,
+        ),
+        q.shape[0],
+        wa,
+        offset,
+    )
+
+
+def _attend_swa(
+    q: jax.Array,
+    raw: jax.Array,
+    high: jax.Array | None,
+    starts: jax.Array,
+    positions: jax.Array,
+    sink: jax.Array,
+    rope_rows: jax.Array,
+    metadata: jax.Array,
+    bounds: jax.Array,
+    page_size: int,
+    scale: float,
+    non_causal: bool,
+    bq: int,
+) -> jax.Array:
+    """Attention over the SWA window alone: the layers whose compress ratio is 0."""
+    return _attend_swa_impl(
+        q,
+        raw,
+        high,
+        starts,
+        positions,
+        sink,
+        rope_rows,
+        metadata,
+        bounds,
+        page_size,
+        scale,
+        non_causal,
+        bq,
+        {},
+    )
+
+
+def _attend_swa_staged(
+    q: jax.Array,
+    raw: jax.Array,
+    high: jax.Array | None,
+    starts: jax.Array,
+    positions: jax.Array,
+    sink: jax.Array,
+    rope_rows: jax.Array,
+    metadata: jax.Array,
+    bounds: jax.Array,
+    wa: jax.Array,
+    offset: jax.Array,
+    page_size: int,
+    scale: float,
+    non_causal: bool,
+    bq: int,
+) -> tuple[jax.Array, jax.Array]:
+    """``_attend_swa`` that also returns the paired output projection's head."""
+    return _staged(
+        lambda stage: _attend_swa_impl(
+            q,
+            raw,
+            high,
+            starts,
+            positions,
+            sink,
+            rope_rows,
+            metadata,
+            bounds,
+            page_size,
+            scale,
+            non_causal,
+            bq,
+            stage,
+        ),
+        q.shape[0],
+        wa,
+        offset,
+    )
+
+
+def _gather_attend(
+    q: jax.Array,
+    raw: jax.Array,
+    high: jax.Array | None,
+    scales: jax.Array,
+    high_scales: jax.Array | None,
+    selected: jax.Array,
+    pages: jax.Array,
+    main_starts: jax.Array,
+    swa: jax.Array,
+    swa_high: jax.Array | None,
+    starts: jax.Array,
+    positions: jax.Array,
+    sink: jax.Array,
+    rope_rows: jax.Array,
+    metadata: jax.Array,
+    bounds: jax.Array,
+    main_page_size: int,
+    swa_page_size: int,
+    ratio: int,
+    scale: float,
+    non_causal: bool,
+    bq: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    return _gather_attend_impl(
+        q,
+        raw,
+        high,
+        scales,
+        high_scales,
+        selected,
+        pages,
+        main_starts,
+        swa,
+        swa_high,
+        starts,
+        positions,
+        sink,
+        rope_rows,
+        metadata,
+        bounds,
+        main_page_size,
+        swa_page_size,
+        ratio,
+        scale,
+        non_causal,
+        bq,
+        {},
+    )
+
+
+def _gather_attend_staged(
+    q: jax.Array,
+    raw: jax.Array,
+    high: jax.Array | None,
+    scales: jax.Array,
+    high_scales: jax.Array | None,
+    selected: jax.Array,
+    pages: jax.Array,
+    main_starts: jax.Array,
+    swa: jax.Array,
+    swa_high: jax.Array | None,
+    starts: jax.Array,
+    positions: jax.Array,
+    sink: jax.Array,
+    rope_rows: jax.Array,
+    metadata: jax.Array,
+    bounds: jax.Array,
+    wa: jax.Array,
+    offset: jax.Array,
+    main_page_size: int,
+    swa_page_size: int,
+    ratio: int,
+    scale: float,
+    non_causal: bool,
+    bq: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``_gather_attend`` that also returns the paired output projection's head."""
+    return _staged(
+        lambda stage: _gather_attend_impl(
+            q,
+            raw,
+            high,
+            scales,
+            high_scales,
+            selected,
+            pages,
+            main_starts,
+            swa,
+            swa_high,
+            starts,
+            positions,
+            sink,
+            rope_rows,
+            metadata,
+            bounds,
+            main_page_size,
+            swa_page_size,
+            ratio,
+            scale,
+            non_causal,
+            bq,
+            stage,
+        ),
+        q.shape[0],
+        wa,
+        offset,
+    )
+
+
+def _staged_fake(fake, tensor_args: int):
+    def call(*args):
+        result = fake(*args[:tensor_args], *args[tensor_args + 2 :])
+        wa = args[tensor_args]
+        head = wa.new_empty(_staged_head_shape(wa))
+        return (*result, head) if isinstance(result, tuple) else (result, head)
+
+    return call
+
+
 def _manual_bridge(function, mesh, tensor_args, out_specs):
     from jax.sharding import PartitionSpec as P
 
@@ -905,6 +1225,26 @@ def initialize_csa2_ops() -> None:
             (P(),) * 16 + (None,) * 6,
             _fake_gather_attend,
         ),
+        # The three above with the paired output projection's wo_a head
+        # (``_staged``): (wa, offset) after the arrays, one more output.
+        (
+            "attend_staged",
+            _attend_staged,
+            (P(),) * 14 + (None,) * 5,
+            _staged_fake(lambda q, *_: torch.empty_like(q), 12),
+        ),
+        (
+            "attend_swa_staged",
+            _attend_swa_staged,
+            (P(),) * 11 + (None,) * 4,
+            _staged_fake(lambda q, *_: torch.empty_like(q), 9),
+        ),
+        (
+            "gather_attend_staged",
+            _gather_attend_staged,
+            (P(),) * 18 + (None,) * 6,
+            _staged_fake(_fake_gather_attend, 16),
+        ),
         (
             "source_attention",
             _source_attention,
@@ -938,6 +1278,9 @@ def initialize_csa2_ops() -> None:
         "publish_swa_planned_banked_release": 3,
         "gather_attend": 4,
         "source_attention": 5,
+        "attend_staged": 2,
+        "attend_swa_staged": 2,
+        "gather_attend_staged": 5,
     }
     donated = {
         "prepare_publish_swa": (0,),
@@ -1072,14 +1415,28 @@ def attention(
     ratio: int,
     scale: float,
     non_causal: bool,
-) -> torch.Tensor:
+    stage: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """CSA2 attention. With ``stage`` (wo_a and the one-word column offset of
+    this core's half), returns ``(attention, wa_head)``: the paired output
+    projection's weight head, copied into VMEM by the attention kernel."""
     from . import attention_kernels
 
+    def op(name, tensor_args):
+        if stage is None:
+            return _ops[name]
+        staged = _ops[name + "_staged"]
+        return lambda *args: staged(*args[:tensor_args], *stage, *args[tensor_args:])
+
     if not q.shape[0]:
-        return q
+        return (
+            q
+            if stage is None
+            else (q, stage[0].new_zeros(_staged_head_shape(stage[0])))
+        )
     bq = 6 if q.shape[0] <= 384 else 16
     if not records.shape[1]:
-        return _ops["attend_swa"](
+        return op("attend_swa", 9)(
             q,
             swa.raw,
             swa.raw_hi,
@@ -1112,7 +1469,7 @@ def attention(
     layout = ("csa2", page_size)
     gathered = cache.get(main, records, layout) if cache is not None else None
     if gathered is None:
-        output, words, scales, counts = _ops["gather_attend"](
+        output, words, scales, counts, *head = op("gather_attend", 16)(
             q,
             main.raw,
             main.raw_hi,
@@ -1138,10 +1495,10 @@ def attention(
         )
         if cache is not None:
             cache.put(main, records, layout, (words, scales), valid_counts=counts)
-        return output
+        return output if stage is None else (output, *head)
     assert cache is not None and cache.valid_counts is not None
     words, scales = gathered
-    return _ops["attend"](
+    return op("attend", 12)(
         q,
         words,
         scales,

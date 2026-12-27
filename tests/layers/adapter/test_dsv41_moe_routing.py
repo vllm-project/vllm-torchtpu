@@ -307,7 +307,7 @@ def test_forward_sp_sharded_with_indexer_weights(monkeypatch):
         _run_parallel_input_projections=lambda hs: (None, kv_score, indexer_w),
         _split_qkv_and_norm=lambda qk: (qr, "scale", kv),
         _prepare_and_attn_fn=attn_fn_mock,
-        _o_proj=lambda o, pos: o,
+        _o_proj=lambda o, pos, wa_head=None: o,
     )
 
     hidden = torch.randn(num_tokens, 32, dtype=torch.bfloat16)
@@ -338,7 +338,7 @@ def test_forward_sp_sharded_indexer_weights_dtype_mismatch_raises():
         indexer=SimpleNamespace(n_head=4),
         _run_parallel_input_projections=lambda hs: (None, None, indexer_w),
         _split_qkv_and_norm=lambda qk: (qr, None, kv),
-        _o_proj=lambda o, pos: o,
+        _o_proj=lambda o, pos, wa_head=None: o,
     )
     with pytest.raises(AssertionError):
         DeepseekV41Attention.forward(
@@ -375,7 +375,7 @@ def test_forward_sp_sharded_without_indexer_weights(monkeypatch):
         _run_parallel_input_projections=lambda hs: (None, None, None),
         _split_qkv_and_norm=lambda qk: (qr, None, kv),
         _prepare_and_attn_fn=attn_fn_mock,
-        _o_proj=lambda o, pos: o,
+        _o_proj=lambda o, pos, wa_head=None: o,
     )
 
     DeepseekV41Attention.forward(
@@ -404,7 +404,7 @@ def test_forward_sp_sharded_qr_kv_dtype_mismatch_raises():
         q_lora_rank=8,
         _run_parallel_input_projections=lambda hs: (None, None, None),
         _split_qkv_and_norm=lambda qk: (qr, None, kv),
-        _o_proj=lambda o, pos: o,
+        _o_proj=lambda o, pos, wa_head=None: o,
     )
     with pytest.raises(AssertionError):
         DeepseekV41Attention.forward(
@@ -432,7 +432,7 @@ def test_forward_unsharded_bypasses_sp_gathers(monkeypatch):
         _run_parallel_input_projections=lambda hs: (None, None, None),
         _split_qkv_and_norm=lambda qk: (qr, None, kv),
         _prepare_and_attn_fn=attn_fn_mock,
-        _o_proj=lambda o, pos: o,
+        _o_proj=lambda o, pos, wa_head=None: o,
     )
     DeepseekV41Attention.forward(
         self_obj,

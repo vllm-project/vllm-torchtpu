@@ -207,6 +207,7 @@ class ChunkedAttention:
         "scale",
         "compress_ratio",
         "deep_gather",
+        "stage_width",
     ),
 )
 def csa2_pipeline(
@@ -228,7 +229,10 @@ def csa2_pipeline(
     scale: float,
     compress_ratio: int,
     deep_gather: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+    stage: jax.Array | None = None,
+    stage_offset: jax.Array | None = None,
+    stage_width: int = 0,
+) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array, jax.Array]:
     """Return attention and contiguous gathered KV for subsequent layer reuse.
 
     Gather i+1 and attention i have independent inputs. A dependency through
@@ -246,6 +250,9 @@ def csa2_pipeline(
 
     ``deep_gather`` selects the three-slot SparseCore gather
     (``gather_csa2_kv_sc(deep=True)``).
+
+    ``stage``, ``stage_offset`` and ``stage_width`` (``csa2``'s) need a single
+    chunk; the attention is then ``(output, staged)``.
     """
     if chunk_size < 1 or not q.shape[0]:
         raise ValueError("CSA2 pipeline requires nonempty queries and positive chunks")
@@ -272,8 +279,13 @@ def csa2_pipeline(
             compress_ratio=compress_ratio,
             bq=bq,
             stream_metadata=True,
+            stage=stage,
+            stage_offset=stage_offset,
+            stage_width=stage_width,
         )
         return output, gathered_words, gathered_scales
+    if stage is not None:
+        raise ValueError("CSA2 stage needs a single attention chunk")
     pipeline = ChunkedAttention(
         q,
         words,
