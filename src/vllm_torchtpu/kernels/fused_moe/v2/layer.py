@@ -900,6 +900,7 @@ def fused_ep_moe_v2(
                 t_local=t_local,
                 topk=topk,
                 chip_tile_m=capacity if presum_chips else None,
+                wire_hops=wire_hops,
             )
         if sharded_plan:
             routing = build_routing_tables_sharded(

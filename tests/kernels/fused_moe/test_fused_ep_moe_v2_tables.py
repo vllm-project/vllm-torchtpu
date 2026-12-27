@@ -834,25 +834,44 @@ def _relay_lead_oracle(rows, ep, g_local, tile_m):
     ]
 
 
-def _chip_presum_oracle(ids, w, ep, g_local, t_local, tile_m):
+def _run_tiles_oracle(rows_by_dest, ep, g_local, tile_m, wire_hops=None):
+    """(lo, hi) [E, ep]: each (expert, dest) run's tile range on its shard
+    by loops -- visits most rows first, each source's runs from the dest
+    after itself round to itself, with ``wire_hops`` the farthest first."""
+    e_total = ep * g_local
+    run_rows = (rows_by_dest + 1) // 2 * 2  # [dest, E]
+    rows = run_rows.sum(axis=0)
+    key = np.arange(e_total) % g_local - rows * g_local
+    lo = np.zeros((e_total, ep), int)
+    hi = np.zeros((e_total, ep), int)
+    for s in range(ep):
+        tile = 0
+        for e in sorted(range(s * g_local, (s + 1) * g_local), key=lambda e: key[e]):
+            row = 0
+
+            def slot(d, s=s):
+                far = 0 if wire_hops is None else -wire_hops[s][d]
+                return (d == s, far, (d - s - 1) % ep)
+
+            for d in sorted(range(ep), key=slot):
+                lo[e, d] = tile + row // tile_m
+                row += run_rows[d, e]
+                hi[e, d] = tile + -(-row // tile_m)
+            tile += -(-rows[e] // tile_m)
+    return lo, hi
+
+
+def _chip_presum_oracle(ids, w, ep, g_local, t_local, tile_m, wire_hops=None):
     """`host.presum_absorbed(chip_tile_m=...)`'s chip step by loops: of a
     token's two per-shard representatives on a chip it is owned off, the one
-    whose visit ends its adder's lead or more tiles before the other's starts
-    is relayed to it."""
+    whose run ends its adder's lead or more tiles before the other's run
+    starts is relayed to it."""
     T, K = ids.shape
     e_total = ep * g_local
     owner = np.arange(T) // t_local
     rows_by_dest, absorbed, absorber = _presum_oracle(ids, w, ep, g_local, t_local)
     rows = ((rows_by_dest + 1) // 2 * 2).sum(axis=0)
-    tiles = -(-rows // tile_m)
-    key = np.arange(e_total) % g_local - rows * g_local
-    start = np.zeros(e_total, int)
-    for s in range(ep):
-        acc = 0
-        for e in sorted(range(s * g_local, (s + 1) * g_local), key=lambda e: key[e]):
-            start[e] = acc
-            acc += tiles[e]
-    end = start + tiles
+    lo, hi = _run_tiles_oracle(rows_by_dest, ep, g_local, tile_m, wire_hops)
     leads = _relay_lead_oracle(rows, ep, g_local, tile_m)
     relayed = np.zeros((T, K), bool)
     for t in range(T):
@@ -866,18 +885,34 @@ def _chip_presum_oracle(ids, w, ep, g_local, t_local, tile_m):
             q = reps.get(s ^ 1)
             off_chip = s // 2 != owner[t] // 2
             lead = leads[s ^ 1]
-            if off_chip and q is not None and start[ids[t, q]] >= end[ids[t, k]] + lead:
+            o = owner[t]
+            if (
+                off_chip
+                and q is not None
+                and lo[ids[t, q], o] >= hi[ids[t, k], o] + lead
+            ):
                 relayed[t, k], absorber[t, k] = True, q
-    return rows_by_dest, absorbed | relayed, absorber, relayed, start, end
+    return rows_by_dest, absorbed | relayed, absorber, relayed, lo, hi
 
 
+# Shards 2c, 2c + 1 share chip c; chips sit on a 2x2 ring.
+_RING = ((0, 0), (1, 0), (1, 1), (0, 1))
+_RING_HOPS = tuple(
+    tuple(
+        sum(abs(a - b) for a, b in zip(_RING[i // 2], _RING[j // 2])) for j in range(8)
+    )
+    for i in range(8)
+)
+
+
+@pytest.mark.parametrize("wire_hops", [None, _RING_HOPS], ids=["rotation", "hops"])
 @pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
-def test_chip_presum_returns_every_pick_once(skew):
+def test_chip_presum_returns_every_pick_once(skew, wire_hops):
     """Pre-summed across a chip's two cores: the flags match the loop oracle;
     replaying the lists (local adds, relays to the sibling, sibling adds,
     pushes, the owner's combine) returns every token's weighted sum of its
     picks' rows; every relayed row is waited for at a tile index past the
-    one it is sent from; and the per-visit relay counts are what is sent."""
+    one it is sent from; and the per-run relay counts are what is sent."""
     ep, g_local, t_local, K, tile_m = 8, 4, 64, 4, 32
     e_total, T = ep * g_local, ep * t_local
     rng = np.random.default_rng(23 + skew)
@@ -888,8 +923,8 @@ def test_chip_presum_returns_every_pick_once(skew):
     w = rng.uniform(0.1, 1.0, (T, K)).astype(np.float64)
     ids[3], w[3] = e_total, 0.0
     w[9, 2] = 0.0
-    rows_by_dest, want_abs, want_absorber, want_rel, start, end = _chip_presum_oracle(
-        ids, w, ep, g_local, t_local, tile_m
+    rows_by_dest, want_abs, want_absorber, want_rel, lo, hi = _chip_presum_oracle(
+        ids, w, ep, g_local, t_local, tile_m, wire_hops
     )
     aligned = ((rows_by_dest + 1) // 2 * 2).sum(axis=0)
     leads = _relay_lead_oracle(aligned, ep, g_local, tile_m)
@@ -907,6 +942,7 @@ def test_chip_presum_returns_every_pick_once(skew):
         t_local=t_local,
         topk=K,
         chip_tile_m=tile_m,
+        wire_hops=wire_hops,
     )
     absorbed = np.asarray(absorbed).reshape(T, K)
     rel = np.asarray(relayed).reshape(T, K)
@@ -922,7 +958,7 @@ def test_chip_presum_returns_every_pick_once(skew):
     H = 8
     out = rng.standard_normal((T, K, H))  # each pick's FFN row
     contrib = {}  # (shard, contrib row) -> the pick committed there
-    lists, slabs, sent_by_visit, waits, relay_sends = {}, {}, {}, {}, {}
+    lists, slabs, sent_by_tile, waits, relay_sends, tile_of = {}, {}, {}, {}, {}, {}
     for me in range(ep):
         local = blocks[me * t_local * K // block : (me + 1) * t_local * K // block]
         gathered = host.GatheredPairs(
@@ -945,6 +981,7 @@ def test_chip_presum_returns_every_pick_once(skew):
             block=block,
             tile_m=tile_m,
             shard_stride=stride,
+            wire_hops=wire_hops,
         )
         transport = host.shard_transport_tables_in_blocks(r, me, e_total=e_total, ep=ep)
         rows, slab_base = host.shard_expert_slabs(r, me, e_total=e_total, ep=ep)
@@ -966,6 +1003,7 @@ def test_chip_presum_returns_every_pick_once(skew):
             shard_stride=stride,
             relayed=relayed,
             tile_m=tile_m,
+            wire_hops=wire_hops,
         )
         tables = host.absorb_list_entries(slots, values, stride, relay_rows=T)
         _, _, scattered = host.shard_slab_scatter(
@@ -1002,13 +1040,30 @@ def test_chip_presum_returns_every_pick_once(skew):
             for t, k in zip(*np.nonzero(mine & rel))
         )
         assert counts[1] == len(sends)
-        # Each relay goes out on the semaphore of the visit whose slab rows
-        # hold it: what the sibling waits for per visit (checked below).
+        # Each relay goes out on the semaphore of the tile whose slab rows
+        # hold it: what the sibling waits for per tile (checked below).
         r_rows = rwords.view(np.uint32)[: counts[1]] & 0xFFFF
         r_expert = np.searchsorted(slab_base, r_rows, side="right") - 1
         assert (r_rows < slab_base[r_expert] + rows_np[r_expert]).all()
-        sent_by_visit[me] = np.bincount(visit_rank[r_expert], minlength=g_local)
-        waits[me] = counts[2 + g_local :]
+        n_tiles = host.relay_wait_tiles(stride, tile_m, g_local)
+        visit_start = np.cumsum(-(-rows_np // tile_m)[np.argsort(visit_rank)])
+        visit_start = np.concatenate([[0], visit_start])[visit_rank]
+
+        def tile_of_row(row, expert, start=visit_start, base=slab_base):
+            return start[expert] + (row - base[expert]) // tile_m
+
+        r_tile = tile_of_row(r_rows, r_expert)
+        sent_by_tile[me] = np.bincount(r_tile, minlength=n_tiles)
+        assert len(counts) == 4 + n_tiles
+        sib = me ^ 1
+        sib_rows = aligned[sib * g_local : (sib + 1) * g_local]
+        assert counts[2] == leads[me]
+        assert counts[3] == (-(-sib_rows // tile_m)).sum()
+        waits[me] = counts[4:]
+        tile_of[me] = {
+            (t, k): tile_of_row(slab[t, k], ids[t, k] - me * g_local)
+            for t, k in zip(*np.nonzero(mine))
+        }
         for i, (_, row, t, k) in enumerate(sends):
             assert rwords.view(np.uint32)[i] == row | (crow[t, k] << 16)
         relay_sends[me] = [(t, k) for _, _, t, k in sends]
@@ -1030,31 +1085,30 @@ def test_chip_presum_returns_every_pick_once(skew):
         order = visit_rank[a_expert] * (1 << 16) + a_rows
         assert (np.diff(order) >= 0).all()
         _assert_tile_entries(a_rows, slab_base, rows_np, tile_m, K)
-        # The sibling's visits, in its visit order: where each ends and what
-        # it relays here.
-        sib = me ^ 1
-        sib_experts = sorted(
-            range(sib * g_local, (sib + 1) * g_local), key=lambda e: start[e]
-        )
-        sib_experts = [e for e in sib_experts if end[e] > start[e]]
-        for u, e in enumerate(sib_experts):
-            assert counts[2 + u] == end[e] + leads[me]
-            assert counts[2 + g_local + u] == (rel & (ids == e)).sum()
-        assert (counts[2 + len(sib_experts) : 2 + g_local] >= end.max()).all()
+        # The kernel reads no entry in the call's first tile (its list copy
+        # may still be landing there).
+        assert (tile_of_row(a_rows, a_expert) >= 1).all()
         # Every entry's absorber is on this shard, a relayed one's pick is
-        # waited for at its absorber's visit head, past the tile it is sent
-        # from.
+        # waited for at its absorber's run, past the tile it is sent from.
         for t, k in zip(*np.nonzero(absorbed)):
             kb = absorber[t, k]
             if ids[t, kb] // g_local != me:
                 continue
             if rel[t, k]:
-                assert start[ids[t, kb]] >= end[ids[t, k]] + leads[me]
+                o = owner[t]
+                assert lo[ids[t, kb], o] >= hi[ids[t, k], o] + leads[me]
         for t, k in zip(*np.nonzero(mine)):
             contrib[me, int(crow[t, k])] = (t, k)
 
     for me in range(ep):
-        np.testing.assert_array_equal(sent_by_visit[me], waits[me ^ 1])
+        np.testing.assert_array_equal(sent_by_tile[me], waits[me ^ 1])
+        # A relayed row's tile is waited for (`lead` tiles behind its send,
+        # one more for the send that waits on the next tile's commits) by the
+        # tile its adder adds it in.
+        for (t, k), ts in tile_of[me].items():
+            if rel[t, k]:
+                ta = tile_of[me ^ 1][t, absorber[t, k]]
+                assert ts + 1 + leads[me ^ 1] <= ta, (me, t, k, ts, ta)
     # Replay: local adds, then relays, then the sibling's adds; push the rest.
     final = out.copy()
     for stage in ("local", "relay"):
