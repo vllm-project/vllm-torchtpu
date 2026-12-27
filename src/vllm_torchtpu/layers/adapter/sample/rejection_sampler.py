@@ -322,6 +322,42 @@ class RejectionSampler:
             apply_top_p,
         )
 
+    def forward_precomputed(
+        self,
+        *,
+        sampled_tokens: torch.Tensor,
+        draft_probs: torch.Tensor,
+        recovered_tokens: torch.Tensor,
+        greedy_tokens: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        num_draft_tokens: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        max_draft_tokens: int,
+        temperatures: torch.Tensor,
+        accept_u: torch.Tensor,
+    ) -> torch.Tensor:
+        """Non-greedy verification from per-row precomputed tokens and probs."""
+        return _precomputed_rejection_sample(
+            sampled_tokens,
+            draft_probs,
+            recovered_tokens,
+            greedy_tokens,
+            bonus_logits_indices,
+            target_logits_indices,
+            draft_token_ids,
+            num_draft_tokens,
+            segment_ids,
+            group_indices,
+            max_draft_tokens,
+            temperatures,
+            accept_u,
+            self.synthetic_conditional_rates,
+            self.synthetic_mode,
+        )
+
 
 def _get_segment_info(num_draft_tokens: torch.Tensor, total_tokens: int):
     """Helper to create segment IDs and per-segment indices."""
@@ -919,6 +955,64 @@ def _random_rejection_sample_fused_logits(
         accepted,
         recovered_token_ids,
         draft_token_ids,
+        num_draft_tokens,
+        bonus_token_ids,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+    )
+
+
+@helper_compile("precomputed_rejection_sample")
+def _precomputed_rejection_sample(
+    sampled_tokens: torch.Tensor,
+    draft_probs: torch.Tensor,
+    recovered_tokens: torch.Tensor,
+    greedy_tokens: torch.Tensor,
+    bonus_logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    req_temperatures: torch.Tensor,
+    accept_u: torch.Tensor,
+    synthetic_conditional_rates: torch.Tensor | None,
+    synthetic_mode: bool,
+) -> torch.Tensor:
+    """Assembles rejection output from per-row precomputed samples & probs."""
+    batch_size = num_draft_tokens.shape[0]
+    target_idx_i64 = target_logits_indices.to(torch.int64)
+    bonus_idx_i64 = bonus_logits_indices.to(torch.int64)
+    bonus_token_ids = sampled_tokens[bonus_idx_i64].to(torch.int32)
+    target_draft_probs = draft_probs[target_idx_i64]
+    recovered_token_ids = recovered_tokens[target_idx_i64].to(torch.int32)
+    target_greedy = greedy_tokens[target_idx_i64].to(torch.int32)
+
+    draft_i64 = draft_token_ids.to(torch.int64)
+    valid_draft = draft_i64 >= 0
+    safe_seg = segment_ids.clamp(min=0, max=batch_size - 1)
+    slot_temps = req_temperatures[safe_seg].squeeze(-1)
+    is_greedy = slot_temps <= SAMPLING_EPS
+    if synthetic_mode:
+        if synthetic_conditional_rates is None:
+            raise ValueError(
+                "synthetic rejection sampling requires synthetic_conditional_rates"
+            )
+        conditional_rates = synthetic_conditional_rates[group_indices.to(torch.int64)]
+        accepted = accept_u < conditional_rates
+    else:
+        accepted = torch.where(
+            is_greedy,
+            draft_i64 == target_greedy.to(torch.int64),
+            accept_u < target_draft_probs,
+        )
+    accepted = accepted & valid_draft
+    return _assemble_rejection_tokens(
+        accepted,
+        recovered_token_ids,
+        draft_i64,
         num_draft_tokens,
         bonus_token_ids,
         segment_ids,
