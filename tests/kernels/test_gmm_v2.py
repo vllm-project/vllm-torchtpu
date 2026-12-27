@@ -31,6 +31,7 @@ from vllm.model_executor.layers.activation import SwigluStepAndMul
 
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     Dimensions,
+    GmmConfigs,
     InputConfigs,
     TileSizes,
     apply_act_fn,
@@ -39,6 +40,7 @@ from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     interleave_lane,
     silu_and_mul_bf16,
     situ_and_mul,
+    streamed_one_step_chunks,
 )
 
 _GroupConfig = collections.namedtuple(
@@ -143,6 +145,121 @@ def test_calculate_tiling_splits_a_one_step_problem_in_two(
     )
     tiles = calculate_tiling(dims, lhs, rhs, int(64 * 1024 * 1024 * 0.9))
     assert (tiles.tile_m, tiles.tile_k, tiles.tile_n) == (64, tile_k, tile_n)
+
+
+def _fp8_block_configs(
+    size_m,
+    size_k,
+    size_n,
+    *,
+    quantize_lhs=True,
+    size_group=1,
+    size_lhs_group=1,
+    fuse_act=None,
+):
+    lhs = InputConfigs(
+        quant_dtype=jnp.float8_e4m3fn if quantize_lhs else None,
+        quant_block_size=512,
+        dtype=jnp.bfloat16,
+    )
+    rhs = InputConfigs(
+        quant_dtype=jnp.float8_e4m3fn,
+        quant_block_size=512,
+        dtype=jnp.float8_e4m3fn,
+        has_scale=True,
+    )
+    dims = Dimensions(
+        size_m=size_m,
+        size_k=size_k,
+        size_n=size_n,
+        size_group=size_group,
+        size_lhs_group=size_lhs_group,
+        size_lhs_sublane=min(16, size_m),
+    )
+    return GmmConfigs(
+        tiles=TileSizes(
+            tile_m=size_m, tile_k=size_k, tile_n=size_n, bucket_base=size_m
+        ),
+        dims=dims,
+        lhs_cfgs=lhs,
+        rhs_cfgs=rhs,
+        out_dtype=jnp.dtype(jnp.bfloat16),
+        acc_dtype=jnp.dtype(jnp.bfloat16),
+        zero_init=True,
+        fuse_act=fuse_act,
+    )
+
+
+@pytest.mark.parametrize(
+    "cfg_kwargs, chunks",
+    [
+        # Attention qkv and o_proj at the decode buckets.
+        (dict(size_m=64, size_k=8192, size_n=1536), (256,) * 6),
+        (dict(size_m=128, size_k=8192, size_n=1536), (256,) * 6),
+        (dict(size_m=64, size_k=512, size_n=8192), (2048,) * 4),
+        (dict(size_m=16, size_k=512, size_n=8192), (2048,) * 4),
+        # Past the decode buckets, other shapes, and other kernel modes keep
+        # the pipelined kernel.
+        (dict(size_m=256, size_k=8192, size_n=1536), None),
+        (dict(size_m=64, size_k=8192, size_n=1408), None),
+        (dict(size_m=64, size_k=8192, size_n=1536, quantize_lhs=False), None),
+        (dict(size_m=64, size_k=8192, size_n=1536, fuse_act="silu"), None),
+        (
+            dict(size_m=64, size_k=8192, size_n=1536, size_group=2, size_lhs_group=2),
+            None,
+        ),
+        (dict(size_m=64, size_k=8192, size_n=1536, size_lhs_group=2), None),
+    ],
+)
+def test_streamed_one_step_chunks(monkeypatch, cfg_kwargs, chunks):
+    import vllm_torchtpu.kernels.megablox.gmm_v2 as gmm_v2_mod
+
+    info = SimpleNamespace(mxu_column_size=256, num_lanes=128)
+    monkeypatch.setattr(gmm_v2_mod.pltpu, "get_tpu_info", lambda: info)
+    cfgs = _fp8_block_configs(**cfg_kwargs)
+    assert streamed_one_step_chunks(cfgs) == chunks
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize(
+    "size_k, size_n, tile_n", [(8192, 1536, 768), (512, 8192, 4096)]
+)
+@pytest.mark.parametrize(
+    "size_m, group_size", [(64, 64), (128, 128), (64, 40), (24, 24)]
+)
+def test_streamed_one_step_is_bit_identical_to_pipelined(
+    size_k, size_n, tile_n, size_m, group_size
+):
+    """The streamed path computes the pipelined kernel's arithmetic exactly."""
+    _require_tpu()
+
+    k_lhs, k_rhs, k_scale = jax.random.split(jax.random.key(0), 3)
+    lhs = jax.random.normal(k_lhs, (size_m, size_k), jnp.float32).astype(jnp.bfloat16)
+    rhs = jax.random.uniform(k_rhs, (1, size_k, size_n), jnp.float32, -448, 448)
+    rhs = rhs.astype(jnp.float8_e4m3fn)
+    rhs_scale = jax.random.uniform(
+        k_scale, (1, size_k // 512, 1, size_n), jnp.float32, 1e-4, 1e-3
+    )
+    group_sizes = jnp.array([group_size], dtype=jnp.int32)
+    group_offset = jnp.array([0], dtype=jnp.int32)
+    kwargs = dict(
+        rhs_scale=rhs_scale,
+        group_offset=group_offset,
+        preferred_element_type=jnp.bfloat16,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+    )
+    padded_m = -(-size_m // 16) * 16
+    pipelined_tiles = TileSizes(
+        tile_m=padded_m, tile_k=size_k, tile_n=tile_n, bucket_base=padded_m
+    )
+
+    streamed = gmm_v2(lhs, rhs, group_sizes, **kwargs)
+    pipelined = gmm_v2(lhs, rhs, group_sizes, tile_info=pipelined_tiles, **kwargs)
+
+    np.testing.assert_array_equal(
+        np.asarray(streamed).view(np.uint16), np.asarray(pipelined).view(np.uint16)
+    )
 
 
 @pytest.mark.parametrize("linear_beta", [None, 25.0])

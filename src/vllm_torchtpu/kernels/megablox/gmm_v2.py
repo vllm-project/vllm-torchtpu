@@ -1019,6 +1019,203 @@ def kernel_main(
         zero_out_end(out_ref, cast(jax.Array, semaphore_ref), zero_size, dims=cfgs.dims)
 
 
+# One-step decode problems with the weight streamed in column chunks.
+#
+# A problem that fits in one grid step waits for a whole weight tile before
+# its first MXU push. This path copies the weight with one DMA per column
+# chunk, all in flight from the start, and computes each chunk as it lands.
+# The first chunk goes at DMA priority 0 and the rest at priority 1, so the
+# first chunk is not slowed by sharing the bandwidth with the others. Every
+# 256-wide column block is computed with the same quantized arithmetic as
+# `inner_kernel` (`quantize_lhs_block`, `quantized_block_product`, the bf16
+# sum over K blocks in order), so the output is bit-identical to the
+# pipelined kernel's.
+#
+# (size_k, size_n) -> the column widths of the weight chunks, in DMA order.
+# Measured on tpu7x with FP8 [1, 512]-block weights (one group, quantized
+# lhs), pipelined -> streamed, median of 3, at 16 / 64 / 128 rows:
+#   k=8192 n=1536: 6.50 -> 6.02 us, 6.86 -> 6.41 us, 7.53 -> 6.96 us
+#   k=512 n=8192:  3.69 -> 3.39 us, 3.88 -> 3.58 us, 4.33 -> 3.86 us
+# Even chunks of 512 or 768 columns, and gmm_v2's own tile_n choices, were
+# slower; so was keeping only 2-3 chunk DMAs in flight. Other shapes keep the
+# pipelined kernel.
+_STREAMED_ONE_STEP_CHUNKS: dict[tuple[int, int], tuple[int, ...]] = {
+    (8192, 1536): (256,) * 6,
+    (512, 8192): (2048,) * 4,
+}
+_STREAMED_ONE_STEP_MAX_ROWS = 128
+
+
+def streamed_one_step_chunks(cfgs: GmmConfigs) -> tuple[int, ...] | None:
+    """Column chunk widths when `cfgs` runs on the streamed path, else None."""
+    dims, lhs_cfgs, rhs_cfgs = cfgs.dims, cfgs.lhs_cfgs, cfgs.rhs_cfgs
+    if not (
+        dims.size_group == 1
+        and dims.size_lhs_group == 1
+        and dims.size_m <= _STREAMED_ONE_STEP_MAX_ROWS
+        and cfgs.fuse_act is None
+        and lhs_cfgs.dtype == jnp.bfloat16
+        and rhs_cfgs.dtype == jnp.float8_e4m3fn
+        and lhs_cfgs.should_quantize
+        and rhs_cfgs.should_dequantize_after_matmul
+        and not (rhs_cfgs.has_bias or rhs_cfgs.has_global_scale)
+        and not (rhs_cfgs.has_compact_scale or rhs_cfgs.should_unpack)
+        and rhs_cfgs.quant_block_size == lhs_cfgs.quant_block_size
+    ):
+        return None
+    return _STREAMED_ONE_STEP_CHUNKS.get((dims.size_k, dims.size_n))
+
+
+def streamed_one_step_kernel(
+    # In
+    group_sizes_ref: jax.Array,  # SMEM int32[1]
+    group_offset_ref: jax.Array,  # SMEM int32[1]
+    lhs_hbm: jax.Array,  # [size_m, size_k]
+    rhs_hbm: jax.Array,  # [1, size_k, size_n]
+    scale_hbm: jax.Array,  # f32[1, num_blocks, 1, size_n]
+    # Out
+    out_hbm: jax.Array,  # [size_m, size_n]
+    # Scratch
+    lhs_vmem: jax.Array,  # [size_m, size_k]
+    rhs_vmem: jax.Array,  # [num_chunks, size_k, max chunk width]
+    scale_vmem: jax.Array,  # f32[num_chunks, num_blocks, 1, max chunk width]
+    out_vmem: jax.Array,  # [size_m, size_n]
+    sems: jax.Array,  # DMA[3, num_chunks]: weight, scale, output chunks
+    lhs_sem: jax.Array,  # DMA[1]
+    *,
+    cfgs: GmmConfigs,
+    chunks: tuple[int, ...],
+):
+    dims = cfgs.dims
+    size_m, size_k = dims.size_m, dims.size_k
+    qbs = cfgs.rhs_cfgs.quant_block_size
+    mxu_size = pltpu.get_tpu_info().mxu_column_size
+    starts = [sum(chunks[:j]) for j in range(len(chunks))]
+
+    def rhs_copy(j):
+        n0, width = starts[j], chunks[j]
+        return pltpu.make_async_copy(
+            rhs_hbm.at[0, :, pl.ds(n0, width)],
+            rhs_vmem.at[j, :, pl.ds(0, width)],
+            sems.at[0, j],
+        )
+
+    def scale_copy(j):
+        n0, width = starts[j], chunks[j]
+        return pltpu.make_async_copy(
+            scale_hbm.at[0, :, :, pl.ds(n0, width)],
+            scale_vmem.at[j, :, :, pl.ds(0, width)],
+            sems.at[1, j],
+        )
+
+    def out_copy(j):
+        n0, width = starts[j], chunks[j]
+        return pltpu.make_async_copy(
+            out_vmem.at[:, pl.ds(n0, width)],
+            out_hbm.at[:, pl.ds(n0, width)],
+            sems.at[2, j],
+        )
+
+    lhs_copy = pltpu.make_async_copy(lhs_hbm, lhs_vmem, lhs_sem.at[0])
+    lhs_copy.start()
+    for j in range(len(chunks)):
+        scale_copy(j).start()
+    for j in range(len(chunks)):
+        rhs_copy(j).start(priority=0 if j == 0 else 1)
+
+    # The lhs is quantized once, while the weight streams in.
+    lhs_copy.wait()
+    lhs = lhs_vmem[...]
+    q_dtype = cast(jnp.dtype, cfgs.lhs_cfgs.quant_dtype)
+    lhs_blocks = [
+        quantize_lhs_block(lhs[:, start_k : start_k + qbs], q_dtype)
+        for start_k in range(0, size_k, qbs)
+    ]
+
+    group_size = jnp.where(group_offset_ref[0] == 0, group_sizes_ref[0], 0)
+    rows = lax.broadcasted_iota(jnp.int32, (size_m, 1), 0)
+    for j, width in enumerate(chunks):
+        n0 = starts[j]
+        scale_copy(j).wait()
+        rhs_copy(j).wait()
+        scale = scale_vmem[j, :, pl.ds(0, size_m, 0), pl.ds(0, width)]
+        acc_list = []
+        for start_n in range(0, width, mxu_size):
+            col_size = min(width - start_n, mxu_size)
+            acc_n = jnp.zeros((size_m, col_size), dtype=cfgs.acc_dtype)
+            for b_id, (block_lhs_q, block_scale) in enumerate(lhs_blocks):
+                block_rhs = rhs_vmem[
+                    j, pl.ds(b_id * qbs, qbs), pl.ds(start_n, col_size)
+                ]
+                block_acc = quantized_block_product(
+                    block_lhs_q, block_scale, block_rhs, cfgs.acc_dtype
+                )
+                block_acc *= scale[b_id, :, start_n : start_n + col_size].astype(
+                    cfgs.acc_dtype
+                )
+                acc_n += block_acc
+            acc_list.append(acc_n)
+        acc = jnp.concatenate(acc_list, axis=1)
+        # Every row is computed: unlike inner_kernel's row buckets, a group
+        # smaller than size_m costs the full MXU work (the linear layers this
+        # path serves pass group_size == size_m).
+        acc = jnp.where(rows < group_size, acc, 0)
+        out_vmem[:, pl.ds(n0, width)] = acc.astype(out_vmem.dtype)
+        # inner_kernel adds its zero partial output to the first sublane block
+        # (-0.0 becomes +0.0 there); match it bit for bit.
+        sub = dims.size_lhs_sublane
+        out_vmem[pl.ds(0, sub), pl.ds(n0, width)] += jnp.zeros(
+            (sub, width), out_vmem.dtype
+        )
+        out_copy(j).start()
+    for j in range(len(chunks)):
+        out_copy(j).wait()
+
+
+def streamed_one_step(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    rhs_scale: jax.Array,
+    group_sizes: jax.Array,
+    group_offset: jax.Array,
+    *,
+    cfgs: GmmConfigs,
+    chunks: tuple[int, ...],
+    vmem_limit_bytes: int,
+) -> jax.Array:
+    """Runs `cfgs` (a one-group, one-step problem) on the streamed kernel."""
+    dims = cfgs.dims
+    num_blocks = rhs_scale.shape[1]
+    max_width = max(chunks)
+    return pl.pallas_call(
+        functools.partial(streamed_one_step_kernel, cfgs=cfgs, chunks=chunks),
+        out_shape=jax.ShapeDtypeStruct((dims.size_m, dims.size_n), cfgs.out_dtype),
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+        ],
+        out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+        scratch_shapes=[
+            pltpu.VMEM((dims.size_m, dims.size_k), lhs.dtype),
+            pltpu.VMEM((len(chunks), dims.size_k, max_width), rhs.dtype),
+            pltpu.VMEM((len(chunks), num_blocks, 1, max_width), jnp.float32),
+            pltpu.VMEM((dims.size_m, dims.size_n), cfgs.out_dtype),
+            pltpu.SemaphoreType.DMA((3, len(chunks))),
+            pltpu.SemaphoreType.DMA((1,)),
+        ],
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=vmem_limit_bytes),
+        name=(
+            f"gmm_v2-g_1-m_{dims.size_m}-k_{dims.size_k}-act_None-n_{dims.size_n}"
+            f"-streamed_{'_'.join(map(str, chunks))}"
+        ),
+        cost_estimate=get_cost_estimate(cfgs),
+        metadata=get_metadata(cfgs),
+    )(group_sizes, group_offset, lhs, rhs, rhs_scale)
+
+
 # VMEM the tile estimate leaves free when tile_m grows past one bucket: it
 # does not count the zero-initialization buffer or the compiler's own scratch.
 # Without it, [k=8192, n=1408] FP8 block-scale tiles grown to tile_m=512
@@ -1582,6 +1779,22 @@ def gmm_v2(
     if rhs_bias is not None:
         rhs_bias = rhs_bias.astype(jnp.float32)
         rhs_bias_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+
+    chunks = None
+    if tile_info is calculate_tiling:
+        chunks = streamed_one_step_chunks(cfgs)
+    if chunks is not None:
+        assert rhs_scale is not None
+        return streamed_one_step(
+            lhs,
+            rhs,
+            rhs_scale,
+            group_sizes,
+            group_offset,
+            cfgs=cfgs,
+            chunks=chunks,
+            vmem_limit_bytes=vmem_limit_bytes,
+        )[:size_m]
 
     # Initialize scratch shapes.
     max_num_gm = dims.size_group + pl.cdiv(dims.size_m, tiles.tile_m) - 1
