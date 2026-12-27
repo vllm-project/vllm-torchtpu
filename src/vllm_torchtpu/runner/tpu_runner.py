@@ -2077,6 +2077,10 @@ class TPUModelRunner(GPUModelRunner):
             )
 
             arm_attend_merge(self._async_drafter.draft_model)
+        if envs.TPU_DSPARK_MARKOV_KERNEL_FAST and self._is_async_drafter:
+            arm_fast = getattr(self._async_drafter.draft_model, "arm_fast_markov", None)
+            if arm_fast is not None:
+                arm_fast()
 
     def get_kv_prewarm_shapes(self) -> list[int]:
         return self.kv_cache_manager.get_kv_prewarm_shapes()
