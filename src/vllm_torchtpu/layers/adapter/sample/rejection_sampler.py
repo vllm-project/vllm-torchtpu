@@ -83,6 +83,8 @@ class RejectionSampler:
         target_argmax: torch.Tensor | None = None,
         apply_topk_topp: bool = True,
         draft_probs: torch.Tensor | None = None,
+        apply_top_k: bool = True,
+        apply_top_p: bool = True,
     ) -> torch.Tensor:
         return self.forward(
             draft_token_ids=draft_token_ids,
@@ -102,6 +104,8 @@ class RejectionSampler:
             target_argmax=target_argmax,
             apply_topk_topp=apply_topk_topp,
             draft_probs=draft_probs,
+            apply_top_k=apply_top_k,
+            apply_top_p=apply_top_p,
         )
 
     def forward(
@@ -123,6 +127,8 @@ class RejectionSampler:
         target_argmax: torch.Tensor | None = None,
         apply_topk_topp: bool = True,
         draft_probs: torch.Tensor | None = None,
+        apply_top_k: bool = True,
+        apply_top_p: bool = True,
     ) -> torch.Tensor:
         """Performs rejection sampling for speculative decoding.
 
@@ -148,14 +154,14 @@ class RejectionSampler:
             the full vocab. See `apply_top_k_top_p_candidates`.
           target_argmax: The target's greedy token per row, standing in for
             target_logits on the greedy path (TPU_GREEDY_TOP_TOKENS).
-          apply_topk_topp: False skips `apply_top_k_top_p` on the non-greedy
-            path. The caller passes False only when no request sets top-k or
-            top-p, where the two 32-step bisections over the vocabulary are
-            the identity (7.5 ms per 512 rows on Flash). A separate graph.
+          apply_topk_topp: False skips both top-k and top-p on the non-greedy
+            path. Kept for callers that pass the combined switch.
           draft_probs: float32 distribution each draft token was sampled
             from (probabilistic drafting), shaped like target_logits. None
             treats the draft as one-hot (greedy drafting). Used by the
             non-greedy path; the greedy and synthetic decisions ignore it.
+          apply_top_k: False skips the top-k bisection (when ``no_top_k``).
+          apply_top_p: False skips the top-p bisection (when ``no_top_p``).
 
         Returns:
           A tensor of shape [batch_size, max_draft_tokens + 1] containing the
@@ -193,6 +199,8 @@ class RejectionSampler:
                     "Synthetic rejection sampling ignores draft_probs for the "
                     "accept decision."
                 )
+            eff_top_k = apply_topk_topp and apply_top_k
+            eff_top_p = apply_topk_topp and apply_top_p
             return _random_rejection_sample_with_segment(
                 draft_token_ids,
                 target_logits,
@@ -209,7 +217,8 @@ class RejectionSampler:
                 self.synthetic_conditional_rates,
                 self.synthetic_mode,
                 topk_candidates,
-                apply_topk_topp,
+                eff_top_k,
+                eff_top_p,
                 draft_probs,
             )
         if draft_probs is not None:
@@ -491,7 +500,8 @@ def _random_rejection_sample_with_segment(
     synthetic_conditional_rates: torch.Tensor | None,
     synthetic_mode: bool,
     topk_candidates: int = 0,
-    apply_topk_topp: bool = True,
+    apply_top_k: bool = True,
+    apply_top_p: bool = True,
     draft_probs: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Vectorized non-greedy speculative decoding validation in Torch.
@@ -518,8 +528,15 @@ def _random_rejection_sample_with_segment(
     scaled_logits = target_logits.to(torch.float32) / (
         temperatures.to(torch.float32) + TEMPERATURE_EPS
     )
-    if apply_topk_topp:
-        masked_logits = apply_top_k_top_p(scaled_logits, top_k, top_p, topk_candidates)
+    if apply_top_k or apply_top_p:
+        masked_logits = apply_top_k_top_p(
+            scaled_logits,
+            top_k,
+            top_p,
+            topk_candidates,
+            apply_top_k=apply_top_k,
+            apply_top_p=apply_top_p,
+        )
     else:
         masked_logits = scaled_logits
     target_probs = torch.softmax(masked_logits, dim=-1)

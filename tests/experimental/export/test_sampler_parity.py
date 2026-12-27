@@ -30,9 +30,16 @@ def _runner_sample(*args, **kwargs):
 
 
 @pytest.mark.parametrize(
-    "all_greedy,apply_topk_topp", [(False, True), (False, False), (True, True)]
+    "all_greedy,apply_top_k,apply_top_p",
+    [
+        (False, True, True),
+        (False, False, True),
+        (False, True, False),
+        (False, False, False),
+        (True, True, True),
+    ],
 )
-def test_exporter_sampler_matches_the_tpu_runner(all_greedy, apply_topk_topp):
+def test_exporter_sampler_matches_the_tpu_runner(all_greedy, apply_top_k, apply_top_p):
     generator = torch.Generator().manual_seed(0)
     rows, vocab = 6, 97
     logits = torch.randn(rows, vocab, generator=generator)
@@ -41,7 +48,11 @@ def test_exporter_sampler_matches_the_tpu_runner(all_greedy, apply_topk_topp):
     u = torch.rand(rows, vocab, generator=generator)
     top_k = torch.tensor([[0], [5], [0], [20], [3], [1]], dtype=torch.int32)
     top_p = torch.tensor([[1.0], [0.9], [0.5], [1.0], [0.7], [0.95]])
-    kwargs = {"all_greedy": all_greedy, "apply_topk_topp": apply_topk_topp}
+    kwargs = {
+        "all_greedy": all_greedy,
+        "apply_top_k": apply_top_k,
+        "apply_top_p": apply_top_p,
+    }
 
     expected = _runner_sample(logits, temperatures, u, top_k, top_p, **kwargs)
     actual = random_sample.sample_from_logits(

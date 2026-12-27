@@ -47,6 +47,8 @@ def sample_from_logits(
     all_greedy: bool = False,
     topk_candidates: int = 0,
     apply_topk_topp: bool = True,
+    apply_top_k: bool = True,
+    apply_top_p: bool = True,
 ) -> torch.Tensor:
     """Samples one token id per row of logits[R, V]; returns [R, 1].
 
@@ -58,15 +60,25 @@ def sample_from_logits(
       top_p: [R, 1]; a row with top_p >= 1 keeps every token.
       all_greedy: every row takes the argmax.
       topk_candidates: see `apply_top_k_top_p`.
-      apply_topk_topp: False when no row sets top-k or top-p, which skips
-        the two vocabulary bisections.
+      apply_topk_topp: False skips both top-k and top-p bisections.
+      apply_top_k: False skips the top-k bisection.
+      apply_top_p: False skips the top-p bisection.
     """
     if all_greedy:
         return torch.argmax(logits, dim=-1, keepdim=True)
     is_greedy = temperatures <= SAMPLING_EPS
     scaled_logits = apply_temperature(logits, temperatures)
-    if apply_topk_topp:
-        masked_logits = apply_top_k_top_p(scaled_logits, top_k, top_p, topk_candidates)
+    eff_top_k = apply_topk_topp and apply_top_k
+    eff_top_p = apply_topk_topp and apply_top_p
+    if eff_top_k or eff_top_p:
+        masked_logits = apply_top_k_top_p(
+            scaled_logits,
+            top_k,
+            top_p,
+            topk_candidates,
+            apply_top_k=eff_top_k,
+            apply_top_p=eff_top_p,
+        )
     else:
         masked_logits = scaled_logits
     u_clamped = torch.clamp(

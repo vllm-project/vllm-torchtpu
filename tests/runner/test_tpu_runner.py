@@ -4172,17 +4172,19 @@ def test_sample_from_logits_float32_noise_preserves_gumbel_tail():
 
 def _recording_sampler(record):
     """A `sample_from_logits_func` stand-in that calls
-    `record(u, (all_greedy, topk_candidates, apply_topk_topp))`, an omitted
-    argument taking `TPUModelRunner.sample_from_logits`'s default."""
+    `record(u, (all_greedy, topk_candidates, apply_top_k, apply_top_p))`, an
+    omitted argument taking `TPUModelRunner.sample_from_logits`'s default."""
     signature = inspect.signature(TPUModelRunner.sample_from_logits)
 
     def sample_from_logits(*args, **kwargs):
         call = signature.bind(None, *args, **kwargs)
         call.apply_defaults()
         arg = call.arguments
+        eff_k = arg["apply_topk_topp"] and arg["apply_top_k"]
+        eff_p = arg["apply_topk_topp"] and arg["apply_top_p"]
         record(
             arg["u"],
-            (arg["all_greedy"], arg["topk_candidates"], arg["apply_topk_topp"]),
+            (arg["all_greedy"], arg["topk_candidates"], eff_k, eff_p),
         )
         return torch.zeros((arg["logits"].shape[0], 1), dtype=torch.int32)
 
@@ -4280,7 +4282,7 @@ def test_every_runtime_sampler_variant_is_precompiled(
             variant = (
                 False,
                 TPUModelRunner._sampler_topk_candidates(runner, 0, 2, grammar_output),
-                TPUModelRunner._sampler_applies_topk_topp(runner),
+                *TPUModelRunner._sampler_top_k_top_p_flags(runner),
             )
             assert variant in variants, (top_k, top_p, grammar_output, variant)
 
@@ -4393,6 +4395,7 @@ def test_sample_tokens_deferred_logprobs_match_the_blocking_copy(
             ),
             _sampler_topk_candidates=lambda start, end, grammar: 0,
             _sampler_applies_topk_topp=lambda: False,
+            _sampler_top_k_top_p_flags=lambda: (False, False),
         )
         runner.input_batch.max_num_logprobs = max_logprobs
         runner.input_batch.all_greedy = False
@@ -4477,10 +4480,10 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         torch.ones((2, 1), dtype=torch.float32),
     )
 
-    # 1. _precompile_sample_from_logits: the full graph, the no-top-k/top-p
-    # graph and the greedy graph.
+    # 1. _precompile_sample_from_logits: the 4 split top-k/top-p graphs and
+    # the greedy graph.
     TPUModelRunner._precompile_sample_from_logits(_precompile_runner(record_u_dtype))
-    assert seen_u_dtypes == [torch.float32] * 3
+    assert seen_u_dtypes == [torch.float32] * 5
     seen_u_dtypes.clear()
 
     # 2. _sample_spec_verify_chunk (bonus_u and recover_u)
@@ -4498,6 +4501,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         _build_padded_sampling_params=lambda start, end, logits: sampling_params,
         _sampler_topk_candidates=lambda start, end, grammar: 0,
         _sampler_applies_topk_topp=lambda: True,
+        _sampler_top_k_top_p_flags=lambda: (True, True),
         sample_from_logits_func=fake_sample_from_logits,
         speculative_config=SimpleNamespace(num_speculative_tokens=1),
     )
@@ -4542,6 +4546,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
             _build_padded_sampling_params=lambda start, end, logits: sampling_params,
             _sampler_topk_candidates=lambda start, end, grammar: 0,
             _sampler_applies_topk_topp=lambda: True,
+            _sampler_top_k_top_p_flags=lambda: (True, True),
             sample_from_logits_func=fake_sample_from_logits,
         )
         runner.input_batch.all_greedy = False
