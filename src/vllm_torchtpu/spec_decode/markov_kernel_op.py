@@ -19,7 +19,9 @@ which must span the TP group), keeps the Markov rows the kernel reads, and
 runs the kernel once on integer-valued inputs whose answer every rank can
 compute exactly. A rank that disagrees fails the self-test and nothing arms.
 `FusedMarkov.draft` then replaces the K-step loop of
-`markov_argmax_shard` calls in the compiled draft step.
+`markov_argmax_shard` calls in the compiled draft step. With
+TPU_DSPARK_MARKOV_KERNEL_FAST the fast kernel replaces the lanes one only if
+its drafts equal the lanes kernel's, bit for bit, on every rank.
 """
 
 import dataclasses
@@ -44,6 +46,9 @@ logger = init_logger(__name__)
 # weight in place.
 W1_F32 = False
 _SELFTEST_ROWS = 2
+# Rows the fast kernel is checked at: the fewest and the most. Each row count
+# compiles its own kernel; the others are checked by tests, not at load.
+_FAST_SELFTEST_ROWS = (_SELFTEST_ROWS, kernel.MAX_ROWS)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -99,14 +104,14 @@ class FusedMarkov:
         return ids.to(torch.int64)
 
 
-def _make_op(mesh, vs: int, lanes: bool = False):
+def _make_op(mesh, vs: int, lanes: bool = False, fast: bool = False):
     axis = mesh.axis_names[0]
     n = int(mesh.size)
     specs = (P(axis),) * 6
 
     def body(logits, prev0, w1, w2t, rank, start):
         return kernel.markov_argmax(
-            logits, prev0, w1, w2t, rank, start, n, vs, lanes=lanes
+            logits, prev0, w1, w2t, rank, start, n, vs, lanes=lanes, fast=fast
         )
 
     sharded = jax.shard_map(
@@ -129,7 +134,8 @@ def _make_op(mesh, vs: int, lanes: bool = False):
 
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
-        "pallas::dspark_markov_argmax" + ("_lanes" if lanes else ""),
+        "pallas::dspark_markov_argmax"
+        + ("_fast" if fast else "_lanes" if lanes else ""),
         fn,
         mesh=mesh,
         input_partition_specs=specs,
@@ -143,8 +149,8 @@ def _make_op(mesh, vs: int, lanes: bool = False):
     return op
 
 
-def _make_head_op(mesh, vs: int, k: int, vmem_budget: int):
-    """`_make_op` (lanes) with the draft LM head in front of the chain:
+def _make_head_op(mesh, vs: int, k: int, vmem_budget: int, fast: bool = False):
+    """`_make_op` (lanes, or fast) with the draft LM head in front of the chain:
     `lm_head_stream.lm_head_logits_slots` writes the slot-major, -inf padded
     logits the kernel reads, in place of the request-major logits and their
     transpose and pads."""
@@ -161,7 +167,7 @@ def _make_head_op(mesh, vs: int, k: int, vmem_budget: int):
             hidden, head_w, k, rp, w2t.shape[1], bv
         )
         return kernel.markov_argmax_slots(
-            logits, prev0, w1, w2t, rank, start, n, vs, lanes=True
+            logits, prev0, w1, w2t, rank, start, n, vs, lanes=not fast, fast=fast
         )
 
     sharded = jax.shard_map(
@@ -185,7 +191,7 @@ def _make_head_op(mesh, vs: int, k: int, vmem_budget: int):
 
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
-        "pallas::dspark_markov_argmax_head",
+        "pallas::dspark_markov_argmax_head" + ("_fast" if fast else ""),
         fn,
         mesh=mesh,
         input_partition_specs=specs,
@@ -203,35 +209,39 @@ def _bf16(x: np.ndarray) -> np.ndarray:
     return torch.from_numpy(x).to(torch.bfloat16).float().numpy()
 
 
-def selftest_inputs(n: int, vs: int, vocab: int, rank_dim: int, k: int):
+def selftest_inputs(
+    n: int, vs: int, vocab: int, rank_dim: int, k: int, rows: int = _SELFTEST_ROWS
+):
     """Integer-valued inputs (every sum exact in f32) and their drafts.
 
-    Returns (logits [n, rows, k, vs], w1 [vocab, r], w2 [n * vs, r], prev0
+    Returns (logits [n, rows, k, vs] int8, w1 [vocab, r], w2 [n * vs, r], prev0
     [rows], expected [rows, k]); the expectation rounds bias and score to bf16
-    as the kernel does, and breaks ties to the lowest id."""
-    rows = _SELFTEST_ROWS
+    as the kernel does, and breaks ties to the lowest id. w1 and w2 do not
+    depend on ``rows``."""
     v = np.arange(vocab, dtype=np.int32)[:, None]
     c = np.arange(rank_dim, dtype=np.int32)[None, :]
     w1 = (((v * 7 + c * 3) % 5) - 2).astype(np.float32) / 4
     g = np.arange(n * vs, dtype=np.int32)[:, None]
     w2 = (((g * 11 + c * 5) % 5) - 2).astype(np.float32) / 8
     rng = np.random.default_rng(1234)
-    logits = rng.integers(-3, 4, size=(n, rows, k, vs)).astype(np.float32)
+    # int8: every rank's logits, ~90 MB at 64 rows and the served shard.
+    logits = rng.integers(-3, 4, size=(n, rows, k, vs), dtype=np.int8)
     prev0 = rng.integers(0, vocab, size=(rows,)).astype(np.int64)
     prev = prev0.copy()
     expected = []
     for i in range(k):
         bias = _bf16(w1[prev] @ w2.T)  # [rows, n * vs]
-        scores = _bf16(logits[:, :, i, :].transpose(1, 0, 2).reshape(rows, -1) + bias)
+        lg_i = logits[:, :, i, :].transpose(1, 0, 2).reshape(rows, -1)
+        scores = _bf16(lg_i.astype(np.float32) + bias)
         prev = scores.argmax(-1)  # first max = lowest id
         expected.append(prev)
     return logits, w1, w2, prev0, np.stack(expected, 1)
 
 
-def _head_selftest(test: FusedMarkov, logits: np.ndarray, prev0, expected) -> bool:
-    """Whether `test.draft_from_hidden` gives ``expected`` for this rank's
-    self-test ``logits [rows, k, vs]``: one-hot hidden rows against a head
-    whose columns are those logits make the same logits, exactly."""
+def _head_drafts(test: FusedMarkov, logits: np.ndarray, prev0) -> np.ndarray:
+    """`test.draft_from_hidden` for this rank's self-test ``logits [rows, k,
+    vs]``: one-hot hidden rows against a head whose columns are those logits
+    make the same logits, exactly."""
     rows, k, vs = logits.shape
     m = rows * k
     hidden = -(-m // 128) * 128
@@ -245,7 +255,39 @@ def _head_selftest(test: FusedMarkov, logits: np.ndarray, prev0, expected) -> bo
         torch.from_numpy(head).to(torch.bfloat16).to(device),
         torch.from_numpy(prev0).to(device),
     )
-    return bool(np.array_equal(got.cpu().numpy(), expected))
+    return got.cpu().numpy()
+
+
+def _fast_selftest(
+    served: FusedMarkov, fast: FusedMarkov, tp_rank: int, n: int, k: int
+) -> bool:
+    """Whether the fast ops draft what the served ops draft, bit for bit, and
+    the exact answer, on this rank's self-test inputs at `_FAST_SELFTEST_ROWS`
+    (``served`` and ``fast`` hold the self-test weights). Runs every op
+    whatever it finds: the ops are collective."""
+    vocab, rank_dim = served.w1.shape
+    device = served.w2t.device
+    ok = True
+    for rows in _FAST_SELFTEST_ROWS:
+        lg, _, _, p0, expected = selftest_inputs(n, served.vs, vocab, rank_dim, k, rows)
+        logits = torch.from_numpy(lg[tp_rank]).to(torch.bfloat16).to(device)
+        prev0 = torch.from_numpy(p0).to(device)
+        pairs = [
+            (
+                served.draft(logits, prev0).cpu().numpy(),
+                fast.draft(logits, prev0).cpu().numpy(),
+            )
+        ]
+        if fast.head_op is not None:
+            pairs.append(
+                (
+                    _head_drafts(served, lg[tp_rank], p0),
+                    _head_drafts(fast, lg[tp_rank], p0),
+                )
+            )
+        for want, got in pairs:
+            ok &= np.array_equal(want, expected) and np.array_equal(got, want)
+    return bool(ok)
 
 
 def _gather(obj) -> list:
@@ -306,6 +348,13 @@ def arm(
     # Lane-accumulated scoring (same ids); pad columns stay -inf because the
     # w2t pad columns below are zeros.
     lanes = bool(envs.TPU_DSPARK_MARKOV_KERNEL_LANES)
+    # The fast kernel reads the lanes kernel's layout and replaces it.
+    fast = lanes and bool(envs.TPU_DSPARK_MARKOV_KERNEL_FAST)
+    if envs.TPU_DSPARK_MARKOV_KERNEL_FAST and not lanes:
+        logger.warning(
+            "TPU_DSPARK_MARKOV_KERNEL_FAST=1 ignored: it needs "
+            "TPU_DSPARK_MARKOV_KERNEL_LANES=1"
+        )
     op = _make_op(mesh, vs, lanes)
     rank_t = torch.tensor([[mesh_index]], dtype=torch.int32, device=device)
     tp_rank = tp.rank_in_group
@@ -335,13 +384,10 @@ def arm(
     budget = lm_head_stream.vmem_budget()
     stream = lanes and envs.TPU_LM_HEAD_STREAM
     head_op = _make_head_op(mesh, vs, k, budget) if stream else None
-    head_ok = head_op is not None and _head_selftest(
-        dataclasses.replace(test, head_op=head_op, head_vmem_budget=budget),
-        lg[tp_rank],
-        p0,
-        expected,
+    test = dataclasses.replace(test, head_op=head_op, head_vmem_budget=budget)
+    head_ok = head_op is not None and np.array_equal(
+        _head_drafts(test, lg[tp_rank], p0), expected
     )
-    del test
     results = _gather((ok, head_ok))
     if not all(r[0] for r in results):
         logger.warning(
@@ -356,6 +402,26 @@ def arm(
             [i for i, r in enumerate(results) if not r[1]],
         )
         head_op = None
+    if fast:
+        # Against the ops that serve otherwise; every rank runs both.
+        test = dataclasses.replace(test, head_op=head_op)
+        fast_test = dataclasses.replace(
+            test,
+            op=_make_op(mesh, vs, fast=True),
+            head_op=head_op and _make_head_op(mesh, vs, k, budget, fast=True),
+        )
+        fast_results = _gather(_fast_selftest(test, fast_test, tp_rank, n, k))
+        if all(fast_results):
+            op, head_op = fast_test.op, fast_test.head_op
+        else:
+            logger.warning(
+                "TPU_DSPARK_MARKOV_KERNEL_FAST=1 not armed: its drafts differ "
+                "from the lanes kernel's on ranks %s",
+                [i for i, r in enumerate(fast_results) if not r],
+            )
+            fast = False
+        del fast_test
+    del test
 
     w2t = torch.zeros((rank_dim, vp), dtype=torch.bfloat16, device=device)
     w2t[:, : min(vs, w2_shard.shape[0])] = w2_shard[:vs].to(torch.bfloat16).T
@@ -373,7 +439,7 @@ def arm(
     logger.info(
         "TPU_DSPARK_MARKOV_KERNEL=1: fused DSpark Markov kernel armed over %d "
         "ranks (mesh index %d, vocab start %d, shard %d -> %d cols, k=%d, "
-        "w1 %s, lanes %s); self-test passed",
+        "w1 %s, lanes %s, fast %s); self-test passed",
         n,
         mesh_index,
         vocab_start,
@@ -382,5 +448,6 @@ def arm(
         k,
         w1_dtype,
         lanes,
+        fast,
     )
     return fused
