@@ -244,6 +244,7 @@ def _make_runner(
     runner._bounded_replay = bounded_replay.BoundedReplayTracker()
     runner._needs_host_schedule = False
     runner._token_lookback = None
+    runner.warmup_done = False
     runner._postfwd_fused = False
     runner._postfwd_warm_keys = set()
     runner._postfwd_stats = [0, 0]

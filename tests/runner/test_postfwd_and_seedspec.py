@@ -21,6 +21,7 @@ from unittest.mock import Mock
 
 import numpy as np
 import torch
+from runner_input_test_utils import _make_runner, _scheduler_output
 
 from vllm_torchtpu.runner import l6_seedspec, postfwd_fused
 from vllm_torchtpu.runner import tpu_runner as tr
@@ -30,6 +31,7 @@ from vllm_torchtpu.runner.tpu_runner import (
 )
 from vllm_torchtpu.runner.tpu_runner_async_output import (
     INVALID_TOKEN_ID,
+    AsyncPreResults,
     compiled_extract_draft_token_ids,
     compiled_subtract_num_rejected_tokens,
 )
@@ -129,20 +131,95 @@ class TestPostfwdFused:
         runner._postfwd_fused_out = None
         runner.warmup_done = True
 
-        # Serving call with the same shapes must hit the fused path.
+        # Serving call with the same shapes but different (cur_np, pre_np)
+        # must hit the fused path and recompute substitution indices.
+        cur_np2 = np.array([1, 2], dtype=np.int32)
+        pre_np2 = np.array([2, 3], dtype=np.int32)
         out_seq = postfwd_fused.prepare(
             runner,
             seq_lens.clone(),
             (num_rejected, seq_idx, pos_idx),
             start_index=0,
             spec_decode_metadata=spec_md,
-            subst_indices_pair=(cur_np, pre_np),
+            subst_indices_pair=(cur_np2, pre_np2),
             pad_and_stage=_pad_and_stage_substitution_indices,
         )
 
         assert runner._postfwd_stats == [2, 0]
-        assert runner._postfwd_fused_out is not None
         assert out_seq.tolist() == [8, 10]
+        assert runner._postfwd_fused_out is not None
+        start_idx, fused_ids, fused_drafts = runner._postfwd_fused_out
+        assert start_idx == 0
+        assert fused_ids.tolist() == [10, 102, 103, 40]
+        assert fused_drafts.tolist() == [102, 103]
+
+        # An unwarmed serving shape must still fall back to separate calls even
+        # when _postfwd_warm_keys is non-empty, without staging subst indices.
+        runner._postfwd_fused_out = None
+        subst_spy = Mock(
+            side_effect=AssertionError("must not stage subst indices on unwarmed shape")
+        )
+        unwarmed_seq = torch.tensor([9, 10, 11], dtype=torch.int32)
+        unwarmed_seq_idx = torch.tensor([0, 1, 0], dtype=torch.int32)
+        fallback_seq = postfwd_fused.prepare(
+            runner,
+            unwarmed_seq.clone(),
+            (num_rejected, unwarmed_seq_idx, pos_idx),
+            start_index=0,
+            spec_decode_metadata=spec_md,
+            subst_indices_pair=(cur_np2, pre_np2),
+            pad_and_stage=subst_spy,
+        )
+        subst_spy.assert_not_called()
+        assert runner._postfwd_stats == [2, 1]
+        assert runner._postfwd_fused_out is None
+        assert fallback_seq.tolist() == [8, 10, 10]
+
+    def test_prepare_inputs_runs_postfwd_fused_path(self):
+        runner = _make_runner(
+            num_computed_tokens=[10, 20],
+            prompt_tokens=[8, 16],
+            scheduled_tokens=[2, 2],
+            token_paddings=[4],
+            pcp_size=1,
+            max_num_reqs=2,
+        )
+        runner._postfwd_fused = True
+        runner.scheduler_config.async_scheduling = True
+        runner.speculative_config = SimpleNamespace(num_speculative_tokens=1)
+        spec_md = SimpleNamespace(
+            final_logits_indices=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+            target_logits_indices=torch.tensor([0, 2], dtype=torch.int32),
+            draft_token_ids=None,
+        )
+        runner.spec_decode_manager = SimpleNamespace(
+            get_spec_decode_metadata=lambda *_a, **_k: spec_md
+        )
+        runner._pre_async_results = AsyncPreResults(
+            req_ids=["req0", "req1"],
+            next_tokens_tpu=torch.tensor([500, 501, 600, 601], dtype=torch.int32),
+            request_seq_lens=[],
+            discard_sampled_tokens_req_indices=[],
+            req_id_to_index_copy={"req0": 0, "req1": 1},
+            spec_decode_num_rejected_tokens=torch.tensor([1, 0], dtype=torch.int32),
+        )
+        runner._prepare_async_token_substitution_indices = lambda *_a, **_k: (
+            np.array([1, 3], dtype=np.int32),
+            np.array([1, 3], dtype=np.int32),
+        )
+        sched = _scheduler_output([2, 2])
+        sched.scheduled_spec_decode_tokens = {"req0": [0], "req1": [0]}
+
+        TPUModelRunner._prepare_inputs(runner, sched, 0, 2, 2)
+
+        assert runner._postfwd_stats == [1, 0]
+        assert runner._attn_metadata_builder_ctx.seq_lens.tolist() == [11, 22]
+        assert runner.position_ids.tolist() == [9, 10, 20, 21]
+        assert runner._postfwd_fused_out is not None
+        start_idx, fused_ids, fused_drafts = runner._postfwd_fused_out
+        assert start_idx == 0
+        assert fused_ids.tolist() == [110, 501, 220, 601]
+        assert fused_drafts.tolist() == [501, 601]
 
     def test_unwarmed_serving_shape_skips_subst_indices_staging(self):
         runner = _make_postfwd_runner(warmup_done=True)
@@ -494,6 +571,8 @@ class TestL6SeedSpec:
         assert spec._mamba_state_pos == {"r_cross": 1, "r_stay": 1}
         assert stock._pending_mamba_state_copies[0][2].tolist() == [21]
         assert spec._pending_mamba_state_copies[0][2].tolist() == [21]
+        assert l6_seedspec.STATS["cross"] == 1
+        assert l6_seedspec.STATS["stay"] == 1
 
         # Step 3: stage speculative crossings across col 1 -> 2 for both reqs.
         # Then exercise settle() by running a second collect with the same
@@ -525,8 +604,12 @@ class TestL6SeedSpec:
         TPUModelRunner._collect_mamba_state_seed_copies(stock, sched3_settle, 1, 1)
         TPUModelRunner._collect_mamba_state_seed_copies(spec, sched3_settle, 1, 1)
         assert l6_seedspec.STATS["rsync"] == 1
+        assert l6_seedspec.STATS["stay"] == 2
         assert prev3_spec.waits[0] == 1
         assert spec._mamba_state_pos["r_stay"] == stock._mamba_state_pos["r_stay"]
+        assert (
+            spec._pending_mamba_state_copies == stock._pending_mamba_state_copies == []
+        )
 
         # Preempt r_cross (pop _mamba_state_pos) and resume it on Step 4 with a
         # smaller computed=16 (col 0 -> col 1 crossing). The stale pending entry
@@ -556,4 +639,4 @@ class TestL6SeedSpec:
             == stock._pending_mamba_state_copies[0][2].tolist()
         )
         assert l6_seedspec.STATS["cross"] == 1
-        assert l6_seedspec.STATS["stay"] == 1
+        assert l6_seedspec.STATS["stay"] == 2

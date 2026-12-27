@@ -123,6 +123,13 @@ def prepare(
                 spec_decode_metadata.final_logits_indices,
                 spec_decode_metadata.target_logits_indices,
             )
+        else:
+            logger.warning_once(
+                "POSTFWD_FUSED: unwarmed serving shape key %s "
+                "(%d warmed shapes); falling back to separate compiled calls.",
+                key,
+                len(warm),
+            )
     stats = runner._postfwd_stats
     if args is None:
         stats[1] += 1
