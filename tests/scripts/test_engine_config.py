@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import datetime
 import pathlib
 import shutil
 import subprocess
@@ -67,6 +68,21 @@ def _shell_values(rendered: str, names: list[str], env: dict[str, str]) -> list[
     return out.stdout.splitlines()
 
 
+def _child_env_values(
+    rendered: str, names: list[str], env: dict[str, str]
+) -> list[str]:
+    """The values a child process (`printenv`) sees after bash evaluates `rendered`."""
+    script = 'eval "$1"; shift; for name in "$@"; do printenv "$name"; done'
+    out = subprocess.run(
+        ["bash", "-c", script, "_", rendered, *names],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return out.stdout.splitlines()
+
+
 def test_pilot_engine_renders_the_settings_of_its_former_shell_config():
     expected = {
         "MODEL": "Qwen/Qwen3.5-35B-A3B-FP8",
@@ -93,6 +109,7 @@ def test_pilot_engine_renders_the_settings_of_its_former_shell_config():
         rendered, list(expected), {"EXTRA_SERVE_ARGS": "--caller-flag"}
     )
     assert dict(zip(expected, values, strict=True)) == expected
+    assert _child_env_values(rendered, ["USE_MOE_SPARSE_CORE"], {}) == ["1"]
 
 
 def test_env_value_is_data_not_shell_code(repo):
@@ -102,7 +119,7 @@ def test_env_value_is_data_not_shell_code(repo):
         lambda d: d.update(env=[{"name": "SOME_FLAG", "value": hostile}]),
     )
     rendered = validate_evals.render_engine(_PILOT, repo_root=repo)
-    assert _shell_values(rendered, ["SOME_FLAG"], {}) == [hostile]
+    assert _child_env_values(rendered, ["SOME_FLAG"], {}) == [hostile]
 
 
 @pytest.mark.parametrize(
@@ -119,6 +136,14 @@ def test_env_value_is_data_not_shell_code(repo):
             lambda d: d.update(env=[{"name": "A", "value": v} for v in "12"]),
             "more than once",
         ),
+        (
+            lambda d: d.update(env=[{"name": "MODEL", "value": "Other/Model"}]),
+            "rendered setting",
+        ),
+        (
+            lambda d: d.update(description=datetime.date(2026, 12, 27)),
+            "JSON serializable",
+        ),
     ],
 )
 def test_invalid_engine_is_rejected(repo, change, match):
@@ -126,6 +151,13 @@ def test_invalid_engine_is_rejected(repo, change, match):
     errors = validate_evals.validate_repo(repo)
     assert len(errors) == 1
     assert match in errors[0]
+
+
+def test_render_engine_reports_legacy_shell_config(repo):
+    legacy = repo / _BENCH_REL / "configs" / "legacy-only.sh"
+    legacy.write_text('MODEL="Org/Legacy"\n')
+    with pytest.raises(ValueError, match="uses legacy shell config"):
+        validate_evals.render_engine("legacy-only", repo_root=repo)
 
 
 def test_engine_defined_twice_or_not_at_all_is_rejected(repo):

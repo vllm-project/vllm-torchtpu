@@ -24,4 +24,8 @@ params:
   concurrency:
     - 64
   random_range_ratio: 0.8
+  # Force greedy decoding for a deterministic perf measurement. Without this,
+  # `vllm bench serve` sends no temperature, so the server applies Qwen3.5-35B's
+  # generation_config.json (do_sample=true, temperature 1.0, top_p 0.95,
+  # top_k 20 -> non-greedy).
   temperature: 0
