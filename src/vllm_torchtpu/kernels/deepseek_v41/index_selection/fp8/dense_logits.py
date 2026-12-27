@@ -60,6 +60,31 @@ def _block_maxima(values, block):
     return jnp.take_along_axis(values, ends, axis=1)
 
 
+def _merged_block_maxima(pieces):
+    """Maxima of each `len(pieces)` consecutive lanes of `pieces`, as one
+    array: piece p's block j lands at lane p * lanes / len(pieces) + j.
+
+    Pairs of pieces share each roll level: the first keeps its maxima in the
+    lanes whose level bit is set, the second (rolled the other way) in the
+    rest. Each maximum takes the same operands, in the same order, as
+    `_block_maxima`'s.
+    """
+    block, (rows, lanes) = len(pieces), pieces[0].shape
+    lane = lax.broadcasted_iota(jnp.int32, (rows, lanes), 1)
+    shift = 1
+    while len(pieces) > 1:
+        merged = []
+        for first, second in zip(pieces[::2], pieces[1::2]):
+            up = jnp.maximum(first, pltpu.roll(first, shift, axis=1))
+            down = jnp.maximum(pltpu.roll(second, lanes - shift, axis=1), second)
+            merged.append(jnp.where((lane & shift) != 0, up, down))
+        pieces, shift = merged, 2 * shift
+    # Piece p's block j now sits at lane j * block + block - 1 - p.
+    per_piece = lanes // block
+    source = (lane % per_piece) * block + block - 1 - lane // per_piece
+    return jnp.take_along_axis(pieces[0], source, axis=1)
+
+
 def _pick(future, ends, values):
     """values[g] belongs to the tile group ending at ends[g]; the last is open."""
     picked = values[-1]
@@ -112,6 +137,16 @@ class _DenseKernel:
         step = pl.cdiv(pl.cdiv(self.fragments, steps), 4) * 4
         counts = {*range(step, self.fragments, step), self.half, self.fragments}
         self.scored_counts = tuple(sorted(counts))
+        # Block maxima of `block` 128-key parts share rolls and fill whole
+        # lane rows when every scored step holds whole groups of parts and
+        # fragments split none. Larger blocks would hold more parts in vregs
+        # than measured (8).
+        group, parts = self.block * PAGE_RECORDS, self.mxu_size // PAGE_RECORDS
+        self.merge_maxima = (
+            0 < block <= 8
+            and block % parts == 0
+            and all(c * self.mxu_size % group == 0 for c in self.scored_counts)
+        )
         # Pages past a tile's first half issue from a dynamic loop: unrolling
         # them all costs code size and scalar issue slots.
         self.half_pages = pl.cdiv(self.half * self.mxu_size, layout.page_size)
@@ -390,14 +425,23 @@ class _QueryBlock:
             bound = jnp.where(valid, column, jnp.iinfo(jnp.int32).max)
             scaled = jnp.where(remaining > bound, scaled, -jnp.inf)
             k.scores[self.output_slot(tile), :, pl.ds(column, PAGE_RECORDS)] = scaled
-            if k.block:
+            if k.block and k.merge_maxima:
+                self.pending_maxima.append(scaled)
+            elif k.block:
                 window = pl.ds(column // k.block, PAGE_RECORDS // k.block)
                 maxima = _block_maxima(scaled, k.block)
                 k.maxima[self.output_slot(tile), :, window] = maxima
+        if k.merge_maxima and len(self.pending_maxima) == k.block:
+            first = (fragment + 1) * k.mxu_size - k.block * PAGE_RECORDS
+            window = pl.ds(first // k.block, PAGE_RECORDS)
+            maxima = _merged_block_maxima(self.pending_maxima)
+            k.maxima[self.output_slot(tile), :, window] = maxima
+            self.pending_maxima = []
 
     def emit_tile(self, tile, prefetch, count):
         """Score the first `count` fragments of `tile`; the rest are -inf."""
         k = self.k
+        self.pending_maxima = []
         metadata, following = self.page_slot(tile + 2), self.key_slot(tile + 2)
         # Partly scored tiles interleave only the next tile's pages their
         # stages cover and drop the issue-only stages; the rest follow in a loop.
