@@ -81,6 +81,8 @@ def _arm(name, t_local, topk):
     real_info = pltpu.get_tpu_info
     real_uses = layer.combine_uses_kernel
     if name == "xla":
+        # The layer then logs its fallback reason once. That text describes
+        # a shape whose tables cannot stream, not this forced arm.
         layer.combine_uses_kernel = lambda *a, **k: False
     elif name == "windowed" and kernel.combine_tables_fit(t_local, topk):
         short = dataclasses.replace(
@@ -152,7 +154,8 @@ def bench_point(t_local, arms, topk, hidden, iters, repeats, rounds):
         for name, fn in compiled.items():
             outs[name] = np.asarray(jax.block_until_ready(fn(*args)), np.float32)
             for _ in range(3):
-                fn(*args)
+                out = fn(*args)
+            jax.block_until_ready(out)
         samples = {name: [] for name in arms}
         for _ in range(rounds):
             for name, fn in compiled.items():
@@ -192,6 +195,8 @@ def main(argv=None):
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--rounds", type=int, default=2)
     args = parser.parse_args(argv)
+    if args.hidden % LANES:
+        parser.error(f"--hidden must be a multiple of {LANES}")
     timing = (args.topk, args.hidden, args.iters, args.repeats, args.rounds)
     for t_local in args.over_smem:
         if kernel.combine_tables_fit(t_local, args.topk):
