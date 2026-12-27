@@ -25,10 +25,13 @@ vLLM's decode already skips templating and tokenization when the request's
 ``kv_transfer_params`` carries ``prompt_token_ids``, but as a JSON list of ints
 every router between the legs parses and re-serializes ~10^5-10^6 numbers per
 request. With the variable set, the producer's Stage-3 connector adds the ids
-to the ``kv_transfer_params`` it returns as one base64 string of little-endian
-uint32 values (``KEY``), which a router copies like any other string, and the
-decode's API server turns that string back into the ids vLLM's reuse path
-takes. A request vLLM would render anyway (``echo``, non-text content) is
+to the ``kv_transfer_params`` it returns as one base64 string of the zlib-
+compressed little-endian uint32 values (``KEY``), which a router copies like any
+other string, and the decode's API server turns that string back into the ids
+vLLM's reuse path takes. Compression halves the string (prompt ids compress to
+0.34-0.49 of their 4 bytes): a Python router reads a response in 64 KiB pieces,
+one event-loop turn each, so its delay grows with the bytes when its loop is
+busy. A request vLLM would render anyway (``echo``, non-text content) is
 rendered as before. The key is dropped wherever vLLM reads forwarded ids (chat
 completions, the Harmony path); a request on another endpoint carries it into
 the decode engine core's kv_transfer_params, which the connector ignores.
@@ -41,8 +44,10 @@ import binascii
 import sys
 import threading
 import time
+import zlib
 from array import array
 from collections.abc import Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -52,16 +57,21 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-KEY = "prompt_token_ids_le32"
-# The producer's string for a request, encoded in the engine core's input
-# thread (install_engine_core_encode) so request_finished, on the engine loop,
-# only attaches it.
+KEY = "prompt_token_ids_zle32"
+# The producer's string for a request (a Future of it), started when the
+# engine core's input thread admits the request (install_engine_core_encode) so
+# request_finished, on the engine loop, only attaches it.
 ENCODED_ATTR = "_tpu_pd_prompt_ids"
 _PATCH_FLAG = "_tpu_pd_forward_prompt_ids"
-# base64 of whole 3-byte groups concatenates exactly; 12 KiB-multiples also
-# keep int32 ids whole.
-_SLICE_BYTES = 12 * 16384
-_MAIN = threading.main_thread()
+# zlib releases the GIL while it compresses: a background thread encodes a
+# request during its prefill, off the input thread's and the loop's path.
+_ENCODER: ThreadPoolExecutor | None = None
+# base64 of whole 3-byte groups concatenates exactly.
+_B64_SLICE = 3 * 65536
+# Finished requests that carried their ids / left before they were encoded,
+# logged every _LOG_EVERY finished requests.
+_SENT = {"attached": 0, "unfinished": 0}
+_LOG_EVERY = 2000
 
 
 def encode(token_ids: Sequence[int] | array) -> str:
@@ -71,37 +81,58 @@ def encode(token_ids: Sequence[int] | array) -> str:
     if sys.byteorder != "little":
         packed = array("i", packed)
         packed.byteswap()
-    return base64.b64encode(packed).decode("ascii")
-
-
-def encode_sliced(packed: array) -> str:
-    """``encode(packed)`` a slice at a time; off the main thread the GIL is
-    released between slices, as prompt_packing.pack_tokens does, so the engine
-    loop is not held behind the input thread."""
-    if sys.byteorder != "little":
-        return encode(packed)
-    raw = memoryview(packed).cast("B")
-    release = threading.current_thread() is not _MAIN
+    deflated = memoryview(zlib.compress(packed, 1))
+    # Off the engine loop the GIL goes back to it between slices; on it, a
+    # release would only hand the GIL to another thread.
+    release = threading.current_thread() is not threading.main_thread()
     parts = []
-    for start in range(0, len(raw), _SLICE_BYTES):
+    for start in range(0, len(deflated), _B64_SLICE):
         if release and start:
             time.sleep(0)
-        parts.append(base64.b64encode(raw[start : start + _SLICE_BYTES]))
+        parts.append(base64.b64encode(deflated[start : start + _B64_SLICE]))
     return b"".join(parts).decode("ascii")
 
 
+def encode_async(packed: array) -> Future:
+    """``encode(packed)`` on a background thread."""
+    global _ENCODER
+    if _ENCODER is None:
+        _ENCODER = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pd-prompt-ids")
+    return _ENCODER.submit(encode, packed)
+
+
+def encoded(request: Any) -> str | None:
+    """The string install_engine_core_encode started for ``request``, or None
+    when there is none or it is not ready: the engine loop, which the prefill's
+    data-parallel ranks wait for, never waits for it, and the decode renders a
+    request that comes without ids."""
+    pending = getattr(request, ENCODED_ATTR, None)
+    if pending is None:
+        return None
+    ready = pending.done()
+    _SENT["attached" if ready else "unfinished"] += 1
+    if sum(_SENT.values()) % _LOG_EVERY == 0:
+        logger.info(
+            "VLLM_TPU_PD_FORWARD_PROMPT_IDS: %d finished requests carried their "
+            "prompt ids, %d left before their ids were encoded",
+            _SENT["attached"],
+            _SENT["unfinished"],
+        )
+    return pending.result() if ready else None
+
+
 def install_engine_core_encode() -> None:
-    """Producer engine core: encode each new request's whole prompt in the
-    input thread, ahead of the engine loop, for request_finished to attach.
+    """Producer engine core: start encoding each new request's whole prompt
+    when the input thread admits it, for request_finished to attach.
 
     Encoding at request_finished put the work on the engine loop, where every
     data-parallel rank of the prefill waits for it: ~4 ms per 138k-token prompt
     when the handoff has already truncated the prompt (the packed copy no
-    longer matches). In the input thread it is done before the request is
-    scheduled, from the copy prompt_packing packed there, before any
-    truncation, so the string holds the whole prompt the decode renders. The
-    string (~5.3 bytes per token, beside prompt_packing's 4-byte copy) stays on
-    the Request until it is freed.
+    longer matches). Started here, from the copy prompt_packing packed in this
+    thread, before any truncation, the string holds the whole prompt the decode
+    renders and is ready long before the request's prefill ends. It stays on
+    the Request (~2.5 bytes per token, beside prompt_packing's 4-byte copy)
+    until the Request is freed.
     """
     if not envs.VLLM_TPU_PD_FORWARD_PROMPT_IDS:
         return
@@ -127,21 +158,25 @@ def install_engine_core_encode() -> None:
             packed = getattr(req, "_tpu_packed_prompt", None)
             if packed is None or len(packed) != len(ids):
                 packed = prompt_packing.pack_tokens(ids, release_gil=True)
-            setattr(req, ENCODED_ATTR, encode_sliced(packed))
+            setattr(req, ENCODED_ATTR, encode_async(packed))
         return req, wave
 
     setattr(preprocess_add_request, _PATCH_FLAG, True)
     EngineCore.preprocess_add_request = preprocess_add_request
 
 
-def decode(packed: Any) -> np.ndarray:
-    """The ids of ``encode``'s string; raises ValueError for anything else."""
+def decode(packed: Any, max_ids: int) -> np.ndarray:
+    """The ids of ``encode``'s string, at most ``max_ids`` of them; raises
+    ValueError for anything else."""
     if not isinstance(packed, str):
         raise ValueError(f"must be a base64 string, got {type(packed).__name__}")
     try:
-        raw = base64.b64decode(packed, validate=True)
-    except binascii.Error as exc:
-        raise ValueError(f"is not base64: {exc}") from exc
+        inflater = zlib.decompressobj()
+        raw = inflater.decompress(base64.b64decode(packed, validate=True), 4 * max_ids)
+    except (binascii.Error, zlib.error) as exc:
+        raise ValueError(f"is not zlib data in base64: {exc}") from exc
+    if inflater.unconsumed_tail or inflater.unused_data or not inflater.eof:
+        raise ValueError(f"is truncated or holds more than {max_ids} ids")
     if not raw or len(raw) % 4:
         raise ValueError(f"holds {len(raw)} bytes, not a non-empty run of uint32s")
     return np.frombuffer(raw, dtype="<u4")
@@ -167,7 +202,7 @@ def patch_reused_prompt_token_ids() -> None:
         if getattr(request, "echo", False) or has_non_text_content(messages):
             return None
         try:
-            ids = decode(packed)
+            ids = decode(packed, renderer.model_config.max_model_len)
         except ValueError as exc:
             raise VLLMValidationError(
                 f"`kv_transfer_params['{KEY}']` {exc}",

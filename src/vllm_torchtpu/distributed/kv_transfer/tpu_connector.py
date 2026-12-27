@@ -2817,32 +2817,15 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         request: "Request", params: dict[str, Any]
     ) -> dict[str, Any]:
         """A copy of ``params`` that also carries the whole prompt's ids for
-        the decode (VLLM_TPU_PD_FORWARD_PROMPT_IDS, pd_prompt_ids.py)."""
+        the decode (VLLM_TPU_PD_FORWARD_PROMPT_IDS, pd_prompt_ids.py) when their
+        encoding, started at admission, has finished; else the decode renders
+        the prompt itself."""
         if not tpu_envs.VLLM_TPU_PD_FORWARD_PROMPT_IDS:
             return dict(params)
-        encoded = getattr(request, pd_prompt_ids.ENCODED_ATTR, None)
-        if encoded is not None:
-            # Encoded in the input thread (pd_prompt_ids.install_engine_core_encode).
-            return {**params, pd_prompt_ids.KEY: encoded}
-        # Below: a request the input thread did not encode (resumable, no list).
-        ids = request.prompt_token_ids
-        if ids is None:
-            # A prompt_embeds request has no ids: the decode renders it.
+        encoded = pd_prompt_ids.encoded(request)
+        if encoded is None:
             return dict(params)
-        truncated = bool((request.kv_transfer_params or {}).get("_p_side_truncated"))
-        if truncated:
-            # The handoff dropped the last prompt token; without it on record
-            # (a client's own flag) the decode renders the prompt itself.
-            extra_args = getattr(request.sampling_params, "extra_args", None) or {}
-            dropped = extra_args.get(P_SIDE_DROPPED_TOKEN)
-            if dropped is None:
-                return dict(params)
-            ids = [*ids, dropped]
-        else:
-            packed = getattr(request, "_tpu_packed_prompt", None)
-            if packed is not None and len(packed) == len(ids):
-                ids = packed
-        return {**params, pd_prompt_ids.KEY: pd_prompt_ids.encode(ids)}
+        return {**params, pd_prompt_ids.KEY: encoded}
 
     def _stage3_skip_send(
         self, request: "Request", reason: str
