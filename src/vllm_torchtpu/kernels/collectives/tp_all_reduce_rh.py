@@ -1019,8 +1019,11 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     def kernel(rank_ref, x_ref, *refs):
         tab_ref = _CodeTable(table)
         res_ref = w_ref = n_out = r_out = inv_out = acc = res_sem = stash = None
+        r_v = r_sem = None
         if stash_sums:
             *refs, stash = refs
+        if epi == "norm":
+            *refs, r_v, r_sem = refs
         if epi is not None:
             *refs, res_sem = refs
         if k_in and epi == "norm":
@@ -1097,11 +1100,19 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
         def get_q(qref, sref, p):
             return dequantize(part(qref, p)[...], part(sref, p)[...])
 
+        # r's VMEM buffer: norm's r is res's HBM buffer (aliased), written
+        # back per column part once final; stats' r is its VMEM output.
+        r_buf = r_v if epi == "norm" else r_out
+
         def res_copy(k):
-            """Chunk k of res (HBM) into r_out, where `fin` adds y in place."""
+            """Chunk k of res (HBM) into r_buf, where `fin` adds y in place."""
             c = pl.ds(pl.multiple_of(k * w, w), w)
-            return pltpu.make_async_copy(res_ref.at[:, c], r_out.at[:, c],
+            return pltpu.make_async_copy(res_ref.at[:, c], r_buf.at[:, c],
                                          res_sem.at[k])
+
+        def r_copy(k, p):
+            c = pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)
+            return pltpu.make_async_copy(r_v.at[:, c], r_out.at[:, c], r_sem.at[k, p])
 
         def fin(k, p, sums=None):
             """r and the row sums of squares of column part p of chunk k, added
@@ -1112,8 +1123,8 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
 
             def block(b, carry):
                 rows = pl.ds(pl.multiple_of(b * rb, rb), rb)
-                r = (r_out[rows, c].astype(F32) + y_ref[rows, c].astype(F32)).astype(BF16)
-                r_out[rows, c] = r
+                r = (r_buf[rows, c].astype(F32) + y_ref[rows, c].astype(F32)).astype(BF16)
+                r_buf[rows, c] = r
                 sq = jnp.square(r.astype(F32))
                 s = sq[:, :_LANES]
                 for t in range(1, wp // _LANES):
@@ -1125,6 +1136,8 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                 return carry
 
             lax.fori_loop(0, m // rb, block, 0)
+            if epi == "norm":
+                r_copy(k, p).start()
 
         def project_chunk(k):
             """qacc += bf16(r * g)[:, chunk k] @ bf16(wq[chunk k rows]), in
@@ -1330,11 +1343,14 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                 # One column chunk at a time: the whole row in f32 spills.
                 for k in range(_N):
                     c = pl.ds(k * w, w)
-                    rf = r_out[rows, c].astype(F32)
+                    rf = r_v[rows, c].astype(F32)
                     n_out[rows, c] = (rf * inv * w_ref[0:1, c]).astype(BF16)
                 return carry
 
             lax.fori_loop(0, m // nb, norm_block, 0)
+            for k in range(_N):
+                for p in range(parts):
+                    r_copy(k, p).wait()
         for c in sends:
             c.wait_send()
 
@@ -1369,8 +1385,8 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     if epi == "stats":
         in_specs, out_specs = [vmem, hbm], (vmem, vmem)
         out_shapes = (out, jax.ShapeDtypeStruct((m, 1), F32))
-    elif epi == "norm":
-        in_specs, out_specs = [vmem, hbm, vmem], (vmem, vmem)
+    elif epi == "norm":  # r takes res's HBM buffer (aliases below)
+        in_specs, out_specs = [vmem, hbm, vmem], (vmem, pl.BlockSpec(memory_space=pl.ANY))
         out_shapes = (out, out)
     else:
         in_specs, out_specs, out_shapes = [vmem], vmem, out
@@ -1387,13 +1403,18 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             pltpu.VMEM((h, q_cols), jnp.float8_e4m3fn),
             pltpu.SemaphoreType.DMA(()),
         ] + scratch[2:]
-    if epi is not None:  # res chunk DMAs (into the r output)
+    if epi is not None:  # res chunk DMAs (into r's VMEM buffer)
         scratch += [pltpu.SemaphoreType.DMA((_N,))]
+    if epi == "norm":  # r's VMEM buffer, its write-back DMAs
+        scratch += [pltpu.VMEM((m, h), BF16), pltpu.SemaphoreType.DMA((_N, parts))]
     if stash_sums:  # the row sums of the 2 chunks that land ahead of their turn
         scratch += [pltpu.VMEM((2, parts, m, _LANES), F32)]
+    # norm: r overwrites res in place (operands: rank, x / heads, [wo, so], res, w).
+    aliases = {(4 if k_in else 2): 1} if epi == "norm" else {}
     return pl.pallas_call(
         kernel,
         out_shape=out_shapes,
+        input_output_aliases=aliases,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=in_specs,
