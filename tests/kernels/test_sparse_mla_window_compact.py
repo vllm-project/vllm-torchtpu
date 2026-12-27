@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU unit and numerical tests for compact SWA-128 unified KV dispatch."""
+"""Unit and TPU numerical tests for compact SWA-128 unified KV dispatch."""
 
 from __future__ import annotations
 
@@ -358,3 +358,166 @@ def test_donate_argnums_preserves_cache_aliasing() -> None:
     assert np.isfinite(np.asarray(out, dtype=np.float32)).all()
     assert np.isfinite(np.asarray(lse, dtype=np.float32)).all()
     assert new_cache.shape == cache.shape
+
+
+def _run_empty_window_and_entry_guard_checks() -> None:
+    """Shared checks for all--inf empty windows and entry-guard fallbacks."""
+    cache, q, qr, x, xr, seq, table, _, _, _, _ = _make_single_req_case(
+        61440, seed=6123, pages=8
+    )
+
+    @jax.jit
+    def _stripe(c, q_, qr_, x_, xr_, s_, bt_):
+        return window_compact.compact_swa128_stripe(
+            c, q_, qr_, x_, xr_, s_, bt_, sm_scale=SCALE
+        )
+
+    @jax.jit
+    def _stripe_jax(c, q_, qr_, x_, xr_, s_, bt_):
+        prefix_lens = s_[:1] - q_.shape[0]
+        bt_2d = bt_.reshape((s_.shape[0], -1))
+        hn, hr = window_compact._fetch_history_fp8(c, bt_2d, prefix_lens)
+        return window_compact._compact_swa128_stripe_jax(
+            q_, qr_, hn, hr, x_, xr_, prefix_lens, sm_scale=SCALE
+        )
+
+    # 1. All--inf empty window (seq_len=0 -> prefix=-1024): lse=-inf, out=0, no NaN.
+    seq_zero = np.zeros_like(seq)
+    out0, lse0 = _stripe(cache, q, qr, x, xr, seq_zero, table)
+    out0_np = np.asarray(out0, dtype=np.float32)
+    lse0_np = np.asarray(lse0, dtype=np.float32)
+    assert not np.isnan(out0_np).any() and not np.isnan(lse0_np).any()
+    assert np.all(out0_np == 0.0)
+    assert np.isneginf(lse0_np).all()
+
+    # 2. Partial empty window (seq_len=512 -> prefix=-512): first 512 rows empty,
+    # remaining 512 rows finite and matching the pure-JAX BF16 reference.
+    seq_half = seq_zero.copy()
+    seq_half[0] = 512
+    out_h, lse_h = _stripe(cache, q, qr, x, xr, seq_half, table)
+    ref_out_h, ref_lse_h = _stripe_jax(cache, q, qr, x, xr, seq_half, table)
+    out_h_np = np.asarray(out_h, dtype=np.float32)
+    lse_h_np = np.asarray(lse_h, dtype=np.float32)
+    ref_out_h_np = np.asarray(ref_out_h, dtype=np.float32)
+    ref_lse_h_np = np.asarray(ref_lse_h, dtype=np.float32)
+    assert not np.isnan(out_h_np).any() and not np.isnan(lse_h_np).any()
+    assert np.all(out_h_np[:512] == 0.0)
+    assert np.isneginf(lse_h_np[:512]).all()
+    assert np.isfinite(out_h_np[512:]).all() and np.isfinite(lse_h_np[512:]).all()
+    rel_l2 = np.linalg.norm(out_h_np[512:] - ref_out_h_np[512:]) / max(
+        np.linalg.norm(ref_out_h_np[512:]), 1e-9
+    )
+    lse_max = float(np.max(np.abs(lse_h_np[512:] - ref_lse_h_np[512:])))
+    assert rel_l2 < 1e-3, f"partial empty window rel_l2={rel_l2}"
+    assert lse_max < 1e-4, f"partial empty window lse_max={lse_max}"
+
+    # 3. Direct entry-guard fallbacks: FP32 queries and non-1024 token count must
+    # safely fall back to the pure-JAX path rather than entering Pallas.
+    q_f32 = q.astype(np.float32)
+    qr_f32 = qr.astype(np.float32)
+    out_f32, lse_f32 = _stripe(cache, q_f32, qr_f32, x, xr, seq, table)
+    ref_out_f32, ref_lse_f32 = _stripe_jax(cache, q_f32, qr_f32, x, xr, seq, table)
+    np.testing.assert_array_equal(np.asarray(out_f32), np.asarray(ref_out_f32))
+    np.testing.assert_array_equal(np.asarray(lse_f32), np.asarray(ref_lse_f32))
+
+    out_512, lse_512 = _stripe(cache, q[:512], qr[:512], x[:512], xr[:512], seq, table)
+    ref_out_512, ref_lse_512 = _stripe_jax(
+        cache, q[:512], qr[:512], x[:512], xr[:512], seq, table
+    )
+    np.testing.assert_array_equal(np.asarray(out_512), np.asarray(ref_out_512))
+    np.testing.assert_array_equal(np.asarray(lse_512), np.asarray(ref_lse_512))
+
+
+def test_compact_swa128_empty_window_and_entry_guards() -> None:
+    _run_empty_window_and_entry_guard_checks()
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("seq_len", [1024, 1031, 1151, 2048, 49199, 61440, 1048576])
+def test_fused_swa128_pallas_tpu_parity(seq_len: int) -> None:
+    """Verify TPU _fused_swa128_pallas against pure-JAX BF16 and dense FP32."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires TPU backend")
+    cache, q, qr, x, xr, seq, table, cu, dist, old, table_row = _make_single_req_case(
+        seq_len, seed=7126 + (seq_len % 97), pages=16
+    )
+    exp_cache, exp_out, exp_lse = _dense_fp32_reference(
+        old, q, qr, x, xr, seq_len, table_row, SCALE
+    )
+
+    def _sentinel_fallback(c, q_, _qr, _x, _xr, _s, _bt, _cu, _d):
+        return (
+            jnp.zeros_like(q_),
+            jnp.full(q_.shape[:2], -jnp.inf, dtype=jnp.float32),
+            c,
+        )
+
+    @jax.jit
+    def _run_fused(c, q_, qr_, x_, xr_, s_, bt_, cu_, d_):
+        return window_compact.compact_swa128_with_fallback(
+            c,
+            q_,
+            qr_,
+            x_,
+            xr_,
+            s_,
+            bt_,
+            cu_,
+            d_,
+            write_fn=_cpu_write_unified,
+            fallback_fn=_sentinel_fallback,
+            sm_scale=SCALE,
+        )
+
+    @jax.jit
+    def _run_jax_ref(c, q_, qr_, x_, xr_, s_, bt_, cu_):
+        updated = _cpu_write_unified(c, x_, xr_, s_, bt_, cu_)
+        prefix_lens = s_[:1] - q_.shape[0]
+        bt_2d = bt_.reshape((s_.shape[0], -1))
+        hn, hr = window_compact._fetch_history_fp8(updated, bt_2d, prefix_lens)
+        return window_compact._compact_swa128_stripe_jax(
+            q_, qr_, hn, hr, x_, xr_, prefix_lens, sm_scale=SCALE
+        )
+
+    out, lse, new_cache = _run_fused(cache, q, qr, x, xr, seq, table, cu, dist)
+    jax_out, jax_lse = _run_jax_ref(cache, q, qr, x, xr, seq, table, cu)
+
+    out_f32 = np.asarray(out, dtype=np.float32)
+    lse_f32 = np.asarray(lse, dtype=np.float32)
+    jax_out_f32 = np.asarray(jax_out, dtype=np.float32)
+    jax_lse_f32 = np.asarray(jax_lse, dtype=np.float32)
+
+    assert np.array_equal(np.asarray(new_cache), exp_cache)
+    assert np.isfinite(out_f32).all() and np.isfinite(lse_f32).all()
+
+    # Tight parity against the pure-JAX BF16 reference path.
+    rel_l2_jax = np.linalg.norm(out_f32 - jax_out_f32) / max(
+        np.linalg.norm(jax_out_f32), 1e-9
+    )
+    lse_diff_jax = float(np.max(np.abs(lse_f32 - jax_lse_f32)))
+    assert rel_l2_jax < 1e-3, f"seq_len={seq_len}: rel_l2_jax={rel_l2_jax}"
+    assert lse_diff_jax < 1e-4, f"seq_len={seq_len}: lse_diff_jax={lse_diff_jax}"
+
+    # Parity against the dense FP32 golden reference.
+    rel_l2_fp32 = np.linalg.norm(out_f32 - exp_out) / max(np.linalg.norm(exp_out), 1e-9)
+    lse_diff_fp32 = float(np.max(np.abs(lse_f32 - exp_lse)))
+    assert rel_l2_fp32 < 0.015, f"seq_len={seq_len}: rel_l2_fp32={rel_l2_fp32}"
+    assert lse_diff_fp32 < 0.03, f"seq_len={seq_len}: lse_diff_fp32={lse_diff_fp32}"
+
+
+@pytest.mark.tpu_test
+def test_fused_swa128_pallas_tpu_fallback_and_donation() -> None:
+    """Verify lax.cond fallback modes and donate_argnums cache aliasing on TPU."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires TPU backend")
+    for mode in ("mixed", "short_tail", "empty", "seq_lt_1024", "seq_oob"):
+        test_dynamic_guard_falls_back_cleanly(mode)
+    test_donate_argnums_preserves_cache_aliasing()
+
+
+@pytest.mark.tpu_test
+def test_fused_swa128_pallas_tpu_empty_window_and_entry_guards() -> None:
+    """Verify empty-window NaN-free behavior and entry guards on TPU."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("requires TPU backend")
+    _run_empty_window_and_entry_guard_checks()

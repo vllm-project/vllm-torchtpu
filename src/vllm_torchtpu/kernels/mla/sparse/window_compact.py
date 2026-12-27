@@ -26,14 +26,21 @@ from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
+from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 _NOPE_DIM = 512
 _ROPE_DIM = 64
 _NUM_HEADS = 64
+_HEADS_LOG2 = _NUM_HEADS.bit_length() - 1
 _PAGE_SIZE = 1024
 _WINDOW_SIZE = 128
 _TOKENS_FAST = 1024
+_PADDED_KEYS = _TOKENS_FAST + 2 * _WINDOW_SIZE
 _QUERY_TILE = 64
+_LOG2E = 1.4426950408889634
+_LN2 = 0.6931471805599453
 _GLM54_LOOP1_SM_SCALE = 0.0625
 _PHYSICAL_ROWS_PER_PAGE = 1152
 _PHYSICAL_WORDS_PER_ROW = 128
@@ -79,26 +86,170 @@ def _fetch_history_fp8(
     return _unpack_fp8(words[..., :128]), _unpack_fp8(words[..., 128:])
 
 
-def compact_swa128_stripe(
-    kv_cache: jax.Array,
+def _fused_swa128_pallas(
     ql_nope: jax.Array,
     q_pe: jax.Array,
+    hist_nope: jax.Array,
+    hist_rope: jax.Array,
     kv_c_normed: jax.Array,
     k_pe: jax.Array,
-    seq_lens: jax.Array,
-    block_tables: jax.Array,
+    prefix_lens: jax.Array,
+    *,
+    sm_scale: float,
+) -> tuple[jax.Array, jax.Array]:
+    """Fused 2-stage (128+128) Pallas causal SWA-128 kernel in TPU VMEM.
+
+    Keeps all active keys (127 history + 1024 incoming, zero-padded to
+    ``_PADDED_KEYS`` rows) resident in VMEM as BF16 and computes QK, causal
+    SWA-128 masking, exp2 softmax, FP32 LSE, and PV per 64-token query block
+    without materializing logits or probabilities in HBM. Empty-window rows
+    (all ``-inf`` logits) deterministically produce ``lse = -inf`` and
+    ``out = 0.0`` without ``NaN``.
+    """
+    assert _NUM_HEADS == (1 << _HEADS_LOG2)
+    num_tokens = ql_nope.shape[0]
+    bq = _QUERY_TILE
+    # Layout: [0..126] = history (prefix-127..prefix-1), [127..1150] = incoming
+    # tokens [0..1023], [1151.._PADDED_KEYS-1] = zero tail so [q0 : q0 + 2*W]
+    # stays strictly in bounds for every query tile.
+    pad_tail = _PADDED_KEYS - (_WINDOW_SIZE - 1 + num_tokens)
+    k_nope_all = jnp.concatenate(
+        (
+            hist_nope[0].astype(jnp.bfloat16),
+            kv_c_normed.astype(jnp.bfloat16),
+            jnp.zeros((pad_tail, _NOPE_DIM), dtype=jnp.bfloat16),
+        ),
+        axis=0,
+    )
+    k_rope_all = jnp.concatenate(
+        (
+            hist_rope[0].astype(jnp.bfloat16),
+            k_pe.astype(jnp.bfloat16),
+            jnp.zeros((pad_tail, _ROPE_DIM), dtype=jnp.bfloat16),
+        ),
+        axis=0,
+    )
+    scale_log2 = float(sm_scale * _LOG2E)
+
+    def _kernel(prefix_ref, qn_ref, qr_ref, kn_ref, kr_ref, o_ref, lse_ref):
+        q0 = pl.program_id(0) * bq
+        prefix = prefix_ref[0]
+        qn = qn_ref[...].reshape(bq * _NUM_HEADS, _NOPE_DIM)
+        qr = qr_ref[...].reshape(bq * _NUM_HEADS, _ROPE_DIM)
+
+        kn0 = kn_ref[pl.ds(q0, _WINDOW_SIZE), :]
+        kr0 = kr_ref[pl.ds(q0, _WINDOW_SIZE), :]
+        kn1 = kn_ref[pl.ds(q0 + _WINDOW_SIZE, _WINDOW_SIZE), :]
+        kr1 = kr_ref[pl.ds(q0 + _WINDOW_SIZE, _WINDOW_SIZE), :]
+
+        row_t = lax.shift_right_logical(
+            lax.broadcasted_iota(jnp.int32, (bq * _NUM_HEADS, _WINDOW_SIZE), 0),
+            jnp.int32(_HEADS_LOG2),
+        )
+        col0 = lax.broadcasted_iota(jnp.int32, (bq * _NUM_HEADS, _WINDOW_SIZE), 1)
+        col1 = col0 + _WINDOW_SIZE
+        qk_dims = (((1,), (1,)), ((), ()))
+        pv_dims = (((1,), (0,)), ((), ()))
+        scale_f32 = jnp.float32(scale_log2)
+
+        s0 = (
+            lax.dot_general(qn, kn0, qk_dims, preferred_element_type=jnp.float32)
+            + lax.dot_general(qr, kr0, qk_dims, preferred_element_type=jnp.float32)
+        ) * scale_f32
+        s0 = jnp.where(
+            (col0 >= row_t) & (prefix + q0 + col0 >= _WINDOW_SIZE - 1),
+            s0,
+            jnp.float32(-jnp.inf),
+        )
+
+        s1 = (
+            lax.dot_general(qn, kn1, qk_dims, preferred_element_type=jnp.float32)
+            + lax.dot_general(qr, kr1, qk_dims, preferred_element_type=jnp.float32)
+        ) * scale_f32
+        s1 = jnp.where(
+            (col1 < row_t + _WINDOW_SIZE) & (prefix + q0 + col1 >= _WINDOW_SIZE - 1),
+            s1,
+            jnp.float32(-jnp.inf),
+        )
+
+        m = jnp.maximum(
+            jnp.max(s0, axis=-1, keepdims=True), jnp.max(s1, axis=-1, keepdims=True)
+        )
+        has_valid = ~jnp.isneginf(m)
+        safe_m = jnp.where(has_valid, m, jnp.float32(0.0))
+        p0 = jnp.where(has_valid, jnp.exp2(s0 - safe_m), jnp.float32(0.0))
+        p1 = jnp.where(has_valid, jnp.exp2(s1 - safe_m), jnp.float32(0.0))
+        denom = jnp.sum(p0, axis=-1, keepdims=True) + jnp.sum(
+            p1, axis=-1, keepdims=True
+        )
+        denom_pos = denom > jnp.float32(0.0)
+        safe_denom = jnp.where(denom_pos, denom, jnp.float32(1.0))
+        lse = jnp.where(
+            has_valid & denom_pos,
+            (safe_m + jnp.log2(safe_denom)) * jnp.float32(_LN2),
+            jnp.float32(-jnp.inf),
+        )
+        lse_ref[...] = lse.reshape(bq, _NUM_HEADS)
+        inv_denom = jnp.where(
+            denom_pos, pltpu.reciprocal(safe_denom, approx=True), jnp.float32(0.0)
+        )
+        pv = lax.dot_general(
+            (p0 * inv_denom).astype(jnp.bfloat16),
+            kn0,
+            pv_dims,
+            preferred_element_type=jnp.float32,
+        ) + lax.dot_general(
+            (p1 * inv_denom).astype(jnp.bfloat16),
+            kn1,
+            pv_dims,
+            preferred_element_type=jnp.float32,
+        )
+        o_ref[...] = pv.astype(jnp.bfloat16).reshape(bq, _NUM_HEADS, _NOPE_DIM)
+
+    return pl.pallas_call(
+        _kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((num_tokens, _NUM_HEADS, _NOPE_DIM), jnp.bfloat16),
+            jax.ShapeDtypeStruct((num_tokens, _NUM_HEADS), jnp.float32),
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(num_tokens // bq,),
+            in_specs=[
+                pl.BlockSpec((bq, _NUM_HEADS, _NOPE_DIM), lambda g, _p: (g, 0, 0)),
+                pl.BlockSpec((bq, _NUM_HEADS, _ROPE_DIM), lambda g, _p: (g, 0, 0)),
+                pl.BlockSpec(memory_space=pltpu.VMEM),
+                pl.BlockSpec(memory_space=pltpu.VMEM),
+            ],
+            out_specs=(
+                pl.BlockSpec((bq, _NUM_HEADS, _NOPE_DIM), lambda g, _p: (g, 0, 0)),
+                pl.BlockSpec((bq, _NUM_HEADS), lambda g, _p: (g, 0)),
+            ),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            disable_bounds_checks=True,
+        ),
+        name="compact_swa128_pallas",
+    )(prefix_lens.astype(jnp.int32), ql_nope, q_pe, k_nope_all, k_rope_all)
+
+
+def _compact_swa128_stripe_jax(
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    hist_nope: jax.Array,
+    hist_rope: jax.Array,
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    prefix_lens: jax.Array,
     *,
     sm_scale: float,
     query_tile: int = _QUERY_TILE,
 ) -> tuple[jax.Array, jax.Array]:
-    """Compute causal SWA-128 attention and FP32 LSE over 64-row query stripes."""
+    """Pure-JAX BF16 reference implementation for causal SWA-128 attention."""
     num_tokens = ql_nope.shape[0]
     batch = 1
     num_groups = num_tokens // query_tile
-    prefix_lens = seq_lens[:batch] - num_tokens
-    block_table_2d = block_tables.reshape((seq_lens.shape[0], -1))
-    hist_nope, hist_rope = _fetch_history_fp8(kv_cache, block_table_2d, prefix_lens)
-
     k_count = _WINDOW_SIZE - 1 + query_tile
     stripe_ids = jnp.arange(num_groups, dtype=jnp.int32)[
         :, None
@@ -134,15 +285,23 @@ def compact_swa128_stripe(
 
     logits = jnp.where(mask[:, :, :, None, :], logits, jnp.float32(-jnp.inf))
     max_logits = logits.max(axis=-1, keepdims=True)
-    exp_scores = jnp.exp(logits - max_logits)
+    has_valid = ~jnp.isneginf(max_logits)
+    safe_max = jnp.where(has_valid, max_logits, jnp.float32(0.0))
+    exp_scores = jnp.where(has_valid, jnp.exp(logits - safe_max), jnp.float32(0.0))
     denom = exp_scores.sum(axis=-1, keepdims=True)
+    denom_pos = denom > jnp.float32(0.0)
+    safe_denom = jnp.where(denom_pos, denom, jnp.float32(1.0))
     lse = (
-        (max_logits + jnp.log(denom))
+        jnp.where(
+            has_valid & denom_pos,
+            safe_max + jnp.log(safe_denom),
+            jnp.float32(-jnp.inf),
+        )
         .reshape(num_tokens, _NUM_HEADS)
         .astype(jnp.float32)
     )
     probs = (
-        (exp_scores / denom)
+        jnp.where(denom_pos, exp_scores / safe_denom, jnp.float32(0.0))
         .reshape(batch * num_groups, query_tile * _NUM_HEADS, k_count)
         .astype(jnp.bfloat16)
     )
@@ -152,6 +311,58 @@ def compact_swa128_stripe(
         .astype(jnp.bfloat16)
     )
     return out, lse
+
+
+def compact_swa128_stripe(
+    kv_cache: jax.Array,
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    kv_c_normed: jax.Array,
+    k_pe: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    *,
+    sm_scale: float,
+    query_tile: int = _QUERY_TILE,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute causal SWA-128 attention and FP32 LSE over 64-row query stripes."""
+    num_tokens = ql_nope.shape[0]
+    batch = 1
+    prefix_lens = seq_lens[:batch] - num_tokens
+    block_table_2d = block_tables.reshape((seq_lens.shape[0], -1))
+    hist_nope, hist_rope = _fetch_history_fp8(kv_cache, block_table_2d, prefix_lens)
+    if (
+        jax.default_backend() == "tpu"
+        and query_tile == _QUERY_TILE
+        and ql_nope.shape == (_TOKENS_FAST, _NUM_HEADS, _NOPE_DIM)
+        and q_pe.shape == (_TOKENS_FAST, _NUM_HEADS, _ROPE_DIM)
+        and ql_nope.dtype == jnp.bfloat16
+        and q_pe.dtype == jnp.bfloat16
+        and kv_c_normed.shape == (_TOKENS_FAST, _NOPE_DIM)
+        and k_pe.shape == (_TOKENS_FAST, _ROPE_DIM)
+    ):
+        return _fused_swa128_pallas(
+            ql_nope,
+            q_pe,
+            hist_nope,
+            hist_rope,
+            kv_c_normed,
+            k_pe,
+            prefix_lens,
+            sm_scale=sm_scale,
+        )
+
+    return _compact_swa128_stripe_jax(
+        ql_nope,
+        q_pe,
+        hist_nope,
+        hist_rope,
+        kv_c_normed,
+        k_pe,
+        prefix_lens,
+        sm_scale=sm_scale,
+        query_tile=query_tile,
+    )
 
 
 def can_use_compact_swa128(
