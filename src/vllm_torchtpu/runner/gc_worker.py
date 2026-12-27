@@ -106,8 +106,7 @@ def start(worker: Any) -> str | None:
     """
     if _W.started:
         return None
-    vllm_config = getattr(worker, "vllm_config", None)
-    if not additional_config_bool(vllm_config, GC_WORKER_KEY):
+    if not additional_config_bool(worker.vllm_config, GC_WORKER_KEY):
         return None
     if not worker.scheduler_config.async_scheduling:
         logger.warning(

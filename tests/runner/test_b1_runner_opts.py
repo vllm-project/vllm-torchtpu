@@ -105,7 +105,16 @@ class TestGcWorker:
             gc_worker._reset_for_tests()
             gc.set_threshold(*saved_thresh)
 
-    def test_execute_dummy_batch_advances_gc_worker_lockstep(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "dp_step, expected_branch",
+        [
+            ((None, 0), "_dummy_run"),
+            ((8, 1), "_run_dp_idle_pairing"),
+        ],
+    )
+    def test_execute_dummy_batch_advances_gc_worker_lockstep(
+        self, monkeypatch, dp_step, expected_branch
+    ):
         saved_thresh = gc.get_threshold()
         gc_worker._reset_for_tests()
         period = 4
@@ -117,7 +126,7 @@ class TestGcWorker:
                 num_tokens_paddings=[8],
                 num_reqs_max_model_len=4,
                 max_num_blocks_per_req=2,
-                _dp_coordinated_step=Mock(return_value=(None, 0)),
+                _dp_coordinated_step=Mock(return_value=dp_step),
                 _dummy_run=Mock(),
                 _run_dp_idle_pairing=Mock(),
             )
@@ -127,7 +136,13 @@ class TestGcWorker:
 
             assert gc_worker._W.steps == period
             assert gc_worker._W.scheduled == 1
-            assert dummy_runner._dummy_run.call_count == period
+            other_branch = (
+                "_run_dp_idle_pairing"
+                if expected_branch == "_dummy_run"
+                else "_dummy_run"
+            )
+            assert getattr(dummy_runner, expected_branch).call_count == period
+            assert getattr(dummy_runner, other_branch).call_count == 0
         finally:
             gc_worker._reset_for_tests()
             gc.set_threshold(*saved_thresh)

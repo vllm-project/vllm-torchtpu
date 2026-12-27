@@ -125,7 +125,7 @@ SERIALIZE_COPY_WAIT_KEY = "tpu_serialize_copy_wait"
 # Runner stage timing mode ("full"|"cpu"|"off", default "full"). Host-only;
 # listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 STAGE_TIMING_MODE_KEY = "tpu_stage_timing_mode"
-_STAGE_TIMING_MODE_VALUES = frozenset({"full", "cpu", "off"})
+STAGE_TIMING_MODE_VALUES = frozenset({"full", "cpu", "off"})
 
 
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
@@ -214,10 +214,10 @@ def stage_timing_mode(vllm_config: "VllmConfig | None") -> str:
     if additional_config is None:
         return "full"
     value = additional_config.get(STAGE_TIMING_MODE_KEY, "full")
-    if not isinstance(value, str) or value not in _STAGE_TIMING_MODE_VALUES:
+    if not isinstance(value, str) or value not in STAGE_TIMING_MODE_VALUES:
         raise ValueError(
             f"additional_config[{STAGE_TIMING_MODE_KEY!r}] must be one of "
-            f"{sorted(_STAGE_TIMING_MODE_VALUES)}, got {value!r}"
+            f"{sorted(STAGE_TIMING_MODE_VALUES)}, got {value!r}"
         )
     return value
 

@@ -34,7 +34,9 @@ ThinkingBudgetStateHolder (and InputBatch's reasoning_config parameter):
 TPUModelRunner enforces thinking_token_budget with
 runner/thinking_budget_tracker.py. spec_decode/ngram_proposer.py puts
 torch's thread count back after starting numba's OpenMP pool moves it,
-since torch.compile guards on that count.
+since torch.compile guards on that count. InputBatch.refresh_metadata() also
+skips rebuilding self.sampling_metadata for non-pooling models on TPU (TPU
+sampling reads host tensors directly).
 
 TPUModelRunner applies no custom logits processors, so config-time
 logits_processors are rejected (platforms/tpu_platform.py
