@@ -18,6 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.kernels.experimental.glm52_moe.decode import decode
 from vllm_torchtpu.kernels.experimental.glm52_moe.kernel import (
     FusedMoEBlockConfig,
     fused_ep_moe_v2,
@@ -27,7 +28,8 @@ from vllm_torchtpu.kernels.experimental.glm52_moe.kernel import (
 @pytest.mark.tpu_test
 @pytest.mark.multichip
 @pytest.mark.parametrize(
-    ("rows", "tile", "block_k"), [(8, 32, None), (24, 40, None), (24, 40, 128)]
+    ("rows", "tile", "block_k"),
+    [(8, 32, None), (16, 56, None), (24, 40, None), (24, 40, 128)],
 )
 def test_hot_expert_prefetch_matches_independent_loads(rows, tile, block_k):
     ep, experts, hidden, inter = 4, 16, 512, 2048
@@ -94,3 +96,106 @@ def test_hot_expert_prefetch_matches_independent_loads(rows, tile, block_k):
     assert np.isfinite(actual).all() and np.any(actual)
     np.testing.assert_array_equal(actual[-1], 0)
     np.testing.assert_array_equal(actual, ref)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+@pytest.mark.parametrize("tokens_per_rank", [16, 32, 48])
+def test_decode_buckets_and_nan_padding_mask(tokens_per_rank):
+    """Exercise decode() for T=16/32/48 with NaN-masked padded rows and empty ranks."""
+    ep, experts, hidden, inter = 4, 16, 512, 2048
+    devices = jax.devices()
+    if devices[0].platform != "tpu" or len(devices) < ep:
+        pytest.skip("requires four TPU logical devices")
+    mesh = jax.sharding.Mesh(np.array(devices[:ep]), ("ep",))
+    groups = ((0, 1), (2, 3))
+    sh = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("ep"))
+    rep = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    rng = np.random.default_rng(320 + tokens_per_rank)
+
+    w13 = jax.device_put(
+        jnp.asarray(
+            rng.standard_normal((experts, hidden, 2 * inter)), jnp.float8_e4m3fn
+        ),
+        sh,
+    )
+    w2 = jax.device_put(
+        jnp.asarray(rng.standard_normal((experts, inter, hidden)), jnp.float8_e4m3fn),
+        sh,
+    )
+    s13 = jax.device_put(
+        jnp.asarray(rng.uniform(0.01, 0.04, (experts, 2 * inter)), jnp.float32), sh
+    )
+    s2 = jax.device_put(
+        jnp.asarray(rng.uniform(0.01, 0.04, (experts, hidden)), jnp.float32), sh
+    )
+    bias = jax.device_put(
+        jnp.asarray(rng.uniform(-0.1, 0.1, (experts,)), jnp.float32), rep
+    )
+    rank = jax.device_put(jnp.arange(ep, dtype=jnp.int32)[:, None], sh)
+
+    # TP2 replicated inputs across 2 DP groups; Zipf skew stresses multi-tile hot paths.
+    ranks_e = np.arange(1, experts + 1, dtype=np.float32)
+    x_dp = rng.standard_normal((ep // 2, tokens_per_rank, hidden)).astype(np.float32)
+    g_dp = (
+        rng.standard_normal((ep // 2, tokens_per_rank, experts)) * 0.5
+        + (2.0 * ranks_e ** (-1.15))[None, None, :]
+    ).astype(np.float32)
+
+    def run(x_dp_arr, g_dp_arr, mesh_ep_ranks=None):
+        x_in = jax.device_put(
+            jnp.asarray(
+                np.repeat(x_dp_arr, 2, axis=0).reshape(ep * tokens_per_rank, hidden),
+                jnp.bfloat16,
+            ),
+            sh,
+        )
+        g_in = jax.device_put(
+            jnp.asarray(
+                np.repeat(g_dp_arr, 2, axis=0).reshape(ep * tokens_per_rank, experts),
+                jnp.bfloat16,
+            ),
+            sh,
+        )
+        out = decode(
+            x_in,
+            w13,
+            w2,
+            s13,
+            s2,
+            g_in,
+            rank,
+            bias,
+            mesh=mesh,
+            groups=groups,
+            scale=2.5,
+            renormalize=True,
+            mesh_ep_ranks=mesh_ep_ranks,
+        )
+        return np.asarray(out).reshape(ep, tokens_per_rank, hidden)
+
+    full = run(x_dp, g_dp)
+    assert np.isfinite(full.astype(np.float32)).all() and np.any(full != 0)
+    for dp_idx in range(ep // 2):
+        np.testing.assert_array_equal(full[2 * dp_idx], full[2 * dp_idx + 1])
+
+    # Half-full NaN mask (second TP rank owns 0 valid rows), single row, and all-empty.
+    for valid_rows in (tokens_per_rank // 2, 1, 0):
+        g_masked = g_dp.copy()
+        g_masked[:, valid_rows:, :] = np.nan
+        masked = run(x_dp, g_masked)
+        assert np.isfinite(masked.astype(np.float32)).all()
+        if valid_rows > 0:
+            np.testing.assert_array_equal(
+                masked[:, :valid_rows].view(np.uint16),
+                full[:, :valid_rows].view(np.uint16),
+            )
+        if valid_rows < tokens_per_rank:
+            np.testing.assert_array_equal(masked[:, valid_rows:], 0)
+
+    # Non-identity mesh_ep_ranks with one empty DP group.
+    g_perm = g_dp.copy()
+    g_perm[1, :, :] = np.nan
+    perm_out = run(x_dp, g_perm, mesh_ep_ranks=(0, 2, 3, 1))
+    assert np.isfinite(perm_out.astype(np.float32)).all()
+    np.testing.assert_array_equal(perm_out[2:], 0)

@@ -1379,3 +1379,99 @@ def test_the_built_op_lets_the_kernel_pick_the_tile(monkeypatch):
     rank = jnp.zeros((1, 1), dtype=jnp.int32)
     closures[0](x, None, None, None, None, jnp.zeros((8, 4)), rank)
     assert kernel.call_args.kwargs["capacity"] is None
+
+
+@pytest.mark.parametrize(
+    ("tokens_per_rank", "flag", "expects_decode"),
+    [
+        (16, True, True),
+        (32, True, True),
+        (48, True, True),
+        (32, False, False),
+        (64, True, False),
+        (1024, True, False),
+    ],
+)
+def test_glm52_sgl_decode_dispatch_shapes(
+    monkeypatch, tokens_per_rank, flag, expects_decode
+):
+    """EP32 TP2 decode buckets T=16/32/48 hit glm52_moe.decode; others stay native."""
+    from unittest.mock import Mock
+
+    from vllm_torchtpu.kernels.experimental.glm52_moe import decode as glm52_decode
+    from vllm_torchtpu.kernels.fused_moe import v2
+
+    monkeypatch.setattr(bridge, "_OPS", {})
+    monkeypatch.setattr(envs, "TPU_GLM52_SGL_MOE_DECODE", flag)
+    closures = []
+    monkeypatch.setattr(
+        bridge, "jax_op", lambda name, fn, **kwargs: closures.append(fn) or Mock()
+    )
+    native = Mock(side_effect=lambda x, *args, **kwargs: x)
+    sgl_decode = Mock(side_effect=lambda x, *args, **kwargs: x)
+    monkeypatch.setattr(v2, "fused_ep_moe_v2", native)
+    monkeypatch.setattr(glm52_decode, "decode", sgl_decode)
+
+    mesh = SimpleNamespace(size=32)
+    groups = tuple((2 * i, 2 * i + 1) for i in range(16))
+    bridge._build_op(
+        mesh,
+        8,
+        True,
+        "silu",
+        None,
+        False,
+        weight_format="fp8",
+        scoring_fn="sigmoid",
+        has_score_bias=True,
+        routed_scaling_factor=2.5,
+        token_replica_groups=groups,
+    )
+    x = SimpleNamespace(shape=(tokens_per_rank * 32, 6144))
+    w1 = SimpleNamespace(shape=(256, 6144, 4096))
+    gating = SimpleNamespace(astype=lambda dtype: "gating_f32")
+    bias = SimpleNamespace(astype=lambda dtype: "bias_f32")
+    out = closures[0](x, w1, None, None, None, gating, None, bias)
+    assert out is x
+    assert sgl_decode.called is expects_decode
+    assert native.called is (not expects_decode)
+
+
+@pytest.mark.parametrize(
+    ("local_rows", "expected_bt", "expected_tile"),
+    [(8, 8, 32), (16, 16, 56), (24, 24, 40)],
+)
+def test_glm52_decode_block_config_validates_all_decode_buckets(
+    local_rows, expected_bt, expected_tile
+):
+    from vllm_torchtpu.kernels.experimental.glm52_moe.decode import (
+        _decode_block_config,
+    )
+    from vllm_torchtpu.kernels.experimental.glm52_moe.kernel import (
+        validate_fused_moe_block_config,
+    )
+
+    cfg = _decode_block_config(local_rows)
+    assert cfg.bt == expected_bt
+    assert cfg.btc == expected_tile
+    assert cfg.bts == expected_tile
+    assert cfg.bf == 1024
+    validate_fused_moe_block_config(
+        num_tokens=local_rows * 32,
+        num_experts=256,
+        top_k=8,
+        hidden_size=6144,
+        intermediate_size=2048,
+        dtype=jnp.bfloat16,
+        ep_size=32,
+        block_config=cfg,
+    )
+
+
+def test_glm52_decode_block_config_rejects_unsupported_local_rows():
+    from vllm_torchtpu.kernels.experimental.glm52_moe.decode import (
+        _decode_block_config,
+    )
+
+    with pytest.raises(ValueError, match="local_rows=12"):
+        _decode_block_config(12)
