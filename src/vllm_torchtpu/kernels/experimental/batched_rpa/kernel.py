@@ -874,6 +874,16 @@ def create_allocs(
     return q_alloc, kv_cache_alloc, o_alloc, lse_alloc
 
 
+def schedule_read_size(
+    element_size: int, num_steps: int | jax.Array, capacity: int
+) -> int | jax.Array:
+    """Entries of one schedule leaf a chunk fetches into SMEM: its steps'
+    entries rounded up to 128 (whole 512-byte rows), at most `capacity`. The
+    fetch runs before any KV DMA can be issued, so it reads what the steps need
+    and little more."""
+    return jnp.minimum(utils.align_to(element_size * num_steps, 128), capacity)
+
+
 def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
     serve = cfgs.serve
     name = f"RPA{cfgs.mode.symbol}-{serve.kv_layout.symbol}-p{serve.page_size}"
@@ -1130,8 +1140,8 @@ def rpa_kernel(
                         ref[...] = jnp.zeros_like(ref)
 
                 def execute_schedule_chunk(start_step, num_steps):
-                    # All reads are aligned to 128 and some extra steps are
-                    # copied in the process.
+                    # All reads start at a 128-step boundary, so some extra
+                    # steps are copied in the process.
                     aligned_start_step = (start_step // 128) * 128
                     prefix_steps = start_step - aligned_start_step
 
@@ -1141,9 +1151,9 @@ def rpa_kernel(
                     for h, s in zip(flat_hbm, flat_smem):
                         if jax.typeof(h).memory_space == pltpu.HBM:
                             element_size = s.shape[0] // cfgs.max_steps_ub
-                            read_size = element_size * (num_steps + prefix_steps)
-                            read_size = utils.align_to(read_size, 1024)
-                            read_size = jnp.minimum(read_size, s.shape[0])
+                            read_size = schedule_read_size(
+                                element_size, num_steps + prefix_steps, s.shape[0]
+                            )
 
                             src_off = element_size * aligned_start_step
                             src_off = pl.multiple_of(src_off, 128)
