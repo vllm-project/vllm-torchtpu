@@ -532,9 +532,14 @@ def shifted_post_pre_rms(
             gate_outputs = ()
         kernel(*inputs, yh, vh, mh, sh, tuple(gate_outputs), *scratch)
 
+    if constrain_activations_to_hbm:
+        # x is read where its producer left it at decode sizes (_in_place_spec).
+        x_spec, x_arg = _in_place_spec(t), _hbm_unless_in_place(t, x)
+    else:
+        x_spec, x_arg = hbm, x
     outputs = pl.pallas_call(
         wrapped,
-        in_specs=[hbm, hbm, gate_spec, gate_spec, gate_spec, hbm]
+        in_specs=[x_spec, hbm, gate_spec, gate_spec, gate_spec, hbm]
         + [tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in norm_args)]
         + [tuple(hbm for _ in param_args)]
         + [hbm] * len(alias_args),
@@ -579,9 +584,7 @@ def shifted_post_pre_rms(
             {6 + len(norm_args) + len(param_args): 0} if alias_args else {}
         ),
     )(
-        pltpu.with_memory_space_constraint(x, pltpu.HBM)
-        if constrain_activations_to_hbm
-        else x,
+        x_arg,
         pltpu.with_memory_space_constraint(flat, pltpu.HBM)
         if constrain_activations_to_hbm
         else flat,
@@ -743,10 +746,9 @@ def _gate_values(
     return pre_mix, post_mix, comb_mix
 
 
-# Largest token count whose gates the kernel reads where the previous seam left
-# them, in VMEM (fused_gates): the kernel only DMAs them, so pinning them to HBM
-# made XLA evict each one first, and wait for it. x stays pinned: unpinned, XLA
-# stages the attention output (HBM) into VMEM before the FFN seam, and waits.
+# Largest token count whose gates and x the kernel reads where their producer
+# left them, often VMEM: the kernel only DMAs them, so pinning them to HBM made
+# XLA evict each one first, and wait for it (the MoE combine leaves x in VMEM).
 IN_PLACE_MAX_TOKENS = 192
 
 
