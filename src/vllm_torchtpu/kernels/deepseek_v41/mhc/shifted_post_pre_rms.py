@@ -445,7 +445,8 @@ def shifted_post_pre_rms(
                 output_copy(tile_index, 0).start()
                 output_copy(tile_index, 1).start()
             projection_buf[...] = project(yr)
-            store_projection(previous_projected, jnp.maximum(tile_index - 1, 0))
+            if num_tiles > 1:  # a single tile has no previous projection
+                store_projection(previous_projected, jnp.maximum(tile_index - 1, 0))
 
         def project(yr):
             if weight_chunks == 1:
