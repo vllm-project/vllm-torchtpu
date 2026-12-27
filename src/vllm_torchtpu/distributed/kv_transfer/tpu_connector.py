@@ -26,6 +26,7 @@ import threading
 import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
@@ -670,6 +671,19 @@ def _stage3_profiled(label: str, fn: Any, *args: Any, **kwargs: Any) -> Any:
     return result
 
 
+def _log_failed_publication(publication: Future) -> None:
+    """Logs a failed Stage-3 publication when it fails; the model-runner
+    thread raises it at its next publication, which an idle producer may
+    not reach soon."""
+    exc = publication.exception()
+    if exc is not None:
+        logger.error(
+            "Stage-3 producer registration failed on the publisher thread; "
+            "the next step raises it",
+            exc_info=exc,
+        )
+
+
 def _register_request_blocks_prelowered(
     facade: Any,
     *,
@@ -1259,14 +1273,34 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
             return worker.take_finished_recving
         return None
 
+    @property
+    def publishes_sends_async(self) -> bool:
+        """The worker registers its sends on a publisher thread handed them
+        by publish_sends (TPU_RAIDEN_STAGE3_ASYNC_PUBLISH)."""
+        worker = self.connector_worker
+        return (
+            isinstance(worker, TPURaidenConnectorWorker)
+            and worker.publishes_sends_async
+        )
+
+    def publish_sends(self, metadata: Any) -> None:
+        """Hands a forward step's sends to the publisher before the step's DP
+        rendezvous and dispatch; the step's start_load_kv then skips them."""
+        assert isinstance(self.connector_worker, TPURaidenConnectorWorker)
+        assert isinstance(metadata, TPUConnectorMetadata)
+        self.connector_worker.publish_sends(metadata)
+
     def fence_kv_writes(self) -> Any:
         """An event over every KV write enqueued so far, or None when the
-        bound metadata publishes nothing. Taken before a forward is dispatched
-        and passed to start_load_kv after it, it lets publication wait for the
-        earlier steps' writes without waiting for that forward."""
+        bound metadata publishes nothing (or publish_sends already handed it
+        over). Taken before a forward is dispatched and passed to
+        start_load_kv after it, it lets publication wait for the earlier
+        steps' writes without waiting for that forward."""
         assert isinstance(self.connector_worker, TPURaidenConnectorWorker)
         assert isinstance(self._connector_metadata, TPUConnectorMetadata)
-        if not self._connector_metadata.reqs_to_send:
+        if not self._connector_metadata.reqs_to_send or (
+            self.connector_worker.published_early(self._connector_metadata)
+        ):
             return None
         return self.connector_worker.fence_kv_writes()
 
@@ -3121,6 +3155,28 @@ class TPURaidenConnectorWorker:
                 "TPU_RAIDEN_STAGE3_EARLY_RECV_REPORT supports TP1 decode workers "
                 f"only (tp_size={self.tp_size}). Unset it for this deployment."
             )
+        # TPU_RAIDEN_STAGE3_ASYNC_PUBLISH: one publisher thread registers the
+        # producer's sends (publish_sends); _stage3_publication is the one it
+        # holds, _stage3_published_metadata the metadata it was handed last.
+        self._stage3_async_publish = (
+            self.is_producer
+            and not self.config.is_kv_consumer
+            and dist_utils.get_stage3_async_publish_enabled()
+        )
+        if self._stage3_async_publish and not self._raiden_stage3_enabled():
+            raise ValueError(
+                "TPU_RAIDEN_STAGE3_ASYNC_PUBLISH needs the Stage-3 transport. "
+                "Unset it for this deployment."
+            )
+        if self._stage3_async_publish and self._stage3_dsv4_debug_enabled():
+            raise ValueError(
+                "TPU_RAIDEN_STAGE3_ASYNC_PUBLISH cannot run with "
+                "TPU_RAIDEN_DSV4_DEBUG_CHECKSUMS=1: the producer's page digests "
+                "read the device from the registering thread."
+            )
+        self._stage3_publisher: ThreadPoolExecutor | None = None
+        self._stage3_publication: Future | None = None
+        self._stage3_published_metadata: TPUConnectorMetadata | None = None
         self.transfer_stats = TpuKVConnectorStats()
         dist_utils.configure_raiden_telemetry()
         logger.info(
@@ -4341,6 +4397,81 @@ class TPURaidenConnectorWorker:
         fence.record()
         return fence
 
+    @property
+    def publishes_sends_async(self) -> bool:
+        return self._stage3_async_publish
+
+    def publish_sends(self, metadata: TPUConnectorMetadata) -> None:
+        """TPU_RAIDEN_STAGE3_ASYNC_PUBLISH, at the start of a forward step:
+        hands the publisher this step's sends (requests that finished in
+        earlier steps) behind a fence over the KV writes enqueued so far, so
+        they are registered once those writes land instead of after this
+        step's DP rendezvous and dispatch. start_load_kv then skips them."""
+        kv_fence = self.fence_kv_writes() if metadata.reqs_to_send else None
+        self._publish_sends_async(metadata, kv_fence)
+
+    def published_early(self, metadata: TPUConnectorMetadata) -> bool:
+        return metadata is self._stage3_published_metadata
+
+    def _publish_sends_async(
+        self, metadata: TPUConnectorMetadata, kv_fence: Any
+    ) -> None:
+        """Queues metadata's publication behind the previous step's, after
+        waiting for that one: the model-runner thread never runs more than one
+        unpublished step ahead, as when it waited for each step's fence."""
+        if self.published_early(metadata):
+            return
+        self.await_published_sends()
+        if metadata.reqs_to_send and kv_fence is None:
+            kv_fence = self.fence_kv_writes()
+        if self._stage3_publisher is None:
+            self._stage3_publisher = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix=f"raiden-stage3-publish-r{self.tp_rank}",
+            )
+        self._stage3_publication = self._stage3_publisher.submit(
+            self._publish_after_fence, metadata, kv_fence
+        )
+        self._stage3_publication.add_done_callback(_log_failed_publication)
+        self._stage3_published_metadata = metadata
+
+    def await_published_sends(self) -> None:
+        """Waits for the queued publication, raising its error here."""
+        publication, self._stage3_publication = self._stage3_publication, None
+        if publication is not None:
+            publication.result()
+
+    def _publish_after_fence(
+        self, metadata: TPUConnectorMetadata, kv_fence: Any
+    ) -> None:
+        """Publisher thread. The registration tables are get_finished's too:
+        each registration and its table entry land under _stage3_poll_lock,
+        so no native terminal of a send is polled before its entry exists. A
+        get_finished that runs meanwhile waits for the registration RPCs."""
+        if kv_fence is not None:
+            t_sync = time.perf_counter()
+            kv_fence.synchronize()
+            self._stage3_last_sync_ms = (time.perf_counter() - t_sync) * 1000
+        with self._stage3_poll_lock:
+            self._register_stage3_sends(metadata)
+
+    def _register_stage3_sends(self, metadata: TPUConnectorMetadata) -> None:
+        """Registers metadata's sends with the controller once their KV is
+        written (and prunes expired tombstones when there are none)."""
+        if _use_raiden_dsv4_admission():
+            if metadata.reqs_to_send:
+                _stage3_profiled(
+                    "producer register",
+                    self._register_stage3_request_blocks_dsv4,
+                    metadata,
+                )
+            else:
+                self._register_stage3_request_blocks_dsv4(metadata)
+        elif _use_raiden_glm_admission() or _uses_tp_stage3_source(self.vllm_config):
+            self._register_stage3_request_row_spans(metadata)
+        else:
+            self._register_stage3_request_blocks(metadata)
+
     def process_send_load(
         self,
         metadata: TPUConnectorMetadata,
@@ -4355,6 +4486,9 @@ class TPURaidenConnectorWorker:
         if not self.is_producer:
             self._stage3_dsv4_debug_digest_finished(metadata)
         if self.is_producer:
+            if self._stage3_async_publish:
+                self._publish_sends_async(metadata, kv_fence)
+                return
             if metadata.reqs_to_send and (
                 kv_fence is not None
                 or self.vllm_config.speculative_config is not None
@@ -4372,21 +4506,7 @@ class TPURaidenConnectorWorker:
                     synchronize_tensors(self._flattened_kv_cache_tensors(), wait=True)
                 self._stage3_last_sync_ms = (time.perf_counter() - t_sync) * 1000
             if self._raiden_stage3_enabled():
-                if _use_raiden_dsv4_admission():
-                    if metadata.reqs_to_send:
-                        _stage3_profiled(
-                            "producer register",
-                            self._register_stage3_request_blocks_dsv4,
-                            metadata,
-                        )
-                    else:
-                        self._register_stage3_request_blocks_dsv4(metadata)
-                elif _use_raiden_glm_admission() or _uses_tp_stage3_source(
-                    self.vllm_config
-                ):
-                    self._register_stage3_request_row_spans(metadata)
-                else:
-                    self._register_stage3_request_blocks(metadata)
+                self._register_stage3_sends(metadata)
                 return
             for req_id, req_meta in metadata.reqs_to_send.items():
                 engine.register_read(req_id, req_meta.uuid, req_meta.local_block_ids)

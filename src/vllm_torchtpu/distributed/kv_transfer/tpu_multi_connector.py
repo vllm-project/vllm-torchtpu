@@ -60,6 +60,17 @@ class TPUMultiConnector(MultiConnector):
             getattr(c, "publishes_sends_only", False) for c in self._connectors
         )
 
+    @property
+    def publishes_sends_async(self) -> bool:
+        """A child registers its sends on a publisher thread (publish_sends)."""
+        return any(getattr(c, "publishes_sends_async", False) for c in self._connectors)
+
+    def publish_sends(self, metadata: Any) -> None:
+        """Hands each publishing child its part of a forward step's metadata."""
+        for c, child_metadata in zip(self._connectors, metadata.metadata, strict=True):
+            if getattr(c, "publishes_sends_async", False):
+                c.publish_sends(child_metadata)
+
     def fence_kv_writes(self) -> Any:
         """The one fencing child's fence; start_load_kv hands it to every
         child, and the others ignore it."""

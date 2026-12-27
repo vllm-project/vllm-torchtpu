@@ -476,6 +476,18 @@ def _early_finished_recving(async_scheduling: bool) -> Callable[[], set[str]] | 
     return poll
 
 
+def _publish_kv_sends_early(scheduler_output) -> None:
+    """With a connector that publishes on its own thread
+    (TPU_RAIDEN_STAGE3_ASYNC_PUBLISH): hand it a forward step's sends before
+    the DP rendezvous and the dispatch, so a send is registered when its KV
+    writes land rather than after the step is dispatched."""
+    if not TPUModelRunner._kv_sends_deferrable():
+        return
+    kv_connector = get_kv_transfer_group()
+    if getattr(kv_connector, "publishes_sends_async", False):
+        kv_connector.publish_sends(scheduler_output.kv_connector_metadata)
+
+
 def _build_kv_connector_output(
     *,
     finished_sending: set[str] | None,
@@ -4358,6 +4370,7 @@ class TPUModelRunner(GPUModelRunner):
                         f"num_prompt_tokens={num_prompt}. "
                         "Set SamplingParams(max_tokens=1) at the service entry."
                     )
+        _publish_kv_sends_early(scheduler_output)
         num_decode_reqs, num_windowed_reqs, target_num_chunks = (
             self._coordinate_dp_step(scheduler_output)
         )

@@ -150,6 +150,14 @@ def get_stage3_early_recv_report_enabled() -> bool:
     return envs.TPU_RAIDEN_STAGE3_EARLY_RECV_REPORT
 
 
+def get_stage3_async_publish_enabled() -> bool:
+    """A producer worker registers each step's sends on a publisher thread,
+    handed them when the step starts, which waits for their KV writes and
+    registers them; off, the model-runner thread registers them after the
+    step's DP rendezvous and dispatch, waiting for those writes there."""
+    return envs.TPU_RAIDEN_STAGE3_ASYNC_PUBLISH
+
+
 def get_stage3_test_registration_delay_s() -> float:
     """TEST-ONLY fault injection: delay the producer's Stage-3 request-block
     registration by this many seconds to widen the out-of-band
