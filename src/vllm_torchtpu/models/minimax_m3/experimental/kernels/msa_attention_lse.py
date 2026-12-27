@@ -5563,9 +5563,13 @@ def decode_tiles_per_body(num_tokens: int) -> int:
     return _DECODE_TILES_PER_BODY_PAIR8
 
 
-# Sending msa_decode_pair8 decode calls (`msa_dcp_heads._dcp_attend`) take
-# their rows padded to whole tile sets a KV head (`decode_whole_set_tokens`).
+# Sending msa_decode_pair8 decode calls (`msa_dcp_heads._dcp_attend`) of at
+# least `_DECODE_WHOLE_SETS_MIN_TOKENS` rows take their rows padded to whole
+# tile sets a KV head (`decode_whole_set_tokens`). Below it the served decode
+# capture (j-95e7a94a, real weights) shows no short-set penalty: 224 rows ran
+# 44.2 us a layer against 47.5 at 192.
 _DECODE_WHOLE_SETS = True
+_DECODE_WHOLE_SETS_MIN_TOKENS = 256
 
 
 def decode_whole_set_tokens(num_tokens: int) -> int:
@@ -5579,12 +5583,13 @@ def decode_whole_set_tokens(num_tokens: int) -> int:
     105.4 at 448). The padded rows hold no token (they lie past
     ``cu_q_lens[-1]``, so they select no pages) and the real tiles' outputs
     are the same bits; their partials still cross the send merge (+7% rows
-    at 480 tokens, +14% at 224). Returns `num_tokens` unchanged when it
-    already fills whole sets, or when the padded count would exceed
-    `_DECODE_MAX_TOKENS` or change the set size."""
+    at 480 tokens). Returns `num_tokens` unchanged when it already fills
+    whole sets, is below `_DECODE_WHOLE_SETS_MIN_TOKENS`, or when the padded
+    count would exceed `_DECODE_MAX_TOKENS` or change the set size."""
     block_q = msa_attention.SMALL_BATCH_BLOCK_Q
     if not (_DECODE_WHOLE_SETS and decode_pair() and decode_pair8()) or (
-        num_tokens % block_q or num_tokens > _DECODE_MAX_TOKENS
+        num_tokens % block_q
+        or not _DECODE_WHOLE_SETS_MIN_TOKENS <= num_tokens <= _DECODE_MAX_TOKENS
     ):
         return num_tokens
     unit = decode_tiles_per_body(num_tokens) * block_q
