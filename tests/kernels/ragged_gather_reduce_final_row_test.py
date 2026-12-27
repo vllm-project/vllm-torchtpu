@@ -44,6 +44,8 @@ def _config(tokens=4096, hidden=6144, topk=8, dtype=jnp.bfloat16):
 
 def test_final_row_scatter_shape():
     assert _config().use_final_row_scatter
+    assert _config().col_chunk_size == 768
+    assert _config().num_col_chunks == 4
     assert not _config(tokens=64).use_final_row_scatter
     assert not _config(hidden=4096).use_final_row_scatter
     assert not _config(topk=4).use_final_row_scatter
@@ -60,6 +62,7 @@ def test_final_row_scatter_requires_exact_rows(rows):
 def test_final_row_scatter_rejects_mismatched_rows(input_size, source_rows):
     cfg = dataclasses.replace(_config(), input_size=input_size, source_rows=source_rows)
     assert cfg.use_final_row_scatter is False
+    assert cfg.col_chunk_size == 1024
 
 
 @pytest.mark.parametrize("count", [0, 1, 15, 16, 17, 63, 64, 65, 128, 155])
