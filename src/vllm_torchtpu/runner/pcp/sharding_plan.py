@@ -360,6 +360,9 @@ class PcpShardingPlan(ABC):
         # step's prepare waits on that fence before dropping these host tensors.
         hosts = (local_indices_cpu, owner_mask_cpu)
         self._keepalive.extend(hosts)
+        from vllm_torchtpu.runner import l6_fskip as _l6_fskip
+
+        _l6_fskip.S.n += 1
         self.logits_local_indices, self.logits_owner_mask = (
             t.to(device, non_blocking=True) for t in hosts
         )

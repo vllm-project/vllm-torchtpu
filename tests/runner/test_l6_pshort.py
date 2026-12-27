@@ -70,7 +70,6 @@ STREAMS = [
 def env(monkeypatch):
     for k in ENV_KEYS:
         monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("VLLM_TPU_POSTFWD_FUSED", "1")
     undo = H.install_eager_programs()
     monkeypatch.setattr(l6_ab.time, "time_ns", lambda: 10**18)  # one wall-clock window
     monkeypatch.setattr(l6_ab.logger, "info", lambda *a, **k: None)
@@ -284,8 +283,8 @@ def _lean_perturbations():
         return f
 
     def postfwd_off(r, st, a):
-        os.environ.pop("VLLM_TPU_POSTFWD_FUSED")
-        return lambda: os.environ.__setitem__("VLLM_TPU_POSTFWD_FUSED", "1")
+        r._postfwd_fused = False
+        return lambda: setattr(r, "_postfwd_fused", True)
 
     def flush(r, st, a):
         pre = r._pre_async_results

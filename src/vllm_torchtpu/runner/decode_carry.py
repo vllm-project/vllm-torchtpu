@@ -320,7 +320,7 @@ def _check(
         return None, "stale"
     if start_index != 0 or num_reqs != runner.input_batch.num_reqs:
         return None, "chunk"
-    if not envs.VLLM_TPU_POSTFWD_FUSED or not _layout_ok(
+    if not getattr(runner, "_postfwd_fused", False) or not _layout_ok(
         runner, layout_plan, padded_total
     ):
         return None, "config"
@@ -424,9 +424,7 @@ def rejected_indices(
     return seq_idx_np, pos_idx_np
 
 
-def reuse_upload(
-    runner: Any, slot: str, host: torch.Tensor, what: str
-) -> torch.Tensor:
+def reuse_upload(runner: Any, slot: str, host: torch.Tensor, what: str) -> torch.Tensor:
     """``_upload_unless_unchanged`` with an engagement count."""
     prev = runner._h2d_reuse.get(slot)
     dev = runner._upload_unless_unchanged(slot, host)

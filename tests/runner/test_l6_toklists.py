@@ -267,7 +267,6 @@ def test_modify_prev_results_lists_equal_tensor_path(clean, name, ev):
     commits (output_token_ids, token_ids_cpu, num_tokens_no_spec) and every prepared
     input are
     equal with the copy states on the lists path and on the tensor path."""
-    clean.setenv("VLLM_TPU_POSTFWD_FUSED", "1")
     undo = H.install_eager_programs()
     try:
         shape = SHAPES[name]

@@ -45,7 +45,6 @@ from typing import Any
 import numpy as np
 import torch
 
-from vllm_torchtpu import envs
 from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.layers.core.sequence_layout import AllSequenceLayoutPlanner
 from vllm_torchtpu.logger import init_logger
@@ -188,7 +187,7 @@ def _plan(
         or runner.mamba_slot_read_offsets is None
         or runner.speculative_config is None
         or not runner.scheduler_config.async_scheduling
-        or not envs.VLLM_TPU_POSTFWD_FUSED
+        or not getattr(runner, "_postfwd_fused", False)
     ):
         return _no("config")
     nd = max(0, min(rpa_num_decode_reqs, n))
@@ -254,9 +253,7 @@ def _cached(runner: Any, so: Any, p: _Plan) -> bool:
     return True
 
 
-def _full(
-    runner: Any, so: Any, st: Any, c: Any, n: int, total: int, nd: int, nw: int
-):
+def _full(runner: Any, so: Any, st: Any, c: Any, n: int, total: int, nd: int, nw: int):
     """The first step of an epoch (or after a cached check failed): build and verify
     everything by value, as the full path would compute it."""
     tr = _tr()
@@ -278,9 +275,7 @@ def _full(
     )
     if target != st.target or n > target:
         return _no("batch")
-    p.padded_num_reqs = tr._get_padded_num_reqs_with_upper_limit(
-        n, runner.max_num_reqs
-    )
+    p.padded_num_reqs = tr._get_padded_num_reqs_with_upper_limit(n, runner.max_num_reqs)
     layout_plan = p.layout_plan = planner.prepare_real(
         runner=runner,
         scheduler_output=so,

@@ -70,7 +70,6 @@ from typing import Any
 
 import numpy as np
 
-from vllm_torchtpu import envs
 from vllm_torchtpu.core import l6_ab as _l6_ab
 from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
 from vllm_torchtpu.logger import init_logger
@@ -140,7 +139,7 @@ def fast(
         return None
     sl = layout_plan.token_slice
     if (
-        not envs.VLLM_TPU_POSTFWD_FUSED
+        not getattr(runner, "_postfwd_fused", False)
         or getattr(runner, "_pcp_enabled", False)
         or getattr(runner, "uses_mrope", False)
         or layout_plan.kind is not SequenceLayoutKind.ALL

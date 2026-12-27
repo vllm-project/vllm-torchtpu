@@ -125,7 +125,6 @@ def env(monkeypatch):
     _clear_l6_env(monkeypatch)
     for k in A.ADAPTER_ENV:
         monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("VLLM_TPU_POSTFWD_FUSED", "1")
     undo = A.install_eager_programs()
     monkeypatch.setattr(l6_ab.time, "time_ns", lambda: 10**18)  # one wall-clock window
     monkeypatch.setattr(l6_ab.logger, "info", lambda *a, **k: None)

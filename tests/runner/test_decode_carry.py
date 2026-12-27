@@ -19,9 +19,9 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
+from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
 
 from vllm_torchtpu.core import l6_ab
-from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
 from vllm_torchtpu.runner import decode_carry
 from vllm_torchtpu.runner.tpu_runner_async_output import subtract_substitute_extract
 
@@ -89,7 +89,6 @@ def test_carry_subtract_substitute_extract_matches_reference():
 def test_decode_carry_check_steady_and_refusals(monkeypatch):
     """begin() accepts a matching steady step and refuses batch/seq/pos/pad drift."""
     monkeypatch.setenv("VLLM_TPU_L6_DECODE_CARRY", "1")
-    monkeypatch.setenv("VLLM_TPU_POSTFWD_FUSED", "1")
     l6_ab._resolve()
     l6_ab.begin_step()
 
@@ -114,10 +113,9 @@ def test_decode_carry_check_steady_and_refusals(monkeypatch):
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
         input_batch=SimpleNamespace(num_reqs=2, req_ids=["r0", "r1"]),
         seq_lens_np=np.array([10, 20, 0, 0], dtype=np.int32),
-        positions_np=np.array(
-            [6, 7, 8, 9, 16, 17, 18, 19, 0, 0, 0, 0], dtype=np.int32
-        ),
+        positions_np=np.array([6, 7, 8, 9, 16, 17, 18, 19, 0, 0, 0, 0], dtype=np.int32),
         _pre_async_results=pre1,
+        _postfwd_fused=True,
     )
 
     # First step: no state yet -> uploaded (why_nostate).
@@ -257,7 +255,6 @@ def test_decode_carry_check_steady_and_refusals(monkeypatch):
     assert l6_ab._state["counts"].get("carry.why_rej") == 1
 
     monkeypatch.delenv("VLLM_TPU_L6_DECODE_CARRY")
-    monkeypatch.delenv("VLLM_TPU_POSTFWD_FUSED")
     l6_ab._resolve()
 
 

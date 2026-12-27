@@ -30,9 +30,9 @@ from types import SimpleNamespace as NS
 
 import numpy as np
 import torch
+from vllm_torchtpu.layers.core.sequence_layout import AllSequenceLayoutPlanner
 
 from vllm_torchtpu.core import l6_ab
-from vllm_torchtpu.layers.core.sequence_layout import AllSequenceLayoutPlanner
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.speculative_decoding_manager import SpeculativeDecodingManager
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -187,6 +187,7 @@ def make_runner(
     r._pre_async_results = None
     r._last_sequence_layout_plan = None
     r.warmup_done = False
+    r._postfwd_fused = True
 
     def build_attention_metadata(**_kwargs):
         return {"layer.0": r._attn_metadata_builder_ctx}, None

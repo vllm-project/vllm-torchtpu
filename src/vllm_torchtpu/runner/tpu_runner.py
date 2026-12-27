@@ -191,6 +191,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     stage_h2d_upload,
     zeros_h2d_source,
 )
+from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.lora.lora_manager import TPUWorkerLoRAManager
 from vllm_torchtpu.megakernel import adapter as megakernel_adapter
@@ -4238,7 +4239,14 @@ class TPUModelRunner(GPUModelRunner):
                 total=int(total_num_scheduled_tokens),
                 padded_total=int(padded_total_num_scheduled_tokens),
                 target=target_num_reqs,
-                layout_plan=layout_plan,
+                layout_plan=(
+                    self.pcp_manager.sharding_plan
+                    if self.pcp_manager is not None
+                    else SimpleNamespace(
+                        kind=SequenceLayoutKind.ALL,
+                        token_slice=local_token_slice,
+                    )
+                ),
             )
             if _decode_carry.on()
             else None
@@ -4455,11 +4463,7 @@ class TPUModelRunner(GPUModelRunner):
             # Compute and copy to device (first call or shape changed). Spec
             # steps miss the decode cache above but usually repeat the same
             # query_start_loc, so reuse the last upload while it matches.
-            if (
-                l6 is not None
-                and l6.carry is not None
-                and l6.carry.qsl_dev is not None
-            ):
+            if l6 is not None and l6.carry is not None and l6.carry.qsl_dev is not None:
                 query_start_loc = l6.carry.qsl_dev
             else:
                 if use_max_model_len:
@@ -4738,6 +4742,10 @@ class TPUModelRunner(GPUModelRunner):
         `stage_h2d_upload`) become covered by this one; `_wait_input_staging_fence`
         releases them once it has synchronized.
         """
+        if self._unfenced_h2d_sources:
+            _l6_fskip.S.n += 1
+        if _l6_fskip.skip():
+            return
         fence = torch.tpu.Event()
         fence.record()
         self._input_staging_fence = fence
@@ -4771,6 +4779,8 @@ class TPUModelRunner(GPUModelRunner):
         prev = self._h2d_reuse.get(slot)
         if prev is not None and prev[0] == key:
             return prev[1]
+        if non_blocking:
+            _l6_fskip.S.n += 1
         dev = host.to(self.device, non_blocking=non_blocking)
         self._h2d_reuse[slot] = (key, dev, host)
         return dev
