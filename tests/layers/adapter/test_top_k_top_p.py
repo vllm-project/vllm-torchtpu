@@ -381,17 +381,19 @@ def test_tpu_compiled_monotonic_keys_and_sorted_cutoff_match_cpu():
     from vllm_torchtpu.utils import synchronize_tensors
 
     tpu = torch.device("tpu")
-    # Verify integer-space -0.0 canonicalization survives OpenXLA compilation.
-    zeros = torch.tensor([-0.0, 0.0, -1.0, 1.0], dtype=torch.bfloat16)
-    with torch.compiler.set_stance("force_eager"):
-        cpu_keys = sampling.monotonic_int_keys(zeros)
+    # Verify integer-space -0.0 canonicalization survives OpenXLA compilation
+    # for both the bfloat16 (int16) and float32 (int32) branches.
     compiled_keys = torch.compile(
         sampling.monotonic_int_keys, backend="tpu", fullgraph=True, dynamic=False
     )
-    tpu_keys = compiled_keys(zeros.to(tpu))
-    synchronize_tensors([tpu_keys])
-    assert torch.equal(tpu_keys.cpu(), cpu_keys)
-    assert int(tpu_keys.cpu()[0]) == int(tpu_keys.cpu()[1])
+    for dtype in (torch.bfloat16, torch.float32):
+        zeros = torch.tensor([-0.0, 0.0, -1.0, 1.0], dtype=dtype)
+        with torch.compiler.set_stance("force_eager"):
+            cpu_keys = sampling.monotonic_int_keys(zeros)
+        tpu_keys = compiled_keys(zeros.to(tpu))
+        synchronize_tensors([tpu_keys])
+        assert torch.equal(tpu_keys.cpu(), cpu_keys)
+        assert int(tpu_keys.cpu()[0]) == int(tpu_keys.cpu()[1])
 
     torch.manual_seed(11)
     cand_logits = torch.randn((5, 16), dtype=torch.float32)

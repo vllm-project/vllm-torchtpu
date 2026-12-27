@@ -126,8 +126,7 @@ def _kth_largest_key(keys: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
 def _kth_largest_key_sorted(keys: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
     """Largest ``theta`` per row with ``count(keys >= theta) >= k`` via ``torch.topk``.
 
-    Faster than ``_kth_largest_key`` on small candidate sets (e.g. merged TP
-    candidates) and bitwise identical on every boundary (``k <= 0``, ``k > w``).
+    Bitwise identical to ``_kth_largest_key`` on every boundary (``k <= 0``, ``k > w``).
     """
     w = keys.shape[-1]
     desc = torch.topk(keys.to(torch.int32), w, dim=-1, largest=True, sorted=True).values
@@ -189,8 +188,7 @@ def topk_mask(
         than k values might be returned. [batch..., 1]
       replace_val: For the masked values of logits, what to overwrite them with.
       sorted_cutoff: When True, compute the k-th key via a single descending
-        ``torch.topk`` instead of quaternary search (faster on small candidate
-        sets, bitwise identical).
+        ``torch.topk`` instead of quaternary search (bitwise identical).
 
     Returns:
       masked version of logits. [batch..., vocab_size]
