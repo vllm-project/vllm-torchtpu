@@ -967,7 +967,8 @@ def test_fp4_prefill_trimmed_block512_tracks_dense_reference(
     ids = np.asarray(lax.top_k(gating, topk)[1]).reshape(ep, -1)
     runs = np.stack([np.bincount(i, minlength=e_total) for i in ids])
     expert_rows = (-(-runs // host.ROWBLK) * host.ROWBLK).sum(axis=0)
-    tails = (expert_rows - 1) % CAPACITY + 1
+    # An expert without rows runs no tile.
+    tails = (expert_rows[expert_rows > 0] - 1) % CAPACITY + 1
     assert set(-(-tails // 32) * 32) == {32, 64, 96, 128}
     common = dict(
         topk=topk,
