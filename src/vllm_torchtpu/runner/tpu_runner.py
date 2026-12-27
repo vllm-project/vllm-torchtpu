@@ -11031,10 +11031,13 @@ class TPUModelRunner(GPUModelRunner):
         return logits[:, : self.model.logits_processor.org_vocab_size]
 
     def _fused_logit_rows_all_to_all(
-        self, selected: torch.Tensor, pad_lanes: bool
+        self,
+        selected: torch.Tensor,
+        pad_lanes: bool,
+        picks: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
-        """The LM head shard of ``selected`` and the all-to-all of its row
-        blocks as one kernel (TPU_LM_HEAD_STREAM_A2A,
+        """The LM head shard of ``selected`` (of its rows ``picks``) and the
+        all-to-all of its row blocks as one kernel (TPU_LM_HEAD_STREAM_A2A,
         `lm_head_stream.logit_rows_all_to_all`), or None when it does not
         apply."""
         head = self.model._modules.get("lm_head")
@@ -11045,7 +11048,9 @@ class TPUModelRunner(GPUModelRunner):
             return None
         from vllm_torchtpu.layers.adapter import lm_head_stream
 
-        return lm_head_stream.logit_rows_all_to_all(head, selected, pad_lanes)
+        return lm_head_stream.logit_rows_all_to_all(
+            head, selected, pad_lanes, picks, _ROW_GATHER_OP
+        )
 
     @helper_compile("compute_selected_logits_shards")
     def compute_selected_logits_shards(
@@ -11105,13 +11110,17 @@ class TPUModelRunner(GPUModelRunner):
         Each rank picks those rows of its LM head shard for every rank, and
         one all-to-all of the picks replaces the all-gather of every row and
         the row gathers of `spec_gather_bonus_and_target_logits`. Same
-        values."""
+        values.
+
+        With TPU_LM_HEAD_STREAM_A2A armed, the picks are taken from the
+        hidden rows instead, and the fused head sends each vocab tile's row
+        blocks while the next tile's weight streams in (self-tested bitwise
+        against the unfused head at arm time, picks included)."""
         from vllm.distributed import get_tp_group
 
         selected = row_sharded_hidden.select_rows(
             hidden_states, logits_indices, row_shards
         )
-        shard = self.model.compute_logits_shard(selected)  # [rows, vocab / tp]
         tp = get_tp_group().world_size
         per_rank = target_logits_indices.shape[0] // tp
         bonus_per_rank = bonus_logits_indices.shape[0] // tp
@@ -11125,10 +11134,15 @@ class TPUModelRunner(GPUModelRunner):
         rows = per_rank + bonus_per_rank
         assert _ROW_GATHER_OP is not None, "armed in load_model"
         # Row block d goes to rank d; block r of the result is rank r's shard.
-        recv = _tp_all_to_all(
-            _ROW_GATHER_OP(shard, picks.reshape(-1)).view(tp, rows, shard.shape[1])
+        recv = self._fused_logit_rows_all_to_all(
+            selected, pad_lanes=False, picks=picks.reshape(-1)
         )
-        logits = recv.permute(1, 0, 2).reshape(rows, tp * shard.shape[1])
+        if recv is None:
+            shard = self.model.compute_logits_shard(selected)  # [rows, vocab / tp]
+            recv = _tp_all_to_all(
+                _ROW_GATHER_OP(shard, picks.reshape(-1)).view(tp, rows, shard.shape[1])
+            )
+        logits = recv.permute(1, 0, 2).reshape(rows, tp * recv.shape[2])
         logits = logits[:, : self.model.logits_processor.org_vocab_size]
         return logits[:per_rank], logits[per_rank:]
 
