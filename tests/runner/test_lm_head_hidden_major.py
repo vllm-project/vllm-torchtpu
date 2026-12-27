@@ -55,7 +55,8 @@ def _processor() -> LogitsProcessor:
     processor.logits_as_input = False
     processor.soft_cap = None
     processor.use_all_gather = True
-    processor.head_dtype = None
+    # What a served model's config gives: the model dtype.
+    processor.head_dtype = torch.bfloat16
     return processor
 
 
@@ -129,3 +130,10 @@ def test_kernel_dispatch():
     assert not lm_head_top1.supports(processor, head, _TpuHidden(129, HIDDEN))
     processor.scale = 2.0
     assert not lm_head_top1.supports(processor, head, _TpuHidden(rows, HIDDEN))
+
+
+def test_separate_head_dtype_is_kept():
+    model = _Model(_head(_weight()))
+    model.logits_processor.head_dtype = torch.float32
+    assert runner_utils.relayout_lm_heads(model) == 0
+    assert tuple(model.lm_head.weight.shape) == (SHARD, HIDDEN)

@@ -101,13 +101,16 @@ _top1_op.register_fake(lambda valid, x, w, n: _fake_top1(x))
 # Up to this many rows XLA's dot on the hidden-major head (with its separate
 # row max) is the faster form: on one TensorCore with an [8192, 7808] shard it
 # measured 1.3-1.4 us under the kernel at 64 rows and 18-21 us over it at 128.
+# The crossover is shape-dependent; other shards have not been measured.
 XLA_MAX_ROWS = 64
 
 
-def is_plain_projection(processor: object) -> bool:
+def is_plain_projection(processor: object, dtype: torch.dtype) -> bool:
     """Whether ``processor`` projects through ``quant_method.apply`` unchanged:
     vLLM's ``LogitsProcessor`` itself, with no scale, soft cap or input
-    logits (wrappers such as LoRA's are not one)."""
+    logits (wrappers such as LoRA's are not one), whose ``head_dtype`` is
+    ``dtype`` or unset: another one makes ``_apply_head`` call ``F.linear``
+    on the weight itself."""
     cls = type(processor)
     return (
         isinstance(processor, LogitsProcessor)
@@ -117,6 +120,7 @@ def is_plain_projection(processor: object) -> bool:
         and not processor.logits_as_input
         and processor.scale == 1.0
         and processor.soft_cap is None
+        and processor.head_dtype in (None, dtype)
     )
 
 
@@ -127,7 +131,7 @@ def supports(
     kernel computes, on a hidden-major head, at a shape it takes."""
     if not (
         isinstance(head.quant_method, HiddenMajorLMHeadMethod)
-        and is_plain_projection(processor)
+        and is_plain_projection(processor, hidden_states.dtype)
     ):
         return False
     processor = cast(LogitsProcessor, processor)
@@ -135,7 +139,6 @@ def supports(
     return (
         hidden_states.device.type == "tpu"
         and hidden_states.shape[0] > XLA_MAX_ROWS
-        and processor.head_dtype in (None, hidden_states.dtype)
         and getattr(head, "bias", None) is None
         and hidden_states.dim() == 2
         and hidden_states.dtype == torch.bfloat16

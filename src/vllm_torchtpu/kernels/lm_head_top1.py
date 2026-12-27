@@ -15,7 +15,7 @@
 
 Computes ``logits = x [m, k] @ w[:, :n]`` (bf16, f32 accumulation) for a head
 shard stored hidden-major, ``w [k, n_pad]`` with ``n_pad`` the shard width
-``n`` rounded up to 128 lanes (``runner.utils.relayout_lm_head``), and, over
+``n`` rounded up to 128 lanes (``runner.utils.relayout_lm_heads``), and, over
 the bf16 logits, each row's maximum and the first column that attains it,
 the pair ``torch.max(logits, dim=-1)`` gives. Columns at or past ``valid``
 are vocabulary padding: they read as ``-inf`` in the logits and never win.

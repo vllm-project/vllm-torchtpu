@@ -650,7 +650,9 @@ def relayout_lm_heads(*models: torch.nn.Module | None) -> int:
             reason = "the weight's rows are not the head's partition width"
         elif holders[key] != head_paths.get(key, 0):
             reason = "the weight is tied to a module that is not an LM head"
-        elif not all(lm_head_top1.is_plain_projection(p) for p in processors):
+        elif not all(
+            lm_head_top1.is_plain_projection(p, weight.dtype) for p in processors
+        ):
             reason = "a logits processor is not a plain projection"
         elif weight.device.type == "tpu" and not _row_major_by_default(
             weight.dtype, (weight.shape[1], padded_width(weight.shape[0]))

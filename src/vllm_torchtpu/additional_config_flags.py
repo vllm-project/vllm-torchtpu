@@ -50,7 +50,9 @@ DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 # [hidden, shard rounded up to 128] (runner.utils.relayout_lm_heads), so its
 # projection streams the weight without a transposed push, and decode-sized
 # rows take the fused top-1 kernel (layers/adapter/lm_head_top1.py). Off by
-# default: the head's storage changes for every reader.
+# default: the head's storage changes for every reader, and in-place weight
+# updates or reloads of the head (which assume [shard, hidden]) are not
+# supported with it.
 LM_HEAD_HIDDEN_MAJOR_KEY = "tpu_lm_head_hidden_major"
 
 
