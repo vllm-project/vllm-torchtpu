@@ -97,9 +97,29 @@ a one-copy-per-rank constraint) and vetted with `check_layout.py`:
 `dsv41_flash_dp32_c768` (32 ranks x 13 slots, DSpark draft 5) for DP32 at
 24 requests per rank, `dsv41_flash_dp8_c384_r1` (49 slots) and
 `dsv41_flash_dp8_c384_perm` (48, a permutation) for the single-host
-qualification. `TPU_EXPERT_PLACEMENT=<name|path>` is the harness alias for a
-launcher whose `--additional-config` is fixed; it fills the field in when the
-policy left it out and conflicts with a policy that set a different one.
+qualification, and `dsv41_flash_dp8_prefill_r4` (52 slots, +4 replicas per
+rank, no draft group) for DP8 cached-extend prefill. `TPU_EXPERT_PLACEMENT=<name|path>` is the
+harness alias for a launcher whose `--additional-config` is fixed; it fills the
+field in when the policy left it out and conflicts with a policy that set a
+different one.
+
+### Cached-extend prefill overlap
+
+Split CSA2 output-projection / shifted mHC / MoE FP8 `all_gather` overlap arms
+automatically on TPU v7 decoder layers for eligible prefill buckets
+(`t_loc >= 1536`, `t_loc % 256 == 0`, TP1, `moe=fused_ep_w4a8`, non-push
+kernel) when dynamic EPLB is off (`TPU_MOE_EPLB_DYNAMIC=0`, the default).
+Decode buckets, smaller prefill buckets, unsupported shapes, and dynamic-EPLB
+runs (`TPU_MOE_EPLB_DYNAMIC=1`) skip the split path and use the existing
+unsplit ops unchanged.
+
+To run DP8 cached-extend prefill with the shipped prefill expert layout via
+`scripts/dsv41_bench/serve_cached_prefill.sh`, select the layout in
+`--additional-config`:
+`'{"deepseek_v41":{"execution":"ced","moe":"fused_ep_w4a8","expert_layout":"dsv41_flash_dp8_prefill_r4"}}'`
+(or pass `TPU_EXPERT_PLACEMENT=dsv41_flash_dp8_prefill_r4` when the launcher
+omits `expert_layout`). The benchmarked prefill runs also set
+`TPU_DEEPSEEK_V41_MHC_EARLY_PREP=0`.
 
 `ced` deliberately approximates decoder SWA state and is not numerically
 equivalent to a full decoder pass for long prompts. It processes all encoder

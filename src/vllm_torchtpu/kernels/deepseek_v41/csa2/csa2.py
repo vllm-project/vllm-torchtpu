@@ -1074,6 +1074,14 @@ def csa2(
         compiler_params=pltpu.CompilerParams(
             disable_bounds_checks=True,
             disable_semaphore_checks=True,
+            **({"flags": {"XLA_TPU_MAX_VLD_LIVE_RANGE": 4}} if tokens >= 512 else {}),
+        ),
+        cost_estimate=pl.CostEstimate(
+            flops=int(4 * tokens * heads * ((512 if has_main else 0) + 128) * 512),
+            transcendentals=int(tokens * heads * ((512 if has_main else 0) + 128)),
+            bytes_accessed=int(
+                (tokens * 512 * 512 if has_main else 0) + 4 * tokens * heads * 512
+            ),
         ),
         name="csa2",
     )(

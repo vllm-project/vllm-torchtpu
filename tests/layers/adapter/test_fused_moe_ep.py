@@ -1611,3 +1611,162 @@ def test_fused_ep_padding_uses_stage_bounds_and_obeys_the_global_switch(
         assert torch.isneginf(routed[valid_rows:]).all()
     else:
         assert routed is logits
+
+
+def test_split_routed_op_skips_dynamic_eplb_and_rejects_expert_load(monkeypatch):
+    """arm_split_routed_op skips dynamic-EPLB layers and _build_op refuses both."""
+    # Both maps are keyed by id(op), and this test's ops do not outlive it.
+    monkeypatch.setattr(bridge, "_SPLIT_RECIPES", {})
+    monkeypatch.setattr(bridge, "_SPLIT_ROUTED_OPS", {})
+    built: list[dict] = []
+
+    def fake_build_op(*_args, **kwargs):
+        built.append(dict(kwargs))
+        return object()
+
+    fake_mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: _STUB_EP})
+    placed = torch.zeros((_STUB_EP, 1), dtype=torch.int32)
+    monkeypatch.setattr(bridge.expert_placement, "expert_slot_table", lambda *_: placed)
+    monkeypatch.setattr(
+        bridge.expert_placement, "physical_experts", lambda *_: _STUB_EP
+    )
+
+    # Static placement (no expert load): prebuild stashes recipe; arm builds sibling.
+    monkeypatch.setattr(bridge.expert_load_tap, "enabled", lambda: False)
+    op_ok = _prebuild(
+        _fp4_layer(), weight_format="fp4", rhs_qb=512, build_op=fake_build_op
+    )
+    assert op_ok is not None
+    assert len(built) == 1  # prebuild alone must not eagerly build split op
+    owner_ok = SimpleNamespace(**{bridge.FUSED_MOE_EP_OP_ATTR: op_ok})
+    with patch.object(bridge, "_build_op", side_effect=fake_build_op):
+        assert bridge.arm_split_routed_op(owner_ok, pop_routed=lambda: None) is not None
+    assert len(built) == 2 and built[-1].get("has_split_routed") is True
+
+    # Dynamic EPLB (placed + expert_load_tap enabled): must not arm split op.
+    built.clear()
+    monkeypatch.setattr(bridge.expert_load_tap, "enabled", lambda: True)
+    op_eplb = _prebuild(
+        _fp4_layer(), weight_format="fp4", rhs_qb=512, build_op=fake_build_op
+    )
+    assert op_eplb is not None
+    owner_eplb = SimpleNamespace(**{bridge.FUSED_MOE_EP_OP_ATTR: op_eplb})
+    with patch.object(bridge, "_build_op", side_effect=fake_build_op):
+        assert bridge.arm_split_routed_op(owner_eplb, pop_routed=lambda: None) is None
+    assert len(built) == 1
+
+    # Direct _build_op with both has_split_routed and has_expert_load must raise.
+    with (
+        patch(
+            "vllm_torchtpu.compilation.moe_preprocessing.prepare_moe_preprocessing",
+            return_value=None,
+        ),
+        pytest.raises(ValueError, match="has_split_routed.*has_expert_load"),
+    ):
+        bridge._build_op(
+            fake_mesh,
+            6,
+            True,
+            "silu",
+            tuple(range(_STUB_EP)),
+            True,
+            "fp4",
+            512,
+            "softmax",
+            False,
+            1.0,
+            False,
+            has_expert_load=True,
+            has_split_routed=True,
+        )
+
+
+@pytest.mark.parametrize("routed", [("g0", "g1", "rs0", "rs1"), None])
+def test_fused_moe_ep_runs_the_split_op_only_with_a_routed_tuple(monkeypatch, routed):
+    """The sibling op gets the usual operands, then the routed tuple, in order."""
+    calls = []
+
+    def make(name):
+        def op(*args):
+            calls.append((name, args))
+            return args[0]
+
+        return op
+
+    op = make("whole")
+    owner = SimpleNamespace(**{bridge.FUSED_MOE_EP_OP_ATTR: op})
+    monkeypatch.setattr(
+        bridge, "_SPLIT_ROUTED_OPS", {id(op): (make("split"), lambda: routed)}
+    )
+    hidden, weights = torch.zeros(4, 8), torch.empty(0)
+    slot = torch.zeros((8, 1), dtype=torch.int32)
+    bridge.fused_moe_ep(
+        owner,
+        hidden,
+        weights,
+        weights,
+        torch.ones(1, 1),
+        torch.ones(1, 1),
+        torch.zeros(4, 8),
+        expert_slot=slot,
+    )
+    ((name, args),) = calls
+    if routed is None:
+        assert name == "whole" and args[-1] is slot
+    else:
+        assert name == "split" and args[-5] is slot and args[-4:] == routed
+
+
+def test_split_routed_op_hands_both_slabs_to_the_compute_stage():
+    """The built sibling op passes FP8 slabs in order and checks their shapes."""
+    ep, s0, s1, dim = 2, 4, 4, 256
+    captured = {}
+
+    def fake_moe(x, *_args, **kwargs):
+        captured.update(kwargs)
+        return x
+
+    with (
+        patch.object(bridge, "jax_op") as jax_op,
+        patch.dict(bridge._OPS, {}, clear=True),
+        patch.object(envs, "MOE_FUSED_EP_KERNEL_IMPL", "v2", create=True),
+        patch("vllm_torchtpu.kernels.fused_moe.v2.fused_ep_moe_v2", fake_moe),
+        patch(
+            "vllm_torchtpu.compilation.moe_preprocessing.prepare_moe_preprocessing",
+            return_value=None,
+        ),
+    ):
+        jax_op.side_effect = lambda *a, **k: MagicMock(register_fake=lambda f: None)
+        bridge._build_op(
+            SimpleNamespace(shape={bridge.EP_AXIS_NAME: ep}),
+            6,
+            True,
+            "silu",
+            tuple(range(ep)),
+            True,
+            "fp4",
+            512,
+            "softmax",
+            False,
+            1.0,
+            False,
+            has_split_routed=True,
+        )
+    fn = jax_op.call_args.args[1]
+    x = jnp.ones((ep * (s0 + s1), dim), jnp.bfloat16)
+    slabs = [
+        jnp.full((ep * ep * s, dim // 128, 128), fill, jnp.uint8)
+        for s, fill in ((s0, 0x38), (s1, 0x40))
+    ]
+    scales = [jnp.full((ep * s, 1), fill) for s, fill in ((s0, 3.0), (s1, 5.0))]
+    common = (x, x, x, x, x, jnp.ones((x.shape[0], 8)), jnp.zeros((ep, 1)))
+
+    assert fn(*common, *slabs, *scales) is x
+    assert captured["stage"] == "compute"
+    g0, g1, rs0, rs1 = captured["routed"]
+    assert g0.dtype == g1.dtype == jnp.float8_e4m3fn
+    # 0x38 and 0x40 are the FP8 encodings of 1 and 2.
+    assert (float(g0[0, 0, 0]), float(g1[0, 0, 0])) == (1.0, 2.0)
+    assert rs0 is scales[0] and rs1 is scales[1]
+    with pytest.raises(ValueError, match="split routed shape mismatch"):
+        fn(*common, slabs[0][:-1], slabs[1], *scales)

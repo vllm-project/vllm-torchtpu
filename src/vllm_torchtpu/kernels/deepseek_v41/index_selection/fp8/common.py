@@ -449,6 +449,21 @@ def _call_dense(
             dimension_semantics=("parallel",),
             vmem_limit_bytes=info.vmem_capacity_bytes,
             disable_bounds_checks=True,
+            **(
+                {
+                    "flags": {
+                        "XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True,
+                        "XLA_TPU_RESCHEDULE_DMA_DONES": True,
+                    }
+                }
+                if tokens >= 512
+                else {}
+            ),
+        ),
+        cost_estimate=pl.CostEstimate(
+            flops=int(2 * tokens * heads * width * dim),
+            transcendentals=0,
+            bytes_accessed=int(tokens * heads * dim + width * dim + tokens * width * 4),
         ),
         name=name,
     )(smem, inputs)
