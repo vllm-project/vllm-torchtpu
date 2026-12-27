@@ -239,10 +239,14 @@ def block_parts(
     v_scale: float | None,
     cache_dtype,
     barrier: bool = True,
+    send_rows: bool = False,
 ) -> BlockParts:
     """`_call_block`'s kernel body and scratch. ``barrier=False`` leaves out
     its barrier round for a kernel that has met its peer in the call already
-    (the peer's scratch is live)."""
+    (the peer's scratch is live). ``send_rows``: the LSEs cross in the
+    attention kernel's lane-major rows (``[R, 1, Q * 2H]``) and each rank
+    makes the peer's column form after they land, instead of sending the
+    ``[T, 2H, 1]`` columns, whose 1-wide lane dim pads to 128."""
     t, two_h, d = shape
     heads = two_h // 2
     rows = q_block * two_h
@@ -262,16 +266,23 @@ def block_parts(
         r_lse,
         send,
         recv,
+        *peer_rows,
     ):
         peer, block = meta_ref[0], meta_ref[1]
-        # The attention kernel's per-request lane-major LSEs as [T, 2H, 1].
-        for r in range(num_reqs):
-            column = _rows_to_column(lse_ref[r], rows)
-            lse_me[pl.ds(r * q_block, q_block)] = column.reshape(q_block, two_h, 1)
-        if valid_rows < t:
-            lse_me[pl.ds(valid_rows, t - valid_rows)] = jnp.full(
-                (t - valid_rows, two_h, 1), -jnp.inf, F32
-            )
+
+        def to_columns(src, dst):
+            """The attention kernel's per-request lane-major LSEs ``src`` as
+            ``dst [T, 2H, 1]``."""
+            for r in range(num_reqs):
+                column = _rows_to_column(src[r], rows)
+                dst[pl.ds(r * q_block, q_block)] = column.reshape(q_block, two_h, 1)
+            if valid_rows < t:
+                dst[pl.ds(valid_rows, t - valid_rows)] = jnp.full(
+                    (t - valid_rows, two_h, 1), -jnp.inf, F32
+                )
+
+        if not send_rows:
+            to_columns(lse_ref, lse_me)
         if barrier:
             sem = pltpu.get_barrier_semaphore()
             pl.semaphore_signal(sem, inc=1, device_id=(peer,), device_id_type=_MESH)
@@ -285,10 +296,16 @@ def block_parts(
                 device_id=(peer,),
                 device_id_type=_MESH,
             )
-            for k, (src, dst) in enumerate(((out_ref, r_out), (lse_me, r_lse)))
+            for k, (src, dst) in enumerate(
+                ((out_ref, r_out), (lse_ref.at[pl.ds(0, num_reqs)], peer_rows[0]))
+                if send_rows
+                else ((out_ref, r_out), (lse_me, r_lse))
+            )
         ]
         for copy in copies:
             copy.start()
+        if send_rows:
+            to_columns(lse_ref, lse_me)
         # The block's own attention runs while the partials cross.
         key = _round_trip(k_ref[...].astype(F32), k_scale, cache_dtype, dtype)
         value = _round_trip(v_ref[...].astype(F32), v_scale, cache_dtype, dtype)
@@ -303,6 +320,8 @@ def block_parts(
         )
         for copy in copies:
             copy.wait_recv()
+        if send_rows:
+            to_columns(peer_rows[0], r_lse)
         ctx, ctx_lse = _merge(
             out_ref[...].astype(F32),
             lse_me[...],
@@ -326,6 +345,8 @@ def block_parts(
         pltpu.SemaphoreType.DMA((2,)),
         pltpu.SemaphoreType.DMA((2,)),
     )
+    if send_rows:
+        scratch += (pltpu.VMEM((num_reqs, 1, rows), F32),)
     return BlockParts(kernel, scratch, _block_vmem_limit(partial_bytes))
 
 
