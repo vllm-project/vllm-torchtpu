@@ -153,6 +153,30 @@ class TestPostfwdFused:
         assert fused_ids.tolist() == [10, 102, 103, 40]
         assert fused_drafts.tolist() == [102, 103]
 
+        # Repeat serving call with identical (cur_np2, pre_np2) must hit the
+        # subst_indices cache without calling pad_and_stage and preserve outputs.
+        runner._postfwd_fused_out = None
+        cache_hit_spy = Mock(
+            side_effect=AssertionError("must hit subst_indices cache on repeat indices")
+        )
+        repeat_seq = postfwd_fused.prepare(
+            runner,
+            seq_lens.clone(),
+            (num_rejected, seq_idx, pos_idx),
+            start_index=0,
+            spec_decode_metadata=spec_md,
+            subst_indices_pair=(cur_np2, pre_np2),
+            pad_and_stage=cache_hit_spy,
+        )
+        cache_hit_spy.assert_not_called()
+        assert runner._postfwd_stats == [3, 0]
+        assert repeat_seq.tolist() == [8, 10]
+        assert runner._postfwd_fused_out is not None
+        repeat_start, repeat_ids, repeat_drafts = runner._postfwd_fused_out
+        assert repeat_start == 0
+        assert repeat_ids.tolist() == [10, 102, 103, 40]
+        assert repeat_drafts.tolist() == [102, 103]
+
         # An unwarmed serving shape must still fall back to separate calls even
         # when _postfwd_warm_keys is non-empty, without staging subst indices.
         runner._postfwd_fused_out = None
@@ -171,7 +195,7 @@ class TestPostfwdFused:
             pad_and_stage=subst_spy,
         )
         subst_spy.assert_not_called()
-        assert runner._postfwd_stats == [2, 1]
+        assert runner._postfwd_stats == [3, 1]
         assert runner._postfwd_fused_out is None
         assert fallback_seq.tolist() == [8, 10, 10]
 
