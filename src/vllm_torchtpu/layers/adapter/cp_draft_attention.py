@@ -70,6 +70,7 @@ logger = init_logger(__name__)
 
 
 _NEG_INF = float("-inf")
+_MESH = pl.DeviceIdType.MESH
 
 
 def _token_layout(seq_lens: jax.Array, cu_q_lens: jax.Array, num_tokens: int):
@@ -1418,6 +1419,251 @@ def attend_pages(
     return out, lse.reshape(num_reqs, geo.q_block, num_heads)
 
 
+# `attend_merge_block`'s VMEM limit. The separate calls hold 32 MiB (the
+# attention, TPU_TIGHT_VMEM) and 16 MiB (the merge); asking 48 MiB for the
+# fused call made XLA read the draft o_proj / MLP weights from HBM instead of
+# prefetching them across it.
+ATTEND_MERGE_VMEM_BYTES = 40 << 20
+
+
+def attend_merge_block(
+    q: jax.Array,
+    kv_cache: jax.Array,
+    pages: jax.Array,
+    blocks: jax.Array,
+    cache_lens: jax.Array,
+    q_lens: jax.Array,
+    q_starts: jax.Array,
+    meta: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    *,
+    max_query_len: int,
+    dcp: int,
+    head_ranks: int,
+    sliding_window: int,
+    sm_scale: float,
+    causal: bool,
+    k_scale: float | None = None,
+    v_scale: float | None = None,
+    cache_dtype=None,
+    q_all: jax.Array | None = None,
+    vmem_limit_bytes: int = ATTEND_MERGE_VMEM_BYTES,
+    interpret: Any = False,
+    opt: frozenset = frozenset(),
+) -> jax.Array:
+    """The head pair's query all-gather, `attend_pages` (``native_lse``) and
+    `pair_lse_merge.exchange_block` as one kernel (TPU_DRAFT_ATTEND_MERGE):
+    the gathered queries, the partials and their LSEs stay in VMEM between
+    them, and one call boundary and the XLA all-gather go. Call under
+    shard_map.
+
+    ``q [T, H, D]`` this rank's heads, gathered with the peer's into ``[T, 2H,
+    D]`` by head-group rank (``meta = (peer, rank)``), as `forward_with_dcp`'s
+    all-gather; given ``q_all`` (the gathered queries) there is no gather.
+    The window (``pages`` ... ``q_starts``) as `attend_pages` takes it, the
+    block's ``key`` / ``value [T, 1, D]`` as `exchange_block`. Returns this
+    rank's heads ``[T, H, D]``, bit-identical to the separate ops."""
+    from vllm_torchtpu.kernels.collectives import pair_lse_merge
+
+    num_tokens, heads, head_dim = q.shape
+    all_shape = (num_tokens, 2 * heads, head_dim)
+    num_reqs, num_cols = pages.shape
+    geo = attend_geom(
+        all_shape,
+        q.dtype,
+        kv_cache.shape,
+        kv_cache.dtype,
+        num_reqs,
+        num_cols,
+        max_query_len=max_query_len,
+        dcp=dcp,
+        head_ranks=head_ranks,
+        sliding_window=sliding_window,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        opt=opt,
+    )
+    # The call's entry barrier below meets the peer: the merge needs no round
+    # of its own.
+    merge = pair_lse_merge.block_parts(
+        all_shape,
+        q.dtype,
+        num_reqs,
+        max_query_len,
+        sm_scale,
+        causal,
+        k_scale,
+        v_scale,
+        cache_dtype,
+        barrier=False,
+    )
+    att_scratch = attend_scratch(geo)
+    gather = q_all is None
+
+    def kernel(*refs):
+        scalars, meta_ref = refs[:5], refs[5]
+        q_ref, kv_hbm, k_ref, v_ref = refs[6:10]
+        rest = refs[10:]
+        if not gather:
+            qall_in, rest = rest[0], rest[1:]
+        o_ref, out_v, lse_v, qall_v, sem = rest[:5]
+        scratch = rest[5:]
+        peer, rank = meta_ref[0], meta_ref[1]
+        # The peer is in this call: its scratch is live for the remote copies.
+        barrier = pltpu.get_barrier_semaphore()
+        pl.semaphore_signal(barrier, inc=1, device_id=(peer,), device_id_type=_MESH)
+        pl.semaphore_wait(barrier, 1)
+        if gather:
+            # This rank's heads at its head-group rank's place, here and in
+            # the peer's buffer.
+            mine = qall_v.at[:, pl.ds(rank * heads, heads), :]
+            remote = pltpu.make_async_remote_copy(
+                q_ref,
+                mine,
+                sem.at[0],
+                sem.at[1],
+                device_id=(peer,),
+                device_id_type=_MESH,
+            )
+            remote.start()
+            local = pltpu.make_async_copy(q_ref, mine, sem.at[2])
+            local.start()
+            local.wait()
+            remote.wait_recv()
+            qall_in = qall_v
+        attend_in_parent(
+            geo,
+            scalars,
+            qall_in,
+            kv_hbm,
+            out_v,
+            lse_v,
+            scratch[: len(att_scratch)],
+        )
+        if gather:
+            remote.wait_send()
+        merge.kern(
+            meta_ref,
+            out_v,
+            lse_v,
+            q_ref,
+            k_ref,
+            v_ref,
+            o_ref,
+            *scratch[len(att_scratch) :],
+        )
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    operands = [
+        q,
+        kv_cache,
+        key.reshape(num_tokens, head_dim),
+        value.reshape(num_tokens, head_dim),
+    ]
+    if not gather:
+        operands.append(q_all)
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=6,
+            in_specs=[vmem, hbm, vmem, vmem] + ([] if gather else [vmem]),
+            out_specs=vmem,
+            scratch_shapes=[
+                pltpu.VMEM(all_shape, q.dtype),
+                pltpu.VMEM((geo.num_steps * geo.group, 1, geo.rows), jnp.float32),
+                pltpu.VMEM(all_shape if gather else (8, 128), q.dtype),
+                pltpu.SemaphoreType.DMA((3,)),
+                *att_scratch,
+                *merge.scratch,
+            ],
+        ),
+        out_shape=jax.ShapeDtypeStruct(q.shape, q.dtype),
+        # As `attend_pages`: page ids and row ranges are trusted.
+        compiler_params=pltpu.CompilerParams(
+            collective_id=pair_lse_merge.COLLECTIVE_ID,
+            vmem_limit_bytes=vmem_limit_bytes,
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
+        ),
+        interpret=interpret,
+        name=f"dcp_draft_attend_merge-t_{num_tokens}-h_{2 * heads}-d_{head_dim}",
+    )(
+        pages.reshape(-1).astype(jnp.int32),
+        blocks.reshape(-1).astype(jnp.int32),
+        cache_lens.astype(jnp.int32),
+        q_lens.astype(jnp.int32),
+        q_starts.astype(jnp.int32),
+        meta.reshape(2).astype(jnp.int32),
+        *operands,
+    )
+
+
+def attend_merge(
+    q: jax.Array,
+    kv_cache: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    cu_q_lens: jax.Array,
+    meta: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    *,
+    head_ranks: int,
+    max_query_len: int,
+    sliding_window: int,
+    sm_scale: float,
+    dcp: int,
+    rank: jax.Array,
+    causal: bool,
+    k_scale: float | None = None,
+    v_scale: float | None = None,
+    cache_dtype=None,
+    q_all: jax.Array | None = None,
+    opt: frozenset = frozenset(),
+    **kwargs,
+) -> jax.Array:
+    """`attend_merge_block` over the window `attend_cached` attends (its
+    window scalars, the same XLA ops); ``kwargs`` go to the kernel."""
+    q_lens, cache_lens, blocks, pages = _window_pages(
+        seq_lens,
+        block_tables,
+        cu_q_lens,
+        max_query_len=max_query_len,
+        sliding_window=sliding_window,
+        page_size=kv_cache.shape[1],
+        dcp=dcp,
+        head_ranks=head_ranks,
+        rank=rank,
+    )
+    return attend_merge_block(
+        q,
+        kv_cache,
+        pages,
+        blocks,
+        cache_lens,
+        q_lens,
+        cu_q_lens[:-1],
+        meta,
+        key,
+        value,
+        max_query_len=max_query_len,
+        dcp=dcp,
+        head_ranks=head_ranks,
+        sliding_window=sliding_window,
+        sm_scale=sm_scale,
+        causal=causal,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        cache_dtype=cache_dtype,
+        q_all=q_all,
+        opt=opt,
+        **kwargs,
+    )
+
+
 def attend_cached_reference(
     q: jax.Array,
     kv_cache: jax.Array,
@@ -1639,6 +1885,13 @@ def build_ops(
             opt=opt,
         ),
         block=_block_op(max_query_len, sm_scale, causal, uniform_blocks),
+        # The attention op's static arguments (`_attend_merge_key`).
+        attend_args=dict(
+            head_ranks=head_ranks,
+            sliding_window=sliding_window,
+            dcp=dcp,
+            opt=opt,
+        ),
         # The block op's static arguments (`_block_key`).
         block_args=dict(
             max_query_len=max_query_len,
@@ -1944,6 +2197,17 @@ def write_with_dcp(
     kv_cache.copy_(new_cache)
 
 
+def _attend_merge_fits(query: torch.Tensor) -> bool:
+    """Whether the folded pair merge runs its kernel (`_pair_merge_block_op`)
+    for ``query [T, H, D]``, the part `attend_merge_block` fuses."""
+    from vllm_torchtpu.kernels.collectives import pair_lse_merge
+
+    t, heads, d = query.shape
+    return pair_lse_merge.supported_block(
+        (t, 2 * heads, d), getattr(jnp, str(query.dtype).removeprefix("torch."))
+    )
+
+
 def forward_with_dcp(
     *,
     query: torch.Tensor,
@@ -1966,10 +2230,28 @@ def forward_with_dcp(
     ``pair_meta``: set by `arm_pair_merge`, the partials merge through
     ``ops["pair_merge"]`` (one exchange with the head's other rank), or with
     ``ops["pair_merge_block"]`` the exchange, the block's own attention and
-    the final merge run in one op."""
+    the final merge run in one op; with ``ops["attend_merge"]``
+    (`arm_attend_merge`) the query all-gather and the attention too, up to
+    the folded merge kernel's cap."""
     from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
 
     del dcp, kv_head_replicas  # shared layer args (the cache spec uses them)
+    if (
+        pair_meta is not None
+        and "attend_merge" in ops
+        and _attend_merge_fits(query)
+    ):
+        return ops["attend_merge"](
+            query.contiguous(),
+            kv_cache,
+            attn_metadata.seq_lens,
+            attn_metadata.block_tables,
+            attn_metadata.query_start_loc,
+            dcp_rank,
+            pair_meta,
+            key.to(query.dtype),
+            value.to(query.dtype),
+        )
     # The window's K/V of this rank's KV head are split over `head_group`
     # (the head's ranks), so only their query heads and partials cross.
     q_all = query
@@ -2398,3 +2680,226 @@ def arm_pair_merge(model: torch.nn.Module) -> int:
     )
     return len(layers)
 
+
+# ---------------------------------------------------------------------------
+# Attention + pair merge (TPU_DRAFT_ATTEND_MERGE): the head pair's query
+# all-gather, the attention and the folded pair merge of a draft layer in one
+# kernel (`attend_merge_block`). Armed once the KV cache is bound, over the
+# pair merge's mesh.
+# ---------------------------------------------------------------------------
+
+
+@functools.cache
+def _attend_merge_op(mesh: Any, block_key: tuple, attend_key: tuple):
+    """`attend_merge` as an op, for the block configuration ``block_key``
+    (`_block_key`) and the attention configuration ``attend_key``
+    (`_attend_merge_key`)."""
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal import pallas
+
+    max_query_len, sm_scale, causal, k_scale, v_scale, cache_dtype = block_key
+    head_ranks, sliding_window, dcp, opt = attend_key
+    axis = mesh.axis_names[0]
+    quantized = jnp.dtype(cache_dtype) if k_scale is not None else None
+
+    def body(
+        q, kv_cache, seq_lens, block_tables, query_start_loc, dcp_rank, meta, key, value
+    ):
+        return attend_merge(
+            q,
+            kv_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            meta,
+            key,
+            value,
+            head_ranks=head_ranks,
+            max_query_len=max_query_len,
+            sliding_window=sliding_window,
+            sm_scale=sm_scale,
+            dcp=dcp,
+            rank=dcp_rank[0],
+            causal=causal,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            cache_dtype=quantized,
+            opt=opt,
+        )
+
+    specs = (P(axis),) * 9
+    sharded = jax.shard_map(
+        body, mesh=mesh, in_specs=specs, out_specs=P(axis), check_vma=False
+    )
+
+    # torch_tpu reads the operand types from these annotations.
+    def fn(
+        q: jax.Array,
+        kv_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        dcp_rank: jax.Array,
+        meta: jax.Array,
+        key: jax.Array,
+        value: jax.Array,
+    ) -> jax.Array:
+        args = (
+            q,
+            kv_cache,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            dcp_rank,
+            meta,
+            key,
+            value,
+        )
+        return sharded(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
+
+    name = (
+        f"pallas::dcp_draft_attend_merge_q{max_query_len}_s{sm_scale:.8f}"
+        f"_c{int(causal)}_k{k_scale}_v{v_scale}_{cache_dtype}_h{head_ranks}"
+        f"_w{sliding_window}_d{dcp}{''.join('_' + o for o in sorted(opt))}"
+    ).replace(".", "p")
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        name, fn, mesh=mesh, input_partition_specs=specs, output_partition_specs=P(axis)
+    )
+    op.register_fake(lambda q, *args: torch.empty_like(q))
+    return op
+
+
+def _attend_merge_key(layer: Any) -> tuple:
+    args = layer.impl.sharded_draft_dcp["ops"]["attend_args"]
+    return (args["head_ranks"], args["sliding_window"], args["dcp"], args["opt"])
+
+
+def _selftest_attend_merge(op, layer, meta, head_group, gen, num_reqs) -> bool:
+    """Whether ``op`` gives `forward_with_dcp`'s folded path (the head
+    group's all-gather, ``attend_raw``, ``pair_merge_block``) bit for bit on
+    a decode block of ``num_reqs`` requests (some without context, two
+    padding rows) over a random cache of the layer's bound page shape.
+    Collective over the head group."""
+    impl = layer.impl
+    ops = impl.sharded_draft_dcp["ops"]
+    device = meta.device
+    heads, d = impl.num_heads, impl.head_size
+    q_block = ops["block_args"]["max_query_len"]
+    rows = num_reqs * q_block + 2
+    dcp = impl.sharded_draft_dcp["dcp"]
+    page_shape = tuple(layer.kv_cache.shape[1:])
+    page_size = page_shape[0]
+    ctx = [(1500, 4100, 700, 0, 5000, 127, 4096, 9000)[i % 8] for i in range(num_reqs)]
+    seq_lens = torch.tensor(ctx, dtype=torch.int32) + q_block
+    logical = -(-int(seq_lens.max()) // (page_size * dcp)) + 2
+    num_pages = min(num_reqs * logical + 3, 512)
+    tables = torch.randint(0, num_pages, (num_reqs, logical), generator=gen)
+    cache_dtype = layer.kv_cache.dtype
+    if layer.kv_cache.element_size() == 1:
+        code = torch.randint(
+            0, 256, (num_pages, *page_shape), dtype=torch.uint8, generator=gen
+        )
+        # No NaN codes in an 8-bit float cache.
+        code = torch.where((code & 0x7F) == 0x7F, torch.full_like(code, 0x3C), code)
+        cache = code.view(cache_dtype).to(device)
+    else:
+        cache = torch.randn((num_pages, *page_shape), generator=gen)
+        cache = cache.to(cache_dtype).to(device)
+    qsl = torch.arange(num_reqs + 1, dtype=torch.int32) * q_block
+    seq_lens, tables, qsl = (
+        seq_lens.to(device),
+        tables.to(torch.int32).to(device),
+        qsl.to(device),
+    )
+
+    def t(*dims, scale=1.0):
+        x = torch.randn(dims, generator=gen) * scale
+        return x.to(torch.bfloat16).to(device)
+
+    query, key, value = t(rows, heads, d, scale=0.5), t(rows, 1, d), t(rows, 1, d)
+    rank = layer.draft_dcp_rank
+    q_all = head_group.all_gather(query.contiguous(), dim=1)
+    out, lse = ops["attend_raw"](q_all, cache, seq_lens, tables, qsl, rank)
+    want = ops["pair_merge_block"](out, lse, meta, query, key, value, seq_lens)
+    got = op(query, cache, seq_lens, tables, qsl, rank, meta, key, value)
+    return bool(torch.equal(got.cpu(), want.cpu()))
+
+
+def arm_attend_merge(model: torch.nn.Module) -> int:
+    """TPU_DRAFT_ATTEND_MERGE: route the draft layers whose pair merge folds
+    the block op (`arm_pair_merge`) through `_attend_merge_op`, one op per
+    (block, attention) configuration, each tested bit for bit against the ops
+    it replaces on the bound cache's page shape, at the smallest decode block
+    and the folded merge kernel's largest. Call after the KV cache is bound;
+    returns how many layers. Collective over the TP group. The flag asks for
+    a bit-identical replacement, so a test that differs on any rank raises."""
+    import faulthandler
+
+    from vllm.distributed import get_tp_group
+
+    from vllm_torchtpu.distributed import pallas_all_reduce
+    from vllm_torchtpu.kernels.collectives import pair_lse_merge
+
+    layers = [
+        m
+        for m in model.modules()
+        if getattr(getattr(m, "impl", None), "sharded_draft_dcp", None) is not None
+        and "pair_merge_block" in m.impl.sharded_draft_dcp["ops"]
+        and getattr(m, "draft_pair_meta", None) is not None
+    ]
+    tp = get_tp_group()
+    armed = pallas_all_reduce.armed_for(tp.ranks)
+    seen = [None] * tp.world_size
+    torch.distributed.all_gather_object(seen, len(layers), group=tp.cpu_group)
+    if not all(seen) or armed is None or armed.mesh is None:
+        logger.warning(
+            "TPU_DRAFT_ATTEND_MERGE not armed: the pair merge folds the block op "
+            "on %s layers per rank",
+            seen,
+        )
+        return 0
+    head_group = layers[0].impl.sharded_draft_dcp["head_group"]
+    meta = layers[0].draft_pair_meta
+    impl = layers[0].impl
+    q_block = impl.sharded_draft_dcp["ops"]["block_args"]["max_query_len"]
+    row_bytes = 2 * impl.num_heads * impl.head_size * 2  # bf16 partials [2H, D]
+    max_rows = pair_lse_merge.BLOCK_MAX_BYTES // row_bytes
+    gen = torch.Generator().manual_seed(13 + int(tp.rank_in_group))
+    configs: dict[tuple, Any] = {}
+    for layer in layers:
+        configs.setdefault((_block_key(layer), _attend_merge_key(layer)), layer)
+    built, results = {}, []
+    # A wrong peer or semaphore hangs the exchange instead of failing.
+    faulthandler.dump_traceback_later(SELFTEST_TIMEOUT_S, exit=True)
+    try:
+        for (key, akey), layer in sorted(configs.items(), key=lambda kv: repr(kv[0])):
+            op = _attend_merge_op(armed.mesh, key, akey)
+            passed = all(
+                _selftest_attend_merge(op, layer, meta, head_group, gen, reqs)
+                for reqs in (2, (max_rows - 2) // q_block)
+            )
+            results.append(passed)
+            built[(key, akey)] = op
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+    seen = [None] * tp.world_size
+    torch.distributed.all_gather_object(seen, results, group=tp.cpu_group)
+    if not all(r for rank in seen for r in rank):
+        raise RuntimeError(
+            "TPU_DRAFT_ATTEND_MERGE: the fused draft attention differs from the "
+            f"ops it replaces (self-test per configuration and rank: {seen})"
+        )
+    for layer in layers:
+        op = built[(_block_key(layer), _attend_merge_key(layer))]
+        ops = layer.impl.sharded_draft_dcp["ops"]
+        layer.impl.sharded_draft_dcp["ops"] = dict(ops, attend_merge=op)
+    logger.info(
+        "DCP draft attention + pair merge in one call on %d layers (%s).",
+        len(layers),
+        sorted(built, key=repr),
+    )
+    return len(layers)
