@@ -292,6 +292,43 @@ def test_forward_folded_dispatch_same_ops_every_bucket(monkeypatch):
         monkeypatch.setattr(dcp_comm, "cp_lse_ag_out_rs", no_ag_rs)
 
 
+def test_forward_attend_merge_dispatch(monkeypatch):
+    """With ``ops["attend_merge"]`` (TPU_DRAFT_ATTEND_MERGE) one op takes the
+    query and returns the layer output up to the folded merge kernel's cap
+    (320 rows at 8 heads of 128); past it the folded ops run."""
+    from vllm_torchtpu.distributed import dcp_comm
+
+    def no_ag_rs(*a, **k):
+        raise AssertionError("cp_lse_ag_out_rs on the folded path")
+
+    monkeypatch.setattr(dcp_comm, "cp_lse_ag_out_rs", no_ag_rs)
+    meta = torch.tensor([[1, 0]], dtype=torch.int32)
+    for t in TOKENS + (320, 321):
+        calls = []
+        ops = _recording_ops(calls)
+
+        def attend_raw(q_all, *args, calls=calls):
+            calls.append("attend_raw")
+            return torch.zeros(q_all.shape[0], 2 * H, D), torch.zeros(4, 1, 16 * H)
+
+        def folded(out, lse, m, q, key, value, seq_lens, calls=calls):
+            calls.append("pair_merge_block")
+            return q
+
+        def attend_merge(q, cache, seq_lens, tables, qsl, rank, m, k, v, calls=calls):
+            calls.append("attend_merge")
+            assert m is meta and k.dtype == q.dtype
+            return q
+
+        ops.update(
+            attend_raw=attend_raw, pair_merge_block=folded, attend_merge=attend_merge
+        )
+        got = _forward(t, ops, meta, _Group())
+        assert tuple(got.shape) == (t, H, D)
+        want = ["attend_merge"] if t <= 320 else ["attend_raw", "pair_merge_block"]
+        assert calls == want, (t, calls)
+
+
 def _block_layer(uniform, quantized, raw=True):
     layer = _Layer(_Group())
     ops = dict(
