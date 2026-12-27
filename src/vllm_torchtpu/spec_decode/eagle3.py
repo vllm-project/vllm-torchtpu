@@ -31,6 +31,7 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
 )
@@ -38,6 +39,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
 )
+from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
@@ -634,6 +636,29 @@ class Eagle3Proposer:
             " (with IndexShare)" if self._share_mtp_indices else "",
         )
 
+    @staticmethod
+    def _draft_valid_tokens(
+        chunk: DraftChunkInputs, step_idx: int, num_tokens: int
+    ) -> int:
+        """Valid (unpadded) row count for one real draft chunk forward.
+
+        Step 0 runs over the chunk's scheduled tokens (limited to ALL layout,
+        matching `TPUModelRunner._token_padding_update`); loop steps run one
+        query per request in request-aligned order.
+        """
+        num_reqs = getattr(chunk, "num_reqs", None)
+        if num_reqs is None:
+            return num_tokens
+        if step_idx == 0:
+            plan = getattr(chunk, "sequence_layout_plan", None)
+            if plan is not None and plan.kind is not SequenceLayoutKind.ALL:
+                return num_tokens
+            qsl = getattr(chunk, "query_start_loc_np", None)
+            if qsl is not None and len(qsl) > num_reqs:
+                return max(0, min(int(qsl[num_reqs]), num_tokens))
+            return num_tokens
+        return max(0, min(int(num_reqs), num_tokens))
+
     def _call_mtp_fused_loop(
         self,
         attn_metadata: dict[str, AttentionMetadata],
@@ -641,6 +666,7 @@ class Eagle3Proposer:
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         seq_lens: torch.Tensor,
+        num_valid_tokens: int | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """Execute the compiled fused MTP loop under the draft forward context.
 
@@ -651,6 +677,12 @@ class Eagle3Proposer:
         assert self._mtp_fused_loop is not None
         self._mtp_set_skip_topk(True)
         num_tokens = input_ids.shape[0]
+        valid_tokens = (
+            num_tokens
+            if num_valid_tokens is None
+            else max(0, min(num_valid_tokens, num_tokens))
+        )
+        token_padding.mark_padding(valid_tokens, num_tokens)
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -717,7 +749,12 @@ class Eagle3Proposer:
         (seq_lens,) = seq_lens_set.values()
         self._draft_md_cache.pop(id(chunk), None)
         return self._call_mtp_fused_loop(
-            attn_metadata, input_ids, positions, hidden_states, seq_lens
+            attn_metadata,
+            input_ids,
+            positions,
+            hidden_states,
+            seq_lens,
+            num_valid_tokens=chunk.num_reqs,
         )
 
     def _max_loop_bucket(self) -> int:
@@ -2170,6 +2207,7 @@ class Eagle3Proposer:
         num_rejected_dev: torch.Tensor | None = None,
         loop_query_start_loc: torch.Tensor | None = None,
         loop_request_distribution: torch.Tensor | None = None,
+        num_valid_tokens: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         attn_metadata = self._build_draft_attn_metadata(
             chunk=chunk,
@@ -2181,12 +2219,17 @@ class Eagle3Proposer:
             loop_query_start_loc=loop_query_start_loc,
             loop_request_distribution=loop_request_distribution,
         )
+        if num_valid_tokens is None:
+            num_valid_tokens = self._draft_valid_tokens(
+                chunk, step_idx, input_ids.shape[0]
+            )
         return self._run_draft_model(
             input_ids=input_ids,
             positions=positions,
             target_hidden_states=target_hidden_states,
             step_idx=step_idx,
             attn_metadata=attn_metadata,
+            num_valid_tokens=num_valid_tokens,
         )
 
     def _run_draft_model(
@@ -2196,10 +2239,17 @@ class Eagle3Proposer:
         target_hidden_states: torch.Tensor,
         step_idx: int,
         attn_metadata: dict,
+        num_valid_tokens: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run draft step `step_idx`'s program under `attn_metadata`; returns
         `(last_hidden, hidden)`."""
         num_tokens = input_ids.shape[0]
+        valid_tokens = (
+            num_tokens
+            if num_valid_tokens is None
+            else max(0, min(num_valid_tokens, num_tokens))
+        )
+        token_padding.mark_padding(valid_tokens, num_tokens)
 
         kwargs: dict[str, torch.Tensor | int] = {
             "input_ids": input_ids,
@@ -2586,6 +2636,7 @@ class Eagle3Proposer:
                 seq_lens_delta=0,
                 num_rejected_np=None,
                 num_tokens_padded=dummy.bucket,
+                num_valid_tokens=0,
             )
             lm_head_input = dummy.first_pass_carry
         else:
@@ -2608,6 +2659,7 @@ class Eagle3Proposer:
                 num_tokens_padded=dummy.loop_bucket,
                 loop_query_start_loc=dummy.loop_query_start_loc,
                 loop_request_distribution=dummy.loop_request_distribution,
+                num_valid_tokens=0,
             )
         with set_model_tag("eagle_head"):
             tok = self._draft_propose_token(lm_head_input)
@@ -2644,6 +2696,7 @@ class Eagle3Proposer:
             dummy.loop_positions,
             dummy.loop_hidden,
             seq_lens,
+            num_valid_tokens=0,
         )
         synchronize_tensors(list(toks), wait=False)
         return toks
