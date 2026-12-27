@@ -204,11 +204,12 @@ def _limit_rows(local_limit, heads: int):
 def _page_starts(new, index, key, key_bound: int):
     """Each page's first pair (``index`` where ``new``) and its key, in pair
     order at the front of the row (past the pages: unspecified). A one-operand
-    sort takes about half the time of a two-operand one, so when both fit 31
-    bits they sort as one unsigned word ``index << key bits | key`` (never the
-    all-ones word that marks no page)."""
+    sort takes about half the time of a two-operand one, so when both fit 32
+    bits they sort as one unsigned word ``index << key bits | key``. A page
+    whose word is all ones (the word that marks no page) has the largest
+    index, so it still sorts after every other page and decodes to itself."""
     key_bits = max(1, (key_bound - 1).bit_length())
-    if _tok_bits(index.shape[-1]) + key_bits > 31:
+    if _tok_bits(index.shape[-1]) + key_bits > 32:
         return jax.lax.sort(
             (jnp.where(new, index, _NONE), key),
             dimension=1,

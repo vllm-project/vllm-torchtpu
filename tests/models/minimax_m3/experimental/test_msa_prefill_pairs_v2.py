@@ -325,3 +325,58 @@ def test_int32_table_takes_a_cache_past_the_packed_cap(prefill_config):
     )
     base.test_pairs_match_reference_and_tile_kernel(prefill_config, 1, 300, True)
     assert calls, "the v2 kernel did not run"
+
+
+def _page_starts_two_operand(new, index, key):
+    """`_page_starts`' two-operand sort (the reference for the one-word one)."""
+    import jax
+    import jax.numpy as jnp
+
+    return jax.lax.sort(
+        (jnp.where(new, index, msa_prefill_pairs_v2._NONE), key),
+        dimension=1,
+        is_stable=False,
+        num_keys=1,
+    )
+
+
+@pytest.mark.parametrize("key_bound", [163840, 1 << 17])
+def test_page_starts_one_word_at_32_bits(key_bound):
+    """A served TP1 plan (16,384 pairs a row, 163,840 page keys: 14 + 18 bits)
+    sorts one 32-bit word: the same starts and keys as the two-operand sort
+    on every page the kernel reads ([0, pages)), the last pair and the
+    largest key included."""
+    import jax.numpy as jnp
+
+    rng = np.random.default_rng(5)
+    rows, width = 3, 16384
+    index = jnp.broadcast_to(jnp.arange(width, dtype=jnp.int32), (rows, width))
+    new = rng.random((rows, width)) < 0.05
+    new[:, -1] = True  # index 2^14 - 1
+    key = rng.integers(0, key_bound, size=(rows, width)).astype(np.int32)
+    key[:, -1] = key_bound - 1
+    new, key = jnp.asarray(new), jnp.asarray(key)
+    starts, keys = msa_prefill_pairs_v2._page_starts(new, index, key, key_bound)
+    want_starts, want_keys = _page_starts_two_operand(new, index, key)
+    for r, pages in enumerate(np.asarray(new.sum(axis=1))):
+        np.testing.assert_array_equal(starts[r, :pages], want_starts[r, :pages])
+        np.testing.assert_array_equal(keys[r, :pages], want_keys[r, :pages])
+
+
+def test_page_starts_all_ones_page_word():
+    """At 2^18 keys and 2^14 pairs the last pair of the largest key packs to
+    the all-ones word that also marks no page: that page is still found, last,
+    with its start and key."""
+    import jax.numpy as jnp
+
+    rows, width, key_bound = 1, 16384, 1 << 18
+    index = jnp.arange(width, dtype=jnp.int32)[None]
+    new = np.zeros((rows, width), bool)
+    new[0, [3, width - 1]] = True
+    key = np.zeros((rows, width), np.int32)
+    key[0, 3], key[0, width - 1] = 7, key_bound - 1
+    starts, keys = msa_prefill_pairs_v2._page_starts(
+        jnp.asarray(new), index, jnp.asarray(key), key_bound
+    )
+    np.testing.assert_array_equal(np.asarray(starts[0, :2]), [3, width - 1])
+    np.testing.assert_array_equal(np.asarray(keys[0, :2]), [7, key_bound - 1])
