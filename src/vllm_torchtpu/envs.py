@@ -215,7 +215,7 @@ if TYPE_CHECKING:
     TPU_GC_TRACE: bool = False
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
     VLLM_TPU_SRPT_LOAD_BUDGET: bool = True
-    VLLM_TPU_SRPT_PACE_TOKENS: int = 16384
+    VLLM_TPU_SRPT_PACE_TOKENS: int = 8192
     VLLM_TPU_SRPT_PACE_MIN_LOAD: float = 10.0
     VLLM_TPU_SRPT_PACE_JOIN: bool = True
     VLLM_TPU_DP_PROMPT_BACKLOG: bool = False
@@ -1391,11 +1391,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # pacing off. Calibrated on DeepSeek-V4.1 AgentX, DP8 on one 2x2x1 host,
     # where the smoothed load is above 10 half the time at client
     # concurrency 64 and 4 % of the time at 32 (a replay of 32 lost p90
-    # interactivity with pacing from load 8). A --prefill-schedule-interval
+    # interactivity with pacing from load 8). With paced chunks joining steps
+    # that carry prefill anyway (VLLM_TPU_SRPT_PACE_JOIN), a replay of 64 put
+    # p90 interactivity at +2.5 % for 8192 against 16384, and p90 time to
+    # first token at +27 % for 4096. A --prefill-schedule-interval
     # given with this scheduler sets the pacing cadence instead of vLLM's
     # deferral of every prefill; it cannot turn pacing off.
     "VLLM_TPU_SRPT_PACE_TOKENS": env_nonnegative_int(
-        "VLLM_TPU_SRPT_PACE_TOKENS", 16384
+        "VLLM_TPU_SRPT_PACE_TOKENS", 8192
     ),
     "VLLM_TPU_SRPT_PACE_MIN_LOAD": env_nonnegative_float(
         "VLLM_TPU_SRPT_PACE_MIN_LOAD", 10.0

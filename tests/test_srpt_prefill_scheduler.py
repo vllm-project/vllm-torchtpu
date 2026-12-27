@@ -741,7 +741,7 @@ def test_pace_env_vars(shared_model_config, monkeypatch, tmp_path):
         scheduler._pace_tokens,
         scheduler._pace_min_load,
         scheduler._pace_join,
-    ) == (16384, 10.0, True)
+    ) == (8192, 10.0, True)
     monkeypatch.setenv("VLLM_TPU_SRPT_PACE_TOKENS", "0")
     monkeypatch.setenv("VLLM_TPU_SRPT_PACE_MIN_LOAD", "12")
     monkeypatch.setenv("VLLM_TPU_SRPT_PACE_JOIN", "0")
