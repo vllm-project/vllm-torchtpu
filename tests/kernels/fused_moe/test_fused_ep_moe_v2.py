@@ -1420,6 +1420,7 @@ def test_sp_build_presums_across_a_chips_two_cores():
         t_local=t_local,
         topk=topk,
         chip_tile_m=capacity,
+        wire_hops=host.mesh_wire_hops(mesh.devices.reshape(-1)),
     )
     merged = np.asarray(relayed).reshape(tokens, topk).any(axis=1)
     assert merged.sum() > tokens // 8 and (~merged).sum() > 0

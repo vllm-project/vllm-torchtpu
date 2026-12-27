@@ -735,9 +735,9 @@ def _build_fused_ep_moe_kernel(
     across the chip as well (`host.presum_absorbed`): the rows this shard
     relays go to the sibling core's slab past its own rows, at their places
     in this shard's relay list (`host.relay_row_base`), from the slab once
-    their tile has committed;
-    the sibling waits for them at the head of the visit that adds them,
-    per sibling visit (`host.shard_absorb_list`'s counts).
+    their tile has committed, counted per sending tile; the sibling waits
+    for each sending tile its relay lead covers at the tile that adds
+    them (`host.shard_absorb_list`'s counts).
 
     ``one_buffer``: the activation scale slab and the pre-sum lists come as
     views of `host.shard_slab_scatter_flat`'s one buffer, each read at its
@@ -1027,9 +1027,9 @@ def _build_fused_ep_moe_kernel(
     # slab block, and a pre-sum tile reads its partner rows (which may be in
     # that tile) only from the same wait on. Mirror builds keep the drain.
     defers_visit_drain = pushes_mid_tile and not moves_mirror
-    # A deferred last tile relays during the next tile: with no lead both
-    # cores could wait at one tile head for what the other sends inside it.
-    assert not (relays and defers_visit_drain) or host.RELAY_LEAD_TILES >= 1
+    # A tile's relays go out during the next tile: with no lead both cores
+    # could wait at one tile for what the other sends inside it.
+    assert not relays or host.RELAY_LEAD_TILES >= 1
     ls_window_rows = host.act_scale_window_rows(tile_m)
     gather_tiles = host.TOKEN_GATHER_TILES_PER_WINDOW
     gather_payload_rows = gather_tiles * tile_m
@@ -1066,8 +1066,9 @@ def _build_fused_ep_moe_kernel(
         # `lax.axis_index` -- see N_RANK_TABLES.
         rank_sm = next(it)
         # absorb_n_sm[0]: how many entries the pre-sum list holds; with relays
-        # [1] the relay list's length, then per sibling visit its end tile
-        # ([2:2 + G]) and the rows it relays here ([2 + G:]).
+        # [1] the relay list's length, then (`host._sibling_relays`) [2] the
+        # relay lead into this shard, [3] the sibling's tile count and [4:]
+        # the rows it relays here from each of its tiles.
         absorb_n_sm = next(it) if presum_rows else None
 
         def count(row):
@@ -1184,7 +1185,7 @@ def _build_fused_ep_moe_kernel(
                 next(it) for _ in range(5)
             )
             n_relay = absorb_n_sm[1]
-            # The next relay to send, and the next sibling visit to wait for.
+            # The next relay to send, and the next sibling tile to wait for.
             cursor_sm[1] = jnp.int32(0)
             cursor_sm[2] = jnp.int32(0)
         entry_sem = next(it)  # the entry barrier's second phase
@@ -1702,14 +1703,14 @@ def _build_fused_ep_moe_kernel(
                 )
             ]
 
-        def send_relays(row_lo, row_hi, visit_i):
-            """Send the relays of slab rows [row_lo, row_hi), committed and
-            landed, to the sibling core, list entry j to its row
-            `relay_base + j`: each on the semaphore of the visit it is sent
-            from, which the sibling's head waits count. A run's relays are
-            adjacent in the list and in the slab, up to the run's end
-            (`host.shard_absorb_list`), so each run's share of the tile goes
-            as one DMA."""
+        def send_relays(row_lo, row_hi, tile):
+            """Send the relays of slab rows [row_lo, row_hi), the rows of
+            tile count `tile`, committed and landed, to the sibling core,
+            list entry j to its row `relay_base + j`: on the semaphore of the
+            tile they are sent from, which the sibling's tile waits count. A
+            run's relays are adjacent in the list and in the slab, up to the
+            run's end (`host.shard_absorb_list`), so each run's share of the
+            tile goes as one DMA."""
 
             def in_range(j):
                 row = relay_words_sm[jnp.minimum(j, relay_lmax - 1)] & 0xFFFF
@@ -1725,7 +1726,7 @@ def _build_fused_ep_moe_kernel(
                     src_ref=contrib_hbm.at[pl.ds(src, rows)],
                     dst_ref=contrib_hbm.at[pl.ds(relay_base + j, rows)],
                     send_sem=relay_send_sem,
-                    recv_sem=relay_sems.at[visit_i],
+                    recv_sem=relay_sems.at[tile],
                     device_id=(jnp.bitwise_xor(me, 1),),
                     device_id_type=pl.DeviceIdType.MESH,
                 ).start()
@@ -1734,15 +1735,16 @@ def _build_fused_ep_moe_kernel(
             cursor_sm[1] = lax.while_loop(in_range, one, cursor_sm[1])
 
         def wait_relays(upto):
-            """Wait out every sibling visit that ends by tile `upto`: its
-            relays are what the visits from here on add."""
+            """Wait out every sibling tile the relay lead puts at or before
+            tile count `upto`: its relays are what the tiles from here on
+            add (`host.presum_absorbed`)."""
+            last = jnp.minimum(upto - 1 - absorb_n_sm[2], absorb_n_sm[3] - 1)
 
             def due(u):
-                end = absorb_n_sm[2 + jnp.minimum(u, g_local - 1)]
-                return jnp.logical_and(u < g_local, end <= upto)
+                return u <= last
 
             def one(u):
-                rows = absorb_n_sm[2 + g_local + u]
+                rows = absorb_n_sm[4 + u]
 
                 @pl.when(rows > 0)
                 def _():
@@ -1849,21 +1851,6 @@ def _build_fused_ep_moe_kernel(
                     w2s_copy(visit_sm[visit_i + 1], 1 - down_scale_slot).start(
                         priority=WEIGHT_DMA_PRIORITY
                     )
-
-            if presum_rows:
-                # The first visit holds no absorber (an absorber is visited
-                # after its partners), so the list has had a visit to land.
-                @pl.when(jnp.logical_and(visit_i == 1, n_absorb > 0))
-                def _():
-                    for copy in absorb_list_copies():
-                        copy.wait()
-
-            if relays:
-                # This visit adds relays only from sibling visits that end
-                # this shard's `host.relay_leads` ahead of its first tile,
-                # which the wait table's tile counts include
-                # (`host.presum_absorbed`).
-                wait_relays(carry[0])
 
             # Refill the slot for the expert DISTANCE ahead: the previous
             # expert last read it, and DISTANCE < nbuf keeps it off both live
@@ -2048,6 +2035,18 @@ def _build_fused_ep_moe_kernel(
             def tile_body(t, carried):
                 """Compute tile t, stage it for the wire and ship it."""
                 tile_count = carried[0]
+                if presum_rows:
+                    # The call's first tile holds no absorber (an absorber
+                    # is visited after its partners, a relayed row's adder
+                    # runs `host.relay_leads` tiles behind its sender), so
+                    # the list has had a tile to land.
+                    @pl.when(jnp.logical_and(tile_count == 1, n_absorb > 0))
+                    def _():
+                        for copy in absorb_list_copies():
+                            copy.wait()
+
+                if relays and not defers_visit_drain:
+                    wait_relays(tile_count)
                 row_base = slab_base + t * tile_m
                 live_rows = jnp.minimum(rows - t * tile_m, tile_m)
                 live_blocks = live_rows // ROWBLK
@@ -2200,10 +2199,10 @@ def _build_fused_ep_moe_kernel(
                     # the cursor on that pass the range test (the later
                     # tiles' fail it, and so do the next visits', whose slabs
                     # sit outside this one), found by bisection over the at
-                    # most `absorb_tile_max` a tile holds; the first visit
-                    # has none, and its list may not have landed.
+                    # most `absorb_tile_max` a tile holds; the call's first
+                    # tile has none, and its list may not have landed.
                     absorb_lo = cursor_sm[0]
-                    listed = jnp.where(visit_i > 0, n_absorb, 0)
+                    listed = jnp.where(tile_count > 0, n_absorb, 0)
                     row_end = row_base + live_rows
 
                     def in_tile(j):
@@ -2251,6 +2250,8 @@ def _build_fused_ep_moe_kernel(
                         if pushes_mid_tile:
                             push_prev()
                         if presum_rows and defers_visit_drain:
+                            if relays:
+                                wait_relays(tile_count)
                             # Every earlier tile's commit has landed now.
                             first_partners()
                         if starts_next_weights:
@@ -2466,15 +2467,13 @@ def _build_fused_ep_moe_kernel(
                     @pl.when(prev > 0)
                     def _():
                         lo = expert_base_sm[carried[3]] + carried[4] * ROWBLK
-                        send_relays(
-                            lo, lo + prev * ROWBLK, visit_i - jnp.where(t == 0, 1, 0)
-                        )
+                        send_relays(lo, lo + prev * ROWBLK, tile_count - 1)
                 elif relays:
                     # Tile t - 1's commits landed at this tile's down-slab
                     # wait (`push_prev`).
                     @pl.when(t > 0)
                     def _():
-                        send_relays(row_base - tile_m, row_base, visit_i)
+                        send_relays(row_base - tile_m, row_base, tile_count - 1)
 
                 if push_from_vmem:
                     rows_out, subs_out = ship_tile(
@@ -2524,7 +2523,7 @@ def _build_fused_ep_moe_kernel(
                         wait_commits(parity, live_blocks)
                         push_rows(e, tile_block_base, tile_block_base + live_blocks)
                         if relays:
-                            send_relays(row_base, row_base + live_rows, visit_i)
+                            send_relays(row_base, row_base + live_rows, tile_count)
 
                     held_here = jnp.where(first, 0, live_blocks)
 
@@ -2588,8 +2587,8 @@ def _build_fused_ep_moe_kernel(
         def _():
             prime_expert(visit_sm[0], jnp.int32(0), jnp.int32(0))
 
-        # The pre-sum list is first read on the second visit: it queues
-        # behind the first tile's index window rather than ahead of it.
+        # The pre-sum list is first read on the call's second tile: it
+        # queues behind the first tile's index window rather than ahead of it.
         if presum_rows:
 
             @pl.when(n_absorb > 0)
@@ -2705,10 +2704,10 @@ def _build_fused_ep_moe_kernel(
             behind = 1 if pushes_mid_tile else 2
             push_expert(e, jnp.maximum(tiles_of(e) - behind, 0) * tile_blocks)
             if relays:
-                # The last tile's, ahead of the next visit, so every relay a
-                # sibling visit waits for has gone out by the tile it ends at.
+                # The last tile's, ahead of the next visit, so every relay
+                # the sibling waits for has gone out a tile after its own.
                 last = expert_base_sm[e] + (tiles_of(e) - 1) * tile_m
-                send_relays(last, expert_base_sm[e] + expert_rows_sm[e], visit_i)
+                send_relays(last, expert_base_sm[e] + expert_rows_sm[e], carry[0] - 1)
             return carry
 
         carry0 = tuple(
@@ -2727,7 +2726,7 @@ def _build_fused_ep_moe_kernel(
                 push_rows(held_e, held_base, held_base + held)
                 if relays:
                     lo = expert_base_sm[held_e] + held_base * ROWBLK
-                    send_relays(lo, lo + held * ROWBLK, n_visit - 1)
+                    send_relays(lo, lo + held * ROWBLK, tiles_done - 1)
 
         @pl.when(n_visit == 0)
         def _():
@@ -2862,7 +2861,9 @@ def _build_fused_ep_moe_kernel(
                 pltpu.SMEM((relay_lmax,), jnp.int32),  # relay_len_sm
                 pltpu.SemaphoreType.DMA,  # relay_list_sem
                 pltpu.SemaphoreType.DMA,  # relay_send_sem
-                pltpu.SemaphoreType.DMA((g_local,)),  # relay_sems
+                pltpu.SemaphoreType.DMA(
+                    (host.relay_wait_tiles(ragged_rows_alloc, tile_m, g_local),)
+                ),  # relay_sems
             ]
             if relays
             else []
