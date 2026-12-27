@@ -793,7 +793,9 @@ def test_the_hand_off_always_carries_hidden_states_and_residual(monkeypatch):
         pp_ring.PPRing(torch.device("cpu"), MAX_ROWS, _template(False), depth=0)
 
 
-# The ring moves wide bfloat16 activations byte for byte across unaligned row counts.
+# The ring moves wide bfloat16 activations byte for byte across unaligned row
+# counts, and TPU_PP_RING_VERIFY verifies it on hardware by digesting sampled
+# transfers on both ends.
 
 WIDE_WIDTH = 10240
 
@@ -857,6 +859,156 @@ def test_the_ring_delivers_wide_bfloat16_bytes_unchanged(monkeypatch):
         assert torch.equal(padded[:rows].view(torch.int16), b.view(torch.int16))
     # only the forward's own rows travel (the wave pads every launch)
     assert [rows for _, rows in transport.sends[1:]] == rows_list
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_the_digest_tells_tensors_apart(dtype):
+    gen = torch.Generator().manual_seed(3)
+    x = torch.randn((48, 96), generator=gen).to(dtype)
+    same = x.clone()
+    assert pp_ring.activation_digest(x) == pp_ring.activation_digest(same)
+    # one flipped bit changes the word sum
+    flipped = pp_ring.activation_digest(x, flip=True)
+    assert flipped[0] != pp_ring.activation_digest(x)[0]
+    # two rows swapped keep the word sum and change the row-weighted sum
+    swapped = x.clone()
+    swapped[[3, 17]] = x[[17, 3]]
+    a, b = pp_ring.activation_digest(x), pp_ring.activation_digest(swapped)
+    assert a[0] == b[0] and a[1] != b[1]
+    # two columns swapped change the column-weighted sum
+    cols = x.clone()
+    cols[:, [5, 60]] = x[:, [60, 5]]
+    c = pp_ring.activation_digest(cols)
+    assert a[0] == c[0] and a[2] != c[2]
+    # flip digests a copy: the tensor itself is unchanged
+    assert torch.equal(x, same)
+
+
+def _verify_lines(records):
+    """{(kind, link, transfer): digest} from the verify log lines."""
+    out = {}
+    for msg in records:
+        if not msg.startswith("PP ring verify ") or "digest failed" in msg:
+            continue
+        parts = msg.split()
+        kind, link, transfer = parts[3], parts[7], int(parts[9])
+        key = (kind, link, transfer)
+        assert key not in out, f"duplicate verify key {key}"
+        out[key] = parts[13]
+    return out
+
+
+def _run_verified(
+    monkeypatch, stages, verify, mutant=-1, period=2, columns=1, return_rings=False
+):
+    monkeypatch.setenv("TPU_PP_RING_VERIFY", str(verify))
+    monkeypatch.setenv("TPU_PP_RING_VERIFY_MUTANT", str(mutant))
+    monkeypatch.setattr(pp_ring, "_VERIFY_PERIOD", period)
+    lines = []
+    real_info = pp_ring.logger.info
+
+    def info(fmt, *args, **kwargs):
+        if isinstance(fmt, str) and fmt.startswith("PP ring verify"):
+            lines.append(fmt % args)
+        return real_info(fmt, *args, **kwargs)
+
+    monkeypatch.setattr(pp_ring.logger, "info", info)
+    transport, rings = _build(monkeypatch, stages, columns=columns)
+    # A device reads a received tensor only once its data has landed (the
+    # runtime orders the read after the copy); the fake transport's receive
+    # returns at once, so the digest waits as the device would.
+    digest = pp_ring.activation_digest
+
+    def landed_digest(x, flip=False):
+        with transport.cv:
+            received = id(x) in transport.landed or any(
+                t is x for t in transport.posted.values()
+            )
+        if received:
+            transport.wait_landed(x)
+        return digest(x, flip=flip)
+
+    monkeypatch.setattr(pp_ring, "activation_digest", landed_digest)
+    steps = [
+        ([16, 8], True),
+        ([32], True),
+        ([], True),
+        ([64, 16, 8], True),
+        ([8], False),
+    ]
+    results = _run(rings, transport, steps)
+    _check(results, steps, stages - 1, columns=columns)
+    parsed = _verify_lines(lines)
+    return (parsed, rings) if return_rings else parsed
+
+
+def _pairs(lines):
+    """Per directed global link ``src->dst``: matching and mismatching transfers."""
+    links = {}
+    for (kind, link, transfer), digest in lines.items():
+        if kind != "send":
+            continue
+        recv = lines.get(("recv", link, transfer))
+        assert recv is not None, f"transfer {transfer} logged by sender {link} only"
+        ok, bad = links.get(link, (0, 0))
+        links[link] = (ok + (recv == digest), bad + (recv != digest))
+    return links
+
+
+def test_verify_pairs_every_sampled_transfer_and_they_match(monkeypatch):
+    lines = _run_verified(monkeypatch, stages=3, verify=3)
+    links = _pairs(lines)
+    # transfers 2, 4, 6 (period 2, three checks per end) on both links
+    assert links == {"0->1": (3, 0), "1->2": (3, 0)}
+    assert {t for (_, _, t) in lines} == {2, 4, 6}
+
+
+def test_verify_pairs_distinct_links_across_pcp_columns(monkeypatch):
+    lines = _run_verified(monkeypatch, stages=3, columns=2, verify=3)
+    assert _pairs(lines) == {
+        "0->2": (3, 0),
+        "2->4": (3, 0),
+        "1->3": (3, 0),
+        "3->5": (3, 0),
+    }
+    # Distinct columns carry different data on the same stage and transfer.
+    assert lines["send", "0->2", 2] != lines["send", "1->3", 2]
+
+
+@pytest.mark.parametrize(
+    "mutant,expected",
+    [
+        # Last stage (recv only): link 1->2 mismatches while link 0->1 matches.
+        (2, {"0->1": (3, 0), "1->2": (0, 3)}),
+        # Intermediate stage (both recv and send): only recv flips, so link 0->1
+        # mismatches while outgoing link 1->2 still matches.
+        (1, {"0->1": (0, 3), "1->2": (3, 0)}),
+    ],
+)
+def test_verify_mutant_fails_only_its_incoming_link(monkeypatch, mutant, expected):
+    lines = _run_verified(monkeypatch, stages=3, verify=3, mutant=mutant)
+    assert _pairs(lines) == expected
+
+
+def test_verify_off_logs_nothing(monkeypatch):
+    assert _run_verified(monkeypatch, stages=3, verify=0) == {}
+
+
+def test_a_failing_digest_turns_verification_off_and_serving_goes_on(monkeypatch):
+    calls = 0
+
+    def boom(*_a, **_k):
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("no bitcast on this device")
+
+    monkeypatch.setattr(pp_ring, "activation_digest", boom)
+    lines, rings = _run_verified(monkeypatch, stages=3, verify=3, return_rings=True)
+    assert lines == {}
+    # Each rank stops verifying on its first digest failure (at most one call
+    # per end that could race, and both counters are cleared to 0).
+    assert 3 <= calls <= 4
+    assert all(r._verify_sends == 0 and r._verify_recvs == 0 for r in rings.values())
 
 
 def test_every_device_logs_that_its_self_test_passed(monkeypatch):

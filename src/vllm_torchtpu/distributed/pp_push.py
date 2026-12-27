@@ -29,7 +29,9 @@ in that case, the engine first tells every worker to issue them, one
 ``pp_push`` per missing step (sent without waiting for a reply), and then
 waits. A push is a forward that carries nothing, so the forwards in flight
 keep their places and the next real step follows them; nothing drains and
-nothing restarts.
+nothing restarts. With ``TPU_PP_LAZY_PUSH`` the engine core sends the
+pushes itself, each at the moment stage 0 would otherwise sit idle
+(``core/pp_lazy_step.py``), and a wait only settles.
 
 The engine and its workers exchange messages through shared-memory ring
 buffers, vLLM's ``MessageQueue``, which hold ten messages by default. The
@@ -88,6 +90,8 @@ class _WaveState:
         self.open = False
         self.pushes = 0
         self.settles = 0
+        # The engine core times the pushes itself (core/pp_lazy_step.py).
+        self.lazy = False
 
     def dispatched(self) -> int:
         """Records a scheduler step and returns its number."""
@@ -96,6 +100,18 @@ class _WaveState:
         self.real_steps += 1
         self.open = True
         return self.steps
+
+    def push(self, executor: Any) -> tuple[int, Future]:
+        """Sends one ``pp_push`` and returns its step number and the last
+        stage's reply."""
+        self.steps += 1
+        self.open = True
+        self.pushes += 1
+        if self.pushes <= 5 or self.pushes % 100 == 0:
+            logger.debug("PP wave push %d as step %d", self.pushes, self.steps)
+        return self.steps, executor.collective_rpc(
+            "pp_push", non_block=True, unique_reply_rank=executor.output_rank
+        )
 
     def settle(self, executor: Any) -> Future | None:
         """Sends the ``pp_settle`` that closes the burst and returns the last
@@ -119,12 +135,13 @@ class _WaveState:
         produced, since nothing else is in flight and the stages can rest
         afterwards; otherwise one ``pp_push`` for every later step it still
         lacks, counting the pushes as later steps for the waits that
-        follow."""
+        follow. With lazy pushes the engine core sends the pushes, and a
+        wait settles."""
         if not self.open:
             return
         # With two stages the launches pair without pushes; the settle still
         # goes out and issues stage 0's queued hand-off.
-        if real_step == self.real_steps:
+        if self.lazy or real_step == self.real_steps:
             self.settle(executor)
             return
         need = self.stages - 2 - (self.steps - step)
@@ -152,7 +169,8 @@ class _PushFuture(Future):
     Every method forwards to the executor's own future. The two that wait
     for it, ``result`` and ``exception``, first send what carries this
     step to the last stage: the settle when nothing else is in flight,
-    pushes otherwise.
+    pushes otherwise. With lazy pushes the engine core reads finished steps
+    only, and reading one sends nothing.
     """
 
     def __init__(
@@ -166,7 +184,8 @@ class _PushFuture(Future):
         self._real_step = real_step
 
     def _before_waiting(self) -> None:
-        self._wave.before_waiting(self._executor, self._step, self._real_step)
+        if not (self._wave.lazy and self._inner.done()):
+            self._wave.before_waiting(self._executor, self._step, self._real_step)
 
     def result(self, timeout=None):
         self._before_waiting()

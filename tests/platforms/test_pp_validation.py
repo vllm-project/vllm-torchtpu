@@ -306,7 +306,6 @@ def test_a_model_with_a_top_k_table_hands_on_two_tensors_per_forward(monkeypatch
 @pytest.mark.parametrize(
     "name,remedy",
     [
-        ("TPU_PP_LAZY_PUSH", "Unset it"),
         (
             "TPU_PP_DYNAMIC_CHUNKS",
             "set TPU_PP_LONE_PROMPT_CHUNKS and TPU_PP_EQUAL_COST_CHUNKS instead",

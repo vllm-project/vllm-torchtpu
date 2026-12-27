@@ -76,6 +76,9 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_PP_HANDOFF` | `"buffered"` | Selects the pipeline activation hand-off transport: `"buffered"` (default, point-to-point with depth `TPU_PP_HANDOFF_DEPTH`), `"wave"` (lockstep collective permute with engine-side `pp_push`/`pp_settle`), or `"ring"` (point-to-point with depth `TPU_PP_RING_DEPTH`). |
 | `TPU_PP_RING_DEPTH` | `2` | With `TPU_PP_HANDOFF=ring`, caps the forwards a stage queues for sending to the next stage before `end_forward` waits for room. |
 | `TPU_PP_EXTRA_STEPS_IN_FLIGHT` | `-1` | With `TPU_PP_HANDOFF=wave` or `ring`, overrides the extra steps the engine keeps in flight beyond the stage count (`-1` keeps each transport's default: `0` for `wave`, `stages // 2` for `ring`). |
+| `TPU_PP_LAZY_PUSH` | `False` | With `TPU_PP_HANDOFF=wave` and `pipeline_parallel_size > 2`, lets the engine core time wave pushes itself when stage 0 would otherwise idle (`core/pp_lazy_step.py`). |
+| `TPU_PP_RING_VERIFY` | `0` | With `TPU_PP_HANDOFF=ring`, digests the first `N` sampled transfers (every 64th transfer) on both sender and receiver to verify activations moved unchanged (`0`: off). |
+| `TPU_PP_RING_VERIFY_MUTANT` | `-1` | Test control for `TPU_PP_RING_VERIFY`: flips one bit in the received digest copy on the given PP rank so its incoming link reports mismatches (`-1`: off). |
 | `TPU_PCP_TOPOLOGY_AWARE_MESH` | `True` | Orders Prefill Context Parallel (`PCP`) ranks along adjacent ICI torus neighbors to minimize ring hop count. |
 | `TPU_PCP_KV_WORKSPACE_TOKENS` | `1048576` | With PCP on sparse MLA models (`HeadTailPcpShardingPlan`), the context tokens one forward's prefills may gather; a step that needs more runs as several forwards. Must be at least `--max-model-len`. |
 | `TPU_PCP_KV_CHUNK_TOKENS` | `65536` | With PCP on sparse MLA models (`HeadTailPcpShardingPlan`), the context tokens each all-gather moves. |
@@ -88,7 +91,6 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 
 Removed pipeline variables. Startup with pipeline parallelism fails while any of them is set:
 
-- `TPU_PP_LAZY_PUSH`: timed the pushes of the removed lockstep hand-off; unset it.
 - `TPU_PP_DYNAMIC_CHUNKS`: split into `TPU_PP_LONE_PROMPT_CHUNKS` and `TPU_PP_EQUAL_COST_CHUNKS`.
 
 Removed context-parallel variables. Startup fails while any of them is set:
