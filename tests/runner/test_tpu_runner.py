@@ -5010,10 +5010,11 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     assert seen_u_dtypes == [torch.float32] * 5
     seen_u_dtypes.clear()
 
-    # 2. _sample_spec_verify_chunk (bonus_u and recover_u)
+    # 2. _sample_spec_verify_chunk (accept_u and recover_u via fused raw logits)
     seen_recover_dtypes: list[torch.dtype] = []
 
-    def fake_rejection_sampler(**kwargs):
+    def fake_fused_rejection_sampler(**kwargs):
+        seen_u_dtypes.append(kwargs["accept_u"].dtype)
         seen_recover_dtypes.append(kwargs["recover_u"].dtype)
         return torch.zeros((2, 2), dtype=torch.int32)
 
@@ -5023,6 +5024,11 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
             bf16_logits,
         ),
         _build_padded_sampling_params=lambda start, end, logits: sampling_params,
+        _build_spec_row_sampling_params=lambda _s, _e, _md, rows, dev: (
+            torch.ones((rows,), dtype=torch.float32, device=dev),
+            torch.zeros((rows,), dtype=torch.int32, device=dev),
+            torch.ones((rows,), dtype=torch.float32, device=dev),
+        ),
         _sampler_topk_candidates=lambda start, end, grammar: 0,
         _sampler_applies_topk_topp=lambda: True,
         _gather_spec_draft_probs=lambda md, start, end: None,
@@ -5033,7 +5039,10 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
     spec_runner._sample_chunk_logits = TPUModelRunner._sample_chunk_logits.__get__(
         spec_runner
     )
-    spec_runner.rejection_sampler = MagicMock(side_effect=fake_rejection_sampler)
+    spec_runner.rejection_sampler = MagicMock()
+    spec_runner.rejection_sampler.forward_fused_logits = MagicMock(
+        side_effect=fake_fused_rejection_sampler
+    )
     spec_runner.rejection_sampler.synthetic_mode = False
     md = SimpleNamespace(
         bonus_logits_indices=torch.tensor([0, 1], dtype=torch.int32),
