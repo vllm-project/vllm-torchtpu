@@ -744,3 +744,315 @@ def test_kernels_make_their_density_choices_from_the_density_inputs(
     assert calls == [((128, placed, 56, 8, 48, unplaced), ((128,), False))]
     assert kernel.density_choices(128, unplaced, 48, 8) == ((128,), False)
     assert kernel.density_choices(128, placed, 56, 8) == ((32, 64, 96, 128), True)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "hidden,inter,logical_inter,qb",
+    [
+        (1024, 1024, 768, 512),
+        (5120, 2560, 2304, 512),
+        (1024, 1024, None, 512),
+    ],
+    ids=["paired_small", "paired_dsv41_reload", "unpaired_full"],
+)
+def test_expert_ffn_blockscale_fused_matches_reference_bit_for_bit(
+    hidden, inter, logical_inter, qb
+):
+    """Fused FP4 epilogue matches reference across scale reloads and tail pairing."""
+    rng = np.random.default_rng(7)
+    rows = 16
+    act_q = jnp.asarray(rng.normal(scale=0.5, size=(rows, hidden)), jnp.float8_e4m3fn)
+    act_scale = jnp.asarray(rng.uniform(0.1, 1.0, (rows, 1)), jnp.float32)
+    w1 = jnp.asarray(rng.normal(scale=0.5, size=(hidden, 2 * inter)), jnp.float8_e4m3fn)
+    w2 = jnp.asarray(rng.normal(scale=0.5, size=(inter, hidden)), jnp.float8_e4m3fn)
+    w1s = jnp.asarray(rng.uniform(0.1, 1.0, (hidden // qb, 2 * inter)), jnp.float32)
+    w2s = jnp.asarray(rng.uniform(0.1, 1.0, (inter // qb, hidden)), jnp.float32)
+
+    def w1_block(b, n0, n1):
+        return w1[b * qb : (b + 1) * qb, n0:n1]
+
+    def w2_block(b, n0, n1, block_rows=qb):
+        return w2[b * qb : b * qb + block_rows, n0:n1]
+
+    acc2_ref, mid_ref = kernel.expert_ffn_blockscale(
+        act_q,
+        act_scale,
+        w1_block,
+        w2_block,
+        w1s,
+        w2s,
+        qb=qb,
+        logical_intermediate_size=logical_inter,
+    )
+    rows_ref, scale_ref = kernel.wire_row_and_scale(
+        acc2_ref, mid_ref, w2s=None, w2b=None, wire_dtype=host.FP8, tile_m=rows
+    )
+    rows_got, scale_got = kernel.expert_ffn_blockscale_fused(
+        act_q,
+        act_scale,
+        w1_block,
+        w2_block,
+        None,
+        None,
+        qb=qb,
+        wire_dtype=host.FP8,
+        logical_intermediate_size=logical_inter,
+        down_pair_k=True,
+        w1s_tile=lambda b0, sz, n0, n1: w1s[b0 : b0 + sz, n0:n1],
+        w2s_tile=lambda b0, sz, n0, n1: w2s[b0 : b0 + sz, n0:n1],
+        n_blocks1_override=hidden // qb,
+        n_blocks2_override=inter // qb,
+        inter_override=inter,
+        hidden_override=hidden,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(rows_got).view(np.uint8), np.asarray(rows_ref).view(np.uint8)
+    )
+    np.testing.assert_array_equal(np.asarray(scale_got), np.asarray(scale_ref))
+
+
+@pytest.mark.cpu_test
+def test_fused_epilogue_vmem_estimate_fits_nbuf3_on_tpu7x():
+    """Fused epilogue + trimmed w1/w2 VMEM enables nbuf=3 on DeepSeek-V4.1 shape."""
+    info = kernel.pltpu.get_tpu_info_for_chip(kernel.pltpu.ChipVersion.TPU_7X, 1)
+    slots = host.fit_weight_slots(
+        g_local=52,
+        capacity=128,
+        hidden=5120,
+        inter=2560,
+        weight_format=host.WeightFormat.FP4,
+        rhs_qb=512,
+        input_slots=3,
+        cache_layout_rows=32,
+        effective_inter=2304,
+        w1_cols=4864,
+        fused_epilogue=True,
+        fp4_output_chunk=kernel.FP4_OUTPUT_CHUNK,
+        info=info,
+    )
+    assert slots.fits and slots.nbuf == 3
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "weight_format,hidden,inter,rhs_qb,laddered",
+    [
+        (host.WeightFormat.FP4, 5120, 2560, 512, True),
+        (host.WeightFormat.FP4, 1024, 256, 64, False),
+        (host.WeightFormat.FP8, 5120, 2560, None, False),
+    ],
+    ids=["dsv41_fp4", "other_fp4", "fp8"],
+)
+def test_only_timed_dense_shapes_take_the_height_ladder(
+    monkeypatch, weight_format, hidden, inter, rhs_qb, laddered
+):
+    """A dense bucket keeps one tile height unless its shape was timed."""
+    info = kernel.pltpu.get_tpu_info_for_chip(kernel.pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(kernel.pltpu, "get_tpu_info", lambda: info)
+    ladders = []
+    real = kernel._height_ladder
+
+    def spy(tile_m):
+        ladders.append(real(tile_m))
+        return ladders[-1]
+
+    monkeypatch.setattr(kernel, "_height_ladder", spy)
+    assert kernel.density_choices(128, 512, 2, 1) == ((128,), False)
+    assert ladders == []
+    kernel._build_fused_ep_moe_kernel(
+        g_local=2,
+        capacity=128,
+        hidden=hidden,
+        inter=inter,
+        ep=1,
+        weight_format=weight_format,
+        **({} if rhs_qb is None else {"rhs_qb": rhs_qb}),
+        ragged_rows_alloc=512,
+    )
+    assert ladders == ([(32, 64, 96, 128)] if laddered else [])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "weight_format,groups,error,message",
+    [
+        (host.WeightFormat.BF16, None, ValueError, "quantized-activation"),
+        (host.WeightFormat.FP8, ((0, 1),), NotImplementedError, "multi-rank"),
+    ],
+    ids=["bf16", "replica_groups"],
+)
+def test_split_routed_compute_refuses_what_it_cannot_run(
+    weight_format, groups, error, message
+):
+    """A two-slab `routed` needs quantized activations and one-rank groups."""
+    import jax
+
+    ep, tokens, hidden, inter, experts = 2, 256, 256, 128, 4
+    mesh = types.SimpleNamespace(axis_names=("ep",), shape={"ep": ep})
+    dtype = host.weight_form(weight_format).weight_dtype
+    scales = (None, None)
+    if weight_format == host.WeightFormat.FP8:
+        scales = (
+            jax.ShapeDtypeStruct((experts, 2 * inter), jnp.float32),
+            jax.ShapeDtypeStruct((experts, hidden), jnp.float32),
+        )
+    with pytest.raises(error, match=message):
+        v2_layer.fused_ep_moe_v2(
+            jax.ShapeDtypeStruct((tokens, hidden), jnp.bfloat16),
+            jax.ShapeDtypeStruct((experts, hidden, 2 * inter), dtype),
+            jax.ShapeDtypeStruct((experts, inter, hidden), dtype),
+            *scales,
+            jax.ShapeDtypeStruct((tokens, experts), jnp.float32),
+            topk=2,
+            renormalize=True,
+            mesh=mesh,
+            capacity=128,
+            weight_format=weight_format,
+            sharded_plan=True,
+            token_replica_groups=groups,
+            stage="compute",
+            routed=(None,) * 4,
+        )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "split_rows,slabs,message",
+    [
+        (64, None, "split mismatch"),
+        (0, (64, 64), "split mismatch"),
+        (64, (32, 96), "must be a 2-tuple"),
+        (64, (64, 32, 32), "must be a 2-tuple"),
+    ],
+    ids=["array_on_split", "tuple_on_unsplit", "wrong_rows", "three_slabs"],
+)
+def test_kernel_refuses_activations_that_do_not_match_its_split(
+    monkeypatch, split_rows, slabs, message
+):
+    """The kernel runs without bounds checks, so a wrong slab must not reach it."""
+    info = kernel.pltpu.get_tpu_info_for_chip(kernel.pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(kernel.pltpu, "get_tpu_info", lambda: info)
+    fn = kernel._build_fused_ep_moe_kernel(
+        g_local=2,
+        capacity=128,
+        hidden=1024,
+        inter=256,
+        ep=1,
+        weight_format=host.WeightFormat.FP8,
+        ragged_rows_alloc=512,
+        lhs_split_rows=split_rows,
+    )
+
+    def slab(rows):
+        return jnp.zeros((rows, 8, 128), jnp.float8_e4m3fn)
+
+    present = jnp.zeros((1,), jnp.float32)
+    with pytest.raises(ValueError, match=message):
+        fn(
+            tables=None,
+            token_gather=None,
+            expert_rows=None,
+            expert_base=None,
+            act_q_gathered=slab(128) if slabs is None else tuple(map(slab, slabs)),
+            act_scales=present,
+            w1=None,
+            w2=None,
+            w1s=present,
+            w2s=present,
+            recv_rows=None,
+            visit=None,
+            counts=None,
+            rank=None,
+        )
+
+
+@pytest.mark.cpu_test
+def test_to_slots_pallas_threshold_and_routing_window():
+    """Pairs >= threshold use moe_v2_to_slots; smaller batches stay vectorized."""
+    import jax
+    from jax import export as jexport
+
+    from vllm_torchtpu.kernels.fused_moe.v2 import layer as moe_layer
+
+    def _ir(rows, topk=4):
+        idx = jax.ShapeDtypeStruct((rows, topk), jnp.int32)
+        slots = jax.ShapeDtypeStruct((384, 4), jnp.int32)
+        rb = jax.ShapeDtypeStruct((), jnp.int32)
+        return jexport.export(jax.jit(moe_layer._to_slots), platforms=("tpu",))(
+            idx, slots, rb
+        ).mlir_module()
+
+    assert "moe_v2_to_slots" not in _ir(128, topk=6)
+    assert "moe_v2_to_slots" not in _ir(1023, topk=4)  # 4092 < 4096
+    assert "moe_v2_to_slots" in _ir(1024, topk=4)  # 4096 >= 4096
+    assert "moe_v2_to_slots" in _ir(2048, topk=6)
+
+
+@pytest.mark.parametrize(
+    "hidden,inter,phase",
+    [
+        # DeepSeek-V4.1: the down phase is the larger one.
+        (
+            5120,
+            2560,
+            [
+                ("down_bf16", (128, 5120), jnp.bfloat16),
+                ("wire_rows", (128, 5120), host.FP8),
+            ],
+        ),
+        # A wide `inter`: the gate/up chunks outweigh the down projection.
+        (2048, 6144, [("mid_chunks", (128, 6144), jnp.bfloat16)]),
+    ],
+    ids=["down", "gate_up"],
+)
+def test_fused_epilogue_vmem_estimate_counts_the_larger_phase(hidden, inter, phase):
+    """An undercount still fits nbuf=3, so pin the list itself."""
+    chunk = kernel.FP4_OUTPUT_CHUNK
+    arrays = host.vmem_tile_body_arrays(
+        128,
+        hidden,
+        inter,
+        weight_format=host.WeightFormat.FP4,
+        rhs_qb=512,
+        fused_epilogue=True,
+        fp4_output_chunk=chunk,
+    )
+    assert arrays == [
+        ("mid_q", (128, inter), host.FP8),
+        ("acc_chunks", (4, 128, chunk), jnp.float32),
+        ("widened_weight_block", (host.WIDENED_BLOCK_BUFFERS, 512, chunk), host.FP8),
+        *phase,
+    ]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("inter,fused", [(192, False), (256, True)])
+def test_builder_fuses_the_epilogue_only_for_lane_aligned_inter(
+    monkeypatch, inter, fused
+):
+    """rhs_qb=64 admits an `inter` that is not a multiple of 128; that HBM-slab
+    build has to keep the unfused epilogue."""
+    info = kernel.pltpu.get_tpu_info_for_chip(kernel.pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(kernel.pltpu, "get_tpu_info", lambda: info)
+    seen = []
+    real = host.fit_weight_slots
+
+    def fit(*args, **kwargs):
+        seen.append(kwargs["fused_epilogue"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(host, "fit_weight_slots", fit)
+    g_local, rows_alloc = 2, 512
+    assert not kernel.density_choices(128, rows_alloc, g_local, 1)[1]
+    kernel._build_fused_ep_moe_kernel(
+        g_local=g_local,
+        capacity=128,
+        hidden=1024,
+        inter=inter,
+        ep=1,
+        weight_format=host.WeightFormat.FP4,
+        rhs_qb=64,
+        ragged_rows_alloc=rows_alloc,
+    )
+    assert seen and set(seen) == {fused}
