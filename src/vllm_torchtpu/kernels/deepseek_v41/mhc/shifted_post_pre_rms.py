@@ -532,6 +532,29 @@ def shifted_post_pre_rms(
             gate_outputs = ()
         kernel(*inputs, yh, vh, mh, sh, tuple(gate_outputs), *scratch)
 
+    scratch_shapes = [
+        pltpu.VMEM((output_buffers, tile, width), jnp.bfloat16),
+        pltpu.VMEM((output_buffers, tile, d), jnp.bfloat16),
+        pltpu.SemaphoreType.DMA((output_buffers, 2)),
+        pltpu.VMEM((input_buffers, tile, d), jnp.bfloat16),
+        pltpu.VMEM((input_buffers, tile, width), jnp.bfloat16),
+        pltpu.SemaphoreType.DMA((input_buffers, 2)),
+        gate_scratch_shapes,
+        tuple(pltpu.VMEM(arg.shape, arg.dtype) for arg in norm_args),
+        pltpu.VMEM(weight.shape, weight.dtype),
+        pltpu.VMEM(
+            (2, tile // group, m * group, parts * (m + 1) * group), jnp.bfloat16
+        ),
+        pltpu.VMEM(((m + 1) * group, d), jnp.bfloat16),
+        pltpu.VMEM((tile, 1), jnp.float32),
+        (pltpu.VMEM((tile, 1), jnp.float32),) if norm_weight is not None else (),
+        pltpu.SemaphoreType.DMA(
+            (len(gate_scratch_shapes) + 1 + int(norm_weight is not None),)
+        ),
+        pltpu.VMEM((tile, 128), jnp.float32),
+        *gate_extra_scratch,
+        *logit_scratch,
+    ]
     if constrain_activations_to_hbm:
         # x is read where its producer left it at decode sizes (_in_place_spec).
         x_spec, x_arg = _in_place_spec(t), _hbm_unless_in_place(t, x)
@@ -545,36 +568,18 @@ def shifted_post_pre_rms(
         + [hbm] * len(alias_args),
         out_specs=[hbm, hbm] + [vmem] * len(logit_outputs) + gate_out_specs,
         out_shape=[
-            jax.ShapeDtypeStruct((rows, k), flat.dtype)
-            for rows, k in ((total, width), (t, d))
+            # Pinned at decode sizes: the next seam reads it from HBM, and the
+            # smaller scoped VMEM otherwise lets XLA stage it through VMEM.
+            pltpu.HBM((total, width), flat.dtype)
+            if t <= IN_PLACE_MAX_TOKENS
+            else jax.ShapeDtypeStruct((total, width), flat.dtype),
+            jax.ShapeDtypeStruct((t, d), flat.dtype),
         ]
         + logit_outputs
         + gate_out_shapes,
-        scratch_shapes=[
-            pltpu.VMEM((output_buffers, tile, width), jnp.bfloat16),
-            pltpu.VMEM((output_buffers, tile, d), jnp.bfloat16),
-            pltpu.SemaphoreType.DMA((output_buffers, 2)),
-            pltpu.VMEM((input_buffers, tile, d), jnp.bfloat16),
-            pltpu.VMEM((input_buffers, tile, width), jnp.bfloat16),
-            pltpu.SemaphoreType.DMA((input_buffers, 2)),
-            gate_scratch_shapes,
-            tuple(pltpu.VMEM(arg.shape, arg.dtype) for arg in norm_args),
-            pltpu.VMEM(weight.shape, weight.dtype),
-            pltpu.VMEM(
-                (2, tile // group, m * group, parts * (m + 1) * group), jnp.bfloat16
-            ),
-            pltpu.VMEM(((m + 1) * group, d), jnp.bfloat16),
-            pltpu.VMEM((tile, 1), jnp.float32),
-            (pltpu.VMEM((tile, 1), jnp.float32),) if norm_weight is not None else (),
-            pltpu.SemaphoreType.DMA(
-                (len(gate_scratch_shapes) + 1 + int(norm_weight is not None),)
-            ),
-            pltpu.VMEM((tile, 128), jnp.float32),
-            *gate_extra_scratch,
-            *logit_scratch,
-        ],
+        scratch_shapes=scratch_shapes,
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=tuning.vmem_limit_bytes,
+            vmem_limit_bytes=_vmem_limit(t, scratch_shapes, tuning.vmem_limit_bytes),
             allow_input_fusion=(False, False, False, False, False, False)
             + (False,) * len(norm_args)
             + (False,) * len(param_args)
@@ -750,6 +755,22 @@ def _gate_values(
 # left them, often VMEM: the kernel only DMAs them, so pinning them to HBM made
 # XLA evict each one first, and wait for it (the MoE combine leaves x in VMEM).
 IN_PLACE_MAX_TOKENS = 192
+# Mosaic's internal scratch on top of the declared scratch at decode sizes.
+VMEM_MARGIN_BYTES = 4 * 1024 * 1024
+
+
+def _vmem_limit(t: int, scratch_shapes, default: int) -> int:
+    """Scoped VMEM at decode sizes: the scratch plus Mosaic's own, so XLA can
+    keep the neighbouring layers' values in VMEM across the call."""
+    if t > IN_PLACE_MAX_TOKENS:
+        return default
+    refs = jax.tree.leaves(scratch_shapes, is_leaf=lambda r: hasattr(r, "shape"))
+    total = sum(
+        math.prod(r.shape) * jnp.dtype(r.dtype).itemsize
+        for r in refs
+        if r.memory_space == pltpu.VMEM
+    )
+    return min(default, total + VMEM_MARGIN_BYTES)
 
 
 def _in_place_spec(t: int) -> pl.BlockSpec:
