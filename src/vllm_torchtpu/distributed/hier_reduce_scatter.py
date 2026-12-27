@@ -18,8 +18,9 @@ the same decision. The op runs on the EP mesh, which must be in ascending
 device id (so not `MOE_FUSED_EP_SORTED_GATHER`'s rank order on tpu7x), because
 the kernel takes its neighbour chips from the mesh order.
 `group.reduce_scatter` hands rank r the r-th row block, so mesh index i
-receives the block of the rank there (`ep_rank_order`). Kernel selection lives
-in `kernels/collectives/hierrs_tc/dispatch.py`.
+receives the block of the rank there (`ep_rank_order`). A MoE that dispatched
+in device-id order (`moe_device_order`) gets an op that hands mesh index i the
+i-th block. Kernel selection lives in `kernels/collectives/hierrs_tc/dispatch.py`.
 """
 
 from typing import Any, NamedTuple
@@ -40,6 +41,8 @@ class _Armed(NamedTuple):
     fp8_comm: bool = False
     # FP8 scaled per row (no static scale; 16 devices only).
     fp8_row_scale: bool = False
+    # The op for row blocks in device-id order, when the MoE dispatches so.
+    device_order_op: Any = None
 
 
 _ARMED: _Armed | None = None
@@ -118,6 +121,7 @@ def _build_op(
     *,
     fp8_comm: bool = False,
     fp8_static_scale: float | None = None,
+    op_name: str = OP_NAME,
 ) -> Any:
     import jax
     from jax.sharding import PartitionSpec as P
@@ -141,7 +145,7 @@ def _build_op(
 
     spec = P(axis_name, None)
     op = pallas.jax_op(
-        OP_NAME,
+        op_name,
         fn,
         mesh=mesh,
         input_partition_specs=(spec,),
@@ -225,18 +229,26 @@ def prebuild_hier_reduce_scatter(draft_model: bool = False) -> bool:
         return False
     assert mesh is not None and order is not None and ep is not None
 
-    op = _build_op(
-        mesh,
-        order,
-        EP_AXIS_NAME,
-        fp8_comm=fp8,
-        fp8_static_scale=scale if fp8 else None,
-    )
+    wire = dict(fp8_comm=fp8, fp8_static_scale=scale if fp8 else None)
+    op = _build_op(mesh, order, EP_AXIS_NAME, **wire)
+    from vllm_torchtpu.distributed import moe_device_order
+
+    device_order_op = None
+    if moe_device_order.arm_device_order_dispatch():
+        # The mesh is in ascending device id, as the dispatch is.
+        device_order_op = _build_op(
+            mesh,
+            tuple(range(len(order))),
+            EP_AXIS_NAME,
+            op_name=f"{OP_NAME}_device_order",
+            **wire,
+        )
     _ARMED = _Armed(
         op=op,
         ranks=tuple(int(r) for r in ep.ranks),
         fp8_comm=fp8,
         fp8_row_scale=fp8 and scale is None,
+        device_order_op=device_order_op,
     )
     fp8_scaling = f", static scale {scale}" if scale is not None else ", scale per row"
     logger.info_once(
@@ -323,6 +335,17 @@ def _ineligible_shape_reason(
     return None
 
 
+def _armed_op(group: Any) -> Any | None:
+    """The hierrs_tc op for `group`'s row blocks, or None when not armed for
+    it."""
+    from vllm_torchtpu.distributed.moe_device_order import device_ordered
+
+    armed = _ARMED
+    if armed is None or tuple(int(r) for r in group.ranks) != armed.ranks:
+        return None
+    return armed.device_order_op if device_ordered(group) else armed.op
+
+
 def splits_moe_combine(
     group: Any, rows: int, parts: int, hidden: int, dtype: torch.dtype
 ) -> bool:
@@ -335,8 +358,9 @@ def splits_moe_combine(
     )
 
     armed = _ARMED
-    if armed is None or tuple(int(r) for r in group.ranks) != armed.ranks:
+    if _armed_op(group) is None:
         return False
+    assert armed is not None
     num_devices = len(armed.ranks)
     part_rows = rows // parts
 
@@ -367,7 +391,9 @@ def splits_moe_combine(
 def moe_combine_reduce_scatter(group: Any, x: torch.Tensor) -> torch.Tensor:
     """`group.reduce_scatter(x, dim=0)`, on hierrs_tc when armed and eligible."""
     armed = _ARMED
-    if armed is not None and tuple(int(r) for r in group.ranks) == armed.ranks:
+    op = _armed_op(group)
+    if op is not None:
+        assert armed is not None
         reason = _ineligible_reason(
             len(armed.ranks),
             x,
@@ -375,6 +401,6 @@ def moe_combine_reduce_scatter(group: Any, x: torch.Tensor) -> torch.Tensor:
             fp8_row_scale=armed.fp8_row_scale,
         )
         if reason is None:
-            return armed.op(x)
+            return op(x)
         _log_fallback(reason)
     return group.reduce_scatter(x, dim=0)

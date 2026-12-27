@@ -7334,11 +7334,17 @@ class TPUModelRunner(GPUModelRunner):
         install_model_all_reduce(self.model, self.vllm_config, self.device)
 
     def _arm_hier_reduce_scatter(self) -> None:
-        """Arms TPU_MOE_EP_HIER_RS once, outside Dynamo: it runs collectives."""
+        """Arms TPU_MOE_DEVICE_ORDER_DISPATCH, then TPU_MOE_EP_HIER_RS (which
+        builds its op for the order the dispatch took), once, outside Dynamo:
+        both run collectives."""
         from vllm_torchtpu.distributed.hier_reduce_scatter import (
             prebuild_hier_reduce_scatter,
         )
+        from vllm_torchtpu.distributed.moe_device_order import (
+            arm_device_order_dispatch,
+        )
 
+        arm_device_order_dispatch()
         spec = self.speculative_config
         prebuild_hier_reduce_scatter(
             draft_model=spec is not None and spec.method != "ngram"

@@ -37,6 +37,7 @@ from vllm_torchtpu.distributed.hier_reduce_scatter import (
     moe_combine_reduce_scatter,
     splits_moe_combine,
 )
+from vllm_torchtpu.distributed.moe_device_order import device_order_view
 from vllm_torchtpu.distributed.pcp import get_pcp_group
 from vllm_torchtpu.distributed.tpu_communicator import moe_collective_group
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
@@ -419,6 +420,9 @@ def pipelined_fused_moe_gmm(
     collective_group, collective_kind = _get_moe_collective_group(
         is_sequence_parallel=is_sequence_parallel
     )
+    # Every collective below, gathers and reduce-scatters alike, takes the
+    # same block order, which the expert computation does not depend on.
+    collective_group = device_order_view(collective_group)
 
     seq_len = hidden_states.shape[0]
     parallel_size = (

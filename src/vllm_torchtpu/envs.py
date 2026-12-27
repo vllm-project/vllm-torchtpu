@@ -159,6 +159,7 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_CHUNK_TOKENS: int | None = None
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
     TPU_MOE_FP8_ALL_GATHER: bool = False
+    TPU_MOE_DEVICE_ORDER_DISPATCH: bool = False
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
     USE_RPA_PIPELINED_DMA_STAGING: bool = False
     USE_PIPELINED_DMA_STAGING: bool = False
@@ -1162,6 +1163,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # only takes effect on the grouped-matmul MoE path (the fused EP kernel
     # already carries fp8 on its own wire).
     "TPU_MOE_FP8_ALL_GATHER": env_bool("TPU_MOE_FP8_ALL_GATHER"),
+    # Run the EP MoE's all-gathers and reduce-scatter on vLLM's collective path
+    # over the EP ranks in ascending device-id order instead of rank order, so
+    # the SparseCore all-gather takes its N-dimensional algorithm
+    # (distributed/moe_device_order.py).
+    "TPU_MOE_DEVICE_ORDER_DISPATCH": env_bool("TPU_MOE_DEVICE_ORDER_DISPATCH"),
     # 0 = the arithmetic device-order layout (the one every disaggregated
     # Raiden pair was verified with before #587; also the only option on a
     # torch_tpu older than 2026-08-13, which lacks the API).
