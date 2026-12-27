@@ -428,14 +428,19 @@ class TpuLogitsProcessor(LogitsProcessor):
 def configure_glm_loop_top_tokens(
     processor: "LogitsProcessor | None", config: "VllmConfig", *, draft: bool
 ) -> None:
-    """Select the GLM Loop MTP5 head by its nominal verify or draft bucket."""
+    """Select the GLM Loop MTP5 head by its nominal verify or draft bucket.
+
+    Draft proposals always run greedy local argmax regardless of whether
+    ``TPU_GREEDY_TOP_TOKENS`` is enabled for the target model, so ``draft=True``
+    only requires ``TPU_DP_VOCAB_PARALLEL``.
+    """
     if not isinstance(processor, TpuLogitsProcessor):
         return
     pc = config.parallel_config
     spec = config.speculative_config
     if (
         envs.TPU_DP_VOCAB_PARALLEL
-        and envs.TPU_GREEDY_TOP_TOKENS
+        and (draft or envs.TPU_GREEDY_TOP_TOKENS)
         and pc.pipeline_parallel_size == pc.prefill_context_parallel_size == 1
         and pc.decode_context_parallel_size == pc.tensor_parallel_size == 2
         and pc.data_parallel_size in (4, 16)
