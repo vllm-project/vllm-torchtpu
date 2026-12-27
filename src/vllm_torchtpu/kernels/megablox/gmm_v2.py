@@ -25,6 +25,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.megablox import packed_lhs
+
 # Util.
 
 
@@ -414,8 +416,11 @@ def generate_block_specs(
     index_map = IndexMaps(metadata_ref, cfgs)
     bounded_slice_gm = pl.BoundedSlice(cfgs.tiles.tile_m // cfgs.dims.size_lhs_sublane)
 
+    lhs_width = (
+        packed_lhs.packed_width() if cfgs.lhs_cfgs.has_scale else cfgs.tiles.tile_k
+    )
     lhs_block_spec = pl.BlockSpec(
-        (bounded_slice_gm, cfgs.dims.size_lhs_sublane, cfgs.tiles.tile_k),
+        (bounded_slice_gm, cfgs.dims.size_lhs_sublane, lhs_width),
         index_map.lhs_index_map,
     )
 
@@ -509,7 +514,7 @@ def inner_kernel(
         mxu_size = tpu_info.mxu_column_size
 
         # Step 1: Input pre-processing.
-        tiled_lhs = tiled_lhs_ref.reshape(-1, cfgs.tiles.tile_k)[:bucket_m]
+        tiled_lhs = tiled_lhs_ref.reshape(-1, tiled_lhs_ref.shape[-1])[:bucket_m]
         tiled_rhs = tiled_rhs_ref.get_weight()
 
         # This should only be taken in the case where we don't requantize
@@ -587,21 +592,15 @@ def inner_kernel(
                 for start_k in range(0, cfgs.tiles.tile_k, q_block_size):
                     end_k = min(cfgs.tiles.tile_k, start_k + q_block_size)
 
-                    block_lhs = tiled_lhs[:, start_k:end_k]
                     block_rhs = tiled_rhs[start_k:end_k, start_n:end_n]
-
-                    # Perform lhs quantization. Note that for every block_lhs,
-                    # same computation will be performed tiles_n//mxu_size times.
-                    # But we can let compiler perform CSE and avoid recomputation.
-                    block_abs_max = jnp.max(jnp.abs(block_lhs), axis=1, keepdims=True)
-                    block_scale = block_abs_max / dtype_max
-
-                    # If block_scale=0, it will cause division by zero and return either
-                    # NaN or Inf. Since this can cause numeric issue when downcasting to
-                    # quantized value, we convert them into 0.
-                    block_scale_inv = jnp.where(block_scale == 0, 0, 1 / block_scale)
-                    # Convert lhs into quantized dtype.
-                    block_lhs_q = (block_lhs * block_scale_inv).astype(lhs_q_dtype)
+                    if cfgs.lhs_cfgs.has_scale:
+                        block_lhs_q, block_scale = packed_lhs.unpack_block(
+                            tiled_lhs, start_k
+                        )
+                    else:
+                        block_lhs_q, block_scale = packed_lhs.quantize_block(
+                            tiled_lhs[:, start_k:end_k], lhs_q_dtype, dtype_max
+                        )
 
                     # Unlike unquantized path, compiler may not perform implicit type
                     # conversion due to numeric concerns. As this can cause unsupported
@@ -1332,7 +1331,7 @@ def make_gmm_configs(
         # scale value. Since this operation is very memory intensive, we use a
         # block size that is small enough to minimize memory overhead but large
         # enough to minimize compute overhead of quantization.
-        quant_block_size=512,
+        quant_block_size=packed_lhs.BLOCK,
         dtype=lhs.dtype,
     )
 
@@ -1384,6 +1383,7 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
         "preferred_element_type",
         "acc_dtype",
         "maybe_quantize_lhs",
+        "lhs_prepacked",
         "zero_initialize",
         "fuse_act",
         "rhs_quant_dtype",
@@ -1403,6 +1403,7 @@ def gmm_v2(
     preferred_element_type: jnp.dtype | None = None,
     acc_dtype: jnp.dtype | None = None,
     maybe_quantize_lhs: bool = True,
+    lhs_prepacked: bool = False,
     zero_initialize: bool = True,
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
@@ -1431,6 +1432,7 @@ def gmm_v2(
         preferred_element_type: Optional jnp.dtype for the output matrix.
         acc_dtype: Optional jnp.dtype for the accumulator.
         maybe_quantize_lhs: Quantize lhs if set to True and rhs is quantized.
+        lhs_prepacked: Read packed_lhs.pack rows from the leading columns of lhs.
         zero_initialize: Whether to initialize unvisited output elements to zero.
         fuse_act: Activation function to fuse with GMM, None if no fusion.
         rhs_quant_dtype: Quantized dtype encoded by a pre-packed RHS carrier.
@@ -1482,6 +1484,20 @@ def gmm_v2(
     )
     dims = cfgs.dims
     tiles = cfgs.tiles
+
+    if lhs_prepacked:
+        if not (
+            dims.size_k == tiles.tile_k == packed_lhs.HIDDEN
+            and lhs.dtype == jnp.bfloat16
+            and cfgs.lhs_cfgs.quant_dtype == jnp.float8_e4m3fn
+            and cfgs.lhs_cfgs.should_quantize
+        ):
+            raise ValueError(
+                "Packed activations require a full K tile and BF16 to E4M3 GMM"
+            )
+        cfgs = dataclasses.replace(
+            cfgs, lhs_cfgs=dataclasses.replace(cfgs.lhs_cfgs, has_scale=True)
+        )
 
     # Prepare block specs.
     rhs_scale_spec = rhs_bias_spec = rhs_global_scale_spec = None
