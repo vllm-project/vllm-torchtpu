@@ -452,6 +452,12 @@ class Eagle3Proposer:
         self._mtp_fused_loop_warm = False
         # The draft's config with compile sizes cut to the loop's buckets.
         self._mtp_fused_loop_config: VllmConfig | None = None
+        # The seq_lens buffer the fused loop writes, one per shape: the
+        # program writes it before reading it, and no allocation runs
+        # before each call.
+        self._fused_loop_seq_lens: dict[
+            tuple[torch.Size, torch.dtype], torch.Tensor
+        ] = {}
 
     @property
     def advance_draft_positions(self) -> bool:
@@ -813,17 +819,20 @@ class Eagle3Proposer:
         place before every step).
 
         With the target's metadata at hand, the program computes step 1's
-        seq_lens (base + 1 - rejected) itself, so the metadata holds a fresh
-        buffer it writes and no eager op runs before it; the rebuilt metadata
-        of other chunks already holds those values, which the program writes
-        again."""
+        seq_lens (base + 1 - rejected) itself, so the metadata holds a buffer
+        kept for the program to write and no eager op runs before it; the
+        rebuilt metadata of other chunks already holds those values, which the
+        program writes again."""
         rejected = self._chunk_rejected_dev(chunk, num_rejected_np, num_rejected_dev)
         base_seq_lens = chunk.attn_ctx.seq_lens
         target_md = self._target_draft_attn_metadata(chunk)
         if target_md is not None:
+            key = (base_seq_lens.shape, base_seq_lens.dtype)
+            if key not in self._fused_loop_seq_lens:
+                self._fused_loop_seq_lens[key] = torch.empty_like(base_seq_lens)
             attn_metadata = _narrow_target_md(
                 target_md,
-                torch.empty_like(base_seq_lens),
+                self._fused_loop_seq_lens[key],
                 loop_query_start_loc,
                 loop_request_distribution,
             )
