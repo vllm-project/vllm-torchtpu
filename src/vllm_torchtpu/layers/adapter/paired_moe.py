@@ -1,0 +1,132 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Select EP4 packed dispatch and the stage's reduction at weight load."""
+
+import functools
+
+import jax
+import torch
+from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import PartitionSpec
+from vllm import envs as vllm_envs
+from vllm.distributed.parallel_state import get_dp_group
+
+import vllm_torchtpu.envs as envs
+from vllm_torchtpu.distributed.ep_mesh import (
+    EP_AXIS_NAME,
+    ep_device_ids,
+    get_ep_group,
+)
+from vllm_torchtpu.distributed.mesh_utils import get_pipeline_stage, get_stage_mesh
+from vllm_torchtpu.layers.core.fused_moe_gmm import resolve_onehot_permute_threshold
+from vllm_torchtpu.layers.core.paired_moe import paired_ep_moe
+from vllm_torchtpu.tpu_info import get_chip_version
+
+
+@functools.cache
+def _build_op(
+    mesh: jax.sharding.Mesh, threshold: int, use_paired_rs: bool
+) -> torch.library.CustomOpDef:
+    from torch.tpu.pallas import jax_op
+
+    spec = PartitionSpec(EP_AXIS_NAME)
+    local = functools.partial(
+        paired_ep_moe,
+        axis_name=EP_AXIS_NAME,
+        onehot_threshold=threshold,
+        use_paired_rs=use_paired_rs,
+    )
+    mapped = jax.shard_map(
+        local, mesh=mesh, in_specs=(spec,) * 8, out_specs=spec, check_vma=False
+    )
+
+    def moe(
+        x: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        s1: jax.Array,
+        s2: jax.Array,
+        weights: jax.Array,
+        ids: jax.Array,
+        experts_start: jax.Array,
+    ) -> jax.Array:
+        return mapped(x, w1, w2, s1, s2, weights, ids, experts_start)
+
+    op = jax_op(
+        "pallas::paired_ep_moe" if use_paired_rs else "pallas::packed_ep_moe",
+        moe,
+        mesh=mesh,
+        input_partition_specs=(spec,) * 8,
+        output_partition_specs=spec,
+    )
+    op.register_fake(lambda x, *args: torch.empty_like(x))
+    return op
+
+
+def _paired(ids: tuple[int, ...]) -> bool:
+    # Check runtime device IDs. PCI enumeration can differ from rank order.
+    return ids[0] ^ 1 == ids[1] and ids[2] ^ 1 == ids[3]
+
+
+def prebuild_paired_moe(layer, activation: str) -> torch.library.CustomOpDef | None:
+    if (
+        not envs.USE_MOE_SPARSE_CORE
+        or envs.USE_MOE_FUSED_EP_KERNEL
+        or envs.TPU_USE_ROUTING_MOE
+        or envs.TPU_MOE_SKIP_PADDED_TOKENS
+        or envs.TPU_MOE_EP_HIER_RS != "off"
+        or envs.TPU_MOE_DENSE_EXPERT_THRESHOLD
+        or vllm_envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY
+    ):
+        return None
+
+    config = layer.moe_config
+    parallel = config.moe_parallel_config
+    if not (
+        parallel.use_ep
+        and parallel.ep_size == parallel.dp_size == 4
+        # Uneven placement can leave only some ranks with 64 experts.
+        # All ranks must agree before ep_device_ids() gathers the layout.
+        and getattr(layer, "global_num_experts", None) == 64 * parallel.ep_size
+        and parallel.tp_size == parallel.pcp_size == 1
+        and not config.is_sequence_parallel
+        and config.experts_per_token == 8
+        and activation == "silu"
+        and layer.custom_routing_function is None
+        and getattr(layer, "hash_indices_table", None) is None
+        and not (layer.use_grouped_topk and layer.num_expert_group > 1)
+        and getattr(layer, "w13_bias", None) is None
+        and getattr(layer, "w2_bias", None) is None
+        and layer.w13_weight.dtype == layer.w2_weight.dtype == torch.float8_e4m3fn
+        and layer.w13_weight.shape == (64, 6144, 4096)
+        and layer.w2_weight.shape == (64, 2048, 6144)
+        and layer.w13_weight_scale_inv.shape == (64, 1, 1, 4096)
+        and layer.w2_weight_scale_inv.shape == (64, 1, 1, 6144)
+        and get_chip_version() == pltpu.ChipVersion.TPU_7X
+        and get_pipeline_stage()[1] == 4
+    ):
+        return None
+    threshold = resolve_onehot_permute_threshold()
+    group = get_ep_group()
+    if group is None or group.ranks != get_dp_group().ranks or threshold >= 4096 * 8:
+        return None
+    ids = ep_device_ids()
+    if ids is None or len(ids) != 4 or len(set(ids)) != 4:
+        return None
+    # Keep rank order so expert ranges agree with the router's global ids.
+    mesh = get_stage_mesh((EP_AXIS_NAME,), (4,), group, ids)
+    # Packing is row-local. Only the two-hop reduction requires chip pairs
+    # and an explicit deployment choice of the BF16 summation tree.
+    use_paired_rs = bool(envs.VLLM_TPU_DEVICE_ORDER) and _paired(ids)
+    return _build_op(mesh, threshold, use_paired_rs)

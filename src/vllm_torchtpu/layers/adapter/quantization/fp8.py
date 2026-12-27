@@ -841,6 +841,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         weight_scale_name: Literal["weight_scale", "weight_scale_inv"] | None = None,
     ):
         FusedMoEMethodBase.__init__(self, moe_config)
+        self._paired_moe_op: torch.library.CustomOpDef | None = None
         self.quant_config = quant_config
         self.weight_block_size = quant_config.weight_block_size
         self.block_quant = self.weight_block_size is not None
@@ -869,14 +870,14 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
 
         vLLM brackets `apply_monolithic` with an all-gather and a
         reduce-scatter unless the method claims them
-        (`MoERunner.do_naive_dispatch_combine`). Three independent paths claim
+        (`MoERunner.do_naive_dispatch_combine`). Several paths claim
         them, and any one alone has to suppress vLLM's pair:
 
         - chunk pipelining stages the same two collectives itself so they
           overlap the compute;
         - fp8 all-gather quantizes the activations before the gather, which
           is only ours to do if we are the one issuing it;
-        - the fused EP kernel, or the routing MoE kernel, does the exchange
+        - the packed EP4, fused EP or routing MoE kernel does the exchange
           inside its own program.
 
         The fused half asks `fused_moe_ep_supported` about this method, not
@@ -895,6 +896,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             or fused_moe_ep_supported(self)
             or adaptive_moe.adaptive_fused_moe_supported(self)
             or routing_moe_supported(self)
+            or getattr(self, "_paired_moe_op", None) is not None
             or envs.TPU_MOE_FP8_ALL_GATHER
         )
 
@@ -1207,6 +1209,10 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             ROUTING_MOE_OP_ATTR,
             prebuild_routing_moe(layer, activation=activation_str),
         )
+        if not self._tpu_topk_weights_float32 and not moe_owns_collectives():
+            from vllm_torchtpu.layers.adapter.paired_moe import prebuild_paired_moe
+
+            self._paired_moe_op = prebuild_paired_moe(layer, activation_str)
 
     def apply_monolithic(
         self,
@@ -1294,6 +1300,13 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             # Armed layer: the runner no longer runs the shared expert or the
             # all-reduce, so this returns the reduced shared + routed sum.
             return moe_tp_decode_forward(self, layer, x, router_logits)
+        paired_op = getattr(self, "_paired_moe_op", None)
+        if paired_op is not None:
+            from vllm.distributed.parallel_state import get_dp_group
+
+            # Keep the original global logit shape and routing arithmetic.
+            # Only hidden states are still local at this point.
+            router_logits = get_dp_group().all_gather(router_logits, dim=0)
         # Step 1: Routing
         # Quantization-independent routing decision (simulation override ->
         # custom_routing_function -> select_experts); shared across all TPU MoE
@@ -1304,6 +1317,19 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             router_logits,
             topk_weights_float32=self._tpu_topk_weights_float32,
         )
+
+        if paired_op is not None:
+            assert layer._experts_start is not None
+            return paired_op(
+                x,
+                layer.w13_weight,
+                layer.w2_weight,
+                layer.w13_weight_scale_inv,
+                layer.w2_weight_scale_inv,
+                topk_weights,
+                topk_ids,
+                layer._experts_start.reshape(1),
+            )
 
         # Either reason to take the collectives from vLLM leaves the routing
         # tensors local here, still holding this rank's own tokens. (The third
