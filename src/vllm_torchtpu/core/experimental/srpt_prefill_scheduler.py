@@ -333,7 +333,9 @@ class SrptPrefillScheduler(AsyncScheduler):
         self, prefilling: list[Request], paced: list[Request]
     ) -> bool:
         """Whether an off-cadence step carries another prompt's chunk anyway:
-        one running on this rank, or (load board) on another rank."""
+        one running on this rank, or (load board) on another rank. Checked
+        before the hold-back below, which may still hold this rank's chunk
+        for a shorter waiting prompt; that prompt's chunk then runs instead."""
         if not self._pace_join:
             return False
         return len(prefilling) > len(paced) or self._load_budget.others_prefilling()
