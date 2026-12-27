@@ -323,6 +323,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # Inlined only in Trace 2 of Qwen3.5 overlap warmup while Trace 1 pins cache_dir.
     "vllm_torchtpu/distributed/collectives.py",
     "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
+    # Registers the EP-sharded non-greedy candidate sampling op via `jax_op`.
+    "vllm_torchtpu/layers/adapter/dp_vocab_parallel.py",
     "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
     # `prefill_checkpoint_enabled` decides whether the GDN op traces with
     # prefill checkpoint operands or with constant None inputs.
