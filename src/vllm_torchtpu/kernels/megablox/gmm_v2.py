@@ -25,6 +25,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.megablox.tuned_block_sizes import STREAMED_ONE_STEP_CHUNKS
+
 # Util.
 
 
@@ -1031,18 +1033,7 @@ def kernel_main(
 # sum over K blocks in order), so the output is bit-identical to the
 # pipelined kernel's.
 #
-# (size_k, size_n) -> the column widths of the weight chunks, in DMA order.
-# Measured on tpu7x with FP8 [1, 512]-block weights (one group, quantized
-# lhs), pipelined -> streamed, median of 3, at 16 / 64 / 128 rows:
-#   k=8192 n=1536: 6.50 -> 6.02 us, 6.86 -> 6.41 us, 7.53 -> 6.96 us
-#   k=512 n=8192:  3.69 -> 3.39 us, 3.88 -> 3.58 us, 4.33 -> 3.86 us
-# Even chunks of 512 or 768 columns, and gmm_v2's own tile_n choices, were
-# slower; so was keeping only 2-3 chunk DMAs in flight. Other shapes keep the
-# pipelined kernel.
-_STREAMED_ONE_STEP_CHUNKS: dict[tuple[int, int], tuple[int, ...]] = {
-    (8192, 1536): (256,) * 6,
-    (512, 8192): (2048,) * 4,
-}
+# The chunk widths are a tuned table (STREAMED_ONE_STEP_CHUNKS).
 _STREAMED_ONE_STEP_MAX_ROWS = 128
 
 
@@ -1053,6 +1044,9 @@ def streamed_one_step_chunks(cfgs: GmmConfigs) -> tuple[int, ...] | None:
         dims.size_group == 1
         and dims.size_lhs_group == 1
         and dims.size_m <= _STREAMED_ONE_STEP_MAX_ROWS
+        # The pipelined kernel takes one grid step, so both sum K in one order.
+        and cfgs.tiles.tile_m >= dims.size_m
+        and cfgs.tiles.tile_k >= dims.size_k
         and cfgs.fuse_act is None
         and lhs_cfgs.dtype == jnp.bfloat16
         and rhs_cfgs.dtype == jnp.float8_e4m3fn
@@ -1063,7 +1057,8 @@ def streamed_one_step_chunks(cfgs: GmmConfigs) -> tuple[int, ...] | None:
         and rhs_cfgs.quant_block_size == lhs_cfgs.quant_block_size
     ):
         return None
-    return _STREAMED_ONE_STEP_CHUNKS.get((dims.size_k, dims.size_n))
+    chip = pltpu.get_tpu_info().chip_version.value
+    return STREAMED_ONE_STEP_CHUNKS.get((chip, dims.size_k, dims.size_n))
 
 
 def streamed_one_step_kernel(

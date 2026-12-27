@@ -283,6 +283,20 @@ TUNED_BLOCK_SIZES = {
 }
 
 
+# Column chunk widths, in DMA order, of a one-step gmm_v2 decode problem run on
+# the streamed path (gmm_v2.streamed_one_step_kernel): FP8 [1, 512]-block
+# weights, one group, at most 128 rows. A first chunk of 256 columns lets the
+# MXU start on the k=8192 weight early; the k=512 weight is cut into 2048-wide
+# chunks because narrower ones lost more to their per-DMA cost than they won
+# from the earlier start. A key that is not listed, on any chip, keeps the
+# pipelined kernel.
+# Key: (TpuInfo.chip_version.value, k, n), with k and n the weight's dims.
+STREAMED_ONE_STEP_CHUNKS: dict[tuple[str, int, int], tuple[int, ...]] = {
+    ("7x", 8192, 1536): (256,) * 6,
+    ("7x", 512, 8192): (2048,) * 4,
+}
+
+
 # TODO: make this more generic
 def round_up_to_multiple_of_128_within_limit(x: int, limit: int) -> int:
     """

@@ -156,6 +156,7 @@ def _fp8_block_configs(
     size_group=1,
     size_lhs_group=1,
     fuse_act=None,
+    tile_k=None,
 ):
     lhs = InputConfigs(
         quant_dtype=jnp.float8_e4m3fn if quantize_lhs else None,
@@ -178,7 +179,10 @@ def _fp8_block_configs(
     )
     return GmmConfigs(
         tiles=TileSizes(
-            tile_m=size_m, tile_k=size_k, tile_n=size_n, bucket_base=size_m
+            tile_m=size_m,
+            tile_k=tile_k or size_k,
+            tile_n=size_n,
+            bucket_base=size_m,
         ),
         dims=dims,
         lhs_cfgs=lhs,
@@ -191,30 +195,38 @@ def _fp8_block_configs(
 
 
 @pytest.mark.parametrize(
-    "cfg_kwargs, chunks",
+    "chip, cfg_kwargs, chunks",
     [
         # Attention qkv and o_proj at the decode buckets.
-        (dict(size_m=64, size_k=8192, size_n=1536), (256,) * 6),
-        (dict(size_m=128, size_k=8192, size_n=1536), (256,) * 6),
-        (dict(size_m=64, size_k=512, size_n=8192), (2048,) * 4),
-        (dict(size_m=16, size_k=512, size_n=8192), (2048,) * 4),
+        ("7x", dict(size_m=64, size_k=8192, size_n=1536), (256,) * 6),
+        ("7x", dict(size_m=128, size_k=8192, size_n=1536), (256,) * 6),
+        ("7x", dict(size_m=64, size_k=512, size_n=8192), (2048,) * 4),
+        ("7x", dict(size_m=16, size_k=512, size_n=8192), (2048,) * 4),
         # Past the decode buckets, other shapes, and other kernel modes keep
         # the pipelined kernel.
-        (dict(size_m=256, size_k=8192, size_n=1536), None),
-        (dict(size_m=64, size_k=8192, size_n=1408), None),
-        (dict(size_m=64, size_k=8192, size_n=1536, quantize_lhs=False), None),
-        (dict(size_m=64, size_k=8192, size_n=1536, fuse_act="silu"), None),
+        ("7x", dict(size_m=256, size_k=8192, size_n=1536), None),
+        ("7x", dict(size_m=64, size_k=8192, size_n=1408), None),
+        ("7x", dict(size_m=64, size_k=8192, size_n=1536, quantize_lhs=False), None),
+        ("7x", dict(size_m=64, size_k=8192, size_n=1536, fuse_act="silu"), None),
         (
+            "7x",
             dict(size_m=64, size_k=8192, size_n=1536, size_group=2, size_lhs_group=2),
             None,
         ),
-        (dict(size_m=64, size_k=8192, size_n=1536, size_lhs_group=2), None),
+        ("7x", dict(size_m=64, size_k=8192, size_n=1536, size_lhs_group=2), None),
+        # A K split, and a chip the table was not measured on.
+        ("7x", dict(size_m=64, size_k=8192, size_n=1536, tile_k=4096), None),
+        ("v6e", dict(size_m=64, size_k=8192, size_n=1536), None),
     ],
 )
-def test_streamed_one_step_chunks(monkeypatch, cfg_kwargs, chunks):
+def test_streamed_one_step_chunks(monkeypatch, chip, cfg_kwargs, chunks):
     import vllm_torchtpu.kernels.megablox.gmm_v2 as gmm_v2_mod
 
-    info = SimpleNamespace(mxu_column_size=256, num_lanes=128)
+    info = SimpleNamespace(
+        mxu_column_size=256,
+        num_lanes=128,
+        chip_version=SimpleNamespace(value=chip),
+    )
     monkeypatch.setattr(gmm_v2_mod.pltpu, "get_tpu_info", lambda: info)
     cfgs = _fp8_block_configs(**cfg_kwargs)
     assert streamed_one_step_chunks(cfgs) == chunks
