@@ -784,8 +784,12 @@ _SHARED_ROUNDS = ((2, 0), (2, 2), (0, 2))
 _SHARED_DOWN_STRIP = 1024
 
 # Weight units (4 MiB at Qwen3.8's shapes) in flight: enough for the stream's
-# full rate, few enough that the unit needed next lands soon.
-_SHARED_WINDOW = 4
+# full rate, few enough that the unit needed next lands soon. Outstanding
+# units share the DMA engine, so with 4 the last gate_up chunk (issued at
+# entry) lands among the first down strips. 64-row launch alone on 32 devices,
+# window 4 / 3 / 2: 20.5 / 19.0 / 19.3 us; entered last by one chip (its peers
+# already waiting), that chip's own time 20.3 / 17.6 / 19.0 us.
+_SHARED_WINDOW = 3
 
 
 # Output rows (one bf16 sublane tile) and columns the combine adds at a time.
