@@ -268,6 +268,10 @@ class Config:
 
         # Larger chunk sizes cause larger pipeline bubbles, so cap it.
         max_safe_col = min(max_safe_col, _CostModelConstants.MAX_COL_CHUNK_SIZE)
+        # The 3072-column final-row partition runs faster in four 768-column
+        # stages. Keep the ordinary cap on every other shape.
+        if self.use_final_row_scatter and self.col_size == 3072:
+            max_safe_col = min(max_safe_col, 768)
 
         start_col = (min(self.col_size, max_safe_col) // num_lanes) * num_lanes
         for chunk in range(start_col, num_lanes - 1, -num_lanes):
