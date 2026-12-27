@@ -19,6 +19,7 @@ test checks the kernel's control: per-step exchange, rank order, first-index
 ties, pad columns past the shard width, and the chain of ``prev`` ids.
 """
 
+import dataclasses
 import os
 
 os.environ.setdefault("XLA_FLAGS", "--xla_force_host_platform_device_count=8")
@@ -70,7 +71,7 @@ def _inputs(rows, vs, seed, tie_heavy):
     return lg, w1, w2, p0
 
 
-def _run(lg, w1, w2, p0, vs, perm=tuple(range(N)), lanes=False):
+def _run(lg, w1, w2, p0, vs, perm=tuple(range(N)), lanes=False, fast=False):
     """Mesh position d holds vocab shard perm[d]."""
     perm = np.asarray(perm)
     devs = jax.devices()
@@ -87,7 +88,7 @@ def _run(lg, w1, w2, p0, vs, perm=tuple(range(N)), lanes=False):
     def body(lg, p0, w1, w2t, rank, start):
         return mk.markov_argmax(
             lg[0], p0[0], w1, w2t[0], rank[0], start[0], N, vs,
-            interpret=pltpu.InterpretParams(), lanes=lanes,
+            interpret=pltpu.InterpretParams(), lanes=lanes, fast=fast,
         )[None]
 
     f = jax.jit(
@@ -118,14 +119,15 @@ def _run(lg, w1, w2, p0, vs, perm=tuple(range(N)), lanes=False):
 
 
 @pytest.mark.parametrize(
-    "rows,tie_heavy,lanes",
-    [(3, False, False), (2, True, False), (3, False, True), (2, True, True),
-     (19, False, True)],
+    "rows,tie_heavy,lanes,fast",
+    [(3, False, False, False), (2, True, False, False), (3, False, True, False),
+     (2, True, True, False), (19, False, True, False), (3, False, False, True),
+     (2, True, False, True), (9, True, False, True), (19, False, False, True)],
 )
-def test_markov_argmax_matches_reference(rows, tie_heavy, lanes):
+def test_markov_argmax_matches_reference(rows, tie_heavy, lanes, fast):
     vs = 4000  # padded to 7168: the last tile is partly past the shard
     lg, w1, w2, p0 = _inputs(rows, vs, seed=rows, tie_heavy=tie_heavy)
-    out = _run(lg, w1, w2, p0, vs, lanes=lanes)
+    out = _run(lg, w1, w2, p0, vs, lanes=lanes, fast=fast)
     ref = _reference(lg, w1, w2, p0, vs)
     assert (out == out[0:1]).all(), "ranks disagree"
     np.testing.assert_array_equal(out[0], ref)
@@ -137,8 +139,8 @@ def test_markov_argmax_padded_vocab():
     assert mk.padded_rows(1) == 16 and mk.padded_rows(17) == 32
 
 
-@pytest.mark.parametrize("lanes", [False, True])
-def test_markov_argmax_ties_go_to_the_lowest_id(lanes):
+@pytest.mark.parametrize("lanes,fast", [(False, False), (True, False), (False, True)])
+def test_markov_argmax_ties_go_to_the_lowest_id(lanes, fast):
     """Equal maxima on two ranks and twice within a rank, including one past
     the first bias tile: the lowest global id wins, as torch.argmax picks."""
     vs, rows = 4000, 2
@@ -149,7 +151,8 @@ def test_markov_argmax_ties_go_to_the_lowest_id(lanes):
     lg[3, :, :, 3500] = 5.0
     lg[3, :, :, 3700] = 5.0
     # Shards in a mesh order other than vocab order: ties still go by id.
-    out = _run(lg, w1, w2, p0, vs, perm=(5, 2, 7, 3, 0, 6, 1, 4), lanes=lanes)
+    perm = (5, 2, 7, 3, 0, 6, 1, 4)
+    out = _run(lg, w1, w2, p0, vs, perm=perm, lanes=lanes, fast=fast)
     np.testing.assert_array_equal(out[0], np.full((rows, K), 3 * vs + 3500))
     np.testing.assert_array_equal(out[0], _reference(lg, w1, w2, p0, vs))
 
@@ -165,7 +168,8 @@ def test_arm_selftest_expectation_matches_kernel():
     np.testing.assert_array_equal(expected, _reference(lg, w1, w2, p0, vs))
 
 
-def test_markov_argmax_slots_from_lm_head():
+@pytest.mark.parametrize("fast", [False, True])
+def test_markov_argmax_slots_from_lm_head(fast):
     """The draft LM head written straight into the kernel's layout
     (`lm_head_stream.lm_head_logits_slots`) gives the ids of the request-major
     logits through `markov_argmax`. Integer-valued hidden rows and head keep
@@ -203,7 +207,7 @@ def test_markov_argmax_slots_from_lm_head():
     def body(slots, p0, w1, w2t, rank, start):
         return mk.markov_argmax_slots(
             slots[0], p0[0], w1, w2t[0], rank[0], start[0], N, vs,
-            interpret=interp, lanes=True,
+            interpret=interp, lanes=not fast, fast=fast,
         )[None]
 
     f = jax.jit(
@@ -228,3 +232,92 @@ def test_markov_argmax_slots_from_lm_head():
     out = np.asarray(out)
     assert (out == out[0:1]).all(), "ranks disagree"
     np.testing.assert_array_equal(out[0], want)
+
+
+def _real_inputs(rows, vs, seed):
+    """Non-integer inputs: bf16 roundings and near-ties everywhere, so any
+    change in the values the kernel reads changes some draft id."""
+    rng = np.random.default_rng(seed)
+    vocab = N * vs
+    lg = rng.standard_normal((N, rows, K, vs)).astype(np.float32)
+    w1 = (rng.standard_normal((vocab, RD)) * 0.1).astype(np.float32)
+    w2 = (rng.standard_normal((vocab, RD)) * 0.1).astype(np.float32)
+    p0 = rng.integers(0, vocab, size=(rows,)).astype(np.int64)
+    return lg, w1, w2, p0
+
+
+@pytest.mark.parametrize("rows", [2, 9, 16, mk.MAX_ROWS])
+def test_fast_is_bitwise(rows, monkeypatch):
+    """TPU_DSPARK_MARKOV_KERNEL_FAST: the same draft ids as the lanes kernel,
+    bit for bit, on real-valued inputs (near-ties everywhere) with the shards
+    in a permuted mesh order. A fast kernel whose pick reads the max as the
+    id (no lane rotation) is caught."""
+    vs = 4000
+    perm = (5, 2, 7, 3, 0, 6, 1, 4)
+    lg, w1, w2, p0 = _real_inputs(rows, vs, seed=100 + rows)
+    ref = _run(lg, w1, w2, p0, vs, perm=perm, lanes=True)
+    out = _run(lg, w1, w2, p0, vs, perm=perm, fast=True)
+    np.testing.assert_array_equal(out, ref)
+    assert (out == out[0:1]).all(), "ranks disagree"
+
+    mk._call_fast.cache_clear()
+    monkeypatch.setattr(mk.pltpu, "roll", lambda x, shift, axis: x)
+    try:
+        faulty = _run(lg, w1, w2, p0, vs, perm=perm, fast=True)
+    finally:
+        mk._call_fast.cache_clear()
+    assert not np.array_equal(faulty, ref), "the fault went unseen"
+
+
+def test_fast_selftest_refuses_a_differing_kernel():
+    """`markov_kernel_op._fast_selftest`, the gate that arms the fast kernel,
+    on one rank: the fast kernel passes against the lanes kernel at the rows
+    of both its exchanges, and a fast op whose drafts differ in one id is
+    refused."""
+    torch = pytest.importorskip("torch")
+    from vllm_torchtpu.spec_decode import markov_kernel_op as mko
+
+    vs, rd, k = 4000, RD, 3
+    vp = mk.padded_vocab(vs)
+    mesh = Mesh(np.array(jax.devices()[:1]), ("x",))
+
+    def op(lanes, fast, corrupt=False):
+        def body(lg, p0, w1, w2t):
+            zero = jnp.zeros((1,), jnp.int32)
+            return mk.markov_argmax(
+                lg, p0, w1, w2t, zero, zero, 1, vs,
+                interpret=pltpu.InterpretParams(), lanes=lanes, fast=fast,
+            )
+
+        f = jax.jit(
+            jax.shard_map(
+                body, mesh=mesh, in_specs=(P(),) * 4, out_specs=P(), check_vma=False
+            )
+        )
+
+        def call(logits, prev0, w1, w2t, rank, start):
+            ids = np.asarray(
+                f(
+                    jnp.asarray(logits.float().numpy(), jnp.bfloat16),
+                    jnp.asarray(prev0.numpy()),
+                    jnp.asarray(w1.float().numpy(), jnp.bfloat16),
+                    jnp.asarray(w2t.float().numpy(), jnp.bfloat16),
+                )
+            ).copy()
+            if corrupt:
+                ids[-1, -1] += 1
+            return torch.from_numpy(ids)
+
+        return call
+
+    _, w1, w2, _, _ = mko.selftest_inputs(1, vs, vs, rd, k)
+    w2t = torch.zeros((rd, vp), dtype=torch.bfloat16)
+    w2t[:, :vs] = torch.from_numpy(w2).T
+    one = torch.zeros((1, 1), dtype=torch.int32)
+    served = mko.FusedMarkov(
+        op(True, False), one, one, torch.from_numpy(w1).to(torch.bfloat16), w2t, vs, k
+    )
+    fast = dataclasses.replace(served, op=op(False, True))
+    assert mko._fast_selftest(served, fast, 0, 1, k)
+    faulty = dataclasses.replace(served, op=op(False, True, corrupt=True))
+    assert not mko._fast_selftest(served, faulty, 0, 1, k)
