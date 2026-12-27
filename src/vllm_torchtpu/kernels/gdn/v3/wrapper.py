@@ -484,24 +484,7 @@ def _gmm_keeps_k_in_one_tile(num_rows: int, k: int, n: int) -> bool:
     bf16 lhs and a `[k, n]` FP8 weight with 512-row scale blocks, keeps all of
     k in one tile: the kernel's projections sum k's blocks in one bf16
     accumulator, which equals gmm_v2 only then."""
-    sds = jax.ShapeDtypeStruct
-    num_blocks = max(k // gmm_v2.LHS_QUANT_BLOCK_SIZE, 1)
-    vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
-    cfgs = gmm_v2.make_gmm_configs(
-        sds((num_rows, k), jnp.bfloat16),
-        sds((1, k, n), jnp.float8_e4m3fn),
-        sds((1, num_blocks, 1, n), jnp.float32),
-        None,
-        sds((1,), jnp.int32),
-        sds((1,), jnp.int32),
-        tile_info=gmm_v2.calculate_tiling,
-        vmem_limit_bytes=vmem_limit_bytes,
-        out_dtype=None,
-        acc_dtype=None,
-        maybe_quantize_lhs=True,
-        zero_initialize=True,
-    )
-    return cfgs.tiles.tile_k >= k
+    return gmm_v2.keeps_k_in_one_tile(num_rows, k, n)
 
 
 def out_proj_epilogue_supported(num_rows: int, k: int, out_size: int) -> bool:
