@@ -500,9 +500,26 @@ def test_decode_widths_and_last_step_split(min_batch_size, widths, splits):
         assert not mixed.splits_last_step
 
 
-@pytest.mark.parametrize("min_batch_size", [0, 9])
+@pytest.mark.parametrize("min_batch_size", [0, -1])
 def test_min_batch_size_bounds(min_batch_size):
     with pytest.raises(ValueError, match="min_batch_size"):
         configs.BlockSizes(
             bq_sz=4, bq_c_sz=4, bkv_sz=3072, batch_size=8, min_batch_size=min_batch_size
         )
+
+
+def test_min_batch_size_past_batch_size_keeps_one_width():
+    """A shared min_batch_size past a mixed tile's one lane leaves it whole."""
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x"),
+    ):
+        cfgs = _dcp_cache_cfgs(mode=configs.RpaCase.MIXED, bkv_sz=512, kv_page_run=5)
+        cfgs = dataclasses.replace(
+            cfgs,
+            block=configs.BlockSizes(
+                bq_sz=64, bq_c_sz=64, bkv_sz=512, batch_size=1, min_batch_size=2
+            ),
+        )
+        assert cfgs.decode_widths == (1,)
+        assert not cfgs.splits_last_step

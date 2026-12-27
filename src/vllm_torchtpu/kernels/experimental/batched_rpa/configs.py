@@ -35,7 +35,7 @@ class BlockSizes:
         batch_size: Batch size.
         min_batch_size: The fewest lanes a decode step computes: a step whose
             lanes past a power-of-two share of batch_size are empty computes
-            that share, down to this many lanes.
+            that share, down to this many lanes (at most batch_size).
     """
 
     bq_sz: int
@@ -45,10 +45,9 @@ class BlockSizes:
     min_batch_size: int = 1
 
     def __post_init__(self):
-        if not 1 <= self.min_batch_size <= self.batch_size:
-            raise ValueError(
-                f"Expected 1 <= {self.min_batch_size=} <= {self.batch_size=}."
-            )
+        # Past batch_size it means no narrower step (a mixed tile's one lane).
+        if self.min_batch_size < 1:
+            raise ValueError(f"Expected {self.min_batch_size=} >= 1.")
 
 
 @dataclasses.dataclass(frozen=True)
