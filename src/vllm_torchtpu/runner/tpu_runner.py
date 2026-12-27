@@ -7059,9 +7059,14 @@ class TPUModelRunner(GPUModelRunner):
         ):
             # After the drafter loads, so a draft head sharing the target's
             # weight is relayouted with it.
+            drafter = self.drafter
+            draft_model = getattr(drafter, "draft_model", None)
+            max_loop_bucket = getattr(drafter, "_max_loop_bucket", None)
             runner_utils.relayout_lm_heads(
                 self.model,
-                self._async_drafter.draft_model if self._is_async_drafter else None,
+                draft_model,
+                draft_model=draft_model,
+                draft_top1_rows=max_loop_bucket() if max_loop_bucket else 0,
             )
 
         if rope_in_graph_flag.in_graph_enabled(self.vllm_config):

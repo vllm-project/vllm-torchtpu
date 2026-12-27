@@ -22,7 +22,9 @@ the shard width, so every ``LogitsProcessor`` path sees the same logits shape.
 padding mask and ``torch.max(dim=-1)`` with ``kernels/lm_head_top1.py`` when
 ``supports`` admits the call: a hidden-major head under a plain bf16
 ``LogitsProcessor`` projection (no scale, soft cap, bias or separate head
-dtype) at more than ``XLA_MAX_ROWS`` rows and a row count the kernel takes.
+dtype) at a row count the kernel takes: above ``XLA_MAX_ROWS`` rows for the
+verify path, and for an MTP draft head at every row count up to the
+head's ``draft_top1_rows`` (``draft_head_takes_kernel``).
 """
 
 from __future__ import annotations
@@ -46,7 +48,17 @@ if TYPE_CHECKING:
 
 
 class HiddenMajorLMHeadMethod(UnquantizedEmbeddingMethod):
-    """LM head whose weight is stored ``[hidden, padded_width(shard)]``."""
+    """LM head whose weight is stored ``[hidden, padded_width(shard)]``.
+
+    ``draft_top1_rows``: the largest row count an MTP draft head of it runs
+    at, when the kernel takes that many rows (and so every smaller count),
+    else 0: the draft's per-bucket programs hand buckets between traces only
+    when their inputs are used in one order, so all of its buckets take one
+    path (``runner.utils.relayout_lm_heads`` sets it)."""
+
+    def __init__(self, draft_top1_rows: int = 0) -> None:
+        super().__init__()
+        self.draft_top1_rows = draft_top1_rows
 
     def apply(
         self,
@@ -99,8 +111,9 @@ _top1_op.register_fake(lambda valid, x, w, n: _fake_top1(x))
 
 
 # Up to this many rows XLA's dot on the hidden-major head (with its separate
-# row max) is the faster form: on one TensorCore with an [8192, 7808] shard it
-# measured 1.3-1.4 us under the kernel at 64 rows and 18-21 us over it at 128.
+# row max) is the faster form, which the verify path takes: on one
+# TensorCore with an [8192, 7808] shard it measured 1.3-1.4 us under the
+# kernel at 64 rows and 18-21 us over it at 128.
 # The crossover is shape-dependent; other shards have not been measured.
 XLA_MAX_ROWS = 64
 
@@ -125,10 +138,15 @@ def is_plain_projection(processor: object, dtype: torch.dtype) -> bool:
 
 
 def supports(
-    processor: object, head: VocabParallelEmbedding, hidden_states: torch.Tensor
+    processor: object,
+    head: VocabParallelEmbedding,
+    hidden_states: torch.Tensor,
+    xla_max_rows: int = XLA_MAX_ROWS,
+    with_logits: bool = True,
 ) -> bool:
     """Whether ``processor(head, hidden_states)`` is the bf16 matmul the
-    kernel computes, on a hidden-major head, at a shape it takes."""
+    kernel computes, on a hidden-major head, at a shape it takes, above
+    ``xla_max_rows`` rows."""
     if not (
         isinstance(head.quant_method, HiddenMajorLMHeadMethod)
         and is_plain_projection(processor, hidden_states.dtype)
@@ -138,7 +156,7 @@ def supports(
     weight = cast(torch.Tensor, head.weight)
     return (
         hidden_states.device.type == "tpu"
-        and hidden_states.shape[0] > XLA_MAX_ROWS
+        and hidden_states.shape[0] > xla_max_rows
         and getattr(head, "bias", None) is None
         and hidden_states.dim() == 2
         and hidden_states.dtype == torch.bfloat16
@@ -148,7 +166,22 @@ def supports(
             hidden_states.shape[0],
             weight.shape[0],
             cast(int, head.num_embeddings_per_partition),
+            with_logits,
         )
+    )
+
+
+def draft_head_takes_kernel(
+    processor: object, head: VocabParallelEmbedding, hidden_states: torch.Tensor
+) -> bool:
+    """Whether a greedy (draft) head call takes the kernel: at every row
+    count up to the head's ``draft_top1_rows``, never above it, so one draft
+    model's buckets all take the same path."""
+    method = head.quant_method
+    return (
+        isinstance(method, HiddenMajorLMHeadMethod)
+        and hidden_states.shape[0] <= method.draft_top1_rows
+        and supports(processor, head, hidden_states, xla_max_rows=0, with_logits=False)
     )
 
 

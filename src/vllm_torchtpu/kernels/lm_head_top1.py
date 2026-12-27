@@ -61,16 +61,21 @@ def padded_width(n: int) -> int:
     return pl.cdiv(n, LANE) * LANE
 
 
-def supports(m: int, k: int, n: int) -> bool:
+def supports(m: int, k: int, n: int, with_logits: bool = True) -> bool:
     """Shapes the kernel takes (bf16 operands): ``m <= MAX_M`` rows and a
-    lane-multiple ``k``, within the VMEM limit."""
-    return 1 <= m <= MAX_M and k % LANE == 0 and _vmem_need(m, k, n) <= VMEM_LIMIT
+    lane-multiple ``k``, within the VMEM limit. Monotone in ``m``."""
+    return (
+        1 <= m <= MAX_M
+        and k % LANE == 0
+        and _vmem_need(m, k, n, with_logits) <= VMEM_LIMIT
+    )
 
 
-def _vmem_need(m: int, k: int, n: int) -> int:
+def _vmem_need(m: int, k: int, n: int, with_logits: bool) -> int:
     n_pad = padded_width(n)
     ring = min(NBUF, pl.cdiv(n_pad, TILE)) * k * min(TILE, n_pad) * 2
-    return ring + m * k * 2 + 2 * m * n * 2 + (4 << 20)
+    logits = 2 * m * n * 2 if with_logits else 0
+    return ring + m * k * 2 + logits + (4 << 20)
 
 
 def _tiles(n_pad: int) -> tuple[tuple[int, int], ...]:
@@ -196,7 +201,7 @@ def lm_head_top1(
     """
     m, k = x.shape
     if (
-        not supports(m, k, n)
+        not supports(m, k, n, with_logits)
         or x.dtype != jnp.bfloat16
         or w.dtype != x.dtype
         or w.shape != (k, padded_width(n))

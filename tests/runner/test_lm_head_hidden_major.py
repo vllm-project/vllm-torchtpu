@@ -132,6 +132,28 @@ def test_kernel_dispatch():
     assert not lm_head_top1.supports(processor, head, _TpuHidden(rows, HIDDEN))
 
 
+@pytest.mark.parametrize("draft_rows", [0, 64, 128, 256])
+def test_draft_head_takes_one_path_for_every_bucket(draft_rows):
+    """A draft head takes the kernel at every row count up to its largest
+    bucket when the kernel takes that bucket, else XLA at every row count:
+    never a split between its buckets."""
+    from vllm_torchtpu.kernels import lm_head_top1 as kernel
+    from vllm_torchtpu.layers.adapter import lm_head_top1
+
+    model = _Model(_head(_weight()))
+    processor, head = model.logits_processor, model.lm_head
+    runner_utils.relayout_lm_heads(model, draft_model=model, draft_top1_rows=draft_rows)
+    takes = {
+        rows: lm_head_top1.draft_head_takes_kernel(
+            processor, head, _TpuHidden(rows, HIDDEN)
+        )
+        for rows in (1, 16, 64, 65, 128)
+        if rows <= max(draft_rows, 1)
+    }
+    expected = 0 < draft_rows <= kernel.MAX_M
+    assert set(takes.values()) == {expected}
+
+
 def test_separate_head_dtype_is_kept():
     model = _Model(_head(_weight()))
     model.logits_processor.head_dtype = torch.float32

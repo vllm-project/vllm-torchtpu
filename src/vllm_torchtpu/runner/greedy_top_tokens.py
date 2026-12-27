@@ -179,7 +179,7 @@ def top_tokens(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Ten
         # base layer and drop the lm_head LoRA delta. Take the argmax of the
         # wrapper's logits, which include the delta.
         return torch.argmax(processor(head, hidden_states, bias), dim=-1, keepdim=True)
-    if lm_head_top1.supports(processor, head, hidden_states):
+    if lm_head_top1.draft_head_takes_kernel(processor, head, hidden_states):
         return _kernel_top_tokens(processor, head, hidden_states)
     tokens = processor.get_top_tokens(head, hidden_states, bias)
     return tokens.to(torch.int64).view(-1, 1)
@@ -196,6 +196,9 @@ def _kernel_top_tokens(
     shard = head.num_embeddings_per_partition
     vocab_start = cast(torch.Tensor, head.org_vocab_start_index)
     num_padding = cast(torch.Tensor, head.num_org_vocab_padding)
+    # The columns get_top_tokens keeps: neither the shard's vocab padding nor
+    # those past the processor's vocabulary (a head shared with a model of a
+    # smaller vocabulary).
     valid = torch.clamp(
         torch.minimum(shard - num_padding, processor.org_vocab_size - vocab_start),
         0,

@@ -588,10 +588,17 @@ def relayout_hash_tables(model: torch.nn.Module):
     logger.info("Row-major relayouted %d hash tables", num_changed)
 
 
-def relayout_lm_heads(*models: torch.nn.Module | None) -> int:
+def relayout_lm_heads(
+    *models: torch.nn.Module | None,
+    draft_model: torch.nn.Module | None = None,
+    draft_top1_rows: int = 0,
+) -> int:
     """Store every untied, unquantized vocab-parallel LM head of ``models``
     hidden-major, ``[hidden, shard rounded up to 128]`` with zero columns past
-    the shard, projected by ``HiddenMajorLMHeadMethod``.
+    the shard, projected by ``HiddenMajorLMHeadMethod``. ``draft_model``
+    (one of ``models``) runs its head at up to ``draft_top1_rows`` rows; its
+    heads take the fused top-1 kernel at every such row count when the
+    kernel takes that many rows of the shard.
 
     A weight shared by several heads (a draft sharing the target's head) is
     transposed once and every head gets the new Parameter; a weight that any
@@ -606,10 +613,14 @@ def relayout_lm_heads(*models: torch.nn.Module | None) -> int:
         UnquantizedEmbeddingMethod,
     )
 
+    from vllm_torchtpu.kernels import lm_head_top1 as kernel
     from vllm_torchtpu.kernels.lm_head_top1 import padded_width
     from vllm_torchtpu.layers.adapter import lm_head_top1
 
     live = [m for m in models if m is not None]
+    draft_heads = (
+        {id(m) for m in draft_model.modules()} if draft_model is not None else set()
+    )
     # weight id -> (weight, head modules holding it, their owners' processors)
     groups: dict[int, tuple[torch.Tensor, list[Any], list[Any]]] = {}
     head_paths: dict[int, int] = {}
@@ -671,9 +682,15 @@ def relayout_lm_heads(*models: torch.nn.Module | None) -> int:
             head.register_parameter("weight", None)
         del weight
         new = torch.nn.Parameter(host.to(device), requires_grad=False)
+        top1_rows = (
+            draft_top1_rows
+            if any(id(h) in draft_heads for h in heads)
+            and kernel.supports(draft_top1_rows, hidden, shard, with_logits=False)
+            else 0
+        )
         for head in heads:
             head.weight = new
-            head.quant_method = lm_head_top1.HiddenMajorLMHeadMethod()
+            head.quant_method = lm_head_top1.HiddenMajorLMHeadMethod(top1_rows)
         changed += 1
         logger.info(
             "LM head stored hidden-major %s (%d head modules)",
