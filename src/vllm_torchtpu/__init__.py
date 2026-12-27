@@ -2077,39 +2077,22 @@ def _patch_vllm_vocab_parallel_embedding() -> None:
         if dp_vocab_group is not None:
             setattr(self, dp_vocab_parallel.DP_VOCAB_ATTR, True)
         if not hasattr(self, "org_vocab_start_index"):
-            self.register_buffer(
+            # int32: the shard bounds and the token ids they mask are int32,
+            # where int64 bounds widen the mask arithmetic, and each int64
+            # scalar input of a TPU program is split into 32-bit halves by a
+            # custom call of its own at the program's start.
+            for name in (
                 "org_vocab_start_index",
-                torch.tensor(
-                    self.shard_indices.org_vocab_start_index, dtype=torch.int64
-                ),
-                persistent=False,
-            )
-            self.register_buffer(
                 "org_vocab_end_index",
-                torch.tensor(self.shard_indices.org_vocab_end_index, dtype=torch.int64),
-                persistent=False,
-            )
-            self.register_buffer(
                 "num_org_vocab_padding",
-                torch.tensor(
-                    self.shard_indices.num_org_vocab_padding, dtype=torch.int64
-                ),
-                persistent=False,
-            )
-            self.register_buffer(
                 "added_vocab_start_index",
-                torch.tensor(
-                    self.shard_indices.added_vocab_start_index, dtype=torch.int64
-                ),
-                persistent=False,
-            )
-            self.register_buffer(
                 "added_vocab_end_index",
-                torch.tensor(
-                    self.shard_indices.added_vocab_end_index, dtype=torch.int64
-                ),
-                persistent=False,
-            )
+            ):
+                self.register_buffer(
+                    name,
+                    torch.tensor(getattr(self.shard_indices, name), dtype=torch.int32),
+                    persistent=False,
+                )
 
     def patched_forward(self, input_):
         if getattr(self, dp_vocab_parallel.DP_VOCAB_ATTR, False):
