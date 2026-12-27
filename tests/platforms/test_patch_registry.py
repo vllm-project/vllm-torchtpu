@@ -301,6 +301,13 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert gemma4_patch_entry.vllm_config is True
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
+    code_factors_entry = next(
+        p
+        for p in reg.PATCHES
+        if p.target.endswith(":patch_vllm_filter_virtual_code_factors")
+    )
+    assert code_factors_entry.stages == ("platform_activation", "worker_init")
+    assert code_factors_entry.refresh == code_factors_entry.target
 
 
 def test_plugin_import_sets_environment_before_jax():
