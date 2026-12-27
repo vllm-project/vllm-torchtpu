@@ -163,6 +163,20 @@ def _float32_bsearch(
     return _monotonic_int32_to_float32(result)
 
 
+def _topk_kept_mask(logits: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+    """Boolean mask of logits retained by top-k (including ties at the cutoff)."""
+    k = k.squeeze(-1)
+
+    def predicate(threshold: torch.Tensor) -> torch.Tensor:
+        # Search negated logits so the predicate is monotonic increasing.
+        neg_threshold = (-threshold).unsqueeze(-1)
+        count_gt = torch.sum((logits > neg_threshold).to(torch.int32), dim=-1)
+        return count_gt >= k
+
+    cutoff = -_float32_bsearch(logits.shape[:-1], predicate, logits.device)
+    return logits >= cutoff.unsqueeze(-1)
+
+
 def topk_mask(
     logits: torch.Tensor, k: torch.Tensor, replace_val: float = MASKED_LOGIT_VALUE
 ) -> torch.Tensor:
@@ -187,18 +201,40 @@ def topk_mask(
     Returns:
       masked version of logits. [batch..., vocab_size]
     """
-    k = k.squeeze(-1)
-
-    def predicate(threshold: torch.Tensor) -> torch.Tensor:
-        # Search negated logits so the predicate is monotonic increasing.
-        neg_threshold = (-threshold).unsqueeze(-1)
-        count_gt = torch.sum((logits > neg_threshold).to(torch.int32), dim=-1)
-        return count_gt >= k
-
-    cutoff = -_float32_bsearch(logits.shape[:-1], predicate, logits.device)
-    cutoff = cutoff.unsqueeze(-1)
     replace_tensor = torch.full_like(logits, replace_val)
-    return torch.where(logits >= cutoff, logits, replace_tensor)
+    return torch.where(_topk_kept_mask(logits, k), logits, replace_tensor)
+
+
+def _prob_radix_threshold(
+    probs: torch.Tensor, p: torch.Tensor, bits_per_step: int = 2
+) -> torch.Tensor:
+    """Exact threshold search over finite probabilities in ``[0.0, 1.0]``.
+
+    Returns the largest IEEE-754 float32 threshold in ``[0.0, 2.0)`` whose
+    retained probability mass ``sum(probs[probs >= threshold])`` is ``>= p``
+    (or ``0.0`` if even the full row sums below ``p``). Because non-negative
+    finite float32 bit patterns are already strictly order-preserving in
+    ``[0x00000000, 0x3FFFFFFF]`` and ``bfloat16`` values have zero low-16 bits,
+    searching ``bits_per_step`` bits per pass cuts full-vocab reductions from
+    32 to 15 (f32) / 7 (bf16) at ``bits_per_step=2`` with bit-identical masks.
+    """
+    zero_val = torch.zeros_like(probs)
+    current = torch.zeros(probs.shape[:-1], dtype=torch.int32, device=probs.device)
+    low_bit = 16 if probs.dtype == torch.bfloat16 else 0
+    num_trials = (1 << bits_per_step) - 1
+
+    shift = 30
+    while shift > low_bit:
+        step = min(bits_per_step, shift - low_bit)
+        shift -= step
+        trials = (1 << step) - 1 if step != bits_per_step else num_trials
+        best_digit = torch.zeros_like(current)
+        for d in range(1, trials + 1):
+            trial = (current | (d << shift)).view(torch.float32).unsqueeze(-1)
+            mass = torch.sum(torch.where(probs >= trial, probs, zero_val), dim=-1)
+            best_digit = best_digit + (mass >= p).to(torch.int32)
+        current = current | (best_digit << shift)
+    return current.view(torch.float32)
 
 
 def topp_mask(
@@ -210,16 +246,6 @@ def topp_mask(
     probability mass is >= p. Values in this set are left as they are. All other
     values are set with `replace_val`.
 
-    Sharding considerations: this function does 33 reductions over the
-    vocab_size axis of the input array. To avoid excessive latency from these
-    reductions, you should ensure that the vocab_size axis is unsharded on input
-    to this function. Prefer to shard the batch axes instead.
-
-    Scratchpad memory considerations: this function is most efficient if the
-    entire input array can fit in a fast memory tier. To help ensure this, you
-    may wish to split the batch axes into microbatches and the microbatches in a
-    sequential loop.
-
     Args:
       logits: Logits before masking. [batch..., vocab_size]
       p: Minimum probability mass requested. [batch..., 1]
@@ -230,19 +256,8 @@ def topp_mask(
     """
     p = p.squeeze(-1)
     probs = torch.softmax(logits, dim=-1)
-    zero_val = torch.zeros_like(probs)
+    threshold = _prob_radix_threshold(probs, p).unsqueeze(-1)
     replace_tensor = torch.full_like(logits, replace_val)
-
-    def predicate(threshold: torch.Tensor) -> torch.Tensor:
-        threshold = threshold.unsqueeze(-1)
-        probability_mass = torch.sum(
-            torch.where(probs >= threshold, probs, zero_val),
-            dim=-1,
-        )
-        return probability_mass < p
-
-    threshold = _float32_bsearch(logits.shape[:-1], predicate, logits.device)
-    threshold = threshold.unsqueeze(-1)
     return torch.where(probs >= threshold, logits, replace_tensor)
 
 
@@ -272,6 +287,85 @@ def apply_top_k_top_p(
         topp_masked = topp_mask(masked_logits, top_p, MASKED_LOGIT_VALUE)
         masked_logits = torch.where(should_apply_topp, topp_masked, masked_logits)
     return masked_logits
+
+
+def apply_top_k_top_p_probs_and_mask(
+    logits: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    topk_candidates: int = 0,
+    *,
+    apply_top_k: bool = True,
+    apply_top_p: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Computes normalized probabilities and exact kept mask in one softmax.
+
+    Avoids the redundant second full-vocab ``softmax`` that ``topp_mask`` +
+    ``softmax(masked_logits)`` would otherwise execute on the rejection path,
+    and returns the boolean kept mask so callers can sample in log-space
+    without float32 FTZ underflow on peaked distributions.
+    """
+    if topk_candidates > 0 and (apply_top_k or apply_top_p):
+        masked = apply_top_k_top_p_candidates(
+            logits, top_k, top_p, topk_candidates, apply_top_p=apply_top_p
+        )
+        kept = (masked > MASKED_LOGIT_VALUE) & torch.isfinite(masked)
+        any_kept = kept.any(dim=-1, keepdim=True)
+        safe_masked = torch.where(any_kept, masked, torch.zeros_like(masked))
+        probs = torch.where(
+            any_kept, torch.softmax(safe_masked, dim=-1), torch.zeros_like(masked)
+        )
+        return probs, kept
+
+    kept = torch.isfinite(logits)
+    masked_logits = logits
+    if apply_top_k:
+        should_apply_topk = (top_k > 0).expand(-1, logits.shape[-1])
+        topk_kept = _topk_kept_mask(logits, top_k)
+        kept = torch.where(should_apply_topk, kept & topk_kept, kept)
+        masked_logits = torch.where(
+            should_apply_topk & ~topk_kept,
+            torch.full_like(logits, MASKED_LOGIT_VALUE),
+            logits,
+        )
+
+    any_kept = kept.any(dim=-1, keepdim=True)
+    safe_logits = torch.where(any_kept, masked_logits, torch.zeros_like(masked_logits))
+    probs = torch.where(
+        any_kept, torch.softmax(safe_logits, dim=-1), torch.zeros_like(masked_logits)
+    )
+    if not apply_top_p:
+        return probs, kept
+
+    threshold = _prob_radix_threshold(probs, top_p.squeeze(-1)).unsqueeze(-1)
+    topp_kept = (probs >= threshold) | (top_p >= 1.0)
+    kept = kept & topp_kept
+    kept_probs = torch.where(kept, probs, torch.zeros_like(probs))
+    denom = kept_probs.sum(dim=-1, keepdim=True)
+    tiny = torch.finfo(probs.dtype).tiny
+    norm_probs = torch.where(denom > 0, kept_probs / denom.clamp(min=tiny), probs)
+    return norm_probs, kept
+
+
+def apply_top_k_top_p_probs(
+    logits: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    topk_candidates: int = 0,
+    *,
+    apply_top_k: bool = True,
+    apply_top_p: bool = True,
+) -> torch.Tensor:
+    """Computes normalized probabilities after top-k / top-p in one softmax."""
+    probs, _ = apply_top_k_top_p_probs_and_mask(
+        logits,
+        top_k,
+        top_p,
+        topk_candidates,
+        apply_top_k=apply_top_k,
+        apply_top_p=apply_top_p,
+    )
+    return probs
 
 
 def apply_top_k_top_p_candidates(
