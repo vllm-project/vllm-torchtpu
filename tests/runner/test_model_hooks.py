@@ -262,6 +262,7 @@ def test_capture_model_eager_still_brackets():
     )
     TPUModelRunner.capture_model(runner)
     assert hooks.calls == ["buckets", "before_capture", "after_warmup"]
+    assert runner.warmup_done is True
 
 
 class _GradRecorder(_Recorder):

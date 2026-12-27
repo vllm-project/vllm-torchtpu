@@ -34,10 +34,12 @@ from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
     GC_WORKER_KEY,
+    L6_SEED_SPEC_KEY,
     MOE_PACKED_DISPATCH_KEY,
     MOE_ROUTING_COUNTS_DIR_KEY,
     NEWREQ_BLKARR_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
+    POSTFWD_FUSED_KEY,
     SERIALIZE_COPY_WAIT_KEY,
     STAGE3_PARK_SEND_REGISTRATION_KEY,
     STAGE_TIMING_MODE_KEY,
@@ -249,6 +251,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         DEFER_KV_CONNECTOR_INIT_KEY,
         EMIT_PLACEMENT_KEY,
         GC_WORKER_KEY,
+        L6_SEED_SPEC_KEY,
         NEWREQ_BLKARR_KEY,
         PAW_CONNECTOR_WARMTH_KEY,
         SERIALIZE_COPY_WAIT_KEY,
@@ -271,10 +274,15 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         _StubVllmConfig(
             {
                 GC_WORKER_KEY: True,
+                L6_SEED_SPEC_KEY: True,
                 SERIALIZE_COPY_WAIT_KEY: True,
                 STAGE_TIMING_MODE_KEY: "off",
             }
         )
+    )
+    assert POSTFWD_FUSED_KEY not in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+    assert patched_compile_factors(_StubVllmConfig({})) != patched_compile_factors(
+        _StubVllmConfig({POSTFWD_FUSED_KEY: True})
     )
     assert patched_compile_factors(_StubVllmConfig({})) == patched_compile_factors(
         _StubVllmConfig({NEWREQ_BLKARR_KEY: True})
