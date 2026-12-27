@@ -46,6 +46,14 @@ ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 
 
+# Store each untied, unquantized vocab-parallel LM head shard hidden-major,
+# [hidden, shard rounded up to 128] (runner.utils.relayout_lm_heads), so its
+# projection streams the weight without a transposed push, and decode-sized
+# rows take the fused top-1 kernel (layers/adapter/lm_head_top1.py). Off by
+# default: the head's storage changes for every reader.
+LM_HEAD_HIDDEN_MAJOR_KEY = "tpu_lm_head_hidden_major"
+
+
 def additional_config_bool(
     vllm_config: "VllmConfig | None",
     key: str,

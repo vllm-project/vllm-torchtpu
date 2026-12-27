@@ -47,6 +47,7 @@ import torch.nn.functional as F
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.utils.math_utils import cdiv
 
+from vllm_torchtpu.layers.adapter import lm_head_top1
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     random_rejection_sample_from_candidates,
 )
@@ -110,13 +111,19 @@ def _prepare_shard_logits(
     """Projects shard logits, masks vocab padding, and packs the greedy pair."""
     processor = cast("LogitsProcessor", owner.logits_processor)
     head = cast("VocabParallelEmbedding", owner.lm_head)
-    bias = getattr(head, "bias", None)
-    logits = processor(head, hidden_states, bias, skip_gather=True)
-    assert logits is not None
     vocab_start = cast(torch.Tensor, head.org_vocab_start_index).to(torch.int32)
     num_padding = cast(torch.Tensor, head.num_org_vocab_padding).to(torch.int32)
-    logits = _mask_shard_padding(logits, num_padding)
-    shard_max, shard_argmax = torch.max(logits, dim=-1, keepdim=True)
+    if lm_head_top1.supports(processor, head, hidden_states):
+        valid = head.num_embeddings_per_partition - num_padding
+        logits, shard_max, shard_argmax = lm_head_top1.shard_top1(
+            head, hidden_states, valid, with_logits=True
+        )
+    else:
+        bias = getattr(head, "bias", None)
+        logits = processor(head, hidden_states, bias, skip_gather=True)
+        assert logits is not None
+        logits = _mask_shard_padding(logits, num_padding)
+        shard_max, shard_argmax = torch.max(logits, dim=-1, keepdim=True)
     greedy_pair = torch.cat(
         [
             shard_max.to(torch.float32).view(torch.int32),

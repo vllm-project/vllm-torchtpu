@@ -19,7 +19,7 @@ import json
 import os
 from collections.abc import Iterator
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.profiler
@@ -514,6 +514,15 @@ def _to_row_major(tensor: torch.Tensor) -> torch.Tensor:
     return device_tensor
 
 
+def _row_major_by_default(dtype: torch.dtype, shape: tuple[int, ...]) -> bool:
+    """Whether a TPU buffer of `dtype` and `shape` gets a `{1,0}` layout by
+    default (on upload and as a compiled program's entry)."""
+    from torch_tpu._internal.compile import tpu_torch_compile as ttc
+
+    minor_to_major, _, _ = ttc.get_default_layout(dtype, list(shape))
+    return list(minor_to_major) == [1, 0]
+
+
 def relayout_rope_caches(model: torch.nn.Module):
     """Re-materialize every rope cache with a row-major device layout."""
     # Share one relayouted device tensor across modules that share a buffer.
@@ -577,6 +586,99 @@ def relayout_hash_tables(model: torch.nn.Module):
     if num_changed:
         _install_entry_layout_pin()
     logger.info("Row-major relayouted %d hash tables", num_changed)
+
+
+def relayout_lm_heads(*models: torch.nn.Module | None) -> int:
+    """Store every untied, unquantized vocab-parallel LM head of ``models``
+    hidden-major, ``[hidden, shard rounded up to 128]`` with zero columns past
+    the shard, projected by ``HiddenMajorLMHeadMethod``.
+
+    A weight shared by several heads (a draft sharing the target's head) is
+    transposed once and every head gets the new Parameter; a weight that any
+    other module also holds (a tied embedding) is kept. The transpose runs on
+    a host copy and the old device buffer is freed before the upload, so HBM
+    never holds two copies. Returns the number of weights changed.
+    """
+    # Deferred: runner.utils is imported at platform setup, before the model
+    # layers can load.
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        UnquantizedEmbeddingMethod,
+    )
+
+    from vllm_torchtpu.kernels.lm_head_top1 import padded_width
+    from vllm_torchtpu.layers.adapter import lm_head_top1
+
+    live = [m for m in models if m is not None]
+    # weight id -> (weight, head modules holding it, their owners' processors)
+    groups: dict[int, tuple[torch.Tensor, list[Any], list[Any]]] = {}
+    head_paths: dict[int, int] = {}
+    for model in live:
+        for _, module in model.named_modules(remove_duplicate=False):
+            head = getattr(module, "lm_head", None)
+            if isinstance(head, ParallelLMHead):
+                weight = cast(torch.Tensor, head.weight)
+                _, heads, processors = groups.setdefault(id(weight), (weight, [], []))
+                if all(h is not head for h in heads):
+                    heads.append(head)
+                processors.append(getattr(module, "logits_processor", None))
+        for _, sub in model.named_modules(remove_duplicate=False):
+            if isinstance(sub, ParallelLMHead):
+                key = id(sub.weight)
+                head_paths[key] = head_paths.get(key, 0) + 1
+    holders = {
+        key: sum(
+            p is weight
+            for model in live
+            for _, p in model.named_parameters(remove_duplicate=False)
+        )
+        for key, (weight, _, _) in groups.items()
+    }
+    changed = 0
+    for key in list(groups):
+        # Popped, so `del weight` below drops the last host-side reference.
+        weight, heads, processors = groups.pop(key)
+        reason = None
+        if any(type(h.quant_method) is not UnquantizedEmbeddingMethod for h in heads):
+            reason = "a head is quantized or already relayouted"
+        elif weight.ndim != 2:
+            reason = f"the weight has {weight.ndim} dimensions"
+        elif any(weight.shape[0] != h.num_embeddings_per_partition for h in heads):
+            # The projection cuts its output to the head's partition width,
+            # which a head filled with another shape (a replicated draft head
+            # holding the full vocabulary) does not match.
+            reason = "the weight's rows are not the head's partition width"
+        elif holders[key] != head_paths.get(key, 0):
+            reason = "the weight is tied to a module that is not an LM head"
+        elif not all(lm_head_top1.is_plain_projection(p) for p in processors):
+            reason = "a logits processor is not a plain projection"
+        elif weight.device.type == "tpu" and not _row_major_by_default(
+            weight.dtype, (weight.shape[1], padded_width(weight.shape[0]))
+        ):
+            # The kernel and the compiled programs read the stored [hidden,
+            # n_pad] as row-major; another default layout would be copied.
+            reason = "[hidden, n_pad] is not row-major in its default layout"
+        if reason is not None:
+            logger.warning("LM head kept [shard, hidden]: %s", reason)
+            continue
+        shard, hidden = weight.shape
+        host = torch.zeros((hidden, padded_width(shard)), dtype=weight.dtype)
+        host[:, :shard] = weight.data.cpu().t()
+        device = weight.device
+        for head in heads:
+            head.register_parameter("weight", None)
+        del weight
+        new = torch.nn.Parameter(host.to(device), requires_grad=False)
+        for head in heads:
+            head.weight = new
+            head.quant_method = lm_head_top1.HiddenMajorLMHeadMethod()
+        changed += 1
+        logger.info(
+            "LM head stored hidden-major %s (%d head modules)",
+            tuple(host.shape),
+            len(heads),
+        )
+    return changed
 
 
 def _install_entry_layout_pin() -> None:

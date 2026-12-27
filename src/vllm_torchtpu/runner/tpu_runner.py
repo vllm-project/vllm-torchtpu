@@ -88,6 +88,10 @@ from vllm.v1.outputs import (
 )
 
 from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
+from vllm_torchtpu.additional_config_flags import (
+    LM_HEAD_HIDDEN_MAJOR_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
@@ -7047,6 +7051,18 @@ class TPUModelRunner(GPUModelRunner):
                         dtype=torch.float32,
                         device=self.device,
                     )
+
+        if (
+            self._pp_is_last
+            and not self.is_pooling_model
+            and additional_config_bool(self.vllm_config, LM_HEAD_HIDDEN_MAJOR_KEY)
+        ):
+            # After the drafter loads, so a draft head sharing the target's
+            # weight is relayouted with it.
+            runner_utils.relayout_lm_heads(
+                self.model,
+                self._async_drafter.draft_model if self._is_async_drafter else None,
+            )
 
         if rope_in_graph_flag.in_graph_enabled(self.vllm_config):
             # After any draft loads, so the sweep also covers the draft model.
