@@ -85,6 +85,13 @@ def _on(name, default):
     return os.environ.get(name, default) == "1"
 
 
+def _sc(name):
+    """MKB_KA_SCOPES=1 (profiling): a named scope = a Mosaic trace region under libtpu
+    --xla_enable_custom_call_region_trace=true; same code and bits otherwise."""
+    import contextlib
+    return jax.named_scope(name) if os.environ.get("MKB_KA_SCOPES", "") == "1" else contextlib.nullcontext()
+
+
 def _listed(x):
     return isinstance(x, (list, tuple))
 
@@ -379,7 +386,10 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
                     held = bufs[14:]  # bar: the stage's peer-written scratch (REMOTE_SCRATCH order)
                 (q_v, k_v, v_v, iq_v, ik_v, kg_v, vg_v, iqg_v, kw_v, vw_v, scores_v, cand_v, qrot_v, attn_v) = bufs[:14]
                 # 1. qk_norm_rope
-                stage.run(rope, [qkv_v, cs_v, qt_v, pa_v, fa_v], [q_v, k_v, v_v, iq_v, ik_v], ())
+                with _sc("mk_w01_rope"):
+                    stage.run(rope, [qkv_v, cs_v, qt_v, pa_v, fa_v], [q_v, k_v, v_v, iq_v, ik_v], ())
+                sc_g = _sc("mk_w02_gather_qrot")
+                sc_g.__enter__()
                 # 2. K / V / index q gather over the lane (copies in flight under the q rotation); with pre "bar"
                 # this round is also the DCP 4 stage's entry round (its peer-written scratch is `held`, live now)
                 if not nobar:
@@ -394,12 +404,14 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
                     dcp4_stage.start_q(dr_s[0], qrot_v, q_all_h, ssem_h, rsem_h, axis=axis, dcp=dcp,
                                        interpret=interpret, local=stage_local)
                 gather_wait()
+                sc_g.__exit__(None, None, None)
                 # 3. fp4 KV / index write (write-through)
-                for hh in range(gh):
-                    kw_v[:, hh * d:(hh + 1) * d] = kg_v[hh]
-                    vw_v[:, hh * d:(hh + 1) * d] = vg_v[hh]
-                stage.run(wp["kern"], [kw_v, vw_v, ik_v, kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r], wp["scratch"],
-                          lead=tuple(runs_s))
+                with _sc("mk_w03_write"):
+                    for hh in range(gh):
+                        kw_v[:, hh * d:(hh + 1) * d] = kg_v[hh]
+                        vw_v[:, hh * d:(hh + 1) * d] = vg_v[hh]
+                    stage.run(wp["kern"], [kw_v, vw_v, ik_v, kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r], wp["scratch"],
+                              lead=tuple(runs_s))
 
                 # 4. - 6. q rows, indexer (resident scores) and the folded rows' score-row gather
                 def idx_region(qrows_v, out_v, *scr):
@@ -411,14 +423,16 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
                         scores_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]
                         return carry
                     lax.fori_loop(0, nrows, row, 0)
-                pl.run_scoped(idx_region, qrows_shape, idx_out, *idx_scratch)
+                with _sc("mk_w06_indexer"):
+                    pl.run_scoped(idx_region, qrows_shape, idx_out, *idx_scratch)
 
                 # 7. slot candidates, then the packed [T, G 2 topk]
                 def cand_region(packed_v):
                     stage.run(cp["kern"], [cpos_v, scores_v], [packed_v], cp["scratch"], lead=(dr_s,))
                     for hh in range(gh):
                         cand_v[:, hh * 2 * topk:(hh + 1) * 2 * topk] = packed_v[pl.ds(hh * t, t), :]
-                pl.run_scoped(cand_region, pltpu.VMEM((nrows, 2 * topk), F32))
+                with _sc("mk_w08_candidates"):
+                    pl.run_scoped(cand_region, pltpu.VMEM((nrows, 2 * topk), F32))
 
                 # 9. the DCP 4 stage
                 kern = functools.partial(sp.kern, barrier_sem=bar.at[1])
@@ -426,17 +440,19 @@ def ws_dcp4_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s,
                 def stage_region(lse_v, bufs=None):
                     stage.run(kern, [qrot_v, cand_v, lp_v, ll_v, base_v, atab, kv_r, sc_r, had_v],
                               [attn_v, aparts_v, lse_v], stage_scratch(sp, held), lead=(dr_s,), bufs=bufs)
-                if interpret:
-                    stage_region(stage_bufs[0], stage_bufs[1:])
-                else:
-                    pl.run_scoped(stage_region, lse_shape)
+                with _sc("mk_w12_stage"):
+                    if interpret:
+                        stage_region(stage_bufs[0], stage_bufs[1:])
+                    else:
+                        pl.run_scoped(stage_region, lse_shape)
                 # 10. o_proj (o_w / o_s started one layer ahead), then the next layer's DMAs (under the MoE block)
-                pfl[0].wait()
-                pfl[1].wait()
-                if oform == "split_bf16":
-                    xa_r[...] = oproj_stage.oproj_split(attn_v[...], ow_l[...], os_l[...], scale="pow2")
-                else:
-                    e4m3_dot._widen_kernel(attn_v, ow_l, _Row(os_l), xa_r)
+                with _sc("mk_w13_oproj"):
+                    pfl[0].wait()
+                    pfl[1].wait()
+                    if oform == "split_bf16":
+                        xa_r[...] = oproj_stage.oproj_split(attn_v[...], ow_l[...], os_l[...], scale="pow2")
+                    else:
+                        e4m3_dot._widen_kernel(attn_v, ow_l, _Row(os_l), xa_r)
                 if not borrow:
                     next_ow()
 

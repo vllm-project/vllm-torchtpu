@@ -520,6 +520,8 @@ def run(text: str, extra=(), layers: int = 12, trace: bool = False, aot: bool = 
     if tpu_aot:
         # the served LIBTPU_INIT_ARGS (recipe default + the dry file's LIBTPU_EXTRA_ARGS), before libtpu loads
         os.environ["LIBTPU_INIT_ARGS"] = served_libtpu_args(text, env, a)
+        if os.environ.get("ARM_FIXTURE_LIBTPU_EXTRA"):  # e.g. LLO dumps (--xla_jf_dump_to=... --xla_jf_dump_llo_text)
+            os.environ["LIBTPU_INIT_ARGS"] += " " + os.environ["ARM_FIXTURE_LIBTPU_EXTRA"]
         os.environ["ALLOW_MULTIPLE_LIBTPU_LOAD"] = "1"
         print(f"[arm_fixture] aot: LIBTPU_INIT_ARGS={os.environ['LIBTPU_INIT_ARGS']}", flush=True)
         install_op_recorders()
