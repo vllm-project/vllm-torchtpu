@@ -35,12 +35,13 @@ deep in a very long prompt so the kernel never overruns its SMEM. The
 limits arrive after the engine core has built its executor and scheduler;
 until then chunks are cut by token count alone.
 
-With ``TPU_PP_WARM_FIRST`` the head of the waiting queue is ordered before
-each step by uncached prompt tokens, fewest first, aged by the time each
-request has waited (``_order_waiting``), so a warm request is admitted ahead
-of a cold one that arrived shortly before it. Running requests keep their
-order. ``TPU_PP_WARM_FIRST_TIER`` also counts the tokens the offload
-connector's host pool holds as cached.
+When ``--cache-aware-admission-window`` is set (with FCFS and prefix caching
+enabled), ``_reorder_waiting_by_cached_prefix`` orders plain waiting requests
+in the window by fewest uncached prompt tokens aged by wait time
+(``TPU_PP_WARM_FIRST_AGING``) once KV cache usage reaches
+``--cache-aware-admission-threshold``. With
+``additional_config["paw_connector_warmth"]`` enabled, host-tier hits reported
+by an ``ExternalPrefixProbe`` KV connector also count as cached.
 """
 
 import math
@@ -173,7 +174,7 @@ class TpuPipelineChunkScheduler(Scheduler):
                 f"TPU_PP_WARM_FIRST_AGING must be finite and >= 0, got {aging}"
             )
         self._warm_first_aging = aging
-        window = int(getattr(self, "cache_aware_window", 0) or 0)
+        window = int(self.cache_aware_window or 0)
         self._tier = (
             find_external_prefix_probe(self.connector) if connector_warmth else None
         )
@@ -196,7 +197,7 @@ class TpuPipelineChunkScheduler(Scheduler):
                 "Pipeline chunk scheduler: warm-first admission "
                 "(window %d, threshold %g, aging %g tokens/s, host tier %s)",
                 window,
-                float(getattr(self, "cache_aware_threshold", 0.0)),
+                float(self.cache_aware_threshold),
                 aging,
                 "counted" if self._tier is not None else "not counted",
             )
@@ -231,7 +232,7 @@ class TpuPipelineChunkScheduler(Scheduler):
     def _order_waiting(self, now: float, now_mono: float | None = None) -> None:
         """Reorder plain waiting slots in ``cache_aware_window`` by aged warmth."""
         queue = self.waiting
-        window_size = int(getattr(self, "cache_aware_window", 0) or 0)
+        window_size = int(self.cache_aware_window or 0)
         if (
             window_size <= 0
             or self.policy != SchedulingPolicy.FCFS

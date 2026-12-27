@@ -17,40 +17,21 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-import torch
-from vllm.config import (
-    CacheConfig,
-    DeviceConfig,
-    ModelConfig,
-    ParallelConfig,
-    SchedulerConfig,
-    VllmConfig,
-)
-from vllm.sampling_params import SamplingParams
-from vllm.utils.hashing import sha256
-from vllm.v1.core.kv_cache_utils import (
-    get_request_block_hasher,
-    init_none_hash,
-)
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-)
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.request import Request, RequestStatus
-from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.request import RequestStatus
 
+from tests.scheduler_test_utils import (
+    _build_real_scheduler,
+    _local_model_config,
+    _make_real_request,
+)
 from vllm_torchtpu.core import pp_chunk_scheduler
 from vllm_torchtpu.core.pp_chunk_scheduler import TpuPipelineChunkScheduler
 
 # Prompt tokens a second an 8-stage pipeline prefill clears.
 PREFILL_RATE = 97_000.0
 _DEFAULT_WINDOW = 128
-_MODEL = "facebook/opt-125m"
-_BLOCK_SIZE = 16
 
 
 class _Cache:
@@ -486,104 +467,19 @@ def test_prefix_warmth_lookup_failure_treats_requests_as_cold():
 
 
 @pytest.fixture(scope="module")
-def _real_model_config():
-    return ModelConfig(model=_MODEL, dtype="float16", seed=42, max_model_len=2048)
+def _real_model_config(tmp_path_factory: pytest.TempPathFactory):
+    return _local_model_config(tmp_path_factory)
 
 
-def _build_real_scheduler(
-    model_config: ModelConfig,
-    *,
-    num_blocks: int = 32,
-    max_num_seqs: int = 1,
-    max_num_batched_tokens: int = 128,
-    cache_aware_admission_window: int = 16,
-    cache_aware_admission_threshold: float = 0.0,
-    additional_config: dict | None = None,
-):
-    vllm_config = VllmConfig(
-        scheduler_config=SchedulerConfig(
-            max_num_seqs=max_num_seqs,
-            max_num_batched_tokens=max_num_batched_tokens,
-            max_model_len=2048,
-            enable_chunked_prefill=True,
-            is_encoder_decoder=False,
-            watermark=0.0,
-            async_scheduling=False,
-            policy="fcfs",
-            cache_aware_admission_window=cache_aware_admission_window,
-            cache_aware_admission_threshold=cache_aware_admission_threshold,
-        ),
-        model_config=model_config,
-        cache_config=CacheConfig(
-            block_size=_BLOCK_SIZE,
-            gpu_memory_utilization=0.9,
-            cache_dtype="auto",
-            enable_prefix_caching=True,
-        ),
-        parallel_config=ParallelConfig(),
-        device_config=DeviceConfig(device="cpu"),
-        additional_config=additional_config or {},
+def _seed_prefix_cache(scheduler, shared_prefix, hasher) -> None:
+    seed = _make_real_request(
+        "seed",
+        len(shared_prefix),
+        hasher,
+        shared_prefix=shared_prefix,
+        max_tokens=1,
+        arrival_time=0.0,
     )
-    groups = [
-        KVCacheGroupSpec(
-            ["layer0"],
-            FullAttentionSpec(
-                block_size=_BLOCK_SIZE,
-                num_kv_heads=1,
-                head_size=64,
-                dtype=torch.float16,
-            ),
-        )
-    ]
-    kv_cache_config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[],
-        kv_cache_groups=groups,
-    )
-    vllm_config.cache_config.num_gpu_blocks = num_blocks
-    register_all_kvcache_specs(vllm_config)
-    scheduler = TpuPipelineChunkScheduler(
-        vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
-        structured_output_manager=StructuredOutputManager(vllm_config),
-        block_size=_BLOCK_SIZE,
-    )
-    init_none_hash(sha256)
-    hasher = get_request_block_hasher(_BLOCK_SIZE, sha256)
-    return scheduler, hasher
-
-
-def _make_real_request(
-    req_id: str, prompt: list[int], hasher, *, arrival_time: float
-) -> Request:
-    params = SamplingParams(max_tokens=1, ignore_eos=True)
-    params.update_from_generation_config({}, 2)
-    req = Request(
-        req_id,
-        prompt,
-        params,
-        None,
-        block_hasher=hasher,
-        arrival_time=arrival_time,
-    )
-    return req
-
-
-def test_real_scheduler_uses_aged_override_once_with_cache_aware_window(
-    _real_model_config, monkeypatch
-):
-    monkeypatch.setenv("TPU_PP_WARM_FIRST_AGING", "10.0")
-    scheduler, hasher = _build_real_scheduler(
-        _real_model_config,
-        max_num_seqs=1,
-        max_num_batched_tokens=128,
-        cache_aware_admission_window=16,
-        cache_aware_admission_threshold=0.0,
-    )
-    # Seed the prefix cache with a 48-token prompt and finish it so its blocks
-    # remain cached in the local prefix cache.
-    shared_prompt = list(range(100, 148))
-    seed = _make_real_request("seed", shared_prompt, hasher, arrival_time=0.0)
     scheduler.add_request(seed)
     out = scheduler.schedule()
     assert list(out.num_scheduled_tokens) == ["seed"]
@@ -598,22 +494,83 @@ def test_real_scheduler_uses_aged_override_once_with_cache_aware_window(
         ),
     )
 
-    # An aged cold request (48 uncached tokens, arrived at t=0) vs a freshly
-    # arrived cached request (1 uncached token, arrived at t=100). At aging=10
-    # tokens/s the cold request's bound is 4.8s, so it must stay ahead of the
-    # cached request (a base _reorder_waiting_by_cached_prefix pass would have
-    # wrongly promoted the cached request ahead of it).
-    cold = _make_real_request(
-        "cold_aged", list(range(500, 548)), hasher, arrival_time=0.0
-    )
-    warm = _make_real_request("warm_new", shared_prompt, hasher, arrival_time=100.0)
-    scheduler.add_request(cold)
-    scheduler.add_request(warm)
 
+def test_real_scheduler_uses_aged_override_once_with_cache_aware_window(
+    _real_model_config, monkeypatch
+):
+    monkeypatch.setenv("TPU_PP_WARM_FIRST_AGING", "10.0")
+    shared_prompt = list(range(100, 148))
+
+    # Case 1: unaged — warm_new arrives shortly after cold_fresh (within the
+    # aging bound) and must be promoted ahead of cold_fresh on the real
+    # scheduler. With block_size=16 and a 48-token prompt,
+    # get_max_cache_hit_length() == 47 gives a 32-token hit (16 uncached).
+    sched_promote, hasher = _build_real_scheduler(
+        _real_model_config,
+        scheduler_cls=TpuPipelineChunkScheduler,
+        max_num_seqs=1,
+        max_num_batched_tokens=128,
+        async_scheduling=False,
+        cache_aware_admission_window=16,
+        cache_aware_admission_threshold=0.0,
+    )
+    _seed_prefix_cache(sched_promote, shared_prompt, hasher)
+    cold_fresh = _make_real_request(
+        "cold_fresh", 48, hasher, seed=5, max_tokens=1, arrival_time=0.0
+    )
+    warm_promote = _make_real_request(
+        "warm_new",
+        48,
+        hasher,
+        shared_prefix=shared_prompt,
+        max_tokens=1,
+        arrival_time=0.5,
+    )
+    sched_promote.add_request(cold_fresh)
+    sched_promote.add_request(warm_promote)
+    with (
+        patch.object(pp_chunk_scheduler.time, "time", return_value=0.5),
+        patch.object(pp_chunk_scheduler.time, "monotonic", return_value=0.5),
+    ):
+        step_promote = sched_promote.schedule()
+    assert not sched_promote._paw_scoring_broken
+    assert sched_promote._uncached["warm_new"][0] < len(shared_prompt)
+    assert list(step_promote.num_scheduled_tokens) == ["warm_new"]
+    assert sched_promote._wf_sorts == 1
+
+    # Case 2: aged — cold_aged (48 uncached, t=0) vs warm_new (16 uncached,
+    # t=100). At aging=10 tokens/s, cold_aged's bound is 3.2s, so it must stay
+    # ahead of warm_new (a base _reorder_waiting_by_cached_prefix pass would
+    # have wrongly promoted warm_new ahead of it).
+    sched_aged, hasher_aged = _build_real_scheduler(
+        _real_model_config,
+        scheduler_cls=TpuPipelineChunkScheduler,
+        max_num_seqs=1,
+        max_num_batched_tokens=128,
+        async_scheduling=False,
+        cache_aware_admission_window=16,
+        cache_aware_admission_threshold=0.0,
+    )
+    _seed_prefix_cache(sched_aged, shared_prompt, hasher_aged)
+    cold_aged = _make_real_request(
+        "cold_aged", 48, hasher_aged, seed=5, max_tokens=1, arrival_time=0.0
+    )
+    warm_late = _make_real_request(
+        "warm_new",
+        48,
+        hasher_aged,
+        shared_prefix=shared_prompt,
+        max_tokens=1,
+        arrival_time=100.0,
+    )
+    sched_aged.add_request(cold_aged)
+    sched_aged.add_request(warm_late)
     with (
         patch.object(pp_chunk_scheduler.time, "time", return_value=100.0),
         patch.object(pp_chunk_scheduler.time, "monotonic", return_value=100.0),
     ):
-        step = scheduler.schedule()
-    assert list(step.num_scheduled_tokens) == ["cold_aged"]
-    assert scheduler._wf_sorts == 1
+        step_aged = sched_aged.schedule()
+    assert not sched_aged._paw_scoring_broken
+    assert sched_aged._uncached["warm_new"][0] < len(shared_prompt)
+    assert list(step_aged.num_scheduled_tokens) == ["cold_aged"]
+    assert sched_aged._wf_sorts == 1

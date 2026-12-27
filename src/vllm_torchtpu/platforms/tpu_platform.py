@@ -2055,9 +2055,7 @@ def _configure_pipeline_chunks(vllm_config: VllmConfig) -> None:
     dynamic_chunks = bool(
         envs.TPU_PP_LONE_PROMPT_CHUNKS or envs.TPU_PP_EQUAL_COST_CHUNKS
     )
-    warm_first = (
-        int(getattr(scheduler_config, "cache_aware_admission_window", 0) or 0) > 0
-    )
+    warm_first = int(scheduler_config.cache_aware_admission_window or 0) > 0
     if not (dynamic_chunks or warm_first):
         return
     if scheduler_config.scheduler_cls not in (None, SCHEDULER_CLS):
