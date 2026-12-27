@@ -908,7 +908,7 @@ def test_chip_presum_returns_every_pick_once(skew):
     H = 8
     out = rng.standard_normal((T, K, H))  # each pick's FFN row
     contrib = {}  # (shard, contrib row) -> the pick committed there
-    lists, slabs, sent_by_visit, waits = {}, {}, {}, {}
+    lists, slabs, sent_by_visit, waits, relay_sends = {}, {}, {}, {}, {}
     for me in range(ep):
         local = blocks[me * t_local * K // block : (me + 1) * t_local * K // block]
         gathered = host.GatheredPairs(
@@ -924,6 +924,7 @@ def test_chip_presum_returns_every_pick_once(skew):
             me,
             gathered=gathered,
             absorbed=jnp.asarray(absorbed.reshape(-1, block)),
+            relayed=relayed,
             e_total=e_total,
             ep=ep,
             t_local=t_local,
@@ -964,7 +965,7 @@ def test_chip_presum_returns_every_pick_once(skew):
         )
         for got, want in zip(scattered, tables):
             np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-        words, ratios, rwords, rtok = map(np.asarray, tables)
+        words, ratios, rwords, rlen = map(np.asarray, tables)
         counts = np.asarray(counts)
         slab = slabs[me] = np.asarray(slab_rows).reshape(T, K)
         rows_np, slab_base, contrib_off = map(
@@ -996,7 +997,18 @@ def test_chip_presum_returns_every_pick_once(skew):
         waits[me] = counts[2 + g_local :]
         for i, (_, row, t, k) in enumerate(sends):
             assert rwords.view(np.uint32)[i] == row | (crow[t, k] << 16)
-            assert rtok[i] == t
+        relay_sends[me] = [(t, k) for _, _, t, k in sends]
+        # A run's relays sit together at its end, so each entry's stretch
+        # length is how many of them follow it there: adjacent entries,
+        # adjacent slab and contrib rows, one DMA.
+        for i, (_, _, t, k) in enumerate(sends):
+            pick = mine & (ids == ids[t, k]) & (owner[:, None] == owner[t])
+            assert slab[pick & rel].min() > slab[pick & ~rel].max(initial=-1)
+            later = (slab[pick] >= slab[t, k]).sum()
+            assert rlen[i] == later == (slab[pick & rel] >= slab[t, k]).sum()
+            for j in range(i, i + later):
+                tj, kj = sends[j][2:]
+                assert crow[tj, kj] - crow[t, k] == slab[tj, kj] - slab[t, k] == j - i
         lists[me] = (words.view(np.uint32)[: counts[0]], ratios[: counts[0]])
         # The list runs in tile order: absorbers by visit, then slab row.
         a_rows = lists[me][0] & 0xFFFF
@@ -1038,8 +1050,7 @@ def test_chip_presum_returns_every_pick_once(skew):
                 if (src >= relay_base) != (stage == "relay"):
                     continue
                 if src >= relay_base:
-                    t = src - relay_base
-                    (k,) = np.nonzero(rel[t] & (ids[t] // g_local == me ^ 1))[0]
+                    t, k = relay_sends[me ^ 1][src - relay_base]
                 else:
                     t, k = contrib[me, int(src)]
                 kb = absorber[t, k]
