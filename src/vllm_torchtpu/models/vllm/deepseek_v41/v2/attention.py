@@ -557,6 +557,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
     use_fp8_ds_mla_layout = False
     _ced_decoder = False
     _ced_global_from_encoder = False
+    _pin_indexer_weights_hbm = False
     _sp_sharded_input = False
     _q_projection_rope_op: Any = None
     # TP1 FP8-KV layers run the fused Q-A/KV, Q-B and compressor kernels.
@@ -686,7 +687,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             qr, kv = self._qa_kv_norm_rope(hidden_states, positions)
             qr_scale = kv_score = None
             indexer_weights = (
-                _value(self.indexer.weights_proj(hidden_states))
+                self._project_indexer_weights(hidden_states)
                 if self.indexer is not None and not self._all_indices_fit
                 else None
             )
@@ -742,11 +743,37 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             else None
         )
         index_weights = (
-            _value(self.indexer.weights_proj(hidden_states))
+            self._project_indexer_weights(hidden_states)
             if self.indexer is not None and not self._all_indices_fit
             else None
         )
         return qr_kv, kv_score, index_weights
+
+    def _project_indexer_weights(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Keep prefill weights_proj weight in HBM on armed encoder layers."""
+        proj = self.indexer.weights_proj
+        w = getattr(proj, "weight", None)
+        if (
+            self._csa2
+            and self._fp8_kv
+            and self._pin_indexer_weights_hbm
+            and get_tensor_model_parallel_world_size() == 1
+            and hidden_states.shape[0] >= 512
+            and hidden_states.shape[0] % 512 == 0
+            and getattr(proj, "bias", None) is None
+            and getattr(proj, "weight_scale", None) is None
+            and w is not None
+            and isinstance(w, torch.Tensor)
+            and w.ndim == 2
+            and w.shape[0] % 8 == 0
+            and w.shape[1] % 128 == 0
+        ):
+            weight = torch.ops.pallas.dsv41_packed_fp8_color_input_hbm(w)
+            if weight.shape[1] == hidden_states.shape[-1]:
+                return F.linear(hidden_states, weight)
+            if weight.shape[0] == hidden_states.shape[-1]:
+                return torch.matmul(hidden_states, weight)
+        return _value(proj(hidden_states))
 
     @property
     def _all_indices_fit(self):

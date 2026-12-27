@@ -330,3 +330,119 @@ def test_output_projection_export_preserves_dynamic_tokens(projection_ops):
         Projection(), inputs, dynamic_shapes=({0: tokens}, None, None, None, None)
     )
     assert exported.range_constraints
+
+
+@pytest.mark.cpu_test
+def test_prefill_tile_and_window_keeps_decode_unchanged():
+    """Decode keeps (352, 1024); prefill uses 512-row tiles with 512-col window."""
+    from vllm_torchtpu.kernels.deepseek_v41 import output_projection as fo
+
+    for decode_t in (1, 128, 288, 352):
+        assert fo._prefill_tile_and_window(decode_t) == (fo.MAX_TILE, fo.WINDOW)
+    for prefill_t in (416, 1024, 2048):
+        assert fo._prefill_tile_and_window(prefill_t) == (512, 512)
+    assert fo.token_tiles(416, 512) == (0, 0, 416)
+    assert fo.token_tiles(512, 512) == (0, 0, 512)
+    assert fo.token_tiles(513, 512) == (1, 288, 225)
+    assert fo.token_tiles(1024, 512) == (2, 512, 0)
+    assert fo.token_tiles(1025, 512) == (2, 352, 321)
+    assert fo.token_tiles(2048, 512) == (4, 512, 0)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "row_start,row_count",
+    # Empty; between one and two tiles; unaligned; negative; past the end.
+    [(0, 0), (0, 384), (16, 256), (-32, 256), (64, 512)],
+)
+def test_fused_output_projection_rejects_bad_slices(monkeypatch, row_start, row_count):
+    """Exact admission rejects invalid row_start/row_count before lowering."""
+    from vllm_torchtpu.kernels.deepseek_v41 import output_projection as fo
+
+    monkeypatch.setattr(fo, "get_tpu_version", lambda: 7)
+    x = jax.ShapeDtypeStruct((512, 64, 512), jnp.bfloat16)
+    wa = jax.ShapeDtypeStruct((4096, 8192), jnp.float8_e4m3fn)
+    sa = jax.ShapeDtypeStruct((8192,), jnp.float32)
+    wb = jax.ShapeDtypeStruct((8192, 5120), jnp.float8_e4m3fn)
+    sb = jax.ShapeDtypeStruct((5120,), jnp.float32)
+    with pytest.raises(ValueError, match="row_start|row_count"):
+        jax.eval_shape(
+            lambda *a: fo.fused_output_projection(
+                *a, row_start=row_start, row_count=row_count
+            ),
+            x,
+            wa,
+            sa,
+            wb,
+            sb,
+        )
+
+
+@pytest.mark.parametrize(
+    "tokens,pattern",
+    [
+        (352, "random"),
+        (416, "random"),
+        (416, "zero"),
+        (1000, "mixed"),
+        (2048, "random"),
+        (2048, "mixed"),
+    ],
+)
+def test_fused_output_projection_prefill_is_bitwise_equal(tokens, pattern):
+    """Fused output projection matches the two-kernel chain bitwise on v7 prefill."""
+    if ob.get_tpu_version() != 7:
+        pytest.skip("Fused output projection is qualified on TPU v7")
+    from vllm_torchtpu.kernels.deepseek_v41 import output_projection as fo
+    from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
+
+    rng = np.random.default_rng(4919)
+    act = rng.standard_normal((tokens, 64, 512)).astype(np.float32)
+    if pattern == "zero":
+        act.fill(0.0)
+    elif pattern == "mixed":
+        act[:32] = 0.0
+        act[32:96] *= 0.0001
+        act[96:192] *= 100.0
+    x = jnp.asarray(act, jnp.bfloat16)
+    wa = jnp.asarray(rng.standard_normal((4096, 8192)), jnp.float8_e4m3fn)
+    sa = jnp.asarray(rng.uniform(0.005, 0.03, (8192,)), jnp.float32)
+    wb = jnp.asarray(rng.standard_normal((8192, 5120)), jnp.float8_e4m3fn)
+    sb = jnp.asarray(rng.uniform(0.005, 0.03, (5120,)), jnp.float32)
+
+    ref = jax.jit(
+        lambda a, b, c, d, e: xla_quantized_matmul(_reference_a(a, b, c), d, e)
+    )(x, wa, sa, wb, sb)
+    got = fo.fused_output_projection(x, wa, sa, wb, sb)[:tokens]
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint16), np.asarray(ref).view(np.uint16)
+    )
+
+
+@pytest.mark.parametrize("row_count,rest", [(544, 256), (416, 416), (640, 0)])
+def test_fused_output_projection_slice_matches_full(row_count, rest):
+    """A slice at a nonzero row_start matches the full call's rows bitwise.
+
+    544 rows run a 288-row tile and a 256-row remainder, 416 one static tile,
+    640 two equal tiles."""
+    if ob.get_tpu_version() != 7:
+        pytest.skip("Fused output projection is qualified on TPU v7")
+    from vllm_torchtpu.kernels.deepseek_v41 import output_projection as fo
+
+    rng = np.random.default_rng(4921)
+    x = jnp.asarray(rng.standard_normal((1024, 64, 512)), jnp.bfloat16)
+    wa = jnp.asarray(rng.standard_normal((4096, 8192)), jnp.float8_e4m3fn)
+    sa = jnp.asarray(rng.uniform(0.005, 0.03, (8192,)), jnp.float32)
+    wb = jnp.asarray(rng.standard_normal((8192, 5120)), jnp.float8_e4m3fn)
+    sb = jnp.asarray(rng.uniform(0.005, 0.03, (5120,)), jnp.float32)
+
+    full = fo.fused_output_projection(x, wa, sa, wb, sb)
+    assert fo.token_tiles(row_count, fo.PREFILL_MAX_TILE)[2] == rest
+    row_start = 64
+    sliced = fo.fused_output_projection(
+        x, wa, sa, wb, sb, row_start=row_start, row_count=row_count
+    )[:row_count]
+    np.testing.assert_array_equal(
+        np.asarray(sliced).view(np.uint16),
+        np.asarray(full[row_start : row_start + row_count]).view(np.uint16),
+    )

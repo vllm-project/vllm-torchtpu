@@ -37,6 +37,12 @@ INPUT_SLOTS: dict[tuple[pltpu.ChipVersion, int, int, int, int], int] = {
 INPUT_SLOTS_MIN_ROWS: dict[tuple[pltpu.ChipVersion, int, int, int, int], int] = {
     (pltpu.ChipVersion.TPU_7X, 128, 5120, 2560, 512): 49664,
 }
+# Dense FP4 buckets (several tiles per expert) that take the tile-height
+# ladder. Each rung is one more copy of the FFN body in the program, so a shape
+# joins only once it is timed. DeepSeek-V4.1 prefill on v7x is the only one yet.
+DENSE_HEIGHT_LADDER: frozenset[tuple[pltpu.ChipVersion, int, int, int, int]] = (
+    frozenset({(pltpu.ChipVersion.TPU_7X, 128, 5120, 2560, 512)})
+)
 INPUT_LAYOUT_ROWS: dict[tuple[pltpu.ChipVersion, int, int, int, int], int] = {
     (pltpu.ChipVersion.TPU_7X, 128, 5120, 2560, 512): 32,
 }
