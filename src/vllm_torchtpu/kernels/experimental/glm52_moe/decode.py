@@ -25,6 +25,25 @@ from vllm_torchtpu.kernels.fused_moe.v2.layer import _relabel_expert_ids_to_mesh
 from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import TokenReplicaLayout
 
 
+def _decode_block_config(local_rows: int) -> FusedMoEBlockConfig:
+    if local_rows == 8:
+        # MTP loop steps (T=16 across TP2 -> 8 distinct rows/EP rank, avg 8
+        # tokens/expert across EP32): btc=bts=32 fits skewed experts in a single
+        # pass while keeping bt=8 and num_bf=2 full cross-expert weight prefetch.
+        return FusedMoEBlockConfig(bt=8, bf=1024, btc=32, bse=512, bts=32)
+    if local_rows == 16:
+        # Verify bucket T=32 across TP2 -> 16 distinct rows/EP rank (avg 16
+        # tokens/expert across EP32): bt=16 does not retain weights across bts
+        # tiles, so btc=bts=56 covers skewed experts in a single pass while
+        # staying within the 64 MiB VMEM budget.
+        return FusedMoEBlockConfig(bt=16, bf=1024, btc=56, bse=512, bts=56)
+    if local_rows == 24:
+        return FusedMoEBlockConfig(bt=24, bf=1024, btc=40, bse=512, bts=40)
+    raise ValueError(
+        f"Unsupported glm52_moe.decode local_rows={local_rows}; expected 8, 16, or 24."
+    )
+
+
 def decode(
     x,
     w13,
@@ -71,13 +90,7 @@ def decode(
 
     rows, weights, ids = prepare(x, logits, rank, bias)
     gate_s, up_s = jnp.split(s13.astype(jnp.float32)[:, None, None, :], 2, axis=-1)
-    if layout.local_rows == 8:
-        # MTP loop steps (T=16 across TP2 -> 8 distinct rows/EP rank, avg 8
-        # tokens/expert across EP32): btc=bts=32 fits skewed experts in a single
-        # pass while keeping bt=8 and num_bf=2 full cross-expert weight prefetch.
-        block_config = FusedMoEBlockConfig(bt=8, bf=1024, btc=32, bse=512, bts=32)
-    else:
-        block_config = FusedMoEBlockConfig(bt=24, bf=1024, btc=40, bse=512, bts=40)
+    block_config = _decode_block_config(layout.local_rows)
     out = fused_ep_moe_v2(
         mesh,
         rows,
