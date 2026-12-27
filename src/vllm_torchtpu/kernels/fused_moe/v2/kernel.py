@@ -999,6 +999,8 @@ def _build_fused_ep_moe_kernel(
     # (`tile_body`), a barrier the streamed body already has, rather than at
     # tile t + 1's head: by then the commit has long landed, and the wire
     # gets the rows most of a tile sooner. Only a streamed body has that wait.
+    # (With deferred visit drains the call's first tile goes out behind its
+    # own commit instead.)
     pushes_mid_tile = not push_from_vmem and streams_weights
     presum_chunk = host.PRESUM_ROWS_PER_CHUNK
     # An absorber adds at most its token's other picks: a tile's list entries.
@@ -2510,14 +2512,29 @@ def _build_fused_ep_moe_kernel(
                         )
 
                 commit_tile(parity, t, tile_block_base, live_blocks)
+                held_here = live_blocks
+                if defers_visit_drain:
+                    # The call's first tile goes out behind its own commit
+                    # rather than at the next tile's down-slab wait: the wire
+                    # starts most of a tile sooner. It then holds nothing.
+                    first = tile_count == 0
+
+                    @pl.when(first)
+                    def _():
+                        wait_commits(parity, live_blocks)
+                        push_rows(e, tile_block_base, tile_block_base + live_blocks)
+                        if relays:
+                            send_relays(row_base, row_base + live_rows, visit_i)
+
+                    held_here = jnp.where(first, 0, live_blocks)
 
                 # Mid-tile pushes leave nothing pending on the other parity:
                 # its tile went out at this tile's down wait.
                 held = (0, 0) if pushes_mid_tile else carried[1:3]
                 return (
                     tile_count + 1,
-                    jnp.where(parity == 0, live_blocks, held[0]),
-                    jnp.where(parity == 1, live_blocks, held[1]),
+                    jnp.where(parity == 0, held_here, held[0]),
+                    jnp.where(parity == 1, held_here, held[1]),
                     *((e, tile_block_base) if defers_visit_drain else ()),
                     wslot,
                 )
