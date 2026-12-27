@@ -66,8 +66,9 @@ def vmem_bytes(rows: int, hidden: int, experts: int) -> int:
     """VMEM bytes of `all_reduce_tail` at these shapes: the sum and the
     exchange's slots, the outputs' staging and the weights."""
     return (
-        _padded(rows, hidden, 2)  # the sum, then the residual
+        _padded(rows, hidden, 2)  # the sum
         + staged_tp32.all_reduce_slot_bytes((rows, hidden), jnp.bfloat16)
+        + _padded(rows, hidden, 2)  # the residual, then residual + sum
         + _padded(rows, hidden, 2)  # normalized rows
         + _padded(rows, experts, 2)  # logits
         + _padded(rows, _LANES, 2)  # shared gate
@@ -90,13 +91,13 @@ def fits(rows: int, hidden: int, experts: int) -> bool:
     )
 
 
-def _residual_norm(res_out, normed, weight, eps: float, strips=None):
-    """res_out (the sum) + normed (the residual, until overwritten) rounded to
-    bf16 into res_out, and its RMS norm times (weight + 1) into normed. With
+def _residual_norm(summed, res_out, normed, weight, eps: float, strips=None):
+    """summed + res_out (the residual) rounded to bf16 into res_out, and its
+    RMS norm times (weight + 1) into normed; summed is only read. With
     `strips` (a traced count), only the first that many row strips: the
-    others' sums are zero, so res_out gets their residual and normed zeros
-    (padding tokens: the MoE then adds zero to their residual, which stays
-    bounded across layers)."""
+    others' sums are zero, so res_out keeps their residual and normed gets
+    zeros (padding tokens: the MoE then adds zero to their residual, which
+    stays bounded across layers)."""
     rows, hidden = res_out.shape
 
     def strip(i, carry):
@@ -105,7 +106,7 @@ def _residual_norm(res_out, normed, weight, eps: float, strips=None):
         for c0 in range(0, hidden, _NORM_COLS):
             c = pl.ds(c0, _NORM_COLS)
             new = (
-                res_out[r, c].astype(jnp.float32) + normed[r, c].astype(jnp.float32)
+                summed[r, c].astype(jnp.float32) + res_out[r, c].astype(jnp.float32)
             ).astype(res_out.dtype)
             res_out[r, c] = new
             new = new.astype(jnp.float32)
@@ -128,7 +129,6 @@ def _residual_norm(res_out, normed, weight, eps: float, strips=None):
         r = pl.ds(pl.multiple_of(i * _STRIP, _STRIP), _STRIP)
         for c0 in range(0, hidden, _NORM_COLS):
             c = pl.ds(c0, _NORM_COLS)
-            res_out[r, c] = normed[r, c]
             normed[r, c] = jnp.zeros((_STRIP, _NORM_COLS), normed.dtype)
         return carry
 
@@ -167,6 +167,7 @@ def _program(
     sg_w_hbm,
     gate_w,
     sg_w,
+    res,
     normed,
     logits,
     gate,
@@ -178,8 +179,8 @@ def _program(
     summed,
 ):
     copies = [
-        # The residual waits in `normed` until the norm overwrites it.
-        pltpu.make_async_copy(residual, normed, sems.at[0]),
+        # The residual, which the sum is then added to in place.
+        pltpu.make_async_copy(residual, res, sems.at[0]),
         pltpu.make_async_copy(sg_w_hbm, sg_w, sems.at[1]),
         pltpu.make_async_copy(gate_w_hbm, gate_w, sems.at[2]),
     ]
@@ -194,7 +195,7 @@ def _program(
         pltpu.make_async_copy(src, dst, sems.at[3 + i])
         for i, (src, dst) in enumerate(
             (
-                (summed, res_hbm),
+                (res, res_hbm),
                 (normed, normed_hbm),
                 (gate, gate_hbm),
                 (logits, logits_hbm),
@@ -203,7 +204,7 @@ def _program(
     ]
     copies[0].wait()
     _residual_norm(
-        summed, normed, weight, eps, None if live is None else live // _STRIP
+        summed, res, normed, weight, eps, None if live is None else live // _STRIP
     )
     outs[0].start()
     outs[1].start()
@@ -258,6 +259,7 @@ def all_reduce_tail(
         scratch_shapes=(
             pltpu.VMEM((hidden, experts), bf16),
             pltpu.VMEM((1, hidden), bf16),
+            pltpu.VMEM((rows, hidden), bf16),  # residual (+ sum)
             pltpu.VMEM((rows, hidden), bf16),  # normalized rows
             pltpu.VMEM((rows, experts), bf16),  # logits
             pltpu.VMEM((rows, _LANES), bf16),  # shared gate
@@ -270,6 +272,7 @@ def all_reduce_tail(
         out_specs=(hbm,) * len(out_shapes),
         program=functools.partial(_program, eps),
         vmem_limit_bytes=VMEM_LIMIT_BYTES,
+        reads_sum_only=True,
     )
     return staged_tp32.all_reduce(
         x,

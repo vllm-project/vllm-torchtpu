@@ -573,9 +573,10 @@ class Epilogue:
     the code before its first yield runs at kernel entry, beside the exchange
     (start DMAs there: the exchange moves VMEM blocks only, so HBM is idle);
     the rest runs once every lane has its sum in `summed`, which it may
-    overwrite, and returns. It resumes with the count of leading rows in the
-    lanes that hold valid rows (`all_reduce`'s valid_rows; None without), the
-    other rows' sums being zero. Outputs in HBM (`pltpu.HBM` shapes, `pl.ANY`
+    overwrite unless it says `reads_sum_only`, and returns. It resumes with
+    the count of leading rows in the lanes that hold valid rows
+    (`all_reduce`'s valid_rows; None without), the other rows' sums being
+    zero. Outputs in HBM (`pltpu.HBM` shapes, `pl.ANY`
     specs) written by the program's own DMAs spare XLA's serial copies out of
     VMEM after the kernel."""
 
@@ -586,6 +587,9 @@ class Epilogue:
     out_specs: tuple
     program: Callable
     vmem_limit_bytes: int
+    # The program only reads `summed`: it then runs before the kernel waits
+    # for its sends to complete (the sends read `summed`), not after.
+    reads_sum_only: bool = False
 
 
 def _all_reduce_kernel(row, *refs, width, stages, lanes, valid, epilogue=None):
@@ -638,20 +642,29 @@ def _all_reduce_kernel(row, *refs, width, stages, lanes, valid, epilogue=None):
             live=live[i],
         )
 
-    for i, sends in enumerate(_interleave(lane(i) for i in range(lanes))):
+    lane_sends = _interleave(lane(i) for i in range(lanes))
 
-        def wait_sends(sends=sends):
-            for copy in sends:
-                copy.wait_send()
-
-        _when(live[i], wait_sends)
-    if prog is not None:
+    def run_epilogue():
         try:
             prog.send(live_rows)
         except StopIteration:
             pass
         else:
             raise RuntimeError("an Epilogue program yields once")
+
+    # Every lane has waited its last receives once _interleave returns, so
+    # `summed` is final; its sends may still be reading it.
+    if prog is not None and epilogue.reads_sum_only:
+        run_epilogue()
+    for i, sends in enumerate(lane_sends):
+
+        def wait_sends(sends=sends):
+            for copy in sends:
+                copy.wait_send()
+
+        _when(live[i], wait_sends)
+    if prog is not None and not epilogue.reads_sum_only:
+        run_epilogue()
 
 
 def _all_reduce_lane(row, out, rcv, sems, *, width, stages, live=None):
