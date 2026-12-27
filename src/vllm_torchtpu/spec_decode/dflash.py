@@ -632,7 +632,9 @@ class DFlashProposer:
             draft_lengths = chunk.draft_lengths
             if draft_lengths is None:
                 draft_lengths = self._zero_draft_lengths(num_reqs)
-            input_ids, positions, seq_lens = self._tpu_build_dflash_inputs_next_tokens(
+            input_ids, positions, seq_lens = self._guarded_call(
+                "_tpu_build_dflash_inputs_next_tokens",
+                self._tpu_build_dflash_inputs_next_tokens,
                 next_tokens_device,
                 query_start_loc_device,
                 position_ids_device,
@@ -644,7 +646,9 @@ class DFlashProposer:
                 INVALID_TOKEN_ID,
             )
         elif device_seed is not None:
-            input_ids, positions, seq_lens = self._tpu_build_dflash_inputs_seed(
+            input_ids, positions, seq_lens = self._guarded_call(
+                "_tpu_build_dflash_inputs_seed",
+                self._tpu_build_dflash_inputs_seed,
                 device_seed,
                 query_start_loc_device,
                 position_ids_device,
@@ -763,6 +767,16 @@ class DFlashProposer:
                 draft_md_tuple,
             )
 
+    def _guarded_call(self, name: str, fn: Any, *args: Any) -> Any:
+        """Route a compiled drafter call through the runner's GuardEvalSkipper
+        so a rare post-warmup shape miss under skip_guard_eval_unsafe compiles
+        once instead of killing the engine."""
+        runner = getattr(self, "runner", None)
+        skipper = getattr(runner, "_guard_eval_skipper", None)
+        if skipper is None:
+            return fn(*args)
+        return skipper.call(f"dflash.{name}", fn, *args)
+
     def _compiled_call(self, name: str, *args: Any) -> Any:
         """``self.<name>(*args)`` (a torch.compile'd method); under
         TPU_HOST_DYNAMO_DIRECT through runner/dynamo_direct.DirectCall."""
@@ -782,8 +796,8 @@ class DFlashProposer:
                 # Not a torch.compile'd method (a stand-in / override): call it.
                 self.__dict__.setdefault("_dynamo_direct_skip", set()).add(name)
             else:
-                return dc(self, *args)
-        return getattr(self, name)(*args)
+                return self._guarded_call(name, dc, self, *args)
+        return self._guarded_call(name, getattr(self, name), *args)
 
     def _defer_kv_writeback_on(self) -> bool:
         on = self.__dict__.get("_defer_kv_writeback")
@@ -950,8 +964,12 @@ class DFlashProposer:
                 ),
                 _without_layerwise_kv_connector(),
             ):
-                draft_tokens_chunk, draft_aux = self._dflash_forward_and_sample(
-                    input_ids, positions, block_size
+                draft_tokens_chunk, draft_aux = self._guarded_call(
+                    "_dflash_forward_and_sample",
+                    self._dflash_forward_and_sample,
+                    input_ids,
+                    positions,
+                    block_size,
                 )
 
             draft_logits_per_chunk.append(draft_tokens_chunk)

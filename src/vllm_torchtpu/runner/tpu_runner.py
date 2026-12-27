@@ -3330,7 +3330,12 @@ class TPUModelRunner(GPUModelRunner):
                 dtype=drafts.dtype,
                 device=drafts.device,
             )
-        return self._tpu_pin_drafts_to_rank0(drafts, self._tp_rank0_mask)
+        return self._compiled_call(
+            "_tpu_pin_drafts_to_rank0",
+            self._tpu_pin_drafts_to_rank0,
+            drafts,
+            self._tp_rank0_mask,
+        )
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _tpu_pin_drafts_to_rank0(
@@ -5273,15 +5278,23 @@ class TPUModelRunner(GPUModelRunner):
                         # TPU_SPEC_VERIFY_COARSE_PAD: the head at the
                         # token-bucket rows, then zero rows up to the coarse
                         # count.
-                        logits = _fit_verify_rows(
-                            self.compute_selected_top_tokens(
-                                hidden_states, fine_indices
+                        logits = self._compiled_call(
+                            "_fit_verify_rows",
+                            _fit_verify_rows,
+                            self._compiled_call(
+                                "compute_selected_top_tokens",
+                                self.compute_selected_top_tokens,
+                                hidden_states,
+                                fine_indices,
                             ),
                             logits_indices.shape[0],
                         )
                     elif top_tokens:
-                        logits = self.compute_selected_top_tokens(
-                            hidden_states, logits_indices
+                        logits = self._compiled_call(
+                            "compute_selected_top_tokens",
+                            self.compute_selected_top_tokens,
+                            hidden_states,
+                            logits_indices,
                         )
                     elif synthetic_verify and spec_decode_metadata is not None:
                         if self._synthetic_head_fusion_applies(
@@ -5305,8 +5318,15 @@ class TPUModelRunner(GPUModelRunner):
                         # token-bucket row count (its per-row results depend
                         # on the row count on TPU), then zero rows up to the
                         # coarse count.
-                        logits = _fit_verify_rows(
-                            self.compute_selected_logits(hidden_states, fine_indices),
+                        logits = self._compiled_call(
+                            "_fit_verify_rows",
+                            _fit_verify_rows,
+                            self._compiled_call(
+                                "compute_selected_logits",
+                                self.compute_selected_logits,
+                                hidden_states,
+                                fine_indices,
+                            ),
                             logits_indices.shape[0],
                         )
                     elif split_head and self._verify_split_head_applies(
@@ -5360,16 +5380,23 @@ class TPUModelRunner(GPUModelRunner):
                         fused_post = FusedPostHead(hidden_states, logits_indices)
                         logits = None
                     else:
-                        logits = self.compute_selected_logits(
-                            hidden_states, logits_indices
+                        logits = self._compiled_call(
+                            "compute_selected_logits",
+                            self.compute_selected_logits,
+                            hidden_states,
+                            logits_indices,
                         )
                 elif top_tokens:
-                    logits = self.compute_top_tokens_from_hidden_states(
-                        sample_hidden_states
+                    logits = self._compiled_call(
+                        "compute_top_tokens_from_hidden_states",
+                        self.compute_top_tokens_from_hidden_states,
+                        sample_hidden_states,
                     )
                 else:
-                    logits = self.compute_logits_from_hidden_states(
-                        sample_hidden_states
+                    logits = self._compiled_call(
+                        "compute_logits_from_hidden_states",
+                        self.compute_logits_from_hidden_states,
+                        sample_hidden_states,
                     )
 
             logits_list.append(logits)
@@ -5731,7 +5758,9 @@ class TPUModelRunner(GPUModelRunner):
     def _greedy_sample(self, logits: torch.Tensor) -> torch.Tensor:
         """argmax logits, only used when `all_greedy` is True."""
         dummy = torch.empty((1, 1), dtype=logits.dtype, device=logits.device)
-        return self.sample_from_logits_func(
+        return self._compiled_call(
+            "sample_from_logits",
+            self.sample_from_logits_func,
             logits,
             dummy,
             dummy,
@@ -6080,12 +6109,32 @@ class TPUModelRunner(GPUModelRunner):
         if not split:
             md.synthetic_row_rank = None
             if md.synthetic_shards is not None:
-                return self.compute_selected_logits_shards(hidden_states, rows)
-            return self.compute_selected_logits(hidden_states, rows)
+                return self._compiled_call(
+                    "compute_selected_logits_shards",
+                    self.compute_selected_logits_shards,
+                    hidden_states,
+                    rows,
+                )
+            return self._compiled_call(
+                "compute_selected_logits",
+                self.compute_selected_logits,
+                hidden_states,
+                rows,
+            )
         md.synthetic_row_rank = self._synthetic_row_rank
         if md.synthetic_shards is not None:
-            return self.compute_selected_logit_rows_shards(hidden_states, rows)
-        return self.compute_selected_logit_rows(hidden_states, rows)
+            return self._compiled_call(
+                "compute_selected_logit_rows_shards",
+                self.compute_selected_logit_rows_shards,
+                hidden_states,
+                rows,
+            )
+        return self._compiled_call(
+            "compute_selected_logit_rows",
+            self.compute_selected_logit_rows,
+            hidden_states,
+            rows,
+        )
 
     def _synthetic_shard_layout(
         self, split: bool, cur_start_idx: int | None, cur_end_idx: int | None
@@ -6190,7 +6239,9 @@ class TPUModelRunner(GPUModelRunner):
         apply_topk_topp = self._sampler_applies_topk_topp()
         apply_top_k = self._sampler_applies_top_k()
         self._note_sampler_variant(topk_candidates, apply_topk_topp, apply_top_k)
-        out, self._synthetic_rng_counter = self.synthetic_verify_head(
+        out, self._synthetic_rng_counter = self._compiled_call(
+            "synthetic_verify_head",
+            self.synthetic_verify_head,
             hidden_states,
             md.draft_token_ids,
             md.draft_lengths,
@@ -6404,10 +6455,16 @@ class TPUModelRunner(GPUModelRunner):
         if top_tokens:
             assert self.rejection_sampler is not None
             assert self.speculative_config is not None
-            bonus_token_ids, target_argmax = self.spec_bonus_and_target_tokens(
-                logits, md.bonus_logits_indices, md.target_logits_indices
+            bonus_token_ids, target_argmax = self._compiled_call(
+                "spec_bonus_and_target_tokens",
+                self.spec_bonus_and_target_tokens,
+                logits,
+                md.bonus_logits_indices,
+                md.target_logits_indices,
             )
-            return self.rejection_sampler(
+            return self._compiled_call(
+                "rejection_sampler",
+                self.rejection_sampler,
                 draft_token_ids=md.draft_token_ids,
                 num_draft_tokens=md.draft_lengths,
                 target_logits=None,
@@ -6450,8 +6507,12 @@ class TPUModelRunner(GPUModelRunner):
                     min_toks, cur_start_idx, draft_lengths.tolist()
                 )
         if all_greedy and grammar_output is None:
-            bonus_token_ids, target_logits = self.spec_bonus_and_target_logits(
-                logits, md.bonus_logits_indices, md.target_logits_indices
+            bonus_token_ids, target_logits = self._compiled_call(
+                "spec_bonus_and_target_logits",
+                self.spec_bonus_and_target_logits,
+                logits,
+                md.bonus_logits_indices,
+                md.target_logits_indices,
             )
         else:
             if envs.TPU_HOST_DYNAMO_DIRECT and hasattr(
@@ -6459,12 +6520,21 @@ class TPUModelRunner(GPUModelRunner):
             ):
                 from vllm_torchtpu.runner.dynamo_direct import direct_method
 
-                bonus_logits, target_logits = direct_method(
-                    self, "spec_gather_bonus_and_target_logits"
-                )(self, logits, md.bonus_logits_indices, md.target_logits_indices)
+                bonus_logits, target_logits = self._compiled_call(
+                    "spec_gather_bonus_and_target_logits",
+                    direct_method(self, "spec_gather_bonus_and_target_logits"),
+                    self,
+                    logits,
+                    md.bonus_logits_indices,
+                    md.target_logits_indices,
+                )
             else:
-                bonus_logits, target_logits = self.spec_gather_bonus_and_target_logits(
-                    logits, md.bonus_logits_indices, md.target_logits_indices
+                bonus_logits, target_logits = self._compiled_call(
+                    "spec_gather_bonus_and_target_logits",
+                    self.spec_gather_bonus_and_target_logits,
+                    logits,
+                    md.bonus_logits_indices,
+                    md.target_logits_indices,
                 )
             if grammar_output is not None:
                 target_logits, bonus_logits = (
@@ -6510,7 +6580,9 @@ class TPUModelRunner(GPUModelRunner):
                 bonus_u = torch.rand_like(
                     bonus_logits, dtype=torch.float32, generator=sampling_generator
                 )
-                bonus_token_ids = self.sample_from_logits_func(
+                bonus_token_ids = self._compiled_call(
+                    "sample_from_logits",
+                    self.sample_from_logits_func,
                     bonus_logits,
                     req_temperatures,
                     bonus_u,
@@ -6532,7 +6604,9 @@ class TPUModelRunner(GPUModelRunner):
                 sampling_generator,
             )
         if all_greedy:
-            return self.rejection_sampler(
+            return self._compiled_call(
+                "rejection_sampler",
+                self.rejection_sampler,
                 draft_token_ids=md.draft_token_ids,
                 num_draft_tokens=md.draft_lengths,
                 target_logits=target_logits,
@@ -6563,7 +6637,9 @@ class TPUModelRunner(GPUModelRunner):
             self._log_full_verify_kernel_once(
                 target_logits, topk_candidates, md.draft_token_ids.shape[0]
             )
-        return self.rejection_sampler(
+        return self._compiled_call(
+            "rejection_sampler",
+            self.rejection_sampler,
             draft_token_ids=md.draft_token_ids,
             num_draft_tokens=md.draft_lengths,
             target_logits=target_logits,
@@ -6613,7 +6689,9 @@ class TPUModelRunner(GPUModelRunner):
         bonus_u = torch.rand_like(
             bonus_logits, dtype=torch.float32, generator=sampling_generator
         )
-        bonus_token_ids = self.sample_from_logits_func(
+        bonus_token_ids = self._compiled_call(
+            "sample_from_logits",
+            self.sample_from_logits_func,
             bonus_logits,
             req_temperatures,
             bonus_u,
@@ -6634,7 +6712,9 @@ class TPUModelRunner(GPUModelRunner):
             md, (num_rows, target_block.shape[1]), target_block.device,
             sampling_generator,
         )
-        return self.rejection_sampler(
+        return self._compiled_call(
+            "rejection_sampler",
+            self.rejection_sampler,
             draft_token_ids=md.draft_token_ids,
             num_draft_tokens=md.draft_lengths,
             target_logits=target_block,
@@ -6787,8 +6867,8 @@ class TPUModelRunner(GPUModelRunner):
             fn, lambda *a: TPUModelRunner._compiled_call(self, name, fn, *a)
         )(*args)
 
-    def _compiled_call(self, name: str, fn, *args):
-        """``fn(*args)``; a cache miss under the armed
+    def _compiled_call(self, name: str, fn, *args, **kwargs):
+        """``fn(*args, **kwargs)``; a cache miss under the armed
         TPU_HOST_SKIP_GUARD_EVAL_AFTER_STEPS stance compiles the graph instead
         of killing the engine (`GuardEvalSkipper.call`). For compiled calls
         with no side effect before Dynamo's lookup: the failed lookup runs
@@ -6796,8 +6876,8 @@ class TPUModelRunner(GPUModelRunner):
         included)."""
         skipper = getattr(self, "_guard_eval_skipper", None)
         if skipper is None:
-            return fn(*args)
-        return skipper.call(name, fn, *args)
+            return fn(*args, **kwargs)
+        return skipper.call(name, fn, *args, **kwargs)
 
     def _keyed_row_split_args(
         self, target_logits: torch.Tensor, rows: int
@@ -7204,8 +7284,11 @@ class TPUModelRunner(GPUModelRunner):
                 head.hidden_states, head.logits_indices, md
             )
         else:
-            state.logits_list[0] = self.compute_selected_logits(
-                head.hidden_states, head.logits_indices
+            state.logits_list[0] = self._compiled_call(
+                "compute_selected_logits",
+                self.compute_selected_logits,
+                head.hidden_states,
+                head.logits_indices,
             )
         state.fused_post = None
 
@@ -7457,7 +7540,9 @@ class TPUModelRunner(GPUModelRunner):
                     if needs_logprobs:
                         # Raw verify logits, one row per draft slot and bonus
                         # slot; each row paired with the token its slot chose.
-                        row_tokens = self.spec_logprob_row_tokens(
+                        row_tokens = self._compiled_call(
+                            "spec_logprob_row_tokens",
+                            self.spec_logprob_row_tokens,
                             next_tokens,
                             md.bonus_logits_indices,
                             md.draft_lengths,
@@ -7465,7 +7550,12 @@ class TPUModelRunner(GPUModelRunner):
                         )
                         spec_logprobs_chunks.append(
                             SpecLogprobsChunk(
-                                tensors=self.gather_logprobs(logits, row_tokens),
+                                tensors=self._compiled_call(
+                                    "gather_logprobs",
+                                    self.gather_logprobs,
+                                    logits,
+                                    row_tokens,
+                                ),
                                 row_starts=np.concatenate(
                                     ([0], np.cumsum(md.draft_lengths_cpu + 1)[:-1])
                                 ),
@@ -7510,7 +7600,9 @@ class TPUModelRunner(GPUModelRunner):
                                 dtype=torch.float32,
                                 generator=sampling_generator,
                             )
-                            selected = self.sample_from_logits_func(
+                            selected = self._compiled_call(
+                                "sample_from_logits",
+                                self.sample_from_logits_func,
                                 logits,
                                 temperatures_tpu,
                                 u,
@@ -7540,7 +7632,12 @@ class TPUModelRunner(GPUModelRunner):
                     if needs_logprobs:
                         spec_logprobs_chunks.append(
                             SpecLogprobsChunk(
-                                tensors=self.gather_logprobs(logprob_logits, selected),
+                                tensors=self._compiled_call(
+                                    "gather_logprobs",
+                                    self.gather_logprobs,
+                                    logprob_logits,
+                                    selected,
+                                ),
                                 row_starts=np.arange(num_reqs),
                             )
                         )
@@ -7592,7 +7689,9 @@ class TPUModelRunner(GPUModelRunner):
                         u = torch.rand_like(
                             logits, dtype=torch.float32, generator=sampling_generator
                         )
-                        selected_token_ids = self.sample_from_logits_func(
+                        selected_token_ids = self._compiled_call(
+                            "sample_from_logits",
+                            self.sample_from_logits_func,
                             logits,
                             temperatures_tpu,
                             u,
@@ -7610,7 +7709,12 @@ class TPUModelRunner(GPUModelRunner):
                 # due to recompilations outside torch.compiled code, so just make
                 # sure `sample_from_logits` does not modify the logits in-place.
                 logprobs = (
-                    self.gather_logprobs(logprob_logits, selected_token_ids)
+                    self._compiled_call(
+                        "gather_logprobs",
+                        self.gather_logprobs,
+                        logprob_logits,
+                        selected_token_ids,
+                    )
                     if needs_logprobs
                     else None
                 )
@@ -11981,7 +12085,9 @@ class TPUModelRunner(GPUModelRunner):
         # direct: TPU_HOST_FWD_DIRECT's switch (runner/fwd_direct.py), passed
         # only by execute_model's real forwards, never by dummy/precompile runs.
         if direct is not None:
-            out = direct(
+            out = self._compiled_call(
+                "model_forward",
+                direct,
                 self.model,
                 input_ids=input_ids,
                 positions=positions,
@@ -11989,7 +12095,9 @@ class TPUModelRunner(GPUModelRunner):
                 **kwargs,
             )
         else:
-            out = self.model(
+            out = self._compiled_call(
+                "model_forward",
+                self.model,
                 input_ids=input_ids,
                 positions=positions,
                 inputs_embeds=inputs_embeds,
