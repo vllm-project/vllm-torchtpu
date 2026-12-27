@@ -23,12 +23,16 @@ and prints each compiled variant's HBM temp bytes. Arms per point:
   SMEM is reported one byte short of the tables, so the same shape builds the
   windowed kernel. This is the cost of streaming the tables.
 
+Kernel arms are forced, so `windowed` also runs below
+`kernel.COMBINE_WINDOW_MIN_HIDDEN`, where the layer keeps XLA. Pass several
+`--hidden` sizes to see where it starts to win.
+
 Arms of a point run interleaved, best of `--rounds` x `--repeats` means of
 `--iters` back-to-back calls. Compilation and warmup are excluded.
 `floor_us` is the arrival rows read once plus the output written once at
 the chip's HBM bandwidth.
 
-Run:  python scripts/benchmark_moe_v2_combine.py
+Run:  python scripts/benchmark_moe_v2_combine.py --hidden 2048 3072 4096 7168
 """
 
 from __future__ import annotations
@@ -80,11 +84,10 @@ def _arm(name, t_local, topk):
     """Make `_combine_arrivals` trace into arm `name`'s combine."""
     real_info = pltpu.get_tpu_info
     real_uses = layer.combine_uses_kernel
-    if name == "xla":
-        # The layer then logs its fallback reason once. That text describes
-        # a shape whose tables cannot stream, not this forced arm.
-        layer.combine_uses_kernel = lambda *a, **k: False
-    elif name == "windowed" and kernel.combine_tables_fit(t_local, topk):
+    real_reason = layer.combine_misfit_reason
+    layer.combine_uses_kernel = lambda *a, **k: name != "xla"
+    layer.combine_misfit_reason = lambda *a, **k: "forced XLA arm"
+    if name == "windowed" and kernel.combine_tables_fit(t_local, topk):
         short = dataclasses.replace(
             real_info(),
             smem_capacity_bytes=host.SMEM_HEADROOM_BYTES
@@ -100,6 +103,7 @@ def _arm(name, t_local, topk):
     finally:
         pltpu.get_tpu_info = real_info
         layer.combine_uses_kernel = real_uses
+        layer.combine_misfit_reason = real_reason
         kernel._COMBINE_CACHE.clear()
 
 
@@ -190,22 +194,25 @@ def main(argv=None):
     parser.add_argument("--over-smem", nargs="*", type=int, default=[16384, 32768])
     parser.add_argument("--in-smem", nargs="*", type=int, default=[8192])
     parser.add_argument("--topk", type=int, default=10)
-    parser.add_argument("--hidden", type=int, default=4096)
+    parser.add_argument("--hidden", nargs="+", type=int, default=[4096])
     parser.add_argument("--iters", type=int, default=20)
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--rounds", type=int, default=2)
     args = parser.parse_args(argv)
-    if args.hidden % LANES:
-        parser.error(f"--hidden must be a multiple of {LANES}")
-    timing = (args.topk, args.hidden, args.iters, args.repeats, args.rounds)
+    if any(h % LANES for h in args.hidden):
+        parser.error(f"--hidden must be multiples of {LANES}")
+    timing = (args.iters, args.repeats, args.rounds)
     for t_local in args.over_smem:
         if kernel.combine_tables_fit(t_local, args.topk):
             raise SystemExit(f"t_local={t_local}: the tables fit SMEM")
-        bench_point(t_local, ("xla", "windowed"), *timing)
     for t_local in args.in_smem:
         if not kernel.combine_tables_fit(t_local, args.topk):
             raise SystemExit(f"t_local={t_local}: the tables do not fit SMEM")
-        bench_point(t_local, ("prefetch", "windowed"), *timing)
+    for hidden in args.hidden:
+        for t_local in args.over_smem:
+            bench_point(t_local, ("xla", "windowed"), args.topk, hidden, *timing)
+        for t_local in args.in_smem:
+            bench_point(t_local, ("prefetch", "windowed"), args.topk, hidden, *timing)
 
 
 if __name__ == "__main__":

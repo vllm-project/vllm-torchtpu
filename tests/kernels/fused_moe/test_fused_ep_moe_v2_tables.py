@@ -768,13 +768,14 @@ def test_mirror_rows_per_tile_refuses_a_partial_lane_row():
 )
 def test_combine_tables_budget_follows_the_chips_smem(smem, t_local, topk, fits, uses):
     """Combine scalar-prefetch tables fit the chip's SMEM less the headroom;
-    over it, the kernel still applies where the tables can stream."""
+    over it, the kernel still applies at hidden 4096 where the tables can
+    stream."""
     if smem is None:
         info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     else:
         info = types.SimpleNamespace(smem_capacity_bytes=smem)
     assert kernel.combine_tables_fit(t_local, topk, info) is fits
-    assert kernel.combine_uses_kernel(t_local, topk, info) is uses
+    assert kernel.combine_uses_kernel(t_local, topk, 4096, info) is uses
 
 
 @pytest.mark.parametrize(
@@ -801,9 +802,36 @@ def test_combine_windows_fit_counts_one_window_per_parity():
     fits = types.SimpleNamespace(smem_capacity_bytes=smem)
     short = types.SimpleNamespace(smem_capacity_bytes=smem - 1)
     assert kernel.combine_windows_fit(16384, 10, fits)
-    assert kernel.combine_uses_kernel(16384, 10, fits)
+    assert kernel.combine_uses_kernel(16384, 10, 4096, fits)
     assert not kernel.combine_windows_fit(16384, 10, short)
-    assert not kernel.combine_uses_kernel(16384, 10, short)
+    assert not kernel.combine_uses_kernel(16384, 10, 4096, short)
+
+
+@pytest.mark.parametrize(
+    "t_local,hidden,uses",
+    [
+        # 640 KiB of tables fit SMEM: the prefetch kernel at any width.
+        (8192, 2048, True),
+        (8192, 4096, True),
+        # 1,280 KiB do not, but their windows do: streamed from 4096 only.
+        (16384, 2048, False),
+        (16384, 3968, False),
+        (16384, 4096, True),
+        (16384, 7168, True),
+    ],
+)
+def test_combine_streams_tables_only_from_the_min_hidden(t_local, hidden, uses):
+    """Streamed tables lose to XLA on narrow rows; tables that fit SMEM keep
+    the prefetch kernel."""
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    assert kernel.combine_windows_fit(t_local, 10, info)
+    assert kernel.combine_uses_kernel(t_local, 10, hidden, info) is uses
+
+
+def test_combine_misfit_reason_names_the_min_hidden():
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    reason = kernel.combine_misfit_reason(16384, 10, 2048, info)
+    assert reason.endswith("only beats XLA from hidden=4096, got hidden=2048")
 
 
 def test_combine_uses_kernel_skips_device_lookup_below_min_tokens(monkeypatch):
@@ -813,7 +841,7 @@ def test_combine_uses_kernel_skips_device_lookup_below_min_tokens(monkeypatch):
         "get_tpu_info",
         lambda: (_ for _ in ()).throw(AssertionError("should not query TPU info")),
     )
-    assert kernel.combine_uses_kernel(8, 10) is False
+    assert kernel.combine_uses_kernel(8, 10, 4096) is False
 
 
 def test_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
@@ -901,6 +929,46 @@ def test_combine_arrivals_dispatches_on_smem_budget(monkeypatch):
         "wire_dtype": jnp.float32,
         "out_dtype": jnp.bfloat16,
     }
+
+
+def test_combine_arrivals_passes_its_row_width_to_the_hidden_gate(monkeypatch):
+    """Over SMEM with windows that fit, _combine_arrivals streams the tables
+    only once its rows are COMBINE_WINDOW_MIN_HIDDEN wide."""
+    from vllm_torchtpu.kernels.fused_moe.v2 import layer
+
+    t_local, topk, lane_blocks, lanes, tile_m = 512, 10, 2, 128, 128
+    hidden = lane_blocks * lanes
+    # 40960 bytes of tables against a 20480-byte budget, which the four
+    # windows of a step's 640 entries just fit.
+    assert kernel.combine_prefetch_bytes(t_local, topk) == 40960
+    smem = types.SimpleNamespace(smem_capacity_bytes=host.SMEM_HEADROOM_BYTES + 20480)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: smem)
+    assert not kernel.combine_tables_fit(t_local, topk)
+    assert kernel.combine_windows_fit(t_local, topk)
+
+    rng = np.random.default_rng(0)
+    recv_rows = 64
+    args = (
+        jnp.asarray(rng.uniform(-1.0, 1.0, (recv_rows, lane_blocks, lanes))),
+        jnp.asarray(rng.uniform(0.5, 1.5, (2, tile_m)), jnp.float32),
+        jnp.asarray(rng.integers(0, recv_rows, (t_local, topk)), jnp.int32),
+        jnp.asarray(rng.integers(0, 2 * tile_m, (t_local, topk)), jnp.int32),
+        jnp.asarray(rng.uniform(0.05, 0.25, (t_local, topk)), jnp.float32),
+        jnp.bfloat16,
+    )
+    built = []
+    sentinel = jnp.zeros((t_local, hidden), jnp.bfloat16)
+
+    def _fake_builder(**kwargs):
+        built.append(kwargs["hidden"])
+        return lambda arrivals, coef, rows: sentinel
+
+    monkeypatch.setattr(layer, "build_combine_kernel", _fake_builder)
+    assert layer._combine_arrivals(*args).shape == (t_local, hidden)
+    assert built == []
+    monkeypatch.setattr(kernel, "COMBINE_WINDOW_MIN_HIDDEN", hidden)
+    assert layer._combine_arrivals(*args) is sentinel
+    assert built == [hidden]
 
 
 def test_build_combine_kernel_rejects_oversized_smem_and_unaligned_tokens(monkeypatch):

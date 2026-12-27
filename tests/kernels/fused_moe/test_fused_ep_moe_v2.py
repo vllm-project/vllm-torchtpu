@@ -1339,7 +1339,9 @@ def test_combine_arrivals_at_prefill_buckets_compiles_and_matches_reference(
     monkeypatch.setattr(kernel, "_COMBINE_CACHE", {})
 
     with jax.default_device(jax.devices()[0]):
-        assert kernel.combine_uses_kernel(t_local, topk) is (combine is not None)
+        assert kernel.combine_uses_kernel(t_local, topk, hidden) is (
+            combine is not None
+        )
         arrivals = jnp.asarray(arrivals_f32).astype(FP8)
         combined = layer._combine_arrivals(
             arrivals,

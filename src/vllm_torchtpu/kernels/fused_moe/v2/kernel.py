@@ -2440,6 +2440,12 @@ COMBINE_LAND_VMEM_FRACTION = 0.85
 # streamed into a window per parity. A window DMA starts at a multiple of the
 # window, and HBM keeps a 32-bit vector in tiles of this many entries.
 COMBINE_WINDOW_ALIGNMENT = host.HIDDEN_LANE_BLOCK
+# The kernel issues a DMA per arrival row while XLA's gather is bound by the
+# bytes it moves, so narrow rows favour XLA. Streamed tables are only used
+# from this hidden size: on v7x at t_local 16384 and 32768, topk 8 and 10,
+# windowed over XLA measured 1.19-1.28 at hidden 2048, 0.99-1.04 at 3072,
+# 0.81-0.84 at 4096 and 0.63-0.66 at 7168.
+COMBINE_WINDOW_MIN_HIDDEN = 4096
 
 
 def _table_bytes(entries: int) -> int:
@@ -2481,8 +2487,8 @@ def combine_windows_fit(t_local: int, topk: int, info=None) -> bool:
     ) <= host.smem_budget(info)
 
 
-def combine_misfit_reason(t_local: int, topk: int, info=None) -> str:
-    """Why the tables of an aligned step neither fit SMEM nor stream, for
+def combine_misfit_reason(t_local: int, topk: int, hidden: int, info=None) -> str:
+    """Why an aligned step's tables, over SMEM, are not streamed either, for
     the error and the XLA fallback's log to name the failing check."""
     if info is None:
         info = pltpu.get_tpu_info()
@@ -2494,11 +2500,16 @@ def combine_misfit_reason(t_local: int, topk: int, info=None) -> str:
             f"{COMBINE_WINDOW_ALIGNMENT}, so they cannot stream through "
             f"SMEM windows"
         )
-    else:
+    elif not combine_windows_fit(t_local, topk, info=info):
         streams = (
             f"the {COMBINE_PARITIES} SMEM windows of a step's {entries} "
             f"entries need {_table_bytes(COMBINE_PARITIES * entries)} bytes, "
             f"also over budget"
+        )
+    else:
+        streams = (
+            f"streaming them through SMEM windows only beats XLA from "
+            f"hidden={COMBINE_WINDOW_MIN_HIDDEN}, got hidden={hidden}"
         )
     return (
         f"combine pos and coef tables for t_local={t_local}, topk={topk} "
@@ -2508,19 +2519,21 @@ def combine_misfit_reason(t_local: int, topk: int, info=None) -> str:
     )
 
 
-def combine_uses_kernel(t_local: int, topk: int, info=None) -> bool:
+def combine_uses_kernel(t_local: int, topk: int, hidden: int, info=None) -> bool:
     """Whether combine dispatches to the Pallas kernel instead of XLA.
 
     Requires an aligned token step (`combine_step_tokens(t_local) > 0`) and
-    tables that either fit SMEM whole or stream through windows that do.
-    Checks the token count first so below-threshold shapes never query the
-    device.
+    tables that either fit SMEM whole or stream through windows that do,
+    the latter only from COMBINE_WINDOW_MIN_HIDDEN. Checks the token count
+    first so below-threshold shapes never query the device.
     """
     if not combine_step_tokens(t_local):
         return False
     if info is None:
         info = pltpu.get_tpu_info()
-    return combine_tables_fit(t_local, topk, info=info) or combine_windows_fit(
+    if combine_tables_fit(t_local, topk, info=info):
+        return True
+    return hidden >= COMBINE_WINDOW_MIN_HIDDEN and combine_windows_fit(
         t_local, topk, info=info
     )
 
@@ -2584,7 +2597,7 @@ def _build_combine_kernel(
     info = pltpu.get_tpu_info()
     windowed = not combine_tables_fit(t_local, topk, info=info)
     if windowed and not combine_windows_fit(t_local, topk, info=info):
-        raise ValueError(combine_misfit_reason(t_local, topk, info=info))
+        raise ValueError(combine_misfit_reason(t_local, topk, hidden, info=info))
     steps = t_local // tb
     gt = COMBINE_GROUP
     groups = tb // gt
