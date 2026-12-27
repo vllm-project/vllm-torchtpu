@@ -23,6 +23,7 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     can_use_dense_expert,
     dense_expert_moe,
 )
+from vllm_torchtpu.kernels.megablox import packed_lhs
 from vllm_torchtpu.kernels.megablox.gmm_v2 import get_packing_factor, gmm_v2
 from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
@@ -256,6 +257,7 @@ def gmm_wrapper(
     preferred_element_type=None,
     rhs_quant_dtype=None,
     rhs_global_scale=None,
+    lhs_prepacked=False,
 ):
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
@@ -275,6 +277,7 @@ def gmm_wrapper(
         fuse_act=fuse_act,
         preferred_element_type=preferred_element_type,
         maybe_quantize_lhs=not is_fp4_weight,
+        lhs_prepacked=lhs_prepacked,
         rhs_quant_dtype=rhs_quant_dtype,
         rhs_global_scale=rhs_global_scale,
     )
@@ -387,6 +390,7 @@ def prepare_routed_gmm_inputs(
     onehot_moe_permute_threshold: int = 0,
     skip_padded_tokens: bool = False,
     row_info: jax.Array | None = None,
+    output_stride: int | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Prepare the local-only routing layout using already-local expert ids.
 
@@ -535,7 +539,10 @@ def prepare_routed_gmm_inputs(
             # expert prefix through SparseCore ragged_gather. Invalid
             # non-local rows are sorted after the valid prefix.
             valid_count = group_sizes_local.sum(dtype=jnp.int32)
-            x = ragged_gather_v2(
+            gather = ragged_gather_v2
+            if output_stride is not None:
+                gather = functools.partial(gather, output_stride=output_stride)
+            x = gather(
                 hidden_states_local,
                 token_indices_sorted,
                 jnp.array([0], dtype=jnp.int32),
@@ -576,6 +583,7 @@ def moe_gmm(
     rhs_quant_dtype: jnp.dtype | None = None,
     w1_global_scale: jax.Array | None = None,
     w2_global_scale: jax.Array | None = None,
+    lhs_prepacked: bool = False,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
@@ -596,6 +604,7 @@ def moe_gmm(
         group_offset,
         zero_initialize=False,
         fuse_act=activation,
+        lhs_prepacked=lhs_prepacked,
         rhs_quant_dtype=rhs_quant_dtype,
         rhs_global_scale=w1_global_scale,
     )
@@ -796,6 +805,7 @@ def moe_gmm_rows(
         "skip_padded_tokens",
         "topk_weights_float32",
         "return_rows",
+        "lhs_prepacked",
     ),
 )
 def fused_moe_func(
@@ -821,6 +831,7 @@ def fused_moe_func(
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    lhs_prepacked: bool = False,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -880,6 +891,14 @@ def fused_moe_func(
     _, padded_hidden_size, _ = w1.shape
     packing_factor = get_packing_factor(w1.dtype, rhs_quant_dtype)
     padded_hidden_size *= packing_factor
+    if lhs_prepacked:
+        assert use_ep and use_sparse_core and not return_rows
+        assert num_tokens * topk > max(
+            onehot_moe_permute_threshold, _DENSE_EXPERT_THRESHOLD * topk
+        )
+        assert padded_hidden_size == packed_lhs.HIDDEN
+        assert hidden_size == packed_lhs.packed_width()
+        hidden_size = padded_hidden_size
 
     assert topk_weights.shape == (num_tokens, topk)
     assert topk_ids.shape == (num_tokens, topk)
@@ -953,6 +972,7 @@ def fused_moe_func(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         skip_padded_tokens=skip_padded_tokens,
         row_info=row_info,
+        output_stride=padded_hidden_size if lhs_prepacked else None,
     )
     x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
     if return_rows:
@@ -992,6 +1012,7 @@ def fused_moe_func(
         valid_mask,
         token_indices_sorted,
         activation=activation,
+        lhs_prepacked=lhs_prepacked,
         num_tokens=num_tokens,
         topk=topk,
         use_ep=use_ep,
