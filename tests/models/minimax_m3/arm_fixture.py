@@ -840,6 +840,10 @@ def _trace_setup(model, vllm_config, blocks: int):
         return _SETUP["fake"], _SETUP["caches"], _SETUP["pads"]
     tpu_load_prebuilds(vllm_config)
     caches = bind_kv_stacks(vllm_config, blocks)
+    if os.environ.get("ARM_FIXTURE_ANCHOR") == "1" and mb.plan_of(model.model) is not None:
+        # the served runner builds the MKB anchor ops after the KV caches are bound (kv_cache_manager): every trace
+        # then reads the anchored tensors first (placeholder order as served)
+        mb.prebuild_anchor(model.model)
     pads = token_paddings(vllm_config)
     if tuple(mb.PADDINGS["p"]) != tuple(pads):
         raise RuntimeError(f"mkb_backbone.PADDINGS {mb.PADDINGS['p']} != the runner paddings {pads} "
@@ -878,7 +882,13 @@ def trace_stage(model, vllm_config, a: dict, aot: bool = True, blocks: int = 512
 
     inner = model.model
     fake, caches, pads = _trace_setup(model, vllm_config, blocks)
+    if buckets is None and os.environ.get("ARM_FIXTURE_TRACE_BUCKETS"):  # e.g. "16,96,192,4096,8192" (prefill too)
+        buckets = [int(x) for x in os.environ["ARM_FIXTURE_TRACE_BUCKETS"].split(",") if x.strip()]
     buckets = trace_buckets(pads) if buckets is None else list(buckets)
+    # ARM_FIXTURE_PLACEHOLDERS=1: every trace's piecewise subgraph 0 (split at vLLM's splitting ops) must take the
+    # same inputs in the same order (shape_variants hands a compile range's executable between traces)
+    ph_check = os.environ.get("ARM_FIXTURE_PLACEHOLDERS") == "1"
+    sub0 = {}
     shapes = {k.split("attn")[-1] or "kv": list(v.shape) for k, v in caches.items() if ".layers.0." in k}
     print(f"[arm_fixture] trace: paddings {pads}; buckets {buckets}; KV {len(caches)} caches bound, layer 0 "
           f"{shapes}; block table {served_blocks_per_req(vllm_config)} pages / request", flush=True)
@@ -889,6 +899,15 @@ def trace_stage(model, vllm_config, a: dict, aot: bool = True, blocks: int = 512
 
     def backend(gm, example_inputs):
         graphs["gm"] = gm
+        if ph_check:
+            from vllm.compilation.backends import split_graph
+
+            from vllm_torchtpu.compilation import shape_variants
+            ops = list(vllm_config.compilation_config.splitting_ops or [])
+            _, items = split_graph(gm, ops)
+            subs = [it.graph for it in items if not it.is_splitting_graph]
+            sub0[graphs["t"]] = [(tuple(shape_variants.placeholder_entries(m)),
+                                  tuple(n.name for n in m.graph.nodes if n.op == "placeholder")) for m in subs]
         if capture is not None:
             capture_pallas_calls(gm, graphs["t"], capture)
         if aot:
@@ -941,6 +960,23 @@ def trace_stage(model, vllm_config, a: dict, aot: bool = True, blocks: int = 512
               f"{mkb_ops}, {time.perf_counter() - t0:.1f} s; {len(ph)} graph inputs, scalar inputs {sym}",
               flush=True)
         TRACED.append(t)
+    if ph_check and sub0:
+        from vllm_torchtpu.compilation import shape_variants
+        ts = sorted(sub0)
+        for t in ts:
+            print(f"[arm_fixture] placeholders T{t}: {len(sub0[t])} subgraphs, subgraph 0 {len(sub0[t][0][0])} inputs",
+                  flush=True)
+        bad = 0
+        for i, t1 in enumerate(ts):
+            for t2 in ts[i + 1:]:
+                (e1, n1), (e2, n2) = sub0[t1][0], sub0[t2][0]
+                if e1 != e2:
+                    bad += 1
+                    k = next((j for j, (x, y) in enumerate(zip(e1, e2)) if x != y), min(len(e1), len(e2)))
+                    print(f"[arm_fixture] PLACEHOLDER MISMATCH subgraph 0 T{t1} vs T{t2}: "
+                          f"{shape_variants.first_difference(e1, e2)} [{n1[k] if k < len(n1) else '-'} vs "
+                          f"{n2[k] if k < len(n2) else '-'}]", flush=True)
+        print(f"[arm_fixture] PLACEHOLDERS {'OK' if not bad else 'MISMATCH'} over T {ts}", flush=True)
     if FAILED and raise_on_fail:
         raise RuntimeError(f"trace failed at buckets {[f[0] for f in FAILED]}: " +
                            "; ".join(f"T{t}: {m} at {w}" for t, m, w in FAILED))

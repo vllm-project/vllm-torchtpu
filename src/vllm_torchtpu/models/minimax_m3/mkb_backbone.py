@@ -1884,6 +1884,12 @@ def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
         add(attn.kv_cache.kv_cache)
         add(attn.index_cache.kv_cache)
         add(attn.scale_cache.kv_cache)
+    if plan.attn_kind == "dcp4" and envs.TPU_MINIMAX_M3_MK_BACKBONE_KV_STACK:
+        # KV_STACK layer rows of every decoder layer (the served layers before the plan's too): the head-parallel
+        # prefill path reads a layer's row ahead of the step metadata the decode path reads first, so left to their
+        # first use the decode and prefill traces' input lists differ (shape_variants refuses the hand-over)
+        for ly in inner.layers:
+            add(getattr(getattr(ly, "self_attn", None), "kv_stack_layer_t", None))
     for g in sorted(mkb_layout._STACKS):
         add(mkb_layout._STACKS[g])
     # MODE=ws TPU_MINIMAX_M3_MK_WS_R3_STACKS: the WS op's [R, 1, N] f32 small-stack copies (a trace without the WS op
