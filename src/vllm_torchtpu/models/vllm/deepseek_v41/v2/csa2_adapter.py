@@ -774,6 +774,7 @@ def _project_out_pairs(
     wa_head: jax.Array | None,
     *,
     pairs: tuple[tuple[int, int], ...],
+    x_in_vmem: bool = False,
 ) -> jax.Array:
     # One EP rank's ``_project_out``; in decode-sized steps the work is split
     # with the chip-mate ``pairs`` names for ``rank``. Every rank runs the same
@@ -782,7 +783,15 @@ def _project_out_pairs(
     sa, sb = sa.reshape(-1), sb.reshape(-1)
     if output_projection.is_pair_supported(output, wa, sa, wb, sb):
         return output_projection.fused_output_projection_pair(
-            output, wa, sa, wb, sb, rank.reshape(-1), wa_head, pairs=pairs
+            output,
+            wa,
+            sa,
+            wb,
+            sb,
+            rank.reshape(-1),
+            wa_head,
+            pairs=pairs,
+            x_in_vmem=x_in_vmem,
         )
     return _project_out(output, wa, sa, wb, sb)
 
@@ -804,7 +813,15 @@ def _staged(run, rows: int, wa: jax.Array, offset: jax.Array) -> tuple:
     # Shapes are static only here: the model traces one graph for every
     # token bucket.
     if output_projection.pairs_rows(rows):
-        result = run(dict(stage=wa, stage_offset=offset, stage_width=shape[1]))
+        result = run(
+            dict(
+                stage=wa,
+                stage_offset=offset,
+                stage_width=shape[1],
+                # The paired projection reads the attention from VMEM too.
+                vmem_output=True,
+            )
+        )
         # csa2's output is (attention, head); a gathering op also returns its
         # gathered KV after the attention.
         if isinstance(result[0], tuple):
@@ -816,6 +833,8 @@ def _staged(run, rows: int, wa: jax.Array, offset: jax.Array) -> tuple:
     return (*result, head) if isinstance(result, tuple) else (result, head)
 
 
+# The registered wrappers below spell out their parameters: torch_tpu's jax_op
+# reads each op's annotated signature and rejects *args / **kwargs.
 def _attend(
     q: jax.Array,
     words: jax.Array,
@@ -1645,14 +1664,16 @@ def chip_pair_ids() -> tuple[int, int]:
 # One op for every layer and token bucket; never evicted, or a rebuilt op
 # would re-register the same op name while serving.
 @functools.cache
-def build_project_out_pairs():
+def build_project_out_pairs(x_in_vmem: bool = False):
     """Torch op ``(output, wa, sa [1, n], wb, sb [1, n], rank [1, 1], wa_head)
     -> project_out(output, wa, sa, wb, sb)``, with each chip's two ranks
     splitting the work in decode steps (TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT).
     ``rank`` is the rank's EP mesh index; ``wa_head`` is its half's first
     wo_a groups (``output_projection.pair_head_columns``), which the split
     kernel reads from VMEM. Every EP rank calls it in the same order. Build it
-    outside a trace: it builds the EP mesh."""
+    outside a trace: it builds the EP mesh. ``x_in_vmem``: the decode-size
+    split kernel reads ``output`` from VMEM, where the staged attention ops
+    (``attention(stage=...)``) leave it."""
     from jax.sharding import PartitionSpec as P
     from torch_tpu._internal.pallas import jax_op
 
@@ -1675,7 +1696,7 @@ def build_project_out_pairs():
         wa_head: jax.Array,
     ) -> jax.Array:
         return jax.shard_map(
-            functools.partial(_project_out_pairs, pairs=pairs),
+            functools.partial(_project_out_pairs, pairs=pairs, x_in_vmem=x_in_vmem),
             mesh=mesh,
             in_specs=specs,
             out_specs=rows,
@@ -1683,7 +1704,7 @@ def build_project_out_pairs():
         )(output, wa, sa, wb, sb, rank, wa_head)
 
     op = jax_op(
-        "pallas::dsv41v2_csa2_project_out_pairs",
+        "pallas::dsv41v2_csa2_project_out_pairs" + ("_vx" if x_in_vmem else ""),
         project,
         mesh=mesh,
         input_partition_specs=specs,

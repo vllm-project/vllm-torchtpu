@@ -95,6 +95,32 @@ def test_attention_head_reaches_the_output_projection(monkeypatch):
     assert heads == [head]
 
 
+@pytest.mark.parametrize("staged", [True, False])
+def test_output_projection_reads_a_staged_attention_from_vmem(monkeypatch, staged):
+    """With the head the attention kernel copied, the paired projection op that
+    reads the attention from VMEM runs (``csa2(vmem_output=True)``); else the
+    plain one with the XLA-staged ``_wo_a_head``."""
+    attn, _ = _attn(monkeypatch)
+    attn._csa2 = True
+    attn.n_local_heads, attn.head_dim = 2, 4
+    attn._oproj_pairs_op, attn._oproj_pairs_vx_op = MagicMock(), MagicMock()
+    attn.wo_a = SimpleNamespace(weight=torch.zeros(1), weight_scale=torch.zeros(2))
+    attn.wo_b = SimpleNamespace(weight=torch.zeros(1), weight_scale=torch.zeros(2))
+    attn._oproj_pair_rank = torch.zeros(1, 1)
+    attn._wo_a_head = torch.zeros(3)
+    head = torch.ones(3) if staged else None
+    o = torch.zeros(5, 2, 4, dtype=torch.bfloat16)
+    v2_attn.DeepseekV41Attention._o_proj(attn, o, None, head)
+    used, idle = (
+        (attn._oproj_pairs_vx_op, attn._oproj_pairs_op)
+        if staged
+        else (attn._oproj_pairs_op, attn._oproj_pairs_vx_op)
+    )
+    ((args, _),) = [used.call_args]
+    assert not idle.called
+    assert args[-1] is (head if staged else attn._wo_a_head)
+
+
 def test_rope_rows_gathered_once_per_stage(monkeypatch):
     other, _ = _attn(monkeypatch)
     attn, calls = _attn(monkeypatch)  # the last patch counts into ``calls``

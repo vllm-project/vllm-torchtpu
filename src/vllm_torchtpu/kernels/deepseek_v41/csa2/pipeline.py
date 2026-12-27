@@ -208,6 +208,7 @@ class ChunkedAttention:
         "compress_ratio",
         "deep_gather",
         "stage_width",
+        "vmem_output",
     ),
 )
 def csa2_pipeline(
@@ -232,6 +233,7 @@ def csa2_pipeline(
     stage: jax.Array | None = None,
     stage_offset: jax.Array | None = None,
     stage_width: int = 0,
+    vmem_output: bool = False,
 ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array, jax.Array]:
     """Return attention and contiguous gathered KV for subsequent layer reuse.
 
@@ -282,10 +284,11 @@ def csa2_pipeline(
             stage=stage,
             stage_offset=stage_offset,
             stage_width=stage_width,
+            vmem_output=vmem_output,
         )
         return output, gathered_words, gathered_scales
-    if stage is not None:
-        raise ValueError("CSA2 stage needs a single attention chunk")
+    if stage is not None or vmem_output:
+        raise ValueError("CSA2 stage and vmem_output need a single attention chunk")
     pipeline = ChunkedAttention(
         q,
         words,

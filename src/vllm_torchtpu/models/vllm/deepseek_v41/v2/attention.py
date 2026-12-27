@@ -737,6 +737,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         self._fused_wo_b = False
         # TPU_DEEPSEEK_V41_OPROJ_CHIP_SPLIT (``pair_output_projection``).
         self._oproj_pairs_op = None
+        self._oproj_pairs_vx_op = None
         # TPU_DEEPSEEK_V41_QB_CHIP_SPLIT (``pair_q_projection``).
         self._qb_pairs_op = None
         # The fused Q-A/KV, Q-B and compressor kernels are TP1, 64-head kernels;
@@ -2523,6 +2524,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             persistent=False,
         )
         self._oproj_pairs_op = csa2_adapter.build_project_out_pairs()
+        self._oproj_pairs_vx_op = csa2_adapter.build_project_out_pairs(x_in_vmem=True)
         self._stage_oproj_head()
 
     def _oproj_head_stage(self) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -2662,7 +2664,13 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         assert output.shape[1:] == (self.n_local_heads, self.head_dim)
         if self._csa2:
             if self._oproj_pairs_op is not None:
-                return self._oproj_pairs_op(
+                # The attention kernel that copied the head left ``output``
+                # in VMEM at the paired kernel's row counts; at others the
+                # head is dead zeros and both ops take the unpaired path.
+                op = self._oproj_pairs_vx_op
+                if wa_head is None:
+                    op = self._oproj_pairs_op
+                return op(
                     output,
                     self.wo_a.weight,
                     self.wo_a.weight_scale.reshape(1, -1),

@@ -668,7 +668,7 @@ def _pair_kernel(rank, x, *refs, staged, pairs):
 
 def _pair_body(
     ids,  # (the chip-mate's mesh index, this core's half (0, 1))
-    x,  # HBM [T, 64, 512] bf16, this core's rows
+    x,  # HBM (or VMEM) [T, 64, 512] bf16, this core's rows
     wa_head,  # VMEM [4096, H * width] fp8: this half's first H wo_a groups, or None
     wa,  # HBM [4096, 8192] fp8
     sa,  # HBM [1, 8192] f32
@@ -962,7 +962,7 @@ def _pair_body(
             out_send(i).wait_send()
 
 
-@functools.partial(jax.jit, static_argnames=("pairs",))
+@functools.partial(jax.jit, static_argnames=("pairs", "x_in_vmem"))
 def fused_output_projection_pair(
     x: jax.Array,  # [T, 64, 512] bf16, this core's rows (is_pair_supported)
     wa: jax.Array,  # [4096, 8192] fp8
@@ -973,6 +973,7 @@ def fused_output_projection_pair(
     wa_head: jax.Array | None = None,  # [4096, H * 1024] fp8 (pair_head_columns)
     *,
     pairs: tuple[tuple[int, int], ...],
+    x_in_vmem: bool = False,
 ) -> jax.Array:
     """``fused_output_projection(x, ...)``, bit for bit, with the work split
     between this core and its chip-mate, which runs the same call on its own
@@ -980,8 +981,10 @@ def fused_output_projection_pair(
     both cores' rows. Call inside ``shard_map`` over the mesh axis ``rank``
     indexes; ``pairs[r]`` is (mesh index r's chip-mate, r's half), and the two
     cores of a pair hold the same weights. ``wa_head``, if
-    given, is this core's half's first wo_a groups, read from VMEM (XLA copies
-    it in ahead of the call) instead of streamed."""
+    given, is this core's half's first wo_a groups, read from VMEM instead of
+    streamed (copied in ahead of the call by XLA, or by the attention kernel:
+    ``csa2(stage=...)``). ``x_in_vmem``: ``x`` is
+    read from VMEM, where its producer left it (``csa2(vmem_output=True)``)."""
     if not is_pair_supported(x, wa, sa, wb, sb):
         raise ValueError("Paired output projection requires qualified v7 inputs")
     tokens, heads, head_dim = x.shape
@@ -999,7 +1002,11 @@ def fused_output_projection_pair(
     assert groups > 1
     hbm = pltpu.HBM
     inputs = (x, wa, sa.reshape(1, features), wb, sb)
-    inputs = tuple(pltpu.with_memory_space_constraint(a, hbm) for a in inputs)
+    inputs = tuple(
+        a if i == 0 and x_in_vmem else pltpu.with_memory_space_constraint(a, hbm)
+        for i, a in enumerate(inputs)
+    )
+    x_space = pltpu.VMEM if x_in_vmem else hbm
     f32, fp8, dma = jnp.float32, wa.dtype, pltpu.SemaphoreType.DMA
     staged = wa_head is not None
     head_groups = wa_head.shape[1] // width if staged else 0
@@ -1017,7 +1024,7 @@ def fused_output_projection_pair(
         out_shape=jax.ShapeDtypeStruct((slot, n), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
-            in_specs=[pl.BlockSpec(memory_space=hbm)]
+            in_specs=[pl.BlockSpec(memory_space=x_space)]
             + [pl.BlockSpec(memory_space=pltpu.VMEM)] * len(head_args)
             + [pl.BlockSpec(memory_space=hbm)] * (len(inputs) - 1),
             out_specs=pl.BlockSpec(memory_space=hbm),

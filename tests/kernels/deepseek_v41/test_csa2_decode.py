@@ -345,6 +345,18 @@ def test_stage_copies_columns_and_leaves_attention_unchanged(benchmark, half, sw
     np.testing.assert_array_equal(
         np.asarray(output).view(np.uint16), np.asarray(plain).view(np.uint16)
     )
+    # The attention placed in VMEM (``vmem_output``) is the same attention.
+    in_vmem, _ = csa2(
+        **inputs,
+        bq=6,
+        stage=jnp.asarray(source).view(jnp.float8_e4m3fn),
+        stage_offset=jnp.asarray([offset], jnp.int32),
+        stage_width=width,
+        vmem_output=True,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(in_vmem).view(np.uint16), np.asarray(plain).view(np.uint16)
+    )
 
 
 def test_stage_rejects_bad_shapes(benchmark):

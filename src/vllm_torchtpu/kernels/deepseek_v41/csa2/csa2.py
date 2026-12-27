@@ -1049,6 +1049,7 @@ def _csa2_staging_kernel(offset_ref, *refs, stage_chunks: int, **params) -> None
         "new_owners",
         "stream_metadata",
         "stage_width",
+        "vmem_output",
     ),
 )
 def csa2(
@@ -1075,6 +1076,7 @@ def csa2(
     stage: jax.Array | None = None,
     stage_offset: jax.Array | None = None,
     stage_width: int = 0,
+    vmem_output: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Ragged CSA2 attention with FP32 scales and independent SWA visibility.
 
@@ -1110,6 +1112,10 @@ def csa2(
     while the call attends, the next kernel's VMEM input (the output
     projection's weight head). A decode call leaves HBM mostly idle, and an
     XLA copy of the same bytes beside it runs at a single descriptor's rate.
+
+    ``vmem_output`` places the attention output in VMEM, for a consumer that
+    reads it there (the paired output projection at decode sizes): no output
+    round trip through HBM.
     """
     has_main = main_kv is not None
     if has_main != (main_kv_scale is not None):
@@ -1218,6 +1224,8 @@ def csa2(
         swa_bounds.shape != (batch, 2) or swa_bounds.dtype != jnp.int32
     ):
         raise ValueError("SWA bounds must be INT32 [B,2]")
+    if vmem_output and owners != "none":
+        raise ValueError("CSA2 vmem_output excludes owners")
     if not tokens and staging:
         raise ValueError("CSA2 stage needs query rows")
     if not tokens:
@@ -1265,11 +1273,13 @@ def csa2(
         sink[:, None],
         rope_cache,
     )
-    # Pin the attention output to HBM. As a plain ShapeDtypeStruct XLA may
-    # place it in VMEM, and the output projection, which takes its input in
-    # HBM, then waits on a blocking copy of the whole [T, heads, 512] result.
-    out_shape = pltpu.HBM(shape=q.shape, dtype=q.dtype)
-    out_specs = pl.BlockSpec(memory_space=pltpu.HBM)
+    # Pin the attention output to HBM by default. As a plain ShapeDtypeStruct
+    # XLA may place it in VMEM, and an output projection that takes its input
+    # in HBM then waits on a blocking copy of the whole [T, heads, 512] result.
+    # ``vmem_output`` pins it to VMEM for the paired projection's VMEM x.
+    out_space = pltpu.VMEM if vmem_output else pltpu.HBM
+    out_shape = out_space(shape=q.shape, dtype=q.dtype)
+    out_specs = pl.BlockSpec(memory_space=out_space)
     aliases = {}
     if owners != "none":
         out_shape = (

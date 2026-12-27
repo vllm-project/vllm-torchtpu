@@ -35,9 +35,13 @@ def _on_tpu7x() -> bool:
 # slots.
 # A head of 2 groups is XLA's staged copy; 3 and 4 (every group of the half:
 # no wo_a stream) are the decode attention kernel's (``csa2(stage=...)``).
-@pytest.mark.parametrize("head_groups", [0, 2, 3, 4], ids=lambda g: f"head{g}")
+@pytest.mark.parametrize(
+    ("head_groups", "x_in_vmem"),
+    [(0, False), (2, False), (3, False), (4, False), (3, True)],
+    ids=["head0", "head2", "head3", "head4", "head3-vmem-x"],
+)
 @pytest.mark.parametrize("rows", [8, 16, 40, 48, output_projection.PAIR_MAX_ROWS, 128])
-def test_pairs_match_replicated(rows, head_groups):
+def test_pairs_match_replicated(rows, head_groups, x_in_vmem):
     if not _on_tpu7x():
         pytest.skip("needs the 8 TensorCores of a tpu7x host")
     devices = jax.devices()[:WORLD]
@@ -90,7 +94,9 @@ def test_pairs_match_replicated(rows, head_groups):
     heads = pair_heads(ids[:, 1])
     pairs = tuple((int(mate), int(half)) for mate, half in ids)
     rank = jnp.arange(WORLD, dtype=jnp.int32).reshape(WORLD, 1)
-    paired = functools.partial(csa2_adapter._project_out_pairs, pairs=pairs)
+    paired = functools.partial(
+        csa2_adapter._project_out_pairs, pairs=pairs, x_in_vmem=x_in_vmem
+    )
     if head_groups:
         got = run(paired, x, *weights, rank, heads)
         # The head is read: the mate's columns in its place show.
