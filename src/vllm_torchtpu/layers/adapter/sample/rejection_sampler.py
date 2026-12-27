@@ -544,8 +544,11 @@ def _target_probs(
         temperatures.to(torch.float32) + TEMPERATURE_EPS
     )
     if apply_topk_topp:
+        # The divisor is positive (temperatures >= 0), which keeps the scaled
+        # logits in the order of the bfloat16 ones (TPU_SAMPLER_TOPP_LOGIT_SEARCH).
+        order = target_logits if target_logits.dtype == torch.bfloat16 else None
         masked_logits = apply_top_k_top_p(
-            scaled_logits, top_k, top_p, topk_candidates, apply_top_k
+            scaled_logits, top_k, top_p, topk_candidates, apply_top_k, order
         )
     else:
         masked_logits = scaled_logits
