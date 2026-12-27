@@ -534,6 +534,18 @@ def test_wire_hops_order_runs_farthest_chip_first_own_shard_last():
         assert np.asarray(host.run_slot_order(jnp.int32(me), 8)).sum(0).argmax() == me
 
 
+def _assert_tile_entries(a_rows, slab_base, rows, tile_m, topk):
+    """The kernel finds a tile's pre-sum entries by bisection from its cursor:
+    those whose absorber row is in the tile are one contiguous run of the list
+    and at most tile_m * (topk - 1) long."""
+    for base, n in zip(slab_base, rows):
+        for lo in range(int(base), int(base + n), tile_m):
+            hi = min(lo + tile_m, int(base + n))
+            (idx,) = np.nonzero((a_rows >= lo) & (a_rows < hi))
+            if idx.size:
+                assert idx[-1] - idx[0] + 1 == idx.size <= tile_m * (topk - 1)
+
+
 @pytest.mark.parametrize("wire_hops", [None, SERVED_WIRE_HOPS], ids=["rot", "hops"])
 @pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
 def test_presum_plan_moves_absorbed_rows_behind_the_pushed_ones(skew, wire_hops):
@@ -696,6 +708,8 @@ def test_presum_plan_moves_absorbed_rows_behind_the_pushed_ones(skew, wire_hops)
         assert n[0] == len(entries)
         for i, (_, _, _, word, ratio_i) in enumerate(entries):
             assert words.view(np.uint32)[i] == word and ratios[i] == ratio_i, (me, i)
+        a_rows = words.view(np.uint32)[: n[0]] & 0xFFFF
+        _assert_tile_entries(a_rows, slab_base, rows, tile_m, K)
 
 
 @pytest.mark.parametrize("presum", [False, True], ids=["plain", "presum"])
@@ -1015,6 +1029,7 @@ def test_chip_presum_returns_every_pick_once(skew):
         a_expert = np.searchsorted(slab_base, a_rows, side="right") - 1
         order = visit_rank[a_expert] * (1 << 16) + a_rows
         assert (np.diff(order) >= 0).all()
+        _assert_tile_entries(a_rows, slab_base, rows_np, tile_m, K)
         # The sibling's visits, in its visit order: where each ends and what
         # it relays here.
         sib = me ^ 1
