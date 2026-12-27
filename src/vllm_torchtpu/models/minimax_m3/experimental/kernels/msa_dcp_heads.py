@@ -752,6 +752,14 @@ def _dcp_attend(
             q_all.shape[0], q_all.shape[1], num_kv_heads, q_all.shape[2], dcp
         )
     )
+    num_tokens = q_all.shape[0]
+    # Sending calls of merged selections run whole tile sets a KV head; the
+    # padded rows hold no token and are dropped after the merge.
+    rows = msa_attention_lse.decode_whole_set_tokens(num_tokens) if send else num_tokens
+    if exchange and rows != num_tokens and msa_dcp_send_merge.applies(
+        rows, q_all.shape[1], num_kv_heads, q_all.shape[2], dcp
+    ):
+        q_all = jnp.pad(q_all, ((0, rows - num_tokens), (0, 0), (0, 0)))
     pairs = (
         send
         and msa_dcp_send_merge.pairs_apply(q_all.shape[0])
@@ -771,6 +779,11 @@ def _dcp_attend(
         selected = exchange_selection(
             candidates, rank, axis=axis, dcp=dcp, topk=topk, interpret=interpret
         )
+        if q_all.shape[0] != num_tokens:
+            selected = jnp.pad(
+                selected, ((0, q_all.shape[0] - num_tokens), (0, 0), (0, 0)),
+                constant_values=-1,
+            )
         out, lse, *sent = msa_dcp.msa_attend_selected_dcp(
             q_all, kv_cache, selected, seq_lens, block_tables, cu, **attend
         )
@@ -797,7 +810,7 @@ def _dcp_attend(
         return msa_dcp_send_merge.finish(
             out, lse, *sent, rank, num_kv_heads=num_kv_heads, pairs=pairs,
             interpret=interpret,
-        )
+        )[:num_tokens]
     return merge_partials(
         out,
         lse,
