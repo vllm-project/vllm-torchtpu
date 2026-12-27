@@ -888,6 +888,8 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
     serve = cfgs.serve
     name = f"RPA{cfgs.mode.symbol}-{serve.kv_layout.symbol}-p{serve.page_size}"
     name += f"-b{cfgs.batch_size}-q{cfgs.bq_sz}-k{cfgs.bkv_sz}"
+    if cfgs.mode == configs.RpaCase.DECODE and cfgs.block.min_batch_size != 1:
+        name += f"-mb{cfgs.block.min_batch_size}"
     if cfgs.model.sliding_window:
         name += f"-sw{cfgs.model.sliding_window}"
     if not cfgs.model.causal:
@@ -1253,24 +1255,32 @@ def rpa_kernel(
                             return
                         # The schedule fills lanes in order (the computers'
                         # k_loop and flush_carry), so a decode call's last step
-                        # may leave lanes empty: when its second half is, the
-                        # step computes the first half only, and leaves a carry
-                        # that no later step reads.
-                        half = dataclasses.replace(
-                            cfgs,
-                            block=dataclasses.replace(
-                                cfgs.block, batch_size=cfgs.batch_size // 2
-                            ),
-                        )
-                        half_empty = functools.reduce(
-                            jnp.logical_and,
-                            [
-                                schedule_ref.s_idx[step, b] == -1
-                                for b in range(half.batch_size, cfgs.batch_size)
-                            ],
-                        )
-                        pl.when(half_empty)(lambda: body(half))
-                        pl.when(jnp.logical_not(half_empty))(lambda: body(cfgs))
+                        # may leave lanes empty: the step computes the fewest
+                        # lanes of `decode_widths` past which every lane is
+                        # empty. Its carry is its last taken lane's, which is
+                        # what the next step's first lane needs: the first
+                        # half of a split last step (`schedule.last_step_skip`)
+                        # is followed by one.
+                        widths = cfgs.decode_widths
+                        empty_past = [
+                            functools.reduce(
+                                jnp.logical_and,
+                                [
+                                    schedule_ref.s_idx[step, b] == -1
+                                    for b in range(w, cfgs.batch_size)
+                                ],
+                            )
+                            for w in widths[1:]
+                        ] + [False]
+                        for i, w in enumerate(widths):
+                            narrow = dataclasses.replace(
+                                cfgs,
+                                block=dataclasses.replace(cfgs.block, batch_size=w),
+                            )
+                            fits = jnp.logical_not(empty_past[i])
+                            if i:
+                                fits = jnp.logical_and(empty_past[i - 1], fits)
+                            pl.when(fits)(functools.partial(body, narrow))
 
                     after_prologue = None
                     if q_resident_copy is not None or writer is not None:

@@ -475,3 +475,34 @@ def test_kv_page_run_refused_outside_cp_cache_only_lane_layout(serve_kw):
             jnp.zeros((17,), jnp.int32),
             jnp.zeros((3,), jnp.int32),
         )
+
+
+@pytest.mark.parametrize(
+    "min_batch_size,widths,splits",
+    [(1, (8, 4, 2, 1), True), (2, (8, 4, 2), True), (4, (8, 4), False)],
+)
+def test_decode_widths_and_last_step_split(min_batch_size, widths, splits):
+    """A decode step computes batch_size halved down to min_batch_size lanes;
+    the schedule splits a last step only when a quarter-width step exists.
+    MIXED computes its one lane and never splits."""
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x"),
+    ):
+        cfgs = _dcp_cache_cfgs(bkv_sz=3072, kv_page_run=5)
+        cfgs = dataclasses.replace(
+            cfgs,
+            block=dataclasses.replace(cfgs.block, min_batch_size=min_batch_size),
+        )
+        assert cfgs.decode_widths == widths
+        assert cfgs.splits_last_step == splits
+        mixed = dataclasses.replace(cfgs, mode=configs.RpaCase.MIXED)
+        assert not mixed.splits_last_step
+
+
+@pytest.mark.parametrize("min_batch_size", [0, 9])
+def test_min_batch_size_bounds(min_batch_size):
+    with pytest.raises(ValueError, match="min_batch_size"):
+        configs.BlockSizes(
+            bq_sz=4, bq_c_sz=4, bkv_sz=3072, batch_size=8, min_batch_size=min_batch_size
+        )

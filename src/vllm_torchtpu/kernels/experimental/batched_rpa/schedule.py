@@ -545,6 +545,19 @@ class LoopCarry:
     count: jax.Array | int
 
 
+def last_step_skip(num_tasks, batch_size: int):
+    """The task slot after which a decode schedule starts a new step, or -1:
+    a last step with a half and at most a quarter more of its lanes taken is
+    laid out as two, a half-width step and one of the rest, which compute
+    their own widths (`BlockSizes.min_batch_size`) in place of all of them.
+    Lanes are filled in order either way, so each lane's online softmax carry
+    runs in the same order."""
+    half = batch_size // 2
+    last_size = num_tasks - (pl.cdiv(num_tasks, batch_size) - 1) * batch_size
+    split = (last_size > half) & (last_size - half <= half // 2)
+    return jnp.where(split, num_tasks - last_size + half, -1)
+
+
 class BaseMetadataComputer:
     """Base metadata scheduler computing seq -> q -> k loops."""
 
@@ -585,6 +598,8 @@ class BaseMetadataComputer:
         self.page_indices_hbm_ref: Any = page_indices_hbm_ref
         self.page_indices_ref: Any = page_indices_ref
         self.page_indices_sem: Any = page_indices_sem
+        # The task slot `advance_carry` skips the step's upper lanes at.
+        self.skip: jax.Array | None = None
 
     def page_window_idx(self, s_idx):
         """Window holding sequence `s_idx`'s page_indices row."""
@@ -762,6 +777,18 @@ class BaseMetadataComputer:
 
     def advance_carry(self, carry: LoopCarry) -> LoopCarry:
         new_count = carry.count + 1
+        cfgs = self.cfgs
+        if self.skip is not None:
+            # In the call's task slots: a flush restarts `count` at a step.
+            skip = carry.hbm_offset * cfgs.batch_size + new_count == self.skip
+
+            @pl.when(skip)
+            def _():
+                step = new_count // cfgs.batch_size
+                for b in range(cfgs.batch_size // 2, cfgs.batch_size):
+                    _mask_out_steps(step, self.schedule, b)
+
+            new_count = jnp.where(skip, new_count + cfgs.batch_size // 2, new_count)
         return jax.lax.cond(
             new_count < self.cfgs.max_steps_ub * self.cfgs.batch_size,
             lambda c: c,
@@ -780,21 +807,10 @@ class BaseMetadataComputer:
         )
         return LoopCarry(new_hbm_offset, 0)
 
-    @jax.named_scope("q_loop")
-    def q_loop(
-        self,
-        q_idx,
-        carry: LoopCarry,
-        *,
-        s_idx,
-        q_start,
-        q_end,
-        q_offset,
-        kv_cache_len,
-        kv_new_len,
-        num_k,
-        p_offset,
-    ) -> LoopCarry:
+    def q_block_tasks(
+        self, q_idx, *, q_start, q_end, q_offset, kv_cache_len, num_k
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        """Q block `q_idx`'s query start and size and its KV blocks [start, end)."""
         cfgs = self.cfgs
         q_src = q_start + q_idx * cfgs.bq_sz
         q_sz_task = jnp.clip(q_end - q_src, 0, cfgs.bq_sz)
@@ -813,6 +829,65 @@ class BaseMetadataComputer:
         )
         if cfgs.serve.attention_scope == configs.AttentionScope.NEW_TOKENS_ONLY:
             start_k_idx = jnp.maximum(start_k_idx, kv_cache_len // cfgs.bkv_sz)
+        return q_src, q_sz_task, start_k_idx, end_k_idx
+
+    def count_tasks(
+        self,
+        cu_q_lens_ref,
+        q_offsets_ref,
+        kv_cache_lens_ref,
+        kv_new_lens_ref,
+        start_seq_idx,
+        end_seq_idx,
+    ) -> jax.Array:
+        """The number of (q block, KV block) tasks `compute` schedules."""
+        cfgs = self.cfgs
+
+        def seq_tasks(s_idx, total):
+            q_start = cu_q_lens_ref[s_idx]
+            q_end = cu_q_lens_ref[s_idx + 1]
+            kv_cache_len = kv_cache_lens_ref[s_idx]
+            num_k = pl.cdiv(kv_cache_len + kv_new_lens_ref[s_idx], cfgs.bkv_sz)
+
+            def q_tasks(q_idx, total):
+                _, _, start_k_idx, end_k_idx = self.q_block_tasks(
+                    q_idx,
+                    q_start=q_start,
+                    q_end=q_end,
+                    q_offset=q_offsets_ref[s_idx],
+                    kv_cache_len=kv_cache_len,
+                    num_k=num_k,
+                )
+                return total + jnp.maximum(end_k_idx - start_k_idx, 0)
+
+            num_q = pl.cdiv(q_end - q_start, cfgs.bq_sz)
+            return jax.lax.fori_loop(0, num_q, q_tasks, total)
+
+        return jax.lax.fori_loop(start_seq_idx, end_seq_idx, seq_tasks, 0)
+
+    @jax.named_scope("q_loop")
+    def q_loop(
+        self,
+        q_idx,
+        carry: LoopCarry,
+        *,
+        s_idx,
+        q_start,
+        q_end,
+        q_offset,
+        kv_cache_len,
+        kv_new_len,
+        num_k,
+        p_offset,
+    ) -> LoopCarry:
+        q_src, q_sz_task, start_k_idx, end_k_idx = self.q_block_tasks(
+            q_idx,
+            q_start=q_start,
+            q_end=q_end,
+            q_offset=q_offset,
+            kv_cache_len=kv_cache_len,
+            num_k=num_k,
+        )
         k_loop_fn = functools.partial(
             self.k_loop,
             s_idx=s_idx,
@@ -900,6 +975,16 @@ class BaseMetadataComputer:
         self.start_page_window(
             self.page_window_idx(start_seq_idx), jax.lax.lt(start_seq_idx, end_seq_idx)
         )
+        if self.cfgs.splits_last_step:
+            num_tasks = self.count_tasks(
+                cu_q_lens_ref,
+                q_offsets_ref,
+                kv_cache_lens_ref,
+                kv_new_lens_ref,
+                start_seq_idx,
+                end_seq_idx,
+            )
+            self.skip = last_step_skip(num_tasks, self.cfgs.batch_size)
         init_carry = LoopCarry(0, 0)
         return jax.lax.fori_loop(start_seq_idx, end_seq_idx, seq_loop_fn, init_carry)
 

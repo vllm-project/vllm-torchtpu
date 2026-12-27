@@ -33,12 +33,22 @@ class BlockSizes:
         bq_c_sz: Query chunk block size for prefill.
         bkv_sz: Key/Value block size.
         batch_size: Batch size.
+        min_batch_size: The fewest lanes a decode step computes: a step whose
+            lanes past a power-of-two share of batch_size are empty computes
+            that share, down to this many lanes.
     """
 
     bq_sz: int
     bq_c_sz: int
     bkv_sz: int
     batch_size: int
+    min_batch_size: int = 1
+
+    def __post_init__(self):
+        if not 1 <= self.min_batch_size <= self.batch_size:
+            raise ValueError(
+                f"Expected 1 <= {self.min_batch_size=} <= {self.batch_size=}."
+            )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -461,6 +471,26 @@ class RpaConfigs:
     @property
     def fuse_accum(self) -> bool:
         return self.mode == RpaCase.DECODE
+
+    @property
+    def decode_widths(self) -> tuple[int, ...]:
+        """The lane counts a decode step computes, widest first: batch_size
+        halved down to `BlockSizes.min_batch_size`."""
+        widths = [self.batch_size]
+        while widths[-1] // 2 >= self.block.min_batch_size:
+            widths.append(widths[-1] // 2)
+        return tuple(widths)
+
+    @property
+    def splits_last_step(self) -> bool:
+        """Whether the schedule lays a last step out as two when that computes
+        fewer lanes (`schedule.last_step_skip`): only decode steps compute the
+        lanes they take (`BlockSizes.min_batch_size`)."""
+        return (
+            self.mode == RpaCase.DECODE
+            and self.batch_size >= 4
+            and self.block.min_batch_size <= self.batch_size // 4
+        )
 
     @property
     def kv_bytes_per_token(self) -> int:

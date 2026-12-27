@@ -164,10 +164,12 @@ def test_rpa_metadata_schedule_empty_count_writes_only_scalars(
 
     for eqn in sched_eqns:
         sched_eqns_inner = eqn.params["jaxpr"].eqns
+        # The last loop is `computer.compute`'s (a decode schedule counts its
+        # tasks first, `BaseMetadataComputer.count_tasks`).
         whiles = [e for e in sched_eqns_inner if e.primitive.name == "while"]
-        assert len(whiles) == 1
+        assert 1 <= len(whiles) <= 2
         carry_vars = jax.tree_util.tree_unflatten(
-            carry_treedef, whiles[0].outvars[-carry_num_leaves:]
+            carry_treedef, whiles[-1].outvars[-carry_num_leaves:]
         )
 
         conds = [e for e in sched_eqns_inner if e.primitive.name == "cond"]
