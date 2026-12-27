@@ -658,6 +658,32 @@ def fused_merge_applies(
     )
 
 
+def _whole_set_rows(
+    num_tokens: int, num_q_heads: int, num_kv_heads: int, head_dim: int, dcp: int
+) -> int:
+    """The rows a sending decode call of `num_tokens` tokens runs
+    (`msa_attention_lse.decode_whole_set_tokens`), or `num_tokens` when the
+    padded count would take another branch of a choice keyed on the row
+    count that changes the real rows' bits (send-merge pairs, fp8 queries,
+    lean sets and widths, the decode pages per group)."""
+    rows = msa_attention_lse.decode_whole_set_tokens(num_tokens)
+    if rows == num_tokens:
+        return num_tokens
+
+    def choices(n):
+        return (
+            msa_dcp_send_merge.applies(n, num_q_heads, num_kv_heads, head_dim, dcp),
+            msa_dcp_send_merge.pairs_apply(n),
+            msa_dcp_send_merge.tight_vmem_applies(n),
+            msa_attention_lse.decode_qk8(n),
+            msa_attention_lse.decode_lean(n),
+            msa_attention_lse.decode_wide_widths(n),
+            n >= msa_dcp._DECODE_OPT_MIN_TOKENS,
+        )
+
+    return rows if choices(rows) == choices(num_tokens) else num_tokens
+
+
 def _dcp_attend(
     q,
     kv_cache,
@@ -755,11 +781,12 @@ def _dcp_attend(
     num_tokens = q_all.shape[0]
     # Sending calls of merged selections run whole tile sets a KV head; the
     # padded rows hold no token and are dropped after the merge.
-    rows = msa_attention_lse.decode_whole_set_tokens(num_tokens) if send else num_tokens
-    if exchange and rows != num_tokens and msa_dcp_send_merge.applies(
-        rows, q_all.shape[1], num_kv_heads, q_all.shape[2], dcp
-    ):
-        q_all = jnp.pad(q_all, ((0, rows - num_tokens), (0, 0), (0, 0)))
+    if send and exchange:
+        rows = _whole_set_rows(
+            num_tokens, q_all.shape[1], num_kv_heads, q_all.shape[2], dcp
+        )
+        if rows != num_tokens:
+            q_all = jnp.pad(q_all, ((0, rows - num_tokens), (0, 0), (0, 0)))
     pairs = (
         send
         and msa_dcp_send_merge.pairs_apply(q_all.shape[0])
@@ -779,7 +806,7 @@ def _dcp_attend(
         selected = exchange_selection(
             candidates, rank, axis=axis, dcp=dcp, topk=topk, interpret=interpret
         )
-        if q_all.shape[0] != num_tokens:
+        if q_all.shape[0] != num_tokens:  # `_whole_set_rows`
             selected = jnp.pad(
                 selected, ((0, q_all.shape[0] - num_tokens), (0, 0), (0, 0)),
                 constant_values=-1,

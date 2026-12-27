@@ -5576,10 +5576,12 @@ def decode_whole_set_tokens(num_tokens: int) -> int:
     (51174 bundles at 480 tokens against 39316 at 512, tpu7x compile) and its
     time in the decode step past the next set count's (twin j-d3dff2a3,
     us a layer: 480 tokens 139.3 against 116.9 at 512, 416: 125.5 against
-    105.4 at 448). The padded rows hold no token (past ``cu_q_lens[-1]``):
-    their tiles have no pages, and the real tiles' outputs are the same bits.
-    `num_tokens` itself when it already fills whole sets or padding would
-    leave `_DECODE_MAX_TOKENS` or the set size."""
+    105.4 at 448). The padded rows hold no token (they lie past
+    ``cu_q_lens[-1]``, so they select no pages) and the real tiles' outputs
+    are the same bits; their partials still cross the send merge (+7% rows
+    at 480 tokens, +14% at 224). Returns `num_tokens` unchanged when it
+    already fills whole sets, or when the padded count would exceed
+    `_DECODE_MAX_TOKENS` or change the set size."""
     block_q = msa_attention.SMALL_BATCH_BLOCK_Q
     if not (_DECODE_WHOLE_SETS and decode_pair() and decode_pair8()) or (
         num_tokens % block_q or num_tokens > _DECODE_MAX_TOKENS
