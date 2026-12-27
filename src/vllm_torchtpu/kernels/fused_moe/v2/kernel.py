@@ -2481,6 +2481,33 @@ def combine_windows_fit(t_local: int, topk: int, info=None) -> bool:
     ) <= host.smem_budget(info)
 
 
+def combine_misfit_reason(t_local: int, topk: int, info=None) -> str:
+    """Why the tables of an aligned step neither fit SMEM nor stream, for
+    the error and the XLA fallback's log to name the failing check."""
+    if info is None:
+        info = pltpu.get_tpu_info()
+    budget = host.smem_budget(info)
+    entries = combine_step_tokens(t_local) * topk
+    if entries % COMBINE_WINDOW_ALIGNMENT:
+        streams = (
+            f"a step's {entries} entries are not a multiple of "
+            f"{COMBINE_WINDOW_ALIGNMENT}, so they cannot stream through "
+            f"SMEM windows"
+        )
+    else:
+        streams = (
+            f"the {COMBINE_PARITIES} SMEM windows of a step's {entries} "
+            f"entries need {_table_bytes(COMBINE_PARITIES * entries)} bytes, "
+            f"also over budget"
+        )
+    return (
+        f"combine pos and coef tables for t_local={t_local}, topk={topk} "
+        f"need {combine_prefetch_bytes(t_local, topk)} bytes, exceeding the "
+        f"{budget}-byte SMEM budget ({info.smem_capacity_bytes} bytes less "
+        f"{host.SMEM_HEADROOM_BYTES} of headroom), and {streams}"
+    )
+
+
 def combine_uses_kernel(t_local: int, topk: int, info=None) -> bool:
     """Whether combine dispatches to the Pallas kernel instead of XLA.
 
@@ -2557,17 +2584,7 @@ def _build_combine_kernel(
     info = pltpu.get_tpu_info()
     windowed = not combine_tables_fit(t_local, topk, info=info)
     if windowed and not combine_windows_fit(t_local, topk, info=info):
-        need = combine_prefetch_bytes(t_local, topk)
-        budget = host.smem_budget(info)
-        raise ValueError(
-            f"combine kernel scalar prefetch for t_local={t_local}, "
-            f"topk={topk} needs {need} bytes, exceeding the {budget}-byte "
-            f"SMEM budget ({info.smem_capacity_bytes} bytes less "
-            f"{host.SMEM_HEADROOM_BYTES} of headroom), and a step's "
-            f"{win} entries cannot stream through SMEM windows: they "
-            f"must be a multiple of {COMBINE_WINDOW_ALIGNMENT} and fit the "
-            f"budget {COMBINE_PARITIES} times over"
-        )
+        raise ValueError(combine_misfit_reason(t_local, topk, info=info))
     steps = t_local // tb
     gt = COMBINE_GROUP
     groups = tb // gt
@@ -2891,8 +2908,18 @@ def _build_combine_kernel(
                 f"{pos.shape} and coef {coef.shape}"
             )
         use = call
-        # The landed kernel reads its tables by scalar prefetch.
-        if landed and not windowed:
+        if landed and windowed:
+            logger.info_once(
+                "MoE combine landed=True reads scalar-prefetched tables, "
+                "which do not fit for t_local=%d topk=%d (need %d B > "
+                "budget %d B); using the windowed per-row DMA combine for "
+                "this shape.",
+                t_local,
+                topk,
+                combine_prefetch_bytes(t_local, topk),
+                host.smem_budget(info),
+            )
+        elif landed:
             use = landed_call(arrivals.shape[0]) or call
         return use(pos.astype(jnp.int32).reshape(-1), coef.reshape(-1), arrivals)
 

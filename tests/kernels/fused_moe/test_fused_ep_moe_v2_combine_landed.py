@@ -29,6 +29,7 @@ import pytest
 from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
 from jax.experimental.pallas import tpu as pltpu
 
+from tests.kernels.fused_moe.fused_moe_test_utils import record_pallas_names
 from vllm_torchtpu.kernels.fused_moe.v2 import host, kernel
 
 
@@ -63,18 +64,6 @@ def _inputs(topk, t_local=256, hidden=256, lane_blocks=2, recv_rows=640):
     return args, arrivals, coef, pos
 
 
-def _record_pallas_names(monkeypatch):
-    names = []
-    pallas_call = kernel.pl.pallas_call
-
-    def recording_pallas_call(*a, **kw):
-        names.append(kw.get("name", ""))
-        return pallas_call(*a, **kw)
-
-    monkeypatch.setattr(kernel.pl, "pallas_call", recording_pallas_call)
-    return names
-
-
 def _landed(names):
     return [n for n in names if n.startswith("moe_v2_combine_landed_")]
 
@@ -91,7 +80,7 @@ def test_landed_matches_the_row_dma_path(monkeypatch, topk, t_local):
     _tpu7x(monkeypatch)
     args, arrivals, coef, pos = _inputs(topk, t_local=t_local)
     recv_rows, hidden = arrivals.shape[0], args["hidden"]
-    names = _record_pallas_names(monkeypatch)
+    names = record_pallas_names(monkeypatch)
     with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)):
         default = kernel._build_combine_kernel(**args)(arrivals, coef, pos)
         jax.block_until_ready(default)
@@ -118,7 +107,7 @@ def test_landed_falls_back_to_the_row_dma_path_when_it_does_not_fit(monkeypatch)
     # Shrink the budget so the arrival buffer cannot land in VMEM.
     monkeypatch.setattr(kernel, "COMBINE_LAND_VMEM_FRACTION", 1e-6)
     args, arrivals, coef, pos = _inputs(topk=2)
-    names = _record_pallas_names(monkeypatch)
+    names = record_pallas_names(monkeypatch)
     with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
         landed = kernel._build_combine_kernel(**args, landed=True)(arrivals, coef, pos)
         default = kernel._build_combine_kernel(**args)(arrivals, coef, pos)
@@ -137,12 +126,13 @@ def test_windowed_tables_match_the_prefetch_path(monkeypatch, landed):
     t_local, topk = 512, 2
     _tpu7x(monkeypatch)
     args, arrivals, coef, pos = _inputs(topk, t_local=t_local)
-    names = _record_pallas_names(monkeypatch)
+    names = record_pallas_names(monkeypatch)
     with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams(detect_races=True)):
         prefetch = kernel._build_combine_kernel(**args, landed=landed)
         prefetch = jax.block_until_ready(prefetch(arrivals, coef, pos))
         assert not _windowed(names)
         landed_builds = len(_landed(names))
+        assert bool(landed_builds) is landed
         # SMEM one byte short of the whole tables.
         info = dataclasses.replace(
             pltpu.get_tpu_info(),

@@ -44,6 +44,7 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
+from tests.kernels.fused_moe.fused_moe_test_utils import record_pallas_names
 from vllm_torchtpu.kernels.fused_moe.v2 import (
     AXIS,
     WeightFormat,
@@ -1228,14 +1229,7 @@ def test_pallas_combine_landed_matches_row_dma_path_on_chip(
             wire_dtype=wire_dtype,
             out_dtype=jnp.bfloat16,
         )
-        names = []
-        pallas_call = kernel.pl.pallas_call
-
-        def recording_pallas_call(*a, **kw):
-            names.append(kw.get("name", ""))
-            return pallas_call(*a, **kw)
-
-        monkeypatch.setattr(kernel.pl, "pallas_call", recording_pallas_call)
+        names = record_pallas_names(monkeypatch)
         default_fn = kernel._build_combine_kernel(**args)
         landed_fn = kernel._build_combine_kernel(**args, landed=True)
         default = np.asarray(default_fn(arrivals, coef, pos), dtype=np.float32)
@@ -1312,19 +1306,6 @@ def test_pallas_combine_kernel_isolates_nan_arrivals_on_unrouted_padded_tokens(
     )
 
 
-def _record_pallas_names(monkeypatch):
-    """The `name` of every pallas_call the combine builder makes from here on."""
-    names = []
-    pallas_call = kernel.pl.pallas_call
-
-    def recording_pallas_call(*a, **kw):
-        names.append(kw.get("name", ""))
-        return pallas_call(*a, **kw)
-
-    monkeypatch.setattr(kernel.pl, "pallas_call", recording_pallas_call)
-    return names
-
-
 @pytest.mark.parametrize(
     "t_local,topk,combine",
     [
@@ -1354,7 +1335,7 @@ def test_combine_arrivals_at_prefill_buckets_compiles_and_matches_reference(
     pos = rng.integers(0, recv_rows, (t_local, topk), dtype=np.int32)
     mirror_pos = rng.integers(0, scale_sublanes * tile_m, (t_local, topk), np.int32)
     weights = rng.uniform(0.0, 1.0, (t_local, topk)).astype(np.float32)
-    names = _record_pallas_names(monkeypatch)
+    names = record_pallas_names(monkeypatch)
     monkeypatch.setattr(kernel, "_COMBINE_CACHE", {})
 
     with jax.default_device(jax.devices()[0]):
@@ -1397,7 +1378,7 @@ def test_pallas_combine_windowed_tables_match_prefetch_on_chip(
     hidden = lane_blocks * 128
     recv_rows = t_local * topk + 256
     rng = np.random.default_rng(0)
-    names = _record_pallas_names(monkeypatch)
+    names = record_pallas_names(monkeypatch)
     with jax.default_device(jax.devices()[0]):
         arrivals = jnp.asarray(
             rng.standard_normal((recv_rows, lane_blocks, 128)), dtype=jnp.float32

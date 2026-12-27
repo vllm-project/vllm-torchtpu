@@ -37,6 +37,7 @@ client for every registered platform including TPU. Nothing here needs one, but
 do not read the fixture as a claim that the chips stay free.
 """
 
+import dataclasses
 import types
 
 import numpy as np
@@ -910,11 +911,34 @@ def test_build_combine_kernel_rejects_oversized_smem_and_unaligned_tokens(monkey
         lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
     )
     with pytest.raises(
-        ValueError, match=r"1179648 bytes.*1015808-byte SMEM budget.*576 entries"
+        ValueError,
+        match=r"1179648 bytes.*1015808-byte SMEM budget.*576 entries are not",
     ):
         kernel._build_combine_kernel(
             t_local=16384,
             topk=9,
+            hidden=256,
+            lane_blocks=2,
+            wire_dtype=jnp.bfloat16,
+            out_dtype=jnp.bfloat16,
+        )
+    # Aligned windows that do not fit: 256 x 10 tables are 20480 bytes, and
+    # so are the four windows of a step's 640 entries, against 16384 bytes.
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: dataclasses.replace(
+            pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+            smem_capacity_bytes=48 * 1024,
+        ),
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"20480 bytes.*16384-byte SMEM budget.*640 entries need 20480",
+    ):
+        kernel._build_combine_kernel(
+            t_local=256,
+            topk=10,
             hidden=256,
             lane_blocks=2,
             wire_dtype=jnp.bfloat16,

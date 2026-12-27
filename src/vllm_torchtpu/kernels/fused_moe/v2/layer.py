@@ -57,7 +57,6 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     slab_run_copy_runs,
     slab_scatter,
     slab_tables_on_tensorcore,
-    smem_budget,
     step_tile_rows,
     taller_tile_applies,
     token_gather_sort_fits,
@@ -66,14 +65,13 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     weight_format_of_dtype,
 )
 from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
-    COMBINE_WINDOW_ALIGNMENT,
     SCALE_SLAB_WINDOW,
     SLAB_RUN_COPY_MIN_PAIRS_PER_EXPERT,
     build_act_scale_slab,
     build_combine_kernel,
     build_fused_ep_moe_kernel,
     build_slab_run_copy,
-    combine_prefetch_bytes,
+    combine_misfit_reason,
     combine_step_tokens,
     combine_uses_kernel,
     rowquant_fp8,
@@ -177,16 +175,8 @@ def _combine_arrivals(
         return combine(arrivals, coef, rows)
     if combine_step_tokens(t_local):
         logger.info_once(
-            "fused_ep_moe_v2: combine pos and coef tables (%d bytes for "
-            "t_local=%d, topk=%d) exceed the %d-byte SMEM budget, and a "
-            "step's %d entries cannot stream through SMEM windows (they "
-            "must be a multiple of %d); using XLA combine epilogue",
-            combine_prefetch_bytes(t_local, topk),
-            t_local,
-            topk,
-            smem_budget(),
-            combine_step_tokens(t_local) * topk,
-            COMBINE_WINDOW_ALIGNMENT,
+            "fused_ep_moe_v2: %s; using XLA combine epilogue",
+            combine_misfit_reason(t_local, topk),
         )
     rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
     coef_k = coef.T.reshape(-1)  # k-major [K*t_local]

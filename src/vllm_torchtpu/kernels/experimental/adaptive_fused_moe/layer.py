@@ -60,11 +60,9 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.router_ops import (
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.token_parallel import (
     TokenReplicaLayout,
 )
-from vllm_torchtpu.kernels.fused_moe.v2.host import smem_budget
 from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
-    COMBINE_WINDOW_ALIGNMENT,
     build_combine_kernel,
-    combine_prefetch_bytes,
+    combine_misfit_reason,
     combine_step_tokens,
     combine_uses_kernel,
 )
@@ -123,16 +121,8 @@ def _combine_arrivals(
         return combine(arrivals, coef, rows)
     if combine_step_tokens(t_local):
         logger.info_once(
-            "adaptive_fused_moe: combine pos and coef tables (%d bytes for "
-            "t_local=%d, topk=%d) exceed the %d-byte SMEM budget, and a "
-            "step's %d entries cannot stream through SMEM windows (they "
-            "must be a multiple of %d); using XLA combine epilogue",
-            combine_prefetch_bytes(t_local, topk),
-            t_local,
-            topk,
-            smem_budget(),
-            combine_step_tokens(t_local) * topk,
-            COMBINE_WINDOW_ALIGNMENT,
+            "adaptive_fused_moe: %s; using XLA combine epilogue",
+            combine_misfit_reason(t_local, topk),
         )
     rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
     coef_k = coef.T.reshape(-1)  # k-major [K*t_local]
