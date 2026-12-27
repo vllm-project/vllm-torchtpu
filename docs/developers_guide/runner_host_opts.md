@@ -17,3 +17,12 @@ Without coordination, each TP/EP worker triggers automatic CPython generation-2 
 ## Serialized Copy Wait (`tpu_serialize_copy_wait`)
 
 Under async scheduling, both the async-output thread (`get_output`) and the worker main thread (`_modify_prev_results`) can call `AsyncTPUCopyState.wait()` on the same in-flight D2H copy concurrently. Setting `tpu_serialize_copy_wait: true` guards `_wait()` with a per-state lock so only one thread enters `copy_ready_event.synchronize()`.
+
+## Fused Post-Forward Async-Spec Prep (`tpu_postfwd_fused`)
+
+Under async speculative decoding, each chunk normally dispatches three separate small compiled programs (`compiled_subtract_rejected_packed`, `_substitute_placeholder_token`, and `compiled_extract_draft_token_ids`). Setting `tpu_postfwd_fused: true` fuses all three into `compiled_subtract_substitute_extract` for warmed shapes and falls back to separate calls for unwarmed serving shapes without staging redundant substitution indices.
+
+## Speculative Block-Edge GDN Seed Staging (`tpu_l6_seed_spec`)
+
+Under async speculative decoding with Mamba/GDN state alignment, a request whose optimistic end position crosses a single block edge (`low -> low + 1`) normally stalls `_collect_mamba_state_seed_copies` on `previous.wait_for_copy()`. Setting `tpu_l6_seed_spec: true` stages the seed copy to `block(low + 1)` speculatively and resolves the true column on a subsequent step once the D2H copy has landed.
+

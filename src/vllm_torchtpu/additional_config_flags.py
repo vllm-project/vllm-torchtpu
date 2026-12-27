@@ -112,6 +112,17 @@ SERIALIZE_COPY_WAIT_KEY = "tpu_serialize_copy_wait"
 STAGE_TIMING_MODE_KEY = "tpu_stage_timing_mode"
 STAGE_TIMING_MODE_VALUES = frozenset({"full", "cpu", "off"})
 
+# Opt-in fused post-forward async-spec preparation (rejected-draft subtraction,
+# placeholder substitution, and draft extraction in one compiled program).
+# Changes compiled programs, so intentionally NOT in
+# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+POSTFWD_FUSED_KEY = "tpu_postfwd_fused"
+
+# Opt-in speculative block-edge GDN seed staging without waiting on the
+# previous step's sampled-token D2H copy (runner/l6_seedspec.py). Host-only;
+# listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+L6_SEED_SPEC_KEY = "tpu_l6_seed_spec"
+
 
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
     if vllm_config is None:

@@ -271,6 +271,13 @@ Read once at initialization, validated in `TpuPlatform.check_and_update_config()
 | `tpu_gc_worker` | `bool` (`False`) | Enables lockstep generation-2 GC scheduling on async TPU workers (`runner/gc_worker.py`): raises the gen-2 threshold to 1000, untracks pure-int request token lists via `vllm.utils.gc_utils.gc_untrack`, and runs `gc.collect(2)` every 2000 steps on the main thread (including idle DP-EP dummy steps). Default-on / removal condition: becomes default-on (key removed) once multi-rank high-concurrency decode A/B benchmarks confirm lower p90 ITL/E2EL tail latency with no host RSS regression. |
 | `tpu_stage_timing_mode` | `"full" \| "cpu" \| "off"` (`"full"`) | Controls `RunnerStageTiming`: `"full"` records both CPU samples and per-stage `TpuEvent` pairs, `"cpu"` records CPU samples only (skipping `TpuEvent` allocation/recording/polling), and `"off"` skips all timing overhead. Default-on / removal condition: `"off"` (or sink-gated timing) becomes default when no timing sink is configured and profiling benchmarks confirm no regression in KV connector telemetry. |
 | `tpu_serialize_copy_wait` | `bool` (`False`) | Serializes concurrent `AsyncTPUCopyState.wait()` calls between the worker main thread and the async-output thread with a per-state lock so only one thread synchronizes the D2H ready event. Default-on / removal condition: becomes default-on (key removed) once high-concurrency async-scheduling A/B benchmarks confirm no added latency or deadlock risk. |
+| `tpu_l6_seed_spec` | `bool` (`False`) | Stages canonical block-edge GDN seed copies speculatively without waiting on the previous step's sampled-token D2H copy (`runner/l6_seedspec.py`). Host-only; excluded from the compile cache key. Default-on / removal condition: becomes default-on (key removed) once hybrid Mamba/GDN async spec-decode A/B benchmarks confirm lower decode step time and bit-identical greedy outputs on block-edge stay/cross rows. |
+
+#### Compiled-graph runner option (included in compile cache key)
+
+| `--additional-config` key | Type / Default | Description & Default-On / Removal Condition |
+| :--- | :--- | :--- |
+| `tpu_postfwd_fused` | `bool` (`False`) | Fuses deferred rejected-draft subtraction, async placeholder substitution, and draft-token extraction into one compiled program (`compiled_subtract_substitute_extract`). **Included in the TPU compile cache key** because it changes compiled programs (and disables the packed one-transfer subtract). Default-on / removal condition: becomes default-on (key removed) once high-concurrency async spec-decode A/B benchmarks confirm a net decode step-time win that justifies the added compile time. |
 
 ---
 

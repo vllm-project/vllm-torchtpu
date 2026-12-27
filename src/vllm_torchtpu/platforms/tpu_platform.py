@@ -1278,6 +1278,8 @@ class TpuPlatform(Platform):
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
             additional_config_flags.EMIT_PLACEMENT_KEY,
             additional_config_flags.GC_WORKER_KEY,
+            additional_config_flags.L6_SEED_SPEC_KEY,
+            additional_config_flags.POSTFWD_FUSED_KEY,
             additional_config_flags.SERIALIZE_COPY_WAIT_KEY,
             additional_config_flags.STAGE3_PARK_SEND_REGISTRATION_KEY,
             additional_config_flags.NEWREQ_BLKARR_KEY,
