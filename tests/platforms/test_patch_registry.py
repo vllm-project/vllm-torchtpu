@@ -300,6 +300,7 @@ def test_manifest_preserves_lifecycle_dependencies():
     )
     assert code_factors_entry.stages == ("platform_activation", "worker_init")
     assert code_factors_entry.refresh == code_factors_entry.target
+    assert "patch_pallas_lowering_cache" in stages["worker_init"]
 
 
 def test_plugin_import_sets_environment_before_jax():

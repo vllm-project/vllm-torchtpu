@@ -161,6 +161,12 @@ def reload_kernels(modules: Sequence[str] | None = None) -> dict:
         rebuilt.append(name)
     rebuild_s = time.perf_counter() - t0
 
+    from vllm_torchtpu.compilation.pallas_lowering_cache import (
+        clear_pallas_lowering_cache,
+    )
+
+    clear_pallas_lowering_cache()
+
     logger.info(
         "Kernel hot-reload: re-imported %d modules (%.3fs), rebuilt ops %s (%.3fs).",
         len(module_names),
