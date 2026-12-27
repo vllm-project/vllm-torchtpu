@@ -26,6 +26,7 @@ flight (`_FP4_DEPTH` for `write_fp4_runs`' own kernel).
 
 import dataclasses
 import functools
+import math
 from collections.abc import Sequence
 from typing import Any, NamedTuple
 
@@ -107,6 +108,7 @@ def _kernel(
     stage=None,
     first_page=None,
     source=None,
+    fold=None,
 ):
     """In (HBM): each `Rows` target's rows ``[T, W]`` as unsigned ints of its
     slot width (8 bits for 4-bit slots), the lane values ``[T, 128]`` (if
@@ -133,6 +135,10 @@ def _kernel(
     `prologue()` runs first when there are runs, and ``first_page(i)``, if
     given, is the page of run ``i < _DEPTH`` for the copies started before
     `stage` (`msa_dcp_owner_write`: its run tables are still in flight then).
+
+    With a `fold` (`_QueryFold`), its steps run interleaved with the runs,
+    step ``i`` before run ``i``, so each one's copies are in flight while
+    the other computes.
 
     Every index is in bounds by construction (run pages are the valid ones
     the run finders keep, slots stay in the page, staging reads in its
@@ -254,6 +260,8 @@ def _kernel(
     def first_start(i):
         start(i, i, None if first_page is None else first_page(i))
 
+    if fold is not None:
+        fold.start()
     if prologue is not None:
         pl.when(num_runs > 0)(prologue)
     for i in range(_DEPTH):
@@ -279,7 +287,20 @@ def _kernel(
 
         return carry
 
-    jax.lax.fori_loop(0, num_runs, body, 0)
+    if fold is None:
+        jax.lax.fori_loop(0, num_runs, body, 0)
+    else:
+
+        def interleaved(i, carry):
+            pl.when(i < fold.steps)(functools.partial(fold.step, i))
+
+            @pl.when(i < num_runs)
+            def _():
+                body(i, carry)
+
+            return carry
+
+        jax.lax.fori_loop(0, jnp.maximum(num_runs, fold.steps), interleaved, 0)
 
     def drain(r, carry):
         for c in out_copies(r, r % _DEPTH):
@@ -287,6 +308,8 @@ def _kernel(
         return carry
 
     jax.lax.fori_loop(jnp.maximum(num_runs - _DEPTH, 0), num_runs, drain, 0)
+    if fold is not None:
+        fold.finish()
 
 
 def _windowed(spec) -> bool:
@@ -1401,6 +1424,88 @@ class _PackedRunSource:
         )
 
 
+# Tokens per `_QueryFold` step (at most; a divisor of the replica part):
+# 1 MiB of index-query rows at 4 heads, three steps' copies in flight.
+_FOLD_BLOCK = 1024
+_FOLD_DEPTH = 3
+
+
+@dataclasses.dataclass(frozen=True)
+class _QueryFold:
+    """`write_fp4_packed_runs`'s `fold_queries`: the index-query rows of the
+    gather's replica parts rotated into token-major rows ``[T * G, 128]``
+    (`msa_fp4.rotate_packed_head_major_queries`' bits), `block` tokens a step
+    (`_kernel`'s `fold`), each step's rows copied in from the gather in HBM
+    and out to `o_hbm` while the runs compute. In VMEM, XLA would copy the
+    whole gather in ahead of the kernel."""
+
+    x_hbm: Any  # [G, replicas, kv4_packed_rows(part), 128] bf16
+    o_hbm: Any  # [T * G, 128] bf16
+    x_buf: Any  # [depth, G, block, 128]
+    o_buf: Any  # [depth, block * G, 128]
+    h_buf: Any  # [128, 128] bf16: `msa_fp4.hadamard`
+    in_sem: Any
+    out_sem: Any
+    block: int
+    blocks: int  # steps per replica part
+    steps: int
+    interpret: bool
+
+    def _copy_in(self, i, slot):
+        row = pl.multiple_of(i % self.blocks * self.block, self.block)
+        return pltpu.make_async_copy(
+            self.x_hbm.at[:, i // self.blocks, pl.ds(row, self.block)],
+            self.x_buf.at[slot],
+            self.in_sem.at[slot],
+        )
+
+    def _copy_out(self, i, slot):
+        rows = self.o_buf.shape[1]
+        return pltpu.make_async_copy(
+            self.o_buf.at[slot],
+            self.o_hbm.at[pl.ds(pl.multiple_of(i * rows, rows), rows)],
+            self.out_sem.at[slot],
+        )
+
+    def start(self):
+        for i in range(min(self.x_buf.shape[0], self.steps)):
+            self._copy_in(i, i).start()
+        self.h_buf[...] = _hadamard(self.h_buf.shape[0])
+
+    def step(self, i):
+        depth = self.x_buf.shape[0]
+        slot = i % depth
+        self._copy_in(i, slot).wait()
+
+        @pl.when(i >= depth)
+        def _():  # the out buffer's previous step
+            self._copy_out(i - depth, slot).wait()
+
+        msa_fp4.store_rotated_head_pairs(
+            self.x_buf.at[slot], self.h_buf[...], self.o_buf.at[slot], self.interpret
+        )
+        self._copy_out(i, slot).start()
+
+        @pl.when(i + depth < self.steps)
+        def _():
+            self._copy_in(i + depth, slot).start()
+
+    def finish(self):
+        depth = self.x_buf.shape[0]
+        for i in range(max(self.steps - depth, 0), self.steps):
+            self._copy_out(i, i % depth).wait()
+
+
+def _fold_block(part: int) -> int:
+    return math.gcd(part, _FOLD_BLOCK)
+
+
+def fold_queries_ok(num_tokens: int, replicas: int, heads: int) -> bool:
+    """Whether `write_fp4_packed_runs` can fold a `kv4_pack_ok` step's index
+    queries (`fold_queries`): head pairs, and steps of whole bf16 row tiles."""
+    return heads % 2 == 0 and _fold_block(num_tokens // replicas) % 16 == 0
+
+
 def _fp4_packed_kernel(
     num_runs_ref,
     run_page_ref,
@@ -1413,12 +1518,31 @@ def _fp4_packed_kernel(
     part: int,
     replicas: int,
     row0: int,
+    fold_block: int = 0,
+    interpret: bool = False,
     **kw,
 ):
     """`_kernel` over `write_fp4`'s three caches with a `_PackedRunSource`:
     refs are the caches (aliased inputs, then outputs), the source's three
-    buffers, then `_kernel`'s scratch."""
-    caches, bufs, rest = refs[:6], refs[6:9], refs[9:]
+    buffers, then `_kernel`'s scratch. With a `fold_block`, the folded
+    queries follow the cache outputs and the `_QueryFold` buffers the
+    source's."""
+    caches, refs = refs[:6], refs[6:]
+    if fold_block:
+        o_hbm, refs = refs[0], refs[1:]
+    bufs, rest = refs[:3], refs[3:]
+    fold = None
+    if fold_block:
+        fold_bufs, rest = rest[:5], rest[5:]
+        fold = _QueryFold(
+            kv_hbm,
+            o_hbm,
+            *fold_bufs,
+            block=fold_block,
+            blocks=part // fold_block,
+            steps=part * replicas // fold_block,
+            interpret=interpret,
+        )
     source = _PackedRunSource(
         kv_hbm, ik_hbm, *bufs, part, replicas, row0, kw["page_size"]
     )
@@ -1431,6 +1555,7 @@ def _fp4_packed_kernel(
         *caches,
         *rest,
         source=source,
+        fold=fold,
         **kw,
     )
 
@@ -1446,6 +1571,7 @@ def write_fp4_packed_runs(
     slots: jax.Array,
     *,
     max_runs: int,
+    fold_queries: bool = False,
     interpret: bool = False,
 ) -> list[jax.Array]:
     """`write_fp4_window_runs` from the group KV all-gather in its 4-bit form
@@ -1453,7 +1579,12 @@ def write_fp4_packed_runs(
     replicas + j``'s block = `pack_kv4_rows` of part ``j`` of KV head
     ``h``): each run unpacks its window's nibbles and scales into the
     staging instead of rotating and quantizing bf16 keys; the same cache
-    bytes. The heads ``G`` come from the KV cache's row width."""
+    bytes. The heads ``G`` come from the KV cache's row width.
+
+    `fold_queries` (a step that `fold_queries_ok`): the same call also
+    returns the gather's index queries rotated into token-major rows ``[T *
+    G, 128]`` (`msa_fp4.rotate_packed_head_major_queries`' bits) after the
+    caches, folded while the runs' copies are in flight (`_QueryFold`)."""
     num_tokens = index_k.shape[0]
     num_pages, rows_per_page = kv_cache.shape[:2]
     page_size = rows_per_page * 32 // 4
@@ -1471,6 +1602,7 @@ def write_fp4_packed_runs(
         and index_k.shape == (num_tokens, _LANES)
         and index_k.dtype == jnp.bfloat16
         and row0 + 2 * num_heads <= min(scale_pages.shape[1], _LANES)
+        and (not fold_queries or fold_queries_ok(num_tokens, replicas, num_heads))
     ):
         raise ValueError(
             f"write_fp4_packed_runs: kv {kv_packed.shape} {kv_packed.dtype}, index "
@@ -1490,6 +1622,14 @@ def write_fp4_packed_runs(
         pltpu.VMEM((_DEPTH, 2, num_heads, 16, _LANES), jnp.bfloat16),
         pltpu.VMEM((_DEPTH, window, width), index_k.dtype),
     ]
+    fold_block = _fold_block(part) if fold_queries else 0
+    fold_rows = fold_block * num_heads
+    if fold_queries:  # `_QueryFold`'s, after the source's
+        source_bufs += [
+            pltpu.VMEM((_FOLD_DEPTH, num_heads, fold_block, _LANES), jnp.bfloat16),
+            pltpu.VMEM((_FOLD_DEPTH, fold_rows, _LANES), jnp.bfloat16),
+            pltpu.VMEM((_LANES, _LANES), jnp.bfloat16),
+        ] + [pltpu.SemaphoreType.DMA((_FOLD_DEPTH,))] * 2
     scratch = source_bufs + [
         pltpu.VMEM((2 * num_heads, buffer_rows, _LANES), jnp.uint32),
         pltpu.VMEM((1, buffer_rows, _LANES), jnp.uint32),
@@ -1499,6 +1639,7 @@ def write_fp4_packed_runs(
     scratch += [pltpu.SemaphoreType.DMA((_DEPTH,))] * 2
     vmem_bytes = _DEPTH * num_heads * 2 * (_PACK_RECORD_ROWS + 16) * _LANES * 2
     vmem_bytes += _DEPTH * window * width * 2
+    vmem_bytes += (2 * _FOLD_DEPTH * fold_rows + _LANES) * _LANES * 2 * fold_queries
     vmem_bytes += (2 * num_heads + 1 + _DEPTH) * buffer_rows * _LANES * 4
     vmem_bytes += 2 * sum(_DEPTH * c[0].size * c.dtype.itemsize for c in caches)
     kernel = functools.partial(
@@ -1506,6 +1647,8 @@ def write_fp4_packed_runs(
         part=part,
         replicas=replicas,
         row0=row0,
+        fold_block=fold_block,
+        interpret=interpret,
         specs=specs,
         page_size=page_size,
         num_tokens=num_tokens,
@@ -1525,16 +1668,21 @@ def write_fp4_packed_runs(
     inputs = [kv_heads, index_k]
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     first_cache = len(scalars) + len(inputs)
+    out_shape = [jax.ShapeDtypeStruct(c.shape, c.dtype) for c in caches]
+    if fold_queries:
+        out_shape.append(
+            jax.ShapeDtypeStruct((num_tokens * num_heads, _LANES), jnp.bfloat16)
+        )
     return tight_vmem.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=len(scalars),
             grid=(1,),
             in_specs=[any_spec] * (len(inputs) + len(caches)),
-            out_specs=[any_spec] * len(caches),
+            out_specs=[any_spec] * len(out_shape),
             scratch_shapes=scratch,
         ),
-        out_shape=[jax.ShapeDtypeStruct(c.shape, c.dtype) for c in caches],
+        out_shape=out_shape,
         input_output_aliases={first_cache + i: i for i in range(len(caches))},
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),

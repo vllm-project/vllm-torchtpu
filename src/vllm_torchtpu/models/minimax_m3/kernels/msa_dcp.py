@@ -3645,10 +3645,12 @@ def _write_tokens(
     interpret: bool,
     kv_head_major: jax.Array | None = None,
     kv_packed: jax.Array | None = None,
-) -> tuple[jax.Array, jax.Array, jax.Array | None]:
+    fold_queries: bool = False,
+) -> tuple[jax.Array, ...]:
     """Write a step's K/V rows and index keys at their owner `pages`
-    (4-bit caches with `scale_cache`; `kv_head_major` / `kv_packed` as
-    `msa.write_fp4`): ``(kv_cache, index_cache, scale_cache)``."""
+    (4-bit caches with `scale_cache`; `kv_head_major` / `kv_packed` /
+    `fold_queries` as `msa.write_fp4`): ``(kv_cache, index_cache,
+    scale_cache[, folded queries])``."""
     if scale_cache is not None:
         return msa.write_fp4(
             kv_cache,
@@ -3662,6 +3664,7 @@ def _write_tokens(
             max_num_seqs=max_num_seqs,
             kv_head_major=kv_head_major,
             kv_packed=kv_packed,
+            fold_queries=fold_queries,
             interpret=interpret,
         )
     kv_rows = jnp.concatenate([k, v], axis=-1).reshape(k.shape[0], -1)
@@ -3691,12 +3694,14 @@ def msa_write_dcp(
     interpret: bool = False,
     kv_head_major: jax.Array | None = None,
     kv_packed: jax.Array | None = None,
+    fold_queries: bool = False,
 ) -> tuple[jax.Array, ...]:
     """The writes of `msa_write_and_candidates_dcp` alone, the same cache
     bytes, for a Shared layer of MSA index reuse (`index_reuse`: it attends
     over a Full layer's selection, so it scores nothing). Returns
-    ``(kv_cache, index_cache[, scale_cache])``; `kv_head_major` / `kv_packed`
-    (with `k` / `v` None) as `msa.write_fp4`."""
+    ``(kv_cache, index_cache[, scale_cache][, folded queries])``;
+    `kv_head_major` / `kv_packed` (with `k` / `v` None) / `fold_queries` as
+    `msa.write_fp4`."""
     num_tokens = index_k.shape[0]
     rank = rank_array(rank)[0]
     block_size = msa.page_size(kv_cache)
@@ -3712,7 +3717,7 @@ def msa_write_dcp(
         rank=rank,
         dcp=dcp,
     )
-    kv_cache, index_cache, scale_cache = _write_tokens(
+    kv_cache, index_cache, scale_cache, *folded = _write_tokens(
         k,
         v,
         index_k,
@@ -3725,10 +3730,11 @@ def msa_write_dcp(
         interpret=interpret,
         kv_head_major=kv_head_major,
         kv_packed=kv_packed,
+        fold_queries=fold_queries,
     )
     if scale_cache is None:
         return kv_cache, index_cache
-    return kv_cache, index_cache, scale_cache
+    return kv_cache, index_cache, scale_cache, *folded
 
 
 def msa_write_and_candidates_dcp(
