@@ -119,6 +119,29 @@ class DensePrefixPlanTest(absltest.TestCase):
         np.testing.assert_array_equal(meta, [0, 160, 150])  # 10 batches of 16
 
 
+class ChunkSizesTest(absltest.TestCase):
+    def test_interior_chunks_between_edge_chunks(self):
+        self.assertEqual(
+            sparse_mla._chunk_sizes(1024, 64, 128), (64,) + (128,) * 7 + (64,)
+        )
+        self.assertEqual(sparse_mla._chunk_sizes(256, 64, 128), (64, 128, 64))
+
+    def test_uniform_when_interior_chunks_do_not_apply(self):
+        for args in (
+            (1024, 64, None),
+            (1024, 64, 64),  # not wider
+            (1024, 64, 96),  # not a multiple
+            (1024, 32, 128),  # 960 interior tokens are not whole chunks
+            (128, 64, 128),  # no interior
+            (64, 32, 128),
+        ):
+            num_tokens, chunk, _ = args
+            self.assertEqual(
+                sparse_mla._chunk_sizes(*args), (chunk,) * (num_tokens // chunk)
+            )
+        self.assertEqual(sparse_mla._chunk_sizes(16, 64, 128), (16,))
+
+
 @pytest.mark.tpu_test
 class DensePrefixAttentionTest(absltest.TestCase):
     def test_dense_prefix_matches_the_gather_path(self):
@@ -163,6 +186,57 @@ class DensePrefixAttentionTest(absltest.TestCase):
             atol=2e-2,
             rtol=2e-2,
         )
+
+    def test_interior_chunks_are_bit_exact(self):
+        """128-token interior chunks == 64-token chunks, bit for bit, on mixed
+        steps whose dense prefix ends inside an interior chunk (that chunk
+        attends all its rows; the dense kernel rewrites its dense half), lies
+        on a chunk edge, or is absent."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("needs a TPU SparseCore")
+        rng = np.random.default_rng(6)
+        num_tokens, num_decode, heads = 1024, 47, 64
+        pages, pages_per_seq, max_seqs = 768, 72, 64
+        nope = rng.integers(0, 0x7E, (pages, PAGE, 4, 128), np.uint8)
+        rope = rng.integers(0, 0x7E, (pages, PAGE, 64), np.uint8)
+        table = np.zeros((max_seqs, pages_per_seq), np.int32)
+        table[: num_decode + 1] = rng.integers(
+            0, pages, (num_decode + 1, pages_per_seq), np.int32
+        )
+        cu = np.full((max_seqs + 1,), num_tokens, np.int32)
+        cu[: num_decode + 1] = np.arange(num_decode + 1)
+        q = rng.standard_normal((num_tokens, heads, 576)).astype(np.float32) * 0.1
+        # The dense rows end inside the first interior chunk (tokens [64, 192)),
+        # at its end, past the last chunk, or there are none.
+        for prefill_start in (1954, 1902, 977, 5862):
+            topk, _, _ = _mixed_step(
+                rng,
+                num_tokens=num_tokens,
+                num_decode=num_decode,
+                prefill_start=prefill_start,
+            )
+            args = (
+                jnp.asarray(q[..., :512], jnp.bfloat16),
+                jnp.asarray(native_sc_cache_layout.pack_nope(nope)),
+                jnp.asarray(native_sc_cache_layout.pack_rope_packed(rope)),
+                jnp.asarray(topk),
+                jnp.asarray(table.reshape(-1)),
+                jnp.asarray(cu),
+                jnp.asarray([num_decode, num_decode + 1, num_decode + 1], jnp.int32),
+            )
+            kwargs = dict(
+                sm_scale=0.0625,
+                cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+                q_pe=jnp.asarray(q[..., 512:], jnp.bfloat16),
+            )
+            interior = sparse_mla.sparse_ragged_paged_attention(*args, **kwargs)
+            uniform = sparse_mla.sparse_ragged_paged_attention(
+                *args, interior_chunk_size=None, **kwargs
+            )
+            interior, uniform = (np.asarray(x, np.float32) for x in (interior, uniform))
+            np.testing.assert_array_equal(interior, uniform, err_msg=f"{prefill_start}")
+            # Positive control: the comparison must be able to fail.
+            self.assertGreater(np.abs(interior - q[..., :512]).max(), 2e-2)
 
 
 if __name__ == "__main__":

@@ -729,16 +729,19 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             (64, 52, None, None, 160),
         ),
         total_pages=(3957, 4096),
+        interior=(None, 128),
     )
-    def test_chunk_gather_tables_match_reference(self, case, total_pages):
+    def test_chunk_gather_tables_match_reference(self, case, total_pages, interior):
         """`prepare_chunk_gather_tables` == `prepare_gather_indices` rows, with
         `_chunk_sequence_stage`'s positions and `StageLayout.pack` stage
-        vectors, chunk by chunk, bit for bit (incl. the `-1` scatter)."""
+        vectors, chunk by chunk, bit for bit (incl. the `-1` scatter), with
+        uniform chunks and with wider interior chunks."""
         num_tokens, decodes, prefix, token_end, pages_per_seq = case
         if jax.devices()[0].platform != "tpu":
             self.skipTest("Mosaic kernel requires a TPU")
         page_size, topk, max_seqs = 128, 2048, 64
         chunk = min(64, num_tokens)
+        chunk_sizes = sparse_mla._chunk_sizes(num_tokens, chunk, interior)
         rng = np.random.default_rng(num_tokens + decodes)
         page_table = jnp.asarray(
             rng.integers(0, total_pages, size=max_seqs * pages_per_seq), jnp.int32
@@ -777,18 +780,20 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             total_num_pages=total_pages,
             pages_per_seq=pages_per_seq,
             stage=stage,
+            chunk_sizes=chunk_sizes,
         )
         np.testing.assert_array_equal(np.asarray(got_kv_lens), np.asarray(kv_lens))
         table = np.asarray(table).reshape(num_tokens, topk)
-        layout = native_sc_gather.StageLayout(
-            max_pages=pages_per_seq,
-            page_rows=page_size,
-            num_rows=chunk,
-            log_atoms_per_row=0,
-        )
-        num_chunks = num_tokens // chunk
-        for c in range(num_chunks):
-            rows = slice(c * chunk, (c + 1) * chunk)
+        num_chunks = len(chunk_sizes)
+        for c, size in enumerate(chunk_sizes):
+            start = sum(chunk_sizes[:c])
+            rows = slice(start, start + size)
+            layout = native_sc_gather.StageLayout(
+                max_pages=pages_per_seq,
+                page_rows=page_size,
+                num_rows=size,
+                log_atoms_per_row=0,
+            )
             if not stage:
                 np.testing.assert_array_equal(table[rows], np.asarray(phys)[rows])
                 continue
@@ -797,8 +802,8 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
                 phys,
                 seq_ids,
                 page_table,
-                start_pos=c * chunk,
-                end_pos=(c + 1) * chunk,
+                start_pos=start,
+                end_pos=start + size,
                 token_end=end,
                 page_size=page_size,
                 pages_per_seq=pages_per_seq,

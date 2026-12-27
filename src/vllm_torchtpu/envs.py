@@ -1147,7 +1147,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # holds `num_tokens / chunk` gather + attention kernel pairs per layer;
     # bigger chunks compile faster but need a bigger gather buffer
     # (chunk * top-k rows) and pipeline gather with attention more coarsely.
-    # Unset keeps the kernel default (64).
+    # Set, every chunk has this size; unset keeps the kernel default (64-token
+    # first and last chunks around 128-token ones).
     "TPU_SPARSE_MLA_CHUNK_TOKENS": env_positive_int_or_none(
         "TPU_SPARSE_MLA_CHUNK_TOKENS"
     ),

@@ -77,9 +77,10 @@ def sparse_mla_chunk_kwargs() -> dict[str, int]:
     """Kernel kwargs for the sparse MLA gather + attention chunk size.
 
     Empty unless `TPU_SPARSE_MLA_CHUNK_TOKENS` is set, so the kernel keeps its
-    default chunk. The chunk must be a multiple of the attention kernel's batch
-    size: the attention grid walks a chunk in whole batches, and the SparseCore
-    gather splits a chunk's `chunk * topk` rows into whole owner batches.
+    default chunks. Set, every chunk has that size (no wider interior chunks).
+    The chunk must be a multiple of the attention kernel's batch size: the
+    attention grid walks a chunk in whole batches, and the SparseCore gather
+    splits a chunk's `chunk * topk` rows into whole owner batches.
     """
     chunk = envs.TPU_SPARSE_MLA_CHUNK_TOKENS
     if chunk is None:
@@ -90,7 +91,7 @@ def sparse_mla_chunk_kwargs() -> dict[str, int]:
             f"TPU_SPARSE_MLA_CHUNK_TOKENS={chunk} must be a multiple of the "
             f"sparse MLA attention kernel batch size ({batch})."
         )
-    return {"gather_and_attention_chunk_size": chunk}
+    return {"gather_and_attention_chunk_size": chunk, "interior_chunk_size": None}
 
 
 def _resolve_sparse_mla_split_q(ql_nope: jax.Array, q_pe: jax.Array) -> bool:

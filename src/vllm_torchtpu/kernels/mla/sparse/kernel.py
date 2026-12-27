@@ -30,6 +30,10 @@ DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
 TENSORCORE_CACHE_LAYOUT = "tensorcore"
 SPARSECORE_CACHE_LAYOUT = "sparsecore"
 DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE = 64
+# Between a first and a last `gather_and_attention_chunk_size`-token chunk, calls
+# gather and attend in chunks of this many tokens
+# (`sparse_ragged_paged_attention`'s `interior_chunk_size`).
+DEFAULT_INTERIOR_CHUNK_SIZE = 128
 DEFAULT_ATTENTION_KERNEL_BATCH_SIZE = 16
 # Atoms the native SparseCore gather keeps in flight in its DMA ring; 0 serves
 # the gather with its nested `emit_pipeline` instead.
@@ -372,21 +376,30 @@ def _chunk_gather_tables_kernel(
     token_end_ref,  # SMEM i32[1]
     topk_ref,  # i32[chunk_size * rows_per_token, 128]: the chunk's top-k
     pages_ref,  # i32[max_num_seqs, padded_pps]: page table, zero-padded
-    table_ref,  # out, like topk_ref: the chunk's gather indices
-    kv_lens_ref,  # out i32[num_chunks, chunk_size], resident
-    *refs,  # [out i32[stage_rows, 128]: the chunk's stage vector], windows
+    *refs,
     chunk_size: int,
+    first_token: int,
+    chunk_stride: int,
+    num_aliased: int,
     topk: int,
     page_size: int,
     pages_per_seq: int,
     total_num_pages: int,
     stage_layout: native_sc_gather.StageLayout | None,
 ):
-    """One chunk of `prepare_chunk_gather_tables`; see there."""
-    *stage_refs, windows_ref = refs  # windows: i32[chunk rows, padded_pps]
+    """One chunk of `prepare_chunk_gather_tables`; see there.
+
+    `refs`: `num_aliased` unread inputs (earlier chunks' outputs, aliased to
+    the outputs below), the outputs `table_ref` (like `topk_ref`: the chunk's
+    gather indices), `kv_lens_ref` (i32[num_chunks, chunk_size], resident) and
+    [`stage_ref` (i32[stage_rows, 128]: the chunk's stage vector)], then the
+    page-table window scratch. The call's chunk `c` is tokens
+    `[first_token + c * chunk_stride, +chunk_size)`.
+    """
+    table_ref, kv_lens_ref, *stage_refs, windows_ref = refs[num_aliased:]
     rows_per_token = topk // _GATHER_PAGE_CHUNK
     chunk = pl.program_id(0)
-    start = chunk * chunk_size
+    start = first_token + chunk * chunk_stride
     token_end = token_end_ref[0]
     idx = topk_ref[...]
     row = lax.broadcasted_iota(jnp.int32, idx.shape, 0)
@@ -534,6 +547,33 @@ def _chunk_tables_window_bytes(chunk_size: int, topk: int, pages_per_seq: int) -
     return rows * align_to(pages_per_seq, _GATHER_PAGE_CHUNK) * 4
 
 
+def _chunk_runs(
+    chunk_sizes: tuple[int, ...],
+) -> list[tuple[int, list[int], list[int]]]:
+    """`(size, chunk indices, first tokens)` per run of equal-size chunks.
+
+    One `pallas_call` grid walks a run, so its chunks are evenly spaced in
+    index and token: all chunks of a size when they are, else each stretch of
+    adjacent ones.
+    """
+    starts = [sum(chunk_sizes[:i]) for i in range(len(chunk_sizes))]
+    runs = []
+    for size in dict.fromkeys(chunk_sizes):
+        idx = [i for i, s in enumerate(chunk_sizes) if s == size]
+        firsts = [starts[i] for i in idx]
+        if all(
+            len({b - a for a, b in zip(seq, seq[1:])}) <= 1 for seq in (idx, firsts)
+        ):
+            runs.append((size, idx, firsts))
+            continue
+        begin = 0
+        for k in range(1, len(idx) + 1):
+            if k == len(idx) or idx[k] != idx[k - 1] + 1:
+                runs.append((size, idx[begin:k], firsts[begin:k]))
+                begin = k
+    return runs
+
+
 def prepare_chunk_gather_tables(
     topk_rows: jax.Array,  # i32[num_tokens * topk // 128, 128]
     page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
@@ -546,6 +586,7 @@ def prepare_chunk_gather_tables(
     total_num_pages: int,
     pages_per_seq: int,
     stage: bool = False,
+    chunk_sizes: tuple[int, ...] | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
     """Every chunk's SparseCore gather indices (and stage vectors), in one pass.
 
@@ -559,14 +600,17 @@ def prepare_chunk_gather_tables(
     too. `stages` (None without `stage`) is i32[num_chunks * stride], chunk
     `c`'s `native_sc_gather.StageLayout` vector starting at `c * stride`,
     `stride = stages.size // num_chunks`.
+    `chunk_sizes` (default: `chunk_size` throughout) lists the chunks' token
+    counts in order; one `pallas_call` covers each distinct size.
     """
     num_tokens = seq_ids.shape[0]
     rows_per_token = topk // _GATHER_PAGE_CHUNK
-    chunk_rows = chunk_size * rows_per_token
+    if chunk_sizes is None:
+        chunk_sizes = (chunk_size,) * (num_tokens // max(chunk_size, 1))
     if (
         topk % _GATHER_PAGE_CHUNK
-        or num_tokens % chunk_size
-        or chunk_rows % 8
+        or sum(chunk_sizes) != num_tokens
+        or any(size * rows_per_token % 8 for size in chunk_sizes)
         or topk_rows.shape != (num_tokens * rows_per_token, _GATHER_PAGE_CHUNK)
         or page_size & (page_size - 1)
     ):
@@ -574,74 +618,117 @@ def prepare_chunk_gather_tables(
             f"chunk gather tables need a power-of-two page size ({page_size}), "
             f"top-k rows {topk_rows.shape} of {num_tokens} tokens x {topk} "
             f"(a multiple of {_GATHER_PAGE_CHUNK}) and whole (8, 128) chunks of "
-            f"{chunk_size} tokens"
+            f"{chunk_sizes} tokens"
         )
-    num_chunks = num_tokens // chunk_size
+    num_chunks = len(chunk_sizes)
     max_num_seqs = page_indices.shape[0] // pages_per_seq
     padded_pps = align_to(pages_per_seq, _GATHER_PAGE_CHUNK)
     page_table = jnp.pad(
         page_indices.reshape(max_num_seqs, pages_per_seq),
         ((0, 0), (0, padded_pps - pages_per_seq)),
     )
-    stage_layout = None
-    out_specs = [
-        pl.BlockSpec((chunk_rows, _GATHER_PAGE_CHUNK), lambda c, *_: (c, 0)),
-        pl.BlockSpec((num_chunks, chunk_size), lambda c, *_: (0, 0)),
-    ]
-    out_shape = [
-        jax.ShapeDtypeStruct(topk_rows.shape, jnp.int32),
-        jax.ShapeDtypeStruct((num_chunks, chunk_size), jnp.int32),
-    ]
-    if stage:
-        stage_layout = native_sc_gather.StageLayout(
+
+    def stage_layout_of(size: int) -> native_sc_gather.StageLayout:
+        return native_sc_gather.StageLayout(
             max_pages=pages_per_seq,
             page_rows=page_size,
-            num_rows=chunk_size,
+            num_rows=size,
             log_atoms_per_row=0,  # unused here: the gather derives it
         )
-        stage_rows = align_to(cdiv(stage_layout.size, _GATHER_PAGE_CHUNK), 8)
-        out_specs.append(
-            pl.BlockSpec((stage_rows, _GATHER_PAGE_CHUNK), lambda c, *_: (c, 0))
-        )
-        out_shape.append(
-            jax.ShapeDtypeStruct(
-                (num_chunks * stage_rows, _GATHER_PAGE_CHUNK), jnp.int32
-            )
-        )
-    outs = pl.pallas_call(
-        functools.partial(
-            _chunk_gather_tables_kernel,
-            chunk_size=chunk_size,
-            topk=topk,
-            page_size=page_size,
-            pages_per_seq=pages_per_seq,
-            total_num_pages=total_num_pages,
-            stage_layout=stage_layout,
-        ),
-        grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
-            in_specs=[
-                pl.BlockSpec((chunk_rows, _GATHER_PAGE_CHUNK), lambda c, *_: (c, 0)),
-                pl.BlockSpec(page_table.shape, lambda c, *_: (0, 0)),
-            ],
-            out_specs=out_specs,
-            grid=(num_chunks,),
-            scratch_shapes=[pltpu.VMEM((chunk_rows, padded_pps), jnp.int32)],
-        ),
-        out_shape=out_shape,
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary",),
-            disable_bounds_checks=True,
-        ),
-        name="chunk_gather_tables",
-    )(
-        seq_ids.astype(jnp.int32),
-        jnp.reshape(token_end, (1,)).astype(jnp.int32),
-        topk_rows,
-        page_table,
+
+    stage_rows = max(
+        align_to(cdiv(stage_layout_of(size).size, _GATHER_PAGE_CHUNK), 8)
+        for size in chunk_sizes
     )
-    stages = None if stage_layout is None else outs[2].reshape(-1)
-    return outs[0], outs[1].reshape(-1), stages
+    aliased: list[jax.Array] = []  # the previous run's table [and stages]
+    kv_lens_rows: dict[int, jax.Array] = {}  # chunk index -> i32[size]
+    for size, idx, firsts in _chunk_runs(chunk_sizes):
+        run_len = len(idx)
+        first, stride = firsts[0], (firsts[1] - firsts[0] if run_len > 1 else 0)
+        index_step = idx[1] - idx[0] if run_len > 1 else 0
+        chunk_rows = size * rows_per_token
+        if first % size == 0 and stride % size == 0:
+            rows_spec = pl.BlockSpec(
+                (chunk_rows, _GATHER_PAGE_CHUNK),
+                lambda c, *_, b=first // size, d=stride // size: (b + c * d, 0),
+            )
+        else:
+            rows_spec = pl.BlockSpec(
+                (pl.Element(chunk_rows), pl.Element(_GATHER_PAGE_CHUNK)),
+                lambda c, *_, b=first, d=stride: ((b + c * d) * rows_per_token, 0),
+            )
+        stage_layout = stage_layout_of(size) if stage else None
+        out_specs = [
+            rows_spec,
+            pl.BlockSpec((run_len, size), lambda c, *_: (0, 0)),
+        ]
+        out_shape = [
+            jax.ShapeDtypeStruct(topk_rows.shape, jnp.int32),
+            jax.ShapeDtypeStruct((run_len, size), jnp.int32),
+        ]
+        if stage:
+            out_specs.append(
+                pl.BlockSpec(
+                    (stage_rows, _GATHER_PAGE_CHUNK),
+                    lambda c, *_, b=idx[0], d=index_step: (b + c * d, 0),
+                )
+            )
+            out_shape.append(
+                jax.ShapeDtypeStruct(
+                    (num_chunks * stage_rows, _GATHER_PAGE_CHUNK), jnp.int32
+                )
+            )
+        outs = pl.pallas_call(
+            functools.partial(
+                _chunk_gather_tables_kernel,
+                chunk_size=size,
+                first_token=first,
+                chunk_stride=stride,
+                num_aliased=len(aliased),
+                topk=topk,
+                page_size=page_size,
+                pages_per_seq=pages_per_seq,
+                total_num_pages=total_num_pages,
+                stage_layout=stage_layout,
+            ),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=2,
+                in_specs=[
+                    rows_spec,
+                    pl.BlockSpec(page_table.shape, lambda c, *_: (0, 0)),
+                    *[pl.BlockSpec(memory_space=pl.ANY) for _ in aliased],
+                ],
+                out_specs=out_specs,
+                grid=(run_len,),
+                scratch_shapes=[pltpu.VMEM((chunk_rows, padded_pps), jnp.int32)],
+            ),
+            out_shape=out_shape,
+            # Operand 4 on (after 2 scalar prefetches, top-k, page table): the
+            # earlier runs' table [and stages], which this run completes.
+            input_output_aliases={
+                4 + k: out for k, out in enumerate((0, 2)[: len(aliased)])
+            },
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("arbitrary",),
+                disable_bounds_checks=True,
+            ),
+            name="chunk_gather_tables",
+        )(
+            seq_ids.astype(jnp.int32),
+            jnp.reshape(token_end, (1,)).astype(jnp.int32),
+            topk_rows,
+            page_table,
+            *aliased,
+        )
+        aliased = [outs[0], *outs[2:]]
+        for k, i in enumerate(idx):
+            kv_lens_rows[i] = outs[1][k]
+    if len(set(chunk_sizes)) == 1:
+        kv_lens = outs[1].reshape(-1)
+    else:
+        kv_lens = jnp.concatenate([kv_lens_rows[i] for i in range(num_chunks)])
+    stages = aliased[1].reshape(-1) if stage else None
+    return aliased[0], kv_lens, stages
 
 
 def capped_live_windows(
@@ -708,7 +795,9 @@ def capped_live_windows(
 def _attention_kernel(
     # Prefetch
     kv_lens_ref,  # [max_num_tokens] valid top-k count per query token
-    start_end_seq_idx_ref,  # [2] (start_seq_idx, end_seq_idx)
+    # [3] (start_seq_idx, end_seq_idx, gather_origin) [+ prefix_end]: the
+    # gathered buffers' row 0 is token gather_origin.
+    start_end_seq_idx_ref,
     sem_ids_ref,  # [2] (bi_sem_idx, bo_sem_idx)
     # Input
     q_hbm_ref,  # [max_num_tokens, num_q_heads, head_dim]
@@ -815,8 +904,9 @@ def _attention_kernel(
 
     start_seq_idx = start_end_seq_idx_ref[0]
     end_seq_idx = start_end_seq_idx_ref[1]
+    gather_origin = start_end_seq_idx_ref[2]
     if preserve_suffix:
-        prefix_end = start_end_seq_idx_ref[2]
+        prefix_end = start_end_seq_idx_ref[3]
 
     batch_start_seq_idx = start_seq_idx + pl.program_id(0) * batch_size
     batch_end_seq_idx = batch_start_seq_idx + batch_size - 1
@@ -926,7 +1016,7 @@ def _attention_kernel(
 
         # The index into cache_kv_hbm_ref should be relative to the current
         # chunk.
-        page_idx_start = seq_idx_start - start_seq_idx
+        page_idx_start = seq_idx_start - gather_origin
         if not wait:
             _async_copy(
                 cache_kv_nope_hbm_ref.at[pl.ds(page_idx_start, batch_size)],
@@ -1259,7 +1349,7 @@ def _attention_kernel(
 
             @pl.when(kv_len > bkv_sz)
             def _fix():
-                local_idx = seq_idx - start_seq_idx
+                local_idx = seq_idx - gather_origin
                 num_windows = cdiv(kv_len, bkv_sz)
                 for cp in window_copies(local_idx, 1, 1):
                     cp.start()
@@ -1513,6 +1603,7 @@ def prepare_outputs(
         "k_scale",
         "attention_kernel_batch_size",
         "gather_and_attention_chunk_size",
+        "interior_chunk_size",
         "vmem_limit_bytes",
         "return_lse",
         "cache_layout",
@@ -1552,6 +1643,7 @@ def sparse_ragged_paged_attention(
     k_scale: float = 1.0,
     # Kernel optimization params.
     gather_and_attention_chunk_size: int = (DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE),
+    interior_chunk_size: int | None = DEFAULT_INTERIOR_CHUNK_SIZE,
     attention_kernel_batch_size: int = DEFAULT_ATTENTION_KERNEL_BATCH_SIZE,
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
     return_lse: bool = False,
@@ -1593,6 +1685,13 @@ def sparse_ragged_paged_attention(
         k is also the total number of sequences.
       sm_scale: the softmax scale which will be applied to the Q@K^T.
       k_scale: per-tensor dequantization scale for the fp8 nope cache.
+      interior_chunk_size: SparseCore layout, uncapped (None disables):
+        between a first and a last `gather_and_attention_chunk_size`-token
+        chunk, gather and attend in chunks of this many tokens when it is a
+        larger multiple of that chunk and they tile the call. The edge
+        chunks keep the first gather and the last, uncontended attention
+        short; the wide ones halve the per-chunk gather and attention calls.
+        Same output for every row.
       vmem_limit_bytes: the vmem limit for the pallas kernel.
       return_lse: also return the per-(token, head) log-sum-exp of the attention
         scores. Needed only when `topk_indices` holds a slice of a token's
@@ -1797,7 +1896,13 @@ def sparse_ragged_paged_attention(
         gather_and_attention_chunk_size = decode_chunk_size
         attention_kernel_batch_size = decode_batch_size
         small_chunk_tokens = 0
-    num_chunks = cdiv(q.shape[0], gather_and_attention_chunk_size)
+        interior_chunk_size = None
+    chunk_sizes = _chunk_sizes(
+        q.shape[0],
+        gather_and_attention_chunk_size,
+        interior_chunk_size if sparsecore_layout and topk_cap is None else None,
+    )
+    num_chunks = len(chunk_sizes)
     # With the cap, translate the top-k once per call straight into the capped
     # window-major layout, live windows only (`prepare_capped_window_indices`),
     # whenever every chunk has one static size; otherwise the full-width
@@ -1821,7 +1926,7 @@ def sparse_ragged_paged_attention(
         and uniform_chunk * topk // _GATHER_PAGE_CHUNK % 8 == 0
         and page_size & (page_size - 1) == 0
         and _chunk_tables_window_bytes(
-            uniform_chunk, topk, page_indices.shape[0] // (cu_q_lens.shape[0] - 1)
+            max(chunk_sizes), topk, page_indices.shape[0] // (cu_q_lens.shape[0] - 1)
         )
         <= _CHUNK_TABLES_WINDOW_BYTES
     )
@@ -1921,6 +2026,10 @@ def sparse_ragged_paged_attention(
             rope_words,
         )
 
+    if stage_pages_per_seq and len({stages_chunk(c) for c in chunk_sizes}) > 1:
+        raise ValueError(
+            f"chunks of {sorted(set(chunk_sizes))} tokens must all stage or not"
+        )
     gather_table = stage_vectors = None
     if chunk_tables:
         assert seq_ids is not None and page_indices is not None
@@ -1937,6 +2046,7 @@ def sparse_ragged_paged_attention(
             total_num_pages=cache_kv_nope.shape[0],
             pages_per_seq=page_indices.shape[0] // (cu_q_lens.shape[0] - 1),
             stage=stages_chunk(uniform_chunk),
+            chunk_sizes=chunk_sizes,
         )
         gather_table = table_rows.reshape(q.shape[0], topk)
 
@@ -1974,9 +2084,9 @@ def sparse_ragged_paged_attention(
         else None
     )
 
-    for i in range(num_chunks):
-        start_pos = i * gather_and_attention_chunk_size
-        end_pos = min(start_pos + gather_and_attention_chunk_size, q.shape[0])
+    for i, size in enumerate(chunk_sizes):
+        start_pos = sum(chunk_sizes[:i])
+        end_pos = min(start_pos + size, q.shape[0])
         stage = packed_stage = None
         if stage_vectors is not None:
             stride = stage_vectors.size // num_chunks
@@ -2031,7 +2141,13 @@ def sparse_ragged_paged_attention(
             q_pe=q_pe,
             lse_lane_dense=lse_lane_dense,
             gather_stage=stage,
-            dense_chunk=None if dense_chunks is None else dense_chunks[i],
+            dense_chunk=(
+                None
+                if dense_chunks is None
+                else _dense_units(
+                    dense_chunks, start_pos, end_pos, gather_and_attention_chunk_size
+                )
+            ),
             gather_table=gather_table,
             packed_stage=packed_stage,
             packed_rope=packed_rope,
@@ -2069,6 +2185,44 @@ def sparse_ragged_paged_attention(
             return out, cast(jax.Array, lse)[:, :actual_num_q_heads]
         return out, cast(jax.Array, lse)[:, :actual_num_q_heads, 0]
     return out
+
+
+def _chunk_sizes(
+    num_tokens: int, chunk_size: int, interior_chunk_size: int | None
+) -> tuple[int, ...]:
+    """Token counts of the call's gather + attention chunks, in order.
+
+    A first and a last `chunk_size` chunk around `interior_chunk_size` ones
+    when `interior_chunk_size` is a larger multiple of `chunk_size` and those
+    tile `num_tokens` exactly; otherwise `chunk_size` throughout (the last
+    chunk may be short).
+    """
+    interior = num_tokens - 2 * chunk_size
+    if (
+        interior_chunk_size is None
+        or interior_chunk_size <= chunk_size
+        or interior_chunk_size % chunk_size
+        or interior <= 0
+        or interior % interior_chunk_size
+    ):
+        return tuple(
+            min(chunk_size, num_tokens - start)
+            for start in range(0, num_tokens, chunk_size)
+        )
+    return (
+        (chunk_size,)
+        + (interior_chunk_size,) * (interior // interior_chunk_size)
+        + (chunk_size,)
+    )
+
+
+def _dense_units(
+    dense: jax.Array, start_pos: int, end_pos: int, unit: int
+) -> jax.Array:
+    """`sparse_attention_chunk`'s `dense_chunk`: the flags of the `unit`-token
+    dense-prefix chunks in `[start_pos, end_pos)` (a scalar for one)."""
+    units = dense[start_pos // unit : cdiv(end_pos, unit)]
+    return units[0] if units.shape[0] == 1 else units
 
 
 def _stage_pages_per_seq(
@@ -2313,10 +2467,11 @@ def sparse_attention_chunk(
     `gather_stage` (SparseCore layout, uncapped): `(indices, stage)` from
     `_chunk_sequence_stage`, the chunk's gather indices and the
     `dsa_gather_native_sc` `stage` they are relative to.
-    `dense_chunk` (SparseCore layout, uncapped; bool scalar): when set, the
-    chunk's rows are attended by `dense_prefix.dense_prefix_attention`
-    instead, so its gather and sparse attention do nothing (zero live rows,
-    an empty grid) and its rows keep their values.
+    `dense_chunk` (SparseCore layout, uncapped; bool scalar, or bool[2] for a
+    chunk of two `dense_prefix` chunks): the rows of a set flag are attended
+    by `dense_prefix.dense_prefix_attention` instead, so this chunk neither
+    attends nor writes them (they keep their queries), and gathers nothing
+    when every flag is set.
     `gather_table` (SparseCore layout, uncapped; i32[max_num_tokens, topk],
     from `prepare_chunk_gather_tables`): the call's gather indices, of which
     the chunk gathers rows `[start_pos, end_pos)`; `physical_indices` is then
@@ -2358,7 +2513,7 @@ def sparse_attention_chunk(
         cache_kv_nope: jax.Array,
         cache_kv_rope: jax.Array,  # [num_tokens, topk, rope_dim] (gathered)
         kv_lens: jax.Array,  # i32[max_num_tokens]
-        start_seq_idx: int,
+        start_seq_idx: int | jax.Array,
         end_seq_idx: jax.Array,  # i32
         kernel_batch_size: int,
         lse: jax.Array | None = None,  # f32[max_num_tokens, num_q_heads, 1]
@@ -2436,12 +2591,13 @@ def sparse_attention_chunk(
                 pltpu.VMEM((2, batch_size, num_q_heads, q_pe.shape[-1]), q_pe.dtype)
             )
 
-        bounds = [start_seq_idx, end_seq_idx]
+        # The gathered buffers' row 0 is the chunk's first token.
+        bounds = [start_seq_idx, end_seq_idx, start_pos]
         if preserve_suffix:
             bounds.append(token_end)
         scalar_prefetches = (
             kv_lens,
-            jnp.array(bounds, jnp.int32),
+            jnp.stack([jnp.asarray(b, jnp.int32) for b in bounds]),
             # (bi_sem_idx, bo_sem_idx)
             jnp.zeros((2,), jnp.int32),
         )
@@ -2530,11 +2686,38 @@ def sparse_attention_chunk(
     valid_rows = jnp.maximum(0, jnp.minimum(token_end, end_pos) - start_pos)
     batch_end = start_pos + cdiv(valid_rows, kernel_batch_size) * kernel_batch_size
     num_valid_indices = jnp.maximum(0, batch_end - start_pos) * topk
-    sparse_end = batch_end
+    sparse_start, sparse_end = start_pos, batch_end
     if dense_chunk is not None:
         assert sparsecore_layout and topk_cap is None
-        num_valid_indices = jnp.where(dense_chunk, 0, num_valid_indices)
-        sparse_end = jnp.where(dense_chunk, start_pos, batch_end)
+        dense_units = jnp.reshape(dense_chunk, (-1,))
+        num_units = dense_units.shape[0]
+        if num_units == 1:
+            num_valid_indices = jnp.where(dense_units[0], 0, num_valid_indices)
+            sparse_end = jnp.where(dense_units[0], start_pos, batch_end)
+        else:
+            # The dense units' rows must keep their queries for
+            # `dense_prefix_attention`: attend only the sparse unit (gathered
+            # rows stay relative to `start_pos`).
+            if num_units != 2 or chunk_size % 2:
+                raise ValueError(
+                    f"a chunk of {chunk_size} tokens spans {num_units} dense-prefix "
+                    "chunks; at most 2 are supported"
+                )
+            unit = chunk_size // 2
+            lead, trail = dense_units[0], dense_units[1]
+            num_valid_indices = jnp.where(
+                lead & trail,
+                0,
+                jnp.where(
+                    trail,
+                    jnp.minimum(num_valid_indices, unit * topk),
+                    num_valid_indices,
+                ),
+            )
+            sparse_start = jnp.where(lead, start_pos + unit, start_pos)
+            sparse_end = jnp.where(
+                trail, jnp.minimum(batch_end, start_pos + unit), batch_end
+            )
 
     # For prefilling of short sequences (or early in the sequence), there are
     # very few number of KVs in the sequence, so different qs' selected topk
@@ -2676,7 +2859,7 @@ def sparse_attention_chunk(
         gathered_nope_buffer,
         gathered_rope_buffer,
         kv_lens,
-        start_seq_idx=start_pos,
+        start_seq_idx=sparse_start,
         end_seq_idx=sparse_end,
         kernel_batch_size=kernel_batch_size,
         lse=lse,

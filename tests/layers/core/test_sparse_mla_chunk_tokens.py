@@ -36,7 +36,8 @@ def test_set_overrides_the_default(monkeypatch, value):
     monkeypatch.setenv(ENV, str(value))
 
     assert attention_interface.sparse_mla_chunk_kwargs() == {
-        "gather_and_attention_chunk_size": value
+        "gather_and_attention_chunk_size": value,
+        "interior_chunk_size": None,
     }
 
 
