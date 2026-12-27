@@ -31,6 +31,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.push_fused_moe import tc_exchange as tx
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
+    COUNT_VISITS,
     ROWBLK,
     ROWBLK_SHIFT,
     off_shard_slab_row,
@@ -623,6 +624,10 @@ def _store_flat(o, flat, n):
     for r, part in enumerate(flat):
         w = min(LANES, n - r * LANES)
         o[pl.ds(r * LANES, w)] = part[0, :w]
+
+
+# Where kernel_table_shapes' rest holds the segment table and the dispatch meta.
+REST_SEG, REST_META = 7, 8
 
 
 def kernel_table_shapes(ep, g):
@@ -1291,9 +1296,44 @@ def build_exchange_rows_tables_split(
     )
 
 
+# The chip-pair gate_up kernel's scoped VMEM when its side work hands the
+# expert kernel its gate/up slots (`w1_prefetch`).
+PAIR_SIDE_SLOTS_VMEM = 16 * 1024 * 1024
+
+
+def handover_fits(hidden, shared_inter):
+    """Whether exchange_done_side's handover (`w1_prefetch`) suits a chip-pair
+    shared gate_up of these dims: its part after the last weight window is
+    the body's third, so the kernel runs three windows from PAIR_SIDE_AT on,
+    and its weight windows (fp8) fit PAIR_SIDE_SLOTS_VMEM beside its other
+    scratch."""
+    width = shared_expert.PAIR_WIDTH
+    windows = shared_inter // width
+    window_bytes = min(shared_expert.PAIR_DEPTH, windows) * hidden * width
+    return (
+        windows - shared_expert.PAIR_SIDE_AT == 3
+        and window_bytes + (4 << 20) <= PAIR_SIDE_SLOTS_VMEM
+    )
+
+
+def down_fits_slots(slots, w2):
+    """Whether exchange_done_side's `staged_down` of the FP8 weight w2 fits
+    slot 1 of a W1Prefetch's gate/up slots ((shape, dtype)) as u32 words."""
+    (nbuf, rows, cols), dtype = slots
+    k, n = w2.shape
+    return (
+        w2.dtype == jnp.float8_e4m3fn
+        and jnp.dtype(dtype) == jnp.uint32
+        and nbuf >= 2
+        and shared_expert.resident_down_fits(k, n)
+        and k // 4 <= rows
+        and n <= cols
+    )
+
+
 def exchange_done_side(
     handle, rows, *, ep, count_at, e_total, tile_m, light_prepush=0, replicas=0,
-    copy_cost=False,
+    copy_cost=False, w1_prefetch=None, staged_down=None,
 ):  # fmt: skip
     """build_exchange_rows_tables_split's done call (with `dispatch_slab`) as
     work for the chip-pair shared gate_up kernel to run while it waits on its
@@ -1305,12 +1345,23 @@ def exchange_done_side(
     Takes start's `handle` once, like done. Returns (the side work, unpack):
     unpack(its outputs) -> (the copied rows, the eleven tables, the pair
     tables' operands: the exchanged payload, the plan's arrival / mirror /
-    run bases and, with `replicas`, the copy choice's flags)."""
+    run bases and, with `replicas`, the copy choice's flags).
+    `w1_prefetch` = (w1, spec, priority), spec the kernel.W1Prefetch of a
+    `w1_prefetch` expert kernel: the eleven tables go to SMEM outputs, where
+    that kernel reads them, and right after the pair kernel's last weight
+    window the gate half of visit 0's gate/up slab of w1 (this shard's
+    experts) is started into slot 0 of that kernel's gate/up slots, which
+    unpack also returns, with their semaphores. `staged_down` (with
+    `w1_prefetch`: the shared expert's down weight, FP8) is copied at the
+    pair kernel's entry into slot 1 of those slots, which the expert kernel
+    fills only once it runs (shared_expert.fp8_down_resident reads it there);
+    unpack returns its semaphore, last. Holding the slots in VMEM leaves no
+    room for a VMEM copy of its own in the full decode program."""
     g = e_total // ep
     if g > LANES or ep > LANES or 2 * g + 3 > LANES:
         raise ValueError(f"the table kernel takes g_local, ep <= {LANES}")
     replicas = _replicas(replicas, ep, g)
-    (_, x_slab, out, gathered, sems), _ = handle
+    (_, x_slab, out, gathered, sems), dispatch = handle
     r_lo, n_cnt = count_rows(count_at, ep, g)
     first, rest = kernel_table_shapes(ep, g)
     plan = _table_out_shapes(ep, g, padded_plan=True)[-3:]
@@ -1327,12 +1378,52 @@ def exchange_done_side(
         copy_cost=copy_cost,
     )
 
+    handover = w1_prefetch is not None
+    dispatching = handover and w1_prefetch[1].dispatch is not None
+    # The slots and their semaphores (and the dispatch's send semaphore).
+    n_pre = (3 + dispatching) if handover else 0
+    n_first = len(first)
+
+    def first_gate_half(ins, outs, first_copies):
+        """Starts the gate half of visit 0's gate/up slab into slot 0
+        (`w1_prefetch`) once the visit list and counts (`first_copies`, into
+        the SMEM outputs) have landed."""
+        _, spec, priority = w1_prefetch
+        slots, sems, up_sems = outs[len(outs) - n_pre :][:3]
+        visit_sm, counts_sm = outs[2 : 2 + n_first]
+        w1 = ins[5].bitcast(jnp.uint32) if spec.packed4 else ins[5]
+
+        def start():
+            for c in first_copies:
+                c.wait()
+            n_visit = counts_sm[COUNT_VISITS, 0]
+            for d in range(1, ep):
+                n_visit = n_visit + counts_sm[COUNT_VISITS, d]
+
+            @pl.when(n_visit > 0)
+            def _():
+                spec.slot_copy(w1, slots, sems, up_sems, visit_sm[0], 0, 0).start(
+                    priority=priority
+                )
+
+        return start
+
     def body(me, ins, outs, scratch):
         """A generator (PairSideWork): the counts' copy is left in flight
         across a weight window, the tables' copies to HBM across another."""
+        if staged:
+            # The kernel's entry (PairSideWork.at_entry): behind its windows.
+            w2_words = ins[-1].bitcast(jnp.uint32)
+            rows, cols = w2_words.shape
+            slots = outs[len(outs) - 1 - n_pre]
+            pltpu.make_async_copy(
+                w2_words, slots.at[1, pl.ds(0, rows), pl.ds(0, cols)], outs[-1]
+            ).start(priority=shared_expert.PAIR_WEIGHT_PRIORITY)
+            ins, outs = ins[:-1], outs[:-1]
+            yield
         x_hbm = ins[0]
-        out_hbm, dst_hbm, *tabs = outs  # ins[2:4], aliased
-        cnt_vm, r3_vm, *stage, csem, tsem = scratch
+        out_hbm, dst_hbm, *tabs = outs[: len(outs) - n_pre]  # ins[2:4], aliased
+        cnt_vm, r3_vm, *stage, csem, tsem = scratch[: len(scratch) - handover]
         send_sem, recv_sem, lsem, gsem = (ins[4].at[i] for i in range(_N_SPLIT_SEMS))
         tx._exchange_wait(ep, me, x_hbm, out_hbm, send_sem, recv_sem, lsem)
         cp = pltpu.make_async_copy(out_hbm.at[:, pl.ds(r_lo, n_cnt), :], cnt_vm, csem)
@@ -1340,7 +1431,6 @@ def exchange_done_side(
         yield
         cp.wait()
         t, flags = exchange_tables_values(me, cnt_vm[...], None, r3_vm, **kw)
-        n_first = len(first)
         store_kernel_tables(
             t,
             stage[:n_first],
@@ -1351,44 +1441,121 @@ def exchange_done_side(
             ep=ep,
             g=g,
         )
-        copies = [pltpu.make_async_copy(a, b, tsem) for a, b in zip(stage, tabs)]
+        # With the handover the visit list and counts on a semaphore of their
+        # own: their waits must not be met by the other tables' bytes.
+        copies = [
+            pltpu.make_async_copy(
+                a, b, scratch[-1] if handover and k < n_first else tsem
+            )
+            for k, (a, b) in enumerate(zip(stage, tabs))
+        ]
         for c in copies:
             c.start()
+        if handover:
+            start_gate_half = first_gate_half(ins, outs, copies[:n_first])
         yield
-        for c in copies:
-            c.wait()
-        pltpu.make_async_copy(dst_hbm, dst_hbm, gsem).wait()
+        if handover:
+            # Right after the last window's dot (PairSideWork.after_windows,
+            # three windows: handover_fits): under the windows it would delay
+            # them, and in the drain it would land after the kernel.
+            start_gate_half()
+            if dispatching:
+                # The expert kernel's first dispatch window, from this
+                # shard's rows once they and the tables have landed.
+                for c in copies[n_first:]:
+                    c.wait()
+                pltpu.make_async_copy(dst_hbm, dst_hbm, gsem).wait()
+                window, end = w1_prefetch[1].dispatch
+                dpairs_sm = tabs[n_first + REST_SEG]
+                dmeta_sm = tabs[n_first + REST_META]
+                window(
+                    dpairs_sm, dmeta_sm, dst_hbm, ins[6], ins[7], outs[-1], me, 0,
+                    jnp.minimum(end, dmeta_sm[0]),
+                )  # fmt: skip
+            yield
+        if not dispatching:
+            for c in copies[n_first if handover else 0 :]:
+                c.wait()
+            pltpu.make_async_copy(dst_hbm, dst_hbm, gsem).wait()
 
     # Pinned in HBM, where start left them: XLA would stage an operand that
     # fits into VMEM by a copy of its own. The two buffers peers and copies
     # are still writing are aliased to outputs, which keeps them in place.
     pin = functools.partial(pltpu.with_memory_space_constraint, memory_space=pltpu.HBM)
+    pre_in, pre_spec, pre_out, pre_out_spec, pre_scratch = (), (), (), (), ()
+    # The tables in HBM, where the expert kernel copies them from: XLA places
+    # a plain output in VMEM and evicts it by a copy. With the handover the
+    # kernel tables go to SMEM, where XLA keeps them for the expert kernel.
+    n_kernel_tables = len(first) + len(rest)
+    tab_out = [pltpu.HBM(t.shape, t.dtype) for t in tables]
+    tab_spec = [hbm] * len(tables)
+    if handover:
+        w1, spec, _ = w1_prefetch
+        pre_in, pre_spec = (pin(w1),), (hbm,)
+        slot_sems = pltpu.SemaphoreType.DMA((spec.nbuf,))
+        pre_out = (pltpu.VMEM(*spec.slots), slot_sems, slot_sems)
+        pre_out_spec = (pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM), _SEM, _SEM)
+        pre_scratch = (pltpu.SemaphoreType.DMA,)  # the visit list and counts
+        if dispatching:
+            # The dispatch slab (written only by remote pushes, here and in
+            # the expert kernel) and its receive semaphores.
+            pre_in += (pin(dispatch[0]), dispatch[1])
+            pre_spec += (hbm, _SEM)
+            pre_out += (pltpu.SemaphoreType.DMA,)
+            pre_out_spec += (_SEM,)
+        smem = pl.BlockSpec(memory_space=pltpu.MemorySpace.SMEM)
+        for k in range(n_kernel_tables):
+            tab_out[k] = pltpu.SMEM(tables[k].shape, tables[k].dtype)
+            tab_spec[k] = smem
+    staged = staged_down is not None
+    if staged and not handover:
+        raise ValueError("staged_down comes with w1_prefetch")
+    staged_in = (pin(staged_down),) if staged else ()
+    staged_out = (pltpu.SemaphoreType.DMA,) if staged else ()
     side = shared_expert.PairSideWork(
-        operands=(pin(x_slab), pin(rows), out, gathered, sems),
-        in_specs=(hbm,) * 4 + (_SEM,),
-        # The tables in HBM, where the expert kernel copies them from: XLA
-        # places a plain output in VMEM and evicts it by a copy.
+        operands=(pin(x_slab), pin(rows), out, gathered, sems) + pre_in + staged_in,
+        in_specs=(hbm,) * 4 + (_SEM,) + pre_spec + (hbm,) * staged,
         out_shape=(
             jax.ShapeDtypeStruct(out.shape, out.dtype),
             jax.ShapeDtypeStruct(gathered.shape, gathered.dtype),
         )
-        + tuple(pltpu.HBM(t.shape, t.dtype) for t in tables),
-        out_specs=(hbm,) * (2 + len(tables)),
+        + tuple(tab_out)
+        + pre_out
+        + staged_out,
+        out_specs=(hbm, hbm) + tuple(tab_spec) + pre_out_spec + (_SEM,) * staged,
         scratch=(
             pltpu.VMEM((ep, n_cnt, LANES), jnp.int32),
             pltpu.VMEM((ep, ep, LANES), jnp.int32),
             *(pltpu.VMEM(t.shape, t.dtype) for t in tables),
             pltpu.SemaphoreType.DMA,
             pltpu.SemaphoreType.DMA,
-        ),
+        )
+        + pre_scratch,
         aliases={2: 0, 3: 1},
         body=body,
+        # The gate/up slots (26 MB at the served dims) stay in VMEM past the
+        # kernel: a smaller claim leaves room for XLA's staging of the shared
+        # down weight beside it.
+        vmem_limit_bytes=PAIR_SIDE_SLOTS_VMEM if handover else None,
+        proj_in_vmem=handover,
+        after_windows=handover,
+        at_entry=staged,
     )
 
     def unpack(side_out):
-        out_o, gathered_o, *tabs = side_out
+        """With `w1_prefetch`, also (gate/up slots, their semaphores, their up
+        halves' semaphores); with `staged_down`, then its semaphore; last."""
+        side_out = tuple(side_out)
+        staged_sem = side_out[len(side_out) - staged :]
+        side_out = side_out[: len(side_out) - staged]
+        out_o, gathered_o, *tabs = side_out[: len(side_out) - n_pre]
         n = len(first) + len(rest)
-        return gathered_o, tuple(tabs[:n]), (out_o, *tabs[n:])
+        prefetched = tuple(side_out[len(side_out) - n_pre :])
+        return (
+            (gathered_o, tuple(tabs[:n]), (out_o, *tabs[n:]))
+            + ((prefetched,) if n_pre else ())
+            + staged_sem
+        )
 
     return side, unpack
 

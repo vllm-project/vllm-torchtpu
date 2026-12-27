@@ -22,7 +22,8 @@ barrier, the table counts -- is v2's, imported unchanged.
 
 import functools
 import threading
-from typing import cast
+from collections.abc import Callable
+from typing import NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -124,6 +125,34 @@ SMALL_DECODE_ROLL_TOP_RUNG = True
 # is read). Measured at the served DSv4.1 dims (FP4, 52 slots a shard, EP8);
 # a fourth rung (16, 32, 64, 128) lost more to program size than it saved.
 PREFILL_HEIGHT_RUNGS = (32, 64, 128)
+# Where the routing exchange's done runs inside the chip-pair shared gate_up
+# (exchange_done_in_shared), it starts the gate half of visit 0's gate/up slab
+# into the expert kernel's weight slots (build option w1_prefetch) once its
+# weight windows are done, instead of the expert kernel at its entry.
+DONE_STARTS_FIRST_GATE_HALF = True
+# With it, the done also pushes this shard's rows of the first dispatch window
+# (build option handed_dispatch).
+DONE_DISPATCHES = True
+# With that, the expert kernel loads visit 0's rows while it builds the scale
+# slab, and only their scale window after it (build option early_first_rows).
+EARLY_FIRST_ROWS = True
+# With the gate half handed over, the gate_up kernel also copies the shared
+# expert's down weight into the expert kernel's slot 1, which it fills only
+# once it runs, and the down projection reads it there: the slots it holds in
+# VMEM past itself leave XLA no room to stage that weight in the full decode
+# program.
+DONE_STAGES_SHARED_DOWN = True
+
+
+def splits_gate_up(weight_format, inter, logical_intermediate_size):
+    """Whether a build copies each gate/up slab as two halves on their own
+    semaphores (trimmed padding of four-bit weights): what `w1_prefetch`
+    needs."""
+    return (
+        weight_format == host.WeightFormat.FP4
+        and logical_intermediate_size is not None
+        and int(logical_intermediate_size) != inter
+    )
 
 
 def _acc_vm_shape(tile_m, hidden, inter):
@@ -323,6 +352,9 @@ def _build_push_moe_kernel(
     own_rows_direct=False,
     roll_top_rung=False,
     shared_down=None,
+    w1_prefetch=False,
+    handed_dispatch=False,
+    early_first_rows=False,
 ):
     """Build the pallas_call and the function that invokes it.
 
@@ -425,6 +457,24 @@ def _build_push_moe_kernel(
     and the down weight and scales; it returns the shared expert's output
     [tokens, hidden] bf16 after the transport outputs (the fused kernel's
     bits). Its weight windows are started after the first expert weights.
+
+    `w1_prefetch`, with `tables_in_hbm` and split gate/up halves: the eleven
+    tables arrive in SMEM rather than HBM (nothing to copy at entry), the
+    gate/up weight slots and their two semaphore arrays are operands
+    (`w1_prefetched` in the returned function) rather than scratch, and slot 0
+    already holds, or is receiving, the gate half of visit 0's gate/up slab:
+    whoever built the visit list (plan_kernel.exchange_done_side) started that
+    copy before this kernel's entry, which starts the up half first. The
+    returned function's `w1_prefetch` attribute (W1Prefetch) is what that
+    caller needs: the buffer's shape and dtype, and the copies to start.
+
+    `handed_dispatch`, with `w1_prefetch`: the caller has pushed this shard's
+    rows of the first dispatch window (visit positions below dispatch_ahead)
+    on a send semaphore it hands over (`w1_prefetched`'s fourth operand); the
+    kernel skips that window and drains the semaphore with its own sends.
+    `early_first_rows`, with `handed_dispatch`: visit 0's rows, which came
+    with that window, are loaded while the scale slab is built, and only
+    their scale window after it.
     """
     if dispatch_ahead < 1:
         raise ValueError(
@@ -477,7 +527,13 @@ def _build_push_moe_kernel(
     # column. Each half gets its own semaphore and is waited where its first
     # column is read, so the gate columns are contracted while the up half is
     # still landing.
-    split_gate_up = rhs_packed4 and trim_gate_up_padding
+    split_gate_up = splits_gate_up(weight_format, inter, logical_intermediate_size)
+    if early_first_rows and not handed_dispatch:
+        raise ValueError("early_first_rows comes with handed_dispatch")
+    if handed_dispatch and not w1_prefetch:
+        raise ValueError("handed_dispatch comes with w1_prefetch")
+    if w1_prefetch and not (tables_in_hbm and split_gate_up):
+        raise ValueError("w1_prefetch needs tables_in_hbm and split gate/up halves")
     if roll_top_rung and not rolled_ffn_fits(weight_format, hidden, inter, has_w1_bias):
         raise ValueError(
             "roll_top_rung needs four-bit weights, no W1 bias and outputs of "
@@ -614,6 +670,9 @@ def _build_push_moe_kernel(
     # on this rather than deleted, because the two schedules differ only in
     # WHERE the start happens -- a visit ahead, or at the visit's own head.
     prefetches = prefetch_distance > 0
+    if w1_prefetch and not prefetches:
+        # Without a runway each visit starts its own weights (slot 0's too).
+        raise ValueError("w1_prefetch needs a weight prefetch distance")
 
     # Whether each expert's weights are waited by the block that first reads
     # it rather than waiting at the beginning of each expert's visit.
@@ -714,6 +773,8 @@ def _build_push_moe_kernel(
     if not 0 <= sc_prepush <= g_local:
         raise ValueError(f"sc_prepush {sc_prepush} must be in [0, g_local={g_local}]")
     n_segs = ep * g_local
+    # The dispatch window pushed before the visits (the head's).
+    first_window = min(dispatch_ahead, g_local)
     # Whether the TensorCore pushes any visit position at all: with
     # sc_prepush == g_local the SparseCore delivered every one.
     tc_dispatch = sc_prepush < g_local
@@ -745,6 +806,84 @@ def _build_push_moe_kernel(
         if not fused_tables:
             raise ValueError("HBM tables come with the in-kernel pair tables")
         tab_first, tab_rest = plan_kernel.kernel_table_shapes(ep, g_local)
+
+    def dispatch_window(
+        dpairs_sm, dmeta_sm, lhs_hbm, dispatch_hbm, dsems, dsend_sem, me, lo_v, hi_v
+    ):
+        """Push the (dest, expert) segments of visit positions [lo_v, hi_v) of
+        this shard's rows (lhs_hbm) into the destinations' expert slabs
+        (dispatch_hbm), signalling their receive semaphores; never blocks.
+        Destinations are staggered by rank (d = me + 1, me + 2, ...) like the
+        SparseCore pre-push, so the shards do not all hit the same peer first."""
+
+        def one(p, c):
+            a = dpairs_sm[p]
+            n = jnp.bitwise_and(a, 65535)
+
+            @pl.when(n > 0)
+            def _():
+                dest = jnp.right_shift(a, 24)
+                el = jnp.bitwise_and(jnp.right_shift(a, 16), 255)
+                src = lhs_hbm.at[pl.ds(dpairs_sm[n_segs + p], n)]
+                dst = dispatch_hbm.at[pl.ds(dpairs_sm[2 * n_segs + p], n)]
+
+                # Local destinations are a local HBM copy on the same
+                # receive semaphore, unless the tiles read them from lhs.
+                if not own_direct:
+
+                    @pl.when(dest == me)
+                    def _():
+                        pltpu.make_async_copy(src, dst, dsems.at[el]).start(priority=0)
+
+                @pl.when(dest != me)
+                def _():
+                    pltpu.make_async_remote_copy(
+                        src_ref=src,
+                        dst_ref=dst,
+                        send_sem=dsend_sem,
+                        recv_sem=dsems.at[el],
+                        device_id=(dest,),
+                        device_id_type=pl.DeviceIdType.MESH,
+                    ).start(priority=0)
+
+            return c
+
+        def one_v(v, c_v):
+            base_p = v * ep
+
+            def one_d(d, c_d):
+                return one(base_p + lax.rem(d + me + 1, ep), c_d)
+
+            return lax.fori_loop(0, ep, one_d, c_v)
+
+        # A shard with no routed rows (a DP-idle one) has nothing to walk.
+        @pl.when(dmeta_sm[2 * g_local + 2] > 0)
+        def _():
+            lax.fori_loop(lo_v, hi_v, one_v, jnp.int32(0))
+
+    def w1_slot_copy(w1_hbm, w1_vm, w1_sems, w1_up_sems, expert, slot, half=None):
+        """The gate/up weight slab of `expert` (w1_hbm in its streamed view),
+        into weight slot `slot`; with `half` (0 gate, 1 up) only that half's
+        copy."""
+        if split_gate_up:
+            # The gate/up contractions never read either half's padded
+            # columns [effective_inter, inter): copy the two live column
+            # ranges only, each on its own semaphore. Trimmed weights
+            # hold the up half right after the gate half's live columns.
+            up_src = effective_inter if trimmed_weights else inter
+            halves = ((0, 0, w1_sems), (up_src, inter, w1_up_sems))
+            if half is not None:
+                halves = halves[half : half + 1]
+            copies = tuple(
+                pltpu.make_async_copy(
+                    w1_hbm.at[expert, :, pl.ds(src, effective_inter)],
+                    w1_vm.at[slot, :, pl.ds(dst, effective_inter)],
+                    sems.at[slot],
+                )
+                for src, dst, sems in halves
+            )
+            return copies[0] if half is not None else _CopyGroup(copies)
+        return _slot_copy(w1_hbm.at[expert], w1_vm, w1_sems, slot)
 
     def kernel(*refs):
         it = iter(refs)
@@ -854,12 +993,21 @@ def _build_push_moe_kernel(
         if slab_operand:
             next(it)  # slab_in, aliased to dispatch_hbm (output 4)
         if tables_in_hbm:
+            # In SMEM already where the gate/up slots are handed over too.
             tab_hbm = [next(it) for _ in tab_first + tab_rest]
         if fused_tables:
             # The pair tables' inputs: the exchanged payload, the plan's
             # arrival / mirror / run bases and the copy-choice flags.
             pt_hbm = [next(it) for _ in range(4 + bool(pt_replicas))]
             dsems = next(it)  # [g_local] receive, one per local expert
+        if w1_prefetch:
+            # The gate/up weight slots (written through their aliased output)
+            # and the slots' semaphores, slot 0's copy already started.
+            next(it)
+            w1_sems_in, w1_up_sems_in = next(it), next(it)
+            # The remote dispatch sends' semaphore, the first window's sends
+            # already on it (handed_dispatch).
+            dsend_in = next(it) if handed_dispatch else None
         if shared_down is not None:
             # (hq, hs, w2, s2): the shared expert's intermediate and down weight.
             sd_hbm = [next(it) for _ in range(4)]
@@ -879,11 +1027,16 @@ def _build_push_moe_kernel(
             ctab_o = next(it)
         if shared_down is not None:
             sd_out = next(it)
+        if w1_prefetch:
+            w1_vm = next(it)
         # In vmem_scratch_arrays order, which is what the scratch list is
         # built from: staging, weights, scale tables where they exist, the
         # bias tables each build asked for, the activation row scale where
         # it exists, then the wire buffer and its scale mirror.
-        (lhs_vm, w1_vm, w2_vm) = (next(it) for _ in range(3))
+        if w1_prefetch:
+            lhs_vm, w2_vm = next(it), next(it)
+        else:
+            (lhs_vm, w1_vm, w2_vm) = (next(it) for _ in range(3))
         w1s_vm = next(it) if has_scales else None
         w2s_vm = next(it) if has_scales else None
         w1b_vm = next(it) if has_w1_bias else None
@@ -891,14 +1044,18 @@ def _build_push_moe_kernel(
         ls_vm = next(it) if has_act_scale else None
         out_vm = next(it)
         oscl_vm = next(it)  # [parities, tile blocks, ROWBLK] f32
-        lhs_sems, w1_sems, w2_sems = (next(it) for _ in range(3))
-        w1_up_sems = next(it) if split_gate_up else None
+        if w1_prefetch:
+            lhs_sems, w2_sems = next(it), next(it)
+            w1_sems, w1_up_sems = w1_sems_in, w1_up_sems_in
+        else:
+            lhs_sems, w1_sems, w2_sems = (next(it) for _ in range(3))
+            w1_up_sems = next(it) if split_gate_up else None
         w1s_sems = next(it) if has_scales else None
         w2s_sems = next(it) if has_scales else None
         cp_sem = next(it)
         if not fused_tables:
             dsems = next(it)  # [g_local] receive, one per local expert
-        dsend_sem = next(it)  # remote dispatch sends
+        dsend_sem = dsend_in if handed_dispatch else next(it)  # remote dispatch sends
         # One send sem per out_vm parity: with a shared sem the other parity's
         # bytes could satisfy a wait, and order is not promised. Where the
         # tile ships itself, the parity's own sem is what says the wire has
@@ -930,14 +1087,16 @@ def _build_push_moe_kernel(
             ctab_vm = next(it)
             pt_sem = next(it)
         if tables_in_hbm:
-            visit_sm, counts_sm = (next(it) for _ in tab_first)
+            tab_src = iter(tab_hbm) if w1_prefetch else it
+            visit_sm, counts_sm = (next(tab_src) for _ in tab_first)
             (commit_start_sm, commit_len_sm, contrib_off_sm, push_dst_sm,
              true_rows_sm, expert_rows_sm, expert_base_sm, dpairs_sm,
-             dmeta_sm) = (next(it) for _ in tab_rest)  # fmt: skip
+             dmeta_sm) = (next(tab_src) for _ in tab_rest)  # fmt: skip
             tab_sm = (visit_sm, counts_sm, commit_start_sm, commit_len_sm,
                       contrib_off_sm, push_dst_sm, true_rows_sm, expert_rows_sm,
                       expert_base_sm, dpairs_sm, dmeta_sm)  # fmt: skip
-            tab_sems = next(it)  # the first tables, the rest
+            if not w1_prefetch:
+                tab_sems = next(it)  # the first tables, the rest
         # Per local expert: this shard's own row count, its first row in lhs
         # and its first row in the slab, for the visit positions it pushes.
         own_sm = next(it) if own_direct else None
@@ -956,25 +1115,7 @@ def _build_push_moe_kernel(
         def w1_copy(expert, slot, half=None):
             """The gate/up weight slab of `expert`, into weight slot `slot`;
             with `half` (0 gate, 1 up) only that half's copy."""
-            if split_gate_up:
-                # The gate/up contractions never read either half's padded
-                # columns [effective_inter, inter): copy the two live column
-                # ranges only, each on its own semaphore. Trimmed weights
-                # hold the up half right after the gate half's live columns.
-                up_src = effective_inter if trimmed_weights else inter
-                halves = ((0, 0, w1_sems), (up_src, inter, w1_up_sems))
-                if half is not None:
-                    halves = halves[half : half + 1]
-                copies = tuple(
-                    pltpu.make_async_copy(
-                        w1_hbm.at[expert, :, pl.ds(src, effective_inter)],
-                        w1_vm.at[slot, :, pl.ds(dst, effective_inter)],
-                        sems.at[slot],
-                    )
-                    for src, dst, sems in halves
-                )
-                return copies[0] if half is not None else _CopyGroup(copies)
-            return _slot_copy(w1_hbm.at[expert], w1_vm, w1_sems, slot)
+            return w1_slot_copy(w1_hbm, w1_vm, w1_sems, w1_up_sems, expert, slot, half)
 
         def w2_copy(expert, slot):
             """The down weight slab of `expert`, into weight slot `slot`."""
@@ -997,7 +1138,7 @@ def _build_push_moe_kernel(
             assert w2s_hbm is not None
             return _slot_copy(w2s_hbm.at[expert], w2s_vm, w2s_sems, slot)
 
-        def weight_starts(expert, slot):
+        def weight_starts(expert, slot, gate=True):
             """Start every buffer slot `slot` holds for `expert`.
 
             In the order the body consumes them, which is also the order a
@@ -1009,7 +1150,10 @@ def _build_push_moe_kernel(
             if has_scales:
                 w1s_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
                 w2s_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
-            w1_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
+            # gate=False: the gate half was started by the caller (w1_prefetch).
+            w1_copy(expert, slot, half=None if gate else 1).start(
+                priority=WEIGHT_DMA_PRIORITY
+            )
             w2_copy(expert, slot).start(priority=WEIGHT_DMA_PRIORITY)
 
         def weight_waits(expert, slot):
@@ -1041,7 +1185,7 @@ def _build_push_moe_kernel(
 
                 @pl.when(jnp.int32(b) < n_visit)
                 def _(b=b):
-                    weight_starts(visit_sm[b], b)
+                    weight_starts(visit_sm[b], b, gate=not (w1_prefetch and b == 0))
 
         if tables_in_hbm:
             # Only says this shard is inside the call, so it goes out before
@@ -1056,10 +1200,16 @@ def _build_push_moe_kernel(
                 )
             # Each group on its own semaphore, which counts bytes: every copy
             # of a group has landed once all its waits return.
-            tab_copies = [
-                pltpu.make_async_copy(src, dst, tab_sems.at[int(k >= len(tab_first))])
-                for k, (src, dst) in enumerate(zip(tab_hbm, tab_sm))
-            ]
+            tab_copies = (
+                []
+                if w1_prefetch
+                else [
+                    pltpu.make_async_copy(
+                        src, dst, tab_sems.at[int(k >= len(tab_first))]
+                    )
+                    for k, (src, dst) in enumerate(zip(tab_hbm, tab_sm))
+                ]
+            )
             for c in tab_copies:
                 c.start()
             for c in tab_copies[: len(tab_first)]:
@@ -1086,56 +1236,11 @@ def _build_push_moe_kernel(
 
         def dispatch_issue(lo_v, hi_v):
             """Push the (dest, expert) segments of visit positions [lo_v,
-            hi_v); never blocks. Destinations are staggered by rank (d = me +
-            1, me + 2, ...) like the SparseCore pre-push, so the shards do not
-            all hit the same peer first."""
-
-            def one(p, c):
-                a = dpairs_sm[p]
-                n = jnp.bitwise_and(a, 65535)
-
-                @pl.when(n > 0)
-                def _():
-                    dest = jnp.right_shift(a, 24)
-                    el = jnp.bitwise_and(jnp.right_shift(a, 16), 255)
-                    src = lhs_hbm.at[pl.ds(dpairs_sm[n_segs + p], n)]
-                    dst = dispatch_hbm.at[pl.ds(dpairs_sm[2 * n_segs + p], n)]
-
-                    # Local destinations are a local HBM copy on the same
-                    # receive semaphore, unless the tiles read them from lhs.
-                    if not own_direct:
-
-                        @pl.when(dest == me)
-                        def _():
-                            pltpu.make_async_copy(src, dst, dsems.at[el]).start(
-                                priority=0
-                            )
-
-                    @pl.when(dest != me)
-                    def _():
-                        pltpu.make_async_remote_copy(
-                            src_ref=src,
-                            dst_ref=dst,
-                            send_sem=dsend_sem,
-                            recv_sem=dsems.at[el],
-                            device_id=(dest,),
-                            device_id_type=pl.DeviceIdType.MESH,
-                        ).start(priority=0)
-
-                return c
-
-            def one_v(v, c_v):
-                base_p = v * ep
-
-                def one_d(d, c_d):
-                    return one(base_p + lax.rem(d + me + 1, ep), c_d)
-
-                return lax.fori_loop(0, ep, one_d, c_v)
-
-            # A shard with no routed rows (a DP-idle one) has nothing to walk.
-            @pl.when(dmeta_sm[2 * g_local + 2] > 0)
-            def _():
-                lax.fori_loop(lo_v, hi_v, one_v, jnp.int32(0))
+            hi_v); never blocks (dispatch_window)."""
+            dispatch_window(
+                dpairs_sm, dmeta_sm, lhs_hbm, dispatch_hbm, dsems, dsend_sem, me,
+                lo_v, hi_v,
+            )  # fmt: skip
 
         def _start_next_gate_up(visit_i, slot, last_tile):
             """`() -> ()`: start the NEXT expert's gate/up slab, called from
@@ -1271,12 +1376,16 @@ def _build_push_moe_kernel(
         # ---- ragged tile machinery ----
         # One-tile lookahead, double-buffered on the global tile parity:
         # a tile's stream rides lhs_sems[parity], waited once at its head.
-        def lhs_issue_tile(e, row_base, live_blocks, slot):
+        def lhs_issue_tile(e, row_base, live_blocks, slot, rows=True, scale=True):
             """Issue one tile's activations: the rows already sit in slab
-            order, so one contiguous copy, plus its row-scale window. With
-            `own_direct`, the tile's intersection with expert e's own rows
-            comes from lhs, the slab rows either side of it from the slab."""
+            order, so one contiguous copy, plus its row-scale window (`rows`
+            and `scale` select the parts). With `own_direct`, the tile's
+            intersection with expert e's own rows comes from lhs, the slab
+            rows either side of it from the slab."""
             n_rows = live_blocks * ROWBLK
+            if not rows:
+                issue_scale_window(row_base, slot)
+                return
 
             def slab_rows(lo, n, at):
                 pltpu.make_async_copy(
@@ -1315,6 +1424,10 @@ def _build_push_moe_kernel(
 
             else:
                 slab_rows(row_base, n_rows, 0)
+            if scale:
+                issue_scale_window(row_base, slot)
+
+        def issue_scale_window(row_base, slot):
             if has_act_scale:
                 # ls rides along on the same sem. The slab is the dense
                 # lane-block view of one f32 per row, so a tile's window is
@@ -1395,8 +1508,9 @@ def _build_push_moe_kernel(
             def _():
                 _rows_wait(send_scl_sems.at[parity], cscl_hbm, subs)
 
-        def prime_expert(e, lhs_slot, visit_i):
-            """Wait expert ``e``'s dispatched rows and issue its first tile.
+        def prime_expert(e, lhs_slot, visit_i, rows_part=True, scale_part=True):
+            """Wait expert ``e``'s dispatched rows and issue its first tile
+            (`rows_part` and `scale_part` select the tile's parts).
 
             Visit positions below sc_prepush were delivered by the SparseCore
             before the kernel started, so they owe no wait; a static visit
@@ -1404,7 +1518,11 @@ def _build_push_moe_kernel(
             """
             rows = expert_rows_sm[e]
             slab_base = expert_base_sm[e]
-            if tc_dispatch and not (isinstance(visit_i, int) and visit_i < sc_prepush):
+            if (
+                rows_part
+                and tc_dispatch
+                and not (isinstance(visit_i, int) and visit_i < sc_prepush)
+            ):
                 # Every row of this expert, from every shard, has landed.
                 @pl.when(visit_i >= sc_prepush)
                 def _():
@@ -1418,7 +1536,14 @@ def _build_push_moe_kernel(
                     def _():
                         _rows_wait(dsems.at[e], dispatch_hbm, n_in)
 
-            lhs_issue_tile(e, slab_base, jnp.minimum(rows, tile_m) // ROWBLK, lhs_slot)
+            lhs_issue_tile(
+                e,
+                slab_base,
+                jnp.minimum(rows, tile_m) // ROWBLK,
+                lhs_slot,
+                rows=rows_part,
+                scale=scale_part,
+            )
 
         def expert_tiles(e, visit_i, carry):
             """One expert step: a fori_loop over its [tile_m, H] tiles."""
@@ -2057,7 +2182,15 @@ def _build_push_moe_kernel(
                         device_id=(jnp.int32(i),),
                         device_id_type=pl.DeviceIdType.MESH,
                     )
-            dispatch_issue(0, jnp.minimum(min(dispatch_ahead, g_local), n_pos))
+            if not handed_dispatch:
+                dispatch_issue(0, jnp.minimum(first_window, n_pos))
+            if early_first_rows:
+                # Visit 0's rows came with the caller's dispatch window: load
+                # them while the slab is built (its scale window after it).
+                @pl.when(n_visit > 0)
+                def _():
+                    prime_expert(visit_sm[0], jnp.int32(0), 0, scale_part=False)
+
             for c in pt_copies():
                 c.wait()
             *_, slab = plan_kernel.pair_tables_values(
@@ -2081,7 +2214,9 @@ def _build_push_moe_kernel(
             # once every peer is inside it: visit 0 waits for them here.
             @pl.when(n_visit > 0)
             def _():
-                prime_expert(visit_sm[0], jnp.int32(0), 0)
+                prime_expert(
+                    visit_sm[0], jnp.int32(0), 0, rows_part=not early_first_rows
+                )
 
         def push_expert(e):
             """Push expert e's remote regions and hop its own-dest region."""
@@ -2284,34 +2419,50 @@ def _build_push_moe_kernel(
             _all_pairs_barrier(ep)
 
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
+    vmem = pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)
+    smem = pl.BlockSpec(memory_space=pltpu.MemorySpace.SMEM)
+    sem = pl.BlockSpec(memory_space=pltpu.MemorySpace.SEMAPHORE)
     # The VMEM buffers come from the same list the VMEM accounting sums, in
     # the order the kernel body unpacks them: lhs_vm, w1_vm, w2_vm, the scale
     # tables where the format has them, the bias tables each build asked for,
     # ls_vm where the activations are quantized, out_vm, oscl_vm.
+    vmem_arrays = host.vmem_scratch_arrays(
+        g_local,
+        capacity,
+        hidden,
+        inter,
+        nbuf=nbuf,
+        weight_format=weight_format,
+        rhs_qb=rhs_qb,
+        has_w1_bias=has_w1_bias,
+        has_w2_bias=has_w2_bias,
+        pad_scale_rows=pad_scale_rows,
+    )
+    # With w1_prefetch the gate/up slots and their semaphores are operands.
+    w1_slots = next(
+        (shape, dtype) for name, shape, dtype in vmem_arrays if name == "w1_vm"
+    )
+    w1_operand_bytes = (
+        host.array_vmem_bytes(*w1_slots, pltpu.get_tpu_info()) if w1_prefetch else 0
+    )
     scratch = (
         [
             pltpu.VMEM(shape, dtype)
-            for _, shape, dtype in host.vmem_scratch_arrays(
-                g_local,
-                capacity,
-                hidden,
-                inter,
-                nbuf=nbuf,
-                weight_format=weight_format,
-                rhs_qb=rhs_qb,
-                has_w1_bias=has_w1_bias,
-                has_w2_bias=has_w2_bias,
-                pad_scale_rows=pad_scale_rows,
-            )
+            for name, shape, dtype in vmem_arrays
+            if not (w1_prefetch and name == "w1_vm")
         ]
         + [
             # lhs_sems. Parity-deep, not nbuf-deep: every index into it, and into
             # the lhs_vm and ls_vm buffers it guards, is an out-parity.
             pltpu.SemaphoreType.DMA((OUT_PARITIES,)),
-            pltpu.SemaphoreType.DMA((nbuf,)),  # w1_sems
-            pltpu.SemaphoreType.DMA((nbuf,)),  # w2_sems
         ]
-        + ([pltpu.SemaphoreType.DMA((nbuf,))] if split_gate_up else [])  # w1_up_sems
+        + ([] if w1_prefetch else [pltpu.SemaphoreType.DMA((nbuf,))])  # w1_sems
+        + [pltpu.SemaphoreType.DMA((nbuf,))]  # w2_sems
+        + (
+            [pltpu.SemaphoreType.DMA((nbuf,))]
+            if split_gate_up and not w1_prefetch
+            else []
+        )  # w1_up_sems
         + (
             [
                 # The scale tables travel with the slabs they scale, so they are
@@ -2326,9 +2477,7 @@ def _build_push_moe_kernel(
             pltpu.SemaphoreType.DMA,  # cp_sem
         ]
         + ([] if fused_tables else [pltpu.SemaphoreType.DMA((g_local,))])  # dsems
-        + [
-            pltpu.SemaphoreType.DMA,  # dsend_sem
-        ]
+        + ([] if handed_dispatch else [pltpu.SemaphoreType.DMA])  # dsend_sem
         + (
             [
                 pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # send_sems
@@ -2372,8 +2521,9 @@ def _build_push_moe_kernel(
     if tables_in_hbm:
         tab_shapes = tab_first + tab_rest
         n_tab_inputs = len(tab_shapes)
-        scratch += [pltpu.SMEM(t.shape, t.dtype) for t in tab_shapes]
-        scratch += [pltpu.SemaphoreType.DMA((2,))]  # tab_sems
+        if not w1_prefetch:
+            scratch += [pltpu.SMEM(t.shape, t.dtype) for t in tab_shapes]
+            scratch += [pltpu.SemaphoreType.DMA((2,))]  # tab_sems
     if own_direct:
         scratch += [pltpu.SMEM((3 * g_local,), jnp.int32)]  # own_sm
     if roll_top_rung:
@@ -2395,6 +2545,9 @@ def _build_push_moe_kernel(
         + int(has_w2_bias)
         + 4 * (shared_down is not None)
     )
+
+    # The tables and the operands after them (in_specs below).
+    n_tables_after = n_tab_inputs + len(pt_shapes) + 4 * (shared_down is not None)
 
     def make_call(recv_rows):
         """The pallas_call for this build, at this arrival-buffer height."""
@@ -2433,6 +2586,9 @@ def _build_push_moe_kernel(
         if shared_down is not None:
             out_shape += [jax.ShapeDtypeStruct((sd_t, sd_k), jnp.bfloat16)]
             out_specs += [hbm]
+        if w1_prefetch:
+            out_shape += [pltpu.VMEM(*w1_slots)]
+            out_specs += [vmem]
         # Each suffix appears only when its feature is on, so a kernel that
         # fuses silu on eight-bit float weights with no biases keeps the name
         # it had before any of those operands existed, and every fingerprint
@@ -2461,15 +2617,21 @@ def _build_push_moe_kernel(
             f"{'_own' if own_direct else ''}"
             f"{'_rt' if roll_top_rung else ''}"
             f"{'_sd' if shared_down is not None else ''}"
+            f"{'_w1p' if w1_prefetch else ''}"
+            f"{'_hd' if handed_dispatch else ''}"
+            f"{'_er' if early_first_rows else ''}"
         )
         n_prefetch_call = 1 if tables_in_hbm else n_prefetch
         return pl.pallas_call(
             kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=n_prefetch_call,
-                in_specs=[hbm] * n_inputs
-                + [pl.BlockSpec(memory_space=pltpu.MemorySpace.SEMAPHORE)]
-                * fused_tables,
+                in_specs=[hbm] * (n_inputs - n_tables_after)
+                + [smem if w1_prefetch else hbm] * n_tab_inputs
+                + [hbm] * (n_tables_after - n_tab_inputs)
+                + [sem] * fused_tables
+                + ([vmem, sem, sem] if w1_prefetch else [])
+                + [sem] * handed_dispatch,
                 out_specs=out_specs,
                 scratch_shapes=tuple(scratch),
                 grid=(),
@@ -2488,10 +2650,16 @@ def _build_push_moe_kernel(
                 }
                 if slab_operand
                 else {}
+            )
+            | (
+                {n_prefetch_call + n_inputs + fused_tables: len(out_shape) - 1}
+                if w1_prefetch
+                else {}
             ),
             compiler_params=pltpu.CompilerParams(
                 collective_id=COLLECTIVE_ID,
-                vmem_limit_bytes=host.vmem_limit(),
+                # The gate/up slots, an operand here, sit in VMEM beside it.
+                vmem_limit_bytes=host.vmem_limit() - w1_operand_bytes,
                 # Bounds checks cost time and change no computed value; so do
                 # the exit checks of its ~70 DMA semaphores, a serial run of
                 # flag reads after the body on every call.
@@ -2522,6 +2690,7 @@ def _build_push_moe_kernel(
         slab,
         pair_inputs=None,
         shared_down_inputs=None,
+        w1_prefetched=None,
     ):
         """The served ragged transport form; returns arrivals and scales.
 
@@ -2535,6 +2704,10 @@ def _build_push_moe_kernel(
         A `tables_in_hbm` build takes its eleven tables (kernel_table_shapes'
         order) as `tables`, and None for expert_rows, expert_base, visit,
         counts and dispatch.
+        A `w1_prefetch` build takes `w1_prefetched` = (the gate/up weight
+        slots, their semaphores, their up halves' semaphores, and with
+        `handed_dispatch` the dispatch sends' semaphore, the first window's
+        sends already on it), as W1Prefetch describes them.
         """
         # tables = the block-unit transport tuple and the row-unit push
         # tuple, (rows, base) from shard_expert_slabs, act_scales the
@@ -2560,6 +2733,8 @@ def _build_push_moe_kernel(
             raise ValueError("pair_inputs come with a pair_tables build")
         if (shared_down is not None) != (shared_down_inputs is not None):
             raise ValueError("shared_down_inputs come with a shared_down build")
+        if w1_prefetch != (w1_prefetched is not None):
+            raise ValueError("w1_prefetched comes with a w1_prefetch build")
         for operand, present, what in (
             (act_scales, has_act_scale and not fused_tables, "activation row scale"),
             (w1s, has_scales, "gate/up weight scale table"),
@@ -2626,10 +2801,23 @@ def _build_push_moe_kernel(
                     for a in shared_down_inputs
                 )
             ),
+            *(w1_prefetched or ()),
         )
+        if w1_prefetch:
+            res = res[:-1]  # the gate/up slots, dead past the call
         recv, rscl, _contrib, _contrib_scl, _slab, *extra_out = res
         return (recv, rscl, *extra_out)
 
+    if w1_prefetch:
+        fn.w1_prefetch = W1Prefetch(
+            slots=w1_slots,
+            nbuf=nbuf,
+            slot_copy=w1_slot_copy,
+            packed4=rhs_packed4,
+            dispatch=(dispatch_window, first_window) if handed_dispatch else None,
+        )
+    # What w1_prefetch needs of the build (a distance of 0 refuses it).
+    fn.prefetches = prefetches
     return fn
 
 
@@ -2640,6 +2828,23 @@ def _pair_operands(payload, recv_base, mirror_base, run_base, moved=None):
     if moved is not None:
         ops.append(moved.reshape(1, 128))
     return [o.astype(jnp.int32) for o in ops]
+
+
+class W1Prefetch(NamedTuple):
+    """What a `w1_prefetch` expert kernel needs from its caller: gate/up weight
+    slots of `slots` (shape, dtype), `nbuf` deep, with the gate half of slot
+    0's copy started by `slot_copy(w1, slots_ref, sems, up_sems, expert, 0, 0)`
+    (w1 a ref in the streamed view: packed u32 words when `packed4`), on
+    [nbuf] semaphores. With `handed_dispatch`, `dispatch` = (window(dpairs,
+    meta, rows, dispatch slab, receive semaphores, send semaphore, rank, lo,
+    hi), the first window's end): the caller pushes visit positions
+    [0, min(end, positions)) on the send semaphore it hands over."""
+
+    slots: tuple
+    nbuf: int
+    slot_copy: Callable
+    packed4: bool
+    dispatch: tuple | None = None
 
 
 _BUILD_CACHE = {}

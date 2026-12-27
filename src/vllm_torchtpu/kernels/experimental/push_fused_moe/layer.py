@@ -41,6 +41,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from vllm_torchtpu.kernels.experimental.push_fused_moe import kernel as push_kernel
 from vllm_torchtpu.kernels.experimental.push_fused_moe.host import (
     build_routing_tables_sharded,
     local_sort_activations,
@@ -75,7 +76,9 @@ from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
     build_pair_tables,
     build_push_tables,
     chosen_slots,
+    down_fits_slots,
     exchange_done_side,
+    handover_fits,
     large_step_copy_slots,
     local_route_applies,
     pair_payload_rows,
@@ -134,6 +137,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.layer import (
 from vllm_torchtpu.kernels.fused_moe.v2.router_ops import pallas_select
 from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import TokenReplicaLayout
 from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
+    fp8_down_resident,
     fp8_swiglu_down,
     fp8_swiglu_gate_up,
     fp8_swiglu_gate_up_pair,
@@ -544,7 +548,9 @@ def fused_ep_moe_push(
     builds (`fused_pair_tables`) with the chip-pair shared gate_up, runs the
     split exchange's done call inside that kernel, under its weight windows
     (plan_kernel.exchange_done_side), and the expert kernel copies the tables
-    from HBM itself (kernel.build_push_moe_kernel's `tables_in_hbm`), and
+    from HBM itself (kernel.build_push_moe_kernel's `tables_in_hbm`; with
+    split gate/up halves the done hands it the tables in SMEM, its first
+    slab's gate half and its first dispatch window instead: `w1_prefetch`), and
     `decode_combine` combines a step of at most kernel.COMBINE_TOKENS tokens a
     shard with the one-pass decode kernel instead of v2's XLA epilogue (on by
     default here, unlike the others: it was the only combine at those
@@ -939,7 +945,19 @@ def fused_ep_moe_push(
     if own_rows_direct and hbm_staging and n_pre < g_local:
         copy_split_self = False
 
-    def expert_kernel(fused, tables_in_hbm=False, shared_down=None):
+    # Read once: the layer's cache key below carries it.
+    done_starts_gate_half = (
+        bool(push_kernel.DONE_STARTS_FIRST_GATE_HALF)
+        and push_kernel.splits_gate_up(weight_format, inter, logical_intermediate_size)
+        and shared_expert is not None
+        and handover_fits(hidden, shared_expert[0].shape[1] // 2)
+    )
+
+    done_dispatches = done_starts_gate_half and bool(push_kernel.DONE_DISPATCHES)
+    early_rows = done_dispatches and bool(push_kernel.EARLY_FIRST_ROWS)
+    stages_down = done_starts_gate_half and bool(push_kernel.DONE_STAGES_SHARED_DOWN)
+
+    def expert_kernel(fused, tables_in_hbm=False, shared_down=None, w1_prefetch=False):
         return build_push_moe_kernel(
             g_local=g_local,
             capacity=capacity,
@@ -978,6 +996,9 @@ def fused_ep_moe_push(
             tables_in_hbm=tables_in_hbm,
             own_rows_direct=bool(own_rows_direct),
             shared_down=shared_down,
+            w1_prefetch=w1_prefetch,
+            handed_dispatch=w1_prefetch and done_dispatches,
+            early_first_rows=w1_prefetch and done_dispatches and early_rows,
             **density_build_kwargs(e_total, e_logical, ep, T, topk, capacity),
         )
 
@@ -1641,12 +1662,26 @@ def fused_ep_moe_push(
         rank_l,
         x_l,
         shared_fn,
+        w1_prefetched=None,
+        staged_down=None,
     ):
         """compute_local after the shared gate_up kernel ran the exchange's done
         call (`exchange_done_in_shared`): the shared expert's down projection,
-        the expert kernel on the tables that call left in HBM, the combine."""
+        the expert kernel on the tables that call left in HBM, the combine.
+        `w1_prefetched`: the gate/up weight slots that call started visit 0's
+        slab into, with their semaphores (expert kernel's w1_prefetch);
+        `staged_down`: (the semaphore of the down weight that call copied into
+        those slots, its column scales), for the down projection instead of
+        shared_fn's."""
         with jax.named_scope("moe_shared_expert"):
-            shared_out = (shared_fn(x_l),)
+            if staged_down is None:
+                shared_out = (shared_fn(x_l),)
+            else:
+                # Reads the slots: the barrier below puts the expert kernel,
+                # which writes them, after this.
+                shared_out = (
+                    fp8_down_resident(x_l, w1_prefetched[0], *staged_down, index=1),
+                )
         # The shared expert stays ahead of the expert kernel (it reads the
         # weights XLA stages behind the shared gate_up).
         tables, pair_operands, q_sorted, slab, *shared_out = lax.optimization_barrier(
@@ -1655,7 +1690,8 @@ def fused_ep_moe_push(
         recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
         w1b_k = next(bias_it).reshape(g_local, 2 * inter) if has_w1_bias else None
         w2b_k = next(bias_it).reshape(g_local, hidden) if has_w2_bias else None
-        arrivals, arrival_scales, *combine_tables = expert_kernel(True, True)(
+        kernel = expert_kernel(True, True, w1_prefetch=w1_prefetched is not None)
+        arrivals, arrival_scales, *combine_tables = kernel(
             tables,
             None,
             None,
@@ -1674,6 +1710,7 @@ def fused_ep_moe_push(
             dispatch=None,
             slab=slab,
             pair_inputs=pair_operands + (dispatch[1],),
+            w1_prefetched=w1_prefetched,
         )
         return combine_out(
             arrivals,
@@ -1840,6 +1877,16 @@ def fused_ep_moe_push(
                 # The shared expert's gate_up runs while the rows are in flight.
                 shared_in, handle = lax.optimization_barrier((shared_in, handle))
                 side_out = None
+                w1_prefetch = None
+                stage = False
+                if (
+                    done_in_shared
+                    and done_starts_gate_half
+                    and expert_kernel(True, True).prefetches
+                ):
+                    spec = expert_kernel(True, True, w1_prefetch=True).w1_prefetch
+                    w1_prefetch = (w1_l, spec, push_kernel.WEIGHT_DMA_PRIORITY)
+                    stage = stages_down and down_fits_slots(spec.slots, w2)
                 with jax.named_scope("moe_shared_expert"):
                     if done_in_shared:
                         side, unpack_done = exchange_done_side(
@@ -1852,6 +1899,8 @@ def fused_ep_moe_push(
                             light_prepush=light_prepush,
                             replicas=copy_replicas,
                             copy_cost=large_copy_cost,
+                            w1_prefetch=w1_prefetch,
+                            staged_down=w2 if stage else None,
                         )
                         shared_in, side_out = gate_up(
                             shared_in, w13, s13, limit=shared_limit, side=side
@@ -1867,7 +1916,10 @@ def fused_ep_moe_push(
                 else:
                     shared_in, handle = lax.optimization_barrier((shared_in, handle))
                 if done_in_shared:
-                    q_sorted, tables, pair_operands = unpack_done(side_out)
+                    q_sorted, tables, pair_operands, *w1_prefetched = unpack_done(
+                        side_out
+                    )
+                    staged_down = (w1_prefetched.pop(), s2) if stage else None
                     return compute_local_hbm_tables(
                         tables,
                         pair_operands,
@@ -1884,6 +1936,8 @@ def fused_ep_moe_push(
                         rank_l,
                         shared_in,
                         shared_fn,
+                        *w1_prefetched,
+                        staged_down=staged_down,
                     )
                 outs = done(handle, q_l, seg_start)
             elif exchange_tables:
@@ -2080,6 +2134,10 @@ def fused_ep_moe_push(
         bool(shared_prequant),
         bool(prefill_ladder),
         bool(shared_down_in_kernel),
+        done_starts_gate_half,
+        done_dispatches,
+        early_rows,
+        stages_down,
     )
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (

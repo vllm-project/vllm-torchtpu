@@ -28,6 +28,7 @@ tpu7x 2x2x1 host); on anything else the module skips at setup.
 """
 
 import functools
+import re
 
 import jax
 import jax.numpy as jnp
@@ -663,17 +664,24 @@ def test_fused_pair_tables_are_bit_exact(replicas, busy, rows, routed, topk):
         np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
 
 
+@pytest.mark.parametrize("logical", [None, 256], ids=["full", "trimmed"])
 @pytest.mark.parametrize("rows,routed", [(16, 6), (32, 30)])
 @pytest.mark.parametrize("busy", [3, EP], ids=["three_busy", "all_busy"])
 @pytest.mark.parametrize("replicas", [0, 2])
-def test_exchange_done_in_the_shared_gate_up_is_bit_exact(replicas, busy, rows, routed):
+def test_exchange_done_in_the_shared_gate_up_is_bit_exact(
+    replicas, busy, rows, routed, logical, monkeypatch
+):
     """With exchange_done_in_shared the chip-pair shared gate_up kernel is the
     split exchange's done call too (plan_kernel.exchange_done_side) and the
     expert kernel copies the tables it left in HBM: the output equals the
     layer whose done call is a kernel of its own, and the XLA-tables
     layer's, bit for bit, at the decode sizes whose pair tables the expert
-    kernel builds."""
+    kernel builds. With split gate/up halves (a logical intermediate below
+    the stored one) the done also starts the gate half of visit 0's slab into
+    the expert kernel's slots (kernel.DONE_STARTS_FIRST_GATE_HALF): equal with
+    it off."""
     from vllm_torchtpu.distributed.ep_mesh import mesh_chip_groups
+    from vllm_torchtpu.kernels.experimental.push_fused_moe import kernel as pk
     from vllm_torchtpu.kernels.quantized_matmul.shared_expert import _FP8_MAX
 
     mesh = _mesh()
@@ -686,8 +694,10 @@ def test_exchange_done_in_the_shared_gate_up_is_bit_exact(replicas, busy, rows, 
         weights = tuple(
             jax.device_put(jnp.take(w, src, axis=0), shard) for w in weights
         )
-    # 768: the chip-pair gate_up's window (shared_expert.PAIR_WIDTH).
-    hidden, n = FP4_SHAPE["hidden"], 768
+    # 768: the chip-pair gate_up's window (shared_expert.PAIR_WIDTH); three of
+    # them where the done hands the expert kernel its first slab
+    # (plan_kernel.handover_fits).
+    hidden, n = FP4_SHAPE["hidden"], 768 if logical is None else 3 * 768
     tokens = EP * rows
     rng = np.random.default_rng(73)
 
@@ -722,20 +732,42 @@ def test_exchange_done_in_the_shared_gate_up_is_bit_exact(replicas, busy, rows, 
         split_exchange=True, shared_expert=shared, shared_limit=10.0,
         shared_output_scale=1.5, replica_slots=replicas,
         shared_chip_pairs=mesh_chip_groups(mesh),
+        logical_intermediate_size=logical,
     )  # fmt: skip
 
-    def layer(x, gating, fused, done):
+    def layer(x, gating, fused, done, handover):
+        # Read when the layer is traced: (first gate half, the done's
+        # dispatch window, visit 0's rows under the slab build).
+        for knob, on in zip(
+            ("DONE_STARTS_FIRST_GATE_HALF", "DONE_DISPATCHES", "EARLY_FIRST_ROWS"),
+            handover,
+        ):
+            monkeypatch.setattr(pk, knob, on)
         return fused_ep_moe_push(
             x, *weights, gating, fused_pair_tables=fused, pair_kernel=fused,
             exchange_done_in_shared=done, **common,
         )  # fmt: skip
 
-    run = jax.jit(layer, static_argnums=(2, 3), compiler_options=_AS_SERVED)
-    want = np.asarray(run(x, gating, False, False))
-    for fused, done in ((True, False), (True, True)):
-        got = np.asarray(run(x, gating, fused, done))
+    run = jax.jit(layer, static_argnums=(2, 3, 4), compiler_options=_AS_SERVED)
+    off = (False, False, False)
+    want = np.asarray(run(x, gating, False, False, off))
+    # Each handover arm's expert kernel name suffix, where the halves split.
+    arms = {
+        (True, False, False): "_w1p",
+        (True, True, False): "_w1p_hd",
+        (True, True, True): "_w1p_hd_er",
+    }
+    for fused, done, handover in [(True, False, off), (True, True, off)] + [
+        (True, True, h) for h in arms
+    ]:
+        got = np.asarray(run(x, gating, fused, done, handover))
         assert np.isfinite(got.astype(np.float32)).all()
         np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+    # The handover applies where the halves are split, and only there.
+    for handover, tag in arms.items():
+        compiled = run.lower(x, gating, True, True, handover).compile().as_text()
+        built = re.search(re.escape(tag) + r"[./]", compiled) is not None
+        assert built == (logical is not None)
 
 
 @pytest.mark.parametrize("rows,live", [(10, 5), (10, 10), (20, 15)])
@@ -1511,6 +1543,58 @@ def test_served_dims_wide_pair_kernel_is_bit_exact():
     for want, got in zip(*outs):
         assert np.isfinite(got.astype(np.float32)).all()
         np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+
+
+@pytest.mark.parametrize("rows", [16, 32])
+@pytest.mark.parametrize("busy", [1, 3, EP], ids=["one_busy", "three_busy", "all_busy"])
+def test_served_dims_staged_shared_down_is_bit_exact(busy, rows, monkeypatch):
+    """At the served decode layer (48 experts a shard, the trimmed four-bit
+    expert weights, the chip-pair shared expert running the exchange's done
+    and handing the expert kernel its first slab) the shared expert's down
+    weight copied into the expert kernel's slot 1 and read there
+    (kernel.DONE_STAGES_SHARED_DOWN) gives the layer's output bit for bit."""
+    from vllm_torchtpu.distributed.ep_mesh import mesh_chip_groups
+    from vllm_torchtpu.kernels.experimental.push_fused_moe import kernel as pk
+
+    g_local, topk = 48, 6
+    mesh = _mesh()
+    e_total = EP * g_local
+    weights = _served_fp4_weights(mesh, 131, e_total=e_total)
+    tokens = EP * rows
+    x, _ = _inputs(mesh, 132, hidden=SERVED_HIDDEN, e_logical=e_total, tokens=tokens)
+    rng = np.random.default_rng(133)
+    g = np.full((tokens, e_total), -np.inf, np.float32)
+    for r in range(EP - busy, EP):
+        g[r * rows : r * rows + 6] = rng.normal(0, 1, (6, e_total))
+    gating = jax.device_put(g, NamedSharding(mesh, P(AXIS)))
+    common = dict(
+        topk=topk, renormalize=True, mesh=mesh, capacity=CAPACITY,
+        weight_format=WeightFormat.FP4, rhs_qb=512, sharded_plan=True,
+        scoring_fn="sqrtsoftplus", routed_scaling_factor=1.5,
+        act_fn="silu_and_mul_with_clamp", sc_prepush=2, tc_exchange=True,
+        exchange_row_gather=True, table_kernel=True, exchange_tables=True,
+        kernel_plan_tables=True, onehot_scale_slab=True, light_prepush=2,
+        single_barrier=True, split_exchange=True, fused_pair_tables=True,
+        pair_kernel=True, exchange_done_in_shared=True,
+        shared_expert=_shared_expert_weights(mesh, 134), shared_limit=10.0,
+        shared_output_scale=1.5, shared_chip_pairs=mesh_chip_groups(mesh),
+        logical_intermediate_size=SERVED_LOGICAL_INTER,
+    )  # fmt: skip
+
+    def layer(x, gating, weights, staged):
+        # Read when the layer is traced.
+        monkeypatch.setattr(pk, "DONE_STAGES_SHARED_DOWN", staged)
+        return fused_ep_moe_push(x, *weights, gating, **common)
+
+    run = jax.jit(layer, static_argnums=3, compiler_options=_AS_SERVED)
+    want, got = (
+        np.asarray(run(x, gating, weights, staged)) for staged in (False, True)
+    )
+    assert np.isfinite(got.astype(np.float32)).all()
+    np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+    for staged in (False, True):
+        compiled = run.lower(x, gating, weights, staged).compile().as_text()
+        assert ("fp8_down_resident" in compiled) == staged
 
 
 @pytest.mark.parametrize("sc_prepush,dispatch_ahead", [(2, 1), (2, 25), (1, 25)])

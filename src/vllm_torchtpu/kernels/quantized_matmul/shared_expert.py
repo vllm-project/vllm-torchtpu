@@ -833,6 +833,7 @@ PAIR_SIDE_AT = 0
 # Barrier semaphore id; distinct from the MoE kernels' (0-2), the paired
 # output projection's (3) and the paired Q-B projection's (4).
 PAIR_COLLECTIVE_ID = 5
+PAIR_VMEM_LIMIT = 32 * 1024 * 1024
 
 
 def is_pair_supported(
@@ -864,7 +865,15 @@ class PairSideWork(NamedTuple):
     `yield` hands the core back to the windows until the next one's dot, and
     what is left after the next to last window's dot runs in the drain.
     `aliases` maps an operand to the output that is the same buffer (indices
-    into operands / outputs)."""
+    into operands / outputs. `vmem_limit_bytes`, when set, replaces the
+    kernel's scoped VMEM limit (for side work whose outputs sit in VMEM, so
+    that XLA's staging beside the kernel still fits); `proj_in_vmem` puts the
+    projection in VMEM, so its consumers read no HBM while copies the side
+    work started may still stream; with `after_windows` one more part runs
+    right after the last window's dot, before the drain waits for the output
+    copies. With `at_entry` the body's first part runs at the kernel's
+    entry, right after its weight windows are issued, and the parts after it
+    where a body's first parts run without it."""
 
     operands: tuple
     in_specs: tuple
@@ -873,6 +882,10 @@ class PairSideWork(NamedTuple):
     scratch: tuple
     aliases: dict
     body: Callable[..., Iterator[None]]
+    vmem_limit_bytes: int | None = None
+    proj_in_vmem: bool = False
+    after_windows: bool = False
+    at_entry: bool = False
 
 
 def _matmul_pair_kernel(rank, *refs, pairs, priority, k_split, side=None, side_at=0):
@@ -974,6 +987,8 @@ def _matmul_pair_kernel(rank, *refs, pairs, priority, k_split, side=None, side_a
         x_copy.start()
         for i in range(min(depth, windows)):
             start(i)
+        if side is not None and side.at_entry:
+            side_step()
         s_copy.start()
         x_copy.wait()
         # quantize_tensor's rows, bit for bit (as fused_shared_expert's).
@@ -1004,7 +1019,7 @@ def _matmul_pair_kernel(rank, *refs, pairs, priority, k_split, side=None, side_a
             ob[i] = z.astype(out.dtype)
             out_copy(i).start()
             out_send(i).start()
-            if side is not None and side_at <= i < windows - 1:
+            if side is not None and side_at <= i < windows - 1 + side.after_windows:
                 side_step()
     with jax.named_scope("se_pair_drain"):
         for i in range(windows):
@@ -1034,6 +1049,7 @@ def _quantized_matmul_pair(x, w, s, rank, pairs, side=None):
     dma = pltpu.SemaphoreType.DMA
     side_in = () if side is None else tuple(side.in_specs)
     side_out = () if side is None else tuple(side.out_specs)
+    proj_space = pltpu.VMEM if side is not None and side.proj_in_vmem else hbm
     res = pl.pallas_call(
         functools.partial(
             _matmul_pair_kernel,
@@ -1043,7 +1059,11 @@ def _quantized_matmul_pair(x, w, s, rank, pairs, side=None):
             side=side,
             side_at=PAIR_SIDE_AT,
         ),
-        out_shape=(jax.ShapeDtypeStruct((tokens, n), x.dtype),)
+        out_shape=(
+            pltpu.VMEM((tokens, n), x.dtype)
+            if proj_space == pltpu.VMEM
+            else jax.ShapeDtypeStruct((tokens, n), x.dtype),
+        )
         + (() if side is None else tuple(side.out_shape)),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
@@ -1053,7 +1073,7 @@ def _quantized_matmul_pair(x, w, s, rank, pairs, side=None):
                 pl.BlockSpec(memory_space=hbm),
                 *side_in,
             ],
-            out_specs=(pl.BlockSpec(memory_space=hbm), *side_out),
+            out_specs=(pl.BlockSpec(memory_space=proj_space), *side_out),
             scratch_shapes=(
                 pltpu.VMEM((tokens, k), x.dtype),  # xb
                 pltpu.VMEM((tokens, k), w.dtype),  # q
@@ -1082,7 +1102,11 @@ def _quantized_matmul_pair(x, w, s, rank, pairs, side=None):
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=PAIR_COLLECTIVE_ID,
-            vmem_limit_bytes=32 * 1024 * 1024,
+            vmem_limit_bytes=(
+                PAIR_VMEM_LIMIT
+                if side is None or side.vmem_limit_bytes is None
+                else side.vmem_limit_bytes
+            ),
             disable_semaphore_checks=True,
         ),
         name="fp8_matmul_pair" + ("" if side is None else "_side"),
@@ -1120,6 +1144,64 @@ def fp8_swiglu_gate_up_pair(
     gate, up = jnp.split(proj, 2, axis=-1)
     h = silu_and_mul_with_clamp(gate, up, limit)
     return h if side is None else (h, side_out)
+
+
+# fp8_down_resident's window: 256 to 2560 columns (not 640) reproduce XLA's
+# bits at the shared down weight's 2304 rows.
+RESIDENT_DOWN_WIDTH = 1280
+
+
+def resident_down_fits(k, n):
+    """Whether fp8_down_resident takes a [k, n] down weight."""
+    return k % 128 == 0 and n % RESIDENT_DOWN_WIDTH == 0
+
+
+def fp8_down_resident(h, buf, sem, s2, *, index):
+    """``fp8_swiglu_down(h, w2, s2)``, bit for bit, with w2 already being
+    copied into VMEM: as u32 words (four FP8 rows a word, its HBM layout
+    bitcast) into the leading rows of ``buf[index]``, landing on the DMA
+    semaphore ``sem``. ``buf`` is a VMEM buffer another kernel holds (such
+    as the push expert kernel's weight slots), only read here: its holder's
+    call must take a value that depends on this one's. Each window's dot
+    takes all of w2's rows, as XLA's does; the window (RESIDENT_DOWN_WIDTH)
+    sets the bits, checked against XLA's at the served 2304 rows only."""
+    width = RESIDENT_DOWN_WIDTH
+    tokens, k = h.shape
+    n = s2.shape[0]
+    words = k // 4
+    if (
+        not resident_down_fits(k, n)
+        or buf.dtype != jnp.uint32
+        or buf.shape[1] < words
+        or buf.shape[2] < n
+    ):
+        raise ValueError(f"w2 [{k}, {n}] does not fit buf {buf.shape} {buf.dtype}")
+
+    def kernel(h, buf, sem, s2, out, hq, hs):
+        w2 = buf.at[index, pl.ds(0, words), pl.ds(0, n)]
+        _quantize_rows(h, hq, hs, rows=min(tokens, _FP8_ROW_TILE))
+        pltpu.make_async_copy(w2, w2, sem).wait()
+        w2 = w2.bitcast(jnp.float8_e4m3fn)
+        for j in range(n // width):
+            z = _dot(hq[...], w2[:, pl.ds(j * width, width)])
+            # xla_quantized_matmul's epilogue: row scale, then column scale.
+            z = (z * hs[...]) * s2[pl.ds(j * width, width)][None, :]
+            out[:, pl.ds(j * width, width)] = z.astype(out.dtype)
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    sem_spec = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
+    return pl.pallas_call(
+        kernel,
+        out_shape=pltpu.VMEM((tokens, n), h.dtype),
+        in_specs=[vmem, vmem, sem_spec, vmem],
+        out_specs=vmem,
+        scratch_shapes=(
+            pltpu.VMEM((tokens, k), jnp.float8_e4m3fn),
+            pltpu.VMEM((tokens, 1), jnp.float32),
+        ),
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=4 * 1024 * 1024),
+        name="fp8_down_resident",
+    )(h, buf, sem, s2)
 
 
 def fp8_swiglu_mlp_pair(

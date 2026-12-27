@@ -106,3 +106,48 @@ def test_pairs_match_unfused(rows):
     np.testing.assert_array_equal(
         np.asarray(got.view(jnp.uint16)), np.asarray(want.view(jnp.uint16))
     )
+
+
+@pytest.mark.parametrize("rows", [16, 32])
+def test_resident_down_matches_unfused(rows):
+    """fp8_down_resident on a down weight copied as u32 words into slot 1 of
+    a VMEM buffer (as the chip-pair gate_up kernel stages it into the push
+    expert kernel's weight slots) gives fp8_swiglu_down bit for bit."""
+    if not (jax.default_backend() == "tpu" and get_tpu_version() == 7):
+        pytest.skip("needs a tpu7x TensorCore")
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    keys = jax.random.split(jax.random.PRNGKey(rows), 3)
+    h = (jax.random.normal(keys[0], (rows, INTER)) * 4).astype(jnp.bfloat16)
+    h = h.at[3].set(0)  # a padded row
+    w2 = (jax.random.normal(keys[1], (INTER, HIDDEN)) * 32).astype(jnp.float8_e4m3fn)
+    s2 = jax.random.uniform(keys[2], (HIDDEN,), minval=2e-4, maxval=6e-4)
+    # The push expert kernel's served slots: 2 x (hidden / 8, 2 x 2560) words.
+    slots = (2, HIDDEN // 8, 2 * 2560)
+
+    def stage(w2_hbm, buf, sem):
+        words = w2_hbm.bitcast(jnp.uint32)
+        k, n = words.shape
+        pltpu.make_async_copy(words, buf.at[1, pl.ds(0, k), pl.ds(0, n)], sem).start()
+
+    def staged(h, w2, s2):
+        buf, sem = pl.pallas_call(
+            stage,
+            out_shape=(pltpu.VMEM(slots, jnp.uint32), pltpu.SemaphoreType.DMA),
+            in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
+            out_specs=(
+                pl.BlockSpec(memory_space=pltpu.VMEM),
+                pl.BlockSpec(memory_space=pltpu.SEMAPHORE),
+            ),
+            # The copy is left in flight for fp8_down_resident to wait.
+            compiler_params=pltpu.CompilerParams(disable_semaphore_checks=True),
+        )(w2)
+        return se.fp8_down_resident(h, buf, sem, s2, index=1)
+
+    want = jax.jit(se.fp8_swiglu_down)(h, w2, s2)
+    got = jax.jit(staged)(h, w2, s2)
+    assert np.any(np.asarray(want) != 0)
+    np.testing.assert_array_equal(
+        np.asarray(got.view(jnp.uint16)), np.asarray(want.view(jnp.uint16))
+    )
