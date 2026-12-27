@@ -153,6 +153,8 @@ def layout_table(devices, balanced: bool = True) -> np.ndarray:
         tab[OWN, i] = core * 4 + b1 * 2 + b2
         tab[P3OWN, i] = core * 4 + b1 * 2 + (1 - b2)
         tab[ORDER:ORDER + 4, i] = _order(core, b1, b2)
+        # `_call_q`'s early landing parks the sums of these two (stash_sums).
+        assert tab[ORDER + 2, i] == tab[P3OWN, i] and tab[ORDER + 3, i] == tab[OWN, i]
         _, _, sb1, sb2 = _bits(1 - core, pos, balanced)
         tab[SIBORDER:SIBORDER + 4, i] = _order(1 - core, sb1, sb2)
     return tab
@@ -914,7 +916,8 @@ def dequantize(q: jax.Array, s: jax.Array) -> jax.Array:
 
 
 def q_vmem_bytes(m: int, h: int, q_ag: bool, epi: str | None = None,
-                 k_in: int = 0, q_cols: int = 0) -> int:
+                 k_in: int = 0, q_cols: int = 0, parts: int | None = None) -> int:
+    """``parts``: `_call_q`'s column parts (None: the most a chunk takes)."""
     w = h // _N
     total = 2 * m * h * 2  # x, y
     if q_cols:  # norm weight, e4m3 weight, scales, f32 sum, output, one block's temps
@@ -932,6 +935,8 @@ def q_vmem_bytes(m: int, h: int, q_ag: bool, epi: str | None = None,
         total += m * h * 2 + 2 * m * _LANES * 4
         if epi == "norm":
             total += m * h * 2 + 8 * h * 4  # normed, norm weight
+        if q_ag and not q_cols:  # `_call_q`'s parked row sums
+            total += 2 * (parts or w // _LANES) * m * _LANES * 4
     return total
 
 
@@ -1004,10 +1009,15 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     wp = w // parts
     S = qscale_rows(m)
     rb = 32 if m % 32 == 0 else 16  # epilogue row block
+    # Epilogues without the projection keep acc's summation order (ORDER,
+    # then SIBORDER) while this core's half lands early (`land`).
+    stash_sums = q_ag and epi is not None and not q_cols
     nb = 16  # norm pass row block (full rows)
 
     def kernel(rank_ref, tab_ref, x_ref, *refs):
-        res_ref = w_ref = n_out = r_out = inv_out = acc = res_sem = None
+        res_ref = w_ref = n_out = r_out = inv_out = acc = res_sem = stash = None
+        if stash_sums:
+            *refs, stash = refs
         if epi is not None:
             *refs, res_sem = refs
         if k_in and epi == "norm":
@@ -1090,8 +1100,9 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             return pltpu.make_async_copy(res_ref.at[:, c], r_out.at[:, c],
                                          res_sem.at[k])
 
-        def fin(k, p):
-            """r and the row sums of squares of column part p of chunk k."""
+        def fin(k, p, sums=None):
+            """r and the row sums of squares of column part p of chunk k, added
+            to acc, or with ``sums`` written there (acc adds them later)."""
             c = pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)
             if p == 0:
                 res_copy(k).wait()
@@ -1104,7 +1115,10 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                 s = sq[:, :_LANES]
                 for t in range(1, wp // _LANES):
                     s = s + sq[:, t * _LANES:(t + 1) * _LANES]
-                acc[rows, :] = acc[rows, :] + s
+                if sums is None:
+                    acc[rows, :] = acc[rows, :] + s
+                else:
+                    sums[rows, :] = s
                 return carry
 
             lax.fori_loop(0, m // rb, block, 0)
@@ -1123,14 +1137,31 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                 wb = wq_ref[c, cols].astype(BF16)
                 qacc[:, cols] += jnp.dot(xg, wb, preferred_element_type=F32)
 
-        land_early = bool(q_cols) and q_ag
+        land_early = q_ag and epi is not None
 
-        def land(k):
+        def land(k, slot=None):
             """With land_early: chunk k of this core's half is final here, so
-            its add and projection run before the next chunk's wait."""
+            its add (and projection) run before the next chunk's wait. With
+            stash_sums, `slot` parks the row sums of a chunk that lands ahead
+            of its turn in acc's ORDER-order summation (`add_stash`)."""
             for p in range(parts):
-                fin(k, p)
-            project_chunk(k)
+                fin(k, p, None if slot is None else stash.at[slot, p])
+            if q_cols:
+                project_chunk(k)
+
+        def add_stash():
+            """acc += the parked sums of ORDER[2] (p3own), then ORDER[3] (own):
+            the f32 summation order of the add after the whole half lands."""
+            def block(b, carry):
+                rows = pl.ds(pl.multiple_of(b * rb, rb), rb)
+                a = acc[rows, :]
+                for slot in range(2):
+                    for p in range(parts):
+                        a = a + stash[slot, p, rows, :]
+                acc[rows, :] = a
+                return carry
+
+            lax.fori_loop(0, m // rb, block, 0)
 
         def inv_rows(rows):
             ms = jnp.sum(acc[rows, :], axis=-1, keepdims=True) / F32(h)
@@ -1213,8 +1244,9 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                     sends.append(remote(part(red, p), col(y_ref, own, p), ag_send.at[a, p],
                                         ag_recv.at[own, p], dev))
         if land_early:
-            wq_copy.wait()
-            land(own)
+            if q_cols:
+                wq_copy.wait()
+            land(own, 1 if stash_sums else None)
         if q_ag:
             # p3's chunk (int8): into y, on to p2 (int8) and the sibling (bf16).
             slot = lax.rem(p3own, 4)
@@ -1229,7 +1261,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                                     ag_send.at[6, p], agq_recv.at[slot, 1, p], p2))
                 sends.append(remote(got, got, ag_send.at[7, p], ag_recv.at[p3own, p], sib))
             if land_early:
-                land(p3own)
+                land(p3own, 0 if stash_sums else None)
             for i in range(2):  # p2's owned chunk and its p3's (int8)
                 k = tab_ref[ORDER + i, me]
                 slot = lax.rem(k, 4)
@@ -1241,6 +1273,8 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                     sends.append(remote(got, got, ag_send.at[8 + i, p], ag_recv.at[k, p], sib))
                 if land_early:
                     land(k)
+            if stash_sums:
+                add_stash()
         else:
             for p in range(parts):
                 got = col(y_ref, p3own, p)
@@ -1286,12 +1320,14 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                 rows = pl.ds(b * rb, rb)
                 inv_out[rows, :] = inv_rows(rows)
         elif epi == "norm":
-            wv = w_ref[0:1, :]
-
             def norm_block(b, carry):
                 rows = pl.ds(pl.multiple_of(b * nb, nb), nb)
-                rf = r_out[rows, :].astype(F32)
-                n_out[rows, :] = (rf * inv_rows(rows) * wv).astype(BF16)
+                inv = inv_rows(rows)
+                # One column chunk at a time: the whole row in f32 spills.
+                for k in range(_N):
+                    c = pl.ds(k * w, w)
+                    rf = r_out[rows, c].astype(F32)
+                    n_out[rows, c] = (rf * inv * w_ref[0:1, c]).astype(BF16)
                 return carry
 
             lax.fori_loop(0, m // nb, norm_block, 0)
@@ -1350,6 +1386,8 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
         ] + scratch[2:]
     if epi is not None:  # res chunk DMAs (into the r output)
         scratch += [pltpu.SemaphoreType.DMA((_N,))]
+    if stash_sums:  # the row sums of the 2 chunks that land ahead of their turn
+        scratch += [pltpu.VMEM((2, parts, m, _LANES), F32)]
     return pl.pallas_call(
         kernel,
         out_shape=out_shapes,
@@ -1361,7 +1399,8 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
-            vmem_limit_bytes=q_vmem_bytes(m, h, q_ag, epi, k_in, q_cols) + (4 << 20),
+            vmem_limit_bytes=(q_vmem_bytes(m, h, q_ag, epi, k_in, q_cols, parts)
+                              + (4 << 20)),
         ),
         cost_estimate=(
             _q_estimate(m, h, k_in, q_cols) if estimate else None
