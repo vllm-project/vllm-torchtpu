@@ -1003,6 +1003,8 @@ def _build_fused_ep_moe_kernel(
     # gets the rows most of a tile sooner. Only a streamed body has that wait.
     pushes_mid_tile = not push_from_vmem and streams_weights
     presum_chunk = host.PRESUM_ROWS_PER_CHUNK
+    # An absorber adds at most its token's other picks: a tile's list entries.
+    absorb_tile_max = capacity * (host.PRESUM_MAX_TOPK - 1)
     presum_lmax = host.presum_list_rows(ragged_rows_alloc) if presum_rows else 0
     relay_lmax = host.relay_list_rows(relay_tokens)
     relay_base = host.relay_row_base(ragged_rows_alloc)
@@ -2194,25 +2196,29 @@ def _build_fused_ep_moe_kernel(
 
                 if presum_rows:
                     # This tile's entries: those whose absorber row is in it.
-                    # The list is in tile order, so they start at the cursor
-                    # (and the next visit's, whose slab may sit below this
-                    # one, fail the range); the first visit has none, and its
-                    # list may not have landed.
+                    # The list is in tile order, so they are the entries from
+                    # the cursor on that pass the range test (the later
+                    # tiles' fail it, and so do the next visits', whose slabs
+                    # sit outside this one), found by bisection over the at
+                    # most `absorb_tile_max` a tile holds; the first visit
+                    # has none, and its list may not have landed.
                     absorb_lo = cursor_sm[0]
                     listed = jnp.where(visit_i > 0, n_absorb, 0)
                     row_end = row_base + live_rows
 
                     def in_tile(j):
-                        # Read even at j == listed (the `and` evaluates
-                        # both): clamped into the list.
+                        # Read even at mid == hi == listed (the `and`
+                        # evaluates both): clamped into the list.
                         row = absorb_words_sm[jnp.minimum(j, presum_lmax - 1)] & 0xFFFF
                         return jnp.logical_and(row >= row_base, row < row_end)
 
-                    absorb_hi = lax.while_loop(
-                        lambda j: jnp.logical_and(j < listed, in_tile(j)),
-                        lambda j: j + 1,
-                        absorb_lo,
-                    )
+                    lo = absorb_lo
+                    hi = jnp.minimum(listed, absorb_lo + absorb_tile_max)
+                    for _ in range(absorb_tile_max.bit_length()):
+                        mid = lax.shift_right_logical(lo + hi, 1)
+                        past = jnp.logical_and(mid < hi, in_tile(mid))
+                        lo, hi = jnp.where(past, mid + 1, lo), jnp.where(past, hi, mid)
+                    absorb_hi = lo
                     cursor_sm[0] = absorb_hi
                     first_chunk = jnp.minimum(absorb_hi - absorb_lo, presum_chunk)
 
