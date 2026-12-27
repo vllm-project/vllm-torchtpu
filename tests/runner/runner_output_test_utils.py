@@ -351,6 +351,8 @@ def step_runner(
         _fence_spec_kv_under_token_copy=False,
         _is_dspark_pd_producer=False,
         _serialize_copy_wait=False,
+        _postfwd_fused=False,
+        _postfwd_fused_out=None,
         _adaptive_verification=None,
         _get_sampling_generator=lambda: None,
         _greedy_sample=lambda logits: torch.full((logits.shape[0],), 7),

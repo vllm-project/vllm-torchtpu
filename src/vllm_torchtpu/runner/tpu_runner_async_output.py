@@ -477,6 +477,40 @@ def compiled_extract_draft_token_ids(
     return fn(input_ids, logits_indices, target_logits_indices)
 
 
+def substitute_placeholder_tokens(
+    input_ids: torch.Tensor,
+    cur_input_indices: torch.Tensor,
+    pre_next_tokens_indices: torch.Tensor,
+    next_tokens: torch.Tensor,
+) -> torch.Tensor:
+    """Out-of-place async placeholder token substitution.
+
+    `pre_next_tokens_indices` uses `-1` to mark padded slots that keep their
+    existing values in `input_ids`.
+    """
+    # torch._assert, not assert or raise: it survives python -O, and under
+    # torch.compile(fullgraph=True) the caller still sees this message.
+    torch._assert(
+        input_ids.shape[0]
+        == cur_input_indices.shape[0]
+        == pre_next_tokens_indices.shape[0],
+        "placeholder substitution inputs must share one length: "
+        f"input_ids.shape[0]={input_ids.shape[0]}, "
+        "token_in_tpu_cur_input_indices.shape[0]="
+        f"{cur_input_indices.shape[0]}, "
+        "token_in_tpu_pre_next_tokens_indices.shape[0]="
+        f"{pre_next_tokens_indices.shape[0]}",
+    )
+    mask = pre_next_tokens_indices > -1
+    # clamp_min(0) gives a safe in-range gather index for the -1 sentinel
+    # slots; their gathered values are discarded by `mask` in `where`.
+    safe_idx = torch.clamp_min(pre_next_tokens_indices, 0)
+    new_token_values = next_tokens.reshape(-1)[safe_idx].to(input_ids.dtype)
+    original_values = input_ids[cur_input_indices]
+    update_values = torch.where(mask, new_token_values, original_values)
+    return input_ids.scatter(0, cur_input_indices, update_values)
+
+
 def subtract_substitute_extract(
     seq_lens: torch.Tensor,
     positions: torch.Tensor,
@@ -500,12 +534,12 @@ def subtract_substitute_extract(
         seq_lens_subtract_indices,
         positions_subtract_indices,
     )
-    mask = pre_next_tokens_indices > -1
-    safe_idx = torch.clamp_min(pre_next_tokens_indices, 0)
-    new_token_values = next_tokens.reshape(-1)[safe_idx].to(input_ids.dtype)
-    original_values = input_ids[cur_input_indices]
-    update_values = torch.where(mask, new_token_values, original_values)
-    input_ids = input_ids.scatter(0, cur_input_indices, update_values)
+    input_ids = substitute_placeholder_tokens(
+        input_ids,
+        cur_input_indices,
+        pre_next_tokens_indices,
+        next_tokens,
+    )
     draft_token_ids = extract_draft_token_ids(
         input_ids, logits_indices, target_logits_indices
     )

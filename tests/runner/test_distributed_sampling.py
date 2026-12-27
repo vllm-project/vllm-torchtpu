@@ -1218,6 +1218,8 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _fence_spec_kv_under_token_copy=False,
         _is_dspark_pd_producer=False,
         _serialize_copy_wait=False,
+        _postfwd_fused=False,
+        _postfwd_fused_out=None,
         _adaptive_verification=None,
         _get_sampling_generator=lambda: None,
         _update_mamba_slot_read_offsets=lambda *_a: None,
