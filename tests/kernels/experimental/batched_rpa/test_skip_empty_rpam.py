@@ -106,7 +106,16 @@ def test_rpa_kernel_guards_vmem_init_on_actual_steps(kv_layout: configs.KVLayout
         )
         assert "addupdate" not in top_prims
 
-        conds = [e for e in scoped_eqns if e.primitive.name == "cond"]
+        # The init cond is the one that stores (the schedule fetch's start,
+        # also gated on actual_steps, only issues DMAs).
+        conds = [
+            e
+            for e in scoped_eqns
+            if e.primitive.name == "cond"
+            and any(
+                b.primitive.name == "swap" for b in e.params["branches"][1].jaxpr.eqns
+            )
+        ]
         assert len(conds) >= 1
 
         # Verify the init cond predicate is strictly `actual_steps > 0`, where

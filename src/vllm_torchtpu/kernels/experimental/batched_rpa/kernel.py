@@ -1065,6 +1065,50 @@ def rpa_kernel(
                 scratches,
             ):
                 q_alloc, kv_cache_alloc, o_alloc, lse_alloc = final_allocs
+
+                def schedule_copies(start_step, num_steps):
+                    """The chunk's schedule fetch, HBM -> SMEM. All reads
+                    start at a 128-step boundary, so some extra steps are
+                    copied in the process."""
+                    aligned_start_step = (start_step // 128) * 128
+                    prefix_steps = start_step - aligned_start_step
+
+                    flat_hbm = jax.tree_util.tree_leaves(schedule_hbm_ref)
+                    flat_smem = jax.tree_util.tree_leaves(schedule_ref)
+                    dma_list = []
+                    for h, s in zip(flat_hbm, flat_smem):
+                        if jax.typeof(h).memory_space == pltpu.HBM:
+                            element_size = s.shape[0] // cfgs.max_steps_ub
+                            read_size = schedule_read_size(
+                                element_size, num_steps + prefix_steps, s.shape[0]
+                            )
+
+                            src_off = element_size * aligned_start_step
+                            src_off = pl.multiple_of(src_off, 128)
+
+                            dma_list.append(
+                                pltpu.make_async_copy(
+                                    h.at[pl.ds(src_off, read_size)],
+                                    s.at[pl.ds(0, read_size)],
+                                    dma_sem.at[0],
+                                )
+                            )
+                    return dma_list
+
+                def chunk_steps(step_idx):
+                    """The steps of schedule chunk `step_idx`."""
+                    rem = actual_steps % cfgs.max_steps_ub
+                    last_step_size = jnp.where(rem == 0, cfgs.max_steps_ub, rem)
+                    is_last_step = step_idx == num_safe_step_iterations - 1
+                    return jnp.where(is_last_step, last_step_size, cfgs.max_steps_ub)
+
+                # The first chunk's fetch is issued at entry, ahead of the page
+                # reads and the VMEM init, which run while it lands.
+                @pl.when(actual_steps > 0)
+                def _():
+                    for copy in schedule_copies(0, chunk_steps(0)):
+                        copy.start()
+
                 writer = None
                 if writes_refs:
                     page_writes_ref, distribution_ref = writes_refs
@@ -1140,33 +1184,17 @@ def rpa_kernel(
                         ref[...] = jnp.zeros_like(ref)
 
                 def execute_schedule_chunk(start_step, num_steps):
-                    # All reads start at a 128-step boundary, so some extra
-                    # steps are copied in the process.
-                    aligned_start_step = (start_step // 128) * 128
-                    prefix_steps = start_step - aligned_start_step
+                    dma_list = schedule_copies(start_step, num_steps)
 
-                    flat_hbm = jax.tree_util.tree_leaves(schedule_hbm_ref)
-                    flat_smem = jax.tree_util.tree_leaves(schedule_ref)
-                    dma_list = []
-                    for h, s in zip(flat_hbm, flat_smem):
-                        if jax.typeof(h).memory_space == pltpu.HBM:
-                            element_size = s.shape[0] // cfgs.max_steps_ub
-                            read_size = schedule_read_size(
-                                element_size, num_steps + prefix_steps, s.shape[0]
-                            )
-
-                            src_off = element_size * aligned_start_step
-                            src_off = pl.multiple_of(src_off, 128)
-
-                            copy = pltpu.make_async_copy(
-                                h.at[pl.ds(src_off, read_size)],
-                                s.at[pl.ds(0, read_size)],
-                                dma_sem.at[0],
-                            )
+                    @pl.when(start_step > 0)
+                    def _():
+                        for copy in dma_list:
                             copy.start()
-                            dma_list.append(copy)
-                    jax.tree.map(lambda x: x.wait(), dma_list)
 
+                    for copy in dma_list:
+                        copy.wait()
+
+                    prefix_steps = start_step - (start_step // 128) * 128
                     total_steps = num_steps + prefix_steps
                     kv_bound = kv_cache_alloc.bind(
                         src_ref=(kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref),
@@ -1268,13 +1296,9 @@ def rpa_kernel(
 
                 @pl.loop(0, num_safe_step_iterations)
                 def loop_body(step_idx):
-                    start = step_idx * cfgs.max_steps_ub
-                    rem = actual_steps % cfgs.max_steps_ub
-                    last_step_size = jnp.where(rem == 0, cfgs.max_steps_ub, rem)
-                    is_last_step = step_idx == num_safe_step_iterations - 1
-                    size = jnp.where(is_last_step, last_step_size, cfgs.max_steps_ub)
-
-                    execute_schedule_chunk(start, size)
+                    execute_schedule_chunk(
+                        step_idx * cfgs.max_steps_ub, chunk_steps(step_idx)
+                    )
 
                 if writer is not None:
                     pl.when(actual_steps == 0)(writer.stitch)
