@@ -270,13 +270,14 @@ def compute_glm_loop_damp_beta(
 ) -> torch.Tensor:
     """Per-token ``beta = sigmoid(gate(rms_norm(x)))``.
 
-    Matches PyTorch's parameter-free ``F.rms_norm(x, (H,), eps=None)``
-    (Megatron training reference & vLLM PR #77220) using explicit FP32
-    ``rsqrt(mean(x^2) + finfo(dtype).eps)`` so TorchDynamo + torch_tpu do not
-    hit ``AtenRmsNormAutograd`` symbolic-shape ``numel()`` errors.
+    Like parameter-free ``F.rms_norm(x, (H,), eps=None)`` (vLLM PR #77220),
+    use FP32 arithmetic and epsilon for BF16, FP16 and FP32 inputs, and
+    FP64 arithmetic and epsilon for FP64 inputs. The explicit decomposition
+    avoids ``AtenRmsNormAutograd`` symbolic-shape ``numel()`` errors with
+    TorchDynamo and torch_tpu.
     """
-    eps = torch.finfo(cycle_input.dtype).eps
-    x_fp32 = cycle_input.float()
-    inv_rms = torch.rsqrt(x_fp32.square().mean(dim=-1, keepdim=True) + eps)
-    gate_input = (x_fp32 * inv_rms).to(cycle_input.dtype)
+    x = cycle_input if cycle_input.dtype == torch.float64 else cycle_input.float()
+    eps = torch.finfo(x.dtype).eps
+    inv_rms = torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps)
+    gate_input = (x * inv_rms).to(cycle_input.dtype)
     return torch.sigmoid(gate(gate_input))

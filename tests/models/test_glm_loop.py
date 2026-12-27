@@ -25,6 +25,7 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from vllm_torchtpu.layers.adapter.cp_mla_attention import (
     merge_attn_lse_pair,
@@ -174,6 +175,28 @@ def test_kv_cache_options_toggle() -> None:
         GlmLoopKVCacheOptions.from_vllm_config(cfg_bad)
 
 
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16, torch.float16, torch.float32, torch.float64], ids=str
+)
+@torch.no_grad()
+def test_damp_beta_matches_default_rms_norm(dtype: torch.dtype) -> None:
+    hidden_size = 8
+    gate = nn.Linear(hidden_size, 1, bias=False, dtype=dtype)
+    gate.weight.fill_(1 / hidden_size)
+    levels = torch.tensor([0.0, 0.01, 0.1, 1.0, 1e-8], dtype=dtype)
+    random_rows = torch.randn(
+        4, hidden_size, dtype=dtype, generator=torch.Generator().manual_seed(17)
+    )
+    x = torch.cat((levels[:, None].expand(-1, hidden_size), random_rows))
+
+    expected = torch.sigmoid(gate(F.rms_norm(x, (hidden_size,), eps=None)))
+    actual = compute_glm_loop_damp_beta(gate, x)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=torch.finfo(dtype).eps)
+    if dtype == torch.bfloat16:
+        # The 0.01 row gives 0.52734375 with BF16 epsilon.
+        assert actual[1].item() == expected[1].item() == 0.73046875
+
+
 def test_damp_beta_matches_fp32_reference() -> None:
     rng = np.random.default_rng(17)
     x_np = rng.standard_normal((16, 128)).astype(np.float32)
@@ -301,7 +324,8 @@ def test_dual_bank_empty_heads_return_zero_and_negative_infinity() -> None:
     torch.testing.assert_close(merged_lse, torch.logaddexp(lse, lse))
 
 
-def test_small_scale_glm_loop_forward_numerical_parity() -> None:
+@pytest.mark.parametrize("input_scale", [1.0, 0.01])
+def test_small_scale_glm_loop_forward_numerical_parity(input_scale: float) -> None:
     """Small-scale end-to-end GlmLoop forward (P=2, L=2, K=2, C=2 -> 8 slots)
     with weight sharing, Cycle 1 Dual-Bank Attention (Bank A Top-K + Bank B SWA),
     and region damp gates compared against an independent FP32 NumPy reference."""
@@ -332,7 +356,7 @@ def test_small_scale_glm_loop_forward_numerical_parity() -> None:
         )
         for _ in range(K)
     ]
-    x0 = rng.standard_normal((T, H)).astype(np.float32)
+    x0 = rng.standard_normal((T, H)).astype(np.float32) * input_scale
     # Deterministic causal Top-K indices per Cycle 0 slot (prefix indices <= pos)
     topk_per_slot = {}
     for s in range(P + L):
@@ -493,7 +517,9 @@ def test_small_scale_glm_loop_forward_numerical_parity() -> None:
                     attn_t, _ = _torch_bank(q_t, k_t, v_t, topk_per_slot[idx_key])
                 h_t = h_t + attn_t + (h_t + attn_t) @ wff
 
-            np.testing.assert_allclose(h_t.float().numpy(), h_ref, atol=atol, rtol=rtol)
+            np.testing.assert_allclose(
+                h_t.float().numpy(), h_ref, atol=atol * input_scale, rtol=rtol
+            )
 
 
 def test_glm_loop_control_plane_hooks_are_picklable(
