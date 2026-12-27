@@ -1043,10 +1043,11 @@ def test_rh_bf16_rows_knob_routing(monkeypatch, knob, rows, want):
     assert calls == [want]
 
 
-def _pallas_eqn(call, rows):
+def _pallas_eqn(call, rows, tab_operand=True):
+    tab = [jax.ShapeDtypeStruct((rh._TAB_ROWS, N), jnp.int32)] if tab_operand else []
     jaxpr = jax.make_jaxpr(call)(
         jax.ShapeDtypeStruct((1,), jnp.int32),
-        jax.ShapeDtypeStruct((rh._TAB_ROWS, N), jnp.int32),
+        *tab,
         jax.ShapeDtypeStruct((rows, H), jnp.bfloat16),
     )
     (eqn,) = [e for e in jaxpr.jaxpr.eqns if e.primitive.name == "pallas_call"]
@@ -1062,9 +1063,11 @@ def test_rh_estimate_changes_only_the_cost(kind):
     def call(est):
         if kind == "bf16":
             return rh._call(rows, H, "bf16", 2, False, 0.0, est)
-        return rh._call_q(rows, H, 2, True, estimate=est)
+        table = rh._flat(rh.layout_table(_devices(ORDERS[0])))
+        return rh._call_q(rows, H, 2, True, estimate=est, table=table)
 
-    plain, est = _pallas_eqn(call(False), rows), _pallas_eqn(call(True), rows)
+    tab = kind == "bf16"
+    plain, est = _pallas_eqn(call(False), rows, tab), _pallas_eqn(call(True), rows, tab)
     assert plain.params["cost_estimate"] is None
     assert est.params["cost_estimate"].flops == flat.cost_estimate(rows * H * 2).flops
     for k in plain.params:

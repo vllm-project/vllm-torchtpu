@@ -958,7 +958,7 @@ def _q_estimate(m: int, h: int, k_in: int, q_cols: int = 0) -> pl.CostEstimate:
 @functools.cache
 def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             eps: float = 0.0, estimate: bool = False, k_in: int = 0, q_cols: int = 0,
-            wire: str = "i8"):
+            wire: str = "i8", table: tuple[int, ...] = ()):
     """Modes i8 (q_ag) and i8rs: the same tree and DMA pattern as `_call`,
     with the two chip-to-chip reduce-scatter stages (and with q_ag the
     chip-to-chip all-gather) carrying int8 + f32 scales per (m / qscale_rows(m)
@@ -995,7 +995,10 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     ``wire`` "e4m3" (modes e4m3 / e4m3rs): the same with a float8_e4m3fn
     payload (`quantize(..., "e4m3")`) in place of int8, epilogues included:
     y is computed by the same code either way, so an epilogue's r is the
-    bits of the unfused e4m3 all-reduce followed by the add."""
+    bits of the unfused e4m3 all-reduce followed by the add.
+
+    ``table``: the flattened `layout_table`, compiled in as `_call`'s is
+    (the kernel takes rank and no table operand)."""
     if wire not in ("i8", "e4m3"):
         raise ValueError(f"tp_all_reduce_rh: wire {wire!r} not in i8, e4m3")
     if k_in and epi not in EPILOGUES:
@@ -1014,7 +1017,8 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     stash_sums = q_ag and epi is not None and not q_cols
     nb = 16  # norm pass row block (full rows)
 
-    def kernel(rank_ref, tab_ref, x_ref, *refs):
+    def kernel(rank_ref, x_ref, *refs):
+        tab_ref = _CodeTable(table)
         res_ref = w_ref = n_out = r_out = inv_out = acc = res_sem = stash = None
         if stash_sums:
             *refs, stash = refs
@@ -1392,7 +1396,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
         kernel,
         out_shape=out_shapes,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=1,
             in_specs=in_specs,
             out_specs=out_specs,
             scratch_shapes=scratch,
@@ -1401,6 +1405,10 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             collective_id=COLLECTIVE_ID,
             vmem_limit_bytes=(q_vmem_bytes(m, h, q_ag, epi, k_in, q_cols, parts)
                               + (4 << 20)),
+            # As `_call` with its table compiled in: every DMA offset comes
+            # from the validated table and every DMA is waited.
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
         ),
         cost_estimate=(
             _q_estimate(m, h, k_in, q_cols) if estimate else None
@@ -1431,6 +1439,11 @@ def planned(rows: int, plan) -> tuple[bool, int] | None:
     return next(((x, p) for lo, hi, x, p in plan if lo <= rows <= hi), None)
 
 
+def _flat(tab: np.ndarray) -> tuple[int, ...]:
+    """`layout_table` as `_call_q`'s compile-time table (`_CodeTable`)."""
+    return tuple(int(v) for v in np.asarray(tab).ravel())
+
+
 def _res_hbm(res: jax.Array) -> jax.Array:
     """The residual of `_call_q`'s epilogues, kept in HBM: the kernel DMAs it
     in under the reduce-scatter (a VMEM operand an HBM-placed residual would
@@ -1459,10 +1472,9 @@ def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32"
     if mode in PAYLOAD_MODES:
         if q_supported(rows, q_group_min_rows):
             return _call_q(rows, hidden, parts, _q_ag(mode), estimate=estimate,
-                           wire=_wire(mode))(r, jnp.asarray(tab), x)
+                           wire=_wire(mode), table=_flat(tab))(r, x)
         mode = "bf16"
-    table = tuple(int(v) for v in np.asarray(tab).ravel())
-    return _call(rows, hidden, mode, parts, False, 0.0, estimate, xchg, table)(r, x)
+    return _call(rows, hidden, mode, parts, False, 0.0, estimate, xchg, _flat(tab))(r, x)
 
 
 def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Array,
@@ -1481,8 +1493,8 @@ def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Ar
     if mode in PAYLOAD_MODES:
         if q_supported(rows, q_group_min_rows):
             return _call_q(rows, hidden, parts, _q_ag(mode), "norm", float(eps), estimate,
-                           wire=_wire(mode))(
-                rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, _res_hbm(res),
+                           wire=_wire(mode), table=_flat(tab))(
+                rank.reshape(1).astype(jnp.int32), x, _res_hbm(res),
                 w.reshape(1, hidden).astype(F32))
         mode = "bf16"
     return _call(rows, hidden, mode, parts, True, float(eps), estimate)(
@@ -1516,9 +1528,9 @@ def all_reduce_proj_add_norm(a: jax.Array, wo: jax.Array, so: jax.Array, res: ja
         raise ValueError(f"tp_all_reduce_rh proj_add_norm: mode {mode!r}, "
                          f"rows {rows}, k_in {k_in}, hidden {hidden}")
     call = _call_q(rows, hidden, parts, _q_ag(mode), "norm", float(eps), estimate,
-                   k_in, wire=_wire(mode))
+                   k_in, wire=_wire(mode), table=_flat(tab))
     return call(
-        rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), a.astype(BF16), wo,
+        rank.reshape(1).astype(jnp.int32), a.astype(BF16), wo,
         so.reshape(1, hidden).astype(BF16), _res_hbm(res),
         w.reshape(1, hidden).astype(F32))
 
@@ -1537,8 +1549,8 @@ def all_reduce_proj_add_stats(a: jax.Array, wo: jax.Array, so: jax.Array, res: j
         raise ValueError(f"tp_all_reduce_rh proj_add_stats: mode {mode!r}, "
                          f"rows {rows}, k_in {k_in}, hidden {hidden}")
     call = _call_q(rows, hidden, parts, _q_ag(mode), "stats", float(eps), estimate,
-                   k_in, wire=_wire(mode))
-    r, inv = call(rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), a.astype(BF16), wo,
+                   k_in, wire=_wire(mode), table=_flat(tab))
+    r, inv = call(rank.reshape(1).astype(jnp.int32), a.astype(BF16), wo,
                   so.reshape(1, hidden).astype(BF16), _res_hbm(res))
     return r, inv.reshape(rows)
 
@@ -1570,8 +1582,8 @@ def all_reduce_add_norm_proj(x: jax.Array, res: jax.Array, g: jax.Array,
         raise ValueError(f"tp_all_reduce_rh add_norm_proj: mode {mode!r}, "
                          f"rows {rows}, hidden {hidden}, n {n_out}")
     call = _call_q(rows, hidden, parts, _q_ag(mode), "stats", float(eps), estimate,
-                   q_cols=n_out, wire=_wire(mode))
-    r, q = call(rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x,
+                   q_cols=n_out, wire=_wire(mode), table=_flat(tab))
+    r, q = call(rank.reshape(1).astype(jnp.int32), x,
                 _res_hbm(res), g.reshape(1, hidden).astype(F32), wq,
                 sq.reshape(1, n_out).astype(BF16))
     return q, r
@@ -1590,8 +1602,8 @@ def all_reduce_add_stats(x: jax.Array, res: jax.Array, rank: jax.Array, tab: np.
             rows, q_group_min_rows):
         raise ValueError(f"tp_all_reduce_rh add_stats: mode {mode!r}, shape {x.shape}")
     r, inv = _call_q(rows, hidden, parts, _q_ag(mode), "stats", float(eps), estimate,
-                     wire=_wire(mode))(
-        rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, _res_hbm(res))
+                     wire=_wire(mode), table=_flat(tab))(
+        rank.reshape(1).astype(jnp.int32), x, _res_hbm(res))
     return r, inv.reshape(rows)
 
 
