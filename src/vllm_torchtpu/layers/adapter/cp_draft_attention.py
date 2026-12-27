@@ -737,6 +737,7 @@ class AttendGeom:
     nbuf: int
     group: int
     num_steps: int
+    scratch_bytes: int
     vmem_limit: int
     k_mult: float
     v_mult: float
@@ -811,6 +812,7 @@ def attend_geom(
         nbuf=nbuf,
         group=group,
         num_steps=num_steps,
+        scratch_bytes=scratch,
         vmem_limit=vmem_limit,
         k_mult=sm_scale * (1.0 if k_scale is None else k_scale),
         v_mult=1.0 if v_scale is None else v_scale,
@@ -1466,11 +1468,17 @@ def attend_pages(
     return out, lse.reshape(num_reqs, geo.q_block, num_heads)
 
 
-# `attend_merge_block`'s VMEM limit. The separate calls hold 32 MiB (the
-# attention, TPU_TIGHT_VMEM) and 16 MiB (the merge); asking 48 MiB for the
-# fused call made XLA read the draft o_proj / MLP weights from HBM instead of
-# prefetching them across it.
-ATTEND_MERGE_VMEM_BYTES = 40 << 20
+def _attend_merge_vmem(geo: AttendGeom, num_tokens: int) -> int:
+    """`attend_merge_block`'s VMEM limit: kept small, because XLA prefetches
+    the draft o_proj weight (12 MiB a rank) across the call only while VMEM
+    is left for it (served at 40 MiB, the o_proj read it from HBM at most
+    buckets: +4.6 us a layer). The attention's page and query buffers, 84 KiB
+    a row for the merge (its f32 [T, 2H, D] temporaries and the [T, 2H, 1]
+    LSE columns, at 16 heads of 128) and 2 MiB, fitted to the smallest
+    compiling limits at the served geometry (deviceless tpu7x, 16 to 320
+    rows: 8 to 33 MiB), then 2 MiB over."""
+    per_row = 84 * geo.num_heads * geo.head_dim * 4 // (16 * 128 * 4) << 10
+    return geo.scratch_bytes + num_tokens * per_row + (4 << 20)
 
 
 def attend_merge_block(
@@ -1495,7 +1503,7 @@ def attend_merge_block(
     v_scale: float | None = None,
     cache_dtype=None,
     q_all: jax.Array | None = None,
-    vmem_limit_bytes: int = ATTEND_MERGE_VMEM_BYTES,
+    vmem_limit_bytes: int | None = None,
     interpret: Any = False,
     opt: frozenset = frozenset(),
 ) -> jax.Array:
@@ -1647,7 +1655,11 @@ def attend_merge_block(
         # As `attend_pages`: page ids and row ranges are trusted.
         compiler_params=pltpu.CompilerParams(
             collective_id=pair_lse_merge.COLLECTIVE_ID,
-            vmem_limit_bytes=vmem_limit_bytes,
+            vmem_limit_bytes=(
+                _attend_merge_vmem(geo, num_tokens)
+                if vmem_limit_bytes is None
+                else vmem_limit_bytes
+            ),
             disable_bounds_checks=True,
             disable_semaphore_checks=True,
         ),
