@@ -26,12 +26,16 @@ from vllm_torchtpu.additional_config_flags import (
     DENSE_SP_HIER_RS_KEY,
     EMIT_PLACEMENT_KEY,
     FUSED_RMSNORM_FP8_KEY,
+    GC_WORKER_KEY,
     MOE_REMOTE_SCATTER_KEY,
     NEWREQ_BLKARR_KEY,
     ROUTING_MOE_GMM_VMEM_FRACTION_KEY,
+    SERIALIZE_COPY_WAIT_KEY,
+    STAGE_TIMING_MODE_KEY,
     additional_config_bool,
     dense_sp_hier_rs_mode,
     routing_moe_gmm_vmem_fraction,
+    stage_timing_mode,
 )
 
 if TYPE_CHECKING:
@@ -43,6 +47,8 @@ BOOL_KEYS = [
     MOE_REMOTE_SCATTER_KEY,
     ATTN_BATCHED_RPA_KEY,
     EMIT_PLACEMENT_KEY,
+    GC_WORKER_KEY,
+    SERIALIZE_COPY_WAIT_KEY,
     NEWREQ_BLKARR_KEY,
 ]
 
@@ -142,3 +148,27 @@ def test_dense_sp_hier_rs_mode_requires_dense_sp(mode: str) -> None:
         dense_sp_hier_rs_mode(_config(**{DENSE_SP_HIER_RS_KEY: mode}))
     cfg = _config(**{DENSE_SEQUENCE_PARALLEL_KEY: True, DENSE_SP_HIER_RS_KEY: mode})
     assert dense_sp_hier_rs_mode(cfg) == mode
+
+
+@pytest.mark.parametrize(
+    "vllm_config",
+    [
+        None,
+        cast("VllmConfig", SimpleNamespace(additional_config=None)),
+        _config(),
+    ],
+    ids=["no_vllm_config", "none_additional_config", "unset"],
+)
+def test_stage_timing_mode_defaults_full(vllm_config: VllmConfig | None) -> None:
+    assert stage_timing_mode(vllm_config) == "full"
+
+
+@pytest.mark.parametrize("mode", ["full", "cpu", "off"])
+def test_stage_timing_mode_accepts_valid_values(mode: str) -> None:
+    assert stage_timing_mode(_config(**{STAGE_TIMING_MODE_KEY: mode})) == mode
+
+
+@pytest.mark.parametrize("value", ["invalid", True, 0, None])
+def test_stage_timing_mode_rejects_invalid_values(value: object) -> None:
+    with pytest.raises(ValueError, match=STAGE_TIMING_MODE_KEY):
+        stage_timing_mode(_config(**{STAGE_TIMING_MODE_KEY: value}))

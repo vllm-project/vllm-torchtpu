@@ -262,6 +262,16 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 
 `--additional-config '{"tpu_emit_placement": true}'` (default `false`) writes the engine's parallel configuration to the server log as one `rank_placement` JSON line at API-server startup. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. See [Parallelism](../user_guide/parallelism.md#7-telemetry-parallel-configuration-at-startup).
 
+### Runner host-path & worker GC options
+
+Read once at initialization, validated in `TpuPlatform.check_and_update_config()`, and excluded from the TPU compile cache key (`HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`):
+
+| `--additional-config` key | Type / Default | Description & Default-On / Removal Condition |
+| :--- | :--- | :--- |
+| `tpu_gc_worker` | `bool` (`False`) | Enables lockstep generation-2 GC scheduling on async TPU workers (`runner/gc_worker.py`): raises the gen-2 threshold to 1000, untracks pure-int request token lists via `vllm.utils.gc_utils.gc_untrack`, and runs `gc.collect(2)` every 2000 steps on the main thread (including idle DP-EP dummy steps). Default-on / removal condition: becomes default-on (key removed) once multi-rank high-concurrency decode A/B benchmarks confirm lower p90 ITL/E2EL tail latency with no host RSS regression. |
+| `tpu_stage_timing_mode` | `"full" \| "cpu" \| "off"` (`"full"`) | Controls `RunnerStageTiming`: `"full"` records both CPU samples and per-stage `TpuEvent` pairs, `"cpu"` records CPU samples only (skipping `TpuEvent` allocation/recording/polling), and `"off"` skips all timing overhead. Default-on / removal condition: `"off"` (or sink-gated timing) becomes default when no timing sink is configured and profiling benchmarks confirm no regression in KV connector telemetry. |
+| `tpu_serialize_copy_wait` | `bool` (`False`) | Serializes concurrent `AsyncTPUCopyState.wait()` calls between the worker main thread and the async-output thread with a per-state lock so only one thread synchronizes the D2H ready event. Default-on / removal condition: becomes default-on (key removed) once high-concurrency async-scheduling A/B benchmarks confirm no added latency or deadlock risk. |
+
 ---
 
 ## 7. Sampling & Logits
