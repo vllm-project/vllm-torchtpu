@@ -78,6 +78,12 @@ N_DISPATCH_TABLES = 2
 # slope at the served g25 / g9 shapes on eight shards: 271 -> 257 and
 # 130 -> 116 us a call, bit-exact).
 HEIGHT_RUNGS = 2
+# Result tiles a build shipping straight from VMEM stages at once. A tile's
+# slot is reused only once its sends have left, and under real decode routing
+# the busiest shard ships about twice the mean rows, so with two slots its tile
+# loop waited at the reuse guard for the fabric (11.4 us of a 149 us layer,
+# real histogram, 64 tokens a shard); four slots cost 2 MiB more VMEM.
+DECODE_OUT_SLOTS = 4
 
 
 class _CopyGroup:
@@ -131,6 +137,14 @@ def tile_height_rungs(tile_m, override=0, ladder=()):
     if rungs < 2 or step % ROWBLK or step * rungs != tile_m:
         return (tile_m,)
     return tuple(range(step, tile_m + 1, step))
+
+
+def _pick(index, values):
+    """values[index] for a traced index into a static tuple of scalars."""
+    picked = values[0]
+    for i, value in enumerate(values[1:], 1):
+        picked = jnp.where(index == i, value, picked)
+    return picked
 
 
 def _entry_barrier_first_phase(ep):
@@ -351,21 +365,61 @@ def _build_push_moe_kernel(
     lane_blocks = host.row_lane_blocks(hidden)
     has_scales = form.has_scales
     has_act_scale = form.quantized_activations
+    # ragged_rows_alloc must cover every tile READ as well as every commit
+    # -- the shard's total rows plus tile_m, aligned to tile_m -- because a
+    # tail tile reads a full window.
+    if (
+        ragged_rows_alloc is None
+        or ragged_rows_alloc % ROWBLK
+        or ragged_rows_alloc % capacity
+    ):
+        raise ValueError(
+            f"ragged_rows_alloc {ragged_rows_alloc} must be a whole number "
+            f"of both {ROWBLK}-row blocks and {capacity}-row tiles, because "
+            "a tail tile reads a full window past the shard's last row"
+        )
+    # The contribution slab exists for one reason: to give the push an HBM
+    # source. A tile is computed into `out_vm`, copied to `contrib_hbm`, then
+    # read straight back out of it by the push that ships it -- two local
+    # passes and, at the small buckets, about a quarter of the visit's DMA
+    # enqueues, for a buffer nothing else reads. Where a build's experts are
+    # expected to fit inside one tile the tile can be shipped from `out_vm`
+    # itself, deleting the commits, the drain that gates them and the slab's
+    # traffic.
+    # It costs a staging buffer that stays live until the wire has read it,
+    # which is why a build whose visits carry several tiles keeps the slab:
+    # there the wire is the busy resource and the round trip is what keeps
+    # the tile loop off it.
+    #
+    # This subsumes the deferred commit drain the same bound used to select:
+    # deferring a wait one visit is worth nothing once the wait is gone.
+    push_from_vmem = not hbm_staging and ragged_rows_alloc <= ep * g_local * capacity
+
     # The prefetch schedule this build can afford: the deepest runway whose
     # nbuf copies of one expert still leave the rest of the buffers inside
     # the budget, walked down from the ceiling one slot at a time. Every
     # operand it is sized against has been checked above, which is why the
     # choice is made here and not at the head of the function.
-    slots = host.fit_weight_slots(
-        g_local,
-        capacity,
-        hidden,
-        inter,
-        weight_format=weight_format,
-        rhs_qb=rhs_qb,
-        has_w1_bias=has_w1_bias,
-        has_w2_bias=has_w2_bias,
-    )
+    def fit(out_slots):
+        return host.fit_weight_slots(
+            g_local,
+            capacity,
+            hidden,
+            inter,
+            weight_format=weight_format,
+            rhs_qb=rhs_qb,
+            has_w1_bias=has_w1_bias,
+            has_w2_bias=has_w2_bias,
+            out_slots=out_slots,
+        )
+
+    # The extra result slots are taken only where they cost no weight runway.
+    out_slots = OUT_PARITIES
+    slots = fit(OUT_PARITIES)
+    if push_from_vmem:
+        deep = fit(DECODE_OUT_SLOTS)
+        if deep.fits and deep.distance >= slots.distance:
+            out_slots, slots = DECODE_OUT_SLOTS, deep
     prefetch_distance = slots.distance
     nbuf = slots.nbuf
     # The relation the whole schedule rests on: a refill writes its slot
@@ -436,19 +490,6 @@ def _build_push_moe_kernel(
             slots.limit / 2**20,
             host.MAX_WEIGHT_PREFETCH_DISTANCE,
         )
-    # ragged_rows_alloc must cover every tile READ as well as every commit
-    # -- the shard's total rows plus tile_m, aligned to tile_m -- because a
-    # tail tile reads a full window.
-    if (
-        ragged_rows_alloc is None
-        or ragged_rows_alloc % ROWBLK
-        or ragged_rows_alloc % capacity
-    ):
-        raise ValueError(
-            f"ragged_rows_alloc {ragged_rows_alloc} must be a whole number "
-            f"of both {ROWBLK}-row blocks and {capacity}-row tiles, because "
-            "a tail tile reads a full window past the shard's last row"
-        )
     tile_m = capacity  # the tile height IS the capacity
     tile_blocks = tile_m // ROWBLK
     # The mirror's unit is a tile, the run tables' unit is a block, and the
@@ -456,22 +497,6 @@ def _build_push_moe_kernel(
     tile_block_shift = host.pow2_shift(tile_blocks, "tile_m // ROWBLK")
     tile_shift = host.pow2_shift(tile_m, "tile_m")
     height_rungs = tile_height_rungs(tile_m, height_rungs_override, height_rungs_ladder)
-    # The contribution slab exists for one reason: to give the push an HBM
-    # source. A tile is computed into `out_vm`, copied to `contrib_hbm`, then
-    # read straight back out of it by the push that ships it -- two local
-    # passes and, at the small buckets, about a quarter of the visit's DMA
-    # enqueues, for a buffer nothing else reads. Where a build's experts are
-    # expected to fit inside one tile -- the same bound the height ladder
-    # above is emitted on -- the tile can be shipped from `out_vm` itself,
-    # deleting the commits, the drain that gates them and the slab's traffic.
-    # It costs a staging buffer that stays live until the wire has read it,
-    # which is why a build whose visits carry several tiles keeps the slab:
-    # there the wire is the busy resource and the round trip is what keeps
-    # the tile loop off it.
-    #
-    # This subsumes the deferred commit drain the same bound used to select:
-    # deferring a wait one visit is worth nothing once the wait is gone.
-    push_from_vmem = not hbm_staging and ragged_rows_alloc <= ep * g_local * tile_m
     # A staged four-bit build pushes the previous visit's runs from inside the
     # next visit's first FFN (push_runs_in_ffn) instead of between the visits.
     interleave_push = hbm_staging and rhs_packed4
@@ -607,22 +632,22 @@ def _build_push_moe_kernel(
         w2b_vm = next(it) if has_w2_bias else None
         ls_vm = next(it) if has_act_scale else None
         out_vm = next(it)
-        oscl_vm = next(it)  # [parities, tile blocks, ROWBLK] f32
+        oscl_vm = next(it)  # [out slots, 1, tile_m] f32
         lhs_sems, w1_sems, w2_sems = (next(it) for _ in range(3))
         w1s_sems = next(it) if has_scales else None
         w2s_sems = next(it) if has_scales else None
         cp_sem = next(it)
         dsems = next(it)  # [g_local] receive, one per local expert
         dsend_sem = next(it)  # remote dispatch sends
-        # One send sem per out_vm parity: with a shared sem the other parity's
+        # One send sem per out_vm slot: with a shared sem another slot's
         # bytes could satisfy a wait, and order is not promised. Where the
-        # tile ships itself, the parity's own sem is what says the wire has
-        # finished reading the staging slot, so the same split does double
-        # duty -- it guards reuse as well as the final drain.
+        # tile ships itself, the slot's own sem is what says the wire has
+        # finished reading it, so the same split does double duty -- it
+        # guards reuse as well as the final drain.
         if push_from_vmem:
             # Own-destination rows ride the remote sems: for either copy the
             # semaphore fires once the SOURCE has been read, which is exactly
-            # what the reuse guard needs, and only this parity signals it.
+            # what the reuse guard needs, and only this slot signals it.
             send_sems, recv_sem = (next(it) for _ in range(2))
             # Scale-mirror DMAs need their own sems: waits are per-buffer.
             send_scl_sems, recv_scl_sem = (next(it) for _ in range(2))
@@ -980,10 +1005,10 @@ def _build_push_moe_kernel(
             # One tile committed one mirror sublane, whatever its row count.
             _rows_wait(commit_scl_sems.at[parity], cscl_hbm, 1)
 
-        def wait_shipped(parity, rows, subs):
-            """Wait until the wire has read `parity`'s staging slot.
+        def wait_shipped(slot, rows, subs):
+            """Wait until the wire has read out_vm staging slot `slot`.
 
-            `rows` and `subs` are what the tile that last held this parity
+            `rows` and `subs` are what the tile that last held this slot
             shipped out of it -- rows of payload and mirror sublanes -- and
             nothing else signals these two semaphores, so the counts are
             exact. `contrib_hbm` and `cscl_hbm` are here only for their row
@@ -993,11 +1018,11 @@ def _build_push_moe_kernel(
 
             @pl.when(rows > 0)
             def _():
-                _rows_wait(send_sems.at[parity], contrib_hbm, rows)
+                _rows_wait(send_sems.at[slot], contrib_hbm, rows)
 
             @pl.when(subs > 0)
             def _():
-                _rows_wait(send_scl_sems.at[parity], cscl_hbm, subs)
+                _rows_wait(send_scl_sems.at[slot], cscl_hbm, subs)
 
         def prime_expert(e, lhs_slot, visit_i):
             """Wait expert ``e``'s dispatched rows and issue its first tile.
@@ -1022,10 +1047,10 @@ def _build_push_moe_kernel(
 
         def expert_tiles(e, visit_i, carry):
             """One expert step: a fori_loop over its [tile_m, H] tiles."""
-            # carry = (tile_count, <per-parity outstanding counts>): the
-            # global tile counter and what each out_vm parity still owes --
-            # committed blocks, or shipped rows and mirror sublanes where the
-            # tile ships itself.
+            # carry = (tile_count, <per-slot outstanding counts>): the
+            # global tile counter and what each out_vm slot still owes --
+            # committed blocks per parity, or shipped rows then mirror
+            # sublanes per out_slots slot where the tile ships itself.
             # The weight slot indexes a contiguous counter so DISTANCE + 1 of
             # them occupy distinct slots; the DMA base stays the real expert.
             slot = lax.rem(visit_i, jnp.int32(nbuf))
@@ -1131,12 +1156,12 @@ def _build_push_moe_kernel(
                     commit_scl_sems.at[parity],
                 ).start()
 
-            def ship_tile(parity, t, tile_block_base, live_blocks):
+            def ship_tile(slot, t, tile_block_base, live_blocks):
                 """Ship the tile straight out of `out_vm`, no slab in between.
 
                 Returns what this tile put on the wire -- payload rows and
-                mirror sublanes -- because that is what the next tile on this
-                parity has to wait for before it may overwrite the slot.
+                mirror sublanes -- because that is what the next tile in this
+                out_vm slot has to wait for before it may overwrite it.
 
                 Every offset here is the one the two-hop path would have
                 used: a commit wrote the tile's intersection with run (e, d)
@@ -1172,7 +1197,7 @@ def _build_push_moe_kernel(
                         true_here=true_here,
                         is_me=is_me,
                         run_start=run_start,
-                        parity=parity,
+                        slot=slot,
                         d=d,
                     ):
                         src_row = (lo - tile_block_base) * ROWBLK
@@ -1189,9 +1214,9 @@ def _build_push_moe_kernel(
                         @pl.when(_and_nonempty(jnp.logical_not(is_me), true_here))
                         def _():
                             pltpu.make_async_remote_copy(
-                                src_ref=out_vm.at[parity, pl.ds(src_row, true_here)],
+                                src_ref=out_vm.at[slot, pl.ds(src_row, true_here)],
                                 dst_ref=recv_hbm.at[pl.ds(dst_row, true_here)],
-                                send_sem=send_sems.at[parity],
+                                send_sem=send_sems.at[slot],
                                 recv_sem=recv_sem,
                                 device_id=(jnp.int32(d),),
                                 device_id_type=pl.DeviceIdType.MESH,
@@ -1204,17 +1229,17 @@ def _build_push_moe_kernel(
                         @pl.when(is_me)
                         def _():
                             pltpu.make_async_copy(
-                                out_vm.at[parity, pl.ds(src_row, overlap * ROWBLK)],
+                                out_vm.at[slot, pl.ds(src_row, overlap * ROWBLK)],
                                 recv_hbm.at[pl.ds(dst_row, overlap * ROWBLK)],
-                                send_sems.at[parity],
+                                send_sems.at[slot],
                             ).start()
 
                         @pl.when(jnp.logical_not(is_me))
                         def _():
                             pltpu.make_async_remote_copy(
-                                src_ref=oscl_vm.at[parity],
+                                src_ref=oscl_vm.at[slot],
                                 dst_ref=rscl_hbm.at[pl.ds(dst_sub, 1)],
-                                send_sem=send_scl_sems.at[parity],
+                                send_sem=send_scl_sems.at[slot],
                                 recv_sem=recv_scl_sem,
                                 device_id=(jnp.int32(d),),
                                 device_id_type=pl.DeviceIdType.MESH,
@@ -1223,9 +1248,9 @@ def _build_push_moe_kernel(
                         @pl.when(is_me)
                         def _():
                             pltpu.make_async_copy(
-                                oscl_vm.at[parity],
+                                oscl_vm.at[slot],
                                 rscl_hbm.at[pl.ds(dst_sub, 1)],
-                                send_scl_sems.at[parity],
+                                send_scl_sems.at[slot],
                             ).start()
 
                     rows_out = rows_out + jnp.where(is_me, overlap * ROWBLK, true_here)
@@ -1240,15 +1265,22 @@ def _build_push_moe_kernel(
                 live_blocks = live_rows // ROWBLK
                 tile_block_base = t * tile_blocks  # expert-local block base
                 parity = lax.rem(tile_count, jnp.int32(OUT_PARITIES))
+                # The out_vm slot this tile stages in: the parity, or one of
+                # out_slots where the tile ships itself.
+                oslot = (
+                    lax.rem(tile_count, jnp.int32(out_slots))
+                    if out_slots != OUT_PARITIES
+                    else parity
+                )
 
-                # out_vm[parity] reuse guard. Predicated on the outstanding
+                # out_vm[oslot] reuse guard. Predicated on the outstanding
                 # count rather than on the tile count, because the drain
                 # zeroes them.
                 if push_from_vmem:
                     wait_shipped(
-                        parity,
-                        jnp.where(parity == 0, carried[1], carried[2]),
-                        jnp.where(parity == 0, carried[3], carried[4]),
+                        oslot,
+                        _pick(oslot, carried[1 : 1 + out_slots]),
+                        _pick(oslot, carried[1 + out_slots :]),
                     )
                 else:
                     pending = jnp.where(parity == 0, carried[1], carried[2])
@@ -1436,13 +1468,10 @@ def _build_push_moe_kernel(
 
                     # Store slots must be static, so these branches stay
                     # static.
-                    @pl.when(parity == 0)
-                    def _():
-                        store_parity(0)
-
-                    @pl.when(parity == 1)
-                    def _():
-                        store_parity(1)
+                    for static_slot in range(out_slots):
+                        pl.when(oslot == static_slot)(
+                            lambda static_slot=static_slot: store_parity(static_slot)
+                        )
 
                 # Exactly one rung runs: live_rows is a whole number of
                 # ROWBLK in [ROWBLK, tile_m], and the rungs partition that.
@@ -1458,14 +1487,18 @@ def _build_push_moe_kernel(
 
                 if push_from_vmem:
                     rows_out, subs_out = ship_tile(
-                        parity, t, tile_block_base, live_blocks
+                        oslot, t, tile_block_base, live_blocks
                     )
                     return (
                         tile_count + 1,
-                        jnp.where(parity == 0, rows_out, carried[1]),
-                        jnp.where(parity == 1, rows_out, carried[2]),
-                        jnp.where(parity == 0, subs_out, carried[3]),
-                        jnp.where(parity == 1, subs_out, carried[4]),
+                        *(
+                            jnp.where(oslot == q, rows_out, carried[1 + q])
+                            for q in range(out_slots)
+                        ),
+                        *(
+                            jnp.where(oslot == q, subs_out, carried[1 + out_slots + q])
+                            for q in range(out_slots)
+                        ),
                     )
 
                 commit_tile(parity, t, tile_block_base, live_blocks)
@@ -1518,14 +1551,15 @@ def _build_push_moe_kernel(
             return (tile_count, jnp.int32(0), jnp.int32(0))
 
         def drain_shipped(carried):
-            """Wait out whatever the last tile on each parity put on the wire.
+            """Wait out whatever the last tile in each out_vm slot put on the
+            wire.
 
             Every earlier tile was already waited by the reuse guard of the
-            tile two later on its parity, so these are the only sends left
+            tile out_slots later in its slot, so these are the only sends left
             and their counts are the whole of the send semaphores' credit.
             """
-            for p in range(host.OUT_PARITIES):
-                wait_shipped(p, carried[1 + p], carried[3 + p])
+            for q in range(out_slots):
+                wait_shipped(q, carried[1 + q], carried[1 + out_slots + q])
 
         # Visit 0 is a SparseCore-delivered position, so its first tile is
         # issued before the barrier; the TensorCore's own first pushes go out
@@ -1707,7 +1741,9 @@ def _build_push_moe_kernel(
 
             return carry
 
-        carry0 = tuple(jnp.int32(0) for _ in range(5 if push_from_vmem else 3))
+        carry0 = tuple(
+            jnp.int32(0) for _ in range(1 + 2 * out_slots if push_from_vmem else 3)
+        )
         carry_end = lax.fori_loop(0, n_visit, visit_step, carry0)
         if hbm_staging:
             # The last visit's runs, deferred past the loop.
@@ -1720,9 +1756,9 @@ def _build_push_moe_kernel(
         def drain_transport():
             """Consume the pushes and the commits the per-tile waits left."""
             if push_from_vmem:
-                # Sends are per staging parity and the reuse guards already
-                # took all but the last two; arrivals are still a total,
-                # because a peer signals them whatever parity it sent from.
+                # Sends are per staging slot and the reuse guards already
+                # took all but the last out_slots; arrivals are still a total,
+                # because a peer signals them whatever slot it sent from.
                 drain_shipped(carry_end)
                 _rows_wait(recv_sem, recv_hbm, count(host.COUNT_RECV_ROWS))
                 _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
@@ -1779,6 +1815,7 @@ def _build_push_moe_kernel(
                 has_w1_bias=has_w1_bias,
                 has_w2_bias=has_w2_bias,
                 pad_scale_rows=pad_scale_rows,
+                out_slots=out_slots,
             )
         ]
         + [
@@ -1805,9 +1842,9 @@ def _build_push_moe_kernel(
         ]
         + (
             [
-                pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # send_sems
+                pltpu.SemaphoreType.DMA((out_slots,)),  # send_sems
                 pltpu.SemaphoreType.DMA,  # recv_sem
-                pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # send_scl_sems
+                pltpu.SemaphoreType.DMA((out_slots,)),  # send_scl_sems
                 pltpu.SemaphoreType.DMA,  # recv_scl_sem
             ]
             if push_from_vmem
