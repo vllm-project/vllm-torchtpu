@@ -59,18 +59,26 @@ class DeviceOrderGroup:
 
         if dim != 0:
             raise NotImplementedError("DeviceOrderGroup gathers on dim 0 only")
-        return funcol.wait_tensor(
-            funcol.all_gather_tensor(x.contiguous(), 0, self.process_group)
-        )
+        return _waited(funcol.all_gather_tensor(x.contiguous(), 0, self.process_group))
 
     def reduce_scatter(self, x: torch.Tensor, dim: int = 0) -> torch.Tensor:
         from torch.distributed import _functional_collectives as funcol
 
         if dim != 0:
             raise NotImplementedError("DeviceOrderGroup scatters on dim 0 only")
-        return funcol.wait_tensor(
+        return _waited(
             funcol.reduce_scatter_tensor(x.contiguous(), "sum", 0, self.process_group)
         )
+
+
+def _waited(out: torch.Tensor) -> torch.Tensor:
+    """A functional collective's result, waited for. Traced, the collective
+    already waits on its own result, and a second wait on it does not lower."""
+    from torch.distributed import _functional_collectives as funcol
+
+    if isinstance(out, funcol.AsyncCollectiveTensor):
+        return funcol.wait_tensor(out)
+    return out
 
 
 class _Armed(NamedTuple):

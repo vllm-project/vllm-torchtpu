@@ -91,7 +91,6 @@ def test_view_collectives_run_over_the_sorted_group(armed, monkeypatch):
 
     monkeypatch.setattr(funcol, "all_gather_tensor", all_gather_tensor)
     monkeypatch.setattr(funcol, "reduce_scatter_tensor", reduce_scatter_tensor)
-    monkeypatch.setattr(funcol, "wait_tensor", lambda t: t)
     view = mdo.device_order_view(_Group())
     x = torch.zeros(16, 4)
     assert view.all_gather(x, dim=0).shape == (128, 4)
