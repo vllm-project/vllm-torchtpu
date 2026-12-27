@@ -164,8 +164,8 @@ def _compact_lses(raw_ref, reached_ref, compact_ref, heads: int) -> None:
     """compact_ref [R, 1, rows] f32 <- the cache pass's LSEs as the merge reads
     them: raw_ref [T * W, LSE_PACKING, lanes] (bf16 rows, one per token and
     head, its value on every lane: token t's heads are its W 32-bit words of
-    LSE_PACKING heads) and reached_ref [1, rows] (int32, 0 where the pass
-    reached no row: its LSE is unwritten). A row of rank r's block is
+    LSE_PACKING heads) and reached_ref [T] (int32 in SMEM, 0 for a token the
+    pass reached no row of: its LSE rows are unwritten). A row of rank r's block is
     token * heads + head, `heads` being each rank's. Rows not reached, and
     non-finite LSEs, become -inf; the merge gives either no weight, so the
     result is the same as the LSEs taken lane 0 and masked."""
@@ -173,7 +173,17 @@ def _compact_lses(raw_ref, reached_ref, compact_ref, heads: int) -> None:
     lanes = raw_ref.shape[-1]
     num_tokens = rows // heads
     words_per_token = raw_ref.shape[0] // num_tokens
-    reached = reached_ref[...] != 0
+    token = jax.lax.broadcasted_iota(jnp.int32, (1, rows), 1) // heads
+
+    def mark(t, reached):
+        return jnp.where(token == t, reached_ref[t], reached)
+
+    reached = (
+        jax.lax.fori_loop(
+            0, num_tokens, mark, jnp.zeros((1, rows), jnp.int32), unroll=8
+        )
+        != 0
+    )
 
     def words(w):  # token t's w-th word, for every t: [T, lanes]
         rows_w = raw_ref[pl.ds(w, num_tokens, words_per_token)]
@@ -387,7 +397,7 @@ def _call(
                     (num_tokens * num_ranks * heads // LSE_PACKING, LSE_PACKING, lanes),
                     dtype,
                 ),
-                pltpu.VMEM((1, rows), jnp.int32),
+                pltpu.SMEM((num_tokens,), jnp.int32),
                 # A [1, rows] block per rank, each on its own tiles: this
                 # rank's LSEs, compacted for the exchange.
                 pltpu.VMEM((num_ranks, 1, rows), jnp.float32),
@@ -446,7 +456,6 @@ def dcp_exchange_merge(
     num_tokens, all_heads, head_dim = ctx_out.shape
     num_ranks = jax.lax.axis_size(axis)
     heads = all_heads // num_ranks
-    rows = num_tokens * heads
     if not merge_supports(num_tokens, heads):
         raise ValueError(
             f"{num_tokens} tokens x {heads} heads: the merge needs a multiple "
@@ -486,7 +495,7 @@ def dcp_exchange_merge(
         hbm(distribution.astype(jnp.int32)),
         hbm(ctx_out.reshape(num_tokens, num_ranks, heads, head_dim)),
         hbm(ctx_lse.reshape(-1, LSE_PACKING, lanes)),
-        hbm(jnp.repeat(reached.astype(jnp.int32), heads).reshape(1, rows)),
+        hbm(reached.astype(jnp.int32)),
         hbm(query),
         hbm(key.reshape(num_tokens, head_dim)),
         hbm(value.reshape(num_tokens, head_dim)),

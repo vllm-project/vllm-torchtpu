@@ -516,16 +516,19 @@ def test_compact_lses_takes_each_ranks_heads(ranks, heads, t):
     raw = np.repeat(lse[..., None], LANES_LSE, -1)
     raw[..., 3] = 9.0  # lane 0 is the one read
     raw = jnp.asarray(raw, BF16).reshape(-1, 2, LANES_LSE)
-    reached_rows = jnp.asarray(np.repeat(reached, heads).reshape(1, rows))
 
     def kernel(raw_ref, reached_ref, out_ref):
         dcp_merge._compact_lses(raw_ref, reached_ref, out_ref, heads)
 
     got = pl.pallas_call(
         kernel,
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+        ],
         out_shape=jax.ShapeDtypeStruct((ranks, 1, rows), jnp.float32),
         interpret=pltpu.InterpretParams(),
-    )(raw, reached_rows)
+    )(raw, jnp.asarray(reached))
     want = np.asarray(jnp.asarray(lse, BF16).astype(jnp.float32))
     want = np.where((reached[:, None] == 1) & np.isfinite(want), want, -np.inf)
     want = want.reshape(t, ranks, heads).transpose(1, 0, 2).reshape(ranks, 1, rows)
