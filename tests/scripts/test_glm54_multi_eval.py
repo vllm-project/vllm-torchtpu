@@ -11,17 +11,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Offline checks for the GLM Loop accuracy protocol."""
+"""Offline checks for the GLM Loop accuracy suite."""
 
+import asyncio
 import gzip
 import hashlib
 import json
 import sys
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
 from scripts.glm54_bench import eval_protocol as protocol
 from scripts.glm54_bench import rescore_eval as audit
+
+if TYPE_CHECKING:
+    from aiohttp import ClientSession
+    from tokenizers import Tokenizer
 
 
 @pytest.mark.parametrize(
@@ -259,3 +267,225 @@ def test_rescore_rounds(monkeypatch, tmp_path):
     last.unlink()
     with pytest.raises(ValueError, match="Missing summary"):
         audit.main()
+
+
+def test_options_are_aligned():
+    from scripts.glm54_bench.eval_inputs import science, stratified, validate
+
+    raw = {
+        "Question": "Q",
+        "Correct Answer": "right",
+        "Record ID": "1",
+        "High-level domain": "physics",
+    }
+    raw.update({f"Incorrect Answer {i}": str(i) for i in range(1, 4)})
+    [row] = science([raw])
+    assert f"{row['gold']}) right" in row["question"]
+    examples = [
+        dict(
+            category=category,
+            answer="B",
+            answer_index=1,
+            question="Q",
+            options=["wrong", "right"],
+            question_id=f"{category}-{i}",
+        )
+        for category in ("a", "b")
+        for i in range(3)
+    ]
+    items = stratified(examples, quota=2)
+    assert [q["subject"] for q in items] == ["a", "a", "b", "b"]
+    assert items == stratified(examples, quota=2)
+    validate(items, 4)
+    with pytest.raises(ValueError, match="unique"):
+        validate([row, row], 2)
+    with pytest.raises(ValueError, match="index"):
+        stratified([dict(examples[0], answer="A")], quota=1)
+
+
+def test_template():
+    def render(messages, **kw):
+        assert messages == [{"role": "user", "content": "example"}]
+        assert kw == dict(
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=False,
+            reasoning_effort="low",
+            clear_thinking=False,
+        )
+        return [17, 22]
+
+    chat = SimpleNamespace(
+        apply_chat_template=render,
+        decode=lambda *a, **k: "[gMASK]<sop><|system|>Reasoning Effort: Low"
+        "<|user|>example<|assistant|><think>",
+    )
+    assert protocol.chat_ids(chat, "example", "low") == [17, 22]
+    chat.decode = lambda *a, **k: "example"
+    with pytest.raises(ValueError, match="template"):
+        protocol.chat_ids(chat, "example", "low")
+
+
+class Fake:
+    def __init__(self, chunks, reason="stop"):
+        self.chunks = chunks
+        self.reason = reason
+
+    def token_to_id(self, token):
+        return 42 if token == "<extra_eos>" else None
+
+    def decode(self, tokens, skip_special_tokens=True):
+        return "".join(
+            {
+                1: "#### 11",
+                2: "\nQue",
+                3: "stion:",
+                4: "</think>Answer: B",
+                5: "<|user|>",
+                6: "<think>Answer: B",
+                7: "</think>",
+                42: "" if skip_special_tokens else "<extra_eos>",
+            }[t]
+            for t in tokens
+        )
+
+    @asynccontextmanager
+    async def post(self, url, *, json, headers):
+        assert url == "/v1/completions" and json["prompt"] == [12]
+        assert json["temperature"] == 0 and json["return_token_ids"]
+        assert headers["X-data-parallel-rank"] == "2"
+        yield SimpleNamespace(raise_for_status=lambda: None, content=self.events())
+
+    async def events(self):
+        for i, chunk in enumerate(self.chunks):
+            reason = self.reason if i + 1 == len(self.chunks) else None
+            event = {"choices": [dict(token_ids=chunk, finish_reason=reason)]}
+            yield b"data: " + json.dumps(event).encode()
+        usage = dict(prompt_tokens=1, completion_tokens=sum(map(len, self.chunks)))
+        yield b"data: " + json.dumps({"usage": usage}).encode()
+
+
+@pytest.mark.parametrize(
+    ("chunks", "reason", "expected"),
+    [
+        ([[1, 2, 3]], "length", "length"),
+        ([[1, 2], [3]], None, "stop"),
+        ([[1], [2, 3]], "stop", "stop"),
+    ],
+)
+def test_anchor_finish(chunks, reason, expected):
+    fake = Fake(chunks, reason)
+    row = asyncio.run(
+        protocol.complete(
+            cast("ClientSession", fake),
+            cast("Tokenizer", fake),
+            [12],
+            [5],
+            "x",
+            2,
+            3,
+            anchor=True,
+        )
+    )
+    assert row["finish"] == expected and row["server_finish"] == reason
+    assert row["client_stop"] and row["answer"] == "#### 11"
+
+
+@pytest.mark.parametrize(
+    ("chunks", "reason", "answer", "unfinished"),
+    [
+        ([[1]], "length", "", True),
+        ([[1, 4, 5]], "stop", "Answer: B", False),
+        ([[1, 4]], "length", "Answer: B", False),
+        ([[7, 6]], "length", "", True),
+        ([[7, 6, 4]], "stop", "", True),
+        ([[1, 7, 5]], "stop", "", False),
+    ],
+)
+def test_chat(chunks, reason, answer, unfinished):
+    fake = Fake(chunks, reason)
+    row = asyncio.run(
+        protocol.complete(
+            cast("ClientSession", fake),
+            cast("Tokenizer", fake),
+            [12],
+            [5],
+            "x",
+            2,
+            sum(map(len, chunks)),
+            anchor=False,
+        )
+    )
+    assert row["finish"] == reason and row["answer"] == answer
+    assert row["unfinished_thinking"] is unfinished
+
+
+class Stream(Fake):
+    def __init__(self, events):
+        self.frames = events
+
+    async def events(self):
+        for event in self.frames:
+            data = event if event == "[DONE]" else json.dumps(event)
+            yield f"data: {data}\n".encode()
+
+
+TOKEN = {"choices": [{"token_ids": [4], "finish_reason": "stop"}]}
+USAGE = {"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        ["[DONE]", TOKEN, USAGE],
+        [TOKEN, {"usage": {"prompt_tokens": 1}}],
+        [TOKEN, {"usage": {"completion_tokens": True, "prompt_tokens": 1}}],
+        [TOKEN, {"usage": []}],
+        [None, TOKEN, USAGE],
+        [{"choices": {}}, TOKEN, USAGE],
+        [{"choices": [None]}, TOKEN, USAGE],
+        [{"choices": TOKEN["choices"] * 2}, USAGE],
+        [{"choices": [{"finish_reason": "stop"}]}, USAGE],
+        [{"choices": [{"token_ids": 4, "finish_reason": "stop"}]}, USAGE],
+        [{"choices": [{"token_ids": [True], "finish_reason": "stop"}]}, USAGE],
+        [{"choices": [{"token_ids": [4], "finish_reason": "length"}]}, USAGE],
+    ],
+)
+def test_invalid_sse(frames):
+    fake = Stream(frames)
+    with pytest.raises(ValueError):
+        asyncio.run(
+            protocol.complete(
+                cast("ClientSession", fake),
+                cast("Tokenizer", fake),
+                [12],
+                [5],
+                "x",
+                2,
+                3,
+                anchor=False,
+            )
+        )
+
+
+def test_checkpoint_eos_round_trip(tmp_path):
+    (tmp_path / "config.json").write_text('{"eos_token_id": 42}')
+    fake = Fake([[4, 42]])
+    tokenizer = cast("Tokenizer", fake)
+    stops = protocol.stop_ids(tmp_path, tokenizer)
+    assert stops == [42]
+    result = asyncio.run(
+        protocol.complete(
+            cast("ClientSession", fake), tokenizer, [12], stops, "x", 2, 8, anchor=False
+        )
+    )
+    assert result["raw"] == "</think>Answer: B<extra_eos>"
+    assert result["answer"] == "Answer: B"
+    q = dict(id="a", subject="physics", gold="B")
+    row = dict(archived("gpqa", q, result["answer"]), **result)
+    stats = stats_for("gpqa", [row], 8)
+    stats.update(
+        stop_token_ids=stops, stop_markers=protocol.stop_markers(tokenizer, stops)
+    )
+    summary, _ = audit.check_dataset("gpqa", {"gpqa": [q]}, stats, [row], [])
+    assert summary["comparison"]["correct"] == 1

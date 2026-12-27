@@ -13,10 +13,17 @@
 # limitations under the License.
 """Scoring rules and archive format shared by GLM Loop evaluation clients."""
 
+import json
 import re
+import time
 from collections import Counter
 from decimal import Decimal
-from typing import NamedTuple
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, NamedTuple
+
+if TYPE_CHECKING:
+    import aiohttp
+    from tokenizers import Tokenizer
 
 
 class Task(NamedTuple):
@@ -210,3 +217,170 @@ def summarize(name: str, rows: list[dict], elapsed: float) -> dict:
         tok_s_chip=output / elapsed / PHYSICAL_CHIPS,
         req_s=len(rows) / elapsed,
     )
+
+
+def stop_ids(model: Path, tokenizer: "Tokenizer") -> list[int]:
+    ids = set()
+    for name in ("config", "generation_config", "tokenizer_config"):
+        path = model / f"{name}.json"
+        if not path.exists():
+            continue
+        cfg = json.loads(path.read_text())
+        for source in (cfg, cfg.get("text_config") or {}):
+            eos = source.get("eos_token_id", [])
+            ids.update(eos if isinstance(eos, list) else [eos])
+            token = source.get("eos_token")
+            if isinstance(token, dict):
+                token = token.get("content")
+            if token:
+                ids.add(tokenizer.token_to_id(token))
+    for token in _STOP_MARKERS:
+        ids.add(tokenizer.token_to_id(token))
+    stops = sorted(i for i in ids if type(i) is int and i >= 0)
+    if not stops:
+        raise ValueError("No EOS or end-of-turn IDs in the local checkpoint")
+    return stops
+
+
+def stop_markers(tokenizer: "Tokenizer", stops: list[int]) -> list[str]:
+    """Decode in ID order so offline scoring needs no checkpoint."""
+    markers = [tokenizer.decode([i], skip_special_tokens=False) for i in stops]
+    if not all(markers):
+        raise ValueError("Empty stop marker in the local checkpoint")
+    return markers
+
+
+def _event(data: bytes) -> tuple[list[int], str | None, dict | None]:
+    event = json.loads(data)
+    if not isinstance(event, dict) or event.get("error"):
+        raise ValueError("Invalid completion event or server error")
+    usage = event.get("usage")
+    if usage is not None and (
+        not isinstance(usage, dict)
+        or any(
+            type(usage.get(k)) is not int or usage[k] < 0
+            for k in ("prompt_tokens", "completion_tokens")
+        )
+    ):
+        raise ValueError("Invalid completion usage")
+    choices = event.get("choices", [])
+    if usage is not None and choices == []:
+        return [], None, usage
+    if (
+        not isinstance(choices, list)
+        or len(choices) != 1
+        or not isinstance(choices[0], dict)
+    ):
+        raise ValueError("Expected a single completion choice")
+    delta = choices[0].get("token_ids")
+    if not isinstance(delta, list) or any(
+        type(t) is not int or not 0 <= t < 2**32 for t in delta
+    ):
+        raise ValueError("Expected a list of unsigned token IDs")
+    reason = choices[0].get("finish_reason")
+    if reason not in (None, "length", "stop"):
+        raise ValueError("Unexpected server finish reason")
+    return delta, reason, usage
+
+
+async def complete(
+    session: "aiohttp.ClientSession",
+    tokenizer: "Tokenizer",
+    prompt: list[int],
+    stops: list[int],
+    salt: str,
+    dp: int,
+    max_tokens: int,
+    *,
+    anchor: bool,
+) -> dict:
+    body = dict(
+        model="glm54",
+        prompt=prompt,
+        temperature=0,
+        max_tokens=max_tokens,
+        cache_salt=salt,
+        stop_token_ids=stops,
+        return_token_ids=True,
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    headers = {"X-data-parallel-rank": str(dp), "X-Request-Id": f"eval-{salt}"}
+    tokens = []
+    first = usage = None
+    client_stop = False
+    server_finish = None
+    start = time.perf_counter()
+    async with session.post("/v1/completions", json=body, headers=headers) as response:
+        response.raise_for_status()
+        async for line in response.content:
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                break
+            delta, reason, counts = _event(data)
+            if server_finish is not None and (delta or reason is not None):
+                raise ValueError("Received a choice after the server finish")
+            if len(tokens) + len(delta) > max_tokens:
+                raise ValueError("Completion exceeds the requested token budget")
+            tokens.extend(delta)
+            if first is None and tokens:
+                first = time.perf_counter() - start
+            if counts is not None:
+                usage = counts
+            if reason is not None:
+                server_finish = reason
+            # The next question can span two speculative decoding steps.
+            if (
+                anchor
+                and delta
+                and _NEXT.search(tokenizer.decode(tokens[-len(delta) - 12 :]))
+            ):
+                client_stop = True
+                break
+    elapsed = time.perf_counter() - start
+    finish = validate_finish(server_finish, client_stop, len(tokens), max_tokens)
+    if not client_stop and (
+        not usage
+        or usage["completion_tokens"] != len(tokens)
+        or usage["prompt_tokens"] != len(prompt)
+    ):
+        raise ValueError(f"Inconsistent usage for {salt}: {usage}")
+    raw = tokenizer.decode(tokens, skip_special_tokens=False)
+    parsed = parse_raw(raw, anchor=anchor, stop_markers=stop_markers(tokenizer, stops))
+    if parsed["client_stop"] != client_stop:
+        raise ValueError("Inconsistent anchor delimiter in decoded response")
+    return dict(
+        finish=finish,
+        server_finish=server_finish,
+        prompt=len(prompt),
+        completion=len(tokens),
+        ttft=first,
+        latency=elapsed,
+        raw=raw,
+        **parsed,
+    )
+
+
+def chat_ids(chat: Any, content: str, effort: str) -> list[int]:
+    messages = [{"role": "user", "content": content}]
+    ids = chat.apply_chat_template(
+        messages,
+        add_generation_prompt=True,
+        tokenize=True,
+        return_dict=False,
+        reasoning_effort=effort,
+        clear_thinking=False,
+    )
+    decoded = chat.decode(ids, skip_special_tokens=False)
+    if not (
+        decoded.startswith("[gMASK]<sop>")
+        and "<|user|>" in decoded
+        and decoded.endswith("<|assistant|><think>")
+        and f"Reasoning Effort: {effort.capitalize()}" in decoded
+    ):
+        raise ValueError(
+            f"Check the local template and reasoning effort: {decoded[:48]!r}"
+        )
+    return ids
