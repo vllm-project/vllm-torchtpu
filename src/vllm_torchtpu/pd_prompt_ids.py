@@ -68,9 +68,10 @@ _PATCH_FLAG = "_tpu_pd_forward_prompt_ids"
 _ENCODER: ThreadPoolExecutor | None = None
 # base64 of whole 3-byte groups concatenates exactly.
 _B64_SLICE = 3 * 65536
-# Finished requests that carried their ids / left before they were encoded,
-# logged every _LOG_EVERY finished requests.
-_SENT = {"attached": 0, "unfinished": 0}
+# Finished requests that carried their ids / left before they were encoded /
+# left without them because their encoding raised, logged every _LOG_EVERY
+# finished requests.
+_SENT = {"attached": 0, "unfinished": 0, "failed": 0}
 _LOG_EVERY = 2000
 
 
@@ -103,22 +104,38 @@ def encode_async(packed: array) -> Future:
 
 def encoded(request: Any) -> str | None:
     """The string install_engine_core_encode started for ``request``, or None
-    when there is none or it is not ready: the engine loop, which the prefill's
-    data-parallel ranks wait for, never waits for it, and the decode renders a
-    request that comes without ids."""
+    when there is none, it is not ready or its encoding raised: the engine
+    loop, which the prefill's data-parallel ranks wait for, never waits for it
+    nor fails a request over it, and the decode renders a request that comes
+    without ids."""
     pending = getattr(request, ENCODED_ATTR, None)
     if pending is None:
         return None
-    ready = pending.done()
-    _SENT["attached" if ready else "unfinished"] += 1
+    if not pending.done():
+        outcome = "unfinished"
+    elif pending.exception() is not None:
+        outcome = "failed"
+        if not _SENT["failed"]:
+            logger.warning(
+                "VLLM_TPU_PD_FORWARD_PROMPT_IDS: encoding the prompt ids of "
+                "request %s raised; it and any later request whose encoding "
+                "raises are sent without them (counted below)",
+                getattr(request, "request_id", "?"),
+                exc_info=pending.exception(),
+            )
+    else:
+        outcome = "attached"
+    _SENT[outcome] += 1
     if sum(_SENT.values()) % _LOG_EVERY == 0:
         logger.info(
             "VLLM_TPU_PD_FORWARD_PROMPT_IDS: %d finished requests carried their "
-            "prompt ids, %d left before their ids were encoded",
+            "prompt ids, %d left before their ids were encoded, %d left without "
+            "them because their encoding raised",
             _SENT["attached"],
             _SENT["unfinished"],
+            _SENT["failed"],
         )
-    return pending.result() if ready else None
+    return pending.result() if outcome == "attached" else None
 
 
 def install_engine_core_encode() -> None:
