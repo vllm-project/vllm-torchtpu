@@ -71,6 +71,9 @@ class NewTokenAttention(NamedTuple):
 # R x rows x D bf16 (4 MiB at DCP8, D=256, 1024 rows) plus f32 temporaries.
 MAX_MERGE_ROWS = 1024
 
+# Heads per 32-bit word of the cache pass's bf16 LSE rows.
+LSE_PACKING = 2
+
 
 def _new_token_partial(cu_q_lens_ref, distribution_ref, q_ref, k_ref, v_ref, attn):
     """This rank's heads attending the step's new tokens, in f32: each token
@@ -157,6 +160,39 @@ def _merge_into(merged_ref, n_valid, out_ref, lses, new_out, new_lse, num_tokens
     )
 
 
+def _compact_lses(raw_ref, reached_ref, compact_ref, heads: int) -> None:
+    """compact_ref [R, 1, rows] f32 <- the cache pass's LSEs as the merge reads
+    them: raw_ref [T * W, LSE_PACKING, lanes] (bf16 rows, one per token and
+    head, its value on every lane: token t's heads are its W 32-bit words of
+    LSE_PACKING heads) and reached_ref [1, rows] (int32, 0 where the pass
+    reached no row: its LSE is unwritten). A row of rank r's block is
+    token * heads + head, `heads` being each rank's. Rows not reached, and
+    non-finite LSEs, become -inf; the merge gives either no weight, so the
+    result is the same as the LSEs taken lane 0 and masked."""
+    num_ranks, _, rows = compact_ref.shape
+    lanes = raw_ref.shape[-1]
+    num_tokens = rows // heads
+    words_per_token = raw_ref.shape[0] // num_tokens
+    reached = reached_ref[...] != 0
+
+    def words(w):  # token t's w-th word, for every t: [T, lanes]
+        rows_w = raw_ref[pl.ds(w, num_tokens, words_per_token)]
+        return pltpu.bitcast(rows_w, jnp.uint32).reshape(num_tokens, lanes)
+
+    for r in range(num_ranks):
+        if heads >= LSE_PACKING:
+            # The rank's words, token-major -> [rows, lanes] bf16.
+            first = r * heads // LSE_PACKING
+            ws = [words(first + i) for i in range(heads // LSE_PACKING)]
+            ws = ws[0] if len(ws) == 1 else jnp.stack(ws, 1).reshape(-1, lanes)
+            rank_rows = pltpu.bitcast(ws, jnp.bfloat16)
+        else:  # one head: half of each token's word
+            pair = pltpu.bitcast(words(r // LSE_PACKING), jnp.bfloat16)
+            rank_rows = pair.reshape(num_tokens, LSE_PACKING, lanes)[:, r % LSE_PACKING]
+        lse = rank_rows.astype(jnp.float32).T[:1]  # lanes hold one value
+        compact_ref[r] = jnp.where(reached & jnp.isfinite(lse), lse, -jnp.inf)
+
+
 def _row_spec(axes, num_rows: int, granule: int) -> valid_rows.RowSpec | None:
     """Rows of a bucket that splits into whole granules move only while
     valid; other buckets move whole."""
@@ -203,6 +239,7 @@ def _call(
     head_dim,
     num_tokens,
     num_seqs,
+    lanes,
     dtype,
     kv_dtype,
     mesh_axis,
@@ -210,7 +247,8 @@ def _call(
     interpret,
 ):
     """The exchange, the new-token attention and the merge in one call: the
-    attention runs while the exchange's copies fly."""
+    attention runs while the exchange's copies fly; the cache pass's LSEs are
+    compacted while the peers reach the barrier."""
     rows = num_tokens * heads
     # Rows of a partial's [T, H, D] block are tokens.
     spec = _row_spec((0, None), num_tokens, valid_rows.GRANULE)
@@ -220,7 +258,8 @@ def _call(
         cu_q_lens_hbm,
         distribution_hbm,
         out_hbm,
-        lse_hbm,
+        lse_raw_hbm,
+        reached_hbm,
         q_hbm,
         k_hbm,
         v_hbm,
@@ -231,6 +270,9 @@ def _call(
         q_ref,
         k_ref,
         v_ref,
+        lse_raw,
+        reached,
+        lses_ref,
         recv_out,
         recv_lse,
         in_sem,
@@ -248,13 +290,15 @@ def _call(
                     (q_hbm, q_ref),
                     (k_hbm, k_ref),
                     (v_hbm, v_ref),
+                    (lse_raw_hbm, lse_raw),
+                    (reached_hbm, reached),
                 )
             )
         ]
         for copy in inputs:
             copy.start()
         # (source, receive buffer, the source's rank axis, row axis of a block)
-        parts = ((out_hbm, recv_out, 1, 0), (lse_hbm, recv_lse, 0, None))
+        parts = ((out_hbm, recv_out, 1, 0), (lses_ref, recv_lse, 0, None))
 
         def block(ref, r, rank_axis, axis, n_rows):
             view = ref.at[(slice(None),) * rank_axis + (r,)]
@@ -306,12 +350,15 @@ def _call(
                 device_id={mesh_axis: d},
                 device_id_type=pl.DeviceIdType.MESH,
             )
+        inputs[-2].wait()
+        inputs[-1].wait()
+        _compact_lses(lse_raw, reached, lses_ref, heads)
         # Every peer has entered the call: its receive buffers are live.
         pl.semaphore_wait(barrier, num_ranks)
         inputs[0].wait()
         me, n_valid = meta_ref[0], meta_ref[1]
         valid_rows.for_valid_rows(spec, n_valid, start)
-        for copy in inputs[1:]:
+        for copy in inputs[1:-2]:
             copy.wait()
         new_out, new_lse = _new_token_partial(
             cu_q_lens_ref, distribution_ref, q_ref, k_ref, v_ref, attn
@@ -321,14 +368,13 @@ def _call(
         _merge_into(merged_ref, n_valid, recv_out, lses, new_out, new_lse, num_tokens)
         valid_rows.for_valid_rows(spec, n_valid, drain_sends)
 
-    any_spec = pl.BlockSpec(memory_space=pl.ANY)
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
-            in_specs=[hbm_spec] * 4 + [any_spec] + [hbm_spec] * 3,
+            in_specs=[hbm_spec] * 9,
             out_specs=vmem_spec,
             scratch_shapes=[
                 pltpu.SMEM((2,), jnp.int32),
@@ -337,10 +383,18 @@ def _call(
                 pltpu.VMEM((num_tokens, heads, head_dim), dtype),
                 pltpu.VMEM((num_tokens, head_dim), kv_dtype),
                 pltpu.VMEM((num_tokens, head_dim), kv_dtype),
-                pltpu.VMEM((num_ranks, num_tokens, heads, head_dim), dtype),
-                # A [1, rows] block per rank, each on its own tiles.
+                pltpu.VMEM(
+                    (num_tokens * num_ranks * heads // LSE_PACKING, LSE_PACKING, lanes),
+                    dtype,
+                ),
+                pltpu.VMEM((1, rows), jnp.int32),
+                # A [1, rows] block per rank, each on its own tiles: this
+                # rank's LSEs, compacted for the exchange.
                 pltpu.VMEM((num_ranks, 1, rows), jnp.float32),
-                pltpu.SemaphoreType.DMA((6,)),
+                pltpu.VMEM((num_ranks, num_tokens, heads, head_dim), dtype),
+                # The LSE blocks received, laid out as above.
+                pltpu.VMEM((num_ranks, 1, rows), jnp.float32),
+                pltpu.SemaphoreType.DMA((8,)),
                 pltpu.SemaphoreType.DMA((2, num_ranks)),
                 pltpu.SemaphoreType.DMA((2, num_ranks)),
                 pltpu.SemaphoreType.DMA((2,)),
@@ -358,6 +412,7 @@ def _call(
 def dcp_exchange_merge(
     ctx_out: jax.Array,
     ctx_lse: jax.Array,
+    reached: jax.Array,
     query: jax.Array,
     key: jax.Array,
     value: jax.Array,
@@ -371,10 +426,12 @@ def dcp_exchange_merge(
     interpret: bool = False,
 ) -> jax.Array:
     """Inside ``shard_map``: this rank's attention output [T, H, D] from its
-    cache-pass partial over every rank's heads (``ctx_out`` [T, R * H, D],
-    ``ctx_lse`` [T, R * H]) and its heads (``query`` [T, H, D]) attending the
-    step's new tokens (``key``, ``value`` [T, 1, D] in the KV cache dtype) as
-    `attn` says.
+    cache-pass partial over every rank's heads (``ctx_out`` [T, R * H, D];
+    ``ctx_lse`` [T, R * H, lanes], the pass's LSE rows as it writes them, a
+    row's value on every lane, in ``ctx_out``'s dtype; ``reached`` [T], false
+    for tokens the pass reached no row of, whose LSE rows are unwritten) and
+    its heads (``query`` [T, H, D]) attending the step's new tokens (``key``,
+    ``value`` [T, 1, D] in the KV cache dtype) as `attn` says.
 
     One call: each rank sends head block d of its partial (one strided copy
     out of [T, R, H, D], H * D contiguous per token) and LSEs (rank-major) to
@@ -395,18 +452,24 @@ def dcp_exchange_merge(
             f"{num_tokens} tokens x {heads} heads: the merge needs a multiple "
             f"of 128 rows, at most {MAX_MERGE_ROWS}, and a power-of-two head count"
         )
-    lse_blocks = (
-        ctx_lse.astype(jnp.float32)
-        .reshape(num_tokens, num_ranks, heads)
-        .transpose(1, 0, 2)
-        .reshape(num_ranks, 1, rows)
-    )
+    lanes = ctx_lse.shape[-1]
+    if (
+        ctx_lse.shape != (num_tokens, all_heads, lanes)
+        or ctx_lse.dtype != ctx_out.dtype
+        or jnp.dtype(ctx_lse.dtype).itemsize * LSE_PACKING != 4
+        or all_heads % LSE_PACKING
+    ):
+        raise ValueError(
+            f"LSE rows {ctx_lse.shape} {ctx_lse.dtype}: want {(num_tokens, all_heads)}"
+            f" x lanes in {ctx_out.dtype}, bf16 heads in whole 32-bit words"
+        )
     call = _call(
         num_ranks,
         heads,
         head_dim,
         num_tokens,
         cu_q_lens.shape[0] - 1,
+        lanes,
         jnp.dtype(query.dtype),
         jnp.dtype(key.dtype),
         axis,
@@ -422,7 +485,8 @@ def dcp_exchange_merge(
         hbm(cu_q_lens.astype(jnp.int32)),
         hbm(distribution.astype(jnp.int32)),
         hbm(ctx_out.reshape(num_tokens, num_ranks, heads, head_dim)),
-        lse_blocks,
+        hbm(ctx_lse.reshape(-1, LSE_PACKING, lanes)),
+        hbm(jnp.repeat(reached.astype(jnp.int32), heads).reshape(1, rows)),
         hbm(query),
         hbm(key.reshape(num_tokens, head_dim)),
         hbm(value.reshape(num_tokens, head_dim)),
@@ -454,7 +518,7 @@ def sharded_exchange_merge(
     mesh, rank: int, axis: str, attn: NewTokenAttention, *, interpret: bool = False
 ):
     """`dcp_exchange_merge` over `mesh`, in the global form a jax_op runs: the
-    five per-rank operands hold each rank's block along `axis`; ``n_valid``
+    six per-rank operands hold each rank's block along `axis`; ``n_valid``
     (int32 [1]), ``cu_q_lens`` and ``distribution`` are replicated; returns
     [R * T, H, D]."""
     local, replicated = P(axis), P()
@@ -462,6 +526,7 @@ def sharded_exchange_merge(
     def fn(
         ctx_out: jax.Array,
         ctx_lse: jax.Array,
+        reached: jax.Array,
         query: jax.Array,
         key: jax.Array,
         value: jax.Array,
@@ -470,9 +535,10 @@ def sharded_exchange_merge(
         distribution: jax.Array,
     ) -> jax.Array:
         return jax.shard_map(
-            lambda co, cl, q, k, v, nv, cu, dist: dcp_exchange_merge(
+            lambda co, cl, re, q, k, v, nv, cu, dist: dcp_exchange_merge(
                 co,
                 cl,
+                re,
                 q,
                 k,
                 v,
@@ -485,9 +551,19 @@ def sharded_exchange_merge(
                 interpret=interpret,
             ),
             mesh=mesh,
-            in_specs=(local,) * 5 + (replicated,) * 3,
+            in_specs=(local,) * 6 + (replicated,) * 3,
             out_specs=local,
             check_vma=False,
-        )(ctx_out, ctx_lse, query, key, value, n_valid, cu_q_lens, distribution)
+        )(
+            ctx_out,
+            ctx_lse,
+            reached,
+            query,
+            key,
+            value,
+            n_valid,
+            cu_q_lens,
+            distribution,
+        )
 
     return fn

@@ -40,6 +40,7 @@ from vllm_torchtpu.distributed.dcp import (
 )
 from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
 from vllm_torchtpu.kernels.collectives.dcp_merge import (
+    LSE_PACKING,
     NewTokenAttention,
     merge_supports,
     sharded_exchange_merge,
@@ -121,10 +122,13 @@ def _pallas_rpa_kernel_dcp(
     decode_query_size: int = 1,
     kv_page_run: int = 1,
     writes_new_kv: bool = False,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+    raw_lse: bool = False,
+) -> tuple[jax.Array, ...]:
     """One DCP pass (CACHE_ONLY or NEW_TOKENS_ONLY). Returns (new_kv_cache,
-    output, lse). decode_query_size widens the DECODE bucket so speculative
-    verify windows (K + 1 tokens) run there instead of in MIXED. kv_page_run
+    output, lse), or with raw_lse (new_kv_cache, output, the LSE rows
+    [T, H, lanes] as the kernel writes them, reached [T] int32), which
+    `dcp_exchange_merge` takes. decode_query_size widens the DECODE bucket so
+    speculative verify windows (K + 1 tokens) run there instead of in MIXED. kv_page_run
     is ragged_paged_attention's promise about block_tables. writes_new_kv
     (CACHE_ONLY over SEQ_ALONG_LANE pages) also writes the step's new tokens
     into this rank's pages, as `cp_kv_write.write_new_kv_cp` would.
@@ -147,7 +151,7 @@ def _pallas_rpa_kernel_dcp(
             cp_rank=cp_rank_val,
             page=_cp_kv_write.page_size(kv_cache.shape, kv_layout),
         )
-    output, new_kv_cache, lse = _batched_rpa_wrapper.ragged_paged_attention(
+    result = _batched_rpa_wrapper.ragged_paged_attention(
         queries=query,
         keys=key,
         values=value,
@@ -172,8 +176,15 @@ def _pallas_rpa_kernel_dcp(
         init_lse=sliding_window is not None,
         kv_page_run=kv_page_run,
         kv_page_writes=kv_page_writes,
+        return_raw_lse=raw_lse,
     )
-    return new_kv_cache, output, lse
+    if not raw_lse:
+        output, new_kv_cache, lse = result
+        return new_kv_cache, output, lse
+    output, new_kv_cache, lse_rows, reached = result
+    num_kv_heads, num_tokens, heads, lanes = lse_rows.shape
+    lse_rows = lse_rows.swapaxes(0, 1).reshape(num_tokens, num_kv_heads * heads, lanes)
+    return new_kv_cache, output, lse_rows, reached.astype(jnp.int32)
 
 
 # ---------------------------------------------------------------------------
@@ -201,7 +212,18 @@ def _fake_dcp(kv_cache: torch.Tensor, query: torch.Tensor, *args, **kwargs):
     return torch.empty_like(kv_cache), torch.empty_like(query), lse
 
 
-def _build_dcp_kernel_op(op_name: str, fn):
+# Lanes of the RPA kernel's LSE rows (`pltpu.get_tpu_info().num_lanes`).
+_LSE_LANES = 128
+
+
+def _fake_dcp_raw_lse(kv_cache: torch.Tensor, query: torch.Tensor, *args, **kwargs):
+    num_tokens, heads = query.shape[:2]
+    lse_rows = query.new_empty((num_tokens, heads, _LSE_LANES))
+    reached = torch.empty(num_tokens, dtype=torch.int32, device=query.device)
+    return torch.empty_like(kv_cache), torch.empty_like(query), lse_rows, reached
+
+
+def _build_dcp_kernel_op(op_name: str, fn, raw_lse: bool = False):
     """Wrap fn (a _pallas_rpa_kernel_dcp partial) as a callable kernel.
 
     kv_cache (arg 0) is donated: CACHE_ONLY never mutates it (unless built to
@@ -215,12 +237,12 @@ def _build_dcp_kernel_op(op_name: str, fn):
     op = pallas.jax_op(
         op_name, fn, donate_argnums=(0,), mesh=None, input_partition_specs=None
     )
-    op.register_fake(_fake_dcp)
+    op.register_fake(_fake_dcp_raw_lse if raw_lse else _fake_dcp)
 
     def kernel_impl(kv_cache, *args, **kwargs):
-        new_kv_cache, output, lse = op(kv_cache, *args, **kwargs)
+        new_kv_cache, *outs = op(kv_cache, *args, **kwargs)
         kv_cache.copy_(new_kv_cache)
-        return output, lse
+        return tuple(outs)
 
     return kernel_impl
 
@@ -244,6 +266,7 @@ def build_dcp_kernels(
     decode_query_size: int = 1,
     kv_page_run: int = 1,
     cache_writes_new_kv: bool = False,
+    raw_lse: bool = False,
 ) -> tuple:
     """Build and cache the CACHE_ONLY and NEW_TOKENS_ONLY jax_ops. The
     CACHE_ONLY op fetches runs of kv_page_run pages per DMA, so each sequence's
@@ -258,7 +281,9 @@ def build_dcp_kernels(
         (cache_kernel, new_kernel) where each is callable as
         ``kernel(kv_cache, query, key, value, seq_lens, block_tables,
                  query_start_loc, request_distribution, q_scale, k_scale,
-                 v_scale) -> (output [T,H,D], lse [T,H])``
+                 v_scale) -> (output [T,H,D], lse [T,H])``; with raw_lse the
+        CACHE_ONLY op returns (output, LSE rows [T,H,lanes], reached [T]) for
+        `dcp_exchange_merge` instead.
 
     Both ops hold `cp_rank` as a constant under per-process instance names,
     so graphs calling them are marked rank-dependent (see
@@ -279,7 +304,7 @@ def build_dcp_kernels(
         kv_layout,
         decode_query_size,
     )
-    cache_key = ("dcp_cache", *base_key, kv_page_run, cache_writes_new_kv)
+    cache_key = ("dcp_cache", *base_key, kv_page_run, cache_writes_new_kv, raw_lse)
     new_key = ("dcp_new", *base_key)
 
     cached_cache = _DCP_KERNEL_REGISTRY.get(cache_key)
@@ -303,11 +328,13 @@ def build_dcp_kernels(
             decode_query_size=decode_query_size,
             kv_page_run=kv_page_run,
             writes_new_kv=cache_writes_new_kv,
+            raw_lse=raw_lse,
         )
         cached_cache = _DCP_KERNEL_REGISTRY[cache_key] = _build_dcp_kernel_op(
             f"{_RPA_DCP_OP_PREFIX}{'cache_write' if cache_writes_new_kv else 'cache'}"
-            f"_{_alloc_instance_id()}",
+            f"{'_raw_lse' if raw_lse else ''}_{_alloc_instance_id()}",
             fn,
+            raw_lse=raw_lse,
         )
 
     if cached_new is None:
@@ -399,10 +426,12 @@ def build_dcp_remote_dma_ops(
         f"{_EXCHANGE_MERGE_OP}_{instance}",
         sharded_exchange_merge(mesh, dcp_rank, DCP_AXIS_NAME, attn),
         mesh=mesh,
-        input_partition_specs=(*(rank_local,) * 5, *(replicated,) * 3),
+        input_partition_specs=(*(rank_local,) * 6, *(replicated,) * 3),
         output_partition_specs=(rank_local,),
     )
-    merge.register_fake(lambda ctx_out, ctx_lse, query, *args: torch.empty_like(query))
+    merge.register_fake(
+        lambda ctx_out, ctx_lse, reached, query, *args: torch.empty_like(query)
+    )
 
     write = pallas.jax_op(
         f"{_KV_WRITE_OP}_{instance}",
@@ -430,7 +459,12 @@ _DRAFT_MODEL_TAG = "eagle_head"
 
 
 def _use_remote_dma_dcp(
-    num_tokens, heads: int, kv_cache_shape, kv_layout, dcp_world_size: int
+    num_tokens,
+    heads: int,
+    kv_cache_shape,
+    kv_layout,
+    dcp_world_size: int,
+    query_itemsize: int = 2,
 ) -> bool:
     """Whether this step takes the remote-DMA ops
     (TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS).
@@ -440,8 +474,10 @@ def _use_remote_dma_dcp(
     warmup (`shape_variants.can_branch_on_token_count`). A draft traced once
     for every bucket and other modules keep the XLA collectives, and the trace
     check comes first so they never compare it. The merge and the new-token
-    KV write take only some shapes (`merge_supports`, `cp_kv_write.supports`);
-    other steps keep the XLA collectives and the NEW_TOKENS_ONLY pass.
+    KV write take only some shapes (`merge_supports`, `cp_kv_write.supports`),
+    and the merge reads the cache pass's LSE rows as whole 32-bit words of
+    16-bit heads; other steps keep the XLA collectives and the NEW_TOKENS_ONLY
+    pass.
     """
     limit = envs.TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS
     kv_layout = _batched_rpa_configs.KVLayout(kv_layout)
@@ -457,6 +493,8 @@ def _use_remote_dma_dcp(
         )
         and num_tokens <= limit
         and merge_supports(num_tokens, heads)
+        and query_itemsize * LSE_PACKING == 4
+        and heads * dcp_world_size % LSE_PACKING == 0
         and _cp_kv_write.supports(
             num_tokens,
             _cp_kv_write.page_size(kv_cache_shape, kv_layout),
@@ -530,7 +568,12 @@ def forward_with_dcp(
     )
 
     remote_dma = remote_dma_ops is not None and _use_remote_dma_dcp(
-        query.shape[0], query.shape[1], kv_cache.shape, kv_layout, dcp_world_size
+        query.shape[0],
+        query.shape[1],
+        kv_cache.shape,
+        kv_layout,
+        dcp_world_size,
+        query.element_size(),
     )
     # A draft writes the new tokens first (see below); otherwise SEQ_ALONG_LANE
     # pages take them in the cache pass itself, while its KV DMAs fly, instead
@@ -542,7 +585,8 @@ def forward_with_dcp(
         and _batched_rpa_configs.KVLayout(kv_layout)
         == _batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
     )
-    if cache_writes_new_kv:
+    if remote_dma:
+        # The merge reads the pass's LSE rows as the kernel writes them.
         cache_kernel, _ = build_dcp_kernels(
             sliding_window=sliding_window,
             sm_scale=sm_scale,
@@ -555,7 +599,8 @@ def forward_with_dcp(
             kv_layout=kv_layout,
             decode_query_size=decode_query_size,
             kv_page_run=kv_page_run,
-            cache_writes_new_kv=True,
+            cache_writes_new_kv=cache_writes_new_kv,
+            raw_lse=True,
         )
     shared_args = (
         key,
@@ -602,7 +647,9 @@ def forward_with_dcp(
         # differ (`build_dcp_remote_dma_ops`).
         num_valid = attn_metadata.query_start_loc[-1:]
         query_across_dcp = gather_heads(query.contiguous(), num_valid)
-        ctx_output, ctx_lse = cache_kernel(kv_cache, query_across_dcp, *shared_args)
+        ctx_output, ctx_lse, reached = cache_kernel(
+            kv_cache, query_across_dcp, *shared_args
+        )
         # The merge attends the new tokens, so no NEW_TOKENS_ONLY pass runs:
         # write them as it would, unless the cache pass or the draft did.
         if not draft and not cache_writes_new_kv:
@@ -610,6 +657,7 @@ def forward_with_dcp(
         output = exchange_merge(
             ctx_output,
             ctx_lse,
+            reached,
             query,
             key,
             value,

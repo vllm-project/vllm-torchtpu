@@ -580,6 +580,7 @@ def calculate_block_sizes(
         "kv_page_run",
         "return_raw_output",
         "init_lse",
+        "return_raw_lse",
     ),
     # Donation of transient inputs can fail for some runtime buffer layouts in
     # the experimental tuning path. Keep donation only for kv_cache, which is
@@ -628,7 +629,12 @@ def ragged_paged_attention(
     return_raw_output: bool = False,
     init_lse: bool = True,
     kv_page_writes: jax.Array | None = None,
-) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
+    return_raw_lse: bool = False,
+) -> (
+    tuple[jax.Array, jax.Array]
+    | tuple[jax.Array, jax.Array, jax.Array]
+    | tuple[jax.Array, jax.Array, jax.Array, jax.Array]
+):
     """Perform batched ragged paged attention.
 
     Args:
@@ -715,6 +721,9 @@ def ragged_paged_attention(
             kernel then also writes the step's new keys and values into those
             pages, as `cp_kv_write.write_new_kv_cp` would. Needs the steps
             `cp_kv_write.supports`.
+        return_raw_lse: With return_lse, return the kernel's LSE rows as it
+            writes them, and which tokens' rows hold an LSE, instead of the
+            [max_tokens, num_q_heads] LSE (see Returns).
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -728,6 +737,12 @@ def ragged_paged_attention(
         lse (only when return_lse=True): [max_num_tokens, num_q_heads].
             Log-sum-exp values (m + log(l)) for each query token and head,
             needed for merging partial attention results in CP.
+            With return_raw_lse=True, [num_kv_heads, max_num_tokens,
+            aligned q_per_kv, num_lanes] (a value on every lane; the pad
+            heads are not meaningful), followed by reached [max_num_tokens]
+            (bool): false for the tokens no kernel reached, whose rows are
+            unwritten and read as -inf (all true with init_lse, which
+            fills them).
     """
 
     if chunk_prefill_size is not None:
@@ -886,6 +901,8 @@ def ragged_paged_attention(
     )
     if not init_lse and sliding_window is not None:
         raise ValueError("init_lse=False does not support a sliding window.")
+    if return_raw_lse and not return_lse:
+        raise ValueError("return_raw_lse needs return_lse.")
     # Pre-allocate LSE buffer.
     lse_hbm_init: jax.Array | jax.ShapeDtypeStruct | None = None
     if return_lse:
@@ -1018,11 +1035,10 @@ def ragged_paged_attention(
     # Reshape LSE from [num_kv_heads, max_tokens, q_per_kv // q_packing, q_packing
     # , num_lanes] to [max_tokens, num_q_heads].
     max_tokens = queries.shape[0]
-    # Extract first lane (scalar LSE value per token-head pair).
-    lse = cast(jax.Array, lse_hbm).reshape(
+    lse_rows = cast(jax.Array, lse_hbm).reshape(
         num_kv_heads, max_tokens, aligned_num_q_heads_per_kv_head, num_lanes
-    )[:, :max_tokens, :num_q_heads_per_kv_head, 0]
-    lse = lse.swapaxes(0, 1).reshape(max_tokens, num_q_heads)
+    )
+    reached = None
     if not init_lse:
         # A kernel reaches every row of a sequence with KV to attend.
         token = jnp.arange(max_tokens)[:, None]
@@ -1032,7 +1048,15 @@ def ragged_paged_attention(
             & (token < cu_q_lens[1:][None, :])
             & (seq < distribution[2])
             & (kv_cache_lens + kv_new_lens > 0)[None, :]
-        ).any(axis=1, keepdims=True)
-        lse = jnp.where(reached, lse, -jnp.inf).astype(lse.dtype)
+        ).any(axis=1)
+    if return_raw_lse:
+        if reached is None:
+            reached = jnp.ones((max_tokens,), jnp.bool_)
+        return o_hbm, kv_cache, lse_rows, reached
+    # Extract first lane (scalar LSE value per token-head pair).
+    lse = lse_rows[:, :max_tokens, :num_q_heads_per_kv_head, 0]
+    lse = lse.swapaxes(0, 1).reshape(max_tokens, num_q_heads)
+    if reached is not None:
+        lse = jnp.where(reached[:, None], lse, -jnp.inf).astype(lse.dtype)
 
     return o_hbm, kv_cache, lse

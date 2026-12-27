@@ -113,26 +113,46 @@ def _run(mesh, xs, fn):
     return np.asarray(jax.jit(f)(ranks, *xs).astype(jnp.float32))
 
 
-def _pallas_merge(mesh, xs, n_valid=None, attn=ATTN):
+LANES_LSE = 128
+
+
+def _lse_rows(ctx_lse):
+    """[..., T, R * H] LSEs as the RPA pass writes its rows: a value on every
+    lane."""
+    return jnp.broadcast_to(ctx_lse[..., None], (*ctx_lse.shape, LANES_LSE))
+
+
+def _pallas_merge(mesh, xs, n_valid=None, attn=ATTN, lse_rows=None, reached=None):
     """dcp_exchange_merge with each device's static rank, as the jax_op
-    builds it per process: one program per rank, dispatched by rank."""
+    builds it per process: one program per rank, dispatched by rank. xs[1]
+    holds the LSEs [.., T, R * H]; `lse_rows` / `reached` replace their rows
+    form (default: every token reached)."""
     nv = [] if n_valid is None else [jnp.full((LANES, DCP, 1), n_valid, jnp.int32)]
+    t = xs[0].shape[2]
+    if lse_rows is None:
+        lse_rows = _lse_rows(xs[1])
+    if reached is None:
+        reached = jnp.ones((LANES, DCP, t), jnp.int32)
+    xs = [xs[0], lse_rows, reached, *xs[2:]]
 
     def fn(rank, *xs):
         branches = [
-            lambda co, cl, q, k, v, cu, dist, *nv, r=r: dcp_merge.dcp_exchange_merge(
-                co,
-                cl,
-                q,
-                k,
-                v,
-                cu,
-                dist,
-                rank=r,
-                axis="dcp",
-                attn=attn,
-                n_valid=nv[0] if nv else None,
-                interpret=True,
+            lambda co, cl, re, q, k, v, cu, dist, *nv, r=r: (
+                dcp_merge.dcp_exchange_merge(
+                    co,
+                    cl,
+                    re,
+                    q,
+                    k,
+                    v,
+                    cu,
+                    dist,
+                    rank=r,
+                    axis="dcp",
+                    attn=attn,
+                    n_valid=nv[0] if nv else None,
+                    interpret=True,
+                )
             )
             for r in range(DCP)
         ]
@@ -327,6 +347,38 @@ def test_exchange_merge_window_and_soft_cap(mesh, attn):
     assert _row_err(got[:, :, :44], _oracle(xs, 44)[:, :, :44]).max() > 2.0**-5
 
 
+def test_exchange_merge_lse_rows_bit_exact(mesh):
+    """The merge reads the pass's LSE rows as written: rows of tokens the pass
+    did not reach hold garbage (NaN, inf, finite) and count as -inf, and a
+    reached non-finite LSE counts as no weight. Bit for bit the merge of the
+    same LSEs taken lane 0 with those rows set to -inf."""
+    t = 64
+    xs = _inputs(t, 11, [4, 7, 20, 4, 3])
+    rng = np.random.default_rng(5)
+    reached = rng.integers(0, 2, (LANES, DCP, t)).astype(np.int32)
+    lse = np.asarray(xs[1].astype(jnp.float32))
+    garbage = rng.choice([np.nan, np.inf, -np.inf, 3.0], size=lse.shape)
+    raw = np.where(reached[..., None] == 1, lse, garbage)
+    raw[0, 2, 5, 3] = np.nan  # a reached row with a non-finite LSE
+    raw_rows = np.repeat(raw[..., None], LANES_LSE, -1)
+    raw_rows[..., 1:] = 7.0  # only lane 0 is read
+    masked = np.where(reached[..., None] == 1, raw, -np.inf)
+    masked[0, 2, 5, 3] = -np.inf
+    got = _pallas_merge(
+        mesh, xs, 35, lse_rows=jnp.asarray(raw_rows, BF16), reached=jnp.asarray(reached)
+    )
+    want = _pallas_merge(mesh, [xs[0], jnp.asarray(masked, BF16), *xs[2:]], 35)
+    assert np.all(np.isfinite(got))
+    assert np.array_equal(got.view(np.uint32), want.view(np.uint32))
+    # Positive control: the same rows read as reached change the result.
+    bad = _pallas_merge(
+        mesh,
+        [xs[0], jnp.asarray(np.where(np.isfinite(raw), raw, -np.inf), BF16), *xs[2:]],
+        35,
+    )
+    assert not np.array_equal(bad, want)
+
+
 def test_exchange_merge_rejects_unaligned_rows(mesh):
     """The merge's layout needs a multiple of 128 rows."""
     with pytest.raises(ValueError, match="multiple of 128"):
@@ -424,13 +476,16 @@ def test_sharded_forms_run_as_jax_op_bodies():
     assert got.shape == (t, H, D)
     assert np.array_equal(np.asarray(got)[:40], np.asarray(q)[:40])
     ctx_out = jnp.full((t, H, D), jnp.nan, BF16)
-    ctx_lse = jnp.full((t, H), -jnp.inf, BF16)
+    ctx_lse = _lse_rows(jnp.full((t, H), -jnp.inf, BF16))
+    reached = jnp.ones((t,), jnp.int32)
     key = jnp.asarray(rng.standard_normal((t, 1, D)), FP8)
     value = jnp.asarray(rng.standard_normal((t, 1, D)), FP8)
     cu, num_seqs = _seqs(t, [4] * 10)
     dist = jnp.array([num_seqs, num_seqs, num_seqs], jnp.int32)
     out = np.asarray(
-        jax.jit(merge)(ctx_out, ctx_lse, q, key, value, nv, jnp.asarray(cu), dist)
+        jax.jit(merge)(
+            ctx_out, ctx_lse, reached, q, key, value, nv, jnp.asarray(cu), dist
+        )
     ).astype(np.float32)
     assert out.shape == (t, H, D)
     want, _ = _new_token_oracle(
@@ -441,3 +496,37 @@ def test_sharded_forms_run_as_jax_op_bodies():
     )
     assert _row_err(out[:40], want[:40]).max() <= 2.0**-7
     np.testing.assert_array_equal(out[40:], 0.0)
+
+
+@pytest.mark.parametrize(
+    "ranks,heads,t", [(8, 2, 64), (8, 2, 128), (4, 1, 128), (2, 4, 32)]
+)
+def test_compact_lses_takes_each_ranks_heads(ranks, heads, t):
+    """`_compact_lses` against NumPy: each rank's [1, T * heads] block of the
+    LSE rows' lane 0, -inf where not reached or not finite, for one, two
+    (one word) and four (two words) heads per rank."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    rows = t * heads
+    rng = np.random.default_rng(ranks * heads + t)
+    lse = rng.uniform(-5, 80, (t, ranks * heads)).astype(np.float32)
+    lse[rng.random(lse.shape) < 0.1] = np.nan
+    reached = rng.integers(0, 2, t).astype(np.int32)
+    raw = np.repeat(lse[..., None], LANES_LSE, -1)
+    raw[..., 3] = 9.0  # lane 0 is the one read
+    raw = jnp.asarray(raw, BF16).reshape(-1, 2, LANES_LSE)
+    reached_rows = jnp.asarray(np.repeat(reached, heads).reshape(1, rows))
+
+    def kernel(raw_ref, reached_ref, out_ref):
+        dcp_merge._compact_lses(raw_ref, reached_ref, out_ref, heads)
+
+    got = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((ranks, 1, rows), jnp.float32),
+        interpret=pltpu.InterpretParams(),
+    )(raw, reached_rows)
+    want = np.asarray(jnp.asarray(lse, BF16).astype(jnp.float32))
+    want = np.where((reached[:, None] == 1) & np.isfinite(want), want, -np.inf)
+    want = want.reshape(t, ranks, heads).transpose(1, 0, 2).reshape(ranks, 1, rows)
+    np.testing.assert_array_equal(np.asarray(got), want)

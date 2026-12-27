@@ -81,14 +81,15 @@ def test_dcp_layout_survives_prebuild_forward_and_registry_reuse(
 ):
     built, calls = [], []
 
-    def build_op(_name, fn):
+    def build_op(_name, fn, raw_lse=False):
         built.append(fn)
 
         def kernel(_cache, query, *args):
             scope = fn.keywords["attention_scope"]
             calls.append((fn.keywords["kv_layout"], scope, query.shape))
             value = 1 if scope == AttentionScope.CACHE_ONLY else 3
-            return torch.full_like(query, value), torch.zeros(query.shape[:2])
+            out, *lse = _pass_outputs(query, raw_lse)
+            return (torch.full_like(query, value), *lse)
 
         return kernel
 
@@ -114,8 +115,9 @@ def test_dcp_layout_survives_prebuild_forward_and_registry_reuse(
         implementations.append(impl)
 
     # Two layouts, two scopes; shared by matching layers. With the remote-DMA
-    # ops, HND also prebuilds the cache pass that writes the new tokens.
-    num_built = 4 + (envs.TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS > 0)
+    # ops, each layout also prebuilds its cache pass returning the LSE rows,
+    # and HND the one that also writes the new tokens.
+    num_built = 4 + 3 * (envs.TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS > 0)
     assert len(built) == num_built
     assert (
         implementations[0].rpa_dcp_cache_kernel
@@ -168,7 +170,7 @@ def test_dcp_layout_survives_prebuild_forward_and_registry_reuse(
 
 def test_dcp_kernel_default_layout_reuses_explicit_nhd(monkeypatch):
     monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
-    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", lambda name, fn: fn)
+    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", lambda name, fn, **k: fn)
     kwargs = dict(
         sliding_window=None,
         sm_scale=0.0625,
@@ -248,7 +250,9 @@ def test_rpa_dcp_ops_are_rank_dependent(monkeypatch):
 
     monkeypatch.setattr(graph_fingerprint, "_RANK_DEPENDENT_SCHEMA_PREFIXES", set())
     monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
-    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", lambda name, fn: name)
+    monkeypatch.setattr(
+        cp_attention, "_build_dcp_kernel_op", lambda name, fn, **k: name
+    )
     names = cp_attention.build_dcp_kernels(
         sliding_window=None,
         sm_scale=0.0625,
@@ -279,11 +283,11 @@ def test_remote_dma_forward_writes_new_kv_once(
     run; HEAD_ALONG_SUBLANE pages keep the write op and a plain cache pass."""
     cache_writes, kv_writes = [], []
 
-    def build_op(_name, fn):
+    def build_op(_name, fn, raw_lse=False):
         def kernel(_cache, query, *args):
             if fn.keywords["attention_scope"] == AttentionScope.CACHE_ONLY:
                 cache_writes.append(fn.keywords["writes_new_kv"])
-            return torch.zeros_like(query), torch.zeros(query.shape[:2])
+            return _pass_outputs(query, raw_lse)
 
         return kernel
 
@@ -294,7 +298,7 @@ def test_remote_dma_forward_writes_new_kv_once(
     monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
     ops = cp_attention.DcpRemoteDmaOps(
         gather_heads=lambda q, n: torch.cat([q, q], dim=1),
-        exchange_merge=lambda out, lse, query, *a: torch.zeros_like(query),
+        exchange_merge=lambda out, lse, reached, query, *a: torch.zeros_like(query),
         write_kv=lambda *a: kv_writes.append(a),
         attn=cp_attention.NewTokenAttention(sm_scale=0.0625),
     )
@@ -378,16 +382,30 @@ def test_remote_dma_dcp_draft_knob_leaves_the_backbone_alone(monkeypatch, draft_
 
     assert use("backbone") is True
     assert use("eagle_head") is draft_knob
+    # The merge reads 16-bit LSE rows: an f32 attention keeps XLA's collectives.
+    monkeypatch.setattr(cp_attention.vllm_compilation_backends, "model_tag", "backbone")
+    assert not cp_attention._use_remote_dma_dcp(
+        64, 16, (1, 1, 1, 1), KVLayout.SEQ_ALONG_LANE, 8, query_itemsize=4
+    )
+
+
+def _pass_outputs(query, raw_lse, used=0):
+    """A DCP RPA pass's outputs: (output, lse [T, H]), or with raw_lse
+    (output, LSE rows [T, H, 128], reached [T]) as the merge takes them."""
+    if not raw_lse:
+        return query + used, torch.zeros(query.shape[:2]) + used
+    lse_rows = torch.zeros(*query.shape[:2], 128) + used
+    return query + used, lse_rows, torch.ones(query.shape[0], dtype=torch.int32)
 
 
 def _remote_dma_forward(monkeypatch, layout, events):
     """forward_with_dcp on the remote-DMA path with its ops recorded in
     `events`: a step of 3 valid tokens padded to 8."""
 
-    def build_op(_name, fn):
+    def build_op(_name, fn, raw_lse=False):
         def kernel(_cache, query, *args):
             events.append(("cache", fn.keywords["writes_new_kv"]))
-            return torch.zeros_like(query), torch.zeros(query.shape[:2])
+            return _pass_outputs(query, raw_lse)
 
         return kernel
 
@@ -395,7 +413,8 @@ def _remote_dma_forward(monkeypatch, layout, events):
         events.append(("gather", int(rows.item())))
         return torch.cat([q, q], dim=1)
 
-    def exchange_merge(out, lse, query, key, value, num_valid, *a):
+    def exchange_merge(out, lse, reached, query, key, value, num_valid, *a):
+        assert lse.shape == (*out.shape[:2], 128) and reached.shape == out.shape[:1]
         events.append(("merge", int(num_valid.item())))
         return torch.zeros_like(query)
 
@@ -480,11 +499,10 @@ def _first_uses(model_tag, remote_dma, monkeypatch):
     monkeypatch.setattr(cp_attention.vllm_compilation_backends, "model_tag", model_tag)
     monkeypatch.setattr(cp_attention, "_use_remote_dma_dcp", lambda *a: remote_dma)
 
-    def build_op(_name, fn):
+    def build_op(_name, fn, raw_lse=False):
         def kernel(*args):
             used = _uses([a for a in args if isinstance(a, torch.Tensor)])
-            query = args[1]
-            return query + used, torch.zeros(query.shape[:2]) + used
+            return _pass_outputs(args[1], raw_lse, used)
 
         return kernel
 
@@ -499,7 +517,9 @@ def _first_uses(model_tag, remote_dma, monkeypatch):
     )
     ops = cp_attention.DcpRemoteDmaOps(
         gather_heads=lambda q, rows: torch.cat([q, q], dim=1) + _uses([q, rows]),
-        exchange_merge=lambda out, lse, query, *a: query + _uses([out, query, *a]),
+        exchange_merge=lambda out, lse, reached, query, *a: (
+            query + _uses([out, query, *a])
+        ),
         write_kv=lambda kv_cache, *a: kv_cache.add_(_uses([kv_cache, *a])),
         attn=cp_attention.NewTokenAttention(sm_scale=0.0625),
     )
