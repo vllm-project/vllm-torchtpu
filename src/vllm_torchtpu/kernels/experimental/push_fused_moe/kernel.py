@@ -1163,15 +1163,24 @@ def _build_push_moe_kernel(
                 mirror sublanes -- because that is what the next tile in this
                 out_vm slot has to wait for before it may overwrite it.
 
-                Every offset here is the one the two-hop path would have
-                used: a commit wrote the tile's intersection with run (e, d)
-                at `contrib_off + (lo - run_start)` and the push read the
-                run's true rows back from `contrib_off`, so the tile's own
-                share of that run starts `lo - run_start` blocks into it.
+                The issue is serial scalar work between two FFNs and costs
+                about its scalar op count. An expert held in one tile -- most
+                decode visits -- contains each of its runs whole, so its
+                intersections are the run tables themselves and the copies go
+                out without the clipping arithmetic a partial tile needs.
                 """
-                rows_out = jnp.int32(0)
-                subs_out = jnp.int32(0)
-                for d in range(ep):
+
+                def clipped_run(d):
+                    """Run (e, d)'s intersection with this tile: (overlap
+                    blocks, true rows, source row, destination row,
+                    destination mirror sublane).
+
+                    Every offset is the one the two-hop path would have used:
+                    a commit wrote the tile's intersection with run (e, d) at
+                    `contrib_off + (lo - run_start)` and the push read the
+                    run's true rows back from `contrib_off`, so the tile's own
+                    share of that run starts `lo - run_start` blocks into it.
+                    """
                     run_start = commit_start_sm[e, d]
                     run_len = commit_len_sm[e, d]
                     lo = jnp.maximum(run_start, tile_block_base)
@@ -1187,75 +1196,115 @@ def _build_push_moe_kernel(
                     true_here = jnp.clip(
                         true_rows_sm[e, d] - into_run, 0, overlap * ROWBLK
                     )
-                    is_me = jnp.int32(d) == me
+                    return (
+                        overlap,
+                        true_here,
+                        (lo - tile_block_base) * ROWBLK,
+                        push_dst_sm[e, d] * ROWBLK + into_run,
+                        mirror_sublane(d, run_start),
+                    )
 
-                    @pl.when(overlap > 0)
-                    def _(
-                        lo=lo,
-                        into_run=into_run,
-                        overlap=overlap,
-                        true_here=true_here,
-                        is_me=is_me,
-                        run_start=run_start,
-                        slot=slot,
-                        d=d,
-                    ):
-                        src_row = (lo - tile_block_base) * ROWBLK
-                        dst_row = push_dst_sm[e, d] * ROWBLK + into_run
-                        # One sublane per tile a run spans, at the destination
-                        # base that run's own arrival rows give it.
-                        dst_sub = (
-                            jnp.right_shift(push_dst_sm[e, d], tile_block_shift)
-                            + 2 * (me * g_local + e)
-                            + t
-                            - jnp.right_shift(run_start, tile_block_shift)
+                def whole_run(d):
+                    """clipped_run for tile 0 of an expert it holds whole:
+                    the run itself, starting at its own slab block."""
+                    run_start = commit_start_sm[e, d]
+                    return (
+                        commit_len_sm[e, d],
+                        true_rows_sm[e, d],
+                        run_start * ROWBLK,
+                        push_dst_sm[e, d] * ROWBLK,
+                        mirror_sublane(d, run_start),
+                    )
+
+                def mirror_sublane(d, run_start):
+                    """One sublane per tile a run spans, at the destination
+                    base that run's own arrival rows give it."""
+                    return (
+                        jnp.right_shift(push_dst_sm[e, d], tile_block_shift)
+                        + 2 * (me * g_local + e)
+                        + t
+                        - jnp.right_shift(run_start, tile_block_shift)
+                    )
+
+                def ship(run):
+                    """Issue every destination's share; (rows, sublanes)."""
+                    rows_out = jnp.int32(0)
+                    subs_out = jnp.int32(0)
+                    for d in range(ep):
+                        overlap, true_here, src_row, dst_row, dst_sub = run(d)
+                        is_me = jnp.int32(d) == me
+                        ship_run(
+                            slot,
+                            d,
+                            is_me,
+                            overlap,
+                            true_here,
+                            src_row,
+                            dst_row,
+                            dst_sub,
                         )
+                        rows_out = rows_out + jnp.where(
+                            is_me, overlap * ROWBLK, true_here
+                        )
+                        subs_out = subs_out + jnp.where(overlap > 0, 1, 0)
+                    return rows_out, subs_out
 
-                        @pl.when(_and_nonempty(jnp.logical_not(is_me), true_here))
-                        def _():
-                            pltpu.make_async_remote_copy(
-                                src_ref=out_vm.at[slot, pl.ds(src_row, true_here)],
-                                dst_ref=recv_hbm.at[pl.ds(dst_row, true_here)],
-                                send_sem=send_sems.at[slot],
-                                recv_sem=recv_sem,
-                                device_id=(jnp.int32(d),),
-                                device_id_type=pl.DeviceIdType.MESH,
-                            ).start()
+                # whole_run relies on the run tables' layout: an expert's
+                # (e, d) runs tile its slab contiguously from block 0, so
+                # expert_rows is their aligned sum, and an empty run has zero
+                # true rows (the same layout commit_tile relies on).
+                return lax.cond(
+                    jnp.logical_and(t == 0, expert_rows_sm[e] <= tile_m),
+                    lambda: ship(whole_run),
+                    lambda: ship(clipped_run),
+                )
 
-                        # The own-destination run needs no fabric, and it moves
-                        # the ALIGNED region the two-hop path moved: its trailing
-                        # padding rows are never read, but leaving them out would
-                        # change bytes the arrival buffer already holds.
-                        @pl.when(is_me)
-                        def _():
-                            pltpu.make_async_copy(
-                                out_vm.at[slot, pl.ds(src_row, overlap * ROWBLK)],
-                                recv_hbm.at[pl.ds(dst_row, overlap * ROWBLK)],
-                                send_sems.at[slot],
-                            ).start()
+            def ship_run(slot, d, is_me, overlap, true_here, src_row, dst_row, dst_sub):
+                """Issue destination d's share of a staged tile (static d)."""
 
-                        @pl.when(jnp.logical_not(is_me))
-                        def _():
-                            pltpu.make_async_remote_copy(
-                                src_ref=oscl_vm.at[slot],
-                                dst_ref=rscl_hbm.at[pl.ds(dst_sub, 1)],
-                                send_sem=send_scl_sems.at[slot],
-                                recv_sem=recv_scl_sem,
-                                device_id=(jnp.int32(d),),
-                                device_id_type=pl.DeviceIdType.MESH,
-                            ).start()
+                @pl.when(overlap > 0)
+                def _():
+                    @pl.when(_and_nonempty(jnp.logical_not(is_me), true_here))
+                    def _():
+                        pltpu.make_async_remote_copy(
+                            src_ref=out_vm.at[slot, pl.ds(src_row, true_here)],
+                            dst_ref=recv_hbm.at[pl.ds(dst_row, true_here)],
+                            send_sem=send_sems.at[slot],
+                            recv_sem=recv_sem,
+                            device_id=(jnp.int32(d),),
+                            device_id_type=pl.DeviceIdType.MESH,
+                        ).start()
 
-                        @pl.when(is_me)
-                        def _():
-                            pltpu.make_async_copy(
-                                oscl_vm.at[slot],
-                                rscl_hbm.at[pl.ds(dst_sub, 1)],
-                                send_scl_sems.at[slot],
-                            ).start()
+                    # The own-destination run needs no fabric, and it moves
+                    # the ALIGNED region the two-hop path moved: its trailing
+                    # padding rows are never read, but leaving them out would
+                    # change bytes the arrival buffer already holds.
+                    @pl.when(is_me)
+                    def _():
+                        pltpu.make_async_copy(
+                            out_vm.at[slot, pl.ds(src_row, overlap * ROWBLK)],
+                            recv_hbm.at[pl.ds(dst_row, overlap * ROWBLK)],
+                            send_sems.at[slot],
+                        ).start()
 
-                    rows_out = rows_out + jnp.where(is_me, overlap * ROWBLK, true_here)
-                    subs_out = subs_out + jnp.where(overlap > 0, 1, 0)
-                return rows_out, subs_out
+                    @pl.when(jnp.logical_not(is_me))
+                    def _():
+                        pltpu.make_async_remote_copy(
+                            src_ref=oscl_vm.at[slot],
+                            dst_ref=rscl_hbm.at[pl.ds(dst_sub, 1)],
+                            send_sem=send_scl_sems.at[slot],
+                            recv_sem=recv_scl_sem,
+                            device_id=(jnp.int32(d),),
+                            device_id_type=pl.DeviceIdType.MESH,
+                        ).start()
+
+                    @pl.when(is_me)
+                    def _():
+                        pltpu.make_async_copy(
+                            oscl_vm.at[slot],
+                            rscl_hbm.at[pl.ds(dst_sub, 1)],
+                            send_scl_sems.at[slot],
+                        ).start()
 
             def tile_body(t, carried):
                 """Compute tile t, stage it for the wire and ship it."""
