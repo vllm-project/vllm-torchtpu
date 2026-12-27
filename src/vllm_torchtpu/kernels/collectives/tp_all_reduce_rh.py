@@ -926,7 +926,6 @@ def q_vmem_bytes(m: int, h: int, q_ag: bool, epi: str | None = None,
     if k_in:  # heads, e4m3 weight, column scales, one block's widened weight + dot
         total += m * k_in * 2 + k_in * h + 16 * h * 2
         total += 2 * (k_in * PROJ_COLS * 2 + m * PROJ_COLS * 4)
-    total += 4 * m * w * 2  # stage-1 receive slots
     qb = m * w + -(-qscale_rows(m) // 8) * 8 * w * 4  # int8 chunk + scale tiles
     total += 4 * qb + 2 * m * w * 4  # s2 src/in, s2 keep (f32)
     total += 2 * qb + m * w * 4  # s3 src/in, s3 keep
@@ -1039,7 +1038,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             res_ref, w_ref, n_out, r_out, y_ref, acc, *refs = refs
         else:
             y_ref, *refs = refs
-        (s1_in, s2_src_q, s2_src_s, s2_keep, s2_in_q, s2_in_s, s3_src_q, s3_src_s,
+        (s2_src_q, s2_src_s, s2_keep, s2_in_q, s2_in_s, s3_src_q, s3_src_s,
          s3_keep, s3_in_q, s3_in_s, *rest) = refs
         if q_ag:
             red_q, red_s, agq, ags, *sems = rest
@@ -1181,10 +1180,12 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                 project(tab_ref[ORDER + i, me])
             pl.semaphore_wait(barrier, 3)
         sends = []
+        # Stage 1 lands in the sibling's y, in the columns of the chunk: they
+        # take the chunk's final value only after the reduce-scatter.
         for i in range(4):
             k = tab_ref[SIBORDER + i, me]
             for p in range(parts):
-                sends.append(remote(col(xs_ref, k, p), part(s1_in.at[lax.rem(k, 4)], p),
+                sends.append(remote(col(xs_ref, k, p), col(y_ref, k, p),
                                     s1_send.at[i, p], s1_recv.at[lax.rem(k, 4), p], sib))
         if epi is not None:
             # This core's half, then the sibling's, behind the stage-1 sends.
@@ -1198,10 +1199,9 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             k = tab_ref[ORDER + i, me]
             j = lax.rem(k, 4)
             for p in range(parts):
-                wait(part(s1_in.at[j], p), s1_recv.at[j, p])
+                wait(col(y_ref, k, p), s1_recv.at[j, p])
                 c = pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)
-                v = (xs_ref[:, c].astype(F32)
-                     + s1_in[j, :, pl.ds(p * wp, wp)].astype(F32))
+                v = xs_ref[:, c].astype(F32) + y_ref[:, c].astype(F32)
                 if i < 2:
                     put_q(v, s2_src_q.at[i], s2_src_s.at[i], p)
                     s = lax.rem(k, 2)
@@ -1342,7 +1342,6 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     I8 = FP8 if wire == "e4m3" else jnp.int8  # the payload dtype
     scratch = [
-        pltpu.VMEM((4, m, w), BF16),  # s1_in
         pltpu.VMEM((2, m, w), I8), pltpu.VMEM((2, S, w), F32),  # s2_src
         pltpu.VMEM((2, m, w), F32),  # s2_keep
         pltpu.VMEM((2, m, w), I8), pltpu.VMEM((2, S, w), F32),  # s2_in
