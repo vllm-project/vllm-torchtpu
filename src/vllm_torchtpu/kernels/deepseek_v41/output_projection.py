@@ -818,7 +818,7 @@ def _pair_body(
     sa,  # HBM [1, 8192] f32
     wb,  # HBM [8192, 5120] fp8
     sb,  # HBM [5120] f32
-    out,  # HBM [S, 5120] bf16: this core's rows in a slot of S >= T rows
+    out,  # VMEM [S, 5120] bf16: this core's rows in a slot of S >= T rows
     # VMEM scratch. Rows are both cores' slots (2S, QUANT_ROWS tiles), half
     # h's at rows h * S, in the same place on both cores; rows past T stay
     # zero.
@@ -1175,13 +1175,15 @@ def fused_output_projection_pair(
     )
     return pl.pallas_call(
         functools.partial(_pair_kernel, staged=staged, pairs=pairs),
-        out_shape=jax.ShapeDtypeStruct((slot, n), x.dtype),
+        # The output stays in VMEM, where the next mHC seam reads it in place;
+        # left to XLA, it goes to HBM and is copied back in first.
+        out_shape=pltpu.VMEM((slot, n), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=[pl.BlockSpec(memory_space=hbm)]
             + [pl.BlockSpec(memory_space=pltpu.VMEM)] * len(head_args)
             + [pl.BlockSpec(memory_space=hbm)] * (len(inputs) - 1),
-            out_specs=pl.BlockSpec(memory_space=hbm),
+            out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
             scratch_shapes=scratch,
             grid=(),
         ),
