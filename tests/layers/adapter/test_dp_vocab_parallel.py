@@ -726,7 +726,8 @@ def test_resolve_dp_vocab_sample_owner_uniform_across_ep_ranks_with_added_vocab(
             self.lm_head = head
             self.logits_processor = processor
 
-    # 1. No added vocab: every EP rank uniformly admits.
+    # 1. No added vocab: every EP rank uniformly admits and registers its
+    #    non-persistent logical ep_rank buffer on CPU as well as TPU.
     heads_clean = _build(ParallelLMHead, ranks, torch.randn(VOCAB, HIDDEN))
     proc_clean = dp_vocab_parallel.TpuLogitsProcessor(VOCAB)
     admitted = [
@@ -735,6 +736,12 @@ def test_resolve_dp_vocab_sample_owner_uniform_across_ep_ranks_with_added_vocab(
         for h in heads_clean
     ]
     assert admitted == [True] * len(ranks)
+    for r, h in zip(ranks, heads_clean):
+        buf = getattr(h, dp_vocab_parallel._EP_RANK_BUFFER_ATTR, None)
+        assert isinstance(buf, torch.Tensor)
+        assert buf.dtype == torch.int32
+        assert int(buf.item()) == r.ep.rank_in_group
+        assert dp_vocab_parallel._EP_RANK_BUFFER_ATTR in h._non_persistent_buffers_set
 
     # 2. Small added_vocab (4 tokens, padded to 64 across 8 EP ranks -> only
     #    a subset of ranks see rank-local num_added_elements > 0).
@@ -762,6 +769,8 @@ def test_resolve_dp_vocab_sample_owner_uniform_across_ep_ranks_with_added_vocab(
         for h in heads_added
     ]
     assert admitted_added == [False] * len(ranks)
+    for h in heads_added:
+        assert not hasattr(h, dp_vocab_parallel._EP_RANK_BUFFER_ATTR)
 
     # Even if processor.vocab_size == org_vocab_size, head mismatch still rejects
     # uniformly across all EP ranks.
@@ -774,8 +783,9 @@ def test_resolve_dp_vocab_sample_owner_uniform_across_ep_ranks_with_added_vocab(
 
 
 def test_dp_vocab_sample_armed_op_validated_by_shape_signature():
-    """P2-2 regression: armed jax_op is bound to the lm_head instance and
-    re-checked against (dp_size, tp_size, vocab_size, shard_vocab, kc)."""
+    """Armed jax_op is bound to the lm_head instance, re-checked against
+    (dp_size, tp_size, vocab_size, shard_vocab), and requires the registered
+    logical ep_rank buffer (including on empty trailing shards)."""
     dp = SimpleNamespace(world_size=1, all_gather=lambda x, dim=0: x)
     tp = SimpleNamespace(world_size=1)
     group = SimpleNamespace(world_size=1)
@@ -784,7 +794,11 @@ def test_dp_vocab_sample_armed_op_validated_by_shape_signature():
     head = ParallelLMHead(VOCAB, HIDDEN, params_dtype=torch.float32, disable_tp=True)
     setattr(head, dp_vocab_parallel.DP_VOCAB_ATTR, True)
     head.parallel_group = group
-    head.register_buffer("org_vocab_start_index", torch.tensor(0, dtype=torch.int32))
+    # Simulate an empty trailing shard (vocab_start == vocab_end == VOCAB)
+    # where vocab_start // shard_vocab would produce the wrong ep_rank.
+    head.register_buffer(
+        "org_vocab_start_index", torch.tensor(VOCAB, dtype=torch.int32)
+    )
     head.register_buffer("org_vocab_end_index", torch.tensor(VOCAB, dtype=torch.int32))
     owner = SimpleNamespace(lm_head=head, logits_processor=processor)
 
@@ -796,7 +810,7 @@ def test_dp_vocab_sample_armed_op_validated_by_shape_signature():
     def fake_op(name):
         def _run(*args):
             (stale_calls if name == "stale" else fresh_calls).append(args)
-            rows = args[4].shape[1]
+            rows = args[1].shape[1]
             return (
                 torch.zeros((1, rows), dtype=torch.int32),
                 torch.zeros((1, rows), dtype=torch.float32),
@@ -810,7 +824,7 @@ def test_dp_vocab_sample_armed_op_validated_by_shape_signature():
     setattr(
         head,
         dp_vocab_parallel._DP_VOCAB_SAMPLE_OP_ATTR,
-        ((1, 1, VOCAB, 999, 16), fake_op("stale")),
+        ((1, 1, VOCAB, 999), fake_op("stale")),
     )
 
     class _TpuLikeTensor:
@@ -825,6 +839,37 @@ def test_dp_vocab_sample_armed_op_validated_by_shape_signature():
             return self._t.reshape(*s)
 
     local = _TpuLikeTensor(torch.zeros((2, 32), dtype=torch.float32))
+    temps_in = torch.tensor([0.7, 1.0], dtype=torch.float32)
+    topk_in = torch.tensor([20, -1], dtype=torch.int32)
+    topp_in = torch.tensor([0.9, 0.95], dtype=torch.float32)
+    drafts_in = torch.tensor([5, -1], dtype=torch.int32)
+    seed_in = torch.tensor([111, 222], dtype=torch.int32)
+
+    # Missing _EP_RANK_BUFFER_ATTR must raise rather than silently computing
+    # a wrong rank from vocab_start // shard_vocab on empty trailing shards.
+    with (
+        patch.object(dp_vocab_parallel, "_groups", return_value=(dp, tp)),
+        patch.object(processor, "_apply_head", return_value=local),
+        patch.object(
+            dp_vocab_parallel, "_dp_vocab_sample_jax_op", return_value=fake_op("fresh")
+        ),
+        pytest.raises(RuntimeError, match="resolve_dp_vocab_sample_owner"),
+    ):
+        dp_vocab_parallel.dp_vocab_sample(
+            owner,
+            torch.zeros((2, HIDDEN)),
+            temps_in,
+            topk_in,
+            topp_in,
+            drafts_in,
+            seed_in,
+        )
+
+    head.register_buffer(
+        dp_vocab_parallel._EP_RANK_BUFFER_ATTR,
+        torch.tensor(7, dtype=torch.int32),
+        persistent=False,
+    )
     with (
         patch.object(dp_vocab_parallel, "_groups", return_value=(dp, tp)),
         patch.object(processor, "_apply_head", return_value=local),
@@ -835,21 +880,33 @@ def test_dp_vocab_sample_armed_op_validated_by_shape_signature():
         dp_vocab_parallel.dp_vocab_sample(
             owner,
             torch.zeros((2, HIDDEN)),
-            torch.ones(2),
-            torch.zeros(2, dtype=torch.int32),
-            torch.ones(2),
-            torch.full((2,), -1, dtype=torch.int32),
-            torch.zeros(2, dtype=torch.int32),
+            temps_in,
+            topk_in,
+            topp_in,
+            drafts_in,
+            seed_in,
         )
     assert len(stale_calls) == 0
     assert len(fresh_calls) == 1
-    build_op.assert_called_once_with(1, 1, VOCAB, 32, 32)
+    build_op.assert_called_once_with(1, 1, VOCAB, 32)
+    # Verify packed [1, R, 6] all_meta and logical ep_rank=7 operand.
+    packed_meta = fresh_calls[0][1][0]
+    assert packed_meta.shape == (2, 6)
+    torch.testing.assert_close(packed_meta[:, 0].view(torch.float32), temps_in)
+    torch.testing.assert_close(packed_meta[:, 1], topk_in)
+    torch.testing.assert_close(packed_meta[:, 2].view(torch.float32), topp_in)
+    torch.testing.assert_close(packed_meta[:, 3], drafts_in)
+    assert packed_meta[:, 4].tolist() == [111, 111]
+    assert packed_meta[:, 5].tolist() == [222, 222]
+    ep_rank_arg = fresh_calls[0][4]
+    assert ep_rank_arg.dtype == torch.int32
+    assert ep_rank_arg.tolist() == [7]
 
     # Now arm with matching signature and confirm cached op is reused directly.
     setattr(
         head,
         dp_vocab_parallel._DP_VOCAB_SAMPLE_OP_ATTR,
-        ((1, 1, VOCAB, 32, 32), fake_op("stale")),
+        ((1, 1, VOCAB, 32), fake_op("stale")),
     )
     with (
         patch.object(dp_vocab_parallel, "_groups", return_value=(dp, tp)),
@@ -859,11 +916,11 @@ def test_dp_vocab_sample_armed_op_validated_by_shape_signature():
         dp_vocab_parallel.dp_vocab_sample(
             owner,
             torch.zeros((2, HIDDEN)),
-            torch.ones(2),
-            torch.zeros(2, dtype=torch.int32),
-            torch.ones(2),
-            torch.full((2,), -1, dtype=torch.int32),
-            torch.zeros(2, dtype=torch.int32),
+            temps_in,
+            topk_in,
+            topp_in,
+            drafts_in,
+            seed_in,
         )
     assert len(stale_calls) == 1
     build_op2.assert_not_called()
