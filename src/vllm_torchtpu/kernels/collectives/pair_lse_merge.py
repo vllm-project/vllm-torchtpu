@@ -26,6 +26,7 @@ peer (pairs disjoint). `exchange_xla` is the same merge on a collective-permute
 for shapes the kernel does not take.
 """
 
+import dataclasses
 import functools
 from typing import Any
 
@@ -213,8 +214,21 @@ def _rows_to_column(row, rows: int):
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class BlockParts:
+    """`exchange_block`'s body for a kernel to run: ``kern(meta_ref, out_ref,
+    lse_ref, q_ref, k_ref, v_ref, o_ref, *scratch)`` with the operands of
+    `_call_block`'s kernel. ``r_out`` / ``r_lse`` of ``scratch`` are the peer's
+    remote-copy targets: the kernel runs on both ranks of the pair, with this
+    scratch at the same place."""
+
+    kern: Any
+    scratch: tuple
+    vmem_limit: int
+
+
 @functools.cache
-def _call_block(
+def block_parts(
     shape: tuple[int, int, int],
     dtype,
     num_reqs: int,
@@ -224,8 +238,11 @@ def _call_block(
     k_scale: float | None,
     v_scale: float | None,
     cache_dtype,
-    interpret: Any = False,
-):
+    barrier: bool = True,
+) -> BlockParts:
+    """`_call_block`'s kernel body and scratch. ``barrier=False`` leaves out
+    its barrier round for a kernel that has met its peer in the call already
+    (the peer's scratch is live)."""
     t, two_h, d = shape
     heads = two_h // 2
     rows = q_block * two_h
@@ -255,9 +272,10 @@ def _call_block(
             lse_me[pl.ds(valid_rows, t - valid_rows)] = jnp.full(
                 (t - valid_rows, two_h, 1), -jnp.inf, F32
             )
-        barrier = pltpu.get_barrier_semaphore()
-        pl.semaphore_signal(barrier, inc=1, device_id=(peer,), device_id_type=_MESH)
-        pl.semaphore_wait(barrier, 1)
+        if barrier:
+            sem = pltpu.get_barrier_semaphore()
+            pl.semaphore_signal(sem, inc=1, device_id=(peer,), device_id_type=_MESH)
+            pl.semaphore_wait(sem, 1)
         copies = [
             pltpu.make_async_remote_copy(
                 src,
@@ -301,25 +319,46 @@ def _call_block(
         for copy in copies:
             copy.wait_send()
 
+    scratch = (
+        pltpu.VMEM((t, two_h, 1), F32),
+        pltpu.VMEM(shape, dtype),
+        pltpu.VMEM((t, two_h, 1), F32),
+        pltpu.SemaphoreType.DMA((2,)),
+        pltpu.SemaphoreType.DMA((2,)),
+    )
+    return BlockParts(kernel, scratch, _block_vmem_limit(partial_bytes))
+
+
+@functools.cache
+def _call_block(
+    shape: tuple[int, int, int],
+    dtype,
+    num_reqs: int,
+    q_block: int,
+    sm_scale: float,
+    causal: bool,
+    k_scale: float | None,
+    v_scale: float | None,
+    cache_dtype,
+    interpret: Any = False,
+):
+    t, two_h, d = shape
+    parts = block_parts(
+        shape, dtype, num_reqs, q_block, sm_scale, causal, k_scale, v_scale, cache_dtype
+    )
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(
-        kernel,
-        out_shape=jax.ShapeDtypeStruct((t, heads, d), dtype),
+        parts.kern,
+        out_shape=jax.ShapeDtypeStruct((t, two_h // 2, d), dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=[vmem] * 5,
             out_specs=vmem,
-            scratch_shapes=[
-                pltpu.VMEM((t, two_h, 1), F32),
-                pltpu.VMEM(shape, dtype),
-                pltpu.VMEM((t, two_h, 1), F32),
-                pltpu.SemaphoreType.DMA((2,)),
-                pltpu.SemaphoreType.DMA((2,)),
-            ],
+            scratch_shapes=list(parts.scratch),
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
-            vmem_limit_bytes=_block_vmem_limit(partial_bytes),
+            vmem_limit_bytes=parts.vmem_limit,
         ),
         interpret=interpret,
         name=f"pair_lse_merge_block-t_{t}-h_{two_h}-d_{d}",
