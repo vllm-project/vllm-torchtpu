@@ -1062,11 +1062,14 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
             # projection call would.
             wq_copy = pltpu.make_async_copy(wq_hbm, wq_ref, wq_sem)
             wq_copy.start()
+        # Weighted entry barrier as in `_rh_stages`: each partner is waited for
+        # right before the first write to it, so stage 1 runs over d2d while
+        # p2's and p3's signals are still crossing ICI.
         barrier = pltpu.get_barrier_semaphore()
-        for d in (sib, p2, p3):
-            pl.semaphore_signal(barrier, inc=1, device_id=(d,), device_id_type=_MESH)
+        for d, inc in ((sib, _SIB_SIGNAL), (p2, _P2_SIGNAL), (p3, _P3_SIGNAL)):
+            pl.semaphore_signal(barrier, inc=inc, device_id=(d,), device_id_type=_MESH)
         if not k_in:
-            pl.semaphore_wait(barrier, 3)
+            pl.semaphore_wait(barrier, _SIB_SIGNAL)
 
         def col(ref, k, p):
             return ref.at[:, pl.ds(pl.multiple_of(k * w + p * wp, wp), wp)]
@@ -1191,7 +1194,7 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                 project(tab_ref[SIBORDER + i, me])
             for i in range(4):
                 project(tab_ref[ORDER + i, me])
-            pl.semaphore_wait(barrier, 3)
+            pl.semaphore_wait(barrier, _SIB_SIGNAL)
         sends = []
         # Stage 1 lands in the sibling's y, in the columns of the chunk: they
         # take the chunk's final value only after the reduce-scatter.
@@ -1217,6 +1220,8 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                 v = xs_ref[:, c].astype(F32) + y_ref[:, c].astype(F32)
                 if i < 2:
                     put_q(v, s2_src_q.at[i], s2_src_s.at[i], p)
+                    if i == 0 and p == 0:
+                        pl.semaphore_wait(barrier, _P2_SIGNAL)
                     s = lax.rem(k, 2)
                     sends.append(remote(part(s2_src_q.at[i], p), part(s2_in_q.at[s], p),
                                         s2_send.at[i, 0, p], s2_recv.at[s, 0, p], p2))
@@ -1233,6 +1238,8 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
                      + get_q(s2_in_q.at[s], s2_in_s.at[s], p))
                 if idx == 0:
                     put_q(v, s3_src_q, s3_src_s, p)
+                    if p == 0:
+                        pl.semaphore_wait(barrier, _P3_SIGNAL)
                     sends.append(remote(part(s3_src_q, p), part(s3_in_q, p),
                                         s3_send.at[0, p], s3_recv.at[0, p], p3))
                     sends.append(remote(part(s3_src_s, p), part(s3_in_s, p),
