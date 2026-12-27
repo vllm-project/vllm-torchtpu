@@ -1236,16 +1236,20 @@ def run_jax_gdn_block_pooled_local(
     same layout) ``mixed_qkvzba`` is the projection's input instead, and the
     projection runs in the kernel where it can
     (``in_proj_prologue_supported``), else as gmm_v2 before the block: the
-    same arithmetic either way.
+    same arithmetic either way. An int8 input is bf16 rows quantized and
+    packed for that gmm_v2 (``linear_common.PACKED_BLOCK_FP8``), which it
+    reads in place.
     """
     num_tokens = mixed_qkvzba.shape[0]
     qkv_size = 2 * n_kq * d_k + n_v * d_v
     z_end = qkv_size + n_v * d_v
     width = mixed_qkvzba.shape[1] if in_proj_weight is None else in_proj_weight.shape[1]
+    packed_input = in_proj_weight is not None and mixed_qkvzba.dtype == jnp.int8
+    act_dtype = jnp.bfloat16 if packed_input else mixed_qkvzba.dtype
     launch = gdn_block_launch(
         num_tokens,
         width,
-        mixed_qkvzba.dtype,
+        act_dtype,
         n_kq=n_kq,
         n_v=n_v,
         d_k=d_k,
@@ -1260,6 +1264,7 @@ def run_jax_gdn_block_pooled_local(
     )
     fused_in_proj = (
         in_proj_weight is not None
+        and not packed_input
         and launch.single_launch
         and gdn_v3_wrapper.in_proj_prologue_supported(
             num_tokens, *in_proj_weight.shape, mixed_qkvzba.dtype
@@ -1326,16 +1331,19 @@ def run_jax_gdn_block_pooled_local(
 
 
 def _block_fp8_matmul(x: jnp.ndarray, weight: jnp.ndarray, scale: jnp.ndarray):
-    """quantized_matmul's blockwise path (linear_common._quantized_matmul_jax)."""
+    """quantized_matmul's blockwise path (linear_common._quantized_matmul_jax),
+    or its packed-rows path for an int8 x (_packed_block_fp8_matmul_jax)."""
+    packed = x.dtype == jnp.int8
     return gmm_v2(
         lhs=x,
         rhs=weight[None],
         group_sizes=jnp.array([x.shape[0]], dtype=jnp.int32),
         rhs_scale=scale,
         group_offset=jnp.array([0], dtype=jnp.int32),
-        preferred_element_type=x.dtype,
+        preferred_element_type=jnp.bfloat16 if packed else x.dtype,
         maybe_quantize_lhs=True,
         zero_initialize=True,
+        lhs_packed_dtype=jnp.bfloat16 if packed else None,
     )
 
 

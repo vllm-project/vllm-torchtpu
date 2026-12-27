@@ -26,6 +26,7 @@ from torch.tpu import pallas
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
@@ -66,6 +67,8 @@ from vllm_torchtpu.layers.adapter.gdn_linear import (
 from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
     WEIGHT_FLIPPED_ATTR,
+    mark_packed_block_fp8,
+    packed_block_fp8_rows,
 )
 from vllm_torchtpu.layers.core.gdn_attention import (
     run_jax_gdn_attention,
@@ -401,6 +404,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
     gdn_block_pooled_op: Callable[..., torch.Tensor] | None = None
     # gdn_block_pooled_op ending in out_proj's matmul (`_out_proj_operands`).
     gdn_block_out_proj_op: Callable[..., torch.Tensor] | None = None
+    # gdn_block_out_proj_op taking in_proj's input as packed rows
+    # (`linear_common.PACKED_BLOCK_FP8`).
+    gdn_block_out_proj_packed_op: Callable[..., torch.Tensor] | None = None
     # in_proj_qkvz's quant method is the FP8 linear (read while tracing).
     _in_proj_fp8_method: bool = False
 
@@ -609,6 +615,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                     block_major=self._bm_kernel,
                     out_size=self.out_proj.output_size_per_partition,
                 )
+                self.gdn_block_out_proj_packed_op = self._build_pooled_gdn_block_op(
+                    block_major=self._bm_kernel,
+                    out_size=self.out_proj.output_size_per_partition,
+                    packed_input=True,
+                )
 
     def _norm_is_silu_gated(self) -> bool:
         """Whether self.norm is the per-head silu-gated RMSNorm that
@@ -678,6 +689,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         qkvz.weight_scale.data = fresh_buffer(scale)
         if device.type == "tpu":
             synchronize_tensors([qkvz.weight, qkvz.weight_scale])
+        mark_packed_block_fp8(qkvz)
         self._fused_ba_cols = n_ba
 
     def get_state_shape(
@@ -953,14 +965,19 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         )
 
     def _build_pooled_gdn_block_op(
-        self, *, block_major: bool = False, out_size: int | None = None
+        self,
+        *,
+        block_major: bool = False,
+        out_size: int | None = None,
+        packed_input: bool = False,
     ):
         """The pooled GDN op from the fused projection output to out_proj's
         operand (`run_jax_gdn_block_pooled`): split, kernel and gated norm.
         With `out_size`, the op also takes out_proj's FP8 weight and scale
         and returns its unreduced `[num_tokens, out_size]` product; then it
         may also take the fused in_proj's weight and scale, and its first
-        operand is in_proj's input (`_in_proj_operands`)."""
+        operand is in_proj's input (`_in_proj_operands`), with `packed_input`
+        as `linear_common.PACKED_BLOCK_FP8` rows."""
         vllm_context = get_vllm_model_wrapper_context()
         local_num_v_heads = self.num_v_heads // self.tp_size
         vllm_config = cast(VllmConfig, vllm_context.vllm_config)
@@ -1033,8 +1050,12 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             return new_pool, output
 
         op_prefix = "gdn_block_pooled_bm" if block_major else "gdn_block_pooled"
+        if out_size is not None:
+            op_prefix += "_out_proj"
+        if packed_input:
+            op_prefix += "_packed"
         return get_shared_mamba_jax_op(
-            op_prefix if out_size is None else f"{op_prefix}_out_proj",
+            op_prefix,
             (
                 id(mesh),
                 id(vllm_config),
@@ -1050,6 +1071,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             wrapped_fn,
             local_num_v_heads * d_v if out_size is None else out_size,
             donate_argnums=(1,),
+            out_dtype=torch.bfloat16 if packed_input else None,
         )
 
     def _build_pooled_pcp_gdn_op(self, *, block_major: bool = False):
@@ -1336,12 +1358,32 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             raise RuntimeError("GDN op returned an incompatible output shape.")
         return self._apply_output_projection(core_attn_out, z, num_tokens)
 
+    def takes_packed_block_fp8_input(self) -> bool:
+        """Whether `forward` takes a `linear_common.PACKED_BLOCK_FP8`
+        activation: every input projection takes one, and the pooled PCP
+        path, which needs the bf16 rows, is off."""
+        if self._pcp_streaming_configured:
+            return False
+        if hasattr(self, "in_proj_qkv"):
+            linears = [self.in_proj_qkv, self.in_proj_ba, self.in_proj_z]
+        else:
+            linears = [self.in_proj_qkvz]
+            if self._fused_ba_cols is None:
+                linears.append(self.in_proj_ba)
+        return all(
+            isinstance(linear.quant_method, _fp8_linear_method())
+            and linear.quant_method.takes_packed_block_fp8(linear)
+            for linear in linears
+        )
+
     def forward(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | QuantizedActivation,
     ) -> torch.Tensor:
         kv_cache = self.kv_cache
         if self._has_active_pooled_pcp_state(kv_cache):
+            if isinstance(hidden_states, QuantizedActivation):
+                raise NotImplementedError("Pooled PCP GDN takes bf16 rows only")
             assert kv_cache is not None
             attn_metadata = cast(
                 "dict[str, _GdnAttentionMetadata]", get_forward_context().attn_metadata
@@ -1364,7 +1406,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         return self.forward_projected(mixed_qkv, z, b, a)
 
     def _forward_fused_block(
-        self, hidden_states: torch.Tensor, state_pool: torch.Tensor
+        self,
+        hidden_states: torch.Tensor | QuantizedActivation,
+        state_pool: torch.Tensor,
     ) -> torch.Tensor:
         """Fused in_proj, then one op from its output to out_proj's operand
         (`gdn_block_pooled_op`), then out_proj; the unified pool path only.
@@ -1392,6 +1436,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             self._out_proj_operands() if self.gdn_block_out_proj_op else None
         )
         in_proj_operands = None
+        packed = isinstance(hidden_states, QuantizedActivation)
         if out_proj_operands is not None:
             assert self.gdn_block_out_proj_op is not None
             block_op = self.gdn_block_out_proj_op
@@ -1399,7 +1444,14 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         else:
             assert self.gdn_block_pooled_op is not None
             block_op = self.gdn_block_pooled_op
-        if in_proj_operands is not None:
+        if in_proj_operands is not None and packed:
+            # The op runs in_proj on the packed rows (gmm_v2 reads them in place).
+            assert self.gdn_block_out_proj_packed_op is not None
+            block_op = self.gdn_block_out_proj_packed_op
+            block_input = packed_block_fp8_rows(
+                hidden_states, in_proj_operands[0].shape[0]
+            )
+        elif in_proj_operands is not None:
             # The op runs in_proj itself (in the GDN kernel where it can).
             block_input = hidden_states
         else:
@@ -1423,7 +1475,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             *(out_proj_operands or ()),
             *(in_proj_operands or ()),
         )
-        if output.shape[0] != hidden_states.size(0):
+        if output.shape[0] != block_input.size(0):
             raise RuntimeError("GDN block op returned an incompatible output shape.")
         if out_proj_operands is None:
             output, _ = self.out_proj(output)

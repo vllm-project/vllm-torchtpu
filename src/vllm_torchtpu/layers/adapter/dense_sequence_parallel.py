@@ -24,9 +24,11 @@ from typing import cast
 
 import torch
 from vllm.distributed import tensor_model_parallel_all_gather
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import LinearBase
 
 from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.layers.adapter import linear_common
 from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
 
@@ -92,6 +94,17 @@ def all_gather_tokens(
 ) -> torch.Tensor:
     """All-gathers token shards across TP ranks, preserving symbolic `num_tokens`."""
     return tensor_model_parallel_all_gather(x_shard, 0).narrow(0, 0, num_tokens)
+
+
+def all_gather_packed_block_fp8(
+    x_shard: torch.Tensor, num_tokens: int | torch.SymInt
+) -> QuantizedActivation:
+    """All-gathers bf16 token shards for blockwise FP8 linears as
+    `linear_common.PACKED_BLOCK_FP8` rows: each rank quantizes its shard as
+    the linears' gmm_v2 would quantize the gathered rows, so one collective of
+    about half the bytes hands them the same matmul inputs."""
+    rows = all_gather_tokens(linear_common.pack_block_fp8(x_shard), num_tokens)
+    return linear_common.packed_block_fp8_activation(rows, num_tokens)
 
 
 def apply_prequantized_fp8_linear(

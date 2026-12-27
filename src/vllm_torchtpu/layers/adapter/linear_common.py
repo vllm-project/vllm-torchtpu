@@ -21,8 +21,23 @@ from jax.experimental.shard_map import shard_map
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 from torch.tpu import pallas
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    as_quantized_activation,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    GroupShape,
+    QuantKey,
+    ScaleDesc,
+)
 
-from vllm_torchtpu.kernels.megablox.gmm_v2 import gmm_v2
+from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    LHS_QUANT_BLOCK_SIZE,
+    PACKED_LHS_SCALE_COLS,
+    gmm_v2,
+    packed_lhs_supported,
+)
+from vllm_torchtpu.kernels.megablox.quantize_lhs import quantize_lhs_packed
 from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
 from vllm_torchtpu.logger import init_logger
 
@@ -159,8 +174,147 @@ def _get_quantized_matmul_op() -> Callable:
         return op
 
 
+# A bf16 activation the blockwise path's gmm_v2 would quantize, quantized and
+# packed ahead (`quantize_lhs_packed`): data is int8 [m, k + PACKED_LHS_SCALE_COLS],
+# each row's FP8 values then its block scales' bytes. One collective moves such
+# rows, and gmm_v2 reads them in place. Unlike vLLM's QuantizedActivation
+# contract, scale is the data tensor itself (the scales ride in its rows), and
+# producers read TAKES_PACKED_BLOCK_FP8_ATTR instead of `get_input_quant_key`:
+# the producer is TPU code (dense_sequence_parallel) and so are the consumers.
+PACKED_BLOCK_FP8 = QuantKey(
+    torch.float8_e4m3fn,
+    ScaleDesc(torch.bfloat16, False, GroupShape(1, LHS_QUANT_BLOCK_SIZE)),
+)
+
+
+# Set on a linear at weight load (`mark_packed_block_fp8`): `quantized_matmul`
+# takes a PACKED_BLOCK_FP8 activation for its weight. Read under torch.compile,
+# which must not run the tiling check itself.
+TAKES_PACKED_BLOCK_FP8_ATTR = "_tpu_takes_packed_block_fp8"
+
+
+def _packed_block_fp8_weight(w_q: torch.Tensor, w_s: torch.Tensor | None) -> bool:
+    """An FP8 canonical (k, n) weight whose scale blocks are gmm_v2's lhs
+    blocks, so the packed rows are the ones gmm_v2 would quantize."""
+    if w_s is None or w_q.dtype != torch.float8_e4m3fn or w_q.ndim != 2:
+        return False
+    k, n = w_q.shape
+    return w_s.dtype == torch.float32 and tuple(w_s.shape) == (
+        1,
+        k // LHS_QUANT_BLOCK_SIZE,
+        1,
+        n,
+    )
+
+
+def mark_packed_block_fp8(layer: torch.nn.Module) -> None:
+    """Records on `layer`, after its runtime weight is final, whether
+    `quantized_matmul` takes PACKED_BLOCK_FP8 for it: a blockwise FP8 weight
+    and a gmm_v2 that reads packed rows against it (`packed_lhs_supported`).
+    Off a TPU (CPU unit tests) there is no chip to ask, and nothing packs."""
+    w_q, w_s = layer.weight, getattr(layer, "weight_scale", None)
+    takes = (
+        w_q.device.type == "tpu"
+        and _packed_block_fp8_weight(w_q, w_s)
+        and packed_lhs_supported(*w_q.shape)
+    )
+    if takes:
+        _register_packed_block_fp8_ops()
+    setattr(layer, TAKES_PACKED_BLOCK_FP8_ATTR, takes)
+
+
+def _packed_block_fp8_matmul_jax(
+    x_packed: jax.Array, w_q: jax.Array, w_s: jax.Array
+) -> jax.Array:
+    """`_quantized_matmul_jax`'s blockwise gmm_v2 call on packed rows."""
+    return gmm_v2(
+        lhs=x_packed,
+        rhs=w_q[None],
+        group_sizes=jnp.array([x_packed.shape[0]], dtype=jnp.int32),
+        rhs_scale=w_s,
+        group_offset=jnp.array([0], dtype=jnp.int32),
+        preferred_element_type=jnp.bfloat16,
+        maybe_quantize_lhs=True,
+        zero_initialize=True,
+        lhs_packed_dtype=jnp.bfloat16,
+    )
+
+
+def _quantize_lhs_packed_jax(x: jax.Array) -> jax.Array:
+    return quantize_lhs_packed(x)
+
+
+# The packed-rows ops, built at weight load (`mark_packed_block_fp8`): their
+# construction takes a lock, which torch.compile cannot trace.
+_packed_ops: dict[str, Callable] = {}
+_packed_ops_lock = Lock()
+
+
+def _fake_quantize_lhs_packed(x: torch.Tensor) -> torch.Tensor:
+    return x.new_empty(
+        (x.shape[0], x.shape[1] + PACKED_LHS_SCALE_COLS), dtype=torch.int8
+    )
+
+
+def _fake_packed_block_fp8_matmul(
+    x_packed: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor
+) -> torch.Tensor:
+    del w_s
+    return x_packed.new_empty((x_packed.shape[0], w_q.shape[-1]), dtype=torch.bfloat16)
+
+
+def _register_packed_block_fp8_ops() -> None:
+    with _packed_ops_lock:
+        if _packed_ops:
+            return
+        quantize = pallas.jax_op(
+            "pallas::quantize_lhs_packed", _quantize_lhs_packed_jax
+        )
+        quantize.register_fake(_fake_quantize_lhs_packed)
+        matmul = pallas.jax_op(
+            "pallas::packed_block_fp8_matmul", _packed_block_fp8_matmul_jax
+        )
+        matmul.register_fake(_fake_packed_block_fp8_matmul)
+        _packed_ops.update(quantize=quantize, matmul=matmul)
+
+
+def pack_block_fp8(x: torch.Tensor) -> torch.Tensor:
+    """bf16 `[m, k]` -> the int8 rows of a PACKED_BLOCK_FP8 activation."""
+    if x.ndim != 2 or x.dtype != torch.bfloat16:
+        raise ValueError(
+            f"pack_block_fp8 expects 2-D bfloat16 rows, got {x.dtype} {tuple(x.shape)}"
+        )
+    return _packed_ops["quantize"](x)
+
+
+def packed_block_fp8_activation(
+    rows: torch.Tensor, num_tokens: int | torch.SymInt
+) -> QuantizedActivation:
+    """`pack_block_fp8`'s rows (all tokens' rows, e.g. after an all-gather)
+    as the activation a blockwise FP8 linear takes."""
+    k = rows.shape[1] - PACKED_LHS_SCALE_COLS
+    return QuantizedActivation(
+        data=rows,
+        scale=rows,
+        orig_dtype=torch.bfloat16,
+        orig_shape=torch.Size((num_tokens, k)),
+        quant_key=PACKED_BLOCK_FP8,
+    )
+
+
+def packed_block_fp8_rows(x: QuantizedActivation, k: int) -> torch.Tensor:
+    """The int8 rows of a PACKED_BLOCK_FP8 activation for a k-input linear."""
+    packed = as_quantized_activation(x, PACKED_BLOCK_FP8)
+    assert packed is not None
+    if packed.data.ndim != 2 or packed.data.shape[1] != k + PACKED_LHS_SCALE_COLS:
+        raise ValueError(
+            f"Packed rows {tuple(packed.data.shape)} do not hold a {k}-wide input"
+        )
+    return packed.data
+
+
 def quantized_matmul(
-    x: torch.Tensor,
+    x: torch.Tensor | QuantizedActivation,
     w_q: torch.Tensor,
     w_s: torch.Tensor,
     w8a16_max_rows: int = 0,
@@ -171,8 +325,17 @@ def quantized_matmul(
     reshapes the output back. `w_q` is the canonical (k, n) layout
     `[n_in, n_out]`. The underlying JAX function picks `gmm_v2` when `w_s` is
     rank-4 `[1, n_in_blocks, 1, n_out]`, and the per-channel dot_general path
-    when `w_s` is 1-D `[n_out]`.
+    when `w_s` is 1-D `[n_out]`. A PACKED_BLOCK_FP8 `x` (for a weight
+    `mark_packed_block_fp8` admits) goes to the same gmm_v2 call on its rows.
     """
+    if isinstance(x, QuantizedActivation):
+        if not _packed_block_fp8_weight(w_q, w_s):
+            raise ValueError(
+                f"A packed FP8 activation needs a blockwise FP8 weight; got "
+                f"{w_q.dtype}{list(w_q.shape)} with scale {list(w_s.shape)}"
+            )
+        rows = packed_block_fp8_rows(x, w_q.shape[0])
+        return _packed_ops["matmul"](rows, w_q, w_s)
     if x.shape[-1] != w_q.shape[0]:
         raise ValueError(
             f"Input hidden dim {x.shape[-1]} must match weight hidden dim "

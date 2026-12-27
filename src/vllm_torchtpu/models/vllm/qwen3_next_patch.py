@@ -102,6 +102,36 @@ def fuses_next_input_norm(layer, hidden_states: torch.Tensor, num_tokens) -> boo
         return runner.post_attention_tail_takes_next_norm(hidden_states)
 
 
+# Fewest gathered bytes that go as packed FP8 rows (`_gathers_packed_input`):
+# the tpu7x serve config's --xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes,
+# so the packed gather stays on the SparseCore, where it was measured.
+PACKED_GATHER_MIN_BYTES = 4 * 1024 * 1024
+
+
+def _gathers_packed_input(layer, hidden_states: torch.Tensor, num_tokens) -> bool:
+    """Whether this sharded bucket all-gathers the token mixer's input as
+    `linear_common.PACKED_BLOCK_FP8` rows: its input projections are blockwise
+    FP8 linears that quantize their input per row, which is then done once
+    per rank before the gather instead of after it."""
+    # Deferred like routing_moe's: these import torch.tpu's Pallas bridge.
+    from vllm_torchtpu.layers.adapter.linear_common import PACKED_LHS_SCALE_COLS
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+    row_bytes = hidden_states.shape[-1] + PACKED_LHS_SCALE_COLS
+    if hidden_states.dtype != torch.bfloat16 or not (
+        shape_variants.can_branch_on_token_count()
+        and num_tokens * row_bytes >= PACKED_GATHER_MIN_BYTES
+    ):
+        return False
+    if layer.layer_type == "linear_attention":
+        return getattr(layer.linear_attn, "takes_packed_block_fp8_input", bool)()
+    qkv_proj = layer.self_attn.qkv_proj
+    method = qkv_proj.quant_method
+    return isinstance(method, VllmFp8LinearMethodTPU) and method.takes_packed_block_fp8(
+        qkv_proj
+    )
+
+
 def patched_decoder_layer_forward(
     self,
     hidden_states: torch.Tensor,
@@ -128,7 +158,14 @@ def patched_decoder_layer_forward(
     else:
         hidden_states, residual = self.input_layernorm(hidden_states, residual)
 
-    if sharded:
+    if sharded and _gathers_packed_input(self, hidden_states, full_num_tokens):
+        # Deferred like routing_moe's: it imports torch.tpu's Pallas bridge.
+        from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+
+        hidden_states = dense_sequence_parallel.all_gather_packed_block_fp8(
+            hidden_states, full_num_tokens
+        )
+    elif sharded:
         hidden_states = tensor_model_parallel_all_gather(hidden_states, 0)
         hidden_states = hidden_states.narrow(0, 0, full_num_tokens)
 

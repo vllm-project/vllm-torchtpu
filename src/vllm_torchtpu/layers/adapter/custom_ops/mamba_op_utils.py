@@ -64,11 +64,13 @@ def get_shared_mamba_jax_op(
     out_shape_tail: tuple[int, ...] | int,
     *,
     donate_argnums: tuple[int, ...],
+    out_dtype: torch.dtype | None = None,
 ) -> Callable[..., torch.Tensor]:
     """Build or reuse a shared ``pallas.jax_op`` and wrap donated state writeback.
 
     ``op_prefix`` and ``key`` together must cover every value that
-    ``wrapped_fn`` closes over. ``out_shape_tail`` and ``donate_argnums`` are
+    ``wrapped_fn`` closes over. ``out_shape_tail``, ``donate_argnums`` and
+    ``out_dtype`` (the output's dtype, by default the first operand's) are
     included in the cache key automatically.
 
     Important contract for callers:
@@ -107,7 +109,7 @@ def get_shared_mamba_jax_op(
             )
 
     tail = (out_shape_tail,) if isinstance(out_shape_tail, int) else out_shape_tail
-    cache_key = (op_prefix, key, tail, donate_argnums)
+    cache_key = (op_prefix, key, tail, donate_argnums, out_dtype)
     jax_op = _shared_mamba_ops.get(cache_key)
     if jax_op is None:
         op_name = f"pallas::{op_prefix}_{next(_shared_mamba_op_ids)}"
@@ -126,7 +128,7 @@ def get_shared_mamba_jax_op(
             )
             fake_out = torch.empty(
                 (num_tokens, *tail),
-                dtype=first_tensor.dtype,
+                dtype=first_tensor.dtype if out_dtype is None else out_dtype,
                 device=first_tensor.device,
             )
             return (*fake_states, fake_out)

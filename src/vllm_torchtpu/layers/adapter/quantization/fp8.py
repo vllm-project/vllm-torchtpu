@@ -100,7 +100,9 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
 )
 from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
+    TAKES_PACKED_BLOCK_FP8_ATTR,
     WEIGHT_FLIPPED_ATTR,
+    mark_packed_block_fp8,
     quantized_matmul,
 )
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
@@ -125,6 +127,9 @@ from vllm_torchtpu.tpu_info import get_chip_version
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.fusion.quant_activation import (
+        QuantizedActivation,
+    )
     from vllm.model_executor.models.utils import WeightsMapper
 
     from vllm_torchtpu.layers.adapter.quantization.configs import (
@@ -1797,6 +1802,7 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         if layer.weight.device.type == "tpu":
             synchronize_tensors([layer.weight, layer.weight_scale])
 
+        mark_packed_block_fp8(layer)
         if self.online_fp8:
             layer._tpu_online_fp8_processed = True
 
@@ -1812,7 +1818,10 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         )
 
     def apply(
-        self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | QuantizedActivation,
+        bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         layer = cast("TpuLinear", layer)
         weight = layer.weight
@@ -1836,6 +1845,17 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         if bias is not None:
             out = out + bias
         return out
+
+    def takes_packed_block_fp8(self, layer: LinearBase) -> bool:
+        """Whether `apply` takes a `linear_common.PACKED_BLOCK_FP8` activation
+        for `layer` (plain attribute reads: asked under torch.compile)."""
+        return (
+            getattr(layer, TAKES_PACKED_BLOCK_FP8_ATTR, False)
+            and getattr(layer, WEIGHT_FLIPPED_ATTR, False)
+            and not getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False)
+            and getattr(layer, ATTN_OUT_FENCE_OP_ATTR, None) is None
+            and not isinstance(layer, VocabParallelEmbedding)
+        )
 
     def validate_prequantized_config(self, layer: LinearBase) -> None:
         """Raises at layer init unless `layer` supports pre-quantized W8A8 FP8."""

@@ -206,6 +206,81 @@ def test_patched_decoder_layer_forward_sequence_parallel(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "num_tokens, takes_packed, want_packed",
+    [(64, True, True), (32, True, False), (64, False, False)],
+    ids=["packed", "below_min_bytes", "mixer_declines"],
+)
+def test_sharded_forward_gathers_packed_fp8_for_a_mixer_that_takes_it(
+    monkeypatch, num_tokens, takes_packed, want_packed
+):
+    """The mixer's input is all-gathered as packed FP8 rows when its input
+    projections take them and the gather moves PACKED_GATHER_MIN_BYTES."""
+    tp = 2
+    monkeypatch.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS", 0)
+    # 64 tokens of 64 + 128 bytes each.
+    monkeypatch.setattr(patch_mod, "PACKED_GATHER_MIN_BYTES", 64 * (64 + 128))
+    monkeypatch.setattr(patch_mod, "get_tensor_model_parallel_world_size", lambda: tp)
+    monkeypatch.setattr(
+        patch_mod,
+        "tensor_model_parallel_all_gather",
+        lambda x, dim=0: torch.cat([x] * tp, dim=dim),
+    )
+    monkeypatch.setattr(
+        patch_mod,
+        "tensor_model_parallel_reduce_scatter",
+        lambda x, dim=0: x.narrow(dim, 0, x.shape[dim] // tp),
+    )
+    from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+
+    packed_inputs = []
+
+    def fake_packed_gather(x_shard, n):
+        packed_inputs.append((x_shard, n))
+        return SimpleNamespace(rows=torch.cat([x_shard] * tp))
+
+    monkeypatch.setattr(
+        dense_sequence_parallel, "all_gather_packed_block_fp8", fake_packed_gather
+    )
+    seen = []
+
+    class LinearAttn:
+        def takes_packed_block_fp8_input(self):
+            return takes_packed
+
+        def __call__(self, hidden_states):
+            seen.append(hidden_states)
+            rows = getattr(hidden_states, "rows", hidden_states)
+            return rows.to(torch.float32)
+
+    class DummyLayer:
+        use_attn_reduce_scatter_for_moe = True
+        layer_type = "linear_attention"
+        layer_scale = False
+        linear_attn = LinearAttn()
+
+        def input_layernorm(self, x, residual=None):
+            return x if residual is None else (x, residual)
+
+        def post_attention_layernorm(self, x, residual):
+            return x, residual
+
+        def mlp(self, x, **kwargs):
+            return x
+
+    hidden = torch.randn(num_tokens // tp, 64).to(torch.bfloat16)
+    patched_decoder_layer_forward(DummyLayer(), hidden, None, torch.arange(num_tokens))
+
+    assert len(seen) == 1
+    if want_packed:
+        assert packed_inputs == [(hidden, num_tokens)]
+        assert isinstance(seen[0], SimpleNamespace)
+    else:
+        assert packed_inputs == []
+        assert isinstance(seen[0], torch.Tensor)
+        assert seen[0].shape == (num_tokens, 64)
+
+
+@pytest.mark.parametrize(
     "min_tokens, num_tokens, want",
     [(0, 64, True), (256, 128, False), (256, 256, True)],
     ids=["off", "below", "at"],
