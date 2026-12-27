@@ -104,6 +104,7 @@ def test_dry_run(
         "--load-format=dummy",
         "--skip-tokenizer-init",
         "--kv-cache-dtype=fp8",
+        "--prefix-cache-retention-interval=2048",
         "--enable-expert-parallel",
         f"--pipeline-parallel-size={4 if mode == 'pp4' else 1}",
         f"--tensor-parallel-size={tp}",
@@ -197,6 +198,7 @@ def test_full_kv_reference_retains_window_semantics(model: Path) -> None:
     assert json.loads(argv[argv.index("--additional-config") + 1]) == {
         "loop_kv_cache_swa": False
     }
+    assert not any(arg.startswith("--prefix-cache-retention-interval") for arg in argv)
     assert json.loads((model / "config.json").read_text())["loop_swa_window"] == 128
 
 
