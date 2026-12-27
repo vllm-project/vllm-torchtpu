@@ -46,9 +46,10 @@ logger = init_logger(__name__)
 # weight in place.
 W1_F32 = False
 _SELFTEST_ROWS = 2
-# Rows the fast kernel is checked at: the fewest and the most. Each row count
-# compiles its own kernel; the others are checked by tests, not at load.
-_FAST_SELFTEST_ROWS = (_SELFTEST_ROWS, kernel.MAX_ROWS)
+# Rows the fast kernel is checked at: the most of each exchange (keys, pairs).
+# Each row count compiles its own kernel; the others are checked by tests,
+# not at load.
+_FAST_SELFTEST_ROWS = (kernel.KEY_EXCHANGE_MAX_ROWS, kernel.MAX_ROWS)
 
 
 @dataclasses.dataclass(frozen=True)
