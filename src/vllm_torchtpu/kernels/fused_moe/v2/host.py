@@ -1403,6 +1403,7 @@ def vmem_scratch_arrays(
     pad_scale_rows=False,
     ffn_tiles=1,
     logical_intermediate_size=None,
+    out_slots=OUT_PARITIES,
 ):
     """The kernel's VMEM scratch buffers, as (name, shape, dtype).
 
@@ -1424,6 +1425,9 @@ def vmem_scratch_arrays(
     `cache_layout_rows`, which adds a compute-layout buffer of `ffn_tiles`
     tiles: the rows one FFN pass contracts. The row chunk bounds conversion
     temporaries, not that buffer's height.
+
+    `out_slots` is how many result tiles the wire buffer stages at once (at
+    least OUT_PARITIES).
 
     `logical_intermediate_size` (four-bit only) sizes the weight slots for
     the columns and rows the FFN reads: the gate and up halves without their
@@ -1448,6 +1452,8 @@ def vmem_scratch_arrays(
         raise ValueError(
             "input_slots must be two or three, or four for a multi-tile pass"
         )
+    if out_slots < OUT_PARITIES:
+        raise ValueError(f"out_slots must be at least {OUT_PARITIES}")
     if cache_layout_rows is not None and (
         cache_layout_rows <= 0 or capacity % cache_layout_rows
     ):
@@ -1536,10 +1542,10 @@ def vmem_scratch_arrays(
         *act_scale,
         (
             "out_vm",
-            (OUT_PARITIES, tile_m, lane_blocks, HIDDEN_LANE_BLOCK),
+            (out_slots, tile_m, lane_blocks, HIDDEN_LANE_BLOCK),
             form.wire_dtype,
         ),
-        ("oscl_vm", (OUT_PARITIES, 1, capacity), jnp.float32),
+        ("oscl_vm", (out_slots, 1, capacity), jnp.float32),
         *(
             [("lhs_compute_vm", (ffn_tiles * tile_m, hidden), form.act_dtype)]
             if cache_layout_rows is not None
@@ -1631,6 +1637,7 @@ def vmem_estimate_bytes(
     cache_layout_rows=None,
     ffn_tiles=1,
     logical_intermediate_size=None,
+    out_slots=OUT_PARITIES,
 ):
     """VMEM one built kernel occupies, from the arrays it declares.
 
@@ -1660,6 +1667,7 @@ def vmem_estimate_bytes(
         cache_layout_rows=cache_layout_rows,
         ffn_tiles=ffn_tiles,
         logical_intermediate_size=logical_intermediate_size,
+        out_slots=out_slots,
     )
     arrays += vmem_tile_body_arrays(
         capacity,
@@ -1708,6 +1716,7 @@ def fit_weight_slots(
     logical_intermediate_size=None,
     info=None,
     limit=None,
+    out_slots=OUT_PARITIES,
 ):
     """The deepest prefetch schedule this shape's VMEM leaves room for.
 
@@ -1754,6 +1763,7 @@ def fit_weight_slots(
                 ffn_tiles=ffn_tiles,
                 logical_intermediate_size=logical_intermediate_size,
                 info=info,
+                out_slots=out_slots,
             ),
             limit,
         )
