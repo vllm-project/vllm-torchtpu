@@ -140,6 +140,7 @@ if TYPE_CHECKING:
     TPU_PRECOMPILE_PEER_REPLAY: bool = False
     TPU_PRECOMPILE_PEER_WAIT_S: float = 600.0
     TPU_PRECOMPILE_TRACE_FIRST: bool = False
+    TPU_PALLAS_LOWERING_CACHE: bool = True
     VLLM_TPU_RELOAD_COMPILED_EXECUTABLE: bool = False
     TPU_STREAMIDX_CHUNK_TOKENS: int | None = None
     TPU_SPEC_STATIC_VERIFY: bool = True
@@ -1440,6 +1441,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # In-process deduplication cache for Mosaic TPU lowering of Pallas kernels
+    # during cold multi-layer compilation. Set to 0/false as a debugging
+    # kill-switch to fall back to uncached native JAX lowering.
+    "TPU_PALLAS_LOWERING_CACHE": env_bool("TPU_PALLAS_LOWERING_CACHE", True),
 }
 
 
