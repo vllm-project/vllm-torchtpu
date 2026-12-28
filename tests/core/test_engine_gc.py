@@ -34,7 +34,7 @@ def test_hash_ignored():
     assert "engine_gc" in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
 
 
-def test_stats_callback_and_line():
+def test_stats_callback_and_line(monkeypatch):
     t = iter([1.0, 1.5, 2.0, 2.1])
     s = engine_gc.GCStats(clock=lambda: next(t))
     s.callback("start", {"generation": 2})
@@ -44,6 +44,7 @@ def test_stats_callback_and_line():
     st = s.take()
     assert st[0] == [1, 0, 1] and st[2][2] == pytest.approx(0.5)
     assert s.n == [0, 0, 0]
+    monkeypatch.setattr(gc, "get_freeze_count", lambda: pytest.fail("O(frozen)"))
     line = engine_gc.format_line(60, st, 3)
     assert "gen2 1 (0.50 s, max 0.50 s)" in line and "freezes 3" in line and "rss" in line
 

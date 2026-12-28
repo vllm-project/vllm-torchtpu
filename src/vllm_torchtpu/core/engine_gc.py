@@ -21,7 +21,9 @@ Keys (all optional; without the key nothing is installed):
         A list of ints cannot be part of a reference cycle, and CPython does
         not re-track a list; reference counting still frees them.
     log_s: one summary line every this many seconds (0 = off): collections
-        and pause time per generation, frozen count, process RSS.
+        and pause time per generation, process RSS. No frozen count:
+        ``gc.get_freeze_count()`` walks the whole frozen generation while
+        holding the GIL.
 """
 
 from __future__ import annotations
@@ -124,8 +126,8 @@ def format_line(period_s: float, stats, freezes: int) -> str:
     n, tot, mx = stats
     gens = " | ".join(f"gen{g} {n[g]} ({tot[g]:.2f} s, max {mx[g]:.2f} s)" for g in (2, 1, 0))
     return (
-        f"EngineCore gc ({period_s:.0f} s): {gens} | frozen {gc.get_freeze_count()} "
-        f"(freezes {freezes}) | counts {gc.get_count()} thresholds {gc.get_threshold()} "
+        f"EngineCore gc ({period_s:.0f} s): {gens} | freezes {freezes} "
+        f"| counts {gc.get_count()} thresholds {gc.get_threshold()} "
         f"| rss {_rss_gib():.2f} GiB"
     )
 
@@ -184,8 +186,8 @@ class _Runner:
                 freeze_now()
                 self.freezes += 1
                 logger.info(
-                    "EngineCore gc: freeze #%d (%.3f s), frozen %d, rss %.2f GiB",
-                    self.freezes, time.perf_counter() - t, gc.get_freeze_count(), _rss_gib(),
+                    "EngineCore gc: freeze #%d (%.3f s), rss %.2f GiB",
+                    self.freezes, time.perf_counter() - t, _rss_gib(),
                 )
                 next_freeze = now + cfg.freeze_every_s if cfg.freeze_every_s > 0 else None
             if next_log is not None and now >= next_log:
