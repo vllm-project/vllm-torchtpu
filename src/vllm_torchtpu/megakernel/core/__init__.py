@@ -172,11 +172,13 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
     )
     from .verify import (
         ModuleOracle,
-        ToleranceSpec,
-        VerificationReport,
         auto_model,
         verify_model,
         verify_module,
+    )
+    from .verify_metrics import (
+        ToleranceSpec,
+        VerificationReport,
     )
     from .weights import (
         ArrayOps,
@@ -341,11 +343,11 @@ _LAZY: dict[str, str] = {
     "WeightDecl": ".spec",
     "TwoRing": ".dma.stream",
     "ModuleOracle": ".verify",
-    "ToleranceSpec": ".verify",
-    "VerificationReport": ".verify",
     "auto_model": ".verify",
     "verify_model": ".verify",
     "verify_module": ".verify",
+    "ToleranceSpec": ".verify_metrics",
+    "VerificationReport": ".verify_metrics",
     "fit_default_tiles": ".dma.vmem",
     "fitted_plan": ".dma.vmem",
     "pool_alias": ".dma",

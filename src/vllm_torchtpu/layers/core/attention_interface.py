@@ -14,6 +14,7 @@
 import functools
 import math
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, cast
 
 import jax
@@ -47,7 +48,11 @@ from vllm_torchtpu.kernels.mla.kv_cache_utils import (
     update_sparse_mla_kv_cache,
     update_sparse_mla_kv_cache_dcp,
 )
-from vllm_torchtpu.kernels.mla.v2.tuned_params import TuningKey, get_tuned_params
+from vllm_torchtpu.kernels.mla.v2.tuned_params import (
+    TuningKey,
+    get_decode_tuned_params,
+    get_tuned_params,
+)
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import get_megacore
@@ -871,7 +876,6 @@ def mla_attention(
             actual_r_dim=actual_r_dim,
             kv_dtype=kv_dtype_str,
         )
-        decode_tuned = get_tuned_params(decode_key)
 
         _, page_size_per_kv_packing, kv_packing, _ = cache.shape
         max_num_seqs = seq_lens.shape[0]
@@ -889,6 +893,9 @@ def mla_attention(
             pages_per_seq=block_tables.shape[0] // max_num_seqs,
         )
         mixed_tuned = get_tuned_params(mixed_key)
+        decode_tuned = get_decode_tuned_params(
+            replace(mixed_key, case="batched_decode"), decode_key
+        )
 
         # Pass explicit block ratio tuples for (decode, prefill, mixed) stages
         num_kv_pages_per_blocks = (
@@ -991,6 +998,7 @@ def sparse_mla_write_kv_shard(
     dcp_size: int = 1,
     interleave_size: int = 1,
     dcp_axis_name: str = streamindex_topk.DCP_AXIS_NAME,
+    num_seqs: jax.Array | int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Write one step's latents into this shard's nope and rope caches.
 
@@ -1016,6 +1024,7 @@ def sparse_mla_write_kv_shard(
             rope_spec=rope_spec,
             dcp_size=dcp_size,
             interleave_size=interleave_size,
+            num_seqs=num_seqs,
         )
     return update_sparse_mla_kv_cache(
         kv_cache_nope,
@@ -1027,6 +1036,7 @@ def sparse_mla_write_kv_shard(
         query_start_loc,
         nope_spec=nope_spec,
         rope_spec=rope_spec,
+        num_seqs=num_seqs,
     )
 
 
@@ -1170,6 +1180,7 @@ def sparse_mla_attention(
             query_start_loc_,
             nope_spec=nope_spec,
             rope_spec=rope_spec,
+            num_seqs=request_distribution_[2],
         )
 
         # Opt-in masked-dense routing builds Q inside each device branch.
@@ -1380,6 +1391,7 @@ def sparse_mla_attention_dcp(
             dcp_size=dcp_size,
             interleave_size=interleave_size,
             dcp_axis_name=dcp_axis_name,
+            num_seqs=request_distribution_[2],
         )
 
         # A rank owning none of a token's top-k still has to be handed one

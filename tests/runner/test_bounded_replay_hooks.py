@@ -113,10 +113,6 @@ def test_should_populate_host_schedule_across_layouts_and_dummy_modes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dp_size, dp_lockstep = dp_size_and_lockstep
-    if pcp_size > 1:
-        pcp_mod = "vllm_torchtpu.layers.core.pcp_sequence_layout"
-        monkeypatch.setattr(f"{pcp_mod}._get_native_pcp_rank", lambda: 0)
-        monkeypatch.setattr(f"{pcp_mod}._get_native_pcp_world_size", lambda: pcp_size)
     runner = _make_runner(
         num_computed_tokens=[4, 0],
         prompt_tokens=[8, 6],

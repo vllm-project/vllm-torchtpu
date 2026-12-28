@@ -42,15 +42,16 @@ no registration or a `None` result, so the call sites do not branch.
 | Hook | When the runner calls it | What the adapter does |
 | --- | --- | --- |
 | `bind_model(model)` | Once, after the target model loads. | Binds the model (for example, builds its cache object). |
-| `get_kv_cache_spec()` | From `KVCacheManager.get_kv_cache_spec`. | Returns the KV cache spec of each layer that needs a cache. |
+| `get_kv_cache_spec()` | From `KVCacheManager.get_kv_cache_spec`. | Returns `dict[str, KVCacheSpec]` mapping each layer name that needs a cache to its vLLM KV cache spec. On vLLM v0.34, the manager forwards this dict directly to vLLM's KV cache planner. |
 | `initialize_kv_cache(config)` | From `KVCacheManager.initialize_kv_cache`, in place of the ordinary allocation. | Allocates the cache and sets `runner.kv_cache_config` (to `config`), `runner.attn_groups`, `runner.kv_caches`, the input batch block tables and any mamba slot state. The manager sets `runner.empty_slot_mappings` before the call and checks the first three right after it. Returns the live named buffers; it may return `None` only when no KV connector is configured. The manager stashes the returned buffers for `register_kv_connector_caches()` (called after warmup compilation by default, or right after `initialize_kv_cache` returns when `additional_config["tpu_defer_kv_connector_init"]` is `False` or under `VLLM_ELASTIC_EP_SCALE_UP_LAUNCH`) and precompiles the placeholder-token substitution (`_precompile_substitute_placeholder_token`) unless `enforce_eager` is set. |
 | `begin_step()` | Once per `execute_model` step, after request reordering. | Returns the token store that every snapshot of the step carries. |
 | `prepare_inputs(snapshot)` | Once per forward chunk, with a `ModelInputSnapshot`. | Returns the model kwargs of the chunk; the runner passes them to the model through `_forward_model_with_kwargs`, not `forward_model`, so a runner that overrides `forward_model` is rejected at load. |
-| `dummy_run(num_tokens, num_reqs, profile_prefix, dp_lockstep=...)` | From `_dummy_run` (profiling, warmup, DP lockstep chunks). | Runs the dummy forward on its own cache layout. Returns the wall time in ms when profiling. |
+| `dummy_run(num_tokens, num_reqs, profile_prefix, dp_lockstep=..., through_handoff=...)` | From `_dummy_run` (profiling, warmup, DP lockstep chunks, and PP hand-off warmup when `supports_pipeline_parallel` is `True`). | Runs the dummy forward on its own cache layout. Returns the wall time in ms when profiling. When `supports_pipeline_parallel` is `True`, `_dummy_run` returns before the runner's own hand-off code, so the adapter must call `_pp_handoff.start_forward` and `end_forward` on every stage when `through_handoff=True`, and must feed stand-in intermediate tensors on later stages in non-handoff dummy runs. |
 | `bind_draft(drafter)` | Optional. After the async drafter loads. | Binds the draft model layers. The default does nothing. |
 | `precompile_fused_inputs(paddings, rows_options)` | Optional. In `capture_model`, after the backbone. | Precompiles the adapter input programs. The default does nothing. |
 | `build_attention_metadata(ctx, num_reqs_padded)` | Optional. Start of `_build_attention_metadata`, from `_prepare_inputs` (each step chunk) and the EAGLE drafter's `_build_draft_attn_metadata` (draft walks). Not from `_dummy_run` (which calls `dummy_run` first) nor DFlash (`build_attention_metadata_for_layers`). | Returns every layer's metadata, or `None` (the default) for the runner's own group walk. Owned metadata skips `stage_block_table_uploads` and `AttentionMetadataBuilder.build`, so when `ctx.unified_mamba_state_indices` is a list (unified pool with spec decode) the adapter appends each mamba group's per-request state block ids, which the runner reads after the forward. TODO: removed once each piece of the Qwen3.8 adapter's metadata logic (#3567) is ported into the shared walk as a default-off `SharedFeatures` field (one PR per piece, each with an A/B) and no adapter overrides this hook. |
-| `kv_cache_memory_budget()` | Optional. In `TPUWorker.determine_available_memory`. | Returns the KV cache bytes if the adapter sizes its cache itself, else `None` (the default). A number replaces the measured budget. |
+| `kv_cache_memory_budget()` | Optional. In `TPUWorker.determine_available_memory`. | Returns the KV cache bytes if the adapter sizes its cache itself, else `None` (the default). A number replaces the measured budget; the adapter is responsible for leaving room for anything its configuration needs (including `runner.pp_handoff_hbm_reserve_bytes()` under pipeline parallelism). |
+| `supports_pipeline_parallel` | Class attribute (default `False`). Checked in `_check_model_adapter_support` and `_dummy_run`. | Opts the adapter into `pipeline_parallel_size > 1` and `dummy_run(..., through_handoff=True)`. |
 
 ## Hook points (`ModelHooks`)
 
@@ -73,21 +74,43 @@ path unchanged. A model overrides only the hooks it needs, in its
 | `warmup_failure_is_fatal(runner, exc, *, will_retry=False)` | The spec-decode real warmup (`_warmup_spec_decode`), when a synthetic step raises: one request (`_warmup_one_spec_request`) or a batched decode/mixed step (`_warmup_spec_batch`). | `False`: the failure is logged and that warmup is skipped. | `True` re-raises after the synthetic requests are torn down. `will_retry` is `True` on a one-request warmup's first attempt, which is retried once. Never called when the spec warmup does not run (`SPEC_WARMUP=0`, `enforce_eager`, no async drafter, a non-empty batch) or for a request size the KV cache has too few blocks for. |
 | `skip_verify_precompile(runner)` | `capture_model` with an async drafter, before the stock rejection-sampler verify warm-up. | `False`: the stock verify warm-up runs. | A predicate only: `True` skips the stock verify warm-up, and the model warms the verify programs its steps run in `precompile`. The top-tokens verify warm-up runs whenever `_greedy_head_owner` is set, whatever the hook returns. |
 
+## Model-owned KV caches (`TpuOwnedKVCache`)
+
+A layer outside vLLM's built-in attention classes can declare its own KV cache
+by subclassing `TpuOwnedKVCache`
+(`src/vllm_torchtpu/layers/adapter/owned_kv_cache.py`, a subclass of
+`AttentionLayerBase`):
+
+- Implement `get_kv_cache_spec(vllm_config) -> KVCacheSpec | None` to declare
+  the layer's KV cache spec on vLLM v0.34.
+- Leave `kv_cache_shape(num_blocks)` at its default (`None`) to let
+  `normalize_kv_cache_specs_for_tpu` normalize the spec and let the attention
+  backend derive the allocated tensor shape. An integer `MLAAttentionSpec`
+  cannot use this default and must override `kv_cache_shape()`, since
+  `get_kv_cache_spec` raises `ValueError` when it is left at `None`.
+- Override `kv_cache_shape(num_blocks) -> tuple[int, ...]` to bypass
+  normalization and allocate an exact tensor shape. The spec must then be an
+  `MLAAttentionSpec`, the unified KV block pool must be off, the leading axis
+  must be `num_blocks`, the spec's page size must match `kv_cache_shape(1)`,
+  and all layers sharing a KV cache group must return the same shape.
+  `TpuOwnedKVCache` is not supported in models with Mamba layers.
+
 ## Supported configurations and limits
 
 `TPUModelRunner._check_model_adapter_support` runs in `load_model` and raises
 `NotImplementedError` before weight loading for a configuration that is not
 supported. An adapter supports:
 
-- one pipeline stage (no pipeline parallelism),
+- one pipeline stage by default, or pipeline parallelism (`pipeline_parallel_size > 1`) when the adapter sets `supports_pipeline_parallel = True`,
 - no LoRA,
 - text-only inputs (no multimodal inputs),
-- no speculative decoding, or speculative decoding through the async
-  hidden-state drafter only (`_is_async_drafter`: the `use_eagle()` methods
-  or DFlash), without adaptive verification.
+- no speculative decoding, or speculative decoding through an EAGLE-style
+  async hidden-state drafter only (`spec.use_eagle()`, which includes DFlash),
+  without adaptive verification.
 
 `_dummy_run` also raises `NotImplementedError` for a decode-shaped profile
-(`profile_decode_query_lens`) or a pipeline hand-off (`through_handoff`).
+(`profile_decode_query_lens`), or for a pipeline hand-off (`through_handoff`)
+unless `supports_pipeline_parallel = True`.
 
 ## Testing plan
 

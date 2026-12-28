@@ -105,8 +105,9 @@ FORWARD=(
   USE_MOE_SPARSE_CORE P4D2_BIND_HOST PROXY_PORT
   # Set by bootstrap.sh; benchmark configs branch on it.
   NIGHTLY CREATED_BY
-  # Arms the diff-aware function recorder in run.sh's pod program
-  # (.buildkite/scripts/diff_aware/record_env.sh). Off unless set to 1.
+  # Arms the diff-aware function recorder in run.sh, single_host_engine.sh and
+  # multihost_entry.sh (.buildkite/scripts/diff_aware/record_env.sh). Off unless
+  # set to 1.
   CI_DIFF_AWARE_RECORD
   # The P/D benchmark loads its results into BigQuery when this is set.
   BQ_UPLOAD

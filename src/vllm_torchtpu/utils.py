@@ -73,6 +73,49 @@ def min_over_group(value: int, cpu_group: Any) -> int:
     return int(t.item())
 
 
+def world_barrier(what: str = "world barrier") -> None:
+    """Synchronize every rank of this engine on the CPU barrier.
+
+    Uses the rendezvous-store barrier when a sliced pipeline has split the
+    engine across per-slice torch worlds, and vLLM's world CPU group otherwise.
+    """
+    from torch.distributed.constants import default_pg_timeout
+    from vllm.distributed import parallel_state
+
+    from vllm_torchtpu.distributed.pp_slices import EngineQueues
+
+    inner_dp_world = parallel_state._INNER_DP_WORLD
+    if isinstance(inner_dp_world, EngineQueues):
+        if inner_dp_world.world_size <= 1:
+            return
+        barrier_fn = inner_dp_world.barrier
+        timeout = inner_dp_world.timeout
+    else:
+        dist = torch.distributed
+        if not (
+            dist.is_available()
+            and dist.is_initialized()
+            and parallel_state.model_parallel_is_initialized()
+        ):
+            return
+        group = parallel_state.get_world_group()
+        if group.world_size <= 1:
+            return
+        barrier_fn = group.barrier
+        timeout = group.cpu_timeout or default_pg_timeout
+
+    try:
+        barrier_fn()
+    except (RuntimeError, TimeoutError) as exc:
+        raise RuntimeError(
+            f"Not every rank of this engine reached {what} within "
+            f"{timeout.total_seconds():.0f} s (the CPU group timeout): a rank "
+            "failed or stalled before the barrier. Look for its error in the "
+            "logs of every host; if startup is only slow, raise "
+            "--cpu-distributed-timeout-seconds."
+        ) from exc
+
+
 def dp_engines_in_lockstep(parallel_config) -> bool:
     """Whether EP couples the DP engines. Their MoE combine reduces partial
     expert outputs across engines, so every engine must enter the same
@@ -247,6 +290,9 @@ class HbmReserves(NamedTuple):
                        logits and the q a verify chunk gathers.
       encoder_rows:    what encoder outputs held by row handles take
                        beyond vLLM's per-item outputs (their padding).
+      pcp_streaming:   peak single-layer scratch buffers for interleaved PCP
+                       streamed attention and GDN kernels, which profile_run
+                       skips on an empty KV cache.
     """
 
     kv_connector: int
@@ -257,6 +303,7 @@ class HbmReserves(NamedTuple):
     draft_step: int = 0
     draft_probs: int = 0
     encoder_rows: int = 0
+    pcp_streaming: int = 0
 
 
 def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget:
@@ -436,6 +483,18 @@ def synchronize_tensors(
     sync.synchronize(tensors=tensors, wait=wait)
 
 
+def record_fence_event() -> torch.Event:
+    """Records a TPU stream event that completes after all enqueued work.
+
+    Callers enqueue the writes they need fenced (for example with
+    `synchronize_tensors(..., wait=False)`) before recording.
+    """
+    # pyrefly: ignore[missing-attribute]
+    event = torch.tpu.Event()
+    event.record()
+    return event
+
+
 # Copied by `fresh_buffer` through bfloat16, which holds each of their non-NaN
 # values exactly. Not `float4_e2m1fn_x2`: it packs two values per element, and
 # a bfloat16 round trip corrupts it.
@@ -489,10 +548,9 @@ def fresh_buffer(t: torch.Tensor) -> torch.Tensor:
 class HostScheduleModel:
     """Mixin for models that read ``AttentionMetadata.host_schedule``.
 
-    ``TPUModelRunner`` constructs ``HostScheduleSnapshot`` on
-    ``SequenceLayoutKind.ALL`` steps (and all-zero snapshots on idle
-    ``dp_lockstep`` ALL-layout dummy runs) only when the loaded model
-    subclasses ``HostScheduleModel``.
+    ``TPUModelRunner`` constructs ``HostScheduleSnapshot`` on non-PCP
+    steps (and all-zero snapshots on idle ``dp_lockstep`` non-PCP dummy
+    runs) only when the loaded model subclasses ``HostScheduleModel``.
     """
 
 

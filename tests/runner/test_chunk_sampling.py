@@ -59,6 +59,10 @@ def _runner(*, all_greedy: bool = True, spec_k: int | None = None) -> SimpleName
         ),
         _stage_timing=MagicMock(),
         drafter=None,
+        # The state `stage_h2d_upload` uses for the min_tokens stop table.
+        device=torch.device("cpu"),
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         _greedy_sample=lambda x: torch.argmax(x, dim=-1, keepdim=True),
         _sampler_topk_candidates=lambda *_args: 0,
         _build_padded_sampling_params=lambda _start, _end, logits: (

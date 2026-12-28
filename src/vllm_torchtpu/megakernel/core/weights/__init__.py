@@ -24,7 +24,7 @@ Sublayers:
 from __future__ import annotations
 
 from .eplb import default_eplb_cores, encode_eplb_ecopy, resolve_mapping_ecopy
-from .loader import MappingWeightSource, load_weights
+from .loader import MappingWeightSource, load_module_layer, load_weights
 from .logical import (
     load_hf,
     load_logical_weights,
@@ -68,6 +68,7 @@ __all__ = [
     "load_weights",
     "normalize_hf_for_vllm",
     "pack_inputs",
+    "load_module_layer",
     "pack_logical_weights",
     "pack_spec_inputs",
     "pack_spec_logical_weights",

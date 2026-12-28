@@ -318,6 +318,7 @@ def test_qwen4_exp_import_hierarchy_is_strictly_top_down_and_independent() -> No
         "layers.ple",
         "distributed.sequence_parallel",
     }
+    assert local("mtp.py") <= {"model"}
 
 
 # ── Real Qwen4ExpAttention / AttentionDesc / Qwen4ExpQSA CPU tests ─────────

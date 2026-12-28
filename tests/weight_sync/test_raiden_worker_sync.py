@@ -1287,3 +1287,50 @@ def test_raiden_worker_sync_real_tpu_delta_bind_and_rebind() -> None:
     finally:
         sync.shutdown()
     assert not sync.bound
+
+
+def test_raiden_collect_variables_and_mesh_shapes_with_dcp() -> None:
+    model = Qwen2ForCausalLM(tp_size=8)
+    coords = ShardingCoords(tp_rank=3, tp_size=8, dp_rank=0, dp_size=1)
+    pc_dcp1 = SimpleNamespace(
+        tensor_parallel_size=8,
+        data_parallel_size=1,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=1,
+        enable_expert_parallel=False,
+        enable_eplb=False,
+        eplb_config=None,
+    )
+    pc_dcp4 = SimpleNamespace(
+        tensor_parallel_size=8,
+        data_parallel_size=1,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        decode_context_parallel_size=4,
+        enable_expert_parallel=False,
+        enable_eplb=False,
+        eplb_config=None,
+    )
+
+    vars_dcp1 = raiden_worker_sync.collect_variables_from_manifest(
+        model, coords=coords, parallel_config=pc_dcp1
+    )
+    vars_dcp4 = raiden_worker_sync.collect_variables_from_manifest(
+        model, coords=coords, parallel_config=pc_dcp4
+    )
+    assert [
+        (v.name, v.global_shape, v.shard_dim, v.num_shards, v.shard_domain)
+        for v in vars_dcp4
+    ] == [
+        (v.name, v.global_shape, v.shard_dim, v.num_shards, v.shard_domain)
+        for v in vars_dcp1
+    ]
+
+    shapes_dcp1 = raiden_worker_sync.weight_mesh_shapes(
+        model, coords=coords, parallel_config=pc_dcp1
+    )
+    shapes_dcp4 = raiden_worker_sync.weight_mesh_shapes(
+        model, coords=coords, parallel_config=pc_dcp4
+    )
+    assert shapes_dcp4 == shapes_dcp1

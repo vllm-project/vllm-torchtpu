@@ -40,6 +40,42 @@ For large models such as `Qwen/Qwen3.5-397B-A17B`, `Qwen/Qwen3.5-35B-A3B-FP8`, `
 > supported. `kv_connector_extra_config["use_raiden_connector"]` has been removed
 > and is rejected at startup.
 
+### Align Mamba handoffs with the decode prefix cache
+
+By default the producer leaves one prompt token for the decoder to compute
+its first logits. For a Mamba decoder with prefix caching and
+`mamba_cache_mode="align"`, set these **producer** `kv_connector_extra_config`
+keys to match the **decoder**. For example:
+
+```json
+{
+  "destination_hash_block_size": 16,
+  "destination_drop_eagle_block": true,
+  "destination_num_hash_lookahead_tokens": 0
+}
+```
+
+The hash block size and hash lookahead are non-negative token counts (both
+default to `0`). A zero block size disables alignment. Set the boolean
+`destination_drop_eagle_block` (default `false`) to the decoder's EAGLE block
+drop setting, not merely whether speculative decoding is enabled.
+
+Also set `TPU_RAIDEN_PREFIX_AWARE_LOAD=1` on the **decoder**. Because aligned
+handoffs produce the same prefix for repeated prompts or follow-ups in the same
+block, a decode-local prefix cache hit can cover the full handoff and pull
+nothing; without `TPU_RAIDEN_PREFIX_AWARE_LOAD=1` (off by default), the
+consumer does not release the producer's registration and the producer holds
+those blocks until `TPU_P2P_WAIT_PULL_TIMEOUT`.
+
+The producer stops where it publishes the recurrent state so the decoder
+can reuse that checkpoint on a later turn. Sliding-window page reclamation
+and transfer also use the same prefix. The decoder recomputes the suffix:
+for 40 tokens and 16-token blocks with zero lookahead, this costs 8 tokens
+without block drop and 24 with it, instead of 1 by default. Measure this
+trade-off for your workload. If no positive checkpoint exists (including a
+prompt of one block or less), or the cut would remove any multimodal input,
+the producer keeps the one-token handoff. Sliding-window-only models do not align.
+
 ### Single-Host Disaggregated Serving
 
 To run Prefill and Decode on a single 8-chip TPU host, use
@@ -83,7 +119,9 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
   --port 8400 \
   --tensor-parallel-size 4 \
   --prefill-context-parallel-size 2 \
+  --cp-kv-cache-interleave-size 256 \
   --enable-expert-parallel \
+  --language-model-only \
   --kv-cache-dtype fp8 \
   --block-size 256 \
   --attention-backend CUSTOM \
@@ -216,6 +254,6 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 | `TPU_RAIDEN_CONTROLLER_ADDRESS` | `""` | `host:port` of the Raiden coordinator (`run_raiden_controller.py`). |
 | `TPU_RAIDEN_JOB_NAME` | `""` | Logical role identifier (`prefill` or `decode`) registered with the Raiden controller. |
 | `TPU_RAIDEN_ENGINE_ID` | `"0"` | Unique engine replica ID within the job role. |
-| `TPU_RAIDEN_TRANSFER_PARALLELISM` | `8` | Number of source ranks that transfer KV blocks in parallel (source rank transfer parallelism). Distinct from `TPU_RAIDEN_TRANSFER_STREAMS`, which sets the TCP stream count of each push. |
+| `TPU_RAIDEN_TRANSFER_PARALLELISM` | `8` | Number of source ranks that transfer KV blocks in parallel (source rank transfer parallelism). Must be `1` when `TPU_RAIDEN_DSV4_ADMISSION=1` (validated at startup). Distinct from `TPU_RAIDEN_TRANSFER_STREAMS`, which sets the TCP stream count of each push. |
 | `TPU_RAIDEN_RESHARD_IMPL` | `"controller"` | KV resharding implementation (`controller` or `host`) when Prefill and Decode shardings differ. |
 | `TPU_KV_RESHARD_TRANSPORT` | `"raiden"` | **Deprecated** (new deployments do not need to set it). Transport selector for KV cache resharding, kept only for external launch-config compatibility; defaults to and accepts only `"raiden"` (case-insensitive). Only `TPURaidenConnector` (and its `TPUConnector` alias) reads and validates it, rejecting any other value (for example the removed `"zmq"`) at startup; engines without that connector ignore it. |
