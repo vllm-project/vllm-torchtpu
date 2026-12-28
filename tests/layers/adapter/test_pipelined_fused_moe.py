@@ -794,6 +794,8 @@ class TestMoEForwardPrecisionBranches:
         topk_weights = torch.ones(4, 2, dtype=torch.bfloat16) * 0.5
         topk_ids = torch.zeros(4, 2, dtype=torch.int32)
 
+        # A MagicMock attribute would read as an armed fused EP op.
+        method._fused_moe_ep_op = None
         mock_fused = MagicMock(return_value=x)
         mock_pipelined = MagicMock(return_value=x)
 

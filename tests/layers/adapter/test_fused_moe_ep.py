@@ -43,6 +43,7 @@ _STUB_EP = 2
 _MESH_ORDER_ARG = 4
 _SHARDED_PLAN_ARG = 5
 _WEIGHT_FORMAT_ARG = 6
+_HAS_SCORE_BIAS_ARG = 9
 
 
 def _layer(experts=4, hidden=8, inter=16, **overrides):
@@ -120,6 +121,7 @@ def _armed():
     """Every test here runs as if the operator asked for the kernel."""
     with (
         patch.object(envs, "USE_MOE_FUSED_EP_KERNEL", True),
+        patch.object(envs, "MOE_FUSED_EP_KERNEL_IMPL", None),
         patch.object(envs, "MOE_FUSED_EP_ENABLE_W4A8", True),
         patch.object(envs, "MOE_FUSED_EP_KERNEL_MIN_TOKENS", 1024),
         patch.object(envs, "MOE_FUSED_EP_V2_SHARDED_PLAN", False),
@@ -1386,8 +1388,6 @@ def _bf16_layer(experts=4, hidden=8, inter=16):
     layer.w13_weight = torch.zeros(experts, hidden, 2 * inter, dtype=torch.bfloat16)
     layer.w2_weight = torch.zeros(experts, inter, hidden, dtype=torch.bfloat16)
     del layer.w13_weight_scale_inv, layer.w2_weight_scale_inv
-    # A SimpleNamespace stands in for the module: a buffer is an attribute.
-    layer.register_buffer = lambda name, t, persistent=True: setattr(layer, name, t)
     return layer
 
 
@@ -1397,10 +1397,16 @@ def _prebuild_bf16(layer, **kwargs):
     return _prebuild(layer, weight_format="bf16", weights=weights, **kwargs)
 
 
+def _bf16_flag(enabled=True):
+    """The vLLM config with `tpu_moe_fused_ep_bf16` set to `enabled`."""
+    config = SimpleNamespace(additional_config={"tpu_moe_fused_ep_bf16": enabled})
+    return patch.object(bridge, "get_current_vllm_config_or_none", lambda: config)
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_bf16_requires_explicit_opt_in(enabled):
     seen = []
-    with patch.object(envs, "MOE_FUSED_EP_BF16", enabled):
+    with _bf16_flag(enabled):
         op = _prebuild_bf16(
             _bf16_layer(), build_op=lambda *args, **kw: seen.append(args) or "op"
         )
@@ -1411,11 +1417,86 @@ def test_bf16_requires_explicit_opt_in(enabled):
         assert seen[0][_WEIGHT_FORMAT_ARG] == "bf16"
 
 
-def test_bf16_placeholder_is_one_f32_scale_per_local_expert():
-    layer = _bf16_layer(experts=4)
-    ph = bridge.register_bf16_scale_placeholder(layer)
-    assert bridge.bf16_scale_placeholder(layer) is ph
-    assert ph.shape == (4, 1) and ph.dtype == torch.float32
+@pytest.mark.parametrize(
+    "impl,armed", [(None, True), ("v2", True), ("adaptive", False)]
+)
+def test_bf16_form_is_refused_under_the_adaptive_kernel(monkeypatch, impl, armed):
+    """envs turns USE_MOE_FUSED_EP_KERNEL on for `adaptive` too, which has no
+    bf16 form; arming v2 there would run a kernel nobody selected."""
+    from unittest.mock import Mock
+
+    warn = Mock()
+    monkeypatch.setattr(bridge.logger, "warning_once", warn)
+    monkeypatch.setattr(envs, "MOE_FUSED_EP_KERNEL_IMPL", impl)
+    with _bf16_flag():
+        assert _prebuild_bf16(_bf16_layer()) == ("op" if armed else None)
+    assert warn.called is not armed
+    if not armed:
+        assert "adaptive" in warn.call_args.args[0]
+
+
+def test_bf16_forward_hands_the_op_one_shared_scale_placeholder(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(bridge, "_RANK_BUFFER", None)
+    monkeypatch.setattr(bridge, "_NO_SCALE_BUFFER", None)
+    monkeypatch.setattr(envs, "TPU_MOE_SKIP_PADDED_TOKENS", False)
+    layer = _bf16_layer()
+    op = Mock(side_effect=lambda x, *args: x)
+    with _bf16_flag():
+        assert _prebuild_bf16(layer) == "op"
+    owner = SimpleNamespace(**{bridge.FUSED_MOE_EP_OP_ATTR: op})
+    x = torch.ones(2, 8, dtype=torch.bfloat16)
+    logits = torch.ones(2, 8)
+    out = bridge.fused_moe_ep(
+        owner, x, layer.w13_weight, layer.w2_weight, None, None, logits
+    )
+    assert out is x
+    args = op.call_args.args
+    assert args[3] is bridge._NO_SCALE_BUFFER and args[4] is bridge._NO_SCALE_BUFFER
+    assert args[3].shape == (1, 1) and args[3].dtype == torch.float32
+    assert args[6] is bridge._RANK_BUFFER
+
+
+@pytest.mark.parametrize(
+    "weight_format,inter,armed",
+    [
+        ("bf16", 1024, True),
+        ("bf16", 2048, False),
+        ("fp8", 2048, True),
+        ("fp8", 4096, False),
+    ],
+)
+def test_refuses_experts_too_large_for_vmem(monkeypatch, weight_format, inter, armed):
+    """One bf16 expert of 7168x2048 is 84 MiB of slabs, over the v7x budget:
+    the kernel would raise at compile time, so prebuild refuses and says why."""
+    from unittest.mock import Mock
+
+    from jax.experimental.pallas import tpu as pltpu
+
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    warn = Mock()
+    monkeypatch.setattr(bridge, "tpu_info_or_none", lambda: info)
+    monkeypatch.setattr(bridge.logger, "warning_once", warn)
+    dtype = torch.bfloat16 if weight_format == "bf16" else torch.float8_e4m3fn
+    # Meta tensors: admission reads only shapes and dtypes.
+    layer = _layer(experts=2, hidden=7168, inter=8)
+    layer.w13_weight = torch.empty(2, 7168, 2 * inter, dtype=dtype, device="meta")
+    layer.w2_weight = torch.empty(2, inter, 7168, dtype=dtype, device="meta")
+    scales = (None, None)
+    if weight_format == "fp8":
+        scales = (torch.ones(2, 1, 1, 2 * inter), torch.ones(2, 1, 1, 7168))
+    with _bf16_flag():
+        op = _prebuild(
+            layer,
+            weight_format=weight_format,
+            weights=(layer.w13_weight, layer.w2_weight, *scales),
+        )
+    assert op == ("op" if armed else None)
+    assert warn.called is not armed
+    if not armed:
+        message, *args = warn.call_args.args
+        assert "VMEM" in message % tuple(args)
 
 
 @pytest.mark.parametrize("weight", ["w13_weight", "w2_weight"])
@@ -1423,7 +1504,7 @@ def test_bf16_placeholder_is_one_f32_scale_per_local_expert():
 def test_bf16_form_refuses_other_weight_dtypes(weight, dtype):
     layer = _bf16_layer()
     setattr(layer, weight, getattr(layer, weight).to(dtype))
-    with patch.object(envs, "MOE_FUSED_EP_BF16", True):
+    with _bf16_flag():
         assert _prebuild_bf16(layer) is None
 
 
@@ -1444,7 +1525,7 @@ def test_bf16_op_drops_the_placeholder_scales_before_the_kernel(monkeypatch):
     monkeypatch.setattr(v2, "fused_ep_moe_v2", kernel)
     bridge._build_op(None, 2, True, "silu", None, False, weight_format="bf16")
     x = jnp.ones((8, 8), dtype=jnp.bfloat16)
-    ph = jnp.ones((4, 1), dtype=jnp.float32)
+    ph = jnp.ones((1, 1), dtype=jnp.float32)
     w1 = jnp.zeros((4, 8, 32), dtype=jnp.bfloat16)
     w2 = jnp.zeros((4, 16, 8), dtype=jnp.bfloat16)
     rank = jnp.zeros((1, 1), dtype=jnp.int32)
@@ -1507,6 +1588,7 @@ def _unquantized_method_and_layer(monkeypatch, has_bias):
     layer.register_buffer = lambda name, t, persistent=True: setattr(layer, name, t)
     layer._experts_start = torch.zeros((), dtype=torch.int32)
     layer.moe_config.is_sequence_parallel = True
+    layer.moe_config.moe_parallel_config.is_sequence_parallel = True
     if has_bias:
         layer.w13_bias = torch.nn.Parameter(
             torch.zeros(experts, 2 * inter), requires_grad=False
@@ -1529,27 +1611,41 @@ def _unquantized_method_and_layer(monkeypatch, has_bias):
 
 
 @pytest.mark.parametrize(
-    "flag,has_bias,armed",
-    [(False, False, False), (True, False, True), (True, True, False)],
+    "flag,allowed,has_bias,has_score_bias,armed",
+    [
+        (False, True, False, False, False),
+        (True, True, False, False, True),
+        (True, True, False, True, True),
+        (True, True, True, False, False),
+        (True, False, False, False, False),
+    ],
+    ids=["off", "armed", "armed_score_bias", "expert_bias", "model_opts_out"],
 )
 def test_unquantized_method_arms_and_dispatches_bf16_fused_ep(
-    monkeypatch, flag, has_bias, armed
+    monkeypatch, flag, allowed, has_bias, has_score_bias, armed
 ):
-    """Load and forward through the real method: off without the flag, refused
-    by prebuild (and so logged) for expert biases, armed otherwise. Only an
-    armed layer stages the placeholder and calls `fused_moe_ep`, with the
-    layer's sequence-parallel setting; the rest take the grouped matmul."""
-    monkeypatch.setattr(envs, "MOE_FUSED_EP_BF16", flag)
+    """Load and forward through the real method: off without the flag or where
+    the model opts out, refused by prebuild (and so logged) for expert biases,
+    armed otherwise. Only an armed layer calls `fused_moe_ep`, with no scales,
+    the staged score bias if the layer has one, and the layer's
+    sequence-parallel setting; the rest take the grouped matmul."""
     unquantized, method, layer, built = _unquantized_method_and_layer(
         monkeypatch, has_bias
     )
-    method.process_weights_after_loading(layer)
+    method.allow_fused_ep = allowed
+    if has_score_bias:
+        # f64, so the staged f32 operand can't be the parameter itself.
+        layer.e_score_correction_bias = torch.arange(
+            layer.global_num_experts, dtype=torch.float64
+        )
+    with _bf16_flag(flag):
+        method.process_weights_after_loading(layer)
 
     assert bridge.fused_moe_ep_supported(method) is armed
-    assert hasattr(layer, bridge.FUSED_MOE_EP_BF16_SCALE_ATTR) is armed
     assert len(built) == int(armed)
     if armed:
         assert built[0][0][_WEIGHT_FORMAT_ARG] == "bf16"
+        assert built[0][0][_HAS_SCORE_BIAS_ARG] is has_score_bias
 
     fused, gmm = [], []
     monkeypatch.setattr(
@@ -1576,9 +1672,15 @@ def test_unquantized_method_arms_and_dispatches_bf16_fused_ep(
     assert (len(fused), len(gmm)) == ((1, 0) if armed else (0, 1))
     if armed:
         args, kwargs = fused[0]
-        ph = bridge.bf16_scale_placeholder(layer)
         assert args[0] is layer.w13_weight and args[1] is layer.w2_weight
-        assert args[2] is ph and args[3] is ph
+        assert args[2] is None and args[3] is None
+        score_bias = args[5]
+        if has_score_bias:
+            assert score_bias is getattr(layer, bridge.FUSED_MOE_EP_SCORE_BIAS_ATTR)
+            assert score_bias.dtype == torch.float32
+            assert score_bias.tolist() == layer.e_score_correction_bias.tolist()
+        else:
+            assert score_bias is None
         assert kwargs["is_sequence_parallel"] is True
 
 

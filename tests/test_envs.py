@@ -116,6 +116,7 @@ def test_startup_rejects_use_tpu_pcp_manager_env(monkeypatch, vllm_config, value
         "tpu_fused_rmsnorm_fp8",
         "tpu_defer_kv_connector_init",
         "tpu_moe_remote_scatter",
+        "tpu_moe_fused_ep_bf16",
         "tpu_attn_batched_rpa",
         "tpu_emit_placement",
         "tpu_stage3_park_send_registration",
@@ -227,3 +228,20 @@ def test_routing_gmm_vmem_fraction_warns_where_nothing_reads_it(
     else:
         message, *args = warn.call_args.args
         assert warning in message % tuple(args)
+
+
+@pytest.mark.parametrize(
+    "enabled,fused_ep,warns",
+    [(True, "0", True), (True, "1", False), (False, "0", False)],
+)
+def test_moe_fused_ep_bf16_warns_without_the_fused_ep_kernel(
+    monkeypatch, enabled, fused_ep, warns
+):
+    warn = MagicMock()
+    monkeypatch.setattr(tpu_platform.logger, "warning_once", warn)
+    monkeypatch.delenv("MOE_FUSED_EP_KERNEL_IMPL", raising=False)
+    monkeypatch.setenv("USE_MOE_FUSED_EP_KERNEL", fused_ep)
+    tpu_platform._validate_moe_fused_ep_bf16(
+        SimpleNamespace(additional_config={"tpu_moe_fused_ep_bf16": enabled})
+    )
+    assert warn.called is warns

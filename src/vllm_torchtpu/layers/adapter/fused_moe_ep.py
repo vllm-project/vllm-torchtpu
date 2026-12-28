@@ -49,8 +49,13 @@ import jax.numpy as jnp
 import torch
 from jax.sharding import PartitionSpec
 from torch.tpu.pallas import jax_op
+from vllm.config import get_current_vllm_config_or_none
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.additional_config_flags import (
+    MOE_FUSED_EP_BF16_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.distributed.ep_mesh import (
     EP_AXIS_NAME,
     build_ep_mesh,
@@ -64,6 +69,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
     PACK4,
     TILE_M,
     U32_SUBLANE_TILE,
+    fit_weight_slots,
     prefill_tile_rows,
     token_gather_smem_bytes,
     tpu_info_or_none,
@@ -112,6 +118,10 @@ _OPS: dict[tuple, Any] = {}
 # see the note in fused_ep_moe_v2 on why a value computed inside the traced
 # function turns into a `partition-id` XLA will not accept.
 _RANK_BUFFER: Any = None
+# What `fused_moe_ep` passes for the two scale operands of a layer without
+# weight scales (the bf16 form). The op's signature is fixed, and `call` drops
+# them before the kernel, so one [1, 1] tensor serves every layer.
+_NO_SCALE_BUFFER: Any = None
 
 # The attribute prebuild's result is recorded under, on the quant method that
 # owns the layer. vLLM builds one quant method per MoE layer
@@ -228,8 +238,7 @@ def _build_op(
     # each wrapper below declares the one it returns.
     def call(x, w1, w2, w1_scale, w2_scale, gating, rank, **bias_kw) -> Any:
         if not _form_has_scales:
-            # bf16: the op keeps its seven-operand signature, so the caller
-            # passes placeholder scale operands; the kernel takes none.
+            # bf16: these are `_NO_SCALE_BUFFER`; the kernel takes no scales.
             w1_scale = w2_scale = None
         # The router's top-k selector writes into an f32 accumulator ref, so a
         # bf16 gate output -- which is what the model's gate matmul produces --
@@ -570,8 +579,8 @@ def fused_moe_ep(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
     w2: torch.Tensor,
-    w1_scale: torch.Tensor,
-    w2_scale: torch.Tensor,
+    w1_scale: torch.Tensor | None,
+    w2_scale: torch.Tensor | None,
     router_logits: torch.Tensor,
     score_bias: torch.Tensor | None = None,
     hash_ids: torch.Tensor | None = None,
@@ -586,6 +595,8 @@ def fused_moe_ep(
     quant method, the same object `fused_moe_ep_supported` was asked about;
     only call this when that said yes.
 
+    `w1_scale` and `w2_scale` are None for bf16 weights, which have no scales.
+
     `score_bias` is the layer's `e_score_correction_bias`, [global experts]
     f32, and `hash_ids` is `hash_topk_ids_operand`'s [tokens, topk] i32 table
     lookup. Each must be passed exactly when prebuild saw the corresponding
@@ -594,7 +605,9 @@ def fused_moe_ep(
     answer.
     """
     op = getattr(owner, FUSED_MOE_EP_OP_ATTR)
-    if w1.dtype == torch.float4_e2m1fn_x2:
+    if w1_scale is None or w2_scale is None:
+        scales = (_NO_SCALE_BUFFER, _NO_SCALE_BUFFER)
+    elif w1.dtype == torch.float4_e2m1fn_x2:
         # FP4 scales are already [E, K/block, N]. Even a single block must
         # retain its axis; the per-channel helper would incorrectly drop it.
         scales = (w1_scale, w2_scale)
@@ -760,29 +773,6 @@ def register_score_bias_buffer(layer) -> torch.Tensor | None:
     return staged
 
 
-FUSED_MOE_EP_BF16_SCALE_ATTR = "_tpu_fused_bf16_scale_placeholder"
-
-
-def register_bf16_scale_placeholder(layer) -> torch.Tensor:
-    """A [local_experts, 1] f32 stand-in for the scale operands of the bf16 form.
-
-    The op's signature is fixed at seven operands; the bf16 form carries no
-    weight scales, so `call` drops these before the kernel. Staged once at load
-    so the traced forward does not allocate one per layer per step.
-    """
-    ph = torch.ones(
-        (layer.w13_weight.shape[0], 1),
-        dtype=torch.float32,
-        device=layer.w13_weight.device,
-    )
-    layer.register_buffer(FUSED_MOE_EP_BF16_SCALE_ATTR, ph, persistent=False)
-    return ph
-
-
-def bf16_scale_placeholder(layer) -> torch.Tensor:
-    return getattr(layer, FUSED_MOE_EP_BF16_SCALE_ATTR)
-
-
 def score_bias_operand(layer) -> torch.Tensor | None:
     """The staged bias for this layer, or None. Safe inside a traced forward."""
     return getattr(layer, FUSED_MOE_EP_SCORE_BIAS_ATTR, None)
@@ -895,8 +885,18 @@ def prebuild_fused_moe_ep(
         return None
     if weight_format == "fp4" and not envs.MOE_FUSED_EP_ENABLE_W4A8:
         return None
-    if weight_format == "bf16" and not envs.MOE_FUSED_EP_BF16:
-        return None
+    if weight_format == "bf16":
+        if not additional_config_bool(
+            get_current_vllm_config_or_none(), MOE_FUSED_EP_BF16_KEY
+        ):
+            return None
+        if envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive":
+            logger.warning_once(
+                "Fused EP MoE not engaged: %s selects the v2 kernel, and "
+                "MOE_FUSED_EP_KERNEL_IMPL=adaptive has no bf16 form.",
+                MOE_FUSED_EP_BF16_KEY,
+            )
+            return None
 
     # The experts have to actually be expert-parallel. vLLM builds an EP group
     # for every MoE model whether or not `--enable-expert-parallel` was passed
@@ -977,13 +977,17 @@ def prebuild_fused_moe_ep(
             _SMEM_OVERHEAD_BYTES,
         )
         return None
-    global _RANK_BUFFER
+    global _RANK_BUFFER, _NO_SCALE_BUFFER
     # The kernel's index is this rank's position in the mesh, which is ordered
     # by device id unless PCP or DCP is on, so it is not necessarily the EP rank;
     # `ep_rank_order` has the mapping.
     _RANK_BUFFER = torch.tensor(
         [[ep_mesh_index()]], dtype=torch.int32, device=layer.w13_weight.device
     )
+    if weight_format == "bf16":
+        _NO_SCALE_BUFFER = torch.ones(
+            (1, 1), dtype=torch.float32, device=layer.w13_weight.device
+        )
     mesh_expert_order = _mesh_expert_order(ep)
 
     # The threshold is applied here rather than per step: the op is shape
@@ -1029,6 +1033,10 @@ def prebuild_fused_moe_ep(
         rhs_qb=rhs_qb,
         supplies_hash_ids=supplies_hash_ids,
     )
+    if reason is not None:
+        logger.warning_once("Fused EP MoE not engaged: %s", reason)
+        return None
+    reason = _vmem_refusal(local_experts, hidden, inter, weight_format, rhs_qb)
     if reason is not None:
         logger.warning_once("Fused EP MoE not engaged: %s", reason)
         return None
@@ -1095,6 +1103,43 @@ def prebuild_fused_moe_ep(
             envs.TPU_MOE_COLLECTION_CHUNK_SIZE,
         )
     return op
+
+
+def _vmem_refusal(
+    local_experts: int,
+    hidden: int,
+    inter: int,
+    weight_format: str,
+    rhs_qb: int | None,
+) -> str | None:
+    """Why this expert's kernel build would not fit VMEM, or None.
+
+    The kernel holds whole expert slabs in VMEM and raises at compile time when
+    even one slot is over budget. Checked at TILE_M, which every deployment
+    builds; the taller tile is only taken where it fits.
+    """
+    from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat
+
+    info = tpu_info_or_none()
+    if info is None:  # CPU host: nothing to size against.
+        return None
+    block = {} if rhs_qb is None else {"rhs_qb": rhs_qb}
+    slots = fit_weight_slots(
+        local_experts,
+        TILE_M,
+        hidden,
+        inter,
+        weight_format=WeightFormat(weight_format),
+        info=info,
+        **block,
+    )
+    if slots.fits:
+        return None
+    return (
+        f"the kernel's VMEM buffers need {slots.vmem_bytes / 2**20:.1f} MiB of a "
+        f"{slots.limit / 2**20:.1f} MiB budget for {local_experts} local "
+        f"{weight_format} experts of {hidden}x{inter}"
+    )
 
 
 def fused_moe_ep_unsupported_reason(

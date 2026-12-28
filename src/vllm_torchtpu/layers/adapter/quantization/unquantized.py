@@ -262,6 +262,9 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
     CUDA-only router.select_experts() path.
     """
 
+    # False for layers whose model calls the grouped matmul itself: an armed
+    # fused EP op would never run.
+    allow_fused_ep: bool = True
     # Set at weight load when a model directory's MoE exchange
     # (`SharedFeatures.moe_exchange_module`) armed this layer: that module's
     # `forward`, which owns the layer's EP exchange.
@@ -421,20 +424,18 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
         if exchange is not None:
             exchange.prebuild(layer, self, activation=activation_str, scaled=False)
             self._moe_exchange_forward = exchange.forward
-        # Fused EP kernel for bf16 experts (MOE_FUSED_EP_BF16). Same per-layer
+        # Fused EP kernel for bf16 experts (tpu_moe_fused_ep_bf16). Same per-layer
         # arming contract as the fp8 method: the op is recorded on this method.
         from vllm_torchtpu.layers.adapter.fused_moe_ep import (
             FUSED_MOE_EP_OP_ATTR,
             prebuild_fused_moe_ep,
-            register_bf16_scale_placeholder,
             register_score_bias_buffer,
         )
 
         _ep_op = None
-        # Only with the opt-in. Prebuild makes every refusal (expert biases
-        # included) and logs it; the bf16 form reads no scales, so none are
-        # passed. The placeholder buffer is staged only for an armed layer.
-        if envs.USE_MOE_FUSED_EP_KERNEL and envs.MOE_FUSED_EP_BF16:
+        # Prebuild checks the bf16 opt-in and makes every refusal (expert biases
+        # included), with a log line. bf16 weights have no scales.
+        if envs.USE_MOE_FUSED_EP_KERNEL and self.allow_fused_ep:
             _ep_op = prebuild_fused_moe_ep(
                 layer,
                 topk=layer.moe_config.experts_per_token,
@@ -445,7 +446,6 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             )
         setattr(self, FUSED_MOE_EP_OP_ATTR, _ep_op)
         if _ep_op is not None:
-            register_bf16_scale_placeholder(layer)
             register_score_bias_buffer(layer)
 
     def _forward_monolithic_tpu(
@@ -462,21 +462,19 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             "[moe] process_weights_after_loading did not run for this layer"
         )
         from vllm_torchtpu.layers.adapter.fused_moe_ep import (
-            bf16_scale_placeholder,
             fused_moe_ep,
             fused_moe_ep_supported,
             score_bias_operand,
         )
 
         if fused_moe_ep_supported(self):
-            ph = bf16_scale_placeholder(layer)
             return fused_moe_ep(
                 self,
                 x,
                 layer.w13_weight,
                 layer.w2_weight,
-                ph,
-                ph,
+                None,
+                None,
                 router_logits,
                 score_bias_operand(layer),
                 is_sequence_parallel=layer.moe_config.is_sequence_parallel,
