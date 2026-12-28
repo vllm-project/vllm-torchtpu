@@ -1262,8 +1262,10 @@ class TPUConnectorScheduler:
         if request.prompt_token_ids is None:
             return
         request.prompt_token_ids.pop()
-        request._all_token_ids.pop()
         request.num_prompt_tokens -= 1
+        # A packed prompt (core/packed_prompt_ids.py) is one array under both names.
+        if len(request._all_token_ids) > request.num_prompt_tokens:
+            request._all_token_ids.pop()
         if request.kv_transfer_params is None:
             request.kv_transfer_params = {}
         request.kv_transfer_params["_p_side_truncated"] = True

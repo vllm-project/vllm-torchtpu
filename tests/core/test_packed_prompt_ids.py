@@ -312,14 +312,19 @@ def test_resumable_requests_keep_the_list(array_prompt):
 
 
 def test_engines_whose_kv_connector_reads_tokens_keep_the_list(array_prompt):
-    """KV connectors slice, copy and pop every request's token list, with or
-    without kv_transfer_params (offload hashing, P/D producer truncation). The
-    P/D decode side reads only its length."""
-    prefill, decode = (
-        types.SimpleNamespace(kv_connector="TPURaidenConnector", kv_role=role)
-        for role in ("kv_producer", "kv_consumer")
-    )
-    engine_core_built(kv_transfer_config=prefill)
+    """Some KV connectors slice and copy every request's token list, with or
+    without kv_transfer_params (offload hashing). TPURaidenConnector and the
+    host prefix tier do not; a TPUMultiConnector does when a child does."""
+
+    def multi(*names):
+        children = [{"kv_connector": name} for name in names]
+        return types.SimpleNamespace(
+            kv_connector="TPUMultiConnector",
+            kv_connector_extra_config={"connectors": children},
+        )
+
+    raiden, host = "TPURaidenConnector", "TPUHostPrefixConnector"
+    engine_core_built(kv_transfer_config=multi(raiden, "LMCacheConnectorV1"))
     ids = random_ids(40)
     for extra_args in (None, {"kv_transfer_params": {"x": 1}}):
         request = core_request(ids)
@@ -328,9 +333,33 @@ def test_engines_whose_kv_connector_reads_tokens_keep_the_list(array_prompt):
         decoded = MsgpackDecoder(EngineCoreRequest).decode(over_zmq(frames))
         assert type(decoded.prompt_token_ids) is list
         assert decoded.prompt_token_ids == ids
-    for connector in (None, decode):
+    for connector in (
+        None,
+        types.SimpleNamespace(kv_connector=raiden),
+        multi(raiden, host),
+    ):
         engine_core_built(kv_transfer_config=connector)
         assert type(received_request(ids).prompt_token_ids) is packed_ids.PromptIds
+
+
+@pytest.mark.parametrize("form", [list, packed_ids.PromptIds])
+def test_prefill_drops_one_prompt_token_at_admission(array_prompt, form):
+    """The packed prompt is one array under both of the request's names."""
+    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+        TPUConnectorScheduler,
+    )
+
+    ids = random_ids(3 * BLOCK + 1)
+    engine_core_built(kv_transfer_config=None)
+    received = received_request(ids)
+    if form is list:
+        received.prompt_token_ids = list(ids)
+    request = Request.from_engine_core_request(received, None)
+    assert type(request.prompt_token_ids) is form
+    TPUConnectorScheduler._maybe_truncate_prompt_for_handoff(None, request)
+    assert list(request.prompt_token_ids) == ids[:-1]
+    assert list(request.all_token_ids) == ids[:-1]
+    assert request.num_tokens == request.num_prompt_tokens == len(ids) - 1
 
 
 def same_tokens(array_request, list_request):

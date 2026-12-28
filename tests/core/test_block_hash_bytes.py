@@ -179,9 +179,9 @@ def test_hasher_arguments_read_from_vllm_closure():
     assert block_hash_bytes._hasher_arguments(lambda request: []) is None
 
 
-PREFILL, DECODE = (
-    SimpleNamespace(kv_connector="TPURaidenConnector", kv_role=role)
-    for role in ("kv_producer", "kv_consumer")
+RAIDEN, LMCACHE = (
+    SimpleNamespace(kv_connector=name)
+    for name in ("TPURaidenConnector", "LMCacheConnectorV1")
 )
 
 
@@ -189,8 +189,8 @@ PREFILL, DECODE = (
     ("config", "leaves"),
     [
         (SimpleNamespace(kv_transfer_config=None, kv_events_config=None), False),
-        (SimpleNamespace(kv_transfer_config=PREFILL, kv_events_config=None), True),
-        (SimpleNamespace(kv_transfer_config=DECODE, kv_events_config=None), False),
+        (SimpleNamespace(kv_transfer_config=LMCACHE, kv_events_config=None), True),
+        (SimpleNamespace(kv_transfer_config=RAIDEN, kv_events_config=None), False),
         (
             SimpleNamespace(
                 kv_transfer_config=None,
@@ -208,8 +208,8 @@ def test_hashes_that_leave_the_process_keep_vllm_hasher(config, leaves):
     ("kv_transfer_config", "hash_fn", "byte_hashing"),
     [
         (None, sha256, True),
-        (DECODE, sha256, True),
-        (PREFILL, sha256, False),
+        (RAIDEN, sha256, True),
+        (LMCACHE, sha256, False),
         (None, sha256_cbor, False),
     ],
 )

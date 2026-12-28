@@ -132,8 +132,8 @@ class PromptIds(array):
 class TokenIds(Sequence):
     """A prompt array followed by a list of tokens appended after it.
 
-    The prompt is never changed (``_keeps_array``), so a copy shares it and
-    copies only the tail: the scheduler copies a request's tokens for the model
+    The prompt never changes after admission (``_keeps_array``), so a copy
+    shares it and copies only the tail: the scheduler copies a request's tokens for the model
     runner each time the request returns after a step without it.
     """
 
@@ -205,22 +205,29 @@ class TokenIds(Sequence):
 _engine_keeps_arrays = False
 
 
-def connector_reads_tokens(vllm_config: Any) -> bool:
-    """Whether the KV connector reads a request's token ids or block hashes.
+# TPURaidenConnector reads a prompt's length, and its prefill side may drop the
+# last token at admission. TPUHostPrefixConnector uses block hashes only as keys
+# of its own host pool.
+_TOKEN_BLIND_CONNECTORS = {"TPURaidenConnector", "TPUHostPrefixConnector"}
 
-    The decode side of TPURaidenConnector does not: it pulls the blocks that the
-    prefill side's kv_transfer_params name, and uses only the prompt's length."""
+
+def connector_reads_tokens(vllm_config: Any) -> bool:
+    """Whether the KV connector, or a child of a TPUMultiConnector, reads a
+    request's token ids or sends its block hashes out of the engine core."""
     kv = vllm_config.kv_transfer_config
-    return kv is not None and (kv.kv_connector, kv.kv_role) != (
-        "TPURaidenConnector",
-        "kv_consumer",
-    )
+    if kv is None:
+        return False
+    names = {kv.kv_connector}
+    if kv.kv_connector == "TPUMultiConnector":
+        children = kv.kv_connector_extra_config["connectors"]
+        names = {child["kv_connector"] for child in children}
+    return not names <= _TOKEN_BLIND_CONNECTORS
 
 
 def _keeps_array(request: Any) -> bool:
     """vLLM edits the prompt list of a resumable (streaming) request in place,
-    and some KV connectors slice, copy or pop the token list of any request
-    (offload hashing, P/D producer truncation), so those keep the list."""
+    and some KV connectors slice or copy the token list of any request
+    (offload hashing), so those keep the list."""
     return _engine_keeps_arrays and not request.resumable
 
 

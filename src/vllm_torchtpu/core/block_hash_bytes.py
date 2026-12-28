@@ -14,7 +14,7 @@ vLLM's pickled form. Up to sha256 collisions, two blocks get equal hashes
 exactly when their parent hash, token ids and extra keys are equal, as before,
 so the prefix cache finds the same blocks; only the hash values differ. The
 hashes stay inside one engine process, so the change applies only when no KV
-connector or KV event publisher reads them (the P/D decode side does not), and only for vLLM's default
+connector or KV event publisher sends them out (``connector_reads_tokens``), and only for vLLM's default
 ``sha256`` algorithm. It is installed in the engine-core process
 (patch_registry's ``engine_core`` stage).
 """
@@ -154,6 +154,10 @@ def get_request_block_hasher(
                     extra_keys,
                 )
             new_block_hashes.append(parent)
+        if packed is not None:
+            # The prefill connector then shortens the received array, which it
+            # cannot while a view exists; a kept frame would hold this one.
+            packed.release()
         return new_block_hashes
 
     return request_block_hasher
