@@ -18,7 +18,7 @@ The API server renders chat templates and tokenizes prompts on
 (vLLM default 1). With one worker, a request's template waits behind another
 request's tokenization. More workers run them side by side: the segment
 tokenizer (segment_tokenize.py) holds its lock only for cache lookups and
-inserts, and runs ``encode_batch`` on a private backend copy outside it.
+inserts, and runs ``encode_batch_fast`` on a private backend copy outside it.
 
 ``ModelConfig.compute_hash()`` hashes ``renderer_num_workers`` (the pinned vLLM
 does not list it in ``ignored_factors``), and that hash is part of the compile
