@@ -124,6 +124,8 @@ class GlmLoopHandoff:
         # Decoupled phase0 / phase1 receive-credit tracking keyed by generation.
         self._phase0_recv_counts: dict[int, int] = {}
         self._phase1_recv_counts: dict[int, int] = {}
+        # Cached zero residuals per padded row count (matching PPBuffered).
+        self._zero_residuals: dict[int, torch.Tensor] = {}
         self._closed = False
 
     def _record_error(self, exc: BaseException) -> None:
@@ -268,6 +270,7 @@ class GlmLoopHandoff:
             ):
                 raise RuntimeError("GLM Loop closed with an unfinished step")
         finally:
+            self._zero_residuals.clear()
             for sender in self._senders.values():
                 sender.shutdown()
             for link in self.links.values():
@@ -423,9 +426,13 @@ class GlmLoopHandoff:
                 self._release_recvs(count)
                 raise
         value, *extras = packet
+        zero = self._zero_residuals.get(rows)
+        if zero is None or zero.dtype != value.dtype or zero.device != value.device:
+            zero = torch.zeros_like(value)
+            self._zero_residuals[rows] = zero
         inputs = {
             "hidden_states": value,
-            "residual": torch.zeros_like(value),
+            "residual": zero,
             **dict(zip(_FIELDS[hop], extras, strict=True)),
         }
         return inputs, count

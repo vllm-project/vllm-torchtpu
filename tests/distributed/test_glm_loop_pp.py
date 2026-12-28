@@ -505,3 +505,43 @@ def test_ici_receive_credit_cap_blocks_above_seven(monkeypatch, column):
     link.finish_phase1(g3, 16, dict(hidden_states=x, residual=x))
     assert link._max_observed_recvs <= pp._MAX_RECEIVES
     link.close()
+
+
+def test_zero_residuals_cached_per_row_bucket(monkeypatch, column):
+    local, _ = column
+    local.stage = 1
+    monkeypatch.setattr(
+        pp.IciLink,
+        "receive",
+        lambda link, tag, rows: tuple(
+            torch.zeros((rows, *shape), dtype=dtype) for shape, dtype in link.specs
+        ),
+    )
+    monkeypatch.setattr(pp.IciLink, "send", lambda *args: None)
+    event = SimpleNamespace(record=lambda: None, synchronize=lambda: None)
+    monkeypatch.setattr(torch.tpu, "Event", lambda: event)
+
+    link = pp.GlmLoopHandoff(torch.device("cpu"), 64, 8, 4, torch.float32, depth=2)
+    link.begin_step([16, 32, 16])
+    g1, p0_a = link.start_phase0(16)
+    g2, p0_b = link.start_phase0(32)
+    g3, p0_c = link.start_phase0(16)
+    assert p0_a["residual"] is p0_c["residual"]
+    assert p0_a["residual"] is not p0_b["residual"]
+    assert p0_a["residual"].shape == (16, 8)
+    assert p0_b["residual"].shape == (32, 8)
+    x16 = torch.zeros(16, 8)
+    x32 = torch.zeros(32, 8)
+    for g, x, rows in ((g1, x16, 16), (g2, x32, 32), (g3, x16, 16)):
+        btopk = torch.zeros((rows, 4), dtype=torch.int32)
+        beta = torch.zeros((rows, 1), dtype=torch.float32)
+        link.finish_phase0(
+            g, rows, dict(hidden_states=x, residual=x, boundary_topk=btopk)
+        )
+        p1 = link.start_phase1(g, rows, cycle_input=x, beta=beta)
+        assert p1["residual"] is (p0_a["residual"] if rows == 16 else p0_b["residual"])
+        link.finish_phase1(
+            g, rows, dict(hidden_states=x, residual=x, cycle_input=x, beta=beta)
+        )
+    link.close()
+    assert link._zero_residuals == {}

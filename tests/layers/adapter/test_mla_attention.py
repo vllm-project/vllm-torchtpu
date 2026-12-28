@@ -2484,3 +2484,53 @@ def test_dual_bank_reuses_captured_gathered_kv_and_skips_prefix_gather(
         dst_layer.sparse_mla_prefix_read_lse_op.assert_called_once()
     else:
         dst_layer.sparse_mla_dcp_prefix_read_lse_op.assert_called_once()
+
+
+def test_dual_bank_persistent_slot_ctx_dispatches_in_place_ops(monkeypatch):
+    """When _loop_gkv_slot_ctx is active (folded PP4), Cycle 0 writes in place
+    via sparse_mla_export_slot_op_* and Cycle 1 reads via
+    sparse_mla_gathered_slot_prefix_lse_op_* without dynamic outputs."""
+    impl, src_layer, inputs, op_out = _make_impl_and_layer(k_scale=1.0, num_tokens=8)
+    _, dst_layer, dst_inputs, _ = _make_impl_and_layer(k_scale=1.0, num_tokens=8)
+    impl.dcp_size = 1
+    impl.pcp_kv_gather = False
+
+    src_layer.layer_name = "model.layers.4.self_attn.attn"
+    dst_layer.layer_name = "model.layers.10.self_attn.attn"
+    dst_layer.loop_source_layer_name = src_layer.layer_name
+    dst_layer.__dict__["loop_source_mla_attn"] = src_layer
+    dst_layer.loop_swa_window = 128
+
+    unified_cache = (torch.zeros((2, 9, 128), dtype=torch.int32),)
+    topk = torch.zeros((8, 32), dtype=torch.int32)
+    inputs["kv_cache"] = unified_cache
+    inputs["topk_indices"] = topk
+    dst_inputs["kv_cache"] = unified_cache
+    dst_inputs["topk_indices"] = topk
+
+    slot_nope = (torch.zeros((16, 32, 128), dtype=torch.int32),)
+    slot_rope = (torch.zeros((16, 8, 128), dtype=torch.int32),)
+    slot_lens = torch.zeros((2, 16), dtype=torch.int32)
+    lse_zeros = torch.zeros((8, src_layer.num_heads), dtype=torch.float32)
+
+    export_slot_mock = MagicMock(return_value=op_out)
+    prefix_slot_mock = MagicMock(return_value=(op_out, lse_zeros))
+    src_layer.sparse_mla_export_slot_op_1 = export_slot_mock
+    dst_layer.sparse_mla_gathered_slot_prefix_lse_op_1 = prefix_slot_mock
+    dst_layer.sparse_mla_window_lse_op = MagicMock(return_value=(op_out, lse_zeros))
+    dst_layer.sparse_mla_prefix_read_lse_op = MagicMock(
+        return_value=(op_out, lse_zeros)
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.attention.attention.get_attention_context",
+        lambda _name: (inputs["attn_metadata"], None, unified_cache, None),
+    )
+
+    src_layer.__dict__["_loop_gkv_slot_ctx"] = (slot_nope, slot_rope, slot_lens, 0, 8)
+    impl.forward(layer=src_layer, **inputs)
+    assert "_captured_loop_gathered_kv" not in src_layer.__dict__
+    export_slot_mock.assert_called_once()
+
+    impl.forward(layer=dst_layer, **dst_inputs)
+    prefix_slot_mock.assert_called_once()
+    dst_layer.sparse_mla_prefix_read_lse_op.assert_not_called()

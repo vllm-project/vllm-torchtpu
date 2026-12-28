@@ -3340,6 +3340,364 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
         u_op.register_fake(_fake_u)
         return u_op
 
+    def _build_sparse_mla_export_gathered_into_slot_op(
+        self,
+        layer: Any,
+        *,
+        num_slot_chunks: int,
+        layer_idx: int,
+        chunk_cap: int,
+    ):
+        """Cycle-0 unified sparse MLA op writing gathered KV in place into a
+        persistent ping-pong slot (1-chunk or 8-chunk signature)."""
+        from vllm_torchtpu.layers.core.attention_interface import (
+            sparse_mla_attention_unified_into_slot,
+        )
+
+        vllm_context = get_vllm_model_wrapper_context()
+        config = cast("VllmConfig | None", vllm_context.vllm_config)
+        gather_ring = sparse_mla_sc_gather_ring(config)
+        tune_glm52 = _use_glm52_sparse_mla(config)
+        k_scale = None
+        if layer.kv_cache_quantized_dtype is not None:
+            _, k_scale, _ = self._get_kv_scales(layer)
+        (unified_spec,) = layer.mla_kv_spec
+
+        def _run_core(
+            kv_cache_u: jax.Array,
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            kv_c_normed: jax.Array,
+            k_pe: jax.Array,
+            topk_indices: jax.Array,
+            seq_lens: jax.Array,
+            block_tables: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            slot_nope_bufs: tuple[jax.Array, ...],
+            slot_rope_bufs: tuple[jax.Array, ...],
+            slot_lens_buf: jax.Array,
+        ) -> tuple[jax.Array, ...]:
+            new_kv, out, new_nope, new_rope, new_lens = (
+                sparse_mla_attention_unified_into_slot(
+                    ql_nope,
+                    q_pe,
+                    kv_c_normed,
+                    k_pe,
+                    kv_cache_u,
+                    topk_indices,
+                    seq_lens,
+                    block_tables,
+                    query_start_loc,
+                    request_distribution,
+                    slot_nope_bufs,
+                    slot_rope_bufs,
+                    slot_lens_buf,
+                    layer_idx,
+                    chunk_cap,
+                    vllm_context.mesh,
+                    unified_spec,
+                    sm_scale=layer.scale,
+                    k_scale=k_scale,
+                    sparsecore_gather_ring=gather_ring,
+                    tune_glm52=tune_glm52,
+                )
+            )
+            return new_kv, out, *new_nope, *new_rope, new_lens
+
+        if num_slot_chunks == 1:
+
+            def export_core_1(
+                kv_cache_u: jax.Array,
+                ql_nope: jax.Array,
+                q_pe: jax.Array,
+                kv_c_normed: jax.Array,
+                k_pe: jax.Array,
+                topk_indices: jax.Array,
+                seq_lens: jax.Array,
+                block_tables: jax.Array,
+                query_start_loc: jax.Array,
+                request_distribution: jax.Array,
+                gn0: jax.Array,
+                gr0: jax.Array,
+                slot_lens: jax.Array,
+            ) -> tuple[jax.Array, ...]:
+                return _run_core(
+                    kv_cache_u,
+                    ql_nope,
+                    q_pe,
+                    kv_c_normed,
+                    k_pe,
+                    topk_indices,
+                    seq_lens,
+                    block_tables,
+                    query_start_loc,
+                    request_distribution,
+                    (gn0,),
+                    (gr0,),
+                    slot_lens,
+                )
+
+            core_fn: Any = export_core_1
+            donate_argnums: tuple[int, ...] = (0, 10, 11, 12)
+        elif num_slot_chunks == 8:
+
+            def export_core_8(
+                kv_cache_u: jax.Array,
+                ql_nope: jax.Array,
+                q_pe: jax.Array,
+                kv_c_normed: jax.Array,
+                k_pe: jax.Array,
+                topk_indices: jax.Array,
+                seq_lens: jax.Array,
+                block_tables: jax.Array,
+                query_start_loc: jax.Array,
+                request_distribution: jax.Array,
+                gn0: jax.Array,
+                gn1: jax.Array,
+                gn2: jax.Array,
+                gn3: jax.Array,
+                gn4: jax.Array,
+                gn5: jax.Array,
+                gn6: jax.Array,
+                gn7: jax.Array,
+                gr0: jax.Array,
+                gr1: jax.Array,
+                gr2: jax.Array,
+                gr3: jax.Array,
+                gr4: jax.Array,
+                gr5: jax.Array,
+                gr6: jax.Array,
+                gr7: jax.Array,
+                slot_lens: jax.Array,
+            ) -> tuple[jax.Array, ...]:
+                return _run_core(
+                    kv_cache_u,
+                    ql_nope,
+                    q_pe,
+                    kv_c_normed,
+                    k_pe,
+                    topk_indices,
+                    seq_lens,
+                    block_tables,
+                    query_start_loc,
+                    request_distribution,
+                    (gn0, gn1, gn2, gn3, gn4, gn5, gn6, gn7),
+                    (gr0, gr1, gr2, gr3, gr4, gr5, gr6, gr7),
+                    slot_lens,
+                )
+
+            core_fn = export_core_8
+            donate_argnums = (0, *range(10, 27))
+        else:
+            raise ValueError(
+                "Unsupported persistent gathered-KV slot chunk count: "
+                f"{num_slot_chunks}"
+            )
+
+        op_name = (
+            f"pallas::sparse_mla_unified_export_slot{num_slot_chunks}_"
+            f"c{chunk_cap}_{layer.layer_name.replace('.', '_')}"
+        )
+        export_op = pallas.jax_op(op_name, core_fn, donate_argnums=donate_argnums)
+
+        def _fake_export_slot(
+            kv_cache_u,
+            ql_nope,
+            q_pe,
+            kv_c_normed,
+            k_pe,
+            topk_indices,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            *slot_tensors,
+        ):
+            del q_pe, kv_c_normed, k_pe, topk_indices
+            del seq_lens, block_tables, query_start_loc, request_distribution
+            out_shape = (ql_nope.size(0), layer.num_heads, layer.kv_lora_rank)
+            return (
+                torch.empty_like(kv_cache_u),
+                ql_nope.new_empty(out_shape),
+                *(torch.empty_like(t) for t in slot_tensors),
+            )
+
+        export_op.register_fake(_fake_export_slot)
+
+        def export_slot_impl(
+            unified_cache: torch.Tensor,
+            ql_nope: torch.Tensor,
+            q_pe: torch.Tensor,
+            kv_c_normed: torch.Tensor,
+            k_pe: torch.Tensor,
+            topk_indices: torch.Tensor,
+            seq_lens: torch.Tensor,
+            block_tables: torch.Tensor,
+            query_start_loc: torch.Tensor,
+            request_distribution: torch.Tensor,
+            slot_nope_bufs: tuple[torch.Tensor, ...],
+            slot_rope_bufs: tuple[torch.Tensor, ...],
+            slot_lens_buf: torch.Tensor,
+        ) -> torch.Tensor:
+            res = export_op(
+                unified_cache,
+                ql_nope,
+                q_pe,
+                kv_c_normed,
+                k_pe,
+                topk_indices,
+                seq_lens,
+                block_tables,
+                query_start_loc,
+                request_distribution,
+                *slot_nope_bufs,
+                *slot_rope_bufs,
+                slot_lens_buf,
+            )
+            new_unified = res[0]
+            outputs = res[1]
+            new_nope = res[2 : 2 + num_slot_chunks]
+            new_rope = res[2 + num_slot_chunks : 2 + 2 * num_slot_chunks]
+            new_lens = res[-1]
+            unified_cache.copy_(new_unified)
+            for i in range(num_slot_chunks):
+                slot_nope_bufs[i].copy_(new_nope[i])
+            for i in range(num_slot_chunks):
+                slot_rope_bufs[i].copy_(new_rope[i])
+            slot_lens_buf.copy_(new_lens)
+            return outputs
+
+        return export_slot_impl
+
+    def _build_sparse_mla_gathered_slot_prefix_lse_op(
+        self,
+        layer: Any,
+        *,
+        num_slot_chunks: int,
+        layer_idx: int,
+        chunk_cap: int,
+    ):
+        """Cycle-1 Bank A op reading directly from a persistent HBM slot."""
+        from vllm_torchtpu.layers.core.attention_interface import (
+            sparse_mla_from_gathered_kv_slot,
+        )
+
+        vllm_context = get_vllm_model_wrapper_context()
+        config = cast("VllmConfig | None", vllm_context.vllm_config)
+        gather_ring = sparse_mla_sc_gather_ring(config)
+        tune_glm52 = _use_glm52_sparse_mla(config)
+        k_scale = None
+        if layer.kv_cache_quantized_dtype is not None:
+            _, k_scale, _ = self._get_kv_scales(layer)
+
+        def _run_prefix(
+            ql_nope: jax.Array,
+            q_pe: jax.Array,
+            query_start_loc: jax.Array,
+            request_distribution: jax.Array,
+            slot_nope_bufs: tuple[jax.Array, ...],
+            slot_rope_bufs: tuple[jax.Array, ...],
+            slot_lens_buf: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return sparse_mla_from_gathered_kv_slot(
+                ql_nope,
+                q_pe,
+                slot_nope_bufs,
+                slot_rope_bufs,
+                slot_lens_buf,
+                query_start_loc,
+                request_distribution,
+                layer_idx,
+                chunk_cap,
+                vllm_context.mesh,
+                sm_scale=layer.scale,
+                k_scale=k_scale,
+                sparsecore_gather_ring=gather_ring,
+                tune_glm52=tune_glm52,
+            )
+
+        if num_slot_chunks == 1:
+
+            def prefix_core_1(
+                ql_nope: jax.Array,
+                q_pe: jax.Array,
+                query_start_loc: jax.Array,
+                request_distribution: jax.Array,
+                gn0: jax.Array,
+                gr0: jax.Array,
+                slot_lens: jax.Array,
+            ) -> tuple[jax.Array, jax.Array]:
+                return _run_prefix(
+                    ql_nope,
+                    q_pe,
+                    query_start_loc,
+                    request_distribution,
+                    (gn0,),
+                    (gr0,),
+                    slot_lens,
+                )
+
+            core_fn: Any = prefix_core_1
+        elif num_slot_chunks == 8:
+
+            def prefix_core_8(
+                ql_nope: jax.Array,
+                q_pe: jax.Array,
+                query_start_loc: jax.Array,
+                request_distribution: jax.Array,
+                gn0: jax.Array,
+                gn1: jax.Array,
+                gn2: jax.Array,
+                gn3: jax.Array,
+                gn4: jax.Array,
+                gn5: jax.Array,
+                gn6: jax.Array,
+                gn7: jax.Array,
+                gr0: jax.Array,
+                gr1: jax.Array,
+                gr2: jax.Array,
+                gr3: jax.Array,
+                gr4: jax.Array,
+                gr5: jax.Array,
+                gr6: jax.Array,
+                gr7: jax.Array,
+                slot_lens: jax.Array,
+            ) -> tuple[jax.Array, jax.Array]:
+                return _run_prefix(
+                    ql_nope,
+                    q_pe,
+                    query_start_loc,
+                    request_distribution,
+                    (gn0, gn1, gn2, gn3, gn4, gn5, gn6, gn7),
+                    (gr0, gr1, gr2, gr3, gr4, gr5, gr6, gr7),
+                    slot_lens,
+                )
+
+            core_fn = prefix_core_8
+        else:
+            raise ValueError(
+                "Unsupported persistent gathered-KV slot chunk count: "
+                f"{num_slot_chunks}"
+            )
+
+        op = pallas.jax_op(
+            f"pallas::sparse_mla_gathered_slot{num_slot_chunks}_"
+            f"c{chunk_cap}_prefix_lse_{layer.layer_name.replace('.', '_')}",
+            core_fn,
+            donate_argnums=None,
+        )
+
+        def _fake_prefix_slot(ql_nope, *rest, **kwargs):
+            del rest, kwargs
+            return (
+                torch.empty_like(ql_nope),
+                ql_nope.new_empty(ql_nope.shape[:2], dtype=torch.float32),
+            )
+
+        op.register_fake(_fake_prefix_slot)
+        return op
+
     def _build_sparse_mla_dcp_gathered_prefix_lse_op(
         self, layer: Any, dcp_size: int, interleave_size: int
     ):
@@ -4421,6 +4779,11 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                     if source_mla is None
                     else source_mla.__dict__.get("_captured_loop_gathered_kv")
                 )
+                slot_gkv_ctx = (
+                    None
+                    if source_mla is None
+                    else source_mla.__dict__.get("_loop_gkv_slot_ctx")
+                )
                 if self.dcp_size > 1:
                     assert (
                         getattr(layer, "sparse_mla_window_lse_op", None) is not None
@@ -4570,7 +4933,66 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                                 layer, int(layer.loop_swa_window)
                             )
                         )
-                    if cached_gathered_kv is not None:
+                    if slot_gkv_ctx is not None:
+                        (
+                            slot_nope,
+                            slot_rope,
+                            slot_lens,
+                            slot_layer_idx,
+                            slot_chunk_cap,
+                        ) = slot_gkv_ctx
+                        use_chunks = len(slot_nope)
+                        prefix_slot_op = (
+                            getattr(
+                                layer,
+                                "sparse_mla_gathered_slot_prefix_lse_op_1",
+                                None,
+                            )
+                            if use_chunks == 1
+                            else getattr(
+                                layer,
+                                "sparse_mla_gathered_slot_prefix_lse_op_8",
+                                None,
+                            )
+                        )
+                        if prefix_slot_op is None:
+                            prefix_slot_op = (
+                                self._build_sparse_mla_gathered_slot_prefix_lse_op(
+                                    layer,
+                                    num_slot_chunks=use_chunks,
+                                    layer_idx=slot_layer_idx,
+                                    chunk_cap=slot_chunk_cap,
+                                )
+                            )
+                            if use_chunks == 1:
+                                layer.sparse_mla_gathered_slot_prefix_lse_op_1 = (
+                                    prefix_slot_op
+                                )
+                            else:
+                                layer.sparse_mla_gathered_slot_prefix_lse_op_8 = (
+                                    prefix_slot_op
+                                )
+                        window_out, window_lse = layer.sparse_mla_window_lse_op(
+                            kv_cache,
+                            ql_nope_flat,
+                            q_pe_flat,
+                            kv_c_normed_flat,
+                            k_pe_flat,
+                            attn_metadata.seq_lens,
+                            attn_metadata.block_tables,
+                            attn_metadata.query_start_loc,
+                            attn_metadata.request_distribution,
+                        )
+                        prefix_out, prefix_lse = prefix_slot_op(
+                            ql_nope_flat,
+                            q_pe_flat,
+                            source_metadata.query_start_loc,
+                            source_metadata.request_distribution,
+                            *slot_nope,
+                            *slot_rope,
+                            slot_lens,
+                        )
+                    elif cached_gathered_kv is not None:
                         if (
                             getattr(layer, "sparse_mla_gathered_prefix_lse_op", None)
                             is None
@@ -4769,13 +5191,61 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                     spans_pcp=self.pcp_kv_gather,
                 )
             else:
+                slot_gkv_ctx = (
+                    layer.__dict__.get("_loop_gkv_slot_ctx")
+                    if len(kv_cache) == 1
+                    else None
+                )
                 capture_gkv = (
-                    bool(layer.__dict__.get("_capture_loop_gathered_kv", False))
+                    slot_gkv_ctx is None
+                    and bool(layer.__dict__.get("_capture_loop_gathered_kv", False))
                     and len(kv_cache) == 1
                     and ql_nope_flat.shape[0] % 8 == 0
                     and topk_indices.shape[1] % 32 == 0
                 )
-                if capture_gkv:
+                if slot_gkv_ctx is not None:
+                    (
+                        slot_nope,
+                        slot_rope,
+                        slot_lens,
+                        slot_layer_idx,
+                        slot_chunk_cap,
+                    ) = slot_gkv_ctx
+                    use_chunks = len(slot_nope)
+                    export_slot_op = (
+                        getattr(layer, "sparse_mla_export_slot_op_1", None)
+                        if use_chunks == 1
+                        else getattr(layer, "sparse_mla_export_slot_op_8", None)
+                    )
+                    if export_slot_op is None:
+                        export_slot_op = (
+                            self._build_sparse_mla_export_gathered_into_slot_op(
+                                layer,
+                                num_slot_chunks=use_chunks,
+                                layer_idx=slot_layer_idx,
+                                chunk_cap=slot_chunk_cap,
+                            )
+                        )
+                        if use_chunks == 1:
+                            layer.sparse_mla_export_slot_op_1 = export_slot_op
+                        else:
+                            layer.sparse_mla_export_slot_op_8 = export_slot_op
+                    outputs = export_slot_op(
+                        kv_cache[0],
+                        ql_nope_flat,
+                        q_pe_flat,
+                        kv_c_normed_flat,
+                        k_pe_flat,
+                        topk_indices,
+                        attn_metadata.seq_lens,
+                        attn_metadata.block_tables,
+                        attn_metadata.query_start_loc,
+                        attn_metadata.request_distribution,
+                        slot_nope,
+                        slot_rope,
+                        slot_lens,
+                    )
+                elif capture_gkv:
                     if getattr(layer, "sparse_mla_export_gathered_op", None) is None:
                         layer.sparse_mla_export_gathered_op = (
                             self._build_sparse_mla_export_gathered_op(layer)

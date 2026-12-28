@@ -154,6 +154,19 @@ class TestAttentionMetadataBuilderPlumbing:
         assert meta.input_positions is position_override
         runner.input_batch.block_table[0].get_cpu_tensor.assert_not_called()
         assert torch.equal(meta.block_tables, torch.zeros(16, dtype=torch.int32))
+        assert len(runner._unfenced_h2d_sources) == 1
+
+    def test_persistent_h2d_source_tracks_registered_host_tensors(self):
+        from vllm_torchtpu.layers.core.attention_metadata import (
+            is_persistent_h2d_source,
+            persistent_h2d_source,
+        )
+
+        registered = persistent_h2d_source(torch.zeros((4,), dtype=torch.int32))
+        unregistered = torch.zeros((4,), dtype=torch.int32)
+
+        assert is_persistent_h2d_source(registered) is True
+        assert is_persistent_h2d_source(unregistered) is False
 
     def test_dummy_zero_block_table_reaches_device_without_blocking(self, h2d_copies):
         """Idle EP-DP engines build a dummy forward's metadata every step: its
