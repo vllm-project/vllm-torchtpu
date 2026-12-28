@@ -77,6 +77,7 @@ _NORM_CLASSES = frozenset(
         "TpuGemmaRMSNorm",
         "RMSNormGated",
         "LayerNorm",
+        "TpuFusedRMSNorm",
     }
 )
 _HEAD_SHARDED_1D_LEAVES = frozenset({"A_log", "dt_bias"})
