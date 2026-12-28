@@ -583,7 +583,9 @@ actions, validates the event payload in an isolated Python script
 
 ### Trigger modes and inputs
 
-1. **Manual `workflow_dispatch`** (gated by `vars.UBENCH_EVAL_LIVE == 'true'`):
+#### Manual `workflow_dispatch`
+
+Gated by `vars.UBENCH_EVAL_LIVE == 'true'`.
 
 | Input | Type | Allowed values |
 |-------|------|----------------|
@@ -591,8 +593,9 @@ actions, validates the event payload in an isolated Python script
 | `ref_type` | choice | `main` (default), `nightly`, or `pr` |
 | `target_ref` | string | 7 to 40 hex commit SHA for `main`, a valid `YYYYMMDD` date for `nightly`, or `<pr_number>@<sha40>` (positive PR number and 40 lowercase hex chars) for `pr` |
 
-2. **PR comment trigger (`issue_comment`, `types: [created]`)** (gated by
-   `vars.UBENCH_EVAL_PR_COMMENTS_LIVE == 'true'`):
+#### PR comment trigger (`issue_comment`, `types: [created]`)
+
+Gated by `vars.UBENCH_EVAL_PR_COMMENTS_LIVE == 'true'`.
 
 Post a new pull-request comment containing exactly one unquoted, unfenced,
 non-indented command line:
