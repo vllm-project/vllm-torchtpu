@@ -364,13 +364,24 @@ def _fused_call(
                 send(me, d, c, 0, sib, sibs, src=q_ref)
 
         w_copy.wait()
-        own = [
-            (q_ref, d * h2 + c * ch, row0(me, d, c), me, d * h2 + c * ch)
-            for d in range(2)
-            for c in range(nc)
-        ]
-        for u in range(0, len(own), _BUFS):
-            run_units(own[u : u + _BUFS])
+
+        def own_unit(u):
+            """Chunk u of the own shard (half u // nc, chunk u % nc)."""
+            row = pl.multiple_of(u * ch, 32)
+            return q_ref, row, pl.multiple_of(me * r + row, 32), me, row
+
+        # Whole passes of _BUFS own chunks run as one loop body: a smaller
+        # program (R 1024: 37.9K -> 27.2K bundles), the same products.
+        passes = 2 * nc // _BUFS
+
+        def own_pass(p, carry):
+            run_units([own_unit(p * _BUFS + i) for i in range(_BUFS)])
+            return carry
+
+        lax.fori_loop(0, passes, own_pass, 0)
+        rest = range(passes * _BUFS, 2 * nc)
+        if rest:
+            run_units([own_unit(u) for u in rest])
 
         def sib_units(step, c):
             """Wait for and multiply the sibling's chunk c of ring step
