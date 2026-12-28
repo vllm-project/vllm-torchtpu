@@ -439,3 +439,21 @@ def test_attn_batched_rpa_validation_skips_model_less_config(
             additional_config={"tpu_attn_batched_rpa": True}, model_config=None
         )
     )
+
+
+def test_hier_rs_platform_validation(validate_dense_sp) -> None:
+    for mode in ("bf16", "fp8"):
+        cfg = _gemma4_vllm_config(enabled=False)
+        cfg.additional_config = {"tpu_dense_sp_hier_rs": mode}
+        with pytest.raises(ValueError, match="tpu_dense_sequence_parallel"):
+            validate_dense_sp(cfg)
+
+    cfg_bad = _gemma4_vllm_config(enabled=True)
+    cfg_bad.additional_config["tpu_dense_sp_hier_rs"] = "int4"
+    with pytest.raises(ValueError, match="tpu_dense_sp_hier_rs"):
+        validate_dense_sp(cfg_bad)
+
+    for mode in ("off", "bf16", "fp8"):
+        cfg_ok = _gemma4_vllm_config(enabled=True)
+        cfg_ok.additional_config["tpu_dense_sp_hier_rs"] = mode
+        validate_dense_sp(cfg_ok)

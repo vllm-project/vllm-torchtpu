@@ -28,7 +28,6 @@ from vllm_torchtpu.distributed.pp_buffered import PPBuffered, _flush, hbm_reserv
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     _TOPK_ROWS_UPDATE_OP,
 )
-from vllm_torchtpu.layers.core.sequence_layout import AllSequenceLayoutPlanner
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.pcp import PcpManager
 from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
@@ -365,7 +364,6 @@ class TestBufferedForwardRows:
             num_tokens_paddings=[16, 32, 64, 128],
             max_num_tokens=128,
             _dp_target_bucket=None,
-            sequence_layout_planner=AllSequenceLayoutPlanner(),
             pcp_manager=None,
         )
         for name in ("_pp_forward_rows", "_count_input_chunks"):
@@ -409,7 +407,6 @@ class TestBufferedForwardRows:
                 max_num_batched_tokens=256,
             )
         )
-        runner.sequence_layout_planner = None
         assert runner._pp_forward_rows(scheduler_output) == [16]
         runner._dp_target_bucket = 64
         assert runner._pp_forward_rows(scheduler_output) == [64]
@@ -425,7 +422,6 @@ class TestBufferedForwardRows:
                 max_num_batched_tokens=256,
             )
         )
-        multi_runner.sequence_layout_planner = None
         assert multi_runner._pp_forward_rows(multi_scheduler_output) == [16, 32]
         multi_runner._dp_target_bucket = 64
         assert multi_runner._pp_forward_rows(multi_scheduler_output) == [64, 64]

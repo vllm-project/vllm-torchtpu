@@ -28,32 +28,31 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    KVCacheSpec,
     MambaSpec,
-    UniformTypeKVCacheSpecs,
 )
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
-from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
-from vllm_torchtpu.layers.core.sequence_layout import (
-    DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
-    DEFAULT_SEQUENCE_LAYOUT_PROTOCOL,
-    SequenceLayoutDescriptor,
-    SequenceLayoutKind,
-    is_pcp_streaming_attention_metadata,
+from vllm_torchtpu.core.kv_cache_compat import (
+    KVCacheGroupEntry,
+    get_mamba_num_prefill_checkpoint_blocks,
+    get_mamba_num_speculative_blocks,
+    group_max_num_blocks_per_req,
+    group_representative_entry,
+    is_uniform_type_spec,
 )
+from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 
 
 def attention_block_table_width(
     block_table: Any,
-    spec: KVCacheSpec,
+    group: KVCacheGroupEntry,
     vllm_config: Any,
     model_len: int | None = None,
 ) -> int:
     """Match allocated, rank-local kernel page ordinals, including block splits."""
     if model_len is None:
         return block_table.max_num_blocks_per_req
-    pages = spec.max_num_blocks_per_req(vllm_config, model_len)
+    pages = group_max_num_blocks_per_req(group, vllm_config, model_len)
     return min(
         pages * getattr(block_table, "blocks_per_kv_block", 1),
         block_table.max_num_blocks_per_req,
@@ -115,9 +114,6 @@ class HostScheduleSnapshot:
         "pcp_metadata",
     ],
     meta_fields=[
-        "sequence_layout_kind",
-        "sequence_layout_protocol",
-        "sequence_layout_version",
         "use_pcp_streaming",
     ],
     drop_fields=["query_start_loc_cpu", "seq_lens_cpu", "host_schedule"],
@@ -174,26 +170,16 @@ class AttentionMetadata:
     mamba_prefill_ckpt_indices: jax.Array | torch.Tensor | None = None
     # PCP manager only (see `runner/pcp/manager.py`); None elsewhere.
     pcp_metadata: PcpMetadata | None = None
-    sequence_layout_kind: str = SequenceLayoutKind.ALL.value
-    sequence_layout_protocol: str = DEFAULT_SEQUENCE_LAYOUT_PROTOCOL
-    sequence_layout_version: int = 1
     use_pcp_streaming: bool = False
 
     query_start_loc_cpu: Any = field(init=False)
     seq_lens_cpu: Any = field(init=False)
-    # Host-side scheduling snapshot on SequenceLayoutKind.ALL steps and idle
-    # dp_lockstep ALL-layout dummy runs (all-zero) for HostScheduleModel;
+    # Host-side scheduling snapshot on non-PCP steps and idle
+    # dp_lockstep non-PCP dummy runs (all-zero) for HostScheduleModel;
     # init=False so dataclasses.replace() (e.g. Eagle3 draft loops) resets it
     # to None instead of copying a stale target snapshot, and drop_fields
     # excludes it across JAX pytree flatten/unflatten.
     host_schedule: HostScheduleSnapshot | None = field(default=None, init=False)
-
-    def __post_init__(self) -> None:
-        # Transitional bridge: derive use_pcp_streaming from legacy
-        # sequence_layout_* fields until all callers set it directly and the
-        # legacy fields are removed.
-        if not self.use_pcp_streaming:
-            self.use_pcp_streaming = is_pcp_streaming_attention_metadata(self)
 
 
 @dataclass
@@ -238,12 +224,6 @@ class AttentionMetadataBuilderContext:
     # read-offset scatter can address every group's state block (groups
     # allocate distinct blocks, unlike the compact pool's shared slots).
     unified_mamba_state_indices: list[torch.Tensor] | None = None
-    sequence_layout_descriptor: SequenceLayoutDescriptor = (
-        DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
-    )
-    # Explicit streaming-PCP flag forwarded to AttentionMetadata; while False,
-    # AttentionMetadata.__post_init__ still falls back to
-    # sequence_layout_descriptor.
     use_pcp_streaming: bool = False
     # Per-chunk cache of the shared mamba row-offset plan, keyed by
     # (target_block_size, target_num_blocks) -> (state_index, ckpt_index,
@@ -518,9 +498,12 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         # Store num_speculative_blocks for groups declaring prefill checkpoints
         # (None otherwise) so _gather_prefill_ckpt_ids knows how many trailing
         # speculative columns to scan for relocated blocks.
+        kv_group = runner.kv_cache_config.kv_cache_groups[kv_cache_group_id]
+        kv_entry = group_representative_entry(kv_group)
         self.prefill_ckpt_spec_blocks: int | None = (
-            kv_cache_spec.num_speculative_blocks
-            if self.is_mamba_group and kv_cache_spec.num_prefill_checkpoint_blocks > 0
+            get_mamba_num_speculative_blocks(kv_entry)
+            if self.is_mamba_group
+            and get_mamba_num_prefill_checkpoint_blocks(kv_entry) > 0
             else None
         )
         self.has_prefill_ckpt_blocks = self.prefill_ckpt_spec_blocks is not None
@@ -587,13 +570,14 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         else:
             assert runner.most_model_len is not None
             spec = self.kv_cache_spec
-            first_spec = (
-                spec.first_spec if isinstance(spec, UniformTypeKVCacheSpecs) else spec
-            )
+            first_spec = spec.first_spec if is_uniform_type_spec(spec) else spec
             if isinstance(first_spec, AttentionSpec):
+                kv_group = runner.kv_cache_config.kv_cache_groups[
+                    self.kv_cache_group_id
+                ]
                 target_num_blocks = attention_block_table_width(
                     block_table_obj,
-                    self.kv_cache_spec,
+                    kv_group,
                     self.vllm_config,
                     runner.most_model_len,
                 )
@@ -770,9 +754,6 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             pcp_metadata=pcp_metadata,
             mamba_prefill_ckpt_offsets=mamba_prefill_ckpt_offsets,
             mamba_prefill_ckpt_indices=mamba_prefill_ckpt_indices,
-            sequence_layout_kind=ctx.sequence_layout_descriptor.kind.value,
-            sequence_layout_protocol=(ctx.sequence_layout_descriptor.protocol),
-            sequence_layout_version=ctx.sequence_layout_descriptor.version,
             use_pcp_streaming=ctx.use_pcp_streaming,
         )
         metadata.host_schedule = ctx.host_schedule

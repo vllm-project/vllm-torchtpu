@@ -148,9 +148,10 @@
 /tests/kernels/test_batched_rpa_config.py @kwang3939 @a1yssan13 @Nanfang-Li
 
 # Context Parallelism
+/src/vllm_torchtpu/pcp_sharding_plan.py @wenxindongwork @weiyu0824 @Nanfang-Li @bhuvanpkaruturi
+/src/vllm_torchtpu/runner/pcp/ @wenxindongwork @weiyu0824 @Nanfang-Li @bhuvanpkaruturi
 /src/vllm_torchtpu/distributed/pcp*.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
 /src/vllm_torchtpu/platforms/pcp_validation.py @wenxindongwork @weiyu0824 @Nanfang-Li @bhuvanpkaruturi
-/src/vllm_torchtpu/layers/core/pcp_sequence_layout.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
 /src/vllm_torchtpu/layers/adapter/cp_attention.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
 /src/vllm_torchtpu/layers/adapter/cp_mla_attention.py @wenxindongwork @weiyu0824 @bhuvanpkaruturi
 /src/vllm_torchtpu/kernels/experimental/gdn_pcp_fused/ @wenxindongwork @weiyu0824 @bhuvanpkaruturi

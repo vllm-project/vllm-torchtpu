@@ -27,23 +27,26 @@ import ctypes
 import glob
 import os
 
+from vllm_torchtpu import tpu_info
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tpu_info import get_num_chips
-from vllm_torchtpu.worker.cpu_pinning import _TPU_PCI_VENDOR, _read, node_cpus
+from vllm_torchtpu.tpu_vfio import TPU_PCI_VENDOR_ID
+from vllm_torchtpu.worker.cpu_pinning import _read, node_cpus
 
 logger = init_logger(__name__)
 
-# The sysfs reader, the TPU vendor ID and the node CPU lookup are
-# tpu_cpu_pinning's (worker/cpu_pinning.py), so both read the host one way.
+# The sysfs reader and the node CPU lookup are tpu_cpu_pinning's
+# (worker/cpu_pinning.py), and the TPU vendor ID is the one it takes from
+# tpu_vfio, so both read the host one way.
 _PCI_DEVICES = "/sys/bus/pci/devices"
 # PCI class prefix of the TPU accelerator function.
 _TPU_CLASS_PREFIX = "0xff00"
 
 
 def tpu_pci_devices() -> list[str]:
-    """PCI addresses of this host's TPU chips, in libtpu's chip order (PCI
-    address order of the TPU accelerator functions). A tpu7x host lists one
-    function per device, 8 in all."""
+    """PCI addresses of this host's TPU accelerator functions, in PCI address
+    order, which need not be libtpu's chip order (chip_pci_address). A tpu7x
+    host lists one function per device, 8 in all."""
     devices = []
     for path in glob.glob(os.path.join(_PCI_DEVICES, "*")):
         try:
@@ -51,9 +54,29 @@ def tpu_pci_devices() -> list[str]:
             pci_class = _read(os.path.join(path, "class"))
         except OSError:
             continue
-        if vendor == _TPU_PCI_VENDOR and pci_class.startswith(_TPU_CLASS_PREFIX):
+        if vendor == TPU_PCI_VENDOR_ID and pci_class.startswith(_TPU_CLASS_PREFIX):
             devices.append(os.path.basename(path))
     return sorted(devices)
+
+
+def chip_pci_address(chip: int, devices: list[str]) -> str | None:
+    """PCI address of libtpu's chip `chip`; `devices` are tpu_pci_devices().
+
+    libtpu indexes the chips by their /dev/vfio/<group> paths, so on a v6e
+    host its index order can differ from the PCI address order (tpu_info.py,
+    "Which physical chip a local rank takes"). Where
+    tpu_info.get_ordered_chip_ids() orders the chips, chip `chip` is the
+    function at the position that order gives it. Where it does not
+    (/dev/accel devices, several functions per chip), the chip is taken to be
+    the `chip`-th function in PCI address order. None when that order counts
+    another number of chips than `devices`.
+    """
+    order = tpu_info.get_ordered_chip_ids()
+    if order is None:
+        return devices[chip]
+    if len(order) != len(devices):
+        return None
+    return devices[order.index(chip)]
 
 
 def host_tpu_device_count(num_chips: int) -> int:
@@ -111,34 +134,42 @@ def _prefer_node_memory(node: int) -> str:
     return "memory preferred there"
 
 
-def bind_to_chip_numa_node(local_rank: int, local_ranks: int) -> None:
+def bind_to_chip_numa_node(device: int, local_ranks: int) -> None:
     """Narrow the calling thread's CPU set to its chip's NUMA node and prefer
     the node's memory for its allocations; threads it starts afterwards inherit
-    both. `local_rank` is this worker's index among the host's
-    `local_ranks` workers. A failure before the CPU set is narrowed is logged
-    and leaves placement unchanged. Without libnuma, or where libnuma reports
-    no NUMA support, the CPU set is still narrowed and only the memory policy
-    is left as it was, which the log line says."""
+    both. `device` is the TPU device this worker opens, by libtpu's index, and
+    `local_ranks` the number of the host's workers. A failure before the CPU
+    set is narrowed is logged and leaves placement unchanged. Without libnuma,
+    or where libnuma reports no NUMA support, the CPU set is still narrowed and
+    only the memory policy is left as it was, which the log line says."""
     devices = tpu_pci_devices()
     num_devices = host_tpu_device_count(len(devices))
-    chip = chip_for_local_rank(local_rank, local_ranks, len(devices), num_devices)
+    chip = chip_for_local_rank(device, local_ranks, len(devices), num_devices)
     if chip is None:
         logger.info(
-            "NUMA bind: local rank %d of %d does not map onto %d TPU devices "
-            "on %d TPU chips; placement unchanged",
-            local_rank,
+            "NUMA bind: device %d among %d host workers does not map onto "
+            "%d TPU devices on %d TPU chips; placement unchanged",
+            device,
             local_ranks,
             num_devices,
             len(devices),
         )
         return
-    device = devices[chip]
-    node = pci_numa_node(device)
+    address = chip_pci_address(chip, devices)
+    if address is None:
+        logger.info(
+            "NUMA bind: libtpu's chip order does not cover chip %d of %d TPU "
+            "PCI functions; placement unchanged",
+            chip,
+            len(devices),
+        )
+        return
+    node = pci_numa_node(address)
     if node is None:
         logger.info(
             "NUMA bind: chip %d (%s) has no NUMA node; placement unchanged",
             chip,
-            device,
+            address,
         )
         return
     try:
@@ -153,7 +184,7 @@ def bind_to_chip_numa_node(local_rank: int, local_ranks: int) -> None:
                 "NUMA bind: chip %d (%s) node %d shares no CPU with the "
                 "inherited set of %d; CPU set unchanged",
                 chip,
-                device,
+                address,
                 node,
                 len(inherited),
             )
@@ -162,7 +193,7 @@ def bind_to_chip_numa_node(local_rank: int, local_ranks: int) -> None:
         logger.warning(
             "NUMA bind: chip %d (%s) node %d: CPU set not applied (%s)",
             chip,
-            device,
+            address,
             node,
             e,
         )
@@ -171,7 +202,7 @@ def bind_to_chip_numa_node(local_rank: int, local_ranks: int) -> None:
     logger.info(
         "NUMA bind: chip %d (%s) -> node %d, %d CPUs, %s",
         chip,
-        device,
+        address,
         node,
         len(cpus),
         memory,

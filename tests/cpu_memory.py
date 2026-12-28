@@ -11,26 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU JAX memory helpers for the megakernel tests (from agentx tests/conftest.py)."""
+"""CPU JAX memory helpers for the tests (from agentx tests/conftest.py)."""
 
 import os
 import sys
-
-
-def has_tpu_vfio_devices(vfio_dir: str = "/dev/vfio") -> bool:
-    """True iff numeric TPU IOMMU groups exist and CPU mode is not forced
-    (agentx tests/distributed/tpu_test_utils.py)."""
-    env = os.environ
-    if env.get("JAX_PLATFORMS", "").strip().lower() == "cpu":
-        return False
-    if env.get("SHAPE", "").strip().lower() == "cpu":
-        return False
-    try:
-        entries = os.listdir(vfio_dir)
-    except OSError:
-        return False
-    return any(entry.isdigit() for entry in entries)
-
 
 _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
 _RSS_LIMIT_ENV = "VLLM_TPU_CPU_TEST_GROUP_RSS_MIB"
@@ -67,15 +51,24 @@ def _current_rss_mib() -> float:
         return 0.0
 
 
+def _jax_runs_only_on_cpu() -> bool:
+    """True iff JAX's backends are initialized and XLA:CPU is the only one;
+    never initializes them."""
+    if "jax" not in sys.modules:
+        return False
+    from jax._src import xla_bridge
+
+    if not xla_bridge.backends_are_initialized():
+        return False
+    return set(xla_bridge.backends()) == {"cpu"}
+
+
 def _reclaim_cpu_jax_memory() -> None:
     import gc
 
-    is_cpu = not has_tpu_vfio_devices()
-    if is_cpu and "jax" in sys.modules:
-        from jax._src import xla_bridge
-
-        if xla_bridge.backends_are_initialized():
-            sys.modules["jax"].clear_caches()
+    cpu_only = _jax_runs_only_on_cpu()
+    if cpu_only:
+        sys.modules["jax"].clear_caches()
     gc.collect()
-    if is_cpu:
+    if cpu_only:
         _glibc_malloc_trim()

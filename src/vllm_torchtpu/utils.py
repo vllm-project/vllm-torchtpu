@@ -247,6 +247,9 @@ class HbmReserves(NamedTuple):
                        logits and the q a verify chunk gathers.
       encoder_rows:    what encoder outputs held by row handles take
                        beyond vLLM's per-item outputs (their padding).
+      pcp_streaming:   peak single-layer scratch buffers for interleaved PCP
+                       streamed attention and GDN kernels, which profile_run
+                       skips on an empty KV cache.
     """
 
     kv_connector: int
@@ -257,6 +260,7 @@ class HbmReserves(NamedTuple):
     draft_step: int = 0
     draft_probs: int = 0
     encoder_rows: int = 0
+    pcp_streaming: int = 0
 
 
 def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget:
@@ -436,6 +440,18 @@ def synchronize_tensors(
     sync.synchronize(tensors=tensors, wait=wait)
 
 
+def record_fence_event() -> torch.Event:
+    """Records a TPU stream event that completes after all enqueued work.
+
+    Callers enqueue the writes they need fenced (for example with
+    `synchronize_tensors(..., wait=False)`) before recording.
+    """
+    # pyrefly: ignore[missing-attribute]
+    event = torch.tpu.Event()
+    event.record()
+    return event
+
+
 # Copied by `fresh_buffer` through bfloat16, which holds each of their non-NaN
 # values exactly. Not `float4_e2m1fn_x2`: it packs two values per element, and
 # a bfloat16 round trip corrupts it.
@@ -489,10 +505,9 @@ def fresh_buffer(t: torch.Tensor) -> torch.Tensor:
 class HostScheduleModel:
     """Mixin for models that read ``AttentionMetadata.host_schedule``.
 
-    ``TPUModelRunner`` constructs ``HostScheduleSnapshot`` on
-    ``SequenceLayoutKind.ALL`` steps (and all-zero snapshots on idle
-    ``dp_lockstep`` ALL-layout dummy runs) only when the loaded model
-    subclasses ``HostScheduleModel``.
+    ``TPUModelRunner`` constructs ``HostScheduleSnapshot`` on non-PCP
+    steps (and all-zero snapshots on idle ``dp_lockstep`` non-PCP dummy
+    runs) only when the loaded model subclasses ``HostScheduleModel``.
     """
 
 

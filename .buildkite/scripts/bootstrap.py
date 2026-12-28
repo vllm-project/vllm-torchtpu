@@ -99,16 +99,11 @@ class PipelineProfile:
     tests_whole_tree: bool = False
 
 
-# Single mapping of standard (and legacy) canary Buildkite pipeline slugs, and
-# the functional and performance pipelines vllm-torchtpu-nightly triggers, to
-# their default suite, build kind, and canary leg.
-# TODO: Remove `vllm-torchtpu-integration` once Buildkite schedules and
-# triggers migrate to `vllm-torchtpu-canary-vllm`.
+# Single mapping of the canary Buildkite pipeline slugs, and the functional and
+# performance pipelines vllm-torchtpu-nightly triggers, to their default suite,
+# build kind, and canary leg.
 _PIPELINE_PROFILES: dict[str, PipelineProfile] = {
     "vllm-torchtpu-canary-vllm": PipelineProfile(
-        default_suite="vllm-canary", build_kind="other", uses_vllm_head=True
-    ),
-    "vllm-torchtpu-integration": PipelineProfile(
         default_suite="vllm-canary", build_kind="other", uses_vllm_head=True
     ),
     "vllm-torchtpu-canary-torchtpu": PipelineProfile(
@@ -123,6 +118,11 @@ _PIPELINE_PROFILES: dict[str, PipelineProfile] = {
     "vllm-torchtpu-performance": PipelineProfile(
         default_suite="performance", tests_whole_tree=True
     ),
+}
+# Renamed canary pipelines: a build on an old slug fails, naming the new one,
+# rather than running a plain suite unnoticed.
+_RENAMED_PIPELINES: dict[str, str] = {
+    "vllm-torchtpu-integration": "vllm-torchtpu-canary-vllm",
 }
 # CI_SUITE values that test the branch as it stands and, on main, run at the
 # nightly class, as their pipelines (above) do.
@@ -316,17 +316,13 @@ class BuildContext:
     def tests_whole_tree(self) -> bool:
         """A functional or performance build, by pipeline or by CI_SUITE: it
         tests the branch as it stands, like a nightly."""
-        return self.resolved_suite_override in _WHOLE_TREE_SUITES or bool(
+        return self.suite_override in _WHOLE_TREE_SUITES or bool(
             self.pipeline_profile and self.pipeline_profile.tests_whole_tree
         )
 
     @property
-    def resolved_suite_override(self) -> str:
-        return _SUITE_ALIASES.get(self.suite_override, self.suite_override)
-
-    @property
     def is_vllm_canary(self) -> bool:
-        return self.resolved_suite_override == "vllm-canary" or bool(
+        return self.suite_override == "vllm-canary" or bool(
             self.pipeline_profile and self.pipeline_profile.uses_vllm_head
         )
 
@@ -423,8 +419,17 @@ class BuildContext:
                     f"generation, or {tpu_generations.TPU_V6E_EXTRA} to run "
                     "v6e alone"
                 )
+        if suite_override == "integration":
+            raise BootstrapError(
+                "ERROR: CI_SUITE=integration was removed; set CI_SUITE=vllm-canary"
+            )
         ci_extras = _parse_ci_extras(env.get("CI_EXTRAS", ""))
         pipeline_slug = env.get("BUILDKITE_PIPELINE_SLUG", "")
+        if renamed_to := _RENAMED_PIPELINES.get(pipeline_slug):
+            raise BootstrapError(
+                f"ERROR: the {pipeline_slug} pipeline was renamed; run "
+                f"{renamed_to} instead"
+            )
         profile = _PIPELINE_PROFILES.get(pipeline_slug)
         canary_leg = resolve_canary_leg(
             env, profile_leg=profile.canary_leg if profile else None
@@ -609,12 +614,6 @@ SUITES: dict[str, Suite] = {
     )
 }
 
-# Backward-compatible CI_SUITE aliases during workflow rename rollout.
-# TODO: Remove once Buildkite schedules and triggers use `vllm-canary`.
-_SUITE_ALIASES: dict[str, str] = {
-    "integration": "vllm-canary",
-}
-
 # Two-stage PR suites (plus cpu-only). `run-perf-eval` and `run-full-ci` share
 # `_FULL_TPU`; `pr+full` also sets `NIGHTLY=1` via `Suite.nightly`.
 _PR_SUITES: dict[str, Suite] = {
@@ -645,13 +644,12 @@ _PR_SUITES: dict[str, Suite] = {
 def choose_suite(ctx: BuildContext) -> Suite:
     """Return the `Suite` for `ctx`; `CI_SUITE` takes precedence."""
     if ctx.suite_override:
-        suite_name = ctx.resolved_suite_override
-        if suite_name not in SUITES:
+        if ctx.suite_override not in SUITES:
             raise BootstrapError(
                 f"ERROR: unknown CI_SUITE '{ctx.suite_override}'; "
                 f"suites are: {' '.join(SUITES)}"
             )
-        return SUITES[suite_name]
+        return SUITES[ctx.suite_override]
     ctx.check_suite_labels()
     if not ctx.runs_tpu:
         return _PR_SUITES["cpu-only"]
@@ -1672,7 +1670,6 @@ def upload_stages(
             k: child_env[k]
             for k in (
                 "CI_EXTRAS",
-                "CI_FLEET",
                 EXPERIMENTAL_MODELS_ENV,
                 "JOB_PRIORITY",
                 "NIGHTLY",
