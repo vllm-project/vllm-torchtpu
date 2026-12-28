@@ -18,6 +18,8 @@ attention without sends followed by the one-hop merge
 (`msa_dcp_merge_rh._call_direct`), on the 8 TensorCores of a tpu7x 2x2x1 (the
 CPU interpreter does not run the attention kernel's bitcasts)."""
 
+import functools
+
 import numpy as np
 import pytest
 
@@ -387,6 +389,30 @@ def test_order_heads_select_same_values(monkeypatch):
             np.testing.assert_array_equal(np.asarray(got), sel[:, table[rank]])
             assert got.dtype == jnp.int32
     assert not (sel[:, table[0]] == sel).all()
+
+
+def test_rank_page_keys_commute_with_order_heads(monkeypatch):
+    """`msa_dcp._attend_selected` orders the page keys, not the selections:
+    the same arrays for every rank, padding tokens included."""
+    from vllm_torchtpu import envs
+
+    rng = np.random.default_rng(1)
+    table = msa_dcp_send_merge.order_table(None, G * HG, G, N)
+    sel = jnp.asarray(rng.integers(-1, 5000, (16, G, TOPK)).astype(np.int32))
+    seq_id = jnp.asarray(rng.integers(0, 64, 16).astype(np.int32))
+    valid = jnp.arange(16) < 13
+    for spec in ("", "16-16"):
+        monkeypatch.setattr(envs, msa_dcp_send_merge.ORDER_SELECT_ENV, spec)
+        for rank in range(N):
+            order = jnp.asarray(table[rank])
+            keys = functools.partial(
+                msa_dcp.rank_page_keys, seq_id=seq_id, valid=valid, rank=rank,
+                dcp=N, pages_per_seq=1024,
+            )  # fmt: skip
+            want = keys(msa_dcp_send_merge.order_heads(sel, order))
+            got = msa_dcp_send_merge.order_heads(keys(sel), order)
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+            assert (np.asarray(got) >= 0).any()
 
 
 def test_applies(served):
