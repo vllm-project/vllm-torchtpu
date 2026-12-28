@@ -145,19 +145,24 @@ ONLINE_FP8_KEY = "tpu_online_fp8"
 # `qkv_proj` and `o_proj` are quantized to FP8 at load instead; the indexer's
 # `index_qk_proj` and every GDN projection stay BF16.
 QSA_ONLINE_FP8_TARGETS = ("*.self_attn.qkv_proj", "*.self_attn.o_proj")
+# Matches the single QSA layer built under `prefix="mtp"` by `Qwen4ExpMTP` (mtp.py).
+_MTP_QSA_ATTENTION_PREFIX = "mtp.layers.0.self_attn"
 # Checkpoints name the text model `model.language_model.`; the model's
 # `hf_to_vllm_mapper` renames it to `model.`, which the quant config then sees.
 _CHECKPOINT_TEXT_PREFIX = "model.language_model."
 _QKV_SHARDS = ("q_proj", "k_proj", "v_proj")
 
 
-def qsa_online_fp8_config() -> dict[str, object]:
+def qsa_online_fp8_config(*, exclude_mtp: bool = False) -> dict[str, object]:
     """The `tpu_online_fp8` setting that converts only the QSA projections."""
-    return {
+    config: dict[str, object] = {
         "enabled": True,
         "targets": list(QSA_ONLINE_FP8_TARGETS),
         "weight_scheme": "per_channel",
     }
+    if exclude_mtp:
+        config["exclude"] = ["mtp.*"]
+    return config
 
 
 def _qsa_attention_prefixes(layer_types: list[str] | None) -> list[str]:
@@ -203,14 +208,27 @@ def checkpoint_keeps_qsa_projections_bf16(
     )
 
 
+def _qsa_projections_quantized_on_load(attention_prefixes: list[str]) -> bool:
+    """Whether `QUANTIZE_ON_LOAD_PREFIXES` already selects any QSA projection."""
+    return any(
+        should_quantize_on_load(f"{attn}.{proj}")
+        for attn in attention_prefixes
+        for proj in ("qkv_proj", "o_proj")
+    )
+
+
 def default_qsa_online_fp8(vllm_config: VllmConfig) -> None:
     """Turns on load-time FP8 for the QSA projections of an FP8 checkpoint.
 
     Only for a model with QSA layers whose FP8 checkpoint stores those
     projections in BF16, on a chip with a native FP8 MXU, and never over an
     explicit `tpu_online_fp8` setting (including a disabled one) or a
-    `QUANTIZE_ON_LOAD_PREFIXES` that already selects them. The chip comes from
-    the accelerator type, so this host-side check never opens the TPU.
+    `QUANTIZE_ON_LOAD_PREFIXES` that already selects them. When MTP drafting is
+    enabled, the wildcard targets also convert the draft's BF16 QSA projections
+    unless those projections are already FP8 or selected by
+    `QUANTIZE_ON_LOAD_PREFIXES`, in which case `mtp.*` is excluded so draft
+    initialization does not collide. The chip comes from the accelerator type,
+    so this host-side check never opens the TPU.
     """
     model_config = vllm_config.model_config
     additional_config = vllm_config.additional_config
@@ -223,25 +241,34 @@ def default_qsa_online_fp8(vllm_config: VllmConfig) -> None:
     attention_prefixes = _qsa_attention_prefixes(
         model_config.hf_text_config.layer_types
     )
-    if not attention_prefixes or not checkpoint_keeps_qsa_projections_bf16(
-        model_config.model_arch_config.quantization_config, attention_prefixes
+    quant_cfg = model_config.model_arch_config.quantization_config
+    if (
+        not attention_prefixes
+        or not checkpoint_keeps_qsa_projections_bf16(quant_cfg, attention_prefixes)
+        or _qsa_projections_quantized_on_load(attention_prefixes)
     ):
         return
-    if any(
-        should_quantize_on_load(f"{attn}.{proj}")
-        for attn in attention_prefixes
-        for proj in ("qkv_proj", "o_proj")
-    ):
-        return
+    spec_config = vllm_config.speculative_config
+    exclude_mtp = (
+        spec_config is not None
+        and spec_config.method == "mtp"
+        and (
+            not checkpoint_keeps_qsa_projections_bf16(
+                quant_cfg, [_MTP_QSA_ATTENTION_PREFIX]
+            )
+            or _qsa_projections_quantized_on_load([_MTP_QSA_ATTENTION_PREFIX])
+        )
+    )
     tpu_type = tpu_info.get_tpu_type()
     if not tpu_info.is_matmul_supported(tpu_type, "float8_e4m3fn", "float8_e4m3fn"):
         return
-    additional_config[ONLINE_FP8_KEY] = qsa_online_fp8_config()
+    additional_config[ONLINE_FP8_KEY] = qsa_online_fp8_config(exclude_mtp=exclude_mtp)
     logger.info(
         "Qwen4Exp FP8 checkpoint on %s: quantizing the BF16 QSA qkv_proj and "
-        "o_proj to FP8 at load (set --additional-config "
+        "o_proj%s to FP8 at load (set --additional-config "
         '\'{"%s": {"enabled": false}}\' to keep them BF16).',
         tpu_type,
+        " (excluding mtp.*)" if exclude_mtp else "",
         ONLINE_FP8_KEY,
     )
 

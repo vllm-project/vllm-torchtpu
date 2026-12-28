@@ -69,6 +69,7 @@ def test_startup_accepts_the_knob_unset(
     mock_prepare_env, mock_apply_patches, monkeypatch, vllm_config
 ):
     monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
 
     TpuPlatform.check_and_update_config(vllm_config)
 
@@ -83,6 +84,17 @@ def test_startup_rejects_topk_weights_float32_env(monkeypatch, vllm_config, valu
         TpuPlatform.check_and_update_config(vllm_config)
 
 
+@pytest.mark.parametrize("value", ["1", "0", ""])
+def test_startup_rejects_use_tpu_pcp_manager_env(monkeypatch, vllm_config, value):
+    """PcpManager is now always used for PCP > 1; naming the old knob fails."""
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.setenv("USE_TPU_PCP_MANAGER", value)
+
+    with pytest.raises(ValueError, match="USE_TPU_PCP_MANAGER has been removed"):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
 @pytest.mark.parametrize(
     "key",
     [
@@ -94,29 +106,45 @@ def test_startup_rejects_topk_weights_float32_env(monkeypatch, vllm_config, valu
         "tpu_moe_remote_scatter",
         "tpu_attn_batched_rpa",
         "tpu_emit_placement",
+        "tpu_stage3_park_send_registration",
+        "tpu_newreq_blkarr",
     ],
 )
 def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, key):
     monkeypatch.delenv(REMOVED, raising=False)
     monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
     vllm_config.additional_config = {key: "true"}
 
     with pytest.raises(ValueError, match=key):
         TpuPlatform.check_and_update_config(vllm_config)
 
 
+@pytest.mark.parametrize(
+    ("key", "target"),
+    [
+        (
+            "tpu_emit_placement",
+            "vllm_torchtpu.telemetry.placement_hook:_patch_api_server_placement_hook",
+        ),
+        (
+            "tpu_newreq_blkarr",
+            "vllm_torchtpu.core.newreq_blkarr:patch_newreq_blkarr",
+        ),
+    ],
+)
 def test_startup_rejects_non_bool_emit_placement_after_its_patch_ran(
-    monkeypatch, vllm_config
+    monkeypatch, vllm_config, key, target
 ):
-    """The registry runs the placement patch once per process; later configs skip it."""
-    target = "vllm_torchtpu.telemetry.placement_hook:_patch_api_server_placement_hook"
+    """The registry runs each patch once per process; later configs skip it."""
     assert any(entry.target == target for entry in patch_registry.PATCHES)
     monkeypatch.setattr(patch_registry, "_applied", {*patch_registry._applied, target})
     monkeypatch.delenv(REMOVED, raising=False)
     monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
-    vllm_config.additional_config = {"tpu_emit_placement": "true"}
+    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
+    vllm_config.additional_config = {key: "true"}
 
-    with pytest.raises(ValueError, match="tpu_emit_placement"):
+    with pytest.raises(ValueError, match=key):
         TpuPlatform.check_and_update_config(vllm_config)
 
 
@@ -129,6 +157,7 @@ def test_startup_rejects_routing_moe_with_fused_ep(
 ):
     monkeypatch.delenv(REMOVED, raising=False)
     monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.delenv("USE_TPU_PCP_MANAGER", raising=False)
     monkeypatch.setenv("TPU_USE_ROUTING_MOE", "1")
     monkeypatch.setenv(*fused_ep_env)
 

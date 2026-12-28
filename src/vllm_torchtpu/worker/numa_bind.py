@@ -30,12 +30,14 @@ import os
 from vllm_torchtpu import tpu_info
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tpu_info import get_num_chips
-from vllm_torchtpu.worker.cpu_pinning import _TPU_PCI_VENDOR, _read, node_cpus
+from vllm_torchtpu.tpu_vfio import TPU_PCI_VENDOR_ID
+from vllm_torchtpu.worker.cpu_pinning import _read, node_cpus
 
 logger = init_logger(__name__)
 
-# The sysfs reader, the TPU vendor ID and the node CPU lookup are
-# tpu_cpu_pinning's (worker/cpu_pinning.py), so both read the host one way.
+# The sysfs reader and the node CPU lookup are tpu_cpu_pinning's
+# (worker/cpu_pinning.py), and the TPU vendor ID is the one it takes from
+# tpu_vfio, so both read the host one way.
 _PCI_DEVICES = "/sys/bus/pci/devices"
 # PCI class prefix of the TPU accelerator function.
 _TPU_CLASS_PREFIX = "0xff00"
@@ -52,7 +54,7 @@ def tpu_pci_devices() -> list[str]:
             pci_class = _read(os.path.join(path, "class"))
         except OSError:
             continue
-        if vendor == _TPU_PCI_VENDOR and pci_class.startswith(_TPU_CLASS_PREFIX):
+        if vendor == TPU_PCI_VENDOR_ID and pci_class.startswith(_TPU_CLASS_PREFIX):
             devices.append(os.path.basename(path))
     return sorted(devices)
 
