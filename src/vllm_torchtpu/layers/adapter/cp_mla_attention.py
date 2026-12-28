@@ -34,6 +34,7 @@ Each DCP rank stores a shard of the KV cache, so it can only produce a
 from __future__ import annotations
 
 import inspect
+import math
 from typing import Any, NamedTuple
 
 import jax
@@ -404,6 +405,14 @@ class QuantizedMerge(NamedTuple):
     scale: torch.Tensor
 
 
+class QuantizedMergeChunks(NamedTuple):
+    """`QuantizedMerge` split by token chunk (TPU_PREFILL_OPROJ_AR_CHUNKS):
+    each part quantizes only its own merge pieces' rows, so o_proj and its
+    all-reduce can start on a part while the later pieces still merge."""
+
+    parts: tuple[QuantizedMerge, ...]
+
+
 def merge_lse_partials_scatter_heads_vspace(
     output: torch.Tensor,
     lse: torch.Tensor,
@@ -411,7 +420,8 @@ def merge_lse_partials_scatter_heads_vspace(
     w_uv_scale: torch.Tensor | None,
     wire_dtype: torch.dtype | None = None,
     quant_dtype: torch.dtype | None = None,
-) -> torch.Tensor | QuantizedMerge:
+    oproj_chunks: int = 1,
+) -> torch.Tensor | QuantizedMerge | QuantizedMergeChunks:
     """`merge_lse_partials_scatter_heads` on a bucket `vspace_fused_applies`
     takes, merging in V space: every chunk projects this rank's latent
     partial `[T, H, C]` through W_UV `[H, C, V]` for all `H` heads, weights it
@@ -422,7 +432,9 @@ def merge_lse_partials_scatter_heads_vspace(
     return the merge quantized per token for o_proj instead, built from the
     chunks' head-major reduce-scatter outputs in one pass, so the merge's
     head-major -> token-major copies and o_proj's own amax and convert passes
-    over the bf16 result go away. Bit for bit o_proj's own quant."""
+    over the bf16 result go away. Bit for bit o_proj's own quant.
+    `oproj_chunks` > 1: that quant split into token chunks of whole merge
+    pieces (`_join_pieces`)."""
     group = get_dcp_group()
     narrow = envs.TPU_DCP_RS_OUT_PRECISION
     rs_dtype = (wire_dtype or output.dtype) if narrow else None
@@ -441,7 +453,13 @@ def merge_lse_partials_scatter_heads_vspace(
         rs_dtype=rs_dtype,
         vspace=(w_uv, w_uv_scale),
         quant_dtype=quant_dtype,
+        oproj_chunks=oproj_chunks,
     )
+    if isinstance(merged, QuantizedMergeChunks):
+        *head, last = merged.parts
+        return QuantizedMergeChunks(
+            (*head, QuantizedMerge(last.q, _retain_rank(last.scale)))
+        )
     if isinstance(merged, QuantizedMerge):
         return QuantizedMerge(merged.q, _retain_rank(merged.scale))
     return _retain_rank(merged)
@@ -470,7 +488,8 @@ def vspace_prequant_applies(
     wire = torch.bfloat16 if envs.TPU_DCP_MERGE_RS_BF16 == 1 else rs_dtype
     group = get_dcp_group()
     return (
-        chunks in _PREQUANT_OPS
+        chunks > 1
+        and chunks in _PREQUANT_OPS
         and wire == torch.bfloat16
         and group is not None
         and heads % int(group.world_size) == 0
@@ -714,11 +733,13 @@ def _merge_chunked(
     rs_dtype: torch.dtype | None = None,
     vspace: tuple[torch.Tensor, torch.Tensor | None] | None = None,
     quant_dtype: torch.dtype | None = None,
-) -> torch.Tensor | QuantizedMerge:
+    oproj_chunks: int = 1,
+) -> torch.Tensor | QuantizedMerge | QuantizedMergeChunks:
     """The reduce-scatter merge (`cp_lse_ag_out_rs`) over `chunks`
     independent token chunks. `vspace` (TPU_DCP_MERGE_VSPACE_FUSED):
     `(W_UV, scale)` over every head; the result is `[T, H / world, V]`, or
-    with `quant_dtype` its per-token quant (`_join_pieces`).
+    with `quant_dtype` its per-token quant in `oproj_chunks` parts
+    (`_join_pieces`).
 
     Every token's merge depends on its own row alone (the lse all-gather,
     logsumexp, weight and reduce-scatter sum all run per token), so splitting
@@ -732,7 +753,14 @@ def _merge_chunked(
     step = output.shape[0] // chunks
     if _lse_gathered_once(output.shape[0]):
         return _merge_chunked_lse_gathered(
-            output, lse, group, chunks, rs_dtype, vspace=vspace, quant_dtype=quant_dtype
+            output,
+            lse,
+            group,
+            chunks,
+            rs_dtype,
+            vspace=vspace,
+            quant_dtype=quant_dtype,
+            oproj_chunks=oproj_chunks,
         )
     if envs.TPU_DCP_MERGE_RS_BF16 or envs.TPU_DCP_MERGE_WEIGHTED_HM or vspace:
         # `cp_lse_ag_out_rs` op for op, except the scatter-sum's wire dtype
@@ -753,7 +781,7 @@ def _merge_chunked(
                     head_major=quant_dtype is not None,
                 )
             )
-        return _join_pieces(pieces, quant_dtype)
+        return _join_pieces(pieces, quant_dtype, oproj_chunks)
     pieces = [
         cp_lse_ag_out_rs(
             output[c * step : (c + 1) * step],
@@ -923,16 +951,31 @@ def _weighted_reduce_scatter_vspace(
 
 
 def _join_pieces(
-    pieces: list[torch.Tensor], quant_dtype: torch.dtype | None
-) -> torch.Tensor | QuantizedMerge:
+    pieces: list[torch.Tensor],
+    quant_dtype: torch.dtype | None,
+    oproj_chunks: int = 1,
+) -> torch.Tensor | QuantizedMerge | QuantizedMergeChunks:
     """The chunked merge's result from its chunks' outputs: concatenated, or
     with `quant_dtype` the head-major pieces quantized per token for o_proj
-    in one pass (`quantize_head_major_pieces`)."""
+    in one pass (`quantize_head_major_pieces`). `oproj_chunks` > 1 quantizes
+    each run of len(pieces) / k consecutive pieces on its own, k =
+    gcd(oproj_chunks, len(pieces)); the quant is per token, so every part is
+    bit for bit its rows of the one-pass quant."""
     if quant_dtype is None:
         return torch.cat(pieces, dim=0)
-    q, scale = _PREQUANT_OPS[len(pieces)](
-        *pieces, str(quant_dtype).removeprefix("torch.")
-    )
+    dtype = str(quant_dtype).removeprefix("torch.")
+    parts = math.gcd(oproj_chunks, len(pieces))
+    if parts > 1:
+        per = len(pieces) // parts
+        return QuantizedMergeChunks(
+            tuple(
+                QuantizedMerge(
+                    *_PREQUANT_OPS[per](*pieces[i * per : (i + 1) * per], dtype)
+                )
+                for i in range(parts)
+            )
+        )
+    q, scale = _PREQUANT_OPS[len(pieces)](*pieces, dtype)
     return QuantizedMerge(q, scale)
 
 
@@ -977,7 +1020,7 @@ def _register_prequant(pieces: int):
 
 # Chunk count -> the per-token quant of the chunked V-space merge for o_proj
 # (TPU_DCP_MERGE_VSPACE_PREQUANT); registered at import, never in a trace.
-_PREQUANT_OPS = {pieces: _register_prequant(pieces) for pieces in (2, 4, 8)}
+_PREQUANT_OPS = {pieces: _register_prequant(pieces) for pieces in (1, 2, 4, 8)}
 
 
 def _weighted_reduce_scatter_heads_major(
@@ -1021,7 +1064,8 @@ def _merge_chunked_lse_gathered(
     rs_dtype: torch.dtype | None = None,
     vspace: tuple[torch.Tensor, torch.Tensor | None] | None = None,
     quant_dtype: torch.dtype | None = None,
-) -> torch.Tensor | QuantizedMerge:
+    oproj_chunks: int = 1,
+) -> torch.Tensor | QuantizedMerge | QuantizedMergeChunks:
     """`_merge_chunked` with one lse all-gather for every chunk
     (`TPU_DCP_MERGE_CHUNKED_LSE_AG`).
 
@@ -1064,7 +1108,7 @@ def _merge_chunked_lse_gathered(
                 head_major=quant_dtype is not None,
             )
         )
-    return _join_pieces(pieces, quant_dtype)
+    return _join_pieces(pieces, quant_dtype, oproj_chunks)
 
 
 def _fake_lse_rescale_quantize(

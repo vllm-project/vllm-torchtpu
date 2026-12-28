@@ -436,6 +436,7 @@ if TYPE_CHECKING:
     TPU_PREFILL_FUSED_OPROJ_RS: bool = False
     TPU_PREFILL_FUSED_OPROJ_RS_MIN_ROWS: int = 2048
     TPU_PREFILL_FUSED_OPROJ_RS_FAST: bool = False
+    TPU_PREFILL_OPROJ_AR_CHUNKS: int = 1
     TPU_PREFILL_ROTATED_RS_FAST: bool = False
     TPU_MTP_EH_PROJ_TP: bool = False
     TPU_MTP_ONEHOT_AR: bool = True
@@ -3456,6 +3457,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Bit-identical to the default schedule. Default off.
     "TPU_PREFILL_FUSED_OPROJ_RS_FAST": env_bool(
         "TPU_PREFILL_FUSED_OPROJ_RS_FAST", default=False
+    ),
+    # With TPU_DCP_MERGE_VSPACE_PREQUANT on a chunked V-space merge bucket:
+    # quantize the merge for o_proj in this many token parts (whole merge
+    # chunks each: gcd with the bucket's TPU_DCP_MERGE_CHUNKED pieces, so
+    # pick a divisor of it) and run o_proj and its TP all-reduce per part, each
+    # all-reduce ordered after the one before, so a part's all-reduce runs
+    # under the next part's o_proj instead of after the whole projection.
+    # Every row's arithmetic is unchanged; the parts are concatenated. 1 (the
+    # default): one quant, one o_proj, one all-reduce, as before.
+    "TPU_PREFILL_OPROJ_AR_CHUNKS": env_positive_int_or_none(
+        "TPU_PREFILL_OPROJ_AR_CHUNKS", 1
     ),
     # VMEM-staged pipelined schedule for rotated_collectives.reduce_scatter:
     # stages mate-bound and own row blocks into VMEM via contiguous [r, H] HBM

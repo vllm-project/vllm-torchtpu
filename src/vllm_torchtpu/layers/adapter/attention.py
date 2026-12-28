@@ -3417,17 +3417,27 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                                 layer.W_UV_dcp_qrep_scale,
                                 wire_dtype=wire_dtype,
                                 quant_dtype=quant_dtype,
+                                oproj_chunks=envs.TPU_PREFILL_OPROJ_AR_CHUNKS,
                             )
                         )
                         if quant_dtype is not None:
                             # Quantized for o_proj: the wrapper runs it on the
-                            # pair. The latent-merge buckets' W_UV, as below.
-                            q, s = outputs
+                            # pair (or on each part's). The latent-merge
+                            # buckets' W_UV, as below.
+                            chunked = isinstance(
+                                outputs, _cp_mla_attention.QuantizedMergeChunks
+                            )
+                            *head, (q, s) = outputs.parts if chunked else [outputs]
                             if envs.TPU_DCP_MLA_UV_BEFORE_MERGE_MIN_TOKENS > 0:
                                 s = _retain_buffers(
                                     s, layer.W_UV, getattr(layer, "W_UV_scale", None)
                                 )
-                            return _cp_mla_attention.QuantizedMerge(q, s)
+                            last = _cp_mla_attention.QuantizedMerge(q, s)
+                            if chunked:
+                                return _cp_mla_attention.QuantizedMergeChunks(
+                                    (*head, last)
+                                )
+                            return last
                     else:
                         partial, combine_w_uv = _uv_before_merge_partial(
                             partial,

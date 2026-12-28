@@ -102,7 +102,10 @@ from vllm_torchtpu.layers.adapter.attention import (
     uses_query_replication,
     uv_before_merge_runs,
 )
-from vllm_torchtpu.layers.adapter.cp_mla_attention import QuantizedMerge
+from vllm_torchtpu.layers.adapter.cp_mla_attention import (
+    QuantizedMerge,
+    QuantizedMergeChunks,
+)
 from vllm_torchtpu.layers.adapter.linear_common import (
     BUCKET_PREQUANT_ATTR,
     DCP_ROWS_ATTR,
@@ -5060,6 +5063,30 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
                 self.o_proj.weight_scale,
             )
 
+        if isinstance(attn_out, QuantizedMergeChunks):
+            # TPU_PREFILL_OPROJ_AR_CHUNKS: o_proj and its all-reduce per part,
+            # so a part's all-reduce overlaps the next part's o_proj. Each
+            # all-reduce is ordered after the one before, or XLA combines
+            # them after the last o_proj. o_proj's own prequant path
+            # (arm_oproj_prequant: per-channel fp8, no bias) per part, and
+            # its reduction only where o_proj itself reduces.
+            weight = cast(torch.Tensor, self.o_proj.weight)
+            if getattr(self.o_proj, KEEP_VLLM_LAYOUT_ATTR, False):
+                weight = weight.transpose(0, 1)
+            w_s = cast(torch.Tensor, self.o_proj.weight_scale)
+            outs: list[torch.Tensor] = []
+            for part in attn_out.parts:
+                y = prequantized_matmul(part.q, part.scale, weight, w_s)
+                if outs:
+                    y = _after(y, outs[-1])
+                if self.o_proj.reduce_results:
+                    y = tensor_model_parallel_all_reduce(y)
+                outs.append(y)
+            return _retain_buffers(
+                torch.cat(outs),
+                getattr(self.o_proj, FP8_PALLAS_WEIGHT, None),
+                getattr(self.o_proj, FP8_PALLAS_SCALE, None),
+            )
         if isinstance(attn_out, QuantizedMerge):
             # TPU_DCP_MERGE_VSPACE_PREQUANT: o_proj takes the merge's
             # per-token quant (arm_oproj_prequant armed its slot). It also

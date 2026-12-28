@@ -138,3 +138,37 @@ def test_pieces_quantize_is_o_proj_quant_bit_for_bit(
     assert not np.array_equal(
         np.asarray(swapped).view(np.uint8), np.asarray(ref_q).view(np.uint8)
     )
+
+
+@pytest.mark.parametrize(
+    "interpret", [True, pytest.param(False, marks=pytest.mark.tpu_test)]
+)
+@pytest.mark.parametrize("parts", [2, 4, 8])
+def test_pieces_quantize_by_runs_is_the_one_pass_quant(parts, interpret):
+    """TPU_PREFILL_OPROJ_AR_CHUNKS: each run of consecutive pieces, quantized
+    on its own, is bitwise its rows of the one-pass quant of every piece."""
+    pieces, heads, rows, dim = 8, 16, 64, 128
+    rng = np.random.default_rng(parts)
+    chunks = [
+        jnp.array(
+            rng.standard_normal((heads, rows, dim))
+            * np.exp(rng.standard_normal((1, rows, 1))),
+            jnp.bfloat16,
+        )
+        for _ in range(pieces)
+    ]
+    q, scale = quantize_head_major_pieces(
+        tuple(chunks), "float8_e4m3fn", interpret=interpret
+    )
+    per = pieces // parts
+    for i in range(parts):
+        q_i, scale_i = quantize_head_major_pieces(
+            tuple(chunks[i * per : (i + 1) * per]), "float8_e4m3fn", interpret=interpret
+        )
+        own = slice(i * per * rows, (i + 1) * per * rows)
+        np.testing.assert_array_equal(
+            np.asarray(q_i).view(np.uint8), np.asarray(q[own]).view(np.uint8)
+        )
+        np.testing.assert_array_equal(
+            np.asarray(scale_i).view(np.uint32), np.asarray(scale[own]).view(np.uint32)
+        )
