@@ -808,13 +808,15 @@ def _build_push_moe_kernel(
         tab_first, tab_rest = plan_kernel.kernel_table_shapes(ep, g_local)
 
     def dispatch_window(
-        dpairs_sm, dmeta_sm, lhs_hbm, dispatch_hbm, dsems, dsend_sem, me, lo_v, hi_v
-    ):
+        dpairs_sm, dmeta_sm, lhs_hbm, dispatch_hbm, dsems, dsend_sem, me, lo_v, hi_v,
+        unrolled=False,
+    ):  # fmt: skip
         """Push the (dest, expert) segments of visit positions [lo_v, hi_v) of
         this shard's rows (lhs_hbm) into the destinations' expert slabs
         (dispatch_hbm), signalling their receive semaphores; never blocks.
         Destinations are staggered by rank (d = me + 1, me + 2, ...) like the
-        SparseCore pre-push, so the shards do not all hit the same peer first."""
+        SparseCore pre-push, so the shards do not all hit the same peer first.
+        With `unrolled` a position's destinations are issued straight-line."""
 
         def one(p, c):
             a = dpairs_sm[p]
@@ -854,6 +856,10 @@ def _build_push_moe_kernel(
             def one_d(d, c_d):
                 return one(base_p + lax.rem(d + me + 1, ep), c_d)
 
+            if unrolled:
+                for d in range(ep):
+                    c_v = one_d(d, c_v)
+                return c_v
             return lax.fori_loop(0, ep, one_d, c_v)
 
         # A shard with no routed rows (a DP-idle one) has nothing to walk.
@@ -2814,7 +2820,15 @@ def _build_push_moe_kernel(
             nbuf=nbuf,
             slot_copy=w1_slot_copy,
             packed4=rhs_packed4,
-            dispatch=(dispatch_window, first_window) if handed_dispatch else None,
+            # The handed window is a requester's serial scalar issue on the
+            # owners' critical path: its destinations go straight-line (32
+            # rows a shard: ~1.3-2 us a layer); the per-visit pushes keep the
+            # loop, whose code sits in the expert visit loop.
+            dispatch=(
+                (functools.partial(dispatch_window, unrolled=True), first_window)
+                if handed_dispatch
+                else None
+            ),
         )
     # What w1_prefetch needs of the build (a distance of 0 refuses it).
     fn.prefetches = prefetches
