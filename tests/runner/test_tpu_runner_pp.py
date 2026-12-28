@@ -1024,3 +1024,52 @@ class TestGlmLoopPingPongLockstep:
 
         monkeypatch.setattr(envs, "TPU_GLM_LOOP_SHARE_GATHER_KV", False)
         assert TPUModelRunner.pp_handoff_hbm_reserve_bytes(middle_runner) == base_depth1
+
+    def test_dp_num_tokens_across_dp_registers_persistent_cached_host_counts(self):
+        from vllm_torchtpu.layers.core.attention_metadata import (
+            is_persistent_h2d_source,
+        )
+
+        r = _runner(
+            _dp_token_counts={},
+            parallel_config=SimpleNamespace(
+                data_parallel_size=4,
+                use_sequence_parallel_moe=False,
+            ),
+        )
+        r._dp_lockstep_enabled = lambda: True
+
+        first = TPUModelRunner._dp_num_tokens_across_dp(r, 1024)
+        second = TPUModelRunner._dp_num_tokens_across_dp(r, 1024)
+        other = TPUModelRunner._dp_num_tokens_across_dp(r, 16)
+
+        assert first is not None and first is second
+        assert is_persistent_h2d_source(first) is True
+        assert torch.equal(first, torch.full((4,), 1024, dtype=torch.int32))
+        assert other is not None and other is not first
+        assert is_persistent_h2d_source(other) is True
+
+    def test_glm_loop_gkv_slot_alternates_across_real_and_dummy_phase0(self):
+        slot0, slot1 = ("slot0",), ("slot1",)
+        glm_model = SimpleNamespace(
+            model=SimpleNamespace(
+                _pp4_gkv_slots=(slot0, slot1),
+                get_pp4_gathered_kv_slot=lambda i: (slot0, slot1)[i % 2],
+            )
+        )
+        r = _runner(_glm_loop_gkv_slot_seq=0)
+        seq = [
+            TPUModelRunner._next_glm_loop_gkv_slot(r, glm_model)  # type: ignore[arg-type]
+            for _ in range(4)
+        ]
+        assert seq == [(0, slot0), (1, slot1), (0, slot0), (1, slot1)]
+
+        no_slots_model = SimpleNamespace(
+            model=SimpleNamespace(
+                _pp4_gkv_slots=(), get_pp4_gathered_kv_slot=lambda _: None
+            )
+        )
+        assert TPUModelRunner._next_glm_loop_gkv_slot(r, no_slots_model) == (  # type: ignore[arg-type]
+            None,
+            None,
+        )

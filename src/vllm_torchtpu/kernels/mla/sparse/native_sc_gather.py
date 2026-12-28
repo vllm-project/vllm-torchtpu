@@ -218,6 +218,7 @@ def _kernel(
     guard_tail: bool = False,
     rope_words: int = ROPE_WORDS,
     pack_rope_p64: bool = False,
+    has_out_offsets: bool = False,
     **scratch: Any,
 ):
     """Nested `emit_pipeline` fallback for tiny batches or non-v7 hardware."""
@@ -234,10 +235,16 @@ def _kernel(
     if live:
         live_hbm_ref = args[idx]
         idx += 1
+    out_off_hbm_ref = None
+    if has_out_offsets:
+        out_off_hbm_ref = args[idx]
+        idx += 1
     nope_out_hbm_ref = args[idx]
     rope_out_hbm_ref = args[idx + 1]
     live_vmem_ref = scratch.get("live_vmem_ref")
     live_sem_ref = scratch.get("live_sem_ref")
+    out_off_vmem_ref = scratch.get("out_off_vmem_ref")
+    out_off_sem_ref = scratch.get("out_off_sem_ref")
 
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
     live_batches = owner_batches = None
@@ -246,11 +253,20 @@ def _kernel(
             live_hbm_ref, live_vmem_ref, live_sem_ref
         )
     r_rows_atom = QUADS_PER_ATOM // 2 if pack_rope_p64 else QUADS_PER_ATOM
+    nope_row_offset: Any = 0
+    rope_block_offset: Any = 0
+    if out_off_hbm_ref is not None:
+        nope_row_offset, rope_row_offset = _load_live_counts(
+            out_off_hbm_ref, out_off_vmem_ref, out_off_sem_ref
+        )
+        rope_block_offset = lax.div(rope_row_offset, jnp.int32(r_rows_atom))
 
     def serve_batch(indices_ref):
         owner_batch = pl.program_id(0)
         logical_batch = owner + owner_batch * num_owners
-        occurrence_base = logical_batch * atoms_per_batch * OCCURRENCES_PER_ATOM
+        occurrence_base = (
+            nope_row_offset + logical_batch * atoms_per_batch * OCCURRENCES_PER_ATOM
+        )
 
         def values(atom, stream):
             return indices_ref[0, atom, stream, :]
@@ -329,7 +345,10 @@ def _kernel(
 
         rope_out_spec = pl.BlockSpec(
             (r_rows_atom, 128),
-            lambda atom: (logical_batch * atoms_per_batch + atom, 0),
+            lambda atom: (
+                rope_block_offset + logical_batch * atoms_per_batch + atom,
+                0,
+            ),
         )
         if unified:
             in_specs = tuple(
@@ -414,6 +433,7 @@ def _sring_kernel(
     guard_tail: bool,
     rope_words: int,
     pack_rope_p64: bool,
+    has_out_offsets: bool = False,
     **scratch: Any,
 ):
     """High-throughput SparseCore DMA ring (`src_sem` + 128/64-row + live-row skip).
@@ -447,6 +467,10 @@ def _sring_kernel(
     if atom_mask:
         atom_live_hbm_ref = args[idx]
         idx += 1
+    out_off_hbm_ref = None
+    if has_out_offsets:
+        out_off_hbm_ref = args[idx]
+        idx += 1
     nope_out_hbm_ref = args[idx]
     rope_out_hbm_ref = args[idx + 1]
 
@@ -469,6 +493,8 @@ def _sring_kernel(
     live_sem_ref = scratch.get("live_sem_ref")
     atom_live_vmem_ref = scratch.get("atom_live_vmem_ref")
     atom_live_sem_ref = scratch.get("atom_live_sem_ref")
+    out_off_vmem_ref = scratch.get("out_off_vmem_ref")
+    out_off_sem_ref = scratch.get("out_off_sem_ref")
 
     owner = lax.axis_index((core_axis_name, subcore_axis_name))
     batch_rows = steps_per_batch * step_rows
@@ -500,6 +526,13 @@ def _sring_kernel(
         )
         cp.start()
         cp.wait()
+
+    nope_row_offset: Any = 0
+    rope_row_offset: Any = 0
+    if out_off_hbm_ref is not None:
+        nope_row_offset, rope_row_offset = _load_live_counts(
+            out_off_hbm_ref, out_off_vmem_ref, out_off_sem_ref
+        )
 
     def batch_of(j):
         return lax.shift_right_logical(j, log_steps)
@@ -561,7 +594,7 @@ def _sring_kernel(
 
     def np_cp(j):
         s = slot(j)
-        off = global_step(j) * step_rows
+        off = nope_row_offset + global_step(j) * step_rows
         if unified:
             assert kv_buf is not None
             src = kv_buf.at[s, :, pl.ds(0, 128)]
@@ -576,7 +609,7 @@ def _sring_kernel(
 
     def rp_cp(j):
         h = jnp.bitwise_and(j, 1)
-        off = global_step(j) * r_rows_step
+        off = rope_row_offset + global_step(j) * r_rows_step
         return pltpu.make_async_copy(
             rope_out_buf.at[h],
             rope_out_hbm_ref.at[pl.ds(off, r_rows_step), :],
@@ -761,6 +794,9 @@ def dsa_gather_native_sc(
     live_row_counts: jax.Array | None = None,
     pack_rope_p64: bool = False,
     ring_step_rows: int | None = None,
+    out_nope_buf: jax.Array | None = None,
+    out_rope_buf: jax.Array | None = None,
+    out_row_offsets: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Gather explicit native-SC ``uint32`` KV cache rows.
 
@@ -797,6 +833,35 @@ def dsa_gather_native_sc(
         live_row_counts.dtype != jnp.int32 or live_row_counts.shape != indices.shape[:1]
     ):
         raise ValueError("live_row_counts must be int32[query]")
+    inplace_flags = (
+        out_nope_buf is not None,
+        out_rope_buf is not None,
+        out_row_offsets is not None,
+    )
+    if any(inplace_flags) and not all(inplace_flags):
+        raise ValueError(
+            "out_nope_buf, out_rope_buf and out_row_offsets must all be set together"
+        )
+    has_out_offsets = all(inplace_flags)
+    out_off_vec = None
+    if has_out_offsets:
+        assert (
+            out_nope_buf is not None
+            and out_rope_buf is not None
+            and out_row_offsets is not None
+        )
+        if out_nope_buf.dtype != jnp.uint32 or out_nope_buf.shape[-1] != 128:
+            raise ValueError("out_nope_buf must be uint32[..., 128]")
+        if out_rope_buf.dtype != jnp.uint32 or out_rope_buf.shape[-1] != 128:
+            raise ValueError("out_rope_buf must be uint32[..., 128]")
+        if out_row_offsets.dtype != jnp.int32 or out_row_offsets.shape != (2,):
+            raise ValueError("out_row_offsets must be int32[2]")
+        out_off_vec = jnp.concatenate(
+            [
+                jnp.full((NUM_LANES,), out_row_offsets[0], jnp.int32),
+                jnp.full((NUM_LANES,), out_row_offsets[1], jnp.int32),
+            ]
+        )
 
     unified = rope_cache is None
     if unified:
@@ -1041,6 +1106,11 @@ def dsa_gather_native_sc(
                 (num_steps_total + NUM_LANES,), jnp.int32
             )
             scratch_types["atom_live_sem_ref"] = pltpu.SemaphoreType.DMA((1,))
+        if has_out_offsets:
+            assert out_off_vec is not None
+            operands.append(out_off_vec)
+            scratch_types["out_off_vmem_ref"] = pltpu.VMEM((2 * NUM_LANES,), jnp.int32)
+            scratch_types["out_off_sem_ref"] = pltpu.SemaphoreType.DMA((1,))
 
         body: Any = functools.partial(
             _sring_kernel,
@@ -1058,6 +1128,7 @@ def dsa_gather_native_sc(
             guard_tail=guard_tail,
             rope_words=rope_words,
             pack_rope_p64=pack_rope_p64,
+            has_out_offsets=has_out_offsets,
         )
         name = (
             f"sc_native_sc_gather_{'u144' if unified else 'dual'}_"
@@ -1065,7 +1136,28 @@ def dsa_gather_native_sc(
             f"{'_p64' if pack_rope_p64 else ''}"
             f"{'_live' if live else ''}"
             f"{'_atoms' if atom_mask else ''}"
+            f"{'_inplace' if has_out_offsets else ''}"
         )
+        if has_out_offsets:
+            assert out_nope_buf is not None and out_rope_buf is not None
+            nope_ref = jax.new_ref(out_nope_buf.reshape(-1, 128))
+            rope_ref = jax.new_ref(out_rope_buf.reshape(-1, 128))
+            pl.kernel(
+                body,
+                out_type=(),
+                compiler_params=pltpu.CompilerParams(
+                    use_tc_tiling_on_sc=False,
+                    needs_layout_passes=True,
+                    disable_bounds_checks=True,
+                ),
+                scratch_types=scratch_types,
+                mesh=mesh,
+                name=name,
+            )(*operands, nope_ref, rope_ref)
+            return (
+                jax.freeze(nope_ref).reshape(out_nope_buf.shape),
+                jax.freeze(rope_ref).reshape(out_rope_buf.shape),
+            )
         return core_map_helper.kernel(
             body,
             out_type=(
@@ -1104,6 +1196,11 @@ def dsa_gather_native_sc(
         operands.append(live_vec)
         scratch_types["live_vmem_ref"] = pltpu.VMEM((2 * NUM_LANES,), jnp.int32)
         scratch_types["live_sem_ref"] = pltpu.SemaphoreType.DMA((1,))
+    if has_out_offsets:
+        assert out_off_vec is not None
+        operands.append(out_off_vec)
+        scratch_types["out_off_vmem_ref"] = pltpu.VMEM((2 * NUM_LANES,), jnp.int32)
+        scratch_types["out_off_sem_ref"] = pltpu.SemaphoreType.DMA((1,))
 
     body = functools.partial(
         _kernel,
@@ -1119,8 +1216,35 @@ def dsa_gather_native_sc(
         guard_tail=guard_tail,
         rope_words=rope_words,
         pack_rope_p64=pack_rope_p64,
+        has_out_offsets=has_out_offsets,
     )
     mode_tag = f"{wait_mode}_{'pipe' if serve_pipelined else 'nopipe'}"
+    fallback_name = (
+        f"sc_native_sc_gather_{'u144' if unified else 'dual'}_"
+        f"a{atoms_per_batch}_rw{rope_words}_{mode_tag}"
+        f"{'_p64' if pack_rope_p64 else ''}{'_live' if live else ''}"
+        f"{'_inplace' if has_out_offsets else ''}"
+    )
+    if has_out_offsets:
+        assert out_nope_buf is not None and out_rope_buf is not None
+        nope_ref = jax.new_ref(out_nope_buf.reshape(-1, 128))
+        rope_ref = jax.new_ref(out_rope_buf.reshape(-1, 128))
+        pl.kernel(
+            body,
+            out_type=(),
+            compiler_params=pltpu.CompilerParams(
+                use_tc_tiling_on_sc=False,
+                needs_layout_passes=True,
+                disable_bounds_checks=True,
+            ),
+            scratch_types=scratch_types,
+            mesh=mesh,
+            name=fallback_name,
+        )(*operands, nope_ref, rope_ref)
+        return (
+            jax.freeze(nope_ref).reshape(out_nope_buf.shape),
+            jax.freeze(rope_ref).reshape(out_rope_buf.shape),
+        )
     return core_map_helper.kernel(
         body,
         out_type=(
@@ -1134,11 +1258,7 @@ def dsa_gather_native_sc(
         ),
         scratch_types=scratch_types,
         mesh=mesh,
-        name=(
-            f"sc_native_sc_gather_{'u144' if unified else 'dual'}_"
-            f"a{atoms_per_batch}_rw{rope_words}_{mode_tag}"
-            f"{'_p64' if pack_rope_p64 else ''}{'_live' if live else ''}"
-        ),
+        name=fallback_name,
     )(*operands)
 
 
@@ -1156,6 +1276,9 @@ def dsa_gather_unified_native_sc(
     live_row_counts: jax.Array | None = None,
     pack_rope_p64: bool = False,
     ring_step_rows: int | None = None,
+    out_nope_buf: jax.Array | None = None,
+    out_rope_buf: jax.Array | None = None,
+    out_row_offsets: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Convenience entry point for the unified 576B SparseCore KV cache."""
     return dsa_gather_native_sc(

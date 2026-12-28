@@ -810,9 +810,9 @@ def test_the_hbm_reserve_covers_every_buffer_the_handoff_holds():
         # the last of two stages holds only the step it runs
         (2, 50, 1, 1),
         (2, 50, 2, 2),
-        # no more than the six steps the engine keeps in flight: four stages
-        # and two more
-        (4, 50, 1, 6),
+        # no more than the seven steps the engine keeps in flight: four stages
+        # and three more
+        (4, 50, 1, 7),
         # a stage that sends: the step it begins and ``depth`` unsent forwards
         (8, 2, 1, 3),
         (8, 2, 2, 6),

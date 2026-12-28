@@ -14,7 +14,7 @@
 """TPU-Friendly MLA Ragged Paged Attention kernel - GLM5.2 DeepSeek Sparse Attention."""
 
 import functools
-from typing import cast
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -441,6 +441,7 @@ def _attention_kernel(
     fast_rows: int | None = None,
     split_q: bool = False,
     lse_lane_dense: bool = False,
+    has_kv_offset: bool = False,
 ):
     # Split-q mode (`split_q`): `q_hbm_ref` holds q_nope only and the rope
     # part arrives as a separate input `q_pe_hbm_ref` (first of `refs`), with
@@ -539,6 +540,7 @@ def _attention_kernel(
     end_seq_idx = start_end_seq_idx_ref[1]
     if preserve_suffix:
         prefix_end = start_end_seq_idx_ref[2]
+    kv_base_idx = start_end_seq_idx_ref[2] if has_kv_offset else 0
 
     batch_start_seq_idx = start_seq_idx + pl.program_id(0) * batch_size
     batch_end_seq_idx = batch_start_seq_idx + batch_size - 1
@@ -626,8 +628,12 @@ def _attention_kernel(
         bkv_rope_vmem_ref = bkv_rope_x2_ref.at[bkv_sem_idx, :]
 
         # The index into cache_kv_hbm_ref should be relative to the current
-        # chunk.
-        page_idx_start = seq_idx_start - start_seq_idx
+        # chunk (plus any persistent-slot layer base offset).
+        page_idx_start = (
+            kv_base_idx + (seq_idx_start - start_seq_idx)
+            if has_kv_offset
+            else seq_idx_start - start_seq_idx
+        )
         if prefix_rows < bkv_sz:
             # Keep the original pitches. A program only reads the rectangle
             # it fetched, even when its slot held a longer previous batch.
@@ -1228,6 +1234,9 @@ def sparse_ragged_paged_attention(
     q_pe: jax.Array | None = None,
     lse_lane_dense: bool = False,
     return_gathered_kv: bool = False,
+    out_nope_bufs: tuple[jax.Array, ...] | None = None,
+    out_rope_bufs: tuple[jax.Array, ...] | None = None,
+    kv_token_offset: jax.Array | None = None,
 ) -> jax.Array | tuple[jax.Array, ...]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
 
@@ -1454,6 +1463,27 @@ def sparse_ragged_paged_attention(
             raise ValueError("return_gathered_kv does not support topk_cap")
 
     num_chunks = cdiv(q.shape[0], gather_and_attention_chunk_size)
+    inplace_slot_mode = (
+        out_nope_bufs is not None
+        or out_rope_bufs is not None
+        or kv_token_offset is not None
+    )
+    if inplace_slot_mode:
+        if (
+            not return_gathered_kv
+            or out_nope_bufs is None
+            or out_rope_bufs is None
+            or kv_token_offset is None
+        ):
+            raise ValueError(
+                "In-place gathered-KV slot write requires return_gathered_kv=True, "
+                "out_nope_bufs, out_rope_bufs and kv_token_offset"
+            )
+        if len(out_nope_bufs) != num_chunks or len(out_rope_bufs) != num_chunks:
+            raise ValueError(
+                f"Expected {num_chunks} in-place gathered-KV chunk buffers, got "
+                f"{len(out_nope_bufs)} and {len(out_rope_bufs)}"
+            )
     # With the cap, translate the top-k once per call straight into the capped
     # window-major layout, live windows only (`prepare_capped_window_indices`),
     # whenever every chunk has one static size; otherwise the full-width
@@ -1566,6 +1596,9 @@ def sparse_ragged_paged_attention(
             q_pe=q_pe,
             lse_lane_dense=lse_lane_dense,
             return_gathered_kv=return_gathered_kv,
+            out_nope_buf=None if out_nope_bufs is None else out_nope_bufs[i],
+            out_rope_buf=None if out_rope_bufs is None else out_rope_bufs[i],
+            kv_token_offset=kv_token_offset,
         )
         if return_gathered_kv:
             if return_lse:
@@ -1692,6 +1725,9 @@ def sparse_attention_chunk(
     q_pe: jax.Array | None = None,
     lse_lane_dense: bool = False,
     return_gathered_kv: bool = False,
+    out_nope_buf: jax.Array | None = None,
+    out_rope_buf: jax.Array | None = None,
+    kv_token_offset: jax.Array | None = None,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
 
@@ -1760,6 +1796,7 @@ def sparse_attention_chunk(
         end_seq_idx: jax.Array,  # i32
         kernel_batch_size: int,
         lse: jax.Array | None = None,  # f32[max_num_tokens, num_q_heads, 1]
+        kv_base_idx: jax.Array | None = None,
     ):
         batch_size = kernel_batch_size
         end_seq_idx = jnp.maximum(start_seq_idx, end_seq_idx)
@@ -1834,9 +1871,14 @@ def sparse_attention_chunk(
                 pltpu.VMEM((2, batch_size, num_q_heads, q_pe.shape[-1]), q_pe.dtype)
             )
 
+        has_kv_offset = kv_base_idx is not None
+        assert not (has_kv_offset and preserve_suffix)
         bounds = [start_seq_idx, end_seq_idx]
         if preserve_suffix:
             bounds.append(token_end)
+        elif has_kv_offset:
+            assert kv_base_idx is not None
+            bounds.append(kv_base_idx)
         scalar_prefetches = (
             kv_lens,
             jnp.array(bounds, jnp.int32),
@@ -1855,6 +1897,7 @@ def sparse_attention_chunk(
             fast_rows=fast_rows,
             split_q=split_q,
             lse_lane_dense=lse_lane_dense,
+            has_kv_offset=has_kv_offset,
         )
 
         scope_name = (
@@ -2036,6 +2079,19 @@ def sparse_attention_chunk(
             if use_p64
             else native_sc_gather.ROPE_PACKING
         )
+        inplace_kwargs: dict[str, Any] = {}
+        if out_nope_buf is not None:
+            assert out_rope_buf is not None and kv_token_offset is not None
+            inplace_kwargs = {
+                "out_nope_buf": out_nope_buf,
+                "out_rope_buf": out_rope_buf,
+                "out_row_offsets": jnp.stack(
+                    [
+                        kv_token_offset * jnp.int32(topk),
+                        kv_token_offset * jnp.int32(topk // rope_pack),
+                    ]
+                ),
+            }
         gathered_nope_buffer, gathered_rope_buffer = (
             native_sc_gather.dsa_gather_native_sc(
                 cache_kv_nope,
@@ -2050,12 +2106,14 @@ def sparse_attention_chunk(
                 pack_rope_p64=use_p64,
                 ring_step_rows=sparsecore_gather_step_rows,
                 **live_kwargs,
+                **inplace_kwargs,
             )
         )
-        gathered_nope_buffer = gathered_nope_buffer.reshape(chunk_size, topk, 128)
-        gathered_rope_buffer = gathered_rope_buffer.reshape(
-            chunk_size, topk // rope_pack, 128
-        )
+        if out_nope_buf is None:
+            gathered_nope_buffer = gathered_nope_buffer.reshape(chunk_size, topk, 128)
+            gathered_rope_buffer = gathered_rope_buffer.reshape(
+                chunk_size, topk // rope_pack, 128
+            )
     else:
         assert indices is not None
         gathered_nope_buffer, gathered_rope_buffer = dsa_gather.dsa_gather(
@@ -2082,6 +2140,7 @@ def sparse_attention_chunk(
         end_seq_idx=batch_end,
         kernel_batch_size=kernel_batch_size,
         lse=lse,
+        kv_base_idx=kv_token_offset if out_nope_buf is not None else None,
     )
     if return_gathered_kv:
         if return_lse:
@@ -2111,6 +2170,7 @@ def _attend_gathered_chunk(
     small_chunk_batch_size: int | None,
     q_pe: jax.Array | None,
     lse_lane_dense: bool,
+    kv_base_idx: jax.Array | None = None,
 ):
     """Run TensorCore MLA over pre-gathered SparseCore NOPE/ROPE HBM buffers."""
     return_lse = lse is not None
@@ -2177,9 +2237,15 @@ def _attend_gathered_chunk(
             pltpu.VMEM((2, batch_size, num_q_heads, q_pe.shape[-1]), q_pe.dtype)
         )
 
+    has_kv_offset = kv_base_idx is not None
+    bounds = (
+        [start_pos, end_seq_idx, kv_base_idx]
+        if has_kv_offset
+        else [start_pos, end_seq_idx]
+    )
     scalar_prefetches = (
         kv_lens,
-        jnp.array([start_pos, end_seq_idx], jnp.int32),
+        jnp.array(bounds, jnp.int32),
         jnp.zeros((2,), jnp.int32),
     )
     kernel_body = functools.partial(
@@ -2194,6 +2260,7 @@ def _attend_gathered_chunk(
         fast_rows=fast_rows,
         split_q=split_q,
         lse_lane_dense=lse_lane_dense,
+        has_kv_offset=has_kv_offset,
     )
     scope_name = (
         f"MLA-{cache_layout}-p_{gathered_rope_buffer.shape[1]}-"
@@ -2292,6 +2359,7 @@ def sparse_attention_from_gathered_kv(
     small_chunk_gather_atoms: int = 1,
     q_pe: jax.Array | None = None,
     lse_lane_dense: bool = False,
+    kv_token_offset: jax.Array | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Attend directly to pre-gathered SparseCore NOPE/ROPE HBM buffers.
 
@@ -2319,7 +2387,11 @@ def sparse_attention_from_gathered_kv(
             )
         nope_chunks = gathered_nope
         rope_chunks = gathered_rope
-        num_tokens = sum(c.shape[0] for c in nope_chunks)
+        num_tokens = (
+            q.shape[0]
+            if kv_token_offset is not None
+            else sum(c.shape[0] for c in nope_chunks)
+        )
         topk = nope_chunks[0].shape[1]
     else:
         if isinstance(gathered_rope, tuple):
@@ -2459,6 +2531,7 @@ def sparse_attention_from_gathered_kv(
             small_chunk_batch_size=small_chunk_batch_size,
             q_pe=q_pe,
             lse_lane_dense=lse_lane_dense,
+            kv_base_idx=kv_token_offset,
         )
         if return_lse:
             q, lse = result
