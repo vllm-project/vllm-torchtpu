@@ -233,14 +233,22 @@ def all_gather_small(x: jax.Array, rank: jax.Array, n: int) -> jax.Array:
     [rows, ...] along rows: one barrier and one direct copy to every peer, a
     latency-bound replacement for XLA's TensorCore all-gather of a few KiB
     (16 KiB of row scales: ~20 us there). Call under shard_map."""
+    out = all_gather_small_view(x, rank, n)
+    out = out.reshape(n, -1)[:, : x.size]
+    return out.reshape(n * x.shape[0], *x.shape[1:])
+
+
+def all_gather_small_view(x: jax.Array, rank: jax.Array, n: int) -> jax.Array:
+    """`all_gather_small` as gathered: [n * m, 128], rank j's flattened x
+    (zero padded) in rows [j m, (j + 1) m) (`gather_view`). A consumer that
+    reads this lane-dense view itself spares the relayout of a [rows, 1]
+    result (an XLA copy of ~1.2 us for 8192 row scales)."""
     m, w = gather_view(x.size, x.dtype.itemsize)
     flat = x.reshape(-1)
     flat = jnp.pad(flat, (0, m * w - flat.size))
-    out = _gather_call(n, m, w, x.dtype)(
+    return _gather_call(n, m, w, x.dtype)(
         rank.reshape(1).astype(jnp.int32), flat.reshape(m, w)
     )
-    out = out.reshape(n, m * w)[:, : x.size]
-    return out.reshape(n * x.shape[0], *x.shape[1:])
 
 
 @functools.cache

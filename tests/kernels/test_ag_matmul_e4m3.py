@@ -30,6 +30,7 @@ from jax.sharding import Mesh  # noqa: E402
 from jax.sharding import PartitionSpec as P  # noqa: E402
 
 from vllm_torchtpu.kernels.collectives import ag_matmul_e4m3 as agm  # noqa: E402
+from vllm_torchtpu.kernels.collectives import tp_all_reduce  # noqa: E402
 
 
 @dataclasses.dataclass(frozen=True)
@@ -148,13 +149,15 @@ def test_applies():
     assert not agm.applies(1024, 6144, 1000)
 
 
+@pytest.mark.parametrize("view", [False, True])
 @pytest.mark.parametrize(
     "r,n",
     [(1024, 1536), (768, 1536), (512, 1536), (384, 1536), (256, 1536), (128, 1536)],
 )
-def test_compiles_for_tpu7x(r, n):
+def test_compiles_for_tpu7x(r, n, view):
     """Mosaic lowers the fused call for 8 TensorCores (deviceless tpu7x
-    2x2x1, hidden 6144, the qkv block width)."""
+    2x2x1, hidden 6144, the qkv block width), with the gathered scales as a
+    column or (``view``) as `tp_all_reduce.all_gather_small_view`'s view."""
     from jax.experimental import topologies
     from jax.sharding import NamedSharding
 
@@ -179,7 +182,11 @@ def test_compiles_for_tpu7x(r, n):
     k = 6144
     args = (
         jax.ShapeDtypeStruct((8 * r, k), jnp.float8_e4m3fn, sharding=sh),
-        jax.ShapeDtypeStruct((8 * r, 1), jnp.float32, sharding=rep),
+        jax.ShapeDtypeStruct(
+            (8 * tp_all_reduce.gather_view(r, 4)[0], 128) if view else (8 * r, 1),
+            jnp.float32,
+            sharding=rep,
+        ),
         jax.ShapeDtypeStruct((8 * k, n), jnp.float8_e4m3fn, sharding=sh),
         jax.ShapeDtypeStruct((8 * n,), jnp.float32, sharding=sh),
         jax.ShapeDtypeStruct((8, 1), jnp.int32, sharding=sh),
@@ -209,3 +216,29 @@ def test_fused_interpret_column_groups(tpu7x):
 
     got = _run(body, (q, s, w, ws))
     np.testing.assert_array_equal(got, whole)
+
+
+@pytest.mark.parametrize("r", [64, 128, 384])
+def test_fused_interpret_scale_view(tpu7x, r):
+    """The scales as `tp_all_reduce.all_gather_small_view`'s lane-dense view
+    give the bits of the gathered [8 r, 1] column (r 384: 64-row chunks at
+    lane offsets 0 and 64 of a view row); a view whose rows are each other
+    rank's fails."""
+    k, n = 128, 256
+    q, s, w, ws = _inputs(r, k, n, seed=r)
+    tab = agm.layout_table(_devices())
+    assert agm.takes_scale_view(r)
+    ref = _run(_fused(tab), (q, s, w, ws))
+    m = tp_all_reduce.gather_view(r, 4)[0]
+    view = jnp.pad(s.reshape(8, r), ((0, 0), (0, m * 128 - r))).reshape(8 * m, 128)
+    got = _run(_fused(tab), (q, view, w, ws))
+    np.testing.assert_array_equal(got, ref)
+    swapped = jnp.roll(view.reshape(8, m, 128), 1, axis=0).reshape(8 * m, 128)
+    bad = _run(_fused(tab), (q, swapped, w, ws))
+    assert not np.array_equal(bad, ref)
+
+
+def test_takes_scale_view():
+    # The served shards (3072-8192 tokens over 8 ranks): 64- or 128-row chunks.
+    assert all(agm.takes_scale_view(r) for r in (384, 512, 768, 1024))
+    assert not agm.takes_scale_view(640)  # 160-row chunks

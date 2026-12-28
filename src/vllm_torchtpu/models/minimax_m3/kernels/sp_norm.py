@@ -49,6 +49,9 @@ PIPELINE_ROWS = 256
 PIPELINE_DEPTH = 3
 COPY_ROWS = 32
 VMEM_LIMIT = 48 << 20
+# `rows_vmem` up to 6 MiB of e4m3 rows at hidden 6144 (an 8192-token step
+# over 8 ranks); larger shards keep their rows in HBM.
+ROWS_VMEM_MAX_ROWS = 1024
 
 
 def _sum_norm_quant(eps, shard, parts, weight):
@@ -92,17 +95,20 @@ def _kernel(eps, res, rows, ep_rows, out, blocks, interpret, shard_ref, *refs):
         s4_ref[...] = fp4_rows.pack(nf, amax, packed_ref, scratch_ref)
 
 
-def _pipelined_kernel(eps, n, tm, outs, blocks, interpret, shard_hbm, *refs):
-    """``outs``: the HBM outputs written, of ("res", "rows", "ep", "words"); the
-    scales go to a whole-shard VMEM output. Input blocks ride a ring of
-    PIPELINE_DEPTH buffers, output blocks a double buffer. A block moves and
-    computes as two halves: the first half computes while the second lands,
-    and its outputs leave while the second computes."""
+def _pipelined_kernel(eps, n, tm, outs, vmem_rows, blocks, interpret, shard_hbm, *refs):
+    """``outs``: the HBM outputs written, of ("res", "rows", "ep", "words");
+    ``vmem_rows``: the e4m3 rows go instead to a whole-shard VMEM output,
+    stored as each half is quantized. The scales go to a whole-shard VMEM
+    output. Input blocks ride a ring of PIPELINE_DEPTH buffers, output blocks
+    a double buffer. A block moves and computes as two halves: the first half
+    computes while the second lands, and its outputs leave while the second
+    computes."""
     refs = list(refs)
     upd_hbm = [refs.pop(0) for _ in range(blocks)]
     w_ref = refs.pop(0)
     out_hbm = {name: refs.pop(0) for name in outs}
-    scale_ref = refs.pop(0) if "rows" in outs else None
+    rows_ref = refs.pop(0) if vmem_rows else None
+    scale_ref = refs.pop(0) if "rows" in outs or vmem_rows else None
     shard_buf = refs.pop(0)
     upd_bufs = [refs.pop(0) for _ in range(blocks)]
     out_bufs = {name: refs.pop(0) for name in outs}
@@ -167,6 +173,8 @@ def _pipelined_kernel(eps, n, tm, outs, blocks, interpret, shard_hbm, *refs):
                 values["words"] = col_words(q, interpret=interpret)
             for name in outs:
                 out_bufs[name][oslot, rows] = values[name]
+            if rows_ref is not None:
+                rows_ref[shard_rows(b, h), :] = q
             if scale_ref is not None:
                 scale_ref[shard_rows(b, h), :] = scale
             for c in stores(b, oslot, h):
@@ -190,14 +198,18 @@ def _pipeline_rows(rows: int) -> int | None:
     return tm if rows >= 2 * tm and rows % tm == 0 else None
 
 
-def _pipelined(shard, blocks, weight, *, eps, tm, res, rows, ep_rows, words, interpret):
+def _pipelined(
+    shard, blocks, weight, *, eps, tm, res, rows, rows_vmem, ep_rows, words, interpret
+):
     n, hidden = shard.shape
+    rows_vmem = rows and rows_vmem and n <= ROWS_VMEM_MAX_ROWS
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     outs = [
         name
         for name, on in (
             ("res", res),
-            ("rows", rows),
+            ("rows", rows and not rows_vmem),
             ("ep", ep_rows),
             ("words", words),
         )
@@ -213,9 +225,15 @@ def _pipelined(shard, blocks, weight, *, eps, tm, res, rows, ep_rows, words, int
     }
     out_specs = [hbm] * len(outs)
     out_shape = [pltpu.HBM((n, *widths[o]), dtypes[o]) for o in outs]
+    if rows_vmem:
+        out_specs.append(vmem)
+        out_shape.append(pltpu.VMEM((n, hidden), FP8))
     if rows:
-        out_specs.append(pl.BlockSpec(memory_space=pltpu.VMEM))
-        out_shape.append(jax.ShapeDtypeStruct((n, 1), jnp.float32))
+        out_specs.append(vmem)
+        # With the rows in VMEM, XLA would put the scales in HBM and copy
+        # them back for their gather.
+        scale_shape = pltpu.VMEM if rows_vmem else jax.ShapeDtypeStruct
+        out_shape.append(scale_shape((n, 1), jnp.float32))
     scratch = [
         pltpu.VMEM((PIPELINE_DEPTH, tm, b.shape[1]), jnp.bfloat16)
         for b in (shard, *blocks)
@@ -228,9 +246,16 @@ def _pipelined(shard, blocks, weight, *, eps, tm, res, rows, ep_rows, words, int
     ]
     result = tight_vmem.pallas_call(
         functools.partial(
-            _pipelined_kernel, eps, n, tm, tuple(outs), len(blocks), interpret
+            _pipelined_kernel,
+            eps,
+            n,
+            tm,
+            tuple(outs),
+            rows_vmem,
+            len(blocks),
+            interpret,
         ),
-        in_specs=[hbm] * (1 + len(blocks)) + [pl.BlockSpec(memory_space=pltpu.VMEM)],
+        in_specs=[hbm] * (1 + len(blocks)) + [vmem],
         out_specs=out_specs,
         out_shape=out_shape,
         scratch_shapes=scratch,
@@ -244,7 +269,9 @@ def _pipelined(shard, blocks, weight, *, eps, tm, res, rows, ep_rows, words, int
     if rows:  # the call's order: e4m3 rows, scales, ep rows, words
         result = list(result)
         scales = result.pop()
-        result.insert(outs.index("rows") + 1, scales)
+        if rows_vmem:
+            result.insert(int(res), result.pop())
+        result.insert(int(res) + 1, scales)
     return tuple(result)
 
 
@@ -280,6 +307,7 @@ def col_words(q: jax.Array, *, interpret: bool = False) -> jax.Array:
         "fp4",
         "res",
         "rows",
+        "rows_vmem",
         "ep_rows",
     ),
 )
@@ -295,6 +323,7 @@ def add_norm_quant(
     fp4: bool = False,
     res: bool = True,
     rows: bool = True,
+    rows_vmem: bool = False,
     ep_rows: bool = False,
 ) -> tuple[jax.Array, ...]:
     """(shard + update, e4m3 rows of rms_norm(shard + update) * weight, their
@@ -315,7 +344,10 @@ def add_norm_quant(
     ``update`` may come as column blocks ``[S, h_i]`` (128-multiple widths
     in column order, summing to H), each read through its own block spec
     and joined in VMEM: an update reduce-scattered per column block is never
-    concatenated in HBM (same bits). ``shard`` and ``update`` are bf16.
+    concatenated in HBM (same bits). ``rows_vmem``: a copy-ring call
+    (`_pipelined`) of at most ROWS_VMEM_MAX_ROWS rows leaves the e4m3 rows
+    in VMEM, for a consumer that reads them there (`ag_matmul_e4m3`): XLA
+    no longer stages them from HBM in front of it. ``shard`` and ``update`` are bf16.
     ``block_rows`` sets the grid call's step; shards `_pipelined` takes use
     `_pipeline_rows`' blocks."""
     blocks = (update,) if isinstance(update, jax.Array) else tuple(update)
@@ -367,6 +399,7 @@ def add_norm_quant(
             tm=tp,
             res=res,
             rows=rows,
+            rows_vmem=rows_vmem,
             ep_rows=ep_rows,
             words=words,
             interpret=interpret,
