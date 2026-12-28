@@ -1471,7 +1471,9 @@ KNOBS: dict[str, Knob] = {
     "dcp_send_merge_pair_early": Knob(STR, "", values=("32-32;192-512",)),
     # Token intervals of sending steps that put their selections in the call's
     # head order by a one-hot select instead of a gather (same values).
-    "dcp_send_merge_order_select": Knob(STR, ""),
+    "dcp_send_merge_order_select": Knob(
+        STR, "", values=("16-16;32-32;192-224;288-512",)
+    ),
     # Head chunks of a pairs step's exchange with the sibling core by token
     # count ("<lo>-<hi>:<n>" items joined by ";"); "" the kernel's 4.
     "dcp_send_merge_pair_chunks": Knob(STR, ""),

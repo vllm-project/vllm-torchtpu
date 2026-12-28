@@ -2281,7 +2281,9 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w3"] = _derive(
 #     from 512 query rows (bit-exact; one MXU fill and drain per 512 pages);
 #   - the pairs send pipeline of the 32- and 192-512-row sending attention
 #     calls (bit-exact; send_first only from 288 rows, where the diagonal
-#     chip's two-hop block is large enough to pay).
+#     chip's two-hop block is large enough to pay), and the sending steps'
+#     selections put in the call's head order by a one-hot select (not at 256
+#     rows, where the twin's program exposed an all-gather with it).
 PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
     "agentx-disagg-decode-s18c2-v12-w3",
     {
@@ -2290,6 +2292,7 @@ PROFILES["agentx-disagg-decode-s18c2-v12-w8"] = _derive(
         "dcp_send_merge_pair_defer": "32-32;192-512",
         "dcp_send_merge_pair_early": "32-32;192-512",
         "dcp_send_merge_pair_send_first": "288-512",
+        "dcp_send_merge_order_select": "16-16;32-32;192-224;288-512",
     },
 )
 PROFILES["agentx-disagg-decode-s18c2-dk-lc"] = _derive(
