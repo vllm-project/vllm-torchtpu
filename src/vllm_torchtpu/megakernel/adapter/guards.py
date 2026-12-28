@@ -39,7 +39,7 @@ from vllm_torchtpu.megakernel.core.runtime.contract import (
     UNSUPPORTED_TPU_CHIP,
     EligibilityResult,
 )
-from vllm_torchtpu.runner.model_adapters import ModelHooks, model_hooks
+from vllm_torchtpu.runner.model_adapters import model_owns_steps
 
 
 def _without_vllm(exc: ModuleNotFoundError) -> bool:
@@ -213,16 +213,6 @@ def check_requires(
     return None
 
 
-def _model_hooks_registered(runner: Any) -> bool:
-    """Whether the model registered a model adapter or runner hooks
-    (`runner.model_adapter` / `runner.model_hooks`, set in `load_model` before
-    `maybe_create`); without a registration the runner holds the no-op base
-    `ModelHooks`."""
-    return (
-        runner.model_adapter is not None or type(model_hooks(runner)) is not ModelHooks
-    )
-
-
 def check_runner_features(
     runner: RunnerProtocol, features: frozenset[str]
 ) -> EligibilityResult | None:
@@ -237,10 +227,11 @@ def check_runner_features(
             "the megakernel",
         ),
         (
-            _model_hooks_registered(runner),
+            model_owns_steps(runner),
             "model_adapter_unsupported",
-            "a model adapter (registered model hooks) owns this model's runner "
-            "path: its steps carry model kwargs the megakernel can't consume",
+            "a model adapter or the model's step hooks own this model's steps "
+            "(model kwargs, forward, logits or verify sampling) the megakernel "
+            "would serve",
         ),
         (
             runner.supports_mm_inputs and "multimodal" not in features,

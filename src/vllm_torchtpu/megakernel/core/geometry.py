@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Model-level `FromHF`, `LMHead`, and `ModelGeometry` for hybrid GQA/GDN + MoE."""
+"""Model-level `FromHF`, `LMHead`, and `ModelGeometry` (GQA/GDN + MoE or dense FFN)."""
 
 from __future__ import annotations
 
@@ -141,7 +141,11 @@ class FromHF:
 
 @dataclass(frozen=True)
 class ModelGeometry:
-    """Resolved hybrid attention / linear-attention (`GQA` + `GDN`) + `MoE` geometry."""
+    """Resolved attention / linear-attention (`GQA` + `GDN`) + FFN geometry.
+
+    `E == 0` means no `MoE` (`TOPK`, `I`, `IS` unused); `FF` is the dense FFN
+    intermediate size (0: no `DenseMLP`).
+    """
 
     L: int
     att_every: int
@@ -158,6 +162,7 @@ class ModelGeometry:
     TOPK: int
     I: int  # noqa: E741
     IS: int
+    FF: int = 0
     moe_tp: bool = True
     e_slots: int = 0
     eps: float = 1e-6
@@ -201,6 +206,9 @@ class ModelGeometry:
 
     def IR(self, R: int) -> int:
         return self.I // R if self.moe_tp else self.I
+
+    def FFR(self, R: int) -> int:
+        return self.FF // R
 
     def EW(self, R: int) -> int:
         return (
@@ -247,21 +255,27 @@ class ModelGeometry:
         ):
             if not cond:
                 raise MegakernelConfigError(msg)
-        _, isr, ir, _ = validate_moe_geometry(
-            E=self.E,
-            R=R,
-            TOPK=self.TOPK,
-            IS=self.IS,
-            I=self.I,
-            moe_tp=self.moe_tp,
-            e_slots=self.e_slots,
-        )
-        if not (self.E % 128 == 0 and self.E <= MAX_SEEN_EXPERTS and self.nh(R) <= 8):
+        isr = ir = 0
+        if self.E:  # `E == 0`: a dense FFN, no MoE
+            _, isr, ir, _ = validate_moe_geometry(
+                E=self.E,
+                R=R,
+                TOPK=self.TOPK,
+                IS=self.IS,
+                I=self.I,
+                moe_tp=self.moe_tp,
+                e_slots=self.e_slots,
+            )
+        if not (
+            (self.E == 0 or (self.E % 128 == 0 and self.E <= MAX_SEEN_EXPERTS))
+            and self.nh(R) <= 8
+        ):
             raise MegakernelConfigError(f"Invalid E={self.E}, nh={self.nh(R)}")
         cx = cache_exec(ex)
         if cx.paged_kv:
             if not (
-                cx.page_size == 128
+                cx.page_size > 0
+                and cx.page_size % 128 == 0
                 and ex.ctx > 0
                 and ex.ctx % cx.page_size == 0
                 and cx.num_pages >= 1
@@ -274,12 +288,10 @@ class ModelGeometry:
                 )
         elif ex.ctx <= 0:
             raise MegakernelConfigError(f"Invalid ctx={ex.ctx} (expected ctx > 0)")
-        for dim_name, n in (
-            ("H", self.H),
-            ("HD", self.HD),
-            ("IR", ir),
-            ("ISR", isr),
-        ):
+        ffn_dims = (("IR", ir), ("ISR", isr)) if self.E else ()
+        if self.FF:
+            ffn_dims += (("FFR", self.FFR(R)),)
+        for dim_name, n in (("H", self.H), ("HD", self.HD), *ffn_dims):
             if n <= 0 or n % 128 != 0:
                 raise MegakernelConfigError(
                     f"Dimension {dim_name}={n} must be a positive multiple of 128"
@@ -365,8 +377,11 @@ class ModelGeometry:
             VH=vh,
             E=e_tiny,
             TOPK=min(self.TOPK, 4),
-            I=max(i_min, min(self.I, 512) // i_min * i_min),
-            IS=max(is_min, min(self.IS, 512) // is_min * is_min),
+            I=max(i_min, min(self.I, 512) // i_min * i_min) if self.E else 0,
+            IS=max(is_min, min(self.IS, 512) // is_min * is_min) if self.E else 0,
+            FF=max(128 * R, min(self.FF, 512) // (128 * R) * (128 * R))
+            if self.FF
+            else 0,
             e_slots=e_slots,
         )
         # Preserve non-field metadata attached by callers (e.g. model owner class);

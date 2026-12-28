@@ -472,3 +472,28 @@ def compute_num_rejected(
     num_reqs = num_draft.shape[0]
     num_valid = (next_tokens[:num_reqs] != INVALID_TOKEN_ID).sum(dim=1)
     return (num_draft - num_valid + 1).clamp(min=0).to(torch.int32)
+
+
+def spec_substitution_impl(
+    next_tokens: torch.Tensor, drafts: torch.Tensor, num_draft: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        assemble_spec_next_tokens(next_tokens, drafts),
+        compute_num_rejected(next_tokens, num_draft),
+    )
+
+
+def spec_substitution(
+    next_tokens: torch.Tensor, drafts: torch.Tensor, num_draft: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A verify chunk's `assemble_spec_next_tokens` source (bucketed rows) and
+    `compute_num_rejected` counts, in one program on TPU."""
+    fn = (
+        _spec_substitution_tpu
+        if next_tokens.device.type == "tpu"
+        else spec_substitution_impl
+    )
+    return fn(next_tokens, drafts, num_draft)
+
+
+_spec_substitution_tpu = tpu_compile(spec_substitution_impl)

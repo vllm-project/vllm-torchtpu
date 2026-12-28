@@ -160,7 +160,7 @@ def raw_step(
         for k in weights
     }
     raw_spec = tuple(P("tp") for _ in raw_pools)
-    extra_specs = tuple(P("tp") if x.memory_space == "hbm" else P() for x in b.extras)
+    extra_specs = tuple(P("tp") if x.sharded else P() for x in b.extras)
 
     all_specs = meta_specs(b, page_table, ckpt_indices, read_offsets, active_wrapped)
     meta: dict[str, Any] = {pt_key: page_table}

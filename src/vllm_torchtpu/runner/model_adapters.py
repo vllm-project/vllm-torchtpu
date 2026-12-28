@@ -388,3 +388,19 @@ def model_hooks(runner: Any) -> ModelHooks:
     `__init__` (tests)."""
     hooks = getattr(runner, "__dict__", {}).get("model_hooks")
     return hooks if isinstance(hooks, ModelHooks) else NO_HOOKS
+
+
+# The hook points that run inside a step; the others (load, warmup, cache
+# config) run outside steps.
+_STEP_HOOKS = ("try_forward", "verify_logits", "sample_verify_chunk")
+
+
+def model_owns_steps(runner: Any) -> bool:
+    """Whether the model takes over its steps: a registered `ModelAdapter`
+    (`runner.model_adapter`, which owns the step inputs) or runner hooks that
+    override a step hook point. Runner paths that replace the stock step (the
+    megakernel, a steady decode step) run only when this is False."""
+    hooks = type(model_hooks(runner))
+    return getattr(runner, "model_adapter", None) is not None or any(
+        getattr(hooks, name) is not getattr(ModelHooks, name) for name in _STEP_HOOKS
+    )

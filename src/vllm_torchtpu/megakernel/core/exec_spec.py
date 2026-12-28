@@ -254,6 +254,9 @@ class ExecSpec:
     # Live-row mask mode (`live_rows.py`): 0 off; 1 the kernel takes the
     # `live_rows` input and modules may skip pad rows' work.
     live_rows: int = 0
+    # Token step I/O (`token_io.TokenIO`): the step takes the runner's token ids
+    # and returns greedy token ids. None: it maps hidden states.
+    tokens: Any = None
 
     def __post_init__(self) -> None:
         cx = self.cache

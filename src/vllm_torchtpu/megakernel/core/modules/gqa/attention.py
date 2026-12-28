@@ -22,7 +22,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from ...ops import BF16, F32, FP8, I32, U32
+from ...ops import BF16, F32, I32, U32
 from ...pool.config import cache_exec
 from .context import GQAEmit
 from .kv import KVRing
@@ -34,8 +34,9 @@ def item_front(cx: GQAEmit, kv: KVRing, col: Any, col_v: Any, i: Any) -> Any:
     ex, ap, scr, pos_ref, stream = cx.ex, cx.ap, cx.scr, cx.pos_ref, cx.stream
     interpret, KR = cx.interpret, cx.KR
     T, VER = ex.T, ex.VER
-    KVE, BLK, SUB, AMASK, HD = ap.KVE, ap.BLK, ap.SUB, ap.AMASK, ap.HD
-    kv_slot, kvbuf, kbuf, vbuf = kv.slot, kv.kvbuf, kv.kbuf, kv.vbuf
+    BLK, SUB, AMASK = ap.BLK, ap.SUB, ap.AMASK
+    KV_DT, ROWS = ap.KV_DT, ap.HD // ap.KV_PK
+    kbuf, vbuf = kv.kbuf, kv.vbuf
     s = i % KR
     b, t = scr["wl_b"][i], scr["wl_t"][i]
     plen = pos_ref[b * T] if VER else pos_ref[b]
@@ -44,20 +45,19 @@ def item_front(cx: GQAEmit, kv: KVRing, col: Any, col_v: Any, i: Any) -> Any:
     v_full: Any = None
     v_u32: Any = None
     if cache_exec(ex).paged_kv:
+        kst = kv.stage(i)
         if interpret:
-            kst = kv_slot(s) if KVE else kvbuf.at[s]
             k_u32 = lax.bitcast_convert_type(jnp.swapaxes(kst[0], 1, 2), U32)
             v_u32 = lax.bitcast_convert_type(jnp.swapaxes(kst[1], 1, 2), U32)
-        elif KVE:
-            kst = kv_slot(s)
+        elif kv.u32:
             k_u32 = kst[0]
             v_u32 = kst[1]
         else:
-            k_u32 = kvbuf.at[s, 0].bitcast(U32).reshape(HD // 4, BLK)[...]
-            v_u32 = kvbuf.at[s, 1].bitcast(U32).reshape(HD // 4, BLK)[...]
-        k_full = pltpu.bitcast(k_u32, FP8)
+            k_u32 = kst.at[0].bitcast(U32).reshape(ROWS, BLK)[...]
+            v_u32 = kst.at[1].bitcast(U32).reshape(ROWS, BLK)[...]
+        k_full = pltpu.bitcast(k_u32, KV_DT)
         if AMASK == 0:
-            v_full = pltpu.bitcast(v_u32, FP8)
+            v_full = pltpu.bitcast(v_u32, KV_DT)
     outs = []
     for j in range(BLK // SUB):
         off = t * BLK + j * SUB
@@ -71,7 +71,7 @@ def item_front(cx: GQAEmit, kv: KVRing, col: Any, col_v: Any, i: Any) -> Any:
             elif AMASK == 1:
                 vu = v_u32 if SUB == BLK else v_u32[:, j * SUB : (j + 1) * SUB]
                 vu = jnp.where(col < rem, vu, jnp.uint32(0))
-                vj = pltpu.bitcast(vu, FP8)
+                vj = pltpu.bitcast(vu, KV_DT)
             else:
                 assert AMASK == 2
                 vu = v_u32 if SUB == BLK else v_u32[:, j * SUB : (j + 1) * SUB]
@@ -82,7 +82,7 @@ def item_front(cx: GQAEmit, kv: KVRing, col: Any, col_v: Any, i: Any) -> Any:
                         col < r_val, v_val, jnp.uint32(0)
                     ),
                 )
-                vj = pltpu.bitcast(vu, FP8)
+                vj = pltpu.bitcast(vu, KV_DT)
             scores = stream.mm(qrows, kj, NN)
         else:
             kj = kbuf[s] if SUB == BLK else kbuf[s, j * SUB : (j + 1) * SUB]
@@ -131,10 +131,10 @@ def item_back(cx: GQAEmit, b: Any, outs: Any) -> None:
 
 def att_core(cx: GQAEmit, kv: KVRing) -> None:
     """Online softmax over this rank's KV worklist (optionally item pairs)."""
-    ex, ap, skip, sc, n_items, KR = cx.ex, cx.ap, cx.skip, cx.sc, cx.n_items, cx.KR
+    ex, ap, skip, sc, n_items = cx.ex, cx.ap, cx.skip, cx.sc, cx.n_items
     am, al, aacc = cx.am, cx.al, cx.aacc
     PAIR_KV, SUB, AMASK, HD, TQ = ap.PAIR_KV, ap.SUB, ap.AMASK, ap.HD, ap.TQ
-    kv_start, kv_wait = kv.start, kv.wait
+    kv_done, kv_wait = kv.done, kv.wait
     with sc("att_core"):
         col = lax.broadcasted_iota(I32, (1 if AMASK else TQ, SUB), 1)
         col_v: Any = (
@@ -154,7 +154,7 @@ def att_core(cx: GQAEmit, kv: KVRing) -> None:
             kv_wait(i)
             if "attn" not in skip:
                 item_back(cx, *item_front(cx, kv, col, col_v, i))
-            kv_start(i + KR)
+            kv_done(i)
             return carry
 
         def item_pair(p, carry):
@@ -167,8 +167,8 @@ def att_core(cx: GQAEmit, kv: KVRing) -> None:
                 f1 = item_front(cx, kv, col, col_v, i1)
                 item_back(cx, *f0)
                 item_back(cx, *f1)
-            kv_start(i0 + KR)
-            kv_start(i1 + KR)
+            kv_done(i0)
+            kv_done(i1)
             return carry
 
         if PAIR_KV:
@@ -179,3 +179,5 @@ def att_core(cx: GQAEmit, kv: KVRing) -> None:
                 item(n_items - 1, 0)
         else:
             lax.fori_loop(0, n_items, item, 0)
+        if kv.start_next_layer is not None:
+            kv.start_next_layer()

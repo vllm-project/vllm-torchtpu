@@ -31,9 +31,11 @@ from vllm.v1.worker.encoder_cudagraph import (
 )
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.distributed.collectives import isolated_collective
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.multimodal.mm_host_copy_patch import concat_rows
+from vllm_torchtpu.platforms.tpu_platform import _get_linear_token_paddings
 from vllm_torchtpu.runner.mm_encoder_rows import EncoderRows
 from vllm_torchtpu.runner.mm_video_chunking import (
     embed_multimodal_chunked,
@@ -269,6 +271,18 @@ def _pack_encoder_items(
     ]
 
 
+def _power_of_two_budgets(min_budget: int, max_budget: int) -> list[int]:
+    """`min_budget` doubled up to `max_budget`, which is always the last."""
+    budgets: list[int] = []
+    b = min_budget
+    while b <= max_budget:
+        budgets.append(b)
+        b *= 2
+    if not budgets or budgets[-1] < max_budget:
+        budgets.append(max_budget)
+    return budgets
+
+
 class MMEncoderManager(EncoderCudaGraphManager):
     """Per-budget PyTorch XLA-cache manager for the vision encoder forward.
 
@@ -416,20 +430,22 @@ class MMEncoderManager(EncoderCudaGraphManager):
         largest budget would run an unbucketed eager forward. Budgets
         therefore span the model's full range, e.g. Kimi-K3's
         ``max_num_batched_tokens``.
+
+        Under ``TPU_TOKEN_BUCKET_LINEAR`` the prompt's linear token buckets
+        join them: an encoder pass costs per patch as a prompt pass costs per
+        token, and doubling pads it by up to half (a 23364-patch request ran
+        the 32768-patch program).
         """
-        budgets: list[int] = []
-        b = min_budget
-        while b <= max_budget:
-            budgets.append(b)
-            b *= 2
-        if not budgets or budgets[-1] < max_budget:
-            budgets.append(max_budget)
-        return budgets
+        budgets = _power_of_two_budgets(min_budget, max_budget)
+        if not envs.TPU_TOKEN_BUCKET_LINEAR:
+            return budgets
+        linear = _get_linear_token_paddings(max_budget, max_budget)
+        return sorted({*budgets, *(b for b in linear if b >= min_budget)})
 
     @staticmethod
     def _item_multiple_budgets(item_tokens: int, max_budget: int) -> list[int]:
         """Keep power-of-2 XLA buckets for fixed-size encoder paths too."""
-        return MMEncoderManager._generate_budgets(item_tokens, max_budget)
+        return _power_of_two_budgets(item_tokens, max_budget)
 
     def _pad_to_template(
         self,

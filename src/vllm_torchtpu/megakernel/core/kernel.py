@@ -27,6 +27,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
 
+from . import token_io as tio_mod
 from .collectives import AllReduceRing
 from .dma import pool_alias
 from .dma.stream import TwoRing
@@ -71,6 +72,7 @@ class KernelContext:
     norm_x: Any = None
     raw_refs: Any = None
     xlayer_prefetch: Any = None
+    rope_pos: Any = None  # SMEM `[B]` RoPE positions (token step I/O)
 
     def module_params(self, name: str) -> Any:
         """Return the build-time parameters computed by `Module.plan_params`."""
@@ -142,6 +144,7 @@ def build(
     modules = model_spec.all_modules()
     extras = extra_inputs(model_spec, ex)
     x_names = [x.name for x in extras]
+    tio = tio_mod.token_io(ex)
 
     # `tiles.hbm_io` needs output rows == activation rows (no zero tail to write).
     if tiles.hbm_io and ex.MB != ex.M:
@@ -171,11 +174,21 @@ def build(
         k_ = 2 + n_w + n_s
         extra = dict(zip(x_names, refs[k_ : k_ + len(x_names)]))
         k_ += len(x_names)
+        seq_ref = None
+        if tio is not None:
+            seq_ref = refs[k_]
+            k_ += 1
         O = dict(zip(o_names, refs[k_ : k_ + len(o_names)]))  # noqa: E741
-        out_ref = O["hidden"]
+        out_ref = O[o_names[0]]
         scr = dict(zip(s_names, refs[k_ + len(o_names) :]))
         for _aname, _pkey, _roff, _nr, _ash, _adt in core_plan.scratch_aliases:
             scr[_aname] = pool_alias.view(scr[_pkey].at[pl.ds(_roff, _nr)], _ash, _adt)
+        # The step tensors as the runner passes them; the modules read the
+        # staged KV indices and page-table rows.
+        tio_refs = None
+        if tio is not None:
+            tio_refs = (pos_ref, hid_ref, ST["page_table"], seq_ref)
+            pos_ref, ST["page_table"] = scr["tio_kv"], scr["tio_pt"]
         pool_key = POOL_STATE_NAME
         raw_refs = (
             (O[pool_key] if bool(ex.interpret) else ST[pool_key])
@@ -246,6 +259,7 @@ def build(
             sc=sc,
             raw_refs=raw_refs,
             xlayer_prefetch=_xlayer_prefetch if xlayer_on else None,
+            rope_pos=scr["tio_rpos"] if tio is not None else None,
         )
 
         def _emit_mod(mod: Any, lyr: Any, slot: Any) -> Any:
@@ -336,15 +350,27 @@ def build(
             return carry
 
         # ------------------------------ step prologue ------------------------------
+        if tio is not None:
+            assert tio_refs is not None
+            tio_mod.stage_inputs(ctx, *tio_refs)
+
+            def _issue_head(j, bank):
+                pltpu.make_async_copy(
+                    W[tio_mod.HEAD_WEIGHT].at[j],
+                    stream.dview(tio_mod.HEAD_KIND, bank),
+                    scr["dsem"].at[bank],
+                ).start()
+
+            stream.add_tail_segment(tio.n_tiles, _issue_head)
+        # Module prologues first: they may add a runtime segment to the stream.
+        for m in modules:
+            with mod_sc(m, "prologue"):
+                m.prologue(ctx)
         for i in range(sp.NBD):
             stream.fetch(jnp.int32(i))
         pltpu.make_async_copy(
             W["smalls"].at[0], scr["sm"].at[0], scr["sm_sem"].at[0]
         ).start()
-
-        for m in modules:
-            with mod_sc(m, "prologue"):
-                m.prologue(ctx)
 
         if ex.R > 1:
             barrier = pltpu.get_barrier_semaphore()
@@ -357,23 +383,29 @@ def build(
                 )
             pl.semaphore_wait(barrier, ex.R - 1)
 
-        if tiles.hbm_io:  # hidden input in HBM: stage through `xb` (free until layer 0)
-            hio = pltpu.make_async_copy(
-                hid_ref.at[pl.ds(0, ex.MB)], scr["xb"], scr["hio_sem"]
-            )
-            hio.start()
-            hio.wait()
-            hid_src = scr["xb"]
+        if tio is not None:
+            # Slot 1: layer 0's first all-reduce is on slot 0, so no rank can
+            # write slot 1 again before every rank has read this one.
+            tio_mod.embed(ctx, W[tio_mod.EMBED_WEIGHT], ar_slot=1)
         else:
-            hid_src = hid_ref
-        if tiles.io_chunk:
-            for r0, c in io_chunks:
-                rows = lax.broadcasted_iota(I32, (c, 1), 0) + r0
-                scr["res"][r0 : r0 + c] = jnp.where(
-                    rows < ex.B, hid_src[r0 : r0 + c].astype(F32), 0.0
+            if tiles.hbm_io:
+                # Hidden input in HBM: stage through `xb` (free until layer 0).
+                hio = pltpu.make_async_copy(
+                    hid_ref.at[pl.ds(0, ex.MB)], scr["xb"], scr["hio_sem"]
                 )
-        else:
-            scr["res"][...] = jnp.where(live, hid_src[: ex.MB].astype(F32), 0.0)
+                hio.start()
+                hio.wait()
+                hid_src = scr["xb"]
+            else:
+                hid_src = hid_ref
+            if tiles.io_chunk:
+                for r0, c in io_chunks:
+                    rows = lax.broadcasted_iota(I32, (c, 1), 0) + r0
+                    scr["res"][r0 : r0 + c] = jnp.where(
+                        rows < ex.B, hid_src[r0 : r0 + c].astype(F32), 0.0
+                    )
+            else:
+                scr["res"][...] = jnp.where(live, hid_src[: ex.MB].astype(F32), 0.0)
         scr["mix"][...] = jnp.zeros(scr["mix"].shape, F32)
         for m in modules:
             with mod_sc(m, "init_buffers"):
@@ -390,6 +422,15 @@ def build(
         fn_cp = pltpu.make_async_copy(W["final_norm"], scr["fn"], scr["fn_sem"])
         fn_cp.start()
         fn_cp.wait()
+        if tio is not None:
+            normed = rmsnorm(
+                scr["res"][...],
+                scr["fn"][...],
+                g.eps,
+                zero_centered=bool(g.zero_centered_norm),
+            ).astype(BF16)
+            tio_mod.head(ctx, normed, out_ref)
+            return
         # hbm_io: final norm goes to `xb` (free after module epilogues), then one DMA.
         dst = scr["xb"] if tiles.hbm_io else out_ref
         for r0, c in io_chunks:
@@ -431,27 +472,41 @@ def build(
             for _ in ssh[k]
         )
         if p.state_decls[k].tupled
-        else pl.BlockSpec(memory_space=_mem_space(p.state_decls[k].memory_space))
+        else pl.BlockSpec(
+            memory_space=pltpu.HBM
+            if tio is not None and k == "page_table"
+            else _mem_space(p.state_decls[k].memory_space)
+        )
         for k in st_names
     ]
-    in_specs = (
-        [
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    # Token step I/O: `(input_ids, positions, ..., block_tables, ..., seq_lens)`
+    # as the runner holds them, read in-kernel (`token_io.stage_inputs`).
+    io_space = pltpu.HBM if tiles.hbm_io else pltpu.VMEM
+    head_specs = (
+        [hbm, hbm]
+        if tio is not None
+        else [
             pl.BlockSpec(memory_space=pltpu.SMEM),
-            pl.BlockSpec(memory_space=pltpu.HBM if tiles.hbm_io else pltpu.VMEM),
+            pl.BlockSpec(memory_space=io_space),
         ]
+    )
+    in_specs = (
+        head_specs
         + w_specs
         + s_specs
         + [pl.BlockSpec(memory_space=_mem_space(x.memory_space)) for x in extras]
+        + ([hbm] if tio is not None else [])
     )
     out_shape = [
         tuple(jax.ShapeDtypeStruct(s.shape, s.dtype) for s in osh[k])
-        if (k != "hidden" and p.output_decls[k].tupled)
+        if (k != o_names[0] and p.output_decls[k].tupled)
         else jax.ShapeDtypeStruct(*osh[k])
         for k in o_names
     ]
     out_specs = [
-        pl.BlockSpec(memory_space=pltpu.HBM if tiles.hbm_io else pltpu.VMEM)
-        if k == "hidden"
+        pl.BlockSpec(memory_space=pltpu.SMEM if tio is not None else io_space)
+        if k == o_names[0]
         else tuple(
             pl.BlockSpec(memory_space=_mem_space(p.output_decls[k].memory_space))
             for _ in osh[k]
@@ -475,7 +530,7 @@ def build(
             for k in st_names[: st_names.index(pool_key)]
         )
         raw_o_offset = sum(
-            len(osh[k]) if (k != "hidden" and p.output_decls[k].tupled) else 1
+            len(osh[k]) if (k != o_names[0] and p.output_decls[k].tupled) else 1
             for k in o_names[: o_names.index(pool_key)]
         )
         n_raw = len(ssh[pool_key]) if p.state_decls[pool_key].tupled else 1
@@ -494,7 +549,7 @@ def build(
             if st.access == "rw" and k in o_names:
                 o_leaf_offset = sum(
                     len(osh[ok])
-                    if (ok != "hidden" and p.output_decls[ok].tupled)
+                    if (ok != o_names[0] and p.output_decls[ok].tupled)
                     else 1
                     for ok in o_names[: o_names.index(k)]
                 )
@@ -710,7 +765,7 @@ def make_step(
         }
         ss = {k: _state_pspec(k, states[k]) for k in states}
         in_specs = (P(), P("tp"), ws, ss) + tuple(
-            P("tp") if x.memory_space == "hbm" else P() for x in extras
+            P("tp") if x.sharded else P() for x in extras
         )
         return jax.shard_map(
             local,

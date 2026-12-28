@@ -95,6 +95,7 @@ def _logits(dummy_logits, bonus_logits_indices, target_logits_indices):
 def _runner():
     runner = SimpleNamespace(
         _is_async_drafter=True,
+        scheduler_config=SimpleNamespace(async_scheduling=False),
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         rejection_sampler=_Sampler(),
         num_tokens_paddings=[32, 64, 128, 256, 384, 512, 768],
@@ -211,18 +212,20 @@ def test_non_greedy_warmups_are_the_random_sampler_variants(
 
 
 class _DtypeSampler(_Sampler):
-    """Also records, per call, whether it is the greedy-top-tokens path
-    (`target_argmax`) and the dtypes of the verify inputs."""
+    """Also records, per stock greedy call and per greedy-top-tokens call
+    (`greedy_from_tokens`), the dtypes of the verify inputs, and per
+    greedy-top-tokens call the token and logits-index inputs."""
 
     def __init__(self):
         super().__init__()
         self.inputs: list[tuple[bool, tuple[torch.dtype, ...]]] = []
+        self.heads: list[tuple] = []
 
     def __call__(self, *, draft_token_ids, num_draft_tokens, **kwargs):
         if not kwargs.get("do_sampling"):
             self.inputs.append(
                 (
-                    kwargs.get("target_argmax") is not None,
+                    False,
                     (
                         draft_token_ids.dtype,
                         num_draft_tokens.dtype,
@@ -235,21 +238,31 @@ class _DtypeSampler(_Sampler):
             draft_token_ids=draft_token_ids, num_draft_tokens=num_draft_tokens, **kwargs
         )
 
-
-def test_top_token_verify_sweep_warms_every_verify_shape(monkeypatch):
-    """The greedy-top-tokens verify sweep (run by `_precompile_verify` when a
-    greedy head owner is set) warms every (padded_logits_length,
-    padded_num_reqs) pair of the stock sweep, with the stock greedy path's
-    input dtypes and the dtypes `spec_bonus_and_target_tokens` gets at
-    serving, so no greedy-top-tokens step compiles while serving."""
-    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
-    monkeypatch.delenv(FLAG, raising=False)
-    runner, _ = _runner()
-    runner.rejection_sampler = sampler = _DtypeSampler()
-    heads = []
-
-    def tokens(tokens, bonus_logits_indices, target_logits_indices):
-        heads.append(
+    def greedy_from_tokens(
+        self,
+        tokens,
+        bonus_logits_indices,
+        target_logits_indices,
+        draft_token_ids,
+        num_draft_tokens,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+        accept_u=None,
+    ):
+        self.calls.append((draft_token_ids.shape[0], num_draft_tokens.shape[0]))
+        self.inputs.append(
+            (
+                True,
+                (
+                    draft_token_ids.dtype,
+                    num_draft_tokens.dtype,
+                    segment_ids.dtype,
+                    group_indices.dtype,
+                ),
+            )
+        )
+        self.heads.append(
             (
                 tokens.shape,
                 tokens.dtype,
@@ -258,9 +271,19 @@ def test_top_token_verify_sweep_warms_every_verify_shape(monkeypatch):
                 target_logits_indices.dtype,
             )
         )
-        return bonus_logits_indices, target_logits_indices
+        return draft_token_ids
 
-    runner.spec_bonus_and_target_tokens = tokens
+
+def test_top_token_verify_sweep_warms_every_verify_shape(monkeypatch):
+    """The greedy-top-tokens verify sweep (run by `_precompile_verify` when a
+    greedy head owner is set) warms every (padded_logits_length,
+    padded_num_reqs) pair of the stock sweep, with the stock greedy path's
+    input dtypes and the token and index dtypes `greedy_from_tokens` gets at
+    serving, so no greedy-top-tokens step compiles while serving."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.delenv(FLAG, raising=False)
+    runner, _ = _runner()
+    runner.rejection_sampler = sampler = _DtypeSampler()
     runner._precompile_top_token_verify = functools.partial(
         TPUModelRunner._precompile_top_token_verify, runner
     )
@@ -272,7 +295,7 @@ def test_top_token_verify_sweep_warms_every_verify_shape(monkeypatch):
     top_dtypes = [d for top, d in sampler.inputs if top]
     assert len(stock_dtypes) == 1 and len(top_dtypes) == len(PAIRS)
     assert set(top_dtypes) == stock_dtypes
-    assert heads == [
+    assert sampler.heads == [
         (torch.Size([n, 1]), torch.int64, r, torch.int32, torch.int32) for n, r in PAIRS
     ]
 
@@ -312,6 +335,7 @@ def test_rotated_sweep_holds_no_collective(
     for name in (
         "_greedy_rejection_sample_with_segment",
         "_greedy_rejection_sample_from_argmax",
+        "_greedy_rejection_sample_from_tokens",
         "_random_rejection_sample_with_segment",
     ):
         sampler_graphs[name] = []
@@ -341,6 +365,7 @@ def test_rotated_sweep_holds_no_collective(
     vocab_size = 2 * CANDIDATE_BLOCK if optional_paths else 16
     runner = SimpleNamespace(
         _is_async_drafter=True,
+        scheduler_config=SimpleNamespace(async_scheduling=False),
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
         rejection_sampler=rs.RejectionSampler(spec_config, torch.device("cpu")),
         num_tokens_paddings=[8, 16],
@@ -375,10 +400,6 @@ def test_rotated_sweep_holds_no_collective(
         return 2 if optional_paths else 0
 
     runner._topk_candidate_blocks = topk_candidate_blocks
-    token_graphs: list[torch.fx.GraphModule] = []
-    runner.spec_bonus_and_target_tokens = functools.partial(
-        _recording(TPUModelRunner.spec_bonus_and_target_tokens, token_graphs), None
-    )
     runner._precompile_top_token_verify = functools.partial(
         TPUModelRunner._precompile_top_token_verify, runner
     )
@@ -412,9 +433,11 @@ def test_rotated_sweep_holds_no_collective(
         shapes * variants * passes
     )
     # The optional paths ran only when enabled.
-    assert bool(token_graphs) == optional_paths
+    assert bool(sampler_graphs["_greedy_rejection_sample_from_tokens"]) == (
+        optional_paths
+    )
     assert candidate_calls
-    assert [op for gm in graphs + token_graphs for op in _ops_outside_aten(gm)] == []
+    assert [op for gm in graphs for op in _ops_outside_aten(gm)] == []
 
 
 @torch.library.custom_op("rotation_sweep_test::exchange", mutates_args=())

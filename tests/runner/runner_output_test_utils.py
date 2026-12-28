@@ -88,6 +88,8 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
         _free_h2d_sources={},
         _registered_h2d_sources=set(),
         _pre_async_results=None,
+        _megakernel=None,
+        _steady_verify_tail=lambda *_args: None,
         _pp_handoff=None,
         _dp_step_other_decode=False,
         speculative_config=None,
@@ -279,6 +281,9 @@ def step_runner(
         _pp_pending_scheduler_output=None,
         _pp_pending_kv_save_nan_check=None,
         execute_model_state=None,
+        _decode_carry=None,
+        _megakernel=None,
+        _steady_verify_tail=lambda *_args: None,
         _update_states=lambda _so: None,
         scheduler_config=SimpleNamespace(async_scheduling=False),
         _mtp_prefill_only=False,
@@ -388,6 +393,8 @@ def step_runner(
         "sample_tokens",
         "execute_model",
         "_finalize_hidden_states",
+        "_take_steady_decode_carry",
+        "_decode_step_carry",
         "_maybe_select_logits_hidden_states",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))

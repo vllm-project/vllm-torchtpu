@@ -182,6 +182,7 @@ def _metadata_runner(adapter):
         _free_h2d_sources={},
         _registered_h2d_sources=set(),
         _unified_kv_layout=False,
+        _staged_block_tables_reuse=None,
         pcp_manager=None,
     )
     bt = MagicMock()

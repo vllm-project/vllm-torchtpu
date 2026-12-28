@@ -25,6 +25,7 @@ from .errors import MegakernelConfigError
 from .geometry import ModelGeometry
 from .modules.gdn import GDNModule
 from .modules.gqa import GQAModule
+from .modules.mlp import DenseMLPModule
 from .modules.moe import MoEModule
 from .pool import PoolLayout
 from .schedule import FromHFLayerTypes, ModuleOrBinding, ResolvedSchedule, Schedule
@@ -94,7 +95,7 @@ def derive_model_geometry(
     moe_tp: bool | None = None,
     e_slots: int | None = None,
 ) -> ModelGeometry:
-    """Derive hybrid GQA/GDN + MoE `ModelGeometry` from `cls` and `hf_config`."""
+    """Derive GQA/GDN + MoE or dense-FFN `ModelGeometry` from `cls` and `hf_config`."""
     if isinstance(hf_config, ModelGeometry):
         rep: dict[str, Any] = {
             k: fn(v)
@@ -167,38 +168,43 @@ def derive_model_geometry(
         gdn_gate = str(top.get("gdn_gate", "silu"))
 
     moe_b = cls._find_binding(MoEModule, sched)
-    if moe_b is None:
-        raise MegakernelConfigError(f"ModelDef {mname!r} has no MoEModule in schedule")
-    exp_spec = moe_b.fields.get("experts", "num_experts")
-    exp_key = _hf_str_key(exp_spec) or "experts"
-    exp_als = tuple(
-        a for a, t in moe_b.module_cls.FIELD_ALIASES.items() if t == "experts"
-    )
-    try:
-        raw_e = decls._resolve_field_spec(
-            merged,
-            "experts",
-            exp_spec,
-            REQUIRED,
-            exp_als,
-            explicit="experts" in moe_b.explicit_fields,
+    moe_kw: dict[str, Any] = {"E": 0, "TOPK": 0, "I": 0, "IS": 0}
+    if moe_b is not None:
+        exp_spec = moe_b.fields.get("experts", "num_experts")
+        exp_key = _hf_str_key(exp_spec) or "experts"
+        exp_als = tuple(
+            a for a, t in moe_b.module_cls.FIELD_ALIASES.items() if t == "experts"
         )
-    except ValueError:
-        raw_e = REQUIRED
-    if not (isinstance(raw_e, int) and not isinstance(raw_e, bool) and raw_e > 0):
-        raise MegakernelConfigError(
-            f"{cls.__name__} supports MoE checkpoints only "
-            f"(missing or non-positive {exp_key!r})"
-        )
-    moe_g = moe_b.resolve(merged)
-    eff_tp = bool(moe_g.moe_tp) if moe_tp is None else bool(moe_tp)
-    eff_slots = int(moe_g.e_slots) if e_slots is None else int(e_slots)
+        try:
+            raw_e = decls._resolve_field_spec(
+                merged,
+                "experts",
+                exp_spec,
+                REQUIRED,
+                exp_als,
+                explicit="experts" in moe_b.explicit_fields,
+            )
+        except ValueError:
+            raw_e = REQUIRED
+        if not (isinstance(raw_e, int) and not isinstance(raw_e, bool) and raw_e > 0):
+            raise MegakernelConfigError(
+                f"{cls.__name__} supports MoE checkpoints only "
+                f"(missing or non-positive {exp_key!r})"
+            )
+        moe_g = moe_b.resolve(merged)
+        moe_kw = {k: int(getattr(moe_g, k)) for k in moe_kw}
+        moe_kw.update(moe_tp=bool(moe_g.moe_tp), e_slots=int(moe_g.e_slots))
+    if moe_tp is not None:
+        moe_kw["moe_tp"] = bool(moe_tp)
+    if e_slots is not None:
+        moe_kw["e_slots"] = int(e_slots)
+    mlp_b = cls._find_binding(DenseMLPModule, sched)
+    ff = int(mlp_b.resolve(merged).FF) if mlp_b is not None else 0
     zc = validate.validate_norms(cls, sched, merged, eps, model_name=mname)
     g_kw: dict[str, Any] = dict(
         L=L, att_every=sched.att_every, H=H, NH=NH, NKV=NKV, HD=HD, ROT=ROT
     )
-    g_kw.update(KH=KH, VH=VH, KD=KD, VD=VD, E=int(moe_g.E), TOPK=int(moe_g.TOPK))
-    g_kw.update(I=int(moe_g.I), IS=int(moe_g.IS), moe_tp=eff_tp, e_slots=eff_slots)
+    g_kw.update(KH=KH, VH=VH, KD=KD, VD=VD, FF=ff, **moe_kw)
     g_kw.update(eps=eps, gdn_l2_eps=gdn_l2_eps, theta=theta, zero_centered_norm=zc)
     g = cls.geometry_cls(**g_kw, gdn_gate=gdn_gate)
     object.__setattr__(g, "_model_def", cls)
@@ -264,7 +270,7 @@ def derive_model_spec(
             b
             for i, b in enumerate(sched.ffn)
             if "ffn" not in ovs.get(i, {})
-            and issubclass(schedule._module_cls_of(b), MoEModule)
+            and issubclass(schedule._module_cls_of(b), (MoEModule, DenseMLPModule))
         ),
         None,
     )
@@ -388,6 +394,7 @@ def hf_config_for_geometry(
         (cls._find_binding(GQAModule, sched), gqa_m),
         (gdn_b, gdn_m),
         (cls._find_binding(MoEModule, sched), {k: int(v) for k, v in moe_m.items()}),
+        (cls._find_binding(DenseMLPModule, sched), {"inter": int(g.FF)}),
     ):
         if b is not None:
             for canon, val in mapping.items():

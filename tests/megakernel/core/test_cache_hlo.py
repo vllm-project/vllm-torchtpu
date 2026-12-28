@@ -308,9 +308,10 @@ def test_check_pooled_step_hlo_catches_full_pool_hbm_copies_and_respects_layout(
     )
     assert not ok_ovr and "unexpected full-pool HBM copy" in msg_ovr
 
-    # Custom `page_dtype` matches HLO dtype name (`bf16`).
+    # Custom `page_dtype` matches HLO dtype name (`bf16`) and its page shape
+    # (`bf16` packs 2 values per 32-bit word: `(2, 128, 2, 128)`).
     lay_bf16 = PoolLayout(page_dtype=jnp.bfloat16)
-    copy_bf16 = head + "%cb = bf16[64,2,64,4,128] copy(%p)\n"
+    copy_bf16 = head + "%cb = bf16[64,2,128,2,128] copy(%p)\n"
     ok_b, msg_b = check_pooled_step_hlo(copy_bf16, layout=lay_bf16)
     assert not ok_b and "unexpected full-pool HBM copy" in msg_b
     assert check_pooled_step_hlo(copy_def, layout=lay_bf16) == (True, "ok")

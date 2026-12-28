@@ -178,7 +178,7 @@ def disabled_reason(runner: TPUModelRunner) -> str | None:
         return "a later pipeline stage embeds no tokens"
     if has_ec_transfer():
         return "an EC connector saves and loads encoder outputs as tensors"
-    if spec is not None and spec.method != "ngram":
+    if spec is not None and spec.method not in ("ngram", "ngram_gpu"):
         return f"the {spec.method} drafter reads encoder outputs"
     return runner._encoder_outside_budget_graphs() or row_handles_reason(
         runner.vllm_config, runner.model

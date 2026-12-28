@@ -303,6 +303,7 @@ def test_capture_model_runs_precompile_under_no_grad(monkeypatch, async_drafter)
     for name in (
         "_precompile_backbone",
         "_precompile_sampling_subgraphs",
+        "_precompile_advance_decode_inputs",
         "_precompile_pooler_subgraphs",
         "_precompile_mamba_rollback_helpers",
         "_precompile_spec_boundary_copies",
@@ -515,6 +516,7 @@ def test_initialize_kv_cache_calls_on_kv_cache_config(monkeypatch):
         ),
         vllm_config=NS(aux_output_config=NS(enabled=False)),
         pcp_manager=None,
+        _stage_timing=NS(),
     )
     TPUModelRunner.initialize_kv_cache(runner, config)
     assert hooks.calls == [

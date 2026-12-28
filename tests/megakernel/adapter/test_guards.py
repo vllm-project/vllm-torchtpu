@@ -197,24 +197,36 @@ def test_a_runner_that_never_calls_try_forward_declines_at_startup() -> None:
     assert _check(testing.fake_runner(), features=_QWEN_CAPS) is None
 
 
-class _ModelOwnedHooks(ModelHooks):
-    """A model directory's registered runner hooks."""
+class _StepHooks(ModelHooks):
+    """A model's runner hooks that take a step's forward."""
+
+    def try_forward(self, runner: Any, inputs: Any) -> tuple | None:
+        return None
+
+
+class _LoadHooks(ModelHooks):
+    """A model's runner hooks that act only outside steps."""
+
+    def on_load(self, runner: Any) -> None:
+        pass
 
 
 @pytest.mark.parametrize(
     "extra",
-    [{"model_adapter": object()}, {"model_hooks": _ModelOwnedHooks()}],
+    [{"model_adapter": object()}, {"model_hooks": _StepHooks()}],
 )
 def test_a_model_adapter_declines_at_startup(extra: dict[str, Any]) -> None:
-    """A model with a registered adapter or runner hooks owns its runner path
-    (its steps carry model kwargs the megakernel declines), so the megakernel
-    declines at startup whatever the spec declares; the no-op base
-    `ModelHooks` (no registration) does not."""
+    """A model adapter, or runner hooks that override a step hook point, owns
+    the model's steps, so the megakernel declines at startup whatever the spec
+    declares; hooks that act only outside steps and the no-op base
+    `ModelHooks` (no registration) do not."""
     res = _check(testing.fake_runner(**extra), features=_QWEN_CAPS)
     assert res is not None and res.code == "model_adapter_unsupported"
     assert "model adapter" in res.message
-    no_hooks = testing.fake_runner(model_hooks=ModelHooks())
-    assert _check(no_hooks, features=_QWEN_CAPS) is None
+    for hooks in (ModelHooks(), _LoadHooks()):
+        assert (
+            _check(testing.fake_runner(model_hooks=hooks), features=_QWEN_CAPS) is None
+        )
 
 
 @pytest.mark.parametrize(

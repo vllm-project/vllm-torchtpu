@@ -45,8 +45,7 @@ from vllm_torchtpu.megakernel.core import (
 )
 from vllm_torchtpu.megakernel.core import kernel as mk_kernel
 from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
-from vllm_torchtpu.megakernel.core.exec_spec import DebugOptions, ExecSpec
-from vllm_torchtpu.megakernel.core.modules import MoEDebug
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
 from vllm_torchtpu.megakernel.core.modules.gdn import GDNModule
 from vllm_torchtpu.megakernel.core.ops import F32
 from vllm_torchtpu.megakernel.core.pool.config import CacheExec, cache_exec
@@ -119,6 +118,9 @@ class _Case:
         ]
 
     def flat_args(self, pools: Any, *meta: Any) -> list[Any]:
+        # Attention-only pools take the page table and no step metadata.
+        if not self.spec.cache_backend.has_recurrent_pool:
+            meta = meta[:1]
         return [self.pos_mk, self.hid_mk, *self.w_flat, *pools, *meta]
 
 
@@ -707,9 +709,9 @@ def test_cache_common_backend_pool_gather_fused_io_and_donation_guards():
         cache_common.require_fused_donation(spec, use_fused=True, donate_pools=False)
 
 
-def test_cache_flat_local_meta_trim_run_local_fused_and_extra_inputs(monkeypatch):
-    """`cache_flat` trims wide page tables, runs fused/KV-only `run_local` with
-    scalar outputs and `act_mode='ref'`, and rejects module `extra_inputs`."""
+def test_cache_flat_local_meta_trim_and_run_local_fused():
+    """`cache_flat` trims wide page tables and runs fused/KV-only `run_local`
+    with scalar outputs and `act_mode='ref'`."""
     spec = synth_hybrid_spec(L=2, att_every=2, R=R)
     ex = _make_paged_ex(B=4, T=1)
     pb = spec.cache_backend
@@ -730,7 +732,9 @@ def test_cache_flat_local_meta_trim_run_local_fused_and_extra_inputs(monkeypatch
         s_names=("raw", "page_table", "active_seqs"), o_names=("hidden",)
     )
 
-    def _get_compiled(act_mode: str, ckpt_2d: bool, ckpt_k: int, roff_1d: bool):
+    def _get_compiled(
+        act_mode: str, ckpt_2d: bool, ckpt_k: int, roff_1d: bool, step_shapes: Any
+    ):
         captured["variant"] = (act_mode, ckpt_2d, ckpt_k, roff_1d)
         return _stub_fused_call, {"plan": stub_plan}
 
@@ -779,22 +783,6 @@ def test_cache_flat_local_meta_trim_run_local_fused_and_extra_inputs(monkeypatch
     )
     np.testing.assert_array_equal(np.asarray(hid_out), np.asarray(hid_in + 1.0))
     assert raw_out[0] is raw_pool[0]
-
-    # 3. `make_flat_pooled_step` rejects specs that declare module `extra_inputs`.
-    ex_extra = dataclasses.replace(
-        ex, debug=DebugOptions(modules={"moe": MoEDebug(forced_routing=True)})
-    )
-    mesh = Mesh(np.array(jax.devices("cpu")[:R]), ("tp",))
-    stub_info_plan = SimpleNamespace(w_names=(), s_names=(), o_names=("hidden",))
-    monkeypatch.setattr(
-        mk_kernel,
-        "build",
-        lambda _ms, _ex: (None, {"plan": stub_info_plan, "wshape": {}}),
-    )
-    with pytest.raises(
-        MegakernelConfigError, match="has no module extra inputs.*rbias"
-    ):
-        cache_flat.make_flat_pooled_step(mesh, spec, ex_extra)
 
 
 def test_cache_layout_helpers_and_direct_hbm_pipe_on_synth_spec():

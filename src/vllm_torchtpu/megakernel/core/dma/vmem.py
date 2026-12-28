@@ -34,6 +34,8 @@ from ..planner import Plan, extra_inputs, plan
 from ..pool.config import cache_exec
 from ..profiles.default import chip_budget
 from ..spec import ModelSpec, ScratchReq, SwitchSlot
+from ..token_io import HEAD_KIND, token_io
+from ..token_io import scratch as token_scratch
 from . import pool_alias
 
 logger = logging.getLogger(__name__)
@@ -46,6 +48,7 @@ _PACKED_FP8_PAGE_BUFFERS: frozenset[str] = frozenset(
     {
         "epool",
         "kvbuf",
+        "kvs_ring",
         "gpr_rec",
         "gpr_conv",
         "gdn_in_page",
@@ -317,6 +320,13 @@ def build_scratch(
 
     vshape = {k: (tk[k], kinds[k][1]) for k in kinds}
     vdtype = {k: kinds[k][2] for k in kinds}
+    tio = token_io(ex)
+    if tio is not None:  # LM head tiles stream through the dense ring banks
+        vshape[HEAD_KIND], vdtype[HEAD_KIND] = (H, tio.tile), BF16
+        if pool_alias.storage_size(vshape[HEAD_KIND], jnp.dtype(BF16)) > tiles.bank:
+            raise MegakernelConfigError(
+                f"LM head tile {vshape[HEAD_KIND]} bf16 exceeds a {tiles.bank} B bank"
+            )
     for k in kinds:
         assert pool_alias.storage_size(vshape[k], jnp.dtype(vdtype[k])) <= (
             tiles.ebank if k in p.dynamic_kinds else tiles.bank
@@ -345,6 +355,11 @@ def build_scratch(
     if tiles.hbm_io:
         scratch["hio_sem"] = pltpu.SemaphoreType.DMA(())
 
+    if tio is not None:
+        from ..pool.config import resolved_max_pages_per_seq
+
+        scratch.update(token_scratch(ex, H, resolved_max_pages_per_seq(ex)))
+
     persistent_phases = frozenset({"persistent"})
     phase_map: dict[str, frozenset[str]] = {k: persistent_phases for k in scratch}
     packed_buffers: set[str] = set()
@@ -358,7 +373,8 @@ def build_scratch(
                 packed_buffers.add(r.name)
 
     if typed:
-        for k in p.static_kinds:
+        head = (HEAD_KIND,) if tio is not None else ()
+        for k in (*p.static_kinds, *head):
             scratch["dring_" + k] = pltpu.VMEM((NBD,) + vshape[k], vdtype[k])
             phase_map["dring_" + k] = persistent_phases
         for k in p.dynamic_kinds:

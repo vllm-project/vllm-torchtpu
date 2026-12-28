@@ -145,6 +145,18 @@ def test_auto_budgets_initialize_power_of_two_xla_buckets(compile_mock):
     assert mm.MMEncoderManager._generate_budgets(64, 4096, cap=1500) == powers
 
 
+@pytest.mark.parametrize(
+    ("linear", "budgets"),
+    [
+        (False, [64, 128, 256, 512, 1024, 2048, 4096, 8192]),
+        (True, [64, 128, 256, 512, 1024, 2048, *range(3072, 8193, 1024)]),
+    ],
+)
+def test_generated_budgets_take_the_linear_token_buckets(monkeypatch, linear, budgets):
+    monkeypatch.setattr(mm.envs, "TPU_TOKEN_BUCKET_LINEAR", linear)
+    assert mm.MMEncoderManager._generate_budgets(64, 8192) == budgets
+
+
 def test_auto_budgets_ignore_default_max_token_budget_cap(compile_mock):
     # vLLM v0.34.0 caps auto budgets at encoder_cudagraph_max_token_budget
     # (5120 by default) and runs larger batches eagerly. On TPU that would

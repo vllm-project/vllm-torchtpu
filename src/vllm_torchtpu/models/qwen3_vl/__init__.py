@@ -17,7 +17,7 @@ This directory's TPU patches are in `patch.py`; the older ones
 (`maybe_patch_qwen3_vl`, `maybe_patch_qwen3_vl_video_prompt`) stay in
 `models/vllm/qwen3_vl_patch.py` for now, and moving them is a separate change.
 vLLM registers the models. `register()` adds the config hook of `config.py` and
-the runner hooks of `hooks.py`.
+the runner hooks of `hooks.py`. The megakernel model folder is `megakernel/`.
 """
 
 

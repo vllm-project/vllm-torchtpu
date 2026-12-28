@@ -154,6 +154,15 @@ def test_gqa_tunables_and_derive_params_validation():
     )
     with pytest.raises(MegakernelConfigError, match="page_size"):
         derive_params(g, ex_bad_ps, p_paged, GQATunables(kv_blk=128, nkv=2))
+    # A KV block streams whole pages of the bound pool: `kv_blk` rounds up.
+    ex_p512 = dataclasses.replace(
+        ex_paged, ctx=1024, cache=CacheExec(paged_kv=True, page_size=512, num_pages=16)
+    )
+    blks = [
+        derive_params(g, ex_p512, p_paged, GQATunables(kv_blk=b, nkv=2)).BLK
+        for b in (128, 1024)
+    ]
+    assert blks == [512, 1024]
     g_bad_g = FakeGeometry(L=2, att_every=1, H=256, NH=12, NKV=2, HD=256, ROT=64)
     ex_r6 = ExecSpec(B=4, T=1, R=6, ctx=256, stack_e=True, tiles=tiles)
     with pytest.raises(MegakernelConfigError, match="power of two"):
@@ -183,8 +192,6 @@ def test_gqa_decls_options_binding_and_hf_params():
     )
     with pytest.raises(MegakernelConfigError, match="qk_norm=True"):
         validate_gqa_options({"qk_norm": False})
-    with pytest.raises(MegakernelConfigError, match="output_gate=True"):
-        validate_gqa_options({"output_gate": False})
     with pytest.raises(MegakernelConfigError, match="weight_dtypes"):
         validate_gqa_options({"weight_dtypes": {"bad": "fp8"}})
 
@@ -214,6 +221,10 @@ def test_gqa_decls_options_binding_and_hf_params():
     assert GQA_GEOMETRY_METHODS["nh"](resolved, 2) == 2
     assert GQA_GEOMETRY_METHODS["G"](resolved, 2) == 1
     assert GQA_GEOMETRY_METHODS["NAI"](resolved, 2) == (2 * 2 + 2) * 64
+    ungated = dataclasses.replace(
+        resolved, options={**resolved.options, "output_gate": False}
+    )
+    assert GQA_GEOMETRY_METHODS["NAI"](ungated, 2) == (2 + 2) * 64
 
     # Whole-number partial_rotary_factor=1 (int) resolves to full HD (64),
     # and odd or >HD rotary dimensions raise MegakernelConfigError.
@@ -243,6 +254,9 @@ def test_gqa_decls_options_binding_and_hf_params():
 
     cdecl_geom = gqa_cache_decl(resolved)
     assert cdecl_geom == KVCacheDecl(hd=64, kvh=1, page_size=128, page_dtype=FP8)
+    assert gqa_cache_decl(resolved, kv_dtype="bf16").page_dtype == BF16
+    with pytest.raises(MegakernelConfigError, match="kv_dtype"):
+        validate_gqa_options({"kv_dtype": "fp16"})
     play = PoolLayout(num_pools=1, slots_per_pool=0, hd=128, page_size=128)
     assert gqa_cache_decl(None, pool_layout=play).hd == 128
 

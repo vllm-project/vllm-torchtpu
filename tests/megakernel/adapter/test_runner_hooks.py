@@ -151,7 +151,9 @@ def test_runner_passes_model_adapter_kwargs_to_the_megakernel_and_stock() -> Non
             return False, None
 
     drv = _Decline()
-    runner = SimpleNamespace(_megakernel=drv, _token_lookback=None, model=model)
+    runner = SimpleNamespace(
+        _megakernel=drv, _token_lookback=None, model=model, supports_mm_inputs=False
+    )
     ids = torch.zeros((2,), dtype=torch.int32)
     pos = torch.zeros((2,), dtype=torch.int32)
     extra = {"adapter_state": object()}

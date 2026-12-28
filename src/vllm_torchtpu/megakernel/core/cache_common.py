@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,6 +35,7 @@ from .pool.config import (
     with_cache,
 )
 from .spec import ModelSpec
+from .token_io import token_io
 
 _FUSED_TRUE = ("1", "true", "yes", "on", "fused")
 _FUSED_FALSE = ("", "0", "false", "no", "off", "none", "split", "3stage")
@@ -278,12 +280,18 @@ def build_pooled(
     pb.layout.validate(ex_paged)
     # Module extra inputs (`Module.extra_inputs`) follow the pool arguments.
     extras = extra_inputs(ms, ex_paged)
-    cache: dict[tuple[str, bool, int, bool], tuple[Any, dict[str, Any]]] = {}
+    cache: dict[tuple[Any, ...], tuple[Any, dict[str, Any]]] = {}
 
     def get_compiled(
-        act_mode: str, ckpt_2d: bool, ckpt_k: int, roff_1d: bool
+        act_mode: str,
+        ckpt_2d: bool,
+        ckpt_k: int,
+        roff_1d: bool,
+        step_shapes: tuple[tuple[int, ...], ...] = (),
     ) -> tuple[Any, dict[str, Any]]:
-        key = (act_mode, ckpt_2d, ckpt_k, roff_1d)
+        """The kernel of one metadata layout; under token step I/O also of
+        one padding of the runner's step tensors (`TokenIO.step_shapes`)."""
+        key = (act_mode, ckpt_2d, ckpt_k, roff_1d, step_shapes)
         if key not in cache:
             ex_k = with_cache(
                 ex_paged,
@@ -292,6 +300,10 @@ def build_pooled(
                 ckpt_k=ckpt_k,
                 roff_1d=roff_1d,
             )
+            tio_k = token_io(ex_k)
+            if step_shapes and tio_k is not None:
+                tio_k = dataclasses.replace(tio_k, step_shapes=step_shapes)
+                ex_k = dataclasses.replace(ex_k, tokens=tio_k)
             cache[key] = kernel.build(ms, ex_k)
         return cache[key]
 

@@ -972,11 +972,14 @@ def test_b7_deferred_minors(monkeypatch: pytest.MonkeyPatch) -> None:
             "ckpt_indices": jnp.array([[[1, 2], [3, 4]]], dtype=jnp.int32),
         }
         scr = {
-            "kv_rd_pend": np.zeros((2,), dtype=np.int32),
-            "kv_wr_pend": np.zeros((2,), dtype=np.int32),
+            "kv_rd_pend": np.zeros((2, 2), dtype=np.int32),
+            "kv_wr_pend": np.zeros((2, 2), dtype=np.int32),
             "kv_kp0": np.zeros((2,), dtype=np.int32),
+            "kv_lb0": np.zeros((2,), dtype=np.int32),
             "kv_mode": np.zeros((2,), dtype=np.int32),
         }
+        # No pool refs: the layer-0 KV prefetch is not part of this check.
+        skip = frozenset({"kv"})
 
     mk.experimental.fused_pool_io.gqa_fused_init_buffers(_FakeCtx)
     assert int(_FakeCtx.scr["kv_mode"][0]) == 0

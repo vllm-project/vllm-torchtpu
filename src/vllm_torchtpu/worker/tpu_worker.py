@@ -798,7 +798,11 @@ class TPUWorker(WorkerBase):
                 self.cache_config.num_gpu_blocks_override,
             )
         else:
-            self.model_runner.profile_run(self.model_runner.max_num_tokens)
+            # Under serving's no_grad: dynamo guards graphs on grad mode, so the
+            # warm-up then finds this run's sampling graphs in its cache
+            # instead of re-tracing them (40 s).
+            with torch.no_grad():
+                self.model_runner.profile_run(self.model_runner.max_num_tokens)
 
         # VLLM directive of the percentage of HBM memory the model executor can use.
         # gpu_memory_utilization is None when unset; the resolved value applies
@@ -1178,7 +1182,11 @@ class TPUWorker(WorkerBase):
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         start = time.perf_counter()
-        self.model_runner.capture_model()
+        # Under serving's no_grad, which dynamo guards graphs on: a graph
+        # traced with grad on re-traces at its first request (9.6 s on the
+        # first Cosmos3-Super image of each encoder budget).
+        with torch.no_grad():
+            self.model_runner.capture_model()
         # After the stock precompile too: the megakernel's once-per-bind hook.
         if self.model_runner._megakernel is not None:
             self.model_runner._megakernel.on_warmup_done(self.model_runner)
@@ -1284,7 +1292,10 @@ class TPUWorker(WorkerBase):
         helper_cache.configure_if_enabled(self.vllm_config)
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
-        self.model_runner.initialize_kv_cache(kv_cache_config)
+        # It precompiles the async token substitution, which serving calls
+        # under no_grad.
+        with torch.no_grad():
+            self.model_runner.initialize_kv_cache(kv_cache_config)
         # Elastic EP scale-up skips compile_or_warm_up_model(), so register
         # eagerly whenever deferred init is disabled or warmup will not run.
         if (

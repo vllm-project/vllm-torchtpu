@@ -37,8 +37,9 @@ class Qwen3VLHooks(ModelHooks):
 
 
 def make(runner: Any) -> ModelHooks | None:
-    """The hooks when a feature needs them, else None: a model with hooks is
-    not eligible for the megakernel (`megakernel.adapter.guards`)."""
+    """The hooks when a feature needs them, else None. They act only at load
+    and warmup, so the megakernel still serves the steps it qualifies for
+    (`megakernel.adapter.guards`)."""
     from vllm_torchtpu.models.qwen3_vl import (
         sequence_parallel_prefill,
         sequence_parallel_vision,

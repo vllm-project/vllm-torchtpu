@@ -281,7 +281,9 @@ def _tpu_async_scheduling_incompatibility(vllm_config: VllmConfig) -> str | None
     pipeline parallelism under async scheduling with a PP-specific remedy.
     """
     spec = vllm_config.speculative_config
-    if spec is not None and not spec.use_eagle():
+    # ngram_gpu drafts on device, so async scheduling's deferred host tokens
+    # do not hold it up.
+    if spec is not None and not (spec.use_eagle() or spec.use_ngram_gpu()):
         return f"{spec.method}-based speculative decoding"
     # Imported here: the structured_decoding package imports vllm.config,
     # which needs the platform this module defines.
@@ -1587,6 +1589,16 @@ class TpuPlatform(Platform):
                 f"Async scheduling with {incompat} is not supported on TPU; "
                 "Run with async_scheduling=False."
             )
+        if (
+            speculative_config is not None
+            and speculative_config.use_ngram_gpu()
+            and not scheduler_config.async_scheduling
+        ):
+            raise NotImplementedError(
+                "Speculative method 'ngram_gpu' drafts on device for async "
+                "scheduling only; enable async scheduling, or use method "
+                "'ngram' with async_scheduling=False."
+            )
         # Real hybrid prefix hits need pooled Mamba state seed copies.
         # DecodeBench installs synthetic state for each request instead.
         transfer_config = vllm_config.kv_transfer_config
@@ -2296,13 +2308,13 @@ def validate_tensor_sequence_parallel(vllm_config: VllmConfig, key: str) -> None
         raise NotImplementedError(f"{key} does not support LoRA adapters.")
     if (
         vllm_config.speculative_config is not None
-        and vllm_config.speculative_config.method != "ngram"
+        and not vllm_config.speculative_config.use_ngram()
     ):
         raise NotImplementedError(
             f"{key} does not support speculative "
-            f"method {vllm_config.speculative_config.method!r} (only 'ngram', "
-            "which uses no draft model or auxiliary hidden states, is "
-            "compatible)."
+            f"method {vllm_config.speculative_config.method!r} (only 'ngram' and "
+            "'ngram_gpu', which use no draft model or auxiliary hidden states, "
+            "are compatible)."
         )
 
 

@@ -39,6 +39,7 @@ from .pool.config import (
     cache_exec,
     with_cache,
 )
+from .token_io import token_io
 
 
 def _drop_lead(x: Any, ndim: int, name: str) -> Any:
@@ -57,10 +58,12 @@ def local_meta(
     b: PooledBuild, page_table: Any, ckpt: Any, roff: Any, active_seqs: Any
 ) -> tuple[Any, Any, Any, Any]:
     """One rank's `(page_table, ckpt_indices, read_offsets, active_seqs)` with
-    the rank-leading axes dropped and the page table trimmed to `max_pt`."""
-    page_table = _drop_lead(page_table, 3, "page_table")
-    if page_table.shape[-1] > b.max_pt:
-        page_table = page_table[..., : b.max_pt]
+    the rank-leading axes dropped and the page table trimmed to `max_pt` (under
+    token step I/O the page table is the runner's flat block table, as is)."""
+    if token_io(b.ex_paged) is None:
+        page_table = _drop_lead(page_table, 3, "page_table")
+        if page_table.shape[-1] > b.max_pt:
+            page_table = page_table[..., : b.max_pt]
     return (
         page_table,
         _drop_lead(ckpt, 4, "ckpt_indices"),
@@ -93,15 +96,21 @@ def run_local(
     read_offsets: jax.Array | None,
     extra_tuple: tuple[Any, ...],
     active_seqs: Any,
+    seq_lens: Any = None,
 ) -> tuple[jax.Array, tuple[jax.Array, ...]]:
     """One rank's step: unpack weights, run the kernel, write the pools back.
 
     `active_seqs` is None, a mode (`"from_ckpt"` / `"all"`) or a mask array.
     6D `(1, num_pages, ...)` pools come back 6D, so donated inputs and outputs
-    keep the same shape.
+    keep the same shape. Under token step I/O (`ExecSpec.tokens`) `pos` /
+    `hidden` / `page_table` are the runner's `input_ids` / `positions` /
+    `block_tables`, `seq_lens` its sequence lengths, and the first output is
+    the greedy token ids.
     """
     pb, ex_paged, has_rec = b.pb, b.ex_paged, b.has_rec
     cx = cache_exec(ex_paged)
+    tio = token_io(ex_paged)
+    tail = () if tio is None else (seq_lens,)
     raw_6d = raw_pools[0].ndim == 6
     raw_in = tuple(_drop_lead(r, 6, "raw_pools") for r in raw_pools)
     page_table, ckpt_indices, read_offsets, active_seqs = local_meta(
@@ -128,7 +137,7 @@ def run_local(
             min_k=ex_paged.T,
         )
 
-    if cx.check_ckpt_bounds:
+    if cx.check_ckpt_bounds and tio is None:
         # Validate the step's pool metadata (read offsets and `"all"`-mode
         # active rows included) once per step across split, GPR, and fused I/O.
         # Under "all" the kernel treats every sequence as active, so check
@@ -157,6 +166,10 @@ def run_local(
             if (has_rec and ckpt_indices is not None)
             else ex_paged.T,
             bool(has_rec and read_offsets is not None and read_offsets.ndim == 1),
+            # Token step I/O: one kernel per runner padding of the step tensors.
+            tuple(tuple(x.shape) for x in (pos, hidden, page_table, *tail))
+            if tio is not None
+            else (),
         )
         s_names, o_names = info["plan"].s_names, info["plan"].o_names
         st_map: dict[str, Any] = {b.pool_key: raw_in, b.pt_key: page_table}
@@ -174,7 +187,7 @@ def run_local(
         call, s_names, o_names = b.call, b.s_names, b.o_names
         st_map = {**gathered, b.pool_key: raw_in, b.pt_key: page_table}
 
-    out_vals = call(pos, hidden, *w, *[st_map[k] for k in s_names], *extra_tuple)
+    out_vals = call(pos, hidden, *w, *[st_map[k] for k in s_names], *extra_tuple, *tail)
     if not isinstance(out_vals, (tuple, list)):
         out_vals = (out_vals,)
     out_map = dict(zip(o_names, out_vals))
@@ -197,7 +210,7 @@ def run_local(
         )
     if raw_6d:
         raw_out = tuple(jnp.expand_dims(r, 0) for r in raw_out)
-    return out_map["hidden"], tuple(raw_out)
+    return out_map[o_names[0]], tuple(raw_out)
 
 
 def make_flat_pooled_step(
@@ -213,9 +226,18 @@ def make_flat_pooled_step(
     """Build a flat-signature `shard_map` step for `torch_tpu` bridge integration.
 
     Flat input signature:
-      `(pos, hidden, *w_flat, *raw_pools, page_table, ckpt_indices, read_offsets)`
+      `(pos, hidden, *w_flat, *raw_pools, page_table, *step_meta)`, where
+      `step_meta` is `(ckpt_indices, read_offsets)` for a recurrent pool backend
+      (none for attention-only pools), then the module extra inputs
+      (`Module.extra_inputs`, sharded like `make_pooled_step`'s).
     Flat output signature:
       `(out_hidden, *raw_pools_out)`, each pool output shaped like its input.
+
+    Token step I/O (`ExecSpec.tokens`, fused pool I/O only) takes the runner's
+    step tensors as they are and returns the greedy token ids (`[B]` int32,
+    the same on every rank):
+      `(input_ids, positions, *w_flat, *raw_pools, block_tables, *extras,
+      seq_lens) -> (tokens, *raw_pools_out)`
 
     The metadata is replicated (`P()`): `page_table` is `(NS, K)` or
     `(1, NS, K)`; rank-folded metadata is not accepted. Sequence activity is
@@ -240,12 +262,12 @@ def make_flat_pooled_step(
         min_b_hi=min_b_hi,
     )
     act_mode = default_act_mode(b)
-    if b.n_extra:
-        names = [x.name for x in b.extras]
+    tio = token_io(b.ex_paged)
+    if tio is not None and not b.use_fused:
         raise MegakernelConfigError(
-            f"make_flat_pooled_step: the flat signature has no module extra "
-            f"inputs, but ModelSpec {b.ms.name!r} declares {names}"
+            "token step I/O writes the KV pages in-kernel: it needs fused pool I/O"
         )
+    n_rec = 2 if b.has_rec else 0
     w_tuple_lens = [
         len(b.wsh[k]) if kernel.is_tupled_weight(b.wsh[k]) else 1 for k in b.w_names
     ]
@@ -256,14 +278,19 @@ def make_flat_pooled_step(
         tuple(range(pool_start, pool_start + num_pools)) if donate_pools else ()
     )
     in_specs = (
-        (P(), P("tp"))
+        ((P(), P()) if tio is not None else (P(), P("tp")))
         + (P("tp"),) * n_w_flat
         + (P("tp"),) * num_pools
-        + (P(), P(), P())
+        + (P(),) * (1 + n_rec)
+        + tuple(P("tp") if x.sharded else P() for x in b.extras)
+        + ((P(),) if tio is not None else ())
     )
-    out_specs = (P("tp"),) + (P("tp"),) * num_pools
+    out_specs = (P() if tio is not None else P("tp"),) + (P("tp"),) * num_pools
 
     def _body(pos: Any, hidden: Any, *rest: Any) -> tuple[Any, ...]:
+        # Token step I/O: `pos` / `hidden` are `input_ids` / `positions`.
+        seq_lens = rest[-1] if tio is not None else None
+        rest = rest[:-1] if tio is not None else rest
         weights: dict[str, Any] = {}
         i = 0
         for k, t_len in zip(b.w_names, w_tuple_lens):
@@ -271,10 +298,11 @@ def make_flat_pooled_step(
             weights[k] = tuple(rest[i : i + t_len]) if tupled else rest[i]
             i += t_len
         raw_pools = tuple(rest[n_w_flat : n_w_flat + num_pools])
-        page_table, ckpt_indices, read_offsets = rest[
-            n_w_flat + num_pools : n_w_flat + num_pools + 3
-        ]
-        validate_page_table_shape(page_table, b.ex_paged, rank_folded=False)
+        meta = rest[n_w_flat + num_pools :]
+        page_table = meta[0]
+        ckpt_indices, read_offsets = meta[1 : 1 + n_rec] if n_rec else (None, None)
+        if tio is None:
+            validate_page_table_shape(page_table, b.ex_paged, rank_folded=False)
         hid, raw_out = run_local(
             b,
             pos,
@@ -284,8 +312,9 @@ def make_flat_pooled_step(
             page_table,
             ckpt_indices,
             read_offsets,
-            (),
+            tuple(meta[1 + n_rec :]),
             act_mode,
+            seq_lens,
         )
         return (hid, *raw_out)
 

@@ -35,6 +35,13 @@ def _hlo_dtype(dtype: DTypeLike) -> str:
     return _HLO_DTYPES.get(name, name)
 
 
+def ir_dtype_names(dtype: DTypeLike) -> tuple[str, str]:
+    """`(mlir, hlo)` element type names of a page `dtype` (StableHLO / MLIR
+    spells fp8 types `f8E4M3FN`, HLO text `f8e4m3fn`)."""
+    hlo = _hlo_dtype(dtype)
+    return ("f8" + hlo.removeprefix("f8").upper() if hlo.startswith("f8") else hlo), hlo
+
+
 def check_fused_pooled_step_hlo(
     hlo_text: str,
     *,
@@ -68,8 +75,9 @@ def check_pooled_step_hlo(
 ) -> tuple[bool, str]:
     """Verify that a compiled pooled step HLO has no full-pool HBM or VMEM copies.
 
-    The pool page shape (`page_size`, `kvh`, `hd`) defaults to `layout` (or the
-    validated `PoolLayout()` page geometry); explicit arguments override it.
+    The pool page shape (`page_size`, `kvh`, `hd`) and dtype default to `layout`
+    (or the validated `PoolLayout()` page geometry); explicit arguments
+    override it.
     `kernel_names` defaults to the generic pool kernel names.
 
     `min_pool_pages` (default 16) filters out small per-token KV (1-page) or

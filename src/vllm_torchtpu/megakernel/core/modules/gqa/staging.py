@@ -22,9 +22,11 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from ...ops import BF16, F32, FP8, I32, rmsnorm, rope_partial, round_bf16
+from ...ops import BF16, F32, I32, rmsnorm, rope_partial, round_bf16, to_kv_dtype
 from ...pool.config import cache_exec
+from ...token_io import ROPE_CACHE_INPUT, rope_rows
 from .context import GQAEmit
+from .decls import ROPE_TABLE_INPUT
 from .params import GQAParams
 
 
@@ -36,6 +38,33 @@ def rope(ap: GQAParams, x_in: Any, cos_in: Any, sin_in: Any) -> Any:
     return rope_partial(
         x_in, cos_in, sin_in, ap.ROT, round_intermediates=not ap.rope_fp32
     )
+
+
+def init_rope(ctx: Any, ap: GQAParams) -> None:
+    """Step-wide RoPE tables: `rcs` from the `ROPE_TABLE_INPUT` extra input
+    (`ROPE_TABLE`), and the head-batched `rope` table (`QV`)."""
+    ex, scr = ctx.ex, ctx.scr
+    half = ap.ROT // 2
+    if ap.ROPE_TABLE:
+        if ROPE_CACHE_INPUT in ctx.extra:
+            rope_rows(ctx, ctx.extra[ROPE_CACHE_INPUT], scr["rcs"])
+        else:
+            pltpu.sync_copy(ctx.extra[ROPE_TABLE_INPUT], scr["rcs"])
+        if ap.QV:
+            scr["rope"][:, :, :half] = scr["rcs"][...]
+        return
+    if not ap.QV:
+        return
+    inv = 1.0 / (
+        ap.theta ** (lax.broadcasted_iota(I32, (1, half), 1).astype(F32) * 2.0 / ap.ROT)
+    )
+    rows = lax.broadcasted_iota(I32, (ex.MR, half), 0)
+    pf = jnp.zeros((ex.MR, half), F32)
+    for b in range(ex.B):
+        pf = jnp.where(rows == b, ctx.pos_ref[b].astype(F32), pf)
+    ang = pf * inv
+    scr["rope"][0, :, :half] = round_bf16(jnp.cos(ang))
+    scr["rope"][1, :, :half] = round_bf16(jnp.sin(ang))
 
 
 def att_q(cx: GQAEmit, slot: Any) -> tuple[Any, Any, int, int, Any]:
@@ -58,14 +87,15 @@ def att_q(cx: GQAEmit, slot: Any) -> tuple[Any, Any, int, int, Any]:
         ap.theta ** (lax.broadcasted_iota(I32, (1, half), 1).astype(F32) * 2.0 / ROT)
     )
 
-    koff = nh * 2 * HD
+    QW = ap.QW
+    koff = nh * QW
     rcs = scr["rcs"]
     with sc("att_qk"):
         if QV:
             cos = scr["rope"][0, :B, :half]
             sin = scr["rope"][1, :B, :half]
             for h in range(nh):
-                q0_ = h * 2 * HD
+                q0_ = h * QW
                 qh = gqa_rms(ap, ybuf[:B, q0_ : q0_ + HD], qn)
                 qh = round_bf16(rope(ap, qh, cos, sin) * HD**-0.5)
                 for j in range(NHH):
@@ -84,12 +114,14 @@ def att_q(cx: GQAEmit, slot: Any) -> tuple[Any, Any, int, int, Any]:
                     ).astype(BF16)
         else:
             for b in range(B):
-                pb = pos_ref[b]
-                ang = pb.astype(F32) * inv
-                cos, sin = round_bf16(jnp.cos(ang)), round_bf16(jnp.sin(ang))
-                rcs[0, b : b + 1, :] = cos
-                rcs[1, b : b + 1, :] = sin
-                qg = ybuf[b, :koff].reshape(nh, 2 * HD)
+                if ap.ROPE_TABLE:
+                    cos, sin = rcs[0, b : b + 1, :], rcs[1, b : b + 1, :]
+                else:
+                    ang = pos_ref[b].astype(F32) * inv
+                    cos, sin = round_bf16(jnp.cos(ang)), round_bf16(jnp.sin(ang))
+                    rcs[0, b : b + 1, :] = cos
+                    rcs[1, b : b + 1, :] = sin
+                qg = ybuf[b, :koff].reshape(nh, QW)
                 q = gqa_rms(ap, qg[:, :HD], qn)
                 q = round_bf16(rope(ap, q, cos, sin) * HD**-0.5)
                 if PACK:
@@ -131,46 +163,42 @@ def kv_new(
     """Output gate, this step's normed / roped K and V; start their writeback."""
     ex, ap, scr, O, sc, a = cx.ex, cx.ap, cx.scr, cx.O, cx.sc, cx.a  # noqa: E741
     B = ex.B
-    nh, HD, QV = ap.nh, ap.HD, ap.QV
+    nh, HD, QV, QW, GATE = ap.nh, ap.HD, ap.QV, ap.QW, ap.GATE
     with sc("att_kvnew"):
         if QV:
             cos = scr["rope"][0, :B, :half]
             sin = scr["rope"][1, :B, :half]
-            for h in range(nh):
-                q0_ = h * 2 * HD
-                scr["gate"][:B, h * HD : (h + 1) * HD] = ybuf[
-                    :B, q0_ + HD : q0_ + 2 * HD
-                ]
+            if GATE:
+                for h in range(nh):
+                    q0_ = h * QW + HD
+                    scr["gate"][:B, h * HD : (h + 1) * HD] = ybuf[:B, q0_ : q0_ + HD]
             k = gqa_rms(ap, ybuf[:B, koff : koff + HD], kn)
             v = ybuf[:B, koff + HD : koff + 2 * HD]
             k = rope(ap, k, cos, sin)
             if cache_exec(ex).paged_kv:
-                k_fp8 = jnp.clip(k, -448.0, 448.0).astype(FP8)
-                v_fp8 = jnp.clip(v, -448.0, 448.0).astype(FP8)
-                scr["knew"][:B, :] = k_fp8.astype(F32)
-                scr["vnew"][:B, :] = v_fp8.astype(F32)
+                scr["knew"][:B, :] = to_kv_dtype(k, ap.KV_DT).astype(F32)
+                scr["vnew"][:B, :] = to_kv_dtype(v, ap.KV_DT).astype(F32)
             else:
                 scr["knew"][:B, :] = k
                 scr["vnew"][:B, :] = v
         else:
             for b in range(B):
                 cos, sin = rcs[0, b : b + 1, :], rcs[1, b : b + 1, :]
-                qg = ybuf[b, :koff].reshape(nh, 2 * HD)
-                scr["gate"][b, :] = qg[:, HD:].reshape(nh * HD)
+                if GATE:
+                    qg = ybuf[b, :koff].reshape(nh, QW)
+                    scr["gate"][b, :] = qg[:, HD:].reshape(nh * HD)
                 k = gqa_rms(ap, ybuf[b : b + 1, koff : koff + HD], kn)
                 v = ybuf[b : b + 1, koff + HD : koff + 2 * HD]
                 k = rope(ap, k, cos, sin)
                 if cache_exec(ex).paged_kv:
-                    k_fp8 = jnp.clip(k, -448.0, 448.0).astype(FP8)
-                    v_fp8 = jnp.clip(v, -448.0, 448.0).astype(FP8)
-                    scr["knew"][b : b + 1, :] = k_fp8.astype(F32)
-                    scr["vnew"][b : b + 1, :] = v_fp8.astype(F32)
+                    scr["knew"][b : b + 1, :] = to_kv_dtype(k, ap.KV_DT).astype(F32)
+                    scr["vnew"][b : b + 1, :] = to_kv_dtype(v, ap.KV_DT).astype(F32)
                 else:
                     scr["knew"][b : b + 1, :] = k
                     scr["vnew"][b : b + 1, :] = v
         if cache_exec(ex).paged_kv:
-            scr["knew_o"][...] = scr["knew"][...].astype(FP8)
-            scr["vnew_o"][...] = scr["vnew"][...].astype(FP8)
+            scr["knew_o"][...] = scr["knew"][...].astype(ap.KV_DT)
+            scr["vnew_o"][...] = scr["vnew"][...].astype(ap.KV_DT)
         if not cache_exec(ex).FUSED:
             k_src = scr["knew_o"] if cache_exec(ex).paged_kv else scr["knew"]
             v_src = scr["vnew_o"] if cache_exec(ex).paged_kv else scr["vnew"]
