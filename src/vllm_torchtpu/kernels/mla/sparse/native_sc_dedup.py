@@ -60,6 +60,8 @@ LOG2_LANES = LANES.bit_length() - 1
 assert 1 << LOG2_SUBCORES == NUM_SUBCORES and 1 << LOG2_LANES == LANES
 ATOM = G.OCCURRENCES_PER_ATOM
 STREAMS = ATOM // LANES
+LOG2_STREAMS = STREAMS.bit_length() - 1
+assert 1 << LOG2_STREAMS == STREAMS
 # Queries whose live rows share one union.
 GROUP_TOKENS = 16
 # Union rows of a small group (a big one holds up to twice it). A
@@ -428,14 +430,11 @@ def _gather_kernel(
     chunk_vmem,
     uni_vmem,
     idx_vmem,
-    fill_nope,
-    fill_rope,
     ring_nope,
     ring_rope,
     ring_rope_out,
     idx_sem,
     uni_sem,
-    fill_sem,
     hbm_sem,
     spm_read_sem,
     out_sem,
@@ -528,30 +527,38 @@ def _gather_kernel(
         for cp in idx_copies(j, ib, ent_hbm):
             cp.wait()
 
-    def fill_slot(slot):
-        """(nope, rope, semaphore) of fill slot `slot` (a Python int): the
-        FILL_SLOTS fill buffers, then -- only while no expansion runs -- the
-        expansion ring's 16-row slices."""
-        if slot < FILL_SLOTS:
-            rows16 = pl.ds(slot * LANES, LANES)
-            return fill_nope.at[rows16], fill_rope.at[rows16], fill_sem.at[slot]
-        a, part = divmod(slot - FILL_SLOTS, STREAMS)
-        lanes = pl.ds(part * LANES, LANES)
-        return ring_nope.at[a, lanes], ring_rope.at[a, lanes], hbm_sem.at[a]
+    def fill_atom(block):
+        """Ring atom holding fill slots [STREAMS * block, STREAMS * block +
+        STREAMS): the fill atom (RING) for block 0, read during an expansion,
+        then -- only while no expansion runs -- expansion atoms 0 .. RING - 1.
+        Every DMA of an expansion is waited before it returns, so its atoms are
+        free once it has."""
+        return jnp.where(block == 0, RING, block - 1)
 
     def fill_reads(j, f, slot):
         """Fill stream f of group j (union rows [16 s, 16 s + 16), s = 16 f + k):
         its HBM reads into fill slot `slot`."""
         rows = uni_vmem[pl.ds(j * per_sub + f * LANES, LANES)]
-        nope, rope, sem = fill_slot(slot)
+        a = fill_atom(lax.shift_right_logical(slot, LOG2_STREAMS))
+        lanes = pl.ds(pl.multiple_of((slot & (STREAMS - 1)) * LANES, LANES), LANES)
         return (
-            pltpu.make_async_copy(nope_hbm.at[rows], nope, sem),
-            pltpu.make_async_copy(rope_hbm.at[rows], rope, sem),
+            pltpu.make_async_copy(
+                nope_hbm.at[rows], ring_nope.at[a, lanes], hbm_sem.at[a]
+            ),
+            pltpu.make_async_copy(
+                rope_hbm.at[rows], ring_rope.at[a, lanes], hbm_sem.at[a]
+            ),
         )
 
-    def fill_issue(j, f, slot):
-        for cp in fill_reads(j, f, slot):
-            cp.start()
+    def fill_issue(j, f0, slot0, count):
+        """Issue the reads of streams f0 + i into fill slots slot0 + i, i < count."""
+
+        def one(i, carry):
+            for cp in fill_reads(j, f0 + i, slot0 + i):
+                cp.start()
+            return carry
+
+        lax.fori_loop(0, count, one, 0)
 
     def copy_in(nope, rope, base, f, rows):
         """Synchronous VMEM -> Spmem copy of this subcore's union rows from
@@ -560,62 +567,58 @@ def _gather_kernel(
         pltpu.sync_copy(nope, spm_nope.at[dst])
         pltpu.sync_copy(rope, spm_rope.at[dst])
 
-    def fill_wait(j, f, slot):
-        for cp in fill_reads(j, f, slot):
-            cp.wait()
-
-    def fill_copy(j, base, f, slot):
-        nope, rope, _ = fill_slot(slot)
-        copy_in(nope, rope, base, f, LANES)
-
-    def fill_move_part(j, base, f0, block, n):
-        """Streams f0 + i < n of a block that is not whole, one copy each. A
-        ring atom's slices share one semaphore, and a wait on it can be met by
-        a sibling slice's bytes, so every issued stream of the block is waited
-        before any is copied."""
-        for i in range(STREAMS):
-            slot = STREAMS * block + i
-            pl.when(f0 + i < n)(functools.partial(fill_wait, j, f0 + i, slot))
-        for i in range(STREAMS):
-            slot = STREAMS * block + i
-            pl.when(f0 + i < n)(functools.partial(fill_copy, j, base, f0 + i, slot))
-
-    def fill_move_block(j, base, f0, block):
-        """Streams f0 .. f0 + STREAMS - 1 from fill slots STREAMS * block ...:
-        their reads waited, then one copy (the fill buffers, or ring atom
-        block - 1)."""
-        for i in range(STREAMS):
-            fill_wait(j, f0 + i, STREAMS * block + i)
-        if block == 0:
-            nope, rope = fill_nope, fill_rope
-        else:
-            nope, rope = ring_nope.at[block - 1], ring_rope.at[block - 1]
-        copy_in(nope, rope, base, f0, ATOM)
-
     def fill_moves(j, base, f0, n):
-        """Move streams f0 + i < n out of fill slots i (a block of 4 slots
-        whose streams all exist moves with one copy)."""
-        for block in range(WIDE_SLOTS // STREAMS):
-            fb = f0 + STREAMS * block
-            whole = fb + STREAMS - 1 < n
-            pl.when(whole)(functools.partial(fill_move_block, j, base, fb, block))
-            pl.when(jnp.logical_not(whole) & (fb < n))(
-                functools.partial(fill_move_part, j, base, fb, block, n)
-            )
+        """Move streams f0 + i < n (i < WIDE_SLOTS) out of fill slots i into
+        Spmem, one block of STREAMS slots (one atom) at a time. An atom's slices
+        share one semaphore, and a wait on it can be met by a sibling slice's
+        bytes, so every issued stream of a block is waited before any is
+        copied; a whole block moves with one copy."""
 
-    def fill_batch(j, base, f0, n):
-        """Streams f0 .. min(n, f0 + WIDE_SLOTS) - 1 of group j through every
-        fill slot: every read issued, then every stream moved into Spmem."""
-        for i in range(WIDE_SLOTS):
-            pl.when(f0 + i < n)(functools.partial(fill_issue, j, f0 + i, i))
-        fill_moves(j, base, f0, n)
+        def one_block(b, carry):
+            fb = f0 + STREAMS * b
+            count = jnp.minimum(n - fb, STREAMS)
+            a = fill_atom(b)
+
+            def wait(i, carry):
+                for cp in fill_reads(j, fb + i, STREAMS * b + i):
+                    cp.wait()
+                return carry
+
+            lax.fori_loop(0, count, wait, 0)
+
+            @pl.when(count == STREAMS)
+            def _whole():
+                copy_in(ring_nope.at[a], ring_rope.at[a], base, fb, ATOM)
+
+            @pl.when(count < STREAMS)
+            def _part():
+                def one(i, carry):
+                    lanes = pl.ds(pl.multiple_of(i * LANES, LANES), LANES)
+                    copy_in(
+                        ring_nope.at[a, lanes],
+                        ring_rope.at[a, lanes],
+                        base,
+                        fb + i,
+                        LANES,
+                    )
+                    return carry
+
+                lax.fori_loop(0, count, one, 0)
+
+            return carry
+
+        left = jnp.clip(n - f0, 0, WIDE_SLOTS)
+        lax.fori_loop(0, pl.cdiv(left, STREAMS), one_block, 0)
 
     def fill_wide(j, base, f0, n):
         """Group j's streams f0 .. n - 1 with every fill slot in flight (the
-        expansion ring idle)."""
+        expansion ring idle): every read of a batch issued, then its streams
+        moved into Spmem."""
 
         def one_batch(b, carry):
-            fill_batch(j, base, f0 + b * WIDE_SLOTS, n)
+            fb = f0 + b * WIDE_SLOTS
+            fill_issue(j, fb, 0, jnp.minimum(n - fb, WIDE_SLOTS))
+            fill_moves(j, base, fb, n)
             return carry
 
         lax.fori_loop(0, pl.cdiv(jnp.maximum(n - f0, 0), WIDE_SLOTS), one_batch, 0)
@@ -749,13 +752,16 @@ def _gather_kernel(
         jn = jnp.minimum(j + 1, my_groups - 1)
         n = jnp.where(j + 1 < my_groups, my_streams(jn), 0)
         nbase = spm_base(jn, nsb)
-        for f in range(FILL_SLOTS):
-            pl.when(f < n)(functools.partial(fill_issue, j + 1, f, f))
+        fill_issue(j + 1, 0, 0, jnp.minimum(n, FILL_SLOTS))
         expand_group(j, ib, spm_base(j, sb))
         # The ring is idle now: its slices' streams go out before the streams
         # read during the expansion are moved, the rest in wide batches.
-        for slot in range(FILL_SLOTS, WIDE_SLOTS):
-            pl.when(slot < n)(functools.partial(fill_issue, j + 1, slot, slot))
+        fill_issue(
+            j + 1,
+            FILL_SLOTS,
+            FILL_SLOTS,
+            jnp.clip(n - FILL_SLOTS, 0, WIDE_SLOTS - FILL_SLOTS),
+        )
         pl.when(jnp.logical_not(overlap) & (n_any(jn) > 0) & (j + 1 < my_groups))(
             plsc.subcore_barrier
         )
@@ -880,15 +886,13 @@ def dsa_gather_dedup_sc(
             "chunk_vmem": vmem((LANES,), jnp.int32),
             "uni_vmem": vmem((groups // NUM_CORES * per_sub,), jnp.int32),
             "idx_vmem": vmem((2 * atoms * ATOM,), jnp.int32),
-            "fill_nope": vmem((FILL_SLOTS * LANES, 128), jnp.uint32),
-            "fill_rope": vmem((FILL_SLOTS * LANES, rope_words), jnp.uint32),
-            "ring_nope": vmem((RING, ATOM, 128), jnp.uint32),
-            "ring_rope": vmem((RING, ATOM, rope_words), jnp.uint32),
+            # The expansion ring and the fill atom (RING).
+            "ring_nope": vmem((RING + 1, ATOM, 128), jnp.uint32),
+            "ring_rope": vmem((RING + 1, ATOM, rope_words), jnp.uint32),
             "ring_rope_out": vmem((RING, G.PACKED_OUT_ROWS, 128), jnp.uint32),
             "idx_sem": pltpu.SemaphoreType.DMA((2,)),
             "uni_sem": pltpu.SemaphoreType.DMA((1,)),
-            "fill_sem": pltpu.SemaphoreType.DMA((FILL_SLOTS,)),
-            "hbm_sem": pltpu.SemaphoreType.DMA((RING,)),
+            "hbm_sem": pltpu.SemaphoreType.DMA((RING + 1,)),
             "spm_read_sem": pltpu.SemaphoreType.DMA((RING,)),
             "out_sem": pltpu.SemaphoreType.DMA((RING,)),
         },
