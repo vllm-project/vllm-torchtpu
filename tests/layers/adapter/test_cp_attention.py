@@ -323,7 +323,9 @@ def test_dcp_gqa_rs_bf16_additional_config_validation_and_wiring(
 def test_weight_by_lse_out_dtype_avoids_f32_output_cast_and_masks_nan():
     class _Group:
         def all_gather(self, tensor, dim=0):
-            peer = torch.tensor([[[1.0], [-float("inf")], [1.0], [1.0]]])
+            peer = torch.tensor(
+                [[[1.0], [-float("inf")], [1.0], [1.0], [-float("inf")]]]
+            )
             return torch.cat([tensor, peer], dim=dim)
 
     output = torch.tensor(
@@ -332,10 +334,14 @@ def test_weight_by_lse_out_dtype_avoids_f32_output_cast_and_masks_nan():
             [[2.0, -4.0]],  # peer=-inf -> weight=1
             [[1.0, 3.0]],  # equal finite -> weight=0.5
             [[9.0, -7.0]],  # lse=-1000 -> weight underflows to 0
+            [[float("nan"), 5.0]],  # both lse=-inf -> weight=nan -> masked to 0
         ],
         dtype=torch.bfloat16,
     )
-    lse = torch.tensor([[-float("inf")], [2.0], [1.0], [-1000.0]], dtype=torch.float32)
+    lse = torch.tensor(
+        [[-float("inf")], [2.0], [1.0], [-1000.0], [-float("inf")]],
+        dtype=torch.float32,
+    )
 
     w_bf16, merged_bf16 = dcp_comm.weight_by_lse(
         output, lse, _Group(), out_dtype=torch.bfloat16
@@ -348,7 +354,13 @@ def test_weight_by_lse_out_dtype_avoids_f32_output_cast_and_masks_nan():
     torch.testing.assert_close(
         w_bf16,
         torch.tensor(
-            [[[0.0, 0.0]], [[2.0, -4.0]], [[0.5, 1.5]], [[0.0, 0.0]]],
+            [
+                [[0.0, 0.0]],
+                [[2.0, -4.0]],
+                [[0.5, 1.5]],
+                [[0.0, 0.0]],
+                [[0.0, 0.0]],
+            ],
             dtype=torch.bfloat16,
         ),
     )
