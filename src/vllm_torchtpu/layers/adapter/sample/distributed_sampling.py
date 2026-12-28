@@ -33,9 +33,7 @@ TP:
   ``top_k > MAX_DISTRIBUTED_TOPK``, or mixed modes): cutoff search + ``PURE_TEMP``.
 
 All modes carry each rank's greedy ``(max, global id)`` pair for greedy rows;
-``greedy_tokens`` exchanges that pair alone. ``sampled_token_logprobs`` reports
-the sampled tokens' log-probabilities and ranks from the same shards, for steps
-that request ``logprobs=0``.
+``greedy_tokens`` exchanges that pair alone.
 """
 
 from __future__ import annotations
@@ -429,20 +427,10 @@ def sample_by_cutoff_search(
 def sampled_token_logprobs(
     owner: torch.nn.Module, hidden_states: torch.Tensor, tokens: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Log-probabilities and ranks of ``tokens`` under ``softmax(logits)``.
+    """Return ``(logprobs, ranks)`` for ``tokens`` from each rank's shard.
 
-    Each rank reduces its own shard to a few values per row, so only
-    ``[B, 2]`` and ``[B]`` tensors cross TP.
-
-    Args:
-      owner: Module holding the sharded ``lm_head`` and its ``logits_processor``.
-      hidden_states: ``[B, hidden_size]`` hidden states the tokens were sampled
-        from.
-      tokens: ``[B, 1]`` global ids of the sampled tokens.
-
-    Returns:
-      ``[B, 1]`` float32 log-probabilities and ``[B]`` int32 ranks, where a
-      rank counts the logits at or above the token's.
+    Reduces each shard before TP collectives, returning ``[B, 1]`` float32
+    log-probabilities and ``[B]`` int32 ranks (logits at or above the token).
     """
     logits, vocab_start, _, tp_size = _prepare_shard_logits(owner, hidden_states)
     logits = logits.to(torch.float32)

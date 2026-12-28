@@ -1990,6 +1990,63 @@ def test_sampled_token_logprobs_match_full_logits(monkeypatch, dtype, tp_size):
     torch.testing.assert_close(logprobs, expected.logprobs, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_sampled_token_logprobs_compiled_matches_cpu(monkeypatch, dtype):
+    """Compiled `sampled_token_logprobs` on a padded TPU shard matches CPU."""
+    monkeypatch.setattr(
+        distributed_sampling_ops, "tensor_model_parallel_all_reduce", lambda x: x
+    )
+    monkeypatch.setattr(
+        distributed_sampling_ops,
+        "tensor_model_parallel_all_gather",
+        lambda x, dim=-1: x,
+    )
+    vocab, shard_vocab, rows = 1800, 2048, 8
+    gen = torch.Generator().manual_seed(0)
+    shard_logits = (torch.randn(rows, shard_vocab, generator=gen) * 3.0).to(dtype)
+    # Huge values in the 248 padded columns must be masked to -inf by
+    # _prepare_shard_logits; also include a tie and a scattered -inf entry.
+    shard_logits[:, vocab:] = 1e4
+    shard_logits[:, 11] = shard_logits[:, 100]
+    shard_logits[:, 500] = float("-inf")
+
+    dummy_w = torch.zeros(shard_vocab, 1, dtype=dtype)
+    cpu_shard = _HeadShard(dummy_w, start=0, tp_size=1, num_pad=shard_vocab - vocab)
+    cpu_owner = _Owner(cpu_shard, vocab, scale=1.0, logits_as_input=True)
+    tokens = torch.randint(0, vocab, (rows, 1), generator=gen, dtype=torch.int32)
+    tokens[0] = shard_logits[0, :vocab].argmax()
+    # Pick the minimum finite token in row 1 (excluding the -inf entry at 500).
+    finite_row1 = torch.where(
+        torch.isfinite(shard_logits[1, :vocab]),
+        shard_logits[1, :vocab],
+        torch.full((vocab,), float("inf"), dtype=dtype),
+    )
+    tokens[1] = finite_row1.argmin()
+    tokens[2] = 11
+    tokens[3] = vocab - 1
+
+    cpu_lp, cpu_ranks = distributed_sampling_ops.sampled_token_logprobs(
+        cpu_owner, shard_logits.clone(), tokens
+    )
+    assert cpu_ranks[0] == 1 and cpu_ranks[1] == vocab - 1 and cpu_ranks[2] >= 2
+
+    tpu_shard = _HeadShard(dummy_w, start=0, tp_size=1, num_pad=shard_vocab - vocab).to(
+        "tpu"
+    )
+    tpu_owner = _Owner(tpu_shard, vocab, scale=1.0, logits_as_input=True)
+    compiled = torch.compile(
+        lambda x, t: distributed_sampling_ops.sampled_token_logprobs(tpu_owner, x, t),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    tpu_lp, tpu_ranks = compiled(shard_logits.to("tpu"), tokens.to("tpu"))
+    assert torch.equal(tpu_ranks.cpu(), cpu_ranks)
+    torch.testing.assert_close(tpu_lp.cpu(), cpu_lp, rtol=1e-4, atol=1e-4)
+
+
 def test_sample_tokens_reports_logprobs_of_distributed_chunks():
     """A ``logprobs=0`` step gathers each distributed chunk's logprobs from its
     hidden states. The runner stub has no ``gather_sampled_token_logprobs`` or

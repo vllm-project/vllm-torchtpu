@@ -6377,7 +6377,11 @@ class TPUModelRunner(GPUModelRunner):
                 _get_padded_token_len,
             )
             if token_id_logprobs.has_active(self.input_batch.logprob_token_ids)
-            else token_id_logprobs.StepPlan()
+            else token_id_logprobs.StepPlan(
+                max_cols=(
+                    1 + max_num_logprobs if max_num_logprobs is not None else None
+                )
+            )
         )
         needs_logprobs = (max_num_logprobs is not None) or (logprob_plan.width > 0)
         # step_eligible keeps grammar and logprobs steps on the full logits.

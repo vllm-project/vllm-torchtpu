@@ -636,3 +636,29 @@ def test_stage_chunk_inputs_recycles_h2d_buffers(include_topk):
         assert mask2_2d[1].tolist() == [True, True, True, True, True]
     else:
         assert mask2_2d[1].tolist() == [True, False, False, False, False]
+
+
+def test_plan_step_caps_plain_topk_max_cols():
+    """Plain top-k steps cap host columns at `1 + max_num_logprobs`."""
+    for max_num, expected_cols in [(None, None), (-1, None), (0, 1), (5, 6)]:
+        batch = SimpleNamespace(
+            logprob_token_ids={},
+            req_ids=["r0"],
+            num_reqs=1,
+            num_logprobs={"r0": max_num} if max_num is not None else {},
+            max_num_logprobs=max_num,
+        )
+        plan = token_id_logprobs.plan_step(batch, 20, _get_padded_token_len)
+        assert plan == token_id_logprobs.StepPlan(max_cols=expected_cols)
+
+    # Inactive custom entry (req not in active slice) falls back to plain cap.
+    stale_batch = SimpleNamespace(
+        logprob_token_ids={"stale": [1, 2]},
+        req_ids=["r0"],
+        num_reqs=1,
+        num_logprobs={"r0": 3},
+        max_num_logprobs=3,
+    )
+    assert token_id_logprobs.plan_step(
+        stale_batch, 20, _get_padded_token_len
+    ) == token_id_logprobs.StepPlan(max_cols=4)

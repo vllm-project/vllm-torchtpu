@@ -59,6 +59,13 @@ def static_widths(max_logprobs: int) -> tuple[int, ...]:
     return (small,) if small == large else (small, large)
 
 
+def _plain_step_plan(input_batch: Any) -> StepPlan:
+    max_num = input_batch.max_num_logprobs
+    if max_num is None or max_num < 0:
+        return StepPlan()
+    return StepPlan(max_cols=1 + max_num)
+
+
 def plan_step(
     input_batch: Any,
     max_logprobs: int,
@@ -73,7 +80,7 @@ def plan_step(
     `logprobs=len(logprob_token_ids)`).
     """
     if not has_active(input_batch.logprob_token_ids):
-        return StepPlan()
+        return _plain_step_plan(input_batch)
 
     active_req_ids = input_batch.req_ids[: input_batch.num_reqs]
     max_requested_ids = 0
@@ -90,7 +97,7 @@ def plan_step(
                 non_custom_max_topk = req_lp
 
     if max_requested_ids == 0:
-        return StepPlan()
+        return _plain_step_plan(input_batch)
 
     if max_logprobs < 0 and non_custom_max_topk > 0:
         raise NotImplementedError(
@@ -225,12 +232,9 @@ def gather_chunk_logprobs(
     row_starts: np.ndarray | None = None,
     row_counts: np.ndarray | None = None,
 ) -> LogprobsTensors:
-    """Dispatch a chunk's logprobs to the sampled-token, top-k, token-id, or
-    mixed graph.
+    """Dispatch a chunk's logprobs to the top-k, token-id, or mixed graph.
 
-    With `plan.width == 0`, chooses `runner.gather_sampled_token_logprobs`
-    (width 1) when no request of the step asks for top logprobs, else
-    `runner.gather_logprobs` (width `1 + max_logprobs`). Otherwise chooses
+    Chooses `runner.gather_logprobs` (width `1 + max_logprobs`) when `plan.width == 0`,
     `runner.gather_logprobs_for_token_ids` (width `1 + plan.width`, no top-k)
     when `not plan.include_topk`, and `runner.gather_logprobs_with_token_ids`
     (width `1 + plan.width`) for mixed batches.
