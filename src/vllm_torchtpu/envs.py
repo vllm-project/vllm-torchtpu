@@ -2631,8 +2631,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # head sends each vocab tile's row blocks to their ranks while the next
     # tiles' weight streams in (`kernels.lm_head_stream.
     # lm_head_logits_all_to_all`), instead of an all-to-all of the whole
-    # output after it. Same logits; self-tested bitwise at arm time, and a
-    # failed self-test stops the server.
+    # output after it; also the selected logits' all-gather. Same logits as
+    # the streamed head (self-tested bitwise at arm time, a failed self-test
+    # stops the server); a call of more than kernels.lm_head_stream.MAX_ROWS
+    # rows, whose unfused head is XLA's matmul, differs from it in the last
+    # bf16 bit. 0 = unfused everywhere.
     "TPU_LM_HEAD_STREAM_A2A": env_bool("TPU_LM_HEAD_STREAM_A2A", default=True),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the

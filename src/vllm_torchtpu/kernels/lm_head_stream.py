@@ -49,10 +49,11 @@ SLOTS = 4
 # The most rows a ring call streams (measured on tpu7x up to 256 rows, where
 # the chunk dot still hides under its weight DMA).
 MAX_ROWS = 256
-# The most rows a fused head + all-to-all call takes: a split verify head's
-# MAX_ROWS head rows plus one bonus row per 8 (its requests), whose unfused
-# head is this ring too (the same logits).
-A2A_MAX_ROWS = MAX_ROWS + MAX_ROWS // 8
+# The most rows a fused head + all-to-all call takes. Its all-to-all's links
+# bind it, its dot staying under them past MAX_ROWS (504 rows: 287 us
+# against 280 us for XLA's all-to-all alone on tpu7x). Past MAX_ROWS rows of
+# head the unfused path is XLA's matmul, whose logits differ in the last bit.
+A2A_MAX_ROWS = 512
 # Output chunks in flight (staging buffers).
 OUT_SLOTS = 2
 # Vocab rows per weight tile for `lm_head_logits_slots` (DSpark Markov layout,

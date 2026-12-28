@@ -113,7 +113,9 @@ def selected_logits_all_gather(
     """``[n, rows, padded shard]``: block ``s`` is TP rank ``s``'s LM head
     shard logits of every row of ``x [rows, hidden]`` (columns past the
     shard are 0), from the fused kernel's all-gather form (`arm_all_to_all`):
-    what the head and an all-gather of its output give. None when it is not
+    what the streamed head and an all-gather of its output give (last-bit
+    differences above `kernel.MAX_ROWS` rows, as in
+    `verify_rows_all_to_all`). None when it is not
     armed or the call does not fit it (a static shape test: the caller keeps
     the unfused head and gather)."""
     method = getattr(head, "quant_method", None)
@@ -222,8 +224,10 @@ def verify_rows_all_to_all(
     """``[n, rows / n, padded shard]``: block ``s`` is TP rank ``s``'s LM
     head shard logits of this rank's row block of ``x [rows, hidden]``
     (block ``d`` goes to TP rank ``d``; columns past the shard are 0), from
-    the fused kernel (`arm_all_to_all`): what the head and an all-to-all of
-    its ``[n, rows / n, shard]`` output give.
+    the fused kernel (`arm_all_to_all`): what the streamed head and an
+    all-to-all of its ``[n, rows / n, shard]`` output give (above
+    `kernel.MAX_ROWS` rows the unfused head is XLA's matmul: last-bit
+    differences).
     None when it is not armed or the call does not fit it (a static shape
     test: the caller keeps the unfused head and all-to-all)."""
     method = getattr(head, "quant_method", None)

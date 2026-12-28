@@ -86,8 +86,8 @@ def test_ring_and_slots_fit_budget():
         assert kernel.fits(rows, 6144, 25008, budget)
     assert not kernel.fits(257, 6144, 25008, budget)
     # Fused forms (received rows go to HBM): up to A2A_MAX_ROWS, e.g. the split
-    # verify head's 256 target + 32 bonus rows at the 256-token bucket.
-    for rows in (8, 48, 128, 288, kernel.A2A_MAX_ROWS):
+    # verify head's target + bonus rows at the 448-token bucket (504).
+    for rows in (8, 48, 288, 504, kernel.A2A_MAX_ROWS):
         assert kernel.fits_all_to_all(rows, 6144, 25008, budget)
     assert not kernel.fits_all_to_all(kernel.A2A_MAX_ROWS + 8, 6144, 25008, budget)
     assert not kernel.fits_all_to_all(64, 6144, 25000, budget)  # tail of 424 rows
