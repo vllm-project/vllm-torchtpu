@@ -132,6 +132,7 @@ def _manager(
     attention_at: int = -1,
     two_specs: bool = False,
     retention_interval=None,
+    use_eagle: bool = False,
 ) -> KVCacheManager:
     init_none_hash(sha256)
     attention = FullAttentionSpec(
@@ -165,6 +166,7 @@ def _manager(
         scheduler_block_size=block,
         hash_block_size=hash_block,
         enable_caching=True,
+        use_eagle=use_eagle,
     )
 
 
@@ -349,6 +351,7 @@ _CONFIGS = {
         num_blocks=420,
         spec_blocks=2,
         checkpoint=True,
+        use_eagle=True,
     ),
     # Attention between the state groups: followers are not contiguous.
     "interleaved": dict(
