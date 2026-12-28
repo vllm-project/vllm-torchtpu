@@ -179,5 +179,8 @@ def test_int32_sublane_tiling_never_opens_the_tpu(monkeypatch):
     monkeypatch.setattr(xla_bridge, "get_backend", fail)
     for chip in pltpu.ChipVersion:
         info = pltpu.get_tpu_info_for_chip(chip, 1)
-        expected = (int(info.get_sublane_tiling(jnp.dtype(jnp.int32))), info.num_lanes)
+        expected = (
+            int(info.get_sublane_tiling(jnp.dtype(jnp.int32))),
+            int(info.num_lanes),
+        )
         assert tpu_info.int32_sublane_tiling(chip.value) == expected
