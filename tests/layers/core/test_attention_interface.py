@@ -417,6 +417,129 @@ class ShardedRaggedPagedAttentionPrefillStageTest(parameterized.TestCase):
         self.assertNotIn("p_block_sizes", seen)
 
 
+class ShardedRaggedPagedAttentionTransposedPvTest(parameterized.TestCase):
+    """`VLLM_TPU_RPA_TRANSPOSED_PV` reaches only default RPA v3 and bundled."""
+
+    def _call_sharded(
+        self,
+        *,
+        enabled: bool,
+        head_dim: int = 128,
+        is_default_rpa: bool = True,
+        shard: bool = False,
+    ):
+        q = jnp.zeros((16, 4, head_dim))
+        k = jnp.zeros((16, 2, head_dim))
+        kv_cache = jnp.zeros((8, 16, 2, 2, head_dim))
+        mesh = (
+            jax.sharding.Mesh(np.array(jax.local_devices()[:1]), ("model",))
+            if shard
+            else None
+        )
+        seen = {}
+
+        def fake_rpa(*args, **kwargs):
+            seen.update(kwargs)
+            return args[0], args[3]
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(
+                    attention_interface.envs,
+                    "VLLM_TPU_RPA_TRANSPOSED_PV",
+                    enabled,
+                )
+            )
+            if head_dim == 64:
+                stack.enter_context(
+                    mock.patch.object(
+                        attention_interface,
+                        "ragged_paged_attention_hd64",
+                        fake_rpa,
+                    )
+                )
+            elif is_default_rpa:
+                stack.enter_context(
+                    mock.patch.object(
+                        attention_interface,
+                        "ragged_paged_attention",
+                        fake_rpa,
+                    )
+                )
+            attention_interface.sharded_ragged_paged_attention(
+                mesh,
+                q,
+                k,
+                k,
+                kv_cache,
+                jnp.zeros((8,), jnp.int32),
+                jnp.zeros((8,), jnp.int32),
+                jnp.zeros((9,), jnp.int32),
+                jnp.zeros((3,), jnp.int32),
+                None,
+                sm_scale=1.0,
+                rpa_func=fake_rpa,
+                shard=shard,
+            )
+        return seen
+
+    @parameterized.parameters(False, True)
+    def test_default_off_omits_flag(self, shard):
+        seen = self._call_sharded(enabled=False, shard=shard)
+        self.assertNotIn("use_transposed_pv", seen)
+
+    @parameterized.parameters(False, True)
+    def test_enabled_forwards_to_default_rpa_v3(self, shard):
+        seen = self._call_sharded(enabled=True, shard=shard)
+        self.assertIs(seen.get("use_transposed_pv"), True)
+
+    def test_enabled_skips_hd64_and_non_default_rpa(self):
+        self.assertNotIn(
+            "use_transposed_pv", self._call_sharded(enabled=True, head_dim=64)
+        )
+        self.assertNotIn(
+            "use_transposed_pv",
+            self._call_sharded(enabled=True, is_default_rpa=False),
+        )
+
+    @parameterized.parameters(False, True)
+    def test_bundled_forwards_flag(self, enabled):
+        seen = {}
+
+        def fake_bundled(q, k, v, bundle, layer_idx, *meta, **kwargs):
+            seen.update(kwargs)
+            return q, bundle
+
+        q = jnp.zeros((4, 2, 128))
+        mesh = jax.sharding.Mesh(np.array(jax.local_devices()[:1]), ("model",))
+        with (
+            mock.patch.object(
+                attention_interface.envs, "VLLM_TPU_RPA_TRANSPOSED_PV", enabled
+            ),
+            mock.patch(
+                "vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel."
+                "ragged_paged_attention_bundled",
+                fake_bundled,
+            ),
+        ):
+            attention_interface.attention_bundled(
+                jnp.zeros((1, 1, 1, 1, 1, 1)),
+                jnp.int32(0),
+                q,
+                q,
+                q,
+                AttentionMetadata(
+                    input_positions=None,
+                    block_tables=jnp.zeros((4,), jnp.int32),
+                    seq_lens=jnp.zeros((4,), jnp.int32),
+                    query_start_loc=jnp.zeros((5,), jnp.int32),
+                    request_distribution=jnp.zeros((3,), jnp.int32),
+                ),
+                mesh,
+            )
+        self.assertIs(seen.get("use_transposed_pv"), enabled)
+
+
 class SparseMlaAttentionLayoutValidationTest(parameterized.TestCase):
     """Argument checks in `sparse_mla_attention` that fail fast, before the
     function builds the sharded kernel call."""

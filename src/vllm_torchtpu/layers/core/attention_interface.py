@@ -511,6 +511,18 @@ def sharded_ragged_paged_attention(
         in_specs += (P("model"),)
         args += (attention_sink,)
 
+    use_transposed_pv = False
+    if envs.VLLM_TPU_RPA_TRANSPOSED_PV:
+        if not use_hd64 and rpa_func is ragged_paged_attention:
+            use_transposed_pv = True
+        else:
+            logger.info_once(
+                "VLLM_TPU_RPA_TRANSPOSED_PV=1 applies only to default RPA v3 "
+                "with head_dim != 64; skipping for head_dim=%s, rpa_func=%s.",
+                q.shape[-1],
+                repr(rpa_func),
+            )
+
     # Speculative decoding draft-only VMEM relief: cap the KV-fetch block on the
     # local path.
     block_kwargs: dict[str, Any] = {}
@@ -546,6 +558,8 @@ def sharded_ragged_paged_attention(
         block_kwargs["chunk_prefill_size"] = chunk_prefill_size
     if kv_update_only:
         block_kwargs["kv_update_only"] = True
+    if use_transposed_pv:
+        block_kwargs["use_transposed_pv"] = True
 
     def _ragged_paged_attention(*args):
         return func(
@@ -628,6 +642,7 @@ def attention_bundled(
     md = attention_metadata
     if sm_scale is None:
         sm_scale = head_dim_original**-0.5
+    use_transposed_pv = envs.VLLM_TPU_RPA_TRANSPOSED_PV
 
     def _run(
         q,
@@ -657,6 +672,7 @@ def attention_bundled(
             q_scale=q_scale,
             k_scale=k_scale,
             v_scale=v_scale,
+            use_transposed_pv=use_transposed_pv,
         )
         return new_bundle, output
 
