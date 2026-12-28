@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_ENGRAM_PALLAS_GATE: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_ROWS_KERNEL: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_HBM_ROWS_KERNEL: bool = True
+    TPU_DEEPSEEK_V41_ENGRAM_HBM_DECODE_KERNEL: bool = True
     TPU_DEEPSEEK_V41_DMA_ROPE_GATHER: bool = True
     TPU_DEEPSEEK_V41_EMBED_ROW_DMA: bool = True
     TPU_DEEPSEEK_V41_IMPL: str = "v2"
@@ -598,6 +599,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # operand. Bitwise equal rows.
     "TPU_DEEPSEEK_V41_ENGRAM_HBM_ROWS_KERNEL": env_bool(
         "TPU_DEEPSEEK_V41_ENGRAM_HBM_ROWS_KERNEL", default=True
+    ),
+    # Read a decode bucket's Engram HBM lookup rows and scales by DMA, valid
+    # rows only (kernels/deepseek_v41/engram_lookup_rows.py), instead of two
+    # TensorCore XLA gathers over every row. Bitwise equal dequantized rows.
+    "TPU_DEEPSEEK_V41_ENGRAM_HBM_DECODE_KERNEL": env_bool(
+        "TPU_DEEPSEEK_V41_ENGRAM_HBM_DECODE_KERNEL", default=True
     ),
     # Fetch the RoPE rows of 1024-token batches from the two-row-packed
     # table by DMA (rope_gather.gather_paired_rows_dma) instead of an XLA

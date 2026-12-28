@@ -68,28 +68,54 @@ def test_prefill_lookup_rows_kernel_matches_xla_path(monkeypatch):
     np.testing.assert_array_equal(outs[0].view(np.uint16), outs[1].view(np.uint16))
 
 
-def _check_lookup(tokens=TOKENS, dim=DIM, block=BLOCK):
+def test_decode_lookup_kernel_matches_xla_path(monkeypatch):
+    # The decode bucket's DMA lookup (engram_lookup_rows): 390-row head
+    # shards, padded as upload_table pads them (392 table rows, 512 scale rows).
+    if jax.default_backend() != "tpu" or len(jax.devices()) < WORLD:
+        pytest.skip("the lookup kernel runs on TPU, the lookup on 8 devices")
+    outs = []
+    for kernel in (True, False):
+        monkeypatch.setattr(
+            "vllm_torchtpu.envs.TPU_DEEPSEEK_V41_ENGRAM_HBM_DECODE_KERNEL", kernel
+        )
+        outs.append(_check_lookup(tokens=16, dim=256, block=32, head_rows=130))
+    np.testing.assert_array_equal(outs[0].view(np.uint16), outs[1].view(np.uint16))
+
+
+def test_padded_rows_are_whole_words_and_scale_tiles():
+    assert engram_hbm.padded_rows(48001319) == (48001320, 48001408)
+    assert engram_hbm.padded_rows(256) == (256, 256)
+
+
+def _check_lookup(tokens=TOKENS, dim=DIM, block=BLOCK, head_rows=HEAD_ROWS):
     """The lookup's rows of every rank, checked against the host layout."""
     assert len(jax.devices()) >= WORLD
     rng = np.random.default_rng(0)
-    offsets = np.arange(COLS) * HEAD_ROWS  # global row id = head offset + id
+    offsets = np.arange(COLS) * head_rows  # global row id = head offset + id
     # Rank r holds the heads of node-local shard r % NODE, as the host does.
     meta = tuple(
         (
             PART_COLS * (r % NODE),
             int(offsets[PART_COLS * (r % NODE)]),
-            int(offsets[PART_COLS * (r % NODE)] + PART_COLS * HEAD_ROWS),
-            PART_COLS * HEAD_ROWS,
+            int(offsets[PART_COLS * (r % NODE)] + PART_COLS * head_rows),
+            PART_COLS * head_rows,
         )
         for r in range(WORLD)
     )
-    rows = PART_COLS * HEAD_ROWS
-    full_raw = rng.integers(0, 255, (COLS * HEAD_ROWS, dim), dtype=np.uint8)
-    full_scale = rng.integers(100, 150, (COLS * HEAD_ROWS, dim // block), np.uint8)
-    table = np.concatenate([full_raw[m[1] : m[2]] for m in meta])
-    scales = np.concatenate([full_scale[m[1] : m[2]] for m in meta])
+    rows = PART_COLS * head_rows
+    full_raw = rng.integers(0, 255, (COLS * head_rows, dim), dtype=np.uint8)
+    full_scale = rng.integers(100, 150, (COLS * head_rows, dim // block), np.uint8)
+    table_rows, scale_rows = engram_hbm.padded_rows(rows)  # as upload_table pads
+
+    def padded(x, n, fill):
+        return np.concatenate([x, np.full((n - len(x), x.shape[1]), fill, x.dtype)])
+
+    table = np.concatenate([padded(full_raw[m[1] : m[2]], table_rows, 0) for m in meta])
+    scales = np.concatenate(
+        [padded(full_scale[m[1] : m[2]], scale_rows, 255) for m in meta]
+    )
     hashes = np.stack(
-        [offsets + rng.integers(0, HEAD_ROWS, (tokens, COLS)) for _ in range(WORLD)]
+        [offsets + rng.integers(0, head_rows, (tokens, COLS)) for _ in range(WORLD)]
     ).astype(np.int32)
     hashes[3, 1, 5] = -1  # a dead n-gram reads as zeros
     hashes[5, 3:] = engram_hbm.PADDING_HASH  # so do padding tokens
@@ -212,6 +238,7 @@ def test_upload_table_pads_with_invalid_scale():
     table, table_scales = engram_hbm.upload_table(
         weight, scales, torch.device("cpu"), rows=5
     )
+    assert table.shape[0] == 8 and table_scales.shape[0] == 128  # padded_rows(5)
     assert torch.equal(table[:3], weight) and not table[3:].any()
     assert torch.equal(table_scales[:3], scales)
     assert (table_scales[3:] == 255).all()

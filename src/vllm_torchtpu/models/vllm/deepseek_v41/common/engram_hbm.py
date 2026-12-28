@@ -33,7 +33,10 @@ import torch
 from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.kernels.deepseek_v41 import engram_exchanged_rows
+from vllm_torchtpu.kernels.deepseek_v41 import (
+    engram_exchanged_rows,
+    engram_lookup_rows,
+)
 from vllm_torchtpu.logger import init_logger
 
 from .engram import _INVALID_SCALE
@@ -48,6 +51,11 @@ _ENV = "TPU_DEEPSEEK_V41_ENGRAM_HBM"
 AUTO_MIN_EP_SIZE = 16
 # Token buckets up to this size exchange rows and scales in one all-to-all.
 MERGED_EXCHANGE_MAX_TOKENS = 64
+# Token buckets up to this size read their rows by DMA (engram_lookup_rows):
+# its time grows with the valid rows (~40 ns a valid row on tpu7x: two
+# copies of ~14 ns plus the loops), XLA's with all of them (~20-30 ns a row),
+# and buckets past 16 tokens hold mostly valid rows.
+DECODE_KERNEL_MAX_TOKENS = 16
 # Hash of a padding token (``Engram._hbm_lookup``): never a table row.
 PADDING_HASH = -1
 
@@ -130,19 +138,40 @@ def gather_shard_meta(
     return tuple(tuple(g[1:]) for g in sorted(gathered))
 
 
+def padded_rows(rows: int) -> tuple[int, int]:
+    """Rows per rank of the HBM table and of its scale table: as many as the
+    decode lookup's copies need (``engram_lookup_rows``: whole 32-bit words of
+    the table, whole 128-row tiles of the scales), and no more: a table padded
+    to 32-row multiples takes another tiling, on which the XLA row gathers of
+    the other buckets run slower."""
+
+    def up(n: int, align: int) -> int:
+        return -(-n // align) * align
+
+    return (
+        up(rows, engram_lookup_rows.TABLE_ROW_ALIGN),
+        up(rows, engram_lookup_rows.SCALE_ROW_ALIGN),
+    )
+
+
 def upload_table(
     weight: torch.Tensor, scales: torch.Tensor, device: torch.device, rows: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Copy this rank's host head shard to HBM, padded to ``rows`` rows.
+    """Copy this rank's host head shard to HBM, padded to ``rows`` rows and
+    further as ``padded_rows`` says.
 
     Every rank's shard must have one shape for the SPMD lookup; padded rows
     carry the invalid scale. Raw bytes cross in bounded chunks.
     """
     src = weight.view(torch.uint8)
     n, dim = src.shape
-    table = torch.zeros((rows, dim), dtype=torch.uint8, device=device)
+    table_rows, scale_rows = padded_rows(rows)
+    table = torch.zeros((table_rows, dim), dtype=torch.uint8, device=device)
     table_scales = torch.full(
-        (rows, scales.shape[1]), _INVALID_SCALE, dtype=torch.uint8, device=device
+        (scale_rows, scales.shape[1]),
+        _INVALID_SCALE,
+        dtype=torch.uint8,
+        device=device,
     )
     table_scales[:n].copy_(scales.to(device))
     step = max(1, (256 << 20) // dim)
@@ -199,6 +228,10 @@ def make_lookup(
         else None
     )
 
+    # Read once here: the env must not change a graph traced later.
+    use_rows_kernel = envs.TPU_DEEPSEEK_V41_ENGRAM_HBM_ROWS_KERNEL
+    use_decode_kernel = envs.TPU_DEEPSEEK_V41_ENGRAM_HBM_DECODE_KERNEL
+
     def local(h, table, scales, rank, *dep):
         # A rank operand rather than lax.axis_index, which lowers to
         # partition-id and is rejected on this SPMD path.
@@ -222,36 +255,67 @@ def make_lookup(
             tiled=True,
             axis_index_groups=groups,
         ).reshape(node_size, num_tokens, h.shape[1])
-        heads = head_start[me] + jnp.arange(part_cols, dtype=jnp.int32)
-        # Indices are clipped into range already; "clip" is XLA's native gather,
-        # where the default "fill" adds an out-of-bounds select over the rows.
-        ids = jnp.take(hashes, jnp.clip(heads, 0, n_cols - 1), axis=2, mode="clip")
-        valid = (
-            (heads < n_cols)[None, None, :]
-            & (ids >= vocab_start[me])
-            & (ids < vocab_end[me])
-        )
         merged = num_tokens <= MERGED_EXCHANGE_MAX_TOKENS
         rows_kernel = (
             not merged
-            and envs.TPU_DEEPSEEK_V41_ENGRAM_HBM_ROWS_KERNEL
+            and use_rows_kernel
             and jax.default_backend() == "tpu"
             and engram_exchanged_rows.supports(dim, block_size, num_tokens)
         )
-        if not merged:
-            # Head-major [source rank, heads, T]: the gathered rows reshape to
-            # the exchange's operand for free, with no 3-head tile padding.
-            ids, valid = jnp.swapaxes(ids, 1, 2), jnp.swapaxes(valid, 1, 2)
-        # Ids with no row here (padding tokens, dead n-grams) read distinct
-        # rows, dropped below by their invalid scale: lockstep pads decode
-        # ranks to a prefill chunk's bucket, and gathering one row for all of
-        # those padding tokens serializes the gather on it (~6x slower at
-        # 24,576 rows).
-        distinct = jnp.arange(ids.size, dtype=jnp.int32).reshape(ids.shape) % rows
-        row = jnp.where(valid, ids - vocab_start[me], distinct).reshape(-1)
-        raw = jnp.take(table, row, axis=0, mode="clip").reshape(*ids.shape, dim)
-        scale = jnp.take(scales, row, axis=0, mode="clip").reshape(*ids.shape, blocks)
-        scale = jnp.where(valid[..., None], scale, jnp.uint8(_INVALID_SCALE))
+        decode_kernel = (
+            merged
+            and num_tokens <= DECODE_KERNEL_MAX_TOKENS
+            and use_decode_kernel
+            and jax.default_backend() == "tpu"
+            and engram_lookup_rows.supports(
+                table.shape[0],
+                scales.shape[0],
+                dim,
+                blocks,
+                n_cols,
+                node_size * num_tokens * part_cols,
+            )
+        )
+        if decode_kernel:
+            # The scale table is stored [rows, blocks] minor-first: its
+            # transpose is the same bytes, the row-major form the kernel reads.
+            rows_with_scales = engram_lookup_rows.lookup_rows(
+                table,
+                scales.T,
+                hashes,
+                jnp.stack([head_start, vocab_start, vocab_end]),
+                rank.reshape(1),
+                heads=part_cols,
+            )
+        else:
+            heads = head_start[me] + jnp.arange(part_cols, dtype=jnp.int32)
+            # Indices are clipped into range already; "clip" is XLA's native
+            # gather, where the default "fill" adds an out-of-bounds select
+            # over the rows.
+            ids = jnp.take(hashes, jnp.clip(heads, 0, n_cols - 1), axis=2, mode="clip")
+            valid = (
+                (heads < n_cols)[None, None, :]
+                & (ids >= vocab_start[me])
+                & (ids < vocab_end[me])
+            )
+            if not merged:
+                # Head-major [source rank, heads, T]: the gathered rows reshape
+                # to the exchange's operand for free, with no 3-head tile
+                # padding.
+                ids, valid = jnp.swapaxes(ids, 1, 2), jnp.swapaxes(valid, 1, 2)
+            # Ids with no row here (padding tokens, dead n-grams) read distinct
+            # rows, dropped below by their invalid scale: lockstep pads decode
+            # ranks to a prefill chunk's bucket, and gathering one row for all
+            # of those padding tokens serializes the gather on it (~6x slower
+            # at 24,576 rows).
+            distinct = jnp.arange(ids.size, dtype=jnp.int32).reshape(ids.shape) % rows
+            row = jnp.where(valid, ids - vocab_start[me], distinct).reshape(-1)
+            raw = jnp.take(table, row, axis=0, mode="clip").reshape(*ids.shape, dim)
+            scale = jnp.take(scales, row, axis=0, mode="clip")
+            scale = scale.reshape(*ids.shape, blocks)
+            scale = jnp.where(valid[..., None], scale, jnp.uint8(_INVALID_SCALE))
+            if merged:
+                rows_with_scales = jnp.concatenate([raw, scale], axis=-1)
 
         def exchange_only(x):
             return jax.lax.all_to_all(
@@ -280,7 +344,7 @@ def make_lookup(
         if merged:
             # Latency-bound: one all-to-all of rows with their scales appended
             # instead of two.
-            (rows_with_scales,) = held(exchange(jnp.concatenate([raw, scale], axis=-1)))
+            (rows_with_scales,) = held(exchange(rows_with_scales))
             raw, scale = rows_with_scales[..., :dim], rows_with_scales[..., dim:]
         elif rows_kernel:
             # Bandwidth-bound: rows and scales go apart (as below). The kernel
