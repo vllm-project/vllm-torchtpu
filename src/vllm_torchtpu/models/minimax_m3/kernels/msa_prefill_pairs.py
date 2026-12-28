@@ -1520,17 +1520,27 @@ def _kernel(
             jnp.isfinite(sv), sv, 0.0
         )
 
-    def scores(j, r, window, slot=None):
+    def scores(j, r, window, slot=None, consecutive=False):
         """Block j (turn block r, its words from `window`)'s tokens' first
-        rows, raw scores and page slot (by default its page segment's)."""
+        rows, raw scores and page slot (by default its page segment's).
+        `consecutive`: the block's tokens are its first's and the 15 after it
+        (`consecutive_blocks`), addressed from its first word alone."""
         if slot is None:
             slot = jax.lax.shift_right_logical(blocks_smem[j], _PAIR_BITS) & ring_mask
         # Rows past the block's pairs are the dummy token's (zero queries, no
         # visible slot, its own accumulator rows): no per-row mask anywhere.
         at = window + r * PAIR_BLOCK
-        tokens = [
-            pl.multiple_of(tokens_smem[at + b], word_heads) for b in range(PAIR_BLOCK)
-        ]
+        if consecutive:
+            first = tokens_smem[at]
+            tokens = [
+                pl.multiple_of(first + b * word_heads, word_heads)
+                for b in range(PAIR_BLOCK)
+            ]
+        else:
+            tokens = [
+                pl.multiple_of(tokens_smem[at + b], word_heads)
+                for b in range(PAIR_BLOCK)
+            ]
         q = jnp.concatenate(
             [pltpu.bitcast(q_vmem[pl.ds(t, half_heads)], q_dtype) for t in tokens],
             axis=0,
@@ -1635,10 +1645,38 @@ def _kernel(
             start_pages(last_page(k + _AHEAD - 1), last_page(k + _AHEAD))
 
         window = k % windows * _TURN_WORDS + part * (step_blocks * PAIR_BLOCK)
-        for r in range(step_blocks):
-            raw, tokens, slot = scores(h * step_blocks + r, r, window)
-            add(out_ref, values(raw, tokens, slot, True), tokens)
+
+        def blocks(consecutive):
+            for r in range(step_blocks):
+                raw, tokens, slot = scores(
+                    h * step_blocks + r, r, window, consecutive=consecutive
+                )
+                add(out_ref, values(raw, tokens, slot, True), tokens)
+
+        # One address a block instead of one a token (the scalar slots bind
+        # the blocks) when every block of the step holds consecutive tokens,
+        # as a token's own page holds the tokens at its positions.
+        consecutive = consecutive_blocks(window)
+        pl.when(consecutive)(lambda: blocks(True))
+        pl.when(jnp.logical_not(consecutive))(lambda: blocks(False))
         return carry
+
+    def consecutive_blocks(window):
+        """Whether each of a local step's blocks holds 16 consecutive tokens,
+        its last row maybe the dummy token (the token after the chunk's
+        last): a block's words ascend (its pairs' distinct tokens, then the
+        dummy's), so its first and last words 15 apart with its last two
+        distinct (at most one dummy row) leave no room for a gap."""
+
+        def one(r):
+            at = window + r * PAIR_BLOCK
+            first = tokens_smem[at]
+            last = tokens_smem[at + PAIR_BLOCK - 1]
+            spread = last - first == (PAIR_BLOCK - 1) * word_heads
+            return spread & (tokens_smem[at + PAIR_BLOCK - 2] != last)
+
+        # Straight-line (a loop over the blocks ran ~0.2 us a step).
+        return functools.reduce(jnp.logical_and, [one(r) for r in range(step_blocks)])
 
     def by_pages():
         if not identity_table:  # else started before the queries' wait
