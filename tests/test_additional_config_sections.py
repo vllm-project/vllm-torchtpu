@@ -107,33 +107,33 @@ def test_every_known_section_has_a_reader(section, package_modules):
     assert readers, f"no module of the package reads {section!r}"
 
 
-# Owned strings (tpu_* or a model directory's name) in the code of
-# additional_config readers that name no section.
+# Owned strings (tpu_* or a model directory's name) that a module reading
+# additional_config spells in its code for something other than a section,
+# keyed by the module, so the same string read as a section anywhere else
+# still has to be listed.
 NOT_SECTIONS = frozenset(
     {
-        "mamba",  # __init__.py: a vLLM layer block type
-        # models/qwen4_exp/experimental/megakernel/runtime/driver.py: the model
-        # type a megakernel driver is registered for
-        "qwen3_5",
-        "tpu_dist",  # platforms/tpu_platform.py: the torch.distributed backend
-        "tpu_helper_",  # compilation/helper_cache.py: a compiled helper's name prefix
-        "tpu_helper_cache",  # compilation/helper_cache.py: a cache directory name
-        "tpu_int8",  # platforms/tpu_platform.py: a quantization method
-        "tpu_mp_dp",  # distributed/tpu_mp_multihost.py: a rendezvous key prefix
-        "tpu_mp_nnodes",  # distributed/tpu_mp_multihost.py: a rendezvous key prefix
-        "tpu_pp_slices",  # distributed/pp_slices.py: a rendezvous store namespace
-        "tpu_raiden_",  # distributed/utils.py: a metric name prefix
+        ("__init__.py", "mamba"),  # a vLLM layer block type
+        ("compilation/helper_cache.py", "tpu_helper_"),  # a helper's name prefix
+        ("compilation/helper_cache.py", "tpu_helper_cache"),  # a cache directory
+        ("distributed/pp_slices.py", "tpu_pp_slices"),  # a rendezvous namespace
+        ("distributed/tpu_mp_multihost.py", "tpu_mp_dp"),  # a rendezvous key prefix
+        ("distributed/tpu_mp_multihost.py", "tpu_mp_nnodes"),  # the same
+        ("distributed/utils.py", "tpu_raiden_"),  # a metric name prefix
+        # The model type a megakernel driver is registered for.
+        ("models/qwen4_exp/experimental/megakernel/runtime/driver.py", "qwen3_5"),
+        ("platforms/tpu_platform.py", "tpu_dist"),  # the torch.distributed backend
+        ("platforms/tpu_platform.py", "tpu_int8"),  # a quantization method
     }
 )
 
 
-def test_every_owned_key_a_reader_names_is_listed(package_modules):
-    """An owned key (tpu_* or a model directory's name) that a module takes
-    from the registry, or that a module which reads additional_config names in
-    its code, must be in KNOWN_SECTIONS. The platform refuses an unlisted key
-    on every model, so a reader added without its entry fails here first."""
-    missing = {}
-    for module in package_modules:
+def _unlisted_owned_keys(modules: list[_Module]) -> dict[str, list[str]]:
+    """The owned keys (tpu_* or a model directory's name) that a module takes
+    from the registry, or that a module which reads additional_config names
+    in its code, and that KNOWN_SECTIONS does not list, with the modules."""
+    missing: dict[str, list[str]] = {}
+    for module in modules:
         named = set(module.registry_keys)
         if "additional_config" in module.text:
             named |= module.strings
@@ -141,10 +141,47 @@ def test_every_owned_key_a_reader_names_is_listed(package_modules):
             if (
                 (re.fullmatch(r"tpu_[a-z0-9_]+", value) or value in sections.OWNED_KEYS)
                 and value not in sections.KNOWN_SECTIONS
-                and value not in NOT_SECTIONS
+                and (module.path, value) not in NOT_SECTIONS
             ):
                 missing.setdefault(value, []).append(module.path)
+    return missing
+
+
+def test_every_owned_key_a_reader_names_is_listed(package_modules):
+    """An owned key that a module takes from the registry, or that a module
+    which reads additional_config names in its code, must be in
+    KNOWN_SECTIONS. The platform refuses an unlisted key on every model, so a
+    reader added without its entry fails here first."""
+    missing = _unlisted_owned_keys(package_modules)
     assert not missing, f"owned keys read but not in KNOWN_SECTIONS: {missing}"
+
+
+def test_each_not_section_entry_is_spelled_by_its_module(package_modules):
+    """Each exemption names a module that still spells the string in its
+    code, so the list does not keep entries for code that is gone."""
+    spelled = {
+        (module.path, value)
+        for module in package_modules
+        if "additional_config" in module.text
+        for value in module.strings
+    }
+    assert not NOT_SECTIONS - spelled, sorted(NOT_SECTIONS - spelled)
+
+
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        ("models/qwen3_5/settings.py", "qwen3_5"),
+        ("models/mamba/options.py", "mamba"),
+        ("platforms/tpu_platform_options.py", "tpu_dist"),
+    ],
+)
+def test_an_exempt_string_read_by_another_module_is_unlisted(path, value):
+    """An exemption covers its own module only: another module that reads
+    additional_config and spells the same string still needs the key in
+    KNOWN_SECTIONS."""
+    reader = _Module(path, "additional_config", {value}, set())
+    assert _unlisted_owned_keys([reader]) == {value: [path]}
 
 
 # Listed keys that a module spells in its code for something other than the
