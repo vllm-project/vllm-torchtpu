@@ -4357,6 +4357,22 @@ def msa_attend_selected_dcp(
     )
 
 
+def rank_page_keys(
+    selected: jax.Array,
+    seq_id: jax.Array,
+    valid: jax.Array,
+    rank: jax.Array | int,
+    dcp: int,
+    pages_per_seq: int,
+) -> jax.Array:
+    """Page keys (seq * pages_per_seq + logical block) of the blocks of
+    ``selected [T, G, topk]`` this rank holds, -1 elsewhere, as
+    `msa.sparse_attention`: per element, so it commutes with a permutation
+    of the heads."""
+    mine = (selected >= 0) & (selected % dcp == rank) & valid[:, None, None]
+    return jnp.where(mine, seq_id[:, None, None] * pages_per_seq + selected // dcp, -1)
+
+
 def _attend_selected(
     q: jax.Array,
     kv_cache: jax.Array,
@@ -4379,27 +4395,27 @@ def _attend_selected(
 
     `dcp_send` ``(DcpSend, order)`` (decode steps of 4-bit caches): the
     call's KV head ``h`` is the group's head ``order[h]`` (the kernel reads
-    its query heads; the selections are ordered here), and it
+    its query heads; the page keys are ordered here), and it
     sends each head block of the partial to its owner rank
     (`msa_attention_lse._attention_call` `dcp_send`); the partial comes back
     in that head order, the received buffers after it."""
     seq_id, pos, valid = tokens
     num_heads = selected.shape[1]
-    send = None
-    if dcp_send is not None:
-        spec, order = dcp_send
-        send = (spec, order, rank)
-        selected = msa_dcp_send_merge.order_heads(selected, order)
     own_block = pos // block_size
     local_key = jnp.where(
         valid & (own_block % dcp == rank),
         seq_id * pages_per_seq + own_block // dcp,
         -1,
     )
-    # Page keys (seq * pages_per_seq + logical block) of the selected blocks
-    # this rank holds, as `msa.sparse_attention`; [T, G, topk].
-    mine = (selected >= 0) & (selected % dcp == rank) & valid[:, None, None]
-    keys = jnp.where(mine, seq_id[:, None, None] * pages_per_seq + selected // dcp, -1)
+    keys = rank_page_keys(selected, seq_id, valid, rank, dcp, pages_per_seq)
+    send = None
+    if dcp_send is not None:
+        spec, order = dcp_send
+        send = (spec, order, rank)
+        # Ordered after the keys (per element, so the same values): XLA then
+        # computes them in the merge's token-minor layout, not in the
+        # attention operand's, whose 16-wide minor dim fills 8x the vregs.
+        keys = msa_dcp_send_merge.order_heads(keys, order)
     small = num_tokens <= DCP_SMALL_BATCH_TOKENS
     decode_opt = {}
     paired = (
